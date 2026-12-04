@@ -2,6 +2,7 @@
 
 #include "../../platform/qt/ReceiptSettings.h"
 
+#include <QFileInfo>
 
 #include <algorithm>
 #include <chrono>
@@ -101,6 +102,10 @@ SiteEdge findSiteEdge( const uint64_t *h, int bins, int W, uint64_t sitePixels )
         }
     }
     if( !windowIsEdge( h, cum, W, vStar, sitePixels ) ) return edge;
+    /* adversary A1 (e490bb98): a clip edge has NOTHING above it. Samples above v* + W (a brighter patch too small to
+     * reach the window threshold) disprove it; only the top code (stuck / hot pixels) is tolerated. */
+    const uint64_t above = rangeSum( cum, vStar + W + 1, bins - 2 );
+    if( static_cast<double>( above ) > 1e-4 * static_cast<double>( sitePixels ) ) return edge;
 
     const int wLo = std::max( 0, vStar - W );
     uint64_t windowPeak = 0;
@@ -130,21 +135,31 @@ void abstainBoth( Verdict *verdict, const QString &reason )
     verdict->whiteReason = reason;
 }
 
-bool stampMatches( ReceiptSettings *receipt, int headerBlack, int headerWhite )
+/* adversary A7 (e490bb98): a reusable stamp names THIS clip (clipKey) and a complete result (both levels written and a
+ * verdict on record); a receipt carried to another clip with the same header, or a partial receipt, is re-measured. */
+bool stampMatches( ReceiptSettings *receipt, int headerBlack, int headerWhite, const QString &key )
 {
     return receipt->rawLevelsValidatorVersion() == kValidatorVersion
         && receipt->rawLevelsHeaderBlack() == headerBlack
-        && receipt->rawLevelsHeaderWhite() == headerWhite;
+        && receipt->rawLevelsHeaderWhite() == headerWhite
+        && receipt->rawLevelsClipKey() == key
+        && receipt->rawBlack() != -1
+        && receipt->rawWhite() != -1
+        && !receipt->rawLevelsVerdict().isEmpty();
 }
 
-void stamp( ReceiptSettings *receipt, const Verdict &verdict, int headerBlack, int headerWhite )
+/* adversary A8 (e490bb98): an incomplete measurement (read failure, budget, one-frame view) is recorded but stamped with
+ * version 0, so the next open measures again instead of reusing it. */
+void stamp( ReceiptSettings *receipt, const Verdict &verdict, int headerBlack, int headerWhite, const QString &key,
+            bool complete )
 {
     receipt->setRawLevelsHeaderBlack( headerBlack );
     receipt->setRawLevelsHeaderWhite( headerWhite );
     receipt->setRawLevelsMeasuredBlack( verdict.measuredBlack );
     receipt->setRawLevelsMeasuredWhite( verdict.measuredWhite );
     receipt->setRawLevelsVerdict( verdictText( verdict ) );
-    receipt->setRawLevelsValidatorVersion( kValidatorVersion );
+    receipt->setRawLevelsClipKey( key );
+    receipt->setRawLevelsValidatorVersion( complete ? kValidatorVersion : 0 );
 }
 
 QString levelText( int blackX10, int white )
@@ -245,7 +260,7 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
 
     for( const uint32_t frame : frames )
     {
-        if( now() - start > kBudgetMs )
+        if( now() - start >= kBudgetMs ) /* adversary A9: the budget is reached AT 2000 ms */
         {
             abstainBoth( &verdict, QStringLiteral( "budget" ) );
             verdict.framesUsed = static_cast<int>( frameHist.size() );
@@ -271,7 +286,7 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
         frameSitePixels.push_back( std::move( sitePixels ) );
     }
     verdict.framesUsed = static_cast<int>( frameHist.size() );
-    if( now() - start > kBudgetMs )
+    if( now() - start >= kBudgetMs )
     {
         abstainBoth( &verdict, QStringLiteral( "budget" ) );
         verdict.ms = now() - start;
@@ -327,21 +342,22 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
             q = ( n % 2 ) ? quantiles[n / 2] : ( quantiles[n / 2 - 1] + quantiles[n / 2] ) / 2;
         }
         const int margin = 64 / s;
+        /* adversary A6 (e490bb98): the canonical black is only evidence when the data's low tail actually sits at it;
+         * a bright clip with nothing near the pedestal (or no non-zero sample at all) proves nothing. */
+        const bool tailAtCanonical = nonZero > 0 && q >= 0 && q >= c - margin && q <= c + margin;
         if( std::abs( input.headerBlack - c ) <= tolB )
         {
             verdict.black = Decision::Agrees;
-            verdict.measuredBlack = c;
+            verdict.measuredBlack = tailAtCanonical ? c : -1;
         }
-        else if( nonZero > 0 && q >= 0 && input.headerBlack > c + tolB
-              && static_cast<double>( belowHeader ) >= 0.005 * static_cast<double>( nonZero )
-              && q >= c - margin )
+        else if( tailAtCanonical && input.headerBlack > c + tolB
+              && static_cast<double>( belowHeader ) >= 0.005 * static_cast<double>( nonZero ) )
         {
             verdict.black = Decision::Corrected;
             verdict.measuredBlack = c;
         }
-        else if( nonZero > 0 && q >= 0 && input.headerBlack < c - tolB
-              && q > input.headerBlack + margin
-              && q >= c - margin )
+        else if( tailAtCanonical && input.headerBlack < c - tolB
+              && q > input.headerBlack + margin )
         {
             verdict.black = Decision::Corrected;
             verdict.measuredBlack = c;
@@ -358,14 +374,21 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
     {
         const int W = std::max( 1, 64 / s );
         SiteEdge edges[4];
-        int qualifying = 0;
         int p = -1;
         for( int site = 0; site < 4; ++site )
         {
             edges[site] = findSiteEdge( agg.data() + static_cast<size_t>( site ) * bins, bins, W, siteTotal[site] );
             if( !edges[site].found ) continue;
-            ++qualifying;
             p = ( p < 0 ) ? edges[site].p : std::min( p, edges[site].p );
+        }
+        /* adversary A2 (e490bb98): the edge that becomes the white must itself be corroborated: only the sites whose
+         * edge is AT p (within W) count, on >= 2 sites, and the frame votes use those sites only. */
+        bool atP[4] = { false, false, false, false };
+        int qualifying = 0;
+        for( int site = 0; site < 4; ++site )
+        {
+            atP[site] = edges[site].found && std::abs( edges[site].p - p ) <= W;
+            if( atP[site] ) ++qualifying;
         }
         int framesWithEdge = 0;
         if( qualifying >= 2 )
@@ -375,7 +398,7 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
                 int sitesInFrame = 0;
                 for( int site = 0; site < 4; ++site )
                 {
-                    if( !edges[site].found ) continue;
+                    if( !atP[site] ) continue;
                     const uint32_t *h = frameHist[f].data() + static_cast<size_t>( site ) * bins;
                     const std::vector<uint64_t> cum = prefix( h, bins );
                     if( windowIsEdge( h, cum, W, edges[site].vStar, frameSitePixels[f][site] ) ) ++sitesInFrame;
@@ -383,7 +406,9 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
                 if( sitesInFrame >= 2 ) ++framesWithEdge;
             }
         }
-        const int framesNeeded = frameHist.size() >= 2 ? 2 : 1;
+        /* adversary A3 (e490bb98): a white correction needs the edge in two sampled frames, always (a one-frame clip or
+         * a one-frame Fast Open view abstains). */
+        const int framesNeeded = 2;
         const int blackInEffect = verdict.blackToApply;
         const int tolW = std::max( 64 / s,
                                    static_cast<int>( std::lround( 0.02 * std::max( 0, input.headerWhite - blackInEffect ) ) ) );
@@ -395,7 +420,9 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
         else
         {
             verdict.measuredWhite = p;
-            if( p - c < 256 / s )
+            /* adversary A20 (e490bb98): the range is checked against the black that will be IN EFFECT with this white
+             * (the header's when black abstains), so the resolver never writes an inverted pair. */
+            if( p - blackInEffect < 256 / s || p - c < 256 / s )
             {
                 verdict.white = Decision::Abstain;
                 verdict.whiteReason = QStringLiteral( "range" );
@@ -409,7 +436,9 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
                 verdict.white = Decision::Abstain;
                 verdict.whiteReason = QStringLiteral( "header_below_clip" );
             }
-            else if( input.isLj92 && input.headerWhite >= 15000 && p - c > 4200 / s )
+            /* adversary A5 (e490bb98): llrawproc decides restricted lossless on the 14-bit-equivalent white, so the guard
+             * compares headerWhite * s (10 / 12-bit headers scale to 14-bit) with 15000. */
+            else if( input.isLj92 && input.headerWhite * s >= 15000 && p - c > 4200 / s )
             {
                 /* A header >= 15000 on LJ92 is either a wrong header over restricted (pre-expansion) data or a genuine
                  * full-range clip with a low edge (fractional ISO): only a restricted-range edge is corrected. */
@@ -425,7 +454,33 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
     }
 
     verdict.ms = now() - start;
+    /* adversary A9: a decision reached after the budget is not a decision (a slow reader or classification overran it) */
+    if( verdict.ms >= kBudgetMs )
+    {
+        abstainBoth( &verdict, QStringLiteral( "budget" ) );
+        verdict.blackToApply = input.headerBlack;
+        verdict.whiteToApply = input.headerWhite;
+    }
     return verdict;
+}
+
+bool verdictIsComplete( const Verdict &verdict, uint32_t frameCount )
+{
+    /* adversary A4 / A8: only a measurement over the clip's real sampled frames counts; a read failure, the budget or a
+     * one-frame view (a Fast Open index) is re-measured on the next open instead of being reused forever. */
+    if( verdict.blackReason == QLatin1String( "frames" ) || verdict.blackReason == QLatin1String( "budget" )
+     || verdict.whiteReason == QLatin1String( "frames" ) || verdict.whiteReason == QLatin1String( "budget" ) )
+        return false;
+    if( frameCount < 2 ) return false;
+    return verdict.framesUsed >= 2 && verdict.framesUsed == verdict.framesRequested;
+}
+
+QString clipKey( mlvObject_t *mlvObject )
+{
+    if( !mlvObject ) return QString();
+    const QString name = mlvObject->path ? QFileInfo( QString::fromLocal8Bit( mlvObject->path ) ).fileName() : QString();
+    return QStringLiteral( "%1|%2|%3x%4" ).arg( name ).arg( getMlvFrames( mlvObject ) )
+        .arg( mlvObject->RAWI.xRes ).arg( mlvObject->RAWI.yRes );
 }
 
 bool clipIsValidatable( mlvObject_t *mlvObject )
@@ -512,17 +567,38 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         return r;
     };
 
+    /* adversary A11 (e490bb98): an explicit Auto-fix queued for a clip that was not loaded (version kForcePending) is
+     * honoured on its next open, whatever the import switch says. */
+    const bool forced = policy.forceRemeasure || receipt->rawLevelsValidatorVersion() == kForcePendingVersion;
+
+    /* adversary A21 (e490bb98): a header pin is honoured for every clip, validatable or not. */
+    if( r.sourceBefore == SourceHeaderPinned && !forced && input.headerWhite > 0 )
+    {
+        receipt->setRawBlack( input.headerBlack * 10 );
+        receipt->setRawWhite( input.headerWhite );
+        r.action = QStringLiteral( "header_pinned" );
+        return finish();
+    }
     if( !clipIsValidatable( mlvObject ) )
     {
         r.action = QStringLiteral( "not_applicable" );
         return finish();
     }
+    /* adversary A16 (e490bb98): with Raw Fix off the GUI renders the header levels whatever the receipt says, so the
+     * validator neither measures nor writes (batch and GUI then agree); an explicit Auto-fix still runs. */
+    if( !receipt->rawFixesEnabled() && !forced )
+    {
+        r.action = QStringLiteral( "raw_fix_off" );
+        return finish();
+    }
 
+    const QString key = clipKey( mlvObject );
     auto measure = [&]()
     {
         r.verdict = validate( input, reader ? reader : defaultReader( mlvObject ), clock );
         r.measured = true;
-        stamp( receipt, r.verdict, input.headerBlack, input.headerWhite );
+        stamp( receipt, r.verdict, input.headerBlack, input.headerWhite, key,
+               verdictIsComplete( r.verdict, input.frameCount ) );
     };
     auto applyVerdict = [&]()
     {
@@ -530,9 +606,9 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         receipt->setRawWhite( r.verdict.whiteToApply );
         receipt->setRawLevelsSource( SourceAuto );
     };
-    const bool stampCurrent = stampMatches( receipt, input.headerBlack, input.headerWhite );
+    const bool stampCurrent = stampMatches( receipt, input.headerBlack, input.headerWhite, key );
 
-    if( policy.forceRemeasure )
+    if( forced )
     {
         measure();
         applyVerdict();

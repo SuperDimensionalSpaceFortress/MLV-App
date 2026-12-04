@@ -35,9 +35,58 @@ class RawLevelsSourcePins(unittest.TestCase):
         body = _function_body(_read("platform", "qt", "MainWindow.cpp"), "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)")
         sanitizer = body.index("receiptSanitizeClipLocalDualIsoState( receipt, m_pMlvObject );")
         resolver = body.index("resolveRawLevelsForReceipt( receipt, false );")
-        levels = body.index("ui->horizontalSliderRawBlack->setValue( receipt->rawBlack() );")
+        levels = body.index("setRawLevelSliders( receipt->rawBlack() != -1 ? receipt->rawBlack()")
         self.assertLess(sanitizer, resolver)
         self.assertLess(resolver, levels)
+
+    # ---- adversary pass e490bb98: GUI findings, pinned at the source ----
+    def test_a10_selected_rows_map_the_sort_proxy_to_source_rows(self):
+        body = _function_body(_read("platform", "qt", "MainWindow.cpp"), "QList<int> MainWindow::rawLevelsSelectedRows()")
+        self.assertIn("m_pProxyModel->mapToSource( index )", body)
+
+    def test_a12_level_pairs_go_on_in_clamp_safe_order_everywhere(self):
+        source = _read("platform", "qt", "MainWindow.cpp")
+        helper = _function_body(source, "void MainWindow::setRawLevelSliders( int blackX10, int white )")
+        self.assertIn("white > ui->horizontalSliderRawBlack->value() / 10.0 + 1", helper)
+        for signature in (
+            "void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )",
+            "void MainWindow::autoFixRawLevelsForRows( const QList<int> &rows )",
+            "void MainWindow::revertRawLevelsForRows( const QList<int> &rows )",
+        ):
+            body = _function_body(source, signature)
+            self.assertIn("setRawLevelSliders(", body, signature)
+            self.assertNotIn("ui->horizontalSliderRawBlack->setValue( receipt->rawBlack() )", body, signature)
+
+    def test_a13_one_field_paste_or_reset_never_pins_the_pair(self):
+        source = _read("platform", "qt", "MainWindow.cpp")
+        self.assertIn(
+            "if( paste && cdui->checkBoxRawBlackLevel->isChecked() && cdui->checkBoxRawWhiteLevel->isChecked() )", source
+        )
+        white = _function_body(source, "void MainWindow::on_horizontalSliderRawWhite_doubleClicked()")
+        black = _function_body(source, "void MainWindow::on_horizontalSliderRawBlack_doubleClicked()")
+        self.assertIn("rawlevels::SourceUser", white)
+        self.assertIn("rawlevels::SourceUser", black)
+
+    def test_a14_receipt_transfers_carry_the_provenance(self):
+        source = _read("platform", "qt", "MainWindow.cpp")
+        self.assertIn("rawlevels::copyRawLevels( receipt, GET_RECEIPT( row ) );", source)
+        self.assertIn("rawlevels::copyRawLevels( ACTIVE_RECEIPT, receipt );", source)
+        self.assertNotIn("receipt->setRawBlack( GET_RECEIPT( row )->rawBlack() );", source)
+
+    def test_a15_raw_level_actions_act_only_on_the_loaded_clips_receipt(self):
+        source = _read("platform", "qt", "MainWindow.cpp")
+        for signature, site in (
+            ("void MainWindow::markActiveRawLevelsSource( int source )", '"raw_levels.mark"'),
+            ("void MainWindow::autoFixRawLevelsForRows( const QList<int> &rows )", '"raw_levels.autofix"'),
+            ("void MainWindow::revertRawLevelsForRows( const QList<int> &rows )", '"raw_levels.revert"'),
+        ):
+            self.assertIn("receiptOwnedByLoadedClip( %s )" % site, _function_body(source, signature), signature)
+
+    def test_a5_restricted_lossless_helpers_use_the_14bit_equivalent_white(self):
+        for parts in (("src", "batch", "ReceiptApplier.cpp"), ("platform", "qt", "MainWindow.cpp")):
+            source = _read(*parts)
+            self.assertNotIn("&& originalWhite < 15000;", source, parts)
+            self.assertIn("originalWhite * rawlevels::levelScale(", source, parts)
 
     def test_gui_shim_calls_the_shared_resolver_with_the_shared_policy_builder(self):
         source = _read("platform", "qt", "MainWindow.cpp")

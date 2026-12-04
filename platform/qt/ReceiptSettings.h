@@ -79,6 +79,7 @@ public:
     void setRawLevelsMeasuredWhite( int value )     {m_rawLevelsMeasuredWhite = value;}
     void setRawLevelsVerdict( const QString &value ){m_rawLevelsVerdict = value;}
     void setRawLevelsValidatorVersion( int value )  {m_rawLevelsValidatorVersion = value;}
+    void setRawLevelsClipKey( const QString &value ){m_rawLevelsClipKey = value;}
     void setLookAssistEnabled( bool on )      {m_lookAssistEnabled = on;}
     // "classic" / "cinematic"; empty = not recorded (Classic). Written to the receipt only when non-empty AND not
     // "classic" (a Classic receipt stays byte-identical to master's; the compare is on the normalised lower-case name).
@@ -264,6 +265,7 @@ public:
     int rawLevelsMeasuredWhite( void ) {return m_rawLevelsMeasuredWhite;}
     QString rawLevelsVerdict( void ) {return m_rawLevelsVerdict;}
     int rawLevelsValidatorVersion( void ) {return m_rawLevelsValidatorVersion;}
+    QString rawLevelsClipKey( void ) {return m_rawLevelsClipKey;}
     bool lookAssistEnabled( void ) {return m_lookAssistEnabled;}
     QString lookAssistFlavor( void ) {return m_lookAssistFlavor;}
     bool lookAssistBaselineValid( void ) {return m_lookAssistBaselineValid;}
@@ -400,6 +402,7 @@ private:
     int m_rawLevelsMeasuredWhite;
     QString m_rawLevelsVerdict;
     int m_rawLevelsValidatorVersion;
+    QString m_rawLevelsClipKey;
     bool m_lookAssistEnabled;
     QString m_lookAssistFlavor;
     bool m_lookAssistBaselineValid;

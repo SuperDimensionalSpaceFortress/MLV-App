@@ -27,6 +27,9 @@ namespace rawlevels
 
 /* Bumped whenever the measurement changes: an auto result stamped with another version is re-measured. */
 constexpr int kValidatorVersion = 1;
+/* rawLevelsValidatorVersion == -1: an explicit Auto-fix was requested for a clip that was not loaded; its next open
+ * re-measures with forceRemeasure semantics (adversary A11). */
+constexpr int kForcePendingVersion = -1;
 constexpr double kBudgetMs = 2000.0;
 
 enum Source
@@ -139,6 +142,12 @@ FrameReader defaultReader( mlvObject_t *mlvObject );
 Input inputForClip( mlvObject_t *mlvObject );
 /* False for sources the validator does not apply to (no RAW MLV: DNG folders, MCRAW, unsupported bit depth). */
 bool clipIsValidatable( mlvObject_t *mlvObject );
+/* The clip identity a reusable stamp must match: "<file name>|<frames>|<w>x<h>" (adversary A7: a receipt carried to
+ * another clip with the same header is re-measured; a Fast Open view with fewer frames is too). */
+QString clipKey( mlvObject_t *mlvObject );
+/* True when the verdict covers the clip's sampled frames (no read failure, no budget abstain, >= 2 frames): only then is
+ * the stamp reusable (adversary A4 / A8). */
+bool verdictIsComplete( const Verdict &verdict, uint32_t frameCount );
 
 /* Applies the precedence table and writes rawBlack (x10) / rawWhite plus provenance into the receipt:
  *   forceRemeasure          -> measure; CORRECTED -> measured, else header; source 1

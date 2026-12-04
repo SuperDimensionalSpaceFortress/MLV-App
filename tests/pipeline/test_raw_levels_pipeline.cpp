@@ -234,6 +234,7 @@ TEST(RawLevelsPipeline, P6_AutoCorrectedLevelsSurviveLookAssistAndBecomeTheBasel
     receipt.setRawLevelsHeaderWhite( headerWhite );
     receipt.setRawLevelsValidatorVersion( rawlevels::kValidatorVersion );
     receipt.setRawLevelsVerdict( QStringLiteral( "b=corrected w=corrected" ) );
+    receipt.setRawLevelsClipKey( rawlevels::clipKey( video ) );
     receipt.setRawBlack( correctedBlackX10 );
     receipt.setRawWhite( correctedWhite );
     const rawlevels::Policy policy = rawlevels::importPolicy( true );

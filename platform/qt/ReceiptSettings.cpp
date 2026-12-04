@@ -117,6 +117,7 @@ ReceiptSettings::ReceiptSettings()
     m_rawLevelsMeasuredWhite = -1;
     m_rawLevelsVerdict = QString( "" );
     m_rawLevelsValidatorVersion = 0;
+    m_rawLevelsClipKey = QString( "" );
     m_lookAssistEnabled = true;
     m_lookAssistFlavor = QString( "" );
     m_lookAssistBaselineValid = false;

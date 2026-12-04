@@ -2506,6 +2506,7 @@ private:
     rawlevels::Policy rawLevelsImportPolicy( bool forceRemeasure );
     void resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );
     void markActiveRawLevelsSource( int source );
+    void setRawLevelSliders( int blackX10, int white );
     void autoFixRawLevelsForRows( const QList<int> &rows );
     void revertRawLevelsForRows( const QList<int> &rows );
     QList<int> rawLevelsSelectedRows( void );

@@ -18300,22 +18300,11 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
         on_spinBoxCutOut_valueChanged( receipt->cutOut() );
     }
 
-    if( receipt->rawBlack() != -1 )
-    {
-        ui->horizontalSliderRawBlack->setValue( receipt->rawBlack() );
-    }
-    else if( m_pMlvObject )
-    {
-        ui->horizontalSliderRawBlack->setValue( (int)getMlvOriginalBlackLevel( m_pMlvObject ) * 10 );
-    }
-    if( receipt->rawWhite() != -1 )
-    {
-        ui->horizontalSliderRawWhite->setValue( receipt->rawWhite() );
-    }
-    else if( m_pMlvObject )
-    {
-        ui->horizontalSliderRawWhite->setValue( (int)getMlvOriginalWhiteLevel( m_pMlvObject ) );
-    }
+    // RAW-LEVELS-AUTO-DETECT-1 (adversary A12): the pair goes on in clamp-safe order
+    setRawLevelSliders( receipt->rawBlack() != -1 ? receipt->rawBlack()
+                                                  : ( m_pMlvObject ? (int)getMlvOriginalBlackLevel( m_pMlvObject ) * 10 : -1 ),
+                        receipt->rawWhite() != -1 ? receipt->rawWhite()
+                                                  : ( m_pMlvObject ? (int)getMlvOriginalWhiteLevel( m_pMlvObject ) : -1 ) );
 
     resetMlvCachedFrame( m_pMlvObject );
 
@@ -18688,10 +18677,7 @@ void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )
     ui->horizontalSliderVibrance->setValue( receipt->vibrance() );
     ui->horizontalSliderShadows->setValue( receipt->shadows() );
     ui->horizontalSliderHighlights->setValue( receipt->highlights() );
-    if( receipt->rawBlack() != -1 )
-        ui->horizontalSliderRawBlack->setValue( receipt->rawBlack() );
-    if( receipt->rawWhite() != -1 )
-        ui->horizontalSliderRawWhite->setValue( receipt->rawWhite() );
+    setRawLevelSliders( receipt->rawBlack(), receipt->rawWhite() );   // RAW-LEVELS-AUTO-DETECT-1 (adversary A12)
     setToolButtonChromaSmooth( receipt->chromaSmooth() );
     toolButtonChromaSmoothChanged();
     restoreLookAssistBaselineGradationCurve( receipt );
@@ -18992,10 +18978,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         ui->horizontalSliderVibrance->setValue( targetReceipt->vibrance() );
         ui->horizontalSliderShadows->setValue( targetReceipt->shadows() );
         ui->horizontalSliderHighlights->setValue( targetReceipt->highlights() );
-        if( targetReceipt->rawBlack() != -1 )
-            ui->horizontalSliderRawBlack->setValue( targetReceipt->rawBlack() );
-        if( targetReceipt->rawWhite() != -1 )
-            ui->horizontalSliderRawWhite->setValue( targetReceipt->rawWhite() );
+        setRawLevelSliders( targetReceipt->rawBlack(), targetReceipt->rawWhite() );   // RAW-LEVELS-AUTO-DETECT-1 (A12)
 
         const int targetChromaSmooth = qBound(
             0,
@@ -21386,17 +21369,19 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoBlack( receiptSource->dualIsoBlack() );
     if( paste && cdui->checkBoxRawBlackLevel->isChecked() )    receiptTarget->setRawBlack( receiptSource->rawBlack() );
     if( paste && cdui->checkBoxRawWhiteLevel->isChecked() )    receiptTarget->setRawWhite( receiptSource->rawWhite() );
-    if( paste && ( cdui->checkBoxRawBlackLevel->isChecked() || cdui->checkBoxRawWhiteLevel->isChecked() ) )
+    if( paste && cdui->checkBoxRawBlackLevel->isChecked() && cdui->checkBoxRawWhiteLevel->isChecked() )
     {
-        // RAW-LEVELS-AUTO-DETECT-1: pasted levels carry their provenance, marked pasted (4); the version is cleared so
-        // the target is measured once against ITS data (a CORRECTED verdict wins, otherwise the pasted values stay).
-        receiptTarget->setRawLevelsHeaderBlack( receiptSource->rawLevelsHeaderBlack() );
-        receiptTarget->setRawLevelsHeaderWhite( receiptSource->rawLevelsHeaderWhite() );
-        receiptTarget->setRawLevelsMeasuredBlack( receiptSource->rawLevelsMeasuredBlack() );
-        receiptTarget->setRawLevelsMeasuredWhite( receiptSource->rawLevelsMeasuredWhite() );
-        receiptTarget->setRawLevelsVerdict( receiptSource->rawLevelsVerdict() );
+        // RAW-LEVELS-AUTO-DETECT-1: a pasted PAIR is marked pasted (4) with no stamp, so the target is measured once
+        // against ITS data (a CORRECTED verdict wins, otherwise the pasted values stay).
         receiptTarget->setRawLevelsValidatorVersion( 0 );
+        receiptTarget->setRawLevelsClipKey( QString() );
         receiptTarget->setRawLevelsSource( rawlevels::SourcePasted );
+    }
+    else if( paste && ( cdui->checkBoxRawBlackLevel->isChecked() || cdui->checkBoxRawWhiteLevel->isChecked() ) )
+    {
+        // adversary A13 (e490bb98): ONE pasted level is a deliberate choice next to the target's own other level: the
+        // pair is hand-set (2), so neither is overwritten by a later measurement.
+        receiptTarget->setRawLevelsSource( rawlevels::SourceUser );
     }
     if( paste && cdui->checkBoxRawCorrectEnable->isChecked() )
     {
@@ -21630,8 +21615,8 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
     receipt->setDualIsoBlack( GET_RECEIPT( row )->dualIsoBlack() );
     receipt->setDarkFrameFileName( GET_RECEIPT( row )->darkFrameFileName() );
     receipt->setDarkFrameEnabled( GET_RECEIPT( row )->darkFrameEnabled() );
-    receipt->setRawBlack( GET_RECEIPT( row )->rawBlack() );
-    receipt->setRawWhite( GET_RECEIPT( row )->rawWhite() );
+    // RAW-LEVELS-AUTO-DETECT-1 (adversary A14): the export clone carries the levels WITH their provenance
+    rawlevels::copyRawLevels( receipt, GET_RECEIPT( row ) );
 
     receipt->setTone( GET_RECEIPT( row )->tone() );
     receipt->setToningStrength( GET_RECEIPT( row )->toningStrength() );
@@ -24047,13 +24032,18 @@ void MainWindow::on_horizontalSliderCaRadius_doubleClicked()
 void MainWindow::on_horizontalSliderRawWhite_doubleClicked()
 {
     ui->horizontalSliderRawWhite->setValue( getMlvOriginalWhiteLevel( m_pMlvObject ) );
-    markActiveRawLevelsSource( rawlevels::SourceHeaderPinned );   // RAW-LEVELS-AUTO-DETECT-1: header reset pins the header
+    // RAW-LEVELS-AUTO-DETECT-1: the header reset pins the header only when the OTHER level is the header too; otherwise
+    // the pair is hand-set (adversary A13: a one-slider reset never resets the other slider on reopen).
+    markActiveRawLevelsSource( ui->horizontalSliderRawBlack->value() == getMlvOriginalBlackLevel( m_pMlvObject ) * 10
+                               ? rawlevels::SourceHeaderPinned : rawlevels::SourceUser );
 }
 
 void MainWindow::on_horizontalSliderRawBlack_doubleClicked()
 {
     ui->horizontalSliderRawBlack->setValue( getMlvOriginalBlackLevel( m_pMlvObject ) * 10 );
-    markActiveRawLevelsSource( rawlevels::SourceHeaderPinned );   // RAW-LEVELS-AUTO-DETECT-1: header reset pins the header
+    // RAW-LEVELS-AUTO-DETECT-1 (adversary A13): as the white reset
+    markActiveRawLevelsSource( ui->horizontalSliderRawWhite->value() == getMlvOriginalWhiteLevel( m_pMlvObject )
+                               ? rawlevels::SourceHeaderPinned : rawlevels::SourceUser );
 }
 
 void MainWindow::on_horizontalSliderDualIsoEvCorrection_doubleClicked()
@@ -26697,6 +26687,9 @@ void MainWindow::on_actionResetReceipt_triggered()
     const bool resetLookAssistEnabled = receipt->lookAssistEnabled();
     receipt->setLookAssistEnabled( false );
     setSliders( receipt, false );
+    // RAW-LEVELS-AUTO-DETECT-1 (adversary A14): the reset's resolved levels move to the active receipt WITH their
+    // provenance, so its old pin / hand-set source does not re-apply over them
+    rawlevels::copyRawLevels( ACTIVE_RECEIPT, receipt );
     ACTIVE_RECEIPT->setLookAssistBaselineValid( receipt->lookAssistBaselineValid() );
     ACTIVE_RECEIPT->setLookAssistBaselineExposure( receipt->lookAssistBaselineExposure() );
     ACTIVE_RECEIPT->setLookAssistBaselineContrast( receipt->lookAssistBaselineContrast() );
@@ -38631,7 +38624,7 @@ uint16_t MainWindow::autoCorrectRawWhiteLevel()
     const bool restrictedLossless =
         ( m_pMlvObject->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 )
         && originalWhite > 0
-        && originalWhite < 15000;
+        && originalWhite * rawlevels::levelScale( getMlvBitdepth( m_pMlvObject ) ) < 15000;   // 14-bit equivalent, as llrawproc (A5)
     const bool dualIsoEnabled =
         llrpGetDualIsoValidity( m_pMlvObject ) != DISO_INVALID
         && toolButtonDualIsoCurrentIndex() > 0;
@@ -38658,7 +38651,7 @@ uint16_t MainWindow::restrictedLosslessDualIsoOutputWhiteLevel()
     const bool restrictedLossless =
         ( m_pMlvObject->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 )
         && originalWhite > 0
-        && originalWhite < 15000;
+        && originalWhite * rawlevels::levelScale( getMlvBitdepth( m_pMlvObject ) ) < 15000;   // 14-bit equivalent, as llrawproc (A5)
     const bool dualIsoEnabled =
         llrpGetDualIsoValidity( m_pMlvObject ) != DISO_INVALID
         && toolButtonDualIsoCurrentIndex() > 0;
@@ -39120,11 +39113,31 @@ void MainWindow::markActiveRawLevelsSource( int source )
 {
     if( !m_fileLoaded || m_setSliders || m_slidersDetachedFromReceipt || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 )
         return;
+    // adversary A15 (e490bb98): only the receipt that owns the LOADED clip takes the loaded sliders' values
+    if( !receiptOwnedByLoadedClip( "raw_levels.mark" ) ) return;
     ReceiptSettings *receipt = ACTIVE_RECEIPT;
     if( !receipt ) return;
     receipt->setRawLevelsSource( source );
     receipt->setRawBlack( ui->horizontalSliderRawBlack->value() );
     receipt->setRawWhite( ui->horizontalSliderRawWhite->value() );
+}
+
+// RAW-LEVELS-AUTO-DETECT-1 (adversary A12, e490bb98): put a RAW black (x10) / white pair on the sliders in the order the
+// handlers' mutual clamps (white > black + 1) cannot bend: raise white first when the new white clears the CURRENT black,
+// otherwise lower black first.
+void MainWindow::setRawLevelSliders( int blackX10, int white )
+{
+    const bool whiteFirst = white == -1 || white > ui->horizontalSliderRawBlack->value() / 10.0 + 1;
+    if( whiteFirst )
+    {
+        if( white != -1 ) ui->horizontalSliderRawWhite->setValue( white );
+        if( blackX10 != -1 ) ui->horizontalSliderRawBlack->setValue( blackX10 );
+    }
+    else
+    {
+        if( blackX10 != -1 ) ui->horizontalSliderRawBlack->setValue( blackX10 );
+        if( white != -1 ) ui->horizontalSliderRawWhite->setValue( white );
+    }
 }
 
 // RAW-LEVELS-AUTO-DETECT-1: "Auto-fix RAW levels" (forced re-measure) on the given rows; the loaded clip's sliders follow.
@@ -39134,18 +39147,16 @@ void MainWindow::autoFixRawLevelsForRows( const QList<int> &rows )
     for( const int row : rows )
     {
         if( row < 0 || row >= SESSION_CLIP_COUNT ) continue;
-        if( row == SESSION_ACTIVE_CLIP_ROW )
+        // adversary A15: the loaded clip is measured only for the receipt that owns it
+        if( row == SESSION_ACTIVE_CLIP_ROW && receiptOwnedByLoadedClip( "raw_levels.autofix" ) )
         {
             resolveRawLevelsForReceipt( ACTIVE_RECEIPT, true );
-            // White first: the black handler clamps against the white slider.
-            if( ACTIVE_RECEIPT->rawWhite() != -1 ) ui->horizontalSliderRawWhite->setValue( ACTIVE_RECEIPT->rawWhite() );
-            if( ACTIVE_RECEIPT->rawBlack() != -1 ) ui->horizontalSliderRawBlack->setValue( ACTIVE_RECEIPT->rawBlack() );
+            setRawLevelSliders( ACTIVE_RECEIPT->rawBlack(), ACTIVE_RECEIPT->rawWhite() );
             continue;
         }
-        // Another clip: re-measured when it is next opened (setSliders resolves a stale stamp).
-        ReceiptSettings *receipt = GET_RECEIPT( row );
-        receipt->setRawLevelsSource( rawlevels::SourceAuto );
-        receipt->setRawLevelsValidatorVersion( 0 );
+        // adversary A11 (e490bb98): a clip that is not loaded keeps its ownership until its next open, which then
+        // re-measures with forceRemeasure semantics whatever the import switch says.
+        GET_RECEIPT( row )->setRawLevelsValidatorVersion( rawlevels::kForcePendingVersion );
     }
 }
 
@@ -39158,10 +39169,10 @@ void MainWindow::revertRawLevelsForRows( const QList<int> &rows )
         if( row < 0 || row >= SESSION_CLIP_COUNT ) continue;
         ReceiptSettings *receipt = GET_RECEIPT( row );
         receipt->setRawLevelsSource( rawlevels::SourceHeaderPinned );
-        if( row != SESSION_ACTIVE_CLIP_ROW ) continue;
+        if( receipt->rawLevelsValidatorVersion() == rawlevels::kForcePendingVersion ) receipt->setRawLevelsValidatorVersion( 0 );
+        if( row != SESSION_ACTIVE_CLIP_ROW || !receiptOwnedByLoadedClip( "raw_levels.revert" ) ) continue;
         resolveRawLevelsForReceipt( receipt, false );
-        ui->horizontalSliderRawWhite->setValue( receipt->rawWhite() );
-        ui->horizontalSliderRawBlack->setValue( receipt->rawBlack() );
+        setRawLevelSliders( receipt->rawBlack(), receipt->rawWhite() );
     }
 }
 
@@ -39170,9 +39181,14 @@ QList<int> MainWindow::rawLevelsSelectedRows()
     QList<int> rows;
     if( m_pSelectionModel )
     {
+        // adversary A10 (e490bb98): the selection lives in the sort proxy; the receipts are indexed by SOURCE row
         const QModelIndexList selected = m_pSelectionModel->selectedIndexes();
         for( const QModelIndex &index : selected )
-            if( index.column() == 0 && !rows.contains( index.row() ) ) rows.append( index.row() );
+        {
+            if( index.column() != 0 ) continue;
+            const QModelIndex source = m_pProxyModel ? m_pProxyModel->mapToSource( index ) : index;
+            if( source.isValid() && !rows.contains( source.row() ) ) rows.append( source.row() );
+        }
     }
     if( rows.isEmpty() && SESSION_ACTIVE_CLIP_ROW >= 0 ) rows.append( SESSION_ACTIVE_CLIP_ROW );
     return rows;

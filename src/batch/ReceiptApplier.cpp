@@ -57,7 +57,7 @@ static uint16_t headlessAutoCorrectRawWhiteLevel( ReceiptSettings *receipt, mlvO
     const bool restrictedLossless =
         ( mlvObject->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 )
         && originalWhite > 0
-        && originalWhite < 15000;
+        && originalWhite * rawlevels::levelScale( getMlvBitdepth( mlvObject ) ) < 15000;   // 14-bit equivalent, as llrawproc (A5)
 
     if( restrictedLossless && headlessDualIsoEnabled( receipt, mlvObject ) )
     {
@@ -78,7 +78,7 @@ static uint16_t headlessRestrictedLosslessDualIsoOutputWhiteLevel( ReceiptSettin
     const bool restrictedLossless =
         ( mlvObject->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 )
         && originalWhite > 0
-        && originalWhite < 15000;
+        && originalWhite * rawlevels::levelScale( getMlvBitdepth( mlvObject ) ) < 15000;   // 14-bit equivalent, as llrawproc (A5)
 
     if( !restrictedLossless || !headlessDualIsoEnabled( receipt, mlvObject ) )
         return static_cast<uint16_t>( qBound( 0, originalWhite, 65535 ) );

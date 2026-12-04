@@ -16,6 +16,7 @@
 #include <QXmlStreamWriter>
 
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <random>
 #include <vector>
@@ -486,6 +487,7 @@ TEST(RawLevelsValidator, C12_ReceiptXmlRoundTripAndOldReceiptsReadAsLegacy)
     QByteArray elements;
     {
         QXmlStreamWriter writer( &elements );
+        writer.setAutoFormatting( true ); // as MainWindow's receipt / session writers do
         writer.writeStartElement( "x" );
         rawlevels::writeReceiptXml( &writer, &written );
         writer.writeEndElement();
@@ -566,4 +568,200 @@ TEST(RawLevelsValidator, C13_SanitizerKeepsLevelsWithAProvenanceOnDualIsoClips)
             ASSERT_EQ( 16200, r.rawWhite() );
         }
     }
+}
+
+// ---- adversary pass e490bb98: one RED row per finding, fed its own input ----------------------------------------
+
+namespace
+{
+
+/* value( frame, site, k ): the k-th sample (0..3071) of a Bayer site in a 128x96 frame. */
+using SiteSpec = std::function<uint16_t( uint32_t frame, int site, int k )>;
+
+rawlevels::FrameReader siteReader( SiteSpec spec, int *calls = nullptr )
+{
+    return [spec, calls]( uint32_t frame, uint16_t *buf ) -> bool
+    {
+        if( calls ) ++*calls;
+        int k[4] = { 0, 0, 0, 0 };
+        for( int y = 0; y < kH; ++y )
+            for( int x = 0; x < kW; ++x )
+            {
+                const int site = ( y & 1 ) * 2 + ( x & 1 );
+                buf[static_cast<size_t>( y ) * kW + x] = spec( frame, site, k[site]++ );
+            }
+        return true;
+    };
+}
+
+rawlevels::Clock scriptedClock( std::vector<double> times )
+{
+    auto state = std::make_shared<std::pair<std::vector<double>, size_t>>( std::move( times ), 0 );
+    return [state]() -> double
+    {
+        const double t = state->first[std::min( state->second, state->first.size() - 1 )];
+        ++state->second;
+        return t;
+    };
+}
+
+}
+
+TEST(RawLevelsValidator, A1_SamplesAboveTheEdgeDisproveIt)
+{
+    const rawlevels::Verdict v = rawlevels::validate( input( 2048, 16200, false, 2 ),
+        siteReader( []( uint32_t, int, int k ) -> uint16_t { return k < 2993 ? 3000 : ( k < 3057 ? 6000 : 9000 ); } ),
+        fakeClock() );
+    ASSERT_TRUE( v.white != Decision::Corrected );
+    ASSERT_EQ( 16200, v.whiteToApply );
+}
+
+TEST(RawLevelsValidator, A2_TheChosenEdgeMustBeCorroborated)
+{
+    const rawlevels::Verdict v = rawlevels::validate( input( 2048, 16200, false, 3 ),
+        siteReader( []( uint32_t f, int site, int k ) -> uint16_t
+        {
+            if( site == 3 ) return static_cast<uint16_t>( 3000 + k );
+            if( site == 0 && f == 0 && k < 64 ) return 6000;
+            if( ( site == 1 || site == 2 ) && f >= 1 && k < 64 ) return 12000;
+            return 3000;
+        } ),
+        fakeClock() );
+    ASSERT_TRUE( !( v.white == Decision::Corrected && v.whiteToApply == 6000 ) );
+}
+
+TEST(RawLevelsValidator, A3_OneFrameNeverCorrectsWhite)
+{
+    const rawlevels::Verdict v = rawlevels::validate( input( 2048, 16200, false, 1 ),
+        siteReader( []( uint32_t, int, int k ) -> uint16_t { return k < 64 ? 6000 : 2048; } ), fakeClock() );
+    ASSERT_TRUE( v.white != Decision::Corrected );
+    ASSERT_EQ( 16200, v.whiteToApply );
+}
+
+TEST(RawLevelsValidator, A5_TwelveBitLj92FullRangeIsAmbiguousLikeFourteenBit)
+{
+    const rawlevels::Verdict v = rawlevels::validate( input( 512, 4050, true, 2, 12 ),
+        siteReader( []( uint32_t, int, int k ) -> uint16_t { return k < 64 ? 3225 : 512; } ), fakeClock() );
+    ASSERT_TRUE( v.white == Decision::Abstain );
+    ASSERT_TRUE( v.whiteReason == QStringLiteral( "ambiguous_restricted_or_fractional_iso" ) );
+    ASSERT_EQ( 4050, v.whiteToApply );
+}
+
+TEST(RawLevelsValidator, A6_CanonicalBlackNeedsATailAtThePedestal)
+{
+    rawlevels::Input in = input( 0, 16200, false, 2 );
+    in.cameraModel = 0;
+    const rawlevels::Verdict bright = rawlevels::validate( in,
+        siteReader( []( uint32_t, int, int k ) -> uint16_t { return static_cast<uint16_t>( 5000 + k ); } ), fakeClock() );
+    ASSERT_TRUE( bright.black != Decision::Corrected );
+    ASSERT_EQ( 0, bright.blackToApply );
+    const rawlevels::Verdict zeros = rawlevels::validate( input( 2048, 16200, false, 2 ),
+        siteReader( []( uint32_t, int, int ) -> uint16_t { return 0; } ), fakeClock() );
+    ASSERT_EQ( -1, zeros.measuredBlack );
+}
+
+TEST(RawLevelsValidator, A7_AStampFromAnotherClipOrAPartialReceiptIsNotReused)
+{
+    Harness h;
+    h.scene = fieldScene();
+    char nameA[] = "clip_a";
+    char nameB[] = "clip_b";
+    Clip first( 2174, 16200 );
+    first.video.path = nameA;
+    ReceiptSettings r;
+    resolve( &r, first, h );
+    ASSERT_EQ( 1, r.rawLevelsSource() );
+    Clip second( 2174, 16200 );
+    second.video.path = nameB;
+    h.calls = 0;
+    resolve( &r, second, h );
+    ASSERT_TRUE( h.calls > 0 );
+    // a well-formed stamp with the levels omitted is not a result
+    ReceiptSettings partial = r;
+    partial.setRawBlack( -1 );
+    partial.setRawWhite( -1 );
+    h.calls = 0;
+    resolve( &partial, second, h );
+    ASSERT_TRUE( h.calls > 0 );
+}
+
+TEST(RawLevelsValidator, A8_AFailedMeasurementIsNotReusedOnReopen)
+{
+    Harness h;
+    h.scene = fieldScene();
+    h.unreadable = { 0, 1, 2, 3, 4 };
+    Clip clip( 2174, 16200 );
+    ReceiptSettings r;
+    resolve( &r, clip, h );
+    ASSERT_TRUE( r.rawLevelsValidatorVersion() != rawlevels::kValidatorVersion );
+    h.unreadable.clear();
+    h.calls = 0;
+    resolve( &r, clip, h );
+    ASSERT_TRUE( h.calls > 0 );
+    ASSERT_EQ( 20480, r.rawBlack() );
+    ASSERT_EQ( rawlevels::kValidatorVersion, r.rawLevelsValidatorVersion() );
+}
+
+TEST(RawLevelsValidator, A9_TheBudgetHoldsAt2000AndAfterClassification)
+{
+    Harness h;
+    h.scene = fieldScene();
+    const rawlevels::Verdict v = rawlevels::validate( input( 2174, 16200, true, 2 ), h.reader(),
+                                                      scriptedClock( { 0, 1998, 2000, 2000, 2001 } ) );
+    ASSERT_TRUE( v.black == Decision::Abstain && v.white == Decision::Abstain );
+    ASSERT_TRUE( v.whiteReason == QStringLiteral( "budget" ) );
+    ASSERT_EQ( 2174, v.blackToApply );
+    ASSERT_EQ( 16200, v.whiteToApply );
+}
+
+TEST(RawLevelsValidator, A11_AQueuedAutoFixIsForcedOnTheNextOpen)
+{
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    ReceiptSettings r;
+    r.setRawLevelsSource( rawlevels::SourceUser );
+    r.setRawBlack( 21740 );
+    r.setRawWhite( 9000 );
+    r.setRawLevelsValidatorVersion( rawlevels::kForcePendingVersion );
+    resolve( &r, clip, h, false );
+    ASSERT_EQ( 1, r.rawLevelsSource() );
+    ASSERT_TRUE( r.rawWhite() >= 5990 && r.rawWhite() <= 6000 );
+}
+
+TEST(RawLevelsValidator, A16_RawFixOffMeasuresAndWritesNothing)
+{
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    ReceiptSettings r;
+    r.setRawFixesEnabled( false );
+    h.calls = 0;
+    resolve( &r, clip, h );
+    ASSERT_EQ( 0, h.calls );
+    ASSERT_EQ( -1, r.rawBlack() );
+    ASSERT_EQ( -1, r.rawWhite() );
+    ASSERT_EQ( 0, r.rawLevelsSource() );
+}
+
+TEST(RawLevelsValidator, A20_NeverAnInvertedPair)
+{
+    const rawlevels::Verdict v = rawlevels::validate( input( 6000, 16200, false, 2 ),
+        siteReader( []( uint32_t, int, int k ) -> uint16_t { return k < 4 ? 1800 : ( k < 2972 ? 3000 : 5000 ); } ),
+        fakeClock() );
+    ASSERT_TRUE( v.whiteToApply > v.blackToApply );
+}
+
+TEST(RawLevelsValidator, A21_RevertPinsTheHeaderOnEveryClip)
+{
+    Harness h;
+    Clip clip( 1024, 15000 );
+    clip.video.MLVI.videoClass |= MLV_VIDEO_CLASS_FLAG_DNGSEQ; // a CinemaDNG folder: not validatable
+    ReceiptSettings r;
+    r.setRawLevelsSource( rawlevels::SourceHeaderPinned );
+    r.setRawBlack( 10000 );
+    r.setRawWhite( 12000 );
+    resolve( &r, clip, h );
+    ASSERT_EQ( 10240, r.rawBlack() );
+    ASSERT_EQ( 15000, r.rawWhite() );
 }
