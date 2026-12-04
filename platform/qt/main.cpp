@@ -19,6 +19,7 @@
 #include "../../src/batch/BatchContext.h"
 #include "../../src/batch/BatchRunner.h"
 #include "../../src/batch/BatchLogger.h"
+#include "../../src/batch/BatchProgressJson.h"
 #include "../../src/batch/MlvTrim.h"
 #include "../../src/batch/EnvFlags.h"
 #include "debug/ForceSingleThread.h"
@@ -505,7 +506,39 @@ static int runBatch(QCoreApplication &app)
         QStringLiteral("mode"));
     parser.addOption(cdngCodecOpt);
 
-    parser.process(app);
+    QCommandLineOption jobOpt(
+        QStringLiteral("job"),
+        QStringLiteral("Run a job file (JSON: clips, per-clip receipts, export format and codec, cut range, naming rule, destination). Replaces --input/--output; the job's settings are validated exactly as the equivalent flags."),
+        QStringLiteral("file"));
+    parser.addOption(jobOpt);
+
+    QCommandLineOption progressJsonOpt(
+        QStringLiteral("progress-json"),
+        QStringLiteral("Write one JSON event per line to stdout (start, file, resume, fingerprint, frame, done, fail, complete, error); the human log moves to stderr."));
+    parser.addOption(progressJsonOpt);
+
+    /* BATCH-CLI-JOB-FILE-PROGRESS-JSON-1: --job expands into the flags it means before parsing, so every
+     * existing check (and its exit code) applies to a job exactly as to typed flags. */
+    QStringList batchArgs = app.arguments();
+    /* r4 B1: read by this parser, never a raw scan, so "--log --progress-json" names a log file */
+    if( BatchRunner::progressJsonRequested( batchArgs, &parser ) )
+    {
+        /* INAPP-BATCH-SPLIT-B-RUNNER-1: stdout is set aside for the events (BatchProgressJson), and BatchLogger
+         * hands every runner line to the translator through its progress sink. A stdout that cannot be set aside
+         * refuses the flag rather than mixing events and human text on one stream. */
+        if( !BatchProgressJson::setEnabled( true ) )
+        {
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: --progress-json could not set stdout aside for the event stream.\n"));
+            return 2;
+        }
+        BatchLogger::setProgressSink( &BatchProgressJson::emitText, &BatchProgressJson::emitRecord );
+    }
+    {
+        const int jobExit = BatchRunner::expandJobArguments( &batchArgs, &parser );
+        if( jobExit != 0 ) return jobExit;
+    }
+
+    parser.process(batchArgs);
 
     /* Init log file mirror as early as possible so that --help and
      * missing-arg errors are captured in the log file too. */
@@ -525,6 +558,16 @@ static int runBatch(QCoreApplication &app)
     {
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: --input and --output are required.\n\n"));
         BatchLogger::err(parser.helpText() + QStringLiteral("\n"));
+        BatchLogger::shutdown();
+        return 2;
+    }
+
+    /* adversary e542ecc0 A4: a --job appends exactly one --input and one --output; any other spelling the parser
+     * accepted as either (-o=<path>, -o<path>, -hi, ...) is the usage error BatchRunner::expandJobArguments refuses */
+    if( BatchContext::hasJob()
+        && ( parser.values(inputOpt).size() != 1 || parser.values(outputOpt).size() != 1 ) )
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: --job replaces --input and --output; pass one or the other.\n"));
         BatchLogger::shutdown();
         return 2;
     }
@@ -677,10 +720,11 @@ static int runBatch(QCoreApplication &app)
         const BatchRenderedVideoFfmpegBinaryPlan ffmpegBinaryPlan =
             batchRenderedVideoFfmpegBinaryPlanFromRequestedName(
                 renderedFfmpegExecutable);
+        /* adversary e542ecc0 A1: a job's output is a destination folder, whatever its name holds */
         const BatchRenderedVideoJobPlan renderedPlan =
             batchRenderedVideoJobPlanFromRequest(
                 inputPath,
-                outputPath,
+                BatchRunner::renderedPlanningOutput(outputPath, BatchContext::hasJob()),
                 exportRequest,
                 renderedSettings,
                 ffmpegBinaryPlan);
@@ -712,7 +756,9 @@ static int runBatch(QCoreApplication &app)
             BatchLogger::shutdown();
             return 2;
         }
-        if( !renderedPlan.outputReady )
+        /* adversary e542ecc0 A1: a job's clips are named and refused one by one by BatchRunner (the run-level plan
+         * names the output after the first clip, which the job may rename) */
+        if( !renderedPlan.outputReady && !BatchContext::hasJob() )
         {
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: rendered-video output path is invalid. %1. %2. %3. Choose an output directory or an explicit rendered file path ending in %4.\n\n")
                 .arg(batchExportFormatRequestSummary(renderedPlan.request))

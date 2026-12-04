@@ -11,6 +11,13 @@ WHAT IS PINNED
     judged by Test-DvCriteria): true (a forced look), absent and non-boolean all fail; no lookFlavor criterion survives;
   * the OFF state itself is enforced by the job (the smoke runner's -DisableLookAssist gate), which the spec reaches through Invoke-VenueLeg's mapping;
   * venues.json gives the new card the roles of the ON arm's card, so the OFF leg can supply acceptance evidence on Bachelor.
+
+PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1 (#950 key3 hardening 1): the pair above is not capture-matched. The ON arm is a LOOK leg, whose contact sheet is
+grabbed inside the timed Play; the OFF arm is a capture-free SPEED leg. A Look Assist cost read from that pair carries the capture cost too. The capture-matched ON
+arm is legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json, a capture-free pace leg (a SPEED leg with generatorArgs.forceLookAssist true, which
+Invoke-VenueLeg forwards as -ForceLookAssist -LookPaceLeg: no contact sheet). It is the OFF twin key for key, in the OFF twin's key order, except legId, card,
+the Look Assist switch (disableLookAssist true -> forceLookAssist true + lookFlavor cinematic) and the criteria, which are the ON look leg's: a forced job is a
+variant job on every branch, so every branch gates on lookAssistForced true and the applied flavor. The ON look leg stays as it is (D4b: the owner-shape leg).
 """
 
 from __future__ import annotations
@@ -27,6 +34,8 @@ PWSH = shutil.which("pwsh")
 ON_REL = "legs/m16-1243-display-windowed-s1-teampart-t16.json"
 OFF_REL = "legs/m16-1243-display-windowed-s1-teampart-t16-la-off.json"
 CARD = "PLAYBACK-LOOK-ASSIST-ONOFF-AB-1"
+ON_PACE_REL = "legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json"
+ON_PACE_CARD = "PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1"
 BACHELOR_CUDA = ("acceptance", "cuda")   # the one branch whose job summary carries no lookAssistForced (the default, non-variant job)
 
 
@@ -202,6 +211,119 @@ class LookAssistOffTwinSpecTests(unittest.TestCase):
         self.assertIn(CARD, roles, "an unnamed card takes defaultRole (supplementary) on both venues and could supply no acceptance evidence")
         self.assertEqual(roles[CARD], roles[load(ON_REL)["card"]])
         self.assertEqual(roles[CARD], {"bachelor": "acceptance", "ultra-magnus": "supplementary"})
+
+
+class LookAssistOnPaceTwinSpecTests(unittest.TestCase):
+    """PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1: the capture-free ON arm of the A/B, so neither arm grabs a contact sheet inside the timed Play."""
+
+    LOOK_ARGS = {"forceLookAssist": True, "lookFlavor": "cinematic"}
+
+    def setUp(self) -> None:
+        if PWSH is None:
+            self.skipTest("pwsh is required")
+
+    def test_the_on_pace_twin_exists_and_names_this_card(self) -> None:
+        self.assertTrue((DV / ON_PACE_REL).is_file(), f"{ON_PACE_REL} is missing: the #950 A/B pair has no capture-matched ON arm")
+        spec = load(ON_PACE_REL)
+        self.assertEqual(spec["legId"], "m16-1243-display-windowed-s1-teampart-t16-la-on")
+        self.assertEqual(spec["legId"], Path(ON_PACE_REL).stem)
+        self.assertEqual(spec["card"], ON_PACE_CARD)
+
+    def test_the_on_pace_twin_validates_against_the_leg_schema(self) -> None:
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest("jsonschema is required")
+        schema = json.loads((DV / "leg-spec.schema.json").read_text(encoding="utf-8"))
+        jsonschema.validate(load(ON_PACE_REL), schema)
+
+    def test_the_on_pace_twin_is_a_capture_free_speed_leg(self) -> None:
+        """No contact sheet in the timed Play: a SPEED leg (a look leg is -ContactSheet), no `look` block, and the same visual-capture state as the OFF twin
+        (both absent: the untimed post-measurement capture both arms share, never inside the measured window)."""
+        on_pace, off = load(ON_PACE_REL), load(OFF_REL)
+        self.assertEqual(on_pace["legType"], "speed")
+        self.assertNotIn("look", on_pace)
+        for key in ("visualCapture", "visualCaptureOptOutReason"):
+            self.assertEqual(key in on_pace, key in off, key)
+            self.assertEqual(on_pace.get(key), off.get(key), key)
+
+    def test_the_on_pace_twin_is_the_off_twin_key_for_key_except_the_look_assist_switch(self) -> None:
+        on_pace, off = load(ON_PACE_REL), load(OFF_REL)
+        self.assertEqual(list(on_pace), list(off), "the OFF twin's keys in the OFF twin's order")
+        rest = lambda spec: {k: v for k, v in spec.items() if k not in ("legId", "card", "generatorArgs", "criteria")}
+        self.assertEqual(rest(on_pace), rest(off), "schema, legType, clip, play seconds, backends, scale, display mode and timeouts are the OFF twin's")
+        off_args = {k: v for k, v in off["generatorArgs"].items() if k != "disableLookAssist"}
+        self.assertEqual(on_pace["generatorArgs"], {**off_args, **self.LOOK_ARGS}, "the OFF twin's generatorArgs with disableLookAssist swapped for forceLookAssist + cinematic")
+        self.assertEqual(list(on_pace["generatorArgs"]), [*off_args, *self.LOOK_ARGS], "the OFF twin's generatorArgs order, the Look Assist keys where disableLookAssist was")
+        self.assertNotIn("disableLookAssist", on_pace["generatorArgs"], "the generator refuses -DisableLookAssist beside -ForceLookAssist")
+        self.assertEqual((on_pace["generatorArgs"]["reconOmpThreads"], on_pace["generatorArgs"]["prepOmpThreads"]), (16, 16))
+        self.assertEqual(on_pace["generatorArgs"]["telemetryArm"], "LIGHT")
+
+    def test_the_on_pace_twin_matches_the_on_look_legs_run_shape_and_criteria(self) -> None:
+        """It runs what the ON look leg runs (same flavor and args) and gates the same way, minus only the contact sheet."""
+        on_look, on_pace = load(ON_REL), load(ON_PACE_REL)
+        self.assertEqual({k: v for k, v in on_pace["generatorArgs"].items() if k not in self.LOOK_ARGS}, on_look["generatorArgs"])
+        self.assertEqual(on_pace["generatorArgs"]["lookFlavor"], on_look["look"]["lookFlavor"])
+        self.assertEqual(on_pace["criteria"], on_look["criteria"])
+
+    def test_every_branch_of_the_on_pace_twin_requires_the_forced_cinematic_look(self) -> None:
+        """A forced look is a variant job on every branch (`$isVariant = ... -or [bool]$ForceLookAssist`), Bachelor cuda included, so every branch can and
+        must read lookAssistForced true and the applied flavor (a fallback to Classic reports `none`/`classic` and fails)."""
+        on_pace = load(ON_PACE_REL)
+        self.assertEqual(sorted(on_pace["criteria"]), ["acceptance", "supplementary"])
+        for role in ("acceptance", "supplementary"):
+            self.assertEqual(sorted(on_pace["criteria"][role]), sorted(on_pace["backends"]), role)
+            for backend, criteria in on_pace["criteria"][role].items():
+                with self.subTest(role=role, backend=backend):
+                    self.assertIn({"metric": "lookAssistForced", "op": "eq", "value": True}, criteria)
+                    self.assertIn({"metric": "lookFlavorReported", "op": "eq", "value": "cinematic"}, criteria)
+                    if backend == "cuda":
+                        self.assertIn({"metric": "gpuFramesTotal", "op": "gt", "value": 0}, criteria)
+                    good = {"lookAssistForced": True, "lookFlavorReported": "cinematic", "gpuFramesTotal": 100 if backend == "cuda" else 0}
+                    self.assertTrue(judge(criteria, good)["pass"], "the ON arm's own healthy metrics pass")
+                    for bad in (dict(good, lookAssistForced=False), dict(good, lookAssistForced=1), dict(good, lookAssistForced="true"),
+                                {k: v for k, v in good.items() if k != "lookAssistForced"},
+                                dict(good, lookFlavorReported="none"), dict(good, lookFlavorReported="classic")):
+                        self.assertFalse(judge(criteria, bad)["pass"], f"passed {bad!r}")
+
+    def test_the_pair_is_a_real_ab_on_every_branch(self) -> None:
+        """What the OFF twin accepts the ON pace twin rejects, and the reverse, on every branch where the OFF twin reads the metric."""
+        on_pace, off = load(ON_PACE_REL), load(OFF_REL)
+        for role, backend, off_criteria in metric_branches(off):
+            with self.subTest(role=role, backend=backend):
+                frames = {"gpuFramesTotal": 100 if backend == "cuda" else 0}
+                on_metrics = dict(frames, lookAssistForced=True, lookFlavorReported="cinematic")
+                off_metrics = dict(frames, lookAssistForced=False)
+                on_criteria = on_pace["criteria"][role][backend]
+                self.assertTrue(judge(on_criteria, on_metrics)["pass"])
+                self.assertFalse(judge(on_criteria, off_metrics)["pass"])
+                self.assertTrue(judge(off_criteria, off_metrics)["pass"])
+                self.assertFalse(judge(off_criteria, on_metrics)["pass"])
+
+    def test_the_spec_reaches_the_capture_free_forced_look_job(self) -> None:
+        """Invoke-VenueLeg forwards forceLookAssist on a SPEED leg as -ForceLookAssist -LookPaceLeg (never -ContactSheet, which only a look leg gets), with the
+        flavor; the generator makes such a job a variant, so its summary carries lookAssistForced and lookFlavorReported."""
+        invoke = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        self.assertIn("if (-not $isLook -and $spec.generatorArgs.PSObject.Properties['forceLookAssist'] -and [bool]$spec.generatorArgs.forceLookAssist) {", invoke)
+        self.assertIn("$gen['ForceLookAssist'] = $true; $gen['LookPaceLeg'] = $true", invoke)
+        self.assertIn("if ($spec.generatorArgs.PSObject.Properties['lookFlavor']) { $gen['LookFlavor'] = [string]$spec.generatorArgs.lookFlavor }", invoke)
+        self.assertIn("if ($isLook) {\n        $gen['ContactSheet'] = $true", invoke.replace("\r\n", "\n"))
+        job = (ROOT / "tools" / "profiling" / "bachelor" / "playback-attr-3-cuda-job.ps1").read_text(encoding="utf-8")
+        self.assertIn("$isVariant = ($Venue -ne 'bachelor') -or $isCpuBackend -or [bool]$ForceLookAssist", job)
+        self.assertIn("throw 'DUAL_VENUE_LOOK_PACE_LEG_SHAPE -LookPaceLeg is -ForceLookAssist WITHOUT -ContactSheet (a capture-free pace leg)'", job)
+
+    def test_the_on_look_leg_stays_the_owner_shape_leg(self) -> None:
+        """D4b: the ON look leg is not replaced or reshaped; the pace twin sits beside it."""
+        on_look = load(ON_REL)
+        self.assertEqual((on_look["legType"], on_look["card"]), ("look", "PLAYBACK-CPU-UTIL-OMP-SWEEP-SPECS-1"))
+        self.assertEqual(on_look["look"], {"contactSheetFrames": 6, "lookFlavor": "cinematic"})
+        self.assertNotIn("forceLookAssist", on_look["generatorArgs"])
+
+    def test_venues_json_gives_the_card_the_roles_of_the_off_twins_card(self) -> None:
+        roles = json.loads((DV / "venues.json").read_text(encoding="utf-8"))["roles"]
+        self.assertIn(ON_PACE_CARD, roles, "an unnamed card takes defaultRole (supplementary) on both venues and could supply no acceptance evidence")
+        self.assertEqual(roles[ON_PACE_CARD], roles[load(OFF_REL)["card"]])
+        self.assertEqual(roles[ON_PACE_CARD], roles[load(ON_REL)["card"]])
 
 
 if __name__ == "__main__":
