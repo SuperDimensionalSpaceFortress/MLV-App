@@ -91,6 +91,38 @@ TEST(CorruptFramePlayback, R1_DamagedIndexKeepsEveryGoodFrameAtItsIndex)
     }
 }
 
+// R1, r1 adversary A1/A2: two damaged headers around one good frame (C5 on 4 and 6) keep good frame 5, and a lost
+// FIRST frame (C5 on 0) keeps every later frame at its own index.
+TEST(CorruptFramePlayback, R1_DamageAroundAGoodFrameAndALeadingLossKeepIndices)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    struct Case
+    {
+        std::vector<uint64_t> lost;
+        const char *stem;
+    };
+    const Case cases[] = { { { 4, 6 }, "C5_4_6" }, { { 0 }, "C5_0" } };
+    for( const Case &c : cases )
+    {
+        MlvPipelineFixture fixture;
+        std::fprintf( stderr, "R1 %s\n", c.stem );
+        ASSERT_TRUE( openDamaged( &fixture, ws.buildMany( Damage::C5_HeaderZeroed, c.lost, c.stem ) ) );
+        ASSERT_EQ( (uint64_t)16, getMlvFrames( fixture.video() ) );
+        ASSERT_EQ( (int64_t)c.lost.size(), mlvBadFrameCount( fixture.video() ) );
+        for( uint64_t i = 0; i < 16; ++i )
+        {
+            bool lost = false;
+            for( uint64_t k : c.lost ) lost = lost || k == i;
+            ASSERT_EQ( lost ? 1 : 0, mlvFrameIsKnownBad( fixture.video(), i ) );
+            if( lost ) continue;
+            uint64_t hash = 0;
+            ASSERT_EQ( 0, corrupt_clip::decodedHash( fixture.video(), i, &hash ) );
+            ASSERT_EQ( ws.cleanHashes()[i], hash );
+        }
+    }
+}
+
 // R1, C6a/C6b: a truncated tail opens, and every whole frame before the cut keeps its index and its hash.
 TEST(CorruptFramePlayback, R1_TruncatedTailOpens)
 {
@@ -304,8 +336,10 @@ TEST(CorruptFramePlayback, R6_NoDecoderLeakPerBadFrame)
     ASSERT_EQ( before, lj92_live_handles_for_testing() );
 }
 
-// R8 (MAPP): a v3 MAPP of a damaged clip is ignored and the clip is walked again; a v4 MAPP round-trips the
-// placeholder (BAD from the load, the index unchanged).
+// R8 (MAPP): MAPP_VERSION is 4; a v3 MAPP of a damaged clip is ignored and the clip is walked again. r1 adversary A8:
+// a v4 MAPP that holds placeholders (saved for a damaged clip) is not trusted either -- nothing binds the sidecar to
+// the source bytes and a restored clip must not inherit a lost slot -- so the clip is walked again (the walk gives
+// the same index); a clean clip's v4 MAPP still loads without a walk.
 TEST(CorruptFramePlayback, R8_MappV4RoundTripsPlaceholdersAndV3IsIgnored)
 {
     Workspace ws;
@@ -326,11 +360,25 @@ TEST(CorruptFramePlayback, R8_MappV4RoundTripsPlaceholdersAndV3IsIgnored)
     {
         MlvPipelineFixture loaded;
         ASSERT_TRUE( openDamaged( &loaded, clip ) );
-        ASSERT_EQ( (uint32_t)0, loaded.video()->index_damage_regions );   // from the MAPP: no walk ran
+        ASSERT_TRUE( loaded.video()->index_damage_regions >= 1 );   // the placeholder MAPP was refused: walked again
         ASSERT_EQ( walkedFrames, getMlvFrames( loaded.video() ) );
         ASSERT_EQ( walkedDigest, corrupt_clip::indexDigest( loaded.video(), false ) );
         ASSERT_EQ( 1, mlvFrameIsKnownBad( loaded.video(), 6 ) );
         ASSERT_EQ( (int64_t)1, mlvBadFrameCount( loaded.video() ) );
+    }
+    {
+        // A clean clip's v4 MAPP loads (no walk: no damage counted) and indexes exactly as the walk does.
+        const std::string cleanClip = ws.buildMany( Damage::C1_SoiOverwritten, {}, "clean_for_mapp" );
+        int cleanCode = MLV_ERR_NONE;
+        mlvObject_t *cleanWriter =
+            initMlvObjectWithClip( const_cast<char *>( cleanClip.c_str() ), MLV_OPEN_MAPP, &cleanCode, error );
+        ASSERT_EQ( MLV_ERR_NONE, cleanCode );
+        const uint64_t cleanDigest = corrupt_clip::indexDigest( cleanWriter, false );
+        freeMlvObject( cleanWriter );
+        MlvPipelineFixture cleanLoaded;
+        ASSERT_TRUE( openDamaged( &cleanLoaded, cleanClip ) );
+        ASSERT_EQ( cleanDigest, corrupt_clip::indexDigest( cleanLoaded.video(), false ) );
+        ASSERT_EQ( (int64_t)0, mlvBadFrameCount( cleanLoaded.video() ) );
     }
 
     // A v3 MAPP (what the old walk saved for this clip) is ignored: the clip is walked again.
@@ -413,6 +461,12 @@ TEST(CorruptFramePlayback, R9_DamagedClipExportsThroughTheExistingPerFramePath)
         ASSERT_TRUE( result.success );
         ASSERT_EQ( 16, result.framesExported + result.framesSkipped );
         ASSERT_TRUE( result.framesExported >= 15 );
+        if( cls == Damage::C5_HeaderZeroed )
+        {
+            // r1 adversary A6: the placeholder is refused and SKIPPED, never exported as a copy of frame 5.
+            ASSERT_EQ( 1, result.framesSkipped );
+            ASSERT_EQ( 15, result.framesExported );
+        }
     }
 }
 

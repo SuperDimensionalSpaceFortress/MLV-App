@@ -2293,6 +2293,7 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
          * decoded once (at most one retry). If that fails too the slot is zeroed: a stale slot is never shown as a
          * new frame. */
         const uint32_t sourceFrame = sourceFrameFor( entry.request.frameNumber );
+        slot.rawImage16SourceFrame = sourceFrame;
         slot.reconProvenance.acquisitionSucceeded =
             getMlvRawFrameUint16( m_pMlvObject,
                                   sourceFrame,
@@ -2304,6 +2305,7 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
             {
                 slot.reconProvenance.acquisitionSucceeded =
                     getMlvRawFrameUint16( m_pMlvObject, substitute, slot.rawImage16.data() ) == 0;
+                slot.rawImage16SourceFrame = substitute;
             }
             if( !slot.reconProvenance.acquisitionSucceeded )
             {
@@ -2687,9 +2689,11 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                                 .arg( llrpGpuPlaybackReconLastRunRcForTesting() );
                         if( reducedRc < 0 )
                         {
-                            (void)getMlvRawFrameUint16( m_pMlvObject,
-                                                        sourceFrameFor( entry.request.frameNumber ),
-                                                        slot.rawImage16.data() );
+                            slot.rawImage16SourceFrame = sourceFrameFor( entry.request.frameNumber );
+                            slot.reconProvenance.acquisitionSucceeded =
+                                getMlvRawFrameUint16( m_pMlvObject,
+                                                      slot.rawImage16SourceFrame,
+                                                      slot.rawImage16.data() ) == 0;
                         }
                     }
                 }
@@ -2775,9 +2779,11 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                         {
                             /* The full-res fixes already ran in place: start the
                              * full-resolution recon from a fresh decode. */
-                            (void)getMlvRawFrameUint16( m_pMlvObject,
-                                                        sourceFrameFor( entry.request.frameNumber ),
-                                                        slot.rawImage16.data() );
+                            slot.rawImage16SourceFrame = sourceFrameFor( entry.request.frameNumber );
+                            slot.reconProvenance.acquisitionSucceeded =
+                                getMlvRawFrameUint16( m_pMlvObject,
+                                                      slot.rawImage16SourceFrame,
+                                                      slot.rawImage16.data() ) == 0;
                         }
                     }
                 }
@@ -4762,7 +4768,18 @@ void RenderFrameThread::drawFrame( int slotIndex,
     /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: every core render below (raw float for the GPU bilinear/AMaZE uploads,
      * debayered-16, the inline reduced recon, processed-8 from raw16 / reconned raw16 / scaled) reads the SOURCE
      * frame; the slot (slot.frameNumber), ReadyFrame and presentation keep the requested one. */
-    const uint32_t frameNumber = sourceFrameFor( slot.frameNumber );
+    uint32_t resolvedSourceFrame = sourceFrameFor( slot.frameNumber );
+    bool badFrameRedrawn = false;
+bad_frame_redraw:
+    const uint32_t frameNumber = resolvedSourceFrame;
+    /* r1 adversary A4: the worker's raw is consumed only when it decoded successfully AND from this very source
+     * frame; otherwise this draw renders the source itself (no zeroed or foreign pixels under a good frame's key). */
+    if( decodedRawFrame
+        && ( !slot.reconProvenance.acquisitionSucceeded || slot.rawImage16SourceFrame != frameNumber ) )
+    {
+        decodedRawFrame = nullptr;
+        decodedRawFrameAlreadyReconned = false;
+    }
     const OutputMode outputMode = slot.outputMode;
     const bool useGpuBilinearDebayer = m_activeUseGpuBilinearDebayer;
     const bool useGpuAmazeDebayer = m_activeUseGpuAmazeDebayer;
@@ -5292,7 +5309,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
         mlv_stage_timing_note_elapsed(outputMode == OutputProcessed8
                                           ? "render_thread_draw"
                                           : "render_thread_draw16_debayered",
-                                      frameNumber,
+                                      slot.frameNumber,   /* r1 A11: telemetry keeps the requested frame */
                                       0.0);
     }
     else if ( outputMode == OutputProcessed16 && !slot.rawImage16.empty() )
@@ -5306,7 +5323,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
         slot.dualIsoPreviewHistogramMs = llrpGetLastDualIsoPreviewHistogramMilliseconds();
         slot.dualIsoPreviewRegressionMs = llrpGetLastDualIsoPreviewRegressionMilliseconds();
         slot.dualIsoPreviewRowscaleMs = llrpGetLastDualIsoPreviewRowscaleMilliseconds();
-        mlv_stage_timing_note("render_thread_draw16", frameNumber, render_start);
+        mlv_stage_timing_note("render_thread_draw16", slot.frameNumber, render_start);
     }
     else if ( outputMode == OutputDebayered16 && !slot.rawImage16.empty() )
     {
@@ -5774,7 +5791,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
                 QStringLiteral("gpu_amaze_debayer_total_ms"),
                 gpuAmazeTiming.totalMs );
         }
-        mlv_stage_timing_note("render_thread_draw16_debayered", frameNumber, render_start);
+        mlv_stage_timing_note("render_thread_draw16_debayered", slot.frameNumber, render_start);
     }
     else if( !slot.rawImage8.empty() )
     {
@@ -5874,7 +5891,23 @@ void RenderFrameThread::drawFrame( int slotIndex,
         slot.dualIsoPreviewHistogramMs = llrpGetLastDualIsoPreviewHistogramMilliseconds();
         slot.dualIsoPreviewRegressionMs = llrpGetLastDualIsoPreviewRegressionMilliseconds();
         slot.dualIsoPreviewRowscaleMs = llrpGetLastDualIsoPreviewRowscaleMilliseconds();
-        mlv_stage_timing_note("render_thread_draw", frameNumber, render_start);
+        mlv_stage_timing_note("render_thread_draw", slot.frameNumber, render_start);
+    }
+
+    /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r1 adversary A3: this draw's own decode found the source frame bad (it
+     * was UNKNOWN when resolved, so its picture is the zeroed failure image). Re-resolve and render the substitute
+     * once, so a first visit to a bad frame (play or seek) shows the held frame, never black. */
+    if( !badFrameRedrawn && m_pMlvObject && mlvFrameIsKnownBad( m_pMlvObject, frameNumber ) )
+    {
+        const uint32_t substitute = sourceFrameFor( slot.frameNumber );
+        if( substitute != frameNumber )
+        {
+            badFrameRedrawn = true;
+            resolvedSourceFrame = substitute;
+            decodedRawFrame = nullptr;
+            decodedRawFrameAlreadyReconned = false;
+            goto bad_frame_redraw;
+        }
     }
 
     {

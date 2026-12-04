@@ -506,6 +506,9 @@ private:
     {
         std::vector<uint8_t> rawImage8;
         std::vector<uint16_t> rawImage16;
+        /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r1 A4: the frame rawImage16 was decoded from (the request's source
+         * at decode time); drawFrame consumes the slot only while that is still the source and the decode succeeded. */
+        uint32_t rawImage16SourceFrame = 0;
         std::vector<uint8_t> playbackScaledImage8;
         uint32_t frameNumber = 0;
         uint64_t requestSerial = 0;

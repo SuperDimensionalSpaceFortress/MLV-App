@@ -17747,6 +17747,7 @@ void MainWindow::deleteSession()
     m_fileLoaded = false;
     m_dontDraw = true;
     updatePlaybackInfoLabel();   // LOOK-LABEL-PLAYBACK-INFO-1: no clip, no info
+    refreshBadFrameIndicators( true );   // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r1 A13: no clip, no ticks or text
 
     //Set Labels black
     ui->labelScope->setScope( NULL, 0, 0, false, false, ScopesLabel::None );
@@ -19032,12 +19033,6 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 .arg( totalFrames ) );
         return;
     }
-    {
-        // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: analyse the frame the viewer shows; a known-bad frame resolves to the
-        // previous good one (never decoded here).
-        const int64_t source = mlvResolveDisplayFrame( m_pMlvObject, static_cast<uint64_t>( analysisFrame ) );
-        if( source >= 0 ) analysisFrame = static_cast<int>( source );
-    }
     m_lastLookAssistAnalysisFrame = analysisFrame;
     m_lastLookAssistAnalysisAutoReason =
         QString::fromLatin1(
@@ -19073,6 +19068,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 .arg( m_lastLookAssistAnalysisAutoReason )
                 .arg( static_cast<qulonglong>(
                     m_lastLookAssistAnalysisAutoSampleCount ) ) );
+    }
+    {
+        // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: analyse the frame the viewer shows; a known-bad frame resolves to the
+        // previous good one (never decoded here). r1 adversary A11: after the settled check, which compares the
+        // REQUESTED frame with the last presented request.
+        const int64_t source = mlvResolveDisplayFrame( m_pMlvObject, static_cast<uint64_t>( analysisFrame ) );
+        if( source >= 0 ) analysisFrame = static_cast<int>( source );
     }
 
     // Keep the technical raw fix in sync with the auto look.
@@ -29284,8 +29286,10 @@ void MainWindow::notePlaybackSmokePresentedFrame(
     m_playbackSmokeLastPresentedTime = now;
     m_playbackSmokeLastPresentedFrame = static_cast<int>( displayFrame );
     ++m_playbackSmokePresentedFrames;
-    // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: a present whose requested frame is known bad showed the substitute.
-    if( m_pMlvObject && mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( displayFrame ) ) )
+    // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: a present whose requested frame is known bad showed a substitute (r1
+    // adversary A3: only when one exists; an all-bad clip has none to count).
+    if( m_pMlvObject && mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( displayFrame ) )
+        && mlvResolveDisplayFrame( m_pMlvObject, static_cast<uint64_t>( displayFrame ) ) >= 0 )
         ++m_badFramesSkippedThisPlay;
     // REFERENCE-FRAME-PRESENTED-COUNT-LOOP-EXIT-1 r8: the distinct source frames of the pinned window shown, which the pinned
     // capture's stop and its exit-11 check both count. The pinned window is the frames Play presents, from the frame after the
@@ -37171,10 +37175,19 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
 //Draw the frame when render thread is ready
 void MainWindow::refreshBadFrameIndicators( bool force )
 {
-    if( !m_pMlvObject || !m_fileLoaded ) return;
-    // A new clip (every load bumps m_lookAssistAsyncGeneration): forget the last clip's frames and say what the open
-    // found in the index.
-    const uint64_t clipGeneration = static_cast<uint64_t>( m_lookAssistAsyncGeneration.load() );
+    if( !m_pMlvObject || !m_fileLoaded )
+    {
+        // r1 adversary A13: no clip (closed session, new session): the strip and this indicator's text go away.
+        if( m_badFrameTickStrip ) m_badFrameTickStrip->hide();
+        if( !m_badFrameStatusText.isEmpty() && statusBar()->currentMessage() == m_badFrameStatusText )
+            statusBar()->clearMessage();
+        m_badFrameStatusText.clear();
+        m_badFrameIndicatorClipGeneration = ~0ull;
+        return;
+    }
+    // A new clip: forget the last clip's frames and say what the open found in the index. r1 adversary A7: keyed on
+    // the clip lifecycle generation, which only a clip change moves (a Look Assist toggle does not).
+    const uint64_t clipGeneration = static_cast<uint64_t>( m_clipLifecycleBarrier.generation() );
     if( clipGeneration != m_badFrameIndicatorClipGeneration )
     {
         m_badFrameIndicatorClipGeneration = clipGeneration;
@@ -37199,6 +37212,10 @@ void MainWindow::refreshBadFrameIndicators( bool force )
         && cutOut == m_badFrameIndicatorCutOut && total == m_badFrameIndicatorTotal
         && sliderWidth == m_badFrameIndicatorWidth )
     {
+        // r1 adversary A13: a timed notice that replaced this text and then expired leaves the bar empty; show the
+        // indicator again (another notice still on screen is left alone).
+        if( !m_badFrameStatusText.isEmpty() && statusBar()->currentMessage().isEmpty() )
+            statusBar()->showMessage( m_badFrameStatusText, 0 );
         return;
     }
     const bool countChanged = badCount != m_badFrameIndicatorCount;
