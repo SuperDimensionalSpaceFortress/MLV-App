@@ -16,6 +16,7 @@ Offline only (the runner tests reuse test_venue_lease_batch.py's fakes and seams
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -1244,8 +1245,17 @@ class ThermalGateRunnerTests(unittest.TestCase):
         nat = str(native).replace("'", "''")
         r = self._run_wrapped(args, e, f"Set-Location -LiteralPath '{loc}'; [Environment]::CurrentDirectory = '{nat}';")
         self.assertNotIn("-ThermalClockSeamFile is an offline test seam", r.stderr, r.stdout + r.stderr)
-        self.assertIn(f"legScript={stub}", self.log(), "the logged (and launched) leg is the absolute stub path, resolved against the PowerShell location")
-        self.assertNotIn(str(native), self.log())
+        # r3 (hosted CI run 47439802590, windows heavy 20/23): the runner's TEMP is the 8.3 name C:\Users\RUNNER~1\..., and PowerShell's Set-Location keeps the long
+        # spelling, so the stub resolved against it is logged as C:\Users\runneradmin\... . Both name one file: the logged path is compared as a path (canonical_path),
+        # never as the literal Python spelled. The native copy is refused the same way (a literal check on its short spelling passed whatever the log held).
+        log = self.log()
+        logged = re.findall(r"\blegScript=(.+?) umRunScript=", log)
+        self.assertEqual(len(logged), 1, log)
+        self.assertTrue(Path(logged[0]).is_absolute(), f"the logged leg is not an absolute path: {logged[0]!r}")
+        self.assertEqual(canonical_path(logged[0]), canonical_path(stub), "the logged (and launched) leg is the stub, resolved against the PowerShell location")
+        self.assertNotEqual(canonical_path(logged[0]), canonical_path(native / stub.name), "the native-directory copy was logged (and launched)")
+        for spelling in {str(native), str(Path(os.path.realpath(native)))}:
+            self.assertNotIn(spelling.lower(), log.lower(), f"the native directory appears in the log as {spelling!r}")
 
     def test_virtual_thermal_clock_r2_adversary_a3_a_callers_alias_never_answers_the_identity_check(self) -> None:
         # adversary-899ce200 A3: a caller's Set-Alias Test-IsProductionScript <a function returning $false> admitted the seam with the production scripts. Shown on a mirrored tree whose
