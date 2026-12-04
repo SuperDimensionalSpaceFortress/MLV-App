@@ -6295,11 +6295,15 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
                       {"name": f"control_intmax_{short}", "macro": macro, "want": "undefined",
                        "text": f'#define {macro} "x"\n#if 9223372036854775807\n#undef {macro}\n#endif\n'},
                       {"name": f"control_paren_zero_{short}", "macro": macro, "want": "defined", "text": f'#define {macro} "x"\n#if ( 000 )\n#undef {macro}\n#endif\n'}]
-            cases += [{"name": f"control_toolchain_include_keeps_defined_{short}", "macro": macro, "want": "defined",
+            # (r7, adversary 7ee5e759 A1: the exception holds only before the header touches the macro, so the three rows that kept a touched state now read
+            # 'undecidable', and the untouched row is the control; test_s7 carries the rest)
+            cases += [{"name": f"r7_toolchain_include_after_define_{short}", "macro": macro, "want": "undecidable",
                        "text": f'#define {macro} "x"\n#include <stdio.h>\n#  include <windows.h>\n'},
-                      {"name": f"control_toolchain_include_keeps_undefined_{short}", "macro": macro, "want": "undefined",
+                      {"name": f"r7_toolchain_include_after_undef_{short}", "macro": macro, "want": "undecidable",
                        "text": f'#undef {macro}\n#include <omp.h>\n#ifdef DVE_W\n#include <time.h>\n#endif\n'},
-                      {"name": f"control_toolchain_include_keeps_stack_{short}", "macro": macro, "want": "defined",
+                      {"name": f"control_toolchain_include_untouched_{short}", "macro": macro, "want": "undefined",
+                       "text": '#include <omp.h>\n#ifdef DVE_W\n#include <time.h>\n#endif\n'},
+                      {"name": f"r7_toolchain_include_inside_push_pop_{short}", "macro": macro, "want": "undecidable",
                        "text": f'#define {macro} "x"\n#pragma push_macro("{macro}")\n#include <stdint.h>\n#undef {macro}\n#pragma pop_macro("{macro}")\n'},
                       {"name": f"a1_quoted_toolchain_name_{short}", "macro": macro, "want": "undecidable", "text": f'#define {macro} "x"\n#include "stdio.h"\n'},
                       {"name": f"a1_other_angle_name_{short}", "macro": macro, "want": "undecidable", "text": f'#define {macro} "x"\n#include <StageTiming.h>\n'},
@@ -6436,6 +6440,83 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         for c in prop:
             allowed = {"undecidable", c["gcc"]} if "gcc" in c else {"undecidable", "defined", "undefined"}
             self.assertIn(got[c["name"]], allowed, f"{c['name']}: the reader decided against gcc: {c['text']!r} including {c['inc']!r}")
+
+    def test_s7_adversary_7ee5e759_a1_a_toolchain_name_never_keeps_a_state_the_header_already_set(self) -> None:
+        """adversary r7 7ee5e759 A1: with CPATH naming a directory whose stdio.h defines M, the real header plus '#undef M' / '#include <stdio.h>' read 'undefined'
+        (the toolchain exception goes by file name alone) though gcc, which resolves <stdio.h> to that file, defines M. A toolchain include now leaves the macro
+        alone only while the header has not touched it -- no live or undecided #define / #undef / push_macro / pop_macro of it yet; after a touch, any include
+        makes it 'undecidable', its push stack untrusted and later text unsettling, until a live #define / #undef decides it again. The boundary is kept on
+        purpose and pinned below: before the first touch, a toolchain name in angle brackets is the toolchain's own file, as a -D / -U / -include on the build's
+        command line is outside the header's bytes too; without it every older header, which only includes, would read 'unknown' and never 'older'.
+        Property (FIX-ROUND-CLASS-SWEEP-1 item 4): 30 seeded headers that touch M, then mix define / undef / push / pop / '#include <stdio.h>', each with its own
+        generated shadow stdio.h on CPATH, against `gcc -E -dM -std=c99`: the reader is gcc's answer or 'undecidable', and decided when the last operation is a
+        #define / #undef."""
+        import os
+        import random
+        dual, pipe, render = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED", "MLV_STAGE_EXPORT_PIPE_WRITE", "MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER"
+        real = (ROOT / "src" / "debug" / "StageTiming.h").read_text(encoding="utf-8")
+        cases = []
+        for macro, short in ((dual, "dual"), (render, "render"), (pipe, "pipe")):
+            inc ="#include <stdio.h>\n"
+            push, pop = f'#pragma push_macro("{macro}")\n', f'#pragma pop_macro("{macro}")\n'
+            rows = [("a1_adversary", real + f"\n#undef {macro}\n{inc}", "undecidable"),
+                    ("a1_undef_then_include", f"#undef {macro}\n{inc}", "undecidable"),
+                    ("a1_define_then_include", f'#define {macro} "x"\n{inc}', "undecidable"),
+                    ("a1_undecided_touch_then_include", f"#ifdef DVE_X\n#undef {macro}\n#endif\n{inc}", "undecidable"),
+                    ("a1_include_in_undecided_branch", f"#undef {macro}\n#ifdef DVE_X\n{inc}#endif\n", "undecidable"),
+                    ("a1_push_then_include_then_pop", f'{push}{inc}#define {macro} "x"\n{pop}', "undecidable"),
+                    ("a1_pop_is_a_touch", f'#define {macro} "x"\n{push}#undef {macro}\n{pop}{inc}', "undecidable"),
+                    ("a1_text_after_a_touched_include", f'#define {macro} "x"\n{inc}#undef {macro}\nDVE_RESTORE\n', "undecidable"),
+                    ("a1_ifdef_of_the_macro_after_include", f'#define {macro} "x"\n{inc}#ifndef {macro}\n#undef {macro}\n#else\n#undef {macro}\n#endif\n', "undecidable"),
+                    ("control_define_after_include", f'#undef {macro}\n{inc}#define {macro} "x"\n', "defined"),
+                    ("control_undef_after_include", f'#define {macro} "x"\n{inc}#undef {macro}\n', "undefined"),
+                    ("control_include_in_dead_branch", f'#define {macro} "x"\n#if 0\n{inc}#endif\n', "defined"),
+                    ("control_dead_touch_is_no_touch", f"#if 0\n#undef {macro}\n#endif\n{inc}", "undefined"),
+                    ("boundary_include_only_header_is_older", f"{inc}#include <windows.h>\nint dve;\n", "undefined"),
+                    ("boundary_include_then_define", f'{inc}#define {macro} "x"\nint dve;\n', "defined"),
+                    ("boundary_another_macro_is_no_touch", f"#undef DVE_OTHER\n#undef {macro}_X\n{inc}", "undefined")]
+            cases += [{"name": f"{n}_{short}", "macro": macro, "want": w, "text": t} for n, t, w in rows]
+            cases.append({"name": f"control_real_header_{short}", "macro": macro, "want": "defined" if re.search(rf"^#define {macro}\b", real, re.M) else "undefined", "text": real})
+        rng = random.Random(202612040)
+        ops = {"define": f'#define {dual} "m"\n', "undef": f"#undef {dual}\n", "include": "#include <stdio.h>\n",
+               "push": f'#pragma push_macro("{dual}")\n', "pop": f'#pragma pop_macro("{dual}")\n'}
+        prop = []
+        for i in range(30):
+            seq = [rng.choice(["define", "undef", "push"])] + [rng.choice(list(ops)) for _ in range(rng.randint(1, 5))]
+            if "include" not in seq:
+                seq.insert(rng.randint(1, len(seq)), "include")
+            shadow = rng.choice([f'#define {dual} "i"\n', f"#undef {dual}\n", "", f'#pragma pop_macro("{dual}")\n', f'#pragma push_macro("{dual}")\n#undef {dual}\n',
+                                 f'#pragma push_macro("{dual}")\n#define {dual} "i"\n'])
+            prop.append({"name": f"s{i:02d}", "macro": dual, "shadow": shadow, "seq": seq, "text": "".join(ops[o] for o in seq)})
+        with tempfile.TemporaryDirectory() as d:
+            gcc = shutil.which("gcc")
+            if gcc:
+                adversary = dict(cases[0], shadow=f'#include_next <stdio.h>\n#define {dual} "llrawproc_dual_iso_applied"\n')
+                for c in prop + [adversary]:
+                    sub = Path(d) / c["name"]
+                    sub.mkdir()
+                    (sub / "stdio.h").write_bytes(c["shadow"].encode())
+                    src = Path(d) / f"{c['name']}.main.h"
+                    src.write_bytes(c["text"].encode())
+                    out = subprocess.run([gcc, "-E", "-dM", "-std=c99", "-x", "c", str(src)], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                         env=dict(os.environ, CPATH=str(sub)))
+                    if out.returncode == 0:
+                        c["gcc"] = "defined" if re.search(rf"^#define {dual}(?![A-Za-z0-9_$])", out.stdout, re.M) else "undefined"
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases + prop), encoding="utf-8")
+            proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n"
+                                      "foreach ($c in (Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json)) {\n"
+                                      "    $o[$c.name] = & $m { param($t, $mac) Get-DvRenderPipeMarkerState -Text $t -Macro $mac } ([string]$c.text) ([string]$c.macro)\n"
+                                      "}\n$o | ConvertTo-Json -Compress", DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual({c["name"]: got[c["name"]] for c in cases}, {c["name"]: c["want"] for c in cases}, {c["name"]: c["text"][-160:] for c in cases})
+        if gcc:
+            self.assertEqual(adversary.get("gcc", "defined"), "defined", "gcc no longer resolves <stdio.h> through CPATH, so the property below proves nothing")
+        for c in prop:
+            allowed = {"undecidable", c["gcc"]} if "gcc" in c else {"undecidable", "defined", "undefined"}
+            self.assertIn(got[c["name"]], allowed, f"{c['name']}: the reader decided against gcc: {c['text']!r} with stdio.h {c['shadow']!r}")
+            if c["seq"][-1] in ("define", "undef"):
+                self.assertEqual(got[c["name"]], "defined" if c["seq"][-1] == "define" else "undefined", c["text"])
 
     # ---- r2: adversary r1b 1d41caaa A1 (hub ruling 20261202T1848Z option (a)): the earlier-decode set-aside applies only to a log that carries the applied signal
     S2_BASE_READER = "97f01e8b06668c5b7cc5a9edca686002cea14192"   # the PR base: the reader before this card, which has no earlier-decode logic at all

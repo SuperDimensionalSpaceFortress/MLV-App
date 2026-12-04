@@ -6249,6 +6249,7 @@ function Get-DvRenderPipeMarkerState {
     # model never reads it, so a live or undecided #include / #include_next / #import makes every settled name 'undecidable', and the include-guard rule stops
     # holding for a name the header has not touched, which the file may have defined)
     $included = $false
+    $touched = $false   # (r7, adversary 7ee5e759 A1: a live or undecided directive of this header has already named the macro; see the include branch)
     for ($i = 0; $i -lt $directives.Count; $i++) {
         $dir = $directives[$i][0]; $arg = $directives[$i][1]
         $live = 'on'
@@ -6283,8 +6284,8 @@ function Get-DvRenderPipeMarkerState {
             if ($live -ceq 'off') { continue }
             $included = $true
             $toolchain = '\A<(?:assert|complex|ctype|errno|fenv|float|inttypes|iso646|limits|locale|math|setjmp|signal|stdarg|stdbool|stddef|stdint|stdio|stdlib|string|tgmath|time|wchar|wctype|omp|windows)\.h>\z'
-            $inert = ($Macro.StartsWith('MLV_', [StringComparison]::Ordinal) -and $arg -cmatch $toolchain)
-            foreach ($kk in @($known.Keys)) { if (-not ($inert -and $kk -ceq $Macro)) { $known[$kk] = 'undecidable' } }
+            $inert = (-not $touched -and $Macro.StartsWith('MLV_', [StringComparison]::Ordinal) -and $arg -cmatch $toolchain)
+            foreach ($kk in @($known.Keys)) { $known[$kk] = 'undecidable' }   # ($known holds no entry for an untouched macro, so an inert include adds none)
             # (r6, adversary ad6c705b A1: the file may define, undefine, push or pop the macro itself -- '#undef M' / '#include "StageTiming.h"' read 'undefined'
             # though gcc defines M, and a pop inside the file consumed the saved entry a later pop restored -- so the macro is 'undecidable' and its push stack is
             # not trusted from here on; a later live #define / #undef still decides. '#undef M' before the include is a no-op on an undefined M, so the same holds
@@ -6292,6 +6293,11 @@ function Get-DvRenderPipeMarkerState {
             # omp.h and windows.h, the only ones any StageTiming.h revision includes -- for a project MLV_ macro: no toolchain header names MLV_, and this repo
             # tracks no file of those names that a -I path could put in front of the toolchain's (test_s6 pins both). A quoted name, any other name, or a
             # macro-expanded include still unsettles the macro.)
+            # (r7, adversary 7ee5e759 A1: the exception goes by file name, and a CPATH directory outside the repo can shadow <stdio.h> with a file that defines M, so
+            # '#undef M' / '#include <stdio.h>' kept a stale 'undefined'. It now holds only until the header touches the macro -- a live or undecided #define /
+            # #undef / push_macro / pop_macro -- because all it exists for is the includes that stand before the stage defines, or in an older header that has none;
+            # it never keeps a state the header set. Boundary: before the first touch such a name is the toolchain's own file, since a shadow there, like a -D / -U /
+            # -include on the command line, is the build's environment and not in the header's bytes.)
             if (-not $inert) { $state = 'undecidable'; $known[$Macro] = 'undecidable'; $poisoned = $true; $opaque = $true }
         }
         elseif ($dir -ceq 'define' -or $dir -ceq 'undef') {
@@ -6300,6 +6306,7 @@ function Get-DvRenderPipeMarkerState {
                 $known[$dn.Groups[1].Value] = $(if ($live -ceq 'unknown') { 'undecidable' } elseif ($dir -ceq 'define') { 'defined' } else { 'undefined' })
             }
             if ($arg -cmatch ('^' + $Macro + $idEnd)) {
+                if ($live -cne 'off') { $touched = $true }
                 if ($live -ceq 'on') { $state = $(if ($dir -ceq 'define') { 'defined' } else { 'undefined' }) }
                 elseif ($live -ceq 'unknown') { $state = 'undecidable' }
             }
@@ -6318,6 +6325,7 @@ function Get-DvRenderPipeMarkerState {
             if (-not $pm.Success) { return 'undecidable' }
             # (r5, adversary ce30aebe A1: a pop of another name may restore that name, so a later '#ifdef' / '#ifndef' of it is not decided)
             if ($pm.Groups[2].Value -cne $Macro) { if ($pm.Groups[1].Value -ceq 'pop_macro') { $known[$pm.Groups[2].Value] = 'undecidable' }; continue }
+            $touched = $true
             if ($live -ceq 'unknown') { $state = 'undecidable'; $poisoned = $true; $known[$Macro] = 'undecidable'; continue }
             if ($pm.Groups[1].Value -ceq 'push_macro') { $pushed.Add($state) }
             elseif ($poisoned -or $pushed.Count -eq 0) { $state = 'undecidable'; if ($pushed.Count -gt 0) { $pushed.RemoveAt($pushed.Count - 1) } }
