@@ -669,7 +669,36 @@ function Get-DescendantProcessIdentities {
 # by an older process is never adopted); a branch whose read failed, or whose rows lack that evidence, loses only its own unverified
 # descendants, its siblings stay tracked. The held root needs no provider re-read: its start comes from the held handle (or the verified
 # marker); an unpinned root, or a snapshot whose row for the root pid contradicts it, fails closed (nothing new is tracked).
-function Get-AgentUtcNow { return [DateTime]::UtcNow }
+function Get-AgentUtcNow {
+    # r1 fix (adversary A4): MONOTONIC. Anchored once to the wall clock, then advanced by a Stopwatch, so a wall-clock step never stretches or
+    # shrinks the job cutoff, the slice budget or a read's bound measured on it.
+    if ($null -eq $script:AgentUtcAnchor) { $script:AgentUtcAnchor = [pscustomobject]@{ utc = [DateTime]::UtcNow; sw = [Diagnostics.Stopwatch]::StartNew() } }
+    return $script:AgentUtcAnchor.utc.Add($script:AgentUtcAnchor.sw.Elapsed)
+}
+
+function Get-AgentWallUtcNow { return [DateTime]::UtcNow }   # the wall clock, for mapping an OS wall time (a process ExitTime) onto Get-AgentUtcNow
+
+function ConvertTo-AgentMonotonicUtc {
+    # A wall-clock instant just observed (an exit time) on Get-AgentUtcNow's clock: now minus how long ago it was on the wall clock (never in
+    # the future). A wall step inside that short interval is the one residual error.
+    param([DateTime]$WallUtc)
+    $ago = (Get-AgentWallUtcNow) - $WallUtc
+    if ($ago -lt [TimeSpan]::Zero) { $ago = [TimeSpan]::Zero }
+    return (Get-AgentUtcNow) - $ago
+}
+
+function Get-JobMonitorLeaseCutoff {
+    # r1 fix (adversary A7): the instant, on Get-AgentUtcNow's clock, at which Get-LeaseBatchJobStop's lease-end stop falls due for a batch job
+    # (its floored remainder reaches LeaseBatchJobGuardSec, i.e. less than guard+1 s left before until=), or $null when no batch lease bounds it.
+    # The demotion bound (renew gap) is not projected here; it is re-checked by every gate's cutoff re-read.
+    param($Admission, $Lease)
+    try {
+        if ($null -eq $Admission -or $null -eq $Admission.leaseBatch -or $null -eq $Lease -or $null -eq $Lease.active) { return $null }
+        $remSec = [double]$Lease.active.until - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0 - ([double]$script:LeaseBatchJobGuardSec + 1.0)
+        return (Get-AgentUtcNow).AddSeconds($remSec)
+    }
+    catch { return $null }
+}
 
 function Get-JobMonitorCensusLimits {
     # snapshotBoundMs: one snapshot sample must complete this soon after it started, or it is late. sliceBudgetMs: a slice's whole census
@@ -739,7 +768,8 @@ function Get-SnapshotDescendantIdentities {
             if ($byParent.ContainsKey($f.pid)) {
                 $f.kids = @(foreach ($r in $byParent[$f.pid]) {
                     $id = ConvertTo-MonitorIdentity -Row $r
-                    if ($null -eq $id -or $id.startEpochMs -lt ($f.startMs - $tol)) { $withheld++; continue }
+                    # r1 fix (adversary A3): no tolerance between a parent and a child: a child older than its parent is a reused pid.
+                    if ($null -eq $id -or $id.startEpochMs -lt $f.startMs) { $withheld++; continue }
                     if (-not $visited.Add($id.processId)) { continue }
                     $id
                 })
@@ -794,11 +824,14 @@ function Stop-MonitorSnapshotSample {
 function Get-MonitorChildRows {
     # The filtered fallback's one read: the children of one parent, with the identity fields projected. Never throws.
     param([Parameter(Mandatory = $true)][int]$ParentProcessId, [int]$OperationTimeoutSec = 5)
+    # r1 fix (adversary A3): the parent's own row comes back in the same read (parent = $null when the pid is gone).
     try {
-        $rows = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$ParentProcessId" -Property ProcessId, ParentProcessId, CreationDate, ExecutablePath -OperationTimeoutSec $OperationTimeoutSec -ErrorAction Stop)
-        return [pscustomobject]@{ ok = $true; rows = $rows; why = $null }
+        $all = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$ParentProcessId OR ProcessId=$ParentProcessId" -Property ProcessId, ParentProcessId, CreationDate, ExecutablePath -OperationTimeoutSec $OperationTimeoutSec -ErrorAction Stop)
+        $parent = @($all | Where-Object { [int]$_.ProcessId -eq $ParentProcessId }) | Select-Object -First 1
+        $rows = @($all | Where-Object { [int]$_.ProcessId -ne $ParentProcessId })
+        return [pscustomobject]@{ ok = $true; rows = $rows; parent = $parent; why = $null }
     }
-    catch { return [pscustomobject]@{ ok = $false; rows = @(); why = $_.Exception.Message } }
+    catch { return [pscustomobject]@{ ok = $false; rows = @(); parent = $null; why = $_.Exception.Message } }
 }
 
 function New-JobMonitorCensus {
@@ -832,32 +865,41 @@ function Get-MonitorFilteredDescendants {
     $out = [System.Collections.Generic.List[object]]::new()
     $state = [pscustomobject]@{ complete = $true; stopped = $false; why = $null }
     if ($null -eq $Census.rootStartEpochMs) { return [pscustomobject]@{ complete = $false; identities = @(); why = "root-unpinned" } }
-    $tol = [Int64](Get-JobMonitorCensusLimits).parentStartToleranceMs
     $visited = [System.Collections.Generic.HashSet[int]]::new()
     [void]$visited.Add([int]$Census.rootPid)
     $walk = $null
     $walk = {
-        param([int]$ParentPid, [Int64]$ParentStartMs)
+        param([int]$ParentPid, [Int64]$ParentStartMs, [bool]$IsRoot)
         if ($state.stopped) { return }
         $g = Invoke-JobMonitorGate -OnEach $OnEach -Cutoff $Cutoff
-        if ($g.remainingMs -le 0) { $state.stopped = $true; $state.complete = $false; $state.why = "budget-exhausted"; return }
+        # r1 fix (adversary A1): a CIM operation timeout is whole seconds, so a read is started only with at least one second left.
+        if ($g.remainingMs -lt 1000) { $state.stopped = $true; $state.complete = $false; $state.why = "budget-exhausted"; return }
         $Census.queries++
-        $read = Get-MonitorChildRows -ParentProcessId $ParentPid -OperationTimeoutSec ([int][Math]::Max(1, [Math]::Ceiling($g.remainingMs / 1000.0)))
+        $read = Get-MonitorChildRows -ParentProcessId $ParentPid -OperationTimeoutSec ([int][Math]::Max(1, [Math]::Floor($g.remainingMs / 1000.0)))
         $g = Invoke-JobMonitorGate -OnEach $OnEach -Cutoff $Cutoff
         if ($g.remainingMs -le 0) { $state.stopped = $true; $state.complete = $false; $state.why = "late-evidence-rejected"; return }
         if (-not $read.ok) { $state.complete = $false; $state.why = "branch-read-failed pid=${ParentPid}: $($read.why)"; return }
+        # r1 fix (adversary A3, fallback variant): the same read returns the parent's own row; a non-root parent whose pid is gone or now
+        # names another generation proves nothing about these children, so the branch is withheld. The held root's pid cannot be reused.
+        if (-not $IsRoot) {
+            $pid0 = ConvertTo-MonitorIdentity -Row $read.parent
+            if ($null -eq $pid0 -or $pid0.startEpochMs -ne $ParentStartMs) { $state.complete = $false; $state.why = "branch-parent-unverified pid=$ParentPid"; return }
+        }
         foreach ($r in @($read.rows)) {
             if ($state.stopped) { return }
             $id = ConvertTo-MonitorIdentity -Row $r
             if ($null -eq $id) { $state.complete = $false; $state.why = "branch-unverified pid=$($r.ProcessId)"; continue }
-            if ($id.startEpochMs -lt ($ParentStartMs - $tol)) { continue }   # older than its claimed parent: a reused pid, not a descendant
+            # r1 fix (adversary A3): no tolerance between a parent and a child (both creation times are the kernel's, read the same way): a
+            # child older than its claimed parent is a reused pid, not a descendant.
+            if ($id.startEpochMs -lt $ParentStartMs) { continue }
             if (-not $visited.Add($id.processId)) { continue }
-            & $walk $id.processId $id.startEpochMs
-            if ($state.stopped) { return }
+            # r1 fix (adversary A6): kept as soon as its timely read verified it, so a later cutoff that ends the walk never drops it.
             $out.Add($id)
+            & $walk $id.processId $id.startEpochMs $false
+            if ($state.stopped) { return }
         }
     }
-    & $walk ([int]$Census.rootPid) ([Int64]$Census.rootStartEpochMs)
+    & $walk ([int]$Census.rootPid) ([Int64]$Census.rootStartEpochMs) $true
     return [pscustomobject]@{ complete = $state.complete; identities = @($out); why = $state.why }
 }
 
@@ -878,12 +920,19 @@ function Update-JobMonitorDescendants {
             if ($old.completed) { $Census.inFlight = $null }
         }
         $snapWhy = "previous late sample still in flight"
+        $startFailed = $null
         if ($null -eq $Census.inFlight) {
             $Census.generation++
             $Census.queries++
-            $Census.inFlight = Start-MonitorSnapshotSample -Generation $Census.generation -OperationTimeoutSec ([int][Math]::Max(1, [Math]::Ceiling($boundMs / 1000.0)))
+            # r1 fix (adversary A8): a sample that cannot even start (BeginInvoke throws) is a failed sample: the slice falls back, the job runs on.
+            try { $Census.inFlight = Start-MonitorSnapshotSample -Generation $Census.generation -OperationTimeoutSec ([int][Math]::Max(1, [Math]::Ceiling($boundMs / 1000.0))) }
+            catch { $Census.inFlight = $null; $startFailed = "failed to start: $($_.Exception.Message)" }
+        }
+        if ($null -ne $startFailed) { $snapWhy = $startFailed }
+        elseif ($null -ne $Census.inFlight -and -not $Census.inFlight.abandoned) {
             $sample = $Census.inFlight
-            $waitMs = [int][Math]::Max(0, [Math]::Min($boundMs, $g.remainingMs))
+            # r1 fix (adversary A1): the wait is computed from a fresh clock reading, never from the gate's earlier one.
+            $waitMs = [int][Math]::Max(0, [Math]::Min($boundMs, ((& $Cutoff) - (Get-AgentUtcNow)).TotalMilliseconds))
             $r = Receive-MonitorSnapshotSample -Sample $sample -WaitMs $waitMs
             $g = Invoke-JobMonitorGate -OnEach $OnEach -Cutoff $Cutoff
             if (-not $r.completed) { Stop-MonitorSnapshotSample -Sample $sample; $snapWhy = "late: not complete within $($boundMs) ms" }
@@ -895,9 +944,11 @@ function Update-JobMonitorDescendants {
                 elseif ($elapsedMs -gt $boundMs) { $snapWhy = "late: completed after $([int]$elapsedMs) ms > $($boundMs) ms" }
                 else {
                     $v = Get-SnapshotDescendantIdentities -Rows $r.rows -RootProcessId $Census.rootPid -RootStartEpochMs $Census.rootStartEpochMs
-                    if ($v.ok) { Add-JobMonitorTracked -Census $Census -Identities $v.identities; $Census.snapshotsAccepted++; $coverage = "snapshot" }
-                    else { $coverage = $v.reason; $why = "snapshot generation $($sample.generation) $($v.reason)"; $Census.snapshotsRejected++ }
-                    $snapWhy = $null
+                    # r1 fix (adversary A5): the sample is committed only when its indexing also finished before the governing cutoff.
+                    if (((& $Cutoff) - (Get-AgentUtcNow)).TotalMilliseconds -le 0) { $v = [pscustomobject]@{ ok = $false; reason = "late-commit"; identities = @(); withheld = 0 } }
+                    if ($v.reason -ceq "late-commit") { $snapWhy = "late: indexed after the governing cutoff"; $g = [pscustomobject]@{ now = (Get-AgentUtcNow); cutoff = $g.cutoff; remainingMs = 0 } }
+                    elseif ($v.ok) { Add-JobMonitorTracked -Census $Census -Identities $v.identities; $Census.snapshotsAccepted++; $coverage = "snapshot"; $snapWhy = $null }
+                    else { $coverage = $v.reason; $why = "snapshot generation $($sample.generation) $($v.reason)"; $Census.snapshotsRejected++; $snapWhy = $null }
                 }
             }
         }
@@ -921,9 +972,10 @@ function Update-JobMonitorDescendants {
 function Stop-JobMonitorCensus {
     # Releases a sample still in flight when the monitor ends (never waits for it).
     param($Census)
+    # r1 fix (adversary A2): only the asynchronous stop request; never Dispose here (Dispose joins a still-stopping pipeline, which would hold
+    # the job's stop decision behind a slow CIM sample). The abandoned runspace is released when its pipeline ends.
     if ($null -eq $Census -or $null -eq $Census.inFlight) { return }
     Stop-MonitorSnapshotSample -Sample $Census.inFlight
-    try { $Census.inFlight.ps.Dispose() } catch { }
     $Census.inFlight = $null
 }
 
@@ -5127,10 +5179,14 @@ function Invoke-QueuedJob {
                 $c = $jobCutoffUtc
                 $sliceEnd = $sliceStartUtc.AddMilliseconds((Get-JobMonitorCensusLimits).sliceBudgetMs)
                 if ($sliceEnd -lt $c) { $c = $sliceEnd }
+                $leaseCut = Get-JobMonitorLeaseCutoff -Admission $script:Admission -Lease $script:QuietLease   # r1 fix (adversary A7): a stop about to fall due bounds the read
+                if ($null -ne $leaseCut -and $leaseCut -lt $c) { $c = $leaseCut }
                 if ($null -ne (Get-LeaseBatchJobStop -Admission $script:Admission -Lease $script:QuietLease)) { $c = [DateTime]::MinValue }
                 return $c
             }   # no GetNewClosure: a closure's module scope would hide $script:Admission; $jobCutoffUtc and $sliceStartUtc resolve from this scope
-            $null = Update-JobMonitorDescendants -Census $census -Cutoff $censusCutoff -OnEach { Invoke-QuietLeaseRenewTick }
+            # r1 fix (adversary A8): a census that throws never abandons the job: the slice goes on to its stop checks and wait.
+            try { $null = Update-JobMonitorDescendants -Census $census -Cutoff $censusCutoff -OnEach { Invoke-QuietLeaseRenewTick } }
+            catch { $census.incomplete++; $census.lastCoverage = "census-error"; $census.lastWhy = $_.Exception.Message }
             if (Test-Path -LiteralPath (Join-Path $cancel "$jobId.cancel") -PathType Leaf) {
                 $cancelled = $true
                 break
@@ -5153,18 +5209,20 @@ function Invoke-QueuedJob {
             $leaseStop = Get-LeaseBatchJobStop -Admission $script:Admission -Lease $script:QuietLease
             if ($null -ne $leaseStop) { break }
             Write-AgentHeartbeat -Activity "job=$jobId"
-            $remainingMs = [Math]::Max(1, [int][Math]::Min($waitSliceMs, ($jobCutoffUtc - (Get-AgentUtcNow)).TotalMilliseconds))
+            $waitCut = $jobCutoffUtc
+            $leaseCut = Get-JobMonitorLeaseCutoff -Admission $script:Admission -Lease $script:QuietLease   # r1 fix (adversary A7): wake when the lease stop falls due
+            if ($null -ne $leaseCut -and $leaseCut -lt $waitCut) { $waitCut = $leaseCut }
+            $remainingMs = [Math]::Max(1, [int][Math]::Min($waitSliceMs, ($waitCut - (Get-AgentUtcNow)).TotalMilliseconds))
             $remainingMs = Get-LeaseSlotSnapshotWaitMs -MaxMs $remainingMs   # AGENT-LEASE-PENDING-HEAT-TRACE-1 r4 (adversary A2): wake at a snapshot probe's bound
             [void]$jobProcess.WaitForExit($remainingMs)
         }
-        Stop-JobMonitorCensus -Census $census
-        Add-AgentLogLine "job-monitor census job=$jobId slices=$($census.slices) snapshotsAccepted=$($census.snapshotsAccepted) snapshotsRejected=$($census.snapshotsRejected) fallbacks=$($census.fallbacks) incomplete=$($census.incomplete) queries=$($census.queries) tracked=$($census.tracked.Count) last=$($census.lastCoverage)"
+        Stop-JobMonitorCensus -Census $census   # an asynchronous stop request only (r1 fix, adversary A2); the census log is written after the stop decision (A9)
         # A4: the exit is adjudicated against the SAME cutoff: an exit at or after it (or one whose time cannot be read, observed now at or
         # after it) is a timeout, even when the child is gone by the time this line runs.
         $exitedInTime = $false
         if ($jobProcess.HasExited) {
             $exitUtc = $null
-            try { $exitUtc = ([DateTime]$jobProcess.ExitTime).ToUniversalTime() } catch { }
+            try { $exitUtc = ConvertTo-AgentMonotonicUtc -WallUtc ([DateTime]$jobProcess.ExitTime).ToUniversalTime() } catch { }   # r1 fix (adversary A4)
             if ($null -eq $exitUtc) { $exitUtc = Get-AgentUtcNow }
             $exitedInTime = ($exitUtc -lt $jobCutoffUtc)
         }
@@ -5215,6 +5273,8 @@ function Invoke-QueuedJob {
                 Add-AgentLogLine "heavy-slot-gate: STAGE_EXEMPT_CEILING_EXCEEDED job=$jobId ceiling=${effectiveTimeoutSec}s killed pids=$($killedProcessIds -join ',')"
             }
         }
+        # r1 fix (adversary A9): the census summary is logged only AFTER every stop route above has run, so a slow log append never delays one.
+        Add-AgentLogLine "job-monitor census job=$jobId slices=$($census.slices) snapshotsAccepted=$($census.snapshotsAccepted) snapshotsRejected=$($census.snapshotsRejected) fallbacks=$($census.fallbacks) incomplete=$($census.incomplete) queries=$($census.queries) tracked=$($census.tracked.Count) last=$($census.lastCoverage)"
     }
     catch {
         $exit = 1

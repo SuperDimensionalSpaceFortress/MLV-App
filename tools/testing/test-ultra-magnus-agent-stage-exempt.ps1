@@ -78,7 +78,7 @@ $lift = @('Resolve-HeavySlotPython', 'Get-ProcessIdentity', 'Test-EpochMillisClo
     'Get-AgentHeatRule')
 foreach ($name in $lift) { $fn = Find-Function $name; Assert-True ($null -ne $fn) "agent defines $name"; . ([scriptblock]::Create($fn.Extent.Text)) }
 # AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1: the monitor census Invoke-QueuedJob runs every slice (lifted when present, so a base agent still runs).
-foreach ($name in @('Get-AgentUtcNow', 'Get-JobMonitorCensusLimits', 'ConvertTo-MonitorIdentity', 'Get-MonitorRootStartEpochMs', 'Get-SnapshotDescendantIdentities',
+foreach ($name in @('Get-AgentUtcNow', 'Get-AgentWallUtcNow', 'ConvertTo-AgentMonotonicUtc', 'Get-JobMonitorLeaseCutoff', 'Get-JobMonitorCensusLimits', 'ConvertTo-MonitorIdentity', 'Get-MonitorRootStartEpochMs', 'Get-SnapshotDescendantIdentities',
         'Start-MonitorSnapshotSample', 'Receive-MonitorSnapshotSample', 'Stop-MonitorSnapshotSample', 'Get-MonitorChildRows', 'New-JobMonitorCensus',
         'Add-JobMonitorTracked', 'Invoke-JobMonitorGate', 'Get-MonitorFilteredDescendants', 'Update-JobMonitorDescendants', 'Stop-JobMonitorCensus')) {
     $fn = Find-Function $name; if ($null -ne $fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
