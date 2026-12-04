@@ -569,19 +569,26 @@ jobs:
           test "$UNITTEST_HEAVY_RESULT" = "success"
 
   windows-product-oracles-part:
-    name: Windows Product Oracles part ${{ matrix.part }}/3
+    name: Windows Product Oracles part ${{ matrix.part }}/5
     needs: protected-check-route
     if: ${{ always() && !cancelled() }}
     runs-on: windows-latest
-    # The whole oracle set on one runner took about 25 min: 6 min of Qt install and builds,
-    # 16 min of sequential pipeline shards, 2 min of display parity. The three parts run
-    # in parallel (about 10-12 min each); the `Windows Product Oracles` check that branch
-    # protection pins is the aggregator job below. 60 leaves 5x for runner variance.
+    # PRODUCT-ORACLES-PART-TIMEOUT-HEADROOM-1: at 3 parts, the 14 newest green merge_group runs
+    # (47368969657 back to 46833990684, 2026-12-02..04, 42 part jobs) took 21.6-58.7 min a part,
+    # median about 40 min, and 4 jobs ran over 45 min (the slowest 3 min under this cap). The
+    # bounded-shard pipeline_tests step was 15-51 min of it. The table priced
+    # each of 3 parts at about 2,091 s; the slowest runner ran 1.70x its price, every shard slower
+    # by about the same factor (the same 61 part-3 shards: 1,071 s on one run, 3,051 s on another).
+    # Five parts price about 1,407 s each, about 40 min at 1.70x, so the slowest part keeps 25 %
+    # headroom under 60 min; test_ci_pipeline_part_budget.py pins that. Measured with
+    # `gh run view <run> --json jobs` (job and step startedAt/completedAt) and the gaps between
+    # `===== SHARD ... EXIT` lines in `gh api --allow-escape-sequences .../actions/jobs/<id>/logs`.
+    # The `Windows Product Oracles` check that branch protection pins is the aggregator job below.
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3]
+        part: [1, 2, 3, 4, 5]
 
     defaults:
       run:
@@ -806,7 +813,7 @@ jobs:
           # tools\repo_hygiene\ci_pipeline_part_plan.py repeats this assignment and
           # test_ci_pipeline_part_budget.py prices every part against a stated budget.
           # Estimates, not bounds: the 240-second child bound below is what limits a shard.
-          $partCount = 3
+          $partCount = 5
           $part = [int]'${{ matrix.part }}'
           $weightTable = Get-Content -LiteralPath 'tools\testing\pipeline_test_weights.json' -Raw | ConvertFrom-Json -AsHashtable
           if ($weightTable.schema -ne 1 -or $weightTable.unit -ne 'milliseconds') { throw "pipeline test weights have an unexpected schema or unit" }

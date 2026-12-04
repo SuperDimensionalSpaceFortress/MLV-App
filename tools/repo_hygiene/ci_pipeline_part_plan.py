@@ -1,6 +1,6 @@
 """Offline mirror of the pipeline_tests shard plan and part assignment in tests.yml.
 
-The `Windows Product Oracles part N/3` jobs each run the step `Run pipeline_tests --check-golden
+The `Windows Product Oracles part N/5` jobs each run the step `Run pipeline_tests --check-golden
 (bounded shards)`. The step discovers every gtest name, cuts the sorted names into windows of
 `$testsPerShard`, runs the heavy fixture renders alone, and gives each part a share of those shards by
 a longest-first greedy assignment seeded with the other work the part carries. The weights that

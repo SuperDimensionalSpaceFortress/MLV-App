@@ -1,4 +1,6 @@
-"""Pins the part budget of `Windows Product Oracles part N/3` (CI-FLAKE-PRODUCT-ORACLES-PART1-CHECK-GOLDEN-CAP-1).
+"""Pins the part budget of `Windows Product Oracles part N/5` (CI-FLAKE-PRODUCT-ORACLES-PART1-CHECK-GOLDEN-CAP-1,
+PRODUCT-ORACLES-PART-TIMEOUT-HEADROOM-1: 3 parts became 5, and the budget keeps 25 % headroom at the
+measured worst runner).
 
 Part 1/3 was cancelled at the 60-minute job cap inside `Run pipeline_tests --check-golden (bounded
 shards)` three times in 48 hours (#915, #924, the #925 merge_group). No shard hung: every shard was
@@ -17,14 +19,29 @@ import unittest
 
 from tools.repo_hygiene import ci_pipeline_part_plan as plan
 
-# What one part may weigh: its seed plus its shards, from the table, in seconds. The job cap is
-# 3,600 s, so a part may run 1.5x its table weight before the cap cancels it. The balanced plan
-# prices each part at about 2,050 s; the rest is headroom for new tests (each unlisted test costs
-# `defaultTestMillis`). Raising this number is a decision to accept less slack against runner
-# variance, not a way to make a red test green: rebalance, or split a 4th part, instead.
-PART_BUDGET_SECONDS = 2400
+# What one part may weigh: its seed plus its shards, from the table, in seconds.
+#
+# PRODUCT-ORACLES-PART-TIMEOUT-HEADROOM-1: the budget is derived from measured hosted wall time,
+# not picked. Over the 14 newest green merge_group tests.yml runs (47368969657 back to 46833990684,
+# 2026-12-02..04, 42 part jobs at 3 parts) the slowest part job ran 58.7 min (3,522 s) against a
+# table price of 2,070 s: MEASURED_WORST_RATIO 1.70. The slowness was the runner, not a shard: the
+# same 61 part-3 shards took 1,071 s in one run and 3,051 s in another, every shard slower by about
+# the same factor. So the table price times that ratio must stay at or under 75 % of the job cap
+# (HEADROOM_FRACTION, at least 25 % headroom): 1,560 s x 1.70 = 2,652 s <= 2,700 s. At 3 parts the
+# plan prices 2,091 s and at 4 parts 1,663 s, both over; 5 parts price about 1,407 s. Raising this
+# number is a decision to accept less headroom against runner variance, not a way to make a red
+# test green: add a part or move work instead. Re-measure (the command is in the comment above the
+# part job's `timeout-minutes` in tests.yml) before changing MEASURED_WORST_RATIO.
+PART_BUDGET_SECONDS = 1560
 JOB_CAP_SECONDS = 3600
-MIN_SLACK_FACTOR = 1.5
+MEASURED_WORST_RATIO = 1.70
+HEADROOM_FRACTION = 0.75
+MIN_SLACK_FACTOR = MEASURED_WORST_RATIO / HEADROOM_FRACTION
+
+
+def parts_over_budget(load_millis: list[int], budget_seconds: float = PART_BUDGET_SECONDS) -> list[int]:
+    """1-based numbers of the parts whose table price (seed + shards) exceeds the budget."""
+    return [part for part, millis in enumerate(load_millis, start=1) if millis / 1000 > budget_seconds]
 
 
 def _read_workflow() -> str:
@@ -98,7 +115,7 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "throw \"pipeline shards do not cover each test exactly once (tests=$($testNames.Count) sharded=$($shardedNames.Count))\"",
     "}",
     "Write-Output (\"pipeline shard plan: tests={0} shards={1}\" -f $testNames.Count, $shards.Count)",
-    "$partCount = 3",
+    "$partCount = 5",
     "$part = [int]'${{ matrix.part }}'",
     "$weightTable = Get-Content -LiteralPath 'tools\\testing\\pipeline_test_weights.json' -Raw | ConvertFrom-Json -AsHashtable",
     "if ($weightTable.schema -ne 1 -or $weightTable.unit -ne 'milliseconds') { throw \"pipeline test weights have an unexpected schema or unit\" }",
@@ -413,22 +430,40 @@ class PipelinePartBudgetTests(unittest.TestCase):
         cls.part_of, cls.load = plan.assign_parts(cls.shards, cls.weights, cls.part_count)
 
     def test_every_part_stays_inside_the_budget(self) -> None:
-        for part, millis in enumerate(self.load, start=1):
-            with self.subTest(part=part):
-                self.assertLessEqual(
-                    millis / 1000,
-                    PART_BUDGET_SECONDS,
-                    f"part {part}/{self.part_count} is priced at {millis / 1000:.0f} s "
-                    f"(seed + measured shards) against a budget of {PART_BUDGET_SECONDS} s; "
-                    f"all parts: {[round(m / 1000) for m in self.load]}. Add a part or move work, "
-                    "do not widen the job timeout",
-                )
+        self.assertEqual(
+            parts_over_budget(self.load),
+            [],
+            f"parts {parts_over_budget(self.load)} of {self.part_count} are priced over the budget of "
+            f"{PART_BUDGET_SECONDS} s (seed + measured shards); all parts: "
+            f"{[round(m / 1000) for m in self.load]}. Add a part or move work, do not widen the job timeout",
+        )
 
     def test_the_budget_leaves_the_job_cap_real_slack(self) -> None:
         timeout = re.search(r"(?m)^    timeout-minutes: (\d+)$", self.part_job)
         self.assertIsNotNone(timeout)
         self.assertEqual(int(timeout.group(1)) * 60, JOB_CAP_SECONDS)
+        # The slowest measured runner, applied to a part priced at the budget, still leaves 25 %.
+        self.assertLessEqual(PART_BUDGET_SECONDS * MEASURED_WORST_RATIO, HEADROOM_FRACTION * JOB_CAP_SECONDS)
         self.assertGreaterEqual(JOB_CAP_SECONDS / PART_BUDGET_SECONDS, MIN_SLACK_FACTOR)
+
+    def test_an_overweight_part_table_is_refused(self) -> None:
+        # The plan this card replaced: the same shards and seeds on 3 parts price each part at about
+        # 2,091 s, which the measured worst runner (x1.70) takes to about 59 min of a 60 min cap.
+        seeds = self.weights["partSeedMillis"]
+        three = dict(self.weights, partSeedMillis=[seeds[0], seeds[1], seeds[2]])
+        _part_of, three_load = plan.assign_parts(self.shards, three, 3)
+        self.assertEqual(parts_over_budget(three_load), [1, 2, 3])
+        # One shard heavier than the budget is caught on its part alone, whatever the other parts carry.
+        shards = [plan.Shard("heavy", ("H.Heavy",), 0), plan.Shard("a", ("A.A",), 1), plan.Shard("b", ("B.B",), 2)]
+        table = {
+            "partSeedMillis": [0] * self.part_count,
+            "defaultTestMillis": 1000,
+            "testMillis": {"H.Heavy": (PART_BUDGET_SECONDS + 1) * 1000, "A.A": 60_000, "B.B": 60_000},
+        }
+        heavy_part_of, heavy_load = plan.assign_parts(shards, table, self.part_count)
+        self.assertEqual(parts_over_budget(heavy_load), [heavy_part_of["heavy"]])
+        # A part exactly at the budget passes; one millisecond over does not.
+        self.assertEqual(parts_over_budget([PART_BUDGET_SECONDS * 1000, PART_BUDGET_SECONDS * 1000 + 1]), [2])
 
     def test_the_parts_are_balanced(self) -> None:
         # Part 1 was priced at 41 min against 28 min for part 3 before the measured weights.
@@ -455,6 +490,8 @@ class PipelinePartBudgetTests(unittest.TestCase):
         # floor is 400 s; the 1010 s seed it replaced priced part 1 about 340 s too heavy.
         self.assertGreaterEqual(seeds[0] - seeds[2], 400_000)
         self.assertGreater(seeds[1], seeds[2])
+        # Parts 3 and up carry no once-per-run work, only the Qt install and the pipeline build.
+        self.assertEqual(set(seeds[2:]), {seeds[2]})
 
     def test_an_unlisted_test_costs_the_default_and_a_listed_one_its_row(self) -> None:
         listed = next(iter(self.weights["testMillis"]))
