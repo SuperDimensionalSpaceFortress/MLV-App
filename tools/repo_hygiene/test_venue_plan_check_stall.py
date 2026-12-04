@@ -427,6 +427,45 @@ class PlanCheckStallTests(unittest.TestCase):
         r = self.park(self.stage("a1-clean-parked", zip_mib=1), 6000)
         self.assertEqual((r["state"], r["unhashed"], r["artifactStall"]), ("UNREACHABLE", True, "exe " + NAMES["exe"]), r["out"])
 
+    # ---- r5 fix iteration 1 (adversary-fa751c00.json A1/A2/A3) ----
+
+    def test_r5_i1_a1_a_held_lock_stall_names_one_publications_file_and_bytes(self) -> None:
+        # A1: the worker is parked holding the lock inside the exe's file-start publication, after it wrote the exe's name and before it reset the byte count; its last
+        # WHOLE publication (the view) is the zip's EOF stamp. Stall bound 1 s. The refusal names that one publication: the zip and its bytes, never the exe's name with
+        # the zip's count. RED on fa751c00: "on exe a.exe after 1048593 bytes" (three separate field reads).
+        out = self.run_ps(
+            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]1048593; stallSec = 1.0; stalledOn = ''; finished = $false; stalled = $false; stalledBytes = [int64]0; typed = [string[]]@(); view = [object[]]@(0.0, 'packageZip z.zip', [int64]1048593) })\n"
+            "$s = 'param($p) [Threading.Monitor]::Enter($p.SyncRoot); [Threading.Thread]::Sleep(10000); [Threading.Monitor]::Exit($p.SyncRoot)'\n"
+            "$r = & (Get-Module VenueChain) { param($c, $p, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $p -TimeoutSec 20 -Clock $c -EndSec 20 -Progress $p -StallSec 1 } $clock $p $s\n"
+            "'STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] ERR=' + $r.error")
+        self.assertIn("STALLED=True ON=[packageZip z.zip] ERR=no progress in 1 s on packageZip z.zip after 1048593 bytes of it", out, out)
+
+    def test_r5_i1_a2_a_caller_descheduled_after_the_launch_never_erases_the_workers_gap(self) -> None:
+        # A2, scaled (60 s -> 1 s): BeginInvoke returns, the caller is descheduled 3 s before its launch stamp, and the worker's first publication comes at 3.5 s; the
+        # fixture then hashes promptly. The interval runs from the launch, so the 3.5 s gap is a stall on the first file. RED on fa751c00: the late stamp moved the
+        # interval's start to 3 s, the worker measured 0.5 s, and the plan was STAGED (the seam is new in this iteration; on fa751c00 it does nothing and STAGED stands).
+        share = self.stage("a2-post-begin", zip_mib=1)
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPostBeginDelayMs = 3000 }\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 300 -ArtifactStallSec 1 -TestArtifactDelayMs 3500\n"
+            "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + ']'")
+        self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "]", out, out)
+
+    def test_r5_i1_a3_no_open_is_issued_once_the_progress_gap_has_expired(self) -> None:
+        # A3: the worker is parked 3 s (stall bound 1 s, hash end 300 s) at its second check-only publication on the exe, which is now the pre-OPEN check; it resumes,
+        # measures the gap and stops: the exe is never opened. RED on fa751c00: there was no pre-open check, so the second check-only publication was the first
+        # pre-read one, after the open (the exe was opened after the expired gap).
+        share = self.stage("a3-pre-open", zip_mib=1)
+        out = self.run_ps(
+            "$log = [Collections.ArrayList]::Synchronized([Collections.ArrayList]::new())\n"
+            "& (Get-Module VenueChain) { param($l) $script:VenueTestArtifactOpenLog = $l; $script:VenueTestPubParkFile = 'exe'; $script:VenueTestPubParkMs = 3000; $script:VenueTestPubParkNth = 2 } $log\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 300 -ArtifactStallSec 1\n"
+            "[Threading.Thread]::Sleep(5000)\n"
+            "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + '] OPENED=[' + ($log -join ',') + ']'")
+        self.assertIn("STATE=UNREACHABLE STALL=[exe " + NAMES["exe"] + "]", out, out)
+        self.assertNotIn(",exe", out, out)
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()
