@@ -235,6 +235,8 @@ TEST(RawLevelsPipeline, P6_AutoCorrectedLevelsSurviveLookAssistAndBecomeTheBasel
     receipt.setRawLevelsValidatorVersion( rawlevels::kValidatorVersion );
     receipt.setRawLevelsVerdict( QStringLiteral( "b=corrected w=corrected" ) );
     receipt.setRawLevelsClipKey( rawlevels::clipKey( video ) );
+    receipt.setRawLevelsMeasuredBlack( headerBlack + 1 );     // a correction on record names its measurement
+    receipt.setRawLevelsMeasuredWhite( headerWhite - 200 );
     receipt.setRawBlack( correctedBlackX10 );
     receipt.setRawWhite( correctedWhite );
     const rawlevels::Policy policy = rawlevels::importPolicy( true );

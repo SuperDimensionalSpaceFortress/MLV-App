@@ -21382,6 +21382,9 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
         // adversary A13 (e490bb98): ONE pasted level is a deliberate choice next to the target's own other level: the
         // pair is hand-set (2), so neither is overwritten by a later measurement.
         receiptTarget->setRawLevelsSource( rawlevels::SourceUser );
+        // r1 pass 2 A7 (a054d98f): and a queued Auto-fix no longer applies to it
+        if( receiptTarget->rawLevelsValidatorVersion() == rawlevels::kForcePendingVersion )
+            receiptTarget->setRawLevelsValidatorVersion( 0 );
     }
     if( paste && cdui->checkBoxRawCorrectEnable->isChecked() )
     {
@@ -39093,7 +39096,9 @@ void MainWindow::on_lineEditLutName_textChanged(const QString &arg1)
 rawlevels::Policy MainWindow::rawLevelsImportPolicy( bool forceRemeasure )
 {
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    return rawlevels::importPolicy( set.value( "rawLevelsValidateOnImport", true ).toBool(), forceRemeasure );
+    rawlevels::Policy policy = rawlevels::importPolicy( set.value( "rawLevelsValidateOnImport", true ).toBool(), forceRemeasure );
+    policy.honourQueuedWhenDisabled = true;   // the GUI queued it (Auto-fix on a clip that was not loaded)
+    return policy;
 }
 
 // RAW-LEVELS-AUTO-DETECT-1: resolve the receipt's RAW levels against the LOADED clip (m_pMlvObject) and log the one

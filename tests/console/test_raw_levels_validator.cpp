@@ -724,9 +724,127 @@ TEST(RawLevelsValidator, A11_AQueuedAutoFixIsForcedOnTheNextOpen)
     r.setRawBlack( 21740 );
     r.setRawWhite( 9000 );
     r.setRawLevelsValidatorVersion( rawlevels::kForcePendingVersion );
-    resolve( &r, clip, h, false );
+    rawlevels::Policy gui = rawlevels::importPolicy( false );
+    gui.honourQueuedWhenDisabled = true; // the GUI that queued it (MainWindow::rawLevelsImportPolicy)
+    rawlevels::resolveReceiptRawLevels( &r, &clip.video, gui, h.reader(), fakeClock() );
     ASSERT_EQ( 1, r.rawLevelsSource() );
     ASSERT_TRUE( r.rawWhite() >= 5990 && r.rawWhite() <= 6000 );
+}
+
+// ---- r1 adversary pass 2 (a054d98f): RED rows, fed each finding's input -----------------------------------------
+
+TEST(RawLevelsValidator, P2A1_AnotherRecordingWithTheSameNameIsNotReused)
+{
+    Harness h;
+    h.scene = fieldScene();
+    char name[] = "clip%2";
+    Clip first( 2174, 16200 );
+    first.video.path = name;
+    first.video.MLVI.fileGuid = 0x1111;
+    ReceiptSettings r;
+    resolve( &r, first, h );
+    Clip second( 2174, 16200 );
+    second.video.path = name;
+    second.video.MLVI.fileGuid = 0x2222;
+    h.calls = 0;
+    resolve( &r, second, h );
+    ASSERT_TRUE( h.calls > 0 );
+    ASSERT_TRUE( rawlevels::clipKey( &second.video ).contains( QStringLiteral( "clip%2" ) ) );
+}
+
+TEST(RawLevelsValidator, P2A2_AMalformedOrInconsistentStampIsRemeasured)
+{
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    ReceiptSettings r;
+    resolve( &r, clip, h );
+    ReceiptSettings spaced = r;
+    spaced.setRawLevelsVerdict( QStringLiteral( " " ) );
+    h.calls = 0;
+    resolve( &spaced, clip, h );
+    ASSERT_TRUE( h.calls > 0 );
+    ReceiptSettings unmeasured = r;
+    unmeasured.setRawLevelsMeasuredWhite( -1 );
+    unmeasured.setRawWhite( 12000 );
+    h.calls = 0;
+    resolve( &unmeasured, clip, h );
+    ASSERT_TRUE( h.calls > 0 );
+    ASSERT_TRUE( unmeasured.rawWhite() >= 5990 && unmeasured.rawWhite() <= 6000 );
+}
+
+TEST(RawLevelsValidator, P2A3_BrighterSamplesInTheVotingFramesDisproveTheEdge)
+{
+    const rawlevels::Verdict v = rawlevels::validate( input( 2048, 16200, false, 2 ),
+        siteReader( []( uint32_t, int, int k ) -> uint16_t { return k < 64 ? 6000 : ( k < 66 ? 6040 : 3000 ); } ),
+        fakeClock() );
+    ASSERT_TRUE( v.white != Decision::Corrected );
+}
+
+TEST(RawLevelsValidator, P2A4_TwoClustersDoNotInventAMidpointBlack)
+{
+    const rawlevels::Verdict v = rawlevels::validate( input( 2600, 16200, false, 2 ),
+        siteReader( []( uint32_t, int site, int k ) -> uint16_t
+        {
+            if( k >= 3000 ) return 4000;
+            return site < 2 ? 1800 : 2296;
+        } ),
+        fakeClock() );
+    ASSERT_TRUE( v.black != Decision::Corrected );
+    ASSERT_EQ( 2600, v.blackToApply );
+}
+
+TEST(RawLevelsValidator, P2A5_NeverWritesAnInvertedPair)
+{
+    // a black correction over a header white below it
+    const rawlevels::Verdict v = rawlevels::validate( input( 1500, 1900, false, 2 ),
+        siteReader( []( uint32_t, int, int k ) -> uint16_t { return k < 100 ? 2040 : 2048; } ), fakeClock() );
+    ASSERT_TRUE( v.whiteToApply - v.blackToApply > 0 );
+    // a kept pasted black over a corrected white
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2048, 16200 );
+    ReceiptSettings r;
+    r.setRawLevelsSource( rawlevels::SourcePasted );
+    r.setRawBlack( 70000 );
+    r.setRawWhite( 16200 );
+    resolve( &r, clip, h );
+    ASSERT_TRUE( r.rawWhite() > r.rawBlack() / 10 );
+}
+
+TEST(RawLevelsValidator, P2A6_AnIncompleteMeasurementNeverRewritesPastedLevels)
+{
+    Harness h;
+    h.scene = fieldScene();
+    h.unreadable = { 1 }; // 4 of 5 frames: incomplete
+    Clip clip( 2048, 16200 );
+    ReceiptSettings r;
+    r.setRawLevelsSource( rawlevels::SourcePasted );
+    r.setRawBlack( 22000 );
+    r.setRawWhite( 16200 );
+    resolve( &r, clip, h );
+    ASSERT_EQ( 22000, r.rawBlack() );
+    ASSERT_EQ( 4, r.rawLevelsSource() );
+    resolve( &r, clip, h );
+    ASSERT_EQ( 22000, r.rawBlack() );
+}
+
+TEST(RawLevelsValidator, P2A12_BatchOptOutIgnoresAQueuedMarker)
+{
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    ReceiptSettings r;
+    r.setRawLevelsValidatorVersion( rawlevels::kForcePendingVersion );
+    h.calls = 0;
+    resolve( &r, clip, h, false ); // importPolicy( false ): what --no-raw-levels-validate builds
+    ASSERT_EQ( 0, h.calls );
+    ASSERT_EQ( -1, r.rawWhite() );
+}
+
+TEST(RawLevelsValidator, P2A13_SampleIndicesRoundExactly)
+{
+    ASSERT_TRUE( rawlevels::sampleFrames( 46 ) == std::vector<uint32_t>( { 5, 14, 23, 32, 41 } ) );
 }
 
 TEST(RawLevelsValidator, A16_RawFixOffMeasuresAndWritesNothing)

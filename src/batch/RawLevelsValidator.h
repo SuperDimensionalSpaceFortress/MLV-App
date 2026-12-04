@@ -100,6 +100,9 @@ struct Policy
 {
     bool enabled = true;          /* "Validate RAW levels on import" / batch without --no-raw-levels-validate */
     bool forceRemeasure = false;  /* the explicit "Auto-fix RAW levels" action: overrides user / pinned / off */
+    /* The GUI that queued an Auto-fix (version kForcePendingVersion) honours it even with "Validate on import" off; a batch
+     * run with --no-raw-levels-validate does not (r1 pass 2 A12). */
+    bool honourQueuedWhenDisabled = false;
 };
 
 /* The ONE policy builder: the GUI (QSettings rawLevelsValidateOnImport) and batch (BatchContext::rawLevelsValidate, i.e.

@@ -68,6 +68,11 @@ bool windowIsEdge( const T *h, const std::vector<uint64_t> &cum, int W, int vSta
     return densWin >= 8.0 * densBelow;
 }
 
+int aboveGap( int W )
+{
+    return std::max( 2, W / 8 );
+}
+
 SiteEdge findSiteEdge( const uint64_t *h, int bins, int W, uint64_t sitePixels )
 {
     SiteEdge edge;
@@ -104,7 +109,8 @@ SiteEdge findSiteEdge( const uint64_t *h, int bins, int W, uint64_t sitePixels )
     if( !windowIsEdge( h, cum, W, vStar, sitePixels ) ) return edge;
     /* adversary A1 (e490bb98): a clip edge has NOTHING above it. Samples above v* + W (a brighter patch too small to
      * reach the window threshold) disprove it; only the top code (stuck / hot pixels) is tolerated. */
-    const uint64_t above = rangeSum( cum, vStar + W + 1, bins - 2 );
+    /* r1 pass 2 A3 (a054d98f): "above" starts just past the spike's own noise (v* + max(2, W/8)), not past a whole window */
+    const uint64_t above = rangeSum( cum, vStar + aboveGap( W ), bins - 2 );
     if( static_cast<double>( above ) > 1e-4 * static_cast<double>( sitePixels ) ) return edge;
 
     const int wLo = std::max( 0, vStar - W );
@@ -137,15 +143,52 @@ void abstainBoth( Verdict *verdict, const QString &reason )
 
 /* adversary A7 (e490bb98): a reusable stamp names THIS clip (clipKey) and a complete result (both levels written and a
  * verdict on record); a receipt carried to another clip with the same header, or a partial receipt, is re-measured. */
+/* r1 pass 2 A2 (a054d98f): the stored verdict must be exactly "b=<decision>[:reason] w=<decision>[:reason]" with known
+ * decisions; anything else (a partial / hand-edited receipt) is not a result. */
+bool parseStoredVerdict( const QString &text, QString *black, QString *white )
+{
+    const QStringList tokens = text.split( QLatin1Char( ' ' ), Qt::SkipEmptyParts );
+    if( tokens.size() != 2 || !tokens[0].startsWith( QLatin1String( "b=" ) ) || !tokens[1].startsWith( QLatin1String( "w=" ) ) )
+        return false;
+    const QString b = tokens[0].mid( 2 ).section( QLatin1Char( ':' ), 0, 0 );
+    const QString w = tokens[1].mid( 2 ).section( QLatin1Char( ':' ), 0, 0 );
+    auto known = []( const QString &d )
+    {
+        return d == QLatin1String( "corrected" ) || d == QLatin1String( "agrees" ) || d == QLatin1String( "abstain" );
+    };
+    if( !known( b ) || !known( w ) ) return false;
+    if( black ) *black = b;
+    if( white ) *white = w;
+    return true;
+}
+
 bool stampMatches( ReceiptSettings *receipt, int headerBlack, int headerWhite, const QString &key )
 {
-    return receipt->rawLevelsValidatorVersion() == kValidatorVersion
-        && receipt->rawLevelsHeaderBlack() == headerBlack
-        && receipt->rawLevelsHeaderWhite() == headerWhite
-        && receipt->rawLevelsClipKey() == key
-        && receipt->rawBlack() != -1
-        && receipt->rawWhite() != -1
-        && !receipt->rawLevelsVerdict().isEmpty();
+    QString b;
+    QString w;
+    if( receipt->rawLevelsValidatorVersion() != kValidatorVersion
+     || receipt->rawLevelsHeaderBlack() != headerBlack
+     || receipt->rawLevelsHeaderWhite() != headerWhite
+     || receipt->rawLevelsClipKey() != key
+     || receipt->rawBlack() == -1
+     || receipt->rawWhite() == -1
+     || !parseStoredVerdict( receipt->rawLevelsVerdict(), &b, &w ) )
+        return false;
+    // a correction on record names its measurement
+    if( b == QLatin1String( "corrected" ) && receipt->rawLevelsMeasuredBlack() < 0 ) return false;
+    if( w == QLatin1String( "corrected" ) && receipt->rawLevelsMeasuredWhite() < 0 ) return false;
+    return true;
+}
+
+/* r1 pass 2 A2: an AUTO result is reused only when the receipt's levels are exactly the ones its verdict implies. */
+bool autoLevelsMatchStamp( ReceiptSettings *receipt )
+{
+    QString b;
+    QString w;
+    if( !parseStoredVerdict( receipt->rawLevelsVerdict(), &b, &w ) ) return false;
+    const int black = b == QLatin1String( "corrected" ) ? receipt->rawLevelsMeasuredBlack() : receipt->rawLevelsHeaderBlack();
+    const int white = w == QLatin1String( "corrected" ) ? receipt->rawLevelsMeasuredWhite() : receipt->rawLevelsHeaderWhite();
+    return receipt->rawBlack() == black * 10 && receipt->rawWhite() == white;
 }
 
 /* adversary A8 (e490bb98): an incomplete measurement (read failure, budget, one-frame view) is recorded but stamped with
@@ -197,11 +240,12 @@ std::vector<uint32_t> sampleFrames( uint32_t frameCount )
         for( uint32_t f = 0; f < frameCount; ++f ) frames.push_back( f );
         return frames;
     }
-    static const double kFractions[5] = { 0.10, 0.30, 0.50, 0.70, 0.90 };
-    for( double fraction : kFractions )
+    /* r1 pass 2 A13 (a054d98f): exact integer rounding, round( k * (n - 1) / 10 ) half up, for k = 1, 3, 5, 7, 9 (binary64
+     * gives 0.7 * 45 = 31.499999999999996, which rounded down) */
+    static const uint64_t kTenths[5] = { 1, 3, 5, 7, 9 };
+    for( const uint64_t k : kTenths )
     {
-        /* adversary A19 (advisory): llround (64-bit) so every uint32_t frame count rounds as documented on Windows */
-        const uint32_t f = static_cast<uint32_t>( std::llround( fraction * static_cast<double>( frameCount - 1 ) ) );
+        const uint32_t f = static_cast<uint32_t>( ( k * static_cast<uint64_t>( frameCount - 1 ) + 5 ) / 10 );
         if( std::find( frames.begin(), frames.end(), f ) == frames.end() ) frames.push_back( f );
     }
     return frames;
@@ -345,11 +389,14 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
         const int margin = 64 / s;
         /* adversary A6 (e490bb98): the canonical black is only evidence when the data's low tail actually sits at it;
          * a bright clip with nothing near the pedestal (or no non-zero sample at all) proves nothing. */
-        const bool tailAtCanonical = nonZero > 0 && q >= 0 && q >= c - margin && q <= c + margin;
-        if( std::abs( input.headerBlack - c ) <= tolB )
+        /* r1 pass 2 A4 (a054d98f): EVERY site's own low tail must sit in the window (no invented midpoint of two
+         * clusters), and an AGREES needs that evidence too. */
+        bool tailAtCanonical = nonZero > 0 && !quantiles.empty();
+        for( const int siteQ : quantiles ) tailAtCanonical = tailAtCanonical && siteQ >= c - margin && siteQ <= c + margin;
+        if( std::abs( input.headerBlack - c ) <= tolB && tailAtCanonical )
         {
             verdict.black = Decision::Agrees;
-            verdict.measuredBlack = tailAtCanonical ? c : -1;
+            verdict.measuredBlack = c;
         }
         else if( tailAtCanonical && input.headerBlack > c + tolB
               && static_cast<double>( belowHeader ) >= 0.005 * static_cast<double>( nonZero ) )
@@ -402,7 +449,11 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
                     if( !atP[site] ) continue;
                     const uint32_t *h = frameHist[f].data() + static_cast<size_t>( site ) * bins;
                     const std::vector<uint64_t> cum = prefix( h, bins );
-                    if( windowIsEdge( h, cum, W, edges[site].vStar, frameSitePixels[f][site] ) ) ++sitesInFrame;
+                    /* r1 pass 2 A3: a voting frame has no brighter samples above the edge either */
+                    const uint64_t frameAbove = rangeSum( cum, edges[site].vStar + aboveGap( W ), bins - 2 );
+                    if( windowIsEdge( h, cum, W, edges[site].vStar, frameSitePixels[f][site] )
+                     && static_cast<double>( frameAbove ) <= 1e-4 * static_cast<double>( frameSitePixels[f][site] ) )
+                        ++sitesInFrame;
                 }
                 if( sitesInFrame >= 2 ) ++framesWithEdge;
             }
@@ -454,6 +505,25 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
         }
     }
 
+    /* r1 pass 2 A5 (a054d98f): the verdict never asks for an inverted (or near-inverted) pair: a black correction that
+     * would meet the white in effect is refused, then a white correction that would. */
+    {
+        const int minGap = 256 / s;
+        if( verdict.whiteToApply - verdict.blackToApply < minGap && verdict.black == Decision::Corrected )
+        {
+            verdict.black = Decision::Abstain;
+            verdict.blackReason = QStringLiteral( "pair" );
+            verdict.measuredBlack = -1;
+            verdict.blackToApply = input.headerBlack;
+        }
+        if( verdict.whiteToApply - verdict.blackToApply < minGap && verdict.white == Decision::Corrected )
+        {
+            verdict.white = Decision::Abstain;
+            verdict.whiteReason = QStringLiteral( "pair" );
+            verdict.whiteToApply = input.headerWhite;
+        }
+    }
+
     verdict.ms = now() - start;
     /* adversary A9: a decision reached after the budget is not a decision (a slow reader or classification overran it) */
     if( verdict.ms >= kBudgetMs )
@@ -479,9 +549,14 @@ bool verdictIsComplete( const Verdict &verdict, uint32_t frameCount )
 QString clipKey( mlvObject_t *mlvObject )
 {
     if( !mlvObject ) return QString();
+    /* r1 pass 2 A1 (a054d98f): the identity is the recording's MLVI file GUID (not the file name, which another clip or
+     * a replaced file can share), plus frames and size; formatted in ONE pass, so no field can inject a %n. */
     const QString name = mlvObject->path ? QFileInfo( QString::fromLocal8Bit( mlvObject->path ) ).fileName() : QString();
-    return QStringLiteral( "%1|%2|%3x%4" ).arg( name ).arg( getMlvFrames( mlvObject ) )
-        .arg( mlvObject->RAWI.xRes ).arg( mlvObject->RAWI.yRes );
+    return QStringLiteral( "%1|%2|%3|%4x%5" ).arg( QString::number( static_cast<qulonglong>( mlvObject->MLVI.fileGuid ), 16 ),
+                                                  name,
+                                                  QString::number( getMlvFrames( mlvObject ) ),
+                                                  QString::number( mlvObject->RAWI.xRes ),
+                                                  QString::number( mlvObject->RAWI.yRes ) );
 }
 
 bool clipIsValidatable( mlvObject_t *mlvObject )
@@ -553,6 +628,20 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
 
     auto finish = [&]()
     {
+        /* r1 pass 2 A5 (a054d98f): the resolver never WRITES an inverted pair (e.g. a kept pasted black over a corrected
+         * white): such a change is refused and the pair it found stays. */
+        if( receipt->rawBlack() != r.beforeBlackX10 || receipt->rawWhite() != r.beforeWhite )
+        {
+            const int blackX10 = receipt->rawBlack() == -1 ? input.headerBlack * 10 : receipt->rawBlack();
+            const int white = receipt->rawWhite() == -1 ? input.headerWhite : receipt->rawWhite();
+            if( white - blackX10 / 10 < 256 / levelScale( input.bpp ) )
+            {
+                receipt->setRawBlack( r.beforeBlackX10 );
+                receipt->setRawWhite( r.beforeWhite );
+                receipt->setRawLevelsSource( r.sourceBefore );
+                r.action += QStringLiteral( "+inverted_pair_refused" );
+            }
+        }
         r.appliedBlackX10 = receipt->rawBlack();
         r.appliedWhite = receipt->rawWhite();
         r.sourceAfter = receipt->rawLevelsSource();
@@ -570,7 +659,10 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
 
     /* adversary A11 (e490bb98): an explicit Auto-fix queued for a clip that was not loaded (version kForcePending) is
      * honoured on its next open, whatever the import switch says. */
-    const bool forced = policy.forceRemeasure || receipt->rawLevelsValidatorVersion() == kForcePendingVersion;
+    /* r1 pass 2 A12 (a054d98f): a queued marker read from a receipt is honoured only where validation is on, or where the
+     * caller is the GUI that queued it (honourQueuedWhenDisabled); batch --no-raw-levels-validate reads nothing. */
+    const bool queued = receipt->rawLevelsValidatorVersion() == kForcePendingVersion;
+    const bool forced = policy.forceRemeasure || ( queued && ( policy.enabled || policy.honourQueuedWhenDisabled ) );
 
     /* adversary A21 (e490bb98): a header pin is honoured for every clip, validatable or not. */
     if( r.sourceBefore == SourceHeaderPinned && !forced && input.headerWhite > 0 )
@@ -636,7 +728,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             r.action = QStringLiteral( "kept_off" );
             break;
         case SourceAuto:
-            if( stampCurrent ) r.action = QStringLiteral( "reuse" );
+            if( stampCurrent && autoLevelsMatchStamp( receipt ) ) r.action = QStringLiteral( "reuse" );
             else if( policy.enabled )
             {
                 measure();
@@ -650,18 +742,22 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             else if( policy.enabled )
             {
                 measure();
+                /* r1 pass 2 A6 (a054d98f): only a COMPLETE measurement corrects pasted levels, component by component;
+                 * the receipt turns Auto only when both levels are then exactly the verdict's, otherwise it stays
+                 * pasted (a later reopen never rewrites the kept component). */
+                const bool complete = verdictIsComplete( r.verdict, input.frameCount );
                 bool corrected = false;
-                if( r.verdict.black == Decision::Corrected )
+                if( complete && r.verdict.black == Decision::Corrected )
                 {
                     receipt->setRawBlack( r.verdict.blackToApply * 10 );
                     corrected = true;
                 }
-                if( r.verdict.white == Decision::Corrected )
+                if( complete && r.verdict.white == Decision::Corrected )
                 {
                     receipt->setRawWhite( r.verdict.whiteToApply );
                     corrected = true;
                 }
-                if( corrected ) receipt->setRawLevelsSource( SourceAuto );
+                if( corrected && autoLevelsMatchStamp( receipt ) ) receipt->setRawLevelsSource( SourceAuto );
                 r.action = corrected ? QStringLiteral( "pasted_corrected" ) : QStringLiteral( "kept_pasted_measured" );
             }
             else r.action = QStringLiteral( "kept_pasted" );
