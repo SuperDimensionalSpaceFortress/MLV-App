@@ -776,8 +776,9 @@ WHY
     with AgX, LUT and filter all off AND at Film's own tone row AND with no grade laid yet.
     LOOK-REGRADE-CAPTURE-BOUND-STATE-1: that render state is DERIVED from the capture's own records, never taken from a state file:
     tone from the capture's dual-venue receipt (look.lookFlavorReported, honoured, one flavor), grade from the result.json it hashes
-    (visualQuality.lookAssist.presetGrade), AgX / LUT / filter from the committed look receipt (.marxml) its leg spec binds. A field
-    no record binds fails closed. --illustrative still composes the strip, valid=false: an eyeball aid, never evidence.
+    (visualQuality.lookAssist.presetGrade), AgX / LUT / filter from the look receipt (.marxml) its leg spec binds, both read as the
+    blobs committed at the receipt's admission.headCommit; the hashed summary.json must agree (flavor, lookReceiptSha256), and the
+    staged frames must be the receipt's hashed contact-frames manifest. A field no record binds fails closed. --illustrative still composes the strip, valid=false: an eyeball aid, never evidence.
 
 INPUT
     --cinematic-frames / --cinematic-listed   the staged Cinematic capture (hash-verified, as above)
@@ -792,7 +793,8 @@ INPUT
     --film-frames / --film-listed   optional: the real Film capture, for MAD(v2(C), Film) on tiles frame-matched with Cinematic
     --clip-id --venue --build-sha --cinematic-receipt-id --film-receipt-id   header text only
     --out-dir             must contain a `.claude-state` path segment (owner footage)
-    --illustrative        with an invalid state, compose anyway: valid=false in the metrics and a banner on the strip (never evidence).
+    --illustrative        compose an eyeball-only strip even with an invalid state: ALWAYS valid=false in the metrics, the OK line and a
+                          banner on the strip (never evidence), whatever the capture binds.
     --expect-table-sha256 HEX   optional (L-04): the sha256 the NEWEST table graded must have (v3 with --v3-table, else v2), e.g. the
                           subject's FilmCurveIsPinned pin. Any other table is refused (21) before a frame is read; with a match the
                           metrics carry tableBinding and the strip names the bound table. Without it the outputs are unchanged.
@@ -802,7 +804,7 @@ RE-GRADE (per 8-bit pixel value c, per channel)
 
 REFUSALS: 12, 13, 14, 16 as above, and
     18  REGRADE_INVALID         the capture's receipt is absent, unreadable or not the pinned bytes, names two flavors, or does not bind
-                                tone=film, grade=none and AgX, LUT and filter off (each reason named: capture-<field>-unbound,
+                                tone=film, grade=none, AgX, LUT and filter off and the staged frames (each reason named: capture-<field>-unbound,
                                 capture-tone-not-film, capture-already-graded, <stage>=True). It is refused before any table, imaging
                                 import or frame read, so it refuses on every host.
     19  REGRADE_TABLE_INVALID   a table file is missing, unreadable or not 4 x 65536 uint16.
@@ -848,80 +850,158 @@ def regrade_tables(data):
     return np.frombuffer(data, dtype="<u2").reshape(4, 65536).astype(np.int64)
 
 
-def read_state_file(path):
-    """The --cinematic-state file as read (an annotation only since LOOK-REGRADE-CAPTURE-BOUND-STATE-1: never an authority)."""
-    try:
-        state = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError) as exc:
-        raise Refusal(EXIT_INPUT_INVALID, f"PAIR_INPUT_INVALID the Cinematic state file {path} is unreadable: {exc}") from exc
-    if not isinstance(state, dict):
-        raise Refusal(EXIT_INPUT_INVALID, "PAIR_INPUT_INVALID the Cinematic state file is not a JSON object")
-    return state
-
-
 # LOOK-REGRADE-CAPTURE-BOUND-STATE-1: the regrade's render state is DERIVED from records the capture route itself wrote, each read by path and
 # hash-checked along one chain that starts at the sha256 the caller pins for the capture's dual-venue receipt (Invoke-VenueLeg.ps1):
-#   tone   receipt.subject.lookFlavor, receipt.look.lookFlavor and receipt.look.lookFlavorReported (the app's own report, copied from the
-#          job's summary.json), which must name ONE flavor, with receipt.look.lookFlavorHonored true
+#   tone   receipt.subject.lookFlavor, receipt.look.lookFlavor and receipt.look.lookFlavorReported, which must name ONE flavor, with
+#          receipt.look.lookFlavorHonored true; the hashed summary.json (evidence.summaryJsonSha256) and the committed leg spec must name it too
 #   grade  receipt.evidence.localEvidenceDir \ result.json, hashed against receipt.evidence.resultJsonSha256: visualQuality.lookAssist.presetGrade
 #          (run-release-gui-smoke.ps1 copies it from the app's look_assist.apply.result grade=)
-#   agx / lut / filter   the leg spec whose LF-normalised sha256 is receipt.subject.legSpecSha256 (tools/profiling/dual-venue/legs/), its
-#          look.receipt hashed against look.receiptSha256: the <agx>, <lutEnabled> and <filterEnabled> of that committed .marxml, the
-#          receipt the GUI smoke applied before playback (Invoke-VenueLeg.ps1 LookReceiptPath)
-# A field no record binds stays UNBOUND and fails closed; it is never filled in from the state file.
+#   agx / lut / filter   the leg spec COMMITTED at receipt.admission.headCommit whose LF-normalised sha256 is receipt.subject.legSpecSha256
+#          (Find-DvCommittedLegSpec), its look.receipt read as the blob committed there and hashed against look.receiptSha256
+#          (Read-DvCommittedLookReceipt), which the hashed summary.json's lookReceiptSha256 must equal: the <agx>, <lutEnabled> and
+#          <filterEnabled> of that .marxml, the receipt the GUI smoke applied before playback
+#   frames the staged listing (--cinematic-listed) must be exactly the hashed contact-frames.json manifest (evidence.contactFramesJsonSha256)
+# Every JSON record is read strictly (one document, no member named twice, bounded nesting). A field no record binds stays UNBOUND and fails
+# closed; it is never filled in from the state file, and no failure here escapes as a traceback.
 REGRADE_RECEIPT_STAGES = (("agx", "agx"), ("lut", "lutEnabled"), ("filter", "filterEnabled"))
-DUAL_VENUE_DIR = Path(__file__).resolve().parent / "dual-venue"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DUAL_VENUE_REL = "tools/profiling/dual-venue"
+CONTACT_FRAMES_SCHEMA = "mlv-app/dual-venue-contact-frames/v1"   # DualVenueRunner.psm1 $script:ContactFramesSchema
+CONTACT_FRAME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.(png|json)")   # $script:ContactFrameNamePattern
+
+
+class CaptureUnbound(Exception):
+    """A capture record that cannot be read as one unambiguous, hash-bound document. Caught inside capture_bound_state; never escapes."""
 
 
 def _sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _leg_spec_sha256(data):
-    """Get-DvLegSpecSha256 (DualVenueRunner.psm1): sha256 of the bytes with CRLF normalised to LF."""
-    return _sha256_hex(data.replace(b"\r\n", b"\n"))
+def _no_duplicate_members(pairs):
+    seen = {}
+    for k, v in pairs:
+        if k in seen:
+            raise CaptureUnbound(f"a JSON object names the member {k!r} twice")
+        seen[k] = v
+    return seen
 
 
-def _find_leg_spec(want, legs_dir):
-    """A leg spec under legs_dir (recursively, as Find-DvCommittedLegSpec's ls-tree -r) whose identity is want; (spec, path) or (None,
-    reason). Two files with that identity hold the same bytes (up to line endings), so the first is the spec."""
+def strict_json(data, what):
+    """One JSON document from bytes: UTF-8 (a BOM allowed), no member named twice in any object, nesting the parser can hold. Anything else is
+    CaptureUnbound naming `what`."""
     try:
-        candidates = sorted(Path(legs_dir).rglob("*.json"))
-    except OSError as exc:
-        return None, f"the leg spec directory {legs_dir} is unreadable: {exc}"
-    hit = None
-    for p in candidates:
-        try:
-            data = p.read_bytes()
-        except OSError:
-            continue
-        if _leg_spec_sha256(data) == want:
-            hit = (p, data)
-            break
-    if hit is None:
-        return None, f"no leg spec under {legs_dir} hashes to the receipt's legSpecSha256 {want}"
-    p, data = hit
+        return json.loads(data.decode("utf-8-sig"), object_pairs_hook=_no_duplicate_members)
+    except CaptureUnbound as exc:
+        raise CaptureUnbound(f"{what}: {exc}") from None
+    except (ValueError, RecursionError) as exc:
+        raise CaptureUnbound(f"{what} is not one readable JSON document ({type(exc).__name__})") from None
+
+
+def _read_file(path, what):
     try:
-        spec = json.loads(data.decode("utf-8-sig"))
-    except ValueError as exc:
-        return None, f"the leg spec {p.name} is not JSON: {exc}"
-    return (spec, p), None
+        return Path(path).read_bytes()
+    except (OSError, ValueError) as exc:
+        raise CaptureUnbound(f"{what} {str(path)!r} is unreadable ({type(exc).__name__})") from None
+
+
+def _obj(doc, key):
+    v = doc.get(key) if isinstance(doc, dict) else None
+    return v if isinstance(v, dict) else {}
+
+
+def _hex64(v):
+    return isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) is not None
+
+
+def _git(repo, *args, stdin=None):
+    import subprocess
+    try:
+        proc = subprocess.run(["git", "-C", str(repo), *args], input=stdin, capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CaptureUnbound(f"git {args[0]} could not run ({type(exc).__name__})") from None
+    if proc.returncode != 0:
+        raise CaptureUnbound(f"git {args[0]} {args[1] if len(args) > 1 else ''} failed (exit {proc.returncode})")
+    return proc.stdout
+
+
+def _git_blobs(repo, ids):
+    """{id: bytes} for blob ids, one `git cat-file --batch`."""
+    out = _git(repo, "cat-file", "--batch", stdin=("\n".join(ids) + "\n").encode("ascii"))
+    blobs, i = {}, 0
+    for oid in ids:
+        nl = out.index(b"\n", i)
+        head = out[i:nl].split(b" ")
+        if len(head) != 3 or head[1] != b"blob":
+            raise CaptureUnbound(f"git cat-file did not return blob {oid}")
+        size = int(head[2])
+        blobs[oid] = out[nl + 1:nl + 1 + size]
+        i = nl + 1 + size + 1
+    return blobs
+
+
+def committed_leg_spec(repo, commit, want):
+    """Find-DvCommittedLegSpec: the blob under tools/profiling/dual-venue/legs/ AT commit (ls-tree -r) whose LF-normalised sha256 is want;
+    (spec, path). Never the working copy: an uncommitted spec binds nothing."""
+    rows = []
+    for row in _git(repo, "ls-tree", "-r", "-z", commit, "--", DUAL_VENUE_REL + "/legs").split(b"\0"):
+        m = re.fullmatch(rb"[0-7]{6} blob ([0-9a-f]{40})\t(.+)", row)
+        if m and m.group(2).endswith(b".json"):
+            rows.append((m.group(1).decode("ascii"), m.group(2).decode("utf-8", "replace")))
+    blobs = _git_blobs(repo, [oid for oid, _ in rows]) if rows else {}
+    for oid, path in rows:
+        if _sha256_hex(blobs[oid].replace(b"\r\n", b"\n")) == want:
+            return strict_json(blobs[oid], f"the committed leg spec {path}"), path
+    raise CaptureUnbound(f"no leg spec committed at {commit[:12]} under {DUAL_VENUE_REL}/legs hashes to the receipt's legSpecSha256 {want}")
 
 
 def _marxml_stage(data, tag):
-    """True/False from the ONE <tag>0|1</tag> element of a look receipt; None when it is absent, repeated or not 0/1."""
+    """True/False from the look receipt's <tag>0|1</tag>; None unless the tag occurs EXACTLY ONCE in the whole document (the app walks every
+    element, nested ones included, and a later one wins), as a direct child of the root, with no children of its own."""
     import xml.etree.ElementTree as ET
     try:
         root = ET.fromstring(data)
-    except ET.ParseError:
+    except (ET.ParseError, ValueError, RecursionError):
         return None
-    found = root.findall(tag)
-    if len(found) != 1 or (found[0].text or "").strip() not in ("0", "1"):
+    if len(list(root.iter(tag))) != 1:
         return None
-    return (found[0].text or "").strip() == "1"
+    direct = root.findall(tag)
+    if len(direct) != 1 or len(direct[0]) != 0:
+        return None
+    text = (direct[0].text or "").strip()
+    return None if text not in ("0", "1") else text == "1"
 
 
-def capture_bound_state(receipt_path, pinned_sha256, dual_venue_dir=DUAL_VENUE_DIR):
+def read_state_file(path):
+    """The --cinematic-state file as read (an annotation only since LOOK-REGRADE-CAPTURE-BOUND-STATE-1: never an authority)."""
+    try:
+        state = strict_json(_read_file(path, "the Cinematic state file"), "the Cinematic state file")
+    except CaptureUnbound as exc:
+        raise Refusal(EXIT_INPUT_INVALID, f"PAIR_INPUT_INVALID the Cinematic state file {path} is unreadable: {exc}") from None
+    if not isinstance(state, dict):
+        raise Refusal(EXIT_INPUT_INVALID, "PAIR_INPUT_INVALID the Cinematic state file is not a JSON object")
+    return state
+
+
+def _listing_map(doc, what):
+    """{name: sha256} of a {"files": [{"name", "sha256"}]} document; CaptureUnbound unless every entry is a plain frame name with a sha256,
+    no name repeats (case-insensitively) and at least one is listed."""
+    files = doc.get("files") if isinstance(doc, dict) else None
+    if not isinstance(files, list) or not files:
+        raise CaptureUnbound(f"{what} lists no file")
+    out, lower = {}, set()
+    for e in files:
+        name, sha = (e.get("name"), e.get("sha256")) if isinstance(e, dict) else (None, None)
+        if not isinstance(name, str) or not CONTACT_FRAME_NAME.fullmatch(name) or not _hex64(sha):
+            raise CaptureUnbound(f"{what} has an entry that is not a plain *.png / *.json name with a 64-hex sha256")
+        if name.lower() in lower:
+            raise CaptureUnbound(f"{what} lists {name!r} twice")
+        lower.add(name.lower())
+        out[name] = sha
+    return out
+
+
+def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO_ROOT):
     """(derived, reasons) from the capture's own receipt. derived holds tone, grade, agx, lut, filter (None = unbound) and where each was
     read; reasons names every field that is unbound or not the engine's Film picture. Nothing here ever raises: every failure fails closed."""
     derived = {"tone": None, "grade": None, "agx": None, "lut": None, "filter": None, "sources": {}}
@@ -932,9 +1012,9 @@ def capture_bound_state(receipt_path, pinned_sha256, dual_venue_dir=DUAL_VENUE_D
         return derived, reasons
     derived["receipt"] = {"path": str(receipt_path), "pinnedSha256": pinned_sha256}
     try:
-        data = Path(receipt_path).read_bytes()
-    except OSError as exc:
-        reasons.append(f"capture-receipt-unreadable ({receipt_path}: {exc})")
+        data = _read_file(receipt_path, "the capture receipt")
+    except CaptureUnbound as exc:
+        reasons.append(f"capture-receipt-unreadable ({exc})")
         return derived, reasons
     actual = _sha256_hex(data)
     derived["receipt"]["sha256"] = actual
@@ -942,97 +1022,117 @@ def capture_bound_state(receipt_path, pinned_sha256, dual_venue_dir=DUAL_VENUE_D
         reasons.append(f"capture-receipt-hash-mismatch ({receipt_path} has sha256 {actual}, not the pinned {pinned_sha256}: nothing in it is read)")
         return derived, reasons
     try:
-        receipt = json.loads(data.decode("utf-8-sig"))
-    except ValueError as exc:
-        reasons.append(f"capture-receipt-unreadable (not JSON: {exc})")
+        receipt = strict_json(data, "the capture receipt")
+    except CaptureUnbound as exc:
+        reasons.append(f"capture-receipt-unreadable ({exc})")
         return derived, reasons
     if not isinstance(receipt, dict):
         reasons.append("capture-receipt-unreadable (not a JSON object)")
         return derived, reasons
-    subject = receipt.get("subject") if isinstance(receipt.get("subject"), dict) else {}
-    look = receipt.get("look") if isinstance(receipt.get("look"), dict) else {}
-    evidence = receipt.get("evidence") if isinstance(receipt.get("evidence"), dict) else {}
+    subject, look, evidence = _obj(receipt, "subject"), _obj(receipt, "look"), _obj(receipt, "evidence")
 
-    # tone: every flavor field of the receipt, which must name one flavor the app reported and honoured.
-    named = {k: v for k, v in (("subject.lookFlavor", subject.get("lookFlavor")), ("look.lookFlavor", look.get("lookFlavor")),
-                               ("look.lookFlavorReported", look.get("lookFlavorReported")))}
+    def field(label, fn):
+        try:
+            return fn()
+        except CaptureUnbound as exc:
+            reasons.append(f"capture-{label}-unbound ({exc})")
+        except Exception as exc:   # fail closed: an unforeseen failure is an unbound field, never a traceback
+            reasons.append(f"capture-{label}-unbound (unexpected {type(exc).__name__})")
+        return None
+
+    def evidence_json(name, key):
+        ev_dir, sha = evidence.get("localEvidenceDir"), evidence.get(key)
+        if not isinstance(ev_dir, str) or not ev_dir or not _hex64(sha):
+            raise CaptureUnbound(f"the receipt names no evidence.localEvidenceDir and evidence.{key}")
+        path = Path(ev_dir) / name
+        raw = _read_file(path, name)
+        if _sha256_hex(raw) != sha:
+            raise CaptureUnbound(f"{path} does not hash to the receipt's evidence.{key}")
+        return strict_json(raw, str(path)), path
+
+    summary = field("summary", lambda: evidence_json("summary.json", "summaryJsonSha256")[0])
+
+    # tone: every flavor field of the receipt and of its hashed summary.json must name the one flavor the app reported and honoured.
+    named = {"subject.lookFlavor": subject.get("lookFlavor"), "look.lookFlavor": look.get("lookFlavor"),
+             "look.lookFlavorReported": look.get("lookFlavorReported")}
+    if isinstance(summary, dict):
+        named["summary.lookFlavor"] = summary.get("lookFlavor")
+        named["summary.lookFlavorReported"] = summary.get("lookFlavorReported")
     tones = {v for v in named.values() if isinstance(v, str) and v}
     if len(tones) > 1:
-        reasons.append("capture-tone-ambiguous (the receipt names " + ", ".join(f"{k}={v!r}" for k, v in named.items()) + ")")
-    elif not isinstance(named["look.lookFlavorReported"], str) or not named["look.lookFlavorReported"] or look.get("lookFlavorHonored") is not True:
-        reasons.append(f"capture-tone-unbound (look.lookFlavorReported={named['look.lookFlavorReported']!r}, "
-                       f"look.lookFlavorHonored={look.get('lookFlavorHonored')!r}: the app did not report the flavor it applied)")
+        reasons.append("capture-tone-ambiguous (the capture's records name " + ", ".join(f"{k}={v!r}" for k, v in named.items()) + ")")
+    elif not isinstance(summary, dict) or summary.get("lookAssistForced") is not True or look.get("lookFlavorHonored") is not True \
+            or any(not (isinstance(v, str) and v) for v in named.values()):
+        reasons.append("capture-tone-unbound (" + ", ".join(f"{k}={v!r}" for k, v in named.items())
+                       + f", look.lookFlavorHonored={look.get('lookFlavorHonored')!r}, summary.lookAssistForced="
+                       + f"{summary.get('lookAssistForced') if isinstance(summary, dict) else None!r}: the app did not report one flavor it applied)")
     else:
         derived["tone"] = named["look.lookFlavorReported"]
-        derived["sources"]["tone"] = "receipt look.lookFlavorReported (= subject.lookFlavor, lookFlavorHonored=true)"
+        derived["sources"]["tone"] = "receipt look.lookFlavorReported (= subject/look.lookFlavor and the hashed summary.json, honoured)"
 
     # grade: the hashed result.json the receipt names.
-    ev_dir, res_sha = evidence.get("localEvidenceDir"), evidence.get("resultJsonSha256")
-    if not isinstance(ev_dir, str) or not ev_dir or not isinstance(res_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", res_sha):
-        reasons.append("capture-grade-unbound (the receipt names no evidence.localEvidenceDir and evidence.resultJsonSha256)")
-    else:
-        res_path = Path(ev_dir) / "result.json"
-        try:
-            res_bytes = res_path.read_bytes()
-        except OSError as exc:
-            res_bytes = None
-            reasons.append(f"capture-grade-unbound ({res_path} is unreadable: {exc})")
-        if res_bytes is not None:
-            if _sha256_hex(res_bytes) != res_sha:
-                reasons.append(f"capture-grade-unbound ({res_path} does not hash to the receipt's evidence.resultJsonSha256)")
-            else:
-                try:
-                    la = json.loads(res_bytes.decode("utf-8-sig"))["visualQuality"]["lookAssist"]
-                    grade = la.get("presetGrade") if isinstance(la, dict) else None
-                except (ValueError, KeyError, TypeError):
-                    grade = None
-                if isinstance(grade, str) and grade:
-                    derived["grade"] = grade
-                    derived["sources"]["grade"] = f"{res_path} visualQuality.lookAssist.presetGrade (sha256 {res_sha})"
-                else:
-                    reasons.append(f"capture-grade-unbound ({res_path} carries no visualQuality.lookAssist.presetGrade)")
+    def grade():
+        doc, path = evidence_json("result.json", "resultJsonSha256")
+        g = _obj(_obj(doc, "visualQuality"), "lookAssist").get("presetGrade")
+        if not isinstance(g, str) or not g:
+            raise CaptureUnbound(f"{path} carries no visualQuality.lookAssist.presetGrade")
+        return g, f"{path} visualQuality.lookAssist.presetGrade"
+    got = field("grade", grade)
+    if got is not None:
+        derived["grade"], derived["sources"]["grade"] = got
 
-    # agx / lut / filter: the committed look receipt the receipt's leg spec binds.
-    spec_sha = subject.get("legSpecSha256")
-    stage_reason = None
-    marxml = None
-    if not isinstance(spec_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", spec_sha):
-        stage_reason = "the receipt names no subject.legSpecSha256"
-    else:
-        found, why = _find_leg_spec(spec_sha, Path(dual_venue_dir) / "legs")
-        if found is None:
-            stage_reason = why
-        else:
-            spec, spec_path = found
-            spec_look = spec.get("look") if isinstance(spec, dict) and isinstance(spec.get("look"), dict) else {}
-            rel, want = spec_look.get("receipt"), spec_look.get("receiptSha256")
-            if not isinstance(rel, str) or not rel or not isinstance(want, str) or not re.fullmatch(r"[0-9a-f]{64}", want):
-                stage_reason = (f"the leg spec {spec_path.name} names no look.receipt / look.receiptSha256, so the capture ran on the app's own "
-                                "AgX, LUT and filter settings, which no record names")
-            elif not re.fullmatch(r"look-receipts/[A-Za-z0-9._-]+\.marxml", rel):
-                stage_reason = f"the leg spec {spec_path.name} names look.receipt {rel!r}, not a look-receipts/<name>.marxml"
-            else:
-                mpath = Path(dual_venue_dir) / rel
-                try:
-                    mbytes = mpath.read_bytes()
-                except OSError as exc:
-                    mbytes = None
-                    stage_reason = f"the look receipt {mpath} is unreadable: {exc}"
-                if mbytes is not None:
-                    # The capture route read the COMMITTED blob (Read-DvCommittedLookReceipt); a Windows checkout may carry it with CRLF,
-                    # so, as Get-DvLegSpecSha256 does for the spec, line endings are normalised before the hash is compared.
-                    if want not in (_sha256_hex(mbytes), _sha256_hex(mbytes.replace(b"\r\n", b"\n"))):
-                        stage_reason = f"the look receipt {mpath} does not hash to its leg spec's look.receiptSha256"
-                    else:
-                        marxml = (mbytes, f"{rel} (sha256 {want}, bound by leg spec {spec_path.name})")
+    # agx / lut / filter: the look receipt the committed leg spec binds, as committed at the admission head.
+    def stages():
+        commit, spec_sha = _obj(receipt, "admission").get("headCommit"), subject.get("legSpecSha256")
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise CaptureUnbound("the receipt names no admission.headCommit (the revision its leg spec and look receipt are committed at)")
+        if not _hex64(spec_sha):
+            raise CaptureUnbound("the receipt names no subject.legSpecSha256")
+        spec, spec_path = committed_leg_spec(repo, commit, spec_sha)
+        spec_look = _obj(spec, "look")
+        spec_flavor = spec_look.get("lookFlavor") or "classic"
+        if derived["tone"] is not None and spec_flavor != derived["tone"]:
+            reasons.append(f"capture-tone-ambiguous (the committed leg spec {spec_path} is look.lookFlavor={spec_flavor!r}, the capture "
+                           f"reports {derived['tone']!r})")
+            derived["tone"] = None
+        rel, want = spec_look.get("receipt"), spec_look.get("receiptSha256")
+        if not isinstance(rel, str) or not rel or not _hex64(want):
+            raise CaptureUnbound(f"the leg spec {spec_path} names no look.receipt / look.receiptSha256, so the capture ran on the app's own "
+                                 "AgX, LUT and filter settings, which no record names")
+        if not re.fullmatch(r"look-receipts/[A-Za-z0-9._-]+\.marxml", rel):
+            raise CaptureUnbound(f"the leg spec {spec_path} names look.receipt {rel!r}, not a look-receipts/<name>.marxml")
+        if not isinstance(summary, dict) or summary.get("lookReceiptSha256") != want:
+            raise CaptureUnbound(f"the hashed summary.json's lookReceiptSha256 is not the leg spec's look.receiptSha256 {want}")
+        mbytes = _git(repo, "cat-file", "blob", f"{commit}:{DUAL_VENUE_REL}/{rel}")
+        if _sha256_hex(mbytes) != want:
+            raise CaptureUnbound(f"the look receipt {rel} committed at {commit[:12]} does not hash to its leg spec's look.receiptSha256")
+        return mbytes, f"{rel} (sha256 {want}, committed at {commit[:12]}, bound by leg spec {spec_path})"
+    marxml = field("look-receipt", stages)
     for stage, tag in REGRADE_RECEIPT_STAGES:
         value = None if marxml is None else _marxml_stage(marxml[0], tag)
         if value is None:
-            why = stage_reason if marxml is None else f"{marxml[1]} carries no single <{tag}>0|1</{tag}>"
+            why = "the look receipt is unbound (above)" if marxml is None else f"{marxml[1]} carries no single <{tag}>0|1</{tag}>"
             reasons.append(f"capture-{stage}-unbound ({why})")
         else:
             derived[stage] = value
             derived["sources"][stage] = f"{marxml[1]} <{tag}>"
+
+    # frames: the staged listing must be the capture's own hashed contact-frames manifest, entry for entry.
+    def frames():
+        doc, path = evidence_json("contact-frames.json", "contactFramesJsonSha256")
+        if not isinstance(doc, dict) or doc.get("schema") != CONTACT_FRAMES_SCHEMA:
+            raise CaptureUnbound(f"{path} is not a {CONTACT_FRAMES_SCHEMA} manifest")
+        manifest = _listing_map(doc, str(path))
+        if listed_path is None:
+            raise CaptureUnbound("no staged listing was given to compare with the manifest")
+        listed = _listing_map(strict_json(_read_file(listed_path, "the staged listing"), "the staged listing"), "the staged listing")
+        if listed != manifest:
+            raise CaptureUnbound(f"the staged listing {listed_path} is not the capture's hashed contact-frames manifest ({len(listed)} vs "
+                                 f"{len(manifest)} entries, {len(set(listed.items()) ^ set(manifest.items()))} differ)")
+        return f"{path} (= the staged listing)"
+    got = field("frames", frames)
+    if got is not None:
+        derived["sources"]["frames"] = got
 
     # validity: the engine's Film picture is a capture at Film's own tone row, with no grade laid yet, and AgX, LUT and filter off.
     if derived["tone"] is not None and derived["tone"] != "film":
@@ -1045,12 +1145,12 @@ def capture_bound_state(receipt_path, pinned_sha256, dual_venue_dir=DUAL_VENUE_D
     return derived, reasons
 
 
-def regrade_state(state_path, receipt_path=None, pinned_sha256=None, dual_venue_dir=DUAL_VENUE_DIR):
+def regrade_state(state_path, receipt_path=None, pinned_sha256=None, listed_path=None, repo=REPO_ROOT):
     """(valid, state, reasons, disagreements). LOOK-REGRADE-CAPTURE-BOUND-STATE-1: every field is DERIVED from the capture's own receipt
     (capture_bound_state); the --cinematic-state file, when given, is only compared with it, and every field where it disagrees is reported
-    (the receipt wins). valid only when the receipt binds tone=film, grade=none and AgX, LUT and filter all off."""
+    (the receipt wins). valid only when the receipt binds tone=film, grade=none, AgX, LUT and filter off, and the staged frames."""
     claimed = read_state_file(state_path) if state_path is not None else None
-    derived, reasons = capture_bound_state(receipt_path, pinned_sha256, dual_venue_dir)
+    derived, reasons = capture_bound_state(receipt_path, pinned_sha256, listed_path, repo)
     disagreements = []
     if claimed is not None:
         for field in ("tone", "agx", "lut", "filter"):
@@ -1074,7 +1174,11 @@ def regrade(arr, tables):
 def compose_regrade(args):
     require_local(args.out_dir)
     valid, state, reasons, disagreements = regrade_state(args.cinematic_state, getattr(args, "capture_receipt", None),
-                                                         getattr(args, "capture_receipt_sha256", None))
+                                                         getattr(args, "capture_receipt_sha256", None), args.cinematic_listed)
+    if args.illustrative and valid:
+        # an --illustrative strip is an eyeball aid and is ALWAYS marked invalid, whatever the capture binds (adversary A7)
+        valid = False
+        reasons = reasons + ["illustrative (--illustrative composes an eyeball-only strip: never evidence)"]
     for line in disagreements:
         print(f"REGRADE_STATE_DISAGREES {line} (the receipt wins)", file=sys.stderr)
     if not valid and not args.illustrative:
