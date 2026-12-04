@@ -25784,7 +25784,12 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
                       f"C:/build x) y/{key}=2/MainWindow.cpp", f"{key}=2/MainWindow.cpp", f"C:/build x) y/my {key}=2 old/MainWindow.cpp",
                       f"C:/{key}=2/build x) y/MainWindow.cpp", f"C:/my {key}=2/lib (x86)/MainWindow.cpp", f"C:/{key}/build (x/MainWindow.cpp",
                       f"C:/{key}=2/build (x/MainWindow.cpp", f"C:/{key} (x/MainWindow.cpp", f"C:/build (x y/my {key}=2/MainWindow.cpp", f"C:/q(x/{key}=2/MainWindow.cpp",
-                      f"C:/lib (a b) c/{key}=2/MainWindow.cpp"]
+                      f"C:/lib (a b) c/{key}=2/MainWindow.cpp",
+                      # r3 adversary A1 on 1867dbbf, its literal path first (an unclosed ` (` folder after a folder named like a key), then more of the same shape
+                      f"C:/my {key}=2/build (x/MainWindow.cpp", f"C:/my {key}/build (x/MainWindow.cpp", f"C:/my {key} (x/MainWindow.cpp",
+                      f"C:/my {key}=2 old/build (x/MainWindow.cpp", f"../my {key}=2/build (x/MainWindow.cpp", f"C:/lib (x86)/my {key}=2/build (x/MainWindow.cpp",
+                      f"C:/a (b) {key}=2/c (x86)/MainWindow.cpp", f"C:/my {key}=2 (x86)/MainWindow.cpp", f"C:/q({key}=2)/lib (x86)/MainWindow.cpp",
+                      f"C:/lib (a=b c)/{key}=2/MainWindow.cpp"]
         swap0 = self.specs_requesting(0)[:1]
         rows = self.judge([(self.log(self.swap("0") + f" ({path}:34279)"), swap0, 1) for path in paths])
         for i, path in enumerate(paths):
@@ -25809,7 +25814,9 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
                 # r2 adversary A2 on cf51c441, its literal inputs first: an earlier open parenthesis must not swallow the declaration into the location
                 for name, text in {"A2 open group": f" (C:/x( {key}=1)", "A2 empty group": f" (C:/x() {key}=2", "open, no close": f" (C:/x( {key}=1", "two groups": f" (C:/x (y) {key}=1)",
                                    "nested group": f" (C:/a ({key}=1)", "path-led": f" (C:/x/{key}=1)", "open path-led": f" (C:/x( y/{key}=1)"}.items():
-                    for ending in (" (MainWindow.cpp:123)", f" (src/{where}/MainWindow.cpp:123)", f" (../{where}/MainWindow.cpp:123)", location):
+                    # r3 adversary A2 on 1867dbbf, its literal ending (a stray `)` in a later folder) first of the last three: no pairing may reach back into the group
+                    for ending in (" (MainWindow.cpp:123)", f" (src/{where}/MainWindow.cpp:123)", f" (../{where}/MainWindow.cpp:123)", location,
+                                   " (src/build x)/MainWindow.cpp:123)", " (src x)/MainWindow.cpp:123)", " (src)/MainWindow.cpp:123)"):
                         shapes[(key, where, name, ending)] = (self.swap("0") + text + ending, why)
         swap0 = self.specs_requesting(0)[:1]
         rows = self.judge([(self.log(line), swap0, 0) for line, _ in shapes.values()])
@@ -25839,6 +25846,25 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
                     extra = f" {key}=9"
             lines.append(self.swap(str(value)) + extra + f" ({path}:{rng.randint(1, 99999)})")
             expected.append("UNKNOWN" if extra else value)
+        # r3 (adversary A1 and A2 on 1867dbbf): the same by construction, for a path that holds one folder with an unclosed ` (`, and for a declaration in an
+        # earlier group before a path that holds one folder with a stray `)`
+        plain = [n for n in names if "(" not in n]
+        for i in range(120):
+            sep = rng.choice("/\\")
+            value = rng.choice((0, 1, 2, 7, 2147483647))
+            if i % 2:
+                key = rng.choice(("session", "wgl_swap_interval_actual"))
+                group = rng.choice((f" (C:/x( {key}=1)", f" (C:/x() {key}=1", f" (C:/x (y) {key}=1)", f" (C:/a ({key}=1)", f" (x( {key}=1)"))
+                folders = ["src"] + [rng.choice(plain) for _ in range(rng.randint(0, 3))]
+                folders[rng.randrange(len(folders))] += rng.choice((")", " x)", ") y"))
+                lines.append(self.swap(str(value)) + group + f" ({sep.join(folders)}{sep}MainWindow.cpp:{rng.randint(1, 99999)})")
+                expected.append("UNKNOWN")
+            else:
+                folders = [rng.choice(plain) for _ in range(rng.randint(1, 4))]
+                folders.insert(rng.randint(0, len(folders)), rng.choice(("build (x", "b (y z", "session (x")))
+                root = rng.choice(("C:" + sep, sep, ".." + sep))
+                lines.append(self.swap(str(value)) + f" ({root}{sep.join(folders)}{sep}MainWindow.cpp:{rng.randint(1, 99999)})")
+                expected.append(value)
         swap0 = self.specs_requesting(0)[:1]
         rows = self.judge([(self.log(line), swap0, 0) for line in lines])
         for i, (line, want) in enumerate(zip(lines, expected)):
