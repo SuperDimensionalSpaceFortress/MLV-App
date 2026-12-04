@@ -192,8 +192,9 @@ inline constexpr int kPresentSetupStartupSamples = 4;
 inline bool presentSetupMeasured( const PresentSetupSample &s )
 {
     if( s.totalMs > 0.0 ) return true;
+    // r2 iteration 2 (r1 adversary pass 5 A5): a non-finite part timed nothing, so it never proves a block ran
     for( const double partMs : s.partsMs )
-        if( partMs > 0.0 ) return true;
+        if( std::isfinite( partMs ) && partMs > 0.0 ) return true;
     return false;
 }
 
@@ -262,12 +263,14 @@ inline SetupPart presentSetupMaxPart( const PresentSetupSample &s )
     return static_cast<SetupPart>( best );
 }
 
-/*! The setup's measured duration: its total, or the sum of its finite timed parts when that is larger. A block is never
- *  shorter than its timed parts; a failed texture handoff publishes setup_ms 0 while keeping the parts it timed, so the
- *  total alone would hide that block's stall (r2, r1 adversary pass 4 A2/A3). A non-finite total passes through. */
+/*! The setup's measured duration. A published total (above zero) or a non-finite one is read exactly as it is. A total
+ *  of zero or below was never published: a failed texture handoff returns before it exports setup_ms while keeping the
+ *  parts it timed, so the block is then the sum of its finite timed parts, a lower bound (r2, r1 adversary pass 4
+ *  A2/A3). Only the unpublished total is replaced, so a published 50.0 never becomes 50.000000000000007 through a
+ *  floating sum of its parts (pass 5 A3). */
 inline double presentSetupEffectiveMs( const PresentSetupSample &s )
 {
-    if( !std::isfinite( s.totalMs ) ) return s.totalMs;
+    if( !std::isfinite( s.totalMs ) || s.totalMs > 0.0 ) return s.totalMs;
     double timed = 0.0;
     for( const double partMs : s.partsMs )
         if( std::isfinite( partMs ) && partMs > 0.0 ) timed += partMs;
@@ -710,8 +713,11 @@ public:
         if( !m_setupFirstKnown )
         {
             m_setupFirstKnown = true;
-            m_setupFirstMs = s.totalMs;
-            return;
+            m_setupFirstMs = presentSetupEffectiveMs( s );   // r2 iteration 2 (pass 5 A2): never below its timed parts
+            // r2 iteration 2 (pass 5 A1): when an unreported block (noteUnreportedSetupBlocks) already took ordinal 1,
+            // this first REPORTED setup is not the allocation: it is still reported as present_setup_first_ms, and it is
+            // counted like any later setup (ordinal 2 is startup), so its stall is never lost.
+            if( !( measured && m_setupMeasured >= 2 ) ) return;
         }
         ++m_setupSamples;   // every existing count keeps every sample, phantoms included, exactly as before
         const int frame = s.displayFrame >= 0 ? s.displayFrame : -1;   // every negative frame is the unknown sentinel

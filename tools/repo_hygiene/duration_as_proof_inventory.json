@@ -3988,14 +3988,14 @@
     },
     {
       "path": "platform/qt/PlaybackSlipHistogram.h",
-      "anchor": "if ( partMs > 0.0 ) return true ;",
+      "anchor": "if ( std :: isfinite ( partMs ) && partMs > 0.0 ) return true ;",
       "class": "run_proof",
       "clock": "qpc_stage_clock",
-      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r1 (adversary pass 2 A3): the companion of the totalMs row in presentSetupMeasured. A setup that ran but whose total a failed GL AMaZE combine zeroed (llrpGpuPlaybackReconCombineTiming) keeps its timed parts, so any part above zero also proves the block ran. Same clock (QElapsedTimer::nsecsElapsed) and same limits: classification and max selection only; no count drops a sample.",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r1 (adversary pass 2 A3): the companion of the totalMs row in presentSetupMeasured. A setup that ran but whose total a failed GL AMaZE combine zeroed (llrpGpuPlaybackReconCombineTiming) keeps its timed parts, so any part above zero also proves the block ran. Same clock (QElapsedTimer::nsecsElapsed) and same limits: classification and max selection only; no count drops a sample. r2 iteration 2 (pass 5 A5): only a FINITE part counts, so a non-finite part never proves a block ran.",
       "status": "open",
       "successor": "PLAYBACK-PRESENT-SETUP-RAN-FLAG-1",
       "lines": [
-        196
+        197
       ]
     },
     {
@@ -4013,7 +4013,17 @@
       "anchor": "if ( std :: isfinite ( partMs ) && partMs > 0.0 ) timed += partMs ;",
       "class": "value_fallback_select",
       "clock": "qpc_stage_clock",
-      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (r1 adversary pass 4 A2/A3): presentSetupEffectiveMs sums the finite positive timed parts of a setup block so a total that a failed texture handoff published as 0 is never read below the parts it timed (effective = max(total, sum of parts)). The > 0.0 only filters a zero or negative part out of the sum (a zero part adds nothing either way); it never decides whether the block ran (presentSetupMeasured does) and never drops a sample from any count.",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (r1 adversary pass 4 A2/A3; r1 pass numbering continues in r2): presentSetupEffectiveMs sums the finite positive timed parts of a setup block so a total that a failed texture handoff published as 0 is never read below the parts it timed (effective = max(total, sum of parts)). The > 0.0 only filters a zero or negative part out of the sum (a zero part adds nothing either way); it never decides whether the block ran (presentSetupMeasured does) and never drops a sample from any count.",
+      "lines": [
+        276
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackSlipHistogram.h",
+      "anchor": "if ( ! std :: isfinite ( s . totalMs ) || s . totalMs > 0.0 ) return s . totalMs ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 2 (r1 adversary pass 5 A3): presentSetupEffectiveMs reads a published setup total (above zero, or non-finite) exactly as it is and replaces only an unpublished one (zero or below: a failed texture handoff returned before exporting setup_ms) with the sum of its timed parts, so a published 50.0 is never pushed over the strict 50 ms bar by a floating sum. A value select between the measured total and a lower-bound fallback; it never decides whether the block ran (presentSetupMeasured does) and never drops a sample from any count.",
       "lines": [
         273
       ]
