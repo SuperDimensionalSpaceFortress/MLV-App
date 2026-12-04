@@ -6624,6 +6624,9 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (off, "interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 (C:/build/xlook_assist_enabled=1/MainWindow.cpp:10716)", "HONOURED", None),
             (off, self.log("look_assist_enabled=0 xlook_assist_enabled=1"), "HONOURED", None),
             (off, self.log("look_assist_enabled=0 look_assist_enabled2=1 look_assist_enabled_x=1"), "HONOURED", None),
+            # r7b pass 17 A2 (its input verbatim, and a body form): the Kelvin spelling inside quotes, refused by both readers
+            (off, "interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 (C:/my' dir loo\u212a_assist_enabled=1 x/MainWindow.cpp:10716)", "NOT_HONOURED", "LOOK_ASSIST_OFF_UNOBSERVED"),
+            (off, self.log("look_assist_enabled=0 note=\"loo\u212a_assist_enabled=1\""), "NOT_HONOURED", "more than once"),
             # ...while a real ON record with a glued name beside it, or a glued name alone, is never off
             (off, self.log("look_assist_enabled=1 xlook_assist_enabled=0"), "NOT_HONOURED", "look_assist_enabled=1"),
             (off, self.log("xlook_assist_enabled=0 look_assist_enabled=1"), "NOT_HONOURED", "first field"),
@@ -6706,6 +6709,11 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (rec + "look_assist_enabled=1 xlook_assist_enabled=0", False, "look_assist_enabled=1"),
             (rec + "xlook_assist_enabled=0 look_assist_enabled=1", False, "first field"),
             (rec + "xlook_assist_enabled=1 look_assist_enabled=0", False, "first field"),
+            # r7b pass 17 A2 (its input verbatim, and its body forms): a U+212A Kelvin spelling INSIDE a quoted span is a second mention too, as the venue
+            # reader counts it (the gate's ordinal search missed it, and its field-key scan skips quoted text)
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 (C:/my' dir loo\u212a_assist_enabled=1 x/MainWindow.cpp:10716)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 note=\"loo\u212a_assist_enabled=1\"", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 note='a LOO\u212a_ASSIST_ENABLED'", False, "named 2 times"),
             # ...and a non-ASCII char is no name char to the parser, which reads the key after it, so that mention still counts
             (rec + "look_assist_enabled=0 \u00e9look_assist_enabled=1", False, "named 2 times"),
             (rec + "look_assist_enabled=0 \u212alook_assist_enabled=1", False, "named 2 times"),
@@ -6985,7 +6993,8 @@ class LookAssistEvidenceTests(unittest.TestCase):
         locs = [f" ({p}/MainWindow.cpp:10716)" for p in paths]
         gui_lines = ["interaction_trace event=gui_smoke.visual_state " + body + loc for loc in locs]
         # r4 (adversary pass 8 A2): a second family puts the random pieces in the record BODY (no location), where no whole-word mention is path text
-        body_pieces = ["/", "\\", key, key.upper(), " ", "x", "=1", ":1", "p=C:/", "-", " /tail", "_", "9", "\u00e9", " x" + key + "=1"]
+        body_pieces = ["/", "\\", key, key.upper(), " ", "x", "=1", ":1", "p=C:/", "-", " /tail", "_", "9", "\u00e9", " x" + key + "=1",
+                       "'", "\"", "loo\u212a_assist_enabled"]   # pass 17 A2: quotes around a U+212A Kelvin spelling (Python's lower() folds it to k)
         noises = ["".join(rng.choice(body_pieces) for _ in range(rng.randint(1, 7))) for _ in range(240)]
         noises += ["path=C:/x look_assist_enabled:1 /tail", "path=C:/x look_assist_enabled /tail", "C:/a/look_assist_enabled-b", "xlook_assist_enabled=1"]
         body_lines = [f"look_assist_enabled=0 {n} look_assist_flavor=none" for n in noises]

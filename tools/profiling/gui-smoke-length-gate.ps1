@@ -842,13 +842,12 @@ function Test-GuiSmokeLookAssistOff {
     # r7b (sol B1 on 1a818f59, its input: `... look_assist_enabled=0 (C:/build/xlook_assist_enabled=1/MainWindow.cpp:10716)`): the key inside a longer
     # name is another name. A mention is the WHOLE name, with no ASCII letter, digit or underscore before or after it: the boundary of
     # Get-DvLookKeyTokens (DualVenueRunner.psm1) and the key charset of Convert-PlaybackLogLineToObject, so no key the parser reads is skipped
+    # r7b pass 17 A2 (its input: `... look_assist_enabled=0 (C:/my' dir loo<U+212A>_assist_enabled=1 x/MainWindow.cpp:10716)`): the ordinal search missed a
+    # Kelvin spelling and the field-key scan below skips quoted text, so this is the venue reader's own pattern and options ($script:DvCi)
     $mentions = [System.Collections.Generic.List[int]]::new()
-    $at = $Line.IndexOf('look_assist_enabled', $oic)
-    while ($at -ge 0) {
-        $glued = ($at -gt 0 -and [regex]::IsMatch([string]$Line[$at - 1], '[A-Za-z0-9_]')) -or
-            ($at + 19 -lt $Line.Length -and [regex]::IsMatch([string]$Line[$at + 19], '[A-Za-z0-9_]'))
-        if (-not $glued -and -not (Test-GuiSmokePathMention -Text $Line -At $at -Length 19)) { $mentions.Add($at) }
-        $at = $Line.IndexOf('look_assist_enabled', $at + 1, $oic)
+    foreach ($m in [regex]::Matches($Line, '(?<!(?-i:[A-Za-z0-9_]))look_assist_enabled(?!(?-i:[A-Za-z0-9_]))',
+        [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')) {
+        if (-not (Test-GuiSmokePathMention -Text $Line -At $m.Index -Length $m.Length)) { $mentions.Add($m.Index) }
     }
     $lookCount = $mentions.Count
     $states = [int[]]@(Get-GuiSmokeQuoteStates -Text $Line)
