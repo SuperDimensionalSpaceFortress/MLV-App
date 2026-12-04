@@ -32,7 +32,14 @@ import os
 import re
 import sys
 
-SLUG_RE = re.compile(r"^gpt-(?P<version>[0-9]+(?:\.[0-9]+)*)-(?P<tier>[a-z0-9]+)$")
+# r3 (r2b pass 3 advisory A5): \Z, not $ -- '$' also matches before a final LF, so 'gpt-6.2-sol\n' was a
+# candidate (and won) although both consumers refuse it.
+SLUG_RE = re.compile(r"^gpt-(?P<version>[0-9]+(?:\.[0-9]+)*)-(?P<tier>[a-z0-9]+)\Z")
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A3): the ONE catalogue-stamp grammar, RFC 3339 as the
+# Codex CLI writes it. Invoke-Lane.ps1 and Promote-CodexPin.ps1 re-check a success result's fetchedAt
+# against the same pattern (CODEX_FETCHED_AT_PATTERN there), so a stamp the resolver answers ok for is
+# always one both consumers accept, and a forged one ("yesterday") never is. Used with fullmatch only.
+FETCHED_AT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})")
 
 REQUIRED_VISIBILITY = "list"
 REQUIRED_REASONING_LEVEL = "high"
@@ -59,6 +66,10 @@ def _parse_fetched_at(value):
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
+        return None
+    # r3: and fromisoformat accepts far more than RFC 3339 (any separator, '+0000', no seconds), which
+    # the consumers cannot re-check; only the shared grammar is a catalogue stamp.
+    if FETCHED_AT_RE.fullmatch(value) is None:
         return None
     text = value.strip()
     if text.endswith(("Z", "z")):
@@ -93,7 +104,8 @@ def _load_catalogue(cache_path, now=None):
     try:
         with open(cache_path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+    # r3 (r2b pass 3 advisory A6): a catalogue nested deeper than the decoder's stack is a RecursionError.
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
         return None, "cache-unreadable:%s" % exc
     models = data.get("models") if isinstance(data, dict) else None
     if not isinstance(models, list):

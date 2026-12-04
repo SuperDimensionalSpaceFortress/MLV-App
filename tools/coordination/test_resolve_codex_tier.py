@@ -237,6 +237,29 @@ class ResolveCodexTierUnitTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(meta, {"model": "gpt-6-sol", "fetchedAt": stamp, "clientVersion": None})
 
+    def test_a_slug_with_a_trailing_newline_is_no_candidate(self):
+        # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 advisory A5): '$' in SLUG_RE matched before a final
+        # LF, so 'gpt-6.2-sol\n' won and both consumers then refused it, leaving the valid gpt-6.1-sol unused.
+        cache = Path(self._tmp()) / "models_cache.json"
+        _write_cache(cache, ["gpt-6.2-sol\n", "gpt-6.1-sol"])
+        for tiers in (["sol"], ["sol", "sol"]):
+            meta, tier, error = resolve_codex_tier.resolve_tiers(tiers[:1], str(cache))
+            self.assertIsNone(error)
+            self.assertEqual(meta["models"], {"sol": "gpt-6.1-sol"})
+        resolved, error = resolve_codex_tier.resolve("sol", str(cache))
+        self.assertEqual((resolved, error), ("gpt-6.1-sol", None))
+
+    def test_a_catalogue_nested_too_deep_is_one_typed_failure(self):
+        # r3 (r2b pass 3 advisory A6): json.load raised RecursionError past the typed failure writer.
+        cache = Path(self._tmp()) / "models_cache.json"
+        cache.write_text("[" * 100000 + "0" + "]" * 100000, encoding="utf-8")
+        resolved, error = resolve_codex_tier.resolve("sol", str(cache))
+        self.assertIsNone(resolved)
+        self.assertTrue(error.startswith("cache-unreadable:"), error)
+        meta, tier, error = resolve_codex_tier.resolve_tiers(["sol", "luna"], str(cache))
+        self.assertIsNone(meta)
+        self.assertTrue(error.startswith("cache-unreadable:"), error)
+
     def test_resolve_with_meta_reports_the_cache_writers_client_version(self):
         # ~/.codex/models_cache.json is shared by every Codex CLI on the machine and each rewrites it
         # with the catalogue its own version was offered, so the writer's version travels with the model.

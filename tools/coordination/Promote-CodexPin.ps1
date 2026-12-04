@@ -91,6 +91,9 @@ $WindowsSandbox = $WindowsSandbox.ToLowerInvariant()
 # containment tests pin both literals in both files.
 $CODEX_PIN_EXE_RELATIVE = 'node_modules\.bin\codex.cmd'
 $CODEX_PIN_VERSION_PATTERN = '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A3): resolve-codex-tier.py's FETCHED_AT_RE (RFC 3339), the
+# one stamp grammar the resolver, this promoter and Invoke-Lane.ps1 share; a test keeps the three equal.
+$CODEX_FETCHED_AT_PATTERN = '\A[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})\z'
 # codex-exec-health.ps1 classification rule (hub tool, CODEX-KEY-EXEC-PREFLIGHT-1).
 $EXEC_OK_PATTERN = '(?m)^[ \t]*(?:succeeded in \d+ms|exited (?!-1 in 0ms)-?\d+ in \d+ms)'
 $EXEC_REJECTED_PATTERN = '(?m)^.*(?:Failed to create unified exec process|setup refresh had errors|CreateProcess \{ message: "Rejected).*$'
@@ -127,15 +130,22 @@ function Invoke-Bounded {
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
     $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A4): ONE deadline, counted from before Process.Start.
+    # The exit wait gets only what Process.Start and the stdin write left of it, and a child that ends
+    # after the deadline (the caller was held or descheduled) is timedOut with no exit code, never a
+    # late exit 0.
+    $deadlineMs = [math]::Max(1, $TimeoutSec) * 1000
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $p = [System.Diagnostics.Process]::Start($psi)
     $o = $p.StandardOutput.ReadToEndAsync()
     $e = $p.StandardError.ReadToEndAsync()
     if ($StdIn) { $p.StandardInput.Write($StdIn) }
     $p.StandardInput.Close()
-    $timedOut = -not $p.WaitForExit([math]::Max(1, $TimeoutSec) * 1000)
+    $leftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
+    $timedOut = -not ($leftMs -gt 0 -and $p.WaitForExit($leftMs))
+    if (-not $timedOut -and $sw.ElapsedMilliseconds -gt $deadlineMs) { $timedOut = $true }
     $killError = $null
-    if ($timedOut) { try { $p.Kill($true) } catch { $killError = $_.Exception.Message } }
+    if ($timedOut -and -not $p.HasExited) { try { $p.Kill($true) } catch { $killError = $_.Exception.Message } }
     # Bounded cleanup: the post-kill exit wait has its own deadline, the stream drains get what is
     # left of the same budget, and neither is ever an unbounded wait.
     $budgetMs = $CLEANUP_BUDGET_SEC * 1000
@@ -239,7 +249,8 @@ function Get-ExeVersion {
 }
 
 # ------------------------------------------------------------------ 1. install
-if ((Get-ExeVersion) -ceq $Version) {
+# r3 (r2b pass 3 A2 class): ordinal, never -ceq (a culture compare ignores U+00AD).
+if ([string]::Equals((Get-ExeVersion), $Version, [System.StringComparison]::Ordinal)) {
     Add-Step 'install' "SKIPPED: $exe already reports $Version"
 } else {
     New-Item -ItemType Directory -Force -Path $prefix | Out-Null
@@ -256,7 +267,7 @@ if ((Get-ExeVersion) -ceq $Version) {
 
 # ------------------------------------------------------------------ 2. version
 $actual = Get-ExeVersion
-if ($actual -cne $Version) {
+if (-not [string]::Equals($actual, $Version, [System.StringComparison]::Ordinal)) {
     Add-Step 'version' "FAILED: $exe reports '$actual'"
     Stop-Promotion 11 "installed exe reports '$actual', expected '$Version'"
 }
@@ -351,7 +362,9 @@ if ($Model) {
     $pyArgs = @()
     if ((Split-Path -Leaf $py) -ieq 'py.exe') { $pyArgs += '-3' }
     # `pwsh -File ... -Tiers sol,luna` arrives as ONE string, so each entry is split on commas.
-    $tierList = @($Tiers | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+    # r3 (r2b pass 3 A2 class): duplicates are dropped ORDINALLY (Select-Object -Unique compares by culture).
+    $tierSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $tierList = @($Tiers | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Where-Object { $tierSeen.Add($_) })
     if ($tierList.Count -eq 0) { Add-Step 'model' 'FAILED: no tiers'; Stop-Promotion 18 '-Tiers is empty and no -Model was given: nothing to probe' }
     # r2b (r2b pass 2 A2): a tier is the resolver's tier grammar ([a-z0-9]+, as in its SLUG_RE), at most
     # 32 characters, and at most 32 tiers, so the one --tiers argument stays far below the CreateProcess
@@ -379,47 +392,63 @@ if ($Model) {
     # r2b pass 2 A1: tier rows are matched case-sensitively (an [ordered] map folds 'SOL' into 'sol'),
     # a repeated or unrequested row is refused, each model must be a gpt-<version>-<tier> slug of ITS
     # tier, and the stamp must be non-blank text.
+    # r3 (r2b pass 3 A1-A3): the result is read STRICTLY. The root and every tier row must be a JSON object
+    # whose member names are known and appear ONCE (a repeated member made the first string and the last ok
+    # win), compared ORDINALLY (-ceq/-ccontains compare by culture and ignore U+00AD, so 'so<SHY>l' passed
+    # as sol and 'fetched<SHY>At' as fetchedAt). Every value has its JSON type: ok a boolean, tiers an array,
+    # tier/resolvedModel/error/cache strings, fetchedAt RFC 3339 text in the resolver's own grammar
+    # ($CODEX_FETCHED_AT_PATTERN; 'yesterday' never was a catalogue stamp), clientVersion a string or null.
     $why = $null; $failedTier = $tierList[0]
+    $requestedTiers = [System.Collections.Generic.HashSet[string]]::new([string[]]$tierList, [System.StringComparer]::Ordinal)
     $resolvedByTier = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
-    # One property of a JSON object as a string (or $null when it is absent or not a JSON string).
-    function Get-JsonText($Element, [string]$Name) {
-        if ($Element.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $null }
+    # One JSON object -> an ordinal name -> element map. Throws on a non-object, an unknown or a repeated name.
+    function Read-StrictObject($Element, [string[]]$Known, [string]$What) {
+        if ($Element.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { throw "$What is not a JSON object" }
+        $members = [System.Collections.Generic.Dictionary[string, System.Text.Json.JsonElement]]::new([System.StringComparer]::Ordinal)
         foreach ($p in $Element.EnumerateObject()) {
-            if ($p.Name -ceq $Name -and $p.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { return $p.Value.GetString() }
+            if ([Array]::IndexOf($Known, $p.Name) -lt 0) { throw "$What has an unknown member '$($p.Name)'" }
+            if ($members.ContainsKey($p.Name)) { throw "$What names member '$($p.Name)' twice" }
+            $members[$p.Name] = $p.Value
         }
-        return $null
+        return , $members
+    }
+    # A member as text: $null when absent (or JSON null and -AllowNull); throws for any other JSON type.
+    function Get-StrictText($Members, [string]$Name, [switch]$AllowNull) {
+        if (-not $Members.ContainsKey($Name)) { return $null }
+        $value = $Members[$Name]
+        if ($value.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { return $value.GetString() }
+        if ($AllowNull -and $value.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { return $null }
+        throw "member '$Name' is not a JSON string"
     }
     try {
         $tierDoc = [System.Text.Json.JsonDocument]::Parse([string]$mr.out)
         try {
-            $root = $tierDoc.RootElement
-            $okTrue = $false; $tiersEl = $null
-            if ($root.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
-                foreach ($p in $root.EnumerateObject()) {
-                    if ($p.Name -ceq 'ok') { $okTrue = ($p.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::True) }
-                    if ($p.Name -ceq 'tiers' -and $p.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { $tiersEl = $p.Value }
-                }
+            $root = Read-StrictObject $tierDoc.RootElement @('ok', 'tier', 'tiers', 'fetchedAt', 'clientVersion', 'error', 'cache') 'the resolver result'
+            $okKind = if ($root.ContainsKey('ok')) { $root['ok'].ValueKind } else { [System.Text.Json.JsonValueKind]::Undefined }
+            if ($okKind -ne [System.Text.Json.JsonValueKind]::True -and $okKind -ne [System.Text.Json.JsonValueKind]::False) {
+                throw 'ok is not a JSON boolean'
             }
-            $stampText = Get-JsonText $root 'fetchedAt'
-            if ($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { $why = 'unparseable resolver output' }
-            elseif (-not $okTrue) {
-                $tierText = Get-JsonText $root 'tier'
-                if ($tierText) { $failedTier = $tierText }
-                $errText = Get-JsonText $root 'error'
-                $why = if ($errText) { $errText } else { 'unparseable resolver output' }
-            } elseif ($mr.exit -ne 0) { $why = "resolver answered ok but exited $($mr.exit) (timedOut=$($mr.timedOut))" }
-            elseif ([string]::IsNullOrWhiteSpace($stampText)) { $why = 'resolver result has no fetchedAt text' }
+            if ($okKind -eq [System.Text.Json.JsonValueKind]::False) {
+                $tierText = Get-StrictText $root 'tier' -AllowNull
+                if ($null -ne $tierText -and $requestedTiers.Contains($tierText)) { $failedTier = $tierText }
+                $errText = Get-StrictText $root 'error' -AllowNull
+                $why = if ($errText) { $errText } else { 'resolver answered ok:false with no error' }
+            } elseif ($mr.timedOut -or $mr.exit -ne 0) { $why = "resolver answered ok but exited $($mr.exit) (timedOut=$($mr.timedOut))" }
             else {
+                foreach ($stray in @('tier', 'error')) { if ($root.ContainsKey($stray)) { throw "a success result carries '$stray'" } }
+                if (-not $root.ContainsKey('tiers') -or $root['tiers'].ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { throw 'tiers is not a JSON array' }
+                $stampText = Get-StrictText $root 'fetchedAt'
+                if ($null -eq $stampText -or $stampText -cnotmatch $CODEX_FETCHED_AT_PATTERN) { throw 'fetchedAt is not an RFC 3339 catalogue stamp' }
+                [void](Get-StrictText $root 'clientVersion' -AllowNull)
                 $modelsFetchedAt = $stampText
-                if ($null -ne $tiersEl) {
-                    foreach ($entry in $tiersEl.EnumerateArray()) {
-                        $t = Get-JsonText $entry 'tier'; $m = Get-JsonText $entry 'resolvedModel'
-                        if ($null -eq $t -or $tierList -cnotcontains $t) { $why = "resolver result names a tier that was not requested ($t)"; break }
-                        $failedTier = $t
-                        if ($resolvedByTier.ContainsKey($t)) { $why = 'resolver result names this tier twice'; break }
-                        if ($null -eq $m -or $m -cnotmatch ('\Agpt-[0-9]+(?:\.[0-9]+)*-' + [regex]::Escape($t) + '\z')) { $why = "resolver result model '$m' is not a gpt-<version>-$t slug"; break }
-                        $resolvedByTier[$t] = $m
-                    }
+                foreach ($entry in $root['tiers'].EnumerateArray()) {
+                    $row = Read-StrictObject $entry @('tier', 'resolvedModel') 'a tier row'
+                    $t = Get-StrictText $row 'tier'; $m = Get-StrictText $row 'resolvedModel'
+                    if ($null -eq $t -or $t -cnotmatch '\A[a-z0-9]{1,32}\z' -or -not $requestedTiers.Contains($t)) { $why = "resolver result names a tier that was not requested ($t)"; break }
+                    $failedTier = $t
+                    if ($resolvedByTier.ContainsKey($t)) { $why = 'resolver result names this tier twice'; break }
+                    if ($null -eq $m -or $m -cnotmatch ('\Agpt-[0-9]+(?:\.[0-9]+)*-' + [regex]::Escape($t) + '\z')) { $why = "resolver result model '$m' is not a gpt-<version>-$t slug"; break }
+                    $resolvedByTier[$t] = $m
                 }
                 if ($null -eq $why) {
                     foreach ($tierName in $tierList) {
@@ -428,10 +457,10 @@ if ($Model) {
                 }
             }
         } finally { $tierDoc.Dispose() }
-    } catch { $why = "unparseable resolver output: $($_.Exception.Message)" }
+    } catch { $why = "unreadable resolver result: $($_.Exception.Message)" }
     if ($null -ne $why) {
         Add-Step 'resolve-tiers' "FAILED: tier '$failedTier': $why" $mr
-        if ($tierList -ccontains $failedTier) { Add-Step "model-$failedTier" "FAILED: $why" }
+        if ($requestedTiers.Contains([string]$failedTier)) { Add-Step "model-$failedTier" "FAILED: $why" }
         Stop-Promotion 18 "tier '$failedTier' did not resolve: $why"
     }
     Add-Step 'resolve-tiers' ("OK: " + (($tierList | ForEach-Object { '{0}={1}' -f $_, $resolvedByTier[$_] }) -join ', ')) $mr

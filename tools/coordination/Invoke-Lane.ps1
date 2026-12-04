@@ -330,6 +330,9 @@ $PYTHON_EXE_RESOLUTION = Resolve-LaneExecutable -OverrideEnvName 'MLV_LANE_PYTHO
 $PYTHON_EXE = $PYTHON_EXE_RESOLUTION.Path
 $LANE_NO_BACKGROUND_HOOK = Join-Path $PSScriptRoot 'lane-no-background.py'
 $RESOLVE_CODEX_TIER_SCRIPT = Join-Path $PSScriptRoot 'resolve-codex-tier.py'
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A3): resolve-codex-tier.py's FETCHED_AT_RE (RFC 3339), the
+# one stamp grammar the resolver, this launcher and Promote-CodexPin.ps1 share; a test keeps the three equal.
+$CODEX_FETCHED_AT_PATTERN = '\A[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})\z'
 
 # LANE-MODEL-CURRENCY-1: resolves a codex-engine lane's TIER (e.g. 'sol') to the current
 # highest-version slug via resolve-codex-tier.py, which reads live from
@@ -380,8 +383,8 @@ function Resolve-CodexModelTier {
         throw "codex-tier-resolution-failed: tier '$Tier' produced a malformed resolver result: $($_.Exception.Message)"
     }
     # MODEL-POSTURE-R16-1: the resolver also reports the catalogue's own fetched_at, so the
-    # receipt can show how old the model list was when this lane's model was chosen. A resolver
-    # that predates the field leaves it $null (recorded as such, never invented).
+    # receipt can show how old the model list was when this lane's model was chosen. r3: the field is
+    # required (resolve-codex-tier.py always prints it on success); a result without it is refused.
     # LANE-MODEL-CURRENCY-SOL-6-2-1 r2 (adversary A3, sibling of A1 in Promote-CodexPin.ps1): the stamp
     # is read with System.Text.Json. ConvertFrom-Json turns a short enough ISO stamp into a [datetime],
     # and [string] then wrote '12/04/2026 03:29:38' (no zone, no fraction) into the receipt.
@@ -389,7 +392,14 @@ function Resolve-CodexModelTier {
     # ConvertFrom-Json unwraps a one-element array and reads "false" as true, so the result must be a
     # JSON object whose ok is JSON true and whose resolvedModel is a whole gpt-<version>-<tier> slug of
     # THIS tier (case-sensitive, no trailing newline); anything else is codex-tier-resolution-failed.
-    $fetchedAt = $null; $stjModel = $null; $stjOk = $false
+    # r3 (r2b pass 3 A1-A3): read STRICTLY. Member names must be known and appear ONCE, compared ORDINALLY
+    # (a repeated member made the first string and the last ok win; -ceq/-cne compare by culture and ignore
+    # U+00AD, so 'fetched<SHY>At' was read as fetchedAt). tier must equal THIS lane's tier, fetchedAt must be
+    # RFC 3339 text in the resolver's own grammar ($CODEX_FETCHED_AT_PATTERN; never raw JSON or 'yesterday'),
+    # and clientVersion a JSON string or null (a Boolean used to be recorded as 'True').
+    $stjMembers = [System.Collections.Generic.Dictionary[string, System.Text.Json.JsonElement]]::new([System.StringComparer]::Ordinal)
+    $stjKnown = [string[]]@('ok', 'tier', 'resolvedModel', 'fetchedAt', 'clientVersion', 'error', 'cache')
+    $stjText = @{}
     try {
         $stampDoc = [System.Text.Json.JsonDocument]::Parse($resolverOutputText)
         try {
@@ -397,29 +407,51 @@ function Resolve-CodexModelTier {
                 throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result that is not a JSON object"
             }
             foreach ($stampProp in $stampDoc.RootElement.EnumerateObject()) {
-                if ($stampProp.Name -ceq 'ok') { $stjOk = ($stampProp.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::True) }
-                if ($stampProp.Name -ceq 'resolvedModel' -and $stampProp.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $stjModel = $stampProp.Value.GetString() }
-                if ($stampProp.Name -cne 'fetchedAt') { continue }
-                $fetchedAt = switch ($stampProp.Value.ValueKind) {
-                    ([System.Text.Json.JsonValueKind]::String) { $stampProp.Value.GetString() }
-                    ([System.Text.Json.JsonValueKind]::Null) { $null }
-                    default { $stampProp.Value.GetRawText() }
+                if ([Array]::IndexOf($stjKnown, $stampProp.Name) -lt 0) {
+                    throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result with an unknown member"
                 }
+                if ($stjMembers.ContainsKey($stampProp.Name)) {
+                    throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result naming '$($stampProp.Name)' twice"
+                }
+                $stjMembers[$stampProp.Name] = $stampProp.Value
+            }
+            if (-not $stjMembers.ContainsKey('ok') -or $stjMembers['ok'].ValueKind -ne [System.Text.Json.JsonValueKind]::True) {
+                throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result whose ok is not JSON true"
+            }
+            foreach ($stray in @('error')) {
+                if ($stjMembers.ContainsKey($stray)) { throw "codex-tier-resolution-failed: tier '$Tier' produced a success result carrying '$stray'" }
+            }
+            # Each text member: a JSON string (GetString inside this try, so a lone surrogate is a typed refusal),
+            # JSON null only for clientVersion, and absent only for clientVersion.
+            foreach ($textName in @('tier', 'resolvedModel', 'fetchedAt', 'clientVersion')) {
+                if (-not $stjMembers.ContainsKey($textName)) {
+                    if ($textName -ceq 'clientVersion') { $stjText[$textName] = $null; continue }
+                    throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result with no $textName"
+                }
+                $textValue = $stjMembers[$textName]
+                if ($textValue.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $stjText[$textName] = $textValue.GetString() }
+                elseif ($textName -ceq 'clientVersion' -and $textValue.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $stjText[$textName] = $null }
+                else { throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result whose $textName is not a JSON string" }
             }
         } finally { $stampDoc.Dispose() }
     } catch {
         if ($_.Exception.Message -like 'codex-tier-resolution-failed:*') { throw }
         throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result System.Text.Json cannot read: $($_.Exception.Message)"
     }
-    if (-not $stjOk) { throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result whose ok is not JSON true" }
-    if ($null -eq $stjModel -or $stjModel -cnotmatch ('\Agpt-[0-9]+(?:\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
+    if (-not [string]::Equals($stjText['tier'], $Tier, [System.StringComparison]::Ordinal)) {
+        throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result for another tier"
+    }
+    $stjModel = $stjText['resolvedModel']
+    if ($stjModel -cnotmatch ('\Agpt-[0-9]+(?:\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
         throw "codex-tier-resolution-failed: tier '$Tier' produced a resolvedModel that is not a gpt-<version>-$Tier slug"
     }
-    $clientVersionProp = $resolverParsed.PSObject.Properties['clientVersion']
+    if ($stjText['fetchedAt'] -cnotmatch $CODEX_FETCHED_AT_PATTERN) {
+        throw "codex-tier-resolution-failed: tier '$Tier' produced a fetchedAt that is not an RFC 3339 catalogue stamp"
+    }
     return [pscustomobject]@{
         Model         = $stjModel
-        FetchedAt     = $fetchedAt
-        ClientVersion = if ($null -ne $clientVersionProp -and $null -ne $clientVersionProp.Value) { [string]$clientVersionProp.Value } else { $null }
+        FetchedAt     = $stjText['fetchedAt']
+        ClientVersion = $stjText['clientVersion']
     }
 }
 
@@ -555,6 +587,14 @@ $CODEX_PIN_FILE = Join-Path $PSScriptRoot 'codex-pin.json'
 $CODEX_PIN_EXE_RELATIVE = 'node_modules\.bin\codex.cmd'
 $CODEX_PIN_VERSION_PATTERN = '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 $CODEX_PIN_WINDOWS_SANDBOXES = @('elevated', 'unelevated')
+# True when $Value is one of $Allowed, ORDINALLY (r3, r2b pass 3 A2 class): PowerShell's -ccontains,
+# -cnotcontains, -ceq and -cne compare by culture, which ignores U+00AD, so 'elev<SHY>ated' and
+# 'gpt-6-so<SHY>l' used to match. Pure; never throws.
+function Test-OrdinalMember([object[]]$Allowed, $Value) {
+    if ($Value -isnot [string]) { return $false }
+    foreach ($a in $Allowed) { if ($a -is [string] -and [string]::Equals($a, $Value, [System.StringComparison]::Ordinal)) { return $true } }
+    return $false
+}
 
 # `<exe> --version` -> the version string ('codex-cli 0.160.1' -> '0.160.1'), or $null on any
 # failure (missing exe, non-zero exit, timeout, unparseable output). Bounded; never throws.
@@ -630,7 +670,7 @@ function Resolve-CodexExe {
         $pinSandbox = if ($null -ne $sandboxProp) { [string]$sandboxProp.Value } else { '' }
         if ($pinVersion -notmatch $CODEX_PIN_VERSION_PATTERN) {
             $r.pinState = 'PIN_INVALID'; $r.detail = "pin file $PinFile has no plain semver 'version' (got '$pinVersion')"
-        } elseif ($CODEX_PIN_WINDOWS_SANDBOXES -cnotcontains $pinSandbox) {
+        } elseif (-not (Test-OrdinalMember $CODEX_PIN_WINDOWS_SANDBOXES $pinSandbox)) {
             # Case-exact (PR #339 r2): 'Elevated' would otherwise pass and be forwarded verbatim.
             $r.pinState = 'PIN_INVALID'; $r.detail = "pin file $PinFile 'windowsSandbox' must be one of $($CODEX_PIN_WINDOWS_SANDBOXES -join '|') (got '$pinSandbox')"
         } else {
@@ -650,9 +690,10 @@ function Resolve-CodexExe {
                 $actual = Get-CodexCliVersion -CodexExe $candidate
                 # Versions compare case-exactly; one that differs only in case is an invalid pin
                 # (the promoter writes the exe's own spelling), not a different version.
-                if ($null -ne $actual -and $actual -cne $pinVersion -and $actual -ieq $pinVersion) {
+                $sameVersion = [string]::Equals($actual, $pinVersion, [System.StringComparison]::Ordinal)
+                if ($null -ne $actual -and -not $sameVersion -and [string]::Equals($actual, $pinVersion, [System.StringComparison]::OrdinalIgnoreCase)) {
                     $r.pinState = 'PIN_INVALID'; $r.detail = "pin file $PinFile 'version' '$pinVersion' differs only in case from the pinned exe's '$actual'"
-                } elseif ($actual -cne $pinVersion) {
+                } elseif (-not $sameVersion) {
                     $r.pinState = 'PIN_VERSION_MISMATCH'; $r.detail = "pinned exe $candidate reports '$actual', pin says '$pinVersion'"
                 } else {
                     $pinnedExe = $candidate
@@ -675,7 +716,7 @@ function Test-PinModelUnprobed {
         [Parameter(Mandatory = $true)]$ExeStamp,
         [Parameter(Mandatory = $true)][string]$Model
     )
-    return (@($ExeStamp.probedModels) -cnotcontains $Model)
+    return (-not (Test-OrdinalMember @($ExeStamp.probedModels) $Model))
 }
 
 # MODEL-POSTURE-R16-1: demote a PINNED stamp to the typed state PIN_MODEL_UNPROBED, pointing it at

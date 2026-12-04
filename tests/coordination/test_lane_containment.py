@@ -700,12 +700,15 @@ def test_codex_lane_resolves_tier_to_the_highest_version_slug_in_the_cache(fixtu
 
 @pytest.mark.parametrize("prefix,separator,fraction", [
     ("", "T", ""), ("", "T", ".5"), ("", "T", ".707255"), ("", "T", ".7072559"), ("", "T", ".707255900"),
-    ("\t", "T", ".707255900"), ("", '"', ".707255900"), ("", "\\", ".707255900")])
+    ("", "t", ".707255900"), ("", " ", ".707255900")])
 def test_codex_lane_receipt_keeps_the_catalogue_stamp_text_exactly(fixture_tree, prefix, separator, fraction):
     # LANE-MODEL-CURRENCY-SOL-6-2-1 r2, adversary A3 (sibling of A1 in Promote-CodexPin.ps1):
     # ConvertFrom-Json turned a short enough ISO stamp into a [datetime], and [string] then wrote
     # '12/04/2026 03:29:38' (no zone, no fraction) into the receipt. Every accepted stamp shape
-    # must reach codexModelsFetchedAt as the cache wrote it, escapes decoded.
+    # must reach codexModelsFetchedAt as the cache wrote it.
+    # r3 (r2b pass 3 A3): an accepted stamp is RFC 3339 text (T, t or a space between date and time,
+    # 1-9 fraction digits, Z/z or +hh:mm); the stamps r2 had to decode (a tab before, a quote or a
+    # backslash as the separator) are now refused by the resolver, below.
     stamp=prefix+time.strftime("%Y-%m-%d\x00%H:%M:%S",time.gmtime()).replace("\x00",separator)+fraction+"Z"
     cache=fixture_tree["root"]/"models_cache.json"
     cache.write_text(codex_models_cache_text(("gpt-6-sol",),fetched_at=stamp),encoding="utf-8")
@@ -718,40 +721,70 @@ def test_codex_lane_receipt_keeps_the_catalogue_stamp_text_exactly(fixture_tree,
     assert q["codexModelsFetchedAt"]==stamp,(q["codexModelsFetchedAt"],stamp)
 
 
+@pytest.mark.parametrize("stamp_shape", ["\t{d}T{t}.707255900Z", '{d}"{t}.707255900Z', "{d}\\{t}.707255900Z",
+                                         "{d}é{t}.707255900Z", "{d}T{t}.7072559001Z", "{d}T{t}Z\n", "{d}T{t}+0000"])
+def test_codex_lane_refuses_a_catalogue_stamp_that_is_not_rfc3339(fixture_tree, stamp_shape):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A3): Python's fromisoformat takes any one character
+    # between date and time, so the resolver used to answer ok for stamps no consumer could check. The
+    # resolver now accepts only the RFC 3339 shape both consumers re-check; anything else is refused.
+    stamp=stamp_shape.format(d=time.strftime("%Y-%m-%d",time.gmtime()),t=time.strftime("%H:%M:%S",time.gmtime()))
+    cache=fixture_tree["root"]/"models_cache.json"
+    cache.write_text(codex_models_cache_text(("gpt-6-sol",),fetched_at=stamp),encoding="utf-8")
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
+    env=dict(env); env["MLV_CODEX_MODELS_CACHE"]=str(cache)
+    r=run_lane(cmd,env)
+    assert r.returncode!=0,(r.stdout,r.stderr)
+    q=json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"]=="failed" and "codex-tier-resolution-failed" in (q["failure"] or ""), q.get("failure")
+    assert "cache-malformed:no-parseable-fetched_at" in q["failure"], q["failure"]
+    assert q["resolvedModel"]=="unknown"
+
+
+# An independent statement of the stamp grammar the resolver and both consumers share (RFC 3339, the
+# shape the Codex CLI writes): written here, not imported, so the property test checks the resolver
+# against the contract rather than against itself.
+_RFC3339_ORACLE = re.compile(r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})", re.ASCII)
+
+
 def test_codex_resolver_stamp_is_exact_unicode_text_or_refused_over_generated_stamps(tmp_path):
     # LANE-MODEL-CURRENCY-SOL-6-2-1 r2b (r2 pass A6), property test: over generated catalogue stamps the
     # multi-tier resolver either refuses with a typed cache-* error, or returns every tier from the one
     # catalogue with fetchedAt equal to the input text exactly (oracle: Python string equality) and
     # encodable as strict UTF-8 (what System.Text.Json's GetString needs). A stamp holding a lone
     # surrogate (oracle: a code point in U+D800..U+DFFF) is always refused as cache-malformed.
+    # r3 (r2b pass 3 A3): the resolver accepts a stamp EXACTLY when the independent RFC 3339 oracle above
+    # matches it whole (every generated stamp is fresh), and refuses every other one as cache-malformed.
     import datetime as dt, random
     spec = importlib.util.spec_from_file_location("resolve_codex_tier_r2b", ROOT / "tools" / "coordination" / "resolve-codex-tier.py")
     mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
     rng = random.Random(20261204)
     now = dt.datetime.now(dt.timezone.utc)
-    separators = ["T", "t", " ", "\t", "x", "é", " ", '"', "\\", "\ud800", "\udfff"]
-    accepted = refused_surrogate = 0
-    for i in range(300):
+    separators = ["T", "T", "T", "t", " ", "\t", "x", "é", " ", '"', "\\", "\ud800", "\udfff"]
+    accepted = refused_surrogate = refused_shape = 0
+    for i in range(600):
         at = now - dt.timedelta(seconds=rng.randint(0, 6 * 86400))
-        fraction = "" if rng.random() < 0.2 else "." + "".join(rng.choice("0123456789") for _ in range(rng.randint(1, 9)))
-        stamp = (rng.choice(["", "\t", " "]) + at.strftime("%Y-%m-%d") + rng.choice(separators) + at.strftime("%H:%M:%S")
-                 + fraction + rng.choice(["Z", "z", "+00:00", ""]))
+        fraction = "" if rng.random() < 0.2 else "." + "".join(rng.choice("0123456789") for _ in range(rng.randint(1, 12)))
+        stamp = (rng.choice(["", "", "", "", "\t", " "]) + at.strftime("%Y-%m-%d") + rng.choice(separators) + at.strftime("%H:%M:%S")
+                 + fraction + rng.choice(["Z", "z", "+00:00", "", "Z\n"]))
         cache = tmp_path / ("c%d.json" % i)
         write_codex_models_cache(cache, ("gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna"), fetched_at=stamp)
         meta, tier, error = mod.resolve_tiers(["sol", "luna"], str(cache), now=now)
         has_surrogate = any(0xD800 <= ord(c) <= 0xDFFF for c in stamp)
+        in_grammar = _RFC3339_ORACLE.fullmatch(stamp) is not None
+        assert (meta is not None) == in_grammar, (stamp, error)
         if meta is None:
-            assert error.startswith("cache-"), (stamp, tier, error)
+            assert error.startswith("cache-malformed:no-parseable-fetched_at"), (stamp, tier, error)
             if has_surrogate:
-                assert error.startswith("cache-malformed:no-parseable-fetched_at"), (stamp, error)
                 refused_surrogate += 1
+            else:
+                refused_shape += 1
             continue
         assert not has_surrogate, stamp
         assert meta["fetchedAt"] == stamp, (meta["fetchedAt"], stamp)
         stamp.encode("utf-8")
         assert meta["models"] == {"sol": "gpt-6.1-sol", "luna": "gpt-6-luna"}, meta
         accepted += 1
-    assert accepted > 50 and refused_surrogate > 5, (accepted, refused_surrogate)
+    assert accepted > 50 and refused_surrogate > 5 and refused_shape > 50, (accepted, refused_surrogate, refused_shape)
 
 
 def _write_png(path, payload):
@@ -3397,6 +3430,49 @@ def test_codex_resolver_result_the_lane_cannot_trust_fails_closed(fixture_tree, 
     assert q["resolvedModel"]=="unknown"
 
 
+_R3_STAMP = "2026-12-04T00:00:00.123456789Z"
+
+
+@pytest.mark.parametrize("out", [
+    # A1: a member given twice (the first string won, the last ok won)
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","resolvedModel":null,"fetchedAt":"%s"}' % _R3_STAMP,
+    '{"ok":false,"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s"}' % _R3_STAMP,
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s","fetchedAt":false}' % _R3_STAMP,
+    # A2: a culture comparison ignores U+00AD, so 'fetched<SHY>At' was read as fetchedAt
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetched\\u00adAt":"%s"}' % _R3_STAMP,
+    '{"ok":true,"tier":"so\\u00adl","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s"}' % _R3_STAMP,
+    # A3: a contrary tier, a stamp that is not catalogue text, a missing stamp, a non-string writer version
+    '{"ok":true,"tier":"luna","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s"}' % _R3_STAMP,
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":{"from":"luna"}}',
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"yesterday"}',
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol"}',
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s","clientVersion":true}' % _R3_STAMP])
+def test_codex_resolver_result_with_ambiguous_or_untyped_members_fails_closed(fixture_tree, out):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A1-A3): the lane reads the resolver result strictly --
+    # a JSON object whose member names are known and unique (compared ordinally), ok JSON true, tier
+    # equal to the lane's tier, fetchedAt RFC 3339 text, clientVersion a string or null.
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
+    (fixture_tree["root"]/"resolve-codex-tier.py").write_text("import sys\nsys.stdout.write(%r)\n" % out, encoding="utf-8")
+    r=run_lane(cmd,env)
+    assert r.returncode!=0,(r.stdout,r.stderr)
+    q=json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"]=="failed" and "codex-tier-resolution-failed" in (q["failure"] or ""), q.get("failure")
+    assert q["resolvedModel"]=="unknown"
+
+
+def test_codex_resolver_result_in_the_resolvers_own_shape_is_read_exactly(fixture_tree):
+    # r3 control for the strict reader above: the shape resolve-codex-tier.py prints is accepted, and the
+    # receipt carries the stamp and the writer version as that text.
+    out='{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s","clientVersion":"0.168.0"}' % _R3_STAMP
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
+    (fixture_tree["root"]/"resolve-codex-tier.py").write_text("import sys\nsys.stdout.write(%r)\n" % out, encoding="utf-8")
+    r=run_lane(cmd,env)
+    assert r.returncode==0,(r.stdout,r.stderr)
+    q=json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["resolvedModel"]=="gpt-6.2-sol"
+    assert q["codexModelsFetchedAt"]==_R3_STAMP and q["codexModelsClientVersion"]=="0.168.0", q
+
+
 # LANE-MODEL-CURRENCY-1 round 2 (sol blocker 1): a REAL lane launch (an unmodified
 # $CLAUDE_EXE/$CODEX_EXE, i.e. equal to the launcher's own $REAL_CLAUDE_EXE/$REAL_CODEX_EXE
 # twin) must refuse any effort other than 'high'. prepare() always replaces $CLAUDE_EXE/
@@ -4521,6 +4597,8 @@ def test_codex_pin_present_and_matching_runs_the_pinned_exe_on_its_promoted_sand
     # PR #339 r2 (CODEX-PIN-CASE-EXACT-1): pin validation is case-exact.
     ("sandbox-case", "PIN_INVALID"),
     ("version-case", "PIN_INVALID"),
+    # r3 (r2b pass 3 A2 sibling): an ordinal compare -- a culture compare ignores U+00AD (soft hyphen)
+    ("sandbox-soft-hyphen", "PIN_INVALID"),
 ])
 def test_codex_pin_unusable_falls_back_to_the_global_codex_with_the_named_reason(fixture_tree, case, state):
     kw = {"no-pin": dict(pin=False), "exe-missing": dict(create_exe=False),
@@ -4528,6 +4606,7 @@ def test_codex_pin_unusable_falls_back_to_the_global_codex_with_the_named_reason
           "path-in-version": dict(pin={"version": "..\\..\\evil", "windowsSandbox": "elevated"}),
           "bad-sandbox": dict(pin={"version": PIN_VERSION, "windowsSandbox": "danger-full-access"}),
           "sandbox-case": dict(pin={"version": PIN_VERSION, "windowsSandbox": "Elevated"}),
+          "sandbox-soft-hyphen": dict(pin={"version": PIN_VERSION, "windowsSandbox": "elev­ated"}),
           # the exe directory is found case-insensitively and reports PIN_VERSION's own spelling
           "version-case": dict(pin={"version": PIN_VERSION.upper(), "windowsSandbox": "elevated"})}[case]
     cmd, env, receipt, pinned = _pin_case(fixture_tree, **kw)
@@ -4551,6 +4630,8 @@ def test_codex_pin_unusable_falls_back_to_the_global_codex_with_the_named_reason
     ("empty-probed-list", {"version": PIN_VERSION, "windowsSandbox": "elevated", "probedModels": []}, None),
     # slugs match whole and case-exactly: a near name is not a probed model
     ("near-slug-probed", {"version": PIN_VERSION, "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol-mini", "GPT-6-SOL"]}, None),
+    # r3 (r2b pass 3 A2): ordinally -- a culture compare ignores U+00AD, so this counted as gpt-6-sol
+    ("soft-hyphen-probed", {"version": PIN_VERSION, "windowsSandbox": "elevated", "probedModels": ["gpt-6-so­l"]}, None),
     # an explicit -ModelOverride is checked against the probed slugs the same way
     ("override-unprobed", {"version": PIN_VERSION, "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol"]}, "gpt-7-sol-experimental"),
 ])
@@ -4651,6 +4732,24 @@ def test_codex_pin_rule_is_shared_by_the_promoter_and_the_tracked_pin_is_well_fo
         # MODEL-POSTURE-R16-1: the models the pin proved, as plain slugs, one per probed tier.
         probed = pin.get("probedModels", [])
         assert isinstance(probed, list) and all(isinstance(m, str) and m for m in probed), pin
+
+
+def test_codex_fetched_at_pattern_is_one_grammar_in_the_resolver_and_both_consumers():
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A3): a stamp the resolver answers ok for must be one both
+    # consumers accept, so the launcher and the promoter declare the identical pattern, and it is the
+    # resolver's FETCHED_AT_RE anchored with \A ... \z (the resolver uses fullmatch).
+    promoter = (ROOT / "tools" / "coordination" / "Promote-CodexPin.ps1").read_text(encoding="utf-8")
+    launcher = CANDIDATE.read_text(encoding="utf-8")
+    decl = [l.strip() for l in launcher.splitlines() if l.startswith("$CODEX_FETCHED_AT_PATTERN =")]
+    assert len(decl) == 1, decl
+    assert [l.strip() for l in promoter.splitlines() if l.startswith("$CODEX_FETCHED_AT_PATTERN =")] == decl
+    spec = importlib.util.spec_from_file_location("resolve_codex_tier_r3", ROOT / "tools" / "coordination" / "resolve-codex-tier.py")
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    assert decl[0] == "$CODEX_FETCHED_AT_PATTERN = '\\A" + mod.FETCHED_AT_RE.pattern + "\\z'", decl[0]
+    pin_path = ROOT / "tools" / "coordination" / "codex-pin.json"
+    if pin_path.exists():
+        stamp = json.loads(pin_path.read_text(encoding="utf-8")).get("modelsFetchedAt")
+        assert stamp is None or mod.FETCHED_AT_RE.fullmatch(stamp), stamp
 
 
 def test_codex_pin_version_is_the_one_the_workstation_setup_installs_and_promotes():
@@ -4829,18 +4928,31 @@ def test_codex_pin_promoter_probes_every_lane_tier_and_records_each_model(tmp_pa
 
 @pytest.mark.parametrize("prefix,separator,fraction", [
     ("", "T", ""), ("", "T", ".5"), ("", "T", ".707255"), ("", "T", ".7072559"), ("", "T", ".000000000"), ("", "T", ".707255900"),
-    ("\t", "T", ".707255900"), ("", '"', ".707255900"), ("", "\\", ".707255900"), ("", "é", ".707255900")])
+    ("", "t", ".707255900"), ("", " ", ".707255900")])
 def test_codex_pin_promoter_keeps_the_catalogue_stamp_text_exactly(tmp_path, prefix, separator, fraction):
     # LANE-MODEL-CURRENCY-SOL-6-2-1: ConvertFrom-Json made a [datetime] of some stamps, so a real pin
     # recorded '12/04/2026 03:25:08'. Every fraction length must reach the pin as the cache wrote it.
-    # adversary A1: the resolver also accepts stamps JSON has to escape (a tab before, a quote or a
-    # backslash between date and time), and those must be decoded, not copied as escape text.
+    # adversary A1 used to require that stamps JSON has to escape (a tab before, a quote or a backslash
+    # between date and time) be decoded; r3 (r2b pass 3 A3) narrows the stamp to RFC 3339, so those are
+    # now refused (test_codex_pin_promoter_refuses_a_catalogue_stamp_that_is_not_rfc3339).
     stamp = prefix + time.strftime("%Y-%m-%d\x00%H:%M:%S", time.gmtime()).replace("\x00", separator) + fraction + "Z"
     cache = tmp_path / "promoter-models-cache.json"
     write_codex_models_cache(cache, ("gpt-6-sol", "gpt-6-luna", "gpt-6-astra"), fetched_at=stamp)
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)])
     assert code == 0, log
     assert json.loads(pin.read_text(encoding="utf-8"))["modelsFetchedAt"] == stamp
+
+
+@pytest.mark.parametrize("stamp_shape", ["\t{d}T{t}.707255900Z", '{d}"{t}.707255900Z', "{d}\\{t}.707255900Z", "{d}é{t}Z"])
+def test_codex_pin_promoter_refuses_a_catalogue_stamp_that_is_not_rfc3339(tmp_path, stamp_shape):
+    # r3 (r2b pass 3 A3): only the RFC 3339 shape both consumers re-check is a catalogue stamp.
+    stamp = stamp_shape.format(d=time.strftime("%Y-%m-%d", time.gmtime()), t=time.strftime("%H:%M:%S", time.gmtime()))
+    cache = tmp_path / "promoter-models-cache.json"
+    write_codex_models_cache(cache, ("gpt-6-sol", "gpt-6-luna", "gpt-6-astra"), fetched_at=stamp)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)])
+    assert code == 18, log
+    assert step["model-sol"]["outcome"].startswith("FAILED: cache-malformed:no-parseable-fetched_at"), step["model-sol"]
+    assert not pin.exists()
 
 
 def test_codex_pin_promoter_resolves_every_tier_in_one_bounded_catalogue_read(tmp_path):
@@ -4893,6 +5005,80 @@ def test_codex_pin_promoter_refuses_a_tier_result_it_cannot_bind(tmp_path, out):
     assert code == 18, log
     assert step["resolve-tiers"]["outcome"].startswith("FAILED"), step["resolve-tiers"]
     assert not any(n.startswith("exec-probe:") for n in step) and not pin.exists()
+
+
+_R3_SOL_ROW = '{"tier":"sol","resolvedModel":"gpt-6.2-sol"}'
+
+
+def _promote_with_resolver_output(tmp_path, out, tiers="sol"):
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    shutil.copyfile(PROMOTER, copy_dir / PROMOTER.name)
+    (copy_dir / "resolve-codex-tier.py").write_text("import sys\nsys.stdout.write(%r)\n" % out, encoding="utf-8")
+    return _promote(tmp_path, "deny", model=None, promoter=copy_dir / PROMOTER.name, extra_args=["-Tiers", tiers])
+
+
+@pytest.mark.parametrize("out", [
+    # A1: a member given twice, in a tier row or at the root (the first string or array won, the last ok won)
+    '{"ok":true,"tiers":[{"tier":"sol","resolvedModel":"gpt-6.2-sol","resolvedModel":null}],"fetchedAt":"%s"}' % _NOW_STAMP,
+    '{"ok":true,"tiers":[%s],"tiers":null,"fetchedAt":"%s"}' % (_R3_SOL_ROW, _NOW_STAMP),
+    '{"ok":true,"tiers":[%s],"fetchedAt":"%s","fetchedAt":false}' % (_R3_SOL_ROW, _NOW_STAMP),
+    '{"ok":false,"ok":true,"tiers":[%s],"fetchedAt":"%s"}' % (_R3_SOL_ROW, _NOW_STAMP),
+    # A2: a culture comparison ignores U+00AD: an unrequested 'so<SHY>l' row, a 'fetched<SHY>At' member
+    '{"ok":true,"tiers":[%s,{"tier":"so\\u00adl","resolvedModel":"gpt-6.2-so\\u00adl"}],"fetchedAt":"%s"}' % (_R3_SOL_ROW, _NOW_STAMP),
+    '{"ok":true,"tiers":[%s],"fetched\\u00adAt":"%s"}' % (_R3_SOL_ROW, _NOW_STAMP),
+    # an unknown member in a tier row
+    '{"ok":true,"tiers":[{"tier":"sol","resolvedModel":"gpt-6.2-sol","model":"gpt-5-sol"}],"fetchedAt":"%s"}' % _NOW_STAMP,
+    # A3: a stamp the resolver can never emit, a non-string writer version
+    '{"ok":true,"tiers":[%s],"fetchedAt":"yesterday"}' % _R3_SOL_ROW,
+    '{"ok":true,"tiers":[%s],"fetchedAt":"%s\\n"}' % (_R3_SOL_ROW, _NOW_STAMP),
+    '{"ok":true,"tiers":[%s],"fetchedAt":"%s","clientVersion":true}' % (_R3_SOL_ROW, _NOW_STAMP)])
+def test_codex_pin_promoter_refuses_an_ambiguous_or_untyped_resolver_result(tmp_path, out):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A1-A3): the promoter reads the resolver result strictly --
+    # every object's member names known and unique (ordinal), ok JSON true, each tier row a requested tier by
+    # ordinal identity, fetchedAt RFC 3339 text, clientVersion a string or null -- before any exec probe.
+    code, log, ev, step, pin, _ = _promote_with_resolver_output(tmp_path, out)
+    assert code == 18, log
+    assert step["resolve-tiers"]["outcome"].startswith("FAILED"), step["resolve-tiers"]
+    assert not any(n.startswith("exec-probe:") for n in step) and not pin.exists()
+
+
+def test_codex_pin_promoter_accepts_the_resolvers_own_result_shape(tmp_path):
+    # r3 control for the strict reader above: the exact shape resolve-codex-tier.py --tiers prints.
+    out = '{"ok":true,"tiers":[%s],"fetchedAt":"%s","clientVersion":null}' % (_R3_SOL_ROW, _NOW_STAMP)
+    code, log, ev, step, pin, _ = _promote_with_resolver_output(tmp_path, out)
+    assert code == 0, log
+    written = json.loads(pin.read_text(encoding="utf-8"))
+    assert written["probedModels"] == ["gpt-6.2-sol"] and written["modelsFetchedAt"] == _NOW_STAMP, written
+
+
+_BOUNDED_HARNESS = r'''param([string]$Promoter, [string]$Py, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+$CLEANUP_BUDGET_SEC = 10
+function Add-Step { }
+function Stop-Promotion([int]$Code, [string]$Why) { throw "Stop-Promotion $Code $Why" }
+# The child reads nothing for 4 s, so writing 4 MB to its stdin holds the caller for ~4 s after
+# Process.Start; then it reads everything and exits 0 at once.
+$run = Invoke-Bounded -Step 'slow-reader' -Exe $Py -ArgList @('-c', 'import sys,time; time.sleep(4); sys.stdin.buffer.read()') `
+    -Cwd (Split-Path -Parent $Out) -TimeoutSec 1 -StdIn ('x' * 4MB)
+[System.IO.File]::WriteAllText($Out, ([ordered]@{ exit = $run.exit; timedOut = $run.timedOut; seconds = $run.seconds } | ConvertTo-Json -Compress))
+'''
+
+
+def test_codex_pin_promoter_bounded_step_counts_the_time_spent_before_the_exit_wait(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A4): Invoke-Bounded started a fresh TimeoutSec wait after
+    # Process.Start and the stdin write, so a child that finished past the deadline was accepted as exit 0.
+    # The deadline now counts from before Process.Start: an overrun is timedOut with no exit code.
+    harness = tmp_path / "bounded-harness.ps1"; harness.write_text(_BOUNDED_HARNESS, encoding="utf-8")
+    out = tmp_path / "bounded.json"
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Promoter", str(PROMOTER),
+                        "-Py", sys.executable, "-Out", str(out)], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    run = json.loads(out.read_text(encoding="utf-8"))
+    assert run["seconds"] > 1.5, run
+    assert run["timedOut"] is True and run["exit"] is None, run
 
 
 @pytest.mark.parametrize("tiers", ["SOL", "a" * 33, "sol,lu na", ",".join("t%d" % i for i in range(33))])
