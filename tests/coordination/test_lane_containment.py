@@ -4579,6 +4579,20 @@ def test_codex_pin_rule_is_shared_by_the_promoter_and_the_tracked_pin_is_well_fo
         assert isinstance(probed, list) and all(isinstance(m, str) and m for m in probed), pin
 
 
+def test_codex_pin_version_is_the_one_the_workstation_setup_installs_and_promotes():
+    # adversary A2: without -Version the promoter takes the GLOBAL codex version, so a checklist that
+    # leaves it out can put another version back into the tracked pin after setup installed this one.
+    version = json.loads((ROOT / "tools" / "coordination" / "codex-pin.json").read_text(encoding="utf-8"))["version"]
+    setup = (ROOT / "tools" / "workstation" / "Setup-MlvWorkstation.ps1").read_text(encoding="utf-8")
+    readme = (ROOT / "tools" / "workstation" / "README.md").read_text(encoding="utf-8")
+    assert f"[string]$CodexPinVersion = '{version}'" in setup
+    assert f"codex lane pin {version} |" in readme
+    setup_calls = [l for l in setup.splitlines() if "Promote-CodexPin.ps1" in l]
+    readme_calls = [l for l in readme.splitlines() if "Promote-CodexPin.ps1" in l]
+    assert setup_calls and all("-Version ' + $CodexPinVersion" in l for l in setup_calls), setup_calls
+    assert readme_calls and all(f"-Version {version}`" in l for l in readme_calls), readme_calls
+
+
 # PR #339 r2: Promote-CodexPin.ps1 against a fake private codex (no npm, no tokens). The fake
 # answers --version, `sandbox ... -- git ...`, `mcp list` and `exec` (an EXEC_OK transcript); the
 # sandboxed write probe's behaviour comes from MLV_FAKE_CODEX_WRITE. The promoter's positive
@@ -4735,11 +4749,15 @@ def test_codex_pin_promoter_probes_every_lane_tier_and_records_each_model(tmp_pa
         assert "model=" + m in written["gate"]["execProbe"], written["gate"]
 
 
-@pytest.mark.parametrize("fraction", ["", ".5", ".707255", ".7072559", ".000000000", ".707255900"])
-def test_codex_pin_promoter_keeps_the_catalogue_stamp_text_exactly(tmp_path, fraction):
+@pytest.mark.parametrize("prefix,separator,fraction", [
+    ("", "T", ""), ("", "T", ".5"), ("", "T", ".707255"), ("", "T", ".7072559"), ("", "T", ".000000000"), ("", "T", ".707255900"),
+    ("\t", "T", ".707255900"), ("", '"', ".707255900"), ("", "\\", ".707255900"), ("", "é", ".707255900")])
+def test_codex_pin_promoter_keeps_the_catalogue_stamp_text_exactly(tmp_path, prefix, separator, fraction):
     # LANE-MODEL-CURRENCY-SOL-6-2-1: ConvertFrom-Json made a [datetime] of some stamps, so a real pin
     # recorded '12/04/2026 03:25:08'. Every fraction length must reach the pin as the cache wrote it.
-    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + fraction + "Z"
+    # adversary A1: the resolver also accepts stamps JSON has to escape (a tab before, a quote or a
+    # backslash between date and time), and those must be decoded, not copied as escape text.
+    stamp = prefix + time.strftime("%Y-%m-%d\x00%H:%M:%S", time.gmtime()).replace("\x00", separator) + fraction + "Z"
     cache = tmp_path / "promoter-models-cache.json"
     write_codex_models_cache(cache, ("gpt-6-sol", "gpt-6-luna", "gpt-6-astra"), fetched_at=stamp)
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)])

@@ -4315,7 +4315,7 @@ function Invoke-PhaseChecklist {
         '    verify: claude auth status --json -> loggedIn, firstParty, a plan that can run lanes, and orgId equal to THIS host''s Claude Desktop org.',
         '    Sign in to Claude Desktop with the SAME account as this host''s CLI (the account-drift hook compares the two on this host).',
         ' 4. codex login                        (and sign in to Codex desktop / ChatGPT desktop)',
-        '    then: pwsh -NoProfile -File "C:\!Layi Wkspc\MLV-App\tools\coordination\Promote-CodexPin.ps1"   (lane codex pin probe)',
+        ('    then: pwsh -NoProfile -File "C:\!Layi Wkspc\MLV-App\tools\coordination\Promote-CodexPin.ps1" -Version ' + $CodexPinVersion + '   (lane codex pin probe)'),
         ' 5. Tailscale: sign in, confirm  tailscale ping bachelor.tail47abfa.ts.net',
         ' 6. BACHELOR: append  %USERPROFILE%\.ssh\id_ed25519_bachelor.pub  to BACHELOR (user layib) authorized keys, then  ssh bachelor hostname',
         '    SMB share \\bachelor\mlv-agent: if it asks for credentials, store them yourself (cmdkey or the Explorer prompt). Never list processed\ or outbox\ unbounded.',

@@ -194,7 +194,7 @@ run for a dry run. The new-machine phases refuse to run on VIRTUAL-TEN unless yo
 3. `claude auth login --claudeai` on the **same org** as Claude Desktop. Check with `claude auth status --json`:
    you need `loggedIn`, `firstParty`, `max`, and the Desktop `orgId`.
 4. `codex login`, sign in to Codex desktop and ChatGPT, then run the lane pin probe:
-   `pwsh -NoProfile -File "C:\!Layi Wkspc\MLV-App\tools\coordination\Promote-CodexPin.ps1"`.
+   `pwsh -NoProfile -File "C:\!Layi Wkspc\MLV-App\tools\coordination\Promote-CodexPin.ps1" -Version 0.168.0`.
 5. Tailscale sign-in, then `tailscale ping bachelor.tail47abfa.ts.net`.
 6. BACHELOR: append `C:\Users\obabalola\.ssh\id_ed25519_bachelor.pub` to user `layib`'s authorized keys
    there, then `ssh bachelor hostname`. If `\\bachelor\mlv-agent` asks for credentials, enter them
