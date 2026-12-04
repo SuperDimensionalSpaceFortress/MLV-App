@@ -6,11 +6,85 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QHash>
 #include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
 
+#include "OutputDirIdentity.h" /* last: it pulls in <windows.h> */
+
 namespace {
+
+/* r7 (adversary ef38a20a A1): which folder a destination is, whether or not it exists yet. The deepest part that
+ * exists is identified by the file system (links, 8.3 names, subst drives); the missing rest is kept as Windows
+ * makes folders of it (windowsFolderKey: case folded, trailing dots and spaces dropped). */
+struct OutputFolder
+{
+    output_dir_identity::detail::DirIdentity existing;
+    QStringList missing; /* keys of the folders below `existing` that do not exist yet */
+    QString spelled;     /* key of the whole path as given */
+    QString resolved;    /* key of the whole path as the file system spells it; empty when nothing exists */
+};
+
+QString folderPathKey( const QString &path )
+{
+    QStringList parts = QDir::fromNativeSeparators( path ).split( QLatin1Char('/'), Qt::SkipEmptyParts );
+    for( QString &part : parts ) part = batch_job::windowsFolderKey( part );
+    return parts.join( QLatin1Char('/') );
+}
+
+/* The target of a folder link, or empty. Followed by hand only when the target does not exist yet. */
+QString linkTarget( const QFileInfo &info )
+{
+    if( info.isSymLink() ) return info.symLinkTarget();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 2, 0)
+    if( info.isJunction() ) return info.junctionTarget();
+#endif
+    return QString();
+}
+
+OutputFolder outputFolderOf( const QString &absolute )
+{
+    OutputFolder folder;
+    folder.spelled = folderPathKey( absolute );
+    QString cursor = absolute;
+    int links = 0;
+    while( true )
+    {
+        folder.existing = output_dir_identity::detail::identityOf( cursor );
+        if( folder.existing.ok ) break;
+        const QFileInfo info( cursor );
+        const QString target = linkTarget( info );
+        if( !target.isEmpty() && links++ < 32 )
+        {
+            cursor = QDir::cleanPath( QFileInfo( target ).absoluteFilePath() );
+            continue;
+        }
+        const QString parent = info.absolutePath();
+        if( parent.size() >= cursor.size() ) break;
+        folder.missing.prepend( batch_job::windowsFolderKey( info.fileName() ) );
+        cursor = parent;
+    }
+    const auto &id = folder.existing;
+    if( id.ok )
+    {
+        folder.resolved = folderPathKey( id.volumeName.isEmpty() ? id.finalPath : id.identityPath );
+        for( const QString &part : folder.missing ) folder.resolved += QLatin1Char('/') + part;
+    }
+    return folder;
+}
+
+bool sameOutputFolder( const OutputFolder &a, const OutputFolder &b )
+{
+    namespace identity = output_dir_identity::detail;
+    if( a.spelled == b.spelled ) return true;
+    if( !a.existing.ok || !b.existing.ok ) return false;
+    /* equal even if a running job creates the folder between the two look-ups */
+    if( a.resolved == b.resolved ) return true;
+    return a.missing == b.missing
+        && identity::relationOf( a.existing, b.existing, identity::hostPathRules() ) == output_dir_identity::DirRelation::Same;
+}
 
 /* The CLI's own --export-format parser decides, so the queue and the child never disagree. */
 bool isRenderedFormat( const QString &format )
@@ -88,15 +162,12 @@ bool BatchManager::refuseIfReadOnly( QString *error ) const
     return true;
 }
 
-QString BatchManager::resolvedDestination( const QString &outputPath ) const
+QString BatchManager::absoluteDestination( const QString &outputPath ) const
 {
     /* sol r3 A2: the child runs in its program's directory (BatchWorkerPool::start), so a relative destination
-     * means that directory, not this process's. Resolve it the same way, then canonicalize when it exists so
-     * "out", "C:/Apps/MLVApp/out" and a short or linked spelling of it compare equal. */
+     * means that directory, not this process's. outputFolderOf then decides which folder it is on disk. */
     const QString base = QFileInfo( m_pool.program() ).absolutePath();
-    const QString absolute = QDir::cleanPath( QDir( base ).absoluteFilePath( QDir::fromNativeSeparators( outputPath ) ) );
-    const QString canonical = QFileInfo( absolute ).canonicalFilePath();
-    return canonical.isEmpty() ? absolute : canonical;
+    return QDir::cleanPath( QDir( base ).absoluteFilePath( QDir::fromNativeSeparators( outputPath ) ) );
 }
 
 bool BatchManager::hasClaimedOutput( const QueuedJob &q )
@@ -123,13 +194,18 @@ QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobNam
 {
     /* INAPP-BATCH-SPLIT-C-GUI-1 r4 B2 (adversary r2 A1): names and destinations compare as Windows makes folders of
      * them, with the engine's own key (trailing dots and spaces dropped, case folded), so "shot", "shot." and
-     * "SHOT. ." in "D:/out" or "D:/out." are one folder. Every part of the destination goes through the key. */
-    auto destination = [this]( const QString &path ) {
-        QStringList parts = resolvedDestination( path ).split( QLatin1Char('/') );
-        for( QString &part : parts ) part = batch_job::windowsFolderKey( part );
-        return parts.join( QLatin1Char('/') );
+     * "SHOT. ." in "D:/out" or "D:/out." are one folder.
+     * r7 (adversary ef38a20a A1): destinations compare as folders on disk (sameOutputFolder). Add and launch both
+     * come through here, so jobs read from queue.json do too. The disk is asked only when a name matches. */
+    QHash<QString, bool> sameFolder; /* other job's destination -> is it this job's folder? */
+    auto writesHere = [&]( const QString &otherPath ) {
+        const QString other = absoluteDestination( otherPath );
+        const auto known = sameFolder.constFind( other );
+        if( known != sameFolder.constEnd() ) return known.value();
+        const bool same = sameOutputFolder( outputFolderOf( absoluteDestination( job.outputPath ) ), outputFolderOf( other ) );
+        sameFolder.insert( other, same );
+        return same;
     };
-    const QString dir = destination( job.outputPath );
     QSet<QString> names;
     for( int i = 0; i < job.clips.size(); ++i )
         names.insert( batch_job::windowsFolderKey( batch_job::outputNameFor( job, i, nullptr ) ) );
@@ -144,12 +220,12 @@ QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobNam
         /* sol r6 A2: at launch a later job counts once it has written (it was moved behind this one, or ran
          * before it); a later job still waiting is refused at its own launch instead. */
         if( atLaunch && pastSelf && !hasClaimedOutput( q ) ) continue;
-        if( destination( q.job.outputPath ) != dir ) continue;
         for( int i = 0; i < q.job.clips.size(); ++i )
         {
             const QString name = batch_job::outputNameFor( q.job, i, nullptr );
             if( !name.isEmpty() && names.contains( batch_job::windowsFolderKey( name ) ) )
             {
+                if( !writesHere( q.job.outputPath ) ) break;
                 if( otherJobName ) *otherJobName = q.job.name.isEmpty() ? q.job.id : q.job.name;
                 return name;
             }

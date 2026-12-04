@@ -99,7 +99,7 @@ private:
      * resume, retry and reorder. */
     static bool hasClaimedOutput( const QueuedJob &q );
     /* The absolute destination the child writes into (relative paths resolve against its working directory). */
-    QString resolvedDestination( const QString &outputPath ) const;
+    QString absoluteDestination( const QString &outputPath ) const;
     /* Delete a job's document and receipt folder. */
     void discardJobFiles( const QString &id );
 
