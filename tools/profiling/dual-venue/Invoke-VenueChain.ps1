@@ -309,7 +309,7 @@ if (-not $planDeadlineHit) {
     $chainLogFs = try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ChainLog) } catch { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT -ChainLog '$ChainLog' is not a file system path ($($_.Exception.Message -replace '\s+', ' ')); no probe or claim is taken" }
     $claimFiles = @((Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir))
     $ticketDirs = @((Get-VenueTicketDir -Venue $Venue -ClaimDir $ClaimDir))
-    if ($Venue -ceq 'bachelor' -and -not $NoSupplementary) { $claimFiles += Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir; $ticketDirs += Get-VenueTicketDir -Venue 'ultra-magnus' -ClaimDir $ClaimDir }
+    if ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary) { $claimFiles += Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir; $ticketDirs += Get-VenueTicketDir -Venue 'ultra-magnus' -ClaimDir $ClaimDir }
     $gBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
     $og = Get-VenueChainOutputRefusal -SpecPaths @($guardSpecs) -OutputFiles (@($chainLogFs) + $claimFiles) -OutputTopDirs @($RunDir) `
         -OutputTopPatterns @('^chain\.log\z', '^gate\.log\z', '^quiet-.+\.out\.txt\z', '^leg-.+\.out\.txt\z') -OutputDeepDirs (@((Join-Path $RunDir 'quiet')) + $ticketDirs) -BoundSec $gBound -NotAfterUtc $deadline
