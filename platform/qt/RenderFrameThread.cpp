@@ -2298,19 +2298,18 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
             getMlvRawFrameUint16( m_pMlvObject,
                                   sourceFrame,
                                   slot.rawImage16.data() ) == 0;
-        if( !slot.reconProvenance.acquisitionSucceeded )
+        /* r1 pass-2 A1: a damaged span may need several steps back; each step is a frame newly found bad (bounded). */
+        for( int step = 0; step < 64 && !slot.reconProvenance.acquisitionSucceeded; ++step )
         {
             const uint32_t substitute = sourceFrameFor( entry.request.frameNumber );
-            if( substitute != sourceFrame )
-            {
-                slot.reconProvenance.acquisitionSucceeded =
-                    getMlvRawFrameUint16( m_pMlvObject, substitute, slot.rawImage16.data() ) == 0;
-                slot.rawImage16SourceFrame = substitute;
-            }
-            if( !slot.reconProvenance.acquisitionSucceeded )
-            {
-                std::fill( slot.rawImage16.begin(), slot.rawImage16.end(), static_cast<uint16_t>( 0 ) );
-            }
+            if( substitute == slot.rawImage16SourceFrame ) break;
+            slot.reconProvenance.acquisitionSucceeded =
+                getMlvRawFrameUint16( m_pMlvObject, substitute, slot.rawImage16.data() ) == 0;
+            slot.rawImage16SourceFrame = substitute;
+        }
+        if( !slot.reconProvenance.acquisitionSucceeded )
+        {
+            std::fill( slot.rawImage16.begin(), slot.rawImage16.end(), static_cast<uint16_t>( 0 ) );
         }
         /* PLAYBACK-LJ92-DECODE-THROUGHPUT-1: these thread-locals live on THIS thread; drawFrame reads the snapshot. */
         captureRawUint16DecodeTelemetry( slot.rawDecodeTelemetry,
@@ -4769,7 +4768,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
      * debayered-16, the inline reduced recon, processed-8 from raw16 / reconned raw16 / scaled) reads the SOURCE
      * frame; the slot (slot.frameNumber), ReadyFrame and presentation keep the requested one. */
     uint32_t resolvedSourceFrame = sourceFrameFor( slot.frameNumber );
-    bool badFrameRedrawn = false;
+    int badFrameRedraws = 0;   /* r1 pass-2 A1: a damaged SPAN may need several steps back to an intact frame */
 bad_frame_redraw:
     const uint32_t frameNumber = resolvedSourceFrame;
     /* r1 adversary A4: the worker's raw is consumed only when it decoded successfully AND from this very source
@@ -5897,12 +5896,12 @@ bad_frame_redraw:
     /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r1 adversary A3: this draw's own decode found the source frame bad (it
      * was UNKNOWN when resolved, so its picture is the zeroed failure image). Re-resolve and render the substitute
      * once, so a first visit to a bad frame (play or seek) shows the held frame, never black. */
-    if( !badFrameRedrawn && m_pMlvObject && mlvFrameIsKnownBad( m_pMlvObject, frameNumber ) )
+    if( badFrameRedraws < 64 && m_pMlvObject && mlvFrameIsKnownBad( m_pMlvObject, frameNumber ) )
     {
         const uint32_t substitute = sourceFrameFor( slot.frameNumber );
         if( substitute != frameNumber )
         {
-            badFrameRedrawn = true;
+            ++badFrameRedraws;
             resolvedSourceFrame = substitute;
             decodedRawFrame = nullptr;
             decodedRawFrameAlreadyReconned = false;

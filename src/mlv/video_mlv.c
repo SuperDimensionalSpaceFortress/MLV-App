@@ -3368,19 +3368,29 @@ static int mlv_block_is_unknown_wellformed(FILE * file, uint64_t pos, uint64_t f
 typedef struct
 {
     int valid;
+    int no_vidf_yet;   /* no VIDF indexed yet in this walk */
     uint32_t frame_number;
     uint64_t timestamp;
     double period_us;
 } mlv_resync_context_t;
 
+/* The largest frame-number gap the walk fills with placeholders (r1 pass-2 A3: a gap past 256 shifted every later
+ * frame; a gap is filled only when its timestamps agree, so the bound is a memory cap, not evidence). */
+#define MLV_WALK_MAX_PLACEHOLDER_GAP 65536u
+
 static int mlv_vidf_continues_recording(FILE * file, uint64_t pos, const mlv_resync_context_t * ctx)
 {
-    if (!ctx || !ctx->valid || ctx->period_us <= 0.0) return 0;
+    if (!ctx) return 0;
     mlv_vidf_hdr_t hdr;
     file_set_pos(file, pos, SEEK_SET);
     if (fread(&hdr, sizeof(hdr), 1, file) != 1) return 0;
     if (memcmp(hdr.blockType, "VIDF", 4) != 0) return 0;
-    if (hdr.frameNumber <= ctx->frame_number || hdr.frameNumber - ctx->frame_number > 257u) return 0;
+    /* r1 pass-2 A2: before the first good VIDF there is no context; a recording's frames are numbered from 0, so an
+     * early frame number is what a real first-surviving frame looks like. */
+    if (!ctx->valid) return ctx->no_vidf_yet && hdr.frameNumber <= 256u;
+    if (ctx->period_us <= 0.0) return 0;
+    if (hdr.frameNumber <= ctx->frame_number
+        || hdr.frameNumber - ctx->frame_number > MLV_WALK_MAX_PLACEHOLDER_GAP + 1u) return 0;
     if (hdr.timestamp <= ctx->timestamp) return 0;
     const double expected = ctx->period_us * (double)(hdr.frameNumber - ctx->frame_number);
     const double actual = (double)(hdr.timestamp - ctx->timestamp);
@@ -3392,7 +3402,9 @@ static int mlv_resync_after_damage(FILE * file, uint64_t from, uint64_t file_siz
 {
     const size_t window = (size_t)4 << 20;
     uint8_t * buf = (uint8_t *)malloc(window);
-    if (!buf) return 0;
+    /* r1 pass-2 A4: no buffer or a read error is not "nothing more in the file": -1 fails the open instead of
+     * keeping (and a MAPP saving) a silently shortened index. */
+    if (!buf) return -1;
     uint64_t base = from;
     int ok = 0;
     while (!ok && base < file_size && file_size - base >= sizeof(mlv_hdr_t))
@@ -3401,6 +3413,12 @@ static int mlv_resync_after_damage(FILE * file, uint64_t from, uint64_t file_siz
         const size_t want = left < window ? (size_t)left : window;
         file_set_pos(file, base, SEEK_SET);
         const size_t got = fread(buf, 1, want, file);
+        if (got < want && ferror(file))
+        {
+            clearerr(file);
+            free(buf);
+            return -1;
+        }
         if (got < 4) break;
         for (size_t i = 0; i + 4 <= got; ++i)
         {
@@ -3925,6 +3943,44 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
 static int getMlvRawFrameUint16Direct(mlvObject_t * video, uint64_t frameIndex, uint16_t * unpackedFrame)
 {
     if (mlvFrameIsKnownBad(video, frameIndex)) return 1;
+#if defined(__GNUC__)
+    /* r1 pass-2 A6: a frame's FIRST decode is made by one reader; a reader that races it waits for the outcome, so a
+     * bad frame is decoded at most once even when the cache, the prefetch ring and the foreground meet on it. A frame
+     * that decoded once is GOOD and never serialised again. */
+    if (video && video->frame_health && frameIndex < video->frame_health_frames)
+    {
+        uint8_t * h = &video->frame_health[frameIndex];
+        for (;;)
+        {
+            uint8_t state = __atomic_load_n(h, __ATOMIC_ACQUIRE);
+            if (state == MLV_FRAME_HEALTH_BAD) return 1;
+            if (state == MLV_FRAME_HEALTH_GOOD) break;
+            if (state == MLV_FRAME_HEALTH_UNKNOWN)
+            {
+                uint8_t expected = MLV_FRAME_HEALTH_UNKNOWN;
+                if (__atomic_compare_exchange_n(h, &expected, (uint8_t)MLV_FRAME_HEALTH_PROBING, 0,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                {
+                    const int status = getMlvRawFrameUint16DirectStatus(video, frameIndex, unpackedFrame);
+                    if (status == MLV_RAW_DECODE_DATA_FAILURE)
+                    {
+                        __atomic_store_n(h, (uint8_t)MLV_FRAME_HEALTH_UNKNOWN, __ATOMIC_RELEASE);
+                        mlvMarkFrameBad(video, frameIndex);
+                    }
+                    else
+                    {
+                        __atomic_store_n(h, (uint8_t)(status == MLV_RAW_DECODE_OK ? MLV_FRAME_HEALTH_GOOD
+                                                                                   : MLV_FRAME_HEALTH_UNKNOWN),
+                                         __ATOMIC_RELEASE);
+                    }
+                    return status == MLV_RAW_DECODE_OK ? 0 : 1;
+                }
+                continue;
+            }
+            usleep(100);   /* PROBING: another reader's first decode of this frame is in flight */
+        }
+    }
+#endif
     const int status = getMlvRawFrameUint16DirectStatus(video, frameIndex, unpackedFrame);
     if (status == MLV_RAW_DECODE_DATA_FAILURE) mlvMarkFrameBad(video, frameIndex);
     return status == MLV_RAW_DECODE_OK ? 0 : 1;
@@ -4330,10 +4386,22 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
             if(mlv_jpeg2k_decode_bayer_quarters((const uint8_t *)raw_frame, (size_t)frame_size, width, height,
                                                 quarter_bufs, &hw, &hh) != 0)
             {
+                /* r1 adversary A5 / pass-2 A5: the helper fails both on the bytes (layout version or channel table,
+                 * checked here the same way) and on allocation or decoder creation. Only the former marks BAD. */
+                int layout_bad = (size_t)frame_size < MLV_JPEG2K_BAYER_HEADER_BYTES;
+                if (!layout_bad)
+                {
+                    uint32_t jhdr[9];
+                    memcpy(jhdr, raw_frame, sizeof(jhdr));
+                    const uint32_t jsizes[4] = { jhdr[2], jhdr[4], jhdr[6], jhdr[8] };
+                    const uint32_t joffsets[4] = { jhdr[1], jhdr[3], jhdr[5], jhdr[7] };
+                    uint32_t jw = 0;
+                    uint32_t jh = 0;
+                    layout_bad = jhdr[0] != 1
+                        || !mlvJpeg2kBayerLayoutIsValid((size_t)frame_size, width, height, joffsets, jsizes, &jw, &jh);
+                }
                 free(raw_frame);
-                /* r1 adversary A5: this helper also fails on allocation and decoder creation, which says nothing
-                 * about the bytes, so it never marks the frame BAD. */
-                return MLV_RAW_DECODE_RESOURCE_FAILURE;
+                return layout_bad ? MLV_RAW_DECODE_DATA_FAILURE : MLV_RAW_DECODE_RESOURCE_FAILURE;
             }
 
             /* Scatter 4 quarter buffers into full bayer frame
@@ -12553,6 +12621,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 uint64_t resync = 0;
                 mlv_resync_context_t resync_ctx;
                 memset(&resync_ctx, 0, sizeof(resync_ctx));
+                resync_ctx.no_vidf_yet = !walk_last_vidf_valid && video_frames == 0;
                 if (walk_last_vidf_valid && video->MLVI.sourceFpsNom > 0 && video->MLVI.sourceFpsDenom > 0)
                 {
                     resync_ctx.valid = 1;
@@ -12561,7 +12630,16 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                     resync_ctx.period_us = 1000000.0 * (double)video->MLVI.sourceFpsDenom
                                            / (double)video->MLVI.sourceFpsNom;
                 }
-                if (mlv_resync_after_damage(video->file[i], block_start + 1, file_size, &resync, &resync_ctx))
+                const int resync_status =
+                    mlv_resync_after_damage(video->file[i], block_start + 1, file_size, &resync, &resync_ctx);
+                if (resync_status < 0)
+                {
+                    sprintf(error_message, "Could not read past a damaged block (memory or read error):  %s", video->path);
+                    DEBUG( printf("\n%s\n", error_message); )
+                    --video->filenum;
+                    return MLV_ERR_IO;
+                }
+                if (resync_status > 0)
                 {
                     DEBUG( printf("Damaged block at 0x%"PRIx64", resynced at 0x%"PRIx64"\n", block_start, resync); )
                     walk_resync_pos = resync;
@@ -12628,7 +12706,8 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                         video->video_index[walk_repair_entry].frame_size =
                             (uint32_t)(walk_resync_pos - prev.frame_offset);
                     }
-                    else if (number_gap >= 1 && number_gap <= 256 && video->VIDF.timestamp > prev.frame_time
+                    else if (number_gap >= 1 && number_gap <= MLV_WALK_MAX_PLACEHOLDER_GAP
+                             && video->VIDF.timestamp > prev.frame_time
                              && video->MLVI.sourceFpsNom > 0 && video->MLVI.sourceFpsDenom > 0)
                     {
                         /* Frames whose blocks were lost: placeholders keep index == frame position, so the
