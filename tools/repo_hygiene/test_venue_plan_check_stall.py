@@ -345,6 +345,33 @@ class PlanCheckStallTests(unittest.TestCase):
             "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + ']'")
         self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "]", out, out)
 
+    # ---- r3 pass 8 (adversary-bad58bdd.json A1/A2), each RED on bad58bdd ----
+
+    def test_r3_p8_a1_typed_results_are_taken_with_the_latch_not_by_a_later_lock_try(self) -> None:
+        # A1: the worker records a MISSING, then (never stamping) waits for the waiter's 1 s latch and grabs the record's lock the moment the waiter lets go, holding
+        # it 10 s. The typed results are copied under the lock that latched, so the stall keeps them. RED on bad58bdd: the second TryEnter(0) missed (PARTIAL=[]).
+        out = self.run_ps(
+            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]0; stallSec = 1.0; stalledOn = ''; finished = $false; stalled = $false; stalledBytes = [int64]0; typed = [Collections.Generic.List[string]]::new() })\n"
+            "$s = 'param($p) [Threading.Monitor]::Enter($p.SyncRoot); try { [void]$p.typed.Add(''MISSING:packageZip:z.zip'') } finally { [Threading.Monitor]::Exit($p.SyncRoot) }; while (-not ($p.stalled -eq $true)) { }; [Threading.Monitor]::Enter($p.SyncRoot); [Threading.Thread]::Sleep(10000); [Threading.Monitor]::Exit($p.SyncRoot)'\n"
+            "$r = & (Get-Module VenueChain) { param($c, $p, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $p -TimeoutSec 20 -Clock $c -EndSec 20 -Progress $p -StallSec 1 } $clock $p $s\n"
+            "'STALLED=' + [bool]$r.stalled + ' PARTIAL=[' + (@($r.partial) -join ',') + ']'")
+        self.assertIn("STALLED=True PARTIAL=[MISSING:packageZip:z.zip]", out, out)
+
+    def test_r3_p8_a2_a_worker_parked_holding_the_record_lock_is_still_judged_by_its_age(self) -> None:
+        # A2: the worker takes the record's lock at once and holds it 10 s without stamping (paused inside a publication); stall bound 1 s, end 6 s. The waiter judges
+        # the age it observes from an unlocked read and refuses at the stall bound, naming the file. RED on bad58bdd: every slice missed the lock and the wait ran to
+        # the end as a plain no-answer (no stall named).
+        out = self.run_ps(
+            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]0; stallSec = 1.0; stalledOn = ''; finished = $false; stalled = $false; stalledBytes = [int64]0 })\n"
+            "$s = 'param($p) [Threading.Monitor]::Enter($p.SyncRoot); [Threading.Thread]::Sleep(10000); [Threading.Monitor]::Exit($p.SyncRoot)'\n"
+            "$r = & (Get-Module VenueChain) { param($c, $p, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $p -TimeoutSec 20 -Clock $c -EndSec 6 -Progress $p -StallSec 1 } $clock $p $s\n"
+            "'STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] SEC=' + $clock.Elapsed.TotalSeconds.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)")
+        m = re.search(r"STALLED=True ON=\[exe a\.exe\] SEC=([0-9.]+)", out)
+        self.assertIsNotNone(m, out)
+        self.assertLess(float(m.group(1)), 4.0, out)
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()

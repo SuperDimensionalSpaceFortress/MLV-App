@@ -1485,7 +1485,7 @@ function Invoke-VenueBoundedRead {
         $waitSec = $TimeoutSec; $endCut = $false
         if ($null -ne $Clock) { $toEnd = $EndSec - $Clock.Elapsed.TotalSeconds; if ($toEnd -lt $waitSec) { $waitSec = [Math]::Max(0.0, $toEnd); $endCut = $true } }
         if ($script:VenueTestPostWaitSampleDelayMs -gt 0) { $stallMs = $script:VenueTestPostWaitSampleDelayMs; $script:VenueTestPostWaitSampleDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
-        $done = $false; $utcCut = $false; $stalled = $false
+        $done = $false; $utcCut = $false; $stalled = $false; $typedAtLatch = $null
         if (-not $hasUtc -and $null -eq $Clock) { $done = $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([Math]::Max(0.0, $TimeoutSec - $waitClock.Elapsed.TotalSeconds))) }
         else {
             # VENUE-HOSTLOAD-WAIT-UTC-DEADLINE-1 r1: the wait ends at the earliest of -TimeoutSec (on $waitClock), the caller's end (-EndSec on ITS -Clock) and the UTC end, every one
@@ -1522,10 +1522,21 @@ function Invoke-VenueBoundedRead {
                             if (-not $latched -and -not $workerFinished -and -not ($stallLeft -ge 0) -and -not (& $endsPassed)) {
                                 $Progress.stalledOn = [string]$Progress.file; $Progress.stalledBytes = [int64]$Progress.bytes; $Progress.stalled = $true; $latched = $true
                             }
+                            # r3 pass 8 (adversary-bad58bdd.json A1): the typed results are copied under the SAME lock that saw the latch, inside the ends, so no later
+                            # lock try (which a worker parked in a publication can make miss) or end resample can lose them
+                            if ($latched -and $null -ne $Progress.typed -and -not (& $endsPassed)) { $typedAtLatch = @($Progress.typed.ToArray()) }
                         } finally { [Threading.Monitor]::Exit($Progress.SyncRoot) }
                         if ($latched) { $stalled = $true; $done = $async.AsyncWaitHandle.WaitOne(0); break }
                         if (-not $workerFinished) { $left = [Math]::Min($left, [Math]::Max($stallLeft, 0.001)) }
-                    } else { $left = [Math]::Min($left, 0.05) }
+                    } else {
+                        # r3 pass 8 (A2): a miss is a worker inside a publication. The age is judged from an UNLOCKED read (a synchronized hashtable's read takes no lock),
+                        # so a worker parked holding the lock is still refused at the stall bound (a gap the waiter observed past the bound is a stall). Nothing is latched
+                        # here (a write would wait on that lock): the worker, when it resumes, measures the same gap from the same atSec and latches and stops itself.
+                        if (-not ($Progress.finished -is [bool] -and $Progress.finished) -and ($Progress.clock.Elapsed.TotalSeconds - [double]$Progress.atSec) -gt $StallSec -and -not (& $endsPassed)) {
+                            $stalled = $true; $done = $async.AsyncWaitHandle.WaitOne(0); break
+                        }
+                        $left = [Math]::Min($left, 0.05)
+                    }
                 }
                 # an end already passed still looks once (WaitOne(0), as the single wait did): a worker that HAS answered is then judged by the late-answer checks below, and disposed
                 if (-not ($left -gt 0)) { $done = $async.AsyncWaitHandle.WaitOne(0); break }
@@ -1547,6 +1558,8 @@ function Invoke-VenueBoundedRead {
                     elseif ($done -and -not ($Progress.finished -is [bool] -and $Progress.finished) -and ($Progress.clock.Elapsed.TotalSeconds - [double]$Progress.atSec) -gt $StallSec -and -not (& $endsPassed)) {
                         $Progress.stalledOn = [string]$Progress.file; $Progress.stalledBytes = [int64]$Progress.bytes; $Progress.stalled = $true; $stalled = $true
                     }
+                    # r3 pass 8 (A1): copied under this lock, inside the ends (as in the loop)
+                    if ($stalled -and $null -ne $Progress.typed -and -not (& $endsPassed)) { $typedAtLatch = @($Progress.typed.ToArray()) }
                 } finally { [Threading.Monitor]::Exit($Progress.SyncRoot) }
             } elseif ($Progress.stalled -eq $true) { $stalled = $true }
         }
@@ -1560,8 +1573,10 @@ function Invoke-VenueBoundedRead {
             $inBounds = ($seenSec -le $TimeoutSec -and ($null -eq $Clock -or $Clock.Elapsed.TotalSeconds -le $EndSec) -and -not $utcCut -and -not ($hasUtc -and (Get-VenueUtcLeftSec -DeadlineUtc $EndUtc) -le 0))
             # r3 pass 7 (adversary-aad8eb66.json A1): from the record's typed list under TryEnter(0), NEVER $out.ReadAll(): a worker paused inside its output's add holds that
             # collection's lock, and a blocking read of it held the stall's bounded refusal for as long as the pause. A miss (the worker mid-publication) keeps none.
+            # r3 pass 8 (adversary-bad58bdd.json A1): the copy taken under the lock that saw the latch (inside the ends) is used first; only without one is the lock tried again
             $partial = @()
-            if ($inBounds -and $null -ne $Progress.typed -and [Threading.Monitor]::TryEnter($Progress.SyncRoot, 0)) {
+            if ($null -ne $typedAtLatch) { $partial = @($typedAtLatch) }
+            elseif ($inBounds -and $null -ne $Progress.typed -and [Threading.Monitor]::TryEnter($Progress.SyncRoot, 0)) {
                 try { $partial = @($Progress.typed.ToArray()) } finally { [Threading.Monitor]::Exit($Progress.SyncRoot) }
             }
             return [pscustomobject]@{ answered = $false; value = @(); stalledOn = $on; stalled = $true; partial = $partial
