@@ -74,6 +74,7 @@ param(
     # codex lanes: sol, luna, astra).
     [string[]]$Tiers = @('sol', 'luna', 'astra'),
     # Models cache the resolver reads (default: ~/.codex/models_cache.json); tests point it at a fixture.
+    # It is copied once to <EvidenceDir>\models-cache.snapshot.json and every tier resolves against the copy.
     [string]$ModelsCache = '',
     [int]$ExecTimeoutSec = 240,
     [int]$ProbeTimeoutSec = 60,
@@ -352,9 +353,21 @@ if ($Model) {
     # `pwsh -File ... -Tiers sol,luna` arrives as ONE string, so each entry is split on commas.
     $tierList = @($Tiers | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
     if ($tierList.Count -eq 0) { Add-Step 'model' 'FAILED: no tiers'; Stop-Promotion 18 '-Tiers is empty and no -Model was given: nothing to probe' }
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2 (adversary A4): every codex CLI on the machine rewrites the
+    # shared cache, so one read per tier could pair a model from one catalogue with the stamp of the
+    # next. The catalogue is copied ONCE into the evidence and every tier resolves against that copy;
+    # a source that is not there is passed as it is, so the resolver still reports cache-not-found.
+    $cacheSource = if ($ModelsCache) { $ModelsCache } else { [System.IO.Path]::Combine([Environment]::GetFolderPath('UserProfile'), '.codex', 'models_cache.json') }
+    $cacheForTiers = $cacheSource
+    if (Test-Path -LiteralPath $cacheSource -PathType Leaf) {
+        $cacheForTiers = Join-Path $EvidenceDir 'models-cache.snapshot.json'
+        try { Copy-Item -LiteralPath $cacheSource -Destination $cacheForTiers -Force }
+        catch { Add-Step 'model' "FAILED: catalogue snapshot: $($_.Exception.Message)"; Stop-Promotion 18 "models cache '$cacheSource' could not be copied for the tier resolution: $($_.Exception.Message)" }
+        $evidence.modelsCacheSnapshot = $cacheForTiers
+    }
+    $evidence.modelsCacheSource = $cacheSource
     foreach ($tierName in $tierList) {
-        $resolverArgs = $pyArgs + @($resolver, '--tier', $tierName)
-        if ($ModelsCache) { $resolverArgs += @('--cache', $ModelsCache) }
+        $resolverArgs = $pyArgs + @($resolver, '--tier', $tierName, '--cache', $cacheForTiers)
         $mr = Invoke-Bounded -Step "model-$tierName" -Exe $py -Cwd $WorkDir -TimeoutSec 30 -ArgList $resolverArgs
         try { $mj = $mr.out | ConvertFrom-Json } catch { $mj = $null }
         $okProp = if ($null -ne $mj) { $mj.PSObject.Properties['ok'] } else { $null }
@@ -371,7 +384,7 @@ if ($Model) {
         try { $modelsFetchedAt = $stampDoc.RootElement.GetProperty('fetchedAt').GetString() } finally { $stampDoc.Dispose() }
         if (-not $probeTiersByModel.Contains($resolved)) { $probeModels.Add($resolved); $probeTiersByModel[$resolved] = @() }
         $probeTiersByModel[$resolved] += $tierName
-        Add-Step "model-$tierName" "OK: $resolved"
+        Add-Step "model-$tierName" "OK: $resolved" $mr
     }
 }
 Add-Step 'model' ("OK: " + (($probeModels | ForEach-Object { '{0} ({1})' -f $_, ($probeTiersByModel[$_] -join '+') }) -join ', '))

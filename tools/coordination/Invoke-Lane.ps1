@@ -382,11 +382,31 @@ function Resolve-CodexModelTier {
     # MODEL-POSTURE-R16-1: the resolver also reports the catalogue's own fetched_at, so the
     # receipt can show how old the model list was when this lane's model was chosen. A resolver
     # that predates the field leaves it $null (recorded as such, never invented).
-    $fetchedAtProp = $resolverParsed.PSObject.Properties['fetchedAt']
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2 (adversary A3, sibling of A1 in Promote-CodexPin.ps1): the stamp
+    # is read with System.Text.Json. ConvertFrom-Json turns a short enough ISO stamp into a [datetime],
+    # and [string] then wrote '12/04/2026 03:29:38' (no zone, no fraction) into the receipt.
+    $fetchedAt = $null
+    try {
+        $stampDoc = [System.Text.Json.JsonDocument]::Parse($resolverOutputText)
+        try {
+            if ($stampDoc.RootElement.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                foreach ($stampProp in $stampDoc.RootElement.EnumerateObject()) {
+                    if ($stampProp.Name -ne 'fetchedAt') { continue }
+                    $fetchedAt = switch ($stampProp.Value.ValueKind) {
+                        ([System.Text.Json.JsonValueKind]::String) { $stampProp.Value.GetString() }
+                        ([System.Text.Json.JsonValueKind]::Null) { $null }
+                        default { $stampProp.Value.GetRawText() }
+                    }
+                }
+            }
+        } finally { $stampDoc.Dispose() }
+    } catch {
+        throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result System.Text.Json cannot read: $($_.Exception.Message)"
+    }
     $clientVersionProp = $resolverParsed.PSObject.Properties['clientVersion']
     return [pscustomobject]@{
         Model         = [string]$resolverParsed.resolvedModel
-        FetchedAt     = if ($null -ne $fetchedAtProp) { [string]$fetchedAtProp.Value } else { $null }
+        FetchedAt     = $fetchedAt
         ClientVersion = if ($null -ne $clientVersionProp -and $null -ne $clientVersionProp.Value) { [string]$clientVersionProp.Value } else { $null }
     }
 }

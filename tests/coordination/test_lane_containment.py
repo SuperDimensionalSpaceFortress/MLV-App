@@ -698,6 +698,26 @@ def test_codex_lane_resolves_tier_to_the_highest_version_slug_in_the_cache(fixtu
     assert q["codexModelsClientVersion"]==CODEX_MODELS_CACHE_CLIENT_VERSION
 
 
+@pytest.mark.parametrize("prefix,separator,fraction", [
+    ("", "T", ""), ("", "T", ".5"), ("", "T", ".707255"), ("", "T", ".7072559"), ("", "T", ".707255900"),
+    ("\t", "T", ".707255900"), ("", '"', ".707255900"), ("", "\\", ".707255900")])
+def test_codex_lane_receipt_keeps_the_catalogue_stamp_text_exactly(fixture_tree, prefix, separator, fraction):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2, adversary A3 (sibling of A1 in Promote-CodexPin.ps1):
+    # ConvertFrom-Json turned a short enough ISO stamp into a [datetime], and [string] then wrote
+    # '12/04/2026 03:29:38' (no zone, no fraction) into the receipt. Every accepted stamp shape
+    # must reach codexModelsFetchedAt as the cache wrote it, escapes decoded.
+    stamp=prefix+time.strftime("%Y-%m-%d\x00%H:%M:%S",time.gmtime()).replace("\x00",separator)+fraction+"Z"
+    cache=fixture_tree["root"]/"models_cache.json"
+    cache.write_text(codex_models_cache_text(("gpt-6-sol",),fetched_at=stamp),encoding="utf-8")
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
+    env=dict(env); env["MLV_CODEX_MODELS_CACHE"]=str(cache)
+    r=run_lane(cmd,env)
+    assert r.returncode==0,(r.stdout,r.stderr)
+    q=json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["resolvedModel"]=="gpt-6-sol"
+    assert q["codexModelsFetchedAt"]==stamp,(q["codexModelsFetchedAt"],stamp)
+
+
 def _write_png(path, payload):
     # Not a decodable picture: the fixture shim never opens it. Distinct payloads give distinct sha256 values.
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + payload)
@@ -4763,6 +4783,25 @@ def test_codex_pin_promoter_keeps_the_catalogue_stamp_text_exactly(tmp_path, pre
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)])
     assert code == 0, log
     assert json.loads(pin.read_text(encoding="utf-8"))["modelsFetchedAt"] == stamp
+
+
+def test_codex_pin_promoter_resolves_every_tier_against_one_catalogue_snapshot(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2, adversary A4: each tier used to re-read the live cache, so a
+    # codex rewrite between two tiers let the pin pair gpt-6.2-sol with the stamp of a newer catalogue
+    # that no longer offered it. The promoter copies the catalogue once into its evidence and resolves
+    # every tier against that copy, so probedModels and modelsFetchedAt come from one catalogue.
+    cache = _models_cache_for_promoter(tmp_path, ("gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"))
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)])
+    assert code == 0, log
+    snapshot = tmp_path / "evidence" / "models-cache.snapshot.json"
+    assert snapshot.read_bytes() == cache.read_bytes()
+    tier_steps = [s for n, s in step.items() if n.startswith("model-")]
+    assert [s["name"] for s in tier_steps] == ["model-sol", "model-luna", "model-astra"], tier_steps
+    for s in tier_steps:
+        assert s["argv"][s["argv"].index("--cache") + 1] == str(snapshot), s["argv"]
+    assert ev["modelsCacheSource"] == str(cache) and ev["modelsCacheSnapshot"] == str(snapshot), ev
+    written = json.loads(pin.read_text(encoding="utf-8"))
+    assert written["modelsFetchedAt"] == json.loads(snapshot.read_text(encoding="utf-8"))["fetched_at"]
 
 
 def test_codex_pin_promoter_probes_one_model_once_when_two_tiers_resolve_to_it(tmp_path):
