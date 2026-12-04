@@ -35558,7 +35558,8 @@ void MainWindow::updatePlaybackInfoLabel( bool forceWithdrawal )
 // clip loaded the clip paths relabel themselves (openMlv after it sets m_fileLoaded, deleteSession before its slider reset).
 // What counts as a seek (hub ruling 2026-12-03): an input that (a) changes the playback position, (b) is a Stop/Play/Cut/Go-to action,
 // or (c) presses or drags the position slider handle. A wheel movement smaller than one step moves nothing and sends no Qt signal:
-// it is not a seek, so the count may stay (adversary 636e0fad A1 DISTINGUISHED; no wheel hook).
+// it is not a seek, so the count may stay (adversary 636e0fad A1 DISTINGUISHED; no wheel hook). Every seek restarts the run, with the
+// card's one exception: a Stop or pause that ends a playing run keeps that run's count on screen ("Stop -> NO reset").
 void MainWindow::restartDropFrameRunCount( bool armed, bool callerRelabels )
 {
     const bool hadShown = m_dropFrameRun.armed;
@@ -38729,6 +38730,7 @@ void MainWindow::on_toolButtonCutIn_clicked(void)
     else
     {
         ui->spinBoxCutIn->setValue( ui->horizontalSliderPosition->value() + 1 );
+        restartDropFrameRunCount( ui->actionPlay->isChecked() );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r4 (adversary a015eea3 A2): a Cut action is a seek
     }
 }
 
@@ -38743,6 +38745,7 @@ void MainWindow::on_toolButtonCutOut_clicked(void)
     else
     {
         ui->spinBoxCutOut->setValue( ui->horizontalSliderPosition->value() + 1 );
+        restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r4 (adversary a015eea3 A2): as Cut In
     }
 }
 
@@ -38752,6 +38755,7 @@ void MainWindow::on_toolButtonCutInDelete_clicked(void)
     if( !m_fileLoaded ) return;
     ui->spinBoxCutIn->setValue( 1 );
     ui->spinBoxCutOut->setMinimum( 1 );
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r4 (adversary a015eea3 A2): as Cut In
 }
 
 //Cut Out Delete button clicked
@@ -38760,12 +38764,15 @@ void MainWindow::on_toolButtonCutOutDelete_clicked()
     if( !m_fileLoaded ) return;
     ui->spinBoxCutOut->setValue( getMlvFrames( m_pMlvObject ) );
     ui->spinBoxCutIn->setMaximum( getMlvFrames( m_pMlvObject ) );
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r4 (adversary a015eea3 A2): as Cut In
 }
 
 //Cut In Value changed
 void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)
 {
     ui->spinBoxCutOut->setMinimum( arg1 );
+    // r4 (adversary a015eea3 A2): the user's own edit of a cut is a Cut action; a clip load sets the box without focus
+    if( m_fileLoaded && ui->spinBoxCutIn->hasFocus() ) restartDropFrameRunCount( ui->actionPlay->isChecked() );
 
     //Refresh Timecode Label
     if( m_fileLoaded && m_tcModeDuration )
@@ -38782,6 +38789,7 @@ void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)
 void MainWindow::on_spinBoxCutOut_valueChanged(int arg1)
 {
     ui->spinBoxCutIn->setMaximum( arg1 );
+    if( m_fileLoaded && ui->spinBoxCutOut->hasFocus() ) restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r4 (A2): as Cut In
 
     //Refresh Timecode Label
     if( m_fileLoaded && m_tcModeDuration )
