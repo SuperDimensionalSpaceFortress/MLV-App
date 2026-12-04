@@ -256,10 +256,22 @@ inline SetupPart presentSetupMaxPart( const PresentSetupSample &s )
         timed += partMs;
         if( best < 0 || partMs > s.partsMs[static_cast<size_t>( best )] ) best = i;
     }
-    const double bestMs = best < 0 ? 0.0 : s.partsMs[static_cast<size_t>( best )];
+    if( best < 0 ) return SetupPart::Untimed;   // no part timed anything (r2 pass 4 A4: the base's answer for all -inf)
     const double untimed = s.totalMs - timed;
-    if( untimed > bestMs ) return SetupPart::Untimed;
-    return static_cast<SetupPart>( best < 0 ? 0 : best );
+    if( untimed > s.partsMs[static_cast<size_t>( best )] ) return SetupPart::Untimed;
+    return static_cast<SetupPart>( best );
+}
+
+/*! The setup's measured duration: its total, or the sum of its finite timed parts when that is larger. A block is never
+ *  shorter than its timed parts; a failed texture handoff publishes setup_ms 0 while keeping the parts it timed, so the
+ *  total alone would hide that block's stall (r2, r1 adversary pass 4 A2/A3). A non-finite total passes through. */
+inline double presentSetupEffectiveMs( const PresentSetupSample &s )
+{
+    if( !std::isfinite( s.totalMs ) ) return s.totalMs;
+    double timed = 0.0;
+    for( const double partMs : s.partsMs )
+        if( std::isfinite( partMs ) && partMs > 0.0 ) timed += partMs;
+    return timed > s.totalMs ? timed : s.totalMs;
 }
 
 /*! One presented frame, as notePlaybackSmokePresentedFrame sees it. Times are wall ms on the same
@@ -674,6 +686,15 @@ public:
         m_previousIntervalWasGap = intervalMs >= kGapIntervalMs;
     }
 
+    /*! PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (r1 adversary pass 4 A1): \a blocks setup blocks that RAN
+     *  but that no notePresentSetup reports: a presenter attempt whose snapshot a later presenter of the same present
+     *  replaced, or the setup of a present that showed nothing. They take startup-window ordinals (the window counts
+     *  measured setup blocks) and touch nothing else. Saturates like notePresentSetup; a count <= 0 is a no-op. */
+    void noteUnreportedSetupBlocks( int blocks )
+    {
+        for( int i = 0; i < blocks && m_setupMeasured <= 1 + kPresentSetupStartupSamples; ++i ) ++m_setupMeasured;
+    }
+
     /*! PLAYBACK-GL-PRESENT-SETUP-STALL-1: one texture-present setup block (a present that ran a presenter). The
      *  session's first is its one-time allocation: kept apart as present_setup_first_ms, counted nowhere else. */
     void notePresentSetup( const PresentSetupSample &s )
@@ -694,12 +715,15 @@ public:
         }
         ++m_setupSamples;   // every existing count keeps every sample, phantoms included, exactly as before
         const int frame = s.displayFrame >= 0 ? s.displayFrame : -1;   // every negative frame is the unknown sentinel
+        // r2 iteration 1 (pass 4 A2): every count and max reads the setup's measured duration, never a total a failed
+        // handoff zeroed below its own timed parts. For a total at or above its parts (every healthy setup) it is the total.
+        const double setupMs = presentSetupEffectiveMs( s );
         // Startup only for a measured setup with a finite total on a measured frame inside the window; an unknown frame
         // or a non-finite total is never startup. A phantom is neither startup nor steady (it is never over 50 ms).
-        const bool startup = measured && std::isfinite( s.totalMs ) && frame >= 0
+        const bool startup = measured && std::isfinite( setupMs ) && frame >= 0
                           && m_setupMeasured >= 2 && m_setupMeasured <= 1 + kPresentSetupStartupSamples;
         const bool steady = measured && !startup;
-        if( s.totalMs > kPresentSetupStallMs )   // > 50 implies measured, so the two counters sum to the total
+        if( setupMs > kPresentSetupStallMs )   // > 50 implies measured, so the two counters sum to the total
         {
             ++m_setupOver50;
             if( startup ) ++m_setupOver50Startup;
@@ -708,10 +732,10 @@ public:
         // The max-setup present is a measured one (a phantom never supplies it); a NaN max never blocks a later compare.
         // For finite measured inputs this is the exact pre-card rule (the first one taken, then strictly greater).
         if( measured
-            && ( !m_setupMaxKnown || s.totalMs > m_setupMaxMs || ( std::isnan( m_setupMaxMs ) && !std::isnan( s.totalMs ) ) ) )
+            && ( !m_setupMaxKnown || setupMs > m_setupMaxMs || ( std::isnan( m_setupMaxMs ) && !std::isnan( setupMs ) ) ) )
         {
             m_setupMaxKnown = true;
-            m_setupMaxMs = s.totalMs;
+            m_setupMaxMs = setupMs;
             m_setupMaxPart = presentSetupMaxPart( s );
             m_setupMaxTail = s.tail;
             m_setupMaxGuiBusyMs = presentSetupGuiBusyMs( s );
@@ -720,10 +744,10 @@ public:
             m_setupMaxFrame = frame;
         }
         // The steady max describes a steady setup with a finite total (a non-finite one is still counted over 50 above).
-        if( steady && std::isfinite( s.totalMs ) && ( !m_setupSteadyMaxKnown || s.totalMs > m_setupMaxSteadyMs ) )
+        if( steady && std::isfinite( setupMs ) && ( !m_setupSteadyMaxKnown || setupMs > m_setupMaxSteadyMs ) )
         {
             m_setupSteadyMaxKnown = true;
-            m_setupMaxSteadyMs = s.totalMs;
+            m_setupMaxSteadyMs = setupMs;
             m_setupMaxSteadyPart = presentSetupMaxPart( s );
             m_setupMaxSteadyFrame = frame;
         }

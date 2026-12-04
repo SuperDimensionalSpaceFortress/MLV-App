@@ -769,6 +769,41 @@ static QString telemetryStringValue( const QJsonObject &telemetry,
     return telemetry.value( QString::fromLatin1( key ) ).toString();
 }
 
+// PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1: a present's setup total and timed parts as stageTimingTelemetry
+// carries them (one reader for the presented frame and the present that showed nothing).
+static playback_slip::PresentSetupSample presentSetupSampleFromTelemetry( const QJsonObject &timing )
+{
+    using playback_slip::SetupPart;
+    playback_slip::PresentSetupSample s;
+    s.totalMs = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_ms" );
+    const auto part = [&s]( SetupPart p ) -> double & { return s.partsMs[static_cast<size_t>( p )]; };
+    part( SetupPart::Program ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_program_ms" );
+    part( SetupPart::Lut ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_lut_ms" );
+    part( SetupPart::BlurDrain ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_drain_ms" );
+    part( SetupPart::BlurUpload ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_upload_ms" );
+    part( SetupPart::BlurCheck ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_check_ms" );
+    part( SetupPart::Realloc ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_realloc_ms" );
+    part( SetupPart::Sampling ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_sampling_ms" );
+    return s;
+}
+
+// The same, straight from a presenter's setup snapshot and its setup_ms (before a later presenter replaces them).
+static playback_slip::PresentSetupSample presentSetupSampleFromTiming( const GpuPresentSetupTiming &st, double setupMs )
+{
+    using playback_slip::SetupPart;
+    playback_slip::PresentSetupSample s;
+    s.totalMs = setupMs;
+    const auto part = [&s]( SetupPart p ) -> double & { return s.partsMs[static_cast<size_t>( p )]; };
+    part( SetupPart::Program ) = st.program_ms;
+    part( SetupPart::Lut ) = st.lut_ms;
+    part( SetupPart::BlurDrain ) = st.blur_drain_ms;
+    part( SetupPart::BlurUpload ) = st.blur_upload_ms;
+    part( SetupPart::BlurCheck ) = st.blur_check_ms;
+    part( SetupPart::Realloc ) = st.realloc_ms;
+    part( SetupPart::Sampling ) = st.sampling_ms;
+    return s;
+}
+
 static bool buildPostWbRawFloatFromRggbBayer16( const uint16_t *bayer16,
                                                 size_t bayerWords,
                                                 int width,
@@ -6574,6 +6609,12 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
          && !gpuWindowTexturePresentActive
          && !cpuAmazeSkippedForGpuTextureNoReadback )
         {
+            // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (pass 4 A1): the AMaZE attempt above ran its own setup
+            // block; the snapshot below replaces it, so the startup window counts it here (smoke sessions only).
+            if( m_playbackSmokeActive && texturePresentSetupTimingKnown
+             && playback_slip::presentSetupMeasured(
+                    presentSetupSampleFromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms ) ) )
+                m_playbackSlipHistogram.noteUnreportedSetupBlocks( 1 );
             framePresentedByViewport =
                 GpuDisplayViewport::presentGpuPlaybackReconTexture(
                     ui->graphicsView,
@@ -7527,6 +7568,12 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             && result.preparedImage.empty()
             && !( result.preparedBorrowedImage && result.preparedBorrowedImageSize > 0 );
         m_presentNothingDropCount.fetch_add( 1, std::memory_order_acq_rel );
+        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (pass 4 A1): a setup block that ran for a present that
+        // shows nothing never reaches notePresentSetup; the startup window still counts it (smoke sessions only).
+        if( m_playbackSmokeActive
+         && readyFrame.stageTimingTelemetry.contains( QStringLiteral("gpu_playback_recon_texture_present_setup_program_ms") )
+         && playback_slip::presentSetupMeasured( presentSetupSampleFromTelemetry( readyFrame.stageTimingTelemetry ) ) )
+            m_playbackSlipHistogram.noteUnreportedSetupBlocks( 1 );
         logInteractionEvent(
             QStringLiteral("draw_frame_ready.present_nothing"),
             QStringLiteral("serial=%1 display_frame=%2 amaze_texture_candidate=%3 "
@@ -29731,19 +29778,7 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         if( timing.contains( QStringLiteral("gpu_playback_recon_texture_present_setup_program_ms") ) )
         {
             using playback_slip::SetupPart;
-            playback_slip::PresentSetupSample setupSample;
-            setupSample.totalMs = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_ms" );
-            const auto part = [&setupSample]( SetupPart p ) -> double &
-            {
-                return setupSample.partsMs[static_cast<size_t>( p )];
-            };
-            part( SetupPart::Program ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_program_ms" );
-            part( SetupPart::Lut ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_lut_ms" );
-            part( SetupPart::BlurDrain ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_drain_ms" );
-            part( SetupPart::BlurUpload ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_upload_ms" );
-            part( SetupPart::BlurCheck ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_check_ms" );
-            part( SetupPart::Realloc ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_realloc_ms" );
-            part( SetupPart::Sampling ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_sampling_ms" );
+            playback_slip::PresentSetupSample setupSample = presentSetupSampleFromTelemetry( timing );
             setupSample.lutRebuilt = telemetryBoolValue( timing, "gpu_playback_recon_texture_present_setup_lut_rebuilt" );
             const QByteArray lutMiss = timing.value(
                 QStringLiteral("gpu_playback_recon_texture_present_setup_lut_miss") ).toString().toLatin1();

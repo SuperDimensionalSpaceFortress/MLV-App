@@ -3,6 +3,11 @@
 // and frames are presented (notePresent, as notePlaybackSmokePresentedFrame does), and the summary must
 // count every lost frame once, at the present that skipped it, with one cause.
 #include "../common/minitest.h"
+#include "../common/repo_paths.h"
+
+#include <QFile>
+#include <QString>
+#include <QTextStream>
 
 #include "../../platform/qt/GpuPresentTailWindow.h"
 #include "../../platform/qt/PlaybackNativePaceGuard.h"
@@ -853,8 +858,9 @@ TEST(PlaybackSlipHistogram, AZeroTotalWithTimedPartsIsAMeasuredSetup)
     h.notePresentSetup( zeroed );                                                // f4: the 4th startup slot
     h.notePresentSetup( framedSetup( 70.0, 5 ) );                                // f5: steady
     const Summary s = h.finish( 1000.0, 0 );
-    ASSERT_EQ( 1, s.presentSetupOver50 );
-    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    // r2 iteration 1 (pass 4 A2): the zeroed block was at least its 60 ms part, so it is a startup stall too
+    ASSERT_EQ( 2, s.presentSetupOver50 );
+    ASSERT_EQ( 1, s.presentSetupOver50Startup );
     ASSERT_EQ( 1, s.presentSetupOver50Steady );
     ASSERT_NEAR( 70.0, s.presentSetupMaxSteadyMs, 1e-12 );
     ASSERT_EQ( 5, s.presentSetupMaxSteadyFrame );
@@ -1028,6 +1034,104 @@ TEST(PlaybackSlipHistogram, ANanPartNeverNamesTheMaxPart)
     ASSERT_TRUE( playback_slip::presentSetupMaxPart( tie ) == SetupPart::Program );
     tie.totalMs = 41.0;
     ASSERT_TRUE( playback_slip::presentSetupMaxPart( tie ) == SetupPart::Untimed );
+
+    // r2 pass 4 A4: no finite part at all (every part -inf, total 0) is untimed, as the base answered
+    playback_slip::PresentSetupSample allNegInf;
+    for( double &p : allNegInf.partsMs ) p = -std::numeric_limits<double>::infinity();
+    ASSERT_TRUE( playback_slip::presentSetupMaxPart( allNegInf ) == SetupPart::Untimed );
+}
+
+// r2 iteration 1 (r1 adversary pass 4 A1): a setup block that ran but that no notePresentSetup reports (an AMaZE attempt
+// whose snapshot the raw Bayer presenter replaced in the same present, or a present that showed nothing) takes its
+// startup-window ordinal. f0 8 ms; f1 an 8 ms AMaZE attempt then an 8 ms raw setup; f2, f3 8 ms; f4 70 ms -> ordinal 6: steady.
+TEST(PlaybackSlipHistogram, AReplacedSetupBlockTakesItsWindowOrdinal)
+{
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( framedSetup( 8.0, 0 ) );    // ordinal 1, the allocation
+    h.noteUnreportedSetupBlocks( 1 );               // f1's AMaZE attempt: ordinal 2
+    h.notePresentSetup( framedSetup( 8.0, 1 ) );    // f1's raw setup: ordinal 3
+    h.notePresentSetup( framedSetup( 8.0, 2 ) );    // 4
+    h.notePresentSetup( framedSetup( 8.0, 3 ) );    // 5, the last startup ordinal
+    h.notePresentSetup( framedSetup( 70.0, 4 ) );   // 6: steady
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 4, s.presentSetupSamplesAfterFirst );   // the existing count is unchanged: reported samples only
+    ASSERT_EQ( 1, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+    ASSERT_EQ( 4, s.presentSetupMaxSteadyFrame );
+
+    // a count <= 0 is a no-op, and the ordinal saturates (a huge count never overflows)
+    SlipHistogram z;
+    z.reset( 0, kNativeFps );
+    z.notePresentSetup( framedSetup( 8.0, 0 ) );
+    z.noteUnreportedSetupBlocks( 0 );
+    z.noteUnreportedSetupBlocks( -5 );
+    z.notePresentSetup( framedSetup( 70.0, 1 ) );
+    const Summary zs = z.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, zs.presentSetupOver50Startup );
+    SlipHistogram big;
+    big.reset( 0, kNativeFps );
+    big.notePresentSetup( framedSetup( 8.0, 0 ) );
+    big.noteUnreportedSetupBlocks( std::numeric_limits<int>::max() );
+    big.notePresentSetup( framedSetup( 70.0, 1 ) );
+    const Summary bs = big.finish( 1000.0, 0 );
+    ASSERT_EQ( 0, bs.presentSetupOver50Startup );
+    ASSERT_EQ( 1, bs.presentSetupOver50Steady );
+}
+
+// r2 iteration 1 (r1 adversary pass 4 A2, and A3 for the legacy counters): a failed texture handoff publishes setup_ms 0
+// but keeps the 60 ms blur_upload it timed. The block was at least 60 ms: it counts over 50 and holds the max.
+TEST(PlaybackSlipHistogram, AZeroedTotalIsNeverShorterThanItsTimedParts)
+{
+    using playback_slip::SetupPart;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    for( int f = 0; f <= 4; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );   // allocation + four startup
+    playback_slip::PresentSetupSample zeroed = framedSetup( 60.0, 5, SetupPart::BlurUpload );
+    zeroed.totalMs = 0.0;
+    h.notePresentSetup( zeroed );                                                // f5: steady, >= 60 ms
+    h.notePresentSetup( framedSetup( 12.0, 6 ) );
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+    ASSERT_NEAR( 60.0, s.presentSetupMaxSteadyMs, 1e-12 );
+    ASSERT_TRUE( s.presentSetupMaxSteadyPart == SetupPart::BlurUpload );
+    ASSERT_EQ( 5, s.presentSetupMaxSteadyFrame );
+    ASSERT_NEAR( 60.0, s.presentSetupMaxMs, 1e-12 );
+    ASSERT_EQ( 5, s.presentSetupMaxFrame );
+
+    // a healthy total (at or above its parts) is read as it is
+    playback_slip::PresentSetupSample healthy = framedSetup( 30.0, 1, SetupPart::BlurUpload );
+    healthy.totalMs = 45.0;
+    ASSERT_NEAR( 45.0, playback_slip::presentSetupEffectiveMs( healthy ), 1e-12 );
+    healthy.partsMs[static_cast<size_t>( SetupPart::Program )] = std::numeric_limits<double>::quiet_NaN();
+    ASSERT_NEAR( 45.0, playback_slip::presentSetupEffectiveMs( healthy ), 1e-12 );
+    healthy.totalMs = std::numeric_limits<double>::infinity();
+    ASSERT_TRUE( std::isinf( playback_slip::presentSetupEffectiveMs( healthy ) ) );
+}
+
+// r2 iteration 1 (pass 4 A1 wiring): MainWindow counts the replaced AMaZE-attempt block and the setup of a present that
+// showed nothing, each through presentSetupMeasured, in smoke sessions only.
+TEST(PlaybackSlipHistogram, MainWindowCountsReplacedAndUnpresentedSetupBlocks)
+{
+    QFile file( repo_file_path( QStringLiteral( "platform/qt/MainWindow.cpp" ) ) );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString source = QTextStream( &file ).readAll();
+    ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "m_playbackSlipHistogram.noteUnreportedSetupBlocks( 1 );" ) ) ) );
+    const int replaced = source.indexOf( QStringLiteral(
+        "presentSetupSampleFromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms )" ) );
+    const int rawCall = source.indexOf( QStringLiteral( "GpuDisplayViewport::presentGpuPlaybackReconTexture(" ) );
+    ASSERT_TRUE( replaced > 0 );
+    ASSERT_TRUE( rawCall > replaced );   // counted BEFORE the raw presenter replaces the snapshot
+    const int nothing = source.indexOf( QStringLiteral( "m_presentNothingDropCount.fetch_add( 1, std::memory_order_acq_rel );" ) );
+    const int nothingNote = source.indexOf(
+        QStringLiteral( "presentSetupMeasured( presentSetupSampleFromTelemetry( readyFrame.stageTimingTelemetry ) )" ) );
+    ASSERT_TRUE( nothing > 0 );
+    ASSERT_TRUE( nothingNote > nothing );
+    // the definition, the presented-frame reader and the present-nothing reader
+    ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "presentSetupSampleFromTelemetry( " ) ) ) );
 }
 
 // PLAYBACK-PRESENT-TAIL-TIMING-1: each setup block carries the window from the previous present's swap return to its
