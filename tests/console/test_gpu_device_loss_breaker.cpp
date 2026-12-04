@@ -188,9 +188,52 @@ TEST(GpuDeviceLossBreaker, OneCardHasOneKeyWhicheverSourceNamesIt)
         const std::string name(2, static_cast<char>(c));
         const bool blank = c <= 0x20 || c == 0x7f || c == '|' || c == '/';
         ASSERT_EQ(blank, core::rendererKey(name).empty());
-        ASSERT_EQ(!blank, core::identityChanged(name, "610.74", "RTX 3060", "610.74"));
+        // r6 adversary A1: a name is known only with an ASCII letter or digit, so "--" or "!!" is unknown too.
+        const bool namesACard = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        ASSERT_EQ(namesACard, core::identityChanged(name, "610.74", "RTX 3060", "610.74"));
     }
     ASSERT_FALSE(core::identityChanged("\r\n", "610.74", "NVIDIA GeForce RTX 3060", "610.74"));
+}
+
+// r6 adversary A1 (7379e8d6): a stored name of only code points that print nothing is unknown. The settings store returns
+// the name as UTF-8, so U+0085 arrives as C2 85, which the r5 byte rule read as a card. The oracle is Qt's own Unicode
+// table (QChar::category) over every code point, not the rule's list: Cc, Zs, Zl, Zp and Cf are blank.
+TEST(GpuDeviceLossBreaker, ACodePointThatPrintsNothingIsBlankAgainstTheUnicodeTable)
+{
+    const std::string plain = core::rendererKey("NVIDIA GeForce RTX 3060");
+    ASSERT_EQ(std::string("geforce rtx 3060"), plain);
+    int blanks = 0;
+    for (char32_t cp = 1; cp <= 0x10FFFF; ++cp)
+    {
+        if (cp >= 0xD800 && cp <= 0xDFFF) continue;
+        const QChar::Category cat = QChar::category(cp);
+        const bool oracleBlank = cat == QChar::Separator_Space || cat == QChar::Separator_Line || cat == QChar::Separator_Paragraph
+            || cat == QChar::Other_Control || cat == QChar::Other_Format;
+        const bool asciiAlnum = (cp >= U'a' && cp <= U'z') || (cp >= U'A' && cp <= U'Z') || (cp >= U'0' && cp <= U'9');
+        if (!oracleBlank && !asciiAlnum && cp > 0x7F && (cp % 97) != 0) continue;   // (a sample of the rest keeps it fast)
+        const std::string one = QString::fromUcs4(&cp, 1).toStdString();
+        // A name of one code point twice is a card only when that code point is an ASCII letter or digit.
+        ASSERT_EQ(asciiAlnum, core::identityChanged(one + one, "610.74", "NVIDIA GeForce RTX 3060", "610.74"))
+            << "U+" << std::hex << static_cast<unsigned>(cp);
+        if (!oracleBlank) continue;
+        ++blanks;
+        ASSERT_EQ(std::string(), core::rendererKey(one + one)) << "U+" << std::hex << static_cast<unsigned>(cp);
+        // ...and next to a space or at either end it changes nothing: the same card, so the flag stays.
+        ASSERT_EQ(plain, core::rendererKey(one + "NVIDIA " + one + "GeForce RTX" + one + " 3060" + one))
+            << "U+" << std::hex << static_cast<unsigned>(cp);
+    }
+    ASSERT_TRUE(blanks > 200);
+    // The adversary's input and its two named siblings, as QSettings hands them back.
+    for (const char32_t cp : {U'\u0085', U'\u009F', U' ', U' ', U'﻿', U'　'})
+        ASSERT_FALSE(core::identityChanged(QString::fromUcs4(&cp, 1).toStdString(), "610.74", "NVIDIA GeForce RTX 3060", "610.74"));
+    // A byte that is not UTF-8 (a stray continuation, a cut-off lead, an overlong NUL, a surrogate, past U+10FFFF) is blank.
+    for (const char * bad : {"\x85", "\xC2", "\xC0\x80", "\xED\xA0\x80", "\xF4\x90\x80\x80", "\xE2\x80"})
+    {
+        ASSERT_EQ(std::string(), core::rendererKey(bad));
+        ASSERT_FALSE(core::identityChanged(bad, "610.74", "NVIDIA GeForce RTX 3060", "610.74"));
+    }
+    // A name with no ASCII letter or digit ("éé") is unknown.
+    ASSERT_FALSE(core::identityChanged("\xC3\xA9\xC3\xA9", "610.74", "NVIDIA GeForce RTX 3060", "610.74"));
 }
 
 // r5: the driver-version reader against an independent oracle (a regular expression) over generated text.

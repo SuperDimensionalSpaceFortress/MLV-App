@@ -212,23 +212,76 @@ struct GpuIdentity
     std::string driver;
 };
 
+/* r6 adversary A1 (7379e8d6): a code point that prints nothing is a space in a card name: a C0 or C1 control, a Unicode
+ * space, line or paragraph separator (Zs, Zl, Zp) and every format character (Cf: a soft hyphen, a zero-width space, a
+ * byte-order mark, a bidi mark). The settings store hands the name back as UTF-8, so U+0085 arrives as C2 85. */
+inline bool isBlankCodePoint(unsigned int cp)
+{
+    return cp <= 0x20 || (cp >= 0x7f && cp <= 0xa0) || cp == 0xad || (cp >= 0x600 && cp <= 0x605) || cp == 0x61c
+        || cp == 0x6dd || cp == 0x70f || cp == 0x890 || cp == 0x891 || cp == 0x8e2 || cp == 0x1680 || cp == 0x180e
+        || (cp >= 0x2000 && cp <= 0x200f) || (cp >= 0x2028 && cp <= 0x202f) || (cp >= 0x205f && cp <= 0x206f)
+        || cp == 0x3000 || cp == 0xfeff || (cp >= 0xfff9 && cp <= 0xfffb) || cp == 0x110bd || cp == 0x110cd
+        || (cp >= 0x13430 && cp <= 0x1343f) || (cp >= 0x1bca0 && cp <= 0x1bca3) || (cp >= 0x1d173 && cp <= 0x1d17a)
+        || cp == 0xe0001 || (cp >= 0xe0020 && cp <= 0xe007f);
+}
+
+/* The UTF-8 code point at text[i] and, in *len, its byte count. A byte that does not start a well-formed sequence (a
+ * stray continuation byte, an overlong form, a surrogate, past U+10FFFF, a cut-off tail) is one byte, kNotUtf8. */
+constexpr unsigned int kNotUtf8 = 0xffffffffu;
+inline unsigned int nextCodePoint(const std::string & text, std::size_t i, std::size_t * len)
+{
+    const unsigned char b = static_cast<unsigned char>(text[i]);
+    *len = 1;
+    if (b < 0x80) return b;
+    const std::size_t n = (b >= 0xc2 && b <= 0xdf) ? 2 : (b >= 0xe0 && b <= 0xef) ? 3 : (b >= 0xf0 && b <= 0xf4) ? 4 : 0;
+    if (n == 0 || i + n > text.size()) return kNotUtf8;
+    unsigned int cp = n == 2 ? (b & 0x1fu) : n == 3 ? (b & 0x0fu) : (b & 0x07u);
+    for (std::size_t k = 1; k < n; ++k)
+    {
+        const unsigned char c = static_cast<unsigned char>(text[i + k]);
+        if ((c & 0xc0) != 0x80) return kNotUtf8;
+        cp = (cp << 6) | (c & 0x3fu);
+    }
+    if ((n == 3 && cp < 0x800) || (n == 4 && (cp < 0x10000 || cp > 0x10ffff)) || (cp >= 0xd800 && cp <= 0xdfff)) return kNotUtf8;
+    *len = n;
+    return cp;
+}
+
 /* A card name comparable across its two sources. GL_RENDERER ends in "/PCIe/SSE2" (stored sanitized, so "|PCIe|SSE2"),
- * the display adapter's name does not, and either may leave out the "NVIDIA " prefix. */
+ * the display adapter's name does not, and either may leave out the "NVIDIA " prefix. Every run of blank code points
+ * (isBlankCodePoint) and bytes that are not UTF-8 is one space (a hand-edited store). */
 inline std::string rendererKey(const std::string & renderer)
 {
     std::string out;
-    for (const char c : renderer)
+    for (std::size_t i = 0; i < renderer.size();)
     {
+        const char c = renderer[i];
         if (c == '|' || c == '/') break;
-        const bool space = static_cast<unsigned char>(c) <= 0x20 || c == 0x7f;   // every control character too (a hand-edited store)
-        if (space && (out.empty() || out.back() == ' ')) continue;
-        if (space) out.push_back(' ');
-        else out.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+        std::size_t len = 1;
+        const unsigned int cp = nextCodePoint(renderer, i, &len);
+        if (cp == kNotUtf8 || isBlankCodePoint(cp))
+        {
+            if (!out.empty() && out.back() != ' ') out.push_back(' ');
+        }
+        else if (len == 1)
+            out.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+        else
+            out.append(renderer, i, len);
+        i += len;
     }
     while (!out.empty() && out.back() == ' ') out.pop_back();
     const std::string prefix = "nvidia ";
     if (out.compare(0, prefix.size(), prefix) == 0) out.erase(0, prefix.size());
     return out;
+}
+
+/* r6 adversary A1: every NVIDIA card name holds an ASCII letter or digit. A key without one (only punctuation, or only
+ * code points this rule does not know to be blank) names no card, so the identity is unknown, never a change. */
+inline bool namesACard(const std::string & key)
+{
+    for (const char c : key)
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return true;
+    return false;
 }
 
 /* An NVIDIA driver version: "610.74", "550.54.14". Not the GL version string another vendor's or a software renderer's
@@ -268,7 +321,7 @@ inline std::string nvidiaDriverFromWindowsVersion(unsigned int build, unsigned i
 /* Both halves known, and an NVIDIA card's. Anything else is UNKNOWN: never the same and never a change. */
 inline bool identityKnown(const GpuIdentity & id)
 {
-    return !rendererKey(id.renderer).empty() && isNvidiaDriver(id.driver);
+    return namesACard(rendererKey(id.renderer)) && isNvidiaDriver(id.driver);
 }
 
 enum class IdentityVerdict
