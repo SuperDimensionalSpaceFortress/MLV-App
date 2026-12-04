@@ -638,6 +638,13 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
     LIGHT_ARM_PRESENT_DIAG_OPEN = "LIGHT-ARM-PRESENT-DIAG-1 >>>"
     LIGHT_ARM_PRESENT_DIAG_CLOSE = "LIGHT-ARM-PRESENT-DIAG-1 <<<"
     LIGHT_ARM_PRESENT_DIAG_REGIONS = 1
+    # ATTR3-PRESENTMON-BLIND-OVERRIDE-2 (with ATTR3-OVERRIDE-NULL-CADENCE-FIELDS-1): the DISPLAY_ASLEEP override reads the measured session's records only, and an overridden leg carries the
+    # app's own cadence. Seven regions in every job, all INSERT-ONLY (no baseline line moves): the splice of the three measured-session functions, the scoped re-read of the override's two
+    # inputs, the override record's added fields + typed refusal, the scoped re-read of the receipt's swap count, the terminal's added override record, and appCadence in the manifest and
+    # in the MEASUREMENT_CAPTURED summary. The baseline readers they call stay byte-identical outside the brackets; absent from the baseline. test_attr3_presentmon_blind_override_session_scope pins what they hold.
+    BLIND_OVERRIDE_OPEN = "ATTR3-PRESENTMON-BLIND-OVERRIDE-2 >>>"
+    BLIND_OVERRIDE_CLOSE = "ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<"
+    BLIND_OVERRIDE_REGIONS = 7
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5 (CI run 43580040634): the ONE claim-shape predicate (Get-AttrCudaBuildManifestClaimSha256). Two regions in every job: its
     # splice, and $manifestChecks reading each digest through it. The second REPLACES the baseline's member-access block (test_playback_attr_3_cuda_behaviour
     # test_every_claim_reader_calls_the_one_predicate forbids keeping it), so that exact baseline block is pinned below and taken out of the baseline, once, before the
@@ -690,6 +697,7 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
                     "cpu-gl-env-clear": (cls.CPU_GL_ENV_CLEAR_OPEN, cls.CPU_GL_ENV_CLEAR_CLOSE),
                     "pm-internal-gap": (cls.PM_INTERNAL_GAP_OPEN, cls.PM_INTERNAL_GAP_CLOSE),
                     "session-anchor": (cls.SESSION_ANCHOR_OPEN, cls.SESSION_ANCHOR_CLOSE),
+                    "blind-override": (cls.BLIND_OVERRIDE_OPEN, cls.BLIND_OVERRIDE_CLOSE),
                     "claim-shape": (cls.CLAIM_SHAPE_OPEN, cls.CLAIM_SHAPE_CLOSE),
                     "light-arm-present-diag": (cls.LIGHT_ARM_PRESENT_DIAG_OPEN, cls.LIGHT_ARM_PRESENT_DIAG_CLOSE)}
         kept: list[str] = []
@@ -749,6 +757,7 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
         self.assertEqual((new_counts["pm-internal-gap"], old_counts["pm-internal-gap"]), (self.PM_INTERNAL_GAP_REGIONS, 0), "the default job carries exactly the pinned number of bracketed PRESENTMON-BACHELOR-CUDA-INTERNAL-GAP-1 regions; the baseline predates them")
         self.assertEqual((new_counts["session-anchor"], old_counts["session-anchor"]), (self.SESSION_ANCHOR_REGIONS, 0), "the default job carries exactly the pinned number of bracketed SESSION-ANCHOR-1 regions; the baseline predates them")
         self.assertEqual((new_counts["light-arm-present-diag"], old_counts["light-arm-present-diag"]), (self.LIGHT_ARM_PRESENT_DIAG_REGIONS, 0), "the default job carries exactly the pinned number of bracketed LIGHT-ARM-PRESENT-DIAG-1 regions; the baseline predates them")
+        self.assertEqual((new_counts["blind-override"], old_counts["blind-override"]), (self.BLIND_OVERRIDE_REGIONS, 0), "the default job carries exactly the pinned number of bracketed ATTR3-PRESENTMON-BLIND-OVERRIDE-2 regions; the baseline predates them")
         self.assertEqual(stripped, old_stripped,
                          "the DEFAULT (bachelor/cuda) emitted job changed outside the bracketed regions -- it must stay byte-identical to the pinned baseline")
 
@@ -10614,6 +10623,9 @@ class LookReceiptGeneratorTests(unittest.TestCase):
                 # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r5's anchored session selectors: in the new job only (the base predates them).
                 self.assertEqual((new_counts.pop("session-anchor"), old_counts.pop("session-anchor")),
                                  (GeneratorByteIdentityAndVariantTests.SESSION_ANCHOR_REGIONS, 0), name)
+                # ATTR3-PRESENTMON-BLIND-OVERRIDE-2's regions: in every new job (cuda and cpu); the base predates them.
+                self.assertEqual((new_counts.pop("blind-override"), old_counts.pop("blind-override")),
+                                 (GeneratorByteIdentityAndVariantTests.BLIND_OVERRIDE_REGIONS, 0), name)
                 # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5: the claim-shape predicate's regions, in every new job (cuda and cpu); the base predates them.
                 self.assertEqual((new_counts.pop("claim-shape"), old_counts.pop("claim-shape")),
                                  (GeneratorByteIdentityAndVariantTests.CLAIM_SHAPE_REGIONS, 0), name)

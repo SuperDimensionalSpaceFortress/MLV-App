@@ -171,6 +171,15 @@ typedef struct
     size_t amaze_arguments_capacity;
     size_t amaze_thread_capacity;
 
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1: u8[1<<20], 1 where the DOUBLE fullres curve
+     * (build_fullres_curve) is above fullres_thr: the AMaZE edge pass's dark-row test.
+     * Keyed on black; the generation is stamped on every rebuild. */
+    uint8_t * amaze_fullres_mask;
+    size_t amaze_fullres_mask_capacity;
+    int amaze_fullres_mask_valid;
+    int amaze_fullres_mask_black;
+    uint64_t amaze_fullres_mask_generation;
+
     uint16_t * alias_aux;
     size_t alias_aux_capacity;
 
@@ -354,6 +363,20 @@ typedef struct
     /* DUALISO-CONFIGURE-CACHE-1 (sol r6 B3): changes whenever the contents behind raw2ev, ev2raw, mix_curve,
      * fullres_curve or randn05 are rewritten; never 0 when produced by diso_prepare_gpu_recon_state. */
     uint64_t lut_generation;
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1: set only when interp_method == 0 (AMaZE), which only the
+     * export prepare (diso_prepare_gpu_export_recon_state) and the mode-2 state capture produce.
+     * The CPU AMaZE plane stage's output (after the clamp): plane row r starts at
+     * plane + r * amaze_plane_stride floats, amaze_plane_rows rows; amaze_squeezed[height] maps a
+     * frame row to its plane row (every entry >= 0); amaze_fullres_mask is u8[1<<20]. The pointers
+     * are the worker scratch's and stay valid until that scratch is next used. */
+    const float * amaze_red;
+    const float * amaze_green;
+    const float * amaze_blue;
+    const int * amaze_squeezed;
+    int amaze_plane_stride;
+    int amaze_plane_rows;
+    const uint8_t * amaze_fullres_mask;
+    uint64_t amaze_fullres_mask_generation;
 } dualiso_gpu_recon_state_t;
 
 #ifdef __cplusplus
@@ -365,9 +388,17 @@ extern DUALISO_THREAD_LOCAL dualiso_full20bit_timing_t g_dualiso_full20bit_timin
 int diso_get_preview(uint16_t * image_data, uint16_t width, uint16_t height, int32_t black, int32_t white, int * iso_pattern, int diso_check, dualiso_preview_scratch_t * scratch);
 int diso_get_full20bit(struct raw_info raw_info, uint16_t * image_data, int dark_frame, int iso1, int iso2, int * iso_pattern, int * auto_correction, double * ev_correction, int * black_delta, int interp_method, int use_alias_map, int use_fullres, int chroma_smooth_method, int playback_preview_scale_factor, int threads, dualiso_full20bit_scratch_t * scratch);
 int diso_prepare_gpu_recon_state(struct raw_info raw_info, uint16_t * image_data, int dark_frame, int iso1, int iso2, int * iso_pattern, int * auto_correction, double * ev_correction, int * black_delta, int interp_method, int use_alias_map, int use_fullres, int chroma_smooth_method, int playback_preview_scale_factor, int threads, dualiso_full20bit_scratch_t * scratch, dualiso_gpu_recon_state_t * state);
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1: the EXPORT prepare. Mean23 (and AMaZE with admit_amaze == 0) is
+ * exactly diso_prepare_gpu_recon_state. AMaZE with admit_amaze != 0 runs the CPU prefix of
+ * diso_get_full20bit verbatim (convert_to_20bit + match_exposures on the scratch) and the CPU
+ * AMaZE plane stage, and returns a state with interp_method 0 and the amaze_* fields set.
+ * Playback never calls it: diso_prepare_gpu_recon_state still refuses AMaZE. */
+int diso_prepare_gpu_export_recon_state(struct raw_info raw_info, uint16_t * image_data, int dark_frame, int iso1, int iso2, int * iso_pattern, int * auto_correction, double * ev_correction, int * black_delta, int interp_method, int use_alias_map, int use_fullres, int chroma_smooth_method, int playback_preview_scale_factor, int threads, int admit_amaze, dualiso_full20bit_scratch_t * scratch, dualiso_gpu_recon_state_t * state);
 void free_dualiso_full20bit_scratch(dualiso_full20bit_scratch_t * scratch);
 int dualiso_debug_get_last_gpu_recon_state(dualiso_gpu_recon_state_t * state);
 void dualiso_debug_reset_last_gpu_recon_state(void);
+/* 0 = off, 1 = capture the Mean23 GPU state (playback, verify export), 2 = also capture an
+ * AMaZE state with its planes (DUALISO-GPU-AMAZE-RECON-CUDA-1: a verify-mode export only). */
 void dualiso_debug_set_gpu_recon_state_capture_enabled(int enabled);
 void dualiso_debug_reset_phase_verify_env_cache(void);
 

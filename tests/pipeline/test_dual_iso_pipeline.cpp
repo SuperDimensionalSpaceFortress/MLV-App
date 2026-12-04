@@ -987,13 +987,21 @@ static const GpuExportEligibleRow kGpuExportEligibleRows[] = {
     // does (igpu_recon_cuda.cu STAGE 7). Ultra-Magnus 4090 2026-12-01: run_attempted=1
     // replaced=1 mismatch=0, byte-equal DNGs (DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1).
     { "alias-off-fr-on", { DISOI_MEAN23, FR_OFF, FR_ON,  CS_OFF } },
+    // DUALISO-GPU-AMAZE-RECON-CUDA-1 r5 (sol r4 B1): AMaZE is GPU-eligible on a backend that
+    // exports igpu_recon_set_amaze_frame (the export prepare diso_prepare_gpu_export_recon_state,
+    // admitted unless MLVAPP_GPU_EXPORT_AMAZE is false). Ultra-Magnus 4090 2026-12-02 (r2,
+    // 78ba5228): 16/16 AMaZE export cases byte-exact (DualIsoGpuAmazeExport.
+    // GpuExportAmazeParityMatrixIsByteExact). It was the "amaze" ineligible row before.
+    { "amaze",           { DISOI_AMAZE,  FR_ON,  FR_ON,  CS_OFF } },
 };
 
-// Each ineligible row pins the skip code the export reports. AMaZE reports
-// unsupported_interpolation. The Mean23 rows report missing_recon_state on the
-// Ultra-Magnus 4090 (2026-12-01, DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1), because the
-// verify-mode state capture (dualiso.c:6881) publishes no state for full-res off or
-// chroma above 2x2.
+// Each ineligible row pins the skip code the export reports. The Mean23 rows report
+// missing_recon_state on the Ultra-Magnus 4090 (2026-12-01, DUALISO-GPU-AMAZE-INTERP-EXPORT-1
+// r1), because the verify-mode state capture (dualiso.c:6881) publishes no state for full-res
+// off or chroma above 2x2. r5: the AMaZE rows are the AMaZE configs that stay ineligible (the
+// same full-res / chroma limits); AMaZE is admitted on an AMaZE-capable backend, so they report
+// the caller's missing_recon_state, not unsupported_interpolation
+// (DualIsoGpuAmazeExport.GpuExportAmazeIneligibleCompanionsFallBackToCpu pins the same on the fake).
 struct GpuExportIneligibleRow {
     const char * name;
     GpuExportDualIsoConfig cfg;
@@ -1004,10 +1012,35 @@ static const GpuExportIneligibleRow kGpuExportIneligibleRows[] = {
       LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
     { "alias-on-fr-off",  { DISOI_MEAN23, FR_ON,  FR_OFF, CS_OFF },
       LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
-    { "amaze",            { DISOI_AMAZE,  FR_ON,  FR_ON,  CS_OFF },
-      kGpuExportSkipUnsupportedInterpolationCode },
+    { "amaze-fr-off",     { DISOI_AMAZE,  FR_ON,  FR_OFF, CS_OFF },
+      LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
+    { "amaze-chroma-3x3", { DISOI_AMAZE,  FR_ON,  FR_ON,  CS_3x3 },
+      LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
     { "chroma-3x3",       { DISOI_MEAN23, FR_ON,  FR_ON,  CS_3x3 },
       LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
+};
+
+// r5 (sol r4 B1): unsets MLVAPP_GPU_EXPORT_AMAZE (the AMaZE GPU export kill switch) for a
+// scope and restores the caller's value, so a DLL matrix checks the feature enabled.
+class ScopedGpuExportAmazeEnvUnset
+{
+public:
+    ScopedGpuExportAmazeEnvUnset()
+        : saved_(qgetenv("MLVAPP_GPU_EXPORT_AMAZE"))
+        , had_(qEnvironmentVariableIsSet("MLVAPP_GPU_EXPORT_AMAZE"))
+    {
+        qunsetenv("MLVAPP_GPU_EXPORT_AMAZE");
+    }
+
+    ~ScopedGpuExportAmazeEnvUnset()
+    {
+        if (had_) { qputenv("MLVAPP_GPU_EXPORT_AMAZE", saved_); }
+        else { qunsetenv("MLVAPP_GPU_EXPORT_AMAZE"); }
+    }
+
+private:
+    QByteArray saved_;
+    bool had_;
 };
 
 static void configure_gpu_export_dual_iso(MlvPipelineFixture & fixture,
@@ -3427,6 +3460,9 @@ TEST(DualIsoPipeline, GpuExportParityMatrixIsByteExactAcrossEligibleConfigs)
     ASSERT_TRUE(QFile::exists(dll_path));
     const QByteArray dll_path_bytes = dll_path.toLocal8Bit();
     std::fprintf(stderr, "[gpu-export-parity-matrix] dll=%s\n", dll_path_bytes.constData());
+    // r5 (sol r4 B1): the "amaze" row needs AMaZE admitted, so the matrix runs with the
+    // feature enabled whatever the caller set; the caller's value is restored on exit.
+    const ScopedGpuExportAmazeEnvUnset amaze_env_unset;
 
     QTemporaryDir temp_dir;
     ASSERT_TRUE(temp_dir.isValid());
@@ -3595,6 +3631,9 @@ TEST(DualIsoPipeline, GpuExportParityMatrixIneligibleConfigsFallBackToCpu)
     ASSERT_TRUE(QFile::exists(dll_path));
     const QByteArray dll_path_bytes = dll_path.toLocal8Bit();
     std::fprintf(stderr, "[gpu-export-parity-negative] dll=%s\n", dll_path_bytes.constData());
+    // r5 (sol r4 B1): the AMaZE rows are pinned with AMaZE admitted (the feature enabled),
+    // never by switching it off; the caller's value is restored on exit.
+    const ScopedGpuExportAmazeEnvUnset amaze_env_unset;
 
     QTemporaryDir temp_dir;
     ASSERT_TRUE(temp_dir.isValid());
@@ -3664,50 +3703,57 @@ TEST(DualIsoPipeline, GpuExportParityMatrixIneligibleConfigsFallBackToCpu)
     }
 
     // T4 TRUSTED variant: MLVAPP_GPU_EXPORT_TRUSTED=1 skips the CPU recon only when the
-    // GPU state is prepared. AMaZE is refused at prepare, so the frame stays on the CPU,
-    // reports unsupported_interpolation, is not trusted, and its DNG equals the CPU one.
-    const GpuExportDualIsoConfig amaze_cfg = { DISOI_AMAZE, FR_ON, FR_ON, CS_OFF };
-    for (int raw_state : raw_states) {
-        const QString raw_name = raw_state == COMPRESSED_RAW
-            ? QStringLiteral("compressed")
-            : QStringLiteral("uncompressed");
-        const QString cpu_dng =
-            temp_dir.filePath(QStringLiteral("amaze-trusted-") + raw_name + QStringLiteral("-cpu.dng"));
-        const QString gpu_dng =
-            temp_dir.filePath(QStringLiteral("amaze-trusted-") + raw_name + QStringLiteral("-gpu.dng"));
-        const QByteArray cpu_bytes = export_dng_for_gpu_export_gate_cfg(
-            raw_state, false, QString(), cpu_dng, clip, receipt, amaze_cfg, nullptr);
-        const QByteArray gpu_bytes = export_dng_for_gpu_export_gate_cfg(
-            raw_state, true, dll_path, gpu_dng, clip, receipt, amaze_cfg, nullptr,
-            /*gpu_trusted=*/true);
-        const int backend_attempted = llrpGpuExportBackendAttemptedForTesting();
-        const int backend_unavailable = llrpGpuExportBackendUnavailableForTesting();
-        const int run_attempted = llrpGpuExportLastRunAttemptedForTesting();
-        const int replaced = llrpGpuExportLastReplacedForTesting();
-        const int trusted = llrpGpuExportLastTrustedForTesting();
-        const int skip_code = llrpGpuExportLastSkipCodeForTesting();
-        const bool bytes_equal = (cpu_bytes == gpu_bytes);
-        const bool ok = (backend_attempted == 1 && backend_unavailable == 0
-                         && run_attempted == 0 && replaced == 0 && trusted == 0
-                         && skip_code == kGpuExportSkipUnsupportedInterpolationCode
-                         && bytes_equal && !gpu_bytes.isEmpty());
-        if (!ok) { all_ok = false; }
-        const QByteArray rb = raw_name.toLocal8Bit();
-        std::fprintf(stderr,
-                     "[gpu-export-parity-negative] case=amaze-trusted-%s backend_attempted=%d "
-                     "backend_unavailable=%d run_attempted=%d replaced=%d trusted=%d "
-                     "skip_code=%d expected_skip_code=%d bytes_equal=%d gpu_len=%lld ok=%d\n",
-                     rb.constData(),
-                     backend_attempted,
-                     backend_unavailable,
-                     run_attempted,
-                     replaced,
-                     trusted,
-                     skip_code,
-                     kGpuExportSkipUnsupportedInterpolationCode,
-                     bytes_equal ? 1 : 0,
-                     static_cast<long long>(gpu_bytes.size()),
-                     ok ? 1 : 0);
+    // GPU state is prepared. r5 (sol r4 B1): AMaZE with full-res on and chroma off is prepared
+    // now (kGpuExportEligibleRows; trusted parity is DualIsoGpuAmazeExport.
+    // GpuExportAmazeParityMatrixIsByteExact), so this runs the AMaZE rows that stay ineligible:
+    // each stays on the CPU, is not trusted, and its DNG equals the CPU one. Trusted mode runs
+    // the export prepare, which refuses these configs, so the skip code is
+    // invalid_recon_state, not the verify-mode missing_recon_state of the row (the fake pins
+    // both: DualIsoGpuAmazeExport.GpuExportAmazeIneligibleCompanionsFallBackToCpu).
+    const int trusted_expected_skip_code = LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE;
+    for (const GpuExportIneligibleRow & ic : kGpuExportIneligibleRows) {
+        if (ic.cfg.interp != DISOI_AMAZE) { continue; }
+        for (int raw_state : raw_states) {
+            const QString raw_name = raw_state == COMPRESSED_RAW
+                ? QStringLiteral("compressed")
+                : QStringLiteral("uncompressed");
+            const QString stem = QString::fromLatin1(ic.name) + QStringLiteral("-trusted-") + raw_name;
+            const QString cpu_dng = temp_dir.filePath(stem + QStringLiteral("-cpu.dng"));
+            const QString gpu_dng = temp_dir.filePath(stem + QStringLiteral("-gpu.dng"));
+            const QByteArray cpu_bytes = export_dng_for_gpu_export_gate_cfg(
+                raw_state, false, QString(), cpu_dng, clip, receipt, ic.cfg, nullptr);
+            const QByteArray gpu_bytes = export_dng_for_gpu_export_gate_cfg(
+                raw_state, true, dll_path, gpu_dng, clip, receipt, ic.cfg, nullptr,
+                /*gpu_trusted=*/true);
+            const int backend_attempted = llrpGpuExportBackendAttemptedForTesting();
+            const int backend_unavailable = llrpGpuExportBackendUnavailableForTesting();
+            const int run_attempted = llrpGpuExportLastRunAttemptedForTesting();
+            const int replaced = llrpGpuExportLastReplacedForTesting();
+            const int trusted = llrpGpuExportLastTrustedForTesting();
+            const int skip_code = llrpGpuExportLastSkipCodeForTesting();
+            const bool bytes_equal = (cpu_bytes == gpu_bytes);
+            const bool ok = (backend_attempted == 1 && backend_unavailable == 0
+                             && run_attempted == 0 && replaced == 0 && trusted == 0
+                             && skip_code == trusted_expected_skip_code
+                             && bytes_equal && !gpu_bytes.isEmpty());
+            if (!ok) { all_ok = false; }
+            const QByteArray sb = stem.toLocal8Bit();
+            std::fprintf(stderr,
+                         "[gpu-export-parity-negative] case=%s backend_attempted=%d "
+                         "backend_unavailable=%d run_attempted=%d replaced=%d trusted=%d "
+                         "skip_code=%d expected_skip_code=%d bytes_equal=%d gpu_len=%lld ok=%d\n",
+                         sb.constData(),
+                         backend_attempted,
+                         backend_unavailable,
+                         run_attempted,
+                         replaced,
+                         trusted,
+                         skip_code,
+                         trusted_expected_skip_code,
+                         bytes_equal ? 1 : 0,
+                         static_cast<long long>(gpu_bytes.size()),
+                         ok ? 1 : 0);
+        }
     }
     qunsetenv("MLVAPP_GPU_EXPORT_TRUSTED");
     ASSERT_TRUE(all_ok);
@@ -7460,8 +7506,10 @@ static int synthetic_dual_iso_prepare_state(struct raw_info raw,
 }
 
 // GPU-EXPORT-ALIAS-OFF-ELIGIBLE-ROW-1: ask the code's GPU recon admission gate about one
-// config. diso_prepare_gpu_recon_state is the trusted-export gate (llrawproc.c:6243);
-// the verify-mode capture (dualiso.c:6881) applies the same predicate. CPU only.
+// config. The trusted export's gate is diso_prepare_gpu_export_recon_state; the verify-mode
+// capture (dualiso.c:6881) applies the same predicate. DUALISO-GPU-AMAZE-RECON-CUDA-1 r5: asked
+// with AMaZE admitted (an AMaZE-capable backend, the kill switch not set); for Mean23 it is exactly
+// diso_prepare_gpu_recon_state (dualiso.h). CPU only.
 static bool gpu_export_recon_gate_admits(const GpuExportDualIsoConfig & cfg,
                                          int * state_use_alias_map)
 {
@@ -7473,23 +7521,24 @@ static bool gpu_export_recon_gate_admits(const GpuExportDualIsoConfig & cfg,
     int auto_correction = -1;
     double ev_correction = 1.0;
     int black_delta = -1;
-    const int rc = diso_prepare_gpu_recon_state(raw,
-                                                frame.data(),
-                                                0,
-                                                100,
-                                                200,
-                                                &iso_pattern,
-                                                &auto_correction,
-                                                &ev_correction,
-                                                &black_delta,
-                                                cfg.interp,
-                                                cfg.alias,
-                                                cfg.fullres,
-                                                cfg.chroma,
-                                                0,
-                                                1,
-                                                &scratch,
-                                                &state);
+    const int rc = diso_prepare_gpu_export_recon_state(raw,
+                                                       frame.data(),
+                                                       0,
+                                                       100,
+                                                       200,
+                                                       &iso_pattern,
+                                                       &auto_correction,
+                                                       &ev_correction,
+                                                       &black_delta,
+                                                       cfg.interp,
+                                                       cfg.alias,
+                                                       cfg.fullres,
+                                                       cfg.chroma,
+                                                       0,
+                                                       1,
+                                                       /*admit_amaze=*/1,
+                                                       &scratch,
+                                                       &state);
     *state_use_alias_map = state.use_alias_map;
     const bool admitted = rc != 0 && state.valid == 1;
     free_dualiso_full20bit_scratch(&scratch);

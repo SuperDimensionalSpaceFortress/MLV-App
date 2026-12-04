@@ -530,7 +530,10 @@ class CpuLegPresentMonWaitFailureIsInformationalTests(_StopHarness, unittest.Tes
         script.write_text(
             "$ErrorActionPreference = 'Stop'\n"
             "function Get-AttrCudaForegroundVerification([string]$LogText) { [pscustomobject]@{ verified = $false; reason = 'stub' } }\n"
-            "$Backend = 'cpu'\n$rawLog = ''\n$earlyAppSwapTelemetry = [pscustomobject]@{ newFrameSwapCount = 0 }\n$appSwapTelemetry = $earlyAppSwapTelemetry\n"
+            # ATTR3-PRESENTMON-BLIND-OVERRIDE-2: the slice now re-reads the override's inputs through the measured-session functions, so those are stubbed too
+            "function Get-AttrCudaMeasuredSessionForegroundVerification([string]$LogText, [string]$MeasuredSessionId) { [pscustomobject]@{ verified = $false; reason = 'stub'; sessionLinePresent = $false } }\n"
+            "function Get-AttrCudaMeasuredSessionSwapTelemetry([string]$LogText, [string]$MeasuredSessionId) { [pscustomobject]@{ newFrameSwapCount = 0; sessionLinePresent = $false; appCadence = $null } }\n"
+            "$Backend = 'cpu'\n$rawLog = ''\n$measuredSmokeSessionId = '1'\n$earlyAppSwapTelemetry = [pscustomobject]@{ newFrameSwapCount = 0 }\n$appSwapTelemetry = $earlyAppSwapTelemetry\n"
             f"$presentMonWaitError = '{PM_TIMEOUT_REASON}'\n"
             "$displayReport = [pscustomobject]@{ status = 'OK'; reason = $null }\n"
             "$presentMonStatus = 'degraded'; $presentMonStatusReason = $null\n"
