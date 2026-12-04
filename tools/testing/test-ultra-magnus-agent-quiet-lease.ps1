@@ -1259,7 +1259,8 @@ try {
         'snapfast-r2p3-a13-unverified-marker-stamp', 'snapfast-r2p4-a3-wait-within-sample-age',
         'snapfast-r2p4-a5-sub-threshold-step', 'snapfast-r2p4-a5-step-before-census', 'snapfast-r2p4-a6-parent-gone-child-kept',
         'snapfast-r2p4-a7-marker-verified-on-retry', 'snapfast-r2p4-a8-refused-sample-not-counted', 'snapfast-r2p4-a11-empty-pid-row',
-        'snapfast-r3-a9-cancel-after-root-exit', 'snapfast-r3-a9-lease-stop-after-root-exit', 'snapfast-r3-a10-age-before-tick', 'snapfast-r3-a11-fractional-ppid', 'snapfast-r3-a6-index-row-bound')
+        'snapfast-r3-a9-cancel-after-root-exit', 'snapfast-r3-a9-lease-stop-after-root-exit', 'snapfast-r3-a10-age-before-tick', 'snapfast-r3-a11-fractional-ppid', 'snapfast-r3-a6-index-row-bound',
+        'snapfast-r3-pid-property', 'snapfast-r3p6-a1-live-root-no-tracked-stop', 'snapfast-r3p6-a7-no-second-walk', 'snapfast-r3p6-a9-partial-limits')
     foreach ($o in $Only) { Assert-True ($notAfterCases -contains $o) "-Only names a known case: '$o' (known: $($notAfterCases -join ', '))" }
     # r3: Test-Case starts a case (a selected one announces itself, Write-SuiteProgress above); Test-CaseSelected only asks (no output).
     function Test-CaseSelected([string]$Name) { return ($Only.Count -eq 0 -or $Only -contains $Name) }
@@ -2007,7 +2008,8 @@ function Exit-HeavySlot {
         'snapfast-r2p3-a13-unverified-marker-stamp', 'snapfast-r2p4-a3-wait-within-sample-age',
         'snapfast-r2p4-a5-sub-threshold-step', 'snapfast-r2p4-a5-step-before-census', 'snapfast-r2p4-a6-parent-gone-child-kept',
         'snapfast-r2p4-a7-marker-verified-on-retry', 'snapfast-r2p4-a8-refused-sample-not-counted', 'snapfast-r2p4-a11-empty-pid-row',
-        'snapfast-r3-a9-cancel-after-root-exit', 'snapfast-r3-a9-lease-stop-after-root-exit', 'snapfast-r3-a10-age-before-tick', 'snapfast-r3-a11-fractional-ppid', 'snapfast-r3-a6-index-row-bound')
+        'snapfast-r3-a9-cancel-after-root-exit', 'snapfast-r3-a9-lease-stop-after-root-exit', 'snapfast-r3-a10-age-before-tick', 'snapfast-r3-a11-fractional-ppid', 'snapfast-r3-a6-index-row-bound',
+        'snapfast-r3-pid-property', 'snapfast-r3p6-a1-live-root-no-tracked-stop', 'snapfast-r3p6-a7-no-second-walk', 'snapfast-r3p6-a9-partial-limits')
     if (@($qjCases | Where-Object { Test-CaseSelected $_ }).Count -gt 0) {
         Write-SuiteProgress 'group-queuedjob-setup'
         # STAGE-JOB-LEASE-EXEMPT-1 r2: Invoke-QueuedJob classifies the job through Get-GateExemptClass, which reads both patterns.
@@ -5914,7 +5916,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             function Get-ProcessIdentity { param([int]$ProcessId) if ($script:SfMonitoring) { $script:SfTrace.Add("identity:$ProcessId") }; return [pscustomobject]@{ exists = $false; processId = $ProcessId; startUtc = $null; startEpochMs = $null; imagePath = $null; commandLine = $null } }
             function Get-CimInstance { [CmdletBinding()] param([Parameter(Position = 0)][string]$ClassName, [string]$Filter, [string[]]$Property, [uint32]$OperationTimeoutSec) $script:SfTrace.Add("cim:$Filter"); return @() }
             function Get-DescendantProcessIdentities { param([int]$ParentProcessId, [scriptblock]$OnEach) if ($null -ne $OnEach) { $null = & $OnEach }; $script:SfTrace.Add("$(if ($script:SfProc.HasExited) { 'cleanup-walk' } else { 'walk' }):$ParentProcessId"); return @() }
-            function Stop-ProcessTree { param([int]$RootProcessId, [string]$RootStartUtc, $RootStartEpochMs, [string]$RootImagePath) $script:SfTrace.Add("stop-tree:$RootProcessId"); $script:Log.Add('unit-stop-decision-reached'); $script:SfStopTree.Add($RootProcessId); return @() }
+            function Stop-ProcessTree { param([int]$RootProcessId, [string]$RootStartUtc, $RootStartEpochMs, [string]$RootImagePath) $script:SfTrace.Add("stop-tree:$RootProcessId"); $script:Log.Add('unit-stop-decision-reached'); $script:SfStopTree.Add($RootProcessId); if ($script:SfSpec.treeKills) { $script:SfProc.exitAt = $script:SfNow; return @($RootProcessId) }; return @() }   # r3 (1e76d1e9 A7): treeKills = a tree stop that stopped the root
             function Stop-VerifiedProcessIdentities { param([AllowEmptyCollection()][object[]]$Identities) $script:SfTrace.Add('stop-verified'); $script:Log.Add('unit-stop-decision-reached'); foreach ($i in @($Identities)) { if ($null -ne $i) { $script:SfStopVerified.Add([int]$i.processId) } }; return @($script:SfStopVerified) }
             function Invoke-QuietLeaseRenewTick { if ($script:SfMonitoring) { $script:SfTrace.Add('tick'); if ($null -ne $script:SfSpec.tickHook) { & $script:SfSpec.tickHook }; return }; & $script:SfRealTick }
             function Get-LeaseBatchJobStop { param($Admission, $Lease) if ($script:SfLeaseStop) { return [pscustomobject]@{ reason = 'lease-end'; why = 'unit: the opening tick consumed the lease allowance' } }; return (& $script:SfRealLeaseStop -Admission $Admission -Lease $Lease) }
@@ -6231,6 +6233,52 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             limits = [pscustomobject]@{ snapshotBoundMs = 2000; sliceBudgetMs = 1900; parentStartToleranceMs = 1000 } }
         $mx = ($o.censusMs | Measure-Object -Maximum).Maximum
         Assert-True ($null -ne $mx -and $mx -le 1900.25) "snapfast-r3-a6-index-row-bound: indexing ends within one row of the 1.9 s budget (max=$mx ms): $(Format-Sf $o)"
+    }
+    # r3 (FIX-ROUND-CLASS-SWEEP-1 item 4, number conversion): ConvertTo-MonitorPid against an exact oracle over generated inputs. The oracle
+    # reads the value's invariant string: a pid is exactly a run of ASCII digits whose BigInteger value is in [1, 2147483647].
+    if (Test-Case 'snapfast-r3-pid-property') {
+        $rng = [Random]::new(20261204)
+        $gen = [System.Collections.Generic.List[object]]::new()
+        foreach ($v in @($null, '', ' ', '0', '00', '007', '-1', '+5', ' 5', '5 ', '1e3', '0x10', '5.0', '7000.5', '2147483647', '2147483648', '99999999999999999999', [uint32]4294967295, [int64]2147483648, [double]7000, [double]7000.5, [decimal]12.25, [int]-3)) { $gen.Add($v) }
+        for ($k = 0; $k -lt 400; $k++) {
+            $n = $rng.Next(0, [int]::MaxValue)
+            switch ($k % 8) {
+                0 { $gen.Add($n) } 1 { $gen.Add([uint32]$n) } 2 { $gen.Add([int64]$n + [int64]$rng.Next(0, 3) * [int64]2147483647) } 3 { $gen.Add([double]$n + 0.5) }
+                4 { $gen.Add("$n") } 5 { $gen.Add("-$n") } 6 { $gen.Add([double]($n % 100000)) } 7 { $gen.Add(" $n") }
+            }
+        }
+        $bad = [System.Collections.Generic.List[string]]::new()
+        foreach ($v in $gen) {
+            $s = if ($null -eq $v) { $null } else { [string]$v }
+            $want = $null
+            if ($null -ne $s -and $s -cmatch '^[0-9]+$') { $bi = [System.Numerics.BigInteger]::Parse($s, [Globalization.CultureInfo]::InvariantCulture); if ($bi -ge 1 -and $bi -le [int]::MaxValue) { $want = [int]$bi } }
+            $got = ConvertTo-MonitorPid $v
+            if (-not (($null -eq $want -and $null -eq $got) -or ($null -ne $want -and $null -ne $got -and $got -is [int] -and $got -eq $want))) { $bad.Add("[$s] want=$want got=$got") }
+        }
+        Assert-True ($bad.Count -eq 0) "snapfast-r3-pid-property: ConvertTo-MonitorPid matches the digit-run oracle on $($gen.Count) generated inputs: $(($bad | Select-Object -First 8) -join '; ')"
+        $results['snapfast-r3-pid-property'] = [ordered]@{ inputs = $gen.Count; mismatches = $bad.Count }
+    }
+    # r3 fixes for adversary pass 6 on 1e76d1e9 (each RED on 1e76d1e9, GREEN after). A1: a cancel while the root RUNS is the base tree stop only;
+    # identities the census tracked earlier (possibly gone, their pids reused) are never stopped against a live tree.
+    if (Test-Case 'snapfast-r3p6-a1-live-root-no-tracked-stop') {
+        try { $o = Invoke-SnapFastCase 'jSfR3A9c' @{ timeoutSec = 600; exitAfterSec = 60; snapOk = $true; snapCostMs = 90; snapRows = $sfR3Rows; filteredCostMs = 50; children = @{}
+                tickHook = { $script:SfSpec.nTick = 1 + [int]$script:SfSpec.nTick; if ($script:SfSpec.nTick -eq 2) { [IO.File]::WriteAllText((Join-Path $cancel 'jSfR3A9c.cancel'), 'x') } } } }
+        finally { Remove-Item -LiteralPath (Join-Path $cancel 'jSfR3A9c.cancel') -Force -ErrorAction SilentlyContinue }
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 130 -and ($o.stopTree -join ',') -ceq '7000' -and $o.stopVerified.Count -eq 0 -and $o.trace -notcontains 'stop-verified') "snapfast-r3p6-a1-live-root-no-tracked-stop: a live root's cancel is the tree stop only: $(Format-Sf $o)"
+    }
+    # A7: the tree stop stopped the root (it has exited now): no second discovery walk and no tracked stop follow it.
+    if (Test-Case 'snapfast-r3p6-a7-no-second-walk') {
+        try { $o = Invoke-SnapFastCase 'jSfR3A9c' @{ timeoutSec = 600; exitAfterSec = 60; treeKills = $true; snapOk = $true; snapCostMs = 90; snapRows = $sfR3Rows; filteredCostMs = 50; children = @{}
+                tickHook = { $script:SfSpec.nTick = 1 + [int]$script:SfSpec.nTick; if ($script:SfSpec.nTick -eq 2) { [IO.File]::WriteAllText((Join-Path $cancel 'jSfR3A9c.cancel'), 'x') } } } }
+        finally { Remove-Item -LiteralPath (Join-Path $cancel 'jSfR3A9c.cancel') -Force -ErrorAction SilentlyContinue }
+        $iTree = [Array]::IndexOf([string[]]$o.trace, 'stop-tree:7000')
+        Assert-True ($iTree -ge 0 -and @($o.trace[($iTree + 1)..($o.trace.Count)] | Where-Object { $_ -like 'cleanup-walk:*' -or $_ -ceq 'stop-verified' }).Count -eq 0 -and $o.result.exitCode -eq 130) "snapfast-r3p6-a7-no-second-walk: a tree stop that stopped the root ends the route: $(Format-Sf $o)"
+    }
+    # A9: a partial limits override (only dispatchMarginMs) keeps the default slice budget and sample bound: the snapshot is still accepted.
+    if (Test-Case 'snapfast-r3p6-a9-partial-limits') {
+        $o = Invoke-SnapFastCase 'jSfR3A9p' @{ timeoutSec = 600; exitAfterSec = 6; snapOk = $true; snapCostMs = 90; snapRows = $sfR3Rows; filteredCostMs = 50; children = @{}
+            limits = [pscustomobject]@{ dispatchMarginMs = 50 } }
+        Assert-True (@($o.census | Where-Object { $_ -match ' snapshotsAccepted=[1-9]' }).Count -eq 1 -and ($o.stopVerified -join ',') -ceq '7001,7002') "snapfast-r3p6-a9-partial-limits: the other limits keep their defaults: $(Format-Sf $o)"
     }
     # ------------------------------------------------------------ BACHELOR-LEASE-RENEW-MARGIN-1 r1: a slow monitor slice keeps the renew gap well inside 120 s
     # #834's fullscreen-s1 CUDA leg on Bachelor was demoted (exit 124) 2 of 2: renews started 75-95 s apart (cadence 60 s, ticked once per job-monitor

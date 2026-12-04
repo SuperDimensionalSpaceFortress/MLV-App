@@ -681,9 +681,13 @@ function Get-AgentUtcNow {
 function Get-JobMonitorCensusLimits {
     # snapshotBoundMs: one snapshot sample must complete this soon after it started, or it is late. sliceBudgetMs: a slice's whole census
     # (snapshot wait + filtered fallback) never runs longer. parentStartToleranceMs: a child's creation time may read this much before its
-    # parent's (clock rounding). A $script:MonitorCensusLimits set by a test overrides them.
-    if ($null -ne $script:MonitorCensusLimits) { return $script:MonitorCensusLimits }
-    return [pscustomobject]@{ snapshotBoundMs = 2000; sliceBudgetMs = 10000; parentStartToleranceMs = 1000 }
+    # parent's (clock rounding). A $script:MonitorCensusLimits set by a test overrides them one by one (r3, adversary 1e76d1e9 A9: a partial
+    # override keeps the other defaults; its extra limits pass through to Get-JobMonitorCensusLimit).
+    $l = [ordered]@{ snapshotBoundMs = 2000; sliceBudgetMs = 10000; parentStartToleranceMs = 1000 }
+    if ($null -ne $script:MonitorCensusLimits) {
+        foreach ($p in $script:MonitorCensusLimits.PSObject.Properties) { if ($null -ne $p.Value) { $l[$p.Name] = $p.Value } }
+    }
+    return [pscustomobject]$l
 }
 
 function Get-JobMonitorCensusLimit {
@@ -1113,22 +1117,24 @@ function Stop-VerifiedProcessIdentities {
 }
 
 function Stop-JobTreeWithTracked {
-    # AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1 r3 (adversary 104cea1a A9): one due stop of a job (cancel, batch lease stop, timeout). The tree
-    # stop walks from the root and refuses once the root has exited (its live identity no longer matches); so the descendants the monitor
-    # census tracked are stopped too, each revalidated by Stop-VerifiedProcessIdentities, and a root that is already gone also gets the
-    # post-exit route's discovery (its children keep its pid as their parent pid). Returns every pid stopped.
+    # AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1 r3 (adversary 104cea1a A9): one due stop of a job (cancel, batch lease stop, timeout).
+    # While the root runs, this is the base route exactly: the tree stop walks from the root (adversary 1e76d1e9 A1: tracked identities, which
+    # may be stale, are never used against a live tree). A root that has already exited refuses a tree stop (its live identity no longer
+    # matches), so it gets the POST-EXIT route instead: the discovery walk (its children keep its pid as their parent pid) plus the identities
+    # the monitor census tracked, each revalidated by Stop-VerifiedProcessIdentities. Adversary 1e76d1e9 A7: a tree stop that stopped anything
+    # ends the route (the root it just stopped has exited, which is no reason for a second walk). Returns every pid stopped.
     param([Parameter(Mandatory = $true)]$Process, $Marker, [hashtable]$Tracked)
-    $killed = [System.Collections.Generic.List[int]]::new()
-    foreach ($k in @(Stop-ProcessTree -RootProcessId $Process.Id -RootStartUtc $Marker.childStartUtc -RootStartEpochMs $Marker.childStartEpochMs -RootImagePath $Marker.childImagePath)) { [void]$killed.Add([int]$k) }
-    if ($null -eq $Tracked) { $Tracked = @{} }
     $gone = $false
     try { $gone = [bool]$Process.HasExited } catch { }
-    if ($gone) {
-        foreach ($d in @(Get-DescendantProcessIdentities -ParentProcessId $Process.Id)) { if ($null -ne $d -and $d.exists) { $Tracked["$($d.processId):$($d.startEpochMs)"] = $d } }
+    if (-not $gone) {
+        $killed = @(Stop-ProcessTree -RootProcessId $Process.Id -RootStartUtc $Marker.childStartUtc -RootStartEpochMs $Marker.childStartEpochMs -RootImagePath $Marker.childImagePath)
+        if ($killed.Count -gt 0) { return $killed }
+        try { $gone = [bool]$Process.HasExited } catch { }
+        if (-not $gone) { return $killed }   # refused with the root still running: as on base
     }
-    $left = @($Tracked.Values | Where-Object { $null -ne $_ -and -not $killed.Contains([int]$_.processId) })
-    if ($left.Count -gt 0) { foreach ($k in @(Stop-VerifiedProcessIdentities -Identities $left)) { if (-not $killed.Contains([int]$k)) { [void]$killed.Add([int]$k) } } }
-    return @($killed)
+    if ($null -eq $Tracked) { $Tracked = @{} }
+    foreach ($d in @(Get-DescendantProcessIdentities -ParentProcessId $Process.Id)) { if ($null -ne $d -and $d.exists) { $Tracked["$($d.processId):$($d.startEpochMs)"] = $d } }
+    return @(Stop-VerifiedProcessIdentities -Identities @($Tracked.Values))
 }
 
 function Stop-ProcessAfterStartFailure {
