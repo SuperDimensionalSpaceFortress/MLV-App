@@ -212,15 +212,15 @@ TEST(GpuDeviceLossBreaker, ACodePointThatPrintsNothingIsBlankAgainstTheUnicodeTa
         const bool asciiAlnum = (cp >= U'a' && cp <= U'z') || (cp >= U'A' && cp <= U'Z') || (cp >= U'0' && cp <= U'9');
         if (!oracleBlank && !asciiAlnum && cp > 0x7F && (cp % 97) != 0) continue;   // (a sample of the rest keeps it fast)
         const std::string one = QString::fromUcs4(&cp, 1).toStdString();
+        const std::string tag = "U+" + QString::number(static_cast<uint>(cp), 16).toStdString();   // names the code point on a failure
         // A name of one code point twice is a card only when that code point is an ASCII letter or digit.
-        ASSERT_EQ(asciiAlnum, core::identityChanged(one + one, "610.74", "NVIDIA GeForce RTX 3060", "610.74"))
-            << "U+" << std::hex << static_cast<unsigned>(cp);
+        ASSERT_EQ(tag + (asciiAlnum ? " changed" : " kept"),
+                  tag + (core::identityChanged(one + one, "610.74", "NVIDIA GeForce RTX 3060", "610.74") ? " changed" : " kept"));
         if (!oracleBlank) continue;
         ++blanks;
-        ASSERT_EQ(std::string(), core::rendererKey(one + one)) << "U+" << std::hex << static_cast<unsigned>(cp);
+        ASSERT_EQ(tag + " key=", tag + " key=" + core::rendererKey(one + one));
         // ...and next to a space or at either end it changes nothing: the same card, so the flag stays.
-        ASSERT_EQ(plain, core::rendererKey(one + "NVIDIA " + one + "GeForce RTX" + one + " 3060" + one))
-            << "U+" << std::hex << static_cast<unsigned>(cp);
+        ASSERT_EQ(tag + " key=" + plain, tag + " key=" + core::rendererKey(one + "NVIDIA " + one + "GeForce RTX" + one + " 3060" + one));
     }
     ASSERT_TRUE(blanks > 200);
     // The adversary's input and its two named siblings, as QSettings hands them back.
