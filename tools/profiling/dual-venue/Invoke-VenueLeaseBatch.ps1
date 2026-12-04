@@ -2155,7 +2155,7 @@ function Get-BatchHostSnapshot([string]$Phase, [double]$RoomSec, [double]$IdleLe
         }
         # adversary-3e261612.json A2: the idle time and the room were sampled by the caller, and the worker's setup comes after them. The last instant the capture may still be dispatched is the
         # one at which both still cover what they were checked for (two bounds of idle time, one bound of room), so the worker compares the clock with it right before um-run is called.
-        $dispatchTs = $entryTs + [long]([Math]::Min([Math]::Min($IdleLeftSec - 2 * $HostSnapshotBoundSec, $RoomSec - $HostSnapshotBoundSec), 86400.0) * [double][Diagnostics.Stopwatch]::Frequency)
+        $dispatchTs = $entryTs + [long]([Math]::Min(86400.0, [Math]::Min($IdleLeftSec - 2 * $HostSnapshotBoundSec, $RoomSec - $HostSnapshotBoundSec)) * [double][Diagnostics.Stopwatch]::Frequency)
         $call = @{ um = $UmRunScript; ks = $claimKeeper.state; goodTicks = $goodTicks; dispatchTs = $dispatchTs; a = @{ ScriptPath = $jobFile; JobId = $jobId; AgentShare = $AgentShare; TimeoutSec = $jobSec; MaxQueueWaitSec = $queueSec; MaxClaimedWaitSec = 5; MaxAdmissionWaitSec = $queueSec
             NotAfterUtc = $notAfter.ToString('o') } }
         # the claim is asked again right before um-run is called (the worker's setup and the share access come before it), against the keeper's own state: lost, or past the expiry the cap used
