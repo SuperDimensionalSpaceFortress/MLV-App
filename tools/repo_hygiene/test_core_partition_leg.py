@@ -3084,7 +3084,9 @@ R14B_UNIDENTIFIED_DRIVER = _r14b_unidentified_driver()
 _APP ={"id": 5000, "from": 1, "to": 6, "goneAt": 6, "startSec": 1}
 _Q = {"from": 1, "to": 99, "goneAt": 999}
 # Opus key3's pid 300: P1 is tracked and read at once. P2 takes the pid in the pass that sees P1 gone (enumeration 4), Path empty, its start readable and new.
-_P1_TRACKED = {"id": 300, "from": 1, "to": 3, "goneAt": 3, "startSec": 1}
+# CORE-PARTITION-EXITED-PINNED-APP-LISTING-1 ruling: a pid the helper holds a handle on is never reused, so P1 is tracked with no handle held (handleFail); with
+# one held, P2 could not take its pid (test_no_fake_reuses_a_pid_whose_exit_a_held_handle_reported).
+_P1_TRACKED = {"id": 300, "from": 1, "to": 3, "goneAt": 3, "startSec": 1, "handleFail": 1}
 _P2_PATH_UNREAD = {"id": 300, "from": 4, "goneAt": 999, "startSec": 2, "pathMode": "empty"}
 # P1 unread on enumerations 1-2, its pid then held by P2.
 _P1_UNREAD = {"id": 300, "from": 1, "to": 2, "goneAt": 999, "startSec": 1, "pathFail": -1, "pathMode": "empty"}
