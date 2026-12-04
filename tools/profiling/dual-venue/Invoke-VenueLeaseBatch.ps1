@@ -331,12 +331,15 @@ try {
 # Bytes that cannot be read (either side) are never proof of a stub: production (adversary-899ce200 A1; the base stopped there). -FailClosed (the seam guards): a production
 # reference that is ABSENT proves nothing either, so it counts as production too; the caps rule keeps its earlier reading (no reference, a stub).
 # A3: .NET calls only (no cmdlet a caller could shadow), and every caller invokes it through the function drive (& ${function:Test-IsProductionScript}), so a caller's alias never answers.
+# r3 (adversary-3aeba175 A1): a script the run would launch whose bytes cannot be read is refused HERE, before any claim, lease or submission (the base stopped at Get-FileHash; reading
+# it as "production" let the run reach the open and charge a lease for a job that could never start). Only the PRODUCTION side's unreadable bytes still read as production.
 function Test-IsProductionScript([string]$Path, [string]$ProductionPath, [switch]$FailClosed) {
+    try { $mine = [IO.File]::ReadAllBytes($Path) } catch { Stop-Usage "SCRIPT_UNREADABLE '$Path' cannot be read ($($_.Exception.Message -replace '\s+', ' ')): a script this run launches is refused before any claim or lease" }
     try {
         $prod = [IO.Path]::GetFullPath($ProductionPath)
         if ([IO.Path]::GetFullPath($Path) -ieq $prod) { return $true }
         if (-not [IO.File]::Exists($prod)) { return [bool]$FailClosed }
-        return ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($Path))) -ceq [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($prod))))
+        return ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($mine)) -ceq [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($prod))))
     } catch { return $true }
 }
 # The caps hold against the real um-run.ps1 (by path or by content): only an offline stub may shorten the cooldown or the budget window.
@@ -648,7 +651,7 @@ function Remove-TrailingSeparator([string]$Path) {
 # to). A path that cannot be resolved or identified is refused: an unknown location is not a safe one.
 # r2 (adversary-49708d76 A3 / A7): and outside the claim dir (the runner's second output zone: the lease ledger and the claim file there are rewritten by the run), and on a LOCAL volume
 # (a clock on a share could stall a read with the lease held). Its identity is kept: every advance re-checks it still has one name and is the same file (A2: a link made mid-run).
-$script:ThermalClockKey = $null
+$script:ThermalClockKey = $null; $script:ThermalClockPhys = $null
 if ($ThermalClockSeamFile) {
     $clockOutside = $false
     try {
@@ -664,6 +667,7 @@ if ($ThermalClockSeamFile) {
         $clockId = Get-FileIdentity $clockPhys
         $clockOutside = (-not $clockInside) -and ($clockId.links -eq 1)
         $script:ThermalClockKey = $clockId.key
+        $script:ThermalClockPhys = $clockPhys.TrimEnd('\')   # r3 (adversary-3aeba175 A2): with the key, what Get-WriteDestinationHit compares every runner write with
     } catch { $clockOutside = $false }
     if (-not $clockOutside) { Stop-Usage "-ThermalClockSeamFile must be outside -RunDir and -ClaimDir, on a local volume (by physical path and file identity, with one name): '$ThermalClockSeamFile'" }
 }
@@ -1236,7 +1240,13 @@ function Get-WriteDestinationHit([string]$Path, [switch]$Directory) {
     }
     try { $phys = (Get-PhysicalPath $Path).TrimEnd('\'); $di = Get-FileIdentity $Path }
     catch { return [pscustomobject]@{ kind = 'output'; input = ''; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = $Path; why = "'$Path' cannot be resolved ($($_.Exception.Message -replace '\s+', ' ')), so where a write to it lands is unknown" } }
+    # r3 (adversary-3aeba175 A2): the offline thermal clock admitted at start is never a destination either (a batch.log linked to it appended the log to the clock). It is matched by
+    # its admitted physical path and identity, as an accepted input is; the hit is an alias (Test-AliasHit), so the write is refused and the run stops typed.
+    if ($script:ThermalClockKey -and ($phys -ieq $script:ThermalClockPhys -or $di.key -ceq $script:ThermalClockKey -or ($Directory -and ($script:ThermalClockPhys + '\').StartsWith($phys + '\', [StringComparison]::OrdinalIgnoreCase)))) {
+        return [pscustomobject]@{ kind = 'clock'; item = 0; why = "'$ThermalClockSeamFile' (as it was admitted) is reached by a write to '$Path', a file this run writes" }
+    }
     $inputKeys = @{}   # r7 pass 2: file identity -> input, for the files already under a -Directory destination
+    if ($script:ThermalClockKey) { $inputKeys[$script:ThermalClockKey] = [pscustomobject]@{ kind = 'clock'; item = 0; path = $ThermalClockSeamFile } }   # (A2: and a name for the clock inside a -Directory destination)
     # r9 (adversary r9 A1, the RPF-10 class): an input that will not resolve is kept, not returned at once, so a LATER input the destination demonstrably is (its accepted identity, or
     # its path now) still names the hit: an alias outranks an unresolved input, and an unresolved input outranks an output that will not resolve, as Get-InputOutputRefusal ranks them
     $unresolvedHit = $null
@@ -1380,6 +1390,7 @@ function Get-HitRefusal($Hit) {
     if ($Hit.kind -ceq 'content' -or $Hit.kind -ceq 'unresolved' -or $Hit.kind -ceq 'output') { return $Hit.code, $Hit.item, $Hit.why }
     if ($Hit.kind -ceq 'plan') { return 'LEG_PLAN_IS_RUN_OUTPUT', 0, "the plan file $($Hit.why)" }
     if ($Hit.kind -ceq 'build') { return 'BUILD_MANIFEST_IS_RUN_OUTPUT', $Hit.item, "the staged build manifest $($Hit.why)" }
+    if ($Hit.kind -ceq 'clock') { return 'THERMAL_CLOCK_IS_RUN_OUTPUT', 0, "the thermal clock seam file $($Hit.why)" }   # r3 (adversary-3aeba175 A2)
     return 'LEG_SPEC_IS_RUN_OUTPUT', $Hit.item, "the leg spec $($Hit.why)"
 }
 
@@ -2345,8 +2356,22 @@ function Test-LegUnpacedCpu($Leg) {
     Test-VenueUnpacedCpuLeg -Backend $be -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
 }
 # CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1: the ONE clock the thermal wait is timed on. Production: the monotonic Stopwatch. -ThermalClockSeamFile (offline): the virtual seconds in that file.
-function Get-ThermalClockTs { if (-not $ThermalClockSeamFile) { return [Diagnostics.Stopwatch]::GetTimestamp() }; [long]([IO.File]::ReadAllText($ThermalClockSeamFile).Trim()) * [Diagnostics.Stopwatch]::Frequency }
-function Wait-ThermalSleep([int]$Sec) { if (-not $ThermalClockSeamFile) { Start-Sleep -Seconds $Sec; return }; $cid = Get-FileIdentity $ThermalClockSeamFile; if ($cid.links -ne 1 -or $cid.key -cne $script:ThermalClockKey) { throw "THERMAL_CLOCK_SEAM_CHANGED '$ThermalClockSeamFile' is no longer the one-name file admitted at start (adversary-49708d76 A2)" }; [IO.File]::WriteAllText($ThermalClockSeamFile, [string]([long]([IO.File]::ReadAllText($ThermalClockSeamFile).Trim()) + [Math]::Max(0, $Sec))) }
+# r3 (adversary-3aeba175 A4): every read and advance of the clock is done on ONE handle opened with no sharing, and the identity check runs while that handle is held: the name cannot be
+# renamed, replaced or deleted under it, so the file checked is the file read and written (a path check, then a reopen by name, let a replacement made between them be overwritten).
+function Use-ThermalClock([long]$AddSec = -1) {
+    $fs = [IO.File]::Open($ThermalClockSeamFile, [IO.FileMode]::Open, $(if ($AddSec -ge 0) { [IO.FileAccess]::ReadWrite } else { [IO.FileAccess]::Read }), [IO.FileShare]::None)
+    try {
+        $cid = Get-FileIdentity $ThermalClockSeamFile
+        if ($cid.links -ne 1 -or $cid.key -cne $script:ThermalClockKey) { throw "THERMAL_CLOCK_SEAM_CHANGED '$ThermalClockSeamFile' is no longer the one-name file admitted at start (adversary-49708d76 A2, adversary-3aeba175 A4)" }
+        $buf = [byte[]]::new([int][Math]::Min($fs.Length, 64)); $n = 0
+        while ($n -lt $buf.Length) { $r = $fs.Read($buf, $n, $buf.Length - $n); if ($r -le 0) { break }; $n += $r }
+        $now = [long]([Text.Encoding]::UTF8.GetString($buf, 0, $n).Trim().TrimStart([char]0xFEFF))
+        if ($AddSec -ge 0) { $out = [Text.Encoding]::ASCII.GetBytes([string]($now + $AddSec)); $fs.SetLength(0); $fs.Write($out, 0, $out.Length); $fs.Flush($true) }
+        $now
+    } finally { $fs.Dispose() }
+}
+function Get-ThermalClockTs { if (-not $ThermalClockSeamFile) { return [Diagnostics.Stopwatch]::GetTimestamp() }; (Use-ThermalClock) * [Diagnostics.Stopwatch]::Frequency }
+function Wait-ThermalSleep([int]$Sec) { if (-not $ThermalClockSeamFile) { Start-Sleep -Seconds $Sec; return }; $null = Use-ThermalClock -AddSec ([Math]::Max(0, $Sec)) }
 # r4: whole seconds since the leg's first hot reading in this batch, on the monotonic clock, read NOW (so a site that logs or sleeps reads it again afterwards)
 function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {
     if ($null -eq $Th.firstHotUtc) { return 0 }

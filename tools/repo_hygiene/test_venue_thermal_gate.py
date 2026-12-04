@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -52,7 +53,11 @@ $sleepSpec = @(([string]$env:FAKE_PROBE_SLEEP) -split ',' | Where-Object { $_ })
 if ($env:FAKE_PROBE_STARTUP_SEC) { Start-Sleep -Seconds ([int]$env:FAKE_PROBE_STARTUP_SEC) }
 if ($sleepSpec.Count -gt 0) {
     $probeSec = [int]$sleepSpec[[Math]::Min($n, $sleepSpec.Count - 1)]
-    if ($env:FAKE_THERMAL_CLOCK_FILE) { [IO.File]::WriteAllText($env:FAKE_THERMAL_CLOCK_FILE, [string]([long]([IO.File]::ReadAllText($env:FAKE_THERMAL_CLOCK_FILE).Trim()) + $probeSec)) } else { Start-Sleep -Seconds $probeSec }
+    # (r3, adversary-3aeba175 A4 sibling: read and advanced on ONE unshared handle, as the runner's Use-ThermalClock does, so a name swapped between a read and a write is never written)
+    if ($env:FAKE_THERMAL_CLOCK_FILE) {
+        $fs = [IO.File]::Open($env:FAKE_THERMAL_CLOCK_FILE, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try { $sr = [IO.StreamReader]::new($fs, [Text.Encoding]::UTF8, $true, 64, $true); $now = [long]($sr.ReadToEnd().Trim()); $sr.Dispose(); $out = [Text.Encoding]::ASCII.GetBytes([string]($now + $probeSec)); $fs.SetLength(0); $fs.Write($out, 0, $out.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+    } else { Start-Sleep -Seconds $probeSec }
 }
 $heatSpec = @(([string]$env:FAKE_HEAT) -split ',' | Where-Object { $_ })
 if ($heatSpec.Count -gt 0) {
@@ -1221,7 +1226,9 @@ class ThermalGateRunnerTests(unittest.TestCase):
         lock = str(copy).replace("'", "''")
         r = self._run_wrapped(args, e, f"$h = [IO.File]::Open('{lock}', 'Open', 'ReadWrite', 'None'); try {{", "} finally { $h.Dispose() };")
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("LEASE_CAP_RELAXED", r.stderr)
+        # (r3, adversary-3aeba175 A1: an unreadable script is refused outright, before the caps are even judged; it is never read as a stub, so the relaxed window is never admitted)
+        self.assertIn("SCRIPT_UNREADABLE", r.stderr)
+        self.assertNotIn("BATCH_OPEN", r.stdout + r.stderr)
         self._mirror_with_bad_sidecar()
         clock = self.case / "thermal-clock.txt"
         clock.write_text("1000", encoding="ascii")
@@ -1229,6 +1236,64 @@ class ThermalGateRunnerTests(unittest.TestCase):
         r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(clock))
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("-ThermalClockSeamFile is an offline test seam: it needs a stub -QuietScript and a stub -LegScript", r.stderr)
+
+    def test_virtual_thermal_clock_r3_adversary_a1_an_unreadable_um_run_stops_before_any_claim_with_the_normal_caps(self) -> None:
+        # adversary-3aeba175 A1: a byte-identical um-run copy held with FileShare.None and the NORMAL caps: the unreadable bytes were read as "production", so nothing refused, the run
+        # reached the open, marked the job sent, failed to load the script and charged a lease. It is refused at startup, before any claim, ticket or submission.
+        copy = self.case / "um-run-locked.ps1"
+        copy.write_bytes((DV.parent / "um-run.ps1").read_bytes())
+        args, e = self.batch_cmd([self.specs[0]])
+        args[args.index("-UmRunScript") + 1] = str(copy)
+        lock = str(copy).replace("'", "''")
+        r = self._run_wrapped(args, e, f"$h = [IO.File]::Open('{lock}', 'Open', 'ReadWrite', 'None'); try {{", "} finally { $h.Dispose() };", timeout=240)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("SCRIPT_UNREADABLE", r.stderr)
+        for token in ("TICKET_TAKEN", "CLAIM_TAKEN", "BATCH_OPEN"):
+            self.assertNotIn(token, r.stdout + r.stderr, f"{token}: the run went past startup with an unreadable um-run")
+
+    def test_virtual_thermal_clock_r3_adversary_a2_a_runner_output_linked_to_the_clock_is_never_written(self) -> None:
+        # adversary-3aeba175 A2: -RunDir\batch.log made beforehand as a symbolic link to the admitted clock: the startup log line was appended to the clock. Every runner write asks
+        # Get-WriteDestinationHit, which now compares the destination with the clock as admitted (path and identity): the write is refused, typed, and the clock keeps its seconds.
+        clock = self.case / "thermal-clock.txt"
+        clock.write_text("1000", encoding="ascii")
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(str(clock), str(self.run_dir / "batch.log"))
+        except OSError as ex:
+            self.skipTest(f"no symbolic link privilege here: {ex}")
+        r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(clock))
+        self.assertEqual(clock.read_text(encoding="ascii"), "1000", r.stdout + r.stderr)
+        self.assertIn("THERMAL_CLOCK_IS_RUN_OUTPUT", r.stdout + r.stderr)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_virtual_thermal_clock_r3_adversary_a4_an_advance_writes_only_the_file_it_checked(self) -> None:
+        # adversary-3aeba175 A4: the advance checked the clock's identity by name and then reopened the name to write, so a file swapped in between was overwritten. The runner's own
+        # Wait-ThermalSleep (from the runner's AST) runs with Get-FileIdentity wrapped so that, right after the identity is read, a second file is moved over the clock's name: the move
+        # must fail (the clock is held unshared while it is checked, read and written), the admitted clock advances, and the replacement is never written.
+        d = Path(tempfile.mkdtemp(prefix="thermal-r3-a4-"))
+        clock, other = d / "clock.txt", d / "other.txt"
+        clock.write_text("1000", encoding="ascii")
+        other.write_text("5000", encoding="ascii")
+        runner = str(DV / "Invoke-VenueLeaseBatch.ps1").replace("'", "''")
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{runner}', [ref]$null, [ref]$null)\n"
+            "$want = @('Get-PhysicalPath', 'Get-FileIdentity', 'Use-ThermalClock', 'Wait-ThermalSleep')\n"
+            "foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }\n"
+            "${function:Get-FileIdentityReal} = ${function:Get-FileIdentity}\n"
+            f"$ThermalClockSeamFile = '{str(clock)}'; $other = '{str(other)}'\n"
+            "$null = Get-PhysicalPath $ThermalClockSeamFile\n"
+            "$script:ThermalClockKey = (Get-FileIdentityReal $ThermalClockSeamFile).key\n"
+            "$script:swap = 'not tried'\n"
+            "function Get-FileIdentity([string]$Path) { $id = Get-FileIdentityReal $Path; try { [IO.File]::Move($other, $Path, $true); $script:swap = 'moved' } catch { $script:swap = 'refused' }; $id }\n"
+            "$err = ''; try { Wait-ThermalSleep 1 } catch { $err = $_.Exception.Message }\n"
+            "[pscustomobject]@{ swap = $script:swap; err = $err; clock = [IO.File]::ReadAllText($ThermalClockSeamFile).Trim(); otherExists = [IO.File]::Exists($other) } | ConvertTo-Json -Compress\n"
+        )
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["swap"], "refused", f"a second file was moved over the clock's name while the advance held it: {got}")
+        self.assertEqual((got["err"], got["clock"], got["otherExists"]), ("", "1001", True), got)
 
     def test_virtual_thermal_clock_r2_adversary_a2_a_relative_script_path_names_one_file_to_the_check_and_the_child(self) -> None:
         # adversary-899ce200 A2: the identity check read a relative -LegScript against the PowerShell location while the child leg was started from the native directory, so a stub was
