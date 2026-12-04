@@ -23,6 +23,7 @@ with no parseable `fetched_at` is refused as "cache-malformed:...". The success 
 `fetchedAt` so Invoke-Lane can record the catalogue's age in the receipt.
 
 Usage: python resolve-codex-tier.py --tier sol [--cache PATH]
+       python resolve-codex-tier.py --tiers sol,luna,astra [--cache PATH]   (one catalogue read for every tier)
 """
 import argparse
 import datetime
@@ -52,6 +53,13 @@ def _parse_fetched_at(value):
     """ISO-8601 text ('2026-10-12T19:15:51.951223400Z', nanosecond fraction) -> aware datetime, or None."""
     if not isinstance(value, str):
         return None
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2b: json.load accepts a lone UTF-16 surrogate ("\ud800"), and
+    # fromisoformat takes any one character as the date/time separator. Such a stamp is not text the
+    # consumers can decode (System.Text.Json's GetString throws), so it is no parseable fetched_at.
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
     text = value.strip()
     if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
@@ -78,8 +86,8 @@ def _supports_required_level(entry):
     return False
 
 
-def resolve_with_meta(tier, cache_path, now=None):
-    """-> ({"model": slug, "fetchedAt": text, "clientVersion": text|None}, None) on success, or (None, errorToken)."""
+def _load_catalogue(cache_path, now=None):
+    """Read and check the catalogue ONCE -> (data, None), or (None, errorToken)."""
     if not os.path.isfile(cache_path):
         return None, "cache-not-found:%s" % cache_path
     try:
@@ -101,6 +109,48 @@ def resolve_with_meta(tier, cache_path, now=None):
     if age > datetime.timedelta(days=MAX_CACHE_AGE_DAYS):
         return None, "cache-stale:fetched_at=%s age_days=%.1f max_days=%d" % (
             fetched_text, age.total_seconds() / 86400.0, MAX_CACHE_AGE_DAYS)
+    return data, None
+
+
+def _client_version(data):
+    # client_version names the Codex CLI that wrote this cache. The file is shared by every CLI on
+    # the machine (global and pinned), each rewriting it with the catalogue ITS version was offered,
+    # so the receipt records it beside the model it chose.
+    client_version = data.get("client_version")
+    return client_version if isinstance(client_version, str) else None
+
+
+def resolve_with_meta(tier, cache_path, now=None):
+    """-> ({"model": slug, "fetchedAt": text, "clientVersion": text|None}, None) on success, or (None, errorToken)."""
+    data, error = _load_catalogue(cache_path, now)
+    if error:
+        return None, error
+    slug, error = _select_tier(tier, data["models"])
+    if error:
+        return None, error
+    return {"model": slug, "fetchedAt": data["fetched_at"], "clientVersion": _client_version(data)}, None
+
+
+def resolve_tiers(tiers, cache_path, now=None):
+    """LANE-MODEL-CURRENCY-SOL-6-2-1 r2b: every tier from ONE read of the catalogue, so the models and
+    the stamp a pin records always come from the same catalogue (the shared cache is rewritten by
+    every codex CLI on the machine).
+    -> ({"models": {tier: slug}, "fetchedAt": text, "clientVersion": text|None}, None, None) on success,
+       or (None, tierOrNone, errorToken): tier is None when the catalogue itself was refused."""
+    data, error = _load_catalogue(cache_path, now)
+    if error:
+        return None, None, error
+    models = {}
+    for tier in tiers:
+        slug, error = _select_tier(tier, data["models"])
+        if error:
+            return None, tier, error
+        models[tier] = slug
+    return {"models": models, "fetchedAt": data["fetched_at"], "clientVersion": _client_version(data)}, None, None
+
+
+def _select_tier(tier, models):
+    """-> (slug, None) for the highest-version listed/high model of this tier, or (None, errorToken)."""
     candidates = []
     for entry in models:
         slug = entry.get("slug") if isinstance(entry, dict) else None
@@ -127,12 +177,7 @@ def resolve_with_meta(tier, cache_path, now=None):
     if not candidates:
         return None, "no-tier-match:%s" % tier
     candidates.sort(key=lambda pair: pair[0])
-    # client_version names the Codex CLI that wrote this cache. The file is shared by every CLI on
-    # the machine (global and pinned), each rewriting it with the catalogue ITS version was offered,
-    # so the receipt records it beside the model it chose.
-    client_version = data.get("client_version")
-    return {"model": candidates[-1][1], "fetchedAt": fetched_text,
-            "clientVersion": client_version if isinstance(client_version, str) else None}, None
+    return candidates[-1][1], None
 
 
 def resolve(tier, cache_path, now=None):
@@ -145,9 +190,25 @@ def resolve(tier, cache_path, now=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tier", required=True)
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--tier")
+    # r2b: comma-separated tiers, all resolved from one read of the catalogue (Promote-CodexPin.ps1).
+    which.add_argument("--tiers")
     parser.add_argument("--cache", default=default_cache_path())
     args = parser.parse_args(argv)
+
+    if args.tiers is not None:
+        tiers = [t.strip() for t in args.tiers.split(",") if t.strip()]
+        if not tiers:
+            print(json.dumps({"ok": False, "tier": None, "cache": args.cache, "error": "no-tiers"}))
+            return 1
+        multi, tier, error = resolve_tiers(tiers, args.cache)
+        if error:
+            print(json.dumps({"ok": False, "tier": tier, "cache": args.cache, "error": error}))
+            return 1
+        print(json.dumps({"ok": True, "tiers": [{"tier": t, "resolvedModel": multi["models"][t]} for t in tiers],
+                          "fetchedAt": multi["fetchedAt"], "clientVersion": multi["clientVersion"]}))
+        return 0
 
     meta, error = resolve_with_meta(args.tier, args.cache)
     if error:

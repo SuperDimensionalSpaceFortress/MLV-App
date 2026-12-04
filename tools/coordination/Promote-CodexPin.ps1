@@ -74,7 +74,7 @@ param(
     # codex lanes: sol, luna, astra).
     [string[]]$Tiers = @('sol', 'luna', 'astra'),
     # Models cache the resolver reads (default: ~/.codex/models_cache.json); tests point it at a fixture.
-    # It is copied once to <EvidenceDir>\models-cache.snapshot.json and every tier resolves against the copy.
+    # Every tier resolves from ONE resolver read of it (--tiers); a relative path is opened from -WorkDir.
     [string]$ModelsCache = '',
     [int]$ExecTimeoutSec = 240,
     [int]$ProbeTimeoutSec = 60,
@@ -353,38 +353,71 @@ if ($Model) {
     # `pwsh -File ... -Tiers sol,luna` arrives as ONE string, so each entry is split on commas.
     $tierList = @($Tiers | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
     if ($tierList.Count -eq 0) { Add-Step 'model' 'FAILED: no tiers'; Stop-Promotion 18 '-Tiers is empty and no -Model was given: nothing to probe' }
-    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2 (adversary A4): every codex CLI on the machine rewrites the
-    # shared cache, so one read per tier could pair a model from one catalogue with the stamp of the
-    # next. The catalogue is copied ONCE into the evidence and every tier resolves against that copy;
-    # a source that is not there is passed as it is, so the resolver still reports cache-not-found.
-    $cacheSource = if ($ModelsCache) { $ModelsCache } else { [System.IO.Path]::Combine([Environment]::GetFolderPath('UserProfile'), '.codex', 'models_cache.json') }
-    $cacheForTiers = $cacheSource
-    if (Test-Path -LiteralPath $cacheSource -PathType Leaf) {
-        $cacheForTiers = Join-Path $EvidenceDir 'models-cache.snapshot.json'
-        try { Copy-Item -LiteralPath $cacheSource -Destination $cacheForTiers -Force }
-        catch { Add-Step 'model' "FAILED: catalogue snapshot: $($_.Exception.Message)"; Stop-Promotion 18 "models cache '$cacheSource' could not be copied for the tier resolution: $($_.Exception.Message)" }
-        $evidence.modelsCacheSnapshot = $cacheForTiers
-    }
-    $evidence.modelsCacheSource = $cacheSource
-    foreach ($tierName in $tierList) {
-        $resolverArgs = $pyArgs + @($resolver, '--tier', $tierName, '--cache', $cacheForTiers)
-        $mr = Invoke-Bounded -Step "model-$tierName" -Exe $py -Cwd $WorkDir -TimeoutSec 30 -ArgList $resolverArgs
-        try { $mj = $mr.out | ConvertFrom-Json } catch { $mj = $null }
-        $okProp = if ($null -ne $mj) { $mj.PSObject.Properties['ok'] } else { $null }
-        if ($null -eq $okProp -or -not [bool]$okProp.Value) {
-            $errProp = if ($null -ne $mj) { $mj.PSObject.Properties['error'] } else { $null }
-            $why = if ($null -ne $errProp) { [string]$errProp.Value } else { 'unparseable resolver output' }
-            Add-Step "model-$tierName" "FAILED: $why" $mr
-            Stop-Promotion 18 "tier '$tierName' did not resolve: $why"
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2b (r2 adversary A4, then r2 pass A1-A5): every codex CLI on the
+    # machine rewrites the shared cache, so one read per tier could pair a model from one catalogue
+    # with the stamp of the next. ONE bounded resolver call (--tiers) reads the catalogue once and
+    # resolves every tier from it: no copy beside the evidence or the pin, no live re-read per tier,
+    # a relative -ModelsCache still opened from -WorkDir, and all catalogue I/O under the timeout.
+    $resolverArgs = $pyArgs + @($resolver, '--tiers', ($tierList -join ','))
+    if ($ModelsCache) { $resolverArgs += @('--cache', $ModelsCache) }
+    $mr = Invoke-Bounded -Step 'model-tiers' -Exe $py -Cwd $WorkDir -TimeoutSec 30 -ArgList $resolverArgs
+    # The result is read with System.Text.Json: ConvertFrom-Json turns a short enough ISO stamp into a
+    # [datetime], and [string] then dropped its zone ('12/04/2026 03:25:08' in a real pin). A success
+    # needs a JSON true 'ok' AND exit 0; anything else is a typed exit-18 refusal, never a throw.
+    $why = $null; $failedTier = $tierList[0]; $resolvedByTier = [ordered]@{}
+    # One property of a JSON object as a string (or $null when it is absent or not a JSON string).
+    function Get-JsonText($Element, [string]$Name) {
+        if ($Element.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $null }
+        foreach ($p in $Element.EnumerateObject()) {
+            if ($p.Name -ceq $Name -and $p.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { return $p.Value.GetString() }
         }
-        $resolved = [string]$mj.resolvedModel
-        # Decoded by System.Text.Json: ConvertFrom-Json turns a short enough ISO stamp into a
-        # [datetime], and [string] then drops its zone ('12/04/2026 03:25:08' in a real pin).
-        $stampDoc = [System.Text.Json.JsonDocument]::Parse($mr.out)
-        try { $modelsFetchedAt = $stampDoc.RootElement.GetProperty('fetchedAt').GetString() } finally { $stampDoc.Dispose() }
+        return $null
+    }
+    try {
+        $tierDoc = [System.Text.Json.JsonDocument]::Parse([string]$mr.out)
+        try {
+            $root = $tierDoc.RootElement
+            $okTrue = $false; $tiersEl = $null
+            if ($root.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                foreach ($p in $root.EnumerateObject()) {
+                    if ($p.Name -ceq 'ok') { $okTrue = ($p.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::True) }
+                    if ($p.Name -ceq 'tiers' -and $p.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { $tiersEl = $p.Value }
+                }
+            }
+            $stampText = Get-JsonText $root 'fetchedAt'
+            if ($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { $why = 'unparseable resolver output' }
+            elseif (-not $okTrue) {
+                $tierText = Get-JsonText $root 'tier'
+                if ($tierText) { $failedTier = $tierText }
+                $errText = Get-JsonText $root 'error'
+                $why = if ($errText) { $errText } else { 'unparseable resolver output' }
+            } elseif ($mr.exit -ne 0) { $why = "resolver answered ok but exited $($mr.exit) (timedOut=$($mr.timedOut))" }
+            elseif ($null -eq $stampText) { $why = 'resolver result has no fetchedAt text' }
+            else {
+                $modelsFetchedAt = $stampText
+                if ($null -ne $tiersEl) {
+                    foreach ($entry in $tiersEl.EnumerateArray()) {
+                        $t = Get-JsonText $entry 'tier'; $m = Get-JsonText $entry 'resolvedModel'
+                        if ($t -and $m) { $resolvedByTier[$t] = $m }
+                    }
+                }
+                foreach ($tierName in $tierList) {
+                    if (-not $resolvedByTier.Contains($tierName) -or -not $resolvedByTier[$tierName]) { $failedTier = $tierName; $why = 'resolver result names no model for this tier'; break }
+                }
+            }
+        } finally { $tierDoc.Dispose() }
+    } catch { $why = "unparseable resolver output: $($_.Exception.Message)" }
+    if ($null -ne $why) {
+        Add-Step 'model-tiers' "FAILED: tier '$failedTier': $why" $mr
+        Add-Step "model-$failedTier" "FAILED: $why"
+        Stop-Promotion 18 "tier '$failedTier' did not resolve: $why"
+    }
+    Add-Step 'model-tiers' ("OK: " + (($tierList | ForEach-Object { '{0}={1}' -f $_, $resolvedByTier[$_] }) -join ', ')) $mr
+    foreach ($tierName in $tierList) {
+        $resolved = $resolvedByTier[$tierName]
         if (-not $probeTiersByModel.Contains($resolved)) { $probeModels.Add($resolved); $probeTiersByModel[$resolved] = @() }
         $probeTiersByModel[$resolved] += $tierName
-        Add-Step "model-$tierName" "OK: $resolved" $mr
+        Add-Step "model-$tierName" "OK: $resolved"
     }
 }
 Add-Step 'model' ("OK: " + (($probeModels | ForEach-Object { '{0} ({1})' -f $_, ($probeTiersByModel[$_] -join '+') }) -join ', '))

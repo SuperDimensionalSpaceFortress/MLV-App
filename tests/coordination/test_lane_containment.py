@@ -718,6 +718,42 @@ def test_codex_lane_receipt_keeps_the_catalogue_stamp_text_exactly(fixture_tree,
     assert q["codexModelsFetchedAt"]==stamp,(q["codexModelsFetchedAt"],stamp)
 
 
+def test_codex_resolver_stamp_is_exact_unicode_text_or_refused_over_generated_stamps(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2b (r2 pass A6), property test: over generated catalogue stamps the
+    # multi-tier resolver either refuses with a typed cache-* error, or returns every tier from the one
+    # catalogue with fetchedAt equal to the input text exactly (oracle: Python string equality) and
+    # encodable as strict UTF-8 (what System.Text.Json's GetString needs). A stamp holding a lone
+    # surrogate (oracle: a code point in U+D800..U+DFFF) is always refused as cache-malformed.
+    import datetime as dt, random
+    spec = importlib.util.spec_from_file_location("resolve_codex_tier_r2b", ROOT / "tools" / "coordination" / "resolve-codex-tier.py")
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    rng = random.Random(20261204)
+    now = dt.datetime.now(dt.timezone.utc)
+    separators = ["T", "t", " ", "\t", "x", "é", " ", '"', "\\", "\ud800", "\udfff"]
+    accepted = refused_surrogate = 0
+    for i in range(300):
+        at = now - dt.timedelta(seconds=rng.randint(0, 6 * 86400))
+        fraction = "" if rng.random() < 0.2 else "." + "".join(rng.choice("0123456789") for _ in range(rng.randint(1, 9)))
+        stamp = (rng.choice(["", "\t", " "]) + at.strftime("%Y-%m-%d") + rng.choice(separators) + at.strftime("%H:%M:%S")
+                 + fraction + rng.choice(["Z", "z", "+00:00", ""]))
+        cache = tmp_path / ("c%d.json" % i)
+        write_codex_models_cache(cache, ("gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna"), fetched_at=stamp)
+        meta, tier, error = mod.resolve_tiers(["sol", "luna"], str(cache), now=now)
+        has_surrogate = any(0xD800 <= ord(c) <= 0xDFFF for c in stamp)
+        if meta is None:
+            assert error.startswith("cache-"), (stamp, tier, error)
+            if has_surrogate:
+                assert error.startswith("cache-malformed:no-parseable-fetched_at"), (stamp, error)
+                refused_surrogate += 1
+            continue
+        assert not has_surrogate, stamp
+        assert meta["fetchedAt"] == stamp, (meta["fetchedAt"], stamp)
+        stamp.encode("utf-8")
+        assert meta["models"] == {"sol": "gpt-6.1-sol", "luna": "gpt-6-luna"}, meta
+        accepted += 1
+    assert accepted > 50 and refused_surrogate > 5, (accepted, refused_surrogate)
+
+
 def _write_png(path, payload):
     # Not a decodable picture: the fixture shim never opens it. Distinct payloads give distinct sha256 values.
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + payload)
@@ -4655,7 +4691,8 @@ exit 99
 '''
 
 
-def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120, model="fake-model", extra_args=()):
+def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120, model="fake-model", extra_args=(),
+             cwd=None, work_files=None, pin_file=None):
     pin_root = tmp_path / "pin-root"; bin_dir = pin_root / PIN_VERSION / "node_modules" / ".bin"
     bin_dir.mkdir(parents=True)
     fake = tmp_path / "fake-codex.ps1"; fake.write_text(FAKE_CODEX_PS1, encoding="ascii")
@@ -4665,7 +4702,10 @@ def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120
         f'"{PWSH}" -NoProfile -NonInteractive -File "{fake}" %*\r\n'
         f'if errorlevel 77 if not errorlevel 78 "{PWSH}" -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 120"\r\n'
         "exit /b %errorlevel%\r\n", encoding="ascii")
-    work = tmp_path / "work"; work.mkdir(); ev = tmp_path / "evidence"; pin_file = tmp_path / "codex-pin.json"
+    work = tmp_path / "work"; work.mkdir(); ev = tmp_path / "evidence"
+    pin_file = pin_file or tmp_path / "codex-pin.json"
+    for name, text in (work_files or {}).items():
+        (work / name).write_text(text, encoding="utf-8")
     env = dict(os.environ); env.update(extra_env or {})
     env.update(MLV_FAKE_CODEX_VERSION=PIN_VERSION, MLV_FAKE_CODEX_WRITE=write_mode,
                MLV_FAKE_CODEX_ORPHAN_PID=str(tmp_path / "orphan.pid"))
@@ -4681,7 +4721,7 @@ def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120
     started = time.monotonic()
     try:
         with open(out, "wb") as f:
-            r = subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, timeout=timeout)
+            r = subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, timeout=timeout, cwd=cwd)
     finally:
         if orphan.exists():
             subprocess.run(["taskkill", "/F", "/PID", orphan.read_text(encoding="utf-8-sig").strip()],
@@ -4785,23 +4825,68 @@ def test_codex_pin_promoter_keeps_the_catalogue_stamp_text_exactly(tmp_path, pre
     assert json.loads(pin.read_text(encoding="utf-8"))["modelsFetchedAt"] == stamp
 
 
-def test_codex_pin_promoter_resolves_every_tier_against_one_catalogue_snapshot(tmp_path):
-    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2, adversary A4: each tier used to re-read the live cache, so a
-    # codex rewrite between two tiers let the pin pair gpt-6.2-sol with the stamp of a newer catalogue
-    # that no longer offered it. The promoter copies the catalogue once into its evidence and resolves
-    # every tier against that copy, so probedModels and modelsFetchedAt come from one catalogue.
+def test_codex_pin_promoter_resolves_every_tier_in_one_bounded_catalogue_read(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2 (A4): each tier used to re-read the live cache, so a codex
+    # rewrite between two tiers let the pin pair gpt-6.2-sol with the stamp of a newer catalogue.
+    # r2b (r2 pass A1, A2, A5): r2's fix copied the cache into the evidence dir in PowerShell, which
+    # two promotions could share, which fell back to the live file when the leaf test missed, and
+    # which ran outside every timeout. Now ONE bounded resolver call reads the catalogue once and
+    # resolves every tier from it: no copy, no per-tier re-read, nothing written beside the evidence.
     cache = _models_cache_for_promoter(tmp_path, ("gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"))
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)])
     assert code == 0, log
-    snapshot = tmp_path / "evidence" / "models-cache.snapshot.json"
-    assert snapshot.read_bytes() == cache.read_bytes()
-    tier_steps = [s for n, s in step.items() if n.startswith("model-")]
-    assert [s["name"] for s in tier_steps] == ["model-sol", "model-luna", "model-astra"], tier_steps
-    for s in tier_steps:
-        assert s["argv"][s["argv"].index("--cache") + 1] == str(snapshot), s["argv"]
-    assert ev["modelsCacheSource"] == str(cache) and ev["modelsCacheSnapshot"] == str(snapshot), ev
+    resolver_steps = [s for s in step.values() if any("resolve-codex-tier.py" in str(a) for a in (s.get("argv") or []))]
+    assert [s["name"] for s in resolver_steps] == ["model-tiers"], resolver_steps
+    argv = resolver_steps[0]["argv"]
+    assert argv[argv.index("--tiers") + 1] == "sol,luna,astra" and argv[argv.index("--cache") + 1] == str(cache), argv
+    assert resolver_steps[0]["exit"] == 0 and resolver_steps[0]["timedOut"] is False, resolver_steps[0]
+    assert [step["model-" + t]["outcome"] for t in ("sol", "luna", "astra")] == [
+        "OK: gpt-6.1-sol", "OK: gpt-6-luna", "OK: gpt-6-astra"], step
+    catalogue_bytes = cache.read_bytes()
+    copies = [p.name for p in (tmp_path / "evidence").iterdir() if p.is_file() and p.read_bytes() == catalogue_bytes]
+    assert copies == [] and not (tmp_path / "evidence" / "models-cache.snapshot.json").exists(), copies
     written = json.loads(pin.read_text(encoding="utf-8"))
-    assert written["modelsFetchedAt"] == json.loads(snapshot.read_text(encoding="utf-8"))["fetched_at"]
+    assert written["modelsFetchedAt"] == json.loads(cache.read_text(encoding="utf-8"))["fetched_at"]
+
+
+def test_codex_pin_promoter_reads_a_relative_models_cache_from_the_work_dir(tmp_path):
+    # r2 pass A3: a relative -ModelsCache is the resolver's path, opened from -WorkDir (its cwd), not
+    # from the caller's PowerShell location. The caller's folder holds a different catalogue.
+    caller = tmp_path / "caller"; caller.mkdir()
+    write_codex_models_cache(caller / "models.json", ("gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"))
+    work_cache = tmp_path / "work-cache.json"
+    write_codex_models_cache(work_cache, ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"))
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", "models.json"],
+                                           cwd=str(caller), work_files={"models.json": work_cache.read_text(encoding="utf-8")})
+    assert code == 0, log
+    assert json.loads(pin.read_text(encoding="utf-8"))["probedModels"] == ["gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"]
+
+
+def test_codex_pin_promoter_tier_refusal_leaves_a_pin_in_the_evidence_dir_untouched(tmp_path):
+    # r2 pass A4: r2 force-copied the catalogue to <EvidenceDir>\models-cache.snapshot.json before any
+    # tier resolved, so a -PinFile of that name was overwritten by catalogue JSON on an exit-18 refusal.
+    ev_dir = tmp_path / "evidence"; ev_dir.mkdir()
+    pin_file = ev_dir / "models-cache.snapshot.json"
+    old_pin = '{"version":"0.160.1","windowsSandbox":"elevated","probedModels":["gpt-6.1-sol"]}'
+    pin_file.write_text(old_pin, encoding="utf-8")
+    cache = _models_cache_for_promoter(tmp_path, ("gpt-6.2-sol", "gpt-6-luna"))   # no astra
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)],
+                                           pin_file=pin_file)
+    assert code == 18, log
+    assert pin_file.read_text(encoding="utf-8") == old_pin
+
+
+def test_codex_pin_promoter_refuses_a_stamp_that_is_not_unicode_text(tmp_path):
+    # r2 pass A6: a lone UTF-16 surrogate as the date/time separator. Python's json accepts it and the
+    # resolver used to answer ok:true; System.Text.Json then threw outside the typed exit-18 path.
+    # The resolver now refuses it as cache-malformed, so both consumers fail typed.
+    stamp = time.strftime("%Y-%m-%d\x00%H:%M:%SZ", time.gmtime()).replace("\x00", "\ud800")
+    cache = tmp_path / "promoter-models-cache.json"
+    write_codex_models_cache(cache, ("gpt-6-sol", "gpt-6-luna", "gpt-6-astra"), fetched_at=stamp)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)])
+    assert code == 18, log
+    assert step["model-sol"]["outcome"].startswith("FAILED: cache-malformed:no-parseable-fetched_at"), step["model-sol"]
+    assert not pin.exists()
 
 
 def test_codex_pin_promoter_probes_one_model_once_when_two_tiers_resolve_to_it(tmp_path):
