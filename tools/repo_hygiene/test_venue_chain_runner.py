@@ -609,6 +609,123 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("CHAIN_START", log.read_text(encoding="utf-8"))
 
+    # ---------------------------------------------------------------- VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 (adversary-277301d7.json A1-A5, A7, A11; r1 pass 3 A8, A9)
+    def preflight(self, body: str) -> object:
+        """Runs `body` with VenueLegSpecPreflight.psm1 imported and returns the JSON it prints last."""
+        mod = DV / "VenueLegSpecPreflight.psm1"
+        script = f"$ErrorActionPreference='Stop'; Import-Module '{mod}' -DisableNameChecking; " + body
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def spec_refusal(self, spec: dict, backend: str = "cpu") -> dict:
+        p = self.case / "judged.json"
+        p.write_text(json.dumps(spec), encoding="utf-8")
+        return self.preflight(f"$b = [IO.File]::ReadAllBytes('{p}'); Get-VenueLegSpecRefusal -Bytes $b -Path '{p}' -Backend '{backend}' -PlannedLegType 'playback' | Select-Object code, reason | ConvertTo-Json -Compress")
+
+    def test_r2_adv_a1_a_chainlog_relinked_to_the_spec_after_the_guard_is_never_written(self) -> None:
+        """r2 adversary A1 (r1 pass 3 A3, blocker): the guard saw <RunDir>\\chain.log as a plain file, then (before the next append) it became a hard link of the spec, and every
+        later append wrote into the judged bytes. Every chain-owned write now opens the file, compares the OPEN handle's identity with the specs' and only then writes."""
+        spec = self.case / "spec-a1.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-a1"}), encoding="utf-8")
+        before = spec.read_bytes()
+        rd = self.case / "lane-r2-A1"
+        relink = self.case / "relink-quiet.ps1"
+        log = rd / "chain.log"
+        relink.write_text(
+            f"$m = '{self.case / 'relinked.txt'}'\n"
+            f"if (-not (Test-Path -LiteralPath $m)) {{ [IO.File]::Delete('{log}'); New-Item -ItemType HardLink -Path '{log}' -Target '{spec}' | Out-Null; [IO.File]::WriteAllText($m, '1') }}\n"
+            f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        r = self.run_chain(rd, [spec], "-NoSupplementary", quiet=relink)
+        self.assertTrue((self.case / "relinked.txt").exists(), "the fixture never relinked chain.log")
+        self.assertEqual(spec.read_bytes(), before, "a chain-log append wrote into the judged spec through a link made after the guard\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+        self.assertIn("CHAIN_RESULT=", r.stdout)
+
+    def test_r2_adv_a2_an_output_that_is_gone_when_identified_is_skipped_not_a_failed_census(self) -> None:
+        """r2 adversary A2: a claim released (or a ticket removed, or a link left dangling) between the listing and the identity read named no existing file, yet the census
+        reported FAILED and the chain refused a valid spec. A name that no longer opens as an existing file cannot be a spec: it is skipped. Here: a dangling link in the list."""
+        spec = self.case / "spec-a2.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-a2"}), encoding="utf-8")
+        gone = self.case / "released.claim.json"
+        try:
+            os.symlink(self.case / "never-there.json", gone)
+        except OSError as e:
+            self.skipTest(f"this host cannot make a file symlink: {e}")
+        res = self.preflight(f"Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputFiles @('{gone}') -BoundSec 30 | Select-Object state, reason | ConvertTo-Json -Compress")
+        self.assertEqual(res["state"], "OK", res)
+
+    def test_r2_adv_a3_an_ultra_magnus_ticket_folder_never_refuses_a_bachelor_only_plan(self) -> None:
+        """r2 adversary A3: with supplementary offers on, the census scanned <ClaimDir>\\ultra-magnus.tickets (which the chain only reads) and its claim file even when no planned
+        spec can be offered there, so a dangling link in that folder refused a plain Bachelor run. Neither is an output of this plan."""
+        tickets = self.claims / "ultra-magnus.tickets"
+        tickets.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(self.case / "gone.json", tickets / "stale.json")
+        except OSError as e:
+            self.skipTest(f"this host cannot make a file symlink: {e}")
+        rd = self.case / "lane-r2-A3"
+        r = self.run_chain(rd, [self.specs[0]])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([l["status"] for l in chain_result(r.stdout)["legs"]], ["RAN"])
+
+    def test_r2_adv_a4_the_native_reads_give_up_an_answer_that_came_after_their_cutoff(self) -> None:
+        """r2 adversary A4: a caller suspended between the launch and the wait computed a fresh relative wait and took an answer that arrived after the cap, and the identity
+        worker went on reading after its caller gave up. Structural row (a suspension cannot be scheduled from a test): ONE cutoff is fixed at entry, the worker checks it after
+        the read and before every identity read, and the wait is what is left before it."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        read = text[text.index("public static int ReadWithin("):text.index("static bool Past(")]
+        self.assertIn("long cutoff = Cutoff(timeoutMs, notAfterTicks);", read)
+        self.assertRegex(read, r"File\.ReadAllBytes\(path\);\s*if \(PastTicks\(cutoff\)\) \{ throw new TimeoutException", "an answer after the cutoff is not given up")
+        self.assertIn("t.Wait(LeftMs(cutoff))", read)
+        collect = text[text.index("public static int CollectWithin("):]
+        self.assertIn("long cutoff = Cutoff(timeoutMs, notAfterTicks);", collect)
+        self.assertIn("AddOutput(op, ok, f, cutoff)", collect)
+        self.assertIn("t.Wait(LeftMs(cutoff))", collect)
+
+    def test_r2_adv_a5_the_supplementary_digest_check_is_the_last_step_before_the_claim(self) -> None:
+        """r2 adversary A5: the re-read and digest compare ran before the idle, share and staged-build reads, so bytes swapped during the staged lookup were claimed and probed for.
+        The bounded re-read now sits after every one of those reads, immediately before Request-VenueClaim."""
+        text = RUNNER.read_text(encoding="utf-8")
+        core = text[text.index("function Invoke-SupplementaryCore("):text.index("function Invoke-Supplementary(")]
+        order = [core.index(s) for s in ("Get-VenueSupplementaryIdle -Venue $suppVenue -ClaimDir $ClaimDir\n", "Get-VenueStagedBuildManifest", "$sRead = Read-VenueLegSpecBytesWithin",
+                                         "'SPEC_CHANGED_AFTER_PLAN'", "$req = Request-VenueClaim")]
+        self.assertEqual(order, sorted(order), "the digest compare is not the last read before the ultra-magnus claim")
+
+    def test_r2_adv_a7_a_schema_that_is_not_one_string_is_refused(self) -> None:
+        """r2 adversary A7: `$spec.schema -ne '<v1>'` with a collection on the left filters instead of comparing, so [] and an array of the right string passed the shared gate."""
+        for label, schema in (("empty-array", []), ("array-of-v1", ["mlv-app/dual-venue-leg/v1", "mlv-app/dual-venue-leg/v1"]), ("one-v1-in-array", ["mlv-app/dual-venue-leg/v1"])):
+            with self.subTest(label):
+                self.assertEqual(self.spec_refusal({**VALID_SPEC, "schema": schema})["code"], "LEG_SPEC_INVALID")
+        self.assertEqual(self.spec_refusal(VALID_SPEC)["code"], "")
+
+    def test_r1_adv3_a8_a_sheet_copy_destination_that_is_the_spec_is_refused(self) -> None:
+        """r1 adversary pass 3 A8: -SheetCopyDir was left out of the identity census, so a sheet destination the look leg copies over with -Force could be the spec."""
+        spec = self.case / "spec-a8.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-a8"}), encoding="utf-8")
+        sheets = self.case / "sheets"
+        sheets.mkdir()
+        os.link(spec, sheets / "sheet-fx-a8-bachelor-cpu-cinematic.png")
+        before = spec.read_bytes()
+        rd = self.case / "lane-r1-A8"
+        r = self.run_chain(rd, [spec], "-NoSupplementary", "-SheetCopyDir", str(sheets))
+        self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
+        self.assertEqual(spec.read_bytes(), before)
+
+    def test_r1_adv3_a9_a_play_window_the_leg_refuses_is_refused_in_preflight(self) -> None:
+        """r1 adversary pass 3 A9: playSeconds 9 (under the lowest floor any clip admits: Invoke-VenueLeg PLAY_WINDOW_TOO_SHORT) and 3601 (over the generator's 10..3600) passed
+        the shared predicate, so a probe, a claim or a lease was spent on a leg that refuses before it generates anything."""
+        for ps, code in ((9, "LEG_SPEC_INVALID"), (3601, "LEG_SPEC_INVALID"), (10, ""), (3600, "")):
+            with self.subTest(playSeconds=ps):
+                self.assertEqual(self.spec_refusal({**VALID_SPEC, "playSeconds": ps})["code"], code)
+
+    def test_r2_adv_a11_an_omitted_output_list_is_an_empty_one(self) -> None:
+        """r2 adversary A11 (minor): with every output list omitted the census read FAILED (a null list reached the native pass)."""
+        spec = self.case / "spec-a11.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        self.assertEqual(self.preflight(f"Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 30 | Select-Object state | ConvertTo-Json -Compress")["state"], "OK")
+
     def test_efvls_r3_a9_an_expired_deadline_with_a_valid_plan_still_exits_3_with_chain_result(self) -> None:
         """EFVLS r3 A9 (NOT-ON-MASTER; a guard for this card's GOAL): a deadline already past never becomes a usage refusal. With no room to read, the spec is not read and the
         plan falls through to the existing guard: exit 3, CHAIN_RESULT with every leg NOT_RUN DEADLINE, no probe."""

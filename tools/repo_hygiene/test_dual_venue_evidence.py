@@ -7549,7 +7549,8 @@ exit 0
     # hash was published as THIS child's observed digest. The primary now classifies the child's own captured STDOUT, as the supplementary route does.
     FOREIGN_DIGEST = "f" * 64
     # (r2, adversary pass 1 A7: injected AFTER the operator's copy is written, so a primary that re-read the transcript for its refusal would publish the foreign digest)
-    CHAIN_FOREIGN_ANCHOR = "            try { $legLines | Out-File -LiteralPath $out } catch { Write-ChainDiag \"leg transcript write failed for $($leg.name): $($_.Exception.Message -replace '\\s+', ' ')\" }\n"
+    # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 adversary A1: the operator's copy goes through the identity-checked writer, Write-ChainFile)
+    CHAIN_FOREIGN_ANCHOR = "            try { Write-ChainFile $out (($legLines | ForEach-Object { $_ + [Environment]::NewLine }) -join '') } catch { Write-ChainDiag \"leg transcript write failed for $($leg.name): $($_.Exception.Message -replace '\\s+', ' ')\" }\n"
     CHAIN_FOREIGN_INJECT = ("            if ($env:DVT_FOREIGN_TRANSCRIPT -and $legCode -ne 0) { [IO.File]::WriteAllText($out, $env:DVT_FOREIGN_TRANSCRIPT + [Environment]::NewLine + "
                             "$(if (Test-Path -LiteralPath $out) { [IO.File]::ReadAllText($out) } else { '' })) }   # TEST FIXTURE: another run sharing the RunDir wrote the leg's transcript first\n")
 

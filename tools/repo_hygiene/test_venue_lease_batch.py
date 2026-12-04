@@ -6744,6 +6744,18 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         r = self.run_batch([safe])
         self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
 
+    def test_vcpp_r2_r1_adv3_a8_a_scalar_spec_hard_linked_to_a_sheet_copy_name_is_refused_before_the_claim(self) -> None:
+        """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 (r1 adversary pass 3 A8, the batch sibling): -SheetCopyDir was no output zone, so a spec hard-linked to a sheet name the look leg
+        copies over with -Force (sheet-<legId>-<venue>-<backend>-<flavor>.png) was accepted and could be overwritten after the lease opened."""
+        self._fresh_run_dir()
+        sheets = self.case / "sheets-vcpp-r2"
+        shutil.rmtree(sheets, ignore_errors=True)
+        safe = self.case / "safe" / "fx-a.json"
+        safe.unlink(missing_ok=True)
+        before = self._hard_linked(sheets / "sheet-fx-a-bachelor-cpu-cinematic.png", safe)
+        r = self.run_batch([safe], "-SheetCopyDir", str(sheets))
+        self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
+
     def test_r10_a_hard_linked_spec_whose_other_name_is_not_a_runner_output_is_not_refused(self) -> None:
         # more than one name is not the test: the other name must be a file this run writes
         self._fresh_run_dir()

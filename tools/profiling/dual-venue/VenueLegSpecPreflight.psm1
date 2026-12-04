@@ -14,7 +14,10 @@
 #   Get-VenueChainOutputRefusal    the chain's input/output guard: ONE bounded native pass reads the file identity (volume serial + file index; links, symlinks, junctions, UNC
 #                                  and 8.3 spellings all reach the same identity) of every spec and of every EXISTING file the chain writes or deletes (-ChainLog, the claim
 #                                  files, the runner-owned names in -RunDir, everything under -RunDir\quiet and the ticket folders). A spec that is one of them is refused;
-#                                  a location the pass cannot read (a listing denied, a dangling link, a path that cannot be opened) is refused too (fail closed).
+#                                  a location the pass cannot read (a listing denied, a path that exists but cannot be opened) is refused too (fail closed). A name that
+#                                  is gone when opened (a claim released, a ticket removed, a dangling link) names no existing file, so it is no spec and is skipped (r2 A2).
+#   Write-VenueChainOutput         a chain-owned write that opens the file first and writes only when the OPEN handle is no judged spec (r2 adversary A1: a link made after
+#                                  the census is refused on the very handle the write would use).
 # ASCII only. Every function here is self-contained apart from DualVenueRunner.psm1's predicates, so a caller's worker runspace can import this module and call it.
 
 Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1')
@@ -27,6 +30,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 public static class VenueLegSpecNative {
@@ -37,18 +41,57 @@ public static class VenueLegSpecNative {
         if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
         // left before the absolute end, so a caller descheduled after computing its bound never waits a stale interval past it
-        System.Threading.Tasks.Task<byte[]> t = System.Threading.Tasks.Task.Run(() => { if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); } if (Past(notAfterTicks)) { throw new TimeoutException("the absolute end passed before the read started"); } return File.ReadAllBytes(path); });
-        try { if (!t.Wait(WaitMs(timeoutMs, notAfterTicks))) { return 2; } }
-        catch (AggregateException e) { if (Past(notAfterTicks) || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
-        if (Past(notAfterTicks)) { return 2; }
+        // r2 adversary A4: ONE cutoff, fixed at entry (the earlier of now + the bound and the absolute end). The worker starts no read at or after it and gives up an answer that
+        // arrived after it (it throws instead of returning), so a caller suspended between the launch and the wait can never take an answer that came after the bound.
+        long cutoff = Cutoff(timeoutMs, notAfterTicks);
+        System.Threading.Tasks.Task<byte[]> t = System.Threading.Tasks.Task.Run(() => {
+            if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }
+            if (PastTicks(cutoff)) { throw new TimeoutException("the cutoff passed before the read started"); }
+            byte[] got = File.ReadAllBytes(path);
+            if (PastTicks(cutoff)) { throw new TimeoutException("the read answered after its cutoff"); }
+            return got;
+        });
+        try { if (!t.Wait(LeftMs(cutoff))) { return 2; } }
+        catch (AggregateException e) { if (PastTicks(cutoff) || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
         bytes = t.Result;
         return 0;
     }
     static bool Past(long notAfterTicks) { return notAfterTicks > 0 && DateTime.UtcNow.Ticks >= notAfterTicks; }
-    static int WaitMs(int timeoutMs, long notAfterTicks) {
-        if (notAfterTicks <= 0) { return timeoutMs; }
-        long left = (notAfterTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond;
-        return (int)Math.Max(0L, Math.Min((long)timeoutMs, left));
+    static bool PastTicks(long cutoff) { return DateTime.UtcNow.Ticks >= cutoff; }
+    static long Cutoff(int timeoutMs, long notAfterTicks) {
+        long c = DateTime.UtcNow.Ticks + (long)timeoutMs * TimeSpan.TicksPerMillisecond;
+        return (notAfterTicks > 0 && notAfterTicks < c) ? notAfterTicks : c;
+    }
+    static int LeftMs(long cutoff) { return (int)Math.Max(0L, Math.Min((long)int.MaxValue, (cutoff - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond)); }
+    // r2 adversary A2: a name listed (or seen present) that is gone by the time it is opened -- a claim released, a ticket removed, a dangling link -- names no existing file, so it
+    // cannot be a spec (whose identity was read first): it is skipped, never a FAILED census. Any other open error still fails closed.
+    static bool Gone(Exception e) {
+        Win32Exception w = e as Win32Exception;
+        return (w != null && (w.NativeErrorCode == 2 || w.NativeErrorCode == 3)) || e is FileNotFoundException || e is DirectoryNotFoundException;
+    }
+    static void AddOutput(List<string> op, List<string> ok, string f, long cutoff) {
+        if (PastTicks(cutoff)) { throw new TimeoutException("the identity pass reached its cutoff"); }
+        string key;
+        try { key = Identity(f); } catch (Exception e) { if (Gone(e)) { return; } throw; }
+        op.Add(f); ok.Add(key);
+    }
+    // r2 adversary A1 (r1 pass 3 A3): a chain-owned write opens the file FIRST, then compares the OPEN handle's identity with the judged specs' identities, and only then writes
+    // (append, or truncate-and-write). A name that became a link to a spec after the census is refused on the handle it would write through: no byte of the spec changes.
+    // 0 written, 1 refused (spec identity; error names it), 3 FAILED (error).
+    public static int WriteChecked(string path, string text, bool append, string[] specKeys, out string error) {
+        error = null;
+        try {
+            using (FileStream fs = new FileStream(path, append ? FileMode.Append : FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) {
+                ByHandleFileInformation info;
+                if (!GetFileInformationByHandle(fs.SafeFileHandle, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the identity of '" + path + "'"); }
+                string key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
+                foreach (string s in specKeys ?? new string[0]) { if (string.Equals(s, key, StringComparison.Ordinal)) { error = "'" + path + "' is a judged leg spec (file identity " + key + ")"; return 1; } }
+                if (!append) { fs.SetLength(0); }
+                byte[] b = new UTF8Encoding(false).GetBytes(text);
+                fs.Write(b, 0, b.Length);
+            }
+            return 0;
+        } catch (Exception e) { error = e.Message; return 3; }
     }
     // r1 adversary pass 3 A4: a folder that exists but whose attributes cannot be read is an error (fail closed), never "absent" (Directory.Exists maps a denied lookup to false)
     static bool DirPresent(string d) {
@@ -84,26 +127,30 @@ public static class VenueLegSpecNative {
                                     out string[] specKeys, out string[] outPaths, out string[] outKeys, out string error) {
         specKeys = null; outPaths = null; outKeys = null; error = null;
         if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        // r2 adversary A4: the same entry-fixed cutoff as ReadWithin; the worker checks it before every identity read and listing step and after the pass, so it neither starts
+        // new reads after the caller gave up nor hands back an answer that came after the cutoff. r2 adversary A11: an omitted list is an empty one.
+        long cutoff = Cutoff(timeoutMs, notAfterTicks);
+        specs = specs ?? new string[0]; files = files ?? new string[0]; topDirs = topDirs ?? new string[0]; topPatterns = topPatterns ?? new string[0]; deepDirs = deepDirs ?? new string[0];
         System.Threading.Tasks.Task<string[][]> t = System.Threading.Tasks.Task.Run(() => {
             List<string> sk = new List<string>(), op = new List<string>(), ok = new List<string>();
-            foreach (string s in specs) { sk.Add(Identity(s)); }
-            foreach (string f in files) { if (Present(f)) { op.Add(f); ok.Add(Identity(f)); } }
+            foreach (string s in specs) { if (PastTicks(cutoff)) { throw new TimeoutException("the identity pass reached its cutoff"); } sk.Add(Identity(s)); }
+            foreach (string f in files) { if (Present(f)) { AddOutput(op, ok, f, cutoff); } }
             foreach (string d in topDirs) {
                 if (!DirPresent(d)) { continue; }
                 foreach (string f in Directory.EnumerateFiles(d)) {
                     string leaf = Path.GetFileName(f);
-                    foreach (string pat in topPatterns) { if (Regex.IsMatch(leaf, pat, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) { op.Add(f); ok.Add(Identity(f)); break; } }
+                    foreach (string pat in topPatterns) { if (Regex.IsMatch(leaf, pat, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) { AddOutput(op, ok, f, cutoff); break; } }
                 }
             }
             foreach (string d in deepDirs) {
                 if (!DirPresent(d)) { continue; }
-                foreach (string f in Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories)) { op.Add(f); ok.Add(Identity(f)); }
+                foreach (string f in Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories)) { AddOutput(op, ok, f, cutoff); }
             }
+            if (PastTicks(cutoff)) { throw new TimeoutException("the identity pass answered after its cutoff"); }
             return new string[][] { sk.ToArray(), op.ToArray(), ok.ToArray() };
         });
-        try { if (!t.Wait(WaitMs(timeoutMs, notAfterTicks))) { return 2; } }
-        catch (AggregateException e) { if (Past(notAfterTicks)) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
-        if (Past(notAfterTicks)) { return 2; }
+        try { if (!t.Wait(LeftMs(cutoff))) { return 2; } }
+        catch (AggregateException e) { if (PastTicks(cutoff) || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
         specKeys = t.Result[0]; outPaths = t.Result[1]; outKeys = t.Result[2];
         return 0;
     }
@@ -161,12 +208,18 @@ function Get-VenueLegSpecRefusal {
     $sha = Get-VenueLegSpecSha256 -Bytes $Bytes
     $shapeRefusal = Get-DvLegSpecShapeRefusal -Spec $spec
     if ($null -ne $shapeRefusal) { return (& $out 'LEG_SPEC_INVALID' "'$Path' cannot be run: $shapeRefusal" ([string]$shapeRefusal) $true $sha) }
-    if ($spec.schema -ne 'mlv-app/dual-venue-leg/v1') { $why = "schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1"; return (& $out 'LEG_SPEC_INVALID' "'$Path' $why" $why $true $sha) }
+    # (r2 adversary A7: a collection on the left of -ne filters instead of comparing -- [] or an array of the right string read as equal -- so the schema must be ONE string)
+    if ($spec.schema -isnot [string] -or $spec.schema -ne 'mlv-app/dual-venue-leg/v1') { $why = "schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1"; return (& $out 'LEG_SPEC_INVALID' "'$Path' $why" $why $true $sha) }
     # Invoke-VenueLeg.ps1: a blank -Backend runs the spec's first listed backend
     $be = $(if ([string]::IsNullOrWhiteSpace($Backend)) { [string]@($spec.backends)[0] } else { $Backend })
     if ($be -notin @($spec.backends)) { $why = "backend '$be' is not one of this leg's backends ($(@($spec.backends) -join ', '))"; return (& $out 'BAD_BACKEND' "$why in '$Path'" $why $true $sha) }
     try {
-        if ($null -ne $spec.PSObject.Properties['playSeconds']) { $null = [int]$spec.playSeconds }
+        # r1 adversary pass 3 A9: the play window the leg can already refuse from the spec alone (Invoke-VenueLeg.ps1 PLAY_WINDOW_TOO_SHORT: under the lowest floor ANY clip admits,
+        # before it generates anything) and the generator's own bound (playback-attr-3-cuda-job.ps1 [ValidateRange(10, 3600)] PlaySeconds), on the leg's own [int] reading (default 25)
+        $ps = 25
+        if ($null -ne $spec.PSObject.Properties['playSeconds']) { $ps = [int]$spec.playSeconds }
+        if ($ps -lt (Get-DvMinPlaySeconds -LowestAnyClip)) { throw "PLAY_WINDOW_TOO_SHORT playSeconds $ps is under $(Get-DvMinPlaySeconds -LowestAnyClip) s, the lowest play window any clip admits (Invoke-VenueLeg refuses it before anything is generated)" }
+        if ($ps -gt 3600) { throw "PLAY_WINDOW_TOO_LONG playSeconds $ps is over 3600 s, the longest play window the playback job generator accepts" }
         $null = Get-DvVisualCaptureRequest -Spec $spec
         $null = Get-DvScaleEvidence -Spec $spec -Backend $be -LogText $null
         $null = Get-DvDisplayEvidence -Spec $spec -LogText $null
@@ -191,9 +244,10 @@ function Get-VenueChainOutputRefusal {
     # (assigned INSIDE the try: `$x = try { <one-element array> }` would unroll it to its one string)
     $specs = [string[]]::new(0)
     try { $specs = [string[]]@(& $full $SpecPaths) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
-    $files = try { & $full $OutputFiles } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
-    $tops = try { & $full $OutputTopDirs } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
-    $deeps = try { & $full $OutputDeepDirs } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
+    $files = [string[]]::new(0); $tops = [string[]]::new(0); $deeps = [string[]]::new(0)   # (r2 adversary A11: assigned inside the try, so an omitted list stays an empty array)
+    try { $files = [string[]]@(& $full $OutputFiles) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
+    try { $tops = [string[]]@(& $full $OutputTopDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
+    try { $deeps = [string[]]@(& $full $OutputDeepDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
     $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
     $sk = $null; $op = $null; $ok = $null; $err = $null
     $rc = [VenueLegSpecNative]::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
@@ -207,9 +261,24 @@ function Get-VenueChainOutputRefusal {
             }
         }
     }
-    [pscustomobject]@{ state = 'OK'; reason = '' }
+    # r2 adversary A1: the specs' identities go back to the caller, which checks every later write of its own against them on the handle it writes through (Write-VenueChainOutput)
+    [pscustomobject]@{ state = 'OK'; reason = ''; specKeys = [string[]]@($sk) }
+}
+
+function Write-VenueChainOutput {
+    <#
+    .SYNOPSIS
+    A chain-owned write (r2 adversary A1): the file is opened first, the OPEN handle's identity is compared with -SpecKeys (Get-VenueChainOutputRefusal's specKeys), and only a
+    handle that is no judged spec is written (-Append, or truncated and written). A name that became a hard link or symlink to a spec after the census is refused on the very handle
+    the write would go through, so no byte of the spec changes. Returns state WRITTEN | REFUSED | FAILED and reason.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [switch]$Append, [AllowEmptyCollection()][string[]]$SpecKeys = @())
+    Initialize-VenueLegSpecNative
+    $e = $null
+    $rc = [VenueLegSpecNative]::WriteChecked($Path, $Text, [bool]$Append, [string[]]@($SpecKeys), [ref]$e)
+    [pscustomobject]@{ state = $(switch ($rc) { 0 { 'WRITTEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e }
 }
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal
+Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput
