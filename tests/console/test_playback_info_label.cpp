@@ -3224,15 +3224,17 @@ TEST(PlaybackInfoLabel, DfCountMainWindowWiring)
     ASSERT_TRUE(sliderRestartAt < userBlockEnd);
     ASSERT_EQ(1, static_cast<int>(slider.count(QStringLiteral("restartDropFrameRunCount"))));
 
-    // a clip load (both open paths) and the session's clear disarm it
+    // a clip load (both open paths) restarts it, armed only while Play stays on (r5 hub ruling, adversary b99b193b A1);
+    // the session's clear disarms it
+    const QString playingRestart = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
     const QString open = functionBody(source, QStringLiteral("int MainWindow::openMlv( QString fileName )"));
-    ASSERT_TRUE(open.contains(QStringLiteral("restartDropFrameRunCount( false );")));
-    const int openRestartAt = open.indexOf(QStringLiteral("restartDropFrameRunCount( false );"));
-    ASSERT_TRUE(openRestartAt > open.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue( 0 );")));
+    ASSERT_EQ(1, static_cast<int>(open.count(playingRestart)));
+    ASSERT_FALSE(open.contains(QStringLiteral("restartDropFrameRunCount( false );")));
+    ASSERT_TRUE(open.indexOf(playingRestart) > open.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue( 0 );")));
     const QString preview = functionBody(source, QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"));
-    ASSERT_TRUE(preview.contains(QStringLiteral("restartDropFrameRunCount( false );")));
-    ASSERT_TRUE(preview.indexOf(QStringLiteral("restartDropFrameRunCount( false );"))
-                > preview.indexOf(QStringLiteral("m_fileLoaded = true;")));
+    ASSERT_EQ(1, static_cast<int>(preview.count(playingRestart)));
+    ASSERT_FALSE(preview.contains(QStringLiteral("restartDropFrameRunCount( false );")));
+    ASSERT_TRUE(preview.indexOf(playingRestart) > preview.indexOf(QStringLiteral("m_fileLoaded = true;")));
     const QString del = functionBody(source, QStringLiteral("void MainWindow::deleteSession()"));
     ASSERT_TRUE(del.contains(QStringLiteral("restartDropFrameRunCount( false );")));
 
