@@ -263,14 +263,27 @@ function Get-LintClauses {
         $weak = [bool]($text -match $WeakNeg)
         # A complement is judged on its own words: being the object of "without" negates nothing here (only the E2 shape exempts a marker).
         $from = if ($sp.NoInherit) { $head } else { $prev }
-        if ((-not $hasVerb -or $sp.Disjunct) -and $from) { $strong = $strong -or $from.Strong; $weak = $weak -or $from.Weak }
+        # r8: NegFrom records that the negation really came from an earlier clause (the clause it came from), so a reader never infers
+        # inheritance from a negation-free lead ("on Bachelor and <name> with no overlay" is Weak by its OWN trailing words).
+        $negFrom = $null
+        # r8: NegAt is where the clause's OWN first negation word starts (sentence index; -1 when it holds none), so a reader can tell a
+        # negation BEFORE a reference (it may govern it) from one after it ("<name> with no overlay" governs only the overlay).
+        $negAt = -1
+        foreach ($negRx in @((Get-LintRegex $StrongNeg), (Get-LintRegex $WeakNeg))) {
+            $nm = $negRx.Match($text)
+            if ($nm.Success -and ($negAt -lt 0 -or $start + $nm.Index -lt $negAt)) { $negAt = $start + $nm.Index }
+        }
+        if ((-not $hasVerb -or $sp.Disjunct) -and $from) {
+            if ($from.Strong -or $from.Weak) { $negFrom = $from }
+            $strong = $strong -or $from.Strong; $weak = $weak -or $from.Weak
+        }
         if ($sp.Contrast) { $head = $prev }
-        $c = [pscustomobject]@{ Start = $start; End = $end; Group = $group; Text = $text; HasVerb = $hasVerb; Strong = $strong; Weak = $weak; Contrast = [bool]$sp.Contrast; Venue = (-not $sp.Contrast) -and [bool]($text -match $VenueQualified) }
+        $c = [pscustomobject]@{ Start = $start; End = $end; Group = $group; Text = $text; HasVerb = $hasVerb; Strong = $strong; Weak = $weak; Contrast = [bool]$sp.Contrast; Venue = (-not $sp.Contrast) -and [bool]($text -match $VenueQualified); NegFrom = $negFrom; NegAt = $negAt }
         $clauses.Add($c)
         $prev = $c
     }
     if ($clauses.Count -eq 0) {
-        $clauses.Add([pscustomobject]@{ Start = 0; End = $Sentence.Length; Group = 0; Text = $Sentence; HasVerb = [bool]($Sentence -match $LaunchVerb); Strong = [bool]($Sentence -match $StrongNeg); Weak = [bool]($Sentence -match $WeakNeg); Contrast = $false; Venue = [bool]($Sentence -match $VenueQualified) })
+        $clauses.Add([pscustomobject]@{ Start = 0; End = $Sentence.Length; Group = 0; Text = $Sentence; HasVerb = [bool]($Sentence -match $LaunchVerb); Strong = [bool]($Sentence -match $StrongNeg); Weak = [bool]($Sentence -match $WeakNeg); Contrast = $false; Venue = [bool]($Sentence -match $VenueQualified); NegFrom = $null; NegAt = -1 })
     }
     return $clauses.ToArray()
 }
@@ -374,9 +387,14 @@ function Test-LocalHostInScope {
         if (-not $started) {
             if ([object]::ReferenceEquals($k, $Clause)) { $started = $true } else { continue }
         }
-        elseif ($k.Contrast -or $k.Strong -or $k.Weak) { continue }
+        elseif ($k.Contrast) { continue }
+        # r8 (adversary pass 18 A1 sibling): a later clause's negation hides a reference only when it can govern it: a prohibition the
+        # clause inherited, or its own negation word BEFORE the reference. "..., and VIRTUAL-TEN with no overlay" negates the overlay.
+        $later = $started -and -not [object]::ReferenceEquals($k, $Clause)
+        $inheritedProhibition = $later -and ($null -ne $k.NegFrom) -and [bool]$k.NegFrom.Strong
         foreach ($pattern in $HostPatterns) {
             foreach ($m in (Get-LintRegex $pattern).Matches($k.Text)) {
+                if ($later -and ($inheritedProhibition -or ($k.NegAt -ge 0 -and $k.NegAt -lt $k.Start + $m.Index))) { continue }
                 if (-not (Test-ContrastLead -Sentence $Sentence -Clause $k -Index ($k.Start + $m.Index))) { return $true }
             }
         }
@@ -1110,14 +1128,27 @@ function Get-LocalPlaybackPromptFindings {
                         if (-not [object]::ReferenceEquals($n, $c)) {
                             $lead = $s.Substring($n.Start, [Math]::Max(0, $named.Index - $n.Start))
                             # r7 (adversary pass 17 A1 on 9d4aa740): a negation in the name's clause exempts only when it GOVERNS the name:
-                            # inherited from an earlier clause (no negation word between the clause start and the name), or the last
+                            # inherited from an earlier clause and governing the marker (r8, below), or the last
                             # negation word before the name is followed by at most a locus preposition and a determiner ("not my <name>",
                             # "never on the <name>"). "on idle and never busy <name>" negates an adjective, not the name, and is refused.
                             # A prohibition that governs the MARKER (inherited, or its word before the marker, as rule 2 reads it) exempts too.
+                            # r8 (adversary pass 18 A1 on a6340c10): "inherited" is the clause split's recorded fact (NegFrom), never "no
+                            # negation word in the lead" -- "on Bachelor and <name> with no overlay" negates the overlay. An inherited negation
+                            # exempts only when it governs the MARKER: a prohibition before it (cNegGoverns below), or a negation word
+                            # standing right before it ("not on Bachelor and <name>"). "with no overlay on Bachelor and <name>" governs nothing.
                             $nNegGoverns = $false
                             if ($n.Strong -or $n.Weak) {
                                 $nNegs = @((Get-LintRegex $strongNeg).Matches($lead)) + @((Get-LintRegex $weakNeg).Matches($lead))
-                                if ($nNegs.Count -eq 0) { $nNegGoverns = $true }
+                                if ($nNegs.Count -eq 0) {
+                                    if ($null -ne $n.NegFrom) {
+                                        $mLead = $s.Substring($c.Start, [Math]::Max(0, $m.Index - $c.Start))
+                                        $mNegs = @((Get-LintRegex $strongNeg).Matches($mLead)) + @((Get-LintRegex $weakNeg).Matches($mLead))
+                                        if ($mNegs.Count -gt 0) {
+                                            $mLastEnd = ($mNegs | ForEach-Object { $_.Index + $_.Length } | Measure-Object -Maximum).Maximum
+                                            $nNegGoverns = $mLead.Substring([int]$mLastEnd) -match '^\W*$'
+                                        }
+                                    }
+                                }
                                 else {
                                     $nLastEnd = ($nNegs | ForEach-Object { $_.Index + $_.Length } | Measure-Object -Maximum).Maximum
                                     $nNegGoverns = $lead.Substring([int]$nLastEnd) -match '^\W*(?:(?:on|at|in|using)\W+)?(?:(?:the|this|my|our|your)\W+)?$'

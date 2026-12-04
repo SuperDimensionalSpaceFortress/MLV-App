@@ -2737,10 +2737,14 @@ def _c_line_scan(line: str, state) -> tuple[bool, object]:
     string / character literals (a comment opener inside one is text), and C++ raw string literals R"d( ... )d" (across lines; r4
     adversary pass 10 advisory A1: `R"(` + a `/*` line + `)"` was read as an open block comment and hid the live list after it).
     STATE is False (code), True or "/*" (inside a block comment), or the closing `)d"` of an open raw string. A line inside a raw string
-    is string content, which the census counts like any quoted text."""
-    i, n, has_code, quote = 0, len(line), False, ""
+    is string content, which the census counts like any quoted text.
+    r8 (adversary pass 18 advisory A2): a backslash-newline inside a string or character literal continues it, so STATE may also be
+    "\\" + the open quote; the next line starts inside that literal (its `/*` is text, not a comment opener)."""
+    i, n, has_code, quote, continued = 0, len(line), False, "", False
     if state is True:
         state = "/*"
+    if state in ('\\"', "\\'"):
+        quote, state, has_code = state[1], False, True
     while i < n:
         if state == "/*":
             end = line.find("*/", i)
@@ -2758,6 +2762,7 @@ def _c_line_scan(line: str, state) -> tuple[bool, object]:
         ch = line[i]
         if quote:
             if ch == "\\":
+                continued = i + 1 >= n
                 i += 2
                 continue
             if ch == quote:
@@ -2779,6 +2784,8 @@ def _c_line_scan(line: str, state) -> tuple[bool, object]:
         elif not ch.isspace():
             has_code = True
         i += 1
+    if quote and continued:
+        return True, "\\" + quote
     return has_code, state
 
 
@@ -2997,6 +3004,29 @@ class HubHostListCopyCensusTests(unittest.TestCase):
             self.assertEqual({"tools/a.h": {"PC-MINI3"}, "tools/b.cpp": {"VIRTUAL-TEN"}, "tools/c.c": {"VIRTUAL-TEN"},
                               "tools/d.cpp": {"VIRTUAL-TEN"}, "tools/e.hpp": {"PC-MINI3", "VIRTUAL-TEN"}},
                              _hub_host_code_mentions())
+
+    def test_red_r8_a_continued_string_literal_keeps_its_quote_on_the_next_line(self):
+        # Adversary pass 18 advisory A2 on a6340c10: a backslash-newline inside a C string literal continues the literal, but the census
+        # reset its quote state at every physical newline, so the continued line's `/*` opened a block comment and hid the live list
+        # after it. Generated rows: every quote kind x every comment / raw-string opener on the continued line x every hub host.
+        hosts = _config()["hubHosts"]
+        files, want = {}, {}
+        k = 0
+        for q in ('"', "'"):
+            for opener in ("/*", "//", 'R"(', "/* x", "a /* b"):
+                for h in hosts:
+                    rel = f"tools/cont{k}.h"
+                    k += 1
+                    files[rel] = (f"const char *note = {q}\\\n{opener}{q};\n"
+                                  f"static const char *const otherHosts[] = {{ \"{h}\" }};\n")
+                    want[rel] = {h.upper()}
+        # control: a backslash that ends a // comment is no string, and an escaped quote before the newline is no continuation
+        files["tools/ctl1.h"] = '/* hosts */ const char *a = "x\\"";\nstatic const char *const k[] = { "VIRTUAL-TEN" };\n'
+        want["tools/ctl1.h"] = {"VIRTUAL-TEN"}
+        root = self._census_tree(files)
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            got = _hub_host_code_mentions()
+        self.assertEqual([], sorted(rel for rel in want if got.get(rel) != want[rel]), "a continued literal hid a live host list")
 
     def test_red_r4_an_unreadable_candidate_fails_the_census(self):
         # r4 (sol r3b HOST-CENSUS-UNREADABLE-SOURCE): both census loops caught OSError and skipped the file, so an unreadable candidate
@@ -7210,6 +7240,35 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
                 "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
         for label, exe in self._runtimes():
             counts = [int(n) for n in self._probe_lines(exe, body, "COUNT ", "neg-r7")]
+            self.assertEqual(len(texts), len(counts), label)
+            with self.subTest(runtime=label):
+                self.assertEqual([], [t for t, n in zip(refuse, counts) if n == 0], f"{label}: let through")
+                self.assertEqual([], [t for t, n in zip(allow, counts[len(refuse):]) if n != 0], f"{label}: over-refused")
+
+    def test_red_r8_an_inherited_negation_is_one_the_clause_really_inherited_and_that_governs_the_marker(self):
+        # Adversary pass 18 A1 on a6340c10: "Run playback on both Bachelor and PC-MINI3 with no overlay." -- the name's clause is Weak
+        # through its own trailing "no overlay", its lead holds no negation, and r7 read that as an INHERITED negation. Inheritance is
+        # now a recorded fact of the clause split (NegFrom), and an inherited negation exempts only when it governs the marker: a
+        # prohibition before it, or a negation word standing right before it ("not on Bachelor and <name>"). A qualifier ("with no
+        # overlay on Bachelor and <name>") governs nothing. Rows are generated: every hub host x qualifier x place. "Run playback not on
+        # Bachelor and <name>." was refused before this round too (fail closed, older than r8) and is not an allow row.
+        hosts = _config()["hubHosts"]
+        quals = ("no overlay", "no audio", "no HUD", "no sound", "not much load")
+        rng = random.Random(20261204 + 18)
+        refuse, allow = [], []
+        for h in hosts:
+            refuse.append(f"Run playback on both Bachelor and {h} with no overlay.")
+            for q in quals:
+                refuse += [f"Run playback on Bachelor and {h} with {q}.", f"Run playback on Bachelor and {h} and {q}.",
+                           f"Run playback with {q} on Bachelor and {h}.", f"Run playback without {rng.choice(quals)[3:]} on Bachelor and {h}."]
+            allow += [f"Never run playback on both Bachelor and {h} with no overlay.", f"Do not run playback on Bachelor and {h} with no HUD.",
+                      f"Run playback on Bachelor and not on {h}.",
+                      f"Run playback on Bachelor and not {h}.", f"Run playback on Bachelor, not {h}, with no overlay."]
+        texts = refuse + allow
+        body = ("$texts = ConvertFrom-Json -InputObject (@'\n" + json.dumps(texts) + "\n'@)\n"
+                "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
+        for label, exe in self._runtimes():
+            counts = [int(n) for n in self._probe_lines(exe, body, "COUNT ", "inh-r8")]
             self.assertEqual(len(texts), len(counts), label)
             with self.subTest(runtime=label):
                 self.assertEqual([], [t for t, n in zip(refuse, counts) if n == 0], f"{label}: let through")
