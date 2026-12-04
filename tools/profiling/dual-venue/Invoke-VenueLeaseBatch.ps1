@@ -591,7 +591,7 @@ $script:ClaimDirOutputDirs = @("$Venue.tickets")
 $script:ClaimDirPath = $(try { [string](Split-Path -Parent (Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir)) } catch { '' })
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 (r1 adversary pass 3 A8, the batch sibling): -SheetCopyDir is a third zone. Invoke-VenueLeg copies a look leg's contact sheet there with -Force as
 # sheet-<legId>-<venue>-<backend>-<flavor>.png, so an input that IS one of those names (or a link of one) would be overwritten after the lease opened.
-$script:SheetCopyDirOutputLeafPatterns = @('^sheet-.+\.png\z')
+$script:SheetCopyDirOutputLeafPatterns = @('^(sheet|strip)-.+\.png\z')   # (r2 adversary pass 2 A2: the visual strip, strip-<legId>-<venue>-<backend>-<commit>-<stamp>.png, too)
 $script:SheetCopyDirPath = $(if ($SheetCopyDir) { try { [string]$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SheetCopyDir) } catch { '' } } else { '' })
 
 function Remove-TrailingSeparator([string]$Path) {
