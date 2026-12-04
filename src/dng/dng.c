@@ -3741,7 +3741,7 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
     dng_refresh_identity(held_fd, &from_volume, &from_file);
     if(!dng_name_is_file(from, from_volume, from_file)) return 2; /* r4: nothing changed */
     const int have_links = held_fd >= 0 && dng_fd_names_and_size(held_fd, &links_before, &held_size) == 0;
-    if(dng_replace_failure_stage == 20 || dng_replace_failure_stage == 27)
+    if(dng_replace_failure_stage == 20 || dng_replace_failure_stage == 27 || dng_replace_failure_stage == 31)
         dng_seam_add_name(from, from); /* test seam: another process takes the name `from` right before the link */
     int linked = link(from, to);
     if(linked != 0 && errno == ENAMETOOLONG)
@@ -3766,7 +3766,7 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
         unsigned long long to_volume = 0, to_file = 0, left_volume = 0, left_file = 0;
         const int to_id = dng_name_identity(to, &to_volume, &to_file);
         if(to_id == 1) return 2; /* r4: another process took the final away again */
-        if(dng_replace_failure_stage == 26 || dng_replace_failure_stage == 27)
+        if(dng_replace_failure_stage == 26 || dng_replace_failure_stage == 27 || dng_replace_failure_stage == 31)
             to_file++; /* test seam: the final reports a file number of its own */
         dng_refresh_identity(held_fd, &from_volume, &from_file);
         const int links_rose = !have_links || dng_fd_names_and_size(held_fd, &links_after, &held_size) != 0
@@ -4041,6 +4041,8 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
         if(id == 1) return 0;  /* gone */
         if(id != 0) return 1;  /* cannot tell */
         if(volume != id_volume || file != id_file) return 0; /* another file's name: never this writer's to remove */
+        if(dng_replace_failure_stage == 32) /* test seam: another process swaps its own file onto the name right now */
+            dng_seam_add_name(path, path);
         int removed;
         if(dng_replace_failure_stage == 16 || dng_replace_failure_stage == 25)
         {

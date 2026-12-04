@@ -755,6 +755,9 @@ std::wstring replaceTestLongPathW(const char *path)
 #endif
 
 int g_replaceTestAddNameCalls = 0;
+/* r7 (adversary 2c37cbc5 A1): the bytes "another process" writes into the file it puts under a taken name (stages 17-24,
+ * 27, 31, 32); nullptr = "other writer's final". Stage 31 gives it the writer's own frame bytes. */
+const char *g_replaceTestOtherBytes = nullptr;
 /* stage 13: whether the rewritten file was still held open (pinned) when its aside name had been removed (Linux only,
  * read from /proc/self/fd; -1 = not checked) */
 int g_replaceTestPinnedAfterRemove = -1;
@@ -799,7 +802,8 @@ void replaceTestAddName(const char *existing, const char *newName)
         if( rename(newName, QFile::encodeName(movedAway).constData()) != 0 ) return;
 #endif
         QFile other(target);
-        if( other.open(QIODevice::NewOnly) ) other.write("other writer's final");
+        if( other.open(QIODevice::NewOnly) )
+            other.write(g_replaceTestOtherBytes ? g_replaceTestOtherBytes : "other writer's final");
         return;
     }
     if( !existing )
@@ -850,9 +854,15 @@ struct ReplaceAddNameHookOn
     {
         g_replaceTestAddNameCalls = 0;
         g_replaceTestPinnedAfterRemove = -1;
+        g_replaceTestOtherBytes = nullptr;
         dngSetReplaceAddNameHookForTesting(replaceTestAddName);
     }
-    ~ReplaceAddNameHookOn() { dngSetReplaceAddNameHookForTesting(nullptr); dngSetReplaceFailureForTesting(0); }
+    ~ReplaceAddNameHookOn()
+    {
+        dngSetReplaceAddNameHookForTesting(nullptr);
+        dngSetReplaceFailureForTesting(0);
+        g_replaceTestOtherBytes = nullptr;
+    }
 };
 }
 
@@ -1387,7 +1397,8 @@ TEST(CdngSequenceExport, AFileSwappedOntoThePartialNameIsNeverPublished)
 
 /* r4 (sol B2, adversary 2d3ca47a A2): the same swap after the last check of the name (seam stage 20). Windows moves the
  * file by its handle, so this writer's file is published, not the other one. POSIX links by name: the final is then read
- * back, the name just created for the other file is removed (that file keeps its own name) and the frame fails. */
+ * back and the frame fails. r7 (adversary 2c37cbc5 A4): the final's name is left on the other file. Nothing shows which
+ * process made it (another writer can publish its own file from that same partial name), so it is never removed. */
 TEST(CdngSequenceExport, AFileSwappedOntoThePartialNameAfterTheCheckIsNeverReportedPublished)
 {
     QTemporaryDir dir;
@@ -1402,7 +1413,7 @@ TEST(CdngSequenceExport, AFileSwappedOntoThePartialNameAfterTheCheckIsNeverRepor
     ASSERT_EQ(0, committed);
 #else
     ASSERT_EQ(1, committed);
-    ASSERT_TRUE(!QFileInfo::exists(freshPath));
+    ASSERT_EQ(std::string("other writer's final"), replaceTestBytes(freshPath));
 #endif
     ASSERT_EQ(std::string("other writer's final"), replaceTestOnlyPartialBytes(dir.path()));
 }
@@ -1507,25 +1518,87 @@ TEST(CdngSequenceExport, AReplaceThatLeavesItsPartialBehindIsNotSuccess)
     ASSERT_EQ(std::string("new frame"), replaceTestOnlyPartialBytes(dir.path()));
 }
 
-/* r5 (opus key3 B1 on 83a8c497): the rule for a final just published by name. Every input is listed: the same number or
- * equal bytes are this file, different bytes are another file, and unreadable bytes need a risen link count together
- * with an unchanged partial name. A different or unreadable number alone never decides. */
+/* r5 (opus key3 B1 on 83a8c497): the rule for a final just published by name. A different or unreadable number alone
+ * never decides. r7 (adversary 2c37cbc5 A1): the third argument is now `attrs_same` (the final's link count, size, mode,
+ * owner and modification time equal the held file's). Equal bytes alone no longer prove this file (another writer's
+ * frame has the same bytes), and unreadable bytes never prove it: the same number, or equal bytes together with equal
+ * attributes and a partial name not shown taken. Every input is listed. */
 TEST(CdngSequenceExport, PublishedFinalOutcomeNeverFailsOnTheFileNumberAlone)
 {
-    ASSERT_EQ(0, dngPublishedFinalOutcome(0, 1, 0, 1)); /* sshfs: a number per name, the link count is always 1 */
-    ASSERT_EQ(0, dngPublishedFinalOutcome(0, 1, 1, 1)); /* SMB noserverino */
-    ASSERT_EQ(0, dngPublishedFinalOutcome(0, -1, 1, 1));
-    ASSERT_EQ(2, dngPublishedFinalOutcome(0, 0, 0, 0)); /* control: another program's file */
-    ASSERT_EQ(2, dngPublishedFinalOutcome(0, 0, 1, 1)); /* control: the final was replaced after the link */
+    ASSERT_EQ(0, dngPublishedFinalOutcome(0, 1, 1, 1));  /* sshfs, SMB noserverino: a number per name, nothing else differs */
+    ASSERT_EQ(0, dngPublishedFinalOutcome(0, 1, 1, -1)); /* a no-replace rename: the partial's name is gone by design */
+    ASSERT_EQ(2, dngPublishedFinalOutcome(0, 0, 0, 0));  /* control: another program's file */
+    ASSERT_EQ(2, dngPublishedFinalOutcome(0, 0, 1, 1));  /* control: the final was replaced after the link */
     for( int number = -1; number <= 1; ++number )
         for( int bytes = -1; bytes <= 1; ++bytes )
-            for( int rose = -1; rose <= 1; ++rose )
+            for( int attrs = -1; attrs <= 1; ++attrs )
                 for( int source = -1; source <= 1; ++source )
                 {
-                    const bool ours = number == 1 || bytes == 1 || ( bytes == -1 && rose == 1 && source == 1 );
-                    ASSERT_EQ(ours ? 0 : 2, dngPublishedFinalOutcome(number, bytes, rose, source));
+                    const bool ours = number == 1 || ( bytes == 1 && attrs == 1 && source != 0 );
+                    ASSERT_EQ(ours ? 0 : 2, dngPublishedFinalOutcome(number, bytes, attrs, source));
                 }
 }
+
+/* r7 (adversary 2c37cbc5 A1, the rows the stage-20/27 tests could not give: their foreign file has other bytes). A foreign
+ * final with the SAME bytes as this writer's frame: an independent file put under the partial's name after its check and
+ * then linked (its link count and the partial's number differ from the held file's), and a final moved away after the
+ * link and replaced by another file (the held file keeps its risen count under the other name). Neither is this writer's
+ * file: before r7 equal bytes alone, or unreadable bytes with a risen count, returned 0 (published). */
+TEST(CdngSequenceExport, AForeignFinalWithTheSameBytesIsNeverReportedPublished)
+{
+    ASSERT_EQ(2, dngPublishedFinalOutcome(0, 1, 0, 0));  /* the foreign file was linked: same bytes, other attributes */
+    ASSERT_EQ(2, dngPublishedFinalOutcome(0, 1, 0, 1));  /* the final replaced after the link by same-bytes file */
+    ASSERT_EQ(2, dngPublishedFinalOutcome(0, 1, 1, 0));  /* the partial's name is another file's now */
+    ASSERT_EQ(2, dngPublishedFinalOutcome(0, -1, 1, 1)); /* the final cannot be read: nothing shows it is this file */
+    ASSERT_EQ(2, dngPublishedFinalOutcome(-1, -1, -1, -1));
+}
+
+#ifndef Q_OS_WIN
+/* r7 (adversary 2c37cbc5 A1): stage 27 with the writer's own bytes (seam stage 31). Another process puts an independent
+ * file holding the same "fresh frame" bytes under the partial's name right before the link, on a drive that gives the
+ * final a number of its own. The frame fails and that file keeps both names; this writer's file is never reported. */
+TEST(CdngSequenceExport, AForeignFileWithTheSameBytesLinkedAsTheFinalIsRefused)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    g_replaceTestOtherBytes = "fresh frame";
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(31);
+    ASSERT_EQ(1, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(freshPath));
+    ASSERT_EQ(std::string("fresh frame"), replaceTestOnlyPartialBytes(dir.path()));
+}
+#endif
+
+#ifdef Q_OS_WIN
+/* r7 (adversary 2c37cbc5 A3): a failed frame's partial is removed, and right after its identity is checked another
+ * process tries to move it away and put its own file under the partial's name (seam stage 32, the hook form of 17/18).
+ * Windows removes the name through the checked handle, opened without delete sharing, so the move cannot happen and no
+ * other file is ever deleted. Before r7 the name was removed by its spelling (_wremove) and the other file was deleted. */
+TEST(CdngSequenceExport, ACleanupNeverRemovesAFileSwappedOntoTheNameAfterItsCheck)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QByteArray freshName = QFile::encodeName(QDir(dir.path()).filePath(QStringLiteral("A_000000.dng")));
+    char *partial = nullptr;
+    FILE *f = dngOpenPartial(freshName.constData(), &partial);
+    ASSERT_TRUE(f != nullptr);
+    const QString partialPath = QFile::decodeName(partial);
+    const QString movedAway = partialPath + QStringLiteral(".moved-away");
+    fputs("draft", f);
+    dngSetReplaceFailureForTesting(32);
+    ASSERT_EQ(1, dngCommitPartial(f, partial, freshName.constData(), 1));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    /* the other process's file, wherever it got one, survives: either it never got the name, or it still has it */
+    if( QFileInfo::exists(movedAway) )
+        ASSERT_EQ(std::string("other writer's final"), replaceTestBytes(partialPath));
+    ASSERT_TRUE(!QFileInfo::exists(movedAway));
+    ASSERT_TRUE(!QFileInfo::exists(partialPath));
+}
+#endif
 
 #ifndef Q_OS_WIN
 /* r5 (opus key3 B1): no other process acts, but the published final reports a file number of its own (seam stage 26, as
