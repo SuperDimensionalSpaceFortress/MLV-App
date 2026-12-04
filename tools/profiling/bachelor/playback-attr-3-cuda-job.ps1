@@ -5228,8 +5228,8 @@ function Get-CorePartitionPlaybackStart([string]$LogText, $LaunchUtcTicks, $Laun
 }
 
 # PURE. r13c (HUB RULING 20261028T0021Z, CP-FEED-START-ANCHOR rule (a)): the feed window's data rows that were sampled at or after the playback
-# start. Each row carries the HWiNFO sampler's own stamp, Date and Time in local time (d.M.yyyy and H:mm:ss with or without .fff, the CSV the
-# adapter writes); it is placed on the job's monotonic clock exactly as the playback start is, at the measured launch's clock pair
+# start. Each row carries the HWiNFO sampler's own stamp, Date and Time in local time (d.M.yyyy and H:m:s with or without .fff, the CSV the
+# adapter writes, minutes and seconds not zero-padded); it is placed on the job's monotonic clock exactly as the playback start is, at the measured launch's clock pair
 # ($Anchor.launchUtcTicks / launchMonoMs), and the comparison is made there: a row counts only at or after $Anchor.startMonoMs plus twice
 # $Anchor.skewMs (the wall clock's measured drift, on each stamp, so a row the drift could have moved past the start is excluded). Every
 # window row was appended before the end read completed ($ReadDoneMs), so a row placed past it (beyond the skew plus $StampResolutionMs) is a
@@ -5249,7 +5249,8 @@ function Select-CorePartitionFeedRowsFromStart([string[]]$Lines, $Anchor, $ReadD
         if ($null -eq $p -or $null -eq $lt -or $lt -le 0 -or $null -eq $lm -or $null -eq $sk -or $sk -lt 0 -or $null -eq $rd) { return & $no 'feed-window-start-unverified' }
         $inv = [Globalization.CultureInfo]::InvariantCulture; $sty = [Globalization.DateTimeStyles]::None
         $tz = $(if ($Zone -is [TimeZoneInfo]) { $Zone } else { [TimeZoneInfo]::Local })
-        $fmt = [string[]]@('d.M.yyyy H:mm:ss', 'd.M.yyyy H:mm:ss.FFFFFFF')
+        # CORE-PARTITION-PKG-FEED-ROW-STAMP-1: the adapter writes minutes and seconds unpadded ('3.12.2026,3:4:5.000'); m and s take one or two digits
+        $fmt = [string[]]@('d.M.yyyy H:m:s', 'd.M.yyyy H:m:s.FFFFFFF')
         $keep = [Collections.Generic.List[string]]::new(); $out = 0; $prevAt = $null
         foreach ($ln in @($Lines)) {
             if ([string]::IsNullOrEmpty($ln)) { continue }
