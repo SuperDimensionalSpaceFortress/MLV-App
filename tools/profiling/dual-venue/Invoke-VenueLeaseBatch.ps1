@@ -281,7 +281,12 @@ param(
     [string]$GuardReadDelay = '',
     # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1: '<n>:<ms>[,<n>:<ms>...]' makes the n-th file-system key lookup of the run (Get-SpecDigestKey's LocateWithin; counted from 1, one per spelled
     # path, as the memo answers every later call) answer <ms> late, so a test can time out one lookup (its bound is 1 s) while the others answer. Offline only: refused with the real um-run.ps1.
-    [string]$SpecDigestKeyDelay = ''
+    [string]$SpecDigestKeyDelay = '',
+    # CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1: a file holding a VIRTUAL clock (whole seconds) that the thermal wait reads instead of the Stopwatch: the probe's duration, the first hot
+    # reading's anchor, the elapsed wait and the gate's now (Get-ThermalClockTs), and whose poll sleep advances it instead of sleeping (Wait-ThermalSleep). The offline fake probe advances it by its
+    # own duration. Real runner overhead (a loaded hosted runner's log append or child start-up) then adds no virtual second, so a test of the cap's arithmetic cannot race it.
+    # Offline only: refused with the real um-run.ps1. Empty (production): the Stopwatch, exactly as before.
+    [string]$ThermalClockSeamFile = ''
 )
 $ErrorActionPreference = 'Stop'
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3 sibling): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`; with Stop it would turn the
@@ -351,6 +356,10 @@ if ($SpecDigestKeyDelay) {
 foreach ($s in @($StagedBuildProbeScript, $ArtifactProbeScript) | Where-Object { $_ }) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { Stop-Usage "no script at '$s'" } }
 $stagedBuildProbe = $(if ($StagedBuildProbeScript) { [scriptblock]::Create([IO.File]::ReadAllText($StagedBuildProbeScript)) } else { $null })
 $artifactProbe = $(if ($ArtifactProbeScript) { [scriptblock]::Create([IO.File]::ReadAllText($ArtifactProbeScript)) } else { $null })
+if ($ThermalClockSeamFile) {
+    if ($umRunIsReal) { Stop-Usage '-ThermalClockSeamFile is an offline test seam: with the real um-run.ps1 the thermal wait is timed on the Stopwatch' }
+    if (-not (Test-Path -LiteralPath $ThermalClockSeamFile -PathType Leaf) -or [IO.File]::ReadAllText($ThermalClockSeamFile).Trim() -cnotmatch '^[0-9]{1,9}\z') { Stop-Usage "-ThermalClockSeamFile '$ThermalClockSeamFile' is not a file holding whole seconds" }
+}
 if ($umRunIsReal -and $GuardReadDelay) { Stop-Usage '-GuardReadDelay is an offline test seam: with the real um-run.ps1 the guard reads are never delayed' }
 $script:guardDelaySeam = $null; $script:lastGuardSeam = $null
 if ($GuardReadDelay) {
@@ -2008,7 +2017,7 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     $captured = @(& $pwshExe @qArgs *>&1 | ForEach-Object { [string]$_ })
     # r6 (adversary r5 A2): the child's result is observed HERE: this is the instant of its reading, taken before the evidence write and the parse below (either can stall on a share,
     # and that time is part of the thermal wait, never left out of it)
-    $code = $LASTEXITCODE; $endTs = [Diagnostics.Stopwatch]::GetTimestamp(); $endUtc = [DateTime]::UtcNow
+    $code = $LASTEXITCODE; $endTs = Get-ThermalClockTs; $endUtc = [DateTime]::UtcNow
     # r6 (merge with #704 r7): the write guard is asked again right before the probe's evidence write, as before every -RunDir write
     if (Test-RunDirWrite $out) { try { Set-Content -LiteralPath $out -Value $captured -Encoding utf8 } catch { L "QUIET_OUT_UNWRITABLE path=$out reason=$($_.Exception.Message -replace '\s+', ' ')" } }
     $lines = $captured
@@ -2271,10 +2280,13 @@ function Test-LegUnpacedCpu($Leg) {
     if ($null -ne $beCanon) { $be = [string]$beCanon }
     Test-VenueUnpacedCpuLeg -Backend $be -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
 }
+# CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1: the ONE clock the thermal wait is timed on. Production: the monotonic Stopwatch. -ThermalClockSeamFile (offline): the virtual seconds in that file.
+function Get-ThermalClockTs { if (-not $ThermalClockSeamFile) { return [Diagnostics.Stopwatch]::GetTimestamp() }; [long]([IO.File]::ReadAllText($ThermalClockSeamFile).Trim()) * [Diagnostics.Stopwatch]::Frequency }
+function Wait-ThermalSleep([int]$Sec) { if (-not $ThermalClockSeamFile) { Start-Sleep -Seconds $Sec; return }; [IO.File]::WriteAllText($ThermalClockSeamFile, [string]([long]([IO.File]::ReadAllText($ThermalClockSeamFile).Trim()) + $Sec)) }
 # r4: whole seconds since the leg's first hot reading in this batch, on the monotonic clock, read NOW (so a site that logs or sleeps reads it again afterwards)
 function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {
     if ($null -eq $Th.firstHotUtc) { return 0 }
-    Get-VenueThermalElapsedSec -FirstHotTimestamp $Th.firstHotTs -NowTimestamp ([Diagnostics.Stopwatch]::GetTimestamp()) -Ceiling:$Ceiling
+    Get-VenueThermalElapsedSec -FirstHotTimestamp $Th.firstHotTs -NowTimestamp (Get-ThermalClockTs) -Ceiling:$Ceiling
 }
 $results =[System.Collections.Generic.List[object]]::new()
 $batches = [System.Collections.Generic.List[object]]::new()
@@ -2943,11 +2955,11 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 }
                 $probeEndUtc = $null; $probeEndTs = 0L
                 if ($expiredBeforeProbe) { $probeSec = 0 } else {
-                $tProbeTs = [Diagnostics.Stopwatch]::GetTimestamp()
+                $tProbeTs = Get-ThermalClockTs
                 $qNew = Invoke-QuietProbe $leg.name "b$('{0:00}' -f $batchNo)-a$attempt" $probeWait $(if ($thermalActive) { $thw } else { $null })
                 if ($qNew.expiredBeforeDispatch) { $expiredBeforeProbe = $true; $probeSec = 0 } else {
                 $q = $qNew
-                $probeSec = [int][Math]::Ceiling([Math]::Max(0.0, ([Diagnostics.Stopwatch]::GetTimestamp() - $tProbeTs) / [double][Diagnostics.Stopwatch]::Frequency))   # adversary r2b A2: monotonic
+                $probeSec = [int][Math]::Ceiling([Math]::Max(0.0, ((Get-ThermalClockTs) - $tProbeTs) / [double][Diagnostics.Stopwatch]::Frequency))   # adversary r2b A2: monotonic
                 if ($q.verdict -ceq 'WRITE_REFUSED' -or $script:RunOutputAliased) { Stop-BatchOnSuppression $b; break }   # r7: the probe's outputs were refused
                 if ($q.verdict -ceq 'CLAIM_LOST') { $b.endReason = 'CLAIM_LOST'; $b.endDetail = "at the probe's launch for leg $($leg.name): $($q.reason)"; L "CLAIM_LOST batch=$batchNo leg=$($leg.name) phase=probe-launch $($q.reason)"; break }
                 # r9 (adversary r9 A2): the lease ended while the probe's guards ran: no probe, the leg goes to the next batch, and that is no budget the lease cannot hold ($launchShort)
@@ -3045,7 +3057,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # runner spent between the probe and here (a stalled log append) is already part of the wait
                 $gFirstUtc = $th.firstHotUtc; $gFirstTs = $th.firstHotTs
                 if ($null -eq $gFirstUtc -and $gateHeat -ceq 'hot' -and $null -ne $probeEndUtc) { $gFirstUtc = $probeEndUtc; $gFirstTs = $probeEndTs }
-                $gs = $(if ($ThermalWaitCapSec -gt 0) { Get-VenueThermalGateStep -Heat $gateHeat -FirstHotUtc $gFirstUtc -NowUtc $(if ($null -ne $gFirstUtc) { Get-VenueThermalNowUtc -FirstHotUtc $gFirstUtc -FirstHotTimestamp $gFirstTs -NowTimestamp ([Diagnostics.Stopwatch]::GetTimestamp()) } else { [DateTime]::UtcNow }) -CapSec $ThermalWaitCapSec } else { [pscustomobject]@{ step = 'RUN'; firstHotUtc = $null; waitSec = 0; remainingSec = 0 } })
+                $gs = $(if ($ThermalWaitCapSec -gt 0) { Get-VenueThermalGateStep -Heat $gateHeat -FirstHotUtc $gFirstUtc -NowUtc $(if ($null -ne $gFirstUtc) { Get-VenueThermalNowUtc -FirstHotUtc $gFirstUtc -FirstHotTimestamp $gFirstTs -NowTimestamp (Get-ThermalClockTs) } else { [DateTime]::UtcNow }) -CapSec $ThermalWaitCapSec } else { [pscustomobject]@{ step = 'RUN'; firstHotUtc = $null; waitSec = 0; remainingSec = 0 } })
                 if ($null -eq $th.firstHotUtc -and $null -ne $gs.firstHotUtc) { $th.firstHotTs = $gFirstTs }
                 $th.firstHotUtc = $gs.firstHotUtc; $th.waitSec = $gs.waitSec
                 # adversary r1 A9 / r1b A2, r3 (Dot B2): a re-probe is started only if the SLOWEST re-probe so far says it can end inside the cap: the sleep is shortened to fit,
@@ -3076,7 +3088,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     # adversary-ec9076a5.json A1: nor past -DeadlineUtc (this card makes a warm unpaced CPU start WAIT where the base saw it as clear): the sleep is cut to the whole seconds left, read now
                     # (after the log writes above), and the loop top then ends the batch DEADLINE instead of the lease being held past it
                     $sleep = [int][Math]::Min([double]$sleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)))
-                    if ($sleep -gt 0) { Start-Sleep -Seconds $sleep }
+                    if ($sleep -gt 0) { Wait-ThermalSleep $sleep }
                     continue
                 }
                 # item 11: the typed start-heat decision of a leg (every leg while the gate is on). A wait that ran out while the leg was still WARM (above the ceiling, not hot by the agent's rule) or UNKNOWN does not

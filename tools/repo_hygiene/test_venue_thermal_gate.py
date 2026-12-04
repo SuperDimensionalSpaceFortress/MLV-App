@@ -46,7 +46,13 @@ def canonical_path(path: str | Path) -> str:
 HEAT_STUB = r"""
 # FAKE_PROBE_SLEEP: seconds this probe call takes (a comma list per call, the last repeats): the probe's own duration, so a later probe can be slower than the earlier ones
 $sleepSpec = @(([string]$env:FAKE_PROBE_SLEEP) -split ',' | Where-Object { $_ })
-if ($sleepSpec.Count -gt 0) { Start-Sleep -Seconds ([int]$sleepSpec[[Math]::Min($n, $sleepSpec.Count - 1)]) }
+# FAKE_THERMAL_CLOCK_FILE (the runner's -ThermalClockSeamFile): the probe's duration is VIRTUAL, added to the runner's thermal clock instead of slept, so real start-up and stalls add nothing to it
+# FAKE_PROBE_STARTUP_SEC: REAL seconds of start-up before the probe (a loaded hosted runner's pwsh child start-up); on the virtual clock it costs no virtual second
+if ($env:FAKE_PROBE_STARTUP_SEC) { Start-Sleep -Seconds ([int]$env:FAKE_PROBE_STARTUP_SEC) }
+if ($sleepSpec.Count -gt 0) {
+    $probeSec = [int]$sleepSpec[[Math]::Min($n, $sleepSpec.Count - 1)]
+    if ($env:FAKE_THERMAL_CLOCK_FILE) { [IO.File]::WriteAllText($env:FAKE_THERMAL_CLOCK_FILE, [string]([long]([IO.File]::ReadAllText($env:FAKE_THERMAL_CLOCK_FILE).Trim()) + $probeSec)) } else { Start-Sleep -Seconds $probeSec }
+}
 $heatSpec = @(([string]$env:FAKE_HEAT) -split ',' | Where-Object { $_ })
 if ($heatSpec.Count -gt 0) {
     $hv = $heatSpec[[Math]::Min($n, $heatSpec.Count - 1)]
@@ -1062,8 +1068,8 @@ class ThermalGateRunnerTests(unittest.TestCase):
     # Cap 11 s, poll 2 s, probes of about 1 s (plus the stub's start-up, which grows on a loaded machine: the cap leaves room for a third probe even then) then one of 7 s: the third probe was predicted to end inside the cap and ends past it.
     SLOW_LATER = dict(FAKE_PROBE_SLEEP="1,1,7")
 
-    def test_dot_p2_a_slower_later_probe_ends_past_the_cap_and_the_skip_names_the_overshoot(self) -> None:
-        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "11", "-ThermalPollSec", "2", "-ThermalRequeueMax", "0", FAKE_HEAT="9", **self.SLOW_LATER)
+    def _scenario_dot_p2_a_skip(self, **load) -> None:
+        r = self.run_batch_virtual([self.specs[0]], "-ThermalWaitCapSec", "11", "-ThermalPollSec", "2", "-ThermalRequeueMax", "0", FAKE_HEAT="9", **self.SLOW_LATER, **load)
         self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
         self.assertEqual([x for x in self.kinds() if x.startswith("LEG:")], [], "a leg still hot after the slow probe is never launched")
         [b] = self.batches()
@@ -1075,15 +1081,67 @@ class ThermalGateRunnerTests(unittest.TestCase):
         self.assertLessEqual(row["thermalWaitOvershootSec"], 7 + 7, row)
         self.assertIn(f"overshootSec={row['thermalWaitOvershootSec']}", self.log())
         self.assertIn("softBudget=cap+oneProbe", self.log())
+        # on the virtual clock the numbers are exact: sleep 2 + probe 1 + sleep 2 + probe 1 + sleep 2 + the 7 s probe = 12 s; one second past the cap
+        self.assertEqual((row["thermalWaitSec"], row["thermalWaitOvershootSec"]), (12, 1), row)
 
-    def test_dot_p2_a_slow_probe_that_reads_clear_runs_the_leg_and_records_the_overshoot(self) -> None:
-        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "11", "-ThermalPollSec", "2", FAKE_HEAT="9,9,0", **self.SLOW_LATER)
+    def test_dot_p2_a_slower_later_probe_ends_past_the_cap_and_the_skip_names_the_overshoot(self) -> None:
+        self._scenario_dot_p2_a_skip()
+
+    def _scenario_dot_p2_a_clear(self, **load) -> None:
+        r = self.run_batch_virtual([self.specs[0]], "-ThermalWaitCapSec", "11", "-ThermalPollSec", "2", FAKE_HEAT="9,9,0", **self.SLOW_LATER, **load)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
         [row] = b["legs"]
         self.assertEqual((row["status"], row["heatAtLaunch"]), ("RAN", "clear"), row)
         self.assertGreater(row["thermalWaitSec"], 11, row)
         self.assertEqual(row["thermalWaitOvershootSec"], row["thermalWaitSec"] - 11, row)
+        self.assertEqual((row["thermalWaitSec"], row["thermalWaitOvershootSec"]), (12, 1), row)
+
+    def test_dot_p2_a_slow_probe_that_reads_clear_runs_the_leg_and_records_the_overshoot(self) -> None:
+        self._scenario_dot_p2_a_clear()
+
+    # The same three scenarios with the overhead of a loaded hosted runner injected as REAL time: a 3 s stall in the runner right after the first probe returns (hosted run 42189604335)
+    # and 3 s of start-up inside every fake probe (hosted run 44063302792). Each scenario must give the same answer: the virtual clock does not count real overhead. The negative control
+    # (test_virtual_thermal_clock_negative_control_the_real_clock_does_count_the_stall) pins that the gate itself still counts a real stall, so the seam is what makes these robust.
+    def test_virtual_thermal_clock_scenarios_are_unmoved_by_real_runner_overhead(self) -> None:
+        for name, scenario in (("dot_b2_a", self._scenario_dot_b2_a), ("dot_p2_a_skip", self._scenario_dot_p2_a_skip), ("dot_p2_a_clear", self._scenario_dot_p2_a_clear)):
+            with self.subTest(scenario=name):
+                tvlb.VenueLeaseBatchRunnerTests.setUp(self)   # a fresh case per scenario (the stall is a patched copy of the runner)
+                scenario(runner_stall_sec=3, probe_startup_sec=3)
+
+    def test_virtual_thermal_clock_negative_control_the_real_clock_does_count_the_stall(self) -> None:
+        # the shipped r4 rule, seen from this card: with NO seam, a 3 s runner stall after the first probe on cap 3 is a typed skip with no cooling attempt (the hosted run 42189604335 shape)
+        self._mirror_with_bad_sidecar(runner_patches=((self.LOG_QUIET_IN_LEASE, f"Start-Sleep -Seconds 3; {self.LOG_QUIET_IN_LEASE}"),))
+        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="1,1")
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        [b] = self.batches()
+        [row] = b["legs"]
+        self.assertEqual(row["status"], "THERMAL_HOT_SKIPPED", row)
+        self.assertGreaterEqual(row["thermalWaitSec"], 3, row)
+        self.assertNotIn(" THERMAL_WAIT leg=", self.log(), "the stall spent the whole cap before the first cooling sleep")
+
+    def test_virtual_thermal_clock_seam_is_offline_only_and_checked(self) -> None:
+        clock = self.case / "thermal-clock.txt"
+        clock.write_text("1000", encoding="ascii")
+        args, e = self.batch_cmd([self.specs[0]], "-ThermalClockSeamFile", str(clock))
+        args[args.index("-UmRunScript") + 1] = str(DV.parent / "um-run.ps1")
+        r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("-ThermalClockSeamFile is an offline test seam", r.stderr)
+        for bad in ("", "soon", "-5", "1.5"):
+            clock.write_text(bad, encoding="ascii")
+            r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(clock))
+            self.assertEqual(r.returncode, 2, f"{bad!r}: " + r.stdout + r.stderr)
+            self.assertIn("is not a file holding whole seconds", r.stderr)
+        r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(self.case / "no-such-clock.txt"))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+    def test_virtual_thermal_clock_without_the_seam_is_the_stopwatch(self) -> None:
+        # production is unchanged: with no seam file the one clock function is the monotonic Stopwatch and the poll sleep is Start-Sleep
+        runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertIn("function Get-ThermalClockTs { if (-not $ThermalClockSeamFile) { return [Diagnostics.Stopwatch]::GetTimestamp() }", runner)
+        self.assertIn("function Wait-ThermalSleep([int]$Sec) { if (-not $ThermalClockSeamFile) { Start-Sleep -Seconds $Sec; return }", runner)
+        self.assertIn("if ($sleep -gt 0) { Wait-ThermalSleep $sleep }\n                    continue", runner, "the thermal poll sleep goes through Wait-ThermalSleep")
 
     def test_adversary_r2b_a1_a_hot_cooldown_probe_during_a_thermal_wait_is_held_to_the_cap(self) -> None:
         # first probe QUIET and hot (the thermal wait starts), every later probe COOLDOWN_UNMET and hot: these used to retry in the lease with no limit, past the cap,
@@ -1124,7 +1182,7 @@ class ThermalGateRunnerTests(unittest.TestCase):
     def test_adversary_r2b2_a2_the_probe_duration_is_timed_on_the_monotonic_clock(self) -> None:
         runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         self.assertNotIn("[DateTime]::UtcNow - $tProbe", runner, "a wall-clock step made probeSec negative and the next sleep too long")
-        self.assertIn("$probeSec = [int][Math]::Ceiling([Math]::Max(0.0, ([Diagnostics.Stopwatch]::GetTimestamp() - $tProbeTs)", runner)
+        self.assertIn("$probeSec = [int][Math]::Ceiling([Math]::Max(0.0, ((Get-ThermalClockTs) - $tProbeTs)", runner)   # Get-ThermalClockTs is the Stopwatch unless the offline seam is given (pinned below)
 
     def test_adversary_r3_a1_a_busy_probe_with_unknown_heat_cannot_sleep_past_the_cap(self) -> None:
         # first probe QUIET and hot (the wait starts), every later probe GATE_BUSY with no heat reading, -ClaimPollSec 25: the busy branch slept the whole 25 s and then
@@ -1137,15 +1195,37 @@ class ThermalGateRunnerTests(unittest.TestCase):
         self.assertLess(row["thermalWaitSec"], 4 + 10, f"the busy sleep must be bounded by the cap (cap + one probe), not ClaimPollSec: {row}")
         self.assertLess(len([x for x in self.kinds() if x.startswith("QUIET")]), 10)
 
-    def test_dot_b2_a_first_probe_longer_than_the_cap_still_gets_a_cooling_attempt(self) -> None:
+    # CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1: the three cap-arithmetic scenarios below are timed on the runner's VIRTUAL thermal clock (-ThermalClockSeamFile): the fake
+    # probe's duration and the poll sleep are virtual seconds, real runner overhead adds none. On the real clock they raced it: hosted run 42189604335 (a 3 s runner stall between the
+    # first probe's return and the gate, cap 3: THERMAL_HOT_SKIPPED waitSec=3 with no THERMAL_WAIT line) and run 44063302792 (probe start-up counted into the slowest re-probe: skipped at
+    # 7 s, never reaching the slow probe). The gate was right both times (a runner stall counts against the cap on purpose: test_adversary_r4_a2_...), the 3 s / 11 s real caps were too thin.
+    # test_virtual_thermal_clock_* below runs each scenario again with the overhead injected as REAL time and requires the same result.
+    LOG_QUIET_IN_LEASE = 'LogBest "QUIET leg=$($leg.name) batch=$batchNo phase=in-lease'
+
+    def run_batch_virtual(self, specs, *extra: str, runner_stall_sec: int = 0, probe_startup_sec: int = 0, **env: str) -> subprocess.CompletedProcess:
+        """run_batch on the virtual thermal clock. runner_stall_sec / probe_startup_sec inject REAL overhead (a stall in the runner right after the probe returns, a start-up inside every fake probe)."""
+        clock = self.case / "thermal-clock.txt"
+        clock.write_text("1000", encoding="ascii")
+        if runner_stall_sec:
+            self._mirror_with_bad_sidecar(runner_patches=((self.LOG_QUIET_IN_LEASE, f"Start-Sleep -Seconds {runner_stall_sec}; {self.LOG_QUIET_IN_LEASE}"),))
+        if probe_startup_sec:
+            env["FAKE_PROBE_STARTUP_SEC"] = str(probe_startup_sec)
+        return self.run_batch(specs, "-ThermalClockSeamFile", str(clock), *extra, FAKE_THERMAL_CLOCK_FILE=str(clock), **env)
+
+    def _scenario_dot_b2_a(self, **load) -> None:
         # the INITIAL probe takes 5 s under cap 3 and reads hot; it used to be charged against the first cooling sleep (sleepFit < 1), so the leg was skipped at once with
         # zero thermal waiting (and, re-queued, again). Now the first hot reading always gets a cooling sleep and a re-probe: that re-probe (1 s) reads clear and the leg runs.
-        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="5,1")
+        r = self.run_batch_virtual([self.specs[0]], "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="5,1", **load)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
         [row] = b["legs"]
         self.assertEqual((row["status"], row["heatAtProbe"], row["heatAtLaunch"], b["thermalWaits"], b["thermalSkips"]), ("RAN", "hot", "clear", 1, 0), row)
         self.assertGreaterEqual(row["thermalWaitSec"], 1, row)
+        # on the virtual clock the numbers are exact: the 5 s first probe is not in the wait, one 1 s cooling sleep and the 1 s re-probe are
+        self.assertEqual((row["thermalWaitSec"], row["thermalWaitOvershootSec"]), (2, 0), row)
+
+    def test_dot_b2_a_first_probe_longer_than_the_cap_still_gets_a_cooling_attempt(self) -> None:
+        self._scenario_dot_b2_a()
 
     def test_r6p2_a2_every_launched_row_keeps_the_heat_read_before_its_wait(self) -> None:
         # adversary r6 A2 on dd425d1d: a leg that waited hot, cooled, launched and then failed (LEG_FAILED), or was re-tried (RETRY), recorded no heatAtProbe, so the history fell back to
