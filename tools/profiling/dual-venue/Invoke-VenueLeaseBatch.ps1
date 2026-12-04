@@ -316,9 +316,18 @@ if (-not $QuietScript) { $QuietScript = Join-Path $here 'Wait-VenueQuiet.ps1' }
 if (-not $LegScript) { $LegScript = Join-Path $here 'Invoke-VenueLeg.ps1' }
 if (-not $UmRunScript) { $UmRunScript = Join-Path $here '..\um-run.ps1' }
 foreach ($s in $QuietScript, $LegScript, $UmRunScript) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { Stop-Usage "no script at '$s'" } }
+# CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1 r2 (Grok CoS G2): ONE identity rule for every production script an offline seam is judged against. A script IS the production one
+# when it is at the production path or holds the production bytes (a byte-identical copy elsewhere, a short-name or link spelling); a path compare alone let such a copy through.
+# -FailClosed: a supplied script whose bytes cannot be read is not proven a stub, so it counts as production (the seam guards use it; the caps rule keeps its earlier reading).
+function Test-IsProductionScript([string]$Path, [string]$ProductionPath, [switch]$FailClosed) {
+    $prod = [IO.Path]::GetFullPath($ProductionPath)
+    if ([IO.Path]::GetFullPath($Path) -ieq $prod) { return $true }
+    if (-not (Test-Path -LiteralPath $prod -PathType Leaf)) { return $false }
+    try { return ((Get-FileHash -LiteralPath $Path -ErrorAction Stop).Hash -ceq (Get-FileHash -LiteralPath $prod -ErrorAction Stop).Hash) } catch { return [bool]$FailClosed }
+}
 # The caps hold against the real um-run.ps1 (by path or by content): only an offline stub may shorten the cooldown or the budget window.
 $realUmRun = [IO.Path]::GetFullPath((Join-Path $here '..\um-run.ps1'))
-$umRunIsReal = ([IO.Path]::GetFullPath($UmRunScript) -ieq $realUmRun) -or ((Test-Path -LiteralPath $realUmRun -PathType Leaf) -and (Get-FileHash -LiteralPath $UmRunScript).Hash -ceq (Get-FileHash -LiteralPath $realUmRun).Hash)
+$umRunIsReal = Test-IsProductionScript -Path $UmRunScript -ProductionPath $realUmRun
 if ($umRunIsReal -and $LeaseBudgetWindowSec -lt 10800) {
     Stop-Usage "LEASE_CAP_RELAXED -LeaseBudgetWindowSec $LeaseBudgetWindowSec is looser than Bachelor's 10800 s window"
 }
@@ -359,8 +368,9 @@ $artifactProbe = $(if ($ArtifactProbeScript) { [scriptblock]::Create([IO.File]::
 if ($ThermalClockSeamFile) {
     if ($umRunIsReal) { Stop-Usage '-ThermalClockSeamFile is an offline test seam: with the real um-run.ps1 the thermal wait is timed on the Stopwatch' }
     # adversary pass 1 A3: a stub um-run alone is not proof of an offline run (a copy of the real one with a blank line hashes differently), so the quiet probe and the leg script must be
-    # supplied too and be neither of the production ones: a live submission never reaches this seam
-    if (-not $PSBoundParameters.ContainsKey('QuietScript') -or -not $PSBoundParameters.ContainsKey('LegScript') -or [IO.Path]::GetFullPath($QuietScript) -ieq [IO.Path]::GetFullPath((Join-Path $here 'Wait-VenueQuiet.ps1')) -or [IO.Path]::GetFullPath($LegScript) -ieq [IO.Path]::GetFullPath((Join-Path $here 'Invoke-VenueLeg.ps1'))) { Stop-Usage '-ThermalClockSeamFile is an offline test seam: it needs a stub -QuietScript and a stub -LegScript (a live submission uses the Stopwatch)' }
+    # supplied too and be neither of the production ones: a live submission never reaches this seam. r2 (Grok CoS G2): "neither" is judged by CONTENT as well as path
+    # (Test-IsProductionScript), so byte-identical copies of the production probe or leg at another path are refused too
+    if (-not $PSBoundParameters.ContainsKey('QuietScript') -or -not $PSBoundParameters.ContainsKey('LegScript') -or (Test-IsProductionScript -Path $QuietScript -ProductionPath (Join-Path $here 'Wait-VenueQuiet.ps1') -FailClosed) -or (Test-IsProductionScript -Path $LegScript -ProductionPath (Join-Path $here 'Invoke-VenueLeg.ps1') -FailClosed)) { Stop-Usage '-ThermalClockSeamFile is an offline test seam: it needs a stub -QuietScript and a stub -LegScript (a live submission uses the Stopwatch)' }
     # adversary pass 1 A8 / A1: ONE resolved spelling of the clock file (Test-Path and the .NET calls resolve a relative path against different directories), read once here so an unreadable file
     # is the typed usage refusal, and never inside -RunDir (the runner's receipts and logs live there: a clock file there would be a write the run-dir guard never asked about)
     $clockText = $null

@@ -1172,6 +1172,38 @@ class ThermalGateRunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("is not a file holding whole seconds", r.stderr)
 
+    def test_virtual_thermal_clock_grok_g2_byte_identical_copies_of_the_production_probe_or_leg_are_refused(self) -> None:
+        # Grok CoS G2 (PR 1002): the A3 guard compared PATHS, so byte-identical copies of Wait-VenueQuiet.ps1 / Invoke-VenueLeg.ps1 at another path, with a stub um-run that hashes
+        # differently, passed and would be a live batch on a virtual clock (Wait-ThermalSleep never sleeps). The guard compares CONTENT: either copy alone, or both, is refused.
+        clock = self.case / "thermal-clock.txt"
+        clock.write_text("1000", encoding="ascii")
+        copies = self.case / "prod-copies"
+        copies.mkdir(parents=True, exist_ok=True)
+        quiet_copy = copies / "Wait-VenueQuiet.ps1"
+        leg_copy = copies / "Invoke-VenueLeg.ps1"
+        quiet_copy.write_bytes(QUIET.read_bytes())
+        leg_copy.write_bytes((DV / "Invoke-VenueLeg.ps1").read_bytes())
+        args, e = self.batch_cmd([self.specs[0]], "-ThermalClockSeamFile", str(clock))
+        for name, swaps in (("quiet copy", (("-QuietScript", quiet_copy),)), ("leg copy", (("-LegScript", leg_copy),)),
+                            ("both copies", (("-QuietScript", quiet_copy), ("-LegScript", leg_copy)))):
+            with self.subTest(case=name):
+                a = list(args)
+                for flag, path in swaps:
+                    a[a.index(flag) + 1] = str(path)
+                r = subprocess.run(a, capture_output=True, text=True, timeout=120, env=e)
+                self.assertEqual(r.returncode, 2, f"{name}: " + r.stdout + r.stderr)
+                self.assertIn("-ThermalClockSeamFile is an offline test seam: it needs a stub -QuietScript and a stub -LegScript", r.stderr)
+        # the content check is exact, not a name match: the stubs themselves, even when renamed to the production leaf names, still run the seam
+        stub_dir = self.case / "renamed-stubs"
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        a = list(args)
+        for flag, leaf in (("-QuietScript", "Wait-VenueQuiet.ps1"), ("-LegScript", "Invoke-VenueLeg.ps1")):
+            renamed = stub_dir / leaf
+            renamed.write_bytes(Path(a[a.index(flag) + 1]).read_bytes())
+            a[a.index(flag) + 1] = str(renamed)
+        r = subprocess.run(a, capture_output=True, text=True, timeout=300, env=e)
+        self.assertNotIn("-ThermalClockSeamFile is an offline test seam", r.stderr, r.stdout + r.stderr)
+
     def test_virtual_thermal_clock_adversary_pass1_a4_a_callers_alias_never_replaces_the_runners_clock(self) -> None:
         # a caller scope that aliases the clock function to a constant 0 (and the sleep to Write-Output) must not freeze the production clock: with the seam omitted the runner reads the
         # Stopwatch off the function drive, so the 3 s stall after the first probe on cap 3 is still the typed skip with no cooling attempt (as in the negative control above)
