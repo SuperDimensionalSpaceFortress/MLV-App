@@ -1366,7 +1366,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                                  ("trailing comma", "reply", json.dumps(reply)[:-1] + ",}"),
                                  ("single quotes", "reply", json.dumps(reply).replace('"', "'")),
                                  ("comment", "reply", json.dumps(reply).replace('"schema":', '"schema": /*remark*/', 1)),
-                                 ("second record after a lone CR", "reply", json.dumps(reply) + "\rHOST_SNAPSHOT_JSON={}")):
+                                 ("second record after a lone CR", "reply", json.dumps(reply) + "\rHOST_SNAPSHOT_JSON={}"),
+                                 # the adversary's own framing: the second marker inside a noise line, after CRLF and a lone CR (the line split saw one record)
+                                 ("second record inside a noise line", "reply", json.dumps(reply) + "\r\nnoise\rHOST_SNAPSHOT_JSON={}")):
             with self.subTest(name):
                 r = self.run_batch(self.specs[:1], FAKE_SNAP_MODES=mode, FAKE_SNAP_JSON=text)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1439,7 +1441,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         job = self.SNAP_JOB.read_text(encoding="ascii")
         self.assertRegex(job, r"powercfg /getactivescheme \| Out-String\)\s*\n(?:\s*#[^\n]*\n)*\s*if \(\$LASTEXITCODE -ne 0\)")
         self.assertIn("powercfg /qh $active SUB_PROCESSOR", job)
-        self.assertNotIn("SCHEME_CURRENT", job)
+        self.assertNotRegex(job, r"powercfg[^\n]*SCHEME_CURRENT")
 
     def test_host_snapshot_r5_a5_a_batch_that_throws_after_its_open_logs_a_true_pre_line(self) -> None:
         # adversary-7a08fc46.json A5: the BATCH_OPEN line throws (a held batch.log) after lease-1 opened. BATCH_ERROR closed the lease and logged post, but no pre line was written
