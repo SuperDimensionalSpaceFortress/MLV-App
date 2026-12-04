@@ -708,7 +708,12 @@ function Invoke-UmRun([string]$Step, [string]$JobFile, [string[]]$Side, [string]
     # r5 (Grok G5): r4's placement-stall refusal means the share stalled through every re-derivation and the drop rolled its claim back, the job never visible.
     # That is the share not answering in time with nothing submitted, so SHARE_UNREACHABLE, never the step's generic failure.
     if ($msg -match '^UMRUN_NOT_AFTER_PLACEMENT_STALL') { Stop-Nightly 'SHARE_UNREACHABLE' "um-run $Step ($JobId): the share stalled while the job was being placed; the job was never made visible, nothing was submitted ($msg)" }
-    $last = $(if ($msg) { $msg } else { Get-LastLine ($c.out + "`n" + $c.err) '\S' })
+    # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1: the drop's other two typed share-side refusals. Every throw of both sits before the job's own rename (its
+    # catch rolls the claim back), so the job was never visible and nothing was submitted: the share refusing or tearing the job's metadata is
+    # SHARE_UNREACHABLE like the placement stall, not the step's generic failure.
+    if ($msg -match '^UMRUN_MOVE_ACCESS_DENIED') { Stop-Nightly 'SHARE_UNREACHABLE' "um-run $Step ($JobId): the share refused the job's metadata move; the job was never made visible, nothing was submitted ($msg)" }
+    if ($msg -match '^UMRUN_JOB_METADATA_VERIFY_FAILED') { Stop-Nightly 'SHARE_UNREACHABLE' "um-run $Step ($JobId): the share did not hold the job's metadata intact; the job was never made visible, nothing was submitted ($msg)" }
+    $last =$(if ($msg) { $msg } else { Get-LastLine ($c.out + "`n" + $c.err) '\S' })
     Stop-Nightly $FailToken "um-run $Step ($JobId) exit $($c.exit): $(if ($last) { ([string]$last).Trim() })"
 }
 

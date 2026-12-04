@@ -160,7 +160,7 @@ exit 0
 """
 
 # um-run.ps1 stand-in: the agent is simulated in-process. A JobId whose outbox result exists is refused exactly as UmRunDrop refuses it (UMRUN_JOBID_IN_USE).
-# FAKE_UMRUN_<DLLPAIR|STAGE|SMOKE>: ok (default) | unresolved | retracted | fail | wrongcache (stage only: STAGE_OK, but the cache keeps other bytes) | inuse | inuse-all.
+# FAKE_UMRUN_<DLLPAIR|STAGE|SMOKE>: ok (default) | unresolved | retracted | fail | wrongcache (stage only: STAGE_OK, but the cache keeps other bytes) | inuse | inuse-all | movedenied | metaverify.
 # The line also records the other two waits, the notAfterUtc the drop would write (LEASE-NOT-AFTER-SINGLE-LEG-SUBMITTERS-1; empty = none) and when it was
 # called. LEASE-NOT-AFTER-SUBMITTER-DEADLINE-TIMING-1 r2: for the drop-relative form it computes that value the way UmRunDrop.psm1 does, min(now + budget,
 # cap), refusing a passed cap (UMRUN_NOT_AFTER_CAP_PASSED, also forced by FAKE_UMRUN_<kind>=cappassed), and records the budget and cap it was handed.
@@ -199,6 +199,8 @@ if ($mode -eq 'unresolved') { throw "UNRESOLVED: $JobId was claimed by the agent
 if ($mode -eq 'retracted') { throw "RETRACTED: $JobId reached its queue wait ceiling (fixture); not a failure, retry with a new -JobId if desired" }
 if ($mode -eq 'cappassed') { throw "UMRUN_NOT_AFTER_CAP_PASSED -NotAfterCapUtc '$NotAfterCapUtc' is not later than now (fixture); nothing was placed" }
 if ($mode -eq 'placementstall') { throw "UMRUN_NOT_AFTER_PLACEMENT_STALL 300 s passed between the not-after clock read and the job's rename, more than 15 s on each of 4 reads (fixture); the job was not made visible" }
+if ($mode -eq 'movedenied') { throw "UMRUN_MOVE_ACCESS_DENIED source=$ScriptPath.repub destination=$AgentShare\inbox\$JobId.meta.json attempts=6 cause=another handle holds the destination open probe=OPEN_SHARING_VIOLATION (fixture)" }
+if ($mode -eq 'metaverify') { throw "UMRUN_JOB_METADATA_VERIFY_FAILED $JobId.meta.json did not round-trip to the share (not-after re-publish) (fixture)" }
 $code = 0
 if ($mode -eq 'fail') { $code = 5; $out = 'RESULT=STAGE_FAILED STEP=fixture EXIT=5' }
 elseif ($kind -eq 'DLLPAIR') {
@@ -605,6 +607,23 @@ class VenueStageNightlyTests(unittest.TestCase):
         self.assert_exit(p, "SHARE_UNREACHABLE")
         self.assertIn("the share stalled while the job was being placed; the job was never made visible, nothing was submitted", p.stdout + p.stderr)
         self.assertIn("UMRUN_NOT_AFTER_PLACEMENT_STALL", p.stdout + p.stderr)
+
+    def test_a_move_the_drop_refuses_after_its_retries_is_a_typed_nothing_submitted_exit(self) -> None:
+        # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1: UMRUN_MOVE_ACCESS_DENIED (UmRunDrop's not-after re-publish Move, refused past its retry budget) is thrown before the
+        # job's own rename, so the job was never visible: SHARE_UNREACHABLE like the placement stall, never the step's generic failure (STAGE_FAILED)
+        p = self.run_driver(env={"FAKE_UMRUN_STAGE": "movedenied"})
+        self.assert_exit(p, "SHARE_UNREACHABLE")
+        self.assertIn("the share refused the job's metadata move; the job was never made visible, nothing was submitted", p.stdout + p.stderr)
+        self.assertIn("UMRUN_MOVE_ACCESS_DENIED", p.stdout + p.stderr)
+        self.assertIn("cause=another handle", p.stdout + p.stderr)
+
+    def test_job_metadata_the_drop_could_not_verify_is_a_typed_nothing_submitted_exit(self) -> None:
+        # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1: UMRUN_JOB_METADATA_VERIFY_FAILED (the meta.json did not round-trip, or its re-publish temporary changed) is thrown
+        # before the job's own rename too: SHARE_UNREACHABLE with the job never visible, never the step's generic failure
+        p = self.run_driver(env={"FAKE_UMRUN_STAGE": "metaverify"})
+        self.assert_exit(p, "SHARE_UNREACHABLE")
+        self.assertIn("the share did not hold the job's metadata intact; the job was never made visible, nothing was submitted", p.stdout + p.stderr)
+        self.assertIn("UMRUN_JOB_METADATA_VERIFY_FAILED", p.stdout + p.stderr)
 
     # ---------------------------------------------------------------- the owner-footage gate: side files are the build package, never anything else
     def test_side_files_are_only_this_shas_build_package_under_the_build_root(self) -> None:
