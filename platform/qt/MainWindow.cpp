@@ -49,6 +49,7 @@ extern "C" {
 #include <QPushButton>
 #include <QShortcut>
 #include <QSpinBox>
+#include <QLineEdit>
 #include <QThread>
 #include <QTime>
 #include <QByteArray>
@@ -14219,6 +14220,16 @@ void MainWindow::initGui( void )
              {
                  restartDropFrameRunCount( ui->actionPlay->isChecked() );
              } );
+    // r4 (adversary 4ecca9af A1): text typed or pasted over a Cut box with the same number sends no valueChanged. textEdited is sent
+    // for every user edit, and never for a programmatic set.
+    for( QSpinBox *cutBox : { ui->spinBoxCutIn, ui->spinBoxCutOut } )
+    {
+        if( QLineEdit *cutEdit = cutBox->findChild<QLineEdit *>() )
+            connect( cutEdit, &QLineEdit::textEdited, this, [this]( const QString & )
+                     {
+                         if( m_fileLoaded ) restartDropFrameRunCount( ui->actionPlay->isChecked() );
+                     } );
+    }
 
     const QString phase3Tooltip = tr(
         "Experimental Phase 3 pipeline parallelism. Falls back to serial "
