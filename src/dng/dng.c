@@ -4068,6 +4068,21 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
  * while its name was on the damaged file. Now the final's name is asked again after every take-away, and only an answer
  * that it is off this file (absent, or another file) ends with 0; at most 8 tries, then 1. r3 (A2): the aside's removal
  * is checked (dng_remove_name_of_file); while the aside still names this file the answer is 1. */
+/* r6 (adversary 2c37cbc5 A2): how many names the pinned file `held` has (POSIX a descriptor, Windows a HANDLE), read on
+ * the pin; -1 when there is no pin or it cannot be read */
+static long dng_held_file_names(intptr_t held)
+{
+#if defined(_WIN32) || defined(__WIN32)
+    BY_HANDLE_FILE_INFORMATION info;
+    if(held == (intptr_t)INVALID_HANDLE_VALUE || !GetFileInformationByHandle((HANDLE)held, &info)) return -1;
+    return (long)info.nNumberOfLinks;
+#else
+    struct stat st;
+    if(held < 0 || fstat((int)held, &st) != 0) return -1;
+    return (long)st.st_nlink;
+#endif
+}
+
 static int dng_take_final_name_off_file(const char * dng_filename, const char * aside, unsigned long long id_volume,
                                         unsigned long long id_file, intptr_t held, int * was_this_file)
 {
@@ -4081,7 +4096,11 @@ static int dng_take_final_name_off_file(const char * dng_filename, const char * 
         const int final_id = dng_name_identity(dng_filename, &final_volume, &final_file);
         if(final_id == 1) return 0;  /* no final */
         if(final_id != 0) return 1;  /* cannot tell */
-        if(final_volume != id_volume || final_file != id_file) return 0; /* another file: another writer's final */
+        if(dng_replace_failure_stage == 30) final_file += 1; /* test seam: the final's name reports a number of its own */
+        /* r6 (adversary 2c37cbc5 A2): a different number is not proof on a drive that numbers each name (sshfs, SMB
+         * noserverino): the final's name can still be on this file. It is shown off only while this file has no name left
+         * (its aside name was removed, checked, before this call), so no name of it can be the final's; otherwise 1 */
+        if(final_volume != id_volume || final_file != id_file) return dng_held_file_names(held) == 0 ? 0 : 1;
         *was_this_file = 1;
         if(dng_replace_failure_stage == 12) return 1; /* test seam: the name cannot be taken away */
         if(dng_replace_failure_stage == 14 && attempt == 0) /* test seam: another writer publishes its final here */
@@ -4410,14 +4429,14 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
                || dng_replace_failure_stage == 9 || dng_replace_failure_stage == 11
                || dng_replace_failure_stage == 13 || dng_replace_failure_stage == 14
                || dng_replace_failure_stage == 15 || dng_replace_failure_stage == 16
-               || dng_replace_failure_stage == 17 || dng_replace_failure_stage == 29
+               || dng_replace_failure_stage == 17 || dng_replace_failure_stage == 29 || dng_replace_failure_stage == 30
                || dng_write_all(fd, buffer, got) != 0)
                 failed = 1;
         }
         free(buffer);
         /* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A3): the names again, after the last write (above); r1
          * (adversary 550fbb1f A2): after a failed copy too, so a late name is never reported as a generic failure */
-        if(dng_replace_failure_stage == 8 || dng_replace_failure_stage == 12)
+        if(dng_replace_failure_stage == 8 || dng_replace_failure_stage == 12 || dng_replace_failure_stage == 30)
             dng_seam_add_name(aside, dng_filename); /* test seam: linked back */
         long links_after = -1;
         long long size_after = -1;

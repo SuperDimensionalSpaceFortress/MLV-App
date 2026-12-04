@@ -1594,6 +1594,26 @@ TEST(CdngSequenceExport, ATakeAwayWhoseOwnMoveChangesTheFileNumberStillRemovesTh
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
 
+/* r6 (adversary 2c37cbc5 A2): a write fails and the final's name is linked back onto the damaged file before the names
+ * are counted again (the count is 2, so the commit would give the typed "final removed"), on a drive that gives each name a number of its own (seam stage 30: the final's name reads one more
+ * than the held file). A different number is not proof that the final is another writer's while the held file still
+ * has a name, so the take-away cannot show the final off this file: the frame fails with the generic 1, never the typed
+ * "final removed", and the final's name is still there. Before r6 the different number alone ended the take-away with
+ * the typed refusal while the final named the damaged file. */
+TEST(CdngSequenceExport, AFinalNameWithANumberOfItsOwnIsNotReportedRemoved)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(30);
+    ASSERT_EQ(1, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_TRUE(QFileInfo::exists(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
 namespace {
 /* r4 (B1 of all three keys on 2d3ca47a): the static functions of a C source that are called above their first declaration
  * as one platform compiles it. `windows` picks which side of an `#if _WIN32` style block counts; any other condition
