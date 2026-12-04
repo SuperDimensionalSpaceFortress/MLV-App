@@ -6223,12 +6223,18 @@ function Get-DvRenderPipeMarkerState {
     # literal is kept as it is.)
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r1b, adversary f9c7db4f A1: a block comment becomes exactly ONE space, its newlines included, as translation phase 3 does;
     # keeping them split '#define /*<newline>*/ MACRO' into two lines and read a live macro as absent, and made a '#' after other tokens of its logical line a directive)
-    $code = [regex]::Replace($code, '(?s)(?<s>"(?:\\.|[^"\\\r\n])*"|''(?:\\.|[^''\\\r\n])*'')|//[^\r\n]*|/\*.*?\*/', {
+    # (r8, adversary fc206aa1 A1: '#define NOTE "/*' then a live define then '// */' -- an unterminated literal, which GCC lexes to the end of its line so the '/*' opens
+    # nothing -- matched no literal here, and the apparent block comment erased the live define. HUB RULING r8: a header readable two ways is 'undecidable'; so a quote
+    # that opens no complete literal on its line, outside a comment, makes the header 'undecidable' instead of a new lexing rule)
+    $loneQuote = [ref]$false
+    $code = [regex]::Replace($code, '(?s)(?<s>"(?:\\.|[^"\\\r\n])*"|''(?:\\.|[^''\\\r\n])*'')|(?<u>["''])|//[^\r\n]*|/\*.*?\*/', {
             param($mm)
+            if ($mm.Groups['u'].Success) { $loneQuote.Value = $true; return $mm.Value }
             if ($mm.Groups['s'].Success) { return $mm.Value }
             if ($mm.Value.StartsWith('//', [StringComparison]::Ordinal)) { return '' }
             return ' '
         })
+    if ($loneQuote.Value) { return 'undecidable' }
     $directives = [System.Collections.Generic.List[object]]::new()
     # (r3, adversary 4cd5d57c A2: a macro name ends where the C identifier ends, and GCC continues an identifier with '$', a UCN (\uXXXX, \UXXXXXXXX) or any
     # extended character, so '#undef MACROé' is another macro and never clears MACRO; the include-guard match reads the same boundary)

@@ -6594,6 +6594,51 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         self.assertEqual(got[3]["metrics"]["dualIsoActiveFrames"], 480, got[3])
         self.assertIs(got[3]["metrics"]["dualIsoClassAgrees"], True, got[3])
 
+    def test_s8_adversary_fc206aa1_a1_an_unterminated_literal_makes_the_header_undecidable(self) -> None:
+        """adversary r8 fc206aa1 A1: '#define NOTE "/*', a live define, '// */' read 'undefined' -- the unterminated literal matched no literal, so the apparent block
+        comment erased the live define -- though gcc lexes the literal to the end of its line and keeps the macro. HUB RULING r8: a quote that opens no complete
+        literal on its line, outside a comment, makes the header 'undecidable' (the caller's 'unknown'). Rows for the three macros and a single quote; controls: a
+        quote inside a comment or a complete literal stays decided.
+        Property (FIX-ROUND-CLASS-SWEEP-1 item 4): 40 seeded headers mixing define / undef / comment / literal fragments with one stray quote, against
+        `gcc -E -dM -std=c99`: the reader is gcc's answer or 'undecidable'."""
+        import random
+        macros = ("MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED", "MLV_STAGE_EXPORT_PIPE_WRITE", "MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER")
+        cases = []
+        for mac in macros:
+            cases += [{"name": f"a1_double_{mac}", "macro": mac, "text": f'#define NOTE "/*\n#define {mac} "x"\n// */\n', "want": "undecidable"},
+                      {"name": f"a1_single_{mac}", "macro": mac, "text": f"#define NOTE '/*\n#define {mac} \"x\"\n// */\n", "want": "undecidable"},
+                      {"name": f"control_quote_in_comment_{mac}", "macro": mac, "text": f'// don\'t "\n#define {mac} "x"\n/* it\'s */\n', "want": "defined"},
+                      {"name": f"control_complete_literal_{mac}", "macro": mac, "text": f'#define NOTE "/*"\n#define {mac} "x"\n// */\n', "want": "defined"}]
+        dual = macros[0]
+        rng = random.Random(202612049)
+        frags = [f'#define {dual} "m"\n', f"#undef {dual}\n", "/* c */\n", "// */\n", '#define NOTE "/*"\n', "/*\n", "*/\n", "int dve;\n"]
+        prop = []
+        for i in range(40):
+            parts = [rng.choice(frags) for _ in range(rng.randint(2, 6))]
+            j = rng.randrange(len(parts))
+            parts[j] = parts[j].rstrip("\n") + rng.choice(['"', "'", ' "/*', " '/*"]) + "\n"
+            prop.append({"name": f"q{i:02d}", "macro": dual, "text": "".join(parts)})
+        gcc = shutil.which("gcc")
+        if gcc:
+            for c in prop + cases[:1]:
+                out = subprocess.run([gcc, "-E", "-dM", "-std=c99", "-x", "c", "-"], input=c["text"].encode(), capture_output=True)
+                if out.returncode == 0:
+                    c["gcc"] = "defined" if re.search(rf"^#define {c['macro']}(?![A-Za-z0-9_$])", out.stdout.decode("latin-1"), re.M) else "undefined"
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases + prop), encoding="utf-8")
+            proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n"
+                                      "foreach ($c in (Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json)) {\n"
+                                      "    $o[$c.name] = & $m { param($t, $mac) Get-DvRenderPipeMarkerState -Text $t -Macro $mac } ([string]$c.text) ([string]$c.macro)\n"
+                                      "}\n$o | ConvertTo-Json -Compress", DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual({c["name"]: got[c["name"]] for c in cases}, {c["name"]: c["want"] for c in cases})
+        if gcc:
+            self.assertEqual(cases[0].get("gcc"), "defined", "gcc no longer keeps the macro after an unterminated literal, so the adversary row proves nothing")
+        for c in prop:
+            allowed = {"undecidable", c["gcc"]} if "gcc" in c else {"undecidable", "defined", "undefined"}
+            self.assertIn(got[c["name"]], allowed, f"{c['name']}: the reader decided against gcc: {c['text']!r}")
+
     # ---- r2: adversary r1b 1d41caaa A1 (hub ruling 20261202T1848Z option (a)): the earlier-decode set-aside applies only to a log that carries the applied signal
     S2_BASE_READER = "97f01e8b06668c5b7cc5a9edca686002cea14192"   # the PR base: the reader before this card, which has no earlier-decode logic at all
     S2_PIPE_BUILD = "38b985f0b6ec91d5ebf583bf362740f067bc66e7"    # EXPORT-RENDER-PIPE-TIMING-1 r1: a build that writes the pipe stages and no applied signal
