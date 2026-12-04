@@ -372,6 +372,61 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertIsNotNone(m, out)
         self.assertLess(float(m.group(1)), 4.0, out)
 
+    # ---- r5 (adversary-3a21a870.json A1): a typed result published before a stall, with the worker parked HOLDING the record lock ----
+
+    def test_r5_a1_typed_results_survive_a_worker_parked_holding_the_record_lock(self) -> None:
+        # A1 at the waiter: the record already holds a published MISSING (the worker's immutable string[] snapshot), and the worker takes the record's lock and holds it
+        # 10 s without stamping (parked inside a publication); stall bound 1 s. Every TryEnter(0) misses, so the stall is judged from the unlocked age, and the typed
+        # snapshot is read with no lock. RED on 3a21a870: the held-lock branch kept no typed result and the later TryEnter missed too (PARTIAL=[]).
+        out = self.run_ps(
+            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]0; stallSec = 1.0; stalledOn = ''; finished = $false; stalled = $false; stalledBytes = [int64]0; typed = [string[]]@('MISSING:packageZip:z.zip') })\n"
+            "$s = 'param($p) [Threading.Monitor]::Enter($p.SyncRoot); [Threading.Thread]::Sleep(10000); [Threading.Monitor]::Exit($p.SyncRoot)'\n"
+            "$r = & (Get-Module VenueChain) { param($c, $p, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $p -TimeoutSec 20 -Clock $c -EndSec 20 -Progress $p -StallSec 1 } $clock $p $s\n"
+            "'STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] PARTIAL=[' + (@($r.partial) -join ',') + '] SEC=' + $clock.Elapsed.TotalSeconds.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)")
+        m = re.search(r"STALLED=True ON=\[exe a\.exe\] PARTIAL=\[MISSING:packageZip:z\.zip\] SEC=([0-9.]+)", out)
+        self.assertIsNotNone(m, out)
+        self.assertLess(float(m.group(1)), 4.0, out)
+
+    def park(self, share: Path, park_ms: int) -> dict:
+        # the finding's schedule through the REAL worker: the test seam parks it right after Monitor.Enter in its first check-only publication on the exe (the
+        # pre-lookup check), holding the record lock park_ms; stall bound 1 s (the finding's 60 s scaled), end 30 s / 300 s as the plan check passes them
+        out = self.run_ps(
+            f"& (Get-Module VenueChain) {{ $script:VenueTestPubParkFile = 'exe'; $script:VenueTestPubParkMs = {park_ms} }}\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 300 -ArtifactStallSec 1\n"
+            "$o = [ordered]@{ state = [string]$r.state; artifactProblem = [string]$r.artifactProblem; artifactStall = [string]$r.artifactStall; unhashed = [bool]$r.artifactsUnhashed; error = [string]$r.error }\n"
+            "'RESULT=' + (ConvertTo-Json -Compress -InputObject $o)")
+        m = re.search(r"^RESULT=(\{.*\})\s*$", out, re.M)
+        self.assertIsNotNone(m, out)
+        r = json.loads(m.group(1))
+        r["out"] = out
+        return r
+
+    def test_r5_a1_a_missing_found_before_a_worker_parked_holding_the_lock_keeps_its_typed_refusal(self) -> None:
+        # A1, its input: the package zip absent (MISSING published), the exe's file-start stamp done, then the worker parked 6 s holding the record lock in the exe's
+        # pre-lookup publication. BUILD_ARTIFACT_MISSING names the zip and the stall names the exe. RED on 3a21a870: UNREACHABLE (artifactsUnhashed, SHARE_UNREACHABLE).
+        share = self.stage("a1-missing-parked", zip_mib=1)
+        (share / "cache" / NAMES["packageZip"]).unlink()
+        r = self.park(share, 6000)
+        self.assertEqual((r["state"], r["unhashed"]), ("STAGED", False), r["out"])
+        self.assertTrue(r["artifactProblem"].startswith("BUILD_ARTIFACT_MISSING "), r["out"])
+        self.assertIn("packageZip " + NAMES["packageZip"], r["artifactProblem"], r["out"])
+        self.assertEqual(r["artifactStall"], "exe " + NAMES["exe"], r["out"])
+
+    def test_r5_a1_a_mismatch_found_before_a_worker_parked_holding_the_lock_keeps_its_typed_refusal(self) -> None:
+        # A1's MISMATCH sibling: the zip present but claimed as another digest, then the same park. BUILD_ARTIFACT_MISMATCH names the zip. RED on 3a21a870: UNREACHABLE.
+        share = self.stage("a1-mismatch-parked", zip_mib=1, claim_override={"packageZip": "0" * 64})
+        r = self.park(share, 6000)
+        self.assertEqual((r["state"], r["unhashed"]), ("STAGED", False), r["out"])
+        self.assertTrue(r["artifactProblem"].startswith("BUILD_ARTIFACT_MISMATCH "), r["out"])
+        self.assertIn("packageZip " + NAMES["packageZip"] + " hashes to", r["artifactProblem"], r["out"])
+        self.assertEqual(r["artifactStall"], "exe " + NAMES["exe"], r["out"])
+
+    def test_r5_a1_control_a_parked_worker_with_no_typed_result_is_still_unreachable(self) -> None:
+        # the control: every artifact sound, the same park on the exe. Nothing typed was found before the stall, so it stays UNREACHABLE naming the exe.
+        r = self.park(self.stage("a1-clean-parked", zip_mib=1), 6000)
+        self.assertEqual((r["state"], r["unhashed"], r["artifactStall"]), ("UNREACHABLE", True, "exe " + NAMES["exe"]), r["out"])
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()
