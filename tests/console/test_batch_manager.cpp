@@ -716,8 +716,9 @@ TEST(BatchManager, JobIdsThatDifferOnlyInCaseAreOneJob)
     m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
     QString error;
     ASSERT_TRUE(m.loadQueue( &error ));
-    ASSERT_EQ(1, m.store().jobs().size());
-    ASSERT_TRUE(m.store().jobs().at( 0 ).job.id == QStringLiteral("a"));
+    /* r8 (adversary 7bc39e61 A1): the two entries name one document, so neither is listed; both are kept */
+    ASSERT_EQ(0, m.store().jobs().size());
+    ASSERT_TRUE(m.store().idInUse( QStringLiteral("a") ));
 
     /* add: "A" and "a" are taken; the refusal leaves the folder both share alone */
     BatchJob upper = cdngJob( QStringLiteral("A"), QStringLiteral("C:/clips/C"), QStringLiteral("C"), QStringLiteral("D:/out") );
@@ -732,15 +733,45 @@ TEST(BatchManager, JobIdsThatDifferOnlyInCaseAreOneJob)
         ASSERT_EQ(1, direct.count());
     }
 
-    /* remove "a": the kept "A" entry still names jobs/A, so its receipt survives, and so does the entry */
+    /* remove "a" is a no-op (not listed): both entries and the receipt survive a save */
     m.removeJob( QStringLiteral("a") );
-    ASSERT_TRUE(findJob( m, QStringLiteral("a") ) == nullptr);
     ASSERT_TRUE(QFileInfo::exists( receiptA ));
+    ASSERT_TRUE(m.store().save( &error ));
     QFile saved( QDir( store.path() ).filePath( QStringLiteral("queue.json") ) );
     ASSERT_TRUE(saved.open( QIODevice::ReadOnly ));
     const QByteArray bytes = saved.readAll();
-    ASSERT_TRUE(bytes.contains( "\"id\": \"A\"" ));
-    ASSERT_TRUE(!bytes.contains( "\"id\": \"a\"" ));
+    ASSERT_TRUE(bytes.contains( "\"id\":\"A\"" ) || bytes.contains( "\"id\": \"A\"" ));
+    ASSERT_TRUE(bytes.contains( "\"id\":\"a\"" ) || bytes.contains( "\"id\": \"a\"" ));
+}
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r9 (pass-8 A1: two queue entries share one job id; placeholder paths): both entries name
+ * jobs/hold.json, so neither is listed, and Resume cannot rewrite the document the second entry still names. */
+TEST(BatchManager, TwoEntriesThatShareAJobIdAreNeitherListed)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    const QString doc = QDir( store.path() ).filePath( QStringLiteral("jobs/hold.json") );
+    ASSERT_TRUE(QDir().mkpath( QFileInfo( doc ).absolutePath() ));
+    const QByteArray docB( "{\"id\":\"hold\",\"clips\":[\"C:/c/B\"],\"output\":\"D:/b\"}" );
+    {
+        QFile f( doc );
+        ASSERT_TRUE(f.open( QIODevice::WriteOnly ));
+        f.write( docB );
+    }
+    writeQueue( store.path(), QByteArray(
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"paused\",\"job\":{\"id\":\"hold\",\"clips\":[\"C:/c/A\"],\"output\":\"D:/a\"}},"
+        "{\"state\":\"paused\",\"job\":{\"id\":\"hold\",\"clips\":[\"C:/c/B\"],\"output\":\"D:/b\"}}]}") );
+    BatchManager m( store.path() );
+    m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_EQ(0, m.store().jobs().size());
+    ASSERT_TRUE(m.store().idInUse( QStringLiteral("hold") ));
+    m.resumeJob( QStringLiteral("hold") );
+    QFile after( doc );
+    ASSERT_TRUE(after.open( QIODevice::ReadOnly ));
+    ASSERT_TRUE(after.readAll() == docB);
 }
 
 /* INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A4, the json's input with placeholder paths): a job whose id is "."

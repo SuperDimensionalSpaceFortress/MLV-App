@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
@@ -148,9 +149,12 @@ bool BatchJobStore::load( QString *error )
         q.outputClaimed = o.value( QStringLiteral("outputClaimed") ).toBool( false ) || q.framesDone > 0;
         readable.append( qMakePair( q, value ) );
     }
+    QHash<QString, int> uses; /* r8 pass 8 A1: an id two entries share names one document, so neither is listed */
+    for( const auto &entry : readable ) ++uses[entry.first.job.id.toLower()];
     for( const auto &entry : readable )
     {
-        if( idInUse( entry.first.job.id ) ) m_unreadable.append( entry.second ); /* r5 A3: ignores case */
+        if( uses.value( entry.first.job.id.toLower() ) > 1 || idInUse( entry.first.job.id ) )
+            m_unreadable.append( entry.second ); /* r5 A3: ignores case */
         else m_jobs.append( entry.first );
     }
     return true;
