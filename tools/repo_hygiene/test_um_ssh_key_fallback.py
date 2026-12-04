@@ -964,11 +964,84 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         for a cold start longer than the grace; with it the receipt must still land, with no stall note."""
         self._place(self.explicit_key)
         receipt = self.tmp / "um-r4-cold.json"
-        rc, out, text, elapsed = self._run_inner(self._receipt_inner(receipt, 3), {"MLV_UM_SSH_TEST_STALL": "receipt-cold=2500"})
+        rc, out, text, elapsed = self._run_inner(self._receipt_inner(receipt, 6), {"MLV_UM_SSH_TEST_STALL": "receipt-cold=2500"})
         self.assertEqual(rc, 124, text)
         self.assertNotIn("timeout receipt not written", text)
         self.assertTrue(receipt.is_file(), "the cold start was charged to the grace and the receipt was lost\n" + text)
         self.assertIn('"outcome": "timeout"', receipt.read_text(encoding="ascii"))
+
+    def test_R4_a_slow_cold_start_never_outlasts_the_wall_clock_bound(self):
+        """Adversary pass on d6654262 A1: the cold start ran after ssh was started and its seam delay was not bounded, so
+        receipt-cold=60000 left ssh unsupervised for 60 s under a 2 s bound. It runs before ssh now, under the bound:
+        the call ends by it (exit 124, no ssh started) however long the cold start is."""
+        self._place(self.explicit_key)
+        receipt = self.tmp / "um-r4-cold-bound.json"
+        rc, out, text, elapsed = self._run_inner(self._receipt_inner(receipt, 2), {"MLV_UM_SSH_TEST_STALL": "receipt-cold=60000"})
+        self.assertEqual(rc, 124, text)
+        self.assertIn("no ssh process was started", text)
+        self.assertLess(elapsed, 2 + 20, "the cold start held the call past its bound (%.1f s)\n%s" % (elapsed, text))
+
+    def test_R4_a_psdrive_spelling_of_a_non_filesystem_provider_is_never_a_key_or_a_receipt(self):
+        """Adversary pass on d6654262 A2: 'Env:C:\\Windows\\win.ini' came back from the session lookup as the rooted
+        item name 'C:\\Windows\\win.ini' and was taken for that file (the base refused any non-FileSystem provider).
+        Env:, Variable:, Function: and Alias: spellings of an existing file are not paths; a FileSystem PSDrive
+        spelling still resolves."""
+        key = self._place(self.tmp / "um_r4_psdrive_key")
+        for drive in ("Env", "Variable", "Function", "Alias"):
+            with self.subTest(case=drive + ": key"):
+                inner = "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '%s:%s'; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), drive, str(key).replace("'", "''"))
+                rc, out, text, _ = self._run_inner(inner)
+                self.assertEqual(rc, 1, text)
+                self.assertNotIn(str(key), out, text)
+        self._place(self.explicit_key)
+        for drive in ("Env", "Variable"):
+            with self.subTest(case=drive + ": receipt"):
+                receipt = self.tmp / ("um-r4-%s-receipt.json" % drive)
+                inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s:%s'; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), str(self._hung_ssh()).replace("'", "''"),
+                    str(self.explicit_key).replace("'", "''"), drive, str(receipt).replace("'", "''"))
+                rc, out, text, _ = self._run_inner(inner)
+                self.assertEqual(rc, 124, text)
+                self.assertIn("not a filesystem path", text)
+                self.assertFalse(receipt.exists(), text)
+        with self.subTest(case="control: a FileSystem PSDrive spelling still resolves"):
+            alias_key = self._place(self.tmp / "alias" / "um_r4_alias_key")
+            rc, out, text, _ = self._under_alias("-Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath 'UmAlias:\\um_r4_alias_key'")
+            self.assertEqual((rc, out), (0, str(alias_key)), text)
+
+    def test_R4_extended_paths_refuse_exactly_the_reserved_device_names(self):
+        """Adversary pass on d6654262 A3/A4: the device test matched COM0 and LPT0 (ordinary names) and missed a space
+        before the dot or stream colon ('NUL .txt', 'COM1 :s'), which Win32 still treats as the device. Differential
+        over generated segments against an exact oracle: refused iff the stem (up to the first '.' or ':', trailing
+        spaces dropped) is CON, PRN, AUX, NUL, COM1-9, LPT1-9 (superscript 1-3 too), CONIN$ or CONOUT$, or the
+        segment ends in a dot or a space."""
+        import itertools
+        reserved = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+        reserved |= {"%s%s" % (p, d) for p in ("COM", "LPT") for d in "123456789\u00b9\u00b2\u00b3"}
+        stems = ["con", "NUL", "Prn", "aux", "COM0", "com1", "COM9", "LPT0", "lpt5", "Lpt\u00b3", "COM\u00b9", "COM", "LPT",
+                 "CONIN$", "conout$", "CONSOLE", "NULL", "AUXX", "COMA", "a"]
+        gaps = ["", " ", "  "]
+        tails = ["", ".txt", ":s", "x", ".", " "]   # 20 x 3 x 6 = 360 segments, 720 spellings: well under the 32 KB env limit
+        segments = ["".join(parts) for parts in itertools.product(stems, gaps, tails)]
+        spellings, expected = [], []
+        for seg in segments:
+            stem = seg
+            for sep in (".", ":"):
+                stem = stem.split(sep, 1)[0]
+            stem = stem.rstrip(" ")
+            want_refused = stem.upper() in reserved or seg[-1] in ". "
+            for spelled in ("\\\\?\\C:\\a\\" + seg + "\\r.json", "\\\\?\\C:\\a\\" + seg):
+                spellings.append(spelled)
+                expected.append(want_refused)
+        # '|' separates the spellings in the helper's environment variable, so no generated segment may hold one.
+        self.assertFalse(any("|" in s for s in spellings))
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            got = self._file_uri_local_paths(spellings, shell=shell)
+            bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if (have == "THROW") != want]
+            self.assertEqual(bad[:10], [], "%s: %d of %d spellings disagree with the oracle" % (label, len(bad), len(spellings)))
 
     def test_R4_a_failed_receipt_write_says_why_instead_of_staying_silent(self):
         """r3 finding: the receipt write's bare catch swallowed every failure, so a missing receipt could not be

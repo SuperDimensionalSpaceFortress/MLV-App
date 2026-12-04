@@ -170,6 +170,13 @@ function Resolve-UmSshKeyPath([string]$Path, [long]$DeadlineMs = $budgetMs) {
     if ($Path -match '^[^\\/:]+(?:\\[^\\/:]+)?::' -and -not $providerDirect) { return '' }
     $full = Invoke-UmSshSessionPath $Path $DeadlineMs
     if (-not $full) { return '' }
+    if (-not $providerDirect) {
+        # A non-FileSystem provider's path IS the item name it was given ('Env:C:\x' answers 'C:\x'; so do Variable:,
+        # Function: and Alias:), while a file system drive's answer always has the drive's root put in front. An
+        # answer equal to what follows the 'Name:' is therefore not a file path (pass on d6654262 A2).
+        $itemName = ($Path -replace '^[^\\/:]+:', '').TrimStart('\', '/').Replace('/', '\')
+        if ($full.TrimStart('\', '/').Replace('/', '\') -eq $itemName) { return '' }
+    }
     if ($full -match '^([\\/]{2}|[A-Za-z]:[\\/])') { return $full }
     if (-not $providerDirect) { return '' }
     # 'FileSystem::C:rel\id' comes back drive-relative: anchor it like a bare C:rel\id (r4 pass on beeba7e6 A3).
@@ -327,7 +334,9 @@ function ConvertTo-UmSshFileUri([string]$Full) {
         # COM1-9 and LPT1-9, with the superscript digits 1-3 (U+00B9, U+00B2, U+00B3) Windows also reserves; the
         # script stays ASCII, so those are built from their code points (pass on 443781c4 A2).
         $sup = [string][char]0xB9 + [char]0xB2 + [char]0xB3
-        $deviceRx = '^(?:CON|PRN|AUX|NUL|COM[0-9' + $sup + ']|LPT[0-9' + $sup + ']|CONIN\$|CONOUT\$)(?:\.|$)'
+        # Reserved are COM1-9 and LPT1-9 only (COM0 and LPT0 are ordinary names: pass on d6654262 A3). Win32 drops the
+        # spaces between the name and the dot or stream colon, so 'NUL .txt' and 'COM1 :s' are the device too (A4).
+        $deviceRx = '^(?:CON|PRN|AUX|NUL|COM[1-9' + $sup + ']|LPT[1-9' + $sup + ']|CONIN\$|CONOUT\$) *(?:[.:]|$)'
         foreach ($s in $parts) {
             if ($s -eq '' -or $s -eq '.' -or $s -eq '..' -or $s -match '[. ]$' -or $s.Contains('/') -or $s -match $deviceRx) {
                 throw [System.ArgumentException]::new('an extended path with literal dot, space or device-name segments has no file: URI form')
@@ -360,10 +369,15 @@ function ConvertTo-UmSshFileUri([string]$Full) {
 # ssh runs, so the grace times only the file I/O a stalled share would delay. A request object for a file: URI is
 # created and never sent. Seam: MLV_UM_SSH_TEST_STALL='receipt-cold=<ms>' stands in for a slow cold start.
 $receiptWarm = $false
-function Initialize-UmSshReceiptWriter {
+function Initialize-UmSshReceiptWriter([long]$DeadlineMs = $budgetMs) {
+    # Runs before ssh is started (so the bound still covers it and no ssh runs unsupervised) and, as a no-op
+    # fallback, at the start of the receipt write. The seam's delay never outlasts $DeadlineMs (pass on d6654262 A1).
     if ($script:receiptWarm) { return }
     $script:receiptWarm = $true
-    if ($stallMs.ContainsKey('receipt-cold')) { [System.Threading.Thread]::Sleep($stallMs['receipt-cold']) }
+    if ($stallMs.ContainsKey('receipt-cold')) {
+        $leftMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $DeadlineMs - $clock.ElapsedMilliseconds))
+        [System.Threading.Thread]::Sleep([Math]::Min($stallMs['receipt-cold'], $leftMs))
+    }
     try {
         [void](ConvertTo-UmSshFileUri 'C:\um-ssh-warm\receipt.json')
         [void](Format-UmSshOneLine 'warm')
@@ -376,7 +390,7 @@ function Initialize-UmSshReceiptWriter {
 }
 function Write-UmSshReceipt([string]$Path, [string]$Text) {
     $deadline = $clock.ElapsedMilliseconds + $receiptGraceMs
-    Initialize-UmSshReceiptWriter   # normally a no-op: the main flow warmed it while ssh ran
+    Initialize-UmSshReceiptWriter $deadline   # normally a no-op: the main flow warmed it before ssh started
     $stalled = "um-ssh: timeout receipt not written within $($receiptGraceMs / 1000) s (path=$Path); exiting 124 without it"
     try { $full = Resolve-UmSshKeyPath $Path $deadline }
     catch [System.TimeoutException] { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
@@ -410,12 +424,12 @@ $psi.RedirectStandardError = $true
 $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
 $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
+Initialize-UmSshReceiptWriter   # the receipt writer's cold start is paid here, inside the bound and before ssh, not in the post-budget grace
 if (Test-UmSshExpired) { Exit-UmSshEarlyTimeout 'before starting ssh' }
-$proc = [System.Diagnostics.Process]::Start($psi)
+$proc =[System.Diagnostics.Process]::Start($psi)
 $proc.StandardInput.Close()   # MUT:stdin-close
 $outTask = $proc.StandardOutput.ReadLineAsync()
 $errTask = $proc.StandardError.ReadLineAsync()
-Initialize-UmSshReceiptWriter   # cold-start cost of the timeout receipt is paid while ssh runs, not in its grace
 $outDone = $false
 $errDone = $false
 $timedOut = $false
