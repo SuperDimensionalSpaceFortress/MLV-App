@@ -3288,6 +3288,9 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         shutil.copy2(AGENT, tree / "bachelor" / AGENT.name)
         # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5 (CI run 43580040634): and every neighbouring-folder module the dual-venue modules read (..\bachelor\AttrCudaArtifacts.psm1)
         copy_cross_tree_modules(MODULE, tree / "dual-venue")
+        # CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1 r2 (adversary-49708d76 A1): and the production um-run.ps1 beside it, the reference the copy's offline-seam guard compares against
+        # (an absent reference refuses the thermal clock seam)
+        shutil.copy2(DV.parent / "um-run.ps1", tree / "um-run.ps1")
         if agent_patches:
             agent_copy = tree / "bachelor" / AGENT.name
             agent_text = agent_copy.read_text(encoding="utf-8")

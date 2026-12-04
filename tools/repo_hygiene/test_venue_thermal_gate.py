@@ -1281,6 +1281,59 @@ class ThermalGateRunnerTests(unittest.TestCase):
                 self.assertIn("-ThermalClockSeamFile must be outside -RunDir", r.stderr)
         self.assertEqual(inside.read_text(encoding="ascii"), "1000", "nothing advanced the clock inside -RunDir")
 
+    def test_virtual_thermal_clock_r2_pass3_a1_an_absent_um_run_reference_refuses_the_seam(self) -> None:
+        # adversary-49708d76 A1: a runner copy with no um-run.ps1 beside it took the checkout's REAL um-run as a stub (absent reference = not production) and admitted the seam
+        self._mirror_with_bad_sidecar()
+        (Path(self.runner).parent.parent / "um-run.ps1").unlink()
+        clock = self.case / "thermal-clock.txt"
+        clock.write_text("1000", encoding="ascii")
+        args, e = self.batch_cmd([self.specs[0]], "-ThermalClockSeamFile", str(clock))
+        args[args.index("-UmRunScript") + 1] = str(DV.parent / "um-run.ps1")
+        r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("-ThermalClockSeamFile is an offline test seam: with the real um-run.ps1", r.stderr)
+
+    def test_virtual_thermal_clock_r2_pass3_a2_a_link_made_mid_run_stops_the_clock_advance(self) -> None:
+        # adversary-49708d76 A2: a hard link into -RunDir made AFTER admission; the next virtual advance re-checks the clock's identity and link count and refuses to write
+        clock = self.case / "thermal-clock.txt"
+        clock.write_text("1000", encoding="ascii")
+        alias = self.run_dir / "clock-alias.txt"
+        self._mirror_with_bad_sidecar(runner_patches=((self.LOG_QUIET_IN_LEASE, f"if (-not (Test-Path -LiteralPath '{alias}')) {{ New-Item -ItemType HardLink -Path '{alias}' -Target '{clock}' | Out-Null }}; {self.LOG_QUIET_IN_LEASE}"),))
+        r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(clock), "-ThermalWaitCapSec", "3", "-ThermalPollSec", "1", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0")
+        self.assertTrue(alias.exists(), "the mid-run link was made (else this test proves nothing): " + r.stdout + r.stderr)
+        self.assertIn("THERMAL_CLOCK_SEAM_CHANGED", r.stdout + r.stderr + self.log())
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(clock.read_text(encoding="ascii").strip(), "1000", "no virtual second was written through the second name")
+
+    def test_virtual_thermal_clock_r2_pass3_a3_a7_a_clock_in_the_claim_dir_or_on_a_share_is_refused(self) -> None:
+        # adversary-49708d76 A3: the lease ledger in -ClaimDir is a runner output; A7: a clock on a share can stall a read with the lease held
+        self.claims.mkdir(parents=True, exist_ok=True)
+        ledger = self.claims / "bachelor.lease-ledger.jsonl"
+        ledger.write_text("1000", encoding="ascii")
+        local = self.case / "thermal-clock.txt"
+        local.write_text("1000", encoding="ascii")
+        resolved = str(local.resolve())
+        share = "\\\\localhost\\" + resolved[0] + "$" + resolved[2:]   # (a loopback admin-share spelling; refused whether or not the share answers)
+        for name, clock in (("claim dir", str(ledger)), ("share", share)):
+            with self.subTest(case=name):
+                r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", clock)
+                self.assertEqual(r.returncode, 2, f"{name}: " + r.stdout + r.stderr)
+                self.assertIn("-ThermalClockSeamFile must be outside -RunDir and -ClaimDir, on a local volume", r.stderr)
+        self.assertEqual(ledger.read_text(encoding="ascii"), "1000")
+
+    def test_r2_pass3_a4_a_script_on_another_provider_is_refused(self) -> None:
+        # adversary-49708d76 A4: Env:WINDIR is a Test-Path leaf whose ProviderPath is the bare name WINDIR, which .NET then read from the native directory
+        for flag in ("-LegScript", "-StagedBuildProbeScript"):
+            with self.subTest(flag=flag):
+                args, e = self.batch_cmd([self.specs[0]])
+                if flag in args:
+                    args[args.index(flag) + 1] = "Env:WINDIR"
+                else:
+                    args += [flag, "Env:WINDIR"]
+                r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
+                self.assertEqual(r.returncode, 2, f"{flag}: " + r.stdout + r.stderr)
+                self.assertIn("does not resolve to a file system path", r.stderr)
+
     def test_virtual_thermal_clock_adversary_pass1_a4_a_callers_alias_never_replaces_the_runners_clock(self) -> None:
         # a caller scope that aliases the clock function to a constant 0 (and the sleep to Write-Output) must not freeze the production clock: with the seam omitted the runner reads the
         # Stopwatch off the function drive, so the 3 s stall after the first probe on cap 3 is still the typed skip with no cooling attempt (as in the negative control above)
