@@ -21,6 +21,7 @@
 #include <QString>
 #include <QVariant>
 
+#include <cstring>
 #include <functional>
 
 namespace playback_backend
@@ -306,13 +307,24 @@ inline bool guiManagedMarkerSet( const QByteArray &raw )
         && value != QByteArrayLiteral( "off" ) && value != QByteArrayLiteral( "no" );
 }
 
-/*! \brief Any GPU request set to a non-empty value WITHOUT its *_GUI_MANAGED marker is the user's explicit request. */
+/*! \brief A variable a GUI apply sets with a *_GUI_MANAGED marker and CrashForensics::applyCudaPlaybackBackendEnvironment(false)
+ *  removes: the backend rows and the legacy widget viewport. r8 (adversary A5 on 6242e41a): the GUI never marks
+ *  MLVAPP_EXPERIMENTAL_GPU_DEBAYER, and the cleanup never removes it, so a marker beside it is no marker. */
+inline bool guiManagesName( const char *name )
+{
+    for( const char *managed : kBackendEnvNames )
+        if( std::strcmp( managed, name ) == 0 ) return true;
+    return std::strcmp( name, "MLVAPP_EXPERIMENTAL_GL_VIEWPORT" ) == 0;
+}
+
+/*! \brief Any GPU request set to a non-empty value WITHOUT its *_GUI_MANAGED marker is the user's explicit request, and so is
+ *  one the GUI never manages, marker or not (guiManagesName): a CPU start could not clear it. */
 inline bool externalGpuEnvPresent( const std::function<QByteArray( const char * )> &get )
 {
     for( const char *name : kExternalGpuRequestEnvNames )
     {
         if( get( name ).isEmpty() ) continue;
-        if( !guiManagedMarkerSet( get( guiManagedMarker( name ).constData() ) ) ) return true;
+        if( !guiManagesName( name ) || !guiManagedMarkerSet( get( guiManagedMarker( name ).constData() ) ) ) return true;
     }
     return false;
 }

@@ -399,6 +399,42 @@ TEST(PlaybackBackendPolicy, ManagedGpuEnvPresentSeesOnlyGuiMarkedValues)
     ASSERT_TRUE(playback_backend::managedGpuEnvPresent(get));
 }
 
+// r8 (adversary A5 on 6242e41a): a request the override check hides as GUI-marked must be one a managed CPU start removes.
+// The GUI never marks MLVAPP_EXPERIMENTAL_GPU_DEBAYER and the cleanup never removes it, so with a forged marker it stayed set
+// under a managed CPU start and forced desktop GL and shared contexts. Over every request name, value and marker set: either
+// the cleanup sees it (managedGpuEnvPresent) or it is the user's request (externalGpuEnvPresent), never neither. Every name the
+// GUI manages is in CrashForensics' cleanup list with its marker.
+TEST(PlaybackBackendPolicy, AGuiMarkerHidesOnlyARequestTheCpuStartRemoves)
+{
+    QMap<QByteArray, QByteArray> env;
+    auto get = [&env](const char *name) { return env.value(QByteArray(name)); };
+    env.insert("MLVAPP_EXPERIMENTAL_GPU_DEBAYER", "1");
+    env.insert("MLVAPP_EXPERIMENTAL_GPU_DEBAYER_GUI_MANAGED", "1");
+    ASSERT_TRUE(playback_backend::externalGpuEnvPresent(get));
+    Overrides o;
+    o.externalGpuEnv = playback_backend::externalGpuEnvPresent(get);
+    const Decision d = playback_backend::resolve(Backend::Cpu, Probe(), o);
+    ASSERT_FALSE(d.managed);
+    ASSERT_QSTR_EQ(QStringLiteral("Environment"), d.label);
+
+    const QString forensics = readRepoFile(QStringLiteral("platform/qt/CrashForensics.cpp"));
+    int names = 0;
+    for (const char *name : playback_backend::kExternalGpuRequestEnvNames)
+    {
+        ++names;
+        env.clear();
+        env.insert(QByteArray(name), "1");
+        env.insert(QByteArray(name) + "_GUI_MANAGED", "1");
+        const bool external = playback_backend::externalGpuEnvPresent(get);
+        const bool managed = playback_backend::managedGpuEnvPresent(get);
+        ASSERT_EQ(std::string(name) + (managed ? " cleared" : " request"), std::string(name) + (external ? " request" : " cleared"));
+        ASSERT_EQ(std::string(name) + (playback_backend::guiManagesName(name) ? " listed" : " unlisted"),
+                  std::string(name) + (forensics.contains(QStringLiteral("\"") + QString::fromLatin1(name) + QStringLiteral("_GUI_MANAGED\""))
+                                           ? " listed" : " unlisted"));
+    }
+    ASSERT_EQ(9, names);
+}
+
 // adversary A2 (e901c6bf): the macOS Intel workflow builds MLVApp.pro with Qt 5 and C++14 (MLVApp.pro: Qt 5 -> c++14). The
 // header is included by the app, so it may use neither QVariant::metaType() (Qt 6) nor inline variables (C++17).
 TEST(PlaybackBackendPolicy, ThePolicyHeaderStaysQt5AndCpp14Compatible)
