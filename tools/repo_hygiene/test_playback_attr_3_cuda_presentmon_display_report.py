@@ -813,6 +813,8 @@ class PresentMonStatusFixtureTests(_ReportCase):
             # empty-string fixture is normalized back to '' rather than letting $rawLog go null.
             f"$rawLog = Get-Content -LiteralPath '{log_path}' -Raw\n"
             "if ($null -eq $rawLog) { $rawLog = '' }\n"
+            # ATTR3-PRESENTMON-BLIND-OVERRIDE-2: the job reads the app's swap/gate record of the MEASURED session only; every fixture line below is session=1
+            "$measuredSmokeSessionId = '1'\n"
             # Named $displayReport, matching the real job's own variable name -- the extracted
             # status_source below (PRESENTMON-HARNESS-ROBUSTNESS-2) dot-accesses
             # $displayReport.selectedChain.presentedCount, so this probe must use the same name,

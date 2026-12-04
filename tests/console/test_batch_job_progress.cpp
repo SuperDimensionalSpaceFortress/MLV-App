@@ -12,6 +12,7 @@
 
 #include "../../src/batch/BatchJob.h"
 #include "../../src/batch/BatchProgressJson.h"
+#include "../../src/batch/BatchResume.h"
 
 #include <QJsonObject>
 #include <QList>
@@ -1406,4 +1407,15 @@ TEST(BatchJob, NamesWindowsMapsToOneFolderAreRefused)
                                                 QStringLiteral("/clips/A . .") + ext }).isEmpty());
     ASSERT_TRUE(batch_job::folderOutputClash({ QStringLiteral("/clips/A.") + ext,
                                                QStringLiteral("/clips/A.b.") + ext }).isEmpty());
+}
+/* sol r3 A1: resume restarts at the first missing frame, however old (a stalled async writer thread can
+ * leave frame 1 missing while frames 2..100 are whole). */
+TEST(BatchResume, ResumeRestartsAtTheFirstMissingFrame)
+{
+    using batch_resume::resumeCutIn;
+    ASSERT_EQ(1u, resumeCutIn(1, 1, 100));      /* frame 1 missing, 2..100 on disk: all of it again */
+    ASSERT_EQ(57u, resumeCutIn(57, 1, 100));    /* 1..56 whole: from 57 */
+    ASSERT_EQ(10u, resumeCutIn(3, 10, 50));     /* never below the receipt's cut-in */
+    ASSERT_EQ(50u, resumeCutIn(400, 10, 50));   /* never past its cut-out */
+    ASSERT_EQ(0u, resumeCutIn(0, 1, 100));      /* F4: every frame on disk: complete, nothing to restart at */
 }

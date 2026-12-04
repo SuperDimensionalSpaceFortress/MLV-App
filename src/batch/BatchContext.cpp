@@ -71,3 +71,20 @@ QString BatchContext::renderedVideoFfmpegExecutable()
 {
     return s_renderedVideoFfmpegExecutable;
 }
+
+static BatchJob s_job;
+
+void BatchContext::setJob(const BatchJob &job)
+{
+    s_job = job;
+}
+
+BatchJob BatchContext::job()
+{
+    return s_job;
+}
+
+bool BatchContext::hasJob()
+{
+    return s_job.loaded;
+}

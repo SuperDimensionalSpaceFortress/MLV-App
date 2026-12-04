@@ -362,6 +362,10 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *EVERY_FRAME_OLDEST_FIRST_LEGS)
 # test_la_onoff_ab_leg pins its shape and criteria.
 LA_OFF_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-off.json",)
 SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_OFF_TWIN_LEGS)
+# PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1: the capture-free Look-Assist-ON arm of that A/B (a speed leg with generatorArgs.forceLookAssist true and the
+# cinematic flavor: no contact sheet inside the timed Play, so it is capture-matched with the OFF twin); test_la_onoff_ab_leg pins its shape and criteria.
+LA_ON_PACE_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json",)
+SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -627,6 +631,13 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
     SESSION_ANCHOR_OPEN = "SESSION-ANCHOR-1 >>>"
     SESSION_ANCHOR_CLOSE = "SESSION-ANCHOR-1 <<<"
     SESSION_ANCHOR_REGIONS = 2
+    # ATTR3-PRESENTMON-BLIND-OVERRIDE-2 (with ATTR3-OVERRIDE-NULL-CADENCE-FIELDS-1): the DISPLAY_ASLEEP override reads the measured session's records only, and an overridden leg carries the
+    # app's own cadence. Seven regions in every job, all INSERT-ONLY (no baseline line moves): the splice of the three measured-session functions, the scoped re-read of the override's two
+    # inputs, the override record's added fields + typed refusal, the scoped re-read of the receipt's swap count, the terminal's added override record, and appCadence in the manifest and
+    # in the MEASUREMENT_CAPTURED summary. The baseline readers they call stay byte-identical outside the brackets; absent from the baseline. test_attr3_presentmon_blind_override_session_scope pins what they hold.
+    BLIND_OVERRIDE_OPEN = "ATTR3-PRESENTMON-BLIND-OVERRIDE-2 >>>"
+    BLIND_OVERRIDE_CLOSE = "ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<"
+    BLIND_OVERRIDE_REGIONS = 7
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5 (CI run 43580040634): the ONE claim-shape predicate (Get-AttrCudaBuildManifestClaimSha256). Two regions in every job: its
     # splice, and $manifestChecks reading each digest through it. The second REPLACES the baseline's member-access block (test_playback_attr_3_cuda_behaviour
     # test_every_claim_reader_calls_the_one_predicate forbids keeping it), so that exact baseline block is pinned below and taken out of the baseline, once, before the
@@ -679,6 +690,7 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
                     "cpu-gl-env-clear": (cls.CPU_GL_ENV_CLEAR_OPEN, cls.CPU_GL_ENV_CLEAR_CLOSE),
                     "pm-internal-gap": (cls.PM_INTERNAL_GAP_OPEN, cls.PM_INTERNAL_GAP_CLOSE),
                     "session-anchor": (cls.SESSION_ANCHOR_OPEN, cls.SESSION_ANCHOR_CLOSE),
+                    "blind-override": (cls.BLIND_OVERRIDE_OPEN, cls.BLIND_OVERRIDE_CLOSE),
                     "claim-shape": (cls.CLAIM_SHAPE_OPEN, cls.CLAIM_SHAPE_CLOSE)}
         kept: list[str] = []
         inside: str | None = None
@@ -736,6 +748,7 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
         self.assertEqual((new_counts["cpu-gl-env-clear"], old_counts["cpu-gl-env-clear"]), (0, 0), "a cuda job carries no cpu GL-viewport env-clear region, and neither does the baseline")
         self.assertEqual((new_counts["pm-internal-gap"], old_counts["pm-internal-gap"]), (self.PM_INTERNAL_GAP_REGIONS, 0), "the default job carries exactly the pinned number of bracketed PRESENTMON-BACHELOR-CUDA-INTERNAL-GAP-1 regions; the baseline predates them")
         self.assertEqual((new_counts["session-anchor"], old_counts["session-anchor"]), (self.SESSION_ANCHOR_REGIONS, 0), "the default job carries exactly the pinned number of bracketed SESSION-ANCHOR-1 regions; the baseline predates them")
+        self.assertEqual((new_counts["blind-override"], old_counts["blind-override"]), (self.BLIND_OVERRIDE_REGIONS, 0), "the default job carries exactly the pinned number of bracketed ATTR3-PRESENTMON-BLIND-OVERRIDE-2 regions; the baseline predates them")
         self.assertEqual(stripped, old_stripped,
                          "the DEFAULT (bachelor/cuda) emitted job changed outside the bracketed regions -- it must stay byte-identical to the pinned baseline")
 
@@ -9603,6 +9616,11 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertEqual(spec["backends"], ["cpu"], path.name)
             elif spec["card"] == "HFR-NATIVE-60FPS-FULLRES-1":   # the Look Assist ON control of the native s1 pair (its -nola twin is classic)
                 self.assert_hfr_native_s1_flavored_leg(spec, path.name)
+            elif spec["card"] == "PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1":   # the capture-free ON arm of the t16 windowed s1 -teampart Look Assist A/B
+                self.assertIn("legs/" + path.name, LA_ON_PACE_TWIN_LEGS, path.name)
+                self.assertEqual(spec["legId"], path.stem, path.name)
+                self.assertEqual(spec["legType"], "speed", path.name)
+                self.assertIs(spec["generatorArgs"]["forceLookAssist"], True, path.name)
             else:   # the scale-4 flavored look leg, or its scale-2 twin (LOOK-ASSIST-CINEMATIC-BENCH-PAIR-1), or that twin's AgX-off copy (LOOK-ASSIST-FILM-FLAVOR-2 r2)
                 self.assertIn(spec["legId"], (f"m16-1243-look-{flavor}", f"m16-1243-look-scale2-{flavor}", f"m16-1243-look-scale2-{flavor}-agxoff"), path.name)
                 self.assertEqual(spec["legId"], path.stem, path.name)
@@ -9882,7 +9900,9 @@ NO_PACE_TWIN_BY_DESIGN = {
        for mode in ("fullscreen", "windowed") for scale in (1, 2, 4)},
     # PLAYBACK-CPU-UTIL-OMP-SWEEP-SPECS-1: the OpenMP team-size sweep arms (t16 / t8 / t4) and the LIGHT utilisation-sampler twin (util-light) of the two s1 -teampart sources.
     **{f"m16-1243-display-{mode}-s1-teampart-{arm}": "OpenMP team-size / utilisation-sampler A/B arm of the s1 team-partition source: its figures compare it with that source on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
-       for mode in ("fullscreen", "windowed") for arm in ("t16", "t8", "t4", "util-light")},
+       for mode in ("fullscreen", "windowed") for arm in ("t16", "t8", "t4", "util-light")
+       # PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1 r2: windowed t16 now has its capture-free LA-on pace twin (-la-on), so it leaves this list
+       if (mode, arm) != ("windowed", "t16")},
     # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the team-size arms above the old cap of 16 (t16p20, t20) of the two s1 -teampart sources.
     **{f"m16-1243-display-{mode}-s1-teampart-{arm}": "OpenMP team-size (above 16) A/B arm of the s1 team-partition source: its figures compare it with the T16 arm on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
        for mode in ("fullscreen", "windowed") for arm in OMP_CAP_ARMS},
@@ -10574,6 +10594,9 @@ class LookReceiptGeneratorTests(unittest.TestCase):
                 # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r5's anchored session selectors: in the new job only (the base predates them).
                 self.assertEqual((new_counts.pop("session-anchor"), old_counts.pop("session-anchor")),
                                  (GeneratorByteIdentityAndVariantTests.SESSION_ANCHOR_REGIONS, 0), name)
+                # ATTR3-PRESENTMON-BLIND-OVERRIDE-2's regions: in every new job (cuda and cpu); the base predates them.
+                self.assertEqual((new_counts.pop("blind-override"), old_counts.pop("blind-override")),
+                                 (GeneratorByteIdentityAndVariantTests.BLIND_OVERRIDE_REGIONS, 0), name)
                 # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5: the claim-shape predicate's regions, in every new job (cuda and cpu); the base predates them.
                 self.assertEqual((new_counts.pop("claim-shape"), old_counts.pop("claim-shape")),
                                  (GeneratorByteIdentityAndVariantTests.CLAIM_SHAPE_REGIONS, 0), name)
@@ -25303,7 +25326,7 @@ class TeamPartitionLegSpecTests(unittest.TestCase):
 
     def test_no_other_leg_sets_the_keys(self) -> None:
         for path in sorted((DV / "legs").glob("*.json")):
-            if "legs/" + path.name in TEAMPART_LEGS or "legs/" + path.name in OMP_SWEEP_LEGS or "legs/" + path.name in OMP_CAP_LEGS or "legs/" + path.name in LA_OFF_TWIN_LEGS:   # (the sweep and cap twins and the LA-off twin of t16 set them on purpose: test_each_omp_sweep_twin..., test_each_omp_cap_twin..., test_la_onoff_ab_leg)
+            if "legs/" + path.name in TEAMPART_LEGS or "legs/" + path.name in OMP_SWEEP_LEGS or "legs/" + path.name in OMP_CAP_LEGS or "legs/" + path.name in LA_OFF_TWIN_LEGS or "legs/" + path.name in LA_ON_PACE_TWIN_LEGS:   # (the sweep and cap twins and the LA-off and LA-on pace twins of t16 set them on purpose: test_each_omp_sweep_twin..., test_each_omp_cap_twin..., test_la_onoff_ab_leg)
                 continue
             with self.subTest(leg=path.name):
                 ga = json.loads(path.read_text(encoding="utf-8")).get("generatorArgs") or {}

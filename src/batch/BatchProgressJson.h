@@ -68,6 +68,16 @@ public:
      * compact JSON line. Writes nothing unless setEnabled(true) succeeded and JSON mode is still on. */
     static void emitText( const QString &text );
 
+    /* INAPP-BATCH-SPLIT-B-RUNNER-1 r9 (adversary 646e6838 A2, card BATCHLOG-CONTROL-CHAR-1): the events for ONE runner
+     * record (BatchLogger::err hands each record whole). The record is never split: a line break inside it is its own
+     * text (a POSIX clip name or path), so nothing after it starts an event. Only the record's own trailing line ending
+     * goes. A record whose tag has a grammar (RENDER_CANCELLED, ...) that it does not fit yields no event at all, never
+     * one with a wrong clip or missing counts. seq and ms are not set. */
+    static QList<QJsonObject> translateRecord( const QString &record );
+
+    /* translateRecord, written like emitText. */
+    static void emitRecord( const QString &record );
+
     /* sol A8: the clip the runner is exporting now. A "<TAG> <clip> k=v" line whose text starts with this
      * name takes it whole as the clip, so a name holding " event=done" or " frames=1/2" is never read as
      * keys. Keys parsed from a line also never replace the event's own fields (event, clip, state, stage,

@@ -227,7 +227,8 @@ void dualiso_debug_reset_last_gpu_recon_state(void)
 
 void dualiso_debug_set_gpu_recon_state_capture_enabled(int enabled)
 {
-    g_dualiso_gpu_recon_state_capture_enabled = enabled != 0;
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1: 2 also admits an AMaZE state (verify-mode export only). */
+    g_dualiso_gpu_recon_state_capture_enabled = enabled == 2 ? 2 : (enabled != 0);
     if(!g_dualiso_gpu_recon_state_capture_enabled)
     {
         dualiso_debug_reset_last_gpu_recon_state();
@@ -1460,6 +1461,7 @@ void free_dualiso_full20bit_scratch(dualiso_full20bit_scratch_t * scratch)
     free(scratch->amaze_endchunk_y);
     free(scratch->amaze_thread_id);
     free(scratch->amaze_arguments);
+    free(scratch->amaze_fullres_mask);
     free(scratch->alias_aux);
     free(scratch->mix_chroma_ring);
     memset(scratch, 0, sizeof(*scratch));
@@ -2926,6 +2928,72 @@ static inline void build_ev2raw_lut(int * raw2ev, int * ev2raw_0, int black, int
     //~ printf("%d %d %d %d %d %d %d *%d* %d %d %d %d %d\n", ev2raw[raw2ev[0]], ev2raw[raw2ev[16000]], ev2raw[raw2ev[32000]], ev2raw[raw2ev[131068]], ev2raw[raw2ev[131069]], ev2raw[raw2ev[131070]], ev2raw[raw2ev[131071]], ev2raw[raw2ev[131072]], ev2raw[raw2ev[131073]], ev2raw[raw2ev[131074]], ev2raw[raw2ev[131075]], ev2raw[raw2ev[131076]], ev2raw[raw2ev[132000]]);
 }
 
+/* DUALISO-EV2RAW-LUT-STALE-WHITE-1: the process-wide raw2ev/ev2raw pair of one
+ * interpolation site (AMaZE edge pass, Mean23 fallback), kept across calls.
+ * The site's mutex is held for as long as the tables are read. */
+typedef struct
+{
+    int black;
+    int white;
+    int raw2ev[DUALISO_RAW2EV_LUT_COUNT];   /* EV x EV_RESOLUTION */
+    int ev2raw_0[DUALISO_EV2RAW_LUT_COUNT]; /* ev2raw = ev2raw_0 + 10*EV_RESOLUTION (sub-black, negative EV) */
+} dualiso_static_ev_lut_t;
+
+static pthread_mutex_t g_dualiso_amaze_ev_lut_mutex = PTHREAD_MUTEX_INITIALIZER;
+static dualiso_static_ev_lut_t g_dualiso_amaze_ev_lut = { -1, -1, { 0 }, { 0 } };
+static pthread_mutex_t g_dualiso_mean23_ev_lut_mutex = PTHREAD_MUTEX_INITIALIZER;
+static dualiso_static_ev_lut_t g_dualiso_mean23_ev_lut = { -1, -1, { 0 }, { 0 } };
+
+/* Caller holds the site's mutex. Returns ev2raw (ev2raw_0 + 10*EV_RESOLUTION).
+ * Keyed on every input of build_ev2raw_lut: black, and white (ev2raw clamps to
+ * white from raw2ev[white] up), so a clip with the same black and a different
+ * white never reads the previous clip's table. */
+static int * dualiso_static_ev_lut_ensure_locked(dualiso_static_ev_lut_t * lut, int black, int white)
+{
+    if (black != lut->black || white != lut->white)
+    {
+        build_ev2raw_lut(lut->raw2ev, lut->ev2raw_0, black, white);
+        lut->black = black;
+        lut->white = white;
+    }
+    return lut->ev2raw_0 + 10 * EV_RESOLUTION;
+}
+
+/* Test-only (DUALISO-EV2RAW-LUT-STALE-WHITE-1): serve `site`'s cached tables
+ * (0 = AMaZE edge pass, 1 = Mean23 fallback) for (black, white) through the same
+ * ensure step production uses, and copy them out (DUALISO_RAW2EV_LUT_COUNT and
+ * DUALISO_EV2RAW_LUT_COUNT ints). Returns 0 on a bad argument. */
+int dualisoDebugStaticEvLutForTesting(int site, int black, int white, int * raw2ev_out, int * ev2raw_0_out);
+int dualisoDebugStaticEvLutForTesting(int site, int black, int white, int * raw2ev_out, int * ev2raw_0_out)
+{
+    if ((site != 0 && site != 1) || !raw2ev_out || !ev2raw_0_out
+        || black < 0 || white <= black || (uint32_t)white >= DUALISO_RAW2EV_LUT_COUNT)
+    {
+        return 0;
+    }
+    pthread_mutex_t * mutex = site == 0 ? &g_dualiso_amaze_ev_lut_mutex : &g_dualiso_mean23_ev_lut_mutex;
+    dualiso_static_ev_lut_t * lut = site == 0 ? &g_dualiso_amaze_ev_lut : &g_dualiso_mean23_ev_lut;
+    pthread_mutex_lock(mutex);
+    (void)dualiso_static_ev_lut_ensure_locked(lut, black, white);
+    memcpy(raw2ev_out, lut->raw2ev, sizeof(lut->raw2ev));
+    memcpy(ev2raw_0_out, lut->ev2raw_0, sizeof(lut->ev2raw_0));
+    pthread_mutex_unlock(mutex);
+    return 1;
+}
+
+/* Test-only: a fresh build_ev2raw_lut(black, white) into caller buffers (same sizes). */
+int dualisoDebugBuildEvLutForTesting(int black, int white, int * raw2ev_out, int * ev2raw_0_out);
+int dualisoDebugBuildEvLutForTesting(int black, int white, int * raw2ev_out, int * ev2raw_0_out)
+{
+    if (!raw2ev_out || !ev2raw_0_out
+        || black < 0 || white <= black || (uint32_t)white >= DUALISO_RAW2EV_LUT_COUNT)
+    {
+        return 0;
+    }
+    build_ev2raw_lut(raw2ev_out, ev2raw_0_out, black, white);
+    return 1;
+}
+
 static int ensure_scratch_ev_lut(dualiso_full20bit_scratch_t * scratch,
                                  int black,
                                  int white,
@@ -3123,6 +3191,46 @@ static inline double * build_fullres_curve_float_as_double(dualiso_full20bit_scr
     return fullres_curve_fd;
 }
 
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1: the AMaZE edge pass's dark-row test, fullres_curve[raw] > fullres_thr
+ * on the DOUBLE curve (amaze_interpolate's build_fullres_curve), as a u8[1<<20] table the GPU reads.
+ * Keyed on black, as the curve is. A new writer of a table the GPU uploads, so it stamps
+ * (DUALISO-CONFIGURE-CACHE-1 rule above): scratch->amaze_fullres_mask_generation. */
+static const uint8_t * build_amaze_fullres_mask(dualiso_full20bit_scratch_t * scratch, int black)
+{
+    if(!scratch) return NULL;
+
+    const size_t mask_count = (size_t)(1u << 20);
+    if(scratch->amaze_fullres_mask
+       && scratch->amaze_fullres_mask_capacity >= mask_count
+       && scratch->amaze_fullres_mask_valid
+       && scratch->amaze_fullres_mask_black == black)
+    {
+        return scratch->amaze_fullres_mask;
+    }
+
+    const double * fullres_curve = build_fullres_curve(scratch, black);
+    if(!fullres_curve) return NULL;
+    if(!ensure_reusable_scratch_buffer((void **)&scratch->amaze_fullres_mask,
+                                       &scratch->amaze_fullres_mask_capacity,
+                                       mask_count,
+                                       sizeof(uint8_t)))
+    {
+        return NULL;
+    }
+
+    uint8_t * mask = scratch->amaze_fullres_mask;
+    scratch->amaze_fullres_mask_valid = 0;
+    scratch->amaze_fullres_mask_generation = dualiso_next_lut_stamp();
+    #pragma omp parallel for
+    for (int i = 0; i < (1<<20); i++)
+    {
+        mask[i] = fullres_curve[i] > fullres_thr ? 1 : 0;
+    }
+    scratch->amaze_fullres_mask_black = black;
+    scratch->amaze_fullres_mask_valid = 1;
+    return mask;
+}
+
 static inline int use_final_blend_float_fullres_curve(void)
 {
     return !dualiso_env_truthy(getenv("MLVAPP_DISABLE_DUALISO_FLOAT_FULLRES_CURVE"));
@@ -3201,16 +3309,17 @@ static void* demosaic_wrapper(void* arg) {
     return NULL;
 }
 
-static inline int amaze_interpolate(struct raw_info raw_info,
-                                     uint32_t * raw_buffer_32,
-                                     uint32_t* dark,
-                                     uint32_t* bright,
-                                     int black,
-                                     int white,
-                                     int white_darkened,
-                                     int * is_bright,
-                                     int threads,
-                                     dualiso_full20bit_scratch_t * scratch)
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1: the AMaZE plane stage of amaze_interpolate (squeeze, the float
+ * copy with green halved, the generic AMaZE demosaic, the clamp), shared verbatim by
+ * amaze_interpolate and the export prepare (diso_prepare_gpu_export_recon_state), so the planes the
+ * GPU edge stages read are the bytes the CPU edge stages read. On success the scratch holds
+ * amaze_squeezed[h] (every entry >= 0) and the clamped red/green/blue planes, row stride w + 16. */
+static int amaze_plane_stage(struct raw_info raw_info,
+                             uint32_t * raw_buffer_32,
+                             int black,
+                             int * is_bright,
+                             int threads,
+                             dualiso_full20bit_scratch_t * scratch)
 {
     int w = raw_info.width;
     int h = raw_info.height;
@@ -3271,10 +3380,28 @@ static inline int amaze_interpolate(struct raw_info raw_info,
         dualiso_debug_elapsed_ms(amaze_stage_start);
 
     amaze_stage_start = mlv_stage_timing_now();
+    /* The dark rows pack from their first row's index and the bright rows from h/4*2,
+     * so the last dark rows and the first bright rows share squeezed rows (h/2 and
+     * h/2+1 for h=512 and is_bright {1,1,0,0}). In row order the later row writes
+     * last; under an OpenMP team the two writes raced, so the output depended on the
+     * team and changed from run to run (DUALISO-AMAZE-CHUNK-PARTITION-DETERMINISM-1 r2:
+     * 1299 px at team 16). Only the last row that maps to a squeezed row writes it,
+     * which is the row-order (team 1) result. */
+    unsigned char squeezed_claimed[h];
+    unsigned char row_writes_squeezed[h];
+    memset(squeezed_claimed, 0, (size_t)h);
+    for (int y = h - 1; y >= 0; y--)
+    {
+        row_writes_squeezed[y] = 0;
+        if (squeezed[y] < 0 || squeezed_claimed[squeezed[y]])
+            continue;
+        squeezed_claimed[squeezed[y]] = 1;
+        row_writes_squeezed[y] = 1;
+    }
     #pragma omp parallel for
     for (int y = 0; y < h; y ++)
     {
-        if (squeezed[y] < 0)
+        if (!row_writes_squeezed[y])
             continue;
 
         const uint32_t * src_row = raw_buffer_32 + (size_t)y * (size_t)w;
@@ -3305,23 +3432,18 @@ static inline int amaze_interpolate(struct raw_info raw_info,
     // Multithreaded debayer
     double demosaic_stage_start = mlv_stage_timing_now();
     amaze_stage_start = demosaic_stage_start;
-    int* startchunk_y = scratch->amaze_startchunk_y;
-    int* endchunk_y = scratch->amaze_endchunk_y;
-
-    int chunk_height = h / threads;
-    chunk_height -= chunk_height % 2;
-
-    while(chunk_height <= 32 && threads > 1) {
-        threads--;
-        chunk_height = h / threads;
-        chunk_height -= chunk_height % 2;
-    }
-
-    for (int thread = 0; thread < threads; ++thread) {
-        startchunk_y[thread] = chunk_height * thread;
-        endchunk_y[thread] = chunk_height * (thread + 1);
-    }
-    endchunk_y[threads-1] = h;
+    /* Every worker runs AMaZE over the whole frame and takes every threads-th tile of
+     * its 160x160 tile grid (step 128), so the workers compute exactly the tiles one
+     * call computes and the output is the threads=1 bytes for any thread count
+     * (DUALISO-AMAZE-CHUNK-PARTITION-DETERMINISM-1). Row chunks used to make each chunk
+     * edge an image edge: AMaZE reflects its tile border there and its in-place Nyquist
+     * smoothing (amaze_demosaic.c) depends on where a tile starts. No more workers than
+     * tiles. */
+    const int amaze_tile_count = ((h + 16 + 127) / 128) * ((w + 16 + 127) / 128);
+    if (threads > amaze_tile_count)
+        threads = amaze_tile_count;
+    if (threads < 1)
+        threads = 1;
 
     pthread_t* thread_id = (pthread_t*)scratch->amaze_thread_id;
     amazeinfo_t* amaze_arguments = (amazeinfo_t*)scratch->amaze_arguments;
@@ -3346,10 +3468,11 @@ static inline int amaze_interpolate(struct raw_info raw_info,
             red,
             green,
             blue,
-            0, startchunk_y[thread],
-            w, (endchunk_y[thread] - startchunk_y[thread]),
+            0, 0,
+            w, h,
             0,
-            0
+            0,
+            thread, threads   /* tile share */
         };
         demosaic_thread_args[thread] = (amaze_demosaic_thread_arg_t) {
             &amaze_arguments[thread],
@@ -3420,6 +3543,31 @@ static inline int amaze_interpolate(struct raw_info raw_info,
     }
     g_dualiso_full20bit_timing.interp_amaze_postprocess_ms +=
         dualiso_debug_elapsed_ms(amaze_stage_start);
+    return 1;
+}
+
+static inline int amaze_interpolate(struct raw_info raw_info,
+                                     uint32_t * raw_buffer_32,
+                                     uint32_t* dark,
+                                     uint32_t* bright,
+                                     int black,
+                                     int white,
+                                     int white_darkened,
+                                     int * is_bright,
+                                     int threads,
+                                     dualiso_full20bit_scratch_t * scratch)
+{
+    int w = raw_info.width;
+    int h = raw_info.height;
+    double amaze_stage_start;
+
+    if (!amaze_plane_stage(raw_info, raw_buffer_32, black, is_bright, threads, scratch))
+        return 0;
+
+    int* squeezed = scratch->amaze_squeezed;
+    float** red = scratch->amaze_red_rows;
+    float** green = scratch->amaze_green_rows;
+    float** blue = scratch->amaze_blue_rows;
 #ifndef STDOUT_SILENT
     printf("Edge-directed interpolation...\n");
 #endif
@@ -3457,15 +3605,10 @@ static inline int amaze_interpolate(struct raw_info raw_info,
     
     //~ printf("Cross-correlation...\n");
     
-    /* for fast EV - raw conversion */
-    static int raw2ev[1<<20];   /* EV x EV_RESOLUTION */
-    static int ev2raw_0[24*EV_RESOLUTION];
-    static int previous_black = -1;
-    
-    /* handle sub-black values (negative EV) */
-    int* ev2raw = ev2raw_0 + 10*EV_RESOLUTION;
-    
-    LOCK(ev2raw_mutex)
+    /* for fast EV - raw conversion (g_dualiso_amaze_ev_lut, read under its mutex) */
+    int * raw2ev = g_dualiso_amaze_ev_lut.raw2ev;
+
+    pthread_mutex_lock(&g_dualiso_amaze_ev_lut_mutex);
     {
         int semi_overexposed = 0;
         int not_overexposed = 0;
@@ -3480,11 +3623,8 @@ static inline int amaze_interpolate(struct raw_info raw_info,
         uint64_t edge_scalar_pixels = 0;
 
         amaze_stage_start = mlv_stage_timing_now();
-        if(black != previous_black)
-        {
-            build_ev2raw_lut(raw2ev, ev2raw_0, black, white);
-            previous_black = black;
-        }
+        /* handle sub-black values (negative EV) */
+        int * ev2raw = dualiso_static_ev_lut_ensure_locked(&g_dualiso_amaze_ev_lut, black, white);
         g_dualiso_full20bit_timing.interp_amaze_lut_ms +=
             dualiso_debug_elapsed_ms(amaze_stage_start);
 #ifdef DUALISO_AVX2_AVAILABLE
@@ -3702,7 +3842,7 @@ static inline int amaze_interpolate(struct raw_info raw_info,
         g_dualiso_full20bit_timing.interp_amaze_actual_interp_ms +=
             dualiso_debug_elapsed_ms(amaze_stage_start);
     }
-    UNLOCK(ev2raw_mutex)
+    pthread_mutex_unlock(&g_dualiso_amaze_ev_lut_mutex);
 
     return 1;
 }
@@ -3799,29 +3939,19 @@ static inline void mean23_interpolate(struct raw_info raw_info, uint32_t * raw_b
     }
 
     /* Fallback for callers without reusable scratch storage. */
-    static int raw2ev[1<<20];   /* EV x EV_RESOLUTION */
-    static int ev2raw_0[24*EV_RESOLUTION];
-    static int previous_black = -1;
-    
-    int* ev2raw = ev2raw_0 + 10*EV_RESOLUTION;
-    
-    LOCK(ev2raw_mutex)
+    pthread_mutex_lock(&g_dualiso_mean23_ev_lut_mutex);
     {
-        if(black != previous_black)
-        {
-            build_ev2raw_lut(raw2ev, ev2raw_0, black, white);
-            previous_black = black;
-        }
+        int * ev2raw = dualiso_static_ev_lut_ensure_locked(&g_dualiso_mean23_ev_lut, black, white);
         mean23_interpolate_with_lut(raw_info,
                                     raw_buffer_32,
                                     dark,
                                     bright,
                                     white_darkened,
                                     is_bright,
-                                    raw2ev,
+                                    g_dualiso_mean23_ev_lut.raw2ev,
                                     ev2raw);
     }
-    UNLOCK(ev2raw_mutex)
+    pthread_mutex_unlock(&g_dualiso_mean23_ev_lut_mutex);
 }
 
 static inline void border_interpolate(struct raw_info raw_info, uint32_t * raw_buffer_32, uint32_t* dark, uint32_t* bright, int * is_bright)
@@ -6846,6 +6976,16 @@ static const double * dualiso_select_gpu_mix_curve(const dualiso_full20bit_scrat
     return NULL;
 }
 
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1 r3 (adversary 73fd7925 A1): every CPU consumer of the promoted
+ * 20-bit dark noise (build_alias_map, the fullres mix, the final blend) takes it as an int
+ * parameter, so C truncates it. A GPU recon state publishes that same truncated value; a backend
+ * that rounds a fractional value (igpu_recon_cuda.cu did, (int)(x + 0.5)) would otherwise use 3
+ * where the CPU used 2 for a promoted noise of 2.61. */
+static double diso_gpu_state_dark_noise(double promoted_dark_noise)
+{
+    return (double)(int)promoted_dark_noise;
+}
+
 static void dualiso_debug_publish_gpu_recon_state(int ret,
                                                   int rggb,
                                                   struct raw_info raw_info,
@@ -6878,7 +7018,10 @@ static void dualiso_debug_publish_gpu_recon_state(int ret,
         return;
     }
 
-    if(interp_method != 1 || !use_fullres || chroma_smooth_method > 1)
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1: capture mode 2 also publishes an AMaZE state, with the planes
+     * this very call's amaze_interpolate left in the scratch. */
+    const int amaze_capture = (interp_method == 0 && g_dualiso_gpu_recon_state_capture_enabled == 2);
+    if((interp_method != 1 && !amaze_capture) || !use_fullres || chroma_smooth_method > 1)
     {
         g_dualiso_last_gpu_recon_state = state;
         return;
@@ -6893,6 +7036,27 @@ static void dualiso_debug_publish_gpu_recon_state(int ret,
         g_dualiso_last_gpu_recon_state = state;
         return;
     }
+    if(amaze_capture)
+    {
+        const uint8_t * amaze_mask = build_amaze_fullres_mask(scratch, (int)black);
+        if(!amaze_mask
+         || !scratch->amaze_squeezed
+         || !scratch->amaze_red_storage
+         || !scratch->amaze_green_storage
+         || !scratch->amaze_blue_storage)
+        {
+            g_dualiso_last_gpu_recon_state = state;
+            return;
+        }
+        state.amaze_red = scratch->amaze_red_storage;
+        state.amaze_green = scratch->amaze_green_storage;
+        state.amaze_blue = scratch->amaze_blue_storage;
+        state.amaze_squeezed = scratch->amaze_squeezed;
+        state.amaze_plane_stride = raw_info.width + 16;
+        state.amaze_plane_rows = raw_info.height;
+        state.amaze_fullres_mask = amaze_mask;
+        state.amaze_fullres_mask_generation = scratch->amaze_fullres_mask_generation;
+    }
 
     state.valid = 1;
     state.width = raw_info.width;
@@ -6902,7 +7066,7 @@ static void dualiso_debug_publish_gpu_recon_state(int ret,
     state.white_darkened = (int)white_darkened;
     state.black_delta = black_delta_14 * 64;
     state.ev_correction = corr_ev;
-    state.dark_noise = dark_noise;
+    state.dark_noise = diso_gpu_state_dark_noise(dark_noise);
     state.interp_method = interp_method;
     state.use_alias_map = use_alias_map != 0;
     state.use_fullres = use_fullres != 0;
@@ -7508,7 +7672,7 @@ int diso_prepare_gpu_recon_state(struct raw_info raw_info,
     state->white_darkened = white_darkened;
     state->black_delta = staged_black_delta * 64;
     state->ev_correction = corr_ev;
-    state->dark_noise = dark_noise;
+    state->dark_noise = diso_gpu_state_dark_noise(dark_noise);
     state->interp_method = interp_method;
     state->use_alias_map = use_alias_map != 0;
     state->use_fullres = use_fullres != 0;
@@ -7526,6 +7690,305 @@ int diso_prepare_gpu_recon_state(struct raw_info raw_info,
     g_dualiso_full20bit_timing.valid = 1;
     DUALISO_GPU_PREP_RETURN(1);
 #undef DUALISO_GPU_PREP_RETURN
+}
+
+int diso_prepare_gpu_export_recon_state(struct raw_info raw_info,
+                                        uint16_t * image_data,
+                                        int dark_frame,
+                                        int iso1,
+                                        int iso2,
+                                        int * iso_pattern,
+                                        int * auto_correction,
+                                        double * ev_correction,
+                                        int * black_delta,
+                                        int interp_method,
+                                        int use_alias_map,
+                                        int use_fullres,
+                                        int chroma_smooth_method,
+                                        int playback_preview_scale_factor,
+                                        int threads,
+                                        int admit_amaze,
+                                        dualiso_full20bit_scratch_t * scratch,
+                                        dualiso_gpu_recon_state_t * state)
+{
+    if (interp_method != 0 || !admit_amaze)
+    {
+        /* Mean23, and AMaZE when not admitted: exactly the playback/export prepare of before
+         * (it refuses AMaZE). */
+        return diso_prepare_gpu_recon_state(raw_info,
+                                            image_data,
+                                            dark_frame,
+                                            iso1,
+                                            iso2,
+                                            iso_pattern,
+                                            auto_correction,
+                                            ev_correction,
+                                            black_delta,
+                                            interp_method,
+                                            use_alias_map,
+                                            use_fullres,
+                                            chroma_smooth_method,
+                                            playback_preview_scale_factor,
+                                            threads,
+                                            scratch,
+                                            state);
+    }
+
+    /* AMaZE, admitted (DUALISO-GPU-AMAZE-RECON-CUDA-1 round 1, hybrid). Everything up to the end of
+     * the plane stage is diso_get_full20bit's AMaZE path verbatim, on the same scratch, so the planes
+     * handed to the GPU are the bytes the CPU edge stages would read. */
+    const double full20_start = mlv_stage_timing_now();
+    int restore_iso_pattern_on_failure = 0;
+    int initial_iso_pattern = 0;
+    dualiso_debug_reset_full20bit_timing();
+    dualiso_debug_set_full20bit_path(DUALISO_FULL20_PATH_GPU_PREPARE,
+                                     raw_info,
+                                     interp_method,
+                                     use_alias_map,
+                                     use_fullres,
+                                     playback_preview_scale_factor,
+                                     threads);
+#define DUALISO_GPU_EXPORT_PREP_RETURN(value) do { \
+    const int dualiso_return_value = (value); \
+    if (!dualiso_return_value && restore_iso_pattern_on_failure && iso_pattern) \
+        *iso_pattern = initial_iso_pattern; \
+    dualiso_debug_finish_full20bit_timing(full20_start); \
+    return dualiso_return_value; \
+} while (0)
+
+    if (state)
+    {
+        memset(state, 0, sizeof(*state));
+    }
+    if (!state || !image_data || !iso_pattern || !auto_correction || !ev_correction
+     || !black_delta || !scratch)
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+    initial_iso_pattern = *iso_pattern;
+    restore_iso_pattern_on_failure = 1;
+    int staged_auto_correction = *auto_correction;
+    double staged_ev_correction = *ev_correction;
+    int staged_black_delta = *black_delta;
+
+    int w = raw_info.width;
+    int h = raw_info.height;
+    const int effective_chroma_smooth_method =
+        dualiso_supported_chroma_smooth_method(chroma_smooth_method);
+
+    /* The GPU downstream needs full-res on and chroma off or 2x2, as for Mean23; the CPU AMaZE
+     * path needs threads > 0. */
+    if (threads <= 0 || !use_fullres || effective_chroma_smooth_method > 1)
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+    /* r2 adversary 92af8544 A2: histogram matching (auto_correction == -2) applies a 20-bit
+     * black_delta inside match_exposures but publishes it rounded through the 14-bit domain, so the
+     * backend's k_promote_match (which re-applies the published value) cannot reproduce the
+     * post-match buffer the CPU planes were demosaiced from. Refused before anything is committed,
+     * so the CPU recon runs with the caller's values untouched. */
+    if (staged_auto_correction == -2)
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+
+    const int rggb = ((raw_info.cfa_pattern == 0) || (raw_info.cfa_pattern == 0x02010100)) ? 1 : 0;
+    if (!rggb)
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+
+    size_t checked_full20_pixels = 0;
+    if (!dualiso_checked_full20_frame_geometry(raw_info, &checked_full20_pixels))
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+    /* diso_get_full20bit's AMaZE guard: the 16-pixel reflection border reads index 32. */
+    if (raw_info.width < 33 || raw_info.height < 33)
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+    /* r5 (opus r4 note): no histogram-geometry check here. auto_correction == -2 was refused
+     * above, so the copy of diso_get_full20bit's -2 block that stood here could never run. */
+
+    int is_bright[4];
+    double stage_start = mlv_stage_timing_now();
+    if (!dualiso_resolve_iso_pattern(raw_info, image_data, rggb, iso_pattern, is_bright, scratch))
+    {
+        g_dualiso_full20bit_timing.pattern_ms += dualiso_debug_elapsed_ms(stage_start);
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+    g_dualiso_full20bit_timing.pattern_ms += dualiso_debug_elapsed_ms(stage_start);
+
+    raw_info.black_level *= 64;
+    raw_info.white_level *= 64;
+
+    const int black = raw_info.black_level;
+    int white = raw_info.white_level / 64;
+    int white_bright = white / 2;
+    white *= 64;
+    white_bright *= 64;
+    raw_info.white_level = white;
+
+    double noise_std[4];
+    double dark_noise = 0.0;
+    double bright_noise = 0.0;
+    double dark_noise_ev = 0.0;
+    double bright_noise_ev = 0.0;
+    stage_start = mlv_stage_timing_now();
+    const double noise_avg = compute_noise(raw_info,
+                                           image_data,
+                                           noise_std,
+                                           &dark_noise,
+                                           &bright_noise,
+                                           &dark_noise_ev,
+                                           &bright_noise_ev);
+    g_dualiso_full20bit_timing.noise_ms += dualiso_debug_elapsed_ms(stage_start);
+    if (!isfinite(noise_avg)
+        || !isfinite(dark_noise)
+        || !isfinite(bright_noise)
+        || !isfinite(dark_noise_ev)
+        || !isfinite(bright_noise_ev)
+        || dark_noise <= 0.0
+        || bright_noise <= 0.0)
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+
+    stage_start = mlv_stage_timing_now();
+    if (!ensure_full20bit_pixel_capacity(scratch, checked_full20_pixels))
+    {
+        g_dualiso_full20bit_timing.scratch_ms += dualiso_debug_elapsed_ms(stage_start);
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+    g_dualiso_full20bit_timing.scratch_ms += dualiso_debug_elapsed_ms(stage_start);
+
+    stage_start = mlv_stage_timing_now();
+    uint32_t * raw_buffer_32 = convert_to_20bit(raw_info, image_data, scratch->raw_buffer_32);
+    g_dualiso_full20bit_timing.convert20_ms += dualiso_debug_elapsed_ms(stage_start);
+    if (!raw_buffer_32)
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+
+    dark_noise *= 64;
+    bright_noise *= 64;
+    dark_noise_ev += 6;
+    bright_noise_ev += 6;
+
+    int white_darkened = white_bright;
+    stage_start = mlv_stage_timing_now();
+    const int expo_matched = match_exposures(raw_info,
+                                             raw_buffer_32,
+                                             dark_frame,
+                                             iso1,
+                                             iso2,
+                                             &staged_auto_correction,
+                                             &staged_ev_correction,
+                                             &staged_black_delta,
+                                             &white_darkened,
+                                             is_bright,
+                                             scratch);
+    if (expo_matched <= 0)
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+    const double corr_ev = ABS(staged_ev_correction);
+    g_dualiso_full20bit_timing.match_ms += dualiso_debug_elapsed_ms(stage_start);
+
+    const double lowiso_dr = log2(white - black) - dark_noise_ev;
+    if (!isfinite(lowiso_dr))
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+
+    stage_start = mlv_stage_timing_now();
+    if (!amaze_plane_stage(raw_info, raw_buffer_32, black, is_bright, threads, scratch))
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+    g_dualiso_full20bit_timing.interp_amaze_ms += dualiso_debug_elapsed_ms(stage_start);
+    g_dualiso_full20bit_timing.interp_ms += dualiso_debug_elapsed_ms(stage_start);
+
+    const uint8_t * amaze_mask = build_amaze_fullres_mask(scratch, black);
+    if (!amaze_mask)
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+
+    double * mix_curve = NULL;
+    int mix_curve_slot = 0;
+    int * raw2ev = NULL;
+    float * raw2ev_float = NULL;
+    int * ev2raw = NULL;
+    if (!prepare_mix_curve_and_ev_lut((uint32_t)black,
+                                      (uint32_t)white,
+                                      corr_ev,
+                                      lowiso_dr,
+                                      scratch,
+                                      0,
+                                      &mix_curve,
+                                      &mix_curve_slot,
+                                      &raw2ev,
+                                      &raw2ev_float,
+                                      &ev2raw))
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+    (void)mix_curve_slot;
+    (void)raw2ev;
+    (void)raw2ev_float;
+    (void)ev2raw;
+
+    const double * fullres_curve = build_fullres_curve_float_as_double(scratch, black);
+    if (!scratch->ev_raw2ev || !scratch->ev2raw_0 || !mix_curve || !fullres_curve)
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
+    const int fullres_mesh_guard =
+        dualiso_x1_playback_fullres_mesh_fix_enabled(playback_preview_scale_factor,
+                                                     use_alias_map,
+                                                     use_fullres,
+                                                     effective_chroma_smooth_method);
+
+    *auto_correction = staged_auto_correction;
+    *ev_correction = staged_ev_correction;
+    *black_delta = staged_black_delta;
+    restore_iso_pattern_on_failure = 0;
+    state->valid = 1;
+    state->width = raw_info.width;
+    state->height = raw_info.height;
+    state->black_level = black;
+    state->white_level = white;
+    state->white_darkened = white_darkened;
+    state->black_delta = staged_black_delta * 64;
+    state->ev_correction = corr_ev;
+    state->dark_noise = diso_gpu_state_dark_noise(dark_noise);
+    state->interp_method = 0;
+    state->use_alias_map = use_alias_map != 0;
+    state->use_fullres = use_fullres != 0;
+    state->chroma_smooth_method = effective_chroma_smooth_method;
+    state->playback_preview_scale_factor = playback_preview_scale_factor;
+    memcpy(state->is_bright, is_bright, sizeof(state->is_bright));
+    state->raw2ev = scratch->ev_raw2ev;
+    state->ev2raw = scratch->ev2raw_0;
+    state->mix_curve = mix_curve;
+    state->fullres_curve = fullres_curve;
+    state->apply_dither = dualiso_final_blend_will_fuse_to_16bit(fullres_mesh_guard);
+    state->randn05 = state->apply_dither ? randn05_cache : NULL;
+    state->lut_generation = dualiso_gpu_lut_generation(scratch, mix_curve);
+    state->amaze_red = scratch->amaze_red_storage;
+    state->amaze_green = scratch->amaze_green_storage;
+    state->amaze_blue = scratch->amaze_blue_storage;
+    state->amaze_squeezed = scratch->amaze_squeezed;
+    state->amaze_plane_stride = w + 16;
+    state->amaze_plane_rows = h;
+    state->amaze_fullres_mask = amaze_mask;
+    state->amaze_fullres_mask_generation = scratch->amaze_fullres_mask_generation;
+
+    g_dualiso_full20bit_timing.valid = 1;
+    DUALISO_GPU_EXPORT_PREP_RETURN(1);
+#undef DUALISO_GPU_EXPORT_PREP_RETURN
 }
 
 int diso_get_full20bit(struct raw_info raw_info, uint16_t * image_data, int dark_frame, int iso1, int iso2, int * iso_pattern, int * auto_correction, double * ev_correction, int * black_delta, int interp_method, int use_alias_map, int use_fullres, int chroma_smooth_method, int playback_preview_scale_factor, int threads, dualiso_full20bit_scratch_t * scratch)

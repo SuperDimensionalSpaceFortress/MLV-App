@@ -282,7 +282,11 @@ int noteSites(const QString & source)
 // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1: AMaZE 49 = 17 macro notes (+11: the Row 0 probe's host_alloc,
 // device_pointer, sm_clock, event_create, elapsed, event_start, event_join; the Row K kick's stream, host_alloc,
 // launch, submit) + the same 32 evaluated entries.
-constexpr int kReconNotes = 27;
+// DUALISO-GPU-AMAZE-RECON-CUDA-1 (r2 adversary A3 sibling, r4 census): recon 28 = 25 macro notes (+1: the
+// IGPU_LUT_ALLOC macro in igpu_recon_set_luts, which re-derives lut_allocated_bytes after every allocation, a failed
+// one included, so it cannot reuse CK and notes the failed allocation's code in its own rc != cudaSuccess block)
+// + the same 3 evaluated entries.
+constexpr int kReconNotes = 28;
 constexpr int kAmazeNotes = 49;
 
 QStringList failureCensus(const QString & recon, const QString & amaze)
@@ -728,7 +732,7 @@ TEST(GpuFieldTelemetry, CudaFailureBranchesNoteTheCodeAndAddNoSync)
     // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1: + 11 macro notes (probe:* x7, clock_kick:* x4), each in its
     // rc != cudaSuccess branch
     ASSERT_EQ(49, noteSites(amaze)); // exact (r8 38, r7 22)
-    ASSERT_EQ(27, noteSites(recon)); // r8: exact (r7 17)
+    ASSERT_EQ(28, noteSites(recon)); // exact (DUALISO-GPU-AMAZE-RECON-CUDA-1 +1 IGPU_LUT_ALLOC; r8 27, r7 17)
     // r3: the exact counts and the brace-scope check (FailureCensusIsExactAndBraceScoped).
     ASSERT_EQ(std::string(), failureCensus(recon, amaze).join(QStringLiteral("; ")).toStdString());
     // Every note is in a failure branch: the line before it opens an rc/e != cudaSuccess branch,
@@ -957,13 +961,24 @@ TEST(GpuFieldTelemetry, FailureCensusIsExactAndBraceScoped)
     const QString amaze = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_amaze_debayer_cuda.cu"));
     ASSERT_EQ(kReconNotes, noteSites(recon));
     ASSERT_EQ(kAmazeNotes, noteSites(amaze));
-    ASSERT_EQ(24, (int)recon.count(QStringLiteral("IGPU_CUDA_ERROR_NOTE(")));  // r8: + 3 evaluated entries
+    ASSERT_EQ(25, (int)recon.count(QStringLiteral("IGPU_CUDA_ERROR_NOTE(")));  // + 3 evaluated entries (r8 24; DUALISO-GPU-AMAZE-RECON-CUDA-1 +1)
+    // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: the IGPU_LUT_ALLOC note is on its own line inside its failure block.
+    ASSERT_TRUE(recon.contains(QStringLiteral(
+        "        if (_le != cudaSuccess) { \\\n            IGPU_CUDA_ERROR_NOTE(_le, #call); \\\n")));
     ASSERT_EQ(17, (int)amaze.count(QStringLiteral("IGPU_CUDA_ERROR_NOTE(")));  // + 32 evaluated entries (r8 6; FIRST-AMAZE-AT-PLAY-1 +11)
     ASSERT_EQ(std::string(), failureCensus(recon, amaze).join(QStringLiteral("; ")).toStdString());
 
-    // Mutation 1 (sol's replay): drop the preupload:submit note -> recon count 26.
+    // Mutation 1 (sol's replay): drop the preupload:submit note -> recon count one short.
     const QString noSubmit = replacedOnce(recon, QStringLiteral("        IGPU_CUDA_ERROR_NOTE(e, \"preupload:submit\");\n"), QString());
-    ASSERT_EQ(std::string("recon notes 26 != 27"), failureCensus(noSubmit, amaze).join(QStringLiteral("; ")).toStdString());
+    ASSERT_EQ(std::string("recon notes 27 != 28"), failureCensus(noSubmit, amaze).join(QStringLiteral("; ")).toStdString());
+    // Mutation 1b (DUALISO-GPU-AMAZE-RECON-CUDA-1 r4, the 166f796b shape): the IGPU_LUT_ALLOC note on its if line.
+    // Same count, but the brace-scoped census reports it outside a failure branch.
+    const QString lutSameLine = replacedOnce(recon,
+        QStringLiteral("        if (_le != cudaSuccess) { \\\n            IGPU_CUDA_ERROR_NOTE(_le, #call); \\\n"),
+        QStringLiteral("        if (_le != cudaSuccess) { IGPU_CUDA_ERROR_NOTE(_le, #call); \\\n"));
+    const QStringList lutProblems = failureCensus(lutSameLine, amaze);
+    ASSERT_EQ(1, (int)lutProblems.size());
+    ASSERT_TRUE(lutProblems[0].startsWith(QStringLiteral("recon:")));
     // Mutation 2: drop one AMaZE note -> one short (r8: the register note; the map note is an evaluated entry).
     const QString noMap = replacedOnce(amaze, QStringLiteral("            IGPU_CUDA_ERROR_NOTE(rc, \"gl_r16_in:register\");\n"), QString());
     ASSERT_EQ(std::string("amaze notes 48 != 49"), failureCensus(recon, noMap).join(QStringLiteral("; ")).toStdString());
@@ -989,7 +1004,7 @@ TEST(GpuFieldTelemetry, FailureCensusIsExactAndBraceScoped)
     const QString successArm = replacedOnce(recon,
         QStringLiteral("    if (e == cudaSuccess) {\n        slot->bytes = input_bytes;\n"),
         QStringLiteral("    if (e == cudaSuccess) {\n        IGPU_CUDA_ERROR_NOTE(e, \"preupload:success_arm\");\n        slot->bytes = input_bytes;\n"));
-    ASSERT_TRUE(failureCensus(successArm, amaze).join(QStringLiteral("; ")).contains(QStringLiteral("recon notes 28 != 27")));
+    ASSERT_TRUE(failureCensus(successArm, amaze).join(QStringLiteral("; ")).contains(QStringLiteral("recon notes 29 != 28")));
     ASSERT_EQ(2, (int)failureCensus(successArm, amaze).size());
 }
 
@@ -1273,7 +1288,7 @@ TEST(GpuFieldTelemetry, CreateEventFailureIsNotedBeforeItReturns)
     ASSERT_EQ(std::string(), failureCensus(recon, amaze).join(QStringLiteral("; ")).toStdString());
     // Mutation: the b7fef9b3 shape, the failure returned with no note.
     const QString bare = replacedOnce(recon, QStringLiteral("        IGPU_CUDA_ERROR_NOTE(ev, \"create:event_create\");\n"), QString());
-    ASSERT_EQ(std::string("recon notes 26 != 27"), failureCensus(bare, amaze).join(QStringLiteral("; ")).toStdString());
+    ASSERT_EQ(std::string("recon notes 27 != 28"), failureCensus(bare, amaze).join(QStringLiteral("; ")).toStdString());
 }
 
 // r4 B1 (sol r2 blocker 1 = fable PREUPLOAD-SETDEVICE-NOTE-1): igpu_recon_preupload_frame's
@@ -1296,7 +1311,7 @@ TEST(GpuFieldTelemetry, PreuploadSetDeviceFailureIsNotedOnThePreuploadChannel)
 
     // Mutation: the r3 line, a bare return with no note.
     const QString r3 = replacedOnce(recon, noted, QStringLiteral("    if (cudaSetDevice(b->device) != cudaSuccess) return -1;\n"));
-    ASSERT_EQ(std::string("recon notes 26 != 27"), failureCensus(r3, amaze).join(QStringLiteral("; ")).toStdString());
+    ASSERT_EQ(std::string("recon notes 27 != 28"), failureCensus(r3, amaze).join(QStringLiteral("; ")).toStdString());
     ASSERT_EQ(std::string("preupload CUDA failure returns without a note; preupload notes 11 != 12"),
               preuploadChannelCensus(r3).join(QStringLiteral("; ")).toStdString());
     // Mutation: a preupload note under a site the slot would route to the render channel.
@@ -1340,7 +1355,11 @@ TEST(GpuFieldTelemetry, CapturesTakeFromTheirOwnChannelOnce)
     };
     ASSERT_EQ(1, matches("\"recon:preupload\",\\s*IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD,"));
     ASSERT_EQ(3, matches("\"recon:(set_clip|set_luts|run)\",\\s*IGPU_CUDA_ERROR_CHANNEL_RENDER,"));
-    ASSERT_EQ(4, (int)llrawproc.count(QStringLiteral("llrawproc_gpu_stage_telemetry_capture(g, ")));
+    // DUALISO-GPU-AMAZE-RECON-CUDA-1 (r2 adversary A2 and its siblings): every CUDA-touching call made under the
+    // backend mutex is captured so a device-loss code reaches the suppression scan before the unlock: the AMaZE
+    // frame upload, the device-output retain and the device-to-GL copy, each on the render channel. 4 + 3 = 7.
+    ASSERT_EQ(3, matches("\"recon:(set_amaze_frame|retain|copy_to_gl)\",\\s*IGPU_CUDA_ERROR_CHANNEL_RENDER,"));
+    ASSERT_EQ(7, (int)llrawproc.count(QStringLiteral("llrawproc_gpu_stage_telemetry_capture(g, ")));
 }
 
 // r5 B1/B2/H1 wiring (sol r3 blocker, fable r3 uncaptured sites, both keys' drop visibility): the
@@ -1363,7 +1382,8 @@ TEST(GpuFieldTelemetry, CapturesDrainEveryNoteAndOrphansAtEntry)
     const QString llrawproc = readRepoFile(QStringLiteral("src/mlv/llrawproc/llrawproc.c"));
     ASSERT_TRUE(llrawproc.contains(QStringLiteral("GetProcAddress(g->dll, \"igpu_recon_drain_cuda_errors\")")));
     ASSERT_TRUE(llrawproc.contains(QStringLiteral("GetProcAddress(g->dll, \"igpu_recon_cuda_error_pending_word\")")));
-    ASSERT_EQ(4, (int)llrawproc.count(QStringLiteral("llrawproc_gpu_stage_telemetry_enter(g, ")));
+    // DUALISO-GPU-AMAZE-RECON-CUDA-1: + set_amaze_frame, retain and copy_to_gl (see CapturesTakeFromTheirOwnChannelOnce).
+    ASSERT_EQ(7, (int)llrawproc.count(QStringLiteral("llrawproc_gpu_stage_telemetry_enter(g, ")));
     // The entry: one relaxed load decides; the drain (its lock) only when something is pending.
     ASSERT_TRUE(llrawproc.contains(QStringLiteral(
         "    if(g->cuda_error_pending[channel]\n"
@@ -1382,6 +1402,13 @@ TEST(GpuFieldTelemetry, CapturesDrainEveryNoteAndOrphansAtEntry)
     ASSERT_TRUE(enterLuts > 0 && enterLuts < llrawproc.indexOf(QStringLiteral("rc = g->set_luts(g->backend, &luts);")));
     ASSERT_TRUE(enterRun > 0 && enterRun < llrawproc.indexOf(QStringLiteral("rc = g->run_preuploaded(g->backend,")));
     ASSERT_TRUE(enterPre > 0 && enterPre < llrawproc.indexOf(QStringLiteral("rc = g->preupload_frame(g->backend,")));
+    // DUALISO-GPU-AMAZE-RECON-CUDA-1: the three new captures enter before their backend calls too.
+    const int enterAmaze = llrawproc.indexOf(QStringLiteral("llrawproc_gpu_stage_telemetry_enter(g, amaze_event,"));
+    const int enterRetain = llrawproc.indexOf(QStringLiteral("llrawproc_gpu_stage_telemetry_enter(g, retain_event,"));
+    const int enterCopy = llrawproc.indexOf(QStringLiteral("llrawproc_gpu_stage_telemetry_enter(g, &copy_event,"));
+    ASSERT_TRUE(enterAmaze > 0 && enterAmaze < llrawproc.indexOf(QStringLiteral("rc = g->set_amaze_frame(g->backend, &amaze_frame);")));
+    ASSERT_TRUE(enterRetain > 0 && enterRetain < llrawproc.indexOf(QStringLiteral("g->retain_last_device_output(g->backend,"), enterRetain));
+    ASSERT_TRUE(enterCopy > 0 && enterCopy < llrawproc.indexOf(QStringLiteral("rc = g->copy_last_device_output_to_gl_texture(g->backend, gl_texture_id);")));
 
     core::Fault f;
     f.dll = "recon";

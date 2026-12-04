@@ -110,6 +110,8 @@ SOURCES += \
     $$REPO_ROOT/src/dng/dng_reader.c \
     $$REPO_ROOT/platform/mlv_blender/MLVBlender.c \
     $$REPO_ROOT/src/batch/BatchLogger.cpp \
+    $$REPO_ROOT/src/batch/BatchProgressJson.cpp \
+    $$REPO_ROOT/src/batch/BatchJob.cpp \
     $$REPO_ROOT/src/batch/BatchContext.cpp \
     $$REPO_ROOT/src/batch/BatchPrompts.cpp \
     $$REPO_ROOT/src/batch/CdngSequenceExport.cpp \
@@ -153,11 +155,13 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_upstream_sync_hardening.cpp \
     $$REPO_ROOT/tests/pipeline/test_phase3_parity.cpp \
     $$REPO_ROOT/tests/pipeline/test_cdng_sequence_export.cpp \
+    $$REPO_ROOT/tests/pipeline/test_batch_runner_cli.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_fixture_scene.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_wb_gate_probe.cpp \
     $$REPO_ROOT/tests/pipeline/test_repo_root_pin.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_fixture_neutral_probe.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_flavors.cpp \
+    $$REPO_ROOT/tests/pipeline/test_export_rendered_look_assist_grade.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_flavor_distinctness.cpp \
     $$REPO_ROOT/tests/pipeline/test_sh_frame_state_proxy.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_analysis_render_race.cpp \
@@ -176,11 +180,15 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_visual_capture_source_hash.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_split_timing.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_configure_cache.cpp \
+    $$REPO_ROOT/tests/pipeline/test_dualiso_amaze_partition.cpp \
+    $$REPO_ROOT/tests/pipeline/test_dualiso_static_ev_lut.cpp \
+    $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_amaze_export.cpp \
     $$REPO_ROOT/tests/pipeline/test_lj92_pred1_reader.cpp \
     $$REPO_ROOT/tests/pipeline/test_receipt_grade_engine.cpp \
     $$REPO_ROOT/tests/pipeline/test_receipt_grade_masks.cpp
 
 HEADERS += \
+    $$REPO_ROOT/src/batch/ReceiptXmlWalk.h \
     $$REPO_ROOT/src/processing/ThreadExitCache.h \
     $$REPO_ROOT/platform/qt/Debayered16ReconReusePolicy.h \
     $$REPO_ROOT/tests/common/minitest.h \

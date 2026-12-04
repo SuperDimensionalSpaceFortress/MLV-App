@@ -96,11 +96,11 @@ static uint64_t file_set_pos(FILE *stream, uint64_t offset, int whence)
 
 enum { IMG_SIZE_UNPACKED, IMG_SIZE_PACKED, IMG_SIZE_LOSLESS };
 
-static void apply_llrawproc_locked(mlvObject_t * mlv_data,
-                                   uint16_t * image_buf_unpacked,
-                                   uint64_t image_size_unpacked)
+static void apply_llrawproc_locked(mlvObject_t * mlv_data, uint16_t * image_buf_unpacked, uint64_t image_size_unpacked)
 {
+    const int previous = llrpSetDngExportForCurrentThread(1); /* only a DNG export frame may use GPU AMaZE */
     applyLLRawProcObject(mlv_data, image_buf_unpacked, image_size_unpacked);
+    (void)llrpSetDngExportForCurrentThread(previous);
 }
 
 typedef enum
@@ -158,6 +158,14 @@ typedef struct
     int gpu_export_allocated_bytes_valid;
     uint64_t gpu_export_allocated_bytes;
     int gpu_export_skip_code;
+    /* EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1: this frame's GPU recon configure outcome (llrpGpuExportTelemetry_t) */
+    int gpu_recon_configure_evaluated;
+    int gpu_recon_cache_hit;
+    int gpu_recon_set_iso_pattern;
+    int gpu_recon_set_clip_reason;
+    int gpu_recon_set_luts;
+    int gpu_recon_set_reduced_iso_notch;
+    int gpu_recon_configure_failed;
     int dng_compress_bytes_valid;
     uint64_t dng_compress_input_bytes;
     uint64_t dng_compress_output_bytes;
@@ -225,6 +233,18 @@ static const char * export_profile_gpu_export_skip_reason(int skip_code)
         case LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION:
                                                             return "unsupported_interpolation";
         default:                                        return "unknown";
+    }
+}
+
+static const char * export_profile_gpu_recon_set_clip_reason(int reason)
+{
+    switch(reason)
+    {
+        case LLRP_GPU_RECON_SET_CLIP_REASON_FIRST:   return "first";
+        case LLRP_GPU_RECON_SET_CLIP_REASON_DIMS:    return "dims";
+        case LLRP_GPU_RECON_SET_CLIP_REASON_PATTERN: return "pattern";
+        case LLRP_GPU_RECON_SET_CLIP_REASON_LEVELS:  return "levels";
+        default:                                     return "none";
     }
 }
 
@@ -623,6 +643,17 @@ static void export_profile_note_gpu_export_telemetry(exportProfileFrame_t * fram
         telemetry.allocated_bytes_valid ? 1 : 0;
     frame->gpu_export_allocated_bytes = telemetry.allocated_bytes;
     frame->gpu_export_skip_code = telemetry.skip_code;
+    frame->gpu_recon_configure_evaluated = telemetry.configure_evaluated ? 1 : 0;
+    frame->gpu_recon_cache_hit = telemetry.cache_hit ? 1 : 0;
+    frame->gpu_recon_set_iso_pattern = telemetry.set_iso_pattern ? 1 : 0;
+    frame->gpu_recon_set_clip_reason =
+        (telemetry.set_clip_reason > LLRP_GPU_RECON_SET_CLIP_REASON_NONE
+      && telemetry.set_clip_reason < LLRP_GPU_RECON_SET_CLIP_REASON_COUNT)
+            ? telemetry.set_clip_reason
+            : LLRP_GPU_RECON_SET_CLIP_REASON_NONE;
+    frame->gpu_recon_set_luts = telemetry.set_luts ? 1 : 0;
+    frame->gpu_recon_set_reduced_iso_notch = telemetry.set_reduced_iso_notch ? 1 : 0;
+    frame->gpu_recon_configure_failed = telemetry.configure_failed ? 1 : 0;
 }
 
 static void export_profile_note_dng_compress_bytes(exportProfileFrame_t * frame,
@@ -1101,6 +1132,14 @@ static void export_profile_write_json(void)
     unsigned gpu_export_skipped_frames = 0;
     unsigned gpu_export_skip_counts[LLRP_GPU_EXPORT_SKIP_COUNT] = {0};
     uint64_t gpu_export_max_allocated_bytes = 0;
+    unsigned gpu_recon_configure_evaluated_frames = 0;
+    unsigned gpu_recon_cache_hit_frames = 0;
+    unsigned gpu_recon_set_iso_pattern_frames = 0;
+    unsigned gpu_recon_set_clip_frames = 0;
+    unsigned gpu_recon_set_clip_reason_counts[LLRP_GPU_RECON_SET_CLIP_REASON_COUNT] = {0};
+    unsigned gpu_recon_set_luts_frames = 0;
+    unsigned gpu_recon_set_reduced_iso_notch_frames = 0;
+    unsigned gpu_recon_configure_failed_frames = 0;
     unsigned dng_compress_bytes_valid_frames = 0;
     uint64_t dng_compress_input_bytes_total = 0;
     uint64_t dng_compress_output_bytes_total = 0;
@@ -1139,6 +1178,18 @@ static void export_profile_write_json(void)
                 gpu_export_max_allocated_bytes = frame->gpu_export_allocated_bytes;
             }
         }
+        if(frame->gpu_recon_configure_evaluated) gpu_recon_configure_evaluated_frames++;
+        if(frame->gpu_recon_cache_hit) gpu_recon_cache_hit_frames++;
+        if(frame->gpu_recon_set_iso_pattern) gpu_recon_set_iso_pattern_frames++;
+        if(frame->gpu_recon_set_clip_reason > LLRP_GPU_RECON_SET_CLIP_REASON_NONE
+        && frame->gpu_recon_set_clip_reason < LLRP_GPU_RECON_SET_CLIP_REASON_COUNT)
+        {
+            gpu_recon_set_clip_frames++;
+            gpu_recon_set_clip_reason_counts[frame->gpu_recon_set_clip_reason]++;
+        }
+        if(frame->gpu_recon_set_luts) gpu_recon_set_luts_frames++;
+        if(frame->gpu_recon_set_reduced_iso_notch) gpu_recon_set_reduced_iso_notch_frames++;
+        if(frame->gpu_recon_configure_failed) gpu_recon_configure_failed_frames++;
         if(frame->dng_compress_bytes_valid)
         {
             dng_compress_bytes_valid_frames++;
@@ -1249,6 +1300,40 @@ static void export_profile_write_json(void)
     }
     fputs("},\n", file);
     fprintf(file,
+            "  \"gpu_recon_configure_evaluated_frames\":%u,\n",
+            gpu_recon_configure_evaluated_frames);
+    fprintf(file,
+            "  \"gpu_recon_cache_hit_frames\":%u,\n",
+            gpu_recon_cache_hit_frames);
+    fprintf(file,
+            "  \"gpu_recon_set_iso_pattern_frames\":%u,\n",
+            gpu_recon_set_iso_pattern_frames);
+    fprintf(file,
+            "  \"gpu_recon_set_clip_frames\":%u,\n",
+            gpu_recon_set_clip_frames);
+    fputs("  \"gpu_recon_set_clip_reason_counts\":{", file);
+    for(int reason = LLRP_GPU_RECON_SET_CLIP_REASON_FIRST;
+        reason < LLRP_GPU_RECON_SET_CLIP_REASON_COUNT;
+        reason++)
+    {
+        if(reason > LLRP_GPU_RECON_SET_CLIP_REASON_FIRST)
+        {
+            fputs(",", file);
+        }
+        export_profile_write_json_string(file, export_profile_gpu_recon_set_clip_reason(reason));
+        fprintf(file, ":%u", gpu_recon_set_clip_reason_counts[reason]);
+    }
+    fputs("},\n", file);
+    fprintf(file,
+            "  \"gpu_recon_set_luts_frames\":%u,\n",
+            gpu_recon_set_luts_frames);
+    fprintf(file,
+            "  \"gpu_recon_set_reduced_iso_notch_frames\":%u,\n",
+            gpu_recon_set_reduced_iso_notch_frames);
+    fprintf(file,
+            "  \"gpu_recon_configure_failed_frames\":%u,\n",
+            gpu_recon_configure_failed_frames);
+    fprintf(file,
             "  \"dng_compress_bytes_valid_frames\":%u,\n",
             dng_compress_bytes_valid_frames);
     fprintf(file,
@@ -1336,6 +1421,23 @@ static void export_profile_write_json(void)
                 frame->gpu_export_skip_code);
         export_profile_write_json_string(file,
             export_profile_gpu_export_skip_reason(frame->gpu_export_skip_code));
+        fprintf(file,
+                ",\"gpu_recon_configure_evaluated\":%s"
+                ",\"gpu_recon_cache_hit\":%s"
+                ",\"gpu_recon_set_iso_pattern\":%s"
+                ",\"gpu_recon_set_clip_reason\":",
+                frame->gpu_recon_configure_evaluated ? "true" : "false",
+                frame->gpu_recon_cache_hit ? "true" : "false",
+                frame->gpu_recon_set_iso_pattern ? "true" : "false");
+        export_profile_write_json_string(file,
+            export_profile_gpu_recon_set_clip_reason(frame->gpu_recon_set_clip_reason));
+        fprintf(file,
+                ",\"gpu_recon_set_luts\":%s"
+                ",\"gpu_recon_set_reduced_iso_notch\":%s"
+                ",\"gpu_recon_configure_failed\":%s",
+                frame->gpu_recon_set_luts ? "true" : "false",
+                frame->gpu_recon_set_reduced_iso_notch ? "true" : "false",
+                frame->gpu_recon_configure_failed ? "true" : "false");
         fprintf(file,
                 ",\"dng_compress_bytes_valid\":%s"
                 ",\"dng_compress_input_bytes\":%llu"
@@ -3004,6 +3106,758 @@ void setDngExportOverrides(dngObject_t * dng_data, const dngExportOverrides_t * 
     }
 }
 
+/* sol r3 A1 (IN-APP-BATCH-PROCESSING-1): a DNG is written as <name>.partial and renamed to <name> only once
+ * every byte is on disk and the file is closed. A run stopped mid-write (the Batch panel's Pause kills the
+ * child; the async writer's threads finish out of order) therefore never leaves a half-written frame under
+ * its final name, and `--resume` can trust every frame file it finds. */
+#define DNG_PARTIAL_SUFFIX ".partial"
+
+/* sol r4b A5: two writers of one frame (two exports into one folder) must never share a partial file: one
+ * could rename the other's half-written bytes into place. Each partial file is named for this process and a
+ * process-wide counter and created with O_EXCL, so it is new and this writer's alone. */
+#if defined(_WIN32) || defined(__WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <share.h>
+#include <sys/stat.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <signal.h>
+#include <sys/stat.h> /* r7: stat finds an existing final, which a re-export writes in place */
+/* adversary e542ecc0 A5: glibc declares O_PATH only under _GNU_SOURCE, which this C file does not set before its first
+ * include; the kernel's asm-generic value (every Linux architecture but alpha, parisc and sparc) is used then. */
+#if defined(__linux__) && !defined(O_PATH) && !defined(__alpha__) && !defined(__hppa__) && !defined(__sparc__)
+#define O_PATH 010000000
+#endif
+#if defined(__linux__)
+#include <sys/syscall.h> /* r8 (adversary 1b65e7a6 A3): renameat2 RENAME_NOREPLACE */
+#endif
+#endif
+
+static volatile long dng_partial_counter = 0;
+
+/* adversary b8c1326a A1: whether the process whose id a partial's .<pid>-<n>.partial token names may still be
+ * writing it. A resume sweep must not delete a partial another running export owns. This process counts as alive, a
+ * process the caller may not query counts as alive, and only a pid known gone counts as dead. */
+/* adversary 86382f40 A3: a query that FAILS (ERROR_NO_SYSTEM_RESOURCES, WAIT_FAILED, EAGAIN, ...) cannot see the
+ * writer, so it counts as alive; only an answer that the process is gone is dead. */
+int dngPartialWriterAliveFromWin32Query(int opened, unsigned long open_error, unsigned long wait_result)
+{
+    if(!opened) return open_error == 87ul ? 0 : 1; /* ERROR_INVALID_PARAMETER: no process has that id */
+    return wait_result == 0ul ? 0 : 1;             /* WAIT_OBJECT_0: the process handle is signalled, it exited */
+}
+
+int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno)
+{
+    if(kill_rc == 0) return 1;
+    return kill_errno == ESRCH ? 0 : 1; /* only "no such process" is dead */
+}
+
+/* r7 (adversary c5d51302 A2): the test-only failure seam (dng.h). */
+static volatile int dng_replace_failure_stage = 0;
+
+void dngSetReplaceFailureForTesting(int stage)
+{
+    dng_replace_failure_stage = stage;
+}
+
+int dngPartialWriterIsAlive(unsigned long pid)
+{
+    if(pid == 0) return 0;
+#if defined(_WIN32) || defined(__WIN32)
+    if(pid == (unsigned long)GetCurrentProcessId()) return 1;
+    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if(!h) return dngPartialWriterAliveFromWin32Query(0, (unsigned long)GetLastError(), 0ul);
+    const DWORD wait = WaitForSingleObject(h, 0);
+    CloseHandle(h);
+    return dngPartialWriterAliveFromWin32Query(1, 0ul, (unsigned long)wait);
+#else
+    if(pid == (unsigned long)getpid()) return 1;
+    const pid_t p = (pid_t)pid;
+    if(p <= 0 || (unsigned long)p != pid) return 0;
+    const int rc = kill(p, 0);
+    return dngPartialWriterAliveFromKill(rc, rc == 0 ? 0 : errno);
+#endif
+}
+
+size_t dngPartialFilenameBytes(const char * dng_filename)
+{
+    return strlen(dng_filename) + sizeof(DNG_PARTIAL_SUFFIX) + 48;
+}
+
+/* sol r6 A3: the longest file name (leaf) the file systems we write to accept: NAME_MAX 255 bytes, and NTFS 255
+ * UTF-16 units, which a 255-byte leaf never exceeds. */
+#define DNG_PARTIAL_NAME_MAX 255
+
+int dngPartialFilenameFor(const char * dng_filename, unsigned long pid, unsigned long n, char * out, size_t out_bytes)
+{
+#if defined(_WIN32) || defined(__WIN32)
+    return dngPartialFilenameForRules(dng_filename, pid, n, "/\\", out, out_bytes);
+#else
+    return dngPartialFilenameForRules(dng_filename, pid, n, "/", out, out_bytes);
+#endif
+}
+
+int dngPartialFilenameForRules(const char * dng_filename, unsigned long pid, unsigned long n, const char * separators,
+                               char * out, size_t out_bytes)
+{
+    if(!dng_filename || !separators || !out) return 1;
+    char token[64];
+    const int token_len = snprintf(token, sizeof(token), ".%lu-%lu%s", pid, n, DNG_PARTIAL_SUFFIX);
+    if(token_len < 0 || (size_t)token_len >= sizeof(token) || token_len >= DNG_PARTIAL_NAME_MAX) return 1;
+    /* The leaf starts after the last separator: '/' or '\\' on Windows (MLV App writes both there), '/' only on
+     * POSIX, where a backslash is an ordinary file-name byte (r8b A5). A final leaf the file system accepts must
+     * not fail because <leaf><token> is longer than the limit: the leaf is shortened to fit, never inside a UTF-8
+     * sequence, and the token stays whole, so the name is still this writer's. */
+    const size_t len = strlen(dng_filename);
+    size_t leaf_start = len;
+    while(leaf_start > 0 && !strchr(separators, dng_filename[leaf_start - 1])) leaf_start--;
+    size_t keep = len - leaf_start;
+    if(keep + (size_t)token_len > DNG_PARTIAL_NAME_MAX)
+    {
+        keep = DNG_PARTIAL_NAME_MAX - (size_t)token_len;
+        while(keep > 0 && ((unsigned char)dng_filename[leaf_start + keep] & 0xC0) == 0x80) keep--;
+    }
+    const int written = snprintf(out, out_bytes, "%.*s%s", (int)(leaf_start + keep), dng_filename, token);
+    return (written < 0 || (size_t)written >= out_bytes) ? 1 : 0;
+}
+
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 F3: the \\?\ form of an absolute path (GetFullPathNameW's output): "\\?\" before a
+ * drive path, "\\?\UNC\" in place of the leading "\\" of a \\server\share path, an existing \\?\ or \\.\ path
+ * unchanged. Pure, so it is tested on every platform. Returns 0, or 1 when out (out_chars wide characters) is too
+ * small or an argument is NULL. */
+int dngLongPathFromFullPathW(const wchar_t * full_path, wchar_t * out, size_t out_chars)
+{
+    if(!full_path || !out || out_chars == 0) return 1;
+    const wchar_t * prefix = L"\\\\?\\";
+    const wchar_t * rest = full_path;
+    if(wcsncmp(full_path, L"\\\\?\\", 4) == 0 || wcsncmp(full_path, L"\\\\.\\", 4) == 0)
+    {
+        prefix = L"";
+    }
+    else if(full_path[0] == L'\\' && full_path[1] == L'\\')
+    {
+        prefix = L"\\\\?\\UNC\\";
+        rest = full_path + 2;
+    }
+    if(wcslen(prefix) + wcslen(rest) + 1 > out_chars) return 1;
+    wcscpy(out, prefix);
+    wcscat(out, rest);
+    return 0;
+}
+
+#if defined(_WIN32) || defined(__WIN32)
+/* F3 (Windows MAX_PATH): the partial name adds about 16 characters to the final path, and MLV App has no
+ * longPathAware manifest, so the narrow _open and MoveFileExA fail past 259 characters where master's fopen of the
+ * final name still worked. The partial and the final are therefore addressed through wide \\?\ paths: the narrow
+ * name is read in the code page the narrow CRT uses (CP_ACP), made absolute by GetFullPathNameW (which is not
+ * limited to MAX_PATH) and prefixed. Returns a malloc'd path, or NULL; *full_chars (when given) is the length of
+ * the absolute path without the prefix. */
+static wchar_t * dng_long_path_w(const char * path, size_t * full_chars)
+{
+    const int wide_chars = MultiByteToWideChar(CP_ACP, 0, path, -1, NULL, 0);
+    if(wide_chars <= 0) return NULL;
+    wchar_t * wide = (wchar_t*)malloc((size_t)wide_chars * sizeof(wchar_t));
+    if(!wide) return NULL;
+    if(MultiByteToWideChar(CP_ACP, 0, path, -1, wide, wide_chars) <= 0) { free(wide); return NULL; }
+    const DWORD need = GetFullPathNameW(wide, 0, NULL, NULL);
+    if(need == 0) { free(wide); return NULL; }
+    wchar_t * full = (wchar_t*)malloc((size_t)need * sizeof(wchar_t));
+    if(!full) { free(wide); return NULL; }
+    const DWORD got = GetFullPathNameW(wide, need, full, NULL);
+    free(wide);
+    if(got == 0 || got >= need) { free(full); return NULL; }
+    if(full_chars) *full_chars = (size_t)got;
+    const size_t out_chars = (size_t)got + 9;
+    wchar_t * out = (wchar_t*)malloc(out_chars * sizeof(wchar_t));
+    if(out && dngLongPathFromFullPathW(full, out, out_chars)) { free(out); out = NULL; }
+    free(full);
+    return out;
+}
+
+static void dng_remove_partial(const char * partial)
+{
+    wchar_t * wide = dng_long_path_w(partial, NULL);
+    if(wide) { _wremove(wide); free(wide); }
+    else remove(partial);
+}
+#else
+/* adversary 4c5834af A2: a partial's path is longer than its final's by the .<pid>-<n>.partial token, so a final whose
+ * path fits PATH_MAX can have a partial whose path does not (ENAMETOOLONG). The partial then is addressed relative to
+ * its folder (openat/renameat/unlinkat): the folder's path is shorter than the final's, and the leaf fits NAME_MAX
+ * (dngPartialFilenameFor). Returns 0 with *dirfd open (close with dng_close_dir) and *leaf pointing into path. */
+static int dng_open_dir_of(const char * path, int * dirfd, const char ** leaf)
+{
+    const char * slash = strrchr(path, '/');
+    if(!slash) { *dirfd = AT_FDCWD; *leaf = path; return 0; }
+    const size_t dir_len = (size_t)(slash - path);
+    char * dir = (char*)malloc(dir_len + 2);
+    if(!dir) return 1;
+    if(dir_len == 0) { dir[0] = '/'; dir[1] = '\0'; }
+    else { memcpy(dir, path, dir_len); dir[dir_len] = '\0'; }
+    /* adversary e542ecc0 A5: the folder needs search permission only (as the final's own path did), not read: a
+     * write+search folder (0300) cannot be opened O_RDONLY. O_PATH (Linux) or O_SEARCH asks for search only; O_RDONLY
+     * stays the fallback where neither exists or the kernel refuses it. errno is the real cause on failure. */
+    int fd = -1;
+#if defined(O_PATH)
+    fd = open(dir, O_PATH | O_DIRECTORY);
+#elif defined(O_SEARCH)
+    fd = open(dir, O_SEARCH | O_DIRECTORY);
+#endif
+    if(fd < 0)
+    {
+#if defined(O_PATH) || defined(O_SEARCH)
+        const int search_errno = errno;
+        fd = open(dir, O_RDONLY | O_DIRECTORY);
+        if(fd < 0 && errno == EACCES && search_errno != EINVAL) errno = search_errno;
+#else
+        fd = open(dir, O_RDONLY | O_DIRECTORY);
+#endif
+    }
+    const int open_errno = errno;
+    free(dir);
+    errno = open_errno;
+    if(fd < 0) return 1;
+    *dirfd = fd;
+    *leaf = slash + 1;
+    return 0;
+}
+
+static void dng_close_dir(int dirfd)
+{
+    if(dirfd >= 0) close(dirfd);
+}
+
+static void dng_remove_partial(const char * partial)
+{
+    if(remove(partial) == 0 || errno != ENAMETOOLONG) return;
+    int dirfd = -1;
+    const char * leaf = NULL;
+    if(dng_open_dir_of(partial, &dirfd, &leaf)) return;
+    unlinkat(dirfd, leaf, 0);
+    dng_close_dir(dirfd);
+}
+
+/* r7 (adversary c5d51302 A1/A2): opened read-write, so a re-export can copy the finished partial into an existing final
+ * (dngCommitPartial); `mode` is the create mode (0600 when it replaces an existing final, 0666 for a new one). */
+static int dng_open_partial_fd(const char * partial, mode_t mode)
+{
+    const int fd = open(partial, O_RDWR | O_CREAT | O_EXCL, mode);
+    if(fd >= 0 || errno != ENAMETOOLONG) return fd;
+    int dirfd = -1;
+    const char * leaf = NULL;
+    if(dng_open_dir_of(partial, &dirfd, &leaf)) return -1; /* adversary e542ecc0 A5: the folder's real errno */
+    const int at_fd = openat(dirfd, leaf, O_RDWR | O_CREAT | O_EXCL, mode);
+    const int at_errno = errno;
+    dng_close_dir(dirfd);
+    errno = at_errno;
+    return at_fd;
+}
+
+/* rename(partial, final), or, when the partial's path is too long, renameat within their shared folder */
+static int dng_rename_partial(const char * partial, const char * final_name)
+{
+    if(rename(partial, final_name) == 0) return 0;
+    if(errno != ENAMETOOLONG) return 1;
+    int dirfd = -1;
+    const char * partial_leaf = NULL;
+    if(dng_open_dir_of(partial, &dirfd, &partial_leaf)) return 1;
+    const char * final_slash = strrchr(final_name, '/');
+    const char * final_leaf = final_slash ? final_slash + 1 : final_name;
+    const size_t partial_dir_len = (size_t)(partial_leaf - partial);
+    const size_t final_dir_len = (size_t)(final_leaf - final_name);
+    int ret = 1;
+    if(partial_dir_len == final_dir_len && strncmp(partial, final_name, partial_dir_len) == 0)
+        ret = renameat(dirfd, partial_leaf, dirfd, final_leaf) == 0 ? 0 : 1;
+    dng_close_dir(dirfd);
+    return ret;
+}
+#endif
+
+FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
+{
+    *partial_filename = NULL;
+#if defined(_WIN32) || defined(__WIN32)
+    /* F3: the base's limit on the FINAL name is kept: a final whose full path is MAX_PATH (260) characters or longer
+     * fails here exactly as master's fopen of it did. Only the partial's extra characters may pass the limit. */
+    {
+        size_t final_chars = 0;
+        wchar_t * final_w = dng_long_path_w(dng_filename, &final_chars);
+        const int final_ok = final_w != NULL && final_chars < MAX_PATH;
+        free(final_w);
+        if(!final_ok) return NULL;
+    }
+#endif
+    const size_t bytes = dngPartialFilenameBytes(dng_filename);
+    char * partial = (char*)malloc(bytes);
+    if(!partial) return NULL;
+#if !defined(_WIN32) && !defined(__WIN32)
+    /* r7 (adversary c5d51302 A1/A2, supersedes the r4 fchmod and the r6 fchown): an existing final is never replaced
+     * by this partial; dngCommitPartial copies the finished bytes into the final's own file, which keeps its owner,
+     * group, mode and ACL. The partial then only holds the frame while it is written, so it is created owner-only:
+     * with a default ACL on the folder, the create mode's group bits set the ACL mask, so no inherited named entry
+     * can read it. No metadata call is made on it, so none can fail and leave it wider than the final. A new final
+     * is published by the rename and keeps the base's 0666-under-the-umask create mode. */
+    struct stat final_st;
+    const mode_t create_mode = ( stat(dng_filename, &final_st) == 0 && S_ISREG(final_st.st_mode) ) ? 0600 : 0666;
+#endif
+    for(int attempt = 0; attempt < 16; attempt++)
+    {
+#if defined(_WIN32) || defined(__WIN32)
+        const unsigned long n = (unsigned long)InterlockedIncrement(&dng_partial_counter);
+        if(dngPartialFilenameFor(dng_filename, (unsigned long)_getpid(), n, partial, bytes)) break;
+        wchar_t * partial_w = dng_long_path_w(partial, NULL);
+        if(!partial_w) break;
+        const int fd = _wopen(partial_w, _O_RDWR | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+        const int open_errno = errno;
+        free(partial_w);
+        errno = open_errno;
+#else
+        const unsigned long n = (unsigned long)__sync_add_and_fetch(&dng_partial_counter, 1);
+        if(dngPartialFilenameFor(dng_filename, (unsigned long)getpid(), n, partial, bytes)) break;
+        const int fd = dng_open_partial_fd(partial, create_mode); /* adversary 4c5834af A2 */
+#endif
+        if(fd < 0)
+        {
+            if(errno == EEXIST) continue;
+            break;
+        }
+#if defined(_WIN32) || defined(__WIN32)
+        FILE * dngf = _fdopen(fd, "w+b");
+        if(!dngf) _close(fd);
+#else
+        FILE * dngf = fdopen(fd, "w+b");
+        if(!dngf) close(fd);
+#endif
+        if(!dngf)
+        {
+            dng_remove_partial(partial);
+            break;
+        }
+        *partial_filename = partial;
+        return dngf;
+    }
+    const int open_errno = errno; /* adversary e542ecc0 A5: the caller sees why the partial could not be made */
+    free(partial);
+    errno = open_errno;
+    return NULL;
+}
+
+/* 1 when dng_filename names an existing regular file (an existing final that a re-export writes in place). */
+static int dng_final_exists(const char * dng_filename)
+{
+#if defined(_WIN32) || defined(__WIN32)
+    wchar_t * final_w = dng_long_path_w(dng_filename, NULL);
+    if(!final_w) return 0;
+    const DWORD attributes = GetFileAttributesW(final_w);
+    free(final_w);
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(dng_filename, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+static int dng_write_all(int fd, const unsigned char * data, size_t size)
+{
+    while(size > 0)
+    {
+#if defined(_WIN32) || defined(__WIN32)
+        const unsigned chunk = size > 0x40000000u ? 0x40000000u : (unsigned)size;
+        const int wrote = _write(fd, data, chunk);
+#else
+        const ssize_t wrote = write(fd, data, size);
+        if(wrote < 0 && errno == EINTR) continue;
+#endif
+        if(wrote <= 0) return 1;
+        data += wrote;
+        size -= (size_t)wrote;
+    }
+    return 0;
+}
+
+#if !defined(_WIN32) && !defined(__WIN32)
+/* r8 (adversary 1b65e7a6 A3): rename(from, to) that never replaces `to`. 0 renamed, 1 `to` exists, 2 the system has no
+ * such rename (or it failed otherwise). */
+static int dng_rename_noreplace(const char * from, const char * to)
+{
+#if defined(__linux__) && defined(SYS_renameat2) && !defined(__STRICT_ANSI__)
+    if(syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, 1u /* RENAME_NOREPLACE */) == 0) return 0;
+    return errno == EEXIST ? 1 : 2;
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    if(renamex_np(from, to, RENAME_EXCL) == 0) return 0;
+    return errno == EEXIST ? 1 : 2;
+#else
+    (void)from;
+    (void)to;
+    return 2;
+#endif
+}
+#endif
+
+/* r8 (adversary 1b65e7a6 A1): 1 when `path` is a symbolic link (Windows: a reparse point), which names another file. */
+static int dng_path_is_link(const char * path)
+{
+#if defined(_WIN32) || defined(__WIN32)
+    wchar_t * path_w = dng_long_path_w(path, NULL);
+    if(!path_w) return 0;
+    const DWORD attributes = GetFileAttributesW(path_w);
+    free(path_w);
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+#else
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
+#endif
+}
+
+/* r7 (adversary dea6e562 A1): gives `from` the name `to` only when nothing is named `to`; the caller then removes
+ * `from` (on POSIX it is a second name of the same file, on Windows it is already gone). Returns 0 when published, 1
+ * when `to` exists (nothing changed), 2 on another failure. POSIX: link (linkat in the shared folder when a path is too
+ * long); where the file system has no hard links (EPERM, ENOTSUP, EOPNOTSUPP, ENOSYS, EMLINK, EXDEV), rename, which
+ * replaces a name created in between, as the base did. Windows: MoveFileExW without MOVEFILE_REPLACE_EXISTING. */
+static int dng_publish_no_clobber(const char * from, const char * to)
+{
+#if defined(_WIN32) || defined(__WIN32)
+    wchar_t * from_w = dng_long_path_w(from, NULL);
+    wchar_t * to_w = dng_long_path_w(to, NULL);
+    int ret = 2;
+    if(from_w && to_w)
+    {
+        if(MoveFileExW(from_w, to_w, MOVEFILE_WRITE_THROUGH)) ret = 0;
+        else
+        {
+            const DWORD move_error = GetLastError();
+            if(move_error == ERROR_ALREADY_EXISTS || move_error == ERROR_FILE_EXISTS) ret = 1;
+        }
+    }
+    free(from_w);
+    free(to_w);
+    return ret;
+#else
+    int linked = link(from, to);
+    if(linked != 0 && errno == ENAMETOOLONG)
+    {
+        int dirfd = -1;
+        const char * from_leaf = NULL;
+        if(dng_open_dir_of(from, &dirfd, &from_leaf)) return 2;
+        const char * to_slash = strrchr(to, '/');
+        const char * to_leaf = to_slash ? to_slash + 1 : to;
+        const size_t from_dir_len = (size_t)(from_leaf - from);
+        const size_t to_dir_len = (size_t)(to_leaf - to);
+        if(from_dir_len == to_dir_len && strncmp(from, to, from_dir_len) == 0)
+            linked = linkat(dirfd, from_leaf, dirfd, to_leaf, 0);
+        else
+            errno = EXDEV;
+        const int at_errno = errno;
+        dng_close_dir(dirfd);
+        errno = at_errno;
+    }
+    if(linked == 0) return 0;
+    if(errno == EEXIST) return 1;
+    if(errno == EPERM || errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS || errno == EMLINK
+       || errno == EXDEV)
+    {
+        /* r8 (adversary 1b65e7a6 A3): no hard links here, so the rename must not replace a final that appeared: an
+         * atomic no-replace rename where the system has one (Linux renameat2 RENAME_NOREPLACE, macOS renamex_np
+         * RENAME_EXCL); otherwise the name's absence is checked right before the rename (the base renamed blindly). */
+        const int noreplace = dng_rename_noreplace(from, to);
+        if(noreplace != 2) return noreplace;
+        struct stat to_st;
+        if(lstat(to, &to_st) == 0) return 1;
+        return dng_rename_partial(from, to) == 0 ? 0 : 2;
+    }
+    return 2;
+#endif
+}
+
+/* r7 (adversary dea6e562 A1): the closed partial, opened again for reading (the replace copies from it). */
+static FILE * dng_open_partial_for_read(const char * partial)
+{
+#if defined(_WIN32) || defined(__WIN32)
+    wchar_t * partial_w = dng_long_path_w(partial, NULL);
+    if(!partial_w) return NULL;
+    FILE * in = _wfopen(partial_w, L"rb");
+    free(partial_w);
+    return in;
+#else
+    FILE * in = fopen(partial, "rb");
+    if(in || errno != ENAMETOOLONG) return in;
+    int dirfd = -1;
+    const char * leaf = NULL;
+    if(dng_open_dir_of(partial, &dirfd, &leaf)) return NULL;
+    const int fd = openat(dirfd, leaf, O_RDONLY);
+    dng_close_dir(dirfd);
+    if(fd < 0) return NULL;
+    in = fdopen(fd, "rb");
+    if(!in) close(fd);
+    return in;
+#endif
+}
+
+/* r8 (adversary dea6e562 A2): how many names the open file `fd` has (hard links), or -1 when it cannot be told.
+ * Windows: FileStandardInfo, which needs no access right on the handle (the aside is opened write-only). */
+static long dng_fd_link_count(int fd)
+{
+#if defined(_WIN32) || defined(__WIN32)
+    const intptr_t handle = _get_osfhandle(fd);
+    if(handle == -1) return -1;
+    FILE_STANDARD_INFO info;
+    if(!GetFileInformationByHandleEx((HANDLE)handle, FileStandardInfo, &info, sizeof(info))) return -1;
+    return (long)info.NumberOfLinks;
+#else
+    struct stat st;
+    if(fstat(fd, &st) != 0) return -1;
+    return (long)st.st_nlink;
+#endif
+}
+
+#if !defined(_WIN32) && !defined(__WIN32)
+
+/* r7 (e44e3d87 A1-A4): opens an existing file for writing, openat in its folder when the path is too long. */
+/* r8 (adversary 1b65e7a6 A1): never through a symbolic link (ELOOP), which would write the file it names */
+#ifdef O_NOFOLLOW
+#define DNG_OPEN_EXISTING_FLAGS (O_WRONLY | O_NOFOLLOW)
+#else
+#define DNG_OPEN_EXISTING_FLAGS O_WRONLY
+#endif
+static int dng_open_existing_for_write(const char * path)
+{
+    const int fd = open(path, DNG_OPEN_EXISTING_FLAGS);
+    if(fd >= 0 || errno != ENAMETOOLONG) return fd;
+    int dirfd = -1;
+    const char * leaf = NULL;
+    if(dng_open_dir_of(path, &dirfd, &leaf)) return -1;
+    const int at_fd = openat(dirfd, leaf, DNG_OPEN_EXISTING_FLAGS);
+    const int at_errno = errno;
+    dng_close_dir(dirfd);
+    errno = at_errno;
+    return at_fd;
+}
+#endif
+
+/* r7 (adversary c5d51302 A1/A2, redesigned for e44e3d87 A1-A4): publishes the finished partial (an open read-write
+ * stream, flushed) over an EXISTING final in the final's own file, so the final keeps its inode and with it its owner,
+ * group, mode and every ACL entry (POSIX ACLs, a Windows DACL), with no metadata call to fail.
+ * 1. The final is renamed aside to a fresh name of this writer's (dngPartialFilenameFor with this pid and a new n, so
+ *    no other writer can hold or remove it). From here no byte is ever written under the final's name.
+ * 2. The aside is opened for writing (Windows: deny all sharing), truncated and filled with the partial's bytes.
+ * 3. The aside is renamed back over the final's name (a final published meanwhile by another writer is replaced:
+ *    the last writer wins, as with the base's fopen).
+ * Returns 0 when the final holds every new byte; -1 when the final no longer exists (nothing was done; the caller
+ * publishes the partial by rename); 1 on any other failure, and then the frame fails:
+ *  - before the aside is truncated, the aside is renamed back unless a final was published meanwhile, so the old
+ *    final is untouched (if even that fails, the aside keeps the old bytes under a tokened partial name);
+ *  - after it is truncated, the aside is removed, so the final's name is absent (never damaged, A1/A3) and --resume
+ *    exports that frame again.
+ * Cleanup only ever touches this writer's own aside name (A2), and no two writers share a file, so no lock is needed
+ * (A4).
+ * r8 (adversary dea6e562 A2): DNG_COMMIT_FINAL_HAS_LINKS when the final's file has another name (a hard link): it is
+ * never truncated or written, and goes back under the final's name as above. */
+static int dng_copy_into_existing_final(FILE * partial, const char * dng_filename)
+{
+    if(dng_replace_failure_stage == 1) return 1; /* test seam: the final cannot be taken for the replace */
+    /* r8 (adversary 1b65e7a6 A1): a final that is a symbolic link names another file, which writing through it would
+     * truncate under that file's own name: refused like a second hard link, before anything is moved. A link that
+     * appears after this check is never opened through (O_NOFOLLOW, the reparse check below). */
+    if(dng_path_is_link(dng_filename)) return DNG_COMMIT_FINAL_HAS_LINKS;
+    if(fseek(partial, 0, SEEK_SET) != 0) return 1;
+    const size_t aside_bytes = dngPartialFilenameBytes(dng_filename);
+    char * aside = (char*)malloc(aside_bytes);
+    if(!aside) return 1;
+    /* 1: move the final aside */
+    int moved = 0;
+    int vanished = 0;
+#if defined(_WIN32) || defined(__WIN32)
+    wchar_t * final_w = dng_long_path_w(dng_filename, NULL);
+    wchar_t * aside_w = NULL;
+    if(!final_w) { free(aside); return 1; }
+    for(int attempt = 0; attempt < 16 && !moved && !vanished; attempt++)
+    {
+        const unsigned long n = (unsigned long)InterlockedIncrement(&dng_partial_counter);
+        if(dngPartialFilenameFor(dng_filename, (unsigned long)_getpid(), n, aside, aside_bytes)) break;
+        free(aside_w);
+        aside_w = dng_long_path_w(aside, NULL);
+        if(!aside_w) break;
+        if(MoveFileExW(final_w, aside_w, 0)) { moved = 1; break; }
+        const DWORD move_error = GetLastError();
+        if(move_error == ERROR_FILE_NOT_FOUND || move_error == ERROR_PATH_NOT_FOUND) vanished = 1;
+        else if(move_error != ERROR_ALREADY_EXISTS && move_error != ERROR_FILE_EXISTS) break;
+    }
+    if(!moved)
+    {
+        free(aside_w);
+        free(final_w);
+        free(aside);
+        return vanished ? -1 : 1; /* nothing was moved: the final is untouched */
+    }
+#else
+    for(int attempt = 0; attempt < 16 && !moved && !vanished; attempt++)
+    {
+        const unsigned long n = (unsigned long)__sync_add_and_fetch(&dng_partial_counter, 1);
+        if(dngPartialFilenameFor(dng_filename, (unsigned long)getpid(), n, aside, aside_bytes)) break;
+        /* adversary dea6e562 A3: the aside name is reserved exclusively (O_EXCL, as every partial is) before the final
+         * is renamed over it, so a writer elsewhere with the same pid can never hold the same name: the rename then
+         * only replaces this writer's own empty reservation. */
+        const int reserve_fd = dng_open_partial_fd(aside, 0600);
+        if(reserve_fd < 0)
+        {
+            if(errno == EEXIST) continue;
+            break;
+        }
+        close(reserve_fd);
+        if(dng_rename_partial(dng_filename, aside) == 0) { moved = 1; break; }
+        const int rename_errno = errno;
+        dng_remove_partial(aside); /* this writer's own empty reservation */
+        if(rename_errno == ENOENT) vanished = 1;
+        else break;
+    }
+    if(!moved)
+    {
+        free(aside);
+        return vanished ? -1 : 1; /* nothing was moved: the final is untouched */
+    }
+#endif
+    /* 2: write the new bytes into the aside, the final's own file */
+    int aside_is_link = 0; /* r8 (adversary 1b65e7a6 A1) */
+#if defined(_WIN32) || defined(__WIN32)
+    int fd = -1;
+    aside_is_link = dng_path_is_link(aside);
+    if(aside_is_link || _wsopen_s(&fd, aside_w, _O_WRONLY | _O_BINARY, _SH_DENYRW, _S_IREAD | _S_IWRITE) != 0) fd = -1;
+#else
+    const int fd = dng_open_existing_for_write(aside);
+    if(fd < 0 && errno == ELOOP) aside_is_link = 1;
+#endif
+    /* r8 (adversary dea6e562 A2): a file with another name besides this aside (a hard link to the final, or the same
+     * file moved aside by a writer of that other name) is never written: its bytes would appear under the other name
+     * too, an interruption would leave that name damaged, and two writers would interleave their bytes in it. Asked on
+     * the open file, so no name can be added between the question and the write except by a writer that holds a name
+     * of it already. The file is left untouched and goes back under the final's name (the untouched branch below). A
+     * count that cannot be read fails the frame the same way (never truncated). */
+    const long links = fd >= 0 ? dng_fd_link_count(fd) : -1;
+    const int has_other_names = links > 1 || aside_is_link;
+#if defined(_WIN32) || defined(__WIN32)
+    const int truncated = fd >= 0 && links == 1 && _chsize(fd, 0) == 0;
+#else
+    const int truncated = fd >= 0 && links == 1 && ftruncate(fd, 0) == 0;
+#endif
+    int failed = !truncated;
+    if(truncated)
+    {
+        const size_t buffer_bytes = (size_t)1 << 20;
+        unsigned char * buffer = (unsigned char*)malloc(buffer_bytes);
+        if(!buffer) failed = 1;
+        while(!failed)
+        {
+            const size_t got = fread(buffer, 1, buffer_bytes, partial);
+            if(got == 0)
+            {
+                if(ferror(partial)) failed = 1;
+                break;
+            }
+            if(dng_replace_failure_stage == 2 /* test seam: a write into the final's file fails */
+               || dng_write_all(fd, buffer, got) != 0)
+                failed = 1;
+        }
+        free(buffer);
+    }
+#if defined(_WIN32) || defined(__WIN32)
+    if(fd >= 0 && _close(fd) != 0) failed = 1;
+#else
+    if(fd >= 0 && close(fd) != 0) failed = 1;
+#endif
+    /* 3: put the file back under the final's name */
+    if(!failed)
+    {
+#if defined(_WIN32) || defined(__WIN32)
+        if(!MoveFileExW(aside_w, final_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) failed = 1;
+#else
+        if(dng_rename_partial(aside, dng_filename) != 0) failed = 1;
+#endif
+        if(failed) dng_remove_partial(aside); /* the bytes are new: the final's name stays absent, resume redoes it */
+    }
+    else if(truncated)
+    {
+        dng_remove_partial(aside); /* damaged: the final's name stays absent, never damaged, resume redoes it */
+    }
+    else
+    {
+        /* untouched: back under the final's name, unless another writer published a final meanwhile (no clobber) */
+        if(dng_publish_no_clobber(aside, dng_filename) == 0) dng_remove_partial(aside);
+    }
+#if defined(_WIN32) || defined(__WIN32)
+    free(aside_w);
+    free(final_w);
+#endif
+    free(aside);
+    if(failed && has_other_names) return DNG_COMMIT_FINAL_HAS_LINKS;
+    return failed;
+}
+
+/* Close the partial file and, when write_failed is 0 and the close succeeds, publish it as dng_filename: a new final by
+ * moving the partial over the name, an existing final by copying the bytes into it (r7, dng_copy_into_existing_final).
+ * Returns 0 on success; the partial file is deleted in every case. */
+int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed)
+{
+    int ret = write_failed ? 1 : 0;
+    /* r8 (adversary 1b65e7a6 A2): the partial (created read-write) stays open until it is published by name, so a
+     * replace reads its bytes back through this stream: opening it again by name fails where the umask left the owner
+     * no read bit. Flushed first, so a write error still fails the frame; closed (and its close checked, as the base
+     * did) before a publication by name, which Windows cannot do to an open file. */
+    FILE * open_partial = dngf;
+    if(fflush(open_partial) != 0 || ferror(open_partial)) ret = 1;
+    if(ret)
+    {
+        fclose(open_partial);
+        open_partial = NULL;
+    }
+    /* adversary dea6e562 A1: a new final is published only where no final is (dng_publish_no_clobber, F3 wide paths
+     * on Windows, 4c5834af A2 long paths on POSIX). When a final appears meanwhile (another writer restored or
+     * published it), it is replaced in its own file instead, so its owner, group, mode and ACL survive; when a final
+     * vanishes during a replace, the partial is published as new. Bounded, and every way out fails the frame closed. */
+    int done = 0;
+    int linked_refusals = 0;
+    for(int attempt = 0; !ret && !done && attempt < 8; attempt++)
+    {
+        if(dng_final_exists(dng_filename))
+        {
+            FILE * in = open_partial ? open_partial : dng_open_partial_for_read(partial_filename);
+            const int copied = in ? dng_copy_into_existing_final(in, dng_filename) : 1;
+            if(in && in != open_partial) fclose(in);
+            if(copied == -1) continue; /* the final vanished: publish the partial as a new final */
+            /* r8 (adversary dea6e562 A2): a second name can be another writer's publication in flight (POSIX publishes
+             * by link, then removes the partial's name), so the refusal is asked again; a lasting hard link is refused
+             * on every attempt and the frame fails with the typed code. */
+            if(copied == DNG_COMMIT_FINAL_HAS_LINKS) { linked_refusals++; continue; }
+            ret = copied;
+            done = 1;
+            break;
+        }
+        if(open_partial)
+        {
+            const int closed = fclose(open_partial);
+            open_partial = NULL;
+            if(closed != 0)
+            {
+                ret = 1;
+                done = 1;
+                break;
+            }
+        }
+        const int published = dng_publish_no_clobber(partial_filename, dng_filename);
+        if(published == 1) continue; /* a final appeared: replace it in its own file */
+        ret = published == 0 ? 0 : 1;
+        done = 1;
+    }
+    if(!done && !ret) ret = linked_refusals ? DNG_COMMIT_FINAL_HAS_LINKS : 1;
+    if(open_partial) fclose(open_partial); /* a replace read every byte back through it; its close publishes nothing */
+    dng_remove_partial(partial_filename); /* published: only the partial's own name goes; otherwise the partial */
+    free(partial_filename);
+    if(ret == DNG_COMMIT_FINAL_HAS_LINKS) errno = EMLINK;
+    return ret;
+}
+
 static int dng_write_buffers(FILE * dngf,
                              const uint8_t * header_buf,
                              size_t header_size,
@@ -3179,7 +4033,8 @@ static int writeDngFramePayloadPrepared(dngFramePayload_t * payload,
 {
     if(!payload || !dng_filename) return 1;
 
-    FILE * dngf = fopen(dng_filename, "wb");
+    char * partial_filename = NULL;
+    FILE * dngf = dngOpenPartial(dng_filename, &partial_filename);
     if(!dngf) return 1;
 
     const int ret = dng_write_buffers(dngf,
@@ -3187,8 +4042,7 @@ static int writeDngFramePayloadPrepared(dngFramePayload_t * payload,
                                       payload->header_size,
                                       payload->image_buf,
                                       payload->image_size);
-    fclose(dngf);
-    return ret;
+    return dngCommitPartial(dngf, partial_filename, dng_filename, ret);
 }
 
 static int writeDngFramePayloadProfiled(dngFramePayload_t * payload,
@@ -3287,6 +4141,7 @@ struct dngPayloadWriter
     size_t active_jobs;
     size_t jobs_started;
     size_t jobs_finished;
+    size_t jobs_committed; /* sol r7b A5: frames written and committed under their final name */
     int debug_hold_pending;
     unsigned debug_hold_bound;
     int debug_hold_result;
@@ -3482,6 +4337,10 @@ static void * dng_payload_writer_main(void * opaque)
         {
             writer->first_error = write_ret;
         }
+        if(write_ret == 0)
+        {
+            writer->jobs_committed++;
+        }
         if(writer->active_jobs > 0)
         {
             writer->active_jobs--;
@@ -3670,6 +4529,12 @@ int dngPayloadWriterDebugWaitHoldResult(dngPayloadWriter_t * writer, unsigned wa
 
 int finishDngPayloadWriter(dngPayloadWriter_t * writer)
 {
+    return finishDngPayloadWriterCounted(writer, NULL);
+}
+
+int finishDngPayloadWriterCounted(dngPayloadWriter_t * writer, size_t * committed)
+{
+    if(committed) *committed = 0;
     if(!writer) return 0;
 
     pthread_mutex_lock(&writer->mutex);
@@ -3683,6 +4548,7 @@ int finishDngPayloadWriter(dngPayloadWriter_t * writer)
     }
 
     const int ret = writer->first_error;
+    if(committed) *committed = writer->jobs_committed;
     pthread_cond_destroy(&writer->can_consume);
     pthread_cond_destroy(&writer->can_produce);
     pthread_mutex_destroy(&writer->mutex);
@@ -3820,7 +4686,8 @@ int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_
     export_profile_frame_begin(&profile_frame, mlv_data, dng_data, frame_index);
     profile_frame_start = export_profile_stage_begin(&profile_frame);
 
-    FILE* dngf = fopen(dng_filename, "wb");
+    char * partial_filename = NULL;
+    FILE* dngf = dngOpenPartial(dng_filename, &partial_filename);
     if (!dngf)
     {
         export_profile_producer_finish(&profile_frame, profile_frame_start);
@@ -3832,7 +4699,7 @@ int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_
     /* get filled dng_data struct */
     if(dng_get_frame(mlv_data, dng_data, frame_index, prop_filename, &profile_frame, 0) != 0)
     {
-        fclose(dngf);
+        dngCommitPartial(dngf, partial_filename, dng_filename, 1);
         export_profile_producer_finish(&profile_frame, profile_frame_start);
         export_profile_stage_end(&profile_frame, EXPORT_PROFILE_FRAME_TOTAL, profile_frame_start);
         export_profile_frame_finish(&profile_frame, 0);
@@ -3847,7 +4714,7 @@ int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_
                          (const uint8_t *)dng_data->image_buf,
                          dng_data->image_size) != 0)
     {
-        fclose(dngf);
+        dngCommitPartial(dngf, partial_filename, dng_filename, 1);
         export_profile_stage_end(&profile_frame, EXPORT_PROFILE_DISK_WRITE, profile_stage_start);
         export_profile_producer_finish(&profile_frame, profile_frame_start);
         export_profile_stage_end(&profile_frame, EXPORT_PROFILE_FRAME_TOTAL, profile_frame_start);
@@ -3855,7 +4722,14 @@ int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_
         return 1;
     }
 
-    fclose(dngf);
+    if(dngCommitPartial(dngf, partial_filename, dng_filename, 0) != 0)
+    {
+        export_profile_stage_end(&profile_frame, EXPORT_PROFILE_DISK_WRITE, profile_stage_start);
+        export_profile_producer_finish(&profile_frame, profile_frame_start);
+        export_profile_stage_end(&profile_frame, EXPORT_PROFILE_FRAME_TOTAL, profile_frame_start);
+        export_profile_frame_finish(&profile_frame, 0);
+        return 1;
+    }
     export_profile_stage_end(&profile_frame, EXPORT_PROFILE_DISK_WRITE, profile_stage_start);
     export_profile_producer_finish(&profile_frame, profile_frame_start);
     export_profile_stage_end(&profile_frame, EXPORT_PROFILE_FRAME_TOTAL, profile_frame_start);

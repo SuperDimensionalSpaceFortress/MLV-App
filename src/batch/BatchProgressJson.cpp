@@ -139,8 +139,9 @@ static const QRegularExpression *recordGrammar( const QString &tag )
         { QStringLiteral("RENDER_PROGRESS"), QRegularExpression( QStringLiteral("^(.+) frames=(\\S+) elapsed=(\\S+)$"), dot ) },
         /* r5 (fable r4 B1): partial_removed is the partial file's path, <output dir>/<clip>.mlvapp-partial.<ext>
          * (BatchRunner.cpp:614, BatchRenderedVideoPlan.cpp:3173-3188), last on the line: it runs to the end, spaces and
-         * all; the counts are the runner's two integers */
-        { QStringLiteral("RENDER_CANCELLED"), QRegularExpression( QStringLiteral("^(.+) frames=(\\d+/\\d+) partial_removed=(.*)$"), dot ) },
+         * all; the counts are the runner's two integers. r10 (adversary 7a8cdc46 A1): the clip may be empty (a job clip
+         * whose source base name is empty), and that record is genuine too */
+        { QStringLiteral("RENDER_CANCELLED"), QRegularExpression( QStringLiteral("^(.*) frames=(\\d+/\\d+) partial_removed=(.*)$"), dot ) },
         /* r3 (adversary 07b6b322 A1): container_probe is the probe executable's path (BatchRunner.cpp:810), spaces and all */
         { QStringLiteral("RENDER_VERIFIED"), QRegularExpression( QStringLiteral(
               "^(.+) decoded_frames=\\S+ decoded_duration=\\S+ decoded_frame_bytes=\\S+ dimensions=\\S+ bytes=\\S+ "
@@ -368,9 +369,14 @@ static bool startByGrammar( QJsonObject *o, const QString &rest )
     return true;
 }
 
+/* r10 (adversary 30130349 A2): set only while translateRecord translates one record, whose own terminator is already
+ * gone. withoutLineEnding's known-string test cannot tell a record ending with a known string plus the logger's newline
+ * from one ending with the known string alone, so the record is taken as it is. */
+static bool s_recordAsIs = false;
+
 QJsonObject BatchProgressJson::translate( const QString &lineIn )
 {
-    const QString line = withoutLineEnding( lineIn );
+    const QString line = s_recordAsIs ? lineIn : withoutLineEnding( lineIn );
     QJsonObject o;
 
     static const QString prefix = QStringLiteral("[BATCH] ");
@@ -576,15 +582,19 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
             for( QRegularExpressionMatchIterator it = fixedFields.globalMatch( rest ); it.hasNext(); )
             {
                 const QRegularExpressionMatch m = it.next();
-                if( m.capturedStart( 0 ) > 0 ) places.append( qMakePair( m.capturedStart( 0 ), m.capturedEnd( 0 ) ) );
+                /* r10 (adversary 7a8cdc46 A1): a place at 0 is an empty clip's fixed fields, a real reading too */
+                places.append( qMakePair( m.capturedStart( 0 ), m.capturedEnd( 0 ) ) );
             }
             if( !places.isEmpty() )
             {
                 int pick = places.size() - 1;
                 if( places.size() > 1 )
                 {
+                    /* r10: a path always "carries" an empty clip, so the place at 0 is never evidence; with no better
+                     * place the last one stands, as before */
                     for( int i = places.size() - 1; i >= 0; --i )
-                        if( rest.mid( places.at( i ).second ).contains( rest.left( places.at( i ).first ) ) ) { pick = i; break; }
+                        if( places.at( i ).first > 0
+                         && rest.mid( places.at( i ).second ).contains( rest.left( places.at( i ).first ) ) ) { pick = i; break; }
                     o.insert( QStringLiteral("clipAmbiguous"), true );
                 }
                 clip = rest.left( places.at( pick ).first );
@@ -735,13 +745,40 @@ QList<QJsonObject> BatchProgressJson::translateText( const QString &text )
     return events;
 }
 
+QList<QJsonObject> BatchProgressJson::translateRecord( const QString &record )
+{
+    QList<QJsonObject> events;
+    /* r10 (adversary 30130349 A2): the record's own terminator is the ONE newline the runner's format string ends with
+     * (BatchLogger::err gets each record with it); exactly that goes, so a record whose text ends with a line break of
+     * its own (a clip or a path) keeps it, whether or not that text is a known string */
+    const QString whole = record.endsWith( QLatin1Char('\n') ) ? record.left( record.size() - 1 ) : record;
+    if( whole.trimmed().isEmpty() || !plausibleRecord( whole ) ) return events;
+    s_recordAsIs = true;
+    events.append( translate( whole ) );
+    s_recordAsIs = false;
+    return events;
+}
+
+static void writeEvents( const QList<QJsonObject> &events );
+
+void BatchProgressJson::emitRecord( const QString &record )
+{
+    if( !s_enabled || !s_jsonOut ) return;
+    writeEvents( translateRecord( record ) );
+}
+
 void BatchProgressJson::emitText( const QString &text )
 {
     /* adversary 8f704e5d A4: events go only to the stream setEnabled set aside, never to the shared stdout;
      * adversary 11c87cea A4: and only while JSON mode is on */
     if( !s_enabled || !s_jsonOut ) return;
+    writeEvents( translateText( text ) );
+}
+
+static void writeEvents( const QList<QJsonObject> &events )
+{
     FILE *out = s_jsonOut;
-    for( QJsonObject event : translateText( text ) )
+    for( QJsonObject event : events )
     {
         event.insert( QStringLiteral("seq"), static_cast<double>( ++s_seq ) );
         event.insert( QStringLiteral("ms"), static_cast<double>( progressClock().elapsed() ) );
