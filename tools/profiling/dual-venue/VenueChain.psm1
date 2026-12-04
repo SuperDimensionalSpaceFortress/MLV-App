@@ -1136,7 +1136,9 @@ function Get-VenueStagedBuildManifest {
                         # and emits no typed result, once the gap since its last stamp is over stallSec, so nothing starts or is reported after the deadline. The worker's FIRST
                         # publication is its launch: it stamps without a gap check (time before the launch is the caller's, never the share's).
                         $pub = {
-                            param($p, [string]$newFile, [int64]$n, [bool]$checkOnly = $false)
+                            # r3 pass 7 (adversary-aad8eb66.json A1): $typed = a MISSING / MISMATCH line, recorded in the record (.typed) under its lock while the deadline
+                            # holds, so a waiter that latches a stall reads the earlier typed results from the record (TryEnter(0)) and never waits on the output's lock
+                            param($p, [string]$newFile, [int64]$n, [bool]$checkOnly = $false, [string]$typed = '')
                             [Threading.Monitor]::Enter($p.SyncRoot)
                             try {
                                 $t = $p.clock.Elapsed.TotalSeconds
@@ -1152,6 +1154,7 @@ function Get-VenueStagedBuildManifest {
                                     $p.stalledOn = $(if ($p.file) { [string]$p.file } else { $newFile }); $p.stalledBytes = [int64]$p.bytes; $p.stalled = $true
                                 }
                                 if ($p.stalled -or $p.stalledOn) { return $false }
+                                if ($typed -and $null -ne $p.typed) { [void]$p.typed.Add($typed) }
                                 if ($checkOnly -and -not $first) { return $true }
                                 if ($newFile) { $p.file = $newFile; $p.bytes = [int64]0 } else { $p.bytes = [int64]$p.bytes + $n }
                                 $p.atSec = $t
@@ -1173,8 +1176,9 @@ function Get-VenueStagedBuildManifest {
                             # past the deadline is that stall, never a late MISSING)
                             if ($null -ne $prog -and -not (& $pub $prog '' 0 $true)) { return }
                             if (-not (Test-Path -LiteralPath $i.path -PathType Leaf)) {
-                                if ($null -ne $prog -and -not (& $pub $prog '' 0)) { return }
-                                'MISSING:' + $i.label + ':' + $i.name; continue
+                                $line = 'MISSING:' + $i.label + ':' + $i.name
+                                if ($null -ne $prog -and -not (& $pub $prog '' 0 $false $line)) { return }
+                                $line; continue
                             }
                             if ($null -ne $prog -and -not (& $pub $prog '' 0)) { return }
                             # r8b adversary A1: the existence check can take the time too, so the minimum is checked again before the open and the hash start
@@ -1209,8 +1213,9 @@ function Get-VenueStagedBuildManifest {
                             } finally { $fs.Dispose() }
                             # r2 iteration 2 (A2): a MISMATCH is emitted only while the deadline holds (one found after it is that stall, not a late typed result)
                             if ($got -cne $i.sha) {
-                                if ($null -ne $prog -and -not (& $pub $prog '' 0 $true)) { return }
-                                'MISMATCH:' + $i.label + ':' + $i.name + ':' + $got
+                                $line = 'MISMATCH:' + $i.label + ':' + $i.name + ':' + $got
+                                if ($null -ne $prog -and -not (& $pub $prog '' 0 $true $line)) { return }
+                                $line
                             }
                         }
                         } finally {
@@ -1272,8 +1277,11 @@ function Get-VenueStagedBuildManifest {
             $progress = $null
             if ($ArtifactStallSec -gt 0) {
                 # r3 (adversary-a5eb5b23.json A5): endSec = the hash's end on the same clock, so the worker judges the end before the stall as the waiter does
-                $progress = [hashtable]::Synchronized(@{ clock = $callClock; atSec = $callClock.Elapsed.TotalSeconds; file = ''; bytes = [int64]0; stallSec = $ArtifactStallSec; stalledOn = ''; finished = $false
-                        stalled = $false; stalledBytes = [int64]0; endSec = [double]$hashEnd })
+                # r3 pass 7 (adversary-aad8eb66.json A2): file starts on the FIRST item, so a stall latched before the worker's first stamp names that file;
+                # A1: typed = the MISSING / MISMATCH lines published before any stall (the stall path reads them here, never from the worker's output)
+                $progress = [hashtable]::Synchronized(@{ clock = $callClock; atSec = $callClock.Elapsed.TotalSeconds; file = ([string]$items[0].label + ' ' + [string]$items[0].name); bytes = [int64]0
+                        stallSec = $ArtifactStallSec; stalledOn = ''; finished = $false; stalled = $false; stalledBytes = [int64]0; endSec = [double]$hashEnd
+                        typed = [Collections.Generic.List[string]]::new() })
                 foreach ($it in $items) { $it.progress = $progress; $it.chunkDelayMs = $script:VenueTestArtifactChunkDelayMs; $it.openLog = $script:VenueTestArtifactOpenLog }
             }
             $probeText = $(if ($TestArtifactDelayMs -gt 0 -and $null -eq $ArtifactProbeScript) { "param(`$items)`n[Threading.Thread]::Sleep($TestArtifactDelayMs)`n& {" + $probe.ToString() + "`n} `$items" } else { $probe.ToString() })
@@ -1323,6 +1331,9 @@ $script:VenueTestArtifactChunkDelayMs = 0
 # Test-only (VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r2): a synchronized list the default hash worker adds each artifact label to when it OPENS that file, and '<label>:read' before
 # each read it issues (with -ArtifactStallSec on), so a test can prove no read or open is issued after a stall. Production leaves it $null.
 $script:VenueTestArtifactOpenLog = $null
+# Test-only (VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r3 pass 7): a synchronized hashtable Invoke-VenueBoundedRead stores its -Progress worker's output collection in (.out) right after the launch.
+# Production leaves it $null.
+$script:VenueTestOutputCapture = $null
 # r14 fix iteration 1 (adversary A1 on f7408e9f): the least time a staged-manifest read may START with. Under 1, so the least bound the call accepts
 # (-TimeoutSec 1, -CallCapSec 1) still reads once its preparation took a few ms; the read itself is handed the caller's bound and ends at -EndSec.
 $script:VenueMinReadSec = 0.5
@@ -1457,6 +1468,8 @@ function Invoke-VenueBoundedRead {
             $in = [Management.Automation.PSDataCollection[psobject]]::new(); $in.Complete()
             $out = [Management.Automation.PSDataCollection[psobject]]::new()
             $async = $ps.BeginInvoke($in, $out)
+            # Test-only (r3 pass 7, adversary-aad8eb66.json A1): hands the worker's output collection to a test, which can then hold its lock as a paused producer does
+            if ($null -ne $script:VenueTestOutputCapture) { $script:VenueTestOutputCapture.out = $out }
             # r2 iteration 2 (adversary-a4712ed4.json A5): stamped again right AFTER the launch unless the worker already stamped its own launch, so a caller paused between
             # the stamp above and BeginInvoke spends none of the deadline either (the worker's first publication never checks a gap; this is the waiter's view of the launch)
             if ([Threading.Monitor]::TryEnter($Progress.SyncRoot, 0)) {
@@ -1545,7 +1558,12 @@ function Invoke-VenueBoundedRead {
             # r2 pass 3 A5: what the worker emitted before the stall (.partial), so a typed MISSING / MISMATCH found earlier keeps its refusal
             # r2 iteration 2 (adversary-a4712ed4.json A2): and only when the stall was seen inside the read's own bound and the caller's end; past either, nothing is acted on
             $inBounds = ($seenSec -le $TimeoutSec -and ($null -eq $Clock -or $Clock.Elapsed.TotalSeconds -le $EndSec) -and -not $utcCut -and -not ($hasUtc -and (Get-VenueUtcLeftSec -DeadlineUtc $EndUtc) -le 0))
-            $partial = $(if ($null -ne $out -and $inBounds) { @($out.ReadAll()) } else { @() })
+            # r3 pass 7 (adversary-aad8eb66.json A1): from the record's typed list under TryEnter(0), NEVER $out.ReadAll(): a worker paused inside its output's add holds that
+            # collection's lock, and a blocking read of it held the stall's bounded refusal for as long as the pause. A miss (the worker mid-publication) keeps none.
+            $partial = @()
+            if ($inBounds -and $null -ne $Progress.typed -and [Threading.Monitor]::TryEnter($Progress.SyncRoot, 0)) {
+                try { $partial = @($Progress.typed.ToArray()) } finally { [Threading.Monitor]::Exit($Progress.SyncRoot) }
+            }
             return [pscustomobject]@{ answered = $false; value = @(); stalledOn = $on; stalled = $true; partial = $partial
                 error = "no progress in $([Math]::Round($StallSec, 2)) s on $(if ($on) { $on } else { 'the first file (none started)' }) after $atBytes bytes of it ($([Math]::Round($waitClock.Elapsed.TotalSeconds, 2)) s into the wait)" }
         }

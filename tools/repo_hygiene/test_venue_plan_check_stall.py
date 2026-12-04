@@ -318,6 +318,33 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertTrue(r["artifactProblem"].startswith("BUILD_ARTIFACT_MISSING "), both)
         self.assertEqual(r["artifactStall"], "exe " + NAMES["exe"], both)
 
+    # ---- r3 pass 7 (adversary-aad8eb66.json A1/A2), each RED on aad8eb66 (plus the test-only output capture seam) ----
+
+    def test_r3_p7_a1_a_stall_never_waits_on_the_workers_output_lock(self) -> None:
+        # A1: a paused producer holds the worker output collection's lock (as one paused inside its add does) from just after the launch for 12 s; the worker never
+        # stamps, so the 1 s stall is latched at about 1 s. The stall's typed results come from the progress record (TryEnter(0)), never a blocking ReadAll.
+        # RED on aad8eb66: the stall path's ReadAll waited for the holder (about 12 s).
+        out = self.run_ps(
+            "$cap = [hashtable]::Synchronized(@{ out = $null })\n"
+            "& (Get-Module VenueChain) { param($c) $script:VenueTestOutputCapture = $c } $cap\n"
+            "$h = [powershell]::Create(); [void]$h.AddScript('param($cap) while ($null -eq $cap.out) { [Threading.Thread]::Sleep(5) }; $s = ([Collections.ICollection]$cap.out).SyncRoot; [Threading.Monitor]::Enter($s); [Threading.Thread]::Sleep(12000); [Threading.Monitor]::Exit($s)').AddArgument($cap); $ha = $h.BeginInvoke()\n"
+            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]0; stallSec = 1.0; stalledOn = ''; finished = $false })\n"
+            "$r = & (Get-Module VenueChain) { param($c, $p) Invoke-VenueBoundedRead -ScriptText 'param($p) [Threading.Thread]::Sleep(15000)' -Argument $p -TimeoutSec 10 -Clock $c -EndSec 10 -Progress $p -StallSec 1 } $clock $p\n"
+            "'ANSWERED=' + $r.answered + ' ON=[' + $r.stalledOn + '] SEC=' + $clock.Elapsed.TotalSeconds.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)")
+        m = re.search(r"ANSWERED=False ON=\[exe a\.exe\] SEC=([0-9.]+)", out)
+        self.assertIsNotNone(m, out)
+        self.assertLess(float(m.group(1)), 4.0, f"the stall waited on the worker's output lock: {out}")
+
+    def test_r3_p7_a2_a_stall_latched_before_the_first_file_stamp_names_the_first_file(self) -> None:
+        # A2, its input verbatim: the healthy fixture, the worker paused 3 s after its launch, the waiter NOT paused (stall bound 1 s): the waiter latches before the
+        # worker's first stamp. The record starts on the first file, so the stall names it. RED on aad8eb66: the latch copied the empty file field (STALL=[]).
+        share = self.stage("launch-gap-live", zip_mib=1)
+        out = self.run_ps(
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 120 -ArtifactStallSec 1 -TestArtifactDelayMs 3000\n"
+            "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + ']'")
+        self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "]", out, out)
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()
