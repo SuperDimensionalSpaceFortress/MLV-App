@@ -13094,8 +13094,9 @@ int MainWindow::openMlvForPreview(QString fileName)
     recordLoadedClipReceipt( fileName );
     m_loadedClipFileName = fileName;
     markClipOpenSucceeded();
-    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: the Fast Open load replaces the clip without openMlv, so it ends the run too
-    restartDropFrameRunCount( false );
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: the Fast Open load replaces the clip without openMlv, so it restarts the run too.
+    // r6 (adversary b99b193b A1): armed while Play stays on, so a clip that keeps playing keeps counting its own drops
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );
     return MLV_ERR_NONE;
 }
 
@@ -13429,8 +13430,9 @@ int MainWindow::openMlv( QString fileName )
 
     //Adapt slider to clip and move to position 0
     ui->horizontalSliderPosition->setValue( 0 );
-    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a new clip has no dropped-frame run (also when the slider was already at 0: no seek signal)
-    restartDropFrameRunCount( false );
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a new clip starts a new dropped-frame run (also when the slider was already at 0: no seek
+    // signal). r6 (adversary b99b193b A1): armed only while Play stays on, so a clip opened while playing keeps counting
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );
     ui->horizontalSliderPosition->setMaximum( getMlvFrames( m_pMlvObject ) - 1 );
 
     //Restart timer
