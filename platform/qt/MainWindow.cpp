@@ -249,6 +249,22 @@ static bool mlvappPlaybackAudioSyncLegacyRequested()
     return requested;
 }
 
+// PLAYBACK-AV-SYNC-CONTINUOUS-1: MLVAPP_PLAYBACK_AV_SYNC, read once ("0" off, "1" on everywhere, unset or anything else:
+// on interactively and off under automation pacing isolation, which is decided at run time, so the resolution itself
+// is playback_av_sync::enabledFor at the drift check). Null when unset.
+static const char *mlvappPlaybackAvSyncEnv()
+{
+    static const bool set = qEnvironmentVariableIsSet( "MLVAPP_PLAYBACK_AV_SYNC" );
+    static const QByteArray value = qgetenv( "MLVAPP_PLAYBACK_AV_SYNC" );
+    return set ? value.constData() : nullptr;
+}
+
+static bool mlvappPlaybackAvSyncEnabled( bool automationPacingIsolated )
+{
+    return playback_av_sync::enabledFor( mlvappPlaybackAvSyncEnv(), automationPacingIsolated,
+                                         mlvappPlaybackAudioSyncLegacyRequested() );
+}
+
 // PLAYBACK-STARTUP-WAIT-PREWARM-1 Row B switch, read once: MLVAPP_PLAYBACK_ROUTE_PREWARM=0 (or false/off/no) never warms the
 // CUDA texture playback route while paused, so the first Play-present pays its one-time setup again. Default on.
 static bool mlvappPlaybackRoutePrewarmDisabled()
@@ -13718,12 +13734,15 @@ void MainWindow::playbackHandling(int timeDiff)
                 const double dropFrameStart = playback_frame_range::dropFrameCorrectedStart(
                     m_newPosDropMode, ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), ui->actionLoop->isChecked(),
                     playbackConformActive() );
+                // PLAYBACK-AV-SYNC-CONTINUOUS-1: a catch-up the A/V drift check asked for at the last present joins this tick's
+                // request INSIDE the pace guard's grant, so the guard stays the ceiling (the frames a stall forfeited are only
+                // repaid out of the credit the wall clock accrued). Never under conform (the audio is muted there).
                 playback_frame_range::DropFrameTickResult dropFrameTick =   // r2: not const, for the paced hold's landing clamp
                     playback_frame_range::advanceDropFrameTick(
                         m_newPosDropMode,
                         playback_frame_range::conformDropFrameDelta(
                             dropFrameStart,
-                            m_playbackPaceGuard.grant( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), paceNowMs, playbackPaceGuardFps() ),
+                            m_playbackPaceGuard.grant( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ) + ( playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames() ), paceNowMs, playbackPaceGuardFps() ),
                             playbackConformActive(), m_conformDropDebtFrames,
                             playback_frame_range::conformTargetShown(
                                 m_lastPresentedPlaybackFrame, conformDisplayedPlaybackFrame(), dropFrameStart,
@@ -13753,6 +13772,7 @@ void MainWindow::playbackHandling(int timeDiff)
                 // r7 (sol r6 on 9f3f5ebd): the present trace's advance, including whole laps that land back on the start
                 m_playbackTickAppliedFrames = grantedDropFrames;
                 m_newPosDropMode = dropFrameTick.position;
+                m_avSync.noteCatchUpApplied( m_newPosDropMode, paceNowMs );   // PLAYBACK-AV-SYNC-CONTINUOUS-1: a no-op unless this tick took one
                 // PLAYBACK-CLIP-LENGTH-ENFORCE-3: the drop-frame engine's source-frame advance (dropped frames
                 // still advance the timeline; a wrap never counts). PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r1: from the
                 // corrected start (a fold or clamp of a stale start is not footage; the counter rebases there).
@@ -13803,6 +13823,7 @@ void MainWindow::playbackHandling(int timeDiff)
         m_newPosDropMode = ui->horizontalSliderPosition->value(); //track it also when playback is off
         m_playbackPaceGuard.reset();
         m_conformDropDebtFrames = 0.0;
+        m_avSync.clearAnchor();   // PLAYBACK-AV-SYNC-CONTINUOUS-1: no audio clock while not playing
         cancelPlaybackDueWake();   // HFR-NATIVE-M16-1457-GUI-PRESENT-CADENCE-1: a wake is only due against this clock
     }
 }
@@ -14193,11 +14214,27 @@ void MainWindow::initGui( void )
     connect( ui->actionDropFrameMode,
              &QAction::toggled,
              this,
-             [this]( bool )
+             [this]( bool dropFrameOn )
              {
                  invalidatePlaybackPrepForDisplayChange(
                      "playback-drop-frame-mode-change" );
                  updatePlaybackInfoLabel();   // LOOK-LABEL-PLAYBACK-INFO-1: "DF on" / "DF off"
+                 // PLAYBACK-AV-SYNC-CONTINUOUS-1: audio only plays with Drop Frame on. Toggled off while playing, the audio
+                 // used to run on with nothing to resync it: it stops now. Toggled back on while playing, it restarts
+                 // exactly as Play starts it (the first present's consumer syncs it). Nothing changes while paused.
+                 if( !ui->actionPlay->isChecked() || !m_pAudioPlayback ) return;
+                 if( !dropFrameOn )
+                 {
+                     m_pAudioPlayback->stop();
+                     forgetAppliedPlaybackAudioSync();
+                 }
+                 else if( ui->actionAudioOutput->isChecked() && m_pMlvObject && doesMlvHaveAudio( m_pMlvObject ) )
+                 {
+                     requestPlaybackAudioSync();
+                     if( playback_conform::audioSyncAllowed( playbackConformActive() )
+                      && !mlvappPlaybackAudioSyncLegacyRequested() )
+                         m_pAudioPlayback->prepare( ui->horizontalSliderPosition->value() );
+                 }
              } );
 
     const QString phase3Tooltip = tr(
@@ -21824,6 +21861,7 @@ void MainWindow::forgetAppliedPlaybackAudioSync( void )
 {
     m_lastPlaybackAudioSyncFrame = -1;
     m_lastPlaybackAudioSyncTime = 0.0;
+    m_avSync.clearAnchor();   // PLAYBACK-AV-SYNC-CONTINUOUS-1: the audio no longer runs from that anchor
 }
 
 //Playback > High Frame Rate Conform: enable, target rate and threshold, persisted under
@@ -25285,6 +25323,7 @@ void MainWindow::applyPlaybackScaleFactorOverride( int scaleFactor, bool persist
 
     if ( changed )
     {
+        m_avSync.noteDiscontinuity( playback_av_sync::Cause::QualityChange );   // PLAYBACK-AV-SYNC-CONTINUOUS-1
         resetPlaybackQualityAutoRunState();
         const int newEffectiveScale = effectivePlaybackScaleFactorForRequest();
         logInteractionEvent(
@@ -25376,6 +25415,7 @@ void MainWindow::applyPlaybackQualityMode( int mode, bool persist, bool forceRef
 
     if ( changed )
     {
+        m_avSync.noteDiscontinuity( playback_av_sync::Cause::QualityChange );   // PLAYBACK-AV-SYNC-CONTINUOUS-1
         /* Buffer size or HQ flag may have changed; cached frames are no
          * longer valid for the new mode. Existing scaleFactor changes
          * already invalidate the processed-frame cache via cache key,
@@ -28050,6 +28090,9 @@ void MainWindow::on_actionPlay_triggered(bool checked)
             .arg( bool01( m_frameChanged ) )
             .arg( bool01( m_frameStillDrawing ) ) );
 
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1: Play on or off, the audio clock restarts (the first present's consumer re-anchors)
+    m_avSync.clearAnchor();
+
     if( checked && m_fileLoaded && m_pMlvObject )
     {
         normalizePlaybackCutRangeForLoadedClip( "triggered" );
@@ -28764,6 +28807,14 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeStartAudioSyncRequests = m_playbackAudioSyncRequestCount;
     m_playbackSmokeStartAudioSyncApplied = m_playbackAudioSyncAppliedCount;
     m_playbackSmokeStartAudioSyncSkipped = m_playbackAudioSyncSkippedCount;
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1: playback_smoke.av_sync reads deltas from here (the max and final drift restart here)
+    m_playbackSmokeStartAvSyncChecks = m_avSyncChecks;
+    m_playbackSmokeStartAvSyncCatchUps = m_avSyncCatchUps;
+    m_playbackSmokeStartAvSyncCatchUpFrames = m_avSyncCatchUpFramesSum;
+    m_playbackSmokeStartAvSyncAudioResyncs = m_avSyncAudioResyncs;
+    m_playbackSmokeStartAvSyncSuppressed = m_avSyncSuppressed;
+    m_avSyncMaxAbsDriftMs = 0.0;
+    m_avSyncLastDriftMs = 0.0;
     m_playbackSmokeStartTime = mlv_stage_timing_now();
     m_playbackPresentTrace.begin( m_playbackSmokeStartTime * 1000.0, 4096 );   // r7 present trace (no-op when off)
     m_playbackSlipHistogram.reset( m_playbackSmokeStartPosition, getPlaybackFramerate() );
@@ -33399,6 +33450,20 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                .arg( avgSmokeMs( m_playbackSmokeProcessingCoreCreativeSaturationSumMs ), 0, 'f', 3 )
                .arg( avgSmokeMs( m_playbackSmokeProcessingCoreCreativeToningSumMs ), 0, 'f', 3 );
 
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift correction over the measured session, on its own line (deltas from
+    // the smoke start; the max and final drift restart there)
+    qInfo().noquote()
+        << QStringLiteral( "playback_smoke.av_sync enabled=%1 checks=%2 catch_ups=%3 catch_up_frames=%4 "
+                           "audio_resyncs=%5 suppressed=%6 max_abs_drift_ms=%7 final_drift_ms=%8" )
+               .arg( bool01( mlvappPlaybackAvSyncEnabled( m_automationPacingIsolated ) ) )
+               .arg( static_cast<qulonglong>( m_avSyncChecks - m_playbackSmokeStartAvSyncChecks ) )
+               .arg( static_cast<qulonglong>( m_avSyncCatchUps - m_playbackSmokeStartAvSyncCatchUps ) )
+               .arg( m_avSyncCatchUpFramesSum - m_playbackSmokeStartAvSyncCatchUpFrames, 0, 'f', 3 )
+               .arg( static_cast<qulonglong>( m_avSyncAudioResyncs - m_playbackSmokeStartAvSyncAudioResyncs ) )
+               .arg( static_cast<qulonglong>( m_avSyncSuppressed - m_playbackSmokeStartAvSyncSuppressed ) )
+               .arg( m_avSyncMaxAbsDriftMs, 0, 'f', 1 )
+               .arg( m_avSyncLastDriftMs, 0, 'f', 1 );
+
     /* Round-4 debt block: QString::arg place markers only go up to %99, so
      * the fields that used to sit at %100-%112 in the line above were
      * silently emitted as "%10"+"0"-style garbage. They live on their own
@@ -36612,6 +36677,69 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         ( mlv_stage_timing_now() - scopeDispatchStart ) * 1000.0 );
     splitStep( playback_startup_split::StepScopes );
 
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift check, at this present and BEFORE the audio consumer below (a resync it
+    // asks for is applied in this very present) and before the tail advance (a catch-up it sets is taken by the next
+    // drop-frame tick, inside the pace guard's grant). The audio clock is the wall-clock anchor the consumer's applied
+    // branch records: the audio thread's gate and sink are never read here.
+    {
+        playback_av_sync::Eligibility avSyncEligibility;
+        avSyncEligibility.enabled = mlvappPlaybackAvSyncEnabled( m_automationPacingIsolated );
+        avSyncEligibility.playing = ui->actionPlay->isChecked();
+        avSyncEligibility.audioOutput = ui->actionAudioOutput->isChecked();
+        avSyncEligibility.dropFrame = ui->actionDropFrameMode->isChecked();
+        avSyncEligibility.conformAllowsAudio = playback_conform::audioSyncAllowed( playbackConformActive() );
+        avSyncEligibility.clipHasAudio = m_pMlvObject && doesMlvHaveAudio( m_pMlvObject );
+        avSyncEligibility.syncPending = m_tryToSyncAudio;
+        const double avSyncClipFps = m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0;
+        avSyncEligibility.fpsMatches = m_pMlvObject && playback_av_sync::fpsMatchesFor( getPlaybackFramerate(), avSyncClipFps );
+        const double avSyncNowMs = mlv_stage_timing_now() * 1000.0;
+        const int avSyncAnchorFrame = m_avSync.anchorFrame();
+        const double avSyncAnchorMs = m_avSync.anchorMs();
+        const playback_av_sync::Decision avSync = m_avSync.onPresent( avSyncEligibility, static_cast<int>( displayFrame ),
+                                                                      m_newPosDropMode, avSyncNowMs, avSyncClipFps );
+        if( avSync.thresholdMs > 0.0 )   // measured: eligible, anchored, finite
+        {
+            ++m_avSyncChecks;
+            m_avSyncLastDriftMs = avSync.driftMs;
+            if( std::fabs( avSync.driftMs ) > m_avSyncMaxAbsDriftMs ) m_avSyncMaxAbsDriftMs = std::fabs( avSync.driftMs );
+        }
+        int avSyncCoalesced = 1;
+        bool avSyncLog = true;
+        if( avSync.action == playback_av_sync::Action::ResyncAudio )
+        {
+            ++m_avSyncAudioResyncs;
+            requestPlaybackAudioSync();   // the consumer below applies it (duplicate-sync memo) and re-anchors m_avSync
+        }
+        else if( avSync.action == playback_av_sync::Action::Suppressed )
+        {
+            ++m_avSyncSuppressed;
+        }
+        else if( avSync.action == playback_av_sync::Action::CatchUpVideo )
+        {
+            ++m_avSyncCatchUps;   // the policy holds the frames for the next drop-frame tick
+            m_avSyncCatchUpFramesSum += avSync.catchUpFrames;
+            avSyncLog = m_avSyncCatchUpLog.note( avSyncNowMs, &avSyncCoalesced );
+        }
+        if( avSync.action != playback_av_sync::Action::None && avSyncLog )
+        {
+            logInteractionEvent(
+                QStringLiteral("playback.av_sync"),
+                QStringLiteral("action=%1 cause=%2 drift_ms=%3 threshold_ms=%4 display_frame=%5 timeline=%6 anchor_frame=%7 "
+                               "catch_up_frames=%8 since_anchor_ms=%9 coalesced=%10")
+                    .arg( QString::fromLatin1( playback_av_sync::actionName( avSync.action ) ) )
+                    .arg( QString::fromLatin1( playback_av_sync::causeName( avSync.cause ) ) )
+                    .arg( avSync.driftMs, 0, 'f', 1 )
+                    .arg( avSync.thresholdMs, 0, 'f', 1 )
+                    .arg( static_cast<int>( displayFrame ) )
+                    .arg( static_cast<double>( m_newPosDropMode ), 0, 'f', 3 )
+                    .arg( avSyncAnchorFrame )
+                    .arg( avSync.catchUpFrames, 0, 'f', 3 )
+                    .arg( avSyncNowMs - avSyncAnchorMs, 0, 'f', 0 )
+                    .arg( avSyncCoalesced ),
+                false );
+        }
+    }
+
     const double overlay_start = mlv_stage_timing_now();
     if( m_tryToSyncAudio && m_pAudioPlayback && ui->actionAudioOutput->isChecked() && ui->actionPlay->isChecked() && ui->actionDropFrameMode->isChecked()
      && playback_conform::audioSyncAllowed( playbackConformActive() ) )
@@ -36645,13 +36773,17 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                                                            ( audioPlayStart - audioJumpStart ) * 1000.0,
                                                            ( mlv_stage_timing_now() - audioPlayStart ) * 1000.0 );
                 m_pAudioPlayback->noteLegacyStart( syncFrame, static_cast<int>( displayFrame ) );
+                m_avSync.anchor( syncFrame, syncNow * 1000.0 );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (the feature is off in legacy)
             }
             else
             {
                 // PLAYBACK-STARTUP-WAIT-PREWARM-1 Row A: the audio thread hands the content to the held sink (resumed
                 // or re-opened first when needed) where the video will be when it is audible; this present is the
                 // anchor. The GUI thread never waits on it.
-                m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), mlv_stage_timing_now() * 1000.0 );
+                const double syncAnchorMs = mlv_stage_timing_now() * 1000.0;
+                m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs );
+                // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's audio clock is this very anchor
+                m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs );
             }
         }
     }
@@ -36840,6 +36972,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                         decision.sharperHeadroomScaleAllowed;
                     if( effectiveQualityChanged )
                     {
+                        m_avSync.noteDiscontinuity( playback_av_sync::Cause::QualityChange );   // PLAYBACK-AV-SYNC-CONTINUOUS-1
                         m_playbackQualityActiveScale = decision.scaleFactor;
                         m_playbackQualityActiveHq = decision.useHqMean23;
                         g_playbackQualityActiveHqMirror.store(

@@ -15,9 +15,15 @@
  * is late) against a threshold of 1.5 frames (45 ms floor, so frame truncation and present jitter never trigger it):
  *  - video late  -> CatchUpVideo: the next drop-frame tick adds the missing frames to its request INSIDE the pace guard's
  *                   grant (the guard stays the ceiling; it is never bypassed), so the timeline jumps to where the audio is.
+ *                   Hysteresis: a late-video excursion starts at T and keeps catching up until the drift is under T/2.
  *  - video ahead -> ResyncAudio: the audio is re-sought to the present frame (requestPlaybackAudioSync, the conform-gated
  *                   sole writer of m_tryToSyncAudio; the consumer applies it with its duplicate-sync memo).
- *  - catch-ups that do not take effect (kMaxIneffectiveCatchUps in a row) -> ResyncAudio, cause Ineffective.
+ *  - catch-ups that do not take effect (the drift still grew by half a frame; kMaxIneffectiveCatchUps in a row)
+ *                -> ResyncAudio, cause Ineffective.
+ * The guard bounds what a catch-up can do: under a SUSTAINED render latency of L frames (a renderer at 1/L of native) it
+ * carries one frame and does not owe the wait for the first present, so the picture cannot be held closer than about
+ * L - 1 frames behind. Catch-ups hold that floor (a re-anchored audio would only rebuild it); transient stalls (warm-up,
+ * quality or scale change) are repaid in full on the next tick.
  * Every ResyncAudio is rate limited (kMinAudioResyncIntervalMs, and at most kStormMaxAudioResyncs per kStormWindowMs);
  * a refused one is Suppressed. Nothing here reads the audio thread: the audio clock is the wall-clock anchor only.
  *
@@ -182,7 +188,6 @@ public:
 
     Decision onPresent( const Eligibility &e, int displayFrame, double timelinePos, double nowMs, double fps )
     {
-        return Decision();   // RED stub (commit 1): the drift check is not implemented yet
         Decision d;
         if( !eligible( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
          || !std::isfinite( timelinePos ) )
@@ -267,7 +272,6 @@ public:
     /*! The drop-frame tick: the pending catch-up frames, once; else 0. */
     double takeCatchUpFrames()
     {
-        return 0.0;   // RED stub (commit 1)
         if( !( m_pendingFrames > 0.0 ) ) return 0.0;
         const double frames = m_pendingFrames;
         m_pendingFrames = 0.0;

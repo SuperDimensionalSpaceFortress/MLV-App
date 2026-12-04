@@ -39,6 +39,7 @@
 #include "SessionModel.h"
 #include "PlaybackFrameRange.h"
 #include "PlaybackNativePaceGuard.h"
+#include "PlaybackAvSyncPolicy.h"
 #include "PlaybackDueWake.h"
 #include "PlaybackDueWakeSamples.h"
 #include "PlaybackPrepInFlightGate.h"
@@ -1284,6 +1285,16 @@ private:
     uint64_t m_playbackAudioSyncRequestCount = 0;
     uint64_t m_playbackAudioSyncAppliedCount = 0;
     uint64_t m_playbackAudioSyncSkippedCount = 0;
+    /* PLAYBACK-AV-SYNC-CONTINUOUS-1: continuous A/V drift correction while playing (PlaybackAvSyncPolicy.h). */
+    playback_av_sync::Controller m_avSync;
+    playback_av_sync::CatchUpLogCoalescer m_avSyncCatchUpLog;
+    uint64_t m_avSyncChecks = 0;
+    uint64_t m_avSyncCatchUps = 0;
+    double m_avSyncCatchUpFramesSum = 0.0;
+    uint64_t m_avSyncAudioResyncs = 0;
+    uint64_t m_avSyncSuppressed = 0;
+    double m_avSyncMaxAbsDriftMs = 0.0;   // since the smoke start (reset there)
+    double m_avSyncLastDriftMs = 0.0;
     /* PLAYBACK-HFR-CONFORM-DEFAULT-1: high-frame-rate clips play at a lower conform rate. */
     bool m_conformEnabled = playback_conform::kDefaultEnabled;
     // The persisted value. m_conformEnabled is the effective one (MLVAPP_PLAYBACK_CONFORM may override
@@ -1555,6 +1566,11 @@ private:
     uint64_t m_playbackSmokeStartAudioSyncRequests = 0;
     uint64_t m_playbackSmokeStartAudioSyncApplied = 0;
     uint64_t m_playbackSmokeStartAudioSyncSkipped = 0;
+    uint64_t m_playbackSmokeStartAvSyncChecks = 0;           // PLAYBACK-AV-SYNC-CONTINUOUS-1
+    uint64_t m_playbackSmokeStartAvSyncCatchUps = 0;
+    double m_playbackSmokeStartAvSyncCatchUpFrames = 0.0;
+    uint64_t m_playbackSmokeStartAvSyncAudioResyncs = 0;
+    uint64_t m_playbackSmokeStartAvSyncSuppressed = 0;
     double m_playbackSmokeStartTime = 0.0;
     double m_playbackSmokeLastPresentedTime = 0.0;
     double m_playbackSmokeFirstPresentMs = 0.0;
