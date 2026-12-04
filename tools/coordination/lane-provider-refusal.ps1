@@ -952,7 +952,11 @@ function Stop-LaneBoundedChild {
         [Parameter(Mandatory)]$Process,
         [Parameter(Mandatory)][string]$Context
     )
+    # r4 adversary A1: the two reaps SHARE one grace, so the caller's wall clock stays within TimeoutMs + one grace
+    # however many kills fail (two full reaps doubled it).
     $grace = $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS
+    $firstReap = [int][Math]::Max(1, [Math]::Floor($grace / 2))
+    $secondReap = [int][Math]::Max(1, $grace - $firstReap)
     $hook = $script:LANE_BOUNDED_CHILD_KILL_HOOK
     $treeError = $null
     $singleError = $null
@@ -960,12 +964,12 @@ function Stop-LaneBoundedChild {
         if ($null -ne $hook) { & $hook $Process $true } else { $Process.Kill($true) }
     } catch [System.InvalidOperationException] { } catch { $treeError = [string]$_.Exception.Message }
     $gone = $false
-    try { $gone = [bool]$Process.WaitForExit($grace) } catch { $gone = $false }
+    try { $gone = [bool]$Process.WaitForExit($firstReap) } catch { $gone = $false }
     if (-not $gone) {
         try {
             if ($null -ne $hook) { & $hook $Process $false } else { $Process.Kill() }
         } catch [System.InvalidOperationException] { } catch { $singleError = [string]$_.Exception.Message }
-        try { $gone = [bool]$Process.WaitForExit($grace) } catch { $gone = $false }
+        try { $gone = [bool]$Process.WaitForExit($secondReap) } catch { $gone = $false }
     }
     if ($gone -and $null -eq $treeError) { return $true }
     $procId = 0
@@ -989,7 +993,8 @@ function Invoke-LaneBoundedChild {
         [Parameter(Mandatory)][string]$Exe,
         [Parameter(Mandatory)][string[]]$ArgumentList,
         [AllowEmptyString()][string]$StdinText = '',
-        [Parameter(Mandatory)][int]$TimeoutMs
+        # r4 adversary A2: a finite positive deadline (Task.Wait(-1) would wait forever on a child that never reads stdin)
+        [Parameter(Mandatory)][ValidateRange(1, 600000)][int]$TimeoutMs
     )
     $p = $null
     $keep = $false   # r4: a child whose termination is unconfirmed keeps its Process handle (it is the only owner left)
@@ -1010,7 +1015,8 @@ function Invoke-LaneBoundedChild {
         $null = $p.StandardError.ReadToEndAsync()   # drained so a chatty child never blocks on a full pipe
         # the request goes in asynchronously under the same deadline: a child that never reads stdin cannot block a write
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $inBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($StdinText)
+        # strict: a request that cannot be encoded (a lone surrogate) throws here, in the cleanup branch, never a mangled send
+        $inBytes = [System.Text.UTF8Encoding]::new($false, $true).GetBytes($StdinText)
         $in = $p.StandardInput.BaseStream.WriteAsync($inBytes, 0, $inBytes.Length)
         $wrote = $in.Wait($TimeoutMs)
         if ($wrote) { $p.StandardInput.Close() }

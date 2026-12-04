@@ -3126,14 +3126,14 @@ _BOUNDED_CHILD_TERMINATION_PS = r"""
 $ErrorActionPreference = 'Stop'
 . 'HELPER'
 $exe = (Get-Process -Id $PID).Path
-function Invoke-Case([string]$Label, [int]$TimeoutMs, $Hook, [string]$Body) {
+function Invoke-Case([string]$Label, [int]$TimeoutMs, $Hook, [string]$Body, [string]$StdinText = '') {
     $pidFile = 'TMP\' + $Label + '.pid'
     $cmd = $Body.Replace('PIDFILE', $pidFile)
     $script:LANE_BOUNDED_CHILD_KILL_HOOK = $Hook
     $script:LANE_BOUNDED_CHILD_UNCONFIRMED = [System.Collections.Generic.List[object]]::new()
     $w = @()
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $r = Invoke-LaneBoundedChild -Exe $exe -TimeoutMs $TimeoutMs -WarningVariable w -WarningAction SilentlyContinue -ArgumentList @(
+    $r = Invoke-LaneBoundedChild -Exe $exe -TimeoutMs $TimeoutMs -StdinText $StdinText -WarningVariable w -WarningAction SilentlyContinue -ArgumentList @(
         '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', $cmd)
     $ms = $sw.ElapsedMilliseconds
     $script:LANE_BOUNDED_CHILD_KILL_HOOK = $null
@@ -3159,8 +3159,14 @@ $noop = { param($p, $tree) }
 $killThenThrow = { param($p, $tree) $p.Kill($true); throw [System.ComponentModel.Win32Exception]::new('Access is denied') }
 Invoke-Case 'deny' 3000 $deny $sleep
 Invoke-Case 'noop' 3000 $noop $sleep
-Invoke-Case 'cleanup' -5 $deny $sleep
+# a lone surrogate cannot be encoded strictly: the exception fires AFTER the child started, in the cleanup branch
+Invoke-Case 'cleanup' 3000 $deny $sleep ([string][char]0xD800)
 Invoke-Case 'tree' 3000 $killThenThrow $sleep
+foreach ($bad in -1, 0, 600001) {
+    $rejected = $false
+    try { $null = Invoke-LaneBoundedChild -Exe $exe -TimeoutMs $bad -ArgumentList @('-NoLogo', '-NoProfile', '-Command', 'exit 0') } catch { $rejected = $true }
+    ('RANGE|{0}|rejected={1}' -f $bad, $rejected)
+}
 Invoke-Case 'control' 3000 $null $sleep
 $held = "`$g = Start-Process -FilePath '$exe' -ArgumentList '-NoLogo','-NoProfile','-Command','Start-Sleep -Seconds 60' -NoNewWindow -PassThru; [IO.File]::WriteAllText('PIDFILE', [string]`$g.Id); exit 0"
 Invoke-Case 'held' 10000 $null $held
@@ -3185,12 +3191,24 @@ def test_content_filter_r4_a1_an_unconfirmed_child_termination_is_explicit_and_k
             parts = line.split("|")
             cases[parts[1]] = dict(p.split("=", 1) for p in parts[2:])
     assert set(cases) == {"deny", "noop", "cleanup", "tree", "control", "held"}, out.stdout
+    ranges = {}
+    for line in out.stdout.splitlines():
+        if line.startswith("RANGE|"):
+            _, bad, flag = line.split("|")
+            ranges[bad] = flag.split("=", 1)[1]
     # a kill that throws, and a kill that silently does nothing: the child survives, the failure is explicit, the handle kept
     for label in ("deny", "noop", "cleanup"):
         c = cases[label]
         assert c["null"] == "True" and c["alive"] == "True", (label, c)
         assert c["count"] == "1" and c["reason"] == "process-survived-kill" and c["owned"] == "True", (label, c)
         assert int(c["warn"]) >= 1, (label, c)
+    # adversary r4 A1: the whole termination (tree kill, reap, single kill, reap) shares ONE 2000 ms grace, so the caller's
+    # wall clock stays within TimeoutMs + the grace (+ margin) even when both kills fail. Two full reaps took ~7000 ms.
+    for label in ("deny", "noop"):
+        assert int(cases[label]["ms"]) < 3000 + 2000 + 1000, (label, cases[label])
+    assert int(cases["cleanup"]["ms"]) < 2000 + 1500, cases["cleanup"]
+    # adversary r4 A2: TimeoutMs is a finite positive deadline; -1 (infinite Task.Wait), 0 and an absurd value are refused
+    assert ranges == {"-1": "True", "0": "True", "600001": "True"}, ranges
     # a tree kill that threw although the parent died: descendant containment is unconfirmed, so it is reported too
     c = cases["tree"]
     assert c["null"] == "True" and c["alive"] == "False" and c["count"] == "1" and c["reason"] == "tree-kill-failed", c
