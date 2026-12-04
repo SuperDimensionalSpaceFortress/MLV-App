@@ -39,9 +39,12 @@ HEADROOM_FRACTION = 0.75
 MIN_SLACK_FACTOR = MEASURED_WORST_RATIO / HEADROOM_FRACTION
 
 
-def parts_over_budget(load_millis: list[int], budget_seconds: float = PART_BUDGET_SECONDS) -> list[int]:
-    """1-based numbers of the parts whose table price (seed + shards) exceeds the budget."""
-    return [part for part, millis in enumerate(load_millis, start=1) if millis / 1000 > budget_seconds]
+def parts_over_budget(load_millis: list[int]) -> list[int]:
+    """1-based numbers of the parts whose table price (seed + shards) exceeds PART_BUDGET_SECONDS.
+
+    The budget is not a parameter (adversary A7): a caller cannot price against another number.
+    """
+    return [part for part, millis in enumerate(load_millis, start=1) if millis > PART_BUDGET_SECONDS * 1000]
 
 
 def _read_workflow() -> str:
@@ -117,6 +120,7 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "Write-Output (\"pipeline shard plan: tests={0} shards={1}\" -f $testNames.Count, $shards.Count)",
     "$partCount = 5",
     "$part = [int]'${{ matrix.part }}'",
+    "if ([int]'${{ strategy.job-total }}' -ne $partCount) { throw \"the part matrix dispatched ${{ strategy.job-total }} jobs, but the shard plan is split over $partCount parts\" }",
     "$weightTable = Get-Content -LiteralPath 'tools\\testing\\pipeline_test_weights.json' -Raw | ConvertFrom-Json -AsHashtable",
     "if ($weightTable.schema -ne 1 -or $weightTable.unit -ne 'milliseconds') { throw \"pipeline test weights have an unexpected schema or unit\" }",
     "$partLoad = @($weightTable.partSeedMillis | ForEach-Object { [long]$_ })",
@@ -447,12 +451,17 @@ class PipelinePartBudgetTests(unittest.TestCase):
         self.assertGreaterEqual(JOB_CAP_SECONDS / PART_BUDGET_SECONDS, MIN_SLACK_FACTOR)
 
     def test_an_overweight_part_table_is_refused(self) -> None:
-        # The plan this card replaced: the same shards and seeds on 3 parts price each part at about
-        # 2,091 s, which the measured worst runner (x1.70) takes to about 59 min of a 60 min cap.
-        seeds = self.weights["partSeedMillis"]
-        three = dict(self.weights, partSeedMillis=[seeds[0], seeds[1], seeds[2]])
-        _part_of, three_load = plan.assign_parts(self.shards, three, 3)
+        # The shape this card replaced: 3 parts each priced at about 2,091 s (the measured worst
+        # runner, x1.70, took that to 59 min of a 60 min cap). Synthetic, so a refit of the live
+        # table cannot turn this test red (adversary A2): fifteen 418 s shards on 3 unseeded parts.
+        shards = [plan.Shard(f"s{i}", (f"S.T{i}",), i) for i in range(15)]
+        three = {"partSeedMillis": [0, 0, 0], "defaultTestMillis": 1, "testMillis": {f"S.T{i}": 418_000 for i in range(15)}}
+        _part_of, three_load = plan.assign_parts(shards, three, 3)
+        self.assertEqual(three_load, [2_090_000] * 3)
         self.assertEqual(parts_over_budget(three_load), [1, 2, 3])
+        # The same work on 5 parts (1,254 s each) is inside the budget: the remedy this card applied.
+        five = dict(three, partSeedMillis=[0] * 5)
+        self.assertEqual(parts_over_budget(plan.assign_parts(shards, five, 5)[1]), [])
         # One shard heavier than the budget is caught on its part alone, whatever the other parts carry.
         shards = [plan.Shard("heavy", ("H.Heavy",), 0), plan.Shard("a", ("A.A",), 1), plan.Shard("b", ("B.B",), 2)]
         table = {
@@ -464,6 +473,47 @@ class PipelinePartBudgetTests(unittest.TestCase):
         self.assertEqual(parts_over_budget(heavy_load), [heavy_part_of["heavy"]])
         # A part exactly at the budget passes; one millisecond over does not.
         self.assertEqual(parts_over_budget([PART_BUDGET_SECONDS * 1000, PART_BUDGET_SECONDS * 1000 + 1]), [2])
+
+    def test_the_dispatched_parts_are_exactly_the_planned_parts(self) -> None:
+        # Adversary A1: `exclude: [{part: 5}]` beside `part: [1, 2, 3, 4, 5]` dispatched 4 jobs for a
+        # 5-part plan, so part 5's shards never ran and the aggregator still saw success.
+        numbers = ", ".join(str(n) for n in range(1, self.part_count + 1))
+        self.assertEqual(plan.strategy_block(self.part_job), ["strategy:", "fail-fast: false", "matrix:", f"part: [{numbers}]"])
+        matrix_line = f"        part: [{numbers}]\n"
+        self.assertIn(matrix_line, self.part_job)
+        for extra in (
+            "        exclude:\n          - part: 5\n",
+            "        include:\n          - part: 6\n",
+            "        shard: [a, b]\n",
+            "      max-parallel: 2\n",
+        ):
+            with self.subTest(extra=extra):
+                mutated = self.part_job.replace(matrix_line, matrix_line + extra, 1)
+                self.assertNotEqual(plan.strategy_block(mutated), plan.strategy_block(self.part_job))
+        # The step itself refuses a dispatch that differs from the plan.
+        self.assertIn("if ([int]'${{ strategy.job-total }}' -ne $partCount) { throw", self.part_job)
+
+    def test_no_part_carries_once_per_run_work_its_seed_does_not_price(self) -> None:
+        # Adversary A3: display parity gated `(matrix.part == 2 || matrix.part == 5)` ran twice.
+        self.assertEqual(plan.once_per_run_owners(self.part_job), plan.ONCE_PER_RUN_OWNERS)
+        self.assertEqual(plan.stray_matrix_part_lines(self.part_job, self.part_count), [])
+        parity_if = "if: needs.protected-check-route.outputs.product == 'true' && matrix.part == 2\n"
+        self.assertEqual(self.part_job.count(parity_if), 1)
+        for mutated in (
+            self.part_job.replace(parity_if, parity_if.replace("matrix.part == 2", "(matrix.part == 2 || matrix.part == 5)")),
+            self.part_job.replace(parity_if, parity_if.replace("matrix.part == 2", "matrix.part >= 2")),
+            self.part_job.replace(
+                "      - name: Build pipeline_tests\n        if: needs.protected-check-route.outputs.product == 'true'\n",
+                "      - name: Build pipeline_tests\n        if: needs.protected-check-route.outputs.product == 'true' && matrix.part == 5\n",
+            ),
+            self.part_job.replace("          $glDll = ", "          if ('${{ matrix.part }}' -eq '5') { }\n          $glDll = ", 1),
+        ):
+            with self.subTest(mutated=mutated[:0]):
+                self.assertNotEqual(mutated, self.part_job)
+                self.assertTrue(
+                    plan.once_per_run_owners(mutated) != plan.ONCE_PER_RUN_OWNERS
+                    or plan.stray_matrix_part_lines(mutated, self.part_count) != []
+                )
 
     def test_the_parts_are_balanced(self) -> None:
         # Part 1 was priced at 41 min against 28 min for part 3 before the measured weights.

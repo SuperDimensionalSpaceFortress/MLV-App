@@ -116,6 +116,77 @@ def shard_millis(shard: Shard, weights: dict) -> int:
     return sum(table.get(name, default) for name in shard.tests)
 
 
+def _code_lines(part_job: str) -> list[str]:
+    """The job's lines, stripped, with blank lines and `#` comment lines dropped."""
+    stripped = (line.strip() for line in part_job.replace("\r\n", "\n").split("\n"))
+    return [line for line in stripped if line and not line.startswith("#")]
+
+
+def strategy_block(part_job: str) -> list[str]:
+    """The `strategy:` key of the part job and everything nested under it, stripped, comments dropped.
+
+    PRODUCT-ORACLES-PART-TIMEOUT-HEADROOM-1 adversary A1: an `exclude:`, `include:` or second axis
+    there dispatches a different set of jobs than `$partCount` splits the shards over.
+    """
+    lines = part_job.replace("\r\n", "\n").split("\n")
+    starts = [i for i, line in enumerate(lines) if line == "    strategy:"]
+    if len(starts) != 1:
+        return [f"MISSING: {len(starts)} strategy keys"]
+    block = ["strategy:"]
+    for line in lines[starts[0] + 1 :]:
+        if line.strip() and not line.startswith("     "):
+            break
+        if line.strip() and not line.strip().startswith("#"):
+            block.append(line.strip())
+    return block
+
+
+# The steps that run once per workflow run, and the one part each runs on. Parts 3 and up carry no
+# such work, which is what lets them share part 3's measured seed in pipeline_test_weights.json.
+ONCE_PER_RUN_OWNERS: dict[str, int] = {
+    "Test screenshot fresh-render provenance gate": 1,
+    "Test color-artifact scan capture-invalid contract": 1,
+    "Build console_tests": 1,
+    "Run console_tests --check-golden": 1,
+    "Display parity (software GL required, never skipped)": 2,
+}
+OWNER_IF = "if: needs.protected-check-route.outputs.product == 'true' && matrix.part == {owner}"
+# Every other line of the part job that may name `matrix.part`: the check name, the part number the
+# pipeline step reads (its `if ($part -eq 2)` legs are pinned by the step-body test) and the artifact name.
+OTHER_MATRIX_PART_LINES: tuple[str, ...] = (
+    "name: Windows Product Oracles part ${{ matrix.part }}/{count}",
+    "$part = [int]'${{ matrix.part }}'",
+    "name: windows-product-oracles-pipeline-crash-forensics-part-${{ matrix.part }}",
+)
+
+
+def stray_matrix_part_lines(part_job: str, part_count: int) -> list[str]:
+    """Code lines naming `matrix.part` that are neither an exact owner `if:` nor one of the fixed lines.
+
+    Adversary A3: a part-gated step outside the owner table, or a `matrix.part` test inside a run
+    body, gives a part work its seed does not price. Each fixed line must also occur exactly once.
+    """
+    allowed = [line.replace("{count}", str(part_count)) for line in OTHER_MATRIX_PART_LINES]
+    owner_ifs = {OWNER_IF.format(owner=owner) for owner in ONCE_PER_RUN_OWNERS.values()}
+    named = [line for line in _code_lines(part_job) if "matrix.part" in line]
+    stray = [line for line in named if line not in owner_ifs and line not in allowed]
+    stray += [f"MISSING OR REPEATED: {line}" for line in allowed if named.count(line) != 1]
+    return stray
+
+
+def once_per_run_owners(part_job: str) -> dict[str, int]:
+    """Step name -> the part its exact owner `if:` line names; a step whose `if:` has another shape maps to 0."""
+    owners: dict[str, int] = {}
+    current_step = None
+    for line in _code_lines(part_job):
+        if line.startswith("- name: "):
+            current_step = line[len("- name: ") :]
+        elif current_step is not None and line.startswith("if: ") and "matrix.part" in line:
+            match = re.fullmatch(re.escape(OWNER_IF).replace(r"\{owner\}", r"([0-9]+)"), line)
+            owners[current_step] = int(match.group(1)) if match else 0
+    return owners
+
+
 def assign_parts(shards: list[Shard], weights: dict, part_count: int) -> tuple[dict[str, int], list[int]]:
     """Longest-first greedy onto the least-loaded part, seeded with each part's other work."""
     load = list(weights["partSeedMillis"])
