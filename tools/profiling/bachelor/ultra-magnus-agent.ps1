@@ -929,7 +929,8 @@ function Get-MonitorFilteredDescendants {
         # r1 fix (adversary A1): a CIM operation timeout is whole seconds, so a read is started only with at least one second left.
         # r2 fix (adversary 3abdf742 A2): that second is counted on a FRESH reading at dispatch, less the dispatch margin.
         $leftMs = if ($g.remainingMs -gt 0) { Get-JobMonitorDispatchLeftMs -Cutoff $Cutoff } else { 0 }
-        $grantSec = [int][Math]::Floor($leftMs / 1000.0)
+        # r3 (adversary eb993857 A2): a stop that fell due since the gate makes the cutoff MinValue; the grant is clamped before any [int] cast.
+        $grantSec = if ($leftMs -lt 1000.0) { 0 } else { [int][Math]::Min(3600.0, [Math]::Floor($leftMs / 1000.0)) }
         if ($grantSec -lt 1) { $state.stopped = $true; $state.complete = $false; $state.why = "budget-exhausted"; return }
         $Census.queries++
         $read = Get-MonitorChildRows -ParentProcessId $ParentPid -OperationTimeoutSec $grantSec
@@ -1134,7 +1135,13 @@ function Stop-JobTreeWithTracked {
     }
     if ($null -eq $Tracked) { $Tracked = @{} }
     foreach ($d in @(Get-DescendantProcessIdentities -ParentProcessId $Process.Id)) { if ($null -ne $d -and $d.exists) { $Tracked["$($d.processId):$($d.startEpochMs)"] = $d } }
-    return @(Stop-VerifiedProcessIdentities -Identities @($Tracked.Values))
+    # r3 (adversary eb993857 A1): a process created BEFORE the held root cannot be its descendant (an older process keeps a stale parent pid
+    # the root later reused), so it is never stopped here; without the root's start, nothing is (as base cancel refused at an absent root).
+    # A stop decision only: a genuine child that a wall step made read older is left running, never a stranger stopped.
+    $rootStart = $null
+    try { if ($null -ne $Marker -and $null -ne $Marker.childStartEpochMs) { $rootStart = [Int64]$Marker.childStartEpochMs } } catch { }
+    if ($null -eq $rootStart) { return @() }
+    return @(Stop-VerifiedProcessIdentities -Identities @($Tracked.Values | Where-Object { $null -ne $_ -and $null -ne $_.startEpochMs -and [Int64]$_.startEpochMs -ge $rootStart }))
 }
 
 function Stop-ProcessAfterStartFailure {

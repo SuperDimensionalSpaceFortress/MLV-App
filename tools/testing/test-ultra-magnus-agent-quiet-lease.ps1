@@ -1260,7 +1260,7 @@ try {
         'snapfast-r2p4-a5-sub-threshold-step', 'snapfast-r2p4-a5-step-before-census', 'snapfast-r2p4-a6-parent-gone-child-kept',
         'snapfast-r2p4-a7-marker-verified-on-retry', 'snapfast-r2p4-a8-refused-sample-not-counted', 'snapfast-r2p4-a11-empty-pid-row',
         'snapfast-r3-a9-cancel-after-root-exit', 'snapfast-r3-a9-lease-stop-after-root-exit', 'snapfast-r3-a10-age-before-tick', 'snapfast-r3-a11-fractional-ppid', 'snapfast-r3-a6-index-row-bound',
-        'snapfast-r3-pid-property', 'snapfast-r3p6-a1-live-root-no-tracked-stop', 'snapfast-r3p6-a7-no-second-walk', 'snapfast-r3p6-a9-partial-limits')
+        'snapfast-r3-pid-property', 'snapfast-r3p6-a1-live-root-no-tracked-stop', 'snapfast-r3p6-a7-no-second-walk', 'snapfast-r3p6-a9-partial-limits', 'snapfast-r3p7-a1-older-stale-ppid')
     foreach ($o in $Only) { Assert-True ($notAfterCases -contains $o) "-Only names a known case: '$o' (known: $($notAfterCases -join ', '))" }
     # r3: Test-Case starts a case (a selected one announces itself, Write-SuiteProgress above); Test-CaseSelected only asks (no output).
     function Test-CaseSelected([string]$Name) { return ($Only.Count -eq 0 -or $Only -contains $Name) }
@@ -2009,7 +2009,7 @@ function Exit-HeavySlot {
         'snapfast-r2p4-a5-sub-threshold-step', 'snapfast-r2p4-a5-step-before-census', 'snapfast-r2p4-a6-parent-gone-child-kept',
         'snapfast-r2p4-a7-marker-verified-on-retry', 'snapfast-r2p4-a8-refused-sample-not-counted', 'snapfast-r2p4-a11-empty-pid-row',
         'snapfast-r3-a9-cancel-after-root-exit', 'snapfast-r3-a9-lease-stop-after-root-exit', 'snapfast-r3-a10-age-before-tick', 'snapfast-r3-a11-fractional-ppid', 'snapfast-r3-a6-index-row-bound',
-        'snapfast-r3-pid-property', 'snapfast-r3p6-a1-live-root-no-tracked-stop', 'snapfast-r3p6-a7-no-second-walk', 'snapfast-r3p6-a9-partial-limits')
+        'snapfast-r3-pid-property', 'snapfast-r3p6-a1-live-root-no-tracked-stop', 'snapfast-r3p6-a7-no-second-walk', 'snapfast-r3p6-a9-partial-limits', 'snapfast-r3p7-a1-older-stale-ppid')
     if (@($qjCases | Where-Object { Test-CaseSelected $_ }).Count -gt 0) {
         Write-SuiteProgress 'group-queuedjob-setup'
         # STAGE-JOB-LEASE-EXEMPT-1 r2: Invoke-QueuedJob classifies the job through Get-GateExemptClass, which reads both patterns.
@@ -6273,6 +6273,14 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         finally { Remove-Item -LiteralPath (Join-Path $cancel 'jSfR3A9c.cancel') -Force -ErrorAction SilentlyContinue }
         $iTree = [Array]::IndexOf([string[]]$o.trace, 'stop-tree:7000')
         Assert-True ($iTree -ge 0 -and @($o.trace[($iTree + 1)..($o.trace.Count)] | Where-Object { $_ -like 'cleanup-walk:*' -or $_ -ceq 'stop-verified' }).Count -eq 0 -and $o.result.exitCode -eq 130) "snapfast-r3p6-a7-no-second-walk: a tree stop that stopped the root ends the route: $(Format-Sf $o)"
+    }
+    # r3 fix for adversary pass 7 on eb993857 (RED on eb993857, GREEN after). A1: 7010 is OLDER than the root (created by an earlier holder of
+    # pid 7000, its parent pid is stale); the root exits and a cancel follows: the post-exit stop never stops 7010.
+    if (Test-Case 'snapfast-r3p7-a1-older-stale-ppid') {
+        try { $o = Invoke-SnapFastCase 'jSfR3A9c' @{ timeoutSec = 600; exitAfterSec = 0.05; snapOk = $true; snapCostMs = 90; snapRows = @($sfR3Rows + @(New-SfRow 7010 7000 -30)); filteredCostMs = 50; children = @{}
+                tickHook = { $script:SfSpec.nTick = 1 + [int]$script:SfSpec.nTick; if ($script:SfSpec.nTick -eq 2) { [IO.File]::WriteAllText((Join-Path $cancel 'jSfR3A9c.cancel'), 'x') } } } }
+        finally { Remove-Item -LiteralPath (Join-Path $cancel 'jSfR3A9c.cancel') -Force -ErrorAction SilentlyContinue }
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 130 -and ($o.stopVerified -join ',') -ceq '7001,7002') "snapfast-r3p7-a1-older-stale-ppid: the older 7010 is never stopped: $(Format-Sf $o)"
     }
     # A9: a partial limits override (only dispatchMarginMs) keeps the default slice budget and sample bound: the snapshot is still accepted.
     if (Test-Case 'snapfast-r3p6-a9-partial-limits') {
