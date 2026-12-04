@@ -6208,7 +6208,8 @@ function Get-DvRenderPipeMarkerState {
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r8, adversary b8f54cec A1: GCC reads a NUL as blank space, so '#<NUL>define M' defines M where the directive rule below
     # sees no directive. HUB RULING r8: a header that can be read two ways is 'undecidable', never a new parsing rule. A header that carries a byte this model does not
     # read -- a C0 or C1 control other than tab, LF, VT, FF and CR, DEL, or a byte-order mark anywhere -- is therefore 'undecidable', which the caller reads as 'unknown')
-    if ([regex]::IsMatch($Text, '[\x00-\x08\x0E-\x1F\x7F-\x9F﻿]')) { return 'undecidable' }
+    # (r9: the module stays ASCII -- test_venue_not_after pins it -- so the byte-order mark U+FEFF joins the class as [char]0xFEFF, never as the literal character)
+    if ([regex]::IsMatch($Text, '[\x00-\x08\x0E-\x1F\x7F-\x9F' + [char]0xFEFF + ']')) { return 'undecidable' }
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2, adversary ed274274 A1: GCC, which builds this repo, splices a backslash and a newline separated by blanks too, and C's
     # horizontal whitespace is space, tab, form feed and vertical tab -- '#def\<space><newline>ine' and a form feed before '#define' read a live macro as absent)
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r1b, adversary 1d41caaa A2: translation phase 1 maps the nine trigraphs BEFORE the splice -- the C files build with
@@ -6237,7 +6238,7 @@ function Get-DvRenderPipeMarkerState {
     if ($loneQuote.Value) { return 'undecidable' }
     $directives = [System.Collections.Generic.List[object]]::new()
     # (r3, adversary 4cd5d57c A2: a macro name ends where the C identifier ends, and GCC continues an identifier with '$', a UCN (\uXXXX, \UXXXXXXXX) or any
-    # extended character, so '#undef MACROé' is another macro and never clears MACRO; the include-guard match reads the same boundary)
+    # extended character, so '#undef MACRO<U+00E9>' (an e-acute) is another macro and never clears MACRO; the include-guard match reads the same boundary)
     $idEnd = '(?![A-Za-z0-9_$]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|[^\x00-\x7F])'
     # (r6, adversary 09ae7d0e A1: a text line can invoke a macro an unread include defined -- 'DVE_RESTORE' expanding to _Pragma("pop_macro(\"M\")") -- so each
     # directive records whether a text line carrying an identifier (outside string and character literals) sits before it, and $textAtEnd whether one follows
@@ -6344,7 +6345,7 @@ function Get-DvRenderPipeMarkerState {
         # (r3, adversary 2a92d6d4 A1: GCC's '#pragma push_macro("M")' saves M's state and '#pragma pop_macro("M")' restores it, so a pop after '#undef M' brings a
         # live define back. Modelled as a stack of the saved states; a pop with nothing pushed, a push / pop under an undecided conditional, or a spelling this model
         # does not parse (not one plain string literal) is 'undecidable', never a guess)
-        # (r5, adversary ce30aebe A2 sibling: the pragma name ends where the C identifier ends, so '#pragma pop_macroé("M")' is another pragma, which GCC ignores)
+        # (r5, adversary ce30aebe A2 sibling: the pragma name ends where the C identifier ends, so '#pragma pop_macro<U+00E9>("M")' is another pragma, which GCC ignores)
         elseif ($dir -ceq 'pragma' -and $arg -cmatch ('^(?:push_macro|pop_macro)' + $idEnd)) {
             if ($live -ceq 'off') { continue }
             # (r4 fix 2, adversary d9f84af9 A2: GCC lexes the LEADING identifier of the string, so push_macro("M!") acts on M; only a string that is exactly one
@@ -6377,7 +6378,7 @@ function Get-DvRenderPipeMarkerState {
     # whose literal contents are blanked by the same lexer as the comment pass; a literal never spans a line, so its lines match the original's one for one.)
     $bare = [regex]::Replace($code, '"(?:\\.|[^"\\\r\n])*"|''(?:\\.|[^''\\\r\n])*''', { param($lm) if ($lm.Value.StartsWith('"', [StringComparison]::Ordinal)) { '""' } else { "''" } })
     # (r5, adversary ce30aebe A2: the scans read PREPROCESSING TOKENS, not ASCII-bounded substrings: an identifier continues with '$', a UCN or any extended
-    # character, so '_Pragmaé' and 'pop_macroé' are other identifiers, and a pp-number -- an optional '.', a digit, then identifier characters, '.', and a sign
+    # character, so '_Pragma<U+00E9>' and 'pop_macro<U+00E9>' (an e-acute) are other identifiers, and a pp-number -- an optional '.', a digit, then identifier characters, '.', and a sign
     # after e / E / p / P -- swallows what follows it, so '1e+_Pragma' and '1e+push_macro' are one number. Only an identifier token that IS _Pragma, push_macro
     # or pop_macro counts, and only a '##' / '%:%:' punctuator is the paste operator.)
     $idChar = '(?:[A-Za-z0-9_$]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|[^\x00-\x7F])'
