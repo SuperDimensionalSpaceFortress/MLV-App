@@ -1336,13 +1336,14 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
 
     def test_host_snapshot_r5_a6_a_snapshot_of_another_host_is_not_this_venue(self) -> None:
         # adversary-7a08fc46.json A6: a complete reply from host LAB-AGENT (any valid name) read READ for bachelor, whose venues.json expectedHost is BACHELOR. RED on 7a08fc46.
-        for name, host, want_state in (("other host", "LAB-AGENT", "PARTIAL"), ("same host, other case", "bachelor", "READ")):
+        # adversary-510f7c6b.json A9: PARTIAL kept the other machine's boot time, power settings and loop time: a snapshot of another host keeps nothing (UNREADABLE). RED on 510f7c6b.
+        for name, host, want_state in (("other host", "LAB-AGENT", "UNREADABLE"), ("same host, other case", "bachelor", "READ")):
             with self.subTest(name):
                 pre = self._reply_case(host=host)
                 self.assertEqual(pre["state"], want_state, pre)
-                if want_state == "PARTIAL":
-                    self.assertIsNone(pre["host"], pre)
-                    self.assertIn("host", pre["reason"], pre)
+                if want_state == "UNREADABLE":
+                    self.assertNotIn("lastBootUpTimeUtc", pre, pre)
+                    self.assertIn("LAB-AGENT", pre["reason"], pre)
                     self.assertIn("BACHELOR", pre["reason"], pre)
 
     def test_host_snapshot_r5_a7_an_ambiguous_reply_or_a_date_json_converted_is_not_read(self) -> None:
@@ -1360,7 +1361,12 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         for name, mode, text in (("duplicate acOnline", "reply", json.dumps(reply)[:-1] + ', "acOnline": false}'),
                                  ("duplicate key inside errors", "reply", json.dumps({**reply, "errors": {}})[:-3] + '{"host": "a", "host": "b"}}'),
                                  ("singleton array around the reply", "reply", "[" + json.dumps(reply) + "]"),
-                                 ("stdout is an array", "stdoutarray", "")):
+                                 ("stdout is an array", "stdoutarray", ""),
+                                 # adversary-510f7c6b.json A4: JSON extensions Json.NET and ConvertFrom-Json accept, and a second record after a lone CR. RED on 510f7c6b.
+                                 ("trailing comma", "reply", json.dumps(reply)[:-1] + ",}"),
+                                 ("single quotes", "reply", json.dumps(reply).replace('"', "'")),
+                                 ("comment", "reply", json.dumps(reply).replace('"schema":', '"schema": /*remark*/', 1)),
+                                 ("second record after a lone CR", "reply", json.dumps(reply) + "\rHOST_SNAPSHOT_JSON={}")):
             with self.subTest(name):
                 r = self.run_batch(self.specs[:1], FAKE_SNAP_MODES=mode, FAKE_SNAP_JSON=text)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1392,9 +1398,10 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 return None
             return dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt.year >= 1 else None
 
-        inp = self.case / "instants.json"
-        inp.write_text(json.dumps(cases), encoding="utf-8")
-        ps = m.group(0) + f"\n$a = [IO.File]::ReadAllText('{psq(inp)}') | ConvertFrom-Json -NoEnumerate -DateKind String; " \
+        # adversary-510f7c6b.json A12 sibling: one string per line, read as text (no ConvertFrom-Json -DateKind, which PowerShell 7.4 lacks)
+        inp = self.case / "instants.txt"
+        inp.write_text("\n".join(cases), encoding="utf-8")
+        ps = m.group(0) + f"\n$a = [IO.File]::ReadAllLines('{psq(inp)}'); " \
             "$o = foreach ($v in $a) { $r = ConvertFrom-SnapshotUtc $v; if ($null -eq $r) { '-' } else { $r } }; [Console]::Out.Write(($o -join \"`n\"))"
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -1420,6 +1427,19 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertIn("$deadline.AddSeconds(-$jobSec)", body)
         self.assertRegex(body, r"\[DateTime\]::UtcNow\.Ticks -ge \$c\.deadlineTicks\) \{ throw \"past the deadline of the run at the dispatch")
         self.assertRegex(body, r"if \(\[DateTime\]::UtcNow -gt \$deadline\) \{ return \(New-HostSnapshotUnreadable \"the capture ended past the run's deadline")
+        # adversary-510f7c6b.json A7: the bounded read is given the deadline too, so its wait stops there and latches it. RED on 510f7c6b.
+        self.assertRegex(body, r"Invoke-VenueBoundedRead [^\n]*-EndUtc \$u \} [^\n]*\$clock \$deadline")
+
+    def test_host_snapshot_r5_a12_the_reader_runs_on_every_powershell_7_and_the_job_reads_one_scheme(self) -> None:
+        # adversary-510f7c6b.json A12: ConvertFrom-Json -DateKind exists from PowerShell 7.5 only, so on 7.4 every capture read UNREADABLE. A11: /getactivescheme's exit code was not
+        # checked, and the processor dump read SCHEME_CURRENT, which can be another scheme by then. Source checks (no 7.4 here, and the power plan is not switched by a test). RED on 510f7c6b.
+        text = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        self.assertNotIn("-DateKind", text)
+        self.assertIn("[System.Text.Json.JsonDocument]::Parse(", text)
+        job = self.SNAP_JOB.read_text(encoding="ascii")
+        self.assertRegex(job, r"powercfg /getactivescheme \| Out-String\)\s*\n(?:\s*#[^\n]*\n)*\s*if \(\$LASTEXITCODE -ne 0\)")
+        self.assertIn("powercfg /qh $active SUB_PROCESSOR", job)
+        self.assertNotIn("SCHEME_CURRENT", job)
 
     def test_host_snapshot_r5_a5_a_batch_that_throws_after_its_open_logs_a_true_pre_line(self) -> None:
         # adversary-7a08fc46.json A5: the BATCH_OPEN line throws (a held batch.log) after lease-1 opened. BATCH_ERROR closed the lease and logged post, but no pre line was written

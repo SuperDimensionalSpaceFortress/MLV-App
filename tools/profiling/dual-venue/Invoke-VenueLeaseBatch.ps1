@@ -2121,8 +2121,33 @@ function Get-SnapshotIdleLeftSec {
     [double]$batchIdleSec - ([Diagnostics.Stopwatch]::GetTimestamp() - $idleAnchorTs) / [double][Diagnostics.Stopwatch]::Frequency
 }
 
+function ConvertFrom-SnapshotJsonElement($E) {
+    # adversary-510f7c6b.json A4, A12: one JSON value as PowerShell values with no conversion: a string stays the text the agent printed (never a DateTime), a number is a long or
+    # a double, and a key given twice in one object (ordinal, any case: PowerShell reads properties without case) throws
+    switch ($E.ValueKind.ToString()) {
+        'Object' {
+            $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $h = [ordered]@{}
+            foreach ($p in $E.EnumerateObject()) { if (-not $seen.Add($p.Name)) { throw "the key $(ConvertTo-OneLine $p.Name) is given twice" }; $h[$p.Name] = ConvertFrom-SnapshotJsonElement $p.Value }
+            return [pscustomobject]$h
+        }
+        'Array' { $a = [Collections.Generic.List[object]]::new(); foreach ($x in $E.EnumerateArray()) { $a.Add((ConvertFrom-SnapshotJsonElement $x)) }; return , ($a.ToArray()) }
+        'String' { return $E.GetString() }
+        'Number' { $l = [long]0; if ($E.TryGetInt64([ref]$l)) { return $l }; return $E.GetDouble() }
+        'True' { return $true }
+        'False' { return $false }
+        default { return $null }
+    }
+}
+
+function ConvertFrom-SnapshotJson([string]$Text) {
+    # adversary-510f7c6b.json A4, A12: strict RFC 8259 (System.Text.Json's defaults: no comment, no trailing comma, no single quote, nothing after the value), on every PowerShell 7
+    # (the DateKind switch of ConvertFrom-Json needs 7.5, and ConvertFrom-Json and Json.NET accept those extensions)
+    $doc = [System.Text.Json.JsonDocument]::Parse($Text, [System.Text.Json.JsonDocumentOptions]::new())
+    try { , (ConvertFrom-SnapshotJsonElement $doc.RootElement) } finally { $doc.Dispose() }
+}
+
 function ConvertFrom-SnapshotUtc($Value) {
-    # adversary-b705e9e9.json A10, adversary-7a08fc46.json A7: only a full UTC instant counts, as the text the agent printed (the reply is read with -DateKind String, so no DateTime
+    # adversary-b705e9e9.json A10, adversary-7a08fc46.json A7: only a full UTC instant counts, as the text the agent printed (the reply is read by ConvertFrom-SnapshotJson, so no DateTime
     # conversion runs first): yyyy-MM-ddTHH:mm:ss[.f{1,7}]Z with an upper-case T and Z, read exactly on the Gregorian calendar (hour 24, minute 60, a day the month lacks and year 0 are
     # refused, as are a date alone or a time alone, which a lenient parse fills in). Returns yyyy-MM-ddTHH:mm:ssZ, or $null.
     if ($Value -isnot [string] -or $Value -cnotmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?Z\z') { return $null }
@@ -2179,28 +2204,29 @@ function Get-BatchHostSnapshot([string]$Phase,[double]$RoomSec, [double]$IdleLef
         # the claim is asked again right before um-run is called (the worker's setup and the share access come before it), against the keeper's own state: lost, or past the expiry the cap used
         $body = 'param($c) $ErrorActionPreference = "Stop"; if ($c.ks.lost -or [DateTime]::UtcNow.Ticks -ge $c.goodTicks) { throw "the venue claim is not known to be held at the dispatch" }; if ([DateTime]::UtcNow.Ticks -ge $c.deadlineTicks) { throw "past the deadline of the run at the dispatch" }; if ([Diagnostics.Stopwatch]::GetTimestamp() -gt $c.dispatchTs) { throw "too late at the dispatch: the idle allowance or the room the capture was admitted on is spent" }; $k = $c.a; $o = @(& $c.um @k 6>$null); $r = $(if ($o.Count -gt 0) { $o[-1] }); if ($null -eq $r) { throw "um-run returned nothing" }; if ($r.jobId -isnot [string] -or -not [string]::Equals($r.jobId, [string]$c.a.JobId, [StringComparison]::Ordinal)) { throw "um-run returned the result of another job" }; if ($r.exitCode -isnot [int] -and $r.exitCode -isnot [long]) { throw "um-run returned no single exit code" }; if ($null -ne $r.stdout -and $r.stdout -isnot [string]) { throw "um-run returned no single stdout text" }; [pscustomobject]@{ exit = [string]$r.exitCode; text = [string]$r.stdout }'
         # adversary-53b1c659.json A1: the bound counts from this function's own start (-Clock / -EndSec), so a slow worker setup spends it and then starts nothing, never a second allowance
-        $read = & (Get-Module VenueChain) { param($b, $a, $s, $k) Invoke-VenueBoundedRead -ScriptText $b -Argument $a -TimeoutSec $s -Clock $k -EndSec $s -EndIsBoundEnd } $body $call ([double]$HostSnapshotBoundSec) $clock
+        # adversary-510f7c6b.json A7: -EndUtc too, so the wait stops at the run's deadline and a deadline seen passed stays passed (the reader latches its UTC cutoff)
+        $read = & (Get-Module VenueChain) { param($b, $a, $s, $k, $u) Invoke-VenueBoundedRead -ScriptText $b -Argument $a -TimeoutSec $s -Clock $k -EndSec $s -EndIsBoundEnd -EndUtc $u } $body $call ([double]$HostSnapshotBoundSec) $clock $deadline
         $tookMs = $clock.Elapsed.TotalMilliseconds; $took = [Math]::Round($tookMs / 1000.0, 1)
         if (-not $read.answered) { return (New-HostSnapshotUnreadable "no answer inside $HostSnapshotBoundSec s: $(([string]$read.error) -replace '\s+', ' ')" $jobId $took) }
         # adversary-7a08fc46.json A10: a capture read after the run's explicit deadline is not a result of this run
         if ([DateTime]::UtcNow -gt $deadline) { return (New-HostSnapshotUnreadable "the capture ended past the run's deadline ($($deadline.ToString('o')))" $jobId $took) }
         $got = @($read.value)[-1]
         if ([string]$got.exit -cne '0') { return (New-HostSnapshotUnreadable "the capture job ended exit $($got.exit)" $jobId $took) }
-        $line = @(([string]$got.text) -split "`r?`n" | Where-Object { $_.StartsWith('HOST_SNAPSHOT_JSON=', [StringComparison]::Ordinal) })
-        if ($line.Count -ne 1 -or $line[0].Length -gt 16384) { return (New-HostSnapshotUnreadable "the capture job printed $($line.Count) HOST_SNAPSHOT_JSON lines (one of at most 16384 characters is read)" $jobId $took) }
-        $raw = $line[0].Substring(19)
-        # adversary-7a08fc46.json A7: one unambiguous object. ConvertFrom-Json keeps the last of two equal keys, so a key given twice anywhere in the reply refuses it whole
-        try {
-            $jl = [Newtonsoft.Json.Linq.JsonLoadSettings]::new(); $jl.DuplicatePropertyNameHandling = [Newtonsoft.Json.Linq.DuplicatePropertyNameHandling]::Error
-            [void][Newtonsoft.Json.Linq.JToken]::Parse($raw, $jl)
-        } catch { return (New-HostSnapshotUnreadable "the capture job printed JSON that is not one unambiguous value (a key given twice, or not JSON): $(([string]$_.Exception.Message) -replace '\s+', ' ')" $jobId $took) }
-        # adversary-7a08fc46.json A7: -DateKind String, so a date-like string reaches ConvertFrom-SnapshotUtc as the agent printed it ("T24:00:00Z", a lower-case z and "/Date(...)/" were DateTimes)
-        $j = ConvertFrom-Json -InputObject $raw -NoEnumerate -DateKind String
+        # adversary-510f7c6b.json A4: the marker is counted in the whole text (a second one after a lone CR is a second record), and a line ends at CR, LF or a Unicode line break
+        $marks = [regex]::Matches([string]$got.text, 'HOST_SNAPSHOT_JSON=').Count
+        $line = @(([string]$got.text) -split '\r\n|[\r\n\u0085  ]' | Where-Object { $_.StartsWith('HOST_SNAPSHOT_JSON=', [StringComparison]::Ordinal) })
+        if ($marks -ne 1 -or $line.Count -ne 1 -or $line[0].Length -gt 16384) { return (New-HostSnapshotUnreadable "the capture job printed $($line.Count) HOST_SNAPSHOT_JSON lines (one of at most 16384 characters is read)" $jobId $took) }
+        # adversary-7a08fc46.json A7, adversary-510f7c6b.json A4, A12: one unambiguous strict JSON value (a key given twice anywhere, a comment, a trailing comma or a single quote refuses
+        # the reply whole), with every date-like string kept as text for ConvertFrom-SnapshotUtc ("T24:00:00Z", a lower-case z and "/Date(...)/" are not instants)
+        $j = $null
+        try { $j = ConvertFrom-SnapshotJson $line[0].Substring(19) } catch { return (New-HostSnapshotUnreadable "the capture job printed JSON that is not one unambiguous strict value: $(([string]$_.Exception.Message) -replace '\s+', ' ')" $jobId $took) }
         # adversary-b705e9e9.json A10: the schema is one string, compared ordinally (a one-element array casts to the text, and a culture compare skips a NUL)
         if ($j -isnot [System.Management.Automation.PSCustomObject] -or $j.schema -isnot [string] -or -not [string]::Equals($j.schema, 'mlv-app/venue-host-snapshot/v1', [StringComparison]::Ordinal)) { return (New-HostSnapshotUnreadable 'the capture job printed no mlv-app/venue-host-snapshot/v1 object' $jobId $took) }
         $asMatch = { param($v, $rx) if ($v -is [string] -and $v -cmatch $rx) { $v } }
         $guidRx = '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z'
         $hostRx = '^[A-Za-z0-9_-]{1,63}\z'
+        # adversary-510f7c6b.json A9: a snapshot that names another host measured that host: none of its fields is this venue's, so nothing of it is kept
+        if ($venueExpectedHost -and (& $asMatch $j.host $hostRx) -and -not [string]::Equals($j.host, $venueExpectedHost, [StringComparison]::OrdinalIgnoreCase)) { return (New-HostSnapshotUnreadable "the snapshot is of host $($j.host), not $venueExpectedHost, the host venues.json names for $Venue" $jobId $took) }
         $f = [ordered]@{
             capturedUtc = ConvertFrom-SnapshotUtc $j.capturedUtc
             # adversary-7a08fc46.json A6: the host venues.json names for this venue (Windows names compare without case), not any valid name another mailbox could answer from

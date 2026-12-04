@@ -14,15 +14,21 @@ $ci = [Globalization.CultureInfo]::InvariantCulture
 $o = [ordered]@{ schema = 'mlv-app/venue-host-snapshot/v1'; capturedUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', $ci); host = [string]$env:COMPUTERNAME }
 $o.activePowerSchemeGuid = Read-Field 'activePowerSchemeGuid' {
     $t = (powercfg /getactivescheme | Out-String)
+    # adversary-510f7c6b.json A11: a query that failed prints no value, whatever it wrote
+    if ($LASTEXITCODE -ne 0) { throw "the active scheme query ended with code $LASTEXITCODE" }
     if ($t -match '([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})') { $Matches[1].ToLowerInvariant() }
 }
 $o.overlayAcGuid = Read-Field 'overlayAcGuid' { ([string](Get-ItemProperty -Path $schemes -Name 'ActiveOverlayAcPowerScheme').ActiveOverlayAcPowerScheme).ToLowerInvariant() }
 $o.overlayDcGuid = Read-Field 'overlayDcGuid' { ([string](Get-ItemProperty -Path $schemes -Name 'ActiveOverlayDcPowerScheme').ActiveOverlayDcPowerScheme).ToLowerInvariant() }
 $o.subProcessorSha256 = Read-Field 'subProcessorSha256' {
-    $lines = @(powercfg /qh SCHEME_CURRENT SUB_PROCESSOR)
+    # adversary-510f7c6b.json A11: the processor settings of the scheme read above, by its GUID (SCHEME_CURRENT could be another scheme by now), and the dump must name that scheme
+    $active = $o.activePowerSchemeGuid
+    if (-not $active) { throw 'the active scheme is unknown, so its processor settings are not read' }
+    $lines = @(powercfg /qh $active SUB_PROCESSOR)
     if ($LASTEXITCODE -ne 0) { throw "the settings query ended with code $LASTEXITCODE" }
     $block = (@($lines | ForEach-Object { ([string]$_).TrimEnd() }) -join "`n").Trim()
     if ($block -notmatch '54533251-82be-4824-96c1-47b60b740d00') { throw 'no SUB_PROCESSOR block in the output' }
+    if ($block -notmatch [regex]::Escape($active)) { throw "the settings dump does not name the active scheme $active" }
     $sha = [Security.Cryptography.SHA256]::Create()
     try { -join @($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($block)) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
 }
