@@ -700,6 +700,12 @@ QString formatRawLevelsFields( const Resolution &r )
     const int beforeWhite = r.beforeWhite == -1 ? r.headerWhite : r.beforeWhite;
     const int appliedBlack = r.appliedBlackX10 == -1 ? r.headerBlack * 10 : r.appliedBlackX10;
     const int appliedWhite = r.appliedWhite == -1 ? r.headerWhite : r.appliedWhite;
+    /* adversary A17 (advisory): the verdict comes back from receipt XML as arbitrary text; it never breaks the quoted
+     * field or the line in either log sink */
+    QString verdictField = r.verdictText;
+    verdictField.replace( QLatin1Char( '"' ), QLatin1Char( '\'' ) );
+    verdictField.replace( QLatin1Char( '\n' ), QLatin1Char( ' ' ) );
+    verdictField.replace( QLatin1Char( '\r' ), QLatin1Char( ' ' ) );
     QString fields = QStringLiteral( "action=%1 source=%2->%3 header=%4/%5 before=%6 applied=%7 measured=%8/%9 verdict=\"%10\"" )
         .arg( r.action )
         .arg( r.sourceBefore )
@@ -710,7 +716,7 @@ QString formatRawLevelsFields( const Resolution &r )
         .arg( levelText( appliedBlack, appliedWhite ) )
         .arg( r.measuredBlack )
         .arg( r.measuredWhite )
-        .arg( r.verdictText );
+        .arg( verdictField );
     fields += QStringLiteral( " measured_now=%1 frames=%2/%3 ms=%4 version=%5 rawi_blocks=%6 first=%7/%8 last=%9/%10" )
         .arg( r.measured ? 1 : 0 )
         .arg( r.verdict.framesUsed )
