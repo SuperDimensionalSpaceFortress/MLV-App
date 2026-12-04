@@ -25770,10 +25770,24 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
 
     # r2 (sol r1 blocker B1 = adversary A1 on f3a4ed1e): the keys a path component may be named like
     LOCATION_KEYS = ("session", "wgl_swap_interval_actual", "swap_interval_requested")
+    # the keys the reader counts in the cut text (a second session or a second applied value)
+    COUNTED_KEYS = ("session", "wgl_swap_interval_actual")
+
+    @staticmethod
+    def two_way_paths(key: str) -> list[str]:
+        """r4 (hub ruling on adversary A1 and A2 on fea362c1): paths in which a folder named like a key comes before the last ` (`. Under one reading that
+        folder text is record text in front of a location, so for a counted key the leg is UNKNOWN (OPEN in the PR body), never a value."""
+        return [f"C:/my {key}=2/lib (x86)/MainWindow.cpp",
+                # r3 adversary A1 on 1867dbbf, its literal path first (an unclosed ` (` folder after a folder named like a key), then more of the same shape
+                f"C:/my {key}=2/build (x/MainWindow.cpp", f"C:/my {key}/build (x/MainWindow.cpp", f"C:/my {key} (x/MainWindow.cpp",
+                f"C:/my {key}=2 old/build (x/MainWindow.cpp", f"../my {key}=2/build (x/MainWindow.cpp", f"C:/lib (x86)/my {key}=2/build (x/MainWindow.cpp",
+                f"C:/a (b) {key}=2/c (x86)/MainWindow.cpp", f"C:/my {key}=2 (x86)/MainWindow.cpp", f"C:/q({key}=2)/lib (x86)/MainWindow.cpp",
+                # r4 adversary A2 on fea362c1, its literal path, then more of the same shape
+                f"C:/my {key}=2/build (x=2 y/MainWindow.cpp", f"C:/my {key}=2/build (x y/MainWindow.cpp", f"C:/a b/my {key}/c (d=1 e/MainWindow.cpp"]
 
     def test_a_source_location_named_like_a_key_keeps_the_reported_integer(self) -> None:
         """r2 (sol r1 B1, adversary A1 on f3a4ed1e, their literal inputs first): the Qt location suffix is a path, so a directory named like a key of the record
-        declares nothing. `normal` is the control."""
+        declares nothing. `normal` is the control. A path that reads two ways keeps the integer only for a key the reader does not count (r4)."""
         paths = [f"C:/build/{key}/MainWindow.cpp" for key in ("normal",) + self.LOCATION_KEYS]
         for key in self.LOCATION_KEYS:
             paths += [f"C:\\build\\{key}\\MainWindow.cpp", f"C:/build/{key}=2/MainWindow.cpp", f"C:/my {key}/MainWindow.cpp", f"C:/my {key}=2/MainWindow.cpp",
@@ -25782,20 +25796,32 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
                       f"../../{key}/MainWindow.cpp", f"{key}/MainWindow.cpp", f"/home/{key}/MainWindow.cpp", f"//server/{key}/MainWindow.cpp", f"C:/b/{key}.cpp",
                       # r2 adversary A1 on cf51c441, its literal paths (a stray `)` then a space; a relative path), then more of the same shape
                       f"C:/build x) y/{key}=2/MainWindow.cpp", f"{key}=2/MainWindow.cpp", f"C:/build x) y/my {key}=2 old/MainWindow.cpp",
-                      f"C:/{key}=2/build x) y/MainWindow.cpp", f"C:/my {key}=2/lib (x86)/MainWindow.cpp", f"C:/{key}/build (x/MainWindow.cpp",
+                      f"C:/{key}=2/build x) y/MainWindow.cpp", f"C:/{key}/build (x/MainWindow.cpp",
                       f"C:/{key}=2/build (x/MainWindow.cpp", f"C:/{key} (x/MainWindow.cpp", f"C:/build (x y/my {key}=2/MainWindow.cpp", f"C:/q(x/{key}=2/MainWindow.cpp",
-                      f"C:/lib (a b) c/{key}=2/MainWindow.cpp",
-                      # r3 adversary A1 on 1867dbbf, its literal path first (an unclosed ` (` folder after a folder named like a key), then more of the same shape
-                      f"C:/my {key}=2/build (x/MainWindow.cpp", f"C:/my {key}/build (x/MainWindow.cpp", f"C:/my {key} (x/MainWindow.cpp",
-                      f"C:/my {key}=2 old/build (x/MainWindow.cpp", f"../my {key}=2/build (x/MainWindow.cpp", f"C:/lib (x86)/my {key}=2/build (x/MainWindow.cpp",
-                      f"C:/a (b) {key}=2/c (x86)/MainWindow.cpp", f"C:/my {key}=2 (x86)/MainWindow.cpp", f"C:/q({key}=2)/lib (x86)/MainWindow.cpp",
-                      f"C:/lib (a=b c)/{key}=2/MainWindow.cpp"]
+                      f"C:/lib (a b) c/{key}=2/MainWindow.cpp", f"C:/lib (a=b c)/{key}=2/MainWindow.cpp"]
+            if key not in self.COUNTED_KEYS:
+                paths += self.two_way_paths(key)
         swap0 = self.specs_requesting(0)[:1]
         rows = self.judge([(self.log(self.swap("0") + f" ({path}:34279)"), swap0, 1) for path in paths])
         for i, path in enumerate(paths):
             for row in rows[2 * i:2 * i + 2]:
                 with self.subTest(path=path, role=row["role"]):
                     self.assertEqual((row["n"], row["applied"], row["pass"], row["failures"], row["reason"]), (1, 0, True, [], None), row)
+
+    def test_a_path_that_reads_two_ways_is_unknown_for_a_counted_key(self) -> None:
+        """r4 (hub ruling on adversary A1 and A2 on fea362c1): when a folder named like a counted key comes before the last ` (`, the line has a reading in
+        which that text is a second declaration. The leg is UNKNOWN and fails; no parsing rule tells the readings apart. This is the known limit listed as
+        OPEN in the PR body (a good leg with such a folder name fails, a bad leg never passes)."""
+        cases = []
+        for key, why in (("session", "exactly one plain session"), ("wgl_swap_interval_actual", "more than once")):
+            cases += [(path, why) for path in self.two_way_paths(key)]
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(self.swap("0") + f" ({path}:34279)"), swap0, 0) for path, _ in cases])
+        for i, (path, why) in enumerate(cases):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(path=path, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"]), (1, "UNKNOWN", False), row)
+                    self.assertIn(why, row["reason"], row)
 
     def test_a_true_second_declaration_stays_unknown_whatever_the_location(self) -> None:
         """r2 (sol r1 B1): a second declaration on the line is ambiguous in any form, in the body or in text the location cut takes, also next to a location
@@ -25813,7 +25839,11 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
                 shapes[(key, where, "leads an unrooted path")] = (self.swap("0") + f" ({key}=1 MainWindow.cpp:34279)", why)
                 # r2 adversary A2 on cf51c441, its literal inputs first: an earlier open parenthesis must not swallow the declaration into the location
                 for name, text in {"A2 open group": f" (C:/x( {key}=1)", "A2 empty group": f" (C:/x() {key}=2", "open, no close": f" (C:/x( {key}=1", "two groups": f" (C:/x (y) {key}=1)",
-                                   "nested group": f" (C:/a ({key}=1)", "path-led": f" (C:/x/{key}=1)", "open path-led": f" (C:/x( y/{key}=1)"}.items():
+                                   "nested group": f" (C:/a ({key}=1)", "path-led": f" (C:/x/{key}=1)", "open path-led": f" (C:/x( y/{key}=1)",
+                                   # r4 adversary A1 on fea362c1, its literal group first (a first folder with a character Windows forbids, the declaration in a
+                                   # later folder that a stray `)` ends), then the same group with legal folder names
+                                   "A1 forbidden folder": f" (x?/a {key}=2 b/c)", "A1 plain folder": f" (xx/a {key}=2 b/c)", "A1 rooted folder": f" (C:/a {key}=2 b/c)",
+                                   "A1 balanced folder": f" (xx/a {key}=2 b/c d)", "A1 star folder": f" (x*/a {key}=2/c)"}.items():
                     # r3 adversary A2 on 1867dbbf, its literal ending (a stray `)` in a later folder) first of the last three: no pairing may reach back into the group
                     for ending in (" (MainWindow.cpp:123)", f" (src/{where}/MainWindow.cpp:123)", f" (../{where}/MainWindow.cpp:123)", location,
                                    " (src/build x)/MainWindow.cpp:123)", " (src x)/MainWindow.cpp:123)", " (src)/MainWindow.cpp:123)"):
@@ -25826,17 +25856,38 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
                     self.assertEqual((row["n"], row["applied"], row["pass"]), (1, "UNKNOWN", False), (line, row))
                     self.assertIn(why, row["reason"], (line, row))
 
+    @classmethod
+    def reads_a_counted_key_before_the_last_open(cls, folders: list[str]) -> bool:
+        """r4 (hub ruling on adversary A1 on fea362c1), from the generated folder list, never from the line: True when the text in front of the path's last
+        ` (` (the folders before the one that holds it, and that folder's words before it) names a counted key other than as a whole folder `key`, or a whole
+        folder `key=<v>` that is not the last one while no `)` stands in front. Under one reading that text is a second declaration, so the leg is UNKNOWN."""
+        last = max((i for i, folder in enumerate(folders) if " (" in folder), default=None)
+        if last is None:
+            return False
+        front = folders[:last] + [folders[last][:folders[last].rindex(" (")]]
+        closed = any(")" in folder for folder in front)
+        for i, folder in enumerate(front):
+            for key in cls.COUNTED_KEYS:
+                if not re.search(rf"(?<![A-Za-z0-9_]){key}(?![A-Za-z0-9_])", folder):
+                    continue
+                if folder == key or (not closed and i < len(front) - 1 and re.fullmatch(rf"{key}=[^\s\\/(]*", folder)):
+                    continue
+                return True
+        return False
+
     def test_generated_locations_and_declarations_match_the_construction(self) -> None:
         """r2: differential test. Each line is BUILT from a body value, a rooted Windows path (no character Windows forbids in a name) and, in half of them, one
         extra declaration placed before the location, so the exact reading is known by construction and never parsed: no extra declaration = the body's integer,
-        one = UNKNOWN."""
+        one = UNKNOWN. r4: a path whose folders before its last ` (` name a counted key reads two ways and is UNKNOWN too."""
         rng = random.Random(20261203)
         names = self.LOCATION_KEYS + ("build", "x86", "a b", "session=2", "my session=2 old", "wgl_swap_interval_actual=1", "lib (session)", "q(wgl_swap_interval_actual=1)", "a [session] b")
         lines, expected = [], []
+        two_way = 0
         for i in range(160):
             sep = rng.choice("/\\")
             root = rng.choice(("C:" + sep, "d:" + sep, sep, sep + sep, ".." + sep, "." + sep))
-            path = root + sep.join(rng.choice(names) for _ in range(rng.randint(1, 5))) + sep + "MainWindow.cpp"
+            folders = [rng.choice(names) for _ in range(rng.randint(1, 5))]
+            path = root + sep.join(folders) + sep + "MainWindow.cpp"
             value = rng.choice((0, 1, 2, 7, 2147483647))
             extra = ""
             if i % 2:
@@ -25845,7 +25896,8 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
                 if key == "wgl_swap_interval_actual" and extra == f" {key}={value}":
                     extra = f" {key}=9"
             lines.append(self.swap(str(value)) + extra + f" ({path}:{rng.randint(1, 99999)})")
-            expected.append("UNKNOWN" if extra else value)
+            two_way += bool(not extra and self.reads_a_counted_key_before_the_last_open(folders))
+            expected.append("UNKNOWN" if extra or self.reads_a_counted_key_before_the_last_open(folders) else value)
         # r3 (adversary A1 and A2 on 1867dbbf): the same by construction, for a path that holds one folder with an unclosed ` (`, and for a declaration in an
         # earlier group before a path that holds one folder with a stray `)`
         plain = [n for n in names if "(" not in n]
@@ -25854,7 +25906,9 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
             value = rng.choice((0, 1, 2, 7, 2147483647))
             if i % 2:
                 key = rng.choice(("session", "wgl_swap_interval_actual"))
-                group = rng.choice((f" (C:/x( {key}=1)", f" (C:/x() {key}=1", f" (C:/x (y) {key}=1)", f" (C:/a ({key}=1)", f" (x( {key}=1)"))
+                group = rng.choice((f" (C:/x( {key}=1)", f" (C:/x() {key}=1", f" (C:/x (y) {key}=1)", f" (C:/a ({key}=1)", f" (x( {key}=1)",
+                                    # r4 adversary A1 on fea362c1: a declaration in a folder of an earlier group that a stray `)` ends
+                                    f" (x?/a {key}=2 b/c)", f" (xx/a {key}=2 b/c)", f" (C:/a {key}=2/c)"))
                 folders = ["src"] + [rng.choice(plain) for _ in range(rng.randint(0, 3))]
                 folders[rng.randrange(len(folders))] += rng.choice((")", " x)", ") y"))
                 lines.append(self.swap(str(value)) + group + f" ({sep.join(folders)}{sep}MainWindow.cpp:{rng.randint(1, 99999)})")
@@ -25864,7 +25918,11 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
                 folders.insert(rng.randint(0, len(folders)), rng.choice(("build (x", "b (y z", "session (x")))
                 root = rng.choice(("C:" + sep, sep, ".." + sep))
                 lines.append(self.swap(str(value)) + f" ({root}{sep.join(folders)}{sep}MainWindow.cpp:{rng.randint(1, 99999)})")
-                expected.append(value)
+                two_way += self.reads_a_counted_key_before_the_last_open(folders)
+                expected.append("UNKNOWN" if self.reads_a_counted_key_before_the_last_open(folders) else value)
+        # both outcomes of the r4 construction occur, so neither half of it is vacuous
+        self.assertGreater(two_way, 0)
+        self.assertGreater(sum(1 for want in expected if want != "UNKNOWN"), 0)
         swap0 = self.specs_requesting(0)[:1]
         rows = self.judge([(self.log(line), swap0, 0) for line in lines])
         for i, (line, want) in enumerate(zip(lines, expected)):
