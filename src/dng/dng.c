@@ -3055,7 +3055,7 @@ int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno)
 
 /* r7 (adversary c5d51302 A2): the test-only failure seam (dng.h). */
 static volatile int dng_replace_failure_stage = 0;
-static volatile unsigned long long dng_seam_number_shift = 0; /* r5 test seam 28: added to every file number read */
+static volatile unsigned long long dng_seam_number_shift = 0; /* r5 test seams 28, 29: added to every number read */
 
 void dngSetReplaceFailureForTesting(int stage)
 {
@@ -4092,12 +4092,14 @@ static int dng_take_final_name_off_file(const char * dng_filename, const char * 
         const int moved = final_w && aside_w && MoveFileExW(final_w, aside_w, 0);
         free(final_w);
         free(aside_w);
+        if(moved && dng_replace_failure_stage == 29) dng_seam_number_shift = 1; /* test seam: the move renumbers it */
         if(moved && held != (intptr_t)INVALID_HANDLE_VALUE) (void)dng_handle_identity((HANDLE)held, &id_volume, &id_file);
 #else
         /* r2 (adversary d7fb14c2 A2): an atomic no-replace rename only, never a replacing one: the aside name was freed,
          * so another writer may have created a file under it meanwhile, and that file is never overwritten. Where none
          * exists (or the name is taken) the final's name stays, and the commit never reports it removed. */
         const int moved = dng_rename_noreplace(dng_filename, aside) == 0;
+        if(moved && dng_replace_failure_stage == 29) dng_seam_number_shift = 1; /* test seam: the move renumbers it */
         dng_refresh_identity((int)held, &id_volume, &id_file);
 #endif
         if(!moved) return 1;
@@ -4408,7 +4410,7 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
                || dng_replace_failure_stage == 9 || dng_replace_failure_stage == 11
                || dng_replace_failure_stage == 13 || dng_replace_failure_stage == 14
                || dng_replace_failure_stage == 15 || dng_replace_failure_stage == 16
-               || dng_replace_failure_stage == 17
+               || dng_replace_failure_stage == 17 || dng_replace_failure_stage == 29
                || dng_write_all(fd, buffer, got) != 0)
                 failed = 1;
         }
@@ -4424,7 +4426,7 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
         if(unreadable || links_after != 1) failed = 1;
         if(!unreadable && links_after > 1) has_other_names = 1;
         if(dng_replace_failure_stage == 11 || dng_replace_failure_stage == 13 || dng_replace_failure_stage == 14
-           || dng_replace_failure_stage == 15 || dng_replace_failure_stage == 16)
+           || dng_replace_failure_stage == 15 || dng_replace_failure_stage == 16 || dng_replace_failure_stage == 29)
             /* test seam: linked back after the last count */
             dng_seam_add_name(aside, dng_filename);
     }
@@ -4502,7 +4504,8 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
          * the old bytes under this writer's tokened name rather than risk replacing a final published meanwhile */
         if(restored == 3) restore_refused = 1;
     }
-    if(dng_replace_failure_stage == 28) dng_seam_number_shift = 0; /* test seam: only this file's number changed */
+    if(dng_replace_failure_stage == 28 || dng_replace_failure_stage == 29)
+        dng_seam_number_shift = 0; /* test seam: only this file's number changed */
 #if defined(_WIN32) || defined(__WIN32)
     if(pin != INVALID_HANDLE_VALUE) CloseHandle(pin); /* r2 (adversary d7fb14c2 A1): only after the take-away */
     free(aside_w);

@@ -218,9 +218,11 @@ int dngPublishedFinalOutcome(int number_same, int bytes_same, int links_rose, in
  * removal of a name of the file fails without effect (as 16, with no write failure).
  * r5 (opus key3 B1, fable B1 on 83a8c497): 26 = POSIX, a final published by link() reports a file number of its own (sshfs,
  * SMB noserverino), 27 = as 26 with the file swap of 20, 28 = the existing final's file number changes when its file is
- * emptied and written (a FAT driver that makes the number out of the start cluster). */
+ * emptied and written (a FAT driver that makes the number out of the start cluster).
+ * r6: 29 = as 11, and the take-away's own move of the final's name onto the aside changes the file's number (a FAT or
+ * exFAT volume that makes the number out of the directory slot). */
 void dngSetReplaceFailureForTesting(int stage);
-/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24 and 27 above the commit calls this hook with the
+/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24, 27 and 29 above the commit calls this hook with the
  * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the
  * moment another writer could create a new file named new_name). The writer itself never adds a name: the test's hook
  * does (in test code, which the product build never compiles). NULL (the default) = nothing is added, so the stage then

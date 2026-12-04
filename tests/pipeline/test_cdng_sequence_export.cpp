@@ -1574,6 +1574,26 @@ TEST(CdngSequenceExport, AReExportWhoseRewriteChangesTheFileNumberIsPublished)
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
 
+/* r6 (sibling of fable B1 on 83a8c497, Windows side found in r5b): as stage 11 (a write fails and the final's name is
+ * linked back onto the damaged file after the last count), and the take-away's own move of that name onto the aside
+ * changes the file's number (seam stage 29, a FAT or exFAT volume that makes the number out of the directory slot). The
+ * number is read again on the held file after that move (POSIX descriptor, Windows HANDLE), so the moved file is still
+ * known as this writer's and removed; read before the move, it looked like another writer's final and was put back under
+ * the final's name while the commit reported the final removed. */
+TEST(CdngSequenceExport, ATakeAwayWhoseOwnMoveChangesTheFileNumberStillRemovesTheFinalName)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(29);
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
 namespace {
 /* r4 (B1 of all three keys on 2d3ca47a): the static functions of a C source that are called above their first declaration
  * as one platform compiles it. `windows` picks which side of an `#if _WIN32` style block counts; any other condition
