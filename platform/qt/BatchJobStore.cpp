@@ -116,9 +116,7 @@ bool BatchJobStore::load( QString *error )
     m_jobs.clear();
     m_unreadable = QJsonArray();
     const QJsonArray jobs = jobsValue.toArray();
-    /* r8 (adversary 15437f24 A2): an entry that cannot be read keeps its files, so it reserves its id wherever it
-     * stands in the list. The readable entries are listed after every unreadable one is known; one whose id is
-     * taken (ignoring case) is kept verbatim too. */
+    /* r8 (adversary 15437f24 A2): an unreadable entry reserves its id wherever it stands, so readable ones wait */
     QList<QPair<QueuedJob, QJsonValue>> readable;
     for( const QJsonValue &value : jobs )
     {
@@ -222,8 +220,7 @@ QString BatchJobStore::newJobId()
 
 bool BatchJobStore::idTakenOnDisk( const QString &id ) const
 {
-    /* r8 (adversary 15437f24 A2): a kept entry whose id cannot be read may own any name under jobs, so a new id is
-     * never a name already there (a file or folder, ignoring case). */
+    /* r8 A2: a kept entry whose id cannot be read may own any name under jobs */
     const QStringList names = QDir( QDir( m_directory ).filePath( QStringLiteral("jobs") ) )
                                   .entryList( QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot );
     for( const QString &name : names )
@@ -348,9 +345,8 @@ void refreshTotals( QueuedJob *job )
     if( clipCount > clipsSeen && job->estimateTotal > 0 && clipCount > 0 )
         sumTotal += job->estimateTotal * ( clipCount - clipsSeen ) / clipCount;
     job->framesDone = sumDone;
-    /* r8 (adversary 15437f24 A3): with no estimate, a clip not reached yet or one still open with no total of its own
-     * has frames to come that nobody has counted. The total is then unknown (0) and no percent is shown. A clip DONE
-     * or FAIL settled is complete at its count. */
+    /* r8 (adversary 15437f24 A3): with no estimate, a clip not reached or open with no total of its own leaves the
+     * total unknown (0: no percent). A clip DONE or FAIL settled is complete at its count. */
     bool unknown = false;
     if( job->estimateTotal <= 0 )
     {

@@ -279,7 +279,6 @@ void BatchPanel::updateOverall()
         if( !BatchJobStore::isFinished( q.state ) ) ++active;
     }
     const qint64 eta = BatchJobStore::cumulativeEtaMs( jobs );
-    /* r8 A3: an unknown total shows the frames done, with no percent and no total */
     const QString frames = fraction < 0.0
         ? tr( "%1 frames" ).arg( BatchJobStore::cumulativeFramesDone( jobs ) )
         : tr( "%1% - %2/%3 frames" ).arg( static_cast<int>( fraction * 100.0 ) )

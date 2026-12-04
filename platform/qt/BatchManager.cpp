@@ -86,8 +86,7 @@ bool sameOutputFolder( const OutputFolder &a, const OutputFolder &b )
         && identity::relationOf( a.existing, b.existing, identity::hostPathRules() ) == output_dir_identity::DirRelation::Same;
 }
 
-/* r8 (adversary 15437f24 A1): a link of any kind (symlink, junction, mount point: any reparse point on Windows), or
- * a path whose kind cannot be read. A missing path is not one. */
+/* r8 (adversary 15437f24 A1): a link of any kind (any reparse point on Windows) or an unreadable path; not a missing one */
 bool isLinkOrUnknown( const QString &path )
 {
 #ifdef Q_OS_WIN
@@ -106,8 +105,7 @@ bool isLinkOrUnknown( const QString &path )
 #endif
 }
 
-/* Deletes a folder and what is in it, but never through a link: a link inside is left where it is (so is the folder
- * that still holds it). */
+/* Deletes a folder and its contents but never through a link: a link inside stays, and so does its folder. */
 void removeFolderKeepingLinks( const QString &folder )
 {
     const QFileInfoList entries = QDir( folder ).entryInfoList( QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot );
@@ -343,13 +341,11 @@ void BatchManager::removeJob( const QString &id )
     if( m_pool.isRunning( id ) ) return; /* stop it first */
     const int index = m_store.indexOf( id );
     if( index < 0 ) return;
-    /* r8 (adversary 15437f24 A1): a job whose folder is a link stays listed, so nothing behind the link is deleted;
-     * its row says why. */
+    /* r8 (adversary 15437f24 A1): a job whose folder is a link stays listed, and its row says why */
     const QString folder = QDir( m_store.directory() ).filePath( QStringLiteral("jobs/%1").arg( m_store.at( index ).job.id ) );
     if( isLinkOrUnknown( folder ) )
     {
-        m_store.find( id )->message = tr( "Not removed: its folder %1 is a link (or cannot be read), and removing the "
-                                          "job would delete what is behind it. Remove the link, then the job." )
+        m_store.find( id )->message = tr( "Not removed: %1 is a link or cannot be read. Remove the link, then the job." )
                                           .arg( QDir::toNativeSeparators( folder ) );
         persist();
         emit jobChanged( id );

@@ -117,8 +117,8 @@ public:
     static void settleUncommitted( QueuedJob *job );
 
     /* The cumulative bar: frames done over frames total across every job that is not Cancelled, so a long
-     * clip weighs more than a short one. Done jobs count as complete. 0..1, or -1 when a job still to finish has
-     * an unknown total (r8 A3: no estimate and frames pending), and then no percent is shown. */
+     * clip weighs more than a short one. Done jobs count as complete. 0..1; r8 A3: -1 (no percent) when a job
+     * still to finish has an unknown total. */
     static double cumulativeFraction( const QList<QueuedJob> &jobs );
     /* r8 A3: one job's frames done over its total, 0..1 (Done is 1); -1 when the total is unknown */
     static double frameFraction( const QueuedJob &job );
