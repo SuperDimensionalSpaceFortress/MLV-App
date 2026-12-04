@@ -743,8 +743,28 @@ function Get-LintPatternSet {
     #   the sentence: a word that ends in . ! ? ; (closing marks may follow) ends the reach ($hostGapWord's look-behind);
     #   the NEAREST preposition is the one that counts ("in the chain, never on <name>" is read at "on", in its own clause);
     #   a venue job STARTED from the hub runs on the venue: "on Bachelor from <name>", "on Bachelor, (and) started from <name>".
+    # r7 (adversary pass 16 on 4d53b784): the gap had two holes, both of them "the gap crosses what should end it".
+    #   A1: a gap word could itself be a hub name, so the greedy gap swallowed the first name and captured a later one: "on
+    #     VIRTUAL-TEN, not PC-MINI3" read the NAME in the contrast clause and was exempted. A gap word is never a hub name now, so
+    #     the marker captures the NEAREST name (the first one after the preposition).
+    #   A2: the sentence stop took only ASCII closing marks, so in a quotation closed by a curly quote ("on Bachelor.<U+201D>
+    #     PC-MINI3 is the hub") the gap ran into the next sentence. A terminator (. ! ? ; and the ideographic / fullwidth
+    #     U+3002 U+FF01 U+FF1F) followed by any run of CLOSING marks ends the reach: ASCII ) ] } " ' ` * and the GLUE set ('_' ...),
+    #     the closing and final quotes U+00BB U+2019 U+201D U+203A, the CJK closing brackets U+3009-U+301F (odd members) and the
+    #     fullwidth closers U+FF09 U+FF3D U+FF5D U+FF60 U+FF63. Explicit code points, so PS 5.1 and PS 7 agree. A comma is no closing
+    #     mark: "e.g.," does not end the reach (r6 rows). The sentence split of Get-LocalPlaybackPromptFindings is older than this card
+    #     and unchanged.
     $hostLead = "${b}(?:on|at|in|using)[:,]?\s+"
-    $hostGapWord = "(?![^\w\s\-]*${hostLead})(?>\S+)(?<![.!?;][)\]\x22\x27\x60*_]{0,3})\s+"
+    $hostGapNotName = "(?!${hostMarkRun}${hostNameStart}(?:${hostMarkerNames})${hostNameEnd})"
+    # (the two sets are code-point ranges read by ConvertTo-HubNameClassText, so this file stays ASCII: PS 5.1 reads a file with no BOM
+    # as ANSI, and PowerShell reads a literal U+201D as a string quote)
+    $hostStopSet = ConvertTo-HubNameClassText @(0x21, 0x21, 0x2E, 0x2E, 0x3B, 0x3B, 0x3F, 0x3F, 0x3002, 0x3002, 0xFF01, 0xFF01, 0xFF1F, 0xFF1F)
+    $hostCloserSet = ConvertTo-HubNameClassText @(0x22, 0x22, 0x27, 0x27, 0x29, 0x2A, 0x5D, 0x5D, 0x60, 0x60, 0x7D, 0x7D, 0xBB, 0xBB,
+        0x2019, 0x2019, 0x201D, 0x201D, 0x203A, 0x203A, 0x3009, 0x3009, 0x300B, 0x300B, 0x300D, 0x300D, 0x300F, 0x300F, 0x3011, 0x3011,
+        0x3015, 0x3015, 0x3017, 0x3017, 0x3019, 0x3019, 0x301B, 0x301B, 0x301E, 0x301F, 0xFF09, 0xFF09, 0xFF3D, 0xFF3D, 0xFF5D, 0xFF5D,
+        0xFF60, 0xFF60, 0xFF63, 0xFF63)
+    $hostCloser = "(?-i:[${hostCloserSet}${hostGlueSet}])"
+    $hostGapWord = "(?![^\w\s\-]*${hostLead})${hostGapNotName}(?>\S+)(?<!(?-i:[${hostStopSet}])${hostCloser}*)\s+"
     $hostStartedFrom = "(?:(?:the|a|an)\s+)?${venueName},?\s+(?:and\s+)?(?:\w+\s+)?from\s+(?:(?:the|this)\s+)?${hostMarkRun}(?:${hostMarkerNames})${hostNameEnd}"
     $hostMarker = "(?i)${b}on\s+(this|the)\s+${hostMarkRun}(hub|host|vm|machine|box)(?>${hostGlue}*)(?!${hostWord}|-)|${hostLead}(?!${hostStartedFrom})(?:${hostGapWord}){0,4}${hostMarkRun}${hostNameStart}(?<hubname>${hostMarkerNames})${hostNameEnd}"
     $hereMarker = "(?i)${b}here(?![\w\-'])"
