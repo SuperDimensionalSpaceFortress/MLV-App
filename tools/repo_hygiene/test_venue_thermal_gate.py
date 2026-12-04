@@ -64,6 +64,11 @@ if ($heatSpec.Count -gt 0) {
     else { "  tele heat source=C:\temp\hwinfo-log-adapter.csv age=1.7s hottest=50.0C max15=64.0C mean=60.0C throttled=$hv/60 W=12.3" }
 }
 """
+def _ps_args(argv: list[str]) -> str:
+    """The argument list of a runner call written into a PowerShell -Command: a bare -Name is a parameter name, every other token a quoted value."""
+    return " ".join(x if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", x) else "'" + x.replace("'", "''") + "'" for x in argv)
+
+
 FAKE_QUIET_HEAT = tvlb.FAKE_QUIET.replace("switch ($mode) {", HEAT_STUB + "switch ($mode) {", 1)
 assert FAKE_QUIET_HEAT != tvlb.FAKE_QUIET, "the stub heat line could not be placed in the fake quiet probe"
 
@@ -1114,7 +1119,7 @@ class ThermalGateRunnerTests(unittest.TestCase):
     def test_virtual_thermal_clock_negative_control_the_real_clock_does_count_the_stall(self) -> None:
         # the shipped r4 rule, seen from this card: with NO seam, a 3 s runner stall after the first probe on cap 3 is a typed skip with no cooling attempt (the hosted run 42189604335 shape)
         self._mirror_with_bad_sidecar(runner_patches=((self.LOG_QUIET_IN_LEASE, f"Start-Sleep -Seconds 3; {self.LOG_QUIET_IN_LEASE}"),))
-        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="1,1")
+        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="1,1", FAKE_THERMAL_CLOCK_FILE="")   # (adversary pass 1 A6: an inherited clock file would make the fake probe virtual)
         self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
         [b] = self.batches()
         [row] = b["legs"]
@@ -1138,12 +1143,55 @@ class ThermalGateRunnerTests(unittest.TestCase):
         r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(self.case / "no-such-clock.txt"))
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
 
+    def test_virtual_thermal_clock_adversary_pass1_a3_a8_a1_the_seam_needs_stubs_one_spelling_and_a_file_outside_run_dir(self) -> None:
+        clock = self.case / "thermal-clock.txt"
+        clock.write_text("1000", encoding="ascii")
+        # A3: an um-run that is a copy of the real one plus a blank line (a different hash) with the DEFAULT probe and leg scripts is a live submission: refused
+        real = DV.parent / "um-run.ps1"
+        sibling = self.case / "um-run-copy.ps1"
+        sibling.write_text(real.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        args, e = self.batch_cmd([self.specs[0]], "-ThermalClockSeamFile", str(clock))
+        for flag, default in (("-QuietScript", QUIET), ("-LegScript", DV / "Invoke-VenueLeg.ps1")):
+            a = list(args)
+            a[a.index("-UmRunScript") + 1] = str(sibling)
+            a[a.index(flag) + 1] = str(default)
+            r = subprocess.run(a, capture_output=True, text=True, timeout=120, env=e)
+            self.assertEqual(r.returncode, 2, f"{flag}: " + r.stdout + r.stderr)
+            self.assertIn("-ThermalClockSeamFile is an offline test seam: it needs a stub -QuietScript and a stub -LegScript", r.stderr)
+        # A1: a clock file inside -RunDir is refused
+        inside = self.run_dir / "thermal-clock.txt"
+        inside.parent.mkdir(parents=True, exist_ok=True)
+        inside.write_text("1000", encoding="ascii")
+        r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(inside))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("-ThermalClockSeamFile must be outside -RunDir", r.stderr)
+        # A8: a locked / unreadable clock is the typed refusal, never a throw (an exclusive open holds it)
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                            f"$h = [IO.File]::Open('{clock}', 'Open', 'ReadWrite', 'None'); try {{ & '{args[args.index('-File') + 1]}' " + _ps_args(args[args.index('-File') + 2:]) + " } finally { $h.Dispose() }; exit $LASTEXITCODE"],
+                           capture_output=True, text=True, timeout=120, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("is not a file holding whole seconds", r.stderr)
+
+    def test_virtual_thermal_clock_adversary_pass1_a4_a_callers_alias_never_replaces_the_runners_clock(self) -> None:
+        # a caller scope that aliases the clock function to a constant 0 (and the sleep to Write-Output) must not freeze the production clock: with the seam omitted the runner reads the
+        # Stopwatch off the function drive, so the 3 s stall after the first probe on cap 3 is still the typed skip with no cooling attempt (as in the negative control above)
+        self._mirror_with_bad_sidecar(runner_patches=((self.LOG_QUIET_IN_LEASE, f"Start-Sleep -Seconds 3; {self.LOG_QUIET_IN_LEASE}"),))
+        args, e = self.batch_cmd([self.specs[0]], "-ThermalPollSec", "1", "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="1,1", FAKE_THERMAL_CLOCK_FILE="")
+        i = args.index("-File")
+        cmd = "function CallerClock { 0 }; Set-Alias Get-ThermalClockTs CallerClock; Set-Alias Wait-ThermalSleep Write-Output; & '" + args[i + 1] + "' " + _ps_args(args[i + 2:]) + "; exit $LASTEXITCODE"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=e)
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        [b] = self.batches()
+        [row] = b["legs"]
+        self.assertEqual(row["status"], "THERMAL_HOT_SKIPPED", row)
+        self.assertGreaterEqual(row["thermalWaitSec"], 3, row)
+
     def test_virtual_thermal_clock_without_the_seam_is_the_stopwatch(self) -> None:
         # production is unchanged: with no seam file the one clock function is the monotonic Stopwatch and the poll sleep is Start-Sleep
         runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
         self.assertIn("function Get-ThermalClockTs { if (-not $ThermalClockSeamFile) { return [Diagnostics.Stopwatch]::GetTimestamp() }", runner)
         self.assertIn("function Wait-ThermalSleep([int]$Sec) { if (-not $ThermalClockSeamFile) { Start-Sleep -Seconds $Sec; return }", runner)
-        self.assertIn("if ($sleep -gt 0) { Wait-ThermalSleep $sleep }\n                    continue", runner, "the thermal poll sleep goes through Wait-ThermalSleep")
+        self.assertIn("if ($sleep -gt 0) { & ${function:Wait-ThermalSleep} $sleep }\n                    continue", runner, "the thermal poll sleep goes through Wait-ThermalSleep")
 
     def test_adversary_r2b_a1_a_hot_cooldown_probe_during_a_thermal_wait_is_held_to_the_cap(self) -> None:
         # first probe QUIET and hot (the thermal wait starts), every later probe COOLDOWN_UNMET and hot: these used to retry in the lease with no limit, past the cap,
@@ -1184,7 +1232,7 @@ class ThermalGateRunnerTests(unittest.TestCase):
     def test_adversary_r2b2_a2_the_probe_duration_is_timed_on_the_monotonic_clock(self) -> None:
         runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         self.assertNotIn("[DateTime]::UtcNow - $tProbe", runner, "a wall-clock step made probeSec negative and the next sleep too long")
-        self.assertIn("$probeSec = [int][Math]::Ceiling([Math]::Max(0.0, ((Get-ThermalClockTs) - $tProbeTs)", runner)   # Get-ThermalClockTs is the Stopwatch unless the offline seam is given (pinned below)
+        self.assertIn("$probeSec = [int][Math]::Ceiling([Math]::Max(0.0, ((& ${function:Get-ThermalClockTs}) - $tProbeTs)", runner)   # Get-ThermalClockTs is the Stopwatch unless the offline seam is given (pinned below)
 
     def test_adversary_r3_a1_a_busy_probe_with_unknown_heat_cannot_sleep_past_the_cap(self) -> None:
         # first probe QUIET and hot (the wait starts), every later probe GATE_BUSY with no heat reading, -ClaimPollSec 25: the busy branch slept the whole 25 s and then
@@ -1404,7 +1452,7 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         self._assert_typed_skip_without_another_probe(r, b)
 
     def test_adversary_r3p2_a1_dot_a_sleep_that_wakes_late_past_the_deadline_starts_no_further_probe(self) -> None:
-        r, b = self._expired_wait_run(("Wait-ThermalSleep $sleep", "Start-Sleep -Seconds ($sleep + 3)"), FAKE_HEAT="9")
+        r, b = self._expired_wait_run(("& ${function:Wait-ThermalSleep} $sleep", "Start-Sleep -Seconds ($sleep + 3)"), FAKE_HEAT="9")
         self._assert_typed_skip_without_another_probe(r, b)
 
     def test_adversary_r3p2_a1_dot_the_busy_retry_path_log_stall_starts_no_further_probe(self) -> None:
