@@ -185,7 +185,9 @@ class PlanCheckStallTests(unittest.TestCase):
             f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 120 -ArtifactStallSec 1\n"
             "[Threading.Thread]::Sleep(6000)\n"
             "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + '] OPENED=[' + ($log -join ',') + ']'")
-        self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "] OPENED=[packageZip]", out, out)
+        # r2 iteration 2 (adversary-a4712ed4.json A1, its input: the sticky fixture at 1.5 s between reads, deadline 1 s): ONE read of the zip, then no second read is
+        # issued once the gap is over the deadline. RED on a4712ed4: the second read was issued and only its return was checked (and reads were not logged there).
+        self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "] OPENED=[packageZip,packageZip:read]", out, out)
 
     def test_r2_p3_a2_a_caller_descheduled_before_the_launch_does_not_spend_the_progress_deadline(self) -> None:
         # A2 first schedule: the caller pauses 3 s (past the 2 s deadline) after the progress record exists and before BeginInvoke. The progress clock starts at the launch,
