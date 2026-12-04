@@ -337,15 +337,19 @@ struct IdentityCheck
     GpuIdentity record;
 };
 
-/* The stored identity against every identity this process could read (the machine's NVIDIA cards, the GL surface's). The
- * flag clears when the card it was set on has another driver, or is gone and another usable card is there. A card that
- * is still there with the same driver keeps it, whatever else is in the machine. */
-inline IdentityCheck checkIdentity(const GpuIdentity & stored, const std::vector<GpuIdentity> & current)
+/* The stored identity against what this process could read: `cards`, the machine's NVIDIA cards (GpuCardIdentity: all of
+ * them, or empty when the read failed), and `gl`, the GL surface's one card. The flag clears when the card it was set on
+ * has another driver (either source may show that), or when a card read that worked does not hold it. A card that is
+ * still there with the same driver keeps it, whatever else is in the machine. r7 (r6 pass-3 A1 on f2de3792): GL names one
+ * card of maybe several, so it never shows that the stored card is gone; with an empty card read that is unknown. */
+inline IdentityCheck checkIdentity(const GpuIdentity & stored, const std::vector<GpuIdentity> & cards, const GpuIdentity & gl)
 {
     IdentityCheck check;
     std::vector<GpuIdentity> known;
-    for (const GpuIdentity & id : current)
+    for (const GpuIdentity & id : cards)
         if (identityKnown(id)) known.push_back(id);
+    const bool cardsRead = !known.empty();
+    if (identityKnown(gl)) known.push_back(gl);
     if (known.empty()) return check;
     if (!identityKnown(stored))
     {
@@ -354,20 +358,25 @@ inline IdentityCheck checkIdentity(const GpuIdentity & stored, const std::vector
         return check;
     }
     const std::string storedKey = rendererKey(stored.renderer);
+    bool storedCardThere = false;
     for (const GpuIdentity & id : known)
-        if (rendererKey(id.renderer) == storedKey && id.driver == stored.driver) return check;
-    check.verdict = IdentityVerdict::Changed;
+    {
+        if (rendererKey(id.renderer) != storedKey) continue;
+        if (id.driver == stored.driver) return check;
+        storedCardThere = true;
+    }
+    if (storedCardThere || cardsRead) check.verdict = IdentityVerdict::Changed;
     return check;
 }
 
-/* The flag clears when the GPU or driver differ from those it was set on. An unknown identity, on either side, is never
- * a change. */
+/* One card read that found one card, against the stored identity. An unknown identity, on either side, is never a
+ * change. */
 inline bool identityChanged(const std::string & storedRenderer, const std::string & storedDriver,
                             const std::string & currentRenderer, const std::string & currentDriver)
 {
     const GpuIdentity stored = {storedRenderer, storedDriver};
     const GpuIdentity current = {currentRenderer, currentDriver};
-    return checkIdentity(stored, std::vector<GpuIdentity>(1, current)).verdict == IdentityVerdict::Changed;
+    return checkIdentity(stored, std::vector<GpuIdentity>(1, current), GpuIdentity()).verdict == IdentityVerdict::Changed;
 }
 
 } // namespace GpuDeviceLossBreakerCore

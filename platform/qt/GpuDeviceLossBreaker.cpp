@@ -113,17 +113,17 @@ void clearSafeStart(QSettings & settings, const char * outcome)
 }
 
 /* A stored safe start against the GPU and driver this process could read: install()'s cards and, once a surface exists,
- * the GL identity. Clears the flag on a real change (true). An unknown stored identity (a startup-probe loss has none) is
+ * the GL identity (core::checkIdentity keeps them apart: only the card read can show the stored card is gone). Clears the
+ * flag on a real change (true). An unknown stored identity (a startup-probe loss has none) is
  * filled in from the first known one and the flag stays. */
 bool clearSafeStartIfIdentityChanged(QSettings & settings)
 {
     const core::GpuIdentity stored = {
         settings.value(QString::fromLatin1(core::kKeySafeStartGlRenderer)).toString().toStdString(),
         settings.value(QString::fromLatin1(core::kKeySafeStartDriver)).toString().toStdString()};
-    std::vector<core::GpuIdentity> current = g_cards;
     const GpuFieldTelemetry::GlIdentity gl = currentGlIdentity();
-    current.push_back({gl.renderer.toStdString(), gl.driver.toStdString()});
-    const core::IdentityCheck check = core::checkIdentity(stored, current);
+    const core::IdentityCheck check =
+        core::checkIdentity(stored, g_cards, core::GpuIdentity{gl.renderer.toStdString(), gl.driver.toStdString()});
     if (check.verdict == core::IdentityVerdict::Changed)
     {
         clearSafeStart(settings, "cleared_driver_change");

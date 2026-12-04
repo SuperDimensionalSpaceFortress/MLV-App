@@ -590,6 +590,33 @@ TEST(PlaybackBackendApply, ASafeStartStaysOnTheSameCardAndDriverAndOnAnUnreadabl
     }
 }
 
+// r7 (r6 pass-3 adversary A1 on f2de3792): two cards, the RTX 3060 the flag was set on and an RTX 4090, both still in the
+// machine at 610.74. The card read fails (an empty read), and the user's own GL variables put the GL surface on the 4090.
+// GL names one card of maybe several, so it cannot say the 3060 is gone: the flag and its record stay. A card read that
+// worked and does not hold the 3060 is the control: that start clears.
+TEST(PlaybackBackendApply, AnEmptyCardReadNeverLetsTheGlCardStandForEveryCard)
+{
+    const Card other = {"NVIDIA GeForce RTX 4090|PCIe|SSE2", "610.74"};
+    for (const playback_backend::Backend setting : {playback_backend::Backend::Auto, playback_backend::Backend::Cuda})
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        BreakerScope breaker;
+        playback_backend::writeSetting(setting);
+        storeSafeStart(kStoredRenderer, "610.74");
+        qputenv("MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT", QByteArrayLiteral("1"));
+        for (int start = 0; start < 2; ++start)
+        {
+            breaker.startAndOpenAClip({}, other);
+            assertStillSafe(breaker);
+            ASSERT_EQ(std::string(kStoredRenderer) + " @ 610.74", storedIdentity());
+        }
+        breaker.startAndOpenAClip({Card{"NVIDIA GeForce RTX 4090", "610.74"}}, other);
+        ASSERT_FALSE(storedSafeStart());
+        ASSERT_EQ(0, llrpGpuCudaSuppressed());
+    }
+}
+
 // B2: two startup-probe losses store a safe start with no identity. The first real identity is recorded with the flag kept,
 // whether the GL surface of a start with the user's own GPU variables gives it or the card read does; a later driver clears.
 TEST(PlaybackBackendApply, ASafeStartSetByStartupProbeLossesSurvivesTheFirstRealIdentity)

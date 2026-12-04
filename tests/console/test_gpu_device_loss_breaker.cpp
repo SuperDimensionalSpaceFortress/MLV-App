@@ -295,24 +295,99 @@ TEST(GpuDeviceLossBreaker, CheckIdentityKeepsRecordsOrClears)
     const Id software = {"GDI Generic", "1.1.0"};
     const Id blank = {"", ""};
 
-    ASSERT_TRUE(core::checkIdentity(stored, {}).verdict == V::Keep); // nothing could be read
-    ASSERT_TRUE(core::checkIdentity(stored, {blank}).verdict == V::Keep);
-    ASSERT_TRUE(core::checkIdentity(stored, {same}).verdict == V::Keep);
-    ASSERT_TRUE(core::checkIdentity(stored, {updated}).verdict == V::Changed);
-    ASSERT_TRUE(core::checkIdentity(stored, {swapped}).verdict == V::Changed);
-    ASSERT_TRUE(core::checkIdentity(stored, {swapped, same}).verdict == V::Keep); // a second card was added
-    ASSERT_TRUE(core::checkIdentity(stored, {intel}).verdict == V::Keep);         // the GL surface is on another vendor's GPU
-    ASSERT_TRUE(core::checkIdentity(stored, {software}).verdict == V::Keep);      // a remote session: no usable card seen
-    ASSERT_TRUE(core::checkIdentity(stored, {same, intel}).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {}, blank).verdict == V::Keep); // nothing could be read
+    ASSERT_TRUE(core::checkIdentity(stored, {blank}, blank).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {same}, blank).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {}, same).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {updated}, blank).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(stored, {}, updated).verdict == V::Changed);   // GL shows the stored card's new driver
+    ASSERT_TRUE(core::checkIdentity(stored, {swapped}, blank).verdict == V::Changed);   // a card read without the stored card
+    ASSERT_TRUE(core::checkIdentity(stored, {swapped}, swapped).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(stored, {swapped, same}, blank).verdict == V::Keep); // a second card was added
+    ASSERT_TRUE(core::checkIdentity(stored, {swapped, same}, swapped).verdict == V::Keep);
+    // r7 (r6 pass-3 A1): an empty card read with GL on another card says nothing about the stored card.
+    ASSERT_TRUE(core::checkIdentity(stored, {}, swapped).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {blank, intel}, swapped).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {}, intel).verdict == V::Keep);        // the GL surface is on another vendor's GPU
+    ASSERT_TRUE(core::checkIdentity(stored, {}, software).verdict == V::Keep);     // a remote session: no usable card seen
+    ASSERT_TRUE(core::checkIdentity(stored, {same}, intel).verdict == V::Keep);
 
     for (const Id & unknown : {blank, Id{"", "610.74"}, Id{"NVIDIA GeForce RTX 3060", ""}, Id{" ", " "}, intel, software})
     {
-        ASSERT_TRUE(core::checkIdentity(unknown, {blank, intel}).verdict == V::Keep); // still unknown: nothing to record
-        const core::IdentityCheck check = core::checkIdentity(unknown, {intel, updated});
-        ASSERT_TRUE(check.verdict == V::Record);
-        ASSERT_EQ(updated.renderer, check.record.renderer);
-        ASSERT_EQ(updated.driver, check.record.driver);
+        ASSERT_TRUE(core::checkIdentity(unknown, {blank}, intel).verdict == V::Keep); // still unknown: nothing to record
+        for (const core::IdentityCheck & check :
+             {core::checkIdentity(unknown, {intel, updated}, swapped), core::checkIdentity(unknown, {}, updated)})
+        {
+            ASSERT_TRUE(check.verdict == V::Record);
+            ASSERT_EQ(updated.renderer, check.record.renderer);   // the card read first, then GL
+            ASSERT_EQ(updated.driver, check.record.driver);
+        }
     }
+}
+
+// r7 (r6 pass-3 A1 on f2de3792): the rule over every generated card read (0 to 3 entries from a pool, in every order) and GL
+// identity, against stored identities, checked against properties stated without the rule's own code: an empty or unusable
+// card read never makes another card's GL identity a change; the stored card at its driver anywhere keeps the flag; the
+// stored card at another driver clears it; a working read without the stored card clears it; order never matters.
+TEST(GpuDeviceLossBreaker, CheckIdentityPropertiesOverGeneratedReads)
+{
+    using Id = core::GpuIdentity;
+    using V = core::IdentityVerdict;
+    const std::vector<Id> pool = {
+        {"NVIDIA GeForce RTX 3060", "610.74"},           {"NVIDIA GeForce RTX 3060|PCIe|SSE2", "611.02"},
+        {"NVIDIA GeForce RTX 4090|PCIe|SSE2", "610.74"}, {"NVIDIA GeForce RTX 4090", "611.02"},
+        {"Intel(R) UHD Graphics 770", "4.6.0 - Build 31.0.101.4502"}, {"", ""}};
+    // The usable entries of the pool, by hand: which card (0 = 3060, 1 = 4090, -1 = none) and which driver.
+    const int cardOf[] = {0, 0, 1, 1, -1, -1};
+    const std::vector<Id> storedPool = {{"NVIDIA GeForce RTX 3060|PCIe|SSE2", "610.74"}, {"NVIDIA GeForce RTX 4090", "611.02"}};
+    const int storedCard[] = {0, 1};
+    const int n = static_cast<int>(pool.size());
+    int cases = 0;
+    int glOnlyOtherCard = 0;
+    for (std::size_t s = 0; s < storedPool.size(); ++s)
+    {
+        const Id & stored = storedPool[s];
+        for (int length = 0; length <= 3; ++length)
+        {
+            int total = 1;
+            for (int i = 0; i < length; ++i) total *= n;
+            for (int code = 0; code < total; ++code)
+            {
+                std::vector<int> picks;
+                for (int i = 0, rest = code; i < length; ++i, rest /= n) picks.push_back(rest % n);
+                std::vector<Id> cards;
+                for (const int p : picks) cards.push_back(pool[p]);
+                for (int g = 0; g < n; ++g)
+                {
+                    ++cases;
+                    const V got = core::checkIdentity(stored, cards, pool[g]).verdict;
+                    bool readWorked = false, sameCardSameDriver = false, sameCardOtherDriver = false;
+                    for (const int p : picks)
+                    {
+                        if (cardOf[p] < 0) continue;
+                        readWorked = true;
+                        if (cardOf[p] == storedCard[s]) (pool[p].driver == stored.driver ? sameCardSameDriver : sameCardOtherDriver) = true;
+                    }
+                    if (cardOf[g] == storedCard[s]) (pool[g].driver == stored.driver ? sameCardSameDriver : sameCardOtherDriver) = true;
+                    const std::string tag = "stored=" + std::to_string(s) + " gl=" + std::to_string(g) + " cards=" + std::to_string(code)
+                        + "/" + std::to_string(length);
+                    V want = V::Keep;
+                    if (sameCardSameDriver) want = V::Keep;
+                    else if (sameCardOtherDriver || readWorked) want = V::Changed;
+                    ASSERT_EQ(tag + (want == V::Changed ? " changed" : " kept"), tag + (got == V::Changed ? " changed" : got == V::Keep ? " kept" : " record"));
+                    if (!readWorked && cardOf[g] >= 0 && cardOf[g] != storedCard[s])
+                    {
+                        ++glOnlyOtherCard;
+                        ASSERT_TRUE(got == V::Keep);   // the adversary's input and its family
+                    }
+                    std::vector<Id> reversed(cards.rbegin(), cards.rend());
+                    ASSERT_TRUE(core::checkIdentity(stored, reversed, pool[g]).verdict == got);
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(cases > 3000);
+    ASSERT_TRUE(glOnlyOtherCard > 10);
 }
 
 TEST(GpuDeviceLossBreaker, NoticesNeverAskForARebootOrRestart)
