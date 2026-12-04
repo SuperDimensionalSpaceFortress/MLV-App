@@ -514,6 +514,9 @@ _autoconfigure()
 # a missing object from its remote mid-lookup. git reads this from 2.44; an older git ignores it.
 NO_LAZY_FETCH_ENV = {"GIT_NO_LAZY_FETCH": "1"}
 NO_LAZY_FETCH_MIN_GIT = (2, 44, 0)
+# GIT_CONFIG is read by `git config` ALONE, as if --file named it; no object read honours it. So the guard's config reads drop
+# it, or GIT_CONFIG=NUL hid the promisor remote that the object reads still fetch from (adversary A1 of adversary-363371e7.json).
+CONFIG_READ_DROP_ENV = ("GIT_CONFIG",)
 _GIT_VERSION_RE = re.compile(r"^git version (\d+)\.(\d+)(?:\.(\d+))?")
 
 
@@ -549,7 +552,7 @@ def _is_a_promisor_clone(bus: pathlib.Path, entries: list[bytes]) -> bool:
     if any(entry.partition(b"\n")[0].lower().startswith(b"extensions.") for entry in entries):
         return True
     proc = _run_git(bus, ["config", "-z", "--bool", "--get-regexp", r"^remote\..*\.promisor$"],
-                    extra_env=NO_LAZY_FETCH_ENV, raw=True)
+                    extra_env=NO_LAZY_FETCH_ENV, drop_env=CONFIG_READ_DROP_ENV, raw=True)
     if proc.returncode != 0:   # a value git cannot read as a boolean, or the setting changed between the two reads: unknown is a promisor
         return True
     return any(entry.partition(b"\n")[2] != b"false" for entry in proc.stdout.split(b"\0") if entry)
@@ -568,7 +571,7 @@ def require_no_lazy_fetch_honoured(bus: pathlib.Path) -> None:
     if version is not None and version >= NO_LAZY_FETCH_MIN_GIT:
         return
     proc = _run_git(bus, ["config", "-z", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"],
-                    extra_env=NO_LAZY_FETCH_ENV, raw=True)
+                    extra_env=NO_LAZY_FETCH_ENV, drop_env=CONFIG_READ_DROP_ENV, raw=True)
     if proc.returncode != 0 or not proc.stdout:   # rc 1: no promisor setting. Any other rc is an unreadable bus, which the tip lookup reports as such
         return
     if not _is_a_promisor_clone(bus, [entry for entry in proc.stdout.split(b"\0") if entry]):

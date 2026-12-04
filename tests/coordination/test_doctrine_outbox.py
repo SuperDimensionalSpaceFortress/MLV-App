@@ -1156,6 +1156,32 @@ def test_an_edit_of_a_branch_item_is_refused_when_an_old_git_could_lazy_fetch_in
     assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
 
 
+@pytest.mark.parametrize("override", ["devnull", "empty", "false"])
+def test_a_git_config_variable_does_not_hide_a_promisor_remote_from_the_old_git_guard(tmp_path, monkeypatch, override):
+    """Adversary A1 (adversary-363371e7.json): GIT_CONFIG is read by `git config` ALONE (as if --file were given), so with it
+    set to NUL, an empty file or a file saying promisor=false, the guard's config reads saw no promisor while every object
+    read (show, log, diff-tree) still ran on the repository config, where the promisor remote is, and an old git could
+    lazy-fetch. The guard's config reads drop GIT_CONFIG, so they see the configuration the object reads see."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    git(src, "config", "remote.origin.promisor", "true")
+    if override == "devnull":
+        monkeypatch.setenv("GIT_CONFIG", os.devnull)
+    else:
+        file = tmp_path / f"override-{override}.gitconfig"
+        file.write_text("" if override == "empty" else "[remote \"origin\"]\n\tpromisor = false\n", encoding="utf-8")
+        monkeypatch.setenv("GIT_CONFIG", str(file))
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5\n")
+    with pytest.raises(ob.Unknown) as guard:
+        ob.require_no_lazy_fetch_honoured(src)
+    assert guard.value.code == "GIT_TOO_OLD_FOR_NO_LAZY_FETCH"
+    with pytest.raises(ob.GitError, match="GIT_TOO_OLD_FOR_NO_LAZY_FETCH"):
+        ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])
+    assert ob.git_show_item_text(src, f"HEAD:{EDIT_ITEM}")[0] == 128
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.56.0\n")   # control: a git that honours the variable
+    assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
+
+
 @pytest.mark.parametrize("value", ["false", "off", "no", "0", "", "0x0", "0k", "0m", "0g", "0K"])
 def test_an_old_git_in_a_full_clone_with_a_false_promisor_setting_still_admits_an_edit(tmp_path, monkeypatch, value):
     """Adversary A2 (adversary-16d9c475.json): the lazy-fetch guard read the PRESENCE of remote.<name>.promisor as a
