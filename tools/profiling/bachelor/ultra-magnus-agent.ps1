@@ -706,8 +706,10 @@ function ConvertTo-MonitorPid {
     # an [int] cast turns '' into 0 and rounds 7000.5 onto 7000.
     param($Value)
     if ($null -eq $Value) { return $null }
+    $s = [string]$Value
+    if ($s -cnotmatch '^[0-9]+\z') { return $null }   # r3 (adversary eb993857 A9): TryParse alone accepts a trailing NUL
     $n = 0
-    if (-not [int]::TryParse([string]$Value, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$n) -or $n -le 0) { return $null }
+    if (-not [int]::TryParse($s, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$n) -or $n -le 0) { return $null }
     return $n
 }
 
@@ -1121,10 +1123,10 @@ function Stop-JobTreeWithTracked {
     # AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1 r3 (adversary 104cea1a A9): one due stop of a job (cancel, batch lease stop, timeout).
     # While the root runs, this is the base route exactly: the tree stop walks from the root (adversary 1e76d1e9 A1: tracked identities, which
     # may be stale, are never used against a live tree). A root that has already exited refuses a tree stop (its live identity no longer
-    # matches), so it gets the POST-EXIT route instead: the discovery walk (its children keep its pid as their parent pid) plus the identities
-    # the monitor census tracked, each revalidated by Stop-VerifiedProcessIdentities. Adversary 1e76d1e9 A7: a tree stop that stopped anything
-    # ends the route (the root it just stopped has exited, which is no reason for a second walk). Returns every pid stopped.
-    param([Parameter(Mandatory = $true)]$Process, $Marker, [hashtable]$Tracked)
+    # matches), so it gets a POST-EXIT route instead: the identities the monitor census tracked, each revalidated by
+    # Stop-VerifiedProcessIdentities. Adversary 1e76d1e9 A7: a tree stop that stopped anything ends the route (the root it just stopped has
+    # exited, which is no reason for a second walk). Returns every pid stopped.
+    param([Parameter(Mandatory = $true)]$Process, $Marker, [hashtable]$Tracked, $RootStartEpochMs)
     $gone = $false
     try { $gone = [bool]$Process.HasExited } catch { }
     if (-not $gone) {
@@ -1133,15 +1135,27 @@ function Stop-JobTreeWithTracked {
         try { $gone = [bool]$Process.HasExited } catch { }
         if (-not $gone) { return $killed }   # refused with the root still running: as on base
     }
-    if ($null -eq $Tracked) { $Tracked = @{} }
-    foreach ($d in @(Get-DescendantProcessIdentities -ParentProcessId $Process.Id)) { if ($null -ne $d -and $d.exists) { $Tracked["$($d.processId):$($d.startEpochMs)"] = $d } }
-    # r3 (adversary eb993857 A1): a process created BEFORE the held root cannot be its descendant (an older process keeps a stale parent pid
-    # the root later reused), so it is never stopped here; without the root's start, nothing is (as base cancel refused at an absent root).
-    # A stop decision only: a genuine child that a wall step made read older is left running, never a stranger stopped.
+    # Root gone: only identities the monitor census tracked (each carries its parent pid), never a fresh walk by a parent pid that may be stale.
+    # r3 (adversary eb993857 A1, f8541607 A1): a process created BEFORE the held root cannot be its descendant (an older process keeps a stale
+    # parent pid the root later reused), and neither can anything below it: an identity is stopped only when it links to the root through
+    # parents that are all accepted, each created at or after the root. Without the root's start nothing is stopped (as base cancel refused
+    # at an absent root). A stop decision only: a genuine child that a wall step made read older is left running, never a stranger stopped.
+    # f8541607 A5: the root's start is the census's (the held handle first, else the verified marker), passed in by the caller.
     $rootStart = $null
-    try { if ($null -ne $Marker -and $null -ne $Marker.childStartEpochMs) { $rootStart = [Int64]$Marker.childStartEpochMs } } catch { }
-    if ($null -eq $rootStart) { return @() }
-    return @(Stop-VerifiedProcessIdentities -Identities @($Tracked.Values | Where-Object { $null -ne $_ -and $null -ne $_.startEpochMs -and [Int64]$_.startEpochMs -ge $rootStart }))
+    try { if ($null -ne $RootStartEpochMs) { $rootStart = [Int64]$RootStartEpochMs } elseif ($null -ne $Marker -and $null -ne $Marker.childStartEpochMs) { $rootStart = [Int64]$Marker.childStartEpochMs } } catch { }
+    if ($null -eq $rootStart -or $null -eq $Tracked) { return @() }
+    $linked = [System.Collections.Generic.HashSet[int]]::new(); [void]$linked.Add([int]$Process.Id)
+    $pending = [System.Collections.Generic.List[object]]::new()
+    foreach ($d in @($Tracked.Values)) { if ($null -ne $d -and $null -ne $d.startEpochMs -and $null -ne $d.parentProcessId -and [Int64]$d.startEpochMs -ge $rootStart) { $pending.Add($d) } }
+    $accepted = [System.Collections.Generic.List[object]]::new()
+    $grew = $true
+    while ($grew) {
+        $grew = $false
+        foreach ($d in @($pending)) {
+            if ($linked.Contains([int]$d.parentProcessId)) { [void]$pending.Remove($d); $grew = $true; if ($linked.Add([int]$d.processId)) { $accepted.Add($d) } }
+        }
+    }
+    return @(Stop-VerifiedProcessIdentities -Identities @($accepted))
 }
 
 function Stop-ProcessAfterStartFailure {
@@ -5342,13 +5356,13 @@ function Invoke-QueuedJob {
         if ($cancelled) {
             $exit = 130
             # r3 fix (adversary 104cea1a A9): every due stop also stops the tracked descendants (a root that already exited refuses a tree stop).
-            $killedProcessIds = @(Stop-JobTreeWithTracked -Process $jobProcess -Marker $marker -Tracked $trackedDescendants)
+            $killedProcessIds = @(Stop-JobTreeWithTracked -Process $jobProcess -Marker $marker -Tracked $trackedDescendants -RootStartEpochMs $census.rootStartEpochMs)
             "cancelled by mailbox request; killed process tree pids=$($killedProcessIds -join ',')" |
                 Add-Content -Encoding ASCII $errFile
         }
         elseif ($null -ne $leaseStop) {
             $exit = 124
-            $killedProcessIds = @(Stop-JobTreeWithTracked -Process $jobProcess -Marker $marker -Tracked $trackedDescendants)   # r3 (104cea1a A9)
+            $killedProcessIds = @(Stop-JobTreeWithTracked -Process $jobProcess -Marker $marker -Tracked $trackedDescendants -RootStartEpochMs $census.rootStartEpochMs)   # r3 (104cea1a A9)
             $script:Admission | Add-Member -NotePropertyName slotContinuity -NotePropertyValue "lost" -Force
             $script:Admission | Add-Member -NotePropertyName leaseStop -NotePropertyValue ([pscustomobject]@{ reason = $leaseStop.reason; why = $leaseStop.why; stoppedUtc = (Get-Date).ToUniversalTime().ToString("o"); guardSec = $script:LeaseBatchJobGuardSec }) -Force
             "stopped at its batch lease's bound ($($leaseStop.reason): $($leaseStop.why)); killed process tree pids=$($killedProcessIds -join ',')" |
@@ -5367,7 +5381,7 @@ function Invoke-QueuedJob {
         else {
             $timedOut = $true
             $exit = 124
-            $killedProcessIds = @(Stop-JobTreeWithTracked -Process $jobProcess -Marker $marker -Tracked $trackedDescendants)   # r3 (104cea1a A9)
+            $killedProcessIds = @(Stop-JobTreeWithTracked -Process $jobProcess -Marker $marker -Tracked $trackedDescendants -RootStartEpochMs $census.rootStartEpochMs)   # r3 (104cea1a A9)
             "timed out after ${effectiveTimeoutSec}s; killed process tree pids=$($killedProcessIds -join ',')" |
                 Add-Content -Encoding ASCII $errFile
             if ($null -ne $script:Admission.stageCeiling -and $script:Admission.stageCeiling.clamped) {

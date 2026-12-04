@@ -1260,7 +1260,7 @@ try {
         'snapfast-r2p4-a5-sub-threshold-step', 'snapfast-r2p4-a5-step-before-census', 'snapfast-r2p4-a6-parent-gone-child-kept',
         'snapfast-r2p4-a7-marker-verified-on-retry', 'snapfast-r2p4-a8-refused-sample-not-counted', 'snapfast-r2p4-a11-empty-pid-row',
         'snapfast-r3-a9-cancel-after-root-exit', 'snapfast-r3-a9-lease-stop-after-root-exit', 'snapfast-r3-a10-age-before-tick', 'snapfast-r3-a11-fractional-ppid', 'snapfast-r3-a6-index-row-bound',
-        'snapfast-r3-pid-property', 'snapfast-r3p6-a1-live-root-no-tracked-stop', 'snapfast-r3p6-a7-no-second-walk', 'snapfast-r3p6-a9-partial-limits', 'snapfast-r3p7-a1-older-stale-ppid')
+        'snapfast-r3-pid-property', 'snapfast-r3p6-a1-live-root-no-tracked-stop', 'snapfast-r3p6-a7-no-second-walk', 'snapfast-r3p6-a9-partial-limits', 'snapfast-r3p7-a1-older-stale-ppid', 'snapfast-r3p8-a1-older-subtree', 'snapfast-r3p8-a5-handle-start')
     foreach ($o in $Only) { Assert-True ($notAfterCases -contains $o) "-Only names a known case: '$o' (known: $($notAfterCases -join ', '))" }
     # r3: Test-Case starts a case (a selected one announces itself, Write-SuiteProgress above); Test-CaseSelected only asks (no output).
     function Test-CaseSelected([string]$Name) { return ($Only.Count -eq 0 -or $Only -contains $Name) }
@@ -2009,7 +2009,7 @@ function Exit-HeavySlot {
         'snapfast-r2p4-a5-sub-threshold-step', 'snapfast-r2p4-a5-step-before-census', 'snapfast-r2p4-a6-parent-gone-child-kept',
         'snapfast-r2p4-a7-marker-verified-on-retry', 'snapfast-r2p4-a8-refused-sample-not-counted', 'snapfast-r2p4-a11-empty-pid-row',
         'snapfast-r3-a9-cancel-after-root-exit', 'snapfast-r3-a9-lease-stop-after-root-exit', 'snapfast-r3-a10-age-before-tick', 'snapfast-r3-a11-fractional-ppid', 'snapfast-r3-a6-index-row-bound',
-        'snapfast-r3-pid-property', 'snapfast-r3p6-a1-live-root-no-tracked-stop', 'snapfast-r3p6-a7-no-second-walk', 'snapfast-r3p6-a9-partial-limits', 'snapfast-r3p7-a1-older-stale-ppid')
+        'snapfast-r3-pid-property', 'snapfast-r3p6-a1-live-root-no-tracked-stop', 'snapfast-r3p6-a7-no-second-walk', 'snapfast-r3p6-a9-partial-limits', 'snapfast-r3p7-a1-older-stale-ppid', 'snapfast-r3p8-a1-older-subtree', 'snapfast-r3p8-a5-handle-start')
     if (@($qjCases | Where-Object { Test-CaseSelected $_ }).Count -gt 0) {
         Write-SuiteProgress 'group-queuedjob-setup'
         # STAGE-JOB-LEASE-EXEMPT-1 r2: Invoke-QueuedJob classifies the job through Get-GateExemptClass, which reads both patterns.
@@ -5906,7 +5906,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             function Get-AgentUtcNow { return $script:SfNow }
             function Start-WindowlessRedirectedProcess { param([string]$FilePath, [string[]]$ArgumentList, [string]$OutFile, [string]$ErrFile, [string]$WorkingDirectory, [hashtable]$Environment) $script:QJ.launches.Add("$FilePath"); return [pscustomobject]@{ Process = $script:SfProc; OutStream = $null; ErrStream = $null } }
             function Complete-WindowlessRedirectedProcess { param($Launch) }
-            function Set-LaunchedMarkerFields { param($Marker, $Identity) $Marker | Add-Member -NotePropertyName childStartEpochMs -NotePropertyValue $(if ($script:SfSpec.unpinned) { $null } else { ([DateTimeOffset]$sfT0).ToUnixTimeMilliseconds() }) -Force; $script:SfMonitoring = $true }
+            function Set-LaunchedMarkerFields { param($Marker, $Identity) $Marker | Add-Member -NotePropertyName childStartEpochMs -NotePropertyValue $(if ($script:SfSpec.unpinned -or $script:SfSpec.markerNoStart) { $null } else { ([DateTimeOffset]$sfT0).ToUnixTimeMilliseconds() }) -Force; $script:SfMonitoring = $true }
             # r2 (c90083d6 A7/A5): markerFailFirst fails only the first write (verified on the first retry); markerCostMs is time spent in it.
             function Write-StartedMarkerVerified { param([string]$Path, $Marker)
                 $script:SfSpec.mwCalls = 1 + [int]$script:SfSpec.mwCalls
@@ -6239,7 +6239,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
     if (Test-Case 'snapfast-r3-pid-property') {
         $rng = [Random]::new(20261204)
         $gen = [System.Collections.Generic.List[object]]::new()
-        foreach ($v in @($null, '', ' ', '0', '00', '007', '-1', '+5', ' 5', '5 ', '1e3', '0x10', '5.0', '7000.5', '2147483647', '2147483648', '99999999999999999999', [uint32]4294967295, [int64]2147483648, [double]7000, [double]7000.5, [decimal]12.25, [int]-3)) { $gen.Add($v) }
+        foreach ($v in @($null, '', ' ', '0', '00', '007', '-1', '+5', ' 5', '5 ', '1e3', '0x10', '5.0', '7000.5', "7000`n", "7000`0", @('7000'), '2147483647', '2147483648', '99999999999999999999', [uint32]4294967295, [int64]2147483648, [double]7000, [double]7000.5, [decimal]12.25, [int]-3)) { $gen.Add($v) }
         for ($k = 0; $k -lt 400; $k++) {
             $n = $rng.Next(0, [int]::MaxValue)
             switch ($k % 8) {
@@ -6251,7 +6251,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         foreach ($v in $gen) {
             $s = if ($null -eq $v) { $null } else { [string]$v }
             $want = $null
-            if ($null -ne $s -and $s -cmatch '^[0-9]+$') { $bi = [System.Numerics.BigInteger]::Parse($s, [Globalization.CultureInfo]::InvariantCulture); if ($bi -ge 1 -and $bi -le [int]::MaxValue) { $want = [int]$bi } }
+            if ($null -ne $s -and $s -cmatch '^[0-9]+\z') { $bi = [System.Numerics.BigInteger]::Parse($s, [Globalization.CultureInfo]::InvariantCulture); if ($bi -ge 1 -and $bi -le [int]::MaxValue) { $want = [int]$bi } }
             $got = ConvertTo-MonitorPid $v
             if (-not (($null -eq $want -and $null -eq $got) -or ($null -ne $want -and $null -ne $got -and $got -is [int] -and $got -eq $want))) { $bad.Add("[$s] want=$want got=$got") }
         }
@@ -6281,6 +6281,17 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                 tickHook = { $script:SfSpec.nTick = 1 + [int]$script:SfSpec.nTick; if ($script:SfSpec.nTick -eq 2) { [IO.File]::WriteAllText((Join-Path $cancel 'jSfR3A9c.cancel'), 'x') } } } }
         finally { Remove-Item -LiteralPath (Join-Path $cancel 'jSfR3A9c.cancel') -Force -ErrorAction SilentlyContinue }
         Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 130 -and ($o.stopVerified -join ',') -ceq '7001,7002') "snapfast-r3p7-a1-older-stale-ppid: the older 7010 is never stopped: $(Format-Sf $o)"
+    }
+    # r3 fixes for adversary pass 8 on f8541607 (each RED on f8541607, GREEN after; no pass reviews them: the adversary budget had passed).
+    # A1: the older 7010 (stale parent pid) has a YOUNGER child 7011; neither is stopped after the root exits and a cancel follows.
+    # A5: the launched marker carries no start, the held handle does (the census is pinned by it): the tracked 7001 > 7002 are stopped.
+    foreach ($sfR3P8 in @(@{ name = 'snapfast-r3p8-a1-older-subtree'; rows = @($sfR3Rows + @((New-SfRow 7010 7000 -30), (New-SfRow 7011 7010 0.03))); noStart = $false },
+            @{ name = 'snapfast-r3p8-a5-handle-start'; rows = $sfR3Rows; noStart = $true })) {
+        if (-not (Test-Case $sfR3P8.name)) { continue }
+        try { $o = Invoke-SnapFastCase 'jSfR3A9c' @{ timeoutSec = 600; exitAfterSec = 0.05; markerNoStart = $sfR3P8.noStart; snapOk = $true; snapCostMs = 90; snapRows = $sfR3P8.rows; filteredCostMs = 50; children = @{}
+                tickHook = { $script:SfSpec.nTick = 1 + [int]$script:SfSpec.nTick; if ($script:SfSpec.nTick -eq 2) { [IO.File]::WriteAllText((Join-Path $cancel 'jSfR3A9c.cancel'), 'x') } } } }
+        finally { Remove-Item -LiteralPath (Join-Path $cancel 'jSfR3A9c.cancel') -Force -ErrorAction SilentlyContinue }
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 130 -and ($o.stopVerified -join ',') -ceq '7001,7002') "$($sfR3P8.name): exactly the root's own tracked descendants 7001 > 7002 are stopped: $(Format-Sf $o)"
     }
     # A9: a partial limits override (only dispatchMarginMs) keeps the default slice budget and sample bound: the snapshot is still accepted.
     if (Test-Case 'snapfast-r3p6-a9-partial-limits') {
