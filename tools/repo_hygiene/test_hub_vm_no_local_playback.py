@@ -2927,8 +2927,8 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         self.assertIsNotNone(marker, "$hostMarker not found in the lint")
         # r3: the opening-mark run and name start are interpolated (${hostMarkRun}${hostNameStart}); r2 had a quote-mark class there.
         # r5 (adversary pass 13 A1): the named alternation is ${hostMarkerNames}, built from its own literal list with -AsciiCase.
-        # r5 (pass 14 A1): the named branch opens on any locus preposition, with an optional determiner.
-        self.assertRegex(marker.group(1), r"\(\?:on\|at\|in\|using\)\\s\+\(\?:\(\?:this\|the\)\\s\+\)\?(?:\$\{\w+\})*\(\?:\$\{hostMarkerNames\}\)",
+        # r6 (pass 15 A1): the named branch opens on any locus preposition ($hostLead), then up to four words of any kind.
+        self.assertRegex(marker.group(1), r"\$\{hostLead\}\(\?!\$\{hostStartedFrom\}\)\(\?:\$\{hostGapWord\}\)\{0,4\}(?:\$\{\w+\})*\(\?<hubname>\$\{hostMarkerNames\}\)",
                          "$hostMarker has no named-host alternation")
         names_line = re.search(r"^\s*\$hostMarkerNames\s*=\s*ConvertTo-LintAlternation\s+-Words\s+@\(([^)]*)\)\s+-AsciiCase\s*$", text, re.MULTILINE)
         self.assertIsNotNone(names_line, "$hostMarkerNames is not an -AsciiCase alternation of a literal list")
@@ -7077,6 +7077,88 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
                 self.assertEqual(len(texts), len(counts), f"{label}: probe failed rc={done.returncode} stderr={done.stderr[-2000:]}")
                 with self.subTest(runtime=label):
                     self.assertEqual([], [t for t, n in zip(texts, counts) if (n > 0) != (t in refuse)], f"{label}: wrong verdicts")
+
+    def _probe_lines(self, exe: str, body: str, prefix: str, tag: str) -> list[str]:
+        """Run `body` after dot-sourcing the lint, with no fixture override; the tail of every output line that starts with `prefix`."""
+        with tempfile.TemporaryDirectory(prefix=f"hubvm-{tag}-") as tmp:
+            probe = Path(tmp) / "probe.ps1"
+            _write_probe(probe, ". " + _psq(LINT_PS1) + "\n" + body)
+            env = dict(os.environ)
+            env.pop(_config()["ciFixtureOverrideEnv"], None)
+            done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                                  capture_output=True, text=True, timeout=LINT_PROBE_BOUND_SEC, env=env)
+        rows = [ln[len(prefix):] for ln in done.stdout.splitlines() if ln.startswith(prefix)]
+        self.assertTrue(rows, f"{exe}: probe failed rc={done.returncode} stderr={done.stderr[-2000:]}")
+        return rows
+
+    def test_red_r6_a_hub_name_after_a_locus_preposition_and_any_four_words_is_refused(self):
+        # Adversary pass 15 A1 on 38b41270: the trigger took only this / the before the name, so "Run playback on my PC-MINI3." gave zero
+        # findings (80 of 104 host / preposition / determiner combinations). Passes 14 and 15 each found one more word, so the words are
+        # GENERATED here, never listed in the lint: every hub host, preposition and determiner, and 0-4 seeded words of any kind (letters,
+        # digits, marks, a comma, a coordinator that cuts a clause). Both runtimes must give the exact expected verdict for every row.
+        hosts = _config()["hubHosts"]
+        preps = ("on", "at", "in", "using")
+        dets = ("", "the", "this", "my", "your", "our", "that", "a", "an", "its", "their", "his", "any")
+        refuse = [f"Run playback {p} {d + ' ' if d else ''}{h}." for h in hosts for p in preps for d in dets]
+        self.assertEqual(104, len(refuse))
+        rng = random.Random(20261203 + 6)
+        pool = ["old", "quiet", "spare,", "(main)", "*big*", "24-core", "3rd", "zzgq", "my", "own", "and", "or", "but", "then", "e.g.,", "-",
+                "machine", "called", "named", "display", "of", "both", "plugged-in", "in/out", "café"]
+        for i in range(120):
+            words = " ".join(rng.choice(pool) for _ in range(i % 5))
+            name = rng.choice([hosts[i % len(hosts)], hosts[i % len(hosts)].lower(), f"`{hosts[i % len(hosts)]}`"])
+            refuse.append(f"Run playback {preps[i % 4]} {words + ' ' if words else ''}{name}.")
+        for h in hosts:
+            refuse += [f"Run playback on the one and only {h}.", f"Run playback on the quiet, not busy, {h}.", f"Run playback on: {h}.",
+                       f"Run playback on Bachelor and {h}.", f"Run playback on my not busy {h}.", f"Run playback on Bachelor and my {h}."]
+        allow = []
+        for h in hosts:
+            allow += [
+                # a venue job started FROM the hub
+                f"Start the playback job from {h} and run it on Bachelor.", f"Run playback on Bachelor from {h}.",
+                f"Run playback on Bachelor, started from {h}.", f"Run playback on the Bachelor venue chain, launched from the {h}.",
+                f"Run playback on Ultra-Magnus and started from my own {h}-2.",
+                # a longer machine name
+                f"Run playback on my {h}-2.", f"Run playback using the old spare {h}-backup.", f"Run playback in the X{h}.",
+                # a name past the end of the sentence (or past a semicolon, which ends the instruction)
+                f"Run playback on Bachelor. {h} is the hub.", f"Run playback on Bachelor; {h} is the hub.",
+                f"Run playback on Bachelor.\n{h} is the hub.", f"Run playback (on Bachelor.) {h} is the hub.",
+                # five words between the preposition and the name, and no locus preposition at all
+                f"Run playback on Bachelor and copy results to {h}.", f"Run playback for {h}.",
+                # prohibitions and contrasts
+                f"Never run playback on my {h}.", f"Do not run playback on the one and only {h}.",
+                f"Run playback in the chain, never on {h}.", f"Run playback in the chain, not {h}.", f"Run playback on Bachelor, not my {h}.",
+                f"Run playback on Bachelor rather than the {h}.",
+            ]
+        texts = refuse + allow
+        body = ("$texts = ConvertFrom-Json -InputObject (@'\n" + json.dumps(texts) + "\n'@)\n"
+                "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
+        for label, exe in self._runtimes():
+            counts = [int(n) for n in self._probe_lines(exe, body, "COUNT ", "locus-r6")]
+            self.assertEqual(len(texts), len(counts), label)
+            with self.subTest(runtime=label):
+                self.assertEqual([], [t for t, n in zip(refuse, counts) if n == 0], f"{label}: let through")
+                self.assertEqual([], [t for t, n in zip(allow, counts[len(refuse):]) if n != 0], f"{label}: over-refused")
+
+    def test_red_r6_an_unusable_hub_host_list_is_refused_not_read_as_another_machine(self):
+        # Adversary pass 15 A3 (older than this PR): @($null).Count is 1, so a null hubHosts passed the check, matched no host, and
+        # Test-HubHost called the hub an ordinary machine. A list that is not a non-empty array of trimmed, non-blank strings throws.
+        cfg = _config()
+        bad = [None, [], "", {}, {"a": "VIRTUAL-TEN"}, "VIRTUAL-TEN", 7, True, [None], [""], [" "], ["VIRTUAL-TEN", None], ["VIRTUAL-TEN", ""],
+               ["VIRTUAL-TEN "], ["VIRTUAL-TEN", 7], [["VIRTUAL-TEN"]], "MISSING"]
+        with tempfile.TemporaryDirectory(prefix="hubvm-hosts-") as tmp:
+            body = []
+            for k, value in enumerate([*bad, ["VIRTUAL-TEN"], cfg["hubHosts"]]):
+                doc = {**cfg, "hubHosts": value}
+                if value == "MISSING":
+                    del doc["hubHosts"]
+                path = Path(tmp) / f"hosts-{k}.json"
+                path.write_text(json.dumps(doc), encoding="ascii")
+                body.append("try { $r = [string](Test-HubHost -ComputerName 'VIRTUAL-TEN' -HostsFile " + _psq(path) + ") } catch { $r = 'THROW' }; 'HOSTS ' + $r")
+            for label, exe in self._runtimes():
+                got = self._probe_lines(exe, "\n".join(body) + "\n", "HOSTS ", "hosts-r6")
+                with self.subTest(runtime=label):
+                    self.assertEqual(["THROW"] * len(bad) + ["True", "True"], got, f"{label}: {bad}")
 
     def test_host_identity_compares_are_ordinal_in_every_copy(self):
         # Static pin: no linguistic operator decides host identity or the override in a launcher guard or in Test-HubHost.

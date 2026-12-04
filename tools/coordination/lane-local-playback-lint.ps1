@@ -161,7 +161,12 @@ function Get-HubHostConfig {
     if (-not (Test-Path -LiteralPath $Path)) { throw "hub-hosts.json not found: $Path" }
     $cfg = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     if ($cfg.schema -ne 'mlv-app/hub-hosts/v1') { throw "hub-hosts.json: unexpected schema '$($cfg.schema)'" }
-    if (@($cfg.hubHosts).Count -lt 1) { throw 'hub-hosts.json: hubHosts is empty' }
+    # r6 (adversary pass 15 A3): @($null).Count is 1, so a null list passed and the hub read as an ordinary machine. Anything but a
+    # non-empty array of trimmed, non-blank strings throws (Invoke-Lane then refuses the lane).
+    if ($cfg.hubHosts -isnot [array] -or $cfg.hubHosts.Count -lt 1) { throw 'hub-hosts.json: hubHosts is not a non-empty list' }
+    foreach ($h in $cfg.hubHosts) {
+        if ($h -isnot [string] -or $h.Length -lt 1 -or $h.Trim().Length -ne $h.Length) { throw 'hub-hosts.json: a hubHosts entry is not a trimmed, non-blank string' }
+    }
     return $cfg
 }
 
@@ -731,10 +736,17 @@ function Get-LintPatternSet {
     # the named branch and the noun branch ("on the ``hub``") alike; a hyphen after the noun still leaves it to $hostRef (hub-vm).
     # r5 (adversary pass 13 A1): the named hosts fold ASCII case only (-AsciiCase), never U+0130 / U+212A.
     $hostMarkerNames = ConvertTo-LintAlternation -Words @('virtual-ten', 'pc-mini3') -AsciiCase
-    # r5 (adversary pass 14 A1 on 7243fa3a): a machine name is the hub after any locus preposition (on / at / in / using) and with or
-    # without a determiner: "Run playback on the PC-MINI3.", "on this PC-MINI3", "using PC-MINI3" were let through. A machine name is
-    # unambiguous, so the named branch is broader than the noun branch (which stays "on this|the <noun>").
-    $hostMarker = "(?i)${b}on\s+(this|the)\s+${hostMarkRun}(hub|host|vm|machine|box)(?>${hostGlue}*)(?!${hostWord}|-)|${b}(?:on|at|in|using)\s+(?:(?:this|the)\s+)?${hostMarkRun}${hostNameStart}(?:${hostMarkerNames})${hostNameEnd}"
+    # r5 (adversary pass 14 A1 on 7243fa3a): a machine name is the hub after any locus preposition (on / at / in / using), not only "on".
+    # r6 (adversary pass 15 A1 on 38b41270): "on my PC-MINI3" was let through; passes 14 and 15 each found one more word, so no word list
+    # stands here. The preposition may be followed by up to FOUR words of any kind, then the name. A machine name is unambiguous, so this
+    # is broader than the noun branch (which stays "on this|the <noun>"); the exemptions of rule 3 decide afterwards. Three limits:
+    #   the sentence: a word that ends in . ! ? ; (closing marks may follow) ends the reach ($hostGapWord's look-behind);
+    #   the NEAREST preposition is the one that counts ("in the chain, never on <name>" is read at "on", in its own clause);
+    #   a venue job STARTED from the hub runs on the venue: "on Bachelor from <name>", "on Bachelor, (and) started from <name>".
+    $hostLead = "${b}(?:on|at|in|using)[:,]?\s+"
+    $hostGapWord = "(?![^\w\s\-]*${hostLead})(?>\S+)(?<![.!?;][)\]\x22\x27\x60*_]{0,3})\s+"
+    $hostStartedFrom = "(?:(?:the|a|an)\s+)?${venueName},?\s+(?:and\s+)?(?:\w+\s+)?from\s+(?:(?:the|this)\s+)?${hostMarkRun}(?:${hostMarkerNames})${hostNameEnd}"
+    $hostMarker = "(?i)${b}on\s+(this|the)\s+${hostMarkRun}(hub|host|vm|machine|box)(?>${hostGlue}*)(?!${hostWord}|-)|${hostLead}(?!${hostStartedFrom})(?:${hostGapWord}){0,4}${hostMarkRun}${hostNameStart}(?<hubname>${hostMarkerNames})${hostNameEnd}"
     $hereMarker = "(?i)${b}here(?![\w\-'])"
     # "from here" says where a venue job is started from, not where it runs; only the defeater skips it (rule 3b still reads it).
     $hereDefeater = "(?i)(?<!${b}from\s+)${b}here(?![\w\-'])"
@@ -1069,6 +1081,19 @@ function Get-LocalPlaybackPromptFindings {
                 foreach ($m in (Get-LintRegex $hostMarker).Matches($s)) {
                     $c = Get-ClauseAt -Clauses $clauses -Index $m.Index
                     if (-not $groupPlayback[[int]$c.Group]) { continue }
+                    # r6: up to four words may stand before a hub name, so a connector may cut the marker ("on the one and only <name>",
+                    # "on Bachelor, not <name>"). The NAME's clause then decides: it is a prohibition, or a contrast complement that
+                    # opens with the name (a determiner may stand before it). A venue route still reads the marker's own clause.
+                    $named = $m.Groups['hubname']
+                    if ($named.Success) {
+                        $n = Get-ClauseAt -Clauses $clauses -Index $named.Index
+                        if (-not [object]::ReferenceEquals($n, $c)) {
+                            $lead = $s.Substring($n.Start, [Math]::Max(0, $named.Index - $n.Start))
+                            if (-not ($n.Strong -or $n.Weak -or ($n.Contrast -and $lead -match '^\W*(?:(?:the|this|my|our|your)\W+)?$') -or
+                                    (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters))) { $hit = 'run-playback-on-this-host'; break }
+                            continue
+                        }
+                    }
                     if (-not ($c.Strong -or $c.Weak -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index))) { $hit = 'run-playback-on-this-host'; break }
                 }
             }
