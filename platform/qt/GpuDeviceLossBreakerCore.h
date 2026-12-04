@@ -205,13 +205,116 @@ inline bool parse(const std::string & text, Loss * out)
     return true;
 }
 
-/* The flag clears when the GL renderer or driver differ from those it was set
- * on. An empty current value (identity not known yet) is never a change. */
+/* PLAYBACK-BACKEND-SETTING-UI-1 r5 (key3 B1 and B2 on 612be3b6): which GPU and driver a safe start belongs to. */
+struct GpuIdentity
+{
+    std::string renderer;
+    std::string driver;
+};
+
+/* A card name comparable across its two sources. GL_RENDERER ends in "/PCIe/SSE2" (stored sanitized, so "|PCIe|SSE2"),
+ * the display adapter's name does not, and either may leave out the "NVIDIA " prefix. */
+inline std::string rendererKey(const std::string & renderer)
+{
+    std::string out;
+    for (const char c : renderer)
+    {
+        if (c == '|' || c == '/') break;
+        const bool space = c == ' ' || c == '\t';
+        if (space && (out.empty() || out.back() == ' ')) continue;
+        if (space) out.push_back(' ');
+        else out.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    const std::string prefix = "nvidia ";
+    if (out.compare(0, prefix.size(), prefix) == 0) out.erase(0, prefix.size());
+    return out;
+}
+
+/* An NVIDIA driver version: "610.74", "550.54.14". Not the GL version string another vendor's or a software renderer's
+ * identity carries ("4.6.0 - Build 31.0.101.4502", "1.1.0"): such an identity says nothing about the CUDA card. */
+inline bool isNvidiaDriver(const std::string & driver)
+{
+    std::size_t digits = 0;
+    int groups = 0;
+    std::size_t firstDigits = 0;
+    for (std::size_t i = 0; i <= driver.size(); ++i)
+    {
+        const char c = i < driver.size() ? driver[i] : '.';
+        if (c >= '0' && c <= '9')
+        {
+            ++digits;
+            continue;
+        }
+        if (c != '.' || digits == 0) return false;
+        if (groups == 0) firstDigits = digits;
+        ++groups;
+        digits = 0;
+    }
+    return groups >= 2 && firstDigits >= 3;
+}
+
+/* Windows reports NVIDIA's driver 610.74 as the display-driver version 32.0.16.1074: the last digit of the third part
+ * and the four of the fourth. "" when that is no NVIDIA driver version. */
+inline std::string nvidiaDriverFromWindowsVersion(unsigned int build, unsigned int revision)
+{
+    if (revision > 9999) return std::string();
+    const unsigned int n = (build % 10) * 10000 + revision;
+    const std::string minor = std::to_string(n % 100);
+    const std::string driver = std::to_string(n / 100) + "." + (minor.size() < 2 ? "0" + minor : minor);
+    return isNvidiaDriver(driver) ? driver : std::string();
+}
+
+/* Both halves known, and an NVIDIA card's. Anything else is UNKNOWN: never the same and never a change. */
+inline bool identityKnown(const GpuIdentity & id)
+{
+    return !rendererKey(id.renderer).empty() && isNvidiaDriver(id.driver);
+}
+
+enum class IdentityVerdict
+{
+    Keep,    /* same card and driver, or nothing known about the current ones */
+    Record,  /* the stored identity is unknown: store `record`, keep the flag */
+    Changed  /* a known identity differs from the known stored one: the flag clears */
+};
+
+struct IdentityCheck
+{
+    IdentityVerdict verdict = IdentityVerdict::Keep;
+    GpuIdentity record;
+};
+
+/* The stored identity against every identity this process could read (the machine's NVIDIA cards, the GL surface's). The
+ * flag clears when the card it was set on has another driver, or is gone and another usable card is there. A card that
+ * is still there with the same driver keeps it, whatever else is in the machine. */
+inline IdentityCheck checkIdentity(const GpuIdentity & stored, const std::vector<GpuIdentity> & current)
+{
+    IdentityCheck check;
+    std::vector<GpuIdentity> known;
+    for (const GpuIdentity & id : current)
+        if (identityKnown(id)) known.push_back(id);
+    if (known.empty()) return check;
+    if (!identityKnown(stored))
+    {
+        check.verdict = IdentityVerdict::Record;
+        check.record = known.front();
+        return check;
+    }
+    const std::string storedKey = rendererKey(stored.renderer);
+    for (const GpuIdentity & id : known)
+        if (rendererKey(id.renderer) == storedKey && id.driver == stored.driver) return check;
+    check.verdict = IdentityVerdict::Changed;
+    return check;
+}
+
+/* The flag clears when the GPU or driver differ from those it was set on. An unknown identity, on either side, is never
+ * a change. */
 inline bool identityChanged(const std::string & storedRenderer, const std::string & storedDriver,
                             const std::string & currentRenderer, const std::string & currentDriver)
 {
-    if (currentRenderer.empty() || currentDriver.empty()) return false;
-    return storedRenderer != currentRenderer || storedDriver != currentDriver;
+    const GpuIdentity stored = {storedRenderer, storedDriver};
+    const GpuIdentity current = {currentRenderer, currentDriver};
+    return checkIdentity(stored, std::vector<GpuIdentity>(1, current)).verdict == IdentityVerdict::Changed;
 }
 
 } // namespace GpuDeviceLossBreakerCore

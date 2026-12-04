@@ -206,6 +206,7 @@ SOURCES += \
     LookLabelOverlay.cpp \
     GpuFieldTelemetry.cpp \
     GpuDeviceLossBreaker.cpp \
+    GpuCardIdentity.cpp \
     PlaybackBackend.cpp \
         main.cpp \
         MainWindow.cpp \
@@ -448,6 +449,7 @@ HEADERS += MainWindow.h \
     GpuFieldTelemetryCore.h \
     GpuDeviceLossBreaker.h \
     GpuDeviceLossBreakerCore.h \
+    GpuCardIdentity.h \
     PlaybackBackend.h \
     PlaybackBackendPolicy.h \
     ../../tools/gpu/igpu_cuda_error.h \

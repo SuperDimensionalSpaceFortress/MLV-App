@@ -6,6 +6,7 @@
 #include "GpuDeviceLossBreaker.h"
 #include "GpuDeviceLossBreakerCore.h"
 #include "AutomationSettings.h"
+#include "GpuCardIdentity.h"
 
 #include "../../src/mlv/llrawproc/llrawproc.h"
 
@@ -52,6 +53,16 @@ struct ClipProfile
     bool compressed = false;
 };
 ClipProfile g_clip;
+/* PLAYBACK-BACKEND-SETTING-UI-1 r5: the NVIDIA cards install() read because a safe start is stored; empty = not read. */
+std::vector<core::GpuIdentity> g_cards;
+std::function<std::vector<core::GpuIdentity>()> g_cardReaderForTesting;
+std::function<GpuFieldTelemetry::GlIdentity()> g_glIdentityForTesting;
+constexpr int kCardReadTimeoutMs = 2000;
+
+GpuFieldTelemetry::GlIdentity currentGlIdentity()
+{
+    return g_glIdentityForTesting ? g_glIdentityForTesting() : GpuFieldTelemetry::glIdentity();
+}
 
 void showNotice(const QString & text)
 {
@@ -92,7 +103,7 @@ void clearSafeStart(QSettings & settings, const char * outcome)
     clearSafeStartKeys(settings);
     GpuFieldTelemetry::noteRecovery("safe_start_flag", outcome);
     // Invariant (GPU-LOSS-EMIT-BEFORE-UNLOCK-1): the backend's classifier can set suppression before onFault sets
-    // g_sessionLoss, but nothing reaches the lift below in that gap within one process: both callers need the persisted
+    // g_sessionLoss, but nothing reaches the lift below in that gap within one process: every caller needs the persisted
     // flag, which is set only after this session's own loss (g_sessionLoss already true) or found at a start install()
     // already suppressed (no CUDA call runs to capture a code).
     if (g_sessionLoss.load()) return;
@@ -101,11 +112,39 @@ void clearSafeStart(QSettings & settings, const char * outcome)
     if (g_refresh) g_refresh();
 }
 
+/* A stored safe start against the GPU and driver this process could read: install()'s cards and, once a surface exists,
+ * the GL identity. Clears the flag on a real change (true). An unknown stored identity (a startup-probe loss has none) is
+ * filled in from the first known one and the flag stays. */
+bool clearSafeStartIfIdentityChanged(QSettings & settings)
+{
+    const core::GpuIdentity stored = {
+        settings.value(QString::fromLatin1(core::kKeySafeStartGlRenderer)).toString().toStdString(),
+        settings.value(QString::fromLatin1(core::kKeySafeStartDriver)).toString().toStdString()};
+    std::vector<core::GpuIdentity> current = g_cards;
+    const GpuFieldTelemetry::GlIdentity gl = currentGlIdentity();
+    current.push_back({gl.renderer.toStdString(), gl.driver.toStdString()});
+    const core::IdentityCheck check = core::checkIdentity(stored, current);
+    if (check.verdict == core::IdentityVerdict::Changed)
+    {
+        clearSafeStart(settings, "cleared_driver_change");
+        return true;
+    }
+    if (check.verdict == core::IdentityVerdict::Record)
+    {
+        settings.setValue(QString::fromLatin1(core::kKeySafeStartGlRenderer), QString::fromStdString(check.record.renderer));
+        settings.setValue(QString::fromLatin1(core::kKeySafeStartDriver), QString::fromStdString(check.record.driver));
+        settings.sync();
+        GpuFieldTelemetry::noteRecovery("safe_start_flag", "identity_recorded");
+    }
+    return false;
+}
+
 /* GUI thread, queued by onFault once per session. */
 void handleSessionLoss()
 {
     const std::string codeName = core::cudaNameForCode(g_sessionLossCode.load());
-    const GpuFieldTelemetry::GlIdentity id = GpuFieldTelemetry::glIdentity();
+    // Blank for a startup-probe loss (no GL surface yet): stored as it is, read back as UNKNOWN (core::checkIdentity).
+    const GpuFieldTelemetry::GlIdentity id = currentGlIdentity();
     core::Loss loss;
     loss.utcMs = QDateTime::currentMSecsSinceEpoch();
     loss.key = core::profileKey(id.renderer.toStdString(), id.driver.toStdString(), g_clip.width, g_clip.height,
@@ -162,11 +201,8 @@ const core::FaultInject & faultInject()
     return inject;
 }
 
-} // namespace
-
-void install()
+void installEnabled()
 {
-    if (!GpuFieldTelemetry::enabled()) return;
     if (g_installed) return;
     g_installed = true;
     std::unique_ptr<QSettings> settings = automation_settings::openAppSettings();
@@ -178,14 +214,28 @@ void install()
     if (settings->value(QString::fromLatin1(core::kKeySafeStartEnabled), false).toBool())
     {
         llrpSetGpuCudaSuppressed(1);
-        g_startedSafe.store(true);
-        GpuFieldTelemetry::noteRecovery("safe_start", "cpu_route");
-        showNotice(QString::fromLatin1(core::kNoticeStartup));
+        // r5 (key3 B1 on 612be3b6): this start may never make a GL surface (Playback Backend Auto / CUDA applies nothing
+        // in a safe start), so the cards are read here: no GL, no CUDA, bounded, only because a safe start is stored.
+        g_cards = g_cardReaderForTesting ? g_cardReaderForTesting() : GpuCardIdentity::readNvidiaCards(kCardReadTimeoutMs);
+        if (!clearSafeStartIfIdentityChanged(*settings))
+        {
+            g_startedSafe.store(true);
+            GpuFieldTelemetry::noteRecovery("safe_start", "cpu_route");
+            showNotice(QString::fromLatin1(core::kNoticeStartup));
+        }
     }
     // Installed once (g_installed above), before any backend caller runs; only resetForTesting clears it.
     // llrawproc writes and reads the slot with Interlocked*Pointer (GPU-LOSS-EMIT-BEFORE-UNLOCK-1 r4).
     llrpSetGpuDeviceLossClassifier(&classifyDeviceLossCodeForBackend);
     GpuFieldTelemetry::setFaultListener(&onFault);
+}
+
+} // namespace
+
+void install()
+{
+    if (!GpuFieldTelemetry::enabled()) return;
+    installEnabled();
 }
 
 int classifyDeviceLossCodeForBackend(int cudaCode)
@@ -219,13 +269,7 @@ void noteClipOpened(int width, int height, int bitsPerPixel, bool compressed)
     g_clip.compressed = compressed;
     std::unique_ptr<QSettings> settings = automation_settings::openAppSettings();
     if (!settings->value(QString::fromLatin1(core::kKeySafeStartEnabled), false).toBool()) return;
-    const GpuFieldTelemetry::GlIdentity id = GpuFieldTelemetry::glIdentity();
-    const std::string storedRenderer =
-        settings->value(QString::fromLatin1(core::kKeySafeStartGlRenderer)).toString().toStdString();
-    const std::string storedDriver =
-        settings->value(QString::fromLatin1(core::kKeySafeStartDriver)).toString().toStdString();
-    if (core::identityChanged(storedRenderer, storedDriver, id.renderer.toStdString(), id.driver.toStdString()))
-        clearSafeStart(*settings, "cleared_driver_change");
+    clearSafeStartIfIdentityChanged(*settings);
 }
 
 bool sessionLost()
@@ -307,6 +351,17 @@ void resetForTesting()
     g_notice.clear();
     g_noticePending = false;
     g_clip = ClipProfile();
+    g_cards.clear();
+    g_cardReaderForTesting = nullptr;
+    g_glIdentityForTesting = nullptr;
+}
+
+void installForTesting(std::function<std::vector<core::GpuIdentity>()> cardReader,
+                       std::function<GpuFieldTelemetry::GlIdentity()> glIdentity)
+{
+    g_cardReaderForTesting = std::move(cardReader);
+    g_glIdentityForTesting = std::move(glIdentity);
+    installEnabled();
 }
 
 void setApplicationAbsentForTesting(bool absent)

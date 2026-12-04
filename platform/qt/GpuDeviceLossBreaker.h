@@ -18,9 +18,12 @@
  * and, once two losses hit the same profile within 10 minutes,
  * GpuDeviceLoss/SafeStartEnabled plus the GL renderer, driver, clip profile and
  * UTC it was set on. A flagged launch starts with CUDA suppressed. The flag
- * clears on a GL renderer or driver change (seen at clip open), when the user
- * turns the CUDA playback preset on, or with MLVAPP_GPU_SAFE_START=clear
- * (case-insensitive, surrounding whitespace ignored).
+ * clears on a GPU or driver change (seen at the start by GpuCardIdentity, which
+ * needs no GL surface, and at clip open from the GL surface when there is one),
+ * when the user turns the CUDA playback preset on, or with
+ * MLVAPP_GPU_SAFE_START=clear (case-insensitive, surrounding whitespace
+ * ignored). An identity that is blank or is not an NVIDIA card's is unknown: it
+ * is never a change, and the first known one is recorded with the flag kept.
  *
  * MLVAPP_GPU_FAULT_INJECT=<code>@<n> (700|702|719|999) notes one injected
  * fault after the n-th successful "recon:run" / "amaze:*" stage, once per
@@ -33,11 +36,13 @@
 #ifndef GPU_DEVICE_LOSS_BREAKER_H
 #define GPU_DEVICE_LOSS_BREAKER_H
 
+#include "GpuDeviceLossBreakerCore.h"
 #include "GpuFieldTelemetry.h"
 
 #include <QString>
 
 #include <functional>
+#include <vector>
 
 namespace GpuDeviceLossBreaker {
 
@@ -88,6 +93,11 @@ void noteRunStageForInjection(const char * stage);
 /*! Test-only: forget the session loss, lift suppression, drop the sinks, the
  *  backend classifier and the clip profile. */
 void resetForTesting();
+
+/*! Test-only: install() whatever MLVAPP_GPU_TELEMETRY says, with these in place of
+ *  the card read and the GL identity (an empty glIdentity = the real one). */
+void installForTesting(std::function<std::vector<GpuDeviceLossBreakerCore::GpuIdentity>()> cardReader,
+                       std::function<GpuFieldTelemetry::GlIdentity()> glIdentity);
 
 /*! Test-only: onFault and deliverPendingSessionLoss read the application as
  *  absent (a startup before main() constructs it). */

@@ -5,6 +5,7 @@
 
 #include "../../platform/qt/AutomationSettings.h"
 #include "../../platform/qt/CrashForensics.h"
+#include "../../platform/qt/GpuCardIdentity.h"
 #include "../../platform/qt/GpuDeviceLossBreaker.h"
 #include "../../platform/qt/GpuDeviceLossBreakerCore.h"
 #include "../../platform/qt/GpuFieldTelemetry.h"
@@ -14,6 +15,7 @@
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QList>
 #include <QSettings>
 #include <QString>
@@ -430,6 +432,256 @@ TEST(PlaybackBackendApply, AStartupLossBeforeTheApplicationExistsIsHandledOnceTh
         ASSERT_EQ(start, (int)storedRecentLosses().size());
     }
     GpuDeviceLossBreaker::resetForTesting();
+}
+
+// r5 (key3, sol and fable B1 / B2 on 612be3b6): a safe start across real starts. Each start is install() (with the card read
+// and the GL identity seamed), applyAtStartup and a clip open, over one kept settings store.
+namespace
+{
+using Card = GpuDeviceLossBreakerCore::GpuIdentity;
+
+const char *const kStoredRenderer = "NVIDIA GeForce RTX 3060|PCIe|SSE2";   // as noteGlIdentity stores GL_RENDERER
+const char *const kCardName = "NVIDIA GeForce RTX 3060";                   // as the display adapter names it
+
+// Declared after Scope: the queued handlers run and the breaker is reset while the store is still isolated.
+struct BreakerScope
+{
+    QStringList notices;
+    int cardReads = 0;
+    bool glSurface = false;   // no GL surface exists yet at install(), so the GL identity is blank there
+
+    ~BreakerScope() { stop(); }
+    void stop()
+    {
+        QCoreApplication::processEvents();
+        GpuFieldTelemetry::setFaultListener(nullptr);
+        GpuDeviceLossBreaker::resetForTesting();
+    }
+    void newProcess(const std::vector<Card> &cards, const Card &gl)
+    {
+        stop();
+        llrpResetGpuExportBackendForTesting();
+        g_createdNames.clear();
+        for (const auto &row : kBackendRows)
+        {
+            if (qEnvironmentVariableIsSet(row[1])) qunsetenv(row[0]);
+            qunsetenv(row[1]);
+        }
+        notices.clear();
+        cardReads = 0;
+        glSurface = false;
+        GpuDeviceLossBreaker::installForTesting(
+            [this, cards]() { ++cardReads; return cards; },
+            [this, gl]() {
+                GpuFieldTelemetry::GlIdentity id;
+                if (!glSurface) return id;
+                id.renderer = QString::fromStdString(gl.renderer);
+                id.driver = QString::fromStdString(gl.driver);
+                return id;
+            });
+        GpuDeviceLossBreaker::setNoticeSink([this](const QString &text) { notices << text; });
+    }
+    void startAndOpenAClip(const std::vector<Card> &cards, const Card &gl = Card())
+    {
+        newProcess(cards, gl);
+        playback_backend::applyAtStartup(false, false);
+        glSurface = true;
+        GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
+    }
+};
+
+void storeSafeStart(const char *renderer, const char *driver)
+{
+    const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+    s->setValue(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartEnabled), true);
+    s->setValue(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartGlRenderer), QString::fromLatin1(renderer));
+    s->setValue(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartDriver), QString::fromLatin1(driver));
+    s->sync();
+}
+
+std::string storedIdentity()
+{
+    const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+    return (s->value(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartGlRenderer)).toString() + QStringLiteral(" @ ")
+            + s->value(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartDriver)).toString()).toStdString();
+}
+
+void assertStillSafe(const BreakerScope &breaker)
+{
+    ASSERT_TRUE(storedSafeStart());
+    ASSERT_EQ(1, llrpGpuCudaSuppressed());
+    ASSERT_EQ(std::string(), createdNames());   // no CUDA work on a suppressed start, not even to read an identity
+    ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
+    ASSERT_TRUE(GpuDeviceLossBreaker::startedSafe());
+    ASSERT_EQ(1, (int)breaker.notices.size());
+    ASSERT_EQ(std::string(GpuDeviceLossBreakerCore::kNoticeStartup), breaker.notices.at(0).toStdString());
+}
+
+void loseTheDeviceInTheStartupProbe(BreakerScope &breaker)
+{
+    breaker.newProcess({}, Card());
+    GpuFieldTelemetry::CudaFault loss;
+    loss.dll = "recon";
+    loss.stage = "create:device_count";
+    loss.rc = -1;
+    loss.cudaCode = 702;
+    loss.cudaName = "cudaErrorLaunchTimeout";
+    loss.site = "startup probe test";
+    GpuDeviceLossBreaker::setApplicationAbsentForTesting(true);
+    GpuDeviceLossBreaker::onFault(loss);
+    GpuDeviceLossBreaker::setApplicationAbsentForTesting(false);
+    GpuDeviceLossBreaker::deliverPendingSessionLoss();
+    QCoreApplication::processEvents();
+}
+} // namespace
+
+// B1: a plain start in a safe start makes no GL surface, so the GL identity stays blank; the card read brings the GPU back.
+TEST(PlaybackBackendApply, ADriverOrGpuChangeClearsASafeStartAtAPlainStart)
+{
+    for (const playback_backend::Backend setting : {playback_backend::Backend::Auto, playback_backend::Backend::Cuda})
+    {
+        for (const Card &now : {Card{kCardName, "611.02"}, Card{"NVIDIA GeForce RTX 4090", "610.74"}})
+        {
+            Scope scope;
+            CudaDllScope dll(true);
+            BreakerScope breaker;
+            playback_backend::writeSetting(setting);
+            storeSafeStart(kStoredRenderer, "610.74");
+            breaker.startAndOpenAClip({now});
+            ASSERT_FALSE(storedSafeStart());
+            ASSERT_EQ(1, breaker.cardReads);
+            ASSERT_EQ(0, llrpGpuCudaSuppressed());
+            ASSERT_FALSE(GpuDeviceLossBreaker::startedSafe());
+            ASSERT_EQ(0, (int)breaker.notices.size());
+            ASSERT_EQ(std::string("[cuda]"), createdNames());   // this very start uses the GPU again
+            assertBackendRows(true);
+            ASSERT_QSTR_EQ(setting == playback_backend::Backend::Cuda ? QStringLiteral("CUDA") : QStringLiteral("CUDA (Auto)"),
+                           labelNow(GpuDeviceLossBreaker::sessionLost()));
+        }
+    }
+}
+
+// The controls: the same card and driver, a second card beside it, and nothing readable each keep the flag and its record.
+TEST(PlaybackBackendApply, ASafeStartStaysOnTheSameCardAndDriverAndOnAnUnreadableIdentity)
+{
+    for (const playback_backend::Backend setting : {playback_backend::Backend::Auto, playback_backend::Backend::Cuda})
+    {
+        const std::vector<std::vector<Card>> reads = {
+            {Card{kCardName, "610.74"}},
+            {Card{"NVIDIA GeForce RTX 4090", "610.74"}, Card{kCardName, "610.74"}},
+            {Card{kCardName, ""}},
+            {},
+        };
+        for (const std::vector<Card> &cards : reads)
+        {
+            Scope scope;
+            CudaDllScope dll(true);
+            BreakerScope breaker;
+            playback_backend::writeSetting(setting);
+            storeSafeStart(kStoredRenderer, "610.74");
+            for (int start = 0; start < 2; ++start)
+            {
+                breaker.startAndOpenAClip(cards);
+                assertStillSafe(breaker);
+                assertBackendRows(false);
+                ASSERT_EQ(std::string(kStoredRenderer) + " @ 610.74", storedIdentity());
+            }
+        }
+    }
+}
+
+// B2: two startup-probe losses store a safe start with no identity. The first real identity is recorded with the flag kept,
+// whether the GL surface of a start with the user's own GPU variables gives it or the card read does; a later driver clears.
+TEST(PlaybackBackendApply, ASafeStartSetByStartupProbeLossesSurvivesTheFirstRealIdentity)
+{
+    for (const bool fromGl : {true, false})
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        BreakerScope breaker;
+        playback_backend::writeSetting(playback_backend::Backend::Auto);
+        loseTheDeviceInTheStartupProbe(breaker);
+        ASSERT_FALSE(storedSafeStart());
+        loseTheDeviceInTheStartupProbe(breaker);
+        ASSERT_TRUE(storedSafeStart());
+        ASSERT_EQ(std::string(" @ "), storedIdentity());
+
+        const auto start = [&breaker, fromGl](const char *driver) {
+            if (fromGl)
+            {
+                qputenv("MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT", QByteArrayLiteral("1"));
+                qputenv("MLVAPP_GPU_PLAYBACK_RECON", QByteArrayLiteral("1"));
+                breaker.startAndOpenAClip({}, Card{kStoredRenderer, driver});
+            }
+            else
+            {
+                breaker.startAndOpenAClip({Card{kCardName, driver}});
+            }
+        };
+        const std::string recorded = std::string(fromGl ? kStoredRenderer : kCardName) + " @ 610.74";
+        for (int i = 0; i < 2; ++i)   // recorded at the first start, the same card and driver at the second
+        {
+            start("610.74");
+            assertStillSafe(breaker);
+            ASSERT_EQ(recorded, storedIdentity());
+        }
+        start("611.02");
+        ASSERT_FALSE(storedSafeStart());
+        ASSERT_EQ(0, llrpGpuCudaSuppressed());
+        ASSERT_EQ(std::string(" @ "), storedIdentity());   // the whole record went with the flag
+    }
+}
+
+// The card read and the GL surface name one card differently; switching between them is not a change. On a laptop whose GL
+// surface runs on the other vendor's GPU the record moves to the NVIDIA card, and that card's driver clears the flag.
+TEST(PlaybackBackendApply, ARecordFromOneSourceIsTheSameCardInTheOther)
+{
+    Scope scope;
+    CudaDllScope dll(true);
+    BreakerScope breaker;
+    const Card intel = {"Intel(R) Iris(R) Xe Graphics", "4.6.0 - Build 31.0.101.4502"};
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    storeSafeStart(kCardName, "610.74");
+    breaker.startAndOpenAClip({}, Card{kStoredRenderer, "610.74"});
+    assertStillSafe(breaker);
+    breaker.startAndOpenAClip({Card{kCardName, "610.74"}}, intel);
+    assertStillSafe(breaker);
+    breaker.startAndOpenAClip({}, intel);
+    assertStillSafe(breaker);
+
+    storeSafeStart(intel.renderer.c_str(), intel.driver.c_str());
+    breaker.startAndOpenAClip({Card{kCardName, "610.74"}}, intel);
+    assertStillSafe(breaker);
+    ASSERT_EQ(std::string(kCardName) + " @ 610.74", storedIdentity());
+    breaker.startAndOpenAClip({Card{kCardName, "611.02"}}, intel);
+    ASSERT_FALSE(storedSafeStart());
+}
+
+// The cards are read only when a safe start is stored and not being cleared by hand.
+TEST(PlaybackBackendApply, TheCardsAreReadOnlyForAStoredSafeStart)
+{
+    Scope scope;
+    BreakerScope breaker;
+    breaker.newProcess({Card{kCardName, "610.74"}}, Card());
+    ASSERT_EQ(0, breaker.cardReads);
+    ASSERT_EQ(0, llrpGpuCudaSuppressed());
+    storeSafeStart(kStoredRenderer, "610.74");
+    qputenv("MLVAPP_GPU_SAFE_START", QByteArrayLiteral("clear"));
+    breaker.newProcess({Card{kCardName, "610.74"}}, Card());
+    qunsetenv("MLVAPP_GPU_SAFE_START");
+    ASSERT_EQ(0, breaker.cardReads);
+    ASSERT_FALSE(storedSafeStart());
+}
+
+// The real read: bounded, and whatever it returns is a complete NVIDIA identity (none on a machine without such a card).
+TEST(PlaybackBackendApply, TheRealCardReadIsBoundedAndReturnsOnlyKnownIdentities)
+{
+    QElapsedTimer timer;
+    timer.start();
+    GpuCardIdentity::readNvidiaCards(0);
+    const std::vector<Card> cards = GpuCardIdentity::readNvidiaCards(2000);
+    ASSERT_TRUE(timer.elapsed() < 10000);
+    for (const Card &card : cards) ASSERT_TRUE(GpuDeviceLossBreakerCore::identityKnown(card));
 }
 
 // A loss with the application already there is queued by onFault itself; a later delivery adds nothing.

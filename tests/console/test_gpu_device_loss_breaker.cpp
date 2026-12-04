@@ -2,7 +2,7 @@
 // (platform/qt/GpuDeviceLossBreakerCore.h). Pins (1) MLVAPP_GPU_FAULT_INJECT parsing; (2) the
 // breaker: one loss sets no flag, two on the same profile within 10 minutes do, two further apart or
 // on different profiles do not, and at most 8 recent losses are kept; (3) the "utcMs|key" text form;
-// (4) the identity-change rule (an unknown current identity is never a change); (5) no notice asks
+// (4) the identity-change rule (an unknown identity, current or stored, is never a change); (5) no notice asks
 // the user to reboot or restart (owner spec r2); (6) the persisted keys round-trip through the
 // app's settings store (automation_settings::isolate); (7) a source-text pin: run_backend checks
 // the suppression flag before it takes the backend mutex; (8) the MLVAPP_GPU_SAFE_START=clear match;
@@ -166,6 +166,101 @@ TEST(GpuDeviceLossBreaker, IdentityChangedRule)
     ASSERT_FALSE(core::identityChanged("RTX 3060", "610.74", "", "610.74"));
     ASSERT_FALSE(core::identityChanged("RTX 3060", "610.74", "RTX 4090", ""));
     ASSERT_FALSE(core::identityChanged("RTX 3060", "610.74", "", ""));
+    // PLAYBACK-BACKEND-SETTING-UI-1 r5 (key3 B2 on 612be3b6): nor is an unknown stored one, whichever half is blank.
+    ASSERT_FALSE(core::identityChanged("", "", "RTX 3060", "610.74"));
+    ASSERT_FALSE(core::identityChanged("", "610.74", "RTX 3060", "611.02"));
+    ASSERT_FALSE(core::identityChanged("RTX 3060", "", "RTX 4090", "611.02"));
+    ASSERT_FALSE(core::identityChanged(" ", "\t", "RTX 3060", "610.74"));
+}
+
+// r5: the card's name as GL stores it and as the display adapter reports it are one card.
+TEST(GpuDeviceLossBreaker, OneCardHasOneKeyWhicheverSourceNamesIt)
+{
+    for (const char * name : {"NVIDIA GeForce RTX 3060|PCIe|SSE2", "NVIDIA GeForce RTX 3060/PCIe/SSE2", "NVIDIA GeForce RTX 3060",
+                              "GeForce RTX 3060|PCIe|SSE2", "  nvidia  GeForce RTX 3060 "})
+        ASSERT_EQ(std::string("geforce rtx 3060"), core::rendererKey(name));
+    ASSERT_TRUE(core::rendererKey("NVIDIA GeForce RTX 3060 Ti") != core::rendererKey("NVIDIA GeForce RTX 3060"));
+    ASSERT_TRUE(core::rendererKey("NVIDIA GeForce RTX 3060 Laptop GPU") != core::rendererKey("NVIDIA GeForce RTX 3060"));
+    for (const char * blank : {"", " ", "\t", "|PCIe|SSE2"}) ASSERT_EQ(std::string(), core::rendererKey(blank));
+}
+
+// r5: the driver-version reader against an independent oracle (a regular expression) over generated text.
+TEST(GpuDeviceLossBreaker, NvidiaDriverFormAgreesWithAnOracleOverGeneratedText)
+{
+    const QRegularExpression oracle(QStringLiteral("\\A[0-9]{3,}(\\.[0-9]+)+\\z"));
+    const char alphabet[] = {'0', '7', '.', ' ', '-', 'x'};
+    const int n = static_cast<int>(sizeof(alphabet));
+    int accepted = 0;
+    int total = 1;
+    for (int length = 0; length <= 7; ++length, total *= n)
+    {
+        for (int code = 0; code < total; ++code)
+        {
+            std::string text;
+            for (int i = 0, rest = code; i < length; ++i, rest /= n) text.push_back(alphabet[rest % n]);
+            const bool expected = oracle.match(QString::fromStdString(text)).hasMatch();
+            if (expected != core::isNvidiaDriver(text)) ASSERT_EQ(std::string("agrees"), "differs on [" + text + "]");
+            if (expected) ++accepted;
+        }
+    }
+    ASSERT_TRUE(accepted > 100);
+    for (const char * other : {"4.6.0 - Build 31.0.101.4502", "1.1.0", "4.5 (Compatibility Profile) Mesa 23.1", "unknown"})
+        ASSERT_FALSE(core::isNvidiaDriver(other));
+    ASSERT_TRUE(core::isNvidiaDriver("550.54.14"));
+}
+
+// r5: Windows' display-driver version to NVIDIA's own, over every version it can spell, against the text rule: the last
+// five digits of "<build><revision, four digits>", a dot before the last two.
+TEST(GpuDeviceLossBreaker, NvidiaDriverFromWindowsVersionAgreesWithTheTextRule)
+{
+    for (unsigned int build = 0; build < 40; ++build)
+    {
+        for (unsigned int revision = 0; revision <= 9999; ++revision)
+        {
+            const QString digits =
+                (QString::number(build) + QString::number(revision).rightJustified(4, QLatin1Char('0'))).right(5);
+            const std::string text = (digits.left(3) + QLatin1Char('.') + digits.right(2)).toStdString();
+            const std::string expected = digits.at(0) == QLatin1Char('0') ? std::string() : text;
+            const std::string actual = core::nvidiaDriverFromWindowsVersion(build, revision);
+            if (expected != actual) ASSERT_EQ(expected, actual);
+        }
+    }
+    ASSERT_EQ(std::string("610.74"), core::nvidiaDriverFromWindowsVersion(16, 1074)); // 32.0.16.1074
+    ASSERT_EQ(std::string("611.02"), core::nvidiaDriverFromWindowsVersion(16, 1102));
+    ASSERT_EQ(std::string(), core::nvidiaDriverFromWindowsVersion(16, 10000));
+    ASSERT_EQ(std::string(), core::nvidiaDriverFromWindowsVersion(0, 0));
+}
+
+TEST(GpuDeviceLossBreaker, CheckIdentityKeepsRecordsOrClears)
+{
+    using Id = core::GpuIdentity;
+    using V = core::IdentityVerdict;
+    const Id stored = {"NVIDIA GeForce RTX 3060|PCIe|SSE2", "610.74"};
+    const Id same = {"NVIDIA GeForce RTX 3060", "610.74"};
+    const Id updated = {"NVIDIA GeForce RTX 3060", "611.02"};
+    const Id swapped = {"NVIDIA GeForce RTX 4090", "610.74"};
+    const Id intel = {"Intel(R) UHD Graphics 770", "4.6.0 - Build 31.0.101.4502"};
+    const Id software = {"GDI Generic", "1.1.0"};
+    const Id blank = {"", ""};
+
+    ASSERT_TRUE(core::checkIdentity(stored, {}).verdict == V::Keep); // nothing could be read
+    ASSERT_TRUE(core::checkIdentity(stored, {blank}).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {same}).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {updated}).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(stored, {swapped}).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(stored, {swapped, same}).verdict == V::Keep); // a second card was added
+    ASSERT_TRUE(core::checkIdentity(stored, {intel}).verdict == V::Keep);         // the GL surface is on another vendor's GPU
+    ASSERT_TRUE(core::checkIdentity(stored, {software}).verdict == V::Keep);      // a remote session: no usable card seen
+    ASSERT_TRUE(core::checkIdentity(stored, {same, intel}).verdict == V::Keep);
+
+    for (const Id & unknown : {blank, Id{"", "610.74"}, Id{"NVIDIA GeForce RTX 3060", ""}, Id{" ", " "}, intel, software})
+    {
+        ASSERT_TRUE(core::checkIdentity(unknown, {blank, intel}).verdict == V::Keep); // still unknown: nothing to record
+        const core::IdentityCheck check = core::checkIdentity(unknown, {intel, updated});
+        ASSERT_TRUE(check.verdict == V::Record);
+        ASSERT_EQ(updated.renderer, check.record.renderer);
+        ASSERT_EQ(updated.driver, check.record.driver);
+    }
 }
 
 TEST(GpuDeviceLossBreaker, NoticesNeverAskForARebootOrRestart)

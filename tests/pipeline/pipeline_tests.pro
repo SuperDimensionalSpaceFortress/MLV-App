@@ -62,6 +62,7 @@ SOURCES += \
     $$REPO_ROOT/platform/qt/GpuDebayer.cpp \
     $$REPO_ROOT/platform/qt/GpuFieldTelemetry.cpp \
     $$REPO_ROOT/platform/qt/GpuDeviceLossBreaker.cpp \
+    $$REPO_ROOT/platform/qt/GpuCardIdentity.cpp \
     $$REPO_ROOT/platform/qt/PlaybackBackend.cpp \
     $$REPO_ROOT/platform/qt/GpuPreviewProcessing.cpp \
     $$REPO_ROOT/platform/qt/PlaybackPrepCpuRoute.cpp \
@@ -211,6 +212,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/GpuFieldTelemetryCore.h \
     $$REPO_ROOT/platform/qt/GpuDeviceLossBreaker.h \
     $$REPO_ROOT/platform/qt/GpuDeviceLossBreakerCore.h \
+    $$REPO_ROOT/platform/qt/GpuCardIdentity.h \
     $$REPO_ROOT/platform/qt/AutomationSettings.h \
     $$REPO_ROOT/platform/qt/PlaybackBackend.h \
     $$REPO_ROOT/platform/qt/PlaybackBackendPolicy.h \
