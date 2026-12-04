@@ -9,7 +9,9 @@ function Read-Field([string]$Name, [scriptblock]$Get) {
 }
 $schemes = 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes'
 $n = 600000000
-$o = [ordered]@{ schema = 'mlv-app/venue-host-snapshot/v1'; capturedUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'); host = [string]$env:COMPUTERNAME }
+# adversary-3e261612.json A8: every instant is written Gregorian and with ':' separators whatever the venue's culture is (th-TH writes 2569, fi-FI writes dots)
+$ci = [Globalization.CultureInfo]::InvariantCulture
+$o = [ordered]@{ schema = 'mlv-app/venue-host-snapshot/v1'; capturedUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', $ci); host = [string]$env:COMPUTERNAME }
 $o.activePowerSchemeGuid = Read-Field 'activePowerSchemeGuid' {
     $t = (powercfg /getactivescheme | Out-String)
     if ($t -match '([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})') { $Matches[1].ToLowerInvariant() }
@@ -24,7 +26,7 @@ $o.subProcessorSha256 = Read-Field 'subProcessorSha256' {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { -join @($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($block)) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
 }
-$o.lastBootUpTimeUtc = Read-Field 'lastBootUpTimeUtc' { (Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 10).LastBootUpTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+$o.lastBootUpTimeUtc = Read-Field 'lastBootUpTimeUtc' { (Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 10).LastBootUpTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', $ci) }
 $o.acOnline = Read-Field 'acOnline' {
     Add-Type -AssemblyName System.Windows.Forms
     $line = [string][System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus

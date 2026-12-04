@@ -1221,6 +1221,44 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         for phase in ("pre", "post"):
             self.assertEqual(len(re.findall(rf" HOST_SNAPSHOT batch=1 phase={phase} state=UNREADABLE ", log)), 1, (phase, log))
 
+    def test_host_snapshot_r3_a8_the_venue_script_writes_gregorian_instants_in_any_culture(self) -> None:
+        # adversary-3e261612.json A8: under th-TH the Buddhist calendar wrote 2569-12-02T..., a false reboot time that the runner kept as READ. RED on 3e261612.
+        exe = PWSH or shutil.which("pwsh")
+        for culture in ("th-TH", "fi-FI"):
+            with self.subTest(culture=culture):
+                ps = (f"[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('{culture}'); "
+                      f"$t = [IO.File]::ReadAllText('{psq(self.SNAP_JOB)}').Replace('600000000', '1000000'); & ([scriptblock]::Create($t))")
+                out = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                [line] = [l for l in out.stdout.splitlines() if l.startswith("HOST_SNAPSHOT_JSON=")]
+                s = json.loads(line.split("=", 1)[1])
+                for k in ("capturedUtc", "lastBootUpTimeUtc"):
+                    self.assertRegex(str(s[k]), r"^(?:19|20)\d\d-\d\d-\d\dT\d\d:\d\d:\d\dZ$", (culture, k, s))
+
+    def test_host_snapshot_r3_a2_a_stall_before_the_dispatch_that_spends_the_idle_allowance_sends_nothing(self) -> None:
+        # adversary-3e261612.json A2: about 129 s of a 150 s idle bound are left when the capture is admitted (one 20 s worker setup stall came before it), then the capture's own worker
+        # setup stalls 20 s more, so about 109 s are left against the 120 s a capture and the next job need. RED: the dispatch guard knew only the claim, so um-run was called and the
+        # snapshot read READ.
+        r = self.run_batch(self.specs[:1], "-ProbeIdleMarginSec", "10", FAKE_IDLE_SEC="150", FAKE_OPEN_PREBEGIN_MS="20000,0")
+        b1 = self.batches()[0]
+        pre = b1["hostSnapshot"]["pre"]
+        self.assertEqual(pre["state"], "UNREADABLE", (r.returncode, b1["hostSnapshot"]))
+        self.assertIn("dispatch", pre["reason"], pre)
+        first_quiet = next((int(l.split(" ", 1)[0]) for l in self.events_raw() if " QUIET " in l), 1 << 62)
+        self.assertFalse([x for x in self.snap_events() if int(x.split(" ", 1)[0]) < first_quiet], "a pre capture was dispatched with too little idle time left")
+
+    def test_host_snapshot_r3_a7_a_lease_found_only_by_the_reconcile_still_gets_a_line_and_a_true_reason_per_phase(self) -> None:
+        # adversary-3e261612.json A7: the open's result came back as an error, the cancel reconcile found lease-1 admitted. RED: no HOST_SNAPSHOT line, and both entries said the batch
+        # never had a usable lease.
+        r = self.run_batch(self.specs[:1], "-CancelReconcileSec", "3", FAKE_OPEN_MODES="errlanded")
+        self.assertEqual(r.returncode, 9, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual(b["leaseId"], "lease-1", b)
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8")
+        for phase in ("pre", "post"):
+            self.assertNotIn("never had a usable lease", b["hostSnapshot"][phase]["reason"], b["hostSnapshot"])
+            self.assertEqual(len(re.findall(rf" HOST_SNAPSHOT batch=1 phase={phase} state=UNREADABLE ", log)), 1, (phase, log))
+
     def test_host_snapshot_the_venue_script_only_reads(self) -> None:
         text = self.SNAP_JOB.read_text(encoding="ascii")
         code = "\n".join(_mixed_clock_code(l) for l in text.splitlines())

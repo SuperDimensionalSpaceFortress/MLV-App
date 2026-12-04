@@ -2129,7 +2129,7 @@ function Get-BatchHostSnapshot([string]$Phase, [double]$RoomSec, [double]$IdleLe
         if ($IdleLeftSec -lt 2 * $HostSnapshotBoundSec) { return (New-HostSnapshotUnreadable "not captured: $([int][Math]::Floor([Math]::Max(0.0, $IdleLeftSec))) s of the agent's idle allowance is left and a capture plus the next job need $(2 * $HostSnapshotBoundSec) s") }
         if ($RoomSec -lt $HostSnapshotBoundSec) { return (New-HostSnapshotUnreadable "not captured: $([int][Math]::Floor([Math]::Max(0.0, $RoomSec))) s of room is left and the capture may take $HostSnapshotBoundSec s") }
         $jobFile = Join-Path $here 'venue-host-snapshot.job.ps1'
-        $jobId = "venue-quiet-probe-host-$Phase-" + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
+        $jobId = "venue-quiet-probe-host-$Phase-" + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ', [Globalization.CultureInfo]::InvariantCulture) + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
         $jobSec = [int][Math]::Floor($HostSnapshotBoundSec / 2.0); $queueSec = [int][Math]::Floor($HostSnapshotBoundSec / 3.0)
         # adversary-72f4d419.json A1: the capture's job may start up to (bound - jobSec) from now and runs jobSec, all of it under the claim, so the venue claim's last good expiry must lie past
         # that end. When it does not, the start-by time is capped so the job ends by that expiry (the agent refuses a job past its start-by), and with less than a second of window left nothing is sent.
@@ -2143,10 +2143,13 @@ function Get-BatchHostSnapshot([string]$Phase, [double]$RoomSec, [double]$IdleLe
             if ($goodTicks - [DateTime]::UtcNow.Ticks -lt [TimeSpan]::TicksPerSecond) { return (New-HostSnapshotUnreadable "not captured: the venue claim's last good expiry ($($capLoss.lastGoodExpiresUtc)) leaves no time for a capture before it ($($capLoss.detail))") }
             if ($goodTicks -lt $notAfter.Ticks) { $notAfter = [DateTime]::new($goodTicks, [DateTimeKind]::Utc) }
         }
-        $call = @{ um = $UmRunScript; ks = $claimKeeper.state; goodTicks = $goodTicks; a = @{ ScriptPath = $jobFile; JobId = $jobId; AgentShare = $AgentShare; TimeoutSec = $jobSec; MaxQueueWaitSec = $queueSec; MaxClaimedWaitSec = 5; MaxAdmissionWaitSec = $queueSec
+        # adversary-3e261612.json A2: the idle time and the room were sampled by the caller, and the worker's setup comes after them. The last instant the capture may still be dispatched is the
+        # one at which both still cover what they were checked for (two bounds of idle time, one bound of room), so the worker compares the clock with it right before um-run is called.
+        $dispatchBy = [DateTime]::UtcNow.AddSeconds([Math]::Min($IdleLeftSec - 2 * $HostSnapshotBoundSec, $RoomSec - $HostSnapshotBoundSec)).Ticks
+        $call = @{ um = $UmRunScript; ks = $claimKeeper.state; goodTicks = $goodTicks; dispatchBy = $dispatchBy; a = @{ ScriptPath = $jobFile; JobId = $jobId; AgentShare = $AgentShare; TimeoutSec = $jobSec; MaxQueueWaitSec = $queueSec; MaxClaimedWaitSec = 5; MaxAdmissionWaitSec = $queueSec
             NotAfterUtc = $notAfter.ToString('o') } }
         # the claim is asked again right before um-run is called (the worker's setup and the share access come before it), against the keeper's own state: lost, or past the expiry the cap used
-        $body = 'param($c) $ErrorActionPreference = "Stop"; if ($c.ks.lost -or [DateTime]::UtcNow.Ticks -ge $c.goodTicks) { throw "the venue claim is not known to be held at the dispatch" }; $k = $c.a; $o = @(& $c.um @k 6>$null); $r = $(if ($o.Count -gt 0) { $o[-1] }); if ($null -eq $r) { throw "um-run returned nothing" }; [pscustomobject]@{ exit = [string]$r.exitCode; text = [string](@($r.stdout) -join "`n") }'
+        $body = 'param($c) $ErrorActionPreference = "Stop"; if ($c.ks.lost -or [DateTime]::UtcNow.Ticks -ge $c.goodTicks) { throw "the venue claim is not known to be held at the dispatch" }; if ([DateTime]::UtcNow.Ticks -gt $c.dispatchBy) { throw "too late at the dispatch: the idle allowance or the room the capture was admitted on is spent" }; $k = $c.a; $o = @(& $c.um @k 6>$null); $r = $(if ($o.Count -gt 0) { $o[-1] }); if ($null -eq $r) { throw "um-run returned nothing" }; [pscustomobject]@{ exit = [string]$r.exitCode; text = [string](@($r.stdout) -join "`n") }'
         # adversary-53b1c659.json A1: the bound counts from this function's own start (-Clock / -EndSec), so a slow worker setup spends it and then starts nothing, never a second allowance
         $read = & (Get-Module VenueChain) { param($b, $a, $s, $k) Invoke-VenueBoundedRead -ScriptText $b -Argument $a -TimeoutSec $s -Clock $k -EndSec $s -EndIsBoundEnd } $body $call ([double]$HostSnapshotBoundSec) $clock
         $took = [Math]::Round($clock.Elapsed.TotalSeconds, 1)
@@ -3550,6 +3553,13 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 elseif ($script:RunOutputAliased -or (Get-VenueClaimKeeperLoss -Keeper $claimKeeper -ClaimExpiresUtc $claim.expiresUtc)) { $b.hostSnapshot.post = New-HostSnapshotUnreadable 'not captured: the venue claim is not known to be held, or the run is stopping on a refused write' }
                 else { $b.hostSnapshot.post = Get-BatchHostSnapshot 'post' ([Math]::Min([double]($leaseEnd - [DateTime]::UtcNow).TotalSeconds, [double]($deadline - [DateTime]::UtcNow).TotalSeconds) - 10.0) (Get-SnapshotIdleLeftSec) }
                 LogBest (Format-HostSnapshotLine $batchNo 'post' $b.hostSnapshot.post)
+            } elseif ($b.leaseId) {
+                # adversary-3e261612.json A7: a lease the open's result never named in time (a failed um-run, found by the cancel reconcile) has no known end here and no leg ran on it: nothing is
+                # captured, and each phase says so with its own line, not "never had a usable lease"
+                foreach ($ph in 'pre', 'post') {
+                    $b.hostSnapshot[$ph] = New-HostSnapshotUnreadable "not captured: lease $($b.leaseId) was found only after the open ($($b.endReason)), so its end is unknown and no leg ran on it"
+                    LogBest (Format-HostSnapshotLine $batchNo $ph $b.hostSnapshot[$ph])
+                }
             }
         } catch { $b.hostSnapshot.post = New-HostSnapshotUnreadable "the capture threw: $(([string]$_.Exception.Message) -replace '\s+', ' ')" }
         if ($openSent) {
