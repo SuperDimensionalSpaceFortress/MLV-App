@@ -1289,14 +1289,12 @@ function Get-DvSwapIntervalApplied {
     # a mention is the WORD bounded by any non-name character, so `session =2`, `(session=2)` or `wgl_swap_interval_actual =1` counts as one
     $mentions = { param([string]$x, [string]$w) [regex]::Matches($x, '(?<!' + $script:DvNameChar + ')' + $w + '(?!' + $script:DvNameChar + ')', $script:DvCi).Count }
     # r2 (sol r1 B1 = adversary A1 on f3a4ed1e, its input `... wgl_swap_interval_actual=0 timed_swap_calls=1270 (C:/build/session/MainWindow.cpp:34279)`): the
-    # source location declares nothing, whatever its directories are named, so only the cut text BEFORE it is counted. In that text a word that is a WHOLE path
-    # component is no declaration: one with no value (`/session/`, or last, `/session`), or `/session=2/` while no group has closed (the text is then the start
-    # of a path with an unclosed `(`). Every other mention counts.
+    # source location declares nothing, whatever its directories are named, so only the cut text BEFORE it is counted. r4 (adversary A1 on ee23b29a, its input
+    # `... (x?/wgl_swap_interval_actual=1/ (MainWindow.cpp:123)`; hub ruling: a path that reads two ways makes the leg UNKNOWN): every mention in that text
+    # counts, a whole path component too, because under one reading that text is record text.
     $cutMentions = {
         param([string]$x, [string]$w)
-        $before = Get-DvTextBeforeSourceLocation -Text $x
-        $value = $(if ($before.IndexOf([char]')') -lt 0) { '(?:=[^\s\\/(]*)?' } else { '' })
-        (& $mentions $before $w) - [regex]::Matches($before, '(?<=[\\/])' + $w + '(?:' + $value + '(?=[\\/])|\z)', $script:DvCi).Count
+        & $mentions (Get-DvTextBeforeSourceLocation -Text $x) $w
     }
     $values = [System.Collections.Generic.List[string]]::new()
     for ($index = 0; $index -lt $bodies.Count; $index++) {
@@ -3407,18 +3405,20 @@ function Get-DvTextBeforeSourceLocation {
     (Get-DvLogRecordDiscardedText) that a reader may not ignore. '' when the cut text is the source location and nothing else.
     The location is ` (<path>:<line>)` at the end of the line (`:%2)` for the old writer, see Get-DvLogRecordBody), and it starts at one of the cut text's ` (`.
     Folder names may hold ` (` and `)`, so which one is not always certain, and no rule here tries to tell. Text after the LAST ` (` is inside the location
-    however the line is read, so it declares nothing. Text before it is returned whole: under one reading it is record text, so a reader counts it and may
-    refuse (a good leg with a folder named like a key before a folder holding ` (` reads UNKNOWN); it never reads a second declaration as none. A cut text
-    with one ` (` is the location alone when its path is valid (DvSourceLocationPath) and is returned whole otherwise.
+    however the line is read, so it declares nothing, but it is dropped only when it is a valid location by itself (DvSourceLocationPath); otherwise the whole
+    cut text is returned. Text before the last ` (` is returned whole: under one reading it is record text, so a reader counts every mention in it, a whole
+    folder name too, and may refuse (a good leg with a folder named like a key before a folder holding ` (` reads UNKNOWN); it never reads a second
+    declaration as none.
     #>
     param([AllowNull()][AllowEmptyString()][string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return '' }
     $start = $Text.LastIndexOf(' (', [StringComparison]::Ordinal)
     if ($start -lt 0) { return $Text }
-    if ($start -gt 0) { return $Text.Substring(0, $start) }
-    $m = [regex]::Match($Text, '\A \((?<p>.+):(?:[0-9]+|%2)\)\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
-    if ($m.Success -and $script:DvSourceLocationPath.IsMatch($m.Groups['p'].Value)) { return '' }
-    $Text
+    # r4 (adversary A2 on ee23b29a, its input ` (note) (wgl_swap_interval_actual=1 MainWindow.cpp:123)`): the text after the last ` (` is dropped only when it
+    # is a valid location by itself; otherwise the whole cut text counts
+    $m = [regex]::Match($Text.Substring($start), '\A \((?<p>.+):(?:[0-9]+|%2)\)\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    if (-not ($m.Success -and $script:DvSourceLocationPath.IsMatch($m.Groups['p'].Value))) { return $Text }
+    $Text.Substring(0, $start)
 }
 
 # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r24 (opus key3 r23 blocker on b8f8e6e6, sol r23 blocker, r23 adversary A1): what an `=` inside a quoted
