@@ -1204,6 +1204,83 @@ class ThermalGateRunnerTests(unittest.TestCase):
         r = subprocess.run(a, capture_output=True, text=True, timeout=300, env=e)
         self.assertNotIn("-ThermalClockSeamFile is an offline test seam", r.stderr, r.stdout + r.stderr)
 
+    def _run_wrapped(self, args: list[str], env: dict, prefix: str, suffix: str = "", timeout: int = 300) -> subprocess.CompletedProcess:
+        # the runner invoked from a pwsh -Command so the test can set caller state (a lock, an alias, the PowerShell location) around it
+        i = args.index("-File")
+        cmd = prefix + " & '" + args[i + 1].replace("'", "''") + "' " + _ps_args(args[i + 2:]) + "; $c = $LASTEXITCODE; " + suffix + " exit $c"
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=timeout, env=env)
+
+    def test_virtual_thermal_clock_r2_adversary_a1_an_unreadable_script_is_production_and_an_absent_reference_refuses_the_seam(self) -> None:
+        # adversary-899ce200 A1: a byte-identical um-run copy whose bytes cannot be read (held with FileShare.None) was classed a stub, so -LeaseBudgetWindowSec 10799 passed. Unreadable
+        # is never proof of a stub: it counts as the production script (the caps hold). And under the seam a production probe or leg that is ABSENT proves nothing either: refused.
+        copy = self.case / "um-run-locked.ps1"
+        copy.write_bytes((DV.parent / "um-run.ps1").read_bytes())
+        args, e = self.batch_cmd([self.specs[0]], "-LeaseBudgetWindowSec", "10799")
+        args[args.index("-UmRunScript") + 1] = str(copy)
+        lock = str(copy).replace("'", "''")
+        r = self._run_wrapped(args, e, f"$h = [IO.File]::Open('{lock}', 'Open', 'ReadWrite', 'None'); try {{", "} finally { $h.Dispose() };")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEASE_CAP_RELAXED", r.stderr)
+        self._mirror_with_bad_sidecar()
+        clock = self.case / "thermal-clock.txt"
+        clock.write_text("1000", encoding="ascii")
+        (Path(self.runner).parent / "Wait-VenueQuiet.ps1").unlink()
+        r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(clock))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("-ThermalClockSeamFile is an offline test seam: it needs a stub -QuietScript and a stub -LegScript", r.stderr)
+
+    def test_virtual_thermal_clock_r2_adversary_a2_a_relative_script_path_names_one_file_to_the_check_and_the_child(self) -> None:
+        # adversary-899ce200 A2: the identity check read a relative -LegScript against the PowerShell location while the child leg was started from the native directory, so a stub was
+        # checked and a byte-identical production leg ran. Each script is resolved ONCE, against the PowerShell location, and that absolute path is what every check and child sees.
+        clock = self.case / "thermal-clock.txt"
+        clock.write_text("1000", encoding="ascii")
+        native = self.case / "native-cwd"
+        native.mkdir(parents=True, exist_ok=True)
+        args, e = self.batch_cmd([self.specs[0]], "-ThermalClockSeamFile", str(clock))
+        stub = Path(args[args.index("-LegScript") + 1])
+        (native / stub.name).write_bytes((DV / "Invoke-VenueLeg.ps1").read_bytes())
+        args[args.index("-LegScript") + 1] = ".\\" + stub.name
+        loc = str(stub.parent).replace("'", "''")
+        nat = str(native).replace("'", "''")
+        r = self._run_wrapped(args, e, f"Set-Location -LiteralPath '{loc}'; [Environment]::CurrentDirectory = '{nat}';")
+        self.assertNotIn("-ThermalClockSeamFile is an offline test seam", r.stderr, r.stdout + r.stderr)
+        self.assertIn(f"legScript={stub}", self.log(), "the logged (and launched) leg is the absolute stub path, resolved against the PowerShell location")
+        self.assertNotIn(str(native), self.log())
+
+    def test_virtual_thermal_clock_r2_adversary_a3_a_callers_alias_never_answers_the_identity_check(self) -> None:
+        # adversary-899ce200 A3: a caller's Set-Alias Test-IsProductionScript <a function returning $false> admitted the seam with the production scripts. Shown on a mirrored tree whose
+        # "production" um-run, probe and leg hold the stubs' bytes (so a RED run stays offline): the runner's own identity check answers, never the caller's alias.
+        self._mirror_with_bad_sidecar()
+        clock = self.case / "thermal-clock.txt"
+        clock.write_text("1000", encoding="ascii")
+        args, e = self.batch_cmd([self.specs[0]], "-ThermalClockSeamFile", str(clock))
+        dv = Path(self.runner).parent
+        for flag, prod in (("-UmRunScript", dv.parent / "um-run.ps1"), ("-QuietScript", dv / "Wait-VenueQuiet.ps1"), ("-LegScript", dv / "Invoke-VenueLeg.ps1")):
+            prod.write_bytes(Path(args[args.index(flag) + 1]).read_bytes())
+            args[args.index(flag) + 1] = str(prod)
+        r = self._run_wrapped(args, e, "function ReturnStub { $false }; Set-Alias Test-IsProductionScript ReturnStub;")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("-ThermalClockSeamFile is an offline test seam", r.stderr)
+
+    def test_virtual_thermal_clock_r2_adversary_a4_a_junction_or_hard_link_into_run_dir_is_inside_run_dir(self) -> None:
+        # adversary-899ce200 A4: the outside-RunDir check compared strings, so a clock reached through a junction to -RunDir, or a hard link (a second name) of a file in it, passed and the
+        # poll wrote virtual seconds into -RunDir. The check is on the physical path, the identity of every folder above the clock, and the clock's link count.
+        import os
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        inside = self.run_dir / "clock-inside.txt"
+        inside.write_text("1000", encoding="ascii")
+        junction = self.case / "run-alias"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(self.run_dir)], capture_output=True, text=True)
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        hard = self.case / "clock-hardlink.txt"
+        os.link(inside, hard)
+        for name, clock in (("junction", junction / "clock-inside.txt"), ("hard link", hard)):
+            with self.subTest(case=name):
+                r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(clock))
+                self.assertEqual(r.returncode, 2, f"{name}: " + r.stdout + r.stderr)
+                self.assertIn("-ThermalClockSeamFile must be outside -RunDir", r.stderr)
+        self.assertEqual(inside.read_text(encoding="ascii"), "1000", "nothing advanced the clock inside -RunDir")
+
     def test_virtual_thermal_clock_adversary_pass1_a4_a_callers_alias_never_replaces_the_runners_clock(self) -> None:
         # a caller scope that aliases the clock function to a constant 0 (and the sleep to Write-Output) must not freeze the production clock: with the seam omitted the runner reads the
         # Stopwatch off the function drive, so the 3 s stall after the first probe on cap 3 is still the typed skip with no cooling attempt (as in the negative control above)
