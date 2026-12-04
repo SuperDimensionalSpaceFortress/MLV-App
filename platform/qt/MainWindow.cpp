@@ -37273,10 +37273,10 @@ void MainWindow::refreshBadFrameIndicators( bool force )
 
 void MainWindow::drawFrameReady()
 {
-    // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: an atomic count read; does nothing unless the bad set or the cut changed.
-    refreshBadFrameIndicators( false );
     const GuiOtherBusyScope otherBusySpan( this, gui_present_gap::OtherBusySpan::DrawFrameReady );
     const PlaybackDueWakeDeferScope dueWakeDeferScope( this );   // FULLSCREEN-S1S2-PRESENT-GAP-1: never an advance inside a present
+    // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: an atomic count read; does nothing unless the bad set or the cut changed.
+    refreshBadFrameIndicators( false );
     // A frame that outlasted the drain bound presents on landing, never under the analysis.
     if( m_lookAssistPump.holdsPresentation() )
     {
