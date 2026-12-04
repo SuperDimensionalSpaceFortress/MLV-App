@@ -814,9 +814,12 @@ jobs:
           # test_ci_pipeline_part_budget.py prices every part against a stated budget.
           # Estimates, not bounds: the 240-second child bound below is what limits a shard.
           $partCount = 5
-          $part = [int]'${{ matrix.part }}'
-          # A dispatch of more or fewer jobs than the plan's parts, or a part number outside 1..$partCount, would leave shards unrun.
-          if ([int]'${{ strategy.job-total }}' -ne $partCount -or $part -lt 1 -or $part -gt $partCount) { throw "the part matrix dispatched ${{ strategy.job-total }} jobs and this is part $part, but the shard plan is split over $partCount parts" }
+          # A dispatch of more or fewer jobs than the plan's parts, a repeated part or one outside 1..$partCount would leave shards
+          # unrun. The raw part text is checked before any cast ('04' or 4.4 cast to [int] 4): it must be the canonical number of
+          # this job's own index + 1, so the jobs carry parts 1..$partCount exactly once each.
+          $partText = '${{ matrix.part }}'
+          if ($partText -cnotmatch '^[1-9][0-9]*\z' -or $partText -cne [string](1 + [int]'${{ strategy.job-index }}') -or [int]'${{ strategy.job-total }}' -ne $partCount -or [int]$partText -gt $partCount) { throw "the part matrix dispatched ${{ strategy.job-total }} jobs and job ${{ strategy.job-index }} carries part '$partText', but the shard plan runs parts 1..$partCount, one per job in order" }
+          $part = [int]$partText
           $weightTable = Get-Content -LiteralPath 'tools\testing\pipeline_test_weights.json' -Raw | ConvertFrom-Json -AsHashtable
           if ($weightTable.schema -ne 1 -or $weightTable.unit -ne 'milliseconds') { throw "pipeline test weights have an unexpected schema or unit" }
           $partLoad = @($weightTable.partSeedMillis | ForEach-Object { [long]$_ })

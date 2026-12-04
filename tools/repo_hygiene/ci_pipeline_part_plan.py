@@ -165,19 +165,67 @@ _OWNER_IF_SHAPE = re.compile(re.escape(OWNER_IF).replace(r"\{owner\}", r"([0-9]+
 # `strategy`, in any case and any line (comments and block scalars too), is a part reference.
 PART_REFERENCE = re.compile(r"(?i)\b(matrix|strategy)\b")
 STEP_IF_INDENT = "        if: "
-# Every line of the part job, other than an owner step's `if:`, that may reference the part: the
-# check name, the strategy block, the part number the pipeline step reads (its `if ($part -eq 2)`
-# legs are pinned by the step-body test), the dispatch check, and the artifact name. Each exactly once.
-OTHER_PART_REFERENCE_LINES: tuple[str, ...] = (
-    "name: Windows Product Oracles part ${{ matrix.part }}/{count}",
-    "strategy:",
-    "matrix:",
-    "$part = [int]'${{ matrix.part }}'",
-    "if ([int]'${{ strategy.job-total }}' -ne $partCount -or $part -lt 1 -or $part -gt $partCount) "
-    "{ throw \"the part matrix dispatched ${{ strategy.job-total }} jobs and this is part $part, "
-    "but the shard plan is split over $partCount parts\" }",
-    "name: windows-product-oracles-pipeline-crash-forensics-part-${{ matrix.part }}",
+PIPELINE_STEP = "Run pipeline_tests --check-golden (bounded shards)"
+UPLOAD_STEP = "Upload pipeline crash forensics"
+# Every line of the part job, other than an owner step's `if:`, that may reference the part, each at
+# ONE structural YAML position (adversary pass 3 A2: a copy in an unused env block scalar satisfied a
+# match anywhere while the real names lost the part). (where, exact line with its indentation):
+#   "job"      - the line right under the job id (the check name);
+#   "strategy" - the `strategy:` key and its `matrix:` key (strategy_block pins their contents);
+#   "pipeline" - a top-level statement of the pipeline step's run block: the raw part text and the
+#                dispatch guard (adversary pass 3 A3: '04' or 4.4 cast to [int] 4, so the raw text is
+#                compared with the job's own index + 1 before any cast; its `if ($part -eq 2)` legs are
+#                pinned by the step-body test);
+#   "upload"   - a direct key of the upload step's `with:` mapping (the artifact name).
+OTHER_PART_REFERENCE_LINES: tuple[tuple[str, str], ...] = (
+    ("job", "    name: Windows Product Oracles part ${{ matrix.part }}/{count}"),
+    ("strategy", "    strategy:"),
+    ("strategy", "      matrix:"),
+    ("pipeline", "          $partText = '${{ matrix.part }}'"),
+    (
+        "pipeline",
+        "          if ($partText -cnotmatch '^[1-9][0-9]*\\z' -or $partText -cne [string](1 + [int]'${{ strategy.job-index }}') "
+        "-or [int]'${{ strategy.job-total }}' -ne $partCount -or [int]$partText -gt $partCount) { throw \"the part matrix "
+        "dispatched ${{ strategy.job-total }} jobs and job ${{ strategy.job-index }} carries part '$partText', but the "
+        "shard plan runs parts 1..$partCount, one per job in order\" }",
+    ),
+    ("upload", "          name: windows-product-oracles-pipeline-crash-forensics-part-${{ matrix.part }}"),
 )
+
+# The distinctive work of each once-per-run step: text that must occur in exactly one code line of
+# the whole job, inside that step (adversary pass 3 A1: a copy of the parity step under a quoted name
+# and an ungated `if:` ran parity on every part). Compared lowercased with `/` read as `\`, since
+# Windows paths and environment names ignore case and either slash runs the same script.
+ONCE_PER_RUN_WORK: dict[str, tuple[str, ...]] = {
+    "Test screenshot fresh-render provenance gate": ("profiling\\test-gui-smoke-screenshot-provenance.ps1",),
+    "Test color-artifact scan capture-invalid contract": ("profiling\\test-gui-smoke-color-artifact-scan.ps1",),
+    "Build console_tests": ("console\\console_tests.pro",),
+    "Run console_tests --check-golden": ("console_tests.exe",),
+    "Display parity (software GL required, never skipped)": (
+        "mlvapp_require_display_parity_gl",
+        "gpupreviewprocessing.engineanchored*",
+    ),
+}
+
+
+def _yaml_scalar(text: str) -> str:
+    """The value of a one-line YAML scalar: quotes removed and escapes read, a plain scalar's ` #` comment dropped.
+
+    Adversary pass 3 A1: `- name: "Display parity ..."` is the same step name as the plain spelling.
+    A double-quoted value whose escapes JSON cannot read is returned with its quotes, so it matches no
+    owner name; ONCE_PER_RUN_WORK still catches the copy by its work.
+    """
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        try:
+            value = json.loads(text)
+        except ValueError:
+            return text
+        return value if isinstance(value, str) else text
+    if len(text) >= 2 and text[0] == text[-1] == "'":
+        return text[1:-1].replace("''", "'")
+    comment = re.search(r"\s#", text)
+    return text[: comment.start()].rstrip() if comment else text
 
 
 def _steps(part_job: str) -> list[tuple[str, int, list[str]]]:
@@ -190,8 +238,65 @@ def _steps(part_job: str) -> list[tuple[str, int, list[str]]]:
         body = lines[start:end]
         names = [line[len("      - name: ") :] for line in body[:1] if line.startswith("      - name: ")]
         names += [line[len("        name: ") :] for line in body[1:] if line.startswith("        name: ")]
-        steps.append((names[0] if names else f"<unnamed {number}>", start, body))
+        steps.append((_yaml_scalar(names[0]) if names else f"<unnamed {number}>", start, body))
     return steps
+
+
+def _normalized_code(line: str) -> str:
+    return line.lower().replace("/", "\\")
+
+
+def owned_work_problems(part_job: str) -> list[str]:
+    """Each owner step's distinctive work must sit in exactly one code line of the job, inside that step."""
+    lines = _job_lines(part_job)
+    owner_span: dict[str, range] = {}
+    for name, start, body in _steps(part_job):
+        if name in ONCE_PER_RUN_WORK and name not in owner_span:
+            owner_span[name] = range(start, start + len(body))
+    problems: list[str] = []
+    for name, markers in ONCE_PER_RUN_WORK.items():
+        for marker in markers:
+            hits = [i for i, line in enumerate(lines) if not _is_comment(line) and marker in _normalized_code(line)]
+            span = owner_span.get(name, range(0))
+            if len(hits) != 1 or hits[0] not in span:
+                problems.append(f"OWNED WORK {marker!r} of {name!r} found on {len(hits)} code lines, owner step span {span}")
+    return problems
+
+
+def _fixed_line_positions(part_job: str) -> dict[str, list[int]]:
+    """Line indices (into _job_lines) at each structural position OTHER_PART_REFERENCE_LINES names."""
+    lines = _job_lines(part_job)
+    positions: dict[str, list[int]] = {"job": [1] if len(lines) > 1 else [], "strategy": [], "pipeline": [], "upload": []}
+    strategy = [i for i, line in enumerate(lines) if line == "    strategy:"]
+    if len(strategy) == 1:
+        positions["strategy"].append(strategy[0])
+        for i in range(strategy[0] + 1, len(lines)):
+            if _is_comment(lines[i]):
+                continue
+            if not lines[i].startswith("     "):
+                break
+            if lines[i].startswith("      ") and not lines[i].startswith("       "):
+                positions["strategy"].append(i)
+    steps = _steps(part_job)
+    for name, start, body in steps:
+        if [step for step, _s, _b in steps].count(name) != 1:
+            continue
+        if name == PIPELINE_STEP:
+            run = next((k for k, line in enumerate(body) if line == "        run: |"), None)
+            if run is not None:
+                positions["pipeline"] += [
+                    start + k for k in range(run + 1, len(body))
+                    if body[k].startswith("          ") and not body[k].startswith("           ")
+                ]
+        elif name == UPLOAD_STEP and sum(line.startswith("        uses: actions/upload-artifact@") for line in body) == 1:
+            with_at = [k for k, line in enumerate(body) if line == "        with:"]
+            if len(with_at) == 1:
+                for k in range(with_at[0] + 1, len(body)):
+                    if not body[k].startswith("         "):
+                        break
+                    if body[k].startswith("          ") and not body[k].startswith("           "):
+                        positions["upload"].append(start + k)
+    return positions
 
 
 def _step_if(body: list[str]) -> str | None:
@@ -225,12 +330,23 @@ def once_per_run_owners(part_job: str) -> dict[str, int]:
 
 
 def stray_matrix_part_lines(part_job: str, part_count: int) -> list[str]:
-    """Lines referencing the part that are neither an owner step's `if:` key nor one of the fixed lines.
+    """Lines referencing the part that are neither an owner step's `if:` key nor a fixed line at its position.
 
     Adversary A3: a part-gated step outside the owner table, a part test inside a run body, or an
-    owner-shaped `if:` hidden in a block scalar gives a part work its seed does not price.
+    owner-shaped `if:` hidden in a block scalar gives a part work its seed does not price. A fixed
+    line counts only at its structural position with its exact indentation (pass 3 A2), and every
+    owner step's distinctive work sits once in the job, inside that step (pass 3 A1).
     """
-    allowed = [line.replace("{count}", str(part_count)) for line in OTHER_PART_REFERENCE_LINES]
+    lines = _job_lines(part_job)
+    positions = _fixed_line_positions(part_job)
+    fixed: dict[int, str] = {}
+    problems: list[str] = []
+    for where, template in OTHER_PART_REFERENCE_LINES:
+        expected = template.replace("{count}", str(part_count))
+        at = [i for i in positions[where] if lines[i] == expected]
+        if len(at) != 1:
+            problems.append(f"MISSING OR REPEATED at {where}: {expected.strip()}")
+        fixed.update((i, expected) for i in at)
     owner_if_lines = set()
     for name, start, body in _steps(part_job):
         if name in ONCE_PER_RUN_OWNERS:
@@ -239,16 +355,11 @@ def stray_matrix_part_lines(part_job: str, part_count: int) -> list[str]:
                     owner_if_lines.add(start + offset)
                     break
     stray: list[str] = []
-    found: list[str] = []
-    for index, line in enumerate(_job_lines(part_job)):
-        if not PART_REFERENCE.search(line) or index in owner_if_lines:
+    for index, line in enumerate(lines):
+        if not PART_REFERENCE.search(line) or index in owner_if_lines or index in fixed:
             continue
-        if line.strip() in allowed:
-            found.append(line.strip())
-        else:
-            stray.append(line.strip())
-    stray += [f"MISSING OR REPEATED: {line}" for line in allowed if found.count(line) != 1]
-    return stray
+        stray.append(line.strip())
+    return stray + problems + owned_work_problems(part_job)
 
 
 def assign_parts(shards: list[Shard], weights: dict, part_count: int) -> tuple[dict[str, int], list[int]]:
