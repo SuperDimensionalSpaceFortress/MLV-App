@@ -17,8 +17,10 @@ twins on ordinary NTFS.
 from __future__ import annotations
 
 import ctypes
+import datetime
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -614,8 +616,72 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
                 " [System.IO.File]::WriteAllText($DestinationPath, 'RUN A PACKET'); throw 'compression failed'")
         proc = self.package_with_race_in_the_packet_step(race, "-RunRoot", str(run), "-PacketPath", str(packet))
         self.assertIn("compression failed", proc.stdout + proc.stderr)
-        self.assertEqual(self.left_temp_named_in_the_failure(proc).read_text(encoding="utf-8"), "RUN A PACKET")
+        temp = self.left_temp_named_in_the_failure(proc)
+        self.assertEqual(temp.read_text(encoding="utf-8"), "RUN A PACKET")
         self.assertFalse(packet.exists())
+        # r5 (adversary 588021d6 A2): the cmdlet's own cleanup is not this run's to vouch for.
+        self.assertIn(f"Compress-Archive failed; it may have removed {temp}", proc.stdout)
+        self.assertNotIn("this run did not delete it", proc.stdout + proc.stderr)
+
+    # ---- r5 adversary 588021d6 A1-A2 -------------------------------------------------------------
+
+    def assert_link_packet_refused(self, link: Path, proc: subprocess.CompletedProcess) -> None:
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        failure = [line for line in proc.stdout.splitlines() if line.startswith("FAILURE=")]
+        self.assertEqual(len(failure), 1, out)
+        self.assertIn("Refusing to package", failure[0], out)
+        self.assertIn(f"the packet path {link} is a link", failure[0], out)
+        self.assertEqual(sorted(p.name for p in link.parent.iterdir() if p.name.startswith(".mlvapp-proof-packet-")), [], out)
+
+    def test_r5_a1_symbolic_link_packet_to_an_old_packet_is_refused_and_the_old_packet_kept(self) -> None:
+        # The adversary's exact layout. A host that cannot make a symbolic link FAILS this row.
+        run = self.make_run("run")
+        saved = self.tmp / "saved"
+        publish = self.tmp / "publish"
+        saved.mkdir()
+        publish.mkdir()
+        old = saved / "old.zip"
+        old.write_text("OLD PACKET", encoding="utf-8")
+        packet = publish / "packet.zip"
+        os.symlink(old, packet)
+        self.addCleanup(lambda: os.path.lexists(packet) and os.unlink(packet))
+        proc = self.package_with_race_in_the_packet_step("", "-RunRoot", str(run), "-PacketPath", str(packet))
+        self.assertTrue(old.exists(), "the old packet behind the link was deleted\n" + proc.stdout + proc.stderr)
+        self.assertEqual(old.read_text(encoding="utf-8"), "OLD PACKET", proc.stdout + proc.stderr)
+        self.assertTrue(packet.is_symlink(), proc.stdout + proc.stderr)
+        self.assert_link_packet_refused(packet, proc)
+
+    def test_r5_a1_directory_junction_packet_is_refused_and_its_target_kept(self) -> None:
+        run = self.make_run("run-junction-packet")
+        target = self.tmp / "target"
+        target.mkdir()
+        (target / "keep.txt").write_text("KEEP", encoding="utf-8")
+        packet = self.tmp / "packet.zip"
+        self.make_junction(packet, target)
+        proc = self.package_with_race_in_the_packet_step("", "-RunRoot", str(run), "-PacketPath", str(packet))
+        self.assert_link_packet_refused(packet, proc)
+        self.assertEqual((target / "keep.txt").read_text(encoding="utf-8"), "KEEP", proc.stdout + proc.stderr)
+        self.assertEqual([p.name for p in target.iterdir()], ["keep.txt"], proc.stdout + proc.stderr)
+
+    def test_r5_a2_real_compress_archive_failure_never_claims_the_temp_was_not_deleted(self) -> None:
+        # A payload dated past the ZIP range (1980-2107) makes the real cmdlet throw mid-archive.
+        run = self.make_run("run-2108")
+        payload = run / "payload.bin"
+        payload.write_text("PAYLOAD", encoding="utf-8")
+        # Local time: the cmdlet copies the local LastWriteTime (a UTC 2108-01-01 is 2107 west of UTC).
+        when = datetime.datetime(2108, 1, 1, 12).timestamp()
+        os.utime(payload, (when, when))
+        packet = self.tmp / "packet.zip"
+        proc = self.package_with_race_in_the_packet_step("", "-RunRoot", str(run), "-PacketPath", str(packet))
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        failure = [line for line in proc.stdout.splitlines() if line.startswith("FAILURE=")]
+        self.assertEqual(len(failure), 1, out)
+        self.assertRegex(failure[0], r"Compress-Archive failed; it may have removed "
+                         + re.escape(str(self.tmp)) + r"\\\.mlvapp-proof-packet-[0-9a-f]{32}\.zip", out)
+        self.assertNotIn("this run did not delete it", out)
+        self.assertFalse(packet.exists(), out)
 
     def test_r4_own_temp_archive_that_cannot_be_deleted_is_left_and_named(self) -> None:
         # A read-only file cannot be deleted through its handle, and the publish is refused because

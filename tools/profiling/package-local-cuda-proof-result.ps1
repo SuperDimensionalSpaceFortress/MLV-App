@@ -194,8 +194,19 @@ public static class MlvProofPathIdentity {
     // r3 (adversary 7888b239 A1/A2): GENERIC_READ|DELETE, share READ only. While held, no other
     // process writes, renames, replaces or deletes the file; this run reads it, renames it and
     // deletes it through THIS handle, so no step re-resolves a name another process can re-point.
+    // r5 (adversary 588021d6 A1): FILE_FLAG_OPEN_REPARSE_POINT, so a link at the name is held itself, never its target.
     public static SafeFileHandle HoldFile(string path) {
-        return CreateFileW(path, 0x80010000, 1, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        return CreateFileW(path, 0x80010000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+    }
+    // GENERIC_READ, share read|delete, no-follow; BACKUP_SEMANTICS so a junction or folder opens too.
+    public static SafeFileHandle HoldOldPacket(string path) {
+        return CreateFileW(path, 0x80000000, 5, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+    }
+    // The attributes read from the held handle; -1 when unreadable.
+    public static long HandleAttributes(SafeFileHandle h) {
+        ByHandleInfo i;
+        if (h.IsInvalid || !GetFileInformationByHandle(h, out i)) { return -1; }
+        return i.Attributes;
     }
     public static string HandleIdentity(SafeFileHandle h) {
         ByHandleInfo i;
@@ -414,14 +425,24 @@ Assert-DistinctProofPaths -Paths $proofPaths
 # id is never reused; it shares read and delete, so a packet inside the run root can still be read.
 $packetOldHold = $null
 if (-not $packetDefaulted -and -not $DryRun) {
-    try {
-        $packetOldHold = [System.IO.File]::Open($packetFullPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'Read, Delete')
-        $script:proofHolds.Add($packetOldHold)
-    }
-    catch {
-        if (Test-Path -LiteralPath $packetFullPath) {
+    # r5 (adversary 588021d6 A1, hub ruling): the name is opened WITHOUT following a link and the
+    # reparse attribute is read from that held handle, so a link of any kind at the packet path is
+    # refused before anything is opened for delete. A link in a parent folder is not checked here.
+    Initialize-PathIdentityType
+    $packetOldHandle = [MlvProofPathIdentity]::HoldOldPacket($packetFullPath)
+    if (-not $packetOldHandle.IsInvalid) {
+        $script:proofHolds.Add($packetOldHandle)
+        $packetOldAttributes = [MlvProofPathIdentity]::HandleAttributes($packetOldHandle)
+        if ($packetOldAttributes -ne -1 -and ($packetOldAttributes -band 0x400)) {
+            throw "Refusing to package: the packet path $packetFullPath is a link (symbolic link, junction or other reparse point); it is not replaced."
+        }
+        if ($packetOldAttributes -eq -1 -or ($packetOldAttributes -band 0x10)) {
             throw "Refusing to package: cannot hold the existing packet $packetFullPath to replace it."
         }
+        $packetOldHold = $packetOldHandle
+    }
+    elseif (Test-Path -LiteralPath $packetFullPath) {
+        throw "Refusing to package: cannot hold the existing packet $packetFullPath to replace it."
     }
 }
 
@@ -595,7 +616,7 @@ if ((Test-Path -LiteralPath $packetFullPath) -and -not $packetReplaceable) {
 }
 # r3 (adversary 7888b239 A1): the name in the held directory must still be the packet held since
 # the check (a junction moved meanwhile names another run's packet).
-if ($packetReplaceable -and ([MlvProofPathIdentity]::Identity($packetFullPath) -ne [MlvProofPathIdentity]::HandleIdentity($packetOldHold.SafeFileHandle))) {
+if ($packetReplaceable -and ([MlvProofPathIdentity]::Identity($packetFullPath) -ne [MlvProofPathIdentity]::HandleIdentity($packetOldHold))) {
     throw $packetRefusal
 }
 $manifest["status"] = "created"
@@ -611,8 +632,10 @@ $manifestHold = [System.IO.File]::Open($manifestPath, [System.IO.FileMode]::Open
 $packetHold = $null
 $packetOwnId = $null
 $packetPublished = $false
+$compressFailed = $false
 try {
-    Compress-Archive -Path (Join-Path $runRootResolved "*") -DestinationPath $packetTemp
+    try { Compress-Archive -Path (Join-Path $runRootResolved "*") -DestinationPath $packetTemp }
+    catch { $compressFailed = $true; throw }
     # r3 (adversary 7888b239 A2): from here the archive is held (no other writer, rename or delete),
     # and what is held must be THIS run's archive: every entry is a run-root file the manifest
     # lists, with the same SHA-256, plus the manifest itself. A file changed in the gap between
@@ -676,7 +699,7 @@ try {
         $packetOldDelete = [MlvProofPathIdentity]::HoldFile($packetFullPath)
         $script:proofHolds.Add($packetOldDelete)
         $packetOldId = [MlvProofPathIdentity]::HandleIdentity($packetOldDelete)
-        if (-not $packetOldId -or $packetOldId -ne [MlvProofPathIdentity]::HandleIdentity($packetOldHold.SafeFileHandle)) {
+        if (-not $packetOldId -or $packetOldId -ne [MlvProofPathIdentity]::HandleIdentity($packetOldHold)) {
             throw $packetRefusal
         }
         $packetAttributes = [System.IO.File]::GetAttributes($packetFullPath)
@@ -708,6 +731,11 @@ catch {
         try { [MlvProofPathIdentity]::MarkDelete($packetHold) } catch { $packetOwnId = $null }
     }
     if ($packetOwnId) { throw $packetFailure }
+    # r5 (adversary 588021d6 A2, ACCEPTED pre-existing cmdlet window): a failing Compress-Archive
+    # deletes its own unfinished output BY NAME (master does the same), so this run never vouches for it.
+    if ($compressFailed) {
+        throw "$($packetFailure.Exception.Message) Compress-Archive failed; it may have removed $packetTemp. A temporary archive may be left at $packetTemp."
+    }
     throw "$($packetFailure.Exception.Message) A temporary archive may be left at $packetTemp; this run did not delete it."
 }
 finally {
