@@ -5917,6 +5917,30 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertTrue(got["late"].startswith("False|"), f"an answer past the bound confirms nothing: {got}")
         self.assertTrue(got["zero"].startswith("False|"), got)
 
+    def test_job_r6_no_read_starts_after_the_wait_allowance_is_spent(self) -> None:
+        """r6 (adversary A1 on 1c6031d9): the clock is read before EVERY job read, so no membership or list read starts once -WaitMs is spent. A zero allowance reads nothing; a membership read
+        that returns past the bound starts no list read; a list read that starts inside the bound and ends past it is still not believed. Each case counts the reader calls."""
+        got = self.snapshot_and_wait(
+            "$me = [int64]$PID; $o = [ordered]@{}\n"
+            "$good = [pscustomobject]@{ ok = $true; error = $null; closed = $false; selfPid = $me; handle = 'h' }\n"
+            "$run = { param($Ms, $Pids, $Root) $global:rootCalls = 0; $global:pidCalls = 0\n"
+            "  $r = Wait-AttrCudaProcessJobEmpty -Job $good -RootHandle 'r' -WaitMs $Ms -ReadPids { $global:pidCalls++; & $Pids } -RootInJob { $global:rootCalls++; & $Root }\n"
+            "  \"$($r.confirmed)|$(@($r.survivors) -join ',')|$($r.error)|root=$($global:rootCalls)|pids=$($global:pidCalls)\" }\n"
+            "$o['zero'] = & $run 0 { $me } { $true }\n"
+            "$o['zeroSurvivor'] = & $run 0 { $me; [int64]70001 } { $true }\n"
+            "$o['rootLate'] = & $run 50 { $me } { [Threading.Thread]::Sleep(200); $true }\n"
+            "$o['listLate'] = & $run 50 { [Threading.Thread]::Sleep(200); $me } { $true }\n"
+            "$global:n = 0; $o['survivorLate'] = & $run 400 { $global:n++; if ($global:n -eq 2) { [Threading.Thread]::Sleep(600) }; $me; [int64]70001 } { $true }\n"
+            "$o['inTime'] = & $run 2000 { $me } { $true }\n"
+            "$o | ConvertTo-Json -Compress", timeout=180)
+        self.assertEqual(got["zero"], "False||deadline-exceeded|root=0|pids=0", got)
+        self.assertEqual(got["zeroSurvivor"], "False||deadline-exceeded|root=0|pids=0", got)
+        self.assertEqual(got["rootLate"], "False||deadline-exceeded|root=1|pids=0", got)
+        self.assertEqual(got["listLate"], "False||deadline-exceeded|root=1|pids=1", got)
+        # the second list read starts inside the bound and ends past it: its survivor is reported, and no third read starts
+        self.assertEqual(got["survivorLate"], "False|70001|survivors|root=1|pids=2", got)
+        self.assertEqual(got["inTime"], "True|||root=1|pids=1", got)
+
     def test_job_r4_real_host_an_orphan_stays_listed_and_an_outside_process_never_is(self) -> None:
         """r4, real job, no app and no clip: the harness enters its job, starts a root whose child starts an orphan (its parent exits), and reads the job. The orphan is listed and the kill is
         unconfirmed until it is gone; a process started before the job was entered is never listed, and as a root it is 'root-not-in-job'; Close is idempotent. r5: every process is held as an

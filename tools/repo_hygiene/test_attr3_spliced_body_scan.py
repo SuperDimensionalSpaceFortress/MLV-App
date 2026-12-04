@@ -382,7 +382,8 @@ _allow("Enter-AttrCudaProcessJob",
 _allow("Wait-AttrCudaProcessJobEmpty",
        "reads whether the root is in the job and which processes the job lists, or a test seam's stand-in for either, and calls the pure $answer builder; sleeps between reads",
        ("R4", "AttrCudaWin32.ProcessJobNative1::Contains", 1), ("R4", "AttrCudaWin32.ProcessJobNative1::ListedPids", 1), ("R3", "& $ReadPids", 1), ("R3", "& $RootInJob", 1),
-       ("R3", "& $answer", 7), ("R4", "System.Threading.Thread::Sleep", 1))
+       ("R3", "& $answer", 9), ("R4", "System.Threading.Thread::Sleep", 1))
+# r6 (adversary A1 on 1c6031d9): 9 $answer calls = the 7 above plus the two deadline returns read before a job read starts (before the membership read, and at the top of each list read).
 _allow("Close-AttrCudaProcessJob", "sets the job record's own in-memory closed flag after disposing its handle; no file, process or registry access",
        ("R5", "$Job.closed", 1))
 # Open opens a SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION handle per listed pid (Open twice: the pin, and the reopen block that disposes at once), reads its creation FILETIME

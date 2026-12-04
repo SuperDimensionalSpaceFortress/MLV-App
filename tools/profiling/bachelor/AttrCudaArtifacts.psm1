@@ -5230,10 +5230,14 @@ function Wait-AttrCudaProcessJobEmpty {
         $usable = ($null -ne $jp) -and ($null -ne $jp['ok']) -and ($jp['ok'].Value -is [bool]) -and $jp['ok'].Value -and ($null -ne $jp['closed']) -and ($jp['closed'].Value -is [bool]) -and (-not $jp['closed'].Value) -and ($null -ne $jp['handle']) -and ($null -ne $jp['handle'].Value) -and ($null -ne $jp['selfPid']) -and ($jp['selfPid'].Value -is [long]) -and ($jp['selfPid'].Value -eq [int64]$PID)
         if (-not $usable) { return (& $answer $false @() 'job-unavailable') }
         $jobHandle = $jp['handle'].Value
+        # r6 (adversary A1 on 1c6031d9): the clock is read before EVERY job read, so no read starts once -WaitMs is spent (a zero allowance reads nothing; a read that started inside the
+        # bound and ended past it is still not believed, below)
+        if ($watch.Elapsed.TotalMilliseconds -ge $WaitMs) { return (& $answer $false @() 'deadline-exceeded') }
         $rootRead = @(try { if ($null -ne $RootInJob) { & $RootInJob } else { [AttrCudaWin32.ProcessJobNative1]::Contains($jobHandle, $RootHandle) } } catch { 'unreadable' })
         if ($rootRead.Count -ne 1 -or -not ($rootRead[0] -is [bool]) -or -not $rootRead[0]) { return (& $answer $false @() 'root-not-in-job') }
         $left = @()
         while ($true) {
+            if ($watch.Elapsed.TotalMilliseconds -ge $WaitMs) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
             $listed = @(try { if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative1]::ListedPids($jobHandle) } } catch { 'unreadable' })
             $late = $watch.Elapsed.TotalMilliseconds -gt $WaitMs
             $readable = ($listed.Count -gt 0) -and (@($listed | Where-Object { -not ($_ -is [long]) }).Count -eq 0) -and (@($listed | Where-Object { $_ -is [long] -and $_ -eq [int64]$PID }).Count -eq 1)
