@@ -275,9 +275,40 @@ TEST(DebayerAdvisorWiring, TheGuiCallerScanSkipsEveryQmakeOutputFolder)
         QStringLiteral("release/qrc_DebayerAdvisor.cpp"), QStringLiteral("debug/moc_Caller.cpp"),
         QStringLiteral("build-x/qrc_DebayerAdvisor.cpp") };
     for (const QString & rel : generated) ASSERT_TRUE(plant(rel, names));
+    // build-x is a qmake shadow build: qmake writes .qmake.stash at the top of every build folder it configures.
+    ASSERT_TRUE(plant(QStringLiteral("build-x/.qmake.stash"), QByteArray("QMAKE_CXX.COMPILER_MACROS =\n")));
     int scanned = 0;
     const QStringList naming = sourcesNamingTheAdvisor(root, &scanned);
     ASSERT_EQ(std::string("MLVApp.pro,dialogs/Caller.cpp,main.cpp"), naming.join(QLatin1Char(',')).toStdString());
+}
+
+// r6 (adversary A1, pass 2 on eed6e634): every top-level folder whose name started with "build" was skipped as build
+// output, so a source folder such as buildExtras/ (or build-tools/), listed in MLVApp.pro SOURCES, could hold a caller
+// the scan never read. A shadow build is known by the .qmake.stash qmake writes at its top, not by its name. Control:
+// a build-* folder that does hold a .qmake.stash is still skipped.
+TEST(DebayerAdvisorWiring, TheGuiCallerScanReadsASourceFolderWhoseNameStartsWithBuild)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString root = dir.path();
+    const QByteArray names("// DebayerAdvisor\n");
+    const auto plant = [&root](const QString & rel, const QByteArray & text) -> bool {
+        const QString path = root + QLatin1Char('/') + rel;
+        if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly)) return false;
+        return file.write(text) == text.size();
+    };
+    ASSERT_TRUE(plant(QStringLiteral("main.cpp"), names));
+    ASSERT_TRUE(plant(QStringLiteral("MLVApp.pro"), names));
+    ASSERT_TRUE(plant(QStringLiteral("buildExtras/Caller.cpp"), names));
+    ASSERT_TRUE(plant(QStringLiteral("build-tools/Helper.cpp"), names));
+    ASSERT_TRUE(plant(QStringLiteral("build-x/.qmake.stash"), QByteArray("QMAKE_CXX.COMPILER_MACROS =\n")));
+    ASSERT_TRUE(plant(QStringLiteral("build-x/release/qrc_DebayerAdvisor.cpp"), names));
+    int scanned = 0;
+    const QStringList naming = sourcesNamingTheAdvisor(root, &scanned);
+    ASSERT_EQ(std::string("MLVApp.pro,build-tools/Helper.cpp,buildExtras/Caller.cpp,main.cpp"),
+              naming.join(QLatin1Char(',')).toStdString());
 }
 
 // r6 (adversary A2): a source file the scan cannot open (another process holding it with a sharing mode that denies
