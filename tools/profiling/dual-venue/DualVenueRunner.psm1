@@ -3399,8 +3399,9 @@ function Get-DvLogRecordDiscardedText {
 # `\\?\Volume{...}\`), `\\.\`, either slash in its separators (Win32 reads `//?/` and `//./` as device paths), or the NT `\??\`. Its `?` and the drive's `:`
 # are the only such characters allowed, and only there; the rest of the path follows the same rule as any other.
 # r5 (adversary A1 on 3436efeb, its input `(session(x)/MainWindow.cpp:34279)`): a first directory or bare file name may hold `(` and `)` (a legal name
-# character); only a first name that holds `=` together with whitespace or a parenthesis (record text, never a plain location) is refused.
-$script:DvSourceLocationPath = [regex]::new('\A(?:(?:[\\/]{2}[?.][\\/]|\\\?\?\\)(?:[A-Za-z]:[\\/])?|[A-Za-z]:[\\/]|[\\/]|[^\s:()\\/"<>|*?\x00-\x1f]+[\\/]|[^=:\\/"<>|*?\x00-\x1f]+[\\/]|[^\s=:\\/"<>|*?\x00-\x1f]+\.[A-Za-z]+\z)[^:"<>|*?\x00-\x1f]*\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+# character); only a first name that holds `=` together with whitespace or a parenthesis (record text, never a plain location) is refused. (adversary A1
+# on f35a346d, its input `(my session(x).cpp:34279)`): a bare file name follows the same rule as a first directory.
+$script:DvSourceLocationPath = [regex]::new('\A(?:(?:[\\/]{2}[?.][\\/]|\\\?\?\\)(?:[A-Za-z]:[\\/])?|[A-Za-z]:[\\/]|[\\/]|[^\s:()\\/"<>|*?\x00-\x1f]+(?:[\\/]|\.[A-Za-z]+\z)|[^=:\\/"<>|*?\x00-\x1f]+(?:[\\/]|\.[A-Za-z]+\z))[^:"<>|*?\x00-\x1f]*\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
 
 function Get-DvTextBeforeSourceLocation {
     <#
