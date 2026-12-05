@@ -2168,8 +2168,9 @@ QStringList helpersCalledBeforeTheirDeclaration(const QString &source, bool wind
     enum { On, Off, Unknown };
     QList<int> blocks;
     QHash<QString, int> firstCall, firstDeclaration;
-    /* r9 (adversary bfd76849 A2): a parenthesized name, (late)(1), is a call too */
-    const QRegularExpression call(QStringLiteral("\\b([A-Za-z_]\\w*)\\)?\\s*\\("));
+    /* r9 (adversary bfd76849 A2): a parenthesized name, (late)(1), is a call too; r11 (adversary 4a99a657 A4): so is a
+     * name in any number of parentheses, ((late))(1) */
+    const QRegularExpression call(QStringLiteral("\\b([A-Za-z_]\\w*)(?:\\s*\\))*\\s*\\("));
     const QRegularExpression declaration(QStringLiteral("^static\\b[^=;{(]*?\\b([A-Za-z_]\\w*)\\s*\\("));
     const QStringList lines = code.split(QLatin1Char('\n'));
     bool continued = false;
@@ -2235,6 +2236,10 @@ TEST(CdngSequenceExport, EveryStaticHelperOfTheDngWriterIsDeclaredBeforeItsFirst
     ASSERT_EQ(1, (int)helpersCalledBeforeTheirDeclaration(indented, true).size());
     const QString parenthesized = QStringLiteral("int a(void) { return (late)(1); }\nstatic int late(int x) { return x; }\n");
     ASSERT_EQ(1, (int)helpersCalledBeforeTheirDeclaration(parenthesized, false).size());
+    /* r11 (adversary 4a99a657 A4): RED at 4a99a657 (the regex allowed one closing parenthesis): 0 found */
+    const QString doubled = QStringLiteral("int a(void) { return ((late))(1); }\nstatic int late(int x) { return x; }\n");
+    ASSERT_EQ(1, (int)helpersCalledBeforeTheirDeclaration(doubled, false).size());
+    ASSERT_EQ(1, (int)helpersCalledBeforeTheirDeclaration(doubled, true).size());
 
     QFile file(repo_file_path(QStringLiteral("src/dng/dng.c")));
     ASSERT_TRUE(file.open(QIODevice::ReadOnly));
