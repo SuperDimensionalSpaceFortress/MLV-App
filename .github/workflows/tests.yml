@@ -758,6 +758,8 @@ jobs:
       # part 3 carries); more seeds than parts, none, or a seed that is not a whole number stop. Every seed and
       # weight is capped at the 3,600,000 ms job cap, as ci_pipeline_part_plan.MAX_MILLIS caps it: the part
       # loads add them up as [long], and one Int64-max seed padded to every part overflowed them to Double.
+      # The weights are read with get_Values(), not .Values, which a test named Values would answer, and the
+      # default is checked as one item (@(,$x)), so a list default cannot flatten into the checked list.
       - name: Run pipeline_tests --check-golden (bounded shards)
         if: needs.protected-check-route.outputs.product == 'true'
         run: |
@@ -835,7 +837,7 @@ jobs:
           $weightTable = Get-Content -LiteralPath 'tools\testing\pipeline_test_weights.json' -Raw | ConvertFrom-Json -AsHashtable
           if ($weightTable.schema -ne 1 -or $weightTable.unit -ne 'milliseconds') { throw "pipeline test weights have an unexpected schema or unit" }
           if ($weightTable.partSeedMillis -isnot [array] -or @($weightTable.partSeedMillis | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 -or $_ -gt 3600000 }).Count -ne 0) { throw "pipeline part seeds must be a list of whole milliseconds from 0 to 3600000" }
-          if ($weightTable.testMillis -isnot [System.Collections.IDictionary] -or @(@($weightTable.defaultTestMillis) + @($weightTable.testMillis.Values) | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 -or $_ -gt 3600000 }).Count -ne 0) { throw "pipeline test weights must be whole milliseconds from 0 to 3600000" }
+          if ($weightTable.testMillis -isnot [System.Collections.IDictionary] -or @(@(,$weightTable.defaultTestMillis) + @($weightTable.testMillis.get_Values()) | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 -or $_ -gt 3600000 }).Count -ne 0) { throw "pipeline test weights must be whole milliseconds from 0 to 3600000" }
           $partLoad = @($weightTable.partSeedMillis | ForEach-Object { [long]$_ })
           if ($partLoad.Count -lt 1 -or $partLoad.Count -gt $partCount) { throw "pipeline part seeds must have one entry per part, or fewer to extend with the last (seeds=$($partLoad.Count) parts=$partCount)" }
           if ($partLoad.Count -lt $partCount) { Write-Output ("pipeline part seeds padded seeds={0} parts={1}" -f $partLoad.Count, $partCount) }

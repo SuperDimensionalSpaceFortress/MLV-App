@@ -146,7 +146,7 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "if ($weightTable.schema -ne 1 -or $weightTable.unit -ne 'milliseconds') { throw \"pipeline test weights have an unexpected schema or unit\" }",
     "if ($weightTable.partSeedMillis -isnot [array] -or @($weightTable.partSeedMillis | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 -or $_ -gt "
     f"{plan.MAX_MILLIS} }}).Count -ne 0) {{ throw \"pipeline part seeds must be a list of whole milliseconds from 0 to {plan.MAX_MILLIS}\" }}",
-    "if ($weightTable.testMillis -isnot [System.Collections.IDictionary] -or @(@($weightTable.defaultTestMillis) + @($weightTable.testMillis.Values) | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 -or $_ -gt "
+    "if ($weightTable.testMillis -isnot [System.Collections.IDictionary] -or @(@(,$weightTable.defaultTestMillis) + @($weightTable.testMillis.get_Values()) | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 -or $_ -gt "
     f"{plan.MAX_MILLIS} }}).Count -ne 0) {{ throw \"pipeline test weights must be whole milliseconds from 0 to {plan.MAX_MILLIS}\" }}",
     "$partLoad = @($weightTable.partSeedMillis | ForEach-Object { [long]$_ })",
     "if ($partLoad.Count -lt 1 -or $partLoad.Count -gt $partCount) { throw \"pipeline part seeds must have one entry per part, or fewer to extend with the last (seeds=$($partLoad.Count) parts=$partCount)\" }",
@@ -1468,40 +1468,203 @@ class PartSeedHeadSkewTests(unittest.TestCase):
 MAX_EXPRESSION_LENGTH = 21000
 EXPRESSION_OPEN = "${{"
 EXPRESSION_CLOSE = "}}"
-_BLOCK_SCALAR_KEY = re.compile(r"^(?P<indent>[ -]*)[A-Za-z0-9_-]+:[ \t]+[|>][-+0-9]*[ \t]*(?:#.*)?$")
+# r3 (adversary-ff1c7b97.json A3-A5): every scalar is measured, not only `key: |` blocks: plain, '...' and "..."
+# values (over several lines too), quoted keys, sequence items, an indentation indicator and keep chomping. An
+# expression ends at the first `}}` outside an Actions '...' string, a scalar that is one expression and nothing
+# else is that expression (no format() around it), and lengths are UTF-16 code units, which GitHub's .NET counts.
+_KEY_VALUE = re.compile(
+    r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s'"#{}\[\],|>&*!%@`][^#]*?)[ \t]*:(?:[ \t]+(?P<value>.*)|[ \t]*)$"""
+)
+_BLOCK_HEADER = re.compile(r"^[|>](?:(?P<i1>[1-9])(?P<c1>[-+])?|(?P<c2>[-+])(?P<i2>[1-9])?)?[ \t]*(?:#.*)?$")
+_NODE_PROPERTIES = re.compile(r"^(?:[&!]\S*[ \t]+)+")
+_DOUBLE_QUOTED_ESCAPES = {
+    "0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r",
+    "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", "N": "\x85", "_": "\xa0", "L": " ", "P": " ",
+}
 
 
-def _block_scalars(text: str) -> Iterator[tuple[int, str]]:
-    """(1-based line of the key, value) for each `key: |` / `key: >` block scalar, read as literal (an upper bound for `>`)."""
-    lines = _ps_lines(text)
+def _utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _fold(pieces: list[str], escapes: bool) -> str:
+    """YAML flow folding: a line break between text is one space, each empty line one newline."""
+    result = pieces[0]
+    pending = 0
+    for number, piece in enumerate(pieces[1:], 1):
+        last = number == len(pieces) - 1
+        trailing = len(result) - len(result.rstrip("\\"))
+        if escapes and pending == 0 and trailing % 2 == 1:
+            result = result[:-1] + piece.lstrip(" \t")  # an escaped line break joins with nothing
+            continue
+        text = piece.lstrip(" \t") if last else piece.strip(" \t")
+        if not text and not last:
+            pending += 1
+            continue
+        result = result.rstrip(" \t") + ("\n" * pending if pending else " ") + text
+        pending = 0
+    return result
+
+
+def _unescape(raw: str) -> str:
+    out: list[str] = []
     index = 0
-    while index < len(lines):
-        if not _BLOCK_SCALAR_KEY.match(lines[index]):
+    while index < len(raw):
+        char = raw[index]
+        if char != "\\":
+            out.append(char)
             index += 1
             continue
-        key_line = index
-        key_column = len(lines[index]) - len(lines[index].lstrip(" -"))
-        index += 1
-        content_indent: int | None = None
-        body: list[str] = []
-        while index < len(lines):
-            line = lines[index]
-            if not line.strip(" "):
-                body.append("")
-                index += 1
+        code = raw[index + 1 : index + 2]
+        width = {"x": 2, "u": 4, "U": 8}.get(code)
+        if width:
+            out.append(chr(int(raw[index + 2 : index + 2 + width], 16)))
+            index += 2 + width
+        elif code in _DOUBLE_QUOTED_ESCAPES:
+            out.append(_DOUBLE_QUOTED_ESCAPES[code])
+            index += 2
+        else:
+            raise ValueError(f"invalid escape {raw[index:index + 2]!r} in a double-quoted scalar")
+    return "".join(out)
+
+
+def _closing_quote(text: str, quote: str) -> int | None:
+    index = 0
+    while index < len(text):
+        if quote == '"' and text[index] == "\\":
+            index += 2
+            continue
+        if text[index] == quote:
+            if quote == "'" and text[index + 1 : index + 2] == "'":
+                index += 2
                 continue
-            indent = len(line) - len(line.lstrip(" "))
-            if content_indent is None:
-                if indent <= key_column:
-                    break
-                content_indent = indent
-            if indent < content_indent:
-                break
-            body.append(line[content_indent:])
+            return index
+        index += 1
+    return None
+
+
+def _quoted_value(lines: list[str], index: int, first: str) -> tuple[str, int]:
+    quote = first[0]
+    pieces = [first[1:]]
+    while (end := _closing_quote(pieces[-1], quote)) is None:
+        if index >= len(lines):
+            raise ValueError("unclosed quoted scalar")
+        pieces.append(lines[index])
+        index += 1
+    pieces[-1] = pieces[-1][:end]
+    if quote == "'":
+        return _fold(pieces, escapes=False).replace("''", "'"), index
+    return _unescape(_fold(pieces, escapes=True)), index
+
+
+def _cut_comment(text: str) -> str:
+    found = re.search(r"[ \t]#", text)
+    return text[: found.start()].rstrip(" \t") if found else text
+
+
+def _plain_value(lines: list[str], index: int, first: str, parent: int, comments: bool) -> tuple[str, int]:
+    """A plain scalar (or a flow collection, read whole as an upper bound) and its more-indented continuation lines."""
+    head = _cut_comment(first) if comments else first
+    pieces = [head]
+    ended = head != first
+    while not ended and index < len(lines):
+        line = lines[index]
+        text = line.strip(" \t")
+        if text and (_indent(line) <= parent or (comments and text.startswith("#"))):
+            break
+        cut = _cut_comment(text) if comments else text
+        pieces.append(cut)
+        index += 1
+        ended = cut != text
+    while len(pieces) > 1 and pieces[-1] == "":
+        pieces.pop()
+    pieces.append("")  # _fold strips every piece but the last
+    return _fold(pieces, escapes=False).rstrip(" \t"), index
+
+
+def _block_value(lines: list[str], index: int, header: str, parent: int) -> tuple[str, int]:
+    found = _BLOCK_HEADER.match(header)
+    assert found is not None
+    indicator = found.group("i1") or found.group("i2")
+    chomp = found.group("c1") or found.group("c2") or ""
+    content = parent + int(indicator) if indicator else None
+    body: list[str] = []
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip(" "):
+            body.append(line[content:] if content is not None else "")
             index += 1
-        while body and body[-1] == "":
-            body.pop()
-        yield key_line + 1, "\n".join(body) + "\n" if body else ""
+            continue
+        if content is None:
+            if _indent(line) <= parent:
+                break
+            content = _indent(line)
+        if _indent(line) < content:
+            break
+        body.append(line[content:])
+        index += 1
+    trailing = 0
+    while body and body[-1] == "":
+        body.pop()
+        trailing += 1
+    text = "\n".join(body)
+    if chomp == "-":
+        return text, index
+    if chomp == "+":
+        return text + ("\n" if body else "") + "\n" * trailing, index
+    return (text + "\n" if body else ""), index
+
+
+def _workflow_scalars(text: str) -> Iterator[tuple[int, str]]:
+    """(1-based line, value) for every scalar of a workflow, decoded as YAML decodes it (`>` read as `|`, an upper bound)."""
+    lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+    if lines and lines[-1] == "":
+        lines.pop()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        start = index
+        index += 1
+        stripped = line.strip(" \t")
+        if not stripped or stripped.startswith(("#", "%")) or stripped in ("---", "..."):
+            continue
+        column = parent = _indent(line)
+        rest = line[column:]
+        while rest.startswith("-") and (len(rest) == 1 or rest[1] in " \t"):
+            parent = column
+            after = rest[1:].lstrip(" \t")
+            column += len(rest) - len(after)
+            rest = after
+        mapping = _KEY_VALUE.match(rest)
+        if mapping:
+            parent = column
+            rest = mapping.group("value") or ""
+        value = _NODE_PROPERTIES.sub("", rest)
+        if not value or value.startswith(("#", "*")):
+            continue
+        if value[0] in "|>" and _BLOCK_HEADER.match(value):
+            scalar, index = _block_value(lines, index, value, parent)
+        elif value[0] in "\"'":
+            scalar, index = _quoted_value(lines, index, value)
+        else:
+            scalar, index = _plain_value(lines, index, value, parent, comments=value[0] not in "[{")
+        yield start + 1, scalar
+
+
+def _expression_end(value: str, index: int) -> int:
+    """Where `}}` closes the expression that starts at `index`: the first one outside an Actions '...' string."""
+    in_string = False
+    while index < len(value):
+        if value[index] == "'":
+            in_string = not in_string  # '' inside a string toggles twice
+        elif not in_string and value.startswith(EXPRESSION_CLOSE, index):
+            return index
+        index += 1
+    raise ValueError("unclosed expression")
 
 
 def github_expression(value: str) -> str | None:
@@ -1511,31 +1674,27 @@ def github_expression(value: str) -> str | None:
     literal: list[str] = []
     args: list[str] = []
     position = 0
-    while True:
-        start = value.find(EXPRESSION_OPEN, position)
-        if start < 0:
-            text = value[position:]
-        else:
-            text = value[position:start]
-        literal.append(text.replace("'", "''").replace("{", "{{").replace("}", "}}"))
-        if start < 0:
-            break
-        end = value.find(EXPRESSION_CLOSE, start + len(EXPRESSION_OPEN))
-        if end < 0:
-            raise ValueError(f"unclosed expression at offset {start}")
-        literal.append("{%d}" % len(args))
+    while (start := value.find(EXPRESSION_OPEN, position)) >= 0:
+        literal.append(value[position:start])
+        end = _expression_end(value, start + len(EXPRESSION_OPEN))
         args.append(value[start + len(EXPRESSION_OPEN) : end].strip())
         position = end + len(EXPRESSION_CLOSE)
-    return "format('" + "".join(literal) + "'" + "".join(", " + arg for arg in args) + ")"
+    literal.append(value[position:])
+    if len(args) == 1 and not "".join(literal):
+        return args[0]
+    parts = [literal[0].replace("'", "''").replace("{", "{{").replace("}", "}}")]
+    for number, text in enumerate(literal[1:]):
+        parts.append("{%d}" % number + text.replace("'", "''").replace("{", "{{").replace("}", "}}"))
+    return "format('" + "".join(parts) + "'" + "".join(", " + arg for arg in args) + ")"
 
 
 def workflow_expressions_over_cap(text: str) -> list[str]:
-    """`line N: <length>` for each block scalar whose GitHub expression is over MAX_EXPRESSION_LENGTH."""
+    """`line N: <UTF-16 length>` for each scalar whose GitHub expression is over MAX_EXPRESSION_LENGTH."""
     over = []
-    for line, value in _block_scalars(text):
+    for line, value in _workflow_scalars(text):
         expression = github_expression(value)
-        if expression is not None and len(expression) > MAX_EXPRESSION_LENGTH:
-            over.append(f"line {line}: {len(expression)}")
+        if expression is not None and _utf16_length(expression) > MAX_EXPRESSION_LENGTH:
+            over.append(f"line {line}: {_utf16_length(expression)}")
     return over
 
 
@@ -1549,12 +1708,16 @@ class WorkflowExpressionLengthTests(unittest.TestCase):
             "format('$p = ''{0}''; if ($x) {{ throw \"{1}\" }}\n', matrix.part, strategy.job-total)",
         )
 
-    def test_block_scalars_end_where_yaml_ends_them(self) -> None:
+    def test_scalars_end_where_yaml_ends_them(self) -> None:
         text = (
             "jobs:\n  a:\n    steps:\n      - name: one\n        run: |\n          first ${{ x }}\n\n"
-            "            nested\n        shell: pwsh\n      - run: >-\n          second\n"
+            "            nested\n        shell: pwsh # a comment\n      - run: >-\n          second\n"
+            "      - with: { a: 1 }\n        \"key\": 'it''s'\n        env: \"a\\x41\\\n          b\"\n"
         )
-        self.assertEqual(list(_block_scalars(text)), [(5, "first ${{ x }}\n\n  nested\n"), (10, "second\n")])
+        self.assertEqual(list(_workflow_scalars(text)), [
+            (4, "one"), (5, "first ${{ x }}\n\n  nested\n"), (9, "pwsh"), (10, "second"),
+            (12, "{ a: 1 }"), (13, "it's"), (14, "aAb"),
+        ])
 
     def test_the_cap_is_measured_at_the_boundary(self) -> None:
         fixed = len(github_expression("${{ x }}\n"))
@@ -1589,8 +1752,8 @@ class WorkflowExpressionLengthTests(unittest.TestCase):
                 over = workflow_expressions_over_cap(text)
                 self.assertEqual(len(over), 1, over)
                 self.assertTrue(over[0].startswith(where + ": "), over)
-        # |+ keeps the trailing blank line: the value is one character longer than with |.
-        keep = "run: |+\n  x" + "a" * 20970 + " ${{ github.run_id }}\n\n"
+        # |+ keeps the trailing blank line: the value is one character longer than with |, which sits at the cap.
+        keep = "run: |+\n  x" + "a" * 20969 + " ${{ github.run_id }}\n\n"
         self.assertEqual(workflow_expressions_over_cap(keep), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
         self.assertEqual(workflow_expressions_over_cap(keep.replace("|+", "|", 1)), [])
 
