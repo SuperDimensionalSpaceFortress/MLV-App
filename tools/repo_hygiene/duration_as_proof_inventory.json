@@ -3979,7 +3979,7 @@
       "anchor": "if ( s . totalMs > 0.0 ) return true ;",
       "class": "run_proof",
       "clock": "qpc_stage_clock",
-      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r1 (adversary passes 1-2): presentSetupMeasured decides whether a texture-present setup block ran, so a present refused before its setup (GpuPresentSetupTiming left default, texture timing setup_ms 0, then shown by the RGB16 readback fallback) takes no slot of the slip histogram's startup window and is neither startup nor steady. The setup total (QElapsedTimer::nsecsElapsed, QPC-backed on Windows, ns resolution) being above zero, or any timed part being above zero (the companion row), is the ONLY signal; no completed flag exists in GpuPresentSetupTiming. It only CLASSIFIES (startup vs steady) and picks the max: every existing count still keeps every sample, and a setup over 50 ms is always above zero, so no stall is ever dropped by it.",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r1 (adversary passes 1-2): presentSetupMeasured decides whether a texture-present setup block ran, so a present refused before its setup (GpuPresentSetupTiming left default, texture timing setup_ms 0, then shown by the RGB16 readback fallback) takes no slot of the slip histogram's startup window and is neither startup nor steady. The setup total (QElapsedTimer::nsecsElapsed, QPC-backed on Windows, ns resolution) being above zero, or any timed part being above zero (the companion row), is the ONLY signal; no completed flag exists in GpuPresentSetupTiming. It only CLASSIFIES (startup vs steady) and picks the max, and a setup over 50 ms is always above zero, so no stall is ever dropped by it. r4 (r3 adversary pass 7 A4): since the r2 pass 5 A1 first-report correction, the existing counts are not exactly the base's: when an unreported block that reached the texture allocation took ordinal 1, the first reported setup is counted like any later one, so a count can gain that one sample (and its stall or LUT rebuild) but never lose one.",
       "status": "open",
       "successor": "PLAYBACK-PRESENT-SETUP-RAN-FLAG-1",
       "lines": [
@@ -3996,6 +3996,18 @@
       "successor": "PLAYBACK-PRESENT-SETUP-RAN-FLAG-1",
       "lines": [
         197
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackSlipHistogram.h",
+      "anchor": "return std :: isfinite ( reallocMs ) && reallocMs > 0.0 ;",
+      "class": "run_proof",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r4 (r3 adversary pass 7 A2): presentSetupReachedAllocation reads a finite realloc part above zero as proof that an unreported setup block reached its texture (re)allocation span. The presenters (GpuDisplayViewport/GpuDisplayWindow raw and AMaZE routes, GpuPreviewProcessing) time that span (QElapsedTimer::nsecsElapsed, QPC-backed, ns resolution) only after the program and LUT parts succeeded and reset GpuPresentSetupTiming per present, so a block refused before it (a shader or LUT failure) leaves it 0. Used ONLY by noteUnreportedSetupBlock, and only while no block holds ordinal 1: a block that never reached the allocation does not take the allocation's ordinal, so the block that does allocate stays excluded as in the base. It changes the startup/steady split of later setups by at most one ordinal and never drops a sample from any count. No allocated flag exists in GpuPresentSetupTiming.",
+      "status": "open",
+      "successor": "PLAYBACK-PRESENT-SETUP-RAN-FLAG-1",
+      "lines": [
+        207
       ]
     },
     {

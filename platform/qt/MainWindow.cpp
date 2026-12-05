@@ -6610,11 +6610,11 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
          && !cpuAmazeSkippedForGpuTextureNoReadback )
         {
             // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (pass 4 A1): the AMaZE attempt above ran its own setup
-            // block; the snapshot below replaces it, so the startup window counts it here (smoke sessions only).
-            if( m_playbackSmokeActive && texturePresentSetupTimingKnown
-             && playback_slip::presentSetupMeasured(
-                    presentSetupSampleFromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms ) ) )
-                m_playbackSlipHistogram.noteUnreportedSetupBlocks( 1 );
+            // block; the snapshot below replaces it, so the startup window counts it here (smoke sessions only). r4 (pass 7
+            // A2): an attempt that stopped before the texture allocation never takes the allocation's ordinal.
+            if( m_playbackSmokeActive && texturePresentSetupTimingKnown )
+                m_playbackSlipHistogram.noteUnreportedSetupBlock(
+                    presentSetupSampleFromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms ) );
             framePresentedByViewport =
                 GpuDisplayViewport::presentGpuPlaybackReconTexture(
                     ui->graphicsView,
@@ -7571,9 +7571,8 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (pass 4 A1): a setup block that ran for a present that
         // shows nothing never reaches notePresentSetup; the startup window still counts it (smoke sessions only).
         if( m_playbackSmokeActive
-         && readyFrame.stageTimingTelemetry.contains( QStringLiteral("gpu_playback_recon_texture_present_setup_program_ms") )
-         && playback_slip::presentSetupMeasured( presentSetupSampleFromTelemetry( readyFrame.stageTimingTelemetry ) ) )
-            m_playbackSlipHistogram.noteUnreportedSetupBlocks( 1 );
+         && readyFrame.stageTimingTelemetry.contains( QStringLiteral("gpu_playback_recon_texture_present_setup_program_ms") ) )
+            m_playbackSlipHistogram.noteUnreportedSetupBlock( presentSetupSampleFromTelemetry( readyFrame.stageTimingTelemetry ) );
         logInteractionEvent(
             QStringLiteral("draw_frame_ready.present_nothing"),
             QStringLiteral("serial=%1 display_frame=%2 amaze_texture_candidate=%3 "

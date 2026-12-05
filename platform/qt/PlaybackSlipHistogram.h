@@ -198,6 +198,15 @@ inline bool presentSetupMeasured( const PresentSetupSample &s )
     return false;
 }
 
+/*! r4 (r3 adversary pass 7 A2): the block reached its texture (re)allocation span. The presenters time that span
+ *  (realloc_ms) only after the program and LUT parts succeeded, so a block refused before it (a shader or LUT failure)
+ *  leaves the part 0 and allocated nothing. */
+inline bool presentSetupReachedAllocation( const PresentSetupSample &s )
+{
+    const double reallocMs = s.partsMs[static_cast<size_t>( SetupPart::Realloc )];
+    return std::isfinite( reallocMs ) && reallocMs > 0.0;
+}
+
 /*! PLAYBACK-PRESENT-TAIL-TIMING-1: what the window before a setup block held. Pre-registered, first match wins
  *  (presentSetupBucket); None only when a session has no setup block after the first. r3 (B1): IdleUnmeasured is a
  *  window over kGuiBusyBucketMs in which the GUI thread showed no yield at all (no dispatcher wait, no smoke-runner
@@ -243,23 +252,46 @@ inline SetupBucket presentSetupBucket( const PresentSetupSample &s )
     return SetupBucket::SetupAfterSwap;
 }
 
+/*! The resolution and range of a timed part in nanoseconds (see presentSetupEffectiveMs below). */
+inline constexpr long long kPresentSetupPartNsCap = 1000000000000000LL;   // 1e15 ns (11.6 days): no part or sum overflows
+
+/*! A finite ms value in whole nanoseconds, signed: rounded to the nearest ns and clamped to +-kPresentSetupPartNsCap. */
+inline long long presentSetupSignedNs( double ms )
+{
+    const double ns = ms * 1000000.0;
+    const double cap = static_cast<double>( kPresentSetupPartNsCap );
+    if( ns >= cap ) return kPresentSetupPartNsCap;
+    if( ns <= -cap ) return -kPresentSetupPartNsCap;
+    return std::llround( ns );
+}
+
 /*! The part that took the most of \a s: the largest timed part, or UNTIMED when what no part timed is larger.
  *  Ties go to the earlier part. A non-finite part timed nothing: it is skipped, so a NaN part never wins by blocking
- *  every compare (r2, r1 adversary pass 3 A5). For finite parts this is the exact earlier rule. */
+ *  every compare (r2, r1 adversary pass 3 A5). r4 (r3 adversary pass 7 A1): the parts and the remainder are compared
+ *  in whole nanoseconds, the presenters' clock resolution, so two parts that each cover exactly 30000000 ns tie (and
+ *  the earlier one wins) even when their ms differences read 30 and 30.000000000000004 in doubles. */
 inline SetupPart presentSetupMaxPart( const PresentSetupSample &s )
 {
-    double timed = 0.0;
+    long long timedNs = 0;   // at most 7 parts of at most the cap each: never overflows
+    long long bestNs = 0;
     int best = -1;
     for( int i = 0; i < static_cast<int>( SetupPart::Untimed ); ++i )
     {
         const double partMs = s.partsMs[static_cast<size_t>( i )];
         if( !std::isfinite( partMs ) ) continue;
-        timed += partMs;
-        if( best < 0 || partMs > s.partsMs[static_cast<size_t>( best )] ) best = i;
+        const long long partNs = presentSetupSignedNs( partMs );
+        timedNs += partNs;
+        if( best < 0 || partNs > bestNs )
+        {
+            best = i;
+            bestNs = partNs;
+        }
     }
     if( best < 0 ) return SetupPart::Untimed;   // no part timed anything (r2 pass 4 A4: the base's answer for all -inf)
-    const double untimed = s.totalMs - timed;
-    if( untimed > s.partsMs[static_cast<size_t>( best )] ) return SetupPart::Untimed;
+    // a NaN or -inf total leaves no larger remainder; a +inf total does (both as the earlier floating rule read them)
+    if( std::isnan( s.totalMs ) ) return static_cast<SetupPart>( best );
+    if( std::isinf( s.totalMs ) ) return std::signbit( s.totalMs ) ? static_cast<SetupPart>( best ) : SetupPart::Untimed;
+    if( presentSetupSignedNs( s.totalMs ) - timedNs > bestNs ) return SetupPart::Untimed;
     return static_cast<SetupPart>( best );
 }
 
@@ -271,8 +303,6 @@ inline SetupPart presentSetupMaxPart( const PresentSetupSample &s )
  *  the resolution of the presenters' clock (each part is a difference of nsecsElapsed() / 1e6 stamps), so parts that
  *  cover exactly 50000000 ns read exactly 50.0 and never cross the strict 50 ms bar through a floating sum (Program
  *  0.0016 + Lut 49.998400000000004 is 50.00000000000001 in doubles). */
-inline constexpr long long kPresentSetupPartNsCap = 1000000000000000LL;   // 1e15 ns (11.6 days): no part or sum overflows
-
 /*! One timed part in whole nanoseconds: a finite part above zero rounded to the nearest ns and capped at
  *  kPresentSetupPartNsCap; a zero, negative or non-finite part timed nothing (0). */
 inline long long presentSetupPartNs( double partMs )
@@ -713,6 +743,18 @@ public:
         for( int i = 0; i < blocks && m_setupMeasured <= 1 + kPresentSetupStartupSamples; ++i ) ++m_setupMeasured;
     }
 
+    /*! r4 (r3 adversary pass 7 A2): one unreported setup block \a s, as MainWindow sees it. A phantom (presentSetupMeasured
+     *  false) takes nothing. Ordinal 1 is the session's one-time texture allocation, so a block that stopped before the
+     *  allocation span (its realloc part never timed, e.g. an AMaZE shader failure) never takes it: the block that does
+     *  allocate (the raw retry) then holds ordinal 1 and stays excluded, as in the base. Every later block takes its
+     *  ordinal as before (r2 pass 4 A1). */
+    void noteUnreportedSetupBlock( const PresentSetupSample &s )
+    {
+        if( !presentSetupMeasured( s ) ) return;
+        if( m_setupMeasured == 0 && !presentSetupReachedAllocation( s ) ) return;
+        noteUnreportedSetupBlocks( 1 );
+    }
+
     /*! PLAYBACK-GL-PRESENT-SETUP-STALL-1: one texture-present setup block (a present that ran a presenter). The
      *  session's first is its one-time allocation: kept apart as present_setup_first_ms, counted nowhere else. */
     void notePresentSetup( const PresentSetupSample &s )
@@ -734,7 +776,9 @@ public:
             // counted like any later setup (ordinal 2 is startup), so its stall is never lost.
             if( !( measured && m_setupMeasured >= 2 ) ) return;
         }
-        ++m_setupSamples;   // every existing count keeps every sample, phantoms included, exactly as before
+        // every existing count keeps every sample, phantoms included; the one change (r2 pass 5 A1 above) is that a first
+        // report after an unreported allocation is counted too, so a count can gain that sample, never lose one
+        ++m_setupSamples;
         const int frame = s.displayFrame >= 0 ? s.displayFrame : -1;   // every negative frame is the unknown sentinel
         // r2 iteration 1 (pass 4 A2): every count and max reads the setup's measured duration, never a total a failed
         // handoff zeroed below its own timed parts. For a total at or above its parts (every healthy setup) it is the total.

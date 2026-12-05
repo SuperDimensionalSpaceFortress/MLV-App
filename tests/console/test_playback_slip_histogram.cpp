@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 using playback_slip::AdvancePath;
 using playback_slip::PresentSample;
@@ -1120,7 +1122,10 @@ TEST(PlaybackSlipHistogram, MainWindowCountsReplacedAndUnpresentedSetupBlocks)
     QFile file( repo_file_path( QStringLiteral( "platform/qt/MainWindow.cpp" ) ) );
     ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
     const QString source = QTextStream( &file ).readAll();
-    ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "m_playbackSlipHistogram.noteUnreportedSetupBlocks( 1 );" ) ) ) );
+    // r4 (pass 7 A2): both sites hand the whole sample to noteUnreportedSetupBlock, which applies presentSetupMeasured and
+    // the allocation gate; none calls the unconditional count any more
+    ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "noteUnreportedSetupBlocks(" ) ) ) );
+    ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "m_playbackSlipHistogram.noteUnreportedSetupBlock(" ) ) ) );
     const int replaced = source.indexOf( QStringLiteral(
         "presentSetupSampleFromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms )" ) );
     const int rawCall = source.indexOf( QStringLiteral( "GpuDisplayViewport::presentGpuPlaybackReconTexture(" ) );
@@ -1128,17 +1133,16 @@ TEST(PlaybackSlipHistogram, MainWindowCountsReplacedAndUnpresentedSetupBlocks)
     ASSERT_TRUE( rawCall > replaced );   // counted BEFORE the raw presenter replaces the snapshot
     const int nothing = source.indexOf( QStringLiteral( "m_presentNothingDropCount.fetch_add( 1, std::memory_order_acq_rel );" ) );
     const int nothingNote = source.indexOf(
-        QStringLiteral( "presentSetupMeasured( presentSetupSampleFromTelemetry( readyFrame.stageTimingTelemetry ) )" ) );
+        QStringLiteral( "noteUnreportedSetupBlock( presentSetupSampleFromTelemetry( readyFrame.stageTimingTelemetry ) )" ) );
     ASSERT_TRUE( nothing > 0 );
     ASSERT_TRUE( nothingNote > nothing );
     // the definition, the presented-frame reader and the present-nothing reader
     ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "presentSetupSampleFromTelemetry( " ) ) ) );
     // r2 iteration 2 (pass 5 A6): each call's whole guard is pinned, so a "false &&" (or any other guard) fails here
     ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral(
-        "            if( m_playbackSmokeActive && texturePresentSetupTimingKnown\n"
-        "             && playback_slip::presentSetupMeasured(\n"
-        "                    presentSetupSampleFromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms ) ) )\n"
-        "                m_playbackSlipHistogram.noteUnreportedSetupBlocks( 1 );\n"
+        "            if( m_playbackSmokeActive && texturePresentSetupTimingKnown )\n"
+        "                m_playbackSlipHistogram.noteUnreportedSetupBlock(\n"
+        "                    presentSetupSampleFromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms ) );\n"
         "            framePresentedByViewport =\n"
         "                GpuDisplayViewport::presentGpuPlaybackReconTexture(" ) ) ) );
     ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral(
@@ -1146,9 +1150,8 @@ TEST(PlaybackSlipHistogram, MainWindowCountsReplacedAndUnpresentedSetupBlocks)
         "        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (pass 4 A1): a setup block that ran for a present that\n"
         "        // shows nothing never reaches notePresentSetup; the startup window still counts it (smoke sessions only).\n"
         "        if( m_playbackSmokeActive\n"
-        "         && readyFrame.stageTimingTelemetry.contains( QStringLiteral(\"gpu_playback_recon_texture_present_setup_program_ms\") )\n"
-        "         && playback_slip::presentSetupMeasured( presentSetupSampleFromTelemetry( readyFrame.stageTimingTelemetry ) ) )\n"
-        "            m_playbackSlipHistogram.noteUnreportedSetupBlocks( 1 );\n" ) ) ) );
+        "         && readyFrame.stageTimingTelemetry.contains( QStringLiteral(\"gpu_playback_recon_texture_present_setup_program_ms\") ) )\n"
+        "            m_playbackSlipHistogram.noteUnreportedSetupBlock( presentSetupSampleFromTelemetry( readyFrame.stageTimingTelemetry ) );\n" ) ) ) );
     // and the raw presenter call sits in the block whose guard admits the AMaZE attempt's fallback
     const int rawGuard = source.lastIndexOf( QStringLiteral( "&& !cpuAmazeSkippedForGpuTextureNoReadback )" ), rawCall );
     ASSERT_TRUE( rawGuard > 0 && rawGuard < replaced );
@@ -1249,6 +1252,8 @@ playback_slip::PresentSetupSample unpublishedFromStampsNs( const long long *stam
     s.displayFrame = displayFrame;
     s.totalMs = 0.0;   // setup_ms never published
     s.partsMs.fill( 0.0 );
+    // r4 (r3 pass 7 advisory A3): never write past the timed parts, whatever partCount a caller passes
+    partCount = std::max( 0, std::min( partCount, static_cast<int>( s.partsMs.size() ) ) );
     for( int i = 0; i < partCount; ++i )
     {
         const double startMs = static_cast<double>( stampsNs[i] ) / 1000000.0;
@@ -1341,6 +1346,171 @@ TEST(PlaybackSlipHistogram, TheUnpublishedPartsSumMatchesAnExactNanosecondOracle
     ASSERT_EQ( oracleOver, s.presentSetupOver50 );
     ASSERT_EQ( oracleOver, s.presentSetupOver50Steady );
     ASSERT_EQ( 0, s.presentSetupOver50Startup );
+}
+
+// r4 (r3 adversary pass 7 A1): the adversary's input. Five 8 ms setups (frames 0-4), then frame 5's unpublished setup
+// with Program and LUT stamps at 100, 30000100 and 60000100 ns: two exact 30 ms parts. The tie goes to Program.
+TEST(PlaybackSlipHistogram, TwoExactlyEqualNanosecondPartsTieToTheEarlierPart)
+{
+    using playback_slip::SetupPart;
+    const long long stamps[] = { 100LL, 30000100LL, 60000100LL };
+    const playback_slip::PresentSetupSample s = unpublishedFromStampsNs( stamps, 2, 5 );
+    ASSERT_TRUE( s.partsMs[1] > s.partsMs[0] );   // the fixture really has the floating excess (30.000000000000004)
+    ASSERT_TRUE( playback_slip::presentSetupMaxPart( s ) == SetupPart::Program );
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    for( int f = 0; f <= 4; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );
+    h.notePresentSetup( s );
+    const Summary sum = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, sum.presentSetupOver50Steady );   // 60 ms: a steady stall, counted as before
+    ASSERT_TRUE( sum.presentSetupMaxPart == SetupPart::Program );
+    ASSERT_TRUE( sum.presentSetupMaxSteadyPart == SetupPart::Program );
+
+    // the remainder is compared in ns too: a published 60 ms total over the same parts leaves no untimed remainder
+    playback_slip::PresentSetupSample published = s;
+    published.totalMs = 60.0;
+    ASSERT_TRUE( playback_slip::presentSetupMaxPart( published ) == SetupPart::Program );
+    // non-finite totals keep the earlier reading: +inf leaves a larger remainder, NaN and -inf none
+    published.totalMs = std::numeric_limits<double>::infinity();
+    ASSERT_TRUE( playback_slip::presentSetupMaxPart( published ) == SetupPart::Untimed );
+    published.totalMs = -std::numeric_limits<double>::infinity();
+    ASSERT_TRUE( playback_slip::presentSetupMaxPart( published ) == SetupPart::Program );
+    published.totalMs = std::numeric_limits<double>::quiet_NaN();
+    ASSERT_TRUE( playback_slip::presentSetupMaxPart( published ) == SetupPart::Program );
+}
+
+// r4 (FIX-ROUND-CLASS-SWEEP-1 item 4): the max part against an exact integer-nanosecond oracle. Generated setups with
+// 2..7 parts timed from ns stamps (many exact ties) and a total that is unpublished, exact, or off by a few ns: the max
+// part is the first part with the largest ns span, or UNTIMED exactly when total ns minus the parts' ns is larger.
+TEST(PlaybackSlipHistogram, TheMaxPartMatchesAnExactNanosecondOracle)
+{
+    unsigned long long state = 0xD1B54A32D192ED03ULL;
+    const auto next = [&state]( unsigned long long bound ) -> long long
+    {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<long long>( ( state >> 17 ) % bound );
+    };
+    const int maxParts = static_cast<int>( playback_slip::SetupPart::Untimed );
+    int mismatches = 0;
+    int ties = 0;
+    for( int c = 0; c < 20000; ++c )
+    {
+        const int partCount = 2 + static_cast<int>( next( static_cast<unsigned long long>( maxParts - 1 ) ) );
+        long long spansNs[8] = {};
+        const long long shared = 1 + next( 80000000ULL );
+        for( int i = 0; i < partCount; ++i )
+            spansNs[i] = next( 3 ) == 0 ? shared : next( 80000001ULL );   // a third of the parts share one span: ties
+        long long stamps[9] = {};
+        stamps[0] = next( 100000000000ULL );   // up to 100 s into the presenter's timer
+        long long timedNs = 0;
+        for( int i = 0; i < partCount; ++i )
+        {
+            stamps[i + 1] = stamps[i] + spansNs[i];
+            timedNs += spansNs[i];
+        }
+        playback_slip::PresentSetupSample s = unpublishedFromStampsNs( stamps, partCount, 1000 + c );
+        long long totalNs = 0;
+        switch( next( 3 ) )
+        {
+        case 0: totalNs = 0; break;                                     // unpublished
+        case 1: totalNs = timedNs; break;                               // exact: no remainder
+        default: totalNs = timedNs + next( 160000001ULL ) - 80000000; break;
+        }
+        s.totalMs = static_cast<double>( totalNs ) / 1000000.0;
+        int best = 0;
+        int bestCount = 1;
+        for( int i = 1; i < partCount; ++i )
+        {
+            if( spansNs[i] > spansNs[best] ) { best = i; bestCount = 1; }
+            else if( spansNs[i] == spansNs[best] ) ++bestCount;
+        }
+        // the parts past partCount are 0 ns: they win only when every timed part is 0 ns too, and then index 0 wins
+        if( bestCount > 1 ) ++ties;
+        const playback_slip::SetupPart oracle = totalNs - timedNs > spansNs[best]
+            ? playback_slip::SetupPart::Untimed : static_cast<playback_slip::SetupPart>( best );
+        if( !( playback_slip::presentSetupMaxPart( s ) == oracle ) ) ++mismatches;
+    }
+    ASSERT_EQ( 0, mismatches );
+    ASSERT_TRUE( ties > 500 );   // the generator really probes the tie rule
+}
+
+// r4 (r3 adversary pass 7 A2): a replaced AMaZE attempt that failed before the texture allocation (1 ms, realloc never
+// timed) is not the session's allocation; the raw retry that allocates (70 ms, 65 of them realloc) is, so it is excluded
+// exactly as the base excluded it. Written through a detector so the file still builds on a header without the method
+// (the RED header): there it runs the r3 MainWindow wiring instead, and the counts fail.
+namespace
+{
+template <typename H, typename = void>
+struct HasUnreportedSampleNote : std::false_type {};
+template <typename H>
+struct HasUnreportedSampleNote<H, std::void_t<decltype( std::declval<H &>().noteUnreportedSetupBlock(
+                                      std::declval<const playback_slip::PresentSetupSample &>() ) )>> : std::true_type {};
+
+template <typename H>
+bool noteUnreportedSample( H &h, const playback_slip::PresentSetupSample &s )
+{
+    if constexpr( HasUnreportedSampleNote<H>::value )
+    {
+        h.noteUnreportedSetupBlock( s );
+        return true;
+    }
+    else
+    {
+        // a header without the method: the r3 MainWindow wiring, the measured gate alone (the RED reading)
+        if( playback_slip::presentSetupMeasured( s ) ) h.noteUnreportedSetupBlocks( 1 );
+        return true;
+    }
+}
+}
+
+TEST(PlaybackSlipHistogram, AReplacedBlockThatNeverAllocatedNeverTakesTheAllocationOrdinal)
+{
+    using playback_slip::SetupPart;
+    playback_slip::PresentSetupSample amazeFail = framedSetup( 1.0, 0, SetupPart::Program );   // shader failed: no realloc
+    playback_slip::PresentSetupSample rawRetry = framedSetup( 70.0, 0, SetupPart::Realloc );
+    rawRetry.partsMs[static_cast<size_t>( SetupPart::Realloc )] = 65.0;
+    rawRetry.partsMs[static_cast<size_t>( SetupPart::Program )] = 5.0;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    ASSERT_TRUE( noteUnreportedSample( h, amazeFail ) );
+    h.notePresentSetup( rawRetry );                                         // ordinal 1: the allocation, excluded
+    for( int f = 1; f <= 4; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );
+    h.notePresentSetup( framedSetup( 70.0, 5 ) );                           // ordinal 6: steady
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_NEAR( 70.0, s.presentSetupFirstMs, 1e-12 );
+    ASSERT_EQ( 5, s.presentSetupSamplesAfterFirst );
+    ASSERT_EQ( 1, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+    ASSERT_EQ( 5, s.presentSetupMaxSteadyFrame );
+
+    // a replaced block that DID reach the allocation still takes ordinal 1 (r2 pass 5 A1 unchanged): the first report
+    // after it is a startup sample
+    SlipHistogram a;
+    a.reset( 0, kNativeFps );
+    ASSERT_TRUE( noteUnreportedSample( a, rawRetry ) );
+    a.notePresentSetup( framedSetup( 70.0, 1 ) );
+    const Summary as = a.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, as.presentSetupOver50Startup );
+    ASSERT_EQ( 0, as.presentSetupOver50Steady );
+
+    // after ordinal 1 every measured replaced block takes its ordinal, allocation or not (r2 pass 4 A1 unchanged)
+    SlipHistogram later;
+    later.reset( 0, kNativeFps );
+    later.notePresentSetup( framedSetup( 8.0, 0 ) );                        // ordinal 1
+    for( int k = 0; k < 4; ++k ) ASSERT_TRUE( noteUnreportedSample( later, amazeFail ) );   // ordinals 2..5
+    later.notePresentSetup( framedSetup( 70.0, 1 ) );                       // ordinal 6: steady
+    const Summary ls = later.finish( 1000.0, 0 );
+    ASSERT_EQ( 0, ls.presentSetupOver50Startup );
+    ASSERT_EQ( 1, ls.presentSetupOver50Steady );
+
+    // a phantom (nothing timed) takes nothing, first or later
+    SlipHistogram ph;
+    ph.reset( 0, kNativeFps );
+    ASSERT_TRUE( noteUnreportedSample( ph, playback_slip::PresentSetupSample() ) );
+    ph.notePresentSetup( framedSetup( 70.0, 0 ) );                          // still the allocation
+    const Summary phs = ph.finish( 1000.0, 0 );
+    ASSERT_EQ( 0, phs.presentSetupOver50 );
 }
 
 // PLAYBACK-PRESENT-TAIL-TIMING-1: each setup block carries the window from the previous present's swap return to its
