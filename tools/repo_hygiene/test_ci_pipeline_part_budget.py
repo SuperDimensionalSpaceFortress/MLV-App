@@ -1566,17 +1566,17 @@ def _cut_comment(text: str) -> str:
     return text[: found.start()].rstrip(" \t") if found else text
 
 
-def _plain_value(lines: list[str], index: int, first: str, parent: int, comments: bool) -> tuple[str, int]:
-    """A plain scalar (or a flow collection, read whole as an upper bound) and its more-indented continuation lines."""
-    head = _cut_comment(first) if comments else first
+def _plain_value(lines: list[str], index: int, first: str, parent: int) -> tuple[str, int]:
+    """A block-context plain scalar and its more-indented continuation lines."""
+    head = _cut_comment(first)
     pieces = [head]
     ended = head != first
     while not ended and index < len(lines):
         line = lines[index]
         text = line.strip(" \t")
-        if text and (_indent(line) <= parent or (comments and text.startswith("#"))):
+        if text and (_indent(line) <= parent or text.startswith("#")):
             break
-        cut = _cut_comment(text) if comments else text
+        cut = _cut_comment(text)
         pieces.append(cut)
         index += 1
         ended = cut != text
@@ -1584,6 +1584,83 @@ def _plain_value(lines: list[str], index: int, first: str, parent: int, comments
         pieces.pop()
     pieces.append("")  # _fold strips every piece but the last
     return _fold(pieces, escapes=False).rstrip(" \t"), index
+
+
+_FLOW_INDICATORS = ",[]{}"
+_FLOW_BLANKS = " \t\n"
+
+
+def _flow_scalars(lines: list[str], index: int, first: str) -> tuple[list[tuple[int, str]], int]:
+    """(line offset, value) for every scalar, key or value, of the flow collection that starts `first`, and the next line.
+
+    The collection runs until its brackets balance, over as many lines as that takes. Each quoted scalar is decoded as in
+    block context, and each plain scalar ends at a flow indicator, at `: `, or at ` #`, so one scalar is never joined to its
+    neighbour and an escaped opener (`\\u0024{{`) reaches github_expression as the `${{` YAML decodes it to.
+    """
+    text = first
+    found: list[tuple[int, str]] = []
+
+    def more() -> bool:
+        nonlocal text, index
+        if index >= len(lines):
+            return False
+        text += "\n" + lines[index]
+        index += 1
+        return True
+
+    def blank_before(at: int) -> bool:
+        return at == 0 or text[at - 1] in _FLOW_BLANKS
+
+    depth = 0
+    pos = 0
+    quoted_end = -1  # where the last quoted scalar ended: a `:` right after it is a JSON-like separator
+    while True:
+        if pos >= len(text):
+            if not more():
+                raise ValueError("unclosed flow collection")
+            continue
+        char = text[pos]
+        if char in "[{":
+            depth += 1
+            pos += 1
+        elif char in "]}":
+            depth -= 1
+            pos += 1
+            if depth == 0:
+                return found, index
+        elif char in _FLOW_BLANKS or char == ",":
+            pos += 1
+        elif char == "#" and blank_before(pos):
+            newline = text.find("\n", pos)
+            pos = len(text) if newline < 0 else newline
+        elif char in "\"'":
+            while (end := _closing_quote(text[pos + 1 :], char)) is None:
+                if not more():
+                    raise ValueError("unclosed quoted scalar")
+            pieces = text[pos + 1 : pos + 1 + end].split("\n")
+            value = _fold(pieces, escapes=False).replace("''", "'") if char == "'" else _unescape(_fold(pieces, escapes=True))
+            found.append((text.count("\n", 0, pos), value))
+            pos += end + 2
+            quoted_end = pos
+        elif char == ":" and (pos == quoted_end or pos + 1 >= len(text) or text[pos + 1] in _FLOW_BLANKS + _FLOW_INDICATORS):
+            pos += 1
+        else:
+            end = pos
+            while True:
+                if end >= len(text):
+                    if not more():
+                        raise ValueError("unclosed flow collection")
+                    continue
+                here = text[end]
+                if here in _FLOW_INDICATORS or (here == "#" and blank_before(end)):
+                    break
+                if here == ":" and (end + 1 >= len(text) or text[end + 1] in _FLOW_BLANKS + _FLOW_INDICATORS):
+                    break
+                end += 1
+            plain = _fold(text[pos:end].rstrip(_FLOW_BLANKS).split("\n") + [""], escapes=False).strip(" \t")
+            if plain:
+                found.append((text.count("\n", 0, pos), plain))
+            pos = end
 
 
 def _block_value(lines: list[str], index: int, header: str, parent: int) -> tuple[str, int]:
@@ -1650,8 +1727,13 @@ def _workflow_scalars(text: str) -> Iterator[tuple[int, str]]:
             scalar, index = _block_value(lines, index, value, parent)
         elif value[0] in "\"'":
             scalar, index = _quoted_value(lines, index, value)
+        elif value[0] in "[{":
+            flow, index = _flow_scalars(lines, index, value)
+            for offset, scalar in flow:
+                yield start + 1 + offset, scalar
+            continue
         else:
-            scalar, index = _plain_value(lines, index, value, parent, comments=value[0] not in "[{")
+            scalar, index = _plain_value(lines, index, value, parent)
         yield start + 1, scalar
 
 
@@ -1774,7 +1856,7 @@ class WorkflowExpressionLengthTests(unittest.TestCase):
         )
         self.assertEqual(list(_workflow_scalars(text)), [
             (4, "one"), (5, "first ${{ x }}\n\n  nested\n"), (9, "pwsh"), (10, "second"),
-            (12, "{ a: 1 }"), (13, "it's"), (14, "aAb"),
+            (12, "a"), (12, "1"), (13, "it's"), (14, "aAb"),
         ])
 
     def test_the_cap_is_measured_at_the_boundary(self) -> None:
