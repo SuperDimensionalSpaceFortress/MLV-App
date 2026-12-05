@@ -894,10 +894,12 @@ TEST(LookAssistFlavors, TheFilmCurveStringRoundTripsThroughTheWidgetFormat)
     const QString curves = readSource( QStringLiteral("platform/qt/Curves.cpp") );
     const int at = curves.indexOf( QStringLiteral("void Curves::setConfiguration(QString config)") );
     ASSERT_TRUE( at >= 0 );
-    const QString body = curves.mid( at, 1100 );
+    // IN-APP-BATCH-PROCESSING-1 (fable B4): the widget now takes each value through takeValue(), which also ends a
+    // value at the end of the text or before a '?', so a curve without a trailing ';' cannot hang it.
+    const QString body = curves.mid( at, 2200 );
     ASSERT_TRUE( body.contains( QStringLiteral("!config.startsWith( \"?\" )") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("config.indexOf( \";\" )") ) );
-    ASSERT_TRUE( body.contains( QStringLiteral("val.toFloat()") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("takeValue().toFloat()") ) );
     ASSERT_TRUE( curves.contains( QStringLiteral("QString( \"%1;%2;\" ).arg(") ) );
     const QString analysis = readSource( QStringLiteral("src/batch/LookAssistAnalysis.cpp") );
     const int parseAt = analysis.indexOf( QStringLiteral("int lookAssistParseGradationCurve(") );
@@ -906,6 +908,33 @@ TEST(LookAssistFlavors, TheFilmCurveStringRoundTripsThroughTheWidgetFormat)
     ASSERT_TRUE( parse.contains( QStringLiteral("startsWith( QLatin1Char('?') )") ) );
     ASSERT_TRUE( parse.contains( QStringLiteral("indexOf( QLatin1Char(';') )") ) );
     ASSERT_TRUE( parse.contains( QStringLiteral(".toFloat()") ) );
+}
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 (fable key3 B4): "0;0;1;1" (no trailing ';') made the widget parsers loop for ever:
+ * config.indexOf( ";" ) is -1, so remove( 0, 0 ) removed nothing and the loop never ended. Curves::setConfiguration
+ * and its sibling HueVsDiagram::setConfiguration both take each value through one takeValue() rule: a value with
+ * no ';' before the next '?' (or the end) takes the text up to that '?' (or the end), the same rule as
+ * ReceiptGradeApplier::parseCurveConfiguration. A widget-free pin: neither widget links into this suite. */
+TEST(LookAssistFlavors, TheCurveWidgetsEndAValueWithoutASemicolon)
+{
+    for( const QString &spec : { QStringLiteral("platform/qt/Curves.cpp|void Curves::setConfiguration(QString config)"),
+                                 QStringLiteral("platform/qt/HueVsDiagram.cpp|void HueVsDiagram::setConfiguration(QString config)") } )
+    {
+        const QString path = spec.section( QLatin1Char('|'), 0, 0 );
+        const QString signature = spec.section( QLatin1Char('|'), 1 );
+        const QString source = readSource( path );
+        const int at = source.indexOf( signature );
+        ASSERT_TRUE( at >= 0 );
+        const int end = source.indexOf( QStringLiteral("\nvoid "), at + 1 );
+        const QString body = source.mid( at, end < 0 ? -1 : end - at );
+        ASSERT_TRUE( body.contains( QStringLiteral("auto takeValue = [&config]()") ) );
+        ASSERT_TRUE( body.contains( QStringLiteral("if( sep < 0 || ( mark >= 0 && mark < sep ) )") ) );
+        ASSERT_TRUE( body.contains( QStringLiteral("const int end = mark < 0 ? config.size() : mark;") ) );
+        ASSERT_TRUE( body.contains( QStringLiteral("float valueX = takeValue().toFloat();") ) );
+        ASSERT_TRUE( body.contains( QStringLiteral("float valueY = takeValue().toFloat();") ) );
+        // the hanging form is gone: no value is cut at an indexOf that can be -1
+        ASSERT_FALSE( body.contains( QStringLiteral("config.remove( 0, config.indexOf( \";\" )+1 );") ) );
+    }
 }
 
 TEST(LookAssistFlavors, TheFilmGradeIsLaidOnlyOverADefaultCurve)

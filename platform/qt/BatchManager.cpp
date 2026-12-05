@@ -1,0 +1,591 @@
+#include "BatchManager.h"
+
+#include "AutomationSettings.h"
+#include "../../src/batch/BatchJob.h"
+#include "../../src/batch/BatchRenderedVideoPlan.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QSet>
+#include <QSettings>
+#include <QStandardPaths>
+
+#include "OutputDirIdentity.h" /* last: it pulls in <windows.h> */
+
+namespace {
+
+/* r7 (adversary ef38a20a A1): which folder a destination is, whether or not it exists yet. The deepest part that
+ * exists is identified by the file system (links, 8.3 names, subst drives); the missing rest is kept as Windows
+ * makes folders of it (windowsFolderKey: case folded, trailing dots and spaces dropped). */
+struct OutputFolder
+{
+    output_dir_identity::detail::DirIdentity existing;
+    QStringList missing; /* keys of the folders below `existing` that do not exist yet */
+    QString spelled;     /* key of the whole path as given */
+    QString resolved;    /* key of the whole path as the file system spells it; empty when nothing exists */
+};
+
+QString folderPathKey( const QString &path )
+{
+    QStringList parts = QDir::fromNativeSeparators( path ).split( QLatin1Char('/'), Qt::SkipEmptyParts );
+    for( QString &part : parts ) part = batch_job::windowsFolderKey( part );
+    return parts.join( QLatin1Char('/') );
+}
+
+/* The target of a folder link, or empty. Followed by hand only when the target does not exist yet. */
+QString linkTarget( const QFileInfo &info )
+{
+    if( info.isSymLink() ) return info.symLinkTarget();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 2, 0)
+    if( info.isJunction() ) return info.junctionTarget();
+#endif
+    return QString();
+}
+
+OutputFolder outputFolderOf( const QString &absolute )
+{
+    OutputFolder folder;
+    folder.spelled = folderPathKey( absolute );
+    QString cursor = absolute;
+    int links = 0;
+    while( true )
+    {
+        folder.existing = output_dir_identity::detail::identityOf( cursor );
+        if( folder.existing.ok ) break;
+        const QFileInfo info( cursor );
+        const QString target = linkTarget( info );
+        if( !target.isEmpty() && links++ < 32 )
+        {
+            cursor = QDir::cleanPath( QFileInfo( target ).absoluteFilePath() );
+            continue;
+        }
+        const QString parent = info.absolutePath();
+        if( parent.size() >= cursor.size() ) break;
+        folder.missing.prepend( batch_job::windowsFolderKey( info.fileName() ) );
+        cursor = parent;
+    }
+    const auto &id = folder.existing;
+    if( id.ok )
+    {
+        folder.resolved = folderPathKey( id.volumeName.isEmpty() ? id.finalPath : id.identityPath );
+        for( const QString &part : folder.missing ) folder.resolved += QLatin1Char('/') + part;
+    }
+    return folder;
+}
+
+bool sameOutputFolder( const OutputFolder &a, const OutputFolder &b )
+{
+    namespace identity = output_dir_identity::detail;
+    if( a.spelled == b.spelled ) return true;
+    if( !a.existing.ok || !b.existing.ok ) return false;
+    /* equal even if a running job creates the folder between the two look-ups */
+    if( a.resolved == b.resolved ) return true;
+    return a.missing == b.missing
+        && identity::relationOf( a.existing, b.existing, identity::hostPathRules() ) == output_dir_identity::DirRelation::Same;
+}
+
+/* The CLI's own --export-format parser decides, so the queue and the child never disagree. */
+bool isRenderedFormat( const QString &format )
+{
+    return batchExportFormatRequestFromString( format ).format != BatchExportFormat::Cdng;
+}
+
+} // namespace
+
+BatchManager::BatchManager( const QString &storeDirectory, QObject *parent )
+    : QObject( parent )
+    , m_store( storeDirectory )
+{
+    connect( &m_pool, &BatchWorkerPool::jobEvent, this, &BatchManager::onJobEvent );
+    connect( &m_pool, &BatchWorkerPool::jobFinished, this, &BatchManager::onJobFinished );
+    connect( &m_pool, &BatchWorkerPool::jobLog, this, [this]( const QString &id, const QString &line ) {
+        m_lastLog.insert( id, line );
+        emit jobLog( id, line );
+    } );
+}
+
+QString BatchManager::defaultStoreDirectory()
+{
+    return QDir( QStandardPaths::writableLocation( QStandardPaths::AppDataLocation ) ).filePath( QStringLiteral("batch-queue") );
+}
+
+bool BatchManager::renderedJobsAllowed()
+{
+    auto store = automation_settings::openAppSettings();
+    return store->value( QStringLiteral("batchQueue/renderedJobsAllowed"), false ).toBool();
+}
+
+void BatchManager::setRenderedJobsAllowed( bool allowed )
+{
+    auto store = automation_settings::openAppSettings();
+    store->setValue( QStringLiteral("batchQueue/renderedJobsAllowed"), allowed );
+}
+
+bool BatchManager::loadQueue( QString *error )
+{
+    /* sol A5: queue.json is rewritten whole on every change, so two windows that both loaded it would each save
+     * their own stale list and drop the other's jobs. The first window to open the queue owns it; QLockFile
+     * clears a lock whose process has died, so a crash does not lock the queue for good. */
+    QDir().mkpath( m_store.directory() );
+    m_lock = std::make_unique<QLockFile>( QDir( m_store.directory() ).filePath( QStringLiteral("queue.lock") ) );
+    m_lock->setStaleLockTime( 0 );
+    m_readOnly = !m_lock->tryLock( 0 );
+    QString loadError;
+    const bool ok = m_store.load( &loadError );
+    emit queueChanged();
+    if( m_readOnly )
+    {
+        if( error ) *error = tr( "The batch queue is open in another MLV App window. This window shows it read-only; "
+                                 "add, start and change jobs in the other window." );
+        return false;
+    }
+    if( !ok )
+    {
+        /* sol r4b A4: a queue file that exists but cannot be read still holds jobs. Saving this window's empty
+         * list would erase them, so the window changes nothing until the file is readable again. */
+        m_readOnly = true;
+        m_loadFailed = true;
+        if( error ) *error = tr( "%1. This window will not change the batch queue, so the saved queue stays as it "
+                                 "is; fix or move %2 and reopen MLV App." ).arg( loadError, m_store.queueFilePath() );
+    }
+    return ok;
+}
+
+bool BatchManager::refuseIfReadOnly( QString *error ) const
+{
+    if( !m_readOnly ) return false;
+    if( error ) *error = m_loadFailed
+        ? tr( "The saved batch queue could not be read, so this window does not change it." )
+        : tr( "The batch queue is open in another MLV App window; change it there." );
+    return true;
+}
+
+QString BatchManager::absoluteDestination( const QString &outputPath ) const
+{
+    /* sol r3 A2: the child runs in its program's directory (BatchWorkerPool::start), so a relative destination
+     * means that directory, not this process's. outputFolderOf then decides which folder it is on disk. */
+    const QString base = QFileInfo( m_pool.program() ).absolutePath();
+    return QDir::cleanPath( QDir( base ).absoluteFilePath( QDir::fromNativeSeparators( outputPath ) ) );
+}
+
+bool BatchManager::hasClaimedOutput( const QueuedJob &q )
+{
+    /* INAPP-BATCH-SPLIT-C-GUI-1 (sol r8b A3): a job that has started keeps its claim when it is resumed (Queued
+     * again) or retried (its run progress cleared): its frames are still on disk. */
+    if( q.outputClaimed ) return true;
+    switch( q.state )
+    {
+    case QueuedJobState::Running:
+    case QueuedJobState::Paused:
+    case QueuedJobState::Done:
+        return true;
+    case QueuedJobState::Failed:
+    case QueuedJobState::Cancelled:
+        return q.framesDone > 0;
+    case QueuedJobState::Queued:
+        return false;
+    }
+    return true;
+}
+
+QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobName, bool atLaunch ) const
+{
+    /* INAPP-BATCH-SPLIT-C-GUI-1 r4 B2 (adversary r2 A1): names and destinations compare as Windows makes folders of
+     * them, with the engine's own key (trailing dots and spaces dropped, case folded), so "shot", "shot." and
+     * "SHOT. ." in "D:/out" or "D:/out." are one folder.
+     * r7 (adversary ef38a20a A1): destinations compare as folders on disk (sameOutputFolder). Add and launch both
+     * come through here, so jobs read from queue.json do too. The disk is asked only when a name matches. */
+    QHash<QString, bool> sameFolder; /* other job's destination -> is it this job's folder? */
+    auto writesHere = [&]( const QString &otherPath ) {
+        const QString other = absoluteDestination( otherPath );
+        const auto known = sameFolder.constFind( other );
+        if( known != sameFolder.constEnd() ) return known.value();
+        const bool same = sameOutputFolder( outputFolderOf( absoluteDestination( job.outputPath ) ), outputFolderOf( other ) );
+        sameFolder.insert( other, same );
+        return same;
+    };
+    QSet<QString> names;
+    for( int i = 0; i < job.clips.size(); ++i )
+        names.insert( batch_job::windowsFolderKey( batch_job::outputNameFor( job, i, nullptr ) ) );
+    bool pastSelf = false;
+    for( const QueuedJob &q : m_store.jobs() )
+    {
+        if( BatchJobStore::sameJobId( q.job.id, job.id ) ) /* r5 A3 sibling */
+        {
+            pastSelf = true;
+            continue;
+        }
+        /* sol r6 A2: at launch a later job counts once it has written (it was moved behind this one, or ran
+         * before it); a later job still waiting is refused at its own launch instead. */
+        if( atLaunch && pastSelf && !hasClaimedOutput( q ) ) continue;
+        for( int i = 0; i < q.job.clips.size(); ++i )
+        {
+            const QString name = batch_job::outputNameFor( q.job, i, nullptr );
+            if( !name.isEmpty() && names.contains( batch_job::windowsFolderKey( name ) ) )
+            {
+                if( !writesHere( q.job.outputPath ) ) break;
+                if( otherJobName ) *otherJobName = q.job.name.isEmpty() ? q.job.id : q.job.name;
+                return name;
+            }
+        }
+    }
+    return QString();
+}
+
+bool BatchManager::addJob( const BatchJob &job, qint64 estimatedFrames, QString *error )
+{
+    /* sol r4b A10: the window writes a new job's receipts under jobs/<id> before it asks. A refused job takes
+     * them back out, so no refusal (read-only, validation, collision) leaves files the queue does not list.
+     * Only a new id: the files of a job the queue holds are never touched. */
+    /* r5 A3: "known" ignores case and counts entries kept verbatim, whose files share the folder on Windows */
+    const bool knownId = job.id.isEmpty() || m_store.idInUse( job.id );
+    if( addJobChecked( job, estimatedFrames, error ) ) return true;
+    if( !knownId ) discardJobFiles( job.id );
+    return false;
+}
+
+bool BatchManager::addJobChecked( const BatchJob &job, qint64 estimatedFrames, QString *error )
+{
+    if( refuseIfReadOnly( error ) ) return false;
+    if( isRenderedFormat( job.exportFormat ) && !renderedJobsAllowed() )
+    {
+        if( error ) *error = tr( "Rendered-video jobs are not enabled in the batch queue yet: they wait for the "
+                                 "receipt parity check (MLVApp --receipt-parity) to pass. Use the Export dialog "
+                                 "for rendered video, or queue CinemaDNG." );
+        return false;
+    }
+    if( job.outputPath.isEmpty() )
+    {
+        if( error ) *error = tr( "Choose a destination folder first." );
+        return false;
+    }
+    /* The child reads the job back through batch_job::fromJson, so refuse here what it would refuse there
+     * (two clips with one output name, a bad field) instead of queueing a job that can only fail. */
+    {
+        BatchJob checked;
+        if( !batch_job::fromJson( batch_job::toJson( job ), &checked, error ) ) return false;
+    }
+    QString otherJob;
+    const QString clash = outputCollision( job, &otherJob );
+    if( !clash.isEmpty() )
+    {
+        if( error ) *error = tr( "'%1' is already the output of queued job '%2' in %3; pick another name rule "
+                                 "(for example with {index}) or destination." ).arg( clash, otherJob, job.outputPath );
+        return false;
+    }
+    if( !m_store.add( job, estimatedFrames, error ) ) return false;
+    QueuedJob *q = m_store.find( job.id );
+    if( !m_store.writeJobFile( *q, error ) )
+    {
+        m_store.remove( job.id );
+        discardJobFiles( job.id );
+        return false;
+    }
+    /* sol A4: an accepted job must survive a restart. If queue.json cannot be written, take the job back out
+     * and say so instead of reporting success for a job that disappears on reopen.
+     * INAPP-BATCH-SPLIT-C-GUI-1 r4 B1 (adversary r2 A3): the save is tried without telling anyone, and the job is
+     * taken back out before persistFailed goes out. A listener (the window's warning runs an event loop, where a
+     * finishing job calls schedule()) so never sees, and never launches, a job that was not accepted. */
+    QString saveError;
+    if( !trySave( &saveError ) )
+    {
+        m_store.remove( job.id );
+        discardJobFiles( job.id );
+        trySave( nullptr );
+        if( error ) *error = saveError;
+        emit persistFailed( saveError );
+        return false;
+    }
+    emit queueChanged();
+    schedule();
+    return true;
+}
+
+void BatchManager::removeJob( const QString &id )
+{
+    if( m_readOnly ) return;
+    if( m_pool.isRunning( id ) ) return; /* stop it first */
+    const int index = m_store.indexOf( id );
+    if( index < 0 ) return;
+    /* sol r3 A3: queue.json is saved without the job first; only then are its job document and receipts
+     * deleted. If the save fails the job stays in the queue with its files, so a restart never reloads a row
+     * whose receipt is gone. */
+    const QueuedJob removed = m_store.at( index );
+    m_store.remove( id );
+    /* r4 B1 sibling: the job is back in place before anyone hears the save failed, so nobody sees the queue
+     * without it (a scheduler run from the warning would otherwise drop its output claim). */
+    QString saveError;
+    if( !trySave( &saveError ) )
+    {
+        m_store.insert( index, removed );
+        emit persistFailed( saveError );
+        emit queueChanged();
+        return;
+    }
+    discardJobFiles( id );
+    emit queueChanged();
+}
+
+void BatchManager::discardJobFiles( const QString &id )
+{
+    /* r6 (adversary b5b3d699 A4): an id that is not one plain name ("." or "..") names a folder other jobs share. */
+    if( !BatchJobStore::isSafeJobId( id ) ) return;
+    /* r4 B1: never delete a job document or receipts a running child reads. */
+    if( m_pool.isRunning( id ) ) return;
+    /* r5 A3 (adversary 09c50a6c A3): nor files another entry still names. jobs/a and jobs/A are one folder on
+     * Windows, so an id still in use, ignoring case (a listed job, or an entry kept verbatim), keeps them. */
+    if( m_store.idInUse( id ) ) return;
+    QFile::remove( m_store.jobFilePath( id ) );
+    QDir( QDir( m_store.directory() ).filePath( QStringLiteral("jobs/%1").arg( id ) ) ).removeRecursively();
+}
+
+void BatchManager::moveJob( const QString &id, int delta )
+{
+    if( m_readOnly ) return;
+    if( !m_store.move( id, delta ) ) return;
+    /* r4 B1 sibling: queue order decides launch order and who claims an output first (outputCollision), so a move
+     * that cannot be saved is undone before the warning, never left live in this window only. */
+    QString saveError;
+    if( !trySave( &saveError ) )
+    {
+        m_store.move( id, -delta );
+        emit persistFailed( saveError );
+    }
+    emit queueChanged();
+}
+
+void BatchManager::pauseJob( const QString &id )
+{
+    if( m_readOnly ) return;
+    QueuedJob *q = m_store.find( id );
+    if( !q ) return;
+    if( q->state == QueuedJobState::Running )
+    {
+        m_stopIntent.insert( id, StopIntent::Pause );
+        m_pool.stop( id );
+        return; /* onJobFinished settles the state */
+    }
+    if( q->state == QueuedJobState::Queued )
+    {
+        q->state = QueuedJobState::Paused;
+        persist();
+        emit jobChanged( id );
+    }
+}
+
+void BatchManager::resumeJob( const QString &id )
+{
+    if( m_readOnly ) return;
+    QueuedJob *q = m_store.find( id );
+    if( !q || q->state != QueuedJobState::Paused ) return;
+    /* A CDNG job picks up from the frames already written. sol A9: frame progress is not persisted, so a job
+     * that was running when the window closed comes back Paused with framesDone 0; resume regardless, since
+     * --resume with nothing on disk simply exports from the start, and it re-exports the frames a stop may
+     * have left half-written (BatchRunner's resume tail). */
+    if( !isRenderedFormat( q->job.exportFormat ) && !q->job.resume )
+    {
+        q->job.resume = true;
+        QString error;
+        m_store.writeJobFile( *q, &error );
+    }
+    if( hasClaimedOutput( *q ) ) q->outputClaimed = true; /* sol r8b A3: Queued again, still the owner */
+    q->state = QueuedJobState::Queued;
+    persist();
+    emit jobChanged( id );
+    schedule();
+}
+
+void BatchManager::cancelJob( const QString &id )
+{
+    if( m_readOnly ) return;
+    QueuedJob *q = m_store.find( id );
+    if( !q || BatchJobStore::isFinished( q->state ) ) return;
+    if( q->state == QueuedJobState::Running )
+    {
+        m_stopIntent.insert( id, StopIntent::Cancel );
+        m_pool.stop( id );
+        return;
+    }
+    q->state = QueuedJobState::Cancelled;
+    persist();
+    emit jobChanged( id );
+}
+
+void BatchManager::retryJob( const QString &id )
+{
+    if( m_readOnly ) return;
+    QueuedJob *q = m_store.find( id );
+    if( !q || !( q->state == QueuedJobState::Failed || q->state == QueuedJobState::Cancelled ) ) return;
+    if( hasClaimedOutput( *q ) ) q->outputClaimed = true; /* sol r8b A3: resetRun clears framesDone, not the claim */
+    BatchJobStore::resetRun( q );
+    q->state = QueuedJobState::Queued;
+    persist();
+    emit jobChanged( id );
+    schedule();
+}
+
+void BatchManager::startQueue()
+{
+    if( m_readOnly ) return;
+    m_queueRunning = true;
+    emit queueChanged();
+    schedule();
+}
+
+void BatchManager::pauseQueue()
+{
+    m_queueRunning = false;
+    for( const QueuedJob &q : m_store.jobs() )
+        if( q.state == QueuedJobState::Running ) pauseJob( q.job.id );
+    emit queueChanged();
+}
+
+void BatchManager::cancelAll()
+{
+    m_queueRunning = false;
+    QStringList ids;
+    for( const QueuedJob &q : m_store.jobs() ) ids << q.job.id;
+    for( const QString &id : ids ) cancelJob( id );
+    emit queueChanged();
+}
+
+void BatchManager::clearFinished()
+{
+    QStringList ids;
+    for( const QueuedJob &q : m_store.jobs() )
+        if( q.state == QueuedJobState::Done || q.state == QueuedJobState::Cancelled ) ids << q.job.id;
+    for( const QString &id : ids ) removeJob( id );
+}
+
+void BatchManager::schedule()
+{
+    if( !m_queueRunning ) return;
+    while( m_pool.hasFreeSlot() )
+    {
+        const QString id = m_store.nextQueued();
+        if( id.isEmpty() ) break;
+        QueuedJob *q = m_store.find( id );
+        if( !launch( q ) ) continue; /* launch marked it Failed; try the next one */
+    }
+    bool anyActive = false;
+    for( const QueuedJob &q : m_store.jobs() )
+        if( q.state == QueuedJobState::Queued || q.state == QueuedJobState::Running ) anyActive = true;
+    if( !anyActive && m_pool.runningCount() == 0 )
+    {
+        m_queueRunning = false; /* the queue ran dry */
+        emit queueChanged();
+    }
+}
+
+bool BatchManager::launch( QueuedJob *job )
+{
+    if( hasClaimedOutput( *job ) ) job->outputClaimed = true; /* sol r8b A3 */
+    BatchJobStore::resetRun( job );
+    QString error;
+    /* sol A10: addJob is not the only way in; a queue.json written by hand or by an older build can hold a
+     * rendered job. Refuse it at launch too, while rendered jobs are off. */
+    if( isRenderedFormat( job->job.exportFormat ) && !renderedJobsAllowed() )
+    {
+        job->state = QueuedJobState::Failed;
+        job->message = tr( "Rendered-video jobs are not enabled in the batch queue yet (receipt parity check)." );
+        persist();
+        emit jobChanged( job->job.id );
+        return false;
+    }
+    /* sol r3 A2: addJob is not the only way in either; two jobs read from queue.json can share an output.
+     * Refuse the later one at launch, before it writes over the earlier one's frames. */
+    QString otherJob;
+    const QString clash = outputCollision( job->job, &otherJob, true );
+    if( !clash.isEmpty() )
+    {
+        job->state = QueuedJobState::Failed;
+        job->message = tr( "'%1' is also the output of queued job '%2' in %3; remove one of them or change its "
+                           "destination." ).arg( clash, otherJob, job->job.outputPath );
+        persist();
+        emit jobChanged( job->job.id );
+        return false;
+    }
+    if( !m_store.writeJobFile( *job, &error )
+     || !m_pool.start( job->job.id, m_store.jobFilePath( job->job.id ), &error ) )
+    {
+        job->state = QueuedJobState::Failed;
+        job->message = error;
+        persist();
+        emit jobChanged( job->job.id );
+        return false;
+    }
+    /* sol r8b A3: the child started, so it may have written into its output; from here on it owns that name. */
+    job->outputClaimed = true;
+    /* fable key3 B3: never record Running for a child the pool no longer holds (it already finished). */
+    if( !m_pool.isRunning( job->job.id ) )
+    {
+        persist();
+        return false;
+    }
+    job->state = QueuedJobState::Running;
+    persist();
+    emit jobChanged( job->job.id );
+    return true;
+}
+
+void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
+{
+    QueuedJob *q = m_store.find( id );
+    if( !q ) return;
+    if( BatchJobStore::applyEvent( q, event ) ) emit jobChanged( id );
+}
+
+void BatchManager::onJobFinished( const QString &id, int exitCode, bool stopped )
+{
+    const StopIntent intent = m_stopIntent.take( id );
+    QueuedJob *q = m_store.find( id );
+    if( q )
+    {
+        q->exitCode = exitCode;
+        q->fps = 0.0;
+        q->etaMs = -1;
+        /* r4 B4 (adversary r2 A4): a child that crashed, exited non-zero or was stopped (pause, cancel) may have
+         * reported frames it never wrote. Every clip no DONE/FAIL exported= settled drops back to what is committed,
+         * so the row and the cumulative bar never show provisional frames as done. */
+        if( stopped || exitCode != 0 ) BatchJobStore::settleUncommitted( q );
+        if( stopped && intent == StopIntent::Pause ) q->state = QueuedJobState::Paused;
+        else if( stopped ) q->state = QueuedJobState::Cancelled;
+        else if( exitCode == 0 )
+        {
+            q->state = QueuedJobState::Done;
+            q->framesTotal = qMax( q->framesTotal, q->framesDone );
+            q->framesDone = q->framesTotal;
+            q->message.clear();
+        }
+        else
+        {
+            q->state = QueuedJobState::Failed;
+            const QString reason = q->message.isEmpty() ? m_lastLog.value( id ) : q->message;
+            q->message = exitCode < 0 ? tr( "crashed: %1" ).arg( reason ) : tr( "exit %1: %2" ).arg( exitCode ).arg( reason );
+        }
+        persist();
+        emit jobChanged( id );
+    }
+    schedule();
+}
+
+bool BatchManager::trySave( QString *message )
+{
+    if( m_readOnly ) return false; /* never overwrite the owning window's queue.json */
+    QString saveError;
+    if( m_store.save( &saveError ) ) return true;
+    if( message ) *message = tr( "The batch queue could not be saved (%1); changes will not survive a restart." ).arg( saveError );
+    return false;
+}
+
+bool BatchManager::persist( QString *error )
+{
+    if( m_readOnly ) return false;
+    QString message;
+    if( trySave( &message ) ) return true;
+    if( error ) *error = message;
+    emit persistFailed( message );
+    return false;
+}

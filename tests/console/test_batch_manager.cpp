@@ -1,0 +1,940 @@
+/* IN-APP-BATCH-PROCESSING-1 (sol r1 adversary): the Batch panel's conductor, driven without a window.
+ *
+ *  - A2: a job whose output name another queued job already writes into the same destination is refused
+ *    (case and separators ignored); the same name in another destination is fine;
+ *  - A4: when queue.json cannot be written, addJob fails with the reason and the job is not kept;
+ *  - A5: a second manager on the same queue directory loads it read-only and refuses changes;
+ *  - A9: a CDNG job that was running when the window closed comes back Paused and resumes with --resume;
+ *  - A10: a rendered job read from queue.json is refused at launch while rendered jobs are off;
+ *  - r3 A2: destinations compare as the child resolves them (relative to its working directory), and two
+ *    jobs read from queue.json with one output refuse the later one at launch;
+ *  - r3 A3: a removal whose save fails keeps the job, its document and its receipts.
+ *
+ * Settings are isolated to a temporary store, so renderedJobsAllowed() reads false and nothing touches the
+ * user's own MLV App settings. No child process is started by any of these tests. */
+
+#include "../common/minitest.h"
+
+#include "../../platform/qt/AutomationSettings.h"
+#include "../../platform/qt/BatchManager.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QProcess>
+#include <QTemporaryDir>
+
+#include <string>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace {
+
+struct IsolatedSettings
+{
+    QTemporaryDir dir;
+    IsolatedSettings() { automation_settings::isolate( dir.path() ); }
+    ~IsolatedSettings() { automation_settings::releaseForTest(); }
+};
+
+BatchJob cdngJob( const QString &id, const QString &clip, const QString &outputName, const QString &output )
+{
+    BatchJob job;
+    job.id = id;
+    job.name = id;
+    job.exportFormat = QStringLiteral("cdng");
+    job.outputPath = output;
+    BatchJobClip c;
+    c.path = clip;
+    c.outputName = outputName;
+    job.clips << c;
+    return job;
+}
+
+void writeQueue( const QString &dir, const QByteArray &json )
+{
+    QDir().mkpath( dir );
+    QFile f( QDir( dir ).filePath( QStringLiteral("queue.json") ) );
+    f.open( QIODevice::WriteOnly );
+    f.write( json );
+}
+
+const QueuedJob *findJob( const BatchManager &m, const QString &id )
+{
+    for( const QueuedJob &q : m.store().jobs() ) if( q.job.id == id ) return &q;
+    return nullptr;
+}
+
+} // namespace
+
+TEST(BatchManager, RefusesAnOutputNameAnotherJobWritesToTheSameDestination)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("a"), QStringLiteral("C:/c/A"), QStringLiteral("001"), QStringLiteral("D:/out") ), 0, &error ));
+    error.clear();
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("b"), QStringLiteral("C:/c/B"), QStringLiteral("001"), QStringLiteral("D:/out") ), 0, &error ));
+    ASSERT_TRUE(error.contains( QStringLiteral("001") ));
+    error.clear();
+#ifdef Q_OS_WIN
+    const QString sameDestination = QStringLiteral("d:\\OUT\\");
+#else
+    const QString sameDestination = QStringLiteral("d:/OUT/");
+#endif
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("c"), QStringLiteral("C:/c/C"), QStringLiteral("001"), sameDestination ), 0, &error ));
+    ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("d"), QStringLiteral("C:/c/D"), QStringLiteral("001"), QStringLiteral("E:/out") ), 0, &error ));
+    ASSERT_EQ(2, m.store().jobs().size());
+}
+
+TEST(BatchManager, AJobThatCannotBeSavedIsNotKept)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    /* A directory where queue.json should be: every save fails. */
+    ASSERT_TRUE(QDir( store.path() ).mkpath( QStringLiteral("queue.json") ));
+    int signalled = 0;
+    QObject::connect( &m, &BatchManager::persistFailed, [&]( const QString & ) { ++signalled; } );
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("a"), QStringLiteral("C:/c/A"), QString(), QStringLiteral("D:/out") ), 0, &error ));
+    ASSERT_TRUE(error.contains( QStringLiteral("could not be saved") ));
+    ASSERT_TRUE(signalled >= 1);
+    ASSERT_EQ(0, m.store().jobs().size());
+}
+
+TEST(BatchManager, ASecondWindowOpensTheQueueReadOnly)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager first( store.path() );
+    QString error;
+    ASSERT_TRUE(first.loadQueue( &error ));
+    ASSERT_TRUE(!first.readOnly());
+
+    BatchManager second( store.path() );
+    error.clear();
+    ASSERT_TRUE(!second.loadQueue( &error ));
+    ASSERT_TRUE(second.readOnly());
+    ASSERT_TRUE(error.contains( QStringLiteral("another MLV App window") ));
+    error.clear();
+    ASSERT_TRUE(!second.addJob( cdngJob( QStringLiteral("b"), QStringLiteral("C:/c/B"), QString(), QStringLiteral("D:/out") ), 0, &error ));
+    ASSERT_TRUE(first.addJob( cdngJob( QStringLiteral("a"), QStringLiteral("C:/c/A"), QString(), QStringLiteral("D:/out") ), 0, &error ));
+    ASSERT_EQ(1, first.store().jobs().size());
+    ASSERT_EQ(0, second.store().jobs().size());
+}
+
+TEST(BatchManager, AnInterruptedCdngJobResumesWithResume)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    writeQueue( store.path(), QByteArray(
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":[{\"state\":\"running\",\"framesDone\":0,"
+        "\"job\":{\"id\":\"j\",\"clips\":[\"C:/c/A\"],\"output\":\"D:/out\",\"format\":\"cdng\"}}]}") );
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    const QueuedJob *q = findJob( m, QStringLiteral("j") );
+    ASSERT_TRUE(q != nullptr);
+    ASSERT_TRUE(q->state == QueuedJobState::Paused);
+    ASSERT_TRUE(!q->job.resume);
+    m.resumeJob( QStringLiteral("j") );
+    q = findJob( m, QStringLiteral("j") );
+    ASSERT_TRUE(q->state == QueuedJobState::Queued);
+    ASSERT_TRUE(q->job.resume);
+}
+
+TEST(BatchManager, ARenderedJobFromTheQueueFileIsRefusedAtLaunch)
+{
+    IsolatedSettings settings;
+    ASSERT_TRUE(!BatchManager::renderedJobsAllowed());
+    QTemporaryDir store;
+    writeQueue( store.path(), QByteArray(
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":[{\"state\":\"queued\",\"job\":{\"id\":\"r\","
+        "\"clips\":[\"C:/c/A\"],\"output\":\"D:/out\",\"format\":\"rendered\","
+        "\"rendered\":{\"codec\":\"h264\",\"container\":\"mp4\"}}}]}") );
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_EQ(1, m.store().jobs().size());
+    m.startQueue();
+    const QueuedJob *q = findJob( m, QStringLiteral("r") );
+    ASSERT_TRUE(q != nullptr);
+    ASSERT_TRUE(q->state == QueuedJobState::Failed);
+    ASSERT_TRUE(q->message.contains( QStringLiteral("Rendered") ));
+    ASSERT_EQ(0, m.pool().runningCount());
+}
+
+TEST(BatchManager, ARelativeDestinationIsTheChildsWorkingDirectory)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    QTemporaryDir appDir;
+    BatchManager m( store.path() );
+    m.pool().setProgram( QDir( appDir.path() ).filePath( QStringLiteral("MLVApp.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("a"), QStringLiteral("C:/c/A"), QStringLiteral("same"), QStringLiteral("out") ), 0, &error ));
+    error.clear();
+    const QString absolute = QDir( appDir.path() ).filePath( QStringLiteral("out") );
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("b"), QStringLiteral("C:/c/B"), QStringLiteral("same"), absolute ), 0, &error ));
+    ASSERT_TRUE(error.contains( QStringLiteral("same") ));
+    /* the same once the folder exists (canonical path) */
+    ASSERT_TRUE(QDir().mkpath( absolute ));
+    error.clear();
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("c"), QStringLiteral("C:/c/C"), QStringLiteral("same"), absolute + QStringLiteral("/./") ), 0, &error ));
+    ASSERT_EQ(1, m.store().jobs().size());
+}
+
+TEST(BatchManager, TwoQueuedJobsWithOneOutputRefuseTheLaterAtLaunch)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    writeQueue( store.path(), QByteArray(
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"queued\",\"job\":{\"id\":\"j1\",\"clips\":[{\"path\":\"C:/c/A\",\"outputName\":\"same\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"queued\",\"job\":{\"id\":\"j2\",\"clips\":[{\"path\":\"C:/c/B\",\"outputName\":\"same\"}],\"output\":\"d:/OUT\",\"format\":\"cdng\"}}]}") );
+    BatchManager m( store.path() );
+    /* No child may start in a test: j1 gets a program that does not exist. */
+    m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_EQ(2, m.store().jobs().size());
+    m.startQueue();
+    const QueuedJob *j1 = findJob( m, QStringLiteral("j1") );
+    const QueuedJob *j2 = findJob( m, QStringLiteral("j2") );
+    ASSERT_TRUE(j1 != nullptr && j2 != nullptr);
+    ASSERT_TRUE(!j1->message.contains( QStringLiteral("also the output") ));
+    ASSERT_TRUE(j2->state == QueuedJobState::Failed);
+    ASSERT_TRUE(j2->message.contains( QStringLiteral("also the output") ));
+    ASSERT_EQ(0, m.pool().runningCount());
+}
+
+TEST(BatchManager, ARemovalThatCannotBeSavedKeepsTheJobAndItsReceipt)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    BatchJob job = cdngJob( QStringLiteral("j"), QStringLiteral("C:/c/A"), QString(), QStringLiteral("D:/out") );
+    const QString receipt = m.store().receiptPathFor( job.id, 0 );
+    ASSERT_TRUE(QDir().mkpath( QFileInfo( receipt ).absolutePath() ));
+    {
+        QFile f( receipt );
+        ASSERT_TRUE(f.open( QIODevice::WriteOnly ));
+        f.write( "<receipt/>" );
+    }
+    job.clips[0].receiptPath = receipt;
+    ASSERT_TRUE(m.addJob( job, 0, &error ));
+    const QString jobFile = m.store().jobFilePath( job.id );
+    ASSERT_TRUE(QFileInfo( jobFile ).isFile());
+
+    /* queue.json replaced by a directory: the save fails. */
+    const QString queueFile = QDir( store.path() ).filePath( QStringLiteral("queue.json") );
+    ASSERT_TRUE(QFile::remove( queueFile ));
+    ASSERT_TRUE(QDir().mkpath( queueFile ));
+    m.removeJob( job.id );
+    ASSERT_TRUE(findJob( m, job.id ) != nullptr);
+    ASSERT_TRUE(QFileInfo( receipt ).isFile());
+    ASSERT_TRUE(QFileInfo( jobFile ).isFile());
+
+    /* Once the queue can be saved, the removal deletes the files too. */
+    ASSERT_TRUE(QDir( queueFile ).removeRecursively());
+    m.removeJob( job.id );
+    ASSERT_TRUE(findJob( m, job.id ) == nullptr);
+    ASSERT_TRUE(!QFileInfo( receipt ).exists());
+    ASSERT_TRUE(!QFileInfo( jobFile ).exists());
+}
+
+/* sol r4b A4: a queue.json that exists but cannot be read (here: a schema this build does not know) makes the
+ * window read-only; adding a job is refused and the file keeps its bytes. */
+TEST(BatchManager, AQueueThatCannotBeReadIsNeverOverwritten)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    const QByteArray unreadable = "{\"schema\":\"mlvapp.batch-queue/9\",\"jobs\":[{\"job\":{\"id\":\"old\"}}]}";
+    writeQueue( store.path(), unreadable );
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(!m.loadQueue( &error ));
+    ASSERT_TRUE(m.readOnly());
+    error.clear();
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("new"), QStringLiteral("C:/c/N"), QStringLiteral("N"), QStringLiteral("D:/out") ), 0, &error ));
+    ASSERT_TRUE(!error.isEmpty());
+    QFile f( QDir( store.path() ).filePath( QStringLiteral("queue.json") ) );
+    ASSERT_TRUE(f.open( QIODevice::ReadOnly ));
+    ASSERT_EQ(std::string( unreadable.constData() ), f.readAll().toStdString());
+}
+
+/* sol r4b A6: the queue lock is still held while the worker pool is torn down (its destructor kills the
+ * children), so another window cannot take the queue and start the same job before they are gone. */
+TEST(BatchManager, TheQueueLockIsHeldUntilTheWorkersAreGone)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    const QString lockPath = QDir( store.path() ).filePath( QStringLiteral("queue.lock") );
+    BatchManager *m = new BatchManager( store.path() );
+    QString error;
+    ASSERT_TRUE(m->loadQueue( &error ));
+    bool heldWhileWorkersStop = false;
+    QObject::connect( &m->pool(), &QObject::destroyed, [&]() {
+        QLockFile probe( lockPath );
+        probe.setStaleLockTime( 0 );
+        heldWhileWorkersStop = !probe.tryLock( 0 );
+        if( !heldWhileWorkersStop ) probe.unlock();
+    } );
+    delete m;
+    ASSERT_TRUE(heldWhileWorkersStop);
+    QLockFile after( lockPath );
+    ASSERT_TRUE(after.tryLock( 0 ));
+    after.unlock();
+}
+
+/* sol r4b A10: the window writes a job's receipt before addJob decides. A refusal (here: no destination, and a
+ * read-only window) deletes it, so the queue folder never holds receipts of jobs it does not list. */
+TEST(BatchManager, ARefusedJobLeavesNoReceiptBehind)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    auto writeReceipt = []( const QString &path ) {
+        QDir().mkpath( QFileInfo( path ).absolutePath() );
+        QFile f( path );
+        f.open( QIODevice::WriteOnly );
+        f.write( "<receipt/>" );
+    };
+    BatchManager owner( store.path() );
+    QString error;
+    ASSERT_TRUE(owner.loadQueue( &error ));
+    BatchJob noDestination = cdngJob( owner.newJobId(), QStringLiteral("C:/c/A"), QStringLiteral("A"), QString() );
+    noDestination.clips[0].receiptPath = owner.store().receiptPathFor( noDestination.id, 0 );
+    writeReceipt( noDestination.clips[0].receiptPath );
+    ASSERT_TRUE(QFileInfo::exists( noDestination.clips[0].receiptPath ));
+    ASSERT_TRUE(!owner.addJob( noDestination, 0, &error ));
+    ASSERT_TRUE(!QFileInfo::exists( noDestination.clips[0].receiptPath ));
+
+    BatchManager reader( store.path() );
+    ASSERT_TRUE(!reader.loadQueue( &error ));
+    BatchJob fromReader = cdngJob( reader.newJobId(), QStringLiteral("C:/c/B"), QStringLiteral("B"), QStringLiteral("D:/out") );
+    fromReader.clips[0].receiptPath = reader.store().receiptPathFor( fromReader.id, 0 );
+    writeReceipt( fromReader.clips[0].receiptPath );
+    ASSERT_TRUE(!reader.addJob( fromReader, 0, &error ));
+    ASSERT_TRUE(!QFileInfo::exists( fromReader.clips[0].receiptPath ));
+}
+
+/* sol r6 A2, the json's input: jobs a and b, different clips, one output name and destination. a ran (here:
+ * read back Done), then b was moved ahead of it. b now launches first in queue order and must still be refused,
+ * because a already wrote that output. A later job that never wrote anything (cancelled with no frames) does
+ * not block. */
+TEST(BatchManager, AJobMovedAheadOfOneThatAlreadyWroteItsOutputIsRefusedAtLaunch)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    writeQueue( store.path(), QByteArray(
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"done\",\"framesDone\":10,\"framesTotal\":10,\"job\":{\"id\":\"a\",\"clips\":[{\"path\":\"C:/c/A\",\"outputName\":\"same\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"queued\",\"job\":{\"id\":\"b\",\"clips\":[{\"path\":\"C:/c/B\",\"outputName\":\"same\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"cancelled\",\"framesDone\":0,\"job\":{\"id\":\"c\",\"clips\":[{\"path\":\"C:/c/C\",\"outputName\":\"other\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"queued\",\"job\":{\"id\":\"d\",\"clips\":[{\"path\":\"C:/c/D\",\"outputName\":\"other\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}}]}") );
+    BatchManager m( store.path() );
+    /* No child may start in a test: a program that does not exist. */
+    m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_EQ(4, m.store().jobs().size());
+    m.moveJob( QStringLiteral("b"), -1 );
+    m.moveJob( QStringLiteral("d"), -1 );
+    ASSERT_TRUE(m.store().jobs().at( 0 ).job.id == QStringLiteral("b"));
+    ASSERT_TRUE(m.store().jobs().at( 2 ).job.id == QStringLiteral("d"));
+    m.startQueue();
+    const QueuedJob *a = findJob( m, QStringLiteral("a") );
+    const QueuedJob *b = findJob( m, QStringLiteral("b") );
+    const QueuedJob *d = findJob( m, QStringLiteral("d") );
+    ASSERT_TRUE(a != nullptr && b != nullptr && d != nullptr);
+    ASSERT_TRUE(a->state == QueuedJobState::Done);
+    ASSERT_TRUE(b->state == QueuedJobState::Failed);
+    ASSERT_TRUE(b->message.contains( QStringLiteral("also the output") ));
+    /* d failed only because its program does not exist, not on c's name: c wrote nothing */
+    ASSERT_TRUE(!d->message.contains( QStringLiteral("also the output") ));
+    ASSERT_EQ(0, m.pool().runningCount());
+}
+
+/* sol r6 A4, the json's input (clip path replaced by this suite's placeholder): "jobs" is an object, not a list.
+ * The queue cannot be interpreted, so the window is read-only, adding a job is refused, and the file keeps its
+ * bytes. */
+TEST(BatchManager, AQueueWhoseJobsAreNotAListIsNeverOverwritten)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    const QByteArray notAList = "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":{\"job\":{\"id\":\"old\",\"clips\":[\"C:/c/A\"],"
+                                "\"output\":\"D:/out\"},\"state\":\"paused\"}}";
+    writeQueue( store.path(), notAList );
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(!m.loadQueue( &error ));
+    ASSERT_TRUE(m.readOnly());
+    error.clear();
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("new"), QStringLiteral("C:/c/N"), QStringLiteral("N"), QStringLiteral("D:/out") ), 0, &error ));
+    ASSERT_TRUE(!error.isEmpty());
+    QFile f( QDir( store.path() ).filePath( QStringLiteral("queue.json") ) );
+    ASSERT_TRUE(f.open( QIODevice::ReadOnly ));
+    ASSERT_EQ(std::string( notAList.constData() ), f.readAll().toStdString());
+
+    /* the same for a missing "jobs" and for jobs that is a string */
+    for( const QByteArray &bad : { QByteArray( "{\"schema\":\"mlvapp.batch-queue/1\"}" ),
+                                   QByteArray( "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":\"x\"}" ) } )
+    {
+        QTemporaryDir other;
+        writeQueue( other.path(), bad );
+        BatchManager n( other.path() );
+        ASSERT_TRUE(!n.loadQueue( &error ));
+        ASSERT_TRUE(n.readOnly());
+    }
+}
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 (sol r8b A3, the json's input with placeholder clip paths): queue order b Queued, then a
+ * Paused with framesDone 10 of 20; both write output name "same" into D:/out, and a's first ten DNGs exist. With the
+ * queue stopped, Resume a, then Start queue: b launches first and must be refused, because a has written that output
+ * and still owns it (a resumed job is Queued again, but its frames are on disk). Sibling: Retry of a Failed or
+ * Cancelled job that had exported frames clears its run progress, and must not clear its claim either. No child
+ * starts: the program does not exist. */
+TEST(BatchManager, AResumedOrRetriedJobKeepsItsClaimOnTheOutputItWrote)
+{
+    IsolatedSettings settings;
+    for( const char *previous : { "paused", "failed", "cancelled" } )
+    {
+        QTemporaryDir store;
+        writeQueue( store.path(), QByteArray(
+            "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+            "{\"state\":\"queued\",\"job\":{\"id\":\"b\",\"clips\":[{\"path\":\"C:/clips/B\",\"outputName\":\"same\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+            "{\"state\":\"" ) + QByteArray( previous ) + QByteArray( "\",\"framesDone\":10,\"framesTotal\":20,"
+            "\"job\":{\"id\":\"a\",\"clips\":[{\"path\":\"C:/clips/A\",\"outputName\":\"same\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}}]}") );
+        BatchManager m( store.path() );
+        m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+        QString error;
+        ASSERT_TRUE(m.loadQueue( &error ));
+        ASSERT_EQ(2, m.store().jobs().size());
+        if( QByteArray( previous ) == "paused" ) m.resumeJob( QStringLiteral("a") );
+        else m.retryJob( QStringLiteral("a") );
+        const QueuedJob *a = findJob( m, QStringLiteral("a") );
+        ASSERT_TRUE(a != nullptr);
+        ASSERT_TRUE(a->state == QueuedJobState::Queued);
+        m.startQueue();
+        const QueuedJob *b = findJob( m, QStringLiteral("b") );
+        ASSERT_TRUE(b != nullptr);
+        ASSERT_TRUE(b->state == QueuedJobState::Failed);
+        ASSERT_TRUE(b->message.contains( QStringLiteral("also the output") ));
+        ASSERT_EQ(0, m.pool().runningCount());
+    }
+}
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r4 B2 (adversary r2 A1, sol r3 B2): Windows makes one folder of "shot", "shot." and
+ * "SHOT. ." (it drops a name's trailing dots and spaces and ignores case), so two jobs with those output names in one
+ * destination export into one folder. Compared with the engine's own windowsFolderKey, they are refused at add and
+ * at launch; the same for a destination spelled with a trailing dot. "shot2" is another folder. No child starts. */
+TEST(BatchManager, OutputNamesWindowsMakesOneFolderOfCollide)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("a"), QStringLiteral("C:/c/A"), QStringLiteral("shot"), QStringLiteral("D:/out") ), 0, &error ));
+    int n = 0;
+    for( const char *same : { "shot.", "shot. ", "SHOT. .", "shot.." } )
+    {
+        error.clear();
+        const QString id = QStringLiteral("s%1").arg( n++ );
+        ASSERT_TRUE(!m.addJob( cdngJob( id, QStringLiteral("C:/c/%1").arg( id ), QString::fromLatin1( same ), QStringLiteral("D:/out") ), 0, &error ));
+        ASSERT_TRUE(error.contains( QStringLiteral("already the output") ));
+    }
+    error.clear();
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("dot"), QStringLiteral("C:/c/D"), QStringLiteral("shot"), QStringLiteral("D:/out.") ), 0, &error ));
+    ASSERT_TRUE(error.contains( QStringLiteral("already the output") ));
+    ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("two"), QStringLiteral("C:/c/T"), QStringLiteral("shot2"), QStringLiteral("D:/out") ), 0, &error ));
+    ASSERT_EQ(2, m.store().jobs().size());
+
+    QTemporaryDir launchStore;
+    writeQueue( launchStore.path(), QByteArray(
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"queued\",\"job\":{\"id\":\"j1\",\"clips\":[{\"path\":\"C:/c/A\",\"outputName\":\"shot\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"queued\",\"job\":{\"id\":\"j2\",\"clips\":[{\"path\":\"C:/c/B\",\"outputName\":\"shot.\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"queued\",\"job\":{\"id\":\"j3\",\"clips\":[{\"path\":\"C:/c/C\",\"outputName\":\"shot\"}],\"output\":\"D:/out. \",\"format\":\"cdng\"}}]}") );
+    BatchManager l( launchStore.path() );
+    l.pool().setProgram( QDir( launchStore.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    ASSERT_TRUE(l.loadQueue( &error ));
+    ASSERT_EQ(3, l.store().jobs().size());
+    l.startQueue();
+    for( const char *later : { "j2", "j3" } )
+    {
+        const QueuedJob *q = findJob( l, QString::fromLatin1( later ) );
+        ASSERT_TRUE(q != nullptr);
+        ASSERT_TRUE(q->state == QueuedJobState::Failed);
+        ASSERT_TRUE(q->message.contains( QStringLiteral("also the output") ));
+    }
+    ASSERT_EQ(0, l.pool().runningCount());
+}
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r4 B1 (adversary r2 A3, sol r3 B1): queue.json cannot be replaced while job documents
+ * can be written. Adding job b fails to save; the warning the window shows runs an event loop, in which a running
+ * job finishing calls the scheduler (modelled here: the persistFailed handler starts the queue). b was never
+ * accepted, so by the time anyone hears of the failure it is gone: the scheduler never sees it, it is never
+ * launched, and its job document is removed. Sibling (removal, reorder): a removal or a move whose save fails is
+ * already undone when the warning comes, so nobody ever sees the queue without the job or in the new order. */
+TEST(BatchManager, AChangeThatCannotBeSavedIsUndoneBeforeAnyoneHearsOfIt)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("a"), QStringLiteral("C:/c/A"), QStringLiteral("A"), QStringLiteral("D:/out") ), 0, &error ));
+    const QString queueFile = QDir( store.path() ).filePath( QStringLiteral("queue.json") );
+    ASSERT_TRUE(QFile::remove( queueFile ));
+    ASSERT_TRUE(QDir().mkpath( queueFile ));
+
+    int warnings = 0;
+    bool inHandler = false;
+    bool startScheduler = true;
+    QStringList seenOrders;
+    int bChanges = 0;
+    auto order = [&m]() {
+        QStringList ids;
+        for( const QueuedJob &q : m.store().jobs() ) ids << q.job.id;
+        return ids.join( QLatin1Char(',') );
+    };
+    QObject::connect( &m, &BatchManager::jobChanged, [&]( const QString &id ) { if( id == QStringLiteral("b") ) ++bChanges; } );
+    QObject::connect( &m, &BatchManager::persistFailed, [&]( const QString & ) {
+        ++warnings;
+        if( inHandler ) return;
+        inHandler = true;
+        seenOrders << order();
+        if( startScheduler ) m.startQueue(); /* a running job finished while the warning was open */
+        inHandler = false;
+    } );
+    const QString bFile = m.store().jobFilePath( QStringLiteral("b") );
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("b"), QStringLiteral("C:/c/B"), QStringLiteral("B"), QStringLiteral("D:/out") ), 0, &error ));
+    ASSERT_TRUE(error.contains( QStringLiteral("could not be saved") ));
+    ASSERT_TRUE(warnings >= 1);
+    ASSERT_TRUE(seenOrders.size() == 1 && seenOrders.at( 0 ) == QStringLiteral("a"));
+    ASSERT_EQ(0, bChanges);
+    ASSERT_TRUE(findJob( m, QStringLiteral("b") ) == nullptr);
+    ASSERT_TRUE(!QFileInfo::exists( bFile ));
+
+    /* removal and reorder of queued jobs whose save fails (the queue stays stopped: a and c only wait) */
+    m.pauseQueue();
+    startScheduler = false;
+    ASSERT_TRUE(QDir( queueFile ).removeRecursively());
+    m.store().find( QStringLiteral("a") )->state = QueuedJobState::Queued;
+    m.store().find( QStringLiteral("a") )->message.clear();
+    ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("c"), QStringLiteral("C:/c/C"), QStringLiteral("C"), QStringLiteral("D:/out") ), 0, &error ));
+    ASSERT_TRUE(QFile::remove( queueFile ));
+    ASSERT_TRUE(QDir().mkpath( queueFile ));
+    seenOrders.clear();
+    m.removeJob( QStringLiteral("c") );
+    m.moveJob( QStringLiteral("c"), -1 );
+    ASSERT_TRUE(seenOrders == QStringList() << QStringLiteral("a,c") << QStringLiteral("a,c"));
+    ASSERT_TRUE(order() == QStringLiteral("a,c"));
+    ASSERT_TRUE(QFileInfo::exists( m.store().jobFilePath( QStringLiteral("c") ) ));
+}
+
+namespace {
+
+QJsonObject event( const char *kind, double frame = -1, double total = -1 )
+{
+    QJsonObject o;
+    o.insert( QStringLiteral("event"), QString::fromLatin1( kind ) );
+    o.insert( QStringLiteral("clip"), QStringLiteral("A") );
+    if( frame >= 0 ) o.insert( QStringLiteral("frame"), frame );
+    if( total >= 0 ) o.insert( QStringLiteral("total"), total );
+    o.insert( QStringLiteral("ms"), 100.0 );
+    return o;
+}
+
+} // namespace
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r4 B4 (adversary r2 A4, sol r3 B4): FRAME events are provisional (the async CDNG writer
+ * reports a frame when it is queued). A one-frame job says FILE, FRAME 1/1 and crashes before any DNG is committed
+ * and before any FAIL line: the job is Failed with 0 frames done and the queue reads 0/1, not 100%. The same for a
+ * non-zero exit without FAIL, and for pause and cancel (the child is killed mid-clip). A clip settled by DONE keeps
+ * its count, and a resumed clip keeps its credit (frames an earlier run committed). */
+TEST(BatchManager, AnAbnormalEndCountsOnlyCommittedFrames)
+{
+    IsolatedSettings settings;
+    struct Case { const char *how; int exitCode; bool stopped; QueuedJobState state; };
+    const Case cases[] = {
+        { "crash", -1, false, QueuedJobState::Failed },
+        { "exit", 3, false, QueuedJobState::Failed },
+        { "pause", -1, true, QueuedJobState::Paused },
+        { "cancel", -1, true, QueuedJobState::Cancelled },
+    };
+    for( const Case &c : cases )
+    {
+        QTemporaryDir store;
+        BatchManager m( store.path() );
+        QString error;
+        ASSERT_TRUE(m.loadQueue( &error ));
+        ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("one"), QStringLiteral("C:/c/A"), QStringLiteral("A"), QStringLiteral("D:/out") ), 1, &error ));
+        m.store().find( QStringLiteral("one") )->state = QueuedJobState::Running;
+        emit m.pool().jobEvent( QStringLiteral("one"), event( "file" ) );
+        emit m.pool().jobEvent( QStringLiteral("one"), event( "frame", 1, 1 ) );
+        ASSERT_EQ(1, (int)findJob( m, QStringLiteral("one") )->framesDone);
+        /* sibling: saved while running (the window closes), it comes back Paused at its committed 0 frames */
+        ASSERT_TRUE(m.store().save( &error ));
+        {
+            BatchJobStore reread( store.path() );
+            ASSERT_TRUE(reread.load( &error ));
+            ASSERT_TRUE(reread.at( 0 ).state == QueuedJobState::Paused);
+            ASSERT_EQ(0, (int)reread.at( 0 ).framesDone);
+        }
+        if( QByteArray( c.how ) == "pause" ) m.pauseJob( QStringLiteral("one") );
+        if( QByteArray( c.how ) == "cancel" ) m.cancelJob( QStringLiteral("one") );
+        emit m.pool().jobFinished( QStringLiteral("one"), c.exitCode, c.stopped );
+        const QueuedJob *q = findJob( m, QStringLiteral("one") );
+        ASSERT_TRUE(q != nullptr);
+        ASSERT_TRUE(q->state == c.state);
+        ASSERT_EQ(0, (int)q->framesDone);
+        if( c.state == QueuedJobState::Failed )
+        {
+            ASSERT_EQ(0, (int)BatchJobStore::cumulativeFramesDone( m.store().jobs() ));
+            ASSERT_TRUE(BatchJobStore::cumulativeFraction( m.store().jobs() ) < 1.0);
+        }
+        else
+        {
+            ASSERT_EQ(0, (int)BatchJobStore::cumulativeFramesDone( m.store().jobs() ));
+            ASSERT_NEAR(0.0, BatchJobStore::cumulativeFraction( m.store().jobs() ), 1e-12);
+        }
+    }
+
+    /* two clips: A settled by DONE exported=10; B resumed with 4 frames credited, FRAME 2/6, then a crash: 10 + 4 */
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    BatchJob two = cdngJob( QStringLiteral("two"), QStringLiteral("C:/c/A"), QStringLiteral("A"), QStringLiteral("D:/out") );
+    BatchJobClip b;
+    b.path = QStringLiteral("C:/c/B");
+    b.outputName = QStringLiteral("B");
+    two.clips << b;
+    ASSERT_TRUE(m.addJob( two, 20, &error ));
+    m.store().find( QStringLiteral("two") )->state = QueuedJobState::Running;
+    QJsonObject done = event( "done" );
+    done.insert( QStringLiteral("exported"), 10.0 );
+    done.insert( QStringLiteral("skipped"), 0.0 );
+    QJsonObject resume = event( "resume" );
+    resume.insert( QStringLiteral("credit"), 4.0 );
+    emit m.pool().jobEvent( QStringLiteral("two"), event( "file" ) );
+    emit m.pool().jobEvent( QStringLiteral("two"), event( "frame", 10, 10 ) );
+    emit m.pool().jobEvent( QStringLiteral("two"), done );
+    emit m.pool().jobEvent( QStringLiteral("two"), event( "file" ) );
+    emit m.pool().jobEvent( QStringLiteral("two"), resume );
+    emit m.pool().jobEvent( QStringLiteral("two"), event( "frame", 2, 6 ) );
+    ASSERT_EQ(16, (int)findJob( m, QStringLiteral("two") )->framesDone);
+    emit m.pool().jobFinished( QStringLiteral("two"), -1, false );
+    const QueuedJob *q = findJob( m, QStringLiteral("two") );
+    ASSERT_TRUE(q->state == QueuedJobState::Failed);
+    ASSERT_EQ(14, (int)q->framesDone);
+    ASSERT_EQ(14, (int)BatchJobStore::cumulativeFramesDone( m.store().jobs() ));
+}
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary 09c50a6c A1, the json's input): a 200-frame resumed job with 90 frames
+ * already on disk. The child says FILE A frames=200 and RESUME A credit=90, and is paused before its first FRAME. The
+ * credit is committed work: the row reads 90 at once, a save while it runs keeps 90, and the Paused row and its saved
+ * framesDone stay 90 after the stop, never 0. Sibling: a crash at the same point fails the job at 90 too. */
+TEST(BatchManager, AResumeCreditSurvivesAStopBeforeTheFirstFrame)
+{
+    IsolatedSettings settings;
+    for( const char *how : { "pause", "crash" } )
+    {
+        QTemporaryDir store;
+        BatchManager m( store.path() );
+        QString error;
+        ASSERT_TRUE(m.loadQueue( &error ));
+        BatchJob job = cdngJob( QStringLiteral("r"), QStringLiteral("C:/clips/A"), QStringLiteral("A"), QStringLiteral("D:/out") );
+        job.resume = true;
+        ASSERT_TRUE(m.addJob( job, 200, &error ));
+        m.store().find( QStringLiteral("r") )->state = QueuedJobState::Running;
+        QJsonObject file = event( "file" );
+        file.insert( QStringLiteral("frames"), 200.0 );
+        QJsonObject resume = event( "resume" );
+        resume.insert( QStringLiteral("credit"), 90.0 );
+        emit m.pool().jobEvent( QStringLiteral("r"), file );
+        emit m.pool().jobEvent( QStringLiteral("r"), resume );
+        ASSERT_EQ(90, (int)findJob( m, QStringLiteral("r") )->framesDone);
+        ASSERT_TRUE(m.store().save( &error ));
+        {
+            BatchJobStore reread( store.path() );
+            ASSERT_TRUE(reread.load( &error ));
+            ASSERT_EQ(90, (int)reread.at( 0 ).framesDone);
+        }
+        const bool pause = QByteArray( how ) == "pause";
+        if( pause ) m.pauseJob( QStringLiteral("r") );
+        emit m.pool().jobFinished( QStringLiteral("r"), -1, pause );
+        const QueuedJob *q = findJob( m, QStringLiteral("r") );
+        ASSERT_TRUE(q != nullptr);
+        ASSERT_TRUE(q->state == ( pause ? QueuedJobState::Paused : QueuedJobState::Failed ));
+        ASSERT_EQ(90, (int)q->framesDone);
+        ASSERT_EQ(90, (int)BatchJobStore::cumulativeFramesDone( m.store().jobs() ));
+        BatchJobStore reread( store.path() );
+        ASSERT_TRUE(reread.load( &error ));
+        ASSERT_EQ(90, (int)reread.at( 0 ).framesDone);
+    }
+}
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary 09c50a6c A3, the json's input with placeholder clip paths): queue.json holds
+ * paused jobs "a" and "A". On Windows both names are one folder, jobs/a, so they are one job id: the second is not
+ * listed (it is kept verbatim in the file, like any entry this build cannot take) and removing "a" deletes nothing
+ * the kept "A" entry still names (its receipt stays). Sibling: add refuses an id that differs from a queued one only
+ * in case, and its receipt (the queued job's folder) is not deleted by that refusal. */
+TEST(BatchManager, JobIdsThatDifferOnlyInCaseAreOneJob)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    const QString receiptA = QDir( store.path() ).filePath( QStringLiteral("jobs/A/clip1.marxml") );
+    ASSERT_TRUE(QDir().mkpath( QFileInfo( receiptA ).absolutePath() ));
+    {
+        QFile f( receiptA );
+        ASSERT_TRUE(f.open( QIODevice::WriteOnly ));
+        f.write( "<receipt/>" );
+    }
+    const QString receipta = QDir( store.path() ).filePath( QStringLiteral("jobs/a/clip1.marxml") );
+    writeQueue( store.path(), QStringLiteral(
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"paused\",\"job\":{\"id\":\"a\",\"clips\":[{\"path\":\"C:/clips/A\",\"receipt\":\"%1\",\"outputName\":\"A\"}],\"output\":\"D:/out\"}},"
+        "{\"state\":\"paused\",\"job\":{\"id\":\"A\",\"clips\":[{\"path\":\"C:/clips/B\",\"receipt\":\"%2\",\"outputName\":\"B\"}],\"output\":\"D:/out\"}}]}" )
+        .arg( receipta, receiptA ).toUtf8() );
+    BatchManager m( store.path() );
+    m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_EQ(1, m.store().jobs().size());
+    ASSERT_TRUE(m.store().jobs().at( 0 ).job.id == QStringLiteral("a"));
+
+    /* add: "A" and "a" are taken; the refusal leaves the folder both share alone */
+    BatchJob upper = cdngJob( QStringLiteral("A"), QStringLiteral("C:/clips/C"), QStringLiteral("C"), QStringLiteral("D:/out") );
+    error.clear();
+    ASSERT_TRUE(!m.addJob( upper, 0, &error ));
+    ASSERT_TRUE(!error.isEmpty());
+    ASSERT_TRUE(QFileInfo::exists( receiptA ));
+    {
+        BatchJobStore direct( QDir( store.path() ).filePath( QStringLiteral("direct") ) );
+        ASSERT_TRUE(direct.add( cdngJob( QStringLiteral("x"), QStringLiteral("C:/clips/A"), QStringLiteral("A"), QStringLiteral("D:/out") ), 0, &error ));
+        ASSERT_TRUE(!direct.add( cdngJob( QStringLiteral("X"), QStringLiteral("C:/clips/B"), QStringLiteral("B"), QStringLiteral("D:/out") ), 0, &error ));
+        ASSERT_EQ(1, direct.count());
+    }
+
+    /* remove "a": the kept "A" entry still names jobs/A, so its receipt survives, and so does the entry */
+    m.removeJob( QStringLiteral("a") );
+    ASSERT_TRUE(findJob( m, QStringLiteral("a") ) == nullptr);
+    ASSERT_TRUE(QFileInfo::exists( receiptA ));
+    QFile saved( QDir( store.path() ).filePath( QStringLiteral("queue.json") ) );
+    ASSERT_TRUE(saved.open( QIODevice::ReadOnly ));
+    const QByteArray bytes = saved.readAll();
+    ASSERT_TRUE(bytes.contains( "\"id\": \"A\"" ));
+    ASSERT_TRUE(!bytes.contains( "\"id\": \"a\"" ));
+}
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A4, the json's input with placeholder paths): a job whose id is "."
+ * is refused, and the cleanup after that refusal must not delete jobs/. (every queued job's document and receipts). */
+TEST(BatchManager, ARefusedJobWithAnUnsafeIdDeletesNothing)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("a"), QStringLiteral("C:/clips/A"), QStringLiteral("A"), QStringLiteral("D:/out") ), 0, &error ));
+    const QString document = m.store().jobFilePath( QStringLiteral("a") );
+    const QString receipt = QDir( store.path() ).filePath( QStringLiteral("jobs/a/clip1.marxml") );
+    ASSERT_TRUE(QDir().mkpath( QFileInfo( receipt ).absolutePath() ));
+    {
+        QFile f( receipt );
+        ASSERT_TRUE(f.open( QIODevice::WriteOnly ));
+        f.write( "<receipt/>" );
+    }
+    for( const QString &id : { QStringLiteral("."), QStringLiteral(".."), QStringLiteral("a/..") } )
+    {
+        error.clear();
+        ASSERT_TRUE(!m.addJob( cdngJob( id, QStringLiteral("C:/clips/B"), QStringLiteral("B"), QStringLiteral("D:/out") ), 0, &error ));
+        ASSERT_TRUE(!error.isEmpty());
+        ASSERT_TRUE(QFileInfo::exists( document ));
+        ASSERT_TRUE(QFileInfo::exists( receipt ));
+    }
+}
+
+namespace {
+
+/* A folder link: a junction on Windows (needs no special rights), a symlink elsewhere. */
+bool makeFolderLink( const QString &link, const QString &target )
+{
+#ifdef Q_OS_WIN
+    QProcess mklink;
+    mklink.start( QStringLiteral("cmd.exe"),
+                  { QStringLiteral("/c"), QStringLiteral("mklink"), QStringLiteral("/J"),
+                    QDir::toNativeSeparators( link ), QDir::toNativeSeparators( target ) } );
+    return mklink.waitForFinished( 30000 ) && mklink.exitStatus() == QProcess::NormalExit && mklink.exitCode() == 0;
+#else
+    return QFile::link( target, link );
+#endif
+}
+
+/* Removes the link itself, so the temporary folder is never cleaned up through it. */
+struct FolderLink
+{
+    QString path;
+    bool made;
+    FolderLink( const QString &link, const QString &target ) : path( link ), made( makeFolderLink( link, target ) ) {}
+    ~FolderLink()
+    {
+#ifdef Q_OS_WIN
+        QDir().rmdir( path );
+#else
+        QFile::remove( path );
+#endif
+    }
+};
+
+/* Can one queue hold two jobs with output name "clip", the first writing to `first` and the second to `second`? */
+bool bothAccepted( const QString &first, const QString &second )
+{
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    if( !m.loadQueue( &error ) ) return false;
+    if( !m.addJob( cdngJob( QStringLiteral("one"), QStringLiteral("C:/clips/A"), QStringLiteral("clip"), first ), 0, &error ) ) return false;
+    return m.addJob( cdngJob( QStringLiteral("two"), QStringLiteral("C:/clips/B"), QStringLiteral("clip"), second ), 0, &error );
+}
+
+} // namespace
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r7 (adversary ef38a20a A1, the json's input): renders-link is a junction to renders-real,
+ * and the destination folder "new" does not exist yet. Both spellings write to one folder, so the second job is
+ * refused. The same when several folders are missing, when the missing part differs in case or ends in a dot, and
+ * when the folder exists. Folders that really differ are still accepted. */
+TEST(BatchManager, DestinationsThatMeetThroughALinkAreOneFolder)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString real = root.filePath( QStringLiteral("renders-real") );
+    const QString other = root.filePath( QStringLiteral("renders-other") );
+    const QString link = root.filePath( QStringLiteral("renders-link") );
+    ASSERT_TRUE(QDir().mkpath( real ));
+    ASSERT_TRUE(QDir().mkpath( other ));
+    const FolderLink made( link, real );
+    ASSERT_TRUE(made.made);
+
+    /* missing below the link: both orders, one and three levels, case and trailing dot in the missing part */
+    ASSERT_TRUE(!bothAccepted( link + QStringLiteral("/new"), real + QStringLiteral("/new") ));
+    ASSERT_TRUE(!bothAccepted( real + QStringLiteral("/new"), link + QStringLiteral("/new") ));
+    ASSERT_TRUE(!bothAccepted( link + QStringLiteral("/a/b/c"), real + QStringLiteral("/a/b/c") ));
+    ASSERT_TRUE(!bothAccepted( link + QStringLiteral("/a/../NEW."), real + QStringLiteral("/new") ));
+    /* the folder exists */
+    ASSERT_TRUE(!bothAccepted( link, real ));
+    ASSERT_TRUE(QDir().mkpath( real + QStringLiteral("/made") ));
+    ASSERT_TRUE(!bothAccepted( link + QStringLiteral("/made"), real + QStringLiteral("/made") ));
+    ASSERT_TRUE(!bothAccepted( link + QStringLiteral("/made/x"), real + QStringLiteral("/made/x") ));
+    /* a link inside a linked folder */
+    const FolderLink second( real + QStringLiteral("/hop"), other );
+    ASSERT_TRUE(second.made);
+    ASSERT_TRUE(!bothAccepted( link + QStringLiteral("/hop/new"), other + QStringLiteral("/new") ));
+    /* really different folders */
+    ASSERT_TRUE(bothAccepted( link + QStringLiteral("/new"), other + QStringLiteral("/new") ));
+    ASSERT_TRUE(bothAccepted( link + QStringLiteral("/new"), real + QStringLiteral("/new2") ));
+    ASSERT_TRUE(bothAccepted( link + QStringLiteral("/new"), real ));
+    ASSERT_TRUE(bothAccepted( link + QStringLiteral("/new/x"), real + QStringLiteral("/new") ));
+    /* the check itself creates nothing */
+    ASSERT_TRUE(!QFileInfo::exists( real + QStringLiteral("/new") ));
+}
+
+/* r7 A1: the same input reaching the queue through queue.json. At launch the later job is refused; an add after a
+ * load is refused too. No child starts: the program does not exist. */
+TEST(BatchManager, LoadedJobsThatMeetThroughALinkAreRefusedAtLaunchAndAtAdd)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString real = root.filePath( QStringLiteral("renders-real") );
+    const QString link = root.filePath( QStringLiteral("renders-link") );
+    ASSERT_TRUE(QDir().mkpath( real ));
+    const FolderLink made( link, real );
+    ASSERT_TRUE(made.made);
+    QTemporaryDir store;
+    writeQueue( store.path(), QStringLiteral(
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"queued\",\"job\":{\"id\":\"j1\",\"clips\":[{\"path\":\"C:/clips/A\",\"outputName\":\"clip\"}],\"output\":\"%1/new\",\"format\":\"cdng\"}},"
+        "{\"state\":\"queued\",\"job\":{\"id\":\"j2\",\"clips\":[{\"path\":\"C:/clips/B\",\"outputName\":\"clip\"}],\"output\":\"%2/new\",\"format\":\"cdng\"}}]}" )
+        .arg( link, real ).toUtf8() );
+    BatchManager m( store.path() );
+    m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_EQ(2, m.store().jobs().size());
+    error.clear();
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("j3"), QStringLiteral("C:/clips/C"), QStringLiteral("CLIP"), real + QStringLiteral("/new") ), 0, &error ));
+    ASSERT_TRUE(error.contains( QStringLiteral("'j1'") ));
+    m.startQueue();
+    const QueuedJob *j1 = findJob( m, QStringLiteral("j1") );
+    const QueuedJob *j2 = findJob( m, QStringLiteral("j2") );
+    ASSERT_TRUE(j1 != nullptr && j2 != nullptr);
+    ASSERT_TRUE(!j1->message.contains( QStringLiteral("also the output") ));
+    ASSERT_TRUE(j2->state == QueuedJobState::Failed);
+    ASSERT_TRUE(j2->message.contains( QStringLiteral("also the output") ));
+    ASSERT_EQ(0, m.pool().runningCount());
+}
+
+/* r7 A1 sibling: the link is there but the folder it points to is not yet (another job will create it). */
+TEST(BatchManager, ALinkToAFolderThatDoesNotExistYetIsFollowed)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString real = root.filePath( QStringLiteral("later-real") );
+    const QString link = root.filePath( QStringLiteral("later-link") );
+    ASSERT_TRUE(QDir().mkpath( real ));
+    const FolderLink made( link, real );
+    ASSERT_TRUE(made.made);
+    ASSERT_TRUE(QDir().rmdir( real ));
+    ASSERT_TRUE(!bothAccepted( link + QStringLiteral("/new"), real + QStringLiteral("/new") ));
+    ASSERT_TRUE(!bothAccepted( link, real ));
+    ASSERT_TRUE(bothAccepted( link + QStringLiteral("/new"), root.filePath( QStringLiteral("other/new") ) ));
+}
+
+#ifdef Q_OS_WIN
+/* r7 A1 siblings: other Windows spellings of one existing folder above a missing one. An 8.3 short name (skipped
+ * where the volume makes none), and a junction whose own path is longer than 260 characters. */
+TEST(BatchManager, ShortNamesAndLongPathsAboveAMissingFolderAreOneFolder)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString real = root.filePath( QStringLiteral("a folder with a long name") );
+    ASSERT_TRUE(QDir().mkpath( real ));
+    wchar_t shortName[1024] = {};
+    const std::wstring nativeReal = QDir::toNativeSeparators( real ).toStdWString();
+    const DWORD length = GetShortPathNameW( nativeReal.c_str(), shortName, 1024 );
+    if( length > 0 && length < 1024 )
+    {
+        const QString shortSpelling = QString::fromWCharArray( shortName, int( length ) );
+        ASSERT_TRUE(!bothAccepted( shortSpelling + QStringLiteral("\\new"), real + QStringLiteral("/new") ));
+    }
+
+    /* the junction is made at a short path, then its parent is moved to a deep one */
+    const QString holder = root.filePath( QStringLiteral("holder") );
+    ASSERT_TRUE(QDir().mkpath( holder ));
+    ASSERT_TRUE(makeFolderLink( holder + QStringLiteral("/link"), real ));
+    QString deep = root.path();
+    while( deep.size() < 300 ) deep += QStringLiteral("/") + QString( 40, QLatin1Char('d') );
+    ASSERT_TRUE(QDir().mkpath( deep ));
+    ASSERT_TRUE(QDir().rename( holder, deep + QStringLiteral("/holder") ));
+    const QString deepLink = deep + QStringLiteral("/holder/link");
+    const bool refused = !bothAccepted( deepLink + QStringLiteral("/new"), real + QStringLiteral("/new") );
+    ASSERT_TRUE(QDir().rmdir( deepLink ));
+    ASSERT_TRUE(refused);
+}
+#endif
