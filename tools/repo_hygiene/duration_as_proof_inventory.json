@@ -4065,6 +4065,36 @@
       ]
     },
     {
+      "path": "tests/console/test_playback_audio_start_engine.cpp",
+      "anchor": "ASSERT_NEAR ( 0.0 , longEngine . sync ( 0 , longTrack . clock ) . contentLagMs , 1 e - 9 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 R4P9A1: the control for the drained-track row: a track with content left still reports its (zero) lag on the simulated sink. A simulated-clock fixture over a pure policy; no stage runs.",
+      "lines": [
+        954
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_engine.cpp",
+      "anchor": "if ( queuedMs > 0.0 )",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 R4P9A4: the test sink models AudioPlayback's timed unmute (armed only when old output is queued ahead of the content). A fixture branch on a simulated queue length; no stage or clock runs.",
+      "lines": [
+        1010
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_engine.cpp",
+      "anchor": "ASSERT_TRUE ( sink . servedMs ( ) - sink . processedMs ( ) > 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 R4P9A4: a fixture precondition (old output is still queued in the simulated ring after the Pause). A simulated-clock fixture assertion; no stage runs.",
+      "lines": [
+        1032
+      ]
+    },
+    {
       "path": "tests/console/test_playback_av_sync_policy.cpp",
       "anchor": "AV_CHECK ( nan . action == Action :: None && nan . thresholdMs == 0.0 , \"a NaN lag measured\" ) ;",
       "class": "not_run_proof_structural",

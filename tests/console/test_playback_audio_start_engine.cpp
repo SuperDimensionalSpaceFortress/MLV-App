@@ -458,9 +458,13 @@ TEST(PlaybackAudioStartEngine, R2A1_AFailedReopenAfterAPlayingSyncHandsNothingOv
 // handover already in progress, and every handover after the stop sees it.
 TEST(PlaybackAudioStartSession, R2A3_AStopWaitsForAHandoverInProgressAndWinsEveryOneAfter)
 {
+    // r4 (advisory pass 9 A5 on 75194f5d, CoS #1010 G4): a latch, not a sleep. The worker stays inside the handover until the
+    // caller has STARTED its invalidate (whatever the caller's scheduling), then watches up to 500 ms for that invalidate to
+    // return. A lock that holds can never let it return while the worker is inside; one that does not returns at once.
     playback_audio_start::SessionStamp stamp;
     const auto posted = stamp.current();
     std::atomic<bool> inside { false };
+    std::atomic<bool> invalidateStarted { false };
     std::atomic<bool> invalidated { false };
     bool invalidatedDuringHandover = true;
     std::thread worker( [&]()
@@ -468,11 +472,14 @@ TEST(PlaybackAudioStartSession, R2A3_AStopWaitsForAHandoverInProgressAndWinsEver
         stamp.runIfCurrent( posted, [&]()
         {
             inside.store( true );
-            std::this_thread::sleep_for( std::chrono::milliseconds( 150 ) );
+            while( !invalidateStarted.load() ) std::this_thread::yield();
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds( 500 );
+            while( !invalidated.load() && std::chrono::steady_clock::now() < until ) std::this_thread::yield();
             invalidatedDuringHandover = invalidated.load();
         } );
     } );
     while( !inside.load() ) std::this_thread::yield();
+    invalidateStarted.store( true );
     stamp.invalidate();
     invalidated.store( true );
     worker.join();
@@ -788,22 +795,30 @@ TEST(PlaybackAudioStartEngine, R3P7A4_TheHandoverCarriesTheOldOutputStillQueued)
 // session barrier, which waits for a commit in progress (it holds only the open and the note), so its settle sees Landed.
 TEST(PlaybackAudioStartSession, R3P7A5_TheBarrierWaitsForACommitInProgress)
 {
+    // r4 (advisory pass 9 A5 on 75194f5d, CoS #1010 G4): a latch, not a sleep. The worker notes only once the caller has
+    // STARTED the barrier and either the barrier returned (a barrier that did not wait: noted after it) or 500 ms passed.
     playback_audio_start::SessionStamp stamp;
     const auto posted = stamp.current();
     std::atomic<bool> inside { false };
+    std::atomic<bool> barrierStarted { false };
+    std::atomic<bool> barrierReturned { false };
     std::atomic<bool> noted { false };
     std::thread worker( [&]()
     {
         stamp.runIfCurrent( posted, [&]()
         {
             inside.store( true );
-            std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+            while( !barrierStarted.load() ) std::this_thread::yield();
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds( 500 );
+            while( !barrierReturned.load() && std::chrono::steady_clock::now() < until ) std::this_thread::yield();
             noted.store( true );
         } );
     } );
     while( !inside.load() ) std::this_thread::yield();
+    barrierStarted.store( true );
     stamp.barrier();
     const bool notedAtBarrier = noted.load();
+    barrierReturned.store( true );
     worker.join();
     ASSERT_TRUE(notedAtBarrier);
     ASSERT_TRUE(stamp.isCurrent(posted));   // a barrier is no stop: the session stays current
