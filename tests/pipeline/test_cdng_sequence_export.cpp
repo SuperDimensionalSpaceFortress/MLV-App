@@ -810,6 +810,14 @@ void replaceTestAddName(const char *existing, const char *newName)
         ++g_replaceTestHolds;
         const int holdMs = g_replaceTestHoldMs;
         g_replaceTestHolder = std::thread([h, holdMs]() { Sleep((DWORD)holdMs); CloseHandle(h); });
+#else
+        /* stage 41 (r11, adversary 4a99a657 A1): another writer re-exports the final in place (its file, emptied and
+         * written, as dng_copy_into_existing_final does) with the bytes the test gives it */
+        if( g_replaceTestOtherBytes )
+        {
+            QFile inPlace(QFile::decodeName(existing));
+            if( inPlace.open(QIODevice::ReadWrite | QIODevice::Truncate) ) inPlace.write(g_replaceTestOtherBytes);
+        }
 #endif
         return;
     }
@@ -1772,6 +1780,43 @@ TEST(CdngSequenceExport, AForeignSameBytesFileRenamedAsTheFinalOnACoarseTimeVolu
         QDir(dir.path()).entryList(QStringList() << QStringLiteral("*.moved-away"), QDir::Files | QDir::Hidden);
     ASSERT_EQ(1, moved.size());
     ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(QDir(dir.path()).filePath(moved.first())));
+}
+
+/* r11 (adversary 4a99a657 A1): seam stage 41: coarse times, no hard links; this writer's final is published by the
+ * no-replace rename and proven by its token, and before the token is cut off another writer re-exports that final in
+ * place with a longer frame. RED at 4a99a657: the truncate to this writer's length cut that frame to its first 11
+ * bytes. Now the file no longer ends in this writer's token, so nothing is cut: the other writer's frame stands whole. */
+TEST(CdngSequenceExport, AnInPlaceReExportBeforeTheTokenIsCutIsNeverTruncated)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const char *other = "another writer's longer frame!!!"; /* 32 bytes */
+    g_replaceTestOtherBytes = other;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(41);
+    ASSERT_EQ(0, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_EQ((qint64)strlen(other), QFileInfo(freshPath).size());
+    ASSERT_EQ(std::string(other), replaceTestBytes(freshPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* r11 (adversary 4a99a657 A3): seam stage 42: coarse times, no hard links, the renamed final reports a number of its own
+ * and cannot be read back (EIO), so its read-back answers 2, and the token cannot be cut off. RED at 4a99a657: the 2 was
+ * returned before any removal, so the commit failed with the generic 1 and the final kept the frame plus 16 token bytes.
+ * Now the final's name, which may hold this tokened file, is removed while it names this file:
+ * DNG_COMMIT_TOKEN_FINAL_REMOVED, nothing under the final's name, no partial. */
+TEST(CdngSequenceExport, AnUnprovenTokenedFinalWhoseTokenCannotBeCutIsRemoved)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(42);
+    ASSERT_EQ(DNG_COMMIT_TOKEN_FINAL_REMOVED, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_FALSE(QFileInfo::exists(freshPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
 #endif
 

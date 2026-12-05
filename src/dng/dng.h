@@ -176,12 +176,16 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
 #define DNG_COMMIT_PARTIAL_LEFT 4
 /* DNG-PUBLISH-RACE-HARDEN-1 r11 (Grok G11): dngCommitPartial's typed failures for a new final published with the
  * per-writer token (POSIX, times not proven: dngPublishedFinalProofOutcome below) whose token could not be cut off
- * again, so the file under the final's name was the frame followed by 16 token bytes. Errno EIO for both; the frame
- * fails, and --resume exports it again.
- * DNG_COMMIT_TOKEN_FINAL_REMOVED: the final's name was then removed while it named this file; nothing is under it (the
- * partial's name is left only where its own removal failed too, holding the same tokened bytes; --resume clears it).
- * DNG_COMMIT_TOKEN_FINAL_LEFT: the final's name could not be shown gone; it still holds the frame followed by the 16
- * token bytes, and this code is the flag that says so (the size is the frame's plus 16). Windows never returns either. */
+ * again, so the file under the final's name was (or, after a read-back that could not prove it, may have been) the
+ * frame followed by 16 token bytes. Errno EIO for both; the frame and the run fail.
+ * DNG_COMMIT_TOKEN_FINAL_REMOVED: the final's name was then removed while it named this file, so this file is not under
+ * it (nothing is, unless another writer published its own final meanwhile); --resume exports the frame again. The
+ * partial's name is left only where its own removal failed too, holding the same tokened bytes; --resume clears it.
+ * DNG_COMMIT_TOKEN_FINAL_LEFT: the final's name could not be shown free of this tokened file; it may still hold the frame
+ * followed by the 16 token bytes (the size is the frame's plus 16), and this code is the flag that says so. Only a
+ * volume that refuses both the truncate and the removal of that one file leads here. --resume does NOT export it again
+ * (it takes every file under a final's name as complete), so this failure is the signal (adversary 4a99a657 A2,
+ * distinguished: a re-export would need the same truncate). Windows never returns either. */
 #define DNG_COMMIT_TOKEN_FINAL_REMOVED 5
 #define DNG_COMMIT_TOKEN_FINAL_LEFT 6
 /* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): the pure rule for publishing without a hard link, any host.
@@ -292,9 +296,15 @@ int dngPublishedFinalProofOutcome(int number_same, int bytes_same, int attrs_sam
  * both files' times as one FAT step. 38 = as 37, the volume has no hard links (link() answers EPERM, so the no-replace
  * rename publishes), and right before it another process puts its own file under the partial's name (the hook form of
  * 20, with the bytes the test gives it). 39 = as 37, and the token cannot be cut off again (the truncate fails without
- * effect). 40 = as 39, and every checked removal of a name of the file fails without effect (as 25). */
+ * effect). 40 = as 39, and every checked removal of a name of the file fails without effect (as 25).
+ * r11 (adversary 4a99a657 A1): 41 = as 37 with no hard links (as 38, without the swap), and right after the read-back
+ * proves the renamed final, before the token is cut off, another writer re-exports that final in place (the hook is
+ * called with new_name NULL; on POSIX it rewrites `existing` with the bytes the test gives it). r11 (A3): 42 = as 37
+ * with no hard links, the renamed final reports a number of its own (as 26), every read-back open of a name fails
+ * (EIO), so the renamed final cannot be proven, and the token
+ * cannot be cut off (as 39). */
 void dngSetReplaceFailureForTesting(int stage);
-/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24, 27, 29 to 34 and 38 above the commit calls this hook with the
+/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24, 27, 29 to 34, 38 and 41 above the commit calls this hook with the
  * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the
  * moment another writer could create a new file named new_name). The writer itself never adds a name: the test's hook
  * does (in test code, which the product build never compiles). NULL (the default) = nothing is added, so the stage then
