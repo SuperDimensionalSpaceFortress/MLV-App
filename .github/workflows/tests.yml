@@ -825,8 +825,11 @@ jobs:
           # CI-ORACLE-PART-SEEDS-HEAD-SKEW-1: on pull_request this workflow comes from the merge ref but the table
           # from the PR head, so a head older than the 3 -> 5 split (5373a3de) has 3 seeds. Fewer seeds than parts
           # (at least one) are extended with the last seed, the rule that split applied (parts 4 and 5 carry what
-          # part 3 carries); more seeds than parts, none, or a seed that is not a whole non-negative number stop.
-          if ($weightTable.partSeedMillis -isnot [array] -or @($weightTable.partSeedMillis | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 }).Count -ne 0) { throw "pipeline part seeds must be a list of whole non-negative milliseconds" }
+          # part 3 carries); more seeds than parts, none, or a seed that is not a whole number stop. Every seed and
+          # weight is capped at the 3,600,000 ms job cap, as ci_pipeline_part_plan.MAX_MILLIS caps it: the part
+          # loads add them up as [long], and one Int64-max seed padded to every part overflowed them to Double.
+          if ($weightTable.partSeedMillis -isnot [array] -or @($weightTable.partSeedMillis | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 -or $_ -gt 3600000 }).Count -ne 0) { throw "pipeline part seeds must be a list of whole milliseconds from 0 to 3600000" }
+          if ($weightTable.testMillis -isnot [System.Collections.IDictionary] -or @(@($weightTable.defaultTestMillis) + @($weightTable.testMillis.Values) | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 -or $_ -gt 3600000 }).Count -ne 0) { throw "pipeline test weights must be whole milliseconds from 0 to 3600000" }
           $partLoad = @($weightTable.partSeedMillis | ForEach-Object { [long]$_ })
           if ($partLoad.Count -lt 1 -or $partLoad.Count -gt $partCount) { throw "pipeline part seeds must have one entry per part, or fewer to extend with the last (seeds=$($partLoad.Count) parts=$partCount)" }
           if ($partLoad.Count -lt $partCount) { Write-Output ("pipeline part seeds padded seeds={0} parts={1}" -f $partLoad.Count, $partCount) }

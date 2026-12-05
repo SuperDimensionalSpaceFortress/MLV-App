@@ -144,7 +144,10 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$part = [int]$partText",
     "$weightTable = Get-Content -LiteralPath 'tools\\testing\\pipeline_test_weights.json' -Raw | ConvertFrom-Json -AsHashtable",
     "if ($weightTable.schema -ne 1 -or $weightTable.unit -ne 'milliseconds') { throw \"pipeline test weights have an unexpected schema or unit\" }",
-    "if ($weightTable.partSeedMillis -isnot [array] -or @($weightTable.partSeedMillis | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 }).Count -ne 0) { throw \"pipeline part seeds must be a list of whole non-negative milliseconds\" }",
+    "if ($weightTable.partSeedMillis -isnot [array] -or @($weightTable.partSeedMillis | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 -or $_ -gt "
+    f"{plan.MAX_MILLIS} }}).Count -ne 0) {{ throw \"pipeline part seeds must be a list of whole milliseconds from 0 to {plan.MAX_MILLIS}\" }}",
+    "if ($weightTable.testMillis -isnot [System.Collections.IDictionary] -or @(@($weightTable.defaultTestMillis) + @($weightTable.testMillis.Values) | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 -or $_ -gt "
+    f"{plan.MAX_MILLIS} }}).Count -ne 0) {{ throw \"pipeline test weights must be whole milliseconds from 0 to {plan.MAX_MILLIS}\" }}",
     "$partLoad = @($weightTable.partSeedMillis | ForEach-Object { [long]$_ })",
     "if ($partLoad.Count -lt 1 -or $partLoad.Count -gt $partCount) { throw \"pipeline part seeds must have one entry per part, or fewer to extend with the last (seeds=$($partLoad.Count) parts=$partCount)\" }",
     "if ($partLoad.Count -lt $partCount) { Write-Output (\"pipeline part seeds padded seeds={0} parts={1}\" -f $partLoad.Count, $partCount) }",
@@ -1280,13 +1283,26 @@ def _seed_read_code(part_job: str) -> str:
     return "\n".join(body[start:end])
 
 
-def _table_text(seeds: object, drop_seeds: bool = False) -> str:
-    """The live weight table with its partSeedMillis replaced (or removed), as JSON text."""
+_DROP = object()
+
+
+def _table_text(seeds: object, drop_seeds: bool = False, **fields: object) -> str:
+    """The live weight table with its partSeedMillis replaced (or removed) and any other field set, as JSON text.
+
+    A field set to _DROP is removed; `test_weight=<n>` sets one listed test's weight.
+    """
     table = json.loads(plan.WEIGHTS_PATH.read_text(encoding="utf-8"))
     if drop_seeds:
         del table["partSeedMillis"]
     else:
         table["partSeedMillis"] = seeds
+    if "test_weight" in fields:
+        table["testMillis"][next(iter(table["testMillis"]))] = fields.pop("test_weight")
+    for key, value in fields.items():
+        if value is _DROP:
+            del table[key]
+        else:
+            table[key] = value
     return json.dumps(table, indent=1)
 
 
@@ -1336,7 +1352,7 @@ class PartSeedHeadSkewTests(unittest.TestCase):
 
     def test_a_table_with_no_seed_too_many_seeds_or_a_negative_seed_is_still_refused(self) -> None:
         base = {"defaultTestMillis": 1, "testMillis": {}}
-        for seeds in ([], [1] * (self.part_count + 1), [1, -1, 3], [1, 2.5, 3], [1, True, 3], ["7"], [1, 2**63, 3], 5, None):
+        for seeds in ([], [1] * (self.part_count + 1), [1, -1, 3], [1, 2.5, 3], [1, True, 3], ["7"], [1, 2**63, 3], [2**63 - 1], [1, plan.MAX_MILLIS + 1, 3], 5, None):
             with self.subTest(seeds=seeds), self.assertRaises(ValueError):
                 plan.part_seeds(dict(base, partSeedMillis=seeds), self.part_count)
             with self.subTest(seeds=seeds, via="assign_parts"), self.assertRaises(ValueError):
@@ -1352,23 +1368,42 @@ class PartSeedHeadSkewTests(unittest.TestCase):
     def test_the_workflow_seed_read_matches_the_mirror_on_every_row(self) -> None:
         # Each row runs the workflow's own lines (from `$weightTable = ` up to `$defaultTestMillis = `) in
         # pwsh over a weight table holding those seeds, and compares with plan.part_seeds.
-        rows: list[tuple[str, str]] = [
-            ("three seeds, the exact table before #1004", _pre_split_bytes() or _table_text(SEEDS_BEFORE_FIVE_PARTS)),
-            ("three seeds before CI-TESTS-WALL-TIME-1", _table_text([1010000, 630000, 330000])),
-            ("the live five seeds", plan.WEIGHTS_PATH.read_text(encoding="utf-8")),
-            ("one seed", _table_text([379445])),
-            ("four seeds", _table_text([4, 3, 2, 1])),
-            ("zero seeds", _table_text([])),
-            ("six seeds", _table_text([1, 2, 3, 4, 5, 6])),
-            ("a negative seed", _table_text([847515, -1, 379445])),
-            ("a fractional seed", _table_text([847515, 622750.5, 379445])),
-            ("a string seed", _table_text([847515, "622750", 379445])),
-            ("a boolean seed", _table_text([847515, True, 379445])),
-            ("a null seed", _table_text([847515, None, 379445])),
-            ("a nested list", _table_text([[847515, 622750, 379445]])),
-            ("a seed past Int64", _table_text([847515, 2**63, 379445])),
-            ("a scalar, not a list", _table_text(379445)),
-            ("no partSeedMillis key", _table_text(None, drop_seeds=True)),
+        cap = plan.MAX_MILLIS
+        int64_max = 2**63 - 1
+        # (label, table text, does the workflow accept it)
+        rows: list[tuple[str, str, bool]] = [
+            ("three seeds, the exact table before #1004", _pre_split_bytes() or _table_text(SEEDS_BEFORE_FIVE_PARTS), True),
+            ("three seeds before CI-TESTS-WALL-TIME-1", _table_text([1010000, 630000, 330000]), True),
+            ("the live five seeds", plan.WEIGHTS_PATH.read_text(encoding="utf-8"), True),
+            ("one seed", _table_text([379445]), True),
+            ("four seeds", _table_text([4, 3, 2, 1]), True),
+            ("one seed at the job cap", _table_text([cap]), True),
+            ("a test weight at the job cap", _table_text([1, 2, 3], test_weight=cap), True),
+            ("zero seeds", _table_text([]), False),
+            ("six seeds", _table_text([1, 2, 3, 4, 5, 6]), False),
+            ("a negative seed", _table_text([847515, -1, 379445]), False),
+            ("a fractional seed", _table_text([847515, 622750.5, 379445]), False),
+            ("a string seed", _table_text([847515, "622750", 379445]), False),
+            ("a boolean seed", _table_text([847515, True, 379445]), False),
+            ("a null seed", _table_text([847515, None, 379445]), False),
+            ("a nested list", _table_text([[847515, 622750, 379445]]), False),
+            ("a seed past Int64", _table_text([847515, 2**63, 379445]), False),
+            ("a scalar, not a list", _table_text(379445), False),
+            ("no partSeedMillis key", _table_text(None, drop_seeds=True), False),
+            # adversary-348e3eed.json A1: one Int64.MaxValue seed, padded, overflowed the part loads to Double
+            # and every shard landed on part 1. Every number the loads add up is capped at the job cap.
+            ("adversary A1: one Int64-max seed", _table_text([int64_max]), False),
+            ("five Int64-max seeds", _table_text([int64_max] * 5), False),
+            ("a seed one past the job cap", _table_text([1, cap + 1, 3]), False),
+            ("a test weight one past the job cap", _table_text([1, 2, 3], test_weight=cap + 1), False),
+            ("an Int64-max test weight", _table_text([1, 2, 3], test_weight=int64_max), False),
+            ("a negative test weight", _table_text([1, 2, 3], test_weight=-1), False),
+            ("a string test weight", _table_text([1, 2, 3], test_weight="3000"), False),
+            ("an Int64-max default", _table_text([1, 2, 3], defaultTestMillis=int64_max), False),
+            ("a fractional default", _table_text([1, 2, 3], defaultTestMillis=0.5), False),
+            ("no defaultTestMillis", _table_text([1, 2, 3], defaultTestMillis=_DROP), False),
+            ("testMillis a list", _table_text([1, 2, 3], testMillis=[]), False),
+            ("no testMillis", _table_text([1, 2, 3], testMillis=_DROP), False),
         ]
         script = (
             "$code = [IO.File]::ReadAllText($args[0])\n"
@@ -1383,7 +1418,7 @@ class PartSeedHeadSkewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             folder = Path(scratch)
             dirs = []
-            for number, (_label, text) in enumerate(rows):
+            for number, (_label, text, _accepted) in enumerate(rows):
                 table = folder / f"row{number}" / "tools" / "testing" / "pipeline_test_weights.json"
                 table.parent.mkdir(parents=True)
                 table.write_text(text, encoding="utf-8")
@@ -1399,19 +1434,20 @@ class PartSeedHeadSkewTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         verdicts = result.stdout.splitlines()
         self.assertEqual(len(verdicts), len(rows), result.stdout[-2000:])
-        for (label, text), verdict in zip(rows, verdicts):
+        for (label, text, accepted), verdict in zip(rows, verdicts):
             with self.subTest(row=label):
+                # The mirror's oracle: the loader the budget tests use, then the seed rule.
                 try:
-                    seeds = plan.part_seeds(json.loads(text), self.part_count)
+                    seeds = plan.part_seeds(plan.load_weights_from_text(text), self.part_count)
                 except ValueError:
+                    self.assertFalse(accepted, "the mirror refuses a row the test expects accepted")
                     self.assertEqual(verdict, "REFUSE")
                     continue
+                self.assertTrue(accepted, "the mirror accepts a row the test expects refused")
                 given = len(json.loads(text)["partSeedMillis"])
                 padded = [f"pipeline part seeds padded seeds={given} parts={self.part_count}"] if given < self.part_count else []
                 expected = "ACCEPT " + " | ".join(padded + ["SEEDS " + ",".join(str(seed) for seed in seeds)])
                 self.assertEqual(verdict, expected)
-        accepted = [label for (label, _text), verdict in zip(rows, verdicts) if verdict.startswith("ACCEPT")]
-        self.assertEqual(accepted, [label for label, _text in rows[:5]])
 
 
 if __name__ == "__main__":

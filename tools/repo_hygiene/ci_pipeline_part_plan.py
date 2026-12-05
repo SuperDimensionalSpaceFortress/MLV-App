@@ -406,9 +406,10 @@ def part_seeds(weights: dict, part_count: int) -> list[int]:
     not a whole non-negative number is refused, as the workflow refuses it.
     """
     seeds = weights.get("partSeedMillis")
-    # The workflow's test is `-is [long]`: ConvertFrom-Json reads a number past Int64 as a BigInteger.
-    if not isinstance(seeds, list) or not all(_is_whole(seed) and 0 <= seed <= 2**63 - 1 for seed in seeds):
-        raise ValueError("partSeedMillis must be a list of whole non-negative milliseconds")
+    # Capped at MAX_MILLIS like every weight (adversary-348e3eed.json A1: one Int64-max seed, padded to
+    # every part, overflowed the workflow's [long] part loads to Double and put every shard on part 1).
+    if not isinstance(seeds, list) or not all(_is_whole(seed) and 0 <= seed <= MAX_MILLIS for seed in seeds):
+        raise ValueError(f"partSeedMillis must be a list of whole milliseconds from 0 to {MAX_MILLIS}")
     if not 1 <= len(seeds) <= part_count:
         raise ValueError(f"partSeedMillis must have one entry per part, or fewer to extend with the last (seeds={len(seeds)} parts={part_count})")
     return list(seeds) + [seeds[-1]] * (part_count - len(seeds))
