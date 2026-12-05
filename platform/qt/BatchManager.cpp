@@ -636,8 +636,9 @@ void BatchManager::cancelAll()
 void BatchManager::clearFinished()
 {
     QStringList ids;
+    /* r15 (adversary c169d8ed A10): "finished" is the queue's one classifier, so a Failed row goes too. */
     for( const QueuedJob &q : m_store.jobs() )
-        if( q.state == QueuedJobState::Done || q.state == QueuedJobState::Cancelled ) ids << q.job.id;
+        if( BatchJobStore::isFinished( q.state ) ) ids << q.job.id;
     for( const QString &id : ids ) removeJob( id );
 }
 

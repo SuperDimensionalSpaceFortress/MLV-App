@@ -26,6 +26,29 @@
 #endif
 #endif
 
+#if defined(Q_OS_LINUX) && QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+namespace {
+
+/* r15 (adversary c169d8ed A1): Qt 5 (a documented kit) has no QProcess::setChildProcessModifier. Its hook is the virtual
+ * setupChildProcess, which runs in the child between fork and exec exactly as the Qt 6 modifier below does. */
+class DeathSignalProcess : public QProcess
+{
+public:
+    DeathSignalProcess( pid_t parentPid, QObject *parent ) : QProcess( parent ), m_parentPid( parentPid ) {}
+
+protected:
+    void setupChildProcess() override
+    {
+        if( ::prctl( PR_SET_PDEATHSIG, SIGKILL ) != 0 || ::getppid() != m_parentPid ) ::_exit( 127 );
+    }
+
+private:
+    pid_t m_parentPid;
+};
+
+} // namespace
+#endif
+
 #ifdef Q_OS_WIN
 namespace {
 
@@ -162,7 +185,11 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QStri
     ZeroMemory( &startupEx, sizeof( startupEx ) );
 #endif
 
+#if defined(Q_OS_LINUX) && QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+    QProcess *process = new DeathSignalProcess( ::getpid(), this );
+#else
     QProcess *process = new QProcess( this );
+#endif
     process->setProgram( m_program );
     process->setArguments( childArguments( jobFile ) );
     QProcessEnvironment environment = childEnvironment(); /* the GPU export switches included, as the CLI reads them */
@@ -189,12 +216,15 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QStri
         args->flags |= EXTENDED_STARTUPINFO_PRESENT;
     } );
 #elif defined(Q_OS_LINUX)
-    /* r5 A2 sibling: on Linux the kernel kills the child when the thread that started it (the UI thread) ends. */
+    /* r5 A2 sibling: on Linux the kernel kills the child when the thread that started it (the UI thread) ends.
+     * A Qt 5 build does the same in DeathSignalProcess::setupChildProcess (r15, adversary c169d8ed A1). */
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     const pid_t parentPid = ::getpid();
     process->setChildProcessModifier( [parentPid]() {
         /* r5 A3 sibling: a PDEATHSIG that did not take, or a window that ended before it did, ends the child here */
         if( ::prctl( PR_SET_PDEATHSIG, SIGKILL ) != 0 || ::getppid() != parentPid ) ::_exit( 127 );
     } );
+#endif
 #endif
 
     Child child;
@@ -206,7 +236,7 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QStri
 
     connect( process, &QProcess::readyReadStandardOutput, this, [this, jobId]() { drainStdout( jobId, false ); } );
     connect( process, &QProcess::readyReadStandardError, this, [this, jobId]() { drainStderr( jobId, false ); } );
-    connect( process, &QProcess::finished, this,
+    connect( process, QOverload<int, QProcess::ExitStatus>::of( &QProcess::finished ), this, /* Qt 5 overloads finished */
              [this, jobId]( int exitCode, QProcess::ExitStatus status ) { finish( jobId, exitCode, status ); } );
     /* fable key3 B3: on Windows QProcess emits FailedToStart from inside start(). Finishing the job there would
      * report it Failed before the caller marks it Running, and the caller would then overwrite Failed with

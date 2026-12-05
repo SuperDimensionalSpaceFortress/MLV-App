@@ -8616,6 +8616,13 @@ bool MainWindow::reportUnattended( const QString &text, bool isError )
 int MainWindow::runReceiptParity(const QString & clipPath, const QString & receiptPath, int frameIndex, const QString & reportPath)
 {
     QTextStream err( stderr );
+    /* r15 (adversary c169d8ed A9): a run that fails or ends early must not leave an earlier report standing at this
+     * path, so it goes first; one that cannot go ends the run here. */
+    if( !QFile::remove( reportPath ) && QFileInfo::exists( reportPath ) )
+    {
+        err << "[PARITY] ERROR: an earlier report cannot be removed: " << reportPath << "\n";
+        return 3;
+    }
     hide();
 
     /* r6 (adversary b5b3d699 A1): nobody answers a dialog in this run. From here on one is written to stderr instead, and
