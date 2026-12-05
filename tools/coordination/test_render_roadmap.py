@@ -2161,6 +2161,32 @@ class ParkedBudgetR2Tests(unittest.TestCase):
         bigger = render_roadmap._render(data, 0, collapsed=True, parked_note_max=0, parked_cap=len(listed) + 1)
         self.assertGreater(render_roadmap._budget_size(bigger), ROADMAP_BUDGET_BYTES, "still the largest cap that fits")
 
+    # pass 6 A1 (review-adversary-ROADMAP-RENDER-PARKED-BUDGET-1-r2-34d526a5): the owed-owner-ask sort still ran once per owner cap (26 times):
+    # 22000 owed owner asks took 14.8 s, past the drift wrapper's 12 s. Class: every whole-list sort in render() runs once per row set.
+    def test_r2_p6_a1_the_owner_ask_order_is_sorted_once_per_row_set(self) -> None:
+        rows = [row("OWNER-%05d" % i, "parked", "2026-12-04T00:00:00Z", origin="owner", notes="Waiting on owner confirmation. " * 64)
+                for i in range(2000)]
+        rows += [row("PARKED-%03d" % i, "parked", "2026-12-04T00:00:00Z", notes="Ordinary parking. " * 10) for i in range(160)]
+        data = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T16:54:00Z", "rows": rows}
+        calls = {"n": 0}
+        real = render_roadmap._canonical
+
+        def counted(r):
+            calls["n"] += 1
+            return real(r)
+        render_roadmap._canonical = counted
+        try:
+            text = render_roadmap.render(data)
+        finally:
+            render_roadmap._canonical = real
+        self.assertLessEqual(calls["n"], 8 * len(rows), "a constant number of whole-list sorts, not one per owner cap")
+        self.assertEqual(text, render_roadmap.render(data), "deterministic")
+
+    # pass 6 A2 (advisory, in scope): the lean owner header said owner asks are not listed while an open product-kind owner ask is in the table.
+    def test_r2_p6_a2_the_lean_owner_header_does_not_deny_listing_open_product_owner_asks(self) -> None:
+        self.assertIn("other than open", render_roadmap.HEADER_LEAN_OWNER)
+        self.assertNotIn("Owner asks are not listed", render_roadmap.HEADER_LEAN_OWNER)
+
     # pass 4 A5 (advisory, in scope): a fractional or NaN cap, a bool, or a fractional note limit is refused, never silently rounded.
     def test_r2_p4_a5_a_non_integer_parked_cap_or_note_limit_is_refused(self) -> None:
         data = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05", "rows": [row("A", "parked", "2026-12-04", notes="n" * 11)]}

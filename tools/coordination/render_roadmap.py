@@ -141,8 +141,8 @@ not classified are not counted either, even when the card name says PLAYBACK.
 HEADER_LEAN_OWNER = HEADER_BASE.replace(
     "hygiene and ci-flake cards are tooling churn and are not counted here. Rows the board has\n"
     "not classified are not counted either, even when the card name says PLAYBACK.\n",
-    "hygiene, ci-flake and unclassified cards are not counted. Owner asks are not listed\n"
-    "here (the file is at its size budget): `card-queue.json` holds them.\n")
+    "hygiene, ci-flake and unclassified cards are not counted. Owner asks other than open\n"
+    "product or playback cards are not listed here: `card-queue.json` holds them.\n")   # (pass 6 A2) an open product owner ask IS listed
 OWNER = "owner"
 
 
@@ -321,6 +321,18 @@ def _stats(data: dict, collapsed: bool = False) -> tuple:
     return open_rows, parked, days, landed, queued
 
 
+def _owner_order(r: dict) -> tuple:
+    return (_instant(_parked_since(r)), r["priority"], r["card"], _canonical(r))   # (r3 pass-7 A3) total order
+
+
+def _render_stats(data: dict, collapsed: bool = False) -> tuple:
+    """_stats plus the owed owner asks of its parked rows, longest-parked first: everything _render sorts, sorted once per row set
+    (ROADMAP-RENDER-PARKED-BUDGET-1 r2 pass 3 A3 / pass 6 A1). The collapsed render lists no owner ask, so its order is empty."""
+    open_rows, parked, days, landed, queued = _stats(data, collapsed)
+    owner_parked = [] if collapsed else sorted((r for r in parked if _undelivered_owner_ask(r)), key=_owner_order)
+    return open_rows, parked, days, landed, queued, owner_parked
+
+
 def drain_line(data: dict) -> str:
     """One line for the board snapshot (inflight.md); no trailing newline."""
     open_rows, _parked, _days, landed, queued = _stats(data)
@@ -343,7 +355,7 @@ def render(data: dict) -> str:
     product alone). The collapsed tier drops resolved product-kind owner asks from "Parked with reason"; table rows are never dropped."""
     # (ROADMAP-RENDER-PARKED-BUDGET-1 r2, pass 3 A3) the board is read and sorted once per row set, not once per tier: _stats depends on
     # `collapsed` only, never on the owner cap, so 26 owner caps re-sorting 22000 rows cost seconds the drift wrapper's 12 s deadline lacks.
-    stats = _stats(data)
+    stats = _render_stats(data)   # (r2 pass 6 A1) the owed-owner-ask order too: 22000 of them re-sorted per cap took 14.8 s
     for cap in range(OWNER_LIST_MAX, -1, -1):
         text = _render(data, cap, stats=stats)
         if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
@@ -352,7 +364,7 @@ def render(data: dict) -> str:
     # owner rows' drain counts still cost bytes. Collapse: render the board as the base did (product/playback rows only, an owner
     # ask of another kind not counted) and replace ALL owner output with OWNER_COLLAPSED_LINE, no longer than the placeholder it
     # replaces. Owner asks then add zero bytes to what the board renders without them; product rows are still never dropped.
-    collapsed_stats = _stats(data, collapsed=True)
+    collapsed_stats = _render_stats(data, collapsed=True)
     collapsed = _render(data, 0, collapsed=True, stats=collapsed_stats)
     if _budget_size(collapsed) <= ROADMAP_BUDGET_BYTES:
         return collapsed
@@ -572,14 +584,14 @@ def _check_parked_limits(parked_note_max: object, parked_cap: object) -> None:
 
 def _render(data: dict, cap: int, collapsed: bool = False, parked_note_max: int = NOTE_MAX, parked_cap: "int | None" = None,
             lean: bool = False, stats: "tuple | None" = None) -> str:
-    """One owner-aware render. `stats` is `_stats(data, collapsed)` when the caller already has it (render() sorts the board once).
+    """One owner-aware render. `stats` is `_render_stats(data, collapsed)` when the caller already has it (render() sorts once per row set).
     (ROADMAP-RENDER-PARKED-BUDGET-1 r2) `lean` (collapsed only): the base's shorter header and no owner section; (pass 5 A1) on a board with
     an owner row of any kind the header is HEADER_LEAN_OWNER (no larger, it points owner asks at card-queue.json), so an owner row adds zero
     bytes here. Everything else is the collapsed text."""
     _check_parked_limits(parked_note_max, parked_cap)
     if lean and not collapsed:
         raise ValueError("lean applies to the collapsed render only")
-    open_rows, parked, days, landed, queued = stats if stats is not None else _stats(data, collapsed)
+    open_rows, parked, days, landed, queued, owner_parked = stats if stats is not None else _render_stats(data, collapsed)
     if collapsed:   # (r3 A1) no parked owner ask is listed anywhere: OWNER_COLLAPSED_LINE stands for all of them
         parked = [r for r in parked if r.get("origin") != OWNER]
     generated = data["generated_utc"]
@@ -619,8 +631,6 @@ def _render(data: dict, cap: int, collapsed: bool = False, parked_note_max: int 
     for d in days:
         out.append("| %s | %d | %d |" % (d.isoformat(), landed[d], queued[d]))
     out.append("| total | %d | %d |" % (landed_total, queued_total))
-    owner_parked = sorted((r for r in parked if _undelivered_owner_ask(r)),
-                          key=lambda r: (_instant(_parked_since(r)), r["priority"], r["card"], _canonical(r)))   # (r3 pass-7 A3) total order
     generated_at = _instant(generated)
     other_parked = [r for r in parked if not _undelivered_owner_ask(r)]
     out += ["", _drain_line(len(open_rows), landed_total, queued_total), ""]
