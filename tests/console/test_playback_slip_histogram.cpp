@@ -1157,25 +1157,11 @@ TEST(PlaybackSlipHistogram, MainWindowCountsReplacedAndUnpresentedSetupBlocks)
     ASSERT_TRUE( rawGuard > 0 && rawGuard < replaced );
 }
 
-// r2 iteration 2 (r1 adversary pass 5 A1): an unreported block (an 8 ms setup of a present that showed nothing) took
-// ordinal 1, so the first REPORTED setup (70 ms on f1) is ordinal 2: it is a startup stall, not the silent first.
-TEST(PlaybackSlipHistogram, AFirstReportAfterAnUnreportedAllocationIsCounted)
+// r2 iteration 2 (r1 adversary pass 5 A1) counted the first report after an unreported block; r4 iteration 2 (r4
+// adversary pass 9 A1) superseded that rule: an unreported block never takes ordinal 1 (see
+// AnUnreportedBlockNeverTakesTheAllocationOrdinal below), so the first report is the allocation, excluded as before.
+TEST(PlaybackSlipHistogram, AFirstReportIsTheExcludedAllocation)
 {
-    SlipHistogram h;
-    h.reset( 0, kNativeFps );
-    h.noteUnreportedSetupBlocks( 1 );
-    h.notePresentSetup( framedSetup( 70.0, 1 ) );
-    const Summary s = h.finish( 1000.0, 0 );
-    ASSERT_TRUE( s.presentSetupFirstKnown );
-    ASSERT_NEAR( 70.0, s.presentSetupFirstMs, 1e-12 );   // still reported as the first
-    ASSERT_EQ( 1, s.presentSetupSamplesAfterFirst );       // and counted (it is not the allocation)
-    ASSERT_EQ( 1, s.presentSetupOver50 );
-    ASSERT_EQ( 1, s.presentSetupOver50Startup );
-    ASSERT_EQ( 0, s.presentSetupOver50Steady );
-    ASSERT_EQ( 1, s.presentSetupMaxFrame );
-    ASSERT_EQ( std::string( "windowed" ), std::string( playback_slip::presentSetupMaxDisplayName( s ) ) );
-
-    // with no unreported block the first report is the allocation, excluded exactly as before
     SlipHistogram plain;
     plain.reset( 0, kNativeFps );
     plain.notePresentSetup( framedSetup( 70.0, 0 ) );
@@ -1485,15 +1471,15 @@ TEST(PlaybackSlipHistogram, AReplacedBlockThatNeverAllocatedNeverTakesTheAllocat
     ASSERT_EQ( 1, s.presentSetupOver50Steady );
     ASSERT_EQ( 5, s.presentSetupMaxSteadyFrame );
 
-    // a replaced block that DID reach the allocation still takes ordinal 1 (r2 pass 5 A1 unchanged): the first report
-    // after it is a startup sample
+    // r4 iteration 2 (pass 9 A1): even a replaced block that looks allocated never takes ordinal 1: the first report
+    // after it is the allocation, excluded as in the base
     SlipHistogram a;
     a.reset( 0, kNativeFps );
     ASSERT_TRUE( noteUnreportedSample( a, rawRetry ) );
     a.notePresentSetup( framedSetup( 70.0, 1 ) );
     const Summary as = a.finish( 1000.0, 0 );
-    ASSERT_EQ( 1, as.presentSetupOver50Startup );
-    ASSERT_EQ( 0, as.presentSetupOver50Steady );
+    ASSERT_EQ( 0, as.presentSetupSamplesAfterFirst );
+    ASSERT_EQ( 0, as.presentSetupOver50 );
 
     // after ordinal 1 every measured replaced block takes its ordinal, allocation or not (r2 pass 4 A1 unchanged)
     SlipHistogram later;
@@ -1538,15 +1524,57 @@ TEST(PlaybackSlipHistogram, ABlurReallocBeforeALutRefusalIsNotTheAllocation)
     const Summary s = h.finish( 1000.0, 0 );
     ASSERT_EQ( 0, s.presentSetupSamplesAfterFirst );
     ASSERT_EQ( 0, s.presentSetupOver50 );
-    // a failed handoff AFTER the allocation (total unpublished, sampling timed) did allocate: it takes ordinal 1
-    playback_slip::PresentSetupSample handoffFail = refused;
-    handoffFail.partsMs[static_cast<size_t>( SetupPart::Sampling )] = 0.5;
-    SlipHistogram a;
-    a.reset( 0, kNativeFps );
-    ASSERT_TRUE( noteUnreportedSample( a, handoffFail ) );
-    a.notePresentSetup( framedSetup( 70.0, 1 ) );
-    const Summary as = a.finish( 1000.0, 0 );
-    ASSERT_EQ( 1, as.presentSetupOver50Startup );
+}
+
+// r4 iteration 2 (r4 adversary pass 9 A1): the adversary's input. Frame 0 adopts a staged pair allocated before Play,
+// fails its handoff and shows nothing (total 0, Program 0.5, Lut 1, Realloc 0.25, Sampling 0.25); frame 1 allocates
+// (total 70, Program 2, Lut 3, Realloc 64, Sampling 1). The unreported block takes no ordinal; frame 1 is the allocation.
+// Pass 9 A2: a phantom first report after an unreported block is the legacy first too (the base's count).
+TEST(PlaybackSlipHistogram, AnUnreportedBlockNeverTakesTheAllocationOrdinal)
+{
+    using playback_slip::SetupPart;
+    playback_slip::PresentSetupSample adopted;
+    adopted.displayFrame = 0;
+    adopted.totalMs = 0.0;
+    adopted.partsMs[static_cast<size_t>( SetupPart::Program )] = 0.5;
+    adopted.partsMs[static_cast<size_t>( SetupPart::Lut )] = 1.0;
+    adopted.partsMs[static_cast<size_t>( SetupPart::Realloc )] = 0.25;
+    adopted.partsMs[static_cast<size_t>( SetupPart::Sampling )] = 0.25;
+    playback_slip::PresentSetupSample alloc;
+    alloc.displayFrame = 1;
+    alloc.totalMs = 70.0;
+    alloc.partsMs[static_cast<size_t>( SetupPart::Program )] = 2.0;
+    alloc.partsMs[static_cast<size_t>( SetupPart::Lut )] = 3.0;
+    alloc.partsMs[static_cast<size_t>( SetupPart::Realloc )] = 64.0;
+    alloc.partsMs[static_cast<size_t>( SetupPart::Sampling )] = 1.0;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    ASSERT_TRUE( noteUnreportedSample( h, adopted ) );
+    h.notePresentSetup( alloc );
+    for( int f = 2; f <= 5; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );   // ordinals 2..5: startup
+    h.notePresentSetup( framedSetup( 70.0, 6 ) );                                 // ordinal 6: steady
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_NEAR( 70.0, s.presentSetupFirstMs, 1e-12 );
+    ASSERT_EQ( 5, s.presentSetupSamplesAfterFirst );
+    ASSERT_EQ( 1, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+    ASSERT_EQ( 6, s.presentSetupMaxSteadyFrame );
+
+    playback_slip::PresentSetupSample ran;
+    ran.totalMs = 8.0;
+    ran.partsMs[static_cast<size_t>( SetupPart::Sampling )] = 0.25;
+    playback_slip::PresentSetupSample phantom;
+    phantom.displayFrame = 1;
+    SlipHistogram p;
+    p.reset( 0, kNativeFps );
+    ASSERT_TRUE( noteUnreportedSample( p, ran ) );
+    p.notePresentSetup( phantom );
+    p.notePresentSetup( framedSetup( 70.0, 2 ) );   // the first measured report: ordinal 1, never startup
+    const Summary ps = p.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, ps.presentSetupSamplesAfterFirst );
+    ASSERT_EQ( 0, ps.presentSetupOver50Startup );
+    ASSERT_EQ( 1, ps.presentSetupOver50Steady );
 }
 
 // r4 iteration 1 (r4 adversary pass 8 A2): a REPORTED setup refused before the allocation (frame 0, shown by the RGB16

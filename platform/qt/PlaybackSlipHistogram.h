@@ -198,7 +198,8 @@ inline bool presentSetupMeasured( const PresentSetupSample &s )
     return false;
 }
 
-/*! r4 (r3 adversary pass 7 A2): the block got past its texture (re)allocation span. Every presenter route (the viewport's
+/*! r4 (r3 adversary pass 7 A2): the block got past its texture (re)allocation span (notePresentSetup's ordinal-1 gate
+ *  only; r4 iteration 2: an unreported block never takes ordinal 1, see noteUnreportedSetupBlock). Every presenter route (the viewport's
  *  raw and AMaZE routes, the window's route) computes setupMs (published as setup_ms) and times the sampling part only
  *  AFTER that span, so a block refused before it (a shader, LUT or LUT-readiness failure) has neither. r4 iteration 1
  *  (pass 8 A1): the realloc part is NOT that proof: updateProcessingTexturesIfNeeded adds the blur allocation to it
@@ -755,14 +756,14 @@ public:
     }
 
     /*! r4 (r3 adversary pass 7 A2): one unreported setup block \a s, as MainWindow sees it. A phantom (presentSetupMeasured
-     *  false) takes nothing. Ordinal 1 is the session's one-time texture allocation, so a block that stopped before the
-     *  allocation span (presentSetupReachedAllocation false, e.g. an AMaZE shader failure) never takes it: the block that does
-     *  allocate (the raw retry) then holds ordinal 1 and stays excluded, as in the base. Every later block takes its
-     *  ordinal as before (r2 pass 4 A1). */
+     *  false) takes nothing. r4 iteration 2 (r4 adversary pass 9 A1): an unreported block NEVER takes ordinal 1. Ordinal 1
+     *  is the session's allocation, and no part timing proves an unreported block allocated (a pre-allocation AMaZE
+     *  failure, a blur realloc before a LUT refusal, or a pre-Play staged pair adopted and lost to a failed handoff all
+     *  look alike), so the first REPORTED setup keeps ordinal 1 and the legacy exclusion, exactly as the base excluded it.
+     *  Every block after ordinal 1 takes its ordinal as before (r2 pass 4 A1). */
     void noteUnreportedSetupBlock( const PresentSetupSample &s )
     {
-        if( !presentSetupMeasured( s ) ) return;
-        if( m_setupMeasured == 0 && !presentSetupReachedAllocation( s ) ) return;
+        if( !presentSetupMeasured( s ) || m_setupMeasured == 0 ) return;
         noteUnreportedSetupBlocks( 1 );
     }
 
@@ -788,14 +789,12 @@ public:
         {
             m_setupFirstKnown = true;
             m_setupFirstMs = presentSetupEffectiveMs( s );   // r2 iteration 2 (pass 5 A2): never below its timed parts
-            // r2 iteration 2 (pass 5 A1): when an unreported block (noteUnreportedSetupBlocks) already took ordinal 1,
-            // this first REPORTED setup is not the allocation: it is still reported as present_setup_first_ms, and it is
-            // counted like any later setup (ordinal 2 is startup), so its stall is never lost.
-            if( !( measured && m_setupMeasured >= 2 ) ) return;
+            // r4 iteration 2 (r4 adversary pass 9 A1/A2): an unreported block never takes ordinal 1, so the first REPORTED
+            // setup is always the legacy exclusion, as in the base (this supersedes the r2 pass 5 A1 rule that counted it
+            // after an unreported block: no part timing proves that block was the allocation).
+            return;
         }
-        // every existing count keeps every sample, phantoms included; the one change (r2 pass 5 A1 above) is that a first
-        // report after an unreported allocation is counted too, so a count can gain that sample, never lose one
-        ++m_setupSamples;
+        ++m_setupSamples;   // every existing count keeps every sample, phantoms included, exactly as before
         const int frame = s.displayFrame >= 0 ? s.displayFrame : -1;   // every negative frame is the unknown sentinel
         // r2 iteration 1 (pass 4 A2): every count and max reads the setup's measured duration, never a total a failed
         // handoff zeroed below its own timed parts. For a total at or above its parts (every healthy setup) it is the total.
