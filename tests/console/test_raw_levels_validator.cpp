@@ -885,6 +885,83 @@ TEST(RawLevelsValidator, A17_A19_TooltipTokensAndLargeFrameCounts)
     ASSERT_EQ( 3865470565u, big[4] ); // round( 0.9 * 4294967294 )
 }
 
+// ---- r2: adversary pass a054d98f ---------------------------------------------------------------------------------
+
+// A9: clip A's hand-set white 9000 saved into a default receipt never reaches clip B (header 2174/16200, a proven 6000
+// edge): the default route drops the levels AND the provenance, so B validates and is corrected.
+TEST(RawLevelsValidator, R2A9_ADefaultReceiptCarriesNoOtherClipsLevelsOrOwnership)
+{
+    ReceiptSettings fromA;
+    fromA.setRawLevelsSource( rawlevels::SourceUser );
+    fromA.setRawBlack( 20480 );
+    fromA.setRawWhite( 9000 );
+    fromA.setRawLevelsHeaderBlack( 2047 );
+    fromA.setRawLevelsHeaderWhite( 6000 );
+    fromA.setRawLevelsMeasuredBlack( 2048 );
+    fromA.setRawLevelsMeasuredWhite( 6000 );
+    fromA.setRawLevelsVerdict( QStringLiteral( "b=agrees w=agrees" ) );
+    fromA.setRawLevelsValidatorVersion( rawlevels::kValidatorVersion );
+    fromA.setRawLevelsClipKey( QStringLiteral( "a|A.MLV|5|128x96" ) );
+    rawlevels::clearClipLocalRawLevels( &fromA );
+    ReceiptSettings fresh;
+    ASSERT_EQ( fresh.rawLevelsSource(), fromA.rawLevelsSource() );
+    ASSERT_EQ( -1, fromA.rawBlack() );
+    ASSERT_EQ( -1, fromA.rawWhite() );
+    ASSERT_EQ( -1, fromA.rawLevelsHeaderBlack() );
+    ASSERT_EQ( -1, fromA.rawLevelsHeaderWhite() );
+    ASSERT_EQ( -1, fromA.rawLevelsMeasuredBlack() );
+    ASSERT_EQ( -1, fromA.rawLevelsMeasuredWhite() );
+    ASSERT_TRUE( fromA.rawLevelsVerdict().isEmpty() );
+    ASSERT_EQ( 0, fromA.rawLevelsValidatorVersion() );
+    ASSERT_TRUE( fromA.rawLevelsClipKey().isEmpty() );
+
+    Harness h;
+    h.scene = fieldScene();
+    Clip clipB( 2174, 16200 );
+    const rawlevels::Resolution res = resolve( &fromA, clipB, h );
+    ASSERT_TRUE( res.action == QStringLiteral( "validated" ) );
+    ASSERT_EQ( rawlevels::SourceAuto, fromA.rawLevelsSource() );
+    ASSERT_EQ( 20480, fromA.rawBlack() );
+    ASSERT_TRUE( fromA.rawWhite() >= 5990 && fromA.rawWhite() <= 6000 );
+}
+
+// A15: the badge names only a correction or disagreement a measurement supports.
+TEST(RawLevelsValidator, R2A15_TheBadgeClaimsOnlyWhatAMeasurementSupports)
+{
+    // a duplicated b= token never overrides the real one (and applied == header shows no correction)
+    {
+        ReceiptSettings r;
+        r.setRawLevelsSource( rawlevels::SourceAuto );
+        r.setRawLevelsHeaderBlack( 2048 );
+        r.setRawLevelsHeaderWhite( 16200 );
+        r.setRawBlack( 20480 );
+        r.setRawWhite( 16200 );
+        r.setRawLevelsMeasuredBlack( 2048 );
+        r.setRawLevelsVerdict( QStringLiteral( "b=uncorrected w=corrected-ext b=corrected" ) );
+        ASSERT_TRUE( rawlevels::tooltipText( &r ).isEmpty() );
+        r.setRawLevelsVerdict( QStringLiteral( "b=corrected w=agrees" ) ); // well-formed, but applied == header
+        ASSERT_FALSE( rawlevels::tooltipText( &r ).startsWith( QStringLiteral( "levels corrected" ) ) );
+    }
+    // a white abstention is never replaced by the header as a "data suggests" value
+    {
+        ReceiptSettings r;
+        r.setRawLevelsSource( rawlevels::SourceUser );
+        r.setRawLevelsHeaderBlack( 2048 );
+        r.setRawLevelsHeaderWhite( 16200 );
+        r.setRawBlack( 20480 );
+        r.setRawWhite( 8000 );
+        r.setRawLevelsVerdict( QStringLiteral( "b=agrees w=abstain:no_clipped_highlights" ) );
+        ASSERT_FALSE( rawlevels::tooltipText( &r ).contains( QStringLiteral( "data suggests" ) ) );
+        // with a measured white correction on record the suggestion is the measurement
+        r.setRawLevelsVerdict( QStringLiteral( "b=agrees w=corrected" ) );
+        r.setRawLevelsMeasuredWhite( 6000 );
+        ASSERT_TRUE( rawlevels::tooltipText( &r ) == QStringLiteral( "hand-set; data suggests 2048/6000" ) );
+        // a "corrected" with no measurement on record suggests nothing
+        r.setRawLevelsMeasuredWhite( -1 );
+        ASSERT_TRUE( rawlevels::tooltipText( &r ).isEmpty() );
+    }
+}
+
 TEST(RawLevelsValidator, A21_RevertPinsTheHeaderOnEveryClip)
 {
     Harness h;

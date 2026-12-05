@@ -416,6 +416,7 @@ HEADERS += MainWindow.h \
            PlaybackSlotRelease.h \
            PlaybackSwapInterval.h \
            LookLabelPolicy.h \
+           RawLevelsAutoButton.h \
            ViewerIdlePolicy.h \
            ViewerCursorSurfaces.h \
            ViewerMouseRetrievalHook.h \

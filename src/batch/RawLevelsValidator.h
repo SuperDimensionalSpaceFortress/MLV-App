@@ -170,6 +170,12 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
                                     const FrameReader &reader = FrameReader(),
                                     const Clock &clock = Clock() );
 
+/* r2 (adversary a054d98f A9): a DEFAULT receipt is a template, and RAW levels are clip-local: the levels (-1 = header) and
+ * every provenance field go back to a fresh receipt's (source 0 legacy, no stamp), so another clip's hand-set / auto
+ * ownership never reaches a new clip or a reset. Used by the GUI's resetReceiptWithDefault and both batch default-receipt
+ * routes (--default-receipt and the auto-detected default). */
+void clearClipLocalRawLevels( ReceiptSettings *receipt );
+
 /* Sources whose levels were decided on purpose: the sanitizer, Look Assist's raw-level auto fix and its baseline
  * restore leave the receipt's levels alone for these (1 auto, 2 user, 3 header pinned, 4 pasted). */
 bool sourceOwnsLevels( int source );

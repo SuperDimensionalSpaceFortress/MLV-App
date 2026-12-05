@@ -2501,11 +2501,13 @@ private:
     uint16_t autoCorrectRawBlackLevel( void );
     uint16_t autoCorrectRawWhiteLevel( void );
     uint16_t restrictedLosslessDualIsoOutputWhiteLevel( void );
-    void applyRawLevelsAutoFix( void );
+    void applyRawLevelsAutoFix( ReceiptSettings *graded );
     // RAW-LEVELS-AUTO-DETECT-1: thin GUI shims over src/batch/RawLevelsValidator
     rawlevels::Policy rawLevelsImportPolicy( bool forceRemeasure );
     void resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );
     void markActiveRawLevelsSource( int source );
+    ReceiptSettings *rawLevelsActionOwner( void );
+    void markRawLevelsSourceForAction( int source, ReceiptSettings *owner, unsigned long long generation );
     void setRawLevelSliders( int blackX10, int white );
     void autoFixRawLevelsForRows( const QList<int> &rows );
     void revertRawLevelsForRows( const QList<int> &rows );

@@ -592,6 +592,21 @@ FrameReader defaultReader( mlvObject_t *mlvObject )
     };
 }
 
+void clearClipLocalRawLevels( ReceiptSettings *receipt )
+{
+    if( !receipt ) return;
+    receipt->setRawBlack( -1 );
+    receipt->setRawWhite( -1 );
+    receipt->setRawLevelsSource( SourceLegacy );
+    receipt->setRawLevelsHeaderBlack( -1 );
+    receipt->setRawLevelsHeaderWhite( -1 );
+    receipt->setRawLevelsMeasuredBlack( -1 );
+    receipt->setRawLevelsMeasuredWhite( -1 );
+    receipt->setRawLevelsVerdict( QString() );
+    receipt->setRawLevelsValidatorVersion( 0 );
+    receipt->setRawLevelsClipKey( QString() );
+}
+
 bool sourceOwnsLevels( int source )
 {
     return source == SourceAuto || source == SourceUser || source == SourceHeaderPinned || source == SourcePasted;
@@ -837,30 +852,40 @@ QString tooltipText( ReceiptSettings *receipt )
     const int white = receipt->rawWhite();
     /* adversary A17 (advisory): the verdict is parsed by exact token ("b=<decision>[:reason] w=<decision>[:reason]"), so
      * an unrecognised or longer token ("uncorrected", "corrected-ext") never shows a correction. */
-    QString blackToken;
-    QString whiteToken;
-    for( const QString &token : verdict.split( QLatin1Char( ' ' ), Qt::SkipEmptyParts ) )
-    {
-        if( token.startsWith( QLatin1String( "b=" ) ) ) blackToken = token.mid( 2 );
-        else if( token.startsWith( QLatin1String( "w=" ) ) ) whiteToken = token.mid( 2 );
-    }
-    const bool blackCorrected = blackToken == QLatin1String( "corrected" );
-    const bool whiteCorrected = whiteToken == QLatin1String( "corrected" );
+    /* r2 (adversary a054d98f A15): through the ONE strict parser the stamp uses (exactly one b= then one w= token, known
+     * decisions): a duplicated or extra token is no verdict at all, so it can never override the real one. */
+    QString blackDecision;
+    QString whiteDecision;
+    if( !parseStoredVerdict( verdict, &blackDecision, &whiteDecision ) ) return QString();
+    const QString blackToken = verdict.split( QLatin1Char( ' ' ), Qt::SkipEmptyParts ).value( 0 ).mid( 2 );
+    const QString whiteToken = verdict.split( QLatin1Char( ' ' ), Qt::SkipEmptyParts ).value( 1 ).mid( 2 );
+    /* A correction counts only with its measurement on record; a level "suggested by the data" is a measured correction
+     * or a header the data agreed with, never a header substituted for an abstention. */
+    const bool blackCorrected = blackDecision == QLatin1String( "corrected" ) && receipt->rawLevelsMeasuredBlack() >= 0;
+    const bool whiteCorrected = whiteDecision == QLatin1String( "corrected" ) && receipt->rawLevelsMeasuredWhite() >= 0;
     if( receipt->rawLevelsSource() == SourceAuto && ( blackCorrected || whiteCorrected ) )
-        return QStringLiteral( "levels corrected: header %1/%2 -> %3" )
-            .arg( headerBlack ).arg( headerWhite ).arg( levelText( black, white ) );
+    {
+        /* a correction is shown only when the applied levels are the corrected ones and differ from the header */
+        const bool blackShown = blackCorrected && black == receipt->rawLevelsMeasuredBlack() * 10 && black != headerBlack * 10;
+        const bool whiteShown = whiteCorrected && white == receipt->rawLevelsMeasuredWhite() && white != headerWhite;
+        if( blackShown || whiteShown )
+            return QStringLiteral( "levels corrected: header %1/%2 -> %3" )
+                .arg( headerBlack ).arg( headerWhite ).arg( levelText( black, white ) );
+        return QString();
+    }
     if( receipt->rawLevelsSource() == SourceAuto )
     {
         const QString reason = blackToken.startsWith( QLatin1String( "abstain:" ) ) ? blackToken.mid( 8 )
                              : whiteToken.startsWith( QLatin1String( "abstain:" ) ) ? whiteToken.mid( 8 ) : QString();
         if( !reason.isEmpty() ) return QStringLiteral( "levels unverified: %1" ).arg( reason );
     }
-    if( receipt->rawLevelsSource() == SourceUser && !verdict.isEmpty() )
+    if( receipt->rawLevelsSource() == SourceUser )
     {
-        const int suggestedBlack = receipt->rawLevelsMeasuredBlack() >= 0 && blackCorrected
-                                 ? receipt->rawLevelsMeasuredBlack() : headerBlack;
-        const int suggestedWhite = receipt->rawLevelsMeasuredWhite() >= 0 && whiteCorrected
-                                 ? receipt->rawLevelsMeasuredWhite() : headerWhite;
+        const bool blackKnown = blackCorrected || blackDecision == QLatin1String( "agrees" );
+        const bool whiteKnown = whiteCorrected || whiteDecision == QLatin1String( "agrees" );
+        if( !blackKnown || !whiteKnown ) return QString();
+        const int suggestedBlack = blackCorrected ? receipt->rawLevelsMeasuredBlack() : headerBlack;
+        const int suggestedWhite = whiteCorrected ? receipt->rawLevelsMeasuredWhite() : headerWhite;
         if( suggestedBlack * 10 != black || suggestedWhite != white )
             return QStringLiteral( "hand-set; data suggests %1/%2" ).arg( suggestedBlack ).arg( suggestedWhite );
     }

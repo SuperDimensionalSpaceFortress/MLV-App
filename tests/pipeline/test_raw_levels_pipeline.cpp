@@ -258,6 +258,40 @@ TEST(RawLevelsPipeline, P6_AutoCorrectedLevelsSurviveLookAssistAndBecomeTheBasel
     }
 }
 
+// r2 (adversary a054d98f A11): an auto-corrected receipt saved with Raw Fix OFF renders the HEADER levels in batch, as the
+// GUI's level handlers do (getMlvOriginal*Level whenever Raw Fix is off).
+TEST(RawLevelsPipeline, R2A11_RawFixOffAppliesTheHeaderLikeTheGui)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    mlvObject_t *video = fixture.video();
+    const int headerBlack = getMlvOriginalBlackLevel( video );
+    const int headerWhite = getMlvOriginalWhiteLevel( video );
+    ReceiptSettings receipt;
+    receipt.setRawFixesEnabled( false );
+    receipt.setRawLevelsSource( rawlevels::SourceAuto );
+    receipt.setRawLevelsHeaderBlack( headerBlack );
+    receipt.setRawLevelsHeaderWhite( headerWhite );
+    receipt.setRawLevelsValidatorVersion( rawlevels::kValidatorVersion );
+    receipt.setRawLevelsVerdict( QStringLiteral( "b=corrected w=corrected" ) );
+    receipt.setRawLevelsClipKey( rawlevels::clipKey( video ) );
+    receipt.setRawLevelsMeasuredBlack( headerBlack + 1 );
+    receipt.setRawLevelsMeasuredWhite( headerWhite - 200 );
+    receipt.setRawBlack( ( headerBlack + 1 ) * 10 );
+    receipt.setRawWhite( headerWhite - 200 );
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), &policy );
+    std::printf( "[raw-levels] R2A11 header=%d/%d in effect=%d/%d receipt=%d/%d\n", headerBlack, headerWhite,
+                 static_cast<int>( getMlvBlackLevel( video ) ), static_cast<int>( getMlvWhiteLevel( video ) ),
+                 receipt.rawBlack(), receipt.rawWhite() );
+    ASSERT_EQ( headerBlack, static_cast<int>( getMlvBlackLevel( video ) ) );
+    ASSERT_EQ( headerWhite, static_cast<int>( getMlvWhiteLevel( video ) ) );
+    // the receipt keeps its corrected pair (turning Raw Fix back on applies it)
+    ASSERT_EQ( ( headerBlack + 1 ) * 10, receipt.rawBlack() );
+    ASSERT_EQ( headerWhite - 200, receipt.rawWhite() );
+}
+
 TEST(RawLevelsPipeline, P7_NoRawLevelsValidateMeansNoMeasurement)
 {
     const bool saved = BatchContext::rawLevelsValidate();

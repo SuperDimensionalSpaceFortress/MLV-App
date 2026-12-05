@@ -1640,6 +1640,9 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         else
         {
             knowReceiptStrings( &receipt, defaultPath ); /* F5 */
+            /* RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A9): a default receipt never carries clip-local RAW levels
+             * or another clip's provenance (the GUI's resetReceiptWithDefault drops them the same way). */
+            rawlevels::clearClipLocalRawLevels( &receipt );
             BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=default path=%1\n").arg(defaultPath));
             ReceiptLoader::printCdngSettings(&receipt);
         }
@@ -1665,6 +1668,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 if( ReceiptLoader::loadFromFile(defaultPath, &receipt, &errMsg) )
                 {
                     knowReceiptStrings( &receipt, defaultPath ); /* F5 */
+                    rawlevels::clearClipLocalRawLevels( &receipt ); /* r2 A9: as the --default-receipt route above */
                     BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=auto-default path=%1\n").arg(defaultPath));
                     ReceiptLoader::printCdngSettings(&receipt);
                 }

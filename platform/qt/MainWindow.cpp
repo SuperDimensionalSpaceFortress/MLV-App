@@ -1588,6 +1588,7 @@ static bool lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
 #include "batch/ReceiptLoader.h"
 #include "batch/ReceiptSafety.h"
 #include "batch/RawLevelsValidator.h"
+#include "RawLevelsAutoButton.h"
 #include "batch/RawLevelsReceiptXml.h"
 #include <QAbstractEventDispatcher>
 #include <QElapsedTimer>
@@ -16820,8 +16821,8 @@ void MainWindow::resetReceiptWithDefault( ReceiptSettings *receipt )
     file.close();
 
     //Never change RAW Black and White Level, reset CutIn/Out
-    receipt->setRawWhite( -1 );
-    receipt->setRawBlack( -1 );
+    // RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A9): nor their provenance (another clip's ownership / stamp)
+    rawlevels::clearClipLocalRawLevels( receipt );
     receipt->setCutIn( 1 );
     receipt->setCutOut( INT32_MAX );
 }
@@ -19074,7 +19075,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     // Keep the technical raw fix in sync with the auto look.
     const int beforeRawBlack = ui->horizontalSliderRawBlack->value();
     const int beforeRawWhite = ui->horizontalSliderRawWhite->value();
-    applyRawLevelsAutoFix();
+    applyRawLevelsAutoFix( receipt );
     logInteractionEvent(
         QStringLiteral("look_assist.apply.raw_levels"),
         QStringLiteral("before_black=%1 before_white=%2 after_black=%3 after_white=%4 original_black=%5 original_white=%6 frame=%7")
@@ -39103,13 +39104,26 @@ rawlevels::Policy MainWindow::rawLevelsImportPolicy( bool forceRemeasure )
 
 // RAW-LEVELS-AUTO-DETECT-1: resolve the receipt's RAW levels against the LOADED clip (m_pMlvObject) and log the one
 // field string. All the logic is in src/batch/RawLevelsValidator; this only waits for the renderer, which shares the
-// clip's file handles, and builds the policy.
+// clip's file handles, before the first frame read, and builds the policy.
 void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure )
 {
     if( !receipt || !m_fileLoaded || !m_pMlvObject ) return;
-    if( m_pRenderThread ) while( !m_pRenderThread->isIdle() ) QThread::msleep( 1 );
+    // r2 (adversary a054d98f A17, GUI half): the renderer is waited for only when the resolver actually READS a frame, and
+    // inside the validator's clock, so a reused / pinned / off receipt never waits and a busy renderer counts against the
+    // 2000 ms budget (an overrun abstains and is re-measured on the next open).
+    const rawlevels::FrameReader uncached = rawlevels::defaultReader( m_pMlvObject );
+    bool rendererIdle = false;
+    const rawlevels::FrameReader reader = [this, &rendererIdle, uncached]( uint32_t frame, uint16_t *buf ) -> bool
+    {
+        if( !rendererIdle )
+        {
+            if( m_pRenderThread ) while( !m_pRenderThread->isIdle() ) QThread::msleep( 1 );
+            rendererIdle = true;
+        }
+        return uncached( frame, buf );
+    };
     const rawlevels::Resolution resolution =
-        rawlevels::resolveReceiptRawLevels( receipt, m_pMlvObject, rawLevelsImportPolicy( forceRemeasure ) );
+        rawlevels::resolveReceiptRawLevels( receipt, m_pMlvObject, rawLevelsImportPolicy( forceRemeasure ), reader );
     logInteractionEvent( QStringLiteral( "raw_levels.validate" ), rawlevels::formatRawLevelsFields( resolution ) );
 }
 
@@ -39222,38 +39236,57 @@ void MainWindow::setupRawLevelsActions()
         set.setValue( "rawLevelsValidateOnImport", on );
     } );
 
-    // The button beside the RAW sliders runs Auto-fix on the current clip.
-    if( QWidget *parent = ui->horizontalSliderRawWhite->parentWidget() )
-    {
-        if( QGridLayout *grid = qobject_cast<QGridLayout *>( parent->layout() ) )
-        {
-            int row = -1, column = -1, rowSpan = 0, columnSpan = 0;
-            const int at = grid->indexOf( ui->horizontalSliderRawWhite );
-            if( at >= 0 )
-            {
-                grid->getItemPosition( at, &row, &column, &rowSpan, &columnSpan );
-                QToolButton *button = new QToolButton( parent );
-                button->setText( tr( "Auto" ) );
-                button->setToolTip( tr( "Auto-fix RAW levels from the clip data" ) );
-                grid->addWidget( button, row, grid->columnCount() );
-                connect( button, &QToolButton::clicked, fixCurrent, &QAction::trigger );
-            }
-        }
-    }
+    // The button beside the RAW sliders runs Auto-fix on the current clip. r2 (adversary a054d98f A8): the slider sits in
+    // a NESTED grid of frameRawCorrection, so the grid that holds it is searched through the nested layouts.
+    if( QToolButton *button = rawlevels_ui::addButtonBesideSlider( ui->horizontalSliderRawWhite,
+                                                                   QStringLiteral( "toolButtonRawLevelsAuto" ),
+                                                                   tr( "Auto" ),
+                                                                   tr( "Auto-fix RAW levels from the clip data" ) ) )
+        connect( button, &QToolButton::clicked, fixCurrent, &QAction::trigger );
+    else
+        logInteractionEvent( QStringLiteral( "raw_levels.auto_button" ), QStringLiteral( "created=0 reason=no_grid" ) );
 
     // A real user action marks the levels hand-set; programmatic setValue does not emit actionTriggered.
-    connect( ui->horizontalSliderRawBlack, &QAbstractSlider::actionTriggered, this,
-             [this]( int ) { QTimer::singleShot( 0, this, [this]() { markActiveRawLevelsSource( rawlevels::SourceUser ); } ); } );
-    connect( ui->horizontalSliderRawWhite, &QAbstractSlider::actionTriggered, this,
-             [this]( int ) { QTimer::singleShot( 0, this, [this]() { markActiveRawLevelsSource( rawlevels::SourceUser ); } ); } );
+    // r2 (adversary a054d98f A18): the owner is bound when the ACTION happens (receipt + clip-open generation), not when the
+    // zero-delay callback is delivered, so a clip open in between never moves the mark to the next clip.
+    auto markOnAction = [this]( int )
+    {
+        ReceiptSettings *owner = rawLevelsActionOwner();
+        const unsigned long long generation = m_clipOpenGeneration;
+        QTimer::singleShot( 0, this, [this, owner, generation]()
+        {
+            markRawLevelsSourceForAction( rawlevels::SourceUser, owner, generation );
+        } );
+    };
+    connect( ui->horizontalSliderRawBlack, &QAbstractSlider::actionTriggered, this, markOnAction );
+    connect( ui->horizontalSliderRawWhite, &QAbstractSlider::actionTriggered, this, markOnAction );
 }
 
-void MainWindow::applyRawLevelsAutoFix()
+// r2 (adversary a054d98f A18): the receipt a RAW slider action belongs to, decided at the action (nullptr = none).
+ReceiptSettings *MainWindow::rawLevelsActionOwner()
+{
+    if( !m_fileLoaded || m_setSliders || m_slidersDetachedFromReceipt || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 )
+        return nullptr;
+    if( !receiptOwnedByLoadedClip( "raw_levels.action" ) ) return nullptr;
+    return ACTIVE_RECEIPT;
+}
+
+// r2 (adversary a054d98f A18): the deferred mark of an action applies only while the clip that owned the action is still
+// the loaded one (same receipt, same clip-open generation).
+void MainWindow::markRawLevelsSourceForAction( int source, ReceiptSettings *owner, unsigned long long generation )
+{
+    if( !owner || generation != m_clipOpenGeneration ) return;
+    if( rawLevelsActionOwner() != owner ) return;
+    markActiveRawLevelsSource( source );
+}
+
+void MainWindow::applyRawLevelsAutoFix( ReceiptSettings *graded )
 {
     if( !m_fileLoaded ) return;
     // RAW-LEVELS-AUTO-DETECT-1: levels with a provenance (auto / user / header pinned / pasted) are not Look Assist's.
-    if( SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0
-     && rawlevels::sourceOwnsLevels( ACTIVE_RECEIPT->rawLevelsSource() ) )
+    // r2 (adversary a054d98f A10): the provenance checked is the one of the receipt Look Assist is GRADING (an export
+    // clone of a queued clip is not the active row's receipt).
+    if( graded && rawlevels::sourceOwnsLevels( graded->rawLevelsSource() ) )
         return;
 
     const uint16_t black = autoCorrectRawBlackLevel();

@@ -91,7 +91,7 @@ class RawLevelsSourcePins(unittest.TestCase):
     def test_gui_shim_calls_the_shared_resolver_with_the_shared_policy_builder(self):
         source = _read("platform", "qt", "MainWindow.cpp")
         shim = _function_body(source, "void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure )")
-        self.assertIn("rawlevels::resolveReceiptRawLevels( receipt, m_pMlvObject, rawLevelsImportPolicy( forceRemeasure ) )", shim)
+        self.assertIn("rawlevels::resolveReceiptRawLevels( receipt, m_pMlvObject, rawLevelsImportPolicy( forceRemeasure ), reader )", shim)
         self.assertIn('logInteractionEvent( QStringLiteral( "raw_levels.validate" ), rawlevels::formatRawLevelsFields( resolution ) )', shim)
         policy = _function_body(source, "rawlevels::Policy MainWindow::rawLevelsImportPolicy( bool forceRemeasure )")
         self.assertIn("rawlevels::importPolicy(", policy)
@@ -118,6 +118,58 @@ class RawLevelsSourcePins(unittest.TestCase):
         source = _read("platform", "qt", "main.cpp")
         self.assertIn('QStringLiteral("no-raw-levels-validate")', source)
         self.assertIn("BatchContext::setRawLevelsValidate(!parser.isSet(noRawLevelsValidateOpt));", source)
+
+    # ---- r2: adversary pass a054d98f, GUI / wiring findings pinned at the source ----
+    def test_r2_a8_auto_button_is_added_to_the_grid_that_holds_the_nested_slider(self):
+        ui = _read("platform", "qt", "MainWindow.ui")
+        frame = ui.index('name="frameRawCorrection"')
+        nested = ui.index('<layout class="QGridLayout" name="gridLayout_31">', frame)
+        slider = ui.index('name="horizontalSliderRawWhite"', nested)
+        # the slider is NOT a direct item of frameRawCorrection's top-level grid: a nested grid holds it
+        self.assertLess(frame, nested)
+        self.assertLess(nested, slider)
+        body = _function_body(_read("platform", "qt", "MainWindow.cpp"), "void MainWindow::setupRawLevelsActions()")
+        self.assertIn("rawlevels_ui::addButtonBesideSlider( ui->horizontalSliderRawWhite,", body)
+        self.assertNotIn("qobject_cast<QGridLayout *>( parent->layout() )", body)
+        helper = _read("platform", "qt", "RawLevelsAutoButton.h")
+        self.assertIn("item->layout()", helper)  # the search descends into nested layouts
+
+    def test_r2_a9_default_receipts_drop_clip_local_levels_and_provenance(self):
+        gui = _function_body(_read("platform", "qt", "MainWindow.cpp"), "void MainWindow::resetReceiptWithDefault( ReceiptSettings *receipt )")
+        self.assertIn("rawlevels::clearClipLocalRawLevels( receipt );", gui)
+        batch = _read("src", "batch", "BatchRunner.cpp")
+        self.assertEqual(2, batch.count("rawlevels::clearClipLocalRawLevels( &receipt );"))
+        for route in ('"[BATCH] RECEIPT source=default path=%1\\n"', '"[BATCH] RECEIPT source=auto-default path=%1\\n"'):
+            at = batch.index(route)
+            self.assertIn("rawlevels::clearClipLocalRawLevels( &receipt );", batch[at - 400:at], route)
+
+    def test_r2_a10_look_assist_checks_the_receipt_it_grades(self):
+        source = _read("platform", "qt", "MainWindow.cpp")
+        body = _function_body(source, "void MainWindow::applyRawLevelsAutoFix( ReceiptSettings *graded )")
+        self.assertIn("rawlevels::sourceOwnsLevels( graded->rawLevelsSource() )", body)
+        self.assertNotIn("ACTIVE_RECEIPT", body)
+        grade = _function_body(source, "void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,")
+        self.assertIn("applyRawLevelsAutoFix( receipt );", grade)
+
+    def test_r2_a17_gui_waits_for_the_renderer_only_inside_a_frame_read(self):
+        shim = _function_body(_read("platform", "qt", "MainWindow.cpp"),
+                              "void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure )")
+        reader = shim.index("const rawlevels::FrameReader reader = [")
+        wait = shim.index("while( !m_pRenderThread->isIdle() )")
+        resolve = shim.index("rawlevels::resolveReceiptRawLevels(")
+        self.assertLess(reader, wait)
+        self.assertLess(wait, resolve)
+
+    def test_r2_a18_slider_actions_bind_the_owner_at_the_action(self):
+        source = _read("platform", "qt", "MainWindow.cpp")
+        body = _function_body(source, "void MainWindow::setupRawLevelsActions()")
+        self.assertIn("ReceiptSettings *owner = rawLevelsActionOwner();", body)
+        self.assertIn("const unsigned long long generation = m_clipOpenGeneration;", body)
+        self.assertIn("markRawLevelsSourceForAction( rawlevels::SourceUser, owner, generation );", body)
+        self.assertNotIn("[this]() { markActiveRawLevelsSource( rawlevels::SourceUser ); }", body)
+        mark = _function_body(source, "void MainWindow::markRawLevelsSourceForAction( int source, ReceiptSettings *owner, unsigned long long generation )")
+        self.assertIn("generation != m_clipOpenGeneration", mark)
+        self.assertIn("rawLevelsActionOwner() != owner", mark)
 
     def test_look_assist_raw_levels_log_format_is_unchanged(self):
         # tools/repo_hygiene/test_compare_look_assist_apply.py parses look_assist.apply.raw_levels

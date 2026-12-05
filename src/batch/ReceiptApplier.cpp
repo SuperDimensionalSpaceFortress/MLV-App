@@ -605,13 +605,21 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     }
 
     /* ---- Raw black / white levels ----
-     * -1 = use file defaults (do not override). */
-    if( receipt->rawWhite() != -1 )
+     * -1 = use file defaults (do not override).
+     * RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A11): with Raw Fix OFF the GUI's level handlers apply the header
+     * (getMlvOriginal*Level) whatever the receipt holds; batch applies the same pair, so an auto-corrected receipt
+     * saved with Raw Fix off renders the same levels in both. */
+    const bool rawFixOff = !receipt->rawFixesEnabled();
+    const int receiptRawBlackX10 = ( rawFixOff && receipt->rawBlack() != -1 ) ? getMlvOriginalBlackLevel( mlvObject ) * 10
+                                                                              : receipt->rawBlack();
+    const int receiptRawWhite = ( rawFixOff && receipt->rawWhite() != -1 ) ? getMlvOriginalWhiteLevel( mlvObject )
+                                                                           : receipt->rawWhite();
+    if( receiptRawWhite != -1 )
     {
-        int wl = receipt->rawWhite();
+        int wl = receiptRawWhite;
         /* Clamp: white must be above black */
-        int bl = (receipt->rawBlack() != -1) ? (int)(receipt->rawBlack() / 10.0)
-                                             : getMlvBlackLevel( mlvObject );
+        int bl = (receiptRawBlackX10 != -1) ? (int)(receiptRawBlackX10 / 10.0)
+                                            : getMlvBlackLevel( mlvObject );
         if( wl <= bl + 1 ) wl = bl + 2;
 
         setMlvWhiteLevel( mlvObject, wl );
@@ -620,9 +628,9 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         llrpResetBpmStatus( mlvObject );
     }
 
-    if( receipt->rawBlack() != -1 )
+    if( receiptRawBlackX10 != -1 )
     {
-        double rawBlack = receipt->rawBlack() / 10.0;
+        double rawBlack = receiptRawBlackX10 / 10.0;
         /* Clamp: black must be below white */
         if( rawBlack >= getMlvWhiteLevel( mlvObject ) - 1 )
             rawBlack = getMlvWhiteLevel( mlvObject ) - 2;
@@ -634,7 +642,7 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     }
     /* RAW-LEVELS-AUTO-DETECT-1: the DNG black / white llrawproc publishes are re-derived from the levels just set
      * (the dual-ISO step above reset them from the header's). */
-    if( receipt->rawWhite() != -1 || receipt->rawBlack() != -1 )
+    if( receiptRawWhite != -1 || receiptRawBlackX10 != -1 )
         llrpResetDngBWLevels( mlvObject );
 
     /* ---- AgX tonemap ----
