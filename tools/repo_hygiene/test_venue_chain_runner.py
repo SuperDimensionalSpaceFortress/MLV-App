@@ -868,6 +868,57 @@ class VenueChainRunnerTests(unittest.TestCase):
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
 
+    # ---------------------------------------------------------------- r7 (adversary pass on c329548b: A4, A6, A10)
+    def test_r7_a6_a_chainlog_or_sheet_dir_on_another_provider_is_refused(self) -> None:
+        """adversary c329548b A6: -ChainLog Env:TEMP resolved through the Environment provider to its internal name TEMP, which the census and the native append then read as
+        a file NAME in the process working directory (the chain created a real file there; the base handed Env:TEMP to Add-Content and never retargeted it). A -ChainLog or
+        -SheetCopyDir that is not a FileSystem path is now refused before CHAIN_START: exit 2, no probe, no leg, no claim, nothing created in the working directory."""
+        for label, extra in (("chainlog", ("-ChainLog", "Env:TEMP")), ("sheetdir", ("-SheetCopyDir", "Env:TEMP"))):
+            with self.subTest(label):
+                cwd = self.case / f"cwd-r7-a6-{label}"
+                cwd.mkdir()
+                rd = self.case / f"lane-r7-A6-{label}"
+                r = subprocess.run(self.chain_args(rd, [self.specs[0]], *extra, "-NoSupplementary"), capture_output=True, text=True, timeout=300, env=self.env(), cwd=cwd)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+                self.assertIn("is not a file system path", r.stderr)
+                self.assertEqual(sorted(p.name for p in cwd.iterdir()), [], "a file was created in the process working directory")
+                self.assertEqual(self.quiet_calls(), [])
+                self.assertEqual(self.leg_calls(), [])
+                self.assertFalse(self.claim_path.exists())
+
+    def test_r7_a10_a_nan_bound_is_a_typed_timeout_never_a_throw(self) -> None:
+        """adversary c329548b A10: [double]::NaN as -BoundSec ran through Min/Max/Floor into an [int] cast that threw before the typed answer was built. Both exported bounded
+        helpers, and the lease batch's own reader (lifted by AST), now read a NaN bound as no room at all: TIMEOUT, no read started. Control: a finite bound reads OK."""
+        spec = self.case / "spec-r7-a10.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        batch = DV / "Invoke-VenueLeaseBatch.ps1"
+        body = (
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{batch}', [ref]$tok, [ref]$perr); "
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-SpecBytesWithin' }, $true); "
+            "if (-not $f) { throw 'Read-SpecBytesWithin not in the lease batch' }; . ([scriptblock]::Create($f.Extent.Text)); "
+            "$rows = foreach ($bs in @([double]::NaN, 5.0)) { "
+            f"$a = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec $bs; "
+            f"$b = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec $bs; "
+            f"$c = Read-SpecBytesWithin '{spec}' $bs; "
+            "@([string]$a.state, [string]$b.state, [string]$c.state) }; "
+            "ConvertTo-Json -Compress -InputObject @($rows)")
+        self.assertEqual(self.preflight(body), ["TIMEOUT", "TIMEOUT", "TIMEOUT", "OK", "OK", "OK"])
+
+    def test_r7_a4_the_census_identity_checks_the_bound_between_its_open_and_its_query(self) -> None:
+        """adversary c329548b A4: Identity opened the file (CreateFileW) and then queried it (GetFileInformationByHandle) with no bound check between them, so an open that
+        answered after the census bound still started a metadata query. The census's Identity now takes the bound and checks it after the open, before the query, and every
+        census call passes it (no unbounded Identity is left)."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        m = re.search(r"static string Identity\(string path, Bound cutoff\) \{(.*?)\n    \}", text, re.S)
+        self.assertIsNotNone(m, "no bounded Identity in the census")
+        body = m.group(1)
+        i_open, i_query = body.index("CreateFileW("), body.index("GetFileInformationByHandle(")
+        self.assertLess(i_open, i_query, body)
+        self.assertRegex(body[i_open:i_query], r"cutoff\.Check\(", "no bound check between the open and the metadata query")
+        self.assertEqual(re.findall(r"\bIdentity\(\w+\)", text), [], "a census identity read without its bound")
+        self.assertGreaterEqual(len(re.findall(r"\bIdentity\(\w+, cutoff\)", text)), 2)
+
     def test_r3_adv_a1_the_judged_identity_is_protected_after_the_spec_is_replaced_before_the_census(self) -> None:
         """r3 adversary (adversary-95105816.json A1, major): Read-PlanSpec dropped the identity of the handle the planning read went through, so every plan entry kept an empty
         specIdentity and only the census identity was protected. -ChainLog a hard link of the spec; after the planning read the spec is replaced (renamed aside, identical bytes
@@ -980,7 +1031,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         """r2 adversary pass 2 A6: Present/DirPresent and the listing ran past the bound, and the match was a specs x outputs scan after the pass."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         collect = text[text.index("public static int CollectWithin("):text.index("'@")]
-        self.assertIn("foreach (string f in files) { cutoff.Check(why); if (Present(f))", collect)
+        # (r6 pass 8 A7: the metadata helpers take the bound themselves; r7: this pin followed it, hosted CI on c329548b had it red)
+        self.assertIn("foreach (string f in files) { cutoff.Check(why); if (Present(f, cutoff, why))", collect)
         self.assertRegex(collect, r"for \(int i = 0; i < topDirs\.Length; i\+\+\) \{\s*cutoff\.Check\(why\);")
         self.assertRegex(collect, r"foreach \(string d in deepDirs\) \{\s*cutoff\.Check\(why\);")
         fn = text[text.index("function Get-VenueChainOutputRefusal"):text.index("function Write-VenueChainOutput")]

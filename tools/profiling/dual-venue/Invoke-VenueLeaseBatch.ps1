@@ -592,7 +592,9 @@ $script:ClaimDirPath = $(try { [string](Split-Path -Parent (Get-VenueClaimPath -
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 (r1 adversary pass 3 A8, the batch sibling): -SheetCopyDir is a third zone. Invoke-VenueLeg copies a look leg's contact sheet there with -Force as
 # sheet-<legId>-<venue>-<backend>-<flavor>.png, so an input that IS one of those names (or a link of one) would be overwritten after the lease opened.
 $script:SheetCopyDirOutputLeafPatterns = @('^(sheet|strip)-.+\.png\z')   # (r2 adversary pass 2 A2: the visual strip, strip-<legId>-<venue>-<backend>-<commit>-<stamp>.png, too)
-$script:SheetCopyDirPath = $(if ($SheetCopyDir) { try { [string]$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SheetCopyDir) } catch { '' } } else { '' })
+# (r7, adversary c329548b A6 sibling: VenueLegSpecPreflight.psm1 Resolve-VenueFileSystemPath, the chain's rule: only a FileSystem answer is a folder; another provider's internal
+# path, Env:TEMP -> TEMP, is never retargeted to a relative folder. The leg writes no file through another provider, so that -SheetCopyDir is no file zone.)
+$script:SheetCopyDirPath = $(if ($SheetCopyDir) { [string](Resolve-VenueFileSystemPath -Path $SheetCopyDir) } else { '' })
 
 function Remove-TrailingSeparator([string]$Path) {
     # r12 (adversary r12 A2): TrimEnd('\') turns the drive root C:\ into C:, which every file API reads as the drive's CURRENT directory, so a guard that listed a root zone looked at the
@@ -1558,6 +1560,8 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # calls its process-wide native type directly, because the claim-guard worker receives this function's body by name ($script:GuardWorkerFunctions) and imports no module on the
     # scalar routes; the module compiled the type at import, in this process.
     if (-not ('VenueLegSpecNative' -as [type])) { Import-Module (Join-Path @(Get-Module VenueChain)[0].ModuleBase 'VenueLegSpecPreflight.psm1') -DisableNameChecking -Global }   # a body lifted alone (a worker, an offline probe): the module beside VenueChain.psm1
+    # (r7, adversary c329548b A10 sibling: a NaN bound is no room at all, 0 ms and TIMEOUT, never an [int] cast that throws; inline, because this body travels alone to the worker)
+    if ([double]::IsNaN($BoundSec)) { $BoundSec = 0.0 }
     $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }

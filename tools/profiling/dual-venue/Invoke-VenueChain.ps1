@@ -323,12 +323,21 @@ if ($LegSet) {
 # ultra-magnus's when a supplementary offer can claim it (a claim file the chain cannot parse is deleted as stale), the runner-owned names in -RunDir, everything under -RunDir\quiet
 # and the ticket folders. A link, junction, UNC or 8.3 spelling reaches the same identity; a location the pass cannot read is refused (fail closed). Until the pass proves -ChainLog
 # is not a spec, nothing is written to it ($chainLogSafe): a plan the deadline ended before the pass could run still prints its LEG and CHAIN_RESULT lines on stdout (exit 3).
+function Resolve-ChainOutputFsPath([string]$Name, [string]$PathText) {
+    # r7 (adversary c329548b A6): the FILE SYSTEM path of a chain output parameter, or a usage refusal. A provider-internal path (Env:TEMP is the bare text TEMP) was read by
+    # the census and the native append as a file in the PROCESS directory; the base handed the original spelling to Add-Content and never retargeted it. The one rule is
+    # VenueLegSpecPreflight.psm1 Resolve-VenueFileSystemPath (FileSystem provider, fully qualified), which the lease batch resolves -SheetCopyDir by too.
+    $fs = Resolve-VenueFileSystemPath -Path $PathText
+    if (-not $fs) { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT $Name '$PathText' is not a file system path (another provider's item, or a path that cannot be resolved); no probe or claim is taken" }
+    $fs
+}
+
 $chainLogSafe = $false
 if (-not $planDeadlineHit) {
     $guardSpecs = [System.Collections.Generic.List[string]]::new()
     $guardSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($pe in $plan) { if ($guardSeen.Add([string]$pe.spec)) { $guardSpecs.Add([string]$pe.spec) } }
-    $chainLogFs = try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ChainLog) } catch { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT -ChainLog '$ChainLog' is not a file system path ($($_.Exception.Message -replace '\s+', ' ')); no probe or claim is taken" }
+    $chainLogFs = Resolve-ChainOutputFsPath '-ChainLog' $ChainLog
     # (r1 adversary pass 3 A5: the ticket folders are this invocation's outputs only in ticket mode; -NoTicket never touches them, as on base)
     $claimFiles = @((Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir))
     $ticketDirs = @($(if (-not [bool]$NoTicket) { Get-VenueTicketDir -Venue $Venue -ClaimDir $ClaimDir }))
@@ -342,7 +351,7 @@ if (-not $planDeadlineHit) {
     # everything under it (the copy writes inside it)
     $topDirs = @($RunDir); $topPatterns = @('^(gate\.log|quiet-.+\.out\.txt|leg-.+\.out\.txt)\z')
     if ($SheetCopyDir) {
-        $sheetFs = try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SheetCopyDir) } catch { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT -SheetCopyDir '$SheetCopyDir' is not a file system path ($($_.Exception.Message -replace '\s+', ' ')); no probe or claim is taken" }
+        $sheetFs = Resolve-ChainOutputFsPath '-SheetCopyDir' $SheetCopyDir
         $legIds = @($plan | ForEach-Object { [regex]::Escape([string]$_.legId) } | Where-Object { $_ } | Sort-Object -Unique)
         # r6 (adversary pass 8 A4): `<legId>-.+` let a LONGER id that starts with a planned one (m16-...-s1-teampart-t20 for m16-...-s1) match, refusing a plan whose sheets
         # never take that name. The leaf is now the leg's exact layout: sheet-<legId>-<venue>-<backend>-<flavor>.png and strip-<legId>-[pre-<n>-]<venue>-<backend>-<commit8>-<stamp>.png

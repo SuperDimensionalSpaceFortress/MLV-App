@@ -126,7 +126,7 @@ public static class VenueLegSpecNative {
     static void AddOutput(List<string> op, List<string> ok, string f, Bound cutoff) {
         cutoff.Check("the identity pass reached its bound");
         string key;
-        try { key = Identity(f); } catch (Exception e) { if (Gone(e)) { return; } throw; }
+        try { key = Identity(f, cutoff); } catch (Exception e) { if (Gone(e)) { return; } throw; }
         op.Add(f); ok.Add(key);
     }
     // r4 (adversary pass 6 A7): a lazy listing does its I/O inside MoveNext, and constructing it already opens the folder, so a check in the loop BODY let one more listing step
@@ -234,9 +234,13 @@ public static class VenueLegSpecNative {
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleFileInformation info);
     // volume serial + file index: the file's identity, whatever name, link, junction or spelling reached it (access 0, share all, OPEN_EXISTING, BACKUP_SEMANTICS; links followed)
-    public static string Identity(string path) {
+    // r7 (adversary c329548b A4): the census's bound is checked AFTER the open and BEFORE the query, so an open that answered after the bound starts no metadata query
+    // (the same rule ReadWithin keeps between its open and HandleKey). Only the bounded census calls it.
+    static string Identity(string path, Bound cutoff) {
+        cutoff.Check("the identity pass reached its bound");
         using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
             if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot open '" + path + "'"); }
+            cutoff.Check("the open answered after the identity pass's bound");
             ByHandleFileInformation info;
             if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the identity of '" + path + "'"); }
             return info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
@@ -264,7 +268,7 @@ public static class VenueLegSpecNative {
         System.Threading.Tasks.Task<string[][]> t = System.Threading.Tasks.Task.Run(() => {
             List<string> sk = new List<string>(), op = new List<string>(), ok = new List<string>();
             const string why = "the identity pass reached its bound";
-            foreach (string s in specs) { cutoff.Check(why); sk.Add(Identity(s)); }
+            foreach (string s in specs) { cutoff.Check(why); sk.Add(Identity(s, cutoff)); }
             foreach (string f in files) { cutoff.Check(why); if (Present(f, cutoff, why)) { AddOutput(op, ok, f, cutoff); } }
             for (int i = 0; i < topDirs.Length; i++) {
                 cutoff.Check(why);
@@ -317,12 +321,19 @@ function ConvertTo-VenueNotAfterTicks($NotAfterUtc) {
     [long]0
 }
 
+function ConvertTo-VenueBoundMs([double]$BoundSec) {
+    # a bound in seconds as the native reader's milliseconds, clamped to 0..3600 s. r7 (adversary c329548b A10): NaN (Min/Max/Floor carry it into an [int] cast that throws
+    # before the typed answer is built) is no room at all: 0 ms, so the reader starts nothing and answers TIMEOUT.
+    if ([double]::IsNaN($BoundSec)) { return 0 }
+    [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
+}
+
 function Read-VenueLegSpecBytesWithin {
     # A leg spec's bytes read on a pool thread and given up on after -BoundSec, and never started or taken at or after -NotAfterUtc. state OK (bytes), FAILED (error: the read threw)
     # or TIMEOUT (no answer in the bound, no bound left, or the absolute end reached).
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null)
     Initialize-VenueLegSpecNative
-    $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
+    $ms = ConvertTo-VenueBoundMs $BoundSec
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
     $id = $null
@@ -490,7 +501,7 @@ function Get-VenueChainOutputRefusal {
     try { $files = [string[]]@(& $full $OutputFiles) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
     try { $tops = [string[]]@(& $full $OutputTopDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
     try { $deeps = [string[]]@(& $full $OutputDeepDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
-    $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
+    $ms = ConvertTo-VenueBoundMs $BoundSec
     $sk = $null; $op = $null; $ok = $null; $err = $null
     $rc = [VenueLegSpecNative]::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
         [ref]$sk, [ref]$op, [ref]$ok, [ref]$err)
@@ -515,6 +526,20 @@ function Get-VenueChainOutputRefusal {
     }
     # r2 adversary A1: the specs' identities go back to the caller, which checks every later write of its own against them on the handle it writes through (Write-VenueChainOutput)
     [pscustomobject]@{ state = 'OK'; reason = ''; specKeys = [string[]]@($keys | Sort-Object -Unique) }
+}
+
+function Resolve-VenueFileSystemPath {
+    <#
+    .SYNOPSIS
+    r7 (adversary c329548b A6): the full FILE SYSTEM path a PowerShell path names (relative to the caller's PowerShell location, provider-qualified FileSystem:: spellings
+    included), or '' when it names another provider's item (Env:TEMP answers the provider-internal text TEMP, which a .NET call reads as a file in the PROCESS directory),
+    cannot be resolved, or is not fully qualified. The one rule Invoke-VenueChain.ps1 and Invoke-VenueLeaseBatch.ps1 resolve their output folders and -ChainLog by.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
+    $prov = $null; $drv = $null
+    $fs = try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$prov, [ref]$drv) } catch { return '' }
+    if ($null -eq $prov -or $prov.Name -cne 'FileSystem' -or -not $fs -or -not [IO.Path]::IsPathFullyQualified($fs)) { return '' }
+    [IO.Path]::GetFullPath($fs)
 }
 
 function Write-VenueChainOutput {
@@ -554,4 +579,4 @@ function Write-VenueChainOpenOutput {
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal
+Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath
