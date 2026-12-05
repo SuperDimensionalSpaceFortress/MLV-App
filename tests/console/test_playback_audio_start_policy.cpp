@@ -274,17 +274,119 @@ TEST(PlaybackAudioStartSession, R7P16A2c_TheStartReportClearTakesNoLock)
     {
         bool valid = false;
         int frame = 0;
+        std::uint64_t epoch = 0;            // r9 (sol pass 20 A1): the Play the report belongs to (the slot's epoch at its post)
     };
     playback_audio_start::FirstReportSlot<Report> slot;
-    slot.store(Report { true, 1 });
-    slot.store(Report { true, 2 });
+    slot.store(Report { true, 1, 0 });
+    slot.store(Report { true, 2, 0 });
     ASSERT_EQ(1, slot.read().frame);        // a later re-sync keeps the Play's first start
     slot.requestClear();                    // the GUI: lock-free
     ASSERT_FALSE(slot.read().valid);
-    slot.store(Report { true, 3 });
+    slot.store(Report { true, 3, 1 });
     slot.requestClear();
-    slot.store(Report { true, 4 });         // the worker applies the clear before it stores
+    slot.store(Report { true, 4, 2 });      // the worker applies the clear before it stores
     ASSERT_EQ(4, slot.read().frame);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r9, sol adversary pass 20 A1 on 66f8f2e6: Play P's worker holds the report lock with P's frame-100
+// report about to be stored; P is paused, Play Q clears the slot (lock-free) and the old store then runs. It consumed Q's clear and
+// filled the slot with P's report, so Q's own first start (frame 200) was refused and Q's summary printed P's. A report carries the
+// slot epoch of the Play that posted its sync; a store from an earlier epoch is dropped.
+TEST(PlaybackAudioStartSession, R9P20A1a_AnEarlierPlaysLateStoreNeverFillsTheNewPlaysSlot)
+{
+    struct Report
+    {
+        bool valid = false;
+        int frame = 0;
+        std::uint64_t epoch = 0;
+    };
+    playback_audio_start::FirstReportSlot<Report> slot;   // Play P posts its sync at epoch 0
+    slot.requestClear();                                  // Play Q: epoch 1
+    slot.store(Report { true, 100, 0 });                  // P's descheduled store runs late
+    ASSERT_FALSE(slot.read().valid);
+    slot.store(Report { true, 200, 1 });                  // Q's first start
+    ASSERT_EQ(200, slot.read().frame);
+}
+
+// r9, pass 20 A1 (property): every interleaving of up to seven steps of { a Play's clear, a store from the current Play, a late
+// store from the previous Play }, read after each step, against a model oracle: the slot holds the FIRST store of the newest Play
+// since its clear, or nothing; a store from an earlier Play never shows.
+TEST(PlaybackAudioStartSession, R9P20A1b_EveryInterleavingKeepsTheNewestPlaysFirstStart)
+{
+    struct Report
+    {
+        bool valid = false;
+        int frame = 0;
+        std::uint64_t epoch = 0;
+    };
+    int checked = 0;
+    for (int len = 1; len <= 7; ++len)
+    {
+        int total = 1;
+        for (int i = 0; i < len; ++i) total *= 3;
+        for (int code = 0; code < total; ++code)
+        {
+            playback_audio_start::FirstReportSlot<Report> slot;
+            std::uint64_t epoch = 0;          // the clears so far: the current Play's epoch
+            bool modelValid = false;
+            int modelFrame = 0;
+            int c = code;
+            for (int i = 0; i < len; ++i, c /= 3)
+            {
+                const int op = c % 3;         // 0 clear, 1 store from the current Play, 2 late store from the previous Play
+                if (op == 0)
+                {
+                    slot.requestClear();
+                    ++epoch;
+                    modelValid = false;
+                }
+                else if (op == 1 || epoch > 0)
+                {
+                    const std::uint64_t e = op == 1 ? epoch : epoch - 1;
+                    const int frame = static_cast<int>(e) * 100 + i + 1;
+                    slot.store(Report { true, frame, e });
+                    if (e == epoch && !modelValid)
+                    {
+                        modelValid = true;
+                        modelFrame = frame;
+                    }
+                }
+                const Report r = slot.read();
+                ASSERT_TRUE(r.valid == modelValid);
+                if (modelValid) ASSERT_EQ(modelFrame, r.frame);
+                ++checked;
+            }
+        }
+    }
+    ASSERT_TRUE(checked > 9000);
+}
+
+// r9, sol adversary pass 20 A2 on 66f8f2e6: ticket 1's first handover commits (watch, note); the GUI settles and releases it; the
+// worker, descheduled past the handover slack, retries and commits again. The retry registered a second watch nobody releases,
+// so ticket 1 read Landed forever and each accepted retry grew the watch list. A ticket already noted is never watched again.
+TEST(PlaybackAudioStartSession, R9P20A2_AHandoverRetryNeverRewatchesAReleasedTicket)
+{
+    using playback_audio_start::SyncOutcomeLog;
+    SyncOutcomeLog log;
+    log.watch(1);                      // the first handover's commit
+    log.note(1, true);
+    log.release(1);                    // the GUI settled ticket 1
+    for (int retry = 0; retry < 3; ++retry)
+    {
+        log.watch(1);                  // a late-open retry commits again
+        log.note(1, true);
+    }
+    for (std::uint64_t t = 2; t <= 33; ++t) log.note(t, true);
+    ASSERT_TRUE(log.outcome(1) == SyncOutcomeLog::Outcome::NotLanded);   // no ownerless watch kept it
+    // the control: a watch not yet released survives its own retry and keeps the outcome until its release
+    log.watch(34);
+    log.note(34, true);
+    log.watch(34);
+    log.note(34, true);
+    for (std::uint64_t t = 35; t <= 70; ++t) log.note(t, true);
+    ASSERT_TRUE(log.outcome(34) == SyncOutcomeLog::Outcome::Landed);
+    log.release(34);
+    ASSERT_TRUE(log.outcome(34) == SyncOutcomeLog::Outcome::NotLanded);
 }
 
 // r7, pass 16 A2 wiring: no GUI-thread entry of AudioPlayback takes m_reportMutex with a blocking lock (the watch moved to the
