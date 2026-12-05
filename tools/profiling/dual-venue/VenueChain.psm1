@@ -1304,6 +1304,9 @@ $script:VenueWaitGrantMs = 50
 # dispatching it (a deschedule between the two statements). Production '' / 0.
 $script:VenueTestPreDispatchTag = ''
 $script:VenueTestPreDispatchDelayMs = 0
+# Test-only (r12, sol r11 B2 / pass 22 A4): once, inside a drain, after a LINE line is accepted (a drain that takes long, so the sample taken before it is stale when the
+# same drain then finds the EOF). Production 0.
+$script:VenueTestPostLineDelayMs = 0
 # Test-only (r9 fix iteration 1, adversary-6c7f510e.json A2/A4): the waiter's FIRST drain sees no line even when one is buffered (an async read still pending across a poll),
 # and the kill sleeps this many ms before it calls Kill (a kill that returns late). Production $false / 0.
 $script:VenueTestDrainBlindOnce = $false
@@ -1650,6 +1653,7 @@ function Invoke-VenueArtifactHashChild {
                 $lastTs = $ts
                 [void]$accepted.Add($ts)
                 $hist.Add(@($ts, $kind, $payload))
+                if ($kind -ceq 'LINE' -and $script:VenueTestPostLineDelayMs -gt 0) { $stallMs = $script:VenueTestPostLineDelayMs; $script:VenueTestPostLineDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
             }
             if ($null -ne $v) { break }
             $bound = $(if ($ready) { $lastTs + $stallTicks } else { $launchTs + $startTicks })

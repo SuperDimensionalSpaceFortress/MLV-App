@@ -1067,11 +1067,11 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertIn("STALLED=False ON=[] PARTIAL=[] ERR=no answer in ", out, out)
 
     def test_r12_b2_an_eof_found_by_a_drain_after_a_stale_sample_is_judged_by_the_earlier_expiry(self) -> None:
-        # sol B2 / pass 22 A4, scaled: the waiter's sample is taken at once, it is then away 4.5 s (the judge seam) while the child sends READY, FILE, a MISSING and exits 3
-        # without END; stall 1.5 s, end 6 s. The drain finds the lines and the EOF at 4.5 s: the interval (FILE + 1.5 s) expired before the end, so it is the stall, with
-        # the MISSING. RED on 135b8197: the stale sample missed the stall and the EOF read as a partial result.
+        # sol B2 / pass 22 A4, scaled (sample 0.1 s, stall 1.7 s, end 8 s, EOF seen at 9 s): the child sends READY, FILE, a MISSING and exits 3 without END; stall 1.5 s,
+        # end 3 s. The drain that reads them takes 4.5 s after the MISSING (VenueTestPostLineDelayMs), so it finds the EOF too, with its sample taken before it. The interval
+        # (FILE + 1.5 s) expired before the end: the stall, with the MISSING. RED on 135b8197: the stale sample missed the stall and the EOF read as the end.
         child = "Say READY; Say FILE 'exe a.exe'; Say LINE MISSING:exe:a.exe; exit 3"
-        out = self.direct(child, 1.5, "$clock.Elapsed.TotalSeconds + 6.0", 30, seams="$script:VenueTestWaiterJudgeDelayMs = 4500", tail=self.STALL_TAIL)
+        out = self.direct(child, 1.5, "$clock.Elapsed.TotalSeconds + 3.0", 30, seams="$script:VenueTestPostLineDelayMs = 4500", tail=self.STALL_TAIL)
         self.assertIn("STALLED=True ON=[exe a.exe] PARTIAL=[MISSING:exe:a.exe]", out, out)
 
     def test_r12_b3_a_native_start_that_takes_long_before_its_stream_setup_fails_still_gets_its_5_s_of_proof(self) -> None:
