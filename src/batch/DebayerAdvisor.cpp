@@ -324,7 +324,10 @@ Recommendation recommendDebayer( const DebayerAdvisorRules &rules, int current, 
     }
     if( noise <= rules.noiseCleanMax && !isoNoisy )
     {
-        r.recommended = exportGradeOr( rules.recommendClean );
+        /* r4 G4: a detail-grade current pick (export grade, but not the noise-oriented LMMSE) is a match here, as any
+         * export-grade current is in the mid band, so the uncalibrated table never overrides a deliberate grade. */
+        const bool detailGradeCurrent = debayerIsExportGrade( current ) && current != kLmmse;
+        r.recommended = detailGradeCurrent ? current : exportGradeOr( rules.recommendClean );
         r.reason = edgeDensity >= rules.edgeDetailMin ? QStringLiteral("clean-high-detail") : QStringLiteral("clean");
         r.confidence = ( noise <= rules.noiseCleanMax / margin && frames >= 2 ) ? Confidence::High : Confidence::Medium;
         return r;
@@ -415,6 +418,14 @@ Verdict adviseDebayer( const ClipFacts &facts, const FrameProvider &provider, co
         v.recommended = rec.recommended;
         v.confidence = rec.confidence;
         v.reason = rec.reason;
+        /* r4 G1: a CURV clip's samples are in its linearise table's output domain while black and white stay RAWI's, so
+         * clipLevel and sigma / (white - black) rest on a false invariant. Cap at Low (debayerAdvisorShouldApply needs
+         * medium or high), so its debayer is never replaced; the reason names why, over any other arm's. */
+        if( facts.curvDomain )
+        {
+            v.confidence = Confidence::Low;
+            v.reason = QStringLiteral("curv-domain");
+        }
         v.mismatch = rec.recommended != facts.currentDebayer;
         v.applied = debayerAdvisorShouldApply( v, applyRequested );
         if( v.applied )

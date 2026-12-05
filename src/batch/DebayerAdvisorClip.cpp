@@ -39,6 +39,8 @@ ClipFacts clipFacts( mlvObject_t *mlvObject, int currentDebayer, uint32_t cutIn1
     facts.cutIn1 = cutIn1;
     facts.cutOut1 = cutOut1;
     if( !mlvObject ) return facts;
+    /* r4 G1: a CURV clip's samples come back through its linearise table (video_mlv.c), not in RAWI's level domain. */
+    facts.curvDomain = mlvObject->linearise_lut != nullptr;
     facts.width = static_cast<int>( getMlvWidth( mlvObject ) );
     facts.height = static_cast<int>( getMlvHeight( mlvObject ) );
     facts.black = static_cast<int>( getMlvBlackLevel( mlvObject ) );

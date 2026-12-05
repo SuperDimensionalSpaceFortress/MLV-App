@@ -20,7 +20,9 @@
  * One exception (r2 adversary A2): a clip with an accepted CURV block maps every sample through video->linearise_lut
  * (video_mlv.c, after the unpack), so its samples are in the table's output domain and may exceed the native maximum.
  * RAWI's black and white levels are used unscaled; for a plain clip they share the native domain (the pipeline fixture
- * test pins it), for a CURV clip the noise and clip estimates are only as right as that table's agreement with them.
+ * test pins it). For a CURV clip they do not, so the noise and clip estimates are not trusted (r4 G1): the adapter sets
+ * ClipFacts::curvDomain from a non-null linearise_lut and the core caps the verdict at Low with reason=curv-domain, so a
+ * CURV clip's debayer is never replaced, whatever its table does to the measured noise.
  *
  * MLVAPP_NO_DEBAYER_ADVISOR (non-zero, read once, as MLVAPP_NO_LOOK_ASSIST is) gives status=disabled with no decode.
  * The rule table is the resource :/debayer-advisor/DebayerAdvisorRules.json, parsed once; a table that does not parse

@@ -169,6 +169,8 @@ struct Recommendation
 };
 
 /* The decision, from the analysis (see the card): dual-ISO (FORCED or VALID) first, then noisy, clean, and the mid band.
+ * In the clean band a detail-grade current (IGV, AMaZE, AHD, RCD, DCB) is kept as the recommendation (r4 G4); LMMSE and
+ * the preview grades get the table's clean pick. In the mid band any export-grade current is kept.
  * Never returns None, Simple or Bilinear: a rule value that names one (only a hand-built table can) is replaced by AMaZE. */
 Recommendation recommendDebayer( const DebayerAdvisorRules &rules, int current, int dualIsoValidity, int iso,
                                  double noise, double edgeDensity, int frames );
@@ -184,7 +186,8 @@ Verdict debayerAdvisorStatusVerdict( Status status, const ClipFacts &facts, cons
 /* The whole advice for one clip. Geometry (w or h <= 4, white <= black) gives status=geometry without asking the
  * provider. A provider that returns false or a frame of another size than w * h is skipped, as is a frame with no
  * unclipped block; no good frame gives status=no-frames. std::bad_alloc gives status=error. noise and edgeDensity are
- * the medians over the good frames (two: their mean). */
+ * the medians over the good frames (two: their mean). facts.curvDomain caps an ok verdict at Low with reason=curv-domain
+ * (r4 G1), so it is never applied. */
 Verdict adviseDebayer( const ClipFacts &facts, const FrameProvider &provider, const DebayerAdvisorRules &rules,
                        bool applyRequested );
 
