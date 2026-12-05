@@ -51,8 +51,21 @@ void JumpSlider::mousePressEvent(QMouseEvent *event)
         else
             setValue( newVal );
 
+        //A jump onto the current value sends no valueChanged: announce the user's seek
+        emit actionTriggered( QAbstractSlider::SliderMove );
+
         event->accept();
     }
     QSlider::mousePressEvent(event);
+}
+
+//Reimplement MouseMoveEvent -> a held drag that leaves the position alone (clamped at an end, or inside one frame) is
+//still a seek, and QSlider sends nothing for it (PLAYBACK-INFO-DF-DROPPED-COUNT-1 r3, adversary 0e9b8a6c A1)
+void JumpSlider::mouseMoveEvent(QMouseEvent *event)
+{
+    const int positionBefore = sliderPosition();
+    QSlider::mouseMoveEvent(event);
+    if( isSliderDown() && sliderPosition() == positionBefore )
+        emit actionTriggered( QAbstractSlider::SliderMove );
 }
 

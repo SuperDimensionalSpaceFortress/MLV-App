@@ -312,6 +312,30 @@ inline bool dropFrameTickLapped( const DropFrameTickResult & tick )
     return tick.wrapLaps > 0;   // every lap branch sets wrapped with wrapLaps >= 1; only the fold sets it with none
 }
 
+// PLAYBACK-INFO-DF-DROPPED-COUNT-1 (owner 2026-12-03: "show the number of frames dropped ... next to "DF On""): the whole timeline
+// frames this drop-frame tick jumped past (never shown), the overlay's "DF on (N dropped)" increment. Counted from correctedStart, so a
+// fold or clamp correction is a rebase, never a drop. A lapped tick travelled wrapWidth frames per lap besides the endpoints' own step,
+// each lap counted once; in non-conform mode wrapWidth is cutOut - cutIn, so the cut's last frame (never shown there) is not counted
+// (48.5 -> 0.5 on cut 1..50 skips nothing). On a tick that does not lap this equals playback_native_pace::skippedFrames( correctedStart,
+// position ). A non-finite or absurd (|x| > 1e15) endpoint counts nothing; a non-positive width or lap count adds no lap term. int64
+// throughout: INT_MAX * INT_MAX plus a 2e15 step fits.
+// r1 (adversary A2 on daa62fee, DISTINGUISHED): the frame of an endpoint is floor( x + 1e-9 ), the card's fixed definition and the
+// rounding of SourceFrameAdvanceCounter::noteEngineTick and pacedMeasuredHoldLanding, so the overlay agrees with the counter the
+// venue gate reads. The slider truncates, so an endpoint within 1e-9 below a whole frame (an accumulated 1.9999999999999998) can
+// read one frame later here than on screen; that moves one step between the two ticks sharing the endpoint, which changes the run's
+// total by at most one per such endpoint.
+inline int64_t dropFrameTickSkippedFrames( const DropFrameTickResult & tick )
+{
+    constexpr double kMaxMagnitude = 1e15;
+    const double from = tick.correctedStart;
+    const double to = tick.position;
+    if( !std::isfinite( from ) || !std::isfinite( to ) || std::fabs( from ) > kMaxMagnitude || std::fabs( to ) > kMaxMagnitude ) return 0;
+    int64_t steps = static_cast<int64_t>( std::floor( to + 1e-9 ) ) - static_cast<int64_t>( std::floor( from + 1e-9 ) );
+    if( dropFrameTickLapped( tick ) && tick.wrapWidth > 0 )
+        steps += static_cast<int64_t>( tick.wrapWidth ) * static_cast<int64_t>( tick.wrapLaps );
+    return steps > 1 ? steps - 1 : 0;
+}
+
 // r1 iteration 2 (adversary pass 2 A2 on 7de55386, introduced major): the start the coming tick's delta will be applied from,
 // computed before the delta is shaped. Conform's whole-frame shaping (conformDropFrameDelta) and its target gate
 // (conformTargetShown) read the position the delta moves FROM, so they must read the corrected start, never the stale one:
