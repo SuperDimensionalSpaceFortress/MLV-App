@@ -298,6 +298,23 @@ Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecki
 # entry can never widen the one-second dispatch grace (a probe admitted 50 s past the deadline) or freeze the thermal clock
 $ThermalDispatchGraceSec = 1
 
+# CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1 r6 (adversary-dea24725.json A1): `& Invoke-VenueLeaseBatch.ps1` gives this script scope a COPY of every AllScope item of the caller,
+# and a ReadOnly or Constant copy made this runner's own `function <name>` declaration throw (Cannot write to function) under Stop, before any batch catch. So, before the first
+# declaration, every function name this script declares (its own AST, at any depth) is checked once: a ReadOnly AllScope copy is removed from THIS scope only (the caller keeps its
+# function), and a Constant AllScope one, which no declaration can replace, is the typed refusal below (exit 2). A function that is not AllScope is shadowed by the declaration as usual
+# and is never touched (Remove-Item would reach the caller's own). `pwsh -File` (the documented call) starts a fresh process and meets neither.
+$runnerFnConstant = @()
+foreach ($runnerFnName in @($MyInvocation.MyCommand.ScriptBlock.Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name } | Sort-Object -Unique)) {
+    $runnerFnItem = Get-Item -LiteralPath "Function:\$runnerFnName" -ErrorAction Ignore
+    if ($null -eq $runnerFnItem -or -not ($runnerFnItem.Options -band [System.Management.Automation.ScopedItemOptions]::AllScope)) { continue }
+    if ($runnerFnItem.Options -band [System.Management.Automation.ScopedItemOptions]::Constant) { $runnerFnConstant += $runnerFnName }
+    elseif ($runnerFnItem.Options -band [System.Management.Automation.ScopedItemOptions]::ReadOnly) { Remove-Item -LiteralPath "Function:\$runnerFnName" -Force }
+}
+if ($runnerFnConstant.Count -gt 0) {
+    [Console]::Error.WriteLine("BATCH_USAGE CALLER_FUNCTION_CONSTANT names=$($runnerFnConstant -join ',') (a caller's Constant AllScope function holds a name this runner declares; run it with pwsh -NoProfile -File)")
+    exit 2
+}
+
 $script:summaryBeforeExit = $null   # r3: set once a refusal ends a run that already has a batch receipt; the typed refusal prints the summary just before its exit 2
 # LEASE-BATCH-CLAIM-WAIT-GUARD-READ-REFUSAL-1 r3 (fable r2): a claim wait can go on past a read given up on, so a later usage stop must not wait out that stuck read, as Stop-PlanRefused does not
 function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("BATCH_USAGE $Message"); if ($script:summaryBeforeExit) { & $script:summaryBeforeExit }; try { Complete-VenueProcess -ExitCode 2 } catch { }; exit 2 }

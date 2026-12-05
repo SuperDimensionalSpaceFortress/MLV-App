@@ -1258,6 +1258,47 @@ class ThermalGateRunnerTests(unittest.TestCase):
         self.assertEqual(row["status"], "THERMAL_HOT_SKIPPED", row)
         self.assertGreaterEqual(row["thermalWaitSec"], 3, row)
 
+    # r6 (adversary-dea24725.json A1, pass 9): a caller session that holds a ReadOnly AllScope FUNCTION named like a runner helper (the two clock functions, and L, a helper every run
+    # declares) made the runner's own `function` declaration throw FunctionNotWritable under Stop, before any batch catch: `&` gives the runner's script scope a copy of every AllScope
+    # item. The runner now drops its OWN scope's copy of such a function before its first declaration (the caller's copy stays), so the run is the shipped-clock case above.
+    CALLER_READONLY_ALLSCOPE = "; ".join(f"Set-Item Function:\\{n} -Value {{ {v} }} -Options ReadOnly,AllScope"
+                                         for n, v in (("Get-ThermalClockTs", "0"), ("Wait-ThermalSleep", "'CALLER-SLEEP'"), ("L", "'CALLER-L'")))
+
+    def test_virtual_thermal_clock_r6_adversary_dea24725_a1_a_callers_readonly_allscope_function_never_blocks_the_runners_helpers(self) -> None:
+        self._mirror_with_bad_sidecar(runner_patches=((self.LOG_QUIET_IN_LEASE, f"Start-Sleep -Seconds 3; {self.LOG_QUIET_IN_LEASE}"),))
+        args, e = self.batch_cmd([self.specs[0]], "-ThermalPollSec", "1", "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="1,1", FAKE_THERMAL_CLOCK_FILE="")
+        i = args.index("-File")
+        cmd = (self.CALLER_READONLY_ALLSCOPE + "; & '" + args[i + 1].replace("'", "''") + "' " + _ps_args(args[i + 2:])
+               + "; $code = $LASTEXITCODE; [Console]::Out.WriteLine('CALLER_AFTER ' + (Get-ThermalClockTs) + ' ' + (Wait-ThermalSleep) + ' ' + (L)); exit $code")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=e)
+        self.assertNotIn("Cannot write to function", r.stdout + r.stderr)
+        # the runner's own clock ran: a caller clock frozen at 0 would never reach the cap, and the second (cool) probe would admit the leg (exit 0)
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        [b] = self.batches()
+        [row] = b["legs"]
+        self.assertEqual(row["status"], "THERMAL_HOT_SKIPPED", row)
+        self.assertGreaterEqual(row["thermalWaitSec"], 3, row)
+        self.assertIn(" QUIET leg=", self.log(), "the runner's own L wrote batch.log (the caller's L writes nothing)")
+        self.assertIn("CALLER_AFTER 0 CALLER-SLEEP CALLER-L", r.stdout, "the caller's own functions are left as they were")
+
+    def test_virtual_thermal_clock_r6_adversary_dea24725_a1_a_callers_constant_allscope_function_is_a_typed_refusal(self) -> None:
+        # A Constant AllScope function can be neither removed nor replaced by any declaration, so the runner cannot hold its own helper under that name: it refuses before anything
+        # (exit 2, BATCH_USAGE CALLER_FUNCTION_CONSTANT naming every such helper) instead of an untyped throw. A Constant function that is NOT AllScope is shadowed as usual and runs.
+        args, e = self.batch_cmd([self.specs[0]], "-ThermalWaitCapSec", "0", FAKE_HEAT="9", FAKE_PROBE_SLEEP="1")
+        i = args.index("-File")
+        call = "& '" + args[i + 1].replace("'", "''") + "' " + _ps_args(args[i + 2:]) + "; exit $LASTEXITCODE"
+        pins = "Set-Item Function:\\Wait-ThermalSleep -Value { } -Options Constant,AllScope; Set-Item Function:\\Set-Stop -Value { } -Options Constant,AllScope; "
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", pins + call], capture_output=True, text=True, timeout=300, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("BATCH_USAGE CALLER_FUNCTION_CONSTANT names=Set-Stop,Wait-ThermalSleep", r.stderr)
+        self.assertNotIn("Cannot write to function", r.stdout + r.stderr)
+        self.assertEqual(self.kinds(), [], "nothing was opened, probed or run")
+        self.assertFalse((self.run_dir / "batches.jsonl").exists())
+        # control: a Constant function that is not AllScope never reaches the runner's scope as a copy, so the run is a normal one
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Set-Item Function:\\Wait-ThermalSleep -Value { } -Options Constant; " + call],
+                           capture_output=True, text=True, timeout=300, env=e)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_virtual_thermal_clock_r5_adversary_0a28b1a8_a1_a_parent_clock_file_never_reaches_a_real_clock_case(self) -> None:
         # adversary-0a28b1a8.json A1: the case's child environment started from os.environ, so a FAKE_THERMAL_CLOCK_FILE the PARENT carried (another fixture's clock, a shell that
         # exported one) reached every real-clock case: its fake probe advanced that other clock instead of sleeping. The virtual clock belongs to the mirror fixture that names it.
