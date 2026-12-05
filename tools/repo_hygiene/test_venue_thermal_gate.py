@@ -1270,8 +1270,11 @@ class ThermalGateRunnerTests(unittest.TestCase):
             self.assertEqual([k for k in e if k.upper() == "FAKE_THERMAL_CLOCK_FILE"], [], "an inherited clock file reaches a real-clock case")
             mine = str(self.case / "mine.txt")
             self.assertEqual(self.batch_cmd([self.specs[0]], FAKE_THERMAL_CLOCK_FILE=mine)[1]["FAKE_THERMAL_CLOCK_FILE"], mine, "the fixture that names its clock keeps it")
-            r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="1,1")
+            # adversary-5e680e08.json A1: the run that shows the clock untouched has NO thermal wait (-ThermalWaitCapSec 0: the fake probe still runs its 1 s duration, which a leaked clock
+            # file would have taken from the other clock), so a descheduled runner cannot turn it into a cap skip: its result does not depend on real-time slack
+            r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "0", FAKE_HEAT="9", FAKE_PROBE_SLEEP="1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(any(x.startswith("QUIET") for x in self.kinds()), "the fake probe ran (else this test proves nothing)")
         self.assertEqual(other.read_text(encoding="ascii"), "1000", "a real-clock case advanced another fixture's virtual clock")
 
     def test_virtual_thermal_clock_r4_the_shipped_runner_has_no_clock_seam(self) -> None:

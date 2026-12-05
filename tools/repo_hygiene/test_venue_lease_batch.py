@@ -723,7 +723,7 @@ def utc_iso(dt: datetime) -> str:
 # CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1 r5 (adversary-0a28b1a8.json A1): variables only a FIXTURE may hand a runner child (test_venue_thermal_gate.py's mirror names its
 # own virtual clock file). One the parent process carries (another fixture's clock, a shell that exported one) never reaches a case: a real-clock case would advance that clock
 # instead of sleeping. A case that needs one passes it explicitly.
-FIXTURE_ONLY_ENV = ("FAKE_THERMAL_CLOCK_FILE",)
+FIXTURE_ONLY_ENV = ("FAKE_THERMAL_CLOCK_FILE", "FAKE_PROBE_STARTUP_SEC")   # (adversary-5e680e08.json A2: the fake probe's real start-up delay is the fixture's too)
 
 
 def case_env() -> dict:
