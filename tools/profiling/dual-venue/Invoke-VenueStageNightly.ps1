@@ -528,7 +528,16 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
     # The worker runspace does not inherit this script's EAP (the $HashByName rule): under its default Continue a failed write came back ok, so it is Stop here.
     $logError = ''
     $lw = Invoke-Bounded { param($lp, $lt) $ErrorActionPreference = 'Stop'; [IO.File]::WriteAllText($lp, $lt) } @($logPath, "exit=$exitLabel`n$out$(if ($err) { "`n--- stderr ---`n$err" })") ([Math]::Max(0.0, (Get-NightlyLeftSec)))
-    if (-not $lw.ok) { $logError = ([string]$lw.error -replace '\s+', ' ').Trim() }
+    # r6 fix iteration 1 (adversary A4 on 5e5b805b, siblings :540/:543): $logError is the WHOLE phrase after "the log <path>", and it says only what is known: a
+    # write never started wrote nothing; a write that threw failed; a write whose answer did not come (or came past the cap) may have landed, in whole or in
+    # part, so what the log holds is not known (a late take is never read as "could not be written").
+    if (-not $lw.ok) {
+        $why = ([string]$lw.error -replace '\s+', ' ').Trim()
+        $logError = $(if ($why -like 'not started:*') { "was not written ($why)" } elseif ($lw.timedOut) { "write did not answer inside the cap ($why); what the log holds is not known (this call's text, part of it, or an older call's)" } else { "could not be written ($why)" })
+        # r6 fix iteration 1 (adversary A5 on 5e5b805b, siblings: every caller's success path): the failure is printed here, once, as a typed line, so no caller
+        # (a success path included: STAGE_SKIP_ALREADY, a reuse, OK from um-run) can drop it
+        [Console]::Out.WriteLine("STAGE_NIGHTLY_CHILD_LOG_NOT_WRITTEN label=$Label log=$logPath $logError")
+    }
     if (-not $timedOut -and (Get-NightlyLeftSec) -le 0.0) {
         # the write stalled past the cap: the exit was not delivered in time, so it is typed past the cap.
         # r5 (adversary A5 on 0a9653bf, siblings :528/:531): the log is NOT written a second time. A second synchronous write once the deadline was observed is one
@@ -536,11 +545,11 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
         # write recorded (it is not acted on), or that the write failed, never a label this call did not write (r4 it1 A7 claimed an in-time label after a
         # failed first write, when the log held only older text).
         $timedOut = $true
-        $exitLabel = "exit-seen-past-cap (code $($p.ExitCode), not acted on)" + $(if ($logError) { "; the log $logPath could not be written ($logError)" } else { "; the log $logPath was written before the cap was seen to pass and names exit=$($p.ExitCode), which is not acted on" })
-    } elseif ($timedOut -and $logError) { $exitLabel = "$exitLabel; the log $logPath could not be written ($logError)" }
+        $exitLabel = "exit-seen-past-cap (code $($p.ExitCode), not acted on)" + $(if ($logError) { "; the log $logPath $logError" } else { "; the log $logPath was written before the cap was seen to pass and names exit=$($p.ExitCode), which is not acted on" })
+    } elseif ($timedOut -and $logError) { $exitLabel = "$exitLabel; the log $logPath $logError" }
     # r5 fix iteration 2 (adversary A2 on e267bc13): an in-time result whose log write failed is never silent either: logError names it on EVERY result (the
     # log may still hold an older call's text), and the callers' failure exits name it beside the log they point at
-    [pscustomobject]@{ label = $Label; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; killed = $killed; capState = $(if ($timedOut) { $exitLabel } else { '' }); started = $true; out = $out; err = $err; logError = $(if ($logError) { "the log $logPath could not be written ($logError)" } else { '' }) }
+    [pscustomobject]@{ label = $Label; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; killed = $killed; capState = $(if ($timedOut) { $exitLabel } else { '' }); started = $true; out = $out; err = $err; logError = $(if ($logError) { "the log $logPath $logError" } else { '' }) }
 }
 
 function Get-LastLine([string]$Text, [string]$Pattern) { @($Text -split "`r?`n" | Where-Object { $_ -match $Pattern }) | Select-Object -Last 1 }
