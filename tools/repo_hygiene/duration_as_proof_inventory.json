@@ -4005,17 +4005,17 @@
       "clock": "other",
       "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r1 NoSteadySamplesReportsNone (injected values, no clock): with every setup inside the startup window the steady max is the 0.0 'none' value. Negative check, paired with ASSERT_TRUE(s.presentSetupMaxSteadyPart == SetupPart::Count) and ASSERT_EQ(-1, s.presentSetupMaxSteadyFrame); the part and frame sentinels, not this value, say no steady setup was seen.",
       "lines": [
-        709
+        710
       ]
     },
     {
       "path": "platform/qt/PlaybackSlipHistogram.h",
-      "anchor": "if ( std :: isfinite ( partMs ) && partMs > 0.0 ) timed += partMs ;",
+      "anchor": "if ( ! std :: isfinite ( partMs ) || ! ( partMs > 0.0 ) ) return 0 ;",
       "class": "value_fallback_select",
       "clock": "qpc_stage_clock",
-      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (r1 adversary pass 4 A2/A3; r1 pass numbering continues in r2): presentSetupEffectiveMs sums the finite positive timed parts of a setup block so a total that a failed texture handoff published as 0 is never read below the parts it timed (effective = max(total, sum of parts)). The > 0.0 only filters a zero or negative part out of the sum (a zero part adds nothing either way); it never decides whether the block ran (presentSetupMeasured does) and never drops a sample from any count.",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (r1 adversary pass 4 A2/A3), r3 (r2 adversary pass 6 A1): presentSetupPartNs converts one timed part to whole nanoseconds for the sum presentSetupEffectiveMs uses ONLY when the setup total was never published (zero or below: a failed texture handoff returned before exporting setup_ms); a published total is read exactly as it is (the neighbouring row). The sum is in integer nanoseconds so parts covering exactly 50000000 ns read exactly 50.0. The > 0.0 only maps a zero, negative or non-finite part to 0 ns (it adds nothing to the sum either way); it never decides whether the block ran (presentSetupMeasured does) and never drops a sample from any count.",
       "lines": [
-        276
+        280
       ]
     },
     {
@@ -4025,7 +4025,7 @@
       "clock": "qpc_stage_clock",
       "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 2 (r1 adversary pass 5 A3): presentSetupEffectiveMs reads a published setup total (above zero, or non-finite) exactly as it is and replaces only an unpublished one (zero or below: a failed texture handoff returned before exporting setup_ms) with the sum of its timed parts, so a published 50.0 is never pushed over the strict 50 ms bar by a floating sum. A value select between the measured total and a lower-bound fallback; it never decides whether the block ran (presentSetupMeasured does) and never drops a sample from any count.",
       "lines": [
-        273
+        287
       ]
     }
   ]

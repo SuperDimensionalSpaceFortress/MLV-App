@@ -14,6 +14,7 @@
 #include "../../platform/qt/PlaybackSlipHistogram.h"
 #include "../../platform/qt/PlaybackFrameRange.h"
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 
@@ -1236,6 +1237,110 @@ TEST(PlaybackSlipHistogram, AnInfinitePartAloneIsAPhantom)
     ASSERT_EQ( std::string( "none" ), std::string( playback_slip::presentSetupMaxDisplayName( s ) ) );
     ASSERT_TRUE( s.presentSetupMaxSteadyPart == SetupPart::Count );
     ASSERT_EQ( -1, s.presentSetupMaxSteadyFrame );
+}
+
+// r3 (r2 adversary pass 6 A1): parts timed the way the GL presenters time them (differences of nsecsElapsed() / 1e6
+// stamps). An unpublished total (0, a failed handoff) whose parts cover exactly 50000000 ns is 50.0 ms, not a stall.
+namespace
+{
+playback_slip::PresentSetupSample unpublishedFromStampsNs( const long long *stampsNs, int partCount, int displayFrame )
+{
+    playback_slip::PresentSetupSample s;
+    s.displayFrame = displayFrame;
+    s.totalMs = 0.0;   // setup_ms never published
+    s.partsMs.fill( 0.0 );
+    for( int i = 0; i < partCount; ++i )
+    {
+        const double startMs = static_cast<double>( stampsNs[i] ) / 1000000.0;
+        const double endMs = static_cast<double>( stampsNs[i + 1] ) / 1000000.0;
+        s.partsMs[static_cast<size_t>( i )] = endMs - startMs;
+    }
+    return s;
+}
+}
+
+TEST(PlaybackSlipHistogram, AnUnpublishedTotalWhosePartsCoverExactlyFiftyMsIsNotAStall)
+{
+    using playback_slip::SetupPart;
+    // the adversary's input: setup start, program end and LUT refusal at 1100, 2700 and 50001100 ns
+    const long long stamps[] = { 1100LL, 2700LL, 50001100LL };
+    const playback_slip::PresentSetupSample edge = unpublishedFromStampsNs( stamps, 2, 5 );
+    ASSERT_TRUE( static_cast<int>( SetupPart::Program ) == 0 && static_cast<int>( SetupPart::Lut ) == 1 );
+    ASSERT_TRUE( edge.partsMs[0] + edge.partsMs[1] > 50.0 );   // the fixture really has the floating excess
+    ASSERT_TRUE( playback_slip::presentSetupEffectiveMs( edge ) == 50.0 );
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( framedSetup( 8.0, 0 ) );                                // the allocation
+    for( int f = 1; f <= 4; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );  // four startup blocks
+    h.notePresentSetup( edge );                                                  // frame 5: steady
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 0, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Steady );
+    ASSERT_TRUE( s.presentSetupMaxSteadyMs == 50.0 );
+
+    // one nanosecond more is a stall, counted steady
+    const long long over[] = { 1100LL, 2700LL, 50001101LL };
+    SlipHistogram h2;
+    h2.reset( 0, kNativeFps );
+    h2.notePresentSetup( framedSetup( 8.0, 0 ) );
+    for( int f = 1; f <= 4; ++f ) h2.notePresentSetup( framedSetup( 8.0, f ) );
+    h2.notePresentSetup( unpublishedFromStampsNs( over, 2, 5 ) );
+    const Summary s2 = h2.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, s2.presentSetupOver50 );
+    ASSERT_EQ( 1, s2.presentSetupOver50Steady );
+}
+
+// r3 (FIX-ROUND-CLASS-SWEEP-1 item 4): a differential test against an exact integer-nanosecond oracle. Generated
+// unpublished setups (2..6 parts timed from nanosecond stamps up to 100 s into the timer, many within 1 ns of the 50 ms
+// bar) must read exactly the oracle's span and count a stall exactly when the span is over 50000000 ns.
+TEST(PlaybackSlipHistogram, TheUnpublishedPartsSumMatchesAnExactNanosecondOracle)
+{
+    unsigned long long state = 0x9E3779B97F4A7C15ULL;
+    const auto next = [&state]( unsigned long long bound ) -> long long
+    {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<long long>( ( state >> 17 ) % bound );
+    };
+    const int maxParts = static_cast<int>( playback_slip::SetupPart::Untimed );
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( framedSetup( 8.0, 0 ) );
+    for( int f = 1; f <= 4; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );
+    int oracleOver = 0;
+    int mismatches = 0;
+    int nearEdge = 0;
+    for( int c = 0; c < 20000; ++c )
+    {
+        const int partCount = 2 + static_cast<int>( next( static_cast<unsigned long long>( std::min( 5, maxParts - 1 ) ) ) );
+        long long spanNs = 0;
+        switch( next( 4 ) )
+        {
+        case 0: spanNs = 50000000LL; break;
+        case 1: spanNs = 50000000LL + 1 - 2 * next( 2 ); break;   // 49999999 or 50000001
+        case 2: spanNs = 49990000LL + next( 20001 ); break;
+        default: spanNs = 1 + next( 100000000ULL ); break;
+        }
+        if( spanNs >= 49999999LL && spanNs <= 50000001LL ) ++nearEdge;
+        long long stamps[8] = {};
+        stamps[0] = next( 100000000000ULL );   // up to 100 s into the presenter's timer
+        // cut the span at partCount - 1 sorted points (each part >= 0 ns)
+        long long cuts[8] = {};
+        for( int i = 0; i < partCount - 1; ++i ) cuts[i] = next( static_cast<unsigned long long>( spanNs + 1 ) );
+        std::sort( cuts, cuts + ( partCount - 1 ) );
+        for( int i = 1; i < partCount; ++i ) stamps[i] = stamps[0] + cuts[i - 1];
+        stamps[partCount] = stamps[0] + spanNs;
+        const playback_slip::PresentSetupSample s = unpublishedFromStampsNs( stamps, partCount, 1000 + c );
+        const double oracleMs = static_cast<double>( spanNs ) / 1000000.0;   // the exact span, correctly rounded
+        if( !( playback_slip::presentSetupEffectiveMs( s ) == oracleMs ) ) ++mismatches;
+        if( spanNs > 50000000LL ) ++oracleOver;
+        h.notePresentSetup( s );
+    }
+    ASSERT_EQ( 0, mismatches );
+    ASSERT_TRUE( nearEdge > 1000 );   // the generator really probes the bar
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( oracleOver, s.presentSetupOver50 );
+    ASSERT_EQ( oracleOver, s.presentSetupOver50Steady );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
 }
 
 // PLAYBACK-PRESENT-TAIL-TIMING-1: each setup block carries the window from the previous present's swap return to its

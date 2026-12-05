@@ -267,13 +267,28 @@ inline SetupPart presentSetupMaxPart( const PresentSetupSample &s )
  *  of zero or below was never published: a failed texture handoff returns before it exports setup_ms while keeping the
  *  parts it timed, so the block is then the sum of its finite timed parts, a lower bound (r2, r1 adversary pass 4
  *  A2/A3). Only the unpublished total is replaced, so a published 50.0 never becomes 50.000000000000007 through a
- *  floating sum of its parts (pass 5 A3). */
+ *  floating sum of its parts (pass 5 A3). r3 (r2 adversary pass 6 A1): the parts are summed as integer nanoseconds,
+ *  the resolution of the presenters' clock (each part is a difference of nsecsElapsed() / 1e6 stamps), so parts that
+ *  cover exactly 50000000 ns read exactly 50.0 and never cross the strict 50 ms bar through a floating sum (Program
+ *  0.0016 + Lut 49.998400000000004 is 50.00000000000001 in doubles). */
+inline constexpr long long kPresentSetupPartNsCap = 1000000000000000LL;   // 1e15 ns (11.6 days): no part or sum overflows
+
+/*! One timed part in whole nanoseconds: a finite part above zero rounded to the nearest ns and capped at
+ *  kPresentSetupPartNsCap; a zero, negative or non-finite part timed nothing (0). */
+inline long long presentSetupPartNs( double partMs )
+{
+    if( !std::isfinite( partMs ) || !( partMs > 0.0 ) ) return 0;
+    const double partNs = partMs * 1000000.0;
+    return partNs >= static_cast<double>( kPresentSetupPartNsCap ) ? kPresentSetupPartNsCap : std::llround( partNs );
+}
+
 inline double presentSetupEffectiveMs( const PresentSetupSample &s )
 {
     if( !std::isfinite( s.totalMs ) || s.totalMs > 0.0 ) return s.totalMs;
-    double timed = 0.0;
+    long long timedNs = 0;   // saturating: every addend is at most the cap, so the sum never exceeds twice it
     for( const double partMs : s.partsMs )
-        if( std::isfinite( partMs ) && partMs > 0.0 ) timed += partMs;
+        timedNs = std::min( kPresentSetupPartNsCap, timedNs + presentSetupPartNs( partMs ) );
+    const double timed = static_cast<double>( timedNs ) / 1000000.0;   // exact ns -> the correctly rounded ms
     return timed > s.totalMs ? timed : s.totalMs;
 }
 
