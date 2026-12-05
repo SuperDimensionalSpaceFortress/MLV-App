@@ -7,6 +7,7 @@
 //   (2) BatchRunner::run prints DEBAYER_ADVISOR_SUMMARY immediately before the rendered COMPLETE line;
 //   (3) exportSingleFile (CDNG writes Bayer data and never debayers) does not reference the advisor;
 //   (4) no platform/qt source other than main.cpp and MLVApp.pro names DebayerAdvisor (no GUI caller in this slice);
+//       files in qmake's output folders (release, debug, build-*, obj, moc, ui, rcc and the dotted forms) are not sources;
 //   (5) main.cpp registers --debayer-advisor-apply, keeps it out of renderedOptionSet, refuses it for CDNG (exit 2) and
 //       stores it in BatchContext; addBatchOptionShapes knows its shape;
 //   (6) ReceiptSettings' default debayer is still AMaZE, and BatchContext's apply default is false.
@@ -184,8 +185,14 @@ static bool isBuildOutputPath(const QString & rel)
 {
     if (!rel.contains(QLatin1Char('/'))) return false;
     const QString top = rel.section(QLatin1Char('/'), 0, 0).toLower();
-    // Build output (qmake's release / debug folders, build-* trees) holds generated files, not sources.
-    return top == QStringLiteral("release") || top == QStringLiteral("debug") || top.startsWith(QStringLiteral("build"));
+    // Build output holds generated files, not sources: qmake's release / debug folders, build-* trees, and the
+    // OBJECTS_DIR / MOC_DIR / UI_DIR / RCC_DIR folders MLVApp.pro sets (obj, moc, ui, rcc on Windows; .obj, .moc, .ui,
+    // .rcc elsewhere). .gitignore lists the same folders, and no tracked file lives in any of them.
+    static const QStringList outputFolders{ QStringLiteral("release"), QStringLiteral("debug"), QStringLiteral("obj"),
+                                            QStringLiteral("moc"),     QStringLiteral("ui"),    QStringLiteral("rcc"),
+                                            QStringLiteral(".obj"),    QStringLiteral(".moc"),  QStringLiteral(".ui"),
+                                            QStringLiteral(".rcc") };
+    return outputFolders.contains(top) || top.startsWith(QStringLiteral("build"));
 }
 
 // The sorted paths (relative to root) of the source files under root that name DebayerAdvisor; *scanned counts the
