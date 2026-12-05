@@ -59,6 +59,13 @@ void rewriteHeader( mlvObject_t *video, int black, int white, bool lj92 )
     if( lj92 ) video->MLVI.videoClass |= MLV_VIDEO_CLASS_FLAG_LJ92;
 }
 
+/* r5 (Grok G6): the ONE contract R3A9 pins. The receipt's pair after headless Look Assist is either the pair it had
+ * before (both fields) or the header pair written out (black in tenths, both fields); never one of each. */
+bool receiptNamesTheHeaderPair( int black, int white, int beforeBlack, int beforeWhite, int headerBlack, int headerWhite )
+{
+    return ( black == beforeBlack && white == beforeWhite ) || ( black == headerBlack * 10 && white == headerWhite );
+}
+
 }
 
 TEST(RawLevelsPipeline, P1_FixtureAsIsIsUntouched)
@@ -344,8 +351,28 @@ TEST(RawLevelsPipeline, R3A9_RawFixOffLookAssistLeavesTheHeaderLevels)
                  receipt.rawBlack(), receipt.rawWhite() );
     ASSERT_EQ( outOfRangeBlack, static_cast<int>( getMlvBlackLevel( video ) ) );
     ASSERT_EQ( headerWhite, static_cast<int>( getMlvWhiteLevel( video ) ) );
-    // the receipt still names the header pair: unchanged, or the header written out (-1 and the header in tenths are the
-    // same levels; the Look Assist pass writes what is in effect)
-    ASSERT_TRUE( receipt.rawBlack() == receiptBlackBefore || receipt.rawBlack() == outOfRangeBlack * 10 );
-    ASSERT_TRUE( receipt.rawWhite() == receiptWhiteBefore || receipt.rawWhite() == headerWhite );
+    // r5 (Grok G6): the receipt names the header pair AS ONE PAIR. applyHeadlessLookAssist sets rawBlack and rawWhite
+    // together (the baseline restore, the auto-fix and the skip restore each write both), so the pair is either unchanged
+    // or the header written out (23000/6000 on the r3 run); a mixed pair is neither.
+    std::printf( "[raw-levels] R3A9 receipt before=%d/%d after=%d/%d\n", receiptBlackBefore, receiptWhiteBefore,
+                 receipt.rawBlack(), receipt.rawWhite() );
+    ASSERT_TRUE( receiptNamesTheHeaderPair( receipt.rawBlack(), receipt.rawWhite(), receiptBlackBefore, receiptWhiteBefore,
+                                            outOfRangeBlack, headerWhite ) );
+}
+
+// r5 (Grok G6) negative control: the pair predicate R3A9 asserts refuses every mixed receipt (one field unchanged and the
+// other written out, or either one off by a code), so R3A9 cannot pass on a half-written pair.
+TEST(RawLevelsPipeline, R5G6_AMixedReceiptPairFailsTheR3A9Contract)
+{
+    const int beforeBlack = -1;
+    const int beforeWhite = -1;
+    const int headerBlack = 2300;
+    const int headerWhite = 6000;
+    ASSERT_TRUE( receiptNamesTheHeaderPair( beforeBlack, beforeWhite, beforeBlack, beforeWhite, headerBlack, headerWhite ) );
+    ASSERT_TRUE( receiptNamesTheHeaderPair( 23000, 6000, beforeBlack, beforeWhite, headerBlack, headerWhite ) );
+    ASSERT_FALSE( receiptNamesTheHeaderPair( beforeBlack, 6000, beforeBlack, beforeWhite, headerBlack, headerWhite ) );
+    ASSERT_FALSE( receiptNamesTheHeaderPair( 23000, beforeWhite, beforeBlack, beforeWhite, headerBlack, headerWhite ) );
+    ASSERT_FALSE( receiptNamesTheHeaderPair( 23000, 5999, beforeBlack, beforeWhite, headerBlack, headerWhite ) );
+    ASSERT_FALSE( receiptNamesTheHeaderPair( 23001, 6000, beforeBlack, beforeWhite, headerBlack, headerWhite ) );
+    ASSERT_FALSE( receiptNamesTheHeaderPair( 2300, 6000, beforeBlack, beforeWhite, headerBlack, headerWhite ) );
 }

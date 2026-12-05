@@ -1174,3 +1174,205 @@ TEST(RawLevelsValidator, R3A13_AThrowingMeasurementAbstainsInsteadOfEscaping)
         ASSERT_EQ( 20480, r.rawBlack() );
     }
 }
+
+// ---- r4/r5: Grok G4-G6 and adversary pass 6 (877fb79e) A1/A2/A4: RED rows, fed each finding's input -------------------
+
+namespace
+{
+
+bool writeBytes( const QString &path, const QByteArray &bytes )
+{
+    QFile f( path );
+    if( !f.open( QIODevice::WriteOnly ) ) return false;
+    return f.write( bytes ) == bytes.size();
+}
+
+}
+
+// G5 / A1: a recording split over several files reads frames from every chunk; the key covers each chunk's size and
+// mtime, so a chunk replaced in place is re-measured instead of reusing a stale auto stamp. The key derives the chunk
+// names from the path's last two characters (as load_all_chunks does), so the synthetic main file here is "take.Mxx"
+// and its chunks are "take.M00" and "take.M01".
+TEST(RawLevelsValidator, R4G5_ReplacingAChunkChangesTheKeyAndRemeasures)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString mainFile = dir.filePath( QStringLiteral( "take.Mxx" ) );
+    const QString chunk0 = dir.filePath( QStringLiteral( "take.M00" ) );
+    const QString chunk1 = dir.filePath( QStringLiteral( "take.M01" ) );
+    ASSERT_TRUE( writeBytes( mainFile, QByteArray( 64, 'm' ) ) );
+    ASSERT_TRUE( writeBytes( chunk0, QByteArray( 32, 'a' ) ) );
+    ASSERT_TRUE( writeBytes( chunk1, QByteArray( 32, 'b' ) ) );
+    QByteArray path = mainFile.toLocal8Bit();
+
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    clip.video.path = path.data();
+    clip.video.filenum = 3;
+    const QString before = rawlevels::clipKey( &clip.video );
+    ReceiptSettings r;
+    resolve( &r, clip, h );
+    ASSERT_EQ( rawlevels::SourceAuto, r.rawLevelsSource() );
+    h.calls = 0;
+    resolve( &r, clip, h );
+    ASSERT_EQ( 0, h.calls ); // control: an unchanged recording reuses its stamp
+
+    // a different size of the second chunk
+    ASSERT_TRUE( writeBytes( chunk1, QByteArray( 48, 'c' ) ) );
+    const QString resized = rawlevels::clipKey( &clip.video );
+    ASSERT_TRUE( resized != before );
+    h.calls = 0;
+    resolve( &r, clip, h );
+    ASSERT_TRUE( h.calls > 0 );
+
+    // the same size, another modification time, in the first chunk
+    {
+        QFile f( chunk0 );
+        ASSERT_TRUE( f.open( QIODevice::ReadWrite ) );
+        ASSERT_TRUE( f.setFileTime( QDateTime::fromMSecsSinceEpoch( 1500000000000LL ), QFileDevice::FileModificationTime ) );
+    }
+    const QString touched = rawlevels::clipKey( &clip.video );
+    ASSERT_TRUE( touched != resized );
+    h.calls = 0;
+    resolve( &r, clip, h );
+    ASSERT_TRUE( h.calls > 0 );
+
+    // a single-file clip's key names no chunk (unchanged by the fix)
+    clip.video.filenum = 1;
+    ASSERT_FALSE( rawlevels::clipKey( &clip.video ).contains( QStringLiteral( "|c" ) ) );
+}
+
+// A2: a stored verdict token with anything after a known decision or reason is not a result, so it is re-measured.
+TEST(RawLevelsValidator, R4A2_AVerdictTokenWithASuffixIsNotReused)
+{
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    ReceiptSettings r;
+    resolve( &r, clip, h );
+    ASSERT_TRUE( r.rawLevelsVerdict() == QStringLiteral( "b=corrected w=corrected" ) );
+    h.calls = 0;
+    resolve( &r, clip, h );
+    ASSERT_EQ( 0, h.calls ); // control: the exact stored tokens are reused
+    const QString malformed[] = { QStringLiteral( "b=corrected:x w=corrected" ),
+                                  QStringLiteral( "b=corrected w=corrected:x" ),
+                                  QStringLiteral( "b=corrected w=abstain:budget:x" ),
+                                  QStringLiteral( "b=corrected w=abstain:no_such_reason" ) };
+    for( const QString &verdict : malformed )
+    {
+        ReceiptSettings stored = r;
+        stored.setRawLevelsVerdict( verdict );
+        h.calls = 0;
+        resolve( &stored, clip, h );
+        ASSERT_TRUE( h.calls > 0 );
+        ASSERT_TRUE( stored.rawLevelsVerdict() == QStringLiteral( "b=corrected w=corrected" ) );
+    }
+}
+
+// A2: a stored pair finish() would refuse to write (white within 256 codes of black, not the header pair) is not a
+// reusable result.
+TEST(RawLevelsValidator, R4A2_AStoredInvertedPairIsRemeasured)
+{
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    ReceiptSettings r;
+    resolve( &r, clip, h );
+    ReceiptSettings inverted = r;
+    inverted.setRawBlack( 20480 );
+    inverted.setRawWhite( 2100 );
+    h.calls = 0;
+    resolve( &inverted, clip, h );
+    ASSERT_TRUE( h.calls > 0 );
+    ASSERT_EQ( 20480, inverted.rawBlack() );
+    ASSERT_TRUE( inverted.rawWhite() >= 5990 && inverted.rawWhite() <= 6000 );
+}
+
+// A2 (a parser, so a generated sweep against an exact oracle): strictReceiptInt accepts exactly what writeReceiptXml
+// writes, an optional '-' and 1..9 ASCII digits, and maps everything else to the field's not-on-record value.
+TEST(RawLevelsValidator, R4A2_StrictReceiptIntMatchesAnExactOracle)
+{
+    auto oracle = []( const std::string &s, int notOnRecord ) -> long long
+    {
+        size_t i = ( !s.empty() && s[0] == '-' ) ? 1 : 0;
+        const size_t digits = s.size() - i;
+        if( digits < 1 || digits > 9 ) return notOnRecord;
+        long long v = 0;
+        for( ; i < s.size(); ++i )
+        {
+            if( s[i] < '0' || s[i] > '9' ) return notOnRecord;
+            v = v * 10 + ( s[i] - '0' );
+        }
+        return s[0] == '-' ? -v : v;
+    };
+    const char alphabet[] = { '0', '1', '5', '9', '-', '+', ' ', 'a', '.', 'x' };
+    std::mt19937 rng( 20261205u );
+    int accepted = 0;
+    int refused = 0;
+    for( int n = 0; n < 20000; ++n )
+    {
+        const int len = static_cast<int>( rng() % 12 );
+        std::string s;
+        for( int k = 0; k < len; ++k ) s += alphabet[rng() % sizeof( alphabet )];
+        const int notOnRecord = ( n & 1 ) ? -1 : 0;
+        const long long expect = oracle( s, notOnRecord );
+        ASSERT_EQ( expect, static_cast<long long>( rawlevels::strictReceiptInt( QString::fromStdString( s ), notOnRecord ) ) );
+        if( expect == notOnRecord ) ++refused; else ++accepted;
+    }
+    ASSERT_TRUE( accepted > 100 );
+    ASSERT_TRUE( refused > 100 );
+    // every value the writer can produce reads back exactly
+    std::uniform_int_distribution<int> any( -999999999, 999999999 );
+    for( int n = 0; n < 5000; ++n )
+    {
+        const int v = any( rng );
+        ASSERT_EQ( v, rawlevels::strictReceiptInt( QString::number( v ), -1 ) );
+    }
+    ASSERT_EQ( -1, rawlevels::strictReceiptInt( QString(), -1 ) );
+    ASSERT_EQ( -1, rawlevels::strictReceiptInt( QStringLiteral( " 6000" ), -1 ) );
+    ASSERT_EQ( -1, rawlevels::strictReceiptInt( QStringLiteral( "+6000" ), -1 ) );
+    ASSERT_EQ( -1, rawlevels::strictReceiptInt( QStringLiteral( "1234567890" ), -1 ) );
+    ASSERT_EQ( 0, rawlevels::strictReceiptInt( QStringLiteral( "0" ), -1 ) );
+}
+
+// A2: through the XML reader, an empty or non-numeric measurement is "not on record" (-1), never a measured 0.
+TEST(RawLevelsValidator, R4A2_AnEmptyReceiptNumberIsNotOnRecord)
+{
+    const QByteArray xml = "<x><rawLevelsMeasuredWhite></rawLevelsMeasuredWhite><rawLevelsMeasuredBlack>2048x"
+                           "</rawLevelsMeasuredBlack><rawLevelsHeaderWhite>16200</rawLevelsHeaderWhite>"
+                           "<rawLevelsSource> 1</rawLevelsSource></x>";
+    QXmlStreamReader reader( xml );
+    ReceiptSettings r;
+    r.setRawLevelsMeasuredWhite( 77 );
+    r.setRawLevelsMeasuredBlack( 77 );
+    r.setRawLevelsSource( 3 );
+    while( !reader.atEnd() )
+    {
+        reader.readNext();
+        rawlevels::readReceiptXmlElement( &reader, &r );
+    }
+    ASSERT_EQ( -1, r.rawLevelsMeasuredWhite() );
+    ASSERT_EQ( -1, r.rawLevelsMeasuredBlack() );
+    ASSERT_EQ( 16200, r.rawLevelsHeaderWhite() );
+    ASSERT_EQ( 0, r.rawLevelsSource() );
+}
+
+// G4 / A4: --resume credits frames only when the attempt that wrote them recorded exactly this attempt's levels: the
+// 2174/16200 credited prefix is not continued under a 2048/6000 resolution, nor without a record.
+TEST(RawLevelsValidator, R4G4_ResumeCreditsAPrefixOnlyUnderTheSameLevels)
+{
+    const std::string wrote = batch_resume::rawLevelsRecord( 2174, 16200, rawlevels::SourceAuto, true );
+    const std::string now = batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceAuto, true );
+    ASSERT_TRUE( wrote != now );
+    ASSERT_EQ( 0u, batch_resume::resumeCutInForLevels( 40, 0, wrote, now ) );
+    ASSERT_EQ( 10u, batch_resume::resumeCutInForLevels( 40, 10, std::string(), now ) );
+    ASSERT_EQ( 40u, batch_resume::resumeCutInForLevels( 40, 0, now, now ) );
+    // the provenance and the Raw Fix switch are part of the record
+    ASSERT_TRUE( batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceUser, true ) != now );
+    ASSERT_TRUE( batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceAuto, false ) != now );
+    ASSERT_EQ( 0u, batch_resume::resumeCutInForLevels( 40, 0,
+                   batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceAuto, false ), now ) );
+    // nothing credited: the cut-in stands
+    ASSERT_EQ( 5u, batch_resume::resumeCutInForLevels( 5, 5, wrote, now ) );
+}
