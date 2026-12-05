@@ -650,6 +650,14 @@ struct GpuAmazeDebayerLiveTextureRuntime
     bool ensure(QString *outReason = nullptr)
     {
         QMutexLocker locker(&mutex);
+        // PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 27 A3 on aa73021f): a runtime loaded before the session wedged (the
+        // preset turned on over a latched timeout) is not used after it: the CPU session runs no more CUDA AMaZE. It stays
+        // loaded (never destroyed here: a stuck driver may still hold it); the wedge is latched for the session.
+        if ( attempted && llrpGpuPlaybackReconWedged() )
+        {
+            if ( outReason ) *outReason = cudaProbeTimedOutReason();
+            return false;
+        }
         if ( attempted )
         {
             if ( outReason ) *outReason = reason;
@@ -1670,6 +1678,7 @@ bool gpuAmazeDebayerClockKickBegin(int maxMs, QString * why, double * beginStead
         return false;
     };
     if ( llrpGpuCudaSuppressed() ) return fail("cuda_suppressed");
+    if ( llrpGpuPlaybackReconWedged() ) return fail("cuda_probe_timed_out");   // r16 (pass 27 A3 on aa73021f): no CUDA after the wedge
     // never live.ensure(): the kick only uses a backend the route prewarm (or a present) already loaded
     GpuAmazeDebayerLiveTextureRuntime & live = liveAmazeTextureRuntime();
     QMutexLocker locker(&live.mutex);
@@ -1721,6 +1730,7 @@ bool gpuAmazeDebayerCaptureInputBayer16(const uint16_t * deviceBayer16, int widt
         return false;
     };
     if ( llrpGpuCudaSuppressed() ) return fail("cuda_suppressed");
+    if ( llrpGpuPlaybackReconWedged() ) return fail("cuda_probe_timed_out");   // r16 (pass 27 A3 on aa73021f): no CUDA after the wedge
     // never live.ensure(): the warm that captures already ran AMaZE on the loaded backend
     GpuAmazeDebayerLiveTextureRuntime & live = liveAmazeTextureRuntime();
     QMutexLocker locker(&live.mutex);
@@ -1748,6 +1758,7 @@ bool gpuAmazeDebayerInputBayer16MatchesCapture(const uint16_t * deviceBayer16, i
         return false;
     };
     if ( llrpGpuCudaSuppressed() ) return fail("cuda_suppressed");
+    if ( llrpGpuPlaybackReconWedged() ) return fail("cuda_probe_timed_out");   // r16 (pass 27 A3 on aa73021f): no CUDA after the wedge
     // never live.ensure(): a capture exists only on a backend that is already loaded
     GpuAmazeDebayerLiveTextureRuntime & live = liveAmazeTextureRuntime();
     QMutexLocker locker(&live.mutex);
@@ -1782,6 +1793,7 @@ bool gpuAmazeDebayerDownloadBayer16ForDiagnostics(const uint16_t * deviceBayer16
         return false;
     };
     if ( llrpGpuCudaSuppressed() ) return fail("cuda_suppressed");
+    if ( llrpGpuPlaybackReconWedged() ) return fail("cuda_probe_timed_out");   // r16 (pass 27 A3 on aa73021f): no CUDA after the wedge
     // never live.ensure(): a capture and a device input exist only on a backend that is already loaded
     GpuAmazeDebayerLiveTextureRuntime & live = liveAmazeTextureRuntime();
     QMutexLocker locker(&live.mutex);

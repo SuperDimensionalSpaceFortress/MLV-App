@@ -2782,12 +2782,12 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
             llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);
             return 0;
         }
-        g->dll = LoadLibraryExW(app_dll, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if(llrpGpuPlaybackReconWedged()) { return 0; } g->dll = LoadLibraryExW(app_dll, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     }
     else
     {
         /* MLVAPP_GPU_PLAYBACK_RECON_DLL / _RECON_DLL / _EXPORT_DLL: the user's own choice, searched as Windows searches it */
-        g->dll = LoadLibraryA(dll_path);
+        if(llrpGpuPlaybackReconWedged()) { return 0; } g->dll = LoadLibraryA(dll_path);   /* r16 (aa73021f:A2): the wedge again, after the metadata read */
     }
     if(!g->dll)
     {
@@ -2907,7 +2907,7 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
         llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);
         return 0;
     }
-
+    if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_release(g); return 0; }   /* r16 (aa73021f:A2): no fresh create after the wedge */
     g->backend = g->create(backend_name);
     if(!g->backend || g->abi_version(g->backend) != IGPU_RECON_ABI_VERSION)
     {

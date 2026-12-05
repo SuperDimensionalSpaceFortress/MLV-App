@@ -288,6 +288,49 @@ def detach_seam_passed(text: str) -> bool:
     return len(seamed) == 1 and len(re.findall(r"\bdetachOrKeep\b", code)) == 1
 
 
+def loader_steps_missing_a_wedge_read(llrawproc: str):
+    """r16 (adversary pass 27 A2 on aa73021f): in the recon loader, each DLL load and the backend create is preceded, on its
+    own line, by a wedge read: the metadata read before the load can outlast the probe's deadline, after which the GUI has
+    wedged the session. Returns the steps without one."""
+    code = blank_if0(blank_comments(llrawproc))
+    at = code.index("static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, const char * backend_name_override)\n{")
+    body = code[at: code.index("\n}\n", at)]
+    missing = []
+    for step in ("g->dll = LoadLibraryExW(", "g->dll = LoadLibraryA(", "g->backend = g->create(backend_name);"):
+        where = body.find(step)
+        if where < 0:
+            missing.append(step + " (gone)")
+            continue
+        line_start = body.rfind("\n", 0, where) + 1
+        prev_start = body.rfind("\n", 0, line_start - 1) + 1
+        if "llrpGpuPlaybackReconWedged()" not in body[prev_start: where]:
+            missing.append(step)
+    return missing
+
+
+def amaze_entries_missing_a_wedge_read(debayer: str):
+    """r16 (adversary pass 27 A3 on aa73021f): the AMaZE live runtime's ensure() refuses a loaded runtime once the session
+    is wedged (it returned the cached result before its wedge read), and each entry that never calls ensure() reads the
+    wedge right after its suppression check. Returns what is missing."""
+    code = blank_if0(blank_comments(debayer))
+    missing = []
+    at = code.index("bool ensure(QString *outReason = nullptr)")
+    ensure = code[at: code.index("attempted = true;", at)]
+    wedged = ensure.find("if ( attempted && llrpGpuPlaybackReconWedged() )")
+    cached = ensure.find("if ( attempted )\n")
+    if wedged < 0 or cached < 0 or wedged > cached:
+        missing.append("ensure: the attempted branch answers before the wedge read")
+    suppressed = 'if ( llrpGpuCudaSuppressed() ) return fail("cuda_suppressed");'
+    starts = [m.start() for m in re.finditer(re.escape(suppressed), code)]
+    if len(starts) < 4:
+        missing.append(f"no-ensure entries: {len(starts)} found, 4 expected")
+    for s in starts:
+        nxt = code[s + len(suppressed): code.find("\n", code.find("\n", s) + 1)]
+        if 'if ( llrpGpuPlaybackReconWedged() ) return fail("cuda_probe_timed_out");' not in nxt:
+            missing.append("no-ensure entry at offset %d" % s)
+    return missing
+
+
 def bounded_wait_is_steady_polled(text: str) -> bool:
     """r16 (adversary pass 28 A1 on 62bcf2f0): the file's bounded wait on its worker is the one steady poll, and nothing in it
     is a timed condition wait (wait_until / wait_for), whose steady deadline MinGW libstdc++ hands to the wall clock."""
@@ -435,6 +478,27 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         for first in loops:
             with self.subTest(loop=first):
                 self.assertRegex(first, r"^if\(GetTickCount64\(\) >= deadline \|\| llrpGpuPlaybackReconWedged\(\)\) return -?[01];")
+
+    def test_no_fresh_load_create_or_amaze_run_after_the_wedge(self) -> None:
+        # r16 (adversary pass 27 A2 and A3 on aa73021f): see loader_steps_missing_a_wedge_read and
+        # amaze_entries_missing_a_wedge_read
+        self.assertEqual([], loader_steps_missing_a_wedge_read(self.source))
+        debayer = (REPO_ROOT / "platform" / "qt" / "GpuDebayer.cpp").read_text(encoding="utf-8")
+        self.assertEqual([], amaze_entries_missing_a_wedge_read(debayer))
+        # mutants: each wedge read dropped is reported
+        for name, mutated in (("load", self.source.replace("if(llrpGpuPlaybackReconWedged()) { return 0; } g->dll = LoadLibraryExW(",
+                                                            "g->dll = LoadLibraryExW(", 1)),
+                              ("create", self.source.replace(
+                                  "if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_release(g); return 0; }", "", 1))):
+            with self.subTest(mutant=name):
+                self.assertNotEqual(self.source, mutated)
+                self.assertNotEqual([], loader_steps_missing_a_wedge_read(mutated))
+        for name, mutated in (("ensure", debayer.replace("if ( attempted && llrpGpuPlaybackReconWedged() )", "if ( false )", 1)),
+                              ("kick", debayer.replace(
+                                  'if ( llrpGpuPlaybackReconWedged() ) return fail("cuda_probe_timed_out");', "", 1))):
+            with self.subTest(mutant=name):
+                self.assertNotEqual(debayer, mutated)
+                self.assertNotEqual([], amaze_entries_missing_a_wedge_read(mutated))
 
     def test_a_timed_condition_wait_put_back_is_reported(self) -> None:
         for rel, timed in (("platform/qt/PlaybackBackend.cpp",
