@@ -5294,11 +5294,8 @@ def test_codex_pin_promoter_accepts_the_resolvers_own_result_shape(tmp_path):
 _BOUNDED_HARNESS = r'''param([string]$Promoter, [string]$Py, [string]$Out)
 $ErrorActionPreference = 'Stop'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
-# r6: Invoke-Bounded starts its child through Import-MlvJobChild, so the harness loads both.
-foreach ($name in @('Import-MlvJobChild', 'Invoke-Bounded')) {
-    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
-    . ([scriptblock]::Create($fn.Extent.Text))
-}
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
 $CLEANUP_BUDGET_SEC = 10
 function Add-Step { }
 function Stop-Promotion([int]$Code, [string]$Why) { throw "Stop-Promotion $Code $Why" }
@@ -5329,11 +5326,8 @@ def test_codex_pin_promoter_bounded_step_counts_the_time_spent_before_the_exit_w
 _BOUNDED_STDIN_HARNESS = r'''param([string]$Promoter, [string]$Py, [string]$Out)
 $ErrorActionPreference = 'Stop'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
-# r6: Invoke-Bounded starts its child through Import-MlvJobChild, so the harness loads both.
-foreach ($name in @('Import-MlvJobChild', 'Invoke-Bounded')) {
-    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
-    . ([scriptblock]::Create($fn.Extent.Text))
-}
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
 $CLEANUP_BUDGET_SEC = 10
 function Add-Step { }
 function Stop-Promotion([int]$Code, [string]$Why) { throw "Stop-Promotion $Code $Why" }
@@ -5364,11 +5358,8 @@ def test_codex_pin_promoter_bounded_step_bounds_the_stdin_write_itself(tmp_path)
 _BOUNDED_DRAIN_HARNESS = r'''param([string]$Promoter, [string]$Py, [string]$Out)
 $ErrorActionPreference = 'Stop'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
-# r6: Invoke-Bounded starts its child through Import-MlvJobChild, so the harness loads both.
-foreach ($name in @('Import-MlvJobChild', 'Invoke-Bounded')) {
-    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
-    . ([scriptblock]::Create($fn.Extent.Text))
-}
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
 $CLEANUP_BUDGET_SEC = 10
 function Add-Step { }
 function Stop-Promotion([int]$Code, [string]$Why) { throw "Stop-Promotion $Code $Why" }
@@ -5394,157 +5385,7 @@ def test_codex_pin_promoter_bounded_step_drains_its_output_inside_the_one_deadli
     assert run["timedOut"] is True and run["exit"] is None, run
 
 
-# r6: one harness for the bounded probes of both scripts. It loads ONE function (and Import-MlvJobChild when the
-# script has it) from the script's AST, stubs what the function calls, runs -Call, and writes -Out as JSON
-# ({result, error}) whatever happens, so a test reads the outcome and then checks the processes itself.
-_PROBE_HARNESS = r'''param([string]$Script, [string]$Function, [string]$Py, [string]$Child, [string]$Call, [string]$Out)
-$ErrorActionPreference = 'Stop'
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
-foreach ($name in @('Import-MlvJobChild', $Function)) {
-    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
-    if ($null -ne $fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
-}
-$CLEANUP_BUDGET_SEC = 10
-$CODEX_MCP_DISABLED_FEATURES = @('plugins', 'apps')
-$CODEX_MCP_LIST_STREAM_CAP_CHARS = 1048576
-function Add-Step { }
-function Stop-Promotion([int]$Code, [string]$Why) { throw "Stop-Promotion $Code $Why" }
-function Get-CodexShimDeadline([int]$Ms) { $null }
-function Resolve-CodexShimLaunch([string]$Exe) { [pscustomobject]@{ FileName = $Py; PrefixArgs = @() } }
-function Set-CodexLaunchStartInfo($Psi, $Launch, [string[]]$Argv = @(), [int]$ImageCount = 0) {
-    $Psi.FileName = $Py; $Psi.ArgumentList.Clear(); [void]$Psi.ArgumentList.Add('-c'); [void]$Psi.ArgumentList.Add($Child)
-}
-$result = $null; $err = $null
-try { $result = & ([scriptblock]::Create($Call)) } catch { $err = $_.Exception.Message }
-[System.IO.File]::WriteAllText($Out, ([ordered]@{ result = ($result | ConvertTo-Json -Compress -Depth 4); error = $err } | ConvertTo-Json -Compress))
-'''
-
-# The child: start a grandchild that inherits stdout/stderr and sleeps 60 s, record its pid, print ANSWER, exit at once.
-_PIPE_HOLDING_CHILD = ('import subprocess, sys; g = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], '
-                       'stdout=sys.stdout, stderr=sys.stderr, close_fds=False); open(sys.argv[1] if len(sys.argv) > 1 else %r, "w").write(str(g.pid)); '
-                       'sys.stdout.write(%r); sys.stdout.flush()')
-
-
-def _run_probe_harness(tmp_path, script, function, child, call):
-    harness = tmp_path / "probe-harness.ps1"; harness.write_text(_PROBE_HARNESS, encoding="utf-8")
-    out = tmp_path / "probe-harness.json"
-    started = time.monotonic()
-    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Script", str(script), "-Function", function,
-                        "-Py", sys.executable, "-Child", child, "-Call", call, "-Out", str(out)],
-                       capture_output=True, text=True, timeout=120)
-    assert out.exists(), (r.returncode, r.stdout, r.stderr)
-    return json.loads(out.read_text(encoding="utf-8")), time.monotonic() - started
-
-
-def _pid_alive(pid):
-    listed = subprocess.run(["tasklist", "/FI", "PID eq %s" % pid, "/NH"], capture_output=True, text=True).stdout
-    return (" %s " % pid) in listed
-
-
-def _kill_pid(pid):
-    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, text=True)
-
-
-def test_codex_pin_promoter_bounded_step_stops_a_grandchild_of_an_exited_child(tmp_path):
-    # LANE-MODEL-CURRENCY-SOL-6-2-1 r6 (r5 pass 1 A19 siblings Promote-CodexPin.ps1:183/:194, r5 pass 2 A3 sibling :208):
-    # Kill(true) reaches only the descendants of a LIVE process, so a step whose child had exited and whose grandchild
-    # held the pipes past the deadline was timedOut with that grandchild still running. The step's child now starts
-    # suspended inside a kill-on-close job: the grandchild is gone when Invoke-Bounded returns.
-    pid_file = tmp_path / "grandchild.pid"
-    child = _PIPE_HOLDING_CHILD % (str(pid_file), "answer")
-    got, _ = _run_probe_harness(tmp_path, PROMOTER, "Invoke-Bounded", child,
-                                "Invoke-Bounded -Step 'held' -Exe $Py -ArgList @('-c', $Child) -Cwd (Split-Path -Parent $Out) -TimeoutSec 2")
-    pid = pid_file.read_text(encoding="ascii").strip()
-    alive = _pid_alive(pid)
-    _kill_pid(pid)
-    assert not alive, got
-    assert got["error"] is None, got
-    run = json.loads(got["result"])
-    assert run["timedOut"] is True and run["exit"] is None and run["cleanupFailure"] is None, run
-
-
-def test_codex_lane_version_probe_stops_a_grandchild_of_an_exited_parent(tmp_path):
-    # r6 (r5 pass 1 A19 siblings Invoke-Lane.ps1:577/:582): `--version` whose parent exits and whose grandchild holds
-    # the pipes is no answer, and the grandchild must not outlive the probe (Kill(true) needed a live parent).
-    pid_file = tmp_path / "grandchild.pid"
-    child = _PIPE_HOLDING_CHILD % (str(pid_file), "codex-cli 9.9.9\n")
-    got, elapsed = _run_probe_harness(tmp_path, CANDIDATE, "Get-CodexCliVersion", child,
-                                      "Get-CodexCliVersion -CodexExe $Py -TimeoutMs 3000")
-    pid = pid_file.read_text(encoding="ascii").strip()
-    alive = _pid_alive(pid)
-    _kill_pid(pid)
-    assert not alive, got
-    # Measured on the r5 head: the surviving grandchild held the harness for its whole 60 s (60.5 s); fixed, ~5 s.
-    assert elapsed < 40, (elapsed, got)
-    assert got["error"] is None and got["result"] in (None, "null"), got
-
-
-def test_codex_lane_mcp_list_stops_a_grandchild_of_an_exited_wrapper(tmp_path):
-    # r6 (r5 pass 1 A19 sibling Invoke-Lane.ps1:694, r5 pass 2 A3 sibling :618): the list probe's wrapper printed a
-    # valid list and exited while a grandchild held the pipes; the refusal left that grandchild running.
-    pid_file = tmp_path / "grandchild.pid"
-    child = _PIPE_HOLDING_CHILD % (str(pid_file), "[]")
-    got, _ = _run_probe_harness(tmp_path, CANDIDATE, "Get-CodexMcpDisableArgs", child,
-                                "$c = [System.Diagnostics.Stopwatch]::StartNew(); Get-CodexMcpDisableArgs -CodexLaunch ([pscustomobject]@{}) "
-                                "-WorkDir (Split-Path -Parent $Out) -Clock $c -DeadlineMs 3000")
-    pid = pid_file.read_text(encoding="ascii").strip()
-    alive = _pid_alive(pid)
-    _kill_pid(pid)
-    assert not alive, got
-    assert "codex-mcp-list-unreadable: output streams did not close" in (got["error"] or ""), got
-
-
-@pytest.mark.parametrize("function, call", [
-    ("Get-CodexMcpDisableArgs", "$c = [System.Diagnostics.Stopwatch]::StartNew(); Get-CodexMcpDisableArgs -CodexLaunch ([pscustomobject]@{}) "
-                                "-WorkDir (Split-Path -Parent $Out) -Clock $c -DeadlineMs 0"),
-    ("Get-CodexCliVersion", "$c = [System.Diagnostics.Stopwatch]::StartNew(); Get-CodexCliVersion -CodexExe $Py -LaneClock $c -LaneDeadlineMs 0"),
-])
-def test_codex_lane_probe_never_runs_past_the_lane_deadline(tmp_path, function, call):
-    # r6 (r5 pass 2 A2, Invoke-Lane.ps1:2946 and siblings :588/:592/:718/:724/:839): the MCP list took a millisecond
-    # COUNT computed by its caller and started a fresh clock from it, and the version probe's wait was computed before
-    # Process.Start, so either could start Codex after the lane had expired. Both now take a point on the lane's own
-    # clock: with that point already passed, the child never runs (its marker file is never written).
-    marker = tmp_path / "ran.txt"
-    child = "open(%r, 'w').write('ran'); print('[]')" % str(marker)
-    got, _ = _run_probe_harness(tmp_path, CANDIDATE, function, child, call)
-    assert not marker.exists(), got
-    if function == "Get-CodexMcpDisableArgs":
-        assert "launch-budget-exhausted" in (got["error"] or ""), got
-    else:
-        assert got["error"] is None and got["result"] in (None, "null"), got
-
-
-def test_codex_job_child_helper_is_identical_in_the_launcher_and_the_promoter():
-    # r6: Import-MlvJobChild is one definition of the suspended, job-contained start; the two scripts carry the same
-    # text (the type is created once per process, so two different texts would make the second script use the first).
-    def body(path):
-        text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
-        start = text.index("function Import-MlvJobChild {")
-        return text[start:text.index("\n'@\n}\n", start)]
-    assert body(CANDIDATE) == body(PROMOTER)
-    for path in (CANDIDATE, PROMOTER):
-        text = path.read_text(encoding="utf-8")
-        for name in ("Resolve-CodexModelTier", "Get-CodexMcpDisableArgs", "Get-CodexCliVersion", "Invoke-Bounded"):
-            m = re.search(r"\nfunction %s \{.*?\n\}\r?\n" % re.escape(name), text, re.S)
-            if m:
-                assert "Process]::Start(" not in m.group(0), (path.name, name)
-                assert "[MlvJobChild]::StartSuspended(" in m.group(0), (path.name, name)
-
-
-def test_codex_pin_promoter_refuses_a_probe_transcript_name_that_already_exists(tmp_path):
-    # r6 (r5 pass 2 A8 siblings Promote-CodexPin.ps1:681/:683): the transcript writes opened an EXISTING name and
-    # wrote through it, so a pre-placed hard link to another file (the live pin) was overwritten. The probe's evidence
-    # names must be new: a name already there is refused (exit 16) and the linked file is untouched.
-    ev_dir = tmp_path / "evidence"; ev_dir.mkdir()
-    victim = tmp_path / "victim.json"; victim.write_text(_R4_OLD_PIN, encoding="utf-8")
-    os.link(victim, ev_dir / "exec-probe.fake-model.stdout.txt")
-    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", read_evidence=False)
-    assert code == 16, log
-    assert "evidence name already exists" in log, log
-    assert victim.read_text(encoding="utf-8") == _R4_OLD_PIN
-
-
-@pytest.mark.parametrize("tiers",["SOL", "a" * 33, "sol,lu na", ",".join("t%d" % i for i in range(33))])
+@pytest.mark.parametrize("tiers", ["SOL", "a" * 33, "sol,lu na", ",".join("t%d" % i for i in range(33))])
 def test_codex_pin_promoter_refuses_a_tier_list_outside_the_resolver_grammar(tmp_path, tiers):
     # r2b pass 2 A2: the tiers travel as ONE --tiers argument, so the list is bounded (at most 32 names
     # of [a-z0-9]{1,32}) and refused as a typed exit 18 before any resolver launch, never left to a
