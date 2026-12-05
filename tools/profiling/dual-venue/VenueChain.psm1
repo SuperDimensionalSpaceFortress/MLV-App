@@ -1357,8 +1357,9 @@ function Get-VenueStagedBuildManifest {
                     -ParkFile ([string]$script:VenueTestPubParkFile) -ParkMs ([int]$script:VenueTestPubParkMs) -ParkNth ([int]$script:VenueTestPubParkNth) -ParkAfterClockMs ([int]$script:VenueTestPubParkAfterClockMs)
                 foreach ($it in $items) { $it.progress = $progress; $it.chunkDelayMs = $script:VenueTestArtifactChunkDelayMs; $it.openLog = $script:VenueTestArtifactOpenLog }
             }
-            # r7: the default probe's runspace gets New-VenueHashSnapshot's own text, so the worker builds its snapshots exactly as the caller does
-            $probeText = $(if ($null -eq $ArtifactProbeScript) { "param(`$items)`nfunction New-VenueHashSnapshot {" + ${function:New-VenueHashSnapshot}.ToString() + "}`n" + $(if ($TestArtifactDelayMs -gt 0) { "[Threading.Thread]::Sleep($TestArtifactDelayMs)`n" } else { '' }) + "& {" + $probe.ToString() + "`n} `$items" } else { $probe.ToString() })
+            # r7: EVERY default probe is wrapped (-TestArtifactDelayMs 0 included): its runspace gets New-VenueHashSnapshot's own text, so the worker builds its snapshots
+            # exactly as the caller does, and -TestArtifactDelayMs adds its sleep; an offline -ArtifactProbeScript runs as given
+            $probeText = $(if ($TestArtifactDelayMs -ge 0 -and $null -eq $ArtifactProbeScript) { "param(`$items)`nfunction New-VenueHashSnapshot {" + ${function:New-VenueHashSnapshot}.ToString() + "}`n" + $(if ($TestArtifactDelayMs -gt 0) { "[Threading.Thread]::Sleep($TestArtifactDelayMs)`n" } else { '' }) + "& {" + $probe.ToString() + "`n} `$items" } else { $probe.ToString() })
             # r14 (Grok G21 on #814): the hash is handed its configured budget (-ArtifactTimeoutSec, or -TimeoutSec when it has none) and -EndSec ($hashEnd) clamps it,
             # as the manifest read above: the clause names the budget the operator set, never a remainder of it (the remainder stores into $artSec went with it; the
             # fixed end $hashEndSec, clamped to -CallCapSec above, is the only bound the wait takes)
@@ -1608,7 +1609,7 @@ function Invoke-VenueBoundedRead {
                 if ($seen) { $done = $true; break }
                 $slice = [Math]::Min($left, $script:VenueUtcWaitSliceSec)
                 # the next stall instant of an unfinished worker bounds the slice too (a finished one adds none: an expired one would end the wait before its completion is signalled)
-                if ($watchStall -and -not ($sFinished -or $sStalled)) { $slice = [Math]::Min($slice, [Math]::Max(0.001, [double]$s.atSec + $StallSec - $now)) }
+                if ($watchStall -and -not ($sFinished -or $sStalled)) { $slice = [Math]::Min([double]$slice, [Math]::Max(0.001, [double]$s.atSec + $StallSec - $now)) }
                 if ($async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($slice))) { $seen = $true }
             }
         }
