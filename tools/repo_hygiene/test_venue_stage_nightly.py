@@ -44,6 +44,8 @@ ROOT = Path(__file__).resolve().parents[2]
 DV = ROOT / "tools" / "profiling" / "dual-venue"
 # STAGE_NIGHTLY_DRIVER lets the red-first run point the SAME tests at a fixture driver (the copied pre-card behaviour); CI never sets it.
 DRIVER = Path(os.environ.get("STAGE_NIGHTLY_DRIVER") or (DV / "Invoke-VenueStageNightly.ps1"))
+# STAGE_NIGHTLY_BASELINE: the same for the Invoke-VenueBaseline.ps1 copy of the bounded-read helper (BoundedWaitFromLaunchSweepTests); CI never sets it.
+BASELINE = Path(os.environ.get("STAGE_NIGHTLY_BASELINE") or (DV / "Invoke-VenueBaseline.ps1"))
 REUSE_MODULE = DV / "VenueStageReuse.psm1"
 PWSH = shutil.which("pwsh")
 requires_windows_pwsh = unittest.skipIf(PWSH is None or sys.platform != "win32", "needs pwsh on Windows")
@@ -649,6 +651,19 @@ class VenueStageNightlyTests(unittest.TestCase):
         p = self.run_driver(env={"FAKE_UMRUN_STAGE": "tokenprefix"})
         self.assert_exit(p, "STAGE_FAILED")
         self.assertNotIn("never made visible", p.stdout + p.stderr)
+
+    def test_the_work_dir_is_this_runs_own_venue_and_process(self) -> None:
+        # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r7 (adversary pass 14 A5 on 9f176f84, pass 13 A6): the venue mutexes admit one run per venue, so two venues
+        # staging one sha in the same UTC second shared runs\<utc>-<sha12>: one generator replaced the other's job file and log. RED on 9f176f84: the leaf was
+        # <utc>-<sha12>. Now it also carries the venue and the driver's own process id (the process this test started: pwsh -File runs the driver in it).
+        e = {**os.environ, "FAKE_CALLS": str(self.calls_log), "FAKE_SHA": SHA}
+        proc = subprocess.Popen(self.args("-Venue", "bachelor"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e, stdin=subprocess.DEVNULL)
+        out, err = proc.communicate(timeout=300)
+        self.assertEqual(proc.returncode, 0, out + err)
+        dirs = [d.name for d in (self.build_root / "runs").iterdir()]
+        self.assertEqual(len(dirs), 1, dirs)
+        self.assertRegex(dirs[0], rf"^\d{{8}}T\d{{6}}Z-{S12}-bachelor-p{proc.pid}$")
+        self.assertIn(str(self.build_root / "runs" / dirs[0]), out)
 
     # ---------------------------------------------------------------- the owner-footage gate: side files are the build package, never anything else
     def test_side_files_are_only_this_shas_build_package_under_the_build_root(self) -> None:
@@ -2738,6 +2753,58 @@ class ShareRootProbeAsksTheRefusingShareTests(unittest.TestCase):
                 self.assertTrue(result.startswith("STOP|SHARE_UNREACHABLE|"), result)
                 self.assertNotIn("SHARE_ACCESS_DENIED", result)
                 self.assertTrue(result.endswith("|"), result)
+
+
+@requires_windows_pwsh
+class BoundedWaitFromLaunchSweepTests(unittest.TestCase):
+    """NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r7 (adversary pass 14 A2 on 9f176f84, read variant; sibling Invoke-VenueBaseline.ps1:120): a bounded read's own
+    bound runs from its launch. A pause between the launch and the wait used to be granted the whole bound again, so a 3 s read paused 2 s after the launch
+    returned 5 s after it (and, with the cap 3.6 s away, waited on to the cap and called it the cap's cut). TIMING SWEEP over every timing input of the wait:
+    the post-launch pause (0 to 3.5 s), the read bound (3 s), the cap left at the launch (3600, 3.6 and 2.0 s: far, just past the bound, before the bound;
+    2.0 s keeps the worker's 1 s start gate 1 s away) and a body that never answers (the slowest work). Real sleeps (the lifted helper waits on a real
+    handle); every point is at least 0.5 s from a boundary and the tolerance is 0.4 s. The helpers are lifted as they are (BoundedProbePausedParentTests
+    harness), the pause injected right after the launch."""
+
+    LAUNCH_LINE = "$async = $ps.BeginInvoke()"
+    TOL = 0.4
+
+    def sweep(self, path: Path, points: list[tuple[int, float]], sec: str) -> list[tuple[int, float, float, str, str]]:
+        fn = BoundedProbePausedParentTests.lift(path, "Invoke-Bounded")
+        self.assertIn(self.LAUNCH_LINE, fn)
+        fn = fn.replace(self.LAUNCH_LINE, self.LAUNCH_LINE + "; $script:LaunchAt = $script:Sw.Elapsed.TotalSeconds; Start-Sleep -Milliseconds $script:PauseMs", 1)
+        loop = "".join(
+            f"$script:PauseMs = {p}; $script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + {left}\n"
+            f"$r = Invoke-Bounded {{ Start-Sleep -Seconds 30 }} @() {sec}\n"
+            "$e = $script:Sw.Elapsed.TotalSeconds - $script:LaunchAt\n"
+            f"[Console]::Out.WriteLine('POINT {p} {left} ' + $e.ToString([Globalization.CultureInfo]::InvariantCulture) + ' ' + $r.timedOut + ' ' + $r.capCut)\n"
+            for p, left in points)
+        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", BoundedProbePausedParentTests.PRELUDE + fn + loop + "[Environment]::Exit(0)\n"],
+                           capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        rows = [(int(a), float(b), float(c), d, f) for a, b, c, d, f in re.findall(r"(?m)^POINT (\d+) (\S+) (\S+) (\S+) (\S*)\r?$", p.stdout)]
+        self.assertEqual(len(rows), len(points), p.stdout + p.stderr)
+        return rows
+
+    def test_the_driver_wait_never_outlives_the_bound_from_its_launch_sweep(self) -> None:
+        # RED on 9f176f84: every point with a pause of 0.5 s or more returned pause + 3 s after the launch (capped by the cap), and the 3.6 s-cap rows with a
+        # pause of 1 s or more said capCut
+        points = [(p, 3600.0) for p in (0, 500, 1000, 2000, 3500)] + [(p, 3.6) for p in (0, 500, 1000, 2000)] + [(p, 2.0) for p in (0, 500)]
+        for pause, left, took, timed_out, cap_cut in self.sweep(DRIVER, points, "3.0"):
+            with self.subTest(pause_ms=pause, cap_left=left, took=took):
+                self.assertEqual(timed_out, "True")
+                bound = min(max(pause / 1000.0, 3.0), max(pause / 1000.0, left))
+                self.assertLessEqual(took, bound + self.TOL, "the wait outlived the read's bound from its launch (or the cap)")
+                self.assertGreaterEqual(took, min(3.0, left) - 0.05, "the wait ended before the read's bound and the cap")
+                self.assertEqual(cap_cut, "True" if left < 3.0 else "False", "capCut only when the cap, not the read's own bound, ended the wait")
+
+    def test_the_baseline_wait_never_outlives_the_bound_from_its_launch_sweep(self) -> None:
+        # the Invoke-VenueBaseline.ps1 copy (no cap there: the bound alone). RED on 9f176f84: pause + 3 s.
+        points = [(p, 3600.0) for p in (0, 500, 1000, 2000, 3500)]
+        for pause, _, took, timed_out, _ in self.sweep(BASELINE, points, "3"):
+            with self.subTest(pause_ms=pause, took=took):
+                self.assertEqual(timed_out, "True")
+                self.assertLessEqual(took, max(pause / 1000.0, 3.0) + self.TOL)
+                self.assertGreaterEqual(took, 3.0 - 0.05)
 
 
 if __name__ == "__main__":

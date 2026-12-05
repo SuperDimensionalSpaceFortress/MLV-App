@@ -117,7 +117,9 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec) {
     # process paused after the launch and the handle was already signaled) is a timed-out read, as Invoke-VenueStageNightly.ps1's Invoke-Bounded types it
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $async = $ps.BeginInvoke()
-    if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($Sec))) {
+    # r7 (adversary pass 14 A2 sibling): the wait is what is LEFT of $Sec since the launch, so a pause between the launch and the wait is charged to the read
+    # rather than granting $Sec again on top of it
+    if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([Math]::Max(0.0, $Sec - $clock.Elapsed.TotalSeconds)))) {
         try { [void]$ps.BeginStop($null, $null) } catch { }
         # r2 (A2 sibling): counted, so Complete-VenueProcess ends the process at exit instead of waiting for this worker
         & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }

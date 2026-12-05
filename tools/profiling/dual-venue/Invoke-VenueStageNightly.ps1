@@ -303,7 +303,9 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [double]$Sec) 
     $async = $ps.BeginInvoke()
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r12 (adversary A1 on 7754d16e, siblings :235/:255/:467): $Sec is a remainder the caller sampled before this call, so the wait
     # also ends at the deadline itself, sampled right before it (capCut: the deadline, not $Sec, is what ended it; the caller types that STAGE_CAP_EXCEEDED)
-    $waitSec = $Sec; $capCut = $false
+    # r7 (adversary pass 14 A2 on 9f176f84, read variant): the read's own bound runs from the launch, so a pause between the launch and this line is charged to
+    # it. It used to be granted whole ($waitSec = $Sec), so a 4.5 s pause after launching a 5 s read waited on to the cap and called it the cap's cut.
+    $waitSec = [Math]::Max(0.0, $Sec - $clock.Elapsed.TotalSeconds); $capCut = $false
     if ($null -ne $script:BudgetSec) { $dl = (Get-NightlyLeftSec); if ($dl -lt $waitSec) { $waitSec = [Math]::Max(0.0, $dl); $capCut = $true } }
     if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($waitSec))) {
         try { [void]$ps.BeginStop($null, $null) } catch { }
@@ -696,7 +698,10 @@ if (-not $reach.ok -or $reach.value -ne $true) { Stop-ShareUnreachable "the agen
 if ((Get-NightlyLeftSec) -le 0.0) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the agent share cache '$cache' answered after the $MaxTotalSec s cap ran out; an answer past the cap is never acted on" }
 
 # ------------------------------------------------------------------ 4. idempotency: what the cache already holds, by name --------------------------------------------------
-$script:WorkDir = Join-Path $BuildRoot ('runs\' + $startedUtc.ToString('yyyyMMddTHHmmssZ') + "-$s12")
+# r7 (adversary pass 14 A5 on 9f176f84, pass 13 A6): the venue mutexes admit one run per VENUE, so two venues starting the same sha in the same UTC second shared
+# this directory: one generator's job file and smoke-runner-gen.log replaced the other's, and a cap state could name a log another run had overwritten. The
+# venue and this process's id make the directory this run's own.
+$script:WorkDir = Join-Path $BuildRoot ('runs\' + $startedUtc.ToString('yyyyMMddTHHmmssZ') + "-$s12-$($Venue.ToLowerInvariant())-p$PID")
 New-Item -ItemType Directory -Force -Path $script:WorkDir | Out-Null
 Say "work dir $($script:WorkDir); venue $Venue share $share; sha $commit; night $nightKey"
 $smokeOut = Join-Path $script:WorkDir 'smoke'
