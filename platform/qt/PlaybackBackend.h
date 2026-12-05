@@ -42,6 +42,9 @@ QString reconClipDimsBusyRefusalsText();
 /*! \brief Tests only: the wait in place of kProbeWaitMs (0 restores it), and the session latch cleared. */
 void setProbeWaitMsForTesting( int waitMs );
 void resetProbeLatchForTesting();
+/*! \brief Tests only (r13, adversary pass 22 A1): the DLL install check the probe thread runs, in place of
+ *  llrpGpuPlaybackReconBackendInstalled (nullptr restores it), so a test can stall a CPU start's menu read. */
+void setInstalledCheckForTesting( int ( *check )( void ) );
 
 } // namespace playback_backend
 

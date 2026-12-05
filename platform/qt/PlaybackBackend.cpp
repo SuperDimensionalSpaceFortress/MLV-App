@@ -28,6 +28,8 @@ namespace
 {
 
 std::atomic<int> g_probeWaitMsForTesting{ 0 };
+// r13 (adversary pass 22 A1): tests only, the install check in place of llrpGpuPlaybackReconBackendInstalled (a stuck file check)
+std::atomic<int ( * )( void )> g_installedCheckForTesting{ nullptr };
 // r10 (sol S3): a probe that did not answer within the wait; latched for the session (resetProbeLatchForTesting only)
 std::atomic<bool> g_probeTimedOut{ false };
 
@@ -55,6 +57,11 @@ Probe observeCuda( bool runProbe )
     Probe probe;
     if( g_probeTimedOut.load() )
     {
+        // r13 (adversary pass 22 A1 on 864085d3): a CPU start's menu read (runProbe false) that timed out latches the timeout
+        // without wedging, because a file check holds no lock. The preset turned on later asks for CUDA here and sets the CUDA
+        // flags; without the wedge the GUI prewarm then called the same stuck driver's recon create with no bound, under the
+        // latched CPU label. Any CUDA request after a timeout wedges the session, so every create entry refuses.
+        if( runProbe ) llrpGpuPlaybackReconSetWedged( 1 );
         probe.cuda = runProbe ? Probe::Cuda::Unavailable : Probe::Cuda::NotProbed;
         probe.reason = QLatin1String( kReasonProbeTimedOut );
         return probe;
@@ -72,8 +79,9 @@ Probe observeCuda( bool runProbe )
     const std::shared_ptr<ProbeRun> run = std::make_shared<ProbeRun>();
     try
     {
-        std::thread( [run, runProbe]() {
-            const int installed = llrpGpuPlaybackReconBackendInstalled();
+        int ( *const installedCheck )( void ) = g_installedCheckForTesting.load();
+        std::thread( [run, runProbe, installedCheck]() {
+            const int installed = installedCheck ? installedCheck() : llrpGpuPlaybackReconBackendInstalled();
             int usable = 0;
             double ms = 0.0;
             bool lost = false;
@@ -285,6 +293,11 @@ QString reconClipDimsBusyRefusalsText()
 void setProbeWaitMsForTesting( int waitMs )
 {
     g_probeWaitMsForTesting.store( waitMs > 0 ? waitMs : 0 );
+}
+
+void setInstalledCheckForTesting( int ( *check )( void ) )
+{
+    g_installedCheckForTesting.store( check );
 }
 
 void resetProbeLatchForTesting()

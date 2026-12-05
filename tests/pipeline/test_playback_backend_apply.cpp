@@ -589,6 +589,69 @@ TEST(PlaybackBackendApply, AProbeThatAnswersAfterTheWaitLeavesTheSessionWedgedUn
 
 namespace
 {
+// r13 (adversary pass 22 A1 on 864085d3): a DLL install check stuck on a slow share, as a CPU start's menu read meets it. It
+// answers "installed" once released; the scope releases it and waits for it to return before the seam goes.
+std::atomic<bool> g_menuCheckRelease{false};
+std::atomic<int> g_menuCheckCalls{0};
+std::atomic<int> g_menuCheckReturned{0};
+
+int installedCheckThatStalls()
+{
+    g_menuCheckCalls.fetch_add(1);
+    while (!g_menuCheckRelease.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    g_menuCheckReturned.fetch_add(1);
+    return 1;
+}
+
+struct StalledMenuCheckScope
+{
+    StalledMenuCheckScope()
+    {
+        g_menuCheckRelease.store(false);
+        g_menuCheckCalls.store(0);
+        g_menuCheckReturned.store(0);
+        playback_backend::resetProbeLatchForTesting();
+        playback_backend::setInstalledCheckForTesting(installedCheckThatStalls);
+    }
+    ~StalledMenuCheckScope()
+    {
+        g_menuCheckRelease.store(true);
+        for (int i = 0; i < 5000 && g_menuCheckReturned.load() < g_menuCheckCalls.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        playback_backend::setInstalledCheckForTesting(nullptr);
+        playback_backend::setProbeWaitMsForTesting(0);
+        playback_backend::resetProbeLatchForTesting();   // clears the wedge with the latch
+    }
+};
+} // namespace
+
+// r13 (adversary pass 22 A1 on 864085d3): a CPU start whose menu read (a file check) timed out latched the timeout but, holding
+// no lock, wedged nothing. Turning the preset on then set the CUDA flags and reused the latched timeout, so nothing stopped the
+// GUI prewarm from calling the stuck driver's recon create under the label "CPU (profiling preset: probe timed out)". The
+// preset's CUDA request now wedges the session: the preload refuses at once, here even with a (fake) backend loaded.
+TEST(PlaybackBackendApply, APresetTurnedOnAfterAMenuReadTimedOutWedgesTheCudaRoute)
+{
+    Scope scope;
+    StalledMenuCheckScope stalled;
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    playback_backend::setProbeWaitMsForTesting(300);
+    playback_backend::applyAtStartup(false, false);   // CPU: only the menu's install check runs, and it stalls
+    ASSERT_EQ(1, g_menuCheckCalls.load());
+    ASSERT_QSTR_EQ(QStringLiteral("probe timed out"), playback_backend::sessionProbe().reason);
+    ASSERT_EQ(0, llrpGpuPlaybackReconWedged());       // a file check holds no lock: the CPU start itself wedges nothing
+
+    ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));   // what a create that did answer would leave cached
+    playback_backend::profilingPresetChanged(true);   // the preset asks for CUDA: the GPU flags go on
+    assertBackendRows(true);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: probe timed out)"), labelNow());
+    ASSERT_EQ(1, llrpGpuPlaybackReconWedged());       // RED before r13: 0, and the prewarm below reached the backend
+    double ms = 0.0;
+    ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(&ms));
+    ASSERT_EQ(1, g_menuCheckCalls.load());            // and nothing was checked or probed again
+}
+
+namespace
+{
 // r11 (Grok G4): holds the backend mutex on a thread of its own, as a probe stuck in create holds it, and marks the session
 // wedged, as PlaybackBackend does when that probe times out. Torn down (a failed assert included): the wedge is cleared and the
 // mutex let go, so a read a regression left waiting returns and the later tests run.
