@@ -76,8 +76,9 @@ inline Backend parseSetting( const QString &raw, bool *stale )
     return Backend::Auto;
 }
 
-/*! \brief A stored value: missing (invalid) reads Auto, not stale; a string parses; any other type (an int written by some
- *  other build, a bool, a list) reads Auto with *stale. */
+/*! \brief A stored value: missing (invalid) reads Auto, not stale; a string, or a byte array (read as UTF-8 text, as some
+ *  QSettings formats return one), parses; any other type (an int written by some other build, a bool, a list) reads Auto
+ *  with *stale. r11 (adversary A9 on 115f56f4): this said "a string parses" while the byte-array case was pinned. */
 inline Backend parseSettingValue( const QVariant &value, bool *stale )
 {
     if( !value.isValid() )

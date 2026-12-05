@@ -300,4 +300,26 @@ TEST(PlaybackBackendDllSearch, AnExplicitDllPathIsStillLoadedAsTheUsersOwnChoice
     ASSERT_TRUE(watch.loadedUnder(scope.root).find("my_backend.dll") != std::string::npos);
 }
 
+extern "C" int llrpGpuReconDllAttributesPresentForTesting(unsigned long attributes, unsigned long last_error);
+
+// r11 (adversary A4 on 115f56f4): GetFileAttributesW failing with ERROR_ACCESS_DENIED on a real application-directory DLL read
+// as "not installed", and the GUI disabled CUDA on that. Only an observed absence (file or path not found) or a directory is
+// "not there"; any other failure may hide a real DLL, so the loader tries the absolute path and reports a failed load instead.
+TEST(PlaybackBackendDllSearch, OnlyAnObservedAbsenceReadsAsNotInstalled)
+{
+    struct Row { unsigned long attributes; unsigned long error; int present; };
+    const Row rows[] = {
+        { INVALID_FILE_ATTRIBUTES, ERROR_FILE_NOT_FOUND, 0 },
+        { INVALID_FILE_ATTRIBUTES, ERROR_PATH_NOT_FOUND, 0 },
+        { INVALID_FILE_ATTRIBUTES, ERROR_ACCESS_DENIED, 1 },
+        { INVALID_FILE_ATTRIBUTES, ERROR_SHARING_VIOLATION, 1 },
+        { INVALID_FILE_ATTRIBUTES, ERROR_BAD_NETPATH, 1 },
+        { FILE_ATTRIBUTE_NORMAL, 0, 1 },
+        { FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY, 0, 1 },
+        { FILE_ATTRIBUTE_DIRECTORY, 0, 0 },
+    };
+    for (const Row &row : rows)
+        ASSERT_EQ(row.present, llrpGpuReconDllAttributesPresentForTesting(row.attributes, row.error));
+}
+
 #endif // _WIN32

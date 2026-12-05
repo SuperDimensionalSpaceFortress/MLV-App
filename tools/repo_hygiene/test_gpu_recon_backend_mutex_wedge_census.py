@@ -21,7 +21,11 @@ LLRAWPROC_C = REPO_ROOT / "src" / "mlv" / "llrawproc" / "llrawproc.c"
 
 LOCK = "pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex)"
 TRYLOCK_LOOP = "while(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0)"
-WEDGE_GUARD = re.compile(r"^    if\(llrpGpuPlaybackReconWedged\(\)\)", re.MULTILINE)
+# r11 (adversary A6 on 115f56f4): whitespace inside a call or a condition never hides a site from the census.
+LOCK_RE = re.compile(r"\bpthread_mutex_lock\s*\(\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)")
+TRYLOCK_LOOP_RE = re.compile(r"\bwhile\s*\(\s*pthread_mutex_trylock\s*\(\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)"
+                             r"\s*!=\s*0\s*\)")
+WEDGE_GUARD = re.compile(r"^    if\s*\(\s*llrpGpuPlaybackReconWedged\s*\(\s*\)\s*\)", re.MULTILINE)
 
 # Functions that take the mutex blocking with no wedge check. Each is a test seam: only tests call it, never the app (the
 # test below proves no file under platform/ or src/ other than its own definition names it).
@@ -104,7 +108,9 @@ def enclosing_function(source: str, at: int):
 
 
 def guard_leaves(body: str, guard_end: int) -> bool:
-    """True when the statement the guard controls returns: one statement up to ';', or a braced block."""
+    """True when the statement the guard controls always returns: one `return ...;`, or a braced block whose LAST
+    statement is an unconditional `return ...;` (r11 adversary A6: a block holding only `if(flag) return 0;` may fall
+    through to the lock, so it is no guard)."""
     rest = body[guard_end:].lstrip()
     if rest.startswith("{"):
         depth = 0
@@ -112,7 +118,12 @@ def guard_leaves(body: str, guard_end: int) -> bool:
             depth += c == "{"
             depth -= c == "}"
             if depth == 0:
-                return re.search(r"\breturn\b", rest[: i + 1]) is not None
+                inner = rest[1:i]
+                if "{" in inner:
+                    # the last statement must sit at the block's own level: take what follows the last nested block
+                    inner = inner[inner.rfind("}") + 1:]
+                statements = [s.strip() for s in inner.split(";") if s.strip()]
+                return bool(statements) and re.match(r"return\b", statements[-1]) is not None
         return False
     statement = rest.split(";", 1)[0]
     return re.match(r"return\b", statement) is not None
@@ -122,7 +133,7 @@ def census(source: str):
     """One row per blocking lock: (line, function, verdict), verdict 'guarded', 'allowlisted' or 'UNGUARDED'."""
     code = blank_comments(source)
     rows = []
-    for m in re.finditer(re.escape(LOCK), code):
+    for m in LOCK_RE.finditer(code):
         line = code.count("\n", 0, m.start()) + 1
         found = enclosing_function(code, m.start())
         if found is None:
@@ -144,7 +155,7 @@ def unbounded_trylock_loops(source: str):
     """Lines of trylock loops whose body has no deadline exit."""
     code = blank_comments(source)
     bad = []
-    for m in re.finditer(re.escape(TRYLOCK_LOOP), code):
+    for m in TRYLOCK_LOOP_RE.finditer(code):
         body = code[m.end(): code.find("}", m.end()) + 1]
         if "GetTickCount64() >= deadline" not in body or "return" not in body:
             bad.append(code.count("\n", 0, m.start()) + 1)
@@ -195,7 +206,7 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
 
     def test_every_trylock_loop_on_the_backend_mutex_ends_on_a_deadline(self) -> None:
         self.assertEqual([], unbounded_trylock_loops(self.source))
-        self.assertGreaterEqual(self.source.count(TRYLOCK_LOOP), 2)
+        self.assertGreaterEqual(len(TRYLOCK_LOOP_RE.findall(self.source)), 2)
 
     # The census catches what it is for (mutants of the real source).
     def test_a_removed_guard_is_reported(self) -> None:
@@ -236,9 +247,38 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         self.assertEqual([], unguarded(census(added)))
 
     def test_an_unbounded_trylock_loop_is_reported(self) -> None:
-        added = self.source + ("\nstatic int a_spin(void)\n{\n    " + TRYLOCK_LOOP + "\n    {\n        Sleep(1);\n    }\n"
+        for loop in (TRYLOCK_LOOP, "while (pthread_mutex_trylock( &g_llrawproc_gpu_recon_backend_mutex ) != 0)"):
+            with self.subTest(loop=loop):
+                added = self.source + ("\nstatic int a_spin(void)\n{\n    " + loop + "\n    {\n        Sleep(1);\n    }\n"
+                                       "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+                self.assertEqual(1, len(unbounded_trylock_loops(added)))
+
+    # r11 (adversary A6 on 115f56f4): a spaced lock call is still a site, and a guard block whose only return is
+    # conditional is no guard.
+    def test_a_spaced_lock_call_is_still_a_site(self) -> None:
+        for lock in ("pthread_mutex_lock (&g_llrawproc_gpu_recon_backend_mutex);",
+                     "pthread_mutex_lock( & g_llrawproc_gpu_recon_backend_mutex );"):
+            with self.subTest(lock=lock):
+                added = self.source + ("\nstatic int a_new_site(void)\n{\n    " + lock + "\n"
+                                       "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+                self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+
+    def test_a_guard_block_whose_return_is_conditional_does_not_count(self) -> None:
+        for block in ("    if(llrpGpuPlaybackReconWedged())\n    {\n        if(flag) return 0;\n    }\n",
+                      "    if(llrpGpuPlaybackReconWedged())\n    {\n        if(flag) { return 0; }\n    }\n",
+                      "    if(llrpGpuPlaybackReconWedged())\n    {\n        note_it();\n    }\n"):
+            with self.subTest(block=block):
+                added = self.source + ("\nstatic int a_new_site(int flag)\n{\n" + block +
+                                       "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
+                                       "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+                self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+
+    def test_a_spaced_guard_counts(self) -> None:
+        added = self.source + ("\nstatic int a_new_site(void)\n{\n"
+                               "    if (llrpGpuPlaybackReconWedged ()) return 0;\n"
+                               "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
                                "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
-        self.assertEqual(1, len(unbounded_trylock_loops(added)))
+        self.assertEqual([], unguarded(census(added)))
 
 
 if __name__ == "__main__":

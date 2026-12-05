@@ -36,7 +36,6 @@ struct ProbeRun
     std::mutex mutex;
     std::condition_variable done;
     bool finished = false;
-    bool abandoned = false;   // the waiter gave up: a probe that returns later clears the wedge it left
     std::chrono::steady_clock::time_point finishedAt;
     int installed = -1;
     int usable = 0;
@@ -95,7 +94,8 @@ Probe observeCuda( bool runProbe )
             run->lostInProbe = lost;
             run->finishedAt = std::chrono::steady_clock::now();
             run->finished = true;
-            if( run->abandoned ) llrpGpuPlaybackReconSetWedged( 0 );   // the backend mutex is free again
+            // r11 (adversary A1 on 115f56f4): a probe that returns after the wait leaves the session wedged. It used to clear
+            // the wedge, and a late create that succeeded then let the GPU route run CUDA under the latched CPU label.
             run->done.notify_all();
         } ).detach();
     }
@@ -110,10 +110,12 @@ Probe observeCuda( bool runProbe )
     // r10 adversary A4: a result published after the deadline is a timeout too, even when this thread sees it on waking
     if( !answered || run->finishedAt > deadline )
     {
-        run->abandoned = true;
         g_probeTimedOut.store( true );
-        // r10 adversary A1: a probe still running may hold the backend mutex for good; the window's thread stops waiting on it
-        if( !run->finished ) llrpGpuPlaybackReconSetWedged( 1 );
+        // r10 adversary A1: a probe still running may hold the backend mutex for good; the window's thread stops waiting on it.
+        // r11 (adversary A1 on 115f56f4): latched for the session, like the timeout itself, so the recon backend a late create
+        // makes is never used under the CPU label. Only a CUDA probe can hold that mutex: a menu read (runProbe false) is a file
+        // check, no load and no lock, so a slow one wedges nothing.
+        if( runProbe && !run->finished ) llrpGpuPlaybackReconSetWedged( 1 );
         probe.cuda = runProbe ? Probe::Cuda::Unavailable : Probe::Cuda::NotProbed;
         probe.reason = QLatin1String( kReasonProbeTimedOut );
         probe.ms = waitMs;
@@ -287,6 +289,7 @@ void setProbeWaitMsForTesting( int waitMs )
 void resetProbeLatchForTesting()
 {
     g_probeTimedOut.store( false );
+    llrpGpuPlaybackReconSetWedged( 0 );   // r11: the wedge is latched with it
 }
 
 } // namespace playback_backend

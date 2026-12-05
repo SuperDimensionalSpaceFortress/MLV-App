@@ -555,6 +555,37 @@ TEST(PlaybackBackendApply, AProbeThatNeverAnswersIsBoundedLatchedAndTheStartGoes
     ASSERT_QSTR_EQ(QStringLiteral("unknown"), playback_backend::reconClipDimsBusyRefusalsText());
 }
 
+// r11 (adversary A1 on 115f56f4): a probe that answers after the wait used to clear the wedge, so a backend a late create made
+// was used by the GPU route while the session's label stayed "CPU (Auto: probe timed out)". The wedge is now latched with the
+// timeout: after the late return the session still has no backend, and its reads still answer at once.
+TEST(PlaybackBackendApply, AProbeThatAnswersAfterTheWaitLeavesTheSessionWedgedUnderItsCpuLabel)
+{
+    Scope scope;
+    StuckProbeScope stuck;
+    playback_backend::setProbeWaitMsForTesting(300);
+    playback_backend::applyAtStartup(false, false);   // Auto
+    ASSERT_EQ(1, llrpGpuPlaybackReconWedged());
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: probe timed out)"), labelNow());
+
+    // the stuck create answers now: the probe thread returns and leaves the loader's lock
+    {
+        std::lock_guard<std::mutex> lock(g_stuckMutex);
+        g_stuckRelease = true;
+    }
+    g_stuckCv.notify_all();
+    for (int i = 0; i < 2000 && !g_stuckReturned.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(g_stuckReturned.load());
+    llrpGpuPlaybackReconBackendInfo_t info;
+    ASSERT_EQ(1, llrpGpuPlaybackReconGetBackendInfoWithin(&info, 10000));   // the mutex is free again
+    for (int i = 0; i < 100 && llrpGpuPlaybackReconWedged(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_EQ(1, llrpGpuPlaybackReconWedged());   // still wedged after the late return
+    double ms = 0.0;
+    ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(&ms));   // no backend for the session
+    ASSERT_QSTR_EQ(QStringLiteral("unknown"), playback_backend::reconRetainedOutstandingText());
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: probe timed out)"), labelNow());
+    ASSERT_EQ(1, g_stuckCalls.load());   // and nothing probed again
+}
+
 namespace
 {
 // r11 (Grok G4): holds the backend mutex on a thread of its own, as a probe stuck in create holds it, and marks the session

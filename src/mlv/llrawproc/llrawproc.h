@@ -300,7 +300,8 @@ int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms
 int llrpGpuPlaybackReconBackendInstalled(void);
 /* r10 (adversary A1 on 71e67f52): a startup probe that timed out may hold the backend mutex for good. While wedged, the info
  * read only takes the mutex if it is free, and the availability checks, the preload and the GL reset answer "no backend" at
- * once instead of waiting. PlaybackBackend sets it on a probe timeout and clears it if that probe ever returns.
+ * once instead of waiting. PlaybackBackend sets it on a probe timeout; r11 (adversary A1 on 115f56f4): it stays set for the
+ * session, a late return included, so a backend a late create makes is never used under the session's CPU label.
  * r11 (Grok G4 on ac39795e): EVERY blocking acquisition of the backend mutex outside the test seams checks it first: the
  * recon run, the copy to GL, the retained release, the outstanding count, the size-change refusals and the notch read too
  * (tools/repo_hygiene/test_gpu_recon_backend_mutex_wedge_census.py lists them and fails on a new unguarded one). */

@@ -1258,7 +1258,8 @@ static const char g_llrawproc_gpu_recon_default_dll[] = "<application directory>
 /* r10 adversary A1 on 71e67f52: a startup probe that timed out may hold g_llrawproc_gpu_recon_backend_mutex for good (a
  * driver stuck in create). PlaybackBackend marks the session wedged then, and the entry points the window's thread reaches
  * in a CPU session stop waiting on that mutex: the info read takes it only if free, the availability checks, the preload
- * and the GL reset answer "no backend" at once. The probe thread clears it again if the probe ever returns. */
+ * and the GL reset answer "no backend" at once. r11 (adversary A1 on 115f56f4): latched for the session (a late return no
+ * longer clears it), so a backend a late create makes is never used under the session's CPU label. */
 static volatile LONG g_llrawproc_gpu_recon_wedged = 0;
 
 void llrpGpuPlaybackReconSetWedged(int wedged)
@@ -1297,10 +1298,28 @@ static const char * llrawproc_gpu_recon_backend_dll_path(int prefer_playback_dll
     return dll_path ? dll_path : g_llrawproc_gpu_recon_default_dll;
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r11 (adversary A4 on 115f56f4): what GetFileAttributesW said about the application
+ * directory's DLL. Only an observed absence (file or path not found) or a directory is "not there"; any other failure
+ * (access denied, a sharing violation, a network error) may hide a real DLL, so it reads as there and the loader tries the
+ * absolute path itself, whose failure is then reported as a failed load, not as "not installed". */
+static int llrawproc_gpu_recon_dll_attributes_present(DWORD attributes, DWORD last_error)
+{
+    if(attributes != INVALID_FILE_ATTRIBUTES) return (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    return last_error != ERROR_FILE_NOT_FOUND && last_error != ERROR_PATH_NOT_FOUND;
+}
+
+/* Test-only: the decision above for a given attributes word and GetLastError() value. */
+int llrpGpuReconDllAttributesPresentForTesting(unsigned long attributes, unsigned long last_error);
+int llrpGpuReconDllAttributesPresentForTesting(unsigned long attributes, unsigned long last_error)
+{
+    return llrawproc_gpu_recon_dll_attributes_present((DWORD)attributes, (DWORD)last_error);
+}
+
 /* r10 (fable B1): <application dir>\igpu_recon_cuda.dll, the directory of the running executable, into out (capacity in
- * wide characters). 1 when that file exists; 0 when it does not or the path cannot be formed (fail closed: nothing is
- * loaded). A file check only. A bare-name LoadLibrary searched the working directory and PATH as well, so a DLL of that
- * name planted there was loaded and its DllMain run on every default start of a release that ships none. */
+ * wide characters). 1 when that file is there (r11: or cannot be ruled out, see above); 0 when it is not or the path cannot
+ * be formed (fail closed: nothing is loaded). A file check only. A bare-name LoadLibrary searched the working directory and
+ * PATH as well, so a DLL of that name planted there was loaded and its DllMain run on every default start of a release that
+ * ships none. */
 static int llrawproc_gpu_recon_app_dir_dll_present(wchar_t * out, DWORD cap)
 {
     static const wchar_t name[] = L"igpu_recon_cuda.dll";
@@ -1320,7 +1339,8 @@ static int llrawproc_gpu_recon_app_dir_dll_present(wchar_t * out, DWORD cap)
     if(dir_end == 0 || dir_end + name_chars > cap) return 0;
     memcpy(out + dir_end, name, sizeof(name));
     attributes = GetFileAttributesW(out);
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    return llrawproc_gpu_recon_dll_attributes_present(attributes,
+                                                      attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0);
 }
 
 static const char * llrawproc_gpu_recon_backend_name(int prefer_playback_dll)
