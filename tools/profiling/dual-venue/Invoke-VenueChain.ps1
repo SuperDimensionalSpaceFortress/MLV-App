@@ -224,6 +224,9 @@ function Read-PlanSpec([string]$Path) {
     # was further off) | DEADLINE (the room before -DeadlineUtc, less 2 s, was the bound and it ran out)
     # r1 adversary A8: the read is also handed -DeadlineUtc itself (no read starts, and no answer is taken, at or after it), and a timeout is classified by the room left NOW: only a
     # read that used its whole cap while the deadline is still more than the reserve away is the typed SPEC_READ_TIMEOUT; any other is the deadline's (the fall-through).
+    # r6 (adversary pass 8 A6): STICKY. Once the deadline has cut one planning read short, no later entry is read or judged (a wall clock stepped back would otherwise hand the next
+    # read a fresh allowance and a usage refusal could pre-empt the recorded deadline): every later entry is the deadline's too, and the plan falls through to exit 3.
+    if ($script:planDeadlineHit) { return [pscustomobject]@{ state = 'DEADLINE'; bytes = $null; error = $null; bound = 0.0; identity = '' } }
     $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $specReadCapSec
     $capBound = ($bound -ge $specReadCapSec)
     $planRead = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline
@@ -341,7 +344,12 @@ if (-not $planDeadlineHit) {
     if ($SheetCopyDir) {
         $sheetFs = try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SheetCopyDir) } catch { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT -SheetCopyDir '$SheetCopyDir' is not a file system path ($($_.Exception.Message -replace '\s+', ' ')); no probe or claim is taken" }
         $legIds = @($plan | ForEach-Object { [regex]::Escape([string]$_.legId) } | Where-Object { $_ } | Sort-Object -Unique)
-        if ($legIds.Count -gt 0) { $topDirs += $sheetFs; $topPatterns += ('^(sheet|strip)-(' + ($legIds -join '|') + ')-.+\.png\z') }
+        # r6 (adversary pass 8 A4): `<legId>-.+` let a LONGER id that starts with a planned one (m16-...-s1-teampart-t20 for m16-...-s1) match, refusing a plan whose sheets
+        # never take that name. The leaf is now the leg's exact layout: sheet-<legId>-<venue>-<backend>-<flavor>.png and strip-<legId>-[pre-<n>-]<venue>-<backend>-<commit8>-<stamp>.png
+        # (Invoke-VenueLeg.ps1), the venue being this chain's (or ultra-magnus when a supplementary leg is possible).
+        $venueAlt = (@($Venue) + $(if ($suppPossible) { @('ultra-magnus') } else { @() }) | ForEach-Object { [regex]::Escape([string]$_) }) -join '|'
+        $idAlt = $legIds -join '|'
+        if ($legIds.Count -gt 0) { $topDirs += $sheetFs; $topPatterns += ('^(?:sheet-(?:' + $idAlt + ')-(?:' + $venueAlt + ')-[^-]+-.+|strip-(?:' + $idAlt + ')-(?:pre-\d+-)?(?:' + $venueAlt + ')-[^-]+-[0-9a-f]{8}-\d{14})\.png\z') }
     }
     $gBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
     $og = Get-VenueChainOutputRefusal -SpecPaths @($guardSpecs) -OutputFiles (@($chainLogFs) + $claimFiles) -OutputTopDirs $topDirs `
@@ -405,10 +413,19 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [str
     # r2 adversary A1: the probe's output is captured here and written through the identity-checked writer, never redirected by name into a file that may by now be a spec's link
     # r6 (Grok G4 A10, base parity): the base's `*> $out` opened (and truncated) the transcript BEFORE the child started, so a name that cannot be opened (a directory squatting on
     # it, a denied ACL) stopped the chain before any probe ran. The transcript is opened the same way here, through the identity check, before the child: a failure throws now.
-    Write-ChainFile $out ''
-    $probeOut = @(& $pwshExe @qArgs 2>&1 | ForEach-Object { [string]$_ })
-    $code = $LASTEXITCODE
-    Write-ChainFile $out (($probeOut | ForEach-Object { $_ + [Environment]::NewLine }) -join '')
+    # r6 (adversary pass 8 A1): and the handle is HELD across the probe and the transcript written through it, as the base's redirect held it, so a reader that opens the file
+    # during the probe cannot fail a second open; a write that still fails is reported on stderr and never replaces the observed verdict.
+    $tx = Open-VenueChainOutput -Path $out -SpecKeys $script:chainSpecKeys
+    if ($tx.state -ceq 'REFUSED') { Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT $($tx.reason): the output was not written" }
+    elseif ($tx.state -cne 'OPEN') { throw "'$out' could not be written: $($tx.reason)" }
+    try {
+        $probeOut = @(& $pwshExe @qArgs 2>&1 | ForEach-Object { [string]$_ })
+        $code = $LASTEXITCODE
+        if ($tx.stream) {
+            $tw = Write-VenueChainOpenOutput -Stream $tx.stream -Text (($probeOut | ForEach-Object { $_ + [Environment]::NewLine }) -join '')
+            if ($tw.state -cne 'WRITTEN') { Write-ChainDiag "probe transcript write failed for ${Name}: $($tw.reason -replace '\s+', ' ')" }
+        }
+    } finally { if ($tx.stream) { try { $tx.stream.Dispose() } catch { Write-ChainDiag "probe transcript close failed for ${Name}: $($_.Exception.Message -replace '\s+', ' ')" } } }
     $lines = @($probeOut | ForEach-Object { $_ -split "`r?`n" })
     $v = $lines | Where-Object { $_ -match '^(QUIET|COOLDOWN_UNMET) mean=' } | Select-Object -Last 1
     $u = $lines | Where-Object { $_ -like 'VENUE_QUIET_UNKNOWN *' } | Select-Object -Last 1

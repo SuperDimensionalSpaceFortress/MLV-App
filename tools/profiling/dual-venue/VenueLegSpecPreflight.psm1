@@ -179,6 +179,28 @@ public static class VenueLegSpecNative {
             return 0;
         } catch (Exception e) { error = e.Message; return 3; }
     }
+    // r6 (adversary pass 8 A1): the base's `*> $out` opened the probe transcript before the child and HELD that write handle across it, so a reader that opened the file meanwhile
+    // could not make the write fail. OpenChecked opens and identity-checks the file and truncates it (0 open, 1 refused, 3 FAILED), and the caller keeps the stream across the child
+    // and writes through it with WriteOpen: there is no second open after the child.
+    public static int OpenChecked(string path, string[] specKeys, out FileStream stream, out string error) {
+        stream = null; error = null;
+        FileStream fs = null;
+        try {
+            fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            ByHandleFileInformation info;
+            if (!GetFileInformationByHandle(fs.SafeFileHandle, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the identity of '" + path + "'"); }
+            string key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
+            foreach (string s in specKeys ?? new string[0]) { if (string.Equals(s, key, StringComparison.Ordinal)) { error = "'" + path + "' is a judged leg spec (file identity " + key + ")"; fs.Dispose(); return 1; } }
+            fs.SetLength(0);
+            stream = fs;
+            return 0;
+        } catch (Exception e) { if (fs != null) { fs.Dispose(); } error = e.Message; return 3; }
+    }
+    // writes text (UTF-8, no BOM) at the end of a stream OpenChecked returned; 0 written, 3 FAILED (error). The caller disposes the stream.
+    public static int WriteOpen(FileStream fs, string text, out string error) {
+        error = null;
+        try { byte[] b = new UTF8Encoding(false).GetBytes(text); fs.Write(b, 0, b.Length); fs.Flush(); return 0; } catch (Exception e) { error = e.Message; return 3; }
+    }
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern SafeFileHandle ReOpenFile(SafeFileHandle original, uint access, uint share, uint flags);
     // r6 (Grok G4 A9, base parity): the base appended with Add-Content, which reads an existing file's byte-order mark and appends in THAT encoding (UTF-16 LE/BE, UTF-32 LE/BE,
@@ -195,7 +217,9 @@ public static class VenueLegSpecNative {
         }
     }
     // r1 adversary pass 3 A4: a folder that exists but whose attributes cannot be read is an error (fail closed), never "absent" (Directory.Exists maps a denied lookup to false)
-    static bool DirPresent(string d) {
+    // r6 (adversary pass 8 A7): the bound is checked INSIDE every census metadata query, so no call site (a regex match between the last check and the query) can start one after it
+    static bool DirPresent(string d, Bound cutoff, string why) {
+        cutoff.Check(why);
         try { return (File.GetAttributes(d) & FileAttributes.Directory) != 0; } catch (FileNotFoundException) { return false; } catch (DirectoryNotFoundException) { return false; }
     }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -218,8 +242,9 @@ public static class VenueLegSpecNative {
             return info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
         }
     }
-    static bool Present(string p) {
+    static bool Present(string p, Bound cutoff, string why) {
         // a name that exists in its folder, a dangling link included (FileSystemInfo.Exists follows links, the attributes read does not)
+        cutoff.Check(why);   // r6 (adversary pass 8 A7): the bound is checked inside the query itself
         try { return (File.GetAttributes(p) & (FileAttributes)0) == 0; } catch (FileNotFoundException) { return false; } catch (DirectoryNotFoundException) { return false; }
     }
     // ONE bounded pass: the identities of the specs, of the named output files that exist, of the entries directly in each top dir whose leaf matches THAT dir's pattern
@@ -240,21 +265,21 @@ public static class VenueLegSpecNative {
             List<string> sk = new List<string>(), op = new List<string>(), ok = new List<string>();
             const string why = "the identity pass reached its bound";
             foreach (string s in specs) { cutoff.Check(why); sk.Add(Identity(s)); }
-            foreach (string f in files) { cutoff.Check(why); if (Present(f)) { AddOutput(op, ok, f, cutoff); } }
+            foreach (string f in files) { cutoff.Check(why); if (Present(f, cutoff, why)) { AddOutput(op, ok, f, cutoff); } }
             for (int i = 0; i < topDirs.Length; i++) {
                 cutoff.Check(why);
-                if (!DirPresent(topDirs[i])) { continue; }
+                if (!DirPresent(topDirs[i], cutoff, why)) { continue; }
                 string top = topDirs[i];
                 foreach (string e in Guarded<string>(() => Directory.EnumerateFileSystemEntries(top), cutoff, why, false)) {
                     cutoff.Check(why);
                     if (!Regex.IsMatch(Path.GetFileName(e), topPatterns[i], RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) { continue; }
-                    if (DirPresent(e)) { foreach (string f in FilesUnder(e, cutoff, why)) { AddOutput(op, ok, f, cutoff); } }
+                    if (DirPresent(e, cutoff, why)) { foreach (string f in FilesUnder(e, cutoff, why)) { AddOutput(op, ok, f, cutoff); } }
                     else { AddOutput(op, ok, e, cutoff); }
                 }
             }
             foreach (string d in deepDirs) {
                 cutoff.Check(why);
-                if (!DirPresent(d)) { continue; }
+                if (!DirPresent(d, cutoff, why)) { continue; }
                 foreach (string f in FilesUnder(d, cutoff, why)) { AddOutput(op, ok, f, cutoff); }
             }
             cutoff.Check("the identity pass answered after its bound");
@@ -332,6 +357,42 @@ $script:VenuePlaybackGeneratorArgRanges = [ordered]@{
 # both job generators' PlaySeconds range (playback-attr-3-cuda-job.ps1 and export-stage-job.ps1 [ValidateRange(10, 3600)]); the leg forwards playSeconds to either
 $script:VenueGeneratorPlaySecondsRange = @(10, 3600)
 
+# r6 (adversary pass 8 A2): the core-partition members are bounded by COMBINATION, not by a [ValidateRange] (playback-attr-3-cuda-job.ps1 Assert-CorePartitionArgs and
+# ConvertFrom-CorePartitionMask: threads 1..16 only with a load mask, no threads without one, the masks' format, overlap, telemetry and helper rules), so the range table could not
+# hold them and the generator refused them after a probe and a claim. The rules are judged here in the generator's order with its messages, on the leg's own casts
+# (Invoke-VenueLeg.ps1: [string] masks, [int] threads, the telemetry switch only when the member is true). test_venue_chain_runner.py compares this with the generator's own
+# function, lifted by AST, on generated inputs. Returns the generator's refusal text, or '' when it accepts.
+function Get-VenueCorePartitionRefusal {
+    param([Parameter(Mandatory)][object]$GeneratorArgs)
+    $ga = $GeneratorArgs
+    $has = { param($n) $null -ne $ga.PSObject.Properties[$n] }
+    $benchMask = $(if (& $has 'benchAffinityMask') { [string]$ga.benchAffinityMask } else { '' })
+    $loadMask = $(if (& $has 'partitionLoadMask') { [string]$ga.partitionLoadMask } else { '' })
+    $loadThreads = $(if (& $has 'partitionLoadThreads') { [int]$ga.partitionLoadThreads } else { 0 })
+    $telemetry = ((& $has 'corePartitionTelemetry') -and [bool]$ga.corePartitionTelemetry)
+    $helperMask = $(if (& $has 'corePartitionHelperMask') { [string]$ga.corePartitionHelperMask } else { '' })
+    $mask = {
+        param([string]$Mask, [string]$Label)
+        if ($Mask -notmatch '^0x[0-9A-Fa-f]{1,5}\z') { throw "CORE_PARTITION_MASK_FORMAT -$Label '$Mask' is not 0x followed by 1 to 5 hex digits" }
+        $v = [Convert]::ToInt64($Mask.Substring(2), 16)
+        if ($v -eq 0) { throw "CORE_PARTITION_MASK_ZERO -$Label is zero" }
+        $v
+    }
+    try {
+        $bench = if ($benchMask) { & $mask $benchMask 'BenchAffinityMask' } else { [int64]0 }
+        $load = if ($loadMask) { & $mask $loadMask 'PartitionLoadMask' } else { [int64]0 }
+        $helper = if ($helperMask) { & $mask $helperMask 'CorePartitionHelperMask' } else { [int64]0 }
+        if ($load -ne 0 -and $bench -eq 0) { throw 'CORE_PARTITION_LOAD_NEEDS_BENCH -PartitionLoadMask needs -BenchAffinityMask (the load runs beside a pinned bench)' }
+        if (($bench -band $load) -ne 0) { throw 'CORE_PARTITION_MASK_OVERLAP -BenchAffinityMask and -PartitionLoadMask share a CPU' }
+        if ($load -ne 0 -and ($loadThreads -lt 1 -or $loadThreads -gt 16)) { throw "CORE_PARTITION_LOAD_THREADS -PartitionLoadThreads must be 1..16 with -PartitionLoadMask (got $loadThreads)" }
+        if ($load -eq 0 -and $loadThreads -ne 0) { throw "CORE_PARTITION_LOAD_THREADS -PartitionLoadThreads $loadThreads needs -PartitionLoadMask" }
+        if (($bench -ne 0 -or $load -ne 0 -or $helper -ne 0) -and -not $telemetry) { throw 'CORE_PARTITION_NEEDS_TELEMETRY -BenchAffinityMask/-PartitionLoadMask/-CorePartitionHelperMask need -CorePartitionTelemetry (an affinity nobody observes is never applied)' }
+        if ($telemetry -and $helper -eq 0) { throw 'CORE_PARTITION_NEEDS_HELPER_MASK -CorePartitionTelemetry needs -CorePartitionHelperMask (the helper must never run on the bench CPUs)' }
+        if (($helper -band $bench) -ne 0) { throw 'CORE_PARTITION_HELPER_OVERLAP -CorePartitionHelperMask shares a CPU with -BenchAffinityMask' }
+    } catch { return [string]$_.Exception.Message }
+    ''
+}
+
 function Get-VenueLegSpecRefusal {
     <#
     .SYNOPSIS
@@ -394,6 +455,9 @@ function Get-VenueLegSpecRefusal {
                         throw "GENERATOR_ARG_OUT_OF_RANGE generatorArgs.$member $v is outside $($r[2])..$($r[3]), the -$($r[0]) range the playback job generator accepts"
                     }
                 }
+                # r6 (adversary pass 8 A2): the core-partition combination the generator refuses (Get-VenueCorePartitionRefusal)
+                $cpWhy = Get-VenueCorePartitionRefusal -GeneratorArgs $ga
+                if ($cpWhy) { throw "GENERATOR_ARGS_REFUSED $cpWhy (the playback job generator refuses this core-partition combination)" }
             }
         }
         $null = Get-DvDisplayEvidence -Spec $spec -LogText $null
@@ -467,6 +531,27 @@ function Write-VenueChainOutput {
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'WRITTEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e }
 }
 
+function Open-VenueChainOutput {
+    <#
+    .SYNOPSIS
+    r6 (adversary pass 8 A1): opens a chain-owned output for a write that comes LATER (a probe transcript held across the probe, as the base's `*> $out` held it): the file is opened,
+    identity-checked against -SpecKeys and truncated now. Returns state OPEN (stream set; the caller writes with Write-VenueChainOpenOutput and disposes it) | REFUSED | FAILED, and reason.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [AllowEmptyCollection()][string[]]$SpecKeys = @())
+    Initialize-VenueLegSpecNative
+    $s = $null; $e = $null
+    $rc = [VenueLegSpecNative]::OpenChecked($Path, [string[]]@($SpecKeys), [ref]$s, [ref]$e)
+    [pscustomobject]@{ state = $(switch ($rc) { 0 { 'OPEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; stream = $s }
+}
+
+function Write-VenueChainOpenOutput {
+    <# .SYNOPSIS Writes -Text (UTF-8, no BOM) through a stream Open-VenueChainOutput returned. Returns state WRITTEN | FAILED and reason; the caller disposes the stream. #>
+    param([Parameter(Mandatory)][IO.FileStream]$Stream, [Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+    $e = $null
+    $rc = [VenueLegSpecNative]::WriteOpen($Stream, $Text, [ref]$e)
+    [pscustomobject]@{ state = $(if ($rc -eq 0) { 'WRITTEN' } else { 'FAILED' }); reason = [string]$e }
+}
+
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput
+Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal

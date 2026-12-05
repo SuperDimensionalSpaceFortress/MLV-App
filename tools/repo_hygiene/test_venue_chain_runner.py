@@ -736,6 +736,138 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("quiet-01-fx-a-spec-pre-claim.out.txt", r.stdout + r.stderr)
 
+    def test_r6_pass8_a1_a_reader_holding_the_probe_transcript_never_loses_the_verdict(self) -> None:
+        """adversary pass 8 A1 (introduced in r6 cf407b75): the transcript was opened before the probe, CLOSED, and opened again after it, so a reader that opened it with
+        FileShare.Read during the probe made the second open fail and threw the observed verdict away. The handle is now held across the probe, as the base's redirect held it."""
+        rd = self.case / "lane-r6-p8-A1"
+        rd.mkdir()
+        out = rd / "quiet-01-fx-a-spec-pre-claim.out.txt"
+        marker = self.case / "holder-ready.txt"
+        holder = self.case / "holder.ps1"
+        holder.write_text(
+            "param([string]$P, [string]$M)\n"
+            "try { $h = [IO.File]::Open($P, 'Open', 'Read', 'Read'); [IO.File]::WriteAllText($M, 'held'); Start-Sleep -Seconds 8; $h.Dispose() } catch { [IO.File]::WriteAllText($M, 'refused') }\n",
+            encoding="utf-8")
+        wrap = self.case / "hold-quiet.ps1"
+        wrap.write_text(
+            f"if (-not (Test-Path -LiteralPath '{marker}')) {{ Start-Process -FilePath ([Environment]::ProcessPath) -WindowStyle Hidden "
+            f"-ArgumentList @('-NoProfile', '-NonInteractive', '-File', '\"{holder}\"', '-P', '\"{out}\"', '-M', '\"{marker}\"')\n"
+            f"  $t = [DateTime]::UtcNow.AddSeconds(30); while (-not (Test-Path -LiteralPath '{marker}') -and [DateTime]::UtcNow -lt $t) {{ Start-Sleep -Milliseconds 50 }} }}\n"
+            f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        r = self.run_chain(rd, [self.specs[0]], "-NoSupplementary", quiet=wrap)
+        self.assertTrue(marker.exists(), "the holder never ran")
+        self.assertEqual(r.returncode, 0, f"holder={marker.read_text(encoding='utf-8')}\n" + r.stdout + r.stderr)
+        self.assertEqual([l["status"] for l in chain_result(r.stdout)["legs"]], ["RAN"])
+        self.assertIn("QUIET mean=", out.read_text(encoding="utf-8"))
+
+    def test_r6_pass8_a7_every_census_metadata_query_checks_the_bound_itself(self) -> None:
+        """adversary pass 8 A7: after a top-level entry's regex match the census called DirPresent (File.GetAttributes) with no bound check, so a worker resumed after its caller
+        returned TIMEOUT started one more metadata query. Both census metadata helpers now take the bound and check it FIRST, so no call site can skip it."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        for name in ("DirPresent", "Present"):
+            with self.subTest(name):
+                m = re.search(r"static bool " + name + r"\(([^)]*)\) \{\s*(?://[^\n]*\n\s*)*([^\n]*)", text)
+                self.assertIsNotNone(m, name)
+                self.assertIn("Bound cutoff", m.group(1))
+                self.assertTrue(m.group(2).strip().startswith("cutoff.Check("), m.group(2))
+        self.assertEqual(re.findall(r"\b(?:Dir)?Present\(\w+\)", text), [], "a census metadata query called without its bound")
+
+    def test_r6_pass8_a2_core_partition_combinations_match_the_generator_differential(self) -> None:
+        """adversary pass 8 A2 differential: the generator bounds the core-partition members by COMBINATION (Assert-CorePartitionArgs), which the range table cannot hold, so
+        partitionLoadThreads 17 with a load mask (or threads without a mask) passed preflight and was refused after admission. Generated generatorArgs (each member absent, null
+        or drawn from valid and invalid values) are judged by Get-VenueCorePartitionRefusal and by the generator's OWN functions, lifted from playback-attr-3-cuda-job.ps1 by AST
+        and called with the leg's casts (Invoke-VenueLeg.ps1): the refusal text must be identical (empty when both accept). Every shipped leg that sets them is accepted."""
+        gen = ROOT / "tools" / "profiling" / "bachelor" / "playback-attr-3-cuda-job.ps1"
+        masks = ["0x1", "0x2", "0x3", "0xF0", "0x0", "0x00FFF", "0X10", "zz", "0x123456", "", None]
+        threads = [0, 1, 2, 16, 17, -1, None]
+        rng = random.Random(8002)
+        cases = [{"benchAffinityMask": "0x1", "partitionLoadMask": "0x2", "partitionLoadThreads": 17, "corePartitionTelemetry": True, "corePartitionHelperMask": "0x2"},
+                 {"partitionLoadThreads": 1}]
+        for _ in range(160):
+            c: dict = {}
+            for key, pool in (("benchAffinityMask", masks), ("partitionLoadMask", masks), ("partitionLoadThreads", threads),
+                              ("corePartitionTelemetry", [True, False, None]), ("corePartitionHelperMask", masks)):
+                if rng.random() < 0.7:
+                    c[key] = rng.choice(pool)
+            cases.append(c)
+        for leg in sorted((DV / "legs").glob("*.json")):
+            ga = json.loads(leg.read_text(encoding="utf-8-sig")).get("generatorArgs") or {}
+            if any(k in ga for k in ("benchAffinityMask", "partitionLoadMask", "partitionLoadThreads", "corePartitionTelemetry", "corePartitionHelperMask")):
+                cases.append({**ga, "_shipped": leg.name})
+        cf = self.case / "cp-cases.json"
+        cf.write_text(json.dumps(cases), encoding="utf-8")
+        body = (
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{gen}', [ref]$tok, [ref]$perr); "
+            "foreach ($n in 'ConvertFrom-CorePartitionMask', 'Assert-CorePartitionArgs') { "
+            "$f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $n }, $true); "
+            "if (-not $f) { throw \"$n not in the generator\" }; . ([scriptblock]::Create($f.Extent.Text)) }; "
+            f"$cases = [IO.File]::ReadAllText('{cf}') | ConvertFrom-Json -NoEnumerate; "
+            "$rows = foreach ($c in $cases) { "
+            "$has = { param($k) $null -ne $c.PSObject.Properties[$k] }; "
+            "$b = $(if (& $has 'benchAffinityMask') { [string]$c.benchAffinityMask } else { '' }); $l = $(if (& $has 'partitionLoadMask') { [string]$c.partitionLoadMask } else { '' }); "
+            "$t = $(if (& $has 'partitionLoadThreads') { [int]$c.partitionLoadThreads } else { 0 }); $tel = ((& $has 'corePartitionTelemetry') -and [bool]$c.corePartitionTelemetry); "
+            "$h = $(if (& $has 'corePartitionHelperMask') { [string]$c.corePartitionHelperMask } else { '' }); "
+            "$theirs = try { $null = Assert-CorePartitionArgs $b $l $t $tel $h; '' } catch { [string]$_.Exception.Message }; "
+            "$mine = Get-VenueCorePartitionRefusal -GeneratorArgs $c; "
+            "[pscustomobject]@{ mine = [string]$mine; theirs = [string]$theirs; shipped = $(if (& $has '_shipped') { [string]$c._shipped } else { '' }) } }; "
+            "ConvertTo-Json -Compress -Depth 4 -InputObject @($rows)")
+        rows = self.preflight(body)
+        self.assertEqual(len(rows), len(cases))
+        self.assertTrue(rows[0]["theirs"].startswith("CORE_PARTITION_LOAD_THREADS"), rows[0])
+        self.assertTrue(rows[1]["theirs"].startswith("CORE_PARTITION_LOAD_THREADS"), rows[1])
+        self.assertGreater(sum(1 for r in rows if r["theirs"] == ""), 0, "no generated case was accepted: the differential is one-sided")
+        for i, r in enumerate(rows):
+            with self.subTest(i=i, case=cases[i]):
+                self.assertEqual(r["mine"], r["theirs"])
+                if r["shipped"]:
+                    self.assertEqual(r["theirs"], "", f"a shipped leg the generator refuses: {r['shipped']}")
+        spec = self.case / "spec-p8a2.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-p8a2", "generatorArgs": cases[0]}), encoding="utf-8")
+        rd = self.case / "lane-r6-p8-A2"
+        r = self.run_chain(rd, [spec], "-NoSupplementary")
+        self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_INVALID", spec)
+        self.assertIn("CORE_PARTITION_LOAD_THREADS", r.stderr)
+
+    def test_r6_pass8_a6_a_deadline_cut_planning_read_stops_every_later_read(self) -> None:
+        """adversary pass 8 A6: after the deadline cut the first planning read short, a wall clock stepped back gave the second spec a fresh allowance, and its schema refusal
+        (exit 2) pre-empted the recorded deadline (exit 3). The step is simulated in a runner copy by moving -DeadlineUtc 60 s later right after the first read is cut. The deadline
+        is now sticky: no later entry is read or judged, and the plan ends exit 3 with every leg NOT_RUN DEADLINE."""
+        mut = self.mutated_runner("        if (-not $specJudged) { $planDeadlineHit = $true }\n",
+                                  "        if (-not $specJudged) { $planDeadlineHit = $true; $deadline = $deadline.AddSeconds(60) }\n", count=1)
+        bad = self.case / "bad-v0.json"
+        bad.write_text(json.dumps({**VALID_SPEC, "schema": "mlv-app/dual-venue-leg/v0", "legId": "bad-v0"}), encoding="utf-8")
+        rd = self.case / "lane-r6-p8-A6"
+        r = self.run_chain(rd, [self.specs[0], bad], "-TestSpecReadDelaySec", "20", runner=mut, deadline_sec=8)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertNotIn("LEG_SPEC_INVALID", r.stderr)
+        self.assertEqual({(l["status"], l["verdict"]) for l in chain_result(r.stdout)["legs"]}, {("NOT_RUN", "DEADLINE")})
+        self.assertEqual(self.quiet_calls(), [])
+
+    def test_r6_pass8_a4_a_sheet_of_a_longer_leg_id_is_not_this_plans_output(self) -> None:
+        """adversary pass 8 A4: the sheet pattern `<legId>-.+` matched sheet-<legId>-teampart-t20-bachelor-cpu-cinematic.png (a LONGER leg id), so a plan of the shorter leg was
+        refused for a name its leg never writes. The leaf now follows the leg's exact layout (the venue right after the id); the leg's own names are still refused."""
+        cases = {   # (the refused rows first: they assert that no probe ran in this case yet)
+            "own-sheet": ("sheet-fx-p8a4-bachelor-cpu-cinematic.png", True),
+            "own-strip": ("strip-fx-p8a4-bachelor-cpu-a669e33e-20261204121530.png", True),
+            "own-pre-strip": ("strip-fx-p8a4-pre-2-bachelor-cpu-a669e33e-20261204121530.png", True),
+            "longer-id-sheet": ("sheet-fx-p8a4-teampart-t20-bachelor-cpu-cinematic.png", False),
+            "longer-id-strip": ("strip-fx-p8a4-teampart-t20-bachelor-cpu-a669e33e-20261204121530.png", False),
+        }
+        for label, (leaf, refused) in cases.items():
+            with self.subTest(label):
+                spec = self.case / f"spec-p8a4-{label}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-p8a4"}), encoding="utf-8")
+                sheets = self.case / f"sheets-p8a4-{label}"
+                sheets.mkdir()
+                os.link(spec, sheets / leaf)
+                rd = self.case / f"lane-p8a4-{label}"
+                r = self.run_chain(rd, [spec], "-NoSupplementary", "-SheetCopyDir", str(sheets))
+                if refused:
+                    self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+
     def test_r3_adv_a1_the_judged_identity_is_protected_after_the_spec_is_replaced_before_the_census(self) -> None:
         """r3 adversary (adversary-95105816.json A1, major): Read-PlanSpec dropped the identity of the handle the planning read went through, so every plan entry kept an empty
         specIdentity and only the census identity was protected. -ChainLog a hard link of the spec; after the planning read the spec is replaced (renamed aside, identical bytes
