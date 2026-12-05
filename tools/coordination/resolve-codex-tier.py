@@ -39,7 +39,11 @@ SLUG_RE = re.compile(r"^gpt-(?P<version>[0-9]+(?:\.[0-9]+)*)-(?P<tier>[a-z0-9]+)
 # Codex CLI writes it. Invoke-Lane.ps1 and Promote-CodexPin.ps1 re-check a success result's fetchedAt
 # against the same pattern (CODEX_FETCHED_AT_PATTERN there), so a stamp the resolver answers ok for is
 # always one both consumers accept, and a forged one ("yesterday") never is. Used with fullmatch only.
-FETCHED_AT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})")
+# r5 (r4 pass A4): every field is bounded -- month 01-12, day 01-31, hour 00-23, minute and second 00-59,
+# offset 00:00-23:59 -- because fromisoformat NORMALIZES an offset minute of 60 ('+00:60' read as +01:00)
+# instead of refusing it. The calendar (2026-02-30, year 0000) is beyond a pattern: fromisoformat refuses it
+# here, and the consumers' Test-CodexFetchedAtStamp checks the day against its month.
+FETCHED_AT_RE = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])[Tt ](?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])")
 
 REQUIRED_VISIBILITY = "list"
 REQUIRED_REASONING_LEVEL = "high"

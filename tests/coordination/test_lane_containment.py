@@ -742,8 +742,11 @@ def test_codex_lane_refuses_a_catalogue_stamp_that_is_not_rfc3339(fixture_tree, 
 
 # An independent statement of the stamp grammar the resolver and both consumers share (RFC 3339, the
 # shape the Codex CLI writes): written here, not imported, so the property test checks the resolver
-# against the contract rather than against itself.
-_RFC3339_ORACLE = re.compile(r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})", re.ASCII)
+# against the contract rather than against itself. r5 (r4 pass A4): every field is bounded (the stamps the
+# property test below generates are real instants, so this regex is exact over its domain; the calendar
+# itself is checked by the arithmetic oracle of the differential test after it).
+_RFC3339_ORACLE = re.compile(r"\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])[Tt ](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d"
+                             r"(?:\.\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)", re.ASCII)
 
 
 def test_codex_resolver_stamp_is_exact_unicode_text_or_refused_over_generated_stamps(tmp_path):
@@ -785,6 +788,170 @@ def test_codex_resolver_stamp_is_exact_unicode_text_or_refused_over_generated_st
         assert meta["models"] == {"sol": "gpt-6.1-sol", "luna": "gpt-6-luna"}, meta
         accepted += 1
     assert accepted > 50 and refused_surrogate > 5 and refused_shape > 50, (accepted, refused_surrogate, refused_shape)
+
+
+def _rfc3339_stamp_oracle(stamp):
+    # Exact arithmetic statement of the catalogue-stamp grammar, no regex and no datetime: YYYY-MM-DD, one of
+    # T/t/space, hh:mm:ss, an optional 1-9 digit fraction, then Z/z or +hh:mm/-hh:mm. Year >= 1, the day exists
+    # in its month (Gregorian leap rule), hour <= 23, minute and second <= 59, offset hour <= 23, minute <= 59.
+    digits = set("0123456789")
+    def num(text):
+        return int(text) if text and all(c in digits for c in text) else None
+    if len(stamp) < 20 or stamp[4] != "-" or stamp[7] != "-" or stamp[10] not in "Tt " or stamp[13] != ":" or stamp[16] != ":":
+        return False
+    year, month, day = num(stamp[0:4]), num(stamp[5:7]), num(stamp[8:10])
+    hour, minute, second = num(stamp[11:13]), num(stamp[14:16]), num(stamp[17:19])
+    if None in (year, month, day, hour, minute, second):
+        return False
+    rest = stamp[19:]
+    if rest.startswith("."):
+        end = 1
+        while end < len(rest) and rest[end] in digits:
+            end += 1
+        if not 1 <= end - 1 <= 9:
+            return False
+        rest = rest[end:]
+    if rest in ("Z", "z"):
+        pass
+    elif len(rest) == 6 and rest[0] in "+-" and rest[3] == ":":
+        oh, om = num(rest[1:3]), num(rest[4:6])
+        if oh is None or om is None or oh > 23 or om > 59:
+            return False
+    else:
+        return False
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    days = [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    return year >= 1 and 1 <= month <= 12 and 1 <= day <= days[month - 1] and hour <= 23 and minute <= 59 and second <= 59
+
+
+_STAMP_CHECK_HARNESS = r'''param([string]$Launcher, [string]$Promoter, [string]$In, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$doc = [System.Text.Json.JsonDocument]::Parse([System.IO.File]::ReadAllText($In))
+$stamps = @(foreach ($el in $doc.RootElement.EnumerateArray()) { $el.GetString() })
+$result = [ordered]@{}
+foreach ($pair in @(@('launcher', $Launcher), @('promoter', $Promoter))) {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($pair[1], [ref]$null, [ref]$null)
+    $assign = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$CODEX_FETCHED_AT_PATTERN' }, $true)
+    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Test-CodexFetchedAtStamp' }, $true)
+    if ($null -eq $assign -or $null -eq $fn) { throw "$($pair[0]) has no `$CODEX_FETCHED_AT_PATTERN or no Test-CodexFetchedAtStamp" }
+    . ([scriptblock]::Create($assign.Extent.Text))
+    . ([scriptblock]::Create($fn.Extent.Text))
+    $result[$pair[0]] = @(foreach ($s in $stamps) { [bool](Test-CodexFetchedAtStamp $s) })
+}
+[System.IO.File]::WriteAllText($Out, ($result | ConvertTo-Json -Compress -Depth 3))
+'''
+
+
+def test_codex_fetched_at_grammar_matches_an_exact_calendar_oracle_in_the_resolver_and_both_consumers(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A4, FIX-ROUND-CLASS-SWEEP-1 item 4): the shared stamp pattern took
+    # any two digits per field, so the resolver answered ok for offset +00:60 (Python normalized it to +01:00) and
+    # both consumers accepted 2026-02-30, which the resolver itself refuses. Differential test over generated
+    # field values (in and out of range, leap and non-leap Februaries, year 0000): the resolver's own stamp parser
+    # and both consumers' Test-CodexFetchedAtStamp accept a stamp EXACTLY when the arithmetic oracle above does.
+    import random
+    spec = importlib.util.spec_from_file_location("resolve_codex_tier_r5", ROOT / "tools" / "coordination" / "resolve-codex-tier.py")
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    rng = random.Random(20261205)
+    def two(top):
+        return "%02d" % rng.randint(0, top)
+    stamps = ["2026-12-04T12:00:00+00:60", "2026-02-30T12:00:00Z", "2024-02-29T00:00:00Z", "2100-02-29T00:00:00Z",
+              "2000-02-29T00:00:00Z", "0000-01-01T00:00:00Z", "0001-01-01T00:00:00Z", "2026-12-04T24:00:00Z",
+              "2026-12-04T23:59:60Z", "2026-04-31T00:00:00Z", "2026-12-04T00:00:00-23:59", "2026-12-04T00:00:00+24:00"]
+    for _ in range(1500):
+        year = rng.choice(["0000", "0001", "1900", "2000", "2024", "2025", "2026", "2100", "2400", "9999", "%04d" % rng.randint(0, 9999)])
+        month = rng.choice([two(13), "%02d" % rng.randint(1, 12)])
+        day = rng.choice([two(32), "%02d" % rng.randint(28, 31), "%02d" % rng.randint(1, 28)])
+        clock = rng.choice([two(25), "%02d" % rng.randint(0, 23)]) + ":" + rng.choice([two(61), two(59)]) + ":" + rng.choice([two(61), two(59)])
+        fraction = rng.choice(["", "", "." + "".join(rng.choice("0123456789") for _ in range(rng.randint(1, 10)))])
+        zone = rng.choice(["Z", "z", rng.choice("+-") + rng.choice([two(25), two(23)]) + ":" + rng.choice([two(61), two(59)])])
+        stamps.append(year + "-" + month + "-" + day + rng.choice(["T", "t", " "]) + clock + fraction + zone)
+    expected = [_rfc3339_stamp_oracle(s) for s in stamps]
+    assert sum(expected) > 300 and len(expected) - sum(expected) > 300, sum(expected)
+    resolver = [mod._parse_fetched_at(s) is not None for s in stamps]
+    assert [s for s, e, g in zip(stamps, expected, resolver) if e != g] == []
+    stamp_file = tmp_path / "stamps.json"; stamp_file.write_text(json.dumps(stamps), encoding="utf-8")
+    harness = tmp_path / "stamp-check.ps1"; harness.write_text(_STAMP_CHECK_HARNESS, encoding="utf-8")
+    out = tmp_path / "stamp-check.json"
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Launcher", str(CANDIDATE),
+                        "-Promoter", str(ROOT / "tools" / "coordination" / "Promote-CodexPin.ps1"),
+                        "-In", str(stamp_file), "-Out", str(out)], capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    got = json.loads(out.read_text(encoding="utf-8"))
+    for consumer in ("launcher", "promoter"):
+        assert len(got[consumer]) == len(stamps), consumer
+        assert [s for s, e, g in zip(stamps, expected, got[consumer]) if e != g] == [], consumer
+
+
+def _semver_pin_oracle(text):
+    # Exact, regex-free: <digits>.<digits>.<digits> then optionally '-' and one or more ASCII letters, digits or dots.
+    ascii_digits = set("0123456789")
+    ascii_alnum_dot = ascii_digits | set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.")
+    core, sep, pre = text.partition("-")
+    parts = core.split(".")
+    if len(parts) != 3 or not all(p and all(c in ascii_digits for c in p) for p in parts):
+        return False
+    return not sep or (bool(pre) and all(c in ascii_alnum_dot for c in pre))
+
+
+def _mcp_name_oracle(text):
+    allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+    return bool(text) and all(c in allowed for c in text)
+
+
+_ASCII_CHECK_HARNESS = r'''param([string]$Launcher, [string]$Promoter, [string]$In, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$doc = [System.Text.Json.JsonDocument]::Parse([System.IO.File]::ReadAllText($In))
+$texts = @(foreach ($el in $doc.RootElement.EnumerateArray()) { $el.GetString() })
+$result = [ordered]@{}
+foreach ($pair in @(@('launcher', $Launcher), @('promoter', $Promoter))) {
+    $source = [System.IO.File]::ReadAllText($pair[1])
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($pair[1], [ref]$null, [ref]$null)
+    $assign = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$CODEX_PIN_VERSION_PATTERN' }, $true)
+    . ([scriptblock]::Create($assign.Extent.Text))
+    # The MCP server-name check is an inline literal at its one call site; take it from the source.
+    $m = [regex]::Match($source, '\$name -cnotmatch (''[^'']+'')')
+    if (-not $m.Success) { throw "$($pair[0]) has no `$name -cnotmatch '<pattern>' MCP name check" }
+    $namePattern = $m.Groups[1].Value.Trim("'")
+    $result[$pair[0] + '-version'] = @(foreach ($t in $texts) { [bool]($t -cmatch $CODEX_PIN_VERSION_PATTERN) })
+    $result[$pair[0] + '-name'] = @(foreach ($t in $texts) { [bool]($t -cmatch $namePattern) })
+}
+[System.IO.File]::WriteAllText($Out, ($result | ConvertTo-Json -Compress -Depth 3))
+'''
+
+
+def test_codex_pin_version_and_mcp_name_checks_match_an_exact_ascii_oracle(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (FIX-ROUND-CLASS-SWEEP-1 item 4 for r4 pass A6, fixed in 5f3a2d68 by rows
+    # only): over generated strings mixing ASCII with the characters a case-insensitive or Unicode-aware match
+    # lets through (U+212A KELVIN SIGN, U+0130, U+017F long s, fullwidth digits, a trailing LF), the pin
+    # version check and the MCP server-name check in BOTH scripts accept a string exactly when the regex-free
+    # ASCII oracles above do.
+    import random
+    rng = random.Random(20261205)
+    alphabet = list("0123456789") * 3 + list("abkKsSzZ") + [".", ".", "-", "-", "_", " ", "\n", "K", "İ", "ſ", "１", "é"]
+    texts = ["0.168.0", "0.168.0-alpha.1", "0.168.0\n", "0.168.0-K", "node_repl", "node_repl\n", "Kelvin", "a-b_C9", ""]
+    for _ in range(1200):
+        if rng.random() < 0.5:
+            parts = ["".join(rng.choice("0123456789１") for _ in range(rng.randint(0, 3))) for _ in range(rng.choice([2, 3, 3, 3, 4]))]
+            text = ".".join(parts)
+            if rng.random() < 0.5:
+                text += "-" + "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 5)))
+        else:
+            text = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 10)))
+        texts.append(text)
+    want_version = [_semver_pin_oracle(t) for t in texts]
+    want_name = [_mcp_name_oracle(t) for t in texts]
+    assert sum(want_version) > 40 and sum(want_name) > 100, (sum(want_version), sum(want_name))
+    text_file = tmp_path / "texts.json"; text_file.write_text(json.dumps(texts), encoding="utf-8")
+    harness = tmp_path / "ascii-check.ps1"; harness.write_text(_ASCII_CHECK_HARNESS, encoding="utf-8")
+    out = tmp_path / "ascii-check.json"
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Launcher", str(CANDIDATE),
+                        "-Promoter", str(ROOT / "tools" / "coordination" / "Promote-CodexPin.ps1"),
+                        "-In", str(text_file), "-Out", str(out)], capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    got = json.loads(out.read_text(encoding="utf-8"))
+    for script in ("launcher", "promoter"):
+        assert [t for t, e, g in zip(texts, want_version, got[script + "-version"]) if e != g] == [], script
+        assert [t for t, e, g in zip(texts, want_name, got[script + "-name"]) if e != g] == [], script
 
 
 def _write_png(path, payload):
@@ -4761,6 +4928,16 @@ def test_codex_fetched_at_pattern_is_one_grammar_in_the_resolver_and_both_consum
     spec = importlib.util.spec_from_file_location("resolve_codex_tier_r3", ROOT / "tools" / "coordination" / "resolve-codex-tier.py")
     mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
     assert decl[0] == "$CODEX_FETCHED_AT_PATTERN = '\\A" + mod.FETCHED_AT_RE.pattern + "\\z'", decl[0]
+    # r5 (r4 pass A4): the pattern cannot see the calendar (2026-02-30), so both consumers apply it through the
+    # same Test-CodexFetchedAtStamp, whose text is identical in the two scripts, and call it at their check site.
+    def function_text(source):
+        start = source.index("function Test-CodexFetchedAtStamp(")
+        return source[start:source.index("\n}", start) + 2]
+    assert function_text(launcher).replace("\r\n", "\n") == function_text(promoter).replace("\r\n", "\n")
+    assert "-not (Test-CodexFetchedAtStamp $stjText['fetchedAt'])" in launcher
+    assert "-not (Test-CodexFetchedAtStamp $stampText)" in promoter
+    assert "-cnotmatch $CODEX_FETCHED_AT_PATTERN" not in launcher.replace(function_text(launcher), "")
+    assert "-cnotmatch $CODEX_FETCHED_AT_PATTERN" not in promoter.replace(function_text(promoter), "")
     pin_path = ROOT / "tools" / "coordination" / "codex-pin.json"
     if pin_path.exists():
         stamp = json.loads(pin_path.read_text(encoding="utf-8")).get("modelsFetchedAt")
@@ -5138,6 +5315,36 @@ def test_codex_pin_promoter_bounded_step_bounds_the_stdin_write_itself(tmp_path)
     assert elapsed < 25, elapsed
 
 
+_BOUNDED_DRAIN_HARNESS = r'''param([string]$Promoter, [string]$Py, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+$CLEANUP_BUDGET_SEC = 10
+function Add-Step { }
+function Stop-Promotion([int]$Code, [string]$Why) { throw "Stop-Promotion $Code $Why" }
+# The child prints its answer and exits 0 at once, but a grandchild it started holds its stdout and stderr
+# open for 6 s, past the step's 2 s deadline (and inside the 10 s cleanup budget).
+$child = 'import subprocess, sys; subprocess.Popen([sys.executable, "-c", "import time; time.sleep(6)"], stdout=sys.stdout, stderr=sys.stderr, close_fds=False); sys.stdout.write("answer"); sys.stdout.flush()'
+$run = Invoke-Bounded -Step 'held-pipes' -Exe $Py -ArgList @('-c', $child) -Cwd (Split-Path -Parent $Out) -TimeoutSec 2
+[System.IO.File]::WriteAllText($Out, ([ordered]@{ exit = $run.exit; timedOut = $run.timedOut; seconds = $run.seconds; out = $run.out } | ConvertTo-Json -Compress))
+'''
+
+
+def test_codex_pin_promoter_bounded_step_drains_its_output_inside_the_one_deadline(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A1, Promote-CodexPin.ps1:175): after a child exited in time, the
+    # stream drain got a FRESH 10 s cleanup budget, so output a grandchild held open past the step deadline was
+    # accepted as an in-time exit 0. The drain now gets only what is left of the one deadline: a result that
+    # completes after it is timedOut with no exit code.
+    harness = tmp_path / "bounded-drain-harness.ps1"; harness.write_text(_BOUNDED_DRAIN_HARNESS, encoding="utf-8")
+    out = tmp_path / "bounded-drain.json"
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Promoter", str(PROMOTER),
+                        "-Py", sys.executable, "-Out", str(out)], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    run = json.loads(out.read_text(encoding="utf-8"))
+    assert run["timedOut"] is True and run["exit"] is None, run
+
+
 @pytest.mark.parametrize("tiers", ["SOL", "a" * 33, "sol,lu na", ",".join("t%d" % i for i in range(33))])
 def test_codex_pin_promoter_refuses_a_tier_list_outside_the_resolver_grammar(tmp_path, tiers):
     # r2b pass 2 A2: the tiers travel as ONE --tiers argument, so the list is bounded (at most 32 names
@@ -5292,6 +5499,57 @@ def test_codex_pin_promoter_refuses_when_its_evidence_cannot_be_written(tmp_path
     assert not list(tmp_path.glob("codex-pin.json.tmp*")), "the staged pin is removed"
 
 
+_PIN_MOVE = "Move-Item -LiteralPath $tmp -Destination $PinFile -Force"
+# Opens promotion.json for read with read sharing only, as a reader of the evidence would, so every later
+# write of that file fails until the promoter exits.
+_HOLD_EVIDENCE = ("$script:heldEvidence = [System.IO.File]::Open((Join-Path $evidence.evidenceDir 'promotion.json'), "
+                  "[System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)")
+
+
+def _promoter_copy_with(tmp_path, replacement):
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    text = PROMOTER.read_text(encoding="utf-8")
+    assert text.count(_PIN_MOVE) == 1, "the pin publication changed shape; update this seam"
+    (copy_dir / PROMOTER.name).write_text(text.replace(_PIN_MOVE, replacement), encoding="utf-8")
+    shutil.copyfile(ROOT / "tools" / "coordination" / "resolve-codex-tier.py", copy_dir / "resolve-codex-tier.py")
+    return copy_dir / PROMOTER.name
+
+
+def test_codex_pin_promoter_evidence_never_says_promoted_for_a_pin_it_did_not_publish(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A3, Promote-CodexPin.ps1:604/:229): the evidence was written as
+    # PROMOTED / exitCode 0 BEFORE the move. When the move then failed and a reader held promotion.json, the
+    # REFUSED rewrite failed silently, so durable PROMOTED evidence stood beside exit 16 and the old pin. The
+    # pre-publication write now says PUBLISHING with no exit code, and a refusal whose rewrite fails says so.
+    old_pin = tmp_path / "codex-pin.json"; old_pin.write_text('{"version":"old"}', encoding="utf-8")
+    promoter = _promoter_copy_with(tmp_path, _HOLD_EVIDENCE + "; throw 'fixture: the pin destination is locked'")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=old_pin, promoter=promoter)
+    assert code == 16, log
+    assert pin.read_text(encoding="utf-8") == '{"version":"old"}', "the old pin is untouched"
+    assert "PROMOTED" not in (ev["result"] or "") and ev["exitCode"] != 0, (ev["result"], ev["exitCode"])
+    assert ev["result"].startswith("PUBLISHING") and ev["exitCode"] is None, (ev["result"], ev["exitCode"])
+    assert "evidence rewrite failed" in log, log
+
+
+def test_codex_pin_promoter_refuses_when_its_final_evidence_cannot_be_written(tmp_path):
+    # r5 (r4 pass A3 fix plan): after a successful move the evidence is rewritten as PROMOTED / exitCode 0; when
+    # that final rewrite fails the run is exit 16 naming the published pin, never a silent exit 0 whose
+    # evidence still says PUBLISHING.
+    promoter = _promoter_copy_with(tmp_path, _PIN_MOVE + "; " + _HOLD_EVIDENCE)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=promoter)
+    assert code == 16, log
+    assert pin.exists(), "the pin was published before the final rewrite"
+    assert ev["result"].startswith("PUBLISHING") and ev["exitCode"] is None, (ev["result"], ev["exitCode"])
+    assert "final evidence write failed" in log and str(pin) in log, log
+
+
+def test_codex_pin_promoter_success_evidence_says_promoted_after_publication(tmp_path):
+    # r5 control for the two tests above: an unobstructed promotion ends with PROMOTED / exitCode 0 on disk.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny")
+    assert code == 0, log
+    assert ev["result"].startswith("PROMOTED") and ev["exitCode"] == 0, (ev["result"], ev["exitCode"])
+    assert pin.exists()
+
+
 @pytest.mark.parametrize("exec_exit,cls", [("77", "EXEC_TIMED_OUT"), ("3", "EXEC_EXIT_NONZERO")])
 def test_codex_pin_promoter_refuses_an_exec_probe_that_did_not_finish_cleanly(tmp_path, exec_exit, cls):
     # r4 (r2b pass 3 A9): the exec probe was classified from its transcript alone, so a CLI that printed a
@@ -5390,6 +5648,28 @@ def test_codex_lane_resolver_call_is_bounded_by_the_lane_deadline(fixture_tree):
     assert "timed out" in q["failure"], q["failure"]
     assert q["resolvedModel"] == "unknown"
     assert elapsed < 90, elapsed
+
+
+def test_codex_lane_resolver_result_must_drain_inside_the_resolver_deadline(fixture_tree):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A1, Invoke-Lane.ps1:393): after the resolver exited in time, its
+    # output drain got a FRESH 5 s, so a valid result whose pipe a grandchild held open past the resolver
+    # deadline was still accepted. With the deadline cut to 6 s, the resolver prints a valid result, leaves a
+    # grandchild holding its pipes until ~6.5 s, and exits at ~3 s: the result completes after the deadline and
+    # is refused as a typed timeout.
+    needle = "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000"
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=lambda text: text.replace(needle, "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 6000"))
+    assert "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 6000" in (fixture_tree["root"] / "Invoke-Lane.ps1").read_text(encoding="utf-8")
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    result = json.dumps({"ok": True, "tier": "sol", "resolvedModel": "gpt-6.2-sol", "fetchedAt": stamp, "clientVersion": None})
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text(
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6.5)'], stdout=sys.stdout, stderr=sys.stderr, close_fds=False)\n"
+        "sys.stdout.write(%r)\nsys.stdout.flush()\ntime.sleep(3)\n" % result, encoding="utf-8")
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or ""), (q.get("failure"), r.stdout, r.stderr)
+    assert "timed out" in q["failure"], q["failure"]
+    assert q["resolvedModel"] == "unknown"
 
 
 def test_claude_lane_receipt_carries_a_null_codex_exe(fixture_tree):

@@ -99,7 +99,15 @@ $CODEX_PIN_VERSION_PATTERN = '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z'
 $MAX_TIMEOUT_SEC = 86400
 # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A3): resolve-codex-tier.py's FETCHED_AT_RE (RFC 3339), the
 # one stamp grammar the resolver, this promoter and Invoke-Lane.ps1 share; a test keeps the three equal.
-$CODEX_FETCHED_AT_PATTERN = '\A[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})\z'
+$CODEX_FETCHED_AT_PATTERN = '\A[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])[Tt ](?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\z'
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A4): the pattern bounds every field, and this check adds what a
+# pattern cannot see: the day must exist in its month (no 2026-02-30) in a year >= 1. Together they accept
+# exactly what the resolver's FETCHED_AT_RE plus datetime.fromisoformat accept. Identical text in both consumers.
+function Test-CodexFetchedAtStamp([string]$Text) {
+    if ($Text -cnotmatch $CODEX_FETCHED_AT_PATTERN) { return $false }
+    $year = [int]$Text.Substring(0, 4); $month = [int]$Text.Substring(5, 2); $day = [int]$Text.Substring(8, 2)
+    return ($year -ge 1 -and $day -le [DateTime]::DaysInMonth($year, $month))
+}
 # codex-exec-health.ps1 classification rule (hub tool, CODEX-KEY-EXEC-PREFLIGHT-1).
 $EXEC_OK_PATTERN = '(?m)^[ \t]*(?:succeeded in \d+ms|exited (?!-1 in 0ms)-?\d+ in \d+ms)'
 $EXEC_REJECTED_PATTERN = '(?m)^.*(?:Failed to create unified exec process|setup refresh had errors|CreateProcess \{ message: "Rejected).*$'
@@ -162,6 +170,15 @@ function Invoke-Bounded {
     $leftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
     if (-not $timedOut) { $timedOut = -not ($leftMs -gt 0 -and $p.WaitForExit($leftMs)) }
     if (-not $timedOut -and $sw.ElapsedMilliseconds -gt $deadlineMs) { $timedOut = $true }
+    # r5 (r4 pass A1, :175): a child that exited in time has not yet ANSWERED in time. Its output drain gets only
+    # what is left of the same deadline (the cleanup budget below is for a killed or late child, never a fresh
+    # allowance for a result), so output a grandchild held open past the deadline is timedOut, no exit code.
+    if (-not $timedOut) {
+        $answerLeftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
+        $answered = $false
+        try { $answered = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $answerLeftMs) } catch { $answered = $true }
+        if (-not $answered -or $sw.ElapsedMilliseconds -gt $deadlineMs) { $timedOut = $true }
+    }
     $killError = $null
     if ($timedOut -and -not $p.HasExited) { try { $p.Kill($true) } catch { $killError = $_.Exception.Message } }
     # Bounded cleanup: the post-kill exit wait has its own deadline, the stream drains get what is
@@ -226,7 +243,11 @@ function Write-Evidence {
 
 function Stop-Promotion([int]$Code, [string]$Why) {
     $evidence.result = "REFUSED: $Why"; $evidence.exitCode = $Code
-    [void](Write-Evidence)
+    # r5 (r4 pass A3, :229): a refusal whose evidence rewrite fails says so, instead of leaving whatever an
+    # earlier write put in promotion.json to stand unremarked (only once the evidence dir is in use).
+    if (-not (Write-Evidence) -and $evidence.Contains('evidenceDir') -and $evidence.evidenceDir) {
+        Write-Host "[promote-codex-pin] evidence rewrite failed: promotion.json does not record this refusal (exit $Code)"
+    }
     Write-Host "[promote-codex-pin] REFUSED exit $Code -- $Why"
     exit $Code
 }
@@ -500,7 +521,7 @@ if ($Model) {
                 foreach ($stray in @('tier', 'error', 'cache')) { if ($root.ContainsKey($stray)) { throw "a success result carries '$stray'" } }
                 if (-not $root.ContainsKey('tiers') -or $root['tiers'].ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { throw 'tiers is not a JSON array' }
                 $stampText = Get-StrictText $root 'fetchedAt'
-                if ($null -eq $stampText -or $stampText -cnotmatch $CODEX_FETCHED_AT_PATTERN) { throw 'fetchedAt is not an RFC 3339 catalogue stamp' }
+                if ($null -eq $stampText -or -not (Test-CodexFetchedAtStamp $stampText)) { throw 'fetchedAt is not an RFC 3339 catalogue stamp' }
                 [void](Get-StrictText $root 'clientVersion' -AllowNull)
                 $modelsFetchedAt = $stampText
                 foreach ($entry in $root['tiers'].EnumerateArray()) {
@@ -627,7 +648,12 @@ try {
 # r4 (r2b pass 3 A8): the evidence the pin names (promotionEvidence) is written BEFORE the pin is published.
 # A failed write used to print a line and still exit 0 with a pin pointing at nothing; now it is exit 16
 # and no pin is written. A failed move afterwards rewrites the evidence as REFUSED (exit 16).
-$evidence.result = "PROMOTED codex $Version ($chosen sandbox, models: $(@($probeModels) -join ', ')) -> $PinFile"; $evidence.exitCode = 0
+# r5 (r4 pass A3, :604): that pre-publication write said PROMOTED / exitCode 0 before the move, so a failed move
+# whose REFUSED rewrite also failed (a reader held promotion.json) left durable PROMOTED evidence beside exit 16,
+# and a reader could see the success before it happened. It now says PUBLISHING with no exit code; only after
+# the move is the evidence PROMOTED / 0, and a failed final rewrite is exit 16 naming the published pin.
+$promotedText = "PROMOTED codex $Version ($chosen sandbox, models: $(@($probeModels) -join ', ')) -> $PinFile"
+$evidence.result = "PUBLISHING codex $Version ($chosen sandbox, models: $(@($probeModels) -join ', ')) -> $PinFile"; $evidence.exitCode = $null
 if (-not (Write-Evidence)) {
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     Stop-Promotion 16 "evidence write failed ($evidencePath); no pin written"
@@ -637,6 +663,11 @@ try {
 } catch {
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     Stop-Promotion 16 "pin write failed: $($_.Exception.Message)"
+}
+$evidence.result = $promotedText; $evidence.exitCode = 0
+if (-not (Write-Evidence)) {
+    Write-Host "[promote-codex-pin] REFUSED exit 16 -- final evidence write failed ($evidencePath still says PUBLISHING); the pin IS published at $PinFile"
+    exit 16
 }
 Write-Host "[promote-codex-pin] PROMOTED codex $Version ($chosen sandbox); models $(@($probeModels) -join ', '); pin $PinFile; evidence $evidencePath"
 exit 0

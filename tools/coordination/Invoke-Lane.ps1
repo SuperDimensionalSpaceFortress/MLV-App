@@ -332,7 +332,15 @@ $LANE_NO_BACKGROUND_HOOK = Join-Path $PSScriptRoot 'lane-no-background.py'
 $RESOLVE_CODEX_TIER_SCRIPT = Join-Path $PSScriptRoot 'resolve-codex-tier.py'
 # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A3): resolve-codex-tier.py's FETCHED_AT_RE (RFC 3339), the
 # one stamp grammar the resolver, this launcher and Promote-CodexPin.ps1 share; a test keeps the three equal.
-$CODEX_FETCHED_AT_PATTERN = '\A[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})\z'
+$CODEX_FETCHED_AT_PATTERN = '\A[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])[Tt ](?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\z'
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A4): the pattern bounds every field, and this check adds what a
+# pattern cannot see: the day must exist in its month (no 2026-02-30) in a year >= 1. Together they accept
+# exactly what the resolver's FETCHED_AT_RE plus datetime.fromisoformat accept. Identical text in both consumers.
+function Test-CodexFetchedAtStamp([string]$Text) {
+    if ($Text -cnotmatch $CODEX_FETCHED_AT_PATTERN) { return $false }
+    $year = [int]$Text.Substring(0, 4); $month = [int]$Text.Substring(5, 2); $day = [int]$Text.Substring(8, 2)
+    return ($year -ge 1 -and $day -le [DateTime]::DaysInMonth($year, $month))
+}
 
 # LANE-MODEL-CURRENCY-1: resolves a codex-engine lane's TIER (e.g. 'sol') to the current
 # highest-version slug via resolve-codex-tier.py, which reads live from
@@ -388,11 +396,14 @@ function Resolve-CodexModelTier {
         [void]$resolverProc.WaitForExit(5000)
         throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out after $([math]::Round($TimeoutMs / 1000.0, 1)) s"
     }
-    # A grandchild holding the pipes must not turn the bounded wait into an unbounded drain.
+    # A grandchild holding the pipes must not turn the bounded wait into an unbounded drain. r5 (r4 pass A1): the
+    # drain gets only what is LEFT of the one deadline, never a fresh allowance, and a result that completes after
+    # the deadline is refused like a late exit: a usable result must arrive before the deadline.
     $resolverDrained = $false
-    try { $resolverDrained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($resolverStdout, $resolverStderr), 5000) } catch { $resolverDrained = $false }
-    if (-not $resolverDrained) {
-        throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out draining its output (a child held the pipes)"
+    $resolverDrainMs = [int][math]::Max(0, $TimeoutMs - $resolverClock.ElapsedMilliseconds)
+    try { $resolverDrained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($resolverStdout, $resolverStderr), $resolverDrainMs) } catch { $resolverDrained = $false }
+    if (-not $resolverDrained -or $resolverClock.ElapsedMilliseconds -gt $TimeoutMs) {
+        throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out draining its output after $([math]::Round($TimeoutMs / 1000.0, 1)) s (a child held the pipes)"
     }
     $resolverExit = $resolverProc.ExitCode
     $resolverOutputText = [string]$resolverStdout.Result
@@ -487,7 +498,7 @@ function Resolve-CodexModelTier {
     if ($stjModel -cnotmatch ('\Agpt-[0-9]+(?:\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
         throw "codex-tier-resolution-failed: tier '$Tier' produced a resolvedModel that is not a gpt-<version>-$Tier slug"
     }
-    if ($stjText['fetchedAt'] -cnotmatch $CODEX_FETCHED_AT_PATTERN) {
+    if (-not (Test-CodexFetchedAtStamp $stjText['fetchedAt'])) {
         throw "codex-tier-resolution-failed: tier '$Tier' produced a fetchedAt that is not an RFC 3339 catalogue stamp"
     }
     return [pscustomobject]@{
@@ -561,7 +572,8 @@ function Get-CodexMcpDisableArgs {
                 if (-not $pipe.Eof -and $null -eq $pipe.Task) { $pipe.Task = $pipe.Reader.ReadAsync($pipe.Buf, 0, $pipe.Buf.Length) }
             }
             $listExited = $listProc.HasExited
-            if ($listExited -and $pipes[0].Eof -and $pipes[1].Eof) { break }
+            # r5 (r4 pass A1 sibling :563): the deadline is checked BEFORE the success break, so an exit and EOF
+            # that land after it (the loop was descheduled, or a descendant held the pipe until then) are refused.
             if ($probeSw.ElapsedMilliseconds -ge $probeBudgetMs) {
                 if (-not $listExited) {
                     try { $listProc.Kill($true) } catch { }
@@ -569,6 +581,7 @@ function Get-CodexMcpDisableArgs {
                 }
                 throw "codex-mcp-list-unreadable: output streams did not close within $TimeoutMs ms (a descendant may hold the pipe)"
             }
+            if ($listExited -and $pipes[0].Eof -and $pipes[1].Eof) { break }
             $pending = @($pipes | Where-Object { -not $_.Eof -and $null -ne $_.Task } | ForEach-Object { $_.Task })
             $napMs = [int][math]::Max(1, [math]::Min(25, $probeBudgetMs - $probeSw.ElapsedMilliseconds))
             if ($pending.Count -gt 0) { [void][System.Threading.Tasks.Task]::WaitAny([System.Threading.Tasks.Task[]]$pending, $napMs) }
@@ -673,7 +686,12 @@ function Get-CodexCliVersion {
             try { $vProc.Kill($true) } catch { }
             return $null
         }
-        $vProc.WaitForExit()
+        # r5 (r4 pass A1 siblings :670/:676): no unbounded WaitForExit() or .Result after the exit. The output
+        # drain gets only what is left of $TimeoutMs, and an answer that completes after it is no answer.
+        $vDrainMs = [int][math]::Max(0, $TimeoutMs - $vSw.ElapsedMilliseconds)
+        $vDrained = $false
+        try { $vDrained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($vOut, $vErr), $vDrainMs) } catch { $vDrained = $false }
+        if (-not $vDrained -or $vSw.ElapsedMilliseconds -gt $TimeoutMs) { return $null }
         if ($vProc.ExitCode -ne 0) { return $null }
         if ($vOut.Result -match '(?m)^codex-cli\s+(\S+)\s*$') { return $Matches[1] }
         return $null
