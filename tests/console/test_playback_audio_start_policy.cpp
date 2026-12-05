@@ -13,6 +13,7 @@
 #include <QString>
 #include <QTextStream>
 
+#include <cstdint>
 #include <limits>
 #include <string>
 
@@ -203,4 +204,110 @@ TEST(PlaybackAudioStartWiring, PlayPostsThePrepareAndTheAudioObjectLivesOnItsOwn
     const QString open = bodyBetween(audio, QStringLiteral("    bool open( double primeMs ) override"),
                                      QStringLiteral("    void close() override"));
     ASSERT_TRUE(open.contains(QStringLiteral("m_gate.reset( new PlaybackAudioGate(")));
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r7, adversary pass 16 A2 on 80f4a523: the GUI never takes the report mutex with an unbounded lock.
+// The watch of a resync's ticket is registered by the audio worker with the ticket's own note (one lock the worker already takes),
+// so a GUI release that ran before the worker processed the ticket (a stop forgot the resync) must leave no watch behind.
+TEST(PlaybackAudioStartSession, R7P16A2a_AReleaseBeforeTheWorkerWatchesLeavesNoWatch)
+{
+    using playback_audio_start::SyncOutcomeLog;
+    SyncOutcomeLog log;
+    const std::uint64_t later = 2 * SyncOutcomeLog::kCapacity;
+    log.release(5);        // the GUI forgot the resync before the worker reached its ticket
+    log.watch(5);          // the worker: watch then note, under one lock
+    log.note(5, true);
+    for (std::uint64_t t = 6; t < 6 + later; ++t) log.note(t, true);
+    ASSERT_TRUE(log.outcome(5) == SyncOutcomeLog::Outcome::NotLanded);   // nothing kept it (no leaked watch)
+    // the control: a watch registered with the note keeps the outcome however many tickets pass, until its release
+    const std::uint64_t kept = 6 + later;
+    log.watch(kept);
+    log.note(kept, true);
+    for (std::uint64_t t = kept + 1; t < kept + 1 + later; ++t) log.note(t, true);
+    ASSERT_TRUE(log.outcome(kept) == SyncOutcomeLog::Outcome::Landed);
+    log.release(kept);
+    ASSERT_TRUE(log.outcome(kept) == SyncOutcomeLog::Outcome::NotLanded);
+    // a release of a ticket already noted unwatched leaves nothing behind for a later watch
+    log.release(7);
+    const std::uint64_t again = kept + later + 3;
+    log.watch(again);
+    log.note(again, true);
+    for (std::uint64_t t = again + 1; t < again + 1 + later; ++t) log.note(t, true);
+    ASSERT_TRUE(log.outcome(again) == SyncOutcomeLog::Outcome::Landed);
+    log.release(again);
+}
+
+// r7, pass 16 A2: a GUI release that cannot take the report lock within its bound is kept and applied, in order, by the next one
+// that can; a busy lock never blocks the GUI.
+TEST(PlaybackAudioStartSession, R7P16A2b_AGuiReleaseNeverWaitsOnABusyReportLock)
+{
+    using playback_audio_start::SyncOutcomeLog;
+    SyncOutcomeLog log;
+    playback_audio_start::DeferredReleases releases;
+    log.watch(1);
+    log.note(1, true);
+    log.watch(2);
+    log.note(2, true);
+    bool busy = true;
+    int tries = 0;
+    int unlocks = 0;
+    auto tryLock = [&]() { ++tries; return !busy; };
+    auto unlock = [&]() { ++unlocks; };
+    ASSERT_FALSE(releases.release(log, 1, tryLock, unlock));   // the worker holds the lock: kept, never waited on
+    ASSERT_EQ(1u, releases.pending());
+    ASSERT_EQ(0, unlocks);
+    busy = false;
+    ASSERT_TRUE(releases.release(log, 2, tryLock, unlock));
+    ASSERT_EQ(0u, releases.pending());
+    ASSERT_EQ(1, unlocks);
+    ASSERT_EQ(2, tries);
+    for (std::uint64_t t = 3; t < 3 + 2 * SyncOutcomeLog::kCapacity; ++t) log.note(t, true);
+    ASSERT_TRUE(log.outcome(1) == SyncOutcomeLog::Outcome::NotLanded);   // both released
+    ASSERT_TRUE(log.outcome(2) == SyncOutcomeLog::Outcome::NotLanded);
+}
+
+// r7, pass 16 A2 (siblings clearStartReport / storeReport): the GUI's clear of the Play's start report takes no lock at all; the
+// worker's next store (or a read) applies it first, so the new Play's first start is the one kept.
+TEST(PlaybackAudioStartSession, R7P16A2c_TheStartReportClearTakesNoLock)
+{
+    struct Report
+    {
+        bool valid = false;
+        int frame = 0;
+    };
+    playback_audio_start::FirstReportSlot<Report> slot;
+    slot.store(Report { true, 1 });
+    slot.store(Report { true, 2 });
+    ASSERT_EQ(1, slot.read().frame);        // a later re-sync keeps the Play's first start
+    slot.requestClear();                    // the GUI: lock-free
+    ASSERT_FALSE(slot.read().valid);
+    slot.store(Report { true, 3 });
+    slot.requestClear();
+    slot.store(Report { true, 4 });         // the worker applies the clear before it stores
+    ASSERT_EQ(4, slot.read().frame);
+}
+
+// r7, pass 16 A2 wiring: no GUI-thread entry of AudioPlayback takes m_reportMutex with a blocking lock (the watch moved to the
+// worker's note; release, the start report read and the legacy store are bounded; the clear takes no lock), and MainWindow no
+// longer watches a ticket itself: it asks syncAndPlay to have the worker watch it.
+TEST(PlaybackAudioStartSession, R7P16A2d_NoGuiEntryBlocksOnTheReportMutex)
+{
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    ASSERT_FALSE(audio.contains(QStringLiteral("void AudioPlayback::watchSyncOutcome")));
+    const struct { const char *from; const char *to; } guiEntries[] = {
+        { "void AudioPlayback::releaseSyncOutcome", "AudioPlayback::LandedSync AudioPlayback::landedSync" },
+        { "void AudioPlayback::noteLegacyStart", "void AudioPlayback::storeReport" },
+        { "void AudioPlayback::clearStartReport", "AudioPlayback::StartReport AudioPlayback::startReport" },
+        { "AudioPlayback::StartReport AudioPlayback::startReport", "\n}\n" },
+    };
+    for (const auto &entry : guiEntries)
+    {
+        const QString body = bodyBetween(audio, QString::fromLatin1(entry.from), QString::fromLatin1(entry.to));
+        ASSERT_FALSE(body.isEmpty());
+        ASSERT_FALSE(body.contains(QStringLiteral("QMutexLocker")));
+        ASSERT_FALSE(body.contains(QStringLiteral("m_reportMutex.lock(")));
+    }
+    const QString mainWindow = sourceFile("platform/qt/MainWindow.cpp");
+    ASSERT_FALSE(mainWindow.contains(QStringLiteral("watchSyncOutcome(")));
+    ASSERT_TRUE(mainWindow.contains(QStringLiteral("m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );")));
 }
