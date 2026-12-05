@@ -37282,12 +37282,21 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
 //Draw the frame when render thread is ready
 void MainWindow::refreshBadFrameIndicators( bool force )
 {
+    // r5 (luna A1): every status-bar write of this indicator goes through the one decision, which writes only a bar that
+    // is empty or shows the indicator's own text; another notice on screen is never replaced or cleared.
+    const auto applyIndicatorStatus = [this]( const QString &newText ) {
+        switch( BadFramePlaybackPolicy::statusBarAction( statusBar()->currentMessage(), m_badFrameStatusText, newText ) )
+        {
+        case BadFramePlaybackPolicy::StatusBarAction::Show: statusBar()->showMessage( newText, 0 ); break;
+        case BadFramePlaybackPolicy::StatusBarAction::Clear: statusBar()->clearMessage(); break;
+        case BadFramePlaybackPolicy::StatusBarAction::Leave: break;
+        }
+    };
     if( !m_pMlvObject || !m_fileLoaded )
     {
         // r1 adversary A13: no clip (closed session, new session): the strip and this indicator's text go away.
         if( m_badFrameTickStrip ) m_badFrameTickStrip->hide();
-        if( !m_badFrameStatusText.isEmpty() && statusBar()->currentMessage() == m_badFrameStatusText )
-            statusBar()->clearMessage();
+        applyIndicatorStatus( QString() );
         m_badFrameStatusText.clear();
         m_badFrameIndicatorClipGeneration = ~0ull;
         return;
@@ -37321,8 +37330,7 @@ void MainWindow::refreshBadFrameIndicators( bool force )
     {
         // r1 adversary A13: a timed notice that replaced this text and then expired leaves the bar empty; show the
         // indicator again (another notice still on screen is left alone).
-        if( !m_badFrameStatusText.isEmpty() && statusBar()->currentMessage().isEmpty() )
-            statusBar()->showMessage( m_badFrameStatusText, 0 );
+        applyIndicatorStatus( m_badFrameStatusText );
         return;
     }
     const bool countChanged = badCount != m_badFrameIndicatorCount;
@@ -37365,15 +37373,9 @@ void MainWindow::refreshBadFrameIndicators( bool force )
         static_cast<uint64_t>( qMax( 0, total ) ) );
     if( text != m_badFrameStatusText )
     {
-        // Only this indicator's own text is replaced or cleared; another notice in the bar is left alone.
-        if( text.isEmpty() )
-        {
-            if( statusBar()->currentMessage() == m_badFrameStatusText ) statusBar()->clearMessage();
-        }
-        else
-        {
-            statusBar()->showMessage( text, 0 );
-        }
+        // Only this indicator's own text is replaced or cleared; another notice in the bar is left alone (r5 luna A1:
+        // a changed text waits for it, and the reshow above shows it once that notice expires).
+        applyIndicatorStatus( text );
         m_badFrameStatusText = text;
     }
 }

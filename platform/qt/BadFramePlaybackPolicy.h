@@ -125,11 +125,14 @@ enum class StatusBarAction
     Clear
 };
 
+// r5 (luna A1): the indicator writes only a bar that is empty or shows its own text. Another notice on screen (the
+// 4000 ms conform audio-muted notice, the GPU device-loss notice) is left alone; the unchanged-state reshow puts the
+// indicator's text back on the first refresh after that notice expires.
 inline StatusBarAction statusBarAction( const QString &current, const QString &ownText, const QString &newText )
 {
-    if( newText.isEmpty() )
-        return !ownText.isEmpty() && current == ownText ? StatusBarAction::Clear : StatusBarAction::Leave;
-    if( newText == ownText ) return current.isEmpty() ? StatusBarAction::Show : StatusBarAction::Leave;
+    const bool barShowsOwn = !ownText.isEmpty() && current == ownText;
+    if( newText.isEmpty() ) return barShowsOwn ? StatusBarAction::Clear : StatusBarAction::Leave;
+    if( !( current.isEmpty() || barShowsOwn ) || current == newText ) return StatusBarAction::Leave;
     return StatusBarAction::Show;
 }
 
