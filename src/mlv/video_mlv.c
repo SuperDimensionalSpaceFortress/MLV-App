@@ -3378,6 +3378,8 @@ typedef struct
  * frame; a gap is filled only when its timestamps agree, so the bound is a memory cap, not evidence). */
 #define MLV_WALK_MAX_PLACEHOLDER_GAP 65536u
 
+static int mlv_vidf_fields_continue_recording(const mlv_vidf_hdr_t * hdr, const mlv_resync_context_t * ctx);
+
 static int mlv_vidf_continues_recording(FILE * file, uint64_t pos, const mlv_resync_context_t * ctx)
 {
     if (!ctx) return 0;
@@ -3385,6 +3387,26 @@ static int mlv_vidf_continues_recording(FILE * file, uint64_t pos, const mlv_res
     file_set_pos(file, pos, SEEK_SET);
     if (fread(&hdr, sizeof(hdr), 1, file) != 1) return 0;
     if (memcmp(hdr.blockType, "VIDF", 4) != 0) return 0;
+    return mlv_vidf_fields_continue_recording(&hdr, ctx);
+}
+
+/* r5 (luna A1 on 6a020734): a block of an unknown, well-formed type that is laid out as a VIDF continuing the
+ * recording (its size holds a VIDF header and frameSpace, and its frame number and timestamp follow the last good
+ * frame, or it is an early frame before any) is a VIDF whose type tag alone was damaged: a lost frame, not a newer
+ * writer's block. Moves the file position. */
+static int mlv_block_is_retagged_vidf(FILE * file, uint64_t pos, uint32_t size, const mlv_resync_context_t * ctx)
+{
+    if (!ctx || size < sizeof(mlv_vidf_hdr_t)) return 0;
+    mlv_vidf_hdr_t hdr;
+    file_set_pos(file, pos, SEEK_SET);
+    if (fread(&hdr, sizeof(hdr), 1, file) != 1) return 0;
+    if (hdr.frameSpace > size - sizeof(mlv_vidf_hdr_t)) return 0;
+    return mlv_vidf_fields_continue_recording(&hdr, ctx);
+}
+
+static int mlv_vidf_fields_continue_recording(const mlv_vidf_hdr_t * hdr_in, const mlv_resync_context_t * ctx)
+{
+    const mlv_vidf_hdr_t hdr = *hdr_in;
     /* r1 pass-2 A2: before the first good VIDF there is no context; a recording's frames are numbered from 0, so an
      * early frame number is what a real first-surviving frame looks like. */
     if (!ctx->valid) return ctx->no_vidf_yet && hdr.frameNumber <= 256u;
@@ -12637,6 +12659,25 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             if (block_damaged
                 && mlv_block_is_unknown_wellformed(video->file[i], block_start, file_size, &unknown_size))
             {
+                /* r5 (luna A1 on 6a020734): a VIDF whose type tag alone was damaged is skipped by its size like any
+                 * unknown block, but as damage, so the next VIDF's frame-number gap places it (a placeholder) and
+                 * every later frame keeps its index. */
+                mlv_resync_context_t retag_ctx;
+                memset(&retag_ctx, 0, sizeof(retag_ctx));
+                retag_ctx.no_vidf_yet = !walk_last_vidf_valid && video_frames == 0;
+                if (walk_last_vidf_valid && video->MLVI.sourceFpsNom > 0 && video->MLVI.sourceFpsDenom > 0)
+                {
+                    retag_ctx.valid = 1;
+                    retag_ctx.frame_number = video->video_index[walk_last_vidf_entry].frame_number;
+                    retag_ctx.timestamp = video->video_index[walk_last_vidf_entry].frame_time;
+                    retag_ctx.period_us = 1000000.0 * (double)video->MLVI.sourceFpsDenom
+                                          / (double)video->MLVI.sourceFpsNom;
+                }
+                if (mlv_block_is_retagged_vidf(video->file[i], block_start, unknown_size, &retag_ctx))
+                {
+                    ++video->index_damage_regions;
+                    walk_damage_since_vidf = 1;
+                }
                 file_set_pos(video->file[i], block_start + unknown_size, SEEK_SET);
                 continue;
             }
