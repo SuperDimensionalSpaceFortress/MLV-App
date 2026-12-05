@@ -72,8 +72,7 @@ template <typename IsKnownBad, typename Resolve>
 inline bool nextBadFrameRedraw( int64_t *redraws, uint64_t frames, int64_t rendered, IsKnownBad isKnownBad,
                                 Resolve resolve, int64_t *substituteOut )
 {
-    (void)frames;   // RED: the r2 fixed cap, the mutation G7 describes; the GREEN commit takes heldFrameStepBound
-    if( !redraws || *redraws >= 64 ) return false;
+    if( !redraws || *redraws >= heldFrameStepBound( frames ) ) return false;
     if( !isKnownBad( rendered ) ) return false;
     const int64_t substitute = resolve();
     if( substitute == rendered ) return false;

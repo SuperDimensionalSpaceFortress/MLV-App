@@ -5897,17 +5897,21 @@ bad_frame_redraw:
     /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r1 adversary A3: this draw's own decode found the source frame bad (it
      * was UNKNOWN when resolved, so its picture is the zeroed failure image). Re-resolve and render the substitute
      * once, so a first visit to a bad frame (play or seek) shows the held frame, never black. */
-    /* r3 (r2b adversary A1): the redraw bound is the decode worker's, BadFramePlaybackPolicy::heldFrameStepBound. */
-    if( m_pMlvObject
-        && badFrameRedraws < BadFramePlaybackPolicy::heldFrameStepBound(
-               static_cast<uint64_t>( getMlvFrames( m_pMlvObject ) ) )
-        && mlvFrameIsKnownBad( m_pMlvObject, frameNumber ) )
+    /* r3 (r2b adversary A1): the redraw bound is the decode worker's, BadFramePlaybackPolicy::heldFrameStepBound.
+     * r4 (CoS G7): the whole redraw step is BadFramePlaybackPolicy::nextBadFrameRedraw, which takes that bound and
+     * counts the redraw. Console rows R4_G7_* drive it over spans longer than 64, and
+     * R4_G7_BothRenderFrameThreadSitesTakeTheOneBound pins this site and the decode worker to it in this file. */
+    if( m_pMlvObject )
     {
-        const uint32_t substitute = sourceFrameFor( slot.frameNumber );
-        if( substitute != frameNumber )
+        int64_t redrawSource = -1;
+        if( BadFramePlaybackPolicy::nextBadFrameRedraw(
+                &badFrameRedraws, static_cast<uint64_t>( getMlvFrames( m_pMlvObject ) ),
+                static_cast<int64_t>( frameNumber ),
+                [this]( int64_t f ) -> bool { return mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( f ) ) != 0; },
+                [this, &slot]() -> int64_t { return static_cast<int64_t>( sourceFrameFor( slot.frameNumber ) ); },
+                &redrawSource ) )
         {
-            ++badFrameRedraws;
-            resolvedSourceFrame = substitute;
+            resolvedSourceFrame = static_cast<uint32_t>( redrawSource );
             decodedRawFrame = nullptr;
             decodedRawFrameAlreadyReconned = false;
             goto bad_frame_redraw;
