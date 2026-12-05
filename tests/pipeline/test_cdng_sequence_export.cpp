@@ -1741,6 +1741,82 @@ TEST(CdngSequenceExport, ACleanupWaitIsBounded)
     ASSERT_TRUE(waited < 1500);
     ASSERT_EQ(std::string("new frame"), replaceTestBytes(finalPath));
 }
+
+/* r9 (adversary bfd76849 A1): whether the name `path` is in its folder; a "delete pending" name is (it answers
+ * ERROR_ACCESS_DENIED), only a missing one is not */
+static bool replaceTestNameInFolder(const char *path)
+{
+    const std::wstring w = replaceTestLongPathW(path);
+    if( w.empty() ) return true;
+    if( GetFileAttributesW(w.c_str()) != INVALID_FILE_ATTRIBUTES ) return true;
+    const DWORD error = GetLastError();
+    return error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND;
+}
+
+/* r9 (adversary bfd76849 A1): a re-export on a volume without FileDispositionInfoEx (seam 35) whose final leaf is 250
+ * characters, so the partial's leaf is at the 255-character limit; another process holds the partial open (attributes
+ * only, every sharing) until the commit returns. The removal moves the name off to a short name of its own in the folder,
+ * so the partial's name is gone at once: success is reported only with that name gone. On bfd76849 the moved name was
+ * the partial's leaf plus a suffix, past the limit, so it stayed "delete pending" and the commit still reported success. */
+TEST(CdngSequenceExport, ExportsWithoutPosixDeleteFreeALongPartialNameWhileAnotherHandleIsOpen)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QString(246, QLatin1Char('a')) + QStringLiteral(".dng"));
+    const QByteArray finalName = QFile::encodeName(finalPath);
+    replaceTestWriteFile(finalPath, "old final bytes");
+    char *partial = nullptr;
+    FILE *f = dngOpenPartial(finalName.constData(), &partial);
+    ASSERT_TRUE(f != nullptr);
+    const QByteArray partialName(partial);
+    fputs("new frame", f);
+    const std::wstring partialW = replaceTestLongPathW(partial);
+    const HANDLE held = CreateFileW(partialW.c_str(), FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_TRUE(held != INVALID_HANDLE_VALUE);
+    dngSetReplaceFailureForTesting(35);
+    const int ret = dngCommitPartial(f, partial, finalName.constData(), 0);
+    const bool partialNamed = replaceTestNameInFolder(partialName.constData());
+    CloseHandle(held);
+    ASSERT_EQ(0, ret);
+    ASSERT_TRUE(!partialNamed);
+    ASSERT_EQ(std::string("new frame"), replaceTestBytes(finalPath));
+    ASSERT_EQ(1, (int)QDir(dir.path()).entryList(QDir::Files | QDir::Hidden | QDir::System).size());
+}
+
+/* r9 (adversary bfd76849 A1): as above with an ordinary name, but the name cannot be moved off either (seam 36), so the
+ * older call leaves it "delete pending" while the other handle is open. That is never success: the frame is reported
+ * DNG_COMMIT_PARTIAL_LEFT (the final holds the new frame), and the name goes once the other handle closes. */
+TEST(CdngSequenceExport, ExportsWithoutPosixDeleteReportAPartialNameThatStaysDeletePending)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    const QByteArray finalName = QFile::encodeName(finalPath);
+    replaceTestWriteFile(finalPath, "old final bytes");
+    char *partial = nullptr;
+    FILE *f = dngOpenPartial(finalName.constData(), &partial);
+    ASSERT_TRUE(f != nullptr);
+    const QByteArray partialName(partial);
+    fputs("new frame", f);
+    const std::wstring partialW = replaceTestLongPathW(partial);
+    const HANDLE held = CreateFileW(partialW.c_str(), FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_TRUE(held != INVALID_HANDLE_VALUE);
+    dngSetReplaceFailureForTesting(36);
+    const int ret = dngCommitPartial(f, partial, finalName.constData(), 0);
+    const bool partialNamed = replaceTestNameInFolder(partialName.constData());
+    CloseHandle(held);
+    ASSERT_EQ(DNG_COMMIT_PARTIAL_LEFT, ret);
+    ASSERT_TRUE(partialNamed);
+    ASSERT_EQ(std::string("new frame"), replaceTestBytes(finalPath));
+    ASSERT_TRUE(!replaceTestNameInFolder(partialName.constData()));
+    ASSERT_EQ(1, (int)QDir(dir.path()).entryList(QDir::Files | QDir::Hidden | QDir::System).size());
+}
 #endif
 
 #ifndef Q_OS_WIN
@@ -1866,7 +1942,8 @@ QStringList helpersCalledBeforeTheirDeclaration(const QString &source, bool wind
     enum { On, Off, Unknown };
     QList<int> blocks;
     QHash<QString, int> firstCall, firstDeclaration;
-    const QRegularExpression call(QStringLiteral("\\b([A-Za-z_]\\w*)\\s*\\("));
+    /* r9 (adversary bfd76849 A2): a parenthesized name, (late)(1), is a call too */
+    const QRegularExpression call(QStringLiteral("\\b([A-Za-z_]\\w*)\\)?\\s*\\("));
     const QRegularExpression declaration(QStringLiteral("^static\\b[^=;{(]*?\\b([A-Za-z_]\\w*)\\s*\\("));
     const QStringList lines = code.split(QLatin1Char('\n'));
     bool continued = false;
@@ -1892,7 +1969,8 @@ QStringList helpersCalledBeforeTheirDeclaration(const QString &source, bool wind
         }
         continued = directive && line.endsWith(QLatin1Char('\\'));
         if( directive || blocks.contains(Off) ) continue;
-        const QRegularExpressionMatch declared = declaration.match(lines.at(n));
+        /* r9 (adversary bfd76849 A2): the trimmed line, so an indented static definition is a declaration */
+        const QRegularExpressionMatch declared = declaration.match(line);
         if( declared.hasMatch() && !firstDeclaration.contains(declared.captured(1)) )
             firstDeclaration.insert(declared.captured(1), n + 1);
         QRegularExpressionMatchIterator calls = call.globalMatch(lines.at(n));
@@ -1925,6 +2003,12 @@ TEST(CdngSequenceExport, EveryStaticHelperOfTheDngWriterIsDeclaredBeforeItsFirst
     ASSERT_EQ(1, (int)helpersCalledBeforeTheirDeclaration(forwardOnWindows + callInElse, false).size());
     const QString commented = QStringLiteral("/* late(1) */ // late(2)\n") + QStringLiteral("static int late(int x);\n");
     ASSERT_EQ(0, (int)helpersCalledBeforeTheirDeclaration(commented, false).size());
+    /* r9 (adversary bfd76849 A2): an indented static definition, and a call through a parenthesized name, are seen */
+    const QString indented = QStringLiteral("int a(void) { return late(1); }\n static int late(int x) { return x; }\n");
+    ASSERT_EQ(1, (int)helpersCalledBeforeTheirDeclaration(indented, false).size());
+    ASSERT_EQ(1, (int)helpersCalledBeforeTheirDeclaration(indented, true).size());
+    const QString parenthesized = QStringLiteral("int a(void) { return (late)(1); }\nstatic int late(int x) { return x; }\n");
+    ASSERT_EQ(1, (int)helpersCalledBeforeTheirDeclaration(parenthesized, false).size());
 
     QFile file(repo_file_path(QStringLiteral("src/dng/dng.c")));
     ASSERT_TRUE(file.open(QIODevice::ReadOnly));
