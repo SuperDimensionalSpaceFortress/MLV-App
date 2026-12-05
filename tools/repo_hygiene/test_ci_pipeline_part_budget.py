@@ -1404,6 +1404,15 @@ class PartSeedHeadSkewTests(unittest.TestCase):
             ("no defaultTestMillis", _table_text([1, 2, 3], defaultTestMillis=_DROP), False),
             ("testMillis a list", _table_text([1, 2, 3], testMillis=[]), False),
             ("no testMillis", _table_text([1, 2, 3], testMillis=_DROP), False),
+            # adversary-ff1c7b97.json A1: a test named `Values` made `.Values` read that one weight, so the
+            # Int64-max weights beside it were never checked and the part loads overflowed to Double.
+            ("adversary A1: a test named Values hides the other weights", _table_text(
+                [7], defaultTestMillis=717,
+                testMillis={"Values": 0, "Shell.A": int64_max, "Shell.B": int64_max}), False),
+            ("a test named Keys or Count", _table_text([7], testMillis={"Keys": 1, "Count": 2, "Shell.A": cap + 1}), False),
+            # adversary-ff1c7b97.json A2: an array default was flattened into the checked list.
+            ("adversary A2: an empty-list default", _table_text([7], defaultTestMillis=[]), False),
+            ("adversary A2: a one-item-list default", _table_text([7], defaultTestMillis=[1]), False),
         ]
         script = (
             "$code = [IO.File]::ReadAllText($args[0])\n"
@@ -1554,6 +1563,46 @@ class WorkflowExpressionLengthTests(unittest.TestCase):
         self.assertEqual(workflow_expressions_over_cap(at_cap.replace("a", "aa", 1)), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
         # Braces and quotes are doubled in the expression, so they count twice.
         self.assertEqual(workflow_expressions_over_cap(at_cap.replace("a", "{", 1)), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
+
+    def test_the_length_is_counted_in_utf16_units(self) -> None:
+        # adversary-ff1c7b97.json A3: GitHub's .NET parser counts UTF-16 code units; one U+1F600 is two.
+        fixed = len(github_expression("${{ x }}\n"))
+        emoji = 1000
+        text = "run: |\n  " + "\U0001F600" * emoji + "a" * (MAX_EXPRESSION_LENGTH - fixed - 2 * emoji + 1) + "${{ x }}\n"
+        self.assertEqual(workflow_expressions_over_cap(text), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
+
+    def test_every_scalar_style_and_key_form_is_measured(self) -> None:
+        # adversary-ff1c7b97.json A4: a flow scalar, a quoted key, an indentation indicator and keep chomping.
+        big = "a" * MAX_EXPRESSION_LENGTH
+        cases = (
+            ("double-quoted value", "steps:\n  - run: \"mkdir ${{ env.SOURCE_DIR }}/build # " + big + "\"\n", "line 2"),
+            ("single-quoted value", "steps:\n  - run: 'echo ${{ env.X }} " + big + "'\n", "line 2"),
+            ("plain value", "steps:\n  - run: echo ${{ env.X }} " + big + "\n", "line 2"),
+            ("plain value over two lines", "steps:\n  - run: echo ${{ env.X }}\n      " + big + "\n", "line 2"),
+            ("double-quoted key", "steps:\n  - \"run\": |\n      echo ${{ env.X }} " + big + "\n", "line 2"),
+            ("single-quoted key", "steps:\n  - 'run': |\n      echo ${{ env.X }} " + big + "\n", "line 2"),
+            ("indentation indicator", "run: |2\n    x\n  y " + big + " ${{ github.run_id }}\n", "line 1"),
+            ("a sequence item block", "args:\n  - |\n    echo ${{ env.X }} " + big + "\n", "line 2"),
+        )
+        for label, text, where in cases:
+            with self.subTest(case=label):
+                over = workflow_expressions_over_cap(text)
+                self.assertEqual(len(over), 1, over)
+                self.assertTrue(over[0].startswith(where + ": "), over)
+        # |+ keeps the trailing blank line: the value is one character longer than with |.
+        keep = "run: |+\n  x" + "a" * 20970 + " ${{ github.run_id }}\n\n"
+        self.assertEqual(workflow_expressions_over_cap(keep), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
+        self.assertEqual(workflow_expressions_over_cap(keep.replace("|+", "|", 1)), [])
+
+    def test_an_expression_ends_at_the_first_close_outside_a_quoted_string(self) -> None:
+        # adversary-ff1c7b97.json A5: `}}` inside an Actions string does not end the expression.
+        quoted = "run: |\n  # ${{ '}}${{ " + " " * MAX_EXPRESSION_LENGTH + "x }}' }}\n"
+        self.assertEqual(len(workflow_expressions_over_cap(quoted)), 1)
+        # A scalar that is one expression and nothing else is that expression, with no format() around it.
+        inner = "'" + "a" * (MAX_EXPRESSION_LENGTH - 2) + "'"
+        self.assertEqual(workflow_expressions_over_cap("run: |-\n  ${{ " + inner + " }}\n"), [])
+        self.assertEqual(github_expression("${{ " + inner + " }}"), inner)
+        self.assertEqual(workflow_expressions_over_cap("run: |-\n  ${{ " + inner + "a }}\n"), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
 
     def test_every_workflow_scalar_fits_githubs_expression_cap(self) -> None:
         workflows = sorted((plan.REPO_ROOT / ".github" / "workflows").glob("*.y*ml"))
