@@ -957,6 +957,8 @@ TEST(RawLevelsValidator, R2A15_TheBadgeClaimsOnlyWhatAMeasurementSupports)
         // with a measured white correction on record the suggestion is the measurement
         r.setRawLevelsVerdict( QStringLiteral( "b=agrees w=corrected" ) );
         r.setRawLevelsMeasuredWhite( 6000 );
+        // r3: validate records the measurement of an "agrees" too, and the badge needs it (adversary f89f0590 A2)
+        r.setRawLevelsMeasuredBlack( 2048 );
         ASSERT_TRUE( rawlevels::tooltipText( &r ) == QStringLiteral( "hand-set; data suggests 2048/6000" ) );
         // a "corrected" with no measurement on record suggests nothing
         r.setRawLevelsMeasuredWhite( -1 );
