@@ -25825,6 +25825,97 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
                     self.assertEqual((row["n"], row["applied"], row["pass"]), (1, "UNKNOWN", False), row)
                     self.assertIn(why, row["reason"], row)
 
+    # r5 (sol r4 blocker on f0f3a77e): the Windows path spellings that start with a device prefix. `\\?\` (extended length, also `\\?\UNC\server\share\`),
+    # `\\.\` (device), either slash in the two leading separators and the third (Win32 reads `//?/` and `//./` as device paths too), and the NT `\??\` form.
+    DEVICE_ROOTS = ("\\\\?\\C:\\", "\\\\?\\c:\\", "\\\\?\\UNC\\server\\share\\", "\\\\?\\unc\\server\\share\\", "\\\\.\\C:\\", "\\\\.\\UNC\\server\\share\\",
+                    "//?/C:/", "//./C:/", "\\??\\C:\\", "\\\\?\\Volume{3f2504e0-4f89-11d3-9a0c-0305e82c3301}\\", "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\")
+
+    def test_sol_r4_extended_path_table_keeps_the_reported_integer(self) -> None:
+        """r5 (sol r4 CHANGES_REQUESTED on f0f3a77e, its five-row table verbatim, then the two extended-UNC forms its class sweep reproduced): one location
+        opener, a valid Windows path, so the location declares nothing and the observed integer stands. Before r5 the location regex rejected the `?` of the
+        `\\\\?\\` prefix, the whole path was counted, and a folder named `session` or `wgl_swap_interval_actual` read as a second declaration (UNKNOWN, FAIL).
+        Driven through Get-DvPlaybackEvidence -> Get-DvCriteriaMetrics -> Test-DvCriteria with the committed swap-0 spec sol named."""
+        spec = "legs/m16-1457-native-windowed-s1-swap0.json"
+        self.assertIn(spec, self.specs_requesting(0))
+        table = ["C:\\build\\session\\MainWindow.cpp", "C:\\build\\wgl_swap_interval_actual\\MainWindow.cpp", "\\\\?\\C:\\build\\normal\\MainWindow.cpp",
+                 "\\\\?\\C:\\build\\session\\MainWindow.cpp", "\\\\?\\C:\\build\\wgl_swap_interval_actual\\MainWindow.cpp",
+                 "\\\\?\\UNC\\server\\share\\session\\MainWindow.cpp", "\\\\?\\UNC\\server\\share\\wgl_swap_interval_actual\\MainWindow.cpp"]
+        # the summary is spoofed to 1, so a PASS proves the integer came from the run log
+        rows = self.judge([(self.log(self.swap("0") + f" ({path}:34279)"), [spec], 1) for path in table])
+        for i, path in enumerate(table):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(path=path, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"], row["failures"], row["reason"]), (1, 0, True, [], None), row)
+
+    def test_a_device_prefixed_location_named_like_a_key_keeps_the_reported_integer(self) -> None:
+        """r5 (sol r4 blocker, the class): every device-prefixed root, with a folder named like each key (and `normal`), whole or with `=2`, in front of the
+        file, keeps the integer, and a bad leg (applied 1) still fails on its integer, never on UNKNOWN."""
+        paths = []
+        for root in self.DEVICE_ROOTS:
+            sep = "/" if root.startswith("//") else "\\"
+            for key in ("normal",) + self.LOCATION_KEYS:
+                paths += [f"{root}build{sep}{key}{sep}MainWindow.cpp", f"{root}my {key}=2 old{sep}MainWindow.cpp", f"{root}Program Files (x86){sep}{key}{sep}MainWindow.cpp"]
+        swap0 = self.specs_requesting(0)[:1]
+        # the summary is spoofed to the other value, so each verdict comes from the run log
+        rows = self.judge([(self.log(self.swap(applied) + f" ({path}:34279)"), swap0, 1 - int(applied)) for path in paths for applied in ("0", "1")])
+        for i, path in enumerate(paths):
+            good, bad = rows[4 * i:4 * i + 2], rows[4 * i + 2:4 * i + 4]
+            for row in good:
+                with self.subTest(path=path, applied=0, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"], row["failures"], row["reason"]), (1, 0, True, [], None), row)
+            for row in bad:
+                with self.subTest(path=path, applied=1, role=row["role"]):
+                    self.assertEqual((row["applied"], row["pass"], row["failures"]), (1, False, ["swapIntervalApplied eq 0 failed (actual 1)"]), row)
+
+    def test_a_device_prefixed_path_that_reads_two_ways_is_still_unknown(self) -> None:
+        """r5: the r4 ruling is unchanged for a device-prefixed path. A folder named like a counted key before a later ` (` (two openers) still reads two
+        ways, so the leg is UNKNOWN; a declaration before a device-prefixed location still counts."""
+        cases = []
+        for root in ("\\\\?\\C:\\", "\\\\?\\UNC\\server\\share\\", "\\\\.\\C:\\", "//?/C:/"):
+            sep = "/" if root.startswith("//") else "\\"
+            for key, why in (("session", "exactly one plain session"), ("wgl_swap_interval_actual", "more than once")):
+                for path in self.two_way_paths(key):
+                    if path.startswith("C:/"):
+                        cases.append((f" ({root}{path[3:].replace('/', sep)}:34279)", why))
+                cases += [(f" {key}=1 ({root}build{sep}normal{sep}MainWindow.cpp:34279)", why), (f" ({key}=1) ({root}build{sep}{key}{sep}MainWindow.cpp:34279)", why),
+                          (f" (note) ({key}=1 {root}build{sep}MainWindow.cpp:34279)", why)]
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(self.swap("0") + text), swap0, 0) for text, _ in cases])
+        for i, (text, why) in enumerate(cases):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(text=text, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"]), (1, "UNKNOWN", False), (text, row))
+                    self.assertIn(why, row["reason"], (text, row))
+
+    def test_generated_device_prefixed_locations_match_the_construction(self) -> None:
+        """r5 (FIX-ROUND-CLASS-SWEEP-1 item 4): differential test for the location grammar over device-prefixed roots. Each line is BUILT from a body value,
+        a device root, generated folders and, in half of them, one extra declaration before the location; the expected reading comes from the construction
+        (reads_a_counted_key_before_the_last_open, the same oracle as the rooted-path test), never from parsing the line."""
+        rng = random.Random(20261205)
+        names = self.LOCATION_KEYS + ("build", "x86", "a b", "session=2", "my session=2 old", "wgl_swap_interval_actual=1", "lib (session)",
+                                      "q(wgl_swap_interval_actual=1)", "a [session] b", "Program Files (x86)", "{guid}")
+        lines, expected = [], []
+        for i in range(200):
+            root = rng.choice(self.DEVICE_ROOTS)
+            sep = "/" if root.startswith("//") else rng.choice("/\\")
+            folders = [rng.choice(names) for _ in range(rng.randint(1, 5))]
+            value = rng.choice((0, 1, 2, 7, 2147483647))
+            extra = ""
+            if i % 2:
+                key = rng.choice(("session", "wgl_swap_interval_actual"))
+                extra = rng.choice((f" {key}=9", f" {key} = 1", f" ({key}=1)", f" ({key}=1) (note)", f" '{key}=1'", f" [{key}=1]", f" ({root}a{sep}{key}{sep}b.cpp:7) {key}=1"))
+            lines.append(self.swap(str(value)) + extra + f" ({root}{sep.join(folders)}{sep}MainWindow.cpp:{rng.randint(1, 99999)})")
+            expected.append("UNKNOWN" if extra or self.reads_a_counted_key_before_the_last_open(folders) else value)
+        # both outcomes occur, and a clean line with a counted key folder occurs, so the construction is not vacuous
+        self.assertGreater(sum(1 for want in expected if want != "UNKNOWN"), 20)
+        self.assertGreater(sum(1 for i, want in enumerate(expected) if want != "UNKNOWN" and re.search(r"\b(session|wgl_swap_interval_actual)\b", lines[i].split(" (", 1)[1])), 5)
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(line), swap0, 0) for line in lines])
+        for i, (line, want) in enumerate(zip(lines, expected)):
+            with self.subTest(line=line):
+                self.assertEqual([row["applied"] for row in rows[2 * i:2 * i + 2]], [want, want], rows[2 * i])
+                self.assertEqual([row["pass"] for row in rows[2 * i:2 * i + 2]], [want == 0] * 2, rows[2 * i])
+
     def test_a_true_second_declaration_stays_unknown_whatever_the_location(self) -> None:
         """r2 (sol r1 B1): a second declaration on the line is ambiguous in any form, in the body or in text the location cut takes, also next to a location
         whose directory is named like a key."""
