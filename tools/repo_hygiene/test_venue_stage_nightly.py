@@ -2129,11 +2129,14 @@ class BoundedProbePausedParentTests(unittest.TestCase):
                 self.assertEqual(self.bounded_answer(path, 3500), "ok=False timedOut=True value=")
                 self.assertEqual(self.bounded_answer(path, 0), "ok=True timedOut=False value=ANSWER")
 
-    def child(self, left_sec: float, after_sample_ms: int = 0, before_start_ms: int = 0, after_wait_bound_ms: int = 0, child_delay_ms: int = 0) -> tuple[str, bool]:
+    def child(self, left_sec: float, after_sample_ms: int = 0, before_start_ms: int = 0, after_wait_bound_ms: int = 0, child_delay_ms: int = 0,
+              after_line: tuple[str, int] | None = None) -> tuple[str, bool]:
         # Invoke-Child lifted with its typed not-started stop; a child that runs writes a marker (after child_delay_ms)
         with tempfile.TemporaryDirectory() as tmp:
             marker = Path(tmp) / "child-ran.txt"
             fn = self.lift(DRIVER, "Invoke-Child")
+            if after_line:
+                fn = self.inject(fn, after_line[0], after_line[1])
             if after_sample_ms:
                 fn = self.inject(fn, self.REMAIN_LINE, after_sample_ms)
             if after_wait_bound_ms:
@@ -2217,6 +2220,32 @@ class BoundedProbePausedParentTests(unittest.TestCase):
                   "$r = Invoke-Bounded { 'ANSWER' } @() 2\n"
                   "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' capCut=' + $r.capCut); [Environment]::Exit(0)\n")
         self.assertIn("BOUNDED ok=False timedOut=True capCut=True", self.run_ps(script))
+
+    def test_r3_it2_a1_a_read_error_naming_the_token_is_still_a_read_error(self) -> None:
+        # adversary A1 on 78f0d7b8: a read that fails with a path containing VENUE_READ_NOT_STARTED, the cap far away. RED on 78f0d7b8: the substring regex took
+        # it for the gate's refusal (timedOut=True capCut=True, exit 50). Fixed: only the per-call refusal text, compared exactly, is the cap's cut.
+        script = (self.PRELUDE + self.lift(DRIVER, "Invoke-Bounded") + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 60\n"
+                  "$r = Invoke-Bounded { throw \"Could not find file '\\\\h\\VENUE_READ_NOT_STARTED\\x.json'.\" } @() 5\n"
+                  "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' capCut=' + $r.capCut); [Environment]::Exit(0)\n")
+        self.assertIn("BOUNDED ok=False timedOut=False capCut=\n", self.run_ps(script).replace("\r", ""))
+
+    def test_r3_it2_a5_a_child_that_exited_before_the_kill_is_not_killed(self) -> None:
+        # adversary A5 on 78f0d7b8: the wait times out with the child still running, the parent pauses 4 s, and the child exits on its own inside that pause,
+        # before the kill. RED on 78f0d7b8: killed was latched from the timeout (KILLED True, exit=killed-at-cap). Fixed: no kill ran on a live child.
+        line = "    $timedOut = -not $p.WaitForExit($waitMs)\n"
+        result, ran = self.child(left_sec=3.5, after_line=(line, 4000), child_delay_ms=3500)
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertTrue(ran, "the child ran to its own end")
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
+        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=exit-seen-past-cap \(code 0, not acted on\)\r?$")
+
+    def test_r3_it2_a6_output_collected_past_the_cap_is_never_the_answer(self) -> None:
+        # adversary A6 on 78f0d7b8: the child exits at once inside the cap; the parent pauses 6 s while collecting its output, past the cap. RED on 78f0d7b8: the
+        # past-cap check ran before the collection, so started=True timedOut=False and the late output was used. Fixed: the check runs after the collection.
+        line = "    [void]$outTask.Wait(15000); [void]$errTask.Wait(15000)\n"
+        result, ran = self.child(left_sec=4.5, after_line=(line, 6000))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
 
     def test_a2_iteration_2_a_worker_launched_past_the_cap_reads_nothing(self) -> None:
         # adversary A2 on 76c7b057: 1.5 s left passes the pre-launch check, then the parent pauses 2 s before BeginInvoke, so the worker starts past the cap, and
