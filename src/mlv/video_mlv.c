@@ -3339,7 +3339,10 @@ static int mlv_block_is_sane(FILE * file, uint64_t pos, uint64_t file_size, uint
 
 /* A well-formed block of a type this reader does not know (four [A-Z0-9] characters, a size inside the file, and a
  * successor that is EOF or a sane block): a newer writer's block, skipped by its size and not counted as damage. */
-static int mlv_block_is_unknown_wellformed(FILE * file, uint64_t pos, uint64_t file_size, uint32_t * size_out)
+/* r6 (luna A1 on f26339e6): the header half of that test (an unknown [A-Z0-9] type and a size inside the file), with
+ * no look at the successor. A retagged VIDF is recognised on this and its own VIDF evidence, because its successor can
+ * be another retagged VIDF (a tail of several damaged tags). Moves the file position. */
+static int mlv_block_has_unknown_header(FILE * file, uint64_t pos, uint64_t file_size, uint32_t * size_out)
 {
     if (pos >= file_size || file_size - pos < sizeof(mlv_hdr_t)) return 0;
     uint8_t hdr[sizeof(mlv_hdr_t)];
@@ -3353,6 +3356,14 @@ static int mlv_block_is_unknown_wellformed(FILE * file, uint64_t pos, uint64_t f
     uint32_t size = 0;
     memcpy(&size, hdr + 4, 4);
     if (size < sizeof(mlv_hdr_t) || size > file_size - pos) return 0;
+    *size_out = size;
+    return 1;
+}
+
+static int mlv_block_is_unknown_wellformed(FILE * file, uint64_t pos, uint64_t file_size, uint32_t * size_out)
+{
+    uint32_t size = 0;
+    if (!mlv_block_has_unknown_header(file, pos, file_size, &size)) return 0;
     const uint64_t next = pos + size;
     if (next != file_size && !mlv_block_is_sane(file, next, file_size, NULL)) return 0;
     *size_out = size;
@@ -12703,11 +12714,13 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             }
             uint32_t unknown_size = 0;
             if (block_damaged
-                && mlv_block_is_unknown_wellformed(video->file[i], block_start, file_size, &unknown_size))
+                && mlv_block_has_unknown_header(video->file[i], block_start, file_size, &unknown_size))
             {
                 /* r5 (luna A1 on 6a020734): a VIDF whose type tag alone was damaged is skipped by its size like any
                  * unknown block, but as damage, so the next VIDF's frame-number gap places it (a placeholder) and
-                 * every later frame keeps its index. */
+                 * every later frame keeps its index. r6 (luna A1 on f26339e6): recognised on its own header and
+                 * payload, whatever follows it (a tail of several retagged VIDFs has no sane successor); only a
+                 * block that is NOT a retag still needs the sane-successor test to be skipped as a newer writer's. */
                 mlv_resync_context_t retag_ctx;
                 memset(&retag_ctx, 0, sizeof(retag_ctx));
                 retag_ctx.no_vidf_yet = !walk_last_vidf_valid && video_frames == 0;
@@ -12727,9 +12740,14 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                     walk_damage_since_vidf = 1;
                     walk_retag_seen = 1;
                     walk_retag_hdr = retag_hdr;
+                    file_set_pos(video->file[i], block_start + unknown_size, SEEK_SET);
+                    continue;
                 }
-                file_set_pos(video->file[i], block_start + unknown_size, SEEK_SET);
-                continue;
+                if (mlv_block_is_unknown_wellformed(video->file[i], block_start, file_size, &unknown_size))
+                {
+                    file_set_pos(video->file[i], block_start + unknown_size, SEEK_SET);
+                    continue;
+                }
             }
             if (block_damaged)
             {
