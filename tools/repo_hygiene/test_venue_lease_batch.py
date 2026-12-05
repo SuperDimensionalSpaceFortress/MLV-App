@@ -7232,16 +7232,45 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
 
     # r8b adversary pass 2 on 29c63516, A1: the hash worker checked -ArtifactMinSec before the existence check only, so a Test-Path that used the time still opened and hashed the file
     # with less than the minimum left. The minimum is now checked again between the existence check and the open.
-    def test_artifact_preflight_r8b_adv_a1_the_hash_worker_checks_the_minimum_again_after_the_existence_check(self) -> None:
-        text = MODULE.read_text(encoding="utf-8")
+    @staticmethod
+    def _hash_worker_minimum_order(text: str) -> tuple[bool, object]:
         start = text.index("# a read that fails ends the read (UNREACHABLE), never \"absent\"")
         # r12/r16 (VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1): the bounded read is handed $probeText (the worker text, optionally behind the test delay), no longer $probe.ToString() itself
         worker = text[start:text.index("$probeText = $(if ($TestArtifactDelayMs", start)]
         exists, opened = worker.index("Test-Path -LiteralPath $i.path"), worker.index("[IO.File]::Open($i.path")
         checks = [m.start() for m in re.finditer(r"-lt \$i\.minSec\) \{ 'NOTIME:'", worker)]
-        self.assertEqual(len(checks), 3, "the minimum is checked before the existence check, again before the open, and again once the file is open (r10 adversary A1)")
+        if len(checks) != 3:
+            return False, ("the minimum is checked before the existence check, again before the open, and again once the file is open (r10 adversary A1)", checks)
         # VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r8 fix 1 (adversary-3652b5a4.json A5): the hash streams the open file in 1 MiB reads (TransformBlock), no longer ComputeHash (4 KiB reads)
-        self.assertTrue(checks[0] < exists < checks[1] < opened < checks[2] < worker.index("TransformBlock"), (checks, exists, opened))
+        # r12 (sol r11 B4): the third check comes before the FIRST read of the file ($fs.Read), not only before TransformBlock: a read before it spends the guarded time
+        first_read = worker.find("$fs.Read(")
+        return (0 <= first_read and checks[0] < exists < checks[1] < opened < checks[2] < first_read < worker.index("TransformBlock")), (checks, exists, opened, first_read)
+
+    def test_artifact_preflight_r8b_adv_a1_the_hash_worker_checks_the_minimum_again_after_the_existence_check(self) -> None:
+        ok, why = self._hash_worker_minimum_order(MODULE.read_text(encoding="utf-8"))
+        self.assertTrue(ok, why)
+
+    def test_r12_sol_b4_a_first_read_moved_before_the_post_open_minimum_check_is_refused(self) -> None:
+        # sol r11 B4, its exact mutant: the post-open minimum check moved to just after the first $fs.Read (before TransformBlock). The ordering rule must refuse it.
+        # RED on 135b8197: the rule there anchored the third check on TransformBlock only, so the mutant passed.
+        text = MODULE.read_text(encoding="utf-8")
+        start = text.index("# r10 adversary A1: the open can take the time too (an SMB open), so the minimum is checked once more with the file open, before the hash starts")
+        line_end = text.index("\n", text.index("'NOTIME:'", start))
+        check = text[text.index("\n", start) + 1:line_end + 1]
+        read = text.index("while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) {", line_end)
+        mutant = text[:text.index("\n", start) + 1] + text[line_end + 1:read] + "$n0 = $fs.Read($buf, 0, $buf.Length)\n" + check + text[read:]
+        self.assertTrue(self._hash_worker_minimum_order(text)[0])
+        ok, why = self._hash_worker_minimum_order(mutant)
+        self.assertFalse(ok, why)
+
+    def test_r12_sol_b4_the_preflight_hash_starts_with_the_guards_own_least_room(self) -> None:
+        # sol r11 B4, the floor row: 1.3 s and 1.6 s left on identical inputs passed the preflight's 1 s module default and failed the guard's 2 s. The preflight's
+        # staged-build call now passes the guard's own floor. RED on 135b8197: no -ArtifactMinSec on that call.
+        text = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        call = re.search(r"\$builds\[\$it\.sourceCommit\] = Get-VenueStagedBuildManifest [^\n]*", text)
+        self.assertIsNotNone(call)
+        self.assertIn("-ArtifactMinSec $script:GuardReadMinSec", call.group(0))
+        self.assertIn("$script:GuardReadMinSec = 2", text)
 
     # r9 B1 (sol r8b = opus = fable H2 = Dot): `[ValidateRange(1, 600)]` on a `[double]` has Int32 endpoints, so PowerShell validates a ROUNDED INTEGER copy of the value: 0.6 and 600.5
     # bound while the original value went on to the helper (a 0.6 s bound under the 1 s the contract names, a 600.5 s one over the 600 s cap). Double endpoints validate the value as given.

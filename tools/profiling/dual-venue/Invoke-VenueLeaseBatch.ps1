@@ -1762,8 +1762,10 @@ if ($legPlanMode) {
         # VENUE-PLAN-CHECK-HASH-TIMEOUT-1 (r15/r16 Bachelor rounds, three batches refused "no answer in 300 s"): the hash streams in 1 MiB reads and a file that stops moving for
         # -ArtifactStallSec 60 ends it, named (stalled=<label>:<file>), instead of the whole 300 s going to one stuck read. The 300 s ceiling stays: the post-claim guard's share
         # cap (330.0 below) is this preflight's own 30 s + 300 s, so it never refuses a hash this preflight accepted.
+        # r12 (sol r11 B4): and the least room a file's hash may start with is the guard's own ($script:GuardReadMinSec), so identical inputs the guard refuses for room
+        # (1.3 s or 1.6 s left, under its 2 s) are refused by this preflight too, never admitted under the module's 1 s default.
         foreach ($it in $items) {
-            if (-not $builds.Contains($it.sourceCommit)) { $builds[$it.sourceCommit] = Get-VenueStagedBuildManifest -AgentShare $AgentShare -SourceCommit $it.sourceCommit -ProbeScript $stagedBuildProbe -ArtifactProbeScript $artifactProbe -ArtifactStallSec 60 -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 }
+            if (-not $builds.Contains($it.sourceCommit)) { $builds[$it.sourceCommit] = Get-VenueStagedBuildManifest -AgentShare $AgentShare -SourceCommit $it.sourceCommit -ProbeScript $stagedBuildProbe -ArtifactProbeScript $artifactProbe -ArtifactStallSec 60 -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 -ArtifactMinSec $script:GuardReadMinSec }
             $st = $builds[$it.sourceCommit]
             $short = $it.sourceCommit.Substring(0, 12)
             # #705 r14 (adversary r14 pass 2 A1): a manifest that WAS read, whose cached artifacts could not be hashed (artifactsUnhashed: a locked or stalled artifact), is refused only

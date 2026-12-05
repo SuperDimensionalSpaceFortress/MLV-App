@@ -457,14 +457,18 @@ function Start-DvGitInJob {
             # One cleanup for every failure after the child exists (before: some paths killed the suspended child, the stream path left a running
             # one unwatched): terminate it and everything in its job, close the streams and the Process, and report a typed failure. Never a null,
             # which would make the caller start another git beside this one.
+            # VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r12 (sol r11 B3/INV-4): the failure is DECIDED here, so its one 5 s cleanup allowance starts at this tick (FailedTs, handed
+            # back so a caller confirming the kill counts the same 5 s, never 5 s more and never from before a slow start), and this exit wait is sized from it
+            $failedTs = [System.Diagnostics.Stopwatch]::GetTimestamp()
             $detail = $_.Exception.Message
             if ($null -ne $script:DvCleanupGate) { try { [void](& $script:DvCleanupGate $childPid $suspendedProcess $Job) } catch { $null = $_ } }
             try { if ($null -ne $proc) { $proc.Kill($true) } else { [System.Diagnostics.Process]::GetProcessById($childPid).Kill($true) } } catch { $null = $_ }
             [void]$Native::TerminateJobObject($Job, [uint32]1)
-            try { if ($null -ne $proc) { [void]$proc.WaitForExit(5000) } } catch { $null = $_ }
+            $cleanupLeftMs = 5000.0 - [double]([System.Diagnostics.Stopwatch]::GetTimestamp() - $failedTs) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
+            try { if ($null -ne $proc -and $cleanupLeftMs -gt 0.0) { [void]$proc.WaitForExit([int][Math]::Ceiling($cleanupLeftMs)) } } catch { $null = $_ }
             foreach ($s in @($errStream, $outStream)) { if ($null -ne $s) { try { $s.Dispose() } catch { $null = $_ } } }
             if ($null -ne $proc) { try { $proc.Dispose() } catch { $null = $_ } }
-            [pscustomobject]@{ Failure = $step; Detail = $detail }
+            [pscustomobject]@{ Failure = $step; Detail = $detail; FailedTs = $failedTs }
         } else {
             $null
         }

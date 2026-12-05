@@ -1030,6 +1030,119 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertIsNotNone(m, out)
         self.assertLess(float(m.group(1)), 4.8, out)
 
+    # ---- r12 (sol r11 B2/B3 on 135b8197, pass 22 A1-A6/A8/A10), RED on 135b8197 (plus only the r12 seam lines for the B3 rows) ----
+
+    STALL_TAIL = "'STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] PARTIAL=[' + (@($r.partial) -join ',') + '] ERR=' + $r.error"
+
+    def test_r12_b2_a_missing_before_an_end_delivered_late_keeps_its_typed_refusal(self) -> None:
+        # sol B2 / pass 22 A1, its input: MISSING:zip:z.zip, END 1 stamped in time, then a valid 'HALT late s d' (the END itself was delivered past its interval) and exit 1.
+        # The HALT decides the stall, with the MISSING accepted before it and the file in progress. RED on 135b8197: the waiter stopped at END, read 'noexit' and returned
+        # the generic refusal with no typed line (SHARE_UNREACHABLE instead of BUILD_ARTIFACT_MISSING).
+        child = ("$t = [Diagnostics.Stopwatch]::GetTimestamp(); Say READY '' $t; Say FILE 'packageZip z.zip' $t; Say LINE MISSING:packageZip:z.zip $t; Say END 1 ($t + 1); "
+                 "$d = $t + [long]$req.stallTicks + 7; while ([Diagnostics.Stopwatch]::GetTimestamp() -le $d) { [Threading.Thread]::Sleep(5) }; Say HALT ('late ' + $t + ' ' + $d); exit 1")
+        out = self.direct(child, 1, "30", 30, tail=self.STALL_TAIL)
+        self.assertIn("STALLED=True ON=[packageZip z.zip] PARTIAL=[MISSING:packageZip:z.zip]", out, out)
+
+    def test_r12_b2_a_fail_delivered_late_is_the_stall_with_its_typed_lines(self) -> None:
+        # sol B2, the FAIL sibling: a typed MISMATCH, then FAIL stamped in time, then the child's 'HALT late' naming the FAIL's late delivery, exit 1. RED on 135b8197: 'fail'
+        # returned the FAIL's message and dropped the MISMATCH.
+        child = ("$t = [Diagnostics.Stopwatch]::GetTimestamp(); Say READY '' $t; Say FILE 'exe a.exe' $t; Say LINE MISMATCH:exe:a.exe:00 $t; Say FAIL 'sharing violation' ($t + 1); "
+                 "$d = $t + [long]$req.stallTicks + 7; while ([Diagnostics.Stopwatch]::GetTimestamp() -le $d) { [Threading.Thread]::Sleep(5) }; Say HALT ('late ' + $t + ' ' + $d); exit 1")
+        out = self.direct(child, 1, "30", 30, tail=self.STALL_TAIL)
+        self.assertIn("STALLED=True ON=[exe a.exe] PARTIAL=[MISMATCH:exe:a.exe:00]", out, out)
+        # the real child's side: a FAIL whose own delivery is late (parked 1.2 s past a 1 s interval) is followed by the HALT naming it. RED on 135b8197: FAIL alone.
+        art = self.case / "r12-b2-fail.zip"
+        art.write_bytes(b"abc")
+        with open(art, "r+b"):
+            p = self.run_child(self.p20_request(art, sayParkKind="FAIL", sayParkMs=1200))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertRegex(p.stdout, r"(?m)^\d+ FAIL [^\n]*\n\d+ HALT late \d+ \d+\n?\Z")
+
+    def test_r12_b2_a_valid_halt_whose_interval_reaches_the_end_is_the_end(self) -> None:
+        # sol B2 / pass 22 A2, scaled: last accepted tick s, stall 2 s, end 1.5 s after the call starts, the late delivery d at s + 2 s, read by a waiter away until 3.5 s. The
+        # end came before the interval's instant s + stall: the end is the refusal. RED on 135b8197: the well-formed HALT read 'outside its protocol'.
+        child = ("$t = [Diagnostics.Stopwatch]::GetTimestamp(); Say READY '' $t; Say FILE 'exe a.exe' $t; $d = $t + [long]$req.stallTicks + 7; "
+                 "while ([Diagnostics.Stopwatch]::GetTimestamp() -le $d) { [Threading.Thread]::Sleep(5) }; Say HALT ('late ' + $t + ' ' + $d); [Threading.Thread]::Sleep(3000)")
+        out = self.direct(child, 2, "$clock.Elapsed.TotalSeconds + 1.5", 30, seams="$script:VenueTestPreWaitDelayMs = 3500", tail=self.STALL_TAIL)
+        self.assertIn("STALLED=False ON=[] PARTIAL=[] ERR=no answer in ", out, out)
+
+    def test_r12_b2_an_eof_found_by_a_drain_after_a_stale_sample_is_judged_by_the_earlier_expiry(self) -> None:
+        # sol B2 / pass 22 A4, scaled: the waiter's sample is taken at once, it is then away 4.5 s (the judge seam) while the child sends READY, FILE, a MISSING and exits 3
+        # without END; stall 1.5 s, end 6 s. The drain finds the lines and the EOF at 4.5 s: the interval (FILE + 1.5 s) expired before the end, so it is the stall, with
+        # the MISSING. RED on 135b8197: the stale sample missed the stall and the EOF read as a partial result.
+        child = "Say READY; Say FILE 'exe a.exe'; Say LINE MISSING:exe:a.exe; exit 3"
+        out = self.direct(child, 1.5, "$clock.Elapsed.TotalSeconds + 6.0", 30, seams="$script:VenueTestWaiterJudgeDelayMs = 4500", tail=self.STALL_TAIL)
+        self.assertIn("STALLED=True ON=[exe a.exe] PARTIAL=[MISSING:exe:a.exe]", out, out)
+
+    def test_r12_b3_a_native_start_that_takes_long_before_its_stream_setup_fails_still_gets_its_5_s_of_proof(self) -> None:
+        # sol B3 / INV-4: the native start takes 5.3 s (DvStartGate) before its stream setup fails. Its one 5 s cleanup allowance starts when the failure is DECIDED, so the
+        # job reads empty inside it: confirmed. RED on 135b8197: the clock started before the start, so the proof was read past 5 s (killConfirmed=False). The r9 A5 row (a
+        # 5.3 s CLEANUP, inside the allowance) stays unconfirmed (test_r9_p20_a5).
+        out = self.direct("Say READY; [Threading.Thread]::Sleep(60000)", 5, "30", 30,
+                          seams=self.JOB_SEAMS + "& $script:VenueDvRunner { $script:DvStartGate = { [Threading.Thread]::Sleep(5300) }; "
+                                "$script:DvNewPipeStream = { param([IntPtr]$h) throw [IO.IOException]::new('pipe setup failed') } }",
+                          tail="'ANSWERED=' + $r.answered + ' KILLED=' + $r.killConfirmed + ' PROOF=' + $r.killProof")
+        self.assertIn("ANSWERED=False KILLED=True PROOF=job", out, out)
+
+    def test_r12_hardening_a_request_missing_a_part_is_a_fail(self) -> None:
+        # sol hardening / pass 22 A8: MLV_VENUE_HASH_REQ_PARTS=2, the whole JSON in part 0, part 1 unset. RED on 135b8197: the child hashed the file and wrote END 0.
+        art = self.case / "r12-a8.zip"
+        art.write_bytes(b"abc")
+        env = self.request_env(self.p20_request(art))
+        env["MLV_VENUE_HASH_REQ_PARTS"] = "2"
+        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(CHILD)], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, env=env)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertRegex(p.stdout, r"\A\d+ FAIL the request is not whole: part 1 of 2 is missing\n\Z")
+
+    def test_r12_b3_timing_sweep_no_wait_grants_time_its_target_had_already_spent(self) -> None:
+        # TIMING_SWEEP (sol B3, pass 22 A3/A10): one waiter, three phases, each with a pause P swept across the end (end 3 s; P = 0 .. 3.6 s in 0.6 s steps):
+        # - launch: P before the launch (VenueTestPreBeginDelayMs): once less than the floor is left, no child is started (childPid empty), otherwise one is;
+        # - I/O: P between the drain's pace grant being sized and dispatched ('pace'): the call ends by max(end, launch + P) plus one grant and the kill;
+        # - cleanup: P between the exit wait's grant being sized and dispatched after an in-time END ('exit'; the child stays alive 6 s): the call ends by
+        #   max(end, END + P) plus one grant and the kill, never at END + P + the remainder read before the pause.
+        # RED on 135b8197 (with the seam lines only): the exit wait granted the stale remainder after the pause (ended about 1 s per 1 s of P past the bound).
+        stamp = self.case / "end-stamp.txt"
+        pauses = [0, 600, 1200, 1800, 2400, 3000, 3600]
+        children = {
+            "launch": self.fake("Say READY; Say FILE 'exe a.exe'; [Threading.Thread]::Sleep(8000)"),
+            "pace": self.fake("Say READY; Say FILE 'exe a.exe'; [Threading.Thread]::Sleep(8000)"),
+            "exit": self.fake(f"Say READY; Say END 0; [IO.File]::WriteAllText({q(stamp)}, [string][Diagnostics.Stopwatch]::GetTimestamp()); [Threading.Thread]::Sleep(6000); exit 0"),
+        }
+        cases = ", ".join(f"@('{phase}', {q(child)})" for phase, child in children.items())
+        body = (
+            "$items = @(@{ label = 'packageZip'; name = 'example-pkg.zip'; path = 'unused'; sha = 'unused' }); $freq = [double][Diagnostics.Stopwatch]::Frequency\n"
+            f"foreach ($case in @({cases})) {{ foreach ($p in @({', '.join(str(p) for p in pauses)})) {{\n"
+            f"  if (Test-Path -LiteralPath {q(stamp)}) {{ Remove-Item -LiteralPath {q(stamp)} }}\n"
+            "  & (Get-Module VenueChain) { param($f, $ph, $ms) $script:VenueTestArtifactHashChildPath = $f; $script:VenueTestPreBeginDelayMs = 0; $script:VenueTestPreDispatchDelayMs = 0\n"
+            "    if ($ph -ceq 'launch') { $script:VenueTestPreBeginDelayMs = $ms } else { $script:VenueTestPreDispatchTag = $ph; $script:VenueTestPreDispatchDelayMs = $ms } } $case[1] $case[0] $p\n"
+            "  $c0 = [Diagnostics.Stopwatch]::GetTimestamp(); $clock = [Diagnostics.Stopwatch]::StartNew(); $end = $clock.Elapsed.TotalSeconds + 3.0\n"
+            "  $r = & (Get-Module VenueChain) { param($c, $i, $e) Invoke-VenueArtifactHashChild -Items $i -Clock $c -EndSec $e -StallSec 30 -TimeoutSec 10 } $clock $items $end\n"
+            "  $sec = $clock.Elapsed.TotalSeconds\n"
+            f"  $t0 = $(if (Test-Path -LiteralPath {q(stamp)}) {{ ([double][long](Get-Content -LiteralPath {q(stamp)} -Raw) - $c0) / $freq }} else {{ -1 }})\n"
+            f"  'SWEEP ' + $case[0] + ' ' + $p + ' ' + $sec.ToString('0.000', {SEC}) + ' ' + $t0.ToString('0.000', {SEC}) + ' ' + $end.ToString('0.000', {SEC}) + ' pid=' + $r.childPid + ' err=' + $r.error\n"
+            "} }")
+        out = self.run_ps(body)
+        rows = re.findall(r"^SWEEP (\w+) (\d+) ([0-9.]+) (-?[0-9.]+) ([0-9.]+) pid=(\d*) err=(.*)$", out, re.M)
+        self.assertEqual(len(rows), 3 * len(pauses), out)
+        slack = 0.45   # one grant (50 ms), the kill and its confirmation, the result
+        bad = []
+        for phase, p, sec, t0, end, pid, err in rows:
+            pause, sec, t0, end = int(p) / 1000.0, float(sec), float(t0), float(end)
+            if phase == "launch":
+                if pause > end - 1.0 + 0.2 and pid:
+                    bad.append(("a child started with under the floor left", phase, p, sec, pid, err))
+                if sec > max(end, pause) + slack:
+                    bad.append(("launch overshoot", phase, p, sec))
+            elif phase == "pace":
+                if sec > max(end, pause + 1.0) + slack:
+                    bad.append(("pace overshoot", phase, p, sec))
+            else:
+                if t0 < 0:
+                    bad.append(("no END was sent", phase, p, sec, err))
+                elif sec > max(end, t0 + pause) + slack:
+                    bad.append(("exit wait granted time its target had spent", phase, p, sec, t0))
+        self.assertEqual(bad, [], out)
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()
@@ -1042,7 +1155,8 @@ class PlanCheckStallTests(unittest.TestCase):
 class PlanCheckWiringTests(unittest.TestCase):
     def test_the_plan_check_passes_the_stall_deadline_and_its_refusal_names_the_stalled_file(self) -> None:
         text = RUNNER.read_text(encoding="utf-8")
-        self.assertIn("-ArtifactStallSec 60 -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 }", text)
+        # r12 (sol r11 B4): with the guard's own least room (-ArtifactMinSec $script:GuardReadMinSec)
+        self.assertIn("-ArtifactStallSec 60 -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 -ArtifactMinSec $script:GuardReadMinSec }", text)
         # the token and exit stay SHARE_UNREACHABLE; the file is an added field
         self.assertRegex(text, r"Stop-PlanRefused 'SHARE_UNREACHABLE' \$it\.item \"[^\n]*\$\(\$st\.error\)\$\(if \(\$st\.artifactStall\) \{ ' stalled=' \+")
 

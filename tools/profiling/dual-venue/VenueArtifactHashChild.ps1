@@ -34,7 +34,12 @@ try {
     if (-not [int]::TryParse([string]$env:MLV_VENUE_HASH_REQ_PARTS, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$parts) -or $parts -lt 1) {
         throw 'the request is not in this process environment (MLV_VENUE_HASH_REQ_PARTS)'
     }
-    $req = ConvertFrom-Json -NoEnumerate -InputObject (-join @(for ($k = 0; $k -lt $parts; $k++) { [Environment]::GetEnvironmentVariable('MLV_VENUE_HASH_REQ_' + $k) }))
+    # r12 (sol r11 hardening, pass 22 A8): every part the count names must be present and non-empty, so a request missing a part is a FAIL, never a hash of what is left
+    $req = ConvertFrom-Json -NoEnumerate -InputObject (-join @(for ($k = 0; $k -lt $parts; $k++) {
+                $part = [Environment]::GetEnvironmentVariable('MLV_VENUE_HASH_REQ_' + $k)
+                if ([string]::IsNullOrEmpty($part)) { throw "the request is not whole: part $k of $parts is missing" }
+                $part
+            }))
     if ($req -isnot [Management.Automation.PSCustomObject]) { throw 'the request is not one JSON object' }
     foreach ($f in 'endTs', 'stallTicks', 'minTicks') { if ($req.$f -isnot [long] -and $req.$f -isnot [int]) { throw "the request is not well formed: $f is not a JSON integer" } }
     if ($req.items -isnot [object[]]) { throw 'the request is not well formed: items is not a list' }
@@ -174,6 +179,7 @@ try {
     if ($null -ne $script:late) { Say 'HALT' $script:late; exit 1 }
     exit 0
 } catch {
-    try { Say 'FAIL' (([string]$_.Exception.Message) -replace '[\r\n]+', ' ') } catch { }
+    # r12 (sol r11 B2): a FAIL that was itself delivered past its interval is followed by the HALT naming that delivery, as a late END is, so the waiter judges the stall
+    try { Say 'FAIL' (([string]$_.Exception.Message) -replace '[\r\n]+', ' '); if ($null -ne $script:late) { Say 'HALT' $script:late } } catch { }
     exit 1
 }
