@@ -20,6 +20,18 @@
 # repo prints "api_error_status 429" comments). Text is never evidence. Structure is:
 #   codex : NO ANSWER (empty stdout) AND, after the echoed prompt BLOCK is removed from stderr, an
 #           `ERROR:`-framed line carrying the vocabulary.
+#   codex NO-ANSWER kinds (provider-content-filter): all of the above, AND a provider EVENT of this run names the
+#           kind -- the terminal task_complete error in the codex session rollout (Get-CodexRolloutProviderEventKind).
+#           Text alone never suffices: a tool can print the whole historical refusal tail (r2, adversary A1). Residual:
+#           no rollout (moved, unwritten, renamed field) reads NOT refused -- ended-incomplete, never success.
+#           BOUND (r3, adversary r2 pass 3 A1, HUB RULING): every filesystem touch of that lookup runs in a CHILD pwsh under a
+#           hard deadline (15 s by default; Invoke-LaneBoundedChild kills the child's whole tree on overrun). The reparse walk
+#           inside the child is a cheap first filter only: a day folder swapped for a junction after the walk can redirect
+#           the child, but it can extend the runner's wall clock by at most the deadline plus a 2 s output grace, and change
+#           its answer only to NULL (a timeout, kill, non-zero exit, or stdout that is not exactly a known NO-ANSWER kind
+#           reads NOT refused -- ended-incomplete, never refused). Residual: a local writer inside the user's codex home can
+#           FORGE a rollout (and so a refusal); that writer can equally forge any file Invoke-Lane reads, so it is outside
+#           this classifier's threat model.
 #   claude: the JSON envelope's own is_error / api_error_status fields decide; vocabulary names the KIND.
 # The prompt is removed as a WHOLE BLOCK, never line by line, so a genuine refusal identical to an
 # echoed line is still seen (sol R2 finding 2).
@@ -55,11 +67,21 @@ function Get-RefusalKinds {
         @{ kind = 'provider-auth';        rx = 'not logged in|invalid api key|authentication failed' },
         # Measured 2026-09-15 (fleet-runs\ws-PLAY-COUNTERS-CPU-B-20260915T080318Z): the claude CLI's
         # token expired after an account rotation; envelope is_error=true, api_error_status=null.
-        @{ kind = 'provider-auth';        rx = 'failed to authenticate|oauth session expired' }
+        @{ kind = 'provider-auth';        rx = 'failed to authenticate|oauth session expired' },
+        # PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1, measured 2026-11-21 (fleet-runs\review-pr880-sol-r1-20261121T0825Z\
+        # sol-001.err.txt:4303): the OpenAI content filter refuses a codex run with "ERROR: This content was flagged for
+        # possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you're doing authorized ...".
+        # The receipt held providerRefusal=null, so the key read as an ordinary incomplete run and held its claim. The
+        # pattern is the provider's own two sentences, never a bare word: prose naming "cybersecurity" or "content filter"
+        # names no kind (and the caller still requires an ERROR frame and no answer).
+        @{ kind = 'provider-content-filter'; rx = 'this content was flagged for possible cybersecurity risk\.\s+if this seems wrong,\s+try rephrasing your request' }
     )
     foreach ($p in $patterns) { if ($Line -imatch $p.rx -and -not $found.Contains($p.kind)) { $found.Add($p.kind) } }
     return $found.ToArray()
 }
+
+# Kinds a provider reports ONLY instead of an answer (see Get-ProviderRefusal): an answer line naming one is not refusal text.
+$script:LANE_NO_ANSWER_REFUSAL_KINDS = @('provider-content-filter')
 
 function Get-RefusalKind {
     param([AllowEmptyString()][AllowNull()][string]$Line)
@@ -76,6 +98,7 @@ function New-RefusalRecord {
         'provider-usage-limit' { 'owner rotates the provider account; re-dispatch the same prompt after a probe' }
         'provider-rate-limit'  { 'wait and re-dispatch the same prompt; no rotation implied' }
         'provider-auth'        { 'owner re-authenticates the provider CLI; never an agent keystroke' }
+        'provider-content-filter' { 'release the claim and re-dispatch on another seat (another provider family); the same prompt on the same provider is refused again; no rotation implied' }
         default                { 'unclassified provider error; read the matched line' }
     }
     return [ordered]@{ kind = $Kind; engine = $Engine; match = $Match.Trim(); retryAfter = $retry; remedy = $remedy }
@@ -769,13 +792,430 @@ function Test-LaneAnswerIsRequestedOutput {
     return $true
 }
 
+# True when the NO-ANSWER refusal line at $Index is the run's terminal output. Measured on both recorded content-filter
+# refusals (review-pr880-sol-r1-20261121T0825Z sol-001.err.txt:4303-4306, review-adversary-APP-PLAY-SCAN-PINNED-CAPTURE-
+# GUARD-1-r1-d1708af1 sol-001.err.txt tail; exit 1, timedOut false): after the line come only blank lines, the same
+# refusal line again, and the codex footer "tokens used" then the count ("113,715"). The footer is REQUIRED: a run that
+# stopped right after printing the line as tool output has none, and a codex build that drops it reads as unrefused
+# (ended-incomplete, never success), which fails closed.
+function Test-LaneNoAnswerRefusalIsTerminal {
+    param([string[]]$Lines, [int]$Index, [string]$Kind)
+    $footer = $false
+    for ($i = $Index + 1; $i -lt $Lines.Count; $i++) {
+        $t = Get-LaneBlankTrimmed -Text $Lines[$i]
+        if ($t.Length -eq 0) { continue }
+        if ($footer) { return $false }
+        if ((Test-LaneErrorFramedLine -Line $Lines[$i]) -and (@(Get-RefusalKinds -Line $Lines[$i]) -ccontains $Kind)) { continue }
+        if (-not [string]::Equals($t, 'tokens used', [System.StringComparison]::Ordinal)) { return $false }
+        $j = $i + 1
+        while ($j -lt $Lines.Count -and (Get-LaneBlankTrimmed -Text $Lines[$j]).Length -eq 0) { $j++ }
+        if ($j -ge $Lines.Count -or (Get-LaneBlankTrimmed -Text $Lines[$j]) -cnotmatch '^[0-9][0-9,]*$') { return $false }
+        $footer = $true; $i = $j
+    }
+    return $footer
+}
+
+# PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 r2 (adversary A1, HUB RULING): stderr text can never prove a NO-ANSWER kind -- a
+# lane can print a whole historical refusal tail (ERROR lines + footer) as tool output and then exit 1. The proof is the
+# codex SESSION ROLLOUT of THIS run: <sessions>\YYYY\MM\DD\rollout-*-<session id>.jsonl, which codex writes as one JSON
+# object per line and where tool output is only ever a string INSIDE a response_item. Measured on both recorded refusals
+# (~\.codex\sessions\2026\11\21\rollout-2026-11-21T02-57-53-01a1fd53-...jsonl line 109, 2026\11\30\rollout-2026-11-30T09-
+# 51-53-01a22d27-...jsonl line 201): the LAST line is {"type":"event_msg","payload":{"type":"task_complete",
+# "last_agent_message":null,"error":{"message":"This content was flagged ...","codex_error_info":"cyber_policy"}}}.
+# The session id is read from codex's own stderr HEADER only (the block ended by the second "--------" line, before the
+# prompt echo and any tool output), so it is THIS run's id; the rollout must name the same id in its session_meta.
+# r2 pass 1 (adversary A1): no file mtime is compared (a wall clock stepped back mid-run made a genuine event's mtime older
+# than the runner's start). The only clock check is coarse: a session_meta started more than a day before the runner's
+# start ($NotBefore) is a historical session, never this run.
+# r2 pass 1 (adversary A2): the lookup is bounded. It runs only when it could change the verdict (no answer, and an
+# ERROR-framed stderr line names a NO-ANSWER kind); it reads only a LOCAL FIXED-DRIVE sessions root (a UNC or network
+# root can block a synchronous directory call without limit); it lists at most the run's day folders (+/- 1 day); and it
+# reads at most $LANE_ROLLOUT_READ_CAP bytes from each end of one file (the first line and the last line).
+# Sessions root: $env:MLV_CODEX_SESSIONS_DIR (tests), else $env:CODEX_HOME\sessions, else ~\.codex\sessions.
+# Named residual: a codex build that stops writing the rollout, moves it, or renames codex_error_info; a sessions root
+# that is not on a local fixed drive; a clock stepped back more than a day mid-run -- each reads as NOT refused
+# (ended-incomplete, never success) -- fail-safe, never a text fallback.
+$script:LANE_CODEX_ERROR_INFO_KINDS = @{ 'cyber_policy' = 'provider-content-filter' }
+$script:LANE_ROLLOUT_READ_CAP = 1048576
+
+# The first line and the last non-blank line of a file, reading at most $Cap bytes from each end; $null when the file
+# has fewer than two lines or either line does not fit inside its window (a cut line is never parsed).
+function Read-LaneFileEndLines {
+    param([Parameter(Mandatory)][string]$Path, [int]$Cap = 1048576)
+    $fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read,
+        [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+    try {
+        $len = $fs.Length
+        $headN = [int][Math]::Min([long]$Cap, $len)
+        $head = New-Object byte[] $headN
+        $got = 0
+        while ($got -lt $headN) { $r = $fs.Read($head, $got, $headN - $got); if ($r -le 0) { break }; $got += $r }
+        $nl = [Array]::IndexOf($head, [byte]10, 0, $got)
+        if ($nl -lt 0) { return $null }
+        $first = [System.Text.Encoding]::UTF8.GetString($head, 0, $nl).TrimEnd("`r")
+        $tailStart = [Math]::Max([long]($nl + 1), $len - $Cap)
+        $tailN = [int]($len - $tailStart)
+        if ($tailN -le 0) { return $null }
+        $tail = New-Object byte[] $tailN
+        [void]$fs.Seek($tailStart, [System.IO.SeekOrigin]::Begin)
+        $got = 0
+        while ($got -lt $tailN) { $r = $fs.Read($tail, $got, $tailN - $got); if ($r -le 0) { break }; $got += $r }
+        $lines = @(([System.Text.Encoding]::UTF8.GetString($tail, 0, $got)) -split "`r?`n")
+        $i = $lines.Count - 1
+        while ($i -ge 0 -and [string]::IsNullOrWhiteSpace($lines[$i])) { $i-- }
+        # the last line must start inside the window: at the window's first byte only when that is a line start
+        if ($i -lt 0 -or ($i -eq 0 -and $tailStart -ne ($nl + 1))) { return $null }
+        return [pscustomobject]@{ first = $first; last = $lines[$i] }
+    } finally { $fs.Dispose() }
+}
+
+# r2 pass 2 (adversary A2): an identity field is compared ORDINALLY and only as a string. PowerShell's -ceq / -cne are
+# culture comparisons, which ignore zero-weight characters: "01a1fd53-<NUL>87c0-..." -ceq "01a1fd53-87c0-..." is true.
+function Test-LaneOrdinalEq {
+    param($A, $B)
+    return ($A -is [string] -and $B -is [string] -and [string]::Equals($A, $B, [System.StringComparison]::Ordinal))
+}
+
+# r2 pass 2 (adversary A1): 'ok' only when $Path and every ancestor up to its drive root exist and none is a reparse point
+# (symlink, junction, mount), checked TOP-DOWN so no redirect is ever followed: a local-looking C:\codex-sessions that links
+# to \\slow-host\share would otherwise reach unbounded network I/O through the lexical drive check. 'missing' when a
+# component does not exist (no reparse point met on the way), 'reparse' on a reparse point or any error.
+function Get-LaneLocalPathState {
+    param([Parameter(Mandatory)][string]$Path)
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+        $driveRoot = [System.IO.Path]::GetPathRoot($full)
+        $parts = $full.Substring($driveRoot.Length).Split('\', [System.StringSplitOptions]::RemoveEmptyEntries)
+        $cur = $driveRoot
+        foreach ($part in $parts) {
+            $cur = [System.IO.Path]::Combine($cur, $part)
+            if (-not [System.IO.Directory]::Exists($cur) -and -not [System.IO.File]::Exists($cur)) { return 'missing' }
+            $attr = [System.IO.File]::GetAttributes($cur)
+            if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return 'reparse' }
+        }
+        return 'ok'
+    } catch { return 'reparse' }
+}
+
+function Get-CodexStderrSessionId {
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $null }
+    # r5 (sol r4 blocker, PRF-01): the id is trusted only when the header block is COMPLETE, i.e. closed by the second rule.
+    # A header-shaped fragment (tool text, a truncated stderr) with an id line and no closing rule reads null, as does a
+    # block that names two id lines (ambiguous).
+    # r5 (adversary A2): the block must also be codex's OWN header by shape, not any "--------" pair printed later as tool
+    # output: the first rule opens within the first four lines with no role marker (user / exec / codex ...) before it;
+    # every non-blank line inside is a "key: value" line; and the closing rule is followed directly by the "user" marker
+    # (the prompt echo). Anything else reads null.
+    $lines = @(Split-LaneLines -Text $Text)
+    $rules = 0; $ids = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($i -ge 40) { return $null }
+        $t = $lines[$i].Trim()
+        if (Test-LaneOrdinalEq $t '--------') {
+            if (++$rules -eq 1) { if ($i -gt 3) { return $null }; continue }
+            if ($ids.Count -ne 1 -or ($i + 1) -ge $lines.Count) { return $null }
+            if (-not (Test-LaneOrdinalEq $lines[$i + 1].Trim() 'user')) { return $null }
+            return $ids[0]
+        }
+        if ($rules -eq 0) {
+            foreach ($role in @('user', 'exec', 'codex', 'tool', 'assistant', 'thinking')) { if (Test-LaneOrdinalEq $t $role) { return $null } }
+            continue
+        }
+        if ($t.Length -eq 0) { continue }
+        if ($t -cnotmatch '^[A-Za-z][A-Za-z ]*:( |$)') { return $null }
+        if ($t -cmatch '^session id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$') { $ids.Add($Matches[1]) }
+    }
+    return $null
+}
+
+$script:LANE_PROVIDER_REFUSAL_SCRIPT = $PSCommandPath
+$script:LANE_ROLLOUT_LOOKUP_TIMEOUT_MS = 15000
+$script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS = 2000
+
+# r3 (adversary r2 pass 3 A1): the deadline of the child rollout lookup. MLV_ROLLOUT_LOOKUP_TIMEOUT_MS can LOWER it (a
+# positive integer below the default); any other value, or one above the default, reads the default.
+function Get-LaneRolloutLookupTimeoutMs {
+    $v = 0
+    if ([int]::TryParse([string]$env:MLV_ROLLOUT_LOOKUP_TIMEOUT_MS, [Globalization.NumberStyles]::None,
+            [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -and $v -gt 0 -and $v -lt $script:LANE_ROLLOUT_LOOKUP_TIMEOUT_MS) {
+        return $v
+    }
+    return $script:LANE_ROLLOUT_LOOKUP_TIMEOUT_MS
+}
+
+# r4 (sol r3b blocker): a bounded child whose termination could not be CONFIRMED (killed AND reaped, tree kill clean)
+# is never silently dropped. It is recorded here with its Process handle (so ownership is kept, not Disposed), and a
+# warning names it. The verdict stays fail-safe (the lookup reads null), but the failure is explicit and inspectable.
+$script:LANE_BOUNDED_CHILD_UNCONFIRMED = New-Object System.Collections.Generic.List[object]
+# Test seam, in-process only (never the environment): a scriptblock taking ($process, $tree) that replaces the kill call.
+$script:LANE_BOUNDED_CHILD_KILL_HOOK = $null
+# Test seam, in-process only: a scriptblock run after the request is written and before the deadline is measured (it
+# simulates a parent descheduled between the two). Never read from the environment.
+$script:LANE_BOUNDED_CHILD_AFTER_WRITE_HOOK = $null
+
+function Register-LaneUnconfirmedChild {
+    param(
+        [Parameter(Mandatory)][int]$ProcessId,
+        [AllowNull()]$Process,
+        [Parameter(Mandatory)][string]$Reason,
+        [Parameter(Mandatory)][string]$Detail
+    )
+    $script:LANE_BOUNDED_CHILD_UNCONFIRMED.Add([pscustomobject]@{
+        Pid = $ProcessId; Process = $Process; Reason = $Reason; Detail = $Detail; AtUtc = [datetime]::UtcNow })
+    try { Write-Warning ('lane-bounded-child-termination-unconfirmed pid={0} reason={1}: {2}' -f $ProcessId, $Reason, $Detail) } catch { }
+}
+
+# Kill the child's whole tree, reap it within the grace, and if it is still alive retry on the child alone. Returns $true
+# only when the child is gone AND the tree kill raised nothing (an already-exited child, InvalidOperationException, is
+# not a failure). Otherwise registers the child as unconfirmed and returns $false: the caller must keep the handle.
+function Stop-LaneBoundedChild {
+    param(
+        [Parameter(Mandatory)]$Process,
+        [Parameter(Mandatory)][string]$Context
+    )
+    # r4 adversary A1: the two reaps SHARE one grace, so the caller's wall clock stays within TimeoutMs + one grace
+    # however many kills fail (two full reaps doubled it).
+    $grace = $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS
+    $firstReap = [int][Math]::Max(1, [Math]::Floor($grace / 2))
+    $secondReap = [int][Math]::Max(1, $grace - $firstReap)
+    $hook = $script:LANE_BOUNDED_CHILD_KILL_HOOK
+    $treeError = $null
+    $singleError = $null
+    try {
+        if ($null -ne $hook) { & $hook $Process $true } else { $Process.Kill($true) }
+    } catch [System.InvalidOperationException] { } catch { $treeError = [string]$_.Exception.Message }
+    $gone = $false
+    try { $gone = [bool]$Process.WaitForExit($firstReap) } catch { $gone = $false }
+    if (-not $gone) {
+        try {
+            if ($null -ne $hook) { & $hook $Process $false } else { $Process.Kill() }
+        } catch [System.InvalidOperationException] { } catch { $singleError = [string]$_.Exception.Message }
+        try { $gone = [bool]$Process.WaitForExit($secondReap) } catch { $gone = $false }
+    }
+    if ($gone -and $null -eq $treeError) { return $true }
+    $procId = 0
+    try { $procId = [int]$Process.Id } catch { }
+    if ($gone) {
+        Register-LaneUnconfirmedChild -ProcessId $procId -Process $null -Reason 'tree-kill-failed' `
+            -Detail ("[{0}] the child exited but the tree kill failed: {1}" -f $Context, $treeError)
+    } else {
+        $why = if ($singleError) { $singleError } elseif ($treeError) { $treeError } else { 'kill raised nothing and the child did not exit' }
+        Register-LaneUnconfirmedChild -ProcessId $procId -Process $Process -Reason 'process-survived-kill' `
+            -Detail ("[{0}] the child is still alive after kill and a {1} ms reap: {2}" -f $Context, $grace, $why)
+    }
+    return $false
+}
+
+# r3 (adversary r2 pass 3 A1): run a child process with every stream redirected and a hard deadline. Returns its stdout,
+# or $null when it cannot start, overruns $TimeoutMs (its whole tree is killed), exits non-zero, or its stdout does not
+# close within the output grace. The caller's wall clock is bounded by $TimeoutMs + the grace, whatever the child touches.
+function Invoke-LaneBoundedChild {
+    param(
+        [Parameter(Mandatory)][string]$Exe,
+        [Parameter(Mandatory)][string[]]$ArgumentList,
+        [AllowEmptyString()][string]$StdinText = '',
+        # r4 adversary A2: a finite positive deadline (Task.Wait(-1) would wait forever on a child that never reads stdin)
+        [Parameter(Mandatory)][ValidateRange(1, 600000)][int]$TimeoutMs
+    )
+    $p = $null
+    $keep = $false   # r4: a child whose termination is unconfirmed keeps its Process handle (it is the only owner left)
+    # r5: the deadline clock starts BEFORE the process does, so start-up time counts against it
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe)
+        foreach ($a in $ArgumentList) { $psi.ArgumentList.Add($a) }
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+        $p = [System.Diagnostics.Process]::Start($psi)
+        # stdout is read as RAW BYTES: a StreamReader would silently drop a leading byte-order mark, so a child printing
+        # BOM + kind would read as the bare kind. The bytes are decoded strictly below (an invalid sequence reads $null).
+        $outBuf = [System.IO.MemoryStream]::new()
+        $out = $p.StandardOutput.BaseStream.CopyToAsync($outBuf)
+        $null = $p.StandardError.ReadToEndAsync()   # drained so a chatty child never blocks on a full pipe
+        # the request goes in asynchronously under the same deadline: a child that never reads stdin cannot block a write
+        # strict: a request that cannot be encoded (a lone surrogate) throws here, in the cleanup branch, never a mangled send
+        $inBytes = [System.Text.UTF8Encoding]::new($false, $true).GetBytes($StdinText)
+        $in = $p.StandardInput.BaseStream.WriteAsync($inBytes, 0, $inBytes.Length)
+        $wrote = $in.Wait($TimeoutMs)
+        if ($wrote) { $p.StandardInput.Close() }
+        $hook = $script:LANE_BOUNDED_CHILD_AFTER_WRITE_HOOK
+        if ($null -ne $hook) { & $hook }
+        $left = [int][Math]::Max(0, $TimeoutMs - $sw.ElapsedMilliseconds)
+        # r5 (adversary A1): the deadline is a deadline on the RESULT, not only on the wait. A parent descheduled past it
+        # finds the child already exited (WaitForExit(0) is true), so the elapsed time is checked as well: a result that
+        # arrives after the deadline reads null, and the (already exited) child is still reaped through the same path.
+        if (-not $wrote -or -not $p.WaitForExit($left) -or $sw.ElapsedMilliseconds -gt $TimeoutMs) {
+            if (-not (Stop-LaneBoundedChild -Process $p -Context 'timeout')) { $keep = $true }
+            return $null
+        }
+        # WaitForExit() without a deadline would also wait for the redirected streams, which a grandchild can hold open.
+        # The child itself is gone, so there is no handle to keep; but a descendant still holding stdout means the tree is
+        # not provably gone, and that is reported rather than read as an ordinary null.
+        if (-not $out.Wait($script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS)) {
+            Register-LaneUnconfirmedChild -ProcessId $p.Id -Process $null -Reason 'output-held-open' `
+                -Detail 'the child exited but a descendant still holds its stdout open; the tree cannot be proven gone'
+            return $null
+        }
+        if ($p.ExitCode -ne 0) { return $null }
+        # r5 (adversary A1): the output grace wait above can also carry the call past the deadline
+        if ($sw.ElapsedMilliseconds -gt $TimeoutMs) { return $null }
+        return [System.Text.UTF8Encoding]::new($false, $true).GetString($outBuf.ToArray())
+    } catch {
+        if ($null -ne $p) {
+            $live = $true
+            try { $live = -not $p.HasExited } catch { $live = $true }
+            if ($live -and -not (Stop-LaneBoundedChild -Process $p -Context 'exception')) { $keep = $true }
+        }
+        return $null
+    } finally {
+        if ($null -ne $p -and -not $keep) { $p.Dispose() }
+    }
+}
+
+# The filesystem half of the lookup. It runs ONLY inside the bounded child (Get-CodexRolloutProviderEventKind), never in
+# the runner: every directory listing, attribute read and file open below can follow a redirect a concurrent writer
+# installed after the reparse walk checked the path (r2 pass 3 A1), so none of it may touch the runner's wall clock.
+function Find-CodexRolloutProviderEventKind {
+    param(
+        [Parameter(Mandatory)][string]$SessionId,
+        [Parameter(Mandatory)][datetime]$NotBefore,
+        [Parameter(Mandatory)][string]$Root
+    )
+    $sid = $SessionId
+    $root = $Root
+    $nb = $NotBefore.ToUniversalTime()
+    try {
+        # A2: a local fixed drive only; a UNC path or a network / removable drive is never touched.
+        if ($root.StartsWith('\\') -or $root.StartsWith('//') -or -not [System.IO.Path]::IsPathFullyQualified($root)) { return $null }
+        if ([System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($root)).DriveType -ne [System.IO.DriveType]::Fixed) { return $null }
+        # r2 pass 2 A1: no reparse point on the root, its ancestors, a day folder, or the rollout file itself. A cheap first
+        # filter only (r3): a swap after it is bounded by the child's deadline, not by this check.
+        if ((Get-LaneLocalPathState -Path $root) -cne 'ok') { return $null }
+        $files = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+        # codex names the day folder by LOCAL date; bound the search to the run's days (+/- 1 for midnight and zone).
+        for ($d = $nb.ToLocalTime().Date.AddDays(-1); $d -le (Get-Date).Date.AddDays(1); $d = $d.AddDays(1)) {
+            $dir = Join-Path $root ('{0:yyyy}\{0:MM}\{0:dd}' -f $d)
+            $state = Get-LaneLocalPathState -Path $dir
+            if ($state -ceq 'missing') { continue }
+            if ($state -cne 'ok') { return $null }
+            foreach ($f in [System.IO.DirectoryInfo]::new($dir).GetFiles("rollout-*-$sid.jsonl")) { $files.Add($f) }
+        }
+        if ($files.Count -ne 1) { return $null }
+        if (($files[0].Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
+        $ends = Read-LaneFileEndLines -Path $files[0].FullName -Cap $script:LANE_ROLLOUT_READ_CAP
+        if ($null -eq $ends) { return $null }
+        # r3 (r2 pass 3 A2): ConvertFrom-Json unwraps a one-element array unless -NoEnumerate; each line must be an OBJECT.
+        $meta = $ends.first | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+        # r3b (adversary r3b A2): every NESTED object read below must be an object too -- member access on an array
+        # enumerates, so {"payload":[{"id":..}]} would hand back the element's id as if payload were the object.
+        if ($meta -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+        if ($meta.payload -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+        if (-not (Test-LaneOrdinalEq $meta.type 'session_meta') -or -not (Test-LaneOrdinalEq $meta.payload.id $sid)) { return $null }
+        if ($meta.payload.timestamp -isnot [string] -and $meta.payload.timestamp -isnot [datetime]) { return $null }
+        $started = [datetime]::Parse([string]$meta.payload.timestamp, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
+        if ($started -lt $nb.AddDays(-1)) { return $null }
+        # the run's terminal event: the LAST non-blank line, and it must be a task_complete event with a typed error
+        $last = $ends.last | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+        if ($last -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+        if ($last.payload -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+        if (-not (Test-LaneOrdinalEq $last.type 'event_msg') -or -not (Test-LaneOrdinalEq $last.payload.type 'task_complete')) { return $null }
+        if ($null -ne $last.payload.last_agent_message) { return $null }
+        $err = $last.payload.PSObject.Properties['error']
+        if ($null -eq $err -or $err.Value -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+        $info = $err.Value.PSObject.Properties['codex_error_info']
+        if ($null -eq $info -or $info.Value -isnot [string]) { return $null }
+        foreach ($k in $script:LANE_CODEX_ERROR_INFO_KINDS.Keys) { if (Test-LaneOrdinalEq $info.Value $k) { return $script:LANE_CODEX_ERROR_INFO_KINDS[$k] } }
+        return $null
+    } catch { return $null }
+}
+
+# r3 (adversary r2 pass 3 A1, HUB RULING): the session-rollout lookup. The in-memory filters (an answer, no ERROR line
+# naming a NO-ANSWER kind, no session id in codex's own header, a UNC or relative root) run here; everything that
+# touches the filesystem runs in a CHILD pwsh under a hard deadline (Find-CodexRolloutProviderEventKind). The child's
+# stdout carries only the kind or nothing. An overrun (the tree is killed), a non-zero exit, a start failure, or stdout
+# that is not EXACTLY a known NO-ANSWER kind reads $null: fail-safe, the run books ended-incomplete, never refused.
+function Get-CodexRolloutProviderEventKind {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()][AllowNull()][string]$Text,   # the run's stderr (its header carries the session id)
+        [Parameter(Mandatory)][datetime]$NotBefore,       # the runner's own start; a session a day older is not this run
+        [AllowEmptyString()][AllowNull()][string]$Answer = '',  # the answer Get-ProviderRefusal judges: one means no lookup
+        [int]$TimeoutMs = 0,                              # 0: the ceiling; > 0 lowers it, never raises it
+        [string]$TestChildPrelude = ''                    # test seam only: PowerShell run in the child before the lookup
+    )
+    # A2: look only when the event could change the verdict -- a NO-ANSWER kind is never read beside an answer, and never
+    # without an ERROR-framed stderr line naming it.
+    if (Test-LaneAnswerHasSubstance -Answer $Answer) { return $null }
+    $named = $false
+    foreach ($l in @(Split-LaneLines -Text $Text)) {
+        if (-not (Test-LaneErrorFramedLine -Line $l)) { continue }
+        foreach ($k in @(Get-RefusalKinds -Line $l)) { if ($script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $k) { $named = $true } }
+        if ($named) { break }
+    }
+    if (-not $named) { return $null }
+    $sid = Get-CodexStderrSessionId -Text $Text
+    if ($null -eq $sid) { return $null }
+    try {
+        # r4 pass 2 A1: the root is built INSIDE the try, by Path.Combine (Join-Path throws a terminating "Cannot find drive"
+        # for a root on a vanished drive, which escaped to the runner's outer handler as state=failed).
+        $root = if ($env:MLV_CODEX_SESSIONS_DIR) { $env:MLV_CODEX_SESSIONS_DIR }
+                elseif ($env:CODEX_HOME) { [System.IO.Path]::Combine($env:CODEX_HOME, 'sessions') }
+                else { [System.IO.Path]::Combine([Environment]::GetFolderPath('UserProfile'), '.codex\sessions') }
+        # A2: a UNC or relative root never even starts the child (the child re-checks it, and the drive type).
+        if ($root.StartsWith('\\') -or $root.StartsWith('//') -or -not [System.IO.Path]::IsPathFullyQualified($root)) { return $null }
+        $helper = $script:LANE_PROVIDER_REFUSAL_SCRIPT
+        if ([string]::IsNullOrEmpty($helper)) { return $null }
+        # r5 (sol r4 hardening): an explicit -TimeoutMs may only LOWER the environment-selected ceiling, never raise it.
+        $ceiling = Get-LaneRolloutLookupTimeoutMs
+        $deadline = if ($TimeoutMs -gt 0) { [Math]::Min($TimeoutMs, $ceiling) } else { $ceiling }
+        $exe = [Environment]::ProcessPath
+        if ([string]::IsNullOrEmpty($exe) -or [System.IO.Path]::GetFileNameWithoutExtension($exe) -notin @('pwsh')) {
+            $exe = Join-Path $PSHOME 'pwsh.exe'
+        }
+        $request = [pscustomobject]@{
+            helper = $helper; sid = $sid; root = $root
+            notBeforeTicks = $NotBefore.ToUniversalTime().Ticks; prelude = $TestChildPrelude
+        } | ConvertTo-Json -Compress
+        # The child reads its request from stdin, so no path or id is ever re-parsed from a command line. Its stdout is
+        # set to UTF-8 without a BOM, and it writes the kind with Write (no newline); nothing else reaches stdout.
+        $child = @'
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$q = [Console]::In.ReadToEnd() | ConvertFrom-Json -NoEnumerate
+. $q.helper
+if ($env:MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS) }
+if ($q.prelude) { . ([scriptblock]::Create([string]$q.prelude)) }
+$k = Find-CodexRolloutProviderEventKind -SessionId $q.sid -Root $q.root -NotBefore ([datetime]::new([long]$q.notBeforeTicks, [System.DateTimeKind]::Utc))
+if ($k) { [Console]::Out.Write([string]$k) }
+exit 0
+'@
+        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($child))
+        $out = Invoke-LaneBoundedChild -Exe $exe -TimeoutMs $deadline -StdinText $request -ArgumentList @(
+            '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
+        if ($null -eq $out) { return $null }
+        foreach ($k in $script:LANE_NO_ANSWER_REFUSAL_KINDS) { if (Test-LaneOrdinalEq $out $k) { return $k } }
+        return $null
+    } catch { return $null }
+}
+
 function Get-ProviderRefusal {
     [CmdletBinding()]
     param(
         [AllowEmptyString()][AllowNull()][string]$Text,          # stderr
         [string]$Engine = 'unknown',
         [AllowEmptyString()][AllowNull()][string]$Prompt = '',   # echoed by codex into stderr; removed as a block
-        [AllowEmptyString()][AllowNull()][string]$Answer = ''    # stdout: the answer (codex) / the envelope (claude)
+        [AllowEmptyString()][AllowNull()][string]$Answer = '',   # stdout: the answer (codex) / the envelope (claude)
+        # The runner killed the child at its timeout: the provider did not end the run, so no NO-ANSWER kind is read.
+        [switch]$TimedOut,
+        # r2 (adversary A1): the NO-ANSWER kind a provider EVENT proved for this run (Get-CodexRolloutProviderEventKind),
+        # never text. A NO-ANSWER kind is read only when this names it; empty means stderr alone, which never suffices.
+        [AllowEmptyString()][AllowNull()][string]$ProviderEventKind = ''
     )
     if ($Engine -eq 'claude') {
         if ([string]::IsNullOrWhiteSpace($Answer)) { return $null }
@@ -825,12 +1265,17 @@ function Get-ProviderRefusal {
     # answer whose every line occurs verbatim in the prompt is what was asked for (Test-LaneAnswerIsRequestedOutput).
     # Named residual: a prompt that quotes a refusal line verbatim, answered by a provider that genuinely refuses with
     # exactly that line at exit 0, is read as complete (no recorded codex refusal exits 0 with a prompt-contained answer).
+    # PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 r1 (adversary A1): a NO-ANSWER kind never names an answer line's kind. The
+    # content filter refuses the response itself: every measured refusal (fleet-runs\review-pr880-sol-r1-20261121T0825Z,
+    # review-adversary-APP-PLAY-SCAN-PINNED-CAPTURE-GUARD-1-r1-d1708af1) has an empty stdout. So an answer that IS the
+    # sentence is a lane that answered (it printed a historical stderr line it was asked to print), even when its own
+    # stderr carries the same line as tool output; the kind is read from stderr only when there is no answer.
     $answerKinds = $null
     if (Test-LaneAnswerHasSubstance -Answer $Answer) {
         $ansLines = @((Split-LaneLines -Text $Answer) | Where-Object { Test-LaneAnswerHasSubstance -Answer $_ })
         $answerKinds = New-Object System.Collections.Generic.List[string]
         foreach ($al in $ansLines) {
-            $aks = @(if (Test-LaneErrorFramedLine -Line $al -AnswerLine) { Get-RefusalKinds -Line $al })
+            $aks = @(if (Test-LaneErrorFramedLine -Line $al -AnswerLine) { Get-RefusalKinds -Line $al | Where-Object { $script:LANE_NO_ANSWER_REFUSAL_KINDS -cnotcontains $_ } })
             if ($aks.Count -eq 0) { return $null }
             foreach ($ak in $aks) { if (-not $answerKinds.Contains($ak)) { $answerKinds.Add($ak) } }
         }
@@ -844,12 +1289,23 @@ function Get-ProviderRefusal {
         $i = $hay.IndexOf($needle, [System.StringComparison]::Ordinal)
         if ($i -ge 0) { $scan = $hay.Remove($i, $needle.Length) } else { $scan = $hay }
     }
-    foreach ($line in @(Split-LaneLines -Text $scan)) {
+    $scanLines = @(Split-LaneLines -Text $scan)
+    for ($li = 0; $li -lt $scanLines.Count; $li++) {
+        $line = $scanLines[$li]
         if (-not (Test-LaneErrorFramedLine -Line $line)) { continue }
         # every kind the stderr line names counts; the first one the answer also names is the reported kind (r4 pass 2, A3)
         $kind = $null
         foreach ($k in @(Get-RefusalKinds -Line $line)) {
-            if ($null -eq $answerKinds -or $answerKinds.Contains($k)) { $kind = $k; break }
+            if ($null -ne $answerKinds -and -not $answerKinds.Contains($k)) { continue }
+            # PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 r1 pass 2 (adversary A1): a NO-ANSWER kind is the provider ENDING the
+            # run, so it is read only from a run that ended on its own (not -TimedOut) and only when the line is the
+            # run's terminal output (Test-LaneNoAnswerRefusalIsTerminal). The same line printed earlier as tool output
+            # (a lane that read a historical stderr) is followed by more work, or by the runner's kill.
+            # r2 (adversary A1, HUB RULING): and only when a provider EVENT of this run names the same kind
+            # (-ProviderEventKind, from the codex session rollout): a lane that printed the WHOLE historical tail, footer
+            # included, and then crashed has terminal-looking text but no such event, so it reads ended-incomplete.
+            if ($script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $k -and ($TimedOut -or -not (Test-LaneOrdinalEq $ProviderEventKind $k) -or -not (Test-LaneNoAnswerRefusalIsTerminal -Lines $scanLines -Index $li -Kind $k))) { continue }
+            $kind = $k; break
         }
         if ($null -eq $kind) { continue }
         return New-RefusalRecord -Kind $kind -Engine $Engine -Match $line
