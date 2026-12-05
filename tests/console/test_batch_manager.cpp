@@ -1359,6 +1359,78 @@ TEST(BatchManager, ARefusedDeleteLeavesAVisibleTrace)
 #endif
 }
 
+/* r13 (adversary 87c40814 A2, the json's input with temporary folders): a link inside an ordinary job folder is kept
+ * with its folder, and that is said. Remove of job n, whose jobs/n holds inner (a link to unrelated files), emits
+ * jobFilesKept naming inner and logs it; the receipt goes and nothing behind the link is deleted; the walk itself
+ * returns false and names inner. Sibling (the same silence): on Windows a receipt another program holds open without
+ * delete sharing is kept and said the same way. The json's A1 input (a POSIX swap during the walk) cannot run on this
+ * Windows host; the POSIX walk goes by descriptor instead (BatchManager.cpp, removeTreeAt). */
+TEST(BatchManager, AKeptLinkOrFileInsideAJobFolderIsSaid)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString keep = root.filePath( QStringLiteral("keep") );
+    writeFile( keep + QStringLiteral("/keep.txt"), "KEEP" );
+    QTemporaryDir store;
+    writeQueue( store.path(),
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"paused\",\"job\":{\"id\":\"n\",\"clips\":[{\"path\":\"C:/clips/A\",\"outputName\":\"A\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"paused\",\"job\":{\"id\":\"u\",\"clips\":[{\"path\":\"C:/clips/B\",\"outputName\":\"B\"}],\"output\":\"D:/out2\",\"format\":\"cdng\"}}]}" );
+    const QString nested = store.filePath( QStringLiteral("jobs/n") );
+    writeFile( nested + QStringLiteral("/clip1.marxml"), "<receipt/>" );
+    const FolderLink inner( nested + QStringLiteral("/inner"), keep );
+    ASSERT_TRUE(inner.made);
+    BatchManager m( store.path() );
+    m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    QStringList kept;
+    QObject::connect( &m, &BatchManager::jobFilesKept, [&]( const QString &id, const QString &message ) {
+        kept << id + QStringLiteral("|") + message;
+    } );
+    bool mentioned = false;
+    {
+        const CapturedWarnings warnings;
+        m.removeJob( QStringLiteral("n") );
+        mentioned = warnings.mention( inner.path );
+    }
+    ASSERT_TRUE(findJob( m, QStringLiteral("n") ) == nullptr);
+    ASSERT_EQ(1, static_cast<int>( kept.size() ));
+    ASSERT_TRUE(kept.first().startsWith( QStringLiteral("n|") ));
+    ASSERT_TRUE(kept.first().contains( QDir::toNativeSeparators( inner.path ) ));
+    ASSERT_TRUE(mentioned);
+    ASSERT_TRUE(!QFileInfo::exists( nested + QStringLiteral("/clip1.marxml") ));
+    ASSERT_TRUE(QFileInfo::exists( keep + QStringLiteral("/keep.txt") ));
+    {
+        QString refused;
+        const bool whole = BatchManager::removeFolderKeepingLinks( nested, &refused );
+        ASSERT_TRUE(!whole);
+        ASSERT_TRUE(QDir::cleanPath( refused ) == QDir::cleanPath( inner.path ));
+        ASSERT_TRUE(QFileInfo::exists( keep + QStringLiteral("/keep.txt") ));
+    }
+#ifdef Q_OS_WIN
+    const QString locked = store.filePath( QStringLiteral("jobs/u/clip1.marxml") );
+    writeFile( locked, "<receipt/>" );
+    const std::wstring lockedNative = QDir::toNativeSeparators( locked ).toStdWString();
+    HANDLE reader = CreateFileW( lockedNative.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr );
+    ASSERT_TRUE(reader != INVALID_HANDLE_VALUE);
+    bool lockedMentioned = false;
+    {
+        const CapturedWarnings warnings;
+        m.removeJob( QStringLiteral("u") );
+        lockedMentioned = warnings.mention( locked );
+    }
+    CloseHandle( reader );
+    ASSERT_TRUE(findJob( m, QStringLiteral("u") ) == nullptr);
+    ASSERT_EQ(2, static_cast<int>( kept.size() ));
+    ASSERT_TRUE(kept.last().startsWith( QStringLiteral("u|") ));
+    ASSERT_TRUE(kept.last().contains( QDir::toNativeSeparators( locked ) ));
+    ASSERT_TRUE(lockedMentioned);
+    ASSERT_TRUE(QFileInfo::exists( locked ));
+#endif
+}
+
 /* r12 (adversary 43d3a7f3 A3, the json's shape with an extension-less clip placeholder): a child is started only after
  * Running and the output claim are saved, so a window killed right after the start reopens the job Paused and Resume
  * adds --resume. Here queue.json is replaced by a folder before Start queue: the save fails, so the job ends Failed with
