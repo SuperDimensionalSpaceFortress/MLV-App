@@ -15,9 +15,11 @@ tests on any OS and on the hosted Windows runner:
            resolved dependency into an empty output directory. A dependency found nowhere, or any
            later failure, leaves the output directory empty again.
 ``check``  refuses unless the staged directory holds ``igpu_recon_cuda.dll`` as an x86-64 PE32+
-           DLL whose export table resolves every name in ``igpu_recon_cuda.def`` to an entry
-           point, and whose whole import closure is a Windows system DLL or a DLL staged beside it
-           that exports every symbol imported from it by name.
+           DLL whose export table resolves every name in ``igpu_recon_cuda.def`` to a file-backed
+           entry point it implements (a forwarder is refused), and whose whole import closure is
+           an exactly named Windows system DLL or API set, or a DLL staged beside it that exports
+           every symbol imported from it by name (code, zero-fill data, or a forwarder whose
+           target is resolved the same way). Only the imported names of a dependency are judged.
 
 Exit codes: 0 OK, 2 usage, 3 REFUSED (one ``REFUSED <tag> <detail>`` line on stdout).
 """
@@ -47,6 +49,7 @@ MAX_EXPORT_NAMES = 65536
 MAX_THUNKS = 65536
 MAX_NAME_BYTES = 512
 MAX_CLOSURE = 256
+MAX_FORWARD_DEPTH = 16
 
 # DLLs a Windows 10/11 x64 machine always has in System32, plus the NVIDIA driver's nvcuda.dll.
 # nvcuda.dll ships with the display driver, never with an application: a machine without an
@@ -65,10 +68,25 @@ SYSTEM_DLLS = frozenset(
         "nvcuda.dll",
     )
 )
-# Only the API-set families every Windows 10/11 x64 release carries: the Universal CRT forwarders
-# (api-ms-win-crt-*) and the core sets (api-ms-win-core-*). Any other api-ms-/ext-ms- name is not
-# assumed present and must be staged, which in practice means the build is refused.
-SYSTEM_API_SET_PREFIXES = ("api-ms-win-crt-", "api-ms-win-core-")
+# API sets are matched by EXACT name, never by prefix (key3 B2 on a25a9d19: a made-up
+# api-ms-win-core-mlv-missing-l1-1-0.dll passed as "system"). These are the 15 Universal CRT
+# contracts every Windows 10/11 x64 release carries (what msvcp140/vcruntime140 and a /MD build
+# import), plus core contracts present since Windows 10 1507. Any other api-ms-/ext-ms- name is
+# not assumed present and must be staged, which in practice means the build is refused.
+SYSTEM_API_SETS = frozenset(
+    [f"api-ms-win-crt-{family}-l1-1-0.dll" for family in (
+        "conio", "convert", "environment", "filesystem", "heap", "locale", "math", "multibyte",
+        "private", "process", "runtime", "stdio", "string", "time", "utility",
+    )]
+    + [f"api-ms-win-core-{contract}.dll" for contract in (
+        "console-l1-1-0", "datetime-l1-1-0", "debug-l1-1-0", "errorhandling-l1-1-0", "fibers-l1-1-0",
+        "file-l1-1-0", "file-l1-2-0", "file-l2-1-0", "handle-l1-1-0", "heap-l1-1-0", "interlocked-l1-1-0",
+        "libraryloader-l1-1-0", "libraryloader-l1-2-0", "localization-l1-2-0", "memory-l1-1-0",
+        "namedpipe-l1-1-0", "processenvironment-l1-1-0", "processthreads-l1-1-0", "processthreads-l1-1-1",
+        "profile-l1-1-0", "rtlsupport-l1-1-0", "string-l1-1-0", "synch-l1-1-0", "synch-l1-2-0",
+        "sysinfo-l1-1-0", "sysinfo-l1-2-0", "timezone-l1-1-0", "util-l1-1-0",
+    )]
+)
 
 
 class PackageError(Exception):
@@ -82,7 +100,7 @@ class PackageError(Exception):
 
 def is_system_dll(name: str) -> bool:
     lowered = name.lower()
-    return lowered in SYSTEM_DLLS or lowered.startswith(SYSTEM_API_SET_PREFIXES)
+    return lowered in SYSTEM_DLLS or lowered in SYSTEM_API_SETS
 
 
 def _u16(data: bytes, offset: int, what: str) -> int:
@@ -181,11 +199,18 @@ class PeImage:
             raise PackageError("malformed-pe", f"{self.label} {what} at RVA 0x{rva:x} is not a printable ASCII name")
         return raw.decode("ascii")
 
-    def exports(self) -> list[str]:
-        """Exported names that resolve, through the ordinal table, to a nonzero mapped entry point."""
+    def export_entries(self) -> dict[str, int]:
+        """Exported name -> address-table RVA, read through the name and ordinal tables.
+
+        Only the TABLES are validated here. What an entry RVA points at is judged per name, by
+        ``export_kind``, for the names a caller needs: a real CRT DLL exports data objects whose
+        RVA lies in the zero-fill tail of .data (fable B1 on a25a9d19: msvcp140.dll's
+        ?_Clocptr@_Locimp@locale@std@@0PEAV123@EA at RVA 0x851a0, SizeOfRawData ends at 0x84c00),
+        and that is not a malformed dependency.
+        """
         rva, size = self.directory(EXPORT_DIRECTORY)
         if rva == 0 or size == 0:
-            return []
+            return {}
         base = self.offset(rva, "export directory")
         function_count = _u32(self.data, base + 20, "export NumberOfFunctions")
         name_count = _u32(self.data, base + 24, "export NumberOfNames")
@@ -194,9 +219,9 @@ class PeImage:
         ordinals_rva = _u32(self.data, base + 36, "export AddressOfNameOrdinals")
         if name_count > MAX_EXPORT_NAMES or function_count > MAX_EXPORT_NAMES:
             raise PackageError("malformed-pe", f"{self.label} declares {name_count} export names and {function_count} functions")
-        names: list[str] = []
+        entries: dict[str, int] = {}
         if not name_count:
-            return names
+            return entries
         name_table = self.offset(names_rva, "export name table")
         ordinal_table = self.offset(ordinals_rva, "export ordinal table")
         function_table = self.offset(functions_rva, "export address table")
@@ -205,12 +230,31 @@ class PeImage:
             ordinal = _u16(self.data, ordinal_table + index * 2, "export name ordinal")
             if ordinal >= function_count:
                 raise PackageError("malformed-pe", f"{self.label} export {name} has ordinal index {ordinal} past NumberOfFunctions {function_count}")
-            entry = _u32(self.data, function_table + ordinal * 4, "export address")
-            if entry == 0:
-                raise PackageError("malformed-pe", f"{self.label} export {name} has no entry point")
-            self.offset(entry, f"export {name} entry point")
-            names.append(name)
-        return names
+            entries.setdefault(name, _u32(self.data, function_table + ordinal * 4, "export address"))
+        return entries
+
+    def export_kind(self, name: str, entry: int) -> tuple[str, str]:
+        """("code", "") for an entry point backed by file bytes, ("data", "") for one in a section's
+        zero-fill tail, ("forwarder", "<DLL>.<symbol>") for an RVA inside the export directory.
+
+        Raises malformed-pe for a zero RVA or one outside every section.
+        """
+        if entry == 0:
+            raise PackageError("malformed-pe", f"{self.label} export {name} has no entry point")
+        directory_rva, directory_size = self.directory(EXPORT_DIRECTORY)
+        if directory_rva <= entry < directory_rva + directory_size:
+            target = self.ascii_at(entry, f"export {name} forwarder")
+            dll, dot, symbol = target.rpartition(".")
+            if not dot or not dll or not symbol:
+                raise PackageError("malformed-pe", f"{self.label} export {name} forwarder {target!r} is not <DLL>.<symbol>")
+            return "forwarder", target
+        for virtual_address, span, _, raw_size in self.sections:
+            if virtual_address <= entry < virtual_address + span:
+                if entry - virtual_address >= raw_size:
+                    return "data", ""
+                self.offset(entry, f"export {name} entry point")  # file-backed and inside the file
+                return "code", ""
+        raise PackageError("malformed-pe", f"{self.label} export {name} entry point RVA 0x{entry:x} is in no section")
 
     def _thunk_symbols(self, thunk_rva: int, what: str) -> list[str]:
         """By-name symbols of one import thunk array (an ordinal import is recorded as #<n>)."""
@@ -270,17 +314,25 @@ class PeImage:
 
 
 def read_def_exports(def_path: Path) -> list[str]:
-    """The EXPORTS names of a module-definition file, in order (comments and ordinals ignored)."""
+    """The EXPORTS names of a module-definition file, in order (comments and ordinals ignored).
+
+    The first export may share the EXPORTS line (``EXPORTS igpu_recon_create``); key3 B3 on
+    a25a9d19 found that name silently dropped, which shrank the required-export list.
+    """
     names: list[str] = []
     in_exports = False
     for raw_line in def_path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.split(";", 1)[0].strip()
         if not line:
             continue
-        keyword = line.split()[0].upper()
+        keyword, *rest = line.split(None, 1)
+        keyword = keyword.upper()
         if keyword == "EXPORTS":
             in_exports = True
-            continue
+            if not rest:
+                continue
+            line = rest[0].strip()
+            keyword = ""
         if keyword in {"LIBRARY", "NAME", "DESCRIPTION", "STACKSIZE", "SECTIONS", "HEAPSIZE", "VERSION"}:
             in_exports = False
             continue
@@ -298,18 +350,35 @@ def _load(path: Path, label: str) -> PeImage:
     return PeImage(path.read_bytes(), label)
 
 
-def _load_dependency(path: Path, owner: str, symbols: list[str]) -> PeImage:
-    """A staged dependency must be a DLL that exports every by-name symbol imported from it."""
+def _load_dependency(path: Path, owner: str) -> PeImage:
+    """A staged dependency must be a DLL (its symbols are checked per importer, by name)."""
     image = _load(path, path.name)
     if not image.is_dll:
         raise PackageError("not-a-dll", f"{path.name} (imported by {owner}) PE header is not marked as a DLL")
-    wanted = [symbol for symbol in symbols if not symbol.startswith("#")]
-    if wanted:
-        exported = set(image.exports())
-        missing = [symbol for symbol in wanted if symbol not in exported]
-        if missing:
-            raise PackageError("import-symbol-missing", f"{path.name} does not export {', '.join(missing[:8])} imported by {owner}")
     return image
+
+
+def _imported_symbol_forwards(image: PeImage, entries: dict[str, int], owner: str, symbols: list[str]) -> list[tuple[str, str, str]]:
+    """Verify ONLY the by-name symbols ``owner`` imports from ``image`` (fable B1 on a25a9d19).
+
+    Each must be exported with an entry point inside the image (code, or data in a zero-fill
+    tail) or be a forwarder. Returns (target DLL, target symbol, forwarded name) for each
+    forwarder, so the caller resolves the target through the closure instead of counting the
+    forwarder string as an entry point (key3 B1 class sweep: ``_load_dependency``).
+    """
+    wanted = [symbol for symbol in symbols if not symbol.startswith("#")]
+    missing = [symbol for symbol in wanted if symbol not in entries]
+    if missing:
+        raise PackageError("import-symbol-missing", f"{image.label} does not export {', '.join(missing[:8])} imported by {owner}")
+    forwards: list[tuple[str, str, str]] = []
+    for symbol in wanted:
+        kind, target = image.export_kind(symbol, entries[symbol])
+        if kind == "forwarder":
+            dll, _, target_symbol = target.rpartition(".")
+            if not dll.lower().endswith(".dll"):
+                dll += ".dll"
+            forwards.append((dll, target_symbol, symbol))
+    return forwards
 
 
 def _directory_index(directory: Path) -> dict[str, Path]:
@@ -317,29 +386,46 @@ def _directory_index(directory: Path) -> dict[str, Path]:
 
 
 def _resolve_closure(root: PeImage, root_name: str, locate) -> tuple[list[tuple[Path, PeImage]], set[str]]:
-    """Walk the import closure of ``root``; ``locate(lower_name)`` returns a Path or None."""
+    """Walk the import closure of ``root``; ``locate(lower_name)`` returns a Path or None.
+
+    Every dependency is read ONCE and every imported (DLL, symbol) pair is verified once. A
+    forwarder's target joins the closure exactly like an import, and a forwarder chain longer
+    than MAX_FORWARD_DEPTH (a loop the loader could never resolve) is refused.
+    """
     system: set[str] = set()
     found: list[tuple[Path, PeImage]] = []
-    seen = {root_name.lower()}
-    queue: list[tuple[str, PeImage]] = [(root_name, root)]
-    while queue:
-        owner, current = queue.pop(0)
-        for name, symbols in current.imports():
-            lowered = name.lower()
-            if is_system_dll(lowered):
-                system.add(lowered)
-                continue
+    loaded: dict[str, PeImage] = {root_name.lower(): root}
+    entries: dict[str, dict[str, int]] = {}
+    verified: set[tuple[str, str]] = set()
+    edges: list[tuple[str, str, list[str], int]] = [(root_name, name, symbols, 0) for name, symbols in root.imports()]
+    while edges:
+        owner, name, symbols, depth = edges.pop(0)
+        if depth > MAX_FORWARD_DEPTH:
+            raise PackageError("forwarder-loop", f"{name}!{','.join(symbols)} (via {owner}) is more than {MAX_FORWARD_DEPTH} forwarders deep")
+        lowered = name.lower()
+        if is_system_dll(lowered):
+            system.add(lowered)
+            continue
+        if lowered not in loaded:
             target = locate(lowered)
             if target is None:
                 raise PackageError("import-unresolved", f"{name} (imported by {owner}) is neither a Windows system DLL nor available to stage")
-            dependency = _load_dependency(target, owner, symbols)
-            if lowered in seen:
-                continue
             if len(found) >= MAX_CLOSURE:
                 raise PackageError("closure-too-large", f"more than {MAX_CLOSURE} bundled dependencies")
-            seen.add(lowered)
+            dependency = _load_dependency(target, owner)
+            loaded[lowered] = dependency
             found.append((target, dependency))
-            queue.append((target.name, dependency))
+            edges.extend((target.name, child, child_symbols, 0) for child, child_symbols in dependency.imports())
+        image = loaded[lowered]
+        # A forwarded symbol (depth > 0) is always followed, so a loop reaches the depth cap.
+        todo = [symbol for symbol in symbols if depth or (lowered, symbol) not in verified]
+        verified.update((lowered, symbol) for symbol in todo)
+        if not any(not symbol.startswith("#") for symbol in todo):
+            continue
+        if lowered not in entries:
+            entries[lowered] = image.export_entries()
+        for dll, target_symbol, via in _imported_symbol_forwards(image, entries[lowered], owner, todo):
+            edges.append((f"{image.label} (forwarding {via})", dll, [target_symbol], depth + 1))
     return found, system
 
 
@@ -354,10 +440,17 @@ def check_staged(staged_dir: Path, def_path: Path) -> dict[str, object]:
     if not image.is_dll:
         raise PackageError("not-a-dll", f"{DLL_NAME} PE header is not marked as a DLL")
     required = read_def_exports(def_path)
-    exported = set(image.exports())
+    exported = image.export_entries()
     missing = [name for name in required if name not in exported]
     if missing:
         raise PackageError("exports-missing", f"{DLL_NAME} lacks {len(missing)} export(s) named in {def_path.name}: {', '.join(missing)}")
+    for name in required:
+        kind, target = image.export_kind(name, exported[name])
+        if kind == "forwarder":
+            # key3 B1 on a25a9d19: a forwarder string is not an entry point of this DLL.
+            raise PackageError("export-forwarded", f"{DLL_NAME} export {name} (named in {def_path.name}) forwards to {target} instead of being implemented")
+        if kind == "data":
+            raise PackageError("export-not-code", f"{DLL_NAME} export {name} (named in {def_path.name}) points at zero-fill data, not code")
     found, system = _resolve_closure(image, DLL_NAME, index.get)
     return {
         "dll": DLL_NAME,
@@ -374,7 +467,10 @@ def stage(dll: Path, def_path: Path, out_dir: Path, runtime_dirs: list[Path]) ->
     """Resolve the DLL's non-system import closure, then copy it all into an empty ``out_dir``.
 
     Nothing is written until the whole closure resolves, and any failure after the first copy
-    removes every file this call wrote, so a corrected retry starts from the same empty directory.
+    attempts to remove EVERY file this call wrote, so a corrected retry starts from the same empty
+    directory. The original failure is re-raised unchanged; a file that could not be removed is
+    listed on it as ``cleanup_residue`` (key3 B5 on a25a9d19: the first unlink error used to stop
+    the loop and replace the refusal tag with io-error).
     """
     source = _load(dll, str(dll))
     if not source.is_dll:
@@ -400,9 +496,15 @@ def stage(dll: Path, def_path: Path, out_dir: Path, runtime_dirs: list[Path]) ->
                 written.append(target)
                 handle.write(data)
         return check_staged(out_dir, def_path)
-    except BaseException:
+    except BaseException as failure:
+        residue: list[str] = []
         for target in written:
-            target.unlink(missing_ok=True)
+            try:
+                target.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                residue.append(f"{target} ({cleanup_error.__class__.__name__}: {cleanup_error})")
+        if residue:
+            failure.cleanup_residue = residue  # type: ignore[attr-defined]
         raise
 
 
@@ -432,11 +534,13 @@ def main(argv: list[str] | None = None) -> int:
             report = stage(args.dll, args.def_path, args.out_dir, list(args.runtime_dir))
         else:
             report = check_staged(args.staged_dir, args.def_path)
-    except PackageError as exc:
-        print(f"REFUSED {exc.tag} {exc.detail}")
-        return 3
-    except (OSError, UnicodeDecodeError) as exc:
-        print(f"REFUSED io-error {exc}")
+    except (PackageError, OSError, UnicodeDecodeError) as exc:
+        if isinstance(exc, PackageError):
+            print(f"REFUSED {exc.tag} {exc.detail}")
+        else:
+            print(f"REFUSED io-error {exc}")
+        for residue in getattr(exc, "cleanup_residue", []):
+            print(f"CLEANUP-FAILED {residue}")
         return 3
     print(_report_line(report))
     return 0

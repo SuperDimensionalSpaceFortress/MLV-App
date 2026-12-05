@@ -36,6 +36,23 @@ $testsrc = Join-Path $Dir 'dll_test.cpp'
 $testexe = Join-Path $Dir 'dll_test.exe'
 $gpuRoot = (Resolve-Path (Join-Path $Dir '..')).Path
 
+# -CudaRoot is validated FIRST, before any toolchain discovery, so a bad value is refused the
+# same way on every host. -Dir reaches the same .cmd lines (key3 B4 class sweep): a % in it is
+# re-expanded by cmd, and a " breaks the quoting. A ! stays allowed there (the board root holds
+# one, and the nvcc line runs with cmd's default delayed-expansion setting, as before).
+if ("$Dir|$gpuRoot" -match '[%"]') { throw "-Dir must not contain % or `" (cmd would re-expand or re-quote it in the build .cmd): $Dir" }
+if ($CudaRoot) {
+    if (-not (Test-Path -LiteralPath $CudaRoot -PathType Container)) { throw "-CudaRoot is not a directory: $CudaRoot" }
+    $cudaRoot = (Resolve-Path -LiteralPath $CudaRoot).Path
+    # The compiler command goes through an ASCII .cmd file below, which would turn any other
+    # character into '?' and run a different path; refuse it here instead. cmd also re-expands
+    # %VAR% (and !VAR! under delayed expansion, a registry default) in that line, and a " or ^
+    # would break its quoting (key3 B4 on a25a9d19: C:\CUDA%OS%\v12.6 ran
+    # C:\CUDAWindows_NT\v12.6\bin\nvcc.exe), so those are refused too.
+    if ($cudaRoot -match '[^\x20-\x7E]') { throw "-CudaRoot must be a printable-ASCII path (the build .cmd is ASCII): $cudaRoot" }
+    if ($cudaRoot -match '[%!"^]') { throw "-CudaRoot must not contain % ! `" or ^ (cmd would re-expand or re-quote it in the build .cmd): $cudaRoot" }
+}
+
 # locate MSVC vcvars64 + nvcc (same discovery as build-cuda.ps1)
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Select-Object -First 1
@@ -43,13 +60,7 @@ if (-not $vsRoot) { throw "MSVC (VC tools) not found via vswhere" }
 $vcvars = Join-Path $vsRoot 'VC\Auxiliary\Build\vcvars64.bat'
 if (-not (Test-Path $vcvars)) { throw "vcvars64 not found: $vcvars" }
 
-if ($CudaRoot) {
-    if (-not (Test-Path -LiteralPath $CudaRoot -PathType Container)) { throw "-CudaRoot is not a directory: $CudaRoot" }
-    $cudaRoot = (Resolve-Path -LiteralPath $CudaRoot).Path
-    # The compiler command goes through an ASCII .cmd file below, which would turn any other
-    # character into '?' and run a different path; refuse it here instead.
-    if ($cudaRoot -match '[^\x20-\x7E]') { throw "-CudaRoot must be a printable-ASCII path (the build .cmd is ASCII): $cudaRoot" }
-} else {
+if (-not $CudaRoot) {
     $cudaRoot = (Get-ChildItem 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA' -Directory |
         Sort-Object Name -Descending | Select-Object -First 1).FullName
 }

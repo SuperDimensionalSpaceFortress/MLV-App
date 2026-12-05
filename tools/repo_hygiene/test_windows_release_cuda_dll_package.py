@@ -19,13 +19,16 @@ committed), so they run on any OS:
 from __future__ import annotations
 
 import hashlib
+import io
 import random
 import re
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -52,11 +55,17 @@ def make_pe(
     delay_va_form: bool = False,
     export_tables: bool = True,
     image_base: int = 0x180000000,
+    data_exports: list[str] = (),  # type: ignore[assignment]
+    forwarders: dict[str, str] | None = None,
 ) -> bytes:
     """A minimal PE32+ image: one section holding code, the export and the import directories.
 
     An import is a DLL name or a (DLL name, [symbol, ...]) pair; symbols become hint/name thunks.
+    ``data_exports`` point into a zero-fill tail of the section (VirtualSize > SizeOfRawData),
+    the layout of msvcp140.dll's data exports; ``forwarders`` maps a name to a ``DLL.symbol``
+    string stored inside the export directory, the PE forwarder form.
     """
+    forwarders = dict(forwarders or {})
     body = bytearray()
 
     def put(blob: bytes, align: int = 4) -> int:
@@ -81,16 +90,20 @@ def make_pe(
 
     code = put(b"\xc3" * 16)
     export_rva = export_size = 0
-    if exports:
-        name_rvas = [string(name) for name in exports]
+    functions = 0
+    all_names = list(exports) + list(data_exports) + list(forwarders)
+    forwarder_rvas: list[int] = []
+    if all_names:
+        name_rvas = [string(name) for name in all_names]
         names_table = put(b"".join(struct.pack("<I", rva) for rva in name_rvas))
         if export_tables:
-            functions = put(b"".join(struct.pack("<I", code) for _ in exports))
-            ordinals = put(b"".join(struct.pack("<H", index) for index in range(len(exports))), 2)
+            functions = put(b"\0" * 4 * len(all_names))  # filled in once the tail is known
+            ordinals = put(b"".join(struct.pack("<H", index) for index in range(len(all_names))), 2)
         else:
-            functions = ordinals = 0
-        export_rva = put(struct.pack("<IIHHIIIIIII", 0, 0, 0, 0, string("igpu_recon_cuda.dll"), 1, len(exports), len(exports), functions, names_table, ordinals))
-        export_size = 40
+            ordinals = 0
+        export_rva = put(struct.pack("<IIHHIIIIIII", 0, 0, 0, 0, string("igpu_recon_cuda.dll"), 1, len(all_names), len(all_names), functions, names_table, ordinals))
+        forwarder_rvas = [string(target) for target in forwarders.values()]
+        export_size = SECTION_RVA + len(body) - export_rva
     import_rva = import_size = 0
     if imports:
         rows = []
@@ -117,6 +130,12 @@ def make_pe(
         delay_size = len(descriptors)
     while len(body) % 0x200:
         body.append(0)
+    raw_size = len(body)
+    virtual_size = raw_size + (0x100 + 16 * len(data_exports) if data_exports else 0)
+    if functions:
+        entries = [code] * len(exports) + [SECTION_RVA + raw_size + 16 * index for index in range(len(data_exports))] + forwarder_rvas
+        at = functions - SECTION_RVA
+        body[at : at + 4 * len(entries)] = b"".join(struct.pack("<I", entry) for entry in entries)
 
     directories = [(0, 0)] * 16
     directories[0] = (export_rva, export_size)
@@ -131,7 +150,7 @@ def make_pe(
         struct.pack_into("<II", optional, 112 + index * 8, rva, size)
     characteristics = 0x0022 | (0x2000 if dll else 0)
     coff = struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, len(optional), characteristics)
-    section = struct.pack("<8sIIIIIIHHI", b".rdata", len(body), SECTION_RVA, len(body), SECTION_RAW, 0, 0, 0, 0, 0x60000020)
+    section = struct.pack("<8sIIIIIIHHI", b".rdata", virtual_size, SECTION_RVA, raw_size, SECTION_RAW, 0, 0, 0, 0, 0x60000020)
     dos = bytearray(64)
     dos[0:2] = b"MZ"
     struct.pack_into("<I", dos, 0x3C, 64)
@@ -285,20 +304,212 @@ class CheckStagedTests(_Tmp):
         self.refused("closure-too-large")
 
 
+MSVCP_DATA_EXPORT = "?_Clocptr@_Locimp@locale@std@@0PEAV123@EA"
+SYSTEM32 = Path(r"C:\Windows\System32")
+
+
+class KeyR1BlockerTests(_Tmp):
+    """r2 rows: each fails on a25a9d19 and passes on the fix (fable B1, key3 B1-B3, B5)."""
+
+    def test_fable_b1_a_crt_shaped_dependency_with_data_exports_in_a_zero_fill_tail_is_admitted(self) -> None:
+        # msvcp140.dll exports data objects past SizeOfRawData of .data; a25a9d19 called it malformed-pe.
+        self.put_backend([("MSVCP140.dll", ["_Mtx_lock", MSVCP_DATA_EXPORT])])
+        (self.staged / "msvcp140.dll").write_bytes(make_pe(["_Mtx_lock", "_Xtime_get_ticks"], ["KERNEL32.dll"], data_exports=[MSVCP_DATA_EXPORT, "?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"]))
+        self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["bundled"], ["msvcp140.dll"])
+
+    def test_fable_b1_stage_admits_the_crt_shaped_dependency(self) -> None:
+        built = self.tmp / "build" / "igpu_recon_cuda.dll"
+        built.parent.mkdir()
+        built.write_bytes(make_pe(def_exports(), [("MSVCP140.dll", ["_Mtx_lock"])]))
+        crt = self.tmp / "crt"
+        crt.mkdir()
+        (crt / "msvcp140.dll").write_bytes(make_pe(["_Mtx_lock"], ["KERNEL32.dll"], data_exports=[MSVCP_DATA_EXPORT]))
+        self.assertEqual(pkg.stage(built, DEF_PATH, self.tmp / "out", [crt])["bundled"], ["msvcp140.dll"])
+
+    @unittest.skipUnless((SYSTEM32 / "msvcp140.dll").is_file() and (SYSTEM32 / "vcruntime140_1.dll").is_file(), "needs a real MSVC CRT (Windows)")
+    def test_fable_b1_stage_admits_the_real_msvcp140_closure(self) -> None:
+        crt = self.tmp / "crt"
+        crt.mkdir()
+        for name in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+            (crt / name).write_bytes((SYSTEM32 / name).read_bytes())
+        built = self.tmp / "build" / "igpu_recon_cuda.dll"
+        built.parent.mkdir()
+        built.write_bytes(make_pe(def_exports(), ["KERNEL32.dll", ("MSVCP140.dll", ["_Mtx_lock", "_Mtx_unlock", "_Xtime_get_ticks", MSVCP_DATA_EXPORT]), ("VCRUNTIME140.dll", ["memcpy"])]))
+        report = pkg.stage(built, DEF_PATH, self.tmp / "out", [crt])
+        self.assertEqual(sorted(report["bundled"]), ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"])
+
+    def test_key3_b1_a_forwarded_def_export_is_not_an_entry_point(self) -> None:
+        names = [name for name in def_exports() if name != "igpu_recon_run"]
+        (self.staged / "igpu_recon_cuda.dll").write_bytes(make_pe(names, forwarders={"igpu_recon_run": "absent.igpu_recon_run"}))
+        self.assertIn("absent.igpu_recon_run", self.refused("export-forwarded").detail)
+
+    def test_key3_b1_sibling_a_forwarded_dependency_symbol_resolves_through_the_closure(self) -> None:
+        self.put_backend([("helper.dll", ["f"])])
+        (self.staged / "helper.dll").write_bytes(make_pe(["other"], ["KERNEL32.dll"], forwarders={"f": "absent.g"}))
+        self.assertIn("absent.dll", self.refused("import-unresolved").detail)
+        (self.staged / "absent.dll").write_bytes(make_pe(["other"], ["KERNEL32.dll"]))
+        self.assertIn("absent.dll does not export g", self.refused("import-symbol-missing").detail)
+        (self.staged / "absent.dll").write_bytes(make_pe(["g"], ["KERNEL32.dll"]))
+        self.assertEqual(sorted(pkg.check_staged(self.staged, DEF_PATH)["bundled"]), ["absent.dll", "helper.dll"])
+
+    def test_key3_b1_sibling_a_forwarder_to_a_system_dll_is_admitted_and_a_loop_is_refused(self) -> None:
+        self.put_backend([("helper.dll", ["f"])])
+        (self.staged / "helper.dll").write_bytes(make_pe([], ["KERNEL32.dll"], forwarders={"f": "KERNEL32.HeapAlloc"}))
+        self.assertIn("kernel32.dll", pkg.check_staged(self.staged, DEF_PATH)["system_imports"])
+        (self.staged / "helper.dll").write_bytes(make_pe([], ["KERNEL32.dll"], forwarders={"f": "loop.f"}))
+        (self.staged / "loop.dll").write_bytes(make_pe([], ["KERNEL32.dll"], forwarders={"f": "helper.f"}))
+        self.refused("forwarder-loop")
+
+    def test_key3_b2_a_made_up_api_set_is_not_a_system_dll(self) -> None:
+        for name in ("api-ms-win-core-mlv-missing-l1-1-0.dll", "api-ms-win-crt-mlv-missing-l1-1-0.dll"):
+            with self.subTest(name=name):
+                self.put_backend([name])
+                self.assertIn(name, self.refused("import-unresolved").detail)
+        self.put_backend(["api-ms-win-crt-runtime-l1-1-0.dll", "api-ms-win-crt-heap-l1-1-0.dll", "api-ms-win-core-synch-l1-2-0.dll"])
+        self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["bundled"], [])
+
+    def test_key3_b3_an_export_on_the_exports_line_is_required(self) -> None:
+        same_line = self.tmp / "same-line.def"
+        same_line.write_text("LIBRARY igpu_recon_cuda\nEXPORTS igpu_recon_create\n    igpu_recon_run\n", encoding="ascii")
+        self.assertEqual(pkg.read_def_exports(same_line), ["igpu_recon_create", "igpu_recon_run"])
+        (self.staged / "igpu_recon_cuda.dll").write_bytes(make_pe(["igpu_recon_run"]))
+        with self.assertRaises(pkg.PackageError) as caught:
+            pkg.check_staged(self.staged, same_line)
+        self.assertEqual(caught.exception.tag, "exports-missing")
+        self.assertIn("igpu_recon_create", caught.exception.detail)
+
+    def test_key3_b5_rollback_attempts_every_unlink_and_keeps_the_original_refusal(self) -> None:
+        built = self.tmp / "igpu_recon_cuda.dll"
+        built.write_bytes(make_pe(def_exports(), [("VCRUNTIME140.dll", ["memcpy"])]))
+        crt = self.tmp / "crt"
+        crt.mkdir()
+        (crt / "vcruntime140.dll").write_bytes(make_pe(["memcpy"], ["KERNEL32.dll"]))
+        narrow = self.tmp / "narrow.def"
+        narrow.write_text("EXPORTS\n    igpu_recon_not_built\n", encoding="ascii")
+        out = self.tmp / "out"
+        original_unlink = Path.unlink
+
+        def locked_backend(path: Path, missing_ok: bool = False) -> None:
+            if path.name == pkg.DLL_NAME and path.parent == out:
+                raise PermissionError(13, "held open by a scanner", str(path))
+            original_unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", locked_backend):
+            with self.assertRaises(pkg.PackageError) as caught:
+                pkg.stage(built, narrow, out, [crt])
+            self.assertEqual(caught.exception.tag, "exports-missing")
+            self.assertEqual(sorted(p.name for p in out.iterdir()), [pkg.DLL_NAME])  # vcruntime140.dll was still removed
+            self.assertEqual(len(caught.exception.cleanup_residue), 1)
+            self.assertIn(pkg.DLL_NAME, caught.exception.cleanup_residue[0])
+            stdout = io.StringIO()
+            for leftover in out.iterdir():
+                original_unlink(leftover)
+            with redirect_stdout(stdout):
+                code = pkg.main(["stage", "--dll", str(built), "--def", str(narrow), "--out-dir", str(out), "--runtime-dir", str(crt)])
+        lines = stdout.getvalue().splitlines()
+        self.assertEqual(code, 3)
+        self.assertTrue(lines[0].startswith("REFUSED exports-missing "), lines)
+        self.assertTrue(lines[1].startswith("CLEANUP-FAILED ") and pkg.DLL_NAME in lines[1], lines)
+
+
+@unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell 7")
+class BuildScriptCudaRootGuardTests(unittest.TestCase):
+    """key3 B4: build-backend-dll.ps1 refuses a -CudaRoot cmd would re-expand, before any toolchain lookup."""
+
+    SCRIPT = ROOT / "tools" / "gpu" / "backend" / "build-backend-dll.ps1"
+
+    def run_script(self, cuda_root: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(self.SCRIPT), "-CudaRoot", str(cuda_root), "-SkipHarness"],
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+
+    def test_key3_b4_percent_and_bang_in_cuda_root_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for leaf in ("CUDA%OS%v12.6", "CUDA!OS!v12.6", "CUDA^v12.6"):
+                with self.subTest(leaf=leaf):
+                    root = Path(tmp) / leaf
+                    root.mkdir()
+                    result = self.run_script(root)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("-CudaRoot must not contain", result.stdout + result.stderr)
+            plain = Path(tmp) / "CUDAv12.6"
+            plain.mkdir()
+            result = self.run_script(plain)
+            self.assertNotEqual(result.returncode, 0)  # no nvcc there; the guard itself admits it
+            self.assertNotIn("-CudaRoot must not contain", result.stdout + result.stderr)
+
+
+class DefParserOracleTests(unittest.TestCase):
+    """Property (FIX-ROUND-CLASS-SWEEP-1 item 4): generated .def texts against the generator's own name list."""
+
+    def test_generated_def_files_parse_to_exactly_the_generated_names(self) -> None:
+        rng = random.Random(20261205)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gen.def"
+            for _ in range(400):
+                names = [f"f{rng.randrange(10**6)}_{index}" for index in range(rng.randint(1, 6))]
+                lines = [rng.choice(["", "LIBRARY igpu_recon_cuda", "; header comment"])]
+                rendered = []
+                for name in names:
+                    entry = name
+                    if rng.random() < 0.3:
+                        entry += f"=internal_{name}"
+                    if rng.random() < 0.3:
+                        entry += f" @{rng.randint(1, 99)}"
+                    if rng.random() < 0.2:
+                        entry += " ; trailing comment"
+                    rendered.append(entry)
+                if rng.random() < 0.5:  # key3 B3: the first export shares the EXPORTS line
+                    lines.append("EXPORTS" + rng.choice([" ", "\t", "  "]) + rendered[0])
+                    rendered = rendered[1:]
+                else:
+                    lines.append("EXPORTS")
+                lines += [rng.choice(["    ", "\t", ""]) + entry for entry in rendered]
+                path.write_text("\n".join(lines) + "\n", encoding="ascii")
+                self.assertEqual(pkg.read_def_exports(path), names, path.read_text(encoding="ascii"))
+
+
+class ExportKindOracleTests(unittest.TestCase):
+    """Property: every generated export layout classifies exactly as built (code, data tail, forwarder)."""
+
+    def test_generated_export_layouts_classify_as_built(self) -> None:
+        rng = random.Random(1013)
+        for _ in range(200):
+            code = [f"c{index}" for index in range(rng.randint(0, 5))]
+            data = [f"d{index}" for index in range(rng.randint(0, 5))]
+            forwards = {f"w{index}": f"T{index}.s{index}" for index in range(rng.randint(0, 3))}
+            if not (code or data or forwards):
+                continue
+            image = pkg.PeImage(make_pe(code, data_exports=data, forwarders=forwards), "gen")
+            entries = image.export_entries()
+            self.assertEqual(set(entries), set(code) | set(data) | set(forwards))
+            for name in code:
+                self.assertEqual(image.export_kind(name, entries[name]), ("code", ""))
+            for name in data:
+                self.assertEqual(image.export_kind(name, entries[name]), ("data", ""))
+            for name, target in forwards.items():
+                self.assertEqual(image.export_kind(name, entries[name]), ("forwarder", target))
+
+
 class ParserNeverCrashesTests(unittest.TestCase):
     """Property: any prefix or byte-flipped variant of a good image is OK or a typed refusal."""
 
     def outcome(self, data: bytes) -> str:
         try:
             image = pkg.PeImage(data, "fuzz")
-            image.exports()
+            for name, entry in image.export_entries().items():
+                image.export_kind(name, entry)
             image.imports()
         except pkg.PackageError as exc:
             return exc.tag
         return "ok"
 
     def good(self) -> bytes:
-        return make_pe(def_exports(), ["KERNEL32.dll", ("VCRUNTIME140.dll", ["memcpy", "memset"])], [("nvcuda.dll", ["cuInit"])])
+        return make_pe(
+            def_exports(), ["KERNEL32.dll", ("VCRUNTIME140.dll", ["memcpy", "memset"])], [("nvcuda.dll", ["cuInit"])],
+            data_exports=["?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"], forwarders={"fwd": "NTDLL.RtlAllocateHeap"},
+        )
 
     def test_every_truncation_is_typed(self) -> None:
         good = self.good()
