@@ -1450,5 +1450,123 @@ class PartSeedHeadSkewTests(unittest.TestCase):
                 self.assertEqual(verdict, expected)
 
 
+# CI-ORACLE-PART-SEEDS-HEAD-SKEW-1 r2: GitHub reads a scalar that holds `${{ }}` as ONE expression,
+# format('<literal>', <expr0>, <expr1>, ...) with `'` written `''`, `{` and `}` doubled and `{n}` where each
+# expression stood, and refuses the whole workflow file when that expression is over 21000 characters. PR 1017
+# head 54cb65f7 grew the pipeline step's body to 21596 characters (21962 as the expression) and run 47549835310
+# said "Invalid workflow file: (Line: 738, Col: 14): Exceeded max expression length 21000". A refused file starts
+# no job, so no pull_request Tests run was created at all and nothing else here could see it.
+MAX_EXPRESSION_LENGTH = 21000
+EXPRESSION_OPEN = "${{"
+EXPRESSION_CLOSE = "}}"
+_BLOCK_SCALAR_KEY = re.compile(r"^(?P<indent>[ -]*)[A-Za-z0-9_-]+:[ \t]+[|>][-+0-9]*[ \t]*(?:#.*)?$")
+
+
+def _block_scalars(text: str) -> Iterator[tuple[int, str]]:
+    """(1-based line of the key, value) for each `key: |` / `key: >` block scalar, read as literal (an upper bound for `>`)."""
+    lines = _ps_lines(text)
+    index = 0
+    while index < len(lines):
+        if not _BLOCK_SCALAR_KEY.match(lines[index]):
+            index += 1
+            continue
+        key_line = index
+        key_column = len(lines[index]) - len(lines[index].lstrip(" -"))
+        index += 1
+        content_indent: int | None = None
+        body: list[str] = []
+        while index < len(lines):
+            line = lines[index]
+            if not line.strip(" "):
+                body.append("")
+                index += 1
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if content_indent is None:
+                if indent <= key_column:
+                    break
+                content_indent = indent
+            if indent < content_indent:
+                break
+            body.append(line[content_indent:])
+            index += 1
+        while body and body[-1] == "":
+            body.pop()
+        yield key_line + 1, "\n".join(body) + "\n" if body else ""
+
+
+def github_expression(value: str) -> str | None:
+    """The expression GitHub builds from a scalar that holds `${{ }}`, or None when it holds none (no cap applies)."""
+    if EXPRESSION_OPEN not in value:
+        return None
+    literal: list[str] = []
+    args: list[str] = []
+    position = 0
+    while True:
+        start = value.find(EXPRESSION_OPEN, position)
+        if start < 0:
+            text = value[position:]
+        else:
+            text = value[position:start]
+        literal.append(text.replace("'", "''").replace("{", "{{").replace("}", "}}"))
+        if start < 0:
+            break
+        end = value.find(EXPRESSION_CLOSE, start + len(EXPRESSION_OPEN))
+        if end < 0:
+            raise ValueError(f"unclosed expression at offset {start}")
+        literal.append("{%d}" % len(args))
+        args.append(value[start + len(EXPRESSION_OPEN) : end].strip())
+        position = end + len(EXPRESSION_CLOSE)
+    return "format('" + "".join(literal) + "'" + "".join(", " + arg for arg in args) + ")"
+
+
+def workflow_expressions_over_cap(text: str) -> list[str]:
+    """`line N: <length>` for each block scalar whose GitHub expression is over MAX_EXPRESSION_LENGTH."""
+    over = []
+    for line, value in _block_scalars(text):
+        expression = github_expression(value)
+        if expression is not None and len(expression) > MAX_EXPRESSION_LENGTH:
+            over.append(f"line {line}: {len(expression)}")
+    return over
+
+
+class WorkflowExpressionLengthTests(unittest.TestCase):
+    """No workflow scalar is longer, as GitHub's expression, than the 21000 characters GitHub accepts."""
+
+    def test_the_expression_model_matches_githubs_format(self) -> None:
+        self.assertIsNone(github_expression("echo plain {braces} and 'quotes'\n"))
+        self.assertEqual(
+            github_expression("$p = '${{ matrix.part }}'; if ($x) { throw \"${{strategy.job-total}}\" }\n"),
+            "format('$p = ''{0}''; if ($x) {{ throw \"{1}\" }}\n', matrix.part, strategy.job-total)",
+        )
+
+    def test_block_scalars_end_where_yaml_ends_them(self) -> None:
+        text = (
+            "jobs:\n  a:\n    steps:\n      - name: one\n        run: |\n          first ${{ x }}\n\n"
+            "            nested\n        shell: pwsh\n      - run: >-\n          second\n"
+        )
+        self.assertEqual(list(_block_scalars(text)), [(5, "first ${{ x }}\n\n  nested\n"), (10, "second\n")])
+
+    def test_the_cap_is_measured_at_the_boundary(self) -> None:
+        fixed = len(github_expression("${{ x }}\n"))
+        at_cap = "run: |\n  " + "a" * (MAX_EXPRESSION_LENGTH - fixed) + "${{ x }}\n"
+        self.assertEqual(workflow_expressions_over_cap(at_cap), [])
+        self.assertEqual(workflow_expressions_over_cap(at_cap.replace("a", "aa", 1)), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
+        # Braces and quotes are doubled in the expression, so they count twice.
+        self.assertEqual(workflow_expressions_over_cap(at_cap.replace("a", "{", 1)), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
+
+    def test_every_workflow_scalar_fits_githubs_expression_cap(self) -> None:
+        workflows = sorted((plan.REPO_ROOT / ".github" / "workflows").glob("*.y*ml"))
+        self.assertIn(plan.WORKFLOW_PATH.resolve(), [path.resolve() for path in workflows])
+        for path in workflows:
+            with self.subTest(workflow=path.name):
+                text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+                self.assertEqual(
+                    workflow_expressions_over_cap(text), [],
+                    f"GitHub refuses {path.name} ('Exceeded max expression length {MAX_EXPRESSION_LENGTH}') and runs none of its jobs; "
+                    "move notes out of the run body into YAML comments above `run:`, or move code to a script",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
