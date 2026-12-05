@@ -784,6 +784,8 @@ static playback_slip::PresentSetupSample presentSetupSampleFromTelemetry( const 
     part( SetupPart::BlurCheck ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_check_ms" );
     part( SetupPart::Realloc ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_realloc_ms" );
     part( SetupPart::Sampling ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_sampling_ms" );
+    // r5 (r4 adversary pass 10 A1): the presenter allocated a fresh texture (never startup)
+    s.textureAllocated = telemetryBoolValue( timing, "gpu_playback_recon_texture_present_setup_texture_allocated" );
     return s;
 }
 
@@ -801,6 +803,7 @@ static playback_slip::PresentSetupSample presentSetupSampleFromTiming( const Gpu
     part( SetupPart::BlurCheck ) = st.blur_check_ms;
     part( SetupPart::Realloc ) = st.realloc_ms;
     part( SetupPart::Sampling ) = st.sampling_ms;
+    s.textureAllocated = st.texture_allocated;   // r5 (r4 adversary pass 10 A1)
     return s;
 }
 
@@ -6882,6 +6885,10 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 QStringLiteral("gpu_playback_recon_texture_present_setup_realloc_ms"), st.realloc_ms );
             readyFrame.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_setup_sampling_ms"), st.sampling_ms );
+            // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5: the presenter allocated a fresh texture (read back by
+            // presentSetupSampleFromTelemetry; an allocation is never startup)
+            readyFrame.stageTimingTelemetry.insert(
+                QStringLiteral("gpu_playback_recon_texture_present_setup_texture_allocated"), st.texture_allocated );
             readyFrame.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_setup_lut_rebuilt"), st.lut_rebuilt );
             readyFrame.stageTimingTelemetry.insert(

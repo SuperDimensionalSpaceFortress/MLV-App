@@ -183,7 +183,9 @@ struct PresentSetupSample
  *  steady, so a missing frame can never hide a stall. The window counts MEASURED setups (presentSetupMeasured) over
  *  the whole session: the first measured one is the allocation (the one the legacy counters exclude when it comes
  *  first), the next kPresentSetupStartupSamples are startup. A present refused before its setup reports all-zero
- *  setup keys and ran no setup: it takes no slot and is neither startup nor steady (r1 adversary passes 1-2). */
+ *  setup keys and ran no setup: it takes no slot and is neither startup nor steady (r1 adversary passes 1-2).
+ *  r5 (r4 adversary pass 10 A1): a setup whose presenter allocated a fresh display or recon-source texture
+ *  (textureAllocated, GpuPresentSetupTiming::texture_allocated) is never startup: it keeps its ordinal and is steady. */
 inline constexpr int kPresentSetupStartupSamples = 4;
 
 /*! A setup block ran when its total or any timed part is above zero. A present the viewport or window refused before
@@ -802,7 +804,10 @@ public:
         const double setupMs = presentSetupEffectiveMs( s );
         // Startup only for a measured setup with a finite total on a measured frame inside the window; an unknown frame
         // or a non-finite total is never startup. A phantom is neither startup nor steady (it is never over 50 ms).
-        const bool startup = measured && std::isfinite( setupMs ) && frame >= 0
+        // r5 (r4 adversary pass 10 A1): a setup whose presenter allocated a fresh texture is never startup either. An
+        // allocation is not play-start cost: after an adopted staged pair (no allocation, ordinal 1) a later fresh
+        // allocation inside the window is steady. It still takes its ordinal, so the ordinals after it are unchanged.
+        const bool startup = measured && !s.textureAllocated && std::isfinite( setupMs ) && frame >= 0
                           && m_setupMeasured >= 2 && m_setupMeasured <= 1 + kPresentSetupStartupSamples;
         const bool steady = measured && !startup;
         if( setupMs > kPresentSetupStallMs )   // > 50 implies measured, so the two counters sum to the total
