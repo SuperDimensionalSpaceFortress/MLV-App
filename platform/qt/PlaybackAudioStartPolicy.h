@@ -146,8 +146,17 @@ public:
     /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A6 on 2a06342c): the length of the clip's audio (ms); the gate clamps
      *  a handover past it to the end, so nothing plays there. */
     virtual double contentEndMs() { return std::numeric_limits<double>::infinity(); }
-    virtual double contentServedSinceOpenMs() { return std::numeric_limits<double>::quiet_NaN(); }   // r3 p7 RED stub
-    virtual void handOverAfterQueued( double contentMs, double ) { handOver( contentMs ); }        // r3 p7 RED stub
+    /*! r3 (adversary pass 7 A3 on 86546806): the content the gate served since its newest open (ms; 0 while closed). With
+     *  the served and processed counts it times the content that actually plays, whenever the open happened. NaN: unknown
+     *  (the engine then takes the clock reads around the open as the lag, which can only over-state it). */
+    virtual double contentServedSinceOpenMs() { return std::numeric_limits<double>::quiet_NaN(); }
+    /*! r3 (adversary pass 7 A4 on 86546806): handOver() when \a queuedMs of earlier output (served, not yet processed) is
+     *  still ahead of the content: a sink muted by a stop stays muted until that old output has played out. */
+    virtual void handOverAfterQueued( double contentMs, double queuedMs )
+    {
+        (void)queuedMs;
+        handOver( contentMs );
+    }
 };
 
 /*! The held-sink state machine. Audio thread only. */
@@ -293,10 +302,11 @@ public:
             const double servedMs = m_sink.servedMs();
             const double processedMs = m_sink.processedMs();
             const double tryLatencyMs = outputLatencyMs( servedMs, processedMs, m_hostBufferMs );
+            const double tryQueuedMs = outputLatencyMs( servedMs, processedMs, 0.0 );   // pass 7 A4: old output still in the ring
             const double tryHandoverMs = m_sink.nowMs();
             const double tryContentMs = handoverContentMs( frame, tryHandoverMs - presentMs, tryLatencyMs, m_fps );
             // a stale commit opens nothing; a gate an earlier attempt opened stays this sync's (the stop's silence follows it)
-            if( !commit( [&]() { m_sink.handOver( tryContentMs ); } ) ) break;
+            if( !commit( [&]() { m_sink.handOverAfterQueued( tryContentMs, tryQueuedMs ); } ) ) break;
             handedOver = true;
             latencyMs = tryLatencyMs;
             handoverMs = tryHandoverMs;
@@ -317,23 +327,51 @@ public:
         report.handoverMs = openedMs;                    // pass 5 A4: when the gate is known to be open
         report.audibleFromMs = openedMs + latencyMs;     // A6: what was queued ahead of the content plays first
         report.contentEndMs = m_sink.contentEndMs();     // A6: the gate clamps a handover past it to the end
-        // r3 (pass 6 A1 on b881e24b): the kept open is late by up to the time between its clock read and the read after it
-        // (the attempt cap keeps a late one): the content plays that much behind the timeline, and the report says so
-        report.contentLagMs = openedMs - handoverMs > 0.0 ? openedMs - handoverMs : 0.0;
+        // r3 (pass 6 A1 on b881e24b): the attempt cap keeps a late open, and its content then plays behind the timeline: the
+        // report says by how much (signed: positive = the audio is late).
+        report.contentLagMs = measuredContentLagMs( handoverMs + latencyMs, openedMs - handoverMs );
 
-        // the video timeline when the gate is known to be open (the content was positioned for its clock read)
-        const double sinceMs = openedMs - presentMs;
-        const double videoMs = frameMs( frame, m_fps ) + ( sinceMs > 0.0 ? sinceMs : 0.0 );
-        report.resumeLagMs = sinceMs;
+        report.resumeLagMs = openedMs - presentMs;   // the first present -> the gate known to be open
         report.outLatencyMs = latencyMs;
         report.seekFrame = m_fps > 0.0 ? static_cast<int>( std::floor( contentMs * m_fps / 1000.0 + 1e-9 ) ) : frame;
-        report.avOffsetEstMs = contentMs - videoMs;
-        report.avOffsetAudibleMs = report.avOffsetEstMs - latencyMs;
+        // pass 7 A3: the audible offset is the measured lag (audio late is negative); the r1 quantity takes the handover as the
+        // moment of sound, so it is ahead of that by the output latency
+        report.avOffsetAudibleMs = -report.contentLagMs;
+        report.avOffsetEstMs = report.avOffsetAudibleMs + latencyMs;
 
         return report;
     }
 
 private:
+    /*! r3 (adversary pass 7 A3 on 86546806): how late the kept content plays. The content opened at the gate was positioned to
+     *  be audible at \a plannedAudibleMs; the newest content served since then (contentServedSinceOpenMs) is audible after what
+     *  is queued ahead of it (served minus processed, plus the host buffer), so lag = now + that latency - ( planned + served
+     *  since the open ), whenever the open happened (a pause before it is lag, a pause after it is not). The clock is read on
+     *  both sides of the sink reads; a bracket wider than kHandoverSlackMs is read again (up to kMaxHandoverAttempts) and the
+     *  tightest is used. A sink that cannot say (NaN) gives \a clockLagMs, the clock reads around the open. */
+    double measuredContentLagMs( double plannedAudibleMs, double clockLagMs )
+    {
+        double best = std::numeric_limits<double>::quiet_NaN();
+        double bestBracket = std::numeric_limits<double>::infinity();
+        for( int attempt = 1; attempt <= kMaxHandoverAttempts; ++attempt )
+        {
+            const double beforeMs = m_sink.nowMs();
+            const double sinceOpenMs = m_sink.contentServedSinceOpenMs();
+            if( !std::isfinite( sinceOpenMs ) ) break;
+            const double servedMs = m_sink.servedMs();
+            const double processedMs = m_sink.processedMs();
+            const double afterMs = m_sink.nowMs();
+            const double bracket = afterMs - beforeMs;
+            if( !( bracket < bestBracket ) ) continue;
+            bestBracket = bracket;
+            const double midMs = 0.5 * ( beforeMs + afterMs );
+            best = midMs + outputLatencyMs( servedMs, processedMs, m_hostBufferMs ) - ( plannedAudibleMs + sinceOpenMs );
+            if( bracket <= kHandoverSlackMs ) break;
+        }
+        if( std::isfinite( best ) ) return best;
+        return clockLagMs > 0.0 ? clockLagMs : 0.0;
+    }
+
     bool openNow()
     {
         ++m_openCount;
@@ -373,7 +411,12 @@ public:
         ++m_generation;
     }
     bool isCurrent( std::uint64_t stamp ) const { return stamp == m_generation.load(); }
-    void barrier() {}   // r3 p7 RED stub
+    /*! r3 (adversary pass 7 A5 on 86546806): returns once no runIfCurrent() is in progress (a commit holds only the gate open
+     *  and its ticket note), so an outcome read after it sees every handover that had already opened its gate. Not a stop. */
+    void barrier()
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+    }
     /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A3 on 2a06342c): runs \a work (the gate open) only while \a stamp is
      *  current, as ONE step with the check: invalidate() waits for a \a work in progress, so once a stop's invalidate()
      *  returns no stale sync can open the gate (a handover that won the race finished before the stop, and the stop's

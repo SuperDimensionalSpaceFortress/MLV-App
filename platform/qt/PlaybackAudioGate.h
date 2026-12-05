@@ -57,12 +57,15 @@ public:
     {
         m_primeLeft = 0;
         m_pos = clampToContent( byteOffset );
+        m_openedAt = m_pos;
         m_open = true;
         emit readyRead();
     }
 
     bool gateOpen() const { return m_open; }
     qint64 position() const { return m_pos; }
+    /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 7 A3): the content served since the newest openAt() (0 while closed). */
+    qint64 servedSinceOpenBytes() const { return m_open ? m_pos - m_openedAt : 0; }
     qint64 servedBytes() const { return m_served; }
     void resetServed() { m_served = 0; }
 
@@ -108,6 +111,7 @@ private:
     int m_sampleRate;
     bool m_open = false;
     qint64 m_pos = 0;
+    qint64 m_openedAt = 0;
     qint64 m_primeLeft = 0;
     qint64 m_served = 0;
 };

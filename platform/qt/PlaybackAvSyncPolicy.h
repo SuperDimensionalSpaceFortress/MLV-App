@@ -146,17 +146,19 @@ struct Eligibility
 inline constexpr double kDeferredSampleSlackMs = 8.0;
 
 /*! The deferred sample at \a sampleMs of a frame whose paint was reported at \a paintReportMs: usable when it is no more than
- *  kDeferredSampleSlackMs after the report, and the report itself is inside the anchor's audible window (from \a audibleFromMs)
- *  so the whole interval the frame could have been shown in is. Any NaN input: never. */
-inline bool deferredSampleUsable( double paintReportMs, double sampleMs, double audibleFromMs )
+ *  kDeferredSampleSlackMs after the report. Any non-finite input: never. r3 fix iteration 1 (pass 7 A1 on 86546806): the
+ *  audible window is NOT applied here (that dropped a prompt Lap repair): onPresent applies it to the report, its shownFromMs. */
+inline bool deferredSampleUsable( double paintReportMs, double sampleMs )
 {
-    if( !std::isfinite( paintReportMs ) || !std::isfinite( sampleMs ) || std::isnan( audibleFromMs ) ) return false;
+    if( !std::isfinite( paintReportMs ) || !std::isfinite( sampleMs ) ) return false;
     const double delayMs = sampleMs - paintReportMs;
-    return delayMs >= 0.0 && delayMs <= kDeferredSampleSlackMs && paintReportMs >= audibleFromMs;
+    return delayMs >= 0.0 && delayMs <= kDeferredSampleSlackMs;
 }
 
-inline bool deferredSampleUsable( double, double ) { return true; }   // r3 p7 RED stub
-inline constexpr double kHandOffAfterPaintSlackMs = 17.0;             // r3 p7 RED stub
+/*! r3 fix iteration 1 (adversary pass 7 A6 on 86546806): a synchronous present (painted inside its own hand-off: paintGL, then
+ *  the swap) is stamped at the end of the hand-off; that stamp is used only within this of the surface's paint report, which
+ *  precedes the swap. One 60 Hz refresh covers a swap that blocks for vsync; a GUI descheduled longer measures nothing. */
+inline constexpr double kHandOffAfterPaintSlackMs = 17.0;
 
 inline bool eligible( const Eligibility &e )
 {
@@ -277,11 +279,11 @@ public:
      *  for an audio resync (video ahead by T or more; or catch-ups that did not take effect). It never asks for a
      *  catch-up: adversary A1 on 5a8f73b3, drawFrameReady's early advance ticks BEFORE it presents the ready frame, so a
      *  catch-up asked for here would only reach the tick after the one that holds a stall's credit (onTick decides). */
-    Decision onPresent( const Eligibility &e, int displayFrame, double timelinePos, double nowMs, double fps, double )   // r3 p7 RED stub
-    {
-        return onPresent( e, displayFrame, timelinePos, nowMs, fps );
-    }
-    Decision onPresent( const Eligibility &e, int displayFrame, double timelinePos, double nowMs, double fps )
+    /*! r3 fix iteration 1 (adversary pass 7 A1/A6 on 86546806): \a shownFromMs is the earliest time the frame could have been
+     *  shown (a paint report before the swap or the timer; NaN: \a nowMs). The audible window applies to it, so a frame that
+     *  may have been shown before the anchor was audible is not measured; the Lap repair runs before that gate. */
+    Decision onPresent( const Eligibility &e, int displayFrame, double timelinePos, double nowMs, double fps,
+                        double shownFromMs = std::numeric_limits<double>::quiet_NaN() )
     {
         Decision d;
         if( !eligible( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
@@ -303,7 +305,8 @@ public:
             m_excursion = false;
             return resync( d, Cause::Lap, nowMs );
         }
-        if( !audibleAt( e, nowMs, audioClockMs( e, nowMs, fps ) ) )
+        const double earliestShownMs = std::isnan( shownFromMs ) ? nowMs : ( shownFromMs < nowMs ? shownFromMs : nowMs );
+        if( !audibleAt( e, earliestShownMs, audioClockMs( e, nowMs, fps ) ) )
         {
             m_excursion = false;
             m_pendingFrames = 0.0;
@@ -612,12 +615,9 @@ class ShownStamp
 {
 public:
     void reset() { *this = ShownStamp(); }
-    bool atHandOff( std::uint64_t serial, bool paintPending, double handOffEndMs, double *stampMs, double * )   // r3 p7 RED stub
-    {
-        return atHandOff( serial, paintPending, handOffEndMs, stampMs );
-    }
-    /*! At the present: true with *stampMs to measure now, false when the check waits for the paint of \a serial. */
-    bool atHandOff( std::uint64_t serial, bool paintPending, double handOffEndMs, double *stampMs )
+    /*! At the present: true with *stampMs to measure now (and *shownFromMs, the earliest time it could have been shown),
+     *  false when the check waits for the paint of \a serial (deferred()) or the stamp is unusable (not deferred()). */
+    bool atHandOff( std::uint64_t serial, bool paintPending, double handOffEndMs, double *stampMs, double *shownFromMs = nullptr )
     {
         m_deferredSerial = 0;
         const bool alreadyPainted = serial != 0 && m_paintedValid && serial == m_paintedSerial;
@@ -628,7 +628,17 @@ public:
         }
         // painted inside the hand-off (a paint-per-submit GL window: paintGL, then its swap) or not reported at all: the
         // end of the hand-off, which follows the swap (adversary pass 4 A5 on 50f4cb3f: the paint report precedes it)
+        double fromMs = handOffEndMs;
+        if( alreadyPainted )
+        {
+            // r3 fix iteration 1 (pass 7 A6 on 86546806): shown between the paint report and the hand-off's end; a GUI paused
+            // after the swap pushes the end out, so the end is used only within kHandOffAfterPaintSlackMs of the report
+            const double afterPaintMs = handOffEndMs - m_paintedMs;
+            if( !( afterPaintMs >= 0.0 && afterPaintMs <= kHandOffAfterPaintSlackMs ) ) return false;
+            fromMs = m_paintedMs;
+        }
         if( stampMs ) *stampMs = handOffEndMs;
+        if( shownFromMs ) *shownFromMs = fromMs;
         return true;
     }
     /*! A surface painted \a serial at \a nowMs: true (with *stampMs) when it is the paint a deferred check waits for. */

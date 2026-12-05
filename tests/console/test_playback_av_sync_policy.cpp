@@ -1053,9 +1053,13 @@ TEST( PlaybackAvSyncPolicy, R18_ThePresentDriftIsReadAtThePaint )
     AV_CHECK( !s.atPaint( 106, 1350.0, &at ), "a later serial's paint measured the superseded frame" );
     // painted inside the present (a synchronous route: paintGL at 1400, its swap returning at 1480 = the hand-off end; the
     // finish entry later still): the hand-off end, never the pre-swap paint report (adversary pass 4 A5 on 50f4cb3f)
+    // r3 fix iteration 1 (deliberate re-pin, adversary pass 7 A6 on 86546806): an end 80 ms after the paint report cannot be
+    // told from a GUI paused after the swap, so it is not measured; a vsync'd swap (within kHandOffAfterPaintSlackMs) is.
     s.atPaint( 107, 1400.0, &at );
     at = -1.0;
-    AV_CHECK( s.atHandOff( 107, false, 1480.0, &at ) && at == 1480.0, "synchronous route stamp=" + fmt( at ) );
+    AV_CHECK( s.atHandOff( 107, false, 1412.0, &at ) && at == 1412.0, "synchronous route stamp=" + fmt( at ) );
+    at = -1.0;
+    AV_CHECK( !s.atHandOff( 107, false, 1480.0, &at ) && !s.deferred(), "an 80 ms end after the paint report" );
     // no surface reports it (no serial): the end of the hand-off
     at = -1.0;
     AV_CHECK( s.atHandOff( 0, false, 1500.0, &at ) && at == 1500.0, "unreported stamp=" + fmt( at ) );
@@ -1352,24 +1356,26 @@ TEST( PlaybackAvSyncPolicy, R28_TheLapRepairRunsPastThePcmEnd )
  * (report 1120, timer 1200, audible from 1160) is never measured. */
 TEST( PlaybackAvSyncPolicy, R29_ADeferredSampleIsUsedOnlyCloseToItsPaint )
 {
+    // (r3 fix iteration 1, deliberate re-pin for pass 7 A1: the audible window moved into onPresent's shownFromMs, R33)
     using playback_av_sync::deferredSampleUsable;
-    AV_CHECK( !deferredSampleUsable( 1120.0, 1200.0, 1160.0 ), "the adversary's 80 ms pause" );
-    AV_CHECK( !deferredSampleUsable( 1120.0, 1200.0, 1000.0 ), "an 80 ms pause inside the window" );
-    AV_CHECK( !deferredSampleUsable( 1120.0, 1122.0, 1121.0 ), "the paint was before the audible window" );
-    AV_CHECK( deferredSampleUsable( 1120.0, 1122.0, 1000.0 ), "a prompt timer" );
-    AV_CHECK( deferredSampleUsable( 1120.0, 1120.0 + playback_av_sync::kDeferredSampleSlackMs, -std::numeric_limits<double>::infinity() ),
-              "at the slack" );
-    AV_CHECK( !deferredSampleUsable( 1120.0, 1119.0, 1000.0 ), "a sample before its paint" );
+    AV_CHECK( !deferredSampleUsable( 1120.0, 1200.0 ), "the adversary's 80 ms pause" );
+    AV_CHECK( deferredSampleUsable( 1120.0, 1122.0 ), "a prompt timer" );
+    AV_CHECK( deferredSampleUsable( 1120.0, 1120.0 + playback_av_sync::kDeferredSampleSlackMs ), "at the slack" );
+    AV_CHECK( !deferredSampleUsable( 1120.0, 1119.0 ), "a sample before its paint" );
     const double nan = std::numeric_limits<double>::quiet_NaN();
-    AV_CHECK( !deferredSampleUsable( nan, 1122.0, 1000.0 ) && !deferredSampleUsable( 1120.0, nan, 1000.0 )
-              && !deferredSampleUsable( 1120.0, 1122.0, nan ), "non-finite inputs" );
+    AV_CHECK( !deferredSampleUsable( nan, 1122.0 ) && !deferredSampleUsable( 1120.0, nan ), "non-finite inputs" );
     AV_CHECK( playback_av_sync::kDeferredSampleSlackMs < playback_av_sync::kMinThresholdMs * playback_av_sync::kHysteresisFraction,
               "the slack is well inside the threshold" );
+    // the adversary's input end to end: report 1120, timer 1200, audible from 1160: the timer is too late, nothing is measured;
+    // a prompt timer (1122) for a report before the window (1120 < 1160) is not measured either (onPresent's shownFromMs)
+    Eligibility e = allEligible();
+    e.audibleFromMs = 1160.0;
+    Controller c;
+    c.anchor( 100, 1000.0 );
+    AV_CHECK( c.onPresent( e, 103, 103.0, 1122.0, 25.0, 1120.0 ).thresholdMs == 0.0, "shown before the audible window" );
     const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
     const QString painted = bodyBetween( source, QStringLiteral( "void MainWindow::noteAvSyncPainted( uint64_t serial )" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( painted.contains( QStringLiteral( "[this, frame, anchorMsAtPaint, anchorFrameAtPaint, paintReportMs]()" ) ), "the report stamp is kept" );
-    AV_CHECK( painted.contains( QStringLiteral( "if( !playback_av_sync::deferredSampleUsable( paintReportMs, sampleMs, playbackAvSyncEligibility().audibleFromMs ) ) return;" ) ),
-              "the sample is bounded by its paint" );
 }
 
 /* R30 (r3, adversary pass 6 A5 on b881e24b): Drop Frame off (and every held-sink stop: Pause, conform, resize, the clip end)
@@ -1381,8 +1387,10 @@ TEST( PlaybackAvSyncPolicy, R30_AHeldSinkStopMutesWhatItAlreadyQueued )
     const QString silence = bodyBetween( audio, QStringLiteral( "void silence() override" ), QStringLiteral( "\n    }\n" ) );
     AV_CHECK( silence.contains( QStringLiteral( "m_owner.m_pAudioOutput->setVolume( 0.0 );" ) ), "the stop mutes the queued output" );
     AV_CHECK( silence.contains( QStringLiteral( "m_gate->closeGate( 0 );" ) ), "and closes the gate" );
-    const QString handOver = bodyBetween( audio, QStringLiteral( "void handOver( double contentMs ) override" ), QStringLiteral( "\n    }\n" ) );
-    const int volumeAt = handOver.indexOf( QStringLiteral( "m_owner.m_pAudioOutput->setVolume( 1.0 );" ) );
+    // (r3 fix iteration 1, pass 7 A4: the unmute is in handOverAfterQueued, immediate only with no old output queued; R35)
+    const QString handOver = bodyBetween( audio, QStringLiteral( "void handOverAfterQueued( double contentMs, double queuedMs ) override" ),
+                                          QStringLiteral( "\n    }\n" ) );
+    const int volumeAt = handOver.indexOf( QStringLiteral( "m_owner.m_pAudioOutput->setVolume( 1.0 );   // r3 (A5)" ) );
     const int openAt = handOver.indexOf( QStringLiteral( "m_gate->openAt(" ) );
     AV_CHECK( volumeAt >= 0 && openAt > volumeAt, "the handover unmutes before it opens the gate" );
 }
@@ -1481,7 +1489,9 @@ TEST( PlaybackAvSyncPolicy, R35_TheUnmuteWaitsForTheOldOutput )
     const QString handOver = bodyBetween( audio, QStringLiteral( "void handOverAfterQueued( double contentMs, double queuedMs ) override" ),
                                           QStringLiteral( "\n    }\n" ) );
     AV_CHECK( handOver.contains( QStringLiteral( "QTimer::singleShot(" ) ) && handOver.contains( QStringLiteral( "Qt::PreciseTimer" ) ), "a timed unmute" );
-    AV_CHECK( handOver.contains( QStringLiteral( "if( generation == m_unmuteGeneration ) m_owner.m_pAudioOutput->setVolume( 1.0 );" ) ), "a later stop cancels it" );
+    AV_CHECK( handOver.contains( QStringLiteral( "if( generation != m_unmuteGeneration ) return;" ) ), "a later stop cancels it" );
+    AV_CHECK( handOver.contains( QStringLiteral( "m_owner.m_pAudioOutput && m_gate && m_muted && queuedMs > 0.0" ) ), "only a muted sink with old output waits" );
+    AV_CHECK( audio.contains( QStringLiteral( "m_pEngine->syncCommit(" ) ), "the engine passes the queued length (R3P7A4)" );
     const QString silence = bodyBetween( audio, QStringLiteral( "void silence() override" ), QStringLiteral( "\n    }\n" ) );
     AV_CHECK( silence.contains( QStringLiteral( "++m_unmuteGeneration;" ) ), "the stop cancels a pending unmute" );
 }

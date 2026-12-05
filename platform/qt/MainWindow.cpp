@@ -21969,11 +21969,12 @@ void MainWindow::abandonAvSyncResyncAwait( void )
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift check of a shown frame (r2, A5 on 2a06342c: \a nowMs is when it was shown,
 // from finishPresentedFrame or from the paint a deferred surface reported). It asks only for audio resyncs.
-void MainWindow::runAvSyncPresentCheck( int displayFrame, double timelinePos, double nowMs )
+void MainWindow::runAvSyncPresentCheck( int displayFrame, double timelinePos, double nowMs, double shownFromMs )
 {
     const double avSyncClipFps = m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0;
+    // r3 fix iteration 1 (pass 7 A1/A6): \a shownFromMs, the earliest the frame could have been shown, bounds the audible window
     const playback_av_sync::Decision avSync = m_avSync.onPresent( playbackAvSyncEligibility(), displayFrame,
-                                                                  timelinePos, nowMs, avSyncClipFps );
+                                                                  timelinePos, nowMs, avSyncClipFps, shownFromMs );
     if( avSync.thresholdMs > 0.0 )   // measured: eligible, anchored, audible, finite
     {
         ++m_avSyncChecks;
@@ -22008,15 +22009,17 @@ void MainWindow::noteAvSyncPainted( uint64_t serial )
     // queued delivery (test_look_assist_analysis_pump.cpp keeps their census).
     // r3 (adversary pass 6 A3 on b881e24b, pass 5 A1's priority part): the frame was shown between the paint report and the
     // timer, so the timer's sample is used only within kDeferredSampleSlackMs of the report (a GUI descheduled longer, or a
-    // timer queued behind other events, measures nothing), and only when the report itself is inside the audible window.
+    // timer queued behind other events, measures nothing); the frame counts as shown from the report (onPresent's window).
     const double anchorMsAtPaint = m_avSync.anchorMs();
     const int anchorFrameAtPaint = m_avSync.anchorFrame();
     QTimer::singleShot( 0, this, [this, frame, anchorMsAtPaint, anchorFrameAtPaint, paintReportMs]()
     {
         if( m_avSync.anchorMs() != anchorMsAtPaint || m_avSync.anchorFrame() != anchorFrameAtPaint ) return;
         const double sampleMs = mlv_stage_timing_now() * 1000.0;
-        if( !playback_av_sync::deferredSampleUsable( paintReportMs, sampleMs, playbackAvSyncEligibility().audibleFromMs ) ) return;
-        runAvSyncPresentCheck( frame, m_newPosDropMode, sampleMs );
+        // fix iteration 1 (pass 7 A1): only the delay filters here; onPresent applies the audible window to the report (after
+        // its Lap repair), so an old-lap anchor is repaired even when the paint came before its window
+        if( !playback_av_sync::deferredSampleUsable( paintReportMs, sampleMs ) ) return;
+        runAvSyncPresentCheck( frame, m_newPosDropMode, sampleMs, paintReportMs );
     } );
 }
 
@@ -33649,7 +33652,9 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                .arg( avgSmokeMs( m_playbackSmokeProcessingCoreCreativeToningSumMs ), 0, 'f', 3 );
 
     // PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift correction over the measured session, on its own line (deltas from
-    // the smoke start; the max and final drift restart there). r2 (A2): a resync landing after the last present is booked
+    // the smoke start; the max and final drift restart there). r2 (A2): a resync landing after the last present is booked.
+    // r3 fix iteration 1 (pass 7 A5): first wait out a commit in progress, so a gate that already opened is booked here
+    if( m_pAudioPlayback ) m_pAudioPlayback->syncBarrier();
     settleAvSyncResyncAwait();
     qInfo().noquote()
         << QStringLiteral( "playback_smoke.av_sync enabled=%1 checks=%2 catch_ups=%3 catch_up_frames=%4 "
@@ -36896,10 +36901,12 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                  || GpuDisplayViewport::paintPendingForSerial( ui->graphicsView, avSyncSerial )
                  || ui->graphicsView->pixmapPaintPendingForSerial( avSyncSerial ) );
         double avSyncShownMs = 0.0;
+        double avSyncShownFromMs = 0.0;   // r3 fix iteration 1 (pass 7 A6): a synchronous stamp is bounded by its paint report
         m_avSyncDeferredFrame = -1;
-        if( m_avSyncShown.atHandOff( avSyncSerial, avSyncPaintPending, m_lastPlaybackPresentEndStageTime * 1000.0, &avSyncShownMs ) )
-            runAvSyncPresentCheck( static_cast<int>( displayFrame ), m_newPosDropMode, avSyncShownMs );
-        else
+        if( m_avSyncShown.atHandOff( avSyncSerial, avSyncPaintPending, m_lastPlaybackPresentEndStageTime * 1000.0,
+                                     &avSyncShownMs, &avSyncShownFromMs ) )
+            runAvSyncPresentCheck( static_cast<int>( displayFrame ), m_newPosDropMode, avSyncShownMs, avSyncShownFromMs );
+        else if( m_avSyncShown.deferred() )
             m_avSyncDeferredFrame = static_cast<int>( displayFrame );
     }
 
@@ -36912,7 +36919,9 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         const bool avSyncResync = m_avSyncResyncRequested;   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (A5): booked here, where it lands
         m_avSyncResyncRequested = false;
         const double syncNow = mlv_stage_timing_now();
-        const int syncFrame = m_newPosDropMode;
+        // r3 (pass 7 A2): the memo is the frame the audio is synced TO (held sink: the presented one, not the wrapped timeline)
+        const int syncFrame = mlvappPlaybackAudioSyncLegacyRequested() ? static_cast<int>( m_newPosDropMode )
+                                                                       : static_cast<int>( displayFrame );
         const bool duplicateRecentSync = playback_audio_start::isDuplicateSync( m_lastPlaybackAudioSyncFrame,
                                                                             m_lastPlaybackAudioSyncTime, syncFrame, syncNow );
         if( duplicateRecentSync )

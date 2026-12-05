@@ -2401,7 +2401,7 @@ private:
     // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's eligibility, read at the tick (catch-ups) and the present (resyncs)
     playback_av_sync::Eligibility playbackAvSyncEligibility( void );
     void noteAvSyncAction( const playback_av_sync::Decision &decision, int displayFrame, double nowMs, double appliedCatchUpFrames );
-    void runAvSyncPresentCheck( int displayFrame, double timelinePos, double nowMs );   // r2 (A5)
+    void runAvSyncPresentCheck( int displayFrame, double timelinePos, double nowMs, double shownFromMs );   // r2 (A5), r3 (p7 A1/A6)
     void settleAvSyncResyncAwait( void );                                             // r2 (A2)
     void abandonAvSyncResyncAwait( void );                                            // r3 (pass 6 A6)
     void applyPlaybackConformSettings( bool persist );

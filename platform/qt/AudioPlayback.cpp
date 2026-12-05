@@ -96,6 +96,7 @@ public:
         for( int i = 0; i < 20 && m_owner.m_pAudioOutput->processedUSecs() == 0
                         && m_owner.m_pAudioOutput->error() == QAudio::NoError; ++i )
             QThread::msleep( 1 );
+        m_muted = false;   // r3 (pass 7 A4): a fresh open plays at full volume (setVolume above)
         const bool opened = m_owner.m_pAudioOutput->error() == QAudio::NoError
                          && m_owner.m_pAudioOutput->state() != QAudio::StoppedState;
         if( opened ) m_owner.m_sinkFailed.store( false );
@@ -110,14 +111,42 @@ public:
     // volume instead of running on after the stop. Not a reset: that stops the stream, and the next Play would re-open it.
     void silence() override
     {
+        ++m_unmuteGeneration;   // r3 (pass 7 A4): an unmute an earlier handover scheduled never runs after this stop
+        m_muted = true;
         if( m_owner.m_pAudioOutput ) m_owner.m_pAudioOutput->setVolume( 0.0 );
         if( m_gate ) m_gate->closeGate( 0 );
     }
 
-    void handOver( double contentMs ) override
+    void handOver( double contentMs ) override { handOverAfterQueued( contentMs, 0.0 ); }
+
+    // r3 (adversary pass 7 A4 on 86546806): \a queuedMs of old output (served before the stop, still in Qt's ring) plays ahead
+    // of the new content. A muted sink stays muted until it has played out: a precise single-shot timer on this (the audio)
+    // thread unmutes it then, unless a later stop or handover superseded it. The gate is the timer's context, so a sink
+    // reset (which destroys the gate) cancels it.
+    void handOverAfterQueued( double contentMs, double queuedMs ) override
     {
-        if( m_owner.m_pAudioOutput ) m_owner.m_pAudioOutput->setVolume( 1.0 );   // r3 (A5): unmuted before the gate opens
+        const quint64 generation = ++m_unmuteGeneration;
+        if( m_owner.m_pAudioOutput && m_gate && m_muted && queuedMs > 0.0 )
+        {
+            QTimer::singleShot( static_cast<int>( std::ceil( queuedMs ) ), Qt::PreciseTimer, m_gate.get(), [this, generation]()
+            {
+                if( generation != m_unmuteGeneration ) return;
+                m_muted = false;
+                m_owner.m_pAudioOutput->setVolume( 1.0 );
+            } );
+        }
+        else if( m_owner.m_pAudioOutput )
+        {
+            m_muted = false;
+            m_owner.m_pAudioOutput->setVolume( 1.0 );   // r3 (A5): nothing old is queued: unmuted before the gate opens
+        }
         if( m_gate ) m_gate->openAt( m_gate->bytesForMs( contentMs ) );
+    }
+
+    // r3 (adversary pass 7 A3 on 86546806): the content served since the newest handover (what the engine times the lag by)
+    double contentServedSinceOpenMs() override
+    {
+        return m_gate ? m_gate->msForBytes( m_gate->servedSinceOpenBytes() ) : 0.0;
     }
 
     double processedMs() override
@@ -181,6 +210,8 @@ private:
     QAudioFormat m_format;
     QByteArray m_deviceId;
     std::unique_ptr<PlaybackAudioGate> m_gate;
+    quint64 m_unmuteGeneration = 0;   // r3 (pass 7 A4): audio thread only
+    bool m_muted = false;
 };
 
 //Constructor
@@ -541,6 +572,13 @@ void AudioPlayback::noteSyncOutcome( quint64 ticket, bool landed, const StartRep
         }
     }
     if( landed ) m_syncLandedTicket.store( ticket );
+}
+
+//r3 (adversary pass 7 A5 on 86546806): any thread. Waits for a commit in progress (the gate open and its ticket note), so an
+//outcome read after it sees every handover whose gate had already opened. Not a stop.
+void AudioPlayback::syncBarrier()
+{
+    m_session.barrier();
 }
 
 playback_audio_start::SyncOutcomeLog::Outcome AudioPlayback::syncOutcome( quint64 ticket ) const

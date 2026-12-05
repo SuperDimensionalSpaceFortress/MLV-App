@@ -2406,16 +2406,6 @@
     },
     {
       "path": "platform/qt/PlaybackAudioStartPolicy.h",
-      "anchor": "const double videoMs = frameMs ( frame , m_fps ) + ( sinceMs > 0.0 ? sinceMs : 0.0 ) ;",
-      "class": "value_fallback_select",
-      "clock": "qpc_stage_clock",
-      "justification": "PLAYBACK-STARTUP-WAIT-PREWARM-1 r2 StartEngine::sync: the video timeline position used for the printed offsets, with the same clamp as handoverContentMs; a value for the log line, never a run-proof.",
-      "lines": [
-        236
-      ]
-    },
-    {
-      "path": "platform/qt/PlaybackAudioStartPolicy.h",
       "anchor": "&& lastAppliedSec > 0.0",
       "class": "value_fallback_select",
       "clock": "qpc_stage_clock",
@@ -4065,26 +4055,6 @@
       ]
     },
     {
-      "path": "platform/qt/PlaybackAudioStartPolicy.h",
-      "anchor": "report . contentLagMs = openedMs - handoverMs > 0.0 ? openedMs - handoverMs : 0.0 ;",
-      "class": "value_fallback_select",
-      "clock": "qpc_stage_clock",
-      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 6 A1 on b881e24b): the late-open lag the start report carries to the drift check is the time between the clock read that positioned the content and the read after the gate open, clamped at zero (a non-advancing clock). A measured offset handed to the A/V policy, never a proof that a stage ran.",
-      "lines": [
-        320
-      ]
-    },
-    {
-      "path": "platform/qt/PlaybackAvSyncPolicy.h",
-      "anchor": "return delayMs >= 0.0 && delayMs <= kDeferredSampleSlackMs && paintReportMs >= audibleFromMs ;",
-      "class": "value_fallback_select",
-      "clock": "qpc_stage_clock",
-      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 6 A3 on b881e24b): a deferred drift sample is used only when the GUI timer ran within kDeferredSampleSlackMs of the surface's paint report and the report is inside the anchor's audible window; otherwise the check is skipped. Selects whether a sample is measured, never whether a stage ran.",
-      "lines": [
-        155
-      ]
-    },
-    {
       "path": "tests/console/test_playback_audio_start_engine.cpp",
       "anchor": "ASSERT_NEAR ( 0.0 , onTimeEngine . sync ( 100 , onTime . clock ) . contentLagMs , 1 e - 9 ) ;",
       "class": "not_run_proof_structural",
@@ -4112,6 +4082,86 @@
       "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 R28: the Lap repair of an inaudible old-lap clock is not booked as a measured check (thresholdMs 0 is the policy's 'no measurement' value, not an elapsed time). A pure-policy assertion; no stage or clock runs.",
       "lines": [
         1336
+      ]
+    },
+    {
+      "path": "platform/qt/AudioPlayback.cpp",
+      "anchor": "if ( m_owner . m_pAudioOutput && m_gate && m_muted && queuedMs > 0.0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 fix iteration 1 (adversary pass 7 A4 on 86546806): the held sink schedules its unmute after the old output still queued only when a stop muted it and some is queued; otherwise it unmutes at once. Selects how the volume is restored, never whether a stage ran.",
+      "lines": [
+        129
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAudioStartPolicy.h",
+      "anchor": "return clockLagMs > 0.0 ? clockLagMs : 0.0 ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 fix iteration 1 (adversary pass 7 A3 on 86546806): a sink that cannot report its served content falls back to the clock reads around the gate open as the late-open lag, clamped at zero. A measured offset handed to the A/V policy, never a proof that a stage ran.",
+      "lines": [
+        372
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAvSyncPolicy.h",
+      "anchor": "return delayMs >= 0.0 && delayMs <= kDeferredSampleSlackMs ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 6 A3 on b881e24b, pass 7 A1): a deferred drift sample is used only when the GUI timer ran within kDeferredSampleSlackMs of the surface's paint report; otherwise the check is skipped. Selects whether a sample is measured, never whether a stage ran.",
+      "lines": [
+        155
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAvSyncPolicy.h",
+      "anchor": "if ( ! ( afterPaintMs >= 0.0 && afterPaintMs <= kHandOffAfterPaintSlackMs ) ) return false ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 fix iteration 1 (adversary pass 7 A6 on 86546806): a synchronous present's hand-off stamp is used only within kHandOffAfterPaintSlackMs of the surface's paint report (a GUI paused after the swap is not measured). Selects whether a drift sample is measured, never whether a stage ran.",
+      "lines": [
+        637
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( c . onPresent ( e , 103 , 103.0 , 1122.0 , 25.0 , 1120.0 ) . thresholdMs == 0.0 , \"shown before the audible window\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3: a pure-policy assertion that the drift check did not measure (thresholdMs 0 is the policy's 'no measurement' value, not an elapsed time). No stage or clock runs.",
+      "lines": [
+        1375
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( early . action == Action :: None && early . thresholdMs == 0.0 , \"shown before the audible window\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3: a pure-policy assertion that the drift check did not measure (thresholdMs 0 is the policy's 'no measurement' value, not an elapsed time). No stage or clock runs.",
+      "lines": [
+        1458
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( g . onPresent ( e , 102 , 102.0 , 1085.0 , fps , 1082.0 ) . thresholdMs > 0.0 , \"shown inside it\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 R33: a pure-policy assertion that the check measured (thresholdMs is the configured threshold when measured, not an elapsed time). No stage or clock runs.",
+      "lines": [
+        1461
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( handOver . contains ( QStringLiteral ( \"m_owner.m_pAudioOutput && m_gate && m_muted && queuedMs > 0.0\" ) ) , \"only a muted sink with old output waits\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 R35: a source-text pin of the held sink's timed-unmute condition (a string literal, not a comparison that runs). No stage or clock runs.",
+      "lines": [
+        1493
       ]
     }
   ]
