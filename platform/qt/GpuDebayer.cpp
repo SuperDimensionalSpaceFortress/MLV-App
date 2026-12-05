@@ -55,6 +55,14 @@ QString cudaSuppressedReason()
     return QStringLiteral("CUDA suppressed after a GPU device loss");
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r11 (adversary A4 on 73f48105): a startup CUDA probe that timed out (a driver stuck in
+ * create) latches the session wedged and on CPU (llrpGpuPlaybackReconWedged). A CUDA AMaZE create, which can run on the
+ * window's thread, would stall on the same driver, so every entry that can create refuses with this before it loads. */
+QString cudaProbeTimedOutReason()
+{
+    return QStringLiteral("CUDA probe timed out at startup");
+}
+
 bool envFlagEnabled(const QByteArray & value)
 {
     if ( value.isEmpty() ) return false;
@@ -291,18 +299,16 @@ QString gpuAmazeDebayerDllPath(void)
         return QString::fromLocal8Bit(configured);
     }
 
+    // PLAYBACK-BACKEND-SETTING-UI-1 r10 (fable B1 class sweep on da7f8727): the application directory ONLY, by absolute
+    // path, whether or not the file is there. The bare-name fallback this replaced let QLibrary search the working
+    // directory and PATH when the DLL was not deployed, and the Auto CUDA bundle requests this debayer on a default start.
+    // A missing file now fails the load with its path in the reason.
     const QString appDir = QCoreApplication::applicationDirPath();
-    if ( !appDir.isEmpty() )
+    if ( appDir.isEmpty() )
     {
-        const QString deployed =
-            QDir(appDir).filePath(QStringLiteral("igpu_amaze_debayer_cuda.dll"));
-        if ( QFileInfo::exists(deployed) )
-        {
-            return deployed;
-        }
+        return QString();   // no application: nothing to load (QLibrary refuses an empty name)
     }
-
-    return QStringLiteral("igpu_amaze_debayer_cuda.dll");
+    return QDir(appDir).filePath(QStringLiteral("igpu_amaze_debayer_cuda.dll"));
 }
 
 typedef igpu_amaze_debayer_backend * (*GpuAmazeCreateFn)(const char *);
@@ -655,6 +661,11 @@ struct GpuAmazeDebayerLiveTextureRuntime
         if ( llrpGpuCudaSuppressed() )
         {
             if ( outReason ) *outReason = cudaSuppressedReason();
+            return false;
+        }
+        if ( llrpGpuPlaybackReconWedged() )   // r11 (adversary A4): unattempted, like a suppressed session
+        {
+            if ( outReason ) *outReason = cudaProbeTimedOutReason();
             return false;
         }
 
@@ -1037,6 +1048,11 @@ GpuAmazeDebayerBackendAvailability gpuAmazeDebayerProbeBackend(void)
         availability.reason = cudaSuppressedReason();
         return availability;
     }
+    if ( llrpGpuPlaybackReconWedged() )   // r11 (adversary A4)
+    {
+        availability.reason = cudaProbeTimedOutReason();
+        return availability;
+    }
 
     GpuAmazeDebayerRuntime runtime;
     if ( !loadAmazeDebayerRuntime(&runtime, &availability.reason) )
@@ -1090,6 +1106,7 @@ bool gpuAmazeDebayerApplyGpuOffscreen(const float * inputRawFrame,
     };
 
     if ( llrpGpuCudaSuppressed() ) return fail(cudaSuppressedReason());
+    if ( llrpGpuPlaybackReconWedged() ) return fail(cudaProbeTimedOutReason());   // r11 (adversary A4)
     if ( !inputRawFrame || !outputRgb16 || width <= 32 || height <= 32 )
     {
         return fail(QStringLiteral("GPU AMaZE debayer input/output buffers are invalid"));
@@ -1167,6 +1184,7 @@ bool gpuAmazeDebayerRenderPostWbGlTexture(const float * inputRawFrame,
     };
 
     if ( llrpGpuCudaSuppressed() ) return fail(cudaSuppressedReason());
+    if ( llrpGpuPlaybackReconWedged() ) return fail(cudaProbeTimedOutReason());   // r11 (adversary A4)
     if ( !inputRawFrame || glTexture == 0 || width <= 32 || height <= 32 )
     {
         return fail(QStringLiteral("GPU AMaZE texture-present input or GL texture is invalid"));

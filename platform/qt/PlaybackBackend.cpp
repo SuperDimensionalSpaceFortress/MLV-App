@@ -1,0 +1,296 @@
+/*!
+ * \file PlaybackBackend.cpp
+ * \brief PLAYBACK-BACKEND-SETTING-UI-1: the app-only side of the Playback Backend setting (see PlaybackBackend.h).
+ */
+
+#include "PlaybackBackend.h"
+
+#include "CrashForensics.h"
+
+#include <QByteArray>
+#include <QDebug>
+#include <QString>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <system_error>
+#include <thread>
+
+#include "../../src/mlv/llrawproc/llrawproc.h"
+
+namespace playback_backend
+{
+
+namespace
+{
+
+std::atomic<int> g_probeWaitMsForTesting{ 0 };
+// r10 (sol S3): a probe that did not answer within the wait; latched for the session (resetProbeLatchForTesting only)
+std::atomic<bool> g_probeTimedOut{ false };
+
+struct ProbeRun
+{
+    std::mutex mutex;
+    std::condition_variable done;
+    bool finished = false;
+    std::chrono::steady_clock::time_point finishedAt;
+    int installed = -1;
+    int usable = 0;
+    double ms = 0.0;
+    bool lostInProbe = false;
+};
+
+/* What CUDA looks like now, for the start (applyAtStartup) and for the preset turned on mid-session (profilingPresetChanged).
+ * runProbe false reads only whether the backend DLL is installed (a CPU start's menu). In this order, on this thread with no
+ * I/O: a session whose probe timed out is not observed again; a suppressed session makes no CUDA call. Then, on a thread of
+ * its own, the file check (r10 adversary A3 on 71e67f52: a metadata query on a slow share is I/O too) and, when installed,
+ * the probe (DLL load, symbols, backend create, ABI check); this thread waits at most kProbeWaitMs (sol S3 on da7f8727: a
+ * driver stuck in initialisation held the window's thread forever, before the window existed). Detached and shared: a probe
+ * that never answers costs the wait. r10 fable B1: no DLL in the application directory is "not installed", nothing loaded. */
+Probe observeCuda( bool runProbe )
+{
+    Probe probe;
+    if( g_probeTimedOut.load() )
+    {
+        probe.cuda = runProbe ? Probe::Cuda::Unavailable : Probe::Cuda::NotProbed;
+        probe.reason = QLatin1String( kReasonProbeTimedOut );
+        return probe;
+    }
+    if( runProbe && llrpGpuCudaSuppressed() )
+    {
+        // A GPU safe start (GpuDeviceLossBreaker::install, called before this) or a device loss: no CUDA call at all.
+        probe.cuda = Probe::Cuda::Suppressed;
+        probe.reason = QStringLiteral( "GPU safe start" );
+        return probe;
+    }
+
+    const int waitMs = g_probeWaitMsForTesting.load() > 0 ? g_probeWaitMsForTesting.load() : kProbeWaitMs;
+    const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( waitMs );
+    const std::shared_ptr<ProbeRun> run = std::make_shared<ProbeRun>();
+    try
+    {
+        std::thread( [run, runProbe]() {
+            const int installed = llrpGpuPlaybackReconBackendInstalled();
+            int usable = 0;
+            double ms = 0.0;
+            bool lost = false;
+            if( runProbe && installed != 0 )
+            {
+                // Loads igpu_recon_cuda.dll, resolves its symbols, creates the backend and checks the ABI; 0 on any failure.
+                // r2 (adversary A1, key3 H6 on d1312e56): it creates the backend the setting selects, by name, never one an
+                // inherited GUI-marked MLVAPP_GPU_PLAYBACK_RECON_BACKEND or MLVAPP_GPU_RECON/EXPORT_BACKEND names. A usable
+                // probe applies the bundle that pins this same name, so the playback route's later preload is a hit.
+                usable = llrpGpuPlaybackReconProbeBackend( CrashForensics::kCudaPlaybackReconBackendName, &ms );
+                // r10 adversary A8: the probe's own device loss suppressed CUDA (the breaker recorded it): name it
+                lost = !usable && llrpGpuCudaSuppressed() != 0;
+            }
+            std::lock_guard<std::mutex> lock( run->mutex );
+            run->installed = installed;
+            run->usable = usable;
+            run->ms = ms;
+            run->lostInProbe = lost;
+            run->finishedAt = std::chrono::steady_clock::now();
+            run->finished = true;
+            // r11 (adversary A1 on 115f56f4): a probe that returns after the wait leaves the session wedged. It used to clear
+            // the wedge, and a late create that succeeded then let the GPU route run CUDA under the latched CPU label.
+            run->done.notify_all();
+        } ).detach();
+    }
+    catch( const std::system_error & )
+    {
+        probe.cuda = runProbe ? Probe::Cuda::Unavailable : Probe::Cuda::NotProbed;
+        probe.reason = QStringLiteral( "probe thread not started" );
+        return probe;
+    }
+    std::unique_lock<std::mutex> lock( run->mutex );
+    const bool answered = run->done.wait_until( lock, deadline, [&run]() { return run->finished; } );
+    // r10 adversary A4: a result published after the deadline is a timeout too, even when this thread sees it on waking
+    if( !answered || run->finishedAt > deadline )
+    {
+        g_probeTimedOut.store( true );
+        // r10 adversary A1: a probe still running may hold the backend mutex for good; the window's thread stops waiting on it.
+        // r11 (adversary A1 on 115f56f4): latched for the session, like the timeout itself, so the recon backend a late create
+        // makes is never used under the CPU label. Only a CUDA probe can hold that mutex: a menu read (runProbe false) is a file
+        // check, no load and no lock, so a slow one wedges nothing. r11 (adversary A1 on 73f48105): set for a result published
+        // after the deadline too (finished by the time this thread wakes), whose backend is just as cached.
+        if( runProbe ) llrpGpuPlaybackReconSetWedged( 1 );
+        probe.cuda = runProbe ? Probe::Cuda::Unavailable : Probe::Cuda::NotProbed;
+        probe.reason = QLatin1String( kReasonProbeTimedOut );
+        probe.ms = waitMs;
+        return probe;
+    }
+    probe.installed = run->installed;
+    if( !runProbe ) return probe;
+    if( run->installed == 0 )
+    {
+        probe.cuda = Probe::Cuda::Unavailable;
+        probe.reason = QLatin1String( kReasonNotInstalled );
+        return probe;
+    }
+    probe.ms = run->ms;
+    probe.cuda = run->usable ? Probe::Cuda::Usable : Probe::Cuda::Unavailable;
+    if( !run->usable ) probe.reason = QLatin1String( run->lostInProbe ? kReasonLostInProbe : kReasonLoadOrCreateFailed );
+    return probe;
+}
+
+struct Session
+{
+    Decision start;      // what applyAtStartup decided (the preset dialog restores its backend rows)
+    Decision decision;   // what is in force now (the label and the menu)
+    Probe probe;
+};
+
+Session &session()
+{
+    static Session s;
+    return s;
+}
+
+const char *probeToken( Probe::Cuda cuda )
+{
+    switch( cuda )
+    {
+    case Probe::Cuda::Usable: return "usable";
+    case Probe::Cuda::Unavailable: return "unavailable";
+    case Probe::Cuda::Suppressed: return "suppressed";
+    case Probe::Cuda::NotProbed: break;
+    }
+    return "notprobed";
+}
+
+} // namespace
+
+void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
+{
+    bool stale = false;
+    const Backend setting = readSetting( &stale );
+
+    Overrides overrides;
+    overrides.automationRun = automationRun;
+    overrides.gpuFlagOnCommandLine = gpuFlagOnCommandLine;
+    overrides.externalGpuEnv = externalGpuEnvPresent( []( const char *name ) { return qgetenv( name ); } );
+    overrides.profilingPresetOn = CrashForensics::cudaPlaybackProfilingSettingsEnabled();
+
+    Probe probe;
+    if( probeNeeded( setting, overrides ) ) probe = observeCuda( true );
+    // r10 (sol S1): the menu says "not installed" also when nothing probed (a CPU setting): a file check, no load, bounded
+    else if( !automationRun ) probe = observeCuda( false );
+
+    Decision decision = resolve( setting, probe, overrides );
+    const char *applied = "none";
+    if( decision.applyProfilingPreset )
+    {
+        CrashForensics::applyCudaPlaybackProfilingEnvironment(true);
+        applied = "preset";
+    }
+    else if( decision.applyCudaBackendEnv )
+    {
+        CrashForensics::applyCudaPlaybackBackendEnvironment(true);
+        applied = "backend";
+    }
+    else if( decision.clearManagedBackendEnv && managedGpuEnvPresent( []( const char *name ) { return qgetenv( name ); } ) )
+    {
+        // adversary A3 (e901c6bf): GUI-marked CUDA values a parent process left would keep the GPU route on under a CPU
+        // decision. Only marked values go; the user's own (unmarked) values made this start unmanaged long before here.
+        CrashForensics::applyCudaPlaybackBackendEnvironment(false);
+        applied = "cleared";
+    }
+
+    session().start = decision;
+    session().decision = decision;
+    session().probe = probe;
+
+    QString reason = decision.reason;
+    reason.replace( QLatin1Char( '"' ), QLatin1Char( '\'' ) );
+    reason.replace( QLatin1Char( '\r' ), QLatin1Char( ' ' ) );
+    reason.replace( QLatin1Char( '\n' ), QLatin1Char( ' ' ) );
+    qInfo().noquote() << QStringLiteral( "playback_backend setting=%1 stale=%2 probe=%3 probe_ms=%4 effective=%5 applied=%6" )
+                             .arg( QString::fromLatin1( token( setting ) ) )
+                             .arg( stale ? 1 : 0 )
+                             .arg( QString::fromLatin1( probeToken( probe.cuda ) ) )
+                             .arg( probe.ms, 0, 'f', 3 )
+                             .arg( decision.managed ? QString::fromLatin1( token( decision.effective ) )
+                                                    : QStringLiteral( "unmanaged" ) )
+                             .arg( QString::fromLatin1( applied ) )
+                         + QStringLiteral( " reason=\"" ) + reason + QStringLiteral( "\"" );
+}
+
+void profilingPresetChanged( bool presetOn )
+{
+    CrashForensics::applyCudaPlaybackProfilingEnvironment( presetOn );
+    Session &s = session();
+    if( presetOn )
+    {
+        // r10 (sol S4 on da7f8727): the label names what was observed. This start's probe answers when it ran and CUDA is not
+        // suppressed since; otherwise CUDA is observed now (observeCuda: suppression, the timed-out latch and "not installed"
+        // answer at once, and a probe waits at most kProbeWaitMs). It used to say CUDA with nothing probed.
+        if( s.probe.cuda != Probe::Cuda::Usable && s.probe.cuda != Probe::Cuda::Unavailable ) s.probe = observeCuda( true );
+        else if( llrpGpuCudaSuppressed() ) s.probe = observeCuda( true );
+        Decision d;
+        d.setting = s.start.setting;
+        presetDecision( d, s.probe, QStringLiteral( "profiling preset turned on" ) );
+        s.decision = d;
+        qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=1 applied=preset probe=%1 effective=%2" )
+                                 .arg( QString::fromLatin1( probeToken( s.probe.cuda ) ) )
+                                 .arg( QString::fromLatin1( token( d.effective ) ) );
+        return;
+    }
+    if( s.start.applyCudaBackendEnv )
+    {
+        // the preset's removal took the shared backend rows with it: put back what this start's setting applied
+        CrashForensics::applyCudaPlaybackBackendEnvironment( true );
+        s.decision = s.start;
+        qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=0 applied=backend" );
+        return;
+    }
+    if( s.decision.applyProfilingPreset && s.decision.managed )
+    {
+        Decision d = s.decision;
+        d.effective = Backend::Cpu;
+        d.applyProfilingPreset = false;
+        d.label = QStringLiteral( "CPU (profiling preset turned off)" );
+        d.reason = QStringLiteral( "profiling preset turned off" );
+        s.decision = d;
+    }
+    qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=0 applied=none" );
+}
+
+const Decision &sessionDecision()
+{
+    return session().decision;
+}
+
+const Probe &sessionProbe()
+{
+    return session().probe;
+}
+
+// r11 (Grok G4 on ac39795e): llrawproc answers its UNKNOWN value at once while wedged (no wait on the backend mutex)
+QString reconRetainedOutstandingText()
+{
+    const int count = llrpGpuPlaybackReconRetainedOutstandingCount();
+    return count == LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN ? QStringLiteral( "unknown" ) : QString::number( count );
+}
+
+QString reconClipDimsBusyRefusalsText()
+{
+    const uint64_t refusals = llrpGpuPlaybackReconClipDimsChangeRefusals();
+    return refusals == LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN ? QStringLiteral( "unknown" )
+                                                                 : QString::number( static_cast<qulonglong>( refusals ) );
+}
+
+void setProbeWaitMsForTesting( int waitMs )
+{
+    g_probeWaitMsForTesting.store( waitMs > 0 ? waitMs : 0 );
+}
+
+void resetProbeLatchForTesting()
+{
+    g_probeTimedOut.store( false );
+    llrpGpuPlaybackReconSetWedged( 0 );   // r11: the wedge is latched with it
+}
+
+} // namespace playback_backend

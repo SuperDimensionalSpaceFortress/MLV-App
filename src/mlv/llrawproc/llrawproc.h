@@ -288,6 +288,27 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
  * clip or LUTs and never runs. 1 when the backend is available; load_ms (may be NULL) receives the call's wall
  * time. Always 0 in a build without the GPU recon loader. */
 int llrpGpuPlaybackReconPreloadBackend(double * load_ms);
+/* PLAYBACK-BACKEND-SETTING-UI-1 r2: as llrpGpuPlaybackReconPreloadBackend, but creates the backend NAMED here instead of
+ * the one the environment names (the startup probe passes the name the applied bundle pins). 0 for a NULL or empty
+ * name, and always 0 in a build without the GPU recon loader. */
+int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms);
+/* PLAYBACK-BACKEND-SETTING-UI-1 r10 (fable B1 on da7f8727): is the playback backend DLL installed? Without an
+ * MLVAPP_GPU_PLAYBACK_RECON_DLL / _RECON_DLL / _EXPORT_DLL path, the loader takes igpu_recon_cuda.dll ONLY from the
+ * application directory (never the working directory or PATH). 1: that file is there (or a test seam stands in for
+ * the DLL, or r11: it cannot be ruled out, e.g. access denied); 0: it is observed absent, and the loader will load nothing;
+ * -1: unknown until a load is tried: an explicit DLL path is set (the user's own choice), or r11 (adversary A5) the
+ * application-directory path cannot be formed (the loader then loads nothing). A file check only: no load, no lock.
+ * Always 0 in a build without the GPU recon loader. */
+int llrpGpuPlaybackReconBackendInstalled(void);
+/* r10 (adversary A1 on 71e67f52): a startup probe that timed out may hold the backend mutex for good. While wedged, the info
+ * read only takes the mutex if it is free, and the availability checks, the preload and the GL reset answer "no backend" at
+ * once instead of waiting. PlaybackBackend sets it on a probe timeout; r11 (adversary A1 on 115f56f4): it stays set for the
+ * session, a late return included, so a backend a late create makes is never used under the session's CPU label.
+ * r11 (Grok G4 on ac39795e): EVERY blocking acquisition of the backend mutex outside the test seams checks it first: the
+ * recon run, the copy to GL, the retained release, the outstanding count, the size-change refusals and the notch read too
+ * (tools/repo_hygiene/test_gpu_recon_backend_mutex_wedge_census.py lists them and fails on a new unguarded one). */
+void llrpGpuPlaybackReconSetWedged(int wedged);
+int llrpGpuPlaybackReconWedged(void);
 /* PLAYBACK-STARTUP-WAIT-S1-RECON-WARM-RUN-1: the paused recon warm run (platform/qt/PlaybackReconWarmRun.h) runs the
  * Play frame-0 prepare-only recon on the recon worker thread. Save moves this thread's last-run playback recon state
  * (what the llrpGpuPlaybackReconGetLast* calls return) aside and leaves it empty; Restore drops what the warm left and
@@ -338,7 +359,12 @@ int llrpGpuPlaybackReconGetLastRetainedDeviceBayer16(
     llrpGpuPlaybackRetainedDeviceBayer16_t * retained_out);
 int llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(uint64_t token);
 /* PLAYBACK-CUDA-HONOUR-SCALE-1: retained outputs not yet released, and how
- * many runs were refused because they needed new clip dimensions meanwhile. */
+ * many runs were refused because they needed new clip dimensions meanwhile.
+ * PLAYBACK-BACKEND-SETTING-UI-1 r11 (Grok G4): in a wedged session
+ * (llrpGpuPlaybackReconWedged) neither waits on the backend mutex; each
+ * answers its UNKNOWN value below at once. */
+#define LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN (-1)
+#define LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN ((uint64_t)-1)
 int llrpGpuPlaybackReconRetainedOutstandingCount(void);
 /* HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 r7: the deferred-release
  * lever's engagement. A release that finds the backend mutex busy is queued

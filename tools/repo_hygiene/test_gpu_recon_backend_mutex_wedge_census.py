@@ -1,0 +1,348 @@
+"""PLAYBACK-BACKEND-SETTING-UI-1 r11 (Grok G4 on ac39795e): the backend-mutex wedge census.
+
+A startup CUDA probe that timed out may hold g_llrawproc_gpu_recon_backend_mutex for good (a driver stuck in create).
+PlaybackBackend then marks the session wedged (llrpGpuPlaybackReconSetWedged). r10 guarded SOME acquisitions of that mutex
+with llrpGpuPlaybackReconWedged(); the playback session summary's two counts (read on the window's thread at every Stop) were
+not, so the first Play then Stop of a wedged CPU session still froze the window.
+
+This census lists EVERY blocking acquisition ``pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex)`` in llrawproc.c and
+fails unless the function that holds it leaves on a wedged session first (a top-level ``if(llrpGpuPlaybackReconWedged())``
+that returns, before the lock), or the function is on TEST_SEAM_ALLOWLIST below with the reason no app thread reaches it.
+A new lock site fails here instead of turning up a round later as a review finding. The bounded trylock loops are checked
+too: each one ends on a deadline.
+"""
+
+import re
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+LLRAWPROC_C = REPO_ROOT / "src" / "mlv" / "llrawproc" / "llrawproc.c"
+
+LOCK = "pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex)"
+TRYLOCK_LOOP = "while(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0)"
+# r11 (adversary A6 on 115f56f4): whitespace inside a call or a condition never hides a site from the census.
+# r11 (adversary A9 on 73f48105): a parenthesized callee, (pthread_mutex_lock)(&...), is a call too.
+LOCK_RE = re.compile(r"\bpthread_mutex_lock\s*\)?\s*\(\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)")
+TRYLOCK_LOOP_RE = re.compile(r"\bwhile\s*\(\s*pthread_mutex_trylock\s*\(\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)"
+                             r"\s*!=\s*0\s*\)")
+WEDGE_GUARD = re.compile(r"^    if\s*\(\s*llrpGpuPlaybackReconWedged\s*\(\s*\)\s*\)", re.MULTILINE)
+
+# Functions that take the mutex blocking with no wedge check. Each is a test seam: only tests call it, never the app (the
+# test below proves no file under platform/ or src/ other than its own definition names it).
+TEST_SEAM_ALLOWLIST = {
+    "llrpInstallFakeGpuPlaybackReconBackendForTesting": "test seam: installs or removes the in-process fake backend",
+    "llrpFakeGpuBackendFailCreateForTesting": "test seam: the fake backend's create-failure branch",
+    "llrpHoldGpuReconBackendMutexForTesting": "test seam: holds the mutex as a stuck backend call would",
+    "llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting": "test seam: swaps one fake-backend function pointer",
+    "llrpSetFakeGpuBackendIsoPatternSymbolForTesting": "test seam: swaps one fake-backend function pointer",
+    "llrpSetFakeGpuBackendAmazeFrameSymbolForTesting": "test seam: swaps one fake-backend function pointer",
+}
+
+# The sites Grok G4 named (and r10's own), which must stay guarded, not move to the allowlist.
+MUST_BE_GUARDED = (
+    "llrpGpuPlaybackReconGetBackendInfo",
+    "llrawproc_gpu_export_amaze_symbol_present",
+    "llrawproc_gpu_recon_backend_available_guarded",
+    "llrawproc_gpu_recon_run_backend",
+    "llrpGpuPlaybackReconResetGlTextureResources",
+    "llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture",
+    "llrpGpuPlaybackReconReleaseRetainedDeviceBayer16",
+    "llrpGpuPlaybackReconRetainedOutstandingCount",
+    "llrpGpuPlaybackReconClipDimsChangeRefusals",
+    "llrpGpuPlaybackReconReducedIsoNotchAvailable",
+)
+
+
+def blank_comments(source: str) -> str:
+    """The source with every C comment replaced by spaces (newlines kept), so offsets and line numbers stay the same.
+    String and character literals are skipped whole, so a // inside one is not a comment."""
+    out = list(source)
+    i, n = 0, len(source)
+    while i < n:
+        c = source[i]
+        if c in "\"'":
+            j = i + 1
+            while j < n and source[j] != c:
+                j += 2 if source[j] == "\\" else 1
+            i = j + 1
+        elif source.startswith("/*", i):
+            end = source.find("*/", i + 2)
+            end = n if end < 0 else end + 2
+            for k in range(i, end):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = end
+        elif source.startswith("//", i):
+            end = source.find("\n", i)
+            end = n if end < 0 else end
+            for k in range(i, end):
+                out[k] = " "
+            i = end
+        else:
+            i += 1
+    return "".join(out)
+
+
+def blank_if0(code: str) -> str:
+    """r11 (adversary A9 on 73f48105): code under `#if 0` never runs, so a guard there is no guard. Blanks each `#if 0`
+    region up to its matching #else/#elif/#endif (nesting counted), newlines kept."""
+    out = list(code)
+    lines = code.split("\n")
+    offset = 0
+    depth = 0          # > 0 while inside an #if 0 region
+    for line in lines:
+        stripped = line.strip()
+        directive = re.match(r"#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", stripped)
+        if depth == 0:
+            if directive and directive.group(1) == "if" and directive.group(2).strip() == "0":
+                depth = 1
+        else:
+            if directive and directive.group(1) in ("if", "ifdef", "ifndef"):
+                depth += 1
+            elif directive and directive.group(1) == "endif":
+                depth -= 1
+            elif directive and directive.group(1) in ("else", "elif") and depth == 1:
+                depth = 0
+            if depth > 0 or (directive and directive.group(1) == "endif" and depth == 0):
+                for k in range(offset, offset + len(line)):
+                    out[k] = " "
+        offset += len(line) + 1
+    return "".join(out)
+
+
+def guard_is_a_statement_of_its_own(before: str, guard_start: int) -> bool:
+    """The guard is not the body of a brace-less if/else/while/for above it: the code before it ends a statement or a
+    block (';', '{' or '}'), or opens the function."""
+    head = before[:guard_start].rstrip()
+    return head == "" or head[-1] in ";{}"
+
+
+def enclosing_function(source: str, at: int):
+    """(name, body_start, body_end) of the column-0 function body holding offset at, or None."""
+    open_at = source.rfind("\n{\n", 0, at)
+    if open_at < 0:
+        return None
+    close_at = source.find("\n}\n", open_at + 2)
+    if close_at < 0 or close_at < at:
+        return None
+    # the signature's first line: the nearest line above the "{" that starts in column 0
+    line_end = open_at
+    while True:
+        line_start = source.rfind("\n", 0, line_end) + 1
+        line = source[line_start:line_end]
+        if line and not line[0].isspace():
+            break
+        if line_start == 0:
+            return None
+        line_end = line_start - 1
+    match = re.search(r"(\w+)\s*\(", line)
+    if not match:
+        return None
+    return match.group(1), open_at + 1, close_at + 1
+
+
+def guard_leaves(body: str, guard_end: int) -> bool:
+    """True when the statement the guard controls always returns: one `return ...;`, or a braced block whose LAST
+    statement is an unconditional `return ...;` (r11 adversary A6: a block holding only `if(flag) return 0;` may fall
+    through to the lock, so it is no guard)."""
+    rest = body[guard_end:].lstrip()
+    if rest.startswith("{"):
+        depth = 0
+        for i, c in enumerate(rest):
+            depth += c == "{"
+            depth -= c == "}"
+            if depth == 0:
+                inner = rest[1:i]
+                if "{" in inner:
+                    # the last statement must sit at the block's own level: take what follows the last nested block
+                    inner = inner[inner.rfind("}") + 1:]
+                statements = [s.strip() for s in inner.split(";") if s.strip()]
+                return bool(statements) and re.match(r"return\b", statements[-1]) is not None
+        return False
+    statement = rest.split(";", 1)[0]
+    return re.match(r"return\b", statement) is not None
+
+
+def census(source: str):
+    """One row per blocking lock: (line, function, verdict), verdict 'guarded', 'allowlisted' or 'UNGUARDED'."""
+    code = blank_if0(blank_comments(source))
+    rows = []
+    for m in LOCK_RE.finditer(code):
+        line = code.count("\n", 0, m.start()) + 1
+        found = enclosing_function(code, m.start())
+        if found is None:
+            rows.append((line, "<no column-0 function>", "UNGUARDED"))
+            continue
+        name, body_start, _ = found
+        before = code[body_start:m.start()]
+        guarded = any(guard_leaves(before, g.end()) and guard_is_a_statement_of_its_own(before, g.start())
+                      for g in WEDGE_GUARD.finditer(before))
+        if guarded:
+            rows.append((line, name, "guarded"))
+        elif name in TEST_SEAM_ALLOWLIST:
+            rows.append((line, name, "allowlisted"))
+        else:
+            rows.append((line, name, "UNGUARDED"))
+    return rows
+
+
+def unbounded_trylock_loops(source: str):
+    """Lines of trylock loops whose body has no deadline exit."""
+    code = blank_comments(source)
+    bad = []
+    for m in TRYLOCK_LOOP_RE.finditer(code):
+        body = code[m.end(): code.find("}", m.end()) + 1]
+        if "GetTickCount64() >= deadline" not in body or "return" not in body:
+            bad.append(code.count("\n", 0, m.start()) + 1)
+    return bad
+
+
+def unguarded(rows):
+    return [f"llrawproc.c:{line} {name}" for line, name, verdict in rows if verdict == "UNGUARDED"]
+
+
+class BackendMutexWedgeCensusTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.source = LLRAWPROC_C.read_text(encoding="utf-8", errors="replace")
+
+    def test_every_blocking_backend_lock_is_wedge_guarded_or_an_allowlisted_test_seam(self) -> None:
+        rows = census(self.source)
+        self.assertGreaterEqual(len(rows), 16, rows)
+        self.assertEqual([], unguarded(rows), "\n".join(f"{l} {n} {v}" for l, n, v in rows))
+
+    def test_the_sites_g4_named_are_guarded_not_allowlisted(self) -> None:
+        verdicts = {}
+        for _, name, verdict in census(self.source):
+            verdicts.setdefault(name, set()).add(verdict)
+        for name in MUST_BE_GUARDED:
+            with self.subTest(name=name):
+                self.assertEqual({"guarded"}, verdicts.get(name), name)
+
+    def test_every_allowlisted_seam_is_a_lock_site_and_no_app_file_calls_it(self) -> None:
+        names = {name for _, name, verdict in census(self.source) if verdict == "allowlisted"}
+        self.assertEqual(set(TEST_SEAM_ALLOWLIST), names, "a stale or missing allowlist row")
+        for name, reason in TEST_SEAM_ALLOWLIST.items():
+            self.assertTrue(reason.strip(), name)
+            self.assertTrue(name.endswith("ForTesting"), name)
+        code = blank_comments(self.source)
+        for name in TEST_SEAM_ALLOWLIST:
+            with self.subTest(name=name):
+                # its prototype and its definition, nothing else in llrawproc.c
+                self.assertEqual(2, len(re.findall(r"\b" + name + r"\(", code)), name)
+        callers = []
+        for folder in ("platform", "src"):
+            for path in sorted((REPO_ROOT / folder).rglob("*")):
+                if path.suffix not in (".c", ".cpp", ".h", ".hpp", ".mm") or path == LLRAWPROC_C:
+                    continue
+                text = blank_comments(path.read_text(encoding="utf-8", errors="replace"))
+                callers += [f"{path.relative_to(REPO_ROOT).as_posix()} {n}" for n in TEST_SEAM_ALLOWLIST if n in text]
+        self.assertEqual([], callers)
+
+    def test_every_trylock_loop_on_the_backend_mutex_ends_on_a_deadline(self) -> None:
+        self.assertEqual([], unbounded_trylock_loops(self.source))
+        self.assertGreaterEqual(len(TRYLOCK_LOOP_RE.findall(self.source)), 2)
+
+    # The census catches what it is for (mutants of the real source).
+    def test_a_removed_guard_is_reported(self) -> None:
+        guard = ("    if(llrpGpuPlaybackReconWedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;\n")
+        self.assertEqual(1, self.source.count(guard))
+        rows = census(self.source.replace(guard, ""))
+        self.assertTrue(any("llrpGpuPlaybackReconRetainedOutstandingCount" in u for u in unguarded(rows)), rows)
+
+    def test_a_new_unguarded_lock_site_is_reported(self) -> None:
+        added = self.source + ("\nstatic int a_new_site(void)\n{\n"
+                               "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
+                               "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+        self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+
+    def test_a_nested_a_non_returning_or_a_commented_guard_does_not_count(self) -> None:
+        for guard in ("    if(x)\n    {\n        if(llrpGpuPlaybackReconWedged()) return 0;\n    }\n",
+                      "    if(llrpGpuPlaybackReconWedged()) note_it();\n",
+                      "    /* if(llrpGpuPlaybackReconWedged()) return 0; */\n",
+                      "    // if(llrpGpuPlaybackReconWedged()) return 0;\n"):
+            with self.subTest(guard=guard):
+                added = self.source + ("\nstatic int a_new_site(void)\n{\n" + guard +
+                                       "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
+                                       "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+                self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+
+    def test_a_guard_after_the_lock_does_not_count(self) -> None:
+        added = self.source + ("\nstatic int a_new_site(void)\n{\n"
+                               "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
+                               "    if(llrpGpuPlaybackReconWedged()) return 0;\n"
+                               "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+        self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+
+    def test_a_braced_returning_guard_counts(self) -> None:
+        added = self.source + ("\nstatic int a_new_site(int * rc_out)\n{\n"
+                               "    if(llrpGpuPlaybackReconWedged())\n    {\n        if(rc_out) *rc_out = -3;\n        return 0;\n    }\n"
+                               "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
+                               "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+        self.assertEqual([], unguarded(census(added)))
+
+    def test_an_unbounded_trylock_loop_is_reported(self) -> None:
+        for loop in (TRYLOCK_LOOP, "while (pthread_mutex_trylock( &g_llrawproc_gpu_recon_backend_mutex ) != 0)"):
+            with self.subTest(loop=loop):
+                added = self.source + ("\nstatic int a_spin(void)\n{\n    " + loop + "\n    {\n        Sleep(1);\n    }\n"
+                                       "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+                self.assertEqual(1, len(unbounded_trylock_loops(added)))
+
+    # r11 (adversary A6 on 115f56f4): a spaced lock call is still a site, and a guard block whose only return is
+    # conditional is no guard.
+    def test_a_spaced_lock_call_is_still_a_site(self) -> None:
+        for lock in ("pthread_mutex_lock (&g_llrawproc_gpu_recon_backend_mutex);",
+                     "pthread_mutex_lock( & g_llrawproc_gpu_recon_backend_mutex );"):
+            with self.subTest(lock=lock):
+                added = self.source + ("\nstatic int a_new_site(void)\n{\n    " + lock + "\n"
+                                       "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+                self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+
+    def test_a_guard_block_whose_return_is_conditional_does_not_count(self) -> None:
+        for block in ("    if(llrpGpuPlaybackReconWedged())\n    {\n        if(flag) return 0;\n    }\n",
+                      "    if(llrpGpuPlaybackReconWedged())\n    {\n        if(flag) { return 0; }\n    }\n",
+                      "    if(llrpGpuPlaybackReconWedged())\n    {\n        note_it();\n    }\n"):
+            with self.subTest(block=block):
+                added = self.source + ("\nstatic int a_new_site(int flag)\n{\n" + block +
+                                       "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
+                                       "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+                self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+
+    # r11 (adversary A9 on 73f48105): a guard under #if 0, a guard that is the body of an if(0), and a parenthesized lock
+    # call, each on the real retained-count site.
+    def test_a_dead_or_conditional_guard_and_a_parenthesized_lock_are_reported(self) -> None:
+        guard = "    if(llrpGpuPlaybackReconWedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;\n"
+        self.assertEqual(1, self.source.count(guard))
+        for name, mutated in (("#if 0", self.source.replace(guard, "#if 0\n" + guard + "#endif\n")),
+                              ("if (0)", self.source.replace(guard, "    if (0)\n" + guard))):
+            with self.subTest(mutant=name):
+                rows = census(mutated)
+                self.assertTrue(any("llrpGpuPlaybackReconRetainedOutstandingCount" in u for u in unguarded(rows)), rows)
+        added = self.source + ("\nstatic int a_new_site(void)\n{\n"
+                               "    (pthread_mutex_lock)(&g_llrawproc_gpu_recon_backend_mutex);\n"
+                               "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+        self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+
+    # r11 (adversary A2 on 73f48105): the under-lock availability check reads the wedge first, so a caller that waited on
+    # the lock through the wedge refuses once it gets it.
+    def test_the_under_lock_availability_check_reads_the_wedge_first(self) -> None:
+        code = blank_comments(self.source)
+        at = code.index("static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, "
+                        "const char * backend_name_override)\n{")
+        body = code[at: code.index("\n}\n", at)]
+        wedge = body.find("if(llrpGpuPlaybackReconWedged()) return 0;")
+        self.assertGreater(wedge, 0)
+        self.assertLess(wedge, body.index("g_llrawproc_fake_gpu_backend_installed"))
+        self.assertLess(wedge, body.index("LoadLibrary"))
+
+    def test_a_spaced_guard_counts(self) -> None:
+        added = self.source + ("\nstatic int a_new_site(void)\n{\n"
+                               "    if (llrpGpuPlaybackReconWedged ()) return 0;\n"
+                               "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
+                               "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+        self.assertEqual([], unguarded(census(added)))
+
+
+if __name__ == "__main__":
+    unittest.main()

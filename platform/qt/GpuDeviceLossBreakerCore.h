@@ -205,13 +205,251 @@ inline bool parse(const std::string & text, Loss * out)
     return true;
 }
 
-/* The flag clears when the GL renderer or driver differ from those it was set
- * on. An empty current value (identity not known yet) is never a change. */
+/* PLAYBACK-BACKEND-SETTING-UI-1 r5 (key3 B1 and B2 on 612be3b6): which GPU and driver a safe start belongs to. */
+struct GpuIdentity
+{
+    std::string renderer;
+    std::string driver;
+};
+
+/* r6 adversary A1 (7379e8d6): a code point that prints nothing is a space in a card name: a C0 or C1 control, a Unicode
+ * space, line or paragraph separator (Zs, Zl, Zp) and every format character (Cf: a soft hyphen, a zero-width space, a
+ * byte-order mark, a bidi mark). The settings store hands the name back as UTF-8, so U+0085 arrives as C2 85. */
+inline bool isBlankCodePoint(unsigned int cp)
+{
+    return cp <= 0x20 || (cp >= 0x7f && cp <= 0xa0) || cp == 0xad || (cp >= 0x600 && cp <= 0x605) || cp == 0x61c
+        || cp == 0x6dd || cp == 0x70f || cp == 0x890 || cp == 0x891 || cp == 0x8e2 || cp == 0x1680 || cp == 0x180e
+        || (cp >= 0x2000 && cp <= 0x200f) || (cp >= 0x2028 && cp <= 0x202f) || (cp >= 0x205f && cp <= 0x206f)
+        || cp == 0x3000 || cp == 0xfeff || (cp >= 0xfff9 && cp <= 0xfffb) || cp == 0x110bd || cp == 0x110cd
+        || (cp >= 0x13430 && cp <= 0x1343f) || (cp >= 0x1bca0 && cp <= 0x1bca3) || (cp >= 0x1d173 && cp <= 0x1d17a)
+        || cp == 0xe0001 || (cp >= 0xe0020 && cp <= 0xe007f);
+}
+
+/* The UTF-8 code point at text[i] and, in *len, its byte count. A byte that does not start a well-formed sequence (a
+ * stray continuation byte, an overlong form, a surrogate, past U+10FFFF, a cut-off tail) is one byte, kNotUtf8. */
+constexpr unsigned int kNotUtf8 = 0xffffffffu;
+inline unsigned int nextCodePoint(const std::string & text, std::size_t i, std::size_t * len)
+{
+    const unsigned char b = static_cast<unsigned char>(text[i]);
+    *len = 1;
+    if (b < 0x80) return b;
+    const std::size_t n = (b >= 0xc2 && b <= 0xdf) ? 2 : (b >= 0xe0 && b <= 0xef) ? 3 : (b >= 0xf0 && b <= 0xf4) ? 4 : 0;
+    if (n == 0 || i + n > text.size()) return kNotUtf8;
+    unsigned int cp = n == 2 ? (b & 0x1fu) : n == 3 ? (b & 0x0fu) : (b & 0x07u);
+    for (std::size_t k = 1; k < n; ++k)
+    {
+        const unsigned char c = static_cast<unsigned char>(text[i + k]);
+        if ((c & 0xc0) != 0x80) return kNotUtf8;
+        cp = (cp << 6) | (c & 0x3fu);
+    }
+    if ((n == 3 && cp < 0x800) || (n == 4 && (cp < 0x10000 || cp > 0x10ffff)) || (cp >= 0xd800 && cp <= 0xdfff)) return kNotUtf8;
+    *len = n;
+    return cp;
+}
+
+/* A card name comparable across its two sources. GL_RENDERER ends in "/PCIe/SSE2" (stored sanitized, so "|PCIe|SSE2"),
+ * the display adapter's name does not, and either may leave out the "NVIDIA " prefix. Every run of blank code points
+ * (isBlankCodePoint) and bytes that are not UTF-8 is one space (a hand-edited store). */
+inline std::string rendererKey(const std::string & renderer)
+{
+    std::string out;
+    for (std::size_t i = 0; i < renderer.size();)
+    {
+        const char c = renderer[i];
+        if (c == '|' || c == '/') break;
+        std::size_t len = 1;
+        const unsigned int cp = nextCodePoint(renderer, i, &len);
+        if (cp == kNotUtf8 || isBlankCodePoint(cp))
+        {
+            if (!out.empty() && out.back() != ' ') out.push_back(' ');
+        }
+        else if (len == 1)
+            out.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+        else
+            out.append(renderer, i, len);
+        i += len;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    const std::string prefix = "nvidia ";
+    if (out.compare(0, prefix.size(), prefix) == 0) out.erase(0, prefix.size());
+    return out;
+}
+
+/* A word as a number prints: QVariant and QString::number give "1", "-2.5", "1e+03", "inf" and "nan". In a key, so lower
+ * case. */
+inline bool isNumberWord(const std::string & key, std::size_t start, std::size_t end)
+{
+    std::size_t i = start;
+    if (i < end && (key[i] == '+' || key[i] == '-')) ++i;
+    if (key.compare(i, end - i, "inf") == 0 || key.compare(i, end - i, "nan") == 0) return true;
+    std::size_t digits = 0;
+    while (i < end && key[i] >= '0' && key[i] <= '9') ++i, ++digits;
+    if (i < end && key[i] == '.')
+        for (++i; i < end && key[i] >= '0' && key[i] <= '9'; ++i) ++digits;
+    if (digits == 0) return false;
+    if (i < end && key[i] == 'e')
+    {
+        ++i;
+        if (i < end && (key[i] == '+' || key[i] == '-')) ++i;
+        std::size_t exponent = 0;
+        while (i < end && key[i] >= '0' && key[i] <= '9') ++i, ++exponent;
+        if (exponent == 0) return false;
+    }
+    return i == end;
+}
+
+/* Every NVIDIA card name holds a model word: a run of ASCII letters and digits with a letter in it that is not the vendor's
+ * ("geforce", "rtx", "a10", "t4"). A key without one names no card, so the identity is unknown, never a change: only
+ * punctuation or code points this rule does not know to be blank (r6 adversary A1), only a number ("3060", a QVariant 1,
+ * "1e3", "nan") (r7b, adversary A3 on 5762235b; r8, e8b135b5:A1), or only the vendor's words and marks: "nvidia",
+ * "corporation" and the "(R)" and "(TM)" of a trademark ("NVIDIA/PCIe/SSE2", "NVIDIA Corporation", "NVIDIA(R)"). The key is
+ * rendererKey's: lower case, words split by one space. */
+inline bool namesACard(const std::string & key)
+{
+    for (std::size_t start = 0; start < key.size();)
+    {
+        std::size_t end = key.find(' ', start);
+        if (end == std::string::npos) end = key.size();
+        // A number in brackets or quotes ("(1e+3)", "'1'") is still a number.
+        std::size_t first = start, last = end;
+        const auto numberChar = [&key](std::size_t k) {
+            return (key[k] >= 'a' && key[k] <= 'z') || (key[k] >= '0' && key[k] <= '9') || key[k] == '+' || key[k] == '-' || key[k] == '.';
+        };
+        while (first < last && !numberChar(first)) ++first;
+        while (last > first && !numberChar(last - 1)) --last;
+        if (!isNumberWord(key, first, last))
+        {
+            for (std::size_t i = start; i < end;)
+            {
+                const auto alnum = [&key](std::size_t k) { return (key[k] >= 'a' && key[k] <= 'z') || (key[k] >= '0' && key[k] <= '9'); };
+                if (!alnum(i))
+                {
+                    ++i;
+                    continue;
+                }
+                std::size_t runEnd = i;
+                bool letter = false;
+                for (; runEnd < end && alnum(runEnd); ++runEnd) letter = letter || key[runEnd] >= 'a';
+                const std::string run = key.substr(i, runEnd - i);
+                if (letter && run != "nvidia" && run != "corporation" && run != "r" && run != "tm") return true;
+                i = runEnd;
+            }
+        }
+        start = end + 1;
+    }
+    return false;
+}
+
+/* r8 (e8b135b5:A1): a name with any code point outside printable ASCII that prints something ("NVIDIA" and U+00AE, or U+034F,
+ * a combining mark) is unknown, never a card: no NVIDIA card's name has one, and the rule cannot tell what such a name says.
+ * A code point that prints nothing (isBlankCodePoint) and a byte that is not UTF-8 stay blanks, as in rendererKey. */
+inline bool printableAsciiName(const std::string & renderer)
+{
+    for (std::size_t i = 0; i < renderer.size();)
+    {
+        std::size_t len = 1;
+        const unsigned int cp = nextCodePoint(renderer, i, &len);
+        if (cp != kNotUtf8 && !isBlankCodePoint(cp) && cp > 0x7e) return false;
+        i += len;
+    }
+    return true;
+}
+
+/* An NVIDIA driver version: "610.74", "550.54.14". Not the GL version string another vendor's or a software renderer's
+ * identity carries ("4.6.0 - Build 31.0.101.4502", "1.1.0"): such an identity says nothing about the CUDA card. */
+inline bool isNvidiaDriver(const std::string & driver)
+{
+    std::size_t digits = 0;
+    int groups = 0;
+    std::size_t firstDigits = 0;
+    for (std::size_t i = 0; i <= driver.size(); ++i)
+    {
+        const char c = i < driver.size() ? driver[i] : '.';
+        if (c >= '0' && c <= '9')
+        {
+            ++digits;
+            continue;
+        }
+        if (c != '.' || digits == 0) return false;
+        if (groups == 0) firstDigits = digits;
+        ++groups;
+        digits = 0;
+    }
+    return groups >= 2 && firstDigits >= 3;
+}
+
+/* Windows reports NVIDIA's driver 610.74 as the display-driver version 32.0.16.1074: the last digit of the third part
+ * and the four of the fourth. "" when that is no NVIDIA driver version. */
+inline std::string nvidiaDriverFromWindowsVersion(unsigned int build, unsigned int revision)
+{
+    if (revision > 9999) return std::string();
+    const unsigned int n = (build % 10) * 10000 + revision;
+    const std::string minor = std::to_string(n % 100);
+    const std::string driver = std::to_string(n / 100) + "." + (minor.size() < 2 ? "0" + minor : minor);
+    return isNvidiaDriver(driver) ? driver : std::string();
+}
+
+/* Both halves known, and an NVIDIA card's. Anything else is UNKNOWN: never the same and never a change. */
+inline bool identityKnown(const GpuIdentity & id)
+{
+    return printableAsciiName(id.renderer) && namesACard(rendererKey(id.renderer)) && isNvidiaDriver(id.driver);
+}
+
+enum class IdentityVerdict
+{
+    Keep,    /* same card and driver, or nothing known about the current ones */
+    Record,  /* the stored identity is unknown: store `record`, keep the flag */
+    Changed  /* a known identity differs from the known stored one: the flag clears */
+};
+
+struct IdentityCheck
+{
+    IdentityVerdict verdict = IdentityVerdict::Keep;
+    GpuIdentity record;
+};
+
+/* The stored identity against what this process could read: `cards`, the machine's NVIDIA cards (GpuCardIdentity: all of
+ * them, or empty when the read failed), and `gl`, the GL surface's one card. The flag clears when the card it was set on
+ * has another driver (either source may show that, and it outranks a read of it at the stored driver: the card read is
+ * taken once at startup, GL later, so the two disagree only when the driver changed in between; r7b, adversary A2 on
+ * 5762235b), or when a card read that worked does not hold it. A card that is still there with the same driver keeps it,
+ * whatever else is in the machine. r7 (r6 pass-3 A1 on f2de3792): GL names one card of maybe several, so it never shows
+ * that the stored card is gone; with an empty card read that is unknown. */
+inline IdentityCheck checkIdentity(const GpuIdentity & stored, const std::vector<GpuIdentity> & cards, const GpuIdentity & gl)
+{
+    IdentityCheck check;
+    std::vector<GpuIdentity> known;
+    for (const GpuIdentity & id : cards)
+        if (identityKnown(id)) known.push_back(id);
+    const bool cardsRead = !known.empty();
+    if (identityKnown(gl)) known.push_back(gl);
+    if (known.empty()) return check;
+    if (!identityKnown(stored))
+    {
+        check.verdict = IdentityVerdict::Record;
+        check.record = known.front();
+        return check;
+    }
+    const std::string storedKey = rendererKey(stored.renderer);
+    bool atStoredDriver = false;
+    bool atAnotherDriver = false;
+    for (const GpuIdentity & id : known)
+    {
+        if (rendererKey(id.renderer) != storedKey) continue;
+        (id.driver == stored.driver ? atStoredDriver : atAnotherDriver) = true;
+    }
+    if (atAnotherDriver || (!atStoredDriver && cardsRead)) check.verdict = IdentityVerdict::Changed;
+    return check;
+}
+
+/* One card read that found one card, against the stored identity. An unknown identity, on either side, is never a
+ * change. */
 inline bool identityChanged(const std::string & storedRenderer, const std::string & storedDriver,
                             const std::string & currentRenderer, const std::string & currentDriver)
 {
-    if (currentRenderer.empty() || currentDriver.empty()) return false;
-    return storedRenderer != currentRenderer || storedDriver != currentDriver;
+    const GpuIdentity stored = {storedRenderer, storedDriver};
+    const GpuIdentity current = {currentRenderer, currentDriver};
+    return checkIdentity(stored, std::vector<GpuIdentity>(1, current), GpuIdentity()).verdict == IdentityVerdict::Changed;
 }
 
 } // namespace GpuDeviceLossBreakerCore

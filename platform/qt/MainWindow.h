@@ -916,6 +916,7 @@ private:
         QString debayer;          // INFO-2 r1 (pass 21 A1): the debayer name the label shows (playbackInfoDebayerName)
         bool dualIsoOn = false;   // INFO-2 r2 (pass 1 A5): the displayed image's Dual-ISO state (playbackInfoDualIsoOn)
         double playbackRate = 0.0;   // INFO-2 r2 (pass 1 A8): the effective conform rate (getPlaybackFramerate) the fps field shows
+        QString backend;          // PLAYBACK-BACKEND-SETTING-UI-1 (pass-2 A3): the backend label, so a CUDA loss relabels on a CPU frame too
         bool operator==( const PlaybackInfoInputs &o ) const
         {
             return pipelineStatus == o.pipelineStatus && scopeCaveat == o.scopeCaveat && requestedScale == o.requestedScale
@@ -925,7 +926,8 @@ private:
                 && debayerScale == o.debayerScale
                 && debayer == o.debayer
                 && dualIsoOn == o.dualIsoOn
-                && playbackRate == o.playbackRate;   // presentedFrameScaleOf is a function of presentedScale + requestContextValid, both keyed
+                && playbackRate == o.playbackRate
+                && backend == o.backend;   // presentedFrameScaleOf is a function of presentedScale + requestContextValid, both keyed
         }
     };
     PlaybackInfoInputs m_playbackInfoInputs;

@@ -1,0 +1,138 @@
+/*!
+ * \file GpuCardIdentity.cpp
+ * \brief See GpuCardIdentity.h.
+ */
+#include "GpuCardIdentity.h"
+
+#include <QtGlobal>
+
+#ifdef Q_OS_WIN
+#include <QString>
+
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <system_error>
+#include <thread>
+#include <utility>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <dxgi.h>
+#endif
+
+namespace GpuCardIdentity
+{
+
+#ifdef Q_OS_WIN
+
+namespace
+{
+
+namespace core = GpuDeviceLossBreakerCore;
+
+typedef HRESULT (WINAPI * CreateFactoryFn)(REFIID, void **);
+
+// Local copies: no import library for the ids is linked.
+const GUID kIidDxgiFactory1 = {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
+const GUID kIidDxgiDevice = {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+constexpr UINT kNvidiaVendorId = 0x10DE;
+constexpr UINT kMaxAdapters = 32;
+
+std::vector<core::GpuIdentity> enumerateNvidiaCards()
+{
+    std::vector<core::GpuIdentity> cards;
+    // System32 only, never the application directory. Not freed: Qt and the display drivers use the same DLL.
+    HMODULE dll = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll) return cards;
+    const CreateFactoryFn createFactory =
+        reinterpret_cast<CreateFactoryFn>(reinterpret_cast<void *>(GetProcAddress(dll, "CreateDXGIFactory1")));
+    if (!createFactory) return cards;
+    IDXGIFactory1 * factory = nullptr;
+    if (FAILED(createFactory(kIidDxgiFactory1, reinterpret_cast<void **>(&factory))) || !factory) return cards;
+    // All or nothing: a card that is there but could not be read must not look like a card that is gone.
+    bool complete = false;
+    for (UINT i = 0; i < kMaxAdapters; ++i)
+    {
+        IDXGIAdapter1 * adapter = nullptr;
+        const HRESULT found = factory->EnumAdapters1(i, &adapter);
+        if (FAILED(found) || !adapter)
+        {
+            complete = found == DXGI_ERROR_NOT_FOUND;   // the end of the list
+            break;
+        }
+        DXGI_ADAPTER_DESC1 desc = {};
+        bool readable = SUCCEEDED(adapter->GetDesc1(&desc));
+        if (readable && desc.VendorId == kNvidiaVendorId && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+        {
+            // CheckInterfaceSupport reports the installed user-mode driver's version; no device is created.
+            LARGE_INTEGER version = {};
+            readable = SUCCEEDED(adapter->CheckInterfaceSupport(kIidDxgiDevice, &version));
+            desc.Description[sizeof(desc.Description) / sizeof(desc.Description[0]) - 1] = L'\0';
+            core::GpuIdentity card;
+            card.renderer = GpuFieldTelemetryCore::sanitize(QString::fromWCharArray(desc.Description).toStdString(), 96);
+            card.driver = core::nvidiaDriverFromWindowsVersion(HIWORD(version.LowPart), LOWORD(version.LowPart));
+            readable = readable && core::identityKnown(card);
+            if (readable) cards.push_back(card);
+        }
+        adapter->Release();
+        if (!readable) break;
+    }
+    factory->Release();
+    if (!complete) cards.clear();
+    return cards;
+}
+
+struct Read
+{
+    std::mutex mutex;
+    std::condition_variable done;
+    bool finished = false;
+    std::chrono::steady_clock::time_point finishedAt;
+    std::vector<core::GpuIdentity> cards;
+};
+
+} // namespace
+
+std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs)
+{
+    // Detached and shared: a driver that never answers costs the wait, not the start.
+    const std::shared_ptr<Read> read = std::make_shared<Read>();
+    const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    try
+    {
+        std::thread([read]() {
+            std::vector<core::GpuIdentity> cards = enumerateNvidiaCards();
+            std::lock_guard<std::mutex> lock(read->mutex);
+            read->cards = std::move(cards);
+            read->finishedAt = std::chrono::steady_clock::now();
+            read->finished = true;
+            read->done.notify_all();
+        }).detach();
+    }
+    catch (const std::system_error &)
+    {
+        return std::vector<core::GpuIdentity>();   // no thread: unknown
+    }
+    std::unique_lock<std::mutex> lock(read->mutex);
+    if (!read->done.wait_until(lock, deadline, [&read]() { return read->finished; }))
+        return std::vector<core::GpuIdentity>();
+    // PLAYBACK-BACKEND-SETTING-UI-1 r10 (adversary A4 sibling on 71e67f52; e8b135b5:A3): a list published after the deadline
+    // is unknown, even when this thread sees it on waking
+    if (read->finishedAt > deadline) return std::vector<core::GpuIdentity>();
+    return read->cards;
+}
+
+#else
+
+std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int)
+{
+    return std::vector<GpuDeviceLossBreakerCore::GpuIdentity>();
+}
+
+#endif
+
+} // namespace GpuCardIdentity

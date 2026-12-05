@@ -2,7 +2,7 @@
 // (platform/qt/GpuDeviceLossBreakerCore.h). Pins (1) MLVAPP_GPU_FAULT_INJECT parsing; (2) the
 // breaker: one loss sets no flag, two on the same profile within 10 minutes do, two further apart or
 // on different profiles do not, and at most 8 recent losses are kept; (3) the "utcMs|key" text form;
-// (4) the identity-change rule (an unknown current identity is never a change); (5) no notice asks
+// (4) the identity-change rule (an unknown identity, current or stored, is never a change); (5) no notice asks
 // the user to reboot or restart (owner spec r2); (6) the persisted keys round-trip through the
 // app's settings store (automation_settings::isolate); (7) a source-text pin: run_backend checks
 // the suppression flag before it takes the backend mutex; (8) the MLVAPP_GPU_SAFE_START=clear match;
@@ -166,6 +166,345 @@ TEST(GpuDeviceLossBreaker, IdentityChangedRule)
     ASSERT_FALSE(core::identityChanged("RTX 3060", "610.74", "", "610.74"));
     ASSERT_FALSE(core::identityChanged("RTX 3060", "610.74", "RTX 4090", ""));
     ASSERT_FALSE(core::identityChanged("RTX 3060", "610.74", "", ""));
+    // PLAYBACK-BACKEND-SETTING-UI-1 r5 (key3 B2 on 612be3b6): nor is an unknown stored one, whichever half is blank.
+    ASSERT_FALSE(core::identityChanged("", "", "RTX 3060", "610.74"));
+    ASSERT_FALSE(core::identityChanged("", "610.74", "RTX 3060", "611.02"));
+    ASSERT_FALSE(core::identityChanged("RTX 3060", "", "RTX 4090", "611.02"));
+    ASSERT_FALSE(core::identityChanged(" ", "\t", "RTX 3060", "610.74"));
+}
+
+// r5: the card's name as GL stores it and as the display adapter reports it are one card.
+TEST(GpuDeviceLossBreaker, OneCardHasOneKeyWhicheverSourceNamesIt)
+{
+    for (const char * name : {"NVIDIA GeForce RTX 3060|PCIe|SSE2", "NVIDIA GeForce RTX 3060/PCIe/SSE2", "NVIDIA GeForce RTX 3060",
+                              "GeForce RTX 3060|PCIe|SSE2", "  nvidia  GeForce RTX 3060 "})
+        ASSERT_EQ(std::string("geforce rtx 3060"), core::rendererKey(name));
+    ASSERT_TRUE(core::rendererKey("NVIDIA GeForce RTX 3060 Ti") != core::rendererKey("NVIDIA GeForce RTX 3060"));
+    ASSERT_TRUE(core::rendererKey("NVIDIA GeForce RTX 3060 Laptop GPU") != core::rendererKey("NVIDIA GeForce RTX 3060"));
+    for (const char * blank : {"", " ", "\t", "|PCIe|SSE2"}) ASSERT_EQ(std::string(), core::rendererKey(blank));
+    // r5 adversary A2 (f07073ab): any run of spaces and control characters is blank, so a record of only those is unknown.
+    for (int c = 1; c < 128; ++c)
+    {
+        const std::string name(2, static_cast<char>(c));
+        const bool blank = c <= 0x20 || c == 0x7f || c == '|' || c == '/';
+        ASSERT_EQ(blank, core::rendererKey(name).empty());
+        // r6 adversary A1: a name is known only with an ASCII letter, so "--" or "!!" is unknown too; r7b (adversary A3 on
+        // 5762235b): so is "11", only a number.
+        const bool namesACard = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        ASSERT_EQ(namesACard, core::identityChanged(name, "610.74", "RTX 3060", "610.74"));
+    }
+    ASSERT_FALSE(core::identityChanged("\r\n", "610.74", "NVIDIA GeForce RTX 3060", "610.74"));
+}
+
+// r6 adversary A1 (7379e8d6): a stored name of only code points that print nothing is unknown. The settings store returns
+// the name as UTF-8, so U+0085 arrives as C2 85, which the r5 byte rule read as a card. The oracle is Qt's own Unicode
+// table (QChar::category) over every code point, not the rule's list: Cc, Zs, Zl, Zp and Cf are blank.
+TEST(GpuDeviceLossBreaker, ACodePointThatPrintsNothingIsBlankAgainstTheUnicodeTable)
+{
+    const std::string plain = core::rendererKey("NVIDIA GeForce RTX 3060");
+    ASSERT_EQ(std::string("geforce rtx 3060"), plain);
+    int blanks = 0;
+    for (char32_t cp = 1; cp <= 0x10FFFF; ++cp)
+    {
+        if (cp >= 0xD800 && cp <= 0xDFFF) continue;
+        const QChar::Category cat = QChar::category(cp);
+        const bool oracleBlank = cat == QChar::Separator_Space || cat == QChar::Separator_Line || cat == QChar::Separator_Paragraph
+            || cat == QChar::Other_Control || cat == QChar::Other_Format;
+        const bool asciiAlnum = (cp >= U'a' && cp <= U'z') || (cp >= U'A' && cp <= U'Z') || (cp >= U'0' && cp <= U'9');
+        if (!oracleBlank && !asciiAlnum && cp > 0x7F && (cp % 97) != 0) continue;   // (a sample of the rest keeps it fast)
+        const std::string one = QString::fromUcs4(&cp, 1).toStdString();
+        const std::string tag = "U+" + QString::number(static_cast<uint>(cp), 16).toStdString();   // names the code point on a failure
+        // A name of one code point twice is a card only when that code point is an ASCII letter (r7b A3: a digit twice is a
+        // number, no card).
+        const bool asciiLetter = (cp >= U'a' && cp <= U'z') || (cp >= U'A' && cp <= U'Z');
+        ASSERT_EQ(tag + (asciiLetter ? " changed" : " kept"),
+                  tag + (core::identityChanged(one + one, "610.74", "NVIDIA GeForce RTX 3060", "610.74") ? " changed" : " kept"));
+        if (!oracleBlank) continue;
+        ++blanks;
+        ASSERT_EQ(tag + " key=", tag + " key=" + core::rendererKey(one + one));
+        // ...and next to a space or at either end it changes nothing: the same card, so the flag stays.
+        ASSERT_EQ(tag + " key=" + plain, tag + " key=" + core::rendererKey(one + "NVIDIA " + one + "GeForce RTX" + one + " 3060" + one));
+    }
+    ASSERT_TRUE(blanks > 200);
+    // The adversary's input and its two named siblings, as QSettings hands them back.
+    for (const char32_t cp : {U'\u0085', U'\u009F', U' ', U' ', U'﻿', U'　'})
+        ASSERT_FALSE(core::identityChanged(QString::fromUcs4(&cp, 1).toStdString(), "610.74", "NVIDIA GeForce RTX 3060", "610.74"));
+    // A byte that is not UTF-8 (a stray continuation, a cut-off lead, an overlong NUL, a surrogate, past U+10FFFF) is blank.
+    for (const char * bad : {"\x85", "\xC2", "\xC0\x80", "\xED\xA0\x80", "\xF4\x90\x80\x80", "\xE2\x80"})
+    {
+        ASSERT_EQ(std::string(), core::rendererKey(bad));
+        ASSERT_FALSE(core::identityChanged(bad, "610.74", "NVIDIA GeForce RTX 3060", "610.74"));
+    }
+    // A name with no ASCII letter or digit ("éé") is unknown.
+    ASSERT_FALSE(core::identityChanged("\xC3\xA9\xC3\xA9", "610.74", "NVIDIA GeForce RTX 3060", "610.74"));
+}
+
+// r5: the driver-version reader against an independent oracle (a regular expression) over generated text.
+TEST(GpuDeviceLossBreaker, NvidiaDriverFormAgreesWithAnOracleOverGeneratedText)
+{
+    const QRegularExpression oracle(QStringLiteral("\\A[0-9]{3,}(\\.[0-9]+)+\\z"));
+    const char alphabet[] = {'0', '7', '.', ' ', '-', 'x'};
+    const int n = static_cast<int>(sizeof(alphabet));
+    int accepted = 0;
+    int total = 1;
+    for (int length = 0; length <= 7; ++length, total *= n)
+    {
+        for (int code = 0; code < total; ++code)
+        {
+            std::string text;
+            for (int i = 0, rest = code; i < length; ++i, rest /= n) text.push_back(alphabet[rest % n]);
+            const bool expected = oracle.match(QString::fromStdString(text)).hasMatch();
+            if (expected != core::isNvidiaDriver(text)) ASSERT_EQ(std::string("agrees"), "differs on [" + text + "]");
+            if (expected) ++accepted;
+        }
+    }
+    ASSERT_TRUE(accepted > 100);
+    for (const char * other : {"4.6.0 - Build 31.0.101.4502", "1.1.0", "4.5 (Compatibility Profile) Mesa 23.1", "unknown"})
+        ASSERT_FALSE(core::isNvidiaDriver(other));
+    ASSERT_TRUE(core::isNvidiaDriver("550.54.14"));
+}
+
+// r5: Windows' display-driver version to NVIDIA's own, over every version it can spell, against the text rule: the last
+// five digits of "<build><revision, four digits>", a dot before the last two.
+TEST(GpuDeviceLossBreaker, NvidiaDriverFromWindowsVersionAgreesWithTheTextRule)
+{
+    for (unsigned int build = 0; build < 40; ++build)
+    {
+        for (unsigned int revision = 0; revision <= 9999; ++revision)
+        {
+            const QString digits =
+                (QString::number(build) + QString::number(revision).rightJustified(4, QLatin1Char('0'))).right(5);
+            const std::string text = (digits.left(3) + QLatin1Char('.') + digits.right(2)).toStdString();
+            const std::string expected = digits.at(0) == QLatin1Char('0') ? std::string() : text;
+            const std::string actual = core::nvidiaDriverFromWindowsVersion(build, revision);
+            if (expected != actual) ASSERT_EQ(expected, actual);
+        }
+    }
+    ASSERT_EQ(std::string("610.74"), core::nvidiaDriverFromWindowsVersion(16, 1074)); // 32.0.16.1074
+    ASSERT_EQ(std::string("611.02"), core::nvidiaDriverFromWindowsVersion(16, 1102));
+    ASSERT_EQ(std::string(), core::nvidiaDriverFromWindowsVersion(16, 10000));
+    ASSERT_EQ(std::string(), core::nvidiaDriverFromWindowsVersion(0, 0));
+}
+
+TEST(GpuDeviceLossBreaker, CheckIdentityKeepsRecordsOrClears)
+{
+    using Id = core::GpuIdentity;
+    using V = core::IdentityVerdict;
+    const Id stored = {"NVIDIA GeForce RTX 3060|PCIe|SSE2", "610.74"};
+    const Id same = {"NVIDIA GeForce RTX 3060", "610.74"};
+    const Id updated = {"NVIDIA GeForce RTX 3060", "611.02"};
+    const Id swapped = {"NVIDIA GeForce RTX 4090", "610.74"};
+    const Id intel = {"Intel(R) UHD Graphics 770", "4.6.0 - Build 31.0.101.4502"};
+    const Id software = {"GDI Generic", "1.1.0"};
+    const Id blank = {"", ""};
+
+    ASSERT_TRUE(core::checkIdentity(stored, {}, blank).verdict == V::Keep); // nothing could be read
+    ASSERT_TRUE(core::checkIdentity(stored, {blank}, blank).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {same}, blank).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {}, same).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {updated}, blank).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(stored, {}, updated).verdict == V::Changed);   // GL shows the stored card's new driver
+    ASSERT_TRUE(core::checkIdentity(stored, {swapped}, blank).verdict == V::Changed);   // a card read without the stored card
+    ASSERT_TRUE(core::checkIdentity(stored, {swapped}, swapped).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(stored, {swapped, same}, blank).verdict == V::Keep); // a second card was added
+    ASSERT_TRUE(core::checkIdentity(stored, {swapped, same}, swapped).verdict == V::Keep);
+    // r7 (r6 pass-3 A1): an empty card read with GL on another card says nothing about the stored card.
+    ASSERT_TRUE(core::checkIdentity(stored, {}, swapped).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {blank, intel}, swapped).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {}, intel).verdict == V::Keep);        // the GL surface is on another vendor's GPU
+    ASSERT_TRUE(core::checkIdentity(stored, {}, software).verdict == V::Keep);     // a remote session: no usable card seen
+    ASSERT_TRUE(core::checkIdentity(stored, {same}, intel).verdict == V::Keep);
+    // r7b (adversary A2 on 5762235b): the startup card read shows the stored card at its driver and GL, later, at another:
+    // the driver changed in between, so the flag clears, whichever source shows the new driver.
+    ASSERT_TRUE(core::checkIdentity(stored, {same}, updated).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(stored, {updated}, same).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(stored, {same, updated}, blank).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(stored, {swapped, same}, updated).verdict == V::Changed);
+
+    for (const Id & unknown : {blank, Id{"", "610.74"}, Id{"NVIDIA GeForce RTX 3060", ""}, Id{" ", " "}, intel, software})
+    {
+        ASSERT_TRUE(core::checkIdentity(unknown, {blank}, intel).verdict == V::Keep); // still unknown: nothing to record
+        for (const core::IdentityCheck & check :
+             {core::checkIdentity(unknown, {intel, updated}, swapped), core::checkIdentity(unknown, {}, updated)})
+        {
+            ASSERT_TRUE(check.verdict == V::Record);
+            ASSERT_EQ(updated.renderer, check.record.renderer);   // the card read first, then GL
+            ASSERT_EQ(updated.driver, check.record.driver);
+        }
+    }
+}
+
+// r7 (r6 pass-3 A1 on f2de3792): the rule over every generated card read (0 to 3 entries from a pool, in every order) and GL
+// identity, against stored identities, checked against properties stated without the rule's own code: an empty or unusable
+// card read never makes another card's GL identity a change; the stored card at its driver anywhere keeps the flag; the
+// stored card at another driver clears it; a working read without the stored card clears it; order never matters.
+TEST(GpuDeviceLossBreaker, CheckIdentityPropertiesOverGeneratedReads)
+{
+    using Id = core::GpuIdentity;
+    using V = core::IdentityVerdict;
+    const std::vector<Id> pool = {
+        {"NVIDIA GeForce RTX 3060", "610.74"},           {"NVIDIA GeForce RTX 3060|PCIe|SSE2", "611.02"},
+        {"NVIDIA GeForce RTX 4090|PCIe|SSE2", "610.74"}, {"NVIDIA GeForce RTX 4090", "611.02"},
+        {"Intel(R) UHD Graphics 770", "4.6.0 - Build 31.0.101.4502"}, {"", ""}};
+    // The usable entries of the pool, by hand: which card (0 = 3060, 1 = 4090, -1 = none) and which driver.
+    const int cardOf[] = {0, 0, 1, 1, -1, -1};
+    const std::vector<Id> storedPool = {{"NVIDIA GeForce RTX 3060|PCIe|SSE2", "610.74"}, {"NVIDIA GeForce RTX 4090", "611.02"}};
+    const int storedCard[] = {0, 1};
+    const int n = static_cast<int>(pool.size());
+    int cases = 0;
+    int glOnlyOtherCard = 0;
+    for (std::size_t s = 0; s < storedPool.size(); ++s)
+    {
+        const Id & stored = storedPool[s];
+        for (int length = 0; length <= 3; ++length)
+        {
+            int total = 1;
+            for (int i = 0; i < length; ++i) total *= n;
+            for (int code = 0; code < total; ++code)
+            {
+                std::vector<int> picks;
+                for (int i = 0, rest = code; i < length; ++i, rest /= n) picks.push_back(rest % n);
+                std::vector<Id> cards;
+                for (const int p : picks) cards.push_back(pool[p]);
+                for (int g = 0; g < n; ++g)
+                {
+                    ++cases;
+                    const V got = core::checkIdentity(stored, cards, pool[g]).verdict;
+                    bool readWorked = false, sameCardSameDriver = false, sameCardOtherDriver = false;
+                    for (const int p : picks)
+                    {
+                        if (cardOf[p] < 0) continue;
+                        readWorked = true;
+                        if (cardOf[p] == storedCard[s]) (pool[p].driver == stored.driver ? sameCardSameDriver : sameCardOtherDriver) = true;
+                    }
+                    if (cardOf[g] == storedCard[s]) (pool[g].driver == stored.driver ? sameCardSameDriver : sameCardOtherDriver) = true;
+                    const std::string tag = "stored=" + std::to_string(s) + " gl=" + std::to_string(g) + " cards=" + std::to_string(code)
+                        + "/" + std::to_string(length);
+                    // r7b (adversary A2 on 5762235b): the stored card at another driver in either source outranks a read of
+                    // it at the stored driver.
+                    V want = V::Keep;
+                    if (sameCardOtherDriver) want = V::Changed;
+                    else if (sameCardSameDriver) want = V::Keep;
+                    else if (readWorked) want = V::Changed;
+                    ASSERT_EQ(tag + (want == V::Changed ? " changed" : " kept"), tag + (got == V::Changed ? " changed" : got == V::Keep ? " kept" : " record"));
+                    if (!readWorked && cardOf[g] >= 0 && cardOf[g] != storedCard[s])
+                    {
+                        ++glOnlyOtherCard;
+                        ASSERT_TRUE(got == V::Keep);   // the adversary's input and its family
+                    }
+                    std::vector<Id> reversed(cards.rbegin(), cards.rend());
+                    ASSERT_TRUE(core::checkIdentity(stored, reversed, pool[g]).verdict == got);
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(cases > 3000);
+    ASSERT_TRUE(glOnlyOtherCard > 10);
+}
+
+// r7b (adversary A3 on 5762235b): a stored name that is only the vendor's (NVIDIA and then U+00A0 and U+200B, NVIDIA,
+// NVIDIA/PCIe/SSE2) or only a number (a QVariant 1 reads back as "1") names no card: unknown, so a card read without it is
+// no change. Then names generated from tokens joined by one blank gap, against an oracle stated over the tokens, not the
+// rule's code: a name names a card exactly when a model token ("RTX") comes before any bus suffix.
+TEST(GpuDeviceLossBreaker, AStoredNameOfOnlyTheVendorOrANumberNamesNoCard)
+{
+    for (const char * name : {"NVIDIA\xC2\xA0\xE2\x80\x8B", "NVIDIA", "NVIDIA/PCIe/SSE2", "NVIDIA|PCIe|SSE2", "1", "3060", "nvidia nvidia"})
+        ASSERT_EQ(std::string(name) + " kept",
+                  std::string(name) + (core::identityChanged(name, "610.74", "NVIDIA GeForce RTX 3060", "610.74") ? " changed" : " kept"));
+    const std::vector<std::string> tokens = {"NVIDIA", "nvidia", "1", "3060", "RTX", "/PCIe/SSE2", "|PCIe|SSE2"};
+    const int kModel = 4;
+    const int kFirstSuffix = 5;
+    const std::vector<std::string> gaps = {" ", "\xC2\xA0", "\xE2\x80\x8B", "\t"};
+    const int n = static_cast<int>(tokens.size());
+    int cases = 0;
+    int cards = 0;
+    for (int length = 1, total = n; length <= 4; ++length, total *= n)
+    {
+        for (int code = 0; code < total; ++code)
+        {
+            for (std::size_t gap = 0; gap < gaps.size(); ++gap)
+            {
+                std::string name;
+                bool oracle = false;
+                bool suffixSeen = false;
+                for (int i = 0, rest = code; i < length; ++i, rest /= n)
+                {
+                    const int t = rest % n;
+                    if (i > 0) name += gaps[gap];
+                    name += tokens[t];
+                    if (t >= kFirstSuffix) suffixSeen = true;
+                    if (t == kModel && !suffixSeen) oracle = true;
+                }
+                ++cases;
+                if (oracle) ++cards;
+                const std::string tag = "code=" + std::to_string(code) + "/" + std::to_string(length) + " gap=" + std::to_string(gap);
+                // The current card's key ("geforce rtx 4090") is never a generated one, so a name that is a card is a change.
+                ASSERT_EQ(tag + (oracle ? " changed" : " kept"),
+                          tag + (core::identityChanged(name, "610.74", "NVIDIA GeForce RTX 4090", "610.74") ? " changed" : " kept"));
+            }
+        }
+    }
+    ASSERT_TRUE(cases > 10000);
+    ASSERT_TRUE(cards > 1000);
+}
+
+// r8 (adversary A1 on e8b135b5): a stored name made only of the vendor's words and marks ("NVIDIA Corporation", "NVIDIA(R)"),
+// only a number as one prints ("1e3", "nan"), or with any code point outside printable ASCII that prints something ("NVIDIA"
+// and U+00AE, "NVIDIA" and U+034F) is unknown: the card read is recorded and the flag stays. Real names with a one-letter
+// model word ("NVIDIA T4") stay cards. Then names generated from tokens joined by one blank gap, against an oracle stated over
+// the tokens: a card exactly when no token is outside printable ASCII and a model token comes before any bus suffix.
+TEST(GpuDeviceLossBreaker, AStoredNameOfOnlyVendorWordsANumberOrNonAsciiIsUnknown)
+{
+    using Id = core::GpuIdentity;
+    const Id card = {"NVIDIA GeForce RTX 3060", "610.74"};
+    for (const char * name : {"NVIDIA Corporation", "NVIDIA\xC2\xAE", "NVIDIA\xCD\x8F", "1e3", "NVIDIA(R)", "NVIDIA(TM) Corporation",
+                              "1E+3", "-2.5e-7", "(1e+3)", "nan", "inf", "NVIDIA Corporation/PCIe/SSE2", "RTX 3060\xC2\xAE"})
+    {
+        const core::IdentityCheck check = core::checkIdentity(Id{name, "610.74"}, {card}, Id());
+        ASSERT_EQ(std::string(name) + " record " + card.renderer,
+                  std::string(name) + (check.verdict == core::IdentityVerdict::Record ? " record " : " not-record ") + check.record.renderer);
+    }
+    for (const char * name : {"NVIDIA A10", "NVIDIA T4", "Quadro P1000", "NVIDIA RTX 2000E Ada Generation", "NVIDIA GeForce RTX 3060 Ti"})
+        ASSERT_EQ(std::string(name) + " changed",
+                  std::string(name) + (core::identityChanged(name, "610.74", "NVIDIA GeForce RTX 4090", "610.74") ? " changed" : " kept"));
+    const std::vector<std::string> tokens = {"NVIDIA", "Corporation", "1e3", "1E+3", "nan", "(R)", "3060",
+                                             "NVIDIA\xC2\xAE", "NVIDIA\xCD\x8F", "RTX", "A10", "T4", "/PCIe/SSE2"};
+    const int kFirstNonAscii = 7, kLastNonAscii = 8, kFirstModel = 9, kLastModel = 11, kSuffix = 12;
+    const std::vector<std::string> gaps = {" ", "\xC2\xA0", "\xE2\x80\x8B", "\t"};
+    const int n = static_cast<int>(tokens.size());
+    int cases = 0;
+    int cards = 0;
+    for (int length = 1, total = n; length <= 4; ++length, total *= n)
+    {
+        for (int code = 0; code < total; ++code)
+        {
+            for (std::size_t gap = 0; gap < gaps.size(); ++gap)
+            {
+                std::string name;
+                bool model = false, suffixSeen = false, nonAscii = false;
+                for (int i = 0, rest = code; i < length; ++i, rest /= n)
+                {
+                    const int t = rest % n;
+                    if (i > 0) name += gaps[gap];
+                    name += tokens[t];
+                    if (t == kSuffix) suffixSeen = true;
+                    if (t >= kFirstNonAscii && t <= kLastNonAscii) nonAscii = true;
+                    if (t >= kFirstModel && t <= kLastModel && !suffixSeen) model = true;
+                }
+                const bool oracle = model && !nonAscii;
+                ++cases;
+                if (oracle) ++cards;
+                const bool got = core::identityChanged(name, "610.74", "NVIDIA GeForce RTX 4090", "610.74");
+                if (got != oracle)
+                {
+                    const std::string tag = "code=" + std::to_string(code) + "/" + std::to_string(length) + " gap=" + std::to_string(gap);
+                    ASSERT_EQ(tag + (oracle ? " changed" : " kept"), tag + (got ? " changed" : " kept"));
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(cases > 100000);
+    ASSERT_TRUE(cards > 10000);
 }
 
 TEST(GpuDeviceLossBreaker, NoticesNeverAskForARebootOrRestart)
@@ -274,7 +613,10 @@ QStringList llrawprocLockSitesWithoutAReCheck(const QString & source)
         {QStringLiteral("g->run("), QStringLiteral("g->run_preuploaded("), QStringLiteral("g->set_clip("),
          QStringLiteral("g->set_luts("), QStringLiteral("g->set_reduced_iso_notch("), QStringLiteral("g->preupload_frame("),
          QStringLiteral("g->copy_last_device_output_to_gl_texture("), QStringLiteral("g->retain_last_device_output("),
-         QStringLiteral("llrawproc_gpu_export_backend_available(")}, // creates the backend on first use
+         QStringLiteral("llrawproc_gpu_export_backend_available("),  // creates the backend on first use
+         // PLAYBACK-BACKEND-SETTING-UI-1 r4 (adversary advisory A1 on 6ae2d0b7): the guarded check's named create; the
+         // unnamed entry above is not a substring of it, so its lock site was skipped as "no CUDA work".
+         QStringLiteral("llrawproc_gpu_export_backend_available_named(")},
         QStringLiteral("llrpGpuCudaSuppressed()"));
 }
 
@@ -320,6 +662,19 @@ TEST(GpuDeviceLossBreaker, EverySerializingLockSiteReChecksSuppressionAfterAcqui
     const QString noPreuploadRecheck = replacedOnce(llrawproc, QStringLiteral("    suppressed = llrpGpuCudaSuppressed();\n"),
                                                     QStringLiteral("    suppressed = 0;\n"));
     ASSERT_EQ(1, (int)llrawprocLockSitesWithoutAReCheck(noPreuploadRecheck).size());
+    // r4 (adversary advisory A1 on 6ae2d0b7): the guarded availability check's re-check removed is reported too.
+    const QString noGuardedRecheck = replacedOnce(llrawproc,
+        QStringLiteral("    if(!llrpGpuCudaSuppressed())\n    {\n        available = llrawproc_gpu_export_backend_available_named("),
+        QStringLiteral("    if(1)\n    {\n        available = llrawproc_gpu_export_backend_available_named("));
+    const QStringList guardedMissing = llrawprocLockSitesWithoutAReCheck(noGuardedRecheck);
+    ASSERT_EQ(1, (int)guardedMissing.size());
+    // (r6 merge: anchored on the definition's opening brace, not the forward declaration: master's
+    // llrawproc_gpu_export_amaze_symbol_present now holds a lock between the two.)
+    const int guardedLock = llrawproc.indexOf(QStringLiteral("pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);"),
+        llrawproc.indexOf(QStringLiteral("static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll, const char * backend_name)\n{")));
+    ASSERT_TRUE(guardedLock > 0);
+    ASSERT_EQ(QStringLiteral("llrawproc.c:%1").arg(llrawproc.left(guardedLock).count(QLatin1Char('\n')) + 1).toStdString(),
+              guardedMissing.at(0).toStdString());
     const QString liveRecheck = QStringLiteral(
         "    /* r6: read again under the lock: a caller queued here through a loss must not reach CUDA. */\n"
         "    if ( llrpGpuCudaSuppressed() ) return fail(cudaSuppressedReason());\n");
@@ -358,6 +713,32 @@ TEST(GpuDeviceLossBreaker, EverySerializingLockSiteReChecksSuppressionAfterAcqui
     // Both build variants define the flag.
     ASSERT_EQ(2, (int)llrawproc.count(QStringLiteral("int llrpGpuCudaSuppressed(void)\n{")));
     ASSERT_EQ(2, (int)llrawproc.count(QStringLiteral("void llrpSetGpuCudaSuppressed(int suppressed)\n{")));
+}
+
+// PLAYBACK-BACKEND-SETTING-UI-1 r4 (adversary A1 on d68fe402): the startup probe (applyAtStartup) runs before main()
+// constructs the application, so a loss it delivers is pending until main() calls deliverPendingSessionLoss, the next
+// statement after the application is constructed. The behavior is pinned by the pipeline test
+// PlaybackBackendApply.AStartupLossBeforeTheApplicationExistsIsHandledOnceTheApplicationExists.
+TEST(GpuDeviceLossBreaker, MainDeliversAPendingStartupLossRightAfterTheApplicationExists)
+{
+    const QString mainCpp = readRepoFile(QStringLiteral("platform/qt/main.cpp"));
+    const int install = mainCpp.indexOf(QStringLiteral("GpuDeviceLossBreaker::install();"));
+    const int probe = mainCpp.indexOf(QStringLiteral("playback_backend::applyAtStartup("));
+    const QString construct = QStringLiteral("    MyApplication a(argc, argv);\n");
+    const int app = mainCpp.indexOf(construct);
+    ASSERT_TRUE(install >= 0);
+    ASSERT_TRUE(install < probe);
+    ASSERT_TRUE(probe < app);
+    ASSERT_EQ(-1, mainCpp.indexOf(construct, app + 1));
+    const int deliver = mainCpp.indexOf(QStringLiteral("    if (!batch && !trim_mlv) GpuDeviceLossBreaker::deliverPendingSessionLoss();\n"));
+    ASSERT_TRUE(deliver > app);
+    // Nothing but comment lines between the construction and the delivery.
+    for (const QString & line : mainCpp.mid(app + construct.size(), deliver - app - construct.size()).split(QLatin1Char('\n'), Qt::SkipEmptyParts))
+        ASSERT_TRUE(line.trimmed().startsWith(QStringLiteral("//")));
+    ASSERT_EQ(1, (int)mainCpp.count(QStringLiteral("deliverPendingSessionLoss(")));
+    // The breaker sets the pending flag before it looks for the application.
+    const QString breaker = readRepoFile(QStringLiteral("platform/qt/GpuDeviceLossBreaker.cpp"));
+    ASSERT_TRUE(breaker.contains(QStringLiteral("    g_sessionLossUnqueued.store(true);\n    queuePendingSessionLoss();\n}")));
 }
 
 namespace
@@ -446,7 +827,8 @@ const QStringList & nonEmittingUnlockBodies()
         QStringLiteral("llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting"),
         // DUALISO-CONFIGURE-CACHE-1: same shape as the notch-symbol body above: swaps one fake-backend function pointer under the lock, runs no backend call, captures no device loss, emits nothing.
         QStringLiteral("llrpSetFakeGpuBackendIsoPatternSymbolForTesting"),
-        QStringLiteral("llrawproc_gpu_recon_backend_available_guarded"),
+        // PLAYBACK-BACKEND-SETTING-UI-1 r3: llrawproc_gpu_recon_backend_available_guarded left this list. It now captures a
+        // refused check's released notes and emits them after the unlock, so the census below discovers it (scan first).
         // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture left this list: it
         // now captures and emits, so it is a discovered section in the census line of the test below.
         // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: same shape as the iso-pattern symbol body above (one fake function pointer
@@ -597,12 +979,15 @@ bool r4SlotPinHolds(const QString & source, const QString & name)
 TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeReleasing)
 {
     const QString llrawproc = readRepoFile(QStringLiteral("src/mlv/llrawproc/llrawproc.c"));
-    // Discovered, not listed (CoS I2). Exactly these five sections capture under the backend mutex and emit after
+    // Discovered, not listed (CoS I2). Exactly these six sections capture under the backend mutex and emit after
     // it: a new one that scans first is added to this line on purpose; one that does not also fails the next line.
+    // (PLAYBACK-BACKEND-SETTING-UI-1 r3 added the guarded availability check: a failed create's device loss.)
     // DUALISO-GPU-AMAZE-RECON-CUDA-1 (r2 adversary A2 sibling, r4 census): the device-to-GL copy is a CUDA call made
     // under the backend mutex, so it now captures its code, scans for a device loss as the one statement just ahead of
     // its unlock, and emits a failed copy after the unlock. It moved from nonEmittingUnlockBodies to this line.
-    ASSERT_EQ(std::string("llrpGpuPlaybackReconDrainCudaErrorsAtTeardown, llrpGpuPlaybackReconPreuploadFrame, "
+    // (PLAYBACK-BACKEND-SETTING-UI-1 r6 merge: both moves together make six real sections, in source order.)
+    ASSERT_EQ(std::string("llrawproc_gpu_recon_backend_available_guarded, "
+                          "llrpGpuPlaybackReconDrainCudaErrorsAtTeardown, llrpGpuPlaybackReconPreuploadFrame, "
                           "llrawproc_gpu_recon_run_backend, llrpGpuPlaybackReconResetGlTextureResources, "
                           "llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture"),
               capturingUnlockCensus(llrawproc).sites.join(QStringLiteral(", ")).toStdString());
@@ -622,11 +1007,11 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
     {
         const QString withFifth = llrawproc + QStringLiteral("\n") + replacedOnce(fifthSite, scanThenUnlock, fifthShape);
         const CapturingUnlockCensus census = capturingUnlockCensus(withFifth);
-        ASSERT_EQ(6, (int)census.sites.size()); // the five real sections + the mutant
+        ASSERT_EQ(7, (int)census.sites.size());   // the six real sections + the mutant (r6 merge)
         ASSERT_EQ(std::string("llrpFifthCapturingSiteMutant"), census.missing.join(QStringLiteral(", ")).toStdString());
     }
     // ...and the same copy left in its scanning shape is discovered and passes.
-    ASSERT_EQ(6, (int)capturingUnlockCensus(llrawproc + QStringLiteral("\n") + fifthSite).sites.size());
+    ASSERT_EQ(7, (int)capturingUnlockCensus(llrawproc + QStringLiteral("\n") + fifthSite).sites.size());   // six real + the copy (r6 merge)
     ASSERT_EQ(0, (int)capturingUnlocksWithoutSuppression(llrawproc + QStringLiteral("\n") + fifthSite).size());
     // r3 (CoS I3): the two guards hold on this tree, and every listed non-emitting body still holds an unlock.
     ASSERT_EQ(std::string(), columnZeroOneLineDefinitions(llrawproc).join(QStringLiteral(", ")).toStdString());
@@ -635,12 +1020,12 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
         ASSERT_EQ(body.toStdString() + " holds an unlock",
                   body.toStdString() + (backendUnlockOwners(llrawproc).contains(body) ? " holds an unlock" : " holds no unlock"));
     // RED row (the CoS I3 reproduction): the fifth copy written as a one-line definition with its scan dropped. The
-    // census alone still finds the five real sections and nothing missing; both guards report it.
+    // census alone still finds the six real sections and nothing missing; both guards report it.
     const QString oneLineFifth = replacedOnce(
         replacedOnce(fifthSite, scanThenUnlock, QStringLiteral("    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n")),
         QStringLiteral("int llrpFifthCapturingSiteMutant(int wait_ms)\n{"), QStringLiteral("int llrpFifthKR(int wait_ms) {"));
     const QString withOneLineFifth = llrawproc + QStringLiteral("\n") + oneLineFifth;
-    ASSERT_EQ(5, (int)capturingUnlockCensus(withOneLineFifth).sites.size());
+    ASSERT_EQ(6, (int)capturingUnlockCensus(withOneLineFifth).sites.size());   // the six real sections only (r6 merge)
     ASSERT_EQ(0, (int)capturingUnlocksWithoutSuppression(withOneLineFifth).size());
     ASSERT_EQ(QStringLiteral("llrawproc.c:%1").arg(llrawproc.count(QLatin1Char('\n')) + 2).toStdString(),
               columnZeroOneLineDefinitions(withOneLineFifth).join(QStringLiteral(", ")).toStdString());
@@ -659,17 +1044,26 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
     const QString helper = llrawproc.mid(llrawproc.indexOf(QStringLiteral("static void llrawproc_gpu_suppress_on_device_loss_locked(")));
     ASSERT_TRUE(helper.left(helper.indexOf(QStringLiteral("\n}\n"))).contains(QStringLiteral("llrpSetGpuCudaSuppressed(1);")));
     ASSERT_FALSE(helper.left(helper.indexOf(QStringLiteral("\n}\n"))).contains(QStringLiteral("llrpSetGpuCudaSuppressed(0)")));
-    // Mutants: each site's scan removed (the master shape) is reported.
+    // Mutants: each site's scan removed (the master shape) is reported. PLAYBACK-BACKEND-SETTING-UI-1 r4: each row is the
+    // WHOLE line, matched from the newline before it, so a row cannot also match a deeper-indented line that ends with it
+    // (the r3 guarded-check row, 4 spaces, sat inside run_backend's 8-space refusal scan and failed replacedOnce on CI).
     for (const char * call : {"    llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);\n",
                               "    if(telemetry_entered) llrawproc_gpu_suppress_on_device_loss_locked(&telemetry_event, 1);\n",
                               "    llrawproc_gpu_suppress_on_device_loss_locked(telemetry_events, telemetry_event_count);\n",
                               "    if(telemetry_sink) llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);\n",
+                              // PLAYBACK-BACKEND-SETTING-UI-1 r3: the guarded availability check's scan
+                              "    llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n",
+                              // PLAYBACK-BACKEND-SETTING-UI-1 r3: run_backend's refused-availability scan (8 spaces)
+                              "        llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n",
                               // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: the device-to-GL copy's scan.
                               "    if(copy_captured) llrawproc_gpu_suppress_on_device_loss_locked(&copy_event, 1);\n"})
     {
-        const QString mutant = replacedOnce(llrawproc, QString::fromLatin1(call), QString());
+        const QString mutant = replacedOnce(llrawproc, QStringLiteral("\n") + QString::fromLatin1(call), QStringLiteral("\n"));
         ASSERT_EQ(1, (int)capturingUnlocksWithoutSuppression(mutant).size());
     }
+    // Every scan call in the source is one of the rows above, each on a line of its own.
+    ASSERT_EQ(7, (int)llrawproc.count(QStringLiteral("    llrawproc_gpu_suppress_on_device_loss_locked(")) +
+                 (int)llrawproc.count(QStringLiteral(") llrawproc_gpu_suppress_on_device_loss_locked(")));
     // The breaker registers the classifier when it installs its fault listener, and a reset clears it.
     const QString breaker = readRepoFile(QStringLiteral("platform/qt/GpuDeviceLossBreaker.cpp"));
     ASSERT_TRUE(breaker.contains(QStringLiteral("    llrpSetGpuDeviceLossClassifier(&classifyDeviceLossCodeForBackend);\n"
