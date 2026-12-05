@@ -405,6 +405,30 @@ TEST(DebayerAdvisor, ApplyIsNeverTakenWithoutTheRequest)
     ASSERT_EQ(2, requestedApplies);   // ok + mismatch + medium, ok + mismatch + high
 }
 
+// r2 A1 (adversary 11484d77): an out-of-range receipt debayer is never repaired by the advisor. The runner applies the
+// advice BEFORE ReceiptGradeApplier::applyGrade, which refuses such a receipt (debayer-out-of-range); replacing the value
+// first would turn that refusal into an export. Every current id from -3 to 12 on a clean, flat clip (sample 4000, the
+// adversary's input) with --debayer-advisor-apply: only a known receipt id (None..DCB) may be replaced.
+TEST(DebayerAdvisor, AnOutOfRangeReceiptDebayerIsNeverReplaced)
+{
+    const int w = 256, h = 256;
+    const FrameProvider flat = [=](uint32_t, std::vector<uint16_t> *frame) {
+        frame->assign(static_cast<size_t>(w) * static_cast<size_t>(h), 4000);
+        return true;
+    };
+    for (int current = -3; current <= 12; ++current) {
+        const Verdict v = adviseDebayer(facts(w, h, 100, 0, current), flat, paperRules(), true);
+        ASSERT_EQ(std::string("ok"), statusName(v.status).toStdString());
+        ASSERT_EQ(static_cast<int>(kAmaze), v.recommended);
+        const bool known = current >= kNone && current <= kDcb;
+        const bool expectApplied = known && current != kAmaze;
+        ASSERT_EQ(expectApplied, v.applied);
+        ASSERT_EQ(expectApplied, debayerAdvisorShouldApply(v, true));
+        ASSERT_EQ(expectApplied ? static_cast<int>(kAmaze) : current, v.used);
+        ASSERT_TRUE((expectApplied ? UsedSource::Advisor : UsedSource::Receipt) == v.usedSource);
+    }
+}
+
 TEST(DebayerAdvisor, TheStrideCapsTheQuadsVisited)
 {
     ASSERT_EQ(1, debayerAdvisorStride(0, 0));
