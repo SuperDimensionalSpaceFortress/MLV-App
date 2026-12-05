@@ -281,12 +281,7 @@ param(
     [string]$GuardReadDelay = '',
     # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1: '<n>:<ms>[,<n>:<ms>...]' makes the n-th file-system key lookup of the run (Get-SpecDigestKey's LocateWithin; counted from 1, one per spelled
     # path, as the memo answers every later call) answer <ms> late, so a test can time out one lookup (its bound is 1 s) while the others answer. Offline only: refused with the real um-run.ps1.
-    [string]$SpecDigestKeyDelay = '',
-    # CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1: a file holding a VIRTUAL clock (whole seconds) that the thermal wait reads instead of the Stopwatch: the probe's duration, the first hot
-    # reading's anchor, the elapsed wait and the gate's now (& ${function:Get-ThermalClockTs}), and whose poll sleep advances it instead of sleeping (Wait-ThermalSleep). The offline fake probe advances it by its
-    # own duration. Real runner overhead (a loaded hosted runner's log append or child start-up) then adds no virtual second, so a test of the cap's arithmetic cannot race it.
-    # Offline only: refused with the real um-run.ps1. Empty (production): the Stopwatch, exactly as before.
-    [string]$ThermalClockSeamFile = ''
+    [string]$SpecDigestKeyDelay = ''
 )
 $ErrorActionPreference = 'Stop'
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3 sibling): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`; with Stop it would turn the
@@ -316,35 +311,9 @@ if (-not $QuietScript) { $QuietScript = Join-Path $here 'Wait-VenueQuiet.ps1' }
 if (-not $LegScript) { $LegScript = Join-Path $here 'Invoke-VenueLeg.ps1' }
 if (-not $UmRunScript) { $UmRunScript = Join-Path $here '..\um-run.ps1' }
 foreach ($s in $QuietScript, $LegScript, $UmRunScript) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { Stop-Usage "no script at '$s'" } }
-# r2 (adversary-899ce200 A2): ONE absolute spelling of each script, resolved against the PowerShell location (where Test-Path above read it), and that path is what every identity check
-# below and every child launch is handed: a relative path read by the check in one directory and started by a child from the native directory named two different files
-# (adversary-49708d76 A4: on the FileSystem provider only: Env:WINDIR is a Test-Path leaf whose ProviderPath is the bare relative name 'WINDIR', which .NET then reads from the native directory.
-# The cmdlet is module-qualified, so a caller's alias or function of that name never answers.)
-$resolveScriptFile = { param([string]$P) $rp = Microsoft.PowerShell.Management\Resolve-Path -LiteralPath $P; if ($rp.Provider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($rp.ProviderPath)) { throw "'$P' is not a file system path" }; $rp.ProviderPath }
-try {
-    $QuietScript = & $resolveScriptFile $QuietScript
-    $LegScript = & $resolveScriptFile $LegScript
-    $UmRunScript = & $resolveScriptFile $UmRunScript
-} catch { Stop-Usage "a script path does not resolve to a file system path: $($_.Exception.Message)" }
-# CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1 r2 (Grok CoS G2): ONE identity rule for every production script an offline seam is judged against. A script IS the production one
-# when it is at the production path or holds the production bytes (a byte-identical copy elsewhere, a short-name or link spelling); a path compare alone let such a copy through.
-# Bytes that cannot be read (either side) are never proof of a stub: production (adversary-899ce200 A1; the base stopped there). -FailClosed (the seam guards): a production
-# reference that is ABSENT proves nothing either, so it counts as production too; the caps rule keeps its earlier reading (no reference, a stub).
-# A3: .NET calls only (no cmdlet a caller could shadow), and every caller invokes it through the function drive (& ${function:Test-IsProductionScript}), so a caller's alias never answers.
-# r3 (adversary-3aeba175 A1): a script the run would launch whose bytes cannot be read is refused HERE, before any claim, lease or submission (the base stopped at Get-FileHash; reading
-# it as "production" let the run reach the open and charge a lease for a job that could never start). Only the PRODUCTION side's unreadable bytes still read as production.
-function Test-IsProductionScript([string]$Path, [string]$ProductionPath, [switch]$FailClosed) {
-    try { $mine = [IO.File]::ReadAllBytes($Path) } catch { Stop-Usage "SCRIPT_UNREADABLE '$Path' cannot be read ($($_.Exception.Message -replace '\s+', ' ')): a script this run launches is refused before any claim or lease" }
-    try {
-        $prod = [IO.Path]::GetFullPath($ProductionPath)
-        if ([IO.Path]::GetFullPath($Path) -ieq $prod) { return $true }
-        if (-not [IO.File]::Exists($prod)) { return [bool]$FailClosed }
-        return ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($mine)) -ceq [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($prod))))
-    } catch { return $true }
-}
 # The caps hold against the real um-run.ps1 (by path or by content): only an offline stub may shorten the cooldown or the budget window.
 $realUmRun = [IO.Path]::GetFullPath((Join-Path $here '..\um-run.ps1'))
-$umRunIsReal = & ${function:Test-IsProductionScript} -Path $UmRunScript -ProductionPath $realUmRun
+$umRunIsReal = ([IO.Path]::GetFullPath($UmRunScript) -ieq $realUmRun) -or ((Test-Path -LiteralPath $realUmRun -PathType Leaf) -and (Get-FileHash -LiteralPath $UmRunScript).Hash -ceq (Get-FileHash -LiteralPath $realUmRun).Hash)
 if ($umRunIsReal -and $LeaseBudgetWindowSec -lt 10800) {
     Stop-Usage "LEASE_CAP_RELAXED -LeaseBudgetWindowSec $LeaseBudgetWindowSec is looser than Bachelor's 10800 s window"
 }
@@ -380,27 +349,8 @@ if ($SpecDigestKeyDelay) {
     }
 }
 foreach ($s in @($StagedBuildProbeScript, $ArtifactProbeScript) | Where-Object { $_ }) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { Stop-Usage "no script at '$s'" } }
-# r2 (adversary-899ce200 A2 sibling): the file Test-Path just found (PowerShell location) is the file ReadAllText reads below (.NET resolves a relative path against the native directory)
-try {
-    if ($StagedBuildProbeScript) { $StagedBuildProbeScript = & $resolveScriptFile $StagedBuildProbeScript }
-    if ($ArtifactProbeScript) { $ArtifactProbeScript = & $resolveScriptFile $ArtifactProbeScript }
-} catch { Stop-Usage "a probe script path does not resolve to a file system path: $($_.Exception.Message)" }
 $stagedBuildProbe = $(if ($StagedBuildProbeScript) { [scriptblock]::Create([IO.File]::ReadAllText($StagedBuildProbeScript)) } else { $null })
 $artifactProbe = $(if ($ArtifactProbeScript) { [scriptblock]::Create([IO.File]::ReadAllText($ArtifactProbeScript)) } else { $null })
-if ($ThermalClockSeamFile) {
-    # (adversary-49708d76 A1: with -FailClosed, so an absent production um-run reference beside this runner proves nothing and refuses the seam, as for the probe and leg below)
-    if ($umRunIsReal -or (& ${function:Test-IsProductionScript} -Path $UmRunScript -ProductionPath $realUmRun -FailClosed)) { Stop-Usage '-ThermalClockSeamFile is an offline test seam: with the real um-run.ps1 the thermal wait is timed on the Stopwatch' }
-    # adversary pass 1 A3: a stub um-run alone is not proof of an offline run (a copy of the real one with a blank line hashes differently), so the quiet probe and the leg script must be
-    # supplied too and be neither of the production ones: a live submission never reaches this seam. r2 (Grok CoS G2): "neither" is judged by CONTENT as well as path
-    # (Test-IsProductionScript), so byte-identical copies of the production probe or leg at another path are refused too
-    if (-not $PSBoundParameters.ContainsKey('QuietScript') -or -not $PSBoundParameters.ContainsKey('LegScript') -or (& ${function:Test-IsProductionScript} -Path $QuietScript -ProductionPath (Join-Path $here 'Wait-VenueQuiet.ps1') -FailClosed) -or (& ${function:Test-IsProductionScript} -Path $LegScript -ProductionPath (Join-Path $here 'Invoke-VenueLeg.ps1') -FailClosed)) { Stop-Usage '-ThermalClockSeamFile is an offline test seam: it needs a stub -QuietScript and a stub -LegScript (a live submission uses the Stopwatch)' }
-    # adversary pass 1 A8 / A1: ONE resolved spelling of the clock file (Test-Path and the .NET calls resolve a relative path against different directories), read once here so an unreadable file
-    # is the typed usage refusal, and never inside -RunDir (the runner's receipts and logs live there: a clock file there would be a write the run-dir guard never asked about)
-    $clockText = $null
-    try { $ThermalClockSeamFile = [IO.Path]::GetFullPath($ThermalClockSeamFile); $clockText = [IO.File]::ReadAllText($ThermalClockSeamFile).Trim() } catch { $clockText = $null }
-    if ($null -eq $clockText -or $clockText -cnotmatch '^[0-9]{1,9}\z') { Stop-Usage "-ThermalClockSeamFile '$ThermalClockSeamFile' is not a file holding whole seconds" }
-    # (r2, adversary-899ce200 A4: whether it is outside -RunDir is judged once -RunDir exists, on physical paths and file identity: see the check after Remove-TrailingSeparator)
-}
 if ($umRunIsReal -and $GuardReadDelay) { Stop-Usage '-GuardReadDelay is an offline test seam: with the real um-run.ps1 the guard reads are never delayed' }
 $script:guardDelaySeam = $null; $script:lastGuardSeam = $null
 if ($GuardReadDelay) {
@@ -643,33 +593,6 @@ function Remove-TrailingSeparator([string]$Path) {
     $t = $Path.TrimEnd('\')
     if ($t -match '^[A-Za-z]:\z') { return $t + '\' }
     $t
-}
-
-# r2 (adversary-899ce200 A4): the virtual thermal clock is outside -RunDir PHYSICALLY. A string prefix let a junction to -RunDir, a hard link of a file in it, or a relative -RunDir read
-# against another directory through. Here -RunDir is the resolved folder that exists; the clock's final path (junctions, symlinks, subst, 8.3 resolved) must not be under -RunDir's, no
-# folder above the clock may BE -RunDir by file identity (no other spelling of it reaches the clock), and the clock has ONE name (a hard link is a second name: refused, whatever it links
-# to). A path that cannot be resolved or identified is refused: an unknown location is not a safe one.
-# r2 (adversary-49708d76 A3 / A7): and outside the claim dir (the runner's second output zone: the lease ledger and the claim file there are rewritten by the run), and on a LOCAL volume
-# (a clock on a share could stall a read with the lease held). Its identity is kept: every advance re-checks it still has one name and is the same file (A2: a link made mid-run).
-$script:ThermalClockKey = $null; $script:ThermalClockPhys = $null
-if ($ThermalClockSeamFile) {
-    $clockOutside = $false
-    try {
-        $clockPhys = Get-PhysicalPath $ThermalClockSeamFile
-        $clockInside = $clockPhys.StartsWith('\\')
-        foreach ($zoneRoot in @($RunDir, $script:ClaimDirPath) | Where-Object { $_ -and [IO.Directory]::Exists($_) }) {
-            $zonePhys = Remove-TrailingSeparator (Get-PhysicalPath $zoneRoot)
-            $zoneId = (Get-FileIdentity $zonePhys).key
-            if (($clockPhys + '\').StartsWith($zonePhys.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { $clockInside = $true }
-            $above = [IO.Path]::GetDirectoryName($clockPhys)
-            while (-not $clockInside -and $above) { if ((Get-FileIdentity $above).key -ceq $zoneId) { $clockInside = $true }; $above = [IO.Path]::GetDirectoryName($above) }
-        }
-        $clockId = Get-FileIdentity $clockPhys
-        $clockOutside = (-not $clockInside) -and ($clockId.links -eq 1)
-        $script:ThermalClockKey = $clockId.key
-        $script:ThermalClockPhys = $clockPhys.TrimEnd('\')   # r3 (adversary-3aeba175 A2): with the key, what Get-WriteDestinationHit compares every runner write with
-    } catch { $clockOutside = $false }
-    if (-not $clockOutside) { Stop-Usage "-ThermalClockSeamFile must be outside -RunDir and -ClaimDir, on a local volume (by physical path and file identity, with one name): '$ThermalClockSeamFile'" }
 }
 
 function Get-OutputZones {
@@ -1240,13 +1163,7 @@ function Get-WriteDestinationHit([string]$Path, [switch]$Directory) {
     }
     try { $phys = (Get-PhysicalPath $Path).TrimEnd('\'); $di = Get-FileIdentity $Path }
     catch { return [pscustomobject]@{ kind = 'output'; input = ''; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = $Path; why = "'$Path' cannot be resolved ($($_.Exception.Message -replace '\s+', ' ')), so where a write to it lands is unknown" } }
-    # r3 (adversary-3aeba175 A2): the offline thermal clock admitted at start is never a destination either (a batch.log linked to it appended the log to the clock). It is matched by
-    # its admitted physical path and identity, as an accepted input is; the hit is an alias (Test-AliasHit), so the write is refused and the run stops typed.
-    if ($script:ThermalClockKey -and ($phys -ieq $script:ThermalClockPhys -or $di.key -ceq $script:ThermalClockKey -or ($Directory -and ($script:ThermalClockPhys + '\').StartsWith($phys + '\', [StringComparison]::OrdinalIgnoreCase)))) {
-        return [pscustomobject]@{ kind = 'clock'; item = 0; why = "'$ThermalClockSeamFile' (as it was admitted) is reached by a write to '$Path', a file this run writes" }
-    }
     $inputKeys = @{}   # r7 pass 2: file identity -> input, for the files already under a -Directory destination
-    if ($script:ThermalClockKey) { $inputKeys[$script:ThermalClockKey] = [pscustomobject]@{ kind = 'clock'; item = 0; path = $ThermalClockSeamFile } }   # (A2: and a name for the clock inside a -Directory destination)
     # r9 (adversary r9 A1, the RPF-10 class): an input that will not resolve is kept, not returned at once, so a LATER input the destination demonstrably is (its accepted identity, or
     # its path now) still names the hit: an alias outranks an unresolved input, and an unresolved input outranks an output that will not resolve, as Get-InputOutputRefusal ranks them
     $unresolvedHit = $null
@@ -1390,7 +1307,6 @@ function Get-HitRefusal($Hit) {
     if ($Hit.kind -ceq 'content' -or $Hit.kind -ceq 'unresolved' -or $Hit.kind -ceq 'output') { return $Hit.code, $Hit.item, $Hit.why }
     if ($Hit.kind -ceq 'plan') { return 'LEG_PLAN_IS_RUN_OUTPUT', 0, "the plan file $($Hit.why)" }
     if ($Hit.kind -ceq 'build') { return 'BUILD_MANIFEST_IS_RUN_OUTPUT', $Hit.item, "the staged build manifest $($Hit.why)" }
-    if ($Hit.kind -ceq 'clock') { return 'THERMAL_CLOCK_IS_RUN_OUTPUT', 0, "the thermal clock seam file $($Hit.why)" }   # r3 (adversary-3aeba175 A2)
     return 'LEG_SPEC_IS_RUN_OUTPUT', $Hit.item, "the leg spec $($Hit.why)"
 }
 
@@ -2355,23 +2271,11 @@ function Test-LegUnpacedCpu($Leg) {
     if ($null -ne $beCanon) { $be = [string]$beCanon }
     Test-VenueUnpacedCpuLeg -Backend $be -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
 }
-# CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1: the ONE clock the thermal wait is timed on. Production: the monotonic Stopwatch. -ThermalClockSeamFile (offline): the virtual seconds in that file.
-# r3 (adversary-3aeba175 A4): every read and advance of the clock is done on ONE handle opened with no sharing, and the identity check runs while that handle is held: the name cannot be
-# renamed, replaced or deleted under it, so the file checked is the file read and written (a path check, then a reopen by name, let a replacement made between them be overwritten).
-function Use-ThermalClock([long]$AddSec = -1) {
-    $fs = [IO.File]::Open($ThermalClockSeamFile, [IO.FileMode]::Open, $(if ($AddSec -ge 0) { [IO.FileAccess]::ReadWrite } else { [IO.FileAccess]::Read }), [IO.FileShare]::None)
-    try {
-        $cid = Get-FileIdentity $ThermalClockSeamFile
-        if ($cid.links -ne 1 -or $cid.key -cne $script:ThermalClockKey) { throw "THERMAL_CLOCK_SEAM_CHANGED '$ThermalClockSeamFile' is no longer the one-name file admitted at start (adversary-49708d76 A2, adversary-3aeba175 A4)" }
-        $buf = [byte[]]::new([int][Math]::Min($fs.Length, 64)); $n = 0
-        while ($n -lt $buf.Length) { $r = $fs.Read($buf, $n, $buf.Length - $n); if ($r -le 0) { break }; $n += $r }
-        $now = [long]([Text.Encoding]::UTF8.GetString($buf, 0, $n).Trim().TrimStart([char]0xFEFF))
-        if ($AddSec -ge 0) { $out = [Text.Encoding]::ASCII.GetBytes([string]($now + $AddSec)); $fs.SetLength(0); $fs.Write($out, 0, $out.Length); $fs.Flush($true) }
-        $now
-    } finally { $fs.Dispose() }
-}
-function Get-ThermalClockTs { if (-not $ThermalClockSeamFile) { return [Diagnostics.Stopwatch]::GetTimestamp() }; (Use-ThermalClock) * [Diagnostics.Stopwatch]::Frequency }
-function Wait-ThermalSleep([int]$Sec) { if (-not $ThermalClockSeamFile) { Start-Sleep -Seconds $Sec; return }; $null = Use-ThermalClock -AddSec ([Math]::Max(0, $Sec)) }
+# CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1: the ONE clock the thermal wait is timed on (the probe's duration, the first hot reading's anchor, the elapsed wait, the gate's now)
+# and its poll sleep. Always the monotonic Stopwatch and Start-Sleep: this runner has no clock parameter. They are named functions, called through the function drive, only so a
+# test MIRROR of this file can swap these two definitions for a virtual clock (test_venue_thermal_gate.py virtual_clock_runner_patches); a caller's alias never answers for them.
+function Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp() }
+function Wait-ThermalSleep([int]$Sec) { Start-Sleep -Seconds $Sec }
 # r4: whole seconds since the leg's first hot reading in this batch, on the monotonic clock, read NOW (so a site that logs or sleeps reads it again afterwards)
 function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {
     if ($null -eq $Th.firstHotUtc) { return 0 }

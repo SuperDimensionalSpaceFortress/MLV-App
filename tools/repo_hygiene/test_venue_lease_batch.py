@@ -1669,7 +1669,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         script = (
             f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
             f"Import-Module '{psq(DV / 'VenueThermalGate.psm1')}' -Force -DisableNameChecking\n"
-            "$ThermalClockSeamFile = ''; foreach ($n in 'Get-ProbeLaunchVerdict', 'Get-IdleAllowanceSec', 'Get-ThermalElapsedSec', 'Get-ThermalClockTs') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
+            "foreach ($n in 'Get-ProbeLaunchVerdict', 'Get-IdleAllowanceSec', 'Get-ThermalElapsedSec', 'Get-ThermalClockTs') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
             "$fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Invoke-QuietProbe' }, $true)\n"
             "$stmts = @($fn.Body.EndBlock.Statements | ForEach-Object { $_.Extent.Text })\n"
             "$cut = 0; while ($cut -lt $stmts.Count -and -not $stmts[$cut].StartsWith('$captured')) { $cut++ }\n"
@@ -1719,7 +1719,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         script = (
             ps_parse_source(RUNNER) + "\n"
             f"Import-Module '{psq(DV / 'VenueThermalGate.psm1')}' -Force -DisableNameChecking\n"
-            "$ThermalClockSeamFile = ''; foreach ($n in 'Get-ProbeLaunchVerdict', 'Get-IdleAllowanceSec', 'Get-ThermalElapsedSec', 'Get-ThermalClockTs') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
+            "foreach ($n in 'Get-ProbeLaunchVerdict', 'Get-IdleAllowanceSec', 'Get-ThermalElapsedSec', 'Get-ThermalClockTs') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
             "$fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Invoke-QuietProbe' }, $true)\n"
             "$stmts = @($fn.Body.EndBlock.Statements | ForEach-Object { $_.Extent.Text.Replace('[DateTime]::UtcNow', '(Get-FakeWallUtc)') })\n"
             "$params = @($fn.Parameters | ForEach-Object { $_.Extent.Text }) -join ', '\n"
@@ -3288,9 +3288,6 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         shutil.copy2(AGENT, tree / "bachelor" / AGENT.name)
         # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5 (CI run 43580040634): and every neighbouring-folder module the dual-venue modules read (..\bachelor\AttrCudaArtifacts.psm1)
         copy_cross_tree_modules(MODULE, tree / "dual-venue")
-        # CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1 r2 (adversary-49708d76 A1): and the production um-run.ps1 beside it, the reference the copy's offline-seam guard compares against
-        # (an absent reference refuses the thermal clock seam)
-        shutil.copy2(DV.parent / "um-run.ps1", tree / "um-run.ps1")
         if agent_patches:
             agent_copy = tree / "bachelor" / AGENT.name
             agent_text = agent_copy.read_text(encoding="utf-8")
@@ -5567,7 +5564,6 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         "Add-Content -LiteralPath $batchLog -Value $resultLine": "the summary line: asked ($logOk) before the summary is serialized, or the TEMP redirect",
         "$putPerBatch = {": "a receipt: run only by Write-ReceiptFile, right after Test-ReceiptWriteSuppressed asks about its file",
         "Write-ReceiptFile $B.batch $jsonl {": "a receipt: run only by Write-ReceiptFile, right after Test-ReceiptWriteSuppressed asks about its file",
-        "[IO.File]::WriteAllText($ThermalClockSeamFile": "the offline thermal-clock seam (-ThermalClockSeamFile, refused with the real um-run and with the production probe and leg scripts): a file OUTSIDE -RunDir that the runner itself checked at start, never a run output",
         "$captured = @(& $pwshExe @qArgs *>&1": "the quiet probe's streams merged into the pipeline (BACHELOR-THERMAL-GATE-WAIT-1 r5 pass 1 A2): no file; its evidence write is asked about right before it",
     }
 

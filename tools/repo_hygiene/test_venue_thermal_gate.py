@@ -16,11 +16,9 @@ Offline only (the runner tests reuse test_venue_lease_batch.py's fakes and seams
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -48,15 +46,14 @@ def canonical_path(path: str | Path) -> str:
 HEAT_STUB = r"""
 # FAKE_PROBE_SLEEP: seconds this probe call takes (a comma list per call, the last repeats): the probe's own duration, so a later probe can be slower than the earlier ones
 $sleepSpec = @(([string]$env:FAKE_PROBE_SLEEP) -split ',' | Where-Object { $_ })
-# FAKE_THERMAL_CLOCK_FILE (the runner's -ThermalClockSeamFile): the probe's duration is VIRTUAL, added to the runner's thermal clock instead of slept, so real start-up and stalls add nothing to it
+# FAKE_THERMAL_CLOCK_FILE (the TEST-ONLY virtual clock of a mirrored runner, see virtual_clock_runner_patches): the probe's duration is VIRTUAL, added to that clock instead of slept,
+# so real start-up and stalls add nothing to it
 # FAKE_PROBE_STARTUP_SEC: REAL seconds of start-up before the probe (a loaded hosted runner's pwsh child start-up); on the virtual clock it costs no virtual second
 if ($env:FAKE_PROBE_STARTUP_SEC) { Start-Sleep -Seconds ([int]$env:FAKE_PROBE_STARTUP_SEC) }
 if ($sleepSpec.Count -gt 0) {
     $probeSec = [int]$sleepSpec[[Math]::Min($n, $sleepSpec.Count - 1)]
-    # (r3, adversary-3aeba175 A4 sibling: read and advanced on ONE unshared handle, as the runner's Use-ThermalClock does, so a name swapped between a read and a write is never written)
     if ($env:FAKE_THERMAL_CLOCK_FILE) {
-        $fs = [IO.File]::Open($env:FAKE_THERMAL_CLOCK_FILE, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-        try { $sr = [IO.StreamReader]::new($fs, [Text.Encoding]::UTF8, $true, 64, $true); $now = [long]($sr.ReadToEnd().Trim()); $sr.Dispose(); $out = [Text.Encoding]::ASCII.GetBytes([string]($now + $probeSec)); $fs.SetLength(0); $fs.Write($out, 0, $out.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+        $now = [long]([IO.File]::ReadAllText($env:FAKE_THERMAL_CLOCK_FILE).Trim()); [IO.File]::WriteAllText($env:FAKE_THERMAL_CLOCK_FILE, [string]($now + $probeSec))
     } else { Start-Sleep -Seconds $probeSec }
 }
 $heatSpec = @(([string]$env:FAKE_HEAT) -split ',' | Where-Object { $_ })
@@ -73,6 +70,43 @@ if ($heatSpec.Count -gt 0) {
 def _ps_args(argv: list[str]) -> str:
     """The argument list of a runner call written into a PowerShell -Command: a bare -Name is a parameter name, every other token a quoted value."""
     return " ".join(x if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", x) else "'" + x.replace("'", "''") + "'" for x in argv)
+
+
+def ps_function_extent(text: str, name: str) -> str:
+    """The exact source text of the ONE top-level `function <name>` definition in a PowerShell script: from `function` to its matching closing brace. It fails
+    loudly (AssertionError) when the function is missing, defined more than once, or its braces do not balance, so a renamed or reshaped runner function can
+    never be silently left unpatched."""
+    starts = [m.start() for m in re.finditer(r"(?m)^function " + re.escape(name) + r"(?=[\s({])", text)]
+    if len(starts) != 1:
+        raise AssertionError(f"the runner defines `function {name}` {len(starts)} times (want exactly 1): update the virtual-clock mirror")
+    at = text.index("{", starts[0])
+    depth = 0
+    for i in range(at, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[starts[0]:i + 1]
+    raise AssertionError(f"`function {name}` has no matching closing brace: update the virtual-clock mirror")
+
+
+# CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1 r4 (Grok CoS G5, hub ruling 2026-12-05T00:21:16Z): the virtual thermal clock lives ONLY in a test MIRROR of the runner. The
+# shipped Invoke-VenueLeaseBatch.ps1 times the thermal wait with two functions, Get-ThermalClockTs (the monotonic Stopwatch) and Wait-ThermalSleep (Start-Sleep), and has no clock
+# parameter; a mirrored copy has exactly those two replaced by versions that read and advance a whole-seconds file. Nothing in production reads that file.
+VIRTUAL_CLOCK_FUNCTIONS = ("Get-ThermalClockTs", "Wait-ThermalSleep")
+
+
+def virtual_clock_runner_patches(runner_text: str, clock: Path) -> tuple[tuple[str, str], ...]:
+    """(old, new) runner patches that swap the runner's thermal clock functions for a virtual clock kept in `clock` (whole seconds). Each target is found by
+    function name (ps_function_extent fails loudly when one is missing). The clock path is a single-quoted PowerShell literal, its quotes doubled."""
+    lit = "'" + str(clock).replace("'", "''") + "'"
+    virtual = {
+        "Get-ThermalClockTs": "function Get-ThermalClockTs { [long]([IO.File]::ReadAllText(" + lit + ").Trim()) * [Diagnostics.Stopwatch]::Frequency }   # TEST MIRROR: virtual seconds",
+        "Wait-ThermalSleep": "function Wait-ThermalSleep([int]$Sec) { $c = [long]([IO.File]::ReadAllText(" + lit + ").Trim()); [IO.File]::WriteAllText(" + lit
+                             + ", [string]($c + [Math]::Max(0, $Sec))) }   # TEST MIRROR: the poll sleep advances the virtual clock",
+    }
+    return tuple((ps_function_extent(runner_text, n), virtual[n]) for n in VIRTUAL_CLOCK_FUNCTIONS)
 
 
 FAKE_QUIET_HEAT = tvlb.FAKE_QUIET.replace("switch ($mode) {", HEAT_STUB + "switch ($mode) {", 1)
@@ -403,7 +437,7 @@ class ThermalGateModuleTests(unittest.TestCase):
                 got = ps_json(
                     "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + runner + "', [ref]$null, [ref]$null); "
                     ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-QuietProbe' }, $true).Extent.Text)); "
-                    ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-ThermalClockTs' }, $true).Extent.Text)); $ThermalClockSeamFile = ''; "
+                    ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-ThermalClockTs' }, $true).Extent.Text)); "
                     "foreach ($a in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$ThermalDispatchGraceSec' }, $true))) { . ([scriptblock]::Create($a.Extent.Text)) }; "
                     f"$script:elReads = 0; function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {{ $script:elReads++; if ($script:elReads -eq 1) {{ {first} }} else {{ {later} }} }}; "
                     "function Test-RunDirWrite { $true }; function L { }; function Get-ProbeLaunchVerdict($m) { [pscustomobject]@{ verdict = $null; maxWait = 60 } }; "
@@ -1115,7 +1149,7 @@ class ThermalGateRunnerTests(unittest.TestCase):
 
     # The same three scenarios with the overhead of a loaded hosted runner injected as REAL time: a 3 s stall in the runner right after the first probe returns (hosted run 42189604335)
     # and 3 s of start-up inside every fake probe (hosted run 44063302792). Each scenario must give the same answer: the virtual clock does not count real overhead. The negative control
-    # (test_virtual_thermal_clock_negative_control_the_real_clock_does_count_the_stall) pins that the gate itself still counts a real stall, so the seam is what makes these robust.
+    # (test_virtual_thermal_clock_negative_control_the_real_clock_does_count_the_stall) pins that the shipped clock still counts a real stall, so the mirror's virtual clock is what makes these robust.
     def test_virtual_thermal_clock_scenarios_are_unmoved_by_real_runner_overhead(self) -> None:
         for name, scenario in (("dot_b2_a", self._scenario_dot_b2_a), ("dot_p2_a_skip", self._scenario_dot_p2_a_skip), ("dot_p2_a_clear", self._scenario_dot_p2_a_clear)):
             with self.subTest(scenario=name):
@@ -1123,7 +1157,8 @@ class ThermalGateRunnerTests(unittest.TestCase):
                 scenario(runner_stall_sec=3, probe_startup_sec=3)
 
     def test_virtual_thermal_clock_negative_control_the_real_clock_does_count_the_stall(self) -> None:
-        # the shipped r4 rule, seen from this card: with NO seam, a 3 s runner stall after the first probe on cap 3 is a typed skip with no cooling attempt (the hosted run 42189604335 shape)
+        # the shipped r4 rule, seen from this card: on the shipped clock (no virtual-clock patch in the mirror), a 3 s runner stall after the first probe on cap 3 is a typed skip with no
+        # cooling attempt (the hosted run 42189604335 shape)
         self._mirror_with_bad_sidecar(runner_patches=((self.LOG_QUIET_IN_LEASE, f"Start-Sleep -Seconds 3; {self.LOG_QUIET_IN_LEASE}"),))
         r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="1,1", FAKE_THERMAL_CLOCK_FILE="")   # (adversary pass 1 A6: an inherited clock file would make the fake probe virtual)
         self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
@@ -1133,292 +1168,13 @@ class ThermalGateRunnerTests(unittest.TestCase):
         self.assertGreaterEqual(row["thermalWaitSec"], 3, row)
         self.assertNotIn(" THERMAL_WAIT leg=", self.log(), "the stall spent the whole cap before the first cooling sleep")
 
-    def test_virtual_thermal_clock_seam_is_offline_only_and_checked(self) -> None:
-        clock = self.case / "thermal-clock.txt"
-        clock.write_text("1000", encoding="ascii")
-        args, e = self.batch_cmd([self.specs[0]], "-ThermalClockSeamFile", str(clock))
-        args[args.index("-UmRunScript") + 1] = str(DV.parent / "um-run.ps1")
-        r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("-ThermalClockSeamFile is an offline test seam", r.stderr)
-        for bad in ("", "soon", "-5", "1.5"):
-            clock.write_text(bad, encoding="ascii")
-            r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(clock))
-            self.assertEqual(r.returncode, 2, f"{bad!r}: " + r.stdout + r.stderr)
-            self.assertIn("is not a file holding whole seconds", r.stderr)
-        r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(self.case / "no-such-clock.txt"))
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-
-    def test_virtual_thermal_clock_adversary_pass1_a3_a8_a1_the_seam_needs_stubs_one_spelling_and_a_file_outside_run_dir(self) -> None:
-        clock = self.case / "thermal-clock.txt"
-        clock.write_text("1000", encoding="ascii")
-        # A3: an um-run that is a copy of the real one plus a blank line (a different hash) with the DEFAULT probe and leg scripts is a live submission: refused
-        real = DV.parent / "um-run.ps1"
-        sibling = self.case / "um-run-copy.ps1"
-        sibling.write_text(real.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-        args, e = self.batch_cmd([self.specs[0]], "-ThermalClockSeamFile", str(clock))
-        for flag, default in (("-QuietScript", QUIET), ("-LegScript", DV / "Invoke-VenueLeg.ps1")):
-            a = list(args)
-            a[a.index("-UmRunScript") + 1] = str(sibling)
-            a[a.index(flag) + 1] = str(default)
-            r = subprocess.run(a, capture_output=True, text=True, timeout=120, env=e)
-            self.assertEqual(r.returncode, 2, f"{flag}: " + r.stdout + r.stderr)
-            self.assertIn("-ThermalClockSeamFile is an offline test seam: it needs a stub -QuietScript and a stub -LegScript", r.stderr)
-        # A1: a clock file inside -RunDir is refused
-        inside = self.run_dir / "thermal-clock.txt"
-        inside.parent.mkdir(parents=True, exist_ok=True)
-        inside.write_text("1000", encoding="ascii")
-        r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(inside))
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("-ThermalClockSeamFile must be outside -RunDir", r.stderr)
-        # A8: a locked / unreadable clock is the typed refusal, never a throw (an exclusive open holds it)
-        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-                            f"$h = [IO.File]::Open('{clock}', 'Open', 'ReadWrite', 'None'); try {{ & '{args[args.index('-File') + 1]}' " + _ps_args(args[args.index('-File') + 2:]) + " } finally { $h.Dispose() }; exit $LASTEXITCODE"],
-                           capture_output=True, text=True, timeout=120, env=e)
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("is not a file holding whole seconds", r.stderr)
-
-    def test_virtual_thermal_clock_grok_g2_byte_identical_copies_of_the_production_probe_or_leg_are_refused(self) -> None:
-        # Grok CoS G2 (PR 1002): the A3 guard compared PATHS, so byte-identical copies of Wait-VenueQuiet.ps1 / Invoke-VenueLeg.ps1 at another path, with a stub um-run that hashes
-        # differently, passed and would be a live batch on a virtual clock (Wait-ThermalSleep never sleeps). The guard compares CONTENT: either copy alone, or both, is refused.
-        clock = self.case / "thermal-clock.txt"
-        clock.write_text("1000", encoding="ascii")
-        copies = self.case / "prod-copies"
-        copies.mkdir(parents=True, exist_ok=True)
-        quiet_copy = copies / "Wait-VenueQuiet.ps1"
-        leg_copy = copies / "Invoke-VenueLeg.ps1"
-        quiet_copy.write_bytes(QUIET.read_bytes())
-        leg_copy.write_bytes((DV / "Invoke-VenueLeg.ps1").read_bytes())
-        args, e = self.batch_cmd([self.specs[0]], "-ThermalClockSeamFile", str(clock))
-        for name, swaps in (("quiet copy", (("-QuietScript", quiet_copy),)), ("leg copy", (("-LegScript", leg_copy),)),
-                            ("both copies", (("-QuietScript", quiet_copy), ("-LegScript", leg_copy)))):
-            with self.subTest(case=name):
-                a = list(args)
-                for flag, path in swaps:
-                    a[a.index(flag) + 1] = str(path)
-                r = subprocess.run(a, capture_output=True, text=True, timeout=120, env=e)
-                self.assertEqual(r.returncode, 2, f"{name}: " + r.stdout + r.stderr)
-                self.assertIn("-ThermalClockSeamFile is an offline test seam: it needs a stub -QuietScript and a stub -LegScript", r.stderr)
-        # the content check is exact, not a name match: the stubs themselves, even when renamed to the production leaf names, still run the seam
-        stub_dir = self.case / "renamed-stubs"
-        stub_dir.mkdir(parents=True, exist_ok=True)
-        a = list(args)
-        for flag, leaf in (("-QuietScript", "Wait-VenueQuiet.ps1"), ("-LegScript", "Invoke-VenueLeg.ps1")):
-            renamed = stub_dir / leaf
-            renamed.write_bytes(Path(a[a.index(flag) + 1]).read_bytes())
-            a[a.index(flag) + 1] = str(renamed)
-        r = subprocess.run(a, capture_output=True, text=True, timeout=300, env=e)
-        self.assertNotIn("-ThermalClockSeamFile is an offline test seam", r.stderr, r.stdout + r.stderr)
-
-    def _run_wrapped(self, args: list[str], env: dict, prefix: str, suffix: str = "", timeout: int = 300) -> subprocess.CompletedProcess:
-        # the runner invoked from a pwsh -Command so the test can set caller state (a lock, an alias, the PowerShell location) around it
-        i = args.index("-File")
-        cmd = prefix + " & '" + args[i + 1].replace("'", "''") + "' " + _ps_args(args[i + 2:]) + "; $c = $LASTEXITCODE; " + suffix + " exit $c"
-        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=timeout, env=env)
-
-    def test_virtual_thermal_clock_r2_adversary_a1_an_unreadable_script_is_production_and_an_absent_reference_refuses_the_seam(self) -> None:
-        # adversary-899ce200 A1: a byte-identical um-run copy whose bytes cannot be read (held with FileShare.None) was classed a stub, so -LeaseBudgetWindowSec 10799 passed. Unreadable
-        # is never proof of a stub: it counts as the production script (the caps hold). And under the seam a production probe or leg that is ABSENT proves nothing either: refused.
-        copy = self.case / "um-run-locked.ps1"
-        copy.write_bytes((DV.parent / "um-run.ps1").read_bytes())
-        args, e = self.batch_cmd([self.specs[0]], "-LeaseBudgetWindowSec", "10799")
-        args[args.index("-UmRunScript") + 1] = str(copy)
-        lock = str(copy).replace("'", "''")
-        r = self._run_wrapped(args, e, f"$h = [IO.File]::Open('{lock}', 'Open', 'ReadWrite', 'None'); try {{", "} finally { $h.Dispose() };")
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        # (r3, adversary-3aeba175 A1: an unreadable script is refused outright, before the caps are even judged; it is never read as a stub, so the relaxed window is never admitted)
-        self.assertIn("SCRIPT_UNREADABLE", r.stderr)
-        self.assertNotIn("BATCH_OPEN", r.stdout + r.stderr)
-        self._mirror_with_bad_sidecar()
-        clock = self.case / "thermal-clock.txt"
-        clock.write_text("1000", encoding="ascii")
-        (Path(self.runner).parent / "Wait-VenueQuiet.ps1").unlink()
-        r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(clock))
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("-ThermalClockSeamFile is an offline test seam: it needs a stub -QuietScript and a stub -LegScript", r.stderr)
-
-    def test_virtual_thermal_clock_r3_adversary_a1_an_unreadable_um_run_stops_before_any_claim_with_the_normal_caps(self) -> None:
-        # adversary-3aeba175 A1: a byte-identical um-run copy held with FileShare.None and the NORMAL caps: the unreadable bytes were read as "production", so nothing refused, the run
-        # reached the open, marked the job sent, failed to load the script and charged a lease. It is refused at startup, before any claim, ticket or submission.
-        copy = self.case / "um-run-locked.ps1"
-        copy.write_bytes((DV.parent / "um-run.ps1").read_bytes())
-        args, e = self.batch_cmd([self.specs[0]])
-        args[args.index("-UmRunScript") + 1] = str(copy)
-        if "-LeaseCooldownSec" in args:   # (the fixture's offline cooldown would be LEASE_CAP_RELAXED against a production um-run: the finding's input keeps the production caps)
-            args[args.index("-LeaseCooldownSec") + 1] = "1800"
-        lock = str(copy).replace("'", "''")
-        r = self._run_wrapped(args, e, f"$h = [IO.File]::Open('{lock}', 'Open', 'ReadWrite', 'None'); try {{", "} finally { $h.Dispose() };", timeout=240)
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("SCRIPT_UNREADABLE", r.stderr)
-        for token in ("TICKET_TAKEN", "CLAIM_TAKEN", "BATCH_OPEN"):
-            self.assertNotIn(token, r.stdout + r.stderr, f"{token}: the run went past startup with an unreadable um-run")
-
-    def test_virtual_thermal_clock_r3_adversary_a2_a_runner_output_linked_to_the_clock_is_never_written(self) -> None:
-        # adversary-3aeba175 A2: -RunDir\batch.log made beforehand as a symbolic link to the admitted clock: the startup log line was appended to the clock. Every runner write asks
-        # Get-WriteDestinationHit, which now compares the destination with the clock as admitted (path and identity): the write is refused, typed, and the clock keeps its seconds.
-        clock = self.case / "thermal-clock.txt"
-        clock.write_text("1000", encoding="ascii")
-        self.run_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.symlink(str(clock), str(self.run_dir / "batch.log"))
-        except OSError as ex:
-            self.skipTest(f"no symbolic link privilege here: {ex}")
-        r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(clock))
-        self.assertEqual(clock.read_text(encoding="ascii"), "1000", r.stdout + r.stderr)
-        self.assertIn("THERMAL_CLOCK_IS_RUN_OUTPUT", r.stdout + r.stderr)
-        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
-
-    def test_virtual_thermal_clock_r3_adversary_a4_an_advance_writes_only_the_file_it_checked(self) -> None:
-        # adversary-3aeba175 A4: the advance checked the clock's identity by name and then reopened the name to write, so a file swapped in between was overwritten. The runner's own
-        # Wait-ThermalSleep (from the runner's AST) runs with Get-FileIdentity wrapped so that, right after the identity is read, a second file is moved over the clock's name: the move
-        # must fail (the clock is held unshared while it is checked, read and written), the admitted clock advances, and the replacement is never written.
-        d = Path(tempfile.mkdtemp(prefix="thermal-r3-a4-"))
-        clock, other = d / "clock.txt", d / "other.txt"
-        clock.write_text("1000", encoding="ascii")
-        other.write_text("5000", encoding="ascii")
-        runner = str(DV / "Invoke-VenueLeaseBatch.ps1").replace("'", "''")
-        script = (
-            "$ErrorActionPreference = 'Stop'\n"
-            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{runner}', [ref]$null, [ref]$null)\n"
-            "$want = @('Get-PhysicalPath', 'Get-FileIdentity', 'Use-ThermalClock', 'Wait-ThermalSleep')\n"
-            "foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }\n"
-            "${function:Get-FileIdentityReal} = ${function:Get-FileIdentity}\n"
-            f"$ThermalClockSeamFile = '{str(clock)}'; $other = '{str(other)}'\n"
-            "$null = Get-PhysicalPath $ThermalClockSeamFile\n"
-            "$script:ThermalClockKey = (Get-FileIdentityReal $ThermalClockSeamFile).key\n"
-            "$script:swap = 'not tried'\n"
-            "function Get-FileIdentity([string]$Path) { $id = Get-FileIdentityReal $Path; try { [IO.File]::Move($other, $Path, $true); $script:swap = 'moved' } catch { $script:swap = 'refused' }; $id }\n"
-            "$err = ''; try { Wait-ThermalSleep 1 } catch { $err = $_.Exception.Message }\n"
-            "[pscustomobject]@{ swap = $script:swap; err = $err; clock = [IO.File]::ReadAllText($ThermalClockSeamFile).Trim(); otherExists = [IO.File]::Exists($other) } | ConvertTo-Json -Compress\n"
-        )
-        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        got = json.loads(r.stdout.strip().splitlines()[-1])
-        self.assertEqual(got["swap"], "refused", f"a second file was moved over the clock's name while the advance held it: {got}")
-        self.assertEqual((got["err"], got["clock"], got["otherExists"]), ("", "1001", True), got)
-
-    def test_virtual_thermal_clock_r2_adversary_a2_a_relative_script_path_names_one_file_to_the_check_and_the_child(self) -> None:
-        # adversary-899ce200 A2: the identity check read a relative -LegScript against the PowerShell location while the child leg was started from the native directory, so a stub was
-        # checked and a byte-identical production leg ran. Each script is resolved ONCE, against the PowerShell location, and that absolute path is what every check and child sees.
-        clock = self.case / "thermal-clock.txt"
-        clock.write_text("1000", encoding="ascii")
-        native = self.case / "native-cwd"
-        native.mkdir(parents=True, exist_ok=True)
-        args, e = self.batch_cmd([self.specs[0]], "-ThermalClockSeamFile", str(clock))
-        stub = Path(args[args.index("-LegScript") + 1])
-        (native / stub.name).write_bytes((DV / "Invoke-VenueLeg.ps1").read_bytes())
-        args[args.index("-LegScript") + 1] = ".\\" + stub.name
-        loc = str(stub.parent).replace("'", "''")
-        nat = str(native).replace("'", "''")
-        r = self._run_wrapped(args, e, f"Set-Location -LiteralPath '{loc}'; [Environment]::CurrentDirectory = '{nat}';")
-        self.assertNotIn("-ThermalClockSeamFile is an offline test seam", r.stderr, r.stdout + r.stderr)
-        # r3 (hosted CI run 47439802590, windows heavy 20/23): the runner's TEMP is the 8.3 name C:\Users\RUNNER~1\..., and PowerShell's Set-Location keeps the long
-        # spelling, so the stub resolved against it is logged as C:\Users\runneradmin\... . Both name one file: the logged path is compared as a path (canonical_path),
-        # never as the literal Python spelled. The native copy is refused the same way (a literal check on its short spelling passed whatever the log held).
-        log = self.log()
-        # (adversary-3aeba175 A6: anchored on the stub's own leaf, so a folder spelled with " umRunScript=" in it is captured whole)
-        logged = re.findall(r"\blegScript=(.+?\\" + re.escape(stub.name) + r") umRunScript=", log)
-        self.assertEqual(len(logged), 1, log)
-        self.assertTrue(Path(logged[0]).is_absolute(), f"the logged leg is not an absolute path: {logged[0]!r}")
-        self.assertEqual(canonical_path(logged[0]), canonical_path(stub), "the logged (and launched) leg is the stub, resolved against the PowerShell location")
-        self.assertNotEqual(canonical_path(logged[0]), canonical_path(native / stub.name), "the native-directory copy was logged (and launched)")
-        for spelling in {str(native), str(Path(os.path.realpath(native)))}:
-            self.assertNotIn(spelling.lower(), log.lower(), f"the native directory appears in the log as {spelling!r}")
-
-    def test_virtual_thermal_clock_r2_adversary_a3_a_callers_alias_never_answers_the_identity_check(self) -> None:
-        # adversary-899ce200 A3: a caller's Set-Alias Test-IsProductionScript <a function returning $false> admitted the seam with the production scripts. Shown on a mirrored tree whose
-        # "production" um-run, probe and leg hold the stubs' bytes (so a RED run stays offline): the runner's own identity check answers, never the caller's alias.
-        self._mirror_with_bad_sidecar()
-        clock = self.case / "thermal-clock.txt"
-        clock.write_text("1000", encoding="ascii")
-        args, e = self.batch_cmd([self.specs[0]], "-ThermalClockSeamFile", str(clock))
-        dv = Path(self.runner).parent
-        for flag, prod in (("-UmRunScript", dv.parent / "um-run.ps1"), ("-QuietScript", dv / "Wait-VenueQuiet.ps1"), ("-LegScript", dv / "Invoke-VenueLeg.ps1")):
-            prod.write_bytes(Path(args[args.index(flag) + 1]).read_bytes())
-            args[args.index(flag) + 1] = str(prod)
-        r = self._run_wrapped(args, e, "function ReturnStub { $false }; Set-Alias Test-IsProductionScript ReturnStub;")
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("-ThermalClockSeamFile is an offline test seam", r.stderr)
-
-    def test_virtual_thermal_clock_r2_adversary_a4_a_junction_or_hard_link_into_run_dir_is_inside_run_dir(self) -> None:
-        # adversary-899ce200 A4: the outside-RunDir check compared strings, so a clock reached through a junction to -RunDir, or a hard link (a second name) of a file in it, passed and the
-        # poll wrote virtual seconds into -RunDir. The check is on the physical path, the identity of every folder above the clock, and the clock's link count.
-        import os
-        self.run_dir.mkdir(parents=True, exist_ok=True)
-        inside = self.run_dir / "clock-inside.txt"
-        inside.write_text("1000", encoding="ascii")
-        junction = self.case / "run-alias"
-        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(self.run_dir)], capture_output=True, text=True)
-        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
-        hard = self.case / "clock-hardlink.txt"
-        os.link(inside, hard)
-        for name, clock in (("junction", junction / "clock-inside.txt"), ("hard link", hard)):
-            with self.subTest(case=name):
-                r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(clock))
-                self.assertEqual(r.returncode, 2, f"{name}: " + r.stdout + r.stderr)
-                self.assertIn("-ThermalClockSeamFile must be outside -RunDir", r.stderr)
-        self.assertEqual(inside.read_text(encoding="ascii"), "1000", "nothing advanced the clock inside -RunDir")
-
-    def test_virtual_thermal_clock_r2_pass3_a1_an_absent_um_run_reference_refuses_the_seam(self) -> None:
-        # adversary-49708d76 A1: a runner copy with no um-run.ps1 beside it took the checkout's REAL um-run as a stub (absent reference = not production) and admitted the seam
-        self._mirror_with_bad_sidecar()
-        (Path(self.runner).parent.parent / "um-run.ps1").unlink()
-        clock = self.case / "thermal-clock.txt"
-        clock.write_text("1000", encoding="ascii")
-        args, e = self.batch_cmd([self.specs[0]], "-ThermalClockSeamFile", str(clock))
-        args[args.index("-UmRunScript") + 1] = str(DV.parent / "um-run.ps1")
-        r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("-ThermalClockSeamFile is an offline test seam: with the real um-run.ps1", r.stderr)
-
-    def test_virtual_thermal_clock_r2_pass3_a2_a_link_made_mid_run_stops_the_clock_advance(self) -> None:
-        # adversary-49708d76 A2: a hard link into -RunDir made AFTER admission; the next virtual advance re-checks the clock's identity and link count and refuses to write
-        clock = self.case / "thermal-clock.txt"
-        clock.write_text("1000", encoding="ascii")
-        alias = self.run_dir / "clock-alias.txt"
-        self._mirror_with_bad_sidecar(runner_patches=((self.LOG_QUIET_IN_LEASE, f"if (-not (Test-Path -LiteralPath '{alias}')) {{ New-Item -ItemType HardLink -Path '{alias}' -Target '{clock}' | Out-Null }}; {self.LOG_QUIET_IN_LEASE}"),))
-        r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", str(clock), "-ThermalWaitCapSec", "3", "-ThermalPollSec", "1", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0")
-        self.assertTrue(alias.exists(), "the mid-run link was made (else this test proves nothing): " + r.stdout + r.stderr)
-        self.assertIn("THERMAL_CLOCK_SEAM_CHANGED", r.stdout + r.stderr + self.log())
-        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(clock.read_text(encoding="ascii").strip(), "1000", "no virtual second was written through the second name")
-
-    def test_virtual_thermal_clock_r2_pass3_a3_a7_a_clock_in_the_claim_dir_or_on_a_share_is_refused(self) -> None:
-        # adversary-49708d76 A3: the lease ledger in -ClaimDir is a runner output; A7: a clock on a share can stall a read with the lease held
-        self.claims.mkdir(parents=True, exist_ok=True)
-        ledger = self.claims / "bachelor.lease-ledger.jsonl"
-        ledger.write_text("1000", encoding="ascii")
-        local = self.case / "thermal-clock.txt"
-        local.write_text("1000", encoding="ascii")
-        resolved = str(local.resolve())
-        share = "\\\\localhost\\" + resolved[0] + "$" + resolved[2:]   # (a loopback admin-share spelling; refused whether or not the share answers)
-        for name, clock in (("claim dir", str(ledger)), ("share", share)):
-            with self.subTest(case=name):
-                r = self.run_batch([self.specs[0]], "-ThermalClockSeamFile", clock)
-                self.assertEqual(r.returncode, 2, f"{name}: " + r.stdout + r.stderr)
-                self.assertIn("-ThermalClockSeamFile must be outside -RunDir and -ClaimDir, on a local volume", r.stderr)
-        self.assertEqual(ledger.read_text(encoding="ascii"), "1000")
-
-    def test_r2_pass3_a4_a_script_on_another_provider_is_refused(self) -> None:
-        # adversary-49708d76 A4: Env:WINDIR is a Test-Path leaf whose ProviderPath is the bare name WINDIR, which .NET then read from the native directory
-        for flag in ("-LegScript", "-StagedBuildProbeScript"):
-            with self.subTest(flag=flag):
-                args, e = self.batch_cmd([self.specs[0]])
-                if flag in args:
-                    args[args.index(flag) + 1] = "Env:WINDIR"
-                else:
-                    args += [flag, "Env:WINDIR"]
-                r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
-                self.assertEqual(r.returncode, 2, f"{flag}: " + r.stdout + r.stderr)
-                self.assertIn("does not resolve to a file system path", r.stderr)
-
     def test_virtual_thermal_clock_adversary_pass1_a4_a_callers_alias_never_replaces_the_runners_clock(self) -> None:
-        # a caller scope that aliases the clock function to a constant 0 (and the sleep to Write-Output) must not freeze the production clock: with the seam omitted the runner reads the
-        # Stopwatch off the function drive, so the 3 s stall after the first probe on cap 3 is still the typed skip with no cooling attempt (as in the negative control above)
+        # a caller scope that aliases the clock function to a constant 0 (and the sleep to Write-Output) must not freeze the production clock: the runner reads the Stopwatch
+        # off the function drive, so the 3 s stall after the first probe on cap 3 is still the typed skip with no cooling attempt (as in the negative control above)
         self._mirror_with_bad_sidecar(runner_patches=((self.LOG_QUIET_IN_LEASE, f"Start-Sleep -Seconds 3; {self.LOG_QUIET_IN_LEASE}"),))
         args, e = self.batch_cmd([self.specs[0]], "-ThermalPollSec", "1", "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="1,1", FAKE_THERMAL_CLOCK_FILE="")
         i = args.index("-File")
-        cmd = "function CallerClock { 0 }; Set-Alias Get-ThermalClockTs CallerClock; Set-Alias Wait-ThermalSleep Write-Output; & '" + args[i + 1] + "' " + _ps_args(args[i + 2:]) + "; exit $LASTEXITCODE"
+        cmd = "function CallerClock { 0 }; Set-Alias Get-ThermalClockTs CallerClock; Set-Alias Wait-ThermalSleep Write-Output; & '" + args[i + 1].replace("'", "''") + "' " + _ps_args(args[i + 2:]) + "; exit $LASTEXITCODE"
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=e)
         self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
         [b] = self.batches()
@@ -1426,12 +1182,40 @@ class ThermalGateRunnerTests(unittest.TestCase):
         self.assertEqual(row["status"], "THERMAL_HOT_SKIPPED", row)
         self.assertGreaterEqual(row["thermalWaitSec"], 3, row)
 
-    def test_virtual_thermal_clock_without_the_seam_is_the_stopwatch(self) -> None:
-        # production is unchanged: with no seam file the one clock function is the monotonic Stopwatch and the poll sleep is Start-Sleep
+    def test_virtual_thermal_clock_r4_the_shipped_runner_has_no_clock_seam(self) -> None:
+        # r4 (Grok CoS G5): the shipped runner has NO thermal clock seam: no parameter for one, no environment read of one, and its two clock functions are the monotonic
+        # Stopwatch and Start-Sleep with nothing else in them. The virtual clock exists only in a test mirror (virtual_clock_runner_patches).
         runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
-        self.assertIn("function Get-ThermalClockTs { if (-not $ThermalClockSeamFile) { return [Diagnostics.Stopwatch]::GetTimestamp() }", runner)
-        self.assertIn("function Wait-ThermalSleep([int]$Sec) { if (-not $ThermalClockSeamFile) { Start-Sleep -Seconds $Sec; return }", runner)
+        names = ps_json(
+            "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(DV / "Invoke-VenueLeaseBatch.ps1").replace("'", "''") + "', [ref]$null, [ref]$null); "
+            "@($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })")
+        self.assertIn("ThermalWaitCapSec", names, "the parameter list was read")
+        self.assertEqual([n for n in names if re.search(r"clock|seam", n, re.I) and re.search(r"thermal", n, re.I)], [], names)
+        self.assertIsNone(re.search(r"ThermalClockSeam", runner, re.I), "the runner still names the removed -ThermalClockSeamFile")
+        self.assertEqual(re.findall(r"\$env:\w*(?:CLOCK|SEAM)\w*", runner, re.I), [], "the runner reads a clock or seam from the environment")
+        self.assertEqual(ps_function_extent(runner, "Get-ThermalClockTs"), "function Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp() }")
+        self.assertEqual(ps_function_extent(runner, "Wait-ThermalSleep"), "function Wait-ThermalSleep([int]$Sec) { Start-Sleep -Seconds $Sec }")
         self.assertIn("if ($sleep -gt 0) { & ${function:Wait-ThermalSleep} $sleep }\n                    continue", runner, "the thermal poll sleep goes through Wait-ThermalSleep")
+
+    def test_virtual_thermal_clock_r4_the_mirror_patch_fails_loudly_when_a_target_function_is_missing(self) -> None:
+        runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        clock = Path("C:/x/O'Neil/clock.txt")
+        patches = virtual_clock_runner_patches(runner, clock)
+        self.assertEqual([old.split()[1].split("(")[0] for old, _ in patches], list(VIRTUAL_CLOCK_FUNCTIONS))
+        for old, new in patches:
+            self.assertEqual(runner.count(old), 1, old)
+            self.assertIn("'" + str(clock).replace("'", "''") + "'", new, "the clock path is a quoted PowerShell literal")
+        for name in VIRTUAL_CLOCK_FUNCTIONS:
+            with self.subTest(missing=name):
+                gone = runner.replace(ps_function_extent(runner, name), "# (removed)")
+                with self.assertRaisesRegex(AssertionError, re.escape(f"`function {name}` 0 times")):
+                    virtual_clock_runner_patches(gone, clock)
+            with self.subTest(twice=name):
+                twice = runner + "\n" + ps_function_extent(runner, name) + "\n"
+                with self.assertRaisesRegex(AssertionError, re.escape(f"`function {name}` 2 times")):
+                    virtual_clock_runner_patches(twice, clock)
+        with self.assertRaisesRegex(AssertionError, "no matching closing brace"):
+            ps_function_extent("function Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp()\n", "Get-ThermalClockTs")
 
     def test_adversary_r2b_a1_a_hot_cooldown_probe_during_a_thermal_wait_is_held_to_the_cap(self) -> None:
         # first probe QUIET and hot (the thermal wait starts), every later probe COOLDOWN_UNMET and hot: these used to retry in the lease with no limit, past the cap,
@@ -1472,7 +1256,7 @@ class ThermalGateRunnerTests(unittest.TestCase):
     def test_adversary_r2b2_a2_the_probe_duration_is_timed_on_the_monotonic_clock(self) -> None:
         runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         self.assertNotIn("[DateTime]::UtcNow - $tProbe", runner, "a wall-clock step made probeSec negative and the next sleep too long")
-        self.assertIn("$probeSec = [int][Math]::Ceiling([Math]::Max(0.0, ((& ${function:Get-ThermalClockTs}) - $tProbeTs)", runner)   # Get-ThermalClockTs is the Stopwatch unless the offline seam is given (pinned below)
+        self.assertIn("$probeSec = [int][Math]::Ceiling([Math]::Max(0.0, ((& ${function:Get-ThermalClockTs}) - $tProbeTs)", runner)   # Get-ThermalClockTs is the Stopwatch in the shipped runner (pinned in test_virtual_thermal_clock_r4_the_shipped_runner_has_no_clock_seam)
 
     def test_adversary_r3_a1_a_busy_probe_with_unknown_heat_cannot_sleep_past_the_cap(self) -> None:
         # first probe QUIET and hot (the wait starts), every later probe GATE_BUSY with no heat reading, -ClaimPollSec 25: the busy branch slept the whole 25 s and then
@@ -1485,7 +1269,8 @@ class ThermalGateRunnerTests(unittest.TestCase):
         self.assertLess(row["thermalWaitSec"], 4 + 10, f"the busy sleep must be bounded by the cap (cap + one probe), not ClaimPollSec: {row}")
         self.assertLess(len([x for x in self.kinds() if x.startswith("QUIET")]), 10)
 
-    # CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1: the three cap-arithmetic scenarios below are timed on the runner's VIRTUAL thermal clock (-ThermalClockSeamFile): the fake
+    # CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1: the three cap-arithmetic scenarios below are timed on a VIRTUAL thermal clock that exists only in a test mirror of the
+    # runner (r4, Grok CoS G5: virtual_clock_runner_patches swaps Get-ThermalClockTs and Wait-ThermalSleep in the copy; the shipped runner has no clock parameter): the fake
     # probe's duration and the poll sleep are virtual seconds, real runner overhead adds none. On the real clock they raced it: hosted run 42189604335 (a 3 s runner stall between the
     # first probe's return and the gate, cap 3: THERMAL_HOT_SKIPPED waitSec=3 with no THERMAL_WAIT line) and run 44063302792 (probe start-up counted into the slowest re-probe: skipped at
     # 7 s, never reaching the slow probe). The gate was right both times (a runner stall counts against the cap on purpose: test_adversary_r4_a2_...), the 3 s / 11 s real caps were too thin.
@@ -1493,14 +1278,17 @@ class ThermalGateRunnerTests(unittest.TestCase):
     LOG_QUIET_IN_LEASE = 'LogBest "QUIET leg=$($leg.name) batch=$batchNo phase=in-lease'
 
     def run_batch_virtual(self, specs, *extra: str, runner_stall_sec: int = 0, probe_startup_sec: int = 0, **env: str) -> subprocess.CompletedProcess:
-        """run_batch on the virtual thermal clock. runner_stall_sec / probe_startup_sec inject REAL overhead (a stall in the runner right after the probe returns, a start-up inside every fake probe)."""
+        """run_batch on the virtual thermal clock, in a MIRRORED runner whose two clock functions read and advance `clock` (the fake probe advances it by its own duration).
+        runner_stall_sec / probe_startup_sec inject REAL overhead (a stall in the runner right after the probe returns, a start-up inside every fake probe)."""
         clock = self.case / "thermal-clock.txt"
         clock.write_text("1000", encoding="ascii")
+        patches = virtual_clock_runner_patches(tvlb.RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n"), clock)
         if runner_stall_sec:
-            self._mirror_with_bad_sidecar(runner_patches=((self.LOG_QUIET_IN_LEASE, f"Start-Sleep -Seconds {runner_stall_sec}; {self.LOG_QUIET_IN_LEASE}"),))
+            patches += ((self.LOG_QUIET_IN_LEASE, f"Start-Sleep -Seconds {runner_stall_sec}; {self.LOG_QUIET_IN_LEASE}"),)
+        self._mirror_with_bad_sidecar(runner_patches=patches)
         if probe_startup_sec:
             env["FAKE_PROBE_STARTUP_SEC"] = str(probe_startup_sec)
-        return self.run_batch(specs, "-ThermalClockSeamFile", str(clock), *extra, FAKE_THERMAL_CLOCK_FILE=str(clock), **env)
+        return self.run_batch(specs, *extra, FAKE_THERMAL_CLOCK_FILE=str(clock), **env)
 
     def _scenario_dot_b2_a(self, **load) -> None:
         # the INITIAL probe takes 5 s under cap 3 and reads hot; it used to be charged against the first cooling sleep (sleepFit < 1), so the leg was skipped at once with
@@ -1739,7 +1527,7 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         # the runner's thermal clock: its Get-ThermalElapsedSec and its Get-VenueThermalNowUtc call, with ambient -NowTimestamp defaults of 0, still read the 230 s that passed
         fn = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + runner + "', [ref]$null, [ref]$null); "
               ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-ThermalElapsedSec' }, $true).Extent.Text)); "
-              ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-ThermalClockTs' }, $true).Extent.Text)); $ThermalClockSeamFile = ''; ")
+              ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-ThermalClockTs' }, $true).Extent.Text)); ")
         got = ps_json(
             fn + self.RUNNER_CALLS.format(runner=runner, name="Get-VenueThermalNowUtc")
             + "$PSDefaultParameterValues = @{ 'Get-VenueThermalElapsedSec:NowTimestamp' = [long]0; 'Get-VenueThermalNowUtc:NowTimestamp' = [long]0 }; "
