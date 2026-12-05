@@ -10,7 +10,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <deque>
+#include <limits>
 #include <string>
 #include <thread>
 
@@ -1217,4 +1220,67 @@ TEST(PlaybackAudioStartEngine, R4P9A4_ARejectedHandoverThenAStopCancelsItsUnmute
     ASSERT_TRUE(sink.timerWouldUnmute());     // the fixture: the rejected handover left a timed unmute
     engine.stop();                            // the queued stop of Drop Frame off
     ASSERT_FALSE(sink.timerWouldUnmute());
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r7, adversary pass 16 A4 on 80f4a523: 25 fps, frame 100 handed over at 1000 ms on a track whose PCM
+// ends 220 ms past that content (4220 ms). Every gate open is ON time, but the worker is descheduled right after each one, so the
+// attempt cap keeps an open read late; by the probe the backend has drained the tail (served equals processed). The clock reads
+// around the open cannot tell a pause after an on-time open from a late open: the lag is unknown (NaN, the drift check stands down),
+// never the invented pause that put the audible start 200 ms late and asked for a seek after the track ended. The same holds for a
+// sink that cannot report its served content (sibling, PlaybackAudioStartPolicy.h:404). A bracket inside kHandoverSlackMs still
+// gives its clock lag (pass 12 A2: a tail in the host buffer is a clock).
+// TIMING_SWEEP: the pause after the open swept 0-300 ms in 1 ms steps, both sink kinds (602 points); the true lag is always 0.
+TEST(PlaybackAudioStartEngine, R7P16A4_ADrainedRingInventsNoLagFromAWideOpenBracket)
+{
+    struct DrainedAfterLateRead : public SimulatedSink
+    {
+        double endMs = 4220.0;
+        double openedContentMs = 0.0;
+        double pauseAfterOpenMs = 0.0;
+        bool reportsServed = true;
+        bool drained = false;
+        double contentEndMs() override { return endMs; }
+        void handOver( double contentMs ) override
+        {
+            openedContentMs = contentMs;
+            SimulatedSink::handOver( contentMs );
+            advance( pauseAfterOpenMs );   // descheduled right AFTER an on-time open
+        }
+        double contentServedSinceOpenMs() override
+        {
+            drained = true;   // the backend took the whole tail before the probe
+            if( !reportsServed ) return std::numeric_limits<double>::quiet_NaN();
+            const double left = endMs - openedContentMs;
+            return left > 0.0 ? left : 0.0;
+        }
+        double servedMs() override { return drained ? SimulatedSink::processedMs() : SimulatedSink::servedMs(); }
+    };
+    int wideBrackets = 0;
+    for( const bool reportsServed : { true, false } )
+    {
+        for( int pause = 0; pause <= 300; ++pause )
+        {
+            DrainedAfterLateRead sink;
+            sink.reportsServed = reportsServed;
+            StartEngine engine(sink);
+            engine.setFps(25.0);
+            engine.prepare();
+            sink.advance(1000.0 - sink.clock);
+            sink.pauseAfterOpenMs = static_cast<double>( pause );
+            const StartReport report = engine.sync(100, sink.clock);
+            ASSERT_TRUE(report.handedOver);
+            ASSERT_TRUE(sink.drained);   // the fixture: the probe ran on a drained ring
+            // never an invented lag: every open was on time
+            if( std::fabs(report.contentLagMs) > playback_audio_start::kHandoverSlackMs + 1e-9 )
+            {
+                std::printf( "R7P16A4 served=%d pause=%d lag=%f\n", reportsServed ? 1 : 0, pause, report.contentLagMs );
+                ASSERT_TRUE(false);
+            }
+            if( pause <= static_cast<int>( playback_audio_start::kHandoverSlackMs ) )
+                ASSERT_TRUE(std::isfinite(report.contentLagMs));   // a narrow bracket is a clock (pass 12 A2)
+            else if( !std::isfinite(report.contentLagMs) )
+                ++wideBrackets;
+        }
+    }
+    ASSERT_EQ(2 * ( 300 - static_cast<int>( playback_audio_start::kHandoverSlackMs ) ), wideBrackets);
 }
