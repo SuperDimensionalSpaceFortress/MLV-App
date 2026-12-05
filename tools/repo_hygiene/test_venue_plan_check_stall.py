@@ -656,8 +656,8 @@ class PlanCheckStallTests(unittest.TestCase):
                                 "$script:JobReadyForTest = [bool](Test-VenueBoundedJobReady)",
                           tail=f"$gp = [IO.File]::ReadAllText({q(pid_file)})\n"
                                "$jr = & (Get-Module VenueChain) { $script:JobReadyForTest }\n"
-                               f"'JOB=' + $jr + ' STALLED=' + [bool]$r.stalled + ' KILLED=' + $r.killConfirmed + ' GRAND_ALIVE=' + {self.alive('$gp')}")
-        self.assertIn("JOB=True STALLED=True KILLED=True GRAND_ALIVE=False", out, out)
+                               f"'JOB=' + $jr + ' STALLED=' + [bool]$r.stalled + ' KILLED=' + $r.killConfirmed + ' PROOF=' + $r.killProof + ' GRAND_ALIVE=' + {self.alive('$gp')}")
+        self.assertIn("JOB=True STALLED=True KILLED=True PROOF=job GRAND_ALIVE=False", out, out)
 
     def test_r8_p16_a2_an_exhausted_end_launches_no_child(self) -> None:
         # A2, its input: -ArtifactTimeoutSec 2 -ArtifactStallSec 1 and a 3 s pause after the end is fixed and before the start. Nothing is launched (a fake child that would
@@ -736,6 +736,36 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertRegex(p.stdout, r"(?m)^\d+ FAIL the request names no artifact to hash$")
         self.assertNotRegex(p.stdout, r"(?m)^\d+ END ")
+
+    # ---- r8 fix iteration 2 (pass 17, adversary-d7dc2649.json A1-A3) ----
+
+    def test_r8_p17_a1_an_exit_seen_after_the_end_is_never_an_answer(self) -> None:
+        # A1, scaled: end 2 s, stall 5 s; the child sends END at once and exits 0, and the waiter is paused 2.5 s after sizing its wait for that exit (past the end). The exit
+        # is seen past the end, so the END is never acted on. RED on d7dc2649 (by source trace; the seam is new in this iteration): answered=true.
+        out = self.direct("Say READY; Say END 0", 5, "$clock.Elapsed.TotalSeconds + 2.0", 2, seams="$script:VenueTestPreExitWaitDelayMs = 2500",
+                          tail="'ANSWERED=' + $r.answered + ' ERR=' + $r.error")
+        self.assertIn("ANSWERED=False ERR=no answer in ", out, out)
+        self.assertIn("is never acted on", out, out)
+
+    def test_r8_p17_a2_the_request_file_never_follows_tmp_and_a_non_local_root_starts_nothing(self) -> None:
+        # A2, its input: %TMP% / %TEMP% name another place (here a folder that does not exist: GetTempPath follows them, and the d7dc2649 write failed there; a share would
+        # block it). The request lives under LocalApplicationData on a fixed drive, so the healthy hash is STAGED. And a request root that is not on a fixed local drive
+        # starts nothing: a typed refusal, and a fake child that would leave a marker leaves none.
+        share = self.stage("p17-a2", zip_mib=1)
+        out = self.manifest(share, "-TimeoutSec 30 -ArtifactTimeoutSec 120 -ArtifactStallSec 5",
+                            f"$env:TMP = {q(self.case / 'no-such-tmp' / 'x')}; $env:TEMP = $env:TMP\n", "'STATE=' + $r.state + ' PROBLEM=[' + $r.artifactProblem + '] ERR=' + $r.error")
+        self.assertIn("STATE=STAGED PROBLEM=[] ERR=", out, out)
+        marker = self.case / "launched-a2.marker"
+        out = self.direct(f"[IO.File]::WriteAllText({q(marker)}, 'x'); Say READY; Say END 0", 5, "30", 30, seams="$script:VenueTestRequestRoot = '\\\\localhost\\c$\\venue-hash'",
+                          tail=f"'ANSWERED=' + $r.answered + ' LAUNCHED=' + (Test-Path -LiteralPath {q(marker)}) + ' PROOF=' + $r.killProof + ' ERR=' + $r.error")
+        self.assertIn("ANSWERED=False LAUNCHED=False PROOF=none ERR=the hash child's request has no local folder", out, out)
+
+    def test_r8_p17_a3_a_kill_names_how_far_its_proof_reaches(self) -> None:
+        # A3 (minor): without the runner's job proof, killConfirmed covers the child's live parent chain only, and the result says so (killProof=tree); with it, 'job'
+        # (test_r8_p16_a1_with_the_job_proof_... reads it)
+        out = self.direct("Say READY; Say FILE 'exe a.exe'; [Threading.Thread]::Sleep(60000)", 1, "30", 30, seams="$script:VenueBoundedJobType = $false",
+                          tail="'STALLED=' + [bool]$r.stalled + ' KILLED=' + $r.killConfirmed + ' PROOF=' + $r.killProof")
+        self.assertIn("STALLED=True KILLED=True PROOF=tree", out, out)
 
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")

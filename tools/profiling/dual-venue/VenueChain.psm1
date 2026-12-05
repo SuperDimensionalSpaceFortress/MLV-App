@@ -1289,6 +1289,10 @@ $script:VenueTestPreStopDelayMs = 0
 $script:VenueTestPreSliceDelayMs = 0
 # Test-only (r8 fix 1, adversary-3652b5a4.json A3): once, inside the waiter's first bracket of the end's sample (between its counter read and the clock's read); production 0
 $script:VenueTestEndSampleDelayMs = 0
+# Test-only (r8 fix 2, adversary-d7dc2649.json A1/A2): once, after an END line and before the wait for the child's exit; and another root for the request file than this
+# user's LocalApplicationData (a test's non-local root is refused). Production 0 / ''.
+$script:VenueTestPreExitWaitDelayMs = 0
+$script:VenueTestRequestRoot = ''
 # Test-only (VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2, adversary-d10f5241.json A2): Read-VenueFileBytesBounded sleeps this many ms after its read answered and before it judges the answer against
 # -EndUtc, as a caller suspended (or a wall clock stepped) inside the read does. Production leaves it 0.
 $script:VenueTestPostReadDelayMs = 0
@@ -1377,7 +1381,16 @@ function Invoke-VenueArtifactHashChild {
     }
     # r8 fix 1 (adversary-3652b5a4.json A6): the request goes in a FILE the child reads (its absolute path is one short argument), so no path length can push the command line past
     # the Windows limit; written here, local, before the launch, and deleted on every exit path
-    $reqPath = Join-Path ([IO.Path]::GetTempPath()) ('venue-artifact-hash-' + [guid]::NewGuid().ToString('N') + '.json')
+    # r8 fix 2 (adversary-d7dc2649.json A2): the request file lives under this user's LocalApplicationData, and only when that is on a FIXED LOCAL drive, so its write and its
+    # delete cannot block on a share (%TMP% / %TEMP% may name one, and GetTempPath follows them); with no such folder nothing is started (a typed refusal below)
+    $scratchRoot = $(if ([string]$script:VenueTestRequestRoot) { [string]$script:VenueTestRequestRoot } else { [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData) })
+    $scratchLocal = $false
+    if ($scratchRoot -cmatch '^[A-Za-z]:\\') { try { $scratchLocal = ([IO.DriveInfo]::new($scratchRoot.Substring(0, 1)).DriveType -eq [IO.DriveType]::Fixed) } catch { $scratchLocal = $false } }
+    if (-not $scratchLocal) {
+        return [pscustomobject]@{ answered = $false; value = @(); stalled = $false; stalledOn = $null; partial = @(); childPid = $null; killConfirmed = $true; killProof = 'none'
+            error = "the hash child's request has no local folder ('$scratchRoot' is not on a fixed local drive); nothing was started" }
+    }
+    $reqPath = Join-Path $scratchRoot ('MLV-App\venue-artifact-hash\venue-artifact-hash-' + [guid]::NewGuid().ToString('N') + '.json')
     # explicit arguments, one per ArgumentList entry (no command string is parsed by a shell): absolute pwsh, absolute child script, absolute request file
     $psi = [Diagnostics.ProcessStartInfo]::new($exe)
     foreach ($a in '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $childPath, '-RequestPath', $reqPath) { $psi.ArgumentList.Add([string]$a) }
@@ -1396,6 +1409,10 @@ function Invoke-VenueArtifactHashChild {
     # whether or not the root has exited (an exited root's live children are still found by its id: measured, probe-kill-exited.ps1 in the r8 run dir), and the tree is gone when
     # that kill did not throw and the root reads exited. Each kill confirms within 5 s; an unconfirmed kill turns any verdict into a refusal (the hash is never acted on).
     $job = [IntPtr]::Zero; $jobProof = $false
+    # r8 fix 2 (adversary-d7dc2649.json A3): how far killConfirmed reaches, on every result: 'job' (the job read empty: every process the child's tree ever started, orphans
+    # included), 'tree' (no job: the kill reached the child and every LIVE descendant on its parent chain; an orphan of an exited middle process is beyond it, which the
+    # production child, which starts no process, never has), 'none' (nothing was started)
+    $proofName = 'none'
     $kill = {
         if ($null -eq $proc) { return $true }
         $err = $false
@@ -1411,6 +1428,7 @@ function Invoke-VenueArtifactHashChild {
     }
     $gone = $true
     try {
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($reqPath))
         [IO.File]::WriteAllText($reqPath, (ConvertTo-Json -InputObject $request -Depth 5 -Compress), [Text.UTF8Encoding]::new($false))
         $launchTs = [Diagnostics.Stopwatch]::GetTimestamp()
         $lastTs = $launchTs
@@ -1443,10 +1461,11 @@ function Invoke-VenueArtifactHashChild {
             $reader = [IO.StreamReader]::new($started.Out, [Text.UTF8Encoding]::new($false), $false)
         }
         if ($v -ceq 'notime') {
-            return [pscustomobject]@{ answered = $false; value = @(); stalled = $false; stalledOn = $null; partial = @(); childPid = $null; killConfirmed = $true
+            return [pscustomobject]@{ answered = $false; value = @(); stalled = $false; stalledOn = $null; partial = @(); childPid = $null; killConfirmed = $true; killProof = 'none'
                 error = "no time is left before the hash's end to start it (under $([Math]::Round($MinSec, 2)) s left; nothing was started)" }
         }
         $childPid = $proc.Id
+        $proofName = $(if ($jobProof) { 'job' } else { 'tree' })
         $pending = $reader.ReadLineAsync()
         if ($script:VenueTestPostBeginDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPostBeginDelayMs) }
         if ($script:VenueTestPreWaitDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPreWaitDelayMs) }
@@ -1508,16 +1527,21 @@ function Invoke-VenueArtifactHashChild {
             $leftMs = [double]($endTs - [Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / $freq
             if ($leftMs -gt 5000.0) { $leftMs = 5000.0 }
             $exitedOk = $false
+            if ($script:VenueTestPreExitWaitDelayMs -gt 0) { $stallMs = $script:VenueTestPreExitWaitDelayMs; $script:VenueTestPreExitWaitDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
             if ($leftMs -ge 1.0) { try { $exitedOk = [bool]$proc.WaitForExit([int][Math]::Ceiling($leftMs)) } catch { $exitedOk = $false } }
+            # r8 fix 2 (adversary-d7dc2649.json A1): the exit is SEEN by a counter read taken after the wait returned, and an exit seen past the end is never acted on (the wait's
+            # size was read before a pause that may have run past the end; when the child exited is unknown, so the answer is judged by when it was seen, the base's own rule)
+            $seenTs = [Diagnostics.Stopwatch]::GetTimestamp()
             $code = $(if ($exitedOk) { & $exitCode } else { $null })
-            if (-not $exitedOk -or $code -ne 0) { $v = 'partial' }
+            if ($exitedOk -and $seenTs -gt $endTs) { $v = 'late' }
+            elseif (-not $exitedOk -or $code -ne 0) { $v = 'partial' }
         }
         if ($script:VenueTestPreStopDelayMs -gt 0) { $stallMs = $script:VenueTestPreStopDelayMs; $script:VenueTestPreStopDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
         # the verdict is final: the child and its tree are killed now and that is confirmed, before any result is built
         $gone = & $kill
         if ($null -eq $code) { $code = & $exitCode }
         if (-not $gone) {
-            return [pscustomobject]@{ answered = $false; value = @(); stalled = $false; stalledOn = $null; partial = @(); childPid = $childPid; killConfirmed = $false
+            return [pscustomobject]@{ answered = $false; value = @(); stalled = $false; stalledOn = $null; partial = @(); childPid = $childPid; killConfirmed = $false; killProof = $proofName
                 error = "the hash child's process tree could not be confirmed gone within 5 s of its verdict ($v), so no result of it is acted on$(if ($jobProof) { ' (its job still reads an active process)' } else { ' (the tree kill threw or the child has not exited)' })" }
         }
         $errText = ''
@@ -1526,9 +1550,9 @@ function Invoke-VenueArtifactHashChild {
         $intoSec = [Math]::Round([double]([Diagnostics.Stopwatch]::GetTimestamp() - $launchTs) / $freq, 2)
         $endIn = [Math]::Round([double]($endTs - $launchTs) / $freq, 2)
         switch ($v) {
-            'done' { return [pscustomobject]@{ answered = $true; value = @($typed); error = $null; stalled = $false; stalledOn = $null; partial = @(); childPid = $childPid; killConfirmed = $true } }
+            'done' { return [pscustomobject]@{ answered = $true; value = @($typed); error = $null; stalled = $false; stalledOn = $null; partial = @(); childPid = $childPid; killConfirmed = $true; killProof = $proofName } }
             'stall' {
-                return [pscustomobject]@{ answered = $false; value = @(); stalled = $true; stalledOn = $lastFile; partial = @($typed); childPid = $childPid; killConfirmed = $true
+                return [pscustomobject]@{ answered = $false; value = @(); stalled = $true; stalledOn = $lastFile; partial = @($typed); childPid = $childPid; killConfirmed = $true; killProof = $proofName
                     error = "no progress in $([Math]::Round($StallSec, 2)) s on $lastFile after $lastBytes bytes of it ($intoSec s into the hash)" }
             }
         }
@@ -1540,10 +1564,10 @@ function Invoke-VenueArtifactHashChild {
                 'partial' { "the hash child ended without its END line (exit code $(if ($null -ne $code) { $code } else { 'unknown' }); $($typed.Count) typed lines$(if ($errText) { '; stderr: ' + $errText }))" }
                 default { "the hash child wrote a line outside its protocol: '$(if ($detail.Length -gt 160) { $detail.Substring(0, 160) } else { $detail })'" }
             })
-        [pscustomobject]@{ answered = $false; value = @(); error = $err; stalled = $false; stalledOn = $null; partial = @(); childPid = $childPid; killConfirmed = $true }
+        [pscustomobject]@{ answered = $false; value = @(); error = $err; stalled = $false; stalledOn = $null; partial = @(); childPid = $childPid; killConfirmed = $true; killProof = $proofName }
     } catch {
         $gone = & $kill
-        [pscustomobject]@{ answered = $false; value = @(); error = $_.Exception.Message; stalled = $false; stalledOn = $null; partial = @(); childPid = $childPid; killConfirmed = [bool]$gone }
+        [pscustomobject]@{ answered = $false; value = @(); error = $_.Exception.Message; stalled = $false; stalledOn = $null; partial = @(); childPid = $childPid; killConfirmed = [bool]$gone; killProof = $proofName }
     } finally {
         # every exit path (a return above, a throw, a pipeline stop): the tree is killed again (idempotent), and the job, the start's handle and the request file released
         [void](& $kill)
