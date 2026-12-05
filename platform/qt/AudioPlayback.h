@@ -61,6 +61,34 @@ public:
     void noteLegacyStart( int syncFrame, int displayFrame );
     void clearStartReport( void );
     StartReport startReport( void ) const;
+    /*! PLAYBACK-AV-SYNC-CONTINUOUS-1: any thread. The newest syncAndPlay() posted (0: none yet), and the newest whose
+     *  content the audio thread handed over. Equal and non-zero: the audio plays from the last anchor the GUI posted. */
+    quint64 lastPostedSyncTicket( void ) const { return m_syncPostedTicket.load(); }
+    quint64 lastLandedSyncTicket( void ) const { return m_syncLandedTicket.load(); }
+    /*! r2 (adversary A2 on 2a06342c): any thread. Whether THIS ticket's sync handed its content over (Pending while the
+     *  audio thread has not processed it). */
+    playback_audio_start::SyncOutcomeLog::Outcome syncOutcome( quint64 ticket ) const;
+    /*! r3 (adversary pass 7 A5): any thread. Returns once no sync commit is in progress (it holds only the gate open). */
+    void syncBarrier( void );
+    /*! r2 (adversary pass 5 A3 on 09877b30): any thread. Keep \a ticket's outcome until released (an awaited resync). */
+    void watchSyncOutcome( quint64 ticket );
+    void releaseSyncOutcome( quint64 ticket );
+    /*! r2 (adversary A6 on 2a06342c): any thread. The newest landed sync: its ticket, when its content is audible (the
+     *  handover plus what was queued ahead of it) and where the clip's audio ends (the presents' clock, ms). */
+    struct LandedSync
+    {
+        quint64 ticket = 0;
+        double audibleFromMs = 0.0;
+        double contentEndMs = 0.0;
+        double contentLagMs = 0.0;   // r3 (adversary pass 6 A1): how late its gate opened after the clock read that placed it
+    };
+    LandedSync landedSync( void ) const;
+    /*! r2 (adversary pass 4 A6 on 50f4cb3f): any thread. The output device failed (a stream or open error) since the newest
+     *  successful open: whatever landed is not playing. */
+    bool sinkFailed( void ) const { return m_sinkFailed.load(); }
+    /*! r3 fix iteration 2 (adversary pass 8 A4): any thread. The sink underran with the gate open and content left since the
+     *  newest handover: the landed sync is no clock until the next one. */
+    bool sinkStalled( void ) const { return m_sinkStalled.load(); }
 
 private:
     void initEngineFromBytes( const QByteArray &audio, uint32_t sampleRate, uint16_t channels, double frameRate );
@@ -69,7 +97,9 @@ private:
     void playNow( void );
     void stopNow( void );
     void prepareNow( void );
-    void syncAndPlayNow( int frame, double presentWallMs, quint64 session );
+    void syncAndPlayNow( int frame, double presentWallMs, quint64 session, quint64 ticket, StartReport *out );
+    void noteSyncHandedOver( quint64 ticket );
+    void noteSyncOutcome( quint64 ticket, bool landed, const StartReport &report );
     void stopHeldNow( void );
     void armHoldTimer( void );
     void storeReport( const StartReport &report );
@@ -100,9 +130,15 @@ private:
     std::unique_ptr<playback_audio_start::StartEngine> m_pEngine;
     QTimer *m_pHoldTimer = nullptr;                     // suspends a held sink after kAudioHeldRunningMs
     std::atomic<quint64> m_prepareTicket { 0 };         // GUI thread bumps it per prepare(); only the newest runs
+    std::atomic<quint64> m_syncPostedTicket { 0 };      // PLAYBACK-AV-SYNC-CONTINUOUS-1: GUI thread, per syncAndPlay()
+    std::atomic<quint64> m_syncLandedTicket { 0 };      // audio thread: the newest ticket whose content was handed over
+    std::atomic<bool> m_sinkFailed { false };           // r2 (A6 pass 4): the sink's stream failed since its newest open
+    std::atomic<bool> m_sinkStalled { false };          // r3 (pass 8 A4): underran with content left since the newest handover
     playback_audio_start::SessionStamp m_session;      // stop() invalidates syncs posted before it
     mutable QMutex m_reportMutex;
     StartReport m_report;
+    playback_audio_start::SyncOutcomeLog m_syncOutcomes;   // r2 (A2): under m_reportMutex
+    LandedSync m_landedSync;                               // r2 (A6): under m_reportMutex
 };
 
 #endif // AUDIOPLAYBACK_H

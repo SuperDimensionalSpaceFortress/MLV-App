@@ -7,9 +7,12 @@
 
 #include "../../platform/qt/PlaybackAudioStartPolicy.h"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <string>
+#include <thread>
 
 using playback_audio_start::SinkPort;
 using playback_audio_start::StartEngine;
@@ -96,12 +99,15 @@ public:
     {
         m_gateOpen = true;
         m_gatePos = std::floor( contentMs );
+        m_openPos = m_gatePos;
         pull(); // readyRead: Qt pulls at once
     }
 
     double processedMs() override { return m_processed; }
     double servedMs() override { return m_served; }
     const char *unhealthyReason() override { return unhealthy; }
+    // r3 (adversary pass 7 A3): the content the gate served since its newest open
+    double contentServedSinceOpenMs() override { return m_gateOpen ? m_gatePos - m_openPos : 0.0; }
 
 private:
     void idle( double ms )
@@ -169,6 +175,7 @@ private:
     bool m_running = false;
     bool m_gateOpen = false;
     double m_gatePos = 0.0;
+    double m_openPos = 0.0;
     double m_primeLeft = 0.0;
     double m_processed = 0.0;
     double m_served = 0.0;
@@ -227,6 +234,71 @@ TEST(PlaybackAudioStartEngine, AHeldSinkIsRunningSoTheFirstPresentHasNoDeviceCal
     ASSERT_NEAR(0.0, report.resumeMs, 1e-9);
     sink.advance(500.0);
     ASSERT_TRUE(std::fabs(playedOffsetMs(sink, 120, presentMs)) <= 45.0);
+}
+
+TEST(PlaybackAudioStartEngine, AStopPostedDuringTheReopenWinsTheHandover)
+{
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A6 on 5a8f73b3): Drop Frame toggled off (a stop posted) while the sync's
+    // re-open blocks for 300 ms: the session is asked again right before the handover, so the gate never opens for it
+    SimulatedSink sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    sink.openCostMs = 300.0;   // never prepared: this sync re-opens
+    const double presentMs = sink.clock;
+    const double stopAt = presentMs + 10.0;
+    const StartReport report = engine.sync(48, presentMs, [&]() { return sink.clock < stopAt; });
+    ASSERT_EQ(std::string("stale"), std::string(report.sink));
+    ASSERT_FALSE(engine.isPlaying());
+    ASSERT_EQ(1, sink.opens);
+    sink.advance(500.0);
+    ASSERT_TRUE(sink.lastAudible <= 0.0);   // nothing but the silent prime ever reached the device
+    // and the two-argument sync is the same handover as before (always current)
+    SimulatedSink live;
+    StartEngine liveEngine(live);
+    liveEngine.setFps(kFps);
+    const StartReport liveReport = liveEngine.sync(48, live.clock);
+    ASSERT_EQ(std::string("opened"), std::string(liveReport.sink));
+    ASSERT_TRUE(liveEngine.isPlaying());
+}
+
+TEST(PlaybackAudioStartEngine, AStopPostedAfterTheLatencyReadStillWinsTheHandover)
+{
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A4 on 2e678116): the stop lands while the engine reads the sink's
+    // latency, after the reopen: the session is asked as the last step before the gate opens.
+    // r2 (deliberate re-pin, adversary pass 4 A7 on 50f4cb3f): the latency and the handover time are read INSIDE the commit,
+    // after its session check (the gate open is timed after every sink read). A stop landing during those reads is
+    // ordered after the handover (SessionStamp::invalidate waits for the commit; its queued silence follows): handed
+    // over. A stop before the commit still wins (the reopen row above, and the stale case below).
+    // r3 (deliberate re-pin, adversary pass 6 A4 on b881e24b): the reads run OUTSIDE the commit again (a stop's invalidate()
+    // must never wait for a device read), so a stop landing during the latency read precedes the commit and wins, as the
+    // row's name says: nothing is handed over.
+    struct StopDuringLatencyRead : public SimulatedSink
+    {
+        bool *current = nullptr;
+        double processedMs() override
+        {
+            if( current ) *current = false;
+            return SimulatedSink::processedMs();
+        }
+    };
+    bool current = true;
+    StopDuringLatencyRead sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    sink.current = &current;   // armed only for the sync's own latency read
+    const StartReport report = engine.sync(48, sink.clock, [&]() { return current; });
+    ASSERT_FALSE(current);     // the stop landed during the latency read, before the commit
+    ASSERT_FALSE(report.handedOver);
+    ASSERT_EQ(std::string("stale"), std::string(report.sink));
+    engine.stop();
+    ASSERT_FALSE(engine.isPlaying());
+    // a stop already in when the commit starts wins: nothing is handed over
+    const StartReport stale = engine.sync(60, sink.clock, [&]() { return current; });
+    ASSERT_EQ(std::string("stale"), std::string(stale.sink));
+    ASSERT_FALSE(stale.handedOver);
+    ASSERT_FALSE(engine.isPlaying());
 }
 
 TEST(PlaybackAudioStartEngine, AResumeAboveTheSlackReanchorsAtAnyFrame)
@@ -341,4 +413,472 @@ TEST(PlaybackAudioStartSession, AStopInvalidatesASyncPostedBeforeIt)
     stamp.invalidate();
     ASSERT_FALSE(stamp.isCurrent(posted));
     ASSERT_TRUE(stamp.isCurrent(stamp.current()));
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary A1 on 2a06342c: after a sync that played, the device changes and its re-open
+// fails in the same session. The failed sync is not playing and did not hand anything over, so its ticket never lands.
+TEST(PlaybackAudioStartEngine, R2A1_AFailedReopenAfterAPlayingSyncHandsNothingOver)
+{
+    struct FailingOpen : public SimulatedSink
+    {
+        bool failOpen = false;
+        bool open( double primeMs ) override
+        {
+            if( !failOpen ) return SimulatedSink::open( primeMs );
+            ++opens;
+            return false;
+        }
+    };
+    FailingOpen sink;
+    StartEngine engine(sink);
+    engine.setFps(25.0);
+    engine.prepare();
+    sink.advance(1000.0);
+    const StartReport first = engine.sync(100, sink.clock);
+    ASSERT_TRUE(first.handedOver);
+    ASSERT_TRUE(engine.isPlaying());
+    sink.advance(500.0);
+    sink.unhealthy = "device_changed";
+    sink.failOpen = true;
+    const StartReport second = engine.sync(500, sink.clock);
+    ASSERT_EQ(std::string("failed"), std::string(second.sink));
+    ASSERT_FALSE(second.handedOver);
+    ASSERT_FALSE(engine.isPlaying());
+    // and a stale one hands nothing over either
+    SimulatedSink live;
+    StartEngine liveEngine(live);
+    liveEngine.setFps(25.0);
+    const StartReport stale = liveEngine.sync(48, live.clock, []() { return false; });
+    ASSERT_EQ(std::string("stale"), std::string(stale.sink));
+    ASSERT_FALSE(stale.handedOver);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary A3 on 2a06342c: the worker passed the session check and is preempted; the GUI
+// thread's stop (Drop Frame off) invalidates the session. The check and the gate open are one step: the stop waits for a
+// handover already in progress, and every handover after the stop sees it.
+TEST(PlaybackAudioStartSession, R2A3_AStopWaitsForAHandoverInProgressAndWinsEveryOneAfter)
+{
+    playback_audio_start::SessionStamp stamp;
+    const auto posted = stamp.current();
+    std::atomic<bool> inside { false };
+    std::atomic<bool> invalidated { false };
+    bool invalidatedDuringHandover = true;
+    std::thread worker( [&]()
+    {
+        stamp.runIfCurrent( posted, [&]()
+        {
+            inside.store( true );
+            std::this_thread::sleep_for( std::chrono::milliseconds( 150 ) );
+            invalidatedDuringHandover = invalidated.load();
+        } );
+    } );
+    while( !inside.load() ) std::this_thread::yield();
+    stamp.invalidate();
+    invalidated.store( true );
+    worker.join();
+    ASSERT_FALSE(invalidatedDuringHandover);
+    bool ran = false;
+    ASSERT_FALSE(stamp.runIfCurrent( posted, [&]() { ran = true; } ));
+    ASSERT_FALSE(ran);
+    ASSERT_TRUE(stamp.runIfCurrent( stamp.current(), [&]() { ran = true; } ));
+    ASSERT_TRUE(ran);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary A6 on 2a06342c: the report says when the content is audible (the handover
+// plus what was queued ahead of it) and where the clip's audio ends, so the drift check never reads old output from
+// before a seek, nor a clock the gate clamped to the end of a PCM track shorter than the clip.
+TEST(PlaybackAudioStartEngine, R2A6_TheReportCarriesWhenTheContentIsAudibleAndWhereItEnds)
+{
+    struct ShortPcm : public SimulatedSink
+    {
+        double contentEndMs() override { return 1000.0; }
+    };
+    ShortPcm sink;
+    StartEngine engine(sink);
+    engine.setFps(25.0);
+    engine.prepare();
+    sink.advance(1000.0);
+    const double presentMs = sink.clock;
+    sink.advance(3.0);
+    const StartReport report = engine.sync(50, presentMs);   // 2000 ms: past the 1 s of PCM
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_NEAR(sink.clock, report.handoverMs, 1e-9);
+    ASSERT_TRUE(report.outLatencyMs > 0.0);
+    ASSERT_NEAR(report.handoverMs + report.outLatencyMs, report.audibleFromMs, 1e-9);
+    ASSERT_NEAR(1000.0, report.contentEndMs, 1e-9);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary pass 4 A6 on 50f4cb3f: the held sink is suspended; its resume leaves the device
+// in error. The engine checks the sink again after the resume and re-opens it, never handing the content to a failed sink.
+TEST(PlaybackAudioStartEngine, R2P4A6_AResumeThatLeavesTheSinkInErrorReopensBeforeTheHandover)
+{
+    struct ResumeFails : public SimulatedSink
+    {
+        bool armed = false;
+        void resume() override
+        {
+            SimulatedSink::resume();
+            if( armed ) unhealthy = "error";
+        }
+        bool open( double primeMs ) override
+        {
+            unhealthy = nullptr;
+            return SimulatedSink::open( primeMs );
+        }
+    };
+    ResumeFails sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);   // playedOffsetMs reads the video timeline at kFps
+    engine.prepare();
+    sink.advance(2000.0);
+    engine.holdExpired();
+    ASSERT_TRUE(engine.isSuspended());
+    sink.armed = true;
+    const double presentMs = sink.clock;
+    const StartReport report = engine.sync(48, presentMs);
+    ASSERT_EQ(std::string("reopen"), std::string(report.mode));
+    ASSERT_EQ(std::string("error"), std::string(report.health));
+    ASSERT_EQ(std::string("opened"), std::string(report.sink));
+    ASSERT_EQ(2, sink.opens);
+    ASSERT_TRUE(report.handedOver);
+    sink.advance(500.0);
+    ASSERT_TRUE(std::fabs(playedOffsetMs(sink, 48, presentMs)) <= 45.0);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary pass 5 A4 on 09877b30: the worker reads the clock, then is descheduled for 250 ms
+// before the gate opens. The clock is read again after the open and the late open is redone from that time, so the content
+// lands on the video timeline and the reported handover is the real open.
+TEST(PlaybackAudioStartEngine, R2P5A4_ALateGateOpenIsRedoneFromTheTimeItOpened)
+{
+    struct LateOpen : public SimulatedSink
+    {
+        bool armed = false;
+        int handOvers = 0;
+        void handOver( double contentMs ) override
+        {
+            ++handOvers;
+            if( armed )
+            {
+                armed = false;
+                advance( 250.0 );
+            }
+            SimulatedSink::handOver( contentMs );
+        }
+    };
+    LateOpen sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    const double presentMs = sink.clock;
+    sink.armed = true;
+    const StartReport report = engine.sync(100, presentMs);
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_EQ(2, sink.handOvers);
+    ASSERT_NEAR(sink.clock, report.handoverMs, 1e-9);
+    ASSERT_NEAR(report.handoverMs + report.outLatencyMs, report.audibleFromMs, 1e-9);
+    sink.advance(600.0);
+    ASSERT_TRUE(std::fabs(playedOffsetMs(sink, 100, presentMs)) <= 45.0);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary pass 4 A7 on 50f4cb3f: the worker is descheduled for 200 ms while it reads the
+// output latency. The handover time is taken at the gate open (after every sink read), so the content, the reported
+// handover and the audible window all describe the real open.
+TEST(PlaybackAudioStartEngine, R2P4A7_TheHandoverTimeIsTheGateOpenAfterEverySinkRead)
+{
+    struct SlowLatencyRead : public SimulatedSink
+    {
+        bool armed = false;
+        double processedMs() override
+        {
+            if( armed )
+            {
+                armed = false;
+                advance( 200.0 );
+            }
+            return SimulatedSink::processedMs();
+        }
+    };
+    SlowLatencyRead sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);   // playedOffsetMs reads the video timeline at kFps
+    engine.prepare();
+    sink.advance(1000.0);
+    const double presentMs = sink.clock;
+    sink.armed = true;
+    const StartReport report = engine.sync(100, presentMs);
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_NEAR(sink.clock, report.handoverMs, 1e-9);
+    ASSERT_NEAR(report.handoverMs + report.outLatencyMs, report.audibleFromMs, 1e-9);
+    sink.advance(500.0);
+    ASSERT_TRUE(std::fabs(playedOffsetMs(sink, 100, presentMs)) <= 45.0);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3, adversary pass 6 A1 on b881e24b: the worker is descheduled for 80 ms before EVERY gate open,
+// so all kMaxHandoverAttempts opens are late. The last one is kept (the gate is open), but the report says how late the content
+// is: the audible offset the report carries is what the device plays, and contentLagMs is the late open the drift check
+// must subtract from the anchor's clock (a nominal on-timeline report modelled zero drift for content 80 ms late).
+TEST(PlaybackAudioStartEngine, R3P6A1_ALateOpenAtTheAttemptCapIsReportedLate)
+{
+    struct AlwaysLateOpen : public SimulatedSink
+    {
+        int lateOpens = 0;
+        int handOvers = 0;
+        void handOver( double contentMs ) override
+        {
+            ++handOvers;
+            if( lateOpens > 0 )
+            {
+                --lateOpens;
+                advance( 80.0 );
+            }
+            SimulatedSink::handOver( contentMs );
+        }
+    };
+    AlwaysLateOpen sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    const double presentMs = sink.clock;
+    sink.lateOpens = playback_audio_start::kMaxHandoverAttempts;
+    const StartReport report = engine.sync(100, presentMs);
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_EQ(playback_audio_start::kMaxHandoverAttempts, sink.handOvers);
+    sink.advance(600.0);
+    const double played = playedOffsetMs(sink, 100, presentMs);
+    ASSERT_TRUE(played < -60.0);   // the fixture: the content really is late, beyond a 25 fps threshold
+    ASSERT_TRUE(std::fabs(played - report.avOffsetAudibleMs) <= 10.0);
+    ASSERT_TRUE(std::fabs(report.contentLagMs - 80.0) <= 1.0);
+    // an open inside the slack reports no lag
+    SimulatedSink onTime;
+    StartEngine onTimeEngine(onTime);
+    onTimeEngine.setFps(kFps);
+    onTimeEngine.prepare();
+    onTime.advance(1000.0);
+    ASSERT_NEAR(0.0, onTimeEngine.sync(100, onTime.clock).contentLagMs, 1e-9);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3, adversary pass 6 A4 on b881e24b: a stop's invalidate() waits for the commit (the session
+// lock), so the commit holds nothing but the gate open: every sink read (served, processed: a WASAPI call that can take
+// hundreds of ms) and every retry run outside it. A Pause or Drop Frame off on the GUI thread never waits for a device read.
+TEST(PlaybackAudioStartEngine, R3P6A4_NoSinkReadRunsInsideTheCommit)
+{
+    struct CountsReadsInCommit : public SimulatedSink
+    {
+        const bool *inCommit = nullptr;
+        int readsInCommit = 0;
+        double processedMs() override
+        {
+            if( inCommit && *inCommit ) ++readsInCommit;
+            return SimulatedSink::processedMs();
+        }
+        double servedMs() override
+        {
+            if( inCommit && *inCommit ) ++readsInCommit;
+            return SimulatedSink::servedMs();
+        }
+    };
+    CountsReadsInCommit sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    bool inCommit = false;
+    sink.inCommit = &inCommit;
+    int commits = 0;
+    const StartReport report = engine.syncCommit(100, sink.clock, [&]( auto &&openGate ) -> bool
+    {
+        ++commits;
+        inCommit = true;
+        openGate();
+        inCommit = false;
+        return true;
+    });
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_TRUE(commits >= 1);
+    ASSERT_EQ(0, sink.readsInCommit);
+    // a stop that lands during the latency read now precedes the commit: it wins, nothing is handed over
+    struct StopDuringRead : public SimulatedSink
+    {
+        bool *current = nullptr;
+        double processedMs() override
+        {
+            if( current ) *current = false;
+            return SimulatedSink::processedMs();
+        }
+    };
+    StopDuringRead stopped;
+    StartEngine stoppedEngine(stopped);
+    stoppedEngine.setFps(kFps);
+    stoppedEngine.prepare();
+    stopped.advance(1000.0);
+    bool current = true;
+    stopped.current = &current;
+    const StartReport stale = stoppedEngine.sync(100, stopped.clock, [&]() { return current; });
+    ASSERT_EQ(std::string("stale"), std::string(stale.sink));
+    ASSERT_FALSE(stale.handedOver);
+    ASSERT_FALSE(stoppedEngine.isPlaying());
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3, adversary pass 7 A3 on 86546806: every gate open is ON time, but the worker is descheduled for
+// 80 ms right AFTER each open, before the read that times it. The clock reads alone cannot tell that from a late open; the lag
+// is measured from what the sink holds instead (the newest content served, and what is queued ahead of it), so the report
+// says 0 and no false AudioBehind resync follows.
+TEST(PlaybackAudioStartEngine, R3P7A3_APauseAfterAnOnTimeOpenIsNoLag)
+{
+    struct PauseAfterOpen : public SimulatedSink
+    {
+        int pauses = 0;
+        void handOver( double contentMs ) override
+        {
+            SimulatedSink::handOver( contentMs );
+            if( pauses > 0 )
+            {
+                --pauses;
+                advance( 80.0 );
+            }
+        }
+    };
+    PauseAfterOpen sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    const double presentMs = sink.clock;
+    sink.pauses = playback_audio_start::kMaxHandoverAttempts;
+    const StartReport report = engine.sync(100, presentMs);
+    ASSERT_TRUE(report.handedOver);
+    sink.advance(600.0);
+    const double played = playedOffsetMs(sink, 100, presentMs);
+    ASSERT_TRUE(std::fabs(played) <= 5.0);                       // the fixture: the content really is on time
+    ASSERT_TRUE(std::fabs(report.contentLagMs) <= 2.0);
+    ASSERT_TRUE(std::fabs(played - report.avOffsetAudibleMs) <= 5.0);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3, adversary pass 7 A4 on 86546806: a stop leaves old PCM in the sink's ring (muted); a handover
+// on the same sink 20 ms later must not unmute it. The engine hands the gate the length of what is still queued ahead of the
+// new content (served minus processed), so the sink unmutes only once that old output has played out.
+TEST(PlaybackAudioStartEngine, R3P7A4_TheHandoverCarriesTheOldOutputStillQueued)
+{
+    // (r3 fix iteration 2, pass 8 A5: the queued length reaches the sink in beforeHandOver, outside the commit)
+    struct RecordsQueued : public SimulatedSink
+    {
+        double queuedAtHandover = -1.0;
+        void beforeHandOver( double queuedMs ) override { queuedAtHandover = queuedMs; }
+    };
+    RecordsQueued sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    engine.sync(100, sink.clock);
+    sink.advance(500.0);
+    engine.stop();                       // the ring keeps the old content
+    sink.advance(20.0);
+    const double queued = sink.servedMs() - sink.processedMs();
+    ASSERT_TRUE(queued > 20.0);          // the fixture: old output is still queued
+    const StartReport report = engine.sync(200, sink.clock);
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_NEAR(queued, sink.queuedAtHandover, 1e-9);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3, adversary pass 7 A5 on 86546806: the worker opened a watched resync's gate and is descheduled
+// inside the commit before it notes the ticket Landed; the GUI closes the Play summary meanwhile. The summary first passes the
+// session barrier, which waits for a commit in progress (it holds only the open and the note), so its settle sees Landed.
+TEST(PlaybackAudioStartSession, R3P7A5_TheBarrierWaitsForACommitInProgress)
+{
+    playback_audio_start::SessionStamp stamp;
+    const auto posted = stamp.current();
+    std::atomic<bool> inside { false };
+    std::atomic<bool> noted { false };
+    std::thread worker( [&]()
+    {
+        stamp.runIfCurrent( posted, [&]()
+        {
+            inside.store( true );
+            std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+            noted.store( true );
+        } );
+    } );
+    while( !inside.load() ) std::this_thread::yield();
+    stamp.barrier();
+    const bool notedAtBarrier = noted.load();
+    worker.join();
+    ASSERT_TRUE(notedAtBarrier);
+    ASSERT_TRUE(stamp.isCurrent(posted));   // a barrier is no stop: the session stays current
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 fix iteration 2, adversary pass 8 A1 on 2235d773: an on-time open, then every lag probe is
+// descheduled for 140 ms right after its device reads. A probe whose clock bracket is wider than the slack cannot say when its
+// reads were taken (the midpoint invented a 70 ms lag): none is used, and the lag is unknown (NaN: the drift check stands down)
+// rather than wrong.
+TEST(PlaybackAudioStartEngine, R3P8A1_AProbeWithAWideBracketInventsNoLag)
+{
+    struct PauseAfterProbeReads : public SimulatedSink
+    {
+        int reads = 0;
+        int pauseFromRead = 1 << 30;
+        double processedMs() override
+        {
+            const double value = SimulatedSink::processedMs();
+            if( ++reads >= pauseFromRead ) advance( 140.0 );
+            return value;
+        }
+    };
+    PauseAfterProbeReads sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    sink.reads = 0;
+    sink.pauseFromRead = 2;   // the handover's own read is clean; every probe after it pauses
+    const StartReport report = engine.sync(100, sink.clock);
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_TRUE(std::isnan(report.contentLagMs) || std::fabs(report.contentLagMs) <= 2.0);
+    ASSERT_TRUE(!(std::fabs(report.contentLagMs) > 2.0));
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 fix iteration 2, adversary pass 8 A5 on 2235d773: the commit holds ONLY the gate open. The
+// volume work for the handover (an unmute, or the timed unmute after the old output) runs before the commit, outside the session
+// lock a stop's invalidate() and the summary barrier wait on.
+TEST(PlaybackAudioStartEngine, R3P8A5_TheVolumeWorkRunsOutsideTheCommit)
+{
+    struct CountsBeforeHandOver : public SimulatedSink
+    {
+        const bool *inCommit = nullptr;
+        int calls = 0;
+        int callsInCommit = 0;
+        double lastQueuedMs = -1.0;
+        void beforeHandOver( double queuedMs ) override
+        {
+            ++calls;
+            lastQueuedMs = queuedMs;
+            if( inCommit && *inCommit ) ++callsInCommit;
+        }
+    };
+    CountsBeforeHandOver sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    engine.sync(100, sink.clock);
+    sink.advance(500.0);
+    engine.stop();
+    sink.advance(20.0);
+    const double queued = sink.servedMs() - sink.processedMs();
+    bool inCommit = false;
+    sink.inCommit = &inCommit;
+    sink.calls = 0;
+    const StartReport report = engine.syncCommit(200, sink.clock, [&]( auto &&openGate ) -> bool
+    {
+        inCommit = true;
+        openGate();
+        inCommit = false;
+        return true;
+    });
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_EQ(1, sink.calls);
+    ASSERT_EQ(0, sink.callsInCommit);
+    ASSERT_NEAR(queued, sink.lastQueuedMs, 1e-9);
 }
