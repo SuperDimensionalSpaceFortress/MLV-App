@@ -557,7 +557,9 @@ TEST(GpuDeviceLossBreaker, AGeneratedPrintedNumberInAnyFormNeverNamesACardAndAMo
 {
     using Id = core::GpuIdentity;
     const Id card = {"NVIDIA GeForce RTX 3060", "610.74"};
-    for (const std::string &finding : {std::string("1,234.5e-6."), std::string("0x1p+3."), std::string("-0x1.8p-2"), std::string("1_000")})
+    // r17 (adversary 43ca31af:A3): "Infinity" and "-Infinity" (a .NET or JavaScript double printer) are numbers too
+    for (const std::string &finding : {std::string("1,234.5e-6."), std::string("0x1p+3."), std::string("-0x1.8p-2"), std::string("1_000"),
+                                       std::string("Infinity"), std::string("-Infinity"), std::string("+INFINITY."), std::string("NaN")})
     {
         ASSERT_EQ(finding + " kept", finding + (core::identityChanged(finding, "610.74", card.renderer, card.driver) ? " changed" : " kept"));
         const core::IdentityCheck check = core::checkIdentity(Id{finding, "610.74"}, {card}, Id());
@@ -798,8 +800,9 @@ TEST(GpuDeviceLossBreaker, EverySerializingLockSiteReChecksSuppressionAfterAcqui
         "    if(llrpGpuCudaSuppressed())\n");
     const QString noRunRecheck = replacedOnce(llrawproc, runRecheck, runLock + QStringLiteral("    if(0)\n"));
     ASSERT_EQ(1, (int)llrawprocLockSitesWithoutAReCheck(noRunRecheck).size());
-    const QString noPreuploadRecheck = replacedOnce(llrawproc, QStringLiteral("    suppressed = llrpGpuCudaSuppressed();\n"),
-                                                    QStringLiteral("    suppressed = 0;\n"));
+    // PLAYBACK-BACKEND-SETTING-UI-1 r17 (adversary 43ca31af:A1): the re-check reads the session wedge too
+    const QString noPreuploadRecheck = replacedOnce(llrawproc,
+        QStringLiteral("    suppressed = llrpGpuCudaSuppressed() || llrpGpuPlaybackReconWedged();"), QStringLiteral("    suppressed = 0;"));
     ASSERT_EQ(1, (int)llrawprocLockSitesWithoutAReCheck(noPreuploadRecheck).size());
     // r4 (adversary advisory A1 on 6ae2d0b7): the guarded availability check's re-check removed is reported too.
     const QString noGuardedRecheck = replacedOnce(llrawproc,
@@ -1431,14 +1434,7 @@ QStringList backendAcquisitionsWithoutADrain(const QString & source)
         {
             if (helperFrom >= 0 && helperTo > helperFrom && at > helperFrom && at < helperTo) continue;   // r16: the helper itself
             const int from = at + acquire.size();
-            // PLAYBACK-BACKEND-SETTING-UI-1 r17 (adversary f117acbd:A2): the give-back of a take won in a wedged session
-            // (`if(llrpGpuPlaybackReconWedged()) { pthread_mutex_unlock(...); return ...; }` right after a bounded trylock loop)
-            // touches nothing and returns; the acquisition's own unlock is the next one after it
-            const QString giveBack = QStringLiteral("if(llrpGpuPlaybackReconWedged()) { ") + unlock + QStringLiteral("; return ");
-            int next = source.indexOf(unlock, from);
-            while (next >= 0 && next >= giveBack.indexOf(unlock) &&
-                   source.mid(next - giveBack.indexOf(unlock), giveBack.size()) == giveBack)
-                next = source.indexOf(unlock, next + 1);
+            const int next = source.indexOf(unlock, from);
             const QString region = source.mid(from, (next < 0 ? source.size() : next) - from);
             const int drainAt = region.indexOf(drain);
             const QString ahead = drainAt < 0 ? region : region.left(drainAt);

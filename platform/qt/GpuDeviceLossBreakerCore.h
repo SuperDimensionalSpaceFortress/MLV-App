@@ -281,7 +281,9 @@ inline bool isNumberWord(const std::string & key, std::size_t start, std::size_t
 {
     std::size_t i = start;
     if (i < end && (key[i] == '+' || key[i] == '-')) ++i;
-    if (key.compare(i, end - i, "inf") == 0 || key.compare(i, end - i, "nan") == 0) return true;
+    // r17 (adversary 43ca31af:A3): "Infinity" too, as .NET, JavaScript and strtod spell it
+    if (key.compare(i, end - i, "inf") == 0 || key.compare(i, end - i, "nan") == 0 || key.compare(i, end - i, "infinity") == 0)
+        return true;
     std::size_t digits = 0;
     while (i < end && key[i] >= '0' && key[i] <= '9') ++i, ++digits;
     if (i < end && key[i] == '.')

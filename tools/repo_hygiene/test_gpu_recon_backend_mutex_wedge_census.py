@@ -399,22 +399,27 @@ def amaze_creates_or_run_gate_missing_a_wedge_read(debayer: str):
     return missing
 
 
-AFTER_TRYLOCK_WEDGE_RE = re.compile(r"^if\(llrpGpuPlaybackReconWedged\(\)\) \{ pthread_mutex_unlock\(&g_llrawproc_gpu_recon_backend_mutex\); "
-                                    r"return -?[01]; \}")
+PREUPLOAD_ENTRY = "int llrpGpuPlaybackReconPreuploadFrame("
 
 
-def trylock_loops_whose_acquire_skips_the_wedge(source: str):
-    """r17 (adversary f117acbd:A2): a bounded raw trylock loop reads the wedge only between failed tries, so a first-try acquire,
-    or one made after a pause in which the GUI set the wedge and the probe let go, ran the held work on a wedged session. The
-    statement right after each loop reads the wedge and lets the mutex go. Returns the line numbers of loops that miss it."""
+def preupload_missing_a_wedge_read(source: str):
+    """r17 (adversary 43ca31af:A1): the async H2D preupload read only suppression, at entry and again under the lock or bypass
+    claim, so a wedged session with a backend configured before the wedge still called preupload_frame (cudaSetDevice,
+    cudaMemcpyAsync). Both reads take the wedge too. Returns what is missing."""
     code = blank_if0(blank_comments(source))
+    at = code.find(PREUPLOAD_ENTRY)
+    while at >= 0 and code.find("\n{", at) > code.find(";", at):   # skip the declaration
+        at = code.find(PREUPLOAD_ENTRY, at + 1)
+    if at < 0:
+        return ["no preupload entry"]
+    body = code[at: code.index("\n}\n", at)]
     missing = []
-    for m in TRYLOCK_LOOP_RE.finditer(code):
-        open_at = code.index("{", m.end())
-        close_at = code.index("\n    }\n", open_at) + len("\n    }\n")
-        after = code[close_at:].lstrip()
-        if not AFTER_TRYLOCK_WEDGE_RE.match(after):
-            missing.append(code.count("\n", 0, m.start()) + 1)
+    if "    if(llrpGpuCudaSuppressed() || llrpGpuPlaybackReconWedged()) return 0;" not in body:
+        missing.append("entry: no wedge read")
+    if "    suppressed = llrpGpuCudaSuppressed() || llrpGpuPlaybackReconWedged();" not in body:
+        missing.append("re-check under the lock or claim: no wedge read")
+    if body.find("preupload_frame(") >= 0 and body.find("preupload_frame(") < body.find("suppressed = "):
+        missing.append("a preupload call before the re-check")
     return missing
 
 
@@ -433,20 +438,30 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                 self.assertNotEqual(debayer, mutated)
                 self.assertNotEqual([], amaze_creates_or_run_gate_missing_a_wedge_read(mutated))
 
-    def test_r17_every_bounded_trylock_acquire_reads_the_wedge_before_the_held_work(self) -> None:
-        # r17 (adversary f117acbd:A2): see trylock_loops_whose_acquire_skips_the_wedge
-        self.assertEqual(2, len(TRYLOCK_LOOP_RE.findall(blank_if0(blank_comments(self.source)))))
-        self.assertEqual([], trylock_loops_whose_acquire_skips_the_wedge(self.source))
-        for k in range(2):
-            with self.subTest(dropped=k):
-                hits = [m for m in re.finditer(r"if\(llrpGpuPlaybackReconWedged\(\)\) \{ pthread_mutex_unlock\("
-                                               r"&g_llrawproc_gpu_recon_backend_mutex\); return -?[01]; \} ", self.source)]
-                self.assertEqual(2, len(hits))
-                h = hits[k]
-                mutated = self.source[:h.start()] + self.source[h.end():]
-                self.assertEqual(1, len(trylock_loops_whose_acquire_skips_the_wedge(mutated)))
-                commented = self.source[:h.start()] + "/* " + h.group(0) + "*/ " + self.source[h.end():]
-                self.assertEqual(1, len(trylock_loops_whose_acquire_skips_the_wedge(commented)))
+    def test_r17_the_preupload_reads_the_wedge_at_entry_and_under_the_lock(self) -> None:
+        # r17 (adversary 43ca31af:A1): see preupload_missing_a_wedge_read
+        self.assertEqual([], preupload_missing_a_wedge_read(self.source))
+        for name, mutated in (
+                ("entry", self.source.replace("if(llrpGpuCudaSuppressed() || llrpGpuPlaybackReconWedged()) return 0;",
+                                              "if(llrpGpuCudaSuppressed()) return 0;", 1)),
+                ("re-check", self.source.replace("suppressed = llrpGpuCudaSuppressed() || llrpGpuPlaybackReconWedged();",
+                                                 "suppressed = llrpGpuCudaSuppressed();", 1))):
+            with self.subTest(mutant=name):
+                self.assertNotEqual(self.source, mutated)
+                self.assertEqual(1, len(preupload_missing_a_wedge_read(mutated)))
+
+    def test_r17_a_bounded_read_of_a_free_mutex_answers_in_a_wedged_session(self) -> None:
+        # r17 (adversary f117acbd:A2, DISTINGUISHED): the wedge bounds WAITING on the mutex a stuck probe holds; a wedged session
+        # still reads the backend info and drains at teardown when the mutex is free (pipeline row
+        # AProbeThatAnswersAfterTheWaitLeavesTheSessionWedgedUnderItsCpuLabel pins it). So no wedge give-back follows a won
+        # trylock: the statement after each bounded loop is the drain.
+        code = blank_if0(blank_comments(self.source))
+        loops = list(TRYLOCK_LOOP_RE.finditer(code))
+        self.assertEqual(2, len(loops))
+        for m in loops:
+            close_at = code.index("\n    }\n", code.index("{", m.end())) + len("\n    }\n")
+            with self.subTest(line=code.count("\n", 0, m.start()) + 1):
+                self.assertTrue(code[close_at:].lstrip().startswith("llrawproc_gpu_recon_drain_deferred_releases_locked();"))
 
     def test_r17_each_bounded_wait_answers_by_its_deadline_while_the_worker_holds_its_publication_mutex(self) -> None:
         # r17 (adversary f117acbd:A1): see bounded_wait_misses_its_deadline_on_a_held_publication_mutex

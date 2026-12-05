@@ -1277,7 +1277,7 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
         if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return 0;   /* r16 (pass 28 A6): never waits on a wedge */
         Sleep(1);
     }
-    if(llrpGpuPlaybackReconWedged()) { pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); return 0; } llrawproc_gpu_recon_drain_deferred_releases_locked();   /* r17 (f117acbd:A2): the acquire reads the wedge */
+    llrawproc_gpu_recon_drain_deferred_releases_locked();
     llrawproc_gpu_recon_fill_backend_info(info);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
     return 1;
@@ -3363,7 +3363,7 @@ int llrpGpuPlaybackReconDrainCudaErrorsAtTeardown(int wait_ms)
         if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return -1;   /* r16 (pass 28 A6 sibling) */
         Sleep(1);
     }
-    if(llrpGpuPlaybackReconWedged()) { pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); return -1; } llrawproc_gpu_recon_drain_deferred_releases_locked();   /* r17 (f117acbd:A2 sibling) */
+    llrawproc_gpu_recon_drain_deferred_releases_locked();
     llrawproc_gpu_stage_telemetry_take_leftovers(g, leftovers);
     llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
@@ -3393,7 +3393,7 @@ int llrpGpuPlaybackReconPreuploadFrame(uint64_t frame_id,
     int telemetry_entered = 0;
     int telemetry_pending = 0;
     const uint64_t frame_token = llrpGpuPlaybackReconFrameToken(frame_id);
-    if(llrpGpuCudaSuppressed()) return 0;
+    if(llrpGpuCudaSuppressed() || llrpGpuPlaybackReconWedged()) return 0;   /* r17 (adversary 43ca31af:A1): no fresh CUDA upload in a wedged session */
     if(!llrawproc_env_truthy_value(
            getenv("MLVAPP_GPU_PLAYBACK_RECON_ASYNC_H2D"))
      || !raw_input_bayer14
@@ -3431,7 +3431,7 @@ int llrpGpuPlaybackReconPreuploadFrame(uint64_t frame_id,
     /* GPU-DEVICE-LOSS-SELF-HEAL-1 r6: the flag is read again once the lock (or
      * the bypass claim) is held: a loss delivered since the check above stops
      * this upload too. */
-    suppressed = llrpGpuCudaSuppressed();
+    suppressed = llrpGpuCudaSuppressed() || llrpGpuPlaybackReconWedged();   /* r17 (43ca31af:A1): the wedge is read again under the lock or claim */
     if(!suppressed
      && g->backend
      && g->clip_configured
