@@ -3913,7 +3913,7 @@ static int dng_append_writer_token(int fd, unsigned char * token, long long * to
  * r16 (adversary 9b682a88 A2): "3 s in all" counted only the 300 sleeps, so the time of each flock call and each late
  * wake-up came on top. Now the 3 s budget is read on the monotonic clock (dngRetryWithinBudget): a sleep never runs
  * past it, no try starts later than one late wake-up after it, and the wait ends within 3 s plus one LOCK_NB call and
- * one late wake-up. */
+ * one late wake-up. The last sleep is followed by its LOCK_NB try (the budget bounds the waiting: dng.h). */
 #define DNG_LOCK_STEP_NS 10000000LL
 #define DNG_LOCK_BUDGET_NS 3000000000LL
 static int dng_lock_try(void * ctx)
@@ -4542,7 +4542,8 @@ static int dng_name_identity(const char * path, unsigned long long * id_volume, 
  * r16 (adversary 9b682a88 A2 sibling): "226 ms in all, never more" counted only the waits asked for; Sleep wakes on the
  * system timer tick (often 15.6 ms), so the 7 waits took longer, and each try's own time came on top. Now the 226 ms are
  * read on the monotonic clock (dngRetryWait): a wait is cut to what is left, none starts once they are spent, and the
- * retries end within 226 ms plus one try and one late wake-up. */
+ * retries end within 226 ms plus one try and one late wake-up. Every wait is followed by its try, the last one too: on an
+ * exact clock the eighth try starts at 226 ms, as in r9 (dng.h: the budget bounds the waiting, not the last try). */
 #if defined(_WIN32) || defined(__WIN32)
 static const DWORD dng_remove_retry_wait_ms[7] = { 2, 4, 8, 16, 32, 64, 100 };
 #define DNG_REMOVE_RETRY_BUDGET_NS 226000000LL

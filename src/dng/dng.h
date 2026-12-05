@@ -256,7 +256,10 @@ int dngPublishedFinalProofOutcome(int number_same, int bytes_same, int attrs_sam
  * read still ends the loop once the sleeps reach the budget. Sleeps on `sleep_ns` and returns 0, or -1 without sleeping.
  * dngRetryWithinBudget: tries `try_once` (1 done, 0 busy: again, -1 refused for good) until it answers 1 (returns 1),
  * -1 (returns 0), or the budget is spent (returns 0). Bound: no try starts later than the budget plus one late wake-up,
- * and the loop returns within the budget plus one try plus one late wake-up. */
+ * and the loop returns within the budget plus one try plus one late wake-up.
+ * The budget bounds the WAITING, not the last try: every wait is followed by a try, the last wait included (a wait with
+ * no try after it would be wasted time), so the last try starts as the budget runs out (on an exact clock at the budget
+ * itself, as the r9 removal backoff's eighth try did at 226 ms), and after it no wait and no try start. */
 long long dngRetryWaitNs(long long elapsed_ns, long long step_ns, long long budget_ns);
 int dngRetryWait(long long started_ns, long long * slept_ns, long long step_ns, long long budget_ns,
                  long long (*now_ns)(void * ctx), void (*sleep_ns)(void * ctx, long long ns), void * ctx);

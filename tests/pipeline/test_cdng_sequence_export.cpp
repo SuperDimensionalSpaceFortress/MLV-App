@@ -1714,6 +1714,8 @@ struct RetrySim
     long long maxAsk = 0;
     int tries = 0;
     bool stuckClock = false;
+    long long budgetMark = 1LL << 62; /* tries that start at or after this are counted */
+    int triesAtOrAfterMark = 0;
 };
 static const long long kRetrySimNever = 1LL << 62;
 static long long retrySimNow(void *ctx)
@@ -1735,6 +1737,7 @@ static int retrySimTry(void *ctx)
     s->tries++;
     s->lastTryStart = start;
     if( start > s->maxTryStart ) s->maxTryStart = start;
+    if( start >= s->budgetMark ) s->triesAtOrAfterMark++;
     s->now += s->tryNs;
     return start >= s->freeAt ? 1 : 0;
 }
@@ -1791,15 +1794,28 @@ TEST(CdngSequenceExport, ALockWaitEndsWithinItsBudgetForEveryTryTimeAndLateWakeU
                 s.tryNs = tryNs;
                 s.lateNs = lateNs;
                 s.freeAt = freeAt > 4000 * ms ? kRetrySimNever : freeAt;
+                s.budgetMark = budget;
                 const int granted = dngRetryWithinBudget(retrySimTry, step, budget, retrySimNow, retrySimSleep, &s);
                 ASSERT_TRUE(s.now <= budget + lateNs + tryNs);
                 ASSERT_TRUE(s.maxTryStart <= budget + lateNs);
+                /* r16 (adversary 4d2b64fd A1): at most ONE try starts once the budget is spent, and it is the last */
+                ASSERT_TRUE(s.triesAtOrAfterMark <= 1);
+                if( s.triesAtOrAfterMark == 1 ) ASSERT_TRUE(s.lastTryStart >= budget);
                 ASSERT_TRUE(s.maxAsk <= step);
                 ASSERT_EQ(s.lastTryStart >= s.freeAt ? 1 : 0, granted);
                 if( s.freeAt <= budget - tryNs ) ASSERT_EQ(1, granted);
                 ++points;
             }
     ASSERT_EQ(10 * 5 * 162, points);
+    /* r16 (adversary 4d2b64fd A1, by design, dng.h): on an exact clock with instant tries the last of the 300 sleeps
+     * ends at the budget and is followed by its try, at 3 s itself; nothing starts after it */
+    RetrySim exact;
+    exact.freeAt = kRetrySimNever;
+    ASSERT_EQ(0, dngRetryWithinBudget(retrySimTry, step, budget, retrySimNow, retrySimSleep, &exact));
+    ASSERT_EQ(301, exact.tries);
+    ASSERT_EQ(budget, exact.lastTryStart);
+    ASSERT_EQ(budget, exact.now);
+    ASSERT_EQ(budget, exact.asked);
 }
 
 /* r16 (A2) control: a clock that stands still (or cannot be read) still ends the wait, once the sleeps asked for reach
@@ -1836,10 +1852,13 @@ TEST(CdngSequenceExport, ARemovalBackoffEndsWithinItsBudgetForEveryTryTimeAndLat
                 s.tryNs = tryNs;
                 s.lateNs = lateNs;
                 s.freeAt = freeAt > 400 * ms ? kRetrySimNever : freeAt;
+                s.budgetMark = budget;
                 const int left = retrySimRemovalLoop(s);
                 ASSERT_TRUE(s.tries <= 8);
                 ASSERT_TRUE(s.now <= budget + lateNs + tryNs);
                 ASSERT_TRUE(s.maxTryStart <= budget + lateNs);
+                ASSERT_TRUE(s.triesAtOrAfterMark <= 1);
+                if( s.triesAtOrAfterMark == 1 ) ASSERT_TRUE(s.lastTryStart >= budget);
                 ASSERT_EQ(s.lastTryStart >= s.freeAt ? 0 : 1, left);
                 if( s.freeAt <= 30 * ms ) ASSERT_EQ(0, left);
                 ++points;
@@ -1851,6 +1870,7 @@ TEST(CdngSequenceExport, ARemovalBackoffEndsWithinItsBudgetForEveryTryTimeAndLat
     ASSERT_EQ(8, exact.tries);
     ASSERT_EQ(226 * ms, exact.asked);
     ASSERT_EQ(100 * ms, exact.maxAsk);
+    ASSERT_EQ(226 * ms, exact.lastTryStart); /* the eighth try at 226 ms, as in r9 (adversary 4d2b64fd A1: by design) */
 }
 
 #ifndef Q_OS_WIN
