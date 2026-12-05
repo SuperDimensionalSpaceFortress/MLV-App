@@ -562,12 +562,15 @@ void AudioPlayback::syncAndPlay( int frame, double presentWallMs, bool watch )
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A2/A3 on 2e678116): every posted sync gets a ticket; the worker publishes
     // it once the content was handed over (never for a failed, stale or dropped sync)
     const quint64 ticket = m_syncPostedTicket.fetch_add( 1 ) + 1;
-    post( [this, frame, presentWallMs, session, ticket, watch]()
+    // r9 (sol adversary pass 20 A1 on 66f8f2e6): the Play this sync belongs to, read here on the GUI thread after its Play's
+    // clearStartReport(): the worker's store of its report is dropped once a later Play has cleared the slot
+    const std::uint64_t reportEpoch = m_report.epoch();
+    post( [this, frame, presentWallMs, session, ticket, watch, reportEpoch]()
     {
         // r2 (adversary A1 on 2a06342c): the ticket lands only when THIS sync handed its content over (its report), never
         // on the engine's playing state (a failed re-open used to keep it from the sync before)
         StartReport report;
-        syncAndPlayNow( frame, presentWallMs, session, ticket, watch, &report );
+        syncAndPlayNow( frame, presentWallMs, session, ticket, watch, reportEpoch, &report );
         noteSyncOutcome( ticket, watch, report.handedOver && m_session.isCurrent( session ), report );
     } );
 }
@@ -638,7 +641,7 @@ AudioPlayback::LandedSync AudioPlayback::landedSync() const
 }
 
 void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 session, quint64 ticket, bool watch,
-                                    StartReport *out )
+                                    std::uint64_t reportEpoch, StartReport *out )
 {
     if( !m_audioEngineInitialized || !m_pEngine ) return;
     if( !m_session.isCurrent( session ) ) return;   // stopped since it was posted: no blip
@@ -647,7 +650,7 @@ void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 ses
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A6 on 5a8f73b3, A3 on 2a06342c): a stop() posted while this sync's open or
     // resume blocked (Drop Frame toggled off, Play off) wins the handover: the session check and the gate open are one
     // step, and the stop's invalidate() waits for a handover already in progress.
-    const StartReport report = m_pEngine->syncCommit( frame, presentWallMs, [this, session, ticket, watch]( auto &&handOver )
+    StartReport report = m_pEngine->syncCommit( frame, presentWallMs, [this, session, ticket, watch]( auto &&handOver )
     {
         return m_session.runIfCurrent( session, [&]()
         {
@@ -663,6 +666,7 @@ void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 ses
         qInfo().noquote() << QStringLiteral( "AudioPlayback: held sink unhealthy (%1); re-opened in %2 ms" )
                                  .arg( QString::fromLatin1( report.health ) )
                                  .arg( report.reopenMs, 0, 'f', 3 );
+    report.epoch = reportEpoch;   // r9 (pass 20 A1): the slot drops it once a later Play has cleared
     storeReport( report );
     if( out ) *out = report;
 }
@@ -679,6 +683,7 @@ void AudioPlayback::noteLegacyStart( int syncFrame, int displayFrame )
     // the frames the sync position is ahead of the presented one
     if( m_mlvFrameRate > 0.0 )
         report.avOffsetEstMs = ( syncFrame - displayFrame ) * 1000.0 / m_mlvFrameRate;
+    report.epoch = m_report.epoch();   // r9 (pass 20 A1): this Play's (the GUI thread cleared it at the Play)
     // r7 (adversary pass 16 A2 on 80f4a523): the GUI thread waits at most kReportWaitMs (the report is a diagnostic)
     if( !m_reportMutex.tryLock( kReportWaitMs ) ) return;
     m_report.store( report );

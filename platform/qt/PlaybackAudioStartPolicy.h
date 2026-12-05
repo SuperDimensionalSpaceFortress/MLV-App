@@ -138,6 +138,8 @@ struct StartReport
     // r3 (adversary pass 6 A1 on b881e24b): how late the kept gate open was after the clock read that positioned its content
     // (a worker descheduled before every open up to the attempt cap): the content plays that much behind the anchor's clock
     double contentLagMs = 0.0;
+    // r9 (sol adversary pass 20 A1 on 66f8f2e6): the FirstReportSlot epoch the sync was posted in (its Play)
+    std::uint64_t epoch = 0;
 };
 
 /*! What the engine drives: AudioPlayback adapts QAudioSink and the gate, the tests a simulated sink. Every call is
@@ -538,9 +540,12 @@ public:
     /*! r7 (adversary pass 16 A2 on 80f4a523): the AUDIO WORKER watches a resync's ticket, under the lock it notes the ticket
      *  with (the GUI never takes the report lock to watch); a ticket the GUI released before the worker reached it is not
      *  watched (release() left a marker for it). */
+    /*! r9 (sol adversary pass 20 A2 on 66f8f2e6): the worker watches a ticket before its FIRST note; a ticket already noted (a
+     *  late-open retry commits again after the GUI may have released it) is never watched again, so no watch outlives its
+     *  release and retries never grow the list. Tickets are noted in order, so every ticket up to m_newest is noted. */
     void watch( std::uint64_t ticket )
     {
-        if( ticket == 0 ) return;
+        if( ticket == 0 || ticket <= m_newest ) return;
         for( std::size_t i = 0; i < m_releasedUnnoted.size(); ++i )
         {
             if( m_releasedUnnoted[i] != ticket ) continue;
@@ -552,12 +557,7 @@ public:
         // r3 fix iteration 2 (advisory pass 6 A7 / 7 A8 / 8 A6): never evicted; the caller releases every ticket it watches
         Watched w;
         w.ticket = ticket;
-        w.outcome = Outcome::Pending;
-        if( ticket <= m_newest )
-        {
-            const Slot &slot = m_slots[ticket % kCapacity];
-            w.outcome = slot.ticket == ticket && slot.landed ? Outcome::Landed : Outcome::NotLanded;
-        }
+        w.outcome = Outcome::Pending;   // not noted yet (r9 pass 20 A2: a noted ticket returned above)
         m_watched.push_back( w );
     }
     void release( std::uint64_t ticket )
@@ -615,15 +615,21 @@ private:
 
 /*! r7 (adversary pass 16 A2 siblings): the Play's start report (its FIRST audio start; later re-syncs keep it). store() and
  *  read() run under the report lock; requestClear() takes no lock at all (the GUI's Play), and the next store or read applies
- *  it first, so the new Play's first start is the one kept. */
+ *  it first, so the new Play's first start is the one kept.
+ *  r9 (sol adversary pass 20 A1 on 66f8f2e6): a clear starts a new epoch, and each report carries the epoch() its sync was
+ *  posted in (Report::epoch). A store from an earlier epoch (a worker descheduled inside the lock across a Pause and the next
+ *  Play) is dropped; a clear that lands after a store's check is applied by the next store or read, so an earlier Play's
+ *  report never outlives the new Play's clear. */
 template <typename Report>
 class FirstReportSlot
 {
 public:
-    void requestClear() { m_clearPending.store( true ); }
+    std::uint64_t epoch() const { return m_epoch.load(); }
+    void requestClear() { m_epoch.fetch_add( 1 ); }
     void store( const Report &report )
     {
         applyClear();
+        if( report.epoch != m_appliedEpoch ) return;   // an earlier Play's late store
         if( !m_report.valid ) m_report = report;
     }
     Report read()
@@ -635,9 +641,13 @@ public:
 private:
     void applyClear()
     {
-        if( m_clearPending.exchange( false ) ) m_report = Report();
+        const std::uint64_t now = m_epoch.load();
+        if( now == m_appliedEpoch ) return;
+        m_report = Report();
+        m_appliedEpoch = now;
     }
-    std::atomic<bool> m_clearPending { false };
+    std::atomic<std::uint64_t> m_epoch { 0 };
+    std::uint64_t m_appliedEpoch = 0;   // under the report lock
     Report m_report;
 };
 
