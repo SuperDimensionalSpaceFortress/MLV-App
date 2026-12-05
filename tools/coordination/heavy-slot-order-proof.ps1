@@ -9,49 +9,41 @@
 
     HEAVY_SLOT_ORDER_PROOF verdict=<ahead|ORDER_UNOBSERVED|unknown> ticket=<id> older_shared_queued=<n> reason=<why>
 
-  The ledger has NO enqueue event, so precedence is judged from two clocks that are kept apart (r9, pass 9 A1-A3, pass 10 A1-A3):
-    ORDER  = the physical append order of the admit lines (a line is appended at the moment its ticket is admitted);
-    TIME   = bounds on each ticket's enqueue and slot-acquire instants. Only bounds that follow from heavy-slot's own code are used (no
-             assumed duration for sampling or settling, and not waitedMs as a LOWER bound: heavy-slot reads it after the acquire, so it can
-             include time after the acquire, pass 11 A1). heavy-slot creates the id, THEN enqueues, then acquires, settles and samples, so
-               enqueue >= the stamp at the start of the id (yyyyMMddTHHmmssfffZ-...)        [a lower bound, never the enqueue itself]
-               acquire >= enqueue >= id stamp
-               acquire <= at - settleMs              (sampling and the ledger write come after the acquire)
-               enqueue <= at - settleMs - waitedMs   (the wait clock starts after the enqueue and is read before the settle)
-             Every bound taken from an `at` stamp is widened by 1 s, the tolerance for a wall clock stepped between two readings, so a
-             crossing of up to that size cannot decide a verdict (pass 11 A2). A line with waitedMs or settleMs ABSENT has only enqueue <= at and
-             acquire <= at, so whatever depends on it is unknown; a line whose waitedMs or settleMs is PRESENT but not a number of 0 .. 31 days
-             is contradictory-timing (r15, pass 16 A3), as is a root admit whose ticket or class is absent, null or not a string (A1).
-             r16: that holds on ANY admit line (an unusable line that is not the stage's or a rival's makes the verdict unknown too), the
-             range is judged on the literal's effective magnitude, and a class is read in any letter case, as heavy-slot reads it; a line
-             that is not the stage's and names none of heavy-slot's three classes is unknown.
-  A shared ticket under 60 min old (by id stamp, which can only overstate its age) at the stage's admit is a COMPETITOR. It is OLDER when its
-  enqueue upper bound is before the stage's id stamp, and YOUNGER when its id stamp is after the stage's enqueue upper bound; any other pair
-  is UNORDERED. Bounds that contradict each other (an `at` before the ticket's own id, a lower bound above an upper bound) are unknown.
+  PRECEDENCE CONTRACT (HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1; #931 pass 9 A1-A3, pass 12 A1): the order is decided from ROOT `event`
+  lines `enqueue` and `admit` in physical APPEND ORDER and from nothing else. No clock decides an order: not an `at` stamp, not the id
+  stamp (yyyyMMddTHHmmssfffZ-...), not waitedMs or settleMs, and no file time (the queue directory is never read).
+    admit   heavy-slot appends a ticket's admit line after it acquires the slot and before the child starts, and releases only after the
+            child exits (heavy-slot.ps1 :723), so in a one-slot domain admit-line append order IS acquire order.
+    enqueue an `enqueue` line appended inside the state lock that writes queue\<ticket>.json is enqueue order. heavy-slot does NOT write
+            it yet (producer card HEAVY-SLOT-LEDGER-ENQUEUE-EVENT-1); until it does, every stage that has a candidate reads unknown
+            reason=stage-enqueue-event-missing, which is exact, never a guess. Its `at` is never read, only its position. The event must be
+            the exact literal (another letter case: ledger-line-N-event-not-exact) and its ticket a non-blank string
+            (enqueue-line-N-ticket-missing|not-a-string|blank).
+  CANDIDATE = a shared admission (class `shared` in any letter case, as heavy-slot reads --class; any id; any age) appended AFTER the stage's
+  admit line: it acquired after the stage. A shared admission appended BEFORE it acquired first and was not passed (pass 9 A2).
+  WITNESS   = a candidate whose single enqueue line precedes the stage's single enqueue line: it was queued when the stage was admitted
+  (pass 12 A1: a candidate enqueued after the stage's enqueue is no witness).
   SLOT DOMAIN (pass 11 A3): a ticket under HEAVY_SLOT_COUNT > 1 can hold another slot beside an exclusive-short ticket, and the admit line
-  carries no slot count. `ahead` therefore also needs the stage's and the competitor's own receipt (<ledger dir>\receipts\<ticket>.json, or
+  carries no slot count. `ahead` therefore also needs the stage's and each witness's own receipt (<ledger dir>\receipts\<ticket>.json, or
   held\<ticket>.json while it runs) to name the same slotName with slotCount 1; without them the verdict is unknown.
 
-  ahead            exit 0: a competitor the bounds INDICATE older, in the stage's one-slot domain, was appended AFTER the stage's admit line, so
-                   it was probably still queued when the stage was admitted. ahead is HEURISTIC, not a proof, until
-                   HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1 lands: pass 12 A1 is a false ahead when the shared rival enqueued after the
-                   stage's admit (the ledger carries no exact enqueue stamp).
-  ORDER_UNOBSERVED exit 3: every competitor was proved younger, or proved to hold the slot already (acquire upper bound at or before the
-                   stage's id stamp), or there is none. Never a success.
-  unknown          exit 4: ledger missing or unreadable or holding unusable numbers, a non-empty ledger line that is not one JSON object (the
-                   reason names the line; only a ROOT `event` of `admit` is an admission, r12), no admit line for the ticket, a duplicate admit
-                   line (for the stage or for any competitor, at any spacing), a young admit line whose `at` is unusable (unusable-stamp), a receipt that is not ONE object naming the ticket it is the
-                   receipt for (receipt-not-one-object / receipt-ticket-missing / receipt-ticket-mismatch), an
-                   admit class other than exclusive-short, an unordered competitor, contradictory timing on a line, an `at` stamp that steps
-                   back in append order on ANY admit line (any class, age or id) from the first to the last line the verdict reads, stage and
-                   rivals (a clock stepped back: contradictory-chronology; an unusable `at` there is unusable-stamp; r17), a domain
-                   that is unverified or mixed, or an older shared ticket appended BEFORE the stage. Never read as ahead.
-  `not-ahead` is retired (pass 11 A1): to prove an older shared ticket was still QUEUED when the stage enqueued, the ledger would need its
-  acquire time from below, and the admit line has none (waitedMs is read after the acquire). That case now prints unknown
-  reason=older-shared-admitted-first-queue-state-unprovable, exit 4, which is as much a failure as not-ahead was.
-  Everything above is a HEURISTIC read of bounds (not a proof: pass 12 A1), so a real ledger with few usable fields reads unknown more often than a guess would; the exact
-  enqueue and acquire instants that would tighten it (they are in heavy-slot's own receipts) are HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1
-  (QUEUED, P2), which is the successor for a pair these bounds cannot order.
+  ahead            exit 0: at least one witness, in the stage's one-slot domain. Exact under the contract above, not a heuristic.
+  ORDER_UNOBSERVED exit 3: no candidate, or no candidate is a witness. Never a success.
+  unknown          exit 4: the events cannot decide. A candidate exists but the stage's or a candidate's enqueue line is missing
+                   (stage-enqueue-event-missing, competitor-enqueue-event-missing), duplicated (duplicate-enqueue-line-for-ticket|competitor)
+                   or appended after its own admit (stage-enqueue-after-admit, competitor-enqueue-after-admit); a duplicate admit line (stage
+                   or competitor, at any spacing); no admit line for the ticket; an admit class other than exclusive-short; a domain that is
+                   unverified or mixed; a receipt that is not ONE object naming its own ticket (receipt-not-one-object / receipt-ticket-missing
+                   / receipt-ticket-mismatch); the ledger missing, unreadable, or a non-empty line that is not one JSON object (only a ROOT
+                   `event` is read, r12); a root admit whose ticket or class is absent, null, not a string or blank, or that is not the
+                   stage's and names none of heavy-slot's classes (shared, exclusive-short, exclusive; any letter case).
+                   INTEGRITY VETOES that read a clock remain, and each can only END the run as unknown, never produce ahead or
+                   ORDER_UNOBSERVED: a waitedMs/settleMs present but not a number of 0 .. 31 days, or bounds that cross
+                   (contradictory-timing, on ANY admit line); an `at` that steps back in append order between the first and last line read
+                   (contradictory-chronology); an unusable `at` there or on a young line (unusable-stamp); a stage admitted before its own id
+                   (stage-admitted-before-its-own-id). Every bound taken from an `at` stamp is widened by a 1 s clock tolerance.
+  The admit line's waitedMs is the wait, not the order, and its class is the class the ticket ASKED for. `not-ahead` is retired (pass 11 A1);
+  the bounds reason older-shared-admitted-first-queue-state-unprovable is retired with the clock decision it came from.
 #>
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$LedgerPath, [Parameter(Mandatory)][string]$TicketId)

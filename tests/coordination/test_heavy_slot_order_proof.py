@@ -135,6 +135,10 @@ def test_order_unobserved_when_nothing_older_was_queued_and_it_is_never_a_succes
 @needs_pwsh
 @pytest.mark.parametrize("name, enq_min, admit_min, klass", [
     ("older-shared-admitted-before-the-stage-enqueued", -10, -1, "shared"),
+    # ENQUEUE-BOUNDS-1: this row's base input (-60, 5) is a ticket the stage passed, so it now reads ahead and lives in
+    # test_enqueue_bounds_age_is_a_clock_so_a_60_min_old_shared_ticket_passed_by_the_stage_is_still_ahead; the 60-min-old ticket that
+    # does not prove an order under both contracts is the one admitted before the stage.
+    ("older-shared-already-60-min-old-at-the-stage-admit", -60, -1, "shared"),
     ("younger-shared-admitted-after-the-stage", 0.5, 6, "shared"),
     ("older-exclusive-short-is-not-a-shared-ticket", -10, 5, "exclusive-short"),
 ])
@@ -920,11 +924,26 @@ def _three_receipts(tmp_path: Path) -> None:
 def test_r16_f2_the_opus_repro_a_shared_ticket_logged_in_another_case_is_a_competitor(tmp_path, klass) -> None:
     # Opus's three lines: an older young `Shared` ticket admitted before the stage, the stage, then the ordinary shared rival. As `shared` it is
     # unordered (unknown/4); r15 dropped `Shared` from the competitor set and printed ahead/0.
+    # ENQUEUE-BOUNDS-1: a shared admission appended BEFORE the stage's admit acquired first and is no competitor under the event contract, so
+    # the row now appends the `Shared` line AFTER the stage (at 12:05, as its control does) with no enqueue event of its own: counted as a
+    # competitor it reads unknown competitor-enqueue-event-missing; dropped (r15's defect) the rival R12_R would witness ahead/0.
+    _three_receipts(tmp_path)
+    later = R16_SHARED_FIRST.replace('"class":"Shared"', '"class":"%s"' % klass).replace("12:00:30.0000000Z", "12:05:00.0000000Z")
+    verdict, code, fields = _run(tmp_path, [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R, later], R12_S_ID, receipts=False)
+    assert (verdict, code) == ("unknown", 4), fields
+    assert fields["reason"] == "competitor-enqueue-event-missing", fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("klass", ["shared", "Shared", "SHARED", "sHaReD"])
+def test_r16_f2_the_literal_opus_lines_read_the_same_in_every_case_under_the_event_contract(tmp_path, klass) -> None:
+    # ENQUEUE-BOUNDS-1 contract change: Opus's literal three lines (with enqueue events in id order). The first shared ticket's admit precedes
+    # the stage's, so it acquired first and was not passed; the rival R12_R, enqueued before the stage and admitted after it, is the witness.
+    # The verdict must not depend on the letter case the first line's class was logged in.
     _three_receipts(tmp_path)
     first = R16_SHARED_FIRST.replace('"class":"Shared"', '"class":"%s"' % klass)
     verdict, code, fields = _run(tmp_path, [first, R12_S, R12_R], R12_S_ID, receipts=False)
-    assert (verdict, code) == ("unknown", 4), fields
-    assert "unprovable" in fields["reason"], fields
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
 
 
 @needs_pwsh
