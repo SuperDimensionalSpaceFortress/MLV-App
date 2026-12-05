@@ -5144,9 +5144,10 @@ function Initialize-AttrCudaProcessJobNative {
     # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4: the native half of the export's job object. ONE Add-Type per process under a fixed, versioned type name; C# 5 only. The job handle is a SafeHandle
     # and never crosses into PowerShell as a number. No limit is set on the job: nothing is killed when it closes, and no process can break away from it.
     # r10 (adversary pass 13 A1 / pass 14 A1 on 97351d0a): ListedPids takes the caller's spent check and reads it after its allocation, right before QueryInformationJobObject; no check at
-    # all (null) or one that reads spent returns null and starts no read. A changed definition, so a new type name (ProcessJobNative2).
-    if ('AttrCudaWin32.ProcessJobNative2' -as [type]) { return }
-    Add-Type -Namespace AttrCudaWin32 -Name ProcessJobNative2 -ErrorAction Stop -MemberDefinition (@(
+    # all (null) or one that reads spent returns null and starts no read. A changed definition, so a new type name (the r10 one).
+    # r11 (adversary pass 15 A2 on 5f2be8bb): Contains takes the same spent check, read right before IsProcessInJob (null when spent). A changed definition: ProcessJobNative3.
+    if ('AttrCudaWin32.ProcessJobNative3' -as [type]) { return }
+    Add-Type -Namespace AttrCudaWin32 -Name ProcessJobNative3 -ErrorAction Stop -MemberDefinition (@(
             'public sealed class JobHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid {',
             '    private JobHandle() : base(true) {}',
             '    protected override bool ReleaseHandle() { return CloseHandle(handle); }',
@@ -5171,9 +5172,13 @@ function Initialize-AttrCudaProcessJobNative {
             '    return false;',
             '}',
             # the answer is true only when the kernel says the process is in the job; a call that fails answers false
-            'public static bool Contains(JobHandle h, SafeHandle process) {',
+            # r11 (adversary pass 15 A2 on 5f2be8bb): the caller's spent check is read here, right before IsProcessInJob; no check at all (null) or one that reads spent answers null and
+            # starts no read
+            'public static bool? Contains(JobHandle h, SafeHandle process, Func<bool> spent) {',
             '    bool inside;',
+            '    if (spent == null) { return null; }',
             '    if (h == null || h.IsClosed || h.IsInvalid || process == null || process.IsClosed || process.IsInvalid) { return false; }',
+            '    if (spent()) { return null; }',
             '    return IsProcessInJob(process, h, out inside) && inside;',
             '}',
             # the process ids of the job (and of any job nested in it); null when the list cannot be read whole
@@ -5214,11 +5219,11 @@ function Enter-AttrCudaProcessJob {
     try {
         Initialize-AttrCudaProcessJobNative
         $err = 0
-        $h = [AttrCudaWin32.ProcessJobNative2]::Create([ref]$err)
+        $h = [AttrCudaWin32.ProcessJobNative3]::Create([ref]$err)
         if ($null -eq $h) { throw [System.InvalidOperationException]::new("create error=$err") }
-        if (-not [AttrCudaWin32.ProcessJobNative2]::AssignSelf($h, [ref]$err)) { throw [System.InvalidOperationException]::new("assign error=$err") }
+        if (-not [AttrCudaWin32.ProcessJobNative3]::AssignSelf($h, [ref]$err)) { throw [System.InvalidOperationException]::new("assign error=$err") }
         $assigned = $true
-        $listed = @(if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative2]::ListedPids($h, [Func[bool]]{ $false }) })
+        $listed = @(if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative3]::ListedPids($h, [Func[bool]]{ $false }) })
         if ($listed.Count -ne 1 -or -not ($listed[0] -is [long]) -or $listed[0] -ne [int64]$PID) { throw [System.InvalidOperationException]::new('the new job does not list this process alone') }
         [pscustomobject]@{ ok = $true; assigned = $true; error = $null; closed = $false; selfPid = [int64]$PID; handle = $h }
     } catch {
@@ -5250,14 +5255,17 @@ function Wait-AttrCudaProcessJobEmpty {
         # r6 (adversary A1 on 1c6031d9): the clock is read before EVERY job read, so no read starts once -WaitMs is spent (a zero allowance reads nothing; a read that started inside the
         # bound and ended past it is still not believed, below)
         if ($watch.Elapsed.TotalMilliseconds -ge $WaitMs) { return (& $answer $false @() 'deadline-exceeded') }
-        $rootRead = @(try { if ($null -ne $RootInJob) { & $RootInJob } else { [AttrCudaWin32.ProcessJobNative2]::Contains($jobHandle, $RootHandle) } } catch { 'unreadable' })
         # r10 (adversary pass 13 A1 / pass 14 A1): the job list reads this same bound again inside ListedPids, after its allocation and right before QueryInformationJobObject
+        # r11 (adversary pass 15 A2 on 5f2be8bb): and the root's membership read reads it inside Contains, right before IsProcessInJob (the managed gap after the guard above started
+        # that read past the bound); a null answer read past the bound is the deadline, not a root outside the job
         $jobSpent = [Func[bool]]{ $watch.Elapsed.TotalMilliseconds -ge $WaitMs }
+        $rootRead = @(try { if ($null -ne $RootInJob) { & $RootInJob } else { [AttrCudaWin32.ProcessJobNative3]::Contains($jobHandle, $RootHandle, $jobSpent) } } catch { 'unreadable' })
+        if ($rootRead.Count -eq 1 -and $null -eq $rootRead[0] -and $watch.Elapsed.TotalMilliseconds -ge $WaitMs) { return (& $answer $false @() 'deadline-exceeded') }
         if ($rootRead.Count -ne 1 -or -not ($rootRead[0] -is [bool]) -or -not $rootRead[0]) { return (& $answer $false @() 'root-not-in-job') }
         $left = @()
         while ($true) {
             if ($watch.Elapsed.TotalMilliseconds -ge $WaitMs) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
-            $listed = @(try { if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative2]::ListedPids($jobHandle, $jobSpent) } } catch { 'unreadable' })
+            $listed = @(try { if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative3]::ListedPids($jobHandle, $jobSpent) } } catch { 'unreadable' })
             # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on e3b0392f): a read that ended at exactly the bound left no allowance, so it is late too (was -gt)
             $late = $watch.Elapsed.TotalMilliseconds -ge $WaitMs
             $readable = ($listed.Count -gt 0) -and (@($listed | Where-Object { -not ($_ -is [long]) }).Count -eq 0) -and (@($listed | Where-Object { $_ -is [long] -and $_ -eq [int64]$PID }).Count -eq 1)

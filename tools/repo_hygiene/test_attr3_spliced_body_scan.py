@@ -385,17 +385,18 @@ _allow("Initialize-AttrCudaProcessJobNative",
        ("R1", "Add-Type", 1))
 _allow("Enter-AttrCudaProcessJob",
        "creates one unnamed job with no limits and puts this process in it, then reads the job's own process list; no file, no registry, no process started or stopped",
-       ("R4", "AttrCudaWin32.ProcessJobNative2::Create", 1), ("R4", "AttrCudaWin32.ProcessJobNative2::AssignSelf", 1), ("R4", "AttrCudaWin32.ProcessJobNative2::ListedPids", 1))
+       ("R4", "AttrCudaWin32.ProcessJobNative3::Create", 1), ("R4", "AttrCudaWin32.ProcessJobNative3::AssignSelf", 1), ("R4", "AttrCudaWin32.ProcessJobNative3::ListedPids", 1))
 # r10 (adversary pass 14 A2 on 97351d0a): Enter's first list may come from the test-only -ReadPids seam (a stand-in for ListedPids); production passes none.
 _allow("Enter-AttrCudaProcessJob",
        "test-only seam: runs the caller's -ReadPids block (a stand-in for the job's process list) only when a test passed one; production passes none and reads ListedPids",
        ("R3", "& $ReadPids", 1))
 _allow("Wait-AttrCudaProcessJobEmpty",
        "reads whether the root is in the job and which processes the job lists, or a test seam's stand-in for either, and calls the pure $answer builder; sleeps between reads",
-       ("R4", "AttrCudaWin32.ProcessJobNative2::Contains", 1), ("R4", "AttrCudaWin32.ProcessJobNative2::ListedPids", 1), ("R3", "& $ReadPids", 1), ("R3", "& $RootInJob", 1),
-       ("R3", "& $answer", 10), ("R4", "System.Threading.Thread::Sleep", 1))
+       ("R4", "AttrCudaWin32.ProcessJobNative3::Contains", 1), ("R4", "AttrCudaWin32.ProcessJobNative3::ListedPids", 1), ("R3", "& $ReadPids", 1), ("R3", "& $RootInJob", 1),
+       ("R3", "& $answer", 11), ("R4", "System.Threading.Thread::Sleep", 1))
 # r6 (adversary A1 on 1c6031d9): 9 $answer calls = the 7 above plus the two deadline returns read before a job read starts (before the membership read, and at the top of each list read).
 # r10 (adversary pass 13 A1 / pass 14 A1): 10 = the 9 plus the deadline return for a list ListedPids refused because its own spent check (read after its allocation) read spent.
+# r11 (adversary pass 15 A2 on 5f2be8bb): 11 = the 10 plus the deadline return for a membership read Contains refused because its own spent check read spent.
 _allow("Close-AttrCudaProcessJob", "sets the job record's own in-memory closed flag after disposing its handle; no file, process or registry access",
        ("R5", "$Job.closed", 1))
 # Open opens a SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION handle per listed pid (Open twice: the pin, and the reopen block that disposes at once), reads its creation FILETIME

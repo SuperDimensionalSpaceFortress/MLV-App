@@ -6236,14 +6236,14 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         read (after the allocation), under new type names (ProcessPinNative4, ProcessJobNative2). Property over every stop point k: nothing is read after the check that read spent."""
         got = self.snapshot_and_wait(
             "$null = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]4) = [int64[]]@(1) } -Elevated $false\n"
-            "$t4 = 'AttrCudaWin32.ProcessPinNative4' -as [type]; $j2 = $null; & (Get-Module AttrCudaArtifacts) { Initialize-AttrCudaProcessJobNative }; $j2 ='AttrCudaWin32.ProcessJobNative2' -as [type]\n"
+            "$t4 = 'AttrCudaWin32.ProcessPinNative4' -as [type]; $j2 = $null; & (Get-Module AttrCudaArtifacts) { Initialize-AttrCudaProcessJobNative }; $j2 ='AttrCudaWin32.ProcessJobNative3' -as [type]\n"
             "$o = [ordered]@{ pin = ($null -ne $t4); job = ($null -ne $j2) }\n"
             "if ($null -ne $j2) { $e = 0; $h = $j2::Create([ref]$e)\n"
             "  $global:c = 0; $o['jobNull'] = ($null -eq $j2::ListedPids($h, $null)); $o['jobSpent'] = @(($null -eq $j2::ListedPids($h, [Func[bool]]{ $global:c++; $true })), $global:c)\n"
             "  $global:c = 0; $r = $j2::ListedPids($h, [Func[bool]]{ $global:c++; $false }); $o['jobInTime'] = @(($null -ne $r), $global:c); $h.Dispose() }\n"
             "$o | ConvertTo-Json -Compress -Depth 5", timeout=180)
         self.assertTrue(got["pin"], f"the changed Names is a new type, ProcessPinNative4: {got}")
-        self.assertTrue(got["job"], f"the changed ListedPids is a new type, ProcessJobNative2: {got}")
+        self.assertTrue(got["job"], f"the changed ListedPids is a new type (ProcessJobNative2 in r10, ProcessJobNative3 since r11 A2): {got}")
         self.assertTrue(got["jobNull"], "no spent check at all reads nothing (fail closed)")
         self.assertEqual(got["jobSpent"], [True, 1], f"a check that reads spent starts no QueryInformationJobObject: {got}")
         self.assertEqual(got["jobInTime"], [True, 1], f"control: in time the empty job is read, after one check: {got}")
@@ -6509,11 +6509,11 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "try {\n"
             "  $job = Enter-AttrCudaProcessJob\n"
             "  $wrong = Wait-AttrCudaProcessJobEmpty -Job $job -RootHandle $before.SafeHandle -WaitMs 200\n"
-            "  $alone = [bool]$job.ok -and (@([AttrCudaWin32.ProcessJobNative2]::ListedPids($job.handle, [Func[bool]]{ $false })).Count -eq 1)\n"
+            "  $alone = [bool]$job.ok -and (@([AttrCudaWin32.ProcessJobNative3]::ListedPids($job.handle, [Func[bool]]{ $false })).Count -eq 1)\n"
             "  $root = & $mk 'cmd.exe /c start /b ping.exe -n 60 127.0.0.1 | Out-Null; Start-Sleep 60'\n"
             # the handle is opened first and the job is read again after it: a pid still listed then is this very process, and it cannot be reused while the object lives
-            "  $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt 30) { $orphans = @(foreach ($q in [AttrCudaWin32.ProcessJobNative2]::ListedPids($job.handle, [Func[bool]]{ $false })) { $p = Get-Process -Id ([int]$q) -ErrorAction SilentlyContinue; if ($null -ne $p -and $p.ProcessName -eq 'PING') { try { $null = $p.Handle; if (@([AttrCudaWin32.ProcessJobNative2]::ListedPids($job.handle, [Func[bool]]{ $false })) -contains $q) { $p } } catch { } } }); if ($orphans.Count -gt 0) { break }; Start-Sleep -Milliseconds 100 }\n"
-            "  $live = @([AttrCudaWin32.ProcessJobNative2]::ListedPids($job.handle, [Func[bool]]{ $false })); $outsideAlive = -not $outside.HasExited\n"
+            "  $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt 30) { $orphans = @(foreach ($q in [AttrCudaWin32.ProcessJobNative3]::ListedPids($job.handle, [Func[bool]]{ $false })) { $p = Get-Process -Id ([int]$q) -ErrorAction SilentlyContinue; if ($null -ne $p -and $p.ProcessName -eq 'PING') { try { $null = $p.Handle; if (@([AttrCudaWin32.ProcessJobNative3]::ListedPids($job.handle, [Func[bool]]{ $false })) -contains $q) { $p } } catch { } } }); if ($orphans.Count -gt 0) { break }; Start-Sleep -Milliseconds 100 }\n"
+            "  $live = @([AttrCudaWin32.ProcessJobNative3]::ListedPids($job.handle, [Func[bool]]{ $false })); $outsideAlive = -not $outside.HasExited\n"
             "  $root.Kill(); [void]$root.WaitForExit(5000)\n"
             "  $held = Wait-AttrCudaProcessJobEmpty -Job $job -RootHandle $root.SafeHandle -WaitMs 1500\n"
             "  foreach ($orphan in $orphans) { $orphan.Kill() }\n"

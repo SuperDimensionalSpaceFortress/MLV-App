@@ -2759,12 +2759,15 @@ function Invoke-VenueBoundedProcess {
         try { Close-AttrCudaProcessBaselinePins -Pins $script:VenueBaselinePins } catch { }
         $script:VenueBaselinePins = $null
         $script:VenueBaseline = $null
+        # r11 (adversary pass 15 A1 on 5f2be8bb): the 30 s cache clock starts BEFORE the listing, so the time the listing and the pins take counts as the listing's age (it started after
+        # both, and a 4 s call at 31.5 s reused a listing 30.5 s old). Stamped here and published once the set is in place.
+        $listingClock = [Diagnostics.Stopwatch]::StartNew()
         try { $script:VenueBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec 1 -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } catch { $script:VenueBaseline = $null }
         # r4: non-blocking; a later call can use it. r7 (adversary A4 on cebea179): never started once the listing has used the whole allowance (that call starts nothing)
         if ($censusClock.Elapsed.TotalMilliseconds -lt $TimeoutSec * 1000.0) { Start-VenuePinNativeCompile -InTime $callInTime }
         # EXPORT-KILL-BASELINE-HANDLE-PIN-1: the pins open right after the listing, before the root starts (no listing: a not-ok set, so the snapshot is the typed unknown)
         try { $script:VenueBaselinePins = Open-AttrCudaProcessBaselinePins -Baseline $script:VenueBaseline -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } catch { $script:VenueBaselinePins = $null }
-        $script:VenueBaselineClock = [Diagnostics.Stopwatch]::StartNew()
+        $script:VenueBaselineClock = $listingClock
         # r7 (adversary A3 on cebea179): a pin set refused only because the native type was still compiling is not kept as a fresh cache: the next call granted 5 s or more lists and pins
         # again (with the type then loaded), instead of reusing the failed set for 30 s
         # r8 (adversary A2 on d90e6920): nor is a set refused for lack of time ('deadline-exceeded', or any set not ok once this call's allowance is spent), nor a set that is missing: the
