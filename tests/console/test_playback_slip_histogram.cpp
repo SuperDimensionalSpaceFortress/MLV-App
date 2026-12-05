@@ -19,6 +19,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 using playback_slip::AdvancePath;
 using playback_slip::PresentSample;
@@ -2748,5 +2749,112 @@ TEST(PlaybackSlipHistogram, AValueUnderHalfANanosecondTimedNothing)
         if( playback_slip::presentSetupEffectiveMs( total ) != oracleMs ) ++mismatches;
         if( playback_slip::presentSetupEffectiveMs( part ) != oracleMs ) ++mismatches;
     }
+    ASSERT_EQ( 0, mismatches );
+}
+
+// r7 (CoS G5, ACK 7436752621): every sequence of length 1..6 over the six setup kinds (6^1 + ... + 6^6 = 55986 sessions;
+// the CoS ask is up to length 5, length 6 adds the window's far edge, ordinal 6) against a closed-form oracle written
+// from the rules, not from notePresentSetup's incremental counter:
+//   R1 the first REPORTED event of any kind (a phantom included) is the excluded legacy first, counted nowhere;
+//   R2 ordinal 1 is taken by the first reported, measured setup that reached its allocation (adopted, allocating,
+//      steady); nothing before it takes an ordinal (an unreported block or a pre-allocation report never does);
+//   R3 after ordinal 1 every measured block, reported or unreported, takes the next ordinal; a phantom never does;
+//   R4 a counted measured reported setup is startup iff its ordinal is 2..1+kPresentSetupStartupSamples and it did not
+//      allocate; every other one is steady.
+// Every measured block is 60 ms (over 50), so each counted one lands in exactly one of the two counters.
+enum class SeqKind { Phantom = 0, PreAllocation, Unreported, Adopted, Allocating, Steady, Count };
+
+static void noteSeqKind( SlipHistogram &h, SeqKind k, int frame )
+{
+    switch( k )
+    {
+    case SeqKind::Phantom: h.notePresentSetup( r5Setup( frame, 0.0, { 0, 0, 0, 0, 0, 0, 0 }, false ) ); break;
+    // a blur realloc before a LUT refusal: measured (60 ms of parts), total never published, no sampling span
+    case SeqKind::PreAllocation: h.notePresentSetup( r5Setup( frame, 0.0, { 1, 1, 0, 0, 0, 58, 0 }, false ) ); break;
+    case SeqKind::Unreported: h.noteUnreportedSetupBlock( r5Setup( frame, 60.0, { 1, 1, 0, 57, 0, 0, 1 }, false ) ); break;
+    // a staged pair adopted: a realloc span but no fresh texture
+    case SeqKind::Adopted: h.notePresentSetup( r5Setup( frame, 60.0, { 1, 2, 0, 4, 0, 52, 1 }, false ) ); break;
+    case SeqKind::Allocating: h.notePresentSetup( r5Setup( frame, 60.0, { 1, 1, 0, 0, 0, 57, 1 }, true ) ); break;
+    case SeqKind::Steady: h.notePresentSetup( r5Setup( frame, 60.0, { 1, 1, 0, 57, 0, 0, 1 }, false ) ); break;
+    default: break;
+    }
+}
+
+TEST(PlaybackSlipHistogram, EverySetupSequenceUpToLengthSixMatchesTheOrdinalOracle)
+{
+    const int kinds = static_cast<int>( SeqKind::Count );
+    const int window = 1 + playback_slip::kPresentSetupStartupSamples;
+    int sessions = 0;
+    int mismatches = 0;
+    int startupSeen = 0;
+    int steadySeen = 0;
+    std::string firstMismatch;
+    for( int len = 1; len <= 6; ++len )
+    {
+        int total = 1;
+        for( int i = 0; i < len; ++i ) total *= kinds;
+        for( int code = 0; code < total; ++code )
+        {
+            std::vector<SeqKind> seq;
+            for( int i = 0, c = code; i < len; ++i, c /= kinds ) seq.push_back( static_cast<SeqKind>( c % kinds ) );
+            // the oracle, closed form
+            const auto reported = []( SeqKind k ) { return k != SeqKind::Unreported; };
+            const auto measured = []( SeqKind k ) { return k != SeqKind::Phantom; };
+            const auto reached = []( SeqKind k )
+            { return k == SeqKind::Adopted || k == SeqKind::Allocating || k == SeqKind::Steady; };
+            int legacyFirst = -1;   // R1
+            for( int i = 0; i < len && legacyFirst < 0; ++i ) if( reported( seq[i] ) ) legacyFirst = i;
+            int allocationAt = -1;  // R2
+            for( int i = 0; i < len && allocationAt < 0; ++i ) if( reported( seq[i] ) && reached( seq[i] ) ) allocationAt = i;
+            int wantStartup = 0, wantSteady = 0, wantSamples = 0, wantSteadyFrame = -1;
+            for( int i = 0; i < len; ++i )
+            {
+                if( !reported( seq[i] ) ) continue;
+                if( i == legacyFirst ) continue;
+                ++wantSamples;
+                if( !measured( seq[i] ) ) continue;
+                int ordinal = 0;    // R2 / R3
+                if( allocationAt >= 0 && i >= allocationAt )
+                {
+                    ordinal = 1;
+                    for( int j = allocationAt + 1; j <= i; ++j ) if( measured( seq[j] ) ) ++ordinal;
+                }
+                const bool startup = ordinal >= 2 && ordinal <= window && seq[i] != SeqKind::Allocating;   // R4
+                if( startup ) ++wantStartup;
+                else
+                {
+                    ++wantSteady;
+                    if( wantSteadyFrame < 0 ) wantSteadyFrame = i;   // equal 60 ms blocks: the first one holds the max
+                }
+            }
+            SlipHistogram h;
+            h.reset( 0, kNativeFps );
+            for( int i = 0; i < len; ++i ) noteSeqKind( h, seq[i], i );
+            const Summary s = h.finish( 1000.0, 0 );
+            ++sessions;
+            const bool ok = s.presentSetupOver50Startup == wantStartup && s.presentSetupOver50Steady == wantSteady
+                         && s.presentSetupOver50 == wantStartup + wantSteady
+                         && s.presentSetupSamplesAfterFirst == wantSamples
+                         && s.presentSetupFirstKnown == ( legacyFirst >= 0 )
+                         && s.presentSetupMaxSteadyFrame == wantSteadyFrame
+                         && s.presentSetupOver50Startup <= playback_slip::kPresentSetupStartupSamples;
+            if( !ok )
+            {
+                if( firstMismatch.empty() )
+                {
+                    for( const SeqKind k : seq ) firstMismatch += std::to_string( static_cast<int>( k ) );
+                    firstMismatch += " startup " + std::to_string( s.presentSetupOver50Startup ) + "/"
+                                   + std::to_string( wantStartup ) + " steady " + std::to_string( s.presentSetupOver50Steady )
+                                   + "/" + std::to_string( wantSteady );
+                }
+                ++mismatches;
+            }
+            startupSeen += wantStartup;
+            steadySeen += wantSteady;
+        }
+    }
+    ASSERT_EQ( 6 + 36 + 216 + 1296 + 7776 + 46656, sessions );
+    ASSERT_TRUE( startupSeen > 0 && steadySeen > 0 );   // the oracle exercises both sides
+    ASSERT_EQ( std::string(), firstMismatch );   // names the first failing sequence (kind digits) and its counts
     ASSERT_EQ( 0, mismatches );
 }
