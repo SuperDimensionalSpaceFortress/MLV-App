@@ -55,6 +55,11 @@ def synthetic(open_n: int, landed_n: int, queued_n: int) -> dict:
     return {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-10-23T12:00:00Z", "rows": rows}
 
 
+def owner_reference(text: str) -> bool:
+    """The file still points owner asks at card-queue.json: the collapsed owner line, or (lean layout, r2 pass 5 A1) the lean owner header."""
+    return render_roadmap.OWNER_COLLAPSED_LINE + "\n" in text or "`card-queue.json` holds them" in text
+
+
 def table_cards(text: str) -> list[str]:
     """Card column of the open-rows table, in rendered order."""
     out = []
@@ -1878,7 +1883,8 @@ class ParkedBudgetTests(unittest.TestCase):
 
     # adversary r1 A1 (review-adversary-ROADMAP-RENDER-PARKED-BUDGET-1-r1-cf070367): the shrink ran on the collapsed layout only. With 300 open
     # rows, a 512-char scope note and 80 parked rows with 117-char card ids, the collapsed text at cap 0 was 20002 bytes, so the 41638-byte
-    # full file was written although the base layout, its parked lines shrunk the same way, fits. Class: every layout gets the parked shrink.
+    # full file was written although the base layout, its parked lines shrunk the same way, fits. Class: a leaner layout gets the parked shrink
+    # too. (r2, pass 2 A2 / pass 5 A2) that layout is the LEAN collapsed text (the base's header, UTC days), never the textual-day base file.
     def a1_board(self, scope_len: int) -> dict:
         data = self.board(300, 0)
         data["generated_utc"] = "2026-12-05T16:54:00Z"
@@ -1888,7 +1894,7 @@ class ParkedBudgetTests(unittest.TestCase):
         data["scope_notes"] = [{"title": "S", "text": "x" * scope_len}]
         return data
 
-    def test_r1_a1_the_parked_shrink_also_runs_on_the_base_layout(self) -> None:
+    def test_r1_a1_the_parked_shrink_also_runs_on_the_lean_utc_layout(self) -> None:
         for scope_len in (511, 512, 520):
             data = self.a1_board(scope_len)
             with self.subTest(scope_len=scope_len):
@@ -1979,7 +1985,7 @@ class ParkedBudgetTests(unittest.TestCase):
         self.assertNotIn("- PARKED-OWNER (P1)\n", text)
         # (r2, pass 3 A5 / pass 4 A6) unconditional: this board fits in the lean layout, so a skipped fit is a failure, not a pass
         self.assertTrue(render_roadmap._fits(text))
-        self.assertIn(render_roadmap.OWNER_COLLAPSED_LINE, text)
+        self.assertTrue(owner_reference(text))
 
     def test_r1_p2_a4_the_cap_search_is_bounded_by_parked_rows_not_all_rows(self) -> None:
         merged = [row("MERGED-%05d" % i, "merged", "2026-11-20T00:00:00Z", merged_utc="2026-11-21T00:00:00Z") for i in range(2000)]
@@ -2039,7 +2045,7 @@ class ParkedBudgetR2Tests(unittest.TestCase):
         data = self.p2_board(520, self.PARKED_110() + [owner])
         text = self.assert_cli_writes_a_fitting_file(data)
         self.assert_fits_with_every_open_row(data, text)
-        self.assertIn("## Parked owner asks\n\n" + render_roadmap.OWNER_COLLAPSED_LINE + "\n", text)
+        self.assertTrue(owner_reference(text), "the owner queue reference is kept")
         self.assertNotIn("- PARKED-OWNER (P1)", text, "an owed owner ask is never an ordinary parked line")
         self.assertIn("x" * 520, text.split("## Open product and playback cards")[1].split("| P |")[0], "scope note kept above the table")
 
@@ -2049,8 +2055,47 @@ class ParkedBudgetR2Tests(unittest.TestCase):
         data = self.p2_board(520, self.PARKED_110() + [old])
         text = self.assert_cli_writes_a_fitting_file(data)
         self.assert_fits_with_every_open_row(data, text)
-        self.assertIn(render_roadmap.OWNER_COLLAPSED_LINE, text)
+        self.assertTrue(owner_reference(text))
         self.assertIn("product+playback open: 300\n", text)
+
+    # pass 5 A1 (review-adversary-ROADMAP-RENDER-PARKED-BUDGET-1-r2-e02e993b): the lean layout's owner block (51 bytes) appeared for a closed
+    # factory owner row the collapsed counts leave out, so the product-only board (19992) became 20001. Class: in every shrink layout an owner
+    # row adds zero bytes; the lean layout points at card-queue.json through a header no larger than the base's.
+    def p5_a1_board(self, with_owner: bool) -> dict:
+        data = self.p2_board(575, [row("A", "parked", "2026-12-04T00:00:00Z", notes="n" * 140)])
+        if with_owner:
+            data["rows"].append(row("OWNER-OLD", "merged", "2026-12-04T00:00:00Z", kind="factory", origin="owner"))
+        return data
+
+    def test_r2_p5_a1_an_owner_row_alone_never_pushes_the_shrunk_file_over_budget(self) -> None:
+        control = render_roadmap.render(self.p5_a1_board(False))
+        self.assertLessEqual(render_roadmap._budget_size(control), ROADMAP_BUDGET_BYTES)
+        data = self.p5_a1_board(True)
+        text = self.assert_cli_writes_a_fitting_file(data)
+        # zero added bytes: the owner board keeps at least the parked content of the product-only board (here a longer note, as its header
+        # is 15 bytes shorter), and still fits
+        self.assertGreaterEqual(len(self.parked_lines(text)[0]), len(self.parked_lines(control)[0]))
+        self.assertTrue(owner_reference(text))
+        self.assertEqual(len(table_cards(text)), 300)
+
+    def test_r2_p5_a1_the_lean_owner_header_is_no_larger_than_the_base_header(self) -> None:
+        self.assertLessEqual(render_roadmap._budget_size(render_roadmap.HEADER_LEAN_OWNER), render_roadmap._budget_size(render_roadmap.HEADER_BASE))
+        self.assertNotEqual(render_roadmap.HEADER_LEAN_OWNER, render_roadmap.HEADER_BASE, "the replaced sentences must exist in HEADER_BASE")
+        self.assertIn("`card-queue.json` holds them", render_roadmap.HEADER_LEAN_OWNER)
+
+    # pass 5 A2 (DISTINGUISH, see the PR body): the only fitting candidate for this input is the textual-day base, which counts no landing for a
+    # merge at 2026-12-05T23:30Z inside the window (the same pass's advisory A3, and pass 2 A2, which made every shrunk layout read UTC days).
+    # The shrink tier keeps UTC days: the written file counts that landing, even though it is 9 bytes over the budget.
+    def test_r2_p5_a2_the_shrink_tier_never_trades_a_utc_landing_for_bytes(self) -> None:
+        rows = [row("PRODUCT-%03d" % i, "queued", "2026-11-20T00:00:00Z") for i in range(300)]
+        rows.append(row("A", "parked", "2026-11-20T00:00:00Z", notes="n" * 140))
+        rows.append(row("MERGED", "merged", "2026-11-20T00:00:00Z", merged_utc="2026-12-06T00:30:00+01:00"))
+        data = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T16:54:00Z", "rows": rows,
+                "scope_notes": [{"title": "S", "text": "x" * 600}]}
+        text = render_roadmap.render(data)
+        self.assertIn("| 2026-12-05 | 1 | 0 |", text)
+        self.assertIn("1 landed", render_roadmap.drain_line(data))
+        self.assertIn("\n- A (P3)", text)
 
     # pass 4 A1 (blocker): with no base rendering the board was refused (exit 2) before; the collapsed shrink wrote it instead. Class: the
     # refusal comes before any shrink, so the shrink tier exists only where the base renders.
