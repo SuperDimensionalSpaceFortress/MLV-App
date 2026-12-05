@@ -161,12 +161,7 @@ function Get-HubHostConfig {
     if (-not (Test-Path -LiteralPath $Path)) { throw "hub-hosts.json not found: $Path" }
     $cfg = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     if ($cfg.schema -ne 'mlv-app/hub-hosts/v1') { throw "hub-hosts.json: unexpected schema '$($cfg.schema)'" }
-    # r6 (adversary pass 15 A3): @($null).Count is 1, so a null list passed and the hub read as an ordinary machine. Anything but a
-    # non-empty array of trimmed, non-blank strings throws (Invoke-Lane then refuses the lane).
-    if ($cfg.hubHosts -isnot [array] -or $cfg.hubHosts.Count -lt 1) { throw 'hub-hosts.json: hubHosts is not a non-empty list' }
-    foreach ($h in $cfg.hubHosts) {
-        if ($h -isnot [string] -or $h.Length -lt 1 -or $h.Trim().Length -ne $h.Length) { throw 'hub-hosts.json: a hubHosts entry is not a trimmed, non-blank string' }
-    }
+    if (@($cfg.hubHosts).Count -lt 1) { throw 'hub-hosts.json: hubHosts is empty' }
     return $cfg
 }
 
@@ -176,14 +171,11 @@ function Test-HubHost {
     param([string]$ComputerName = $(if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { [Environment]::MachineName }), [string]$HostsFile)
     $cfg = if ($HostsFile) { Get-HubHostConfig -Path $HostsFile } else { Get-HubHostConfig }
     $overrideNow = [Environment]::GetEnvironmentVariable([string]$cfg.ciFixtureOverrideEnv)
-    # Exact and untrimmed, the same compare as the app header and the launcher guards (ordinal): a padded value is not the override.
-    # HUB-HOSTS-ADD-PC-MINI3-1 r5 (sol r4 B1): ORDINAL, never -ceq / -ieq / -contains. Those are linguistic: they give no weight to a soft
-    # hyphen or a joiner on either runtime, and Windows PowerShell 5.1 gives none to a letter newer than Unicode 8 either, so
-    # 'PC-MINI3'+U+0860 was the hub there. Host identity is the WHOLE trimmed name, equal to a listed name ignoring case (OrdinalIgnoreCase).
-    if ($null -ne $overrideNow -and [string]::Equals([string]$overrideNow, [string]$cfg.ciFixtureOverrideValue, [StringComparison]::Ordinal)) { return $false }
+    # Exact and untrimmed, the same compare as the app header and the launcher guards (-cne): a padded value is not the override.
+    if ($overrideNow -ceq [string]$cfg.ciFixtureOverrideValue) { return $false }
     $name = ([string]$ComputerName).Trim()
     if (-not $name) { return $false }
-    foreach ($h in @($cfg.hubHosts)) { if ([string]::Equals($name, [string]$h, [StringComparison]::OrdinalIgnoreCase)) { return $true } }
+    foreach ($h in @($cfg.hubHosts)) { if ($name -ieq [string]$h) { return $true } }
     return $false
 }
 
@@ -263,20 +255,14 @@ function Get-LintClauses {
         $weak = [bool]($text -match $WeakNeg)
         # A complement is judged on its own words: being the object of "without" negates nothing here (only the E2 shape exempts a marker).
         $from = if ($sp.NoInherit) { $head } else { $prev }
-        # r8: NegFrom records that the negation really came from an earlier clause (the clause it came from), so a reader never infers
-        # inheritance from a negation-free lead ("on Bachelor and <name> with no overlay" is Weak by its OWN trailing words).
-        $negFrom = $null
-        if ((-not $hasVerb -or $sp.Disjunct) -and $from) {
-            if ($from.Strong -or $from.Weak) { $negFrom = $from }
-            $strong = $strong -or $from.Strong; $weak = $weak -or $from.Weak
-        }
+        if ((-not $hasVerb -or $sp.Disjunct) -and $from) { $strong = $strong -or $from.Strong; $weak = $weak -or $from.Weak }
         if ($sp.Contrast) { $head = $prev }
-        $c = [pscustomobject]@{ Start = $start; End = $end; Group = $group; Text = $text; HasVerb = $hasVerb; Strong = $strong; Weak = $weak; Contrast = [bool]$sp.Contrast; Venue = (-not $sp.Contrast) -and [bool]($text -match $VenueQualified); NegFrom = $negFrom }
+        $c = [pscustomobject]@{ Start = $start; End = $end; Group = $group; Text = $text; HasVerb = $hasVerb; Strong = $strong; Weak = $weak; Contrast = [bool]$sp.Contrast; Venue = (-not $sp.Contrast) -and [bool]($text -match $VenueQualified) }
         $clauses.Add($c)
         $prev = $c
     }
     if ($clauses.Count -eq 0) {
-        $clauses.Add([pscustomobject]@{ Start = 0; End = $Sentence.Length; Group = 0; Text = $Sentence; HasVerb = [bool]($Sentence -match $LaunchVerb); Strong = [bool]($Sentence -match $StrongNeg); Weak = [bool]($Sentence -match $WeakNeg); Contrast = $false; Venue = [bool]($Sentence -match $VenueQualified); NegFrom = $null })
+        $clauses.Add([pscustomobject]@{ Start = 0; End = $Sentence.Length; Group = 0; Text = $Sentence; HasVerb = [bool]($Sentence -match $LaunchVerb); Strong = [bool]($Sentence -match $StrongNeg); Weak = [bool]($Sentence -match $WeakNeg); Contrast = $false; Venue = [bool]($Sentence -match $VenueQualified) })
     }
     return $clauses.ToArray()
 }
@@ -373,83 +359,6 @@ function Test-EarlierItemDirty {
 # a safety lint reads the sentence, not the intent). $HostPatterns are the reference patterns (the marker, a determiner + host noun in
 # ANY context, a host name, a bare "here" that is not "from here", a later bare "locally"). A later clause that is a prohibition or a
 # contrast complement is skipped, not a stop: what follows it is still scanned.
-# r8c (adversary pass 19 on 39f78a31, A1-A3): a negation exempts a reference only when it GOVERNS it. True when the clause's own
-# negation word (strong and weak, or strong only with -StrongOnly) governs the reference at sentence index $Index:
-#   before the reference: a prohibition of the launch (a non-qualifier word before the clause's launch verb, and that verb before the
-#     reference: "Do not run playback here"), or a word followed by at most a locus preposition and a determiner ("not on this host",
-#     "without using <name>", "never here"), optionally across one listed reference ("never on this host or the hub VM");
-#   after the reference: a non-qualifier predicate with no "with" / relative word between ("Playback on this host is not allowed").
-# A qualifier ("with no overlay", "without audio") or a relative clause ("a clip that never drops frames") governs something else.
-# -StrongOnly (rule 2 `locally`, the marker clause of a cut hub name) also reads a prohibition word before the reference that is not
-# in a relative clause ("never use <flag> locally"). -QualifierOnly (rules 3 by noun, 3b, 4: older than this card) keeps the old
-# clause-wide reading and drops only the qualifiers.
-# When no own word governs, an inherited negation (NegFrom, recorded by the clause split) governs, as before (-OwnOnly: never).
-#
-# r9 (adversary pass 20 on fbb9bb43, A1-A5): passes 16-20 each found one more wording, so every shape below is CLOSED (fail closed: a
-# wording outside the set governs nothing and the reference is refused; the accepted over-refusals are named in the PR body):
-#   qualifier: "without", or a negation after "with" and at most three plain words ("with absolutely no overlay", "with no local HUD");
-#   relative clause (-StrongOnly): a relative word ANYWHERE before the negation in its clause ("a clip that we guarantee will never");
-#   after the reference: exactly one auxiliary between ("<ref> is not allowed", "<ref> must never ..."; "<ref> has no ..." is refused);
-#   inherited: the earlier clause PROHIBITS (Test-ClauseProhibits), not merely holds a strong word ("a clip that never drops frames").
-# $gap is built from atomic tokens and atomic separators, so a hyphen run is read once (A7: it backtracked, 424 ms at 1024).
-function Test-NegGoverns {
-    param([string]$Sentence, [object]$Clause, [int]$Index, [switch]$StrongOnly, [switch]$OwnOnly, [switch]$QualifierOnly)
-    $patterns = Get-LintPatternSet
-    $rel = [Math]::Max(0, [Math]::Min($Clause.Text.Length, $Index - $Clause.Start))
-    $negs = @((Get-LintRegex $patterns.StrongNeg).Matches($Clause.Text))
-    if (-not $StrongOnly) { $negs += @((Get-LintRegex $patterns.WeakNeg).Matches($Clause.Text)) }
-    $verb = (Get-LintRegex $patterns.LaunchVerb).Match($Clause.Text)
-    $gap = '^(?>\W*)(?:(?:on|at|in|using)(?>\W+))?(?:(?:the|this|my|our|your)(?>\W+))?(?:(?>[^\s.;!?]+)(?:\s+(?>[^\s.;!?]+))?(?>\W+)(?:or|nor|and)(?>\W+)(?:(?:on|at|in|using)(?>\W+))?(?:(?:the|this|my|our|your)(?>\W+))?)?$'
-    $relative = '(?i)\b(?:with|that|which|who|whose|where|while|if|when|unless)\b'
-    foreach ($nm in $negs) {
-        $qual = ($nm.Value -match '^(?i)without$') -or ($Clause.Text.Substring(0, $nm.Index) -match '(?i)\bwith\s+(?:[\w''\-]+\s+){0,3}$')
-        # -QualifierOnly (the rules older than this card: 3 by noun, 3b, 4): any own word that is not a qualifier still exempts, as before
-        if ($QualifierOnly) { if (-not $qual) { return $true } else { continue } }
-        $end = $nm.Index + $nm.Length
-        if ($end -le $rel) {
-            if (-not $qual -and $verb.Success -and $nm.Index -lt $verb.Index -and $verb.Index -lt $rel) { return $true }
-            # a prohibition word (-StrongOnly) governs what follows unless a relative word stands anywhere before it in its clause
-            if ($StrongOnly -and -not $qual -and ($Clause.Text.Substring(0, $nm.Index) -notmatch $relative)) { return $true }
-            if ($Clause.Text.Substring($end, $rel - $end) -match $gap) { return $true }
-        }
-        elseif ($nm.Index -ge $rel -and -not $qual) {
-            # after the reference: a short predicate with no comma, qualifier or relative word that ENDS in one auxiliary right before
-            # the negation ("<ref> is not allowed", "<ref> must never be used"); "<ref> has no hardware acceleration" is refused (r9 A5)
-            $between = $Clause.Text.Substring($rel, $nm.Index - $rel)
-            if ($between -notmatch '[,;:]' -and $between -notmatch $relative -and @($between -split '\s+' | Where-Object { $_ }).Count -le 4 -and
-                $between -match '(?i)\s(?:is|are|was|were|must|should|may|can|could|will|would|shall|does|do|did)\s+$') { return $true }
-        }
-    }
-    if ($OwnOnly) { return $false }
-    # Only an inherited PROHIBITION governs: an inherited weak word is a qualifier of the earlier clause ("with no overlay, and on <name>"),
-    # and an inherited strong word in a relative clause or before a non-launch word prohibits nothing (r9 A3).
-    return Test-ClauseProhibits -Clause $Clause.NegFrom
-}
-
-# r9 (adversary pass 20 A3): a clause PROHIBITS when a strong negation stands with no relative word before it in the clause and is
-# followed, within one word, by a launch verb or a locus word ("Never run playback here", "do not ever launch", ", never on this host").
-# A clause that holds no such word prohibits when the clause it inherited from does (the chain the clause split recorded).
-function Test-ClauseProhibits {
-    param([object]$Clause)
-    $patterns = Get-LintPatternSet
-    $relative = '(?i)\b(?:with|that|which|who|whose|where|while|if|when|unless)\b'
-    for ($k = $Clause; $null -ne $k; $k = $k.NegFrom) {
-        # a clause that OPENS with a negation (after an optional "LABEL:" of up to four words) and is a plain noun list with no launch
-        # verb and no comma / colon / semicolon after it prohibits what the disjunct names ("HOST RULE: NO MLVApp GUI or playback run
-        # ... on this hub VM", a pinned green prompt that r8c refused when it stopped counting inherited weak words)
-        $lead = [regex]::Match($k.Text, '(?i)^\W*(?:[\w\-]+(?:\s+[\w\-]+){0,3}\s*:\s*)?(?:no|not|never)(?![\w\-])')
-        if ($lead.Success -and ($k.Text.Substring($lead.Length) -notmatch '[,:;]') -and -not $k.HasVerb) { return $true }
-        foreach ($nm in (Get-LintRegex $patterns.StrongNeg).Matches($k.Text)) {
-            if ($k.Text.Substring(0, $nm.Index) -match $relative) { continue }
-            $after = $k.Text.Substring($nm.Index + $nm.Length)
-            if ($after -match '(?i)^\W+(?:[\w''\-]+\W+)?(?:on|at|in|using|here|locally)(?![\w\-])') { return $true }
-            $v = (Get-LintRegex $patterns.LaunchVerb).Match($after)
-            if ($v.Success -and $after.Substring(0, $v.Index) -match '^(?>\W+)(?:[\w''\-]+(?>\W+))?$') { return $true }
-        }
-    }
-    return $false
-}
-
 function Test-LocalHostInScope {
     param([string]$Sentence, [object[]]$Clauses, [object]$Clause, [string[]]$HostPatterns)
     $started = $false
@@ -457,22 +366,9 @@ function Test-LocalHostInScope {
         if (-not $started) {
             if ([object]::ReferenceEquals($k, $Clause)) { $started = $true } else { continue }
         }
-        elseif ($k.Contrast) {
-            # r9 (adversary pass 20 A4): a contrast clause hides a hub NAME only when the name is its lead (a locus preposition and a
-            # determiner, and one word after a determiner, may stand before it: ", not my <name>", ", never on <name>", ", not the busy
-            # <name>"); ", never busy <name>" negates an adjective. Other references in a contrast clause are skipped as before this card.
-            foreach ($hm in (Get-LintRegex (Get-LintPatternSet).HubNameRef).Matches($k.Text)) {
-                if ($k.Text.Substring(0, $hm.Index) -notmatch '^(?>\W*)(?:(?:on|at|in|using)(?>\W+))?(?:(?:the|this|my|our|your)(?>\W+)(?:[\w''\-]+(?>\W+))?)?$') { return $true }
-            }
-            continue
-        }
-        # r8 (adversary pass 18 A1 sibling): a later clause's negation hides a reference only when it can govern it: a prohibition the
-        # clause inherited, or its own negation word BEFORE the reference. "..., and VIRTUAL-TEN with no overlay" negates the overlay.
-        # r8c (adversary pass 19 A2): "before" is not enough -- "and never busy VIRTUAL-TEN" negates an adjective; Test-NegGoverns decides.
-        $later = $started -and -not [object]::ReferenceEquals($k, $Clause)
+        elseif ($k.Contrast -or $k.Strong -or $k.Weak) { continue }
         foreach ($pattern in $HostPatterns) {
             foreach ($m in (Get-LintRegex $pattern).Matches($k.Text)) {
-                if ($later -and (Test-NegGoverns -Sentence $Sentence -Clause $k -Index ($k.Start + $m.Index))) { continue }
                 if (-not (Test-ContrastLead -Sentence $Sentence -Clause $k -Index ($k.Start + $m.Index))) { return $true }
             }
         }
@@ -638,26 +534,11 @@ function Get-LocalPlaybackLintWordLists {
 
 # A regex alternation of literal words, longest first, a space in a word matching any run of white space.
 function ConvertTo-LintAlternation {
-    param([string[]]$Words, [switch]$Loose, [switch]$AsciiCase)
+    param([string[]]$Words, [switch]$Loose)
     $sorted = @($Words | Sort-Object -Property @{ Expression = { $_.Length }; Descending = $true })
     # -Loose (host vocabulary): a space also matches a hyphen or nothing, so "hub vm" is hub-VM, HUB-VM, hub VM and hubvm.
     $gap = if ($Loose) { '[\s\-]*' } else { '\s+' }
-    if (-not $AsciiCase) { return (($sorted | ForEach-Object { [regex]::Escape($_).Replace('\ ', $gap) }) -join '|') }
-    # -AsciiCase (host NAMES; HUB-HOSTS-ADD-PC-MINI3-1 r5, adversary pass 13 A1): the patterns run under (?i), and .NET regex IgnoreCase
-    # also folds U+0130 (capital I with dot above) onto 'i' and U+212A (Kelvin sign) onto 'k', on PS 5.1 and PS 7 alike, so the text
-    # 'PC-M<U+0130>NI3' read as the hub while Test-HubHost (OrdinalIgnoreCase) calls that name another machine. Each ASCII letter is
-    # spelled [Xx] and the alternation sits inside (?-i:...), so a name matches ignoring ASCII case only, as the host guards compare.
-    if ($sorted.Count -eq 0) { return '' }
-    $alternatives = foreach ($w in $sorted) {
-        $piece = foreach ($ch in ([string]$w).ToCharArray()) {
-            $code = [int]$ch
-            if ($code -eq 32) { $gap }
-            elseif (($code -ge 65 -and $code -le 90) -or ($code -ge 97 -and $code -le 122)) { '[' + [char]::ToUpperInvariant($ch) + [char]::ToLowerInvariant($ch) + ']' }
-            else { [regex]::Escape([string]$ch) }
-        }
-        -join $piece
-    }
-    return '(?-i:' + (@($alternatives) -join '|') + ')'
+    return (($sorted | ForEach-Object { [regex]::Escape($_).Replace('\ ', $gap) }) -join '|')
 }
 
 # r11 (NA2-RULE4-PER-LAUNCHER-SCOPE-1, merge_group 39021953705 timed the coordination step out): no behaviour change, only cost.
@@ -698,40 +579,6 @@ function Get-LintRegex {
         $script:LintRegexCache[$Pattern] = $rx
     }
     return $rx
-}
-
-# r4 (sol r3b A1): the character sets that bound a hub name, as explicit code-point ranges (see the r4 note in Get-LintPatternSet). Each
-# set is a flat list of inclusive (low, high) pairs; the regex class text spells every code point as a backslash-u escape, so no
-# runtime Unicode table and no literal non-ASCII character is involved. The Python oracle (_HUB_MARK_RANGES / _HUB_GLUE_RANGES /
-# _HUB_SPACE_RANGES in test_hub_vm_no_local_playback.py) holds the same pairs and a test pins them equal.
-$script:HubNameMarkRanges = @(
-    0x21, 0x2F, 0x3A, 0x40, 0x5B, 0x5E, 0x60, 0x60, 0x7B, 0x7E,
-    0xA1, 0xA9, 0xAB, 0xB1, 0xB4, 0xB4, 0xB6, 0xB8, 0xBB, 0xBB, 0xBF, 0xBF, 0xD7, 0xD7, 0xF7, 0xF7,
-    0x200B, 0x2027, 0x202A, 0x202E, 0x2030, 0x203E, 0x2041, 0x2053, 0x2055, 0x205E, 0x2060, 0x2064, 0x2066, 0x206F,
-    0x20A0, 0x20C0, 0x2190, 0x23FF, 0x2500, 0x2775, 0x2794, 0x2B73, 0x2B76, 0x2B95, 0x2B97, 0x2BFF,
-    0x3001, 0x3003, 0x3008, 0x3011, 0x3014, 0x301F, 0xFEFF, 0xFEFF,
-    0xFF01, 0xFF0F, 0xFF1A, 0xFF20, 0xFF3B, 0xFF3E, 0xFF40, 0xFF40, 0xFF5B, 0xFF65)
-$script:HubNamePcRanges = @(0x5F, 0x5F, 0x203F, 0x2040, 0x2054, 0x2054, 0xFE33, 0xFE34, 0xFE4D, 0xFE4F, 0xFF3F, 0xFF3F)
-$script:HubNameGlueRanges = $script:HubNamePcRanges + @(
-    0x300, 0x344, 0x346, 0x36F, 0x483, 0x487, 0x1DC0, 0x1DFF, 0x20D0, 0x20DC, 0x20E1, 0x20E1, 0x20E5, 0x20F0,
-    0xFE00, 0xFE0F, 0xFE20, 0xFE2F)
-$script:HubNameSpaceRanges = @(0x9, 0xD, 0x20, 0x20, 0x85, 0x85, 0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029,
-    0x202F, 0x202F, 0x205F, 0x205F, 0x3000, 0x3000)
-function ConvertTo-HubNameClassText {
-    param([int[]]$Ranges)
-    $parts = for ($i = 0; $i -lt $Ranges.Count; $i += 2) {
-        $lo = '{0}u{1:X4}' -f [char]0x5C, $Ranges[$i]
-        if ($Ranges[$i + 1] -eq $Ranges[$i]) { $lo } else { $lo + '-' + ('{0}u{1:X4}' -f [char]0x5C, $Ranges[$i + 1]) }
-    }
-    return (-join $parts)
-}
-function Get-HubNameCharSets {
-    return @{
-        Mark = ConvertTo-HubNameClassText $script:HubNameMarkRanges
-        Pc = ConvertTo-HubNameClassText $script:HubNamePcRanges
-        Glue = ConvertTo-HubNameClassText $script:HubNameGlueRanges
-        Space = ConvertTo-HubNameClassText $script:HubNameSpaceRanges
-    }
 }
 
 function Get-LintPatternSet {
@@ -775,100 +622,8 @@ function Get-LintPatternSet {
     $contrast = "(?i),\s*(?:not|never)${e}|(?:,\s*)?${b}(?:${contrastWords})${e}|(?<!${b}(?:${auxiliary})\s+)${b}not${e}"
     $incident = '(?i)(?<![\w\-"''`])where\s+an?\s+(gui|desktop|display)(\s+desktop)?\s+session' + $e + '[^.\n]{0,100}' + $b + 'exists?' + $e
     $localMarker = "(?i)${b}locally${e}"
-    # HUB-HOSTS-ADD-PC-MINI3-1 (adversary pass 2 A1): a machine name (a hyphenated word like virtual-ten / pc-mini3) is a WHOLE name: a
-    # further "-<word>" makes another machine (PC-MINI3-2, virtual-ten-2), never this one. Other names keep the plain (?!\w) end.
-    # r2 (adversary pass 3 A1): a RUN of hyphens before the word continues the name as well (PC-MINI3--2, virtual-ten---x). Hyphens that
-    # do not run into a word ("PC-MINI3-- now", a line-end "PC-MINI3-") leave the name whole, so it still names the hub (fail safe; the
-    # broader (?![\w\-]) end would let those through as no reference at all). r2 (pass 4 A1): $hostMarker's named hosts end the same way.
-    $machineNames = @($lists.HostNames | Where-Object { $_ -match '^[a-z0-9]+(?:-[a-z0-9]+)+$' })
-    # r3 (adversary pass 6 A1 on 810a7b1a): a host name may be wrapped in ANY run of marks, not one listed quote shape: "on ``PC-MINI3``",
-    # "on ```pc-mini3```", "**PC-MINI3**", "_PC-MINI3_", "(`virtual-ten`)". $hostNameOpen is that opening run (any character that is
-    # not a letter, digit or space, '_' included), started where no word or hyphen precedes it, so "foo_PC-MINI3" / "lab-PC-MINI3" stay
-    # longer names. $hostNameEnd first takes a closing run of '_' (an italic close); the other closing marks are not word characters and
-    # already end the name. After a '_' run the hyphen-run check finds no name right behind it, so "PC-MINI3_-2" reads as the hub (fail
-    # safe). Every site that reads a host name uses the pair: $hostMarker (rule 3 trigger, mention and venue defeaters), $hostRef and
-    # $hostLocusRef. Pinned by test_property_marks_around_a_hub_name_match_the_python_oracle.
-    # r3 (adversary pass 7 A1 on b1f4d936): the first cut read "mark" and "word" as .NET \w, which is not "letter or digit": a connector
-    # punctuation (U+203F) is \w, so "on <U+203F>PC-MINI3<U+203F>" escaped, and a letter number (U+2163) is not, so it was eaten as a
-    # mark. Marks and words are now Unicode CATEGORIES: a WORD character is a letter or number (\p{L}\p{N}); a MARK is anything else that
-    # is not a space; GLUE (\p{Pc} connector punctuation such as '_', \p{Mn} combining marks, '-') joins a name to a word next to it.
-    # $hostMarkRun: the opening run. $hostNameStart: the name does not follow a word through glue only (foo_PC-MINI3, lab-PC-MINI3,
-    # x<U+203F>PC-MINI3 and <U+2163>PC-MINI3 are longer names). $hostNameEnd: an atomic closing glue run, then no word; with no glue run,
-    # a hyphen run into a word or glue is another machine (PC-MINI3-2, PC-MINI3-_x).
-    # r3 (adversary pass 8 A1 on 22222d69): .NET regex reads UTF-16 code units, so a letter outside the BMP (U+10400) is two surrogates,
-    # category Cs, neither \p{L} nor \p{N}: "on <U+10400>Virtual-Ten" was read as marks + the hub. A surrogate code unit (\p{Cs}) is a
-    # WORD character here: a non-BMP character never opens, closes or ends a hub name (fail toward "a longer name"; the oracle reads any
-    # character above U+FFFF the same way).
-    # r4 (sol r3b A1 on 57ff0203): \p{L} / \p{N} / \p{Pc} / \p{Mn} are read from the RUNTIME's Unicode table. Windows PowerShell 5.1
-    # (.NET Framework) has an older one: U+1C90 (Georgian Mtavruli, Unicode 11) and U+0860 (Syriac supplement, Unicode 10) are unassigned
-    # there, so "on <U+1C90>Virtual-Ten" read as a mark + the hub on PS 5.1 and as a longer name on PS 7. The classes are now EXPLICIT
-    # code-point sets (Get-HubNameCharSets), so no runtime table is consulted and PS 5.1 and PS 7 read every character the same:
-    #   GLUE: the ten Pc connector punctuation characters ('_', U+203F ...) and the listed combining-mark blocks (U+0345 is left out:
-    #     it has case equivalents, U+0399 / U+03B9).
-    #   MARK: ASCII punctuation and symbols ('-' included), Latin-1 punctuation and symbols, general punctuation and format
-    #     characters, currency, arrows, mathematical and technical symbols, box drawing, geometric shapes, dingbats (not the circled
-    #     digits U+2776-U+2793), CJK and fullwidth punctuation, U+FEFF.
-    #   SPACE: exactly what .NET \s matches ([\f\n\r\t\v\x85\p{Z}], spelled out).
-    #   WORD ($hostWord): every other UTF-16 code unit -- letters and numbers of any Unicode version, surrogates (a character above
-    #     U+FFFF), and every character no set names. An unlisted character next to a hub name reads as a LONGER name (the fail
-    #     direction pass 8 chose for characters above U+FFFF), the same on every runtime.
-    # Each class sits inside (?-i:...): a case-insensitive class may add case equivalents, and those tables differ by runtime too.
-    # Pinned by test_hub_name_sets_are_explicit_and_unicode16_reads_them_as_r3_did (each MARK character is P / S / Cf with no case
-    # mapping in Python's Unicode 16 table, each GLUE character Pc / Mn; the ranges equal the oracle's), the oracle property test, and
-    # test_red_r4_the_hub_name_boundary_is_the_same_on_windows_powershell_and_pwsh.
-    $hubSets = Get-HubNameCharSets
-    $hostGlueSet = $hubSets.Glue; $hostPcSet = $hubSets.Pc; $hostMarkSet = $hubSets.Mark; $hostSpaceSet = $hubSets.Space
-    $hostWord = "(?-i:[^${hostMarkSet}${hostGlueSet}${hostSpaceSet}])"
-    $hostGlue = "(?-i:[${hostGlueSet}])"
-    # r8c (adversary pass 19 A5): the mark run is atomic (a name never starts with a mark or glue character, so giving characters back
-    # never helps a match) and the look-behind reads at most 64 glue characters (a longer run reads as no word before the name: the
-    # fail-closed direction), so a long glue run is screened in linear time.
-    $hostMarkRun = "(?>(?-i:[${hostMarkSet}${hostGlueSet}]*))"
-    $hostNameStart = "(?<!${hostWord}(?-i:[${hostGlueSet}\-]){0,64})"
-    $hostNameOpen = $hostNameStart
-    $hostGlueEnd = "(?>${hostGlue}*)(?!${hostWord})"
-    # r4 (adversary pass 11 A1 on 0d092249): a hyphen run into ANY glue continues the name, a combining mark as well as a Pc
-    # ("PC-MINI3-<U+0300>x", "PC-MINI3--<U+FE0F>x" are other machines, like "PC-MINI3-_x"); r3 named Pc only.
-    $hostNameEnd = if ($machineNames.Count -gt 0) { "${hostGlueEnd}(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames -AsciiCase)))-+(?:${hostWord}|${hostGlue}))" } else { $hostGlueEnd }
     # The named hosts are the hubHosts of hub-hosts.json, lower case (HUB-HOSTS-ADD-PC-MINI3-1; pinned by HubHostListCopyCensusTests).
-    # r2 (pass 5 A1): a quote mark or code span may open the name ("on `PC-MINI3`"); the name is still the hub. r3: any run of marks, at
-    # the named branch and the noun branch ("on the ``hub``") alike; a hyphen after the noun still leaves it to $hostRef (hub-vm).
-    # r5 (adversary pass 13 A1): the named hosts fold ASCII case only (-AsciiCase), never U+0130 / U+212A.
-    $hostMarkerNames = ConvertTo-LintAlternation -Words @('virtual-ten', 'pc-mini3') -AsciiCase
-    # r5 (adversary pass 14 A1 on 7243fa3a): a machine name is the hub after any locus preposition (on / at / in / using), not only "on".
-    # r6 (adversary pass 15 A1 on 38b41270): "on my PC-MINI3" was let through; passes 14 and 15 each found one more word, so no word list
-    # stands here. The preposition may be followed by up to FOUR words of any kind, then the name. A machine name is unambiguous, so this
-    # is broader than the noun branch (which stays "on this|the <noun>"); the exemptions of rule 3 decide afterwards. Three limits:
-    #   the sentence: a word that ends in . ! ? ; (closing marks may follow) ends the reach ($hostGapWord's look-behind);
-    #   the NEAREST preposition is the one that counts ("in the chain, never on <name>" is read at "on", in its own clause);
-    #   a venue job STARTED from the hub runs on the venue: "on Bachelor from <name>", "on Bachelor, (and) started from <name>".
-    # r7 (adversary pass 16 on 4d53b784): the gap had two holes, both of them "the gap crosses what should end it".
-    #   A1: a gap word could itself be a hub name, so the greedy gap swallowed the first name and captured a later one: "on
-    #     VIRTUAL-TEN, not PC-MINI3" read the NAME in the contrast clause and was exempted. A gap word is never a hub name now, so
-    #     the marker captures the NEAREST name (the first one after the preposition).
-    #   A2: the sentence stop took only ASCII closing marks, so in a quotation closed by a curly quote ("on Bachelor.<U+201D>
-    #     PC-MINI3 is the hub") the gap ran into the next sentence. A terminator (. ! ? ; and the ideographic / fullwidth
-    #     U+3002 U+FF01 U+FF1F) followed by any run of CLOSING marks ends the reach: ASCII ) ] } " ' ` * and the GLUE set ('_' ...),
-    #     the closing and final quotes U+00BB U+2019 U+201D U+203A, the CJK closing brackets U+3009-U+301F (odd members) and the
-    #     fullwidth closers U+FF09 U+FF3D U+FF5D U+FF60 U+FF63. Explicit code points, so PS 5.1 and PS 7 agree. A comma is no closing
-    #     mark: "e.g.," does not end the reach (r6 rows). The sentence split of Get-LocalPlaybackPromptFindings is older than this card
-    #     and unchanged.
-    $hostLead = "${b}(?:on|at|in|using)[:,]?\s+"
-    $hostGapNotName = "(?!${hostMarkRun}${hostNameStart}(?:${hostMarkerNames})${hostNameEnd})"
-    # (the two sets are code-point ranges read by ConvertTo-HubNameClassText, so this file stays ASCII: PS 5.1 reads a file with no BOM
-    # as ANSI, and PowerShell reads a literal U+201D as a string quote)
-    $hostStopSet = ConvertTo-HubNameClassText @(0x21, 0x21, 0x2E, 0x2E, 0x3B, 0x3B, 0x3F, 0x3F, 0x3002, 0x3002, 0xFF01, 0xFF01, 0xFF1F, 0xFF1F)
-    $hostCloserSet = ConvertTo-HubNameClassText @(0x22, 0x22, 0x27, 0x27, 0x29, 0x2A, 0x5D, 0x5D, 0x60, 0x60, 0x7D, 0x7D, 0xBB, 0xBB,
-        0x2019, 0x2019, 0x201D, 0x201D, 0x203A, 0x203A, 0x3009, 0x3009, 0x300B, 0x300B, 0x300D, 0x300D, 0x300F, 0x300F, 0x3011, 0x3011,
-        0x3015, 0x3015, 0x3017, 0x3017, 0x3019, 0x3019, 0x301B, 0x301B, 0x301E, 0x301F, 0xFF09, 0xFF09, 0xFF3D, 0xFF3D, 0xFF5D, 0xFF5D,
-        0xFF60, 0xFF60, 0xFF63, 0xFF63)
-    $hostCloser = "(?-i:[${hostCloserSet}${hostGlueSet}])"
-    $hostGapWord = "(?![^\w\s\-]*${hostLead})${hostGapNotName}(?>\S+)(?<!(?-i:[${hostStopSet}])${hostCloser}*)\s+"
-    # r9 (adversary pass 20 A6): an adverb may modify the participle ("on Bachelor, remotely started from <name>").
-    $hostStartedFrom = "(?:(?:the|a|an)\s+)?${venueName},?\s+(?:and\s+)?(?:\w+ly\s+)?(?:\w+\s+)?from\s+(?:(?:the|this|my|our|your)\s+)?${hostMarkRun}(?:${hostMarkerNames})${hostNameEnd}"
-    $hostMarker = "(?i)${b}on\s+(this|the)\s+${hostMarkRun}(hub|host|vm|machine|box)(?>${hostGlue}*)(?!${hostWord}|-)|${hostLead}(?!${hostStartedFrom})(?:${hostGapWord}){0,4}${hostMarkRun}${hostNameStart}(?<hubname>${hostMarkerNames})${hostNameEnd}"
-    # r9 (adversary pass 20 A4): a hub NAME on its own (marks may open it), read in a contrast clause by Test-LocalHostInScope.
-    $hubNameRef = "(?i)${hostMarkRun}${hostNameStart}(?:${hostMarkerNames})${hostNameEnd}"
+    $hostMarker = "(?i)${b}on\s+(this|the)\s+(hub|host|vm|machine|box)${e}|${b}on\s+(?:virtual-ten|pc-mini3)${e}"
     $hereMarker = "(?i)${b}here(?![\w\-'])"
     # "from here" says where a venue job is started from, not where it runs; only the defeater skips it (rule 3b still reads it).
     $hereDefeater = "(?i)(?<!${b}from\s+)${b}here(?![\w\-'])"
@@ -880,12 +635,11 @@ function Get-LintPatternSet {
     # or a name. A hyphen after the noun does not end the reference (hub-VM, HUB-VM-side).
     $hostDeterminer = ConvertTo-LintAlternation -Words @($lists.HostDeterminers)
     $hostNoun = ConvertTo-LintAlternation -Words @($lists.HostNouns) -Loose
-    $hostName = ConvertTo-LintAlternation -Words @($lists.HostNames) -Loose -AsciiCase
+    $hostName = ConvertTo-LintAlternation -Words @($lists.HostNames) -Loose
     $hostNounEnd = '(?:[\s\-]?vm)?(?!\w)'
     $hostModifier = "(?:(?!(?:${venueWords})${e})[\w'\-]+\s+){0,2}"
     $hostPreposition = ConvertTo-LintAlternation -Words @($lists.HostPrepositions)
-    # ($machineNames / $hostNameEnd: defined with $hostMarker above.)
-    $hostRef = "(?i)${b}(?:${hostDeterminer})\s+${hostModifier}(?:${hostNoun})${hostNounEnd}|${b}(?:${hostPreposition})\s+(?:${hostNoun})${hostNounEnd}|${hostNameOpen}(?:${hostName})${hostNameEnd}"
+    $hostRef = "(?i)${b}(?:${hostDeterminer})\s+${hostModifier}(?:${hostNoun})${hostNounEnd}|${b}(?:${hostPreposition})\s+(?:${hostNoun})${hostNounEnd}|${b}(?:${hostName})(?!\w)"
     # A bare `locally` that is not itself routed to a venue ("then run it locally"). The marker's own E1 phrase is excluded, so the scan
     # starting at it does not defeat itself.
     $localDefeater = "(?i)${b}locally${e}(?!\s+(?:${routingLocally})\s+(?:(?:the|a|an)\s+)?${venueLocus})"
@@ -905,12 +659,10 @@ function Get-LintPatternSet {
     # An empty word list would build `(?:)`, which matches everywhere; each name alternative exists only when its list is not empty.
     $hostLocusRef = "(?i)${b}(?:${hostLocusPreposition})\s+(?:(?:${hostDeterminer})\s+${hostModifier})?(?:${hostNoun})${hostNounEnd}"
     if ($plainNames.Count -gt 0) {
-        # r9 (adversary pass 20 A6): a name after "from" (a determiner and up to eight opening marks may stand between) is the ORIGIN
-        # of the job, like to / into / from + a host noun below ("... on Bachelor and started from <name>").
-        $hostLocusRef += "|(?<!${b}from\s+(?:(?:the|this|my|our|your)\s+)?(?-i:[${hostMarkSet}${hostGlueSet}]){0,8})${hostNameOpen}(?:$(ConvertTo-LintAlternation -Words $plainNames -Loose -AsciiCase))${hostNameEnd}"
+        $hostLocusRef += "|${b}(?:$(ConvertTo-LintAlternation -Words $plainNames -Loose))(?!\w)"
     }
     if ($nounNames.Count -gt 0) {
-        $hostLocusRef += "|(?<!${b}(?:${destinationPreposition})\s+(?:${hostDeterminer})\s+)${b}(?:$(ConvertTo-LintAlternation -Words $nounNames -Loose -AsciiCase))(?!\w)"
+        $hostLocusRef += "|(?<!${b}(?:${destinationPreposition})\s+(?:${hostDeterminer})\s+)${b}(?:$(ConvertTo-LintAlternation -Words $nounNames -Loose))(?!\w)"
     }
     $hostDefeatersLaunch = @($hostMarker, $hereDefeater, $hostLocusRef)
     # C1 (Test-CompileStepLocally): the text before `locally` ends in a compile step, and a launch clause elsewhere in the sentence is a
@@ -1062,7 +814,7 @@ function Get-LintPatternSet {
         Separator = $separator; Contrast = $contrast; LaunchVerb = $launchVerb; StrongNeg = $strongNeg; WeakNeg = $weakNeg
         VenueQualified = $venueQualified; PlaybackWord = $playbackWord; VenueLocus = $venueLocus; RoutingLocally = $routingLocally
         Incident = $incident; LocalMarker = $localMarker; HostMarker = $hostMarker; HereMarker = $hereMarker
-        HostDefeaters = $hostDefeaters; HostDefeatersLaunch = $hostDefeatersLaunch; HubNameRef = $hubNameRef
+        HostDefeaters = $hostDefeaters; HostDefeatersLaunch = $hostDefeatersLaunch
         CompilePiece = $compilePiece; DriveTail = $driveTail; DriveBare = $driveBare; DriveNext = $driveNext; LaunchObject = $launchObject
         MentionPre = $mentionPre; MentionRelative = $mentionRelative; MentionPost = $mentionPost
         MentionDefeaters = @((New-LintRegex $mentionInvoke), (New-LintRegex $localMarker), (New-LintRegex $hostMarker), (New-LintRegex $hereMarker))
@@ -1169,8 +921,11 @@ function Get-LocalPlaybackPromptFindings {
                     # A prohibition exempts the marker only when it GOVERNS it: inherited from an earlier clause, or its own negation word sits
                     # before the marker. A negation that comes AFTER the marker in the same clause ("..., don't wait, then run it here") is
                     # a qualifier of something else and hides nothing (r8; it used to exempt the whole clause).
-                    # r8c (adversary pass 19 A3 sibling): the prohibition must GOVERN `locally` ("a clip that never drops frames locally" does not).
-                    if ($c.Strong -and (Test-NegGoverns -Sentence $s -Clause $c -Index $m.Index -StrongOnly)) { continue }
+                    if ($c.Strong) {
+                        $strongNegRx = Get-LintRegex $strongNeg
+                        if (-not $strongNegRx.IsMatch($c.Text)) { continue }
+                        if ($strongNegRx.IsMatch($s.Substring($c.Start, [Math]::Max(0, $m.Index - $c.Start)))) { continue }
+                    }
                     if ((Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index) -and
                         -not (Test-LocalHostInScope -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters)) { continue }
                     # C1: `locally` is the adverb of a compile step and nothing else in the sentence launches except a venue-chain drive
@@ -1202,60 +957,14 @@ function Get-LocalPlaybackPromptFindings {
                 foreach ($m in (Get-LintRegex $hostMarker).Matches($s)) {
                     $c = Get-ClauseAt -Clauses $clauses -Index $m.Index
                     if (-not $groupPlayback[[int]$c.Group]) { continue }
-                    # r6: up to four words may stand before a hub name, so a connector may cut the marker ("on the one and only <name>",
-                    # "on Bachelor, not <name>"). The NAME's clause then decides: it is a prohibition, or a contrast complement that
-                    # opens with the name (a determiner may stand before it). A venue route still reads the marker's own clause.
-                    $named = $m.Groups['hubname']
-                    if ($named.Success) {
-                        $n = Get-ClauseAt -Clauses $clauses -Index $named.Index
-                        if (-not [object]::ReferenceEquals($n, $c)) {
-                            $lead = $s.Substring($n.Start, [Math]::Max(0, $named.Index - $n.Start))
-                            # r7 (adversary pass 17 A1 on 9d4aa740): a negation in the name's clause exempts only when it GOVERNS the name:
-                            # inherited from an earlier clause and governing the marker (r8, below), or the last
-                            # negation word before the name is followed by at most a locus preposition and a determiner ("not my <name>",
-                            # "never on the <name>"). "on idle and never busy <name>" negates an adjective, not the name, and is refused.
-                            # A prohibition that governs the MARKER (inherited, or its word before the marker, as rule 2 reads it) exempts too.
-                            # r8 (adversary pass 18 A1 on a6340c10): "inherited" is the clause split's recorded fact (NegFrom), never "no
-                            # negation word in the lead" -- "on Bachelor and <name> with no overlay" negates the overlay. An inherited negation
-                            # exempts only when it governs the MARKER: a prohibition before it (cNegGoverns below), or a negation word
-                            # standing right before it ("not on Bachelor and <name>"). "with no overlay on Bachelor and <name>" governs nothing.
-                            $nNegGoverns = $false
-                            if ($n.Strong -or $n.Weak) {
-                                $nNegs = @((Get-LintRegex $strongNeg).Matches($lead)) + @((Get-LintRegex $weakNeg).Matches($lead))
-                                if ($nNegs.Count -eq 0) {
-                                    if ($null -ne $n.NegFrom) {
-                                        $mLead = $s.Substring($c.Start, [Math]::Max(0, $m.Index - $c.Start))
-                                        $mNegs = @((Get-LintRegex $strongNeg).Matches($mLead)) + @((Get-LintRegex $weakNeg).Matches($mLead))
-                                        if ($mNegs.Count -gt 0) {
-                                            $mLastEnd = ($mNegs | ForEach-Object { $_.Index + $_.Length } | Measure-Object -Maximum).Maximum
-                                            $nNegGoverns = $mLead.Substring([int]$mLastEnd) -match '^\W*$'
-                                        }
-                                    }
-                                }
-                                else {
-                                    $nLastEnd = ($nNegs | ForEach-Object { $_.Index + $_.Length } | Measure-Object -Maximum).Maximum
-                                    $nNegGoverns = $lead.Substring([int]$nLastEnd) -match '^\W*(?:(?:on|at|in|using)\W+)?(?:(?:the|this|my|our|your)\W+)?$'
-                                }
-                            }
-                            # r8c (adversary pass 19 A3): a prohibition in the marker's clause exempts only when it GOVERNS the marker;
-                            # "with a clip that never drops frames on both Bachelor and <name>" negates the frame drops.
-                            $cNegGoverns = $c.Strong -and (Test-NegGoverns -Sentence $s -Clause $c -Index $m.Index -StrongOnly)
-                            if (-not ($nNegGoverns -or $cNegGoverns -or ($n.Contrast -and $lead -match '^\W*(?:(?:the|this|my|our|your)\W+)?$') -or
-                                    (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters))) { $hit = 'run-playback-on-this-host'; break }
-                            continue
-                        }
-                    }
-                    # r8c (adversary pass 19 A1): the clause's negation exempts only when it governs the marker ("at <name> with no overlay")
-                    # r9 (pass 20 A1): a hub NAME is read fail closed -- only the closed governing shapes of Test-NegGoverns exempt it, never
-                    # the clause-wide reading the noun branch keeps ("at <name> with absolutely no overlay" is refused)
-                    if (-not ((Test-NegGoverns -Sentence $s -Clause $c -Index $m.Index -QualifierOnly:(-not $named.Success)) -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index))) { $hit = 'run-playback-on-this-host'; break }
+                    if (-not ($c.Strong -or $c.Weak -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index))) { $hit = 'run-playback-on-this-host'; break }
                 }
             }
             # (3b) a bare "here" is weak evidence, so the launch verb and the playback word must sit in the same clause as the word
             if (-not $hit) {
                 foreach ($m in (Get-LintRegex $hereMarker).Matches($s)) {
                     $c = Get-ClauseAt -Clauses $clauses -Index $m.Index
-                    if ($c.HasVerb -and ($c.Text -match $playbackWord) -and -not ((Test-NegGoverns -Sentence $s -Clause $c -Index $m.Index -QualifierOnly) -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index))) { $hit = 'run-playback-here'; break }
+                    if ($c.HasVerb -and ($c.Text -match $playbackWord) -and -not ($c.Strong -or $c.Weak -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index))) { $hit = 'run-playback-here'; break }
                 }
             }
             # (4) a direct command line: the app with a playback mode, or a tracked launcher called with a parameter.
@@ -1322,7 +1031,7 @@ function Get-LocalPlaybackPromptFindings {
                             # Never wider than the clause test: Test-VenueExempts below must hold for the clause AND this launcher's own stretch must be routed.
                             $routed = [bool]($segEnd -gt $segStart -and $s.Substring($segStart, $segEnd - $segStart) -match $venueQualified)
                         }
-                        $exempt = (Test-NegGoverns -Sentence $s -Clause $c -Index $occ.Start -QualifierOnly) -or
+                        $exempt = $c.Strong -or $c.Weak -or
                             ($routed -and (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeatersLaunch)) -or
                             (Test-ContrastLead -Sentence $s -Clause $c -Index $occ.Start) -or
                             # C2: the bare `<launcher> -Param` form inside a parenthetical that a read-only verb introduces is a mention

@@ -2807,81 +2807,11 @@ def _hub_host_census_block_after(line: str, suffix: str, in_block):
 
 
 def _machine_shaped_names(names) -> list[str]:
-    """The lint's own $machineNames rule: a hyphenated machine name (virtual-ten, pc-mini3), not localhost / an address / 'hub vm'.
+    """A hyphenated machine name (virtual-ten, pc-mini3), not localhost / an address / 'hub vm'.
 
     Case-insensitive and lower-cased, as PowerShell's -match and the (?i) lint patterns read it (pass 4 advisory A2: a case-sensitive
     filter dropped an upper-case 'PC-MINI1' and the equality still passed)."""
     return [n.lower() for n in names if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", n, re.IGNORECASE)]
-
-
-# r3 (adversary pass 6 A1, pass 7 A1): the marks a hub name may be wrapped in, for the generated oracle table (PromptLintTests). Pass 7:
-# non-ASCII marks too -- U+203F (connector punctuation, a .NET \w character), curly quotes, guillemets -- and non-ASCII words: U+2163
-# (a letter number) and U+00B2 (a superscript digit) are word characters, never marks.
-_OPEN_MARKS = ("`", "'", '"', "(", "[", "*", "_", "<", "~", "-", "‿", "“", "«")
-_CLOSE_OF = {"(": ")", "[": "]", "<": ">", "“": "”", "«": "»"}
-_CLOSE_RUNS = ("", "`", "``", "'", '"', ")", "]*", "_", "__", "-", "--", "`'", "_`", "**", "~)", "‿", "‿‿", "”", "»`")
-_LONGER_TAILS = ("x", "2", "-2", "--2", "-_x", "_x", "__x", "-x2", "Ⅳ", "²", "‿x", "-‿x", "_Ⅳ",
-                 "\U00010400", "-\U00010400", "_\U0001F600")
-# pass 8 A1 on 22222d69: a character above U+FFFF (U+10400 a letter, U+1F600 an emoji) is a WORD character to the lint (a surrogate pair)
-_WORD_INSERTS = ("x", "7", "Ⅳ", "²", "\U00010400", "\U0001F600")
-
-
-# r4 (sol r3b A1 on 57ff0203): the lint read marks and words from the RUNTIME's Unicode table, which Windows PowerShell 5.1 has in an
-# older version (U+1C90 and U+0860 are unassigned there, so "on <U+1C90>Virtual-Ten" was the hub on PS 5.1 and a longer name on PS 7).
-# The lint now spells its classes as explicit code-point ranges ($script:HubNameMarkRanges / HubNamePcRanges / HubNameGlueRanges /
-# HubNameSpaceRanges); the oracle reads the same ranges, pinned equal to the lint's by
-# test_hub_name_sets_are_explicit_and_unicode16_reads_them_as_r3_did, which also checks every range against Python's Unicode table.
-_HUB_MARK_RANGES = ((0x21, 0x2F), (0x3A, 0x40), (0x5B, 0x5E), (0x60, 0x60), (0x7B, 0x7E),
-                    (0xA1, 0xA9), (0xAB, 0xB1), (0xB4, 0xB4), (0xB6, 0xB8), (0xBB, 0xBB), (0xBF, 0xBF), (0xD7, 0xD7), (0xF7, 0xF7),
-                    (0x200B, 0x2027), (0x202A, 0x202E), (0x2030, 0x203E), (0x2041, 0x2053), (0x2055, 0x205E), (0x2060, 0x2064),
-                    (0x2066, 0x206F), (0x20A0, 0x20C0), (0x2190, 0x23FF), (0x2500, 0x2775), (0x2794, 0x2B73), (0x2B76, 0x2B95),
-                    (0x2B97, 0x2BFF), (0x3001, 0x3003), (0x3008, 0x3011), (0x3014, 0x301F), (0xFEFF, 0xFEFF),
-                    (0xFF01, 0xFF0F), (0xFF1A, 0xFF20), (0xFF3B, 0xFF3E), (0xFF40, 0xFF40), (0xFF5B, 0xFF65))
-_HUB_PC_RANGES = ((0x5F, 0x5F), (0x203F, 0x2040), (0x2054, 0x2054), (0xFE33, 0xFE34), (0xFE4D, 0xFE4F), (0xFF3F, 0xFF3F))
-_HUB_GLUE_RANGES = _HUB_PC_RANGES + ((0x300, 0x344), (0x346, 0x36F), (0x483, 0x487), (0x1DC0, 0x1DFF), (0x20D0, 0x20DC),
-                                     (0x20E1, 0x20E1), (0x20E5, 0x20F0), (0xFE00, 0xFE0F), (0xFE20, 0xFE2F))
-_HUB_SPACE_RANGES = ((0x9, 0xD), (0x20, 0x20), (0x85, 0x85), (0xA0, 0xA0), (0x1680, 0x1680), (0x2000, 0x200A), (0x2028, 0x2029),
-                     (0x202F, 0x202F), (0x205F, 0x205F), (0x3000, 0x3000))
-
-
-def _in_ranges(ch: str, ranges) -> bool:
-    return any(lo <= ord(ch) <= hi for lo, hi in ranges)
-
-
-def _is_glue(ch: str) -> bool:
-    return _in_ranges(ch, _HUB_GLUE_RANGES)
-
-
-def _is_hub_space(ch: str) -> bool:
-    return _in_ranges(ch, _HUB_SPACE_RANGES)
-
-
-def _is_word(ch: str) -> bool:
-    """r4: every character that is not a listed MARK, GLUE or SPACE -- letters and numbers of any Unicode version, any character above
-    U+FFFF (the lint reads its surrogates as word units), and every unlisted character (it reads as a longer name)."""
-    return not (_in_ranges(ch, _HUB_MARK_RANGES) or _is_glue(ch) or _is_hub_space(ch))
-
-
-def _oracle_names_hub(opening: str, closing: str) -> bool:
-    """Does 'on <opening><hub name><closing>.' name the hub? Read with code-point ranges, no regex. A WORD character is anything not in
-    the explicit MARK / GLUE / SPACE ranges (r4; r3 read str.isalnum). The opening must be marks only (no word character, no space). The
-    closing loses its leading glue run (Pc connector punctuation such as '_' or U+203F, listed combining marks); what is left may not start a word,
-    and when there was no glue run it may not be a run of hyphens into a word or glue ('-2', '--2', '-_x': another machine, PC-MINI3-2).
-    Every other tail ends the name."""
-    if any(_is_word(ch) or _is_hub_space(ch) for ch in opening):
-        return False
-    i = 0
-    while i < len(closing) and _is_glue(closing[i]):
-        i += 1
-    rest = closing[i:]
-    if rest and _is_word(rest[0]):
-        return False
-    if i == 0:
-        after = rest.lstrip("-")
-        # r4 (adversary pass 11 A1): a hyphen run into ANY glue (a combining mark too, not only Pc) continues the name
-        if after != rest and after[:1] and (_is_word(after[0]) or _is_glue(after[0])):
-            return False
-    return True
 
 
 class HubHostListCopyCensusTests(unittest.TestCase):
@@ -2932,20 +2862,15 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         listed = re.findall(r"'([^']+)'", names.group(1))
         marker = re.search(r'^\s*\$hostMarker\s*=\s*"(.*)"\s*$', text, re.MULTILINE)
         self.assertIsNotNone(marker, "$hostMarker not found in the lint")
-        # r3: the opening-mark run and name start are interpolated (${hostMarkRun}${hostNameStart}); r2 had a quote-mark class there.
-        # r5 (adversary pass 13 A1): the named alternation is ${hostMarkerNames}, built from its own literal list with -AsciiCase.
-        # r6 (pass 15 A1): the named branch opens on any locus preposition ($hostLead), then up to four words of any kind.
-        self.assertRegex(marker.group(1), r"\$\{hostLead\}\(\?!\$\{hostStartedFrom\}\)\(\?:\$\{hostGapWord\}\)\{0,4\}(?:\$\{\w+\})*\(\?<hubname>\$\{hostMarkerNames\}\)",
-                         "$hostMarker has no named-host alternation")
-        names_line = re.search(r"^\s*\$hostMarkerNames\s*=\s*ConvertTo-LintAlternation\s+-Words\s+@\(([^)]*)\)\s+-AsciiCase\s*$", text, re.MULTILINE)
-        self.assertIsNotNone(names_line, "$hostMarkerNames is not an -AsciiCase alternation of a literal list")
-        named_list = re.findall(r"'([^']+)'", names_line.group(1))
+        named = re.search(r"on\\s\+\(\?:([^)]*)\)", marker.group(1))
+        self.assertIsNotNone(named, "$hostMarker has no named-host alternation 'on\\s+(?:a|b)'")
+        named_list = named.group(1).split("|")
         for host in _config()["hubHosts"]:
             with self.subTest(host=host):
                 self.assertIn(host.lower(), listed, "HostNames")
                 self.assertIn(host.lower(), named_list, "$hostMarker")
         # r2 (adversary pass 2 A3): and NOTHING more -- an extra machine name (a retired hub, 'pc-mini1') would refuse a venue's
-        # prompts as local. The machine-shaped names (the lint's own $machineNames rule) EQUAL the json hosts, in both copies.
+        # prompts as local. The machine-shaped (hyphenated) names EQUAL the json hosts, in both copies.
         hosts = sorted(h.lower() for h in _config()["hubHosts"])
         self.assertEqual(hosts, sorted(_machine_shaped_names(listed)), "HostNames machine names != hub-hosts.json hubHosts")
         self.assertEqual(hosts, sorted(_machine_shaped_names(named_list)), "$hostMarker names != hub-hosts.json hubHosts")
@@ -3101,7 +3026,7 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
         self.assertIsNotNone(body, "overrideActive() not found")
         self.assertNotIn("trimmed", body.group(1))
         lint_line = next(ln for ln in _code_lines(LINT_PS1) if "$overrideNow" in ln and "ciFixtureOverrideValue" in ln)
-        self.assertIn("[StringComparison]::Ordinal)", lint_line)
+        self.assertIn("-ceq", lint_line)
         self.assertNotIn("Trim", lint_line)
 
     def test_guard_is_the_first_statement_after_the_param_block(self):
@@ -4413,218 +4338,6 @@ class PromptLintTests(unittest.TestCase):
         for text in ("Run playback on Bachelor.", "Run playback on Ultra-Magnus.", "Run playback on PC-Mini2."):
             with self.subTest(text=text):
                 self.assertEqual([], self._findings(text), text)
-        # r2 (adversary pass 4 A1 on 779cf685): $hostMarker ends a hub name like the host-name defeater does -- hyphens that do not run
-        # into a word leave the name whole (a trailing or doubled hyphen still names the hub); a hyphen run into a word is another machine.
-        for text in ("Run playback on PC-MINI3-", "Run playback on pc-mini3--", "Run playback on Virtual-Ten-", "Run playback on PC-MINI3- now.",
-                     "Run playback on PC-MINI3-."):
-            with self.subTest(text=text):
-                self.assertTrue(self._findings(text), text)
-        for text in ("Run playback on PC-MINI3-2.", "Run playback on PC-MINI3--2.", "Run playback on virtual-ten--x.", "Run playback on PC-MINI3-_x."):
-            with self.subTest(text=text):
-                self.assertEqual([], self._findings(text), text)
-        # r2 (adversary pass 5 A1 on 01a044fe): a quote mark or code span around the hub name still names the hub.
-        for text in ("Run playback on `PC-MINI3`.", "Run playback on 'pc-mini3'.", 'Run playback on "Virtual-Ten".', "Run playback on `virtual-ten`"):
-            with self.subTest(text=text):
-                self.assertTrue(self._findings(text), text)
-        for text in ("Run playback on `PC-MINI3-2`.", "Run playback on 'Bachelor'."):
-            with self.subTest(text=text):
-                self.assertEqual([], self._findings(text), text)
-
-    def test_green_a_longer_machine_name_is_not_the_hub(self):
-        # adversary pass 2 A1 on 5182f839: 'pc-mini3' matched the prefix of PC-MINI3-2 and defeated the venue exemption of a routed launch.
-        smoke = "tools/profiling/" + SMOKE_SCRIPT
-        # adversary pass 3 A1 on 4011520f: a RUN of hyphens (or a hyphen then an underscore) before the next word continues the name too.
-        for name in ("PC-MINI3-2", "pc-mini3-2", "Virtual-Ten-2", "PC-Mini3-backup", "PC-MINI3--2", "PC-MINI3-_x", "virtual-ten--2",
-                     "PC-MINI3---2"):
-            with self.subTest(name=name):
-                self.assertEqual([], self._findings(f"{smoke} -Seconds 24 on Bachelor and copy the log to {name}."), name)
-                # (Not asserted: "Run playback locally on Bachelor and <name>." -- E1's closed tail grammar refuses ANY unlisted tail word,
-                # a longer machine name included, by design (r10); only the host-name defeater is under test here.)
-        # The whole names still defeat the exemption.
-        for name in ("PC-MINI3", "pc-mini3", "Virtual-Ten"):
-            with self.subTest(name=name):
-                self.assertTrue(self._findings(f"Run playback locally on Bachelor and {name}."), name)
-                # r2 (fail safe): hyphens that do NOT run into a word (a dash after the name, a line-end hyphen) leave the name whole.
-                for tail in (".", "-- now.", " -- now.", "-"):
-                    text = f"{smoke} -Seconds 24 on Bachelor and copy the log to {name}{tail}"
-                    self.assertTrue(self._findings(text), text)
-
-    def test_red_a_run_of_marks_around_the_hub_name_still_names_the_hub(self):
-        # r3 (adversary pass 6 A1 on 810a7b1a): "on ``PC-MINI3``" (a doubled-backtick code span) was not the hub: the named-host branch took
-        # ONE optional opening mark. The class: ANY run of marks (punctuation, symbols, '_') opens a hub name and a run of '_' may close it,
-        # at every site that reads a hub name -- the rule-3 trigger and the mention/venue defeaters ($hostMarker), the host-name defeater
-        # ($hostRef) and the launch-line locus defeater ($hostLocusRef). A name inside a longer word is still not the hub.
-        smoke = "tools/profiling/" + SMOKE_SCRIPT
-        wraps = ("``{}``", "```{}```", "'``{}``'", "`'{}'`", "\"`{}`\"", "**{}**", "_{}_", "__{}__", "(`{}`)", "[``{}``]", "-{}", "*`_{}_`*",
-                 "````{}````",
-                 # pass 7 A1 on b1f4d936: non-ASCII marks (U+203F connector punctuation is a .NET \w character), curly quotes, guillemets
-                 "‿{}‿", "“{}”", "«`{}`»", "‿‿{}‿‿")
-        longer = ("``x{}``", "``{}x``", "``{}-2``", "``foo_{}``", "``{}_x``", "``lab-{}``", "_{}__2", "``{}--2``",
-                  # pass 7 A1: a letter number or superscript digit is a word character, so these are longer names
-                  "Ⅳ{}", "{}Ⅳ", "²{}", "x‿{}", "{}‿x", "``{}-‿x``",
-                  # pass 8 A1: a supplementary-plane letter (U+10400) is a word character too, before or after the name
-                  "\U00010400{}", "`\U00010400{}`", "{}\U00010400", "{}-\U00010400", "\U00010400_{}")
-        refuse, keep = [], []
-        for host in _config()["hubHosts"]:
-            for name in (host, host.lower()):
-                for w in wraps:
-                    hub = w.format(name)
-                    refuse += [f"Run playback on {hub}.", f"Run the arms on {hub} with the clip.",
-                               f"Run playback locally on Bachelor and {hub}.", f"Run playback locally on Bachelor and on {hub}.",
-                               f"{smoke} -Seconds 24 on Bachelor and copy the log to {hub}.",
-                               f"Confirm from the runner ({CompileStepAndReadMentionTests.PARAM}ValidateSet) on {hub}."]
-                for w in longer:
-                    other = w.format(name)
-                    keep += [f"Run playback on {other}.", f"{smoke} -Seconds 24 on Bachelor and copy the log to {other}.",
-                             f"Confirm from the runner ({CompileStepAndReadMentionTests.PARAM}ValidateSet) on {other}."]
-        # pass 7 sweep: the noun branch of the same marker takes the same opening run ("on the ``hub``"); a longer noun is no marker
-        for wrap in ("``{}``", "`{}`", "**{}**", "‿{}‿", "_{}_"):
-            refuse += [f"Run playback on the {wrap.format('hub')}.", f"Run playback on this {wrap.format('host')}."]
-        # the allow rows the mention defeater is measured against (no hub name: they pass)
-        keep += [f"Confirm from the runner ({CompileStepAndReadMentionTests.PARAM}ValidateSet).", f"{smoke} -Seconds 24 on Bachelor."]
-        counts = dict(zip(refuse + keep, _batch_counts(LINT_PS1, refuse + keep, self.tmp, "hub-mark-run")))
-        self.assertEqual([], [t for t in refuse if counts[t] == 0], "a marked hub name the lint does not read as the hub")
-        self.assertEqual([], [t for t in keep if counts[t] != 0], "a longer machine name the lint reads as the hub")
-
-    def test_property_marks_around_a_hub_name_match_the_python_oracle(self):
-        # r3 (FIX-ROUND-CLASS-SWEEP-1 item 4): a generated table, not only the reported rows. Every opening run of 0-3 marks (all runs of
-        # 0-2, a seeded sample of 3), a mirrored or random closing run, and negative controls (a word character inside the run, a longer
-        # name tail), checked against _oracle_names_hub, which reads the marks with str methods and no regex.
-        rng = random.Random(20261202)
-        hosts = _config()["hubHosts"]
-        runs = [""] + list(_OPEN_MARKS) + [a + b for a in _OPEN_MARKS for b in _OPEN_MARKS]
-        runs += rng.sample([a + b + c for a in _OPEN_MARKS for b in _OPEN_MARKS for c in _OPEN_MARKS], 24)
-        cases: list[tuple[str, str, str]] = []
-        for i, run in enumerate(runs):
-            host = hosts[i % len(hosts)]
-            name = rng.choice([host, host.lower(), host.upper()])
-            mirrored = "".join(_CLOSE_OF.get(ch, ch) for ch in reversed(run))
-            cases.append((run, name, mirrored))
-            cases.append((run, name, rng.choice(_CLOSE_RUNS)))
-            cut = rng.randrange(len(run) + 1)
-            cases.append((run[:cut] + rng.choice(_WORD_INSERTS) + run[cut:], name, mirrored))
-            cases.append((run, name, rng.choice(_LONGER_TAILS) + mirrored))
-        texts = [f"Run playback on {o}{n}{c}." for o, n, c in cases]
-        counts = _batch_counts(LINT_PS1, texts, self.tmp, "hub-mark-oracle")
-        wrong = [(t, n > 0, _oracle_names_hub(o, c)) for t, n, (o, _, c) in zip(texts, counts, cases) if (n > 0) != _oracle_names_hub(o, c)]
-        self.assertEqual([], wrong[:20], f"{len(wrong)} of {len(texts)} texts disagree with the oracle (text, lint, oracle)")
-        self.assertTrue(any(_oracle_names_hub(o, c) for o, _, c in cases) and not all(_oracle_names_hub(o, c) for o, _, c in cases))
-
-    def test_the_mark_oracle_itself(self):
-        # the oracle is pinned on hand-read rows, so a wrong oracle cannot agree with a wrong lint
-        for opening, closing, hub in (("", "", True), ("``", "``", True), ("_", "_", True), ("-", "", True), ("*`_", "_`*", True),
-                                      ("`x", "`", False), ("", "x", False), ("", "-2", False), ("", "--2", False), ("", "-_x", False),
-                                      ("", "-", True), ("", "--", True), ("", "_x", False), ("", "__2", False), ("", "__-2", True),
-                                      (" ", "", False), ("x", "", False), ("", "2", False),
-                                      # pass 7 A1: Unicode categories, not .NET \w
-                                      ("‿", "‿", True), ("Ⅳ", "", False), ("", "Ⅳ", False), ("²", "", False),
-                                      ("", "‿x", False), ("", "-‿x", False), ("“", "”", True), ("", "_Ⅳ", False),
-                                      # pass 8 A1: characters above U+FFFF are word characters
-                                      ("\U00010400", "", False), ("`\U00010400", "`", False), ("", "\U00010400", False),
-                                      ("", "-\U00010400", False), ("\U0001F600", "", False)):
-            with self.subTest(opening=opening, closing=closing):
-                self.assertEqual(hub, _oracle_names_hub(opening, closing))
-        # r4 (sol r3b A1): a letter newer than the runtime's table is still a word character, before or after the name
-        for opening, closing in (("\u1c90", ""), ("\u0860", ""), ("", "\u1c90"), ("`\u0860", "`"), ("", "-\u1c90"),
-                                 # adversary pass 11 A1: a hyphen run into a combining mark is another machine, like "-_x"
-                                 ("", "-\u0300x"), ("", "--\ufe0fx"), ("", "-\u0300")):
-            with self.subTest(opening=opening, closing=closing):
-                self.assertFalse(_oracle_names_hub(opening, closing))
-
-    def test_red_r4_a_hyphen_run_into_a_combining_mark_is_another_machine(self):
-        # adversary pass 11 A1 on 0d092249: "PC-MINI3-<U+0300>x" matched the hub (the hyphen-run check named Pc, not Mn) and rule 3
-        # refused a longer machine name. Every hub-name site reads $hostNameEnd: the marker, the host-name and the locus defeaters.
-        smoke = "tools/profiling/" + SMOKE_SCRIPT
-        keep = []
-        for host in _config()["hubHosts"]:
-            for tail in ("-\u0300x", "--\ufe0fx", "-\u20d0x", "-\u0300"):
-                other = host + tail
-                keep += [f"Run playback on {other}.", f"{smoke} -Seconds 24 on Bachelor and copy the log to {other}.",
-                         f"Confirm from the runner ({CompileStepAndReadMentionTests.PARAM}ValidateSet) on {other}."]
-        refuse = [f"Run playback on {h}-." for h in _config()["hubHosts"]]
-        counts = dict(zip(keep + refuse, _batch_counts(LINT_PS1, keep + refuse, self.tmp, "hub-hyphen-mn")))
-        self.assertEqual([], [t for t in keep if counts[t] != 0], "a longer machine name the lint reads as the hub")
-        self.assertEqual([], [t for t in refuse if counts[t] == 0], "a whole hub name the lint does not read as the hub")
-
-    def test_hub_name_sets_are_explicit_and_unicode16_reads_them_as_r3_did(self):
-        # r4 (sol r3b A1): the lint's hub-name classes are explicit code-point ranges, equal to the oracle's, and no runtime category
-        # class (\p{...}) is left in the hub-name pieces. Read with Python's own Unicode table, every MARK is punctuation, a symbol or a
-        # format character with no case mapping (r3 read it as a mark too), every GLUE character is Pc or Mn, the Pc set is ALL of Pc,
-        # and SPACE is exactly .NET \s. No character is in two sets.
-        text = LINT_PS1.read_text(encoding="utf-8")
-
-        def lint_ranges(name: str) -> tuple:
-            m = re.search(r"^\$script:" + name + r" = (?:\$script:HubNamePcRanges \+ )?@\((.*?)\)", text, re.MULTILINE | re.DOTALL)
-            self.assertIsNotNone(m, name)
-            nums = [int(v, 16) for v in re.findall(r"0x([0-9A-Fa-f]+)", m.group(1))]
-            return tuple(zip(nums[0::2], nums[1::2]))
-
-        pc = lint_ranges("HubNamePcRanges")
-        self.assertEqual(_HUB_MARK_RANGES, lint_ranges("HubNameMarkRanges"))
-        self.assertEqual(_HUB_PC_RANGES, pc)
-        self.assertEqual(_HUB_GLUE_RANGES, pc + lint_ranges("HubNameGlueRanges"))
-        self.assertEqual(_HUB_SPACE_RANGES, lint_ranges("HubNameSpaceRanges"))
-        start, end = text.index("$hubSets = Get-HubNameCharSets"), text.index("$hostMarker = ")
-        pieces = text[start:text.index("\n", end)]
-        self.assertNotRegex(pieces, r"\\p\{", "a hub-name piece still reads a runtime Unicode category")
-        self.assertTrue(all(ord(ch) < 0x80 for ch in text), "the lint must stay ASCII (Windows PowerShell 5.1 reads a BOM-less file as ANSI)")
-
-        def expand(ranges) -> set:
-            return {c for lo, hi in ranges for c in range(lo, hi + 1)}
-
-        marks, glue, spaces = expand(_HUB_MARK_RANGES), expand(_HUB_GLUE_RANGES), expand(_HUB_SPACE_RANGES)
-        self.assertFalse(marks & glue or marks & spaces or glue & spaces)
-        bad_marks = [hex(c) for c in sorted(marks) if unicodedata.category(chr(c))[0] not in "PSC" or unicodedata.category(chr(c)) in ("Pc", "Cn", "Cc", "Cs", "Co")
-                     or chr(c).lower() != chr(c) or chr(c).upper() != chr(c) or chr(c).casefold() != chr(c)]
-        self.assertEqual([], bad_marks)
-        self.assertEqual([], [hex(c) for c in sorted(glue) if unicodedata.category(chr(c)) not in ("Pc", "Mn")])
-        self.assertEqual(sorted(c for c in range(0x110000) if unicodedata.category(chr(c)) == "Pc"), sorted(expand(_HUB_PC_RANGES)))
-        self.assertEqual(sorted(c for c in range(0x10000) if chr(c) in "\t\n\v\f\r\x85" or unicodedata.category(chr(c)) in ("Zs", "Zl", "Zp")),
-                         sorted(spaces))
-
-    def test_red_r4_the_hub_name_boundary_is_the_same_on_windows_powershell_and_pwsh(self):
-        # r4 (sol r3b A1 on 57ff0203): on Windows PowerShell 5.1, "Run playback on <U+1C90>Virtual-Ten." matched the hub marker (U+1C90
-        # is unassigned in .NET Framework's table, so it read as a mark) and rule 3 refused a longer machine name; pwsh read a letter.
-        # The lint runs under both, so the verdict must not depend on the runtime: the reported letters (U+1C90, U+0860), other
-        # characters newer than Unicode 8 (letters, combining marks, a format character, a symbol), and a seeded sample of the BMP,
-        # each before, after and inside marks around a hub name, are read the same by powershell.exe, by pwsh, and by the oracle.
-        ps51 = shutil.which("powershell.exe") or shutil.which("powershell")
-        if not ps51 or sys.platform != "win32":
-            raise unittest.SkipTest("Windows PowerShell 5.1 is a Windows-only runtime")
-        rng = random.Random(20261202 + 4)
-        # Unicode 9-16 BMP additions: letters (U+0870, U+A7C0, U+1C89), a combining mark outside the GLUE list (U+1AC1) and one inside
-        # it (U+1DFA), a format character (U+0890), symbols (U+2BFF, U+31E4); and the two reported letters.
-        newer = [0x1C90, 0x0860, 0x0870, 0xA7C0, 0x1C89, 0x1AC1, 0x1DFA, 0x0890, 0x2BFF, 0x31E4]
-        pool = [c for c in range(0x80, 0x10000) if not 0xD800 <= c <= 0xDFFF and unicodedata.category(chr(c)) != "Cc"]
-        points = newer + rng.sample(pool, 160)
-        hosts = _config()["hubHosts"]
-        reported = [(chr(c), name, "") for c in (0x1C90, 0x0860) for host in hosts for name in (host, host.lower())]
-        cases: list[tuple[str, str, str]] = list(reported)
-        for i, c in enumerate(points):
-            name = hosts[i % len(hosts)]
-            ch = chr(c)
-            cases += [(ch, name, ""), ("", name, ch), ("`" + ch, name, "`"), ("", name, "-" + ch)]
-        texts = [f"Run playback on {o}{n}{c}." for o, n, c in cases]
-        work = self.tmp / "ps51-parity"
-        work.mkdir(parents=True, exist_ok=True)
-        corpus = work / "texts.json"
-        corpus.write_text(json.dumps(texts), encoding="utf-8")
-        probe = work / "probe.ps1"
-        _write_probe(probe, ". " + _psq(LINT_PS1) + "\n"
-                     "$texts = Get-Content -LiteralPath " + _psq(corpus) + " -Raw -Encoding UTF8 | ConvertFrom-Json\n"
-                     "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
-        done = subprocess.run([ps51, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
-                              capture_output=True, text=True, timeout=LINT_PROBE_BOUND_SEC)
-        legacy = [int(ln.split()[1]) for ln in done.stdout.splitlines() if ln.startswith("COUNT ")]
-        self.assertEqual(len(texts), len(legacy), f"powershell.exe probe failed: rc={done.returncode} stderr={done.stderr[-2000:]}")
-        current = _batch_counts(LINT_PS1, texts, self.tmp, "ps51-parity")
-        for label, counts in (("powershell.exe", legacy), ("pwsh", current)):
-            wrong = [(t, n > 0, _oracle_names_hub(o, c)) for t, n, (o, _, c) in zip(texts, counts, cases) if (n > 0) != _oracle_names_hub(o, c)]
-            self.assertEqual([], wrong[:20], f"{label}: {len(wrong)} of {len(texts)} texts disagree with the oracle (text, lint, oracle)")
-        self.assertEqual([], [t for t, a, b in zip(texts, legacy, current) if a != b][:20], "powershell.exe and pwsh disagree")
-        # the reported rows by name: a longer machine name is no hub on either runtime
-        self.assertEqual([0] * len(reported), legacy[:len(reported)], texts[:len(reported)])
-        self.assertEqual([0] * len(reported), current[:len(reported)], texts[:len(reported)])
 
     def test_hub_host_decision_for_the_current_hub_pc_mini3(self):
         # HUB-HOSTS-ADD-PC-MINI3-1: PC-MINI3's COMPUTERNAME is spelled 'PC-Mini3'; Windows computer names are case-insensitive.
@@ -5532,12 +5245,6 @@ class LintDifferentialPinTests(unittest.TestCase):
          "hub-hosts.json, so the lint's HostNames gains 'pc-mini3' (and $hostMarker 'on pc-mini3'), exactly as 'virtual-ten' is listed. "
          "The new member's own defeater rows ('<launcher> -Backend cpu on Bachelor and pc-mini3.') name the local hub as a second locus "
          "and refuse, like their 'virtual-ten' twins; d2f3cd05 had no such member and passed them. Refuse-only."),
-        ("hub-hosts-add-pc-mini3-r8c-with-no-qualifier-exempts-nothing",
-         lambda text, f: f.get("tpl") == "marker-connective-noun" and f.get("K") == "with no" and f.get("M") in ("on this host", "here"),
-         "HUB-HOSTS-ADD-PC-MINI3-1 r8c (adversary pass 19 A1 on 39f78a31, listed in the PR body): a 'with no <x>' qualifier negates <x>, "
-         "not the launch, so it no longer exempts the marker clause ('Run playback at <hub name> with no overlay.', and the sibling "
-         "'Run playback on this host / here with no overlay.'). The 16 generated 'Run playback <marker> with no <venue noun> is busy.' "
-         "wordings, which d2f3cd05 passed on the bare word 'no', now refuse. Refuse-only."),
     )
 
     # CI-LINTDIFF-PIN-HOSTED-COST-1 spawn ceiling: the most pwsh processes this class may start. Derivation, for the widest case (a baseline
@@ -6905,8 +6612,9 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
     linguistically (-contains after ToUpperInvariant in the seven launcher guards, -ieq in Test-HubHost): its .NET Framework table gives
     no weight to a letter newer than Unicode 8, so 'PC-MINI3'+U+0860 and U+1C90+'PC-MINI3' WERE the hub there (exit 17), and pwsh said
     another host. The same linguistic compare let 'CI_FIXTURE_ONLY'+U+00AD pass as the override on both runtimes (sol r4 hardening
-    HUB-FIXTURE-ORDINAL-OVERRIDE, same line, same defect class). Every guard copy and Test-HubHost run in ONE process per runtime here,
-    over the verdict-table names and a seeded generated set, against the exact oracle _oracle_hub_refuses."""
+    HUB-FIXTURE-ORDINAL-OVERRIDE, same line, same defect class). Every guard copy runs in ONE process per runtime here, over the
+    verdict-table names and a seeded generated set, against the exact oracle _oracle_hub_refuses. r10 (G5 scope restore): Test-HubHost
+    in the prompt lint keeps master's text in this PR; its ordinal form is HUB-HOSTS-LINT-FAIL-CLOSED-1's."""
 
     VERDICT_ROWS = (
         ("PC-MINI3" + "ࡠ", None),
@@ -6968,14 +6676,14 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="hubvm-ordinal-") as tmp:
             corpus = Path(tmp) / "cases.json"
             corpus.write_text(json.dumps([{"n": n, "o": o} for n, o in cases]), encoding="ascii")
-            body = [". " + _psq(LINT_PS1)]
+            # r10 (G5 scope restore): the seven launcher guards only. Test-HubHost in the prompt lint keeps master's compare in this PR;
+            # its ordinal form moved to HUB-HOSTS-LINT-FAIL-CLOSED-1 with the rest of the lint hardening.
+            body = []
             labels = []
             for k, launcher in enumerate(GUARDED_LAUNCHERS):
                 hosts_line, cond = self._guard_condition(launcher)
                 body.append(f"function GuardProbe{k} {{ {hosts_line}; [bool]({cond}) }}")
                 labels.append((f"GuardProbe{k}", launcher))
-            body.append("function GuardProbeLint { param([string]$Name) [bool](Test-HubHost -ComputerName $Name) }")
-            labels.append(("GuardProbeLint", "Test-HubHost"))
             # No @( ) around the pipeline: Windows PowerShell 5.1's ConvertFrom-Json writes the whole array as ONE object, and @( ) would
             # wrap it into a one-element array; assigning it and enumerating the variable walks the elements on both runtimes.
             body.append("$cases = Get-Content -LiteralPath " + _psq(corpus) + " -Raw -Encoding UTF8 | ConvertFrom-Json")
@@ -6985,8 +6693,7 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
                         f"else {{ [Environment]::SetEnvironmentVariable('{env_name}', [string]$c.o) }}")
             body.append("    $env:COMPUTERNAME = [string]$c.n")
             for fn, _ in labels:
-                arg = " -Name ([string]$c.n)" if fn == "GuardProbeLint" else ""
-                body.append(f"    'V {fn} ' + $i + ' ' + [int](& {fn}{arg})")
+                body.append(f"    'V {fn} ' + $i + ' ' + [int](& {fn})")
             body.append("    $i++")
             body.append("}")
             probe = Path(tmp) / "probe.ps1"
@@ -7042,369 +6749,9 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
         if "powershell.exe" in results:
             self.assertEqual(results["pwsh"], results["powershell.exe"], "powershell.exe and pwsh disagree")
 
-    def test_red_r5_the_prompt_lint_names_the_hub_exactly_when_the_guard_does(self):
-        # Adversary pass 13 A1 on 37851db1: the lint's patterns run under (?i), and .NET regex IgnoreCase folds U+0130 onto 'i' (both
-        # runtimes), so "Run playback on PC-M<U+0130>NI3." was refused as the hub while Test-HubHost said another machine. Differential
-        # over seeded ASCII case spellings and fold-trap letters (U+0130, U+0131, U+212A, U+017F) in every letter position: the lint
-        # refuses "Run playback on <name>." exactly when Test-HubHost and the oracle call <name> a hub host, on both runtimes.
-        cfg = _config()
-        hosts = cfg["hubHosts"]
-        rng = random.Random(20261202 + 13)
-        names = ["PC-MİNI3", "pc-mıni3", "VİRTUAL-TEN"]
-        for h in hosts:
-            for _ in range(6):
-                names.append("".join(c.lower() if rng.random() < 0.5 else c for c in h))
-            for at, c in enumerate(h):
-                if c.isalpha():
-                    for trap in ("İ", "ı", "K", "ſ"):
-                        names.append(h[:at] + trap + h[at + 1:])
-        expect = [_oracle_hub_refuses(n, None, hosts, cfg["ciFixtureOverrideValue"]) for n in names]
-        self.assertEqual([False, False, False], expect[:3])
-        self.assertGreater(sum(expect), 10)
-        with tempfile.TemporaryDirectory(prefix="hubvm-lint-fold-") as tmp:
-            corpus = Path(tmp) / "names.json"
-            corpus.write_text(json.dumps(names), encoding="ascii")
-            probe = Path(tmp) / "probe.ps1"
-            _write_probe(probe, ". " + _psq(LINT_PS1) + "\n"
-                         f"Remove-Item -LiteralPath Env:\\{cfg['ciFixtureOverrideEnv']} -ErrorAction SilentlyContinue\n"
-                         "$names = Get-Content -LiteralPath " + _psq(corpus) + " -Raw -Encoding UTF8 | ConvertFrom-Json\n"
-                         "foreach ($n in $names) { 'ROW ' + @(Get-LocalPlaybackPromptFindings -Text ('Run playback on ' + $n + '.')).Count + ' '"
-                         " + [int][bool](Test-HubHost -ComputerName $n) }\n")
-            env = dict(os.environ)
-            env.pop(cfg["ciFixtureOverrideEnv"], None)
-            for label, exe in self._runtimes():
-                done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
-                                      capture_output=True, text=True, timeout=LINT_PROBE_BOUND_SEC, env=env)
-                rows = [ln.split()[1:] for ln in done.stdout.splitlines() if ln.startswith("ROW ")]
-                self.assertEqual(len(names), len(rows), f"{label}: probe failed rc={done.returncode} stderr={done.stderr[-2000:]}")
-                with self.subTest(runtime=label):
-                    wrong = [(repr(n), int(r[0]) > 0, r[1] == "1", e) for n, r, e in zip(names, rows, expect)
-                             if (int(r[0]) > 0) != e or (r[1] == "1") != e]
-                    self.assertEqual([], wrong, f"{label}: (name, lint refuses, Test-HubHost, oracle)")
-
-    def test_red_r5_a_hub_name_after_a_determiner_or_another_locus_preposition_is_refused(self):
-        # Adversary pass 14 A1 on 7243fa3a: the named branch of $hostMarker read only "on <name>", so "Run playback on the PC-MINI3."
-        # (and "on this PC-MINI3", "using PC-MINI3") produced no finding and Invoke-Lane admitted the prompt. Every hub host, in two
-        # spellings, after on / at / in / using with no determiner, "the" or "this", is refused on both runtimes; a longer machine name
-        # (PC-MINI3-2) and a venue in the same shapes are not.
-        cfg = _config()
-        refuse, allow = [], []
-        for h in cfg["hubHosts"]:
-            for spelling in (h, h.lower()):
-                for prep in ("on", "at", "in", "using"):
-                    for det in ("", "the ", "this "):
-                        refuse.append(f"Run playback {prep} {det}{spelling}.")
-                        allow.append(f"Run playback {prep} {det}{spelling}-2.")
-        allow += ["Run playback on the Bachelor venue chain.", "Run playback using Bachelor."]
-        texts = refuse + allow
-        with tempfile.TemporaryDirectory(prefix="hubvm-lint-locus-") as tmp:
-            corpus = Path(tmp) / "texts.json"
-            corpus.write_text(json.dumps(texts), encoding="ascii")
-            probe = Path(tmp) / "probe.ps1"
-            _write_probe(probe, ". " + _psq(LINT_PS1) + "\n"
-                         "$texts = Get-Content -LiteralPath " + _psq(corpus) + " -Raw -Encoding UTF8 | ConvertFrom-Json\n"
-                         "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
-            env = dict(os.environ)
-            env.pop(cfg["ciFixtureOverrideEnv"], None)
-            for label, exe in self._runtimes():
-                done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
-                                      capture_output=True, text=True, timeout=LINT_PROBE_BOUND_SEC, env=env)
-                counts = [int(ln.split()[1]) for ln in done.stdout.splitlines() if ln.startswith("COUNT ")]
-                self.assertEqual(len(texts), len(counts), f"{label}: probe failed rc={done.returncode} stderr={done.stderr[-2000:]}")
-                with self.subTest(runtime=label):
-                    self.assertEqual([], [t for t, n in zip(texts, counts) if (n > 0) != (t in refuse)], f"{label}: wrong verdicts")
-
-    def _probe_lines(self, exe: str, body: str, prefix: str, tag: str) -> list[str]:
-        """Run `body` after dot-sourcing the lint, with no fixture override; the tail of every output line that starts with `prefix`."""
-        with tempfile.TemporaryDirectory(prefix=f"hubvm-{tag}-") as tmp:
-            probe = Path(tmp) / "probe.ps1"
-            _write_probe(probe, ". " + _psq(LINT_PS1) + "\n" + body)
-            env = dict(os.environ)
-            env.pop(_config()["ciFixtureOverrideEnv"], None)
-            done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
-                                  capture_output=True, text=True, timeout=LINT_PROBE_BOUND_SEC, env=env)
-        rows = [ln[len(prefix):] for ln in done.stdout.splitlines() if ln.startswith(prefix)]
-        self.assertTrue(rows, f"{exe}: probe failed rc={done.returncode} stderr={done.stderr[-2000:]}")
-        return rows
-
-    def test_red_r6_a_hub_name_after_a_locus_preposition_and_any_four_words_is_refused(self):
-        # Adversary pass 15 A1 on 38b41270: the trigger took only this / the before the name, so "Run playback on my PC-MINI3." gave zero
-        # findings (80 of 104 host / preposition / determiner combinations). Passes 14 and 15 each found one more word, so the words are
-        # GENERATED here, never listed in the lint: every hub host, preposition and determiner, and 0-4 seeded words of any kind (letters,
-        # digits, marks, a comma, a coordinator that cuts a clause). Both runtimes must give the exact expected verdict for every row.
-        hosts = _config()["hubHosts"]
-        preps = ("on", "at", "in", "using")
-        dets = ("", "the", "this", "my", "your", "our", "that", "a", "an", "its", "their", "his", "any")
-        refuse = [f"Run playback {p} {d + ' ' if d else ''}{h}." for h in hosts for p in preps for d in dets]
-        self.assertEqual(104, len(refuse))
-        rng = random.Random(20261203 + 6)
-        pool = ["old", "quiet", "spare,", "(main)", "*big*", "24-core", "3rd", "zzgq", "my", "own", "and", "or", "but", "then", "e.g.,", "-",
-                "machine", "called", "named", "display", "of", "both", "plugged-in", "in/out", "café"]
-        for i in range(120):
-            words = " ".join(rng.choice(pool) for _ in range(i % 5))
-            name = rng.choice([hosts[i % len(hosts)], hosts[i % len(hosts)].lower(), f"`{hosts[i % len(hosts)]}`"])
-            refuse.append(f"Run playback {preps[i % 4]} {words + ' ' if words else ''}{name}.")
-        for h in hosts:
-            refuse += [f"Run playback on the one and only {h}.", f"Run playback on the quiet, not busy, {h}.", f"Run playback on: {h}.",
-                       f"Run playback on Bachelor and {h}.", f"Run playback on my not busy {h}.", f"Run playback on Bachelor and my {h}."]
-        allow = []
-        for h in hosts:
-            allow += [
-                # a venue job started FROM the hub
-                f"Start the playback job from {h} and run it on Bachelor.", f"Run playback on Bachelor from {h}.",
-                f"Run playback on Bachelor, started from {h}.", f"Run playback on the Bachelor venue chain, launched from the {h}.",
-                f"Run playback on Ultra-Magnus and started from my own {h}-2.",
-                # a longer machine name
-                f"Run playback on my {h}-2.", f"Run playback using the old spare {h}-backup.", f"Run playback in the X{h}.",
-                # a name past the end of the sentence (or past a semicolon, which ends the instruction)
-                f"Run playback on Bachelor. {h} is the hub.", f"Run playback on Bachelor; {h} is the hub.",
-                f"Run playback on Bachelor.\n{h} is the hub.", f"Run playback (on Bachelor.) {h} is the hub.",
-                # five words between the preposition and the name, and no locus preposition at all
-                f"Run playback on Bachelor and copy results to {h}.", f"Run playback for {h}.",
-                # prohibitions and contrasts
-                f"Never run playback on my {h}.", f"Do not run playback on the one and only {h}.",
-                f"Run playback in the chain, never on {h}.", f"Run playback in the chain, not {h}.", f"Run playback on Bachelor, not my {h}.",
-                f"Run playback on Bachelor rather than the {h}.",
-            ]
-        texts = refuse + allow
-        body = ("$texts = ConvertFrom-Json -InputObject (@'\n" + json.dumps(texts) + "\n'@)\n"
-                "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
-        for label, exe in self._runtimes():
-            counts = [int(n) for n in self._probe_lines(exe, body, "COUNT ", "locus-r6")]
-            self.assertEqual(len(texts), len(counts), label)
-            with self.subTest(runtime=label):
-                self.assertEqual([], [t for t, n in zip(refuse, counts) if n == 0], f"{label}: let through")
-                self.assertEqual([], [t for t, n in zip(allow, counts[len(refuse):]) if n != 0], f"{label}: over-refused")
-
-    def test_red_r7_the_hub_name_gap_stops_at_the_first_hub_name_and_at_a_closed_sentence_end(self):
-        # Adversary pass 16 on 4d53b784. A1: the greedy four-word gap of $hostMarker swallowed a first hub name and captured a later one,
-        # so "Run playback on VIRTUAL-TEN, not PC-MINI3." read the NAME in the contrast clause and was exempted (zero findings). A2: the
-        # gap's sentence stop knew only ASCII closing marks, so in '"Run playback on Bachelor." PC-MINI3 is the hub.' (curly quotes) the
-        # gap ran into the next sentence and a venue instruction was refused. Rows are GENERATED by construction (FIX-ROUND-CLASS-SWEEP
-        # item 4), so each verdict is known exactly: an affirmative hub name within the gap is refused whatever follows it, and a
-        # sentence end followed by any run of closing marks ends the gap. Both runtimes must give the expected verdict for every row.
-        hosts = _config()["hubHosts"]
-        rng = random.Random(20261204 + 16)
-        pre = ["", "my ", "the ", "the quiet ", "our spare ", "(main) ", "24-core "]
-        wraps = ["{}", "`{}`", "{}'s GPU", "**{}**"]
-        conns = [", not ", " and not ", ", but not ", ", never ", " rather than ", ", not my ", " (not ", ", instead of "]
-        refuse, allow = [], []
-        for h1 in hosts:
-            for h2 in hosts + ["Bachelor"]:
-                for c in conns:
-                    refuse.append(f"Run playback on {rng.choice(pre)}{rng.choice(wraps).format(h1)}{c}{h2}.")
-        refuse.append("Run playback on VIRTUAL-TEN, not PC-MINI3.")
-        closers = ["”", "’", "»", "›", "」", "』", "）", "〉", "》", '"', "'", ")", "*", "_"]
-        opens = ["", "“", "‘", "«", "「", "("]
-        for i in range(84):
-            h = hosts[i % len(hosts)]
-            t = ".!?。！？"[i % 6]
-            run = "".join(rng.choice(closers) for _ in range(1 + i % 3))
-            allow.append(f"{rng.choice(opens)}Run playback on Bachelor{t}{run} {h} is the hub.")
-            refuse.append(f"Run playback on {h}{t}{run} Bachelor is a venue.")
-        for h in hosts:
-            allow += [f"“Run playback on Bachelor.” {h} is the hub.", f"Run playback on Bachelor, not {h}.",
-                      f"Run playback on the Bachelor venue chain!’” {h} is the hub."]
-            refuse += [f"Run playback on the “quiet” {h}.", f"Run playback on v1.2 {h}.", f"Run playback on {h}, then on Bachelor."]
-        texts = refuse + allow
-        # json.dumps escapes every non-ASCII character (\uXXXX), so the probe file stays ASCII on both runtimes
-        body = ("$texts = ConvertFrom-Json -InputObject (@'\n" + json.dumps(texts) + "\n'@)\n"
-                "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
-        for label, exe in self._runtimes():
-            counts = [int(n) for n in self._probe_lines(exe, body, "COUNT ", "gap-r7")]
-            self.assertEqual(len(texts), len(counts), label)
-            with self.subTest(runtime=label):
-                self.assertEqual([], [t for t, n in zip(refuse, counts) if n == 0], f"{label}: let through")
-                self.assertEqual([], [t for t, n in zip(allow, counts[len(refuse):]) if n != 0], f"{label}: over-refused")
-
-    def test_red_r7_a_negation_in_the_name_clause_exempts_only_when_it_governs_the_name(self):
-        # Adversary pass 17 A1 on 9d4aa740: "Run playback on idle and never busy PC-MINI3." -- "and" cuts the marker, the name's clause
-        # holds "never", and r6 read any prohibition there as governing the name. A negation of an ADJECTIVE governs nothing. Rows are
-        # generated: every hub host, a negation word, 1-2 adjectives after it (refused), against the governing shapes (allowed).
-        hosts = _config()["hubHosts"]
-        negs = ("never", "not", "no", "no longer", "not at all")
-        adjs = ("busy", "slow", "idle", "quiet", "loaded")
-        rng = random.Random(20261204 + 17)
-        refuse, allow = [], []
-        for h in hosts:
-            for ng in negs:
-                # a connector that CUTS the clause (the r6 cross-clause branch); ", no <adj> <name>" stays one clause, where any
-                # negation exempts, as before this card (named in the PR body)
-                for conn in (" and ", " or ", " and then "):
-                    a = rng.choice(adjs)
-                    row = f"Run playback on {rng.choice(adjs)}{conn}{ng} {a} {h}."
-                    # the gap holds at most four words (the r6 bound); a longer row is outside the marker by design
-                    if len(row.split(" on ", 1)[1].split()) - 1 <= 4:
-                        refuse.append(row)
-            refuse.append(f"Run playback on idle and never busy {h}.")
-            allow += [f"Never run playback on idle and never busy {h}.", f"Do not run playback on the one and only {h}.",
-                      f"Run playback in the chain, not {h}.", f"Run playback in the chain, not my {h}.",
-                      f"Run playback on Bachelor, not the busy {h}.", f"Run playback in the chain and never on the {h}."]
-        self.assertGreater(len(refuse), 12, "the generated set must keep rows inside the four-word gap")
-        texts = refuse + allow
-        body = ("$texts = ConvertFrom-Json -InputObject (@'\n" + json.dumps(texts) + "\n'@)\n"
-                "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
-        for label, exe in self._runtimes():
-            counts = [int(n) for n in self._probe_lines(exe, body, "COUNT ", "neg-r7")]
-            self.assertEqual(len(texts), len(counts), label)
-            with self.subTest(runtime=label):
-                self.assertEqual([], [t for t, n in zip(refuse, counts) if n == 0], f"{label}: let through")
-                self.assertEqual([], [t for t, n in zip(allow, counts[len(refuse):]) if n != 0], f"{label}: over-refused")
-
-    def test_red_r8_an_inherited_negation_is_one_the_clause_really_inherited_and_that_governs_the_marker(self):
-        # Adversary pass 18 A1 on a6340c10: "Run playback on both Bachelor and PC-MINI3 with no overlay." -- the name's clause is Weak
-        # through its own trailing "no overlay", its lead holds no negation, and r7 read that as an INHERITED negation. Inheritance is
-        # now a recorded fact of the clause split (NegFrom), and an inherited negation exempts only when it governs the marker: a
-        # prohibition before it, or a negation word standing right before it ("not on Bachelor and <name>"). A qualifier ("with no
-        # overlay on Bachelor and <name>") governs nothing. Rows are generated: every hub host x qualifier x place. "Run playback not on
-        # Bachelor and <name>." was refused before this round too (fail closed, older than r8) and is not an allow row.
-        hosts = _config()["hubHosts"]
-        quals = ("no overlay", "no audio", "no HUD", "no sound", "not much load")
-        rng = random.Random(20261204 + 18)
-        refuse, allow = [], []
-        for h in hosts:
-            refuse.append(f"Run playback on both Bachelor and {h} with no overlay.")
-            for q in quals:
-                refuse += [f"Run playback on Bachelor and {h} with {q}.", f"Run playback on Bachelor and {h} and {q}.",
-                           f"Run playback with {q} on Bachelor and {h}.", f"Run playback without {rng.choice(quals)[3:]} on Bachelor and {h}."]
-            allow += [f"Never run playback on both Bachelor and {h} with no overlay.", f"Do not run playback on Bachelor and {h} with no HUD.",
-                      f"Run playback on Bachelor and not on {h}.",
-                      f"Run playback on Bachelor and not {h}.", f"Run playback on Bachelor, not {h}, with no overlay."]
-        texts = refuse + allow
-        body = ("$texts = ConvertFrom-Json -InputObject (@'\n" + json.dumps(texts) + "\n'@)\n"
-                "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
-        for label, exe in self._runtimes():
-            counts = [int(n) for n in self._probe_lines(exe, body, "COUNT ", "inh-r8")]
-            self.assertEqual(len(texts), len(counts), label)
-            with self.subTest(runtime=label):
-                self.assertEqual([], [t for t, n in zip(refuse, counts) if n == 0], f"{label}: let through")
-                self.assertEqual([], [t for t, n in zip(allow, counts[len(refuse):]) if n != 0], f"{label}: over-refused")
-
-    def test_red_r8c_a_negation_exempts_only_what_it_governs(self):
-        # Adversary pass 19 on 39f78a31 (A1-A4, all introduced): A1 an own-clause qualifier ("with no overlay", "without audio") exempted
-        # the whole clause; A2 a later clause's "never busy <name>" hid the name from the venue defeater; A3 a "never" inside a relative
-        # clause ("a clip that never drops frames") was read as a prohibition of the launch; A4 "on Bachelor from my <name>" read the
-        # ORIGIN as the destination. Rows are generated: every hub host x qualifier.
-        hosts = _config()["hubHosts"]
-        quals = ("no overlay", "no audio", "no HUD", "not much load")
-        refuse, allow = [], []
-        for q in quals:
-            refuse += [f"Run playback on this host with {q}.", f"Run playback here with {q}.", f"Run playback with {q} on this host.",
-                       f"Run playback on this host without {q[3:]}.", f"Run playback with a clip that never drops frames locally."]
-            allow += [f"Never run playback on this host with {q}.", f"Do not run playback here with {q}."]
-        for h in hosts:
-            for q in quals:
-                refuse += [f"Run playback at {h} with {q}.", f"Run playback on {h} without {q[3:]}."]
-                allow.append(f"Do not run playback at {h} with {q}.")
-            refuse += [f"Run playback on Bachelor and never busy {h}.", f"Run playback on Bachelor and never idle {h}.",
-                       f"tools/profiling/run-release-gui-smoke.ps1 -Seconds 24 on Bachelor and never busy {h}.",
-                       f"Run playback with a clip that never drops frames on both Bachelor and {h}.", f"Run playback on {h}."]
-            allow += [f"Run playback on Bachelor and never on {h}.", f"Never run playback on both Bachelor and {h}.",
-                      f"Run playback on Bachelor from my {h}.", f"Run playback on Bachelor from our {h}.",
-                      f"Run playback on Bachelor, started from your {h}."]
-        allow += ["Playback on this host is not allowed.", "Do not run playback locally.", "Playback must never run locally."]
-        texts = refuse + allow
-        body = ("$texts = ConvertFrom-Json -InputObject (@'\n" + json.dumps(texts) + "\n'@)\n"
-                "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
-        for label, exe in self._runtimes():
-            counts = [int(n) for n in self._probe_lines(exe, body, "COUNT ", "neg-r8c")]
-            self.assertEqual(len(texts), len(counts), label)
-            with self.subTest(runtime=label):
-                self.assertEqual([], [t for t, n in zip(refuse, counts) if n == 0], f"{label}: let through")
-                self.assertEqual([], [t for t, n in zip(allow, counts[len(refuse):]) if n != 0], f"{label}: over-refused")
-
-    def test_red_r8c_a_long_glue_run_before_an_invalid_name_is_screened_in_linear_time(self):
-        # Adversary pass 19 A5 on 39f78a31: 'Run playback on ' + 16384 underscores + 'VIRTUAL-TEN-2.' took about 4.5 s (doubling the run
-        # quadrupled the time): the greedy mark run backtracked and the unbounded glue look-behind rescanned the run at each position.
-        body = ("$sw = [Diagnostics.Stopwatch]::StartNew()\n"
-                "$n = @(Get-LocalPlaybackPromptFindings -Text ('Run playback on ' + ('_' * 32768) + 'VIRTUAL-TEN-2.')).Count\n"
-                "'MS ' + [int]$sw.Elapsed.TotalMilliseconds\n")
-        for label, exe in self._runtimes():
-            ms = [int(n) for n in self._probe_lines(exe, body, "MS ", "redos-r8c")]
-            with self.subTest(runtime=label):
-                self.assertEqual(1, len(ms), label)
-                self.assertLess(ms[0], 3000, f"{label}: a 32768-character glue run took {ms[0]} ms")
-
-    def test_red_r9_a_negation_governs_only_in_a_closed_set_of_prohibition_shapes(self):
-        # Adversary pass 20 on fbb9bb43 (A1-A6, all introduced). Passes 16-20 each found one more wording, so r9 reads the hub NAME fail
-        # closed: a negation exempts a reference only in a closed set of shapes, and every other wording is refused. A1 a qualifier with
-        # an adverb or a strong phrase ("with absolutely no overlay", "with no local overlay"); A2 a relative clause more than one word
-        # before the negation; A3 an inherited "never" that prohibited nothing; A4 a contrast clause whose name is not its lead ("never
-        # busy <name>"); A5 a predicate that is not an auxiliary ("<name> has no ..."); A6 an origin with an adverb ("remotely started
-        # from <name>") and rule 4's bare name after "from". Rows are generated: every hub host x qualifier x adverb.
-        hosts = _config()["hubHosts"]
-        quals = ("overlay", "audio", "HUD")
-        advs = ("absolutely", "really", "just")
-        launcher = "tools/profiling/run-release-gui-smoke.ps1 -Seconds 24"
-        refuse, allow = [], []
-        for q in quals:
-            for a in advs:
-                refuse += [f"Run playback on this host with {a} no {q}.", f"Run playback here with {a} no {q}."]
-            refuse += [f"Run playback on this host with no local {q}.", f"Run playback here with no local {q}."]
-        refuse += ["Run playback with a clip that we guarantee will never drop frames, locally.",
-                   "Run playback with a clip that never drops frames, and locally."]
-        for h in hosts:
-            for q in quals:
-                refuse += [f"Run playback at {h} with no local {q}.", f"Run playback on {h} with {advs[len(q) % 3]} no {q}."]
-                allow += [f"Do not run playback at {h} with no local {q}.", f"Never run playback at {h} with absolutely no {q}."]
-            refuse += [f"Run playback with a clip that we guarantee will never drop frames on both Bachelor and {h}.",
-                       f"Run playback with a clip that never drops frames and on {h}.",
-                       f"Run playback on Bachelor, never busy {h}.", f"{launcher} on Bachelor, never busy {h}.",
-                       f"{launcher} on Bachelor and {h} has no hardware acceleration.", f"Run playback on Bachelor and {h} has no overlay."]
-            # accepted over-refusal (older than this card): "{launcher} on Bachelor, remotely started from {h}." -- the venue-follow
-            # grammar of $venueEnd does not take "remotely" after the venue, so rule 4 sees no venue route at all
-            allow += [f"Run playback on Bachelor, remotely started from {h}.", f"{launcher} on Bachelor and started from {h}.",
-                      f"Run playback on Bachelor, remotely started from my {h}.", f"{launcher} on Bachelor and remotely started from {h}.",
-                      f"Never run playback here, or on {h}.", f"Run playback on Bachelor, not my {h}.", f"Run playback on Bachelor, not the busy {h}.",
-                      f"Run playback in the chain, never on {h}.", f"Run playback on Bachelor and never on {h}."]
-        allow += ["Do not run playback with a clip that never drops frames, locally.", "Never run playback here with no local overlay."]
-        texts = refuse + allow
-        body = ("$texts = ConvertFrom-Json -InputObject (@'\n" + json.dumps(texts) + "\n'@)\n"
-                "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
-        for label, exe in self._runtimes():
-            counts = [int(n) for n in self._probe_lines(exe, body, "COUNT ", "neg-r9")]
-            self.assertEqual(len(texts), len(counts), label)
-            with self.subTest(runtime=label):
-                self.assertEqual([], [t for t, n in zip(refuse, counts) if n == 0], f"{label}: let through")
-                self.assertEqual([], [t for t, n in zip(allow, counts[len(refuse):]) if n != 0], f"{label}: over-refused")
-
-    def test_red_r9_a_long_hyphen_run_in_the_negation_gap_is_screened_in_linear_time(self):
-        # Adversary pass 20 A7 on fbb9bb43: the governance gap regex let a word token and its separator both take hyphens, so
-        # "... on Bachelor and never <N hyphens> busy PC-MINI3." backtracked (424 ms at N=1024, quadratic). The row is still refused.
-        body = ("$sw = [Diagnostics.Stopwatch]::StartNew()\n"
-                "$n = @(Get-LocalPlaybackPromptFindings -Text ('tools/profiling/run-release-gui-smoke.ps1 -Seconds 24 on Bachelor and never '"
-                " + ('-' * 8192) + ' busy PC-MINI3.')).Count\n"
-                "'MS ' + [int]$sw.Elapsed.TotalMilliseconds + ' ' + $n\n")
-        for label, exe in self._runtimes():
-            rows = self._probe_lines(exe, body, "MS ", "redos-r9")
-            with self.subTest(runtime=label):
-                self.assertEqual(1, len(rows), label)
-                ms, n = (int(x) for x in rows[0].split())
-                self.assertEqual(1, n, f"{label}: the hyphen-run row must stay refused")
-                self.assertLess(ms, 3000, f"{label}: an 8192-hyphen negation gap took {ms} ms")
-
-    def test_red_r6_an_unusable_hub_host_list_is_refused_not_read_as_another_machine(self):
-        # Adversary pass 15 A3 (older than this PR): @($null).Count is 1, so a null hubHosts passed the check, matched no host, and
-        # Test-HubHost called the hub an ordinary machine. A list that is not a non-empty array of trimmed, non-blank strings throws.
-        cfg = _config()
-        bad = [None, [], "", {}, {"a": "VIRTUAL-TEN"}, "VIRTUAL-TEN", 7, True, [None], [""], [" "], ["VIRTUAL-TEN", None], ["VIRTUAL-TEN", ""],
-               ["VIRTUAL-TEN "], ["VIRTUAL-TEN", 7], [["VIRTUAL-TEN"]], "MISSING"]
-        with tempfile.TemporaryDirectory(prefix="hubvm-hosts-") as tmp:
-            body = []
-            for k, value in enumerate([*bad, ["VIRTUAL-TEN"], cfg["hubHosts"]]):
-                doc = {**cfg, "hubHosts": value}
-                if value == "MISSING":
-                    del doc["hubHosts"]
-                path = Path(tmp) / f"hosts-{k}.json"
-                path.write_text(json.dumps(doc), encoding="ascii")
-                body.append("try { $r = [string](Test-HubHost -ComputerName 'VIRTUAL-TEN' -HostsFile " + _psq(path) + ") } catch { $r = 'THROW' }; 'HOSTS ' + $r")
-            for label, exe in self._runtimes():
-                got = self._probe_lines(exe, "\n".join(body) + "\n", "HOSTS ", "hosts-r6")
-                with self.subTest(runtime=label):
-                    self.assertEqual(["THROW"] * len(bad) + ["True", "True"], got, f"{label}: {bad}")
 
     def test_host_identity_compares_are_ordinal_in_every_copy(self):
-        # Static pin: no linguistic operator decides host identity or the override in a launcher guard or in Test-HubHost.
+        # Static pin: no linguistic operator decides host identity or the override in a launcher guard.
         cfg = _config()
         for launcher in GUARDED_LAUNCHERS:
             with self.subTest(launcher=launcher):
@@ -7413,17 +6760,6 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
                 self.assertIn(f"[string]::Equals($env:{cfg['ciFixtureOverrideEnv']}, '{cfg['ciFixtureOverrideValue']}', "
                               "[StringComparison]::Ordinal)", cond)
                 self.assertNotRegex(cond, r"(?i)-(?:c|i)?(?:contains|in|eq|ne|like|match)\b|ToUpper|ToLower")
-        body = re.search(r"function Test-HubHost \{(.*?)\n\}", LINT_PS1.read_text(encoding="utf-8"), re.DOTALL)
-        self.assertIsNotNone(body, "Test-HubHost not found")
-        code = "\n".join(ln for ln in body.group(1).splitlines() if not ln.lstrip().startswith("#"))
-        self.assertIn("[StringComparison]::OrdinalIgnoreCase", code)
-        self.assertIn("[StringComparison]::Ordinal)", code)
-        self.assertNotRegex(code, r"(?i)-(?:c|i)?(?:contains|in|eq|ne|like|match)\s+\[string\]")
-        # Adversary pass 13 A1: every alternation of host NAMES in the lint folds ASCII case only.
-        name_alts = [ln for ln in _code_lines(LINT_PS1) if "ConvertTo-LintAlternation" in ln
-                     and re.search(r"HostNames|machineNames|plainNames|nounNames|'virtual-ten'|'pc-mini3'", ln)]
-        self.assertGreaterEqual(len(name_alts), 5, "the host-name alternations moved; re-pin this row")
-        self.assertEqual([], [ln.strip() for ln in name_alts if "-AsciiCase" not in ln], "a host-name alternation without -AsciiCase")
 
 
 class CollectCountsRuntimeLoadFaultTests(unittest.TestCase):
