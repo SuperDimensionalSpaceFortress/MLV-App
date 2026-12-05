@@ -261,7 +261,9 @@ PINNED_HELPER_BODIES = {
         "break; case fullscreen_bar::Action::NextFrame: ui->actionNextFrame->trigger(); break; case "
         "fullscreen_bar::Action::ExitFullscreen: ui->actionFullscreen->trigger(); break; case fullscreen_bar::Action::Seek: "
         "{ QSlider *slider = ui->horizontalSliderPosition; const int total = slider->maximum() - slider->minimum() + 1; "
-        "slider->setValue( slider->minimum() + fullscreen_bar::seekFrameAt( layout, devicePos.x(), total ) ); break; } "
+        "slider->setValue( slider->minimum() + fullscreen_bar::seekFrameAt( layout, devicePos.x(), total ) ); "
+        # PLAYBACK-INFO-DF-DROPPED-COUNT-1 r3: the seek restarts the overlay's dropped count; it only READS the play state
+        "restartDropFrameRunCount( ui->actionPlay->isChecked() ); break; } "
         "case fullscreen_bar::Action::None: break; } return true; }",
 }
 PROGRAMMATIC_PLAY_SIGNATURE = "bool MainWindow::programmaticPlay("

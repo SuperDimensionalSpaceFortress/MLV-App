@@ -1073,6 +1073,13 @@ $embeddedFunctions = $embeddedFunctions + "`r`n# PRESENTMON-BACHELOR-CUDA-INTERN
 $embeddedFunctions = $embeddedFunctions + "`r`n# VENUE-STAGE-CLAIM-SHAPE-1 >>>`r`n" + (Get-AttrCudaEmbeddedFunctionSource -Name @(
     'Get-AttrCudaBuildManifestClaimSha256'
 )) +"`r`n# VENUE-STAGE-CLAIM-SHAPE-1 <<<"
+# ATTR3-PRESENTMON-BLIND-OVERRIDE-2: the measured-session readers the DISPLAY_ASLEEP override consumes (they call the two embedded readers above, which stay byte-identical), spliced inside
+# their own sentinel brackets for the same byte-identity reason as the splices above.
+$embeddedFunctions = $embeddedFunctions + "`r`n# ATTR3-PRESENTMON-BLIND-OVERRIDE-2 >>>`r`n" + (Get-AttrCudaEmbeddedFunctionSource -Name @(
+    'Get-AttrCudaMeasuredSessionRecordText',
+    'Get-AttrCudaMeasuredSessionSwapTelemetry',
+    'Get-AttrCudaMeasuredSessionForegroundVerification'
+)) +"`r`n# ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<"
 $smokeRunnerClosureDigest = Get-AttrCudaClosureDigestHex -Closure $smokeRunnerClosure
 if ($smokeRunnerClosureDigest -notmatch '^[0-9a-f]{64}$') {
     throw "ATTRCUDA_BLOB_SHA_MALFORMED smoke-runner closure digest is not 64 lowercase hex: '$smokeRunnerClosureDigest'"
@@ -4016,6 +4023,13 @@ $displayReport = Get-AttrCudaPresentMonDisplayReport -CsvPath $presentMonPath -R
 # PresentMon as unavailable (not a verified negative) on this venue instead -- see the
 # presentMonStatus override further down, where $displayAsleepOverride is consumed.
 $displayAsleepForegroundVerification = Get-AttrCudaForegroundVerification -LogText $rawLog
+# ATTR3-PRESENTMON-BLIND-OVERRIDE-2 >>>
+# ATTR3-PRESENTMON-BLIND-OVERRIDE-2: both reads above take the LAST matching line of the WHOLE log, so a warm-up or earlier session's new-frame swap or foreground line could
+# overrule PresentMon's verified zero. The two inputs the override consumes are re-read here from the MEASURED session's own records only (the session= field of the record
+# equals $measuredSmokeSessionId); a record from any other session never counts, and an unknown session id reads nothing. The baseline expression below then consumes them unchanged.
+$earlyAppSwapTelemetry = Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $rawLog -MeasuredSessionId $measuredSmokeSessionId
+$displayAsleepForegroundVerification = Get-AttrCudaMeasuredSessionForegroundVerification -LogText $rawLog -MeasuredSessionId $measuredSmokeSessionId
+# ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<
 $displayAsleepOverridden =
     ($displayReport.status -eq 'DISPLAY_ASLEEP') -and
     ($null -ne $earlyAppSwapTelemetry.newFrameSwapCount) -and
@@ -4029,6 +4043,29 @@ $displayAsleepOverride = [ordered]@{
     foregroundVerified = $displayAsleepForegroundVerification.verified
     foregroundVerificationReason = $displayAsleepForegroundVerification.reason
 }
+# ATTR3-PRESENTMON-BLIND-OVERRIDE-2 >>>
+# ATTR3-PRESENTMON-BLIND-OVERRIDE-2: a PresentMon DISPLAY_ASLEEP that the app's own evidence could not overrule BECAUSE the measured session left no record is a typed refusal, never a silent
+# pass: refusal=OVERRIDE_REFUSED_NO_SESSION_EVIDENCE names every missing piece. The leg's result, exit code and every existing field are unchanged (this only adds fields to the override record).
+$displayAsleepOverride['sessionId'] = $measuredSmokeSessionId
+$displayAsleepOverride['measuredSessionSwapLinePresent'] = $earlyAppSwapTelemetry.sessionLinePresent
+$displayAsleepOverride['measuredSessionForegroundLinePresent'] = $displayAsleepForegroundVerification.sessionLinePresent
+$displayAsleepOverrideRefusal = $null
+$displayAsleepOverrideRefusalReason = $null
+if ($displayReport.status -eq 'DISPLAY_ASLEEP' -and -not $displayAsleepOverridden) {
+    $displayAsleepOverrideMissing = @()
+    if ($measuredSmokeSessionId -cnotmatch '^[0-9]+\z') { $displayAsleepOverrideMissing += 'the measured playback_smoke session id is unknown' }
+    if (-not [bool]$earlyAppSwapTelemetry.sessionLinePresent) { $displayAsleepOverrideMissing += 'no playback_smoke.gpu_window_swaps record for the measured session' }
+    if (-not [bool]$displayAsleepForegroundVerification.sessionLinePresent) { $displayAsleepOverrideMissing += 'no playback_smoke.foreground record for the measured session' }
+    if ($displayAsleepOverrideMissing.Count -gt 0) {
+        $displayAsleepOverrideRefusal = 'OVERRIDE_REFUSED_NO_SESSION_EVIDENCE'
+        $displayAsleepOverrideRefusalReason = ($displayAsleepOverrideMissing -join '; ')
+    }
+}
+$displayAsleepOverride['refusal'] = $displayAsleepOverrideRefusal
+$displayAsleepOverride['refusalReason'] = $displayAsleepOverrideRefusalReason
+# ATTR3-OVERRIDE-NULL-CADENCE-FIELDS-1: the app's own cadence of the measured session, only on a leg whose override fired (PresentMon's own numbers stay empty there; none are made up).
+$displayAsleepAppCadence = if ($displayAsleepOverridden) { $earlyAppSwapTelemetry.appCadence } else { $null }
+# ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<
 if ($displayReport.status -ne 'OK' -and -not $displayAsleepOverridden) {
     # PRESENTMON-HARNESS-ROBUSTNESS-1: the backend-eligibility gate, the GPU-frames gate and the
     # region timing stats above have ALL already run and already succeeded by this point in the
@@ -4089,6 +4126,10 @@ if ($displayReport.status -ne 'OK' -and -not $displayAsleepOverridden) {
         regions=$stats
         sourceCommit=$SourceCommit; clipId=$ClipId; artifactRoot=$Pub
     }
+    # ATTR3-PRESENTMON-BLIND-OVERRIDE-2 >>>
+    # the override record (with its typed refusal, when the measured session left no evidence) rides on the terminal too: a field added, result and exit code unchanged
+    $displayFailure['displayAsleepOverride'] = $displayAsleepOverride
+    # ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<
     Save-Json $displayFailure (Join-Path $Pub 'summary.json')
     Write-Output "RESULT=$($displayReport.status) REASON=`"$(ConvertTo-AttrCudaResultLineSafeText $displayReport.reason)`" FRAME_ROWS=$($rows.Count) GPU_FRAMES=$gpuFramesTotal $(Get-AttrCudaDisplayResultTail $displayBlock) ARTIFACTS=$Pub"
     $displayExitCode = if ($displayReport.status -eq 'DISPLAY_ASLEEP') { 24 } else { 23 }
@@ -4152,6 +4193,13 @@ $presentMonSufficiencyMinCoverageFraction = 0.5
 $presentMonSufficiencyMaxGapMs = 5000.0
 $presentMonPresentedCount = [int]$displayReport.selectedChain.presentedCount
 $appSwapTelemetry = Get-AttrCudaAppSwapTelemetry -LogText $rawLog
+# ATTR3-PRESENTMON-BLIND-OVERRIDE-2 >>>
+# ATTR3-PRESENTMON-BLIND-OVERRIDE-2: this read is the receipt's newFrameSwapCount, the override note's count and the coverage arm's denominator. On a leg whose override FIRED it takes the
+# measured session's record only, so the receipt reports the number the override decided on, never a later or earlier session's. On every other leg it stays the whole-log read above:
+# the window reader the sufficiency arms pair it with (Get-AttrCudaSwapWindowRecord) is unchanged and also takes the log's last record, and a count from one session beside a window from another
+# would publish a false 'degraded' (adversary pass 2 A1).
+if ($displayAsleepOverridden) { $appSwapTelemetry = Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $rawLog -MeasuredSessionId $measuredSmokeSessionId }
+# ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<
 $presentMonAppSwapCount = $appSwapTelemetry.swapCount
 $presentMonAppSwapSource = $appSwapTelemetry.source
 $presentMonCoverageAvailable = ($null -ne $presentMonAppSwapCount) -and ($presentMonAppSwapCount -gt 0)
@@ -4417,6 +4465,10 @@ $manifest = [ordered]@{
     gpuFramesTotal = $gpuFramesTotal
     regions = $stats
     presentMonStats = $pmStats
+    # ATTR3-PRESENTMON-BLIND-OVERRIDE-2 >>>
+    # the app's own cadence on a leg whose PresentMon-blind override fired (presentMonStats above is empty there: PresentMon was blind); $null on every other leg
+    appCadence = $displayAsleepAppCadence
+    # ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<
     provenance = $provenance
     display = $displayBlock
     artifactRoot = $Pub
@@ -4449,6 +4501,11 @@ Save-Json ([ordered]@{
     presentMonAppSwapCount = $presentMonAppSwapCount
     presentMonAppSwapSource = $presentMonAppSwapSource
     newFrameSwapCount = $appSwapTelemetry.newFrameSwapCount
+    # ATTR3-PRESENTMON-BLIND-OVERRIDE-2 >>>
+    # ATTR3-OVERRIDE-NULL-CADENCE-FIELDS-1: source="app-gpu_window_swaps" -- the app's own displayed cadence of the measured session, NOT PresentMon data (presentMonStats / presentMonSamples
+    # stay as they are: empty means PresentMon was blind). A field the line lacks is $null with a <field>Reason, never 0. $null on a leg whose override did not fire.
+    appCadence = $displayAsleepAppCadence
+    # ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<
     displayAsleepOverride = $displayAsleepOverride
     presentMonCoverageFraction = $presentMonCoverageFraction
     presentMonTemporalMaxGapMs = $presentMonTemporal.maxGapMs
@@ -5171,8 +5228,8 @@ function Get-CorePartitionPlaybackStart([string]$LogText, $LaunchUtcTicks, $Laun
 }
 
 # PURE. r13c (HUB RULING 20261028T0021Z, CP-FEED-START-ANCHOR rule (a)): the feed window's data rows that were sampled at or after the playback
-# start. Each row carries the HWiNFO sampler's own stamp, Date and Time in local time (d.M.yyyy and H:mm:ss with or without .fff, the CSV the
-# adapter writes); it is placed on the job's monotonic clock exactly as the playback start is, at the measured launch's clock pair
+# start. Each row carries the HWiNFO sampler's own stamp, Date and Time in local time (d.M.yyyy and H:m:s with or without .fff, the CSV the
+# adapter writes, minutes and seconds not zero-padded); it is placed on the job's monotonic clock exactly as the playback start is, at the measured launch's clock pair
 # ($Anchor.launchUtcTicks / launchMonoMs), and the comparison is made there: a row counts only at or after $Anchor.startMonoMs plus twice
 # $Anchor.skewMs (the wall clock's measured drift, on each stamp, so a row the drift could have moved past the start is excluded). Every
 # window row was appended before the end read completed ($ReadDoneMs), so a row placed past it (beyond the skew plus $StampResolutionMs) is a
@@ -5192,7 +5249,8 @@ function Select-CorePartitionFeedRowsFromStart([string[]]$Lines, $Anchor, $ReadD
         if ($null -eq $p -or $null -eq $lt -or $lt -le 0 -or $null -eq $lm -or $null -eq $sk -or $sk -lt 0 -or $null -eq $rd) { return & $no 'feed-window-start-unverified' }
         $inv = [Globalization.CultureInfo]::InvariantCulture; $sty = [Globalization.DateTimeStyles]::None
         $tz = $(if ($Zone -is [TimeZoneInfo]) { $Zone } else { [TimeZoneInfo]::Local })
-        $fmt = [string[]]@('d.M.yyyy H:mm:ss', 'd.M.yyyy H:mm:ss.FFFFFFF')
+        # CORE-PARTITION-PKG-FEED-ROW-STAMP-1: the adapter writes minutes and seconds unpadded ('3.12.2026,3:4:5.000'); m and s take one or two digits
+        $fmt = [string[]]@('d.M.yyyy H:m:s', 'd.M.yyyy H:m:s.FFFFFFF')
         $keep = [Collections.Generic.List[string]]::new(); $out = 0; $prevAt = $null
         foreach ($ln in @($Lines)) {
             if ([string]::IsNullOrEmpty($ln)) { continue }

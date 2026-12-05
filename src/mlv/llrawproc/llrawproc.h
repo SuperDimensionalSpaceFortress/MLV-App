@@ -60,6 +60,10 @@ void applyLLRawProcObjectWorkerIsolatedAnalysisWithChromaSmooth(mlvObject_t * vi
  * the vertical-stripe one-shot all land in a private per-thread shadow. Off by default; only measure-only analysis
  * (the Look Assist window-lit verification) turns it on. Returns the previous value. */
 int llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(int enabled);
+/* Tells this thread that the frame being processed is a DNG export frame. Dual ISO AMaZE runs on the GPU only while it
+ * is on. dng.c turns it on around its applyLLRawProcObject call and puts the old value back; playback, preview and
+ * rendered export never set it. Off by default. Returns the previous value. */
+int llrpSetDngExportForCurrentThread(int enabled);
 /* The output levels (dng bit depth / black / white) of the last llrawproc run on the calling thread that completed for
  * `video`, live or isolated: the levels its frame is at, which a display render syncs the processing object to. Returns
  * 0 when no run completed for `video` since the last reset on this thread (e.g. the frame came from a cache). */
@@ -460,7 +464,32 @@ typedef struct
     int allocated_bytes_valid;
     uint64_t allocated_bytes;
     int skip_code;
+    /* EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1: this export run's GPU Dual-ISO recon configure outcome (all 0 when
+     * the run never reached the configure decision: CPU-only, skipped, backend unavailable). configure_evaluated:
+     * the decision was reached. cache_hit: evaluated and no configure call was made (set_iso_pattern, set_clip,
+     * set_luts or set_reduced_iso_notch). set_iso_pattern / set_luts / set_reduced_iso_notch: that call was made.
+     * set_clip_reason: llrpGpuReconSetClipReason_t (NONE when set_clip was not called). configure_failed: a
+     * configure call made by this run returned non-zero. */
+    int configure_evaluated;
+    int cache_hit;
+    int set_iso_pattern;
+    int set_clip_reason;
+    int set_luts;
+    int configure_failed;
+    int set_reduced_iso_notch;
 } llrpGpuExportTelemetry_t;
+
+/* Why a GPU recon run called set_clip. The numbers are fixed (the export profile JSON writes each one's name):
+ * append only. */
+typedef enum
+{
+    LLRP_GPU_RECON_SET_CLIP_REASON_NONE = 0,
+    LLRP_GPU_RECON_SET_CLIP_REASON_FIRST = 1,
+    LLRP_GPU_RECON_SET_CLIP_REASON_DIMS = 2,
+    LLRP_GPU_RECON_SET_CLIP_REASON_PATTERN = 3,
+    LLRP_GPU_RECON_SET_CLIP_REASON_LEVELS = 4,
+    LLRP_GPU_RECON_SET_CLIP_REASON_COUNT = 5
+} llrpGpuReconSetClipReason_t;
 
 typedef enum
 {
