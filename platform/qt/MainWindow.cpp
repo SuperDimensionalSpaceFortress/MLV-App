@@ -14222,6 +14222,9 @@ void MainWindow::initGui( void )
              {
                  restartDropFrameRunCount( ui->actionPlay->isChecked() );
              } );
+    // r9 (sol DC-07): the Cut handlers' last-seen values start from the boxes, so a first direct reapply is not a moved cut
+    m_cutInSeen.value = ui->spinBoxCutIn->value();
+    m_cutOutSeen.value = ui->spinBoxCutOut->value();
     // r4 (adversary 4ecca9af A1): text typed or pasted over a Cut box with the same number sends no valueChanged. textEdited is sent
     // for every user edit, and never for a programmatic set.
     for( QSpinBox *cutBox : { ui->spinBoxCutIn, ui->spinBoxCutOut } )
@@ -38784,8 +38787,11 @@ void MainWindow::on_toolButtonCutOutDelete_clicked()
 void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)
 {
     ui->spinBoxCutOut->setMinimum( arg1 );
-    // r4 (adversary a015eea3 A2): the user's own edit of a cut is a Cut action; a clip load sets the box without focus
-    if( m_fileLoaded && ui->spinBoxCutIn->hasFocus() ) restartDropFrameRunCount( ui->actionPlay->isChecked() );
+    // r4 (adversary a015eea3 A2): the user's own edit of a cut is a Cut action; a clip load sets the box without focus.
+    // r9 (sol DC-07): setSliders (Reset Receipt) also calls this directly with an unchanged cut, so focus alone is not an edit:
+    // the box's own value is observed on every run, and only a moved one restarts the run.
+    const bool cutInMoved = m_cutInSeen.moved( ui->spinBoxCutIn->value() );
+    if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutIn->hasFocus(), cutInMoved ) ) restartDropFrameRunCount( ui->actionPlay->isChecked() );
 
     //Refresh Timecode Label
     if( m_fileLoaded && m_tcModeDuration )
@@ -38802,7 +38808,8 @@ void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)
 void MainWindow::on_spinBoxCutOut_valueChanged(int arg1)
 {
     ui->spinBoxCutIn->setMaximum( arg1 );
-    if( m_fileLoaded && ui->spinBoxCutOut->hasFocus() ) restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r4 (A2): as Cut In
+    const bool cutOutMoved = m_cutOutSeen.moved( ui->spinBoxCutOut->value() );   // r9 (sol DC-07): as Cut In
+    if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutOut->hasFocus(), cutOutMoved ) ) restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r4 (A2): as Cut In
 
     //Refresh Timecode Label
     if( m_fileLoaded && m_tcModeDuration )

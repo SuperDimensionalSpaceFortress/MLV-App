@@ -901,6 +901,10 @@ private:
     // r2 iteration 1 (adversary bdd2c06a A1): bumped by every restart (restartDropFrameRunCount) and keyed by the relabel key, so a
     // restarted run that regrows to the cached count still relabels. Outside the run struct: the Stop's restore never rolls it back.
     quint64 m_dropFrameRunGeneration = 0;
+    // r9 (sol DC-07): the last value each Cut box's valueChanged handler saw (signal or setSliders' direct call); only a moved
+    // value with the box focused is the user's Cut edit, so Reset Receipt with unchanged cuts keeps the run's count.
+    playback_info_label::CutValueSeen m_cutInSeen;
+    playback_info_label::CutValueSeen m_cutOutSeen;
     bool m_playbackInfoInputsDirty = false;  // an info input changed while playing; flushPlaybackInfoIfDue relabels (r1 pass-3 A2)
     QElapsedTimer m_playbackInfoRelabelClock; // r2 A1: monotonic, restarted by every relabel; the deferred relabel's 250 ms gate
     bool m_playbackInfoRateWithdrawn = false; // r2 pass-2 A2: a measured rate was reset; the next overlay push repaints at once
