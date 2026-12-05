@@ -3193,6 +3193,18 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
          * (~20% duplicate presents measured at x4/x8). Paused/scrub
          * repaints keep the old behavior via the play-checked guard. */
         m_frameChanged = false;
+        // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r10 (adversary 1841f201 A1): the frame on screen is this tick's landing frame, but no
+        // presentation follows, so drawFrameReady never keys the drops the tick added (Cut 1..2, Loop, 125 ms polls: every tick laps
+        // back onto frame 0 and adds two; the shown count froze). Republish the run's key here; while playing the refresh only
+        // marks the label dirty, so the one 250 ms gate (flushPlaybackInfoIfDue, top of every tick) still relabels.
+        if( playback_info_label::suppressedDrawRepublishesDropCount( m_dropFrameRun.armed, m_dropFrameRun.dropped, m_dropFrameRunGeneration,
+                m_playbackInfoInputs.dropCountArmed, m_playbackInfoInputs.droppedFrames, m_playbackInfoInputs.dropRunGeneration ) )
+        {
+            GpuPlaybackPipelineStatus infoStatus = GpuPlaybackPipelineStatus::Cpu;
+            bool infoScopeCaveat = false;
+            presentedGpuPlaybackPipelineStatus( infoStatus, infoScopeCaveat );
+            refreshPlaybackInfoOnInputChange( infoStatus, m_playbackInfoInputs.scopeCaveat );
+        }
     }
     if( m_frameChanged && !m_dontDraw && !m_inOpeningProcess )
     {
