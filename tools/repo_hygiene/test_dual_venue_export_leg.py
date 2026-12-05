@@ -6402,6 +6402,38 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$o | ConvertTo-Json -Compress -Depth 5", timeout=180)
         self.assertTrue(got["control"][0], f"control: the native opener pins this process: {got}")
 
+    def test_pin_r10_pass13_a5_a7_pass14_a8_sid_parse_bound_equality_and_closed_pin_set(self) -> None:
+        """r10 (adversary pass 13 A5, pass 13 A7 = pass 14 A4, pass 14 A8 on 97351d0a).
+        A5: the token SID was compared as a raw string, so a malformed SID still produced a boolean elevated, and a SYSTEM SID spelled another way ('s-1-5-18') read as not SYSTEM. The SID is
+        now parsed (SecurityIdentifier) inside the token try: a malformed one leaves elevated unknown ($null), and the parsed form is what is compared.
+        A7: VenueChain judged the early tree record and the root's exit late only when the clock read PAST the bound (-gt); a read at exactly the bound has no allowance left (-ge), as everywhere else.
+        A8: Wait-AttrCudaProcessTreeGone accepted a snapshot whose pin set was closed (or not ok) and went on to scan; such a set is no proof, so the tree is unknown before any scan."""
+        got = self.snapshot_and_wait(
+            "$o = [ordered]@{}\n"
+            "foreach ($c in @(@('bad', 'not-a-sid'), @('user', 'S-1-5-21-1-2-3-1001'), @('system', 'S-1-5-18'), @('systemLower', 's-1-5-18'))) {\n"
+            "  $p = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]4) = [int64[]]@(1) } -TokenFacts @{ sid = $c[1]; admin = $false; privileges = [string[]]@('SeChangeNotifyPrivilege') }\n"
+            "  $o[$c[0]] = @($p.ok, $(if ($null -eq $p.elevated) { 'null' } else { [string]$p.elevated })) }\n"
+            "foreach ($c in @(@('closed', $true, $true), @('notOk', $false, $false), @('open', $false, $true))) {\n"
+            "  $snap = [pscustomobject]@{ ok = $true; rootProcessId = [int64]700; rootCreationTicks = [int64]5; rootSessionId = 1; members = @(); others = @{}; baseline = @{}; pins = [pscustomobject]@{ ok = $c[2]; closed = $c[1]; pins = @{}; census = @{} }; error = $null }\n"
+            "  $global:scans = 0; $w = Wait-AttrCudaProcessTreeGone -Snapshot $snap -WaitMs 3000 -Scan { $global:scans++; @() }\n"
+            "  $o[$c[0]] = @($w.confirmed, [string]$w.error, $global:scans) }\n"
+            "$o | ConvertTo-Json -Compress -Depth 5", timeout=180)
+        self.assertEqual(got["bad"], [True, "null"], f"A5: a malformed SID leaves the token unknown: {got}")
+        self.assertEqual(got["user"], [True, "False"], f"control: a standard user SID: {got}")
+        self.assertEqual(got["system"], [True, "True"], f"control: the SYSTEM SID: {got}")
+        self.assertEqual(got["systemLower"], [True, "True"], f"A5: the parsed SID is compared, so SYSTEM spelled in lower case is SYSTEM: {got}")
+        for case in ("closed", "notOk"):
+            confirmed, err, scans = got[case]
+            self.assertFalse(confirmed, f"A8 {case}: {got}")
+            self.assertEqual(err, "tree-unknown: unreadable snapshot identity", f"A8 {case}: a closed or not-ok pin set is no proof: {got}")
+            self.assertEqual(scans, 0, f"A8 {case}: nothing is scanned: {got}")
+        self.assertGreaterEqual(got["open"][2], 1, f"control: an open, ok pin set is scanned: {got}")
+        text = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
+        call = text[text.index("function Invoke-VenueBoundedProcess"):text.index("function Get-VenueDriverScriptMissing")]
+        self.assertIn("if ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0) { $tree = $null }", call, "A7: an early record read at the bound is late")
+        self.assertIn("$timedOut = (-not $exited) -or ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0)", call, "A7: a root seen exiting at the bound timed out")
+        self.assertNotIn("$censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec", call, "A7: no comparison of the call clock admits a read at the bound")
+
     def test_job_r4_real_host_an_orphan_stays_listed_and_an_outside_process_never_is(self) -> None:
         """r4, real job, no app and no clip: the harness enters its job, starts a root whose child starts an orphan (its parent exits), and reads the job. The orphan is listed and the kill is
         unconfirmed until it is gone; a process started before the job was entered is never listed, and as a root it is 'root-not-in-job'; Close is idempotent. r5: every process is held as an
