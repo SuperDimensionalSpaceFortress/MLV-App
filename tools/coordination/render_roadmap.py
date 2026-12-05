@@ -370,14 +370,15 @@ def render(data: dict) -> str:
     # a board with no owner ask at all, where it shows exactly what the collapsed text shows (an owed owner ask keeps the collapsed queue
     # reference), and with UTC-instant days, stamps and order (utc_days), so its drain counts are the collapsed text's, never textual days.
     layouts = [lambda note_max, parked_cap: _render(data, 0, collapsed=True, parked_note_max=note_max, parked_cap=parked_cap)]
-    if not any(r.get("origin") == OWNER for r in data["rows"]):
+    # (r10 pass2 A1 contract kept) the base layout is shrunk only where the base renders at all: a board it cannot render is still refused below
+    if base_available and not any(r.get("origin") == OWNER for r in data["rows"]):
         layouts.append(lambda note_max, parked_cap: _render_base(data, parked_note_max=note_max, parked_cap=parked_cap, utc_days=True))
     parked_n = sum(1 for r in data["rows"] if r["kind"] in KINDS and r["state"] == "parked" and r.get("origin") != OWNER)
     # (ROADMAP-RENDER-PARKED-BUDGET-1) every tier above is over, and the "Parked with reason" section can be most of the file (the live board of
     # 2026-12-05: 25122 bytes collapsed, 16849 of them parked). Shrink that section only, layout by layout (the collapsed text, then each base
     # candidate): the longest parked note length on the PARKED_NOTE_STEP ladder down to none at all, then the most parked lines behind one count
     # line. The open table, the drain counts and the scope notes are never touched, so this tier changes no file an earlier tier already fits.
-    for layout in layouts:
+    for layout in (layouts if parked_n else []):   # nothing parked, nothing to shrink: never a new full-size tier
         shrunk = _shrink_parked(layout, parked_n)   # (r1 pass 2 A4) the cap is bounded by the parked rows, not every row
         if shrunk is not None:
             return shrunk
