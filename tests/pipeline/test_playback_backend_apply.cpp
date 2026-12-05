@@ -1484,11 +1484,19 @@ TEST(PlaybackBackendApply, ACardReadWhoseDetachFailsStillAnswersAndItsSeamFired)
 #else
     ASSERT_EQ(0, g_detachThatFailsCalls.load());
 #endif
-    ASSERT_EQ(detached.size(), kept.size());
-    for (size_t i = 0; i < kept.size(); ++i)
+    for (const Card &card : kept) ASSERT_TRUE(GpuDeviceLossBreakerCore::identityKnown(card));
+    // r15 (adversary pass 27 A10 on aa73021f): compared only when the detached read answered. An empty first read may be
+    // a timeout, not "no card", and must not fail a correct kept read. On a machine with no NVIDIA card both reads are
+    // empty, so the census pin test_a_dropped_or_commented_detach_seam_is_reported ("returns on a kept worker") is what
+    // catches a caller that drops the kept worker's answer there.
+    if (!detached.empty())
     {
-        ASSERT_TRUE(kept[i].renderer == detached[i].renderer);
-        ASSERT_TRUE(kept[i].driver == detached[i].driver);
+        ASSERT_EQ(detached.size(), kept.size());
+        for (size_t i = 0; i < kept.size(); ++i)
+        {
+            ASSERT_TRUE(kept[i].renderer == detached[i].renderer);
+            ASSERT_TRUE(kept[i].driver == detached[i].driver);
+        }
     }
 }
 

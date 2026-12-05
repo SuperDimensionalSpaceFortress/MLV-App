@@ -28,13 +28,15 @@ LOCK = "pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex)"
 TRYLOCK_LOOP = "while(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0)"
 # r11 (adversary A6 on 115f56f4): whitespace inside a call or a condition never hides a site from the census.
 # r11 (adversary A9 on 73f48105): a parenthesized callee, (pthread_mutex_lock)(&...), is a call too.
-LOCK_RE = re.compile(r"\bpthread_mutex_lock\s*\)?\s*\(\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)")
-TRYLOCK_LOOP_RE = re.compile(r"\bwhile\s*\(\s*pthread_mutex_trylock\s*\(\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)"
-                             r"\s*!=\s*0\s*\)")
+# r15 (adversary pass 27 A9 on aa73021f): any number of parentheses around the callee, ((pthread_mutex_lock))(&...), too.
+CALLEE_CLOSE = r"\s*(?:\)\s*)*"
+LOCK_RE = re.compile(r"\bpthread_mutex_lock" + CALLEE_CLOSE + r"\(\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)")
+TRYLOCK_LOOP_RE = re.compile(r"\bwhile\s*\(\s*\(*\s*pthread_mutex_trylock" + CALLEE_CLOSE +
+                             r"\(\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)\s*!=\s*0\s*\)")
 WEDGE_GUARD = re.compile(r"^    if\s*\(\s*llrpGpuPlaybackReconWedged\s*\(\s*\)\s*\)", re.MULTILINE)
 # r13 (pass 22 A2): the one app route to the mutex, and the refusing call shape every app site uses
 HELPER = "llrawproc_gpu_recon_lock_unless_wedged"
-HELPER_CALL_RE = re.compile(r"\b" + HELPER + r"\s*\(\s*\)")
+HELPER_CALL_RE = re.compile(r"\b" + HELPER + CALLEE_CLOSE + r"\(\s*\)")   # r15 A9: a parenthesized call is a site
 HELPER_REFUSING_CALL_RE = re.compile(r"\bif\s*\(\s*!\s*" + HELPER + r"\s*\(\s*\)\s*\)")
 HELPER_WEDGE_EXIT_RE = re.compile(r"\bif\s*\(\s*llrpGpuPlaybackReconWedged\s*\(\s*\)\s*\)\s*return\s+0\s*;")
 
@@ -245,7 +247,17 @@ def unguarded(rows):
 # the wait timer's start (mlv_stage_timing_now reads QPC and never blocks).
 ARRIVAL_COUNT = "InterlockedIncrement(&g_llrawproc_gpu_recon_lock_arrivals);"
 ARRIVAL_TO_LOCK_STATEMENTS = ["const double split_lock_start_s = mlv_stage_timing_now()"]
-PAUSE_RE = re.compile(r"\b(Sleep\w*|SwitchToThread|sched_yield|usleep|nanosleep|WaitFor\w+|pthread_\w+)\s*\(")
+PAUSE_RE = re.compile(r"\b(Sleep\w*|SwitchToThread|sched_yield|usleep|nanosleep|WaitFor\w+|pthread_\w+)" + CALLEE_CLOSE + r"\(")
+# r15 (adversary pass 27 A8 on aa73021f): the timer read is pinned by what it MAY call, not by a list of pauses, so a
+# parenthesized (Sleep)(70) or any other new call inside it reads RED.
+CALLEE_RE = re.compile(r"\b([A-Za-z_]\w*)" + CALLEE_CLOSE + r"\(")
+TIMER_ALLOWED_CALLS = {"QueryPerformanceFrequency", "QueryPerformanceCounter", "omp_get_wtime", "clock_gettime",
+                       "if", "return", "defined", "sizeof"}
+
+
+def timer_calls_outside_the_allowlist(body: str):
+    """Every callee in mlv_stage_timing_now's body (comments and #if 0 blanked) that is not on TIMER_ALLOWED_CALLS."""
+    return sorted({m.group(1) for m in CALLEE_RE.finditer(blank_if0(blank_comments(body)))} - TIMER_ALLOWED_CALLS)
 
 
 def arrival_to_lock_statements(source: str):
@@ -265,9 +277,15 @@ def arrival_to_lock_statements(source: str):
 
 
 def detach_seam_passed(text: str) -> bool:
-    """The file's one bounded-wait worker detaches through detachOrKeep with its test seam passed (r15 Grok G9)."""
-    return re.search(r"\bdetachOrKeep\s*\(\s*worker\s*,\s*g_beforeDetachForTesting\s*\.\s*load\s*\(\s*\)\s*\)",
-                     blank_comments(text)) is not None
+    """The file's one bounded-wait worker detaches through detachOrKeep with its test seam passed (r15 Grok G9), as a
+    statement whose result is discarded: the caller waits on its shared state whether the worker was detached or kept
+    (r15 adversary pass 27 A10: a caller that returned early on a kept worker dropped its answer). r15 A10 too: #if 0
+    is blanked, and the file holds no other detachOrKeep(worker ...) call, so a live call without the seam beside a dead
+    one with it is RED."""
+    code = blank_if0(blank_comments(text))
+    seamed = re.findall(r"\(\s*void\s*\)\s*detachOrKeep\s*\(\s*worker\s*,\s*g_beforeDetachForTesting\s*\.\s*load\s*\("
+                        r"\s*\)\s*\)\s*;", code)
+    return len(seamed) == 1 and len(re.findall(r"\bdetachOrKeep\b", code)) == 1
 
 
 class BackendMutexWedgeCensusTests(unittest.TestCase):
@@ -362,9 +380,16 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                           ("platform/qt/GpuCardIdentity.cpp", "detachOrKeep(worker, g_beforeDetachForTesting.load())")):
             text = (REPO_ROOT / rel).read_text(encoding="utf-8")
             self.assertEqual(1, text.count(call), rel)
+            # r15 (adversary pass 27 A10 on aa73021f): a live call without the seam beside a dead one with it, and a kept
+            # worker whose caller returns instead of waiting on its answer
+            live_and_dead = text.replace("(void)" + call, "(void)detachOrKeep(worker);\n#if 0\n    (void)" + call + ";\n#endif\n")
+            returns_early = text.replace("(void)" + call, "if( !" + call + " ) return {}")
+            self.assertNotEqual(text, live_and_dead, rel)
             for name, mutated in (("dropped", text.replace(call, "detachOrKeep(worker)")),
                                   ("nullptr", text.replace(call, "detachOrKeep(worker, nullptr)")),
-                                  ("commented", text.replace(call, "detachOrKeep(worker /* , g_beforeDetachForTesting.load() */)"))):
+                                  ("commented", text.replace(call, "detachOrKeep(worker /* , g_beforeDetachForTesting.load() */)")),
+                                  ("live beside #if 0", live_and_dead),
+                                  ("returns on a kept worker", returns_early)):
                 with self.subTest(file=rel, mutant=name):
                     self.assertFalse(detach_seam_passed(mutated))
 
@@ -379,9 +404,44 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         # ...and the timer read itself never pauses
         timing = blank_comments((REPO_ROOT / "src" / "debug" / "StageTiming.h").read_text(encoding="utf-8"))
         at = timing.index("static inline double mlv_stage_timing_now(void)\n{")
-        body = timing[at: timing.index("\n}\n", at)]
+        body = timing[timing.index("{", at): timing.index("\n}\n", at)]
         self.assertIsNone(PAUSE_RE.search(body), body)
+        self.assertEqual([], timer_calls_outside_the_allowlist(body))   # r15 A8: only the clock reads it already makes
         self.assertIn("QueryPerformanceCounter(&counter)", body)
+
+    def test_a_pause_inside_the_timer_read_is_reported(self) -> None:
+        # r15 (adversary pass 27 A8 on aa73021f): a parenthesized (Sleep)(70) slipped past the pause list
+        timing = (REPO_ROOT / "src" / "debug" / "StageTiming.h").read_text(encoding="utf-8")
+        at = timing.index("static inline double mlv_stage_timing_now(void)\n{")
+        body = timing[timing.index("{", at): timing.index("\n}\n", at)]
+        anchor = "    if (!QueryPerformanceCounter(&counter))"
+        self.assertEqual(1, body.count(anchor))
+        for pause in ("(Sleep)(70);", "((Sleep))(70);", "Sleep(70);", "SleepEx(70, FALSE);", "SwitchToThread();",
+                      "note_it();", "(*g_pause)();"):
+            with self.subTest(pause=pause):
+                mutated = body.replace(anchor, "    " + pause + "\n" + anchor)
+                self.assertNotEqual([], timer_calls_outside_the_allowlist(mutated))
+        # an allowed name under #if 0 or in a comment is no call, and a disallowed one there is ignored too
+        self.assertEqual([], timer_calls_outside_the_allowlist(body.replace(anchor, "#if 0\n    Sleep(70);\n#endif\n" + anchor)))
+
+    def test_a_multiply_parenthesized_lock_or_helper_call_is_still_a_site(self) -> None:
+        # r15 (adversary pass 27 A9 on aa73021f): LOCK_RE consumed at most one closing parenthesis
+        call = "    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;   /* r13 (pass 22 A2): wedged while it waited */\n"
+        self.assertGreaterEqual(self.source.count(call), 1)
+        for lock in ("((pthread_mutex_lock))(&g_llrawproc_gpu_recon_backend_mutex);",
+                     "(((pthread_mutex_lock)))( & g_llrawproc_gpu_recon_backend_mutex );"):
+            with self.subTest(lock=lock):
+                added = self.source + ("\nstatic int a_new_site(void)\n{\n    " + lock + "\n"
+                                       "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+                self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+        # a parenthesized helper call that goes on without the mutex is found and reported as not refusing
+        added = self.source + ("\nstatic int a_new_site(void)\n{\n    (void)((llrawproc_gpu_recon_lock_unless_wedged))();\n"
+                               "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+        self.assertIn(("a_new_site", False), helper_sites(added))
+        loop = "while(((pthread_mutex_trylock))(&g_llrawproc_gpu_recon_backend_mutex) != 0)"
+        spin = self.source + ("\nstatic int a_spin(void)\n{\n    " + loop + "\n    {\n        Sleep(1);\n    }\n"
+                              "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+        self.assertEqual(len(unbounded_trylock_loops(self.source)) + 1, len(unbounded_trylock_loops(spin)))
 
     def test_a_pause_between_the_arrival_count_and_the_backend_lock_is_reported(self) -> None:
         timer = "    const double split_lock_start_s = mlv_stage_timing_now();\n"
