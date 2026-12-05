@@ -155,6 +155,9 @@ inline bool deferredSampleUsable( double paintReportMs, double sampleMs, double 
     return delayMs >= 0.0 && delayMs <= kDeferredSampleSlackMs && paintReportMs >= audibleFromMs;
 }
 
+inline bool deferredSampleUsable( double, double ) { return true; }   // r3 p7 RED stub
+inline constexpr double kHandOffAfterPaintSlackMs = 17.0;             // r3 p7 RED stub
+
 inline bool eligible( const Eligibility &e )
 {
     return e.enabled && e.playing && e.audioOutput && e.dropFrame && e.conformAllowsAudio && e.clipHasAudio
@@ -274,6 +277,10 @@ public:
      *  for an audio resync (video ahead by T or more; or catch-ups that did not take effect). It never asks for a
      *  catch-up: adversary A1 on 5a8f73b3, drawFrameReady's early advance ticks BEFORE it presents the ready frame, so a
      *  catch-up asked for here would only reach the tick after the one that holds a stall's credit (onTick decides). */
+    Decision onPresent( const Eligibility &e, int displayFrame, double timelinePos, double nowMs, double fps, double )   // r3 p7 RED stub
+    {
+        return onPresent( e, displayFrame, timelinePos, nowMs, fps );
+    }
     Decision onPresent( const Eligibility &e, int displayFrame, double timelinePos, double nowMs, double fps )
     {
         Decision d;
@@ -605,6 +612,10 @@ class ShownStamp
 {
 public:
     void reset() { *this = ShownStamp(); }
+    bool atHandOff( std::uint64_t serial, bool paintPending, double handOffEndMs, double *stampMs, double * )   // r3 p7 RED stub
+    {
+        return atHandOff( serial, paintPending, handOffEndMs, stampMs );
+    }
     /*! At the present: true with *stampMs to measure now, false when the check waits for the paint of \a serial. */
     bool atHandOff( std::uint64_t serial, bool paintPending, double handOffEndMs, double *stampMs )
     {

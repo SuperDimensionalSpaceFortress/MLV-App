@@ -146,6 +146,8 @@ public:
     /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A6 on 2a06342c): the length of the clip's audio (ms); the gate clamps
      *  a handover past it to the end, so nothing plays there. */
     virtual double contentEndMs() { return std::numeric_limits<double>::infinity(); }
+    virtual double contentServedSinceOpenMs() { return std::numeric_limits<double>::quiet_NaN(); }   // r3 p7 RED stub
+    virtual void handOverAfterQueued( double contentMs, double ) { handOver( contentMs ); }        // r3 p7 RED stub
 };
 
 /*! The held-sink state machine. Audio thread only. */
@@ -371,6 +373,7 @@ public:
         ++m_generation;
     }
     bool isCurrent( std::uint64_t stamp ) const { return stamp == m_generation.load(); }
+    void barrier() {}   // r3 p7 RED stub
     /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A3 on 2a06342c): runs \a work (the gate open) only while \a stamp is
      *  current, as ONE step with the check: invalidate() waits for a \a work in progress, so once a stop's invalidate()
      *  returns no stale sync can open the gate (a handover that won the race finished before the stop, and the stop's

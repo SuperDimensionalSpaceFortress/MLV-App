@@ -99,12 +99,15 @@ public:
     {
         m_gateOpen = true;
         m_gatePos = std::floor( contentMs );
+        m_openPos = m_gatePos;
         pull(); // readyRead: Qt pulls at once
     }
 
     double processedMs() override { return m_processed; }
     double servedMs() override { return m_served; }
     const char *unhealthyReason() override { return unhealthy; }
+    // r3 (adversary pass 7 A3): the content the gate served since its newest open
+    double contentServedSinceOpenMs() override { return m_gateOpen ? m_gatePos - m_openPos : 0.0; }
 
 private:
     void idle( double ms )
@@ -172,6 +175,7 @@ private:
     bool m_running = false;
     bool m_gateOpen = false;
     double m_gatePos = 0.0;
+    double m_openPos = 0.0;
     double m_primeLeft = 0.0;
     double m_processed = 0.0;
     double m_served = 0.0;
@@ -715,4 +719,95 @@ TEST(PlaybackAudioStartEngine, R3P6A4_NoSinkReadRunsInsideTheCommit)
     ASSERT_EQ(std::string("stale"), std::string(stale.sink));
     ASSERT_FALSE(stale.handedOver);
     ASSERT_FALSE(stoppedEngine.isPlaying());
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3, adversary pass 7 A3 on 86546806: every gate open is ON time, but the worker is descheduled for
+// 80 ms right AFTER each open, before the read that times it. The clock reads alone cannot tell that from a late open; the lag
+// is measured from what the sink holds instead (the newest content served, and what is queued ahead of it), so the report
+// says 0 and no false AudioBehind resync follows.
+TEST(PlaybackAudioStartEngine, R3P7A3_APauseAfterAnOnTimeOpenIsNoLag)
+{
+    struct PauseAfterOpen : public SimulatedSink
+    {
+        int pauses = 0;
+        void handOver( double contentMs ) override
+        {
+            SimulatedSink::handOver( contentMs );
+            if( pauses > 0 )
+            {
+                --pauses;
+                advance( 80.0 );
+            }
+        }
+    };
+    PauseAfterOpen sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    const double presentMs = sink.clock;
+    sink.pauses = playback_audio_start::kMaxHandoverAttempts;
+    const StartReport report = engine.sync(100, presentMs);
+    ASSERT_TRUE(report.handedOver);
+    sink.advance(600.0);
+    const double played = playedOffsetMs(sink, 100, presentMs);
+    ASSERT_TRUE(std::fabs(played) <= 5.0);                       // the fixture: the content really is on time
+    ASSERT_TRUE(std::fabs(report.contentLagMs) <= 2.0);
+    ASSERT_TRUE(std::fabs(played - report.avOffsetAudibleMs) <= 5.0);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3, adversary pass 7 A4 on 86546806: a stop leaves old PCM in the sink's ring (muted); a handover
+// on the same sink 20 ms later must not unmute it. The engine hands the gate the length of what is still queued ahead of the
+// new content (served minus processed), so the sink unmutes only once that old output has played out.
+TEST(PlaybackAudioStartEngine, R3P7A4_TheHandoverCarriesTheOldOutputStillQueued)
+{
+    struct RecordsQueued : public SimulatedSink
+    {
+        double queuedAtHandover = -1.0;
+        void handOverAfterQueued( double contentMs, double queuedMs ) override
+        {
+            queuedAtHandover = queuedMs;
+            handOver( contentMs );
+        }
+    };
+    RecordsQueued sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    engine.sync(100, sink.clock);
+    sink.advance(500.0);
+    engine.stop();                       // the ring keeps the old content
+    sink.advance(20.0);
+    const double queued = sink.servedMs() - sink.processedMs();
+    ASSERT_TRUE(queued > 20.0);          // the fixture: old output is still queued
+    const StartReport report = engine.sync(200, sink.clock);
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_NEAR(queued, sink.queuedAtHandover, 1e-9);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3, adversary pass 7 A5 on 86546806: the worker opened a watched resync's gate and is descheduled
+// inside the commit before it notes the ticket Landed; the GUI closes the Play summary meanwhile. The summary first passes the
+// session barrier, which waits for a commit in progress (it holds only the open and the note), so its settle sees Landed.
+TEST(PlaybackAudioStartSession, R3P7A5_TheBarrierWaitsForACommitInProgress)
+{
+    playback_audio_start::SessionStamp stamp;
+    const auto posted = stamp.current();
+    std::atomic<bool> inside { false };
+    std::atomic<bool> noted { false };
+    std::thread worker( [&]()
+    {
+        stamp.runIfCurrent( posted, [&]()
+        {
+            inside.store( true );
+            std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+            noted.store( true );
+        } );
+    } );
+    while( !inside.load() ) std::this_thread::yield();
+    stamp.barrier();
+    const bool notedAtBarrier = noted.load();
+    worker.join();
+    ASSERT_TRUE(notedAtBarrier);
+    ASSERT_TRUE(stamp.isCurrent(posted));   // a barrier is no stop: the session stays current
 }

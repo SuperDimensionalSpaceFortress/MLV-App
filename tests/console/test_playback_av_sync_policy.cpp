@@ -1429,3 +1429,95 @@ TEST( PlaybackAvSyncPolicy, R32_TheEnableSwitchArgumentsAndANaNAudibleBound )
     p.anchor( 100, 1000.0 );
     AV_CHECK( p.onPresent( e, 105, 105.0, 1100.0, 25.0 ).action == Action::None, "A8 a NaN bound opened the present" );
 }
+
+/* R33 (r3, adversary pass 7 A1 on 86546806): a deferred check whose paint was reported (1040 ms) before the anchor's audible
+ * window (1080 ms) still reaches onPresent, so the Lap repair of an old-lap anchor runs; the window is applied INSIDE onPresent
+ * to the earliest time the frame could have been shown (shownFromMs), after the Lap repair, and only to a measured check. */
+TEST( PlaybackAvSyncPolicy, R33_ADeferredCheckBeforeTheAudibleWindowStillRepairsALap )
+{
+    const double fps = 25.0;
+    Eligibility e = allEligible();
+    e.audibleFromMs = 1080.0;
+    Controller c;
+    c.anchor( 99, 1000.0 );
+    const Decision lap = c.onPresent( e, 0, 0.5, 1042.0, fps, 1040.0 );
+    AV_CHECK( lap.action == Action::ResyncAudio && lap.cause == Cause::Lap,
+              std::string( "action=" ) + playback_av_sync::actionName( lap.action ) );
+    // a forward picture whose paint report precedes the audible window is not measured, even when the timer ran inside it
+    Controller f;
+    f.anchor( 100, 1000.0 );
+    const Decision early = f.onPresent( e, 102, 102.0, 1085.0, fps, 1078.0 );
+    AV_CHECK( early.action == Action::None && early.thresholdMs == 0.0, "shown before the audible window" );
+    Controller g;
+    g.anchor( 100, 1000.0 );
+    AV_CHECK( g.onPresent( e, 102, 102.0, 1085.0, fps, 1082.0 ).thresholdMs > 0.0, "shown inside it" );
+    AV_CHECK( playback_av_sync::deferredSampleUsable( 1040.0, 1042.0 ), "the prompt timer is usable" );
+    AV_CHECK( !playback_av_sync::deferredSampleUsable( 1040.0, 1120.0 ), "a late timer is not" );
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    const QString painted = bodyBetween( source, QStringLiteral( "void MainWindow::noteAvSyncPainted( uint64_t serial )" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( painted.contains( QStringLiteral( "if( !playback_av_sync::deferredSampleUsable( paintReportMs, sampleMs ) ) return;" ) ), "only the delay filters" );
+    AV_CHECK( painted.contains( QStringLiteral( "runAvSyncPresentCheck( frame, m_newPosDropMode, sampleMs, paintReportMs );" ) ), "the report is the earliest show" );
+    AV_CHECK( !painted.contains( QStringLiteral( "audibleFromMs" ) ), "no audible filter ahead of onPresent" );
+}
+
+/* R34 (r3, adversary pass 7 A2 on 86546806): an early Loop wrap presents ready frame 99 with the timeline already at 0.8; the
+ * consumer syncs the audio to the PRESENTED frame (99) but used to record the timeline (0) in its duplicate memo, so the Lap
+ * repair at new-lap frame 0, 4 ms later, was refused as a duplicate. The memo records the frame the audio was synced to. */
+TEST( PlaybackAvSyncPolicy, R34_TheDuplicateMemoRecordsTheFrameTheAudioWasSyncedTo )
+{
+    AV_CHECK( !playback_audio_start::isDuplicateSync( 99, 1.000, 0, 1.004 ), "the repair at frame 0 after a sync to 99" );
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    AV_CHECK( source.contains( QStringLiteral( "const int syncFrame = mlvappPlaybackAudioSyncLegacyRequested() ? static_cast<int>( m_newPosDropMode )\n"
+                                               "                                                                       : static_cast<int>( displayFrame );" ) ),
+              "the non-legacy memo is the presented frame" );
+    AV_CHECK( !source.contains( QStringLiteral( "const int syncFrame = m_newPosDropMode;" ) ), "the timeline is no longer the memo" );
+}
+
+/* R35 (r3, adversary pass 7 A4 on 86546806): the held sink unmutes only once the old output queued ahead of the new content has
+ * played out (a precise single-shot timer on the audio thread, cancelled by a later stop), never at the handover itself. */
+TEST( PlaybackAvSyncPolicy, R35_TheUnmuteWaitsForTheOldOutput )
+{
+    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
+    const QString handOver = bodyBetween( audio, QStringLiteral( "void handOverAfterQueued( double contentMs, double queuedMs ) override" ),
+                                          QStringLiteral( "\n    }\n" ) );
+    AV_CHECK( handOver.contains( QStringLiteral( "QTimer::singleShot(" ) ) && handOver.contains( QStringLiteral( "Qt::PreciseTimer" ) ), "a timed unmute" );
+    AV_CHECK( handOver.contains( QStringLiteral( "if( generation == m_unmuteGeneration ) m_owner.m_pAudioOutput->setVolume( 1.0 );" ) ), "a later stop cancels it" );
+    const QString silence = bodyBetween( audio, QStringLiteral( "void silence() override" ), QStringLiteral( "\n    }\n" ) );
+    AV_CHECK( silence.contains( QStringLiteral( "++m_unmuteGeneration;" ) ), "the stop cancels a pending unmute" );
+}
+
+/* R36 (r3, adversary pass 7 A5 on 86546806): the smoke end passes the audio session barrier before it settles the awaited resyncs. */
+TEST( PlaybackAvSyncPolicy, R36_TheSmokeEndSettlesAfterTheSessionBarrier )
+{
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    const int smokeAt = source.indexOf( QStringLiteral( "\"playback_smoke.av_sync enabled=%1" ) );
+    const int settleAt = source.lastIndexOf( QStringLiteral( "settleAvSyncResyncAwait();" ), smokeAt );
+    const int barrierAt = source.lastIndexOf( QStringLiteral( "m_pAudioPlayback->syncBarrier();" ), smokeAt );
+    AV_CHECK( barrierAt > 0 && settleAt > barrierAt && settleAt - barrierAt < 200, "barrier, then settle" );
+    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
+    AV_CHECK( audio.contains( QStringLiteral( "void AudioPlayback::syncBarrier()" ) ) && audio.contains( QStringLiteral( "m_session.barrier();" ) ), "the barrier" );
+}
+
+/* R37 (r3, adversary pass 7 A6 on 86546806): a synchronous present whose surface reported the paint at 1200 ms (the swap follows)
+ * and whose hand-off stamp the GUI took at 1280 ms is not measured: the stamp is bounded by the paint report (one 60 Hz refresh
+ * covers a vsync'd swap). Inside the bound the check measures at the stamp, with the paint report as the earliest show. */
+TEST( PlaybackAvSyncPolicy, R37_ASynchronousStampIsBoundedByItsPaintReport )
+{
+    playback_av_sync::ShownStamp s;
+    double stamp = 0.0;
+    double shownFrom = 0.0;
+    s.atPaint( 5, 1200.0, nullptr );
+    AV_CHECK( !s.atHandOff( 5, false, 1280.0, &stamp, &shownFrom ), "an 80 ms GUI delay after the swap" );
+    AV_CHECK( !s.deferred(), "and no paint is waited for" );
+    s.atPaint( 6, 1300.0, nullptr );
+    AV_CHECK( s.atHandOff( 6, false, 1310.0, &stamp, &shownFrom ) && stamp == 1310.0 && shownFrom == 1300.0, "a vsync'd swap" );
+    AV_CHECK( s.atHandOff( 0, false, 1400.0, &stamp, &shownFrom ) && stamp == 1400.0 && shownFrom == 1400.0, "no report: the stamp" );
+    AV_CHECK( playback_av_sync::kHandOffAfterPaintSlackMs < playback_av_sync::kMinThresholdMs * playback_av_sync::kHysteresisFraction, "inside T/2" );
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    const QString finish = bodyBetween( source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
+                                        QStringLiteral( "const double overlay_start = mlv_stage_timing_now();" ) );
+    AV_CHECK( finish.contains( QStringLiteral( "&avSyncShownMs, &avSyncShownFromMs ) )" ) ), "the bounded stamp" );
+    AV_CHECK( finish.contains( QStringLiteral( "runAvSyncPresentCheck( static_cast<int>( displayFrame ), m_newPosDropMode, avSyncShownMs, avSyncShownFromMs );" ) ),
+              "measured from the paint report" );
+    AV_CHECK( finish.contains( QStringLiteral( "else if( m_avSyncShown.deferred() )" ) ), "only a real deferral waits" );
+}
