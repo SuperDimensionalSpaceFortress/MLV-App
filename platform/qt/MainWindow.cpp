@@ -21990,7 +21990,18 @@ void MainWindow::runAvSyncPresentCheck( int displayFrame, double timelinePos, do
         // booked by the consumer where it is applied (A5 on 5a8f73b3); pass 5 A5: set AFTER the request, which clears it,
         // so a later seek's request clears it again and its sync is never booked as an A/V resync
         m_avSyncResyncRequested = m_tryToSyncAudio;
+        m_avSyncResyncCause = avSync.cause;   // r4 (pass 9 A2): the consumer re-measures the drift for this cause
     }
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 (adversary pass 9 A2 on 75194f5d): a drift-driven resync is applied at the next present,
+// which a deferred sample (the paint timer) and a frame held in rendering can put hundreds of ms after the measurement: the
+// drift of the frame the audio would be reset to is re-measured there, and a request it no longer calls for is withdrawn (the
+// next eligible tick or present measures afresh). This withdraws the pass 4 A2 DISTINGUISH.
+bool MainWindow::avSyncResyncWithdrawn( int displayFrame, double nowMs )
+{
+    const double fps = m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0;
+    return !m_avSync.resyncStillWanted( m_avSyncResyncCause, playbackAvSyncEligibility(), displayFrame, nowMs, fps );
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A5 on 2a06342c): a surface painted \a serial; the deferred check of the frame
@@ -36929,6 +36940,10 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         {
             ++m_playbackAudioSyncSkippedCount;
             if( avSyncResync ) ++m_avSyncSuppressed;   // the memo refused it
+        }
+        else if( avSyncResync && avSyncResyncWithdrawn( static_cast<int>( displayFrame ), syncNow * 1000.0 ) )
+        {
+            ++m_avSyncSuppressed;   // r4 (pass 9 A2): its drift, re-measured at this frame, no longer calls for it
         }
         else
         {

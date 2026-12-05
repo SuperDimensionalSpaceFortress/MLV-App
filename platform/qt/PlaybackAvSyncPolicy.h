@@ -473,10 +473,20 @@ public:
     }
 
     /*! r4 (adversary pass 9 A2 on 75194f5d): at the consumer that applies a resync this controller asked for (\a cause), the
-     *  drift of the frame the audio would be reset to, re-measured at \a nowMs: false when it no longer calls for that resync. */
+     *  drift of the frame the audio would be reset to, re-measured at \a nowMs: false when it no longer calls for that resync. A
+     *  deferred sample asks at a timer, and the consumer applies it only at the next present, which a frame held in rendering
+     *  can delay for hundreds of ms: by then the drift may have reversed (video late: a catch-up's job), and seeking the
+     *  already-ahead audio back would double the error. The anchor is unchanged in between (a new one clears the request). */
     bool resyncStillWanted( Cause cause, const Eligibility &e, int displayFrame, double nowMs, double fps ) const
     {
-        (void)cause; (void)e; (void)displayFrame; (void)nowMs; (void)fps;
+        if( !m_anchorValid ) return true;   // no clock to measure against: the sync re-anchors it
+        if( cause == Cause::Lap ) return displayFrame < m_anchorFrame;
+        if( !fpsUsable( fps ) || !std::isfinite( nowMs ) ) return false;
+        const double drift = driftMs( m_anchorFrame, m_anchorMs, nowMs, displayFrame, fps ) - e.audioLagMs;
+        if( !std::isfinite( drift ) ) return false;   // unmeasurable now (no lag known): nothing is seeked on it
+        const double t = thresholdMs( fps );
+        if( cause == Cause::AudioBehind ) return drift <= -t;
+        if( cause == Cause::Ineffective ) return drift >= t;
         return true;
     }
 
