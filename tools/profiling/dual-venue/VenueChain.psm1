@@ -2613,7 +2613,21 @@ $ExecutionContext.SessionState.Module.OnRemove = { try { Close-AttrCudaProcessBa
 function New-VenueBoundedClock { [Diagnostics.Stopwatch]::StartNew() }
 # R2-RESIDUE-3 r2 (adversary A1 on 3853fb75): the wait takes the caller's clock and the ABSOLUTE bound on it, and reads the clock ONCE here, at the dispatch, so a caller suspended between its own
 # earlier read and this call hands the wait nothing stale: the grant is the whole milliseconds left NOW, rounded up (nothing left grants no wait).
-function Wait-VenueBoundedExit { param([Parameter(Mandatory)]$Process, [Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs) $leftMs = $BoundMs - [double](& $Clock); if ($leftMs -le 0.0) { return $false }; [bool]$Process.WaitForExit([int][Math]::Ceiling($leftMs)) }
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r13 (adversary pass 19 advisory A3 on 8322b174): ONE reader of a bounded call's clock. A read that is not one finite number of a numeric type (nothing,
+# $null, two values, ' ', a string, NaN, an infinity, a throw) is NaN, and every caller treats NaN as no time left; a cast used to read ' ' and no output as 0 ms (a full allowance).
+function Read-VenueClockMs {
+    param([Parameter(Mandatory)][scriptblock]$Clock)
+    try {
+        $v = @(& $Clock)
+        if ($v.Count -ne 1) { return [double]::NaN }
+        $x = $v[0]
+        if (-not ($x -is [double] -or $x -is [int] -or $x -is [long] -or $x -is [single] -or $x -is [decimal])) { return [double]::NaN }
+        $d = [double]$x
+        if ([double]::IsInfinity($d)) { return [double]::NaN }
+        return $d
+    } catch { return [double]::NaN }
+}
+function Wait-VenueBoundedExit { param([Parameter(Mandatory)]$Process, [Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs) $leftMs = $BoundMs - (Read-VenueClockMs -Clock $Clock); if ([double]::IsNaN($leftMs) -or $leftMs -le 0.0) { return $false }; [bool]$Process.WaitForExit([int][Math]::Ceiling($leftMs)) }
 
 # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: the kill of a timed-out child is confirmed from a Windows JOB OBJECT the root is in before it runs. Every process a member starts is
 # in the job (no breakaway limit is set, so none can leave it), so "the job has no active process" proves the whole tree gone, orphans included, with no ancestry guess. The process-listing
@@ -2681,7 +2695,8 @@ function Start-VenueBoundedJobCompile {
     if ($null -eq $script:VenueBoundedJobCompile) {
         try { $ps = [PowerShell]::Create(); [void]$ps.AddScript($script:VenueBoundedJobCompileScript).AddArgument($script:VenueBoundedJobSource)
             if (-not (Test-VenueCompileInTime -InTime $InTime -Bound $bound)) { $ps.Dispose(); return $false }
-            $script:VenueBoundedJobCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } }
+            $async = $ps.BeginInvoke()
+            $script:VenueBoundedJobCompile = [pscustomobject]@{ ps = $ps; async = $async } }
         catch { $script:VenueBoundedJobType = $false; return $false }
     }
     return [bool]('MlvVenueBoundedJob2' -as [type])
@@ -2714,7 +2729,8 @@ function Start-VenuePinNativeCompile {
     if (-not $script:VenueProcessTreeHelpersLoaded -or $null -ne $script:VenuePinNativeCompile -or $null -ne ('AttrCudaWin32.ProcessPinNative6' -as [type])) { return }
     try { $ps = [PowerShell]::Create(); [void]$ps.AddScript([string]${function:Initialize-AttrCudaProcessPinNative})
         if (-not (Test-VenueCompileInTime -InTime $InTime -Bound $bound)) { $ps.Dispose(); return }
-        $script:VenuePinNativeCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } } catch { $script:VenuePinNativeCompile = $false }
+        $async = $ps.BeginInvoke()
+        $script:VenuePinNativeCompile = [pscustomobject]@{ ps = $ps; async = $async } } catch { $script:VenuePinNativeCompile = $false }
 }
 # Test seam (module-private, never exported): the job's confirmation. A test replaces it in the module's scope to make a job read as never empty (an injected unconfirmed kill).
 # Production: poll the job's active count every 25 ms until the job is empty, never past -BoundMs on -Clock (the call's one cleanup budget); $true only for such a read inside the bound.
@@ -2725,14 +2741,16 @@ function Wait-VenueBoundedJobEmpty {
     # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 sibling on cebea179): a clock that reads exactly -BoundMs has no allowance left: no query starts then, and an answer read at it confirms nothing
     # r12 (adversary pass 18 A1 sibling / A3 on 93df437d): the same bound is read again inside Active, right before QueryInformationJobObject (-2: spent, no query); a clock read that is
     # not one finite number is spent
-    $spent = [Func[bool]]{ try { $v = @(& $Clock); if ($v.Count -ne 1 -or $null -eq $v[0]) { return $true }; $d = [double]$v[0]; return (-not ((-not [double]::IsNaN($d)) -and (-not [double]::IsInfinity($d)) -and ($d -lt $BoundMs))) } catch { return $true } }.GetNewClosure()
+    # r13 (adversary pass 19 advisory A3 on 8322b174): every read goes through Read-VenueClockMs (a blank or missing read is NaN, never 0 ms), and each comparison is written so NaN fails it
+    $readClock = ${function:Read-VenueClockMs}
+    $spent = [Func[bool]]{ try { return (-not ((& $readClock -Clock $Clock) -lt $BoundMs)) } catch { return $true } }.GetNewClosure()
     while ($true) {
-        if ([double](& $Clock) -ge $BoundMs) { return $false }
+        if (-not ((Read-VenueClockMs -Clock $Clock) -lt $BoundMs)) { return $false }
         $active = [MlvVenueBoundedJob2]::Active($Job, $spent)
-        if ($active -eq 0) { return ([double](& $Clock) -lt $BoundMs) }
+        if ($active -eq 0) { return ((Read-VenueClockMs -Clock $Clock) -lt $BoundMs) }
         if ($active -lt 0) { return $false }
-        $leftMs = $BoundMs - [double](& $Clock)
-        if ($leftMs -lt 1.0) { return $false }
+        $leftMs = $BoundMs - (Read-VenueClockMs -Clock $Clock)
+        if (-not ($leftMs -ge 1.0)) { return $false }
         Start-Sleep -Milliseconds ([int][Math]::Min(25.0, [Math]::Floor($leftMs)))
     }
 }
@@ -2767,7 +2785,10 @@ function Invoke-VenueBoundedProcess {
     # the suspension as free time. Each helper decides at the moment of dispatch against this clock.
     $callMs = { $censusClock.Elapsed.TotalMilliseconds }.GetNewClosure()
     # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r8 (adversary A3 on e3b0392f): each background compile reads this, the call's ONE clock against its absolute bound, right before it dispatches
-    $callInTime = { [double](& $callMs) -lt $TimeoutSec * 1000.0 }.GetNewClosure()
+    # r13 (adversary pass 19 A1 on 8322b174): with a 100 ms dispatch margin. The guard's answer is validated and BeginInvoke evaluated after the sample, on no clock, so a sample of 4999.9 ms
+    # dispatched at 5000.2 ms; a compile now starts only while the sample leaves 100 ms (the margin Wait-AttrCudaProcessTreeGone keeps for its scans). Only a thread suspended for 100 ms or more
+    # between the sample and BeginInvoke can still dispatch one late, and a compile that is not dispatched is started by a later call in time.
+    $callInTime = { [double](& $callMs) + 100.0 -lt $TimeoutSec * 1000.0 }.GetNewClosure()
     if ($script:VenueProcessTreeHelpersLoaded -and $TimeoutSec -ge 5 -and ($null -eq $script:VenueBaselineClock -or $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30 -or $script:VenueBaselineRepin)) {
         try { Close-AttrCudaProcessBaselinePins -Pins $script:VenueBaselinePins } catch { }
         $script:VenueBaselinePins = $null

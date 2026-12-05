@@ -5668,7 +5668,10 @@ function Get-AttrCudaProcessTreeSnapshot {
     # r10 (CoS G7, adversary pass 13 A4 / pass 14 A5): every check of this body reads the bound through Test-AttrCudaBudgetSpent, the one rule (0 is no bound and reads no clock; a negative
     # or NaN budget is spent); $dispatchSpent is the same rule with the scan's own timeout as the allowance it still needs
     $overBudget = { if (Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -Unbounded) { return $false }; Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -ElapsedMs (& $budgetElapsed) }
-    $dispatchSpent = { if (Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -Unbounded) { return $false }; Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -ElapsedMs (& $budgetElapsed) -NeedMs ($OperationTimeoutSec * 1000.0) }
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r13 (adversary pass 19 A2 on 8322b174): plus a 100 ms dispatch margin (Wait-AttrCudaProcessTreeGone's $scanMarginMs). The predicate's classification, the
+    # branch and Get-CimInstance's binding run after the sample on no clock, so a sample that left 1000.1 ms granted a 1000 ms query with 999.8 ms left; a query now starts only while the sample
+    # leaves its own timeout plus 100 ms. Only a thread suspended for 100 ms or more between the sample and the dispatch can still grant one late (and a scan that ends past the bound is discarded).
+    $dispatchSpent = { if (Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -Unbounded) { return $false }; Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -ElapsedMs (& $budgetElapsed) -NeedMs ($OperationTimeoutSec * 1000.0 + 100.0) }
     if ($BaselineOnly) {
         try {
             # R2-RESIDUE-3 r2 (adversary A2 on 3853fb75): the cold listing is a scan like the others. A caller that owns a bound passes it (-BudgetMs, -Clock) and the query is dispatched only while its own
