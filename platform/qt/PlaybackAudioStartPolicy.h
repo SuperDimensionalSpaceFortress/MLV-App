@@ -41,6 +41,10 @@ inline constexpr double kAudioResumeSlackMs = 42.0;
 inline constexpr double kAudioPrimeMs = 100.0;
 /*! A held (silent, running) sink is suspended after this long without a Play. */
 inline constexpr double kAudioHeldRunningMs = 60000.0;
+/*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary pass 5 A4 on 09877b30): a gate opened later than this after the clock read
+ *  that positioned it is redone, at most kMaxHandoverAttempts opens in all. */
+inline constexpr double kHandoverSlackMs = 2.0;
+inline constexpr int kMaxHandoverAttempts = 3;
 
 enum class Mode { Prepared, Reopen, Legacy };
 
@@ -274,15 +278,24 @@ public:
         double sinceMs = 0.0;
         double latencyMs = 0.0;
         double contentMs = 0.0;
+        double openedMs = 0.0;
         const bool handedOver = commit( [&]()
         {
-            const double servedMs = m_sink.servedMs();
-            const double processedMs = m_sink.processedMs();
-            latencyMs = outputLatencyMs( servedMs, processedMs, m_hostBufferMs );
-            handoverMs = m_sink.nowMs();
-            sinceMs = handoverMs - presentMs;
-            contentMs = handoverContentMs( frame, sinceMs, latencyMs, m_fps );
-            m_sink.handOver( contentMs );
+            for( int attempt = 1; ; ++attempt )
+            {
+                const double servedMs = m_sink.servedMs();
+                const double processedMs = m_sink.processedMs();
+                latencyMs = outputLatencyMs( servedMs, processedMs, m_hostBufferMs );
+                handoverMs = m_sink.nowMs();
+                sinceMs = handoverMs - presentMs;
+                contentMs = handoverContentMs( frame, sinceMs, latencyMs, m_fps );
+                m_sink.handOver( contentMs );
+                // pass 5 A4 (09877b30): the clock is read before the gate opens, and a worker descheduled in between opens
+                // it late. Read again after the open: a late open is redone from that time (what the late open already
+                // queued counts as latency, so the redone content still lands on the timeline), up to kMaxHandoverAttempts.
+                openedMs = m_sink.nowMs();
+                if( openedMs - handoverMs <= kHandoverSlackMs || attempt >= kMaxHandoverAttempts ) break;
+            }
         } );
         if( !handedOver )
         {
@@ -291,8 +304,8 @@ public:
         }
         m_playing = true;
         report.handedOver = true;
-        report.handoverMs = handoverMs;
-        report.audibleFromMs = handoverMs + latencyMs;   // A6: what was queued ahead of the content plays first
+        report.handoverMs = openedMs;                    // pass 5 A4: when the gate is known to be open
+        report.audibleFromMs = openedMs + latencyMs;     // A6: what was queued ahead of the content plays first
         report.contentEndMs = m_sink.contentEndMs();     // A6: the gate clamps a handover past it to the end
 
         const double videoMs = frameMs( frame, m_fps ) + ( sinceMs > 0.0 ? sinceMs : 0.0 );
@@ -372,6 +385,8 @@ class SyncOutcomeLog
 public:
     enum class Outcome { Pending, Landed, NotLanded };
     static constexpr std::uint64_t kCapacity = 16;
+    /*! r2 (adversary pass 5 A3 on 09877b30): at most this many watched tickets are held at once (the oldest gives way). */
+    static constexpr std::uint64_t kMaxWatched = 64;
     void note( std::uint64_t ticket, bool landed )
     {
         if( ticket == 0 ) return;
@@ -379,13 +394,50 @@ public:
         slot.ticket = ticket;
         slot.landed = landed;
         if( ticket > m_newest ) m_newest = ticket;
+        for( Watched &w : m_watched )
+            if( w.ticket == ticket ) w.outcome = landed ? Outcome::Landed : Outcome::NotLanded;
     }
     Outcome outcome( std::uint64_t ticket ) const
     {
         if( ticket == 0 ) return Outcome::NotLanded;
+        for( const Watched &w : m_watched )
+            if( w.ticket == ticket ) return w.outcome;
         if( ticket > m_newest ) return Outcome::Pending;
         const Slot &slot = m_slots[ticket % kCapacity];
         return slot.ticket == ticket && slot.landed ? Outcome::Landed : Outcome::NotLanded;
+    }
+    /*! r2 (adversary pass 5 A3 on 09877b30): an awaited ticket keeps its outcome until release(), however many later tickets
+     *  pass through the ring (a re-open blocking while many seeks queue behind it). Watch it right after posting it: the
+     *  ring still holds it then, since only the poster's later tickets can push it out. */
+    void watch( std::uint64_t ticket )
+    {
+        if( ticket == 0 ) return;
+        for( const Watched &w : m_watched )
+            if( w.ticket == ticket ) return;
+        if( m_watchedCount == kMaxWatched )
+        {
+            for( std::uint64_t i = 1; i < kMaxWatched; ++i ) m_watched[i - 1] = m_watched[i];
+            --m_watchedCount;
+        }
+        Watched &w = m_watched[m_watchedCount++];
+        w.ticket = ticket;
+        w.outcome = Outcome::Pending;
+        if( ticket <= m_newest )
+        {
+            const Slot &slot = m_slots[ticket % kCapacity];
+            w.outcome = slot.ticket == ticket && slot.landed ? Outcome::Landed : Outcome::NotLanded;
+        }
+    }
+    void release( std::uint64_t ticket )
+    {
+        for( std::uint64_t i = 0; i < m_watchedCount; ++i )
+        {
+            if( m_watched[i].ticket != ticket ) continue;
+            for( std::uint64_t j = i + 1; j < m_watchedCount; ++j ) m_watched[j - 1] = m_watched[j];
+            --m_watchedCount;
+            m_watched[m_watchedCount] = Watched();
+            return;
+        }
     }
 
 private:
@@ -394,8 +446,15 @@ private:
         std::uint64_t ticket = 0;
         bool landed = false;
     };
+    struct Watched
+    {
+        std::uint64_t ticket = 0;
+        Outcome outcome = Outcome::Pending;
+    };
     Slot m_slots[kCapacity];
     std::uint64_t m_newest = 0;
+    Watched m_watched[kMaxWatched];
+    std::uint64_t m_watchedCount = 0;
 };
 
 /*! MERGE-MASTER r6 (AUDIO-A1 residual, Dot 6544364013): the first present's consumer drops a requested sync that repeats

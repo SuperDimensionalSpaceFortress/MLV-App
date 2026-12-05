@@ -68,6 +68,9 @@ public:
     /*! r2 (adversary A2 on 2a06342c): any thread. Whether THIS ticket's sync handed its content over (Pending while the
      *  audio thread has not processed it). */
     playback_audio_start::SyncOutcomeLog::Outcome syncOutcome( quint64 ticket ) const;
+    /*! r2 (adversary pass 5 A3 on 09877b30): any thread. Keep \a ticket's outcome until released (an awaited resync). */
+    void watchSyncOutcome( quint64 ticket );
+    void releaseSyncOutcome( quint64 ticket );
     /*! r2 (adversary A6 on 2a06342c): any thread. The newest landed sync: its ticket, when its content is audible (the
      *  handover plus what was queued ahead of it) and where the clip's audio ends (the presents' clock, ms). */
     struct LandedSync

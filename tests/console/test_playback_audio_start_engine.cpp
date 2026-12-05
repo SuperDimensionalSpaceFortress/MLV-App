@@ -537,6 +537,42 @@ TEST(PlaybackAudioStartEngine, R2P4A6_AResumeThatLeavesTheSinkInErrorReopensBefo
     ASSERT_TRUE(std::fabs(playedOffsetMs(sink, 48, presentMs)) <= 45.0);
 }
 
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary pass 5 A4 on 09877b30: the worker reads the clock, then is descheduled for 250 ms
+// before the gate opens. The clock is read again after the open and the late open is redone from that time, so the content
+// lands on the video timeline and the reported handover is the real open.
+TEST(PlaybackAudioStartEngine, R2P5A4_ALateGateOpenIsRedoneFromTheTimeItOpened)
+{
+    struct LateOpen : public SimulatedSink
+    {
+        bool armed = false;
+        int handOvers = 0;
+        void handOver( double contentMs ) override
+        {
+            ++handOvers;
+            if( armed )
+            {
+                armed = false;
+                advance( 250.0 );
+            }
+            SimulatedSink::handOver( contentMs );
+        }
+    };
+    LateOpen sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    const double presentMs = sink.clock;
+    sink.armed = true;
+    const StartReport report = engine.sync(100, presentMs);
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_EQ(2, sink.handOvers);
+    ASSERT_NEAR(sink.clock, report.handoverMs, 1e-9);
+    ASSERT_NEAR(report.handoverMs + report.outLatencyMs, report.audibleFromMs, 1e-9);
+    sink.advance(600.0);
+    ASSERT_TRUE(std::fabs(playedOffsetMs(sink, 100, presentMs)) <= 45.0);
+}
+
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary pass 4 A7 on 50f4cb3f: the worker is descheduled for 200 ms while it reads the
 // output latency. The handover time is taken at the gate open (after every sink read), so the content, the reported
 // handover and the audible window all describe the real open.

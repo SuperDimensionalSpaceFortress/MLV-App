@@ -119,13 +119,18 @@ public:
     }
     double servedMs() override { return m_gate ? m_gate->msForBytes( m_gate->servedBytes() ) : 0.0; }
 
-    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A6 on 2a06342c): the clip's audio ends here on the video timeline
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A6 on 2a06342c): the clip's audio ends here on the video timeline. Pass 5
+    // A6 (09877b30): src/mlv/audio_mlv.c rounds the synced PCM up to a whole 1024-sample block PLUS one more block of zeros,
+    // so the last kMlvAudioPadFrames sample frames may be padding: the end is read that much early (never late).
     double contentEndMs() override
     {
+        constexpr qint64 kMlvAudioPadFrames = 1024;
         const int bytesPerFrame = m_format.channelCount() * 2;
         const int sampleRate = m_format.sampleRate();
         if( bytesPerFrame <= 0 || sampleRate <= 0 ) return 0.0;
-        return static_cast<double>( m_content.size() / bytesPerFrame ) * 1000.0 / sampleRate;
+        const qint64 frames = m_content.size() / bytesPerFrame;
+        const qint64 audible = frames > kMlvAudioPadFrames ? frames - kMlvAudioPadFrames : 0;
+        return static_cast<double>( audible ) * 1000.0 / sampleRate;
     }
 
     const char *unhealthyReason() override
@@ -532,6 +537,18 @@ playback_audio_start::SyncOutcomeLog::Outcome AudioPlayback::syncOutcome( quint6
 {
     QMutexLocker lock( &m_reportMutex );
     return m_syncOutcomes.outcome( ticket );
+}
+
+void AudioPlayback::watchSyncOutcome( quint64 ticket )
+{
+    QMutexLocker lock( &m_reportMutex );
+    m_syncOutcomes.watch( ticket );
+}
+
+void AudioPlayback::releaseSyncOutcome( quint64 ticket )
+{
+    QMutexLocker lock( &m_reportMutex );
+    m_syncOutcomes.release( ticket );
 }
 
 AudioPlayback::LandedSync AudioPlayback::landedSync() const

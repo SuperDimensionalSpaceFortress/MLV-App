@@ -21851,6 +21851,9 @@ int MainWindow::effectivePlaybackAutoTargetFps( void )
 //rate cannot follow slowed-down picture); the saved actionAudioOutput is left untouched.
 void MainWindow::requestPlaybackAudioSync( void )
 {
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary pass 5 A5 on 09877b30): a sync asked for by anything else (a seek, a wrap)
+    // supersedes an A/V resync still waiting for the consumer, which then books it only if the A/V check asked last
+    m_avSyncResyncRequested = false;
     if( !playback_conform::audioSyncAllowed( playbackConformActive() ) ) return;
     m_tryToSyncAudio = true;
 }
@@ -21942,8 +21945,13 @@ void MainWindow::settleAvSyncResyncAwait( void )
     for( const quint64 ticket : m_avSyncResyncAwaitTickets )
     {
         const playback_audio_start::SyncOutcomeLog::Outcome outcome = m_pAudioPlayback->syncOutcome( ticket );
-        if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Pending ) stillPending.push_back( ticket );
-        else if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Landed ) ++m_avSyncAudioResyncs;
+        if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Pending )
+        {
+            stillPending.push_back( ticket );
+            continue;
+        }
+        if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Landed ) ++m_avSyncAudioResyncs;
+        m_pAudioPlayback->releaseSyncOutcome( ticket );   // pass 5 A3: booked (or not) once; the watch ends
     }
     m_avSyncResyncAwaitTickets.swap( stillPending );
 }
@@ -21964,13 +21972,48 @@ void MainWindow::runAvSyncPresentCheck( int displayFrame, double timelinePos, do
     noteAvSyncAction( avSync, displayFrame, nowMs, 0.0 );
     if( avSync.action == playback_av_sync::Action::ResyncAudio )
     {
-        m_avSyncResyncRequested = true;   // booked by the consumer where it is applied (A5 on 5a8f73b3)
         requestPlaybackAudioSync();       // the consumer applies it (duplicate-sync memo) and re-anchors m_avSync
+        // booked by the consumer where it is applied (A5 on 5a8f73b3); pass 5 A5: set AFTER the request, which clears it,
+        // so a later seek's request clears it again and its sync is never booked as an A/V resync
+        m_avSyncResyncRequested = m_tryToSyncAudio;
     }
 }
 
+namespace
+{
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary pass 5 A1 on 09877b30): runs a deferred drift check from a HIGH-priority posted
+// event: it is delivered as soon as the paint event that reported the frame returns, ahead of every normal-priority event
+// already queued (a zero timer waited behind them).
+class AvSyncShownEvent : public QEvent
+{
+public:
+    explicit AvSyncShownEvent( std::function<void()> run ) : QEvent( eventType() ), m_run( std::move( run ) ) {}
+    static QEvent::Type eventType()
+    {
+        static const int type = QEvent::registerEventType();
+        return static_cast<QEvent::Type>( type );
+    }
+    void run() const { if( m_run ) m_run(); }
+
+private:
+    std::function<void()> m_run;
+};
+
+class AvSyncShownRunner : public QObject
+{
+public:
+    using QObject::QObject;
+    bool event( QEvent *e ) override
+    {
+        if( e->type() != AvSyncShownEvent::eventType() ) return QObject::event( e );
+        static_cast<AvSyncShownEvent *>( e )->run();
+        return true;
+    }
+};
+} // namespace
+
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A5 on 2a06342c): a surface painted \a serial; the deferred check of the frame
-// handed over under it runs now, at its paint.
+// handed over under it runs once that paint is on screen.
 void MainWindow::noteAvSyncPainted( uint64_t serial )
 {
     if( QThread::currentThread() != thread() ) return;
@@ -21980,13 +22023,17 @@ void MainWindow::noteAvSyncPainted( uint64_t serial )
     m_avSyncDeferredFrame = -1;
     if( frame < 0 ) return;
     // pass 4 A5 (50f4cb3f): the report comes from inside the paint (paintGL before the GL swap, a widget paint before the
-    // backing-store flush): the frame is on screen once that paint event has returned. Measured then, and only while it
-    // is still the newest frame handed over (a later present supersedes it).
-    QTimer::singleShot( 0, this, [this, frame, serial]()
+    // backing-store flush): the frame is on screen once that paint event has returned, and is measured then (pass 5 A1:
+    // a high-priority event, and a frame that was shown is measured even when a newer one was handed over since). Only
+    // when the anchor moved in between is it dropped: its drift belonged to the old anchor.
+    if( !m_avSyncShownRunner ) m_avSyncShownRunner = new AvSyncShownRunner( this );
+    const double anchorMsAtPaint = m_avSync.anchorMs();
+    const int anchorFrameAtPaint = m_avSync.anchorFrame();
+    QCoreApplication::postEvent( m_avSyncShownRunner, new AvSyncShownEvent( [this, frame, anchorMsAtPaint, anchorFrameAtPaint]()
     {
-        if( m_lastDisplayedPlaybackSerial != serial ) return;
+        if( m_avSync.anchorMs() != anchorMsAtPaint || m_avSync.anchorFrame() != anchorFrameAtPaint ) return;
         runAvSyncPresentCheck( frame, m_newPosDropMode, mlv_stage_timing_now() * 1000.0 );
-    } );
+    } ), Qt::HighEventPriority );
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1: books and logs one decision (playback.av_sync). A catch-up is booked as the share the
@@ -36918,6 +36965,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                 {
                     settleAvSyncResyncAwait();   // A2 (2a06342c): earlier resyncs' outcomes first; a pending one stays awaited
                     m_avSyncResyncAwaitTickets.push_back( m_pAudioPlayback->lastPostedSyncTicket() );
+                    m_pAudioPlayback->watchSyncOutcome( m_avSyncResyncAwaitTickets.back() );   // pass 5 A3: never evicted
                 }
             }
         }

@@ -166,7 +166,7 @@ inline double appliedCatchUpFrames( double grantedFrames, double requestFrames )
 }
 
 enum class Action { None, CatchUpVideo, ResyncAudio, Suppressed };
-enum class Cause { None, QualityChange, Stall, Warmup, Underpace, AudioBehind, Ineffective };
+enum class Cause { None, QualityChange, Stall, Warmup, Underpace, AudioBehind, Ineffective, Lap };
 
 inline const char *actionName( Action a )
 {
@@ -190,6 +190,7 @@ inline const char *causeName( Cause c )
     case Cause::Underpace: return "underpace";
     case Cause::AudioBehind: return "audio_behind";
     case Cause::Ineffective: return "ineffective";
+    case Cause::Lap: return "lap";
     case Cause::None: break;
     }
     return "none";
@@ -230,6 +231,7 @@ public:
         m_gapCount = 0;
         m_gapNext = 0;
         m_lastIneffectiveValid = false;
+        m_lastGapMs = 0.0;   // r2 (advisory pass 5 A7): a fresh Play classifies with its own gaps
     }
 
     bool anchorValid() const { return m_anchorValid; }
@@ -276,6 +278,16 @@ public:
         m_lastPresentValid = true;
         m_lastPresentMs = nowMs;
         noteDiscontinuitySeen( nowMs );
+
+        // r2 (adversary pass 5 A2 on 09877b30): the picture shows a frame BEFORE the anchor with no sync pending: a Loop wrap
+        // (or a seek) whose sync the consumer applied to the previous lap's last ready frame (drawFrameReady's early advance
+        // wraps before that frame's present). The anchor describes the old lap: the audio is re-synced here.
+        if( displayFrame < m_anchorFrame )
+        {
+            m_settling = false;
+            m_excursion = false;
+            return resync( d, Cause::Lap, nowMs );
+        }
 
         if( m_settling )
         {
@@ -340,6 +352,13 @@ public:
         if( !eligible( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
          || !std::isfinite( timelinePos ) || m_taken
          || !audibleAt( e, nowMs, audioTimelineMs( m_anchorFrame, m_anchorMs, nowMs, fps ) ) )
+        {
+            m_excursion = false;
+            return d;
+        }
+        // r2 (adversary pass 5 A2 on 09877b30): a timeline before the anchor is on a later lap than the audio (an early wrap
+        // whose sync anchored the previous lap): no catch-up against it; the next present re-syncs the audio (Cause::Lap)
+        if( frameIndex( timelinePos ) < m_anchorFrame )
         {
             m_excursion = false;
             return d;

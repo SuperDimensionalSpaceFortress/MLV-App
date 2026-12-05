@@ -1071,22 +1071,23 @@ TEST( PlaybackAvSyncPolicy, R19_NoCheckReadsAClockThatIsNotAudible )
         c.anchor( 250, 1000.0 );
         Eligibility e = allEligible();
         e.audibleFromMs = 1080.0;   // 80 ms of the old output from frame 100 still plays
-        const Decision early = c.onPresent( e, 240, 240.0, 1040.0, fps );
+        // (r2 pass 5: the picture sits ON the anchor frame; a picture before the anchor is the stale-lap case of R24)
+        const Decision early = c.onPresent( e, 250, 250.0, 1040.0, fps );
         AV_CHECK( early.action == Action::None && early.thresholdMs == 0.0, "a check before the content is audible measured" );
-        AV_CHECK( c.onTick( e, 240.0, 1040.0, fps ).action == Action::None, "a tick before the content is audible caught up" );
+        AV_CHECK( c.onTick( e, 250.0, 1040.0, fps ).action == Action::None, "a tick before the content is audible caught up" );
         AV_CHECK( c.takeCatchUpFrames() == 0.0, "queued before audible" );
-        AV_CHECK( c.onTick( e, 240.0, 1100.0, fps ).action == Action::CatchUpVideo, "an audible late picture did not catch up" );
+        AV_CHECK( c.onTick( e, 250.0, 1100.0, fps ).action == Action::CatchUpVideo, "an audible late picture did not catch up" );
     }
     {
         Controller c;
         c.anchor( 50, 0.0 );   // 2000 ms on a clip with 1 s of PCM: the gate clamped to the end
         Eligibility e = allEligible();
         e.audioEndMs = 1000.0;
-        AV_CHECK( c.onTick( e, 40.0, 400.0, fps ).action == Action::None, "a tick chased a clock past the end of the audio" );
+        AV_CHECK( c.onTick( e, 50.0, 400.0, fps ).action == Action::None, "a tick chased a clock past the end of the audio" );
         const Decision ahead = c.onPresent( e, 70, 70.0, 400.0, fps );
         AV_CHECK( ahead.action == Action::None && ahead.thresholdMs == 0.0, "a present past the end of the audio measured" );
         e.audioEndMs = 1e9;
-        AV_CHECK( c.onTick( e, 40.0, 400.0, fps ).action == Action::CatchUpVideo, "inside the audio it catches up" );
+        AV_CHECK( c.onTick( e, 50.0, 400.0, fps ).action == Action::CatchUpVideo, "inside the audio it catches up" );
     }
 }
 
@@ -1158,13 +1159,83 @@ TEST( PlaybackAvSyncPolicy, R23_Pass4WiringClosures )
     // A5: a deferred paint is measured once its paint event returned (after the GL swap / the backing-store flush), and
     // only while that frame is still the newest one handed over
     const QString painted = bodyBetween( source, QStringLiteral( "void MainWindow::noteAvSyncPainted( uint64_t serial )" ), QStringLiteral( "\n}\n" ) );
-    AV_CHECK( painted.contains( QStringLiteral( "QTimer::singleShot( 0, this," ) ), "A5 after the paint event" );
-    AV_CHECK( painted.contains( QStringLiteral( "if( m_lastDisplayedPlaybackSerial != serial ) return;" ) ), "A5 still the shown frame" );
+    // (pass 5 A1 on 09877b30: a high-priority event, not a zero timer queued behind other events; a shown frame is measured
+    // even when a newer one was handed over since, and dropped only when the anchor moved)
+    AV_CHECK( painted.contains( QStringLiteral( "Qt::HighEventPriority" ) ), "A5 after the paint event" );
+    AV_CHECK( painted.contains( QStringLiteral( "if( m_avSync.anchorMs() != anchorMsAtPaint || m_avSync.anchorFrame() != anchorFrameAtPaint ) return;" ) ),
+              "A5 the anchor it belongs to" );
+    AV_CHECK( !painted.contains( QStringLiteral( "if( m_lastDisplayedPlaybackSerial != serial ) return;" ) ), "pass 5 A1 a shown frame is never dropped" );
     // A6: a sink that failed while playing is no clock
     const QString eligibility = bodyBetween( source, QStringLiteral( "playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )" ),
                                              QStringLiteral( "\n}\n" ) );
     AV_CHECK( eligibility.contains( QStringLiteral( "if( m_pAudioPlayback->sinkFailed() ) e.audioStarted = false;" ) ), "A6 sink failure" );
     AV_CHECK( audio.contains( QStringLiteral( "m_sinkFailed.store( true );" ) ), "A6 the sink's error is published" );
+}
+
+/* R24 (r2, adversary pass 5 A2 on 09877b30): Loop cut 1..101 at 25 fps; the early tick wraps 99.5 to 0.5 before frame 99 is
+ * presented, and the consumer anchors the wrap's sync on that old-lap frame 99. The next tick (timeline 0.5, ten frames of
+ * credit) must not catch up against the old lap; the next present (frame 0) re-syncs the audio, cause lap. */
+TEST( PlaybackAvSyncPolicy, R24_AnAnchorFromThePreviousLapIsNeverChasedAndIsResynced )
+{
+    const double fps = 25.0;
+    Controller c;
+    c.anchor( 99, 1000.0 );
+    const Decision tick = c.onTick( allEligible(), 0.5, 1400.0, fps, 100.0 );
+    AV_CHECK( tick.action == Action::None, std::string( "tick action=" ) + playback_av_sync::actionName( tick.action ) );
+    AV_CHECK( c.takeCatchUpFrames() == 0.0, "a catch-up against the previous lap's anchor" );
+    const Decision present = c.onPresent( allEligible(), 0, 0.5, 1400.0, fps );
+    AV_CHECK( present.action == Action::ResyncAudio && present.cause == Cause::Lap,
+              std::string( "present action=" ) + playback_av_sync::actionName( present.action ) + " cause=" + playback_av_sync::causeName( present.cause ) );
+    AV_CHECK( std::string( playback_av_sync::causeName( Cause::Lap ) ) == "lap", "cause name" );
+    // re-anchored on the new lap, a forward picture is measured as usual
+    c.anchor( 0, 1400.0 );
+    AV_CHECK( c.onPresent( allEligible(), 1, 1.0, 1440.0, fps ).action == Action::None, "the new lap" );
+}
+
+/* R25 (r2, adversary pass 5 A3 on 09877b30): resync ticket 8 blocks in a re-open while sixteen seeks queue tickets 9..24 behind
+ * it; all seventeen are processed before the GUI looks. A watched ticket keeps its outcome until released. */
+TEST( PlaybackAvSyncPolicy, R25_AWatchedTicketKeepsItsOutcomeThroughTheRing )
+{
+    using Log = playback_audio_start::SyncOutcomeLog;
+    Log log;
+    log.watch( 8 );
+    AV_CHECK( log.outcome( 8 ) == Log::Outcome::Pending, "watched before it ran" );
+    log.note( 8, true );
+    for( std::uint64_t t = 9; t <= 24; ++t ) log.note( t, true );
+    AV_CHECK( log.outcome( 8 ) == Log::Outcome::Landed, "ticket 8 lost to the ring while watched" );
+    log.release( 8 );
+    AV_CHECK( log.outcome( 8 ) == Log::Outcome::NotLanded, "released: the ring no longer holds it" );
+    // a ticket watched after it ran takes its outcome from the ring
+    log.note( 25, false );
+    log.watch( 25 );
+    for( std::uint64_t t = 26; t <= 60; ++t ) log.note( t, true );
+    AV_CHECK( log.outcome( 25 ) == Log::Outcome::NotLanded, "a failed watched ticket" );
+    log.watch( 61 );
+    log.note( 61, true );
+    AV_CHECK( log.outcome( 61 ) == Log::Outcome::Landed, "watched, then landed" );
+}
+
+/* R26 (r2, adversary pass 5 A5, A6 on 09877b30): an A/V resync still waiting for the consumer is superseded by any later sync
+ * request (a scrub), so the scrub's sync is never booked as an A/V resync; and the PCM end is read before the alignment pad. */
+TEST( PlaybackAvSyncPolicy, R26_ALaterSyncRequestSupersedesAWaitingAvResync )
+{
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    const QString request = bodyBetween( source, QStringLiteral( "void MainWindow::requestPlaybackAudioSync( void )" ), QStringLiteral( "\n}\n" ) );
+    const int clearAt = request.indexOf( QStringLiteral( "m_avSyncResyncRequested = false;" ) );
+    const int gateAt = request.indexOf( QStringLiteral( "if( !playback_conform::audioSyncAllowed( playbackConformActive() ) ) return;" ) );
+    AV_CHECK( clearAt >= 0 && gateAt > clearAt, "A5 every sync request clears a waiting A/V resync" );
+    const QString check = bodyBetween( source, QStringLiteral( "void MainWindow::runAvSyncPresentCheck(" ), QStringLiteral( "\n}\n" ) );
+    const int requestAt = check.indexOf( QStringLiteral( "requestPlaybackAudioSync();" ) );
+    const int flagAt = check.indexOf( QStringLiteral( "m_avSyncResyncRequested = m_tryToSyncAudio;" ) );
+    AV_CHECK( requestAt >= 0 && flagAt > requestAt, "A5 the A/V flag is set after its own request" );
+    AV_CHECK( !check.contains( QStringLiteral( "m_avSyncResyncRequested = true;" ) ), "A5 no unconditional flag" );
+    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
+    AV_CHECK( audio.contains( QStringLiteral( "constexpr qint64 kMlvAudioPadFrames = 1024;" ) )
+              && audio.contains( QStringLiteral( "const qint64 audible = frames > kMlvAudioPadFrames ? frames - kMlvAudioPadFrames : 0;" ) ),
+              "A6 the alignment pad is not audio" );
+    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( settle.contains( QStringLiteral( "m_pAudioPlayback->releaseSyncOutcome( ticket );" ) ), "A3 released once booked" );
+    AV_CHECK( source.contains( QStringLiteral( "m_pAudioPlayback->watchSyncOutcome( m_avSyncResyncAwaitTickets.back() );" ) ), "A3 watched when awaited" );
 }
 
 /* R21 (r2): the MainWindow / AudioPlayback wiring that closes A1, A2, A3, A5 and A6 on 2a06342c. */
