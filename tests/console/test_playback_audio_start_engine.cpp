@@ -463,32 +463,70 @@ TEST(PlaybackAudioStartSession, R2A3_AStopWaitsForAHandoverInProgressAndWinsEver
     // return. A lock that holds can never let it return while the worker is inside; one that does not returns at once.
     playback_audio_start::SessionStamp stamp;
     const auto posted = stamp.current();
+    // (r4 fix iteration 1, deliberate re-pin for adversary pass 10 A5 on 652ebb4e: a stop waits for a handover in progress
+    // only up to kInvalidateWaitMs, so Pause never blocks the GUI on a descheduled audio worker; R4P10A5. A handover that
+    // outlasts the wait finishes on the audio thread, and the stop's queued silence follows it there. What stays pinned here:
+    // the stop is published before it waits, and no handover checked after it ever opens.)
     std::atomic<bool> inside { false };
-    std::atomic<bool> invalidateStarted { false };
     std::atomic<bool> invalidated { false };
-    bool invalidatedDuringHandover = true;
+    bool sawTheStopAfterIt = false;
     std::thread worker( [&]()
     {
         stamp.runIfCurrent( posted, [&]()
         {
             inside.store( true );
-            while( !invalidateStarted.load() ) std::this_thread::yield();
-            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds( 500 );
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds( 2000 );
             while( !invalidated.load() && std::chrono::steady_clock::now() < until ) std::this_thread::yield();
-            invalidatedDuringHandover = invalidated.load();
+            sawTheStopAfterIt = !stamp.isCurrent( posted );
         } );
     } );
-    while( !inside.load() ) std::this_thread::yield();
-    invalidateStarted.store( true );
+    const auto insideBy = std::chrono::steady_clock::now() + std::chrono::milliseconds( 5000 );
+    while( !inside.load() && std::chrono::steady_clock::now() < insideBy ) std::this_thread::yield();
+    ASSERT_TRUE(inside.load());
     stamp.invalidate();
     invalidated.store( true );
     worker.join();
-    ASSERT_FALSE(invalidatedDuringHandover);
+    ASSERT_TRUE(sawTheStopAfterIt);
     bool ran = false;
     ASSERT_FALSE(stamp.runIfCurrent( posted, [&]() { ran = true; } ));
     ASSERT_FALSE(ran);
     ASSERT_TRUE(stamp.runIfCurrent( stamp.current(), [&]() { ran = true; } ));
     ASSERT_TRUE(ran);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 fix iteration 1, adversary pass 10 A5 on 652ebb4e: the audio worker entered the commit (the gate
+// open) and is descheduled there; Pause on the GUI thread calls the stop's invalidate(). It returns within kInvalidateWaitMs
+// (the GUI never blocks on the audio thread), the stop is already published to the worker, and no later handover opens.
+TEST(PlaybackAudioStartSession, R4P10A5_AStopWaitsOnlyBoundedlyForAHandoverInProgress)
+{
+    playback_audio_start::SessionStamp stamp;
+    const auto posted = stamp.current();
+    std::atomic<bool> inside { false };
+    std::atomic<bool> release { false };
+    std::thread worker( [&]()
+    {
+        stamp.runIfCurrent( posted, [&]()
+        {
+            inside.store( true );
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds( 2000 );
+            while( !release.load() && std::chrono::steady_clock::now() < until ) std::this_thread::yield();
+        } );
+    } );
+    const auto insideBy = std::chrono::steady_clock::now() + std::chrono::milliseconds( 5000 );
+    while( !inside.load() && std::chrono::steady_clock::now() < insideBy ) std::this_thread::yield();
+    ASSERT_TRUE(inside.load());
+    const auto before = std::chrono::steady_clock::now();
+    stamp.invalidate();
+    const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - before ).count();
+    const bool workerStillInside = !release.load();
+    release.store( true );
+    worker.join();
+    ASSERT_TRUE(workerStillInside);
+    ASSERT_TRUE(waitedMs < 1000);
+    ASSERT_FALSE(stamp.isCurrent( posted ));
+    bool ran = false;
+    ASSERT_FALSE(stamp.runIfCurrent( posted, [&]() { ran = true; } ));
+    ASSERT_FALSE(ran);
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary A6 on 2a06342c: the report says when the content is audible (the handover
@@ -952,6 +990,67 @@ TEST(PlaybackAudioStartEngine, R4P9A1_ADrainedTrackIsNoLag)
     longEngine.prepare();
     longTrack.advance(1000.0);
     ASSERT_NEAR(0.0, longEngine.sync(0, longTrack.clock).contentLagMs, 1e-9);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 fix iteration 1, adversary pass 10 A3 on 652ebb4e: a short track whose remaining content the gate
+// served into the ring at the open, all of it still queued when the probe runs (served well past processed). The track is not
+// drained: what is queued still plays, and its lag is measured (0 for an on-time open), not NaN.
+TEST(PlaybackAudioStartEngine, R4P10A3_AServedTailStillQueuedIsMeasured)
+{
+    struct ShortTrack : public SimulatedSink
+    {
+        double contentEndMs() override { return 85.3125; }
+    };
+    ShortTrack sink;
+    StartEngine engine(sink);
+    engine.setFps(25.0);
+    engine.prepare();
+    sink.advance(1000.0 - sink.clock);
+    const StartReport report = engine.sync(0, sink.clock);
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_TRUE(sink.servedMs() - sink.processedMs() > 0.0);   // the fixture: the served tail is still queued
+    ASSERT_TRUE(std::isfinite(report.contentLagMs));
+    ASSERT_NEAR(0.0, report.contentLagMs, 1e-9);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 fix iteration 1, adversary pass 10 A4 on 652ebb4e: EVERY snapshot bracket of the handover is wide
+// (the worker is descheduled 90 ms after each served/processed read while the old output drains), so the retry cap is reached.
+// The cap never pairs a stale snapshot with a later clock: the content is positioned for the clock at which its snapshot was
+// read, and the late open that follows is redone by the post-open check, so the content still lands on the video timeline.
+TEST(PlaybackAudioStartEngine, R4P10A4_ASnapshotKeptAtTheCapIsPositionedForItsOwnClock)
+{
+    struct EveryBracketWide : public SimulatedSink
+    {
+        int pauses = 0;
+        double processedMs() override
+        {
+            const double value = SimulatedSink::processedMs();
+            if( pauses > 0 )
+            {
+                --pauses;
+                advance( 90.0 );
+            }
+            return value;
+        }
+    };
+    EveryBracketWide sink;
+    sink.ringSlots = 300;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    engine.sync(100, sink.clock);
+    sink.advance(500.0);
+    engine.stop();
+    sink.advance(1.0);
+    ASSERT_TRUE(sink.servedMs() - sink.processedMs() > 270.0);   // the fixture: the old output outlasts two pauses
+    const double presentMs = sink.clock;
+    sink.pauses = playback_audio_start::kMaxHandoverAttempts;
+    const StartReport report = engine.sync(200, presentMs);
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_EQ(0, sink.pauses);   // the fixture: every bracket of the first attempt was wide
+    sink.advance(600.0);
+    ASSERT_TRUE(std::fabs(playedOffsetMs(sink, 200, presentMs)) <= 10.0);
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r4, adversary pass 9 A3 on 75194f5d: a resume on the muted held sink with old output still in its

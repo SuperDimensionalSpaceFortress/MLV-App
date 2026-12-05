@@ -1641,3 +1641,47 @@ TEST( PlaybackAvSyncPolicy, R4P9A2_ADeferredResyncWhoseDriftReversedIsWithdrawnA
               "the consumer re-measures" );
     AV_CHECK( source.contains( QStringLiteral( "m_avSyncResyncCause = avSync.cause;" ) ), "the cause is kept with the request" );
 }
+
+/* R4P10A1 (r4 fix iteration 1, adversary pass 10 A1 on 652ebb4e): 25 fps, Loop on; the early wrap anchored old-lap frame 99 at
+ * 1000 ms, and its gate opened past the PCM end, so the landed lag is NaN (a drained track is no clock). New-lap frame 0 shows at
+ * 1120 ms with nothing pending: the Lap repair needs no lag (it re-syncs, it measures nothing), so the unknown lag never keeps
+ * the ended old-lap anchor for the whole new lap. Every other check still stands down on it. */
+TEST( PlaybackAvSyncPolicy, R4P10A1_ALapRepairNeedsNoKnownLag )
+{
+    Eligibility e = allEligible();
+    e.audioLagMs = std::numeric_limits<double>::quiet_NaN();
+    Controller c;
+    c.anchor( 99, 1000.0 );
+    const Decision lap = c.onPresent( e, 0, 0.5, 1120.0, 25.0 );
+    AV_CHECK( lap.action == Action::ResyncAudio && lap.cause == Cause::Lap, "the lap is repaired" );
+    Controller same;
+    same.anchor( 99, 1000.0 );
+    const Decision measured = same.onPresent( e, 100, 100.0, 1040.0, 25.0 );
+    AV_CHECK( measured.action == Action::None && measured.thresholdMs == 0.0, "an unknown lag measures nothing on the same lap" );
+    AV_CHECK( same.onTick( e, 100.0, 1040.0, 25.0 ).action == Action::None, "nor at the tick" );
+}
+
+/* R4P10A2 (r4 fix iteration 1, adversary pass 10 A2 on 652ebb4e): the consumer's re-measure also requires a usable, audible clock.
+ * 25 fps, anchor frame 0 at 1000 ms, landed lag 120 ms, PCM ends at 350 ms. The frame-10 timer at 1401 sees -119 ms (audio at
+ * 281 ms) and asks for AudioBehind; at the frame-12 consumer (1480 ms) the clock reads 360 ms, past the end: withdrawn. A failed
+ * or stalled sink (audioStarted false) is no clock either. */
+TEST( PlaybackAvSyncPolicy, R4P10A2_TheConsumerReMeasuresOnlyAnAudibleUsableClock )
+{
+    const double fps = 25.0;
+    Eligibility e = allEligible();
+    e.audioLagMs = 120.0;
+    e.audioEndMs = 350.0;
+    Controller c;
+    c.anchor( 0, 1000.0 );
+    const Decision asked = c.onPresent( e, 10, 10.0, 1401.0, fps, 1400.0 );
+    AV_CHECK( asked.action == Action::ResyncAudio && asked.cause == Cause::AudioBehind, "asked: drift=" + fmt( asked.driftMs ) );
+    e.syncPending = true;
+    AV_CHECK( !c.resyncStillWanted( Cause::AudioBehind, e, 12, 1480.0, fps ), "the clock ended before the consumer" );
+    Eligibility longPcm = e;
+    longPcm.audioEndMs = std::numeric_limits<double>::infinity();
+    AV_CHECK( c.resyncStillWanted( Cause::AudioBehind, longPcm, 12, 1480.0, fps ), "the control: an audible clock still behind keeps it" );
+    Eligibility failed = longPcm;
+    failed.audioStarted = false;
+    AV_CHECK( !c.resyncStillWanted( Cause::AudioBehind, failed, 12, 1480.0, fps ), "a failed or stalled sink is no clock" );
+    AV_CHECK( !c.resyncStillWanted( Cause::Ineffective, failed, 12, 1480.0, fps ), "for every drift cause" );
+}
