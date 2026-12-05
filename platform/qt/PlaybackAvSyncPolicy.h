@@ -284,8 +284,9 @@ public:
      *  exists in which a resync happened but is not counted. While its ticket is in flight the booking holds every limit at the
      *  present time (nothing is asked until it settles; the audio is not a clock until it lands anyway). landResync() re-stamps it
      *  to the time its own ticket was seen landed (the limits run from when the audio actually resynced: pass 15 A1); refundResync()
-     *  removes it exactly once (failed ticket, barrier timed out, abandoned); refundPendingResyncs() removes every one still in
-     *  flight (a seek's sync superseded it); clearAnchor() drops them all. Returns the booking's token (never 0), or 0 when nothing
+     *  removes it exactly once (its ticket failed, or a later seek's sync dropped it; the barrier timed out; abandoned);
+     *  clearAnchor() drops them all. Fix iteration 1 (pass 16 A1): a seek's sync never refunds one in flight by itself, since a
+     *  ticket read Pending at the seek can still open the gate; only its own outcome decides. Returns the booking's token (never 0), or 0 when nothing
      *  was booked (no anchor, or a time that is not finite). A withdrawn or memo-refused resync never reaches the apply. */
     std::uint64_t bookAppliedResync( Cause cause, double appliedMs )
     {
@@ -327,15 +328,6 @@ public:
             --m_bookedCount;
             return;
         }
-    }
-
-    /*! r6: a seek's (or wrap's) sync was applied: every resync still in flight was superseded by it and is refunded. */
-    void refundPendingResyncs()
-    {
-        int kept = 0;
-        for( int i = 0; i < m_bookedCount; ++i )
-            if( !m_booked[i].pending ) m_booked[kept++] = m_booked[i];
-        m_bookedCount = kept;
     }
 
     bool anchorValid() const { return m_anchorValid; }

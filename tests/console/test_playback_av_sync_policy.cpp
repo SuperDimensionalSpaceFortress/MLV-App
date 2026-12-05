@@ -1970,8 +1970,9 @@ void driveResyncOrder( Controller &c, ResyncOrder o, std::uint64_t token, double
  * three rate limits (the 500 ms interval, the storm ring of 3 in 2 s, the 4 s Ineffective limit), asserting for each order when the
  * next ResyncAudio is first allowed. The time base: a resync is booked at its APPLY; while its ticket is in flight it holds every
  * limit at the present time (no resync can be asked until it settles); once its own ticket LANDS it is re-stamped to the landing
- * (pass 15 A1: posted at 1100, landed at 3000, the next one waits until 3500, not 1600); a failed, superseded, barrier-timed-out or
- * stopped one is refunded exactly once; a withdrawn one was never applied and never booked.
+ * (pass 15 A1: posted at 1100, landed at 3000, the next one waits until 3500, not 1600); a failed, barrier-timed-out or stopped one,
+ * or one whose ticket a seek's sync dropped, is refunded exactly once; a withdrawn one was never applied and never booked. Fix
+ * iteration 1 (pass 16 A1): a superseded one whose own ticket still lands stays booked, from its landing.
  *  - interval: AudioBehind applied at 1100, the order at 3000.   landed: 3500; in flight: never; otherwise: 3000.
  *  - storm:    landed resyncs at 1100 and 1600, the third applied at 2100, the order at 2400.
  *              landed: 3100 (1100 leaves the 2 s window); in flight: never; otherwise: 2400.

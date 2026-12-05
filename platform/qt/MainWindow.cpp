@@ -37013,8 +37013,9 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                 // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's audio clock is this very anchor (measured once the audio
                 // thread hands it over); a resync it asked for is counted when that ticket lands (A3 on 2e678116). r6 (G8,
                 // HUB RULING 2026-12-05T15:4xZ): its rate limits are booked HERE, where it is applied, held while it is in
-                // flight, re-stamped to its landing by the settle (pass 15 A1), and refunded once if it never happens (failed
-                // ticket, a seek's sync supersedes it, barrier timed out, abandoned, stopped)
+                // flight, re-stamped to its landing by the settle (pass 15 A1), and refunded once if it never happens (its ticket
+                // failed or was dropped by a later seek's sync, barrier timed out, abandoned, stopped). Fix iteration 1 (pass 16 A1):
+                // a seek's sync applied here refunds nothing: a superseded ticket read Pending can still land; the settle decides
                 m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs );
                 if( avSyncResync )
                 {
@@ -37023,7 +37024,6 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                     m_pAudioPlayback->watchSyncOutcome( m_avSyncResyncAwaitTickets.back() );   // pass 5 A3: never evicted
                     m_avSyncResyncAwaitBookings.push_back( { m_avSyncResyncAwaitTickets.back(), m_avSync.bookAppliedResync( m_avSyncResyncCause, syncAnchorMs ) } );
                 }
-                else m_avSync.refundPendingResyncs();   // r6: a seek's (or wrap's) sync superseded a resync still in flight
             }
         }
     }
