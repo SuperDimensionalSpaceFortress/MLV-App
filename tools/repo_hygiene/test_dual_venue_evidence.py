@@ -25887,6 +25887,36 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
                     self.assertEqual((row["n"], row["applied"], row["pass"]), (1, "UNKNOWN", False), (text, row))
                     self.assertIn(why, row["reason"], (text, row))
 
+    def test_a_parenthesis_in_a_first_folder_or_file_name_keeps_the_reported_integer(self) -> None:
+        """r5 (adversary A1 on 3436efeb, its literal path first, then the class): a legal first folder or bare file name may hold `(` or `)` with no space in
+        front of it. With one opener and no `=` in that name, the location declares nothing, so the integer stands (the grammar refused any `(` there)."""
+        paths = ["session(x)/MainWindow.cpp"]
+        for key in ("normal",) + self.LOCATION_KEYS:
+            paths += [f"{key}(x)/MainWindow.cpp", f"{key}(x)\\MainWindow.cpp", f"my {key}(x)/MainWindow.cpp", f"lib(x86)/{key}/MainWindow.cpp", f"a(b/{key}/MainWindow.cpp",
+                      f"x)(y/{key}/MainWindow.cpp", f"{key}(1).cpp", f"{key}(x)/{key}=2/MainWindow.cpp", f"my lib(x) y/{key}/MainWindow.cpp"]
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(self.swap("0") + f" ({path}:34279)"), swap0, 1) for path in paths])
+        for i, path in enumerate(paths):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(path=path, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"], row["failures"], row["reason"]), (1, 0, True, [], None), row)
+
+    def test_a_first_name_holding_an_equals_with_a_space_or_parenthesis_still_counts(self) -> None:
+        """r5: the limit of the A1 fix. A last ` (` group whose first folder or file name holds `=` together with whitespace or a parenthesis is no valid
+        location by itself (it reads as record text), so the whole cut text counts and a key named there makes the leg UNKNOWN, as before."""
+        cases = []
+        for key, why in (("session", "exactly one plain session"), ("wgl_swap_interval_actual", "more than once")):
+            for group in (f"x({key}=1)/MainWindow.cpp", f"{key}=1(x)/MainWindow.cpp", f"a b {key}=1/MainWindow.cpp", f"({key}=1)/MainWindow.cpp", f"{key}=1(x).cpp",
+                          f"{key}=1 (x).cpp", f"{key}=1.cpp", f"note({key}=1 MainWindow.cpp"):
+                cases.append((f" ({group}:34279)", why))
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(self.swap("0") + text), swap0, 0) for text, _ in cases])
+        for i, (text, why) in enumerate(cases):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(text=text, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"]), (1, "UNKNOWN", False), (text, row))
+                    self.assertIn(why, row["reason"], (text, row))
+
     def test_generated_device_prefixed_locations_match_the_construction(self) -> None:
         """r5 (FIX-ROUND-CLASS-SWEEP-1 item 4): differential test for the location grammar over device-prefixed roots. Each line is BUILT from a body value,
         a device root, generated folders and, in half of them, one extra declaration before the location; the expected reading comes from the construction
