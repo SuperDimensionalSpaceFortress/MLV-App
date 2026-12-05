@@ -216,6 +216,14 @@ inline double appliedCatchUpFrames( double grantedFrames, double requestFrames )
     return std::isfinite( applied ) && applied > kAppliedEpsilonFrames ? applied : 0.0;
 }
 
+/*! r10 design machine (b), invariant b-I3 (sol pass 22 A4 on 5ae42410): the time an applied sync anchors to (and the worker
+ *  positions the content against) is when its frame was presented, \a handOffMs (the present's hand-off stamp), never the
+ *  consumer's later clock \a nowMs; \a nowMs stands in only for a stamp that is not finite, not positive, or in the future. */
+inline double presentAnchorMs( double handOffMs, double nowMs )
+{
+    return ( handOffMs > 0.0 && handOffMs <= nowMs ) ? handOffMs : nowMs;
+}
+
 enum class Action { None, CatchUpVideo, ResyncAudio, Suppressed };
 enum class Cause { None, QualityChange, Stall, Warmup, Underpace, AudioBehind, Ineffective, Lap };
 

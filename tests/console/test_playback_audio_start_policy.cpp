@@ -402,8 +402,8 @@ TEST(PlaybackAudioStartSession, R10A1_ASupersededUnmuteNeverRuns)
     ASSERT_FALSE(unmute.isEmpty());
     ASSERT_TRUE(unmute.contains(QStringLiteral("m_owner.m_session.runIfCurrent( session,")));
     ASSERT_TRUE(unmute.contains(QStringLiteral("if( !m_owner.m_session.isCurrent( session ) )")));
-    // the only full-volume calls: the fresh open and the guarded unmute
-    ASSERT_EQ(2, audio.count(QStringLiteral("setVolume( 1.0 )")));
+    // the only full-volume calls: the held sink's fresh open, the legacy engine's init, and the guarded unmute
+    ASSERT_EQ(3, audio.count(QStringLiteral("setVolume( 1.0 )")));
     ASSERT_TRUE(unmute.contains(QStringLiteral("setVolume( 1.0 )")));
     const QString handOver = bodyBetween(audio, QStringLiteral("void beforeHandOver( double queuedMs ) override"),
                                          QStringLiteral("// inside the commit (the session lock)"));
@@ -473,7 +473,7 @@ TEST(PlaybackAudioStartSession, R10B1_ALandedTicketIsPendingUntilItsSyncIsFinal)
     log.finish(5);       // the worker's end of the sync
     ASSERT_TRUE(log.outcome(5) == SyncOutcomeLog::Outcome::Landed);
     log.release(5);
-    ASSERT_TRUE(log.outcome(5) == SyncOutcomeLog::Outcome::NotLanded);
+    ASSERT_TRUE(log.outcome(5) == SyncOutcomeLog::Outcome::Landed);   // the ring still holds the finished landing
     // the control: a sync that never handed over is final at its note
     log.watch(6);
     log.note(6, false);

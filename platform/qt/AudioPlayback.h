@@ -149,6 +149,7 @@ private:
     std::atomic<bool> m_sinkStalled { false };          // r3 (pass 8 A4): underran with content left since the newest handover
     std::atomic<bool> m_sinkMuted { false };            // r7 (pass 16 A5): the held sink's volume is 0 (HeldSink::setMuted)
     playback_audio_start::SessionStamp m_session;      // stop() invalidates syncs posted before it
+    quint64 m_handoverSession = 0;                      // r10 (a): the session of the sync being handed over (audio thread only)
     mutable QMutex m_reportMutex;
     mutable playback_audio_start::FirstReportSlot<StartReport> m_report;   // r7 (pass 16 A2): read/store under m_reportMutex
     playback_audio_start::DeferredReleases m_deferredReleases;            // r7 (pass 16 A2): GUI thread only

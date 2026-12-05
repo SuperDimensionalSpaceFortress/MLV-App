@@ -28424,6 +28424,11 @@ void MainWindow::on_actionPlay_triggered(bool checked)
         on_actionGoto_First_Frame_triggered();
     }
 
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r9 (sol adversary pass 21 A1 on 279b5dfc): every Play starts a new start-report epoch, whatever
+    // Audio Output and Drop Frame are now: a Drop Frame restart later in this Play posts under this Play's epoch. r10 (a-I3, sol pass
+    // 22 A1 on 5ae42410): BEFORE the no-audio return, so a Play of a clip with no audio reports none (never the previous Play's)
+    if( checked && m_pAudioPlayback ) m_pAudioPlayback->clearStartReport();
+
     //If no audio, we have nothing to do here
     if( !doesMlvHaveAudio( m_pMlvObject ) )
     {
@@ -28444,11 +28449,7 @@ void MainWindow::on_actionPlay_triggered(bool checked)
     }
     else
     {
-        //Start Audio
-        // PLAYBACK-AV-SYNC-CONTINUOUS-1 r9 (sol adversary pass 21 A1 on 279b5dfc): every Play starts a new start-report epoch,
-        // whatever Audio Output and Drop Frame are now: a Drop Frame restart later in this Play posts under this Play's epoch,
-        // and a Play with no audio start reports none (never the previous Play's)
-        m_pAudioPlayback->clearStartReport();
+        //Start Audio (the start report was cleared above, before the no-audio return)
         if( ui->actionAudioOutput->isChecked() && playbackConformActive() )
         {
             statusBar()->showMessage( playback_conform::audioMutedStatusText(), 4000 );
@@ -37100,6 +37101,9 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
             m_lastPlaybackAudioSyncTime = syncNow;
             ++m_playbackAudioSyncAppliedCount;
             m_playbackPresentTrace.noteAudioSync();
+            // r10 (b-I3, sol pass 22 A4 on 5ae42410): both routes anchor at (and the worker positions the content against) the
+            // time this frame was presented, its hand-off stamp; never the consumer's later clock
+            const double syncAnchorMs = playback_av_sync::presentAnchorMs( m_lastPlaybackPresentEndStageTime * 1000.0, syncNow * 1000.0 );
             if( mlvappPlaybackAudioSyncLegacyRequested() )
             {
                 const double audioStopStart = mlv_stage_timing_now();
@@ -37113,14 +37117,13 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                                                            ( audioPlayStart - audioJumpStart ) * 1000.0,
                                                            ( mlv_stage_timing_now() - audioPlayStart ) * 1000.0 );
                 m_pAudioPlayback->noteLegacyStart( syncFrame, static_cast<int>( displayFrame ) );
-                m_avSync.anchor( syncFrame, syncNow * 1000.0 );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (the feature is off in legacy)
+                m_avSync.anchor( syncFrame, syncAnchorMs );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (the feature is off in legacy)
             }
             else
             {
                 // PLAYBACK-STARTUP-WAIT-PREWARM-1 Row A: the audio thread hands the content to the held sink (resumed
                 // or re-opened first when needed) where the video will be when it is audible; this present is the
-                // anchor. The GUI thread never waits on it.
-                const double syncAnchorMs = mlv_stage_timing_now() * 1000.0;
+                // anchor (syncAnchorMs, its hand-off stamp). The GUI thread never waits on it.
                 // r7 (pass 16 A2): a resync's ticket is watched by the audio worker with its note (the GUI takes no report lock)
                 m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );
                 // r5 (Grok CoS G7): the resync line is logged here, where it is applied (before the anchor moves)

@@ -456,6 +456,39 @@ private:
     int m_openCount = 0;
 };
 
+/*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r10 design machine (a) (sol pass 21 A2/A3 on 279b5dfc): the held sink's timed unmute, decided at
+ *  each timer fire. \a current: the handover's unmute generation is unchanged AND its play session is current (a stop bumps the
+ *  session on the GUI thread before stop() returns). \a servedAtHandoverMs: what the gate had served when the handover was
+ *  prepared (all of it old PCM); \a processedMs: what the backend has consumed now. The old PCM has played once processed reaches
+ *  it plus kUnmuteGuardMs (the host buffer Qt moves the ring into); until then the timer is re-armed for the remainder. A count
+ *  that is not finite waits one guard: never an unmute on an unreadable drain. */
+enum class UnmuteStep { Abandon, Wait, Unmute };
+struct UnmuteDecision
+{
+    UnmuteStep step = UnmuteStep::Abandon;
+    double waitMs = 0.0;
+};
+inline UnmuteDecision decideUnmute( bool current, double servedAtHandoverMs, double processedMs )
+{
+    UnmuteDecision d;
+    if( !current ) return d;
+    const double remainingMs = servedAtHandoverMs + kUnmuteGuardMs - processedMs;
+    if( !std::isfinite( remainingMs ) )
+    {
+        d.step = UnmuteStep::Wait;
+        d.waitMs = kUnmuteGuardMs;
+        return d;
+    }
+    if( remainingMs > 0.0 )
+    {
+        d.step = UnmuteStep::Wait;
+        d.waitMs = remainingMs;
+        return d;
+    }
+    d.step = UnmuteStep::Unmute;
+    return d;
+}
+
 /*! A play-session stamp: a sync posted before a stop (pause, seek, resize) is dropped when it reaches the audio
  *  thread, so a pause before the first present cannot blip the audio on. */
 class SessionStamp
@@ -511,7 +544,20 @@ class SyncOutcomeLog
 public:
     enum class Outcome { Pending, Landed, NotLanded };
     static constexpr std::uint64_t kCapacity = 16;
-    void note( std::uint64_t ticket, bool landed )
+    void note( std::uint64_t ticket, bool landed ) { noteAs( ticket, landed, true ); }
+    /*! r10 design machine (b) (sol pass 22 A2 on 5ae42410): a commit opened the gate for \a ticket, and a late-open retry of the
+     *  same sync may still open it again: a watched ticket reads Pending until finish() (the end of its sync), so the GUI books
+     *  its landing after the retained open, never the first one. */
+    void noteCommit( std::uint64_t ticket ) { noteAs( ticket, true, false ); }
+    /*! r10: the worker's end of a sync that handed its content over: every retry is done. */
+    void finish( std::uint64_t ticket )
+    {
+        for( Watched &w : m_watched )
+            if( w.ticket == ticket ) w.final = true;
+    }
+
+private:
+    void noteAs( std::uint64_t ticket, bool landed, bool final )
     {
         if( ticket == 0 ) return;
         Slot &slot = m_slots[ticket % kCapacity];
@@ -519,17 +565,24 @@ public:
         slot.landed = landed;
         if( ticket > m_newest ) m_newest = ticket;
         for( Watched &w : m_watched )
-            if( w.ticket == ticket ) w.outcome = landed ? Outcome::Landed : Outcome::NotLanded;
+            if( w.ticket == ticket )
+            {
+                w.outcome = landed ? Outcome::Landed : Outcome::NotLanded;
+                w.final = final;
+            }
         // r7 (pass 16 A2): a release that came before this ticket's watch has nothing left to cancel once the ticket is noted
         for( std::size_t i = m_releasedUnnoted.size(); i > 0; --i )
             if( m_releasedUnnoted[i - 1] <= ticket )
                 m_releasedUnnoted.erase( m_releasedUnnoted.begin() + static_cast<std::ptrdiff_t>( i - 1 ) );
     }
+
+public:
     Outcome outcome( std::uint64_t ticket ) const
     {
         if( ticket == 0 ) return Outcome::NotLanded;
         for( const Watched &w : m_watched )
-            if( w.ticket == ticket ) return w.outcome;
+            if( w.ticket == ticket )   // r10 (b-I1): a landed ticket whose sync may still retry is in flight
+                return w.outcome == Outcome::Landed && !w.final ? Outcome::Pending : w.outcome;
         if( ticket > m_newest ) return Outcome::Pending;
         const Slot &slot = m_slots[ticket % kCapacity];
         return slot.ticket == ticket && slot.landed ? Outcome::Landed : Outcome::NotLanded;
@@ -582,6 +635,7 @@ private:
     {
         std::uint64_t ticket = 0;
         Outcome outcome = Outcome::Pending;
+        bool final = false;   // r10 (b-I1): set by note() (a sync that never handed over) or finish()
     };
     Slot m_slots[kCapacity];
     std::uint64_t m_newest = 0;
