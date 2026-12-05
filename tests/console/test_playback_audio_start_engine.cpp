@@ -265,6 +265,9 @@ TEST(PlaybackAudioStartEngine, AStopPostedAfterTheLatencyReadStillWinsTheHandove
     // after its session check (the gate open is timed after every sink read). A stop landing during those reads is
     // ordered after the handover (SessionStamp::invalidate waits for the commit; its queued silence follows): handed
     // over. A stop before the commit still wins (the reopen row above, and the stale case below).
+    // r3 (deliberate re-pin, adversary pass 6 A4 on b881e24b): the reads run OUTSIDE the commit again (a stop's invalidate()
+    // must never wait for a device read), so a stop landing during the latency read precedes the commit and wins, as the
+    // row's name says: nothing is handed over.
     struct StopDuringLatencyRead : public SimulatedSink
     {
         bool *current = nullptr;
@@ -282,8 +285,9 @@ TEST(PlaybackAudioStartEngine, AStopPostedAfterTheLatencyReadStillWinsTheHandove
     sink.advance(1000.0);
     sink.current = &current;   // armed only for the sync's own latency read
     const StartReport report = engine.sync(48, sink.clock, [&]() { return current; });
-    ASSERT_TRUE(report.handedOver);
-    ASSERT_FALSE(current);     // the stop landed during the commit's reads: it follows the handover
+    ASSERT_FALSE(current);     // the stop landed during the latency read, before the commit
+    ASSERT_FALSE(report.handedOver);
+    ASSERT_EQ(std::string("stale"), std::string(report.sink));
     engine.stop();
     ASSERT_FALSE(engine.isPlaying());
     // a stop already in when the commit starts wins: nothing is handed over

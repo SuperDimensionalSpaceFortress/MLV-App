@@ -122,7 +122,9 @@ struct StartReport
     double handoverMs = 0.0;        // when it opened the gate (the presents' clock)
     double audibleFromMs = 0.0;     // when its content becomes audible: the handover plus what was queued ahead of it
     double contentEndMs = std::numeric_limits<double>::infinity();   // the end of the clip's audio on the video timeline
-    double contentLagMs = 0.0;      // r3 (pass 6 A1): RED stub
+    // r3 (adversary pass 6 A1 on b881e24b): how late the kept gate open was after the clock read that positioned its content
+    // (a worker descheduled before every open up to the attempt cap): the content plays that much behind the anchor's clock
+    double contentLagMs = 0.0;
 };
 
 /*! What the engine drives: AudioPlayback adapts QAudioSink and the gate, the tests a simulated sink. Every call is
@@ -227,7 +229,9 @@ public:
     /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A3 on 2a06342c): as sync(), but the gate opens inside \a commit:
      *  commit( handOver ) runs handOver() only while the sync is current, in ONE step with that check
      *  (AudioPlayback: SessionStamp::runIfCurrent, which a stop's invalidate waits for), and returns false for a stale
-     *  sync (report.sink "stale"). Only a sync that handed its content over has report.handedOver (adversary A1). */
+     *  sync (report.sink "stale"). Only a sync that handed its content over has report.handedOver (adversary A1).
+     *  r3 (adversary pass 6 A4 on b881e24b): commit is called once per gate open and holds ONLY that open: every sink read,
+     *  the clock and the retry decision run outside it, so a stop's invalidate() never waits for a device read. */
     template <typename Commit>
     StartReport syncCommit( int frame, double presentMs, Commit commit )
     {
@@ -273,31 +277,34 @@ public:
         }
 
         // adversary A4 on 2e678116 / A3 on 2a06342c: the session check and the gate open are one step (commit). Pass 4 A7
-        // on 50f4cb3f: the latency and the clock are read INSIDE it, every sink read first and the clock last, right
-        // before the gate opens, so a worker descheduled on the way never times (or positions) the content early.
+        // on 50f4cb3f: every sink read first and the clock last, right before the gate opens, so a worker descheduled on
+        // the way never times (or positions) the content early. r3 (pass 6 A4 on b881e24b): those reads run OUTSIDE the
+        // commit, which holds only the open (a stop's invalidate() waits for the commit, never for a device read); a stop
+        // that lands during the reads is seen by the commit and wins.
         double handoverMs = 0.0;
-        double sinceMs = 0.0;
         double latencyMs = 0.0;
         double contentMs = 0.0;
         double openedMs = 0.0;
-        const bool handedOver = commit( [&]()
+        bool handedOver = false;
+        for( int attempt = 1; ; ++attempt )
         {
-            for( int attempt = 1; ; ++attempt )
-            {
-                const double servedMs = m_sink.servedMs();
-                const double processedMs = m_sink.processedMs();
-                latencyMs = outputLatencyMs( servedMs, processedMs, m_hostBufferMs );
-                handoverMs = m_sink.nowMs();
-                sinceMs = handoverMs - presentMs;
-                contentMs = handoverContentMs( frame, sinceMs, latencyMs, m_fps );
-                m_sink.handOver( contentMs );
-                // pass 5 A4 (09877b30): the clock is read before the gate opens, and a worker descheduled in between opens
-                // it late. Read again after the open: a late open is redone from that time (what the late open already
-                // queued counts as latency, so the redone content still lands on the timeline), up to kMaxHandoverAttempts.
-                openedMs = m_sink.nowMs();
-                if( openedMs - handoverMs <= kHandoverSlackMs || attempt >= kMaxHandoverAttempts ) break;
-            }
-        } );
+            const double servedMs = m_sink.servedMs();
+            const double processedMs = m_sink.processedMs();
+            const double tryLatencyMs = outputLatencyMs( servedMs, processedMs, m_hostBufferMs );
+            const double tryHandoverMs = m_sink.nowMs();
+            const double tryContentMs = handoverContentMs( frame, tryHandoverMs - presentMs, tryLatencyMs, m_fps );
+            // a stale commit opens nothing; a gate an earlier attempt opened stays this sync's (the stop's silence follows it)
+            if( !commit( [&]() { m_sink.handOver( tryContentMs ); } ) ) break;
+            handedOver = true;
+            latencyMs = tryLatencyMs;
+            handoverMs = tryHandoverMs;
+            contentMs = tryContentMs;
+            // pass 5 A4 (09877b30): the clock is read before the gate opens, and a worker descheduled in between opens it
+            // late. Read again after the open: a late open is redone from that time (what the late open already queued
+            // counts as latency, so the redone content still lands on the timeline), up to kMaxHandoverAttempts.
+            openedMs = m_sink.nowMs();
+            if( openedMs - handoverMs <= kHandoverSlackMs || attempt >= kMaxHandoverAttempts ) break;
+        }
         if( !handedOver )
         {
             report.sink = "stale";
@@ -308,7 +315,12 @@ public:
         report.handoverMs = openedMs;                    // pass 5 A4: when the gate is known to be open
         report.audibleFromMs = openedMs + latencyMs;     // A6: what was queued ahead of the content plays first
         report.contentEndMs = m_sink.contentEndMs();     // A6: the gate clamps a handover past it to the end
+        // r3 (pass 6 A1 on b881e24b): the kept open is late by up to the time between its clock read and the read after it
+        // (the attempt cap keeps a late one): the content plays that much behind the timeline, and the report says so
+        report.contentLagMs = openedMs - handoverMs > 0.0 ? openedMs - handoverMs : 0.0;
 
+        // the video timeline when the gate is known to be open (the content was positioned for its clock read)
+        const double sinceMs = openedMs - presentMs;
         const double videoMs = frameMs( frame, m_fps ) + ( sinceMs > 0.0 ? sinceMs : 0.0 );
         report.resumeLagMs = sinceMs;
         report.outLatencyMs = latencyMs;

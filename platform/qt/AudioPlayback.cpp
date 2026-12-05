@@ -105,10 +105,18 @@ public:
     void close() override { resetSink(); }
     void suspend() override { if( m_owner.m_pAudioOutput ) m_owner.m_pAudioOutput->suspend(); }
     void resume() override { if( m_owner.m_pAudioOutput ) m_owner.m_pAudioOutput->resume(); }
-    void silence() override { if( m_gate ) m_gate->closeGate( 0 ); }
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 6 A5 on b881e24b): a stop (Drop Frame off, Pause, conform, resize, the
+    // clip end) closes the gate AND mutes the sink: what Qt already pulled into its ring (up to ~80 ms of PCM) plays at zero
+    // volume instead of running on after the stop. Not a reset: that stops the stream, and the next Play would re-open it.
+    void silence() override
+    {
+        if( m_owner.m_pAudioOutput ) m_owner.m_pAudioOutput->setVolume( 0.0 );
+        if( m_gate ) m_gate->closeGate( 0 );
+    }
 
     void handOver( double contentMs ) override
     {
+        if( m_owner.m_pAudioOutput ) m_owner.m_pAudioOutput->setVolume( 1.0 );   // r3 (A5): unmuted before the gate opens
         if( m_gate ) m_gate->openAt( m_gate->bytesForMs( contentMs ) );
     }
 
@@ -529,6 +537,7 @@ void AudioPlayback::noteSyncOutcome( quint64 ticket, bool landed, const StartRep
             m_landedSync.ticket = ticket;
             m_landedSync.audibleFromMs = report.audibleFromMs;
             m_landedSync.contentEndMs = report.contentEndMs;
+            m_landedSync.contentLagMs = report.contentLagMs;   // r3 (pass 6 A1): the kept open's lag
         }
     }
     if( landed ) m_syncLandedTicket.store( ticket );

@@ -2403,6 +2403,7 @@ private:
     void noteAvSyncAction( const playback_av_sync::Decision &decision, int displayFrame, double nowMs, double appliedCatchUpFrames );
     void runAvSyncPresentCheck( int displayFrame, double timelinePos, double nowMs );   // r2 (A5)
     void settleAvSyncResyncAwait( void );                                             // r2 (A2)
+    void abandonAvSyncResyncAwait( void );                                            // r3 (pass 6 A6)
     void applyPlaybackConformSettings( bool persist );
     void refreshPlaybackFpsStatus( void );
     double playbackPaceGuardFps( void );

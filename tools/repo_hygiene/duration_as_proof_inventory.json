@@ -4063,6 +4063,56 @@
       "lines": [
         838
       ]
+    },
+    {
+      "path": "platform/qt/PlaybackAudioStartPolicy.h",
+      "anchor": "report . contentLagMs = openedMs - handoverMs > 0.0 ? openedMs - handoverMs : 0.0 ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 6 A1 on b881e24b): the late-open lag the start report carries to the drift check is the time between the clock read that positioned the content and the read after the gate open, clamped at zero (a non-advancing clock). A measured offset handed to the A/V policy, never a proof that a stage ran.",
+      "lines": [
+        320
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAvSyncPolicy.h",
+      "anchor": "return delayMs >= 0.0 && delayMs <= kDeferredSampleSlackMs && paintReportMs >= audibleFromMs ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 6 A3 on b881e24b): a deferred drift sample is used only when the GUI timer ran within kDeferredSampleSlackMs of the surface's paint report and the report is inside the anchor's audible window; otherwise the check is skipped. Selects whether a sample is measured, never whether a stage ran.",
+      "lines": [
+        155
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_engine.cpp",
+      "anchor": "ASSERT_NEAR ( 0.0 , onTimeEngine . sync ( 100 , onTime . clock ) . contentLagMs , 1 e - 9 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 R3P6A1: an on-time gate open on the simulated sink reports no lag (the control for the late-open rows above it). A simulated-clock fixture over a pure policy; no stage runs.",
+      "lines": [
+        655
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( nan . action == Action :: None && nan . thresholdMs == 0.0 , \"a NaN lag measured\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 R27: a NaN landed lag leaves the present unmeasured (thresholdMs 0 is the policy's 'no measurement' value, not an elapsed time). A pure-policy assertion; no stage or clock runs.",
+      "lines": [
+        1312
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( present . thresholdMs == 0.0 , \"an inaudible clock is never booked as a measured check\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 R28: the Lap repair of an inaudible old-lap clock is not booked as a measured check (thresholdMs 0 is the policy's 'no measurement' value, not an elapsed time). A pure-policy assertion; no stage or clock runs.",
+      "lines": [
+        1336
+      ]
     }
   ]
 }

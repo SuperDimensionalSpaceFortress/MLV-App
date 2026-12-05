@@ -78,6 +78,7 @@ public:
         quint64 ticket = 0;
         double audibleFromMs = 0.0;
         double contentEndMs = 0.0;
+        double contentLagMs = 0.0;   // r3 (adversary pass 6 A1): how late its gate opened after the clock read that placed it
     };
     LandedSync landedSync( void ) const;
     /*! r2 (adversary pass 4 A6 on 50f4cb3f): any thread. The output device failed (a stream or open error) since the newest

@@ -35,6 +35,9 @@
  * r2 passes 4 and 5: a catch-up never crosses the Loop seam (onTick's seamRoomFrames: only the tick's own request wraps);
  * an anchor ahead of the picture (an early wrap whose sync anchored the previous lap) is never chased and the present
  * re-syncs the audio (Cause::Lap); a tick whose start the frame-range fold corrected is sync-pending (MainWindow).
+ * r3 (pass 6 on b881e24b): the anchor's clock is read minus the landed sync's late gate open (Eligibility::audioLagMs); the
+ * Lap repair runs before the audible-window gate; a deferred (paint-time) sample is used only within kDeferredSampleSlackMs
+ * of its paint report (deferredSampleUsable).
  *
  * MLVAPP_PLAYBACK_AV_SYNC: "0" off, "1" on everywhere, unset (or anything else) on interactively and off under automation
  * pacing isolation. Off in legacy audio mode (MLVAPP_PLAYBACK_AUDIO_SYNC_LEGACY=1: its re-seek blocks the GUI thread).
@@ -132,23 +135,37 @@ struct Eligibility
     // than the clip: the gate clamps to its end and plays nothing). A check outside that window is not measured.
     double audibleFromMs = -std::numeric_limits<double>::infinity();
     double audioEndMs = std::numeric_limits<double>::infinity();
-    double audioLagMs = 0.0;   // r3 (pass 6 A1): RED stub
+    // r3 (adversary pass 6 A1 on b881e24b): the landed sync's gate opened this late after the clock read that positioned its
+    // content (StartReport::contentLagMs): the anchor's clock runs that much ahead of what plays. Not finite: no clock.
+    double audioLagMs = 0.0;
 };
 
-inline constexpr double kDeferredSampleSlackMs = 8.0;   // r3 (pass 6 A3): RED stub
-inline bool deferredSampleUsable( double, double, double ) { return true; }
+/*! r3 (adversary pass 6 A3 on b881e24b, and pass 5 A1's priority part): a deferred check samples the clock in a GUI zero timer
+ *  after the surface's paint report; the frame was shown between the two. The sample is used only when the timer ran within
+ *  this of the report (a GUI descheduled longer, or a timer queued behind other events, measures nothing). */
+inline constexpr double kDeferredSampleSlackMs = 8.0;
+
+/*! The deferred sample at \a sampleMs of a frame whose paint was reported at \a paintReportMs: usable when it is no more than
+ *  kDeferredSampleSlackMs after the report, and the report itself is inside the anchor's audible window (from \a audibleFromMs)
+ *  so the whole interval the frame could have been shown in is. Any NaN input: never. */
+inline bool deferredSampleUsable( double paintReportMs, double sampleMs, double audibleFromMs )
+{
+    if( !std::isfinite( paintReportMs ) || !std::isfinite( sampleMs ) || std::isnan( audibleFromMs ) ) return false;
+    const double delayMs = sampleMs - paintReportMs;
+    return delayMs >= 0.0 && delayMs <= kDeferredSampleSlackMs && paintReportMs >= audibleFromMs;
+}
 
 inline bool eligible( const Eligibility &e )
 {
     return e.enabled && e.playing && e.audioOutput && e.dropFrame && e.conformAllowsAudio && e.clipHasAudio
-        && !e.syncPending && e.fpsMatches && e.paced && e.audioStarted;
+        && !e.syncPending && e.fpsMatches && e.paced && e.audioStarted && std::isfinite( e.audioLagMs );
 }
 
 /*! r2 (adversary A6 on 2a06342c): the anchor's content is what plays at \a nowMs (\a audioMs on the audio timeline):
- *  its own output has started and the clip's audio has not ended. */
+ *  its own output has started and the clip's audio has not ended. r3 (advisory pass 6 A8): a NaN bound is never audible. */
 inline bool audibleAt( const Eligibility &e, double nowMs, double audioMs )
 {
-    return !( nowMs < e.audibleFromMs ) && audioMs < e.audioEndMs;
+    return nowMs >= e.audibleFromMs && audioMs < e.audioEndMs;
 }
 
 /*! adversary A7 on 5a8f73b3: the drop-frame tick's request with a catch-up added, never past \a maxFrames (the tick's
@@ -261,16 +278,34 @@ public:
     {
         Decision d;
         if( !eligible( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
-         || !std::isfinite( timelinePos )
-         || !audibleAt( e, nowMs, audioTimelineMs( m_anchorFrame, m_anchorMs, nowMs, fps ) ) )
+         || !std::isfinite( timelinePos ) )
         {
             m_excursion = false;
             m_pendingFrames = 0.0;   // r2 (advisory A8): a catch-up no grant took never outlives an ineligible present
             return d;
         }
+        // r2 (adversary pass 5 A2 on 09877b30): the picture shows a frame BEFORE the anchor with no sync pending: a Loop wrap
+        // (or a seek) whose sync the consumer applied to the previous lap's last ready frame (drawFrameReady's early advance
+        // wraps before that frame's present). The anchor describes the old lap: the audio is re-synced here. r3 (pass 6 A2
+        // on b881e24b): BEFORE the audible-window gate: the old lap's clock is past the PCM end (or its queued output still
+        // plays), and that gate used to return first and leave the old anchor silent for the whole next lap. Not a measured
+        // check (no drift is booked for a clock that describes another lap).
+        if( displayFrame < m_anchorFrame )
+        {
+            m_settling = false;
+            m_excursion = false;
+            return resync( d, Cause::Lap, nowMs );
+        }
+        if( !audibleAt( e, nowMs, audioClockMs( e, nowMs, fps ) ) )
+        {
+            m_excursion = false;
+            m_pendingFrames = 0.0;
+            return d;
+        }
         const double periodMs = 1000.0 / fps;
         const double t = thresholdMs( fps );
-        const double drift = driftMs( m_anchorFrame, m_anchorMs, nowMs, displayFrame, fps );
+        // r3 (pass 6 A1 on b881e24b): what plays is the anchor's clock minus the landed sync's late open
+        const double drift = driftMs( m_anchorFrame, m_anchorMs, nowMs, displayFrame, fps ) - e.audioLagMs;
         if( !std::isfinite( drift ) )
         {
             m_excursion = false;
@@ -285,16 +320,6 @@ public:
         m_lastPresentValid = true;
         m_lastPresentMs = nowMs;
         noteDiscontinuitySeen( nowMs );
-
-        // r2 (adversary pass 5 A2 on 09877b30): the picture shows a frame BEFORE the anchor with no sync pending: a Loop wrap
-        // (or a seek) whose sync the consumer applied to the previous lap's last ready frame (drawFrameReady's early advance
-        // wraps before that frame's present). The anchor describes the old lap: the audio is re-synced here.
-        if( displayFrame < m_anchorFrame )
-        {
-            m_settling = false;
-            m_excursion = false;
-            return resync( d, Cause::Lap, nowMs );
-        }
 
         if( m_settling )
         {
@@ -358,7 +383,7 @@ public:
         m_pendingFrames = 0.0;   // a request no tick took is never applied later
         if( !eligible( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
          || !std::isfinite( timelinePos ) || m_taken
-         || !audibleAt( e, nowMs, audioTimelineMs( m_anchorFrame, m_anchorMs, nowMs, fps ) ) )
+         || !audibleAt( e, nowMs, audioClockMs( e, nowMs, fps ) ) )
         {
             m_excursion = false;
             return d;
@@ -372,7 +397,7 @@ public:
         }
         const double periodMs = 1000.0 / fps;
         const double t = thresholdMs( fps );
-        const double drift = driftMs( m_anchorFrame, m_anchorMs, nowMs, frameIndex( timelinePos ), fps );
+        const double drift = driftMs( m_anchorFrame, m_anchorMs, nowMs, frameIndex( timelinePos ), fps ) - e.audioLagMs;   // r3 (A1)
         if( !std::isfinite( drift ) ) return d;
         d.thresholdMs = t;
         d.driftMs = drift;
@@ -388,7 +413,7 @@ public:
         if( drift < t && !m_excursion ) return d;
         if( m_ineffective >= kMaxIneffectiveCatchUps ) return d;   // the next present asks for an audio resync
 
-        double frames = audioTimelineMs( m_anchorFrame, m_anchorMs, nowMs, fps ) * fps / 1000.0 - timelinePos;
+        double frames = audioClockMs( e, nowMs, fps ) * fps / 1000.0 - timelinePos;
         const double maxFrames = kMaxCatchUpMs * fps / 1000.0;
         if( !std::isfinite( frames ) || frames < 0.0 ) frames = 0.0;
         if( frames > maxFrames ) frames = maxFrames;
@@ -443,6 +468,12 @@ public:
     bool excursion() const { return m_excursion; }
 
 private:
+    /*! r3 (adversary pass 6 A1 on b881e24b): what plays at \a nowMs: the anchor's clock minus the landed sync's late open. */
+    double audioClockMs( const Eligibility &e, double nowMs, double fps ) const
+    {
+        return audioTimelineMs( m_anchorFrame, m_anchorMs, nowMs, fps ) - e.audioLagMs;
+    }
+
     /*! The frame a timeline position shows (MainWindow truncates m_newPosDropMode), clamped into int range (A10). */
     static int frameIndex( double pos )
     {

@@ -1397,9 +1397,12 @@ TEST( PlaybackAvSyncPolicy, R31_AnAwaitedResyncNeverCrossesIntoTheNextPlay )
     const int unsettledAt = source.indexOf( QStringLiteral( "\" audio_resyncs_unsettled=%9\"" ), smokeAt );
     AV_CHECK( smokeAt > 0 && unsettledAt > smokeAt && unsettledAt - smokeAt < 400, "A's line reports its unsettled resyncs" );
     AV_CHECK( source.contains( QStringLiteral( ".arg( static_cast<qulonglong>( m_avSyncResyncAwaitTickets.size() ) );" ) ), "counted after the settle" );
-    const int releaseAt = source.indexOf( QStringLiteral( "abandonAvSyncResyncAwait();" ) );
-    const int beginAt = source.indexOf( QStringLiteral( "beginPlaybackSmokeTelemetry();" ), releaseAt );
-    AV_CHECK( releaseAt > 0 && beginAt > releaseAt && beginAt - releaseAt < 1200, "released before B's smoke session begins" );
+    // (r3 GREEN: in the smoke begin itself, after a still-open earlier session's play-restart line and before the snapshots)
+    const QString begin = bodyBetween( source, QStringLiteral( "void MainWindow::beginPlaybackSmokeTelemetry( void )" ),
+                                       QStringLiteral( "m_playbackSmokeStartAvSyncAudioResyncs = m_avSyncAudioResyncs;" ) );
+    const int restartAt = begin.indexOf( QStringLiteral( "finishPlaybackSmokeTelemetry( \"play-restart\" );" ) );
+    const int releaseAt = begin.indexOf( QStringLiteral( "abandonAvSyncResyncAwait();" ) );
+    AV_CHECK( restartAt > 0 && releaseAt > restartAt, "released after the earlier session's line, before B's snapshot" );
     const QString abandon = bodyBetween( source, QStringLiteral( "void MainWindow::abandonAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( abandon.contains( QStringLiteral( "m_pAudioPlayback->releaseSyncOutcome( ticket );" ) )
               && abandon.contains( QStringLiteral( "m_avSyncResyncAwaitTickets.clear();" ) ), "released, never booked" );

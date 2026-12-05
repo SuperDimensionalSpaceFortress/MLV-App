@@ -21926,6 +21926,7 @@ playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )
             {
                 e.audibleFromMs = landed.audibleFromMs;
                 e.audioEndMs = landed.contentEndMs;
+                e.audioLagMs = landed.contentLagMs;   // r3 (pass 6 A1): a late gate open plays behind the anchor
             }
             else e.audioStarted = false;
         }
@@ -21954,6 +21955,16 @@ void MainWindow::settleAvSyncResyncAwait( void )
         m_pAudioPlayback->releaseSyncOutcome( ticket );   // pass 5 A3: booked (or not) once; the watch ends
     }
     m_avSyncResyncAwaitTickets.swap( stillPending );
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 6 A6 on b881e24b): at a Play start, every resync an earlier Play left awaited
+// is released and never booked: its own summary already closed (it reported it as audio_resyncs_unsettled), and booking it
+// at this Play's first present would credit this Play with another one's resync.
+void MainWindow::abandonAvSyncResyncAwait( void )
+{
+    if( m_pAudioPlayback )
+        for( const quint64 ticket : m_avSyncResyncAwaitTickets ) m_pAudioPlayback->releaseSyncOutcome( ticket );
+    m_avSyncResyncAwaitTickets.clear();
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift check of a shown frame (r2, A5 on 2a06342c: \a nowMs is when it was shown,
@@ -21995,12 +22006,17 @@ void MainWindow::noteAvSyncPainted( uint64_t serial )
     // between is it dropped: its drift belonged to the old anchor. A GUI-thread zero timer, not a custom event (the
     // app-play gate pins MainWindow's event-dispatch sites, tools/repo_hygiene/app_play_scan.py) nor a cross-thread
     // queued delivery (test_look_assist_analysis_pump.cpp keeps their census).
+    // r3 (adversary pass 6 A3 on b881e24b, pass 5 A1's priority part): the frame was shown between the paint report and the
+    // timer, so the timer's sample is used only within kDeferredSampleSlackMs of the report (a GUI descheduled longer, or a
+    // timer queued behind other events, measures nothing), and only when the report itself is inside the audible window.
     const double anchorMsAtPaint = m_avSync.anchorMs();
     const int anchorFrameAtPaint = m_avSync.anchorFrame();
-    QTimer::singleShot( 0, this, [this, frame, anchorMsAtPaint, anchorFrameAtPaint]()
+    QTimer::singleShot( 0, this, [this, frame, anchorMsAtPaint, anchorFrameAtPaint, paintReportMs]()
     {
         if( m_avSync.anchorMs() != anchorMsAtPaint || m_avSync.anchorFrame() != anchorFrameAtPaint ) return;
-        runAvSyncPresentCheck( frame, m_newPosDropMode, mlv_stage_timing_now() * 1000.0 );
+        const double sampleMs = mlv_stage_timing_now() * 1000.0;
+        if( !playback_av_sync::deferredSampleUsable( paintReportMs, sampleMs, playbackAvSyncEligibility().audibleFromMs ) ) return;
+        runAvSyncPresentCheck( frame, m_newPosDropMode, sampleMs );
     } );
 }
 
@@ -28863,6 +28879,9 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
 {
     if( m_playbackSmokeActive )
         finishPlaybackSmokeTelemetry( "play-restart" );
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 6 A6): after the earlier session's line reported its unsettled resyncs,
+    // and before this session's counters start: no resync an earlier Play left awaited is booked to this one
+    abandonAvSyncResyncAwait();
 
     ++m_playbackSmokeSessionId;
     if( m_playbackSmokeSessionId == 0 ) ++m_playbackSmokeSessionId;
@@ -33634,7 +33653,8 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
     settleAvSyncResyncAwait();
     qInfo().noquote()
         << QStringLiteral( "playback_smoke.av_sync enabled=%1 checks=%2 catch_ups=%3 catch_up_frames=%4 "
-                           "audio_resyncs=%5 suppressed=%6 max_abs_drift_ms=%7 final_drift_ms=%8" )
+                           "audio_resyncs=%5 suppressed=%6 max_abs_drift_ms=%7 final_drift_ms=%8"
+                           " audio_resyncs_unsettled=%9" )
                .arg( bool01( mlvappPlaybackAvSyncEnabled( m_automationPacingIsolated ) ) )
                .arg( static_cast<qulonglong>( m_avSyncChecks - m_playbackSmokeStartAvSyncChecks ) )
                .arg( static_cast<qulonglong>( m_avSyncCatchUps - m_playbackSmokeStartAvSyncCatchUps ) )
@@ -33642,7 +33662,9 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                .arg( static_cast<qulonglong>( m_avSyncAudioResyncs - m_playbackSmokeStartAvSyncAudioResyncs ) )
                .arg( static_cast<qulonglong>( m_avSyncSuppressed - m_playbackSmokeStartAvSyncSuppressed ) )
                .arg( m_avSyncMaxAbsDriftMs, 0, 'f', 1 )
-               .arg( m_avSyncLastDriftMs, 0, 'f', 1 );
+               .arg( m_avSyncLastDriftMs, 0, 'f', 1 )
+               // r3 (pass 6 A6): resyncs still pending after the settle above; the next Play releases them, never books them
+               .arg( static_cast<qulonglong>( m_avSyncResyncAwaitTickets.size() ) );
 
     /* Round-4 debt block: QString::arg place markers only go up to %99, so
      * the fields that used to sit at %100-%112 in the line above were
