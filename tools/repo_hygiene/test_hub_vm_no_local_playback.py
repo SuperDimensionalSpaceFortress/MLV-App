@@ -2686,38 +2686,145 @@ HUB_HOST_NAME_NOT_COPIES = {
     "tools/coordination/Invoke-Workstream.ps1": "prompt text (a here-string) telling a workstream the host has no NVIDIA hardware",
     "tools/repo_hygiene/test_owner_footage_identity_delete.py": "a docstring naming the development host",
 }
-_HUB_HOST_SOURCE_SUFFIXES = {".ps1", ".psm1", ".h", ".hpp", ".cpp", ".c", ".py", ".yml", ".yaml", ".json"}
+# r13 (adversary pass 24 A8): the census reads every tracked source suffix. C family: `//` and `/* */` comments, splices, raw strings.
+_C_FAMILY_SUFFIXES = {".h", ".hpp", ".hh", ".hxx", ".c", ".cc", ".cpp", ".cxx", ".cu", ".cuh", ".m", ".mm", ".inc", ".ipp", ".inl"}
+# `#` comments; the suffix-less files (Makefiles, git hooks, LICENSE text) and CMakeLists.txt are read the same way.
+_HUB_HOST_HASH_COMMENT_SUFFIXES = {".ps1", ".psm1", ".psd1", ".py", ".yml", ".yaml", ".sh", ".command", ".cmake", ".pro", ".pri", ""}
+_HUB_HOST_HASH_COMMENT_NAMES = {"cmakelists.txt"}
+# Read whole: no comment syntax is stripped, so a comment there still counts (the census errs toward a finding).
+_HUB_HOST_WHOLE_SUFFIXES = {".json", ".mjs", ".js", ".bat", ".cmd", ".in"}
+_HUB_HOST_SOURCE_SUFFIXES = _C_FAMILY_SUFFIXES | _HUB_HOST_HASH_COMMENT_SUFFIXES | _HUB_HOST_WHOLE_SUFFIXES
+# Every other TEXT suffix tracked under the census roots, with the reason it is not read. A file git stores as binary needs no entry
+# (test_every_tracked_text_suffix_under_the_census_roots_is_read_or_excluded_with_a_reason).
+_HUB_HOST_UNSCANNED_SUFFIXES = {
+    ".md": "prose documentation: a README that names the hub describes it, it does not refuse playback",
+    ".txt": "notes, fixture text and expected output (CMakeLists.txt is read by name)",
+    ".log": "captured run logs kept as fixtures",
+    ".marxml": "MLV metadata fixtures (XML), not code",
+    ".fpm": "focus-pixel map data",
+    ".ui": "Qt Designer form XML",
+    ".qrc": "Qt resource manifest XML",
+    ".qss": "Qt style sheets",
+    ".plist": "macOS bundle property list",
+    ".desktop": "Linux desktop entry",
+    ".htm": "help page HTML",
+    ".user": "Qt Creator per-user project settings",
+    ".def": "linker module-definition export list",
+}
 
 
-def _hub_host_code_mentions() -> dict[str, set[str]]:
-    """rel path -> the hub hosts (upper case) that its non-comment lines name as a whole token, any case. This file is excluded (it
-    carries the census itself and fixture spellings)."""
-    hosts = [h.upper() for h in _config()["hubHosts"]]
-    token = re.compile(r"(?<![\w\-])(" + "|".join(re.escape(h) for h in hosts) + r")(?![\w\-])", re.IGNORECASE)
-    found: dict[str, set[str]] = {}
+def _hub_host_census_kind(path: Path) -> str | None:
+    """How the census reads PATH: "c", "hash" or "whole"; None when it does not read it."""
+    suffix = path.suffix.lower()
+    if suffix in _C_FAMILY_SUFFIXES:
+        return "c"
+    if suffix in _HUB_HOST_HASH_COMMENT_SUFFIXES or path.name.lower() in _HUB_HOST_HASH_COMMENT_NAMES:
+        return "hash"
+    if suffix in _HUB_HOST_WHOLE_SUFFIXES:
+        return "whole"
+    return None
+
+
+def _hub_host_census_files():
+    """(path, rel) for every file under the census roots that the census reads, sorted, this file excluded (it carries the census itself
+    and fixture spellings). r13 (adversary pass 24 A9): a directory that cannot be listed FAILS the census -- Path.rglob swallowed the
+    os.scandir error and skipped the subtree, so a stale list under it went unseen."""
+
+    def unlistable(exc: OSError):
+        raise AssertionError(f"hub-host census could not list {getattr(exc, 'filename', '?')}: {exc!r} -- an unlisted subtree is an "
+                             "incomplete census") from exc
+
+    out = []
     for top in ("platform", "src", "tools", "tests", ".github"):
         base = ROOT / top
         if not base.is_dir():
             continue
-        for path in base.rglob("*"):
-            if not path.is_file() or path.suffix.lower() not in _HUB_HOST_SOURCE_SUFFIXES:
-                continue
-            rel = path.relative_to(ROOT).as_posix()
-            if rel == "tools/repo_hygiene/test_hub_vm_no_local_playback.py":
-                continue
-            text = _hub_host_census_read(path, rel)
-            if path.suffix.lower() in _C_FAMILY_SUFFIXES:
-                # r11 (adversary pass 23 advisory A3): translation phase 2 deletes every backslash-newline before tokens exist, so a
-                # splice can split a host name ("VIRTUAL-\ + TEN"); the census reads the spliced logical lines.
-                text = re.sub(r"\\\r?\n", "", text)
-            in_block = False
-            for ln in text.splitlines():
-                skip = _hub_host_census_comment_line(ln, path.suffix, in_block)
-                in_block = _hub_host_census_block_after(ln, path.suffix, in_block)
-                if skip:
+        for dirpath, dirnames, filenames in os.walk(base, onerror=unlistable):
+            dirnames.sort()
+            for name in filenames:
+                path = Path(dirpath) / name
+                rel = path.relative_to(ROOT).as_posix()
+                if rel == "tools/repo_hygiene/test_hub_vm_no_local_playback.py" or _hub_host_census_kind(path) is None:
                     continue
-                for m in token.finditer(ln):
-                    found.setdefault(rel, set()).add(m.group(1).upper())
+                if path.is_file():
+                    out.append((path, rel))
+    return sorted(out, key=lambda pr: pr[1])
+
+
+def _hash_line_code(line: str) -> str:
+    """LINE without its `#` comment: a `#` outside quotes, at the line start or after a blank, opens a comment to the line end (r13,
+    adversary pass 24 A10). Inside a quote a backslash or a PowerShell backtick escapes the next character; an unclosed quote keeps the
+    rest of the line, so a `#` in it is text."""
+    quote, i, n = "", 0, len(line)
+    while i < n:
+        ch = line[i]
+        if quote:
+            if ch in "\\`":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i]
+        i += 1
+    return line
+
+
+def _c_logical_lines(text: str):
+    """(line, state at its start) for each logical line of a C-family text. Translation phase 2 deletes a backslash, optional blanks
+    (GCC) and the newline, so a splice can split a host name; r13 (adversary pass 24 A7): C++ reverts every splice made inside a raw
+    string literal, so a physical line whose END lies inside a raw string is never joined to the next."""
+    state, pending, pending_state = False, None, False
+    for phys in text.split("\n"):
+        phys = phys[:-1] if phys.endswith("\r") else phys
+        cur, start = (phys, state) if pending is None else (pending + phys, pending_state)
+        after = _c_line_scan(cur, start)[1]
+        splice = re.search(r"\\[ \t]*\Z", cur)
+        if splice and not (isinstance(after, str) and after.startswith(")")):
+            pending, pending_state = cur[:splice.start()], start
+            continue
+        yield cur, start
+        state, pending = after, None
+    if pending is not None:
+        yield pending, pending_state
+
+
+def _hub_host_census_code_lines(path: Path, rel: str) -> list[str]:
+    """The code text of PATH, one logical line per entry: comments removed, string contents kept (r13, adversary pass 24 A10: a comment
+    after code, or a commented-out marker, is not code). Unreadable or undecodable input fails the census (_hub_host_census_read)."""
+    text = _hub_host_census_read(path, rel)
+    kind = _hub_host_census_kind(path)
+    if kind == "c":
+        return [_c_line_scan(ln, start)[2] for ln, start in _c_logical_lines(text)]
+    lines = text.splitlines()
+    if kind == "hash":
+        lines = [_hash_line_code(ln) for ln in lines]
+    # a PowerShell backtick-newline continues the CODE line as whitespace (a backtick at the end of a comment continues nothing)
+    out: list[str] = []
+    carry = None
+    for ln in lines:
+        ln = ln if carry is None else carry + " " + ln
+        if ln.endswith("`"):
+            carry = ln[:-1]
+            continue
+        out.append(ln)
+        carry = None
+    if carry is not None:
+        out.append(carry)
+    return out
+
+
+def _hub_host_code_mentions() -> dict[str, set[str]]:
+    """rel path -> the hub hosts (upper case) that its code text names as a whole token, any case."""
+    hosts = [h.upper() for h in _config()["hubHosts"]]
+    token = re.compile(r"(?<![\w\-])(" + "|".join(re.escape(h) for h in hosts) + r")(?![\w\-])", re.IGNORECASE)
+    found: dict[str, set[str]] = {}
+    for path, rel in _hub_host_census_files():
+        for ln in _hub_host_census_code_lines(path, rel):
+            for m in token.finditer(ln):
+                found.setdefault(rel, set()).add(m.group(1).upper())
     return found
 
 
@@ -2745,14 +2852,11 @@ def _hub_host_census_read(path: Path, rel: str) -> str:
     return text
 
 
-_C_FAMILY_SUFFIXES = {".h", ".hpp", ".cpp", ".c"}
-
-
 _C_RAW_PREFIX = re.compile(r"(?:^|[^\w])(?:u8|[uUL])?R\Z")
 
 
-def _c_line_scan(line: str, state) -> tuple[bool, object]:
-    """(has code, state after the line) for one C-family line, read left to right: `/* ... */` (across lines), `//` to the line end,
+def _c_line_scan(line: str, state) -> tuple[bool, object, str]:
+    """(has code, state after the line, code text) for one C-family line, read left to right: `/* ... */` (across lines), `//` to the line end,
     string / character literals (a comment opener inside one is text), and C++ raw string literals R"d( ... )d" (across lines; r4
     adversary pass 10 advisory A1: `R"(` + a `/*` line + `)"` was read as an open block comment and hid the live list after it).
     STATE is False (code), True or "/*" (inside a block comment), or the closing `)d"` of an open raw string. A line inside a raw string
@@ -2761,26 +2865,33 @@ def _c_line_scan(line: str, state) -> tuple[bool, object]:
     "\\" + the open quote; the next line starts inside that literal (its `/*` is text, not a comment opener).
     r11 (adversary pass 22 advisory A6): translation phase 2 splices the LAST backslash of a line with the newline before any escape is
     paired, so in `"...\\` + LF the backslash before it escapes the next line's first character. STATE is then "\\\\" + the open quote,
-    and the next line starts inside the literal with its first character escaped."""
+    and the next line starts inside the literal with its first character escaped.
+    r13 (adversary pass 24 A10): the third value is the CODE TEXT of the line -- each comment replaced by one blank, string, character
+    and raw-string contents kept -- so a comment after code is not read as a mention, nor a commented-out marker as a copy."""
     i, n, has_code, quote, continued = 0, len(line), False, "", ""
+    code: list[str] = []
     if state is True:
         state = "/*"
     if state in ('\\"', "\\'"):
         quote, state, has_code = state[1], False, True
     elif state in ('\\\\"', "\\\\'"):
         quote, state, has_code, i = state[2], False, True, 1
+        code.append(line[:1])
     while i < n:
         if state == "/*":
             end = line.find("*/", i)
             if end < 0:
-                return has_code, "/*"
+                return has_code, "/*", "".join(code)
             i, state = end + 2, False
+            code.append(" ")
             continue
         if state:
             has_code = True
             end = line.find(state, i)
             if end < 0:
-                return True, state
+                code.append(line[i:])
+                return True, state, "".join(code)
+            code.append(line[i:end + len(state)])
             i, state = end + len(state), False
             continue
         ch = line[i]
@@ -2790,6 +2901,7 @@ def _c_line_scan(line: str, state) -> tuple[bool, object]:
                     continued = "\\"  # the phase-2 splice itself
                 elif i + 2 >= n and line[i + 1] == "\\":
                     continued = "\\\\"  # an escape whose target is past the splice: the next line's first character
+                code.append(line[i:i + 2])
                 i += 2
                 continue
             if ch == quote:
@@ -2798,6 +2910,7 @@ def _c_line_scan(line: str, state) -> tuple[bool, object]:
             has_code = True
             opener = line.find("(", i + 1)
             state = ")" + line[i + 1:opener] + '"'
+            code.append(line[i:opener + 1])
             i = opener + 1
             continue
         elif ch in "\"'":
@@ -2806,14 +2919,16 @@ def _c_line_scan(line: str, state) -> tuple[bool, object]:
             break
         elif line.startswith("/*", i):
             state = "/*"
+            code.append(" ")
             i += 2
             continue
         elif not ch.isspace():
             has_code = True
+        code.append(ch)
         i += 1
     if quote and continued:
-        return True, continued + quote
-    return has_code, state
+        return True, continued + quote, "".join(code)
+    return has_code, state, "".join(code)
 
 
 def _hub_host_census_comment_line(line: str, suffix: str, in_block: bool = False) -> bool:
@@ -2851,27 +2966,13 @@ class HubHostListCopyCensusTests(unittest.TestCase):
 
     def test_no_unpinned_copy_of_the_list_exists(self):
         found = set()
-        for top in ("platform", "src", "tools", "tests", ".github"):
-            base = ROOT / top
-            if not base.is_dir():
-                continue
-            for path in base.rglob("*"):
-                if not path.is_file() or path.suffix.lower() not in {".ps1", ".psm1", ".h", ".hpp", ".cpp", ".c", ".py", ".yml", ".yaml", ".json"}:
-                    continue
-                rel = path.relative_to(ROOT).as_posix()
-                if rel == "tools/repo_hygiene/test_hub_vm_no_local_playback.py":
-                    continue
-                text = _hub_host_census_read(path, rel)  # r4: an unreadable candidate fails the census
-                # r11 (A6 sibling): read logical lines; a C backslash-newline is deleted (translation phase 2, which can join an
-                # identifier: adversary pass 23 advisory A3) and a PowerShell backtick-newline continues the line as whitespace.
-                if path.suffix.lower() in _C_FAMILY_SUFFIXES:
-                    text = re.sub(r"\\\r?\n", "", text)
-                else:
-                    text = re.sub(r"`\r?\n", " ", text)
+        # r13 (adversary pass 24 A8/A9/A10, the siblings of the mention census): the same file walk (every source suffix; an unlistable
+        # subtree or an unreadable file fails) and the same code text (logical lines; a comment is not a copy).
+        for path, rel in _hub_host_census_files():
+            for ln in _hub_host_census_code_lines(path, rel):
                 for marker in HUB_HOST_LIST_COPY_MARKERS:
-                    for ln in text.splitlines():
-                        if marker in ln and ("= @(" in ln or "= {" in ln):
-                            found.add(rel)
+                    if marker in ln and ("= @(" in ln or "= {" in ln):
+                        found.add(rel)
         self.assertEqual(sorted(HUB_HOST_LIST_COPIES), sorted(found))
 
     # adversary A2 on 76728e64: the marker census above missed the lint's own copies (HostNames, $hostMarker), which name the hub by a
@@ -2903,8 +3004,12 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         listed = re.findall(r"'([^']+)'", names.group(1))
         marker = re.search(r'^\s*\$hostMarker\s*=\s*"(.*)"\s*$', text, re.MULTILINE)
         self.assertIsNotNone(marker, "$hostMarker not found in the lint")
-        named = re.search(r"on\\s\+\(\?:([^)]*)\)", marker.group(1))
-        self.assertIsNotNone(named, "$hostMarker has no named-host alternation 'on\\s+(?:a|b)'")
+        # r13 (adversary pass 24 A11): the WHOLE value is pinned, so an alternative added anywhere else in it ('|on other') fails here;
+        # only the named-host group varies, and it is the closed set checked below.
+        shape = (re.escape(r"(?i)${b}on\s+(this|the)\s+(hub|host|vm|machine|box)${e}|${b}on\s+(?:") + r"([^)]*)"
+                 + re.escape(r")${e}"))
+        named = re.fullmatch(shape, marker.group(1))
+        self.assertIsNotNone(named, "$hostMarker is not exactly the generic phrase plus one named-host alternation 'on\\s+(?:a|b)'")
         named_list = named.group(1).split("|")
         for host in _config()["hubHosts"]:
             with self.subTest(host=host):
@@ -3163,6 +3268,119 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists", root=root)
         self.assertEqual(1, len(result.failures) + len(result.errors), "the list-copy census missed tools/splice.h")
         self.assertIn("tools/splice.h", "".join(tb for _, tb in result.failures + result.errors))
+
+    def test_red_r12_every_tracked_source_suffix_is_read(self):
+        # r12/r13 (adversary pass 24 on 2edc092d, A8): both censuses read a fixed suffix set without .cc, a suffix tracked source uses
+        # (src/librtprocess), so a list copy in a .cc file passed. The class: any tracked source suffix (or suffix-less build script)
+        # the set leaves out.
+        decl = 'const char *const kHubHosts[] = {"VIRTUAL-TEN"};\n'
+        files = {"src/librtprocess/src/extra.cc": decl, "tools/k.cu": decl, "tools/k.cuh": decl, "tools/k.inc": decl, "tools/k.m": decl,
+                 "tools/k.cxx": decl, "tools/k.hh": decl, "tools/x.sh": "HOSTS=VIRTUAL-TEN\n", "tools/x.cmake": "set(H VIRTUAL-TEN)\n",
+                 "tools/x.psd1": "@{ Hosts = @('VIRTUAL-TEN') }\n", "tools/x.mjs": "const hosts = ['VIRTUAL-TEN'];\n",
+                 "tools/CMakeLists.txt": "set(H PC-MINI3)\n", "tools/hooks/pre-commit": "HOSTS=PC-MINI3\n", "tools/q.pro": "H = PC-MINI3\n"}
+        root = self._census_tree(files)
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            self.assertEqual(sorted(files), sorted(_hub_host_code_mentions()))
+        result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists", root=root)
+        failed = "".join(tb for _, tb in result.failures + result.errors)
+        for rel in [r for r, body in files.items() if "kHubHosts[]" in body]:
+            with self.subTest(marker=rel):
+                self.assertIn(rel, failed, f"the list-copy census missed {rel}")
+        # the closed set: every text suffix tracked under the census roots is read, or excluded with a reason
+        self.assertTrue(all(reason.strip() for reason in _HUB_HOST_UNSCANNED_SUFFIXES.values()))
+        self.assertEqual(set(), set(_HUB_HOST_UNSCANNED_SUFFIXES) & _HUB_HOST_SOURCE_SUFFIXES, "a suffix is both read and excluded")
+
+    def test_every_tracked_text_suffix_under_the_census_roots_is_read_or_excluded_with_a_reason(self):
+        # r13 (A8 class fix): a new text suffix fails here until the census reads it or names why not. A file git itself stores as
+        # binary (`git ls-files --eol` index attribute i/-text: images, archives, fonts, clips) holds no source text and needs no entry.
+        done = subprocess.run(["git", "-C", str(ROOT), "ls-files", "--eol", "-z", "--", "platform", "src", "tools", "tests", ".github"],
+                              capture_output=True, timeout=120)
+        self.assertEqual(0, done.returncode, done.stderr.decode("utf-8", "replace")[:300])
+        records = [r for r in done.stdout.decode("utf-8").split("\0") if r]
+        self.assertTrue(records, "git ls-files listed nothing")
+        text_paths = []
+        for record in records:
+            info, sep, rel = record.partition("\t")
+            self.assertTrue(sep and info.split(), f"unparsable git ls-files --eol record: {record!r}")
+            if info.split()[0] != "i/-text":
+                text_paths.append(rel)
+        self.assertTrue(text_paths, "git ls-files --eol listed no text file")
+        unknown = sorted({p for p in text_paths if _hub_host_census_kind(Path(p)) is None
+                          and Path(p).suffix.lower() not in _HUB_HOST_UNSCANNED_SUFFIXES})
+        self.assertEqual([], unknown, "a tracked text file is neither read by the hub-host census nor excluded with a reason")
+
+    def test_red_r12_an_unlistable_subtree_fails_the_census(self):
+        # r12/r13 (adversary pass 24 on 2edc092d, A9): Path.rglob swallows an os.scandir error, so a subtree the census could not list
+        # was skipped with no failure and a stale list under it went unseen. Listing failure is an incomplete census.
+        root = self._census_tree({"tools/hidden/stale.ps1": "$hubHostsNoLocalPlayback = @('VIRTUAL-TEN')\n", "tools/ok.ps1": "$n = 1\n"})
+        real_scandir = os.scandir
+
+        def deny(path="."):
+            if Path(os.fspath(path)).name == "hidden":
+                raise PermissionError(13, "Access is denied", os.fspath(path))
+            return real_scandir(path)
+
+        with mock.patch.object(os, "scandir", deny):
+            with mock.patch.object(sys.modules[__name__], "ROOT", root):
+                with self.assertRaises(AssertionError, msg="the mention census skipped an unlistable subtree"):
+                    _hub_host_code_mentions()
+            result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists", root=root)
+        self.assertEqual(1, len(result.failures) + len(result.errors), "the list-copy census skipped an unlistable subtree")
+        self.assertIn("hidden", "".join(tb for _, tb in result.failures + result.errors))
+
+    def test_red_r12_a_comment_after_code_is_not_a_mention(self):
+        # r12/r13 (adversary pass 24 on 2edc092d, A10): a line with code AND a trailing comment was searched whole, so its comment
+        # counted as a code mention; a full-line C comment holding the marker counted as a list copy. Only code text (string contents
+        # included) is read.
+        none = {"tools/a.cpp": "int n = 1; // VIRTUAL-TEN\n", "tools/b.cpp": '// kHubHosts[] = { "VIRTUAL-TEN" };\n',
+                "tools/c.ps1": "$n = 1 # VIRTUAL-TEN\n", "tools/d.ps1": "$h = 'x' # 'VIRTUAL-TEN'\n",
+                "tools/e.c": "int m = 2; /* PC-MINI3 */ int k = 3;\n", "tools/f.py": "n = 1  # PC-MINI3\n",
+                "tools/g.ps1": "# $hubHostsNoLocalPlayback = @('VIRTUAL-TEN')\n",
+                "tools/n.cpp": "/* kHubHosts[] = {\n\"VIRTUAL-TEN\" }; */ int q = 0;\n"}
+        some = {"tools/h.cpp": 'const char *h = "VIRTUAL-TEN"; // note\n', "tools/i.ps1": "$h = 'VIRTUAL-TEN' # note\n",
+                "tools/j.ps1": '$h = "a #VIRTUAL-TEN"\n', "tools/k.py": "h = 'it''s # PC-MINI3'\n",
+                "tools/l.c": 'int m = 2; /* x */ const char *h = "PC-MINI3";\n', "tools/m.ps1": "$h = \"x`\" # VIRTUAL-TEN\"\n",
+                # a comment line that ends in a backtick does not continue: the next line is live code
+                "tools/o.ps1": "# note `\n$h = 'PC-MINI3'\n"}
+        root = self._census_tree({**none, **some})
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            self.assertEqual(sorted(some), sorted(_hub_host_code_mentions()))
+        result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists", root=root)
+        self.assertEqual([], result.failures + result.errors, "a commented-out list marker was read as a copy")
+
+    def test_red_r12_a_splice_with_trailing_blanks_is_still_read(self):
+        # r12/r13 (adversary pass 24 on 2edc092d, A7 second fixture): GCC splices a backslash followed by blanks and a newline; the
+        # census regex left that split, so "VIRTUAL-\ <LF>TEN" was not read.
+        root = self._census_tree({"tools/extra.cpp": 'const char *const oldLocalHosts[] = {"VIRTUAL-\\ \nTEN"};\n'})
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            self.assertEqual({"tools/extra.cpp": {"VIRTUAL-TEN"}}, _hub_host_code_mentions())
+
+    def test_red_r13_a_splice_inside_a_raw_string_is_reverted(self):
+        # r13 (adversary pass 24 on 2edc092d, A7 first fixture): C++ reverts every phase-2 splice made inside a raw string literal, so
+        # `)\` + LF + `x"` is NOT the raw-string closer `)x"`. The census spliced it anyway, closed the raw string early, read the
+        # following `/*` as a block-comment opener and hid the live list after the real closer.
+        body = 'const char *note = R"x(\n)\\\nx" /*\n)x";\nconst char *const oldLocalHosts[] = {"VIRTUAL-TEN"};\n'
+        root = self._census_tree({"tools/extra.cpp": body, "tools/kept.cpp": body.replace("oldLocalHosts[]", "kHubHosts[]")})
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            self.assertEqual({"tools/extra.cpp": {"VIRTUAL-TEN"}, "tools/kept.cpp": {"VIRTUAL-TEN"}}, _hub_host_code_mentions())
+        result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists", root=root)
+        self.assertIn("tools/kept.cpp", "".join(tb for _, tb in result.failures + result.errors), "a raw-string splice hid a list copy")
+
+    def test_red_r12_an_extra_host_marker_alternative_fails_the_host_pin(self):
+        # r12/r13 (adversary pass 24 on 2edc092d, A11): the pin read only the first named-host group of $hostMarker, so an alternative
+        # appended elsewhere in the value ('|on other') passed while the lint then called 'other' a hub. The whole value is pinned.
+        real = LINT_PS1.read_text(encoding="utf-8")
+        line = re.search(r'^\s*\$hostMarker\s*=\s*"(.*)"\s*$', real, re.MULTILINE)
+        pin = "test_the_lint_host_names_and_host_marker_name_every_hub_host"
+        self.assertEqual([], (lambda r: r.failures + r.errors)(self._run_census_test(pin, lint_text=real)), "the real lint must pass")
+        value = line.group(1)
+        for mutated in (value + "|on other", value + "|${b}on\\s+pc-mini1${e}", "${b}on\\s+other${e}|" + value,
+                        value.replace("(hub|host|vm|machine|box)", "(hub|host|vm|machine|box|other)", 1)):
+            with self.subTest(mutated=mutated[-40:]):
+                self.assertNotEqual(value, mutated)
+                text = real.replace(line.group(0), line.group(0).replace(value, mutated, 1), 1)
+                result = self._run_census_test(pin, lint_text=text)
+                self.assertTrue(result.failures or result.errors, f"$hostMarker gained an alternative and the host pin passed: {mutated}")
 
     def test_red_r11_a_spliced_list_copy_is_still_a_copy(self):
         # r11 (A6 sibling, the marker census): a copy whose `= {` / `= @(` sits on a continuation line (C backslash-newline, PowerShell
