@@ -3408,6 +3408,34 @@ static int mlv_block_is_retagged_vidf(FILE * file, uint64_t pos, uint32_t size, 
     return 1;
 }
 
+/* r6 (luna A1 on 92aa2682): a header that continues the numbering is not enough, since a newer writer's block can be
+ * laid out that way. A retagged VIDF also carries a frame of THIS clip: a payload inside the decoder's admitted size
+ * (mlvRawFrameInputCapacity: pixels * 3 + 200) that starts with the JPEG start-of-image marker FF D8 on an LJ92 clip,
+ * or holds at least one packed raw frame on an uncompressed clip. Other compressed classes (LZMA, DELTA, JPEG2K,
+ * MCRAW) carry no such check here, so their unknown blocks keep the plain skip. Moves the file position. */
+static int mlv_retag_payload_is_frame(const mlvObject_t * video, FILE * file, uint64_t pos, uint32_t size,
+                                      const mlv_vidf_hdr_t * hdr)
+{
+    const uint64_t head = (uint64_t)sizeof(mlv_vidf_hdr_t) + (uint64_t)hdr->frameSpace;
+    if (head >= size) return 0;   /* no payload: no frame */
+    const uint64_t payload = (uint64_t)size - head;
+    const uint64_t pixels = (uint64_t)video->RAWI.xRes * (uint64_t)video->RAWI.yRes;
+    if (!pixels || payload > pixels * 3u + 200u) return 0;
+    const uint32_t vclass = video->MLVI.videoClass;
+    if (vclass & MLV_VIDEO_CLASS_FLAG_LJ92)
+    {
+        uint8_t soi[2] = { 0, 0 };
+        file_set_pos(file, pos + head, SEEK_SET);
+        if (fread(soi, 1, 2, file) != 2) return 0;
+        return soi[0] == 0xFF && soi[1] == 0xD8;
+    }
+    if (vclass & (MLV_VIDEO_CLASS_FLAG_LZMA | MLV_VIDEO_CLASS_FLAG_DELTA | MLV_VIDEO_CLASS_FLAG_JPEG2K
+                  | MLV_VIDEO_CLASS_FLAG_MCRAW))
+        return 0;
+    const uint64_t packed = pixels * (uint64_t)video->RAWI.raw_info.bits_per_pixel / 8u;
+    return packed > 0 && payload >= packed;
+}
+
 static int mlv_vidf_fields_continue_recording(const mlv_vidf_hdr_t * hdr_in, const mlv_resync_context_t * ctx)
 {
     const mlv_vidf_hdr_t hdr = *hdr_in;
@@ -3465,13 +3493,14 @@ static int mlv_resync_after_damage(FILE * file, uint64_t from, uint64_t file_siz
         file_set_pos(file, base, SEEK_SET);
         /* r6 test seam (mode 3): the read returns short with no stream error, as when the file shrank. */
         const size_t got = fread(buf, 1, injected_failure == 3 ? want / 2 : want, file);
-        if ((got < want && ferror(file)) || injected_failure == 2)
+        /* r6 (luna A2 on 92aa2682): file_size says these bytes exist, so ANY short read (a stream error, or the file
+         * shrank during the open) is a read failure, never "nothing valid after the damage". */
+        if (got < want || injected_failure == 2)
         {
             clearerr(file);
             free(buf);
             return -1;
         }
-        if (got < 4) break;
         for (size_t i = 0; i + 4 <= got; ++i)
         {
             const uint8_t * m = buf + i;
@@ -3491,10 +3520,17 @@ static int mlv_resync_after_damage(FILE * file, uint64_t from, uint64_t file_siz
                 break;
             }
         }
-        if (got < want) break;
+        if (want == left) break;   /* that window ran to EOF */
         base += got - 3;   /* overlap: a magic straddling two windows is seen */
     }
     free(buf);
+    /* r6 (luna A2 siblings): a candidate's own header read can also come back short once the file shrank, and the
+     * scan then skips it; "nothing valid to EOF" stands only while the file still has the size the walk measured. */
+    if (!ok)
+    {
+        file_set_pos(file, 0, SEEK_END);
+        if (file_get_pos(file) != file_size) return -1;
+    }
     return ok;
 }
 
@@ -12683,11 +12719,14 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                     retag_ctx.period_us = 1000000.0 * (double)video->MLVI.sourceFpsDenom
                                           / (double)video->MLVI.sourceFpsNom;
                 }
-                if (mlv_block_is_retagged_vidf(video->file[i], block_start, unknown_size, &retag_ctx, &walk_retag_hdr))
+                mlv_vidf_hdr_t retag_hdr;
+                if (mlv_block_is_retagged_vidf(video->file[i], block_start, unknown_size, &retag_ctx, &retag_hdr)
+                    && mlv_retag_payload_is_frame(video, video->file[i], block_start, unknown_size, &retag_hdr))
                 {
                     ++video->index_damage_regions;
                     walk_damage_since_vidf = 1;
                     walk_retag_seen = 1;
+                    walk_retag_hdr = retag_hdr;
                 }
                 file_set_pos(video->file[i], block_start + unknown_size, SEEK_SET);
                 continue;
