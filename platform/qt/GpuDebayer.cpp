@@ -291,18 +291,16 @@ QString gpuAmazeDebayerDllPath(void)
         return QString::fromLocal8Bit(configured);
     }
 
+    // PLAYBACK-BACKEND-SETTING-UI-1 r10 (fable B1 class sweep on da7f8727): the application directory ONLY, by absolute
+    // path, whether or not the file is there. The bare-name fallback this replaced let QLibrary search the working
+    // directory and PATH when the DLL was not deployed, and the Auto CUDA bundle requests this debayer on a default start.
+    // A missing file now fails the load with its path in the reason.
     const QString appDir = QCoreApplication::applicationDirPath();
-    if ( !appDir.isEmpty() )
+    if ( appDir.isEmpty() )
     {
-        const QString deployed =
-            QDir(appDir).filePath(QStringLiteral("igpu_amaze_debayer_cuda.dll"));
-        if ( QFileInfo::exists(deployed) )
-        {
-            return deployed;
-        }
+        return QString();   // no application: nothing to load (QLibrary refuses an empty name)
     }
-
-    return QStringLiteral("igpu_amaze_debayer_cuda.dll");
+    return QDir(appDir).filePath(QStringLiteral("igpu_amaze_debayer_cuda.dll"));
 }
 
 typedef igpu_amaze_debayer_backend * (*GpuAmazeCreateFn)(const char *);

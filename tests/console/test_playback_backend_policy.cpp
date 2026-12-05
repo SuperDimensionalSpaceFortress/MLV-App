@@ -91,8 +91,16 @@ Expected expectedFor(Backend setting, Probe::Cuda cuda, Ov ov)
 {
     // a. an automation run never applies the setting; the preset keeps its base behaviour (off here).
     if (ov == Ov::Automation) return { Backend::Auto, false, false, false, false, QString() };
-    // b (deviation, see PlaybackBackendPolicy.h): the profiling preset, applied exactly as on the base.
-    if (ov == Ov::Preset) return { Backend::Cuda, true, false, true, false, QStringLiteral("CUDA (profiling preset)") };
+    // b (deviation, see PlaybackBackendPolicy.h): the profiling preset, applied exactly as on the base. r10 (sol S4 on
+    // da7f8727): its label and effective backend are the probe's observation, CUDA only when usable.
+    if (ov == Ov::Preset)
+    {
+        if (cuda == Probe::Cuda::Usable) return { Backend::Cuda, true, false, true, false, QStringLiteral("CUDA (profiling preset)") };
+        QString why = QStringLiteral("not probed");
+        if (cuda == Probe::Cuda::Suppressed) why = QStringLiteral("GPU safe start");
+        if (cuda == Probe::Cuda::Unavailable) why = QStringLiteral("backend load or create failed");
+        return { Backend::Cpu, true, false, true, false, QStringLiteral("CPU (profiling preset: ") + why + QStringLiteral(")") };
+    }
     // c. the explicit request wins.
     if (ov == Ov::GpuFlag) return { Backend::Auto, false, false, false, false, QStringLiteral("Command line") };
     if (ov == Ov::ExternalEnv) return { Backend::Auto, false, false, false, false, QStringLiteral("Environment") };
@@ -203,14 +211,19 @@ TEST(PlaybackBackendPolicy, ProbeNeededOnlyWhenTheSettingCanSelectCudaAndNothing
     {
         for (Ov ov : {Ov::None, Ov::GpuFlag, Ov::ExternalEnv, Ov::Preset, Ov::Automation})
         {
-            const bool expected = ov == Ov::None && s != Backend::Cpu;
+            // r10 (sol S4): the preset's label names the observed backend, so a preset start probes whatever the setting
+            const bool expected = (ov == Ov::None && s != Backend::Cpu) || ov == Ov::Preset;
             ASSERT_EQ(expected, playback_backend::probeNeeded(s, overridesOf(ov)));
         }
     }
-    // every override field on its own suppresses the probe, alone and combined
+    // an automation run never probes, alone and combined with every other field
     Overrides all;
     all.automationRun = all.gpuFlagOnCommandLine = all.externalGpuEnv = all.profilingPresetOn = true;
     ASSERT_FALSE(playback_backend::probeNeeded(Backend::Cuda, all));
+    // the preset probes under a --gpu-* flag and an external GPU env too (it outranks both, as on the base)
+    Overrides preset;
+    preset.gpuFlagOnCommandLine = preset.externalGpuEnv = preset.profilingPresetOn = true;
+    ASSERT_TRUE(playback_backend::probeNeeded(Backend::Cpu, preset));
 }
 
 TEST(PlaybackBackendPolicy, ResolveFullMatrixSettingByProbeByOverride)
@@ -269,18 +282,28 @@ TEST(PlaybackBackendPolicy, TheProfilingPresetKeepsItsBaseBehaviourUnderEveryOth
         o.externalGpuEnv = (mask & 4) != 0;
         for (Backend s : {Backend::Auto, Backend::Cuda, Backend::Cpu})
         {
-            const Decision d = playback_backend::resolve(s, probeOf(Probe::Cuda::NotProbed), o);
-            ASSERT_TRUE(d.applyProfilingPreset);
-            ASSERT_FALSE(d.applyCudaBackendEnv);
-            if (o.automationRun)
+            for (Probe::Cuda c : {Probe::Cuda::NotProbed, Probe::Cuda::Usable, Probe::Cuda::Unavailable, Probe::Cuda::Suppressed})
             {
-                ASSERT_QSTR_EQ(QString(), d.label);   // an automation run's label is unchanged
-                ASSERT_FALSE(d.managed);
-            }
-            else
-            {
-                ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), d.label);
-                ASSERT_EQ(id(Backend::Cuda), id(d.effective));
+                const Decision d = playback_backend::resolve(s, probeOf(c), o);
+                ASSERT_TRUE(d.applyProfilingPreset);
+                ASSERT_FALSE(d.applyCudaBackendEnv);
+                if (o.automationRun)
+                {
+                    ASSERT_QSTR_EQ(QString(), d.label);   // an automation run's label is unchanged
+                    ASSERT_FALSE(d.managed);
+                }
+                else if (c == Probe::Cuda::Usable)
+                {
+                    ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), d.label);
+                    ASSERT_EQ(id(Backend::Cuda), id(d.effective));
+                }
+                else
+                {
+                    // r10 (sol S4 on da7f8727): nothing usable observed, so the label never says CUDA
+                    ASSERT_TRUE(d.label.startsWith(QStringLiteral("CPU (profiling preset: ")));
+                    ASSERT_FALSE(d.label.contains(QStringLiteral("CUDA")));
+                    ASSERT_EQ(id(Backend::Cpu), id(d.effective));
+                }
             }
         }
     }
@@ -457,7 +480,8 @@ TEST(PlaybackBackendPolicy, ASuppressionReadsAsLostOnlyWhenTheBreakerRecordedALo
 {
     Overrides preset;
     preset.profilingPresetOn = true;
-    const Decision d = playback_backend::resolve(Backend::Auto, Probe(), preset);
+    // r10 (sol S4): a preset session reads CUDA only on a usable probe, so the loss mapping starts from one
+    const Decision d = playback_backend::resolve(Backend::Auto, probeOf(Probe::Cuda::Usable), preset);
     ASSERT_QSTR_EQ(QStringLiteral("CPU (GPU safe start)"), playback_backend::sessionLabel(d, true, false));
     ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA lost this session)"), playback_backend::sessionLabel(d, true, true));
     ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), playback_backend::sessionLabel(d, false, true));
@@ -535,8 +559,22 @@ TEST(PlaybackBackendWiring, ApplyAtStartupMakesNoCudaCallWhenSuppressedAndLogsOn
     const int preload = src.indexOf(QStringLiteral("llrpGpuPlaybackReconProbeBackend( CrashForensics::kCudaPlaybackReconBackendName, "));
     const int needed = src.indexOf(QStringLiteral("probeNeeded("));
     ASSERT_TRUE(needed > 0);
-    ASSERT_TRUE(suppressed > needed);
-    ASSERT_TRUE(preload > suppressed);
+    // r10 (fable B1, sol S3 on da7f8727): observeCuda checks, in order, the suppression, the session's timed-out latch and
+    // "not installed" (no load, no thread), then starts the probe on its own thread and waits a bounded time for it;
+    // applyAtStartup calls it only when probeNeeded says so
+    const int observe = src.indexOf(QStringLiteral("Probe observeCuda()"));
+    const int latch = src.indexOf(QStringLiteral("if( g_probeTimedOut.load() )"));
+    const int notInstalled = src.indexOf(QStringLiteral("if( probe.installed == 0 )"));
+    const int thread = src.indexOf(QStringLiteral("std::thread( [run]() {"));
+    const int bounded = src.indexOf(QStringLiteral("run->done.wait_for( lock, std::chrono::milliseconds( waitMs )"));
+    ASSERT_TRUE(observe > 0);
+    ASSERT_TRUE(suppressed > observe);
+    ASSERT_TRUE(latch > suppressed);
+    ASSERT_TRUE(notInstalled > latch);
+    ASSERT_TRUE(thread > notInstalled);
+    ASSERT_TRUE(preload > thread);
+    ASSERT_TRUE(bounded > preload);
+    ASSERT_TRUE(src.indexOf(QStringLiteral("if( probeNeeded( setting, overrides ) ) probe = observeCuda();")) > bounded);
     ASSERT_EQ(1, static_cast<int>(src.count(QStringLiteral("llrpGpuPlaybackReconProbeBackend("))));
     ASSERT_EQ(0, static_cast<int>(src.count(QStringLiteral("llrpGpuPlaybackReconPreloadBackend("))));
     const QString cf = readRepoFile(QStringLiteral("platform/qt/CrashForensics.cpp"));
@@ -582,4 +620,63 @@ TEST(PlaybackBackendWiring, TheMenuIsBuiltFromTheRowTableAndOnlyPersists)
     ASSERT_FALSE(block.contains(QStringLiteral("qputenv")));
     ASSERT_FALSE(block.contains(QStringLiteral("applyCudaPlayback")));
     ASSERT_FALSE(block.contains(QStringLiteral("Backend::Cuda")));   // no row is named: the table is the only list
+}
+
+// r10 (sol S1 on da7f8727, the deferred packaging card WINDOWS-RELEASE-CUDA-DLL-PACKAGING-1): with no backend DLL in the
+// application directory the CUDA row is disabled and reads "CUDA (not installed)" whether or not the probe ran and whatever is
+// stored; Auto resolves to CPU and names the reason. sol S3: a probe that timed out is named too. An unknown install state
+// (-1: an explicit DLL path, or nothing read) changes nothing.
+TEST(PlaybackBackendPolicy, ANotInstalledBackendDisablesTheCudaRowAndAutoNamesTheReason)
+{
+    const playback_backend::Row &cuda = playback_backend::rowFor(Backend::Cuda);
+    const playback_backend::Row &autoRow = playback_backend::rowFor(Backend::Auto);
+    const playback_backend::Row &cpu = playback_backend::rowFor(Backend::Cpu);
+    for (Probe::Cuda c : {Probe::Cuda::NotProbed, Probe::Cuda::Unavailable})
+    {
+        for (Backend stored : {Backend::Auto, Backend::Cuda, Backend::Cpu})
+        {
+            Probe p;
+            p.cuda = c;
+            p.installed = 0;
+            if (c == Probe::Cuda::Unavailable) p.reason = QString::fromLatin1(playback_backend::kReasonNotInstalled);
+            const Decision d = playback_backend::resolve(stored, p, Overrides());
+            ASSERT_FALSE(playback_backend::rowEnabled(cuda, stored, p));
+            ASSERT_QSTR_EQ(QStringLiteral("CUDA (not installed)"), playback_backend::menuText(cuda, stored, d, p));
+            ASSERT_TRUE(playback_backend::rowEnabled(autoRow, stored, p));
+            ASSERT_TRUE(playback_backend::rowEnabled(cpu, stored, p));
+            if (c == Probe::Cuda::Unavailable && stored == Backend::Auto)
+                ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: not installed)"), d.label);
+            if (c == Probe::Cuda::Unavailable && stored == Backend::Cuda)
+                ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA unavailable: not installed)"), d.label);
+            ASSERT_FALSE(d.applyCudaBackendEnv);
+        }
+    }
+    // the reason alone (an install state never read) is enough
+    Probe reasonOnly;
+    reasonOnly.cuda = Probe::Cuda::Unavailable;
+    reasonOnly.reason = QStringLiteral("not installed");
+    ASSERT_TRUE(playback_backend::backendNotInstalled(reasonOnly));
+    ASSERT_FALSE(playback_backend::rowEnabled(cuda, Backend::Cuda, reasonOnly));
+    // installed or unknown: the r1 rules stand
+    for (int installed : {1, -1})
+    {
+        Probe p;
+        p.installed = installed;
+        ASSERT_FALSE(playback_backend::backendNotInstalled(p));
+        ASSERT_TRUE(playback_backend::rowEnabled(cuda, Backend::Auto, p));   // not probed
+        p.cuda = Probe::Cuda::Usable;
+        ASSERT_TRUE(playback_backend::rowEnabled(cuda, Backend::Auto, p));
+        p.cuda = Probe::Cuda::Unavailable;
+        p.reason = QStringLiteral("backend load or create failed");
+        ASSERT_FALSE(playback_backend::rowEnabled(cuda, Backend::Auto, p));
+        ASSERT_TRUE(playback_backend::rowEnabled(cuda, Backend::Cuda, p));   // the stored choice stays selectable
+        ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: no usable CUDA device)"), playback_backend::resolve(Backend::Auto, p, Overrides()).label);
+    }
+    // sol S3: a timed-out probe is named in the Auto label and the CUDA fallback label
+    Probe timedOut;
+    timedOut.cuda = Probe::Cuda::Unavailable;
+    timedOut.installed = 1;
+    timedOut.reason = QString::fromLatin1(playback_backend::kReasonProbeTimedOut);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: probe timed out)"), playback_backend::resolve(Backend::Auto, timedOut, Overrides()).label);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA unavailable: probe timed out)"), playback_backend::resolve(Backend::Cuda, timedOut, Overrides()).label);
 }

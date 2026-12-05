@@ -121,9 +121,24 @@ inline bool writeSetting( Backend id )
 struct Probe
 {
     enum class Cuda { NotProbed, Usable, Unavailable, Suppressed } cuda = Cuda::NotProbed;
-    QString reason;           // why Unavailable ("backend load or create failed")
+    QString reason;           // why Unavailable (kReasonNotInstalled, kReasonProbeTimedOut, kReasonLoadOrCreateFailed)
     double ms = 0.0;
+    // r10 (sol S1 on da7f8727): llrpGpuPlaybackReconBackendInstalled(), read at every managed start whether or not the probe
+    // runs (a file check, no load): 1 the backend DLL is in the application directory, 0 it is not, -1 unknown (an explicit
+    // DLL path is set, or nothing was read).
+    int installed = -1;
 };
+
+// r10: the reasons the start-time probe names (PlaybackBackend.cpp).
+constexpr const char *kReasonNotInstalled = "not installed";              // fable B1, sol S1: no DLL in the application directory
+constexpr const char *kReasonProbeTimedOut = "probe timed out";           // sol S3: the probe did not answer within the bound
+constexpr const char *kReasonLoadOrCreateFailed = "backend load or create failed";
+
+/*! \brief r10 (sol S1): the backend DLL is known to be absent from the application directory. */
+inline bool backendNotInstalled( const Probe &probe )
+{
+    return probe.installed == 0 || ( probe.cuda == Probe::Cuda::Unavailable && probe.reason == QLatin1String( kReasonNotInstalled ) );
+}
 
 /*! \brief What outranks the setting at this start. */
 struct Overrides
@@ -134,10 +149,14 @@ struct Overrides
     bool profilingPresetOn = false;      // Performance Profiling > "Scoped CUDA playback profiling preset"
 };
 
-/*! \brief The probe (a CUDA DLL load and backend create) runs only when its answer can change what is applied. */
+/*! \brief The probe (a CUDA DLL load and backend create) runs only when its answer can change what is applied or what the
+ *  label says. r10 (sol S4 on da7f8727): the profiling preset's label names the backend the probe observed, so a preset start
+ *  outside an automation run probes too (it used to report CUDA unprobed on a CPU-only host). */
 inline bool probeNeeded( Backend setting, const Overrides &o )
 {
-    if( o.automationRun || o.gpuFlagOnCommandLine || o.externalGpuEnv || o.profilingPresetOn ) return false;
+    if( o.automationRun ) return false;
+    if( o.profilingPresetOn ) return true;
+    if( o.gpuFlagOnCommandLine || o.externalGpuEnv ) return false;
     return setting != Backend::Cpu;
 }
 
@@ -162,9 +181,29 @@ inline QString unavailableReason( const Probe &probe )
     return probe.cuda == Probe::Cuda::NotProbed ? QStringLiteral( "not probed" ) : QStringLiteral( "unknown" );
 }
 
+/*! \brief The preset's decision from what the probe observed (r10, sol S4 on da7f8727). The preset's environment is applied as
+ *  on the base either way; the effective backend and the label are CUDA only when the probe found CUDA usable, and otherwise
+ *  CPU with the reason ("CPU (profiling preset: not installed)"), because the GPU route it requests then falls back to CPU. */
+inline void presetDecision( Decision &d, const Probe &probe, const QString &reasonPrefix )
+{
+    d.managed = true;
+    d.applyProfilingPreset = true;
+    if( probe.cuda == Probe::Cuda::Usable )
+    {
+        d.effective = Backend::Cuda;
+        d.label = QStringLiteral( "CUDA (profiling preset)" );
+        d.reason = reasonPrefix;
+        return;
+    }
+    d.effective = Backend::Cpu;
+    d.label = QStringLiteral( "CPU (profiling preset: " ) + unavailableReason( probe ) + QStringLiteral( ")" );
+    d.reason = reasonPrefix + QStringLiteral( "; cuda " ) + unavailableReason( probe );
+}
+
 /*! \brief The start-time decision, in this order:
  *  a. automation run: unmanaged, label "" (smoke / profile / autoplay unchanged). The preset keeps its base behaviour.
- *  b. profiling preset on: the preset is applied exactly as on the base (effective CUDA, "CUDA (profiling preset)").
+ *  b. profiling preset on: the preset is applied exactly as on the base; r10 (sol S4): effective CUDA and "CUDA (profiling
+ *     preset)" only when the probe found CUDA usable, otherwise CPU with the reason (presetDecision).
  *     DEVIATION from the card's order (it had the flag / env branch first): on the base the preset was applied in every
  *     normal-GUI start, a --gpu-* flag or an external GPU env included, and its behaviour must stay byte-identical.
  *  c. a --gpu-* flag or an external GPU env: unmanaged, "Command line" / "Environment"; the setting is not applied.
@@ -185,10 +224,7 @@ inline Decision resolve( Backend setting, const Probe &probe, const Overrides &o
     }
     if( o.profilingPresetOn )
     {
-        d.managed = true;
-        d.effective = Backend::Cuda;
-        d.label = QStringLiteral( "CUDA (profiling preset)" );
-        d.reason = QStringLiteral( "profiling preset on" );
+        presetDecision( d, probe, QStringLiteral( "profiling preset on" ) );
         return d;
     }
     if( o.gpuFlagOnCommandLine || o.externalGpuEnv )
@@ -225,8 +261,12 @@ inline Decision resolve( Backend setting, const Probe &probe, const Overrides &o
         d.label = QStringLiteral( "CPU (CUDA unavailable: " ) + d.reason + QStringLiteral( ")" );
         return d;
     }
-    d.label = probe.cuda == Probe::Cuda::Suppressed ? QStringLiteral( "CPU (Auto: GPU safe start)" )
-                                                    : QStringLiteral( "CPU (Auto: no usable CUDA device)" );
+    if( probe.cuda == Probe::Cuda::Suppressed ) d.label = QStringLiteral( "CPU (Auto: GPU safe start)" );
+    // r10 (sol S1, S3): a reason the probe knows exactly ("not installed", "probe timed out") is named; a failed load or
+    // create, or no reason, keeps the device wording
+    else if( d.reason == QLatin1String( kReasonLoadOrCreateFailed ) || probe.reason.trimmed().isEmpty() )
+        d.label = QStringLiteral( "CPU (Auto: no usable CUDA device)" );
+    else d.label = QStringLiteral( "CPU (Auto: " ) + d.reason + QStringLiteral( ")" );
     return d;
 }
 
@@ -251,6 +291,8 @@ inline QString menuText( const Row &row, Backend stored, const Decision &decisio
     }
     if( row.needsCudaDevice )
     {
+        // r10 (sol S1 on da7f8727): the release ships no backend DLL; say so whether or not the probe ran
+        if( backendNotInstalled( probe ) ) return base + QStringLiteral( " (" ) + QLatin1String( kReasonNotInstalled ) + QStringLiteral( ")" );
         if( probe.cuda == Probe::Cuda::NotProbed ) return base + QStringLiteral( " (checked at next start)" );
         // the stored choice that fell back at this start, or one chosen during it on a machine the probe found no device on
         if( stored == row.id && ( ( decision.setting == row.id && decision.fellBack ) || probe.cuda != Probe::Cuda::Usable ) )
@@ -260,10 +302,12 @@ inline QString menuText( const Row &row, Backend stored, const Decision &decisio
 }
 
 /*! \brief A CUDA row is enabled iff the probe said usable, the probe did not run, or it is the stored choice (a stale
- *  choice stays visible and selectable). Every other row is always enabled. */
+ *  choice stays visible and selectable). Every other row is always enabled. r10 (sol S1): a CUDA row is disabled whenever the
+ *  backend DLL is not installed, the stored choice included (it stays visible with its check mark and "(not installed)"). */
 inline bool rowEnabled( const Row &row, Backend stored, const Probe &probe )
 {
     if( !row.needsCudaDevice ) return true;
+    if( backendNotInstalled( probe ) ) return false;
     return probe.cuda == Probe::Cuda::Usable || probe.cuda == Probe::Cuda::NotProbed || stored == row.id;
 }
 

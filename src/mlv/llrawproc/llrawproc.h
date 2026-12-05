@@ -292,6 +292,12 @@ int llrpGpuPlaybackReconPreloadBackend(double * load_ms);
  * the one the environment names (the startup probe passes the name the applied bundle pins). 0 for a NULL or empty
  * name, and always 0 in a build without the GPU recon loader. */
 int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms);
+/* PLAYBACK-BACKEND-SETTING-UI-1 r10 (fable B1 on da7f8727): is the playback backend DLL installed? Without an
+ * MLVAPP_GPU_PLAYBACK_RECON_DLL / _RECON_DLL / _EXPORT_DLL path, the loader takes igpu_recon_cuda.dll ONLY from the
+ * application directory (never the working directory or PATH). 1: that file is there (or a test seam stands in for
+ * the DLL); 0: it is not, and the loader will load nothing; -1: an explicit DLL path is set (the user's own choice,
+ * known only by loading it). A file check only: no load, no lock. Always 0 in a build without the GPU recon loader. */
+int llrpGpuPlaybackReconBackendInstalled(void);
 /* PLAYBACK-STARTUP-WAIT-S1-RECON-WARM-RUN-1: the paused recon warm run (platform/qt/PlaybackReconWarmRun.h) runs the
  * Play frame-0 prepare-only recon on the recon worker thread. Save moves this thread's last-run playback recon state
  * (what the llrpGpuPlaybackReconGetLast* calls return) aside and leaves it empty; Restore drops what the warm left and

@@ -26,6 +26,17 @@ void profilingPresetChanged( bool presetOn );
 const Decision &sessionDecision();
 const Probe &sessionProbe();
 
+/*! \brief r10 (sol S3 on da7f8727): how long the window's thread waits for the CUDA probe, which runs on its own thread. A probe
+ *  that has not answered by then (a driver stuck in initialisation) reads Unavailable, "probe timed out", for the rest of the
+ *  session, and the start goes on with CPU; nothing probes CUDA from the window's thread again in this session. 10 s: five
+ *  times the 2 s bound of the DXGI card read the start already waits on, and well above a cold CUDA initialisation (the
+ *  probe's own probe_ms), so only a stuck driver reaches it; the next start probes again. */
+constexpr int kProbeWaitMs = 10000;
+
+/*! \brief Tests only: the wait in place of kProbeWaitMs (0 restores it), and the session latch cleared. */
+void setProbeWaitMsForTesting( int waitMs );
+void resetProbeLatchForTesting();
+
 } // namespace playback_backend
 
 #endif // PLAYBACKBACKEND_H

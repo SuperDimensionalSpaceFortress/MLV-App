@@ -1238,7 +1238,19 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
     return 1;
 }
 
-static const char * llrawproc_gpu_recon_backend_dll_path(int prefer_playback_dll)
+#ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+#define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 0x00000100
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+#define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS 0x00001000
+#endif
+
+/* PLAYBACK-BACKEND-SETTING-UI-1 r10 (fable B1 on da7f8727): the default DLL. The loader compares the POINTER below to know
+ * that no explicit path was set, and then loads this name from the application directory only. */
+static const char g_llrawproc_gpu_recon_default_dll[] = "igpu_recon_cuda.dll";
+
+/* The user's explicit DLL path, or NULL when none is set. */
+static const char * llrawproc_gpu_recon_backend_dll_env(int prefer_playback_dll)
 {
     const char * dll_path = NULL;
 
@@ -1254,7 +1266,39 @@ static const char * llrawproc_gpu_recon_backend_dll_path(int prefer_playback_dll
         if(!dll_path || !*dll_path) dll_path = getenv("MLVAPP_GPU_RECON_DLL");
     }
 
-    return (dll_path && *dll_path) ? dll_path : "igpu_recon_cuda.dll";
+    return (dll_path && *dll_path) ? dll_path : NULL;
+}
+
+static const char * llrawproc_gpu_recon_backend_dll_path(int prefer_playback_dll)
+{
+    const char * dll_path = llrawproc_gpu_recon_backend_dll_env(prefer_playback_dll);
+    return dll_path ? dll_path : g_llrawproc_gpu_recon_default_dll;
+}
+
+/* r10 (fable B1): <application dir>\igpu_recon_cuda.dll, the directory of the running executable, into out (capacity in
+ * wide characters). 1 when that file exists; 0 when it does not or the path cannot be formed (fail closed: nothing is
+ * loaded). A file check only. A bare-name LoadLibrary searched the working directory and PATH as well, so a DLL of that
+ * name planted there was loaded and its DllMain run on every default start of a release that ships none. */
+static int llrawproc_gpu_recon_app_dir_dll_present(wchar_t * out, DWORD cap)
+{
+    static const wchar_t name[] = L"igpu_recon_cuda.dll";
+    const DWORD name_chars = (DWORD)(sizeof(name) / sizeof(name[0]));   /* with the terminating NUL */
+    DWORD n;
+    DWORD dir_end = 0;
+    DWORD i;
+    DWORD attributes;
+
+    if(!out || cap == 0) return 0;
+    n = GetModuleFileNameW(NULL, out, cap);
+    if(n == 0 || n >= cap) return 0;                                    /* failed or truncated */
+    for(i = 0; i < n; ++i)
+    {
+        if(out[i] == L'\\' || out[i] == L'/') dir_end = i + 1;
+    }
+    if(dir_end == 0 || dir_end + name_chars > cap) return 0;
+    memcpy(out + dir_end, name, sizeof(name));
+    attributes = GetFileAttributesW(out);
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
 static const char * llrawproc_gpu_recon_backend_name(int prefer_playback_dll)
@@ -2555,6 +2599,15 @@ int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name))
     return 1;
 }
 
+/* r10 (fable B1): see llrawproc.h. The two test seams stand in for an installed DLL, as they do in the loader. */
+int llrpGpuPlaybackReconBackendInstalled(void)
+{
+    wchar_t app_dll[4096];
+    if(g_llrawproc_fake_gpu_backend_installed || g_llrawproc_gpu_create_for_testing) return 1;
+    if(llrawproc_gpu_recon_backend_dll_env(1)) return -1;
+    return llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)(sizeof(app_dll) / sizeof(app_dll[0])));
+}
+
 /* backend_name_override: NULL resolves the name from the environment (llrawproc_gpu_recon_backend_name). */
 static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, const char * backend_name_override)
 {
@@ -2616,7 +2669,25 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
         return 1;
     }
 
-    g->dll = LoadLibraryA(dll_path);
+    if(dll_path == g_llrawproc_gpu_recon_default_dll)
+    {
+        /* r10 (fable B1 on da7f8727): no explicit path, so ONLY <application dir>\igpu_recon_cuda.dll, by its absolute
+         * path. Absent there: unavailable at once, with no search at all. Present: its own dependencies resolve from its
+         * directory and the default safe directories (application directory, System32), never the working directory or
+         * PATH. */
+        wchar_t app_dll[4096];
+        if(!llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)(sizeof(app_dll) / sizeof(app_dll[0]))))
+        {
+            llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);
+            return 0;
+        }
+        g->dll = LoadLibraryExW(app_dll, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
+    else
+    {
+        /* MLVAPP_GPU_PLAYBACK_RECON_DLL / _RECON_DLL / _EXPORT_DLL: the user's own choice, searched as Windows searches it */
+        g->dll = LoadLibraryA(dll_path);
+    }
     if(!g->dll)
     {
         llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);
@@ -4825,6 +4896,11 @@ int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms
 {
     (void)backend_name;
     if(load_ms) *load_ms = 0.0;
+    return 0;
+}
+
+int llrpGpuPlaybackReconBackendInstalled(void)
+{
     return 0;
 }
 

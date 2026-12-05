@@ -152,6 +152,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_playback_scaling.cpp \
     $$REPO_ROOT/tests/pipeline/test_crash_forensics.cpp \
     $$REPO_ROOT/tests/pipeline/test_playback_backend_apply.cpp \
+    $$REPO_ROOT/tests/pipeline/test_playback_backend_dll_search.cpp \
     $$REPO_ROOT/tests/pipeline/test_phase3_infrastructure.cpp \
     $$REPO_ROOT/tests/pipeline/test_batch_render_stage_timing.cpp \
     $$REPO_ROOT/tests/pipeline/test_dual_iso_applied_stage_log.cpp \

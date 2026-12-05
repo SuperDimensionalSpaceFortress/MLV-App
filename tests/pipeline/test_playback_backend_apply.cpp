@@ -22,8 +22,11 @@
 #include <QStringList>
 #include <QUuid>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -278,10 +281,11 @@ TEST(PlaybackBackendApply, APresetTurnedOffMidSessionWithNoBackendRowsReadsCpu)
     Scope scope;
     CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
     playback_backend::applyAtStartup(false, false);
-    ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());   // the preset never probes, as on the base
+    // r10 (sol S4): the preset start observes CUDA; no backend DLL beside the test binary is "not installed", which loads nothing
+    ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
     assertBackendRows(true);
     assertPresetOnly(true);
-    ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow());
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: not installed)"), labelNow());
 
     CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
     playback_backend::profilingPresetChanged(false);
@@ -304,8 +308,202 @@ TEST(PlaybackBackendApply, ASafeStartWithThePresetOnReadsGpuSafeStart)
     CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
     llrpSetGpuCudaSuppressed(1);
     playback_backend::applyAtStartup(false, false);
-    ASSERT_QSTR_EQ(QStringLiteral("CPU (GPU safe start)"), labelNow(false));
-    ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA lost this session)"), labelNow(true));
+    // r10 (sol S4): the observed suppression is the preset's label (CPU from the start), never a loss in this session
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: GPU safe start)"), labelNow(false));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: GPU safe start)"), labelNow(true));
+    ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
+}
+
+// r10 (sol S4 on da7f8727, trace 1): the preset on at startup on a CPU-only host reported "CUDA (profiling preset)" with nothing
+// probed. The preset start now probes, and the label is the probe's: CPU with the reason when no usable device answers, CUDA
+// only when one does. The preset's environment is applied as on the base either way.
+TEST(PlaybackBackendApply, ThePresetAtStartupLabelsTheBackendTheProbeObserved)
+{
+    {
+        Scope scope;
+        CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+        CudaDllScope dll(false);   // the DLL loads, no CUDA device
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        assertPresetOnly(true);
+        ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Unavailable);
+        ASSERT_TRUE(playback_backend::sessionDecision().effective == playback_backend::Backend::Cpu);
+        ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: backend load or create failed)"), labelNow());
+        ASSERT_FALSE(labelNow().contains(QStringLiteral("CUDA")));
+    }
+    {
+        Scope scope;
+        CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+        CudaDllScope dll(true);
+        playback_backend::applyAtStartup(false, false);
+        assertPresetOnly(true);
+        ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Usable);
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow());
+        llrpSetGpuCudaSuppressed(1);   // and a loss later in the session
+        ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA lost this session)"), labelNow());
+    }
+    {
+        Scope scope;
+        CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+        playback_backend::applyAtStartup(false, false);   // no DLL beside the binary
+        ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: not installed)"), labelNow());
+        ASSERT_FALSE(labelNow().contains(QStringLiteral("CUDA")));
+    }
+}
+
+// r10 (sol S4 on da7f8727, trace 2): the preset turned on mid-session without the DLL (PlaybackBackend.cpp profilingPresetChanged)
+// recorded CUDA unconditionally, and the menu and the pipeline label both read it.
+TEST(PlaybackBackendApply, ThePresetTurnedOnMidSessionLabelsTheBackendTheProbeObserved)
+{
+    {
+        Scope scope;
+        playback_backend::writeSetting(playback_backend::Backend::Cpu);
+        playback_backend::applyAtStartup(false, false);   // CPU: nothing probed at the start
+        ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::NotProbed);
+        playback_backend::profilingPresetChanged(true);
+        assertPresetOnly(true);
+        ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());   // not installed: nothing loaded
+        ASSERT_TRUE(playback_backend::sessionDecision().effective == playback_backend::Backend::Cpu);
+        ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: not installed)"), labelNow());
+        ASSERT_FALSE(labelNow().contains(QStringLiteral("CUDA")));
+        // the menu reads the same observation
+        const playback_backend::Row &cuda = playback_backend::rowFor(playback_backend::Backend::Cuda);
+        ASSERT_FALSE(playback_backend::rowEnabled(cuda, playback_backend::Backend::Cpu, playback_backend::sessionProbe()));
+    }
+    {
+        Scope scope;
+        playback_backend::writeSetting(playback_backend::Backend::Cpu);
+        CudaDllScope dll(false);   // installed, no device
+        playback_backend::applyAtStartup(false, false);
+        playback_backend::profilingPresetChanged(true);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: backend load or create failed)"), labelNow());
+    }
+    {
+        Scope scope;
+        playback_backend::writeSetting(playback_backend::Backend::Cpu);
+        CudaDllScope dll(true);    // installed, usable
+        playback_backend::applyAtStartup(false, false);
+        playback_backend::profilingPresetChanged(true);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow());
+        playback_backend::profilingPresetChanged(true);   // accepted again: the observation is reused, not repeated
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+    }
+}
+
+// r10 (sol S1 on da7f8727, deferred packaging): with no backend DLL in the application directory the CUDA row is disabled and
+// says "not installed", whether or not the probe ran, the stored CUDA choice included; Auto resolves to CPU and says why.
+TEST(PlaybackBackendApply, WithoutTheDllTheCudaRowIsDisabledNotInstalledAndAutoSaysWhy)
+{
+    const playback_backend::Row &cuda = playback_backend::rowFor(playback_backend::Backend::Cuda);
+    for (playback_backend::Backend stored : {playback_backend::Backend::Auto, playback_backend::Backend::Cuda, playback_backend::Backend::Cpu})
+    {
+        Scope scope;
+        playback_backend::writeSetting(stored);
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
+        const playback_backend::Probe &probe = playback_backend::sessionProbe();
+        ASSERT_EQ(0, probe.installed);
+        ASSERT_FALSE(playback_backend::rowEnabled(cuda, stored, probe));
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (not installed)"),
+                       playback_backend::menuText(cuda, stored, playback_backend::sessionDecision(), probe));
+        assertBackendRows(false);
+        if (stored == playback_backend::Backend::Auto) ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: not installed)"), labelNow());
+        if (stored == playback_backend::Backend::Cuda) ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA unavailable: not installed)"), labelNow());
+        if (stored == playback_backend::Backend::Cpu) ASSERT_QSTR_EQ(QStringLiteral("CPU"), labelNow());
+    }
+    // the stand-in DLL (installed) keeps the row enabled
+    Scope scope;
+    CudaDllScope dll(true);
+    playback_backend::applyAtStartup(false, false);
+    ASSERT_EQ(1, playback_backend::sessionProbe().installed);
+    ASSERT_TRUE(playback_backend::rowEnabled(cuda, playback_backend::Backend::Auto, playback_backend::sessionProbe()));
+}
+
+namespace
+{
+// r10 (sol S3): a stand-in for igpu_recon_create that does not answer until the test releases it (a driver stuck in
+// cudaGetDeviceCount). It runs inside the loader's locked section, exactly where the real create runs.
+std::mutex g_stuckMutex;
+std::condition_variable g_stuckCv;
+bool g_stuckRelease = false;
+std::atomic<int> g_stuckCalls{0};
+std::atomic<bool> g_stuckReturned{false};
+
+void *createThatDoesNotAnswer(const char *)
+{
+    g_stuckCalls.fetch_add(1);
+    std::unique_lock<std::mutex> lock(g_stuckMutex);
+    g_stuckCv.wait(lock, []() { return g_stuckRelease; });
+    g_stuckReturned.store(true);
+    return nullptr;
+}
+
+// Declared after Scope, so it is torn down first: releases the stand-in, waits until the probe thread has left the loader's
+// lock, and puts the seam, the wait and the latch back.
+struct StuckProbeScope
+{
+    StuckProbeScope()
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_stuckMutex);
+            g_stuckRelease = false;
+        }
+        g_stuckCalls.store(0);
+        g_stuckReturned.store(false);
+        playback_backend::resetProbeLatchForTesting();
+        llrpSetGpuReconCreateForTesting(createThatDoesNotAnswer);
+    }
+    ~StuckProbeScope()
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_stuckMutex);
+            g_stuckRelease = true;
+        }
+        g_stuckCv.notify_all();
+        llrpGpuPlaybackReconBackendInfo_t info;
+        llrpGpuPlaybackReconGetBackendInfoWithin(&info, 10000);   // the probe thread has unlocked
+        llrpResetGpuExportBackendForTesting();
+        llrpSetGpuReconCreateForTesting(nullptr);
+        playback_backend::setProbeWaitMsForTesting(0);
+        playback_backend::resetProbeLatchForTesting();
+    }
+};
+} // namespace
+
+// r10 (sol S3 on da7f8727): the startup probe ran on the window's thread with no bound, so a CUDA driver stuck in
+// initialisation kept the app from ever opening. It now runs on its own thread; the start waits at most the bound, then reads
+// "probe timed out" for the session, starts on CPU, and never probes again from the window's thread.
+TEST(PlaybackBackendApply, AProbeThatNeverAnswersIsBoundedLatchedAndTheStartGoesOnWithCpu)
+{
+    Scope scope;
+    StuckProbeScope stuck;
+    const int waitMs = 300;
+    playback_backend::setProbeWaitMsForTesting(waitMs);
+    QElapsedTimer timer;
+    timer.start();
+    playback_backend::applyAtStartup(false, false);   // Auto (the missing key)
+    const qint64 elapsed = timer.elapsed();
+    ASSERT_TRUE(elapsed < waitMs + 5000);
+    ASSERT_TRUE(elapsed >= waitMs - 50);
+    ASSERT_EQ(1, g_stuckCalls.load());
+    ASSERT_FALSE(g_stuckReturned.load());   // still stuck: the start did not wait for it
+    ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Unavailable);
+    ASSERT_QSTR_EQ(QStringLiteral("probe timed out"), playback_backend::sessionProbe().reason);
+    ASSERT_TRUE(playback_backend::sessionDecision().effective == playback_backend::Backend::Cpu);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: probe timed out)"), labelNow());
+    assertBackendRows(false);
+
+    // latched for the session: neither another start nor the preset turned on probes again, and neither waits
+    timer.restart();
+    playback_backend::applyAtStartup(false, false);
+    playback_backend::profilingPresetChanged(true);
+    ASSERT_TRUE(timer.elapsed() < waitMs);
+    ASSERT_EQ(1, g_stuckCalls.load());
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: probe timed out)"), labelNow());
+    // the product bound itself: 10 s
+    ASSERT_EQ(10000, playback_backend::kProbeWaitMs);
 }
 
 TEST(PlaybackBackendApply, AnAutomationRunNeverReadsAppliesOrProbes)
