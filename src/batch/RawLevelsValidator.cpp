@@ -2,7 +2,9 @@
 
 #include "../../platform/qt/ReceiptSettings.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
+#include <QFile>
 #include <QFileInfo>
 #include <QStringList>
 
@@ -11,6 +13,7 @@
 #include <exception>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 
 namespace rawlevels
 {
@@ -225,6 +228,7 @@ bool stampMatches( ReceiptSettings *receipt, int headerBlack, int headerWhite, c
      || receipt->rawLevelsHeaderBlack() != headerBlack
      || receipt->rawLevelsHeaderWhite() != headerWhite
      || receipt->rawLevelsClipKey() != key
+     || key.endsWith( QStringLiteral( "|h!" ) ) /* r8 (b6d19a48 A5): an unreadable payload never vouches for a stamp */
      || receipt->rawBlack() == -1
      || receipt->rawWhite() == -1
      || !storedVerdictIsMeasured( receipt, nullptr, nullptr ) )
@@ -630,6 +634,49 @@ bool verdictIsComplete( const Verdict &verdict, uint32_t frameCount )
     return verdict.framesUsed >= 2 && verdict.framesUsed == verdict.framesRequested;
 }
 
+namespace
+{
+
+/* r8 (adversary b6d19a48 A5): size and modification time do not identify content (an edit can keep both), so the key
+ * also carries a SHA-256 over the on-disk payload bytes of every frame sampleFrames() picks, the frames a measurement
+ * reads. A frame's file is named as clipKey names a chunk (chunk_num 0 = the path, i >= 1 = the path's last two
+ * characters replaced by i - 1). "|h!" = a payload that could not be read: stampMatches never reuses such a key. No
+ * index (a clip not opened from a recording, the unit-test seam) adds nothing. */
+constexpr uint32_t kMaxDigestFrameBytes = 512u << 20;
+
+QString payloadDigest( mlvObject_t *mlvObject )
+{
+    if( !mlvObject->path || !mlvObject->video_index ) return QString();
+    const QString base = QString::fromLocal8Bit( mlvObject->path );
+    QCryptographicHash hash( QCryptographicHash::Sha256 );
+    const QString unreadable = QStringLiteral( "|h!" );
+    for( const uint32_t f : sampleFrames( getMlvFrames( mlvObject ) ) )
+    {
+        const frame_index_t &entry = mlvObject->video_index[f];
+        QString file;
+        if( entry.chunk_num == 0 ) file = base;
+        else if( entry.chunk_num < mlvObject->filenum && base.size() >= 2 )
+            file = base.left( base.size() - 2 ) + QStringLiteral( "%1" ).arg( entry.chunk_num - 1, 2, 10, QLatin1Char( '0' ) );
+        else return unreadable;
+        if( entry.frame_size == 0 || entry.frame_size > kMaxDigestFrameBytes
+         || entry.frame_offset > static_cast<uint64_t>( std::numeric_limits<qint64>::max() ) )
+            return unreadable;
+        QFile in( file );
+        if( !in.open( QIODevice::ReadOnly ) || !in.seek( static_cast<qint64>( entry.frame_offset ) ) ) return unreadable;
+        qint64 left = entry.frame_size;
+        while( left > 0 )
+        {
+            const QByteArray block = in.read( std::min<qint64>( left, 1 << 20 ) );
+            if( block.isEmpty() ) return unreadable;
+            hash.addData( block );
+            left -= block.size();
+        }
+    }
+    return QStringLiteral( "|h" ) + QString::fromLatin1( hash.result().toHex() );
+}
+
+}
+
 QString clipKey( mlvObject_t *mlvObject )
 {
     if( !mlvObject ) return QString();
@@ -663,7 +710,7 @@ QString clipKey( mlvObject_t *mlvObject )
                                                         QString::number( mlvObject->RAWI.xRes ),
                                                         QString::number( mlvObject->RAWI.yRes ),
                                                         bytes,
-                                                        mtime ) + chunks;
+                                                        mtime ) + chunks + payloadDigest( mlvObject );
 }
 
 bool clipIsValidatable( mlvObject_t *mlvObject )

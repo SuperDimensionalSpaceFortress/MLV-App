@@ -1496,3 +1496,123 @@ TEST(RawLevelsValidator, R6P7A6_ADeliberatePairIsMeasuredOncePerCompleteStamp)
         ASSERT_EQ( source, r.rawLevelsSource() );
     }
 }
+
+// ---- r8: adversary pass 7 (b6d19a48) A5: the clip key covers the sampled frames' payload bytes ----------------------
+// The synthetic main file is "take.Mxx" (as in R4G5): clipKey derives chunk names from the path's last two characters.
+
+namespace
+{
+
+/* five frames of 16 payload bytes each, laid out after a 32-byte header; frame i at offset 32 + 16 * i */
+void indexFivePayloads( std::vector<frame_index_t> *index, uint16_t chunk )
+{
+    index->assign( 5, frame_index_t{} );
+    for( uint32_t i = 0; i < 5; ++i )
+    {
+        ( *index )[i].frame_type = 1;
+        ( *index )[i].chunk_num = chunk;
+        ( *index )[i].frame_number = i;
+        ( *index )[i].frame_size = 16;
+        ( *index )[i].frame_offset = 32 + 16ull * i;
+    }
+}
+
+QByteArray fivePayloads( char fill )
+{
+    return QByteArray( 32, 'h' ) + QByteArray( 5 * 16, fill );
+}
+
+bool setMtime( const QString &path, qint64 ms )
+{
+    QFile f( path );
+    if( !f.open( QIODevice::ReadWrite ) ) return false;
+    return f.setFileTime( QDateTime::fromMSecsSinceEpoch( ms ), QFileDevice::FileModificationTime );
+}
+
+}
+
+// A5: a replacement with the same name, GUID, frames, size and modification time but other highlight samples is
+// re-measured; before r8 the metadata-only key matched and the old Auto result was reused with zero reads.
+TEST(RawLevelsValidator, R8P7A5_ASamePayloadSizeAndTimeReplacementIsRemeasured)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString mainFile = dir.filePath( QStringLiteral( "take.Mxx" ) );
+    ASSERT_TRUE( writeBytes( mainFile, fivePayloads( 'a' ) ) );
+    ASSERT_TRUE( setMtime( mainFile, 1500000000000LL ) );
+    QByteArray path = mainFile.toLocal8Bit();
+    std::vector<frame_index_t> index;
+    indexFivePayloads( &index, 0 );
+
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    clip.video.path = path.data();
+    clip.video.filenum = 1;
+    clip.video.MLVI.fileGuid = 0x1234;
+    clip.video.video_index = index.data();
+    const QString before = rawlevels::clipKey( &clip.video );
+    ReceiptSettings r;
+    resolve( &r, clip, h );
+    ASSERT_EQ( rawlevels::SourceAuto, r.rawLevelsSource() );
+    h.calls = 0;
+    resolve( &r, clip, h );
+    ASSERT_EQ( 0, h.calls ); // control: an unchanged recording reuses its stamp
+
+    // the main file's payloads replaced in place: same length, same mtime
+    ASSERT_TRUE( writeBytes( mainFile, fivePayloads( 'b' ) ) );
+    ASSERT_TRUE( setMtime( mainFile, 1500000000000LL ) );
+    const QString replaced = rawlevels::clipKey( &clip.video );
+    std::printf( "[R8P7A5] main key changed=%d\n", replaced != before ? 1 : 0 );
+    ASSERT_TRUE( replaced != before );
+    h.calls = 0;
+    resolve( &r, clip, h );
+    ASSERT_TRUE( h.calls > 0 );
+
+    // sibling (RawLevelsValidator.cpp chunk identity): a chunk replaced in place with the same size and time
+    const QString chunk0 = dir.filePath( QStringLiteral( "take.M00" ) );
+    ASSERT_TRUE( writeBytes( chunk0, fivePayloads( 'c' ) ) );
+    ASSERT_TRUE( setMtime( chunk0, 1500000000000LL ) );
+    clip.video.filenum = 2;
+    indexFivePayloads( &index, 1 );
+    clip.video.video_index = index.data();
+    const QString chunkBefore = rawlevels::clipKey( &clip.video );
+    resolve( &r, clip, h );
+    h.calls = 0;
+    resolve( &r, clip, h );
+    ASSERT_EQ( 0, h.calls ); // control
+    ASSERT_TRUE( writeBytes( chunk0, fivePayloads( 'd' ) ) );
+    ASSERT_TRUE( setMtime( chunk0, 1500000000000LL ) );
+    const QString chunkAfter = rawlevels::clipKey( &clip.video );
+    std::printf( "[R8P7A5] chunk key changed=%d\n", chunkAfter != chunkBefore ? 1 : 0 );
+    ASSERT_TRUE( chunkAfter != chunkBefore );
+    h.calls = 0;
+    resolve( &r, clip, h );
+    ASSERT_TRUE( h.calls > 0 );
+}
+
+// A5: a payload the key cannot read (an offset past the end of the file) never vouches for a stamp.
+TEST(RawLevelsValidator, R8P7A5_AnUnreadablePayloadNeverReusesTheStamp)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString mainFile = dir.filePath( QStringLiteral( "take.Mxx" ) );
+    ASSERT_TRUE( writeBytes( mainFile, fivePayloads( 'a' ) ) );
+    QByteArray path = mainFile.toLocal8Bit();
+    std::vector<frame_index_t> index;
+    indexFivePayloads( &index, 0 );
+    index[4].frame_offset = 1u << 20; // past the end of the file
+
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    clip.video.path = path.data();
+    clip.video.filenum = 1;
+    clip.video.video_index = index.data();
+    ReceiptSettings r;
+    resolve( &r, clip, h );
+    h.calls = 0;
+    resolve( &r, clip, h );
+    std::printf( "[R8P7A5] unreadable second calls=%d\n", h.calls );
+    ASSERT_TRUE( h.calls > 0 );
+}

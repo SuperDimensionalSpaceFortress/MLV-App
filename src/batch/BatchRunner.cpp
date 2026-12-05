@@ -616,14 +616,25 @@ bool BatchRunner::resumeFolderIsNetworkStorage( const QString &folder, const QBy
 
 /* RAW-LEVELS-AUTO-DETECT-1 r4 (Grok G4): <outputRoot>/<clip>/<clip>.rawlevels names the RAW levels the frames beside
  * it were written with (batch_resume::rawLevelsRecord); --resume credits a prefix only under a matching record. */
-static void writeCdngLevelsRecord( const QString &outputRoot, const QString &baseName, const std::string &record )
+static QString cdngLevelsRecordPath( const QString &outputRoot, const QString &baseName )
 {
-    const QString folder = outputRoot + QStringLiteral("/") + baseName;
-    if( !QDir().mkpath( folder ) ) return;
-    QSaveFile file( QDir( folder ).filePath( baseName + QStringLiteral(".rawlevels") ) );
-    if( !file.open( QIODevice::WriteOnly ) ) return;
-    file.write( QByteArray::fromStdString( record + "\n" ) );
-    file.commit();
+    return QDir( outputRoot + QStringLiteral("/") + baseName ).filePath( baseName + QStringLiteral(".rawlevels") );
+}
+
+/* r8 (adversary b6d19a48 A4): false when the folder, the open, the write or the commit fails (QSaveFile then leaves no
+ * record), so the caller can say the next --resume restarts from cut-in. */
+static bool writeCdngLevelsRecord( const QString &outputRoot, const QString &baseName, const std::string &record )
+{
+    if( !QDir().mkpath( outputRoot + QStringLiteral("/") + baseName ) ) return false;
+    QSaveFile file( cdngLevelsRecordPath( outputRoot, baseName ) );
+    if( !file.open( QIODevice::WriteOnly ) ) return false;
+    const QByteArray bytes = QByteArray::fromStdString( record + "\n" );
+    if( file.write( bytes ) != bytes.size() )
+    {
+        file.cancelWriting();
+        return false;
+    }
+    return file.commit();
 }
 
 /* adversary 6689da93 A1: whether the folder a resume sweep runs in is on network storage (see the header) */
@@ -2103,7 +2114,6 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     uint32_t resumeComplete = 0;
     uint32_t resumeFirstMissing = 0;
     int resumePartialsRemoved = 0;
-    QString resumeLevelsRecordPath;
     if( BatchContext::resumeEnabled() )
     {
         QString subFolder = outputRoot + QStringLiteral("/") + baseName;
@@ -2169,7 +2179,6 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                 resumeComplete = complete;
                 resumeFirstMissing = firstMissing;
                 resumePartialsRemoved = partialsRemoved;
-                resumeLevelsRecordPath = subDir.filePath( baseName + QStringLiteral(".rawlevels") );
             }
             else
             {
@@ -2209,18 +2218,26 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
      * RAW levels recorded beside them; when this attempt resolved another pair or provenance (e.g. the validator abstained
      * on its budget this time), or no record exists, the whole range is exported again from the receipt's cut-in, so the
      * sequence never mixes two RAW level pairs. */
-    bool levelsRecordAfterExport = false;
+    /* r8 (adversary b6d19a48 A3/A4): the record is never published before, or regardless of, the export it describes.
+     * It stays during this export only when it already names this attempt's levels (it is then true for the old frames
+     * and the new ones). Otherwise it is removed BEFORE any frame is written, and the clip fails closed when it cannot be
+     * removed; it is written again only after an export that succeeded with no skipped frame (--skip-errors reports
+     * success with a frame missing). A record that cannot be written is a WARNING: no record means the next --resume
+     * restarts from cut-in. */
+    const QString levelsRecordPath = cdngLevelsRecordPath( outputRoot, baseName );
+    bool levelsRecordCurrent = false;
     std::string levelsRecordText;
     {
         const std::string levelsRecord = batch_resume::rawLevelsRecord(
             static_cast<int>( getMlvBlackLevel( mlvObject ) ), static_cast<int>( getMlvWhiteLevel( mlvObject ) ),
             receipt->rawLevelsSource(), receipt->rawFixesEnabled() );
+        std::string priorRecord;
+        {
+            QFile prior( levelsRecordPath );
+            if( prior.open( QIODevice::ReadOnly ) ) priorRecord = prior.read( 4096 ).trimmed().toStdString();
+        }
         if( effectiveCutIn > cutIn )
         {
-            std::string priorRecord;
-            QFile prior( resumeLevelsRecordPath );
-            if( !resumeLevelsRecordPath.isEmpty() && prior.open( QIODevice::ReadOnly ) )
-                priorRecord = prior.read( 4096 ).trimmed().toStdString();
             const uint32_t creditedCutIn = batch_resume::resumeCutInForLevels( effectiveCutIn, cutIn, priorRecord, levelsRecord );
             if( creditedCutIn == effectiveCutIn )
             {
@@ -2237,14 +2254,23 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                                  QString::number( resumePartialsRemoved ),
                                  priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs") ));
                 effectiveCutIn = cutIn;
-                /* the folder now holds frames of two attempts until this one finishes: no record names them, so a
-                 * later --resume after a stop restarts from cut-in again; the record is written after the export */
-                levelsRecordAfterExport = true;
-                if( !resumeLevelsRecordPath.isEmpty() ) QFile::remove( resumeLevelsRecordPath );
             }
         }
         levelsRecordText = levelsRecord;
-        if( !levelsRecordAfterExport ) writeCdngLevelsRecord( outputRoot, baseName, levelsRecordText );
+        levelsRecordCurrent = !priorRecord.empty() && priorRecord == levelsRecord;
+        if( !levelsRecordCurrent && QFileInfo::exists( levelsRecordPath ) )
+        {
+            /* the folder holds frames of two attempts until this one finishes: no record may name them */
+            QFile::remove( levelsRecordPath );
+            if( QFileInfo::exists( levelsRecordPath ) )
+            {
+                result.success = false;
+                result.errorMessage = QStringLiteral("levels record stale: the RAW levels record beside the frames could not be removed");
+                freeMlvObject( mlvObject );
+                freeProcessingObject( processingObject );
+                return result;
+            }
+        }
     }
 
     /* Print runtime FINGERPRINT — proves settings reached the pipeline */
@@ -2275,7 +2301,10 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         lookAssistApplied,
         receipt->exposure()
     );
-    if( levelsRecordAfterExport && result.success ) writeCdngLevelsRecord( outputRoot, baseName, levelsRecordText );
+    if( !levelsRecordCurrent && result.success && result.framesSkipped == 0
+     && !writeCdngLevelsRecord( outputRoot, baseName, levelsRecordText ) )
+        BatchLogger::err( QStringLiteral("[BATCH] WARNING %1: the RAW levels record could not be written; a later --resume restarts from cut-in\n")
+                              .arg( baseName ) );
 
     /* Clean up */
     freeMlvObject( mlvObject );
