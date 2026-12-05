@@ -53,6 +53,10 @@ struct GpuPresentSetupTiming
     double blur_check_ms = 0.0;
     double realloc_ms = 0.0;
     double sampling_ms = 0.0;
+    /* PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5 (r4 adversary pass 10 A1): this call allocated a fresh display or
+     * recon-source texture inside its realloc span (a staged pair adopted or a texture kept is not an allocation; the
+     * S/H blur texture is not a display texture). An allocation is never play-start cost (PlaybackSlipHistogram.h). */
+    bool texture_allocated = false;
     /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row 0: what the window's realloc branch did with the texture
      * slot ("kept", "realloc", "adopted", "discarded"; "none" outside GpuDisplayWindow), and this call's AMaZE-only
      * kernel / download time (the download includes the output texture's CUDA-GL register and map). */

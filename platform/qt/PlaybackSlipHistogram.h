@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <limits>
@@ -170,7 +171,81 @@ struct PresentSetupSample
     PresentTailSample tail;         // PLAYBACK-PRESENT-TAIL-TIMING-1
     bool tailKnown = false;         // a GpuDisplayWindow recon present reported its tail
     bool fullscreen = false;
+    int displayFrame = -1;          // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: this present's frame; -1 = unknown
+    bool textureAllocated = false;  // r5 (r4 pass 10 A1): GpuPresentSetupTiming::texture_allocated (never startup)
 };
+
+/*! PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: setup samples 1..kPresentSetupStartupSamples after the excluded first one
+ *  are STARTUP (play-start cost); later ones are STEADY. Evidence: in receipts 7291db15 and 08c74a5e (Bachelor CUDA
+ *  windowed s2) the AMaZE clock was still ramping through f1/f2 (f0 90.8 ms, f1 73.5 ms at about 209 MHz), and the
+ *  only setup over 50 ms (50.403 ms blur_upload) and the only interval over 100 ms (104.126 ms) sat on frame 1.
+ *  A sample is startup only when its display frame was MEASURED (displayFrame >= 0): an unknown frame is always
+ *  steady, so a missing frame can never hide a stall. The window counts MEASURED setups (presentSetupMeasured) over
+ *  the whole session: the first measured one is the allocation (the one the legacy counters exclude when it comes
+ *  first), the next kPresentSetupStartupSamples are startup. A present refused before its setup reports all-zero
+ *  setup keys and ran no setup: it takes no slot and is neither startup nor steady (r1 adversary passes 1-2).
+ *  r5 (r4 adversary pass 10 A1): a setup whose presenter allocated a fresh display or recon-source texture
+ *  (textureAllocated, GpuPresentSetupTiming::texture_allocated) is never startup: it keeps its ordinal and is steady. */
+inline constexpr int kPresentSetupStartupSamples = 4;
+
+/*! The resolution and range of a timed part in nanoseconds (see presentSetupEffectiveMs below). */
+inline constexpr long long kPresentSetupPartNsCap = 1000000000000000LL;   // 1e15 ns (11.6 days): no part or sum overflows
+
+/*! A finite ms value in whole nanoseconds, signed: rounded to the nearest ns and clamped to +-kPresentSetupPartNsCap. */
+inline long long presentSetupSignedNs( double ms )
+{
+    const double ns = ms * 1000000.0;
+    const double cap = static_cast<double>( kPresentSetupPartNsCap );
+    if( ns >= cap ) return kPresentSetupPartNsCap;
+    if( ns <= -cap ) return -kPresentSetupPartNsCap;
+    return std::llround( ns );
+}
+
+/*! One timed part in whole nanoseconds: a finite part above zero rounded to the nearest ns and capped at
+ *  kPresentSetupPartNsCap; a zero, negative or non-finite part timed nothing (0). */
+inline long long presentSetupPartNs( double partMs )
+{
+    if( !std::isfinite( partMs ) || !( partMs > 0.0 ) ) return 0;
+    const double partNs = partMs * 1000000.0;
+    return partNs >= static_cast<double>( kPresentSetupPartNsCap ) ? kPresentSetupPartNsCap : std::llround( partNs );
+}
+
+/*! r5 iteration 1 (r5 adversary pass 11 A5): the total was published: a finite total that is at least 1 ns at the
+ *  clock's resolution (one under half a ns rounds to 0 and was never published), or +inf. */
+inline bool presentSetupTotalPublished( double totalMs )
+{
+    return std::isfinite( totalMs ) ? presentSetupSignedNs( totalMs ) > 0 : totalMs > 0.0;
+}
+
+/*! A setup block ran when its total or any timed part is above zero. A present the viewport or window refused before
+ *  its setup leaves GpuPresentSetupTiming default (every part 0) and its texture timing's setup_ms 0; a setup that
+ *  ran but whose total a failed combine zeroed (r1 adversary pass 2 A3) still has its timed parts. The setup clock is
+ *  QElapsedTimer::nsecsElapsed (QPC-backed, ns resolution), so a setup that ran never reads exactly 0 everywhere.
+ *  r5 iteration 1 (pass 11 A5): "above zero" is at the clock's resolution: a value under half a ns timed nothing. */
+inline bool presentSetupMeasured( const PresentSetupSample &s )
+{
+    if( presentSetupTotalPublished( s.totalMs ) ) return true;
+    // r2 iteration 2 (r1 adversary pass 5 A5): a non-finite part timed nothing, so it never proves a block ran
+    for( const double partMs : s.partsMs )
+        if( presentSetupPartNs( partMs ) > 0 ) return true;
+    return false;
+}
+
+/*! r4 (r3 adversary pass 7 A2): the block got past its texture (re)allocation span (notePresentSetup's ordinal-1 gate
+ *  only; r4 iteration 2: an unreported block never takes ordinal 1, see noteUnreportedSetupBlock). Every presenter route (the viewport's
+ *  raw and AMaZE routes, the window's route) computes setupMs (published as setup_ms) and times the sampling part only
+ *  AFTER that span, so a block refused before it (a shader, LUT or LUT-readiness failure) has neither. r4 iteration 1
+ *  (pass 8 A1): the realloc part is NOT that proof: updateProcessingTexturesIfNeeded adds the blur allocation to it
+ *  before the LUT-readiness refusal. A failed handoff after the allocation keeps its sampling part. r5 iteration 1
+ *  (r5 adversary pass 11 A2): a confirmed fresh allocation (textureAllocated: the presenter created a texture with
+ *  storage) is itself that proof, even when its sampling part reads 0 and its total was never published. Every value
+ *  is read at the clock's ns resolution (pass 11 A5). */
+inline bool presentSetupReachedAllocation( const PresentSetupSample &s )
+{
+    if( s.textureAllocated ) return true;
+    if( std::isfinite( s.totalMs ) && presentSetupSignedNs( s.totalMs ) > 0 ) return true;
+    return presentSetupPartNs( s.partsMs[static_cast<size_t>( SetupPart::Sampling )] ) > 0;
+}
 
 /*! PLAYBACK-PRESENT-TAIL-TIMING-1: what the window before a setup block held. Pre-registered, first match wins
  *  (presentSetupBucket); None only when a session has no setup block after the first. r3 (B1): IdleUnmeasured is a
@@ -218,19 +293,61 @@ inline SetupBucket presentSetupBucket( const PresentSetupSample &s )
 }
 
 /*! The part that took the most of \a s: the largest timed part, or UNTIMED when what no part timed is larger.
- *  Ties go to the earlier part. */
+ *  Ties go to the earlier part. A non-finite part timed nothing: it is skipped, so a NaN part never wins by blocking
+ *  every compare (r2, r1 adversary pass 3 A5). r4 (r3 adversary pass 7 A1): the parts and the remainder are compared
+ *  in whole nanoseconds, the presenters' clock resolution, so two parts that each cover exactly 30000000 ns tie (and
+ *  the earlier one wins) even when their ms differences read 30 and 30.000000000000004 in doubles. */
 inline SetupPart presentSetupMaxPart( const PresentSetupSample &s )
 {
-    double timed = 0.0;
-    int best = 0;
+    long long timedNs = 0;   // at most 7 parts of at most the cap each: never overflows
+    long long bestNs = 0;
+    int best = -1;
     for( int i = 0; i < static_cast<int>( SetupPart::Untimed ); ++i )
     {
-        timed += s.partsMs[static_cast<size_t>( i )];
-        if( s.partsMs[static_cast<size_t>( i )] > s.partsMs[static_cast<size_t>( best )] ) best = i;
+        const double partMs = s.partsMs[static_cast<size_t>( i )];
+        if( !std::isfinite( partMs ) ) continue;
+        const long long partNs = presentSetupSignedNs( partMs );
+        timedNs += partNs;
+        if( best < 0 || partNs > bestNs )
+        {
+            best = i;
+            bestNs = partNs;
+        }
     }
-    const double untimed = s.totalMs - timed;
-    if( untimed > s.partsMs[static_cast<size_t>( best )] ) return SetupPart::Untimed;
+    if( best < 0 ) return SetupPart::Untimed;   // no part timed anything (r2 pass 4 A4: the base's answer for all -inf)
+    // a NaN or -inf total leaves no larger remainder; a +inf total does (both as the earlier floating rule read them)
+    if( std::isnan( s.totalMs ) ) return static_cast<SetupPart>( best );
+    if( std::isinf( s.totalMs ) ) return std::signbit( s.totalMs ) ? static_cast<SetupPart>( best ) : SetupPart::Untimed;
+    if( presentSetupSignedNs( s.totalMs ) - timedNs > bestNs ) return SetupPart::Untimed;
     return static_cast<SetupPart>( best );
+}
+
+/*! The setup's measured duration. A non-finite total is read exactly as it is; a published one (above zero) is read at
+ *  whole-ns resolution (r4 iteration 1, pass 8 A3: see the body). A total
+ *  of zero or below was never published: a failed texture handoff returns before it exports setup_ms while keeping the
+ *  parts it timed, so the block is then the sum of its finite timed parts, a lower bound (r2, r1 adversary pass 4
+ *  A2/A3). Only the unpublished total is replaced, so a published 50.0 never becomes 50.000000000000007 through a
+ *  floating sum of its parts (pass 5 A3). r3 (r2 adversary pass 6 A1): the parts are summed as integer nanoseconds,
+ *  the resolution of the presenters' clock (each part is a difference of nsecsElapsed() / 1e6 stamps), so parts that
+ *  cover exactly 50000000 ns read exactly 50.0 and never cross the strict 50 ms bar through a floating sum (Program
+ *  0.0016 + Lut 49.998400000000004 is 50.00000000000001 in doubles). */
+inline double presentSetupEffectiveMs( const PresentSetupSample &s )
+{
+    if( !std::isfinite( s.totalMs ) ) return s.totalMs;
+    // r4 iteration 1 (r4 adversary pass 8 A3): a published total is itself a difference of nsecsElapsed() / 1e6 stamps,
+    // so an exact 50000000 ns span can read 50.000000000000114. It is read at the clock's resolution: rounded to whole
+    // ns (exact totals such as 50.0 or 50.403 read back unchanged); a total at or past the cap is read as it is. A total
+    // that rounds to 0 ns (zero or below: never published) is replaced as before.
+    const long long publishedNs = presentSetupSignedNs( s.totalMs );
+    if( publishedNs > 0 )
+        return publishedNs >= kPresentSetupPartNsCap ? s.totalMs : static_cast<double>( publishedNs ) / 1000000.0;
+    long long timedNs = 0;   // saturating: every addend is at most the cap, so the sum never exceeds twice it
+    for( const double partMs : s.partsMs )
+        timedNs = std::min( kPresentSetupPartNsCap, timedNs + presentSetupPartNs( partMs ) );
+    const double timed = static_cast<double>( timedNs ) / 1000000.0;   // exact ns -> the correctly rounded ms
+    // r5 iteration 1 (r5 adversary pass 11 A5): a positive total under half a ns reads 0 ns, never its fractional value
+    if( s.totalMs > 0.0 ) return timed;
+    return timed > s.totalMs ? timed : s.totalMs;
 }
 
 /*! One presented frame, as notePlaybackSmokePresentedFrame sees it. Times are wall ms on the same
@@ -352,6 +469,14 @@ struct Summary
     double presentSetupMaxGuiBusyMs = -1.0;            // -1 when not known
     bool presentSetupMaxFullscreen = false;
     SetupBucket presentSetupMaxBucket = SetupBucket::None;
+    // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: where the setups over 50 ms fell. Invariant:
+    // presentSetupOver50 == presentSetupOver50Startup + presentSetupOver50Steady.
+    int presentSetupMaxFrame = -1;                           // the max-setup present's display frame; -1 = unknown/none
+    int presentSetupOver50Startup = 0;                       // over 50 ms on a startup sample (measured frame)
+    int presentSetupOver50Steady = 0;                        // over 50 ms on a steady sample (incl. unknown frame)
+    double presentSetupMaxSteadyMs = 0.0;                    // the largest steady setup; 0 when none
+    SetupPart presentSetupMaxSteadyPart = SetupPart::Count;  // of that present; Count = none
+    int presentSetupMaxSteadyFrame = -1;                     // of that present; -1 = none/unknown
     int lutRebuildsAfterFirst = 0;
     std::vector<std::pair<std::string, long long>> lutMissFields;   // group -> rebuilds, in first-seen order
     // HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 K1: the texture-present parts of the slip presents, per path
@@ -360,7 +485,17 @@ struct Summary
         textureGuiLateSlips {};
     std::array<playback_texture_split::PartSums, static_cast<int>( playback_texture_split::Path::Count )>
         textureAllSlips {};
+    // r2 (r1 adversary pass 3 A2): a MEASURED setup after the first supplied the max (a phantom never does)
+    bool presentSetupMaxKnown = false;
 };
+
+/*! present_setup_max_display: the max-setup present's display, or "none" when no measured setup after the first
+ *  supplied the max (no setup after the first, or only phantoms after it; r2, r1 adversary pass 3 A2). */
+inline const char *presentSetupMaxDisplayName( const Summary &s )
+{
+    if( s.presentSetupSamplesAfterFirst == 0 || !s.presentSetupMaxKnown ) return "none";
+    return s.presentSetupMaxFullscreen ? "fullscreen" : "windowed";
+}
 
 class SlipHistogram
 {
@@ -627,26 +762,97 @@ public:
         m_previousIntervalWasGap = intervalMs >= kGapIntervalMs;
     }
 
+    /*! PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (r1 adversary pass 4 A1): \a blocks setup blocks that RAN
+     *  but that no notePresentSetup reports: a presenter attempt whose snapshot a later presenter of the same present
+     *  replaced, or the setup of a present that showed nothing. They take startup-window ordinals (the window counts
+     *  measured setup blocks) and touch nothing else. Saturates like notePresentSetup; a count <= 0 is a no-op.
+     *  r5 iteration 1 (r5 adversary pass 11 A3): like the single-block wrapper, they never take ordinal 1 (the
+     *  allocation): before the first ordinal is taken the call is a no-op. */
+    void noteUnreportedSetupBlocks( int blocks )
+    {
+        if( m_setupMeasured == 0 ) return;
+        for( int i = 0; i < blocks && m_setupMeasured <= 1 + kPresentSetupStartupSamples; ++i ) ++m_setupMeasured;
+    }
+
+    /*! r4 (r3 adversary pass 7 A2): one unreported setup block \a s, as MainWindow sees it. A phantom (presentSetupMeasured
+     *  false) takes nothing. r4 iteration 2 (r4 adversary pass 9 A1): an unreported block NEVER takes ordinal 1. Ordinal 1
+     *  is the session's allocation, and no part timing proves an unreported block allocated (a pre-allocation AMaZE
+     *  failure, a blur realloc before a LUT refusal, or a pre-Play staged pair adopted and lost to a failed handoff all
+     *  look alike), so the first REPORTED setup keeps ordinal 1 and the legacy exclusion, exactly as the base excluded it.
+     *  Every block after ordinal 1 takes its ordinal as before (r2 pass 4 A1). */
+    void noteUnreportedSetupBlock( const PresentSetupSample &s )
+    {
+        if( !presentSetupMeasured( s ) || m_setupMeasured == 0 ) return;
+        noteUnreportedSetupBlocks( 1 );
+    }
+
     /*! PLAYBACK-GL-PRESENT-SETUP-STALL-1: one texture-present setup block (a present that ran a presenter). The
      *  session's first is its one-time allocation: kept apart as present_setup_first_ms, counted nowhere else. */
     void notePresentSetup( const PresentSetupSample &s )
     {
+        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: the startup window's ordinal counts MEASURED setups over the whole
+        // session, the excluded first included, so a phantom (a present refused before its setup) never takes a slot,
+        // even as the first (r1 adversary pass 2 A2). Ordinal 1 is the allocation; 2..1+kPresentSetupStartupSamples
+        // are startup. r2 (r1 adversary pass 3 A1): ordinal 1 is never startup, even when a phantom took the legacy
+        // exclusion (it is then counted steady: fail-closed). The ordinal saturates past the window (pass 3 A4), so it
+        // never overflows however long the session.
+        const bool measured = presentSetupMeasured( s );
+        // r4 iteration 1 (r4 adversary pass 8 A2): ordinal 1 is the allocation, so while it is free a measured setup that
+        // never got past the allocation (a refused present whose frame the RGB16 fallback showed) takes no ordinal. It is
+        // still the legacy first when it comes first; the allocating setup then takes ordinal 1, which is never startup
+        // (counted steady: fail-closed, as for a phantom first, r2 pass 3 A1).
+        if( measured && ( m_setupMeasured > 0 || presentSetupReachedAllocation( s ) )
+         && m_setupMeasured <= 1 + kPresentSetupStartupSamples )
+            ++m_setupMeasured;
         if( !m_setupFirstKnown )
         {
             m_setupFirstKnown = true;
-            m_setupFirstMs = s.totalMs;
+            m_setupFirstMs = presentSetupEffectiveMs( s );   // r2 iteration 2 (pass 5 A2): never below its timed parts
+            // r4 iteration 2 (r4 adversary pass 9 A1/A2): an unreported block never takes ordinal 1, so the first REPORTED
+            // setup is always the legacy exclusion, as in the base (this supersedes the r2 pass 5 A1 rule that counted it
+            // after an unreported block: no part timing proves that block was the allocation).
             return;
         }
-        ++m_setupSamples;
-        if( s.totalMs > kPresentSetupStallMs ) ++m_setupOver50;
-        if( m_setupSamples == 1 || s.totalMs > m_setupMaxMs )
+        ++m_setupSamples;   // every existing count keeps every sample, phantoms included, exactly as before
+        const int frame = s.displayFrame >= 0 ? s.displayFrame : -1;   // every negative frame is the unknown sentinel
+        // r2 iteration 1 (pass 4 A2): every count and max reads the setup's measured duration, never a total a failed
+        // handoff zeroed below its own timed parts. For a total at or above its parts (every healthy setup) it is the total.
+        const double setupMs = presentSetupEffectiveMs( s );
+        // Startup only for a measured setup with a finite total on a measured frame inside the window; an unknown frame
+        // or a non-finite total is never startup. A phantom is neither startup nor steady (it is never over 50 ms).
+        // r5 (r4 adversary pass 10 A1): a setup whose presenter allocated a fresh texture is never startup either. An
+        // allocation is not play-start cost: after an adopted staged pair (no allocation, ordinal 1) a later fresh
+        // allocation inside the window is steady. It still takes its ordinal, so the ordinals after it are unchanged.
+        const bool startup = measured && !s.textureAllocated && std::isfinite( setupMs ) && frame >= 0
+                          && m_setupMeasured >= 2 && m_setupMeasured <= 1 + kPresentSetupStartupSamples;
+        const bool steady = measured && !startup;
+        if( setupMs > kPresentSetupStallMs )   // > 50 implies measured, so the two counters sum to the total
         {
-            m_setupMaxMs = s.totalMs;
+            ++m_setupOver50;
+            if( startup ) ++m_setupOver50Startup;
+            else ++m_setupOver50Steady;
+        }
+        // The max-setup present is a measured one (a phantom never supplies it); a NaN max never blocks a later compare.
+        // For finite measured inputs this is the exact pre-card rule (the first one taken, then strictly greater).
+        if( measured
+            && ( !m_setupMaxKnown || setupMs > m_setupMaxMs || ( std::isnan( m_setupMaxMs ) && !std::isnan( setupMs ) ) ) )
+        {
+            m_setupMaxKnown = true;
+            m_setupMaxMs = setupMs;
             m_setupMaxPart = presentSetupMaxPart( s );
             m_setupMaxTail = s.tail;
             m_setupMaxGuiBusyMs = presentSetupGuiBusyMs( s );
             m_setupMaxFullscreen = s.fullscreen;
             m_setupMaxBucket = presentSetupBucket( s );
+            m_setupMaxFrame = frame;
+        }
+        // The steady max describes a steady setup with a finite total (a non-finite one is still counted over 50 above).
+        if( steady && std::isfinite( setupMs ) && ( !m_setupSteadyMaxKnown || setupMs > m_setupMaxSteadyMs ) )
+        {
+            m_setupSteadyMaxKnown = true;
+            m_setupMaxSteadyMs = setupMs;
+            m_setupMaxSteadyPart = presentSetupMaxPart( s );
+            m_setupMaxSteadyFrame = frame;
         }
         if( s.lutRebuilt )
         {
@@ -707,6 +913,13 @@ public:
         out.presentSetupMaxGuiBusyMs = m_setupMaxGuiBusyMs;
         out.presentSetupMaxFullscreen = m_setupMaxFullscreen;
         out.presentSetupMaxBucket = m_setupSamples > 0 ? m_setupMaxBucket : SetupBucket::None;
+        out.presentSetupMaxFrame = m_setupMaxKnown ? m_setupMaxFrame : -1;
+        out.presentSetupOver50Startup = m_setupOver50Startup;
+        out.presentSetupOver50Steady = m_setupOver50Steady;
+        out.presentSetupMaxSteadyMs = m_setupSteadyMaxKnown ? m_setupMaxSteadyMs : 0.0;
+        out.presentSetupMaxSteadyPart = m_setupSteadyMaxKnown ? m_setupMaxSteadyPart : SetupPart::Count;
+        out.presentSetupMaxSteadyFrame = m_setupSteadyMaxKnown ? m_setupMaxSteadyFrame : -1;
+        out.presentSetupMaxKnown = m_setupMaxKnown;
         out.lutRebuildsAfterFirst = m_lutRebuilds;
         out.lutMissFields = m_lutMissFields;
         out.advanceByPath = m_advanceByPath;
@@ -962,6 +1175,15 @@ private:
     double m_setupMaxGuiBusyMs = -1.0;
     bool m_setupMaxFullscreen = false;
     SetupBucket m_setupMaxBucket = SetupBucket::None;
+    int m_setupMaxFrame = -1;
+    int m_setupOver50Startup = 0;
+    int m_setupOver50Steady = 0;
+    bool m_setupMaxKnown = false;         // a measured setup after the first supplied the max
+    bool m_setupSteadyMaxKnown = false;   // a steady setup with a finite total supplied the steady max
+    int m_setupMeasured = 0;              // measured setups in the session, the first note included: the window's ordinal
+    double m_setupMaxSteadyMs = 0.0;
+    SetupPart m_setupMaxSteadyPart = SetupPart::Count;
+    int m_setupMaxSteadyFrame = -1;
     int m_lutRebuilds = 0;
     std::vector<std::pair<std::string, long long>> m_lutMissFields;
 

@@ -1443,6 +1443,9 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconTexture(
         m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
         m_textureIs16Bit = true;
         m_textureIsBayer16 = true;
+        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5: a fresh allocation is never startup (PlaybackSlipHistogram.h).
+        // r5 iteration 1 (r5 adversary pass 11 A1): only one that really created a texture with storage.
+        if ( m_texture->isCreated() && m_texture->isStorageAllocated() ) setupTiming.texture_allocated = true;
     }
     const double samplingStartMs = elapsedMs();
     setupTiming.realloc_ms += samplingStartMs - partStartMs;
@@ -1680,6 +1683,8 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
         m_textureIs16Bit = true;
         m_textureIsBayer16 = false;
         gpuPresentEventNoteTextureRealloc("viewport_rgba16_texture_realloc", width, height);
+        // r5: a fresh RGBA16 output allocation (iteration 1, pass 11 A1: one that really created a texture with storage)
+        if ( m_texture->isCreated() && m_texture->isStorageAllocated() ) setupTiming.texture_allocated = true;
     }
     if ( !m_gpuReconSourceTexture
       || m_gpuReconSourceTexture->width() != width
@@ -1693,6 +1698,9 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
         m_gpuReconSourceTexture->allocateStorage(QOpenGLTexture::Red, QOpenGLTexture::UInt16);
         m_gpuReconSourceTexture->setWrapMode(QOpenGLTexture::ClampToEdge);
         gpuPresentEventNoteTextureRealloc("viewport_r16_texture_realloc", width, height);
+        // r5: a fresh R16 source allocation (iteration 1, pass 11 A1: one that really created a texture with storage)
+        if ( m_gpuReconSourceTexture->isCreated() && m_gpuReconSourceTexture->isStorageAllocated() )
+            setupTiming.texture_allocated = true;
     }
     const double samplingStartMs = elapsedMs();
     setupTiming.realloc_ms += samplingStartMs - partStartMs;

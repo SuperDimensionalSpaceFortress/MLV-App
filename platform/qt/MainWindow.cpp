@@ -769,6 +769,44 @@ static QString telemetryStringValue( const QJsonObject &telemetry,
     return telemetry.value( QString::fromLatin1( key ) ).toString();
 }
 
+// PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1: a present's setup total and timed parts as stageTimingTelemetry
+// carries them (one reader for the presented frame and the present that showed nothing).
+static playback_slip::PresentSetupSample presentSetupSampleFromTelemetry( const QJsonObject &timing )
+{
+    using playback_slip::SetupPart;
+    playback_slip::PresentSetupSample s;
+    s.totalMs = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_ms" );
+    const auto part = [&s]( SetupPart p ) -> double & { return s.partsMs[static_cast<size_t>( p )]; };
+    part( SetupPart::Program ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_program_ms" );
+    part( SetupPart::Lut ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_lut_ms" );
+    part( SetupPart::BlurDrain ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_drain_ms" );
+    part( SetupPart::BlurUpload ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_upload_ms" );
+    part( SetupPart::BlurCheck ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_check_ms" );
+    part( SetupPart::Realloc ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_realloc_ms" );
+    part( SetupPart::Sampling ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_sampling_ms" );
+    // r5 (r4 adversary pass 10 A1): the presenter allocated a fresh texture (never startup)
+    s.textureAllocated = telemetryBoolValue( timing, "gpu_playback_recon_texture_present_setup_texture_allocated" );
+    return s;
+}
+
+// The same, straight from a presenter's setup snapshot and its setup_ms (before a later presenter replaces them).
+static playback_slip::PresentSetupSample presentSetupSampleFromTiming( const GpuPresentSetupTiming &st, double setupMs )
+{
+    using playback_slip::SetupPart;
+    playback_slip::PresentSetupSample s;
+    s.totalMs = setupMs;
+    const auto part = [&s]( SetupPart p ) -> double & { return s.partsMs[static_cast<size_t>( p )]; };
+    part( SetupPart::Program ) = st.program_ms;
+    part( SetupPart::Lut ) = st.lut_ms;
+    part( SetupPart::BlurDrain ) = st.blur_drain_ms;
+    part( SetupPart::BlurUpload ) = st.blur_upload_ms;
+    part( SetupPart::BlurCheck ) = st.blur_check_ms;
+    part( SetupPart::Realloc ) = st.realloc_ms;
+    part( SetupPart::Sampling ) = st.sampling_ms;
+    s.textureAllocated = st.texture_allocated;   // r5 (r4 adversary pass 10 A1)
+    return s;
+}
+
 static bool buildPostWbRawFloatFromRggbBayer16( const uint16_t *bayer16,
                                                 size_t bayerWords,
                                                 int width,
@@ -6574,6 +6612,12 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
          && !gpuWindowTexturePresentActive
          && !cpuAmazeSkippedForGpuTextureNoReadback )
         {
+            // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (pass 4 A1): the AMaZE attempt above ran its own setup
+            // block; the snapshot below replaces it, so the startup window counts it here (smoke sessions only). r4 (pass 7
+            // A2): an attempt that stopped before the texture allocation never takes the allocation's ordinal.
+            if( m_playbackSmokeActive && texturePresentSetupTimingKnown )
+                m_playbackSlipHistogram.noteUnreportedSetupBlock(
+                    presentSetupSampleFromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms ) );
             framePresentedByViewport =
                 GpuDisplayViewport::presentGpuPlaybackReconTexture(
                     ui->graphicsView,
@@ -6841,6 +6885,10 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 QStringLiteral("gpu_playback_recon_texture_present_setup_realloc_ms"), st.realloc_ms );
             readyFrame.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_setup_sampling_ms"), st.sampling_ms );
+            // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5: the presenter allocated a fresh texture (read back by
+            // presentSetupSampleFromTelemetry; an allocation is never startup)
+            readyFrame.stageTimingTelemetry.insert(
+                QStringLiteral("gpu_playback_recon_texture_present_setup_texture_allocated"), st.texture_allocated );
             readyFrame.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_setup_lut_rebuilt"), st.lut_rebuilt );
             readyFrame.stageTimingTelemetry.insert(
@@ -7527,6 +7575,11 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             && result.preparedImage.empty()
             && !( result.preparedBorrowedImage && result.preparedBorrowedImageSize > 0 );
         m_presentNothingDropCount.fetch_add( 1, std::memory_order_acq_rel );
+        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (pass 4 A1): a setup block that ran for a present that
+        // shows nothing never reaches notePresentSetup; the startup window still counts it (smoke sessions only).
+        if( m_playbackSmokeActive
+         && readyFrame.stageTimingTelemetry.contains( QStringLiteral("gpu_playback_recon_texture_present_setup_program_ms") ) )
+            m_playbackSlipHistogram.noteUnreportedSetupBlock( presentSetupSampleFromTelemetry( readyFrame.stageTimingTelemetry ) );
         logInteractionEvent(
             QStringLiteral("draw_frame_ready.present_nothing"),
             QStringLiteral("serial=%1 display_frame=%2 amaze_texture_candidate=%3 "
@@ -29731,19 +29784,7 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         if( timing.contains( QStringLiteral("gpu_playback_recon_texture_present_setup_program_ms") ) )
         {
             using playback_slip::SetupPart;
-            playback_slip::PresentSetupSample setupSample;
-            setupSample.totalMs = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_ms" );
-            const auto part = [&setupSample]( SetupPart p ) -> double &
-            {
-                return setupSample.partsMs[static_cast<size_t>( p )];
-            };
-            part( SetupPart::Program ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_program_ms" );
-            part( SetupPart::Lut ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_lut_ms" );
-            part( SetupPart::BlurDrain ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_drain_ms" );
-            part( SetupPart::BlurUpload ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_upload_ms" );
-            part( SetupPart::BlurCheck ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_check_ms" );
-            part( SetupPart::Realloc ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_realloc_ms" );
-            part( SetupPart::Sampling ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_sampling_ms" );
+            playback_slip::PresentSetupSample setupSample = presentSetupSampleFromTelemetry( timing );
             setupSample.lutRebuilt = telemetryBoolValue( timing, "gpu_playback_recon_texture_present_setup_lut_rebuilt" );
             const QByteArray lutMiss = timing.value(
                 QStringLiteral("gpu_playback_recon_texture_present_setup_lut_miss") ).toString().toLatin1();
@@ -29764,6 +29805,8 @@ void MainWindow::notePlaybackSmokePresentedFrame(
             setupSample.tail.runnerSleepMs = tail.runner_sleep_ms;
             setupSample.tail.runnerSleeps = tail.runner_sleeps;
             setupSample.fullscreen = isFullScreen();
+            // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: this same present's display frame (startup vs steady)
+            setupSample.displayFrame = slipSample.displayFrame;
             m_playbackSlipHistogram.notePresentSetup( setupSample );
         }
     }
@@ -33003,10 +33046,9 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                << QStringLiteral("present_setup_max_qt_paint_swaps=%1").arg( maxTail.qtPaintSwaps )
                << QStringLiteral("present_setup_max_qt_paint_swap_max_ms=%1").arg( maxTail.qtPaintSwapMaxMs, 0, 'f', 3 )
                << QStringLiteral("present_setup_max_grab_swaps=%1").arg( maxTail.grabSwaps )
+               // r2 (r1 adversary pass 3 A2): "none" also when only phantoms followed the first (no measured max)
                << QStringLiteral("present_setup_max_display=%1").arg(
-                      slip.presentSetupSamplesAfterFirst == 0 ? QStringLiteral("none")
-                      : slip.presentSetupMaxFullscreen       ? QStringLiteral("fullscreen")
-                                                             : QStringLiteral("windowed") )
+                      QLatin1String( playback_slip::presentSetupMaxDisplayName( slip ) ) )
                << QStringLiteral("present_setup_max_bucket=%1").arg(
                       QLatin1String( playback_slip::setupBucketName( slip.presentSetupMaxBucket ) ) )
                // r3 (B1): the window's yields, so a probe that saw none reads as such (gui_busy_ms is then -1)
@@ -33014,6 +33056,16 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                << QStringLiteral("present_setup_max_gui_idle_waits=%1").arg( maxTail.guiIdleWaits )
                << QStringLiteral("present_setup_max_runner_sleep_ms=%1").arg( maxTail.runnerSleepMs, 0, 'f', 3 )
                << QStringLiteral("present_setup_max_runner_sleeps=%1").arg( maxTail.runnerSleeps );
+        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: startup vs steady setups (appended; existing keys keep their order).
+        // present_setup_over_50ms == present_setup_over_50ms_startup + present_setup_over_50ms_steady.
+        fields << QStringLiteral("present_setup_max_frame=%1").arg( slip.presentSetupMaxFrame )
+               << QStringLiteral("present_setup_over_50ms_startup=%1").arg( slip.presentSetupOver50Startup )
+               << QStringLiteral("present_setup_over_50ms_steady=%1").arg( slip.presentSetupOver50Steady )
+               << QStringLiteral("present_setup_max_steady_ms=%1").arg( slip.presentSetupMaxSteadyMs, 0, 'f', 3 )
+               << QStringLiteral("present_setup_max_steady_part=%1").arg(
+                      QLatin1String( setupPartName( slip.presentSetupMaxSteadyPart ) ) )
+               << QStringLiteral("present_setup_max_steady_frame=%1").arg( slip.presentSetupMaxSteadyFrame )
+               << QStringLiteral("present_setup_startup_samples=%1").arg( playback_slip::kPresentSetupStartupSamples );
         qInfo().noquote() << fields.join( QLatin1Char(' ') );
         for( const SlipRecord &r : slip.slipLines )
         {
