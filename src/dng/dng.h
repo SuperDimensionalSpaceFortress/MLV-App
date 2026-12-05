@@ -202,6 +202,20 @@ int dngPublishedFinalOutcome(int number_same, int bytes_same, int attrs_same, in
 int dngFileTimesSame(long long a_mtime_sec, long long a_mtime_nsec, long long a_ctime_sec, long long a_ctime_nsec,
                      long long b_mtime_sec, long long b_mtime_nsec, long long b_ctime_sec, long long b_ctime_nsec,
                      int nsec_known);
+/* DNG-PUBLISH-RACE-HARDEN-1 r10 (Grok G8, hub ACK 7429209284): whether a file's times show that its VOLUME keeps them
+ * finer than a millisecond, any host. `nsec_known` (DNG_ST_NSEC_KNOWN) says only that the build reads nanoseconds; a
+ * Linux build reads 0 on vfat (2 s modification time) and whole hundredths of a second on exFAT (10 ms), so equal times
+ * there do not tell apart two files written in that window. Returns 1 only when the build reads nanoseconds and neither
+ * the modification nor the change time nanoseconds is a whole number of milliseconds (0 included), else 0. */
+int dngFileTimesProven(int nsec_known, long long mtime_nsec, long long ctime_nsec);
+/* DNG-PUBLISH-RACE-HARDEN-1 r10 (Grok G8): dngPublishedFinalOutcome with the per-writer proof, any host. Where the held
+ * file's times are not proven (dngFileTimesProven 0), the POSIX publication writes a random token at the end of the
+ * partial before the link or the no-replace rename, checks it on the final name, then truncates it off. `times_proven` is
+ * that answer, `token_same` 1 the final ends in this writer's token, 0 it does not, -1 no token was written or it cannot
+ * be read. A final without the token is never this file; with unproven times only one with the token (or the held file's
+ * number) is. Otherwise as dngPublishedFinalOutcome. Returns 0 this writer's file, 2 not shown to be. */
+int dngPublishedFinalProofOutcome(int number_same, int bytes_same, int attrs_same, int source_same, int times_proven,
+                                  int token_same);
 /* INAPP-BATCH-SPLIT-B-RUNNER-1 r7 (adversary c5d51302 A2), test-only: makes the next commits over an EXISTING final fail
  * at one step, so the fail-closed path can be shown on any host. 0 = off, 1 = opening the existing final fails,
  * 2 = a write into the existing final fails.

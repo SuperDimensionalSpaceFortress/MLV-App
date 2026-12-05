@@ -3206,6 +3206,22 @@ int dngFileTimesSame(long long a_mtime_sec, long long a_mtime_nsec, long long a_
     return 1;
 }
 
+/* r10 RED: the r9 behaviour, lifted out unchanged: the build-time switch decides, and no per-writer proof exists */
+int dngFileTimesProven(int nsec_known, long long mtime_nsec, long long ctime_nsec)
+{
+    (void)mtime_nsec;
+    (void)ctime_nsec;
+    return nsec_known;
+}
+
+int dngPublishedFinalProofOutcome(int number_same, int bytes_same, int attrs_same, int source_same, int times_proven,
+                                  int token_same)
+{
+    (void)times_proven;
+    (void)token_same;
+    return dngPublishedFinalOutcome(number_same, bytes_same, attrs_same, source_same);
+}
+
 /* the errno dngCommitPartial leaves with DNG_COMMIT_NO_ATOMIC_PUBLISH */
 #if defined(ENOTSUP)
 #define DNG_NO_ATOMIC_PUBLISH_ERRNO ENOTSUP

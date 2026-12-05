@@ -1620,6 +1620,71 @@ TEST(CdngSequenceExport, AForeignFileWithTheSameBytesInTheSameSecondIsNotThisFil
     }
 }
 
+/* r10 (Grok G8, hub ACK 7429209284): the same rename path on vfat, read by a Linux build (DNG_ST_NSEC_KNOWN 1). FAT keeps
+ * the modification time to 2 s, so the nanoseconds read 0 on both sides, and another process's file with this writer's
+ * bytes written in the same 2-second window reads the same times. Before r10 the build-time switch took those equal
+ * times as proof and the commit reported the foreign file as this writer's published frame. Now the times are not proven
+ * for the volume, so only the per-writer token (written into the partial, checked on the final name) can prove it, and
+ * the foreign file does not carry it. */
+TEST(CdngSequenceExport, AForeignFileWithTheSameBytesInTheSameTwoSecondsAndZeroNanosecondsIsNotThisFile)
+{
+    const long long second = 1764892800LL; /* even: one FAT 2-second step */
+    const int times = dngFileTimesSame(second, 0, second, 0, second, 0, second, 0, 1);
+    ASSERT_EQ(1, times); /* the times cannot tell the two files apart */
+    const int proven = dngFileTimesProven(1, 0, 0);
+    /* the foreign file under the final's name: same bytes, same attributes, no token (rename: source -1) */
+    ASSERT_EQ(2, dngPublishedFinalProofOutcome(0, 1, times, -1, proven, 0));
+    ASSERT_EQ(0, proven);
+    /* the token could not be read back: nothing proves this file either */
+    ASSERT_EQ(2, dngPublishedFinalProofOutcome(0, 1, times, -1, proven, -1));
+    /* exFAT: 10 ms times read as whole hundredths, not proven either */
+    ASSERT_EQ(0, dngFileTimesProven(1, 120000000LL, 450000000LL));
+    /* a build that reads only seconds proves nothing */
+    ASSERT_EQ(0, dngFileTimesProven(0, 123456789LL, 987654321LL));
+    /* controls: the writer's own file carries its token (fallback path); a fine-grained volume needs none
+     * (nanosecond path, the r9 rule); the held file's number alone still proves it */
+    ASSERT_EQ(0, dngPublishedFinalProofOutcome(0, 1, 1, -1, 0, 1));
+    ASSERT_EQ(1, dngFileTimesProven(1, 123456789LL, 987654321LL));
+    ASSERT_EQ(0, dngPublishedFinalProofOutcome(0, 1, 1, -1, 1, -1));
+    ASSERT_EQ(0, dngPublishedFinalProofOutcome(1, -1, -1, -1, 0, -1));
+    /* a final that does not end in the token is never this file, whatever else matches */
+    ASSERT_EQ(2, dngPublishedFinalProofOutcome(1, 1, 1, 1, 1, 0));
+}
+
+/* r10 (G8, FIX-ROUND-CLASS-SWEEP-1 item 4): both rules against an exact oracle over generated and exhaustive inputs. */
+TEST(CdngSequenceExport, WriterProofRulesMatchTheirOracle)
+{
+    for( int number = -1; number <= 1; ++number )
+        for( int bytes = -1; bytes <= 1; ++bytes )
+            for( int attrs = -1; attrs <= 1; ++attrs )
+                for( int source = -1; source <= 1; ++source )
+                    for( int proven = -1; proven <= 1; ++proven )
+                        for( int token = -1; token <= 1; ++token )
+                        {
+                            const bool ours = token != 0
+                                && ( number == 1
+                                     || ( bytes == 1 && attrs == 1 && source != 0 && ( proven == 1 || token == 1 ) ) );
+                            ASSERT_EQ(ours ? 0 : 2,
+                                      dngPublishedFinalProofOutcome(number, bytes, attrs, source, proven, token));
+                        }
+    /* nanoseconds: whole milliseconds (0, FAT; 10 ms steps, exFAT; 1 ms) and fine values, generated */
+    const long long picks[] = { 0LL, 1LL, 100LL, 999999LL, 1000000LL, 1000001LL, 10000000LL, 120000000LL,
+                                123456789LL, 999000000LL, 999999999LL };
+    const int n = (int)( sizeof(picks) / sizeof(picks[0]) );
+    unsigned long long seed = 0xD1B54A32D192ED03ULL;
+    for( int i = 0; i < 20000; ++i )
+    {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        const long long m = ( i % 2 ) ? (long long)( ( seed >> 11 ) % 1000000000ULL ) : picks[( seed >> 40 ) % (unsigned)n];
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        const long long c = ( i % 3 ) ? picks[( seed >> 40 ) % (unsigned)n] : (long long)( ( seed >> 11 ) % 1000000000ULL );
+        const int known = (int)( ( seed >> 7 ) & 1ULL );
+        /* oracle: exact integer division, a whole millisecond is a value with no remainder after 10^6 */
+        const bool oracle = known && ( m - ( m / 1000000LL ) * 1000000LL ) != 0 && ( c - ( c / 1000000LL ) * 1000000LL ) != 0;
+        ASSERT_EQ(oracle ? 1 : 0, dngFileTimesProven(known, m, c));
+    }
+}
+
 #ifndef Q_OS_WIN
 /* r7 (adversary 2c37cbc5 A1): stage 27 with the writer's own bytes (seam stage 31). Another process puts an independent
  * file holding the same "fresh frame" bytes under the partial's name right before the link, on a drive that gives the
