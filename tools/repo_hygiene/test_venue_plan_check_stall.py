@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -45,8 +46,8 @@ def q(value: object) -> str:
 
 # a fake child's head: its request (the waiter's), its stdout writer, and Say: one '<tick> <KIND> <payload>' line, with the tick now or the one given
 FAKE_HEAD = (
-    "param([string]$RequestPath)\n"
-    "$req = [IO.File]::ReadAllText($RequestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json\n"
+    "$n = [int]$env:MLV_VENUE_HASH_REQ_PARTS\n"
+    "$req = ConvertFrom-Json -InputObject (-join @(for ($k = 0; $k -lt $n; $k++) { [Environment]::GetEnvironmentVariable('MLV_VENUE_HASH_REQ_' + $k) }))\n"
     "$o = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), [Text.UTF8Encoding]::new($false)); $o.NewLine = \"`n\"; $o.AutoFlush = $true\n"
     "function Say([string]$k, [string]$p = '', $t = $null) { if ($null -eq $t) { $t = [Diagnostics.Stopwatch]::GetTimestamp() }; "
     "$o.WriteLine([string]$t + ' ' + $k + $(if ($p) { ' ' + $p } else { '' })) }\n"
@@ -701,8 +702,9 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertIn("packageZip " + NAMES["packageZip"] + " hashes to", r["artifactProblem"], both)
 
     def test_r8_p16_a6_a_request_of_any_path_length_reaches_the_child(self) -> None:
-        # A6: the request travels in a file, so an item path of 40 000 characters (past the 32 767-character command line) reaches the child whole. RED on 3652b5a4: the
-        # base64 request was a command-line argument and Process.Start failed ("The filename or extension is too long").
+        # A6: the request never travels on the command line, so an item path of 40 000 characters (past the 32 767-character command line, and past one environment
+        # variable: r9 splits it over two) reaches the child whole. RED on 3652b5a4: the base64 request was a command-line argument and Process.Start failed ("The filename
+        # or extension is too long").
         child = self.fake("Say READY; Say LINE ('LEN:' + ([string]$req.items[0].path).Length); Say END 1")
         out = self.run_ps(
             "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
@@ -722,17 +724,14 @@ class PlanCheckStallTests(unittest.TestCase):
 
     def test_r8_p16_a8_an_end_line_from_a_child_that_then_fails_is_never_an_answer(self) -> None:
         # A8, its input: READY, then the END line WITHOUT its line end, then exit 3 (EOF completes the line). An END answers only when the child then exits 0.
-        # RED on 3652b5a4: answered=True.
+        # RED on 3652b5a4: answered=True. (r9, A7: that refusal is worded 'noexit', since the END line was read.)
         out = self.direct("Say READY; $o.Write([string][Diagnostics.Stopwatch]::GetTimestamp() + ' END 0'); $o.Flush(); exit 3", 5, "30", 30,
                           tail="'ANSWERED=' + $r.answered + ' ERR=' + $r.error")
-        self.assertIn("ANSWERED=False ERR=the hash child ended without its END line (exit code 3", out, out)
+        self.assertIn("ANSWERED=False ERR=the hash child wrote its END line but did not then exit 0 before its end (exit code 3", out, out)
 
     def test_r8_p16_a9_the_child_refuses_a_request_with_no_item(self) -> None:
-        # A9, its input: a request with items []: the child FAILs (exit 1), never READY then END 0. RED on 3652b5a4: END 0, exit 0.
-        req = self.case / "empty-request.json"
-        req.write_text(json.dumps({"items": [], "endTs": 1000000000000000000, "stallTicks": 600000000, "minTicks": 0}), encoding="utf-8")
-        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(CHILD), "-RequestPath", str(req)], capture_output=True, text=True, timeout=60,
-                           stdin=subprocess.DEVNULL)
+        # A9, its input: a request with items []: the child FAILs (exit 1), never READY then END 0. RED on 3652b5a4: END 0, exit 0. (r9: the request is in its environment)
+        p = self.run_child({"items": [], "endTs": 1000000000000000000, "stallTicks": 600000000, "minTicks": 0})
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertRegex(p.stdout, r"(?m)^\d+ FAIL the request names no artifact to hash$")
         self.assertNotRegex(p.stdout, r"(?m)^\d+ END ")
@@ -747,18 +746,13 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertIn("ANSWERED=False ERR=no answer in ", out, out)
         self.assertIn("is never acted on", out, out)
 
-    def test_r8_p17_a2_the_request_file_never_follows_tmp_and_a_non_local_root_starts_nothing(self) -> None:
+    def test_r8_p17_a2_the_request_never_follows_tmp(self) -> None:
         # A2, its input: %TMP% / %TEMP% name another place (here a folder that does not exist: GetTempPath follows them, and the d7dc2649 write failed there; a share would
-        # block it). The request lives under LocalApplicationData on a fixed drive, so the healthy hash is STAGED. And a request root that is not on a fixed local drive
-        # starts nothing: a typed refusal, and a fake child that would leave a marker leaves none.
+        # block it). The healthy hash is STAGED. (r9: the request is in the child's environment, so no folder is involved at all: test_r9_p18_a3_a4_...)
         share = self.stage("p17-a2", zip_mib=1)
         out = self.manifest(share, "-TimeoutSec 30 -ArtifactTimeoutSec 120 -ArtifactStallSec 5",
                             f"$env:TMP = {q(self.case / 'no-such-tmp' / 'x')}; $env:TEMP = $env:TMP\n", "'STATE=' + $r.state + ' PROBLEM=[' + $r.artifactProblem + '] ERR=' + $r.error")
         self.assertIn("STATE=STAGED PROBLEM=[] ERR=", out, out)
-        marker = self.case / "launched-a2.marker"
-        out = self.direct(f"[IO.File]::WriteAllText({q(marker)}, 'x'); Say READY; Say END 0", 5, "30", 30, seams="$script:VenueTestRequestRoot = '\\\\localhost\\c$\\venue-hash'",
-                          tail=f"'ANSWERED=' + $r.answered + ' LAUNCHED=' + (Test-Path -LiteralPath {q(marker)}) + ' PROOF=' + $r.killProof + ' ERR=' + $r.error")
-        self.assertIn("ANSWERED=False LAUNCHED=False PROOF=none ERR=the hash child's request has no local folder", out, out)
 
     def test_r8_p17_a3_a_kill_names_how_far_its_proof_reaches(self) -> None:
         # A3 (minor): without the runner's job proof, killConfirmed covers the child's live parent chain only, and the result says so (killProof=tree); with it, 'job'
@@ -766,6 +760,125 @@ class PlanCheckStallTests(unittest.TestCase):
         out = self.direct("Say READY; Say FILE 'exe a.exe'; [Threading.Thread]::Sleep(60000)", 1, "30", 30, seams="$script:VenueBoundedJobType = $false",
                           tail="'STALLED=' + [bool]$r.stalled + ' KILLED=' + $r.killConfirmed + ' PROOF=' + $r.killProof")
         self.assertIn("STALLED=True KILLED=True PROOF=tree", out, out)
+
+    # ---- r9 (pass 18, adversary-d0956e70.json A1-A8 plus A10/A13), RED on d0956e70 where noted ----
+
+    JOB_SEAMS = ("[void](Initialize-VenueBoundedJobType); $w = [Diagnostics.Stopwatch]::StartNew(); while (-not (Test-VenueBoundedJobReady) -and $w.Elapsed.TotalSeconds -lt 120) "
+                 "{ [Threading.Thread]::Sleep(250) }; $script:JobReadyForTest = [bool](Test-VenueBoundedJobReady); ")
+
+    @staticmethod
+    def request_env(req: dict) -> dict[str, str]:
+        # the child's request in its environment (r9): the compact JSON in parts of at most 30 000 characters, MLV_VENUE_HASH_REQ_0..n-1, n in MLV_VENUE_HASH_REQ_PARTS
+        text = json.dumps(req, separators=(",", ":"))
+        parts = [text[i:i + 30000] for i in range(0, len(text), 30000)] or [""]
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("MLV_VENUE_HASH_REQ")}
+        env["MLV_VENUE_HASH_REQ_PARTS"] = str(len(parts))
+        for i, part in enumerate(parts):
+            env[f"MLV_VENUE_HASH_REQ_{i}"] = part
+        return env
+
+    def run_child(self, req: dict | None = None, raw: str | None = None) -> subprocess.CompletedProcess:
+        # the REAL child, started directly with a request (or a raw JSON text) in its environment
+        env = self.request_env(req or {})
+        if raw is not None:
+            env["MLV_VENUE_HASH_REQ_PARTS"] = "1"
+            env["MLV_VENUE_HASH_REQ_0"] = raw
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(CHILD)], capture_output=True, text=True, timeout=60,
+                              stdin=subprocess.DEVNULL, env=env)
+
+    def test_r9_p18_a1_a_child_that_ran_and_then_failed_its_stream_setup_is_confirmed_by_its_job(self) -> None:
+        # A1, its input: the job path, CreateProcessW, assignment and resume succeed, then the first DvNewPipeStream throws (the runner's own fault seam). The child RAN, so
+        # its kill is proved by its job (terminated and read empty), never 'none'. RED on d0956e70: the throw reached the catch with $proc unset (killProof=none).
+        out = self.direct("Say READY; [Threading.Thread]::Sleep(60000)", 5, "30", 30,
+                          seams=self.JOB_SEAMS + "& $script:VenueDvRunner { $script:DvNewPipeStream = { param([IntPtr]$h) throw [IO.IOException]::new('pipe setup failed') } }",
+                          tail="$jr = & (Get-Module VenueChain) { $script:JobReadyForTest }\n"
+                               "'JOB=' + $jr + ' ANSWERED=' + $r.answered + ' KILLED=' + $r.killConfirmed + ' PROOF=' + $r.killProof + ' ERR=' + $r.error")
+        self.assertIn("JOB=True ANSWERED=False KILLED=True PROOF=job ERR=", out, out)
+        self.assertIn("DV_GIT_STREAM_FAILED", out, out)
+
+    def test_r9_p18_a2_a_native_start_failure_after_creation_stays_a_refusal_and_starts_nothing_else(self) -> None:
+        # A2, its input: CreateProcessW succeeds and AssignProcessToJobObject returns false (the runner's fault + skip seams: the child is genuinely outside the job). The
+        # typed failure is the refusal: no second Process.Start (a fake child that would leave a marker leaves none), and with no job to read the kill is not confirmed.
+        # RED on d0956e70: the fallback started the child again and answered.
+        marker = self.case / "launched-p18-a2.marker"
+        out = self.direct(f"[IO.File]::WriteAllText({q(marker)}, 'x'); Say READY; Say END 0", 5, "30", 30,
+                          seams=self.JOB_SEAMS + "& $script:VenueDvRunner { $script:DvNativeFault['AssignProcessToJobObject'] = $false; $script:DvNativeSkipCall['AssignProcessToJobObject'] = $true }",
+                          tail=f"[Threading.Thread]::Sleep(1500)\n'ANSWERED=' + $r.answered + ' LAUNCHED=' + (Test-Path -LiteralPath {q(marker)}) + ' KILLED=' + $r.killConfirmed + "
+                               "' PROOF=' + $r.killProof + ' ERR=' + $r.error")
+        self.assertIn("ANSWERED=False LAUNCHED=False KILLED=False PROOF=unproven ERR=", out, out)
+        self.assertIn("DV_GIT_JOB_ASSIGN_FAILED", out, out)
+
+    def test_r9_p18_a3_a4_the_request_travels_in_the_childs_environment_and_no_file_is_written(self) -> None:
+        # A3/A4: the request file's folder could resolve to a share through a reparse point (A3) and its delete could fail unseen (A4). r9 writes no file: the request is
+        # in the child's environment (process memory). A request root that is not local no longer matters (d0956e70 refused it: RED), and the waiter's body names no
+        # file or folder call at all.
+        out = self.direct("Say READY; Say LINE ('ITEMS:' + @($req.items).Count); Say END 1", 5, "30", 30, seams="$script:VenueTestRequestRoot = '\\\\localhost\\c$\\venue-hash'",
+                          tail="'ANSWERED=' + $r.answered + ' VALUE=[' + ($r.value -join ',') + '] ERR=' + $r.error")
+        self.assertIn("ANSWERED=True VALUE=[ITEMS:1] ERR=", out, out)
+        text = MODULE.read_text(encoding="utf-8")
+        start = text.index("function Invoke-VenueArtifactHashChild {")
+        body = text[start:text.index("\nfunction ", start + 10)]
+        for call in ("[IO.File]::", "[IO.Directory]::", "GetTempPath", "LocalApplicationData"):
+            self.assertNotIn(call, body, call)
+        self.assertNotIn("ReadAllText", CHILD.read_text(encoding="utf-8"))
+
+    def test_r9_p18_a5_a_child_started_after_its_end_issues_no_artifact_io(self) -> None:
+        # A5 (launch sibling): a child whose start was delayed past its end reads its request from memory and checks the end before its first lookup, so it HALTs with no
+        # lookup, open or read. RED on d0956e70: the child had no environment request (it read a file first, before any deadline check).
+        art = self.case / "a.exe"
+        art.write_bytes(b"abc")
+        log = self.case / "open-p18-a5.log"
+        p = self.run_child({"items": [{"label": "exe", "name": "a.exe", "path": str(art), "sha": "0" * 64, "floor": True}], "endTs": 1, "stallTicks": 10**12, "minTicks": 0,
+                            "startDelayMs": 0, "chunkDelayMs": 0, "openLogPath": str(log), "parkFile": "", "parkNth": 1, "parkMs": 0, "parkLateMs": 0})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertRegex(p.stdout, r"\A\d+ READY\n\d+ HALT\n\Z")
+        self.assertFalse(log.exists(), p.stdout)
+
+    def test_r9_p18_a6_a_pause_inside_a_narrow_end_sample_never_moves_the_end(self) -> None:
+        # A6: the end is the clock's own start + EndSec, exactly. The waiter is paused 45 ms (under d0956e70's 50 ms retry width) inside its sample of the clock; the child
+        # reports the end it was handed and the test reads the clock's own start (its _startTimeStamp less _elapsed). RED on d0956e70: the end came about 45 ms early.
+        out = self.direct("Say READY; Say LINE ('END_TS:' + [string]$req.endTs); Say END 1", 30, "20.0", 30, seams="$script:VenueTestEndSampleDelayMs = 45",
+                          tail="$bf = [Reflection.BindingFlags]'NonPublic,Instance'\n"
+                               "$st = [long][Diagnostics.Stopwatch].GetField('_startTimeStamp', $bf).GetValue($clock) - [long][Diagnostics.Stopwatch].GetField('_elapsed', $bf).GetValue($clock)\n"
+                               "$want = $st + [long][Math]::Floor(20.0 * [double][Diagnostics.Stopwatch]::Frequency)\n"
+                               "$got = [long](@($r.value | Where-Object { $_ -like 'END_TS:*' })[0] -replace '^END_TS:', '')\n"
+                               "'ANSWERED=' + $r.answered + ' DIFF=' + ($got - $want)")
+        self.assertIn("ANSWERED=True DIFF=0", out, out)
+
+    def test_r9_p18_a7_a_sub_millisecond_remainder_still_observes_the_childs_exit(self) -> None:
+        # A7, its input: END received, the child's zero exit already signalled, and 0.6 ms left when the exit wait is sized (the seam VenueTestExitLeftMs sets that remainder).
+        # A positive remainder is waited for, rounded up, so the sound END answers. RED on d0956e70 plus that seam line: the >= 1 ms gate skipped the wait (partial).
+        out = self.direct("Say READY; Say END 0; exit 0", 30, "30", 30, seams="$script:VenueTestPreWaitDelayMs = 1500; $script:VenueTestExitLeftMs = 0.6",
+                          tail="'ANSWERED=' + $r.answered + ' ERR=' + $r.error")
+        self.assertIn("ANSWERED=True ERR=", out, out)
+
+    def test_r9_p18_a8_a_stall_before_the_childs_eof_keeps_its_typed_refusal(self) -> None:
+        # A8, its input: stall 1 s, end 30 s, the waiter away 5 s; the child sends MISSING and the exe's FILE line, then 2.5 s with nothing and exits 3. The EOF ends
+        # the drain, but the interval after the exe's line expired first (before the end), so the stall wins with its typed line. RED on d0956e70: partial.
+        out = self.direct("Say READY; Say LINE MISSING:packageZip:z.zip; Say FILE 'exe a.exe'; [Threading.Thread]::Sleep(2500); exit 3", 1, "30", 30,
+                          seams="$script:VenueTestPreWaitDelayMs = 5000",
+                          tail="'STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] PARTIAL=[' + (@($r.partial) -join ',') + ']'")
+        self.assertIn("STALLED=True ON=[exe a.exe] PARTIAL=[MISSING:packageZip:z.zip]", out, out)
+
+    def test_r9_p18_a10_the_child_refuses_a_request_that_is_not_its_exact_shape(self) -> None:
+        # A10 (minor): a root array, a string tick, a null or absent item list: each is a FAIL (exit 1), never READY then END. RED on d0956e70: no environment request.
+        item = {"label": "exe", "name": "a.exe", "path": "C:\\fixture\\a.exe", "sha": "0" * 64, "floor": True}
+        good = {"items": [item], "endTs": 10**18, "stallTicks": 600000000, "minTicks": 0}
+        for name, raw in (("root-array", json.dumps([good])), ("string-tick", json.dumps({**good, "endTs": "1000000000000000000"})),
+                          ("null-items", json.dumps({**good, "items": None})), ("no-items", json.dumps({k: v for k, v in good.items() if k != "items"})),
+                          ("object-items", json.dumps({**good, "items": item}))):
+            p = self.run_child(raw=raw)
+            self.assertEqual(p.returncode, 1, name + ": " + p.stdout + p.stderr)
+            self.assertRegex(p.stdout, r"(?m)^\d+ FAIL the request is not ", name)
+            self.assertNotRegex(p.stdout, r"(?m)^\d+ END ", name)
+
+    def test_r9_p18_a13_an_end_too_far_to_count_in_ticks_is_a_usage_refusal(self) -> None:
+        # A13 (minor): -EndSec 1e20 is finite but its tick count is past Int64; it is refused as usage before anything starts. RED on d0956e70: an InvalidCast throw.
+        out = self.run_ps(
+            "$clock = [Diagnostics.Stopwatch]::StartNew(); $items = @(@{ label = 'exe'; name = 'a.exe'; path = 'x'; sha = 'y' })\n"
+            "$a = try { & (Get-Module VenueChain) { param($c, $i) Invoke-VenueArtifactHashChild -Items $i -Clock $c -EndSec 1e20 -StallSec 1 } $clock $items; 'ACCEPTED' } catch { 'REFUSED ' + $_.Exception.Message }\n"
+            "'HUGE=' + $a")
+        self.assertIn("HUGE=REFUSED VENUE_BOUNDED_READ_USAGE", out, out)
 
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
@@ -797,8 +910,9 @@ class PlanCheckWiringTests(unittest.TestCase):
         self.assertIn("$psi.ArgumentList.Add(", body)
         self.assertIn("Join-Path $PSScriptRoot 'VenueArtifactHashChild.ps1'", body)
         self.assertIn("$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true", body)
-        # r8 fix 1 (adversary-3652b5a4.json A1/A6): the request travels as a file path argument; the tree kill is unconditional, confirmed, and repeated in finally
-        self.assertIn("'-RequestPath', $reqPath", body)
+        # r8 fix 1 (adversary-3652b5a4.json A1/A6): the tree kill is unconditional, confirmed, and repeated in finally; r9 (A3/A4): the request is in the child's environment
+        self.assertIn("$psi.Environment['MLV_VENUE_HASH_REQ_PARTS'] = [string]$reqParts", body)
+        self.assertNotIn("-RequestPath", body)
         self.assertIn("try { $proc.Kill($true) } catch { $err = $true }", body)
         self.assertIn("Start-DvGitInJob -Native $n -Job $j -Psi $s -BeforeResume $b", body)
         self.assertRegex(body, r"\} finally \{\s*(?:#[^\n]*\n\s*)*\[void\]\(& \$kill\)")

@@ -17,19 +17,40 @@ operation starts:
 The waiter is the only judge, by the ticks; HALT is the child's own reading of the SAME integers (stallTicks, endTs), so it never contradicts the waiter.
 -ArtifactMinSec (minTicks) is checked with one counter read, the last thing before each file, lookup and open (floor = the item has a deadline: the three artifacts; the
 manifest re-read has none), as the in-process probe checks it.
-The request (-RequestPath: a UTF-8 JSON file the waiter wrote before the launch and deletes after it; r8 fix 1, adversary-3652b5a4.json A6: a file, so no path length reaches
-the command line) carries items [{label, name, path, sha, floor}], endTs, stallTicks and minTicks (counter ticks, integers), startDelayMs (-TestArtifactDelayMs) and the
-test-only seams chunkDelayMs, openLogPath, parkFile, parkNth, parkMs and parkLateMs (production passes 0 / '').
+The request is one compact JSON object in this process's ENVIRONMENT (r9, adversary-d0956e70.json A3/A4: r8's request file could resolve to a share and outlive the
+call; r8 fix 1, adversary-3652b5a4.json A6: never on the command line, so no path length reaches it): its parts, in order, are MLV_VENUE_HASH_REQ_0 .. _<n-1>, and n is
+MLV_VENUE_HASH_REQ_PARTS. Reading it is no I/O, so the child's first file operation is preceded by its first deadline check (r9, A5: a child started after its end HALTs
+with no lookup). It carries items [{label, name, path, sha, floor}], endTs, stallTicks and minTicks (counter ticks, integers), startDelayMs (-TestArtifactDelayMs) and the
+test-only seams chunkDelayMs, openLogPath, parkFile, parkNth, parkMs and parkLateMs (production passes 0 / ''). r9 (A10): a request that is not exactly that shape (a root
+array, a tick that is not a JSON integer, items that are not a non-empty list of objects with four non-empty strings and a Boolean floor) is a FAIL, never a hash.
 #>
-param([Parameter(Mandatory)][string]$RequestPath)
 $ErrorActionPreference = 'Stop'
-$req = [IO.File]::ReadAllText($RequestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
-$endTs = [long]$req.endTs
-$stallTicks = [long]$req.stallTicks
-$minTicks = [long]$req.minTicks
 $out = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), [Text.UTF8Encoding]::new($false))
 $out.NewLine = "`n"
 $out.AutoFlush = $true
+try {
+    $parts = 0
+    if (-not [int]::TryParse([string]$env:MLV_VENUE_HASH_REQ_PARTS, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$parts) -or $parts -lt 1) {
+        throw 'the request is not in this process environment (MLV_VENUE_HASH_REQ_PARTS)'
+    }
+    $req = ConvertFrom-Json -NoEnumerate -InputObject (-join @(for ($k = 0; $k -lt $parts; $k++) { [Environment]::GetEnvironmentVariable('MLV_VENUE_HASH_REQ_' + $k) }))
+    if ($req -isnot [Management.Automation.PSCustomObject]) { throw 'the request is not one JSON object' }
+    foreach ($f in 'endTs', 'stallTicks', 'minTicks') { if ($req.$f -isnot [long] -and $req.$f -isnot [int]) { throw "the request is not well formed: $f is not a JSON integer" } }
+    if ($req.items -isnot [object[]]) { throw 'the request is not well formed: items is not a list' }
+    foreach ($i in $req.items) {
+        if ($i -isnot [Management.Automation.PSCustomObject]) { throw 'the request is not well formed: an item is not an object' }
+        foreach ($f in 'label', 'name', 'path') { if ($i.$f -isnot [string] -or -not $i.$f) { throw "the request is not well formed: an item's $f is not a non-empty string" } }
+        # the claimed digest is compared, never trusted, so any string is taken (an empty claim is a MISMATCH, as the in-process probe reports it)
+        if ($i.sha -isnot [string]) { throw "the request is not well formed: an item's sha is not a string" }
+        if ($i.floor -isnot [bool]) { throw "the request is not well formed: an item's floor is not a Boolean" }
+    }
+} catch {
+    $out.WriteLine([string][Diagnostics.Stopwatch]::GetTimestamp() + ' FAIL ' + (([string]$_.Exception.Message) -replace '[\r\n]+', ' '))
+    exit 1
+}
+$endTs = [long]$req.endTs
+$stallTicks = [long]$req.stallTicks
+$minTicks = [long]$req.minTicks
 $script:last = [long]0
 $script:typedN = 0
 $script:parkSeen = 0
