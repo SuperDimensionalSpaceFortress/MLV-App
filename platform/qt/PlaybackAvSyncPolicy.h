@@ -133,6 +133,15 @@ inline double withCatchUp( double requestFrames, double catchUpFrames, double ma
     return requestFrames + ( catchUpFrames < room ? catchUpFrames : room );
 }
 
+/*! The share of a tick's granted advance past its own request: the catch-up the guard actually let through. Below
+ *  kAppliedEpsilonFrames it is the rounding residue of position arithmetic (adversary A6 on 2e678116), not a catch-up. */
+inline constexpr double kAppliedEpsilonFrames = 1e-6;
+inline double appliedCatchUpFrames( double grantedFrames, double requestFrames )
+{
+    const double applied = grantedFrames - requestFrames;
+    return std::isfinite( applied ) && applied > kAppliedEpsilonFrames ? applied : 0.0;
+}
+
 enum class Action { None, CatchUpVideo, ResyncAudio, Suppressed };
 enum class Cause { None, QualityChange, Stall, Warmup, Underpace, AudioBehind, Ineffective };
 
@@ -242,11 +251,14 @@ public:
         {
             if( displayFrame >= m_settleFrame )
             {
-                // Took effect unless the drift still GREW by half a frame or more since it was asked for (the count was
-                // raised then). Under a sustained render latency of L frames the pace guard (one frame of carry, the
-                // startup wait not owed) floors the picture at about L - 1 frames behind: a catch-up that holds the line
-                // there did its job, and an audio resync would only restart the same floor.
-                if( drift < m_settleIssueDriftMs + 0.5 * periodMs ) m_ineffective = 0;
+                // Took effect when the drift did not grow by half a frame since it was asked for AND the landing is
+                // within T plus one period (the count was raised when it was asked for). Under a sustained render
+                // latency of 2 frames (half fps) the pace guard (one frame of carry, the startup wait not owed) floors
+                // the picture at about 1 frame behind plus 1 of truncation: a catch-up holding that line did its job
+                // and an audio resync would only rebuild the floor. A landing further out (adversary A1 on 2e678116:
+                // a stall longer than kMaxCatchUpMs left 920 ms the guard had already forfeited) is not repaid by more
+                // catch-ups: three of those escalate to an audio resync.
+                if( drift < m_settleIssueDriftMs + 0.5 * periodMs && drift < t + periodMs ) m_ineffective = 0;
                 m_settling = false;
             }
             else if( nowMs - m_settleAppliedMs >= kSettleTimeoutFrames * periodMs )

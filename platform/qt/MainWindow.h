@@ -1295,7 +1295,8 @@ private:
     uint64_t m_avSyncSuppressed = 0;
     double m_avSyncMaxAbsDriftMs = 0.0;   // since the smoke start (reset there)
     double m_avSyncLastDriftMs = 0.0;
-    bool m_avSyncResyncRequested = false;   // a ResyncAudio is waiting for the consumer (booked where it is applied)
+    bool m_avSyncResyncRequested = false;   // a ResyncAudio is waiting for the consumer
+    quint64 m_avSyncResyncAwaitTicket = 0;  // the audio sync ticket an A/V resync posted, booked once it lands
     /* PLAYBACK-HFR-CONFORM-DEFAULT-1: high-frame-rate clips play at a lower conform rate. */
     bool m_conformEnabled = playback_conform::kDefaultEnabled;
     // The persisted value. m_conformEnabled is the effective one (MLVAPP_PLAYBACK_CONFORM may override

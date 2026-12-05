@@ -233,17 +233,18 @@ public:
             if( !opened ) return report;
         }
 
-        if( !stillCurrent() )
-        {
-            report.sink = "stale";
-            return report;
-        }
         const double handoverMs = m_sink.nowMs();
         const double sinceMs = handoverMs - presentMs;
         const double servedMs = m_sink.servedMs();
         const double processedMs = m_sink.processedMs();
         const double latencyMs = outputLatencyMs( servedMs, processedMs, m_hostBufferMs );
         const double contentMs = handoverContentMs( frame, sinceMs, latencyMs, m_fps );
+        // adversary A4 on 2e678116: asked as the LAST step before the gate opens (no sink call in between)
+        if( !stillCurrent() )
+        {
+            report.sink = "stale";
+            return report;
+        }
         m_sink.handOver( contentMs );
         m_playing = true;
 

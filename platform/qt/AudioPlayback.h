@@ -61,6 +61,10 @@ public:
     void noteLegacyStart( int syncFrame, int displayFrame );
     void clearStartReport( void );
     StartReport startReport( void ) const;
+    /*! PLAYBACK-AV-SYNC-CONTINUOUS-1: any thread. The newest syncAndPlay() posted (0: none yet), and the newest whose
+     *  content the audio thread handed over. Equal and non-zero: the audio plays from the last anchor the GUI posted. */
+    quint64 lastPostedSyncTicket( void ) const { return m_syncPostedTicket.load(); }
+    quint64 lastLandedSyncTicket( void ) const { return m_syncLandedTicket.load(); }
 
 private:
     void initEngineFromBytes( const QByteArray &audio, uint32_t sampleRate, uint16_t channels, double frameRate );
@@ -100,6 +104,8 @@ private:
     std::unique_ptr<playback_audio_start::StartEngine> m_pEngine;
     QTimer *m_pHoldTimer = nullptr;                     // suspends a held sink after kAudioHeldRunningMs
     std::atomic<quint64> m_prepareTicket { 0 };         // GUI thread bumps it per prepare(); only the newest runs
+    std::atomic<quint64> m_syncPostedTicket { 0 };      // PLAYBACK-AV-SYNC-CONTINUOUS-1: GUI thread, per syncAndPlay()
+    std::atomic<quint64> m_syncLandedTicket { 0 };      // audio thread: the newest ticket whose content was handed over
     playback_audio_start::SessionStamp m_session;      // stop() invalidates syncs posted before it
     mutable QMutex m_reportMutex;
     StartReport m_report;

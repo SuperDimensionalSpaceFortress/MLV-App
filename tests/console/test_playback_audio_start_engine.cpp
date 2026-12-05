@@ -254,6 +254,31 @@ TEST(PlaybackAudioStartEngine, AStopPostedDuringTheReopenWinsTheHandover)
     ASSERT_TRUE(liveEngine.isPlaying());
 }
 
+TEST(PlaybackAudioStartEngine, AStopPostedAfterTheLatencyReadStillWinsTheHandover)
+{
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A4 on 2e678116): the stop lands while the engine reads the sink's
+    // latency, after the reopen: the session is asked as the last step before the gate opens
+    struct StopDuringLatencyRead : public SimulatedSink
+    {
+        bool *current = nullptr;
+        double processedMs() override
+        {
+            if( current ) *current = false;
+            return SimulatedSink::processedMs();
+        }
+    };
+    bool current = true;
+    StopDuringLatencyRead sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    sink.current = &current;   // armed only for the sync's own latency read
+    const StartReport report = engine.sync(48, sink.clock, [&]() { return current; });
+    ASSERT_EQ(std::string("stale"), std::string(report.sink));
+    ASSERT_FALSE(engine.isPlaying());
+}
+
 TEST(PlaybackAudioStartEngine, AResumeAboveTheSlackReanchorsAtAnyFrame)
 {
     // fable's catalogue row: a prepared resume_lag above the slack must still land within the slack

@@ -460,7 +460,14 @@ void AudioPlayback::armHoldTimer()
 void AudioPlayback::syncAndPlay( int frame, double presentWallMs )
 {
     const quint64 session = m_session.current();
-    post( [this, frame, presentWallMs, session]() { syncAndPlayNow( frame, presentWallMs, session ); } );
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A2/A3 on 2e678116): every posted sync gets a ticket; the worker publishes
+    // it once the content was handed over (never for a failed, stale or dropped sync)
+    const quint64 ticket = m_syncPostedTicket.fetch_add( 1 ) + 1;
+    post( [this, frame, presentWallMs, session, ticket]()
+    {
+        syncAndPlayNow( frame, presentWallMs, session );
+        if( m_pEngine && m_pEngine->isPlaying() && m_session.isCurrent( session ) ) m_syncLandedTicket.store( ticket );
+    } );
 }
 
 void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 session )

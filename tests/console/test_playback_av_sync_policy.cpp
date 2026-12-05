@@ -591,7 +591,10 @@ TEST( PlaybackAvSyncPolicy, R8_NoDoubleCorrectionAndNoPingPong )
             if( p.correctionInFlight )
                 AV_CHECK( p.decision.action != Action::CatchUpVideo, "a second catch-up at present " + fmt( p.index ) );
         AV_CHECK( r.minDriftMs > -t, "fps=" + fmt( cfg.fps ) + " min_drift_ms=" + fmt( r.minDriftMs ) );
-        AV_CHECK( r.resyncs == 0, "fps=" + fmt( cfg.fps ) + " resyncs=" + fmt( r.resyncs ) );
+        // a renderer at a third of native (3-frame latency) may take ONE audio resync to absorb the guard floor once
+        // (adversary A1 on 2e678116: landings past T + 1 period escalate); the others take none, and none repeats
+        const int maxResyncs = &cfg == &configs[2] ? 1 : 0;
+        AV_CHECK( r.resyncs <= maxResyncs, "fps=" + fmt( cfg.fps ) + " resyncs=" + fmt( r.resyncs ) );
         if( &cfg == &configs[1] )
         {
             // the owner's case (warm-up stalls of a full-fps renderer): every catch-up lands inside the threshold
@@ -886,9 +889,12 @@ TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
                                              QStringLiteral( "\n}\n" ) );
     // A4: the guard must be a real ceiling: an unpaced run (pace 0: grant returns any request) is ineligible
     AV_CHECK( eligibility.contains( QStringLiteral( "e.paced = playbackPaceGuardFps() > 0.0;" ) ), "A4 paced" );
-    // A3: no clock from an audio start that failed (or has not completed): the start report says so
-    AV_CHECK( eligibility.contains( QStringLiteral( "m_pAudioPlayback->startReport()" ) ), "A3 start report" );
-    AV_CHECK( eligibility.contains( QStringLiteral( "\"failed\"" ) ), "A3 failed sink" );
+    // A3 (5a8f73b3) / A2 (2e678116): no clock from a sync that failed, went stale or has not landed: the LAST posted
+    // sync ticket must be the last one the audio thread handed over
+    AV_CHECK( eligibility.contains( QStringLiteral( "m_pAudioPlayback->lastLandedSyncTicket() == postedSync" ) ), "A2/A3 landed ticket" );
+    const QString audioSrc = sourceFile( "platform/qt/AudioPlayback.cpp" );
+    AV_CHECK( audioSrc.contains( QStringLiteral( "if( m_pEngine && m_pEngine->isPlaying() && m_session.isCurrent( session ) ) m_syncLandedTicket.store( ticket );" ) ),
+              "A2 the ticket is published only for a handed-over, current sync" );
     // A7: the request plus the catch-up stays inside the tick's request bound
     const QString handling = bodyBetween( source, QStringLiteral( "void MainWindow::playbackHandling(int timeDiff)" ),
                                           QStringLiteral( "void MainWindow::showPerformanceProfilingDialog( void )" ) );
@@ -900,7 +906,7 @@ TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
     // A5: the catch-up frames booked are the share the guard granted (after the tick), and an audio resync is booked
     // where the consumer applies it
     AV_CHECK( handling.contains( QStringLiteral( "noteAvSyncAction( avSyncTick," ) )
-              && handling.contains( QStringLiteral( "grantedDropFrames - avSyncRequestFrames" ) )
+              && handling.contains( QStringLiteral( "appliedCatchUpFrames( grantedDropFrames, avSyncRequestFrames )" ) )
               && handling.indexOf( QStringLiteral( "noteAvSyncAction( avSyncTick," ) ) > handling.indexOf( QStringLiteral( "const double grantedDropFrames" ) ),
               "A5 applied frames after the grant" );
     const QString note = bodyBetween( source, QStringLiteral( "void MainWindow::noteAvSyncAction(" ), QStringLiteral( "\n}\n" ) );
@@ -908,11 +914,65 @@ TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
     AV_CHECK( note.contains( QStringLiteral( "if( !( appliedCatchUpFrames > 0.0 ) ) return;" ) ), "A5 refused catch-up not booked" );
     const QString finish = bodyBetween( source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
                                         QStringLiteral( "const double overlay_start = mlv_stage_timing_now();" ) );
-    AV_CHECK( !finish.contains( QStringLiteral( "++m_avSyncAudioResyncs" ) ), "A5 resync booked at the request" );
+    // A5 (5a8f73b3) / A3 (2e678116): an A/V resync is booked only once its sync ticket landed, never at the request
+    const int bookAt = finish.indexOf( QStringLiteral( "++m_avSyncAudioResyncs" ) );
+    const int landedAt = finish.indexOf( QStringLiteral( "m_pAudioPlayback->lastLandedSyncTicket() >= m_avSyncResyncAwaitTicket" ) );
+    AV_CHECK( bookAt > 0 && landedAt > 0 && landedAt < bookAt && source.count( QStringLiteral( "++m_avSyncAudioResyncs" ) ) == 1,
+              "A3 resync booked when it lands" );
     const int overlayAt = source.indexOf( QStringLiteral( "const double overlay_start = mlv_stage_timing_now();" ) );
     const QString consumer = source.mid( overlayAt, source.indexOf( QStringLiteral( "drawFrameNumberLabel( static_cast<int>(displayFrame) );" ), overlayAt ) - overlayAt );
-    AV_CHECK( consumer.contains( QStringLiteral( "++m_avSyncAudioResyncs" ) ), "A5 resync booked where applied" );
+    AV_CHECK( consumer.contains( QStringLiteral( "if( avSyncResync ) m_avSyncResyncAwaitTicket = m_pAudioPlayback->lastPostedSyncTicket();" ) ),
+              "A3 the resync's ticket is awaited" );
+    // A7 (2e678116): the present's drift is read at the frame's displayed stamp
+    AV_CHECK( finish.contains( QStringLiteral( "const double avSyncNowMs = m_lastDisplayedPlaybackStageTime * 1000.0;" ) ), "A7 displayed stamp" );
+    // A6 (2e678116): the booked share drops the rounding residue
+    AV_CHECK( handling.contains( QStringLiteral( "playback_av_sync::appliedCatchUpFrames( grantedDropFrames, avSyncRequestFrames )" ) ), "A6 applied share" );
+    // A5 (2e678116): the Drop Frame re-arm forces the present that applies it
+    const QString toggle = bodyBetween( source, QStringLiteral( "connect( ui->actionDropFrameMode," ), QStringLiteral( "const QString phase3Tooltip" ) );
+    AV_CHECK( toggle.contains( QStringLiteral( "m_playbackRedrawAfterResize = true;" ) ) && toggle.contains( QStringLiteral( "m_frameChanged = true;" ) ),
+              "A5 forced present" );
     // A6: the worker re-checks its session right before the handover, so a stop posted during a slow reopen wins
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
     AV_CHECK( audio.contains( QStringLiteral( "m_pEngine->sync( frame, presentWallMs, [this, session]() { return m_session.isCurrent( session ); } )" ) ), "A6 session at handover" );
+}
+
+/* R14 (adversary A1 on 2e678116): a stall longer than kMaxCatchUpMs. The catch-up is capped at 2 s and the guard
+ * forfeits the rest, so no later catch-up can repay it; the landings stay far out (920 ms at 25 fps after 3 s), and
+ * three of those escalate to ONE audio resync, after which the picture and the audio agree again. */
+TEST( PlaybackAvSyncPolicy, R14_AStallBeyondTheCatchUpCapEscalatesToAnAudioResync )
+{
+    SimConfig cfg;
+    cfg.fps = 25.0;
+    cfg.earlyAdvance = true;
+    cfg.durationMs = 9000.0;
+    bool stalled = false;
+    double stallStart = 0.0;
+    cfg.afterPresent = [&]( int, double nowMs, Controller & ) { if( !stalled && nowMs >= 2000.0 ) { stalled = true; stallStart = nowMs; } };
+    cfg.renderMs = [&]( int ) -> double
+    {
+        if( stalled && stallStart > 0.0 ) { stallStart = -stallStart; return 3000.0; }   // the first render after 2 s
+        return 20.0;
+    };
+    const SimResult r = simulate( cfg );
+    const double t = playback_av_sync::thresholdMs( cfg.fps );
+    AV_CHECK( stallStart < 0.0, "no stall" );
+    const double stallEnd = -stallStart + 3000.0;
+    AV_CHECK( r.resyncs >= 1 && r.resyncs <= 2, "resyncs=" + fmt( r.resyncs ) );
+    double lateMax = 0.0;
+    for( const PresentRecord &p : r.presents )
+        if( p.nowMs >= stallEnd + 1500.0 && std::fabs( p.driftMs ) > lateMax ) lateMax = std::fabs( p.driftMs );
+    AV_CHECK( lateMax < t, "drift 1.5 s after the stall: max_abs_drift_ms=" + fmt( lateMax ) );
+}
+
+/* R15 (adversary A6 on 2e678116): the booked catch-up is the guard's grant past the tick's own request, never the
+ * rounding residue of the position arithmetic. */
+TEST( PlaybackAvSyncPolicy, R15_TheBookedCatchUpIsTheGrantedShareWithoutRoundingResidue )
+{
+    using playback_av_sync::appliedCatchUpFrames;
+    const double applied = ( 154.0 + 0.025 ) - 154.0;   // 0.025000000000005684
+    ASSERT_EQ( 0.0, appliedCatchUpFrames( applied, 0.025 ) );
+    ASSERT_NEAR( 0.5, appliedCatchUpFrames( 1.5, 1.0 ), 1e-12 );
+    ASSERT_EQ( 0.0, appliedCatchUpFrames( 1.0, 1.5 ) );
+    ASSERT_EQ( 0.0, appliedCatchUpFrames( std::numeric_limits<double>::quiet_NaN(), 1.0 ) );
+    ASSERT_EQ( 0.0, appliedCatchUpFrames( std::numeric_limits<double>::infinity(), 1.0 ) );
 }
