@@ -613,17 +613,31 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
      * (getMlvOriginal*Level) whatever the receipt holds; batch applies the same pair, so an auto-corrected receipt
      * saved with Raw Fix off renders the same levels in both. */
     const bool rawFixOff = !receipt->rawFixesEnabled();
-    const int receiptRawBlackX10 = ( rawFixOff && receipt->rawBlack() != -1 ) ? getMlvOriginalBlackLevel( mlvObject ) * 10
-                                                                              : receipt->rawBlack();
-    const int receiptRawWhite = ( rawFixOff && receipt->rawWhite() != -1 ) ? getMlvOriginalWhiteLevel( mlvObject )
-                                                                           : receipt->rawWhite();
+    int receiptRawBlackX10 = ( rawFixOff && receipt->rawBlack() != -1 ) ? getMlvOriginalBlackLevel( mlvObject ) * 10
+                                                                        : receipt->rawBlack();
+    int receiptRawWhite = ( rawFixOff && receipt->rawWhite() != -1 ) ? getMlvOriginalWhiteLevel( mlvObject )
+                                                                     : receipt->rawWhite();
+    /* RAW-LEVELS-AUTO-DETECT-1 r6 (pass 6 A6, 877fb79e): the GUI's RAW sliders span the clip's NATIVE range
+     * (initRawBlackAndWhite: white 0 .. 2^bpp - 1, black x10 0 .. (2^bpp - 1) * 10), so a pasted 14-bit pair on a 12-bit
+     * clip grades as the slider's end there; batch applies the same range. */
+    {
+        const int bppNative = getMlvBitdepth( mlvObject );
+        if( bppNative >= 1 && bppNative <= 16 )
+        {
+            const int whiteMax = ( 2 << ( bppNative - 1 ) ) - 1;
+            if( receiptRawWhite != -1 ) receiptRawWhite = std::max( 0, std::min( receiptRawWhite, whiteMax ) );
+            if( receiptRawBlackX10 != -1 ) receiptRawBlackX10 = std::max( 0, std::min( receiptRawBlackX10, whiteMax * 10 ) );
+        }
+    }
     if( receiptRawWhite != -1 )
     {
         int wl = receiptRawWhite;
-        /* Clamp: white must be above black */
-        int bl = (receiptRawBlackX10 != -1) ? (int)(receiptRawBlackX10 / 10.0)
-                                            : getMlvBlackLevel( mlvObject );
-        if( wl <= bl + 1 ) wl = bl + 2;
+        /* Clamp: white must be above black.
+         * r6 (pass 6 A5, 877fb79e): the SAME clamp as the GUI's white handler (white >= black + 1, none with Raw Fix
+         * off), so the literal header pair 2048/2049 reaches the runtime unchanged in both (it was raised to 2050). */
+        const double bl = (receiptRawBlackX10 != -1) ? receiptRawBlackX10 / 10.0
+                                                     : getMlvBlackLevel( mlvObject );
+        if( !rawFixOff && wl <= bl + 1 ) wl = (int)( bl + 1 );
 
         setMlvWhiteLevel( mlvObject, wl );
         processingSetWhiteLevel( processingObject, wl, getMlvBitdepth( mlvObject ) );
@@ -634,9 +648,10 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     if( receiptRawBlackX10 != -1 )
     {
         double rawBlack = receiptRawBlackX10 / 10.0;
-        /* Clamp: black must be below white */
-        if( rawBlack >= getMlvWhiteLevel( mlvObject ) - 1 )
-            rawBlack = getMlvWhiteLevel( mlvObject ) - 2;
+        /* Clamp: black must be below white.
+         * r6 (pass 6 A5): the GUI black handler's clamp (black <= white - 1, none with Raw Fix off) */
+        if( !rawFixOff && rawBlack >= getMlvWhiteLevel( mlvObject ) - 1 )
+            rawBlack = getMlvWhiteLevel( mlvObject ) - 1;
 
         setMlvBlackLevel( mlvObject, rawBlack );
         processingSetBlackLevel( processingObject, rawBlack, getMlvBitdepth( mlvObject ) );

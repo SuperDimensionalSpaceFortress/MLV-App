@@ -376,3 +376,87 @@ TEST(RawLevelsPipeline, R5G6_AMixedReceiptPairFailsTheR3A9Contract)
     ASSERT_FALSE( receiptNamesTheHeaderPair( 23001, 6000, beforeBlack, beforeWhite, headerBlack, headerWhite ) );
     ASSERT_FALSE( receiptNamesTheHeaderPair( 2300, 6000, beforeBlack, beforeWhite, headerBlack, headerWhite ) );
 }
+
+// ---- r6: pass 6 (877fb79e) A5 and A6, on the adversary's inputs through the batch consumer ---------------------------
+
+// pass 6 A5: a 14-bit clip whose header is 2048/2049 (a one-code gap). With Raw Fix off the GUI renders the header pair
+// (on_horizontalSliderRaw*_valueChanged); with a header pin and Raw Fix on, the GUI's clamps (white >= black + 1, black <=
+// white - 1) keep it too. Batch used to raise the white to 2050 in both.
+TEST(RawLevelsPipeline, R6A5_TheLiteralHeaderPairReachesTheRuntimeUnchanged)
+{
+    for( int pass = 0; pass < 2; ++pass )
+    {
+        MlvPipelineFixture fixture;
+        QString error;
+        ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+        mlvObject_t *video = fixture.video();
+        rewriteHeader( video, 2048, 2049, false );
+        ReceiptSettings receipt;
+        receipt.setLookAssistEnabled( false );
+        receipt.setRawBlack( 20480 );
+        receipt.setRawWhite( 6000 );
+        if( pass == 0 )
+        {
+            receipt.setRawFixesEnabled( false );                          // Raw Fix off over a saved Auto receipt
+            receipt.setRawLevelsSource( rawlevels::SourceAuto );
+        }
+        else
+        {
+            receipt.setRawFixesEnabled( true );                           // the header pin control
+            receipt.setRawLevelsSource( rawlevels::SourceHeaderPinned );
+        }
+        const rawlevels::Policy policy = rawlevels::importPolicy( true );
+        ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), &policy );
+        std::printf( "[raw-levels] R6A5 pass=%d in effect=%d/%d receipt=%d/%d\n", pass,
+                     static_cast<int>( getMlvBlackLevel( video ) ), static_cast<int>( getMlvWhiteLevel( video ) ),
+                     receipt.rawBlack(), receipt.rawWhite() );
+        ASSERT_EQ( 2048, static_cast<int>( getMlvBlackLevel( video ) ) );
+        ASSERT_EQ( 2049, static_cast<int>( getMlvWhiteLevel( video ) ) );
+    }
+    // property over gaps 1..4 and a wide one: a pinned header pair is applied exactly as the GUI's clamps leave it (both
+    // unchanged whenever white >= black + 1)
+    for( const int white : { 2049, 2050, 2051, 2052, 6000 } )
+    {
+        MlvPipelineFixture fixture;
+        QString error;
+        ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+        mlvObject_t *video = fixture.video();
+        rewriteHeader( video, 2048, white, false );
+        ReceiptSettings receipt;
+        receipt.setLookAssistEnabled( false );
+        receipt.setRawLevelsSource( rawlevels::SourceHeaderPinned );
+        const rawlevels::Policy policy = rawlevels::importPolicy( true );
+        ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), &policy );
+        std::printf( "[raw-levels] R6A5 pinned header 2048/%d in effect=%d/%d\n", white,
+                     static_cast<int>( getMlvBlackLevel( video ) ), static_cast<int>( getMlvWhiteLevel( video ) ) );
+        ASSERT_EQ( 2048, static_cast<int>( getMlvBlackLevel( video ) ) );
+        ASSERT_EQ( white, static_cast<int>( getMlvWhiteLevel( video ) ) );
+    }
+}
+
+// pass 6 A6: a 14-bit clip's pasted pair (500.0 / 12000, source Pasted) on a 12-bit target (header 512/3800), Raw Fix on,
+// validation off. The GUI's white slider spans 0 .. 4095 on a 12-bit clip (initRawBlackAndWhite), so the GUI applies
+// 500.0 / 4095; batch used to apply 12000.
+TEST(RawLevelsPipeline, R6A6_APastedPairIsAppliedWithinTheTargetsNativeRange)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    mlvObject_t *video = fixture.video();
+    rewriteHeader( video, 512, 3800, false );
+    video->RAWI.raw_info.bits_per_pixel = 12;
+    ASSERT_EQ( 12, getMlvBitdepth( video ) );
+    ReceiptSettings receipt;
+    receipt.setLookAssistEnabled( false );
+    receipt.setRawFixesEnabled( true );
+    receipt.setRawLevelsSource( rawlevels::SourcePasted );
+    receipt.setRawBlack( 5000 );
+    receipt.setRawWhite( 12000 );
+    const rawlevels::Policy policy = rawlevels::importPolicy( false );   // --no-raw-levels-validate
+    ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), &policy );
+    std::printf( "[raw-levels] R6A6 in effect=%d/%d receipt=%d/%d source=%d\n",
+                 static_cast<int>( getMlvBlackLevel( video ) ), static_cast<int>( getMlvWhiteLevel( video ) ),
+                 receipt.rawBlack(), receipt.rawWhite(), receipt.rawLevelsSource() );
+    ASSERT_EQ( 4095, static_cast<int>( getMlvWhiteLevel( video ) ) );
+    ASSERT_EQ( 500, static_cast<int>( getMlvBlackLevel( video ) ) );
+}

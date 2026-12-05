@@ -440,7 +440,9 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
          * a bright clip with nothing near the pedestal (or no non-zero sample at all) proves nothing. */
         /* r1 pass 2 A4 (a054d98f): EVERY site's own low tail must sit in the window (no invented midpoint of two
          * clusters), and an AGREES needs that evidence too. */
-        bool tailAtCanonical = nonZero > 0 && !quantiles.empty();
+        /* r6 (pass 6 A7, 877fb79e): a site with no non-zero sample has no low tail, so it cannot corroborate the
+         * canonical black; all four sites must give one, or the black abstains. */
+        bool tailAtCanonical = nonZero > 0 && quantiles.size() == 4;
         for( const int siteQ : quantiles ) tailAtCanonical = tailAtCanonical && siteQ >= c - margin && siteQ <= c + margin;
         if( std::abs( input.headerBlack - c ) <= tolB && tailAtCanonical )
         {
@@ -500,6 +502,17 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
                 const std::vector<uint64_t> cum = prefix( agg.data() + static_cast<size_t>( site ) * bins, bins );
                 const uint64_t above = rangeSum( cum, edgeTop + aboveGap( W ), bins - 2 );
                 if( static_cast<double>( above ) > 1e-4 * static_cast<double>( siteTotal[site] ) ) brighterThanEdge = true;
+                /* r6 (pass 6 A8, 877fb79e): the same limit holds in EVERY sampled frame, so a brighter patch in one frame
+                 * is not diluted by the frames without it (30 samples of 65536 in one frame disprove the edge, while
+                 * 30 of 5 x 65536 in the aggregate would not). */
+                for( size_t f = 0; f < frameHist.size() && !brighterThanEdge; ++f )
+                {
+                    const std::vector<uint64_t> frameCum =
+                        prefix( frameHist[f].data() + static_cast<size_t>( site ) * bins, bins );
+                    const uint64_t frameAbove = rangeSum( frameCum, edgeTop + aboveGap( W ), bins - 2 );
+                    if( static_cast<double>( frameAbove ) > 1e-4 * static_cast<double>( frameSitePixels[f][site] ) )
+                        brighterThanEdge = true;
+                }
             }
         }
         int framesWithEdge = 0;
@@ -830,6 +843,14 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         measure();
         applyVerdict();
         r.action = QStringLiteral( "forced" );
+        /* r6 (pass 6 A3, 877fb79e): a QUEUED Auto-fix survives until a usable open. An incomplete measurement (a
+         * one-frame Fast Open preview, the budget, a read failure) stamps version 0, which would drop the queue, and the
+         * next full open with validation off would then keep the uncorrected levels as Auto: the marker is put back. */
+        if( queued && !verdictIsComplete( r.verdict, input.frameCount ) )
+        {
+            receipt->setRawLevelsValidatorVersion( kForcePendingVersion );
+            r.action += QStringLiteral( "+queue_kept" );
+        }
         return finish();
     }
 

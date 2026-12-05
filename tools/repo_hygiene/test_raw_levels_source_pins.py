@@ -209,6 +209,23 @@ class RawLevelsSourcePins(unittest.TestCase):
                         "void MainWindow::on_horizontalSliderRawBlack_doubleClicked()"):
             self.assertIn("markActiveRawLevelsSource(", _function_body(source, handler), handler)
 
+    def test_r6_a10_a_numeric_raw_edit_belongs_to_the_clip_that_opened_the_editor(self):
+        # pass 6 A10 (877fb79e): a FileOpen delivered during the dialog's modal loop opens clip B; the typed value of
+        # clip A's editor must not reach B's sliders or mark B's receipt User.
+        source = _read("platform", "qt", "MainWindow.cpp")
+        for handler in ("void MainWindow::on_label_RawWhiteVal_doubleClicked()",
+                        "void MainWindow::on_label_RawBlackVal_doubleClicked()"):
+            body = _function_body(source, handler)
+            captured = body.index("const unsigned long long generation = m_clipOpenGeneration;")
+            modal = body.index("editSlider.exec();")
+            check = body.index("if( generation != m_clipOpenGeneration ) return;")
+            write = body.index("->setValue( editSlider.getValue() );")
+            mark = body.index("markActiveRawLevelsSource(")
+            self.assertLess(captured, modal, handler)
+            self.assertLess(modal, check, handler)
+            self.assertLess(check, write, handler)
+            self.assertLess(check, mark, handler)
+
     def test_look_assist_raw_levels_log_format_is_unchanged(self):
         # tools/repo_hygiene/test_compare_look_assist_apply.py parses look_assist.apply.raw_levels
         source = _read("platform", "qt", "MainWindow.cpp")

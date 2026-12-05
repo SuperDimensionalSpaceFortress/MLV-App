@@ -17,6 +17,7 @@
 #include <QXmlStreamReader>
 #include <QXmlStreamWriter>
 
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -1375,4 +1376,93 @@ TEST(RawLevelsValidator, R4G4_ResumeCreditsAPrefixOnlyUnderTheSameLevels)
                    batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceAuto, false ), now ) );
     // nothing credited: the cut-in stands
     ASSERT_EQ( 5u, batch_resume::resumeCutInForLevels( 5, 5, wrote, now ) );
+}
+
+// ---- r6: pass 6 (877fb79e) A3, A7, A8, one RED row each on the adversary's input -----------------------------------
+
+// pass 6 A7: sites 0 and 1 have a low tail at 2048 (64 samples per frame, the rest 3000), sites 2 and 3 are all zero.
+// Two sites are not every site: the black neither corrects a 2174 header nor agrees with a 2048 one.
+TEST(RawLevelsValidator, R6A7_TwoAllZeroSitesNeverCorroborateTheBlack)
+{
+    const auto spec = []( uint32_t, int site, int k ) -> uint16_t
+    {
+        if( site >= 2 ) return 0;
+        return k < 64 ? 2048 : 3000;
+    };
+    const rawlevels::Verdict wrongHeader = rawlevels::validate( input( 2174, 16200, false, 2 ), siteReader( spec ), fakeClock() );
+    std::printf( "[R6A7] header 2174: black=%s measured=%d apply=%d\n", rawlevels::decisionName( wrongHeader.black ),
+                 wrongHeader.measuredBlack, wrongHeader.blackToApply );
+    ASSERT_TRUE( wrongHeader.black == Decision::Abstain );
+    ASSERT_TRUE( wrongHeader.blackReason == QStringLiteral( "black_unconfirmed" ) );
+    ASSERT_EQ( 2174, wrongHeader.blackToApply );
+    const rawlevels::Verdict rightHeader = rawlevels::validate( input( 2048, 16200, false, 2 ), siteReader( spec ), fakeClock() );
+    std::printf( "[R6A7] header 2048: black=%s\n", rawlevels::decisionName( rightHeader.black ) );
+    ASSERT_TRUE( rightHeader.black == Decision::Abstain );
+    ASSERT_EQ( 2048, rightHeader.blackToApply );
+    // control: the same low tail on all four sites corrects / agrees as before
+    const auto every = []( uint32_t, int, int k ) -> uint16_t { return k < 64 ? 2048 : 3000; };
+    ASSERT_TRUE( rawlevels::validate( input( 2174, 16200, false, 2 ), siteReader( every ), fakeClock() ).black
+                 == Decision::Corrected );
+    ASSERT_TRUE( rawlevels::validate( input( 2048, 16200, false, 2 ), siteReader( every ), fakeClock() ).black
+                 == Decision::Agrees );
+}
+
+// pass 6 A8: an edge at 6000 in frames 0-3 (128 samples per site, the rest 3000); frame 4 has no edge and a small brighter
+// patch on every site (6500). Scaled to this harness's 3072 samples per site per frame: ONE bright sample per site in
+// frame 4 is above the one-frame limit (1e-4 x 3072 = 0.31) and below the aggregate one (1e-4 x 5 x 3072 = 1.54).
+TEST(RawLevelsValidator, R6A8_ABrighterPatchInOneSampledFrameDisprovesTheEdge)
+{
+    auto spec = []( int brightInFrame4 )
+    {
+        return [brightInFrame4]( uint32_t frame, int, int k ) -> uint16_t
+        {
+            if( frame == 4 ) return k < brightInFrame4 ? 6500 : 3000;
+            return k < 128 ? 6000 : 3000;
+        };
+    };
+    const rawlevels::Verdict patched = rawlevels::validate( input( 2048, 16200, false, 5 ), siteReader( spec( 1 ) ), fakeClock() );
+    std::printf( "[R6A8] patched: white=%s reason=%s measured=%d apply=%d\n", rawlevels::decisionName( patched.white ),
+                 patched.whiteReason.toLatin1().constData(), patched.measuredWhite, patched.whiteToApply );
+    ASSERT_TRUE( patched.white == Decision::Abstain );
+    ASSERT_TRUE( patched.whiteReason == QStringLiteral( "brighter_than_edge" ) );
+    ASSERT_EQ( 16200, patched.whiteToApply );
+    // control: without the patch the same edge is corrected to 6000
+    const rawlevels::Verdict clean = rawlevels::validate( input( 2048, 16200, false, 5 ), siteReader( spec( 0 ) ), fakeClock() );
+    std::printf( "[R6A8] clean: white=%s apply=%d\n", rawlevels::decisionName( clean.white ), clean.whiteToApply );
+    ASSERT_TRUE( clean.white == Decision::Corrected );
+    ASSERT_EQ( 6000, clean.whiteToApply );
+}
+
+// pass 6 A3: with "Validate on import" off, an Auto-fix queued for a row that was not loaded meets a Fast Open one-frame
+// preview first (session restore). That measurement is incomplete, so the queue must survive it, and the next full open
+// still runs the Auto-fix (it used to stamp version 0, drop the queue and keep the uncorrected white 16200 as Auto).
+TEST(RawLevelsValidator, R6A3_AQueuedAutoFixSurvivesAOneFrameFastOpenPreview)
+{
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    ReceiptSettings r;
+    r.setRawLevelsValidatorVersion( rawlevels::kForcePendingVersion );   // autoFixRawLevelsForRows on an unloaded row
+    rawlevels::Policy gui = rawlevels::importPolicy( false );
+    gui.honourQueuedWhenDisabled = true;                                  // MainWindow::rawLevelsImportPolicy
+
+    clip.video.frames = 1;   // the Fast Open preview: a one-frame view
+    const rawlevels::Resolution preview = rawlevels::resolveReceiptRawLevels( &r, &clip.video, gui, h.reader(), fakeClock() );
+    std::printf( "[R6A3] preview action=%s version=%d white=%d\n", preview.action.toLatin1().constData(),
+                 r.rawLevelsValidatorVersion(), r.rawWhite() );
+    ASSERT_TRUE( preview.measured );
+    ASSERT_EQ( rawlevels::kForcePendingVersion, r.rawLevelsValidatorVersion() );
+
+    clip.video.frames = 5;   // the full open
+    const rawlevels::Resolution full = rawlevels::resolveReceiptRawLevels( &r, &clip.video, gui, h.reader(), fakeClock() );
+    std::printf( "[R6A3] full action=%s version=%d pair=%d/%d\n", full.action.toLatin1().constData(),
+                 r.rawLevelsValidatorVersion(), r.rawBlack(), r.rawWhite() );
+    ASSERT_TRUE( full.measured );
+    ASSERT_EQ( rawlevels::SourceAuto, r.rawLevelsSource() );
+    ASSERT_TRUE( r.rawWhite() >= 5990 && r.rawWhite() <= 6000 );
+    ASSERT_EQ( rawlevels::kValidatorVersion, r.rawLevelsValidatorVersion() );
+    // a complete open consumed the queue: the next open reuses, it does not re-measure
+    h.calls = 0;
+    rawlevels::resolveReceiptRawLevels( &r, &clip.video, gui, h.reader(), fakeClock() );
+    ASSERT_EQ( 0, h.calls );
 }

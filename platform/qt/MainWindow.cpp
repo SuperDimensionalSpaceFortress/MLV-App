@@ -27754,7 +27754,11 @@ void MainWindow::on_label_RawWhiteVal_doubleClicked()
 {
     EditSliderValueDialog editSlider;
     editSlider.autoSetup( ui->horizontalSliderRawWhite, ui->label_RawWhiteVal, 1.0, 0, 1.0 );
+    // RAW-LEVELS-AUTO-DETECT-1 r6 (pass 6 A10, 877fb79e): the typed value belongs to the clip that opened the editor; a
+    // clip opened during the modal loop (a FileOpen event) owns the shared sliders now, so the value is dropped.
+    const unsigned long long generation = m_clipOpenGeneration;
     editSlider.exec();
+    if( generation != m_clipOpenGeneration ) return;
     const int before = ui->horizontalSliderRawWhite->value();
     ui->horizontalSliderRawWhite->setValue( editSlider.getValue() );
     // RAW-LEVELS-AUTO-DETECT-1: a typed value is a user action
@@ -27765,7 +27769,10 @@ void MainWindow::on_label_RawBlackVal_doubleClicked()
 {
     EditSliderValueDialog editSlider;
     editSlider.autoSetup( ui->horizontalSliderRawBlack, ui->label_RawBlackVal, 1.0, 1, 10.0 );
+    // r6 (pass 6 A10): as for the white editor, a clip opened during the modal loop drops the typed value
+    const unsigned long long generation = m_clipOpenGeneration;
     editSlider.exec();
+    if( generation != m_clipOpenGeneration ) return;
     const int before = ui->horizontalSliderRawBlack->value();
     ui->horizontalSliderRawBlack->setValue( editSlider.getValue() );
     // RAW-LEVELS-AUTO-DETECT-1: a typed value is a user action
