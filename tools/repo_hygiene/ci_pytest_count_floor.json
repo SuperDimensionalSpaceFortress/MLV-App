@@ -1,0 +1,54 @@
+{
+  "schema": "ci-pytest-count-floor.v1",
+  "about": "Committed per-step test-count floors for the required pytest steps of .github/workflows/tests.yml, read by tools/repo_hygiene/ci_pytest_count_floor.py. min_* = measured - max(2, ceil(2% of measured)). CI never writes this file. A change that removes tests re-measures the step from a hosted run and edits its entry (measured.run, measured.head, counts, both floors) with a new reason line in the same diff.",
+  "steps": {
+    "shard8-guardrails": {
+      "job": "repo-hygiene-python-windows-shard",
+      "modules": ["tools.coordination.stuck_queue_checks.test_stuck_queue_checks", "tests.coordination", "tests.docs"],
+      "min_reported": 1862,
+      "min_ran": 1860,
+      "measured": {"run": 46469639007, "head": "58a0353f7828c5174b544c71966d8db186bf00ab", "reported": 1900, "ran": 1898},
+      "reason": "CI-HYGIENE-PYTEST-RUN-PIN-1 r1: first floor, from the hosted merge_group run's summary line '1898 passed, 2 skipped, 1 warning, 80 subtests passed'."
+    },
+    "shard8-demote-factory-bridge": {
+      "job": "repo-hygiene-python-windows-shard",
+      "modules": ["tools.coordination.test_demote_factory_bridge"],
+      "min_reported": 43,
+      "min_ran": 43,
+      "measured": {"run": 46469639007, "head": "58a0353f7828c5174b544c71966d8db186bf00ab", "reported": 45, "ran": 45},
+      "reason": "CI-HYGIENE-PYTEST-RUN-PIN-1 r1: first floor, from the hosted merge_group run's summary line '45 passed'."
+    },
+    "lane-containment": {
+      "job": "repo-hygiene-python-windows-containment",
+      "modules": ["tests.coordination.test_lane_containment"],
+      "min_reported": 474,
+      "min_ran": 474,
+      "measured": {"run": 46469639007, "head": "58a0353f7828c5174b544c71966d8db186bf00ab", "reported": 484, "ran": 484},
+      "reason": "CI-HYGIENE-PYTEST-RUN-PIN-1 r1: first floor, from the hosted merge_group run's summary line '484 passed'."
+    },
+    "coordination-heavy": {
+      "job": "repo-hygiene-python-windows-coordination-heavy",
+      "modules": ["tests.coordination.test_doctrine_outbox", "tests.coordination.test_doctrine_outbox_concerns", "tests.coordination.test_doctrine_outbox_hooks", "tests.coordination.test_retire_lane_worktree"],
+      "min_reported": 2143,
+      "min_ran": 2138,
+      "measured": {"run": 46469639007, "head": "58a0353f7828c5174b544c71966d8db186bf00ab", "reported": 2187, "ran": 2182},
+      "reason": "CI-HYGIENE-PYTEST-RUN-PIN-1 r1: first floor, from the hosted merge_group run's summary line '2182 passed, 2 skipped, 3 xfailed, 2 warnings' (junit reports an xfail as skipped)."
+    },
+    "slot-heavy": {
+      "job": "repo-hygiene-python-windows-slot-heavy",
+      "modules": ["tests.coordination.test_heavy_slot_ab", "tests.coordination.test_heavy_slot_order_proof", "tests.coordination.test_lane_dirty_save"],
+      "min_reported": 852,
+      "min_ran": 833,
+      "measured": {"run": 46469639007, "head": "58a0353f7828c5174b544c71966d8db186bf00ab", "reported": 870, "ran": 851},
+      "reason": "CI-HYGIENE-PYTEST-RUN-PIN-1 r1: first floor, from the hosted merge_group run's summary line '851 passed, 19 skipped'."
+    },
+    "guardrails-heavy": {
+      "job": "repo-hygiene-python-windows-guardrails-heavy",
+      "modules": ["tools.coordination.test_coordination_guardrails", "tests.coordination.test_build_guard"],
+      "min_reported": 1305,
+      "min_ran": 1305,
+      "measured": {"run": 46469639007, "head": "58a0353f7828c5174b544c71966d8db186bf00ab", "reported": 1332, "ran": 1332},
+      "reason": "CI-HYGIENE-PYTEST-RUN-PIN-1 r1: first floor, from the hosted merge_group run's summary line '1332 passed'."
+    }
+  }
+}
