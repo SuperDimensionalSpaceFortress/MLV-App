@@ -313,11 +313,22 @@ public:
         bool handedOver = false;
         for( int attempt = 1; ; ++attempt )
         {
-            const double servedMs = m_sink.servedMs();
-            const double processedMs = m_sink.processedMs();
+            // r4 (adversary pass 9 A3 on 75194f5d): the served/processed snapshot and the clock that positions the content are
+            // one bracketed read: a worker descheduled between them (the ring drains meanwhile) is read again, so the content is
+            // placed against the queue that applies at that clock (up to kMaxHandoverAttempts; the last read is kept)
+            double servedMs = 0.0;
+            double processedMs = 0.0;
+            double tryHandoverMs = 0.0;
+            for( int read = 1; ; ++read )
+            {
+                const double beforeReadsMs = m_sink.nowMs();
+                servedMs = m_sink.servedMs();
+                processedMs = m_sink.processedMs();
+                tryHandoverMs = m_sink.nowMs();
+                if( tryHandoverMs - beforeReadsMs <= kHandoverSlackMs || read >= kMaxHandoverAttempts ) break;
+            }
             const double tryLatencyMs = outputLatencyMs( servedMs, processedMs, m_hostBufferMs );
             const double tryQueuedMs = outputLatencyMs( servedMs, processedMs, 0.0 );   // pass 7 A4: old output still in the ring
-            const double tryHandoverMs = m_sink.nowMs();
             const double tryContentMs = handoverContentMs( frame, tryHandoverMs - presentMs, tryLatencyMs, m_fps );
             // pass 8 A5: the volume work (an unmute, or one timed after the old output) runs here, outside the commit
             m_sink.beforeHandOver( tryQueuedMs );
