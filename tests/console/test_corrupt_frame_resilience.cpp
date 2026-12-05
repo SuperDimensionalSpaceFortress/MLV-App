@@ -15,6 +15,7 @@ extern "C" {
 
 #include "../../platform/qt/BadFramePlaybackPolicy.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -592,6 +593,248 @@ TEST(CorruptFrameResilience, R4_G7_BothRenderFrameThreadSitesTakeTheOneBound)
         const bool changed = mutation.source != src;
         const int n = (int)redrawSitePinFailures( mutation.source ).size();
         std::fprintf( stderr, "R4 G7 mutation %s: changed=%d pin_failures=%d\n", mutation.name, changed ? 1 : 0, n );
+        if( changed && n > 0 ) ++caught;
+    }
+    ASSERT_EQ( (int)mutations.size(), caught );
+}
+
+// ---- r5 (luna adversary r5b-ad18d99b A1): the bad-frame indicator never replaces another status-bar notice. ----------
+
+namespace
+{
+
+using BadFramePlaybackPolicy::StatusBarAction;
+
+// The bar belongs to the indicator when it is empty or shows the indicator's own last text.
+bool barIsFreeForIndicator( const QString &current, const QString &own )
+{
+    return current.isEmpty() || ( !own.isEmpty() && current == own );
+}
+
+// Property violations of one statusBarAction decision; empty = the decision keeps the indicator's promise.
+QStringList statusActionViolations( const QString &current, const QString &own, const QString &next )
+{
+    QStringList v;
+    const StatusBarAction a = BadFramePlaybackPolicy::statusBarAction( current, own, next );
+    const bool free = barIsFreeForIndicator( current, own );
+    // P1: never write over another notice (show or clear) while it is on screen.
+    if( a != StatusBarAction::Leave && !free ) v << QStringLiteral( "P1 wrote over another notice" );
+    // P2: the indicator's text is on screen whenever the bar is free and it has something to say.
+    if( !next.isEmpty() && free && current != next && a != StatusBarAction::Show ) v << QStringLiteral( "P2 not shown on a free bar" );
+    // P3: a clear removes only the indicator's own text.
+    if( a == StatusBarAction::Clear && ( own.isEmpty() || current != own ) ) v << QStringLiteral( "P3 cleared a text it does not own" );
+    // P4: nothing to say never shows; something to say never clears.
+    if( next.isEmpty() && a == StatusBarAction::Show ) v << QStringLiteral( "P4 showed an empty text" );
+    if( !next.isEmpty() && a == StatusBarAction::Clear ) v << QStringLiteral( "P4 cleared while it has text" );
+    // P5: when its own text goes away while it is on screen, it is cleared.
+    if( next.isEmpty() && !own.isEmpty() && current == own && a != StatusBarAction::Clear ) v << QStringLiteral( "P5 own text left behind" );
+    return v;
+}
+
+// A status bar on a fake millisecond clock: QStatusBar::showMessage( text, timeoutMs ) semantics (0 = until replaced).
+struct FakeStatusBar
+{
+    QString message;
+    int64_t expiresAtMs = -1;   // -1: never
+    void show( const QString &text, int64_t nowMs, int64_t timeoutMs )
+    {
+        message = text;
+        expiresAtMs = timeoutMs > 0 ? nowMs + timeoutMs : -1;
+    }
+    void clear() { message.clear(); expiresAtMs = -1; }
+    void tick( int64_t nowMs )
+    {
+        if( expiresAtMs >= 0 && nowMs >= expiresAtMs ) clear();
+    }
+};
+
+// refreshBadFrameIndicators' status-bar handling (MainWindow.cpp), every site through statusBarAction: the unchanged
+// state re-offers the indicator's own text, a changed text is offered once and then becomes the indicator's own.
+void applyIndicator( FakeStatusBar &bar, QString &own, const QString &next, int64_t nowMs )
+{
+    switch( BadFramePlaybackPolicy::statusBarAction( bar.message, own, next ) )
+    {
+    case StatusBarAction::Show: bar.show( next, nowMs, 0 ); break;
+    case StatusBarAction::Clear: bar.clear(); break;
+    case StatusBarAction::Leave: break;
+    }
+    own = next;
+}
+
+} // namespace
+
+// Every (bar text, own text, wanted text) triple over the indicator's texts and two foreign notices, against the
+// properties above (the oracle states the promise, not the implementation). RED on the r5 RED commit: a changed text
+// is shown over a foreign notice (P1) for every such triple.
+TEST(CorruptFrameResilience, R5_A1_StatusBarActionKeepsTheIndicatorsPromiseOverEveryTriple)
+{
+    const QStringList texts = {
+        QString(),
+        QStringLiteral( "Skipped 1 bad frame" ),
+        QStringLiteral( "Skipped 2 bad frames" ),
+        QStringLiteral( "Skipped 1 bad frame | Cut 2-5 of 10" ),
+        QStringLiteral( "Cut 2-5 of 10" ),
+        QStringLiteral( "Audio muted while playback runs slower than real time" ),
+        QStringLiteral( "GPU device lost: preview fell back to the CPU" ),
+    };
+    int triples = 0;
+    int violations = 0;
+    for( const QString &current : texts )
+        for( const QString &own : texts )
+            for( const QString &next : texts )
+            {
+                ++triples;
+                const QStringList v = statusActionViolations( current, own, next );
+                if( !v.isEmpty() && violations < 12 )
+                    std::fprintf( stderr, "R5 A1 triple current='%s' own='%s' next='%s': %s\n", current.toLocal8Bit().constData(),
+                                  own.toLocal8Bit().constData(), next.toLocal8Bit().constData(),
+                                  v.join( QStringLiteral( "; " ) ).toLocal8Bit().constData() );
+                violations += v.isEmpty() ? 0 : 1;
+            }
+    std::fprintf( stderr, "R5 A1 triples=%d violations=%d\n", triples, violations );
+    ASSERT_EQ( 343, triples );
+    ASSERT_EQ( 0, violations );
+}
+
+// The luna A1 input on a fake clock: a foreign notice (the conform audio-muted notice is 4000 ms; 0 = a notice that
+// stays, as the GPU device-loss notice does) is on the bar at t=0, frames arrive every 40 ms, and the first bad frame
+// is detected at time B. Swept: B over 0..6000 ms in 25 ms steps against notice lengths 0, 40, 1000, 3990, 4000,
+// 4010 and 6000 ms (241 x 7 = 1687 points). Invariants: the notice stays on screen for its whole length (never
+// replaced by the indicator), and the indicator is on screen at the first frame at or after both the notice's expiry
+// and B. RED on the r5 RED commit at every point with B before the notice's expiry.
+TEST(CorruptFrameResilience, R5_A1_ForeignNoticeOutlivesTheIndicatorAcrossASweep)
+{
+    const QString notice = QStringLiteral( "Audio muted while playback runs slower than real time" );
+    const QString bad = BadFramePlaybackPolicy::combinedStatusText( 1, 1, 100, 100 );
+    ASSERT_EQ( QStringLiteral( "Skipped 1 bad frame" ), bad );
+    const int64_t noticeLengths[] = { 0, 40, 1000, 3990, 4000, 4010, 6000 };
+    const int64_t frameMs = 40;
+    const int64_t endMs = 12000;
+    int points = 0;
+    int failed = 0;
+    for( int64_t noticeMs : noticeLengths )
+    {
+        for( int64_t detectAt = 0; detectAt <= 6000; detectAt += 25 )
+        {
+            ++points;
+            FakeStatusBar bar;
+            bar.show( notice, 0, noticeMs );
+            QString own;
+            bool replacedEarly = false;
+            int64_t shownAt = -1;
+            for( int64_t t = 0; t <= endMs; t += frameMs )
+            {
+                bar.tick( t );
+                applyIndicator( bar, own, t >= detectAt ? bad : QString(), t );
+                const bool noticeDue = noticeMs == 0 || t < noticeMs;
+                if( noticeDue && bar.message != notice ) replacedEarly = true;
+                if( shownAt < 0 && bar.message == bad ) shownAt = t;
+            }
+            // The first frame at or after max(notice expiry, B); a notice that stays means the indicator waits.
+            int64_t expectAt = -1;
+            if( noticeMs > 0 )
+            {
+                const int64_t from = std::max( noticeMs, detectAt );
+                expectAt = ( ( from + frameMs - 1 ) / frameMs ) * frameMs;
+            }
+            const bool ok = !replacedEarly && shownAt == expectAt;
+            if( !ok && failed < 8 )
+                std::fprintf( stderr, "R5 A1 sweep notice=%lldms detect=%lldms replaced_early=%d shown_at=%lld expected=%lld\n",
+                              (long long)noticeMs, (long long)detectAt, replacedEarly ? 1 : 0, (long long)shownAt,
+                              (long long)expectAt );
+            failed += ok ? 0 : 1;
+        }
+    }
+    std::fprintf( stderr, "R5 A1 sweep points=%d failed=%d\n", points, failed );
+    ASSERT_EQ( 1687, points );
+    ASSERT_EQ( 0, failed );
+}
+
+namespace
+{
+
+// refreshBadFrameIndicators' body in MainWindow.cpp (to the next MainWindow member definition).
+QString refreshBadFrameIndicatorsBody( const QString &src )
+{
+    const int start = src.indexOf( QStringLiteral( "void MainWindow::refreshBadFrameIndicators(" ) );
+    if( start < 0 ) return QString();
+    const int end = src.indexOf( QStringLiteral( "\nvoid MainWindow::" ), start + 1 );
+    return end < 0 ? QString() : src.mid( start, end - start );
+}
+
+// Every status-bar write of the indicator goes through ONE statusBarAction decision: one show and one clear, both
+// inside the switch over statusBarAction, and no ad-hoc currentMessage() comparison of its own anywhere else.
+QStringList indicatorStatusPinFailures( const QString &src )
+{
+    QStringList failures;
+    const QString body = refreshBadFrameIndicatorsBody( src );
+    if( body.isEmpty() ) return QStringList{ QStringLiteral( "refreshBadFrameIndicators not found" ) };
+    const QString decide = QStringLiteral( "BadFramePlaybackPolicy::statusBarAction( statusBar()->currentMessage(), m_badFrameStatusText," );
+    if( body.count( QStringLiteral( "statusBarAction(" ) ) != 1 || body.count( decide ) != 1 )
+        failures << QStringLiteral( "not exactly one statusBarAction( currentMessage, m_badFrameStatusText, ... ) decision" );
+    const int at = body.indexOf( decide );
+    const int switchEnd = at < 0 ? -1 : body.indexOf( QStringLiteral( "};" ), at );
+    if( body.count( QStringLiteral( "showMessage(" ) ) != 1 || body.count( QStringLiteral( "clearMessage(" ) ) != 1 )
+        failures << QStringLiteral( "not exactly one showMessage and one clearMessage" );
+    for( const QString &write : { QStringLiteral( "showMessage(" ), QStringLiteral( "clearMessage(" ) } )
+    {
+        const int w = body.indexOf( write );
+        if( w < 0 || at < 0 || switchEnd < 0 || w < at || w > switchEnd )
+            failures << QStringLiteral( "`%1` is outside the statusBarAction switch" ).arg( write );
+    }
+    if( body.count( QStringLiteral( "currentMessage()" ) ) != 1 )
+        failures << QStringLiteral( "a currentMessage() read outside the one decision" );
+    if( body.count( QStringLiteral( "applyIndicatorStatus(" ) ) != 3 )
+        failures << QStringLiteral( "not exactly three applyIndicatorStatus calls (clip closed, reshow, changed text)" );
+    return failures;
+}
+
+} // namespace
+
+// MainWindow.cpp needs the GUI build (not in console_tests), so the decision's use is pinned in its source text: the
+// pin passes on the real file and FAILS on each single mutation built in memory from it (a direct show of the new
+// text after the decision, the luna A1 shape; the decision bypassed by a helper of another name; the reshow gated on
+// its own currentMessage() test again). RED on the r5 RED commit: refreshBadFrameIndicators had two shows and two
+// clears of its own and no statusBarAction call.
+TEST(CorruptFrameResilience, R5_A1_EveryIndicatorStatusWriteGoesThroughStatusBarAction)
+{
+    const QString src = readRepoSource( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
+    ASSERT_FALSE( src.isEmpty() );
+    const QStringList real = indicatorStatusPinFailures( src );
+    for( const QString &f : real ) std::fprintf( stderr, "R5 A1 pin (real source): %s\n", f.toLocal8Bit().constData() );
+    ASSERT_EQ( 0, (int)real.size() );
+
+    struct Mutation
+    {
+        const char *name;
+        QString source;
+    };
+    std::vector<Mutation> mutations;
+    {
+        QString m = src;
+        const int body = m.indexOf( QStringLiteral( "void MainWindow::refreshBadFrameIndicators(" ) );
+        const int own = body < 0 ? -1 : m.indexOf( QStringLiteral( "m_badFrameStatusText = text;" ), body );
+        if( own >= 0 ) m.insert( own, QStringLiteral( "statusBar()->showMessage( text, 0 ); " ) );
+        mutations.push_back( { "direct-show-of-new-text", m } );
+    }
+    {
+        QString m = src;
+        m.replace( QStringLiteral( "BadFramePlaybackPolicy::statusBarAction(" ), QStringLiteral( "BadFramePlaybackPolicy::statusBarActionAlwaysShow(" ) );
+        mutations.push_back( { "decision-bypassed", m } );
+    }
+    {
+        QString m = src;
+        const int body = m.indexOf( QStringLiteral( "void MainWindow::refreshBadFrameIndicators(" ) );
+        const int reshow = body < 0 ? -1 : m.indexOf( QStringLiteral( "applyIndicatorStatus( m_badFrameStatusText );" ), body );
+        if( reshow >= 0 ) m.insert( reshow, QStringLiteral( "if( statusBar()->currentMessage().isEmpty() ) " ) );
+        mutations.push_back( { "reshow-own-test", m } );
+    }
+    int caught = 0;
+    for( const Mutation &mutation : mutations )
+    {
+        const bool changed = mutation.source != src;
+        const int n = (int)indicatorStatusPinFailures( mutation.source ).size();
+        std::fprintf( stderr, "R5 A1 mutation %s: changed=%d pin_failures=%d\n", mutation.name, changed ? 1 : 0, n );
         if( changed && n > 0 ) ++caught;
     }
     ASSERT_EQ( (int)mutations.size(), caught );

@@ -115,6 +115,24 @@ inline QString combinedStatusText( uint64_t badCount, uint64_t cutIn1, uint64_t 
     return bad + QStringLiteral( " | " ) + cut;
 }
 
+// What the bad-frame indicator does to the status bar. The bar shows `current`; the indicator last put `ownText` there
+// (empty: it owns nothing) and now wants `newText` (empty: nothing to say). One decision for all three
+// refreshBadFrameIndicators sites: the clip-closed clear, the unchanged-state reshow and the changed-text update.
+enum class StatusBarAction
+{
+    Leave,
+    Show,
+    Clear
+};
+
+inline StatusBarAction statusBarAction( const QString &current, const QString &ownText, const QString &newText )
+{
+    if( newText.isEmpty() )
+        return !ownText.isEmpty() && current == ownText ? StatusBarAction::Clear : StatusBarAction::Leave;
+    if( newText == ownText ) return current.isEmpty() ? StatusBarAction::Show : StatusBarAction::Leave;
+    return StatusBarAction::Show;
+}
+
 // Slider x (0..widthPx-1) of a 0-based frame; the slider's range is 0..totalFrames-1.
 inline int tickX( uint64_t frame, uint64_t totalFrames, int widthPx )
 {
