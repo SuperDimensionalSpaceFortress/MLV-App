@@ -345,10 +345,15 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [double]$Sec) 
     [pscustomobject]@{ ok = $true; timedOut = $false; value = $(if ($v.Count -gt 0) { $v[0] } else { $null }); error = $null }
 }
 
-function Stop-ShareUnreachable([string]$Detail) {
+function Stop-ShareUnreachable([string]$Detail, [string]$Root = '') {
     # MINI3-CUTOVER-STATE-GAPS-1 (adversary A13): Test-Path answers $false for a share ROOT this host has no SMB credential for (System error 5), exactly as for a
     # missing cache, so every SHARE_UNREACHABLE exit asks the root first (one attribute read, bounded, never a listing) and prints the typed line verbatim when
     # it is denied. The exit stays SHARE_UNREACHABLE (41); a readable or unreachable root keeps its own detail text only.
+    # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r7 (adversary pass 13 A1 on 83e65d45, siblings :385/:386/:865/:879): -Root is the share the failed operation used.
+    # Absent, it is the venue share. The DLL-outbox reads used to fall back to the venue share, so with -Venue bachelor a denied Ultra-Magnus root was probed
+    # as Bachelor (READABLE) and never named. Every caller whose share is not the venue's now passes it, and nothing relies on PowerShell's dynamic scoping
+    # (Invoke-UmRun's own $Share param shadowed $share, which is why its four exits already probed the submission share).
+    $probeRoot = $(if ($Root) { $Root } else { $share })
     $state = ''
     try {
         # Bounded by what is LEFT of the total cap as well as by -ProbeTimeoutSec (adversary pass 2, A16): this probe runs after the cap may have nearly passed.
@@ -359,12 +364,12 @@ function Stop-ShareUnreachable([string]$Detail) {
         $rbSec = [Math]::Min([int]$ProbeTimeoutSec, [int](Get-RemainingSec))
         if ($rbSec -ge 1) {
             $probeText = $(if ($TestShareRootProbe) { $TestShareRootProbe.ToString() } else { '' })
-            $rb = Invoke-Bounded { param($mod, $r, $pt) Import-Module -Name $mod -Force -DisableNameChecking; if ($pt) { (Get-ShareRootAccess -Root $r -Probe ([scriptblock]::Create($pt))).State } else { (Get-ShareRootAccess -Root $r).State } } @($shareRootModule, $share, $probeText) $rbSec
+            $rb = Invoke-Bounded { param($mod, $r, $pt) Import-Module -Name $mod -Force -DisableNameChecking; if ($pt) { (Get-ShareRootAccess -Root $r -Probe ([scriptblock]::Create($pt))).State } else { (Get-ShareRootAccess -Root $r).State } } @($shareRootModule, $probeRoot, $probeText) $rbSec
             # r18 merge of #814: an answer that arrived after the deadline is never acted on (#814's rule for every share read), so it adds no typed line.
             if ($rb.ok -and (Get-NightlyLeftSec) -gt 0.0) { $state = [string]$rb.value }
         }
     } catch { $state = '' }
-    if ($state -ceq 'ACCESS_DENIED') { Stop-Nightly 'SHARE_UNREACHABLE' "$Detail (the share root $share cannot be read: access denied, not a missing share; store the SMB credential for that host with cmdkey, tools\workstation\README.md step 6b)" -Verbatim @("SHARE_ACCESS_DENIED $share") }
+    if ($state -ceq 'ACCESS_DENIED') { Stop-Nightly 'SHARE_UNREACHABLE' "$Detail (the share root $probeRoot cannot be read: access denied, not a missing share; store the SMB credential for that host with cmdkey, tools\workstation\README.md step 6b)" -Verbatim @("SHARE_ACCESS_DENIED $probeRoot") }
     Stop-Nightly 'SHARE_UNREACHABLE' $Detail
 }
 
@@ -376,14 +381,15 @@ function Get-ProbeSec([string]$What) {
     [Math]::Min([double]$ProbeTimeoutSec, $left)
 }
 
-function Read-Share([string]$What, [scriptblock]$Script, [object[]]$ArgList) {
+function Read-Share([string]$What, [scriptblock]$Script, [object[]]$ArgList, [string]$Root = '') {
     # A bounded by-name read; a share that does not answer ends the call SHARE_UNREACHABLE (STAGE_CAP_EXCEEDED when what it was given was the rest of the cap).
+    # r7 (pass 13 A1 siblings): -Root names the share read (absent: the venue share), and the root probe of a failed read asks that share.
     $sec = Get-ProbeSec $What
     $b = Invoke-Bounded $Script $ArgList $sec
     if ($b.timedOut -and ($sec -lt $ProbeTimeoutSec -or $b.capCut)) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "reading $What : $($b.error), the rest of the $MaxTotalSec s cap" }
     # MINI3-CUTOVER-STATE-GAPS-1 (kept through the r18 merge of #814): both SHARE_UNREACHABLE exits go through Stop-ShareUnreachable (root probe, typed line).
-    if ($b.timedOut) { Stop-ShareUnreachable "reading $What : $($b.error)" }
-    if (-not $b.ok) { Stop-ShareUnreachable "reading $What failed: $($b.error)" }
+    if ($b.timedOut) { Stop-ShareUnreachable "reading $What : $($b.error)" -Root $Root }
+    if (-not $b.ok) { Stop-ShareUnreachable "reading $What failed: $($b.error)" -Root $Root }
     # r9 fix iteration (adversary A1 on be203fe6, sibling): an answer that arrived after the deadline is never acted on
     $past = -(Get-NightlyLeftSec)
     if ($past -ge 0.0) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "reading $What answered $([Math]::Round($past, 2)) s after the $MaxTotalSec s cap ran out; an answer past the cap is never acted on" }
@@ -833,20 +839,21 @@ function Invoke-UmRun([string]$Step, [string]$JobFile, [string[]]$Side, [string]
     # MINI3-CUTOVER-STATE-GAPS-1: um-run throws the typed 'SHARE_ACCESS_DENIED <root>' when the share ROOT cannot be read (System error 5: this host has no SMB
     # credential for it). It is printed verbatim FIRST, so no 'No agent heartbeat' text can come before it, and it keeps the SHARE_UNREACHABLE exit (41).
     if ($msg -match '^SHARE_ACCESS_DENIED (\S.*)$') { $deniedRoot = $Matches[1].Trim(); Stop-Nightly 'SHARE_UNREACHABLE' "um-run $Step : the share root $deniedRoot cannot be read (access denied, not a missing heartbeat): store the SMB credential for that host with cmdkey, tools\workstation\README.md step 6b" -Verbatim @("SHARE_ACCESS_DENIED $deniedRoot") }
-    if ($msg -match '^No agent heartbeat') { Stop-ShareUnreachable "um-run $Step : $msg" }
+    # r7 (pass 13 A1): each of the four exits below names the share the job was submitted to (-Root $Share) rather than leaning on $Share shadowing $share.
+    if ($msg -match '^No agent heartbeat') { Stop-ShareUnreachable "um-run $Step : $msg" -Root $Share }
     # r2: the drop refuses a cap (this call's deadline) that passed before its claim, before any share write; r3/r4: or during placement, before the job's
     # rename. r5 (Grok G5): the text says what holds in every case: the job was never made visible.
     if ($msg -match '^UMRUN_NOT_AFTER_CAP_PASSED(\s|$)') { Stop-Nightly 'STAGE_CAP_EXCEEDED' "um-run $Step ($JobId): the $MaxTotalSec s deadline passed before the job was made visible; nothing was submitted ($msg)" }
     # r5 (Grok G5): r4's placement-stall refusal means the share stalled through every re-derivation and the drop rolled its claim back, the job never visible.
     # That is the share not answering in time with nothing submitted, so SHARE_UNREACHABLE, never the step's generic failure.
-    if ($msg -match '^UMRUN_NOT_AFTER_PLACEMENT_STALL(\s|$)') { Stop-ShareUnreachable "um-run $Step ($JobId): the share stalled while the job was being placed; the job was never made visible, nothing was submitted ($msg)" }
+    if ($msg -match '^UMRUN_NOT_AFTER_PLACEMENT_STALL(\s|$)') { Stop-ShareUnreachable "um-run $Step ($JobId): the share stalled while the job was being placed; the job was never made visible, nothing was submitted ($msg)" -Root $Share }
     # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1: the drop's other two typed share-side refusals. Every throw of both sits before the job's own rename (its
     # catch TRIES to roll the claim back; r4, adversary A9 on 21714abc: a handle held through the rollback can leave the claim, which the producer's own
     # message then says and $msg carries verbatim), so the job was never visible and nothing was submitted: the share refusing or tearing the job's metadata is
     # SHARE_UNREACHABLE like the placement stall, not the step's generic failure. Adversary A1/A3: like every SHARE_UNREACHABLE exit these four go through
     # Stop-ShareUnreachable (the root probe, so a denied root prints SHARE_ACCESS_DENIED first), and the tokens match whole, not as a prefix.
-    if ($msg -match '^UMRUN_MOVE_ACCESS_DENIED(\s|$)') { Stop-ShareUnreachable "um-run $Step ($JobId): the share refused the job's metadata move; the job was never made visible, nothing was submitted ($msg)" }
-    if ($msg -match '^UMRUN_JOB_METADATA_VERIFY_FAILED(\s|$)') { Stop-ShareUnreachable "um-run $Step ($JobId): the share did not hold the job's metadata intact; the job was never made visible, nothing was submitted ($msg)" }
+    if ($msg -match '^UMRUN_MOVE_ACCESS_DENIED(\s|$)') { Stop-ShareUnreachable "um-run $Step ($JobId): the share refused the job's metadata move; the job was never made visible, nothing was submitted ($msg)" -Root $Share }
+    if ($msg -match '^UMRUN_JOB_METADATA_VERIFY_FAILED(\s|$)') { Stop-ShareUnreachable "um-run $Step ($JobId): the share did not hold the job's metadata intact; the job was never made visible, nothing was submitted ($msg)" -Root $Share }
     $last =$(if ($msg) { $msg } else { Get-LastLine ($c.out + "`n" + $c.err) '\S' })
     Stop-Nightly $FailToken "um-run $Step ($JobId) exit $($c.exit): $(if ($last) { ([string]$last).Trim() })"
 }
@@ -862,7 +869,7 @@ if ($buildInCache) {
     $t0 = (Get-NightlyElapsedSec)
     $script:Row.jobIds.dllPair = $dllId
     $dllOutbox = "$dllShare\outbox"
-    $pair = Read-Share "$dllOutbox\$dllId.result.json" $DllReuseByName @($reuseModule, $dllOutbox, $dllBaseId, $commit, $DllJobIdSuffix)
+    $pair = Read-Share "$dllOutbox\$dllId.result.json" $DllReuseByName @($reuseModule, $dllOutbox, $dllBaseId, $commit, $DllJobIdSuffix) -Root $dllShare
     if ($pair.Reusable) {
         $script:Row.steps.dllPair = 'harvested'
         Say "DLL pair harvested: $($pair.Line) (ended $($pair.EndedUtc)); not re-submitted"
@@ -876,7 +883,7 @@ if ($buildInCache) {
         if ($gen.exit -ne 0 -or -not (Test-Path -LiteralPath $dllJob -PathType Leaf) -or -not (Test-Path -LiteralPath $dllZip -PathType Leaf)) { Stop-Nightly 'DLLPAIR_FAILED' "the DLL-pair generator exit $($gen.exit) did not emit $dllId.job.ps1 + -source.zip (see $($script:WorkDir)\dllpair-gen.log$(if ($gen.logError) { "; $($gen.logError)" }))" }
         $u = Invoke-UmRun 'dllpair' $dllJob @($dllZip) $dllId $dllShare 3600 'DLLPAIR_FAILED' -LaterHarvest
         if ($u -ceq 'IN_USE') { Stop-Nightly 'DLLPAIR_FAILED' "$dllId became in use between the by-name check and the submission; not re-submitted" }
-        $pair = Read-Share "$dllOutbox\$dllId.result.json" $DllReuseByName @($reuseModule, $dllOutbox, $dllBaseId, $commit, $DllJobIdSuffix)
+        $pair = Read-Share "$dllOutbox\$dllId.result.json" $DllReuseByName @($reuseModule, $dllOutbox, $dllBaseId, $commit, $DllJobIdSuffix) -Root $dllShare
         if (-not $pair.Reusable) { Stop-Nightly 'DLLPAIR_FAILED' "the DLL-pair job ended but its result is not a clean pair for $commit ($($pair.Reason))" }
         $script:Row.steps.dllPair = 'built'
         Say "DLL pair built: $($pair.Line)"

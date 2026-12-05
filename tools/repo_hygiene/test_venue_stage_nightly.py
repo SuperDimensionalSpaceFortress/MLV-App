@@ -2654,5 +2654,91 @@ class NonFiniteBudgetEndpointTests(unittest.TestCase):
         self.assertIn("CTRL=False", out, both)
 
 
+@requires_windows_pwsh
+class ShareRootProbeAsksTheRefusingShareTests(unittest.TestCase):
+    """NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r7 (adversary pass 13 A1 on 83e65d45, siblings :385/:386/:836/:842/:848/:865/:879): a SHARE_UNREACHABLE exit's
+    root probe asks the root of the share that refused, never the venue share by default. With -Venue bachelor the DLL pair is read from and submitted to
+    Ultra-Magnus ($dllShare), so a denied Ultra-Magnus root prints SHARE_ACCESS_DENIED <that root> while the Bachelor root stays readable. The helpers are
+    lifted out of the driver as they are (the BoundedProbePausedParentTests harness), and the DLL-outbox reads are the driver's own statements, run verbatim.
+    The two shares must differ, and the -AgentShare seam makes them equal, so this cannot run through the whole driver."""
+
+    VENUE = "\\\\venue-host\\mlv-agent"
+    DLL = "\\\\dll-host\\g\\agent"
+
+    def prelude(self) -> str:
+        lift = BoundedProbePausedParentTests.lift
+        text = DRIVER.read_text(encoding="utf-8")
+        last_line = next(l for l in text.splitlines() if l.startswith("function Get-LastLine(")) + "\n"
+        return (BoundedProbePausedParentTests.PRELUDE
+                + f"$shareRootModule = '{psq(DV.parent / 'ShareRootAccess.psm1')}'; $ProbeTimeoutSec = 5; $MaxTotalSec = 3600\n"
+                + f"$share = '{self.VENUE}'; $dllShare = '{self.DLL}'; $dllOutbox = \"$dllShare\\outbox\"\n"
+                # only the DLL host's root is denied; the probe text is rebuilt in the worker, so it is self-contained
+                + "$TestShareRootProbe = { param($r) if ($r -like '\\\\dll-host\\*') { throw [System.UnauthorizedAccessException]::new('Access to the path is denied.') } }\n"
+                + last_line
+                + "".join(lift(DRIVER, n) for n in ("Invoke-Bounded", "Stop-ShareUnreachable", "Get-ProbeSec", "Read-Share")))
+
+    def run_ps(self, script: str) -> list[str]:
+        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180,
+                           stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        results = [m.rstrip("\r") for m in re.findall(r"(?m)^RESULT (.*)$", p.stdout)]
+        self.assertTrue(results, p.stdout + p.stderr)
+        return results
+
+    def assert_dll_root_denied(self, result: str) -> None:
+        self.assertTrue(result.startswith("STOP|SHARE_UNREACHABLE|"), result)
+        self.assertIn(f"(the share root {self.DLL} cannot be read: access denied", result)
+        self.assertTrue(result.endswith(f"|SHARE_ACCESS_DENIED {self.DLL}"), result)
+        self.assertNotIn(self.VENUE, result)
+
+    def test_a_failed_dll_outbox_read_asks_the_dll_share_root(self) -> None:
+        # RED on 83e65d45: Read-Share's probe took the script's $share (the venue share), which answered READABLE, so the DLL host's denied root was never named
+        # and the exit carried no SHARE_ACCESS_DENIED line. Both of the driver's DLL-outbox reads (before and after the submission) run verbatim here.
+        lines = [l.strip() for l in DRIVER.read_text(encoding="utf-8").splitlines() if re.search(r'Read-Share "\$dllOutbox\\', l)]
+        self.assertEqual(len(lines), 2, lines)
+        for line in lines:
+            with self.subTest(line=line):
+                script = (self.prelude()
+                          + "$DllReuseByName = { param($mod, $outbox, $id, $sha, $suffix) throw 'the outbox read failed (fixture)' }\n"
+                          + f"$reuseModule = 'm'; $dllId = 'playback-attr-3-cuda-dllpair-{S12}'; $dllBaseId = $dllId; $commit = '{SHA}'; $DllJobIdSuffix = ''\n"
+                          + "$s = ''; try { " + line + " } catch { $s = [string]$_.Exception.Message }\n"
+                          + "[Console]::Out.WriteLine('RESULT ' + $s); [Environment]::Exit(0)\n")
+                (result,) = self.run_ps(script)
+                self.assertIn("the outbox read failed (fixture)", result)
+                self.assert_dll_root_denied(result)
+
+    def test_every_um_run_share_refusal_asks_the_root_of_the_share_it_submitted_to(self) -> None:
+        # Pass 13 A1 (:849) and its siblings :836/:842/:848: Invoke-UmRun's four Stop-ShareUnreachable exits probe the share the job was SUBMITTED to. The DLL
+        # pair goes to $dllShare: a denied DLL root is named. The control submits to the venue share: its root is readable, so no denial line is printed even
+        # though the DLL root is denied. Invoke-UmRun is lifted as it is, its collaborators stubbed (the child prints the drop's typed refusal).
+        stubs = ("function Assert-VenueFree { }\nfunction Assert-StagePackageSideFile { }\nfunction Sync-NightlyDeadline { }\nfunction Say { }\n"
+                 "function Test-UmRunJobIdInUseMessage { $false }\n"
+                 "function Get-DvJobNotAfter { [pscustomobject]@{ budgetSec = $null; notAfterUtc = $null; capUtc = $null; source = 'fixture' } }\n"
+                 "function Invoke-Child { [pscustomobject]@{ timedOut = $false; killed = $false; exit = 1; out = ('UMRUN_ERROR ' + $env:FAKE_UMRUN_MSG); err = ''; capState = '' } }\n"
+                 "$script:Deadline = [DateTime]::UtcNow.AddHours(1); $UmRun = 'um-run.ps1'; $TestNotAfterSampleDelayMs = 0\n")
+        msgs = ["UMRUN_JOB_METADATA_VERIFY_FAILED x.meta.json did not round-trip to the share (fixture)",
+                "UMRUN_MOVE_ACCESS_DENIED source=a.repub destination=b.meta.json attempts=6 (fixture)",
+                "UMRUN_NOT_AFTER_PLACEMENT_STALL 300 s passed (fixture)",
+                "No agent heartbeat at the share (fixture)"]
+        calls = ""
+        for target in ("$dllShare", "$share"):
+            for m in msgs:
+                calls += (f"$env:FAKE_UMRUN_MSG = '{psq(m)}'; $s = ''\n"
+                          f"try {{ $null = Invoke-UmRun 'dllpair' 'job.ps1' @() 'playback-attr-3-cuda-dllpair-{S12}' {target} 3600 'DLLPAIR_FAILED' -LaterHarvest }} "
+                          "catch { $s = [string]$_.Exception.Message }\n[Console]::Out.WriteLine('RESULT ' + $s)\n")
+        results = self.run_ps(self.prelude() + stubs + BoundedProbePausedParentTests.lift(DRIVER, "Invoke-UmRun") + calls + "[Environment]::Exit(0)\n")
+        self.assertEqual(len(results), 2 * len(msgs), results)
+        for m, result in zip(msgs * 2, results):
+            self.assertIn(m.split(" ")[0], result)
+        for result in results[:len(msgs)]:
+            with self.subTest(target="dll", result=result):
+                self.assert_dll_root_denied(result)
+        for result in results[len(msgs):]:
+            with self.subTest(target="venue", result=result):
+                self.assertTrue(result.startswith("STOP|SHARE_UNREACHABLE|"), result)
+                self.assertNotIn("SHARE_ACCESS_DENIED", result)
+                self.assertTrue(result.endswith("|"), result)
+
+
 if __name__ == "__main__":
     unittest.main()
