@@ -21,6 +21,7 @@
 #include <QStringList>
 
 #include <cmath>
+#include <limits>
 
 namespace playback_info_label
 {
@@ -50,6 +51,8 @@ struct Facts
     double clipFps = 0.0;             // the clip's own rate (<= 0 = unknown, the fps field is omitted)
     double playbackRate = 0.0;        // the conform rate (getPlaybackFramerate)
     bool dropFrame = false;
+    bool dropCountKnown = false;      // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a drop-frame run is counting (DropFrameRunCount::armed)
+    qint64 droppedFrames = 0;         // its whole timeline frames jumped past (the overlay's "DF on (N dropped)")
     bool dualIsoClip = false;         // the Dual-ISO field is shown only for a Dual-ISO clip
     bool dualIsoOn = false;
     int width = 0;                    // source resolution (<= 0 = omitted)
@@ -177,9 +180,82 @@ inline QString fpsField( const Facts &facts )
     return text;
 }
 
-inline QString dropFrameField( const Facts &facts )
+/*! \brief PLAYBACK-INFO-DF-DROPPED-COUNT-1: the dropped frames of one drop-frame run, on the GUI thread only (MainWindow's
+ *  playbackHandling adds, from the drop-frame tick alone; Play start, a seek, a clip change and a DF toggle restart). Stop keeps
+ *  the last run's count on screen until one of those. Plain qint64: one thread, no lock. add() saturates, never overflows. */
+struct DropFrameRunCount
 {
-    return facts.dropFrame ? QStringLiteral( "DF on" ) : QStringLiteral( "DF off" );
+    bool armed = false;
+    qint64 dropped = 0;
+    void restart( bool arm ) { armed = arm; dropped = 0; }
+    void add( qint64 skipped )
+    {
+        if( !armed || skipped <= 0 ) return;
+        const qint64 room = std::numeric_limits<qint64>::max() - dropped;   // dropped is never negative, so no overflow here
+        dropped = skipped >= room ? std::numeric_limits<qint64>::max() : dropped + skipped;
+    }
+};
+
+/*! \brief r1 iteration 2 (adversary pass 2 A1 on c5a17f60): does restarting the run change the overlay's DF text? Shown with a count
+ *  -> "(0 dropped)" or "DF on", or "DF on" -> "(0 dropped)". A restart that changes it relabels once (through the playing gate): the
+ *  fps gate never marks the label dirty while frames come more than 500 ms apart, so it would keep the last run's count. A restart
+ *  that leaves the text alone (a clean run restarted while playing) adds nothing. */
+inline bool dropRunRestartChangesShownText( bool hadShown, qint64 hadDropped, bool armed )
+{
+    return hadShown != armed || ( hadShown && hadDropped != 0 );
+}
+
+/*! \brief r10 (adversary 1841f201 A1, introduced major): the run's count reaches the relabel key (MainWindow's m_playbackInfoInputs)
+ *  only from a PRESENTED frame (drawFrameReady). A playing tick that adds dropped frames and lands on the frame already presented is
+ *  suppressed as a duplicate draw (resize_playback_policy::suppressDuplicatePlaybackDraw), so nothing is presented and the shown count
+ *  froze while the run grew (24 fps, Cut 1..2, Loop and DF on, 125 ms polls: each tick laps back to frame 0 and adds two). The frame on
+ *  screen IS that tick's landing frame, so the suppressed tick republishes the key when the run's (armed, dropped, generation) differs
+ *  from the one last keyed; while playing that only marks the label dirty, so the one 250 ms gate still relabels (<= 4 Hz). A
+ *  suppressed tick that added nothing (no skipped frames) leaves the key alone and adds no relabel. */
+inline bool suppressedDrawRepublishesDropCount( bool runArmed, qint64 runDropped, quint64 runGeneration,
+                                                bool keyArmed, qint64 keyDropped, quint64 keyGeneration )
+{
+    return runArmed != keyArmed || runDropped != keyDropped || runGeneration != keyGeneration;
+}
+
+/*! \brief r9 (sol DC-07 on ad200690): the last value a Cut box's valueChanged handler saw. setSliders (Reset Receipt, a receipt
+ *  reapply) calls both Cut handlers directly even when the boxes keep their values, so focus alone does not prove a Cut edit.
+ *  moved() is called on EVERY handler run, signal or direct, with the box's own (clamped) value, and reports whether it moved. */
+struct CutValueSeen
+{
+    int value = 0;
+    bool moved( int now )
+    {
+        const bool changed = now != value;
+        value = now;
+        return changed;
+    }
+};
+
+/*! \brief A Cut box's valueChanged restarts the run only for the user's own edit (the box has focus; a clip load sets it without)
+ *  that moved the cut. Text typed over a box with the same number is a Cut action too: the box's textEdited hook restarts that. */
+inline bool cutBoxChangeRestartsDropRun( bool fileLoaded, bool boxHasFocus, bool cutMoved )
+{
+    return fileLoaded && boxHasFocus && cutMoved;
+}
+
+/*! \brief The count as shown: never negative, and past kDroppedCountDisplayMax "999999+" so the field's width stays bounded. */
+constexpr qint64 kDroppedCountDisplayMax = 999999;
+inline QString droppedCountText( qint64 n )
+{
+    if( n < 0 ) return QStringLiteral( "0" );
+    if( n > kDroppedCountDisplayMax ) return QString::number( kDroppedCountDisplayMax ) + QStringLiteral( "+" );
+    return QString::number( n );
+}
+
+/*! \brief "DF off", "DF on", or (the overlay, `includeCount`, while a run is counting) "DF on (N dropped)". No percent: it needs
+ *  a second counter (presented frames) and widens the line. */
+inline QString dropFrameField( const Facts &facts, bool includeCount )
+{
+    if( !facts.dropFrame ) return QStringLiteral( "DF off" );
+    if( includeCount && facts.dropCountKnown )
+        return QStringLiteral( "DF on (" ) + droppedCountText( facts.droppedFrames ) + QStringLiteral( " dropped)" );
+    return QStringLiteral( "DF on" );
 }
 
 inline QString dualIsoField( const Facts &facts )
@@ -208,7 +284,10 @@ inline QString compose( const Facts &facts, const Toggles &toggles, bool include
 
     QStringList lineB;
     if( toggles.fps && includeFps ) lineB << fpsField( facts );
-    if( toggles.fps ) lineB << dropFrameField( facts );
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: the dropped count is overlay-only. The twin keeps "DF on": updatePlaybackInfoLabel treats
+    // a twin change as a non-fps change (setText plus a playback_info_label.update log line), which a count moving while playing
+    // would trigger up to 4 times a second.
+    if( toggles.fps ) lineB << dropFrameField( facts, includeFps );
     if( toggles.dualIso ) lineB << dualIsoField( facts );
     if( toggles.resolution ) lineB << resolutionField( facts );
     lineB.removeAll( QString() );
