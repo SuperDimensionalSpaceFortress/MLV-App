@@ -8,6 +8,7 @@
 //   (3) exportSingleFile (CDNG writes Bayer data and never debayers) does not reference the advisor;
 //   (4) no platform/qt source other than main.cpp and MLVApp.pro names DebayerAdvisor (no GUI caller in this slice);
 //       files in qmake's output folders (release, debug, build-*, obj, moc, ui, rcc and the dotted forms) are not sources;
+//       a source file the scan cannot read is reported as unreadable:<path>, never skipped;
 //   (5) main.cpp registers --debayer-advisor-apply, keeps it out of renderedOptionSet, refuses it for CDNG (exit 2) and
 //       stores it in BatchContext; addBatchOptionShapes knows its shape;
 //   (6) ReceiptSettings' default debayer is still AMaZE, and BatchContext's apply default is false.
@@ -206,8 +207,8 @@ static bool readWholeSource(const QString & path, QByteArray * text)
     return true;
 }
 
-// The sorted paths (relative to root) of the source files under root that name DebayerAdvisor; *scanned counts the
-// source files read.
+// The sorted paths (relative to root) of the source files under root that name DebayerAdvisor, plus unreadable:<path>
+// for each source file that could not be read; *scanned counts the source files tried.
 static QStringList sourcesNamingTheAdvisor(const QString & root, int * scanned, SourceReader read = readWholeSource)
 {
     const QStringList suffixes{ QStringLiteral("cpp"), QStringLiteral("h"), QStringLiteral("hpp"), QStringLiteral("c"),
@@ -222,7 +223,11 @@ static QStringList sourcesNamingTheAdvisor(const QString & root, int * scanned, 
         if (!suffixes.contains(QFileInfo(path).suffix().toLower())) continue;
         ++*scanned;
         QByteArray text;
-        if (!read(path, &text)) continue;
+        if (!read(path, &text)) {
+            // Never a silent skip: a caller in a file the scan could not read would go unreported.
+            naming << QStringLiteral("unreadable:") + rel;
+            continue;
+        }
         if (QString::fromUtf8(text).contains(QStringLiteral("DebayerAdvisor"), Qt::CaseInsensitive))
             naming << rel;
     }
