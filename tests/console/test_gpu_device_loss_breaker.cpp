@@ -761,7 +761,9 @@ QStringList debayerLockSitesWithoutAReCheck(const QString & source)
     return lockSitesWithoutAReCheck(source, "GpuDebayer.cpp",
         {QStringLiteral("QMutexLocker locker(&live.mutex);"), QStringLiteral("QMutexLocker locker(&mutex);"),
          QStringLiteral("live.mutex.tryLock(")},
-        {QStringLiteral("runtime.create("), QStringLiteral("runtime.run("), QStringLiteral(".runPostWbGlTexture("),
+        // PLAYBACK-BACKEND-SETTING-UI-1 r17 (adversary f117acbd:A3): every create now goes through createAmazeUnlessWedged
+        {QStringLiteral("runtime.create("), QStringLiteral("createAmazeUnlessWedged("), QStringLiteral("runtime.run("),
+         QStringLiteral(".runPostWbGlTexture("),
          QStringLiteral(".runPostWbGlTextureFromR16GlTexture("), QStringLiteral(".runPostWbGlTextureFromDeviceBayer16("),
          QStringLiteral("setLiveReducedHnyquist("), QStringLiteral("runtime.setReducedHnyquist(")},
         QStringLiteral("llrpGpuCudaSuppressed()"));
@@ -1313,8 +1315,9 @@ TEST(GpuDeviceLossBreaker, EveryCudaAmazeEntryRefusesWhileSuppressed)
         const QString text = debayer.mid(body, end - body);
         const int check = text.indexOf(QStringLiteral("llrpGpuCudaSuppressed()"));
         ASSERT_TRUE(check >= 0);
-        for (const char * call : {"loadAmazeDebayerRuntime(", ".ensure(", "runtime.create(", "liveAmazeTextureRuntime()",
-                                  "gpuAmazeDebayerApplyGpuOffscreen("})
+        // r17 (adversary f117acbd:A3): the create is createAmazeUnlessWedged(runtime) now; both spellings stay behind the check
+        for (const char * call : {"loadAmazeDebayerRuntime(", ".ensure(", "runtime.create(", "createAmazeUnlessWedged(",
+                                  "liveAmazeTextureRuntime()", "gpuAmazeDebayerApplyGpuOffscreen("})
         {
             const int c = text.indexOf(QString::fromLatin1(call));
             ASSERT_TRUE(c < 0 || check < c);
@@ -1428,7 +1431,14 @@ QStringList backendAcquisitionsWithoutADrain(const QString & source)
         {
             if (helperFrom >= 0 && helperTo > helperFrom && at > helperFrom && at < helperTo) continue;   // r16: the helper itself
             const int from = at + acquire.size();
-            const int next = source.indexOf(unlock, from);
+            // PLAYBACK-BACKEND-SETTING-UI-1 r17 (adversary f117acbd:A2): the give-back of a take won in a wedged session
+            // (`if(llrpGpuPlaybackReconWedged()) { pthread_mutex_unlock(...); return ...; }` right after a bounded trylock loop)
+            // touches nothing and returns; the acquisition's own unlock is the next one after it
+            const QString giveBack = QStringLiteral("if(llrpGpuPlaybackReconWedged()) { ") + unlock + QStringLiteral("; return ");
+            int next = source.indexOf(unlock, from);
+            while (next >= 0 && next >= giveBack.indexOf(unlock) &&
+                   source.mid(next - giveBack.indexOf(unlock), giveBack.size()) == giveBack)
+                next = source.indexOf(unlock, next + 1);
             const QString region = source.mid(from, (next < 0 ? source.size() : next) - from);
             const int drainAt = region.indexOf(drain);
             const QString ahead = drainAt < 0 ? region : region.left(drainAt);
