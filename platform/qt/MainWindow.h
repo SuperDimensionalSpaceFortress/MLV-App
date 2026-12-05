@@ -1302,7 +1302,7 @@ private:
     // in flight when a re-open is slower than the resync interval)
     std::vector<quint64> m_avSyncResyncAwaitTickets;
     // r5 (G7; passes 13 A1 and 14 A1): each awaited resync's cause and apply time, booked against the rate limits when it lands
-    struct AvSyncResyncBooking { quint64 ticket; playback_av_sync::Cause cause; double appliedMs; };
+    struct AvSyncResyncBooking { quint64 ticket; quint64 token; };   // r6: the Controller's booking, made at the apply
     std::vector<AvSyncResyncBooking> m_avSyncResyncAwaitBookings;
     playback_av_sync::ShownStamp m_avSyncShown;   // r2 (A5): the present's drift is read when the frame is shown
     int m_avSyncDeferredFrame = -1;               // r2 (A5): the frame whose check waits for its paint
@@ -2411,6 +2411,7 @@ private:
     void noteAvSyncResyncRefused( int displayFrame, double nowMs );                   // r5 (G7)
     void settleAvSyncResyncAwait( void );                                             // r2 (A2)
     void abandonAvSyncResyncAwait( void );                                            // r3 (pass 6 A6)
+    void refundAvSyncResyncBookings( void );                                          // r6 (G8)
     void applyPlaybackConformSettings( bool persist );
     void refreshPlaybackFpsStatus( void );
     double playbackPaceGuardFps( void );

@@ -71,6 +71,13 @@ inline constexpr double kStallGapFloorMs = 150.0;
 inline constexpr double kCatchUpLogIntervalMs = 1000.0;
 /*! r2 (adversary A4 on 2a06342c): at most one Ineffective audio resync per this interval. */
 inline constexpr double kIneffectiveResyncIntervalMs = 4000.0;
+/*! r6: booked resyncs kept by the Controller. Each settles before the next can be asked, so live ones are at least
+ *  kMinAudioResyncIntervalMs apart, and evicting the oldest of a full set never drops one still inside a limit's window. */
+inline constexpr int kBookedResyncCapacity = 16;
+static_assert( ( kBookedResyncCapacity - 1 ) * kMinAudioResyncIntervalMs > kIneffectiveResyncIntervalMs
+            && ( kBookedResyncCapacity - 1 ) * kMinAudioResyncIntervalMs > kStormWindowMs
+            && kBookedResyncCapacity > kStormMaxAudioResyncs,
+               "an evicted booking must be past every rate limit's window" );
 /*! r2 (adversary pass 4 A4 on 50f4cb3f): a catch-up stops this far short of the Loop seam (the wrap fires AT it). */
 inline constexpr double kSeamMarginFrames = 1e-6;
 /*! r5 (adversary pass 11 A2 on 489c5da4): the most a catch-up's landing leads the audio (frames); under kThresholdFrames, so a
@@ -264,25 +271,71 @@ public:
     {
         m_anchorValid = false;
         resetCorrection();
-        m_stormCount = 0;
-        m_lastResyncValid = false;
+        m_bookedCount = 0;   // r6: every booking is dropped (a later landing or refund of one is a no-op)
         m_lastPresentValid = false;
         m_discontinuity = Cause::None;
         m_gapCount = 0;
         m_gapNext = 0;
-        m_lastIneffectiveValid = false;
         m_lastGapMs = 0.0;   // r2 (advisory pass 5 A7): a fresh Play classifies with its own gaps
     }
 
-    /*! r5 (Grok CoS G7 on 0608c720; fix iterations 1 and 2, passes 13 A1 and 14 A1): an A/V resync this controller asked for is
-     *  booked against its rate limits (the interval, the storm ring, and for Ineffective the 4 s limit) only once it HAPPENED:
-     *  the consumer applied it (not withdrawn, not superseded by a seek's sync) and its own sync ticket landed (not a failed
-     *  re-open). MainWindow calls this from settleAvSyncResyncAwait with the cause and the time it was applied. A no-op with no
-     *  anchor (the audio stopped since: clearAnchor already restarted the limits). */
-    void bookLandedResync( Cause cause, double appliedMs )
+    /*! r6 (HUB RULING 2026-12-05T15:4xZ; Grok CoS G8; adversary pass 15 A1 on d87805ff): an A/V resync is booked against its rate
+     *  limits (the interval, the storm ring, and for Ineffective the 4 s limit) where the consumer APPLIES it, so no window ever
+     *  exists in which a resync happened but is not counted. While its ticket is in flight the booking holds every limit at the
+     *  present time (nothing is asked until it settles; the audio is not a clock until it lands anyway). landResync() re-stamps it
+     *  to the time its own ticket was seen landed (the limits run from when the audio actually resynced: pass 15 A1); refundResync()
+     *  removes it exactly once (failed ticket, barrier timed out, abandoned); refundPendingResyncs() removes every one still in
+     *  flight (a seek's sync superseded it); clearAnchor() drops them all. Returns the booking's token (never 0), or 0 when nothing
+     *  was booked (no anchor, or a time that is not finite). A withdrawn or memo-refused resync never reaches the apply. */
+    std::uint64_t bookAppliedResync( Cause cause, double appliedMs )
     {
-        if( !m_anchorValid || !std::isfinite( appliedMs ) ) return;
-        bookResync( cause, appliedMs );
+        if( !m_anchorValid || !std::isfinite( appliedMs ) ) return 0;
+        if( m_bookedCount == kBookedResyncCapacity )   // the oldest is past every limit (static_assert below)
+        {
+            for( int i = 1; i < kBookedResyncCapacity; ++i ) m_booked[i - 1] = m_booked[i];
+            --m_bookedCount;
+        }
+        Booked &b = m_booked[m_bookedCount++];
+        b.token = ++m_lastBookedToken;
+        b.cause = cause;
+        b.ms = appliedMs;
+        b.pending = true;
+        return b.token;
+    }
+
+    /*! r6: the booking's own ticket landed (seen at \a landedMs): the limits run from the landing from now on. A no-op for a
+     *  booking already landed or refunded (exactly once). */
+    void landResync( std::uint64_t token, double landedMs )
+    {
+        for( int i = 0; i < m_bookedCount; ++i )
+        {
+            Booked &b = m_booked[i];
+            if( token == 0 || b.token != token || !b.pending ) continue;
+            b.pending = false;
+            if( std::isfinite( landedMs ) && landedMs > b.ms ) b.ms = landedMs;
+            return;
+        }
+    }
+
+    /*! r6: the resync never happened (its ticket failed, the barrier timed out, a Play start abandoned it): removed once. */
+    void refundResync( std::uint64_t token )
+    {
+        for( int i = 0; i < m_bookedCount; ++i )
+        {
+            if( token == 0 || m_booked[i].token != token ) continue;
+            for( int j = i + 1; j < m_bookedCount; ++j ) m_booked[j - 1] = m_booked[j];
+            --m_bookedCount;
+            return;
+        }
+    }
+
+    /*! r6: a seek's (or wrap's) sync was applied: every resync still in flight was superseded by it and is refunded. */
+    void refundPendingResyncs()
+    {
+        int kept = 0;
+        for( int i = 0; i < m_bookedCount; ++i )
+            if( !m_booked[i].pending ) m_booked[kept++] = m_booked[i];
+        m_bookedCount = kept;
     }
 
     bool anchorValid() const { return m_anchorValid; }
@@ -393,12 +446,12 @@ public:
         {
             // r2 (adversary A4 on 2a06342c): at most one Ineffective resync per kIneffectiveResyncIntervalMs; a sooner
             // escalation restarts the count (the catch-ups go on holding what they can; no Suppressed line per present)
-            if( m_lastIneffectiveValid && nowMs - m_lastIneffectiveMs < kIneffectiveResyncIntervalMs )
+            if( ineffectiveHeld( nowMs ) )
             {
                 m_ineffective = 0;
                 return d;
             }
-            return resync( d, Cause::Ineffective, nowMs );   // r5 (G7): m_lastIneffectiveMs is booked where it is applied
+            return resync( d, Cause::Ineffective, nowMs );   // r6: booked where it is applied (bookAppliedResync)
         }
         return d;
     }
@@ -603,36 +656,43 @@ private:
         d.cause = cause;
         m_pendingFrames = 0.0;   // A12: no catch-up rides along with an audio resync
         int inWindow = 0;
-        for( int i = 0; i < m_stormCount; ++i )
-            if( nowMs - m_stormRing[i] < kStormWindowMs ) ++inWindow;
-        if( ( m_lastResyncValid && nowMs - m_lastResyncMs < kMinAudioResyncIntervalMs )
-         || inWindow >= kStormMaxAudioResyncs )
+        bool intervalHeld = false;
+        for( int i = 0; i < m_bookedCount; ++i )
+        {
+            const double at = bookedAt( m_booked[i], nowMs );
+            if( nowMs - at < kStormWindowMs ) ++inWindow;
+            if( nowMs - at < kMinAudioResyncIntervalMs ) intervalHeld = true;
+        }
+        if( intervalHeld || inWindow >= kStormMaxAudioResyncs )
         {
             d.action = Action::Suppressed;
             return d;
         }
-        // r5 (Grok CoS G7 on 0608c720): asked, not booked: bookLandedResync() books it once it was applied and its ticket landed
+        // r6: asked, not booked: the consumer books it where it applies it (bookAppliedResync)
         d.action = Action::ResyncAudio;
         return d;
     }
 
-    /*! r5 (G7): a resync that happened at \a appliedMs: the interval, the storm ring and (Ineffective) the 4 s limit. */
-    void bookResync( Cause cause, double appliedMs )
+    /*! r6: one booked resync. \a ms is its apply time, re-stamped to its landing once landed. */
+    struct Booked
     {
-        // the ring keeps the newest kStormMaxAudioResyncs resyncs
-        if( m_stormCount < kStormMaxAudioResyncs ) m_stormRing[m_stormCount++] = appliedMs;
-        else
-        {
-            for( int i = 1; i < kStormMaxAudioResyncs; ++i ) m_stormRing[i - 1] = m_stormRing[i];
-            m_stormRing[kStormMaxAudioResyncs - 1] = appliedMs;
-        }
-        m_lastResyncValid = true;
-        m_lastResyncMs = appliedMs;
-        if( cause == Cause::Ineffective )
-        {
-            m_lastIneffectiveValid = true;
-            m_lastIneffectiveMs = appliedMs;
-        }
+        std::uint64_t token = 0;
+        Cause cause = Cause::None;
+        double ms = 0.0;
+        bool pending = false;   // applied, its ticket not settled yet
+    };
+
+    /*! r6: the time a booking counts from at \a nowMs: a resync still in flight counts as happening now (it holds every limit
+     *  until it lands or is refunded), a landed one from its landing. */
+    static double bookedAt( const Booked &b, double nowMs ) { return b.pending ? nowMs : b.ms; }
+
+    /*! r6: at most one Ineffective resync per kIneffectiveResyncIntervalMs, from its landing (or while it is in flight). */
+    bool ineffectiveHeld( double nowMs ) const
+    {
+        for( int i = 0; i < m_bookedCount; ++i )
+            if( m_booked[i].cause == Cause::Ineffective && nowMs - bookedAt( m_booked[i], nowMs ) < kIneffectiveResyncIntervalMs )
+                return true;
+        return false;
     }
 
     bool m_anchorValid = false;
@@ -659,16 +719,15 @@ private:
     double m_lastPresentMs = 0.0;
     double m_lastGapMs = 0.0;
 
-    bool m_lastResyncValid = false;
-    double m_lastResyncMs = 0.0;
-    double m_stormRing[kStormMaxAudioResyncs] = {};
-    int m_stormCount = 0;
+    // r6: the booked resyncs, oldest first (one settles before the next can be asked, so they are kMinAudioResyncIntervalMs
+    // apart at least: the capacity outlasts every limit's window)
+    Booked m_booked[kBookedResyncCapacity] = {};
+    int m_bookedCount = 0;
+    std::uint64_t m_lastBookedToken = 0;   // never reset: a token from before a clearAnchor never matches a new booking
 
     double m_gapRing[kFloorGapSamples] = {};
     int m_gapCount = 0;
     int m_gapNext = 0;
-    bool m_lastIneffectiveValid = false;
-    double m_lastIneffectiveMs = 0.0;
 };
 
 /*! r2 (adversary A5 on 2a06342c): a present's drift is read when the frame is SHOWN, not when it was handed to the
