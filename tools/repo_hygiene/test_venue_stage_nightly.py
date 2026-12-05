@@ -2152,8 +2152,12 @@ class BoundedProbePausedParentTests(unittest.TestCase):
                       + f"$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + {left_sec}\n"
                       f"try {{ $c = Invoke-Child 'probe' '' @() -CommandText \"{marker_cmd}\"; "
                       "$s = 'CHILD started=' + $c.started + ' timedOut=' + $c.timedOut } catch { $s = [string]$_.Exception.Message }\n"
-                      "Start-Sleep -Milliseconds 1500; [Console]::Out.WriteLine('RESULT ' + $s); [Environment]::Exit(0)\n")
+                      "Start-Sleep -Milliseconds 1500; [Console]::Out.WriteLine('RESULT ' + $s)\n"
+                      "if ($c) { [Console]::Out.WriteLine('KILLED ' + $c.killed) }\n"
+                      "$log = Join-Path $script:WorkDir 'probe.log'; if (Test-Path -LiteralPath $log) { [Console]::Out.WriteLine('LOG ' + @(Get-Content -LiteralPath $log)[0]) }\n"
+                      "[Environment]::Exit(0)\n")
             out = self.run_ps(script)
+            self.last_child_out = out
             m = re.search(r"(?m)^RESULT (.*)$", out)
             self.assertIsNotNone(m, out)
             return m.group(1).rstrip("\r"), marker.exists()
@@ -2184,6 +2188,35 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         result, ran = self.child(left_sec=4.5, after_wait_bound_ms=7000, child_delay_ms=4000)
         self.assertEqual(result, "CHILD started=True timedOut=True")
         self.assertTrue(ran, "the child really ran to its end (it was not killed); only its exit is not acted on")
+
+    def test_r3_a3_a_child_that_exited_past_the_cap_is_never_reported_as_killed(self) -> None:
+        # adversary A3 on 45237673: the same schedule as above (the child exits on its own past the cap, nobody kills it). RED on 45237673: no killed field and
+        # the log said exit=killed-at-cap, so um-run's STAGE_UNRESOLVED and the assembler's exit said "was killed". Fixed: killed=False, the log names the exit.
+        result, ran = self.child(left_sec=4.5, after_wait_bound_ms=7000, child_delay_ms=4000)
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertTrue(ran)
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
+        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=exit-seen-past-cap \(code 0, not acted on\)\r?$")
+
+    def test_r3_a3_control_a_child_killed_at_the_cap_is_reported_as_killed(self) -> None:
+        result, ran = self.child(left_sec=3.5, before_start_ms=4000)
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED True\r?$")
+        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=killed-at-cap\r?$")
+
+    def test_r3_a4_a_worker_its_gate_refused_is_a_cap_cut_never_a_share_error(self) -> None:
+        # adversary A4 on 45237673: 1.5 s left passes the pre-launch check, the parent pauses 2 s before the launch (the worker starts past the cap and its gate
+        # throws VENUE_READ_NOT_STARTED), then 1 s after it, so the handle is already signaled when the zero wait runs. RED on 45237673: the catch returned
+        # ok=False timedOut=False with no capCut, which Read-Share :362 and the cache probe :609 typed SHARE_UNREACHABLE (41). Fixed: a cap cut (50).
+        fn = self.lift(DRIVER, "Invoke-Bounded")
+        clock = "    $clock = [Diagnostics.Stopwatch]::StartNew()\n"
+        self.assertEqual(fn.count(clock), 1)
+        fn = fn.replace(clock, "    Start-Sleep -Milliseconds 2000;" + clock[3:])
+        fn = self.inject(fn, self.LAUNCH_LINE, 1000)
+        script = (self.PRELUDE + fn + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 1.5\n"
+                  "$r = Invoke-Bounded { 'ANSWER' } @() 2\n"
+                  "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' capCut=' + $r.capCut); [Environment]::Exit(0)\n")
+        self.assertIn("BOUNDED ok=False timedOut=True capCut=True", self.run_ps(script))
 
     def test_a2_iteration_2_a_worker_launched_past_the_cap_reads_nothing(self) -> None:
         # adversary A2 on 76c7b057: 1.5 s left passes the pre-launch check, then the parent pauses 2 s before BeginInvoke, so the worker starts past the cap, and
