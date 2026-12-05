@@ -38,15 +38,18 @@ Promotion gate, in order; the first failure refuses with its exit code and write
 
 Exit codes:
   0   promoted (pin written)
-  2   bad arguments (version not plain semver, no version resolvable, WorkDir missing)
+  2   bad arguments (version not plain semver, no version resolvable, WorkDir missing, a -*TimeoutSec
+      outside 1..86400, -PinFile inside -EvidenceDir); nothing is written
   10  npm install failed
   11  installed exe missing, or its --version is not <version>
   12  read-only sandbox probe failed in every candidate sandbox mode
   13  write probe NOT denied (the read-only sandbox let a write through)
-  14  an exec probe not EXEC_OK (no shell exec ran: blind, timed out, or no exec attempted); the
-      message names the model, and no pin is written even if earlier models passed
+  14  an exec probe not EXEC_OK (no shell exec ran: blind, or no exec attempted; or the probe did not
+      end on its own with exit 0: EXEC_TIMED_OUT / EXEC_EXIT_NONZERO); the message names the model,
+      and no pin is written even if earlier models passed
   15  a probe reported an auth/login failure -- stopped; this script never runs auth commands
-  16  pin or evidence write failed
+  16  pin or evidence write failed (promotion.json is written before the pin is published, so a
+      failed evidence write leaves no pin)
   17  `codex mcp list --json` unreadable, so MCP could not be disabled for the exec probe
   18  model resolution failed for the exec probe: some tier in -Tiers did not resolve (stale or
       missing models cache, no listed model) (pass -Model to skip it)
@@ -90,7 +93,10 @@ $WindowsSandbox = $WindowsSandbox.ToLowerInvariant()
 # Same rule as Invoke-Lane.ps1 ($CODEX_PIN_EXE_RELATIVE / $CODEX_PIN_VERSION_PATTERN); the
 # containment tests pin both literals in both files.
 $CODEX_PIN_EXE_RELATIVE = 'node_modules\.bin\codex.cmd'
-$CODEX_PIN_VERSION_PATTERN = '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+$CODEX_PIN_VERSION_PATTERN = '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z'
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r4 (r2b pass 3 A10): every -*TimeoutSec is 1..86400 s, so its milliseconds
+# always fit the Int32 waits below (2147484 s overflowed them into an untyped throw).
+$MAX_TIMEOUT_SEC = 86400
 # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A3): resolve-codex-tier.py's FETCHED_AT_RE (RFC 3339), the
 # one stamp grammar the resolver, this promoter and Invoke-Lane.ps1 share; a test keeps the three equal.
 $CODEX_FETCHED_AT_PATTERN = '\A[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})\z'
@@ -191,20 +197,24 @@ function Add-Step([string]$Name, [string]$Outcome, $Run = $null, [hashtable]$Ext
     Write-Host ("[promote-codex-pin] {0}: {1}" -f $Name, $Outcome)
 }
 
+# Returns $true only when promotion.json was written. r4 (r2b pass 3 A8): the success path refuses (exit 16)
+# on $false; r4 (A7): nothing is written before the evidence dir passed its checks ($evidence.evidenceDir set).
 function Write-Evidence {
-    if (-not $EvidenceDir) { return }
+    if (-not $evidence.Contains('evidenceDir') -or -not $evidence.evidenceDir) { return $false }
     try {
         $evidence.endedUtc = [DateTime]::UtcNow.ToString('o')
-        [System.IO.File]::WriteAllText((Join-Path $EvidenceDir 'promotion.json'),
+        [System.IO.File]::WriteAllText((Join-Path $evidence.evidenceDir 'promotion.json'),
             ($evidence | ConvertTo-Json -Depth 8), [System.Text.UTF8Encoding]::new($false))
+        return $true
     } catch {
         Write-Host "[promote-codex-pin] evidence write failed: $($_.Exception.Message)"
+        return $false
     }
 }
 
 function Stop-Promotion([int]$Code, [string]$Why) {
     $evidence.result = "REFUSED: $Why"; $evidence.exitCode = $Code
-    Write-Evidence
+    [void](Write-Evidence)
     Write-Host "[promote-codex-pin] REFUSED exit $Code -- $Why"
     exit $Code
 }
@@ -217,6 +227,11 @@ function Test-AuthFailure($Run, [string]$Step) {
 }
 
 # ------------------------------------------------------------------ 0. arguments
+foreach ($bound in @(@('-ExecTimeoutSec', $ExecTimeoutSec), @('-ProbeTimeoutSec', $ProbeTimeoutSec), @('-InstallTimeoutSec', $InstallTimeoutSec))) {
+    if ($bound[1] -lt 1 -or $bound[1] -gt $MAX_TIMEOUT_SEC) {
+        Write-Host "[promote-codex-pin] REFUSED exit 2 -- $($bound[0]) $($bound[1]) is outside 1..$MAX_TIMEOUT_SEC seconds"; exit 2
+    }
+}
 if (-not (Test-Path -LiteralPath $WorkDir -PathType Container)) {
     Write-Host "[promote-codex-pin] REFUSED exit 2 -- WorkDir not found: $WorkDir"; exit 2
 }
@@ -236,6 +251,16 @@ $exe = [System.IO.Path]::Combine($prefix, $CODEX_PIN_EXE_RELATIVE)
 $evidence.version = $Version; $evidence.prefix = $prefix; $evidence.exe = $exe
 if (-not $EvidenceDir) {
     $EvidenceDir = [System.IO.Path]::Combine($PinRoot, ('{0}-promotion-{1}' -f $Version, [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')))
+}
+# r4 (r2b pass 3 A7): the evidence dir is this script's scratch (promotion.json, probe transcripts, the
+# write-probe dirs), so a -PinFile inside it was overwritten by evidence. Both are compared as full paths
+# (PowerShell's location for a relative path, as Move-Item reads it) and the pin is refused, exit 2, before
+# anything is written. $PinFile stays that full path, so the staged pin and the move name one file.
+$PinFile = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PinFile))
+$evidenceFull = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidenceDir)).TrimEnd('\', '/')
+if ($PinFile.Equals($evidenceFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+    $PinFile.StartsWith($evidenceFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is inside -EvidenceDir '$evidenceFull' (the evidence would overwrite it)"; exit 2
 }
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
 $EvidenceDir = (Resolve-Path -LiteralPath $EvidenceDir).Path
@@ -483,7 +508,8 @@ try {
     foreach ($server in $listed) {
         $np = if ($null -ne $server) { $server.PSObject.Properties['name'] } else { $null }
         $name = if ($null -ne $np) { [string]$np.Value } else { '' }
-        if ($name -notmatch '^[A-Za-z0-9_-]+$') { throw "unusable server name '$name'" }
+        # r4: \A...\z, since `$` also matches before a final LF ('node_repl<LF>' passed).
+        if ($name -notmatch '\A[A-Za-z0-9_-]+\z') { throw "unusable server name '$name'" }
         $mcpArgs += @('-c', "mcp_servers.$name.enabled=false")
     }
 } catch {
@@ -514,7 +540,11 @@ foreach ($probeModel in $probeModels) {
     $transcript = $er.err + "`n" + $er.out
     $okCount = [regex]::Matches($transcript, $EXEC_OK_PATTERN).Count
     $rejCount = [regex]::Matches($transcript, $EXEC_REJECTED_PATTERN).Count
-    $execClass = if ($okCount -gt 0) { 'EXEC_OK' } elseif ($rejCount -gt 0) { 'EXEC_BLIND' } else { 'UNKNOWN' }
+    # r4 (r2b pass 3 A9): a transcript line proves a shell exec ran, not that the probe finished. A CLI that
+    # printed ' succeeded in 1ms:' and then hung to -ExecTimeoutSec (or failed) was EXEC_OK; the probe must
+    # also end on its own with exit 0. The ok/rejected counts are still recorded either way.
+    $execClass = if ($er.timedOut) { 'EXEC_TIMED_OUT' } elseif ($er.exit -ne 0) { 'EXEC_EXIT_NONZERO' }
+                 elseif ($okCount -gt 0) { 'EXEC_OK' } elseif ($rejCount -gt 0) { 'EXEC_BLIND' } else { 'UNKNOWN' }
     $nonceEchoed = (Test-Path -LiteralPath $lastFile) -and ((Get-Content -LiteralPath $lastFile -Raw) -match [regex]::Escape($nonce))
     $execExtra = @{ model = $probeModel; tiers = @($probeTiersByModel[$probeModel]); execClass = $execClass
                     execOkCount = $okCount; execRejectedCount = $rejCount; nonceEchoed = $nonceEchoed }
@@ -549,14 +579,26 @@ $pin = [ordered]@{
         execProbe    = $execProbeText
     }
 }
+$tmp = "$PinFile.tmp$PID"
 try {
-    $tmp = "$PinFile.tmp$PID"
     [System.IO.File]::WriteAllText($tmp, (($pin | ConvertTo-Json -Depth 4) + "`n"), [System.Text.UTF8Encoding]::new($false))
-    Move-Item -LiteralPath $tmp -Destination $PinFile -Force
 } catch {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     Stop-Promotion 16 "pin write failed: $($_.Exception.Message)"
 }
+# r4 (r2b pass 3 A8): the evidence the pin names (promotionEvidence) is written BEFORE the pin is published.
+# A failed write used to print a line and still exit 0 with a pin pointing at nothing; now it is exit 16
+# and no pin is written. A failed move afterwards rewrites the evidence as REFUSED (exit 16).
 $evidence.result = "PROMOTED codex $Version ($chosen sandbox, models: $(@($probeModels) -join ', ')) -> $PinFile"; $evidence.exitCode = 0
-Write-Evidence
+if (-not (Write-Evidence)) {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    Stop-Promotion 16 "evidence write failed ($evidencePath); no pin written"
+}
+try {
+    Move-Item -LiteralPath $tmp -Destination $PinFile -Force
+} catch {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    Stop-Promotion 16 "pin write failed: $($_.Exception.Message)"
+}
 Write-Host "[promote-codex-pin] PROMOTED codex $Version ($chosen sandbox); models $(@($probeModels) -join ', '); pin $PinFile; evidence $evidencePath"
 exit 0

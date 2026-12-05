@@ -342,24 +342,65 @@ $CODEX_FETCHED_AT_PATTERN = '\A[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:
 # cache, or no exact tier match). The caller's own top-level try/catch turns that throw
 # into a well-formed 'failed' receipt naming this exact reason, the same pattern the
 # background-gate self-test above already uses.
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r4 (r2b pass 3 A11): the resolver never gets more than this, and never more
+# than what is left of the lane's -TimeoutSec (the caller passes the smaller of the two).
+$CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000
 function Resolve-CodexModelTier {
     param(
         [Parameter(Mandatory = $true)][string]$Tier,
-        [Parameter(Mandatory = $true)][string]$PythonExe
+        [Parameter(Mandatory = $true)][string]$PythonExe,
+        [Parameter(Mandatory = $true)][int]$TimeoutMs
     )
     $resolverArgs = @($RESOLVE_CODEX_TIER_SCRIPT, '--tier', $Tier)
     if ($env:MLV_CODEX_MODELS_CACHE) { $resolverArgs += @('--cache', $env:MLV_CODEX_MODELS_CACHE) }
+    # r4 (r2b pass 3 A11): `& python ... 2>&1` had no deadline, so a resolver stalled on a cache read (a UNC
+    # catalogue) held the lane far past -TimeoutSec. ONE deadline, counted from before Process.Start (the A4
+    # rule): on expiry the resolver's tree is killed and the lane fails typed. stdout is the result; stderr is
+    # kept only for the error text, so a warning on stderr can no longer corrupt the JSON.
+    if ($TimeoutMs -le 0) {
+        throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out (no lane budget left to start it)"
+    }
+    $resolverClock = [System.Diagnostics.Stopwatch]::StartNew()
+    $resolverProc = $null
     try {
-        $resolverOutput = & $PythonExe @resolverArgs 2>&1
-        $resolverExit = $LASTEXITCODE
+        $resolverPsi = [System.Diagnostics.ProcessStartInfo]::new($PythonExe)
+        foreach ($resolverArg in $resolverArgs) { [void]$resolverPsi.ArgumentList.Add($resolverArg) }
+        $resolverPsi.UseShellExecute = $false
+        $resolverPsi.CreateNoWindow = $true
+        $resolverPsi.RedirectStandardInput = $true
+        $resolverPsi.RedirectStandardOutput = $true
+        $resolverPsi.RedirectStandardError = $true
+        $resolverPsi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        $resolverPsi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+        $resolverProc = [System.Diagnostics.Process]::Start($resolverPsi)
+        $resolverStdout = $resolverProc.StandardOutput.ReadToEndAsync()
+        $resolverStderr = $resolverProc.StandardError.ReadToEndAsync()
+        $resolverProc.StandardInput.Close()
+        $resolverLeftMs = [int][math]::Max(0, $TimeoutMs - $resolverClock.ElapsedMilliseconds)
+        $resolverExited = $resolverLeftMs -gt 0 -and $resolverProc.WaitForExit($resolverLeftMs)
+        if ($resolverExited -and $resolverClock.ElapsedMilliseconds -gt $TimeoutMs) { $resolverExited = $false }
     } catch {
+        if ($null -ne $resolverProc) { try { $resolverProc.Kill($true) } catch { } }
         throw "codex-tier-resolution-failed: interpreter invocation threw for tier '$Tier': $($_.Exception.Message)"
     }
-    $resolverOutputText = ($resolverOutput -join "`n")
+    if (-not $resolverExited) {
+        try { $resolverProc.Kill($true) } catch { }
+        [void]$resolverProc.WaitForExit(5000)
+        throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out after $([math]::Round($TimeoutMs / 1000.0, 1)) s"
+    }
+    # A grandchild holding the pipes must not turn the bounded wait into an unbounded drain.
+    $resolverDrained = $false
+    try { $resolverDrained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($resolverStdout, $resolverStderr), 5000) } catch { $resolverDrained = $false }
+    if (-not $resolverDrained) {
+        throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out draining its output (a child held the pipes)"
+    }
+    $resolverExit = $resolverProc.ExitCode
+    $resolverOutputText = [string]$resolverStdout.Result
+    $resolverErrorText = [string]$resolverStderr.Result
     try {
         $resolverParsed = $resolverOutputText | ConvertFrom-Json
     } catch {
-        throw "codex-tier-resolution-failed: unparseable resolver output for tier '$Tier' (exit $resolverExit): $resolverOutputText"
+        throw "codex-tier-resolution-failed: unparseable resolver output for tier '$Tier' (exit $resolverExit): $resolverOutputText $resolverErrorText"
     }
     # CODEX-RESOLVER-UNTYPED-EDGE-1 (fable hardening): the ok-check and error extraction live
     # INSIDE this try, and use the `.PSObject.Properties[name]` INDEXER -- never bare dot access
@@ -557,8 +598,9 @@ function Get-CodexMcpDisableArgs {
         $nameProp = if ($null -ne $server) { $server.PSObject.Properties['name'] } else { $null }
         $name = if ($null -ne $nameProp) { [string]$nameProp.Value } else { '' }
         # A name outside [A-Za-z0-9_-] cannot be addressed as a bare dotted -c key, so it could
-        # not be disabled -- refuse rather than launch with that server still live.
-        if ($name -notmatch '^[A-Za-z0-9_-]+$') {
+        # not be disabled -- refuse rather than launch with that server still live. r4: \A...\z, since `$`
+        # also matches before a final LF ('node_repl<LF>' passed).
+        if ($name -notmatch '\A[A-Za-z0-9_-]+\z') {
             throw "codex-mcp-list-unreadable: MCP server entry without a usable name: $($server | ConvertTo-Json -Compress -Depth 3)"
         }
         $names += $name
@@ -585,7 +627,7 @@ function Get-CodexMcpDisableArgs {
 # receipt as `codexExe`. Promote-CodexPin.ps1 derives the same exe path from the same rule.
 $CODEX_PIN_FILE = Join-Path $PSScriptRoot 'codex-pin.json'
 $CODEX_PIN_EXE_RELATIVE = 'node_modules\.bin\codex.cmd'
-$CODEX_PIN_VERSION_PATTERN = '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+$CODEX_PIN_VERSION_PATTERN = '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z'
 $CODEX_PIN_WINDOWS_SANDBOXES = @('elevated', 'unelevated')
 # True when $Value is one of $Allowed, ORDINALLY (r3, r2b pass 3 A2 class): PowerShell's -ccontains,
 # -cnotcontains, -ceq and -cne compare by culture, which ignores U+00AD, so 'elev<SHY>ated' and
@@ -2780,7 +2822,10 @@ if ($cfg.engine -eq 'claude') {
         if (-not $PYTHON_EXE) {
             throw "codex-tier-resolution-failed: no Python interpreter resolved ($($PYTHON_EXE_RESOLUTION.Source)) to resolve tier '$($cfg.tier)'."
         }
-        $tierResolution = Resolve-CodexModelTier -Tier $cfg.tier -PythonExe $PYTHON_EXE
+        # r4 (r2b pass 3 A11): bounded by what is left of this lane's -TimeoutSec, and never more than 30 s.
+        $resolverBudgetMs = [int][math]::Max(0.0, [math]::Min([double]$CODEX_TIER_RESOLVER_TIMEOUT_MS,
+            [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds)))
+        $tierResolution = Resolve-CodexModelTier -Tier $cfg.tier -PythonExe $PYTHON_EXE -TimeoutMs $resolverBudgetMs
         $CodexModelsFetchedAt = $tierResolution.FetchedAt
         $CodexModelsClientVersion = $tierResolution.ClientVersion
         $tierResolution.Model

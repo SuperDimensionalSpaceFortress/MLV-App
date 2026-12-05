@@ -4396,7 +4396,10 @@ def test_codex_workspace_write_lane_keeps_mcp_servers_unchanged(fixture_tree):
     ('{"name":"node_repl"}', "0"),                      # not a JSON array
     ('[{"enabled":true}]', "0"),                        # entry without a name
     ('[{"name":"a.b","enabled":true}]', "0"),           # name unsafe in a dotted -c key
-], ids=["exit-nonzero","unparseable","not-an-array","nameless-entry","unsafe-name"])
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r4 (`$` anchor class, sibling of the pin version pattern): `$` also
+    # matched before a final LF, so 'node_repl<LF>' passed and its -c key could not disable that server.
+    ('[{"name":"node_repl\\n","enabled":true}]', "0"),
+], ids=["exit-nonzero","unparseable","not-an-array","nameless-entry","unsafe-name","name-trailing-lf"])
 def test_codex_read_only_lane_refuses_launch_when_mcp_list_is_unreadable(fixture_tree, output, exit_code):
     cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
     listing=fixture_tree["root"]/"mcp-list.json"; listing.write_text(output,encoding="utf-8")
@@ -4599,6 +4602,9 @@ def test_codex_pin_present_and_matching_runs_the_pinned_exe_on_its_promoted_sand
     ("version-case", "PIN_INVALID"),
     # r3 (r2b pass 3 A2 sibling): an ordinal compare -- a culture compare ignores U+00AD (soft hyphen)
     ("sandbox-soft-hyphen", "PIN_INVALID"),
+    # r4 (r3 noted sibling): the version pattern ended in `$`, which also matches before a final LF, so a
+    # version with a trailing LF read PIN_EXE_MISSING instead of PIN_INVALID; it is anchored with \z now.
+    ("version-trailing-lf", "PIN_INVALID"),
 ])
 def test_codex_pin_unusable_falls_back_to_the_global_codex_with_the_named_reason(fixture_tree, case, state):
     kw = {"no-pin": dict(pin=False), "exe-missing": dict(create_exe=False),
@@ -4607,6 +4613,7 @@ def test_codex_pin_unusable_falls_back_to_the_global_codex_with_the_named_reason
           "bad-sandbox": dict(pin={"version": PIN_VERSION, "windowsSandbox": "danger-full-access"}),
           "sandbox-case": dict(pin={"version": PIN_VERSION, "windowsSandbox": "Elevated"}),
           "sandbox-soft-hyphen": dict(pin={"version": PIN_VERSION, "windowsSandbox": "elev­ated"}),
+          "version-trailing-lf": dict(pin={"version": PIN_VERSION + "\n", "windowsSandbox": "elevated"}),
           # the exe directory is found case-insensitively and reports PIN_VERSION's own spelling
           "version-case": dict(pin={"version": PIN_VERSION.upper(), "windowsSandbox": "elevated"})}[case]
     cmd, env, receipt, pinned = _pin_case(fixture_tree, **kw)
@@ -4794,7 +4801,7 @@ if($a[0] -eq 'sandbox'){
   }
   exit 98
 }
-if($a[0] -eq 'mcp'){[Console]::Out.Write('[]'); exit 0}
+if($a[0] -eq 'mcp'){ if($env:MLV_FAKE_CODEX_MCP_JSON){[Console]::Out.Write($env:MLV_FAKE_CODEX_MCP_JSON)}else{[Console]::Out.Write('[]')}; exit 0}
 if($a[0] -eq 'exec'){
   $nonce=[regex]::Match([Console]::In.ReadToEnd(),'PINPROBE[0-9a-f]+').Value
   Set-Content -LiteralPath $a[[array]::IndexOf($a,'-o')+1] -Value $nonce
@@ -4802,14 +4809,17 @@ if($a[0] -eq 'exec'){
     # a pinned CLI that cannot run this model: the exec is rejected, no shell command ever succeeds
     [Console]::Error.WriteLine('Failed to create unified exec process'); exit 0
   }
-  [Console]::Error.WriteLine('exec'); [Console]::Error.WriteLine(' succeeded in 5ms:'); [Console]::Out.Write("$nonce`n"); exit 0
+  [Console]::Error.WriteLine('exec'); [Console]::Error.WriteLine(' succeeded in 5ms:'); [Console]::Out.Write("$nonce`n")
+  # r4 (A9): a genuine shell status line, then the CLI stops answering (77 = the shim sleeps) or fails
+  if($env:MLV_FAKE_CODEX_EXEC_EXIT){ exit ([int]$env:MLV_FAKE_CODEX_EXEC_EXIT) }
+  exit 0
 }
 exit 99
 '''
 
 
 def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120, model="fake-model", extra_args=(),
-             cwd=None, work_files=None, pin_file=None, promoter=None):
+             cwd=None, work_files=None, pin_file=None, promoter=None, read_evidence=True):
     pin_root = tmp_path / "pin-root"; bin_dir = pin_root / PIN_VERSION / "node_modules" / ".bin"
     bin_dir.mkdir(parents=True)
     fake = tmp_path / "fake-codex.ps1"; fake.write_text(FAKE_CODEX_PS1, encoding="ascii")
@@ -4844,6 +4854,9 @@ def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120
             subprocess.run(["taskkill", "/F", "/PID", orphan.read_text(encoding="utf-8-sig").strip()],
                            capture_output=True, check=False)
     elapsed = time.monotonic() - started
+    if not read_evidence:
+        # r4: a refusal before the evidence dir is usable (an argument refusal, or promotion.json unwritable)
+        return r.returncode, out.read_text(encoding="utf-8", errors="replace"), None, {}, pin_file, elapsed
     evidence = json.loads((ev / "promotion.json").read_text(encoding="utf-8"))
     step = {s["name"]: s for s in evidence["steps"]}
     return r.returncode, out.read_text(encoding="utf-8", errors="replace"), evidence, step, pin_file, elapsed
@@ -5108,14 +5121,17 @@ def test_codex_pin_promoter_reads_a_relative_models_cache_from_the_work_dir(tmp_
 def test_codex_pin_promoter_tier_refusal_leaves_a_pin_in_the_evidence_dir_untouched(tmp_path):
     # r2 pass A4: r2 force-copied the catalogue to <EvidenceDir>\models-cache.snapshot.json before any
     # tier resolved, so a -PinFile of that name was overwritten by catalogue JSON on an exit-18 refusal.
+    # r4 (r2b pass 3 A7): a -PinFile anywhere inside -EvidenceDir is now refused as a bad argument (exit 2)
+    # before anything is written there, so the old pin is untouched and no tier is even resolved.
     ev_dir = tmp_path / "evidence"; ev_dir.mkdir()
     pin_file = ev_dir / "models-cache.snapshot.json"
     old_pin = '{"version":"0.160.1","windowsSandbox":"elevated","probedModels":["gpt-6.1-sol"]}'
     pin_file.write_text(old_pin, encoding="utf-8")
     cache = _models_cache_for_promoter(tmp_path, ("gpt-6.2-sol", "gpt-6-luna"))   # no astra
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)],
-                                           pin_file=pin_file)
-    assert code == 18, log
+                                           pin_file=pin_file, read_evidence=False)
+    assert code == 2, log
+    assert "inside -EvidenceDir" in log, log
     assert pin_file.read_text(encoding="utf-8") == old_pin
 
 
@@ -5184,6 +5200,113 @@ def test_codex_pin_promoter_child_holding_the_pipes_after_timeout_fails_within_b
     assert wp["cleanupFailure"] == "stream-drain-expired" and wp["timedOut"] is True
     assert "stream-drain-expired" in ev["result"] and not pin.exists()
     assert elapsed < 60, elapsed
+
+
+_R4_OLD_PIN = '{"version":"0.160.1","windowsSandbox":"elevated","probedModels":["gpt-6.1-sol"]}'
+
+
+@pytest.mark.parametrize("leaf", ["promotion.json", "exec-probe.fake-model.stdout.txt", "write-probe/codex-pin.json"])
+def test_codex_pin_promoter_refuses_a_pin_file_inside_the_evidence_dir(tmp_path, leaf):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r4 (r2b pass 3 A7): the evidence dir is the promoter's own scratch -- it
+    # writes promotion.json, the probe transcripts and the write-probe dirs there -- so a -PinFile inside it
+    # was overwritten by evidence (exit 0 with promotion.json, the pin itself lost). It is refused, exit 2,
+    # before any step runs or anything is written there.
+    ev_dir = tmp_path / "evidence"; pin_file = ev_dir / leaf
+    pin_file.parent.mkdir(parents=True); pin_file.write_text(_R4_OLD_PIN, encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pin_file, read_evidence=False)
+    assert code == 2, log
+    assert "inside -EvidenceDir" in log, log
+    assert pin_file.read_text(encoding="utf-8") == _R4_OLD_PIN
+    assert "[promote-codex-pin] install" not in log and "[promote-codex-pin] version" not in log, log
+
+
+def test_codex_pin_promoter_refuses_when_its_evidence_cannot_be_written(tmp_path):
+    # r4 (r2b pass 3 A8): an evidence write failure only printed a line and the promotion still exited 0 with
+    # a pin whose promotionEvidence named a file that was never written. The evidence is now written BEFORE
+    # the pin is published; a failure is exit 16 and no pin is written. (A directory named promotion.json
+    # makes every write of that file fail, like a file another process holds with FileShare.None.)
+    ev_dir = tmp_path / "evidence"; (ev_dir / "promotion.json").mkdir(parents=True)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", read_evidence=False)
+    assert code == 16, log
+    assert "evidence write failed" in log, log
+    assert not pin.exists(), "no pin may be published without its evidence"
+    assert not list(tmp_path.glob("codex-pin.json.tmp*")), "the staged pin is removed"
+
+
+@pytest.mark.parametrize("exec_exit,cls", [("77", "EXEC_TIMED_OUT"), ("3", "EXEC_EXIT_NONZERO")])
+def test_codex_pin_promoter_refuses_an_exec_probe_that_did_not_finish_cleanly(tmp_path, exec_exit, cls):
+    # r4 (r2b pass 3 A9): the exec probe was classified from its transcript alone, so a CLI that printed a
+    # genuine ' succeeded in 1ms:' status line and then hung until -ExecTimeoutSec (or exited non-zero) was
+    # EXEC_OK and the pin was written. A probe must also end on its own with exit 0.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", {"MLV_FAKE_CODEX_EXEC_EXIT": exec_exit},
+                                           extra_args=["-ExecTimeoutSec", "8"], timeout=180)
+    assert code == 14, log
+    ep = step["exec-probe:fake-model"]
+    assert ep["outcome"] == "FAILED: " + cls, ep["outcome"]
+    assert ep["execOkCount"] >= 1, "the transcript did carry an ok line; the refusal is for the timeout/exit"
+    assert ep["timedOut"] is (exec_exit == "77"), ep
+    assert not pin.exists()
+
+
+@pytest.mark.parametrize("name,value", [("-ProbeTimeoutSec", "2147484"), ("-ExecTimeoutSec", "2147484"),
+                                        ("-InstallTimeoutSec", "0"), ("-ExecTimeoutSec", "-5"), ("-ProbeTimeoutSec", "86401")])
+def test_codex_pin_promoter_refuses_a_timeout_outside_one_second_to_one_day(tmp_path, name, value):
+    # r4 (r2b pass 3 A10): a timeout's milliseconds overflowed Int32 (2147484 s), so the bounded wait threw
+    # an untyped error, and 0 or a negative value silently became 1 s. Each timeout is 1..86400 s, else exit 2.
+    if name == "-ProbeTimeoutSec":
+        code, log, ev, step, pin, _ = _promote(tmp_path, "deny", probe_timeout=value, read_evidence=False)
+    else:
+        code, log, ev, step, pin, _ = _promote(tmp_path, "deny", extra_args=[name, value], read_evidence=False)
+    assert code == 2, log
+    assert name in log and "1..86400" in log, log
+    assert not pin.exists() and not (tmp_path / "evidence").exists(), "refused before any step or evidence"
+
+
+def test_codex_pin_promoter_refuses_an_mcp_server_name_with_a_trailing_lf(tmp_path):
+    # r4 (`$` anchor class): the promoter's MCP name check ended in `$`, which also matches before a final LF,
+    # so 'node_repl<LF>' passed and the exec probe ran with a -c key that could not disable that server.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", {"MLV_FAKE_CODEX_MCP_JSON": '[{"name":"node_repl\\n"}]'})
+    assert code == 17, log
+    assert step["mcp-list"]["outcome"].startswith("FAILED: unusable server name"), step["mcp-list"]
+    assert not any(n.startswith("exec-probe:") for n in step) and not pin.exists()
+
+
+def test_codex_pin_promoter_launches_the_resolver_exactly_once(tmp_path):
+    # r4 (r2b pass 3 A12): the one-read test above counts the RECORDED steps; this one counts real launches.
+    # A wrapper resolver beside a promoter copy appends one line per process start, then runs the real one.
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    shutil.copyfile(PROMOTER, copy_dir / PROMOTER.name)
+    real = ROOT / "tools" / "coordination" / "resolve-codex-tier.py"; launches = tmp_path / "launches.txt"
+    (copy_dir / "resolve-codex-tier.py").write_text(
+        "import runpy, sys\n"
+        "with open(%r, 'a', encoding='ascii') as f:\n    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "sys.argv[0] = %r\nrunpy.run_path(%r, run_name='__main__')\n" % (str(launches), str(real), str(real)), encoding="utf-8")
+    cache = _models_cache_for_promoter(tmp_path, ("gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"))
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, promoter=copy_dir / PROMOTER.name,
+                                           extra_args=["-ModelsCache", str(cache)])
+    assert code == 0, log
+    lines = launches.read_text(encoding="ascii").splitlines()
+    assert lines == ["--tiers sol,luna,astra --cache " + str(cache)], lines
+    assert json.loads(pin.read_text(encoding="utf-8"))["probedModels"] == ["gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"]
+
+
+def test_codex_lane_resolver_call_is_bounded_by_the_lane_deadline(fixture_tree):
+    # r4 (r2b pass 3 A11): the lane ran the tier resolver with `& python ... 2>&1`, which has no deadline, so
+    # a resolver stalled on a cache read (a UNC catalogue) held the lane far past -TimeoutSec. The call is now
+    # bounded by what is left of the lane's own budget (and never more than 30 s): a stall is a typed
+    # codex-tier-resolution-failed naming the timeout, well inside the lane budget.
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol")
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text("import time\ntime.sleep(150)\n", encoding="utf-8")
+    cmd[cmd.index("-TimeoutSec") + 1] = "20"
+    started = time.monotonic()
+    r = run_lane(cmd, env, timeout=140)
+    elapsed = time.monotonic() - started
+    assert r.returncode != 0, (r.stdout, r.stderr)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or ""), q.get("failure")
+    assert "timed out" in q["failure"], q["failure"]
+    assert q["resolvedModel"] == "unknown"
+    assert elapsed < 90, elapsed
 
 
 def test_claude_lane_receipt_carries_a_null_codex_exe(fixture_tree):
