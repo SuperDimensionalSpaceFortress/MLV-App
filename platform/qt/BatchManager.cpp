@@ -4,6 +4,7 @@
 #include "../../src/batch/BatchJob.h"
 #include "../../src/batch/BatchRenderedVideoPlan.h"
 
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -97,12 +98,16 @@ std::wstring extendedPath( const QString &path )
 }
 #endif
 
-/* r12 (adversary 43d3a7f3 A2): a folder held while its entries are listed and deleted, so it cannot become a link
- * between a check and the walk. On Windows the folder itself is opened (FILE_FLAG_OPEN_REPARSE_POINT: a link is opened
- * as itself, never followed) with read access and shared for reading only, so while it is held nobody can rename or
- * delete it, put a link in its place, or open it for writing to make it a link. held is false for a link, a file, a
- * missing path or a folder another process has open for writing; then nothing in it is deleted. Elsewhere it is an
- * lstat check (a symlink or anything but a folder is refused). */
+/* r12 (adversary 43d3a7f3 A2): a folder held while its entries are listed and deleted. r13 (CoS G3 on PR 970): ONLY ON
+ * WINDOWS can it not become a link between a check and the walk. There the folder itself is opened
+ * (FILE_FLAG_OPEN_REPARSE_POINT: a link is opened as itself, never followed) with read access and shared for reading
+ * only, so while it is held nobody can rename or delete it, put a link in its place, or open it for writing to make it
+ * a link. held is false for a link, a file, a missing path or a folder another process has open for writing; then
+ * nothing in it is deleted. Elsewhere (Linux, macOS) it is a one-time lstat check, NOT a pin: a symlink or anything but
+ * a folder is refused at the check, but a folder swapped for a symlink after it is still listed and its entries are
+ * deleted through the link. OPEN card=BATCH-POSIX-FOLDER-WALK-BY-FD-1: walk by descriptor there (open with
+ * O_DIRECTORY|O_NOFOLLOW, fdopendir, unlinkat relative to the held descriptor). That side is not compiled on the
+ * Windows host this PR was built on. */
 class FolderPin
 {
 public:
@@ -185,25 +190,35 @@ BatchManager::BatchManager( const QString &storeDirectory, QObject *parent )
 }
 
 /* Deletes a folder and its contents but never through a link: a link inside stays, and so does its folder.
- * r12 (adversary 43d3a7f3 A2): each folder is pinned before it is listed and stays pinned while its entries go, so a
- * folder swapped for a link after the caller's check is refused, not walked. Its parent is still pinned while it is
- * removed (the recursion), and a folder is removed only after its own pin is released. */
+ * r12 (adversary 43d3a7f3 A2): each folder is pinned before it is listed and stays pinned while its entries go, so on
+ * Windows a folder swapped for a link after the caller's check is refused, not walked (r13, CoS G3: elsewhere FolderPin
+ * is a one-time lstat check, see its comment and card BATCH-POSIX-FOLDER-WALK-BY-FD-1). Its parent is still pinned
+ * while it is removed (the recursion), and a folder is removed only after its own pin is released.
+ * r13 (CoS G4 on PR 970): a refused folder is never silent. It is logged, *refused names the first one, and the
+ * result is false; a missing folder is nothing to delete, not a refusal. */
 bool BatchManager::removeFolderKeepingLinks( const QString &folder, QString *refused )
 {
-    Q_UNUSED( refused ); /* r13 RED: the shape only; the refusal is reported by the fix commit */
+    bool whole = true;
     {
         const FolderPin pin( folder );
-        if( !pin.held ) return true;
+        if( !pin.held )
+        {
+            if( !isLinkOrUnknown( folder ) && !QFileInfo::exists( folder ) ) return true;
+            qWarning().noquote() << "BatchManager: not deleted (a link, not a folder, or open in another program):"
+                                 << QDir::toNativeSeparators( folder );
+            if( refused && refused->isEmpty() ) *refused = folder;
+            return false;
+        }
         const QFileInfoList entries = QDir( folder ).entryInfoList( QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot );
         for( const QFileInfo &entry : entries )
         {
             if( isLinkOrUnknown( entry.filePath() ) ) continue;
-            if( entry.isDir() ) removeFolderKeepingLinks( entry.filePath() );
+            if( entry.isDir() ) whole = removeFolderKeepingLinks( entry.filePath(), refused ) && whole;
             else QFile::remove( entry.filePath() );
         }
     }
     QDir().rmdir( folder );
-    return true;
+    return whole;
 }
 
 QString BatchManager::defaultStoreDirectory()
@@ -461,15 +476,33 @@ void BatchManager::discardJobFiles( const QString &id )
     /* r5 A3 (adversary 09c50a6c A3): nor files another entry still names. jobs/a and jobs/A are one folder on
      * Windows, so an id still in use, ignoring case (a listed job, or an entry kept verbatim), keeps them. */
     if( m_store.idInUse( id ) ) return;
+    /* r13 (CoS G4 on PR 970): every refusal below is logged and announced (jobFilesKept), never silent. */
+    const QDir storeFolder( m_store.directory() );
+    const QString jobsFolder = storeFolder.filePath( QStringLiteral("jobs") );
+    const QString jobFolder = storeFolder.filePath( QStringLiteral("jobs/%1").arg( id ) );
+    QString refused;
     /* r8 (adversary 15437f24 A1): never through a link, at the job's folder or anywhere below it.
      * r10 (adversary 27cc02ae A1): nor at jobs itself or the job document; then nothing is deleted. */
-    if( jobFilesCrossALink( m_store.directory(), id ) ) return;
-    /* r12 (adversary 43d3a7f3 A2): jobs is pinned while the job's files go, so it cannot become a link after that
-     * check; the job's folder is pinned by removeFolderKeepingLinks itself. */
-    const FolderPin jobs( QDir( m_store.directory() ).filePath( QStringLiteral("jobs") ) );
-    if( !jobs.held ) return;
-    QFile::remove( m_store.jobFilePath( id ) );
-    removeFolderKeepingLinks( QDir( m_store.directory() ).filePath( QStringLiteral("jobs/%1").arg( id ) ) );
+    if( jobFilesCrossALink( m_store.directory(), id ) ) refused = jobFolder;
+    else
+    {
+        /* r12 (adversary 43d3a7f3 A2): jobs is pinned while the job's files go, so on Windows it cannot become a link
+         * after that check (r13, CoS G3: elsewhere the pin is a one-time lstat check); the job's folder is pinned by
+         * removeFolderKeepingLinks itself. A missing jobs folder holds nothing to delete. */
+        const FolderPin jobs( jobsFolder );
+        if( jobs.held )
+        {
+            QFile::remove( m_store.jobFilePath( id ) );
+            removeFolderKeepingLinks( jobFolder, &refused );
+        }
+        else if( isLinkOrUnknown( jobsFolder ) || QFileInfo::exists( jobsFolder ) ) refused = jobsFolder;
+    }
+    if( refused.isEmpty() ) return;
+    const QString message = tr( "The files of job %1 were kept: %2 is a link, is not a folder, or is open in another "
+                                "program. Delete it by hand once nothing uses it." )
+                                .arg( id, QDir::toNativeSeparators( refused ) );
+    qWarning().noquote() << "BatchManager:" << message;
+    emit jobFilesKept( id, message );
 }
 
 void BatchManager::moveJob( const QString &id, int delta )

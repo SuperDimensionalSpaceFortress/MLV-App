@@ -39831,6 +39831,11 @@ void MainWindow::showBatchQueue( void )
                 QMessageBox::warning( this, tr( "Batch Queue" ), message );
             } );
         }, Qt::QueuedConnection );
+        //INAPP-BATCH-SPLIT-C-GUI-1 r13 (CoS G4 on PR 970): a job's files kept because a delete was refused are said in
+        //the status bar (no dialog, so no event loop runs inside a BatchManager call); BatchManager also logs it
+        connect( m_pBatchManager, &BatchManager::jobFilesKept, this, [this]( const QString &, const QString &message ) {
+            statusBar()->showMessage( message, 0 );
+        } );
         m_pBatchPanel = new BatchPanel( m_pBatchManager, this );
         addDockWidget( Qt::BottomDockWidgetArea, m_pBatchPanel );
         connect( m_pBatchPanel, &BatchPanel::addSelectedClipsRequested, this, [this]() {
