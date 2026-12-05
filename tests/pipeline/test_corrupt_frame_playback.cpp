@@ -252,6 +252,10 @@ TEST(CorruptFramePlayback, R2_BadFrameIsDecodedOnceAndCountedExactly)
     ASSERT_TRUE( openDamaged( &fixture, path ) );
     mlvObject_t *video = fixture.video();
     std::vector<uint16_t> raw( (size_t)video->RAWI.xRes * (size_t)video->RAWI.yRes );
+    // r2: the open's preview prefetch can decode (and mark) frames before this row starts, which is why r1 read a decode
+    // count of 0 here. Cancel it and start from a fresh registry, so the count below is the row's own.
+    mlvCancelPreviewPrefetch( video );
+    ASSERT_EQ( 0, mlvFrameHealthInit( video ) );
     mlvResetRawUint16DecodeCountsForTesting( 1 );
     for( int pass = 0; pass < 2; ++pass )
     {
@@ -262,10 +266,9 @@ TEST(CorruptFramePlayback, R2_BadFrameIsDecodedOnceAndCountedExactly)
             ASSERT_EQ( isBad ? 1 : 0, mlvFrameIsKnownBad( video, i ) );
         }
     }
-    // At most one decode attempt per bad frame across both passes (the second pass never decodes). Observed on this
-    // host: the raw-uint16 prefetch ring reaches the bad frames before the foreground does, and the hook reads 0 for
-    // them (see the lane log); the exact count is the registry's, below.
-    for( uint64_t k : bad ) ASSERT_TRUE( mlvRawUint16DecodeCountForTesting( k ) <= (uint32_t)1 );
+    // Exactly one decode attempt per bad frame across both passes, whichever reader (the foreground or the raw-uint16
+    // prefetch ring) gets there first: the first-decode claim serialises them, and the second pass never decodes.
+    for( uint64_t k : bad ) ASSERT_EQ( (uint32_t)1, mlvRawUint16DecodeCountForTesting( k ) );
     ASSERT_EQ( (int64_t)3, mlvBadFrameCount( video ) );
     mlvResetRawUint16DecodeCountsForTesting( 0 );
     mlvCancelPreviewPrefetch( video );
@@ -580,6 +583,10 @@ TEST(CorruptFramePlayback, R2_A1_DamagedSpanHoldsTheIntactFrame)
     ASSERT_TRUE( openDamaged( &fixture, ws.buildMany( Damage::C1_SoiOverwritten, { 4, 5, 6, 7 }, "C1_span_a1" ) ) );
     mlvObject_t *video = fixture.video();
     mlvCancelPreviewPrefetch( video );
+    // The open's preview prefetch may already have decoded (and marked) the span; a fresh registry makes this the
+    // first visit the finding describes (on the r2 RED-built binary, without this reset, 7 resolved straight to 3).
+    ASSERT_EQ( 0, mlvFrameHealthInit( video ) );
+    ASSERT_EQ( (int64_t)0, mlvBadFrameCount( video ) );
     std::vector<uint16_t> raw( (size_t)video->RAWI.xRes * (size_t)video->RAWI.yRes );
     std::vector<int64_t> tried;
     const auto resolve = [video]( int64_t requested ) -> int64_t
