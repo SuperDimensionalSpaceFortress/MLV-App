@@ -1732,14 +1732,18 @@ void replaceTestEveryFinalIsExactlyItsFrame(int stage)
     for( int i = 0; i < 3; ++i )
     {
         paths << QDir(dir.path()).filePath(QStringLiteral("A_%1.dng").arg(i + 1, 6, 10, QLatin1Char('0')));
-        ASSERT_EQ(0, replaceTestExport(QFile::encodeName(paths.last()), frames[i])) << "frame " << i;
+        /* r14: minitest's ASSERT_EQ is a do { } while (0) statement and takes no streamed message (r11's `<< "frame "
+         * << i` did not compile, so hosted pipeline_tests went red); the frame index rides in the compared values. */
+        ASSERT_EQ(std::to_string(i) + ":0",
+                  std::to_string(i) + ":" + std::to_string(replaceTestExport(QFile::encodeName(paths.last()), frames[i])));
     }
     ASSERT_EQ(0, replaceTestExport(QFile::encodeName(paths.first()), "re-export"));
     const char *expected[] = { "re-export", frames[1], frames[2] };
     for( int i = 0; i < 3; ++i )
     {
-        ASSERT_EQ((qint64)strlen(expected[i]), QFileInfo(paths[i]).size()) << "frame " << i;
-        ASSERT_EQ(std::string(expected[i]), replaceTestBytes(paths[i])) << "frame " << i;
+        ASSERT_EQ(std::to_string(i) + ":" + std::to_string((qint64)strlen(expected[i])),
+                  std::to_string(i) + ":" + std::to_string(QFileInfo(paths[i]).size()));
+        ASSERT_EQ(std::to_string(i) + ":" + std::string(expected[i]), std::to_string(i) + ":" + replaceTestBytes(paths[i]));
     }
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
