@@ -887,6 +887,27 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertEqual(self.leg_calls(), [])
                 self.assertFalse(self.claim_path.exists())
 
+    def test_r7_p10_a3_a_sheet_named_by_the_specs_own_leg_id_is_refused_when_the_plan_renamed_it(self) -> None:
+        """adversary pass 10 (4d728c65) A3: a legId the chain's plan-name rule refuses (_fx) plans under the file name, so the sheet guard looked for sheet-<file stem>-... while
+        Invoke-VenueLeg copies the sheet as sheet-<the spec's OWN legId>-... with -Force, through a hard link into the judged spec. The guard now uses the spec's own legId too;
+        a legId that is not one plain leaf (a separator) is refused, since its copy would land outside the listed folder."""
+        cases = {
+            "underscore-sheet": ("_fx-r7a3", "sheet-_fx-r7a3-bachelor-cpu-cinematic.png"),
+            "underscore-strip": ("_fx-r7a3", "strip-_fx-r7a3-bachelor-cpu-a669e33e-20261204121530.png"),
+            "separator": ("fx-r7a3\\sub", None),
+        }
+        for label, (leg_id, leaf) in cases.items():
+            with self.subTest(label):
+                spec = self.case / f"safe-r7a3-{label}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": leg_id}), encoding="utf-8")
+                sheets = self.case / f"sheets-r7a3-{label}"
+                sheets.mkdir()
+                if leaf:
+                    os.link(spec, sheets / leaf)
+                rd = self.case / f"lane-r7a3-{label}"
+                r = self.run_chain(rd, [spec], "-NoSupplementary", "-SheetCopyDir", str(sheets))
+                self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
+
     def test_r7_a10_a_nan_bound_is_a_typed_timeout_never_a_throw(self) -> None:
         """adversary c329548b A10: [double]::NaN as -BoundSec ran through Min/Max/Floor into an [int] cast that threw before the typed answer was built. Both exported bounded
         helpers, and the lease batch's own reader (lifted by AST), now read a NaN bound as no room at all: TIMEOUT, no read started. Control: a finite bound reads OK."""
