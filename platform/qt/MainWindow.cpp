@@ -18346,8 +18346,11 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
 
     if( ui->actionPlaybackPosition->isChecked() )
     {
+        // r9 (adversary 320bc93e A1, the DC-07 class): a receipt reapply (Reset Receipt, a session switch) that leaves the slider where
+        // it is is no seek, so the run keeps its count; only a moved position restarts it (r3 restarted here for a same value too).
+        const int receiptPositionBefore = ui->horizontalSliderPosition->value();
         ui->horizontalSliderPosition->setValue( receipt->lastPlaybackPosition() );
-        restartDropFrameRunCount( ui->actionPlay->isChecked() );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r3 (adversary 1fc35084 A1): also a same-value seek
+        if( ui->horizontalSliderPosition->value() != receiptPositionBefore ) restartDropFrameRunCount( ui->actionPlay->isChecked() );
     }
     ui->comboBoxDebayer->setCurrentIndex( receipt->debayer() );
     on_comboBoxDebayer_currentIndexChanged( receipt->debayer() );

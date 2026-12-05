@@ -3853,3 +3853,23 @@ TEST(PlaybackInfoLabel, DfCountR9DC07ResetReceiptWithUnchangedCutsKeepsTheCountW
     ASSERT_TRUE(reapplyAt >= 0);
     ASSERT_TRUE(source.mid(reapplyAt, 300).contains(QStringLiteral("on_spinBoxCutIn_valueChanged( receipt->cutIn() );")));
 }
+
+// r9 (adversary 320bc93e A1, introduced major, the DC-07 class): cuts 1..3000, DF on, 8 dropped, Remember Playback Position ON,
+// Stop at slider 0, Ctrl+Alt+R: the receipt asks for frame 0, setValue does not move the slider, and setSliders restarted the run
+// anyway (r3), so the count was lost. Only a moved position restarts there now (a move also restarts through valueChanged).
+TEST(PlaybackInfoLabel, DfCountR9A1ReceiptPositionThatStaysKeepsTheCount)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString restartCall = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
+    const int beforeAt = source.indexOf(QStringLiteral("const int receiptPositionBefore = ui->horizontalSliderPosition->value();"));
+    const int setAt = source.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue( receipt->lastPlaybackPosition() );"));
+    const int endAt = source.indexOf(QStringLiteral("ui->comboBoxDebayer->setCurrentIndex( receipt->debayer() );"), setAt);
+    ASSERT_TRUE(beforeAt >= 0);
+    ASSERT_TRUE(beforeAt < setAt);
+    const QString after = source.mid(setAt, endAt - setAt);
+    ASSERT_EQ(1, static_cast<int>(after.count(QStringLiteral("restartDropFrameRunCount("))));
+    ASSERT_TRUE(after.contains(QStringLiteral("if( ui->horizontalSliderPosition->value() != receiptPositionBefore ) ") + restartCall));
+    // a moved position reaches the slider's valueChanged, which restarts the run for every non-engine move
+    ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::on_horizontalSliderPosition_valueChanged(int position)"))
+                    .contains(restartCall));
+}
