@@ -5183,6 +5183,8 @@ function Initialize-AttrCudaProcessPinNative {
             '    int size = 68;',
             '    IntPtr sid = Marshal.AllocHGlobal(size);',
             '    try {',
+            # r11 (adversary pass 17 A1 on bfeb6c69): the allocation above may cross the bound, so the check is read again right before CreateWellKnownSid
+            '        if (spent()) { return -1; }',
             '        if (!CreateWellKnownSid(26, IntPtr.Zero, sid, ref size)) { return -1; }',
             '        bool member;',
             '        if (spent()) { return -1; }',
