@@ -99,7 +99,7 @@ Expected expectedFor(Backend setting, Probe::Cuda cuda, Ov ov)
         QString why = QStringLiteral("not probed");
         if (cuda == Probe::Cuda::Suppressed) why = QStringLiteral("GPU safe start");
         if (cuda == Probe::Cuda::Unavailable) why = QStringLiteral("backend load or create failed");
-        return { Backend::Cpu, true, false, true, false, QStringLiteral("CPU (profiling preset: ") + why + QStringLiteral(")") };
+        return { Backend::Cpu, true, false, true, false, QStringLiteral("CPU recon (profiling preset: ") + why + QStringLiteral(")") };
     }
     // c. the explicit request wins.
     if (ov == Ov::GpuFlag) return { Backend::Auto, false, false, false, false, QStringLiteral("Command line") };
@@ -300,7 +300,7 @@ TEST(PlaybackBackendPolicy, TheProfilingPresetKeepsItsBaseBehaviourUnderEveryOth
                 else
                 {
                     // r10 (sol S4 on da7f8727): nothing usable observed, so the label never says CUDA
-                    ASSERT_TRUE(d.label.startsWith(QStringLiteral("CPU (profiling preset: ")));
+                    ASSERT_TRUE(d.label.startsWith(QStringLiteral("CPU recon (profiling preset: ")));
                     ASSERT_FALSE(d.label.contains(QStringLiteral("CUDA")));
                     ASSERT_EQ(id(Backend::Cpu), id(d.effective));
                 }

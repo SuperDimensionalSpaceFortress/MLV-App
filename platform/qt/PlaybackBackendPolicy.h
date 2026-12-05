@@ -185,7 +185,8 @@ inline QString unavailableReason( const Probe &probe )
 
 /*! \brief The preset's decision from what the probe observed (r10, sol S4 on da7f8727). The preset's environment is applied as
  *  on the base either way; the effective backend and the label are CUDA only when the probe found CUDA usable, and otherwise
- *  CPU with the reason ("CPU (profiling preset: not installed)"), because the GPU route it requests then falls back to CPU. */
+ *  CPU recon with the reason ("CPU recon (profiling preset: not installed)"): the recon route falls back to CPU, while the
+ *  preset's CUDA AMaZE request stands on its own DLL (r16, pass 28 A5). */
 inline void presetDecision( Decision &d, const Probe &probe, const QString &reasonPrefix )
 {
     d.managed = true;
@@ -197,8 +198,11 @@ inline void presetDecision( Decision &d, const Probe &probe, const QString &reas
         d.reason = reasonPrefix;
         return;
     }
+    // PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 28 A5 on 62bcf2f0, aa73021f:A7): the probe answers for the recon backend
+    // only. The preset still turns on GPU processing and CUDA AMaZE, whose own DLL (igpu_amaze_debayer_cuda.dll) may load when the
+    // recon DLL does not, so a bare "CPU" named a route that could run CUDA AMaZE. The label names the part it observed.
     d.effective = Backend::Cpu;
-    d.label = QStringLiteral( "CPU (profiling preset: " ) + unavailableReason( probe ) + QStringLiteral( ")" );
+    d.label = QStringLiteral( "CPU recon (profiling preset: " ) + unavailableReason( probe ) + QStringLiteral( ")" );
     d.reason = reasonPrefix + QStringLiteral( "; cuda " ) + unavailableReason( probe );
 }
 

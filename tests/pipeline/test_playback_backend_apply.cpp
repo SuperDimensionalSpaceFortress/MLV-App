@@ -291,7 +291,7 @@ TEST(PlaybackBackendApply, APresetTurnedOffMidSessionWithNoBackendRowsReadsCpu)
     ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
     assertBackendRows(true);
     assertPresetOnly(true);
-    ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: not installed)"), labelNow());
+    ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: not installed)"), labelNow());
 
     CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
     playback_backend::profilingPresetChanged(false);
@@ -315,8 +315,8 @@ TEST(PlaybackBackendApply, ASafeStartWithThePresetOnReadsGpuSafeStart)
     llrpSetGpuCudaSuppressed(1);
     playback_backend::applyAtStartup(false, false);
     // r10 (sol S4): the observed suppression is the preset's label (CPU from the start), never a loss in this session
-    ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: GPU safe start)"), labelNow(false));
-    ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: GPU safe start)"), labelNow(true));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: GPU safe start)"), labelNow(false));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: GPU safe start)"), labelNow(true));
     ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
 }
 
@@ -334,7 +334,7 @@ TEST(PlaybackBackendApply, ThePresetAtStartupLabelsTheBackendTheProbeObserved)
         assertPresetOnly(true);
         ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Unavailable);
         ASSERT_TRUE(playback_backend::sessionDecision().effective == playback_backend::Backend::Cpu);
-        ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: backend load or create failed)"), labelNow());
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: backend load or create failed)"), labelNow());
         ASSERT_FALSE(labelNow().contains(QStringLiteral("CUDA")));
     }
     {
@@ -352,7 +352,7 @@ TEST(PlaybackBackendApply, ThePresetAtStartupLabelsTheBackendTheProbeObserved)
         Scope scope;
         CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
         playback_backend::applyAtStartup(false, false);   // no DLL beside the binary
-        ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: not installed)"), labelNow());
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: not installed)"), labelNow());
         ASSERT_FALSE(labelNow().contains(QStringLiteral("CUDA")));
     }
 }
@@ -370,7 +370,7 @@ TEST(PlaybackBackendApply, ThePresetTurnedOnMidSessionLabelsTheBackendTheProbeOb
         assertPresetOnly(true);
         ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());   // not installed: nothing loaded
         ASSERT_TRUE(playback_backend::sessionDecision().effective == playback_backend::Backend::Cpu);
-        ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: not installed)"), labelNow());
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: not installed)"), labelNow());
         ASSERT_FALSE(labelNow().contains(QStringLiteral("CUDA")));
         // the menu reads the same observation
         const playback_backend::Row &cuda = playback_backend::rowFor(playback_backend::Backend::Cuda);
@@ -383,7 +383,7 @@ TEST(PlaybackBackendApply, ThePresetTurnedOnMidSessionLabelsTheBackendTheProbeOb
         playback_backend::applyAtStartup(false, false);
         playback_backend::profilingPresetChanged(true);
         ASSERT_EQ(std::string("[cuda]"), createdNames());
-        ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: backend load or create failed)"), labelNow());
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: backend load or create failed)"), labelNow());
     }
     {
         Scope scope;
@@ -509,7 +509,7 @@ TEST(PlaybackBackendApply, AProbeThatNeverAnswersIsBoundedLatchedAndTheStartGoes
     playback_backend::profilingPresetChanged(true);
     ASSERT_TRUE(timer.elapsed() < waitMs);
     ASSERT_EQ(1, g_stuckCalls.load());
-    ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: probe timed out)"), labelNow());
+    ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: probe timed out)"), labelNow());
     // the product bound itself: 10 s
     ASSERT_EQ(10000, playback_backend::kProbeWaitMs);
 
@@ -629,7 +629,7 @@ struct StalledMenuCheckScope
 
 // r13 (adversary pass 22 A1 on 864085d3): a CPU start whose menu read (a file check) timed out latched the timeout but, holding
 // no lock, wedged nothing. Turning the preset on then set the CUDA flags and reused the latched timeout, so nothing stopped the
-// GUI prewarm from calling the stuck driver's recon create under the label "CPU (profiling preset: probe timed out)". The
+// GUI prewarm from calling the stuck driver's recon create under the label "CPU recon (profiling preset: probe timed out)". The
 // preset's CUDA request now wedges the session: the preload refuses at once, here even with a (fake) backend loaded.
 TEST(PlaybackBackendApply, APresetTurnedOnAfterAMenuReadTimedOutWedgesTheCudaRoute)
 {
@@ -645,7 +645,7 @@ TEST(PlaybackBackendApply, APresetTurnedOnAfterAMenuReadTimedOutWedgesTheCudaRou
     ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));   // what a create that did answer would leave cached
     playback_backend::profilingPresetChanged(true);   // the preset asks for CUDA: the GPU flags go on
     assertBackendRows(true);
-    ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: probe timed out)"), labelNow());
+    ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: probe timed out)"), labelNow());
     ASSERT_EQ(1, llrpGpuPlaybackReconWedged());       // RED before r13: 0, and the prewarm below reached the backend
     double ms = 0.0;
     ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(&ms));
