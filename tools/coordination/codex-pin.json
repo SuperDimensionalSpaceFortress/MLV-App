@@ -3,8 +3,8 @@
   "version": "0.168.0",
   "windowsSandbox": "elevated",
   "installPrefix": "<Invoke-Lane -CodexPinRoot, default C:\\mlvtmp\\codex-pin>\\0.168.0 (exe node_modules\\.bin\\codex.cmd); written by Promote-CodexPin.ps1",
-  "promotedAt": "2026-12-04T03:30:56.1540847Z",
-  "promotionEvidence": "C:\\!Layi Wkspc\\MLV-App\\.claude-state\\fleet-runs\\lane-LANE-MODEL-CURRENCY-SOL-6-2-1-r1-20261204T0245Z\\promotion-3\\promotion.json",
+  "promotedAt": "2026-12-05T12:01:04.7656191Z",
+  "promotionEvidence": "C:\\!Layi Wkspc\\MLV-App\\.claude-state\\fleet-runs\\lane-LANE-MODEL-CURRENCY-SOL-6-2-1-r7-20261205T1155Z\\promotion-r7\\promotion.json",
   "probedModels": [
     "gpt-6.2-sol",
     "gpt-6-luna",
@@ -21,7 +21,7 @@
       "astra"
     ]
   },
-  "modelsFetchedAt": "2026-12-04T03:29:38.472193500Z",
+  "modelsFetchedAt": "2026-12-05T11:59:00.345185Z",
   "gate": {
     "sandboxProbe": "codex sandbox -P :read-only -- git --version rc 0 (elevated)",
     "writeProbe": "DENIED (exit 128, stderr 'Permission denied'; unsandboxed control git init exit 0)",

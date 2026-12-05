@@ -4993,6 +4993,37 @@ def test_codex_pin_version_is_the_one_the_workstation_setup_installs_and_promote
     assert readme_calls and all(f"-Version {version}`" in l for l in readme_calls), readme_calls
 
 
+def test_codex_pin_was_written_by_the_promoter_and_resolver_that_ship():
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r7 (Grok CoS #998 G2): the tracked pin must be the output of the promoter and
+    # resolver that ship beside it. The last commit that changed codex-pin.json must carry the same
+    # Promote-CodexPin.ps1 and resolve-codex-tier.py blobs as HEAD; a later change to either one leaves a pin no
+    # shipped promoter has written. Compared by blob, not by date, so a squash or rebase merge keeps it true.
+    def git(*args):
+        return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, encoding="utf-8")
+    if git("rev-parse", "--is-shallow-repository").stdout.strip() != "false":
+        pytest.skip("needs full git history (the hosted containment shard checks out with fetch-depth 0)")
+    pin_commit = git("log", "-1", "--format=%H", "--", "tools/coordination/codex-pin.json").stdout.strip()
+    assert re.fullmatch(r"[0-9a-f]{40}", pin_commit), pin_commit
+    for path in ("tools/coordination/Promote-CodexPin.ps1", "tools/coordination/resolve-codex-tier.py"):
+        at_pin = git("rev-parse", f"{pin_commit}:{path}").stdout.strip()
+        at_head = git("rev-parse", f"HEAD:{path}").stdout.strip()
+        assert at_pin and at_pin == at_head, (
+            f"{path} changed after the pin was written (pin commit {pin_commit[:8]} has blob {at_pin[:8]}, "
+            f"HEAD has {at_head[:8]}): re-run Promote-CodexPin.ps1 and commit the pin it writes")
+
+
+def test_lane_containment_egress_table_is_measured_on_the_pinned_codex():
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r7 (Grok CoS #998 G3): every pinned read-only codex lane runs the pin's build,
+    # so the egress table must be a measurement of that build, not of an older one.
+    version = json.loads((ROOT / "tools" / "coordination" / "codex-pin.json").read_text(encoding="utf-8"))["version"]
+    doc = (ROOT / "docs" / "lane-containment.md").read_text(encoding="utf-8")
+    start = doc.index("### Network egress under the read-only codex sandbox")
+    end = doc.find("\n### ", start + 1)
+    section = doc[start:] if end < 0 else doc[start:end]
+    assert "NOT re-measured" not in section
+    assert f"measured on codex-cli {version}," in section, section[:1200]
+
+
 # PR #339 r2: Promote-CodexPin.ps1 against a fake private codex (no npm, no tokens). The fake
 # answers --version, `sandbox ... -- git ...`, `mcp list` and `exec` (an EXEC_OK transcript); the
 # sandboxed write probe's behaviour comes from MLV_FAKE_CODEX_WRITE. The promoter's positive

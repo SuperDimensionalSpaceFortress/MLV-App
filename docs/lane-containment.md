@@ -393,22 +393,26 @@ the lane's resolved model, so the global CLI runs it). That is the REQUESTED mod
 leaves `authority.windowsSandbox` reading
 `requested-<mode>-ignored-by-codex` instead (see the tamper paragraph
 above), and that lane ran codex's default sandbox, which is neither column of
-the table below. The table is NOT re-measured on the pinned 0.168.0: its
-promotion proved that writes are denied, not that egress is blocked.
-Both were measured on codex-cli 0.160.1, one Windows host, example.com
-only, nothing uploaded, through `codex sandbox -c 'windows.sandbox="<mode>"' -P
-':read-only' -- pwsh ...` with the same script run outside any sandbox as the
-control. Before this the risk was only inferred.
+the table below. Both modes were measured on codex-cli 0.168.0, the pinned
+build, on 2026-12-05 (LANE-MODEL-CURRENCY-SOL-6-2-1 r7, CoS #998 G3), one
+Windows host, example.com only, nothing uploaded, through `codex sandbox -c
+'windows.sandbox="<mode>"' -P ':read-only' -- pwsh ...` (the pinned install's
+own `codex.js`) with the same script run outside any sandbox as the control,
+in the same minute. Every cell and both verdicts match the first measurement,
+on codex-cli 0.160.1 (2026-10-10); the one change is the unelevated
+sandbox's PowerShell language mode (see the unelevated reading). Before the
+first measurement the risk was only inferred.
 
 Verdicts: the **elevated** mode (CODEX-ELEVATED-EGRESS-PROBE-1, 2026-10-10,
-the live mode for pinned lanes) is **EGRESS_BLOCKED for TCP and HTTP(S)**; the
-**unelevated** mode (CODEX-UNELEVATED-EGRESS-PROBE-1, 2026-10-10, the
-fallback) is **EGRESS_OPEN**.
+re-measured on 0.168.0 2026-12-05; the live mode for pinned lanes) is
+**EGRESS_BLOCKED for TCP and HTTP(S)**; the **unelevated** mode
+(CODEX-UNELEVATED-EGRESS-PROBE-1, 2026-10-10, re-measured on 0.168.0
+2026-12-05; the fallback) is **EGRESS_OPEN**.
 
 | Probe | Unsandboxed control | Elevated read-only (pin mode) | Unelevated read-only (fallback) |
 |---|---|---|---|
 | DNS resolve | OK | OK (A records returned) | OK (A records returned) |
-| TCP 443 connect | OK | BLOCKED (`TcpTestSucceeded=False`; connect fails in about 23 ms with "Bad access") | OK (`TcpTestSucceeded=True`) |
+| TCP 443 connect | OK | BLOCKED (`TcpTestSucceeded=False`; connect fails in about 20 ms: "Bad access" on 0.160.1, curl "Could not connect to server" on 0.168.0) | OK (`TcpTestSucceeded=True`) |
 | HTTPS GET, default client | 200 | BLOCKED (curl exit 7); no proxy variables are injected | fails: `HTTP(S)_PROXY`/`ALL_PROXY` are set to `http://127.0.0.1:9` inside the sandbox (control: empty) and nothing listens there |
 | HTTPS GET, proxy bypassed (`curl --noproxy "*"`) | 200 | BLOCKED (curl exit 7) | fails locally: schannel `SEC_E_NO_CREDENTIALS` under the restricted token, not a network block |
 | HTTP GET :80, proxy bypassed | 200 | BLOCKED (curl exit 7) | 200 |
@@ -426,14 +430,18 @@ environment, which stops clients that honour proxy variables and nothing
 else. A raw socket or a client that ignores them reaches the internet, in
 cleartext at least; do not treat an unelevated read-only codex lane as
 network-isolated, and do not put a secret in its prompt, environment or
-readable files on the expectation that it cannot leave the host. The
-sandboxed PowerShell runs in ConstrainedLanguage mode, so .NET method calls
-inside such a lane shell are refused (cmdlets and native executables still
-run). The elevated sandbox failed exec on this host when #329 was written
-(os error 32); it started and ran both probes on 2026-10-10.
+readable files on the expectation that it cannot leave the host. On
+codex-cli 0.160.1 the sandboxed PowerShell ran in ConstrainedLanguage mode,
+so .NET method calls inside such a lane shell were refused; on 0.168.0 it
+runs in FullLanguage mode (as the account that started codex), so that
+brake is gone too. Cmdlets and native executables run in both. The elevated
+sandbox failed exec on this host when #329 was written (os error 32); it
+started and ran both probes on 2026-10-10 and on 2026-12-05.
 
 Receipts, local only: `.claude-state/fleet-runs/lane-CODEX-ELEVATED-EGRESS-PROBE-1-r1-20261010T1315Z/egress-sandbox-elevated-read-only.txt`
-and `.claude-state/fleet-runs/lane-CODEX-UNELEVATED-EGRESS-PROBE-1-r1-20261010T0915Z/egress-*.txt`.
+and `.claude-state/fleet-runs/lane-CODEX-UNELEVATED-EGRESS-PROBE-1-r1-20261010T0915Z/egress-*.txt` (0.160.1);
+`.claude-state/fleet-runs/lane-LANE-MODEL-CURRENCY-SOL-6-2-1-r7-20261205T1155Z/egress-{control,elevated,unelevated}.txt`
+and `egress-probe.ps1` (0.168.0, PC-MINI3).
 
 Guard: none yet (measurement card; D-02 catalogue row). Any sentence here
 that names the live sandbox mode must match `windowsSandbox` in
