@@ -1760,16 +1760,22 @@ static bool replaceTestNameInFolder(const char *path)
  * the partial's leaf plus a suffix, past the limit, so it stayed "delete pending" and the commit still reported success. */
 TEST(CdngSequenceExport, ExportsWithoutPosixDeleteFreeALongPartialNameWhileAnotherHandleIsOpen)
 {
-    QTemporaryDir dir;
-    ASSERT_TRUE(dir.isValid());
+    /* the final's full path must stay under MAX_PATH (dngOpenPartial keeps the base's limit) while the partial's leaf
+     * reaches 255, so the folder is a short one at the drive root (C:\o\ in the adversary's input) */
+    QTemporaryDir dir(QDir::rootPath() + QStringLiteral("dngA1-XXXXXX"));
+    if( !dir.isValid() ) SKIP_TEST("this host cannot create a folder at the drive root");
     ReplaceFailureSeamOff seamOff;
-    const QString finalPath = QDir(dir.path()).filePath(QString(246, QLatin1Char('a')) + QStringLiteral(".dng"));
+    const int leafChars = 259 - (int)QDir::toNativeSeparators(dir.path()).size() - 1;
+    ASSERT_TRUE(leafChars > 230);
+    const QString finalPath = QDir(dir.path()).filePath(QString(leafChars - 4, QLatin1Char('a')) + QStringLiteral(".dng"));
     const QByteArray finalName = QFile::encodeName(finalPath);
     replaceTestWriteFile(finalPath, "old final bytes");
     char *partial = nullptr;
     FILE *f = dngOpenPartial(finalName.constData(), &partial);
     ASSERT_TRUE(f != nullptr);
     const QByteArray partialName(partial);
+    const int partialLeafStart = qMax(partialName.lastIndexOf('\\'), partialName.lastIndexOf('/')) + 1;
+    ASSERT_EQ(255, (int)(partialName.size() - partialLeafStart));
     fputs("new frame", f);
     const std::wstring partialW = replaceTestLongPathW(partial);
     const HANDLE held = CreateFileW(partialW.c_str(), FILE_READ_ATTRIBUTES,
