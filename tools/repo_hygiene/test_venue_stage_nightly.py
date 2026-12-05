@@ -2185,7 +2185,7 @@ class BoundedProbePausedParentTests(unittest.TestCase):
                       f"try {{ $c = Invoke-Child 'probe' '' @() -CommandText \"{marker_cmd}\"; "
                       "$s = 'CHILD started=' + $c.started + ' timedOut=' + $c.timedOut } catch { $s = [string]$_.Exception.Message }\n"
                       "Start-Sleep -Milliseconds 1500; [Console]::Out.WriteLine('RESULT ' + $s)\n"
-                      "if ($c) { [Console]::Out.WriteLine('KILLED ' + $c.killed); [Console]::Out.WriteLine('CAPSTATE ' + $c.capState) }\n"
+                      "if ($c) { [Console]::Out.WriteLine('KILLED ' + $c.killed); [Console]::Out.WriteLine('CAPSTATE ' + $c.capState); [Console]::Out.WriteLine('LOGERROR ' + $c.logError) }\n"
                       "$log = Join-Path $script:WorkDir 'probe.log'; if (Test-Path -LiteralPath $log) { [Console]::Out.WriteLine('LOG ' + @(Get-Content -LiteralPath $log)[0]) }\n"
                       "[Environment]::Exit(0)\n")
             out = self.run_ps(script)
@@ -2433,6 +2433,16 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         self.assertEqual(result, "CHILD started=True timedOut=True")
         self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-past-cap \(code 0, not acted on\); the log .*probe\.log could not be written \(")
         self.assertNotIn("seen in time", self.last_child_out)
+        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=7\r?$")
+
+    def test_r5_it2_a2_an_in_time_child_whose_log_could_not_be_written_says_so(self) -> None:
+        # adversary A2 on e267bc13: 60 s left, the child exits 0 in time; the log holds an older call's exit=7 and a reader holds it, so the write fails. RED on
+        # e267bc13: the result was exit 0, timedOut False, empty capState and nothing about the log. Fixed: logError names the unwritten log on every result.
+        seed = ("[IO.File]::WriteAllText($logPath, \"exit=7`n\"); $script:held = [IO.File]::Open($logPath, 'Open', 'Read', 'Read')")
+        result, ran = self.child(left_sec=60, append_after=("    $logPath = Join-Path $script:WorkDir", seed))
+        self.assertEqual(result, "CHILD started=True timedOut=False")
+        self.assertTrue(ran)
+        self.assertRegex(self.last_child_out, r"(?m)^LOGERROR the log .*probe\.log could not be written \(")
         self.assertRegex(self.last_child_out, r"(?m)^LOG exit=7\r?$")
 
     def test_r5_a2_a_worker_the_pause_left_under_1_s_of_the_cap_starts_no_read(self) -> None:

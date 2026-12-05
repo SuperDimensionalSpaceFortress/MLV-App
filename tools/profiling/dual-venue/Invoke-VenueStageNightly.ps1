@@ -533,7 +533,9 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
         $timedOut = $true
         $exitLabel = "exit-seen-past-cap (code $($p.ExitCode), not acted on)" + $(if ($logError) { "; the log $logPath could not be written ($logError)" } else { "; the log $logPath was written before the cap was seen to pass and names exit=$($p.ExitCode), which is not acted on" })
     } elseif ($timedOut -and $logError) { $exitLabel = "$exitLabel; the log $logPath could not be written ($logError)" }
-    [pscustomobject]@{ label = $Label; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; killed = $killed; capState = $(if ($timedOut) { $exitLabel } else { '' }); started = $true; out = $out; err = $err }
+    # r5 fix iteration 2 (adversary A2 on e267bc13): an in-time result whose log write failed is never silent either: logError names it on EVERY result (the
+    # log may still hold an older call's text), and the callers' failure exits name it beside the log they point at
+    [pscustomobject]@{ label = $Label; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; killed = $killed; capState = $(if ($timedOut) { $exitLabel } else { '' }); started = $true; out = $out; err = $err; logError = $(if ($logError) { "the log $logPath could not be written ($logError)" } else { '' }) }
 }
 
 function Get-LastLine([string]$Text, [string]$Pattern) { @($Text -split "`r?`n" | Where-Object { $_ -match $Pattern }) | Select-Object -Last 1 }
@@ -683,7 +685,7 @@ $g = Invoke-Child 'smoke-runner-gen' $SmokeGen @('-SourceCommit', $commit, '-Out
 # the tree kill) or a log that could not be written reaches the typed result and the receipt, as the um-run and assembler exits already do
 if ($g.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the smoke-runner generator outlived the cap ($($g.capState)) (see $($script:WorkDir)\smoke-runner-gen.log)" }
 $sm = [regex]::Match($g.out, '(?m)^RESULT=SMOKE_RUNNER_STAGE_JOB_EMITTED .*CACHE_DIR_NAME=(smoke-runner-[0-9a-f]{16}) JOB=(.+?\.job\.ps1)\s*$')
-if ($g.exit -ne 0 -or -not $sm.Success) { Stop-Nightly 'SMOKE_RUNNER_STAGE_FAILED' "the smoke-runner generator exit $($g.exit) printed no CACHE_DIR_NAME (see $($script:WorkDir)\smoke-runner-gen.log)" }
+if ($g.exit -ne 0 -or -not $sm.Success) { Stop-Nightly 'SMOKE_RUNNER_STAGE_FAILED' "the smoke-runner generator exit $($g.exit) printed no CACHE_DIR_NAME (see $($script:WorkDir)\smoke-runner-gen.log$(if ($g.logError) { "; $($g.logError)" }))" }
 $runnerDirName = $sm.Groups[1].Value
 $runnerJob = $sm.Groups[2].Value
 $runnerId = [IO.Path]::GetFileName($runnerJob) -replace '\.job\.ps1$', ''
@@ -857,7 +859,7 @@ if ($buildInCache) {
         $gen = Invoke-Child 'dllpair-gen' $DllGen ($dllGenArgs + @('-OutDir', $dllOut))
         if ($gen.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the DLL-pair generator outlived the cap ($($gen.capState)) (see $($script:WorkDir)\dllpair-gen.log)" }
         $dllJob = Join-Path $dllOut "$dllId.job.ps1"; $dllZip = Join-Path $dllOut "$dllId-source.zip"
-        if ($gen.exit -ne 0 -or -not (Test-Path -LiteralPath $dllJob -PathType Leaf) -or -not (Test-Path -LiteralPath $dllZip -PathType Leaf)) { Stop-Nightly 'DLLPAIR_FAILED' "the DLL-pair generator exit $($gen.exit) did not emit $dllId.job.ps1 + -source.zip (see $($script:WorkDir)\dllpair-gen.log)" }
+        if ($gen.exit -ne 0 -or -not (Test-Path -LiteralPath $dllJob -PathType Leaf) -or -not (Test-Path -LiteralPath $dllZip -PathType Leaf)) { Stop-Nightly 'DLLPAIR_FAILED' "the DLL-pair generator exit $($gen.exit) did not emit $dllId.job.ps1 + -source.zip (see $($script:WorkDir)\dllpair-gen.log$(if ($gen.logError) { "; $($gen.logError)" }))" }
         $u = Invoke-UmRun 'dllpair' $dllJob @($dllZip) $dllId $dllShare 3600 'DLLPAIR_FAILED' -LaterHarvest
         if ($u -ceq 'IN_USE') { Stop-Nightly 'DLLPAIR_FAILED' "$dllId became in use between the by-name check and the submission; not re-submitted" }
         $pair = Read-Share "$dllOutbox\$dllId.result.json" $DllReuseByName @($reuseModule, $dllOutbox, $dllBaseId, $commit, $DllJobIdSuffix)
@@ -900,7 +902,7 @@ if ($buildInCache) {
         $ok = [regex]::Match($a.out, '(?m)^RESULT=ASSEMBLE_OK SOURCE=([0-9a-f]{40}) .*MANIFEST_SHA256=([0-9a-f]{64})')
         if ($a.exit -ne 0 -or -not $ok.Success -or -not [string]::Equals($ok.Groups[1].Value, $commit, [StringComparison]::Ordinal)) {
             $fail = Get-LastLine $a.out '^RESULT=ASSEMBLE_FAILED'
-            Stop-Nightly 'ASSEMBLE_FAILED' "the assembler exit $($a.exit) $(if ($fail) { $fail.Trim() } else { 'printed no RESULT=ASSEMBLE_OK for this sha' }) (see $($script:WorkDir)\assemble.log)"
+            Stop-Nightly 'ASSEMBLE_FAILED' "the assembler exit $($a.exit) $(if ($fail) { $fail.Trim() } else { 'printed no RESULT=ASSEMBLE_OK for this sha' }) (see $($script:WorkDir)\assemble.log$(if ($a.logError) { "; $($a.logError)" }))"
         }
         $expected = $ok.Groups[2].Value
         $lh = $(if (Test-Path -LiteralPath (Join-Path $buildDir $names.buildManifestName) -PathType Leaf) { (Get-FileHash -LiteralPath (Join-Path $buildDir $names.buildManifestName) -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' })
@@ -962,7 +964,7 @@ if ($buildInCache) {
         $sg = Invoke-Child "stage-gen-$attempt" $StageGen $sgArgs
         if ($sg.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the stage generator outlived the cap ($($sg.capState)) (see $($script:WorkDir)\stage-gen-$attempt.log)" }
         $stageJob = Join-Path $stageOut "$stageId.job.ps1"
-        if ($sg.exit -ne 0 -or -not (Test-Path -LiteralPath $stageJob -PathType Leaf)) { Stop-Nightly 'STAGE_FAILED' "the stage generator exit $($sg.exit) did not emit $stageId.job.ps1 (see $($script:WorkDir)\stage-gen-$attempt.log)" }
+        if ($sg.exit -ne 0 -or -not (Test-Path -LiteralPath $stageJob -PathType Leaf)) { Stop-Nightly 'STAGE_FAILED' "the stage generator exit $($sg.exit) did not emit $stageId.job.ps1 (see $($script:WorkDir)\stage-gen-$attempt.log$(if ($sg.logError) { "; $($sg.logError)" }))" }
         $sides = @($names.packageZipName, $names.exeName, $names.reconName, $names.buildManifestName | ForEach-Object { Join-Path $buildDir $_ })
         $script:Row.jobIds.stage = $stageId
         $u = Invoke-UmRun 'stage' $stageJob $sides $stageId $share 3600 'STAGE_FAILED'
