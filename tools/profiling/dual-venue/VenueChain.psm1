@@ -2588,7 +2588,7 @@ function Get-VenueProcessTreeHelperSource {
     # starts (r7, sol r6d B2); a file that will not read or a missing function throws, and the caller then counts the tree as unknown (an unconfirmed kill on timeout).
     param([string]$Path = $script:VenueProcessTreeModulePath)
     $src = [IO.File]::ReadAllText($Path)
-    @(foreach ($name in 'Get-AttrCudaProcessTreeSnapshot', 'Wait-AttrCudaProcessTreeGone') {
+    @(foreach ($name in 'Get-AttrCudaProcessTreeSnapshot', 'Wait-AttrCudaProcessTreeGone', 'Initialize-AttrCudaProcessPinNative', 'Open-AttrCudaProcessBaselinePins', 'Close-AttrCudaProcessBaselinePins', 'Test-AttrCudaBaselinePin', 'Test-AttrCudaBudgetSpent') {
         $mm = [regex]::Match($src, '(?ms)^function\s+' + [regex]::Escape($name) + '\s*\{.*?^\}')
         if (-not $mm.Success) { throw "VENUE_PROCESS_TREE_HELPER_MISSING AttrCudaArtifacts.psm1 defines no extractable $name" }
         $mm.Value
@@ -2600,7 +2600,13 @@ function Get-VenueProcessTreeHelperSource {
 $script:VenueProcessTreeHelpersLoaded = $false
 $script:VenueBaseline = $null
 $script:VenueBaselineClock = $null
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1: the pins of the cached listing live exactly as long as that listing (closed on refresh, on the short-grant expiry and when this module is removed), which is what
+# keeps reuse of the cache sound: a pinned pid cannot be handed to a new process while the listing stands.
+$script:VenueBaselinePins = $null
+# r10 (CoS G6): $true when the cached pin set is not ok; the next call granted 5 s or more then lists and pins again (the 30 s clock is kept, so the short-grant expiry still runs)
+$script:VenueBaselineRepin = $false
 try { . ([scriptblock]::Create((Get-VenueProcessTreeHelperSource))); $script:VenueProcessTreeHelpersLoaded = $true } catch { $script:VenueProcessTreeHelpersLoaded = $false }
+$ExecutionContext.SessionState.Module.OnRemove = { try { Close-AttrCudaProcessBaselinePins -Pins $script:VenueBaselinePins } catch { } }
 
 # R2-RESIDUE-2 r1 (test seams, module-private, never exported): the ONE clock of an Invoke-VenueBoundedProcess call and its timed wait for the root's exit. A test replaces either in the
 # module's own scope to place a clock read or an exit on either side of the bound without a real sleep; production behavior is the Stopwatch and Process.WaitForExit.
@@ -2646,12 +2652,26 @@ $script:VenueBoundedJobCompileScript = 'param($Source) if (-not (''MlvVenueBound
 # r2: the DualVenueRunner module whose Start-DvGitInJob creates the root suspended in its job. Taken by Initialize-VenueBoundedJobType only (never on a call's path); $null until then,
 # and a call with none uses the listing proof.
 $script:VenueDvRunner = $null
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r8 (adversary A3 on e3b0392f): a bounded call hands each background compile its -InTime check, read right before BeginInvoke (PowerShell.Create and AddScript
+# can finish after the call's allowance). Anything but one boolean $true dispatches nothing: the prepared runspace is disposed and the compile stays not started, so a later call in time starts
+# it. No -InTime (the warm-up a caller runs when it loads, never on a call's path): no bound, as before.
+function Test-VenueCompileInTime {
+    param([AllowNull()][scriptblock]$InTime, [bool]$Bound)
+    if (-not $Bound) { return $true }
+    if ($null -eq $InTime) { return $false }
+    $r = @(try { & $InTime } catch { $false })
+    ($r.Count -eq 1) -and ($r[0] -is [bool]) -and $r[0]
+}
 function Start-VenueBoundedJobCompile {
     # Non-blocking and idempotent: starts the background compile once per process (a start that throws turns the job off), and returns whether the type is loaded NOW.
+    param([scriptblock]$InTime)
+    $bound = $PSBoundParameters.ContainsKey('InTime')
     if ($script:VenueBoundedJobType -eq $false) { return $false }
     if ('MlvVenueBoundedJob' -as [type]) { return $true }
     if ($null -eq $script:VenueBoundedJobCompile) {
-        try { $ps = [PowerShell]::Create(); [void]$ps.AddScript($script:VenueBoundedJobCompileScript).AddArgument($script:VenueBoundedJobSource); $script:VenueBoundedJobCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } }
+        try { $ps = [PowerShell]::Create(); [void]$ps.AddScript($script:VenueBoundedJobCompileScript).AddArgument($script:VenueBoundedJobSource)
+            if (-not (Test-VenueCompileInTime -InTime $InTime -Bound $bound)) { $ps.Dispose(); return $false }
+            $script:VenueBoundedJobCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } }
         catch { $script:VenueBoundedJobType = $false; return $false }
     }
     return [bool]('MlvVenueBoundedJob' -as [type])
@@ -2660,6 +2680,7 @@ function Initialize-VenueBoundedJobType {
     # The warm-up a caller runs once when it loads, never on a call's path (the runner after its DualVenueRunner import, Invoke-VenueChain.ps1 after its VenueChain import): takes hold of
     # the sibling DualVenueRunner.psm1 (the one already imported from that path, or imports it: about 0.4 s cold) and starts the compile. Idempotent; returns whether the job proof is
     # usable NOW. A runner module that cannot be had turns the job off for this process (the listing proof decides, as before).
+    Start-VenuePinNativeCompile   # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4: the pins' native type too
     if ($script:VenueBoundedJobType -eq $false) { return $false }
     if ($null -eq $script:VenueDvRunner) {
         $path = Join-Path $PSScriptRoot 'DualVenueRunner.psm1'
@@ -2672,17 +2693,30 @@ function Initialize-VenueBoundedJobType {
     Start-VenueBoundedJobCompile
 }
 # On a call's path: never imports and never waits; starts the compile if nothing has (a later call can use it), and is true only when the type is loaded and the runner module is held.
-function Test-VenueBoundedJobReady { (Start-VenueBoundedJobCompile) -and ($null -ne $script:VenueDvRunner) }
+function Test-VenueBoundedJobReady { param([scriptblock]$InTime) $(if ($PSBoundParameters.ContainsKey('InTime')) { Start-VenueBoundedJobCompile -InTime $InTime } else { Start-VenueBoundedJobCompile }) -and ($null -ne $script:VenueDvRunner) }
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4 (adversary A1 on b910eede): the baseline pins' native type, compiled the same way: on a background runspace, never on a call's path and never waited for
+# (Open-AttrCudaProcessBaselinePins under a bound refuses 'native-not-loaded' instead of compiling, so a cold first call has no pins: an unknown tree on the listing fallback, never a late one).
+$script:VenuePinNativeCompile = $null
+function Start-VenuePinNativeCompile {
+    # r8 (adversary A3 on e3b0392f): -InTime is read right before BeginInvoke (see Test-VenueCompileInTime); out of time, nothing is dispatched and a later call in time starts it
+    param([scriptblock]$InTime)
+    $bound = $PSBoundParameters.ContainsKey('InTime')
+    if (-not $script:VenueProcessTreeHelpersLoaded -or $null -ne $script:VenuePinNativeCompile -or $null -ne ('AttrCudaWin32.ProcessPinNative5' -as [type])) { return }
+    try { $ps = [PowerShell]::Create(); [void]$ps.AddScript([string]${function:Initialize-AttrCudaProcessPinNative})
+        if (-not (Test-VenueCompileInTime -InTime $InTime -Bound $bound)) { $ps.Dispose(); return }
+        $script:VenuePinNativeCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } } catch { $script:VenuePinNativeCompile = $false }
+}
 # Test seam (module-private, never exported): the job's confirmation. A test replaces it in the module's scope to make a job read as never empty (an injected unconfirmed kill).
 # Production: poll the job's active count every 25 ms until the job is empty, never past -BoundMs on -Clock (the call's one cleanup budget); $true only for such a read inside the bound.
 function Wait-VenueBoundedJobEmpty {
     param([Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs)
     # r3 (adversary A1 on 2670eaa9): the clock is read before EVERY query, so no query is made past -BoundMs, and the wait ends once less than 1 ms is left (Start-Sleep's smallest wait):
     # 2670eaa9 slept Max(1, Floor(left)) = 1 ms with 0.5 ms left and then queried the job past the bound.
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 sibling on cebea179): a clock that reads exactly -BoundMs has no allowance left: no query starts then, and an answer read at it confirms nothing
     while ($true) {
-        if ([double](& $Clock) -gt $BoundMs) { return $false }
+        if ([double](& $Clock) -ge $BoundMs) { return $false }
         $active = [MlvVenueBoundedJob]::Active($Job)
-        if ($active -eq 0) { return ([double](& $Clock) -le $BoundMs) }
+        if ($active -eq 0) { return ([double](& $Clock) -lt $BoundMs) }
         if ($active -lt 0) { return $false }
         $leftMs = $BoundMs - [double](& $Clock)
         if ($leftMs -lt 1.0) { return $false }
@@ -2719,19 +2753,39 @@ function Invoke-VenueBoundedProcess {
     # a caller suspended between reading the allowance and the helper's first statement would otherwise hand over a figure that is already stale, and the helper's own stopwatch would read
     # the suspension as free time. Each helper decides at the moment of dispatch against this clock.
     $callMs = { $censusClock.Elapsed.TotalMilliseconds }.GetNewClosure()
-    if ($script:VenueProcessTreeHelpersLoaded -and $TimeoutSec -ge 5 -and ($null -eq $script:VenueBaselineClock -or $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30)) {
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r8 (adversary A3 on e3b0392f): each background compile reads this, the call's ONE clock against its absolute bound, right before it dispatches
+    $callInTime = { [double](& $callMs) -lt $TimeoutSec * 1000.0 }.GetNewClosure()
+    if ($script:VenueProcessTreeHelpersLoaded -and $TimeoutSec -ge 5 -and ($null -eq $script:VenueBaselineClock -or $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30 -or $script:VenueBaselineRepin)) {
+        try { Close-AttrCudaProcessBaselinePins -Pins $script:VenueBaselinePins } catch { }
+        $script:VenueBaselinePins = $null
         $script:VenueBaseline = $null
+        # r11 (adversary pass 15 A1 on 5f2be8bb): the 30 s cache clock starts BEFORE the listing, so the time the listing and the pins take counts as the listing's age (it started after
+        # both, and a 4 s call at 31.5 s reused a listing 30.5 s old). Stamped here and published once the set is in place.
+        $listingClock = [Diagnostics.Stopwatch]::StartNew()
         try { $script:VenueBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec 1 -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } catch { $script:VenueBaseline = $null }
-        $script:VenueBaselineClock = [Diagnostics.Stopwatch]::StartNew()
+        # r4: non-blocking; a later call can use it. r7 (adversary A4 on cebea179): never started once the listing has used the whole allowance (that call starts nothing)
+        if ($censusClock.Elapsed.TotalMilliseconds -lt $TimeoutSec * 1000.0) { Start-VenuePinNativeCompile -InTime $callInTime }
+        # EXPORT-KILL-BASELINE-HANDLE-PIN-1: the pins open right after the listing, before the root starts (no listing: a not-ok set, so the snapshot is the typed unknown)
+        try { $script:VenueBaselinePins = Open-AttrCudaProcessBaselinePins -Baseline $script:VenueBaseline -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } catch { $script:VenueBaselinePins = $null }
+        $script:VenueBaselineClock = $listingClock
+        # r7 (adversary A3 on cebea179): a pin set refused only because the native type was still compiling is not kept as a fresh cache: the next call granted 5 s or more lists and pins
+        # again (with the type then loaded), instead of reusing the failed set for 30 s
+        # r8 (adversary A2 on d90e6920): nor is a set refused for lack of time ('deadline-exceeded', or any set not ok once this call's allowance is spent), nor a set that is missing: the
+        # next call in time lists and pins again instead of reusing a set it failed to obtain (its fallback would read baseline-pins-unavailable for 30 s)
+        # r10 (CoS G6 + G8, adversary pass 13 A2 on 97351d0a): that used to be signalled by nulling the clock, which also switched off the short-grant 30 s expiry below (it runs only on a
+        # clock). ONE flag, "re-pin on the next long grant", is now set for EVERY not-ok set (missing, native-not-loaded, deadline-exceeded, unknown, any other) and the clock is kept.
+        $script:VenueBaselineRepin = -not ($null -ne $script:VenueBaselinePins -and $script:VenueBaselinePins.ok -eq $true)
     } elseif ($TimeoutSec -lt 5 -and $null -ne $script:VenueBaselineClock -and $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30) {
         # sol r2-b A4 on ac0d5b6d: a short grant refreshes nothing, but it never reuses a listing older than 30 s either (none: an unknown tree on a timeout)
-        $script:VenueBaseline = $null; $script:VenueBaselineClock = $null
+        try { Close-AttrCudaProcessBaselinePins -Pins $script:VenueBaselinePins } catch { }
+        $script:VenueBaselinePins = $null; $script:VenueBaseline = $null; $script:VenueBaselineClock = $null
     }
     # sol r2-b A2: a listing that returned after the caller's whole allowance starts no child (nothing was started, so nothing is left behind)
     # R2-RESIDUE-2 r1 (sol B3 = key3 H5): the typed refusal stays (timedOut), but nothing was launched, so no kill is claimed: started=$false and killConfirmed=$false (callers read started first)
     # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: whether the job proof is usable NOW (r1 fix 1, adversary A2: never waits for the compile, which runs on a background runspace; r2: never
     # imports the runner module either, Test-VenueBoundedJobReady)
-    $jobReady = ($TimeoutSec -ge 5) -and (Test-VenueBoundedJobReady)
+    # r7 (adversary A4 on cebea179): the job compile is not started either once the allowance is spent (the refusal below starts nothing)
+    $jobReady = ($TimeoutSec -ge 5) -and ($censusClock.Elapsed.TotalMilliseconds -lt $TimeoutSec * 1000.0) -and (Test-VenueBoundedJobReady -InTime $callInTime)
     if ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0) { return [pscustomobject]@{ exit = $null; timedOut = $true; started = $false; killConfirmed = $false; stdout = ''; stderr = '' } }
     # r2 (adversary A1 on 5feffadf): the root is created SUSPENDED, put in its job, and only then resumed (Start-DvGitInJob), so every process of its tree is in the job from its first
     # instruction and the job proves the tree. No child created (Start-DvGitInJob's $null), no native type, or no job: Process.Start and the listing proof, as before. A child that was
@@ -2779,7 +2833,7 @@ function Invoke-VenueBoundedProcess {
         # moment it is granted; a caller resumed at or past the bound launches no scan (the tree is then unknown, an unconfirmed kill, never a scan that delays the kill past the deadline).
         # R2-RESIDUE-2 r1 (sol B2): the snapshot decodes its rows under -BudgetMs (what is left of the allowance at the dispatch; past it the tree is unknown), and a snapshot that came back past the bound is
         # never used, so a record dispatched in time cannot hold the kill past the deadline and then feed late evidence to the cleanup.
-        if (-not $exitedEarly) { try { $earlyGrantSec = [int][Math]::Min(1.0, [Math]::Floor(($TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds - 100.0) / 1000.0)); if ($earlyGrantSec -ge 1) { $tree = Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id -Baseline $script:VenueBaseline -OperationTimeoutSec $earlyGrantSec -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs; if ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0) { $tree = $null } } } catch { $tree = $null } }
+        if (-not $exitedEarly) { try { $earlyGrantSec = [int][Math]::Min(1.0, [Math]::Floor(($TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds - 100.0) / 1000.0)); if ($earlyGrantSec -ge 1) { $tree = Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id -Baseline $script:VenueBaseline -Pins $script:VenueBaselinePins -OperationTimeoutSec $earlyGrantSec -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs; if ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0) { $tree = $null } } } catch { $tree = $null } }
     }
     # sol r2-b A2: a root seen exiting only after the call's allowance ran out is not a success: with no time left the run counts as timed out (the kill then reaches an exited root, or its tree)
     # R2-RESIDUE-2 r1 (sol B1 = key3 B1, refiled A2): ONE clock read fixes the grant (the whole milliseconds left, rounded UP, so a child due inside the allowance is waited for: the old floor polled
@@ -2787,7 +2841,8 @@ function Invoke-VenueBoundedProcess {
     # timer-tick slack, or a poll between two reads that straddled it) is a timeout whatever the wait said. A root that exited during the lead wait above is judged by the same second read.
     # R2-RESIDUE-3 r2 (adversary A1 on 3853fb75): that one read is now taken INSIDE the wait seam, at the dispatch, from the caller's clock and the absolute bound; no figure read here crosses the call.
     $exited = $exitedEarly -or (Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs ($TimeoutSec * 1000.0))
-    $timedOut = (-not $exited) -or ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0)
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r10 (adversary pass 13 A7 = pass 14 A4): a read at exactly the bound has no allowance left, here and on the early record above (was -gt)
+    $timedOut = (-not $exited) -or ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0)
     $killErrored = $false
     $treeGone = $true
     $cleanup = [Diagnostics.Stopwatch]::StartNew()
@@ -2802,7 +2857,7 @@ function Invoke-VenueBoundedProcess {
         # 1 s floor is left no scan starts and the tree is unknown. r7b: the helpers were defined when this module loaded, above; the clock is read to the fraction of
         # a millisecond (adversary A3 on 1413e30f: a truncated 500.6 ms granted a 1 s scan with 999.4 ms left))
         # (r6, adversary pass 7 A2 sibling: the whole seconds left are read at the moment the scan's timeout is granted, not from a value taken earlier, and under the 1 s floor no scan starts)
-        if (-not $earlyRecord -and $script:VenueProcessTreeHelpersLoaded -and $CleanupWaitMs -ge 1000) { try { $grantSec = [int][Math]::Floor(($CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds - 100.0) / 1000.0); if ($grantSec -ge 1) { $tree = Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id -Baseline $script:VenueBaseline -OperationTimeoutSec ([int][Math]::Floor(($CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds - 100.0) / 1000.0)) -BudgetMs $CleanupWaitMs -Clock $cleanupMs } } catch { $tree = $null } }
+        if (-not $earlyRecord -and $script:VenueProcessTreeHelpersLoaded -and $CleanupWaitMs -ge 1000) { try { $grantSec = [int][Math]::Floor(($CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds - 100.0) / 1000.0); if ($grantSec -ge 1) { $tree = Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id -Baseline $script:VenueBaseline -Pins $script:VenueBaselinePins -OperationTimeoutSec ([int][Math]::Floor(($CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds - 100.0) / 1000.0)) -BudgetMs $CleanupWaitMs -Clock $cleanupMs } } catch { $tree = $null } }
         if ($cleanup.Elapsed.TotalMilliseconds -ge $CleanupWaitMs) { $tree = $null }
         # r2 (sol r1 A2): every grant below is the whole milliseconds of the exact remaining time (a double); a truncated ElapsedMilliseconds read granted up to a millisecond too much.
         try { $p.Kill($true) } catch { $killErrored = $true }; [void]$p.WaitForExit([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)))
@@ -2812,7 +2867,8 @@ function Invoke-VenueBoundedProcess {
         else { $treeGone = $(if ($null -eq $tree) { $false } else { [bool](Wait-AttrCudaProcessTreeGone -Snapshot $tree -WaitMs $CleanupWaitMs -Clock $cleanupMs).confirmed }) }
         # r7b (adversary A3 on 1413e30f): the wait's own clock starts after its -WaitMs was read from this one, so its bound can end past this allowance; a confirmation
         # that returns past the one cleanup allowance is late evidence and confirms nothing.
-        if ($cleanup.Elapsed.TotalMilliseconds -gt $CleanupWaitMs) { $treeGone = $false }
+        # r10 (pass 13 A7 sibling): a confirmation read at exactly the cleanup bound is late too (was -gt)
+        if ($cleanup.Elapsed.TotalMilliseconds -ge $CleanupWaitMs) { $treeGone = $false }
     }
     [void]$outTask.Wait([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds))); [void]$errTask.Wait([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)))
     # r2: a root Start-DvGitInJob started was opened by id, whose Process.ExitCode does not read: its exit code is GetExitCodeProcess on the handle the start kept (Get-DvExitCode; $null
