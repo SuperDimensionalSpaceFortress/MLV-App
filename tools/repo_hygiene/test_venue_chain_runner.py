@@ -667,6 +667,75 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
         self.assertIn("CHAIN_RESULT=", r.stdout)
 
+    # ---------------------------------------------------------------- r6 (Grok G4: base-parity regressions A9, A10)
+    def test_r6_g4_a9_an_existing_chainlog_is_appended_in_its_own_encoding(self) -> None:
+        """G4 A9 (base parity): the base appended every chain-log line with Add-Content, which reads an existing file's byte-order mark and appends in that encoding. The
+        identity-checked writer appended UTF-8 bytes into a UTF-16 -ChainLog, so CHAIN_START and CHAIN_RESULT were unreadable there. It now appends in the file's own encoding;
+        a new log stays UTF-8 with no BOM."""
+        cases = (("utf-16-le-bom", "utf-16-le", b"\xff\xfe"), ("utf-16-be-bom", "utf-16-be", b"\xfe\xff"), ("utf-8-bom", "utf-8", b"\xef\xbb\xbf"), ("utf-8-no-bom", "utf-8", b""))
+        for label, codec, bom in cases:
+            with self.subTest(label):
+                log = self.case / f"chain-{label}.log"
+                log.write_bytes(bom + "PRIOR é line\r\n".encode(codec))
+                rd = self.case / f"lane-r6-A9-{label}"
+                r = self.run_chain(rd, [self.specs[0]], "-ChainLog", str(log), "-NoSupplementary")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                raw = log.read_bytes()
+                self.assertTrue(raw.startswith(bom), raw[:8])
+                text = raw[len(bom):].decode(codec, errors="replace")
+                lines = text.splitlines()
+                self.assertEqual(lines[0], "PRIOR é line", text[:200])
+                self.assertTrue(any(" CHAIN_START " in l or l.endswith(" CHAIN_START") for l in lines), text[:400])
+                self.assertEqual([l["status"] for l in chain_result(text)["legs"]], ["RAN"], text[-400:])
+        rd = self.case / "lane-r6-A9-new"
+        r = self.run_chain(rd, [self.specs[0]], "-NoSupplementary")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((rd / "chain.log").read_bytes().startswith(b"\xef\xbb\xbf"), "a new chain log gained a BOM")
+
+    def test_r6_g4_a9_write_checked_appends_exactly_as_add_content_differential(self) -> None:
+        """G4 A9 differential: for every byte-order mark .NET's reader detects (and none, and an empty file) and generated texts (ASCII, Latin-1, BMP, astral, CR/LF), the
+        identity-checked append writes the SAME bytes Add-Content (the base's writer) writes, and the Python codec oracle reads back prior + new text exactly."""
+        boms = {"none": ("utf-8", b""), "empty": ("utf-8", b""), "utf-8-bom": ("utf-8", b"\xef\xbb\xbf"), "utf-16-le": ("utf-16-le", b"\xff\xfe"),
+                "utf-16-be": ("utf-16-be", b"\xfe\xff"), "utf-32-le": ("utf-32-le", b"\xff\xfe\x00\x00"), "utf-32-be": ("utf-32-be", b"\x00\x00\xfe\xff")}
+        alphabet = ["a", "Z", "0", " ", "é", "ü", "€", "中", "\U0001f600", "\r\n", "\n", "="]
+        rng = random.Random(6006)
+        texts = ["CHAIN_RESULT={\"legs\":[]}\r\n"] + ["".join(rng.choice(alphabet) for _ in range(rng.randint(1, 24))) for _ in range(5)]
+        d = self.case / "a9-diff"
+        d.mkdir()
+        rows = []
+        for label, (codec, bom) in boms.items():
+            for k, t in enumerate(texts):
+                prior = "" if label == "empty" else f"prior-{label} é\r\n"
+                seed = bom + prior.encode(codec)
+                ours, base = d / f"ours-{label}-{k}.log", d / f"base-{label}-{k}.log"
+                ours.write_bytes(seed); base.write_bytes(seed)
+                tf = d / f"text-{label}-{k}.txt"
+                tf.write_text(t, encoding="utf-8", newline="")
+                rows.append((label, codec, bom, prior, t, ours, base, tf))
+        body = "; ".join(f"$t = [IO.File]::ReadAllText('{tf}', [Text.UTF8Encoding]::new($false)); "
+                         f"$w = Write-VenueChainOutput -Path '{ours}' -Text $t -Append; if ($w.state -cne 'WRITTEN') {{ throw $w.reason }}; "
+                         f"Add-Content -LiteralPath '{base}' -Value $t -NoNewline" for (_l, _c, _b, _p, _t, ours, base, tf) in rows)
+        self.preflight(body + "; '{}'")
+        for label, codec, bom, prior, t, ours, base, _tf in rows:
+            with self.subTest(f"{label}:{t!r}"):
+                got = ours.read_bytes()
+                self.assertEqual(got, base.read_bytes(), "the identity-checked append differs from Add-Content")
+                self.assertTrue(got.startswith(bom))
+                self.assertEqual(got[len(bom):].decode(codec), prior + t)
+
+    def test_r6_g4_a10_a_probe_transcript_that_cannot_be_opened_stops_before_the_probe_runs(self) -> None:
+        """G4 A10 (base parity): the base opened the probe transcript (`*> $out`) before Wait-VenueQuiet started, so a directory at that name stopped the chain before any probe ran.
+        The identity-checked write ran only AFTER the child, so the probe ran (and its result was then lost to the throw). The transcript is now opened, through the identity check,
+        before the child starts: no probe, no claim, no leg."""
+        rd = self.case / "lane-r6-A10"
+        (rd / "quiet-01-fx-a-spec-pre-claim.out.txt").mkdir(parents=True)
+        r = self.run_chain(rd, [self.specs[0]], "-NoSupplementary")
+        self.assertEqual(self.quiet_calls(), [], "the probe ran before its transcript could be opened\n" + r.stdout + r.stderr)
+        self.assertEqual(self.leg_calls(), [])
+        self.assertFalse(self.claim_path.exists(), "a claim was left behind")
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("quiet-01-fx-a-spec-pre-claim.out.txt", r.stdout + r.stderr)
+
     def test_r3_adv_a1_the_judged_identity_is_protected_after_the_spec_is_replaced_before_the_census(self) -> None:
         """r3 adversary (adversary-95105816.json A1, major): Read-PlanSpec dropped the identity of the handle the planning read went through, so every plan entry kept an empty
         specIdentity and only the census identity was protected. -ChainLog a hard link of the spec; after the planning read the spec is replaced (renamed aside, identical bytes

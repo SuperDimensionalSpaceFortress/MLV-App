@@ -173,11 +173,26 @@ public static class VenueLegSpecNative {
                 string key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
                 foreach (string s in specKeys ?? new string[0]) { if (string.Equals(s, key, StringComparison.Ordinal)) { error = "'" + path + "' is a judged leg spec (file identity " + key + ")"; return 1; } }
                 if (!append) { fs.SetLength(0); }
-                byte[] b = new UTF8Encoding(false).GetBytes(text);
+                byte[] b = (append ? AppendEncoding(fs, path) : new UTF8Encoding(false)).GetBytes(text);
                 fs.Write(b, 0, b.Length);
             }
             return 0;
         } catch (Exception e) { error = e.Message; return 3; }
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern SafeFileHandle ReOpenFile(SafeFileHandle original, uint access, uint share, uint flags);
+    // r6 (Grok G4 A9, base parity): the base appended with Add-Content, which reads an existing file's byte-order mark and appends in THAT encoding (UTF-16 LE/BE, UTF-32 LE/BE,
+    // UTF-8; no mark or an empty file: UTF-8 with no BOM). The mark is read through a read handle re-opened from the SAME open file object (ReOpenFile), so it is the file whose
+    // identity was just checked, never whatever the name points at by now; the detection is .NET's StreamReader's, the one Add-Content uses, and GetBytes emits no preamble.
+    static Encoding AppendEncoding(FileStream fs, string path) {
+        if (fs.Length == 0) { return new UTF8Encoding(false); }
+        SafeFileHandle rh = ReOpenFile(fs.SafeFileHandle, 0x80000000u, 7u, 0u);
+        if (rh.IsInvalid) { int code = Marshal.GetLastWin32Error(); rh.Dispose(); throw new Win32Exception(code, "cannot read the encoding of '" + path + "'"); }
+        using (FileStream rs = new FileStream(rh, FileAccess.Read, 1))
+        using (StreamReader sr = new StreamReader(rs, new UTF8Encoding(false), true)) {
+            sr.Peek();
+            return sr.CurrentEncoding;
+        }
     }
     // r1 adversary pass 3 A4: a folder that exists but whose attributes cannot be read is an error (fail closed), never "absent" (Directory.Exists maps a denied lookup to false)
     static bool DirPresent(string d) {
