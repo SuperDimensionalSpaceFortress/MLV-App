@@ -847,11 +847,12 @@ class VenueChainRunnerTests(unittest.TestCase):
         """adversary pass 8 A4: the sheet pattern `<legId>-.+` matched sheet-<legId>-teampart-t20-bachelor-cpu-cinematic.png (a LONGER leg id), so a plan of the shorter leg was
         refused for a name its leg never writes. The leaf now follows the leg's exact layout (the venue right after the id); the leg's own names are still refused."""
         cases = {   # (the refused rows first: they assert that no probe ran in this case yet)
-            "own-sheet": ("sheet-fx-p8a4-bachelor-cpu-cinematic.png", True),
-            "own-strip": ("strip-fx-p8a4-bachelor-cpu-a669e33e-20261204121530.png", True),
-            "own-pre-strip": ("strip-fx-p8a4-pre-2-bachelor-cpu-a669e33e-20261204121530.png", True),
-            "longer-id-sheet": ("sheet-fx-p8a4-teampart-t20-bachelor-cpu-cinematic.png", False),
-            "longer-id-strip": ("strip-fx-p8a4-teampart-t20-bachelor-cpu-a669e33e-20261204121530.png", False),
+            # (r8, pass 12 A1: the leg's backend here is cuda, VALID_SPEC's first listed one, since no -Backend is passed; a cpu name is no output of this run)
+            "own-sheet": ("sheet-fx-p8a4-bachelor-cuda-cinematic.png", True),
+            "own-strip": ("strip-fx-p8a4-bachelor-cuda-a669e33e-20261204121530.png", True),
+            "own-pre-strip": ("strip-fx-p8a4-pre-2-bachelor-cuda-a669e33e-20261204121530.png", True),
+            "longer-id-sheet": ("sheet-fx-p8a4-teampart-t20-bachelor-cuda-cinematic.png", False),
+            "longer-id-strip": ("strip-fx-p8a4-teampart-t20-bachelor-cuda-a669e33e-20261204121530.png", False),
         }
         for label, (leaf, refused) in cases.items():
             with self.subTest(label):
@@ -892,8 +893,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         Invoke-VenueLeg copies the sheet as sheet-<the spec's OWN legId>-... with -Force, through a hard link into the judged spec. The guard now uses the spec's own legId too;
         a legId that is not one plain leaf (a separator) is refused, since its copy would land outside the listed folder."""
         cases = {
-            "underscore-sheet": ("_fx-r7a3", "sheet-_fx-r7a3-bachelor-cpu-cinematic.png"),
-            "underscore-strip": ("_fx-r7a3", "strip-_fx-r7a3-bachelor-cpu-a669e33e-20261204121530.png"),
+            "underscore-sheet": ("_fx-r7a3", "sheet-_fx-r7a3-bachelor-cuda-cinematic.png"),   # (r8: cuda, the blank -Backend's first listed backend)
+            "underscore-strip": ("_fx-r7a3", "strip-_fx-r7a3-bachelor-cuda-a669e33e-20261204121530.png"),
             "separator": ("fx-r7a3\\sub", None),
         }
         for label, (leg_id, leaf) in cases.items():
@@ -907,6 +908,35 @@ class VenueChainRunnerTests(unittest.TestCase):
                 rd = self.case / f"lane-r7a3-{label}"
                 r = self.run_chain(rd, [spec], "-NoSupplementary", "-SheetCopyDir", str(sheets))
                 self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
+
+    # ---------------------------------------------------------------- r8 (adversary pass 12 on 009c5259: A1)
+    def test_r8_p12_a1_a_sheet_of_a_backend_this_run_never_writes_is_not_its_output(self) -> None:
+        """adversary pass 12 (009c5259) A1: the sheet / strip leaf matched ANY backend (`[^-]+`), so a spec hard-linked from sheet-<legId>-bachelor-cuda-...png was refused on a
+        -Backend cpu run, whose leg (Invoke-VenueLeg.ps1: sheet-<legId>-<venue>-<Backend>-<flavor>.png, a blank -Backend being the spec's first listed backend) never writes that
+        name. Each plan entry's ids now pair with its OWN resolved backend; the names the leg does write stay refused, in any letter case (the census matches case-insensitively,
+        as NTFS names do)."""
+        cases = {   # label: (extra args, leaf, refused) -- VALID_SPEC lists backends cuda, cpu, so a blank -Backend runs cuda
+            "cpu-run-own-sheet": (("-Backend", "cpu"), "sheet-fx-p12a1-bachelor-cpu-cinematic.png", True),
+            "cpu-run-own-strip-upper": (("-Backend", "cpu"), "STRIP-FX-P12A1-BACHELOR-CPU-a669e33e-20261204121530.PNG", True),
+            "blank-run-first-backend-sheet": ((), "sheet-fx-p12a1-bachelor-cuda-cinematic.png", True),
+            "cpu-run-cuda-sheet": (("-Backend", "cpu"), "sheet-fx-p12a1-bachelor-cuda-cinematic.png", False),
+            "cpu-run-cuda-strip": (("-Backend", "cpu"), "strip-fx-p12a1-bachelor-cuda-a669e33e-20261204121530.png", False),
+            "blank-run-second-backend-sheet": ((), "sheet-fx-p12a1-bachelor-cpu-cinematic.png", False),
+        }
+        for label, (extra, leaf, refused) in cases.items():
+            with self.subTest(label):
+                spec = self.case / f"spec-p12a1-{label}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-p12a1"}), encoding="utf-8")
+                sheets = self.case / f"sheets-p12a1-{label}"
+                sheets.mkdir()
+                os.link(spec, sheets / leaf)
+                rd = self.case / f"lane-p12a1-{label}"
+                r = self.run_chain(rd, [spec], "-NoSupplementary", "-SheetCopyDir", str(sheets), *extra)
+                if refused:
+                    self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
 
     def test_r7_a10_a_nan_bound_is_a_typed_timeout_never_a_throw(self) -> None:
         """adversary c329548b A10: [double]::NaN as -BoundSec ran through Min/Max/Floor into an [int] cast that threw before the typed answer was built. Both exported bounded
@@ -1205,9 +1235,9 @@ class VenueChainRunnerTests(unittest.TestCase):
                 sheets = self.case / f"sheets-p2a2-{label}"
                 sheets.mkdir()
                 if label == "strip-name":
-                    os.link(spec, sheets / f"strip-fx-p2a2-{label}-bachelor-cpu-a669e33e-20261204121530.png")
+                    os.link(spec, sheets / f"strip-fx-p2a2-{label}-bachelor-cuda-a669e33e-20261204121530.png")   # (r8: the blank -Backend runs cuda)
                 else:
-                    d = sheets / f"sheet-fx-p2a2-{label}-bachelor-cpu-cinematic.png"
+                    d = sheets / f"sheet-fx-p2a2-{label}-bachelor-cuda-cinematic.png"
                     d.mkdir()
                     os.link(spec, d / "sheet.png")
                 before = spec.read_bytes()
@@ -1261,7 +1291,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-a8"}), encoding="utf-8")
         sheets = self.case / "sheets"
         sheets.mkdir()
-        os.link(spec, sheets / "sheet-fx-a8-bachelor-cpu-cinematic.png")
+        os.link(spec, sheets / "sheet-fx-a8-bachelor-cuda-cinematic.png")   # (r8: the blank -Backend runs cuda, VALID_SPEC's first listed backend)
         before = spec.read_bytes()
         rd = self.case / "lane-r1-A8"
         r = self.run_chain(rd, [spec], "-NoSupplementary", "-SheetCopyDir", str(sheets))
