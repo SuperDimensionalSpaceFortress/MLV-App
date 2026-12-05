@@ -4,12 +4,14 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/ReceiptSettings.h"
+#include "../../src/batch/BatchResume.h"
 #include "../../src/batch/RawLevelsReceiptXml.h"
 #include "../../src/batch/RawLevelsValidator.h"
 #include "../../src/batch/ReceiptLoader.h"
 #include "../../src/batch/ReceiptSafety.h"
 
 #include <QBuffer>
+#include <QDateTime>
 #include <QFile>
 #include <QTemporaryDir>
 #include <QXmlStreamReader>
@@ -21,6 +23,7 @@
 #include <new>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace

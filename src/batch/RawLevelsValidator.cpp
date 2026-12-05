@@ -160,6 +160,22 @@ bool parseStoredVerdict( const QString &text, QString *black, QString *white )
         return d == QLatin1String( "corrected" ) || d == QLatin1String( "agrees" ) || d == QLatin1String( "abstain" );
     };
     if( !known( b ) || !known( w ) ) return false;
+    /* r4 (pass 6 A2, 877fb79e): each token is EXACTLY what verdictText writes: "corrected", "agrees", "abstain" or
+     * "abstain:<one known reason>" (one colon, no suffix after the reason), so "abstain:budget:x" cannot dodge the
+     * incomplete-reason check and "corrected:x" is not a result. */
+    auto wellFormed = []( const QString &token, const QString &decision )
+    {
+        const QString body = token.mid( 2 );
+        if( body == decision ) return true;
+        if( decision != QLatin1String( "abstain" ) ) return false;
+        static const char *const kReasons[] = { "bpp", "frames", "budget", "error", "black_unconfirmed",
+                                                "brighter_than_edge", "no_clipped_highlights", "range",
+                                                "header_below_clip", "ambiguous_restricted_or_fractional_iso", "pair" };
+        for( const char *reason : kReasons )
+            if( body == QLatin1String( "abstain:" ) + QLatin1String( reason ) ) return true;
+        return false;
+    };
+    if( !wellFormed( tokens[0], b ) || !wellFormed( tokens[1], w ) ) return false;
     if( black ) *black = b;
     if( white ) *white = w;
     return true;
@@ -190,9 +206,19 @@ bool storedVerdictIsMeasured( ReceiptSettings *receipt, QString *black, QString 
     return true;
 }
 
-bool stampMatches( ReceiptSettings *receipt, int headerBlack, int headerWhite, const QString &key )
+/* r4 (pass 6 A2, 877fb79e): the pair the resolver may leave applied: the header pair, or one whose gap (in tenths) is at
+ * least 256 codes at 14 bits. finish() refuses to WRITE any other pair, and a stored stamp over such a pair is not a
+ * reusable result either (a hand-edited inverted pair would otherwise be kept with zero reads). */
+bool pairIsWritable( int blackX10, int white, int headerBlack, int headerWhite, int bpp )
+{
+    if( blackX10 == headerBlack * 10 && white == headerWhite ) return true;
+    return white * 10 - blackX10 >= ( 256 / levelScale( bpp ) ) * 10;
+}
+
+bool stampMatches( ReceiptSettings *receipt, int headerBlack, int headerWhite, const QString &key, int bpp )
 {
     if( receipt->rawLevelsValidatorVersion() != kValidatorVersion
+     || !pairIsWritable( receipt->rawBlack(), receipt->rawWhite(), headerBlack, headerWhite, bpp )
      || receipt->rawLevelsHeaderBlack() != headerBlack
      || receipt->rawLevelsHeaderWhite() != headerWhite
      || receipt->rawLevelsClipKey() != key
@@ -599,13 +625,29 @@ QString clipKey( mlvObject_t *mlvObject )
     const QString name = mlvObject->path ? file.fileName() : QString();
     const QString bytes = mlvObject->path && file.exists() ? QString::number( file.size() ) : QString();
     const QString mtime = mlvObject->path && file.exists() ? QString::number( file.lastModified().toMSecsSinceEpoch() ) : QString();
+    /* r4 (Grok G5 / pass 6 A1, 877fb79e): plus every chunk file the clip reads frames from (file[1..filenum), named
+     * as load_all_chunks names them: the path's last two characters replaced by 00, 01, ...), so replacing a .M00 / .M01
+     * chunk in place re-measures instead of reusing a stale stamp. A single-file clip's key is unchanged. */
+    QString chunks;
+    if( mlvObject->path && mlvObject->filenum > 1 )
+    {
+        const QString base = QString::fromLocal8Bit( mlvObject->path );
+        for( int i = 1; i < mlvObject->filenum && base.size() >= 2; ++i )
+        {
+            const QFileInfo chunk( base.left( base.size() - 2 ) + QStringLiteral( "%1" ).arg( i - 1, 2, 10, QLatin1Char( '0' ) ) );
+            chunks += QStringLiteral( "|c%1:%2:%3" ).arg( QString::number( i ),
+                                                          chunk.exists() ? QString::number( chunk.size() ) : QString(),
+                                                          chunk.exists() ? QString::number( chunk.lastModified().toMSecsSinceEpoch() )
+                                                                         : QString() );
+        }
+    }
     return QStringLiteral( "%1|%2|%3|%4x%5|%6|%7" ).arg( QString::number( static_cast<qulonglong>( mlvObject->MLVI.fileGuid ), 16 ),
                                                         name,
                                                         QString::number( getMlvFrames( mlvObject ) ),
                                                         QString::number( mlvObject->RAWI.xRes ),
                                                         QString::number( mlvObject->RAWI.yRes ),
                                                         bytes,
-                                                        mtime );
+                                                        mtime ) + chunks;
 }
 
 bool clipIsValidatable( mlvObject_t *mlvObject )
@@ -704,8 +746,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             const int white = receipt->rawWhite() == -1 ? input.headerWhite : receipt->rawWhite();
             /* r2 pass 3 A7 (f89f0590): the HEADER pair (a pin / revert, or a correction that ends on it) is the file's own
              * and is never refused; the gap is compared in tenths, so a fractional black is not truncated into it. */
-            const bool headerPair = blackX10 == input.headerBlack * 10 && white == input.headerWhite;
-            if( !headerPair && white * 10 - blackX10 < ( 256 / levelScale( input.bpp ) ) * 10 )
+            if( !pairIsWritable( blackX10, white, input.headerBlack, input.headerWhite, input.bpp ) )
             {
                 receipt->setRawBlack( r.beforeBlackX10 );
                 receipt->setRawWhite( r.beforeWhite );
@@ -782,7 +823,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         receipt->setRawWhite( r.verdict.whiteToApply );
         receipt->setRawLevelsSource( SourceAuto );
     };
-    const bool stampCurrent = stampMatches( receipt, input.headerBlack, input.headerWhite, key );
+    const bool stampCurrent = stampMatches( receipt, input.headerBlack, input.headerWhite, key, input.bpp );
 
     if( forced )
     {

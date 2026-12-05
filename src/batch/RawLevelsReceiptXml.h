@@ -47,19 +47,37 @@ inline void writeReceiptXml( QXmlStreamWriter *xmlWriter, ReceiptSettings *recei
     xmlWriter->writeTextElement( "rawLevelsValidatorVersion", QString( "%1" ).arg( receipt->rawLevelsValidatorVersion() ) );
 }
 
+/* r4 (pass 6 A2, 877fb79e): a provenance number is read strictly; empty or non-numeric text is NOT zero (zero is a real
+ * measurement / a real level) but the field's "not on record" value, so a hand-edited stamp is re-measured. */
+inline int strictReceiptInt( const QString &text, int notOnRecord )
+{
+    /* exactly what writeReceiptXml writes: an optional '-' and 1..9 ASCII digits, nothing else (no space, no '+') */
+    const int sign = text.startsWith( QLatin1Char( '-' ) ) ? 1 : 0;
+    const int digits = text.size() - sign;
+    if( digits < 1 || digits > 9 ) return notOnRecord;
+    int value = 0;
+    for( int i = sign; i < text.size(); ++i )
+    {
+        const ushort c = text.at( i ).unicode();
+        if( c < '0' || c > '9' ) return notOnRecord;
+        value = value * 10 + ( c - '0' );
+    }
+    return sign ? -value : value;
+}
+
 /* True when the reader is on one of the provenance elements and consumed it (the caller then calls readNext()). */
 inline bool readReceiptXmlElement( QXmlStreamReader *xmlReader, ReceiptSettings *receipt )
 {
     if( !xmlReader || !receipt || !xmlReader->isStartElement() ) return false;
     const QString name = xmlReader->name().toString();
-    if( name == QLatin1String( "rawLevelsSource" ) ) receipt->setRawLevelsSource( xmlReader->readElementText().toInt() );
-    else if( name == QLatin1String( "rawLevelsHeaderBlack" ) ) receipt->setRawLevelsHeaderBlack( xmlReader->readElementText().toInt() );
-    else if( name == QLatin1String( "rawLevelsHeaderWhite" ) ) receipt->setRawLevelsHeaderWhite( xmlReader->readElementText().toInt() );
-    else if( name == QLatin1String( "rawLevelsMeasuredBlack" ) ) receipt->setRawLevelsMeasuredBlack( xmlReader->readElementText().toInt() );
-    else if( name == QLatin1String( "rawLevelsMeasuredWhite" ) ) receipt->setRawLevelsMeasuredWhite( xmlReader->readElementText().toInt() );
+    if( name == QLatin1String( "rawLevelsSource" ) ) receipt->setRawLevelsSource( strictReceiptInt( xmlReader->readElementText(), 0 ) );
+    else if( name == QLatin1String( "rawLevelsHeaderBlack" ) ) receipt->setRawLevelsHeaderBlack( strictReceiptInt( xmlReader->readElementText(), -1 ) );
+    else if( name == QLatin1String( "rawLevelsHeaderWhite" ) ) receipt->setRawLevelsHeaderWhite( strictReceiptInt( xmlReader->readElementText(), -1 ) );
+    else if( name == QLatin1String( "rawLevelsMeasuredBlack" ) ) receipt->setRawLevelsMeasuredBlack( strictReceiptInt( xmlReader->readElementText(), -1 ) );
+    else if( name == QLatin1String( "rawLevelsMeasuredWhite" ) ) receipt->setRawLevelsMeasuredWhite( strictReceiptInt( xmlReader->readElementText(), -1 ) );
     else if( name == QLatin1String( "rawLevelsVerdict" ) ) receipt->setRawLevelsVerdict( xmlReader->readElementText() );
     else if( name == QLatin1String( "rawLevelsClipKey" ) ) receipt->setRawLevelsClipKey( xmlReader->readElementText() );
-    else if( name == QLatin1String( "rawLevelsValidatorVersion" ) ) receipt->setRawLevelsValidatorVersion( xmlReader->readElementText().toInt() );
+    else if( name == QLatin1String( "rawLevelsValidatorVersion" ) ) receipt->setRawLevelsValidatorVersion( strictReceiptInt( xmlReader->readElementText(), 0 ) );
     else return false;
     return true;
 }
