@@ -330,6 +330,40 @@ $PYTHON_EXE_RESOLUTION = Resolve-LaneExecutable -OverrideEnvName 'MLV_LANE_PYTHO
 $PYTHON_EXE = $PYTHON_EXE_RESOLUTION.Path
 $LANE_NO_BACKGROUND_HOOK = Join-Path $PSScriptRoot 'lane-no-background.py'
 $RESOLVE_CODEX_TIER_SCRIPT = Join-Path $PSScriptRoot 'resolve-codex-tier.py'
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A3): resolve-codex-tier.py's FETCHED_AT_RE (RFC 3339), the
+# one stamp grammar the resolver, this launcher and Promote-CodexPin.ps1 share; a test keeps the three equal.
+$CODEX_FETCHED_AT_PATTERN = '\A[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])[Tt ](?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\z'
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A4): the pattern bounds every field, and this check adds what a
+# pattern cannot see: the day must exist in its month (no 2026-02-30) in a year >= 1. Together they accept
+# exactly what the resolver's FETCHED_AT_RE plus datetime.fromisoformat accept. Identical text in both consumers.
+function Test-CodexFetchedAtStamp([string]$Text) {
+    if ($Text -cnotmatch $CODEX_FETCHED_AT_PATTERN) { return $false }
+    $year = [int]$Text.Substring(0, 4); $month = [int]$Text.Substring(5, 2); $day = [int]$Text.Substring(8, 2)
+    return ($year -ge 1 -and $day -le [DateTime]::DaysInMonth($year, $month))
+}
+# r5 (r4 pass A9): a success result's stamp must also be FRESH by the resolver's own rule (resolve-codex-tier.py
+# MAX_CACHE_AGE_DAYS = 7, MAX_CLOCK_SKEW = 1 day), so a forged or replayed success naming a stale catalogue is
+# refused here as well. r5 pass 2 A1: to the microsecond, as the resolver's fromisoformat reads the fraction (digits
+# past the sixth dropped), so both bounds land on the same instants. Call only on a stamp Test-CodexFetchedAtStamp
+# accepted. Identical text in both consumers.
+function Test-CodexFetchedAtFresh([string]$Text) {
+    $offset = [TimeSpan]::Zero
+    $sign = $Text[$Text.Length - 6]
+    if ($sign -ceq '+' -or $sign -ceq '-') {
+        $offset = [TimeSpan]::new([int]$Text.Substring($Text.Length - 5, 2), [int]$Text.Substring($Text.Length - 2, 2), 0)
+        if ($sign -ceq '-') { $offset = $offset.Negate() }
+    }
+    $micro = 0
+    if ($Text.Length -gt 20 -and $Text[19] -ceq '.') {
+        $micro = [int]([regex]::Match($Text.Substring(20), '\A[0-9]+').Value.PadRight(6, '0').Substring(0, 6))
+    }
+    try {
+        $utc = [DateTime]::new([int]$Text.Substring(0, 4), [int]$Text.Substring(5, 2), [int]$Text.Substring(8, 2),
+            [int]$Text.Substring(11, 2), [int]$Text.Substring(14, 2), [int]$Text.Substring(17, 2), [DateTimeKind]::Utc).AddTicks([long]$micro * 10).Subtract($offset)
+    } catch { return $false }
+    $age = [DateTime]::UtcNow - $utc
+    return ($age -le [TimeSpan]::FromDays(7) -and $age -ge [TimeSpan]::FromDays(-1))
+}
 
 # LANE-MODEL-CURRENCY-1: resolves a codex-engine lane's TIER (e.g. 'sol') to the current
 # highest-version slug via resolve-codex-tier.py, which reads live from
@@ -339,24 +373,96 @@ $RESOLVE_CODEX_TIER_SCRIPT = Join-Path $PSScriptRoot 'resolve-codex-tier.py'
 # cache, or no exact tier match). The caller's own top-level try/catch turns that throw
 # into a well-formed 'failed' receipt naming this exact reason, the same pattern the
 # background-gate self-test above already uses.
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r4 (r2b pass 3 A11): the resolver never gets more than this, and never more
+# than what is left of the lane's -TimeoutSec (the caller passes the smaller of the two).
+$CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000
 function Resolve-CodexModelTier {
     param(
         [Parameter(Mandatory = $true)][string]$Tier,
-        [Parameter(Mandatory = $true)][string]$PythonExe
+        [Parameter(Mandatory = $true)][string]$PythonExe,
+        # r5 (r4 pass A6): the LANE's clock and the point on it where the resolver's time ends (the caller passes
+        # min(now + 30 s, the lane's -TimeoutSec)). A millisecond count computed by the caller went stale if the
+        # launcher was descheduled before this call, and a fresh stopwatch here then started past the lane deadline.
+        [Parameter(Mandatory = $true)][System.Diagnostics.Stopwatch]$Clock,
+        [Parameter(Mandatory = $true)][double]$DeadlineMs
     )
     $resolverArgs = @($RESOLVE_CODEX_TIER_SCRIPT, '--tier', $Tier)
-    if ($env:MLV_CODEX_MODELS_CACHE) { $resolverArgs += @('--cache', $env:MLV_CODEX_MODELS_CACHE) }
+    # r5 pass 2 A5: ONE '--cache=<path>' argument, so a path starting with '-' is never read as an option.
+    if ($env:MLV_CODEX_MODELS_CACHE) { $resolverArgs += @("--cache=$($env:MLV_CODEX_MODELS_CACHE)") }
+    # r4 (r2b pass 3 A11): `& python ... 2>&1` had no deadline, so a resolver stalled on a cache read (a UNC
+    # catalogue) held the lane far past -TimeoutSec. ONE deadline, counted from before Process.Start (the A4
+    # rule): on expiry the resolver's tree is killed and the lane fails typed. stdout is the result; stderr is
+    # kept only for the error text, so a warning on stderr can no longer corrupt the JSON.
+    # r5 (r4 pass A5): every check reads the clock's full precision and refuses AT the deadline (-ge), so a
+    # completion 0.4 ms past it is never truncated back onto it and accepted.
+    $TimeoutMs = [math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds)
+    if ($TimeoutMs -le 0) {
+        throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out (no lane budget left to start it)"
+    }
+    $resolverProc = $null
+    # r5 (r4 pass A19): the resolver runs in its own kill-on-close job, so a grandchild that outlives it (and holds
+    # its pipes) is stopped on every exit from this function, timeout or not, instead of leaking past the lane.
+    $resolverJob = [IntPtr]::Zero
     try {
-        $resolverOutput = & $PythonExe @resolverArgs 2>&1
-        $resolverExit = $LASTEXITCODE
+    try {
+        $resolverPsi = [System.Diagnostics.ProcessStartInfo]::new($PythonExe)
+        foreach ($resolverArg in $resolverArgs) { [void]$resolverPsi.ArgumentList.Add($resolverArg) }
+        $resolverPsi.UseShellExecute = $false
+        $resolverPsi.CreateNoWindow = $true
+        $resolverPsi.RedirectStandardInput = $true
+        $resolverPsi.RedirectStandardOutput = $true
+        $resolverPsi.RedirectStandardError = $true
+        $resolverPsi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        $resolverPsi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+        # r5 pass 2 A4: `& python` ran in PowerShell's current location; so does this (a relative
+        # MLV_CODEX_MODELS_CACHE is the operator's path, not the host process directory's).
+        $resolverPsi.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
+        $resolverJob = [MlvLaneJob]::CreateKillOnClose()
+        # r5 pass 2 A2: the setup above takes time; the deadline is read again immediately before the start.
+        if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) {
+            throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out (no lane budget left to start it)"
+        }
+        $resolverProc = [System.Diagnostics.Process]::Start($resolverPsi)
+        [MlvLaneJob]::AssignOrThrow($resolverJob, $resolverProc.Handle)
+        $resolverStdout = $resolverProc.StandardOutput.ReadToEndAsync()
+        $resolverStderr = $resolverProc.StandardError.ReadToEndAsync()
+        $resolverProc.StandardInput.Close()
+        # r5 pass 2 A2: Floor, never Ceiling: 0.1 ms left is no time to wait, not a fresh 1 ms.
+        $resolverLeftMs = [int][math]::Floor([math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds))
+        $resolverExited = $resolverLeftMs -gt 0 -and $resolverProc.WaitForExit($resolverLeftMs)
+        if ($resolverExited -and $Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) { $resolverExited = $false }
     } catch {
+        if ($null -ne $resolverProc) { try { $resolverProc.Kill($true) } catch { } }
+        if ($_.Exception.Message -like 'codex-tier-resolution-failed:*') { throw }
         throw "codex-tier-resolution-failed: interpreter invocation threw for tier '$Tier': $($_.Exception.Message)"
     }
-    $resolverOutputText = ($resolverOutput -join "`n")
+    if (-not $resolverExited) {
+        $resolverKillNote = ''
+        try { [MlvLaneJob]::TerminateOrThrow($resolverJob) } catch { $resolverKillNote = "; job kill failed: $($_.Exception.Message)" }
+        throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out after $([math]::Round($TimeoutMs / 1000.0, 1)) s$resolverKillNote"
+    }
+    # A grandchild holding the pipes must not turn the bounded wait into an unbounded drain. r5 (r4 pass A1): the
+    # drain gets only what is LEFT of the one deadline, never a fresh allowance, and a result that completes after
+    # the deadline is refused like a late exit: a usable result must arrive before the deadline.
+    $resolverDrained = $false
+    $resolverDrainMs = [int][math]::Floor([math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds))
+    try { $resolverDrained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($resolverStdout, $resolverStderr), $resolverDrainMs) } catch { $resolverDrained = $false }
+    if (-not $resolverDrained -or $Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) {
+        $resolverKillNote = ''
+        try { [MlvLaneJob]::TerminateOrThrow($resolverJob) } catch { $resolverKillNote = "; job kill failed: $($_.Exception.Message)" }
+        throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out draining its output after $([math]::Round($TimeoutMs / 1000.0, 1)) s (a child held the pipes)$resolverKillNote"
+    }
+    } finally {
+        # Kill-on-close: whatever the resolver left running ends with this handle.
+        if ($resolverJob -ne [IntPtr]::Zero) { [void][MlvLaneJob]::CloseHandle($resolverJob) }
+    }
+    $resolverExit = $resolverProc.ExitCode
+    $resolverOutputText = [string]$resolverStdout.Result
+    $resolverErrorText = [string]$resolverStderr.Result
     try {
         $resolverParsed = $resolverOutputText | ConvertFrom-Json
     } catch {
-        throw "codex-tier-resolution-failed: unparseable resolver output for tier '$Tier' (exit $resolverExit): $resolverOutputText"
+        throw "codex-tier-resolution-failed: unparseable resolver output for tier '$Tier' (exit $resolverExit): $resolverOutputText $resolverErrorText"
     }
     # CODEX-RESOLVER-UNTYPED-EDGE-1 (fable hardening): the ok-check and error extraction live
     # INSIDE this try, and use the `.PSObject.Properties[name]` INDEXER -- never bare dot access
@@ -380,14 +486,79 @@ function Resolve-CodexModelTier {
         throw "codex-tier-resolution-failed: tier '$Tier' produced a malformed resolver result: $($_.Exception.Message)"
     }
     # MODEL-POSTURE-R16-1: the resolver also reports the catalogue's own fetched_at, so the
-    # receipt can show how old the model list was when this lane's model was chosen. A resolver
-    # that predates the field leaves it $null (recorded as such, never invented).
-    $fetchedAtProp = $resolverParsed.PSObject.Properties['fetchedAt']
-    $clientVersionProp = $resolverParsed.PSObject.Properties['clientVersion']
+    # receipt can show how old the model list was when this lane's model was chosen. r3: the field is
+    # required (resolve-codex-tier.py always prints it on success); a result without it is refused.
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2 (adversary A3, sibling of A1 in Promote-CodexPin.ps1): the stamp
+    # is read with System.Text.Json. ConvertFrom-Json turns a short enough ISO stamp into a [datetime],
+    # and [string] then wrote '12/04/2026 03:29:38' (no zone, no fraction) into the receipt.
+    # r2b (r2b pass 2 A3): System.Text.Json is the authority for the whole result, not only the stamp.
+    # ConvertFrom-Json unwraps a one-element array and reads "false" as true, so the result must be a
+    # JSON object whose ok is JSON true and whose resolvedModel is a whole gpt-<version>-<tier> slug of
+    # THIS tier (case-sensitive, no trailing newline); anything else is codex-tier-resolution-failed.
+    # r3 (r2b pass 3 A1-A3): read STRICTLY. Member names must be known and appear ONCE, compared ORDINALLY
+    # (a repeated member made the first string and the last ok win; -ceq/-cne compare by culture and ignore
+    # U+00AD, so 'fetched<SHY>At' was read as fetchedAt). tier must equal THIS lane's tier, fetchedAt must be
+    # RFC 3339 text in the resolver's own grammar ($CODEX_FETCHED_AT_PATTERN; never raw JSON or 'yesterday'),
+    # and clientVersion a JSON string or null (a Boolean used to be recorded as 'True').
+    $stjMembers = [System.Collections.Generic.Dictionary[string, System.Text.Json.JsonElement]]::new([System.StringComparer]::Ordinal)
+    $stjKnown = [string[]]@('ok', 'tier', 'resolvedModel', 'fetchedAt', 'clientVersion', 'error', 'cache')
+    $stjText = @{}
+    try {
+        $stampDoc = [System.Text.Json.JsonDocument]::Parse($resolverOutputText)
+        try {
+            if ($stampDoc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
+                throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result that is not a JSON object"
+            }
+            foreach ($stampProp in $stampDoc.RootElement.EnumerateObject()) {
+                if ([Array]::IndexOf($stjKnown, $stampProp.Name) -lt 0) {
+                    throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result with an unknown member"
+                }
+                if ($stjMembers.ContainsKey($stampProp.Name)) {
+                    throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result naming '$($stampProp.Name)' twice"
+                }
+                $stjMembers[$stampProp.Name] = $stampProp.Value
+            }
+            if (-not $stjMembers.ContainsKey('ok') -or $stjMembers['ok'].ValueKind -ne [System.Text.Json.JsonValueKind]::True) {
+                throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result whose ok is not JSON true"
+            }
+            # r4 pass A5: 'cache' too -- the resolver emits it only on failure, so on success it is never read or typed.
+            foreach ($stray in @('error', 'cache')) {
+                if ($stjMembers.ContainsKey($stray)) { throw "codex-tier-resolution-failed: tier '$Tier' produced a success result carrying '$stray'" }
+            }
+            # Each text member: a JSON string (GetString inside this try, so a lone surrogate is a typed refusal),
+            # JSON null only for clientVersion, and absent only for clientVersion.
+            foreach ($textName in @('tier', 'resolvedModel', 'fetchedAt', 'clientVersion')) {
+                if (-not $stjMembers.ContainsKey($textName)) {
+                    if ($textName -ceq 'clientVersion') { $stjText[$textName] = $null; continue }
+                    throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result with no $textName"
+                }
+                $textValue = $stjMembers[$textName]
+                if ($textValue.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $stjText[$textName] = $textValue.GetString() }
+                elseif ($textName -ceq 'clientVersion' -and $textValue.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $stjText[$textName] = $null }
+                else { throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result whose $textName is not a JSON string" }
+            }
+        } finally { $stampDoc.Dispose() }
+    } catch {
+        if ($_.Exception.Message -like 'codex-tier-resolution-failed:*') { throw }
+        throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result System.Text.Json cannot read: $($_.Exception.Message)"
+    }
+    if (-not [string]::Equals($stjText['tier'], $Tier, [System.StringComparison]::Ordinal)) {
+        throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result for another tier"
+    }
+    $stjModel = $stjText['resolvedModel']
+    if ($stjModel -cnotmatch ('\Agpt-[0-9]+(?:\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
+        throw "codex-tier-resolution-failed: tier '$Tier' produced a resolvedModel that is not a gpt-<version>-$Tier slug"
+    }
+    if (-not (Test-CodexFetchedAtStamp $stjText['fetchedAt'])) {
+        throw "codex-tier-resolution-failed: tier '$Tier' produced a fetchedAt that is not an RFC 3339 catalogue stamp"
+    }
+    if (-not (Test-CodexFetchedAtFresh $stjText['fetchedAt'])) {
+        throw "codex-tier-resolution-failed: tier '$Tier' produced a fetchedAt more than 7 days old or more than 1 day ahead"
+    }
     return [pscustomobject]@{
-        Model         = [string]$resolverParsed.resolvedModel
-        FetchedAt     = if ($null -ne $fetchedAtProp) { [string]$fetchedAtProp.Value } else { $null }
-        ClientVersion = if ($null -ne $clientVersionProp -and $null -ne $clientVersionProp.Value) { [string]$clientVersionProp.Value } else { $null }
+        Model         = $stjModel
+        FetchedAt     = $stjText['fetchedAt']
+        ClientVersion = $stjText['clientVersion']
     }
 }
 
@@ -455,7 +626,8 @@ function Get-CodexMcpDisableArgs {
                 if (-not $pipe.Eof -and $null -eq $pipe.Task) { $pipe.Task = $pipe.Reader.ReadAsync($pipe.Buf, 0, $pipe.Buf.Length) }
             }
             $listExited = $listProc.HasExited
-            if ($listExited -and $pipes[0].Eof -and $pipes[1].Eof) { break }
+            # r5 (r4 pass A1 sibling :563): the deadline is checked BEFORE the success break, so an exit and EOF
+            # that land after it (the loop was descheduled, or a descendant held the pipe until then) are refused.
             if ($probeSw.ElapsedMilliseconds -ge $probeBudgetMs) {
                 if (-not $listExited) {
                     try { $listProc.Kill($true) } catch { }
@@ -463,6 +635,7 @@ function Get-CodexMcpDisableArgs {
                 }
                 throw "codex-mcp-list-unreadable: output streams did not close within $TimeoutMs ms (a descendant may hold the pipe)"
             }
+            if ($listExited -and $pipes[0].Eof -and $pipes[1].Eof) { break }
             $pending = @($pipes | Where-Object { -not $_.Eof -and $null -ne $_.Task } | ForEach-Object { $_.Task })
             $napMs = [int][math]::Max(1, [math]::Min(25, $probeBudgetMs - $probeSw.ElapsedMilliseconds))
             if ($pending.Count -gt 0) { [void][System.Threading.Tasks.Task]::WaitAny([System.Threading.Tasks.Task[]]$pending, $napMs) }
@@ -493,8 +666,10 @@ function Get-CodexMcpDisableArgs {
         $nameProp = if ($null -ne $server) { $server.PSObject.Properties['name'] } else { $null }
         $name = if ($null -ne $nameProp) { [string]$nameProp.Value } else { '' }
         # A name outside [A-Za-z0-9_-] cannot be addressed as a bare dotted -c key, so it could
-        # not be disabled -- refuse rather than launch with that server still live.
-        if ($name -notmatch '^[A-Za-z0-9_-]+$') {
+        # not be disabled -- refuse rather than launch with that server still live. r4: \A...\z, since `$`
+        # also matches before a final LF ('node_repl<LF>' passed); -cnotmatch, since a case-insensitive
+        # match lets U+212A KELVIN SIGN and U+0130 pass as [A-Za-z] (r4 pass A6).
+        if ($name -cnotmatch '\A[A-Za-z0-9_-]+\z') {
             throw "codex-mcp-list-unreadable: MCP server entry without a usable name: $($server | ConvertTo-Json -Compress -Depth 3)"
         }
         $names += $name
@@ -521,8 +696,16 @@ function Get-CodexMcpDisableArgs {
 # receipt as `codexExe`. Promote-CodexPin.ps1 derives the same exe path from the same rule.
 $CODEX_PIN_FILE = Join-Path $PSScriptRoot 'codex-pin.json'
 $CODEX_PIN_EXE_RELATIVE = 'node_modules\.bin\codex.cmd'
-$CODEX_PIN_VERSION_PATTERN = '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+$CODEX_PIN_VERSION_PATTERN = '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z'
 $CODEX_PIN_WINDOWS_SANDBOXES = @('elevated', 'unelevated')
+# True when $Value is one of $Allowed, ORDINALLY (r3, r2b pass 3 A2 class): PowerShell's -ccontains,
+# -cnotcontains, -ceq and -cne compare by culture, which ignores U+00AD, so 'elev<SHY>ated' and
+# 'gpt-6-so<SHY>l' used to match. Pure; never throws.
+function Test-OrdinalMember([object[]]$Allowed, $Value) {
+    if ($Value -isnot [string]) { return $false }
+    foreach ($a in $Allowed) { if ($a -is [string] -and [string]::Equals($a, $Value, [System.StringComparison]::Ordinal)) { return $true } }
+    return $false
+}
 
 # `<exe> --version` -> the version string ('codex-cli 0.160.1' -> '0.160.1'), or $null on any
 # failure (missing exe, non-zero exit, timeout, unparseable output). Bounded; never throws.
@@ -557,7 +740,13 @@ function Get-CodexCliVersion {
             try { $vProc.Kill($true) } catch { }
             return $null
         }
-        $vProc.WaitForExit()
+        # r5 (r4 pass A1 siblings :670/:676): no unbounded WaitForExit() or .Result after the exit. The output
+        # drain gets only what is left of $TimeoutMs, and an answer that completes after it is no answer.
+        $vDrainMs = [int][math]::Max(0, $TimeoutMs - $vSw.ElapsedMilliseconds)
+        $vDrained = $false
+        try { $vDrained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($vOut, $vErr), $vDrainMs) } catch { $vDrained = $false }
+        # r5 (r4 pass A5): full precision and refused AT the deadline, so a 0.4 ms overrun is not truncated onto it.
+        if (-not $vDrained -or $vSw.Elapsed.TotalMilliseconds -ge $TimeoutMs) { return $null }
         if ($vProc.ExitCode -ne 0) { return $null }
         if ($vOut.Result -match '(?m)^codex-cli\s+(\S+)\s*$') { return $Matches[1] }
         return $null
@@ -596,9 +785,10 @@ function Resolve-CodexExe {
         $sandboxProp = if ($null -ne $pin -and $pin -is [System.Management.Automation.PSCustomObject]) { $pin.PSObject.Properties['windowsSandbox'] } else { $null }
         $pinVersion = if ($null -ne $versionProp) { [string]$versionProp.Value } else { '' }
         $pinSandbox = if ($null -ne $sandboxProp) { [string]$sandboxProp.Value } else { '' }
-        if ($pinVersion -notmatch $CODEX_PIN_VERSION_PATTERN) {
+        # r4 pass A6: -cnotmatch -- a case-insensitive match lets U+212A KELVIN SIGN pass as [A-Za-z].
+        if ($pinVersion -cnotmatch $CODEX_PIN_VERSION_PATTERN) {
             $r.pinState = 'PIN_INVALID'; $r.detail = "pin file $PinFile has no plain semver 'version' (got '$pinVersion')"
-        } elseif ($CODEX_PIN_WINDOWS_SANDBOXES -cnotcontains $pinSandbox) {
+        } elseif (-not (Test-OrdinalMember $CODEX_PIN_WINDOWS_SANDBOXES $pinSandbox)) {
             # Case-exact (PR #339 r2): 'Elevated' would otherwise pass and be forwarded verbatim.
             $r.pinState = 'PIN_INVALID'; $r.detail = "pin file $PinFile 'windowsSandbox' must be one of $($CODEX_PIN_WINDOWS_SANDBOXES -join '|') (got '$pinSandbox')"
         } else {
@@ -618,9 +808,10 @@ function Resolve-CodexExe {
                 $actual = Get-CodexCliVersion -CodexExe $candidate
                 # Versions compare case-exactly; one that differs only in case is an invalid pin
                 # (the promoter writes the exe's own spelling), not a different version.
-                if ($null -ne $actual -and $actual -cne $pinVersion -and $actual -ieq $pinVersion) {
+                $sameVersion = [string]::Equals($actual, $pinVersion, [System.StringComparison]::Ordinal)
+                if ($null -ne $actual -and -not $sameVersion -and [string]::Equals($actual, $pinVersion, [System.StringComparison]::OrdinalIgnoreCase)) {
                     $r.pinState = 'PIN_INVALID'; $r.detail = "pin file $PinFile 'version' '$pinVersion' differs only in case from the pinned exe's '$actual'"
-                } elseif ($actual -cne $pinVersion) {
+                } elseif (-not $sameVersion) {
                     $r.pinState = 'PIN_VERSION_MISMATCH'; $r.detail = "pinned exe $candidate reports '$actual', pin says '$pinVersion'"
                 } else {
                     $pinnedExe = $candidate
@@ -643,7 +834,7 @@ function Test-PinModelUnprobed {
         [Parameter(Mandatory = $true)]$ExeStamp,
         [Parameter(Mandatory = $true)][string]$Model
     )
-    return (@($ExeStamp.probedModels) -cnotcontains $Model)
+    return (-not (Test-OrdinalMember @($ExeStamp.probedModels) $Model))
 }
 
 # MODEL-POSTURE-R16-1: demote a PINNED stamp to the typed state PIN_MODEL_UNPROBED, pointing it at
@@ -2707,7 +2898,10 @@ if ($cfg.engine -eq 'claude') {
         if (-not $PYTHON_EXE) {
             throw "codex-tier-resolution-failed: no Python interpreter resolved ($($PYTHON_EXE_RESOLUTION.Source)) to resolve tier '$($cfg.tier)'."
         }
-        $tierResolution = Resolve-CodexModelTier -Tier $cfg.tier -PythonExe $PYTHON_EXE
+        # r4 (r2b pass 3 A11): bounded by what is left of this lane's -TimeoutSec, and never more than 30 s.
+        # r5 (r4 pass A6): the deadline is a point on the lane's own clock, read again inside the call.
+        $resolverDeadlineMs = [math]::Min($sw.Elapsed.TotalMilliseconds + [double]$CODEX_TIER_RESOLVER_TIMEOUT_MS, $TimeoutSec * 1000.0)
+        $tierResolution = Resolve-CodexModelTier -Tier $cfg.tier -PythonExe $PYTHON_EXE -Clock $sw -DeadlineMs $resolverDeadlineMs
         $CodexModelsFetchedAt = $tierResolution.FetchedAt
         $CodexModelsClientVersion = $tierResolution.ClientVersion
         $tierResolution.Model
@@ -2763,7 +2957,10 @@ if ($cfg.engine -eq 'claude') {
     $codexLaunch = Resolve-CodexShimLaunch -Exe $exe
     $mcpServers = 'default'; $mcpDisabledServers = @(); $mcpArgs = @()
     if ($sandbox -eq 'read-only') {
-        $mcpListTimeoutMs = [int][math]::Min(60000.0, [math]::Max(1.0, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
+        # r5 (r4 pass A6 sibling): no budget is manufactured from a spent lane; zero or less is the typed launch-budget timeout.
+        $mcpListLeftMs = ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds
+        if ($mcpListLeftMs -lt 1.0) { throw [TimeoutException]::new('launch-budget-exhausted') }
+        $mcpListTimeoutMs = [int][math]::Min(60000.0, [math]::Floor($mcpListLeftMs))
         $mcpDisable = Get-CodexMcpDisableArgs -CodexLaunch $codexLaunch -WorkDir $WorkDir -TimeoutMs $mcpListTimeoutMs
         $mcpServers = 'disabled'; $mcpDisabledServers = @($mcpDisable.Servers); $mcpArgs = @($mcpDisable.Args)
     }
