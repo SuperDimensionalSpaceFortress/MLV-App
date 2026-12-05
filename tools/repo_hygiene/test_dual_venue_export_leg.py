@@ -6504,6 +6504,40 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         for st in ("gone", "mismatch", "unverified"):
             self.assertEqual(got[st], [False, 1], f"A6 {st}: the handle the branch disposed is disposed once, not again by the catch: {got}")
 
+    def test_pin_r11_pass16_a1_the_token_reads_check_the_bound_inside_the_native_call(self) -> None:
+        """r11 (adversary pass 16 A1 on 036c12cb, introduced, major; siblings :5379 GetCurrent and :5384 IsInRole): the opener read the token through managed calls (WindowsIdentity::GetCurrent,
+        .User, WindowsPrincipal.IsInRole) behind a PowerShell guard, so the managed gap let a token read start past the bound with no check inside it. The three facts are now read by the
+        pin native (UserSid, AdminMember, PrivilegeNames), each taking the caller's spent check and reading it right before every native call (OpenProcessToken, GetTokenInformation,
+        CheckTokenMembership). Spent (or no check at all) reads nothing: UserSid and PrivilegeNames answer null, AdminMember -1. In time they answer what the managed reads answered."""
+        got = self.snapshot_and_wait(
+            "$null = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]4) = [int64[]]@(1) } -Elevated $false\n"
+            "$t5 = 'AttrCudaWin32.ProcessPinNative5' -as [type]; $id = [Security.Principal.WindowsIdentity]::GetCurrent()\n"
+            "$o = [ordered]@{ hasSid = ($null -ne $t5.GetMethod('UserSid')); hasAdmin = ($null -ne $t5.GetMethod('AdminMember')); hasPrivs = ($null -ne $t5.GetMethod('PrivilegeNames')) }\n"
+            "if ($o.hasSid -and $o.hasAdmin -and $o.hasPrivs) {\n"
+            "  $o['sidNull'] = ($null -eq $t5::UserSid($null)); $o['adminNull'] = $t5::AdminMember($null); $o['privsNull'] = ($null -eq $t5::PrivilegeNames($null))\n"
+            "  $global:c = 0; $o['sidSpent'] = @(($null -eq $t5::UserSid([Func[bool]]{ $global:c++; $true })), $global:c)\n"
+            "  $global:c = 0; $o['adminSpent'] = @($t5::AdminMember([Func[bool]]{ $global:c++; $true }), $global:c)\n"
+            "  $global:c = 0; $o['privsSpent'] = @(($null -eq $t5::PrivilegeNames([Func[bool]]{ $global:c++; $true })), $global:c)\n"
+            "  $o['sidInTime'] = ([string]$t5::UserSid([Func[bool]]{ $false }) -ceq [string]$id.User.Value)\n"
+            "  $adm = [bool]([Security.Principal.WindowsPrincipal]::new($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\n"
+            "  $o['adminInTime'] = ($t5::AdminMember([Func[bool]]{ $false }) -eq $(if ($adm) { 1 } else { 0 }))\n"
+            "  $pv = $t5::PrivilegeNames([Func[bool]]{ $false }); $o['privsInTime'] = (($pv -is [array]) -and $pv.Count -gt 0) }\n"
+            "$o | ConvertTo-Json -Compress -Depth 5", timeout=180)
+        self.assertTrue(got["hasSid"] and got["hasAdmin"] and got["hasPrivs"], f"the token facts are read by the pin native: {got}")
+        self.assertEqual([got["sidNull"], got["adminNull"], got["privsNull"]], [True, -1, True], f"no spent check at all reads nothing: {got}")
+        self.assertEqual(got["sidSpent"], [True, 1], f"a check that reads spent starts no token read: {got}")
+        self.assertEqual(got["adminSpent"], [-1, 1], f"a check that reads spent starts no membership read: {got}")
+        self.assertEqual(got["privsSpent"], [True, 1], f"a check that reads spent opens no token: {got}")
+        self.assertTrue(got["sidInTime"] and got["adminInTime"] and got["privsInTime"], f"control: in time the facts match the managed reads: {got}")
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        opener = text[text.index("function Open-AttrCudaProcessBaselinePins"):text.index("function Close-AttrCudaProcessBaselinePins")]
+        code = "\n".join(line for line in opener.splitlines() if not line.lstrip().startswith("#"))
+        for managed in ("WindowsIdentity]::GetCurrent()", "$tokenId.User", ".IsInRole("):
+            self.assertNotIn(managed, code, f"the opener makes no managed token read ({managed})")
+        for call in ("[AttrCudaWin32.ProcessPinNative5]::UserSid([Func[bool]]$pinBudgetSpent)", "[AttrCudaWin32.ProcessPinNative5]::AdminMember([Func[bool]]$pinBudgetSpent)",
+                     "[AttrCudaWin32.ProcessPinNative5]::PrivilegeNames([Func[bool]]$pinBudgetSpent)"):
+            self.assertIn(call, code)
+
     def test_pin_r11_a4_sibling_the_snapshot_budget_is_taken_as_given(self) -> None:
         """r11 (adversary pass 15 advisory A4 siblings on 5f2be8bb): Get-AttrCudaProcessTreeSnapshot declared -BudgetMs [double] as well, so an explicit $null bound to 0.0 and the
         listing ran unbounded. It is taken as given, like the opener's: an explicit $null is spent and the listing is not taken (no baseline). Control: a numeric zero lists."""
