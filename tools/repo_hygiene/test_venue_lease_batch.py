@@ -6756,6 +6756,40 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         r = self.run_batch([safe], "-SheetCopyDir", str(sheets))
         self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
 
+    def test_vcpp_r3_a2_a_spec_in_or_hard_linked_into_a_directory_at_a_sheet_name_is_refused_before_the_claim(self) -> None:
+        """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r3 (adversary-95105816.json A2, major): the -SheetCopyDir zone matched only FILES at a sheet/strip name. An ordinary directory at
+        such a name is where Invoke-VenueLeg's Copy-Item writes (inside it), so a spec hard-linked to a file in it, or a spec stored in it, was accepted and could be overwritten
+        after the lease opened. Both are refused before any claim, open, probe or leg."""
+        for leaf, kind in (("sheet-fx-a-bachelor-cpu-cinematic.png", "hardlink"), ("strip-fx-a-bachelor-cpu-abc-1.png", "hardlink"),
+                           ("sheet-fx-a-bachelor-cpu-cinematic.png", "inside"), ("SHEET-fx-a-bachelor-cpu-cinematic.PNG", "nested-inside")):
+            with self.subTest(leaf=leaf, kind=kind):
+                self._fresh_run_dir()
+                sheets = self.case / "sheets-vcpp-r3"
+                shutil.rmtree(sheets, ignore_errors=True)
+                folder = sheets / leaf
+                if kind == "hardlink":
+                    safe = self.case / "safe" / "fx-a.json"
+                    safe.unlink(missing_ok=True)
+                    before = self._hard_linked(folder / "sheet.png", safe)
+                else:
+                    safe = (folder / "deeper" / "fx-a.json") if kind == "nested-inside" else (folder / "fx-a.json")
+                    safe.parent.mkdir(parents=True, exist_ok=True)
+                    safe.write_text(self._valid_leg_spec_text(), encoding="utf-8")
+                    before = safe.read_text(encoding="utf-8")
+                r = self.run_batch([safe], "-SheetCopyDir", str(sheets))
+                self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
+
+    def test_vcpp_r3_a2_control_a_directory_not_at_a_sheet_name_in_the_sheet_folder_is_no_output(self) -> None:
+        """r3 A2 control: only directories whose NAME is a sheet/strip output are the zone's; a spec in any other folder of -SheetCopyDir is still accepted (no over-reach)."""
+        self._fresh_run_dir()
+        sheets = self.case / "sheets-vcpp-r3-ctl"
+        shutil.rmtree(sheets, ignore_errors=True)
+        safe = sheets / "specs" / "fx-a.json"
+        safe.parent.mkdir(parents=True, exist_ok=True)
+        safe.write_text(self._valid_leg_spec_text(), encoding="utf-8")
+        r = self.run_batch([safe], "-SheetCopyDir", str(sheets))
+        self.assertNotIn("IS_RUN_OUTPUT", r.stderr, r.stdout + r.stderr)
+
     def test_r10_a_hard_linked_spec_whose_other_name_is_not_a_runner_output_is_not_refused(self) -> None:
         # more than one name is not the test: the other name must be a file this run writes
         self._fresh_run_dir()

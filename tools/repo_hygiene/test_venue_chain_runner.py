@@ -643,6 +643,42 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
         self.assertIn("CHAIN_RESULT=", r.stdout)
 
+    def test_r3_adv_a1_the_judged_identity_is_protected_after_the_spec_is_replaced_before_the_census(self) -> None:
+        """r3 adversary (adversary-95105816.json A1, major): Read-PlanSpec dropped the identity of the handle the planning read went through, so every plan entry kept an empty
+        specIdentity and only the census identity was protected. -ChainLog a hard link of the spec; after the planning read the spec is replaced (renamed aside, identical bytes
+        written as a new file) before the census: the census sees two different files, and CHAIN_START appended into the original judged file through -ChainLog."""
+        for route in ("legspec", "legspec-repeats"):
+            with self.subTest(route=route):
+                spec = self.case / f"spec-r3a1-{route}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-r3a1"}), encoding="utf-8")
+                before = spec.read_bytes()
+                aside = self.case / f"spec-r3a1-{route}.judged.json"
+                aside.unlink(missing_ok=True)
+                chainlog = self.case / f"r3a1-{route}-chain.log"
+                chainlog.unlink(missing_ok=True)
+                os.link(spec, chainlog)
+                seam = ("$chainLogSafe = $false\n"
+                        f"[IO.File]::Move('{spec}', '{aside}'); [IO.File]::WriteAllBytes('{spec}', [IO.File]::ReadAllBytes('{aside}'))   # TEST SEAM: replaced after the planning read\n"
+                        "if (-not $planDeadlineHit) {")
+                runner = self.mutated_runner("$chainLogSafe = $false\nif (-not $planDeadlineHit) {", seam, count=1)
+                extra = ["-NoSupplementary", "-ChainLog", str(chainlog)] + (["-Repeats", "2"] if route == "legspec-repeats" else [])
+                r = self.run_chain(self.case / f"lane-r3-A1-{route}", [spec], *extra, runner=runner)
+                self.assertTrue(aside.exists(), "the fixture never replaced the spec\n" + r.stdout + r.stderr)
+                self.assertEqual(aside.read_bytes(), before, "a chain-log append wrote into the JUDGED file (the identity the planning read went through)\n" + r.stdout + r.stderr)
+                self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr, r.stdout + r.stderr)
+                self.assertIn("CHAIN_RESULT=", r.stdout)
+
+    def test_r3_adv_a1_read_plan_spec_hands_back_the_identity_of_its_read(self) -> None:
+        """r3 A1 sibling sweep: every plan route keeps the identity Read-PlanSpec returns (the -LegSet route reads $eRead.identity, the -LegSpec route $specRead.identity), so
+        the wrapper must pass the native read's identity through, never drop it."""
+        text = RUNNER.read_text(encoding="utf-8")
+        body = text[text.index("function Read-PlanSpec("):text.index("function Get-PlanSpecText(")]
+        ok_return = [l for l in body.splitlines() if l.strip().startswith("[pscustomobject]@{ state = $planRead.state")]
+        self.assertEqual(len(ok_return), 1, body)
+        self.assertIn("identity = [string]$planRead.identity", ok_return[0])
+        for use in ("[string]$eRead.identity", "[string]$specRead.identity"):
+            self.assertIn(use, text)
+
     def test_r2_adv_a2_an_output_that_is_gone_when_identified_is_skipped_not_a_failed_census(self) -> None:
         """r2 adversary A2: a claim released (or a ticket removed, or a link left dangling) between the listing and the identity read named no existing file, yet the census
         reported FAILED and the chain refused a valid spec. A name that no longer opens as an existing file cannot be a spec: it is skipped. Here: a dangling link in the list."""
