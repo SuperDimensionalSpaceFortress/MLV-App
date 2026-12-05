@@ -6440,6 +6440,65 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertIn("$timedOut = (-not $exited) -or ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0)", call, "A7: a root seen exiting at the bound timed out")
         self.assertNotIn("$censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec", call, "A7: no comparison of the call clock admits a read at the bound")
 
+    def test_pin_r11_a1_the_30s_cache_clock_starts_before_the_listing(self) -> None:
+        """r11 (adversary pass 15 A1 on 5f2be8bb, introduced, major): the 30 s cache clock started AFTER the listing and the pin set, so time spent listing and pinning was not counted
+        as age. A 10 s call whose listing ended at 1 s and whose pins ended at 3 s let a 4 s call at 31.5 s reuse a 30.5 s old listing. The clock now starts before the listing. The
+        listing stub starts its own stopwatch when it is called and the pin stub then spends 1.5 s: the cache clock must be at least as old as the listing's stopwatch."""
+        module = DV / "VenueChain.psm1"
+        proc = run_pwsh(["-Command",
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n"
+            "$exe = (Get-Process -Id $PID).Path; $global:fakeMs = 0.0; $global:listAt = $null\n"
+            "& $m { function script:New-VenueBoundedClock { $c = [pscustomobject]@{}; Add-Member -InputObject $c -MemberType ScriptProperty -Name Elapsed -Value { [pscustomobject]@{ TotalMilliseconds = [double]$global:fakeMs } }; $c }\n"
+            "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, [double]$BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { $global:listAt = [Diagnostics.Stopwatch]::StartNew(); return @{ ([int64]600) = [int64[]]@(1) } }; $null }\n"
+            "  function script:Start-VenuePinNativeCompile { }\n"
+            "  function script:Open-AttrCudaProcessBaselinePins { [Threading.Thread]::Sleep(1500); [pscustomobject]@{ ok = $true; error = $null; closed = $false; pins = @{}; census = @{}; elevated = $false } } }\n"
+            "& $m { $script:VenueBaselineClock = $null; $script:VenueBaselineRepin = $false }\n"
+            "$null = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -TimeoutSec 5\n"
+            "$listMs = $global:listAt.Elapsed.TotalMilliseconds; $cacheMs = (& $m { $script:VenueBaselineClock.Elapsed.TotalMilliseconds })\n"
+            "[ordered]@{ listMs = $listMs; cacheMs = $cacheMs } | ConvertTo-Json -Compress"], timeout=180)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertGreaterEqual(got["cacheMs"], got["listMs"], f"A1: the cache clock counts the listing and pinning time as age: {got}")
+        text = module.read_text(encoding="utf-8")
+        call = text[text.index("function Invoke-VenueBoundedProcess"):text.index("function Get-VenueDriverScriptMissing")]
+        refresh = call[:call.index("} elseif ($TimeoutSec -lt 5")]
+        self.assertLess(refresh.index("$listingClock = [Diagnostics.Stopwatch]::StartNew()"), refresh.index("Get-AttrCudaProcessTreeSnapshot -BaselineOnly"),
+                        "A1: the cache clock starts before the listing")
+        self.assertIn("$script:VenueBaselineClock = $listingClock", refresh)
+
+    def test_job_r11_a2_the_root_membership_read_checks_the_bound_inside_the_native_call(self) -> None:
+        """r11 (adversary pass 15 A2 on 5f2be8bb, introduced, major): Wait-AttrCudaProcessJobEmpty read its bound in PowerShell and then called Contains, so the managed binding gap let
+        IsProcessInJob start with no allowance left (the guard reads 14999.8 ms, the read starts at 15000.2 ms). Contains now takes the caller's spent check and reads it inside C#, right
+        before IsProcessInJob, as ListedPids does. No check at all (null) or one that reads spent returns null and starts no read. A changed definition takes a new type name
+        (ProcessJobNative3). The wait treats a null membership answer read past the bound as the deadline, not as root-not-in-job."""
+        got = self.snapshot_and_wait(
+            "& (Get-Module AttrCudaArtifacts) { Initialize-AttrCudaProcessJobNative }; $j3 = 'AttrCudaWin32.ProcessJobNative3' -as [type]\n"
+            "$o = [ordered]@{ job = ($null -ne $j3) }\n"
+            "if ($null -ne $j3) { $e = 0; $h = $j3::Create([ref]$e); $ph = (Get-Process -Id $PID).SafeHandle\n"
+            "  $o['nullCheck'] = ($null -eq $j3::Contains($h, $ph, $null))\n"
+            "  $global:c = 0; $r = $j3::Contains($h, $ph, [Func[bool]]{ $global:c++; $true }); $o['spent'] = @(($null -eq $r), $global:c)\n"
+            "  $global:c = 0; $r = $j3::Contains($h, $ph, [Func[bool]]{ $global:c++; $false }); $o['inTime'] = @([string]$r, $global:c); $h.Dispose() }\n"
+            "$good = [pscustomobject]@{ ok = $true; error = $null; closed = $false; selfPid = [int64]$PID; handle = 'h' }\n"
+            "$r = Wait-AttrCudaProcessJobEmpty -Job $good -RootHandle 'r' -WaitMs 50 -ReadPids { [int64]$PID } -RootInJob { [Threading.Thread]::Sleep(200); $null }\n"
+            "$o['nullLate'] = \"$($r.confirmed)|$($r.error)\"\n"
+            "$r = Wait-AttrCudaProcessJobEmpty -Job $good -RootHandle 'r' -WaitMs 2000 -ReadPids { [int64]$PID } -RootInJob { $null }\n"
+            "$o['nullInTime'] = \"$($r.confirmed)|$($r.error)\"\n"
+            "$o | ConvertTo-Json -Compress -Depth 5", timeout=180)
+        self.assertTrue(got["job"], f"the changed Contains is a new type, ProcessJobNative3: {got}")
+        self.assertTrue(got["nullCheck"], f"no spent check at all reads nothing (fail closed): {got}")
+        self.assertEqual(got["spent"], [True, 1], f"a check that reads spent starts no IsProcessInJob: {got}")
+        self.assertEqual(got["inTime"], ["False", 1], f"control: in time this process is read, not in the new job, after one check: {got}")
+        self.assertEqual(got["nullLate"], "False|deadline-exceeded", f"a membership answer refused by the bound is the deadline: {got}")
+        self.assertEqual(got["nullInTime"], "False|root-not-in-job", f"control: a null answer in time is not membership: {got}")
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        self.assertNotIn("ProcessJobNative2", text, "a changed native definition takes a new type name")
+        body = text[text.index("public static bool? Contains("):]
+        body = body[:body.index("'}',")]
+        self.assertLess(body.index("spent()"), body.index("IsProcessInJob(process"), "the bound is read inside C#, right before IsProcessInJob")
+        wait = text[text.index("function Wait-AttrCudaProcessJobEmpty"):text.index("function Close-AttrCudaProcessJob")]
+        self.assertIn("[AttrCudaWin32.ProcessJobNative3]::Contains($jobHandle, $RootHandle, $jobSpent)", wait)
+
     def test_job_r4_real_host_an_orphan_stays_listed_and_an_outside_process_never_is(self) -> None:
         """r4, real job, no app and no clip: the harness enters its job, starts a root whose child starts an orphan (its parent exits), and reads the job. The orphan is listed and the kill is
         unconfirmed until it is gone; a process started before the job was entered is never listed, and as a root it is 'root-not-in-job'; Close is idempotent. r5: every process is held as an
