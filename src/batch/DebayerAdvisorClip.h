@@ -16,8 +16,11 @@
  * samples are the RAW values in the clip's NATIVE bits_per_pixel domain: an uncompressed frame is bit-unpacked with
  * dng_unpack_image_bits, which masks each sample to bpp bits and never shifts it (dng.c: unpacked_bits[i] = data & mask);
  * an LJ92 frame must decode at exactly RAWI's bits_per_pixel (video_mlv.c, the bitdepth != expected_bitdepth refusal);
- * no path scales to 16 bit (the "0-65535" in the getMlvRawFrameUint16 comment is the type's range, not the domain).
- * RAWI's black and white levels are in that same domain, so they are used unscaled; the pipeline fixture test pins it.
+ * the unpack never scales to 16 bit (the "0-65535" in the getMlvRawFrameUint16 comment is the type's range, not the domain).
+ * One exception (r2 adversary A2): a clip with an accepted CURV block maps every sample through video->linearise_lut
+ * (video_mlv.c, after the unpack), so its samples are in the table's output domain and may exceed the native maximum.
+ * RAWI's black and white levels are used unscaled; for a plain clip they share the native domain (the pipeline fixture
+ * test pins it), for a CURV clip the noise and clip estimates are only as right as that table's agreement with them.
  *
  * MLVAPP_NO_DEBAYER_ADVISOR (non-zero, read once, as MLVAPP_NO_LOOK_ASSIST is) gives status=disabled with no decode.
  * The rule table is the resource :/debayer-advisor/DebayerAdvisorRules.json, parsed once; a table that does not parse

@@ -433,7 +433,11 @@ Verdict adviseDebayer( const ClipFacts &facts, const FrameProvider &provider, co
 
 bool debayerAdvisorShouldApply( const Verdict &verdict, bool applyRequested )
 {
+    /* r2 A1: only a known receipt debayer (None..DCB) is ever replaced. An out-of-range one is the receipt's own defect,
+     * which ReceiptGradeApplier::applyGrade refuses (debayer-out-of-range) AFTER the advice; repairing it here first would
+     * turn that refusal into an export. */
     return applyRequested && verdict.status == Status::Ok && verdict.mismatch
+        && verdict.current >= kNone && verdict.current < kNameCount
         && debayerIsExportGrade( verdict.recommended )
         && ( verdict.confidence == Confidence::Medium || verdict.confidence == Confidence::High );
 }
