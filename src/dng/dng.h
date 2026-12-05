@@ -247,7 +247,9 @@ int dngFileTimesSame(long long a_mtime_sec, long long a_mtime_nsec, long long a_
  * r9 (HUB RULING 2026-12-04T18:14:28Z, Windows only): 33 = as 11, and every checked removal of a name finds no
  * FileDispositionInfoEx (class 21, as on a FAT volume), so the older FileDispositionInfo is taken (G6). 34 = before
  * every checked removal of a name another process holds that name open without delete sharing for a moment (a scanner
- * or sync client; the hook is called with new_name NULL) (G7). 35 = as 33 with no write failure. */
+ * or sync client; the hook is called with new_name NULL) (G7). 35 = as 33 with no write failure. 36 = as 35, and the
+ * name cannot be moved out of the folder before the older call either, so it stays "delete pending" while another
+ * handle is open (adversary bfd76849 A1). */
 void dngSetReplaceFailureForTesting(int stage);
 /* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24, 27, 29 to 34 above the commit calls this hook with the
  * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the

@@ -4175,7 +4175,8 @@ static int dng_name_identity(const char * path, unsigned long long * id_volume, 
 static const DWORD dng_remove_retry_wait_ms[7] = { 2, 4, 8, 16, 32, 64, 100 };
 
 /* r9 (HUB RULING 2026-12-04T18:14:28Z, G6): gives the file open as `h` (by the name path_w, with DELETE access) a new name
- * next to it that nothing has (path_w + ".gone-<pid>-<n>"), by the handle, without replacing. The older
+ * in its folder that nothing has (".dnggone-<pid>-<n>", a short leaf of its own, so a leaf at the 255-character limit
+ * can still be moved: adversary bfd76849 A1), by the handle, without replacing. The older
  * FileDispositionInfo leaves a removed name in the folder ("delete pending") until the file's last handle closes, which
  * the writer's own pin keeps open; then the take-away's move onto the aside name fails. Moving the name off first frees
  * it at once; the new name goes with the last handle. 0 with *renamed_w (the caller frees it), 1 when not renamed. */
@@ -4183,11 +4184,13 @@ static int dng_rename_handle_aside_w(HANDLE h, const wchar_t * path_w, wchar_t *
 {
     static volatile LONG gone_counter = 0;
     *renamed_w = NULL;
-    const size_t path_chars = wcslen(path_w);
+    const wchar_t * slash = wcsrchr(path_w, L'\\');
+    if(!slash) return 1;
+    const size_t path_chars = (size_t)(slash - path_w) + 1; /* the folder, with its trailing backslash */
     for(int attempt = 0; attempt < 4; attempt++)
     {
         char suffix[64];
-        snprintf(suffix, sizeof(suffix), ".gone-%lu-%ld", (unsigned long)GetCurrentProcessId(),
+        snprintf(suffix, sizeof(suffix), ".dnggone-%lu-%ld", (unsigned long)GetCurrentProcessId(),
                  (long)InterlockedIncrement(&gone_counter));
         const size_t suffix_chars = strlen(suffix);
         wchar_t * name_w = (wchar_t*)malloc((path_chars + suffix_chars + 1) * sizeof(wchar_t));
@@ -4285,25 +4288,41 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
              * the name leaves the folder when this handle closes, even while another handle (the writer's own pin)
              * is open. */
             ULONG disposition_ex = 0x1u | 0x2u;
-            /* test seam 33, 35: the volume has no class 21 (FAT), so the older call is taken */
-            if(dng_replace_failure_stage != 33 && dng_replace_failure_stage != 35
+            /* test seam 33, 35, 36: the volume has no class 21 (FAT), so the older call is taken */
+            if(dng_replace_failure_stage != 33 && dng_replace_failure_stage != 35 && dng_replace_failure_stage != 36
                && SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21, &disposition_ex, sizeof(disposition_ex)))
                 removed = 0;
             else
             {
                 /* r9 (G6): the older FileDispositionInfo, after the name was moved off (above): the name `path` is free
                  * at once, and the moved name goes with the file's last handle. When the move cannot be made the name
-                 * stays "delete pending" as before r9. When the disposition then fails, the name is given back. */
+                 * stays "delete pending" while any other handle is open, so it is asked again below. When the
+                 * disposition then fails, the name is given back. */
                 wchar_t * gone_w = NULL;
-                const int moved_off = dng_rename_handle_aside_w(h, path_w, &gone_w) == 0;
+                const int moved_off = dng_replace_failure_stage != 36 /* test seam: the name cannot be moved off */
+                                      && dng_rename_handle_aside_w(h, path_w, &gone_w) == 0;
                 FILE_DISPOSITION_INFO disposition;
                 disposition.DeleteFile = TRUE;
-                if(SetFileInformationByHandle(h, FileDispositionInfo, &disposition, sizeof(disposition))) removed = 0;
+                if(SetFileInformationByHandle(h, FileDispositionInfo, &disposition, sizeof(disposition)))
+                    removed = moved_off ? 0 : 1;
                 else if(moved_off && dng_rename_handle_back_w(h, path_w) != 0) name_lost = 1;
                 free(gone_w);
             }
         }
         CloseHandle(h); /* the name goes with the last handle */
+        if(removed == 1)
+        {
+            /* r9 (adversary bfd76849 A1): the delete-pending name leaves the folder only with the file's last handle;
+             * while another process holds one (with delete sharing) the name is still there, so it is not shown gone
+             * and the caller reports it (DNG_COMMIT_PARTIAL_LEFT for a partial). Asked once, right after the close. */
+            const DWORD left_attributes = GetFileAttributesW(path_w);
+            const DWORD left_error = GetLastError();
+            free(path_w);
+            if(left_attributes == INVALID_FILE_ATTRIBUTES
+               && (left_error == ERROR_FILE_NOT_FOUND || left_error == ERROR_PATH_NOT_FOUND))
+                return 0;
+            return 1;
+        }
         free(path_w);
         if(removed == 0) return 0;
         if(name_lost) return 1; /* this file is under a ".gone" name it could not be shown to leave */
