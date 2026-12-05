@@ -132,7 +132,11 @@ struct Eligibility
     // than the clip: the gate clamps to its end and plays nothing). A check outside that window is not measured.
     double audibleFromMs = -std::numeric_limits<double>::infinity();
     double audioEndMs = std::numeric_limits<double>::infinity();
+    double audioLagMs = 0.0;   // r3 (pass 6 A1): RED stub
 };
+
+inline constexpr double kDeferredSampleSlackMs = 8.0;   // r3 (pass 6 A3): RED stub
+inline bool deferredSampleUsable( double, double, double ) { return true; }
 
 inline bool eligible( const Eligibility &e )
 {

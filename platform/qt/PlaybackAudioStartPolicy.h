@@ -122,6 +122,7 @@ struct StartReport
     double handoverMs = 0.0;        // when it opened the gate (the presents' clock)
     double audibleFromMs = 0.0;     // when its content becomes audible: the handover plus what was queued ahead of it
     double contentEndMs = std::numeric_limits<double>::infinity();   // the end of the clip's audio on the video timeline
+    double contentLagMs = 0.0;      // r3 (pass 6 A1): RED stub
 };
 
 /*! What the engine drives: AudioPlayback adapts QAudioSink and the gate, the tests a simulated sink. Every call is

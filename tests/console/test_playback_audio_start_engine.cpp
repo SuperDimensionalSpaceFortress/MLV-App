@@ -605,3 +605,110 @@ TEST(PlaybackAudioStartEngine, R2P4A7_TheHandoverTimeIsTheGateOpenAfterEverySink
     sink.advance(500.0);
     ASSERT_TRUE(std::fabs(playedOffsetMs(sink, 100, presentMs)) <= 45.0);
 }
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3, adversary pass 6 A1 on b881e24b: the worker is descheduled for 80 ms before EVERY gate open,
+// so all kMaxHandoverAttempts opens are late. The last one is kept (the gate is open), but the report says how late the content
+// is: the audible offset the report carries is what the device plays, and contentLagMs is the late open the drift check
+// must subtract from the anchor's clock (a nominal on-timeline report modelled zero drift for content 80 ms late).
+TEST(PlaybackAudioStartEngine, R3P6A1_ALateOpenAtTheAttemptCapIsReportedLate)
+{
+    struct AlwaysLateOpen : public SimulatedSink
+    {
+        int lateOpens = 0;
+        int handOvers = 0;
+        void handOver( double contentMs ) override
+        {
+            ++handOvers;
+            if( lateOpens > 0 )
+            {
+                --lateOpens;
+                advance( 80.0 );
+            }
+            SimulatedSink::handOver( contentMs );
+        }
+    };
+    AlwaysLateOpen sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    const double presentMs = sink.clock;
+    sink.lateOpens = playback_audio_start::kMaxHandoverAttempts;
+    const StartReport report = engine.sync(100, presentMs);
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_EQ(playback_audio_start::kMaxHandoverAttempts, sink.handOvers);
+    sink.advance(600.0);
+    const double played = playedOffsetMs(sink, 100, presentMs);
+    ASSERT_TRUE(played < -60.0);   // the fixture: the content really is late, beyond a 25 fps threshold
+    ASSERT_TRUE(std::fabs(played - report.avOffsetAudibleMs) <= 10.0);
+    ASSERT_TRUE(std::fabs(report.contentLagMs - 80.0) <= 1.0);
+    // an open inside the slack reports no lag
+    SimulatedSink onTime;
+    StartEngine onTimeEngine(onTime);
+    onTimeEngine.setFps(kFps);
+    onTimeEngine.prepare();
+    onTime.advance(1000.0);
+    ASSERT_NEAR(0.0, onTimeEngine.sync(100, onTime.clock).contentLagMs, 1e-9);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3, adversary pass 6 A4 on b881e24b: a stop's invalidate() waits for the commit (the session
+// lock), so the commit holds nothing but the gate open: every sink read (served, processed: a WASAPI call that can take
+// hundreds of ms) and every retry run outside it. A Pause or Drop Frame off on the GUI thread never waits for a device read.
+TEST(PlaybackAudioStartEngine, R3P6A4_NoSinkReadRunsInsideTheCommit)
+{
+    struct CountsReadsInCommit : public SimulatedSink
+    {
+        const bool *inCommit = nullptr;
+        int readsInCommit = 0;
+        double processedMs() override
+        {
+            if( inCommit && *inCommit ) ++readsInCommit;
+            return SimulatedSink::processedMs();
+        }
+        double servedMs() override
+        {
+            if( inCommit && *inCommit ) ++readsInCommit;
+            return SimulatedSink::servedMs();
+        }
+    };
+    CountsReadsInCommit sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    bool inCommit = false;
+    sink.inCommit = &inCommit;
+    int commits = 0;
+    const StartReport report = engine.syncCommit(100, sink.clock, [&]( auto &&openGate ) -> bool
+    {
+        ++commits;
+        inCommit = true;
+        openGate();
+        inCommit = false;
+        return true;
+    });
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_TRUE(commits >= 1);
+    ASSERT_EQ(0, sink.readsInCommit);
+    // a stop that lands during the latency read now precedes the commit: it wins, nothing is handed over
+    struct StopDuringRead : public SimulatedSink
+    {
+        bool *current = nullptr;
+        double processedMs() override
+        {
+            if( current ) *current = false;
+            return SimulatedSink::processedMs();
+        }
+    };
+    StopDuringRead stopped;
+    StartEngine stoppedEngine(stopped);
+    stoppedEngine.setFps(kFps);
+    stoppedEngine.prepare();
+    stopped.advance(1000.0);
+    bool current = true;
+    stopped.current = &current;
+    const StartReport stale = stoppedEngine.sync(100, stopped.clock, [&]() { return current; });
+    ASSERT_EQ(std::string("stale"), std::string(stale.sink));
+    ASSERT_FALSE(stale.handedOver);
+    ASSERT_FALSE(stoppedEngine.isPlaying());
+}
