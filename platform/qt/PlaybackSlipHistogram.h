@@ -188,16 +188,46 @@ struct PresentSetupSample
  *  (textureAllocated, GpuPresentSetupTiming::texture_allocated) is never startup: it keeps its ordinal and is steady. */
 inline constexpr int kPresentSetupStartupSamples = 4;
 
+/*! The resolution and range of a timed part in nanoseconds (see presentSetupEffectiveMs below). */
+inline constexpr long long kPresentSetupPartNsCap = 1000000000000000LL;   // 1e15 ns (11.6 days): no part or sum overflows
+
+/*! A finite ms value in whole nanoseconds, signed: rounded to the nearest ns and clamped to +-kPresentSetupPartNsCap. */
+inline long long presentSetupSignedNs( double ms )
+{
+    const double ns = ms * 1000000.0;
+    const double cap = static_cast<double>( kPresentSetupPartNsCap );
+    if( ns >= cap ) return kPresentSetupPartNsCap;
+    if( ns <= -cap ) return -kPresentSetupPartNsCap;
+    return std::llround( ns );
+}
+
+/*! One timed part in whole nanoseconds: a finite part above zero rounded to the nearest ns and capped at
+ *  kPresentSetupPartNsCap; a zero, negative or non-finite part timed nothing (0). */
+inline long long presentSetupPartNs( double partMs )
+{
+    if( !std::isfinite( partMs ) || !( partMs > 0.0 ) ) return 0;
+    const double partNs = partMs * 1000000.0;
+    return partNs >= static_cast<double>( kPresentSetupPartNsCap ) ? kPresentSetupPartNsCap : std::llround( partNs );
+}
+
+/*! r5 iteration 1 (r5 adversary pass 11 A5): the total was published: a finite total that is at least 1 ns at the
+ *  clock's resolution (one under half a ns rounds to 0 and was never published), or +inf. */
+inline bool presentSetupTotalPublished( double totalMs )
+{
+    return std::isfinite( totalMs ) ? presentSetupSignedNs( totalMs ) > 0 : totalMs > 0.0;
+}
+
 /*! A setup block ran when its total or any timed part is above zero. A present the viewport or window refused before
  *  its setup leaves GpuPresentSetupTiming default (every part 0) and its texture timing's setup_ms 0; a setup that
  *  ran but whose total a failed combine zeroed (r1 adversary pass 2 A3) still has its timed parts. The setup clock is
- *  QElapsedTimer::nsecsElapsed (QPC-backed, ns resolution), so a setup that ran never reads exactly 0 everywhere. */
+ *  QElapsedTimer::nsecsElapsed (QPC-backed, ns resolution), so a setup that ran never reads exactly 0 everywhere.
+ *  r5 iteration 1 (pass 11 A5): "above zero" is at the clock's resolution: a value under half a ns timed nothing. */
 inline bool presentSetupMeasured( const PresentSetupSample &s )
 {
-    if( s.totalMs > 0.0 ) return true;
+    if( presentSetupTotalPublished( s.totalMs ) ) return true;
     // r2 iteration 2 (r1 adversary pass 5 A5): a non-finite part timed nothing, so it never proves a block ran
     for( const double partMs : s.partsMs )
-        if( std::isfinite( partMs ) && partMs > 0.0 ) return true;
+        if( presentSetupPartNs( partMs ) > 0 ) return true;
     return false;
 }
 
@@ -206,12 +236,15 @@ inline bool presentSetupMeasured( const PresentSetupSample &s )
  *  raw and AMaZE routes, the window's route) computes setupMs (published as setup_ms) and times the sampling part only
  *  AFTER that span, so a block refused before it (a shader, LUT or LUT-readiness failure) has neither. r4 iteration 1
  *  (pass 8 A1): the realloc part is NOT that proof: updateProcessingTexturesIfNeeded adds the blur allocation to it
- *  before the LUT-readiness refusal. A failed handoff after the allocation keeps its sampling part. */
+ *  before the LUT-readiness refusal. A failed handoff after the allocation keeps its sampling part. r5 iteration 1
+ *  (r5 adversary pass 11 A2): a confirmed fresh allocation (textureAllocated: the presenter created a texture with
+ *  storage) is itself that proof, even when its sampling part reads 0 and its total was never published. Every value
+ *  is read at the clock's ns resolution (pass 11 A5). */
 inline bool presentSetupReachedAllocation( const PresentSetupSample &s )
 {
-    if( std::isfinite( s.totalMs ) && s.totalMs > 0.0 ) return true;
-    const double samplingMs = s.partsMs[static_cast<size_t>( SetupPart::Sampling )];
-    return std::isfinite( samplingMs ) && samplingMs > 0.0;
+    if( s.textureAllocated ) return true;
+    if( std::isfinite( s.totalMs ) && presentSetupSignedNs( s.totalMs ) > 0 ) return true;
+    return presentSetupPartNs( s.partsMs[static_cast<size_t>( SetupPart::Sampling )] ) > 0;
 }
 
 /*! PLAYBACK-PRESENT-TAIL-TIMING-1: what the window before a setup block held. Pre-registered, first match wins
@@ -259,19 +292,6 @@ inline SetupBucket presentSetupBucket( const PresentSetupSample &s )
     return SetupBucket::SetupAfterSwap;
 }
 
-/*! The resolution and range of a timed part in nanoseconds (see presentSetupEffectiveMs below). */
-inline constexpr long long kPresentSetupPartNsCap = 1000000000000000LL;   // 1e15 ns (11.6 days): no part or sum overflows
-
-/*! A finite ms value in whole nanoseconds, signed: rounded to the nearest ns and clamped to +-kPresentSetupPartNsCap. */
-inline long long presentSetupSignedNs( double ms )
-{
-    const double ns = ms * 1000000.0;
-    const double cap = static_cast<double>( kPresentSetupPartNsCap );
-    if( ns >= cap ) return kPresentSetupPartNsCap;
-    if( ns <= -cap ) return -kPresentSetupPartNsCap;
-    return std::llround( ns );
-}
-
 /*! The part that took the most of \a s: the largest timed part, or UNTIMED when what no part timed is larger.
  *  Ties go to the earlier part. A non-finite part timed nothing: it is skipped, so a NaN part never wins by blocking
  *  every compare (r2, r1 adversary pass 3 A5). r4 (r3 adversary pass 7 A1): the parts and the remainder are compared
@@ -311,15 +331,6 @@ inline SetupPart presentSetupMaxPart( const PresentSetupSample &s )
  *  the resolution of the presenters' clock (each part is a difference of nsecsElapsed() / 1e6 stamps), so parts that
  *  cover exactly 50000000 ns read exactly 50.0 and never cross the strict 50 ms bar through a floating sum (Program
  *  0.0016 + Lut 49.998400000000004 is 50.00000000000001 in doubles). */
-/*! One timed part in whole nanoseconds: a finite part above zero rounded to the nearest ns and capped at
- *  kPresentSetupPartNsCap; a zero, negative or non-finite part timed nothing (0). */
-inline long long presentSetupPartNs( double partMs )
-{
-    if( !std::isfinite( partMs ) || !( partMs > 0.0 ) ) return 0;
-    const double partNs = partMs * 1000000.0;
-    return partNs >= static_cast<double>( kPresentSetupPartNsCap ) ? kPresentSetupPartNsCap : std::llround( partNs );
-}
-
 inline double presentSetupEffectiveMs( const PresentSetupSample &s )
 {
     if( !std::isfinite( s.totalMs ) ) return s.totalMs;
@@ -334,6 +345,8 @@ inline double presentSetupEffectiveMs( const PresentSetupSample &s )
     for( const double partMs : s.partsMs )
         timedNs = std::min( kPresentSetupPartNsCap, timedNs + presentSetupPartNs( partMs ) );
     const double timed = static_cast<double>( timedNs ) / 1000000.0;   // exact ns -> the correctly rounded ms
+    // r5 iteration 1 (r5 adversary pass 11 A5): a positive total under half a ns reads 0 ns, never its fractional value
+    if( s.totalMs > 0.0 ) return timed;
     return timed > s.totalMs ? timed : s.totalMs;
 }
 
@@ -752,9 +765,12 @@ public:
     /*! PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (r1 adversary pass 4 A1): \a blocks setup blocks that RAN
      *  but that no notePresentSetup reports: a presenter attempt whose snapshot a later presenter of the same present
      *  replaced, or the setup of a present that showed nothing. They take startup-window ordinals (the window counts
-     *  measured setup blocks) and touch nothing else. Saturates like notePresentSetup; a count <= 0 is a no-op. */
+     *  measured setup blocks) and touch nothing else. Saturates like notePresentSetup; a count <= 0 is a no-op.
+     *  r5 iteration 1 (r5 adversary pass 11 A3): like the single-block wrapper, they never take ordinal 1 (the
+     *  allocation): before the first ordinal is taken the call is a no-op. */
     void noteUnreportedSetupBlocks( int blocks )
     {
+        if( m_setupMeasured == 0 ) return;
         for( int i = 0; i < blocks && m_setupMeasured <= 1 + kPresentSetupStartupSamples; ++i ) ++m_setupMeasured;
     }
 
