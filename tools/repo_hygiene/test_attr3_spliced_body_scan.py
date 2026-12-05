@@ -430,6 +430,10 @@ _allow("Open-AttrCudaProcessBaselinePins",
 _allow("Open-AttrCudaProcessBaselinePins",
        "calls a read of this process's own token privileges (GetTokenInformation, LookupPrivilegeNameW); a read only, nothing written, opened or started",
        ("R4", "AttrCudaWin32.ProcessPinNative4::Names", 1))
+# r10 (adversary pass 13 A5 on 97351d0a): the token's SID string is parsed into its canonical form (SecurityIdentifier); a malformed one throws and the token stays unknown.
+_allow("Open-AttrCudaProcessBaselinePins",
+       "parses this token's SID string in memory (SecurityIdentifier::new) to its canonical form; a parse only, nothing written, opened or started",
+       ("R4", "Security.Principal.SecurityIdentifier::new", 1))
 # r4 (adversary A3 on b910eede): the benign privilege names and the SYSTEM SID are held in two in-memory string sets, whose comparison is exact (ordinal).
 _allow("Open-AttrCudaProcessBaselinePins",
        "builds two in-memory string sets (the benign privilege names, the SYSTEM SID) for an exact, ordinal comparison; nothing written, opened or started",

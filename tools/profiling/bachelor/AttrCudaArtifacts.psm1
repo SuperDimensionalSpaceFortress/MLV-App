@@ -5375,6 +5375,8 @@ function Open-AttrCudaProcessBaselinePins {
                 $benign = [System.Collections.Generic.HashSet[string]]::new([string[]]@('SeChangeNotifyPrivilege', 'SeShutdownPrivilege', 'SeUndockPrivilege', 'SeIncreaseWorkingSetPrivilege', 'SeTimeZonePrivilege'))
                 $systemSid = [System.Collections.Generic.HashSet[string]]::new([string[]]@('S-1-5-18'))
                 $privsReadable = ($factPrivs -is [array]) -and (@($factPrivs | Where-Object { -not ($_ -is [string]) }).Count -eq 0)
+                # r10 (adversary pass 13 A5 on 97351d0a): the SID is parsed, so a malformed one throws here (the token stays unknown, $null) and the parsed form is the one compared
+                if ($factSid -is [string]) { $factSid = [string]([Security.Principal.SecurityIdentifier]::new($factSid)).Value }
                 if (($factSid -is [string]) -and ($factAdmin -is [bool]) -and $privsReadable) {
                     $capable = @($factPrivs | Where-Object { -not $benign.Contains($_) }).Count -gt 0
                     $elevatedRead = [bool]($systemSid.Contains($factSid) -or $factAdmin -or $capable)
@@ -5824,6 +5826,9 @@ function Wait-AttrCudaProcessTreeGone {
             $pinsRaw = $snapProps['pins'].Value
             $pinsTableProp = $pinsRaw.PSObject.Properties['pins']
             if ($null -eq $pinsTableProp -or -not ($pinsTableProp.Value -is [hashtable]) -or $null -eq $pinsRaw.PSObject.Properties['closed']) { throw [System.InvalidOperationException]::new('snapshot pins malformed') }
+            # r10 (adversary pass 14 A8 on 97351d0a): a pin set that is closed, or not ok, proves nothing: the tree is unknown before any scan (it used to pass and go on to scan)
+            $pinsOkProp = $pinsRaw.PSObject.Properties['ok']
+            if (-not ($pinsRaw.PSObject.Properties['closed'].Value -is [bool]) -or $pinsRaw.PSObject.Properties['closed'].Value -or $null -eq $pinsOkProp -or -not ($pinsOkProp.Value -is [bool]) -or -not $pinsOkProp.Value) { throw [System.InvalidOperationException]::new('snapshot pins closed or not ok') }
             $pinsOn = $true
         }
         $childSession = $(if ($null -ne $snapProps['rootSessionId']) { $snapProps['rootSessionId'].Value } else { $null })
