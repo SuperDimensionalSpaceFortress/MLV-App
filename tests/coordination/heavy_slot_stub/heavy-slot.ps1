@@ -11,6 +11,7 @@
 #   bare       print the ticket line, exit STUB_HEAVY_SLOT_CODE before any admission, no marker
 #   readyexit  stands in for a holder that wrote its ready file and then ended: write the ready file named in the
 #              holder's -EncodedCommand, wait STUB_HEAVY_SLOT_HOLD_S seconds (default 0), exit STUB_HEAVY_SLOT_CODE (default 0)
+#   passthrough  heavy-slot's nested run under a verified ancestor slot: ticket passthrough-<pid>, inherited HEAVY_SLOT_HELD kept, then run
 #   pinwarn    print heavy-slot's own PIN MISMATCH warning, then behave as run
 #   queued     a scripted queue with NO real time passing: STUB_HEAVY_SLOT_QUEUE_MIN is how many minutes of other work stand ahead of this
 #              ticket. A --wait of at least that many minutes is admitted (behaves as run); a shorter one is the timed-out refusal (behaves
@@ -34,6 +35,9 @@
 $argv = @($args)
 $mode = if ($env:STUB_HEAVY_SLOT_MODE) { $env:STUB_HEAVY_SLOT_MODE } else { 'run' }
 $ticket = 'stub-{0}' -f $PID
+# passthrough: heavy-slot's own nested run (Test-HeldPassthrough verified an ancestor's slot): ticket passthrough-<pid>, the inherited
+# HEAVY_SLOT_HELD / _START left as they are, the class never looked at.
+if ($mode -eq 'passthrough') { $ticket = 'passthrough-{0}' -f $PID }
 $nonce = [Guid]::NewGuid().ToString('N')
 [Console]::Error.WriteLine("HEAVY-SLOT TICKET $ticket $nonce")
 $exitFile = $null
@@ -114,7 +118,9 @@ switch ($mode) {
     default {
         if ($env:STUB_HEAVY_SLOT_DELAY_S) { Start-Sleep -Seconds ([int]$env:STUB_HEAVY_SLOT_DELAY_S) }
         $record.childStart = [DateTime]::UtcNow.ToString('o')
-        if ($mode -eq 'unguarded') {
+        if ($mode -eq 'passthrough') {
+            # nothing exported: the child inherits the ancestor's HEAVY_SLOT_HELD as the guard passed it
+        } elseif ($mode -eq 'unguarded') {
             # heavy-slot's own fail-open (M6): the holder runs WITHOUT the slot, so nothing is exported and it writes owner=none.
             $env:HEAVY_SLOT_HELD = $null; $env:HEAVY_SLOT_HELD_START = $null
         } else {
