@@ -527,18 +527,47 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertIn("packageZip " + NAMES["packageZip"], out, out)
 
     def test_r7_p12_a4_a_stall_the_waiter_observed_stops_the_worker_before_its_next_read(self) -> None:
-        # A4, scaled (60 s -> 1 s): the healthy zip's first read is stamped; at its second pre-read check the worker samples its clock (gap ~0) and is descheduled 3 s
-        # before it reads the stop word. The waiter observes the 1 s gap, publishes stop, and is itself descheduled 4 s before BeginStop (the finding's input: the waiter
-        # parks before BeginStop, so no pipeline stop reaches the worker in time). The resumed worker reads stop and issues no second read. RED (this code with the stop
-        # read removed, as e09d59a1 had no stop channel; run as a mutation, r7 log): the second read was issued after the observed deadline.
+        # A4, scaled (60 s -> 1 s): the healthy zip's first read is stamped; the worker is descheduled 3 s late in its second pre-read check, and the waiter observes the
+        # 1 s gap, publishes stop and is itself descheduled 4 s before BeginStop (the finding's input: no pipeline stop reaches the worker in time). The resumed worker
+        # issues no second read. RED on 297f5340's order (park between the clock sample and the stop read, the stop read removed; a mutation, r7 log): the second read was
+        # issued after the observed deadline. Since fix iteration 1 the clock is the check's last read, so the worker also measures that pause itself.
         share = self.stage("p12-a4-stop", zip_mib=1)
         out = self.run_ps(
             "$log = [Collections.ArrayList]::Synchronized([Collections.ArrayList]::new())\n"
-            "& (Get-Module VenueChain) { param($l) $script:VenueTestArtifactOpenLog = $l; $script:VenueTestPubParkFile = 'packageZip'; $script:VenueTestPubParkAfterClockMs = 3000; $script:VenueTestPubParkNth = 4; $script:VenueTestPreStopDelayMs = 4000 } $log\n"
+            "& (Get-Module VenueChain) { param($l) $script:VenueTestArtifactOpenLog = $l; $script:VenueTestPubParkFile = 'packageZip'; $script:VenueTestPubParkLateMs = 3000; $script:VenueTestPubParkNth = 4; $script:VenueTestPreStopDelayMs = 4000 } $log\n"
             f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 300 -ArtifactStallSec 1\n"
             "[Threading.Thread]::Sleep(4000)\n"
             "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + '] OPENED=[' + ($log -join ',') + ']'")
         self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "] OPENED=[packageZip,packageZip:read]", out, out)
+
+    # ---- r7 fix iteration 1 (pass 13, adversary-d846c9b6.json A1/A2) ----
+
+    def test_r7_p13_a1_an_earlier_stall_wins_over_a_later_end_whatever_moment_the_waiter_samples_its_remainders(self) -> None:
+        # A1, its input scaled: the zip absent (MISSING published), the exe stamped at ~0.1 s and then blocked 3 s (stall bound 1.25 s: the stall's instant ~1.35 s),
+        # hash end 4 s. The waiter first looks at ~2 s: it samples its clock, then is descheduled 2.75 s before it samples its remainders (past the end). The stall came
+        # before the end, so the typed refusal and the stalled exe are kept. RED (d846c9b6's comparison, stallAt - now against a remainder sampled 2.75 s later; a
+        # mutation, r7 log): -0.65 against -0.75, the end won, UNREACHABLE (the plan's SHARE_UNREACHABLE).
+        share = self.stage("p13-a1-end-instant", zip_mib=1)
+        (share / "cache" / NAMES["packageZip"]).unlink()
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 2000; $script:VenueTestWaiterJudgeDelayMs = 2750; $script:VenueTestArtifactChunkDelayMs = 3000 }\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 4 -ArtifactStallSec 1.25\n"
+            "'STATE=' + $r.state + ' UNHASHED=' + [bool]$r.artifactsUnhashed + ' STALL=[' + $r.artifactStall + '] PROBLEM=' + $r.artifactProblem")
+        self.assertIn("STATE=STAGED UNHASHED=False STALL=[exe " + NAMES["exe"] + "] PROBLEM=BUILD_ARTIFACT_MISSING ", out, out)
+
+    def test_r7_p13_a2_a_worker_paused_inside_a_check_while_the_waiter_is_away_opens_nothing_after_the_deadline(self) -> None:
+        # A2, its input scaled: the waiter away 5 s (it publishes no stop), the worker parked 3 s late inside its exe pre-open check (stall bound 1 s, end 300 s). The
+        # clock is the check's last read, so the resumed worker measures the 3 s gap itself and opens nothing. RED on d846c9b6 (red-p13-a2-d846c9b6.out.txt, the seam
+        # between its clock sample and its stop read): OPENED=[...,exe], the exe opened after its stall deadline.
+        share = self.stage("p13-a2-late-park", zip_mib=1)
+        out = self.run_ps(
+            "$log = [Collections.ArrayList]::Synchronized([Collections.ArrayList]::new())\n"
+            "& (Get-Module VenueChain) { param($l) $script:VenueTestArtifactOpenLog = $l; $script:VenueTestPreWaitDelayMs = 5000; $script:VenueTestPubParkFile = 'exe'; $script:VenueTestPubParkLateMs = 3000; $script:VenueTestPubParkNth = 2 } $log\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 300 -ArtifactStallSec 1\n"
+            "[Threading.Thread]::Sleep(2000)\n"
+            "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + '] OPENED=[' + ($log -join ',') + ']'")
+        self.assertIn("STATE=UNREACHABLE STALL=[exe " + NAMES["exe"] + "] OPENED=[", out, out)
+        self.assertNotIn(",exe", out, out)
 
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
