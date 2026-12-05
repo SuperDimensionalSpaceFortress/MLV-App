@@ -5325,7 +5325,8 @@ function Wait-AttrCudaProcessJobEmpty {
         # r10 (adversary pass 13 A1 / pass 14 A1): the job list reads this same bound again inside ListedPids, after its allocation and right before QueryInformationJobObject
         # r11 (adversary pass 15 A2 on 5f2be8bb): and the root's membership read reads it inside Contains, right before IsProcessInJob (the managed gap after the guard above started
         # that read past the bound); a null answer read past the bound is the deadline, not a root outside the job
-        $jobSpent = [Func[bool]]{ $watch.Elapsed.TotalMilliseconds -ge $WaitMs }
+        # r13 (adversary pass 20 A1 on 53a9e769): a callback a native read calls is spent 100 ms before the bound (the dispatch margin): the callback returns and the native read starts on no clock
+        $jobSpent = [Func[bool]]{ -not (($WaitMs - $watch.Elapsed.TotalMilliseconds) -ge 100.0) }
         $rootRead = @(try { if ($null -ne $RootInJob) { & $RootInJob } else { [AttrCudaWin32.ProcessJobNative3]::Contains($jobHandle, $RootHandle, $jobSpent) } } catch { 'unreadable' })
         if ($rootRead.Count -eq 1 -and $null -eq $rootRead[0] -and $watch.Elapsed.TotalMilliseconds -ge $WaitMs) { return (& $answer $false @() 'deadline-exceeded') }
         if ($rootRead.Count -ne 1 -or -not ($rootRead[0] -is [bool]) -or -not $rootRead[0]) { return (& $answer $false @() 'root-not-in-job') }
@@ -5411,8 +5412,10 @@ function Open-AttrCudaProcessBaselinePins {
     # r1 fix (adversary A2 on 989d3956): a caller that owns an absolute bound passes it (-BudgetMs on its own -Clock, read at each decision); once the bound is spent no further pid is opened and
     # the set is ok=$false (every handle opened so far disposed). A clock read that is not ONE finite number is a spent bound. No -BudgetMs: unbounded (the job, which has no outer bound here).
     # r10 (CoS G7): the bound is read by Test-AttrCudaBudgetSpent alone (a negative or NaN budget is now spent here too, as it is in the snapshot)
+    # r13 (adversary pass 20 A1 on 53a9e769): the natives call this right before each read, and the read starts after it returns on no clock (3999.8 ms sampled, OpenProcess at 4000.1 ms), so it
+    # is spent once less than the 100 ms dispatch margin is left (-NeedMs 100), as the compile and CIM guards are
     $pinBudgetSpent = { if (Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -Unbounded) { return $false }; if ($null -eq $Clock) { return $true }; $read = @(try { & $Clock } catch { $null }); $v = $(if ($read.Count -eq 1) { $read[0] } else { $null })
-        Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -ElapsedMs $v }
+        Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -ElapsedMs $v -NeedMs 100.0 }
     $census = [ordered]@{ pinned = 0; refused = 0; kernel = 0; gone = 0; mismatch = 0; unverified = 0 }
     $pins = @{}
     $opened = [System.Collections.Generic.List[object]]::new()
@@ -5724,7 +5727,8 @@ function Get-AttrCudaProcessTreeSnapshot {
     # next budget check returns the typed unknown); a parent proof never starts after the row's own proof spent the bound. r7 fix 2 (adversary A1 on cebea179): the clock reading exactly
     # -BudgetMs is spent too (the read must be strictly under it; a NaN read or budget is spent as well)
     # r8 (adversary A2 siblings on e3b0392f): the same bound ($snapSpent) is handed to the pin proof, which reads it again right before its probe or reopen
-    $snapSpent = { & $overBudget }
+    # r13 (adversary pass 20 A1 on 53a9e769): spent once less than the 100 ms dispatch margin is left (the pin proof's native read starts after this returns, on no clock)
+    $snapSpent = { if (Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -Unbounded) { return $false }; Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -ElapsedMs (& $budgetElapsed) -NeedMs 100.0 }
     $inBase = { param($BasePid, $BaseTicks, $BaseParent, $AsParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsBound) -or ((-not (& $snapSpent)) -and [bool](Test-AttrCudaBaselinePin -Pins $Pins -ProcessId ([int64]$BasePid) -RowSessionId $rowSession[[int64]$BasePid] -ChildSessionId $rootSession -Continuity:([bool]$AsParent) -Spent $snapSpent).proof)) }
         # (adversary A3 on 36c22ed2; pass 2 A1 on 9a98b537) the CIM query is dispatched only when what is LEFT of the budget (the budget less the time spent since the first statement) still holds its own
         # timeout: a budget under it (a grant read just before the bound, or time already spent in this call) starts no scan
@@ -5895,7 +5899,8 @@ function Wait-AttrCudaProcessTreeGone {
     # pid is recorded 'deadline-exceeded' in $pinFailed and counts as no proof (the row stays a survivor; the scan already ended past the bound, so nothing is confirmed)
     # r7 fix 2 (adversary A1 on cebea179): a clock that reads exactly -WaitMs has no allowance left, so the comparison is -ge (4000.0 -gt 4000 is false and admitted the read)
     # r8 (adversary A2 siblings on e3b0392f): the same bound ($waitSpent) is handed to the pin proof, which reads it again right before its probe or reopen
-    $waitSpent = { [bool]((& $elapsedMs) -ge $WaitMs) }
+    # r13 (adversary pass 20 A1 on 53a9e769): spent once less than the 100 ms dispatch margin is left (a NaN read fails the comparison: spent)
+    $waitSpent = { [bool](-not (($WaitMs - (& $elapsedMs)) -ge 100.0)) }
     $pinProof = { param($ProofPid, $AsParent) if ((& $elapsedMs) -ge $WaitMs) { $pinFailed[[string][int64]$ProofPid] = 'deadline-exceeded'; return $false }; $pt = Test-AttrCudaBaselinePin -Pins $pinsRaw -ProcessId ([int64]$ProofPid) -RowSessionId $rowSession[[int64]$ProofPid] -ChildSessionId $childSession -Continuity:([bool]$AsParent) -Spent $waitSpent; if (-not [bool]$pt.proof) { $pinFailed[[string][int64]$ProofPid] = [string]$pt.reason }; [bool]$pt.proof }
     $skewTicks = 20000000L
     try {

@@ -2743,7 +2743,9 @@ function Wait-VenueBoundedJobEmpty {
     # not one finite number is spent
     # r13 (adversary pass 19 advisory A3 on 8322b174): every read goes through Read-VenueClockMs (a blank or missing read is NaN, never 0 ms), and each comparison is written so NaN fails it
     $readClock = ${function:Read-VenueClockMs}
-    $spent = [Func[bool]]{ try { return (-not ((& $readClock -Clock $Clock) -lt $BoundMs)) } catch { return $true } }.GetNewClosure()
+    # r13 (adversary pass 20 A1 sibling on 53a9e769): Active calls this right before QueryInformationJobObject, which starts after it returns on no clock, so it is spent once less than the
+    # 100 ms dispatch margin is left
+    $spent = [Func[bool]]{ try { return (-not (($BoundMs - (& $readClock -Clock $Clock)) -ge 100.0)) } catch { return $true } }.GetNewClosure()
     while ($true) {
         if (-not ((Read-VenueClockMs -Clock $Clock) -lt $BoundMs)) { return $false }
         $active = [MlvVenueBoundedJob2]::Active($Job, $spent)
