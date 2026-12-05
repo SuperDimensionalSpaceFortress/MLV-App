@@ -811,3 +811,77 @@ TEST(PlaybackAudioStartSession, R3P7A5_TheBarrierWaitsForACommitInProgress)
     ASSERT_TRUE(notedAtBarrier);
     ASSERT_TRUE(stamp.isCurrent(posted));   // a barrier is no stop: the session stays current
 }
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 fix iteration 2, adversary pass 8 A1 on 2235d773: an on-time open, then every lag probe is
+// descheduled for 140 ms right after its device reads. A probe whose clock bracket is wider than the slack cannot say when its
+// reads were taken (the midpoint invented a 70 ms lag): none is used, and the lag is unknown (NaN: the drift check stands down)
+// rather than wrong.
+TEST(PlaybackAudioStartEngine, R3P8A1_AProbeWithAWideBracketInventsNoLag)
+{
+    struct PauseAfterProbeReads : public SimulatedSink
+    {
+        int reads = 0;
+        int pauseFromRead = 1 << 30;
+        double processedMs() override
+        {
+            const double value = SimulatedSink::processedMs();
+            if( ++reads >= pauseFromRead ) advance( 140.0 );
+            return value;
+        }
+    };
+    PauseAfterProbeReads sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    sink.reads = 0;
+    sink.pauseFromRead = 2;   // the handover's own read is clean; every probe after it pauses
+    const StartReport report = engine.sync(100, sink.clock);
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_TRUE(std::isnan(report.contentLagMs) || std::fabs(report.contentLagMs) <= 2.0);
+    ASSERT_TRUE(!(std::fabs(report.contentLagMs) > 2.0));
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 fix iteration 2, adversary pass 8 A5 on 2235d773: the commit holds ONLY the gate open. The
+// volume work for the handover (an unmute, or the timed unmute after the old output) runs before the commit, outside the session
+// lock a stop's invalidate() and the summary barrier wait on.
+TEST(PlaybackAudioStartEngine, R3P8A5_TheVolumeWorkRunsOutsideTheCommit)
+{
+    struct CountsBeforeHandOver : public SimulatedSink
+    {
+        const bool *inCommit = nullptr;
+        int calls = 0;
+        int callsInCommit = 0;
+        double lastQueuedMs = -1.0;
+        void beforeHandOver( double queuedMs ) override
+        {
+            ++calls;
+            lastQueuedMs = queuedMs;
+            if( inCommit && *inCommit ) ++callsInCommit;
+        }
+    };
+    CountsBeforeHandOver sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    engine.sync(100, sink.clock);
+    sink.advance(500.0);
+    engine.stop();
+    sink.advance(20.0);
+    const double queued = sink.servedMs() - sink.processedMs();
+    bool inCommit = false;
+    sink.inCommit = &inCommit;
+    sink.calls = 0;
+    const StartReport report = engine.syncCommit(200, sink.clock, [&]( auto &&openGate ) -> bool
+    {
+        inCommit = true;
+        openGate();
+        inCommit = false;
+        return true;
+    });
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_EQ(1, sink.calls);
+    ASSERT_EQ(0, sink.callsInCommit);
+    ASSERT_NEAR(queued, sink.lastQueuedMs, 1e-9);
+}

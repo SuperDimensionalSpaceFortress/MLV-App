@@ -9,6 +9,7 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/PlaybackAvSyncPolicy.h"
+#include "../../platform/qt/PlaybackAudioGate.h"
 #include "../../platform/qt/PlaybackAudioStartPolicy.h"
 #include "../../platform/qt/PlaybackFpsMeterPolicy.h"
 #include "../../platform/qt/PlaybackNativePaceGuard.h"
@@ -1530,4 +1531,82 @@ TEST( PlaybackAvSyncPolicy, R37_ASynchronousStampIsBoundedByItsPaintReport )
     AV_CHECK( finish.contains( QStringLiteral( "runAvSyncPresentCheck( static_cast<int>( displayFrame ), m_newPosDropMode, avSyncShownMs, avSyncShownFromMs );" ) ),
               "measured from the paint report" );
     AV_CHECK( finish.contains( QStringLiteral( "else if( m_avSyncShown.deferred() )" ) ), "only a real deferral waits" );
+}
+
+/* R38 (r3 fix iteration 2, adversary pass 8 A2 on 2235d773): the clip's audio ends after its last nonzero sample frame (the
+ * reader pads with zeros: one frame here, up to two 1024-sample blocks elsewhere), not a fixed 1024 frames early. Differential
+ * against a brute-force oracle over generated buffers: any channel count, any trailing run of zero frames, a nonzero byte
+ * anywhere in the last real frame. Trailing true digital silence reads as ended too: nothing audible is lost. */
+TEST( PlaybackAvSyncPolicy, R38_TheAudioEndsAfterItsLastNonzeroFrame )
+{
+    // the adversary's input: 50176 frames of 48 kHz stereo 16-bit, the last one padding
+    QByteArray pcm( 50176 * 4, '\0' );
+    for( int i = 0; i < 50175 * 4; i += 2 ) pcm[i] = 1;
+    AV_CHECK( PlaybackAudioGate::audibleFrames( pcm, 4 ) == 50175, "frames=" + fmt( double( PlaybackAudioGate::audibleFrames( pcm, 4 ) ) ) );
+    AV_CHECK( PlaybackAudioGate::audibleFrames( QByteArray( 400, '\0' ), 4 ) == 0, "all zero" );
+    AV_CHECK( PlaybackAudioGate::audibleFrames( QByteArray(), 4 ) == 0, "empty" );
+    AV_CHECK( PlaybackAudioGate::audibleFrames( QByteArray( 7, '\x01' ), 4 ) == 1, "a partial last frame is not a frame" );
+    Lcg rng( 20261205u );
+    for( int trial = 0; trial < 400; ++trial )
+    {
+        const int bytesPerFrame = 2 * ( 1 + static_cast<int>( rng.unit() * 8.0 ) );
+        const int frames = static_cast<int>( rng.unit() * 300.0 );
+        const int zeroTail = static_cast<int>( rng.unit() * 3000.0 ) % ( frames + 1 );
+        QByteArray buf( frames * bytesPerFrame, '\0' );
+        for( int f = 0; f < frames - zeroTail; ++f )
+        {
+            const int at = f * bytesPerFrame + static_cast<int>( rng.unit() * bytesPerFrame ) % bytesPerFrame;
+            if( rng.unit() < 0.7 || f == frames - zeroTail - 1 ) buf[at] = static_cast<char>( 1 + static_cast<int>( rng.unit() * 254.0 ) );
+        }
+        qint64 oracle = 0;   // brute force: the frame after the last one holding any nonzero byte
+        for( int f = 0; f < frames; ++f )
+            for( int b = 0; b < bytesPerFrame; ++b )
+                if( buf[f * bytesPerFrame + b] != '\0' ) oracle = f + 1;
+        AV_CHECK( PlaybackAudioGate::audibleFrames( buf, bytesPerFrame ) == oracle,
+                  "trial " + fmt( trial ) + " frames=" + fmt( frames ) + " bpf=" + fmt( bytesPerFrame ) );
+    }
+    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
+    AV_CHECK( audio.contains( QStringLiteral( "PlaybackAudioGate::audibleFrames( m_content, bytesPerFrame )" ) ), "the sink's end is the last nonzero frame" );
+    AV_CHECK( !audio.contains( QStringLiteral( "kMlvAudioPadFrames" ) ), "no fixed pad" );
+}
+
+/* R39 (r3 fix iteration 2, adversary pass 8 A3 on 2235d773): the timed unmute waits for the old output AND one device period
+ * (Qt 6.10's WASAPI stream moves the ring into the host buffer once a 10 ms period, so 1 ms of old PCM left in the ring is
+ * taken at the next refill, not 1 ms later). */
+TEST( PlaybackAvSyncPolicy, R39_TheUnmuteWaitsAPeriodPastTheOldOutput )
+{
+    AV_CHECK( playback_audio_start::kUnmuteGuardMs >= 10.0, "guard=" + fmt( playback_audio_start::kUnmuteGuardMs ) );
+    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
+    AV_CHECK( audio.contains( QStringLiteral( "std::ceil( queuedMs + playback_audio_start::kUnmuteGuardMs )" ) ), "the guard is in the delay" );
+}
+
+/* R40 (r3 fix iteration 2, adversary pass 8 A4 on 2235d773): an underrun while the gate is open with content left (no PCM
+ * reaches the device) stops the landed sync being a clock until the next handover. */
+TEST( PlaybackAvSyncPolicy, R40_AnUnderrunWithContentLeftIsNoClock )
+{
+    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
+    AV_CHECK( audio.contains( QStringLiteral( "state == QAudio::IdleState && error == QAudio::UnderrunError" ) ), "the underrun is watched" );
+    AV_CHECK( audio.contains( QStringLiteral( "owner->m_sinkStalled.store( true );" ) ), "published" );
+    AV_CHECK( audio.contains( QStringLiteral( "m_owner.m_sinkStalled.store( false );" ) ), "cleared at the handover" );
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    const QString eligibility = bodyBetween( source, QStringLiteral( "playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )" ),
+                                             QStringLiteral( "\n}\n" ) );
+    AV_CHECK( eligibility.contains( QStringLiteral( "if( m_pAudioPlayback->sinkStalled() ) e.audioStarted = false;" ) ), "no clock while stalled" );
+}
+
+/* R41 (r3 fix iteration 2, adversary pass 8 A5 on 2235d773): the smoke end waits at the session barrier only for an awaited
+ * resync (none awaited, as with MLVAPP_PLAYBACK_AV_SYNC=0: Pause never waits on the audio thread); and (advisory pass 8 A6)
+ * a watched ticket is never evicted however many are watched. */
+TEST( PlaybackAvSyncPolicy, R41_TheBarrierOnlyForAnAwaitedResyncAndNoWatchEviction )
+{
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    AV_CHECK( source.contains( QStringLiteral( "if( m_pAudioPlayback && !m_avSyncResyncAwaitTickets.empty() ) m_pAudioPlayback->syncBarrier();" ) ),
+              "a conditional barrier" );
+    using Log = playback_audio_start::SyncOutcomeLog;
+    Log log;
+    log.watch( 1 );
+    log.note( 1, true );
+    for( std::uint64_t t = 2; t <= 65; ++t ) log.watch( t );
+    log.note( 17, true );
+    AV_CHECK( log.outcome( 1 ) == Log::Outcome::Landed, "the 65th watch evicted ticket 1" );
 }

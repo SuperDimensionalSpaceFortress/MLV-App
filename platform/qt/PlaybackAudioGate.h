@@ -34,6 +34,12 @@ public:
 
     bool isSequential() const override { return true; }
 
+    static qint64 audibleFrames( const QByteArray &pcm, int bytesPerFrame )   // r3 p8 RED stub (the old fixed pad)
+    {
+        const qint64 frames = bytesPerFrame > 0 ? pcm.size() / bytesPerFrame : 0;
+        return frames > 1024 ? frames - 1024 : 0;
+    }
+
     /*! Whole frames for \a ms of audio (never negative). */
     qint64 bytesForMs( double ms ) const
     {

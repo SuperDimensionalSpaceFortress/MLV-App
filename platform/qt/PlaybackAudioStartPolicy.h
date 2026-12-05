@@ -157,7 +157,10 @@ public:
         (void)queuedMs;
         handOver( contentMs );
     }
+    virtual void beforeHandOver( double ) {}   // r3 p8 RED stub
 };
+
+inline constexpr double kUnmuteGuardMs = 0.0;   // r3 p8 RED stub
 
 /*! The held-sink state machine. Audio thread only. */
 class StartEngine
