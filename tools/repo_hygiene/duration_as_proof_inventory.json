@@ -2397,6 +2397,26 @@
       ]
     },
     {
+      "path": "tests/pipeline/test_playback_backend_apply.cpp",
+      "anchor": "if ( ! g_fakeWallStepped && g_fakeWallStepAtMs >= 0 && g_fakeSteadyMs >= g_fakeWallStepAtMs )",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 28 A1) fake world for steady_poll::waitSteadyPolled: g_fakeWallStepAtMs >= 0 only says a wall-clock step is scheduled in this sweep point (-1 = none), and the fake steady clock reaching it fires the step. Both are the test's own simulated clock, never a measured duration and never proof that a stage ran; the sweep's proofs are the answered flag, the return instant and the sleep count.",
+      "lines": [
+        736
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_playback_backend_apply.cpp",
+      "anchor": "return g_fakeFinishAtMs >= 0 && g_fakeSteadyMs >= g_fakeFinishAtMs ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 28 A1) fake world: the simulated worker's finished() predicate. g_fakeFinishAtMs >= 0 says the sweep point has a worker that finishes (-1 = never) and the fake steady clock reaching it is the simulated finish; no real duration is read and nothing proves a stage ran.",
+      "lines": [
+        744
+      ]
+    },
+    {
       "path": "tests/pipeline/test_playback_backend_dll_search.cpp",
       "anchor": "ASSERT_EQ ( 0 , llrpGpuPlaybackReconProbeBackend ( \"cuda\" , & ms ) ) ;",
       "class": "not_run_proof_structural",
