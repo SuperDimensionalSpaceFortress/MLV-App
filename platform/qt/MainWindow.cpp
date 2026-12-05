@@ -28445,6 +28445,10 @@ void MainWindow::on_actionPlay_triggered(bool checked)
     else
     {
         //Start Audio
+        // PLAYBACK-AV-SYNC-CONTINUOUS-1 r9 (sol adversary pass 21 A1 on 279b5dfc): every Play starts a new start-report epoch,
+        // whatever Audio Output and Drop Frame are now: a Drop Frame restart later in this Play posts under this Play's epoch,
+        // and a Play with no audio start reports none (never the previous Play's)
+        m_pAudioPlayback->clearStartReport();
         if( ui->actionAudioOutput->isChecked() && playbackConformActive() )
         {
             statusBar()->showMessage( playback_conform::audioMutedStatusText(), 4000 );
@@ -28453,7 +28457,6 @@ void MainWindow::on_actionPlay_triggered(bool checked)
          && ui->actionDropFrameMode->isChecked() )
         {
             requestPlaybackAudioSync();
-            m_pAudioPlayback->clearStartReport();
             // PLAYBACK-STARTUP-WAIT-PREWARM-1 Row A: open the device now, silently and off the GUI thread, while the
             // first frame renders; the first present only resumes it (finishPresentedFrame).
             // PLAYBACK-HFR-CONFORM-DEFAULT-1: not while conform mutes the audio (requestPlaybackAudioSync() left it off).
