@@ -2180,10 +2180,13 @@ class BoundedProbePausedParentTests(unittest.TestCase):
                 self.assertEqual(fn.count(self.START_LINE), 1)
                 fn = fn.replace(self.START_LINE, f"    Start-Sleep -Milliseconds {before_start_ms};" + self.START_LINE[3:])
             helper = self.lift(DRIVER, "Stop-ChildNotStarted") if "function Stop-ChildNotStarted(" in DRIVER.read_text(encoding="utf-8") else ""
+            # r6 (adversary A2 on 0623953d): the log write runs on Invoke-Bounded, so the helper is lifted beside Invoke-Child (harmless on an older driver)
+            helper += self.lift(DRIVER, "Invoke-Bounded")
             script = (self.PRELUDE + f"$pwshExe = [Environment]::ProcessPath; $script:WorkDir = '{psq(tmp)}'; $MaxTotalSec = 600\n" + helper + fn
                       + f"$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + {left_sec}; $until = [DateTime]::UtcNow.AddMilliseconds({until_ms}).ToString('o')\n"
-                      f"try {{ $c = Invoke-Child 'probe' '' @() -CommandText \"{marker_cmd}\"; "
+                      f"$t0 = $script:Sw.Elapsed.TotalSeconds; try {{ $c = Invoke-Child 'probe' '' @() -CommandText \"{marker_cmd}\"; "
                       "$s = 'CHILD started=' + $c.started + ' timedOut=' + $c.timedOut } catch { $s = [string]$_.Exception.Message }\n"
+                      "[Console]::Out.WriteLine('ELAPSED ' + [Math]::Round($script:Sw.Elapsed.TotalSeconds - $t0, 2).ToString([Globalization.CultureInfo]::InvariantCulture))\n"
                       "Start-Sleep -Milliseconds 1500; [Console]::Out.WriteLine('RESULT ' + $s)\n"
                       "if ($c) { [Console]::Out.WriteLine('KILLED ' + $c.killed); [Console]::Out.WriteLine('CAPSTATE ' + $c.capState); [Console]::Out.WriteLine('LOGERROR ' + $c.logError) }\n"
                       "$log = Join-Path $script:WorkDir 'probe.log'; if (Test-Path -LiteralPath $log) { [Console]::Out.WriteLine('LOG ' + @(Get-Content -LiteralPath $log)[0]) }\n"
@@ -2228,13 +2231,20 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         self.assertEqual(result, "CHILD started=True timedOut=True")
         self.assertTrue(ran)
         self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
-        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=exit-seen-past-cap \(code 0, not acted on\)\r?$")
+        # r6 (adversary A2 on 0623953d): the exit is seen past the cap, so no log write starts (it was an unbounded write past the deadline); the label the log
+        # used to carry is the result's capState, which names the unwritten log
+        self.assertRegex(self.last_child_out, self.PAST_CAP_NO_LOG.format(label=r"exit-seen-past-cap \(code 0, not acted on\)"))
+        self.assertNotRegex(self.last_child_out, r"(?m)^LOG ")
+
+    # r6: a child seen past the cap starts no log write; its capState carries the exit label and names the log it did not write
+    PAST_CAP_NO_LOG = r"(?m)^CAPSTATE {label}; the log .*probe\.log could not be written \(not started: [0-9.]+ s of the cap left\)\r?$"
 
     def test_r3_a3_control_a_child_killed_at_the_cap_is_reported_as_killed(self) -> None:
         result, ran = self.child(left_sec=3.5, before_start_ms=4000)
         self.assertEqual(result, "CHILD started=True timedOut=True")
         self.assertRegex(self.last_child_out, r"(?m)^KILLED True\r?$")
-        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=killed-at-cap\r?$")
+        self.assertRegex(self.last_child_out, self.PAST_CAP_NO_LOG.format(label="killed-at-cap"))
+        self.assertNotRegex(self.last_child_out, r"(?m)^LOG ")
 
     def test_r3_a4_a_worker_its_gate_refused_is_a_cap_cut_never_a_share_error(self) -> None:
         # adversary A4 on 45237673: 1.5 s left passes the pre-launch check, the parent pauses 2 s before the launch (the worker starts past the cap and its gate
@@ -2267,7 +2277,7 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         self.assertEqual(result, "CHILD started=True timedOut=True")
         self.assertTrue(ran, "the child ran to its own end")
         self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
-        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=exit-seen-past-cap \(code 0, not acted on\)\r?$")
+        self.assertRegex(self.last_child_out, self.PAST_CAP_NO_LOG.format(label=r"exit-seen-past-cap \(code 0, not acted on\)"))
 
     def test_r3_it2_a6_output_collected_past_the_cap_is_never_the_answer(self) -> None:
         # adversary A6 on 78f0d7b8: the child exits at once inside the cap; the parent pauses 6 s while collecting its output, past the cap. RED on 78f0d7b8: the
@@ -2327,7 +2337,7 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         self.assertEqual(result, "CHILD started=True timedOut=True")
         self.assertTrue(ran, "the child ran to its own end")
         self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
-        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=exit-seen-past-cap \(code 0, not acted on\)\r?$")
+        self.assertRegex(self.last_child_out, self.PAST_CAP_NO_LOG.format(label=r"exit-seen-past-cap \(code 0, not acted on\)"))
 
     def test_r4_a2_output_first_taken_after_the_check_is_never_the_answer(self) -> None:
         # adversary A2 on 21714abc: the child exits at once inside the cap; the past-cap check passes; the parent pauses 6 s before the first .Result access, past
@@ -2341,7 +2351,8 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         # the last clock read is after the write.
         # r5 (adversary A5 on 0a9653bf, the SMB variant): the log is written ONCE; a second write after the deadline was observed is one more unbounded operation
         # past the cap. RED on 0a9653bf: the log was rewritten (LOG exit=exit-seen-past-cap). Fixed: the log keeps the one write, the result names what it holds.
-        result, _ = self.child(left_sec=4.5, at=("    try { [IO.File]::WriteAllText(", "after", 6000))
+        # r6: the write runs on Invoke-Bounded (adversary A2 on 0623953d), so the pause follows that line: the write ended in time, then the cap passed
+        result, _ = self.child(left_sec=4.5, at=(self.LOG_WRITE_LINE, "after", 6000))
         self.assertEqual(result, "CHILD started=True timedOut=True")
         self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
         self.assertRegex(self.last_child_out, r"(?m)^LOG exit=0\r?$")
@@ -2413,13 +2424,15 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         self.assertEqual(result, "CHILD started=True timedOut=True")
         self.assertFalse(ran)
         self.assertRegex(self.last_child_out, r"(?m)^KILLED True\r?$")
-        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE killed-at-cap \(the tree kill reported: a descendant could not be ended; a descendant may outlive it\)\r?$")
+        # r6: killed at the cap, so no log write starts either (adversary A2 on 0623953d); the capState names both
+        self.assertRegex(self.last_child_out, self.PAST_CAP_NO_LOG.format(
+            label=r"killed-at-cap \(the tree kill reported: a descendant could not be ended; a descendant may outlive it\)"))
 
     def test_r4_it1_a7_a_log_rewrite_that_fails_is_named_in_the_result(self) -> None:
         # adversary A7 on 45bbdb76: the first log write crosses the cap (a 6 s stall) and a reader then holds the log. RED on 45bbdb76: the result said past the
         # cap and the log said exit=0, unannounced. Fixed: the result names the log that still says exit=0 (r5, A5 on 0a9653bf: written once, never rewritten).
         hold = ("$script:held = [IO.File]::Open((Join-Path $script:WorkDir \"$Label.log\"), 'Open', 'Read', 'Read'); Start-Sleep -Milliseconds 6000")
-        result, _ = self.child(left_sec=4.5, append_after=("    try { [IO.File]::WriteAllText(", hold))
+        result, _ = self.child(left_sec=4.5, append_after=(self.LOG_WRITE_LINE, hold))
         self.assertEqual(result, "CHILD started=True timedOut=True")
         self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-past-cap \(code 0, not acted on\); the log .*probe\.log was written before the cap was seen to pass and names exit=0")
         self.assertRegex(self.last_child_out, r"(?m)^LOG exit=0\r?$")
@@ -2444,6 +2457,41 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         self.assertTrue(ran)
         self.assertRegex(self.last_child_out, r"(?m)^LOGERROR the log .*probe\.log could not be written \(")
         self.assertRegex(self.last_child_out, r"(?m)^LOG exit=7\r?$")
+
+    # r6 (adversary A2 on 0623953d): the one line of Invoke-Child that writes the child's log, on the bounded worker
+    LOG_WRITE_LINE = "    $lw = Invoke-Bounded {"
+
+    def test_r6_a2_the_log_write_never_holds_the_call_past_the_cap_sweep(self) -> None:
+        # adversary A2 on 0623953d: the child's one log write was a synchronous write with no budget, started even once the cap was seen to pass, so a stalled
+        # SMB -BuildRoot held the call (and the typed exit and the mutex behind it) for as long as the write stalled. The write's stall is swept from 0 to 30 s,
+        # on both sides of what is left of the cap, for a child that answers in time (8 s left) and one killed at the cap (3.5 s left). RED on 0623953d: every
+        # stall longer than what is left delays the return by the whole stall. Fixed: the write is bounded by what is left of the cap (never started under 1 s),
+        # so the call returns by the cap plus the kill and the collection, and a write that did not end in time is named, never claimed.
+        stall_at = "[IO.File]::WriteAllText("
+        bound_margin_sec = 2.5
+        # (cap left, child delay, write stall): in time and well inside the cap, in time near it, past it, far past it; killed with no stall and far past it
+        points = ((8.0, 0, 0), (8.0, 0, 2000), (8.0, 0, 5000), (8.0, 0, 12000), (8.0, 0, 30000), (3.5, 10000, 0), (3.5, 10000, 30000))
+        for left_sec, child_delay_ms, stall_ms in points:
+            with self.subTest(left_sec=left_sec, child_delay_ms=child_delay_ms, stall_ms=stall_ms):
+                result, _ = self.child(left_sec=left_sec, child_delay_ms=child_delay_ms,
+                                       replace=(stall_at, f"Start-Sleep -Milliseconds {stall_ms}; " + stall_at))
+                m = re.search(r"(?m)^ELAPSED ([0-9.]+)\r?$", self.last_child_out)
+                self.assertIsNotNone(m, self.last_child_out)
+                elapsed = float(m.group(1))
+                self.assertLessEqual(elapsed, left_sec + bound_margin_sec, f"the call returned {elapsed} s after it started, past the {left_sec} s cap")
+                if child_delay_ms == 0 and stall_ms <= 5000:
+                    # the write ends inside the cap: the child's in-time exit is used and its log says so
+                    self.assertEqual(result, "CHILD started=True timedOut=False")
+                    self.assertRegex(self.last_child_out, r"(?m)^LOG exit=0\r?$")
+                    self.assertRegex(self.last_child_out, r"(?m)^LOGERROR \r?$")
+                elif child_delay_ms == 0:
+                    # the write did not end inside the cap: past the cap, and the result names the write that did not finish, never a log it holds
+                    self.assertEqual(result, "CHILD started=True timedOut=True")
+                    self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-past-cap \(code 0, not acted on\); the log .*probe\.log could not be written \(no answer in ")
+                    self.assertNotRegex(self.last_child_out, r"(?m)^LOG ")
+                else:
+                    self.assertEqual(result, "CHILD started=True timedOut=True")
+                    self.assertRegex(self.last_child_out, self.PAST_CAP_NO_LOG.format(label="killed-at-cap"))
 
     def test_r5_a2_a_worker_the_pause_left_under_1_s_of_the_cap_starts_no_read(self) -> None:
         # adversary A2 on 0a9653bf: 1.9 s left passes the parent's 1 s pre-launch floor, then the parent pauses 1.2 s before the launch, so the worker starts with

@@ -522,8 +522,13 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
     if ($killError) { $exitLabel = "$exitLabel (the tree kill reported: $killError; a descendant may outlive it)" }
     $logPath = Join-Path $script:WorkDir "$Label.log"
     # r5 (adversary A5 on 0a9653bf, sibling :522): a failed write is never silent, and the result only names what THIS write left in the log
+    # r6 (adversary A2 on 0623953d, siblings :686/:860/:896/:897/:965, the callers that point at this log): the write is a stage operation like any share read
+    # (an SMB -BuildRoot can stall it), so it runs on a worker bounded by what is LEFT of the cap (Invoke-Bounded: under 1 s left it is never started, and a
+    # write still running at the deadline is abandoned and counted). A child seen past the cap therefore leaves no log; its result says so, never a stall.
+    # The worker runspace does not inherit this script's EAP (the $HashByName rule): under its default Continue a failed write came back ok, so it is Stop here.
     $logError = ''
-    try { [IO.File]::WriteAllText($logPath, "exit=$exitLabel`n$out$(if ($err) { "`n--- stderr ---`n$err" })") } catch { $logError = ([string]$_.Exception.Message -replace '\s+', ' ').Trim() }
+    $lw = Invoke-Bounded { param($lp, $lt) $ErrorActionPreference = 'Stop'; [IO.File]::WriteAllText($lp, $lt) } @($logPath, "exit=$exitLabel`n$out$(if ($err) { "`n--- stderr ---`n$err" })") ([Math]::Max(0.0, (Get-NightlyLeftSec)))
+    if (-not $lw.ok) { $logError = ([string]$lw.error -replace '\s+', ' ').Trim() }
     if (-not $timedOut -and (Get-NightlyLeftSec) -le 0.0) {
         # the write stalled past the cap: the exit was not delivered in time, so it is typed past the cap.
         # r5 (adversary A5 on 0a9653bf, siblings :528/:531): the log is NOT written a second time. A second synchronous write once the deadline was observed is one
