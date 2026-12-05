@@ -46,12 +46,15 @@ if (-not (Test-Path $vcvars)) { throw "vcvars64 not found: $vcvars" }
 if ($CudaRoot) {
     if (-not (Test-Path -LiteralPath $CudaRoot -PathType Container)) { throw "-CudaRoot is not a directory: $CudaRoot" }
     $cudaRoot = (Resolve-Path -LiteralPath $CudaRoot).Path
+    # The compiler command goes through an ASCII .cmd file below, which would turn any other
+    # character into '?' and run a different path; refuse it here instead.
+    if ($cudaRoot -match '[^\x20-\x7E]') { throw "-CudaRoot must be a printable-ASCII path (the build .cmd is ASCII): $cudaRoot" }
 } else {
     $cudaRoot = (Get-ChildItem 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA' -Directory |
         Sort-Object Name -Descending | Select-Object -First 1).FullName
 }
 $nvcc = Join-Path $cudaRoot 'bin\nvcc.exe'
-if (-not (Test-Path $nvcc)) { throw "nvcc not found under $cudaRoot" }
+if (-not (Test-Path -LiteralPath $nvcc -PathType Leaf)) { throw "nvcc not found under $cudaRoot" }
 $cudaBin = Join-Path $cudaRoot 'bin'
 
 function Convert-CudaArchitectureToGencode {

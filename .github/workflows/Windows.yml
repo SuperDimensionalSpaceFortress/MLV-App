@@ -26,7 +26,10 @@ jobs:
     # NVIDIA publishes in redistrib_12.6.3.json. nvcc links cudart statically by default, so no
     # cudart64_*.dll ships. The DLL and the MSVC runtime of the compiler that built it go to the
     # build job, which stages the DLL's import closure and refuses a release tree without it.
-    runs-on: windows-latest
+    # windows-2022, not windows-latest: windows-latest is the VS 2026 image, whose MSVC STL
+    # refuses CUDA 12.6 (STL1002); windows-2022 carries VS 2022 17.14 (MSVC 14.44), which
+    # CUDA 12.6 supports and which is what the venue DLL is built against.
+    runs-on: windows-2022
     timeout-minutes: 45
     outputs:
       artifact: ${{ steps.collect.outputs.artifact }}
@@ -123,7 +126,6 @@ jobs:
         name: ${{ steps.collect.outputs.artifact }}
         path: ${{ runner.temp }}\cuda-backend
         if-no-files-found: error
-        retention-days: 7
 
   build:
 
@@ -318,8 +320,10 @@ jobs:
       run: |
            python -m tools.release.windows_cuda_dll_package stage --dll "${{ runner.temp }}\cuda-backend\igpu_recon_cuda.dll" --def "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.def" --out-dir "${{ runner.temp }}\cuda-backend-stage" --runtime-dir "${{ runner.temp }}\cuda-backend\crt"
            if ($LASTEXITCODE -ne 0) { throw "CUDA backend staging failed with exit code $LASTEXITCODE" }
-           foreach ($file in (Get-ChildItem -LiteralPath "${{ runner.temp }}\cuda-backend-stage" -File)) {
-             if (Test-Path -LiteralPath (Join-Path "${{ env.SOURCE_DIR }}\build\release" $file.Name)) { throw "CUDA backend file $($file.Name) would overwrite a file already in the release tree" }
+           $staged = @(Get-ChildItem -LiteralPath "${{ runner.temp }}\cuda-backend-stage" -File)
+           $collisions = @($staged | Where-Object { Test-Path -LiteralPath (Join-Path "${{ env.SOURCE_DIR }}\build\release" $_.Name) })
+           if ($collisions.Count -gt 0) { throw "CUDA backend files would overwrite files already in the release tree: $($collisions.Name -join ', ')" }
+           foreach ($file in $staged) {
              Copy-Item -LiteralPath $file.FullName -Destination "${{ env.SOURCE_DIR }}\build\release"
            }
            Get-Content -LiteralPath "${{ runner.temp }}\cuda-backend\igpu_recon_cuda.arch.json"
