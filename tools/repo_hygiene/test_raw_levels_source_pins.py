@@ -173,6 +173,42 @@ class RawLevelsSourcePins(unittest.TestCase):
         self.assertIn("generation != m_clipOpenGeneration", mark)
         self.assertIn("rawLevelsActionOwner() != owner", mark)
 
+    # ---- r3: adversary pass 3 (f89f0590), GUI / batch wiring findings pinned at the source ----
+    def test_r3_a6_failed_auto_default_receipt_starts_over_from_defaults(self):
+        batch = _read("src", "batch", "BatchRunner.cpp")
+        at = batch.index('"[BATCH] WARNING default receipt failed to parse: %1 (using defaults)\\n"')
+        source_none = batch.index('"[BATCH] RECEIPT source=none (using defaults)\\n"', at)
+        self.assertIn("receipt = ReceiptSettings();", batch[at:source_none])
+
+    def test_r3_a9_headless_look_assist_leaves_levels_alone_with_raw_fix_off(self):
+        body = _function_body(_read("src", "batch", "ReceiptApplier.cpp"),
+                              "static void applyHeadlessRawLevelsAutoFix( ReceiptSettings *receipt,")
+        guard = body.index("if( !receipt->rawFixesEnabled() ) return;")
+        self.assertLess(guard, body.index("headlessAutoCorrectRawBlackLevel( mlvObject )"))
+        self.assertLess(guard, body.index("setMlvBlackLevel( mlvObject, black );"))
+
+    def test_r3_a10_a_later_decision_drops_a_queued_slider_mark(self):
+        source = _read("platform", "qt", "MainWindow.cpp")
+        actions = _function_body(source, "void MainWindow::setupRawLevelsActions()")
+        captured = actions.index("const unsigned long long serial = m_rawLevelsDecisionSerial;")
+        check = actions.index("if( serial != m_rawLevelsDecisionSerial ) return;")
+        mark = actions.index("markRawLevelsSourceForAction( rawlevels::SourceUser, owner, generation );")
+        self.assertLess(captured, check)
+        self.assertLess(check, mark)
+        # every explicit decision bumps the serial BEFORE any early return, so a no-op decision still supersedes
+        for signature in (
+            "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)",
+            "void MainWindow::markActiveRawLevelsSource( int source )",
+            "void MainWindow::autoFixRawLevelsForRows( const QList<int> &rows )",
+            "void MainWindow::revertRawLevelsForRows( const QList<int> &rows )",
+        ):
+            body = _function_body(source, signature)
+            bump = body.index("++m_rawLevelsDecisionSerial;")
+            self.assertLess(bump, body.index("return"), signature)
+        for handler in ("void MainWindow::on_horizontalSliderRawWhite_doubleClicked()",
+                        "void MainWindow::on_horizontalSliderRawBlack_doubleClicked()"):
+            self.assertIn("markActiveRawLevelsSource(", _function_body(source, handler), handler)
+
     def test_look_assist_raw_levels_log_format_is_unchanged(self):
         # tools/repo_hygiene/test_compare_look_assist_apply.py parses look_assist.apply.raw_levels
         source = _read("platform", "qt", "MainWindow.cpp")

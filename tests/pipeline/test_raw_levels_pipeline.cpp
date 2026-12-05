@@ -313,3 +313,37 @@ TEST(RawLevelsPipeline, P7_NoRawLevelsValidateMeansNoMeasurement)
     ASSERT_EQ( -1, receipt.rawBlack() );
     ASSERT_EQ( -1, receipt.rawWhite() );
 }
+
+// r3 (adversary f89f0590 A9, Raw Fix off half): with Raw Fix OFF the GUI renders the header pair whatever Look Assist puts
+// on the sliders, so headless Look Assist leaves the runtime levels (and the receipt's) at the header too, even when the
+// header black is out of the range its auto-correction accepts.
+TEST(RawLevelsPipeline, R3A9_RawFixOffLookAssistLeavesTheHeaderLevels)
+{
+    qunsetenv( "MLVAPP_NO_LOOK_ASSIST" );
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    mlvObject_t *video = fixture.video();
+    const int headerWhite = getMlvOriginalWhiteLevel( video );
+    const int factor = rawlevels::levelScale( getMlvBitdepth( video ) );
+    const int outOfRangeBlack = 2300 / factor;   // above the 2200 the auto-correction accepts
+    rewriteHeader( video, outOfRangeBlack, headerWhite, false );
+    ReceiptSettings &receipt = fixture.receipt();
+    receipt.setRawFixesEnabled( false );
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), &policy );
+    ASSERT_EQ( outOfRangeBlack, static_cast<int>( getMlvBlackLevel( video ) ) );
+    const int receiptBlackBefore = receipt.rawBlack();
+    const int receiptWhiteBefore = receipt.rawWhite();
+
+    receipt.setLookAssistEnabled( true );
+    receipt.setLookAssistBaselineValid( false );
+    ReceiptApplier::applyHeadlessLookAssist( &receipt, video, fixture.processing(), 0 );
+    std::printf( "[raw-levels] R3A9 header=%d/%d in effect=%d/%d receipt=%d/%d\n", outOfRangeBlack, headerWhite,
+                 static_cast<int>( getMlvBlackLevel( video ) ), static_cast<int>( getMlvWhiteLevel( video ) ),
+                 receipt.rawBlack(), receipt.rawWhite() );
+    ASSERT_EQ( outOfRangeBlack, static_cast<int>( getMlvBlackLevel( video ) ) );
+    ASSERT_EQ( headerWhite, static_cast<int>( getMlvWhiteLevel( video ) ) );
+    ASSERT_EQ( receiptBlackBefore, receipt.rawBlack() );
+    ASSERT_EQ( receiptWhiteBefore, receipt.rawWhite() );
+}
