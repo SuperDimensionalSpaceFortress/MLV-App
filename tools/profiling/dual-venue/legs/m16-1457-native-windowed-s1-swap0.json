@@ -15,14 +15,16 @@
       "cuda": [
         { "metric": "lookAssistForced", "op": "eq", "value": true },
         { "metric": "gpuFramesTotal", "op": "gt", "value": 0 },
-        { "metric": "lookFlavorReported", "op": "eq", "value": "cinematic" }
+        { "metric": "lookFlavorReported", "op": "eq", "value": "cinematic" },
+        { "metric": "swapIntervalApplied", "op": "eq", "value": 0 }
       ]
     },
     "supplementary": {
       "cuda": [
         { "metric": "lookAssistForced", "op": "eq", "value": true },
         { "metric": "gpuFramesTotal", "op": "gt", "value": 0 },
-        { "metric": "lookFlavorReported", "op": "eq", "value": "cinematic" }
+        { "metric": "lookFlavorReported", "op": "eq", "value": "cinematic" },
+        { "metric": "swapIntervalApplied", "op": "eq", "value": 0 }
       ]
     }
   }

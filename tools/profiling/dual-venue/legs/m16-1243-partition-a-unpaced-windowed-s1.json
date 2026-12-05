@@ -56,6 +56,11 @@
           "metric": "appAffinityObserved",
           "op": "eq",
           "value": "0xFFFFF"
+        },
+        {
+          "metric": "swapIntervalApplied",
+          "op": "eq",
+          "value": 0
         }
       ],
       "cpu": [
@@ -107,6 +112,11 @@
           "metric": "appAffinityObserved",
           "op": "eq",
           "value": "0xFFFFF"
+        },
+        {
+          "metric": "swapIntervalApplied",
+          "op": "eq",
+          "value": 0
         }
       ],
       "cpu": [
