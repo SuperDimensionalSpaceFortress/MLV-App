@@ -2,6 +2,7 @@
 #include "BatchContext.h"
 #include "BatchLogger.h"
 #include "LookAssistAnalysis.h"
+#include "RawLevelsValidator.h"
 #include "ReceiptGradeMapping.h"
 #include "ReceiptSafety.h"
 
@@ -26,25 +27,12 @@ using namespace lookassist;
 
 static uint16_t headlessAutoCorrectRawBlackLevel( mlvObject_t *mlvObject )
 {
-    int factor = 1;
-    switch( getMlvBitdepth( mlvObject ) )
-    {
-        case 10: factor = 16;
-            break;
-        case 12: factor = 4;
-            break;
-        default:
-            break;
-    }
+    const int factor = rawlevels::levelScale( getMlvBitdepth( mlvObject ) );
     if( getMlvOriginalBlackLevel( mlvObject ) >= (1700 / factor)
      && getMlvOriginalBlackLevel( mlvObject ) <= (2200 / factor) )
         return getMlvOriginalBlackLevel( mlvObject );
 
-    if( getMlvCameraModel( mlvObject ) == 0x80000218
-     || getMlvCameraModel( mlvObject ) == 0x80000261 )
-        return 1792 / factor;
-
-    return 2048 / factor;
+    return static_cast<uint16_t>( rawlevels::canonicalBlack( getMlvCameraModel( mlvObject ), getMlvBitdepth( mlvObject ) ) );
 }
 
 static bool headlessDualIsoEnabled( ReceiptSettings *receipt, mlvObject_t *mlvObject )
@@ -69,7 +57,7 @@ static uint16_t headlessAutoCorrectRawWhiteLevel( ReceiptSettings *receipt, mlvO
     const bool restrictedLossless =
         ( mlvObject->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 )
         && originalWhite > 0
-        && originalWhite < 15000;
+        && originalWhite * rawlevels::levelScale( getMlvBitdepth( mlvObject ) ) < 15000;   // 14-bit equivalent, as llrawproc (A5)
 
     if( restrictedLossless && headlessDualIsoEnabled( receipt, mlvObject ) )
     {
@@ -84,11 +72,13 @@ static uint16_t headlessRestrictedLosslessDualIsoOutputWhiteLevel( ReceiptSettin
 {
     if( !mlvObject ) return 0;
 
-    const int originalWhite = getMlvOriginalWhiteLevel( mlvObject );
+    /* RAW-LEVELS-AUTO-DETECT-1: the white in effect (RAWI current), not the header's, so a validated / hand-set white
+     * on a clip whose header white is wrong decides restricted lossless the way llrawproc does (raw_info.white_level). */
+    const int originalWhite = getMlvWhiteLevel( mlvObject );
     const bool restrictedLossless =
         ( mlvObject->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 )
         && originalWhite > 0
-        && originalWhite < 15000;
+        && originalWhite * rawlevels::levelScale( getMlvBitdepth( mlvObject ) ) < 15000;   // 14-bit equivalent, as llrawproc (A5)
 
     if( !restrictedLossless || !headlessDualIsoEnabled( receipt, mlvObject ) )
         return static_cast<uint16_t>( qBound( 0, originalWhite, 65535 ) );
@@ -190,8 +180,12 @@ static void restoreHeadlessLookAssistBaseline( ReceiptSettings *receipt )
     receipt->setVibrance( receipt->lookAssistBaselineVibrance() );
     receipt->setShadows( receipt->lookAssistBaselineShadows() );
     receipt->setHighlights( receipt->lookAssistBaselineHighlights() );
-    receipt->setRawBlack( receipt->lookAssistBaselineRawBlack() );
-    receipt->setRawWhite( receipt->lookAssistBaselineRawWhite() );
+    /* RAW-LEVELS-AUTO-DETECT-1: levels with a provenance (auto / user / header pinned / pasted) are not Look Assist's */
+    if( !rawlevels::sourceOwnsLevels( receipt->rawLevelsSource() ) )
+    {
+        receipt->setRawBlack( receipt->lookAssistBaselineRawBlack() );
+        receipt->setRawWhite( receipt->lookAssistBaselineRawWhite() );
+    }
     receipt->setChromaSmooth( qBound( 0, receipt->lookAssistBaselineChromaSmooth(), 3 ) );
     restoreHeadlessLookAssistGradationCurve( receipt );
 }
@@ -201,6 +195,11 @@ static void applyHeadlessRawLevelsAutoFix( ReceiptSettings *receipt,
                                            processingObject_t *processingObject )
 {
     if( !receipt || !mlvObject || !processingObject ) return;
+    /* RAW-LEVELS-AUTO-DETECT-1: the validator (or the user) decided these levels; Look Assist leaves them alone. */
+    if( rawlevels::sourceOwnsLevels( receipt->rawLevelsSource() ) ) return;
+    /* r2 pass 3 A9 (f89f0590): with Raw Fix OFF the GUI renders the header pair whatever Look Assist puts on the sliders
+     * (on_horizontalSliderRaw*_valueChanged), so batch leaves the runtime levels at the header too. */
+    if( !receipt->rawFixesEnabled() ) return;
 
     const uint16_t black = headlessAutoCorrectRawBlackLevel( mlvObject );
     const uint16_t white = headlessAutoCorrectRawWhiteLevel( receipt, mlvObject );
@@ -334,7 +333,8 @@ void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
 
 void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
                                  mlvObject_t *mlvObject,
-                                 processingObject_t *processingObject)
+                                 processingObject_t *processingObject,
+                                 const rawlevels::Policy *rawLevels)
 {
     /* sol r3 A7: values outside a GUI slider's range grade as the slider's end, as in the GUI. */
     clampToGuiRanges( receipt );
@@ -400,6 +400,14 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     /* ==== Dual ISO — complex logic faithfully extracted from setSliders() ==== */
 
     receiptSanitizeClipLocalDualIsoState( receipt, mlvObject );
+
+    /* RAW-LEVELS-AUTO-DETECT-1: validate-and-fix the RAW levels into the receipt (the same resolver setSliders calls,
+     * right after the same sanitizer). nullptr = no validation (tests, perf and other callers are unchanged). */
+    if( rawLevels )
+    {
+        const rawlevels::Resolution resolution = rawlevels::resolveReceiptRawLevels( receipt, mlvObject, *rawLevels );
+        BatchLogger::out( QStringLiteral( "[BATCH] RAW_LEVELS %1\n" ).arg( rawlevels::formatRawLevelsFields( resolution ) ) );
+    }
 
     /* Step 1: Resolve dualIsoForced (-1 = uninitialized) */
     if( receipt->dualIsoForced() == -1 )
@@ -600,13 +608,21 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     }
 
     /* ---- Raw black / white levels ----
-     * -1 = use file defaults (do not override). */
-    if( receipt->rawWhite() != -1 )
+     * -1 = use file defaults (do not override).
+     * RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A11): with Raw Fix OFF the GUI's level handlers apply the header
+     * (getMlvOriginal*Level) whatever the receipt holds; batch applies the same pair, so an auto-corrected receipt
+     * saved with Raw Fix off renders the same levels in both. */
+    const bool rawFixOff = !receipt->rawFixesEnabled();
+    const int receiptRawBlackX10 = ( rawFixOff && receipt->rawBlack() != -1 ) ? getMlvOriginalBlackLevel( mlvObject ) * 10
+                                                                              : receipt->rawBlack();
+    const int receiptRawWhite = ( rawFixOff && receipt->rawWhite() != -1 ) ? getMlvOriginalWhiteLevel( mlvObject )
+                                                                           : receipt->rawWhite();
+    if( receiptRawWhite != -1 )
     {
-        int wl = receipt->rawWhite();
+        int wl = receiptRawWhite;
         /* Clamp: white must be above black */
-        int bl = (receipt->rawBlack() != -1) ? (int)(receipt->rawBlack() / 10.0)
-                                             : getMlvBlackLevel( mlvObject );
+        int bl = (receiptRawBlackX10 != -1) ? (int)(receiptRawBlackX10 / 10.0)
+                                            : getMlvBlackLevel( mlvObject );
         if( wl <= bl + 1 ) wl = bl + 2;
 
         setMlvWhiteLevel( mlvObject, wl );
@@ -615,9 +631,9 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         llrpResetBpmStatus( mlvObject );
     }
 
-    if( receipt->rawBlack() != -1 )
+    if( receiptRawBlackX10 != -1 )
     {
-        double rawBlack = receipt->rawBlack() / 10.0;
+        double rawBlack = receiptRawBlackX10 / 10.0;
         /* Clamp: black must be below white */
         if( rawBlack >= getMlvWhiteLevel( mlvObject ) - 1 )
             rawBlack = getMlvWhiteLevel( mlvObject ) - 2;
@@ -627,6 +643,10 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         llrpResetFpmStatus( mlvObject );
         llrpResetBpmStatus( mlvObject );
     }
+    /* RAW-LEVELS-AUTO-DETECT-1: the DNG black / white llrawproc publishes are re-derived from the levels just set
+     * (the dual-ISO step above reset them from the header's). */
+    if( receiptRawWhite != -1 || receiptRawBlackX10 != -1 )
+        llrpResetDngBWLevels( mlvObject );
 
     /* ---- AgX tonemap ----
      * Phase E7: previously the AgX gate in processing_can_use_basic_matrix_fast_path
@@ -1051,7 +1071,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     if( canAnalyzeProcessedColor
      && receipt->chromaSmooth() == 0
      && headlessRestrictedLosslessDualIsoOutputWhiteLevel( receipt, mlvObject )
-        > getMlvOriginalWhiteLevel( mlvObject ) )
+        > getMlvWhiteLevel( mlvObject ) )
     {
         receipt->setChromaSmooth( 1 );
         llrpSetChromaSmoothMode( mlvObject, 1 );

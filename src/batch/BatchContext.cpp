@@ -35,6 +35,10 @@ bool BatchContext::useDefaultReceipt() { return s_useDefaultReceipt; }
 void BatchContext::setResumeEnabled(bool enabled) { s_resumeEnabled = enabled; }
 bool BatchContext::resumeEnabled() { return s_resumeEnabled; }
 
+bool BatchContext::s_rawLevelsValidate = true;
+void BatchContext::setRawLevelsValidate(bool enabled) { s_rawLevelsValidate = enabled; }
+bool BatchContext::rawLevelsValidate() { return s_rawLevelsValidate; }
+
 void BatchContext::setMaxFrames(uint32_t frames) { s_maxFrames = frames; }
 uint32_t BatchContext::maxFrames() { return s_maxFrames; }
 

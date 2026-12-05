@@ -325,6 +325,7 @@ SOURCES += \
     ../../src/batch/BatchJob.cpp \
     ../../src/batch/ReceiptLoader.cpp \
     ../../src/batch/ReceiptApplier.cpp \
+    ../../src/batch/RawLevelsValidator.cpp \
     ../../src/batch/ReceiptGradeApplier.cpp \
     ../../src/batch/LookAssistAnalysis.cpp \
     FullscreenControlBar.cpp
@@ -415,6 +416,7 @@ HEADERS += MainWindow.h \
            PlaybackSlotRelease.h \
            PlaybackSwapInterval.h \
            LookLabelPolicy.h \
+           RawLevelsAutoButton.h \
            ViewerIdlePolicy.h \
            ViewerCursorSurfaces.h \
            ViewerMouseRetrievalHook.h \
@@ -594,6 +596,8 @@ HEADERS += MainWindow.h \
     ../../src/batch/BatchResume.h \
     ../../src/batch/ReceiptLoader.h \
     ../../src/batch/ReceiptApplier.h \
+    ../../src/batch/RawLevelsValidator.h \
+    ../../src/batch/RawLevelsReceiptXml.h \
     ../../src/batch/ReceiptGradeApplier.h \
     ../../src/batch/ReceiptGradeMapping.h \
     ../../src/batch/ReceiptXmlWalk.h \

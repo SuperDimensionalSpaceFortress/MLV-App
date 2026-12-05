@@ -6,6 +6,7 @@
  */
 
 #include "SessionModel.h"
+#include "../../src/batch/RawLevelsValidator.h"
 #include <QColor>
 #include <QDebug>
 #include <QFile>
@@ -35,7 +36,14 @@ QVariant SessionModel::data(const QModelIndex &index, int role) const
     }
     if( role == Qt::ToolTipRole )
     {
-        if( index.column() == 0 ) return m_dataBase.at( index.row() )->getPath();
+        if( index.column() == 0 )
+        {
+            // RAW-LEVELS-AUTO-DETECT-1: the RAW levels badge ("levels corrected: ..." / "levels unverified: ..." /
+            // "hand-set; data suggests ...") under the path, when there is one.
+            const QString levels = rawlevels::tooltipText( m_dataBase.at( index.row() )->getReceipt() );
+            if( levels.isEmpty() ) return m_dataBase.at( index.row() )->getPath();
+            return m_dataBase.at( index.row() )->getPath() + QStringLiteral( "\n" ) + levels;
+        }
         else return m_dataBase.at( index.row() )->getElement( index.column() );
     }
     if( role == Qt::DecorationRole && index.column() == 0 )

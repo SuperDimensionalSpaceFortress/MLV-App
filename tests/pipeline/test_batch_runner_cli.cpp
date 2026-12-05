@@ -1158,6 +1158,109 @@ TEST(BatchRunnerCli, ResumeSweepsAHiddenDeadPartial)
     ASSERT_TRUE(readText(logPath).contains(QStringLiteral(" partialsRemoved=1")));
 }
 
+namespace {
+/* The WhiteLevel tag (50717) of a DNG's IFD0, where dng.c writes it; -1 when absent or unreadable. */
+long long dngWhiteLevel(const QString &path)
+{
+    QFile f(path);
+    if( !f.open(QIODevice::ReadOnly) ) return -1;
+    const QByteArray b = f.read(1 << 16);
+    if( b.size() < 8 ) return -1;
+    const bool le = b.at(0) == 'I';
+    const unsigned char *p = reinterpret_cast<const unsigned char *>(b.constData());
+    auto u16 = [&](long long o) -> long long {
+        if( o < 0 || o + 2 > b.size() ) return -1;
+        return le ? (p[o] | (p[o + 1] << 8)) : ((p[o] << 8) | p[o + 1]);
+    };
+    auto u32 = [&](long long o) -> long long {
+        if( o < 0 || o + 4 > b.size() ) return -1;
+        const unsigned long long v = le
+            ? (p[o] | (p[o + 1] << 8) | (p[o + 2] << 16) | (static_cast<unsigned long long>(p[o + 3]) << 24))
+            : ((static_cast<unsigned long long>(p[o]) << 24) | (p[o + 1] << 16) | (p[o + 2] << 8) | p[o + 3]);
+        return static_cast<long long>(v);
+    };
+    const long long ifd = u32(4);
+    const long long n = u16(ifd);
+    for( long long i = 0; i < n; ++i )
+    {
+        const long long e = ifd + 2 + 12 * i;
+        if( u16(e) != 50717 ) continue;
+        return u16(e + 2) == 3 ? u16(e + 8) : u32(e + 8);
+    }
+    return -1;
+}
+
+/* The fixture receipt with hand-set RAW levels (source 2 = User): black 2048 (in tenths) and the given white. */
+bool writeLevelsReceipt(const QString &path, int white)
+{
+    QByteArray text;
+    {
+        QFile base(tinyReceipt());
+        if( !base.open(QIODevice::ReadOnly) ) return false;
+        text = base.readAll();
+    }
+    if( !text.contains("<rawBlack>20470</rawBlack>") || !text.contains("<rawWhite>2840</rawWhite>") ) return false;
+    text.replace("<rawBlack>20470</rawBlack>", "<rawBlack>20480</rawBlack>");
+    text.replace("<rawWhite>2840</rawWhite>", "<rawWhite>" + QByteArray::number(white) + "</rawWhite>");
+    text.replace("</receipt>", "    <rawLevelsSource>2</rawLevelsSource>\n</receipt>");
+    QFile f(path);
+    if( !f.open(QIODevice::WriteOnly) ) return false;
+    return f.write(text) == text.size();
+}
+}
+
+/* RAW-LEVELS-AUTO-DETECT-1 r5 (Grok G4 / adversary 877fb79e A4): a --resume attempt whose RAW levels differ from the
+ * attempt that wrote the existing frames exports the whole range again, so the sequence never mixes two white levels:
+ * every DNG carries the same WhiteLevel, and it is the second attempt's. */
+TEST(BatchRunnerCli, R5G4_AResumeUnderOtherLevelsNeverMixesTwoWhiteLevels)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString first = QDir(dir.path()).filePath(QStringLiteral("first.marxml"));
+    const QString second = QDir(dir.path()).filePath(QStringLiteral("second.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(first, 6000));
+    ASSERT_TRUE(writeLevelsReceipt(second, 5000));
+
+    {
+        BatchCliScope scope(QDir(dir.path()).filePath(QStringLiteral("first.log")));
+        BatchContext::setResumeEnabled(true);
+        BatchContext::setMaxFrames(3);
+        BatchContext::setReceiptPath(first);
+        ASSERT_EQ(0, BatchRunner::run(clip, out));
+    }
+    QStringList names = QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_TRUE(names.size() >= 2);
+    const long long firstWhite = dngWhiteLevel(QDir(folder).filePath(names.first()));
+    ASSERT_TRUE(firstWhite > 0);
+    /* an interrupted attempt: the last frame is missing, so --resume would credit the frames before it */
+    ASSERT_TRUE(QFile::remove(QDir(folder).filePath(names.last())));
+
+    const QString secondLog = QDir(dir.path()).filePath(QStringLiteral("second.log"));
+    {
+        BatchCliScope scope(secondLog);
+        BatchContext::setResumeEnabled(true);
+        BatchContext::setMaxFrames(3);
+        BatchContext::setReceiptPath(second);
+        ASSERT_EQ(0, BatchRunner::run(clip, out));
+    }
+    names = QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_TRUE(names.size() >= 2);
+    QList<long long> whites;
+    for( const QString &name : names )
+    {
+        const long long w = dngWhiteLevel(QDir(folder).filePath(name));
+        std::printf("[raw-levels] R5G4 %s white=%lld (first attempt %lld)\n", name.toUtf8().constData(), w, firstWhite);
+        if( !whites.contains(w) ) whites << w;
+    }
+    ASSERT_EQ(1, whites.size());
+    ASSERT_TRUE(whites.first() != firstWhite);
+    ASSERT_TRUE(readText(secondLog).contains(QStringLiteral(" levels_changed=differs")));
+}
+
 /* adversary e542ecc0 A4: QCommandLineParser takes "-o=<path>", "-o<path>" and "-i=<path>" as --output / --input, so
  * the --job guard refuses those spellings too (exit 2); a short option that is not -i/-o (-r=) is left to the parser. */
 TEST(BatchRunnerCli, AJobWithAShortInputOrOutputSpellingIsRefused)

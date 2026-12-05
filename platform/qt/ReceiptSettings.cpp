@@ -110,6 +110,14 @@ ReceiptSettings::ReceiptSettings()
     m_agx = true;
     m_rawWhite = -1;
     m_rawBlack = -1;
+    m_rawLevelsSource = 0;
+    m_rawLevelsHeaderBlack = -1;
+    m_rawLevelsHeaderWhite = -1;
+    m_rawLevelsMeasuredBlack = -1;
+    m_rawLevelsMeasuredWhite = -1;
+    m_rawLevelsVerdict = QString( "" );
+    m_rawLevelsValidatorVersion = 0;
+    m_rawLevelsClipKey = QString( "" );
     m_lookAssistEnabled = true;
     m_lookAssistFlavor = QString( "" );
     m_lookAssistBaselineValid = false;

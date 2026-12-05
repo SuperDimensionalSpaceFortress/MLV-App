@@ -37,6 +37,10 @@ public:
     static void setMaxFrames(uint32_t frames);
     static uint32_t maxFrames();
 
+    /* RAW-LEVELS-AUTO-DETECT-1: validate-and-fix RAW levels at clip import (default on; --no-raw-levels-validate). */
+    static void setRawLevelsValidate(bool enabled);
+    static bool rawLevelsValidate();
+
     static void setCdngCodecOffset(int offset);
     static int cdngCodecOffset();
 
@@ -64,6 +68,7 @@ private:
     static bool s_useDefaultReceipt;
     static bool s_resumeEnabled;
     static uint32_t s_maxFrames;
+    static bool s_rawLevelsValidate;
     static int s_cdngCodecOffset;
     static BatchExportFormatRequest s_exportFormatRequest;
     static BatchRenderedVideoRenderSettings s_renderedVideoRenderSettings;

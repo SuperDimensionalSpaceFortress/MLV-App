@@ -1,6 +1,7 @@
 #include "ReceiptLoader.h"
 #include "BatchLogger.h"
 #include "ReceiptXmlWalk.h"
+#include "RawLevelsReceiptXml.h"
 
 #include "../../platform/qt/ReceiptSettings.h"
 
@@ -586,6 +587,10 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
         else if( Rxml->isStartElement() && Rxml->name() == QString( "darkFrameEnabled" ) )
         {
             receipt->setDarkFrameEnabled( Rxml->readElementText().toInt() );
+            Rxml->readNext();
+        }
+        else if( rawlevels::readReceiptXmlElement( Rxml, receipt ) )
+        {
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "rawBlack" ) )
