@@ -2706,6 +2706,10 @@ def _hub_host_code_mentions() -> dict[str, set[str]]:
             if rel == "tools/repo_hygiene/test_hub_vm_no_local_playback.py":
                 continue
             text = _hub_host_census_read(path, rel)
+            if path.suffix.lower() in _C_FAMILY_SUFFIXES:
+                # r11 (adversary pass 23 advisory A3): translation phase 2 deletes every backslash-newline before tokens exist, so a
+                # splice can split a host name ("VIRTUAL-\ + TEN"); the census reads the spliced logical lines.
+                text = re.sub(r"\\\r?\n", "", text)
             in_block = False
             for ln in text.splitlines():
                 skip = _hub_host_census_comment_line(ln, path.suffix, in_block)
@@ -2858,8 +2862,12 @@ class HubHostListCopyCensusTests(unittest.TestCase):
                 if rel == "tools/repo_hygiene/test_hub_vm_no_local_playback.py":
                     continue
                 text = _hub_host_census_read(path, rel)  # r4: an unreadable candidate fails the census
-                # r11 (A6 sibling): read logical lines; a C backslash-newline or a PowerShell backtick-newline continues the line.
-                text = re.sub(r"\\\r?\n" if path.suffix.lower() in _C_FAMILY_SUFFIXES else r"`\r?\n", " ", text)
+                # r11 (A6 sibling): read logical lines; a C backslash-newline is deleted (translation phase 2, which can join an
+                # identifier: adversary pass 23 advisory A3) and a PowerShell backtick-newline continues the line as whitespace.
+                if path.suffix.lower() in _C_FAMILY_SUFFIXES:
+                    text = re.sub(r"\\\r?\n", "", text)
+                else:
+                    text = re.sub(r"`\r?\n", " ", text)
                 for marker in HUB_HOST_LIST_COPY_MARKERS:
                     for ln in text.splitlines():
                         if marker in ln and ("= @(" in ln or "= {" in ln):
@@ -2889,6 +2897,9 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         text = LINT_PS1.read_text(encoding="utf-8")
         names = re.search(r"^\s*HostNames\s*=\s*@\((.*?)\)\s*$", text, re.MULTILINE)
         self.assertIsNotNone(names, "HostNames not found in the lint")
+        # r11 (adversary pass 23 advisory A2): every member is a single-quoted literal; any other member (double-quoted, a variable)
+        # would be invisible to the extraction below, so it fails here.
+        self.assertRegex(names.group(1), r"\A\s*'[^']+'(?:\s*,\s*'[^']+')*\s*\Z", "HostNames holds a member that is not a single-quoted literal")
         listed = re.findall(r"'([^']+)'", names.group(1))
         marker = re.search(r'^\s*\$hostMarker\s*=\s*"(.*)"\s*$', text, re.MULTILINE)
         self.assertIsNotNone(marker, "$hostMarker not found in the lint")
@@ -3098,6 +3109,61 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         wrong = [(rel, files[rel], sorted(got.get(rel, set())), sorted(want[rel])) for rel in want if got.get(rel, set()) != want[rel]]
         self.assertEqual([], wrong[:10], f"{len(wrong)} of {len(want)} disagree with the phase-2 oracle (file, text, census, oracle)")
 
+    def test_red_r11b_a_non_single_quoted_member_fails_the_host_pin(self):
+        # r11 (adversary pass 23 advisory A2 on 81bead0c): the pin read HostNames members with '([^']+)', so a double-quoted extra
+        # member ("pcmini4") was ignored and the closed-set equality still passed. Every member must be single-quoted.
+        real = LINT_PS1.read_text(encoding="utf-8")
+        names_line = re.search(r"^\s*HostNames\s*=\s*@\(.*?\)\s*$", real, re.MULTILINE).group(0)
+        at = names_line.rindex(")")
+        pin = "test_the_lint_host_names_and_host_marker_name_every_hub_host"
+        for extra in ('"pcmini4"', '"pc-mini1"', "$extraHost", "('pcmini4')"):
+            with self.subTest(extra=extra):
+                text = real.replace(names_line, names_line[:at] + ", " + extra + names_line[at:], 1)
+                self.assertNotEqual(real, text)
+                result = self._run_census_test(pin, lint_text=text)
+                self.assertTrue(result.failures or result.errors, f"HostNames gained {extra} and the host pin passed")
+
+    def test_red_r11b_a_non_literal_member_fails_the_header_and_launcher_pins(self):
+        # r11 (adversary pass 23 advisory A2 siblings): the header and launcher pins extracted quoted members the same way, so an extra
+        # member that is not a literal of that quote kind was ignored there too.
+        header = GUARD_HEADER.read_text(encoding="utf-8")
+        cases = []
+        for extra in ("kExtraHost", "'P'"):
+            cases.append(("header", header.replace('"PC-MINI3" };', f'"PC-MINI3", {extra} }};', 1)))
+        tmp = Path(tempfile.mkdtemp(prefix="hub-launchers-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        first = GUARDED_LAUNCHERS[0]
+        for name in GUARDED_LAUNCHERS:
+            (tmp / name).write_text((PROFILING / name).read_text(encoding="utf-8"), encoding="utf-8")
+        for extra in ('"PC-MINI1"', "$extraHost"):
+            text = (PROFILING / first).read_text(encoding="utf-8").replace("'PC-MINI3')", f"'PC-MINI3', {extra})", 1)
+            cases.append(("launcher", text))
+        for k, (kind, text) in enumerate(cases):
+            with self.subTest(kind=kind, row=k):
+                self.assertNotEqual(header if kind == "header" else (PROFILING / first).read_text(encoding="utf-8"), text, "no mutation")
+                result = unittest.TestResult()
+                if kind == "header":
+                    fake = mock.Mock(**{"read_text.return_value": text})
+                    with mock.patch.object(sys.modules[__name__], "GUARD_HEADER", fake):
+                        CopiesArePinnedToTheFileTests("test_cpp_header_constants_equal_the_file").run(result)
+                else:
+                    (tmp / first).write_text(text, encoding="utf-8")
+                    with mock.patch.object(sys.modules[__name__], "PROFILING", tmp):
+                        CopiesArePinnedToTheFileTests("test_every_launcher_guard_equals_the_file").run(result)
+                self.assertTrue(result.failures or result.errors, f"a {kind} copy with a non-literal extra member passed its pin")
+
+    def test_red_r11b_a_splice_inside_a_name_or_identifier_is_still_read(self):
+        # r11 (adversary pass 23 advisory A3 on 81bead0c): translation phase 2 deletes a backslash-newline, so it can split an
+        # identifier (kHubHo\ + sts[]) or a host name ("VIRTUAL-\ + TEN"). The marker census replaced it with a space and the name
+        # census read physical lines; neither found the copy.
+        body = 'static const char *const kHubHo\\\nsts[] = {"VIRTUAL-\\\nTEN"};\n'
+        root = self._census_tree({"tools/splice.h": body})
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            self.assertEqual({"tools/splice.h": {"VIRTUAL-TEN"}}, _hub_host_code_mentions())
+        result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists", root=root)
+        self.assertEqual(1, len(result.failures) + len(result.errors), "the list-copy census missed tools/splice.h")
+        self.assertIn("tools/splice.h", "".join(tb for _, tb in result.failures + result.errors))
+
     def test_red_r11_a_spliced_list_copy_is_still_a_copy(self):
         # r11 (A6 sibling, the marker census): a copy whose `= {` / `= @(` sits on a continuation line (C backslash-newline, PowerShell
         # backtick-newline) is still a copy of the list; the marker census read physical lines and missed it.
@@ -3154,6 +3220,8 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
         text = GUARD_HEADER.read_text(encoding="utf-8")
         hosts_block = re.search(r"kHubHosts\[\]\s*=\s*\{(.*?)\}", text, re.DOTALL)
         self.assertIsNotNone(hosts_block, "kHubHosts[] not found")
+        # r11 (adversary pass 23 advisory A2 sibling): every member is a string literal, so none hides from the extraction below.
+        self.assertRegex(hosts_block.group(1), r'\A\s*"[^"]+"(?:\s*,\s*"[^"]+")*\s*,?\s*\Z', "kHubHosts[] holds a non-literal member")
         self.assertEqual(cfg["hubHosts"], re.findall(r'"([^"]+)"', hosts_block.group(1)))
         for const, key in (("kRefusalToken", "refusalToken"), ("kOverrideEnv", "ciFixtureOverrideEnv"), ("kOverrideValue", "ciFixtureOverrideValue")):
             found = re.search(const + r'\s*=\s*"([^"]+)"', text)
@@ -3171,6 +3239,8 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
                 self.assertIn(GUARD_MARKER, text, f"{name} lost its hub-host guard")
                 hosts = re.search(r"\$hubHostsNoLocalPlayback\s*=\s*@\((.*?)\)", text)
                 self.assertIsNotNone(hosts, name)
+                # r11 (adversary pass 23 advisory A2 sibling): every member is a single-quoted literal.
+                self.assertRegex(hosts.group(1), r"\A\s*'[^']+'(?:\s*,\s*'[^']+')*\s*\Z", f"{name}: a non-literal hub-host member")
                 self.assertEqual(cfg["hubHosts"], re.findall(r"'([^']+)'", hosts.group(1)), name)
                 # r5 (sol r4): the override compare is ordinal and untrimmed (a linguistic -cne let a soft hyphen through).
                 self.assertIn(f"-not [string]::Equals($env:{cfg['ciFixtureOverrideEnv']}, '{cfg['ciFixtureOverrideValue']}', "
