@@ -1464,6 +1464,57 @@ TEST(BatchManager, AStoreSwappedForALinkAfterLoadDeletesNothingBehindIt)
     }
 }
 
+/* r14 (adversary 734e7bc0 A4, CoS G4 on PR 970; the json's input with temporary folders): a loaded paused job j whose
+ * jobs/j is already a link is not removed, and that refusal is logged and announced like every other one: a warning
+ * names jobs/j and jobFilesKept(j, message naming jobs/j) is emitted, besides the row's own message. Nothing behind the
+ * link is deleted. Control: an ordinary Remove logs and emits nothing. Platforms exercised: wherever the suite builds
+ * (FolderLink is a junction on Windows, a symlink elsewhere); run on Windows only. */
+TEST(BatchManager, ARemoveRefusedAtALinkIsLoggedAndAnnounced)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString keep = root.filePath( QStringLiteral("keep") );
+    writeFile( keep + QStringLiteral("/keep.txt"), "KEEP" );
+    QTemporaryDir store;
+    writeQueue( store.path(),
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"paused\",\"job\":{\"id\":\"j\",\"clips\":[{\"path\":\"C:/clips/A\",\"outputName\":\"A\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"paused\",\"job\":{\"id\":\"c\",\"clips\":[{\"path\":\"C:/clips/B\",\"outputName\":\"B\"}],\"output\":\"D:/out2\",\"format\":\"cdng\"}}]}" );
+    writeFile( store.filePath( QStringLiteral("jobs/c/clip1.marxml") ), "<receipt/>" );
+    const QString linked = store.filePath( QStringLiteral("jobs/j") );
+    const FolderLink jobFolder( linked, keep );
+    ASSERT_TRUE(jobFolder.made);
+    BatchManager m( store.path() );
+    m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    QStringList kept;
+    QObject::connect( &m, &BatchManager::jobFilesKept, [&]( const QString &id, const QString &message ) {
+        kept << id + QStringLiteral("|") + message;
+    } );
+    bool mentioned = false;
+    {
+        const CapturedWarnings warnings;
+        m.removeJob( QStringLiteral("j") );
+        mentioned = warnings.mention( linked );
+    }
+    ASSERT_TRUE(findJob( m, QStringLiteral("j") ) != nullptr);
+    ASSERT_TRUE(QFileInfo::exists( keep + QStringLiteral("/keep.txt") ));
+    ASSERT_TRUE(mentioned);
+    ASSERT_EQ(1, static_cast<int>( kept.size() ));
+    ASSERT_TRUE(kept.first().startsWith( QStringLiteral("j|") ));
+    ASSERT_TRUE(kept.first().contains( QDir::toNativeSeparators( linked ) ));
+    /* control: an ordinary Remove */
+    {
+        const CapturedWarnings warnings;
+        m.removeJob( QStringLiteral("c") );
+        ASSERT_TRUE(g_batchWarnings.isEmpty());
+    }
+    ASSERT_EQ(1, static_cast<int>( kept.size() ));
+    ASSERT_TRUE(findJob( m, QStringLiteral("c") ) == nullptr);
+    ASSERT_TRUE(!QFileInfo::exists( store.filePath( QStringLiteral("jobs/c") ) ));
+}
+
 /* r12 (adversary 43d3a7f3 A3, the json's shape with an extension-less clip placeholder): a child is started only after
  * Running and the output claim are saved, so a window killed right after the start reopens the job Paused and Resume
  * adds --resume. Here queue.json is replaced by a folder before Start queue: the save fails, so the job ends Failed with
