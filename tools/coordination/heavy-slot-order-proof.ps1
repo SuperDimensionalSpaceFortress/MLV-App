@@ -28,6 +28,14 @@
   carries no slot count. `ahead` therefore also needs the stage's and each witness's own receipt (<ledger dir>\receipts\<ticket>.json, or
   held\<ticket>.json while it runs) to name the same slotName with slotCount 1, and that name must start with `Global\` (a Local\ or
   unprefixed name is a per-session mutex, r2 adversary A3); without them the verdict is unknown.
+  HOST IDENTITY (r4, pass 2 A3): a Global\ name is one mutex on ONE machine only; two hosts that share a state directory can both report
+  Global\HeavySlot with slotCount 1 and hold two different mutexes. The same record (receipt first, held second; never completed from the
+  other file) must therefore carry `hostId`, a stable machine identity (for example the MachineGuid) as a non-blank string, and the stage's
+  and every witness's must be ordinal-equal. A record without one reads unknown reason=slot-domain-host-missing (absent, null, not a string,
+  blank); unequal ids read unknown reason=slot-domain-host-mismatch. heavy-slot does not write it yet (producer card
+  HEAVY-SLOT-LEDGER-ENQUEUE-EVENT-1, which already owes the enqueue event), so a real ledger reads unknown until it does: exact, not a guess.
+  A reap that heavy-slot never logged (a failed ledger append with no restore line) leaves no event a reader can see; producer contract item 2
+  (a queue-file change and its ledger line are one locked transaction) closes it, and until then the missing enqueue event already reads unknown.
 
   ahead            exit 0: at least one witness, in the stage's one-slot domain. Exact under the contract above, not a heuristic.
   ORDER_UNOBSERVED exit 3: no candidate, or no candidate is a witness. Never a success.
@@ -175,7 +183,13 @@ function Get-Domain([string]$Ticket) {
         if (-not $own -or $own.Value -isnot [string] -or -not $own.Value) { Out-Proof 'unknown' 4 'receipt-ticket-missing' }
         if (-not (Test-Same $own.Value $Ticket)) { Out-Proof 'unknown' 4 'receipt-ticket-mismatch' }
         $n = $j.PSObject.Properties['slotCount']; $name = $j.PSObject.Properties['slotName']
-        if ($n -and $name -and ($n.Value -is [int] -or $n.Value -is [long]) -and $name.Value -is [string] -and $name.Value) { return ('{0}|{1}' -f $name.Value, $n.Value) }
+        if ($n -and $name -and ($n.Value -is [int] -or $n.Value -is [long]) -and $name.Value -is [string] -and $name.Value) {
+            # r4 (pass 2 A3): the machine identity comes from the SAME record that names the domain (never completed from the other file). Only a
+            # non-blank string counts; anything else (absent, null, number, bool, array, object, blank) is $null and reads slot-domain-host-missing.
+            $hp = $j.PSObject.Properties['hostId']; $hostId = $null
+            if ($hp -and $hp.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($hp.Value)) { $hostId = $hp.Value }
+            return [pscustomobject]@{ Domain = ('{0}|{1}' -f $name.Value, $n.Value); HostId = $hostId }
+        }
     }
     return $null
 }
@@ -369,17 +383,27 @@ if ($cands.Count -gt 0) {
 }
 if ($aheadBy.Count -gt 0) {
     # Pass 11 A3: the admit line has no slot count, so the witnesses and the stage must show one shared one-slot domain in their own records.
-    $dom = Get-Domain $TicketId
-    if (-not $dom) { Out-Proof 'unknown' 4 'slot-domain-unverified' $aheadBy.Count }
+    $domRec = Get-Domain $TicketId
+    if (-not $domRec) { Out-Proof 'unknown' 4 'slot-domain-unverified' $aheadBy.Count }
+    $dom = $domRec.Domain
     if (-not $dom.EndsWith('|1', [StringComparison]::Ordinal)) { Out-Proof 'unknown' 4 'slot-domain-mixed' $aheadBy.Count }
     # r2 (adversary A3): admit-line order is acquire order only inside ONE mutex. A Local\ (or unprefixed) name is a per-session object, so two
     # sessions with equal receipt text hold two different mutexes. Only a Global\ name names one machine-wide mutex.
     if (-not $dom.StartsWith('Global\', [StringComparison]::Ordinal)) { Out-Proof 'unknown' 4 'slot-domain-not-global' $aheadBy.Count }
+    $witnessRecs = New-Object System.Collections.Generic.List[object]
     foreach ($t in $aheadBy) {
-        $d = Get-Domain $t
-        if (-not $d) { Out-Proof 'unknown' 4 'slot-domain-unverified' $aheadBy.Count }
-        if (-not (Test-Same $d $dom)) { Out-Proof 'unknown' 4 'slot-domain-mixed' $aheadBy.Count }
+        $dr = Get-Domain $t
+        if (-not $dr) { Out-Proof 'unknown' 4 'slot-domain-unverified' $aheadBy.Count }
+        if (-not (Test-Same $dr.Domain $dom)) { Out-Proof 'unknown' 4 'slot-domain-mixed' $aheadBy.Count }
+        $witnessRecs.Add($dr)
     }
+    # r4 (pass 2 A3): a Global\ name is one mutex only on ONE machine; two hosts sharing a state directory can both report Global\HeavySlot x1 and
+    # hold two mutexes, so equal receipt text proves nothing about acquire order. Every record must name a stable `hostId` (a non-blank string,
+    # written by the producer, HEAVY-SLOT-LEDGER-ENQUEUE-EVENT-1) and the stage's and each witness's must be ordinal-equal. These checks run last,
+    # so every earlier unknown reason is unchanged.
+    if (-not $domRec.HostId) { Out-Proof 'unknown' 4 'slot-domain-host-missing' $aheadBy.Count }
+    foreach ($wr in $witnessRecs) { if (-not $wr.HostId) { Out-Proof 'unknown' 4 'slot-domain-host-missing' $aheadBy.Count } }
+    foreach ($wr in $witnessRecs) { if (-not (Test-Same $wr.HostId $domRec.HostId)) { Out-Proof 'unknown' 4 'slot-domain-host-mismatch' $aheadBy.Count } }
     Out-Proof 'ahead' 0 'admitted-before-a-shared-ticket-whose-enqueue-event-precedes-the-stage-enqueue' $aheadBy.Count
 }
 Out-Proof 'ORDER_UNOBSERVED' 3 'no-shared-ticket-enqueued-before-the-stage-was-admitted-after-it' 0

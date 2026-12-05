@@ -117,7 +117,10 @@
 #     acquire order (heavy-slot appends the admit line before the child starts and releases after it exits). It prints verdict=ahead (exit 0,
 #     exact) only when a shared ticket admitted AFTER the stage's admit line has its enqueue line BEFORE the stage's enqueue line, no
 #     other ledger line names it or the stage between its own enqueue and admit, AND the stage's and that ticket's heavy-slot receipts
-#     (<ledger dir>\receipts|held\<ticket>.json) both name one Global\ slotName with slotCount 1.
+#     (<ledger dir>\receipts|held\<ticket>.json) both name one Global\ slotName with slotCount 1 AND the same hostId (a stable machine
+#     identity as a non-blank string, read from that same record; two hosts sharing a state directory can both report Global\HeavySlot x1
+#     and hold two mutexes). heavy-slot writes no hostId yet (HEAVY-SLOT-LEDGER-ENQUEUE-EVENT-1), so until it does the proof reads unknown
+#     slot-domain-host-missing; unequal ids read slot-domain-host-mismatch.
 #     With no such shared ticket it prints ORDER_UNOBSERVED (exit 3, not a success). It prints unknown (exit 4) when the events cannot decide:
 #     an enqueue line missing, duplicated or after its own admit for the stage or a later shared admission (heavy-slot writes no enqueue event
 #     yet, so until producer card HEAVY-SLOT-LEDGER-ENQUEUE-EVENT-1 lands every stage with a later shared admission reads unknown), a

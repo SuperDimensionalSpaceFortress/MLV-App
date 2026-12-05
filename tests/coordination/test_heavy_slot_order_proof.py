@@ -87,7 +87,7 @@ def _run(tmp_path: Path, lines: list, ticket: str, ledger: Path = None, counts: 
                     continue
                 if not isinstance(t, str):  # r13: a line whose ticket is a JSON array has no receipt file of its own
                     continue
-                body = {"ticket": t, "slotName": "Global\\MLV-HeavySlot", "slotCount": (counts or {}).get(t, 1)}
+                body = {"ticket": t, "slotName": "Global\\MLV-HeavySlot", "slotCount": (counts or {}).get(t, 1), "hostId": "HOST-A"}
                 text = (receipt_text or {}).get(t)  # r12: a test may replace a receipt's text (wrong ticket, no ticket, array root)
                 (tmp_path / "receipts" / f"{t}.json").write_text(json.dumps(body) if text is None else text, encoding="utf-8")
     if strict:  # r19 (pass 22 A1): a caller that ran Set-StrictMode -Version Latest before the call; the script inherits it
@@ -448,7 +448,7 @@ R12_S = '{"at":"2026-11-28T12:01:00.0000000Z","event":"admit","ticket":"20261128
 R12_R = '{"at":"2026-11-28T12:05:00.0000000Z","event":"admit","ticket":"20261128T115000000Z-200-aabbcc","class":"shared","waitedMs":900000,"settleMs":0}'
 R12_S_ID = "20261128T120000000Z-100-aabbcc"
 R12_R_ID = "20261128T115000000Z-200-aabbcc"
-R12_BODY = '"slotName":"Global\\\\HeavySlot","slotCount":1'  # the JSON text Global\\HeavySlot, as sol wrote it
+R12_BODY = '"slotName":"Global\\\\HeavySlot","slotCount":1,"hostId":"HOST-A"'  # the JSON text Global\\HeavySlot, as sol wrote it (+ r4 hostId)
 
 
 def _both_receipts(text_for) -> dict:
@@ -1367,7 +1367,7 @@ def test_r2_a2_control_an_event_after_the_witness_admit_leaves_ahead(tmp_path) -
 
 
 def _domain_receipts(name: str) -> dict:
-    return {t: json.dumps({"ticket": t, "slotName": name, "slotCount": 1, "slots": [0]}) for t in (R12_S_ID, R12_R_ID)}
+    return {t: json.dumps({"ticket": t, "slotName": name, "slotCount": 1, "slots": [0], "hostId": "HOST-A"}) for t in (R12_S_ID, R12_R_ID)}
 
 
 EB2_A3_LINES = [_enq(R12_R_ID), _enq(R12_S_ID),
