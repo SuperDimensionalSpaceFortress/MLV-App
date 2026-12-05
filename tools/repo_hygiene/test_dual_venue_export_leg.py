@@ -6192,6 +6192,35 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertIn("Start-VenuePinNativeCompile -InTime $callInTime", call)
         self.assertIn("Test-VenueBoundedJobReady -InTime $callInTime", call)
 
+    def test_pin_r8_pass2_a_pin_set_refused_for_lack_of_time_is_never_kept_as_a_fresh_cache(self) -> None:
+        """r8 pass on d90e6920. A2 (introduced, major): a pin set refused 'deadline-exceeded' (the pinning spent the allowance) was stamped as a fresh 30 s cache, so the next call in time
+        skipped the refresh and its fallback read baseline-pins-unavailable (a fully terminated tree reported killConfirmed=false). Such a set, a missing set, and any set not ok once
+        the call's allowance is spent leave the cache stale. Control: a set refused for an unknown listing inside the allowance stays cached (the 30 s unknown, as designed).
+        A1 (introduced, major): the token's SID read (.User, a GetTokenInformation of its own) ran after GetCurrent with no check between them."""
+        module = DV / "VenueChain.psm1"
+        proc = run_pwsh(["-Command",
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n"
+            "$exe = (Get-Process -Id $PID).Path; $global:fakeMs = 0.0; $global:pinErr = ''; $global:pinLate = $false\n"
+            "& $m { function script:New-VenueBoundedClock { $c = [pscustomobject]@{}; Add-Member -InputObject $c -MemberType ScriptProperty -Name Elapsed -Value { [pscustomobject]@{ TotalMilliseconds = [double]$global:fakeMs } }; $c }\n"
+            "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, [double]$BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { return @{ ([int64]600) = [int64[]]@(1) } }; $null }\n"
+            "  function script:Start-VenuePinNativeCompile { }\n"
+            "  function script:Open-AttrCudaProcessBaselinePins { if ($global:pinLate) { $global:fakeMs = 5001.0 }; [pscustomobject]@{ ok = $false; error = $global:pinErr; closed = $false; pins = @{}; census = @{}; elevated = $null } } }\n"
+            "$o = [ordered]@{}\n"
+            "foreach ($c in @(@('deadline', 'pin-open-failed: deadline-exceeded', $false), @('lateOther', 'pin-open-failed: duplicate baseline pid=600', $true), @('unknownInTime', 'baseline-unknown', $false))) {\n"
+            "  & $m { $script:VenueBaselineClock = $null }; $global:fakeMs = 0.0; $global:pinErr = $c[1]; $global:pinLate = $c[2]\n"
+            "  $null = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -TimeoutSec 5\n"
+            "  $o[$c[0]] = (& $m { $null -eq $script:VenueBaselineClock }) }\n"
+            "$o | ConvertTo-Json -Compress"], timeout=180)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertTrue(got["deadline"], f"a set refused deadline-exceeded is not a fresh cache: {got}")
+        self.assertTrue(got["lateOther"], f"a set not ok once the allowance is spent is not a fresh cache: {got}")
+        self.assertFalse(got["unknownInTime"], f"control: an unknown listing inside the allowance stays cached for 30 s: {got}")
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        tok = text[text.index("$tokenId = [Security.Principal.WindowsIdentity]::GetCurrent()"):text.index("$factSid = [string]$tokenId.User.Value")]
+        self.assertIn("if (& $pinBudgetSpent) { throw", tok, "the bound is read after the token is acquired and before its SID read")
+
     def test_job_r4_real_host_an_orphan_stays_listed_and_an_outside_process_never_is(self) -> None:
         """r4, real job, no app and no clip: the harness enters its job, starts a root whose child starts an orphan (its parent exits), and reads the job. The orphan is listed and the kill is
         unconfirmed until it is gone; a process started before the job was entered is never listed, and as a root it is 'root-not-in-job'; Close is idempotent. r5: every process is held as an

@@ -5322,6 +5322,8 @@ function Open-AttrCudaProcessBaselinePins {
                     # r8 (adversary A2 siblings on e3b0392f): the token, its SID and its role are each a read of their own, so the bound is read before the token read and before the role read too
                     if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
                     $tokenId = [Security.Principal.WindowsIdentity]::GetCurrent()
+                    # r8 (adversary A1 on d90e6920): .User is a token read of its own (GetTokenInformation), so the bound is read again after the token is acquired and before it
+                    if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
                     $factSid = [string]$tokenId.User.Value
                     if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
                     $factAdmin = [bool]([Security.Principal.WindowsPrincipal]::new($tokenId)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)

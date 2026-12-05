@@ -2765,7 +2765,10 @@ function Invoke-VenueBoundedProcess {
         $script:VenueBaselineClock = [Diagnostics.Stopwatch]::StartNew()
         # r7 (adversary A3 on cebea179): a pin set refused only because the native type was still compiling is not kept as a fresh cache: the next call granted 5 s or more lists and pins
         # again (with the type then loaded), instead of reusing the failed set for 30 s
-        if ($null -ne $script:VenueBaselinePins -and -not ($script:VenueBaselinePins.ok -eq $true) -and ([string]$script:VenueBaselinePins.error) -like '*native-not-loaded*') { $script:VenueBaselineClock = $null }
+        # r8 (adversary A2 on d90e6920): nor is a set refused for lack of time ('deadline-exceeded', or any set not ok once this call's allowance is spent), nor a set that is missing: the
+        # next call in time lists and pins again instead of reusing a set it failed to obtain (its fallback would read baseline-pins-unavailable for 30 s)
+        $pinsInTime = & $callInTime
+        if ($null -eq $script:VenueBaselinePins -or (-not ($script:VenueBaselinePins.ok -eq $true) -and ((([string]$script:VenueBaselinePins.error) -like '*native-not-loaded*') -or (([string]$script:VenueBaselinePins.error) -like '*deadline-exceeded*') -or -not ($pinsInTime -eq $true)))) { $script:VenueBaselineClock = $null }
     } elseif ($TimeoutSec -lt 5 -and $null -ne $script:VenueBaselineClock -and $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30) {
         # sol r2-b A4 on ac0d5b6d: a short grant refreshes nothing, but it never reuses a listing older than 30 s either (none: an unknown tree on a timeout)
         try { Close-AttrCudaProcessBaselinePins -Pins $script:VenueBaselinePins } catch { }
