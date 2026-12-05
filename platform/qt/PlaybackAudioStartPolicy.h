@@ -394,14 +394,17 @@ private:
      *  \a contentEndMs the newest content served is the track's end, and the time since the backend drained it is no lag: never
      *  an invented lag that pulls an ended clock back inside the end bound. r5 (adversary pass 12 A2 on 0608c720): a ring that
      *  drained may still have its tail in the host buffer (audible): the probe gives \a clockLagMs (as a sink that cannot report
-     *  its served content does), and the end bound (Eligibility::audioEndMs) stands the check down once the content ends. */
+     *  its served content does), and the end bound (Eligibility::audioEndMs) stands the check down once the content ends.
+     *  r7 (adversary pass 16 A4 on 80f4a523): that fallback is the clock reads around the open, which cannot tell a pause after
+     *  an on-time open from a late open; only a bracket inside kHandoverSlackMs is used (clockBracketLagMs), a wider one is
+     *  unknown (NaN, the drift check stands down), never the pause read as lag. */
     double measuredContentLagMs( double plannedAudibleMs, double clockLagMs, double openedContentMs, double contentEndMs )
     {
         for( int attempt = 1; attempt <= kMaxHandoverAttempts; ++attempt )
         {
             const double beforeMs = m_sink.nowMs();
             const double sinceOpenMs = m_sink.contentServedSinceOpenMs();
-            if( !std::isfinite( sinceOpenMs ) ) return clockLagMs > 0.0 ? clockLagMs : 0.0;
+            if( !std::isfinite( sinceOpenMs ) ) return clockBracketLagMs( clockLagMs );
             const double servedMs = m_sink.servedMs();
             const double processedMs = m_sink.processedMs();
             const double afterMs = m_sink.nowMs();
@@ -409,11 +412,19 @@ private:
             // fix iteration 1 (pass 10 A3 on 652ebb4e): drained = served to the end AND nothing served is still queued (a tail in
             // the ring still plays, and the newest content served then times it like any other)
             if( contentExhausted( openedContentMs, sinceOpenMs, contentEndMs ) && !( servedMs - processedMs > 0.0 ) )
-                return clockLagMs > 0.0 ? clockLagMs : 0.0;
+                return clockBracketLagMs( clockLagMs );
             const double midMs = 0.5 * ( beforeMs + afterMs );
             return midMs + outputLatencyMs( servedMs, processedMs, m_hostBufferMs ) - ( plannedAudibleMs + sinceOpenMs );
         }
         return std::numeric_limits<double>::quiet_NaN();
+    }
+
+    /*! r7 (adversary pass 16 A4 on 80f4a523): the lag the clock reads around the open give, used only when they bracket the open
+     *  within kHandoverSlackMs (then the open was on time to within the slack); a wider bracket is unknown (NaN). */
+    static double clockBracketLagMs( double clockLagMs )
+    {
+        if( !( clockLagMs <= kHandoverSlackMs ) ) return std::numeric_limits<double>::quiet_NaN();
+        return clockLagMs > 0.0 ? clockLagMs : 0.0;
     }
 
     bool openNow()
