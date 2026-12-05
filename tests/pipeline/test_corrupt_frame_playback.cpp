@@ -853,9 +853,10 @@ TEST(CorruptFramePlayback, R2_A5_Jpeg2kLayoutVersionZeroIsBad)
 // r5 (luna adversary r5b-6a020734 A1): a VIDF whose type tag alone is damaged ("XIDF": four capitals, so the walk's
 // unknown-but-well-formed skip accepted it) keeps its blockSize and payload. It is a lost frame, not a newer writer's
 // block: every later good frame keeps its index. Swept over every position k = 0..15 of the 16-frame clip, each clip
-// checked against the clean copy's per-index hashes (the exact oracle): k < 15 keeps 16 frames with only k bad; the
-// last frame (k = 15) has no later VIDF to place it, so the clip ends at 15 frames and 0..14 keep their hashes.
+// checked against the clean copy's per-index hashes (the exact oracle): every k keeps 16 frames with only k bad.
 // RED on the r5 RED commit: for every k < 15 the skip shifted frames k+1.. down by one (15 frames).
+// r6 (luna adversary r5b-83f90f4f A1): the last frame (k = 15) has no later VIDF to place it; r5 opened that clip at
+// 15 frames with 0 bad (the row asserted it), a silently shortened timeline. It now opens at 16 frames with 15 bad.
 TEST(CorruptFramePlayback, R5_A1_RetaggedVidfIsALostFrameAtEveryPosition)
 {
     Workspace ws;
@@ -874,10 +875,12 @@ TEST(CorruptFramePlayback, R5_A1_RetaggedVidfIsALostFrameAtEveryPosition)
         MlvPipelineFixture fixture;
         ASSERT_TRUE( openDamaged( &fixture, path ) );
         mlvObject_t *video = fixture.video();
-        const uint64_t expectFrames = k < 15 ? 16 : 15;
+        const uint64_t expectFrames = 16;
         const uint64_t gotFrames = getMlvFrames( video );
         bool ok = gotFrames == expectFrames && video->index_damage_regions >= 1;
-        if( ok && k < 15 ) ok = mlvBadFrameCount( video ) == 1 && mlvFrameIsKnownBad( video, k ) == 1;
+        if( ok ) ok = mlvBadFrameCount( video ) == 1 && mlvFrameIsKnownBad( video, k ) == 1
+                      && video->video_index[k].frame_number == ws.vidfs()[k].frameNumber
+                      && video->video_index[k].frame_size == 0;
         for( uint64_t i = 0; ok && i < expectFrames; ++i )
         {
             if( i == k ) continue;
@@ -892,4 +895,83 @@ TEST(CorruptFramePlayback, R5_A1_RetaggedVidfIsALostFrameAtEveryPosition)
         failed += ok ? 0 : 1;
     }
     ASSERT_EQ( 0, failed );
+}
+
+// r6 (luna adversary r5b-83f90f4f A1, and its siblings at the end of the walk and the MAPP load): a clip whose LAST
+// frames are retagged VIDFs (no later VIDF follows them) opens at its full length. Tails of 1, 2 and 3 retagged frames
+// each place one BAD placeholder per lost frame at its own frame number; the last placeholder keeps the retagged
+// block's own timestamp; every earlier frame keeps the clean copy's hash at its index; the timeline stays in time
+// order. Then the 1-frame tail through the MAPP path: the walk saves a MAPP holding the placeholder, and a reopen
+// refuses that MAPP and walks again (same 16 frames, frame 15 BAD), so no sidecar can keep a shortened index.
+// RED on the r6 RED commit: each tail opened short (16 - tail frames) with 0 bad.
+TEST(CorruptFramePlayback, R6_A1_TerminalRetaggedVidfsKeepTheFullTimeline)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    ASSERT_EQ( (size_t)16, ws.vidfs().size() );
+    int failed = 0;
+    for( uint64_t tail = 1; tail <= 3; ++tail )
+    {
+        const std::string stem = "XIDF_tail" + std::to_string( tail );
+        const std::string path = ws.buildCustom( stem.c_str(),
+            [tail]( std::vector<uint8_t> *b, const std::vector<corrupt_clip::VidfLoc> &v )
+            {
+                for( uint64_t j = v.size() - tail; j < v.size(); ++j ) std::memcpy( b->data() + v[j].block, "XIDF", 4 );
+            } );
+        ASSERT_TRUE( !path.empty() );
+        MlvPipelineFixture fixture;
+        ASSERT_TRUE( openDamaged( &fixture, path ) );
+        mlvObject_t *video = fixture.video();
+        const uint64_t gotFrames = getMlvFrames( video );
+        bool ok = gotFrames == 16 && video->index_damage_regions >= (uint32_t)tail
+                  && video->index_placeholder_frames == (uint32_t)tail
+                  && mlvBadFrameCount( video ) == (int64_t)tail
+                  && video->video_index[15].frame_time == ws.vidfs()[15].timestamp;
+        for( uint64_t i = 0; ok && i < 16; ++i )
+        {
+            ok = video->video_index[i].frame_number == ws.vidfs()[i].frameNumber
+                 && ( i == 0 || video->video_index[i].frame_time > video->video_index[i - 1].frame_time );
+            if( !ok ) break;
+            if( i >= 16 - tail )
+            {
+                ok = mlvFrameIsKnownBad( video, i ) == 1 && video->video_index[i].frame_size == 0;
+                continue;
+            }
+            uint64_t hash = 0;
+            ok = mlvFrameIsKnownBad( video, i ) == 0 && corrupt_clip::decodedHash( video, i, &hash ) == 0
+                 && hash == ws.cleanHashes()[i];
+        }
+        std::fprintf( stderr, "R6 A1 XIDF tail=%llu frames=%llu regions=%u placeholders=%u bad=%lld ok=%d\n",
+                      (unsigned long long)tail, (unsigned long long)gotFrames, (unsigned)video->index_damage_regions,
+                      (unsigned)video->index_placeholder_frames, (long long)mlvBadFrameCount( video ), ok ? 1 : 0 );
+        failed += ok ? 0 : 1;
+    }
+    ASSERT_EQ( 0, failed );
+
+    const std::string clip = ws.buildCustom( "XIDF_tail1_mapp",
+        []( std::vector<uint8_t> *b, const std::vector<corrupt_clip::VidfLoc> &v )
+        {
+            std::memcpy( b->data() + v.back().block, "XIDF", 4 );
+        } );
+    ASSERT_TRUE( !clip.empty() );
+    char error[256] = { 0 };
+    int code = MLV_ERR_NONE;
+    mlvObject_t *writer = initMlvObjectWithClip( const_cast<char *>( clip.c_str() ), MLV_OPEN_MAPP, &code, error );
+    ASSERT_EQ( MLV_ERR_NONE, code );
+    const uint64_t walkedFrames = getMlvFrames( writer );
+    freeMlvObject( writer );
+    std::vector<uint8_t> mapp;
+    const bool mappWritten = corrupt_clip::readFile( Workspace::mappPath( clip ), &mapp );
+    MlvPipelineFixture reopened;
+    ASSERT_TRUE( openDamaged( &reopened, clip ) );
+    std::fprintf( stderr, "R6 A1 MAPP walked=%llu mapp_written=%d reopened=%llu regions=%u bad15=%d\n",
+                  (unsigned long long)walkedFrames, mappWritten ? 1 : 0,
+                  (unsigned long long)getMlvFrames( reopened.video() ), (unsigned)reopened.video()->index_damage_regions,
+                  getMlvFrames( reopened.video() ) == 16 ? mlvFrameIsKnownBad( reopened.video(), 15 ) : -1 );
+    ASSERT_EQ( (uint64_t)16, walkedFrames );
+    ASSERT_TRUE( mappWritten );
+    ASSERT_TRUE( reopened.video()->index_damage_regions >= 1 );   // the placeholder MAPP was refused: walked again
+    ASSERT_EQ( (uint64_t)16, getMlvFrames( reopened.video() ) );
+    ASSERT_EQ( 1, mlvFrameIsKnownBad( reopened.video(), 15 ) );
+    ASSERT_EQ( (int64_t)1, mlvBadFrameCount( reopened.video() ) );
 }
