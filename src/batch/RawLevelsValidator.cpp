@@ -2,10 +2,13 @@
 
 #include "../../platform/qt/ReceiptSettings.h"
 
+#include <QDateTime>
 #include <QFileInfo>
+#include <QStringList>
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <cmath>
 #include <cstdlib>
 
@@ -162,21 +165,41 @@ bool parseStoredVerdict( const QString &text, QString *black, QString *white )
     return true;
 }
 
-bool stampMatches( ReceiptSettings *receipt, int headerBlack, int headerWhite, const QString &key )
+/* r2 pass 3 A2 (f89f0590): the abstention reasons of an INCOMPLETE measurement (verdictIsComplete); a stored verdict
+ * carrying one is never a reusable result, whatever version it claims. */
+bool incompleteReason( const QString &reason )
+{
+    return reason == QLatin1String( "frames" ) || reason == QLatin1String( "budget" ) || reason == QLatin1String( "error" );
+}
+
+/* r2 pass 3 A2: the stored verdict is a measured result: well-formed, no incomplete-measurement reason, and every
+ * corrected / agrees decision names its measurement (validate sets measuredBlack / measuredWhite for both). */
+bool storedVerdictIsMeasured( ReceiptSettings *receipt, QString *black, QString *white )
 {
     QString b;
     QString w;
+    if( !parseStoredVerdict( receipt->rawLevelsVerdict(), &b, &w ) ) return false;
+    const QStringList tokens = receipt->rawLevelsVerdict().split( QLatin1Char( ' ' ), Qt::SkipEmptyParts );
+    if( incompleteReason( tokens[0].mid( 2 ).section( QLatin1Char( ':' ), 1 ) )
+     || incompleteReason( tokens[1].mid( 2 ).section( QLatin1Char( ':' ), 1 ) ) )
+        return false;
+    if( b != QLatin1String( "abstain" ) && receipt->rawLevelsMeasuredBlack() < 0 ) return false;
+    if( w != QLatin1String( "abstain" ) && receipt->rawLevelsMeasuredWhite() < 0 ) return false;
+    if( black ) *black = b;
+    if( white ) *white = w;
+    return true;
+}
+
+bool stampMatches( ReceiptSettings *receipt, int headerBlack, int headerWhite, const QString &key )
+{
     if( receipt->rawLevelsValidatorVersion() != kValidatorVersion
      || receipt->rawLevelsHeaderBlack() != headerBlack
      || receipt->rawLevelsHeaderWhite() != headerWhite
      || receipt->rawLevelsClipKey() != key
      || receipt->rawBlack() == -1
      || receipt->rawWhite() == -1
-     || !parseStoredVerdict( receipt->rawLevelsVerdict(), &b, &w ) )
+     || !storedVerdictIsMeasured( receipt, nullptr, nullptr ) )
         return false;
-    // a correction on record names its measurement
-    if( b == QLatin1String( "corrected" ) && receipt->rawLevelsMeasuredBlack() < 0 ) return false;
-    if( w == QLatin1String( "corrected" ) && receipt->rawLevelsMeasuredWhite() < 0 ) return false;
     return true;
 }
 
@@ -438,8 +461,23 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
             atP[site] = edges[site].found && std::abs( edges[site].p - p ) <= W;
             if( atP[site] ) ++qualifying;
         }
-        int framesWithEdge = 0;
+        /* r2 pass 3 A1 (f89f0590): material data above the chosen edge on ANY site (a site with its own, brighter edge
+         * included) disproves it: the sensor clips every Bayer site at the same white. */
+        bool brighterThanEdge = false;
         if( qualifying >= 2 )
+        {
+            int edgeTop = -1;
+            for( int site = 0; site < 4; ++site )
+                if( atP[site] ) edgeTop = std::max( edgeTop, edges[site].vStar );
+            for( int site = 0; site < 4 && !brighterThanEdge; ++site )
+            {
+                const std::vector<uint64_t> cum = prefix( agg.data() + static_cast<size_t>( site ) * bins, bins );
+                const uint64_t above = rangeSum( cum, edgeTop + aboveGap( W ), bins - 2 );
+                if( static_cast<double>( above ) > 1e-4 * static_cast<double>( siteTotal[site] ) ) brighterThanEdge = true;
+            }
+        }
+        int framesWithEdge = 0;
+        if( qualifying >= 2 && !brighterThanEdge )
         {
             for( size_t f = 0; f < frameHist.size(); ++f )
             {
@@ -464,7 +502,12 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
         const int blackInEffect = verdict.blackToApply;
         const int tolW = std::max( 64 / s,
                                    static_cast<int>( std::lround( 0.02 * std::max( 0, input.headerWhite - blackInEffect ) ) ) );
-        if( qualifying < 2 || framesWithEdge < framesNeeded || p < 0 )
+        if( brighterThanEdge )
+        {
+            verdict.white = Decision::Abstain;
+            verdict.whiteReason = QStringLiteral( "brighter_than_edge" );
+        }
+        else if( qualifying < 2 || framesWithEdge < framesNeeded || p < 0 )
         {
             verdict.white = Decision::Abstain;
             verdict.whiteReason = QStringLiteral( "no_clipped_highlights" );
@@ -539,8 +582,7 @@ bool verdictIsComplete( const Verdict &verdict, uint32_t frameCount )
 {
     /* adversary A4 / A8: only a measurement over the clip's real sampled frames counts; a read failure, the budget or a
      * one-frame view (a Fast Open index) is re-measured on the next open instead of being reused forever. */
-    if( verdict.blackReason == QLatin1String( "frames" ) || verdict.blackReason == QLatin1String( "budget" )
-     || verdict.whiteReason == QLatin1String( "frames" ) || verdict.whiteReason == QLatin1String( "budget" ) )
+    if( incompleteReason( verdict.blackReason ) || incompleteReason( verdict.whiteReason ) )
         return false;
     if( frameCount < 2 ) return false;
     return verdict.framesUsed >= 2 && verdict.framesUsed == verdict.framesRequested;
@@ -551,12 +593,19 @@ QString clipKey( mlvObject_t *mlvObject )
     if( !mlvObject ) return QString();
     /* r1 pass 2 A1 (a054d98f): the identity is the recording's MLVI file GUID (not the file name, which another clip or
      * a replaced file can share), plus frames and size; formatted in ONE pass, so no field can inject a %n. */
-    const QString name = mlvObject->path ? QFileInfo( QString::fromLocal8Bit( mlvObject->path ) ).fileName() : QString();
-    return QStringLiteral( "%1|%2|%3|%4x%5" ).arg( QString::number( static_cast<qulonglong>( mlvObject->MLVI.fileGuid ), 16 ),
-                                                  name,
-                                                  QString::number( getMlvFrames( mlvObject ) ),
-                                                  QString::number( mlvObject->RAWI.xRes ),
-                                                  QString::number( mlvObject->RAWI.yRes ) );
+    /* r2 pass 3 A3 (f89f0590): plus the file's size and modification time, so an edited replacement that keeps the GUID,
+     * name, header, frames and size is re-measured (a copy that changes the time only costs one re-measurement). */
+    const QFileInfo file = mlvObject->path ? QFileInfo( QString::fromLocal8Bit( mlvObject->path ) ) : QFileInfo();
+    const QString name = mlvObject->path ? file.fileName() : QString();
+    const QString bytes = mlvObject->path && file.exists() ? QString::number( file.size() ) : QString();
+    const QString mtime = mlvObject->path && file.exists() ? QString::number( file.lastModified().toMSecsSinceEpoch() ) : QString();
+    return QStringLiteral( "%1|%2|%3|%4x%5|%6|%7" ).arg( QString::number( static_cast<qulonglong>( mlvObject->MLVI.fileGuid ), 16 ),
+                                                        name,
+                                                        QString::number( getMlvFrames( mlvObject ) ),
+                                                        QString::number( mlvObject->RAWI.xRes ),
+                                                        QString::number( mlvObject->RAWI.yRes ),
+                                                        bytes,
+                                                        mtime );
 }
 
 bool clipIsValidatable( mlvObject_t *mlvObject )
@@ -605,6 +654,10 @@ void clearClipLocalRawLevels( ReceiptSettings *receipt )
     receipt->setRawLevelsVerdict( QString() );
     receipt->setRawLevelsValidatorVersion( 0 );
     receipt->setRawLevelsClipKey( QString() );
+    /* r2 pass 3 A5 (f89f0590): the Look Assist baseline's raw pair is clip-local too (a baseline restore would otherwise
+     * put the other clip's pair back); -1 = the header, as for the levels. */
+    receipt->setLookAssistBaselineRawBlack( -1 );
+    receipt->setLookAssistBaselineRawWhite( -1 );
 }
 
 bool sourceOwnsLevels( int source )
@@ -649,7 +702,10 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         {
             const int blackX10 = receipt->rawBlack() == -1 ? input.headerBlack * 10 : receipt->rawBlack();
             const int white = receipt->rawWhite() == -1 ? input.headerWhite : receipt->rawWhite();
-            if( white - blackX10 / 10 < 256 / levelScale( input.bpp ) )
+            /* r2 pass 3 A7 (f89f0590): the HEADER pair (a pin / revert, or a correction that ends on it) is the file's own
+             * and is never refused; the gap is compared in tenths, so a fractional black is not truncated into it. */
+            const bool headerPair = blackX10 == input.headerBlack * 10 && white == input.headerWhite;
+            if( !headerPair && white * 10 - blackX10 < ( 256 / levelScale( input.bpp ) ) * 10 )
             {
                 receipt->setRawBlack( r.beforeBlackX10 );
                 receipt->setRawWhite( r.beforeWhite );
@@ -703,7 +759,19 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
     const QString key = clipKey( mlvObject );
     auto measure = [&]()
     {
-        r.verdict = validate( input, reader ? reader : defaultReader( mlvObject ), clock );
+        /* r2 pass 3 A13 (f89f0590): a measurement that cannot allocate its frame buffer / histograms (or whose reader
+         * throws) is an incomplete abstention, never an exception escaping the import. */
+        try
+        {
+            r.verdict = validate( input, reader ? reader : defaultReader( mlvObject ), clock );
+        }
+        catch( const std::exception & )
+        {
+            r.verdict = Verdict();
+            abstainBoth( &r.verdict, QStringLiteral( "error" ) );
+            r.verdict.blackToApply = input.headerBlack;
+            r.verdict.whiteToApply = input.headerWhite;
+        }
         r.measured = true;
         stamp( receipt, r.verdict, input.headerBlack, input.headerWhite, key,
                verdictIsComplete( r.verdict, input.frameCount ) );
@@ -817,6 +885,15 @@ QString formatRawLevelsFields( const Resolution &r )
     verdictField.replace( QLatin1Char( '"' ), QLatin1Char( '\'' ) );
     verdictField.replace( QLatin1Char( '\n' ), QLatin1Char( ' ' ) );
     verdictField.replace( QLatin1Char( '\r' ), QLatin1Char( ' ' ) );
+    /* r2 pass 3 A11 (advisory): every other line break a Unicode-aware reader splits on (NEL U+0085, LS U+2028, PS U+2029,
+     * VT, FF, FS/GS/RS) and any other control character becomes a space too */
+    for( QChar &ch : verdictField )
+    {
+        const QChar::Category category = ch.category();
+        if( ch.unicode() < 0x20 || ch.unicode() == 0x7F || ch.unicode() == 0x85
+         || category == QChar::Separator_Line || category == QChar::Separator_Paragraph || category == QChar::Other_Control )
+            ch = QLatin1Char( ' ' );
+    }
     QString fields = QStringLiteral( "action=%1 source=%2->%3 header=%4/%5 before=%6 applied=%7 measured=%8/%9 verdict=\"%10\"" )
         .arg( r.action )
         .arg( r.sourceBefore )
@@ -881,8 +958,11 @@ QString tooltipText( ReceiptSettings *receipt )
     }
     if( receipt->rawLevelsSource() == SourceUser )
     {
-        const bool blackKnown = blackCorrected || blackDecision == QLatin1String( "agrees" );
-        const bool whiteKnown = whiteCorrected || whiteDecision == QLatin1String( "agrees" );
+        /* r2 pass 3 A2 (f89f0590): an "agrees" counts only with its measurement on record too */
+        const bool blackKnown = blackCorrected
+                             || ( blackDecision == QLatin1String( "agrees" ) && receipt->rawLevelsMeasuredBlack() >= 0 );
+        const bool whiteKnown = whiteCorrected
+                             || ( whiteDecision == QLatin1String( "agrees" ) && receipt->rawLevelsMeasuredWhite() >= 0 );
         if( !blackKnown || !whiteKnown ) return QString();
         const int suggestedBlack = blackCorrected ? receipt->rawLevelsMeasuredBlack() : headerBlack;
         const int suggestedWhite = whiteCorrected ? receipt->rawLevelsMeasuredWhite() : headerWhite;

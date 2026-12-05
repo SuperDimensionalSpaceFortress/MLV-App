@@ -1675,6 +1675,9 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 else
                 {
                     BatchLogger::err(QStringLiteral("[BATCH] WARNING default receipt failed to parse: %1 (using defaults)\n").arg(errMsg));
+                    /* r2 pass 3 A6 (f89f0590): "using defaults" means the defaults: a parse that failed part-way has
+                     * already written fields (RAW provenance among them) into the receipt, so it starts over. */
+                    receipt = ReceiptSettings();
                     BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=none (using defaults)\n"));
                 }
             }

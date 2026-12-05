@@ -197,6 +197,9 @@ static void applyHeadlessRawLevelsAutoFix( ReceiptSettings *receipt,
     if( !receipt || !mlvObject || !processingObject ) return;
     /* RAW-LEVELS-AUTO-DETECT-1: the validator (or the user) decided these levels; Look Assist leaves them alone. */
     if( rawlevels::sourceOwnsLevels( receipt->rawLevelsSource() ) ) return;
+    /* r2 pass 3 A9 (f89f0590): with Raw Fix OFF the GUI renders the header pair whatever Look Assist puts on the sliders
+     * (on_horizontalSliderRaw*_valueChanged), so batch leaves the runtime levels at the header too. */
+    if( !receipt->rawFixesEnabled() ) return;
 
     const uint16_t black = headlessAutoCorrectRawBlackLevel( mlvObject );
     const uint16_t white = headlessAutoCorrectRawWhiteLevel( receipt, mlvObject );

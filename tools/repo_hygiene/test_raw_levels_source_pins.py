@@ -155,7 +155,9 @@ class RawLevelsSourcePins(unittest.TestCase):
         shim = _function_body(_read("platform", "qt", "MainWindow.cpp"),
                               "void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure )")
         reader = shim.index("const rawlevels::FrameReader reader = [")
-        wait = shim.index("while( !m_pRenderThread->isIdle() )")
+        wait = shim.index("while( !m_pRenderThread->isIdle() && budget.elapsed() < rawlevels::kBudgetMs )")
+        # r2 pass 3 A4: no read starts once the budget is spent
+        self.assertIn("if( budget.elapsed() >= rawlevels::kBudgetMs ) return false;", shim)
         resolve = shim.index("rawlevels::resolveReceiptRawLevels(")
         self.assertLess(reader, wait)
         self.assertLess(wait, resolve)

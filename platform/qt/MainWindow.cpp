@@ -17860,6 +17860,7 @@ void MainWindow::pasteReceiptFromClipboardTo(int row)
 //Set the edit sliders to settings
 void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
 {
+    ++m_rawLevelsDecisionSerial;   // RAW-LEVELS-AUTO-DETECT-1 r2 pass 3 A10: a paste / reset / open supersedes queued slider marks
     // r4 (adversary A2): detached sliders take no receipt (ReceiptSafety below would validate it against a
     // clip that is not its own); markClipOpenSucceeded re-attaches them before the opener calls this.
     if( m_slidersDetachedFromReceipt )
@@ -39111,15 +39112,22 @@ void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forc
     // r2 (adversary a054d98f A17, GUI half): the renderer is waited for only when the resolver actually READS a frame, and
     // inside the validator's clock, so a reused / pinned / off receipt never waits and a busy renderer counts against the
     // 2000 ms budget (an overrun abstains and is re-measured on the next open).
+    // r2 pass 3 A4 (f89f0590): that wait is bounded by the same budget, and no read STARTS once the budget is spent (the
+    // frame then counts as unreadable: the verdict abstains and is re-measured on the next open).
     const rawlevels::FrameReader uncached = rawlevels::defaultReader( m_pMlvObject );
     bool rendererIdle = false;
-    const rawlevels::FrameReader reader = [this, &rendererIdle, uncached]( uint32_t frame, uint16_t *buf ) -> bool
+    QElapsedTimer budget;
+    budget.start();
+    const rawlevels::FrameReader reader = [this, &rendererIdle, &budget, uncached]( uint32_t frame, uint16_t *buf ) -> bool
     {
         if( !rendererIdle )
         {
-            if( m_pRenderThread ) while( !m_pRenderThread->isIdle() ) QThread::msleep( 1 );
-            rendererIdle = true;
+            if( m_pRenderThread )
+                while( !m_pRenderThread->isIdle() && budget.elapsed() < rawlevels::kBudgetMs ) QThread::msleep( 1 );
+            rendererIdle = !m_pRenderThread || m_pRenderThread->isIdle();
+            if( !rendererIdle ) return false;
         }
+        if( budget.elapsed() >= rawlevels::kBudgetMs ) return false;
         return uncached( frame, buf );
     };
     const rawlevels::Resolution resolution =
@@ -39130,6 +39138,7 @@ void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forc
 // RAW-LEVELS-AUTO-DETECT-1: a real user action on a RAW level (slider action or the numeric entry) owns the levels.
 void MainWindow::markActiveRawLevelsSource( int source )
 {
+    ++m_rawLevelsDecisionSerial;   // r2 pass 3 A10: a later decision supersedes any slider mark still queued
     if( !m_fileLoaded || m_setSliders || m_slidersDetachedFromReceipt || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 )
         return;
     // adversary A15 (e490bb98): only the receipt that owns the LOADED clip takes the loaded sliders' values
@@ -39162,6 +39171,7 @@ void MainWindow::setRawLevelSliders( int blackX10, int white )
 // RAW-LEVELS-AUTO-DETECT-1: "Auto-fix RAW levels" (forced re-measure) on the given rows; the loaded clip's sliders follow.
 void MainWindow::autoFixRawLevelsForRows( const QList<int> &rows )
 {
+    ++m_rawLevelsDecisionSerial;   // r2 pass 3 A10
     if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 ) return;
     for( const int row : rows )
     {
@@ -39182,6 +39192,7 @@ void MainWindow::autoFixRawLevelsForRows( const QList<int> &rows )
 // RAW-LEVELS-AUTO-DETECT-1: "Revert RAW levels to header" on the given rows (source 3, header pinned).
 void MainWindow::revertRawLevelsForRows( const QList<int> &rows )
 {
+    ++m_rawLevelsDecisionSerial;   // r2 pass 3 A10 (f89f0590): a slider mark queued before the Revert never undoes its pin
     if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 ) return;
     for( const int row : rows )
     {
@@ -39253,8 +39264,10 @@ void MainWindow::setupRawLevelsActions()
     {
         ReceiptSettings *owner = rawLevelsActionOwner();
         const unsigned long long generation = m_clipOpenGeneration;
-        QTimer::singleShot( 0, this, [this, owner, generation]()
+        const unsigned long long serial = m_rawLevelsDecisionSerial;   // r2 pass 3 A10 (f89f0590)
+        QTimer::singleShot( 0, this, [this, owner, generation, serial]()
         {
+            if( serial != m_rawLevelsDecisionSerial ) return;   // a Revert / Auto-fix / paste / reset came after the action
             markRawLevelsSourceForAction( rawlevels::SourceUser, owner, generation );
         } );
     };

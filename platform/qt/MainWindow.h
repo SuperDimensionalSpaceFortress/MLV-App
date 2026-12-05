@@ -1034,6 +1034,9 @@ private:
     // r4 (adversary A4): bumped by every successful clip open; a deferred reopen scheduled under an older value
     // is a no-op, and so is one that fires while an export holds a clip (GUI block to final reopen).
     unsigned long long m_clipOpenGeneration = 0;
+    // RAW-LEVELS-AUTO-DETECT-1 r2 (adversary f89f0590 A10): bumped by every explicit RAW-level decision (Revert, Auto-fix,
+    // double-click, numeric entry, setSliders); a slider mark queued under an older value is dropped.
+    unsigned long long m_rawLevelsDecisionSerial = 0;
     // r5 (Dot 29eac4d5 A1): the file the last successful open loaded; receiptOwnedByLoadedClip compares it with
     // the active row. A refused direct receipt write is logged once per clip-open generation.
     QString m_loadedClipFileName;
