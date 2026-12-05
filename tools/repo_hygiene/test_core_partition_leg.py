@@ -4565,6 +4565,97 @@ class CorePartitionFixtureClockDstTests(unittest.TestCase):
             self.assertIn("function Select-CorePartitionFeedRowsFromStart(", text, name)
 
 
+# CORE-PARTITION-PKG-FEED-ROW-STAMP-1: REAL adapter bytes. Every Bachelor core-partition leg since r13c published its package fields null with
+# feed-row-stamp-unparseable (M16-1457 drift r3-r5, 2026-11-22..24; BACHELOR-CORE-PARTITION-AB-1 legs 1981a61d and b08fc977, 2026-12-03). The
+# fixture is 135 consecutive rows, byte for byte, of the same adapter's live feed (C:\temp\hwinfo-log-adapter.csv on the fleet host PC-MINI3, offsets
+# 36348733..36354728 read 2026-12-03T09:07Z, plus that file's header line); the adapter writes the Time column with minutes and seconds NOT zero-padded
+# ('3.12.2026,3:4:45.000', '3:5:1.000'). The stamps are that host's local time, Central, so the selector's zone is pinned to it.
+FEED_REAL_FIXTURE = ROOT / "tools" / "repo_hygiene" / "fixtures" / "core-partition-feed" / "hwinfo-log-adapter-real-rows.csv"
+FEED_REAL_ROWS_UNIT = r"""
+$global:cpCst = [TimeZoneInfo]::FindSystemTimeZoneById('Central Standard Time')
+if ($null -eq $global:cpRealSelReal) { $global:cpRealSelReal = ${function:Select-CorePartitionFeedRowsFromStart} }
+function Select-CorePartitionFeedRowsFromStart([string[]]$Lines, $Anchor, $ReadDoneMs, [double]$StampResolutionMs = 1000, $Zone = $null) { & $global:cpRealSelReal $Lines $Anchor $ReadDoneMs $StampResolutionMs $global:cpCst }
+$text = [IO.File]::ReadAllText($env:CP_FEED_FIXTURE)
+# the bytes after the header line: what the job's end read returns (its window starts at a row boundary after the header)
+$window = $text.Substring($text.IndexOf("`n") + 1)
+# launch 09:02:30Z = 3:02:30 local, 7 s before the first row (3:2:37); the last row (3:7:6) is 276 s after the launch, mono 277000
+$L = [DateTime]::new(2026, 12, 3, 9, 2, 30, [DateTimeKind]::Utc)
+$anchor = @{ startMonoMs = 1000.0; launchUtcTicks = $L.Ticks; launchMonoMs = 1000.0; skewMs = 0.0 }
+function PickSel($v) { @([string]$v.why, $v.excluded, @($v.lines).Count) }
+$r = [ordered]@{}
+$r.selected = PickSel (Select-CorePartitionFeedRowsFromStart (Split-CorePartitionFeedLines $window) $anchor 280000)
+# a playback start 100 s after the launch: the rows before it are excluded, the rest kept
+$late = $anchor.Clone(); $late.startMonoMs = 101000.0
+$r.selectedFromLateStart = PickSel (Select-CorePartitionFeedRowsFromStart (Split-CorePartitionFeedLines $window) $late 280000)
+$start = @{ exists = $true; length = 1000; created = 7; fileId = 'f1'; monoMs = 500; doneMs = 600; shortRead = $false; before = '' }
+$end = @{ exists = $true; length = 1000 + $window.Length; created = 7; fileId = 'f1'; monoMs = 279000; doneMs = 280000; window = $window; windowStartsMidRow = $false; replaced = $false; truncated = $false; shortRead = $false }
+$s = Get-CorePartitionFeedSummary $start $end 600 $null 279500 2000 279000 10000 $anchor
+$r.summary = @($s.rows, $s.pkgWattsMean, $s.pkgWattsMax, $s.pkgTempCMean, $s.pkgTempCMax, $s.pkgThrottledRows, [string]$s.reasons['pkgWattsMean'])
+# fail-closed: a stamp that still does not read (no seconds; minute 61; a US date) refuses the window, never a guessed time
+$first = ($window -split "`r?`n")[0]
+$r.noSeconds = PickSel (Select-CorePartitionFeedRowsFromStart @(($first -replace '^([^,]+),3:2:37\.000', '$1,3:2:.000')) $anchor 280000)
+$r.minute61 = PickSel (Select-CorePartitionFeedRowsFromStart @(($first -replace '^([^,]+),3:2:37\.000', '$1,3:61:5.000')) $anchor 280000)
+$r.usDate = PickSel (Select-CorePartitionFeedRowsFromStart @(($first -replace '^3\.12\.2026', '12/3/2026')) $anchor 280000)
+$r | ConvertTo-Json -Compress -Depth 5
+"""
+
+
+@requires_windows_pwsh
+class CorePartitionFeedRealRowStampTests(unittest.TestCase):
+    """CORE-PARTITION-PKG-FEED-ROW-STAMP-1: the real adapter rows, through the job's own selector and feed summary."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="core-partition-feed-real-")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        script = Path(cls._tmp.name) / "feed-real.ps1"
+        script.write_text(LIFT + FEED_REAL_ROWS_UNIT, encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_GEN": str(GENERATOR), "CP_FEED_FIXTURE": str(FEED_REAL_FIXTURE)})
+        cls.raw = proc
+        cls.r = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.returncode == 0 and proc.stdout.strip() else None
+        # the expected values, read from the fixture here and never by the code under test
+        rows = [ln.split(",") for ln in FEED_REAL_FIXTURE.read_text(encoding="ascii").splitlines()[1:] if ln]
+        cls.rows = rows
+        cls.watts = [float(c[4]) for c in rows]
+        cls.temps = [float(c[3]) for c in rows]
+        cls.throttled = sum(1 for c in rows if c[5].strip() == "Yes" or c[6].strip() == "Yes")
+
+    def setUp(self) -> None:
+        self.assertIsNotNone(self.r, f"the lifted helpers did not run: {self.raw.stdout[-3000:]}{self.raw.stderr[-3000:]}")
+
+    def test_the_fixture_is_the_real_unpadded_shape(self) -> None:
+        """Guards the fixture itself: 135 rows, every one with a single-digit minute, some with a single-digit second, CRLF or LF only."""
+        self.assertEqual(len(self.rows), 135)
+        self.assertTrue(all(re.fullmatch(r"\d{1,2}:\d:\d{1,2}\.\d{3}", c[1]) for c in self.rows), "a row lost the adapter's unpadded minute")
+        self.assertTrue(any(re.fullmatch(r"\d{1,2}:\d{1,2}:\d\.\d{3}", c[1]) for c in self.rows), "no row with an unpadded second")
+
+    def test_real_adapter_rows_are_selected_not_refused(self) -> None:
+        """RED on 858a33ee: the first row (3:2:37.000) does not match H:mm:ss, so the whole window is feed-row-stamp-unparseable."""
+        self.assertEqual(self.r["selected"], ["", 0, 135], self.r)
+        why, excluded, kept = self.r["selectedFromLateStart"]
+        self.assertEqual(why, "", self.r)
+        self.assertEqual(excluded + kept, 135, self.r)
+        self.assertGreater(excluded, 0, self.r)
+        self.assertGreater(kept, 0, self.r)
+
+    def test_real_adapter_rows_publish_the_package_fields(self) -> None:
+        """RED on 858a33ee: pkgWattsMean/Max, pkgTempCMean/Max and pkgThrottledRows null with feed-row-stamp-unparseable."""
+        rows, wmean, wmax, tmean, tmax, thr, why = self.r["summary"]
+        self.assertEqual(why, "", self.r)
+        self.assertEqual(rows, 135, self.r)
+        self.assertAlmostEqual(wmean, round(sum(self.watts) / len(self.watts), 2), places=2)
+        self.assertEqual(wmax, max(self.watts))
+        self.assertAlmostEqual(tmean, round(sum(self.temps) / len(self.temps), 2), places=2)
+        self.assertEqual(tmax, max(self.temps))
+        self.assertEqual(thr, self.throttled)
+
+    def test_a_stamp_that_still_does_not_read_is_refused(self) -> None:
+        """Fail-closed stays: no seconds, minute 61 and a US-ordered date are each feed-row-stamp-unparseable with no row kept."""
+        for case in ("noSeconds", "minute61", "usDate"):
+            with self.subTest(case=case):
+                self.assertEqual(self.r[case], ["feed-row-stamp-unparseable", None, 0], self.r)
+
+
 @requires_windows_pwsh
 class CorePartitionR13StartTests(unittest.TestCase):
     """r13 (Dot 6452868627, CP-FEED-START-ANCHOR): the feed window's start is bound to the measured session's playback start, or refused typed."""
