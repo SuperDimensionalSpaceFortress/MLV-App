@@ -2586,4 +2586,121 @@ TEST(PlaybackSlipHistogram, EveryPresenterAllocationSetsTheTextureAllocatedFlag)
         "s.textureAllocated = telemetryBoolValue( timing, \"gpu_playback_recon_texture_present_setup_texture_allocated\" );" ) ) ) );
     ASSERT_EQ( 1, static_cast<int>( mainWindow.count( QStringLiteral(
         "QStringLiteral(\"gpu_playback_recon_texture_present_setup_texture_allocated\"), st.texture_allocated );" ) ) ) );
+    // r5 iteration 1 (r5 adversary pass 11 A1): each set is guarded by a texture that was really created with storage
+    // (an allocateStorage that made no GL texture is not an allocation). Pass 11 A6: each guarded set is pinned with the
+    // line before it and the brace after it, so an inserted "if (false)" line, a same-line prefix or a moved set fails.
+    const auto pinned = []( const QString &source, const char *snippet ) -> int
+    {
+        return static_cast<int>( source.count( QString::fromLatin1( snippet ) ) );
+    };
+    ASSERT_EQ( 1, pinned( window,
+        "            gpuPresentEventNoteTextureRealloc(\"window_rgba16_texture_realloc\", texWidth, texHeight);\n"
+        "            // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5: a fresh allocation (never startup; an adopted pair is not one).\n"
+        "            // r5 iteration 1 (r5 adversary pass 11 A1): only one that really created a texture with storage.\n"
+        "            if ( m_texture->isCreated() && m_texture->isStorageAllocated() ) setupTiming.texture_allocated = true;\n"
+        "        }\n" ) );
+    ASSERT_EQ( 1, pinned( window,
+        "        gpuPresentEventNoteTextureRealloc(\"window_r16_texture_realloc\", texWidth, texHeight);\n"
+        "        // r5: a fresh R16 source allocation (iteration 1, pass 11 A1: one that really created a texture with storage)\n"
+        "        if ( m_gpuReconSourceTexture->isCreated() && m_gpuReconSourceTexture->isStorageAllocated() )\n"
+        "            setupTiming.texture_allocated = true;\n"
+        "    }\n" ) );
+    ASSERT_EQ( 1, pinned( viewport,
+        "        m_textureIsBayer16 = true;\n"
+        "        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5: a fresh allocation is never startup (PlaybackSlipHistogram.h).\n"
+        "        // r5 iteration 1 (r5 adversary pass 11 A1): only one that really created a texture with storage.\n"
+        "        if ( m_texture->isCreated() && m_texture->isStorageAllocated() ) setupTiming.texture_allocated = true;\n"
+        "    }\n"
+        "    const double samplingStartMs = elapsedMs();\n" ) );
+    ASSERT_EQ( 1, pinned( viewport,
+        "        gpuPresentEventNoteTextureRealloc(\"viewport_rgba16_texture_realloc\", width, height);\n"
+        "        // r5: a fresh RGBA16 output allocation (iteration 1, pass 11 A1: one that really created a texture with storage)\n"
+        "        if ( m_texture->isCreated() && m_texture->isStorageAllocated() ) setupTiming.texture_allocated = true;\n"
+        "    }\n" ) );
+    ASSERT_EQ( 1, pinned( viewport,
+        "        gpuPresentEventNoteTextureRealloc(\"viewport_r16_texture_realloc\", width, height);\n"
+        "        // r5: a fresh R16 source allocation (iteration 1, pass 11 A1: one that really created a texture with storage)\n"
+        "        if ( m_gpuReconSourceTexture->isCreated() && m_gpuReconSourceTexture->isStorageAllocated() )\n"
+        "            setupTiming.texture_allocated = true;\n"
+        "    }\n"
+        "    const double samplingStartMs = elapsedMs();\n" ) );
+}
+
+// r5 iteration 1 (r5 adversary pass 11 A2, the pass's own input): frame 0 is a reported pre-allocation refusal (total 0,
+// Program 1, Lut 1). Frame 1 allocates (confirmed), fails its handoff and shows the prepared image: total 0, parts
+// [1,2,0,0,0,67,0] (a sampling span of 0). Frame 2 allocates and succeeds at 8 ms; frames 3-5 keep at 8 ms; frame 6 keeps
+// at 75 ms. The confirmed allocation keeps ordinal 1 (steady), so frame 6 is ordinal 6: startup 0, steady 2, max 75 on 6.
+TEST(PlaybackSlipHistogram, AConfirmedAllocationKeepsItsOrdinalWithoutSamplingOrAPublishedTotal)
+{
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( r5Setup( 0, 0.0, { 1, 1, 0, 0, 0, 0, 0 }, false ) );   // legacy first, no ordinal
+    h.notePresentSetup( r5Setup( 1, 0.0, { 1, 2, 0, 0, 0, 67, 0 }, true ) );   // ordinal 1 (steady, 70 ms)
+    h.notePresentSetup( r5Setup( 2, 8.0, { 1, 1, 0, 0, 0, 5, 1 }, true ) );    // ordinal 2 (an allocation: steady)
+    for( int f = 3; f <= 5; ++f ) h.notePresentSetup( r5Setup( f, 8.0, { 1, 1, 0, 5, 0, 0, 1 }, false ) );   // 3..5
+    h.notePresentSetup( r5Setup( 6, 75.0, { 1, 1, 0, 72, 0, 0, 1 }, false ) );  // ordinal 6: steady
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 2, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 2, s.presentSetupOver50Steady );
+    ASSERT_TRUE( s.presentSetupMaxSteadyMs == 75.0 );
+    ASSERT_EQ( 6, s.presentSetupMaxSteadyFrame );
+}
+
+// r5 iteration 1 (r5 adversary pass 11 A3): the bulk count never takes ordinal 1 either. Reset, noteUnreportedSetupBlocks(1),
+// then frames 0-4 at [8,8,8,8,70]: frame 0 is the allocation (ordinal 1), frame 4 is ordinal 5, the last startup one.
+TEST(PlaybackSlipHistogram, TheBulkUnreportedCountNeverTakesTheAllocationOrdinal)
+{
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.noteUnreportedSetupBlocks( 1 );
+    for( int f = 0; f <= 3; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );
+    h.notePresentSetup( framedSetup( 70.0, 4 ) );
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, s.presentSetupOver50 );
+    ASSERT_EQ( 1, s.presentSetupOver50Startup );
+    ASSERT_EQ( 0, s.presentSetupOver50Steady );
+}
+
+// r5 iteration 1 (r5 adversary pass 11 A5): a total or part under half a ns rounds to 0 ns: it timed nothing, proves no
+// block ran and reads as 0 ms. Frame 0 (total 0.00000049, all parts zero) is then a phantom legacy first, and the
+// allocating frame 1 (70 ms, Realloc 69, Sampling 1) holds ordinal 1: never startup.
+TEST(PlaybackSlipHistogram, AValueUnderHalfANanosecondTimedNothing)
+{
+    using playback_slip::SetupPart;
+    const playback_slip::PresentSetupSample tiny = r5Setup( 0, 0.00000049, { 0, 0, 0, 0, 0, 0, 0 }, false );
+    ASSERT_FALSE( playback_slip::presentSetupMeasured( tiny ) );
+    ASSERT_TRUE( playback_slip::presentSetupEffectiveMs( tiny ) == 0.0 );
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( tiny );
+    h.notePresentSetup( r5Setup( 1, 70.0, { 0, 0, 0, 0, 0, 69, 1 }, false ) );
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+
+    // differential: generated sub-10-ns values against an exact integer oracle. The value is t tenths of a ns, so
+    // it rounds to 1 ns or more exactly when t >= 5 (every exact half, t % 10 == 5, is skipped: its double may sit on
+    // either side). It is fed as the total alone and as one part alone.
+    unsigned long long state = 0x9E3779B97F4A7C15ULL;
+    int mismatches = 0;
+    for( int c = 0; c < 20000; ++c )
+    {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        const long long t = static_cast<long long>( ( state >> 17 ) % 100ULL );   // 0.0 .. 9.9 ns
+        if( t % 10 == 5 ) continue;
+        const double ms = static_cast<double>( t ) / 10000000.0;
+        const bool oracleTimed = t >= 5;
+        const long long oracleNs = ( t + 5 ) / 10;                                  // nearest ns (no half reaches here)
+        playback_slip::PresentSetupSample total = r5Setup( 3, ms, { 0, 0, 0, 0, 0, 0, 0 }, false );
+        playback_slip::PresentSetupSample part = r5Setup( 3, 0.0, { 0, 0, 0, 0, 0, 0, 0 }, false );
+        part.partsMs[static_cast<size_t>( c % 7 )] = ms;
+        const double oracleMs = static_cast<double>( oracleNs ) / 1000000.0;
+        if( playback_slip::presentSetupMeasured( total ) != oracleTimed ) ++mismatches;
+        if( playback_slip::presentSetupMeasured( part ) != oracleTimed ) ++mismatches;
+        if( playback_slip::presentSetupEffectiveMs( total ) != oracleMs ) ++mismatches;
+        if( playback_slip::presentSetupEffectiveMs( part ) != oracleMs ) ++mismatches;
+    }
+    ASSERT_EQ( 0, mismatches );
 }
