@@ -215,10 +215,13 @@ public:
         }
     }
 
-    /*! A public stop (pause, seek, resize): silence, but keep the sink running and held. */
+    /*! A public stop (pause, seek, resize): silence, but keep the sink running and held.
+     *  r4 (adversary pass 9 A4 on 75194f5d): an open sink is silenced whether or not it plays: a handover rejected as stale
+     *  (the stop's invalidate won its commit) already ran beforeHandOver, which may have scheduled a timed unmute; this stop's
+     *  silence() supersedes it, so old PCM still queued is never unmuted after the stop. */
     void stop()
     {
-        if( m_open && m_playing ) m_sink.silence();
+        if( m_open ) m_sink.silence();
         m_playing = false;
     }
 
