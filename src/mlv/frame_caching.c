@@ -113,7 +113,7 @@ int mlvMarkFrameBad(mlvObject_t * video, uint64_t frameIndex)
     if (!video || !video->frame_health || frameIndex >= video->frame_health_frames) return 0;
 #if defined(__GNUC__)
     const int delay_us = __atomic_load_n(&g_mlv_mark_frame_bad_delay_us, __ATOMIC_ACQUIRE);
-    if (delay_us > 0) usleep(delay_us);
+    if (delay_us) usleep(delay_us);   /* the setter stores 0 or a positive pause */
     const uint8_t previous = __atomic_exchange_n(&video->frame_health[frameIndex], (uint8_t)MLV_FRAME_HEALTH_BAD,
                                                  __ATOMIC_ACQ_REL);
     if (previous == MLV_FRAME_HEALTH_BAD) return 0;
