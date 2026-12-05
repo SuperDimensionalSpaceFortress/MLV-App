@@ -1806,3 +1806,56 @@ TEST( PlaybackAvSyncPolicy, R5P12A1_ATimedOutBarrierLeavesTheAwaitedResyncsUnset
     const int settleAt = source.lastIndexOf( QStringLiteral( "if( avSyncBarrierPassed ) settleAvSyncResyncAwait();" ), smokeAt );
     AV_CHECK( settleAt > 0 && smokeAt - settleAt < 300, "settled only past the barrier" );
 }
+
+/* R5P11A2 (r5, adversary pass 11 A2 on 489c5da4): the tick's catch-up is measured from where the tick's OWN request lands, since
+ * MainWindow adds it on top of that request (withCatchUp). The adversary's input: 25 fps, anchor frame 100 at 1000 ms, landed lag
+ * 60 ms, picture at 100, tick at 1500 ms with a 12.5-frame request: the audio is at 4440 ms (frame 111), behind where the request
+ * alone lands (112.5): no catch-up (it used to queue 11 frames, request 23.5, land at 113.5 and swing the drift to -80 ms, past -T).
+ * Then a property check against the exact oracle over generated inputs: the request plus the catch-up lands at
+ * max( request's landing, the audio's frame ), never past the audio. */
+TEST( PlaybackAvSyncPolicy, R5P11A2_ACatchUpIsMeasuredFromTheTicksOwnRequest )
+{
+    const double fps = 25.0;
+    const double bound = 1000.0;
+    Eligibility e = allEligible();
+    e.audioLagMs = 60.0;
+    e.audibleFromMs = 1200.0;
+    e.audioEndMs = 100000.0;
+    const double inf = std::numeric_limits<double>::infinity();
+    {
+        Controller c;
+        c.anchor( 100, 1000.0 );
+        const Decision d = c.onTick( e, 100.0, 1500.0, fps, inf, 12.5 );
+        const double take = c.takeCatchUpFrames();
+        AV_CHECK( d.action != Action::CatchUpVideo && take == 0.0, "queued " + fmt( take ) + " frames past the request" );
+        AV_CHECK( 100.0 + playback_av_sync::withCatchUp( 12.5, take, bound ) == 112.5, "the request alone" );
+    }
+    {
+        Controller c;   // the control: audio well ahead (frame 136 at 2500 ms): the catch-up lands exactly on it
+        c.anchor( 100, 1000.0 );
+        const Decision d = c.onTick( e, 100.0, 2500.0, fps, inf, 12.5 );
+        const double take = c.takeCatchUpFrames();
+        AV_CHECK( d.action == Action::CatchUpVideo, "the control catches up" );
+        AV_CHECK( std::fabs( 100.0 + playback_av_sync::withCatchUp( 12.5, take, bound ) - 136.0 ) < 1e-9, "landed off the audio: take=" + fmt( take ) );
+    }
+    Lcg rng( 20261205u );
+    for( int trial = 0; trial < 500; ++trial )
+    {
+        const double pos = 100.0 + std::floor( rng.unit() * 50.0 );
+        const double request = rng.unit() * 20.0;
+        const double aheadFrames = 2.0 + rng.unit() * 40.0;   // the audio this many frames past the picture (always >= T)
+        Eligibility g = allEligible();
+        Controller c;
+        c.anchor( static_cast<int>( pos ), 1000.0 );
+        const double nowMs = 1000.0 + aheadFrames * 1000.0 / fps;
+        c.onTick( g, pos, nowMs, fps, inf, request );
+        const double landing = pos + playback_av_sync::withCatchUp( request, c.takeCatchUpFrames(), bound );
+        const double audioFrames = pos + aheadFrames;
+        const double oracle = pos + request > audioFrames ? pos + request : audioFrames;
+        AV_CHECK( std::fabs( landing - oracle ) < 1e-9,
+                  "trial " + fmt( trial ) + " request=" + fmt( request ) + " ahead=" + fmt( aheadFrames ) + " landing=" + fmt( landing ) );
+    }
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    AV_CHECK( source.contains( QStringLiteral( "playbackConformActive() ) - dropFrameStart - avSyncRequestFrames, avSyncRequestFrames );" ) ),
+              "MainWindow passes the tick's own request" );
+}
