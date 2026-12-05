@@ -28,9 +28,11 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <mutex>
+#include <vector>
 
 namespace playback_audio_start
 {
@@ -150,17 +152,16 @@ public:
      *  the served and processed counts it times the content that actually plays, whenever the open happened. NaN: unknown
      *  (the engine then takes the clock reads around the open as the lag, which can only over-state it). */
     virtual double contentServedSinceOpenMs() { return std::numeric_limits<double>::quiet_NaN(); }
-    /*! r3 (adversary pass 7 A4 on 86546806): handOver() when \a queuedMs of earlier output (served, not yet processed) is
-     *  still ahead of the content: a sink muted by a stop stays muted until that old output has played out. */
-    virtual void handOverAfterQueued( double contentMs, double queuedMs )
-    {
-        (void)queuedMs;
-        handOver( contentMs );
-    }
-    virtual void beforeHandOver( double ) {}   // r3 p8 RED stub
+    /*! r3 (adversary pass 7 A4 on 86546806): right before a handover (OUTSIDE its commit, pass 8 A5 on 2235d773: the session
+     *  lock holds only the gate open), with \a queuedMs of earlier output (served, not yet processed) still ahead of the content:
+     *  a sink muted by a stop stays muted until that old output has played out. */
+    virtual void beforeHandOver( double queuedMs ) { (void)queuedMs; }
 };
 
-inline constexpr double kUnmuteGuardMs = 0.0;   // r3 p8 RED stub
+/*! r3 fix iteration 2 (adversary pass 8 A3 on 2235d773): a muted sink unmutes this long after the old output it still queued
+ *  should have left Qt's ring: Qt 6.10's WASAPI stream moves the ring into the host buffer once per 10 ms device period, so the
+ *  last old PCM leaves it up to a period after the queued length says. */
+inline constexpr double kUnmuteGuardMs = 12.0;
 
 /*! The held-sink state machine. Audio thread only. */
 class StartEngine
@@ -308,8 +309,10 @@ public:
             const double tryQueuedMs = outputLatencyMs( servedMs, processedMs, 0.0 );   // pass 7 A4: old output still in the ring
             const double tryHandoverMs = m_sink.nowMs();
             const double tryContentMs = handoverContentMs( frame, tryHandoverMs - presentMs, tryLatencyMs, m_fps );
+            // pass 8 A5: the volume work (an unmute, or one timed after the old output) runs here, outside the commit
+            m_sink.beforeHandOver( tryQueuedMs );
             // a stale commit opens nothing; a gate an earlier attempt opened stays this sync's (the stop's silence follows it)
-            if( !commit( [&]() { m_sink.handOverAfterQueued( tryContentMs, tryQueuedMs ); } ) ) break;
+            if( !commit( [&]() { m_sink.handOver( tryContentMs ); } ) ) break;
             handedOver = true;
             latencyMs = tryLatencyMs;
             handoverMs = tryHandoverMs;
@@ -350,29 +353,25 @@ private:
      *  be audible at \a plannedAudibleMs; the newest content served since then (contentServedSinceOpenMs) is audible after what
      *  is queued ahead of it (served minus processed, plus the host buffer), so lag = now + that latency - ( planned + served
      *  since the open ), whenever the open happened (a pause before it is lag, a pause after it is not). The clock is read on
-     *  both sides of the sink reads; a bracket wider than kHandoverSlackMs is read again (up to kMaxHandoverAttempts) and the
-     *  tightest is used. A sink that cannot say (NaN) gives \a clockLagMs, the clock reads around the open. */
+     *  both sides of the sink reads; a bracket wider than kHandoverSlackMs is read again (up to kMaxHandoverAttempts). Fix
+     *  iteration 2 (pass 8 A1 on 2235d773): only a probe inside the slack is used (a wide one cannot say when its reads were
+     *  taken: its midpoint invented lag); none: NaN, unknown, and the drift check stands down (Eligibility::audioLagMs).
+     *  A sink that cannot report its served content gives \a clockLagMs, the clock reads around the open. */
     double measuredContentLagMs( double plannedAudibleMs, double clockLagMs )
     {
-        double best = std::numeric_limits<double>::quiet_NaN();
-        double bestBracket = std::numeric_limits<double>::infinity();
         for( int attempt = 1; attempt <= kMaxHandoverAttempts; ++attempt )
         {
             const double beforeMs = m_sink.nowMs();
             const double sinceOpenMs = m_sink.contentServedSinceOpenMs();
-            if( !std::isfinite( sinceOpenMs ) ) break;
+            if( !std::isfinite( sinceOpenMs ) ) return clockLagMs > 0.0 ? clockLagMs : 0.0;
             const double servedMs = m_sink.servedMs();
             const double processedMs = m_sink.processedMs();
             const double afterMs = m_sink.nowMs();
-            const double bracket = afterMs - beforeMs;
-            if( !( bracket < bestBracket ) ) continue;
-            bestBracket = bracket;
+            if( !( afterMs - beforeMs <= kHandoverSlackMs ) ) continue;
             const double midMs = 0.5 * ( beforeMs + afterMs );
-            best = midMs + outputLatencyMs( servedMs, processedMs, m_hostBufferMs ) - ( plannedAudibleMs + sinceOpenMs );
-            if( bracket <= kHandoverSlackMs ) break;
+            return midMs + outputLatencyMs( servedMs, processedMs, m_hostBufferMs ) - ( plannedAudibleMs + sinceOpenMs );
         }
-        if( std::isfinite( best ) ) return best;
-        return clockLagMs > 0.0 ? clockLagMs : 0.0;
+        return std::numeric_limits<double>::quiet_NaN();
     }
 
     bool openNow()
@@ -447,8 +446,6 @@ class SyncOutcomeLog
 public:
     enum class Outcome { Pending, Landed, NotLanded };
     static constexpr std::uint64_t kCapacity = 16;
-    /*! r2 (adversary pass 5 A3 on 09877b30): at most this many watched tickets are held at once (the oldest gives way). */
-    static constexpr std::uint64_t kMaxWatched = 64;
     void note( std::uint64_t ticket, bool landed )
     {
         if( ticket == 0 ) return;
@@ -476,12 +473,8 @@ public:
         if( ticket == 0 ) return;
         for( const Watched &w : m_watched )
             if( w.ticket == ticket ) return;
-        if( m_watchedCount == kMaxWatched )
-        {
-            for( std::uint64_t i = 1; i < kMaxWatched; ++i ) m_watched[i - 1] = m_watched[i];
-            --m_watchedCount;
-        }
-        Watched &w = m_watched[m_watchedCount++];
+        // r3 fix iteration 2 (advisory pass 6 A7 / 7 A8 / 8 A6): never evicted; the caller releases every ticket it watches
+        Watched w;
         w.ticket = ticket;
         w.outcome = Outcome::Pending;
         if( ticket <= m_newest )
@@ -489,15 +482,14 @@ public:
             const Slot &slot = m_slots[ticket % kCapacity];
             w.outcome = slot.ticket == ticket && slot.landed ? Outcome::Landed : Outcome::NotLanded;
         }
+        m_watched.push_back( w );
     }
     void release( std::uint64_t ticket )
     {
-        for( std::uint64_t i = 0; i < m_watchedCount; ++i )
+        for( std::size_t i = 0; i < m_watched.size(); ++i )
         {
             if( m_watched[i].ticket != ticket ) continue;
-            for( std::uint64_t j = i + 1; j < m_watchedCount; ++j ) m_watched[j - 1] = m_watched[j];
-            --m_watchedCount;
-            m_watched[m_watchedCount] = Watched();
+            m_watched.erase( m_watched.begin() + static_cast<std::ptrdiff_t>( i ) );
             return;
         }
     }
@@ -515,8 +507,7 @@ private:
     };
     Slot m_slots[kCapacity];
     std::uint64_t m_newest = 0;
-    Watched m_watched[kMaxWatched];
-    std::uint64_t m_watchedCount = 0;
+    std::vector<Watched> m_watched;
 };
 
 /*! MERGE-MASTER r6 (AUDIO-A1 residual, Dot 6544364013): the first present's consumer drops a requested sync that repeats

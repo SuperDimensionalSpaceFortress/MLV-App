@@ -21932,6 +21932,8 @@ playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )
         }
         // pass 4 A6 (50f4cb3f): an output device that failed while playing is no clock, whatever landed before
         if( m_pAudioPlayback->sinkFailed() ) e.audioStarted = false;
+        // r3 fix iteration 2 (pass 8 A4): nor one that underran with content left since the landing (no PCM reached it)
+        if( m_pAudioPlayback->sinkStalled() ) e.audioStarted = false;
     }
     return e;
 }
@@ -33653,8 +33655,9 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
 
     // PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift correction over the measured session, on its own line (deltas from
     // the smoke start; the max and final drift restart there). r2 (A2): a resync landing after the last present is booked.
-    // r3 fix iteration 1 (pass 7 A5): first wait out a commit in progress, so a gate that already opened is booked here
-    if( m_pAudioPlayback ) m_pAudioPlayback->syncBarrier();
+    // r3 fix iteration 1 (pass 7 A5): first wait out a commit in progress, so a gate that already opened is booked here;
+    // fix iteration 2 (pass 8 A5): only when a resync is awaited (a commit holds only the gate open and its ticket note)
+    if( m_pAudioPlayback && !m_avSyncResyncAwaitTickets.empty() ) m_pAudioPlayback->syncBarrier();
     settleAvSyncResyncAwait();
     qInfo().noquote()
         << QStringLiteral( "playback_smoke.av_sync enabled=%1 checks=%2 catch_ups=%3 catch_up_frames=%4 "

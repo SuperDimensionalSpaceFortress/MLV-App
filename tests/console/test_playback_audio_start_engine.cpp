@@ -761,14 +761,11 @@ TEST(PlaybackAudioStartEngine, R3P7A3_APauseAfterAnOnTimeOpenIsNoLag)
 // new content (served minus processed), so the sink unmutes only once that old output has played out.
 TEST(PlaybackAudioStartEngine, R3P7A4_TheHandoverCarriesTheOldOutputStillQueued)
 {
+    // (r3 fix iteration 2, pass 8 A5: the queued length reaches the sink in beforeHandOver, outside the commit)
     struct RecordsQueued : public SimulatedSink
     {
         double queuedAtHandover = -1.0;
-        void handOverAfterQueued( double contentMs, double queuedMs ) override
-        {
-            queuedAtHandover = queuedMs;
-            handOver( contentMs );
-        }
+        void beforeHandOver( double queuedMs ) override { queuedAtHandover = queuedMs; }
     };
     RecordsQueued sink;
     StartEngine engine(sink);

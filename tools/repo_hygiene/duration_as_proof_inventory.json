@@ -4095,16 +4095,6 @@
       ]
     },
     {
-      "path": "platform/qt/PlaybackAudioStartPolicy.h",
-      "anchor": "return clockLagMs > 0.0 ? clockLagMs : 0.0 ;",
-      "class": "value_fallback_select",
-      "clock": "qpc_stage_clock",
-      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 fix iteration 1 (adversary pass 7 A3 on 86546806): a sink that cannot report its served content falls back to the clock reads around the gate open as the late-open lag, clamped at zero. A measured offset handed to the A/V policy, never a proof that a stage ran.",
-      "lines": [
-        372
-      ]
-    },
-    {
       "path": "platform/qt/PlaybackAvSyncPolicy.h",
       "anchor": "return delayMs >= 0.0 && delayMs <= kDeferredSampleSlackMs ;",
       "class": "value_fallback_select",
@@ -4162,6 +4152,16 @@
       "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 R35: a source-text pin of the held sink's timed-unmute condition (a string literal, not a comparison that runs). No stage or clock runs.",
       "lines": [
         1493
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAudioStartPolicy.h",
+      "anchor": "if ( ! std :: isfinite ( sinceOpenMs ) ) return clockLagMs > 0.0 ? clockLagMs : 0.0 ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 fix iteration 1 (adversary pass 7 A3 on 86546806): a sink that cannot report its served content falls back to the clock reads around the gate open as the late-open lag, clamped at zero. A measured offset handed to the A/V policy, never a proof that a stage ran.",
+      "lines": [
+        366
       ]
     }
   ]

@@ -34,10 +34,24 @@ public:
 
     bool isSequential() const override { return true; }
 
-    static qint64 audibleFrames( const QByteArray &pcm, int bytesPerFrame )   // r3 p8 RED stub (the old fixed pad)
+    /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 fix iteration 2 (adversary pass 8 A2 on 2235d773): the whole frames of \a pcm up to and
+     *  including its last frame holding any nonzero byte. The reader pads the synced PCM with zero frames (one, or up to two
+     *  1024-sample blocks): a fixed 1024-frame cut ended a clip with one frame of padding 21 ms early. Trailing true digital
+     *  silence reads as ended too, and nothing audible is lost. */
+    static qint64 audibleFrames( const QByteArray &pcm, int bytesPerFrame )
     {
-        const qint64 frames = bytesPerFrame > 0 ? pcm.size() / bytesPerFrame : 0;
-        return frames > 1024 ? frames - 1024 : 0;
+        if( bytesPerFrame <= 0 ) return 0;
+        qint64 frames = pcm.size() / bytesPerFrame;
+        const char *data = pcm.constData();
+        while( frames > 0 )
+        {
+            const char *frame = data + ( frames - 1 ) * bytesPerFrame;
+            bool silent = true;
+            for( int b = 0; b < bytesPerFrame && silent; ++b ) silent = frame[b] == 0;
+            if( !silent ) break;
+            --frames;
+        }
+        return frames;
     }
 
     /*! Whole frames for \a ms of audio (never negative). */

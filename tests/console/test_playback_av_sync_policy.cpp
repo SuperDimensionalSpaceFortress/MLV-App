@@ -1237,9 +1237,8 @@ TEST( PlaybackAvSyncPolicy, R26_ALaterSyncRequestSupersedesAWaitingAvResync )
     AV_CHECK( requestAt >= 0 && flagAt > requestAt, "A5 the A/V flag is set after its own request" );
     AV_CHECK( !check.contains( QStringLiteral( "m_avSyncResyncRequested = true;" ) ), "A5 no unconditional flag" );
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
-    AV_CHECK( audio.contains( QStringLiteral( "constexpr qint64 kMlvAudioPadFrames = 1024;" ) )
-              && audio.contains( QStringLiteral( "const qint64 audible = frames > kMlvAudioPadFrames ? frames - kMlvAudioPadFrames : 0;" ) ),
-              "A6 the alignment pad is not audio" );
+    // (r3 fix iteration 2, deliberate re-pin for pass 8 A2: the pad is found, not assumed: the last nonzero frame; R38)
+    AV_CHECK( audio.contains( QStringLiteral( "PlaybackAudioGate::audibleFrames( m_content, bytesPerFrame )" ) ), "A6 the alignment pad is not audio" );
     const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( settle.contains( QStringLiteral( "m_pAudioPlayback->releaseSyncOutcome( ticket );" ) ), "A3 released once booked" );
     AV_CHECK( source.contains( QStringLiteral( "m_pAudioPlayback->watchSyncOutcome( m_avSyncResyncAwaitTickets.back() );" ) ), "A3 watched when awaited" );
@@ -1388,12 +1387,13 @@ TEST( PlaybackAvSyncPolicy, R30_AHeldSinkStopMutesWhatItAlreadyQueued )
     const QString silence = bodyBetween( audio, QStringLiteral( "void silence() override" ), QStringLiteral( "\n    }\n" ) );
     AV_CHECK( silence.contains( QStringLiteral( "m_owner.m_pAudioOutput->setVolume( 0.0 );" ) ), "the stop mutes the queued output" );
     AV_CHECK( silence.contains( QStringLiteral( "m_gate->closeGate( 0 );" ) ), "and closes the gate" );
-    // (r3 fix iteration 1, pass 7 A4: the unmute is in handOverAfterQueued, immediate only with no old output queued; R35)
-    const QString handOver = bodyBetween( audio, QStringLiteral( "void handOverAfterQueued( double contentMs, double queuedMs ) override" ),
-                                          QStringLiteral( "\n    }\n" ) );
-    const int volumeAt = handOver.indexOf( QStringLiteral( "m_owner.m_pAudioOutput->setVolume( 1.0 );   // r3 (A5)" ) );
-    const int openAt = handOver.indexOf( QStringLiteral( "m_gate->openAt(" ) );
-    AV_CHECK( volumeAt >= 0 && openAt > volumeAt, "the handover unmutes before it opens the gate" );
+    // (r3 fix iterations 1 and 2, pass 7 A4 / pass 8 A5: the unmute is in beforeHandOver, which the engine calls before the
+    // commit that opens the gate (R3P8A5), immediate only with no old output queued; R35)
+    const QString before = bodyBetween( audio, QStringLiteral( "void beforeHandOver( double queuedMs ) override" ), QStringLiteral( "\n    }\n" ) );
+    AV_CHECK( before.contains( QStringLiteral( "m_owner.m_pAudioOutput->setVolume( 1.0 );   // r3 (A5)" ) ), "the handover unmutes" );
+    const QString handOver = bodyBetween( audio, QStringLiteral( "void handOver( double contentMs ) override" ), QStringLiteral( "\n    }\n" ) );
+    AV_CHECK( handOver.contains( QStringLiteral( "m_gate->openAt(" ) ) && !handOver.contains( QStringLiteral( "setVolume" ) ),
+              "the commit's open holds no volume call" );
 }
 
 /* R31 (r3, adversary pass 6 A6 on b881e24b): Play A's resync ticket is still pending when A's summary closes; Play B must never
@@ -1487,8 +1487,8 @@ TEST( PlaybackAvSyncPolicy, R34_TheDuplicateMemoRecordsTheFrameTheAudioWasSynced
 TEST( PlaybackAvSyncPolicy, R35_TheUnmuteWaitsForTheOldOutput )
 {
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
-    const QString handOver = bodyBetween( audio, QStringLiteral( "void handOverAfterQueued( double contentMs, double queuedMs ) override" ),
-                                          QStringLiteral( "\n    }\n" ) );
+    // (r3 fix iteration 2: in beforeHandOver, outside the commit; pass 8 A5)
+    const QString handOver = bodyBetween( audio, QStringLiteral( "void beforeHandOver( double queuedMs ) override" ), QStringLiteral( "\n    }\n" ) );
     AV_CHECK( handOver.contains( QStringLiteral( "QTimer::singleShot(" ) ) && handOver.contains( QStringLiteral( "Qt::PreciseTimer" ) ), "a timed unmute" );
     AV_CHECK( handOver.contains( QStringLiteral( "if( generation != m_unmuteGeneration ) return;" ) ), "a later stop cancels it" );
     AV_CHECK( handOver.contains( QStringLiteral( "m_owner.m_pAudioOutput && m_gate && m_muted && queuedMs > 0.0" ) ), "only a muted sink with old output waits" );

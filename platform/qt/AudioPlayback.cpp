@@ -117,18 +117,18 @@ public:
         if( m_gate ) m_gate->closeGate( 0 );
     }
 
-    void handOver( double contentMs ) override { handOverAfterQueued( contentMs, 0.0 ); }
-
     // r3 (adversary pass 7 A4 on 86546806): \a queuedMs of old output (served before the stop, still in Qt's ring) plays ahead
-    // of the new content. A muted sink stays muted until it has played out: a precise single-shot timer on this (the audio)
-    // thread unmutes it then, unless a later stop or handover superseded it. The gate is the timer's context, so a sink
-    // reset (which destroys the gate) cancels it.
-    void handOverAfterQueued( double contentMs, double queuedMs ) override
+    // of the new content. A muted sink stays muted until it has played out (plus kUnmuteGuardMs, pass 8 A3: Qt moves the ring
+    // into the host buffer once a device period): a precise single-shot timer on this (the audio) thread unmutes it then, unless
+    // a later stop or handover superseded it. The gate is the timer's context, so a sink reset (which destroys the gate) cancels
+    // it. Fix iteration 2 (pass 8 A5 on 2235d773): called BEFORE the commit, so no volume call runs under the session lock.
+    void beforeHandOver( double queuedMs ) override
     {
         const quint64 generation = ++m_unmuteGeneration;
         if( m_owner.m_pAudioOutput && m_gate && m_muted && queuedMs > 0.0 )
         {
-            QTimer::singleShot( static_cast<int>( std::ceil( queuedMs ) ), Qt::PreciseTimer, m_gate.get(), [this, generation]()
+            QTimer::singleShot( static_cast<int>( std::ceil( queuedMs + playback_audio_start::kUnmuteGuardMs ) ), Qt::PreciseTimer,
+                                m_gate.get(), [this, generation]()
             {
                 if( generation != m_unmuteGeneration ) return;
                 m_muted = false;
@@ -140,8 +140,17 @@ public:
             m_muted = false;
             m_owner.m_pAudioOutput->setVolume( 1.0 );   // r3 (A5): nothing old is queued: unmuted before the gate opens
         }
+    }
+
+    // inside the commit (the session lock): only the gate open, and the stall flag of the previous landing cleared
+    void handOver( double contentMs ) override
+    {
+        m_owner.m_sinkStalled.store( false );   // r3 fix iteration 2 (pass 8 A4): a new landing is a new clock
         if( m_gate ) m_gate->openAt( m_gate->bytesForMs( contentMs ) );
     }
+
+    // r3 fix iteration 2 (pass 8 A4 on 2235d773): the gate is open with content left to serve (an underrun then is a stall)
+    bool contentPending() const { return m_gate && m_gate->gateOpen() && m_gate->bytesAvailable() > 0; }
 
     // r3 (adversary pass 7 A3 on 86546806): the content served since the newest handover (what the engine times the lag by)
     double contentServedSinceOpenMs() override
@@ -155,18 +164,16 @@ public:
     }
     double servedMs() override { return m_gate ? m_gate->msForBytes( m_gate->servedBytes() ) : 0.0; }
 
-    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A6 on 2a06342c): the clip's audio ends here on the video timeline. Pass 5
-    // A6 (09877b30): src/mlv/audio_mlv.c rounds the synced PCM up to a whole 1024-sample block PLUS one more block of zeros,
-    // so the last kMlvAudioPadFrames sample frames may be padding: the end is read that much early (never late).
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A6 on 2a06342c): the clip's audio ends here on the video timeline. r3 fix
+    // iteration 2 (pass 8 A2 on 2235d773): after its last nonzero sample frame (src/mlv/audio_mlv.c pads the synced PCM with
+    // zero frames; a fixed 1024-frame cut ended a clip with one padding frame 21 ms early). Scanned once per held sink.
     double contentEndMs() override
     {
-        constexpr qint64 kMlvAudioPadFrames = 1024;
         const int bytesPerFrame = m_format.channelCount() * 2;
         const int sampleRate = m_format.sampleRate();
         if( bytesPerFrame <= 0 || sampleRate <= 0 ) return 0.0;
-        const qint64 frames = m_content.size() / bytesPerFrame;
-        const qint64 audible = frames > kMlvAudioPadFrames ? frames - kMlvAudioPadFrames : 0;
-        return static_cast<double>( audible ) * 1000.0 / sampleRate;
+        if( m_audibleFrames < 0 ) m_audibleFrames = PlaybackAudioGate::audibleFrames( m_content, bytesPerFrame );
+        return static_cast<double>( m_audibleFrames ) * 1000.0 / sampleRate;
     }
 
     const char *unhealthyReason() override
@@ -190,11 +197,17 @@ private:
     void watchSinkErrorsOf( Sink *sink )
     {
         AudioPlayback *owner = &m_owner;
-        QObject::connect( sink, &Sink::stateChanged, owner, [owner, sink]( QAudio::State )
+        QObject::connect( sink, &Sink::stateChanged, owner, [owner, sink]( QAudio::State state )
         {
             const QAudio::Error error = sink->error();
             if( error == QAudio::OpenError || error == QAudio::IOError || error == QAudio::FatalError )
                 owner->m_sinkFailed.store( true );
+            // r3 fix iteration 2 (adversary pass 8 A4 on 2235d773): an underrun while the gate is open with content left
+            // means no PCM reached the device for a while: the landed sync is no clock until the next handover clears it.
+            // (Read through the owner, which outlives any queued call; the held sink and its gate live on this thread.)
+            if( state == QAudio::IdleState && error == QAudio::UnderrunError
+             && owner->m_pHeldSink && owner->m_pHeldSink->contentPending() )
+                owner->m_sinkStalled.store( true );
         } );
     }
 
@@ -212,6 +225,7 @@ private:
     std::unique_ptr<PlaybackAudioGate> m_gate;
     quint64 m_unmuteGeneration = 0;   // r3 (pass 7 A4): audio thread only
     bool m_muted = false;
+    qint64 m_audibleFrames = -1;      // r3 fix iteration 2 (pass 8 A2): scanned at the first contentEndMs()
 };
 
 //Constructor

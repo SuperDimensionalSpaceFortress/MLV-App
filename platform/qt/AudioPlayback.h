@@ -86,6 +86,9 @@ public:
     /*! r2 (adversary pass 4 A6 on 50f4cb3f): any thread. The output device failed (a stream or open error) since the newest
      *  successful open: whatever landed is not playing. */
     bool sinkFailed( void ) const { return m_sinkFailed.load(); }
+    /*! r3 fix iteration 2 (adversary pass 8 A4): any thread. The sink underran with the gate open and content left since the
+     *  newest handover: the landed sync is no clock until the next one. */
+    bool sinkStalled( void ) const { return m_sinkStalled.load(); }
 
 private:
     void initEngineFromBytes( const QByteArray &audio, uint32_t sampleRate, uint16_t channels, double frameRate );
@@ -130,6 +133,7 @@ private:
     std::atomic<quint64> m_syncPostedTicket { 0 };      // PLAYBACK-AV-SYNC-CONTINUOUS-1: GUI thread, per syncAndPlay()
     std::atomic<quint64> m_syncLandedTicket { 0 };      // audio thread: the newest ticket whose content was handed over
     std::atomic<bool> m_sinkFailed { false };           // r2 (A6 pass 4): the sink's stream failed since its newest open
+    std::atomic<bool> m_sinkStalled { false };          // r3 (pass 8 A4): underran with content left since the newest handover
     playback_audio_start::SessionStamp m_session;      // stop() invalidates syncs posted before it
     mutable QMutex m_reportMutex;
     StartReport m_report;
