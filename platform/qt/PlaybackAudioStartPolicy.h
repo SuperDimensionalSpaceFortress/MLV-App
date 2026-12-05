@@ -460,9 +460,14 @@ public:
     bool isCurrent( std::uint64_t stamp ) const { return stamp == m_generation.load(); }
     /*! r3 (adversary pass 7 A5 on 86546806): returns once no runIfCurrent() is in progress (a commit holds only the gate open
      *  and its ticket note), so an outcome read after it sees every handover that had already opened its gate. Not a stop. */
-    void barrier()
+    /*! r4 fix iteration 2 (adversary pass 11 A1 on 489c5da4): waits at most kBarrierWaitMs (the GUI never blocks on a descheduled
+     *  audio worker); false when a commit was still in progress then (its ticket then reads pending: reported unsettled). */
+    static constexpr int kBarrierWaitMs = 100;
+    bool barrier()
     {
-        std::lock_guard<std::timed_mutex> lock( m_mutex );
+        if( !m_mutex.try_lock_for( std::chrono::milliseconds( kBarrierWaitMs ) ) ) return false;
+        m_mutex.unlock();
+        return true;
     }
     /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A3 on 2a06342c): runs \a work (the gate open) only while \a stamp is
      *  current, as ONE step with the check: a stop's invalidate() is published before it waits, so no sync checked after it
