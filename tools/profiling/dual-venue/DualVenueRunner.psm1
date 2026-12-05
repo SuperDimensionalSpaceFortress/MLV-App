@@ -3395,7 +3395,10 @@ function Get-DvLogRecordDiscardedText {
 # VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1 r2: the path of a source location. It starts with a drive (`C:/`), a separator, a first directory (one that holds
 # `=` holds no space) or a bare file name with an extension. No character is one Windows forbids in a name (r4, adversary A1 on fea362c1: the first directory
 # too), so a second location or a `key:value` (both hold a `:`) is never part of it.
-$script:DvSourceLocationPath = [regex]::new('\A(?:[A-Za-z]:[\\/]|[\\/]|[^\s:()\\/"<>|*?\x00-\x1f]+[\\/]|[^=:(\\/"<>|*?\x00-\x1f]+[\\/]|[^\s=:()\\/"<>|*?\x00-\x1f]+\.[A-Za-z]+\z)[^:"<>|*?\x00-\x1f]*\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+# r5 (sol r4 blocker on f0f3a77e): or a device prefix, optionally followed by a drive: `\\?\` (extended length: `\\?\C:\`, `\\?\UNC\server\share\`,
+# `\\?\Volume{...}\`), `\\.\`, either slash in its separators (Win32 reads `//?/` and `//./` as device paths), or the NT `\??\`. Its `?` and the drive's `:`
+# are the only such characters allowed, and only there; the rest of the path follows the same rule as any other.
+$script:DvSourceLocationPath = [regex]::new('\A(?:(?:[\\/]{2}[?.][\\/]|\\\?\?\\)(?:[A-Za-z]:[\\/])?|[A-Za-z]:[\\/]|[\\/]|[^\s:()\\/"<>|*?\x00-\x1f]+[\\/]|[^=:(\\/"<>|*?\x00-\x1f]+[\\/]|[^\s=:()\\/"<>|*?\x00-\x1f]+\.[A-Za-z]+\z)[^:"<>|*?\x00-\x1f]*\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
 
 function Get-DvTextBeforeSourceLocation {
     <#
@@ -3408,7 +3411,8 @@ function Get-DvTextBeforeSourceLocation {
     however the line is read, so it declares nothing, but it is dropped only when it is a valid location by itself (DvSourceLocationPath); otherwise the whole
     cut text is returned. Text before the last ` (` is returned whole: under one reading it is record text, so a reader counts every mention in it, a whole
     folder name too, and may refuse (a good leg with a folder named like a key before a folder holding ` (` reads UNKNOWN); it never reads a second
-    declaration as none.
+    declaration as none. r5 (sol r4 blocker on f0f3a77e): a device-prefixed path (`\\?\C:\...`, `\\?\UNC\server\share\...`, `\\.\C:\...`) with one opener is
+    a valid location, so its folder names declare nothing.
     #>
     param([AllowNull()][AllowEmptyString()][string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return '' }
