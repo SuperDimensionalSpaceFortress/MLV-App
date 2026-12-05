@@ -3446,7 +3446,9 @@ _R3_STAMP = "2026-12-04T00:00:00.123456789Z"
     '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":{"from":"luna"}}',
     '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"yesterday"}',
     '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol"}',
-    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s","clientVersion":true}' % _R3_STAMP])
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s","clientVersion":true}' % _R3_STAMP,
+    # r4 pass A5: 'cache' is emitted only on failure; a success result carrying it (here an object) is refused
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s","cache":{"path":"other.json"}}' % _R3_STAMP])
 def test_codex_resolver_result_with_ambiguous_or_untyped_members_fails_closed(fixture_tree, out):
     # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A1-A3): the lane reads the resolver result strictly --
     # a JSON object whose member names are known and unique (compared ordinally), ok JSON true, tier
@@ -4399,7 +4401,10 @@ def test_codex_workspace_write_lane_keeps_mcp_servers_unchanged(fixture_tree):
     # LANE-MODEL-CURRENCY-SOL-6-2-1 r4 (`$` anchor class, sibling of the pin version pattern): `$` also
     # matched before a final LF, so 'node_repl<LF>' passed and its -c key could not disable that server.
     ('[{"name":"node_repl\\n","enabled":true}]', "0"),
-], ids=["exit-nonzero","unparseable","not-an-array","nameless-entry","unsafe-name","name-trailing-lf"])
+    # r4 pass A6: -notmatch is case-insensitive, so [A-Za-z] also matched U+212A KELVIN SIGN and U+0130
+    ('[{"name":"\\u212a","enabled":true}]', "0"),
+    ('[{"name":"\\u0130","enabled":true}]', "0"),
+], ids=["exit-nonzero","unparseable","not-an-array","nameless-entry","unsafe-name","name-trailing-lf","name-kelvin","name-dotted-i"])
 def test_codex_read_only_lane_refuses_launch_when_mcp_list_is_unreadable(fixture_tree, output, exit_code):
     cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
     listing=fixture_tree["root"]/"mcp-list.json"; listing.write_text(output,encoding="utf-8")
@@ -4605,6 +4610,8 @@ def test_codex_pin_present_and_matching_runs_the_pinned_exe_on_its_promoted_sand
     # r4 (r3 noted sibling): the version pattern ended in `$`, which also matches before a final LF, so a
     # version with a trailing LF read PIN_EXE_MISSING instead of PIN_INVALID; it is anchored with \z now.
     ("version-trailing-lf", "PIN_INVALID"),
+    # r4 pass A6: a case-insensitive match let U+212A KELVIN SIGN pass as [A-Za-z] in the prerelease
+    ("version-kelvin", "PIN_INVALID"),
 ])
 def test_codex_pin_unusable_falls_back_to_the_global_codex_with_the_named_reason(fixture_tree, case, state):
     kw = {"no-pin": dict(pin=False), "exe-missing": dict(create_exe=False),
@@ -4614,6 +4621,7 @@ def test_codex_pin_unusable_falls_back_to_the_global_codex_with_the_named_reason
           "sandbox-case": dict(pin={"version": PIN_VERSION, "windowsSandbox": "Elevated"}),
           "sandbox-soft-hyphen": dict(pin={"version": PIN_VERSION, "windowsSandbox": "elev­ated"}),
           "version-trailing-lf": dict(pin={"version": PIN_VERSION + "\n", "windowsSandbox": "elevated"}),
+          "version-kelvin": dict(pin={"version": "0.168.0-K", "windowsSandbox": "elevated"}),
           # the exe directory is found case-insensitively and reports PIN_VERSION's own spelling
           "version-case": dict(pin={"version": PIN_VERSION.upper(), "windowsSandbox": "elevated"})}[case]
     cmd, env, receipt, pinned = _pin_case(fixture_tree, **kw)
@@ -4819,7 +4827,7 @@ exit 99
 
 
 def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120, model="fake-model", extra_args=(),
-             cwd=None, work_files=None, pin_file=None, promoter=None, read_evidence=True):
+             cwd=None, work_files=None, pin_file=None, promoter=None, read_evidence=True, version=PIN_VERSION):
     pin_root = tmp_path / "pin-root"; bin_dir = pin_root / PIN_VERSION / "node_modules" / ".bin"
     bin_dir.mkdir(parents=True)
     fake = tmp_path / "fake-codex.ps1"; fake.write_text(FAKE_CODEX_PS1, encoding="ascii")
@@ -4836,7 +4844,7 @@ def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120
     env = dict(os.environ); env.update(extra_env or {})
     env.update(MLV_FAKE_CODEX_VERSION=PIN_VERSION, MLV_FAKE_CODEX_WRITE=write_mode,
                MLV_FAKE_CODEX_ORPHAN_PID=str(tmp_path / "orphan.pid"))
-    cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(promoter or PROMOTER), "-Version", PIN_VERSION,
+    cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(promoter or PROMOTER), "-Version", version,
            "-PinRoot", str(pin_root), "-PinFile", str(pin_file), "-WorkDir", str(work), "-EvidenceDir", str(ev),
            "-WindowsSandbox", "elevated", "-ProbeTimeoutSec", str(probe_timeout)]
     if model:
@@ -5044,7 +5052,9 @@ def _promote_with_resolver_output(tmp_path, out, tiers="sol"):
     # A3: a stamp the resolver can never emit, a non-string writer version
     '{"ok":true,"tiers":[%s],"fetchedAt":"yesterday"}' % _R3_SOL_ROW,
     '{"ok":true,"tiers":[%s],"fetchedAt":"%s\\n"}' % (_R3_SOL_ROW, _NOW_STAMP),
-    '{"ok":true,"tiers":[%s],"fetchedAt":"%s","clientVersion":true}' % (_R3_SOL_ROW, _NOW_STAMP)])
+    '{"ok":true,"tiers":[%s],"fetchedAt":"%s","clientVersion":true}' % (_R3_SOL_ROW, _NOW_STAMP),
+    # r4 pass A5: 'cache' is emitted only on failure; a success result carrying it (here an object) is refused
+    '{"ok":true,"tiers":[%s],"fetchedAt":"%s","cache":{"path":"other.json"}}' % (_R3_SOL_ROW, _NOW_STAMP)])
 def test_codex_pin_promoter_refuses_an_ambiguous_or_untyped_resolver_result(tmp_path, out):
     # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A1-A3): the promoter reads the resolver result strictly --
     # every object's member names known and unique (ordinal), ok JSON true, each tier row a requested tier by
@@ -5254,6 +5264,21 @@ def test_codex_pin_promoter_refuses_a_pin_file_inside_the_evidence_dir(tmp_path,
     assert "[promote-codex-pin] install" not in log and "[promote-codex-pin] version" not in log, log
 
 
+def test_codex_pin_promoter_refuses_a_pin_file_reached_through_a_junction_to_the_evidence_dir(tmp_path):
+    # r4 pass A2: the r4 containment check compared path STRINGS, so a junction spelling of the evidence dir
+    # (alias -> evidence) passed and the evidence overwrote the pin. Containment is now physical: a marker
+    # created in the evidence dir must not be visible from the pin's directory or any of its ancestors.
+    ev_dir = tmp_path / "evidence"; ev_dir.mkdir(); alias = tmp_path / "alias"
+    mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(ev_dir)], capture_output=True, text=True)
+    assert mk.returncode == 0, (mk.stdout, mk.stderr)
+    pin_file = alias / "promotion.json"; pin_file.write_text(_R4_OLD_PIN, encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pin_file, read_evidence=False)
+    assert code == 2, log
+    assert "inside -EvidenceDir" in log, log
+    assert (ev_dir / "promotion.json").read_text(encoding="utf-8") == _R4_OLD_PIN
+    assert not [p.name for p in ev_dir.iterdir() if p.name.startswith(".pin-guard-")], "the marker is removed"
+
+
 def test_codex_pin_promoter_refuses_when_its_evidence_cannot_be_written(tmp_path):
     # r4 (r2b pass 3 A8): an evidence write failure only printed a line and the promotion still exited 0 with
     # a pin whose promotionEvidence named a file that was never written. The evidence is now written BEFORE
@@ -5303,6 +5328,30 @@ def test_codex_pin_promoter_refuses_an_mcp_server_name_with_a_trailing_lf(tmp_pa
     assert code == 17, log
     assert step["mcp-list"]["outcome"].startswith("FAILED: unusable server name"), step["mcp-list"]
     assert not any(n.startswith("exec-probe:") for n in step) and not pin.exists()
+
+
+@pytest.mark.parametrize("name_json", ['[{"name":"\\u212a"}]', '[{"name":"\\u0130"}]'])
+def test_codex_pin_promoter_refuses_a_non_ascii_mcp_server_name(tmp_path, name_json):
+    # r4 pass A6: -notmatch is case-insensitive, so [A-Za-z] matched U+212A and U+0130; the check is -cnotmatch.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", {"MLV_FAKE_CODEX_MCP_JSON": name_json})
+    assert code == 17, log
+    assert not any(n.startswith("exec-probe:") for n in step) and not pin.exists()
+
+
+def test_codex_pin_promoter_refuses_a_non_ascii_version(tmp_path):
+    # r4 pass A6 sibling Promote-CodexPin.ps1:258: the version check accepted a U+212A prerelease as plain semver.
+    # (Its RED is the lane's version-kelvin row: on the old code this one would reach a real npm install.)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", version="0.168.0-K", read_evidence=False)
+    assert code == 2 and "not plain semver" in log, log
+    assert not pin.exists()
+
+
+def test_codex_pin_promoter_refuses_an_unresolvable_pin_path_typed(tmp_path):
+    # r4 pass A10: the r4 full-path resolution threw a raw provider error (exit 1) for a drive that does not
+    # exist; it is a typed bad-argument refusal (exit 2) now, before anything is written.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file="QzMissing:\\pin.json", read_evidence=False)
+    assert code == 2, log
+    assert "-PinFile" in log and "cannot be resolved" in log, log
 
 
 def test_codex_pin_promoter_launches_the_resolver_exactly_once(tmp_path):

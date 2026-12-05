@@ -255,7 +255,7 @@ if (-not $Version) {
     }
     if (-not $Version) { Write-Host '[promote-codex-pin] REFUSED exit 2 -- no -Version and the global codex version is unreadable'; exit 2 }
 }
-if ($Version -notmatch $CODEX_PIN_VERSION_PATTERN) {
+if ($Version -cnotmatch $CODEX_PIN_VERSION_PATTERN) {   # r4 pass A6: case-sensitive (U+212A is not [A-Za-z])
     Write-Host "[promote-codex-pin] REFUSED exit 2 -- version '$Version' is not plain semver"; exit 2
 }
 $prefix = [System.IO.Path]::Combine($PinRoot, $Version)
@@ -268,6 +268,11 @@ if (-not $EvidenceDir) {
 # write-probe dirs), so a -PinFile inside it was overwritten by evidence. Both are compared as full paths
 # (PowerShell's location for a relative path, as Move-Item reads it) and the pin is refused, exit 2, before
 # anything is written. $PinFile stays that full path, so the staged pin and the move name one file.
+# r4 pass A10: a path PowerShell cannot resolve (a drive that does not exist) is a typed exit 2, not a raw throw.
+foreach ($pathArg in @(@('-PinFile', $PinFile), @('-EvidenceDir', $EvidenceDir))) {
+    try { [void][System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($pathArg[1])) }
+    catch { Write-Host "[promote-codex-pin] REFUSED exit 2 -- $($pathArg[0]) '$($pathArg[1])' cannot be resolved: $($_.Exception.Message)"; exit 2 }
+}
 $PinFile = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PinFile))
 $evidenceFull = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidenceDir)).TrimEnd('\', '/')
 if ($PinFile.Equals($evidenceFull, [System.StringComparison]::OrdinalIgnoreCase) -or
@@ -276,6 +281,25 @@ if ($PinFile.Equals($evidenceFull, [System.StringComparison]::OrdinalIgnoreCase)
 }
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
 $EvidenceDir = (Resolve-Path -LiteralPath $EvidenceDir).Path
+# r4 pass A2: the string check above misses another SPELLING of the same directory (a junction, symlink or
+# 8.3 alias). Containment is checked physically: a uniquely named marker created in the evidence dir must not
+# be visible from the pin's directory or from any of its ancestors. The marker is removed at once.
+$guardName = '.pin-guard-' + [guid]::NewGuid().ToString('N')
+$guardPath = Join-Path $EvidenceDir $guardName
+try { [System.IO.File]::WriteAllText($guardPath, '') }
+catch { Write-Host "[promote-codex-pin] REFUSED exit 2 -- -EvidenceDir '$EvidenceDir' is not writable: $($_.Exception.Message)"; exit 2 }
+$pinInEvidence = $false
+$probeDir = [System.IO.Path]::GetDirectoryName($PinFile)
+while ($probeDir) {
+    if (Test-Path -LiteralPath (Join-Path $probeDir $guardName)) { $pinInEvidence = $true; break }
+    $parentDir = [System.IO.Path]::GetDirectoryName($probeDir)
+    if ($parentDir -eq $probeDir) { break }
+    $probeDir = $parentDir
+}
+Remove-Item -LiteralPath $guardPath -Force -ErrorAction SilentlyContinue
+if ($pinInEvidence) {
+    Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is inside -EvidenceDir '$EvidenceDir' through another spelling of it ('$probeDir'); the evidence would overwrite it"; exit 2
+}
 $evidence.evidenceDir = $EvidenceDir
 
 function Get-ExeVersion {
@@ -472,7 +496,8 @@ if ($Model) {
                 $why = if ($errText) { $errText } else { 'resolver answered ok:false with no error' }
             } elseif ($mr.timedOut -or $mr.exit -ne 0) { $why = "resolver answered ok but exited $($mr.exit) (timedOut=$($mr.timedOut))" }
             else {
-                foreach ($stray in @('tier', 'error')) { if ($root.ContainsKey($stray)) { throw "a success result carries '$stray'" } }
+                # r4 pass A5: 'cache' too -- the resolver emits it only on failure, so on success it is never read or typed.
+                foreach ($stray in @('tier', 'error', 'cache')) { if ($root.ContainsKey($stray)) { throw "a success result carries '$stray'" } }
                 if (-not $root.ContainsKey('tiers') -or $root['tiers'].ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { throw 'tiers is not a JSON array' }
                 $stampText = Get-StrictText $root 'fetchedAt'
                 if ($null -eq $stampText -or $stampText -cnotmatch $CODEX_FETCHED_AT_PATTERN) { throw 'fetchedAt is not an RFC 3339 catalogue stamp' }
@@ -520,8 +545,9 @@ try {
     foreach ($server in $listed) {
         $np = if ($null -ne $server) { $server.PSObject.Properties['name'] } else { $null }
         $name = if ($null -ne $np) { [string]$np.Value } else { '' }
-        # r4: \A...\z, since `$` also matches before a final LF ('node_repl<LF>' passed).
-        if ($name -notmatch '\A[A-Za-z0-9_-]+\z') { throw "unusable server name '$name'" }
+        # r4: \A...\z, since `$` also matches before a final LF ('node_repl<LF>' passed); -cnotmatch, since a
+        # case-insensitive match lets U+212A KELVIN SIGN and U+0130 pass as [A-Za-z] (r4 pass A6).
+        if ($name -cnotmatch '\A[A-Za-z0-9_-]+\z') { throw "unusable server name '$name'" }
         $mcpArgs += @('-c', "mcp_servers.$name.enabled=false")
     }
 } catch {

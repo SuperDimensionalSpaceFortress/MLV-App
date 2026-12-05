@@ -459,7 +459,8 @@ function Resolve-CodexModelTier {
             if (-not $stjMembers.ContainsKey('ok') -or $stjMembers['ok'].ValueKind -ne [System.Text.Json.JsonValueKind]::True) {
                 throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result whose ok is not JSON true"
             }
-            foreach ($stray in @('error')) {
+            # r4 pass A5: 'cache' too -- the resolver emits it only on failure, so on success it is never read or typed.
+            foreach ($stray in @('error', 'cache')) {
                 if ($stjMembers.ContainsKey($stray)) { throw "codex-tier-resolution-failed: tier '$Tier' produced a success result carrying '$stray'" }
             }
             # Each text member: a JSON string (GetString inside this try, so a lone surrogate is a typed refusal),
@@ -599,8 +600,9 @@ function Get-CodexMcpDisableArgs {
         $name = if ($null -ne $nameProp) { [string]$nameProp.Value } else { '' }
         # A name outside [A-Za-z0-9_-] cannot be addressed as a bare dotted -c key, so it could
         # not be disabled -- refuse rather than launch with that server still live. r4: \A...\z, since `$`
-        # also matches before a final LF ('node_repl<LF>' passed).
-        if ($name -notmatch '\A[A-Za-z0-9_-]+\z') {
+        # also matches before a final LF ('node_repl<LF>' passed); -cnotmatch, since a case-insensitive
+        # match lets U+212A KELVIN SIGN and U+0130 pass as [A-Za-z] (r4 pass A6).
+        if ($name -cnotmatch '\A[A-Za-z0-9_-]+\z') {
             throw "codex-mcp-list-unreadable: MCP server entry without a usable name: $($server | ConvertTo-Json -Compress -Depth 3)"
         }
         $names += $name
@@ -710,7 +712,8 @@ function Resolve-CodexExe {
         $sandboxProp = if ($null -ne $pin -and $pin -is [System.Management.Automation.PSCustomObject]) { $pin.PSObject.Properties['windowsSandbox'] } else { $null }
         $pinVersion = if ($null -ne $versionProp) { [string]$versionProp.Value } else { '' }
         $pinSandbox = if ($null -ne $sandboxProp) { [string]$sandboxProp.Value } else { '' }
-        if ($pinVersion -notmatch $CODEX_PIN_VERSION_PATTERN) {
+        # r4 pass A6: -cnotmatch -- a case-insensitive match lets U+212A KELVIN SIGN pass as [A-Za-z].
+        if ($pinVersion -cnotmatch $CODEX_PIN_VERSION_PATTERN) {
             $r.pinState = 'PIN_INVALID'; $r.detail = "pin file $PinFile has no plain semver 'version' (got '$pinVersion')"
         } elseif (-not (Test-OrdinalMember $CODEX_PIN_WINDOWS_SANDBOXES $pinSandbox)) {
             # Case-exact (PR #339 r2): 'Elevated' would otherwise pass and be forwarded verbatim.
