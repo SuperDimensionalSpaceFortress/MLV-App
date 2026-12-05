@@ -20726,38 +20726,61 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
     # selector budget on a loaded host. Both readers are pure (no state between calls), so a table of rows reads the same in ONE pwsh, results in input
     # order. That pwsh keeps the host's default culture, as each per-row pwsh did (r1 adversary A2); the tr-TR rows keep one fresh pwsh per call (their
     # culture must be set before the process's first reader call). An empty table is an empty answer, not a pwsh that prints nothing (r1 adversary A1).
+    # r3 (sol r2 on 853d3869, four blockers; one class: the table transport was lossy and shape-blind). The log and the spec text travel as BASE64 of their
+    # UTF-8, so ConvertFrom-Json has no date-shaped (or number- or boolean-shaped) string to coerce and a valid string reads exactly as the scalar reader
+    # reads it (r2 B1). The table is read with -NoEnumerate so its root is what the file holds: a scalar root, a nested table or a row of another shape is
+    # refused before any reader runs (r2 B2). The Python side refuses a case that is not a (str, dict) pair or a log that is not a str, so a mapping row
+    # never unpacks to its own key names (r2 B3).
+    @staticmethod
+    def b64(text: str) -> str:
+        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+    PS_TABLE = ("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json -NoEnumerate\n"
+                "if ($cases -isnot [object[]]) { throw 'DVE_TABLE_NOT_ARRAY: the row table is not one flat array' }\n"
+                "function Read-DveText($x) { if ($x -isnot [string]) { throw 'DVE_ROW_NOT_STRING: a row field is not a string' }\n"
+                "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($x)) }\n"
+                "function Test-DveRow($c, $names) { if ($c -isnot [pscustomobject] -or ((@($c.PSObject.Properties.Name) | Sort-Object) -join ',') -ne $names) "
+                "{ throw 'DVE_ROW_SHAPE: a row is not an object with exactly the expected fields' } }\n")
+
     def wake_verdicts(self, cases: list[tuple[str, dict]]) -> list[dict]:
+        if not isinstance(cases, (list, tuple)):
+            raise TypeError(f"wake_verdicts takes a list of (log, spec) pairs, not {type(cases).__name__}")
+        for case in cases:
+            if not (isinstance(case, (list, tuple)) and len(case) == 2 and isinstance(case[0], str) and isinstance(case[1], dict)):
+                raise TypeError(f"a wake case is a (log: str, spec: dict) pair, got {case!r}")
         if not cases:
             return []
         # each answer carries the log and the spec text it read, so a row is bound to its whole input (r1 adversary pass 2 A1: an unreadable table
-        # enumerates one null row; pass 3 A1: a swapped spec). The spec goes as JSON text and is parsed per row as the per-row $env:DVE_SPEC was; a row
-        # whose log or spec is not a string (missing, null, another shape, or a date ConvertFrom-Json turned into a DateTime) throws (pass 3 A2, A3)
-        rows = [{"spec": json.dumps(spec), "log": log} for log, spec in cases]
+        # enumerates one null row; pass 3 A1: a swapped spec; r2 B4: a log replaced by another well-formed one). The spec goes as JSON text and is parsed per
+        # row as the per-row $env:DVE_SPEC was; a row whose log or spec is not a string (missing, null, another shape) throws (pass 3 A2, A3)
+        texts = [(log, json.dumps(spec)) for log, spec in cases]
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "cases.json"
-            path.write_text(json.dumps(rows), encoding="utf-8")
-            proc, out = run_pwsh_json("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
-                                      "@($cases | ForEach-Object { $l = $_.log; $j = $_.spec\n"
-                                      "if ($l -isnot [string] -or $j -isnot [string]) { throw 'DVE_ROW_NOT_STRING: a row log or spec is not a string' }\n"
+            path.write_text(json.dumps([{"log": self.b64(log), "spec": self.b64(spec)} for log, spec in texts]), encoding="utf-8")
+            proc, out = run_pwsh_json(self.PS_TABLE +
+                                      "@(foreach ($c in $cases) { Test-DveRow $c 'log,spec'\n"
+                                      "$l = Read-DveText $c.log; $j = Read-DveText $c.spec\n"
                                       "[ordered]@{ log = $l; spec = $j; v = (Get-DvDueWakeDeliveryEvidence -Spec ($j | ConvertFrom-Json) -LogText $l) } }) | "
                                       "ConvertTo-Json -Compress -Depth 6 -AsArray -EscapeHandling EscapeNonAscii", DVE_CASES=str(path))
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
-        self.assertEqual([(o["log"], o["spec"]) for o in out], [(r["log"], r["spec"]) for r in rows], out)
+        self.assertEqual([(o["log"], o["spec"]) for o in out], texts, out)
         return [o["v"] for o in out]
 
     def selected_many(self, logs: list[str]) -> list[dict]:
+        if not isinstance(logs, (list, tuple)) or not all(isinstance(log, str) for log in logs):
+            raise TypeError(f"selected_many takes a list of str logs, got {logs!r}")
         if not logs:
             return []
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "logs.json"
-            path.write_text(json.dumps(logs), encoding="utf-8")
-            proc, out = run_pwsh_json("$logs = Get-Content -Raw -LiteralPath $env:DVE_LOGS -Encoding utf8 | ConvertFrom-Json\n"
-                                      "@(foreach ($log in @($logs)) { if ($log -isnot [string]) { throw 'DVE_ROW_NOT_STRING: a row log is not a string' }\n"
+            path.write_text(json.dumps([self.b64(log) for log in logs]), encoding="utf-8")
+            proc, out = run_pwsh_json(self.PS_TABLE.replace("DVE_CASES", "DVE_LOGS") +
+                                      "@(foreach ($c in $cases) { $log = Read-DveText $c\n"
                                       "$r = Get-DvSmokeSummaryFields -LogText $log\n"
                                       "[ordered]@{ log = $log; session = $r.session; unreadable = $r.sessionUnreadable } }) | ConvertTo-Json -Compress -AsArray -EscapeHandling EscapeNonAscii",
                                       DVE_LOGS=str(path))
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
-        self.assertEqual([o.pop("log") for o in out], logs, out)
+        self.assertEqual([o.pop("log") for o in out], list(logs), out)
         return out
 
     @staticmethod
@@ -20770,8 +20793,8 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
         self.assert_every_leg_blocks([], None)
 
     def test_r1_adversary_pass3_a_row_whose_input_changed_on_the_way_is_refused(self) -> None:
-        # r1 adversary pass 3, its inputs: A1 the posted row's spec replaced by {} between writing and reading the table; A2 a row log null; A3 a date-shaped
-        # log (ConvertFrom-Json makes it a DateTime). Each is refused, never read as another row
+        # r1 adversary pass 3, its inputs: A1 the posted row's spec replaced by {} between writing and reading the table; A2 a row log null. r3 (sol r2):
+        # B2 a nested table or a scalar root, B4 a log replaced by another well-formed log (in BOTH helpers). Each is refused, never read as another row
         from unittest import mock
         real = run_pwsh_json
 
@@ -20783,22 +20806,56 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
             return run
 
         def no_post(rows):
-            rows[0]["spec"] = {} if isinstance(rows[0]["spec"], dict) else json.dumps({})
+            rows[0]["spec"] = self.b64(json.dumps({}))
             return rows
 
         def null_log(rows):
             rows[0]["log"] = None
             return rows
+
+        def other_log(rows):
+            rows[0]["log"] = self.b64(self.sol_r9_b1_log("3", ""))
+            return rows
         log = self.sol_r9_b1_log("3x", "")
         here = sys.modules[type(self).__module__]
-        for name, rewrite, call in (("A1 swapped spec", no_post, lambda: self.wake_verdicts([(log, {"generatorArgs": {"dueWakeDeliveryPost": True}}), (log, {})])),
+        post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
+        for name, rewrite, call in (("A1 swapped spec", no_post, lambda: self.wake_verdicts([(log, post), (log, {})])),
                                     ("A2 null wake log", null_log, lambda: self.wake_verdicts([(log, {})])),
-                                    ("A2 null summary log", lambda logs: [None], lambda: self.selected_many([log]))):
+                                    ("A2 null summary log", lambda logs: [None], lambda: self.selected_many([log])),
+                                    ("r2 B4 another well-formed wake log", other_log, lambda: self.wake_verdicts([(log, post)])),
+                                    ("r2 B4 another well-formed summary log", lambda logs: [self.b64(self.sol_r9_b1_log("3", ""))], lambda: self.selected_many([log])),
+                                    ("r2 B2 nested wake table", lambda rows: [rows], lambda: self.wake_verdicts([(log, {})])),
+                                    ("r2 B2 nested summary table", lambda logs: [logs], lambda: self.selected_many([log])),
+                                    ("r2 B2 scalar wake root", lambda rows: self.b64(log), lambda: self.wake_verdicts([(log, {})])),
+                                    ("r2 B2 scalar summary root", lambda logs: logs[0], lambda: self.selected_many([log])),
+                                    ("r2 B2 a wake row that is an array", lambda rows: [[rows[0]["log"], rows[0]["spec"]]], lambda: self.wake_verdicts([(log, {})])),
+                                    ("r2 B2 a wake row with an extra field", lambda rows: [dict(rows[0], extra="x")], lambda: self.wake_verdicts([(log, {})]))):
             with self.subTest(finding=name), mock.patch.object(here, "run_pwsh_json", tampered(rewrite)):
                 with self.assertRaises(AssertionError):
                     call()
-        with self.subTest(finding="A3 date-shaped log"), self.assertRaises(AssertionError):
-            self.selected_many(["2026-11-01T01:30:00-05:00"])
+
+    def test_r3_sol_r2_b3_a_row_that_is_not_a_pair_of_str_and_dict_is_refused_before_projection(self) -> None:
+        # sol r2 B3, its input: wake_verdicts([{"log": ..., "spec": {...}}]) unpacked the mapping to its KEY names ("log", "spec") and read NOT_REQUESTED.
+        # A mapping row, a wrong-length row, a non-str log, a non-dict spec, and a non-list table are all refused by the helper itself
+        log, spec = self.sol_r9_b1_log("3x", ""), {"generatorArgs": {"dueWakeDeliveryPost": True}}
+        for name, bad in (("a mapping row", [{"log": log, "spec": spec}]), ("a one-field row", [(log,)]), ("a three-field row", [(log, spec, 1)]),
+                          ("a non-str log", [(None, spec)]), ("a non-dict spec", [(log, json.dumps(spec))]), ("a mapping table", {"log": log}), ("a bare string", log)):
+            with self.subTest(wake=name), self.assertRaises(TypeError):
+                self.wake_verdicts(bad)
+        for name, bad in (("a mapping row", [{"log": log}]), ("a None log", [None]), ("a bytes log", [log.encode()]), ("a bare string", log), ("a mapping table", {"a": log})):
+            with self.subTest(summary=name), self.assertRaises(TypeError):
+                self.selected_many(bad)
+
+    # a valid string is read as the scalar reader reads it, whatever ConvertFrom-Json would have made of it: the oracle is the scalar reader itself, over
+    # transport hazards (date-, number-, boolean- and null-shaped text, whitespace, CRLF, a non-ASCII digit), not only the one date sol r2 reported (B1)
+    TRANSPORT_HAZARD_LOGS = ("2026-11-01T01:30:00-05:00", "2026-11-01", "0001-01-01T00:00:00Z", "/Date(1700000000000)/", "123", "1e3", "0x10", "true", "null", " ",
+                             "a\r\nb\r\n", "﻿playback_smoke.measured_session id=3", "٣", "\U0001d7d1")
+
+    def test_r3_sol_r2_b1_a_valid_string_reads_exactly_as_the_scalar_reader_reads_it(self) -> None:
+        logs = list(self.TRANSPORT_HAZARD_LOGS)
+        self.assertEqual(self.selected_many(logs), [self.selected(log) for log in logs])
+        post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
+        self.assertEqual(self.wake_verdicts([(log, post) for log in logs]), [self.wake_verdict(log, post) for log in logs])
 
     def test_r10_sol_b1_a_malformed_measured_session_id_never_selects_its_numeric_prefix(self) -> None:
         post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
