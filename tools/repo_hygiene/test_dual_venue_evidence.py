@@ -37,6 +37,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -6533,15 +6534,611 @@ class LookAssistEvidenceTests(unittest.TestCase):
         self.assertFalse(self.verdict(spec, self.log("look_assist_enabled=0", "look_assist_enabled=1"))["blocks"])
 
     def test_a_leg_that_does_not_ask_never_blocks(self) -> None:
-        for spec in ({}, {"generatorArgs": {"forceLookAssist": False}}, {"generatorArgs": {"disableLookAssist": True}}):
+        # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1: a disableLookAssist leg ASKS (for off), so it left this table; disableLookAssist false asks for nothing
+        for spec in ({}, {"generatorArgs": {"forceLookAssist": False}}, {"generatorArgs": {"disableLookAssist": False}}):
             v = self.verdict(spec, self.log("look_assist_enabled=0"))
-            self.assertEqual((v["requested"], v["verdict"], v["blocks"]), (False, "NOT_REQUESTED", False), spec)
+            self.assertEqual((v["requested"], v["offRequested"], v["verdict"], v["blocks"]), (False, False, "NOT_REQUESTED", False), spec)
+
+    def test_an_off_leg_counts_only_when_its_run_log_says_look_assist_enabled_0(self) -> None:
+        """DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 item 1 (#950 fable key3 r2 hardening 2): an OFF leg (generatorArgs.disableLookAssist true, the isolation arm
+        beside an ON arm, D4b) had no runner-side evidence: Get-DvLookAssistEvidence judged ON legs only, and the job's lookAssistForced false is the generator's
+        own literal. Now the app's LAST gui_smoke.visual_state record must carry look_assist_enabled PRESENT and exactly 0; absent, 1, unreadable or ambiguous is
+        the typed LOOK_ASSIST_OFF_UNOBSERVED refusal, never a silent off. The ON rows pin the D4b ON gate exactly as it was."""
+        off = {"generatorArgs": {"disableLookAssist": True}}
+        on = {"generatorArgs": {"forceLookAssist": True}}
+        cases = [
+            (off, self.log("look_assist_enabled=0 look_assist_diagnostics_valid=1 look_assist_flavor=none"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=1", "look_assist_enabled=0 look_assist_flavor=none"), "HONOURED", None),
+            (off, self.log("look_assist_diagnostics_valid=1 look_assist_flavor=none"), "NOT_HONOURED", "carries no look_assist_enabled"),
+            (off, self.log("look_assist_enabled=1 look_assist_flavor=classic"), "NOT_HONOURED", "look_assist_enabled=1"),
+            (off, self.log("look_assist_enabled=0", "look_assist_enabled=1 look_assist_flavor=classic"), "NOT_HONOURED", "look_assist_enabled=1"),
+            (off, self.log("look_assist_enabled=00 look_assist_flavor=none"), "NOT_HONOURED", "look_assist_enabled=00"),
+            (off, self.log("look_assist_enabled=0 look_assist_enabled=1 look_assist_flavor=none"), "NOT_HONOURED", "more than once"),
+            (off, self.log(), "NOT_HONOURED", "no gui_smoke.visual_state line"),
+            (off, "", "NOT_HONOURED", "no gui_smoke.visual_state line"),
+            # a spec that asks for both on and off is no single arm
+            ({"generatorArgs": {"forceLookAssist": True, "disableLookAssist": True}}, self.log("look_assist_enabled=1 look_assist_flavor=classic"), "NOT_HONOURED", "both on and off"),
+            # the ON gate is unchanged: 0 or absent blocks, 1 is honoured
+            (on, self.log("look_assist_enabled=0 look_assist_flavor=none"), "NOT_HONOURED", "the leg asks for Look Assist on"),
+            (on, self.log("look_assist_diagnostics_valid=1"), "NOT_HONOURED", "carries no look_assist_enabled"),
+            (on, self.log("look_assist_enabled=1 look_assist_flavor=classic"), "HONOURED", None),
+            # r2 (adversary pass 4 A1): a source location whose path segment is look_assist_enabled holds no value, so an OFF leg is honoured
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled/MainWindow.cpp:10716)"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 path=C:/x/look_assist_enabled/y look_assist_flavor=none"), "HONOURED", None),
+            # r3 (adversary pass 6 A1, its input): a path component that merely CONTAINS the key (a separator earlier in its token, or one right after it)
+            # holds no value unless '=' follows it, whatever else follows (-build, a space, :<line>), and a U+212A Kelvin spelling is the same path text
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled-build/MainWindow.cpp:10716)"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/x-LOOK_ASSIST_ENABLED.d/MainWindow.cpp:10716)"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/loo\u212a_assist_enabled-x/MainWindow.cpp:10716)"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled:10716)"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 path=C:/x/look_assist_enabled-y look_assist_flavor=none"), "HONOURED", None),
+            # r3 pass 7 A1 (its input) read a whole word of a path with spaces as path text. r5 (hub ruling on pass 11 A1): three span rules for that
+            # whole-word clause were each beaten, so it is DROPPED: a whole word in the location now refuses OFF (a completeness loss, never a forgery)
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files/MainWindow.cpp:10716)"), "NOT_HONOURED", "text cut at its location"),
+            # ...but a path mention that '=' follows is a key=value to the parser, so it still counts, and so does a bare word after another field
+            (off, self.log("look_assist_enabled=0 path=C:/x/look_assist_enabled=1 look_assist_flavor=none"), "NOT_HONOURED", "more than once"),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none look_assist_enabled (C:/b/MainWindow.cpp:10716)"), "NOT_HONOURED", "LOOK_ASSIST_OFF_UNOBSERVED"),
+            # r4 (adversary pass 8 A2 on 328593d4, its input verbatim): r3's two-sided rule scanned across field boundaries, so `path=C:/x` on the left and
+            # `/tail` on the right erased a field-shaped second mention. The whole-word rule now holds only inside the record's final Qt location span
+            # (the last ' (' to a closing ':<digits>)', no '=', U+001A or quote in it), for a mention with whitespace on both sides: a body mention always counts
+            (off, self.log("look_assist_enabled=0 path=C:/x look_assist_enabled:1 /tail look_assist_flavor=none"), "NOT_HONOURED", "more than once"),
+            (off, self.log("look_assist_enabled=0 path=C:/x look_assist_enabled /tail look_assist_flavor=none"), "NOT_HONOURED", "more than once"),
+            # ...and its discarded-text variants: a ':' after the mention is a field shape inside the location too, and a mention before the final span counts
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/x look_assist_enabled:1 /tail/MainWindow.cpp:10)"), "NOT_HONOURED", "text cut at its location"),
+            (off, self.log("look_assist_enabled=0 reason=transform (upside down) p=C:/x look_assist_enabled /y look_assist_flavor=none (C:/b/MainWindow.cpp:1)"),
+             "NOT_HONOURED", "text cut at its location"),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/a b=c look_assist_enabled d/MainWindow.cpp:1)"), "NOT_HONOURED", "text cut at its location"),
+            # r4 pass 9 A1 (its input): a location path that itself holds ' ('; r5 (whole-word clause dropped): its whole word refuses OFF too
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files (x)/MainWindow.cpp:1)"), "NOT_HONOURED", "text cut at its location"),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/b (x) look_assist_enabled:1 /y/MainWindow.cpp:1)"), "NOT_HONOURED", "text cut at its location"),
+            # r4 pass 10 A1 (its input): an earlier unquoted ' (' in the body (the reject reason) is not the location: the span opens at the '(' the final
+            # ')' balances, so the body mention between them counts
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none reason=transform (upside down) C:/x look_assist_enabled /tail (C:/b/MainWindow.cpp:1)"),
+             "NOT_HONOURED", "text cut at its location"),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none reason=transform (upside down) (C:/b/my look_assist_enabled files (x)/MainWindow.cpp:1)"),
+             "NOT_HONOURED", "text cut at its location"),
+            # r5 (adversary pass 11 A1 on a75d5144, its input verbatim): the balanced-span rule took the body's `(upside` as the opening and erased the
+            # second mention; with the whole-word clause dropped, every mention outside the leading key=value token refuses OFF
+            (off, self.log("look_assist_enabled=0 reason=transform (upside down C:/x look_assist_enabled :1 /tail (C:/b)/MainWindow.cpp:1)"),
+             "NOT_HONOURED", "text cut at its location"),
+            # r5 pass 13 A1 (its input verbatim): a quoted ' (' closed inside the path was stepped over, so the location's key stayed in the body;
+            # any mention at or after the raw line's earliest ' (', quoted or not, now refuses OFF
+            (off, "interaction_trace event=gui_smoke.visual_state diagnostic=\" (C:/build/\" look_assist_enabled=0 /MainWindow.cpp:1)\n", "NOT_HONOURED", "text cut at its location"),
+            (off, self.log("look_assist_flavor=none diagnostic=\" (C:/b/\" look_assist_enabled=0 /x.cpp:1)"), "NOT_HONOURED", "text cut at its location"),
+            # r5 (pass 11 A2, the DVE control): a key=value inside the location never supplies the only look_assist_enabled
+            (off, self.log("look_assist_flavor=none (C:/build/my look_assist_enabled=0 files/MainWindow.cpp:1)"), "NOT_HONOURED", "LOOK_ASSIST_OFF_UNOBSERVED"),
+            # ...while a path TOKEN (a separator earlier in its token or right after it) is still path text, so these stay honoured
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled files/MainWindow.cpp:1)"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none reason=transform (upside down) (C:/b/look_assist_enabled/MainWindow.cpp:1)"), "HONOURED", None),
+            # ...while a real key in the text cut at an unquoted ' (' still makes OFF unreadable (INV-1)
+            (off, self.log("look_assist_enabled=0 gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_enabled=1 look_assist_flavor=none (C:/b/MainWindow.cpp:10011)"),
+             "NOT_HONOURED", "text cut at its location"),
+            # r6 (adversary pass 14 A1 on 4864181c, its input verbatim): the log prefix supplied the only look_assist_enabled. The value now comes only
+            # from the record's FIRST field, where the app writes it; a mention anywhere else in the line (the prefix included) refuses OFF
+            (off, "[INFO look_assist_enabled=0 ] interaction_trace event=gui_smoke.visual_state look_assist_flavor=none", "NOT_HONOURED", "first field"),
+            (off, "[INFO look_assist_enabled=0 ] interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_flavor=none", "NOT_HONOURED", "more than once"),
+            (off, "[INFO look_assist_enabled=1 ] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none", "NOT_HONOURED", "more than once"),
+            (off, "[a] [b look_assist_enabled=0 c] [d] interaction_trace event=gui_smoke.visual_state", "NOT_HONOURED", "first field"),
+            (off, "[2026-12-03T00:00:00Z] [INFO] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none", "HONOURED", None),
+            # r6 pass 15 A1 (its input, and its two variants): a quote or a ' (' in the LAST record's prefix hid that record from the body selector, so an
+            # earlier OFF record answered. The last line that mentions the event must be the record that answers, as the gui gate's selector has it
+            *[(off, "[2026-12-03T00:00:00Z] [INFO] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/MainWindow.cpp:10716)\n"
+                    f"[2026-12-03T00:00:01Z] [INFO {c}] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_flavor=classic (C:/build/MainWindow.cpp:10716)",
+               "NOT_HONOURED", "last line that mentions") for c in ("'", '"', "(x", "]")],
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none") + "INTERACTION_TRACE  EVENT=GUI_SMOKE.VISUAL_STATE look_assist_enabled=1\n", "NOT_HONOURED", "last line that mentions"),
+            # ...the same for quoted text that closes early, and for any place but the first field (no app build writes it elsewhere)
+            (off, self.log("diagnostic=\"a\\\" look_assist_enabled=0 b\" look_assist_flavor=none"), "NOT_HONOURED", "first field"),
+            (off, self.log("look_assist_flavor=none look_assist_enabled=0"), "NOT_HONOURED", "first field"),
+            # r7b (sol B1 on 1a818f59, its input verbatim, and its body form): a longer name that contains the key is another name, not a second key
+            (off, "interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 (C:/build/xlook_assist_enabled=1/MainWindow.cpp:10716)", "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 xlook_assist_enabled=1"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 look_assist_enabled2=1 look_assist_enabled_x=1"), "HONOURED", None),
+            # r7b pass 17 A2 (its input verbatim, and a body form): the Kelvin spelling inside quotes, refused by both readers
+            (off, "interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 (C:/my' dir loo\u212a_assist_enabled=1 x/MainWindow.cpp:10716)", "NOT_HONOURED", "LOOK_ASSIST_OFF_UNOBSERVED"),
+            (off, self.log("look_assist_enabled=0 note=\"loo\u212a_assist_enabled=1\""), "NOT_HONOURED", "more than once"),
+            # ...while a real ON record with a glued name beside it, or a glued name alone, is never off
+            (off, self.log("look_assist_enabled=1 xlook_assist_enabled=0"), "NOT_HONOURED", "look_assist_enabled=1"),
+            (off, self.log("xlook_assist_enabled=0 look_assist_enabled=1"), "NOT_HONOURED", "first field"),
+            (off, self.log("xlook_assist_enabled=1"), "NOT_HONOURED", "carries no look_assist_enabled"),
+            (off, self.log("look_assist_enabled=0 \u00e9look_assist_enabled=1"), "NOT_HONOURED", "more than once"),
+            # the ON arm's discarded-text rule is NOT this card (card=owed): it still refuses the path-segment location, pinned as it was
+            (on, self.log("look_assist_enabled=1 look_assist_flavor=classic (C:/build/look_assist_enabled/MainWindow.cpp:10716)"), "NOT_HONOURED", "text cut at its location"),
+        ]
+        proc, out = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [(spec, log) for spec, log, _, _ in cases])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for (spec, log, verdict, needle), v in zip(cases, out):
+            with self.subTest(spec=spec, log=log):
+                self.assertEqual((v["verdict"], v["blocks"]), (verdict, verdict == "NOT_HONOURED"))
+                if needle is None:
+                    self.assertIsNone(v["reason"])
+                else:
+                    self.assertIn(needle, v["reason"])
+                is_off = spec["generatorArgs"].get("disableLookAssist") is True
+                self.assertEqual(v["offRequested"], is_off)
+                if is_off and verdict == "NOT_HONOURED":
+                    self.assertTrue(v["reason"].startswith("LOOK_ASSIST_OFF_UNOBSERVED: "), v["reason"])
 
     def test_the_runner_gates_on_it(self) -> None:
         runner = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
         self.assertIn("$lookAssistVerdict = Get-DvLookAssistEvidence -Spec $spec -LogText $runLogText", runner)
         self.assertIn("if ($outcome -in @('PASS', 'FAIL') -and $lookAssistVerdict.blocks) {", runner)
         self.assertIn("LOOK_ASSIST_NOT_HONOURED", runner)
+
+    def test_the_gui_smoke_off_gate_reads_an_absent_field_as_not_off(self) -> None:
+        """DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 item 1: run-release-gui-smoke.ps1's -DisableLookAssist gate cast the field with [int], so an ABSENT
+        look_assist_enabled read as 0 and passed as off (and a non-numeric value threw). It now requires the parsed value present and exactly the integer 0."""
+        smoke = (ROOT / "tools" / "profiling" / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
+        self.assertNotIn('[int](Get-ObjectPropertyValue $visualState "look_assist_enabled") -ne 0', smoke)
+        # r1b (adversary A1, LR-01): the gate is the shared function, called on the line the runner parsed, and it is EXECUTED below on lying records
+        self.assertIn("if ($DisableLookAssist -and $null -ne $visualState) {", smoke)
+        self.assertIn("if (-not (Test-GuiSmokeLookAssistOff -Line $visualStateLine).off) {", smoke)
+        self.assertIn('$validationFailures += "GUI visual state did not have Look Assist disabled."', smoke)
+        # r6: the app writes look_assist_enabled as the record's first field, and that is the only place the gate takes it from
+        rec = "interaction_trace event=gui_smoke.visual_state "
+        cases = [
+            (rec + "look_assist_enabled=0", True, ""),
+            (rec + "look_assist_flavor=cinematic look_assist_enabled=0", False, "first field"),
+            # r6 (adversary pass 14 A1 on 4864181c, its input verbatim, and its family): the log prefix supplied the only look_assist_enabled
+            ("[INFO look_assist_enabled=0 ] interaction_trace event=gui_smoke.visual_state look_assist_flavor=none", False, "first field"),
+            ("[a] [b look_assist_enabled=0 c] [d] interaction_trace event=gui_smoke.visual_state", False, "first field"),
+            ("[INFO look_assist_enabled=0 ] interaction_trace event=gui_smoke.visual_state look_assist_enabled=1", False, "named 2 times"),
+            ("[INFO look_assist_enabled=1 ] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0", False, "named 2 times"),
+            (rec + "diagnostic=\"a\\\" look_assist_enabled=0 b\"", False, "first field"),
+            # r5 pass 13 A2: a line counts only when its record starts with the visual_state event (after at most three log-prefix bracket groups)
+            ("look_assist_enabled=0", False, "no gui_smoke.visual_state record"),
+            ("[2026-12-03T00:00:00Z] [INFO] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0", True, ""),
+            ("interaction_trace event=other diagnostic=gui_smoke.visual_state look_assist_enabled=0 (C:/b/MainWindow.cpp:1)", False, "no gui_smoke.visual_state record"),
+            ("interaction_trace event=other note=\"interaction_trace event=gui_smoke.visual_state\" look_assist_enabled=0", False, "no gui_smoke.visual_state record"),
+            (rec + "look_assist_enabled=1", False, "look_assist_enabled=1"),
+            (rec.rstrip(), False, "absent"),
+            ("", False, "no gui_smoke.visual_state line"),
+            (rec + "look_assist_enabled=", False, "look_assist_enabled="),
+            (rec + "look_assist_enabled=true", False, "look_assist_enabled=true"),
+            (rec + "look_assist_enabled=off", False, "look_assist_enabled=off"),
+            # r1b RED (red-a1.txt): the parser keeps the LAST of two keys in a case-insensitive table, so these read as off on 026c9975
+            (rec + "look_assist_enabled=1 look_assist_enabled=0", False, "named 2 times"),
+            (rec + "Look_Assist_Enabled=1 look_assist_enabled=0", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 note=\"look_assist_enabled=1\"", False, "named 2 times"),
+            (rec + "LOOK_ASSIST_ENABLED=0", False, "spelled LOOK_ASSIST_ENABLED"),
+            # not the app's spelling of 0 (Get-DvLookAssistEvidence reads the text ordinally)
+            (rec + "look_assist_enabled=00", False, "look_assist_enabled=00"),
+            (rec + "look_assist_enabled=-0", False, "look_assist_enabled=-0"),
+            (rec + "look_assist_enabled=0.0", False, "look_assist_enabled=0.0"),
+            (rec + "look_assist_enabled=\"0\"", False, "look_assist_enabled=\"0\""),
+            # the key inside another field's value is no field of the record
+            (rec + "note=look_assist_enabled=0", False, "not a field"),
+            # r7b (sol B1 on 1a818f59, its input verbatim, and its body form): a longer name that contains the key is another name, not a second key
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 (C:/build/xlook_assist_enabled=1/MainWindow.cpp:10716)", True, ""),
+            (rec + "look_assist_enabled=0 xlook_assist_enabled=1", True, ""),
+            (rec + "look_assist_enabled=0 look_assist_enabled2=1 look_assist_enabled_x=1", True, ""),
+            # ...a glued name alone is no look_assist_enabled (still refused), and a real ON record with a glued name beside it is never off
+            (rec + "xlook_assist_enabled=0", False, "absent"),
+            (rec + "xlook_assist_enabled=1", False, "absent"),
+            (rec + "look_assist_enabled2=0", False, "absent"),
+            (rec + "look_assist_enabled=1 xlook_assist_enabled=0", False, "look_assist_enabled=1"),
+            (rec + "xlook_assist_enabled=0 look_assist_enabled=1", False, "first field"),
+            (rec + "xlook_assist_enabled=1 look_assist_enabled=0", False, "first field"),
+            # r7b pass 17 A2 (its input verbatim, and its body forms): a U+212A Kelvin spelling INSIDE a quoted span is a second mention too, as the venue
+            # reader counts it (the gate's ordinal search missed it, and its field-key scan skips quoted text)
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 (C:/my' dir loo\u212a_assist_enabled=1 x/MainWindow.cpp:10716)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 note=\"loo\u212a_assist_enabled=1\"", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 note='a LOO\u212a_ASSIST_ENABLED'", False, "named 2 times"),
+            # ...and a non-ASCII char is no name char to the parser, which reads the key after it, so that mention still counts
+            (rec + "look_assist_enabled=0 \u00e9look_assist_enabled=1", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 \u212alook_assist_enabled=1", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 x-look_assist_enabled=1", False, "named 2 times"),
+            # r1b pass 2 A2: a token inside a quoted span ('...' is no quote to the parser, which read it as the integer 0)
+            (rec + "diagnostic=' look_assist_enabled=0 end'", False, "quoted span"),
+            (rec + "note=\"a look_assist_enabled=0\"", False, "quoted span"),
+            # r1b pass 2 A1 (tr-TR: IgnoreCase missed the dotted/dotless I) and A3 (a second mention without "=")
+            (rec + "LOOK_ASSIST_ENABLED=1 look_assist_enabled=0", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 LOOK_ASSIST_ENABLED:1", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 look_assist_enabled =1", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 look_assist_enabled", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 looK_assist_enabled=1", False, "named 2 times"),
+            (rec + "look_assist_enabled:0", False, "not written as key=value"),
+            # r2 (pass 3 A1): two independent parity counts both read even here, yet the token sits in an open '...' span; ONE left-to-right scan sees it
+            (rec + "diagnostic=\"'\"' look_assist_enabled=0 end'", False, "quoted span"),
+            # r6: a bare field after balanced quotes is still not the first field; quotes AFTER the first field change nothing
+            (rec + "a='\"' b=\"'\" look_assist_enabled=0", False, "first field"),
+            (rec + "a=\"'\" look_assist_enabled=0 b='x'", False, "first field"),
+            (rec + "look_assist_enabled=0 a='\"' b=\"'\"", True, ""),
+            # r2 (pass 3 A2): a source path that merely contains assist_enabled is no second field; only a field-shaped key ending in it counts
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/assist_enabled/MainWindow.cpp:10716)", True, ""),
+            (rec + "look_assist_enabled=0 path=C:/x/assist_enabled/y.cpp", True, ""),
+            # the U+212A Kelvin homoglyph row stays refused: a field-shaped key outside quotes that ends in assist_enabled counts as a mention
+            (rec + "loo\u212a_assist_enabled=0", False, "spelled"),
+            (rec + "loo\u212a_assist_enabled=1 look_assist_enabled=0", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 loo\u212a_assist_enabled :1", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 (C:/build/loo\u212a_assist_enabled/x.cpp:1)", True, ""),
+            # r2 pass 4 A1: a source path whose segment IS look_assist_enabled is no second key (preceded by / or \, followed by /, \ or .)
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled/MainWindow.cpp:10716)", True, ""),
+            (rec + "look_assist_enabled=0 (C:\\build\\LOOK_ASSIST_ENABLED\\x.cpp:1)", True, ""),
+            (rec + "look_assist_enabled=0 path=C:/x/look_assist_enabled.cpp", True, ""),
+            # ...but a mention after a slash that a value or the end can follow still counts
+            (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled=1)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 x/look_assist_enabled", False, "named 2 times"),
+            # r2 pass 5 A1: a location path with spaces leaves bare words that are fields to the scan; assist_enabled alone is no look_assist_enabled key
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/my assist_enabled files/MainWindow.cpp:10716)", True, ""),
+            (rec + "look_assist_enabled=0 my_assist_enabled=1", True, ""),
+            (rec + "look_assist_enabled=0 lo\u043ek_assist_enabled=1", False, "named 2 times"),
+            # r3 (adversary pass 6 A1, its inputs): a path component that contains the key, with a separator earlier in its token or right after it, is no
+            # mention unless '=' (a value), ')' or the end follows it; and a key whose prefix is non-ASCII but no spelling of `look` (cafe with e-acute) is no key
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled-build/MainWindow.cpp:10716)", True, ""),
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/my caf\u00e9_assist_enabled files/MainWindow.cpp:10716)", True, ""),
+            (rec + "look_assist_enabled=0 (C:/build/look_assist_enabled files/x.cpp:1)", True, ""),
+            (rec + "look_assist_enabled=0 (C:/b/x-look_assist_enabled-y/x.cpp:1)", True, ""),
+            (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled:10)", True, ""),
+            (rec + "look_assist_enabled=0 caf\u00e9_assist_enabled=1", True, ""),
+            # r3 pass 7 A1 (its input) read a whole word of a path with spaces, plain or U+212A Kelvin spelled, as path text. r5 (hub ruling on pass 11
+            # A1): that whole-word clause is DROPPED, so such a word is a second mention and refuses OFF (a completeness loss, never a forgery)
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files/MainWindow.cpp:10716)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 (C:/my loo\u212a_assist_enabled dir/x.cpp:1)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 look_assist_enabled (C:/b/x.cpp:1)", False, "named 2 times"),
+            # r4 (adversary pass 8 A2 on 328593d4, its input verbatim): separators on both sides of a BODY mention erase nothing; the whole-word rule holds
+            # only inside the final location span (no '=', U+001A or quote in it) for a mention with whitespace on both sides
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 path=C:/x look_assist_enabled:1 /tail look_assist_flavor=none", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 path=C:/x look_assist_enabled /tail", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 (C:/x look_assist_enabled:1 /tail/x.cpp:10)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 (C:/a b=c look_assist_enabled d/x.cpp:1)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 (C:/a 'b look_assist_enabled d/x.cpp:1)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 p=C:/x look_assist_enabled /y (C:/b/x.cpp:1)", False, "named 2 times"),
+            # r4 pass 9 A1 (its input): a location path that holds ' ('; r5 (whole-word clause dropped): its whole word refuses OFF too
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files (x)/MainWindow.cpp:1)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 (C:/b (x) look_assist_enabled:1 /y/x.cpp:1)", False, "named 2 times"),
+            # r4 pass 10 A1 (its input): the span opens at the '(' the final ')' balances, never at an earlier body ' ('
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none reason=transform (upside down) C:/x look_assist_enabled /tail (C:/b/MainWindow.cpp:1)",
+             False, "named 2 times"),
+            (rec + "look_assist_enabled=0 reason=transform (upside down) (C:/b/my look_assist_enabled files (x)/MainWindow.cpp:1)", False, "named 2 times"),
+            # r5 (adversary pass 11 A1 on a75d5144, its input verbatim): the balanced-span rule took the body's `(upside` as the opening
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 reason=transform (upside down C:/x look_assist_enabled :1 /tail (C:/b)/MainWindow.cpp:1)",
+             False, "named 2 times"),
+            # r5 (adversary pass 11 A2 on a75d5144, its input verbatim): the gate read the RAW line, so a key=value in the Qt location supplied the only
+            # look_assist_enabled and the parser read it as 0. The record is now judged with the location cut off (the Get-DvLogRecordBody rule: the first
+            # unquoted ' (' with a readable `:<digits>)` tail, otherwise refused), and a mention in the cut text refuses OFF (INV-1, as the DVE arm)
+            ("interaction_trace event=gui_smoke.visual_state look_assist_flavor=none (C:/build/my look_assist_enabled=0 files/MainWindow.cpp:1)", False, "text cut at its location"),
+            (rec + "x=1 (C:/b/my look_assist_enabled=0 d/x.cpp:1)", False, "text cut at its location"),
+            (rec + "reason=transform (upside down) look_assist_enabled=0 (C:/b/x.cpp:1)", False, "text cut at its location"),
+            (rec + "x=1 (C:/b/my loo\u212a_assist_enabled=0 d/x.cpp:1)", False, "text cut at its location"),
+            # ...a ' (' whose tail is no readable location refuses (it may have cut anything), a quoted ' (' cuts nothing, a path token stays path text
+            (rec + "look_assist_enabled=0 (C:/b/x.cpp)", False, "location"),
+            (rec + "look_assist_enabled=0 reason=transform (upside down) enabled", False, "location"),
+            (rec + "look_assist_enabled=0 ()", False, "location"),
+            (rec + "look_assist_enabled=0 note=\"a (b\"", True, ""),
+            (rec + "look_assist_enabled=0 reason=transform (upside down) (C:/b/look_assist_enabled/x.cpp:1)", True, ""),
+            # ...and a line whose only gui_smoke.visual_state marker sits in its location is no visual_state record (run-release-gui-smoke.ps1 selects
+            # the line by a substring match)
+            ("other_record look_assist_enabled=0 (C:/gui_smoke.visual_state/x.cpp:1)", False, "visual_state"),
+            # r5 pass 12 A2 (its input verbatim): the runner's selector (-like) is case-insensitive, so an upper-case marker in the location is selected
+            # too; a line holding any ' (' must carry the marker (any case) before it
+            ("other_record look_assist_enabled=0 (C:/GUI_SMOKE.VISUAL_STATE/x.cpp:1)", False, "visual_state"),
+            ("other_record look_assist_enabled=0 (C:/b/x.cpp:1) gui_smoke.visual_state", False, "visual_state"),
+            ("INTERACTION_TRACE EVENT=GUI_SMOKE.VISUAL_STATE look_assist_enabled=0 (C:/b/x.cpp:1)", True, ""),
+            # r5 pass 12 A1 (its input verbatim): a body quote hid the location opener (`diagnostic=' (C:/build/'`, closed inside the path), so the raw
+            # line was parsed. Any mention at or after the EARLIEST ' (' -- quoted or not -- refuses, and the parser reads only the text before it
+            ("interaction_trace event=gui_smoke.visual_state diagnostic=' (C:/build/' look_assist_enabled=0 /MainWindow.cpp:1)", False, "location"),
+            (rec + "diagnostic=\" (C:/b/\" look_assist_enabled=0 /x.cpp:1)", False, "location"),
+            (rec + "note=\"a (b\" look_assist_enabled=0", False, "location"),
+            (rec + "look_assist_enabled=0 note=\"a (b\" (C:/b/x.cpp:1)", True, ""),
+            # ...still refused: '=' after a path mention, and homoglyph spellings of look (Cyrillic o in either place, a zero-width space inside)
+            (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled=1/x.cpp:1)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 l\u043eok_assist_enabled=1", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 lo\u200bok_assist_enabled=1", False, "named 2 times"),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "lines.json"
+            path.write_text(json.dumps([line for line, _, _ in cases]), encoding="utf-8")
+            gate = ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1"
+            # every row under the invariant culture and under tr-TR (pass 2 A1): the verdict must not depend on the host culture
+            script = (f". '{gate}'\n"
+                      "$lines = Get-Content -Raw -LiteralPath $env:LA_OFF_LINES -Encoding utf8 | ConvertFrom-Json\n"
+                      "@(foreach ($culture in @('', 'tr-TR')) { [System.Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($culture)\n"
+                      "  $lines | ForEach-Object { $v = Test-GuiSmokeLookAssistOff -Line ([string]$_); [pscustomobject]@{ off = [bool]$v.off; reason = [string]$v.reason } } }) | "
+                      "ConvertTo-Json -Compress -AsArray")
+            proc = run_pwsh(["-Command", script], {"LA_OFF_LINES": str(path)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(len(out), 2 * len(cases))
+        # r5 pass 12 A3 (its input): Get-GuiSmokeLocationCut called without -States computes the quote scan itself instead of indexing null
+        cut_script = (f". '{ROOT / 'tools' / 'profiling' / 'gui-smoke-length-gate.ps1'}'\n$ErrorActionPreference = 'Stop'\n"
+                      "@((Get-GuiSmokeLocationCut -Line ' (x:1)'), (Get-GuiSmokeLocationCut -Line \"a=' (x' (C:/b:1)\")) | ConvertTo-Json -Compress -AsArray")
+        cut_proc = run_pwsh(["-Command", cut_script], {})
+        self.assertEqual(cut_proc.returncode, 0, cut_proc.stdout + cut_proc.stderr)
+        self.assertEqual(json.loads(cut_proc.stdout), [{"open": 0, "readable": True}, {"open": 7, "readable": True}])
+        for k, v in enumerate(out):
+            line, off, needle = cases[k % len(cases)]
+            with self.subTest(line=line, culture=("invariant", "tr-TR")[k // len(cases)]):
+                self.assertIs(v["off"], off)
+                self.assertIn(needle, v["reason"])
+
+    def test_the_gui_smoke_off_gate_quote_scanner_matches_a_reference_state_machine(self) -> None:
+        """DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r2 (pass 3 A1, generated inputs): Get-GuiSmokeQuoteStates is ONE left-to-right scan (none -> opened by
+        " or ' -> closed only by the same char). Random quote/token strings are checked against a reference state machine at every index, and the
+        gate never reads a look_assist_enabled=0 token as off when the reference says it sits inside a quoted span. r6: the value comes only from the
+        record's first field, so text BEFORE the token always refuses and the same text AFTER it changes nothing (no piece names the key or a ' (')."""
+        def reference(text: str) -> list[int]:
+            states, state = [0], 0
+            for ch in text:
+                if state == 0:
+                    if ch in "\"'":
+                        state = ord(ch)
+                elif ord(ch) == state:
+                    state = 0
+                states.append(state)
+            return states
+
+        rng = random.Random(20261202)
+        alphabet = ["\"", "'", " ", "a", "b=", "=", "x"]
+        texts = ["", "\"", "'", "\"'\"'", "'\"'\""] + ["".join(rng.choice(alphabet) for _ in range(rng.randint(1, 24))) for _ in range(300)]
+        token = " look_assist_enabled=0"
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "texts.json"
+            path.write_text(json.dumps(texts), encoding="utf-8")
+            gate = ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1"
+            script = (f". '{gate}'\n"
+                      "$texts = Get-Content -Raw -LiteralPath $env:LA_OFF_TEXTS -Encoding utf8 | ConvertFrom-Json\n"
+                      "@(foreach ($culture in @('', 'tr-TR')) { [System.Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($culture)\n"
+                      "  $texts | ForEach-Object { $t = [string]$_; [pscustomobject]@{ states = @(Get-GuiSmokeQuoteStates -Text $t); "
+                      f"off = [bool](Test-GuiSmokeLookAssistOff -Line ('interaction_trace event=gui_smoke.visual_state ' + $t + '{token}')).off; "
+                      f"after = [bool](Test-GuiSmokeLookAssistOff -Line ('interaction_trace event=gui_smoke.visual_state{token} ' + $t)).off }} }} }}) | "
+                      "ConvertTo-Json -Compress -Depth 3 -AsArray")
+            proc = run_pwsh(["-Command", script], {"LA_OFF_TEXTS": str(path)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(len(out), 2 * len(texts))
+        for k, v in enumerate(out):
+            text = texts[k % len(texts)]
+            with self.subTest(text=text, culture=("invariant", "tr-TR")[k // len(texts)]):
+                self.assertEqual(list(v["states"]), reference(text))
+                self.assertFalse(v["off"])
+                self.assertTrue(v["after"])
+
+    def test_both_off_readers_take_the_value_only_from_the_first_field_after_a_generated_prefix(self) -> None:
+        """r6 (adversary pass 14 A1 on 4864181c: `[INFO look_assist_enabled=0 ] interaction_trace event=gui_smoke.visual_state look_assist_flavor=none` read
+        as off), generated inputs: random log-prefix brackets around the key, and bodies with the field first, later, =1 or absent. The reference: off only
+        when the key is the record's first field, says 0, and the line names the key nowhere else (a path token is no mention). Both readers must agree on
+        every line; a generated SECOND quoted or escaped span before the field is never off."""
+        key = "look_assist_enabled"
+        rng = random.Random(20261204)
+        pieces = [key + "=0", key + "=1", key, key.upper() + "=0", ":", " ", "INFO", "x", "=", "C:/" + key + "/y"]
+
+        def names_key(text: str) -> bool:
+            for m in re.finditer(r"(?i)(?<![A-Za-z0-9_])look_assist_enabled(?![A-Za-z0-9_])", text):
+                token = re.search(r"\S*\Z", text[:m.start()]).group(0)
+                nxt = text[m.end():m.end() + 1]
+                if not ((nxt in ("/", "\\") and nxt) or ("/" in token and nxt not in ("", "=", ")", "\x1a"))):
+                    return True
+            return False
+
+        marker = "interaction_trace event=gui_smoke.visual_state "
+        bodies = [(key + "=0 look_assist_flavor=none", True), ("look_assist_flavor=none", False), (key + "=1 look_assist_flavor=none", False),
+                  ("look_assist_flavor=none " + key + "=0", False), ("a=\"x\\\" " + key + "=0 y\" look_assist_flavor=none", False), ("", False)]
+        lines: list[tuple[str, bool]] = []
+        for _ in range(60):
+            groups = [" ".join(rng.choice(pieces) for _ in range(rng.randint(0, 3))) for _ in range(rng.randint(0, 3))]
+            prefix = "".join(f"[{g}] " for g in groups)
+            lines += [(prefix + marker + b, ok and not names_key(prefix)) for b, ok in bodies]
+        lines += [("[INFO look_assist_enabled=0 ] " + marker + "look_assist_flavor=none", False), ("[INFO look_assist_enabled=0 ] " + marker, False)]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "lines.json"
+            path.write_text(json.dumps([line for line, _ in lines]), encoding="utf-8")
+            gate = ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1"
+            script = (f". '{gate}'\n"
+                      "$lines = Get-Content -Raw -LiteralPath $env:LA_OFF_LINES -Encoding utf8 | ConvertFrom-Json\n"
+                      "@(foreach ($culture in @('', 'tr-TR')) { [System.Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($culture)\n"
+                      "  $lines | ForEach-Object { [bool](Test-GuiSmokeLookAssistOff -Line ([string]$_)).off } }) | ConvertTo-Json -Compress -AsArray")
+            proc = run_pwsh(["-Command", script], {"LA_OFF_LINES": str(path)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        gui = json.loads(proc.stdout)
+        self.assertEqual(len(gui), 2 * len(lines))
+        proc, dve = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [({"generatorArgs": {"disableLookAssist": True}}, line + "\n") for line, _ in lines])
+        self.assertIsNotNone(dve, proc.stdout + proc.stderr)
+        for k, (line, want) in enumerate(lines):
+            with self.subTest(line=line):
+                self.assertIs(gui[k], want, "gui, invariant culture")
+                self.assertIs(gui[k + len(lines)], want, "gui, tr-TR")
+                self.assertEqual(dve[k]["verdict"], "HONOURED" if want else "NOT_HONOURED", dve[k]["reason"])
+        self.assertGreater(sum(want for _, want in lines), 10, "too few generated lines read off: the completeness side proved nothing")
+        self.assertGreater(sum(not want and line.startswith("[") and key + "=0 look_assist_flavor" in line for line, want in lines), 10)
+
+    def test_an_earlier_off_record_never_answers_for_a_later_record_a_generated_prefix_hides(self) -> None:
+        """r6 (adversary pass 15 A1 on 45954bc4), generated inputs: a good OFF record, then a visual_state record that says 1 (or names nothing) behind a
+        random prefix of quotes, parentheses and brackets. Whatever the prefix hides, the earlier record never answers; the control line (no later record,
+        noise lines only) stays HONOURED."""
+        rng = random.Random(20261205)
+        pieces = ["'", '"', " (", "(x", "]", "[", "] ", "[INFO] ", " ", "=", "\\", "x=\"", "0x1", ":1)"]
+        first = "[INFO] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/b/MainWindow.cpp:1)\n"
+        logs = []
+        for _ in range(150):
+            prefix = "".join(rng.choice(pieces) for _ in range(rng.randint(0, 6)))
+            state = rng.choice(["look_assist_enabled=1 look_assist_flavor=classic", "look_assist_flavor=none", ""])
+            logs.append((first + f"[{prefix}] interaction_trace event=gui_smoke.visual_state {state} (C:/b/MainWindow.cpp:2)\n", False))
+            logs.append((first + f"[{prefix}] playback_smoke.frame session=3 n=1 (C:/b/MainWindow.cpp:2)\n", True))
+        proc, dve = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [({"generatorArgs": {"disableLookAssist": True}}, log) for log, _ in logs])
+        self.assertIsNotNone(dve, proc.stdout + proc.stderr)
+        for (log, want), v in zip(logs, dve):
+            with self.subTest(log=log):
+                self.assertEqual(v["verdict"], "HONOURED" if want else "NOT_HONOURED", v["reason"])
+
+    def test_both_off_readers_match_a_reference_path_mention_rule_on_generated_locations(self) -> None:
+        """DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r3 (adversary pass 6 A1, generated inputs): a valid OFF record whose Qt source location is built from random
+        path pieces around the key. A mention of look_assist_enabled (any case) is PATH TEXT -- never a second key -- when a '/' or '\\' sits earlier in its
+        whitespace-delimited token or right after it, unless '=' (a value to the parser), ')' or the end of the text follows it. The reference below states that
+        rule; the gui-smoke gate (both cultures) and Get-DvLookAssistEvidence's OFF arm must agree with it on every generated line, and a mention that '='
+        follows is never read as off. r7b (sol B1 on 1a818f59): ONE rule for both readers -- a mention is the whole name, bounded by non-name characters
+        (ASCII letter, digit, underscore) on both sides, as Get-DvLookKeyTokens counts it; the gate used to count any occurrence."""
+        key = "look_assist_enabled"
+
+        def counted(text: str) -> int:
+            n, low = 0, text.lower()
+            at = low.find(key)
+            while at >= 0:
+                end = at + len(key)
+                prev = text[at - 1] if at > 0 else ""
+                nxt = text[end] if end < len(text) else ""
+                name = lambda c: c != "" and (c.isascii() and (c.isalnum() or c == "_"))
+                if not (name(prev) or name(nxt)):
+                    start = at
+                    while start > 0 and not text[start - 1].isspace():
+                        start -= 1
+                    path = any(c in "/\\" for c in text[start:at]) or nxt in ("/", "\\")
+                    # r5 (hub ruling on adversary pass 11 A1): the r3/r4 whole-word clause (a mention with whitespace on both sides inside the final
+                    # location span) is DROPPED -- three span rules for it were each beaten -- so only the path-TOKEN rule above makes a mention path text
+                    if nxt in ("", "=", ")", "\x1a") or not path:
+                        n += 1
+                at = low.find(key, at + 1)
+            return n
+
+        rng = random.Random(20261203)
+        # r4 pass 9 A1: " (x)" puts a ' (' inside the location path itself
+        # r7b: "9" and "é" beside "x", "_" and "d", so names glued on either side (and a non-ASCII neighbour, which bounds a name) are generated
+        pieces = ["/", "\\", key, key.upper(), "Look_Assist_Enabled", "-", ".", " ", "x", "=1", "_", "d", " (x)", "9", "é", "x" + key + "=1", "-" + key + "=1"]
+        paths = ["C:/build/" + "".join(rng.choice(pieces) for _ in range(rng.randint(1, 7))) for _ in range(240)]
+        paths += ["C:/build/look_assist_enabled-build", "C:/b/x-look_assist_enabled-y", "C:/b/look_assist_enabled=1/x", "C:/b/look_assist_enabled files",
+                  "C:/build/my look_assist_enabled files (x)", "C:/b (x) look_assist_enabled y", "C:/b) x look_assist_enabled y/(z",
+                  "C:/build/xlook_assist_enabled=1"]
+        body = "look_assist_enabled=0 look_assist_flavor=none"
+        locs = [f" ({p}/MainWindow.cpp:10716)" for p in paths]
+        gui_lines = ["interaction_trace event=gui_smoke.visual_state " + body + loc for loc in locs]
+        # r4 (adversary pass 8 A2): a second family puts the random pieces in the record BODY (no location), where no whole-word mention is path text
+        body_pieces = ["/", "\\", key, key.upper(), " ", "x", "=1", ":1", "p=C:/", "-", " /tail", "_", "9", "\u00e9", " x" + key + "=1",
+                       "'", "\"", "loo\u212a_assist_enabled"]   # pass 17 A2: quotes around a U+212A Kelvin spelling (Python's lower() folds it to k)
+        noises = ["".join(rng.choice(body_pieces) for _ in range(rng.randint(1, 7))) for _ in range(240)]
+        noises += ["path=C:/x look_assist_enabled:1 /tail", "path=C:/x look_assist_enabled /tail", "C:/a/look_assist_enabled-b", "xlook_assist_enabled=1"]
+        body_lines = [f"look_assist_enabled=0 {n} look_assist_flavor=none" for n in noises]
+        # r5 (adversary pass 11 A2): a third family whose BODY names no look_assist_enabled and whose location holds the generated pieces (=0 included).
+        # The location never supplies the field, so neither reader may ever read one of these lines as off
+        loc_only = [f" ({p}/MainWindow.cpp:10716)" for p in paths] + [f" (C:/b/my {k}=0 d/MainWindow.cpp:1)" for k in (key, key.upper(), "loo\u212a_assist_enabled")]
+        loc_only_gui = ["interaction_trace event=gui_smoke.visual_state look_assist_flavor=none" + loc for loc in loc_only]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "lines.json"
+            body_gui = ["interaction_trace event=gui_smoke.visual_state " + b for b in body_lines]
+            path.write_text(json.dumps(gui_lines + body_gui + loc_only_gui), encoding="utf-8")
+            gate = ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1"
+            script = (f". '{gate}'\n"
+                      "$lines = Get-Content -Raw -LiteralPath $env:LA_OFF_LINES -Encoding utf8 | ConvertFrom-Json\n"
+                      "@(foreach ($culture in @('', 'tr-TR')) { [System.Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($culture)\n"
+                      "  $lines | ForEach-Object { [bool](Test-GuiSmokeLookAssistOff -Line ([string]$_)).off } }) | ConvertTo-Json -Compress -AsArray")
+            proc = run_pwsh(["-Command", script], {"LA_OFF_LINES": str(path)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        gui_all = json.loads(proc.stdout)
+        total = len(gui_lines) + len(body_gui) + len(loc_only_gui)
+        self.assertEqual(len(gui_all), 2 * total)
+        off = {"generatorArgs": {"disableLookAssist": True}}
+        proc, dve_all = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [(off, self.log(body + loc)) for loc in locs] + [(off, self.log(b)) for b in body_lines]
+                                                + [(off, self.log("look_assist_flavor=none" + loc)) for loc in loc_only])
+        self.assertIsNotNone(dve_all, proc.stdout + proc.stderr)
+        # the location-only family (r5 pass 11 A2): never off, in either reader or culture
+        base = len(gui_lines) + len(body_gui)
+        for j, loc in enumerate(loc_only):
+            with self.subTest(location_only=loc):
+                self.assertIs(gui_all[base + j], False, "invariant culture")
+                self.assertIs(gui_all[total + base + j], False, "tr-TR")
+                self.assertEqual(dve_all[len(locs) + len(body_lines) + j]["verdict"], "NOT_HONOURED", dve_all[len(locs) + len(body_lines) + j]["reason"])
+        # the body family: the gate and the DVE OFF arm agree with the reference on the whole body, and the A2 shapes are refused by both
+        body_seen = {True: 0, False: 0}
+        for j, b in enumerate(body_lines):
+            want = counted(b) == 1
+            body_seen[want] += 1
+            with self.subTest(body=b):
+                self.assertIs(gui_all[len(gui_lines) + j], want, "invariant culture")
+                self.assertIs(gui_all[total + len(gui_lines) + j], want, "tr-TR")
+                self.assertEqual(dve_all[len(locs) + j]["verdict"], "HONOURED" if want else "NOT_HONOURED", dve_all[len(locs) + j]["reason"])
+        for shape in ("path=C:/x look_assist_enabled:1 /tail", "path=C:/x look_assist_enabled /tail"):
+            j = noises.index(shape)
+            self.assertFalse(gui_all[len(gui_lines) + j], shape)
+            self.assertEqual(dve_all[len(locs) + j]["verdict"], "NOT_HONOURED", shape)
+        self.assertGreater(body_seen[True], 5, "too few generated body lines read off")
+        self.assertGreater(body_seen[False], 20, "too few generated body lines were refused")
+        gui = gui_all[:len(gui_lines)] + gui_all[total:total + len(gui_lines)]
+        dve = dve_all[:len(locs)]
+        seen = {True: 0, False: 0}
+        for k, loc in enumerate(locs):
+            want = counted(body + loc) == 1
+            seen[want] += 1
+            with self.subTest(loc=loc):
+                self.assertIs(gui[k], want, "invariant culture")
+                self.assertIs(gui[k + len(locs)], want, "tr-TR")
+                self.assertEqual(dve[k]["verdict"], "HONOURED" if want else "NOT_HONOURED", dve[k]["reason"])
+                # soundness: a whole-name mention that '=' follows is never path text, for either reader
+                if re.search(r"(?i)(?<![A-Za-z0-9_])look_assist_enabled=", loc):
+                    self.assertFalse(gui[k])
+                    self.assertNotEqual(dve[k]["verdict"], "HONOURED")
+        self.assertGreater(seen[True], 20, "too few generated lines read off: the completeness side proved nothing")
+        self.assertGreater(seen[False], 20, "too few generated lines were refused: the soundness side proved nothing")
+
+
+@requires_windows_pwsh
+class CriteriaBooleanTypeTests(unittest.TestCase):
+    """DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 items 2 and 3 (#950 fable key3 r2 hardening 3, adversary A1): Test-DvCriteria compared a BOOLEAN metric against a
+    non-boolean criterion value coercively (`$true -eq 'false'` is true, so a string "false" criterion passed a forced-on leg), and the ordering ops cast a
+    boolean to [double] (`[double]$true -gt 0`). Both are now the typed CRITERION_TYPE_MISMATCH failure. Boolean criteria on booleans, numeric and string
+    criteria on numbers and strings judge as before."""
+
+    def judge(self, cases: list[tuple[dict, dict]]) -> list[dict]:
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps([{"c": c, "m": m} for c, m in cases]), encoding="utf-8")
+            proc, out = run_pwsh_json("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+                                      "@($cases | ForEach-Object { $v = Test-DvCriteria -Criteria @($_.c) -Metrics $_.m; "
+                                      "[pscustomobject]@{ pass = [bool]$v.pass; failures = @($v.failures) } }) | ConvertTo-Json -Compress -Depth 4 -AsArray",
+                                      DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        return out
+
+    def test_a_boolean_metric_against_a_non_boolean_value_and_ordering_on_booleans_are_refused(self) -> None:
+        refused = [({"metric": "m", "op": "eq", "value": "false"}, {"m": True}), ({"metric": "m", "op": "eq", "value": "true"}, {"m": True}),
+                   ({"metric": "m", "op": "ne", "value": "true"}, {"m": True}), ({"metric": "m", "op": "eq", "value": 1}, {"m": True}),
+                   ({"metric": "m", "op": "eq", "value": 0}, {"m": False}), ({"metric": "m", "op": "ne", "value": 0}, {"m": True}),
+                   # the reverse direction (a boolean value, a non-boolean metric) already failed; it now fails with the same typed reason
+                   ({"metric": "m", "op": "eq", "value": True}, {"m": "True"}), ({"metric": "m", "op": "eq", "value": False}, {"m": 0})]
+        refused += [({"metric": "m", "op": op, "value": value}, {"m": actual})
+                    for op in ("gt", "ge", "lt", "le") for value, actual in ((0, True), (1, False), (True, 1), (False, 0), (True, True), (False, False))]
+        kept = [({"metric": "m", "op": "eq", "value": True}, {"m": True}, True), ({"metric": "m", "op": "eq", "value": False}, {"m": False}, True),
+                ({"metric": "m", "op": "ne", "value": True}, {"m": False}, True), ({"metric": "m", "op": "ne", "value": False}, {"m": False}, False),
+                ({"metric": "m", "op": "eq", "value": "cinematic"}, {"m": "cinematic"}, True), ({"metric": "m", "op": "eq", "value": 0}, {"m": 0}, True),
+                ({"metric": "m", "op": "ge", "value": 20}, {"m": 24.5}, True), ({"metric": "m", "op": "lt", "value": 5}, {"m": 7}, False),
+                ({"metric": "m", "op": "le", "value": 0}, {"m": 0}, True), ({"metric": "m", "op": "gt", "value": 0}, {"m": 3}, True)]
+        out = self.judge([(c, m) for c, m in refused] + [(c, m) for c, m, _ in kept])
+        for (c, m), v in zip(refused, out[:len(refused)]):
+            with self.subTest(criterion=c, metrics=m):
+                self.assertFalse(v["pass"])
+                self.assertEqual(len(v["failures"]), 1, v["failures"])
+                self.assertIn("CRITERION_TYPE_MISMATCH", v["failures"][0])
+        for (c, m, expected), v in zip(kept, out[len(refused):]):
+            with self.subTest(criterion=c, metrics=m):
+                self.assertEqual(v["pass"], expected, v["failures"])
+                self.assertFalse(any("CRITERION_TYPE_MISMATCH" in f for f in v["failures"]), v["failures"])
+
+    def test_a_metric_object_whose_members_shadow_gettype_is_a_typed_mismatch_not_a_throw(self) -> None:
+        """r4 (adversary pass 8 A1 on 328593d4, its input: criterion {"metric":"presentMonStats","op":"eq","value":false}, evidenceManifest
+        {"presentMonStats":{"GetType":"x"}} through Get-DvVerbatimMetrics, ErrorActionPreference Stop): the mismatch message named the metric's type with
+        `$actual.GetType()`, which a JSON key `GetType` shadows, so Test-DvCriteria THREW instead of recording CRITERION_TYPE_MISMATCH. The type is now named
+        without member dispatch; every shadowing key (GetType, ToString, Equals, GetHashCode) and both routes (the verbatim copy, a direct metric) are a
+        typed failure, under ErrorActionPreference Stop."""
+        objects = ['{"GetType":"x"}', '{"GetType":"x","ToString":"y","Equals":1,"GetHashCode":2}', '{"ToString":"y"}']
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "objects.json"
+            path.write_text(json.dumps(objects), encoding="utf-8")
+            proc, out = run_pwsh_json("$ErrorActionPreference = 'Stop'\n"
+                                      "$objects = Get-Content -Raw -LiteralPath $env:DVE_OBJECTS -Encoding utf8 | ConvertFrom-Json\n"
+                                      "$c = '{\"metric\":\"presentMonStats\",\"op\":\"eq\",\"value\":false}' | ConvertFrom-Json\n"
+                                      "@(foreach ($o in $objects) { foreach ($route in @('verbatim', 'direct')) {\n"
+                                      "  $stats = [string]$o | ConvertFrom-Json\n"
+                                      "  $m = $(if ($route -eq 'verbatim') { Get-DvVerbatimMetrics -Summary ([pscustomobject]@{}) -EvidenceManifest ([pscustomobject]@{ presentMonStats = $stats }) }"
+                                      " else { [pscustomobject]@{ presentMonStats = $stats } })\n"
+                                      "  try { $v = Test-DvCriteria -Criteria @($c) -Metrics $m; [pscustomobject]@{ threw = ''; pass = [bool]$v.pass; failures = @($v.failures) } }\n"
+                                      "  catch { [pscustomobject]@{ threw = [string]$_.Exception.Message; pass = $false; failures = @() } } } }) | ConvertTo-Json -Compress -Depth 4 -AsArray",
+                                      DVE_OBJECTS=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), 2 * len(objects))
+        for k, v in enumerate(out):
+            with self.subTest(obj=objects[k // 2], route=("verbatim", "direct")[k % 2]):
+                self.assertEqual(v["threw"], "")
+                self.assertFalse(v["pass"])
+                self.assertEqual(len(v["failures"]), 1, v["failures"])
+                self.assertIn("presentMonStats: CRITERION_TYPE_MISMATCH", v["failures"][0])
 
 
 @requires_windows_pwsh
