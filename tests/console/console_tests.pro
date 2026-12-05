@@ -197,6 +197,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/PlaybackScopesDuringPlayback.h \
     $$REPO_ROOT/platform/qt/PlaybackSlipHistogram.h \
     $$REPO_ROOT/platform/qt/PresentSetupSampleReader.h \
+    $$REPO_ROOT/platform/qt/GpuStorageConfirm.h \
     $$REPO_ROOT/platform/qt/PlaybackTexturePresentSplit.h \
     $$REPO_ROOT/platform/qt/PlaybackStrideSampler.h \
     $$REPO_ROOT/platform/qt/PlaybackStartupSplit.h \

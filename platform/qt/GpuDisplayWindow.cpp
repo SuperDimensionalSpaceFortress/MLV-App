@@ -8,6 +8,7 @@
 #include "GpuDisplayWindow.h"
 #include "GpuDebayer.h"
 #include "GpuFieldTelemetry.h"
+#include "GpuStorageConfirm.h"
 #include "LookLabelOverlay.h"
 #include "LookLabelPolicy.h"
 #include "FullscreenControlBar.h"
@@ -1416,12 +1417,18 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
             m_texture->setFormat(QOpenGLTexture::RGBA16_UNorm);
             m_texture->setSize(texWidth, texHeight);
             m_texture->setMipLevels(1);
+            // r9 (r9 adversary pass 16 A1): GL confirms the storage, not Qt's cached bit (GpuStorageConfirm.h)
+            QOpenGLFunctions *const glf = glContext->functions();
+            const bool outputDrained = gpu_storage_confirm::drainStaleErrors([glf]() { return glf->glGetError(); });
             m_texture->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);
+            const unsigned outputStorageError = glf->glGetError();
             m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
             gpuPresentEventNoteTextureRealloc("window_rgba16_texture_realloc", texWidth, texHeight);
             // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5: a fresh allocation (never startup; an adopted pair is not one).
             // r5 iteration 1 (r5 adversary pass 11 A1): only one that really created a texture with storage.
-            if ( m_texture->isCreated() && m_texture->isStorageAllocated() ) setupTiming.texture_allocated = true;
+            if ( gpu_storage_confirm::storageConfirmed(m_texture->isCreated(), m_texture->isStorageAllocated(),
+                                                      outputDrained, outputStorageError) )
+                setupTiming.texture_allocated = true;
         }
     }
     else if ( stagedSlot == playback_route_staged_slot::Decision::Discard )
@@ -1441,11 +1448,17 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         m_gpuReconSourceTexture->setFormat(QOpenGLTexture::R16_UNorm);
         m_gpuReconSourceTexture->setSize(texWidth, texHeight);
         m_gpuReconSourceTexture->setMipLevels(1);
+        // r9 (r9 adversary pass 16 A1): GL confirms the storage, not Qt's cached bit (GpuStorageConfirm.h)
+        QOpenGLFunctions *const glf = glContext->functions();
+        const bool sourceDrained = gpu_storage_confirm::drainStaleErrors([glf]() { return glf->glGetError(); });
         m_gpuReconSourceTexture->allocateStorage(QOpenGLTexture::Red, QOpenGLTexture::UInt16);
+        const unsigned sourceStorageError = glf->glGetError();
         m_gpuReconSourceTexture->setWrapMode(QOpenGLTexture::ClampToEdge);
         gpuPresentEventNoteTextureRealloc("window_r16_texture_realloc", texWidth, texHeight);
         // r5: a fresh R16 source allocation (iteration 1, pass 11 A1: one that really created a texture with storage)
-        if ( m_gpuReconSourceTexture->isCreated() && m_gpuReconSourceTexture->isStorageAllocated() )
+        if ( gpu_storage_confirm::storageConfirmed(m_gpuReconSourceTexture->isCreated(),
+                                                  m_gpuReconSourceTexture->isStorageAllocated(),
+                                                  sourceDrained, sourceStorageError) )
             setupTiming.texture_allocated = true;
     }
     m_gpuReconSourceTextureCurrent = false;
