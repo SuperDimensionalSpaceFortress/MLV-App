@@ -1696,3 +1696,31 @@ TEST(BatchManager, NewJobIdsAreNeverANameAlreadyUnderJobs)
     ASSERT_TRUE(!s.idTakenOnDisk( QStringLiteral("free") ));
     for( int i = 0; i < 20; ++i ) ASSERT_TRUE(!s.idTakenOnDisk( s.newJobId() ));
 }
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r15 (adversary c169d8ed A10): Clear finished clears every row the queue itself calls finished
+// (BatchJobStore::isFinished: Done, Failed and Cancelled) and keeps every other row. A Failed row was left behind.
+TEST(BatchManager, ClearFinishedClearsEveryRowTheQueueCallsFinished)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    struct Row { const char *id; QueuedJobState state; };
+    const Row rows[] = { { "done", QueuedJobState::Done }, { "failed", QueuedJobState::Failed },
+                         { "cancelled", QueuedJobState::Cancelled }, { "queued", QueuedJobState::Queued },
+                         { "paused", QueuedJobState::Paused } };
+    for( const Row &r : rows )
+    {
+        const QString id = QString::fromLatin1( r.id );
+        ASSERT_TRUE(m.addJob( cdngJob( id, QStringLiteral("C:/c/") + id, id, QStringLiteral("D:/out") ), 0, &error ));
+    }
+    for( const Row &r : rows ) m.store().find( QString::fromLatin1( r.id ) )->state = r.state;
+    m.clearFinished();
+    for( const Row &r : rows )
+    {
+        const bool kept = findJob( m, QString::fromLatin1( r.id ) ) != nullptr;
+        ASSERT_EQ(!BatchJobStore::isFinished( r.state ), kept) << r.id;
+    }
+    ASSERT_EQ(2, m.store().jobs().size());
+}

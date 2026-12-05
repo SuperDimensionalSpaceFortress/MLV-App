@@ -699,6 +699,52 @@ TEST(BatchWorkerPoolWiring, AUnixWorkerWaitsForAnEarlierWindowsWorkers)
     ASSERT_TRUE( shared >= 0 && parentCheck > shared && exclusive > parentCheck );
 }
 
+// INAPP-BATCH-SPLIT-C-GUI-1 r15 (adversary c169d8ed A1): Qt 5 is a documented kit (docs/02-developer-guide.md, Qt baseline;
+// the release workflows build Qt 5). QProcess::setChildProcessModifier is Qt 6 only, so every use sits inside a Qt 6
+// branch and a Qt 5 Linux build sets PDEATHSIG through the Qt 5 hook (setupChildProcess). In Qt 5 QProcess::finished is
+// overloaded, so a bare &QProcess::finished does not compile there; the connect names the two-argument signal.
+TEST(BatchWorkerPoolWiring, AQt5BuildNamesNoQt6OnlyProcessApi)
+{
+    const QString path = repo_file_path( QStringLiteral( "platform/qt/BatchWorkerPool.cpp" ) );
+    QFile file( path );
+    ASSERT_TRUE( !path.isEmpty() && file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString pool = QTextStream( &file ).readAll();
+    const QString qt6Guard = QStringLiteral( "#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)" );
+    const QString modifier = QStringLiteral( "setChildProcessModifier(" );
+    int uses = 0;
+    for( int at = pool.indexOf( modifier ); at >= 0; at = pool.indexOf( modifier, at + 1 ) )
+    {
+        ++uses;
+        const int guard = pool.lastIndexOf( qt6Guard, at );
+        ASSERT_TRUE( guard >= 0 ) << "setChildProcessModifier outside a Qt 6 branch at offset " << at;
+        const QString between = pool.mid( guard, at - guard );
+        ASSERT_TRUE( !between.contains( QStringLiteral( "#endif" ) ) && !between.contains( QStringLiteral( "#else" ) )
+                     && !between.contains( QStringLiteral( "#elif" ) ) )
+            << "setChildProcessModifier outside a Qt 6 branch at offset " << at;
+    }
+    ASSERT_EQ( 1, uses );
+    ASSERT_TRUE( pool.contains( QStringLiteral( "void setupChildProcess() override" ) ) );
+    ASSERT_EQ( 2, static_cast<int>( pool.count( QStringLiteral( "::prctl( PR_SET_PDEATHSIG, SIGKILL ) != 0" ) ) ) );
+    ASSERT_TRUE( !pool.contains( QStringLiteral( "&QProcess::finished," ) ) );
+    ASSERT_TRUE( pool.contains( QStringLiteral( "QOverload<int, QProcess::ExitStatus>::of( &QProcess::finished )" ) ) );
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r15 (adversary c169d8ed A9): a parity run that fails, or ends early, leaves no earlier report
+// at the requested path. An earlier report is removed before the first return of runReceiptParity, and a report that
+// cannot be removed ends the run with exit 3 before anything else happens.
+TEST(ReceiptParityWiring, AnEarlierReportIsGoneBeforeTheRunCanEnd)
+{
+    const QString body = functionBody( mainWindowSource(), QStringLiteral( "int MainWindow::runReceiptParity(" ) );
+    ASSERT_TRUE( !body.isEmpty() );
+    const int removal = body.indexOf( QStringLiteral( "QFile::remove( reportPath )" ) );
+    ASSERT_TRUE( removal >= 0 );
+    const int firstReturn = body.indexOf( QStringLiteral( "return " ) );
+    ASSERT_TRUE( firstReturn > removal );
+    const QString guard = body.mid( removal, firstReturn - removal + 12 );
+    ASSERT_TRUE( guard.contains( QStringLiteral( "QFileInfo::exists( reportPath )" ) ) );
+    ASSERT_TRUE( guard.contains( QStringLiteral( "return 3;" ) ) );
+}
+
 // Adversary A1 on c9759a07: QEvent::clone is Qt 6, and Qt 5 is still a documented kit (macOS-Intel.yml installs it). No code
 // outside the pump's Qt 6 branch names clone, and a Qt 5 build takes the inline route, so no session opens there.
 TEST(LookAssistAnalysisPumpWiring, AQt5BuildAnalysesInlineAndNeverClonesAnEvent)
