@@ -6467,6 +6467,42 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                         "A1: the cache clock starts before the listing")
         self.assertIn("$script:VenueBaselineClock = $listingClock", refresh)
 
+    def test_pin_r11_advisories_a4_a5_a6_null_budget_kernel_duplicate_and_one_dispose(self) -> None:
+        """r11 (adversary pass 15 advisories on 5f2be8bb, introduced, minor, in this card's scope).
+        A4: -BudgetMs was a [double], so an explicit $null, '' or ' ' bound to 0.0 before the predicate saw it and the opener ran unbounded. It is now passed to Test-AttrCudaBudgetSpent
+        as given: only a numeric zero (or no -BudgetMs at all) is unbounded, anything else that is not one finite number is spent.
+        A5: two baseline keys that name one kernel pid (4 and '4', 0 and '0') both took the kernel branch before the duplicate check, so the set read ok with census.kernel=2. The
+        duplicate check now runs first, for every pid.
+        A6: a handle disposed by the gone, mismatch or unverified branch stayed on the cleanup list, so a later throw disposed it a second time. It leaves the list when it is disposed."""
+        got = self.snapshot_and_wait(
+            "$o = [ordered]@{}; $global:opens = 0\n"
+            "$count = { param($Id, $Ticks) $global:opens++; [pscustomobject]@{ state = 'refused'; win32Error = 5; probe = $null; reopen = $null; handle = $null } }\n"
+            "foreach ($c in @(@('null', $null), @('empty', ''), @('space', ' '))) { $global:opens = 0\n"
+            "  $r = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1) } -BudgetMs $c[1] -OpenPin $count -Elevated $false\n"
+            "  $o[$c[0]] = @($r.ok, [string]$r.error, $global:opens) }\n"
+            "$global:opens = 0; $r = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1) } -BudgetMs 0 -OpenPin $count -Elevated $false; $o['zero'] = @($r.ok, $global:opens)\n"
+            "$global:opens = 0; $r = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1) } -OpenPin $count -Elevated $false; $o['unbounded'] = @($r.ok, $global:opens)\n"
+            "foreach ($c in @(@('dup4', 4, '4'), @('dup0', 0, '0'))) { $bl = @{}; $bl[$c[1]] = [int64[]]@(1); $bl[$c[2]] = [int64[]]@(2)\n"
+            "  $r = Open-AttrCudaProcessBaselinePins -Baseline $bl -Elevated $false; $o[$c[0]] = @($r.ok, [string]$r.error) }\n"
+            "$r = Open-AttrCudaProcessBaselinePins -Baseline @{ 4 = [int64[]]@(1); 0 = [int64[]]@(1) } -Elevated $false; $o['kernelControl'] = @($r.ok, $r.census['kernel'])\n"
+            "foreach ($st in @('gone', 'mismatch', 'unverified')) { $global:disposed = 0; $global:calls = 0\n"
+            "  $h = [pscustomobject]@{}; $h | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $global:disposed++ }\n"
+            "  $seam = { param($Id, $Ticks) $global:calls++; if ($global:calls -eq 2) { throw 'second open blew up' }; [pscustomobject]@{ state = $st; win32Error = 0; probe = $null; reopen = $null; handle = $h } }.GetNewClosure()\n"
+            "  $bl = [hashtable]::new(); $bl[[int64]600] = [int64[]]@(1); $bl[[int64]601] = [int64[]]@(1)\n"
+            "  $global:disposed = 0; $global:calls = 0; $r = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $seam -Elevated $false\n"
+            "  $o[$st] = @($r.ok, $global:disposed) }\n"
+            "$o | ConvertTo-Json -Compress -Depth 5", timeout=180)
+        for case in ("null", "empty", "space"):
+            self.assertEqual(got[case], [False, "pin-open-failed: deadline-exceeded", 0], f"A4 {case}: an explicit -BudgetMs that is not a number is spent, nothing is opened: {got}")
+        self.assertEqual(got["zero"], [True, 1], f"control: a numeric zero is unbounded: {got}")
+        self.assertEqual(got["unbounded"], [True, 1], f"control: no -BudgetMs is unbounded: {got}")
+        for case in ("dup4", "dup0"):
+            self.assertFalse(got[case][0], f"A5 {case}: two keys naming one kernel pid are refused: {got}")
+            self.assertTrue(got[case][1].startswith("pin-open-failed: duplicate baseline pid="), f"A5 {case}: {got}")
+        self.assertEqual(got["kernelControl"], [True, 2], f"control: the two kernel pids, once each: {got}")
+        for st in ("gone", "mismatch", "unverified"):
+            self.assertEqual(got[st], [False, 1], f"A6 {st}: the handle the branch disposed is disposed once, not again by the catch: {got}")
+
     def test_job_r11_a2_the_root_membership_read_checks_the_bound_inside_the_native_call(self) -> None:
         """r11 (adversary pass 15 A2 on 5f2be8bb, introduced, major): Wait-AttrCudaProcessJobEmpty read its bound in PowerShell and then called Contains, so the managed binding gap let
         IsProcessInJob start with no allowance left (the guard reads 14999.8 ms, the read starts at 15000.2 ms). Contains now takes the caller's spent check and reads it inside C#, right
