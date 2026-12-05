@@ -1431,6 +1431,44 @@ TEST(BatchManager, AKeptLinkOrFileInsideAJobFolderIsSaid)
 #endif
 }
 
+/* r13 (adversary bf5cedd3 A1, the json's input with temporary folders): the store folder is renamed after the queue
+ * was loaded and its path replaced by a link to a victim folder holding jobs/j.json and jobs/j/. Remove j then deletes
+ * nothing in the victim. On Linux and macOS the store is held by descriptor from loadQueue and job files are deleted
+ * relative to it; on Windows the swap itself is refused (queue.lock is held open inside the store, so the folder cannot
+ * be renamed). The POSIX half is not run on this Windows host (card BATCH-POSIX-FOLDER-WALK-BY-FD-1). */
+TEST(BatchManager, AStoreSwappedForALinkAfterLoadDeletesNothingBehindIt)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString storePath = root.filePath( QStringLiteral("store") );
+    const QString moved = root.filePath( QStringLiteral("moved") );
+    const QString victim = root.filePath( QStringLiteral("victim") );
+    writeQueue( storePath,
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"paused\",\"job\":{\"id\":\"j\",\"clips\":[{\"path\":\"C:/clips/A\",\"outputName\":\"A\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}}]}" );
+    writeFile( storePath + QStringLiteral("/jobs/j/clip1.marxml"), "<receipt/>" );
+    writeFile( victim + QStringLiteral("/jobs/j.json"), "VICTIM" );
+    writeFile( victim + QStringLiteral("/jobs/j/keep.txt"), "VICTIM" );
+    {
+        BatchManager m( storePath );
+        m.pool().setProgram( QDir( storePath ).filePath( QStringLiteral("no-such-program.exe") ) );
+        QString error;
+        ASSERT_TRUE(m.loadQueue( &error ));
+        const bool swappedAway = QDir().rename( storePath, moved );
+#ifdef Q_OS_WIN
+        ASSERT_TRUE(!swappedAway);
+#else
+        ASSERT_TRUE(swappedAway);
+        ASSERT_TRUE(QFile::link( victim, storePath ));
+        m.removeJob( QStringLiteral("j") );
+        ASSERT_TRUE(QFileInfo::exists( victim + QStringLiteral("/jobs/j.json") ));
+        ASSERT_TRUE(QFileInfo::exists( victim + QStringLiteral("/jobs/j/keep.txt") ));
+        ASSERT_TRUE(!QFileInfo::exists( moved + QStringLiteral("/jobs/j/clip1.marxml") ));
+        QFile::remove( storePath );
+#endif
+    }
+}
+
 /* r12 (adversary 43d3a7f3 A3, the json's shape with an extension-less clip placeholder): a child is started only after
  * Running and the output claim are saved, so a window killed right after the start reopens the job Paused and Resume
  * adds --resume. Here queue.json is replaced by a folder before Start queue: the save fails, so the job ends Failed with
