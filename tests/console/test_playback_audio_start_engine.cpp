@@ -882,3 +882,129 @@ TEST(PlaybackAudioStartEngine, R3P8A5_TheVolumeWorkRunsOutsideTheCommit)
     ASSERT_EQ(0, sink.callsInCommit);
     ASSERT_NEAR(queued, sink.lastQueuedMs, 1e-9);
 }
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r4, adversary pass 9 A1 on 75194f5d: 25 fps from frame 0, a PCM track of 85.3125 ms whose tail
+// the gate has served in full; the held sink has no old content. The gate opens on time at 1000 ms (content 46 ms in), then the
+// worker is descheduled until 1200 ms before the lag probe; by then the backend took the whole tail (served equals processed).
+// The time since the PCM drained is no lag: a drained track is no clock (NaN, the drift check stands down), never a 160 ms lag
+// that pulls the ended clock back inside the end bound and asks for an AudioBehind resync after the audio ended.
+TEST(PlaybackAudioStartEngine, R4P9A1_ADrainedTrackIsNoLag)
+{
+    struct DrainedTail : public SimulatedSink
+    {
+        double endMs = 85.3125;
+        double openedContentMs = 0.0;
+        bool drained = false;
+        double contentEndMs() override { return endMs; }
+        void handOver( double contentMs ) override
+        {
+            openedContentMs = contentMs;
+            SimulatedSink::handOver( contentMs );
+        }
+        double contentServedSinceOpenMs() override
+        {
+            if( !drained )
+            {
+                drained = true;
+                advance( 200.0 );   // descheduled until 1200 ms: the backend consumed the whole tail meanwhile
+            }
+            const double left = endMs - openedContentMs;
+            return left > 0.0 ? left : 0.0;
+        }
+        double servedMs() override { return drained ? SimulatedSink::processedMs() : SimulatedSink::servedMs(); }
+    };
+    DrainedTail sink;
+    StartEngine engine(sink);
+    engine.setFps(25.0);
+    engine.prepare();
+    sink.advance(1000.0 - sink.clock);
+    const StartReport report = engine.sync(0, sink.clock);
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_NEAR(85.3125, report.contentEndMs, 1e-9);
+    ASSERT_TRUE(sink.drained);   // the fixture: the probe ran after the tail drained
+    ASSERT_TRUE(!(std::fabs(report.contentLagMs) > 2.0));
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r4, adversary pass 9 A3 on 75194f5d: a resume on the muted held sink with old output still in its
+// ring. The worker takes the served/processed snapshot and is descheduled for 100 ms before the clock read that positions the
+// content; the closed gate serves nothing meanwhile and the ring drains. The snapshot and the clock are one bracketed read (a
+// bracket wider than the slack is read again), so the content is placed against the queue that applies at the open and plays
+// on the video timeline, not 100 ms ahead of it.
+TEST(PlaybackAudioStartEngine, R4P9A3_TheQueueSnapshotAndTheClockAreOneRead)
+{
+    struct PauseAfterSnapshot : public SimulatedSink
+    {
+        bool armed = false;
+        double processedMs() override
+        {
+            const double value = SimulatedSink::processedMs();
+            if( armed )
+            {
+                armed = false;
+                advance( 100.0 );   // descheduled after the snapshot, before the clock read
+            }
+            return value;
+        }
+    };
+    PauseAfterSnapshot sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    engine.sync(100, sink.clock);
+    sink.advance(500.0);
+    engine.stop();                            // the ring keeps the old content (muted on the real sink)
+    sink.advance(5.0);
+    ASSERT_TRUE(sink.servedMs() - sink.processedMs() > 100.0);   // the fixture: more old output queued than the pause drains
+    const double presentMs = sink.clock;
+    sink.armed = true;
+    const StartReport report = engine.sync(200, presentMs);
+    ASSERT_TRUE(report.handedOver);
+    sink.advance(600.0);
+    ASSERT_TRUE(std::fabs(playedOffsetMs(sink, 200, presentMs)) <= 45.0);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r4, adversary pass 9 A4 on 75194f5d: Pause left the held sink muted and the engine not playing.
+// A resume with old PCM still queued installs the timed unmute (beforeHandOver), then Drop Frame off invalidates the session
+// before the commit: the commit is rejected (stale), and the queued stop runs while the engine is still not playing. That stop
+// must cancel the timed unmute too (the sink's silence() advances the unmute generation), or the old PCM is heard after the stop.
+TEST(PlaybackAudioStartEngine, R4P9A4_ARejectedHandoverThenAStopCancelsItsUnmute)
+{
+    struct UnmuteTimer : public SimulatedSink
+    {
+        unsigned generation = 0;
+        unsigned timerGeneration = 0;
+        bool timerArmed = false;
+        void beforeHandOver( double queuedMs ) override
+        {
+            const unsigned g = ++generation;
+            if( queuedMs > 0.0 )
+            {
+                timerArmed = true;
+                timerGeneration = g;
+            }
+        }
+        void silence() override
+        {
+            ++generation;
+            SimulatedSink::silence();
+        }
+        bool timerWouldUnmute() const { return timerArmed && timerGeneration == generation; }
+    };
+    UnmuteTimer sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    engine.prepare();
+    sink.advance(1000.0);
+    engine.sync(100, sink.clock);
+    sink.advance(500.0);
+    engine.stop();                            // Pause: muted, not playing
+    sink.advance(20.0);
+    ASSERT_TRUE(sink.servedMs() - sink.processedMs() > 0.0);   // the fixture: old output is still queued
+    const StartReport stale = engine.sync(200, sink.clock, []() { return false; });   // Drop Frame off before the commit
+    ASSERT_EQ(std::string("stale"), std::string(stale.sink));
+    ASSERT_FALSE(engine.isPlaying());
+    ASSERT_TRUE(sink.timerWouldUnmute());     // the fixture: the rejected handover left a timed unmute
+    engine.stop();                            // the queued stop of Drop Frame off
+    ASSERT_FALSE(sink.timerWouldUnmute());
+}

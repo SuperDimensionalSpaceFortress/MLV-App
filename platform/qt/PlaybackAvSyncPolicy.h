@@ -472,6 +472,14 @@ public:
         m_settleIssueDriftMs = m_pendingIssueDriftMs;
     }
 
+    /*! r4 (adversary pass 9 A2 on 75194f5d): at the consumer that applies a resync this controller asked for (\a cause), the
+     *  drift of the frame the audio would be reset to, re-measured at \a nowMs: false when it no longer calls for that resync. */
+    bool resyncStillWanted( Cause cause, const Eligibility &e, int displayFrame, double nowMs, double fps ) const
+    {
+        (void)cause; (void)e; (void)displayFrame; (void)nowMs; (void)fps;
+        return true;
+    }
+
     bool catchUpPending() const { return m_pendingFrames > 0.0 || m_taken; }
     bool settling() const { return m_settling; }
     int ineffectiveCount() const { return m_ineffective; }

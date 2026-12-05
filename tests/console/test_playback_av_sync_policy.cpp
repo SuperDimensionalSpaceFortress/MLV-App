@@ -1610,3 +1610,34 @@ TEST( PlaybackAvSyncPolicy, R41_TheBarrierOnlyForAnAwaitedResyncAndNoWatchEvicti
     log.note( 17, true );
     AV_CHECK( log.outcome( 1 ) == Log::Outcome::Landed, "the 65th watch evicted ticket 1" );
 }
+
+/* R4P9A2 (r4, adversary pass 9 A2 on 75194f5d; withdraws the pass 4 A2 DISTINGUISH): the deferred CPU pixmap route at 25 fps,
+ * anchor frame 0 at 1000 ms with a 160 ms landed lag. Frame 10 is painted at 1400 and its zero timer at 1401 sees -159 ms and
+ * asks for an AudioBehind resync. Frame 11 is held in rendering until 1800: by its present the drift has reversed to +200 ms
+ * (video late: a catch-up's job), so the consumer re-measures the drift of the frame the audio would be reset to and withdraws
+ * the request instead of seeking already-ahead audio 200 ms back. A drift that still calls for the resync keeps it. */
+TEST( PlaybackAvSyncPolicy, R4P9A2_ADeferredResyncWhoseDriftReversedIsWithdrawnAtTheConsumer )
+{
+    const double fps = 25.0;
+    Eligibility e = allEligible();
+    e.audioLagMs = 160.0;
+    Controller c;
+    c.anchor( 0, 1000.0 );
+    const Decision asked = c.onPresent( e, 10, 10.0, 1401.0, fps, 1400.0 );
+    AV_CHECK( asked.action == Action::ResyncAudio && asked.cause == Cause::AudioBehind, "the deferred sample asks: drift=" + fmt( asked.driftMs ) );
+    e.syncPending = true;   // the request waits for the consumer
+    AV_CHECK( !c.resyncStillWanted( Cause::AudioBehind, e, 11, 1800.0, fps ), "the reversed drift withdraws it" );
+    AV_CHECK( c.resyncStillWanted( Cause::AudioBehind, e, 10, 1440.0, fps ), "a drift still behind keeps it" );
+    Controller lap;
+    lap.anchor( 50, 1000.0 );
+    AV_CHECK( lap.resyncStillWanted( Cause::Lap, e, 3, 1040.0, fps ), "a lap repair stays wanted while the picture is before the anchor" );
+    AV_CHECK( !lap.resyncStillWanted( Cause::Lap, e, 60, 1400.0, fps ), "and is withdrawn once it is not" );
+    Eligibility unknown = e;
+    unknown.audioLagMs = std::numeric_limits<double>::quiet_NaN();
+    AV_CHECK( !c.resyncStillWanted( Cause::AudioBehind, unknown, 11, 1800.0, fps ), "an unmeasurable drift seeks nothing" );
+    // the consumer asks before it applies a drift-driven resync (the memo and a superseding seek keep their own paths)
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    AV_CHECK( source.contains( QStringLiteral( "else if( avSyncResync && avSyncResyncWithdrawn( static_cast<int>( displayFrame ), syncNow * 1000.0 ) )" ) ),
+              "the consumer re-measures" );
+    AV_CHECK( source.contains( QStringLiteral( "m_avSyncResyncCause = avSync.cause;" ) ), "the cause is kept with the request" );
+}
