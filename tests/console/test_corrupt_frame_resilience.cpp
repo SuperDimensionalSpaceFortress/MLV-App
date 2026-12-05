@@ -793,7 +793,7 @@ TEST(CorruptFrameResilience, R5_A1_ForeignNoticeOutlivesTheIndicatorAcrossASweep
 {
     const QString notice = QStringLiteral( "Audio muted while playback runs slower than real time" );
     const QString bad = BadFramePlaybackPolicy::combinedStatusText( 1, 1, 100, 100 );
-    ASSERT_EQ( QStringLiteral( "Skipped 1 bad frame" ), bad );
+    ASSERT_TRUE( bad == QStringLiteral( "Skipped 1 bad frame" ) );   // minitest prints no QString (r6: r5 never compiled it)
     const int64_t noticeLengths[] = { 0, 40, 1000, 3990, 4000, 4010, 6000 };
     const int64_t frameMs = 40;
     const int64_t endMs = 12000;
