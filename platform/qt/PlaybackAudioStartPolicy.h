@@ -29,6 +29,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <mutex>
 
 namespace playback_audio_start
 {
@@ -111,6 +113,11 @@ struct StartReport
     int seekFrame = -1;             // the frame the content starts in
     double avOffsetEstMs = 0.0;     // r1 formula: content minus video timeline at the handover
     double avOffsetAudibleMs = 0.0; // the same when the content is audible (minus the output latency)
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A1/A6 on 2a06342c): what the drift check may use of this sync
+    bool handedOver = false;        // THIS sync opened the gate (never a failed, stale or dropped one)
+    double handoverMs = 0.0;        // when it opened the gate (the presents' clock)
+    double audibleFromMs = 0.0;     // when its content becomes audible: the handover plus what was queued ahead of it
+    double contentEndMs = std::numeric_limits<double>::infinity();   // the end of the clip's audio on the video timeline
 };
 
 /*! What the engine drives: AudioPlayback adapts QAudioSink and the gate, the tests a simulated sink. Every call is
@@ -129,6 +136,9 @@ public:
     virtual double processedMs() = 0;              // what the sink took into its host buffer since the open
     virtual double servedMs() = 0;                 // what the gate served (zeros and content) since the open
     virtual const char *unhealthyReason() = 0;     // nullptr when healthy
+    /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A6 on 2a06342c): the length of the clip's audio (ms); the gate clamps
+     *  a handover past it to the end, so nothing plays there. */
+    virtual double contentEndMs() { return std::numeric_limits<double>::infinity(); }
 };
 
 /*! The held-sink state machine. Audio thread only. */
@@ -294,9 +304,38 @@ public:
     std::uint64_t current() const { return m_generation.load(); }
     void invalidate() { ++m_generation; }
     bool isCurrent( std::uint64_t stamp ) const { return stamp == m_generation.load(); }
+    /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A3 on 2a06342c): runs \a work (the gate open) only while \a stamp is
+     *  current. RED stub: the check and the work are not one step. */
+    template <typename Work>
+    bool runIfCurrent( std::uint64_t stamp, Work &&work )
+    {
+        if( !isCurrent( stamp ) ) return false;
+        work();
+        return true;
+    }
 
 private:
     std::atomic<std::uint64_t> m_generation { 0 };
+};
+
+/*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A2 on 2a06342c): the outcome of each posted sync ticket, so an A/V resync is
+ *  booked by its OWN ticket. RED stub: the newest landed ticket stands for every ticket up to it. */
+class SyncOutcomeLog
+{
+public:
+    enum class Outcome { Pending, Landed, NotLanded };
+    static constexpr std::uint64_t kCapacity = 16;
+    void note( std::uint64_t ticket, bool landed )
+    {
+        if( landed && ticket > m_newestLanded ) m_newestLanded = ticket;
+    }
+    Outcome outcome( std::uint64_t ticket ) const
+    {
+        return ticket != 0 && ticket <= m_newestLanded ? Outcome::Landed : Outcome::Pending;
+    }
+
+private:
+    std::uint64_t m_newestLanded = 0;
 };
 
 /*! MERGE-MASTER r6 (AUDIO-A1 residual, Dot 6544364013): the first present's consumer drops a requested sync that repeats

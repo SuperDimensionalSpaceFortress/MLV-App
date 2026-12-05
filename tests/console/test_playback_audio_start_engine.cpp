@@ -7,9 +7,12 @@
 
 #include "../../platform/qt/PlaybackAudioStartPolicy.h"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <string>
+#include <thread>
 
 using playback_audio_start::SinkPort;
 using playback_audio_start::StartEngine;
@@ -391,4 +394,97 @@ TEST(PlaybackAudioStartSession, AStopInvalidatesASyncPostedBeforeIt)
     stamp.invalidate();
     ASSERT_FALSE(stamp.isCurrent(posted));
     ASSERT_TRUE(stamp.isCurrent(stamp.current()));
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary A1 on 2a06342c: after a sync that played, the device changes and its re-open
+// fails in the same session. The failed sync is not playing and did not hand anything over, so its ticket never lands.
+TEST(PlaybackAudioStartEngine, R2A1_AFailedReopenAfterAPlayingSyncHandsNothingOver)
+{
+    struct FailingOpen : public SimulatedSink
+    {
+        bool failOpen = false;
+        bool open( double primeMs ) override
+        {
+            if( !failOpen ) return SimulatedSink::open( primeMs );
+            ++opens;
+            return false;
+        }
+    };
+    FailingOpen sink;
+    StartEngine engine(sink);
+    engine.setFps(25.0);
+    engine.prepare();
+    sink.advance(1000.0);
+    const StartReport first = engine.sync(100, sink.clock);
+    ASSERT_TRUE(first.handedOver);
+    ASSERT_TRUE(engine.isPlaying());
+    sink.advance(500.0);
+    sink.unhealthy = "device_changed";
+    sink.failOpen = true;
+    const StartReport second = engine.sync(500, sink.clock);
+    ASSERT_EQ(std::string("failed"), std::string(second.sink));
+    ASSERT_FALSE(second.handedOver);
+    ASSERT_FALSE(engine.isPlaying());
+    // and a stale one hands nothing over either
+    SimulatedSink live;
+    StartEngine liveEngine(live);
+    liveEngine.setFps(25.0);
+    const StartReport stale = liveEngine.sync(48, live.clock, []() { return false; });
+    ASSERT_EQ(std::string("stale"), std::string(stale.sink));
+    ASSERT_FALSE(stale.handedOver);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary A3 on 2a06342c: the worker passed the session check and is preempted; the GUI
+// thread's stop (Drop Frame off) invalidates the session. The check and the gate open are one step: the stop waits for a
+// handover already in progress, and every handover after the stop sees it.
+TEST(PlaybackAudioStartSession, R2A3_AStopWaitsForAHandoverInProgressAndWinsEveryOneAfter)
+{
+    playback_audio_start::SessionStamp stamp;
+    const auto posted = stamp.current();
+    std::atomic<bool> inside { false };
+    std::atomic<bool> invalidated { false };
+    bool invalidatedDuringHandover = true;
+    std::thread worker( [&]()
+    {
+        stamp.runIfCurrent( posted, [&]()
+        {
+            inside.store( true );
+            std::this_thread::sleep_for( std::chrono::milliseconds( 150 ) );
+            invalidatedDuringHandover = invalidated.load();
+        } );
+    } );
+    while( !inside.load() ) std::this_thread::yield();
+    stamp.invalidate();
+    invalidated.store( true );
+    worker.join();
+    ASSERT_FALSE(invalidatedDuringHandover);
+    bool ran = false;
+    ASSERT_FALSE(stamp.runIfCurrent( posted, [&]() { ran = true; } ));
+    ASSERT_FALSE(ran);
+    ASSERT_TRUE(stamp.runIfCurrent( stamp.current(), [&]() { ran = true; } ));
+    ASSERT_TRUE(ran);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary A6 on 2a06342c: the report says when the content is audible (the handover
+// plus what was queued ahead of it) and where the clip's audio ends, so the drift check never reads old output from
+// before a seek, nor a clock the gate clamped to the end of a PCM track shorter than the clip.
+TEST(PlaybackAudioStartEngine, R2A6_TheReportCarriesWhenTheContentIsAudibleAndWhereItEnds)
+{
+    struct ShortPcm : public SimulatedSink
+    {
+        double contentEndMs() override { return 1000.0; }
+    };
+    ShortPcm sink;
+    StartEngine engine(sink);
+    engine.setFps(25.0);
+    engine.prepare();
+    sink.advance(1000.0);
+    const double presentMs = sink.clock;
+    sink.advance(3.0);
+    const StartReport report = engine.sync(50, presentMs);   // 2000 ms: past the 1 s of PCM
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_NEAR(sink.clock, report.handoverMs, 1e-9);
+    ASSERT_TRUE(report.outLatencyMs > 0.0);
+    ASSERT_NEAR(report.handoverMs + report.outLatencyMs, report.audibleFromMs, 1e-9);
+    ASSERT_NEAR(1000.0, report.contentEndMs, 1e-9);
 }

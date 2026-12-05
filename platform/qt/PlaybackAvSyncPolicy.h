@@ -39,6 +39,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace playback_av_sync
 {
@@ -58,6 +59,8 @@ inline constexpr double kWarmupWindowMs = 2000.0;
 inline constexpr double kStallGapFrames = 4.0;
 inline constexpr double kStallGapFloorMs = 150.0;
 inline constexpr double kCatchUpLogIntervalMs = 1000.0;
+/*! r2 (adversary A4 on 2a06342c): at most one Ineffective audio resync per this interval. */
+inline constexpr double kIneffectiveResyncIntervalMs = 4000.0;
 
 inline bool fpsUsable( double fps ) { return std::isfinite( fps ) && fps > 0.0; }
 
@@ -115,6 +118,11 @@ struct Eligibility
     // adversary A3 on 5a8f73b3: this Play's audio start completed and its sink did not fail (the start report): no
     // catch-up chases the clock of an audio stream that never started
     bool audioStarted = false;
+    // r2 (adversary A6 on 2a06342c): the anchor's clock is audible only from its handover plus what was queued ahead of it
+    // (old output from before a seek), and only while the audio timeline is inside the clip's audio (a PCM track shorter
+    // than the clip: the gate clamps to its end and plays nothing). RED stub: not read.
+    double audibleFromMs = -std::numeric_limits<double>::infinity();
+    double audioEndMs = std::numeric_limits<double>::infinity();
 };
 
 inline bool eligible( const Eligibility &e )
@@ -454,6 +462,28 @@ private:
     double m_lastResyncMs = 0.0;
     double m_stormRing[kStormMaxAudioResyncs] = {};
     int m_stormCount = 0;
+};
+
+/*! r2 (adversary A5 on 2a06342c): the stamp a present's drift is read at is when the frame is SHOWN. RED stub: the
+ *  hand-off stamp, always. */
+class ShownStamp
+{
+public:
+    void reset() { *this = ShownStamp(); }
+    bool atHandOff( std::uint64_t serial, bool paintPending, double handOffEndMs, double *stampMs )
+    {
+        (void)serial;
+        (void)paintPending;
+        if( stampMs ) *stampMs = handOffEndMs;
+        return true;
+    }
+    bool atPaint( std::uint64_t serial, double nowMs, double *stampMs )
+    {
+        (void)serial;
+        (void)nowMs;
+        (void)stampMs;
+        return false;
+    }
 };
 
 /*! catch_up_video log lines: at most one per kCatchUpLogIntervalMs; the line carries how many catch-ups it stands for. */

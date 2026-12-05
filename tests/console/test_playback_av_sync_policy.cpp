@@ -976,3 +976,166 @@ TEST( PlaybackAvSyncPolicy, R15_TheBookedCatchUpIsTheGrantedShareWithoutRounding
     ASSERT_EQ( 0.0, appliedCatchUpFrames( std::numeric_limits<double>::quiet_NaN(), 1.0 ) );
     ASSERT_EQ( 0.0, appliedCatchUpFrames( std::numeric_limits<double>::infinity(), 1.0 ) );
 }
+
+/* R16 (r2, adversary A2 on 2a06342c): an A/V resync is booked by its OWN ticket. Ticket 8 (the resync) fails and seek
+ * ticket 9 lands: 8 is not landed. A ticket the log no longer holds is never read as landed. */
+TEST( PlaybackAvSyncPolicy, R16_AResyncIsBookedByItsOwnTicketOnly )
+{
+    using Log = playback_audio_start::SyncOutcomeLog;
+    Log log;
+    AV_CHECK( log.outcome( 8 ) == Log::Outcome::Pending, "an unprocessed ticket is pending" );
+    log.note( 7, true );
+    log.note( 8, false );
+    AV_CHECK( log.outcome( 8 ) == Log::Outcome::NotLanded, "the failed ticket is not landed" );
+    log.note( 9, true );
+    AV_CHECK( log.outcome( 8 ) == Log::Outcome::NotLanded, "the failed ticket read as landed once a later ticket landed" );
+    AV_CHECK( log.outcome( 9 ) == Log::Outcome::Landed, "ticket 9 landed" );
+    AV_CHECK( log.outcome( 10 ) == Log::Outcome::Pending, "ticket 10 is still queued" );
+    AV_CHECK( log.outcome( 0 ) == Log::Outcome::NotLanded, "ticket 0 is no ticket" );
+    for( std::uint64_t t = 10; t < 10 + 4 * Log::kCapacity; ++t ) log.note( t, t != 12 );
+    AV_CHECK( log.outcome( 9 ) == Log::Outcome::NotLanded, "a ticket the log dropped read as landed" );
+    AV_CHECK( log.outcome( 12 ) == Log::Outcome::NotLanded, "a dropped failed ticket read as landed" );
+    AV_CHECK( log.outcome( 9 + 4 * Log::kCapacity ) == Log::Outcome::Landed, "the newest ticket is held" );
+}
+
+/* R17 (r2, adversary A4 on 2a06342c): 25 fps, early advance, a sustained 200 ms render (5 frames of latency). The pace
+ * guard floors the picture about 4 frames behind; the catch-ups hold that floor, and no audio resync rebuilds it. When the
+ * catch-ups truly never take effect, the Ineffective escalations are rate limited. */
+TEST( PlaybackAvSyncPolicy, R17_ASustainedFiveFrameLatencyHoldsItsFloorWithoutResyncs )
+{
+    SimConfig cfg;
+    cfg.fps = 25.0;
+    cfg.earlyAdvance = true;
+    cfg.durationMs = 8000.0;
+    cfg.renderMs = []( int ) { return 200.0; };
+    const SimResult r = simulate( cfg );
+    AV_CHECK( r.catchUps > 0, "catch_ups=" + fmt( r.catchUps ) );
+    AV_CHECK( r.resyncs == 0, "resyncs=" + fmt( r.resyncs ) );
+    AV_CHECK( r.suppressed == 0, "suppressed=" + fmt( r.suppressed ) );
+    double earlyMax = 0.0;
+    double lateMax = 0.0;
+    for( const PresentRecord &p : r.presents )
+    {
+        double &bucket = p.nowMs >= 4000.0 ? lateMax : earlyMax;
+        if( std::fabs( p.driftMs ) > bucket ) bucket = std::fabs( p.driftMs );
+    }
+    AV_CHECK( lateMax <= earlyMax + 1.0, "late " + fmt( lateMax ) + " > early " + fmt( earlyMax ) );
+    AV_CHECK( lateMax < 6.0 * 40.0, "late max_abs_drift_ms=" + fmt( lateMax ) );
+
+    SimConfig never = cfg;
+    never.applyCatchUp = false;
+    never.durationMs = 12000.0;
+    const SimResult n = simulate( never );
+    AV_CHECK( n.resyncs >= 1, "never-applied catch-ups did not escalate" );
+    for( size_t i = 1; i < n.resyncTimesMs.size(); ++i )
+        AV_CHECK( n.resyncTimesMs[i] - n.resyncTimesMs[i - 1] >= playback_av_sync::kIneffectiveResyncIntervalMs,
+                  "ineffective escalations " + fmt( n.resyncTimesMs[i - 1] ) + " and " + fmt( n.resyncTimesMs[i] ) );
+}
+
+/* R18 (r2, adversary A5 on 2a06342c): a present's drift is read when the frame is SHOWN: a deferred CPU (or GL) paint at its
+ * paint, a frame painted before the GUI reached the finish at that paint, never at the later finish entry. */
+TEST( PlaybackAvSyncPolicy, R18_ThePresentDriftIsReadAtThePaint )
+{
+    playback_av_sync::ShownStamp s;
+    double at = -1.0;
+    AV_CHECK( !s.atHandOff( 104, true, 1160.0, &at ), "a deferred paint was measured at its hand-off" );
+    at = -1.0;
+    AV_CHECK( s.atPaint( 104, 1240.0, &at ) && at == 1240.0, "the deferred frame's paint stamp=" + fmt( at ) );
+    AV_CHECK( !s.atPaint( 104, 1250.0, &at ), "a second paint of the same frame measured it again" );
+    // superseded before its paint: never measured
+    AV_CHECK( !s.atHandOff( 105, true, 1300.0, &at ), "deferred 105" );
+    AV_CHECK( !s.atPaint( 106, 1350.0, &at ), "a later serial's paint measured the superseded frame" );
+    // painted inside the present (a synchronous route), the finish entered 80 ms later: the paint stamp
+    s.atPaint( 107, 1400.0, &at );
+    at = -1.0;
+    AV_CHECK( s.atHandOff( 107, false, 1480.0, &at ) && at == 1400.0, "synchronous route stamp=" + fmt( at ) );
+    // no surface reports it (no serial): the end of the hand-off
+    at = -1.0;
+    AV_CHECK( s.atHandOff( 0, false, 1500.0, &at ) && at == 1500.0, "unreported stamp=" + fmt( at ) );
+}
+
+/* R19 (r2, adversary A6 on 2a06342c): the anchor's clock is not audible before its handover plus the queued old output,
+ * nor past the end of the clip's audio; checks there neither act nor count as measured. */
+TEST( PlaybackAvSyncPolicy, R19_NoCheckReadsAClockThatIsNotAudible )
+{
+    const double fps = 25.0;
+    {
+        Controller c;
+        c.anchor( 250, 1000.0 );
+        Eligibility e = allEligible();
+        e.audibleFromMs = 1080.0;   // 80 ms of the old output from frame 100 still plays
+        const Decision early = c.onPresent( e, 240, 240.0, 1040.0, fps );
+        AV_CHECK( early.action == Action::None && early.thresholdMs == 0.0, "a check before the content is audible measured" );
+        AV_CHECK( c.onTick( e, 240.0, 1040.0, fps ).action == Action::None, "a tick before the content is audible caught up" );
+        AV_CHECK( c.takeCatchUpFrames() == 0.0, "queued before audible" );
+        AV_CHECK( c.onTick( e, 240.0, 1100.0, fps ).action == Action::CatchUpVideo, "an audible late picture did not catch up" );
+    }
+    {
+        Controller c;
+        c.anchor( 50, 0.0 );   // 2000 ms on a clip with 1 s of PCM: the gate clamped to the end
+        Eligibility e = allEligible();
+        e.audioEndMs = 1000.0;
+        AV_CHECK( c.onTick( e, 40.0, 400.0, fps ).action == Action::None, "a tick chased a clock past the end of the audio" );
+        const Decision ahead = c.onPresent( e, 70, 70.0, 400.0, fps );
+        AV_CHECK( ahead.action == Action::None && ahead.thresholdMs == 0.0, "a present past the end of the audio measured" );
+        e.audioEndMs = 1e9;
+        AV_CHECK( c.onTick( e, 40.0, 400.0, fps ).action == Action::CatchUpVideo, "inside the audio it catches up" );
+    }
+}
+
+/* R20 (r2, advisories A7/A8 on 2a06342c): the combined request never passes the bound, and an ineligible present drops a
+ * catch-up a tick queued and no grant took. */
+TEST( PlaybackAvSyncPolicy, R20_BoundedRequestAndNoQueuedCatchUpPastAnIneligiblePresent )
+{
+    AV_CHECK( playback_av_sync::withCatchUp( 999991.0, 1.0, 999990.0 ) <= 999990.0, "A7 the request passed its bound" );
+    Eligibility audioOff = allEligible();
+    audioOff.audioOutput = false;
+    Eligibility pending = allEligible();
+    pending.syncPending = true;
+    for( const Eligibility &e : { audioOff, pending } )
+    {
+        Controller c;
+        c.anchor( 100, 0.0 );
+        AV_CHECK( c.onTick( allEligible(), 100.0, 400.0, 25.0 ).action == Action::CatchUpVideo, "tick" );
+        c.onPresent( e, 101, 101.0, 440.0, 25.0 );
+        AV_CHECK( c.takeCatchUpFrames() == 0.0, "A8 a queued catch-up survived an ineligible present" );
+    }
+}
+
+/* R21 (r2): the MainWindow / AudioPlayback wiring that closes A1, A2, A3, A5 and A6 on 2a06342c. */
+TEST( PlaybackAvSyncPolicy, R21_R2WiringClosures )
+{
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
+    // A1: a ticket lands only for the sync that handed its content over (the report), never on isPlaying()
+    AV_CHECK( audio.contains( QStringLiteral( "noteSyncOutcome( ticket, report.handedOver && m_session.isCurrent( session ), report );" ) ),
+              "A1 landed by the report" );
+    AV_CHECK( !audio.contains( QStringLiteral( "m_pEngine->isPlaying() && m_session.isCurrent( session ) ) m_syncLandedTicket.store" ) ),
+              "A1 the isPlaying() predicate is gone" );
+    // A3: the session check and the gate open are one step
+    AV_CHECK( audio.contains( QStringLiteral( "m_session.runIfCurrent( session, handOver )" ) ), "A3 atomic session check" );
+    // A2: booked by its own ticket, at the present, at the forget and at the smoke end
+    AV_CHECK( !source.contains( QStringLiteral( "lastLandedSyncTicket() >= m_avSyncResyncAwaitTicket" ) ), "A2 the >= check is gone" );
+    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( settle.contains( QStringLiteral( "m_pAudioPlayback->syncOutcome( m_avSyncResyncAwaitTicket )" ) ), "A2 exact ticket" );
+    AV_CHECK( source.count( QStringLiteral( "settleAvSyncResyncAwait();" ) ) >= 4, "A2 settled at the present, the consumer, the forget and the smoke end" );
+    const QString forget = bodyBetween( source, QStringLiteral( "void MainWindow::forgetAppliedPlaybackAudioSync( void )" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( forget.indexOf( QStringLiteral( "settleAvSyncResyncAwait();" ) ) >= 0
+              && forget.indexOf( QStringLiteral( "settleAvSyncResyncAwait();" ) ) < forget.indexOf( QStringLiteral( "m_avSyncResyncAwaitTicket = 0;" ) ),
+              "A2 settled before the forget" );
+    const int smokeAt = source.indexOf( QStringLiteral( "\"playback_smoke.av_sync enabled=%1" ) );
+    const int smokeSettle = source.lastIndexOf( QStringLiteral( "settleAvSyncResyncAwait();" ), smokeAt );
+    AV_CHECK( smokeAt > 0 && smokeSettle > 0 && smokeAt - smokeSettle < 400, "A2 settled right before the smoke line" );
+    // A5: the drift is read at the shown stamp, and a deferred paint runs the check at that paint
+    const QString finish = bodyBetween( source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
+                                        QStringLiteral( "const double overlay_start = mlv_stage_timing_now();" ) );
+    AV_CHECK( finish.contains( QStringLiteral( "m_avSyncShown.atHandOff(" ) ), "A5 hand-off stamp" );
+    AV_CHECK( !finish.contains( QStringLiteral( "const double avSyncNowMs = m_lastDisplayedPlaybackStageTime * 1000.0;" ) ), "A5 not the submission stamp" );
+    const QString sink = bodyBetween( source, QStringLiteral( "void MainWindow::playbackPaintCreditSink(" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( sink.contains( QStringLiteral( "noteAvSyncPainted( serial );" ) ), "A5 the paint runs the deferred check" );
+    // A6: the eligibility carries the landed sync's audible window
+    const QString eligibility = bodyBetween( source, QStringLiteral( "playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )" ),
+                                             QStringLiteral( "\n}\n" ) );
+    AV_CHECK( eligibility.contains( QStringLiteral( "e.audibleFromMs = landed.audibleFromMs;" ) )
+              && eligibility.contains( QStringLiteral( "e.audioEndMs = landed.contentEndMs;" ) ), "A6 audible window" );
+}
