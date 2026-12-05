@@ -116,13 +116,13 @@ def test_ahead_when_an_older_young_shared_ticket_was_still_queued_at_the_stage_a
 
 
 @needs_pwsh
-def test_an_older_young_shared_ticket_admitted_first_is_unknown_since_the_ledger_cannot_show_it_was_queued(tmp_path) -> None:
-    # `not-ahead` is retired (pass 11 A1): nothing in the admit line bounds the shared ticket's acquire from below, so "it was still queued when
-    # the stage enqueued" cannot be shown; the case is as much a failure as not-ahead was, with its true reason.
+def test_an_older_young_shared_ticket_admitted_first_was_not_passed_so_the_order_is_unobserved(tmp_path) -> None:
+    # ENQUEUE-BOUNDS-1: in a one-slot domain an admit line appended before the stage's is a ticket that acquired first, so the stage did not
+    # pass it. That is ORDER_UNOBSERVED (never a success), no longer unknown: the event order settles what the clock bounds could not.
     stage, stage_line = _stage(0, 3)
     _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=0.5), "200", "shared")
     verdict, code, fields = _run(tmp_path, [older_line, stage_line], stage)
-    assert (verdict, code) == ("unknown", 4) and "queue-state-unprovable" in fields["reason"]
+    assert (verdict, code, fields["older_shared_queued"]) == ("ORDER_UNOBSERVED", 3, "0"), fields
 
 
 @needs_pwsh
@@ -135,7 +135,6 @@ def test_order_unobserved_when_nothing_older_was_queued_and_it_is_never_a_succes
 @needs_pwsh
 @pytest.mark.parametrize("name, enq_min, admit_min, klass", [
     ("older-shared-admitted-before-the-stage-enqueued", -10, -1, "shared"),
-    ("older-shared-already-60-min-old-at-the-stage-admit", -60, 5, "shared"),
     ("younger-shared-admitted-after-the-stage", 0.5, 6, "shared"),
     ("older-exclusive-short-is-not-a-shared-ticket", -10, 5, "exclusive-short"),
 ])
@@ -144,6 +143,16 @@ def test_tickets_that_do_not_prove_an_order_stay_order_unobserved(tmp_path, name
     _, other = _admit(T0 + timedelta(minutes=enq_min), T0 + timedelta(minutes=admit_min), "200", klass)
     lines = [stage_line, other] if admit_min > 1 else [other, stage_line]  # physical order = admit order
     assert _run(tmp_path, lines, stage)[:2] == ("ORDER_UNOBSERVED", 3), name
+
+
+@needs_pwsh
+def test_enqueue_bounds_age_is_a_clock_so_a_60_min_old_shared_ticket_passed_by_the_stage_is_still_ahead(tmp_path) -> None:
+    # ENQUEUE-BOUNDS-1: the age filter read id stamps against `at`. A shared ticket enqueued before the stage and admitted after it was passed,
+    # whatever its age, so it is a witness (it used to be ORDER_UNOBSERVED as "not a competitor").
+    stage, stage_line = _stage(0, 1)
+    _, other = _admit(T0 - timedelta(minutes=60), T0 + timedelta(minutes=5), "200", "shared")
+    verdict, code, fields = _run(tmp_path, [stage_line, other], stage)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
 
 
 def _strict_ledgers() -> dict:
@@ -203,7 +212,12 @@ def test_unknown_when_the_ledger_contradicts_itself(tmp_path) -> None:
     _, queued = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
     _, first = _admit(T0 - timedelta(minutes=9), T0 + timedelta(minutes=1), "300", "shared")
     verdict, code, fields = _run(tmp_path, [first, stage_line, queued], stage)  # one admitted first AND one queued behind it
-    assert (verdict, code, fields["reason"]) == ("unknown", 4, "older-shared-admitted-first-queue-state-unprovable-or-competitor-order-unprovable")
+    # ENQUEUE-BOUNDS-1: the events order both: `first` acquired before the stage (no pass), `queued` enqueued before it and acquired after.
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
+    # The same ledger whose `queued` enqueue line follows its own admit line cannot have happened: unknown, never ahead.
+    lines = [_enq(_tid(T0 - timedelta(minutes=9), "300")), _enq(stage), first, stage_line, queued, _enq(_tid(T0 - timedelta(minutes=10), "200"))]
+    verdict, code, fields = _run(tmp_path, lines, stage)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "competitor-enqueue-after-admit"), fields
 
 
 @needs_pwsh
@@ -235,7 +249,7 @@ def _raw(at: str, ticket: str, klass: str, **extra) -> str:
 def test_pass9_a1_a_young_id_is_not_an_enqueue_so_ahead_is_never_read_from_it(tmp_path) -> None:
     # The pass 9 A1 input: the shared id is stamped 11:50 but it may have enqueued at 12:02, after the stage, so "older" is not proved.
     lines = [_raw("2026-11-28T12:01:00.0000000Z", P9_STAGE_ID, "exclusive-short"), _raw("2026-11-28T12:05:00.0000000Z", P9_SHARED_ID, "shared")]
-    verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID)
+    verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID, enqueue=False)  # the ledger as heavy-slot writes it: no enqueue event
     assert (verdict, code) == ("unknown", 4)
 
 
@@ -246,7 +260,7 @@ def test_pass9_a1_a_shared_ticket_that_enqueued_after_the_stage_is_not_an_older_
     timed = {"waitedMs": 180000, "settleMs": 0, "samples": 1}
     lines = [_raw("2026-11-28T12:01:00.0000000Z", P9_STAGE_ID, "exclusive-short", waitedMs=60000, settleMs=0, samples=1),
              _raw("2026-11-28T12:05:00.0000000Z", P9_SHARED_ID, "shared", **timed)]
-    verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID)
+    verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID, enqueue=False)  # no enqueue event: unknown (with the schedule's events: the new rows)
     assert (verdict, code) == ("unknown", 4)
 
 
@@ -255,7 +269,7 @@ def test_pass9_a2_a_stage_that_waited_for_an_existing_holder_is_not_not_ahead(tm
     # The pass 9 A2 input, verbatim: no field says the shared ticket was queued when the stage enqueued at 12:00.
     lines = [_raw("2026-11-28T12:00:30.0000000Z", P9_SHARED_ID, "shared"), _raw("2026-11-28T12:03:00.0000000Z", P9_STAGE_ID, "exclusive-short")]
     verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID)
-    assert (verdict, code) == ("unknown", 4)
+    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)  # ENQUEUE-BOUNDS-1: the holder's admit line comes first, so it was not passed
 
 
 @needs_pwsh
@@ -296,7 +310,7 @@ def test_pass10_a1_a_younger_rival_does_not_prove_ahead_when_the_stage_sampled_f
     lines = [_raw("2026-11-28T12:02:00.0000000Z", P10_STAGE_ID, "exclusive-short", waitedMs=60000, settleMs=0, samples=1),
              _raw("2026-11-28T12:03:01.0000000Z", "20261128T120020000Z-200-aabbcc", "shared", waitedMs=160000, settleMs=0, samples=1)]
     verdict, code, _ = _run(tmp_path, lines, P10_STAGE_ID)
-    assert (verdict, code) == ("unknown", 4)
+    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)  # ENQUEUE-BOUNDS-1: the events show no shared ticket enqueued before the stage and admitted after it
 
 
 @needs_pwsh
@@ -305,7 +319,7 @@ def test_pass10_a1_sibling_a_holder_that_sampled_for_40_seconds_is_not_not_ahead
     lines = [_raw("2026-11-28T12:00:30.0000000Z", P9_SHARED_ID, "shared", waitedMs=590000, settleMs=0, samples=1),
              _raw("2026-11-28T12:03:00.0000000Z", P10_STAGE_ID, "exclusive-short", waitedMs=179000, settleMs=0, samples=1)]
     verdict, code, _ = _run(tmp_path, lines, P10_STAGE_ID)
-    assert (verdict, code) == ("unknown", 4)
+    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)  # ENQUEUE-BOUNDS-1: the events show no shared ticket enqueued before the stage and admitted after it
 
 
 @needs_pwsh
@@ -339,7 +353,7 @@ def test_pass10_sibling_bounds_that_hold_still_prove_the_ordinary_cases_both_way
     stage, stage_line = _stage(0, 3)
     _, older = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=0.5), "200", "shared")
     assert (lambda r: (r[0], r[1], r[2]["reason"]))(_run(tmp_path, [older, stage_line], stage)) == (
-        "unknown", 4, "older-shared-admitted-first-queue-state-unprovable-or-competitor-order-unprovable")  # r9 fix 2 retired `not-ahead`
+        "ORDER_UNOBSERVED", 3, "no-shared-ticket-enqueued-before-the-stage-was-admitted-after-it")  # ENQUEUE-BOUNDS-1: admitted first, not passed
     stage, stage_line = _stage(0, 1)
     _, later = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
     assert _run(tmp_path, [stage_line, later], stage)[:2] == ("ahead", 0)
@@ -357,7 +371,7 @@ def test_pass11_a1_a_holder_whose_waited_ms_ran_past_its_acquire_is_not_not_ahea
     lines = [_raw("2026-11-28T12:00:05.0000000Z", P9_SHARED_ID, "shared", waitedMs=604000, settleMs=0, samples=1),
              _raw("2026-11-28T12:03:00.0000000Z", S11_STAGE_ID, "exclusive-short", waitedMs=179000, settleMs=0, samples=1)]
     verdict, code, _ = _run(tmp_path, lines, S11_STAGE_ID)
-    assert (verdict, code) == ("unknown", 4)
+    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)  # ENQUEUE-BOUNDS-1: the events show no shared ticket enqueued before the stage and admitted after it
 
 
 @needs_pwsh
@@ -365,7 +379,7 @@ def test_pass11_a2_a_subsecond_crossing_of_the_bounds_cannot_prove_ahead(tmp_pat
     lines = [_raw("2026-11-28T12:00:01.0000000Z", S11_STAGE_ID, "exclusive-short", waitedMs=500, settleMs=0, samples=1),
              _raw("2026-11-28T12:00:02.0000000Z", "20261128T120000200Z-200-aabbcc", "shared", waitedMs=2500, settleMs=0, samples=1)]
     verdict, code, _ = _run(tmp_path, lines, S11_STAGE_ID)
-    assert (verdict, code) == ("unknown", 4)
+    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)  # ENQUEUE-BOUNDS-1: the events show no shared ticket enqueued before the stage and admitted after it
 
 
 @needs_pwsh
@@ -420,7 +434,7 @@ def test_sibling_a_stage_without_timing_fields_never_proves_not_ahead(tmp_path) 
     stage = _tid(T0, "100")
     stage_line = _raw("2026-11-28T12:03:00.0000000Z", stage, "exclusive-short")
     _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=0.5), "200", "shared")
-    assert _run(tmp_path, [older_line, stage_line], stage)[:2] == ("unknown", 4)
+    assert _run(tmp_path, [older_line, stage_line], stage)[:2] == ("ORDER_UNOBSERVED", 3)  # ENQUEUE-BOUNDS-1: admitted first, not passed
 
 
 # ---- r12: pass 13 A1-A3 = sol r11 blockers B1-B3 (DEFECT_CLASS: JSON evidence read as text; identity not bound to the requested ticket) ----
@@ -916,9 +930,9 @@ def test_r16_f2_the_opus_repro_a_shared_ticket_logged_in_another_case_is_a_compe
 @needs_pwsh
 def test_r16_f2_control_the_same_ticket_logged_as_shared_reads_the_same(tmp_path) -> None:
     _three_receipts(tmp_path)
-    first = R16_SHARED_FIRST.replace('"class":"Shared"', '"class":"shared"')
-    verdict, code, fields = _run(tmp_path, [first, R12_S, R12_R], R12_S_ID, receipts=False)
-    assert (verdict, code) == ("unknown", 4) and "unprovable" in fields["reason"], fields
+    later = R16_SHARED_FIRST.replace('"class":"Shared"', '"class":"shared"').replace("12:00:30.0000000Z", "12:05:00.0000000Z")
+    verdict, code, fields = _run(tmp_path, [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R, later], R12_S_ID, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "competitor-enqueue-event-missing"), fields
 
 
 @needs_pwsh
@@ -1102,10 +1116,12 @@ def test_r17_f1_property_the_verdict_matches_an_exact_span_oracle_for_every_plac
     reversed_in_span = any(stamps[a] > stamps[b] for a, b in zip(span, span[1:]))
     _r17_receipts(tmp_path)
     verdict, code, fields = _run(tmp_path, lines, R12_S_ID, receipts=False)
+    # ENQUEUE-BOUNDS-1: an old shared X appended after S (pos 1 or 2) enqueued first (fixture id order) and acquired after S: a second witness.
+    witnesses = "2" if klass == "old-shared" and pos >= 1 else "1"
     if reversed_in_span:
         assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-chronology"), (lines, fields)
     else:
-        assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), (lines, fields)
+        assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, witnesses), (lines, fields)
 
 
 def _write_empty(tmp_path: Path) -> Path:

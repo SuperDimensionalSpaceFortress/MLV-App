@@ -164,6 +164,8 @@ $unstamped = New-Object System.Collections.Generic.List[object]
 $badLines = New-Object System.Collections.Generic.List[int]   # r16 (INV-10): every root admit line whose timing heavy-slot could not have written
 $stampLines = New-Object System.Collections.Generic.List[object]   # r17 F1: Idx and `at` (null when unusable) of EVERY root admit line, in append order
 $admitCount = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)   # ticket -> root admit events naming it, counted BEFORE any field validity filter (r12 B2)
+$enqLines = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)   # ENQUEUE-BOUNDS-1: ticket -> line numbers of its root enqueue events
+$allAdmits = New-Object System.Collections.Generic.List[object]   # ENQUEUE-BOUNDS-1: Ticket, Class, Idx of EVERY attributable root admit, before the id/stamp filters
 $admits = foreach ($line in ($text -split "`n")) {
     $idx++
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -175,6 +177,18 @@ $admits = foreach ($line in ($text -split "`n")) {
     # r16 class sweep (B2): heavy-slot writes the event as the literal 'admit' (heavy-slot.ps1:723); an event that is 'admit' in another letter case
     # is no line it wrote, and it must not drop out of the admissions unseen.
     if ($ev -and (Test-ClassIs $ev.Value 'admit') -and -not (Test-Same $ev.Value 'admit')) { Out-Proof 'unknown' 4 ('ledger-line-{0}-event-not-exact' -f $idx) }
+    # ENQUEUE-BOUNDS-1: the `enqueue` event is read exactly as `admit` is: the literal root value, any other letter case unknown, and a ticket
+    # that is absent, null, not a string or blank is an enqueue nobody can attribute (unknown). Its `at` is never read: only its position is.
+    if ($ev -and (Test-ClassIs $ev.Value 'enqueue') -and -not (Test-Same $ev.Value 'enqueue')) { Out-Proof 'unknown' 4 ('ledger-line-{0}-event-not-exact' -f $idx) }
+    if ($ev -and (Test-Same $ev.Value 'enqueue')) {
+        $ep = $r.PSObject.Properties['ticket']
+        if (-not $ep -or $null -eq $ep.Value) { Out-Proof 'unknown' 4 ('enqueue-line-{0}-ticket-missing' -f $idx) }
+        if ($ep.Value -isnot [string]) { Out-Proof 'unknown' 4 ('enqueue-line-{0}-ticket-not-a-string' -f $idx) }
+        if ([string]::IsNullOrWhiteSpace($ep.Value)) { Out-Proof 'unknown' 4 ('enqueue-line-{0}-ticket-blank' -f $idx) }
+        if (-not $enqLines.ContainsKey($ep.Value)) { $enqLines[$ep.Value] = New-Object System.Collections.Generic.List[int] }
+        $enqLines[$ep.Value].Add($idx)
+        continue
+    }
     if (-not ($ev -and (Test-Same $ev.Value 'admit'))) { continue }
     # r13 pass 15 A2: a root admit whose ticket or class is a structured value (an array, an object, a number) is an admission nobody can attribute.
     # `[string]@('x')` is 'x', so casting it would let `["<ticket>"]` pass as the ticket; the verdict is unknown instead.
@@ -200,6 +214,7 @@ $admits = foreach ($line in ($text -split "`n")) {
     if ($numBad) { $badLines.Add($idx) }
     $key = [string]$r.ticket
     $prior = 0; [void]$admitCount.TryGetValue($key, [ref]$prior); $admitCount[$key] = $prior + 1
+    $allAdmits.Add([pscustomobject]@{ Ticket = $key; Class = [string]$r.class; Idx = $idx })
     $enq = Get-Enq ([string]$r.ticket)
     # r19 (pass 22 A1 sweep): `$r.at` on a line with no `at` property throws under an inherited Set-StrictMode -Version Latest; read it through PSObject.Properties.
     $atp = $r.PSObject.Properties['at']; $at = $null; if ($atp) { $at = $atp.Value }
@@ -269,25 +284,30 @@ foreach ($c in $stampLines) {
     if ($null -ne $latestAt -and $c.At -lt $latestAt) { Out-Proof 'unknown' 4 'contradictory-chronology' }
     if ($null -eq $latestAt -or $c.At -gt $latestAt) { $latestAt = $c.At }
 }
+# ENQUEUE-BOUNDS-1 (pass 9 A1-A3, pass 12 A1): the ORDER is decided from EVENTS in physical append order and nothing else. Every check above
+# that reads a clock (an `at` stamp, an id stamp, waitedMs or settleMs) can only end the run as unknown; none of them can produce ahead or
+# ORDER_UNOBSERVED. In a one-slot domain the holder's admit line is appended before it releases (heavy-slot.ps1 :723, release after the child
+# exits), so admit-line order IS acquire order; an enqueue line appended inside the state lock that writes the queue record is enqueue order.
+$stageEnq = $null; if ($enqLines.ContainsKey($TicketId)) { $stageEnq = $enqLines[$TicketId] }
+if ($stageEnq -and $stageEnq.Count -gt 1) { Out-Proof 'unknown' 4 'duplicate-enqueue-line-for-ticket' }
+if ($stageEnq -and $stageEnq[0] -gt $stage.Idx) { Out-Proof 'unknown' 4 'stage-enqueue-after-admit' }
+# A candidate is a shared admission (any letter case, any id, any age) appended AFTER the stage's admit: in a one-slot domain it acquired after
+# the stage did. A shared admission appended before it acquired first, so the stage did not pass it (pass 9 A2: the holder it waited for).
+$cands = @($allAdmits | Where-Object { (Test-ClassIs $_.Class 'shared') -and -not (Test-Same $_.Ticket $TicketId) -and $_.Idx -gt $stage.Idx })
 $aheadBy = New-Object System.Collections.Generic.List[string]
-$unordered = New-Object System.Collections.Generic.List[string]
-foreach ($c in $rivals) {
-    $isOlder = $c.EnqHi -lt $stage.EnqLo       # A1: enqueued before the stage could have, by the line's own bounds, not by the id stamp
-    $isYounger = $c.EnqLo -gt $stage.EnqHi
-    if ($isOlder -and $isYounger) { Out-Proof 'unknown' 4 'contradictory-timing' }
-    if ($c.Idx -gt $stage.Idx) {
-        # Appended after the stage's admit: still queued when the stage was admitted, provided it enqueued before the stage did.
-        if ($isOlder) { $aheadBy.Add($c.Ticket) } elseif (-not $isYounger) { $unordered.Add($c.Ticket) }
-    } elseif ($isOlder) {
-        # Admitted first. A ticket that already held the slot when the stage enqueued is the existing holder the stage waits for (A2); any
-        # other is a ticket the ledger cannot show was queued then (pass 11 A1: no lower bound on its acquire), so it is unknown, never not-ahead.
-        if ($c.AcqHi -le $stage.EnqLo) { continue }
-        $unordered.Add($c.Ticket)
-    } elseif (-not $isYounger) {
-        $unordered.Add($c.Ticket)
+if ($cands.Count -gt 0) {
+    foreach ($c in $cands) { if ($admitCount[$c.Ticket] -gt 1) { Out-Proof 'unknown' 4 'duplicate-admit-line-for-competitor' } }
+    # Which of them enqueued before the stage is only in the enqueue events; without them the order is unknown, never guessed from a clock.
+    if (-not $stageEnq) { Out-Proof 'unknown' 4 'stage-enqueue-event-missing' }
+    foreach ($c in $cands) {
+        if (-not $enqLines.ContainsKey($c.Ticket)) { Out-Proof 'unknown' 4 'competitor-enqueue-event-missing' }
+        $ce = $enqLines[$c.Ticket]
+        if ($ce.Count -gt 1) { Out-Proof 'unknown' 4 'duplicate-enqueue-line-for-competitor' }
+        if ($ce[0] -gt $c.Idx) { Out-Proof 'unknown' 4 'competitor-enqueue-after-admit' }
+        # Enqueued before the stage, acquired after it: it was queued when the stage was admitted (pass 12 A1: one enqueued after is not).
+        if ($ce[0] -lt $stageEnq[0]) { $aheadBy.Add($c.Ticket) }
     }
 }
-if ($unordered.Count -gt 0) { Out-Proof 'unknown' 4 'older-shared-admitted-first-queue-state-unprovable-or-competitor-order-unprovable' $aheadBy.Count }
 if ($aheadBy.Count -gt 0) {
     # Pass 11 A3: the admit line has no slot count, so the witnesses and the stage must show one shared one-slot domain in their own records.
     $dom = Get-Domain $TicketId
@@ -298,9 +318,9 @@ if ($aheadBy.Count -gt 0) {
         if (-not $d) { Out-Proof 'unknown' 4 'slot-domain-unverified' $aheadBy.Count }
         if (-not (Test-Same $d $dom)) { Out-Proof 'unknown' 4 'slot-domain-mixed' $aheadBy.Count }
     }
-    Out-Proof 'ahead' 0 'admitted-before-an-older-young-shared-ticket-that-was-queued' $aheadBy.Count
+    Out-Proof 'ahead' 0 'admitted-before-a-shared-ticket-whose-enqueue-event-precedes-the-stage-enqueue' $aheadBy.Count
 }
-Out-Proof 'ORDER_UNOBSERVED' 3 'no-older-young-shared-ticket-was-queued-at-admit' 0
+Out-Proof 'ORDER_UNOBSERVED' 3 'no-shared-ticket-enqueued-before-the-stage-was-admitted-after-it' 0
 } catch {
     # A value the arithmetic cannot take must still end in ONE typed verdict, never a bare error and a silent exit (pass 10 A3).
     Out-Proof 'unknown' 4 ('ledger-unusable: ' + ($_.Exception.Message -replace '\s+', ' '))
