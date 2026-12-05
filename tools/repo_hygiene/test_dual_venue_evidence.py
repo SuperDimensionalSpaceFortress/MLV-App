@@ -20729,10 +20729,16 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
     def wake_verdicts(self, cases: list[tuple[str, dict]]) -> list[dict]:
         if not cases:
             return []
-        proc, out = run_pwsh_evidence_cases("Get-DvDueWakeDeliveryEvidence", [(spec, log) for log, spec in cases])
+        # each answer carries the log it read, so a row is bound to its input (r1 adversary pass 2 A1: an unreadable table enumerates one null row)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps([{"spec": spec, "log": log} for log, spec in cases]), encoding="utf-8")
+            proc, out = run_pwsh_json("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+                                      "@($cases | ForEach-Object { [ordered]@{ log = [string]$_.log; v = (Get-DvDueWakeDeliveryEvidence -Spec $_.spec "
+                                      "-LogText ([string]$_.log)) } }) | ConvertTo-Json -Compress -Depth 6 -AsArray -EscapeHandling EscapeNonAscii", DVE_CASES=str(path))
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
-        self.assertEqual(len(out), len(cases), out)
-        return out
+        self.assertEqual([o["log"] for o in out], [log for log, _ in cases], out)
+        return [o["v"] for o in out]
 
     def selected_many(self, logs: list[str]) -> list[dict]:
         if not logs:
@@ -20742,10 +20748,10 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
             path.write_text(json.dumps(logs), encoding="utf-8")
             proc, out = run_pwsh_json("$logs = Get-Content -Raw -LiteralPath $env:DVE_LOGS -Encoding utf8 | ConvertFrom-Json\n"
                                       "@(foreach ($log in @($logs)) { $r = Get-DvSmokeSummaryFields -LogText ([string]$log)\n"
-                                      "[ordered]@{ session = $r.session; unreadable = $r.sessionUnreadable } }) | ConvertTo-Json -Compress -AsArray",
+                                      "[ordered]@{ log = [string]$log; session = $r.session; unreadable = $r.sessionUnreadable } }) | ConvertTo-Json -Compress -AsArray -EscapeHandling EscapeNonAscii",
                                       DVE_LOGS=str(path))
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
-        self.assertEqual(len(out), len(logs), out)
+        self.assertEqual([o.pop("log") for o in out], logs, out)
         return out
 
     @staticmethod
