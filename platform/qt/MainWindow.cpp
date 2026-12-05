@@ -49,6 +49,7 @@ extern "C" {
 #include <QPushButton>
 #include <QShortcut>
 #include <QSpinBox>
+#include <QLineEdit>
 #include <QThread>
 #include <QTime>
 #include <QByteArray>
@@ -3197,6 +3198,18 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
          * (~20% duplicate presents measured at x4/x8). Paused/scrub
          * repaints keep the old behavior via the play-checked guard. */
         m_frameChanged = false;
+        // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r10 (adversary 1841f201 A1): the frame on screen is this tick's landing frame, but no
+        // presentation follows, so drawFrameReady never keys the drops the tick added (Cut 1..2, Loop, 125 ms polls: every tick laps
+        // back onto frame 0 and adds two; the shown count froze). Republish the run's key here; while playing the refresh only
+        // marks the label dirty, so the one 250 ms gate (flushPlaybackInfoIfDue, top of every tick) still relabels.
+        if( playback_info_label::suppressedDrawRepublishesDropCount( m_dropFrameRun.armed, m_dropFrameRun.dropped, m_dropFrameRunGeneration,
+                m_playbackInfoInputs.dropCountArmed, m_playbackInfoInputs.droppedFrames, m_playbackInfoInputs.dropRunGeneration ) )
+        {
+            GpuPlaybackPipelineStatus infoStatus = GpuPlaybackPipelineStatus::Cpu;
+            bool infoScopeCaveat = false;
+            presentedGpuPlaybackPipelineStatus( infoStatus, infoScopeCaveat );
+            refreshPlaybackInfoOnInputChange( infoStatus, m_playbackInfoInputs.scopeCaveat );
+        }
     }
     if( m_frameChanged && !m_dontDraw && !m_inOpeningProcess )
     {
@@ -4156,6 +4169,7 @@ bool MainWindow::fullscreenBarInput( const fullscreen_bar::Layout &layout, QEven
         QSlider *slider = ui->horizontalSliderPosition;
         const int total = slider->maximum() - slider->minimum() + 1;
         slider->setValue( slider->minimum() + fullscreen_bar::seekFrameAt( layout, devicePos.x(), total ) );
+        restartDropFrameRunCount( ui->actionPlay->isChecked() );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r3 (adversary 1fc35084 A1): a same-value seek emits no valueChanged
         break;
     }
     case fullscreen_bar::Action::None:
@@ -11390,6 +11404,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         const int frameIndex = qBound( 0, requestedFrame, frameCount - 1 );
         if( settledFrameOut ) *settledFrameOut = frameIndex;
         ui->horizontalSliderPosition->setValue( frameIndex );
+        restartDropFrameRunCount( ui->actionPlay->isChecked() );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r3 (adversary 1fc35084 A1): also a same-value seek
         m_frameChanged = true;
         qApp->processEvents( QEventLoop::AllEvents );
         return waitForFrameSettled( frameIndex, reason, qMax( 1, timeoutMs ) );
@@ -13096,6 +13111,9 @@ int MainWindow::openMlvForPreview(QString fileName)
     recordLoadedClipReceipt( fileName );
     m_loadedClipFileName = fileName;
     markClipOpenSucceeded();
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: the Fast Open load replaces the clip without openMlv, so it restarts the run too.
+    // r6 (adversary b99b193b A1): armed while Play stays on, so a clip that keeps playing keeps counting its own drops
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );
     return MLV_ERR_NONE;
 }
 
@@ -13429,6 +13447,9 @@ int MainWindow::openMlv( QString fileName )
 
     //Adapt slider to clip and move to position 0
     ui->horizontalSliderPosition->setValue( 0 );
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a new clip starts a new dropped-frame run (also when the slider was already at 0: no seek
+    // signal). r6 (adversary b99b193b A1): armed only while Play stays on, so a clip opened while playing keeps counting
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );
     ui->horizontalSliderPosition->setMaximum( getMlvFrames( m_pMlvObject ) - 1 );
 
     //Restart timer
@@ -13765,6 +13786,8 @@ void MainWindow::playbackHandling(int timeDiff)
                 // LAPPED: the r9 fold marks a zero-lap correction wrapped, and skipping it lost the real step from correctedStart.
                 const bool dropFrameLapped = playback_frame_range::dropFrameTickLapped( dropFrameTick );
                 m_sourceAdvance.noteEngineTick( dropFrameTick.correctedStart, dropFrameTick.position, dropFrameLapped );
+                // PLAYBACK-INFO-DF-DROPPED-COUNT-1: the overlay's dropped count, from this tick alone (after the paced-hold clamp)
+                m_dropFrameRun.add( playback_frame_range::dropFrameTickSkippedFrames( dropFrameTick ) );
                 // r1 (sol r9 B1 + B2): a POSITION CORRECTION is recorded BEFORE the tick's laps, so the laps count as travel
                 // from it; the presentation that lands on it rebases the paint tracker (paintCreditHandOff) instead of
                 // crediting the move.
@@ -14202,8 +14225,33 @@ void MainWindow::initGui( void )
              {
                  invalidatePlaybackPrepForDisplayChange(
                      "playback-drop-frame-mode-change" );
+                 restartDropFrameRunCount( ui->actionPlay->isChecked(), true );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a new run
                  updatePlaybackInfoLabel();   // LOOK-LABEL-PLAYBACK-INFO-1: "DF on" / "DF off"
              } );
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r3 (adversary 1fc35084 A1): user input on the slider itself (whole wheel step, key, groove, drag)
+    // restarts the run even when its value stays (no valueChanged). setValue never emits actionTriggered, so no engine move reaches this.
+    connect( ui->horizontalSliderPosition, &QAbstractSlider::actionTriggered, this, [this]( int )
+             {
+                 restartDropFrameRunCount( ui->actionPlay->isChecked() );
+             } );
+    // r4 (hub ruling, see restartDropFrameRunCount): a plain press of the handle is a seek too, and sends only sliderPressed
+    connect( ui->horizontalSliderPosition, &QAbstractSlider::sliderPressed, this, [this]()
+             {
+                 restartDropFrameRunCount( ui->actionPlay->isChecked() );
+             } );
+    // r9 (sol DC-07): the Cut handlers' last-seen values start from the boxes, so a first direct reapply is not a moved cut
+    m_cutInSeen.value = ui->spinBoxCutIn->value();
+    m_cutOutSeen.value = ui->spinBoxCutOut->value();
+    // r4 (adversary 4ecca9af A1): text typed or pasted over a Cut box with the same number sends no valueChanged. textEdited is sent
+    // for every user edit, and never for a programmatic set.
+    for( QSpinBox *cutBox : { ui->spinBoxCutIn, ui->spinBoxCutOut } )
+    {
+        if( QLineEdit *cutEdit = cutBox->findChild<QLineEdit *>() )
+            connect( cutEdit, &QLineEdit::textEdited, this, [this]( const QString & )
+                     {
+                         if( m_fileLoaded ) restartDropFrameRunCount( ui->actionPlay->isChecked() );
+                     } );
+    }
 
     const QString phase3Tooltip = tr(
         "Experimental Phase 3 pipeline parallelism. Falls back to serial "
@@ -17789,6 +17837,7 @@ void MainWindow::deleteSession()
 
     //Adapt slider to clip and move to position 0
     ui->horizontalSliderPosition->setValue( 0 );
+    restartDropFrameRunCount( false );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1: no clip, no run
 
     //Set label
     drawFrameNumberLabel();
@@ -18310,7 +18359,14 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
 
     resetMlvCachedFrame( m_pMlvObject );
 
-    if( ui->actionPlaybackPosition->isChecked() ) ui->horizontalSliderPosition->setValue( receipt->lastPlaybackPosition() );
+    if( ui->actionPlaybackPosition->isChecked() )
+    {
+        // r9 (adversary 320bc93e A1, the DC-07 class): a receipt reapply (Reset Receipt, a session switch) that leaves the slider where
+        // it is is no seek, so the run keeps its count; only a moved position restarts it (r3 restarted here for a same value too).
+        const int receiptPositionBefore = ui->horizontalSliderPosition->value();
+        ui->horizontalSliderPosition->setValue( receipt->lastPlaybackPosition() );
+        if( ui->horizontalSliderPosition->value() != receiptPositionBefore ) restartDropFrameRunCount( ui->actionPlay->isChecked() );
+    }
     ui->comboBoxDebayer->setCurrentIndex( receipt->debayer() );
     on_comboBoxDebayer_currentIndexChanged( receipt->debayer() );
 
@@ -23289,6 +23345,8 @@ void MainWindow::on_horizontalSliderPosition_valueChanged(int position)
     {
         invalidatePlaybackPrepForDisplayChange( "playback-position-change" );
         invalidateGpuPreviewProcessingConfigCache();
+        // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a seek starts a new dropped-frame run (an engine move is internal or signal-blocked)
+        restartDropFrameRunCount( ui->actionPlay->isChecked() );
     }
 
     // PLAYBACK-BACHELOR-PRESENT-JITTER-1: a slider move while playing that no engine path made (playbackHandling
@@ -24128,6 +24186,9 @@ void MainWindow::on_actionGoto_First_Frame_triggered()
         ui->horizontalSliderPosition->setValue( cutInFrame );
         m_newPosDropMode = cutInFrame;
     }
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r1 (adversary A1 on daa62fee): a seek onto the slider's current value emits no valueChanged
+    // but still moves m_newPosDropMode, so the seek restarts the dropped-frame run itself
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );
 
     //Sync audio if playback and audio active
     if( ui->actionAudioOutput->isChecked()
@@ -24156,6 +24217,7 @@ void MainWindow::on_actionGoto_Last_Frame_triggered()
         ui->horizontalSliderPosition->setValue( cutOutFrame );
         m_newPosDropMode = cutOutFrame;
     }
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r1 (adversary A1): as Home
 
     //Sync audio if playback and audio active
     if( ui->actionAudioOutput->isChecked()
@@ -24173,9 +24235,16 @@ void MainWindow::on_actionStop_triggered()
 {
     if( m_fileLoaded && m_pMlvObject )
     {
+        // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r1 (adversary A1 on daa62fee): Stop never resets the dropped-frame run, so a playing run
+        // keeps its count across Stop's own seek to cut-in (its valueChanged restarts the run); pressed while stopped it is a plain
+        // seek, restarted disarmed even when the slider is already on cut-in (no valueChanged).
+        const bool stopWasPlaying = ui->actionPlay->isChecked();
+        const playback_info_label::DropFrameRunCount runBeforeStopSeek = m_dropFrameRun;
         const int cutInFrame = PlayerTransportToolbar::stopTargetFrame( ui->spinBoxCutIn->value(), getMlvFrames( m_pMlvObject ) );
         ui->horizontalSliderPosition->setValue( cutInFrame );
         m_newPosDropMode = cutInFrame;
+        if( stopWasPlaying ) m_dropFrameRun = runBeforeStopSeek;
+        else restartDropFrameRunCount( false );
     }
     if( ui->actionPlay->isChecked() )
     {
@@ -25880,6 +25949,12 @@ void MainWindow::refreshPlaybackInfoOnInputChange( GpuPlaybackPipelineStatus sta
     inputs.debayer = playbackInfoDebayerName();   // INFO-2 r1 (pass 21 A1): the shown name, so a debayer change relabels
     inputs.dualIsoOn = playbackInfoDualIsoOn();   // INFO-2 r2 (pass 1 A5): the displayed image's Dual-ISO state, so the replacement frame relabels
     inputs.playbackRate = m_pMlvObject ? getPlaybackFramerate() : 0.0;   // INFO-2 r2 (pass 1 A8): the conform rate the fps field shows
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r2 (adversary ca3839a6 A1): the run playbackInfoFacts reads, so count growth reaches the
+    // overlay from the next presented frame (dirty while playing, then the one 250 ms gate) though the fps gate never fires.
+    inputs.dropCountArmed = m_dropFrameRun.armed;
+    inputs.droppedFrames = m_dropFrameRun.dropped;
+    // r2 iteration 1 (adversary bdd2c06a A1): and the run's identity, so a restarted run that regrows to the cached count relabels
+    inputs.dropRunGeneration = m_dropFrameRunGeneration;
     if( inputs == m_playbackInfoInputs ) return;
     m_playbackInfoInputs = inputs;
     // r1 pass-3 A2: while playing, flushPlaybackInfoIfDue's 250 ms gate relabels, so a per-frame flip stays at most 4 Hz.
@@ -34427,6 +34502,9 @@ void MainWindow::on_actionPlay_toggled(bool checked)
     // Cut Out or a user stop) the presentations the meter has not stepped on yet still carry the Play's last valid interval, and the
     // step that follows consumes it (the next Play start drops whatever a Stop left).
     if( checked ) m_playbackFpsMeterSeenPresentedCount = m_playbackPresentedFrameCount;
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a Play starts a dropped-frame run at 0 ("DF on (0 dropped)") before the relabel below; a
+    // Stop keeps the last count on screen.
+    if( checked ) restartDropFrameRunCount( true, true );
     // r13 (adversary pass 15 A2 on 189dd4f9): a stall belongs to the Play it happened in. Kept across Stop -> Play, it made the
     // new Play's "--" relabel repaint the retained paused frame at once; a stall of this Play is set again after its own draw.
     m_playbackFramesStalled = false;
@@ -35113,12 +35191,16 @@ void MainWindow::on_toolButtonLumaVsSatReset_clicked()
 void MainWindow::on_actionNextFrame_triggered()
 {
     ui->horizontalSliderPosition->setValue( ui->horizontalSliderPosition->value() + 1 );
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r2 iteration 2 (adversary 89b317d6 A1): a seek clamped to the current value emits no
+    // valueChanged, so every seek handler restarts the run itself (as Home and End do; a second restart changes no text)
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );
 }
 
 //Goto previous frame
 void MainWindow::on_actionPreviousFrame_triggered()
 {
     ui->horizontalSliderPosition->setValue( ui->horizontalSliderPosition->value() - 1 );
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r2 iteration 2 (adversary 89b317d6 A1): as Next Frame
 }
 
 //Jump back one second (one clip-framerate's worth of frames, clamped to the slider range;
@@ -35129,6 +35211,7 @@ void MainWindow::on_actionSeekBackwardOneSecond_triggered()
     ui->horizontalSliderPosition->setValue( PlayerShortcutBinding::oneSecondSeekTarget(
         ui->horizontalSliderPosition->value(), getMlvFramerate( m_pMlvObject ), -1,
         ui->horizontalSliderPosition->minimum(), ui->horizontalSliderPosition->maximum() ) );
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r2 iteration 2 (adversary 89b317d6 A1): Back 1 s at the start is a same-value seek
 }
 
 //Jump forward one second
@@ -35138,6 +35221,7 @@ void MainWindow::on_actionSeekForwardOneSecond_triggered()
     ui->horizontalSliderPosition->setValue( PlayerShortcutBinding::oneSecondSeekTarget(
         ui->horizontalSliderPosition->value(), getMlvFramerate( m_pMlvObject ), +1,
         ui->horizontalSliderPosition->minimum(), ui->horizontalSliderPosition->maximum() ) );
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r2 iteration 2 (adversary 89b317d6 A1): as Back 1 s, at the end
 }
 
 //Help > Keyboard Shortcuts: generated from the live actions (PlayerShortcutBinding.h)
@@ -35413,6 +35497,8 @@ playback_info_label::Facts MainWindow::playbackInfoFacts( void )
     facts.clipFps = getMlvFramerate( m_pMlvObject );
     facts.playbackRate = getPlaybackFramerate();
     facts.dropFrame = ui->actionDropFrameMode->isChecked();
+    facts.dropCountKnown = m_dropFrameRun.armed;   // PLAYBACK-INFO-DF-DROPPED-COUNT-1 (shown by the overlay only)
+    facts.droppedFrames = m_dropFrameRun.dropped;
     facts.dualIsoClip = llrpGetDualIsoValidity( m_pMlvObject ) != DISO_INVALID;
     // r1 adversary A2: with RAW corrections off llrawproc never runs, so the selected mode is not applied.
     // INFO-2 r2 (pass 1 A5): of the DISPLAYED image (the presented frame's own), never the live settings.
@@ -35537,6 +35623,27 @@ void MainWindow::updatePlaybackInfoLabel( bool forceWithdrawal )
                 .arg( playback_info_label::fieldsCsv( m_playbackInfoToggles ) )
                 .arg( bool01( m_lookLabelFullscreenShown ) ) );
     }
+}
+
+// PLAYBACK-INFO-DF-DROPPED-COUNT-1: restart the overlay's dropped-frame run. While playing, the count's growth reaches the overlay
+// through the relabel key (r2, adversary ca3839a6 A1: refreshPlaybackInfoOnInputChange keys the run, so each presented frame whose
+// count changed marks the info dirty and the one 250 ms gate relabels, <= 4 Hz, only while frames are presented). r1 iteration 2 (adversary
+// pass 2 A1 on c5a17f60): a restart is a user event, so one that changes the overlay's DF text relabels once through the one gate
+// (deferred within 250 ms of the last relabel, flushed by the timer tick): with frames 800 ms apart the fps gate never fires, and
+// Home while playing kept the last run's "8 dropped". `callerRelabels`: Play start and the DF toggle relabel right after. With no
+// clip loaded the clip paths relabel themselves (openMlv after it sets m_fileLoaded, deleteSession before its slider reset).
+// What counts as a seek (hub ruling 2026-12-03): an input that (a) changes the playback position, (b) is a Stop/Play/Cut/Go-to action,
+// or (c) presses or drags the position slider handle. A wheel movement smaller than one step moves nothing and sends no Qt signal:
+// it is not a seek, so the count may stay (adversary 636e0fad A1 DISTINGUISHED; no wheel hook). Every seek restarts the run, with the
+// card's one exception: a Stop or pause that ends a playing run keeps that run's count on screen ("Stop -> NO reset").
+void MainWindow::restartDropFrameRunCount( bool armed, bool callerRelabels )
+{
+    const bool hadShown = m_dropFrameRun.armed;
+    const qint64 hadDropped = m_dropFrameRun.dropped;
+    m_dropFrameRun.restart( armed );
+    ++m_dropFrameRunGeneration;   // r2 iteration 1 (adversary bdd2c06a A1): a new run, so the relabel key never repeats across it
+    if( !callerRelabels && m_fileLoaded && playback_info_label::dropRunRestartChangesShownText( hadShown, hadDropped, armed ) )
+        updatePlaybackInfoLabel();
 }
 
 // LOOK-LABEL-PLAYBACK-INFO-1 r2 (adversary A1 on deeae9f4): the deferred (playing) relabel. Its gate is a monotonic clock restarted
@@ -38697,6 +38804,7 @@ void MainWindow::on_toolButtonCutIn_clicked(void)
     else
     {
         ui->spinBoxCutIn->setValue( ui->horizontalSliderPosition->value() + 1 );
+        restartDropFrameRunCount( ui->actionPlay->isChecked() );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r4 (adversary a015eea3 A2): a Cut action is a seek
     }
 }
 
@@ -38711,6 +38819,7 @@ void MainWindow::on_toolButtonCutOut_clicked(void)
     else
     {
         ui->spinBoxCutOut->setValue( ui->horizontalSliderPosition->value() + 1 );
+        restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r4 (adversary a015eea3 A2): as Cut In
     }
 }
 
@@ -38720,6 +38829,7 @@ void MainWindow::on_toolButtonCutInDelete_clicked(void)
     if( !m_fileLoaded ) return;
     ui->spinBoxCutIn->setValue( 1 );
     ui->spinBoxCutOut->setMinimum( 1 );
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r4 (adversary a015eea3 A2): as Cut In
 }
 
 //Cut Out Delete button clicked
@@ -38728,12 +38838,18 @@ void MainWindow::on_toolButtonCutOutDelete_clicked()
     if( !m_fileLoaded ) return;
     ui->spinBoxCutOut->setValue( getMlvFrames( m_pMlvObject ) );
     ui->spinBoxCutIn->setMaximum( getMlvFrames( m_pMlvObject ) );
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r4 (adversary a015eea3 A2): as Cut In
 }
 
 //Cut In Value changed
 void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)
 {
     ui->spinBoxCutOut->setMinimum( arg1 );
+    // r4 (adversary a015eea3 A2): the user's own edit of a cut is a Cut action; a clip load sets the box without focus.
+    // r9 (sol DC-07): setSliders (Reset Receipt) also calls this directly with an unchanged cut, so focus alone is not an edit:
+    // the box's own value is observed on every run, and only a moved one restarts the run.
+    const bool cutInMoved = m_cutInSeen.moved( ui->spinBoxCutIn->value() );
+    if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutIn->hasFocus(), cutInMoved ) ) restartDropFrameRunCount( ui->actionPlay->isChecked() );
 
     //Refresh Timecode Label
     if( m_fileLoaded && m_tcModeDuration )
@@ -38750,6 +38866,8 @@ void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)
 void MainWindow::on_spinBoxCutOut_valueChanged(int arg1)
 {
     ui->spinBoxCutIn->setMaximum( arg1 );
+    const bool cutOutMoved = m_cutOutSeen.moved( ui->spinBoxCutOut->value() );   // r9 (sol DC-07): as Cut In
+    if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutOut->hasFocus(), cutOutMoved ) ) restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r4 (A2): as Cut In
 
     //Refresh Timecode Label
     if( m_fileLoaded && m_tcModeDuration )

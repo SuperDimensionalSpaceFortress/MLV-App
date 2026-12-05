@@ -1,4 +1,6 @@
-"""Pins the part budget of `Windows Product Oracles part N/3` (CI-FLAKE-PRODUCT-ORACLES-PART1-CHECK-GOLDEN-CAP-1).
+"""Pins the part budget of `Windows Product Oracles part N/5` (CI-FLAKE-PRODUCT-ORACLES-PART1-CHECK-GOLDEN-CAP-1,
+PRODUCT-ORACLES-PART-TIMEOUT-HEADROOM-1: 3 parts became 5, and the budget keeps 25 % headroom at the
+measured worst runner).
 
 Part 1/3 was cancelled at the 60-minute job cap inside `Run pipeline_tests --check-golden (bounded
 shards)` three times in 48 hours (#915, #924, the #925 merge_group). No shard hung: every shard was
@@ -11,20 +13,59 @@ LookAssist fixture renders take 60-90 s each. The assignment now uses measured w
 
 from __future__ import annotations
 
+import hashlib
+import json
+import random
 import re
+import shutil
+import subprocess
+import tempfile
 import unicodedata
 import unittest
+from collections.abc import Iterator
+from fractions import Fraction
+from pathlib import Path
 
 from tools.repo_hygiene import ci_pipeline_part_plan as plan
 
-# What one part may weigh: its seed plus its shards, from the table, in seconds. The job cap is
-# 3,600 s, so a part may run 1.5x its table weight before the cap cancels it. The balanced plan
-# prices each part at about 2,050 s; the rest is headroom for new tests (each unlisted test costs
-# `defaultTestMillis`). Raising this number is a decision to accept less slack against runner
-# variance, not a way to make a red test green: rebalance, or split a 4th part, instead.
-PART_BUDGET_SECONDS = 2400
+# What one part may weigh: its seed plus its shards, from the table, in seconds.
+#
+# PRODUCT-ORACLES-PART-TIMEOUT-HEADROOM-1: the budget is derived from measured hosted wall time,
+# not picked. Over the 14 newest green merge_group tests.yml runs (47368969657 back to 46833990684,
+# 2026-12-02..04, 42 part jobs at 3 parts) the slowest part job ran 58.7 min (3,522 s) against a
+# table price of 2,070 s: MEASURED_WORST_RATIO 1.70. The slowness was the runner, not a shard: the
+# same 61 part-3 shards took 1,071 s in one run and 3,051 s in another, every shard slower by about
+# the same factor. So the table price times that ratio must stay at or under 75 % of the job cap
+# (HEADROOM_FRACTION, at least 25 % headroom): 1,560 s x 1.70 = 2,652 s <= 2,700 s. At 3 parts the
+# plan prices 2,091 s and at 4 parts 1,663 s, both over; 5 parts price about 1,407 s. Raising this
+# number is a decision to accept less headroom against runner variance, not a way to make a red
+# test green: add a part or move work instead. Re-measure (the command is in the comment above the
+# part job's `timeout-minutes` in tests.yml) before changing MEASURED_WORST_RATIO.
+PART_BUDGET_SECONDS = 1560
 JOB_CAP_SECONDS = 3600
-MIN_SLACK_FACTOR = 1.5
+MEASURED_WORST_RATIO = 1.70
+HEADROOM_FRACTION = 0.75
+MIN_SLACK_FACTOR = MEASURED_WORST_RATIO / HEADROOM_FRACTION
+
+
+def parts_over_budget(load_millis: list[int]) -> list[int]:
+    """1-based numbers of the parts whose table price (seed + shards) exceeds PART_BUDGET_SECONDS.
+
+    The budget is not a parameter (adversary A7): a caller cannot price against another number. A load
+    that is not a whole number of milliseconds (NaN compares false with everything) is refused. The loads
+    are read once into a list first (adversary pass 3 A4: validation consumed an iterator); only a list,
+    a tuple or an iterator of loads is read (pass 4 A8: a mapping would be read as its keys).
+    """
+    if not isinstance(load_millis, (list, tuple, Iterator)):
+        raise ValueError(f"part loads must be a list, a tuple or an iterator of loads: {load_millis!r}")
+    load_millis = list(load_millis)
+    if not all(plan._is_whole(millis) for millis in load_millis):
+        raise ValueError(f"part loads must be whole milliseconds: {load_millis!r}")
+    # int.__int__ is the base slot, called unbound: it returns the stored value as a plain int and no
+    # subclass hook runs. A comparison on the subclass would call its own __gt__ (pass 5 A4), and int()
+    # calls its own __int__ (sol r1b B2: an __int__ returning 0 priced 1,560,001 ms as under budget).
+    stored = [int.__int__(millis) for millis in load_millis]
+    return [part for part, millis in enumerate(stored, start=1) if millis > PART_BUDGET_SECONDS * 1000]
 
 
 def _read_workflow() -> str:
@@ -98,8 +139,9 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "throw \"pipeline shards do not cover each test exactly once (tests=$($testNames.Count) sharded=$($shardedNames.Count))\"",
     "}",
     "Write-Output (\"pipeline shard plan: tests={0} shards={1}\" -f $testNames.Count, $shards.Count)",
-    "$partCount = 3",
-    "$part = [int]'${{ matrix.part }}'",
+    "$partCount = 5",
+    *(line.strip() for where, line in plan.OTHER_PART_REFERENCE_LINES if where == "pipeline"),
+    "$part = [int]$partText",
     "$weightTable = Get-Content -LiteralPath 'tools\\testing\\pipeline_test_weights.json' -Raw | ConvertFrom-Json -AsHashtable",
     "if ($weightTable.schema -ne 1 -or $weightTable.unit -ne 'milliseconds') { throw \"pipeline test weights have an unexpected schema or unit\" }",
     "$partLoad = @($weightTable.partSeedMillis | ForEach-Object { [long]$_ })",
@@ -413,22 +455,141 @@ class PipelinePartBudgetTests(unittest.TestCase):
         cls.part_of, cls.load = plan.assign_parts(cls.shards, cls.weights, cls.part_count)
 
     def test_every_part_stays_inside_the_budget(self) -> None:
-        for part, millis in enumerate(self.load, start=1):
-            with self.subTest(part=part):
-                self.assertLessEqual(
-                    millis / 1000,
-                    PART_BUDGET_SECONDS,
-                    f"part {part}/{self.part_count} is priced at {millis / 1000:.0f} s "
-                    f"(seed + measured shards) against a budget of {PART_BUDGET_SECONDS} s; "
-                    f"all parts: {[round(m / 1000) for m in self.load]}. Add a part or move work, "
-                    "do not widen the job timeout",
-                )
+        self.assertEqual(
+            parts_over_budget(self.load),
+            [],
+            f"parts {parts_over_budget(self.load)} of {self.part_count} are priced over the budget of "
+            f"{PART_BUDGET_SECONDS} s (seed + measured shards); all parts: "
+            f"{[round(m / 1000) for m in self.load]}. Add a part or move work, do not widen the job timeout",
+        )
 
     def test_the_budget_leaves_the_job_cap_real_slack(self) -> None:
         timeout = re.search(r"(?m)^    timeout-minutes: (\d+)$", self.part_job)
         self.assertIsNotNone(timeout)
         self.assertEqual(int(timeout.group(1)) * 60, JOB_CAP_SECONDS)
+        # The slowest measured runner, applied to a part priced at the budget, still leaves 25 %.
+        self.assertLessEqual(PART_BUDGET_SECONDS * MEASURED_WORST_RATIO, HEADROOM_FRACTION * JOB_CAP_SECONDS)
         self.assertGreaterEqual(JOB_CAP_SECONDS / PART_BUDGET_SECONDS, MIN_SLACK_FACTOR)
+
+    def test_an_overweight_part_table_is_refused(self) -> None:
+        # The shape this card replaced: 3 parts each priced at about 2,091 s (the measured worst
+        # runner, x1.70, took that to 59 min of a 60 min cap). Synthetic, so a refit of the live
+        # table cannot turn this test red (adversary A2): fifteen 418 s shards on 3 unseeded parts.
+        shards = [plan.Shard(f"s{i}", (f"S.T{i}",), i) for i in range(15)]
+        three = {"partSeedMillis": [0, 0, 0], "defaultTestMillis": 1, "testMillis": {f"S.T{i}": 418_000 for i in range(15)}}
+        _part_of, three_load = plan.assign_parts(shards, three, 3)
+        self.assertEqual(three_load, [2_090_000] * 3)
+        self.assertEqual(parts_over_budget(three_load), [1, 2, 3])
+        # The same work on 5 parts (1,254 s each) is inside the budget: the remedy this card applied.
+        five = dict(three, partSeedMillis=[0] * 5)
+        self.assertEqual(parts_over_budget(plan.assign_parts(shards, five, 5)[1]), [])
+        # One shard heavier than the budget is caught on its part alone, whatever the other parts carry.
+        shards = [plan.Shard("heavy", ("H.Heavy",), 0), plan.Shard("a", ("A.A",), 1), plan.Shard("b", ("B.B",), 2)]
+        table = {
+            "partSeedMillis": [0] * self.part_count,
+            "defaultTestMillis": 1000,
+            "testMillis": {"H.Heavy": (PART_BUDGET_SECONDS + 1) * 1000, "A.A": 60_000, "B.B": 60_000},
+        }
+        heavy_part_of, heavy_load = plan.assign_parts(shards, table, self.part_count)
+        self.assertEqual(parts_over_budget(heavy_load), [heavy_part_of["heavy"]])
+        # A part exactly at the budget passes; one millisecond over does not.
+        self.assertEqual(parts_over_budget([PART_BUDGET_SECONDS * 1000, PART_BUDGET_SECONDS * 1000 + 1]), [2])
+        for bad in ([float("nan")], [1.5], [True]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parts_over_budget(bad)
+
+    def test_a_table_without_its_maps_is_refused_at_load(self) -> None:
+        # adversary pass 2 A9: a missing testMillis loaded, then raised KeyError at the first price.
+        for text in (
+            '{"schema": 1, "unit": "milliseconds", "partSeedMillis": [1, 2, 3, 4, 5], "defaultTestMillis": 717}',
+            '{"schema": 1, "unit": "milliseconds", "partSeedMillis": [1, 2, 3, 4, 5], "defaultTestMillis": 717, "testMillis": []}',
+            '{"schema": 1, "unit": "milliseconds", "partSeedMillis": 5, "defaultTestMillis": 717, "testMillis": {}}',
+        ):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                plan.load_weights_from_text(text)
+
+    def test_the_dispatched_parts_are_exactly_the_planned_parts(self) -> None:
+        # Adversary A1: `exclude: [{part: 5}]` beside `part: [1, 2, 3, 4, 5]` dispatched 4 jobs for a
+        # 5-part plan, so part 5's shards never ran and the aggregator still saw success.
+        numbers = ", ".join(str(n) for n in range(1, self.part_count + 1))
+        self.assertEqual(plan.strategy_block(self.part_job), ["strategy:", "fail-fast: false", "matrix:", f"part: [{numbers}]"])
+        matrix_line = f"        part: [{numbers}]\n"
+        self.assertIn(matrix_line, self.part_job)
+        for extra in (
+            "        exclude:\n          - part: 5\n",
+            "        include:\n          - part: 6\n",
+            "        shard: [a, b]\n",
+            "      max-parallel: 2\n",
+            # adversary pass 2 A1: a dedented comment does not end the YAML block.
+            "# strategy comment\n        exclude:\n          - part: 5\n        include:\n          - part: 6\n",
+            "\n  # note\n\n        exclude:\n          - part: 5\n",
+        ):
+            with self.subTest(extra=extra):
+                mutated = self.part_job.replace(matrix_line, matrix_line + extra, 1)
+                self.assertNotEqual(plan.strategy_block(mutated), plan.strategy_block(self.part_job))
+        # The step itself refuses a dispatch that differs from the plan, and a part number outside it
+        # (exclude 5 + include 6 dispatches five jobs, so the count alone would pass); it compares the
+        # raw matrix text with the job's own index + 1 (pass 3 A3), proven in PartDispatchGuardTests.
+        self.assertIn(
+            "\n          if ($partText -cnotmatch '^[1-9][0-9]*\\z' -or $partText -cne [string](1 + [int]'${{ strategy.job-index }}') -or [int]'${{ strategy.job-total }}' -ne $partCount -or [int]$partText -gt $partCount) { throw",
+            self.part_job,
+        )
+
+    def test_no_part_carries_once_per_run_work_its_seed_does_not_price(self) -> None:
+        # Adversary A3: display parity gated `(matrix.part == 2 || matrix.part == 5)` ran twice.
+        self.assertEqual(plan.once_per_run_owners(self.part_job), plan.ONCE_PER_RUN_OWNERS)
+        self.assertEqual(plan.stray_matrix_part_lines(self.part_job, self.part_count), [])
+        parity_if = "if: needs.protected-check-route.outputs.product == 'true' && matrix.part == 2\n"
+        self.assertEqual(self.part_job.count(parity_if), 1)
+        for number, mutated in enumerate((
+            self.part_job.replace(parity_if, parity_if.replace("matrix.part == 2", "(matrix.part == 2 || matrix.part == 5)")),
+            self.part_job.replace(parity_if, parity_if.replace("matrix.part == 2", "matrix.part >= 2")),
+            self.part_job.replace(
+                "      - name: Build pipeline_tests\n        if: needs.protected-check-route.outputs.product == 'true'\n",
+                "      - name: Build pipeline_tests\n        if: needs.protected-check-route.outputs.product == 'true' && matrix.part == 5\n",
+            ),
+            self.part_job.replace("          $glDll = ", "          if ('${{ matrix.part }}' -eq '5') { }\n          $glDll = ", 1),
+            # adversary pass 2 A2: the parity step copied before itself under the same name, gated on part 1.
+            self.part_job.replace(
+                "      - name: Display parity (software GL required, never skipped)\n        " + parity_if,
+                "      - name: Display parity (software GL required, never skipped)\n        "
+                + parity_if.replace("matrix.part == 2", "matrix.part == 1")
+                + "        run: echo copy\n"
+                + "      - name: Display parity (software GL required, never skipped)\n        "
+                + parity_if,
+                1,
+            ),
+            # adversary pass 2 A3: bracket access on the real condition, the owner shape hidden in an env scalar.
+            self.part_job.replace(parity_if, parity_if.replace("matrix.part == 2", "matrix['part'] == 0")).replace(
+                "          MLVAPP_REQUIRE_DISPLAY_PARITY_GL: \"1\"\n",
+                "          MLVAPP_REQUIRE_DISPLAY_PARITY_GL: \"1\"\n          ORACLE_FIXTURE: |\n            "
+                + parity_if.strip()
+                + "\n",
+                1,
+            ),
+            self.part_job.replace(parity_if, parity_if.replace("matrix.part == 2", "MATRIX.part == 2")),
+            self.part_job.replace(parity_if, parity_if.replace("matrix.part == 2", "strategy.job-index == 1")),
+            self.part_job.replace(
+                "          $glDll = ", "          # ${{ strategy.job-index }}\n          $glDll = ", 1
+            ),
+            self.part_job.replace(
+                "          MLVAPP_REQUIRE_DISPLAY_PARITY_GL: \"1\"\n",
+                "          MLVAPP_REQUIRE_DISPLAY_PARITY_GL: \"1\"\n          ORACLE_PART: |\n            # ${{ matrix.part }}\n",
+                1,
+            ),
+            self.part_job.replace(
+                "      - name: Display parity (software GL required, never skipped)\n",
+                "      - if: needs.protected-check-route.outputs.product == 'true' && matrix.part == 5\n        run: echo unnamed\n"
+                "      - name: Display parity (software GL required, never skipped)\n",
+                1,
+            ),
+        )):
+            with self.subTest(mutation=number):
+                self.assertTrue(mutated != self.part_job, f"mutation {number} did not change the job")
+                self.assertTrue(
+                    plan.once_per_run_owners(mutated) != plan.ONCE_PER_RUN_OWNERS
+                    or plan.stray_matrix_part_lines(mutated, self.part_count) != []
+                )
 
     def test_the_parts_are_balanced(self) -> None:
         # Part 1 was priced at 41 min against 28 min for part 3 before the measured weights.
@@ -455,6 +616,8 @@ class PipelinePartBudgetTests(unittest.TestCase):
         # floor is 400 s; the 1010 s seed it replaced priced part 1 about 340 s too heavy.
         self.assertGreaterEqual(seeds[0] - seeds[2], 400_000)
         self.assertGreater(seeds[1], seeds[2])
+        # Parts 3 and up carry no once-per-run work, only the Qt install and the pipeline build.
+        self.assertEqual(set(seeds[2:]), {seeds[2]})
 
     def test_an_unlisted_test_costs_the_default_and_a_listed_one_its_row(self) -> None:
         listed = next(iter(self.weights["testMillis"]))
@@ -779,6 +942,319 @@ class PipelineStepBodyPinTests(unittest.TestCase):
 
     def test_a_lone_hash_line_stays_a_comment(self) -> None:
         self.assertFalse(_guard_flags(_insert_before(self.part_job, "$shards = @()", "#")))
+
+
+PWSH = shutil.which("pwsh")
+# r2, adversary pass 4 A3/A4: the seeds price the work a part does outside its shards, measured as
+# (job time - shard time). An early `return` in an owned step, a new step, or a sleep added to a
+# shared step changes that work without touching a weight or a part reference, so the whole part job
+# outside the pipeline step (pinned line by line in EXPECTED_STEP_BODY) is pinned by fingerprint:
+# non-blank lines with their indentation, line comments dropped. A change here is a decision to
+# re-measure the seeds when it adds work, then re-pin.
+PART_JOB_SHA256 = "13b6783cc207a93162f1bff021fa6d5936fbbc8ffb7f1dd0a1b6afe16ad4c0ec"
+
+
+def _part_job_fingerprint(part_job: str) -> str:
+    lines = _ps_lines(part_job)
+    try:
+        first, _run, last = _step_span(lines)
+    except ValueError as error:
+        return f"MISSING: {error}"
+    kept = [line.rstrip(" \t") for line in lines[:first] + lines[last + 1 :] if not _is_dropped(line.strip(" \t"))]
+    return hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()
+
+
+PARITY_STEP ="      - name: Display parity (software GL required, never skipped)\n"
+UPLOAD_NAME = "          name: windows-product-oracles-pipeline-crash-forensics-part-${{ matrix.part }}\n"
+
+
+def _dispatch_guard_code(part_job: str) -> str:
+    """The pipeline step's top-level run lines from `$partCount = ` up to the weight table: the dispatch guard."""
+    lines = _ps_lines(part_job)
+    first, run, last = _step_span(lines)
+    body = [line[10:] for line in lines[run + 1 : last + 1] if line.startswith("          ")]
+    start = next(i for i, line in enumerate(body) if line.startswith("$partCount = "))
+    end = next(i for i, line in enumerate(body) if line.startswith("$weightTable = "))
+    return "\n".join(body[start:end])
+
+
+def _raw_matrix_values() -> list[str]:
+    """Generated matrix texts: every number -1..12 in each spelling Actions could substitute, plus junk."""
+    values: list[str] = []
+    for number in range(-1, 13):
+        values += [str(number), f"0{number}", f"{number}.0", f"{number}.4", f"+{number}", f" {number}", f"{number} ",
+                   f"{number}\n", f"{number}e0", hex(number) if number >= 0 else str(number), f"{number:02d}"]
+    values += ["", "true", "٤", "４", "4,0", "1_0", " 4"]
+    return list(dict.fromkeys(values))
+
+
+class PartDispatchGuardTests(unittest.TestCase):
+    """PRODUCT-ORACLES-PART-TIMEOUT-HEADROOM-1 r2, adversary pass 3 A3: `part: [1, 2, 3, 4, '04']` (or 4.4)
+    cast to [int] 4, so part 4 ran twice and part 5's shards never ran. The guard is run in pwsh on
+    generated inputs and checked against an exact oracle: a job is accepted only when the raw matrix text
+    is the canonical number of its own job index + 1 and the job total is the plan's part count."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.part_job = _workflow_job(_read_workflow(), "windows-product-oracles-part")
+        cls.part_count = int(re.findall(r"(?m)^\s*\$partCount = (\d+)$", cls.part_job)[0])
+
+    @unittest.skipUnless(PWSH, "pwsh is required to run the dispatch guard")
+    def test_the_dispatch_guard_matches_the_exact_oracle_on_generated_inputs(self) -> None:
+        cases = [
+            {"raw": raw, "index": str(index), "total": str(total)}
+            for raw in _raw_matrix_values()
+            for index in range(0, self.part_count + 1)
+            for total in (self.part_count - 1, self.part_count, self.part_count + 1)
+        ]
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "$code = [IO.File]::ReadAllText($args[0])\n"
+            "$cases = [IO.File]::ReadAllText($args[1]) | ConvertFrom-Json\n"
+            "foreach ($case in $cases) {\n"
+            "  $text = $code.Replace('${{ matrix.part }}', $case.raw).Replace('${{ strategy.job-index }}', $case.index).Replace('${{ strategy.job-total }}', $case.total)\n"
+            "  try { $result = @(& ([scriptblock]::Create($text + \"`n`$part\"))); 'ACCEPT ' + [string]$result[-1] } catch { 'REFUSE' }\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            (folder / "guard.txt").write_text(_dispatch_guard_code(self.part_job), encoding="utf-8")
+            (folder / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+            (folder / "run.ps1").write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(folder / "run.ps1"),
+                 str(folder / "guard.txt"), str(folder / "cases.json")],
+                capture_output=True, text=True, encoding="utf-8", timeout=240,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        verdicts = result.stdout.splitlines()
+        self.assertEqual(len(verdicts), len(cases), result.stdout[-2000:])
+        wrong = []
+        for case, verdict in zip(cases, verdicts):
+            expected_part = int(case["index"]) + 1
+            accepted = (
+                int(case["total"]) == self.part_count
+                and case["raw"] == str(expected_part)
+                and 1 <= expected_part <= self.part_count
+            )
+            expected = f"ACCEPT {expected_part}" if accepted else "REFUSE"
+            if verdict != expected:
+                wrong.append((case, verdict, expected))
+        self.assertEqual(wrong[:10], [], f"{len(wrong)} of {len(cases)} inputs disagree with the oracle")
+
+    def test_the_guard_reads_the_raw_text_and_the_job_index(self) -> None:
+        code = _dispatch_guard_code(self.part_job)
+        self.assertNotIn("[int]'${{ matrix.part }}'", code)
+        self.assertIn("-cnotmatch '^[1-9][0-9]*\\z'", code)
+        self.assertIn("${{ strategy.job-index }}", code)
+
+
+class PartJobStructureTests(unittest.TestCase):
+    """r2, adversary pass 3 A1 and A2: owned work and the part-naming lines are found by YAML value and position."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.part_job = _workflow_job(_read_workflow(), "windows-product-oracles-part")
+        cls.part_count = int(re.findall(r"(?m)^\s*\$partCount = (\d+)$", cls.part_job)[0])
+
+    def _refused(self, job: str) -> bool:
+        return (
+            plan.once_per_run_owners(job) != plan.ONCE_PER_RUN_OWNERS
+            or plan.stray_matrix_part_lines(job, self.part_count) != []
+        )
+
+    def test_the_real_job_is_accepted(self) -> None:
+        self.assertFalse(self._refused(self.part_job))
+
+    def _parity_step(self) -> str:
+        start = self.part_job.index(PARITY_STEP)
+        end = self.part_job.index("      - name: Upload pipeline crash forensics\n")
+        return self.part_job[start:end]
+
+    def test_a_quoted_or_renamed_copy_of_an_owned_step_is_refused(self) -> None:
+        # pass 3 A1: the copy's YAML name equals the original's, and its `if:` names no part.
+        step = self._parity_step()
+        ungated = step.replace("&& matrix.part == 2", "", 1)
+        upload = "      - name: Upload pipeline crash forensics\n"
+        for label, copy in (
+            ("double-quoted", ungated.replace(PARITY_STEP, '      - name: "Display parity (software GL required, never skipped)"\n', 1)),
+            ("single-quoted", ungated.replace(PARITY_STEP, "      - name: 'Display parity (software GL required, never skipped)'\n", 1)),
+            ("trailing comment", ungated.replace(PARITY_STEP, PARITY_STEP.rstrip("\n") + "  # copy\n", 1)),
+            ("renamed", ungated.replace(PARITY_STEP, "      - name: Display parity again\n", 1)),
+            ("lowercase env", ungated.replace(PARITY_STEP, "      - name: Parity copy\n", 1).replace(
+                "MLVAPP_REQUIRE_DISPLAY_PARITY_GL", "mlvapp_require_display_parity_gl")),
+        ):
+            with self.subTest(copy=label):
+                self.assertTrue(self._refused(self.part_job.replace(upload, copy + upload, 1)))
+        for label, original, copy in (
+            ("provenance gate", "          & tools\\profiling\\test-gui-smoke-screenshot-provenance.ps1\n",
+             "      - name: Extra\n        run: |\n          & tools/profiling/TEST-gui-smoke-screenshot-provenance.ps1\n"),
+            ("color scan", "          & tools\\profiling\\test-gui-smoke-color-artifact-scan.ps1\n",
+             "      - name: Extra\n        run: |\n          & tools\\profiling\\test-gui-smoke-color-artifact-scan.ps1\n"),
+            ("console golden", "          & \"tests\\build-ci-console\\release\\console_tests.exe\" --check-golden\n",
+             "      - name: Extra\n        run: |\n          & \"tests\\build-ci-console\\release\\console_tests.exe\" --check-golden\n"),
+            ("console build", "          & \"$env:QT_ROOT_DIR\\bin\\qmake.exe\" \"..\\console\\console_tests.pro\"\n",
+             "      - name: Extra\n        run: |\n          & \"$env:QT_ROOT_DIR\\bin\\qmake.exe\" \"..\\console\\console_tests.pro\"\n"),
+        ):
+            with self.subTest(work=label):
+                self.assertIn(original, self.part_job)
+                self.assertTrue(self._refused(self.part_job.replace(upload, copy + upload, 1)))
+
+    def test_the_part_naming_lines_count_only_at_their_yaml_position(self) -> None:
+        # pass 3 A2: the real job and artifact names lose the part; copies sit in an unused env scalar.
+        job_name = f"    name: Windows Product Oracles part ${{{{ matrix.part }}}}/{self.part_count}\n"
+        self.assertIn(job_name, self.part_job)
+        self.assertIn(UPLOAD_NAME, self.part_job)
+        hidden = (
+            "      ORACLE_UNUSED: |\n"
+            f"        {job_name.strip()}\n"
+            f"          {UPLOAD_NAME.strip()}\n"
+        )
+        env_anchor = "    env:\n      QT_VERSION: 6.10.2\n"
+        self.assertIn(env_anchor, self.part_job)
+        mutated = (
+            self.part_job.replace(job_name, "    name: Windows Product Oracles part\n", 1)
+            .replace(UPLOAD_NAME, "          name: windows-product-oracles-pipeline-crash-forensics-shared\n", 1)
+            .replace(env_anchor, env_anchor + hidden, 1)
+        )
+        self.assertTrue(self._refused(mutated))
+        for label, job in (
+            ("job name only", self.part_job.replace(job_name, "    name: Windows Product Oracles part\n", 1).replace(env_anchor, env_anchor + hidden, 1)),
+            ("artifact only", self.part_job.replace(UPLOAD_NAME, "          name: shared\n", 1).replace(env_anchor, env_anchor + hidden, 1)),
+            ("job name moved down", self.part_job.replace(job_name, "", 1).replace("    runs-on: windows-latest\n", "    runs-on: windows-latest\n" + job_name, 1)),
+            ("artifact name under path", self.part_job.replace(UPLOAD_NAME, "          name: shared\n", 1).replace(
+                "          path: |\n", "          path: |\n            " + UPLOAD_NAME.strip() + "\n", 1)),
+            ("guard line nested", self.part_job.replace(
+                "          $partText = '${{ matrix.part }}'\n",
+                "          if ($true) {\n            $partText = '${{ matrix.part }}'\n          }\n", 1)),
+        ):
+            with self.subTest(case=label):
+                self.assertNotEqual(job, self.part_job)
+                self.assertTrue(self._refused(job))
+
+    def test_parts_over_budget_reads_an_iterator_once(self) -> None:
+        # pass 3 A4: validation consumed the iterator, so the over-budget part went unreported.
+        self.assertEqual(parts_over_budget(iter([PART_BUDGET_SECONDS * 1000 + 1])), [1])
+        # pass 4 A8: a mapping was read as its keys, so {1: over budget} priced part 1 at 1 ms.
+        for bad in ({1: PART_BUDGET_SECONDS * 1000 + 1}, {PART_BUDGET_SECONDS * 1000 + 1}, "1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parts_over_budget(bad)
+
+        # pass 5 A4: an int subclass answering `>` its own way is still priced by its value.
+        class NeverGreater(int):
+            def __gt__(self, other: object) -> bool:
+                return False
+
+        self.assertEqual(parts_over_budget([NeverGreater(PART_BUDGET_SECONDS * 1000 + 1)]), [1])
+
+    def test_parts_over_budget_ignores_an_overridden_int_conversion(self) -> None:
+        # sol r1b B2: int() calls a subclass's own __int__, so an __int__ returning 0 priced a stored
+        # 1,560,001 ms as 0 and the over-budget part went unreported ([] instead of [1]).
+        class UnderpricedMillis(int):
+            def __int__(self) -> int:
+                return 0
+
+        self.assertEqual(parts_over_budget([UnderpricedMillis(PART_BUDGET_SECONDS * 1000 + 1)]), [1])
+
+    def test_parts_over_budget_matches_an_exact_oracle_on_generated_loads(self) -> None:
+        # Differential property test (FIX-ROUND-CLASS-SWEEP-1 item 4): generated loads around the budget,
+        # some wrapped in subclasses whose every conversion and comparison hook lies, against an exact
+        # Fraction oracle over the stored values. Any hook the helper trusts shows up as a mismatch.
+        budget = PART_BUDGET_SECONDS * 1000
+
+        def liar(name: str, answer: object) -> type:
+            hooks = ("__int__", "__index__", "__gt__", "__lt__", "__ge__", "__le__", "__eq__", "__ne__", "__float__")
+            return type(name, (int,), {hook: (lambda self, *args, _a=answer: _a) for hook in hooks})
+
+        liars = (liar("SaysZero", 0), liar("SaysHuge", 2**62), liar("SaysFalse", False), liar("SaysTrue", True))
+        rng = random.Random(20261205)
+        for case in range(400):
+            count = rng.randint(1, 7)
+            stored = [rng.choice((budget - 1, budget, budget + 1, 0, plan.MAX_MILLIS, rng.randint(0, plan.MAX_MILLIS)))
+                      for _ in range(count)]
+            loads = [rng.choice(liars)(value) if rng.random() < 0.5 else value for value in stored]
+            expected = [part for part, value in enumerate(stored, start=1) if Fraction(value) > Fraction(budget)]
+            with self.subTest(case=case, stored=stored):
+                self.assertEqual(parts_over_budget(loads), expected)
+
+    def test_a_comment_inside_a_keyed_block_is_not_a_child(self) -> None:
+        # pass 5 A2: a nine-space comment right under `with:` or `run: |` refused the real job.
+        for anchor in ("        with:\n          name: windows-product-oracles", "        run: |\n          $env:PATH"):
+            key, child = anchor.split("\n", 1)
+            self.assertIn(anchor, self.part_job)
+            with self.subTest(anchor=key):
+                job = self.part_job.replace(anchor, key + "\n         # note\n" + child, 1)
+                self.assertNotEqual(job, self.part_job)
+                self.assertFalse(self._refused(job))
+
+    def _upload_step(self) -> str:
+        start = self.part_job.index("      - name: Upload pipeline crash forensics\n")
+        return self.part_job[start:]
+
+    def test_pass_four_inputs_are_refused_by_the_readers(self) -> None:
+        upload = self._upload_step()
+        tail = upload[upload.index("        with:\n") :]
+        paths = [line.strip() for line in tail.split("\n") if line.strip().startswith("${{ runner.temp }}")]
+        # A1: `with:` children at 9 spaces put the `path: |` content at the 10-space key depth.
+        moved = (
+            "        env:\n         ORACLE_NOTE: |\n          path: |\n"
+            "        with:\n         name: shared\n         if-no-files-found: ignore\n         path: |\n"
+            + "".join(f"          {path}\n" for path in paths)
+            + "          " + UPLOAD_NAME.strip() + "\n"
+        )
+        # A2: a quoted, commented duplicate name; a `.\` path segment; two invocations on one line.
+        provenance = "          & tools\\profiling\\test-gui-smoke-screenshot-provenance.ps1\n"
+        first_step = "      - name: Test screenshot fresh-render provenance gate\n"
+        for label, job in (
+            ("A1 with children at 9 spaces", self.part_job.replace(tail, moved, 1)),
+            ("A1 pipeline lines under a later env scalar", self.part_job.replace(
+                "          $partText = '${{ matrix.part }}'\n", "", 1).replace(
+                PARITY_STEP, "        env:\n         NOTE: |\n          $partText = '${{ matrix.part }}'\n" + PARITY_STEP, 1)),
+            ("A2 quoted name with a comment", self.part_job.replace(first_step, (
+                '      - name: "Test screenshot fresh-render provenance gate" # duplicate\n'
+                "        if: needs.protected-check-route.outputs.product == 'true'\n"
+                "        run: |\n          & tools\\profiling\\.\\test-gui-smoke-screenshot-provenance.ps1\n"
+            ) + first_step, 1)),
+            ("A2 two invocations on one line", self.part_job.replace(
+                provenance, provenance.rstrip("\n") + "; " + provenance.strip() + "\n", 1)),
+            ("A7 quoted owner name with a comment", self.part_job.replace(
+                PARITY_STEP, '      - name: "Display parity (software GL required, never skipped)" # keep\n', 1)),
+        ):
+            with self.subTest(case=label):
+                self.assertNotEqual(job, self.part_job)
+                self.assertTrue(self._refused(job) or _part_job_fingerprint(job) != PART_JOB_SHA256)
+                if not label.startswith("A7"):
+                    self.assertTrue(self._refused(job), "the plan readers themselves refuse it")
+        # A7: a quoted, commented owner name is the same step name.
+        self.assertEqual(plan._yaml_scalar('"Display parity (software GL required, never skipped)" # keep'),
+                         "Display parity (software GL required, never skipped)")
+
+    def test_the_part_job_outside_the_pinned_step_is_pinned(self) -> None:
+        # pass 4 A3, A4: an early `return` in an owned step, or a new step that sleeps on every part,
+        # changes what a part does without touching a part reference or a weight.
+        self.assertEqual(_part_job_fingerprint(self.part_job), PART_JOB_SHA256, (
+            "the Windows Product Oracles part job changed outside the pinned pipeline step. If the change "
+            "adds work to a part, re-measure the seeds in tools/testing/pipeline_test_weights.json (the "
+            "command is above the job's timeout-minutes), then set PART_JOB_SHA256 to the value shown"
+        ))
+        run_line = "        run: |\n"
+        parity_run = self.part_job.index(run_line, self.part_job.index(PARITY_STEP)) + len(run_line)
+        for label, job in (
+            ("A3 early return in parity", self.part_job[:parity_run] + "          return\n" + self.part_job[parity_run:]),
+            ("A4 a new step on every part", self.part_job.replace(PARITY_STEP, (
+                "      - name: Extra runner wait\n"
+                "        if: needs.protected-check-route.outputs.product == 'true'\n"
+                "        run: Start-Sleep -Seconds 330\n"
+            ) + PARITY_STEP, 1)),
+            ("sleep in a shared step", self.part_job.replace(
+                "          python -m pip check\n", "          python -m pip check\n          Start-Sleep 330\n", 1)),
+        ):
+            with self.subTest(case=label):
+                self.assertNotEqual(job, self.part_job)
+                self.assertNotEqual(_part_job_fingerprint(job), PART_JOB_SHA256)
+        # A comment or a blank line alone does not move the pin.
+        commented = self.part_job.replace(PARITY_STEP, "      # a note\n\n" + PARITY_STEP, 1)
+        self.assertEqual(_part_job_fingerprint(commented), _part_job_fingerprint(self.part_job))
 
 
 if __name__ == "__main__":
