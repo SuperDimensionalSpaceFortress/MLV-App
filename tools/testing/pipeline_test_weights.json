@@ -5,9 +5,11 @@
  "partSeedMillis": [
   847515,
   622750,
+  379445,
+  379445,
   379445
  ],
- "partSeedNote": "median of (job run time - sum of its pipeline shard times) per part over the same jobs: part 1 = Qt install, console_tests build and --check-golden, pipeline build; part 2 = golden producers, stress, display parity, pipeline build; part 3 = Qt install and pipeline build",
+ "partSeedNote": "median of (job run time - sum of its pipeline shard times) per part over the same jobs: part 1 = Qt install, console_tests build and --check-golden, pipeline build; part 2 = golden producers, stress, display parity, pipeline build; part 3 = Qt install and pipeline build. PRODUCT-ORACLES-PART-TIMEOUT-HEADROOM-1 split 5 parts: parts 4 and 5 carry exactly what part 3 carries, so they reuse its measured seed.",
  "defaultTestMillis": 717,
  "testMillis": {
   "BackendParametricShell.ToleranceEvaluatorAgreesWithItselfOnPerfectMatch": 3445,
