@@ -287,6 +287,19 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                 self.assertNotIn(wall, region)
         self.assertIn("pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex)", region)
 
+    def test_the_preset_wedges_a_latched_timeout_before_it_turns_cuda_on(self) -> None:
+        # r13 (adversary pass 24 A1 on 5d5683ca): profilingPresetChanged applied the preset's CUDA environment first and only
+        # then reached observeCuda, which turns a latched timeout into the wedge. A render worker scheduled in between read
+        # MLVAPP_GPU_PLAYBACK_RECON and entered backend creation unwedged. The wedge now comes before the environment.
+        text = blank_comments((REPO_ROOT / "platform" / "qt" / "PlaybackBackend.cpp").read_text(encoding="utf-8"))
+        at = text.index("void profilingPresetChanged( bool presetOn )\n{")
+        body = text[at: text.index("\n}\n", at)]
+        wedge = body.find("if( presetOn && g_probeTimedOut.load() ) llrpGpuPlaybackReconSetWedged( 1 );")
+        env = body.find("CrashForensics::applyCudaPlaybackProfilingEnvironment( presetOn );")
+        self.assertGreater(env, 0)
+        self.assertGreater(wedge, 0)
+        self.assertLess(wedge, env)
+
     def test_a_helper_whose_wedge_read_is_dead_or_gone_is_reported(self) -> None:
         wedge_exit = "        if(llrpGpuPlaybackReconWedged()) return 0;\n"
         after = "        if(!g_llrawproc_gpu_recon_lock_slice_for_testing)\n"

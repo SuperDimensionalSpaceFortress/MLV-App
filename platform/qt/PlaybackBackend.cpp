@@ -228,6 +228,10 @@ void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
 
 void profilingPresetChanged( bool presetOn )
 {
+    // r13 (adversary pass 24 A1 on 5d5683ca): a timeout already latched (a CPU start's menu read) wedges the session BEFORE
+    // the preset's CUDA environment goes on. observeCuda below wedges it too, but only after the environment was applied, so
+    // a render worker scheduled in between read MLVAPP_GPU_PLAYBACK_RECON and entered backend creation unwedged.
+    if( presetOn && g_probeTimedOut.load() ) llrpGpuPlaybackReconSetWedged( 1 );
     CrashForensics::applyCudaPlaybackProfilingEnvironment( presetOn );
     Session &s = session();
     if( presetOn )
