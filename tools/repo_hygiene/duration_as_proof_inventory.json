@@ -3973,6 +3973,96 @@
         115,
         125
       ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( avSync . thresholdMs > 0.0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1: runAvSyncPresentCheck books a drift check only when the Controller measured one (thresholdMs is 0 for an ineligible, unanchored, inaudible or non-finite check and at least 45 ms otherwise). Selects whether a returned Decision carries a measurement; it is a config-derived threshold, never an elapsed time, and never decides whether a stage ran.",
+      "lines": [
+        21966
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAvSyncPolicy.h",
+      "anchor": "if ( ! std :: isfinite ( gapMs ) || ! ( gapMs > 0.0 ) ) return ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A4 on 2a06342c): Controller::noteGap drops a non-finite or non-positive present gap before it enters the render-latency floor ring (two presents on one stamp, or a stamp that went backwards). Input sanitation of a sample, never a proof that any stage ran.",
+      "lines": [
+        455
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_engine.cpp",
+      "anchor": "ASSERT_TRUE ( report . outLatencyMs > 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A6 on 2a06342c): asserts the simulated held sink reported queued output ahead of the handover, so the next assertion (audibleFromMs = handoverMs + outLatencyMs) is not vacuous. A simulated-clock fixture over a pure policy; no stage runs.",
+      "lines": [
+        498
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , playback_av_sync :: thresholdMs ( 0.0 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 R9: pins that thresholdMs returns 0 (ineligible) for an fps of 0. A pure arithmetic assertion on a policy function over a literal; no stage or clock runs.",
+      "lines": [
+        650
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , playback_av_sync :: thresholdMs ( - 24.0 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 R9: pins that thresholdMs returns 0 (ineligible) for a negative fps. A pure arithmetic assertion on a policy function over a literal; no stage or clock runs.",
+      "lines": [
+        651
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , playback_av_sync :: thresholdMs ( std :: numeric_limits < double > :: infinity ( ) ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 R9: pins that thresholdMs returns 0 (ineligible) for an infinite fps. A pure arithmetic assertion on a policy function over a literal; no stage or clock runs.",
+      "lines": [
+        652
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , playback_av_sync :: thresholdMs ( std :: numeric_limits < double > :: quiet_NaN ( ) ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 R9: pins that thresholdMs returns 0 (ineligible) for a NaN fps. A pure arithmetic assertion on a policy function over a literal; no stage or clock runs.",
+      "lines": [
+        653
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "if ( firstCatchUpMs < 0.0 && at > flaggedMs ) firstCatchUpMs = at ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 R11: -1 is the 'none found yet' sentinel while the row picks the first simulated catch-up after the flagged stall. A simulated-clock search over recorded fixture values; no stage runs.",
+      "lines": [
+        837
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( firstCatchUpMs > 0.0 , \"no catch-up after the stall\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 R11: asserts the simulated presenter recorded a catch-up after the stall (the -1 sentinel was replaced). A simulated-clock fixture assertion; no stage or clock runs.",
+      "lines": [
+        838
+      ]
     }
   ]
 }

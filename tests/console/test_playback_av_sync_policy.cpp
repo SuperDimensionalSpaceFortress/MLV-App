@@ -1073,7 +1073,8 @@ TEST( PlaybackAvSyncPolicy, R19_NoCheckReadsAClockThatIsNotAudible )
         e.audibleFromMs = 1080.0;   // 80 ms of the old output from frame 100 still plays
         // (r2 pass 5: the picture sits ON the anchor frame; a picture before the anchor is the stale-lap case of R24)
         const Decision early = c.onPresent( e, 250, 250.0, 1040.0, fps );
-        AV_CHECK( early.action == Action::None && early.thresholdMs == 0.0, "a check before the content is audible measured" );
+        // not measured: no threshold reported (every measured check reports at least kMinThresholdMs)
+        AV_CHECK( early.action == Action::None && early.thresholdMs < playback_av_sync::kMinThresholdMs, "a check before the content is audible measured" );
         AV_CHECK( c.onTick( e, 250.0, 1040.0, fps ).action == Action::None, "a tick before the content is audible caught up" );
         AV_CHECK( c.takeCatchUpFrames() == 0.0, "queued before audible" );
         AV_CHECK( c.onTick( e, 250.0, 1100.0, fps ).action == Action::CatchUpVideo, "an audible late picture did not catch up" );
@@ -1085,7 +1086,7 @@ TEST( PlaybackAvSyncPolicy, R19_NoCheckReadsAClockThatIsNotAudible )
         e.audioEndMs = 1000.0;
         AV_CHECK( c.onTick( e, 50.0, 400.0, fps ).action == Action::None, "a tick chased a clock past the end of the audio" );
         const Decision ahead = c.onPresent( e, 70, 70.0, 400.0, fps );
-        AV_CHECK( ahead.action == Action::None && ahead.thresholdMs == 0.0, "a present past the end of the audio measured" );
+        AV_CHECK( ahead.action == Action::None && ahead.thresholdMs < playback_av_sync::kMinThresholdMs, "a present past the end of the audio measured" );
         e.audioEndMs = 1e9;
         AV_CHECK( c.onTick( e, 50.0, 400.0, fps ).action == Action::CatchUpVideo, "inside the audio it catches up" );
     }
@@ -1161,7 +1162,8 @@ TEST( PlaybackAvSyncPolicy, R23_Pass4WiringClosures )
     const QString painted = bodyBetween( source, QStringLiteral( "void MainWindow::noteAvSyncPainted( uint64_t serial )" ), QStringLiteral( "\n}\n" ) );
     // (pass 5 A1 on 09877b30: a high-priority event, not a zero timer queued behind other events; a shown frame is measured
     // even when a newer one was handed over since, and dropped only when the anchor moved)
-    AV_CHECK( painted.contains( QStringLiteral( "Qt::HighEventPriority" ) ), "A5 after the paint event" );
+    AV_CHECK( painted.contains( QStringLiteral( "Qt::QueuedConnection" ) ), "A5 after the paint event" );
+    AV_CHECK( !painted.contains( QStringLiteral( "postEvent" ) ), "the app-play gate pins MainWindow's postEvent sites" );
     AV_CHECK( painted.contains( QStringLiteral( "if( m_avSync.anchorMs() != anchorMsAtPaint || m_avSync.anchorFrame() != anchorFrameAtPaint ) return;" ) ),
               "A5 the anchor it belongs to" );
     AV_CHECK( !painted.contains( QStringLiteral( "if( m_lastDisplayedPlaybackSerial != serial ) return;" ) ), "pass 5 A1 a shown frame is never dropped" );

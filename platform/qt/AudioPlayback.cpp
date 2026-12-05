@@ -19,7 +19,6 @@
 #include <QTimer>
 #include <cmath>
 #include <cstring>
-#include <type_traits>
 #include <utility>
 #ifdef Q_OS_WIN
 #include <objbase.h>
@@ -148,11 +147,13 @@ private:
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary pass 4 A6 on 50f4cb3f): a device that fails while the content plays (a
     // stream or open error; an underrun is no failure: a closed gate idles the sink) is published at once, so the drift
     // check stops reading the landed sync as a clock. The next successful open clears it.
-    void watchSinkErrors()
+    void watchSinkErrors() { watchSinkErrorsOf( m_owner.m_pAudioOutput ); }
+
+    template <typename Sink>
+    void watchSinkErrorsOf( Sink *sink )
     {
-        auto *sink = m_owner.m_pAudioOutput;
         AudioPlayback *owner = &m_owner;
-        QObject::connect( sink, &std::remove_pointer_t<decltype( sink )>::stateChanged, owner, [owner, sink]( QAudio::State )
+        QObject::connect( sink, &Sink::stateChanged, owner, [owner, sink]( QAudio::State )
         {
             const QAudio::Error error = sink->error();
             if( error == QAudio::OpenError || error == QAudio::IOError || error == QAudio::FatalError )

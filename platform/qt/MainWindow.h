@@ -1301,7 +1301,6 @@ private:
     std::vector<quint64> m_avSyncResyncAwaitTickets;
     playback_av_sync::ShownStamp m_avSyncShown;   // r2 (A5): the present's drift is read when the frame is shown
     int m_avSyncDeferredFrame = -1;               // r2 (A5): the frame whose check waits for its paint
-    QObject *m_avSyncShownRunner = nullptr;       // r2 (pass 5 A1): runs a deferred check right after its paint event
     double m_lastPlaybackPresentEndStageTime = 0.0;   // r2 (A5): the end of the newest playback hand-off (seconds)
     /* PLAYBACK-HFR-CONFORM-DEFAULT-1: high-frame-rate clips play at a lower conform rate. */
     bool m_conformEnabled = playback_conform::kDefaultEnabled;

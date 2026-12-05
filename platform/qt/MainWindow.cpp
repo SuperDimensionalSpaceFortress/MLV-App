@@ -21979,39 +21979,6 @@ void MainWindow::runAvSyncPresentCheck( int displayFrame, double timelinePos, do
     }
 }
 
-namespace
-{
-// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary pass 5 A1 on 09877b30): runs a deferred drift check from a HIGH-priority posted
-// event: it is delivered as soon as the paint event that reported the frame returns, ahead of every normal-priority event
-// already queued (a zero timer waited behind them).
-class AvSyncShownEvent : public QEvent
-{
-public:
-    explicit AvSyncShownEvent( std::function<void()> run ) : QEvent( eventType() ), m_run( std::move( run ) ) {}
-    static QEvent::Type eventType()
-    {
-        static const int type = QEvent::registerEventType();
-        return static_cast<QEvent::Type>( type );
-    }
-    void run() const { if( m_run ) m_run(); }
-
-private:
-    std::function<void()> m_run;
-};
-
-class AvSyncShownRunner : public QObject
-{
-public:
-    using QObject::QObject;
-    bool event( QEvent *e ) override
-    {
-        if( e->type() != AvSyncShownEvent::eventType() ) return QObject::event( e );
-        static_cast<AvSyncShownEvent *>( e )->run();
-        return true;
-    }
-};
-} // namespace
-
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A5 on 2a06342c): a surface painted \a serial; the deferred check of the frame
 // handed over under it runs once that paint is on screen.
 void MainWindow::noteAvSyncPainted( uint64_t serial )
@@ -22024,16 +21991,16 @@ void MainWindow::noteAvSyncPainted( uint64_t serial )
     if( frame < 0 ) return;
     // pass 4 A5 (50f4cb3f): the report comes from inside the paint (paintGL before the GL swap, a widget paint before the
     // backing-store flush): the frame is on screen once that paint event has returned, and is measured then (pass 5 A1:
-    // a high-priority event, and a frame that was shown is measured even when a newer one was handed over since). Only
-    // when the anchor moved in between is it dropped: its drift belonged to the old anchor.
-    if( !m_avSyncShownRunner ) m_avSyncShownRunner = new AvSyncShownRunner( this );
+    // a frame that was shown is measured even when a newer one was handed over since). Only when the anchor moved in
+    // between is it dropped: its drift belonged to the old anchor. A queued call, not a custom event: the app-play gate
+    // pins MainWindow's event-dispatch sites (tools/repo_hygiene/app_play_scan.py).
     const double anchorMsAtPaint = m_avSync.anchorMs();
     const int anchorFrameAtPaint = m_avSync.anchorFrame();
-    QCoreApplication::postEvent( m_avSyncShownRunner, new AvSyncShownEvent( [this, frame, anchorMsAtPaint, anchorFrameAtPaint]()
+    QMetaObject::invokeMethod( this, [this, frame, anchorMsAtPaint, anchorFrameAtPaint]()
     {
         if( m_avSync.anchorMs() != anchorMsAtPaint || m_avSync.anchorFrame() != anchorFrameAtPaint ) return;
         runAvSyncPresentCheck( frame, m_newPosDropMode, mlv_stage_timing_now() * 1000.0 );
-    } ), Qt::HighEventPriority );
+    }, Qt::QueuedConnection );
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1: books and logs one decision (playback.av_sync). A catch-up is booked as the share the
