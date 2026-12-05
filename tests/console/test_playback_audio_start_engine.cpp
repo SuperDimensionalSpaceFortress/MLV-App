@@ -529,6 +529,39 @@ TEST(PlaybackAudioStartSession, R4P10A5_AStopWaitsOnlyBoundedlyForAHandoverInPro
     ASSERT_FALSE(ran);
 }
 
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 fix iteration 2, adversary pass 11 A1 on 489c5da4: the smoke end's session barrier (Play off with
+// an awaited resync) while the audio worker sits descheduled inside the commit: the barrier waits at most kBarrierWaitMs and says
+// it did not pass (the summary then reports the ticket unsettled); the GUI never blocks on the audio thread.
+TEST(PlaybackAudioStartSession, R4P11A1_TheBarrierWaitsOnlyBoundedlyForACommitInProgress)
+{
+    playback_audio_start::SessionStamp stamp;
+    const auto posted = stamp.current();
+    std::atomic<bool> inside { false };
+    std::atomic<bool> release { false };
+    std::thread worker( [&]()
+    {
+        stamp.runIfCurrent( posted, [&]()
+        {
+            inside.store( true );
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds( 2000 );
+            while( !release.load() && std::chrono::steady_clock::now() < until ) std::this_thread::yield();
+        } );
+    } );
+    const auto insideBy = std::chrono::steady_clock::now() + std::chrono::milliseconds( 5000 );
+    while( !inside.load() && std::chrono::steady_clock::now() < insideBy ) std::this_thread::yield();
+    const bool entered = inside.load();
+    const auto before = std::chrono::steady_clock::now();
+    const bool passed = entered && stamp.barrier();
+    const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - before ).count();
+    release.store( true );
+    worker.join();
+    ASSERT_TRUE(entered);
+    ASSERT_TRUE(waitedMs < 1000);
+    ASSERT_FALSE(passed);
+    ASSERT_TRUE(stamp.barrier());   // nothing in progress: it passes
+    ASSERT_TRUE(stamp.isCurrent( posted ));   // a barrier is no stop
+}
+
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary A6 on 2a06342c: the report says when the content is audible (the handover
 // plus what was queued ahead of it) and where the clip's audio ends, so the drift check never reads old output from
 // before a seek, nor a clock the gate clamped to the end of a PCM track shorter than the clip.
@@ -847,7 +880,9 @@ TEST(PlaybackAudioStartSession, R3P7A5_TheBarrierWaitsForACommitInProgress)
         {
             inside.store( true );
             while( !barrierStarted.load() ) std::this_thread::yield();
-            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds( 500 );
+            // (r4 fix iteration 2, deliberate re-pin for pass 11 A1: the barrier waits at most kBarrierWaitMs, R4P11A1; a commit
+            // that ends inside that bound is waited for)
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds( 20 );
             while( !barrierReturned.load() && std::chrono::steady_clock::now() < until ) std::this_thread::yield();
             noted.store( true );
         } );
