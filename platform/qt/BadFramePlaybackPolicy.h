@@ -136,13 +136,32 @@ inline StatusBarAction statusBarAction( const QString &current, const QString &o
     return StatusBarAction::Show;
 }
 
-// Slider x (0..widthPx-1) of a 0-based frame; the slider's range is 0..totalFrames-1.
+// Slider x (0..widthPx-1) of a 0-based frame; the slider's range is 0..totalFrames-1: round(frame * (widthPx - 1) /
+// last), half up. r6 (CoS G11, luna advisory A1 on 0295479e): exact at every clip length. When frame * (widthPx - 1)
+// could wrap uint64, the product is built as a quotient and remainder of `last` one bit of the width at a time.
 inline int tickX( uint64_t frame, uint64_t totalFrames, int widthPx )
 {
     if( widthPx <= 1 || totalFrames <= 1 ) return 0;
     const uint64_t last = totalFrames - 1;
     const uint64_t clamped = frame > last ? last : frame;
-    return static_cast<int>( ( clamped * static_cast<uint64_t>( widthPx - 1 ) + last / 2 ) / last );
+    const uint64_t w = static_cast<uint64_t>( widthPx - 1 );
+    const uint64_t half = last / 2;
+    if( last <= ( UINT64_MAX - half ) / w ) return static_cast<int>( ( clamped * w + half ) / last );
+    // q * last + r == clamped * (the bits of w read so far), r < last throughout. Doubling r and adding clamped
+    // (<= last) each carry at most one `last` into q, and neither step wraps: each compares against last - r first.
+    uint64_t q = 0;
+    uint64_t r = 0;
+    for( int bit = 30; bit >= 0; --bit )   // w < 2^31
+    {
+        q <<= 1;
+        if( r >= last - r ) { r -= last - r; ++q; } else { r <<= 1; }
+        if( ( w >> bit ) & 1u )
+        {
+            if( r >= last - clamped ) { r -= last - clamped; ++q; } else { r += clamped; }
+        }
+    }
+    if( r >= last - half ) ++q;
+    return static_cast<int>( q );
 }
 
 // Distinct, ascending tick positions for a set of bad frames (several frames can share a pixel).
