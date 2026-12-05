@@ -297,14 +297,16 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [double]$Sec) 
         & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
         return [pscustomobject]@{ ok = $false; timedOut = $true; capCut = $capCut; value = $null; error = "no answer in $([Math]::Round($waitSec, 2)) s" }
     }
+    # r2 fix iteration 1 (adversary A1 on f17d974c): measured against the read's OWN bound ($Sec, from the launch), never the cap-shortened wait: an answer seen
+    # inside both $Sec and the cap is usable (the callers drop one seen past the cap); the cap-shortened wait sampled after a pause is not the read's bound.
     $took = $clock.Elapsed.TotalSeconds
-    if ($took -gt $waitSec) {
+    if ($took -gt $Sec) {
         # the worker is done (its handle is signaled), so nothing is abandoned; its answer is dropped unread
         try { [void]$ps.EndInvoke($async) } catch { }
         $ps.Dispose()
         # a pause that also spent the cap is the cap's cut (the caller types STAGE_CAP_EXCEEDED), not the share's
         if ($null -ne $script:BudgetSec -and (Get-NightlyLeftSec) -le 0.0) { $capCut = $true }
-        return [pscustomobject]@{ ok = $false; timedOut = $true; capCut = $capCut; value = $null; error = "no answer in $([Math]::Round($waitSec, 2)) s (one was seen $([Math]::Round($took, 2)) s after the launch, past that bound, and is never acted on)" }
+        return [pscustomobject]@{ ok = $false; timedOut = $true; capCut = $capCut; value = $null; error = "no answer in $([Math]::Round($Sec, 2)) s (one was seen $([Math]::Round($took, 2)) s after the launch, past that bound, and is never acted on)" }
     }
     try { $v = @($ps.EndInvoke($async)); [pscustomobject]@{ ok = $true; timedOut = $false; value = $(if ($v.Count -gt 0) { $v[0] } else { $null }); error = $null } }
     catch { [pscustomobject]@{ ok = $false; timedOut = $false; value = $null; error = $_.Exception.Message } }
@@ -420,12 +422,20 @@ function Format-StagedSoundness($Read) { "state=$($Read.state) manifest=$($Read.
 
 function Get-RemainingSec { [int][Math]::Floor((Get-NightlyLeftSec)) }
 
+function Stop-ChildNotStarted([string]$Label) {
+    $left = [Math]::Floor([Math]::Max(0.0, (Get-NightlyLeftSec)) * 100.0) / 100.0
+    Stop-Nightly 'STAGE_CAP_EXCEEDED' "$Label was not started: $left s of the $MaxTotalSec s cap were left (a child needs more than 2 s); no child ran, nothing was submitted by it"
+}
+
 function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [string]$CommandText = '', [hashtable]$ChildEnv = @{}) {
     # One child process, bounded by what is left of -MaxTotalSec, killed with its tree past it. Its output is kept in the call's work dir.
     # -CommandText runs a script text (-EncodedCommand) instead of -File <Script> <ArgList>. -ChildEnv sets variables in THIS child's environment
     # only; this process's own environment is never written (adversary 8eb98036-A3 sibling).
+    # r2 fix iteration 1 (adversary A3 on f17d974c, siblings :592/:717/:764/:800/:868): a child the cap leaves no room for is never started, and that is typed HERE
+    # (STAGE_CAP_EXCEEDED, nothing started) instead of handed back as timedOut: every caller reads timedOut as "it ran and was killed at the cap", so a refused
+    # um-run launch was STAGE_UNRESOLVED ("the agent may still own" a job no child ever submitted) and a refused generator "outlived the cap".
     $remain = Get-RemainingSec
-    if ($remain -le 2) { return [pscustomobject]@{ label = $Label; exit = $null; timedOut = $true; started = $false; out = ''; err = '' } }
+    if ($remain -le 2) { Stop-ChildNotStarted $Label }
     $psi = [Diagnostics.ProcessStartInfo]::new($pwshExe)
     $argv = $(if ($CommandText) { @('-NoProfile', '-NonInteractive', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($CommandText))) } else { @('-NoProfile', '-NonInteractive', '-File', $Script) + $ArgList })
     foreach ($a in $argv) { [void]$psi.ArgumentList.Add([string]$a) }
@@ -434,11 +444,15 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
     # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r2 (adversary A1 on 9ea78623, sibling :415): the process can pause between the sample above and the start, so what is
     # left is sampled again right before it; the child is bounded by that, and never started with 2 s or less of the cap left
     $remain = Get-RemainingSec
-    if ($remain -le 2) { return [pscustomobject]@{ label = $Label; exit = $null; timedOut = $true; started = $false; out = ''; err = '' } }
+    if ($remain -le 2) { Stop-ChildNotStarted $Label }
     $p = [Diagnostics.Process]::Start($psi)
+    # r2 fix iteration 1 (adversary A2 on f17d974c): no clock read can be atomic with the start, so a pause right after the check above can still start the child
+    # past the cap. What is left is read again right AFTER the start and bounds the wait, with no floor (the old Max(1000, ...) gave even a child started past the
+    # cap a full second): a child that started past the cap is killed at once and typed as killed at the cap, never left to run.
+    $waitMs = [int][Math]::Max(0.0, [Math]::Min($remain * 1000.0, [Math]::Floor((Get-NightlyLeftSec) * 1000.0)))
     $p.StandardInput.Close()
     $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
-    $timedOut = -not $p.WaitForExit([int][Math]::Max(1000, $remain * 1000))
+    $timedOut = -not $p.WaitForExit($waitMs)
     if ($timedOut) { try { $p.Kill($true) } catch { }; [void]$p.WaitForExit(15000) }
     [void]$outTask.Wait(15000); [void]$errTask.Wait(15000)
     $out = $(if ($outTask.IsCompleted) { $outTask.Result } else { '' }); $err = $(if ($errTask.IsCompleted) { $errTask.Result } else { '' })

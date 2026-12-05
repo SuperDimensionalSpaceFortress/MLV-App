@@ -2129,19 +2129,58 @@ class BoundedProbePausedParentTests(unittest.TestCase):
                 self.assertEqual(self.bounded_answer(path, 3500), "ok=False timedOut=True value=")
                 self.assertEqual(self.bounded_answer(path, 0), "ok=True timedOut=False value=ANSWER")
 
+    def child(self, left_sec: float, after_sample_ms: int = 0, before_start_ms: int = 0) -> tuple[str, bool]:
+        # Invoke-Child lifted with its typed not-started stop; a child that runs writes a marker
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "child-ran.txt"
+            fn = self.lift(DRIVER, "Invoke-Child")
+            if after_sample_ms:
+                fn = self.inject(fn, self.REMAIN_LINE, after_sample_ms)
+            if before_start_ms:
+                self.assertEqual(fn.count(self.START_LINE), 1)
+                fn = fn.replace(self.START_LINE, f"    Start-Sleep -Milliseconds {before_start_ms};" + self.START_LINE[3:])
+            helper = self.lift(DRIVER, "Stop-ChildNotStarted") if "function Stop-ChildNotStarted(" in DRIVER.read_text(encoding="utf-8") else ""
+            script = (self.PRELUDE + f"$pwshExe = [Environment]::ProcessPath; $script:WorkDir = '{psq(tmp)}'; $MaxTotalSec = 600\n" + helper + fn
+                      + f"$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + {left_sec}\n"
+                      f"try {{ $c = Invoke-Child 'probe' '' @() -CommandText \"[IO.File]::WriteAllText('{psq(marker)}', 'ran')\"; "
+                      "$s = 'CHILD started=' + $c.started + ' timedOut=' + $c.timedOut } catch { $s = [string]$_.Exception.Message }\n"
+                      "Start-Sleep -Milliseconds 1500; [Console]::Out.WriteLine('RESULT ' + $s); [Environment]::Exit(0)\n")
+            out = self.run_ps(script)
+            m = re.search(r"(?m)^RESULT (.*)$", out)
+            self.assertIsNotNone(m, out)
+            return m.group(1).rstrip("\r"), marker.exists()
+
+    START_LINE = "    $p = [Diagnostics.Process]::Start($psi)\n"
+
     def test_a1_sibling_a_child_is_never_started_once_a_pause_spent_the_cap(self) -> None:
         # Invoke-Child (:415): 4.5 s left at its $remain sample (it starts a child with more than 2 s left), then the parent pauses 3 s. RED on 9ea78623: the
         # child started with 1.5 s left (under the 2 s it refuses to start with). Fixed: re-sampled right before Process.Start.
-        with tempfile.TemporaryDirectory() as tmp:
-            marker = Path(tmp) / "child-ran.txt"
-            fn = self.inject(self.lift(DRIVER, "Invoke-Child"), self.REMAIN_LINE, 3000)
-            script = (self.PRELUDE + f"$pwshExe = [Environment]::ProcessPath; $script:WorkDir = '{psq(tmp)}'\n" + fn
-                      + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 4.5\n"
-                      f"$c = Invoke-Child 'probe' '' @() -CommandText \"[IO.File]::WriteAllText('{psq(marker)}', 'ran')\"\n"
-                      "[Console]::Out.WriteLine('CHILD started=' + $c.started + ' timedOut=' + $c.timedOut); [Environment]::Exit(0)\n")
-            out = self.run_ps(script)
-            self.assertIn("CHILD started=False timedOut=True", out)
-            self.assertFalse(marker.exists(), "no child ran past what the cap left")
+        # r2 fix iteration 1 (adversary A3 on f17d974c): the refusal is the typed cap exit naming that nothing started, never a timedOut every caller reads as
+        # "ran and was killed at the cap" (um-run's was STAGE_UNRESOLVED, "the agent may still own" a job no child submitted). RED on f17d974c: started=False timedOut=True.
+        result, ran = self.child(left_sec=4.5, after_sample_ms=3000)
+        self.assertRegex(result, r"^STOP\|STAGE_CAP_EXCEEDED\|probe was not started: [0-9.]+ s of the 600 s cap were left .*no child ran")
+        self.assertFalse(ran, "no child ran past what the cap left")
+
+    def test_a2_iteration_a_child_started_past_the_cap_is_killed_at_once(self) -> None:
+        # adversary A2 on f17d974c: no clock read is atomic with the start, so the parent can pause between the last check (3.5 s left, it passes) and the start
+        # (4 s later, past the cap). RED on f17d974c: the wait was the stale sample with a 1 s floor, so the child ran and wrote its marker. Fixed: what is left is
+        # read right after the start and bounds the wait with no floor; the child is killed at once, typed as killed at the cap (it did start).
+        result, ran = self.child(left_sec=3.5, before_start_ms=4000)
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertFalse(ran, "a child started past the cap is killed before it does anything")
+
+    def test_a_child_with_room_still_runs(self) -> None:
+        result, ran = self.child(left_sec=60)
+        self.assertEqual(result, "CHILD started=True timedOut=False")
+        self.assertTrue(ran)
+
+    def test_a1_iteration_an_answer_inside_its_bound_and_the_cap_is_used_after_a_pause(self) -> None:
+        # adversary A1 on f17d974c: 6 s left, a 5 s root probe; the parent pauses 3.5 s right after the launch, so the wait sampled after it is cut to 2.5 s
+        # by the cap. The answer was seen ~3.5 s after the launch: inside its 5 s bound and inside the cap. RED on f17d974c: it was compared with the 2.5 s
+        # cap-shortened wait and dropped. Fixed: compared with the read's own bound.
+        result, abandoned = self.root_probe(left_sec=6.0, probe_timeout_sec=5, launch_pause_ms=3500)
+        self.assertTrue(result.endswith("|SHARE_ACCESS_DENIED \\\\nowhere\\share"), result)
+        self.assertEqual(abandoned, "0")
 
 
 @requires_windows_pwsh
