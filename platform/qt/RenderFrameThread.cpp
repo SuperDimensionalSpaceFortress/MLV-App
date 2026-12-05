@@ -2289,24 +2289,24 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
     {
         const double rawStart = mlv_stage_timing_now();
         /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: decode the SOURCE frame (a known-bad request reads the previous good
-         * frame). A first-time failure marks the frame bad in the core, so one re-resolve gives the substitute; it is
-         * decoded once (at most one retry). If that fails too the slot is zeroed: a stale slot is never shown as a
-         * new frame. */
-        const uint32_t sourceFrame = sourceFrameFor( entry.request.frameNumber );
-        slot.rawImage16SourceFrame = sourceFrame;
-        slot.reconProvenance.acquisitionSucceeded =
-            getMlvRawFrameUint16( m_pMlvObject,
-                                  sourceFrame,
-                                  slot.rawImage16.data() ) == 0;
-        /* r1 pass-2 A1: a damaged span may need several steps back; each step is a frame newly found bad (bounded). */
-        for( int step = 0; step < 64 && !slot.reconProvenance.acquisitionSucceeded; ++step )
-        {
-            const uint32_t substitute = sourceFrameFor( entry.request.frameNumber );
-            if( substitute == slot.rawImage16SourceFrame ) break;
-            slot.reconProvenance.acquisitionSucceeded =
-                getMlvRawFrameUint16( m_pMlvObject, substitute, slot.rawImage16.data() ) == 0;
-            slot.rawImage16SourceFrame = substitute;
-        }
+         * frame). A first-time failure marks the frame bad in the core, so a re-resolve gives the substitute; through
+         * a damaged span that repeats until an intact frame decodes. If nothing decodes the slot is zeroed: a stale
+         * slot is never shown as a new frame. */
+        /* r1 pass-2 A1: a damaged span may need several steps back; each step is a frame newly found bad (bounded).
+         * r2: the loop is BadFramePlaybackPolicy::acquireHeldFrame, which the pipeline row CorruptFramePlayback.
+         * R2_A1_DamagedSpanHoldsTheIntactFrame runs against the real reader. */
+        int64_t acquiredSource = entry.request.frameNumber;
+        slot.reconProvenance.acquisitionSucceeded = BadFramePlaybackPolicy::acquireHeldFrame(
+            static_cast<int64_t>( entry.request.frameNumber ),
+            [this]( int64_t requested ) -> int64_t
+            { return static_cast<int64_t>( sourceFrameFor( static_cast<uint32_t>( requested ) ) ); },
+            [this, &slot]( int64_t source ) -> bool
+            {
+                return getMlvRawFrameUint16( m_pMlvObject, static_cast<uint64_t>( source ),
+                                             slot.rawImage16.data() ) == 0;
+            },
+            &acquiredSource );
+        slot.rawImage16SourceFrame = static_cast<uint32_t>( acquiredSource );
         if( !slot.reconProvenance.acquisitionSucceeded )
         {
             std::fill( slot.rawImage16.begin(), slot.rawImage16.end(), static_cast<uint16_t>( 0 ) );

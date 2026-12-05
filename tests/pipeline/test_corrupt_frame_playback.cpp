@@ -4,15 +4,18 @@
 // MLV_LJ92 refuses an already compressed source), then the copy's bytes are damaged. No binary fixture is committed.
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
+#include "../../platform/qt/BadFramePlaybackPolicy.h"
 #include "../../platform/qt/ExportCodecIds.h"
 #include "../../src/batch/BatchContext.h"
 #include "../../src/batch/CdngSequenceExport.h"
 #include "corrupt_clip_fixture.h"
 #include "mlv_pipeline_fixture.h"
 
+#include <QFile>
 #include <QString>
 #include <QTemporaryDir>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -495,4 +498,285 @@ TEST(CorruptFramePlayback, R7_CleanClipsIndexAndHashAsBefore)
     ASSERT_EQ( corrupt_clip::kPinLj92SourceHashes, pins.lj92SourceHashes );
     ASSERT_EQ( corrupt_clip::kPinDecompressedIndex, pins.decompressedIndex );
     ASSERT_EQ( corrupt_clip::kPinDecompressedSourceHashes, pins.decompressedSourceHashes );
+}
+
+// ---- r2 rows: one per adversary pass-2 item (db8dadf2 A1-A6), each run on the round's head. ----
+
+// r2 G1 = pass-2 A6 (stress): eight readers race on one C1 frame's FIRST decode, many times. The frame is decoded once
+// and counted once. On aaa9a86b the claimer stored UNKNOWN before mlvMarkFrameBad, so a waiting reader could claim the
+// frame in that window, decode it again and count it again. Even iterations hold that window open with the test-only
+// mark delay (2 ms); odd iterations race with no delay. The registry is reset (mlvFrameHealthInit) before each one.
+TEST(CorruptFramePlayback, R2_A6_RacingReadersDecodeABadFrameOnce)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    const uint64_t k = 7;
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE( openDamaged( &fixture, ws.build( Damage::C1_SoiOverwritten, k ) ) );
+    mlvObject_t *video = fixture.video();
+    mlvCancelPreviewPrefetch( video );
+    struct Restore
+    {
+        ~Restore()
+        {
+            mlvSetMarkFrameBadDelayForTesting( 0 );
+            mlvResetRawUint16DecodeCountsForTesting( 0 );
+        }
+    } restore;
+    const size_t pixels = (size_t)video->RAWI.xRes * (size_t)video->RAWI.yRes;
+    const int kThreads = 8;
+    const int kIterations = 40;
+    int badIterations = 0;
+    uint32_t worstDecodes = 0;
+    int64_t worstCount = 0;
+    int wrongReturns = 0;
+    for( int it = 0; it < kIterations; ++it )
+    {
+        mlvSetMarkFrameBadDelayForTesting( ( it % 2 ) == 0 ? 2000 : 0 );
+        ASSERT_EQ( 0, mlvFrameHealthInit( video ) );
+        mlvResetRawUint16DecodeCountsForTesting( 1 );
+        std::atomic<int> ready( 0 );
+        std::atomic<bool> go( false );
+        std::atomic<int> failedReads( 0 );
+        std::vector<std::thread> threads;
+        for( int t = 0; t < kThreads; ++t )
+        {
+            threads.emplace_back( [&]()
+            {
+                std::vector<uint16_t> raw( pixels );
+                ready.fetch_add( 1 );
+                while( !go.load() ) std::this_thread::yield();
+                if( getMlvRawFrameUint16Uncached( video, k, raw.data() ) == 1 ) failedReads.fetch_add( 1 );
+            } );
+        }
+        while( ready.load() < kThreads ) std::this_thread::yield();
+        go.store( true );
+        for( std::thread &t : threads ) t.join();
+        const uint32_t decodes = mlvRawUint16DecodeCountForTesting( k );
+        const int64_t count = mlvBadFrameCount( video );
+        if( decodes != 1 || count != 1 || !mlvFrameIsKnownBad( video, k ) ) ++badIterations;
+        if( failedReads.load() != kThreads ) ++wrongReturns;
+        if( decodes > worstDecodes ) worstDecodes = decodes;
+        if( count > worstCount ) worstCount = count;
+    }
+    std::fprintf( stderr, "R2 A6 race: %d of %d iterations decoded or counted the bad frame more than once (worst "
+                          "decodes=%u, worst count=%lld), wrong returns=%d\n",
+                  badIterations, kIterations, (unsigned)worstDecodes, (long long)worstCount, wrongReturns );
+    ASSERT_EQ( 0, wrongReturns );
+    ASSERT_EQ( (uint32_t)1, worstDecodes );
+    ASSERT_EQ( (int64_t)1, worstCount );
+    ASSERT_EQ( 0, badIterations );
+}
+
+// r2 = pass-2 A1: the first visit to frame 7 of a 4-frame damaged span (C1 on 4..7; no cache, no prefetch) runs the
+// decode worker's own step-back (BadFramePlaybackPolicy::acquireHeldFrame) against the real reader: 7, 6, 5, 4 fail and
+// are marked, intact frame 3 is decoded and held. Nothing is zeroed, so no black present exists to be counted as a
+// skipped frame. A second visit resolves to 3 at once and decodes none of the span.
+TEST(CorruptFramePlayback, R2_A1_DamagedSpanHoldsTheIntactFrame)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE( openDamaged( &fixture, ws.buildMany( Damage::C1_SoiOverwritten, { 4, 5, 6, 7 }, "C1_span_a1" ) ) );
+    mlvObject_t *video = fixture.video();
+    mlvCancelPreviewPrefetch( video );
+    std::vector<uint16_t> raw( (size_t)video->RAWI.xRes * (size_t)video->RAWI.yRes );
+    std::vector<int64_t> tried;
+    const auto resolve = [video]( int64_t requested ) -> int64_t
+    {
+        return BadFramePlaybackPolicy::sourceFrameFor( requested,
+                                                       mlvResolveDisplayFrame( video, (uint64_t)requested ) );
+    };
+    const auto decode = [&]( int64_t f ) -> bool
+    {
+        tried.push_back( f );
+        return getMlvRawFrameUint16Uncached( video, (uint64_t)f, raw.data() ) == 0;
+    };
+    int64_t source = -1;
+    const bool ok = BadFramePlaybackPolicy::acquireHeldFrame( 7, resolve, decode, &source );
+    std::fprintf( stderr, "R2 A1 first visit: ok=%d source=%lld tried=%zu\n", ok ? 1 : 0, (long long)source,
+                  tried.size() );
+    ASSERT_TRUE( ok );
+    ASSERT_EQ( (int64_t)3, source );
+    ASSERT_EQ( (size_t)5, tried.size() );
+    ASSERT_EQ( ws.cleanHashes()[3],
+               corrupt_clip::fnv( corrupt_clip::kFnvBasis, raw.data(), raw.size() * sizeof( uint16_t ) ) );
+    ASSERT_EQ( (int64_t)4, mlvBadFrameCount( video ) );
+    ASSERT_EQ( 0, mlvFrameIsKnownBad( video, 3 ) );
+    for( uint64_t i = 4; i <= 7; ++i ) ASSERT_EQ( 1, mlvFrameIsKnownBad( video, i ) );
+
+    tried.clear();
+    mlvResetRawUint16DecodeCountsForTesting( 1 );
+    source = -1;
+    ASSERT_TRUE( BadFramePlaybackPolicy::acquireHeldFrame( 7, resolve, decode, &source ) );
+    ASSERT_EQ( (int64_t)3, source );
+    ASSERT_EQ( (size_t)1, tried.size() );
+    for( uint64_t i = 4; i <= 7; ++i ) ASSERT_EQ( (uint32_t)0, mlvRawUint16DecodeCountForTesting( i ) );
+    mlvResetRawUint16DecodeCountsForTesting( 0 );
+}
+
+// r2 = pass-2 A2: damaged headers on frames 0 and 2 (C5) keep intact frame 1, which sits before the first good VIDF the
+// walk had seen: it stays GOOD, at index 1, with the clean hash; only 0 and 2 are BAD.
+TEST(CorruptFramePlayback, R2_A2_IntactFrameBeforeTheFirstGoodVidfStaysGood)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE( openDamaged( &fixture, ws.buildMany( Damage::C5_HeaderZeroed, { 0, 2 }, "C5_0_2" ) ) );
+    mlvObject_t *video = fixture.video();
+    std::fprintf( stderr, "R2 A2 frames=%llu bad=%lld placeholders=%u\n", (unsigned long long)getMlvFrames( video ),
+                  (long long)mlvBadFrameCount( video ), video->index_placeholder_frames );
+    ASSERT_EQ( (uint64_t)16, getMlvFrames( video ) );
+    ASSERT_EQ( (int64_t)2, mlvBadFrameCount( video ) );
+    ASSERT_EQ( 0, mlvFrameIsKnownBad( video, 1 ) );
+    ASSERT_EQ( (uint32_t)ws.vidfs()[1].frameNumber, video->video_index[1].frame_number );
+    for( uint64_t i = 0; i < 16; ++i )
+    {
+        if( i == 0 || i == 2 )
+        {
+            ASSERT_EQ( 1, mlvFrameIsKnownBad( video, i ) );
+            continue;
+        }
+        uint64_t hash = 0;
+        ASSERT_EQ( 0, corrupt_clip::decodedHash( video, i, &hash ) );
+        ASSERT_EQ( ws.cleanHashes()[i], hash );
+    }
+}
+
+// r2 = pass-2 A3: a frame-number gap of 257 (frame 1's header zeroed and frames 2..15 renumbered +256, with their
+// timestamps moved 256 periods on, so the time gap agrees) is filled with placeholders: every later frame keeps its
+// position (frame j at index j + 256) and its clean hash. On db8dadf2 the bound was 256 and frame 2 landed at index 1.
+TEST(CorruptFramePlayback, R2_A3_AGapOf257KeepsLaterPositions)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    const uint32_t shift = 256;
+    const std::string path = ws.buildCustom( "C5_gap257",
+        [shift]( std::vector<uint8_t> *b, const std::vector<corrupt_clip::VidfLoc> &v )
+        {
+            const uint64_t period = v[2].timestamp - v[1].timestamp;
+            std::memset( b->data() + v[1].block, 0, 16 );
+            for( size_t j = 2; j < v.size(); ++j )
+            {
+                corrupt_clip::wr32( b, v[j].block + 16, v[j].frameNumber + shift );
+                corrupt_clip::wr64( b, v[j].block + 8, v[j].timestamp + (uint64_t)shift * period );
+            }
+        } );
+    ASSERT_TRUE( !path.empty() );
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE( openDamaged( &fixture, path ) );
+    mlvObject_t *video = fixture.video();
+    std::fprintf( stderr, "R2 A3 frames=%llu placeholders=%u bad=%lld\n", (unsigned long long)getMlvFrames( video ),
+                  video->index_placeholder_frames, (long long)mlvBadFrameCount( video ) );
+    ASSERT_EQ( (uint64_t)( 16 + shift ), getMlvFrames( video ) );
+    ASSERT_EQ( (uint32_t)( shift + 1 ), video->index_placeholder_frames );
+    ASSERT_EQ( (int64_t)( shift + 1 ), mlvBadFrameCount( video ) );
+    for( uint64_t j = 0; j < 16; ++j )
+    {
+        if( j == 1 ) continue;
+        const uint64_t at = j == 0 ? 0 : j + shift;
+        ASSERT_EQ( 0, mlvFrameIsKnownBad( video, at ) );
+        ASSERT_EQ( (uint32_t)( ws.vidfs()[j].frameNumber + ( j == 0 ? 0 : shift ) ), video->video_index[at].frame_number );
+        uint64_t hash = 0;
+        ASSERT_EQ( 0, corrupt_clip::decodedHash( video, at, &hash ) );
+        ASSERT_EQ( ws.cleanHashes()[j], hash );
+    }
+    for( uint64_t at = 1; at <= shift + 1; ++at ) ASSERT_EQ( 1, mlvFrameIsKnownBad( video, at ) );
+}
+
+// r2 = pass-2 A4: when the walk's resync cannot allocate its window (mode 1) or its read fails (mode 2), the open fails
+// with MLV_ERR_IO and writes no MAPP (a shortened index is never kept or saved). The same clip opens with every frame
+// once the fault is gone, so the failure was the fault's, not the clip's.
+TEST(CorruptFramePlayback, R2_A4_ResyncAllocOrReadFailureFailsTheOpenAndWritesNoMapp)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    struct Restore
+    {
+        ~Restore() { mlvSetResyncFailureForTesting( 0 ); }
+    } restore;
+    const int modes[] = { 1, 2 };
+    for( int mode : modes )
+    {
+        const std::string clip = ws.buildMany( Damage::C5_HeaderZeroed, { 6 }, mode == 1 ? "C5_a4_alloc" : "C5_a4_read" );
+        ASSERT_TRUE( !clip.empty() );
+        const std::string mapp = Workspace::mappPath( clip );
+        std::remove( mapp.c_str() );
+        char error[256] = { 0 };
+        int code = MLV_ERR_NONE;
+        mlvSetResyncFailureForTesting( mode );
+        mlvObject_t *failed = initMlvObjectWithClip( const_cast<char *>( clip.c_str() ), MLV_OPEN_MAPP, &code, error );
+        mlvSetResyncFailureForTesting( 0 );
+        freeMlvObject( failed );
+        FILE *written = std::fopen( mapp.c_str(), "rb" );
+        const bool mappWritten = written != nullptr;
+        if( written ) std::fclose( written );
+        std::fprintf( stderr, "R2 A4 mode=%d code=%d mapp_written=%d error=%s\n", mode, code, mappWritten ? 1 : 0, error );
+        ASSERT_EQ( (int)MLV_ERR_IO, code );
+        ASSERT_TRUE( !mappWritten );
+
+        int cleanCode = MLV_ERR_NONE;
+        mlvObject_t *opened = initMlvObjectWithClip( const_cast<char *>( clip.c_str() ), MLV_OPEN_MAPP, &cleanCode, error );
+        const uint64_t frames = getMlvFrames( opened );
+        freeMlvObject( opened );
+        ASSERT_EQ( (int)MLV_ERR_NONE, cleanCode );
+        ASSERT_EQ( (uint64_t)16, frames );
+    }
+}
+
+// r2 = pass-2 A5: a JPEG2K frame whose payload is 36 zero bytes (layout version 0) is a DATA failure: one request marks
+// it BAD, a second request does not decode it, and it resolves to the previous frame. The frame is swapped into frame 6
+// of the open clean clip (videoClass JPEG2K, its index entry and chunk file pointed at a temp file) for those calls.
+TEST(CorruptFramePlayback, R2_A5_Jpeg2kLayoutVersionZeroIsBad)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE( openDamaged( &fixture, ws.cleanPath() ) );
+    mlvObject_t *video = fixture.video();
+    mlvCancelPreviewPrefetch( video );
+    const uint64_t k = 6;
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QByteArray j2kPath = QFile::encodeName( dir.filePath( QStringLiteral( "frame.j2k" ) ) );
+    FILE *file = std::fopen( j2kPath.constData(), "w+b" );
+    ASSERT_TRUE( file != nullptr );
+    const std::vector<uint8_t> lead( sizeof( mlv_vidf_hdr_t ) + 17, 0x5A );
+    const std::vector<uint8_t> payload( 36, 0 );
+    ASSERT_EQ( lead.size(), std::fwrite( lead.data(), 1, lead.size(), file ) );
+    ASSERT_EQ( payload.size(), std::fwrite( payload.data(), 1, payload.size(), file ) );
+    ASSERT_EQ( 0, std::fflush( file ) );
+
+    frame_index_t *entry = &video->video_index[k];
+    const int chunk = (int)entry->chunk_num;
+    FILE *const savedFile = video->file[chunk];
+    const frame_index_t savedEntry = *entry;
+    const uint32_t savedClass = video->MLVI.videoClass;
+    const mlv_vidf_hdr_t savedVidf = video->VIDF;
+    video->file[chunk] = file;
+    entry->block_offset = 0;
+    entry->frame_offset = lead.size();
+    entry->frame_size = (uint32_t)payload.size();
+    video->MLVI.videoClass = ( savedClass & ~(uint32_t)MLV_VIDEO_CLASS_FLAG_LJ92 ) | MLV_VIDEO_CLASS_FLAG_JPEG2K;
+    std::vector<uint16_t> raw( (size_t)video->RAWI.xRes * (size_t)video->RAWI.yRes );
+    mlvResetRawUint16DecodeCountsForTesting( 1 );
+    const int first = getMlvRawFrameUint16Uncached( video, k, raw.data() );
+    const int badAfterFirst = mlvFrameIsKnownBad( video, k );
+    const int second = getMlvRawFrameUint16Uncached( video, k, raw.data() );
+    const uint32_t decodes = mlvRawUint16DecodeCountForTesting( k );
+    mlvResetRawUint16DecodeCountsForTesting( 0 );
+    video->MLVI.videoClass = savedClass;
+    *entry = savedEntry;
+    video->file[chunk] = savedFile;
+    video->VIDF = savedVidf;
+    std::fclose( file );
+    std::fprintf( stderr, "R2 A5 first=%d bad=%d second=%d decodes=%u resolve=%lld count=%lld\n", first, badAfterFirst,
+                  second, (unsigned)decodes, (long long)mlvResolveDisplayFrame( video, k ),
+                  (long long)mlvBadFrameCount( video ) );
+    ASSERT_EQ( 1, first );
+    ASSERT_EQ( 1, badAfterFirst );
+    ASSERT_EQ( 1, second );
+    ASSERT_EQ( (uint32_t)1, decodes );
+    ASSERT_EQ( (int64_t)( k - 1 ), mlvResolveDisplayFrame( video, k ) );
+    ASSERT_EQ( (int64_t)1, mlvBadFrameCount( video ) );
 }

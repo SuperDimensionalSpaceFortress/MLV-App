@@ -281,9 +281,21 @@ public:
         if( stemOverride )
             std::snprintf( stem, sizeof stem, "%s", stemOverride );
         else
-            std::snprintf( stem, sizeof stem, "%s_k%llu", damageName( cls ), (unsigned long long)ks.front() );
+            std::snprintf( stem, sizeof stem, "%s_k%llu", damageName( cls ),
+                           (unsigned long long)( ks.empty() ? 0u : ks.front() ) );   // pass-2 advisory A8
         const std::string out = path( stem );
         if( !writeFile( out, b, length ) ) return std::string();
+        return out;
+    }
+
+    // r2: the clean LJ92 copy with any byte edit `mutate` makes (given the clean VIDF list), written as `stem`.
+    template <typename Mutate>
+    std::string buildCustom( const char *stem, Mutate mutate )
+    {
+        std::vector<uint8_t> b = m_cleanBytes;
+        mutate( &b, m_vidfs );
+        const std::string out = path( stem );
+        if( !writeFile( out, b, b.size() ) ) return std::string();
         return out;
     }
 

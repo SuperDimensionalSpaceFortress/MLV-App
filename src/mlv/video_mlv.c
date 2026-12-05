@@ -3397,11 +3397,36 @@ static int mlv_vidf_continues_recording(FILE * file, uint64_t pos, const mlv_res
     return actual >= expected * 0.75 && actual <= expected * 1.25;
 }
 
+/* r2 (pass-2 A4 row) test hook: the next resync fails as an allocation failure (1) or a read error (2); 0 = off.
+ * One-shot: the failing resync clears it. */
+static int g_mlv_resync_failure_for_testing = 0;
+
+void mlvSetResyncFailureForTesting(int mode)
+{
+#if defined(__GNUC__)
+    __atomic_store_n(&g_mlv_resync_failure_for_testing, mode, __ATOMIC_RELEASE);
+#else
+    g_mlv_resync_failure_for_testing = mode;
+#endif
+}
+
+static int mlv_resync_take_failure_for_testing(void)
+{
+#if defined(__GNUC__)
+    return __atomic_exchange_n(&g_mlv_resync_failure_for_testing, 0, __ATOMIC_ACQ_REL);
+#else
+    const int mode = g_mlv_resync_failure_for_testing;
+    g_mlv_resync_failure_for_testing = 0;
+    return mode;
+#endif
+}
+
 static int mlv_resync_after_damage(FILE * file, uint64_t from, uint64_t file_size, uint64_t * found,
                                    const mlv_resync_context_t * ctx)
 {
     const size_t window = (size_t)4 << 20;
-    uint8_t * buf = (uint8_t *)malloc(window);
+    const int injected_failure = mlv_resync_take_failure_for_testing();
+    uint8_t * buf = injected_failure == 1 ? NULL : (uint8_t *)malloc(window);
     /* r1 pass-2 A4: no buffer or a read error is not "nothing more in the file": -1 fails the open instead of
      * keeping (and a MAPP saving) a silently shortened index. */
     if (!buf) return -1;
@@ -3413,7 +3438,7 @@ static int mlv_resync_after_damage(FILE * file, uint64_t from, uint64_t file_siz
         const size_t want = left < window ? (size_t)left : window;
         file_set_pos(file, base, SEEK_SET);
         const size_t got = fread(buf, 1, want, file);
-        if (got < want && ferror(file))
+        if ((got < want && ferror(file)) || injected_failure == 2)
         {
             clearerr(file);
             free(buf);
@@ -3980,6 +4005,10 @@ static int getMlvRawFrameUint16Direct(mlvObject_t * video, uint64_t frameIndex, 
             usleep(100);   /* PROBING: another reader's first decode of this frame is in flight */
         }
     }
+#else
+    /* r2 G4: without GNU atomics the first-decode claim above is compiled out and racing readers would decode a bad
+     * frame more than once. Every release and DLL build is MinGW gcc or clang; refuse any other compiler. */
+#error "getMlvRawFrameUint16Direct: the frame-health first-decode claim needs GNU atomics (MinGW gcc or clang)"
 #endif
     const int status = getMlvRawFrameUint16DirectStatus(video, frameIndex, unpackedFrame);
     if (status == MLV_RAW_DECODE_DATA_FAILURE) mlvMarkFrameBad(video, frameIndex);

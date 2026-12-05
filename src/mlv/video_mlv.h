@@ -665,6 +665,10 @@ int mlvCopyBadFrames(mlvObject_t * video, uint64_t * out, int capacity);  /* asc
 /* The frame to show for `requested`: itself when not known bad, else the previous good frame, else (a leading bad run)
  * the first good frame after it; -1 when every frame is bad. Registry and index only: it never decodes. */
 int64_t mlvResolveDisplayFrame(mlvObject_t * video, uint64_t requested);
+/* r2 test hooks: a pause (us) at the start of mlvMarkFrameBad (0 = off); the next resync of the open's walk fails as
+ * an allocation failure (1) or a read error (2), one-shot (0 = off). */
+void mlvSetMarkFrameBadDelayForTesting(int microseconds);
+void mlvSetResyncFailureForTesting(int mode);
 
 /* OLD DEPRACTEDFSDJKHJKLAJSKDLJ KLSDJKL AJSD LKSAJDLKSAJDLK DKJS */
 void cache_mlv_frames(mlvObject_t * video);

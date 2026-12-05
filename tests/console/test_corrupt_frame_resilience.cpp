@@ -180,3 +180,57 @@ TEST(CorruptFrameResilience, R10_LogDedup)
     ASSERT_TRUE( dedup.shouldLog( 4 ) );
     ASSERT_TRUE( badFrameLogFields( 4, "decode_failed", 3 ) == QStringLiteral( "frame=4 reason=decode_failed substitute=3" ) );
 }
+
+// r2 (pass-2 A1): the decode worker's step-back over the real registry. A span 4..7 that fails to decode steps back to
+// frame 3; an all-bad clip stops when the resolution stops moving (nothing decoded, so the caller zeroes, never shows
+// stale data); the step bound holds.
+TEST(CorruptFrameResilience, R2_A1_AcquireHeldFrameStepsBackThroughASpan)
+{
+    using namespace BadFramePlaybackPolicy;
+    auto video = makeRegistryVideo( 10 );
+    ASSERT_EQ( 0, mlvFrameHealthInit( video.get() ) );
+    mlvObject_t *v = video.get();
+    const auto resolve = [v]( int64_t r ) -> int64_t { return sourceFrameFor( r, mlvResolveDisplayFrame( v, (uint64_t)r ) ); };
+    std::vector<int64_t> tried;
+    // Frames 4..7 fail (each failure marks the frame, as the core does); everything else decodes.
+    const auto decodeSpan = [&]( int64_t f ) -> bool
+    {
+        tried.push_back( f );
+        if( f >= 4 && f <= 7 )
+        {
+            mlvMarkFrameBad( v, (uint64_t)f );
+            return false;
+        }
+        return true;
+    };
+    int64_t source = -1;
+    ASSERT_TRUE( acquireHeldFrame( 7, resolve, decodeSpan, &source ) );
+    ASSERT_EQ( (int64_t)3, source );
+    ASSERT_EQ( (size_t)5, tried.size() );
+    ASSERT_EQ( (int64_t)4, mlvBadFrameCount( v ) );
+
+    // Every frame fails: the resolution ends at -1 -> the requested frame itself, the loop stops, nothing decoded.
+    auto allBad = makeRegistryVideo( 3 );
+    ASSERT_EQ( 0, mlvFrameHealthInit( allBad.get() ) );
+    mlvObject_t *a = allBad.get();
+    const auto resolveAll = [a]( int64_t r ) -> int64_t { return sourceFrameFor( r, mlvResolveDisplayFrame( a, (uint64_t)r ) ); };
+    int calls = 0;
+    const auto decodeNone = [&]( int64_t f ) -> bool
+    {
+        ++calls;
+        mlvMarkFrameBad( a, (uint64_t)f );
+        return false;
+    };
+    // 2, 1, 0, then -1 falls back to 2 once more (a known-bad frame returns at once in the core), then it stops.
+    ASSERT_FALSE( acquireHeldFrame( 2, resolveAll, decodeNone, &source ) );
+    ASSERT_TRUE( calls <= 4 );
+
+    // The bound: a resolution that always moves is cut at maxSteps + 1 decodes.
+    int64_t next = 100;
+    int boundedCalls = 0;
+    ASSERT_FALSE( acquireHeldFrame( 100, [&]( int64_t ) -> int64_t { return next--; },
+                                    [&]( int64_t ) -> bool { ++boundedCalls; return false; }, &source, 8 ) );
+    ASSERT_EQ( 9, boundedCalls );
+    mlvFrameHealthFree( v );
+    mlvFrameHealthFree( a );
+}
