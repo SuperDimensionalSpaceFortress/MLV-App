@@ -113,6 +113,9 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec) {
     $ps = [powershell]::Create()
     [void]$ps.AddScript($Script.ToString())
     foreach ($a in $ArgList) { [void]$ps.AddArgument($a) }
+    # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r2 (adversary A2 on 9ea78623, sibling): timed from just before the launch, so an answer SEEN later than $Sec (this
+    # process paused after the launch and the handle was already signaled) is a timed-out read, as Invoke-VenueStageNightly.ps1's Invoke-Bounded types it
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     $async = $ps.BeginInvoke()
     if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($Sec))) {
         try { [void]$ps.BeginStop($null, $null) } catch { }
@@ -120,9 +123,18 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec) {
         & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
         return [pscustomobject]@{ ok = $false; timedOut = $true; value = $null; error = "no answer in $Sec s" }
     }
-    try { $v = @($ps.EndInvoke($async)); [pscustomobject]@{ ok = $true; timedOut = $false; value = $(if ($v.Count -gt 0) { $v[0] } else { $null }); error = $null } }
-    catch { [pscustomobject]@{ ok = $false; timedOut = $false; value = $null; error = $_.Exception.Message } }
-    finally { $ps.Dispose() }
+    # r4 (adversary A5 on 21714abc, sibling): the answer (a value or a throw) is TAKEN first and the clock read after it, so an answer first obtained past $Sec
+    # (this process paused between the signal and EndInvoke) is never used
+    # r4 fix iteration 1 (adversary A8 on 45bbdb76): the clock is read in the same block, right after the take and before Dispose, so the cleanup's time is never
+    # charged to an answer taken in time
+    $v = @(); $err = $null; $took = $null
+    try { $v = @($ps.EndInvoke($async)); $took = $clock.Elapsed.TotalSeconds } catch { $err = [string]$_.Exception.Message; $took = $clock.Elapsed.TotalSeconds } finally { $ps.Dispose() }
+    if ($took -gt $Sec) {
+        # the worker is done, so nothing is abandoned; its answer is dropped unused
+        return [pscustomobject]@{ ok = $false; timedOut = $true; value = $null; error = "no answer in $Sec s (one was taken $([Math]::Round($took, 2)) s after the launch, past that bound, and is never acted on)" }
+    }
+    if ($null -ne $err) { return [pscustomobject]@{ ok = $false; timedOut = $false; value = $null; error = $err } }
+    [pscustomobject]@{ ok = $true; timedOut = $false; value = $(if ($v.Count -gt 0) { $v[0] } else { $null }); error = $null }
 }
 
 function Invoke-BoundedChild([string[]]$ArgList, [int]$Sec) {
