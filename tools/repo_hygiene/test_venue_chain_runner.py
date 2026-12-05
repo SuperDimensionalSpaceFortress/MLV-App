@@ -737,7 +737,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
         self.assertIn("Bound b = new Bound(timeoutMs, notAfterTicks);", read)
-        self.assertRegex(read, r"fs\.CopyTo\(ms\);\s*b\.Check\(", "an answer after the bound is not given up")
+        self.assertRegex(read, r"ms\.Write\(buf, 0, n\);\s*\}\s*b\.Check\(", "an answer after the bound is not given up")
         self.assertIn("b.WaitFor(t)", read)
         collect = text[text.index("public static int CollectWithin("):]
         self.assertIn("Bound cutoff = new Bound(timeoutMs, notAfterTicks);", collect)
@@ -781,6 +781,45 @@ class VenueChainRunnerTests(unittest.TestCase):
         fn = text[text.index("function Get-VenueChainOutputRefusal"):text.index("function Write-VenueChainOutput")]
         self.assertIn("TryGetValue", fn)
         self.assertNotIn("for ($j = 0; $j -lt @($op).Count; $j++) {\n            if ([string]::Equals", fn)
+
+    def test_r4_p6_a7_no_listing_step_or_buffer_read_starts_after_the_bound(self) -> None:
+        """adversary pass 6 A7 (a5eb9774): the census checked its bound in the loop BODY only, so the foreach's lazy MoveNext (which lists, and with AllDirectories walks a run of
+        empty folders before it yields) and the read's multi-buffer CopyTo could start I/O after the bound. Structural row (a stall inside one advance cannot be scheduled from a
+        test): every listing goes through Guarded (bound checked before the listing opens and before every advance), the recursive walk checks it before every descent, and the
+        spec read checks it before every buffer read."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        # the C# source only, with its // comments taken out (a comment may name what the code no longer calls)
+        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        for bare in ("Directory.EnumerateFiles(", ".CopyTo(", "SearchOption.AllDirectories"):
+            self.assertNotIn(bare, native, f"an unguarded {bare} remains")
+        self.assertRegex(native, r"Guarded<T>\(Func<IEnumerable<T>> open, Bound cutoff, string why\) \{\s*cutoff\.Check\(why\);\s*using \(IEnumerator<T> en = open\(\)\.GetEnumerator\(\)\) \{\s*"
+                                 r"while \(true\) \{\s*cutoff\.Check\(why\);\s*if \(!en\.MoveNext\(\)\)")
+        self.assertIn("fse.ShouldRecursePredicate = (ref FileSystemEntry en) => { cutoff.Check(why); return true; };", native)
+        self.assertIn("AttributesToSkip = 0, IgnoreInaccessible = false", native)
+        self.assertRegex(native, r"while \(true\) \{\s*b\.Check\([^)]*\);\s*int n = fs\.Read\(buf, 0, buf\.Length\);")
+        collect = native[native.index("public static int CollectWithin("):]
+        self.assertEqual(collect.count("FilesUnder(e, cutoff, why)") + collect.count("FilesUnder(d, cutoff, why)"), 2)
+        self.assertIn("Guarded<string>(() => Directory.EnumerateFileSystemEntries(top), cutoff, why)", collect)
+
+    def test_r4_p6_a7_the_guarded_walk_still_finds_every_file_under_a_deep_folder(self) -> None:
+        """r4 (A7 fix) behaviour: the guarded recursive walk lists what Directory.EnumerateFiles(AllDirectories) listed -- a spec hard-linked three folders down, under a
+        hidden + system subfolder, is still the chain output; a deep tree with no spec in it is OK; a spec read larger than one buffer keeps every byte."""
+        spec = self.case / "spec-a7.json"
+        spec.write_text(json.dumps(VALID_SPEC) + " " * 200000, encoding="utf-8")   # > 2 x 81920: several buffer reads
+        deep = self.case / "deep-a7"
+        hidden = deep / "a" / "h"
+        (hidden / "c").mkdir(parents=True)
+        (deep / "empty1" / "empty2").mkdir(parents=True)
+        subprocess.run(["attrib", "+h", "+s", str(hidden)], check=True, capture_output=True)
+        os.link(spec, hidden / "c" / "x.bin")
+        res = self.preflight(f"$c = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputDeepDirs @('{deep}') -BoundSec 30; $r = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30; "
+                             "@{ state = $c.state; reason = $c.reason; read = $r.state; n = $r.bytes.Length } | ConvertTo-Json -Compress")
+        self.assertEqual(res["state"], "REFUSED", res)
+        self.assertIn("x.bin", res["reason"])
+        self.assertEqual((res["read"], res["n"]), ("OK", spec.stat().st_size))
+        (hidden / "c" / "x.bin").unlink()
+        res = self.preflight(f"Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputDeepDirs @('{deep}') -BoundSec 30 | Select-Object state | ConvertTo-Json -Compress")
+        self.assertEqual(res["state"], "OK")
 
     def test_r2_p2_a1_names_the_chain_never_writes_are_not_outputs(self) -> None:
         """r2 adversary pass 2 A1: every pattern applied to every folder, so a spec hard-linked to <RunDir>\\chain.log while -ChainLog is elsewhere, to <SheetCopyDir>\\gate.log, or to

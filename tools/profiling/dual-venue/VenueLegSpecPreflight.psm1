@@ -29,6 +29,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
+using System.IO.Enumeration;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -58,7 +59,14 @@ public static class VenueLegSpecNative {
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
                 string key = HandleKey(fs.SafeFileHandle, path);
                 MemoryStream ms = new MemoryStream();
-                fs.CopyTo(ms);
+                // r4 (adversary pass 6 A7): CopyTo could issue further reads after the bound; the bound is checked before EVERY buffer read
+                byte[] buf = new byte[81920];
+                while (true) {
+                    b.Check("the read reached its bound");
+                    int n = fs.Read(buf, 0, buf.Length);
+                    if (n <= 0) { break; }
+                    ms.Write(buf, 0, n);
+                }
                 b.Check("the read answered after its bound");
                 return new object[] { ms.ToArray(), key };
             }
@@ -110,6 +118,29 @@ public static class VenueLegSpecNative {
         string key;
         try { key = Identity(f); } catch (Exception e) { if (Gone(e)) { return; } throw; }
         op.Add(f); ok.Add(key);
+    }
+    // r4 (adversary pass 6 A7): a lazy listing does its I/O inside MoveNext, and constructing it already opens the folder, so a check in the loop BODY let one more listing step
+    // start after the bound. Guarded checks the bound before the listing is opened and before EVERY advance, so no listing step starts after it.
+    static IEnumerable<T> Guarded<T>(Func<IEnumerable<T>> open, Bound cutoff, string why) {
+        cutoff.Check(why);
+        using (IEnumerator<T> en = open().GetEnumerator()) {
+            while (true) {
+                cutoff.Check(why);
+                if (!en.MoveNext()) { yield break; }
+                yield return en.Current;
+            }
+        }
+    }
+    // Every file under root, recursively (as Directory.EnumerateFiles(root, "*", AllDirectories) listed them: no attribute skipped, a junction followed, a subfolder that vanished
+    // between its listing and its descent skipped, an unreadable one an error), but ONE advance can no longer walk a run of folders: the bound is checked before every descent.
+    static IEnumerable<string> FilesUnder(string root, Bound cutoff, string why) {
+        return Guarded<string>(() => {
+            FileSystemEnumerable<string> fse = new FileSystemEnumerable<string>(root, (ref FileSystemEntry en) => en.ToSpecifiedFullPath(),
+                new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0, IgnoreInaccessible = false });
+            fse.ShouldIncludePredicate = (ref FileSystemEntry en) => !en.IsDirectory;
+            fse.ShouldRecursePredicate = (ref FileSystemEntry en) => { cutoff.Check(why); return true; };
+            return fse;
+        }, cutoff, why);
     }
     // r2 adversary A1 (r1 pass 3 A3): a chain-owned write opens the file FIRST, then compares the OPEN handle's identity with the judged specs' identities, and only then writes
     // (append, or truncate-and-write). A name that became a link to a spec after the census is refused on the handle it would write through: no byte of the spec changes.
@@ -179,17 +210,18 @@ public static class VenueLegSpecNative {
             for (int i = 0; i < topDirs.Length; i++) {
                 cutoff.Check(why);
                 if (!DirPresent(topDirs[i])) { continue; }
-                foreach (string e in Directory.EnumerateFileSystemEntries(topDirs[i])) {
+                string top = topDirs[i];
+                foreach (string e in Guarded<string>(() => Directory.EnumerateFileSystemEntries(top), cutoff, why)) {
                     cutoff.Check(why);
                     if (!Regex.IsMatch(Path.GetFileName(e), topPatterns[i], RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) { continue; }
-                    if (DirPresent(e)) { foreach (string f in Directory.EnumerateFiles(e, "*", SearchOption.AllDirectories)) { AddOutput(op, ok, f, cutoff); } }
+                    if (DirPresent(e)) { foreach (string f in FilesUnder(e, cutoff, why)) { AddOutput(op, ok, f, cutoff); } }
                     else { AddOutput(op, ok, e, cutoff); }
                 }
             }
             foreach (string d in deepDirs) {
                 cutoff.Check(why);
                 if (!DirPresent(d)) { continue; }
-                foreach (string f in Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories)) { AddOutput(op, ok, f, cutoff); }
+                foreach (string f in FilesUnder(d, cutoff, why)) { AddOutput(op, ok, f, cutoff); }
             }
             cutoff.Check("the identity pass answered after its bound");
             return new string[][] { sk.ToArray(), op.ToArray(), ok.ToArray() };
