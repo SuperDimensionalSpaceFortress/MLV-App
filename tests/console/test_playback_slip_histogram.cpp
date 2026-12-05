@@ -7,6 +7,7 @@
 
 #include <QFile>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QString>
 #include <QTextStream>
 
@@ -2693,6 +2694,204 @@ TEST(PlaybackSlipHistogram, NoLaterWriteOverwritesTheTextureAllocatedFlag)
     ASSERT_EQ( 1, count( mainWindow,
         "            readyFrame.stageTimingTelemetry.insert(\n"
         "                QStringLiteral(\"gpu_playback_recon_texture_present_setup_texture_allocated\"), st.texture_allocated );\n" ) );
+}
+
+// r9 (CoS G12, ACK 7443833092; r8 adversary pass 14 A1): the pins above count field mentions, so a whole-object write of
+// the setup timing ("setupTiming = GpuPresentSetupTiming();", "m_lastPresentSetupTiming = {};", "*setupTiming = ...")
+// placed after a guarded set left every one of them passing, and a fresh allocation would then read back as startup.
+// The scan below pins the presenter resets by POSITION instead.
+namespace
+{
+// The source with every comment and the inside of every string or character literal replaced by spaces (newlines and
+// quotes kept): offsets and line numbers still match the file, and a comment or a log text that names a write is never
+// read as one.
+QString blankCommentsAndLiterals( const QString &source )
+{
+    QString out = source;
+    enum class St { Code, Line, Block, Str, Chr } st = St::Code;
+    const QChar slash( QLatin1Char( '/' ) ), star( QLatin1Char( '*' ) ), space( QLatin1Char( ' ' ) );
+    const QChar newline( QLatin1Char( '\n' ) ), dquote( QLatin1Char( '"' ) ), squote( QLatin1Char( '\'' ) );
+    for( int i = 0; i < out.size(); ++i )
+    {
+        const QChar c = out.at( i );
+        const QChar n = i + 1 < out.size() ? out.at( i + 1 ) : QChar();
+        switch( st )
+        {
+        case St::Code:
+            if( c == slash && n == slash ) { st = St::Line; out[i] = space; }
+            else if( c == slash && n == star ) { st = St::Block; out[i] = space; out[i + 1] = space; ++i; }
+            else if( c == dquote ) st = St::Str;
+            else if( c == squote ) st = St::Chr;
+            break;
+        case St::Line:
+            if( c == newline ) st = St::Code;
+            else out[i] = space;
+            break;
+        case St::Block:
+            if( c == star && n == slash ) { out[i] = space; out[i + 1] = space; ++i; st = St::Code; }
+            else if( c != newline ) out[i] = space;
+            break;
+        case St::Str:
+        case St::Chr:
+            if( c == ( st == St::Str ? dquote : squote ) ) st = St::Code;
+            else if( c != newline ) out[i] = space;
+            if( c == QLatin1Char( '\\' ) && i + 1 < out.size() && n != newline ) { out[i + 1] = space; ++i; }
+            break;
+        }
+    }
+    return out;
+}
+
+int lineAt( const QString &source, int offset )
+{
+    return static_cast<int>( source.left( offset ).count( QLatin1Char( '\n' ) ) ) + 1;
+}
+
+struct SetupTimingScan
+{
+    std::vector<int> bindings;   // offset of each "GpuPresentSetupTiming &setupTiming = m_lastPresentSetupTiming;"
+    std::vector<int> writes;     // offset of each whole-object write of the setup timing (any form, anywhere in the file)
+    std::string afterBinding;    // "binding <line> write <line>;" for a write after a binding, inside its function
+    std::string bulkWrites;      // "line <n>;" for a memset/memcpy/memmove/swap/exchange that names the setup timing
+};
+
+// A whole-object write is "<name> =" (not "==") where <name> is setupTiming or m_lastPresentSetupTiming, reached directly,
+// through "*", or through a member chain ("viewport->m_lastPresentSetupTiming", "a.b->setupTiming"). A field write
+// ("setupTiming.texture_allocated = true;", "setupTiming->lut_ms = ...") is not one. The binding itself is excluded.
+// A function ends at its first column-0 "}" (the presenter files' function style).
+SetupTimingScan scanSetupTimingWrites( const QString &file )
+{
+    const QString source = blankCommentsAndLiterals( file );
+    SetupTimingScan scan;
+    static const QRegularExpression binding( QStringLiteral(
+        "GpuPresentSetupTiming\\s*&\\s*setupTiming\\s*=\\s*m_lastPresentSetupTiming\\s*;" ) );
+    static const QRegularExpression write( QStringLiteral(
+        "(?<![\\w&])(?:\\*\\s*)?(?:\\w+\\s*(?:->|\\.)\\s*)*(?:m_lastPresentSetupTiming|setupTiming)\\s*=(?!=)" ) );
+    static const QRegularExpression bulk( QStringLiteral(
+        "\\b(?:memset|memcpy|memmove|swap|exchange)\\s*\\([^;]*\\b(?:m_lastPresentSetupTiming|setupTiming)\\b" ) );
+    std::vector<int> bindingEnds;
+    for( auto it = binding.globalMatch( source ); it.hasNext(); )
+    {
+        const QRegularExpressionMatch m = it.next();
+        scan.bindings.push_back( static_cast<int>( m.capturedStart() ) );
+        bindingEnds.push_back( static_cast<int>( m.capturedEnd() ) );
+    }
+    for( auto it = write.globalMatch( source ); it.hasNext(); )
+    {
+        const int at = static_cast<int>( it.next().capturedStart() );
+        bool inBinding = false;
+        for( size_t k = 0; k < scan.bindings.size(); ++k )
+            inBinding = inBinding || ( at >= scan.bindings[k] && at < bindingEnds[k] );
+        if( !inBinding ) scan.writes.push_back( at );
+    }
+    for( size_t k = 0; k < scan.bindings.size(); ++k )
+    {
+        const int end = static_cast<int>( source.indexOf( QStringLiteral( "\n}" ), bindingEnds[k] ) );
+        for( const int at : scan.writes )
+            if( at >= bindingEnds[k] && ( end < 0 || at < end ) )
+                scan.afterBinding += "binding " + std::to_string( lineAt( source, scan.bindings[k] ) ) + " write "
+                                   + std::to_string( lineAt( source, at ) ) + ";";
+    }
+    for( auto it = bulk.globalMatch( source ); it.hasNext(); )
+        scan.bulkWrites += "line " + std::to_string( lineAt( source, static_cast<int>( it.next().capturedStart() ) ) ) + ";";
+    return scan;
+}
+} // namespace
+
+// The scan must see each write form and must not see a field write, a comparison, the binding or a comment.
+TEST(PlaybackSlipHistogram, TheSetupTimingWriteScanSeesEveryWholeObjectWriteForm)
+{
+    const QString head = QStringLiteral(
+        "bool P::present()\n"
+        "{\n"
+        "    m_lastPresentSetupTiming = GpuPresentSetupTiming();\n"
+        "    GpuPresentSetupTiming &setupTiming = m_lastPresentSetupTiming;\n"
+        "    setupTiming.texture_allocated = true;\n"
+        "    if ( setupTiming == other ) return false;\n"
+        "    // setupTiming = GpuPresentSetupTiming(); (a comment)\n"
+        "    /* m_lastPresentSetupTiming = {}; */ log(\"setupTiming = x\");\n" );
+    const QString tail = QStringLiteral( "    return true;\n}\n\nvoid P::other()\n{\n    setupTiming = {};\n}\n" );
+    const SetupTimingScan clean = scanSetupTimingWrites( head + tail );
+    ASSERT_EQ( 1, static_cast<int>( clean.bindings.size() ) );
+    ASSERT_EQ( 2, static_cast<int>( clean.writes.size() ) );   // the reset before the binding and other()'s write
+    ASSERT_EQ( std::string(), clean.afterBinding );            // other() is a different function
+    const char *forms[] = {
+        "    setupTiming = GpuPresentSetupTiming();\n",
+        "    setupTiming = {};\n",
+        "    setupTiming=GpuPresentSetupTiming{};\n",
+        "    m_lastPresentSetupTiming = GpuPresentSetupTiming();\n",
+        "    this->m_lastPresentSetupTiming = {};\n",
+        "    if ( x ) { y(); setupTiming = fresh; }\n",
+    };
+    for( const char *form : forms )
+    {
+        const SetupTimingScan s = scanSetupTimingWrites( head + QString::fromLatin1( form ) + tail );
+        ASSERT_EQ( std::string( "binding 4 write 9;" ), s.afterBinding );
+    }
+    const SetupTimingScan bulk = scanSetupTimingWrites(
+        head + QStringLiteral( "    std::memset( &setupTiming, 0, sizeof setupTiming );\n" ) + tail );
+    ASSERT_EQ( std::string( "line 9;" ), bulk.bulkWrites );
+}
+
+// The presenters: the viewport has exactly 2 whole-object writes (the reset in each static entry point, before it
+// forwards to the member that binds) and the window has exactly 1 (before its binding, in the same function). Any other
+// whole-object write anywhere in the file fails the counts (a lambda defined before the binding but run after it, or a
+// "*setupTiming = ..." in a helper given &setupTiming), and the scan names a write after a binding by its line.
+TEST(PlaybackSlipHistogram, NoWholeSetupTimingWriteFollowsItsPresenterBinding)
+{
+    const auto read = []( const char *path ) -> QString
+    {
+        QFile file( repo_file_path( QString::fromLatin1( path ) ) );
+        if( !file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+        return QTextStream( &file ).readAll();
+    };
+    const QString window = read( "platform/qt/GpuDisplayWindow.cpp" );
+    const QString viewport = read( "platform/qt/GpuDisplayViewport.cpp" );
+    ASSERT_FALSE( window.isEmpty() );
+    ASSERT_FALSE( viewport.isEmpty() );
+    const SetupTimingScan v = scanSetupTimingWrites( viewport );
+    const SetupTimingScan w = scanSetupTimingWrites( window );
+    // one assertion for both presenters, so a failure names every offending line in both files
+    ASSERT_EQ( std::string( "viewport[] window[]" ), "viewport[" + v.afterBinding + "] window[" + w.afterBinding + "]" );
+    ASSERT_EQ( std::string( "viewport[] window[]" ), "viewport[" + v.bulkWrites + "] window[" + w.bulkWrites + "]" );
+    ASSERT_EQ( 2, static_cast<int>( v.bindings.size() ) );
+    ASSERT_EQ( 1, static_cast<int>( w.bindings.size() ) );
+    ASSERT_EQ( 2, static_cast<int>( v.writes.size() ) );
+    ASSERT_EQ( 1, static_cast<int>( w.writes.size() ) );
+
+    // the viewport: entry point k resets, then forwards to the member that holds binding k
+    const auto endOf = []( const QString &source, int from ) { return static_cast<int>( source.indexOf( QStringLiteral( "\n}" ), from ) ); };
+    const QString viewportReset = QStringLiteral( "viewport->m_lastPresentSetupTiming = GpuPresentSetupTiming();" );
+    const char *entries[] = { "bool GpuDisplayViewport::presentGpuPlaybackReconTexture(\n",
+                              "bool GpuDisplayViewport::presentGpuPlaybackReconAmazePostWbTexture(\n" };
+    const char *forwards[] = { "return viewport->setPresentedGpuPlaybackReconTexture(",
+                               "return viewport->setPresentedGpuPlaybackReconAmazePostWbTexture(" };
+    const char *members[] = { "bool GpuDisplayViewport::setPresentedGpuPlaybackReconTexture(\n",
+                              "bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(\n" };
+    const char *calls[] = { "->setPresentedGpuPlaybackReconTexture(", "->setPresentedGpuPlaybackReconAmazePostWbTexture(" };
+    for( int k = 0; k < 2; ++k )
+    {
+        const int entry = static_cast<int>( viewport.indexOf( QString::fromLatin1( entries[k] ) ) );
+        ASSERT_TRUE( entry > 0 );
+        const int reset = v.writes[static_cast<size_t>( k )];
+        ASSERT_TRUE( viewport.mid( reset, viewportReset.size() ) == viewportReset );
+        const int forward = static_cast<int>( viewport.indexOf( QString::fromLatin1( forwards[k] ), entry ) );
+        ASSERT_TRUE( entry < reset && reset < forward && forward < endOf( viewport, entry ) );
+        // the member is called from this entry point only, and binding k sits inside it
+        ASSERT_EQ( 1, static_cast<int>( viewport.count( QString::fromLatin1( calls[k] ) ) ) );
+        const int member = static_cast<int>( viewport.indexOf( QString::fromLatin1( members[k] ) ) );
+        const int bound = v.bindings[static_cast<size_t>( k )];
+        ASSERT_TRUE( member > 0 && member < bound && bound < endOf( viewport, member ) );
+    }
+
+    // the window: the one reset, in the binding's own function, before the binding
+    const QString windowReset = QStringLiteral( "m_lastPresentSetupTiming = GpuPresentSetupTiming();" );
+    const int wReset = w.writes[0];
+    const int wBound = w.bindings[0];
+    ASSERT_TRUE( window.mid( wReset, windowReset.size() ) == windowReset );
+    const int wMember = static_cast<int>( window.indexOf(
+        QStringLiteral( "bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(\n" ) ) );
+    ASSERT_TRUE( wMember > 0 && wMember < wReset && wReset < wBound && wBound < endOf( window, wMember ) );
 }
 
 // r5 iteration 1 (r5 adversary pass 11 A2, the pass's own input): frame 0 is a reported pre-allocation refusal (total 0,
