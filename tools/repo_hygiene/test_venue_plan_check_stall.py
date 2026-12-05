@@ -880,6 +880,80 @@ class PlanCheckStallTests(unittest.TestCase):
             "'HUGE=' + $a")
         self.assertIn("HUGE=REFUSED VENUE_BOUNDED_READ_USAGE", out, out)
 
+    # ---- r9 fix iteration 1 (pass 19, adversary-6c7f510e.json A1-A6), RED on 6c7f510e (plus only the seam lines) ----
+
+    def test_r9_p19_a1_no_child_is_created_after_the_end(self) -> None:
+        # A1, its input: the warmed job path, end 2 s, stall 1 s, a 3 s pause after the end is fixed and before the start. The not-in-time check now precedes the CREATION
+        # (the runner's start gate, which runs right after CreateProcessW, leaves a marker): nothing is created. RED on 6c7f510e: created suspended, only its resume refused.
+        marker = self.case / "created-p19-a1.marker"
+        out = self.direct("Say READY; Say END 0", 1, "2", 2,
+                          seams=self.JOB_SEAMS + f"$script:VenueTestPreBeginDelayMs = 3000; & $script:VenueDvRunner {{ $script:DvStartGate = [scriptblock]::Create(\"[IO.File]::WriteAllText({q(marker)}, 'x')\") }}",
+                          tail=f"$jr = & (Get-Module VenueChain) {{ $script:JobReadyForTest }}\n'JOB=' + $jr + ' ANSWERED=' + $r.answered + ' CREATED=' + (Test-Path -LiteralPath {q(marker)}) + "
+                               "' PROOF=' + $r.killProof + ' ERR=' + $r.error")
+        self.assertIn("JOB=True ANSWERED=False CREATED=False PROOF=none ERR=no time is left before the hash's end to start it", out, out)
+
+    def test_r9_p19_a2_a_line_buffered_behind_a_pending_read_is_judged_before_any_expiry(self) -> None:
+        # A2, scaled: start bound 3 s (stall 2 s + 1 s), the child sends READY, a READ and END at once and exits 0; the waiter is away 5 s and its first drain sees no line
+        # (VenueTestDrainBlindOnce: the async read still pending across a poll). The child has exited, so its output is drained to its end before any expiry is judged:
+        # the healthy hash answers. RED on 6c7f510e: the empty drain read the start bound as expired ('did not start').
+        out = self.direct("Say READY; Say FILE 'packageZip z.zip'; Say READ 4099; Say READ 0; Say END 0; exit 0", 2, "30", 30,
+                          seams="$script:VenueArtifactChildStartSec = 1.0; $script:VenueTestPreWaitDelayMs = 5000; $script:VenueTestDrainBlindOnce = $true",
+                          tail="'ANSWERED=' + $r.answered + ' ERR=' + $r.error")
+        self.assertIn("ANSWERED=True ERR=", out, out)
+
+    def test_r9_p19_a3_a_line_delivered_after_its_interval_stops_the_child_before_its_next_read(self) -> None:
+        # A3, scaled (60 s -> 1 s): the real child is parked 0.9 s before its first read (so that READ is stamped near the end of its interval), then 0.3 s between the
+        # READ's stamp and its write, so the line is delivered past its interval while the stamp is not. The child measures that delivery against the interval the line
+        # was due in, finds it expired, and issues no further read: one ':read' in the open log, and a HALT naming the late delivery. RED on 6c7f510e: the child adopted
+        # the early stamp (its next check saw 0.3 s) and read on.
+        art = self.case / "pkg.zip"
+        art.write_bytes(bytes(i % 251 for i in range(3 * 1048576 + 5)))
+        log = self.case / "open-p19-a3.log"
+        p = self.run_child({"items": [{"label": "packageZip", "name": "pkg.zip", "path": str(art), "sha": "0" * 64, "floor": True}], "endTs": 10**18,
+                            "stallTicks": 10000000, "minTicks": 0, "startDelayMs": 0, "chunkDelayMs": 0, "openLogPath": str(log), "parkFile": "packageZip",
+                            "parkNth": 3, "parkMs": 900, "parkLateMs": 0, "sayParkKind": "READ", "sayParkMs": 300})
+        reads = [l for l in log.read_text(encoding="utf-8").splitlines() if l.endswith(":read")] if log.exists() else []
+        self.assertEqual(len(reads), 1, p.stdout)
+        self.assertRegex(p.stdout, r"(?m)^\d+ HALT late \d+ \d+$")
+        self.assertNotRegex(p.stdout, r"(?m)^\d+ END ")
+
+    def test_r9_p19_a3_the_waiter_reads_a_late_delivery_halt_as_the_stall(self) -> None:
+        # A3, the waiter's side: a child whose FILE line is stamped in time but whose own delivery check found it late sends 'HALT late <prev stamp> <delivered>'. The
+        # waiter verifies it against the stamp it accepted and the same integers, so the child's stop and the waiter's verdict agree: the stall, naming the file.
+        out = self.direct("$t = [Diagnostics.Stopwatch]::GetTimestamp(); Say READY '' $t; $u = $t + [long]$req.stallTicks - 5; Say FILE 'exe a.exe' $u; "
+                          "$d = $t + [long]$req.stallTicks + 7; while ([Diagnostics.Stopwatch]::GetTimestamp() -le $d) { [Threading.Thread]::Sleep(5) }; Say HALT ('late ' + $t + ' ' + $d); "
+                          "[Threading.Thread]::Sleep(500)", 1, "30", 30,
+                          tail="'STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] ERR=' + $r.error")
+        self.assertIn("STALLED=True ON=[exe a.exe] ERR=", out, out)
+
+    def test_r9_p19_a4_a_kill_that_returns_after_five_seconds_is_unconfirmed(self) -> None:
+        # A4, its input (tree proof): the verdict, then Kill returns 5.3 s later (VenueTestKillDelayMs). The confirmation is bounded 5 s from the verdict, so a later
+        # proof confirms nothing and the result is the unconfirmed refusal; the finally's repeat grants no second wait. RED on 6c7f510e: confirmed at 5.3 s.
+        out = self.direct("Say READY; Say FILE 'exe a.exe'; [Threading.Thread]::Sleep(60000)", 1, "30", 30, seams="$script:VenueTestKillDelayMs = 5300",
+                          tail=f"'KILLED=' + $r.killConfirmed + ' SEC=' + $clock.Elapsed.TotalSeconds.ToString('0.000', {SEC}) + ' ERR=' + $r.error")
+        m = re.search(r"KILLED=False SEC=([0-9.]+) ERR=the hash child's process tree could not be confirmed gone within 5 s", out)
+        self.assertIsNotNone(m, out)
+        self.assertLess(float(m.group(1)), 12.0, out)
+
+    def test_r9_p19_a5_the_callers_refusal_carries_an_unconfirmed_kill(self) -> None:
+        # A5, its input: a valid plan, the child created suspended and its job assignment refused. Get-VenueStagedBuildManifest's refusal (the text the lease batch prints)
+        # and its result carry the kill's proof. RED on 6c7f510e: the 'unproven' result was dropped by the caller.
+        share = self.stage("p19-a5", zip_mib=1)
+        out = self.manifest(share, "-TimeoutSec 30 -ArtifactTimeoutSec 120 -ArtifactStallSec 5",
+                            "& (Get-Module VenueChain) { " + self.JOB_SEAMS + "& $script:VenueDvRunner { $script:DvNativeFault['AssignProcessToJobObject'] = $false; "
+                            "$script:DvNativeSkipCall['AssignProcessToJobObject'] = $true } }\n",
+                            "'STATE=' + $r.state + ' KC=' + $r.artifactKillConfirmed + ' KP=' + $r.artifactKillProof + ' ERR=' + $r.error")
+        self.assertIn("STATE=UNREACHABLE KC=False KP=unproven ERR=", out, out)
+        self.assertIn("the hash child's kill is unconfirmed (killProof=unproven)", out, out)
+
+    def test_r9_p19_a6_an_eof_seen_after_the_end_is_the_end(self) -> None:
+        # A6, scaled: end 2 s, stall 30 s; the child's last line is in time, it exits 3 without END after the end, and the waiter first looks at 4 s. The end came first:
+        # the refusal is the end's, never a partial result. RED on 6c7f510e: 'ended without its END line'.
+        out = self.direct("Say READY; Say FILE 'exe a.exe'; while ([Diagnostics.Stopwatch]::GetTimestamp() -le [long]$req.endTs) { [Threading.Thread]::Sleep(20) }; exit 3",
+                          30, "$clock.Elapsed.TotalSeconds + 2.0", 10, seams="$script:VenueTestPreWaitDelayMs = 4000",
+                          tail="'ANSWERED=' + $r.answered + ' ERR=' + $r.error")
+        self.assertIn("ANSWERED=False ERR=no answer in ", out, out)
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()

@@ -12,6 +12,7 @@ operation starts:
   READ <n>             a read of that file returned n bytes (0 = its end)
   LINE <typed>         a typed result: MISSING:<label>:<name>, MISMATCH:<label>:<name>:<sha256>, NOTIME:<label>:<name>
   HALT                 the child stopped itself: its last line is older than the deadline, or the end passed (no further lookup, open or read is issued)
+  HALT late <s> <d>    (r9) the same, because a line was DELIVERED at tick d, past the interval that began at the accepted stamp s (d > s + stallTicks)
   FAIL <message>       the hash failed (an exception: a sharing violation, a share error)
   END <n>              the hash finished; n = the number of LINE lines before it
 The waiter is the only judge, by the ticks; HALT is the child's own reading of the SAME integers (stallTicks, endTs), so it never contradicts the waiter.
@@ -54,12 +55,27 @@ $minTicks = [long]$req.minTicks
 $script:last = [long]0
 $script:typedN = 0
 $script:parkSeen = 0
+$script:late = $null
 
 function Say([string]$Kind, [string]$Payload = '') {
     # the event's tick, then the line (flushed): the waiter judges the interval this line closes by this tick
     $ts = [Diagnostics.Stopwatch]::GetTimestamp()
+    # test-only (r9 fix iteration 1, adversary-6c7f510e.json A3): once, the first line of kind sayParkKind parks sayParkMs between its stamp and its write (production: none)
+    if ([string]$req.sayParkKind -and $Kind -ceq [string]$req.sayParkKind -and -not $script:sayParked) { $script:sayParked = $true; [Threading.Thread]::Sleep([int]$req.sayParkMs) }
     $out.WriteLine($(if ($Payload) { [string]$ts + ' ' + $Kind + ' ' + $Payload } else { [string]$ts + ' ' + $Kind }))
+    # r9 fix iteration 1 (adversary-6c7f510e.json A3): the line is DELIVERED once its write (flushed) returned; a counter read now is that instant. A line stamped inside its
+    # interval but delivered after it (the child paused between its stamp and its write, or blocked on a full pipe) may already have been judged a stall by the waiter (no
+    # line delivered by the interval's end), so the child takes that delivery as its own stall: it records it and issues no further lookup, open or read (Check halts),
+    # and its HALT names it ('late <the interval's start stamp> <delivered>') for the waiter to verify. READY opens the first interval, so it has none to be late in.
+    $delivered = [Diagnostics.Stopwatch]::GetTimestamp()
+    if ($null -eq $script:late -and $script:last -ne 0 -and $delivered -gt $script:last + $stallTicks) { $script:late = 'late ' + [string]$script:last + ' ' + [string]$delivered }
     $script:last = $ts
+}
+
+function Stop-Child {
+    # the child's stop (HALT), naming a late delivery when that was its reason, then exit 0 (the waiter judges the HALT by its tick, and a late one by its two stamps)
+    if ($null -ne $script:late) { Say 'HALT' $script:late } else { Say 'HALT' }
+    exit 0
 }
 
 function Line([string]$Typed) { Say 'LINE' $Typed; $script:typedN++ }
@@ -77,7 +93,7 @@ function Check($Item, [bool]$Park, [bool]$Floor) {
     }
     # the ONE counter read of the check, its last statement before the operation
     $now = [Diagnostics.Stopwatch]::GetTimestamp()
-    if ($now -gt $script:last + $stallTicks -or $now -gt $endTs) { return 'halt' }
+    if ($null -ne $script:late -or $now -gt $script:last + $stallTicks -or $now -gt $endTs) { return 'halt' }
     if ($Floor -and $Item.floor -eq $true -and ($endTs - $now) -lt $minTicks) { return 'notime' }
     'go'
 }
@@ -93,17 +109,17 @@ try {
         $tag = [string]$i.label + ':' + [string]$i.name
         # -ArtifactMinSec is the least EACH file's read may start with (r7 adversary A2)
         $c = Check $i $false $true
-        if ($c -ceq 'halt') { Say 'HALT'; exit 0 }
+        if ($c -ceq 'halt') { Stop-Child }
         if ($c -ceq 'notime') { Line ('NOTIME:' + $tag); break }
         Say 'FILE' ([string]$i.label + ' ' + [string]$i.name)
         $c = Check $i $true $true
-        if ($c -ceq 'halt') { Say 'HALT'; exit 0 }
+        if ($c -ceq 'halt') { Stop-Child }
         if ($c -ceq 'notime') { Line ('NOTIME:' + $tag); break }
         if (-not (Test-Path -LiteralPath ([string]$i.path) -PathType Leaf)) { Line ('MISSING:' + $tag); continue }
         Say 'STEP' 'lookup'
         # r8b adversary A1: the existence check can take the time too, so the minimum is checked again before the open
         $c = Check $i $true $true
-        if ($c -ceq 'halt') { Say 'HALT'; exit 0 }
+        if ($c -ceq 'halt') { Stop-Child }
         if ($c -ceq 'notime') { Line ('NOTIME:' + $tag); break }
         $got = $null
         # FileShare.Read, as the leg job hashes it (AttrCudaArtifacts.psm1 Get-Sha): a writer holding the file open fails this read as it would fail the leg
@@ -114,7 +130,7 @@ try {
             Say 'STEP' 'open'
             # r10 adversary A1: the open can take the time too (an SMB open), so the minimum is checked once more with the file open
             $c = Check $i $false $true
-            if ($c -ceq 'halt') { Say 'HALT'; exit 0 }
+            if ($c -ceq 'halt') { Stop-Child }
             if ($c -ceq 'notime') { Line ('NOTIME:' + $tag); $stop = $true }
             else {
                 $sha = [Security.Cryptography.SHA256]::Create()
@@ -126,7 +142,7 @@ try {
                         # r8 fix 1 (adversary-3652b5a4.json A4): the FIRST read of a file is its hash's start, so the floor is read by that check's one counter read too
                         $c = Check $i $true $firstRead
                         $firstRead = $false
-                        if ($c -ceq 'halt') { Say 'HALT'; exit 0 }
+                        if ($c -ceq 'halt') { Stop-Child }
                         if ($c -ceq 'notime') { Line ('NOTIME:' + $tag); $stop = $true; break }
                         Log ([string]$i.label + ':read')
                         $n = $fs.Read($buf, 0, $buf.Length)
