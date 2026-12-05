@@ -1916,7 +1916,8 @@ double firstIneffectiveResyncMs( const Controller &c, double fromMs, double toMs
     return std::numeric_limits<double>::infinity();
 }
 
-enum class ResyncOrder { Applied, Landed, Failed, SupersededBySeek, SupersededButLanded, Withdrawn, BarrierTimedOut, Stopped };
+enum class ResyncOrder { Applied, Landed, Failed, SupersededBySeek, SupersededButLanded, Withdrawn, BarrierTimedOut,
+                         BarrierTimedOutThenLanded, Stopped };
 
 const char *resyncOrderName( ResyncOrder o )
 {
@@ -1928,7 +1929,8 @@ const char *resyncOrderName( ResyncOrder o )
     case ResyncOrder::SupersededBySeek: return "superseded by a seek";
     case ResyncOrder::SupersededButLanded: return "superseded by a seek, its own ticket still landed";
     case ResyncOrder::Withdrawn: return "withdrawn";
-    case ResyncOrder::BarrierTimedOut: return "barrier timed out";
+    case ResyncOrder::BarrierTimedOut: return "barrier timed out (its ticket still pending)";
+    case ResyncOrder::BarrierTimedOutThenLanded: return "barrier timed out, then its own ticket landed";
     case ResyncOrder::Stopped: return "stopped (clearAnchor)";
     }
     return "?";
@@ -1954,7 +1956,10 @@ void driveResyncOrder( Controller &c, ResyncOrder o, std::uint64_t token, double
         c.landResync( token, s );
         break;
     case ResyncOrder::Withdrawn: break;                                                 // never applied: no anchor, no booking
-    case ResyncOrder::BarrierTimedOut: c.refundResync( token ); c.refundResync( token ); c.landResync( token, s ); break;
+    // fix iteration 2 (pass 17 A1 on aea4c4b9): a timed-out barrier refunds nothing, since the worker may still open the gate for
+    // that ticket; the booking stays held until its own outcome settles (or the Play stops: clearAnchor)
+    case ResyncOrder::BarrierTimedOut: break;
+    case ResyncOrder::BarrierTimedOutThenLanded: c.landResync( token, s ); break;
     case ResyncOrder::Stopped:                                                          // the audio stopped; a fresh Play anchors
         c.clearAnchor();
         c.landResync( token, s );
@@ -1986,7 +1991,7 @@ TEST( PlaybackAvSyncPolicy, R6G8_EveryResyncOrderAgainstEveryRateLimit )
     const Eligibility e = allEligible();
     const ResyncOrder orders[] = { ResyncOrder::Applied, ResyncOrder::Landed, ResyncOrder::Failed, ResyncOrder::SupersededBySeek,
                                    ResyncOrder::SupersededButLanded, ResyncOrder::Withdrawn, ResyncOrder::BarrierTimedOut,
-                                   ResyncOrder::Stopped };
+                                   ResyncOrder::BarrierTimedOutThenLanded, ResyncOrder::Stopped };
     struct Expect { ResyncOrder order; double interval; double storm; double ineffective; };
     const Expect table[] = {
         { ResyncOrder::Applied,          inf,    inf,    inf },
@@ -1995,7 +2000,8 @@ TEST( PlaybackAvSyncPolicy, R6G8_EveryResyncOrderAgainstEveryRateLimit )
         { ResyncOrder::SupersededBySeek, 3000.0, 2400.0, 2700.0 },   // the seek's fresh anchor at 2000: its first tick has no drift
         { ResyncOrder::SupersededButLanded, 3500.0, 3100.0, 6000.0 },   // pass 16 A1: booked from its landing, like Landed
         { ResyncOrder::Withdrawn,        3000.0, 2400.0, 2200.0 },
-        { ResyncOrder::BarrierTimedOut,  3000.0, 2400.0, 2600.0 },
+        { ResyncOrder::BarrierTimedOut,  inf,    inf,    inf },      // pass 17 A1: still in flight, held until it settles
+        { ResyncOrder::BarrierTimedOutThenLanded, 3500.0, 3100.0, 6000.0 },
         { ResyncOrder::Stopped,          3000.0, 2400.0, 2700.0 },   // the fresh Play's anchor at 2000: likewise
     };
     AV_CHECK( sizeof( table ) / sizeof( table[0] ) == sizeof( orders ) / sizeof( orders[0] ), "every order has its row" );
@@ -2057,7 +2063,8 @@ TEST( PlaybackAvSyncPolicy, R6G8_EveryResyncOrderAgainstEveryRateLimit )
             driveResyncOrder( twin, row.order, 0, 2000.0, 0 );
             const double got = firstIneffectiveResyncMs( c, 2000.0, 9000.0 );
             AV_CHECK( got == row.ineffective, name + " ineffective: first allowed at " + fmt( got ) + ", expected " + fmt( row.ineffective ) );
-            if( row.order != ResyncOrder::Applied && row.order != ResyncOrder::Landed && row.order != ResyncOrder::SupersededButLanded )
+            if( row.order != ResyncOrder::Applied && row.order != ResyncOrder::Landed && row.order != ResyncOrder::SupersededButLanded
+             && row.order != ResyncOrder::BarrierTimedOut && row.order != ResyncOrder::BarrierTimedOutThenLanded )
             {
                 const double never = firstIneffectiveResyncMs( twin, 2000.0, 9000.0 );
                 AV_CHECK( got == never, name + " ineffective: refunded leaves no trace: " + fmt( got ) + " vs never booked " + fmt( never ) );
@@ -2082,8 +2089,8 @@ TEST( PlaybackAvSyncPolicy, R6G8_EveryResyncOrderAgainstEveryRateLimit )
     // fix iteration 1 (pass 16 A1 on 80f4a523): a seek's sync refunds nothing; the superseded resync's own outcome decides (the
     // settle: Landed re-stamps it, NotLanded refunds it), since a ticket read Pending at the seek can still open the gate
     AV_CHECK( !source.contains( QStringLiteral( "refundPendingResyncs" ) ), "superseded: never refunded at the seek's apply" );
-    AV_CHECK( source.contains( QStringLiteral( "if( avSyncBarrierPassed ) settleAvSyncResyncAwait();\n    else refundAvSyncResyncBookings();" ) ),
-              "barrier timed out: refunded" );
+    // fix iteration 2 (pass 17 A1): the timed-out barrier refunds nothing; its tickets stay awaited and their own outcome decides
+    AV_CHECK( !source.contains( QStringLiteral( "else refundAvSyncResyncBookings();" ) ), "barrier timed out: never refunded there" );
     const QString abandon = bodyBetween( source, QStringLiteral( "void MainWindow::abandonAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( abandon.contains( QStringLiteral( "refundAvSyncResyncBookings();" ) ), "abandoned at a Play start: refunded" );
     const QString refund = bodyBetween( source, QStringLiteral( "void MainWindow::refundAvSyncResyncBookings( void )" ), QStringLiteral( "\n}\n" ) );
@@ -2153,6 +2160,22 @@ TEST( PlaybackAvSyncPolicy, R6G8b_TheLandingDelaySweptAcrossEveryLimit )
         ++points;
     }
     AV_CHECK( points == 61 * 2 + 25, "points=" + fmt( points ) );
+}
+
+/* R6P16A3 (r6 fix iteration 2, adversary pass 16 A3 on 80f4a523): the startup receipt of one Play keeps its FIRST audio start.
+ * Play on frame 0, Drop Frame toggled off and back on mid-Play (the audio restarts on frame 75), then Pause: the session's
+ * audio_start line must still report sync_frame=0. The Drop Frame handler restarts the audio exactly as Play does, but it never
+ * clears the Play's start report (AudioPlayback::storeReport keeps the first one); only a Play start clears it. */
+TEST( PlaybackAvSyncPolicy, R6P16A3_ADropFrameRestartKeepsThePlaysFirstAudioStart )
+{
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    const QString handler = bodyBetween( source, QStringLiteral( "[this]( bool dropFrameOn )" ), QStringLiteral( "} );" ) );
+    AV_CHECK( handler.contains( QStringLiteral( "requestPlaybackAudioSync();" ) ), "the handler restarts the audio" );
+    AV_CHECK( !handler.contains( QStringLiteral( "clearStartReport" ) ), "a mid-Play restart discards the Play's first audio start" );
+    AV_CHECK( source.count( QStringLiteral( "m_pAudioPlayback->clearStartReport();" ) ) == 1, "only the Play start clears it" );
+    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
+    const QString store = bodyBetween( audio, QStringLiteral( "void AudioPlayback::storeReport( const StartReport &report )" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( store.contains( QStringLiteral( "if( !m_report.valid ) m_report = report;" ) ), "the first start is kept" );
 }
 
 /* R5P11A2 (r5, adversary pass 11 A2 on 489c5da4): the tick's catch-up is measured from where the tick's OWN request lands, since
