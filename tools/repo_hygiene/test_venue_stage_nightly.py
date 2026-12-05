@@ -2129,20 +2129,28 @@ class BoundedProbePausedParentTests(unittest.TestCase):
                 self.assertEqual(self.bounded_answer(path, 3500), "ok=False timedOut=True value=")
                 self.assertEqual(self.bounded_answer(path, 0), "ok=True timedOut=False value=ANSWER")
 
-    def child(self, left_sec: float, after_sample_ms: int = 0, before_start_ms: int = 0) -> tuple[str, bool]:
-        # Invoke-Child lifted with its typed not-started stop; a child that runs writes a marker
+    def child(self, left_sec: float, after_sample_ms: int = 0, before_start_ms: int = 0, after_wait_bound_ms: int = 0, child_delay_ms: int = 0) -> tuple[str, bool]:
+        # Invoke-Child lifted with its typed not-started stop; a child that runs writes a marker (after child_delay_ms)
         with tempfile.TemporaryDirectory() as tmp:
             marker = Path(tmp) / "child-ran.txt"
             fn = self.lift(DRIVER, "Invoke-Child")
             if after_sample_ms:
                 fn = self.inject(fn, self.REMAIN_LINE, after_sample_ms)
+            if after_wait_bound_ms:
+                # the pause right after the wait bound is read (after the start), before WaitForExit
+                line = next(l for l in fn.splitlines(True) if l.startswith("    $waitMs = "))
+                fn = self.inject(fn, line, after_wait_bound_ms)
+            if child_delay_ms:
+                marker_cmd = f"Start-Sleep -Milliseconds {child_delay_ms}; [IO.File]::WriteAllText('{psq(marker)}', 'ran')"
+            else:
+                marker_cmd = f"[IO.File]::WriteAllText('{psq(marker)}', 'ran')"
             if before_start_ms:
                 self.assertEqual(fn.count(self.START_LINE), 1)
                 fn = fn.replace(self.START_LINE, f"    Start-Sleep -Milliseconds {before_start_ms};" + self.START_LINE[3:])
             helper = self.lift(DRIVER, "Stop-ChildNotStarted") if "function Stop-ChildNotStarted(" in DRIVER.read_text(encoding="utf-8") else ""
             script = (self.PRELUDE + f"$pwshExe = [Environment]::ProcessPath; $script:WorkDir = '{psq(tmp)}'; $MaxTotalSec = 600\n" + helper + fn
                       + f"$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + {left_sec}\n"
-                      f"try {{ $c = Invoke-Child 'probe' '' @() -CommandText \"[IO.File]::WriteAllText('{psq(marker)}', 'ran')\"; "
+                      f"try {{ $c = Invoke-Child 'probe' '' @() -CommandText \"{marker_cmd}\"; "
                       "$s = 'CHILD started=' + $c.started + ' timedOut=' + $c.timedOut } catch { $s = [string]$_.Exception.Message }\n"
                       "Start-Sleep -Milliseconds 1500; [Console]::Out.WriteLine('RESULT ' + $s); [Environment]::Exit(0)\n")
             out = self.run_ps(script)
@@ -2168,6 +2176,41 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         result, ran = self.child(left_sec=3.5, before_start_ms=4000)
         self.assertEqual(result, "CHILD started=True timedOut=True")
         self.assertFalse(ran, "a child started past the cap is killed before it does anything")
+
+    def test_a1_iteration_2_a_child_exit_seen_past_the_cap_is_never_acted_on(self) -> None:
+        # adversary A1 on 76c7b057: 4.5 s left at the start; the parent pauses 7 s right after the wait bound is read; the child exits on its own ~4-5 s in,
+        # past the cap, so WaitForExit sees an exit at once. RED on 76c7b057: started=True timedOut=False (um-run's UMRUN_RETURNED past the deadline was a
+        # submission). Fixed: an exit seen past the cap is typed as past the cap.
+        result, ran = self.child(left_sec=4.5, after_wait_bound_ms=7000, child_delay_ms=4000)
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertTrue(ran, "the child really ran to its end (it was not killed); only its exit is not acted on")
+
+    def test_a2_iteration_2_a_worker_launched_past_the_cap_reads_nothing(self) -> None:
+        # adversary A2 on 76c7b057: 1.5 s left passes the pre-launch check, then the parent pauses 2 s before BeginInvoke, so the worker starts past the cap, and
+        # BeginStop cannot retract I/O a worker already began (modelled here by a stop that arrives too late: BeginStop removed from the lifted text). RED on
+        # 76c7b057: the read ran (its marker is written). Fixed: the worker reads the shared monotonic clock first and starts no read past the cap.
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "read-ran.txt"
+            fn = self.lift(DRIVER, "Invoke-Bounded")
+            stop = "try { [void]$ps.BeginStop($null, $null) } catch { }"
+            self.assertEqual(fn.count(stop), 1)
+            fn = fn.replace(stop, "<# the stop arrives after the read began #>")
+            clock = "    $clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            self.assertEqual(fn.count(clock), 1)
+            fn = fn.replace(clock, "    Start-Sleep -Milliseconds 2000;" + clock[3:])
+            script = (self.PRELUDE + fn + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 1.5\n"
+                      f"$r = Invoke-Bounded {{ param($m) [IO.File]::WriteAllText($m, 'ran'); 'ANSWER' }} @('{psq(marker)}') 2\n"
+                      "Start-Sleep -Milliseconds 2500; [Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' capCut=' + $r.capCut); [Environment]::Exit(0)\n")
+            out = self.run_ps(script)
+            self.assertIn("BOUNDED ok=False timedOut=True capCut=True", out)
+            self.assertFalse(marker.exists(), "a worker launched past the cap starts no read")
+
+    def test_a_worker_with_room_still_reads_through_the_gate(self) -> None:
+        # the gate passes the read's own arguments through unchanged (an array argument stays one argument)
+        script = (self.PRELUDE + self.lift(DRIVER, "Invoke-Bounded") + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 60\n"
+                  "$r = Invoke-Bounded { param($a, $b) \"$a|$($b -join ',')|$($b.Count)\" } @('x', @(1, 2, 3)) 5\n"
+                  "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' value=' + $r.value); [Environment]::Exit(0)\n")
+        self.assertIn("BOUNDED ok=True value=x|1,2,3|3", self.run_ps(script))
 
     def test_a_child_with_room_still_runs(self) -> None:
         result, ran = self.child(left_sec=60)

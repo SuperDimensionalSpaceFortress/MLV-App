@@ -275,8 +275,16 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [double]$Sec) 
     # The Invoke-VenueBaseline.ps1 pattern: run a by-name share read on a worker thread and give up after $Sec seconds (a UNC path of a host that is down can block
     # for minutes). A worker still stuck when we give up is abandoned (BeginStop, no wait), never joined -- and counted (r2, A2), so Stop-Nightly ends the process.
     $ps = [powershell]::Create()
-    [void]$ps.AddScript($Script.ToString())
-    foreach ($a in $ArgList) { [void]$ps.AddArgument($a) }
+    if ($null -ne $script:BudgetSec) {
+        # r2 fix iteration 2 (adversary A2 on 76c7b057, siblings :330/:350/:595): no clock read in THIS thread can be atomic with BeginInvoke, and BeginStop cannot
+        # retract I/O a worker already began, so the worker itself reads the same monotonic clock (the shared Stopwatch, the call's budget) as its FIRST act and
+        # runs the read only while the cap has not passed: a worker launched past the deadline by a pause after the check below starts no share I/O at all.
+        [void]$ps.AddScript('param($gateClock, $gateEndSec, $body, [object[]]$bodyArgs) if ($gateClock.Elapsed.TotalSeconds -ge $gateEndSec) { throw "VENUE_READ_NOT_STARTED the cap had passed when the worker started; nothing was read" }; & ([scriptblock]::Create($body)) @bodyArgs')
+        [void]$ps.AddArgument($script:Sw); [void]$ps.AddArgument([double]$script:BudgetSec); [void]$ps.AddArgument($Script.ToString()); [void]$ps.AddArgument([object[]]@($ArgList))
+    } else {
+        [void]$ps.AddScript($Script.ToString())
+        foreach ($a in $ArgList) { [void]$ps.AddArgument($a) }
+    }
     # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r2 (adversary A1 on 9ea78623, siblings :329/:558 and every Stop-ShareUnreachable caller): $Sec was sampled by the caller
     # and the process can pause between that sample and here, so what is left of the cap is read again right BEFORE the worker starts. Under 1 s (the floor every
     # read here needs) nothing is launched: a cap-cut timeout, and no worker runs, or is abandoned, past the deadline.
@@ -454,6 +462,10 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
     $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
     $timedOut = -not $p.WaitForExit($waitMs)
     if ($timedOut) { try { $p.Kill($true) } catch { }; [void]$p.WaitForExit(15000) }
+    # r2 fix iteration 2 (adversary A1 on 76c7b057, siblings :605/:730/:777/:813/:881): the parent can pause after the read above while the child runs on and exits
+    # past the cap, and WaitForExit then sees an exit. An exit SEEN past the cap is never acted on (the rule for every answer here): it is typed as past the cap,
+    # its exit code and output are not used (um-run's UMRUN_RETURNED past the deadline was accepted as a submission).
+    if (-not $timedOut -and (Get-NightlyLeftSec) -le 0.0) { $timedOut = $true }
     [void]$outTask.Wait(15000); [void]$errTask.Wait(15000)
     $out = $(if ($outTask.IsCompleted) { $outTask.Result } else { '' }); $err = $(if ($errTask.IsCompleted) { $errTask.Result } else { '' })
     try { [IO.File]::WriteAllText((Join-Path $script:WorkDir "$Label.log"), "exit=$(if ($timedOut) { 'killed-at-cap' } else { $p.ExitCode })`n$out$(if ($err) { "`n--- stderr ---`n$err" })") } catch { }
