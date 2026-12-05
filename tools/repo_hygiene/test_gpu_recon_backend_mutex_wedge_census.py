@@ -274,12 +274,27 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         self.assertIn("for(;;)", body)
         self.assertNotRegex(body, LOCK_RE)   # never a blocking lock inside it
 
+    def test_the_wait_reads_no_wall_clock(self) -> None:
+        # r13 (adversary pass 23 A1 on 9927a2dd): pthread_mutex_timedlock takes an absolute CLOCK_REALTIME deadline, so a
+        # wall clock stepped back after it was read stretched one 20 ms slice by the step (60 s in the finding) before the
+        # wedge was read again. The helper and its slice wait only on relative, monotonic waits.
+        code = blank_if0(blank_comments(self.source))
+        at = code.find("static int llrawproc_gpu_recon_lock_slice(unsigned slice)\n{")
+        self.assertGreater(at, 0)
+        region = code[at: code.index("\n}\n", code.index("static int " + HELPER + "(void)\n{")) + 3]
+        for wall in ("pthread_mutex_timedlock", "clock_gettime", "CLOCK_REALTIME", "GetSystemTime", "time("):
+            with self.subTest(wall=wall):
+                self.assertNotIn(wall, region)
+        self.assertIn("pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex)", region)
+
     def test_a_helper_whose_wedge_read_is_dead_or_gone_is_reported(self) -> None:
-        exit_line = "        if(llrpGpuPlaybackReconWedged()) return 0;\n        ++slice;\n"
+        wedge_exit = "        if(llrpGpuPlaybackReconWedged()) return 0;\n"
+        after = "        if(!g_llrawproc_gpu_recon_lock_slice_for_testing)\n"
+        exit_line = wedge_exit + after
         self.assertEqual(1, self.source.count(exit_line))
-        for name, mutated in (("removed", self.source.replace(exit_line, "        ++slice;\n")),
-                              ("#if 0", self.source.replace(exit_line, "#if 0\n" + exit_line + "#endif\n")),
-                              ("commented", self.source.replace(exit_line, "        /* " + exit_line.strip() + " */\n"))):
+        for name, mutated in (("removed", self.source.replace(exit_line, after)),
+                              ("#if 0", self.source.replace(exit_line, "#if 0\n" + wedge_exit + "#endif\n" + after)),
+                              ("commented", self.source.replace(exit_line, "        /* " + wedge_exit.strip() + " */\n" + after))):
             with self.subTest(mutant=name):
                 self.assertFalse(helper_leaves_on_the_wedge(mutated))
 
@@ -387,7 +402,7 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
     # call, each on the real retained-count site.
     def test_a_dead_or_conditional_guard_and_a_parenthesized_lock_are_reported(self) -> None:
         # r13 (pass 22 A2): the guard that matters is now the helper's own wedge exit between slices
-        guard = "        if(llrpGpuPlaybackReconWedged()) return 0;\n        ++slice;\n"
+        guard = "        if(llrpGpuPlaybackReconWedged()) return 0;\n        if(!g_llrawproc_gpu_recon_lock_slice_for_testing)\n"
         self.assertEqual(1, self.source.count(guard))
         for name, mutated in (("#if 0", self.source.replace(guard, "#if 0\n" + guard + "#endif\n")),
                               ("if (0)", self.source.replace(guard, "        if (0)\n" + guard))):

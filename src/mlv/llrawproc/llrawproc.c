@@ -47,8 +47,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <errno.h>
-#include <time.h>
 #endif
 
 #define MIN(a,b) (((a)<(b))?(a):(b))
@@ -1211,12 +1209,15 @@ static void llrawproc_gpu_recon_fill_backend_info(llrpGpuPlaybackReconBackendInf
 /* PLAYBACK-BACKEND-SETTING-UI-1 r13 (adversary pass 22 A2 on 864085d3): the app's acquisition of the backend mutex. A
  * caller that passed its wedge check just before a startup probe got stuck in create (holding this mutex) used to block in
  * pthread_mutex_lock for good: setting the wedge could not wake it, and the dialog then waited for that render worker with no
- * deadline. Each wait is now one slice of at most LLRAWPROC_GPU_RECON_LOCK_SLICE_MS (a holder that lets go wakes it at once,
- * as before); between slices the latched wedge is read, and a wedged session gives up with 0 (no lock taken), so a waiter
- * leaves at most one slice after the wedge is set. 1: the mutex is held. Tests replace one slice with
- * llrpSetGpuReconLockSliceForTesting (the slice index in, 0 acquired / non-zero timed out back), so the bound is swept
- * without real time. */
-#define LLRAWPROC_GPU_RECON_LOCK_SLICE_MS 20
+ * deadline. Each slice is now one non-blocking attempt; when the mutex is busy the latched wedge is read, a wedged session
+ * gives up with 0 (no lock taken), and otherwise the waiter pauses before the next slice: a yield for the first
+ * LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES slices (a short hold hands over at once), then Sleep(1) (one timer tick: 1 ms during
+ * Play, which raises the timer resolution, at most ~15.6 ms otherwise). r13 (adversary pass 23 A1 on 9927a2dd): every wait is
+ * relative and monotonic; the earlier pthread_mutex_timedlock slice took an absolute CLOCK_REALTIME deadline, so a wall clock
+ * stepped back after it was read stretched the slice by the step before the wedge was read again. So a waiter leaves at most
+ * one pause after the wedge is set. 1: the mutex is held. Tests replace one attempt with llrpSetGpuReconLockSliceForTesting
+ * (the slice index in, 0 acquired / non-zero busy back; no pause is taken under it), so the bound is swept without real time. */
+#define LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES 64u
 static int (* volatile g_llrawproc_gpu_recon_lock_slice_for_testing)(unsigned slice) = NULL;
 void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice));
 void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice))
@@ -1227,22 +1228,8 @@ void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice))
 static int llrawproc_gpu_recon_lock_slice(unsigned slice)
 {
     int (* const seam)(unsigned) = g_llrawproc_gpu_recon_lock_slice_for_testing;
-    struct timespec until;
     if(seam) return seam(slice);
-    if(clock_gettime(CLOCK_REALTIME, &until) != 0)
-    {
-        /* no clock: one non-blocking attempt, then a short pause, so the loop still reads the wedge */
-        if(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) == 0) return 0;
-        Sleep(1);
-        return ETIMEDOUT;
-    }
-    until.tv_nsec += (long)LLRAWPROC_GPU_RECON_LOCK_SLICE_MS * 1000000L;
-    if(until.tv_nsec >= 1000000000L)
-    {
-        until.tv_sec += 1;
-        until.tv_nsec -= 1000000000L;
-    }
-    return pthread_mutex_timedlock(&g_llrawproc_gpu_recon_backend_mutex, &until);
+    return pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex);
 }
 
 static int llrawproc_gpu_recon_lock_unless_wedged(void)
@@ -1252,6 +1239,11 @@ static int llrawproc_gpu_recon_lock_unless_wedged(void)
     {
         if(llrawproc_gpu_recon_lock_slice(slice) == 0) return 1;
         if(llrpGpuPlaybackReconWedged()) return 0;
+        if(!g_llrawproc_gpu_recon_lock_slice_for_testing)
+        {
+            if(slice < LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES) SwitchToThread();
+            else Sleep(1);
+        }
         ++slice;
     }
 }
