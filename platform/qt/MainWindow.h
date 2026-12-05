@@ -911,6 +911,15 @@ private:
     playback_info_label::Toggles m_playbackInfoToggles;
     // r1 adversary A1: the rate the label shows, a snapshot written ONLY at the fps meter's 250 ms gate and its reset.
     double m_playbackInfoFpsShown = 0.0;
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: the overlay's "DF on (N dropped)" run (GUI thread only; playbackHandling's Drop Frame branch adds).
+    playback_info_label::DropFrameRunCount m_dropFrameRun;
+    // r2 iteration 1 (adversary bdd2c06a A1): bumped by every restart (restartDropFrameRunCount) and keyed by the relabel key, so a
+    // restarted run that regrows to the cached count still relabels. Outside the run struct: the Stop's restore never rolls it back.
+    quint64 m_dropFrameRunGeneration = 0;
+    // r9 (sol DC-07): the last value each Cut box's valueChanged handler saw (signal or setSliders' direct call); only a moved
+    // value with the box focused is the user's Cut edit, so Reset Receipt with unchanged cuts keeps the run's count.
+    playback_info_label::CutValueSeen m_cutInSeen;
+    playback_info_label::CutValueSeen m_cutOutSeen;
     bool m_playbackInfoInputsDirty = false;  // an info input changed while playing; flushPlaybackInfoIfDue relabels (r1 pass-3 A2)
     QElapsedTimer m_playbackInfoRelabelClock; // r2 A1: monotonic, restarted by every relabel; the deferred relabel's 250 ms gate
     bool m_playbackInfoRateWithdrawn = false; // r2 pass-2 A2: a measured rate was reset; the next overlay push repaints at once
@@ -931,6 +940,11 @@ private:
         QString debayer;          // INFO-2 r1 (pass 21 A1): the debayer name the label shows (playbackInfoDebayerName)
         bool dualIsoOn = false;   // INFO-2 r2 (pass 1 A5): the displayed image's Dual-ISO state (playbackInfoDualIsoOn)
         double playbackRate = 0.0;   // INFO-2 r2 (pass 1 A8): the effective conform rate (getPlaybackFramerate) the fps field shows
+        // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r2 (adversary ca3839a6 A1): the overlay's DF run (m_dropFrameRun), so a presented frame
+        // whose count grew relabels through the 250 ms gate even when frames come > 500 ms apart and the fps gate never fires.
+        bool dropCountArmed = false;
+        qint64 droppedFrames = 0;
+        quint64 dropRunGeneration = 0;   // r2 iteration 1 (adversary bdd2c06a A1): the run's identity (m_dropFrameRunGeneration)
         bool operator==( const PlaybackInfoInputs &o ) const
         {
             return pipelineStatus == o.pipelineStatus && scopeCaveat == o.scopeCaveat && requestedScale == o.requestedScale
@@ -940,7 +954,9 @@ private:
                 && debayerScale == o.debayerScale
                 && debayer == o.debayer
                 && dualIsoOn == o.dualIsoOn
-                && playbackRate == o.playbackRate;   // presentedFrameScaleOf is a function of presentedScale + requestContextValid, both keyed
+                && playbackRate == o.playbackRate
+                && dropCountArmed == o.dropCountArmed && droppedFrames == o.droppedFrames
+                && dropRunGeneration == o.dropRunGeneration;   // presentedFrameScaleOf is a function of presentedScale + requestContextValid, both keyed
         }
     };
     PlaybackInfoInputs m_playbackInfoInputs;
@@ -2489,6 +2505,8 @@ private:
     // visible, and pushes only when a text or the overlay route changed.
     // r3: forceWithdrawal (only the fps meter's reset of a measured rate) skips the playing gate.
     void updatePlaybackInfoLabel( bool forceWithdrawal = false );
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: restart the dropped-frame run (Play start, a seek, a clip change, a DF toggle).
+    void restartDropFrameRunCount( bool armed, bool callerRelabels = false );
     void flushPlaybackInfoIfDue( void );
     void settleLookLabelPaintIfOwed( void );   // INFO-2 r2 (pass 1 A7, pass 2 A1): the paint a stored playing label is owed when no frame comes
     // The one push of the look label (plus the info lines in fullscreen) to the status bar and the corner surfaces.
