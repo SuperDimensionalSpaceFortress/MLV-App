@@ -6499,6 +6499,57 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         wait = text[text.index("function Wait-AttrCudaProcessJobEmpty"):text.index("function Close-AttrCudaProcessJob")]
         self.assertIn("[AttrCudaWin32.ProcessJobNative3]::Contains($jobHandle, $RootHandle, $jobSpent)", wait)
 
+    def test_pin_r11_a2_siblings_every_pin_native_read_checks_the_bound_inside_the_native_call(self) -> None:
+        """r11 (adversary pass 15 A2 siblings on 5f2be8bb: AttrCudaArtifacts.psm1 Open :5096, CreationFileTime :5105, Probe :5112 and their callers): the pin opener and
+        Test-AttrCudaBaselinePin read the bound in PowerShell and then called the native read, so the managed gap let OpenProcess, GetProcessTimes or WaitForSingleObject start past the
+        bound. Each now takes the caller's spent check and reads it inside C#, right before the read (no check at all reads nothing). Open answers null with err -1, CreationFileTime
+        false with err -1, Probe 0xFFFFFFFE. The probe and reopen closures take the check as an argument and answer 'spent', which Test-AttrCudaBaselinePin reports as
+        'deadline-exceeded'. Property over the stop point: a -Spent that reads in time at the PowerShell guard and spent on its next read starts no probe. A changed definition takes a
+        new type name (ProcessPinNative5)."""
+        got = self.snapshot_and_wait(
+            "$self = [int64]$PID; $ticks = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks\n"
+            "$p = Open-AttrCudaProcessBaselinePins -Baseline @{ $self = [int64[]]@($ticks) } -Elevated $false\n"
+            "$t5 = 'AttrCudaWin32.ProcessPinNative5' -as [type]; $o = [ordered]@{ pin = ($null -ne $t5); pinned = $p.census['pinned'] + $p.census['mismatch'] }\n"
+            "if ($null -ne $t5) { $e = 0\n"
+            "  $o['openNull'] = @(($null -eq $t5::Open([int]$PID, $null, [ref]$e)), $e)\n"
+            "  $global:c = 0; $e = 0; $o['openSpent'] = @(($null -eq $t5::Open([int]$PID, [Func[bool]]{ $global:c++; $true }, [ref]$e)), $e, $global:c)\n"
+            "  $global:c = 0; $e = 0; $h = $t5::Open([int]$PID, [Func[bool]]{ $global:c++; $false }, [ref]$e); $o['openInTime'] = @(($null -ne $h), $global:c)\n"
+            "  $ft = [int64]0; $fe = 0; $global:c = 0; $o['ftSpent'] = @($t5::CreationFileTime($h, [Func[bool]]{ $global:c++; $true }, [ref]$ft, [ref]$fe), $fe, $global:c)\n"
+            "  $global:c = 0; $o['ftInTime'] = @($t5::CreationFileTime($h, [Func[bool]]{ $global:c++; $false }, [ref]$ft, [ref]$fe), $global:c)\n"
+            "  $global:c = 0; $o['probeSpent'] = @([string]$t5::Probe($h, [Func[bool]]{ $global:c++; $true }), $global:c)\n"
+            "  $o['probeNull'] = [string]$t5::Probe($h, $null)\n"
+            "  $global:c = 0; $o['probeInTime'] = @([string]$t5::Probe($h, [Func[bool]]{ $global:c++; $false }), $global:c); $h.Dispose() }\n"
+            "$global:k = 0; $r = Test-AttrCudaBaselinePin -Pins $p -ProcessId $self -Spent { $global:k++; $global:k -gt 1 }; $o['flip'] = @([bool]$r.proof, [string]$r.reason, $global:k)\n"
+            "$r = Test-AttrCudaBaselinePin -Pins $p -ProcessId $self -Spent { $false }; $o['control'] = @([bool]$r.proof, [string]$r.reason)\n"
+            "Close-AttrCudaProcessBaselinePins -Pins $p\n"
+            "$o | ConvertTo-Json -Compress -Depth 5", timeout=180)
+        self.assertTrue(got["pin"], f"the changed pin reads are a new type, ProcessPinNative5: {got}")
+        self.assertEqual(got["pinned"], 1, f"control: the unbounded opener pins this process: {got}")
+        self.assertEqual(got["openNull"], [True, -1], f"no spent check at all opens nothing: {got}")
+        self.assertEqual(got["openSpent"], [True, -1, 1], f"a check that reads spent starts no OpenProcess: {got}")
+        self.assertEqual(got["openInTime"], [True, 1], f"control: in time this process is opened after one check: {got}")
+        self.assertEqual(got["ftSpent"], [False, -1, 1], f"a check that reads spent starts no GetProcessTimes: {got}")
+        self.assertEqual(got["ftInTime"], [True, 1], f"control: in time the creation time is read after one check: {got}")
+        self.assertEqual(got["probeSpent"], [str(0xFFFFFFFE), 1], f"a check that reads spent starts no WaitForSingleObject: {got}")
+        self.assertEqual(got["probeNull"], str(0xFFFFFFFE), f"no spent check at all probes nothing: {got}")
+        self.assertEqual(got["probeInTime"], [str(0x102), 1], f"control: in time this live process probes alive after one check: {got}")
+        self.assertEqual(got["flip"], [False, "deadline-exceeded", 2], f"the bound read inside the probe stops it after the PowerShell guard read in time: {got}")
+        self.assertEqual(got["control"], [True, "pinned-alive"], f"control: in time a pinned live pid is proof: {got}")
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        self.assertNotIn("ProcessPinNative4", text, "a changed native definition takes a new type name")
+        for start, call in (("public static PinHandle Open(", "OpenProcess(0x00101000u"), ("public static bool CreationFileTime(", "GetProcessTimes(h,"), ("public static uint Probe(", "WaitForSingleObject(h,")):
+            body = text[text.index(start):]
+            body = body[:body.index("'}',")]
+            self.assertLess(body.index("spent()"), body.index(call), f"{start}: the bound is read inside C#, right before {call}")
+        opener = text[text.index("function Open-AttrCudaProcessBaselinePins"):text.index("function Close-AttrCudaProcessBaselinePins")]
+        self.assertIn("[AttrCudaWin32.ProcessPinNative5]::Open([int]$Id, [Func[bool]]$pinBudgetSpent, [ref]$err)", opener)
+        self.assertIn("[AttrCudaWin32.ProcessPinNative5]::CreationFileTime($pinH, [Func[bool]]$pinBudgetSpent, [ref]$ft, [ref]$ftErr)", opener)
+        self.assertIn("[AttrCudaWin32.ProcessPinNative5]::Open($pinPid, $SpentCheck, [ref]$e)", opener)
+        self.assertIn("[AttrCudaWin32.ProcessPinNative5]::Probe($pinH, $SpentCheck)", opener)
+        judge = text[text.index("function Test-AttrCudaBaselinePin"):]
+        self.assertIn("& $probe $spentCheck", judge)
+        self.assertIn("& $reopen $spentCheck", judge)
+
     def test_job_r4_real_host_an_orphan_stays_listed_and_an_outside_process_never_is(self) -> None:
         """r4, real job, no app and no clip: the harness enters its job, starts a root whose child starts an orphan (its parent exits), and reads the job. The orphan is listed and the kill is
         unconfirmed until it is gone; a process started before the job was entered is never listed, and as a root it is 'root-not-in-job'; Close is idempotent. r5: every process is held as an
