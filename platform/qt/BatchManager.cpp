@@ -86,13 +86,61 @@ bool sameOutputFolder( const OutputFolder &a, const OutputFolder &b )
         && identity::relationOf( a.existing, b.existing, identity::hostPathRules() ) == output_dir_identity::DirRelation::Same;
 }
 
+#ifdef Q_OS_WIN
+/* The \\?\ form of a path, so a long one is not cut at 260 characters. */
+std::wstring extendedPath( const QString &path )
+{
+    std::wstring native = QDir::toNativeSeparators( QDir::cleanPath( QFileInfo( path ).absoluteFilePath() ) ).toStdWString();
+    if( native.compare( 0, 4, L"\\\\?\\" ) != 0 )
+        native = native.compare( 0, 2, L"\\\\" ) == 0 ? L"\\\\?\\UNC\\" + native.substr( 2 ) : L"\\\\?\\" + native;
+    return native;
+}
+#endif
+
+/* r12 (adversary 43d3a7f3 A2): a folder held while its entries are listed and deleted, so it cannot become a link
+ * between a check and the walk. On Windows the folder itself is opened (FILE_FLAG_OPEN_REPARSE_POINT: a link is opened
+ * as itself, never followed) with read access and shared for reading only, so while it is held nobody can rename or
+ * delete it, put a link in its place, or open it for writing to make it a link. held is false for a link, a file, a
+ * missing path or a folder another process has open for writing; then nothing in it is deleted. Elsewhere it is an
+ * lstat check (a symlink or anything but a folder is refused). */
+class FolderPin
+{
+public:
+    explicit FolderPin( const QString &path )
+    {
+#ifdef Q_OS_WIN
+        m_handle = CreateFileW( extendedPath( path ).c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr );
+        BY_HANDLE_FILE_INFORMATION info;
+        held = m_handle != INVALID_HANDLE_VALUE && GetFileInformationByHandle( m_handle, &info )
+            && ( info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) != 0
+            && ( info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ) == 0;
+#else
+        const QFileInfo info( path );
+        held = !info.isSymLink() && info.isDir();
+#endif
+    }
+    ~FolderPin()
+    {
+#ifdef Q_OS_WIN
+        if( m_handle != INVALID_HANDLE_VALUE ) CloseHandle( m_handle );
+#endif
+    }
+    FolderPin( const FolderPin & ) = delete;
+    FolderPin &operator=( const FolderPin & ) = delete;
+    bool held = false;
+
+private:
+#ifdef Q_OS_WIN
+    HANDLE m_handle = INVALID_HANDLE_VALUE;
+#endif
+};
+
 /* r8 (adversary 15437f24 A1): a link of any kind (any reparse point on Windows) or an unreadable path; not a missing one */
 bool isLinkOrUnknown( const QString &path )
 {
 #ifdef Q_OS_WIN
-    std::wstring native = QDir::toNativeSeparators( QDir::cleanPath( QFileInfo( path ).absoluteFilePath() ) ).toStdWString();
-    if( native.compare( 0, 4, L"\\\\?\\" ) != 0 )
-        native = native.compare( 0, 2, L"\\\\" ) == 0 ? L"\\\\?\\UNC\\" + native.substr( 2 ) : L"\\\\?\\" + native;
+    const std::wstring native = extendedPath( path );
     const DWORD attributes = GetFileAttributesW( native.c_str() );
     if( attributes == INVALID_FILE_ATTRIBUTES )
     {
@@ -136,15 +184,22 @@ BatchManager::BatchManager( const QString &storeDirectory, QObject *parent )
     } );
 }
 
-/* Deletes a folder and its contents but never through a link: a link inside stays, and so does its folder. */
+/* Deletes a folder and its contents but never through a link: a link inside stays, and so does its folder.
+ * r12 (adversary 43d3a7f3 A2): each folder is pinned before it is listed and stays pinned while its entries go, so a
+ * folder swapped for a link after the caller's check is refused, not walked. Its parent is still pinned while it is
+ * removed (the recursion), and a folder is removed only after its own pin is released. */
 void BatchManager::removeFolderKeepingLinks( const QString &folder )
 {
-    const QFileInfoList entries = QDir( folder ).entryInfoList( QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot );
-    for( const QFileInfo &entry : entries )
     {
-        if( isLinkOrUnknown( entry.filePath() ) ) continue;
-        if( entry.isDir() ) removeFolderKeepingLinks( entry.filePath() );
-        else QFile::remove( entry.filePath() );
+        const FolderPin pin( folder );
+        if( !pin.held ) return;
+        const QFileInfoList entries = QDir( folder ).entryInfoList( QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot );
+        for( const QFileInfo &entry : entries )
+        {
+            if( isLinkOrUnknown( entry.filePath() ) ) continue;
+            if( entry.isDir() ) removeFolderKeepingLinks( entry.filePath() );
+            else QFile::remove( entry.filePath() );
+        }
     }
     QDir().rmdir( folder );
 }
@@ -242,21 +297,27 @@ QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobNam
      * come through here, so jobs read from queue.json do too. The disk is asked only when a name matches. */
     /* r10 (adversary 3f4120a7 A1): a clip writes into <destination>/<output name>, and a link there (B/shot -> A/shot)
      * joins two clips' folders even when the destinations differ. So the clips' own folders are compared too. */
-    QHash<QString, bool> sameFolder; /* "<other job's destination>\n<name key>" -> does it write this job's folder? */
-    auto writesHere = [&]( const QString &otherPath, const QString &key ) {
+    /* r12 (adversary 43d3a7f3 A1): the key only says which names may be one folder. The disk is asked by the names the
+     * children really write (<destination>/<output name>), so a link the folded key does not spell (CLIP on a
+     * case-sensitive volume, KELVIN SIGN on NTFS) is still found. */
+    QHash<QString, bool> sameFolder; /* "<other destination>\n<my name>\n<other name>" -> does it write this job's folder? */
+    auto writesHere = [&]( const QString &otherPath, const QString &myName, const QString &otherName ) {
         const QString other = absoluteDestination( otherPath );
-        const QString cacheKey = other + QLatin1Char('\n') + key;
+        const QString cacheKey = other + QLatin1Char('\n') + myName + QLatin1Char('\n') + otherName;
         const auto known = sameFolder.constFind( cacheKey );
         if( known != sameFolder.constEnd() ) return known.value();
         const QString mine = absoluteDestination( job.outputPath );
         const bool same = sameOutputFolder( outputFolderOf( mine ), outputFolderOf( other ) )
-            || sameOutputFolder( outputFolderOf( mine + QLatin1Char('/') + key ), outputFolderOf( other + QLatin1Char('/') + key ) );
+            || sameOutputFolder( outputFolderOf( mine + QLatin1Char('/') + myName ), outputFolderOf( other + QLatin1Char('/') + otherName ) );
         sameFolder.insert( cacheKey, same );
         return same;
     };
-    QSet<QString> names;
+    QHash<QString, QString> names; /* key -> this job's own output name (fromJson refuses two clips with one key) */
     for( int i = 0; i < job.clips.size(); ++i )
-        names.insert( batch_job::windowsFolderKey( batch_job::outputNameFor( job, i, nullptr ) ) );
+    {
+        const QString name = batch_job::outputNameFor( job, i, nullptr );
+        names.insert( batch_job::windowsFolderKey( name ), name );
+    }
     bool pastSelf = false;
     for( const QueuedJob &q : m_store.jobs() )
     {
@@ -274,7 +335,7 @@ QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobNam
             const QString key = name.isEmpty() ? QString() : batch_job::windowsFolderKey( name );
             if( !name.isEmpty() && names.contains( key ) )
             {
-                if( !writesHere( q.job.outputPath, key ) ) continue; /* r10 A1: each name is its own folder */
+                if( !writesHere( q.job.outputPath, names.value( key ), name ) ) continue; /* r10 A1: each name is its own folder */
                 if( otherJobName ) *otherJobName = q.job.name.isEmpty() ? q.job.id : q.job.name;
                 return name;
             }
@@ -401,6 +462,10 @@ void BatchManager::discardJobFiles( const QString &id )
     /* r8 (adversary 15437f24 A1): never through a link, at the job's folder or anywhere below it.
      * r10 (adversary 27cc02ae A1): nor at jobs itself or the job document; then nothing is deleted. */
     if( jobFilesCrossALink( m_store.directory(), id ) ) return;
+    /* r12 (adversary 43d3a7f3 A2): jobs is pinned while the job's files go, so it cannot become a link after that
+     * check; the job's folder is pinned by removeFolderKeepingLinks itself. */
+    const FolderPin jobs( QDir( m_store.directory() ).filePath( QStringLiteral("jobs") ) );
+    if( !jobs.held ) return;
     QFile::remove( m_store.jobFilePath( id ) );
     removeFolderKeepingLinks( QDir( m_store.directory() ).filePath( QStringLiteral("jobs/%1").arg( id ) ) );
 }
@@ -571,25 +636,34 @@ bool BatchManager::launch( QueuedJob *job )
         emit jobChanged( job->job.id );
         return false;
     }
-    if( !m_store.writeJobFile( *job, &error )
-     || !m_pool.start( job->job.id, m_store.jobFilePath( job->job.id ), &error ) )
-    {
+    const bool claimedBefore = job->outputClaimed;
+    auto fail = [&]( const QString &message ) {
         job->state = QueuedJobState::Failed;
-        job->message = error;
+        job->outputClaimed = claimedBefore;
+        job->message = message;
         persist();
         emit jobChanged( job->job.id );
         return false;
-    }
-    /* sol r8b A3: the child started, so it may have written into its output; from here on it owns that name. */
+    };
+    if( !m_store.writeJobFile( *job, &error ) ) return fail( error );
+    /* r12 (adversary 43d3a7f3 A3): Running and the output claim are saved BEFORE the child starts. A window killed after
+     * the start then reopens the job Paused (BatchJobStore::load maps running to paused) and Resume adds --resume; it
+     * never reopens Queued without resume. If the save fails, the child is not started. trySave tells nobody, so no
+     * listener sees the tentative Running state. */
+    job->state = QueuedJobState::Running;
     job->outputClaimed = true;
-    /* fable key3 B3: never record Running for a child the pool no longer holds (it already finished). */
+    QString saveError;
+    if( !trySave( &saveError ) ) return fail( saveError );
+    if( !m_pool.start( job->job.id, m_store.jobFilePath( job->job.id ), &error ) ) return fail( error );
+    /* sol r8b A3: the child started, so it may have written into its output; from here on it owns that name. */
+    /* fable key3 B3: never record Running for a child the pool no longer holds (it already finished; onJobFinished has
+     * set its final state). */
     if( !m_pool.isRunning( job->job.id ) )
     {
+        if( job->state == QueuedJobState::Running ) job->state = QueuedJobState::Queued; /* no finish arrived: as before r12 */
         persist();
         return false;
     }
-    job->state = QueuedJobState::Running;
-    persist();
     emit jobChanged( job->job.id );
     return true;
 }
