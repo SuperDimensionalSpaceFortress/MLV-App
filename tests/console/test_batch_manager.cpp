@@ -1364,7 +1364,7 @@ TEST(BatchManager, ARefusedDeleteLeavesAVisibleTrace)
  * jobFilesKept naming inner and logs it; the receipt goes and nothing behind the link is deleted; the walk itself
  * returns false and names inner. Sibling (the same silence): on Windows a receipt another program holds open without
  * delete sharing is kept and said the same way. The json's A1 input (a POSIX swap during the walk) cannot run on this
- * Windows host; the POSIX walk goes by descriptor instead (BatchManager.cpp, removeTreeAt). */
+ * Windows host; on Linux and macOS the walk keeps r12's one-time lstat check (r14: OPEN, card=BATCH-POSIX-FOLDER-WALK-BY-FD-1). */
 TEST(BatchManager, AKeptLinkOrFileInsideAJobFolderIsSaid)
 {
     IsolatedSettings settings;
@@ -1433,9 +1433,10 @@ TEST(BatchManager, AKeptLinkOrFileInsideAJobFolderIsSaid)
 
 /* r13 (adversary bf5cedd3 A1, the json's input with temporary folders): the store folder is renamed after the queue
  * was loaded and its path replaced by a link to a victim folder holding jobs/j.json and jobs/j/. Remove j then deletes
- * nothing in the victim. On Linux and macOS the store is held by descriptor from loadQueue and job files are deleted
- * relative to it; on Windows the swap itself is refused (queue.lock is held open inside the store, so the folder cannot
- * be renamed). The POSIX half is not run on this Windows host (card BATCH-POSIX-FOLDER-WALK-BY-FD-1). */
+ * nothing in the victim. Platforms exercised: Windows only. There the swap itself is refused (queue.lock is held open
+ * inside the store, so the folder cannot be renamed). r14 (hub ruling 2026-12-05): on Linux and macOS nothing holds the
+ * store, so this swap is not stopped there; that half is OPEN under card=BATCH-POSIX-FOLDER-WALK-BY-FD-1 and asserts
+ * nothing here. */
 TEST(BatchManager, AStoreSwappedForALinkAfterLoadDeletesNothingBehindIt)
 {
     IsolatedSettings settings;
@@ -1458,13 +1459,7 @@ TEST(BatchManager, AStoreSwappedForALinkAfterLoadDeletesNothingBehindIt)
 #ifdef Q_OS_WIN
         ASSERT_TRUE(!swappedAway);
 #else
-        ASSERT_TRUE(swappedAway);
-        ASSERT_TRUE(QFile::link( victim, storePath ));
-        m.removeJob( QStringLiteral("j") );
-        ASSERT_TRUE(QFileInfo::exists( victim + QStringLiteral("/jobs/j.json") ));
-        ASSERT_TRUE(QFileInfo::exists( victim + QStringLiteral("/jobs/j/keep.txt") ));
-        ASSERT_TRUE(!QFileInfo::exists( moved + QStringLiteral("/jobs/j/clip1.marxml") ));
-        QFile::remove( storePath );
+        if( swappedAway ) QDir().rename( moved, storePath ); /* card=BATCH-POSIX-FOLDER-WALK-BY-FD-1 */
 #endif
     }
 }
