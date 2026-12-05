@@ -14,7 +14,7 @@ Only rows with `kind` of `product` or `playback` are shown, plus owner asks
 tooling churn, not counted. Unclassified rows are not counted, even if
 the card name says PLAYBACK, unless the owner asked.
 
-generated_from: 2026-12-05T20:25:20Z
+generated_from: 2026-12-05T20:58:25Z
 
 ## Open product and playback cards
 

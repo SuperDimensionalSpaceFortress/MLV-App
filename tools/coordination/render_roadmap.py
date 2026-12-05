@@ -390,13 +390,20 @@ def render(data: dict) -> str:
     """The roadmap text. Each owner list starts at OWNER_LIST_MAX rows and all of them shrink, one row at a time, while the file is
     over ROADMAP_BUDGET_BYTES (_budget_size); product and playback rows are never dropped (a file over budget at cap 0 is over on
     product alone). The collapsed tier drops resolved product-kind owner asks from "Parked with reason"; table rows are never dropped."""
-    _CANONICAL_MEMO["rows"] = {}
+    if not _RENDER_DEPTH[0]:
+        _CANONICAL_MEMO["rows"] = {}
+    _RENDER_DEPTH[0] += 1
     try:
         return _render_tiers(data)
-    finally:   # (r3, pass 7 A1) the note, day and row memos live for one render() only
-        _note_text.cache_clear()
-        _utc_day.cache_clear()
-        _CANONICAL_MEMO.clear()
+    finally:   # (r3, pass 7 A1) the note, day and row memos live for one render() only; (pass 8 A3) the outermost one clears them, so a
+        _RENDER_DEPTH[0] -= 1   # nested or concurrent render() never empties the memos of one still running (every memo entry is exact)
+        if not _RENDER_DEPTH[0]:
+            _note_text.cache_clear()
+            _utc_day.cache_clear()
+            _CANONICAL_MEMO.clear()
+
+
+_RENDER_DEPTH = [0]   # (r3, pass 8 A3) render() calls in progress
 
 
 def _render_tiers(data: dict) -> str:
@@ -451,7 +458,12 @@ def _render_tiers(data: dict) -> str:
     # 2026-12-05: 25122 bytes collapsed, 16849 of them parked). Shrink that section only; the open table, the drain counts and the scope notes are
     # never touched, so this tier changes no file an earlier tier already fits. Nothing parked, nothing to shrink: never a new full-size tier.
     parked = [r for r in collapsed_stats[1] if r.get("origin") != OWNER]
-    return _shrink_parked(data, collapsed_stats, parked) if parked else collapsed
+    if parked:
+        return _shrink_parked(data, collapsed_stats, parked)
+    # (r3, pass 8 A1) nothing parked to shrink, yet the lean layout (the base's shorter header, no owner section, UTC days) can still fit where
+    # the collapsed text does not (19999 vs 20146 bytes). The smaller of the two is written, so a fitting lean text always wins.
+    lean = _render(data, 0, collapsed=True, lean=True, stats=collapsed_stats)
+    return lean if _budget_size(lean) < _budget_size(collapsed) else collapsed
 
 
 # (ROADMAP-RENDER-PARKED-BUDGET-1) the parked note lengths the last tier tries, longest first: NOTE_MAX, NOTE_MAX - step, ..., step, then 0

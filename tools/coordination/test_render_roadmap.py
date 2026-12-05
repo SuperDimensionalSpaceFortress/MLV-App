@@ -58,7 +58,8 @@ def synthetic(open_n: int, landed_n: int, queued_n: int) -> dict:
 def owner_reference(text: str) -> bool:
     """The file still points owner asks at card-queue.json: the collapsed owner line, or (lean layout, r2 pass 5 A1) the lean owner header.
     (r3, pass 7 A8) Scoped: the collapsed line counts only as a whole line of the "## Parked owner asks" section and the pointer only in the
-    header above `generated_from:`, so a park note that quotes either is never read as the reference."""
+    header above `generated_from:`, so a park note that quotes either is never read as the reference. (pass 8 A4) A CRLF checkout reads the same."""
+    text = text.replace("\r\n", "\n")
     header = text.split("\ngenerated_from:", 1)[0]
     owner_section = text.split("\n## Parked owner asks\n", 1)[1].split("\n## ", 1)[0] if "\n## Parked owner asks\n" in text else ""
     return render_roadmap.OWNER_COLLAPSED_LINE in owner_section.splitlines() or "`card-queue.json` holds them" in header
@@ -2309,6 +2310,53 @@ class ParkedBudgetR3Tests(unittest.TestCase):
         self.assertNotEqual(render_roadmap._render(data, 3), longest, "below the longest owner list the text changes")
         self.assertEqual(render_roadmap.render(data), render_roadmap._render(data, render_roadmap.OWNER_LIST_MAX))
 
+    # pass 8 A1 (review-adversary-ROADMAP-RENDER-PARKED-BUDGET-1-r3-fb161a16): with no ordinary parked row the shrink tier was skipped, so the
+    # collapsed text (20146 CRLF bytes) was written although the lean layout fits at 19999. Class: every tier that has a fitting layout
+    # writes it; with nothing parked, the lean layout is still a candidate (and when neither fits, the smaller is written).
+    def test_r3_p8_a1_with_nothing_parked_the_fitting_lean_layout_is_written(self) -> None:
+        rows = [row("PRODUCT-%03d" % i, "queued", "2026-11-20T00:00:00Z") for i in range(300)]
+        rows.append(row("MERGED", "merged", "2026-11-20T00:00:00Z", merged_utc="2026-12-05T23:59:59-01:00"))
+        rows.append(row("OWNER-RESOLVED", "parked", "2026-11-20T00:00:00Z", origin="owner", resolution="done", notes="closed owner park"))
+        data = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T16:54:00Z", "rows": rows,
+                "scope_notes": [{"title": "S", "text": "x" * 601}]}
+        text = render_roadmap.render(data)
+        self.assertLessEqual(render_roadmap._budget_size(text), ROADMAP_BUDGET_BYTES)
+        self.assertEqual(text, render_roadmap._render(data, 0, collapsed=True, lean=True))
+        self.assertEqual(len(table_cards(text)), 300, "open rows are never cut")
+        self.assertTrue(owner_reference(text), "the owner queue reference survives")
+        self.assertIn("| 2026-12-05 | 0 | 0 |\n| total | 0 | 0 |\n", text, "UTC days: the -01:00 merge lands on 2026-12-06, after the window")
+
+    # pass 8 A3 (minor, introduced): a second render() (another thread, or a nested call) cleared the memos of one still running, so the
+    # running one re-serialised its rows. Class: only the outermost render() clears the memos.
+    def test_r3_p8_a3_a_nested_render_leaves_the_outer_memos_in_place(self) -> None:
+        data = self.counting_board(600)
+        inner = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05", "rows": [row("B", "queued", "2026-12-04")]}
+        expected = render_roadmap.render(data)
+        calls, nested = {"n": 0}, {"done": False}
+        real_stats, real_json = render_roadmap._render_stats, render_roadmap.json
+
+        def stats(*args, **kwargs):
+            out = real_stats(*args, **kwargs)
+            if not nested["done"]:   # another render() runs and returns while the outer one is between its row sets
+                nested["done"] = True
+                render_roadmap.render(inner)
+            return out
+
+        class CountingJson:
+            @staticmethod
+            def dumps(*args, **kwargs):
+                calls["n"] += 1
+                return real_json.dumps(*args, **kwargs)
+        render_roadmap._render_stats, render_roadmap.json = stats, CountingJson
+        try:
+            text = render_roadmap.render(data)
+        finally:
+            render_roadmap._render_stats, render_roadmap.json = real_stats, real_json
+        self.assertTrue(nested["done"])
+        self.assertLessEqual(calls["n"], len(data["rows"]) + len(inner["rows"]), "the outer render's rows are serialised once")
+        self.assertEqual(text, expected)
+        self.assertEqual(render_roadmap._CANONICAL_MEMO, {}, "the outermost render() still clears its memos")
+
     # pass 7 A8 (minor, introduced): owner_reference() matched '`card-queue.json` holds them' anywhere, including an ordinary park note,
     # so it read an owner-free file as pointing owner asks at card-queue.json. Class: the oracle reads only the header and the owner section.
     def test_r3_p7_a8_owner_reference_ignores_a_park_note_that_quotes_the_pointer(self) -> None:
@@ -2320,6 +2368,12 @@ class ParkedBudgetR3Tests(unittest.TestCase):
         self.assertFalse(owner_reference(text))
         lean_owner = render_roadmap.HEADER_LEAN_OWNER + "generated_from: x\n"
         self.assertTrue(owner_reference(lean_owner))
+        # pass 8 A4 (minor, introduced): the scoped oracle missed a real collapsed pointer in a CRLF checkout of the same file.
+        collapsed = "# h\ngenerated_from: x\n\n## Parked owner asks\n\n%s\n\n## Parked with reason\n" % render_roadmap.OWNER_COLLAPSED_LINE
+        for text in (lean_owner, collapsed):
+            with self.subTest(text=text[:20]):
+                self.assertTrue(owner_reference(text))
+                self.assertTrue(owner_reference(text.replace("\n", "\r\n")))
 
 
 if __name__ == "__main__":
