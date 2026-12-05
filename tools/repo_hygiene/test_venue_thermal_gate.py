@@ -1312,6 +1312,9 @@ class ThermalGateRunnerTests(unittest.TestCase):
                              "Set-Item Function:\\Stop-Usage -Value { 'CALLER-STOP-USAGE' } -Options ReadOnly,AllScope; ",
                  "BATCH_USAGE CALLER_FUNCTION_CONSTANT names=Set-Stop,Wait-ThermalSleep"),
                 ("readonly", "Set-Item Function:\\Stop-Usage -Value { 'CALLER-STOP-USAGE' } -Options ReadOnly,AllScope; ",
+                 "BATCH_USAGE -ClaimRenewSec 3000 is over half of -ClaimTtlSec 3600"),
+                # adversary-50adbd42.json A1 (pass 11): a MUTABLE AllScope function blocks the declaration too (FunctionAllScopeOptionCannotBeRemoved: a declaration may not drop AllScope)
+                ("mutable", "Set-Item Function:\\Stop-Usage -Value { 'CALLER-STOP-USAGE' } -Options AllScope; ",
                  "BATCH_USAGE -ClaimRenewSec 3000 is over half of -ClaimTtlSec 3600")):
             with self.subTest(name):
                 r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", hostile + pins + call], capture_output=True, text=True, timeout=300, env=e)

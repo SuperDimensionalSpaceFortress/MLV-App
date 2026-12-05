@@ -315,7 +315,8 @@ foreach ($runnerFnName in $runnerFnNames) {
     $runnerFnOptions = $runnerFnItems.Get($runnerFnPath, $false, $true)[0].Options
     if (-not ($runnerFnOptions -band [System.Management.Automation.ScopedItemOptions]::AllScope)) { continue }
     if ($runnerFnOptions -band [System.Management.Automation.ScopedItemOptions]::Constant) { $runnerFnConstant.Add($runnerFnName) }
-    elseif ($runnerFnOptions -band [System.Management.Automation.ScopedItemOptions]::ReadOnly) { $runnerFnItems.Remove($runnerFnPath, $false, $true, $true) }
+    # adversary-50adbd42.json A1: a MUTABLE AllScope copy blocks the declaration too (a declaration may not drop AllScope), so every non-Constant AllScope copy is removed
+    else { $runnerFnItems.Remove($runnerFnPath, $false, $true, $true) }
 }
 if ($runnerFnConstant.Count -gt 0) {
     [Console]::Error.WriteLine("BATCH_USAGE CALLER_FUNCTION_CONSTANT names=$($runnerFnConstant -join ',') (a caller's Constant AllScope function holds a name this runner declares; run it with pwsh -NoProfile -File)")
