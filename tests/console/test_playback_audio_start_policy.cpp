@@ -459,6 +459,26 @@ TEST(PlaybackAudioStartSession, R10A2_UnmuteWaitsForTheOldPcmToDrainSweep)
     ASSERT_TRUE(unknown.waitMs == kUnmuteGuardMs);
 }
 
+// r10 fix iteration 1 (sol pass 23 A2 on f0cd31f2): a muted held sink is unmuted ONLY through the drain check, also when the
+// engine's queued estimate is 0 (that estimate leaves out the host buffer, where old PCM can still sit): servedMs=1000 and
+// processedMs=1000 is Wait 12 ms, never an immediate unmute. The production branch decides with decideUnmute itself; no
+// queuedMs bypass is left, and an unmuted sink is left alone.
+TEST(PlaybackAudioStartSession, R10A4_AZeroQueueHandoverStillWaitsForTheDrain)
+{
+    using playback_audio_start::decideUnmute;
+    using playback_audio_start::UnmuteStep;
+    const auto d = decideUnmute(true, 1000.0, 1000.0);
+    ASSERT_TRUE(d.step == UnmuteStep::Wait);
+    ASSERT_TRUE(d.waitMs == playback_audio_start::kUnmuteGuardMs);
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    const QString handOver = bodyBetween(audio, QStringLiteral("void beforeHandOver( double queuedMs ) override"),
+                                         QStringLiteral("// inside the commit (the session lock)"));
+    ASSERT_FALSE(handOver.isEmpty());
+    ASSERT_FALSE(handOver.contains(QStringLiteral("queuedMs > 0.0")));
+    ASSERT_TRUE(handOver.contains(QStringLiteral("if( !m_owner.m_pAudioOutput || !m_gate || !m_muted ) return;")));
+    ASSERT_TRUE(handOver.contains(QStringLiteral("playback_audio_start::decideUnmute( m_owner.m_session.isCurrent( session ), servedAtHandoverMs, processedMs() )")));
+}
+
 // r10 design machine (b), invariant b-I1 (sol pass 22 A2 on 5ae42410): a watched resync ticket that a commit landed reads Pending
 // until its sync is FINAL (every late-open retry done), so the GUI books its landing after the retained open, never the first.
 TEST(PlaybackAudioStartSession, R10B1_ALandedTicketIsPendingUntilItsSyncIsFinal)
