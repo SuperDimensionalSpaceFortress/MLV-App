@@ -17,9 +17,118 @@ env:
   QT_VERSION:   6.10.2
 
 jobs:
+  cuda-backend:
+    # WINDOWS-RELEASE-CUDA-DLL-PACKAGING-1. MLVApp.exe loads igpu_recon_cuda.dll from its own
+    # directory (src/mlv/llrawproc/llrawproc.c); without it the Playback backend setting's Auto
+    # (PR #962) can only pick the CPU. This job builds the DLL from this commit with the tracked
+    # tools\gpu\backend\build-backend-dll.ps1 (the recipe the Ultra-Magnus venue job runs) and the
+    # CUDA 12.6.3 compiler components from NVIDIA's own redist archives, each pinned to the sha256
+    # NVIDIA publishes in redistrib_12.6.3.json. nvcc links cudart statically by default, so no
+    # cudart64_*.dll ships. The DLL and the MSVC runtime of the compiler that built it go to the
+    # build job, which stages the DLL's import closure and refuses a release tree without it.
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      artifact: ${{ steps.collect.outputs.artifact }}
+
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      with:
+        persist-credentials: false
+
+    - name: Install CUDA 12.6.3 compiler components from NVIDIA redist archives
+      timeout-minutes: 15
+      shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+      run: |
+           $ProgressPreference = "SilentlyContinue"
+           $redist = "https://developer.download.nvidia.com/compute/cuda/redist/"
+           $archives = @(
+             @{ Path = "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.6.85-archive.zip"; Sha256 = "3fb9f76b87c37d02f947354be89b718ad5f2c76b6ab47995265bfa3a068a5e14" }
+             @{ Path = "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.6.77-archive.zip"; Sha256 = "7a313bc0c93b1a50bb03aa9783a199ae70c3b66e2d8084da65e8254a8577b925" }
+             @{ Path = "cuda_cuobjdump/windows-x86_64/cuda_cuobjdump-windows-x86_64-12.6.77-archive.zip"; Sha256 = "b9207c09a5d6b34e6bdd8ff2093b3d101ef85f08b34c8ba8d710050b522661ae" }
+             @{ Path = "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.6.77-archive.zip"; Sha256 = "469b783b6731964170b3d27ae214e97e2a63ec93c57ace3ed4052e6d01261f2e" }
+           )
+           $download = Join-Path $env:RUNNER_TEMP "cuda-redist-download"
+           $cudaRoot = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP "cuda-12.6.3"))
+           $cudaRootPrefix = $cudaRoot.TrimEnd('\') + '\'
+           New-Item -ItemType Directory -Path $download, $cudaRoot | Out-Null
+           Add-Type -AssemblyName System.IO.Compression.FileSystem
+           foreach ($archive in $archives) {
+             $leaf = Split-Path -Leaf $archive.Path
+             $zip = Join-Path $download $leaf
+             $fetched = $false
+             for ($attempt = 1; $attempt -le 3; $attempt++) {
+               try { Invoke-WebRequest -Uri ($redist + $archive.Path) -OutFile $zip -UseBasicParsing; $fetched = $true; break }
+               catch { Write-Output "download attempt $attempt of $leaf failed: $($_.Exception.Message)"; if ($attempt -lt 3) { Start-Sleep -Seconds (10 * $attempt) } }
+             }
+             if (-not $fetched) { throw "could not download $leaf after 3 attempts" }
+             $observed = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+             if ($observed -ne $archive.Sha256) { throw "sha256 mismatch for ${leaf}: pinned $($archive.Sha256), downloaded $observed" }
+             Write-Output "verified $leaf sha256=$observed bytes=$((Get-Item -LiteralPath $zip).Length)"
+             $top = [IO.Path]::GetFileNameWithoutExtension($leaf)
+             $reader = [IO.Compression.ZipFile]::OpenRead($zip)
+             try {
+               foreach ($entry in $reader.Entries) {
+                 $parts = $entry.FullName -split '/', 2
+                 if ($parts[0] -ne $top) { throw "unexpected entry outside $top in ${leaf}: $($entry.FullName)" }
+                 if ($parts.Count -lt 2 -or -not $parts[1]) { continue }
+                 $target = [IO.Path]::GetFullPath((Join-Path $cudaRoot $parts[1]))
+                 if (-not $target.StartsWith($cudaRootPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw "entry escapes the CUDA root in ${leaf}: $($entry.FullName)" }
+                 if ($entry.FullName.EndsWith('/')) { New-Item -ItemType Directory -Force -Path $target | Out-Null; continue }
+                 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+                 [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
+               }
+             } finally { $reader.Dispose() }
+           }
+           foreach ($required in @("bin\nvcc.exe", "bin\cuobjdump.exe", "lib\x64\cudart_static.lib", "include\cuda_runtime.h", "include\cuda_gl_interop.h")) {
+             if (-not (Test-Path -LiteralPath (Join-Path $cudaRoot $required) -PathType Leaf)) { throw "CUDA root lacks $required" }
+           }
+           & (Join-Path $cudaRoot "bin\nvcc.exe") --version
+           "CUDA_ROOT=$cudaRoot" >> $env:GITHUB_ENV
+
+    - name: Build the CUDA playback backend DLL
+      timeout-minutes: 20
+      shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+      run: |
+           & pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${{ github.workspace }}\tools\gpu\backend\build-backend-dll.ps1" -Dir "${{ github.workspace }}\tools\gpu\backend" -CudaRoot "$env:CUDA_ROOT" -SkipHarness
+           Get-Content -LiteralPath "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.arch.json"
+
+    - name: Collect the backend DLL and its compiler's MSVC runtime
+      id: collect
+      shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+      run: |
+           $backend = "${{ github.workspace }}\tools\gpu\backend"
+           $out = Join-Path $env:RUNNER_TEMP "cuda-backend"
+           $crtOut = Join-Path $out "crt"
+           New-Item -ItemType Directory -Path $crtOut | Out-Null
+           Copy-Item -LiteralPath (Join-Path $backend "igpu_recon_cuda.dll") -Destination $out
+           Copy-Item -LiteralPath (Join-Path $backend "igpu_recon_cuda.arch.json") -Destination $out
+           $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+           $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+           if (-not $vsRoot) { throw "MSVC (VC tools) not found via vswhere" }
+           $crtDir = Get-ChildItem -LiteralPath (Join-Path $vsRoot "VC\Redist\MSVC") -Directory |
+             Where-Object { $_.Name -match '^\d+(\.\d+)+$' } |
+             Sort-Object { [version]$_.Name } -Descending |
+             ForEach-Object { Get-ChildItem -LiteralPath (Join-Path $_.FullName "x64") -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue } |
+             Select-Object -First 1
+           if (-not $crtDir) { throw "no x64 Microsoft.VC*.CRT redist directory under $vsRoot" }
+           Write-Output "MSVC runtime source: $($crtDir.FullName)"
+           Get-ChildItem -LiteralPath $crtDir.FullName -Filter "*.dll" -File | Copy-Item -Destination $crtOut
+           Get-ChildItem -LiteralPath $out -Recurse -File | ForEach-Object { "{0}  {1,10}  {2}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Length, $_.FullName }
+           "artifact=cuda-backend-${{ github.run_id }}-${{ github.run_attempt }}" >> $env:GITHUB_OUTPUT
+
+    - name: Upload the CUDA playback backend
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      with:
+        name: ${{ steps.collect.outputs.artifact }}
+        path: ${{ runner.temp }}\cuda-backend
+        if-no-files-found: error
+        retention-days: 7
+
   build:
 
     runs-on: windows-latest
+    needs: cuda-backend
     timeout-minutes: 120
 
     steps:
@@ -199,6 +308,22 @@ jobs:
             python -m tools.repo_hygiene.extract_vendored_native_payload --repo-root "${{ github.workspace }}" --payload-id raw2mlv-windows-x86-compat --archive-reference raw2mlvWin64.zip --output-dir "${{ env.SOURCE_DIR }}\build\release" --verify-installed
             dir ${{ env.SOURCE_DIR }}\build\release
 
+    - name: Download the CUDA playback backend
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: ${{ needs.cuda-backend.outputs.artifact }}
+        path: ${{ runner.temp }}\cuda-backend
+
+    - name: Install the CUDA playback backend
+      run: |
+           python -m tools.release.windows_cuda_dll_package stage --dll "${{ runner.temp }}\cuda-backend\igpu_recon_cuda.dll" --def "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.def" --out-dir "${{ runner.temp }}\cuda-backend-stage" --runtime-dir "${{ runner.temp }}\cuda-backend\crt"
+           if ($LASTEXITCODE -ne 0) { throw "CUDA backend staging failed with exit code $LASTEXITCODE" }
+           foreach ($file in (Get-ChildItem -LiteralPath "${{ runner.temp }}\cuda-backend-stage" -File)) {
+             if (Test-Path -LiteralPath (Join-Path "${{ env.SOURCE_DIR }}\build\release" $file.Name)) { throw "CUDA backend file $($file.Name) would overwrite a file already in the release tree" }
+             Copy-Item -LiteralPath $file.FullName -Destination "${{ env.SOURCE_DIR }}\build\release"
+           }
+           Get-Content -LiteralPath "${{ runner.temp }}\cuda-backend\igpu_recon_cuda.arch.json"
+
     - name: Rename release folder
       working-directory: ${{ env.SOURCE_DIR }}\build
       run: |
@@ -206,6 +331,11 @@ jobs:
            python "${{ github.workspace }}\tools\release\build_stamp.py" verify --binary "${{ env.SOURCE_DIR }}\build\MLVApp\MLVApp.exe" --expected-sha "${{ github.sha }}"
            if ($LASTEXITCODE -ne 0) { throw "packaged build stamp verification failed with exit code $LASTEXITCODE" }
            dir
+
+    - name: Check the CUDA playback backend in the release tree
+      run: |
+           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.def"
+           if ($LASTEXITCODE -ne 0) { throw "the release tree lacks a loadable igpu_recon_cuda.dll (exit $LASTEXITCODE)" }
 
     - name: Print toolchain
       shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"

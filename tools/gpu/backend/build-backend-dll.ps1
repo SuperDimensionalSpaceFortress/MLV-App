@@ -8,12 +8,22 @@
 #   igpu_recon_cuda.cu, dll_test.cpp, igpu_recon.h
 # Outputs (in $Dir):
 #   igpu_recon_cuda.dll, igpu_recon_cuda.lib, igpu_recon_cuda.exp, dll_test.exe
+#
+# WINDOWS-RELEASE-CUDA-DLL-PACKAGING-1 (hosted CI, .github/workflows/Windows.yml):
+#   -CudaRoot <dir>  use this CUDA toolkit root (bin\nvcc.exe, bin\cuobjdump.exe) instead of the
+#                    newest one under C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA. The
+#                    release workflow unpacks NVIDIA's sha256-pinned redist archives there.
+#   -SkipHarness     stop after the DLL, dll_test.exe and the architecture sidecar are built,
+#                    exit 0, and do not run dll_test.exe: a hosted runner has no GPU and no oracle
+#                    vectors. The venue routes never pass it, so their behaviour is unchanged.
 param(
     [string]$Dir      = $PSScriptRoot,
     [string]$Vectors  = 'G:\Temp\mlv-gpu-profile\oracle\vectors',
     [string]$Arch     = 'portable',
     [string[]]$CudaArchitectures = @(),
-    [switch]$RunGlTexture
+    [switch]$RunGlTexture,
+    [string]$CudaRoot = '',
+    [switch]$SkipHarness
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Dir) { $Dir = 'G:\Temp\mlv-gpu-profile\backend' }
@@ -33,8 +43,13 @@ if (-not $vsRoot) { throw "MSVC (VC tools) not found via vswhere" }
 $vcvars = Join-Path $vsRoot 'VC\Auxiliary\Build\vcvars64.bat'
 if (-not (Test-Path $vcvars)) { throw "vcvars64 not found: $vcvars" }
 
-$cudaRoot = (Get-ChildItem 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA' -Directory |
-    Sort-Object Name -Descending | Select-Object -First 1).FullName
+if ($CudaRoot) {
+    if (-not (Test-Path -LiteralPath $CudaRoot -PathType Container)) { throw "-CudaRoot is not a directory: $CudaRoot" }
+    $cudaRoot = (Resolve-Path -LiteralPath $CudaRoot).Path
+} else {
+    $cudaRoot = (Get-ChildItem 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA' -Directory |
+        Sort-Object Name -Descending | Select-Object -First 1).FullName
+}
 $nvcc = Join-Path $cudaRoot 'bin\nvcc.exe'
 if (-not (Test-Path $nvcc)) { throw "nvcc not found under $cudaRoot" }
 $cudaBin = Join-Path $cudaRoot 'bin'
@@ -209,6 +224,11 @@ Write-Host "architecture sidecar: $archSidecar"
 Write-Host '--- artifacts ---'
 Get-ChildItem $Dir -Include igpu_recon_cuda.dll,igpu_recon_cuda.lib,igpu_recon_cuda.exp,igpu_recon_cuda.arch.json,dll_test.exe -File -ErrorAction SilentlyContinue |
     Select-Object Name,Length | Format-Table -AutoSize
+
+if ($SkipHarness) {
+    Write-Host 'dll_test skipped (-SkipHarness): the DLL, dll_test.exe and the architecture sidecar are built'
+    exit 0
+}
 
 # run the LoadLibrary parity harness (needs cudart on PATH)
 $env:PATH = "$cudaBin;$Dir;$env:PATH"
