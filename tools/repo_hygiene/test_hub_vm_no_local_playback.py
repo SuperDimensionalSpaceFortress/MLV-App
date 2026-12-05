@@ -7294,10 +7294,20 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
                                   capture_output=True, text=True, timeout=LINT_PROBE_BOUND_SEC, env=env)
         out: dict[str, list[int]] = {launcher: [-1] * len(cases) for _, launcher in labels}
         names = dict(labels)
+        # r14 (adversary pass 25 advisory A14): the probe's own number indexed the slots, so 'V GuardProbe0 -1 0' filled the last slot by
+        # negative indexing. A record is exactly 'V <listed guard> <unsigned index in range> <0|1>', each slot is filled once, and every
+        # other non-empty stdout line fails the collector.
+        bad: list[str] = []
         for ln in done.stdout.splitlines():
-            parts = ln.split()
-            if len(parts) == 4 and parts[0] == "V" and parts[1] in names:
-                out[names[parts[1]]][int(parts[2])] = int(parts[3])
+            if not ln.strip():
+                continue
+            m = re.fullmatch(r"V (GuardProbe\d+) (0|[1-9][0-9]*) ([01])", ln)
+            if m is None or m.group(1) not in names or int(m.group(2)) >= len(cases) or out[names[m.group(1)]][int(m.group(2))] != -1:
+                bad.append(ln)
+                continue
+            out[names[m.group(1)]][int(m.group(2))] = int(m.group(3))
+        self.assertEqual([], bad[:20], f"{exe}: {len(bad)} malformed, unlisted, out-of-range or repeated probe record(s)")
+        self.assertEqual("", done.stderr.strip(), f"{exe}: the probe wrote to stderr rc={done.returncode}")
         missing = [k for k, v in out.items() if -1 in v]
         self.assertEqual([], missing, f"{exe}: probe incomplete rc={done.returncode} stderr={done.stderr[-2000:]}")
         # r11 (adversary pass 22 advisory A9): every record arriving is not enough; the probe must also have exited 0.
@@ -7353,6 +7363,48 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "rc=17"):
                 self._verdicts(PWSH, cases)
         ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr="")
+        with mock.patch.object(subprocess, "run", return_value=ok):
+            self.assertEqual({launcher: vector for launcher in GUARDED_LAUNCHERS}, self._verdicts(PWSH, cases))
+
+    def test_red_r14_a_malformed_probe_record_fails_the_verdict_collector(self):
+        # r14 (adversary pass 25 advisory A14 on bfe4b98a): the collector indexed its slots with the probe's own number, so
+        # 'V GuardProbe0 -1 0' filled the LAST slot through Python's negative indexing and a complete-looking vector validated. Every
+        # record must name one listed guard, one case index in range, once, with a 0/1 verdict; a stray line or stderr on exit 0 fails.
+        # Generated rows: every guard x every malformation, each against the same clean vector (control: the clean vector is collected).
+        cases = list(self.VERDICT_ROWS)
+        last = len(cases) - 1
+        vector = [i % 2 for i in range(len(cases))]
+
+        def records(k_bad: int, swap: tuple[str, str] | None = None, extra: str = "") -> str:
+            lines = [f"V GuardProbe{k} {i} {v}" for k in range(len(GUARDED_LAUNCHERS)) for i, v in enumerate(vector)]
+            if swap is not None:
+                at = lines.index(swap[0].format(k=k_bad))
+                lines[at] = swap[1].format(k=k_bad)
+            return "\n".join(lines) + "\n" + extra.format(k=k_bad)
+
+        malformed = {
+            "negative index": (records, (f"V GuardProbe{{k}} {last} {vector[last]}", f"V GuardProbe{{k}} -1 {vector[last]}"), ""),
+            "index past the end": (records, (f"V GuardProbe{{k}} {last} {vector[last]}", f"V GuardProbe{{k}} {last + 1} {vector[last]}"), ""),
+            "duplicate record": (records, None, f"V GuardProbe{{k}} 0 {vector[0]}\n"),
+            "conflicting duplicate": (records, None, f"V GuardProbe{{k}} 0 {1 - vector[0]}\n"),
+            "signed index": (records, (f"V GuardProbe{{k}} 0 {vector[0]}", f"V GuardProbe{{k}} +0 {vector[0]}"), ""),
+            "verdict not 0/1": (records, (f"V GuardProbe{{k}} 0 {vector[0]}", "V GuardProbe{k} 0 2"), ""),
+            "negative verdict": (records, (f"V GuardProbe{{k}} 0 {vector[0]}", "V GuardProbe{k} 0 -1"), ""),
+            "unlisted guard": (records, None, f"V GuardProbe{len(GUARDED_LAUNCHERS)} 0 0\n"),
+            "stray line": (records, None, "WARNING: synthetic nonterminating warning\n"),
+        }
+        for k in range(len(GUARDED_LAUNCHERS)):
+            for label, (build, swap, extra) in malformed.items():
+                with self.subTest(guard=k, malformation=label):
+                    bad = subprocess.CompletedProcess(args=[], returncode=0, stdout=build(k, swap, extra), stderr="")
+                    with mock.patch.object(subprocess, "run", return_value=bad):
+                        with self.assertRaisesRegex(AssertionError, "probe record"):
+                            self._verdicts(PWSH, cases)
+        noisy = subprocess.CompletedProcess(args=[], returncode=0, stdout=records(0), stderr="synthetic nonterminating error")
+        with mock.patch.object(subprocess, "run", return_value=noisy):
+            with self.assertRaisesRegex(AssertionError, "stderr"):
+                self._verdicts(PWSH, cases)
+        ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=records(0), stderr="")
         with mock.patch.object(subprocess, "run", return_value=ok):
             self.assertEqual({launcher: vector for launcher in GUARDED_LAUNCHERS}, self._verdicts(PWSH, cases))
 
