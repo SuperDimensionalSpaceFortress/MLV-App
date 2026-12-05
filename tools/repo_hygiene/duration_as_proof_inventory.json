@@ -4216,22 +4216,12 @@
     },
     {
       "path": "platform/qt/PlaybackAudioStartPolicy.h",
-      "anchor": "if ( ! std :: isfinite ( sinceOpenMs ) ) return clockLagMs > 0.0 ? clockLagMs : 0.0 ;",
-      "class": "value_fallback_select",
-      "clock": "qpc_stage_clock",
-      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 fix iteration 1 (adversary pass 7 A3 on 86546806): a sink that cannot report its served content falls back to the clock reads around the gate open as the late-open lag, clamped at zero. A measured offset handed to the A/V policy, never a proof that a stage ran.",
-      "lines": [
-        366
-      ]
-    },
-    {
-      "path": "platform/qt/PlaybackAudioStartPolicy.h",
       "anchor": "return clockLagMs > 0.0 ? clockLagMs : 0.0 ;",
       "class": "value_fallback_select",
       "clock": "qpc_stage_clock",
-      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r5 (adversary pass 12 A2 on 0608c720): a ring that drained to the content end may still hold its tail in the host buffer, so the probe falls back to the clock reads around the gate open as the late-open lag, clamped at zero (the end bound stands the drift check down once the content ends). A measured offset handed to the A/V policy, never a proof that a stage ran.",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r7 (adversary pass 16 A4 on 80f4a523; was r5 pass 12 A2 and r3 pass 7 A3): clockBracketLagMs, the one fallback for a drained ring and for a sink that cannot report its served content: the clock reads around the gate open as the late-open lag, clamped at zero, used only inside kHandoverSlackMs (a wider bracket is NaN). A measured offset handed to the A/V policy, never a proof that a stage ran.",
       "lines": [
-        412
+        427
       ]
     },
     {
