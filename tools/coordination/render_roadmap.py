@@ -359,8 +359,6 @@ def render(data: dict) -> str:
     # therefore always fits here, with every resolved owner park either shown with its resolution or left out, never shown without it.
     owner_free = dict(data, rows=[r for r in data["rows"] if r.get("origin") != OWNER or r["state"] not in CLOSED_STATES])
     base_available = False
-    # (ROADMAP-RENDER-PARKED-BUDGET-1 r1 A1) every layout tried in full here is also a layout the parked shrink below may cut, in the same order
-    layouts = [lambda note_max, parked_cap: _render(data, 0, collapsed=True, parked_note_max=note_max, parked_cap=parked_cap)]
     for candidate, omit_lines in ((data, False), (owner_free, False), (data, True)):
         text = _render_base(candidate, omit_resolved_owner_lines=omit_lines)
         if text is None:
@@ -368,14 +366,19 @@ def render(data: dict) -> str:
         base_available = True
         if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
             return text
-        layouts.append(lambda note_max, parked_cap, c=candidate, o=omit_lines: _render_base(
-            c, omit_resolved_owner_lines=o, parked_note_max=note_max, parked_cap=parked_cap))
+    # (r1 A1) the base layout is leaner than the collapsed one (shorter header, no owner section), so it is shrunk too. (r1 pass 2 A2/A3) only on
+    # a board with no owner ask at all, where it shows exactly what the collapsed text shows (an owed owner ask keeps the collapsed queue
+    # reference), and with UTC-instant days, stamps and order (utc_days), so its drain counts are the collapsed text's, never textual days.
+    layouts = [lambda note_max, parked_cap: _render(data, 0, collapsed=True, parked_note_max=note_max, parked_cap=parked_cap)]
+    if not any(r.get("origin") == OWNER for r in data["rows"]):
+        layouts.append(lambda note_max, parked_cap: _render_base(data, parked_note_max=note_max, parked_cap=parked_cap, utc_days=True))
+    parked_n = sum(1 for r in data["rows"] if r["kind"] in KINDS and r["state"] == "parked" and r.get("origin") != OWNER)
     # (ROADMAP-RENDER-PARKED-BUDGET-1) every tier above is over, and the "Parked with reason" section can be most of the file (the live board of
     # 2026-12-05: 25122 bytes collapsed, 16849 of them parked). Shrink that section only, layout by layout (the collapsed text, then each base
     # candidate): the longest parked note length on the PARKED_NOTE_STEP ladder down to none at all, then the most parked lines behind one count
     # line. The open table, the drain counts and the scope notes are never touched, so this tier changes no file an earlier tier already fits.
     for layout in layouts:
-        shrunk = _shrink_parked(layout, len(data["rows"]))
+        shrunk = _shrink_parked(layout, parked_n)   # (r1 pass 2 A4) the cap is bounded by the parked rows, not every row
         if shrunk is not None:
             return shrunk
     if not base_available:
@@ -396,13 +399,12 @@ def _fits(text: str) -> bool:
     return _budget_size(text) <= ROADMAP_BUDGET_BYTES
 
 
-def _shrink_parked(layout, row_count: int) -> "str | None":
-    """`layout(note_max, parked_cap)` with its parked section shrunk until the file fits, or None when even no parked line fits (the open
-    table, drain section and scope notes alone are over budget; those are never shrunk here). Notes first, the longest fitting length on the
-    ladder; then lines, the most that fit. (r1 A2) Both are binary searches, so a board of n parked rows costs O(log n) renders, not O(n):
-    a shorter note limit never lengthens a line, and within 0..parked-1 each listed line costs more bytes than the count line's digits save."""
-    if not _fits(layout(0, 0)):
-        return None
+def _shrink_parked(layout, parked_n: int) -> "str | None":
+    """`layout(note_max, parked_cap)` with its parked section shrunk until the file fits, or None when it cannot (the open table, drain
+    section and scope notes alone are over budget; those are never shrunk here). Notes first, the longest fitting length on the ladder; then
+    lines, the most that fit. (r1 A2) Both are binary searches, so a board of n parked rows costs O(log n) renders, not O(n): a shorter note
+    limit never lengthens a line, and within caps 0..parked_n-1 each listed line costs more bytes than the count line's digits save.
+    (r1 pass 2 A1) the count line can be longer than the one short line it replaces, so cap 0 is tested only after the uncapped note-free text."""
     ladder = list(range(NOTE_MAX - PARKED_NOTE_STEP, 0, -PARKED_NOTE_STEP)) + [0]   # longest first; fitting is a suffix of it
     lo, hi = 0, len(ladder)
     while lo < hi:
@@ -413,8 +415,9 @@ def _shrink_parked(layout, row_count: int) -> "str | None":
             lo = mid + 1
     if lo < len(ladder):
         return layout(ladder[lo], None)
-    # every row count is an upper bound: a cap at or above the parked count renders the uncapped note-free text, which did not fit
-    lo, hi = 0, row_count   # invariant: cap lo fits
+    if parked_n < 1 or not _fits(layout(0, 0)):
+        return None
+    lo, hi = 0, parked_n - 1   # invariant: cap lo fits; cap parked_n is the uncapped note-free text, which did not fit
     while lo < hi:
         mid = (lo + hi + 1) // 2
         if _fits(layout(0, mid)):
@@ -425,7 +428,7 @@ def _shrink_parked(layout, row_count: int) -> "str | None":
 
 
 def _render_base(data: dict, omit_resolved_owner_lines: bool = False, parked_note_max: int = NOTE_MAX,
-                 parked_cap: "int | None" = None) -> "str | None":
+                 parked_cap: "int | None" = None, utc_days: bool = False) -> "str | None":
     """fork/master's render, verbatim apart from the helpers it inlined: no origin, resolution or owner section, days read as stamp[:10]
     (not as UTC instants), the base header. A last render tier. (r13) With omit_resolved_owner_lines the rows are still counted as master
     counts them but a resolved owner park gets no line and no placeholder is added, so that text is never larger than master's file: a board
@@ -450,6 +453,9 @@ def _render_base(data: dict, omit_resolved_owner_lines: bool = False, parked_not
 
     def sort_key(r: dict) -> tuple:
         return (r["priority"], r["source_ledger_stamp"], r["card"], _canonical(r))
+
+    if utc_days:   # (r1 pass 2 A2) the shrunk layout reads days, landings and order as the collapsed text does: UTC instants
+        day, landed_stamp, sort_key = _utc_day, _landed_stamp, _sort_key
 
     rows = [r for r in data["rows"] if r["kind"] in KINDS]
     open_rows = sorted((r for r in rows if r["state"] not in CLOSED_STATES), key=sort_key)
@@ -476,7 +482,7 @@ def _render_base(data: dict, omit_resolved_owner_lines: bool = False, parked_not
     out.append("|---|---|---|---|---|---|")
     for r in open_rows:
         out.append("| %s | %s | %s | %s | %s | %s |" % (
-            r["priority"], r["card"], r["kind"], r["state"], r["source_ledger_stamp"][:10], _chain(r)))
+            r["priority"], r["card"], r["kind"], r["state"], day(r["source_ledger_stamp"]).isoformat(), _chain(r)))
     if not open_rows:
         out.append("| - | (none open) | - | - | - | - |")
     out += ["", "## Drain", "", "product+playback open: %d" % len(open_rows),

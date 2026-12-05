@@ -1945,6 +1945,59 @@ class ParkedBudgetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             render_roadmap._render_base(data, parked_note_max=0, parked_cap=-1)
 
+    # adversary r1 pass 2 (review-adversary-ROADMAP-RENDER-PARKED-BUDGET-1-r1-feb2b7df)
+    def p2_board(self, scope_len: int, parked: list) -> dict:
+        rows = [row("PRODUCT-%03d" % i, "queued", "2026-12-04T00:00:00Z") for i in range(300)] + parked
+        return {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T16:54:00Z", "rows": rows,
+                "scope_notes": [{"title": "S", "text": "x" * scope_len}]}
+
+    def test_r1_p2_a1_an_uncapped_note_free_layout_that_fits_is_taken_although_cap_zero_does_not(self) -> None:
+        # one parked row "A": its note-free line is shorter than the count line, so cap 0 is larger than the uncapped text
+        for scope_len in range(590, 611):
+            data = self.p2_board(scope_len, [row("A", "parked", "2026-12-04T00:00:00Z", notes="n" * 140)])
+            fit = [lay for lay in (render_roadmap._render(data, 0, collapsed=True, parked_note_max=0),
+                                   render_roadmap._render_base(data, parked_note_max=0, utc_days=True)) if render_roadmap._fits(lay)]
+            with self.subTest(scope_len=scope_len):
+                text = render_roadmap.render(data)
+                if fit:
+                    self.assertLessEqual(render_roadmap._budget_size(text), ROADMAP_BUDGET_BYTES)
+                    self.assertIn("- A (P3)", text)
+
+    def test_r1_p2_a2_the_shrunk_base_layout_counts_landings_on_their_utc_day(self) -> None:
+        parked = [row("PARKED-" + "A" * 110 + "%03d" % i, "parked", "2026-12-04T00:00:00Z", notes="n" * 140) for i in range(80)]
+        merged = [row("MERGED-%d" % i, "merged", "2026-11-20T00:00:00Z", merged_utc="2026-11-28T23:59:59-01:00") for i in range(4)]
+        data = self.p2_board(520, parked + merged)
+        text = render_roadmap.render(data)
+        self.assert_fits_with_every_open_row(data, text)
+        self.assertIn("| 2026-11-29 | 4 | 0 |", text)
+        self.assertIn("4 landed", render_roadmap.drain_line(data))
+
+    def test_r1_p2_a3_an_owed_owner_ask_is_never_listed_as_an_ordinary_parked_row(self) -> None:
+        parked = [row("PARKED-" + "A" * 110 + "%03d" % i, "parked", "2026-12-04T00:00:00Z", notes="n" * 140) for i in range(80)]
+        owner = row("PARKED-OWNER", "parked", "2026-12-04T00:00:00Z", priority=1, origin="owner", notes="still owed")
+        text = render_roadmap.render(self.p2_board(520, parked + [owner]))
+        self.assertNotIn("- PARKED-OWNER (P1)\n", text)
+        if render_roadmap._fits(text):
+            self.assertIn(render_roadmap.OWNER_COLLAPSED_LINE, text)
+
+    def test_r1_p2_a4_the_cap_search_is_bounded_by_parked_rows_not_all_rows(self) -> None:
+        merged = [row("MERGED-%05d" % i, "merged", "2026-11-20T00:00:00Z", merged_utc="2026-11-21T00:00:00Z") for i in range(2000)]
+        data = self.p2_board(497, [row("A" * 120, "parked", "2026-12-04T00:00:00Z", notes="n" * 140)] + merged)
+        caps = []
+        real = render_roadmap._render
+
+        def spy(*a, **k):
+            if k.get("parked_cap") is not None:
+                caps.append(k["parked_cap"])
+            return real(*a, **k)
+        render_roadmap._render = spy
+        try:
+            render_roadmap.render(data)
+        finally:
+            render_roadmap._render = real
+        self.assertTrue(all(c <= 1 for c in caps), caps)
+        self.assertLessEqual(len(caps), 2, caps)
+
     def test_a_board_over_budget_on_open_rows_alone_keeps_every_open_row(self) -> None:
         data = self.board(400, 50)
         data["scope_notes"] = [{"title": "S", "text": "x" * 4000}]
