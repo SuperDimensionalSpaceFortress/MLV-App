@@ -7,7 +7,8 @@
 //   (2) BatchRunner::run prints DEBAYER_ADVISOR_SUMMARY immediately before the rendered COMPLETE line;
 //   (3) exportSingleFile (CDNG writes Bayer data and never debayers) does not reference the advisor;
 //   (4) no platform/qt source other than main.cpp and MLVApp.pro names DebayerAdvisor (no GUI caller in this slice);
-//       files in qmake's output folders (release, debug, build-*, obj, moc, ui, rcc and the dotted forms) are not sources;
+//       files in qmake's output folders (release, debug, obj, moc, ui, rcc, the dotted forms, and any top folder holding a
+//       .qmake.stash, i.e. a shadow build) are not sources; a folder is never skipped for its name starting with "build";
 //       a source file the scan cannot read is reported as unreadable:<path>, never skipped;
 //   (5) main.cpp registers --debayer-advisor-apply, keeps it out of renderedOptionSet, refuses it for CDNG (exit 2) and
 //       stores it in BatchContext; addBatchOptionShapes knows its shape;
@@ -181,19 +182,22 @@ TEST(DebayerAdvisorWiring, TheCdngExportDoesNotReferenceTheAdvisor)
 
 // ---- (4) no GUI caller ----------------------------------------------------------------------------------------------
 
-// True for a path (relative to platform/qt) inside a folder that holds build output, not sources.
-static bool isBuildOutputPath(const QString & rel)
+// True for a path (relative to root) inside a folder that holds build output, not sources.
+static bool isBuildOutputPath(const QString & root, const QString & rel)
 {
     if (!rel.contains(QLatin1Char('/'))) return false;
-    const QString top = rel.section(QLatin1Char('/'), 0, 0).toLower();
-    // Build output holds generated files, not sources: qmake's release / debug folders, build-* trees, and the
-    // OBJECTS_DIR / MOC_DIR / UI_DIR / RCC_DIR folders MLVApp.pro sets (obj, moc, ui, rcc on Windows; .obj, .moc, .ui,
-    // .rcc elsewhere). .gitignore lists the same folders, and no tracked file lives in any of them.
+    const QString topName = rel.section(QLatin1Char('/'), 0, 0);
+    // Build output holds generated files, not sources: qmake's release / debug folders and the OBJECTS_DIR / MOC_DIR /
+    // UI_DIR / RCC_DIR folders MLVApp.pro sets (obj, moc, ui, rcc on Windows; .obj, .moc, .ui, .rcc elsewhere).
+    // .gitignore lists the same folders, and no tracked file lives in any of them.
     static const QStringList outputFolders{ QStringLiteral("release"), QStringLiteral("debug"), QStringLiteral("obj"),
                                             QStringLiteral("moc"),     QStringLiteral("ui"),    QStringLiteral("rcc"),
                                             QStringLiteral(".obj"),    QStringLiteral(".moc"),  QStringLiteral(".ui"),
                                             QStringLiteral(".rcc") };
-    return outputFolders.contains(top) || top.startsWith(QStringLiteral("build"));
+    if (outputFolders.contains(topName.toLower())) return true;
+    // A shadow build (build-*) is known by the .qmake.stash qmake writes at its top, never by its name: a source folder
+    // whose name starts with "build" is still read. No tracked .qmake.stash exists under platform/qt.
+    return QFileInfo::exists(root + QLatin1Char('/') + topName + QStringLiteral("/.qmake.stash"));
 }
 
 // Reads a whole source file; false when it cannot be opened. The scan below takes it as a seam so a test can make one
@@ -219,7 +223,7 @@ static QStringList sourcesNamingTheAdvisor(const QString & root, int * scanned, 
     while (it.hasNext()) {
         const QString path = it.next();
         const QString rel = QDir(root).relativeFilePath(path);
-        if (isBuildOutputPath(rel)) continue;
+        if (isBuildOutputPath(root, rel)) continue;
         if (!suffixes.contains(QFileInfo(path).suffix().toLower())) continue;
         ++*scanned;
         QByteArray text;
