@@ -391,8 +391,10 @@ private:
      *  taken: its midpoint invented lag); none: NaN, unknown, and the drift check stands down (Eligibility::audioLagMs).
      *  A sink that cannot report its served content gives \a clockLagMs, the clock reads around the open.
      *  r4 (adversary pass 9 A1 on 75194f5d): the content opened at \a openedContentMs; once the gate has served it up to
-     *  \a contentEndMs the newest content served is the track's end, and the time since the backend drained it is no lag: a
-     *  drained track is no clock (NaN), never an invented lag that pulls an ended clock back inside the end bound. */
+     *  \a contentEndMs the newest content served is the track's end, and the time since the backend drained it is no lag: never
+     *  an invented lag that pulls an ended clock back inside the end bound. r5 (adversary pass 12 A2 on 0608c720): a ring that
+     *  drained may still have its tail in the host buffer (audible): the probe gives \a clockLagMs (as a sink that cannot report
+     *  its served content does), and the end bound (Eligibility::audioEndMs) stands the check down once the content ends. */
     double measuredContentLagMs( double plannedAudibleMs, double clockLagMs, double openedContentMs, double contentEndMs )
     {
         for( int attempt = 1; attempt <= kMaxHandoverAttempts; ++attempt )
@@ -407,7 +409,7 @@ private:
             // fix iteration 1 (pass 10 A3 on 652ebb4e): drained = served to the end AND nothing served is still queued (a tail in
             // the ring still plays, and the newest content served then times it like any other)
             if( contentExhausted( openedContentMs, sinceOpenMs, contentEndMs ) && !( servedMs - processedMs > 0.0 ) )
-                return std::numeric_limits<double>::quiet_NaN();
+                return clockLagMs > 0.0 ? clockLagMs : 0.0;
             const double midMs = 0.5 * ( beforeMs + afterMs );
             return midMs + outputLatencyMs( servedMs, processedMs, m_hostBufferMs ) - ( plannedAudibleMs + sinceOpenMs );
         }
