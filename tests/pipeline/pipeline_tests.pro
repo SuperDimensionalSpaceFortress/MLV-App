@@ -216,6 +216,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/GpuDeviceLossBreakerCore.h \
     $$REPO_ROOT/platform/qt/GpuCardIdentity.h \
     $$REPO_ROOT/platform/qt/AutomationSettings.h \
+    $$REPO_ROOT/platform/qt/DetachedThread.h \
     $$REPO_ROOT/platform/qt/PlaybackBackend.h \
     $$REPO_ROOT/platform/qt/PlaybackBackendPolicy.h \
     $$REPO_ROOT/platform/qt/GpuPreviewProcessing.h \

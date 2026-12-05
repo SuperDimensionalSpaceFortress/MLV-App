@@ -45,6 +45,9 @@ void resetProbeLatchForTesting();
 /*! \brief Tests only (r13, adversary pass 22 A1): the DLL install check the probe thread runs, in place of
  *  llrpGpuPlaybackReconBackendInstalled (nullptr restores it), so a test can stall a CPU start's menu read. */
 void setInstalledCheckForTesting( int ( *check )( void ) );
+/*! \brief Tests only (r14, adversary pass 25 A1): run between the probe thread's start and its detach (nullptr clears it); a
+ *  std::system_error it throws stands for a failed detach, which must neither terminate the app nor lose the probe's answer. */
+void setBeforeDetachForTesting( void ( *hook )( void ) );
 
 } // namespace playback_backend
 

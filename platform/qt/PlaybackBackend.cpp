@@ -6,6 +6,7 @@
 #include "PlaybackBackend.h"
 
 #include "CrashForensics.h"
+#include "DetachedThread.h"
 
 #include <QByteArray>
 #include <QDebug>
@@ -30,6 +31,8 @@ namespace
 std::atomic<int> g_probeWaitMsForTesting{ 0 };
 // r13 (adversary pass 22 A1): tests only, the install check in place of llrpGpuPlaybackReconBackendInstalled (a stuck file check)
 std::atomic<int ( * )( void )> g_installedCheckForTesting{ nullptr };
+// r14 (adversary pass 25 A1): tests only, run between the probe thread's start and its detach (a throw = a failed detach)
+std::atomic<void ( * )( void )> g_beforeDetachForTesting{ nullptr };
 // r10 (sol S3): a probe that did not answer within the wait; latched for the session (resetProbeLatchForTesting only)
 std::atomic<bool> g_probeTimedOut{ false };
 
@@ -77,10 +80,11 @@ Probe observeCuda( bool runProbe )
     const int waitMs = g_probeWaitMsForTesting.load() > 0 ? g_probeWaitMsForTesting.load() : kProbeWaitMs;
     const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( waitMs );
     const std::shared_ptr<ProbeRun> run = std::make_shared<ProbeRun>();
+    std::thread * worker = nullptr;
     try
     {
         int ( *const installedCheck )( void ) = g_installedCheckForTesting.load();
-        std::thread( [run, runProbe, installedCheck]() {
+        worker = new std::thread( [run, runProbe, installedCheck]() {
             const int installed = installedCheck ? installedCheck() : llrpGpuPlaybackReconBackendInstalled();
             int usable = 0;
             double ms = 0.0;
@@ -105,7 +109,7 @@ Probe observeCuda( bool runProbe )
             // r11 (adversary A1 on 115f56f4): a probe that returns after the wait leaves the session wedged. It used to clear
             // the wedge, and a late create that succeeded then let the GPU route run CUDA under the latched CPU label.
             run->done.notify_all();
-        } ).detach();
+        } );
     }
     catch( const std::system_error & )
     {
@@ -113,6 +117,9 @@ Probe observeCuda( bool runProbe )
         probe.reason = QStringLiteral( "probe thread not started" );
         return probe;
     }
+    // r14 (adversary pass 25 A1 on 471437e3): a detach that throws no longer terminates the app; the started probe runs on and
+    // is waited for below like a detached one, under the same deadline.
+    (void)detachOrKeep( worker, g_beforeDetachForTesting.load() );
     std::unique_lock<std::mutex> lock( run->mutex );
     const bool answered = run->done.wait_until( lock, deadline, [&run]() { return run->finished; } );
     // r10 adversary A4: a result published after the deadline is a timeout too, even when this thread sees it on waking
@@ -302,6 +309,11 @@ void setProbeWaitMsForTesting( int waitMs )
 void setInstalledCheckForTesting( int ( *check )( void ) )
 {
     g_installedCheckForTesting.store( check );
+}
+
+void setBeforeDetachForTesting( void ( *hook )( void ) )
+{
+    g_beforeDetachForTesting.store( hook );
 }
 
 void resetProbeLatchForTesting()

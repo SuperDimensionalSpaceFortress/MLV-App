@@ -5,6 +5,7 @@
 
 #include "../../platform/qt/AutomationSettings.h"
 #include "../../platform/qt/CrashForensics.h"
+#include "../../platform/qt/DetachedThread.h"
 #include "../../platform/qt/GpuCardIdentity.h"
 #include "../../platform/qt/GpuDebayer.h"
 #include "../../platform/qt/GpuDeviceLossBreaker.h"
@@ -522,7 +523,7 @@ TEST(PlaybackBackendApply, AProbeThatNeverAnswersIsBoundedLatchedAndTheStartGoes
     {
         struct Done { std::mutex m; std::condition_variable cv; bool done = false; };
         const std::shared_ptr<Done> done = std::make_shared<Done>();
-        std::thread([done, call]() {
+        (void)detachOrKeep(new std::thread([done, call]() {
             if (call == 0)
             {
                 llrpGpuPlaybackReconBackendInfo_t info;
@@ -548,7 +549,7 @@ TEST(PlaybackBackendApply, AProbeThatNeverAnswersIsBoundedLatchedAndTheStartGoes
             std::lock_guard<std::mutex> lock(done->m);
             done->done = true;
             done->cv.notify_all();
-        }).detach();
+        }));   // r14 (pass 25 A1 class): a failed detach keeps the handle, never std::terminate
         std::unique_lock<std::mutex> lock(done->m);
         ASSERT_TRUE(done->cv.wait_for(lock, std::chrono::seconds(3), [&done]() { return done->done; }));
     }
@@ -653,6 +654,54 @@ TEST(PlaybackBackendApply, APresetTurnedOnAfterAMenuReadTimedOutWedgesTheCudaRou
 
 namespace
 {
+// r14 (adversary pass 25 A1 on 471437e3): stands for std::thread::detach throwing after the worker started
+void detachThatFails()
+{
+    throw std::system_error(std::make_error_code(std::errc::invalid_argument), "detach failed (test)");
+}
+
+std::atomic<int> g_keptWorkerRan{0};
+
+struct FailedDetachScope
+{
+    FailedDetachScope() { playback_backend::setBeforeDetachForTesting(detachThatFails); }
+    ~FailedDetachScope() { playback_backend::setBeforeDetachForTesting(nullptr); }
+};
+} // namespace
+
+// r14 (adversary pass 25 A1 on 471437e3): `std::thread(...).detach()` on a temporary called std::terminate when detach threw,
+// because the still-joinable temporary was destroyed in the unwind before the catch. detachOrKeep keeps that handle instead: no
+// terminate (this process would end here), and the started worker still runs to the end.
+TEST(PlaybackBackendApply, AFailedDetachKeepsTheStartedWorkerAndNeverTerminates)
+{
+    g_keptWorkerRan.store(0);
+    std::thread *worker = new std::thread([]() { g_keptWorkerRan.fetch_add(1); });
+    ASSERT_FALSE(detachOrKeep(worker, detachThatFails));   // kept, still joinable, not destroyed
+    ASSERT_TRUE(worker->joinable());
+    worker->join();                                        // the test may still join the handle it was handed back
+    delete worker;
+    ASSERT_EQ(1, g_keptWorkerRan.load());
+    // ...and a detach that works deletes the handle and reads true
+    ASSERT_TRUE(detachOrKeep(new std::thread([]() {})));
+}
+
+// ...and the probe's own thread: a CPU start whose probe-thread detach fails still answers from that worker within the wait (not
+// installed here), instead of terminating the app or reading "probe thread not started" / "probe timed out".
+TEST(PlaybackBackendApply, AProbeThreadWhoseDetachFailsStillAnswersTheStart)
+{
+    Scope scope;
+    FailedDetachScope failedDetach;
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    playback_backend::applyAtStartup(false, false);
+    const playback_backend::Probe &probe = playback_backend::sessionProbe();
+    ASSERT_EQ(0, probe.installed);
+    ASSERT_TRUE(probe.reason != QStringLiteral("probe thread not started"));
+    ASSERT_TRUE(probe.reason != QStringLiteral("probe timed out"));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU"), labelNow());
+}
+
+namespace
+{
 // r11 (Grok G4): holds the backend mutex on a thread of its own, as a probe stuck in create holds it, and marks the session
 // wedged, as PlaybackBackend does when that probe times out. Torn down (a failed assert included): the wedge is cleared and the
 // mutex let go, so a read a regression left waiting returns and the later tests run.
@@ -705,7 +754,7 @@ struct ReadResult
 std::shared_ptr<ReadResult> readWithin(int which, int boundMs, bool *answered)
 {
     const std::shared_ptr<ReadResult> result = std::make_shared<ReadResult>();
-    std::thread([result, which]() {
+    (void)detachOrKeep(new std::thread([result, which]() {
         long long value = 0;
         std::string text;
         int rc = 0;
@@ -724,7 +773,7 @@ std::shared_ptr<ReadResult> readWithin(int which, int boundMs, bool *answered)
         result->text = text;
         result->done = true;
         result->cv.notify_all();
-    }).detach();
+    }));   // r14 (pass 25 A1 class): a failed detach keeps the handle, never std::terminate
     std::unique_lock<std::mutex> lock(result->m);
     *answered = result->cv.wait_for(lock, std::chrono::milliseconds(boundMs), [&result]() { return result->done; });
     return result;

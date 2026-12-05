@@ -300,6 +300,22 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         self.assertGreater(wedge, 0)
         self.assertLess(wedge, env)
 
+    def test_no_bounded_wait_worker_detaches_a_temporary_thread(self) -> None:
+        # r14 (adversary pass 25 A1 on 471437e3): the probe (whose stuck create holds this mutex) and the card read ran on
+        # `std::thread(...).detach()`. A detach that threw left the temporary joinable, and its destructor called std::terminate
+        # in the unwind before the catch. Each worker is now a heap handle passed to detachOrKeep, which keeps it on a failure.
+        for rel in ("platform/qt/PlaybackBackend.cpp", "platform/qt/GpuCardIdentity.cpp"):
+            with self.subTest(file=rel):
+                text = blank_comments((REPO_ROOT / rel).read_text(encoding="utf-8"))
+                self.assertIsNone(re.search(r"\)\s*\.\s*detach\s*\(\s*\)", text))
+                self.assertEqual(1, len(re.findall(r"=\s*new\s+std::thread\s*\(", text)))
+                self.assertEqual(1, len(re.findall(r"\bdetachOrKeep\s*\(\s*worker\b", text)))
+        helper = blank_comments((REPO_ROOT / "platform" / "qt" / "DetachedThread.h").read_text(encoding="utf-8"))
+        caught = helper.index("catch( const std::system_error & )")
+        self.assertLess(helper.index("worker->detach();"), caught)
+        self.assertLess(caught, helper.index("return false;"))
+        self.assertLess(helper.index("return false;"), helper.index("delete worker;"))
+
     def test_a_helper_whose_wedge_read_is_dead_or_gone_is_reported(self) -> None:
         wedge_exit = "        if(llrpGpuPlaybackReconWedged()) return 0;\n"
         after = "        if(!g_llrawproc_gpu_recon_lock_slice_for_testing)\n"

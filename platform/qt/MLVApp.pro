@@ -450,6 +450,7 @@ HEADERS += MainWindow.h \
     GpuDeviceLossBreaker.h \
     GpuDeviceLossBreakerCore.h \
     GpuCardIdentity.h \
+    DetachedThread.h \
     PlaybackBackend.h \
     PlaybackBackendPolicy.h \
     ../../tools/gpu/igpu_cuda_error.h \

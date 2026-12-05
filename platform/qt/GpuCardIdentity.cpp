@@ -7,6 +7,8 @@
 #include <QtGlobal>
 
 #ifdef Q_OS_WIN
+#include "DetachedThread.h"
+
 #include <QString>
 
 #include <chrono>
@@ -102,21 +104,24 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
     // Detached and shared: a driver that never answers costs the wait, not the start.
     const std::shared_ptr<Read> read = std::make_shared<Read>();
     const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    std::thread * worker = nullptr;
     try
     {
-        std::thread([read]() {
+        worker = new std::thread([read]() {
             std::vector<core::GpuIdentity> cards = enumerateNvidiaCards();
             std::lock_guard<std::mutex> lock(read->mutex);
             read->cards = std::move(cards);
             read->finishedAt = std::chrono::steady_clock::now();
             read->finished = true;
             read->done.notify_all();
-        }).detach();
+        });
     }
     catch (const std::system_error &)
     {
         return std::vector<core::GpuIdentity>();   // no thread: unknown
     }
+    // r14 (adversary pass 25 A1 sibling on 471437e3): a detach that throws keeps the started read, never std::terminate
+    (void)detachOrKeep(worker);
     std::unique_lock<std::mutex> lock(read->mutex);
     if (!read->done.wait_until(lock, deadline, [&read]() { return read->finished; }))
         return std::vector<core::GpuIdentity>();
