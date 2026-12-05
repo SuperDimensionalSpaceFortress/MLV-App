@@ -5721,7 +5721,13 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         outside the benign set (compared case-sensitively, so a name in another case is not benign)."""
         if not isinstance(sid, str) or not isinstance(admin, bool) or not isinstance(privileges, list) or not all(isinstance(p, str) for p in privileges):
             return None
-        return sid == "S-1-5-18" or admin or any(p not in cls.PIN_BENIGN_PRIVILEGES for p in privileges)
+        # r10 (adversary pass 13 A5): the SID is parsed (SecurityIdentifier); a string that is not one SID ('S' or 's', revision 1, an authority, at most 15 sub-authorities, decimal
+        # digits only) is unreadable, and the parsed (canonical) form is what is compared with SYSTEM
+        m = re.fullmatch(r"[Ss]-1-([0-9]+)((?:-[0-9]+){0,15})", sid)
+        if m is None or int(m.group(1)) >= 2 ** 48 or any(int(s) >= 2 ** 32 for s in m.group(2).split("-")[1:]):
+            return None
+        canonical = "S-1-" + str(int(m.group(1))) + "".join("-" + str(int(s)) for s in m.group(2).split("-")[1:])
+        return canonical == "S-1-5-18" or admin or any(p not in cls.PIN_BENIGN_PRIVILEGES for p in privileges)
 
     def test_pin_r3_a1_a_non_admin_token_with_a_cross_session_privilege_is_elevated(self) -> None:
         """r3 (adversary A1 on f9874bb4, introduced, major): elevated was SYSTEM-or-administrator only, so a non-admin token holding SeTcbPrivilege (which can set a token's session and start
@@ -6478,8 +6484,9 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertLess(enter, job.index("$exportWatch = [Diagnostics.Stopwatch]::StartNew()\n"))
         wait = job.index("Wait-AttrCudaProcessJobEmpty -Job $exportJob -RootHandle $app.SafeHandle -WaitMs 15000")
         self.assertLess(job.index("if (-not $app.WaitForExit(30000)) { $killConfirmed = $false }"), wait)
-        self.assertIn("if (-not $exportInJob) { $exportTree = try { Get-AttrCudaProcessTreeSnapshot", job)
-        self.assertIn("if (-not $exportInJob) { $exportTreeGone = try { Wait-AttrCudaProcessTreeGone", job)
+        # r10 (adversary pass 14 A2): the listing fallback runs only when the job was neither entered nor assigned
+        self.assertIn("if (-not $exportInJob -and -not $exportJobAssigned) { $exportTree = try { Get-AttrCudaProcessTreeSnapshot", job)
+        self.assertIn("if (-not $exportInJob -and -not $exportJobAssigned) { $exportTreeGone = try { Wait-AttrCudaProcessTreeGone", job)
         self.assertEqual(job.count("try { Close-AttrCudaProcessJob -Job $exportJob } catch { }"), 2)
         runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
         for name in ("Initialize-AttrCudaProcessJobNative", "Enter-AttrCudaProcessJob", "Wait-AttrCudaProcessJobEmpty", "Close-AttrCudaProcessJob"):
@@ -6535,7 +6542,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             self.skipTest("powershell.exe is absent")
         src = ARTIFACTS_MODULE.read_text(encoding="utf-8")
         parts = []
-        for name in ("Initialize-AttrCudaProcessPinNative", "Open-AttrCudaProcessBaselinePins", "Close-AttrCudaProcessBaselinePins", "Test-AttrCudaBaselinePin",
+        for name in ("Initialize-AttrCudaProcessPinNative", "Open-AttrCudaProcessBaselinePins", "Close-AttrCudaProcessBaselinePins", "Test-AttrCudaBaselinePin", "Test-AttrCudaBudgetSpent",
                      "Initialize-AttrCudaProcessJobNative", "Enter-AttrCudaProcessJob", "Wait-AttrCudaProcessJobEmpty", "Close-AttrCudaProcessJob"):
             m = re.search(r"(?ms)^function\s+" + re.escape(name) + r"\s*\{.*?^\}", src)
             self.assertIsNotNone(m, name)
