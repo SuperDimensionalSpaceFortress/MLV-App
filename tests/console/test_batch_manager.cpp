@@ -690,6 +690,63 @@ TEST(BatchManager, AResumeCreditSurvivesAStopBeforeTheFirstFrame)
     }
 }
 
+/* INAPP-BATCH-SPLIT-C-GUI-1 r10 (adversary 27cc02ae A2, the json's shape with placeholder clip paths): a resumed
+ * 100-frame CDNG job whose frames are all on disk. The child says FILE A frames=100, then RESUME A already_complete
+ * existing=100 (that record carries no credit=), and is stopped before its DONE. Those 100 frames are on disk: the row
+ * reads 100 at once, a save while it runs keeps 100, and the Paused (or crashed) row and queue.json stay at 100.
+ * Control: the DONE exported=0 skipped=100 that follows in a full run settles the clip at 100, never 200. */
+TEST(BatchManager, AResumedClipFoundCompleteCountsBeforeItsDone)
+{
+    IsolatedSettings settings;
+    for( const char *how : { "pause", "crash", "done" } )
+    {
+        QTemporaryDir store;
+        BatchManager m( store.path() );
+        QString error;
+        ASSERT_TRUE(m.loadQueue( &error ));
+        BatchJob job = cdngJob( QStringLiteral("r"), QStringLiteral("C:/clips/A"), QStringLiteral("A"), QStringLiteral("D:/out") );
+        job.resume = true;
+        ASSERT_TRUE(m.addJob( job, 100, &error ));
+        m.store().find( QStringLiteral("r") )->state = QueuedJobState::Running;
+        QJsonObject file = event( "file" );
+        file.insert( QStringLiteral("frames"), 100.0 );
+        QJsonObject resume = event( "resume" );
+        resume.insert( QStringLiteral("state"), QStringLiteral("already_complete") );
+        resume.insert( QStringLiteral("existing"), 100.0 );
+        resume.insert( QStringLiteral("highestSuffix"), 99.0 );
+        emit m.pool().jobEvent( QStringLiteral("r"), file );
+        emit m.pool().jobEvent( QStringLiteral("r"), resume );
+        ASSERT_EQ(100, (int)findJob( m, QStringLiteral("r") )->framesDone);
+        ASSERT_TRUE(m.store().save( &error ));
+        {
+            BatchJobStore reread( store.path() );
+            ASSERT_TRUE(reread.load( &error ));
+            ASSERT_EQ(100, (int)reread.at( 0 ).framesDone);
+        }
+        const QByteArray mode( how );
+        if( mode == "done" )
+        {
+            QJsonObject done = event( "done" );
+            done.insert( QStringLiteral("exported"), 0.0 );
+            done.insert( QStringLiteral("skipped"), 100.0 );
+            emit m.pool().jobEvent( QStringLiteral("r"), done );
+            ASSERT_EQ(100, (int)findJob( m, QStringLiteral("r") )->framesDone);
+            ASSERT_EQ(100, (int)findJob( m, QStringLiteral("r") )->framesTotal);
+            continue;
+        }
+        const bool pause = mode == "pause";
+        if( pause ) m.pauseJob( QStringLiteral("r") );
+        emit m.pool().jobFinished( QStringLiteral("r"), -1, pause );
+        const QueuedJob *q = findJob( m, QStringLiteral("r") );
+        ASSERT_TRUE(q != nullptr);
+        ASSERT_TRUE(q->state == ( pause ? QueuedJobState::Paused : QueuedJobState::Failed ));
+        ASSERT_EQ(100, (int)q->framesDone);
+        BatchJobStore reread( store.path() );
+        ASSERT_TRUE(reread.load( &error ));
+        ASSERT_EQ(100, (int)reread.at( 0 ).framesDone);
+    }
+}
+
 /* INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary 09c50a6c A3, the json's input with placeholder clip paths): queue.json holds
  * paused jobs "a" and "A". On Windows both names are one folder, jobs/a, so they are one job id: the second is not
  * listed (it is kept verbatim in the file, like any entry this build cannot take) and removing "a" deletes nothing
@@ -1040,6 +1097,51 @@ TEST(BatchManager, RemovingAJobNeverDeletesThroughALink)
     error.clear();
     ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("n"), QStringLiteral("C:/clips/C"), QStringLiteral("C"), QString() ), 0, &error ));
     ASSERT_TRUE(QFileInfo::exists( keepFile ));
+}
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r10 (adversary 27cc02ae A1, the json's shape with placeholder clip paths and a temporary
+ * folder for C:/keep): the store's jobs folder itself is a link to keep, which holds j.json and j/unrelated.txt. The
+ * paused job j is loaded and Remove is pressed: it stays listed (in the window and in queue.json), its row says why,
+ * and nothing behind the link is deleted. Sibling: a refused add whose new id n has files behind that link deletes
+ * none of them. */
+TEST(BatchManager, RemovingAJobNeverDeletesThroughALinkedJobsFolder)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString keep = root.filePath( QStringLiteral("keep") );
+    writeFile( keep + QStringLiteral("/j.json"), "{}" );
+    writeFile( keep + QStringLiteral("/j/unrelated.txt"), "keep" );
+    writeFile( keep + QStringLiteral("/n.json"), "{}" );
+    writeFile( keep + QStringLiteral("/n/unrelated.txt"), "keep" );
+    QTemporaryDir store;
+    writeQueue( store.path(),
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"paused\",\"job\":{\"id\":\"j\",\"clips\":[{\"path\":\"C:/clips/A\",\"outputName\":\"A\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}}]}" );
+    const FolderLink jobs( store.filePath( QStringLiteral("jobs") ), keep );
+    ASSERT_TRUE(jobs.made);
+    BatchManager m( store.path() );
+    m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_EQ(1, m.store().jobs().size());
+
+    m.removeJob( QStringLiteral("j") );
+    ASSERT_TRUE(QFileInfo::exists( keep + QStringLiteral("/j.json") ));
+    ASSERT_TRUE(QFileInfo::exists( keep + QStringLiteral("/j/unrelated.txt") ));
+    const QueuedJob *q = findJob( m, QStringLiteral("j") );
+    ASSERT_TRUE(q != nullptr);
+    ASSERT_TRUE(q->message.contains( QStringLiteral("link") ));
+    {
+        BatchJobStore reread( store.path() );
+        ASSERT_TRUE(reread.load( &error ));
+        ASSERT_TRUE(reread.find( QStringLiteral("j") ) != nullptr);
+    }
+
+    /* a refused new job (no destination) whose id has files behind the linked jobs folder */
+    error.clear();
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("n"), QStringLiteral("C:/clips/C"), QStringLiteral("C"), QString() ), 0, &error ));
+    ASSERT_TRUE(QFileInfo::exists( keep + QStringLiteral("/n.json") ));
+    ASSERT_TRUE(QFileInfo::exists( keep + QStringLiteral("/n/unrelated.txt") ));
 }
 
 /* r8 (adversary 15437f24 A2, the json's input): queue.json holds an entry this build cannot read (job schema
