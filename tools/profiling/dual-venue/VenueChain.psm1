@@ -2588,7 +2588,7 @@ function Get-VenueProcessTreeHelperSource {
     # starts (r7, sol r6d B2); a file that will not read or a missing function throws, and the caller then counts the tree as unknown (an unconfirmed kill on timeout).
     param([string]$Path = $script:VenueProcessTreeModulePath)
     $src = [IO.File]::ReadAllText($Path)
-    @(foreach ($name in 'Get-AttrCudaProcessTreeSnapshot', 'Wait-AttrCudaProcessTreeGone', 'Initialize-AttrCudaProcessPinNative', 'Open-AttrCudaProcessBaselinePins', 'Close-AttrCudaProcessBaselinePins', 'Test-AttrCudaBaselinePin') {
+    @(foreach ($name in 'Get-AttrCudaProcessTreeSnapshot', 'Wait-AttrCudaProcessTreeGone', 'Initialize-AttrCudaProcessPinNative', 'Open-AttrCudaProcessBaselinePins', 'Close-AttrCudaProcessBaselinePins', 'Test-AttrCudaBaselinePin', 'Test-AttrCudaBudgetSpent') {
         $mm = [regex]::Match($src, '(?ms)^function\s+' + [regex]::Escape($name) + '\s*\{.*?^\}')
         if (-not $mm.Success) { throw "VENUE_PROCESS_TREE_HELPER_MISSING AttrCudaArtifacts.psm1 defines no extractable $name" }
         $mm.Value
@@ -2603,6 +2603,8 @@ $script:VenueBaselineClock = $null
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1: the pins of the cached listing live exactly as long as that listing (closed on refresh, on the short-grant expiry and when this module is removed), which is what
 # keeps reuse of the cache sound: a pinned pid cannot be handed to a new process while the listing stands.
 $script:VenueBaselinePins = $null
+# r10 (CoS G6): $true when the cached pin set is not ok; the next call granted 5 s or more then lists and pins again (the 30 s clock is kept, so the short-grant expiry still runs)
+$script:VenueBaselineRepin = $false
 try { . ([scriptblock]::Create((Get-VenueProcessTreeHelperSource))); $script:VenueProcessTreeHelpersLoaded = $true } catch { $script:VenueProcessTreeHelpersLoaded = $false }
 $ExecutionContext.SessionState.Module.OnRemove = { try { Close-AttrCudaProcessBaselinePins -Pins $script:VenueBaselinePins } catch { } }
 
@@ -2699,7 +2701,7 @@ function Start-VenuePinNativeCompile {
     # r8 (adversary A3 on e3b0392f): -InTime is read right before BeginInvoke (see Test-VenueCompileInTime); out of time, nothing is dispatched and a later call in time starts it
     param([scriptblock]$InTime)
     $bound = $PSBoundParameters.ContainsKey('InTime')
-    if (-not $script:VenueProcessTreeHelpersLoaded -or $null -ne $script:VenuePinNativeCompile -or $null -ne ('AttrCudaWin32.ProcessPinNative3' -as [type])) { return }
+    if (-not $script:VenueProcessTreeHelpersLoaded -or $null -ne $script:VenuePinNativeCompile -or $null -ne ('AttrCudaWin32.ProcessPinNative4' -as [type])) { return }
     try { $ps = [PowerShell]::Create(); [void]$ps.AddScript([string]${function:Initialize-AttrCudaProcessPinNative})
         if (-not (Test-VenueCompileInTime -InTime $InTime -Bound $bound)) { $ps.Dispose(); return }
         $script:VenuePinNativeCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } } catch { $script:VenuePinNativeCompile = $false }
@@ -2753,7 +2755,7 @@ function Invoke-VenueBoundedProcess {
     $callMs = { $censusClock.Elapsed.TotalMilliseconds }.GetNewClosure()
     # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r8 (adversary A3 on e3b0392f): each background compile reads this, the call's ONE clock against its absolute bound, right before it dispatches
     $callInTime = { [double](& $callMs) -lt $TimeoutSec * 1000.0 }.GetNewClosure()
-    if ($script:VenueProcessTreeHelpersLoaded -and $TimeoutSec -ge 5 -and ($null -eq $script:VenueBaselineClock -or $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30)) {
+    if ($script:VenueProcessTreeHelpersLoaded -and $TimeoutSec -ge 5 -and ($null -eq $script:VenueBaselineClock -or $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30 -or $script:VenueBaselineRepin)) {
         try { Close-AttrCudaProcessBaselinePins -Pins $script:VenueBaselinePins } catch { }
         $script:VenueBaselinePins = $null
         $script:VenueBaseline = $null
@@ -2767,8 +2769,9 @@ function Invoke-VenueBoundedProcess {
         # again (with the type then loaded), instead of reusing the failed set for 30 s
         # r8 (adversary A2 on d90e6920): nor is a set refused for lack of time ('deadline-exceeded', or any set not ok once this call's allowance is spent), nor a set that is missing: the
         # next call in time lists and pins again instead of reusing a set it failed to obtain (its fallback would read baseline-pins-unavailable for 30 s)
-        $pinsInTime = & $callInTime
-        if ($null -eq $script:VenueBaselinePins -or (-not ($script:VenueBaselinePins.ok -eq $true) -and ((([string]$script:VenueBaselinePins.error) -like '*native-not-loaded*') -or (([string]$script:VenueBaselinePins.error) -like '*deadline-exceeded*') -or -not ($pinsInTime -eq $true)))) { $script:VenueBaselineClock = $null }
+        # r10 (CoS G6 + G8, adversary pass 13 A2 on 97351d0a): that used to be signalled by nulling the clock, which also switched off the short-grant 30 s expiry below (it runs only on a
+        # clock). ONE flag, "re-pin on the next long grant", is now set for EVERY not-ok set (missing, native-not-loaded, deadline-exceeded, unknown, any other) and the clock is kept.
+        $script:VenueBaselineRepin = -not ($null -ne $script:VenueBaselinePins -and $script:VenueBaselinePins.ok -eq $true)
     } elseif ($TimeoutSec -lt 5 -and $null -ne $script:VenueBaselineClock -and $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30) {
         # sol r2-b A4 on ac0d5b6d: a short grant refreshes nothing, but it never reuses a listing older than 30 s either (none: an unknown tree on a timeout)
         try { Close-AttrCudaProcessBaselinePins -Pins $script:VenueBaselinePins } catch { }

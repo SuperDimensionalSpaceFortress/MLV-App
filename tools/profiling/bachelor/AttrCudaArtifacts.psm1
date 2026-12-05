@@ -5077,9 +5077,11 @@ function Initialize-AttrCudaProcessPinNative {
     # and wait result is a uint, FILETIME is an out long, and the last Win32 error is read INSIDE C#, right after the call (PowerShell's own calls overwrite it).
     # r4 (adversary A1 on b910eede): the token-privilege read (Names) is part of this one type, so a process compiles once and a bounded caller asks one question: is the type loaded?
     # r8 (adversary A2 on e3b0392f): Names takes the caller's spent check and reads it before EVERY native read (each GetTokenInformation, each LookupPrivilegeNameW) and once at the end;
-    # a check that reads spent (or no check at all) returns null at once, so no native read starts after the allowance. A changed definition, so a new type name (ProcessPinNative3).
-    if ('AttrCudaWin32.ProcessPinNative3' -as [type]) { return }
-    Add-Type -Namespace AttrCudaWin32 -Name ProcessPinNative3 -ErrorAction Stop -MemberDefinition (@(
+    # a check that reads spent (or no check at all) returns null at once, so no native read starts after the allowance. A changed definition, so a new type name (the r8 one).
+    # r10 (adversary pass 13 A1 / pass 14 A1 on 97351d0a): the check before the filling read sat BEFORE AllocHGlobal, so an allocation that crossed the bound still started the read; it now
+    # sits after the allocation, right before the filling GetTokenInformation. A changed definition, so a new type name (ProcessPinNative4).
+    if ('AttrCudaWin32.ProcessPinNative4' -as [type]) { return }
+    Add-Type -Namespace AttrCudaWin32 -Name ProcessPinNative4 -ErrorAction Stop -MemberDefinition (@(
             'public sealed class PinHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid {',
             '    private PinHandle() : base(true) {}',
             '    protected override bool ReleaseHandle() { return CloseHandle(handle); }',
@@ -5116,9 +5118,9 @@ function Initialize-AttrCudaProcessPinNative {
             '    int need = 0;',
             '    GetTokenInformation(token, 3, IntPtr.Zero, 0, out need);',
             '    if (need < 4 || need > 1048576) { return null; }',
-            '    if (spent()) { return null; }',
             '    IntPtr buf = Marshal.AllocHGlobal(need);',
             '    try {',
+            '        if (spent()) { return null; }',
             '        int got = 0;',
             '        if (!GetTokenInformation(token, 3, buf, need, out got)) { return null; }',
             '        int count = Marshal.ReadInt32(buf, 0);',
@@ -5141,8 +5143,10 @@ function Initialize-AttrCudaProcessPinNative {
 function Initialize-AttrCudaProcessJobNative {
     # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4: the native half of the export's job object. ONE Add-Type per process under a fixed, versioned type name; C# 5 only. The job handle is a SafeHandle
     # and never crosses into PowerShell as a number. No limit is set on the job: nothing is killed when it closes, and no process can break away from it.
-    if ('AttrCudaWin32.ProcessJobNative1' -as [type]) { return }
-    Add-Type -Namespace AttrCudaWin32 -Name ProcessJobNative1 -ErrorAction Stop -MemberDefinition (@(
+    # r10 (adversary pass 13 A1 / pass 14 A1 on 97351d0a): ListedPids takes the caller's spent check and reads it after its allocation, right before QueryInformationJobObject; no check at
+    # all (null) or one that reads spent returns null and starts no read. A changed definition, so a new type name (ProcessJobNative2).
+    if ('AttrCudaWin32.ProcessJobNative2' -as [type]) { return }
+    Add-Type -Namespace AttrCudaWin32 -Name ProcessJobNative2 -ErrorAction Stop -MemberDefinition (@(
             'public sealed class JobHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid {',
             '    private JobHandle() : base(true) {}',
             '    protected override bool ReleaseHandle() { return CloseHandle(handle); }',
@@ -5173,12 +5177,13 @@ function Initialize-AttrCudaProcessJobNative {
             '    return IsProcessInJob(process, h, out inside) && inside;',
             '}',
             # the process ids of the job (and of any job nested in it); null when the list cannot be read whole
-            'public static long[] ListedPids(JobHandle h) {',
-            '    if (h == null || h.IsClosed || h.IsInvalid) { return null; }',
+            'public static long[] ListedPids(JobHandle h, Func<bool> spent) {',
+            '    if (spent == null || h == null || h.IsClosed || h.IsInvalid) { return null; }',
             '    int max = 8192;',
             '    int len = 8 + IntPtr.Size * max;',
             '    IntPtr buf = Marshal.AllocHGlobal(len);',
             '    try {',
+            '        if (spent()) { return null; }',
             '        if (!QueryInformationJobObject(h, 3, buf, len, IntPtr.Zero)) { return null; }',
             '        int assigned = Marshal.ReadInt32(buf, 0);',
             '        int listed = Marshal.ReadInt32(buf, 4);',
@@ -5199,21 +5204,27 @@ function Enter-AttrCudaProcessJob {
     Never throws. Returns [pscustomobject]@{ ok; error; closed; selfPid; handle }. ok is $true only when the job was created, this process was assigned to it, and the job's own list reads
     exactly this process. Job objects nest (Windows 8 and later), so a job the process is already in does not matter; one that forbids nesting gives ok=$false and the caller falls back to
     the process-listing proof. The job has no limits: nothing is killed when the handle closes, and no member can break away. The process stays in the job until it exits.
+    r10 (adversary pass 14 A2 on 97351d0a): the record also carries assigned, $true once AssignSelf succeeded. That assignment cannot be undone, so a job this process is in but whose
+    first list cannot be read is NOT "no job": it is ok=$false, assigned=$true, error 'job-assigned-unreadable: ...', and the caller reads it as an unconfirmed kill, never as the listing
+    fallback. -ReadPids is the test seam for that first list.
     #>
-    param()
+    param([scriptblock]$ReadPids)
     $h = $null
+    $assigned = $false
     try {
         Initialize-AttrCudaProcessJobNative
         $err = 0
-        $h = [AttrCudaWin32.ProcessJobNative1]::Create([ref]$err)
+        $h = [AttrCudaWin32.ProcessJobNative2]::Create([ref]$err)
         if ($null -eq $h) { throw [System.InvalidOperationException]::new("create error=$err") }
-        if (-not [AttrCudaWin32.ProcessJobNative1]::AssignSelf($h, [ref]$err)) { throw [System.InvalidOperationException]::new("assign error=$err") }
-        $listed = @([AttrCudaWin32.ProcessJobNative1]::ListedPids($h))
+        if (-not [AttrCudaWin32.ProcessJobNative2]::AssignSelf($h, [ref]$err)) { throw [System.InvalidOperationException]::new("assign error=$err") }
+        $assigned = $true
+        $listed = @(if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative2]::ListedPids($h, [Func[bool]]{ $false }) })
         if ($listed.Count -ne 1 -or -not ($listed[0] -is [long]) -or $listed[0] -ne [int64]$PID) { throw [System.InvalidOperationException]::new('the new job does not list this process alone') }
-        [pscustomobject]@{ ok = $true; error = $null; closed = $false; selfPid = [int64]$PID; handle = $h }
+        [pscustomobject]@{ ok = $true; assigned = $true; error = $null; closed = $false; selfPid = [int64]$PID; handle = $h }
     } catch {
         if ($null -ne $h) { try { $h.Dispose() } catch { } }
-        [pscustomobject]@{ ok = $false; error = "job-unavailable: $([string]$_.Exception.Message -replace '\s+', ' ')"; closed = $false; selfPid = [int64]$PID; handle = $null }
+        $why = $(if ($assigned) { 'job-assigned-unreadable' } else { 'job-unavailable' })
+        [pscustomobject]@{ ok = $false; assigned = $assigned; error = "${why}: $([string]$_.Exception.Message -replace '\s+', ' ')"; closed = $false; selfPid = [int64]$PID; handle = $null }
     }
 }
 
@@ -5239,15 +5250,19 @@ function Wait-AttrCudaProcessJobEmpty {
         # r6 (adversary A1 on 1c6031d9): the clock is read before EVERY job read, so no read starts once -WaitMs is spent (a zero allowance reads nothing; a read that started inside the
         # bound and ended past it is still not believed, below)
         if ($watch.Elapsed.TotalMilliseconds -ge $WaitMs) { return (& $answer $false @() 'deadline-exceeded') }
-        $rootRead = @(try { if ($null -ne $RootInJob) { & $RootInJob } else { [AttrCudaWin32.ProcessJobNative1]::Contains($jobHandle, $RootHandle) } } catch { 'unreadable' })
+        $rootRead = @(try { if ($null -ne $RootInJob) { & $RootInJob } else { [AttrCudaWin32.ProcessJobNative2]::Contains($jobHandle, $RootHandle) } } catch { 'unreadable' })
+        # r10 (adversary pass 13 A1 / pass 14 A1): the job list reads this same bound again inside ListedPids, after its allocation and right before QueryInformationJobObject
+        $jobSpent = [Func[bool]]{ $watch.Elapsed.TotalMilliseconds -ge $WaitMs }
         if ($rootRead.Count -ne 1 -or -not ($rootRead[0] -is [bool]) -or -not $rootRead[0]) { return (& $answer $false @() 'root-not-in-job') }
         $left = @()
         while ($true) {
             if ($watch.Elapsed.TotalMilliseconds -ge $WaitMs) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
-            $listed = @(try { if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative1]::ListedPids($jobHandle) } } catch { 'unreadable' })
+            $listed = @(try { if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative2]::ListedPids($jobHandle, $jobSpent) } } catch { 'unreadable' })
             # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on e3b0392f): a read that ended at exactly the bound left no allowance, so it is late too (was -gt)
             $late = $watch.Elapsed.TotalMilliseconds -ge $WaitMs
             $readable = ($listed.Count -gt 0) -and (@($listed | Where-Object { -not ($_ -is [long]) }).Count -eq 0) -and (@($listed | Where-Object { $_ -is [long] -and $_ -eq [int64]$PID }).Count -eq 1)
+            # r10: a list the bound refused (ListedPids answered null because the check read spent) is the deadline, not an unreadable job
+            if (-not $readable -and $late -and $listed.Count -eq 1 -and $null -eq $listed[0]) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
             if (-not $readable) { return (& $answer $false @() 'job-unreadable') }
             $left = @($listed | Where-Object { $_ -ne [int64]$PID } | Sort-Object)
             if ($late) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
@@ -5269,6 +5284,29 @@ function Close-AttrCudaProcessJob {
         try { if ($null -ne $jp['handle'].Value) { $jp['handle'].Value.Dispose() } } catch { }
         $Job.closed = $true
     } catch { }
+}
+
+function Test-AttrCudaBudgetSpent {
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r10 (CoS G7, adversary pass 13 A4 / pass 14 A5 on 97351d0a): the ONE reader of a caller's -BudgetMs bound. Three predicates used to read it with three
+    # rules (a negative budget was unbounded to two of them and spent to the third; NaN went both ways), so one snapshot refused its pin proof while it still ran the scan. The rule:
+    # a budget of 0 is no bound (never spent); any other budget that is not one finite number, or is negative, is spent; an elapsed read that is not one finite number is spent; with
+    # -NeedMs above 0 the bound is spent when what is left (budget - elapsed) is under -NeedMs, otherwise when elapsed is not strictly under the budget (a read at the bound has no
+    # allowance left). A -NeedMs that is not a finite number is spent. -Unbounded answers only "is this budget 0" ($true for 0, $false for anything else) and reads no elapsed value.
+    # Never throws; answers one boolean.
+    param([AllowNull()][object]$BudgetMs, [AllowNull()][object]$ElapsedMs, [AllowNull()][object]$NeedMs = 0.0, [switch]$Unbounded)
+    try {
+        # one finite number each (budget, elapsed, need), read in one pass: a $null, a string, NaN or an infinity is not
+        $finite = @(foreach ($x in @($BudgetMs, $ElapsedMs, $NeedMs)) { [bool](($x -is [double] -or $x -is [int] -or $x -is [long] -or $x -is [single] -or $x -is [decimal]) -and -not [double]::IsNaN([double]$x) -and -not [double]::IsInfinity([double]$x)) })
+        $zero = $finite[0] -and ([double]$BudgetMs -eq 0.0)
+        if ($Unbounded) { return [bool]$zero }
+        if ($zero) { return $false }
+        if (-not $finite[0] -or [double]$BudgetMs -lt 0.0) { return $true }
+        if (-not $finite[1]) { return $true }
+        if (-not $finite[2]) { return $true }
+        $b = [double]$BudgetMs; $e = [double]$ElapsedMs; $n = [double]$NeedMs
+        if ($n -gt 0.0) { return [bool](($b - $e) -lt $n) }
+        return [bool](-not ($e -lt $b))
+    } catch { return (-not $Unbounded) }
 }
 
 function Open-AttrCudaProcessBaselinePins {
@@ -5295,8 +5333,9 @@ function Open-AttrCudaProcessBaselinePins {
     $elevatedRead = $(if ($PSBoundParameters.ContainsKey('Elevated')) { $Elevated } else { $null })
     # r1 fix (adversary A2 on 989d3956): a caller that owns an absolute bound passes it (-BudgetMs on its own -Clock, read at each decision); once the bound is spent no further pid is opened and
     # the set is ok=$false (every handle opened so far disposed). A clock read that is not ONE finite number is a spent bound. No -BudgetMs: unbounded (the job, which has no outer bound here).
-    $pinBudgetSpent = { if ($BudgetMs -le 0) { return $false }; if ($null -eq $Clock) { return $true }; $read = @(try { & $Clock } catch { $null }); $v = $(if ($read.Count -eq 1) { $read[0] } else { $null })
-        if (-not ($v -is [double] -or $v -is [int] -or $v -is [long] -or $v -is [single] -or $v -is [decimal]) -or [double]::IsNaN([double]$v) -or [double]::IsInfinity([double]$v)) { return $true }; [bool]([double]$v -ge $BudgetMs) }
+    # r10 (CoS G7): the bound is read by Test-AttrCudaBudgetSpent alone (a negative or NaN budget is now spent here too, as it is in the snapshot)
+    $pinBudgetSpent = { if (Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -Unbounded) { return $false }; if ($null -eq $Clock) { return $true }; $read = @(try { & $Clock } catch { $null }); $v = $(if ($read.Count -eq 1) { $read[0] } else { $null })
+        Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -ElapsedMs $v }
     $census = [ordered]@{ pinned = 0; refused = 0; kernel = 0; gone = 0; mismatch = 0; unverified = 0 }
     $pins = @{}
     $opened = [System.Collections.Generic.List[object]]::new()
@@ -5309,8 +5348,8 @@ function Open-AttrCudaProcessBaselinePins {
         if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
         $tokenWanted = -not $PSBoundParameters.ContainsKey('Elevated')
         $tokenSeam = $PSBoundParameters.ContainsKey('TokenFacts')
-        if ($BudgetMs -le 0 -and ($null -eq $OpenPin -or ($tokenWanted -and -not $tokenSeam))) { try { Initialize-AttrCudaProcessPinNative } catch { if ($null -eq $OpenPin) { throw } } }
-        $nativeLoaded = $null -ne ('AttrCudaWin32.ProcessPinNative3' -as [type])
+        if ((Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -Unbounded) -and ($null -eq $OpenPin -or ($tokenWanted -and -not $tokenSeam))) { try { Initialize-AttrCudaProcessPinNative } catch { if ($null -eq $OpenPin) { throw } } }
+        $nativeLoaded = $null -ne ('AttrCudaWin32.ProcessPinNative4' -as [type])
         # (a listing of kernel pids alone opens nothing, so it needs no native type: the refusal is made at the first pid that has to be opened)
         $openNative = $null -eq $OpenPin
         if ($tokenWanted) {
@@ -5330,7 +5369,7 @@ function Open-AttrCudaProcessBaselinePins {
                     # r7 fix 2 (adversary A2 on cebea179): the privilege read is a new native read, so it starts only while the bound is not spent (spent: the token stays unknown, $null)
                     if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
                     # r8 (adversary A2 on e3b0392f): and Names reads the same bound before each of its own native reads and once at the end (spent at any of them: null, so the token stays unknown)
-                    $factPrivs = [AttrCudaWin32.ProcessPinNative3]::Names($tokenId.Token, [Func[bool]]$pinBudgetSpent)
+                    $factPrivs = [AttrCudaWin32.ProcessPinNative4]::Names($tokenId.Token, [Func[bool]]$pinBudgetSpent)
                 }
                 # r4 (adversary A3 on b910eede): the names and the SID are compared character by character (a HashSet of strings is ordinal); -cnotcontains and -ceq skip ignorable characters
                 $benign = [System.Collections.Generic.HashSet[string]]::new([string[]]@('SeChangeNotifyPrivilege', 'SeShutdownPrivilege', 'SeUndockPrivilege', 'SeIncreaseWorkingSetPrivilege', 'SeTimeZonePrivilege'))
@@ -5349,10 +5388,13 @@ function Open-AttrCudaProcessBaselinePins {
                 # r8 (adversary A2 sibling on e3b0392f): the per-pid check of the loop ran a few statements before this open; the bound is read again right before it (spent: nothing is opened,
                 # the record is 'unverified' with no handle, and the set is then refused 'deadline-exceeded')
                 if (& $pinBudgetSpent) { return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $null; handle = $null } }
-                $pinH = [AttrCudaWin32.ProcessPinNative3]::Open([int]$Id, [ref]$err)
+                $pinH = [AttrCudaWin32.ProcessPinNative4]::Open([int]$Id, [ref]$err)
+                try {
+                # r10 (adversary pass 14 A3 on 97351d0a): everything after the open runs guarded; a throw before the record is emitted (a conversion, GetNewClosure) disposes the handle
+                # it had not yet handed to the cleanup list, and rethrows (the set is then refused)
                 $pinPid = [int]$Id
                 $pinErr = [int]$err
-                $reopen = { try { $e = 0; $r = [AttrCudaWin32.ProcessPinNative3]::Open($pinPid, [ref]$e); if ($null -ne $r) { $r.Dispose(); 'opened' } elseif ($e -eq 87) { 'gone' } elseif ($e -eq $pinErr) { 'denied' } else { 'other' } } catch { 'other' } }.GetNewClosure()
+                $reopen = { try { $e = 0; $r = [AttrCudaWin32.ProcessPinNative4]::Open($pinPid, [ref]$e); if ($null -ne $r) { $r.Dispose(); 'opened' } elseif ($e -eq 87) { 'gone' } elseif ($e -eq $pinErr) { 'denied' } else { 'other' } } catch { 'other' } }.GetNewClosure()
                 if ($null -eq $pinH) { return [pscustomobject]@{ state = $(if ($pinErr -eq 87) { 'gone' } else { 'refused' }); win32Error = $pinErr; probe = $null; reopen = $reopen; handle = $null } }
                 $ft = [int64]0
                 $ftErr = 0
@@ -5360,14 +5402,15 @@ function Open-AttrCudaProcessBaselinePins {
                 # r7 fix 2 (adversary A2 on cebea179): the creation-time read is a second native read after the open, so the bound is read again first; spent: no read starts and the record
                 # is 'unverified' with its handle (registered as emitted and disposed by the caller), and the set is then refused 'deadline-exceeded'
                 if (& $pinBudgetSpent) { return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $reopen; handle = $pinH } }
-                try { $ftOk = [AttrCudaWin32.ProcessPinNative3]::CreationFileTime($pinH, [ref]$ft, [ref]$ftErr) } catch { $ftOk = $false }
-                $probe = { try { $w = [AttrCudaWin32.ProcessPinNative3]::Probe($pinH); if ($w -eq 0x102) { 'alive' } elseif ($w -eq 0) { 'exited' } else { 'unreadable' } } catch { 'unreadable' } }.GetNewClosure()
+                try { $ftOk = [AttrCudaWin32.ProcessPinNative4]::CreationFileTime($pinH, [ref]$ft, [ref]$ftErr) } catch { $ftOk = $false }
+                $probe = { try { $w = [AttrCudaWin32.ProcessPinNative4]::Probe($pinH); if ($w -eq 0x102) { 'alive' } elseif ($w -eq 0) { 'exited' } else { 'unreadable' } } catch { 'unreadable' } }.GetNewClosure()
                 if (-not $ftOk) { return [pscustomobject]@{ state = 'unverified'; win32Error = [int]$ftErr; probe = $probe; reopen = $reopen; handle = $pinH } }
                 # microsecond granularity, the handle side normalised through the local-time round trip CIM's CreationDate takes; integer (decimal) division, so no 2^53 rounding
                 $handleUs = [int64][Math]::Floor([decimal][DateTime]::FromFileTimeUtc($ft).ToLocalTime().ToUniversalTime().Ticks / [decimal]10)
                 $listedUs = [int64][Math]::Floor([decimal]$ListedTicks / [decimal]10)
                 $state = $(if ($handleUs -eq $listedUs) { 'pinned' } else { 'mismatch' })
                 [pscustomobject]@{ state = $state; win32Error = 0; probe = $probe; reopen = $reopen; handle = $pinH }
+                } catch { if ($null -ne $pinH) { try { $pinH.Dispose() } catch { } }; throw }
             }
         }
         foreach ($bk in @($Baseline.PSBase.Keys)) {
@@ -5529,30 +5572,33 @@ function Get-AttrCudaProcessTreeSnapshot {
     # a tree from it). The check is inline (no helper) because VenueChain embeds this function alone, by name.
     $budgetClock = [Diagnostics.Stopwatch]::StartNew()
     # r5 (sol r4 B2 sibling): a caller clock read that is not ONE finite number (nothing, $null, a string, NaN, two values) is a spent budget (the typed unknown), never 0 ms
-    $budgetElapsed = { if ($null -ne $Clock) { $read = @(& $Clock); $v = $(if ($read.Count -eq 1) { $read[0] } else { $null })
-            if (-not ($v -is [double] -or $v -is [int] -or $v -is [long] -or $v -is [single] -or $v -is [decimal]) -or [double]::IsNaN([double]$v) -or [double]::IsInfinity([double]$v)) { 1e15 } else { [double]$v } } else { $budgetClock.Elapsed.TotalMilliseconds } }
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r10 (CoS G7): the read is handed to Test-AttrCudaBudgetSpent as it is (one value, or $null), which judges it; no figure stands in for a bad read
+    $budgetElapsed = { if ($null -ne $Clock) { $read = @(& $Clock); $(if ($read.Count -eq 1) { $read[0] } else { $null }) } else { $budgetClock.Elapsed.TotalMilliseconds } }
     # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 fix 2 (adversary A1 on cebea179, sibling): a clock at exactly the bound has spent it, so the decode is the typed unknown there too (was -gt)
-    $overBudget = { [bool]($BudgetMs -gt 0 -and (& $budgetElapsed) -ge $BudgetMs) }
+    # r10 (CoS G7, adversary pass 13 A4 / pass 14 A5): every check of this body reads the bound through Test-AttrCudaBudgetSpent, the one rule (0 is no bound and reads no clock; a negative
+    # or NaN budget is spent); $dispatchSpent is the same rule with the scan's own timeout as the allowance it still needs
+    $overBudget = { if (Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -Unbounded) { return $false }; Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -ElapsedMs (& $budgetElapsed) }
+    $dispatchSpent = { if (Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -Unbounded) { return $false }; Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -ElapsedMs (& $budgetElapsed) -NeedMs ($OperationTimeoutSec * 1000.0) }
     if ($BaselineOnly) {
         try {
             # R2-RESIDUE-3 r2 (adversary A2 on 3853fb75): the cold listing is a scan like the others. A caller that owns a bound passes it (-BudgetMs, -Clock) and the query is dispatched only while its own
             # timeout still fits what is left of that bound at the dispatch; a listing that came back past the bound is no listing (the typed unknown: $null). No bound: as before.
-            if ($BudgetMs -ne 0 -and -not $PSBoundParameters.ContainsKey('Processes') -and (($BudgetMs - (& $budgetElapsed)) -lt ($OperationTimeoutSec * 1000.0))) { return $null }
+            if (-not $PSBoundParameters.ContainsKey('Processes') -and (& $dispatchSpent)) { return $null }
             $baseRows = if ($PSBoundParameters.ContainsKey('Processes')) { @($Processes) } else { @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate -OperationTimeoutSec $OperationTimeoutSec -ErrorAction Stop) }
-            if ($BudgetMs -ne 0 -and (& $overBudget)) { return $null }
+            if (& $overBudget) { return $null }
             $baseTable = @{}
             # sol A1 on 91e548f8: the identity is the pid, the creation stamp AND the parent pid (immutable for a process's whole life): a replacement that reuses the number and, after a
             # rollback, even the stamp is another process unless it also names the same parent. A row with no readable parent is recorded by pid and stamp alone.
             foreach ($baseRow in $baseRows) {
                 # R2-RESIDUE-3 r2 fix iteration 2 (adversary A2 on 342a1ac7): the decode is held to the bound row by row, and once more before the table is returned
-                if ($BudgetMs -ne 0 -and (& $overBudget)) { return $null }
+                if (& $overBudget) { return $null }
                 if ($null -ne $baseRow -and $null -ne $baseRow.ProcessId -and $null -ne $baseRow.CreationDate) {
                     $baseStamp = ([datetime]$baseRow.CreationDate).ToUniversalTime().Ticks
                     $baseTable[[int64]$baseRow.ProcessId] = $(if ($null -eq $baseRow.ParentProcessId) { [int64[]]@($baseStamp) } else { [int64[]]@($baseStamp, [int64]$baseRow.ParentProcessId) })
                 }
             }
             if ($baseTable.Count -eq 0) { return $null }
-            if ($BudgetMs -ne 0 -and (& $overBudget)) { return $null }
+            if (& $overBudget) { return $null }
             return $baseTable
         } catch { return $null }
     }
@@ -5585,13 +5631,13 @@ function Get-AttrCudaProcessTreeSnapshot {
     # next budget check returns the typed unknown); a parent proof never starts after the row's own proof spent the bound. r7 fix 2 (adversary A1 on cebea179): the clock reading exactly
     # -BudgetMs is spent too (the read must be strictly under it; a NaN read or budget is spent as well)
     # r8 (adversary A2 siblings on e3b0392f): the same bound ($snapSpent) is handed to the pin proof, which reads it again right before its probe or reopen
-    $snapSpent = { [bool]($BudgetMs -ne 0 -and -not ((& $budgetElapsed) -lt $BudgetMs)) }
-    $inBase = { param($BasePid, $BaseTicks, $BaseParent, $AsParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsBound) -or ((-not ($BudgetMs -ne 0 -and -not ((& $budgetElapsed) -lt $BudgetMs))) -and [bool](Test-AttrCudaBaselinePin -Pins $Pins -ProcessId ([int64]$BasePid) -RowSessionId $rowSession[[int64]$BasePid] -ChildSessionId $rootSession -Continuity:([bool]$AsParent) -Spent $snapSpent).proof)) }
+    $snapSpent = { & $overBudget }
+    $inBase = { param($BasePid, $BaseTicks, $BaseParent, $AsParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsBound) -or ((-not (& $snapSpent)) -and [bool](Test-AttrCudaBaselinePin -Pins $Pins -ProcessId ([int64]$BasePid) -RowSessionId $rowSession[[int64]$BasePid] -ChildSessionId $rootSession -Continuity:([bool]$AsParent) -Spent $snapSpent).proof)) }
         # (adversary A3 on 36c22ed2; pass 2 A1 on 9a98b537) the CIM query is dispatched only when what is LEFT of the budget (the budget less the time spent since the first statement) still holds its own
         # timeout: a budget under it (a grant read just before the bound, or time already spent in this call) starts no scan
-        if ($BudgetMs -ne 0 -and -not $PSBoundParameters.ContainsKey('Processes') -and (($BudgetMs - (& $budgetElapsed)) -lt ($OperationTimeoutSec * 1000.0))) { return (& $unknown 'deadline-exceeded') }
+        if (-not $PSBoundParameters.ContainsKey('Processes') -and (& $dispatchSpent)) { return (& $unknown 'deadline-exceeded') }
         $rows = if ($PSBoundParameters.ContainsKey('Processes')) { @($Processes) } else { @(Get-CimInstance -ClassName Win32_Process -OperationTimeoutSec $OperationTimeoutSec -ErrorAction Stop) }
-        if ($BudgetMs -ne 0 -and (& $overBudget)) { return (& $unknown 'deadline-exceeded') }
+        if (& $overBudget) { return (& $unknown 'deadline-exceeded') }
         # r5b fix (adversary A1 on 2420b65f; r6 tolerance 10 s -> 2 s): a creation time AHEAD of the clock (beyond 2 s of skew) proves the clock was stepped back after that process started, so the
         # creation-time ordering the orphan classification below relies on is untrustworthy: the tree is unknown (fail closed), never classified by a rolled-back clock.
         # -NowTicks is the test seam; the check is inline because VenueChain and DualVenueRunner embed this function alone, by name.
@@ -5600,13 +5646,13 @@ function Get-AttrCudaProcessTreeSnapshot {
         # proved by the listing taken before the root started (see .DESCRIPTION), so an unbounded rollback cannot make a live orphan look like an outsider.
         $skewTicks = 20000000L
         foreach ($row in $rows) {
-            if ($BudgetMs -ne 0 -and (& $overBudget)) { return (& $unknown 'deadline-exceeded') }
+            if (& $overBudget) { return (& $unknown 'deadline-exceeded') }
             if ($null -ne $row -and $null -ne $row.CreationDate -and ([datetime]$row.CreationDate).ToUniversalTime().Ticks -gt ($nowTicks + $skewTicks)) { return (& $unknown "clock-stepped-back pid=$($row.ProcessId)") }
         }
         $byParent = @{}
         $rootTicks = $null
         foreach ($row in $rows) {
-            if ($BudgetMs -ne 0 -and (& $overBudget)) { return (& $unknown 'deadline-exceeded') }
+            if (& $overBudget) { return (& $unknown 'deadline-exceeded') }
             if ($null -eq $row) { continue }
             if ($null -ne $row.ProcessId -and [int64]$row.ProcessId -eq [int64]$RootProcessId) {
                 if ($null -eq $row.CreationDate) { return (& $unknown 'root-creation-unreadable') }
@@ -5627,7 +5673,7 @@ function Get-AttrCudaProcessTreeSnapshot {
         $queue = [System.Collections.Generic.Queue[object]]::new()
         $queue.Enqueue([pscustomobject]@{ processId = [int64]$RootProcessId; creationTicks = $rootTicks })
         while ($queue.Count -gt 0) {
-            if ($BudgetMs -ne 0 -and (& $overBudget)) { return (& $unknown 'deadline-exceeded') }
+            if (& $overBudget) { return (& $unknown 'deadline-exceeded') }
             $parent = $queue.Dequeue()
             if (-not $byParent.ContainsKey($parent.processId)) { continue }
             foreach ($child in $byParent[$parent.processId]) {
@@ -5652,7 +5698,7 @@ function Get-AttrCudaProcessTreeSnapshot {
         $rowTicks = @{}
         $rowParent = @{}
         foreach ($row in $rows) {
-            if ($BudgetMs -ne 0 -and (& $overBudget)) { return (& $unknown 'deadline-exceeded') }
+            if (& $overBudget) { return (& $unknown 'deadline-exceeded') }
             if ($null -eq $row) { continue }
             # r5 (sol r4 B3 sibling): a row with no readable pid (under a member it already failed the walk above) cannot be classified: it is unreadable evidence, so the tree is unknown
             if ($null -eq $row.ProcessId) { return (& $unknown "unreadable-row row-without-pid parent=$($row.ParentProcessId)") }
@@ -5666,7 +5712,7 @@ function Get-AttrCudaProcessTreeSnapshot {
         $late = @{}
         foreach ($start in @($rowTicks.Keys)) {
             # (this ancestry section is pinned to hold no ordering comparison of any kind, so its budget check is the scriptblock form of the inline check used elsewhere)
-            if ($BudgetMs -ne 0 -and (& $overBudget)) { return (& $unknown 'deadline-exceeded') }
+            if (& $overBudget) { return (& $unknown 'deadline-exceeded') }
             if ($memberIds.ContainsKey([int64]$start)) { continue }
             $outsider = [bool](& $inBase $start $rowTicks[$start] $rowParent[$start])
             if (-not $outsider) {
@@ -5677,12 +5723,12 @@ function Get-AttrCudaProcessTreeSnapshot {
         }
         $others = @{}
         foreach ($q in @($late.Keys)) {
-            if ($BudgetMs -ne 0 -and (& $overBudget)) { return (& $unknown 'deadline-exceeded') }
+            if (& $overBudget) { return (& $unknown 'deadline-exceeded') }
             # r2 (sol r2 A2): an outsider is recorded by pid, stamp AND parent pid (immutable): a replacement that reuses the number and, after a rollback, the stamp is another process unless it names the same parent
             if ($late[$q]) { $members.Add([pscustomobject]@{ processId = [int64]$q; creationTicks = $rowTicks[$q] }) }
             else { $others[[int64]$q] = $(if ($null -eq $rowTicks[$q]) { $null } elseif ($null -eq $rowParent[$q]) { [int64[]]@($rowTicks[$q]) } else { [int64[]]@($rowTicks[$q], $rowParent[$q]) }) }
         }
-        if ($BudgetMs -ne 0 -and (& $overBudget)) { return (& $unknown 'deadline-exceeded') }
+        if (& $overBudget) { return (& $unknown 'deadline-exceeded') }
         [pscustomobject]@{ ok = $true; rootProcessId = [int64]$RootProcessId; rootCreationTicks = $rootTicks; rootSessionId = $rootSession; members = @($members); others = $others; baseline = $baseTable; pins = $(if ($pinsBound) { $Pins } else { $null }); error = $null }
     } catch { & $unknown "scan-failed: $([string]$_.Exception.Message -replace '\s+', ' ')" }
 }
@@ -9744,6 +9790,7 @@ Export-ModuleMember -Function `
     Open-AttrCudaProcessBaselinePins, `
     Close-AttrCudaProcessBaselinePins, `
     Test-AttrCudaBaselinePin, `
+    Test-AttrCudaBudgetSpent, `
     Enter-AttrCudaProcessJob, `
     Wait-AttrCudaProcessJobEmpty, `
     Close-AttrCudaProcessJob, `

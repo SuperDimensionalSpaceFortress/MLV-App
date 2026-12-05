@@ -349,7 +349,10 @@ try {
     $exportJob = $null
     try { $exportJob = Enter-AttrCudaProcessJob } catch { Write-JobTrace "step export job unavailable error=$([string]$_.CategoryInfo.Reason)" }
     $exportInJob = try { ($exportJob.ok -is [bool]) -and $exportJob.ok } catch { $false }
-    try { Write-JobTrace "step export job ok=$($exportInJob) error=$($exportJob.error)" } catch { }
+    # r10 (adversary pass 14 A2 on 97351d0a): a job this process was assigned to but could not read is not "no job" (the assignment cannot be undone): its kill is unconfirmed, never
+    # judged by the listing fallback
+    $exportJobAssigned = try { -not $exportInJob -and ($exportJob.assigned -is [bool]) -and $exportJob.assigned } catch { $false }
+    try { Write-JobTrace "step export job ok=$($exportInJob) assigned=$($exportJobAssigned) error=$($exportJob.error)" } catch { }
     $exportWatch = [Diagnostics.Stopwatch]::StartNew()
     $app = [Diagnostics.Process]::Start($psi)
     $timedOut = -not $app.WaitForExit([int]($ExportTimeoutSec * 1000))
@@ -364,12 +367,13 @@ try {
         # r2 (sol r2 A3): the record before the kill is read under a 5 s CIM timeout (it was 20 s), so a slow provider delays the kill by seconds, not tens of seconds; no record is an unknown tree
         # r4: with the job entered no record is needed (the job lists the tree whatever the kill leaves), so the kill is not delayed by a scan; the record is the fallback's
         $exportTree = $null
-        if (-not $exportInJob) { $exportTree = try { Get-AttrCudaProcessTreeSnapshot -RootProcessId $app.Id -Baseline $exportBaseline -Pins $exportPins -OperationTimeoutSec 5 } catch { $null } }
+        if (-not $exportInJob -and -not $exportJobAssigned) { $exportTree = try { Get-AttrCudaProcessTreeSnapshot -RootProcessId $app.Id -Baseline $exportBaseline -Pins $exportPins -OperationTimeoutSec 5 } catch { $null } }
         try { $app.Kill($true) } catch { $killConfirmed = $false; Write-JobTrace "step export kill tree error=$([string]$_.CategoryInfo.Reason)"; try { $app.Kill() } catch { Write-JobTrace "step export kill root error=$([string]$_.CategoryInfo.Reason)" } }
         if (-not $app.WaitForExit(30000)) { $killConfirmed = $false }
         # r4: the job decides alone when it was entered: an unreadable job is an unconfirmed kill, never a reason to believe the weaker listing
         if ($exportInJob) { $exportTreeGone = try { Wait-AttrCudaProcessJobEmpty -Job $exportJob -RootHandle $app.SafeHandle -WaitMs 15000 } catch { [pscustomobject]@{ confirmed = $false; survivors = @(); error = 'job-unreadable: helper unavailable' } } }
-        if (-not $exportInJob) { $exportTreeGone = try { Wait-AttrCudaProcessTreeGone -Snapshot $exportTree -WaitMs 15000 } catch { [pscustomobject]@{ confirmed = $false; survivors = @(); error = 'tree-unknown: helper unavailable' } } }
+        if ($exportJobAssigned) { $exportTreeGone = [pscustomobject]@{ confirmed = $false; survivors = @(); error = 'job-assigned-unreadable' } }
+        if (-not $exportInJob -and -not $exportJobAssigned) { $exportTreeGone = try { Wait-AttrCudaProcessTreeGone -Snapshot $exportTree -WaitMs 15000 } catch { [pscustomobject]@{ confirmed = $false; survivors = @(); error = 'tree-unknown: helper unavailable' } } }
         if (-not $exportTreeGone.confirmed) { $killConfirmed = $false; Write-JobTrace "step export kill descendants unconfirmed reason=$($exportTreeGone.error) survivors=$(@($exportTreeGone.survivors) -join ',') pinFailed=$(try { @($exportTreeGone.pinFailed.Keys | Sort-Object | ForEach-Object { "$_=$($exportTreeGone.pinFailed[$_])" }) -join ',' } catch { '' })" }
     }
     # EXPORT-KILL-BASELINE-HANDLE-PIN-1: the pins are released once the tree wait has returned (again, idempotently, in the outer finally)

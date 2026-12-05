@@ -365,7 +365,11 @@ _allow("Get-AttrCudaEligibilityVerdict", _LOCAL_BLOCK, ("R3", "& $read", 8))
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on 3ef5fb12; fix 2, A1 on cebea179): 4 $budgetElapsed calls = the 3 above plus the read inside $inBase before a pin proof (a native read)
 # starts, which must be strictly under -BudgetMs (a read at exactly the bound is spent), so it reads $budgetElapsed directly rather than the strict $overBudget.
 # r8 (adversary A2 siblings on e3b0392f): 5 = the 4 plus the read inside $snapSpent, the bound handed to Test-AttrCudaBaselinePin -Spent and read there right before its probe or reopen.
-_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 18), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 11), ("R3", "& $budgetElapsed", 5))
+# r10 (CoS G7, adversary pass 13 A4 / pass 14 A5): every bound check reads Test-AttrCudaBudgetSpent through two pure blocks: $overBudget (12 = the 11 inline checks plus $snapSpent, now
+# { & $overBudget }) and $dispatchSpent (2: the baseline and tree dispatch guards, with the scan's timeout as the allowance needed); $budgetElapsed is read only inside those two (2), and
+# $inBase reads $snapSpent (1) instead of its own inline comparison.
+_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 18), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 12), ("R3", "& $budgetElapsed", 2),
+       ("R3", "& $dispatchSpent", 2), ("R3", "& $snapSpent", 1))
 # ---- EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): the baseline handle pins ----
 # r2 (the full suite's test_no_allowlist_row_is_stale_or_unexplained): every reason is ONE line of at most 220 characters; the r1 detail moved into these comments.
 # Initialize-AttrCudaProcessPinNative compiles the pin's native half ONCE per process (guarded by the versioned type name): OpenProcess with SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -381,20 +385,25 @@ _allow("Initialize-AttrCudaProcessJobNative",
        ("R1", "Add-Type", 1))
 _allow("Enter-AttrCudaProcessJob",
        "creates one unnamed job with no limits and puts this process in it, then reads the job's own process list; no file, no registry, no process started or stopped",
-       ("R4", "AttrCudaWin32.ProcessJobNative1::Create", 1), ("R4", "AttrCudaWin32.ProcessJobNative1::AssignSelf", 1), ("R4", "AttrCudaWin32.ProcessJobNative1::ListedPids", 1))
+       ("R4", "AttrCudaWin32.ProcessJobNative2::Create", 1), ("R4", "AttrCudaWin32.ProcessJobNative2::AssignSelf", 1), ("R4", "AttrCudaWin32.ProcessJobNative2::ListedPids", 1))
+# r10 (adversary pass 14 A2 on 97351d0a): Enter's first list may come from the test-only -ReadPids seam (a stand-in for ListedPids); production passes none.
+_allow("Enter-AttrCudaProcessJob",
+       "test-only seam: runs the caller's -ReadPids block (a stand-in for the job's process list) only when a test passed one; production passes none and reads ListedPids",
+       ("R3", "& $ReadPids", 1))
 _allow("Wait-AttrCudaProcessJobEmpty",
        "reads whether the root is in the job and which processes the job lists, or a test seam's stand-in for either, and calls the pure $answer builder; sleeps between reads",
-       ("R4", "AttrCudaWin32.ProcessJobNative1::Contains", 1), ("R4", "AttrCudaWin32.ProcessJobNative1::ListedPids", 1), ("R3", "& $ReadPids", 1), ("R3", "& $RootInJob", 1),
-       ("R3", "& $answer", 9), ("R4", "System.Threading.Thread::Sleep", 1))
+       ("R4", "AttrCudaWin32.ProcessJobNative2::Contains", 1), ("R4", "AttrCudaWin32.ProcessJobNative2::ListedPids", 1), ("R3", "& $ReadPids", 1), ("R3", "& $RootInJob", 1),
+       ("R3", "& $answer", 10), ("R4", "System.Threading.Thread::Sleep", 1))
 # r6 (adversary A1 on 1c6031d9): 9 $answer calls = the 7 above plus the two deadline returns read before a job read starts (before the membership read, and at the top of each list read).
+# r10 (adversary pass 13 A1 / pass 14 A1): 10 = the 9 plus the deadline return for a list ListedPids refused because its own spent check (read after its allocation) read spent.
 _allow("Close-AttrCudaProcessJob", "sets the job record's own in-memory closed flag after disposing its handle; no file, process or registry access",
        ("R5", "$Job.closed", 1))
 # Open opens a SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION handle per listed pid (Open twice: the pin, and the reopen block that disposes at once), reads its creation FILETIME
 # (CreationFileTime, DateTime::FromFileTimeUtc) and builds the zero-timeout probe block (Probe); a handle reads and waits only, it cannot write, kill or start anything.
 _allow("Open-AttrCudaProcessBaselinePins",
        "opens a read-and-wait handle per listed pid (pin + disposing reopen), reads its creation FILETIME and builds the 0 ms probe; cannot write, kill or start anything",
-       ("R4", "AttrCudaWin32.ProcessPinNative3::Open", 2), ("R4", "AttrCudaWin32.ProcessPinNative3::CreationFileTime", 1),
-       ("R4", "AttrCudaWin32.ProcessPinNative3::Probe", 1), ("R4", "DateTime::FromFileTimeUtc", 1))
+       ("R4", "AttrCudaWin32.ProcessPinNative4::Open", 2), ("R4", "AttrCudaWin32.ProcessPinNative4::CreationFileTime", 1),
+       ("R4", "AttrCudaWin32.ProcessPinNative4::Probe", 1), ("R4", "DateTime::FromFileTimeUtc", 1))
 # Open binds the probe and reopen blocks to this pid's handle and listing error (.GetNewClosure() on two blocks written in this same body); the test-only -OpenPin seam replaces the
 # native open with a caller block that returns a record; production passes none.
 _allow("Open-AttrCudaProcessBaselinePins",
@@ -420,7 +429,7 @@ _allow("Open-AttrCudaProcessBaselinePins",
 # token handle. r4 (adversary A1 on b910eede): the compile moved into Initialize-AttrCudaProcessPinNative, and a call with a bound never compiles.
 _allow("Open-AttrCudaProcessBaselinePins",
        "calls a read of this process's own token privileges (GetTokenInformation, LookupPrivilegeNameW); a read only, nothing written, opened or started",
-       ("R4", "AttrCudaWin32.ProcessPinNative3::Names", 1))
+       ("R4", "AttrCudaWin32.ProcessPinNative4::Names", 1))
 # r4 (adversary A3 on b910eede): the benign privilege names and the SYSTEM SID are held in two in-memory string sets, whose comparison is exact (ordinal).
 _allow("Open-AttrCudaProcessBaselinePins",
        "builds two in-memory string sets (the benign privilege names, the SYSTEM SID) for an exact, ordinal comparison; nothing written, opened or started",
