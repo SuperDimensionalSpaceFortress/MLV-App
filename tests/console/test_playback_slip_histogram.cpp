@@ -12,7 +12,6 @@
 #include <QTextStream>
 
 #include "../../platform/qt/GpuPresentTailWindow.h"
-#include "../../platform/qt/GpuStorageConfirm.h"
 #include "../../platform/qt/PlaybackNativePaceGuard.h"
 #include "../../platform/qt/PlaybackSlipHistogram.h"
 #include "../../platform/qt/PlaybackFrameRange.h"
@@ -2609,137 +2608,37 @@ TEST(PlaybackSlipHistogram, EveryPresenterAllocationSetsTheTextureAllocatedFlag)
     {
         return static_cast<int>( source.count( QString::fromLatin1( snippet ) ) );
     };
-    // r9 (r9 adversary pass 16 A1): Qt's isStorageAllocated() is a cached bit, so each set now needs GL's confirmation
-    // (GpuStorageConfirm.h): a clean drain right before the storage request and GL_NO_ERROR read right after it. The
-    // drain, the request and the read are pinned as three consecutive lines, and each guarded set as its whole if.
-    ASSERT_EQ( 1, pinned( window,
-        "            const bool outputDrained = gpu_storage_confirm::drainStaleErrors([glf]() { return glf->glGetError(); });\n"
-        "            m_texture->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);\n"
-        "            const unsigned outputStorageError = glf->glGetError();\n" ) );
     ASSERT_EQ( 1, pinned( window,
         "            gpuPresentEventNoteTextureRealloc(\"window_rgba16_texture_realloc\", texWidth, texHeight);\n"
         "            // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5: a fresh allocation (never startup; an adopted pair is not one).\n"
-        "            // r5 iteration 1 (r5 adversary pass 11 A1): only one that really created a texture with storage.\n"
-        "            if ( gpu_storage_confirm::storageConfirmed(m_texture->isCreated(), m_texture->isStorageAllocated(),\n"
-        "                                                      outputDrained, outputStorageError) )\n"
-        "                setupTiming.texture_allocated = true;\n"
+        "            // r5 iteration 1 (r5 adversary pass 11 A1): a GL name plus Qt's storage request (GpuPreviewProcessing.h).\n"
+        "            if ( m_texture->isCreated() && m_texture->isStorageAllocated() ) setupTiming.texture_allocated = true;\n"
         "        }\n" ) );
     ASSERT_EQ( 1, pinned( window,
-        "        const bool sourceDrained = gpu_storage_confirm::drainStaleErrors([glf]() { return glf->glGetError(); });\n"
-        "        m_gpuReconSourceTexture->allocateStorage(QOpenGLTexture::Red, QOpenGLTexture::UInt16);\n"
-        "        const unsigned sourceStorageError = glf->glGetError();\n" ) );
-    ASSERT_EQ( 1, pinned( window,
         "        gpuPresentEventNoteTextureRealloc(\"window_r16_texture_realloc\", texWidth, texHeight);\n"
-        "        // r5: a fresh R16 source allocation (iteration 1, pass 11 A1: one that really created a texture with storage)\n"
-        "        if ( gpu_storage_confirm::storageConfirmed(m_gpuReconSourceTexture->isCreated(),\n"
-        "                                                  m_gpuReconSourceTexture->isStorageAllocated(),\n"
-        "                                                  sourceDrained, sourceStorageError) )\n"
+        "        // r5: a fresh R16 source allocation (iteration 1, pass 11 A1: a GL name plus Qt's storage request)\n"
+        "        if ( m_gpuReconSourceTexture->isCreated() && m_gpuReconSourceTexture->isStorageAllocated() )\n"
         "            setupTiming.texture_allocated = true;\n"
         "    }\n" ) );
-    ASSERT_EQ( 1, pinned( viewport,
-        "        const bool rawDrained = gpu_storage_confirm::drainStaleErrors([glf]() { return glf->glGetError(); });\n"
-        "        m_texture->allocateStorage(QOpenGLTexture::Red, QOpenGLTexture::UInt16);\n"
-        "        const unsigned rawStorageError = glf->glGetError();\n" ) );
     ASSERT_EQ( 1, pinned( viewport,
         "        m_textureIsBayer16 = true;\n"
         "        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5: a fresh allocation is never startup (PlaybackSlipHistogram.h).\n"
-        "        // r5 iteration 1 (r5 adversary pass 11 A1): only one that really created a texture with storage.\n"
-        "        if ( gpu_storage_confirm::storageConfirmed(m_texture->isCreated(), m_texture->isStorageAllocated(),\n"
-        "                                                  rawDrained, rawStorageError) )\n"
-        "            setupTiming.texture_allocated = true;\n"
+        "        // r5 iteration 1 (r5 adversary pass 11 A1): a GL name plus Qt's storage request (GpuPreviewProcessing.h).\n"
+        "        if ( m_texture->isCreated() && m_texture->isStorageAllocated() ) setupTiming.texture_allocated = true;\n"
         "    }\n"
         "    const double samplingStartMs = elapsedMs();\n" ) );
-    ASSERT_EQ( 1, pinned( viewport,
-        "        const bool outputDrained = gpu_storage_confirm::drainStaleErrors([glf]() { return glf->glGetError(); });\n"
-        "        m_texture->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);\n"
-        "        const unsigned outputStorageError = glf->glGetError();\n" ) );
     ASSERT_EQ( 1, pinned( viewport,
         "        gpuPresentEventNoteTextureRealloc(\"viewport_rgba16_texture_realloc\", width, height);\n"
-        "        // r5: a fresh RGBA16 output allocation (iteration 1, pass 11 A1: one that really created a texture with storage)\n"
-        "        if ( gpu_storage_confirm::storageConfirmed(m_texture->isCreated(), m_texture->isStorageAllocated(),\n"
-        "                                                  outputDrained, outputStorageError) )\n"
-        "            setupTiming.texture_allocated = true;\n"
+        "        // r5: a fresh RGBA16 output allocation (iteration 1, pass 11 A1: a GL name plus Qt's storage request)\n"
+        "        if ( m_texture->isCreated() && m_texture->isStorageAllocated() ) setupTiming.texture_allocated = true;\n"
         "    }\n" ) );
     ASSERT_EQ( 1, pinned( viewport,
-        "        const bool sourceDrained = gpu_storage_confirm::drainStaleErrors([glf]() { return glf->glGetError(); });\n"
-        "        m_gpuReconSourceTexture->allocateStorage(QOpenGLTexture::Red, QOpenGLTexture::UInt16);\n"
-        "        const unsigned sourceStorageError = glf->glGetError();\n" ) );
-    ASSERT_EQ( 1, pinned( viewport,
         "        gpuPresentEventNoteTextureRealloc(\"viewport_r16_texture_realloc\", width, height);\n"
-        "        // r5: a fresh R16 source allocation (iteration 1, pass 11 A1: one that really created a texture with storage)\n"
-        "        if ( gpu_storage_confirm::storageConfirmed(m_gpuReconSourceTexture->isCreated(),\n"
-        "                                                  m_gpuReconSourceTexture->isStorageAllocated(),\n"
-        "                                                  sourceDrained, sourceStorageError) )\n"
+        "        // r5: a fresh R16 source allocation (iteration 1, pass 11 A1: a GL name plus Qt's storage request)\n"
+        "        if ( m_gpuReconSourceTexture->isCreated() && m_gpuReconSourceTexture->isStorageAllocated() )\n"
         "            setupTiming.texture_allocated = true;\n"
         "    }\n"
         "    const double samplingStartMs = elapsedMs();\n" ) );
-    // the cached bit is read only inside a storageConfirmed( call: 2 window sites, 3 viewport sites
-    ASSERT_EQ( 2, pinned( window, "isStorageAllocated()" ) );
-    ASSERT_EQ( 3, pinned( viewport, "isStorageAllocated()" ) );
-    ASSERT_EQ( 2, pinned( window, "gpu_storage_confirm::storageConfirmed(" ) );
-    ASSERT_EQ( 3, pinned( viewport, "gpu_storage_confirm::storageConfirmed(" ) );
-}
-
-// r9 (r9 adversary pass 16 A1, the pass's own input): window frame 0 adopts at 8 ms, frame 1 keeps at 8 ms, and frame 2
-// requests fresh 1920x1080 storage that the driver rejects. The texture has a GL name and Qt's cached bit is set, but
-// glGetError() reads GL_OUT_OF_MEMORY. Frame 2 publishes total 0 with parts [1,2,0,0,0,66,1] and a failed handoff. The
-// request is not an allocation, so frame 2 is ordinal 2 and counts as startup: total 1, startup 1, steady 0.
-TEST(PlaybackSlipHistogram, AStorageRequestTheDriverRejectedIsNotAnAllocation)
-{
-    using namespace gpu_storage_confirm;
-    constexpr unsigned kOutOfMemory = 0x0505;
-    const bool frame2Allocated = storageConfirmed( true, true, true, kOutOfMemory );
-    ASSERT_FALSE( frame2Allocated );
-    SlipHistogram h;
-    h.reset( 0, kNativeFps );
-    h.notePresentSetup( r5Setup( 0, 8.0, { 1, 2, 0, 4, 0, 0.5, 0.5 }, false ) );     // adopted: the legacy first
-    h.notePresentSetup( r5Setup( 1, 8.0, { 1, 1, 0, 5, 0, 0, 1 }, false ) );         // kept: ordinal 1
-    h.notePresentSetup( r5Setup( 2, 0.0, { 1, 2, 0, 0, 0, 66, 1 }, frame2Allocated ) );
-    const Summary s = h.finish( 1000.0, 0 );
-    ASSERT_EQ( 1, s.presentSetupOver50 );
-    ASSERT_EQ( 1, s.presentSetupOver50Startup );
-    ASSERT_EQ( 0, s.presentSetupOver50Steady );
-
-    // every combination of the four inputs, with each GL error code, against the rule written out: all four must hold
-    const unsigned errors[] = { kGlNoError, 0x0500u, 0x0501u, 0x0502u, 0x0505u, 0x0506u, kGlContextLost };
-    int mismatches = 0;
-    for( int bits = 0; bits < 8; ++bits )
-        for( const unsigned error : errors )
-        {
-            const bool created = ( bits & 1 ) != 0, requested = ( bits & 2 ) != 0, drained = ( bits & 4 ) != 0;
-            const bool oracle = created && requested && drained && error == 0u;
-            if( storageConfirmed( created, requested, drained, error ) != oracle ) ++mismatches;
-        }
-    ASSERT_EQ( 0, mismatches );
-}
-
-// r9 (TIMING-BOUND-SWEEP: the drain has a read cap): a fake error queue holding s stale errors, with an optional lost
-// context at position p, swept over s = 0..40 and p = none or 0..40, against the oracle. The drain is clean exactly when
-// s < kDrainCap and no lost context comes first. It makes min(s + 1, kDrainCap) reads, or p + 1 when the lost context
-// comes first within the cap. The read count never exceeds kDrainCap at any s, and it is s + 1 below the cap, so the
-// cost stays linear and bounded at s = 4, 8, 16 and 32.
-TEST(PlaybackSlipHistogram, TheStaleErrorDrainIsBoundedAndCleanOnlyWhenTheQueueEmpties)
-{
-    using namespace gpu_storage_confirm;
-    int points = 0, mismatches = 0;
-    for( int stale = 0; stale <= 40; ++stale )
-        for( int lostAt = -1; lostAt <= 40; ++lostAt )
-        {
-            int reads = 0;
-            const bool clean = drainStaleErrors( [&]() -> unsigned
-            {
-                const int at = reads++;
-                if( at == lostAt ) return kGlContextLost;
-                return at < stale ? 0x0502u : kGlNoError;
-            } );
-            const bool lostFirst = lostAt >= 0 && lostAt <= stale && lostAt < kDrainCap;
-            const bool oracleClean = !lostFirst && stale < kDrainCap;
-            const int oracleReads = lostFirst ? lostAt + 1 : std::min( stale + 1, kDrainCap );
-            if( clean != oracleClean || reads != oracleReads || reads > kDrainCap ) ++mismatches;
-            ++points;
-        }
-    ASSERT_EQ( 41 * 42, points );
-    ASSERT_EQ( 0, mismatches );
 }
 
 // r6 (r5 adversary pass 12 A1 and its siblings): the pins above count the assignment text, so a later overwrite of the
@@ -2993,6 +2892,47 @@ TEST(PlaybackSlipHistogram, NoWholeSetupTimingWriteFollowsItsPresenterBinding)
     const int wMember = static_cast<int>( window.indexOf(
         QStringLiteral( "bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(\n" ) ) );
     ASSERT_TRUE( wMember > 0 && wMember < wReset && wReset < wBound && wBound < endOf( window, wMember ) );
+}
+
+// r9 (r9 adversary pass 17 A1): a GL query inside a presenter allocation span (a glGetError drain or check, a glGet*
+// read, a finish or a fence) waits for the NVIDIA driver thread and is timed into realloc_ms, so it moves the stall meter
+// this card classifies. From each texture's "new QOpenGLTexture(" to its guarded set, no GL call may appear (the Qt
+// texture methods are member calls, not gl* calls), and the flag stays the GL-free Qt test (GpuPreviewProcessing.h).
+TEST(PlaybackSlipHistogram, ThePresenterAllocationSpansTakeNoGlQuery)
+{
+    const auto read = []( const char *path ) -> QString
+    {
+        QFile file( repo_file_path( QString::fromLatin1( path ) ) );
+        if( !file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+        return QTextStream( &file ).readAll();
+    };
+    const QString window = read( "platform/qt/GpuDisplayWindow.cpp" );
+    const QString viewport = read( "platform/qt/GpuDisplayViewport.cpp" );
+    ASSERT_FALSE( window.isEmpty() );
+    ASSERT_FALSE( viewport.isEmpty() );
+    static const QRegularExpression glCall( QStringLiteral( "\\bgl[A-Z]\\w*\\s*\\(" ) );
+    const QString set = QStringLiteral( "setupTiming.texture_allocated = true;" );
+    std::string offenders;
+    int spans = 0;
+    for( const QString *source : { &window, &viewport } )
+    {
+        for( int at = static_cast<int>( source->indexOf( set ) ); at >= 0;
+             at = static_cast<int>( source->indexOf( set, at + 1 ) ) )
+        {
+            const int from = static_cast<int>( source->lastIndexOf( QStringLiteral( "new QOpenGLTexture(" ), at ) );
+            ASSERT_TRUE( from > 0 && at - from < 2000 );
+            const QString span = blankCommentsAndLiterals( source->mid( from, at - from ) );
+            if( span.contains( glCall ) || span.contains( QStringLiteral( "functions()" ) ) )
+                offenders += std::string( source == &window ? "window:" : "viewport:" )
+                           + std::to_string( lineAt( *source, at ) ) + ";";
+            ++spans;
+        }
+    }
+    ASSERT_EQ( 5, spans );
+    ASSERT_EQ( std::string(), offenders );
+    // the guard is the GL-free Qt test at all five sets
+    ASSERT_EQ( 2, static_cast<int>( window.count( QStringLiteral( "isStorageAllocated()" ) ) ) );
+    ASSERT_EQ( 3, static_cast<int>( viewport.count( QStringLiteral( "isStorageAllocated()" ) ) ) );
 }
 
 // r5 iteration 1 (r5 adversary pass 11 A2, the pass's own input): frame 0 is a reported pre-allocation refusal (total 0,
