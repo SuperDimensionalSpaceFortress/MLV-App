@@ -49,6 +49,12 @@ from .core import (
     stable_id,
     verify_policy,
 )
+from .ci_pipeline_part_plan import (
+    ONCE_PER_RUN_OWNERS,
+    once_per_run_owners as _once_per_run_owners,
+    strategy_block as _strategy_block,
+    stray_matrix_part_lines as _stray_matrix_part_lines,
+)
 from .protected_check_router import RouteError, build_receipt, classify_paths
 from .sealed_real_clip_receipt import SealedReceiptError, validate_sealed_receipt
 
@@ -2149,11 +2155,20 @@ class RepoHygieneTests(unittest.TestCase):
         # Part count is bound three ways: the matrix, the part name, and `$partCount`.
         matrix = re.search(r"(?m)^        part: \[([0-9, ]+)\]$", part)
         self.assertIsNotNone(matrix)
+        # PRODUCT-ORACLES-PART-TIMEOUT-HEADROOM-1 adversary A1: an `exclude:` (or `include:`, or a
+        # second axis) beside `part:` would dispatch fewer jobs than `$partCount` plans for, and the
+        # shards of the missing part would never run. The strategy block holds exactly these lines.
+        self.assertEqual(_strategy_block(part), ["strategy:", "fail-fast: false", "matrix:", matrix.group(0).strip()])
         part_numbers = [int(number) for number in matrix.group(1).split(",")]
         self.assertEqual(part_numbers, list(range(1, len(part_numbers) + 1)))
-        self.assertIn(f"Windows Product Oracles part ${{{{ matrix.part }}}}/{len(part_numbers)}", part)
+        # The check name is the line right under the job id (adversary pass 3 A2: a copy anywhere else,
+        # such as an unused env block scalar, does not name the job).
+        self.assertEqual(
+            part.lstrip("\n").split("\n")[1], f"    name: Windows Product Oracles part ${{{{ matrix.part }}}}/{len(part_numbers)}"
+        )
         self.assertEqual(re.findall(r"(?m)^\s*\$partCount = (\d+)$", part), [str(len(part_numbers))])
-        self.assertIn("$part = [int]'${{ matrix.part }}'", part)
+        self.assertIn("\n          $partText = '${{ matrix.part }}'\n", part)
+        self.assertIn("\n          $part = [int]$partText\n", part)
         # The seeds are measured data (CI-FLAKE-PRODUCT-ORACLES-PART1-CHECK-GOLDEN-CAP-1), one per
         # part; test_ci_pipeline_part_budget.py prices every part against a stated budget.
         self.assertEqual(len(re.findall(r"(?m)^\s*\$partLoad = @\(", part)), 1)
@@ -2167,16 +2182,11 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertIn("pipeline parts do not cover each shard exactly once", part)
         self.assertIn("foreach ($shard in $myShards) {", part)
         self.assertNotIn("foreach ($shard in $shards)", part)
-        # Once-per-run work stays on exactly one part each.
-        for step, owner in (
-            ("Test screenshot fresh-render provenance gate", 1),
-            ("Test color-artifact scan capture-invalid contract", 1),
-            ("Build console_tests", 1),
-            ("Run console_tests --check-golden", 1),
-            ("Display parity (software GL required, never skipped)", 2),
-        ):
-            block = part[part.index(f"- name: {step}") :].split("\n      - ")[0]
-            self.assertIn(f"matrix.part == {owner}", block, step)
+        # Once-per-run work stays on exactly one part each. The `if:` line is compared whole
+        # (adversary A3: `(matrix.part == 2 || matrix.part == 5)` ran display parity twice and
+        # made part 5 carry work its seed does not price), and no other step names a part.
+        self.assertEqual(_once_per_run_owners(part), ONCE_PER_RUN_OWNERS)
+        self.assertEqual(_stray_matrix_part_lines(part, len(part_numbers)), [])
         self.assertIn("if ($part -eq 2) {", part)
         golden_start = part.index("if ($part -eq 2) {")
         for owned in ("GOLDEN PRODUCERS", "STRESS-COMPLETE", "$stressFilter = 'ProcessingFilters.AggressiveX*'"):
@@ -2188,7 +2198,8 @@ class RepoHygieneTests(unittest.TestCase):
             part.index("STRESS-COMPLETE achieved"),
         )
         # upload-artifact refuses a duplicate artifact name within a run.
-        self.assertIn("pipeline-crash-forensics-part-${{ matrix.part }}", part)
+        # _stray_matrix_part_lines above also pins it as a direct key of the upload step's `with:`.
+        self.assertIn("\n          name: windows-product-oracles-pipeline-crash-forensics-part-${{ matrix.part }}\n", part)
 
     def test_protected_check_router_is_conservative_and_provider_specific(self) -> None:
         provider = classify_paths(
