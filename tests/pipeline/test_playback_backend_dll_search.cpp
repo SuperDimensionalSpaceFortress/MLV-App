@@ -322,4 +322,28 @@ TEST(PlaybackBackendDllSearch, OnlyAnObservedAbsenceReadsAsNotInstalled)
         ASSERT_EQ(row.present, llrpGpuReconDllAttributesPresentForTesting(row.attributes, row.error));
 }
 
+extern "C" int llrpGpuReconAppDirDllPresentWithCapacityForTesting(unsigned long cap);
+
+// r11 (adversary A5 on 73f48105): GetModuleFileNameW returning a truncated path (a buffer too small for it) read as "not
+// installed". A path that cannot be formed is unknown (-1), not an observed absence; the loader loads only on 1. With the full
+// buffer this test binary's directory has no igpu_recon_cuda.dll: an observed absence (0).
+TEST(PlaybackBackendDllSearch, APathThatCannotBeFormedIsUnknownNotNotInstalled)
+{
+    ASSERT_EQ(-1, llrpGpuReconAppDirDllPresentWithCapacityForTesting(0));
+    ASSERT_EQ(-1, llrpGpuReconAppDirDllPresentWithCapacityForTesting(4));     // the module path is truncated
+    wchar_t self[4096];
+    const DWORD selfChars = GetModuleFileNameW(NULL, self, 4096);
+    ASSERT_TRUE(selfChars > 0 && selfChars < 4096);
+    DWORD dirEnd = 0;
+    for (DWORD i = 0; i < selfChars; ++i)
+        if (self[i] == L'\\' || self[i] == L'/') dirEnd = i + 1;
+    // a buffer that holds the module path (and its NUL) but not <dir>\igpu_recon_cuda.dll (19 characters and a NUL)
+    if (selfChars + 1 < dirEnd + 20)
+        ASSERT_EQ(-1, llrpGpuReconAppDirDllPresentWithCapacityForTesting(selfChars + 1));
+    const QString exeDir = QString::fromWCharArray(self, static_cast<int>(dirEnd));
+    if (QFileInfo::exists(exeDir + QStringLiteral("igpu_recon_cuda.dll")))
+        SKIP_TEST("an igpu_recon_cuda.dll sits beside this test binary");
+    ASSERT_EQ(0, llrpGpuReconAppDirDllPresentWithCapacityForTesting(4096));
+}
+
 #endif // _WIN32

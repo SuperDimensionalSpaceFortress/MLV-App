@@ -55,6 +55,14 @@ QString cudaSuppressedReason()
     return QStringLiteral("CUDA suppressed after a GPU device loss");
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r11 (adversary A4 on 73f48105): a startup CUDA probe that timed out (a driver stuck in
+ * create) latches the session wedged and on CPU (llrpGpuPlaybackReconWedged). A CUDA AMaZE create, which can run on the
+ * window's thread, would stall on the same driver, so every entry that can create refuses with this before it loads. */
+QString cudaProbeTimedOutReason()
+{
+    return QStringLiteral("CUDA probe timed out at startup");
+}
+
 bool envFlagEnabled(const QByteArray & value)
 {
     if ( value.isEmpty() ) return false;
@@ -655,6 +663,11 @@ struct GpuAmazeDebayerLiveTextureRuntime
             if ( outReason ) *outReason = cudaSuppressedReason();
             return false;
         }
+        if ( llrpGpuPlaybackReconWedged() )   // r11 (adversary A4): unattempted, like a suppressed session
+        {
+            if ( outReason ) *outReason = cudaProbeTimedOutReason();
+            return false;
+        }
 
         attempted = true;
         QString loadReason;
@@ -1035,6 +1048,11 @@ GpuAmazeDebayerBackendAvailability gpuAmazeDebayerProbeBackend(void)
         availability.reason = cudaSuppressedReason();
         return availability;
     }
+    if ( llrpGpuPlaybackReconWedged() )   // r11 (adversary A4)
+    {
+        availability.reason = cudaProbeTimedOutReason();
+        return availability;
+    }
 
     GpuAmazeDebayerRuntime runtime;
     if ( !loadAmazeDebayerRuntime(&runtime, &availability.reason) )
@@ -1088,6 +1106,7 @@ bool gpuAmazeDebayerApplyGpuOffscreen(const float * inputRawFrame,
     };
 
     if ( llrpGpuCudaSuppressed() ) return fail(cudaSuppressedReason());
+    if ( llrpGpuPlaybackReconWedged() ) return fail(cudaProbeTimedOutReason());   // r11 (adversary A4)
     if ( !inputRawFrame || !outputRgb16 || width <= 32 || height <= 32 )
     {
         return fail(QStringLiteral("GPU AMaZE debayer input/output buffers are invalid"));
@@ -1165,6 +1184,7 @@ bool gpuAmazeDebayerRenderPostWbGlTexture(const float * inputRawFrame,
     };
 
     if ( llrpGpuCudaSuppressed() ) return fail(cudaSuppressedReason());
+    if ( llrpGpuPlaybackReconWedged() ) return fail(cudaProbeTimedOutReason());   // r11 (adversary A4)
     if ( !inputRawFrame || glTexture == 0 || width <= 32 || height <= 32 )
     {
         return fail(QStringLiteral("GPU AMaZE texture-present input or GL texture is invalid"));

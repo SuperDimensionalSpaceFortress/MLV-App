@@ -295,8 +295,10 @@ int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms
 /* PLAYBACK-BACKEND-SETTING-UI-1 r10 (fable B1 on da7f8727): is the playback backend DLL installed? Without an
  * MLVAPP_GPU_PLAYBACK_RECON_DLL / _RECON_DLL / _EXPORT_DLL path, the loader takes igpu_recon_cuda.dll ONLY from the
  * application directory (never the working directory or PATH). 1: that file is there (or a test seam stands in for
- * the DLL); 0: it is not, and the loader will load nothing; -1: an explicit DLL path is set (the user's own choice,
- * known only by loading it). A file check only: no load, no lock. Always 0 in a build without the GPU recon loader. */
+ * the DLL, or r11: it cannot be ruled out, e.g. access denied); 0: it is observed absent, and the loader will load nothing;
+ * -1: unknown until a load is tried: an explicit DLL path is set (the user's own choice), or r11 (adversary A5) the
+ * application-directory path cannot be formed (the loader then loads nothing). A file check only: no load, no lock.
+ * Always 0 in a build without the GPU recon loader. */
 int llrpGpuPlaybackReconBackendInstalled(void);
 /* r10 (adversary A1 on 71e67f52): a startup probe that timed out may hold the backend mutex for good. While wedged, the info
  * read only takes the mutex if it is free, and the availability checks, the preload and the GL reset answer "no backend" at

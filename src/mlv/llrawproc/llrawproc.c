@@ -1316,10 +1316,11 @@ int llrpGpuReconDllAttributesPresentForTesting(unsigned long attributes, unsigne
 }
 
 /* r10 (fable B1): <application dir>\igpu_recon_cuda.dll, the directory of the running executable, into out (capacity in
- * wide characters). 1 when that file is there (r11: or cannot be ruled out, see above); 0 when it is not or the path cannot
- * be formed (fail closed: nothing is loaded). A file check only. A bare-name LoadLibrary searched the working directory and
- * PATH as well, so a DLL of that name planted there was loaded and its DllMain run on every default start of a release that
- * ships none. */
+ * wide characters). 1 when that file is there (r11: or cannot be ruled out, see above); 0 when it is not; r11 (adversary A5
+ * on 73f48105): -1 when the path cannot be formed (GetModuleFileNameW failed or truncated, or the name does not fit), which
+ * is no observed absence either. The loader loads only on 1 (fail closed: nothing is loaded on 0 or -1). A file check only.
+ * A bare-name LoadLibrary searched the working directory and PATH as well, so a DLL of that name planted there was loaded
+ * and its DllMain run on every default start of a release that ships none. */
 static int llrawproc_gpu_recon_app_dir_dll_present(wchar_t * out, DWORD cap)
 {
     static const wchar_t name[] = L"igpu_recon_cuda.dll";
@@ -1329,14 +1330,14 @@ static int llrawproc_gpu_recon_app_dir_dll_present(wchar_t * out, DWORD cap)
     DWORD i;
     DWORD attributes;
 
-    if(!out || cap == 0) return 0;
+    if(!out || cap == 0) return -1;
     n = GetModuleFileNameW(NULL, out, cap);
-    if(n == 0 || n >= cap) return 0;                                    /* failed or truncated */
+    if(n == 0 || n >= cap) return -1;                                   /* failed or truncated: unknown */
     for(i = 0; i < n; ++i)
     {
         if(out[i] == L'\\' || out[i] == L'/') dir_end = i + 1;
     }
-    if(dir_end == 0 || dir_end + name_chars > cap) return 0;
+    if(dir_end == 0 || dir_end + name_chars > cap) return -1;
     memcpy(out + dir_end, name, sizeof(name));
     attributes = GetFileAttributesW(out);
     return llrawproc_gpu_recon_dll_attributes_present(attributes,
@@ -2650,6 +2651,16 @@ int llrpGpuPlaybackReconBackendInstalled(void)
     return llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)(sizeof(app_dll) / sizeof(app_dll[0])));
 }
 
+/* r11 test-only (adversary A5 on 73f48105): the application-directory check with a buffer of cap wide characters, so a
+ * path that does not fit (GetModuleFileNameW truncates) is exercised: 1 there, 0 observed absent, -1 cannot be formed. */
+int llrpGpuReconAppDirDllPresentWithCapacityForTesting(unsigned long cap);
+int llrpGpuReconAppDirDllPresentWithCapacityForTesting(unsigned long cap)
+{
+    wchar_t app_dll[4096];
+    if(cap > (unsigned long)(sizeof(app_dll) / sizeof(app_dll[0]))) cap = (unsigned long)(sizeof(app_dll) / sizeof(app_dll[0]));
+    return llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)cap);
+}
+
 /* backend_name_override: NULL resolves the name from the environment (llrawproc_gpu_recon_backend_name). */
 static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, const char * backend_name_override)
 {
@@ -2658,6 +2669,11 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
     const char * backend_name;
 
     (void)prefer_playback_dll;
+    /* PLAYBACK-BACKEND-SETTING-UI-1 r11 (adversary A2 on 73f48105): read again under the backend mutex, which every caller
+     * holds here. A caller that passed its check before the lock and waited there while a startup probe held it sees the
+     * session wedged once it gets the lock (the wedge is latched), and takes its no-backend refusal instead of the backend a
+     * late create left behind. */
+    if(llrpGpuPlaybackReconWedged()) return 0;
     if(g_llrawproc_fake_gpu_backend_installed)
     {
         /* llrpInstallFakeGpuPlaybackReconBackendForTesting() already
@@ -2718,7 +2734,8 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
          * directory and the default safe directories (application directory, System32), never the working directory or
          * PATH. */
         wchar_t app_dll[4096];
-        if(!llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)(sizeof(app_dll) / sizeof(app_dll[0]))))
+        /* r11 (adversary A5 on 73f48105): only 1 loads; -1 (the path could not be formed) never loads a partial path */
+        if(llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)(sizeof(app_dll) / sizeof(app_dll[0]))) != 1)
         {
             llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);
             return 0;

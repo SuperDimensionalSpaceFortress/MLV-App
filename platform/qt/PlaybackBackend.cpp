@@ -114,8 +114,9 @@ Probe observeCuda( bool runProbe )
         // r10 adversary A1: a probe still running may hold the backend mutex for good; the window's thread stops waiting on it.
         // r11 (adversary A1 on 115f56f4): latched for the session, like the timeout itself, so the recon backend a late create
         // makes is never used under the CPU label. Only a CUDA probe can hold that mutex: a menu read (runProbe false) is a file
-        // check, no load and no lock, so a slow one wedges nothing.
-        if( runProbe && !run->finished ) llrpGpuPlaybackReconSetWedged( 1 );
+        // check, no load and no lock, so a slow one wedges nothing. r11 (adversary A1 on 73f48105): set for a result published
+        // after the deadline too (finished by the time this thread wakes), whose backend is just as cached.
+        if( runProbe ) llrpGpuPlaybackReconSetWedged( 1 );
         probe.cuda = runProbe ? Probe::Cuda::Unavailable : Probe::Cuda::NotProbed;
         probe.reason = QLatin1String( kReasonProbeTimedOut );
         probe.ms = waitMs;

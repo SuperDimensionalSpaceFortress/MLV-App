@@ -6,6 +6,7 @@
 #include "../../platform/qt/AutomationSettings.h"
 #include "../../platform/qt/CrashForensics.h"
 #include "../../platform/qt/GpuCardIdentity.h"
+#include "../../platform/qt/GpuDebayer.h"
 #include "../../platform/qt/GpuDeviceLossBreaker.h"
 #include "../../platform/qt/GpuDeviceLossBreakerCore.h"
 #include "../../platform/qt/GpuFieldTelemetry.h"
@@ -697,6 +698,72 @@ TEST(PlaybackBackendApply, AWedgedSessionsStopSummaryAndEveryBackendReadAnswerWi
     ASSERT_QSTR_EQ(QStringLiteral("0"), playback_backend::reconRetainedOutstandingText());
     ASSERT_QSTR_EQ(QStringLiteral("0"), playback_backend::reconClipDimsBusyRefusalsText());
     ASSERT_EQ(1, llrpGpuPlaybackReconReducedIsoNotchAvailable());
+}
+
+// r11 (adversary A2 on 73f48105): a caller that passed its wedge check before the lock and waited there while the probe held
+// the mutex used to take the backend once it got the lock. The under-lock availability check reads the latched wedge again, so
+// that caller refuses: the preload a waiting caller makes answers 0 although a (here: fake) backend is loaded.
+TEST(PlaybackBackendApply, ACallerThatWaitedOnTheLockThroughTheWedgeRefusesOnceItGetsIt)
+{
+    Scope scope;
+    ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));
+    llrpGpuPlaybackReconSetWedged(0);
+    // the holder stands in for the probe stuck in create: it takes the mutex, and lets it go when told (the probe returning)
+    std::mutex m;
+    std::condition_variable cv;
+    bool held = false;
+    bool release = false;
+    std::thread holder([&]() {
+        llrpHoldGpuReconBackendMutexForTesting(1);
+        std::unique_lock<std::mutex> lock(m);
+        held = true;
+        cv.notify_all();
+        cv.wait(lock, [&]() { return release; });
+        llrpHoldGpuReconBackendMutexForTesting(0);
+    });
+    {
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [&]() { return held; });
+    }
+    std::atomic<int> preload{-1};
+    std::thread waiter([&preload]() {
+        double ms = 0.0;
+        preload.store(llrpGpuPlaybackReconPreloadBackend(&ms));   // not wedged yet: passes the check, waits on the mutex
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const int whileHeld = preload.load();
+    llrpGpuPlaybackReconSetWedged(1);   // the probe times out while the waiter waits
+    {
+        std::lock_guard<std::mutex> lock(m);
+        release = true;                 // then the probe returns late and lets the mutex go
+    }
+    cv.notify_all();
+    holder.join();
+    waiter.join();
+    llrpGpuPlaybackReconSetWedged(0);
+    ASSERT_EQ(-1, whileHeld);           // it was waiting on the lock
+    ASSERT_EQ(0, preload.load());       // and refused once it got it
+}
+
+// r11 (adversary A4 on 73f48105): a preset start whose recon probe timed out still requests GPU AMaZE, whose create (on the
+// window's thread for the texture present) would stall on the same stuck driver. Every AMaZE entry that can create refuses
+// while the session is wedged, before it loads the DLL.
+TEST(PlaybackBackendApply, AWedgedSessionsAmazeProbeRefusesBeforeItLoads)
+{
+    Scope scope;
+    llrpGpuPlaybackReconSetWedged(1);
+    const GpuAmazeDebayerBackendAvailability wedged = gpuAmazeDebayerProbeBackend();
+    std::vector<uint16_t> out(64 * 64 * 3);
+    std::vector<float> in(64 * 64);
+    QString offscreenReason;
+    const bool offscreen = gpuAmazeDebayerApplyGpuOffscreen(in.data(), out.data(), 64, 64, &offscreenReason);
+    llrpGpuPlaybackReconSetWedged(0);
+    ASSERT_FALSE(wedged.available);
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA probe timed out at startup"), wedged.reason);
+    ASSERT_FALSE(offscreen);
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA probe timed out at startup"), offscreenReason);
+    // not wedged, the same probe reaches the loader (and names what it found there instead)
+    ASSERT_TRUE(gpuAmazeDebayerProbeBackend().reason != QStringLiteral("CUDA probe timed out at startup"));
 }
 
 // r10 adversary A10 on 71e67f52: the start still READS the setting (its one log line names it); it applies and probes nothing.

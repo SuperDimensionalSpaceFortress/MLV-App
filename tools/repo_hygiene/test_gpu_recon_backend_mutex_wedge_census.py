@@ -22,7 +22,8 @@ LLRAWPROC_C = REPO_ROOT / "src" / "mlv" / "llrawproc" / "llrawproc.c"
 LOCK = "pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex)"
 TRYLOCK_LOOP = "while(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0)"
 # r11 (adversary A6 on 115f56f4): whitespace inside a call or a condition never hides a site from the census.
-LOCK_RE = re.compile(r"\bpthread_mutex_lock\s*\(\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)")
+# r11 (adversary A9 on 73f48105): a parenthesized callee, (pthread_mutex_lock)(&...), is a call too.
+LOCK_RE = re.compile(r"\bpthread_mutex_lock\s*\)?\s*\(\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)")
 TRYLOCK_LOOP_RE = re.compile(r"\bwhile\s*\(\s*pthread_mutex_trylock\s*\(\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)"
                              r"\s*!=\s*0\s*\)")
 WEDGE_GUARD = re.compile(r"^    if\s*\(\s*llrpGpuPlaybackReconWedged\s*\(\s*\)\s*\)", re.MULTILINE)
@@ -83,6 +84,40 @@ def blank_comments(source: str) -> str:
     return "".join(out)
 
 
+def blank_if0(code: str) -> str:
+    """r11 (adversary A9 on 73f48105): code under `#if 0` never runs, so a guard there is no guard. Blanks each `#if 0`
+    region up to its matching #else/#elif/#endif (nesting counted), newlines kept."""
+    out = list(code)
+    lines = code.split("\n")
+    offset = 0
+    depth = 0          # > 0 while inside an #if 0 region
+    for line in lines:
+        stripped = line.strip()
+        directive = re.match(r"#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", stripped)
+        if depth == 0:
+            if directive and directive.group(1) == "if" and directive.group(2).strip() == "0":
+                depth = 1
+        else:
+            if directive and directive.group(1) in ("if", "ifdef", "ifndef"):
+                depth += 1
+            elif directive and directive.group(1) == "endif":
+                depth -= 1
+            elif directive and directive.group(1) in ("else", "elif") and depth == 1:
+                depth = 0
+            if depth > 0 or (directive and directive.group(1) == "endif" and depth == 0):
+                for k in range(offset, offset + len(line)):
+                    out[k] = " "
+        offset += len(line) + 1
+    return "".join(out)
+
+
+def guard_is_a_statement_of_its_own(before: str, guard_start: int) -> bool:
+    """The guard is not the body of a brace-less if/else/while/for above it: the code before it ends a statement or a
+    block (';', '{' or '}'), or opens the function."""
+    head = before[:guard_start].rstrip()
+    return head == "" or head[-1] in ";{}"
+
+
 def enclosing_function(source: str, at: int):
     """(name, body_start, body_end) of the column-0 function body holding offset at, or None."""
     open_at = source.rfind("\n{\n", 0, at)
@@ -131,7 +166,7 @@ def guard_leaves(body: str, guard_end: int) -> bool:
 
 def census(source: str):
     """One row per blocking lock: (line, function, verdict), verdict 'guarded', 'allowlisted' or 'UNGUARDED'."""
-    code = blank_comments(source)
+    code = blank_if0(blank_comments(source))
     rows = []
     for m in LOCK_RE.finditer(code):
         line = code.count("\n", 0, m.start()) + 1
@@ -141,7 +176,8 @@ def census(source: str):
             continue
         name, body_start, _ = found
         before = code[body_start:m.start()]
-        guarded = any(guard_leaves(before, g.end()) for g in WEDGE_GUARD.finditer(before))
+        guarded = any(guard_leaves(before, g.end()) and guard_is_a_statement_of_its_own(before, g.start())
+                      for g in WEDGE_GUARD.finditer(before))
         if guarded:
             rows.append((line, name, "guarded"))
         elif name in TEST_SEAM_ALLOWLIST:
@@ -272,6 +308,33 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                                        "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
                                        "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
                 self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+
+    # r11 (adversary A9 on 73f48105): a guard under #if 0, a guard that is the body of an if(0), and a parenthesized lock
+    # call, each on the real retained-count site.
+    def test_a_dead_or_conditional_guard_and_a_parenthesized_lock_are_reported(self) -> None:
+        guard = "    if(llrpGpuPlaybackReconWedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;\n"
+        self.assertEqual(1, self.source.count(guard))
+        for name, mutated in (("#if 0", self.source.replace(guard, "#if 0\n" + guard + "#endif\n")),
+                              ("if (0)", self.source.replace(guard, "    if (0)\n" + guard))):
+            with self.subTest(mutant=name):
+                rows = census(mutated)
+                self.assertTrue(any("llrpGpuPlaybackReconRetainedOutstandingCount" in u for u in unguarded(rows)), rows)
+        added = self.source + ("\nstatic int a_new_site(void)\n{\n"
+                               "    (pthread_mutex_lock)(&g_llrawproc_gpu_recon_backend_mutex);\n"
+                               "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+        self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+
+    # r11 (adversary A2 on 73f48105): the under-lock availability check reads the wedge first, so a caller that waited on
+    # the lock through the wedge refuses once it gets it.
+    def test_the_under_lock_availability_check_reads_the_wedge_first(self) -> None:
+        code = blank_comments(self.source)
+        at = code.index("static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, "
+                        "const char * backend_name_override)\n{")
+        body = code[at: code.index("\n}\n", at)]
+        wedge = body.find("if(llrpGpuPlaybackReconWedged()) return 0;")
+        self.assertGreater(wedge, 0)
+        self.assertLess(wedge, body.index("g_llrawproc_fake_gpu_backend_installed"))
+        self.assertLess(wedge, body.index("LoadLibrary"))
 
     def test_a_spaced_guard_counts(self) -> None:
         added = self.source + ("\nstatic int a_new_site(void)\n{\n"
