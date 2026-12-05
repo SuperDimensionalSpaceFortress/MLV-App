@@ -22,7 +22,7 @@ import subprocess
 import tempfile
 import unicodedata
 import unittest
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from fractions import Fraction
 from pathlib import Path
 
@@ -1698,6 +1698,64 @@ def workflow_expressions_over_cap(text: str) -> list[str]:
     return over
 
 
+_FLOW_ALPHABET = ["a", "Z", "7", " ", "$", "{", "}", "[", "]", ",", ":", "#", "'", '"', "\\", "é", "\U0001F600", "\t", "\n", "-"]
+_PLAIN_ALPHABET = "abcXYZ0129_.-"
+
+
+def _double_quoted(rng: random.Random, value: str) -> str:
+    out = []
+    for char in value:
+        if char in '\\"':
+            out.append("\\" + char)
+        elif char == "\n":
+            out.append("\\n")
+        elif rng.random() < 0.3:  # the same character written as an escape, as YAML decodes it
+            code = ord(char)
+            out.append("\\x%02x" % code if code < 0x100 else "\\u%04x" % code if code < 0x10000 else "\\U%08x" % code)
+        else:
+            out.append(char)
+    return '"' + "".join(out) + '"'
+
+
+def _flow_node(rng: random.Random, depth: int) -> tuple[str, list[str]]:
+    """A random flow collection and the scalars (keys and values, in order) that YAML decodes from it."""
+    mapping = rng.random() < 0.5
+    sep = rng.choice([", ", ",\n  ", ", # a ] } , comment\n  "])
+    items: list[str] = []
+    expected: list[str] = []
+
+    def scalar() -> str:
+        style = rng.choice(["double", "single", "plain"])
+        if style == "plain":
+            token = "".join(rng.choice(_PLAIN_ALPHABET) for _ in range(rng.randint(1, 6)))
+            expected.append(token)
+            return token
+        value = "".join(rng.choice(_FLOW_ALPHABET) for _ in range(rng.randint(0, 8)))
+        if style == "single" and "\n" not in value:
+            expected.append(value)
+            return "'" + value.replace("'", "''") + "'"
+        expected.append(value)
+        return _double_quoted(rng, value)
+
+    for _ in range(rng.randint(1, 4)):
+        if mapping:
+            key = scalar()
+            glue = ":" if key.startswith('"') and rng.random() < 0.4 else ": "
+            items.append(key + glue + _flow_value(rng, depth, scalar, expected))
+        else:
+            items.append(_flow_value(rng, depth, scalar, expected))
+    open_, close = ("{", "}") if mapping else ("[", "]")
+    return open_ + rng.choice(["", "\n  "]) + sep.join(items) + rng.choice(["", "\n"]) + close, expected
+
+
+def _flow_value(rng: random.Random, depth: int, scalar: Callable[[], str], expected: list[str]) -> str:
+    if depth < 2 and rng.random() < 0.3:
+        text, inner = _flow_node(rng, depth + 1)
+        expected.extend(inner)
+        return text
+    return scalar()
+
+
 class WorkflowExpressionLengthTests(unittest.TestCase):
     """No workflow scalar is longer, as GitHub's expression, than the 21000 characters GitHub accepts."""
 
@@ -1766,6 +1824,48 @@ class WorkflowExpressionLengthTests(unittest.TestCase):
         self.assertEqual(workflow_expressions_over_cap("run: |-\n  ${{ " + inner + " }}\n"), [])
         self.assertEqual(github_expression("${{ " + inner + " }}"), inner)
         self.assertEqual(workflow_expressions_over_cap("run: |-\n  ${{ " + inner + "a }}\n"), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
+
+    def test_flow_collections_are_decoded_and_measured_per_scalar(self) -> None:
+        # adversary-f8436ef7.json A1: a flow node was read whole and undecoded, so an escaped `${{` hid its expression.
+        big = "a" * MAX_EXPRESSION_LENGTH
+        cases = (
+            ("escaped dollar, flow mapping", 'env: {"X": "\\u0024{{ github.run_id }} ' + big + '"}\n', "line 1"),
+            ("escaped opening brace", 'env: {"X": "$\\x7b{ github.run_id }} ' + big + '"}\n', "line 1"),
+            ("both opening braces escaped", 'env: {"X": "$\\x7b\\x7b github.run_id }} ' + big + '"}\n', "line 1"),
+            ("flow sequence", 'env: ["\\u0024{{ github.run_id }} ' + big + '"]\n', "line 1"),
+            ("flow mapping as a sequence item", 'steps:\n  - {run: "\\u0024{{ x }} ' + big + '"}\n', "line 2"),
+            ("flow mapping in a flow sequence", 'steps: [{"run": "\\u0024{{ x }} ' + big + '"}]\n', "line 1"),
+            ("flow over several lines", 'steps: [\n  {\n    "run": "\\u0024{{ x }} ' + big + '"\n  }\n]\n', "line 3"),
+            ("single-quoted in a flow mapping", "env: {X: 'echo ${{ x }} " + big + "'}\n", "line 1"),
+            ("a literal opener", 'env: {"X": "${{ x }} ' + big + '"}\n', "line 1"),
+        )
+        for label, text, where in cases:
+            with self.subTest(case=label):
+                over = workflow_expressions_over_cap(text)
+                self.assertEqual(len(over), 1, over)
+                self.assertTrue(over[0].startswith(where + ": "), over)
+
+    def test_small_expressions_in_one_flow_collection_are_not_summed(self) -> None:
+        # adversary-f8436ef7.json A1 notes: two valid 11029-unit expressions were measured as one 22068-unit expression.
+        half = "a" * 11000
+        for text in (
+            'env: ["${{ x }} ' + half + '", "${{ y }} ' + half + '"]\n',
+            "env: {A: '${{ x }} " + half + "', B: '${{ y }} " + half + "'}\n",
+            'env: [\n  "${{ x }} ' + half + '",\n  "${{ y }} ' + half + '"\n]\n',
+        ):
+            self.assertEqual(workflow_expressions_over_cap(text), [])
+
+    def test_flow_scalars_round_trip_through_every_style(self) -> None:
+        # Exact oracle: render known scalars into flow collections in every style (plain, single- and double-quoted,
+        # escapes, JSON-like adjacent values, nesting, line breaks, comments) and require the same scalars back, in order.
+        rng = random.Random(0xF8436EF7)
+        for case in range(300):
+            node, expected = _flow_node(rng, 0)
+            for prefix in ("key: ", "- ", "steps:\n  - run: "):
+                with self.subTest(case=case, prefix=prefix):
+                    text = prefix + node + "\nafter: end\n"
+                    got = [value for _, value in _workflow_scalars(text)]
+                    self.assertEqual(got, expected + ["end"], text)
 
     def test_every_workflow_scalar_fits_githubs_expression_cap(self) -> None:
         workflows = sorted((plan.REPO_ROOT / ".github" / "workflows").glob("*.y*ml"))
