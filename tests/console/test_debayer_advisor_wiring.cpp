@@ -1,0 +1,263 @@
+// DEBAYER-ADVISOR-1: wiring test. BatchRunner.cpp and main.cpp need the GUI build (not linked into console_tests), so this
+// reads the sources as text with comments stripped, as test_export_receipt_debayer_wiring.cpp does, and pins:
+//   (1) inside BatchRunner::exportRenderedVideoFile the advisor runs once, in a try/catch(...), after the Look Assist grade
+//       push and before the first cancel check, the grade and the debayer switch; receipt->setDebayer( appears there only
+//       as the body of the debayerAdvisorShouldApply guard; the DEBAYER_ADVISOR line fills its values in one arg() call;
+//       the shared debayer switch call is textually unchanged;
+//   (2) BatchRunner::run prints DEBAYER_ADVISOR_SUMMARY immediately before the rendered COMPLETE line;
+//   (3) exportSingleFile (CDNG writes Bayer data and never debayers) does not reference the advisor;
+//   (4) no platform/qt source other than main.cpp and MLVApp.pro names DebayerAdvisor (no GUI caller in this slice);
+//   (5) main.cpp registers --debayer-advisor-apply, keeps it out of renderedOptionSet, refuses it for CDNG (exit 2) and
+//       stores it in BatchContext; addBatchOptionShapes knows its shape;
+//   (6) ReceiptSettings' default debayer is still AMaZE, and BatchContext's apply default is false.
+#include "../common/minitest.h"
+#include "../common/repo_paths.h"
+
+#include "../../src/batch/BatchContext.h"
+
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QRegularExpression>
+#include <QString>
+#include <QStringList>
+#include <QTextStream>
+
+namespace
+{
+
+QString readRepoFile(const QString & relativePath)
+{
+    const QString path = repo_file_path(relativePath);
+    if (path.isEmpty()) return QString();
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return QString();
+    QTextStream stream(&file);
+    return stream.readAll();
+}
+
+// Backslash-continued lines are spliced first, as the preprocessor does, so a "// ... \" comment swallows its next line.
+QString stripComments(QString text)
+{
+    text.remove(QRegularExpression(QStringLiteral("\\\\[ \\t]*\\n")));
+    text.remove(QRegularExpression(QStringLiteral("/\\*.*?\\*/"), QRegularExpression::DotMatchesEverythingOption));
+    text.remove(QRegularExpression(QStringLiteral("//[^\\n]*")));
+    return text;
+}
+
+QString collapseSpaces(QString text)
+{
+    return text.remove(QRegularExpression(QStringLiteral("\\s+")));
+}
+
+int countOccurrences(const QString & haystack, const QString & needle)
+{
+    int count = 0;
+    for (int at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + needle.length())) ++count;
+    return count;
+}
+
+QString batchRunnerSource()
+{
+    return stripComments(readRepoFile(QStringLiteral("src/batch/BatchRunner.cpp")));
+}
+
+// From signature to the next closing brace at column 0.
+QString functionAt(const QString & source, const QString & signature)
+{
+    const int at = source.indexOf(signature);
+    if (at < 0) return QString();
+    const int end = source.indexOf(QStringLiteral("\n}"), at);
+    return end < 0 ? QString() : source.mid(at, end - at + 2);
+}
+
+QString renderedBody() { return functionAt(batchRunnerSource(), QStringLiteral("int BatchRunner::exportRenderedVideoFile(")); }
+QString runBody() { return functionAt(batchRunnerSource(), QStringLiteral("int BatchRunner::run(const QString &inputPath, const QString &outputPath)")); }
+QString cdngBody() { return functionAt(batchRunnerSource(), QStringLiteral("ProcessResult BatchRunner::exportSingleFile(")); }
+
+const QString kGuard = QStringLiteral(
+    "if(debayeradvisor::debayerAdvisorShouldApply(verdict,BatchContext::debayerAdvisorApply()))"
+    "receipt->setDebayer(verdict.recommended);");
+
+// The rendered body's advisor wiring, collapsed: the advice in a try, an error verdict in its catch, the guarded
+// setter, then the one-arg() log line.
+bool advisorIsWired(const QString & body)
+{
+    const QString c = collapseSpaces(body);
+    const QString block = QStringLiteral(
+        "debayeradvisor::Verdictverdict;"
+        "try{verdict=adviseClipDebayer(mlvObject,receipt->debayer(),cutIn,cutOut,BatchContext::debayerAdvisorApply());}"
+        "catch(...){verdict=debayerAdvisorErrorVerdict(receipt->debayer(),BatchContext::debayerAdvisorApply());}")
+        + kGuard
+        + QStringLiteral("BatchLogger::out(QStringLiteral(\"[BATCH]DEBAYER_ADVISOR%1%2\\n\")"
+                         ".arg(baseName,debayeradvisor::debayerAdvisorLogFields(verdict)));"
+                         "if(adviceOut)*adviceOut=verdict;");
+    if (countOccurrences(c, block) != 1) return false;
+    const int at = c.indexOf(block);
+    const int push = c.indexOf(QStringLiteral("ReceiptApplier::applyLookAssistGradeToProcessing("));
+    const int cancel = c.indexOf(QStringLiteral("BatchRenderCancelScope::cancelled()"), push);
+    const int grade = c.indexOf(QStringLiteral("ReceiptGradeApplier::applyGrade("));
+    const int debayer = c.indexOf(QStringLiteral("ReceiptGradeApplier::applyDebayer(receipt,mlvObject);"));
+    // The block follows the closing brace of the verdict-guarded grade push, at the body's top level.
+    const QString before = c.mid(push, at - push);
+    return push >= 0 && at > push && cancel > at && grade > cancel && debayer > grade
+        && before.endsWith(QStringLiteral("));}"))
+        && countOccurrences(before, QStringLiteral("{")) + 1 == countOccurrences(before, QStringLiteral("}"));
+}
+
+} // namespace
+
+// ---- (1) the rendered export --------------------------------------------------------------------------------------
+
+TEST(DebayerAdvisorWiring, TheRenderedExportRunsTheAdvisorOnceBeforeTheGradeAndTheSwitch)
+{
+    const QString body = renderedBody();
+    ASSERT_FALSE(body.isEmpty());
+    ASSERT_TRUE(advisorIsWired(body));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("adviseClipDebayer(")));
+    // The shared switch call is textually unchanged (test_export_receipt_debayer_wiring.cpp reads the switch through it).
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("ReceiptGradeApplier::applyDebayer( receipt, mlvObject );")));
+    // Mutations: an unguarded setter, a guard on another flag, a dropped catch, a chained arg().
+    QString unguarded = body;
+    unguarded.replace(QStringLiteral("receipt->setDebayer( verdict.recommended );"),
+                      QStringLiteral("; receipt->setDebayer( verdict.recommended );"));
+    ASSERT_FALSE(advisorIsWired(unguarded));
+    QString otherFlag = body;
+    otherFlag.replace(QStringLiteral("debayerAdvisorShouldApply( verdict, BatchContext::debayerAdvisorApply() )"),
+                      QStringLiteral("debayerAdvisorShouldApply( verdict, true )"));
+    ASSERT_FALSE(advisorIsWired(otherFlag));
+    QString chained = body;
+    chained.replace(QStringLiteral(".arg( baseName, debayeradvisor::debayerAdvisorLogFields( verdict ) )"),
+                    QStringLiteral(".arg( baseName ).arg( debayeradvisor::debayerAdvisorLogFields( verdict ) )"));
+    ASSERT_FALSE(advisorIsWired(chained));
+}
+
+TEST(DebayerAdvisorWiring, ReceiptSetDebayerIsOnlyTheGuardedApply)
+{
+    const QString body = collapseSpaces(renderedBody());
+    ASSERT_FALSE(body.isEmpty());
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("receipt->setDebayer(")));
+    ASSERT_EQ(1, countOccurrences(body, kGuard));
+    ASSERT_EQ(0, countOccurrences(body, QStringLiteral("setDebayer(verdict.recommended);}")));
+}
+
+// ---- (2) the summary ----------------------------------------------------------------------------------------------
+
+TEST(DebayerAdvisorWiring, TheSummaryPrecedesTheRenderedCompleteLine)
+{
+    const QString c = collapseSpaces(runBody());
+    ASSERT_FALSE(c.isEmpty());
+    const QString summary = QStringLiteral(
+        "BatchLogger::out(QStringLiteral(\"[BATCH]DEBAYER_ADVISOR_SUMMARYanalysed=%1mismatched=%2applied=%3"
+        "not_analysed=%4rules=%5\\n\").arg(QString::number(advisorAnalysed),QString::number(advisorMismatched),"
+        "QString::number(advisorApplied),QString::number(advisorNotAnalysed),debayerAdvisorShippedRulesId()));");
+    ASSERT_EQ(1, countOccurrences(c, summary));
+    const QString complete = QStringLiteral("BatchLogger::out(QStringLiteral(\"[BATCH]COMPLETEfiles=");
+    const int summaryAt = c.indexOf(summary);
+    const int firstComplete = c.indexOf(complete);
+    ASSERT_TRUE(summaryAt >= 0 && firstComplete > summaryAt);
+    // Immediately before: nothing sits between them.
+    const QString between = c.mid(summaryAt + summary.size(), firstComplete - summaryAt - summary.size());
+    ASSERT_EQ(std::string(""), between.toStdString());
+    // The export hands its verdict back to the count.
+    ASSERT_TRUE(c.contains(QStringLiteral("clipExit=BatchRunner::exportRenderedVideoFile(mlvPath,&clipReceipt,basePlan,renderSettings,&advice);")));
+}
+
+// ---- (3) CDNG ----------------------------------------------------------------------------------------------------
+
+TEST(DebayerAdvisorWiring, TheCdngExportDoesNotReferenceTheAdvisor)
+{
+    const QString body = cdngBody();
+    ASSERT_FALSE(body.isEmpty());
+    ASSERT_FALSE(body.contains(QStringLiteral("debayeradvisor"), Qt::CaseInsensitive));
+    ASSERT_FALSE(body.contains(QStringLiteral("DebayerAdvisor")));
+    ASSERT_FALSE(body.contains(QStringLiteral("adviseClipDebayer")));
+    ASSERT_FALSE(body.contains(QStringLiteral("setDebayer(")));
+}
+
+// ---- (4) no GUI caller ----------------------------------------------------------------------------------------------
+
+TEST(DebayerAdvisorWiring, NoPlatformQtSourceButMainAndTheProjectNamesTheAdvisor)
+{
+    const QString root = repo_file_path(QStringLiteral("platform/qt"));
+    ASSERT_FALSE(root.isEmpty());
+    const QStringList suffixes{ QStringLiteral("cpp"), QStringLiteral("h"), QStringLiteral("hpp"), QStringLiteral("c"),
+                                QStringLiteral("mm"), QStringLiteral("ui"), QStringLiteral("pro"), QStringLiteral("pri"),
+                                QStringLiteral("qrc") };
+    QStringList naming;
+    int scanned = 0;
+    QDirIterator it(root, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString path = it.next();
+        const QString rel = QDir(root).relativeFilePath(path);
+        const QString top = rel.section(QLatin1Char('/'), 0, 0).toLower();
+        // Build output (qmake's release / debug folders, build-* trees) holds generated files, not sources.
+        if (rel.contains(QLatin1Char('/')) && (top == QStringLiteral("release") || top == QStringLiteral("debug")
+                                               || top.startsWith(QStringLiteral("build"))))
+            continue;
+        if (!suffixes.contains(QFileInfo(path).suffix().toLower())) continue;
+        ++scanned;
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) continue;
+        if (QString::fromUtf8(file.readAll()).contains(QStringLiteral("DebayerAdvisor"), Qt::CaseInsensitive))
+            naming << rel;
+    }
+    ASSERT_TRUE(scanned > 50);
+    naming.sort();
+    ASSERT_EQ(std::string("MLVApp.pro,main.cpp"), naming.join(QLatin1Char(',')).toStdString());
+}
+
+// ---- (5) the CLI ----------------------------------------------------------------------------------------------------
+
+TEST(DebayerAdvisorWiring, TheApplyFlagIsRegisteredRefusedForCdngAndStored)
+{
+    const QString main = stripComments(readRepoFile(QStringLiteral("platform/qt/main.cpp")));
+    ASSERT_FALSE(main.isEmpty());
+    const QString run = functionAt(main, QStringLiteral("static int runBatch("));
+    ASSERT_FALSE(run.isEmpty());
+    ASSERT_TRUE(run.contains(QStringLiteral(
+        "QCommandLineOption debayerAdvisorApplyOpt(\n"
+        "        QStringLiteral(\"debayer-advisor-apply\"),\n"
+        "        QStringLiteral(\"Rendered export only: render with the debayer advisor's recommendation when it is medium "
+        "or high confidence and differs from the receipt's debayer. Default: the receipt's debayer.\"));\n"
+        "    parser.addOption(debayerAdvisorApplyOpt);")));
+    // Not a rendered option: it must not switch a cdng run to rendered.
+    const int setAt = run.indexOf(QStringLiteral("const bool renderedOptionSet ="));
+    ASSERT_TRUE(setAt >= 0);
+    const QString renderedSet = run.mid(setAt, run.indexOf(QLatin1Char(';'), setAt) - setAt);
+    ASSERT_FALSE(renderedSet.contains(QStringLiteral("debayerAdvisor"), Qt::CaseInsensitive));
+    // A CDNG run refuses it with a usage error (exit 2), after the format is resolved.
+    const QString c = collapseSpaces(run);
+    const QString refusal = QStringLiteral(
+        "if(debayerAdvisorApply&&exportFormat==BatchExportFormat::Cdng){BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:");
+    ASSERT_EQ(1, countOccurrences(c, refusal));
+    const int refusalAt = c.indexOf(refusal);
+    const QString refusalBody = c.mid(refusalAt, c.indexOf(QStringLiteral("return2;}"), refusalAt) - refusalAt);
+    ASSERT_TRUE(refusalBody.contains(QStringLiteral("BatchLogger::err(parser.helpText()+QStringLiteral(\"\\n\"));BatchLogger::shutdown();")));
+    ASSERT_TRUE(c.indexOf(QStringLiteral("constBatchExportFormatexportFormat=")) < refusalAt);
+    ASSERT_TRUE(c.contains(QStringLiteral("constbooldebayerAdvisorApply=parser.isSet(debayerAdvisorApplyOpt);")));
+    // Stored beside the other setters, before the run.
+    const int setter = c.indexOf(QStringLiteral("BatchContext::setDebayerAdvisorApply(debayerAdvisorApply);"));
+    const int lastSetter = c.indexOf(QStringLiteral("BatchContext::setRenderedVideoFfmpegExecutable(renderedFfmpegExecutable);"));
+    const int runAt = c.indexOf(QStringLiteral("BatchRunner::run(inputPath,outputPath);"));
+    ASSERT_TRUE(refusalAt < lastSetter && lastSetter < setter && setter < runAt);
+    // The option-shape list the job expansion and --progress-json detection parse with knows it (no value).
+    const QString shapes = collapseSpaces(functionAt(batchRunnerSource(), QStringLiteral("void BatchRunner::addBatchOptionShapes(")));
+    ASSERT_TRUE(shapes.contains(QStringLiteral("parser->addOption(QCommandLineOption(QStringLiteral(\"debayer-advisor-apply\"),none));")));
+}
+
+// ---- (6) defaults ---------------------------------------------------------------------------------------------------
+
+TEST(DebayerAdvisorWiring, TheDefaultsAreUnchanged)
+{
+    const QString receipt = stripComments(readRepoFile(QStringLiteral("platform/qt/ReceiptSettings.cpp")));
+    ASSERT_EQ(1, countOccurrences(receipt, QStringLiteral("m_debayer = AMaZE;")));
+    const QString context = stripComments(readRepoFile(QStringLiteral("src/batch/BatchContext.cpp")));
+    ASSERT_EQ(1, countOccurrences(context, QStringLiteral("bool BatchContext::s_debayerAdvisorApply = false;")));
+    ASSERT_FALSE(BatchContext::debayerAdvisorApply());
+    BatchContext::setDebayerAdvisorApply(true);
+    ASSERT_TRUE(BatchContext::debayerAdvisorApply());
+    BatchContext::setDebayerAdvisorApply(false);
+    ASSERT_FALSE(BatchContext::debayerAdvisorApply());
+}

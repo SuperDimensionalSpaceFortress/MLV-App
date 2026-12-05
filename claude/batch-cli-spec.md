@@ -236,6 +236,8 @@ MLVApp.exe --batch --input "C:/footage/clip.mlv" --output "C:/exports" --receipt
 ```
 
 
+`--debayer-advisor-apply` (rendered only; CDNG: usage error, exit 2) renders the advisor's medium/high-confidence pick; logs `[BATCH] DEBAYER_ADVISOR <clip> <fields>`, `DEBAYER_ADVISOR_SUMMARY` pre-COMPLETE. Exit codes unchanged.
+
 ## .NET Orchestrator Integration (Later — Not Claude Code's Job)
 - Hardlink .mlv files to temp batch folders (same NTFS volume required)
 - Launch N processes with ProcessStartInfo + CreateNoWindow
