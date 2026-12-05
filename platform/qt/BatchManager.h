@@ -38,8 +38,10 @@ public:
     static void setRenderedJobsAllowed( bool allowed );
 
     /* Deletes a job folder and its contents, never through a link (r12, adversary 43d3a7f3 A2: public so a test can
-     * hand it a folder that became a link after the caller's own check). */
-    static void removeFolderKeepingLinks( const QString &folder );
+     * hand it a folder that became a link after the caller's own check). r13 (CoS G4 on PR 970): false when a folder
+     * in it was refused (a link, not a folder, or open for writing in another program); a warning is logged and
+     * *refused names the first such folder. A missing folder is nothing to delete and returns true. */
+    static bool removeFolderKeepingLinks( const QString &folder, QString *refused = nullptr );
 
     BatchJobStore &store() { return m_store; }
     const BatchJobStore &store() const { return m_store; }
@@ -78,6 +80,9 @@ signals:
     /* sol A4: queue.json could not be written; the change is live in this window but would not survive a
      * restart. */
     void persistFailed( const QString &error );
+    /* r13 (CoS G4 on PR 970): a job's document or folder was left on disk because a delete was refused (a link,
+     * not a folder, or held open for writing by another program); message names the path. Also logged. */
+    void jobFilesKept( const QString &id, const QString &message );
 
 private slots:
     void onJobEvent( const QString &id, const QJsonObject &event );

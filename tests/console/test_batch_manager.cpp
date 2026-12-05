@@ -1257,6 +1257,108 @@ TEST(BatchManager, AJobFolderSwappedForALinkAfterTheCheckDeletesNothing)
     }
 }
 
+namespace {
+
+QStringList g_batchWarnings;
+
+void captureBatchWarning( QtMsgType type, const QMessageLogContext &, const QString &message )
+{
+    if( type == QtWarningMsg ) g_batchWarnings << message;
+}
+
+/* Collects qWarning lines while it lives (the log the window's crash-forensics sink writes to a file). */
+struct CapturedWarnings
+{
+    QtMessageHandler previous;
+    CapturedWarnings() { g_batchWarnings.clear(); previous = qInstallMessageHandler( captureBatchWarning ); }
+    ~CapturedWarnings() { qInstallMessageHandler( previous ); }
+    bool mention( const QString &path ) const
+    {
+        for( const QString &line : g_batchWarnings ) if( line.contains( QDir::toNativeSeparators( path ) ) ) return true;
+        return false;
+    }
+};
+
+} // namespace
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r13 (CoS G4 on PR 970): a refused delete leaves a visible trace. removeFolderKeepingLinks
+ * handed a folder swapped for a link returns false, names it in *refused and logs a warning naming it. On Windows,
+ * Remove of a job whose folder another program holds open for writing (a scanner or an indexer) keeps the folder,
+ * emits jobFilesKept with the job and the folder, and logs it. Controls: an ordinary folder and a missing one return
+ * true with nothing logged, and an ordinary Remove emits nothing. Platforms exercised: the link part runs wherever
+ * this suite builds; the held-folder part is Windows only (a POSIX folder cannot be held that way). */
+TEST(BatchManager, ARefusedDeleteLeavesAVisibleTrace)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString keep = root.filePath( QStringLiteral("keep") );
+    writeFile( keep + QStringLiteral("/keep.txt"), "KEEP" );
+    QTemporaryDir store;
+    ASSERT_TRUE(QDir().mkpath( store.filePath( QStringLiteral("jobs") ) ));
+    {
+        const QString link = store.filePath( QStringLiteral("jobs/j") );
+        const FolderLink swapped( link, keep );
+        ASSERT_TRUE(swapped.made);
+        const CapturedWarnings warnings;
+        QString refused;
+        const bool whole = BatchManager::removeFolderKeepingLinks( link, &refused );
+        ASSERT_TRUE(!whole);
+        ASSERT_TRUE(QDir::cleanPath( refused ) == QDir::cleanPath( link ));
+        ASSERT_TRUE(warnings.mention( link ));
+        ASSERT_TRUE(QFileInfo::exists( keep + QStringLiteral("/keep.txt") ));
+    }
+    /* controls: an ordinary folder, and a missing one */
+    {
+        const QString plain = store.filePath( QStringLiteral("jobs/p") );
+        writeFile( plain + QStringLiteral("/a.txt"), "x" );
+        const CapturedWarnings warnings;
+        QString refused;
+        ASSERT_TRUE(BatchManager::removeFolderKeepingLinks( plain, &refused ));
+        ASSERT_TRUE(BatchManager::removeFolderKeepingLinks( store.filePath( QStringLiteral("jobs/missing") ), &refused ));
+        ASSERT_TRUE(refused.isEmpty());
+        ASSERT_TRUE(g_batchWarnings.isEmpty());
+        ASSERT_TRUE(!QFileInfo::exists( plain ));
+    }
+#ifdef Q_OS_WIN
+    writeQueue( store.path(),
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"paused\",\"job\":{\"id\":\"h\",\"clips\":[{\"path\":\"C:/clips/A\",\"outputName\":\"A\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"paused\",\"job\":{\"id\":\"c\",\"clips\":[{\"path\":\"C:/clips/B\",\"outputName\":\"B\"}],\"output\":\"D:/out2\",\"format\":\"cdng\"}}]}" );
+    const QString held = store.filePath( QStringLiteral("jobs/h") );
+    writeFile( held + QStringLiteral("/clip1.marxml"), "<receipt/>" );
+    writeFile( store.filePath( QStringLiteral("jobs/c/clip1.marxml") ), "<receipt/>" );
+    BatchManager m( store.path() );
+    m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    QStringList kept;
+    QObject::connect( &m, &BatchManager::jobFilesKept, [&]( const QString &id, const QString &message ) {
+        kept << id + QStringLiteral("|") + message;
+    } );
+    const std::wstring heldNative = QDir::toNativeSeparators( held ).toStdWString();
+    HANDLE writer = CreateFileW( heldNative.c_str(), FILE_ADD_FILE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr );
+    ASSERT_TRUE(writer != INVALID_HANDLE_VALUE);
+    bool mentioned = false;
+    {
+        const CapturedWarnings warnings;
+        m.removeJob( QStringLiteral("h") );
+        mentioned = warnings.mention( held );
+    }
+    CloseHandle( writer );
+    ASSERT_TRUE(findJob( m, QStringLiteral("h") ) == nullptr);
+    ASSERT_EQ(1, static_cast<int>( kept.size() ));
+    ASSERT_TRUE(kept.first().startsWith( QStringLiteral("h|") ));
+    ASSERT_TRUE(kept.first().contains( QDir::toNativeSeparators( held ) ));
+    ASSERT_TRUE(mentioned);
+    ASSERT_TRUE(QFileInfo::exists( held + QStringLiteral("/clip1.marxml") ));
+    /* control: an ordinary Remove */
+    m.removeJob( QStringLiteral("c") );
+    ASSERT_EQ(1, static_cast<int>( kept.size() ));
+    ASSERT_TRUE(!QFileInfo::exists( store.filePath( QStringLiteral("jobs/c") ) ));
+#endif
+}
+
 /* r12 (adversary 43d3a7f3 A3, the json's shape with an extension-less clip placeholder): a child is started only after
  * Running and the output claim are saved, so a window killed right after the start reopens the job Paused and Resume
  * adds --resume. Here queue.json is replaced by a folder before Start queue: the save fails, so the job ends Failed with

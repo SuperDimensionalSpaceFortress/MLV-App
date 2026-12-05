@@ -188,11 +188,12 @@ BatchManager::BatchManager( const QString &storeDirectory, QObject *parent )
  * r12 (adversary 43d3a7f3 A2): each folder is pinned before it is listed and stays pinned while its entries go, so a
  * folder swapped for a link after the caller's check is refused, not walked. Its parent is still pinned while it is
  * removed (the recursion), and a folder is removed only after its own pin is released. */
-void BatchManager::removeFolderKeepingLinks( const QString &folder )
+bool BatchManager::removeFolderKeepingLinks( const QString &folder, QString *refused )
 {
+    Q_UNUSED( refused ); /* r13 RED: the shape only; the refusal is reported by the fix commit */
     {
         const FolderPin pin( folder );
-        if( !pin.held ) return;
+        if( !pin.held ) return true;
         const QFileInfoList entries = QDir( folder ).entryInfoList( QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot );
         for( const QFileInfo &entry : entries )
         {
@@ -202,6 +203,7 @@ void BatchManager::removeFolderKeepingLinks( const QString &folder )
         }
     }
     QDir().rmdir( folder );
+    return true;
 }
 
 QString BatchManager::defaultStoreDirectory()
