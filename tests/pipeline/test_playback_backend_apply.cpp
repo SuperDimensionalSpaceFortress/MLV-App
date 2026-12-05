@@ -23,7 +23,9 @@
 #include <QUuid>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <thread>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -464,6 +466,8 @@ struct StuckProbeScope
         g_stuckCv.notify_all();
         llrpGpuPlaybackReconBackendInfo_t info;
         llrpGpuPlaybackReconGetBackendInfoWithin(&info, 10000);   // the probe thread has unlocked
+        for (int i = 0; i < 1000 && llrpGpuPlaybackReconWedged(); ++i) std::this_thread::yield();   // it clears the wedge itself
+        llrpGpuPlaybackReconSetWedged(0);
         llrpResetGpuExportBackendForTesting();
         llrpSetGpuReconCreateForTesting(nullptr);
         playback_backend::setProbeWaitMsForTesting(0);
@@ -504,9 +508,42 @@ TEST(PlaybackBackendApply, AProbeThatNeverAnswersIsBoundedLatchedAndTheStartGoes
     ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset: probe timed out)"), labelNow());
     // the product bound itself: 10 s
     ASSERT_EQ(10000, playback_backend::kProbeWaitMs);
+
+    // r10 adversary A1 on 71e67f52: the stuck probe still holds the backend mutex. What the window's thread reaches in a CPU
+    // session (the field log's describe, the playback summary's info read, the preload, the GPU window's GL reset) answers at
+    // once instead of waiting on it. Each call runs on a thread of its own, so a regression fails here instead of hanging.
+    ASSERT_EQ(1, llrpGpuPlaybackReconWedged());
+    for (int call = 0; call < 3; ++call)
+    {
+        struct Done { std::mutex m; std::condition_variable cv; bool done = false; };
+        const std::shared_ptr<Done> done = std::make_shared<Done>();
+        std::thread([done, call]() {
+            if (call == 0)
+            {
+                llrpGpuPlaybackReconBackendInfo_t info;
+                llrpGpuPlaybackReconGetBackendInfo(&info);
+            }
+            else if (call == 1)
+            {
+                double ms = 0.0;
+                llrpGpuPlaybackReconPreloadBackend(&ms);
+            }
+            else
+            {
+                llrpGpuPlaybackReconResetGlTextureResources();
+            }
+            std::lock_guard<std::mutex> lock(done->m);
+            done->done = true;
+            done->cv.notify_all();
+        }).detach();
+        std::unique_lock<std::mutex> lock(done->m);
+        ASSERT_TRUE(done->cv.wait_for(lock, std::chrono::seconds(3), [&done]() { return done->done; }));
+    }
+    ASSERT_EQ(1, g_stuckCalls.load());   // and none of them probed again
 }
 
-TEST(PlaybackBackendApply, AnAutomationRunNeverReadsAppliesOrProbes)
+// r10 adversary A10 on 71e67f52: the start still READS the setting (its one log line names it); it applies and probes nothing.
+TEST(PlaybackBackendApply, AnAutomationRunReadsTheSettingButNeverAppliesOrProbes)
 {
     Scope scope;
     playback_backend::writeSetting(playback_backend::Backend::Cuda);
@@ -1091,6 +1128,9 @@ TEST(PlaybackBackendApply, ADeviceLossInTheStartupProbesCreateSuppressesBeforeTh
         const std::string created = createdNames();
         const int suppressed = llrpGpuCudaSuppressed();
         const std::vector<int> delivered = g_sinkCodes;
+        // r10 adversary A8 on 71e67f52: the label names the probe's own device loss, not a generic failure
+        const QString label = playback_backend::sessionDecision().label;
+        const QString reason = playback_backend::sessionProbe().reason;
         llrpResetGpuExportBackendForTesting();
         llrpSetGpuReconCreateForTesting(nullptr);
         llrpSetGpuStageTelemetrySink(previousSink);
@@ -1102,6 +1142,34 @@ TEST(PlaybackBackendApply, ADeviceLossInTheStartupProbesCreateSuppressesBeforeTh
         ASSERT_EQ(code == 702 ? 1 : 0, suppressed);
         ASSERT_EQ(1, (int)delivered.size());   // delivered once, before the probe returned
         ASSERT_EQ(code, delivered.at(0));
+        ASSERT_QSTR_EQ(code == 702 ? QStringLiteral("CPU (Auto: device lost during the probe)") : QStringLiteral("CPU (Auto: no usable CUDA device)"), label);
+        ASSERT_QSTR_EQ(code == 702 ? QStringLiteral("device lost during the probe") : QStringLiteral("backend load or create failed"), reason);
+    }
+}
+
+// r10 adversary A2 on 71e67f52: an explicit MLVAPP_GPU_PLAYBACK_RECON_DLL=igpu_recon_cuda.dll (searched as Windows searches
+// it) and the default (the application directory only) had the same cache key, so either reused the other's backend or the
+// other's cached miss. The default now has its own key.
+TEST(PlaybackBackendApply, AnExplicitBareNameAndTheDefaultDllNeverShareTheLoadersCache)
+{
+    Scope scope;
+    {
+        CudaDllScope dll(true);
+        qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", QByteArrayLiteral("igpu_recon_cuda.dll"));
+        double ms = 0.0;
+        ASSERT_EQ(1, llrpGpuPlaybackReconProbeBackend("cuda", &ms));   // the explicit choice (the stand-in for the DLL)
+        llrpSetGpuReconCreateForTesting(nullptr);
+        qunsetenv("MLVAPP_GPU_PLAYBACK_RECON_DLL");
+        ASSERT_EQ(0, llrpGpuPlaybackReconBackendInstalled());          // none beside the test binary
+        ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend("cuda", &ms));   // the default never reuses the explicit instance
+    }
+    {
+        double ms = 0.0;
+        ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend("cuda", &ms));   // the default's miss, cached
+        CudaDllScope dll(true);
+        qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", QByteArrayLiteral("igpu_recon_cuda.dll"));
+        ASSERT_EQ(1, llrpGpuPlaybackReconProbeBackend("cuda", &ms));   // and never stands for the explicit choice
+        qunsetenv("MLVAPP_GPU_PLAYBACK_RECON_DLL");
     }
 }
 

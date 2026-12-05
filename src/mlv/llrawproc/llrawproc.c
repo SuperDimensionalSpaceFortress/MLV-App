@@ -1210,6 +1210,9 @@ int llrpGpuPlaybackReconGetBackendInfo(llrpGpuPlaybackReconBackendInfo_t * info)
 int llrpGpuPlaybackReconGetBackendInfo(llrpGpuPlaybackReconBackendInfo_t * info)
 {
     if(!info) return 0;
+    /* r10 adversary A1: a wedged session never waits on the mutex a stuck probe holds (the field log's describe, the
+     * playback summary lines) */
+    if(llrpGpuPlaybackReconWedged()) return llrpGpuPlaybackReconGetBackendInfoWithin(info, 0);
     memset(info, 0, sizeof(*info));
     pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
     llrawproc_gpu_recon_drain_deferred_releases_locked();
@@ -1246,8 +1249,27 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
 #endif
 
 /* PLAYBACK-BACKEND-SETTING-UI-1 r10 (fable B1 on da7f8727): the default DLL. The loader compares the POINTER below to know
- * that no explicit path was set, and then loads this name from the application directory only. */
-static const char g_llrawproc_gpu_recon_default_dll[] = "igpu_recon_cuda.dll";
+ * that no explicit path was set, and then loads igpu_recon_cuda.dll from the application directory only. The text is also
+ * the cache key (g->dll_path): r10 adversary A2 on 71e67f52, an explicit MLVAPP_GPU_PLAYBACK_RECON_DLL=igpu_recon_cuda.dll
+ * (loaded through the search path) had the same key as the default, so one reused the other's backend or cached miss.
+ * '<' and '>' cannot appear in a Windows path, so no explicit path can equal this key. */
+static const char g_llrawproc_gpu_recon_default_dll[] = "<application directory>\\igpu_recon_cuda.dll";
+
+/* r10 adversary A1 on 71e67f52: a startup probe that timed out may hold g_llrawproc_gpu_recon_backend_mutex for good (a
+ * driver stuck in create). PlaybackBackend marks the session wedged then, and the entry points the window's thread reaches
+ * in a CPU session stop waiting on that mutex: the info read takes it only if free, the availability checks, the preload
+ * and the GL reset answer "no backend" at once. The probe thread clears it again if the probe ever returns. */
+static volatile LONG g_llrawproc_gpu_recon_wedged = 0;
+
+void llrpGpuPlaybackReconSetWedged(int wedged)
+{
+    InterlockedExchange(&g_llrawproc_gpu_recon_wedged, wedged ? 1 : 0);
+}
+
+int llrpGpuPlaybackReconWedged(void)
+{
+    return InterlockedCompareExchange(&g_llrawproc_gpu_recon_wedged, 0, 0) != 0;
+}
 
 /* The user's explicit DLL path, or NULL when none is set. */
 static const char * llrawproc_gpu_recon_backend_dll_env(int prefer_playback_dll)
@@ -2834,6 +2856,7 @@ static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll
 static int llrawproc_gpu_export_amaze_symbol_present(void)
 {
     int present = 0;
+    if(llrpGpuPlaybackReconWedged()) return 0;   /* r10 adversary A1 */
     pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(!llrpGpuCudaSuppressed() && llrawproc_gpu_export_backend_available(0))
@@ -3228,6 +3251,8 @@ static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll
     const llrpGpuStageTelemetrySink_t sink = g_llrawproc_gpu_stage_telemetry_sink;
     llrawprocGpuStageTelemetryEvent_t refused[2];
     memset(refused, 0, sizeof(refused));
+    /* r10 adversary A1: a wedged session (a startup probe stuck holding the mutex) has no backend: no wait */
+    if(llrpGpuPlaybackReconWedged()) return 0;
     pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     /* GPU-DEVICE-LOSS-SELF-HEAL-1 r6: the check can create the backend (a CUDA
@@ -4147,6 +4172,7 @@ int llrpGpuPlaybackReconResetGlTextureResources(void)
     int ok = 1;
     llrpGpuStageTelemetrySink_t telemetry_sink = NULL;
     llrawprocGpuStageTelemetryEvent_t leftovers[2];
+    if(llrpGpuPlaybackReconWedged()) return 0;   /* r10 adversary A1: the GPU window's teardown never waits on a stuck probe */
     pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(g->backend && g->reset_gl_texture_resources)
@@ -4900,6 +4926,16 @@ int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms
 }
 
 int llrpGpuPlaybackReconBackendInstalled(void)
+{
+    return 0;
+}
+
+void llrpGpuPlaybackReconSetWedged(int wedged)
+{
+    (void)wedged;
+}
+
+int llrpGpuPlaybackReconWedged(void)
 {
     return 0;
 }

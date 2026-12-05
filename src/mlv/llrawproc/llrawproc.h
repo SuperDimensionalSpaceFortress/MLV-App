@@ -298,6 +298,11 @@ int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms
  * the DLL); 0: it is not, and the loader will load nothing; -1: an explicit DLL path is set (the user's own choice,
  * known only by loading it). A file check only: no load, no lock. Always 0 in a build without the GPU recon loader. */
 int llrpGpuPlaybackReconBackendInstalled(void);
+/* r10 (adversary A1 on 71e67f52): a startup probe that timed out may hold the backend mutex for good. While wedged, the info
+ * read only takes the mutex if it is free, and the availability checks, the preload and the GL reset answer "no backend" at
+ * once instead of waiting. PlaybackBackend sets it on a probe timeout and clears it if that probe ever returns. */
+void llrpGpuPlaybackReconSetWedged(int wedged);
+int llrpGpuPlaybackReconWedged(void);
 /* PLAYBACK-STARTUP-WAIT-S1-RECON-WARM-RUN-1: the paused recon warm run (platform/qt/PlaybackReconWarmRun.h) runs the
  * Play frame-0 prepare-only recon on the recon worker thread. Save moves this thread's last-run playback recon state
  * (what the llrpGpuPlaybackReconGetLast* calls return) aside and leaves it empty; Restore drops what the warm left and

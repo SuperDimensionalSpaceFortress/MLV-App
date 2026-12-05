@@ -559,22 +559,28 @@ TEST(PlaybackBackendWiring, ApplyAtStartupMakesNoCudaCallWhenSuppressedAndLogsOn
     const int preload = src.indexOf(QStringLiteral("llrpGpuPlaybackReconProbeBackend( CrashForensics::kCudaPlaybackReconBackendName, "));
     const int needed = src.indexOf(QStringLiteral("probeNeeded("));
     ASSERT_TRUE(needed > 0);
-    // r10 (fable B1, sol S3 on da7f8727): observeCuda checks, in order, the suppression, the session's timed-out latch and
-    // "not installed" (no load, no thread), then starts the probe on its own thread and waits a bounded time for it;
-    // applyAtStartup calls it only when probeNeeded says so
-    const int observe = src.indexOf(QStringLiteral("Probe observeCuda()"));
+    // r10 (fable B1, sol S3 on da7f8727; adversary A3/A4 on 71e67f52): observeCuda checks, in order and with no I/O, the
+    // session's timed-out latch and the suppression; then, on a thread of its own, the file check and (installed) the probe,
+    // waited on until a fixed deadline; a result after the deadline is a timeout; "not installed" is read from the worker.
+    // applyAtStartup calls it only when probeNeeded says so (otherwise the bounded file check alone)
+    const int observe = src.indexOf(QStringLiteral("Probe observeCuda( bool runProbe )"));
     const int latch = src.indexOf(QStringLiteral("if( g_probeTimedOut.load() )"));
-    const int notInstalled = src.indexOf(QStringLiteral("if( probe.installed == 0 )"));
-    const int thread = src.indexOf(QStringLiteral("std::thread( [run]() {"));
-    const int bounded = src.indexOf(QStringLiteral("run->done.wait_for( lock, std::chrono::milliseconds( waitMs )"));
+    const int thread = src.indexOf(QStringLiteral("std::thread( [run, runProbe]() {"));
+    const int installed = src.indexOf(QStringLiteral("const int installed = llrpGpuPlaybackReconBackendInstalled();"));
+    const int bounded = src.indexOf(QStringLiteral("run->done.wait_until( lock, deadline,"));
+    const int late = src.indexOf(QStringLiteral("if( !answered || run->finishedAt > deadline )"));
+    const int notInstalled = src.indexOf(QStringLiteral("if( run->installed == 0 )"));
     ASSERT_TRUE(observe > 0);
-    ASSERT_TRUE(suppressed > observe);
-    ASSERT_TRUE(latch > suppressed);
-    ASSERT_TRUE(notInstalled > latch);
-    ASSERT_TRUE(thread > notInstalled);
-    ASSERT_TRUE(preload > thread);
+    ASSERT_TRUE(latch > observe);
+    ASSERT_TRUE(suppressed > latch);
+    ASSERT_TRUE(thread > suppressed);
+    ASSERT_TRUE(installed > thread);
+    ASSERT_TRUE(preload > installed);
     ASSERT_TRUE(bounded > preload);
-    ASSERT_TRUE(src.indexOf(QStringLiteral("if( probeNeeded( setting, overrides ) ) probe = observeCuda();")) > bounded);
+    ASSERT_TRUE(late > bounded);
+    ASSERT_TRUE(notInstalled > late);
+    ASSERT_EQ(1, static_cast<int>(src.count(QStringLiteral("llrpGpuPlaybackReconBackendInstalled("))));   // only inside the bound
+    ASSERT_TRUE(src.indexOf(QStringLiteral("if( probeNeeded( setting, overrides ) ) probe = observeCuda( true );")) > notInstalled);
     ASSERT_EQ(1, static_cast<int>(src.count(QStringLiteral("llrpGpuPlaybackReconProbeBackend("))));
     ASSERT_EQ(0, static_cast<int>(src.count(QStringLiteral("llrpGpuPlaybackReconPreloadBackend("))));
     const QString cf = readRepoFile(QStringLiteral("platform/qt/CrashForensics.cpp"));
@@ -596,9 +602,11 @@ TEST(PlaybackBackendWiring, ThePerformanceProfilingDialogChangesThePresetThrough
     const QString body = mw.mid(fn, mw.indexOf(QStringLiteral("\n}\n"), fn) - fn);
     ASSERT_TRUE(body.contains(QStringLiteral("playback_backend::profilingPresetChanged( cudaEnabled );")));
     ASSERT_FALSE(body.contains(QStringLiteral("applyCudaPlaybackProfilingEnvironment")));
-    // the user's "try the GPU again" still follows the preset change
+    // r10 (adversary A5 on 71e67f52): the user's "try the GPU again" comes BEFORE the preset change, so the preset's
+    // observation (its label) sees CUDA with the safe start already cleared
+    ASSERT_TRUE(body.indexOf(QStringLiteral("GpuDeviceLossBreaker::userReenableGpu();")) > 0);
     ASSERT_TRUE(body.indexOf(QStringLiteral("GpuDeviceLossBreaker::userReenableGpu();"))
-                > body.indexOf(QStringLiteral("playback_backend::profilingPresetChanged( cudaEnabled );")));
+                < body.indexOf(QStringLiteral("playback_backend::profilingPresetChanged( cudaEnabled );")));
     // no other caller in the app sets the preset environment outside the backend
     ASSERT_EQ(0, static_cast<int>(mw.count(QStringLiteral("applyCudaPlaybackProfilingEnvironment"))));
 }

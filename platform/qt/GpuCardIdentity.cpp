@@ -91,6 +91,7 @@ struct Read
     std::mutex mutex;
     std::condition_variable done;
     bool finished = false;
+    std::chrono::steady_clock::time_point finishedAt;
     std::vector<core::GpuIdentity> cards;
 };
 
@@ -100,12 +101,14 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
 {
     // Detached and shared: a driver that never answers costs the wait, not the start.
     const std::shared_ptr<Read> read = std::make_shared<Read>();
+    const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     try
     {
         std::thread([read]() {
             std::vector<core::GpuIdentity> cards = enumerateNvidiaCards();
             std::lock_guard<std::mutex> lock(read->mutex);
             read->cards = std::move(cards);
+            read->finishedAt = std::chrono::steady_clock::now();
             read->finished = true;
             read->done.notify_all();
         }).detach();
@@ -115,8 +118,11 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
         return std::vector<core::GpuIdentity>();   // no thread: unknown
     }
     std::unique_lock<std::mutex> lock(read->mutex);
-    if (!read->done.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&read]() { return read->finished; }))
+    if (!read->done.wait_until(lock, deadline, [&read]() { return read->finished; }))
         return std::vector<core::GpuIdentity>();
+    // PLAYBACK-BACKEND-SETTING-UI-1 r10 (adversary A4 sibling on 71e67f52; e8b135b5:A3): a list published after the deadline
+    // is unknown, even when this thread sees it on waking
+    if (read->finishedAt > deadline) return std::vector<core::GpuIdentity>();
     return read->cards;
 }
 

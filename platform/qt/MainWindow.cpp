@@ -13987,11 +13987,13 @@ void MainWindow::showPerformanceProfilingDialog( void )
     CrashForensics::applyPerformanceFieldLogEnvironment( enabled );
     const bool cudaEnabled = cudaPlaybackPreset->isChecked();
     CrashForensics::setCudaPlaybackProfilingSettingsEnabled( cudaEnabled );
+    // GPU-DEVICE-LOSS-SELF-HEAL-1: turning the preset on is the user's "try the GPU again". PLAYBACK-BACKEND-SETTING-UI-1 r10
+    // (adversary A5 on 71e67f52): before the preset change, so its observation sees CUDA as it is after the safe start is
+    // cleared (the other order stored "GPU safe start" in a label the cleared flag then contradicted).
+    if( cudaEnabled ) GpuDeviceLossBreaker::userReenableGpu();
     // PLAYBACK-BACKEND-SETTING-UI-1 (adversary A1): the preset's environment, then the backend rows this start's Playback
     // Backend setting applied are put back (they share the preset's *_GUI_MANAGED markers).
     playback_backend::profilingPresetChanged( cudaEnabled );
-    // GPU-DEVICE-LOSS-SELF-HEAL-1: turning the preset on is the user's "try the GPU again".
-    if( cudaEnabled ) GpuDeviceLossBreaker::userReenableGpu();
     const bool dngAsyncEnabled = dngAsyncPreset->isChecked();
     const int queueDepth = dngQueueDepth->value();
     const int threadCount = dngThreadCount->value();

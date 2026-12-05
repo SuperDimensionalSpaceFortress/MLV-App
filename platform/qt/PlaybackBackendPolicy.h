@@ -133,6 +133,7 @@ struct Probe
 constexpr const char *kReasonNotInstalled = "not installed";              // fable B1, sol S1: no DLL in the application directory
 constexpr const char *kReasonProbeTimedOut = "probe timed out";           // sol S3: the probe did not answer within the bound
 constexpr const char *kReasonLoadOrCreateFailed = "backend load or create failed";
+constexpr const char *kReasonLostInProbe = "device lost during the probe";   // r10 adversary A8 on 71e67f52
 
 /*! \brief r10 (sol S1): the backend DLL is known to be absent from the application directory. */
 inline bool backendNotInstalled( const Probe &probe )
