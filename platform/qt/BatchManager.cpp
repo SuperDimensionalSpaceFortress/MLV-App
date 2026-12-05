@@ -240,13 +240,18 @@ QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobNam
      * "SHOT. ." in "D:/out" or "D:/out." are one folder.
      * r7 (adversary ef38a20a A1): destinations compare as folders on disk (sameOutputFolder). Add and launch both
      * come through here, so jobs read from queue.json do too. The disk is asked only when a name matches. */
-    QHash<QString, bool> sameFolder; /* other job's destination -> is it this job's folder? */
-    auto writesHere = [&]( const QString &otherPath ) {
+    /* r10 (adversary 3f4120a7 A1): a clip writes into <destination>/<output name>, and a link there (B/shot -> A/shot)
+     * joins two clips' folders even when the destinations differ. So the clips' own folders are compared too. */
+    QHash<QString, bool> sameFolder; /* "<other job's destination>\n<name key>" -> does it write this job's folder? */
+    auto writesHere = [&]( const QString &otherPath, const QString &key ) {
         const QString other = absoluteDestination( otherPath );
-        const auto known = sameFolder.constFind( other );
+        const QString cacheKey = other + QLatin1Char('\n') + key;
+        const auto known = sameFolder.constFind( cacheKey );
         if( known != sameFolder.constEnd() ) return known.value();
-        const bool same = sameOutputFolder( outputFolderOf( absoluteDestination( job.outputPath ) ), outputFolderOf( other ) );
-        sameFolder.insert( other, same );
+        const QString mine = absoluteDestination( job.outputPath );
+        const bool same = sameOutputFolder( outputFolderOf( mine ), outputFolderOf( other ) )
+            || sameOutputFolder( outputFolderOf( mine + QLatin1Char('/') + key ), outputFolderOf( other + QLatin1Char('/') + key ) );
+        sameFolder.insert( cacheKey, same );
         return same;
     };
     QSet<QString> names;
@@ -266,9 +271,10 @@ QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobNam
         for( int i = 0; i < q.job.clips.size(); ++i )
         {
             const QString name = batch_job::outputNameFor( q.job, i, nullptr );
-            if( !name.isEmpty() && names.contains( batch_job::windowsFolderKey( name ) ) )
+            const QString key = name.isEmpty() ? QString() : batch_job::windowsFolderKey( name );
+            if( !name.isEmpty() && names.contains( key ) )
             {
-                if( !writesHere( q.job.outputPath ) ) break;
+                if( !writesHere( q.job.outputPath, key ) ) continue; /* r10 A1: each name is its own folder */
                 if( otherJobName ) *otherJobName = q.job.name.isEmpty() ? q.job.id : q.job.name;
                 return name;
             }

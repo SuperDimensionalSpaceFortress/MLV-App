@@ -943,6 +943,33 @@ TEST(BatchManager, DestinationsThatMeetThroughALinkAreOneFolder)
     ASSERT_TRUE(!QFileInfo::exists( real + QStringLiteral("/new") ));
 }
 
+/* INAPP-BATCH-SPLIT-C-GUI-1 r10 (adversary 3f4120a7 A1, the json's shape with placeholder paths): out-A and out-B are two
+ * ordinary folders, and out-B/clip is a link to out-A/clip. Jobs writing output name "clip" to out-A and to out-B write
+ * one folder, so the second is refused, in both orders. Controls: out-B/clip linked to another folder, and a link
+ * under another output name, are still accepted. */
+TEST(BatchManager, ClipFoldersThatMeetThroughALinkAreOneFolder)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString outA = root.filePath( QStringLiteral("out-A") );
+    const QString outB = root.filePath( QStringLiteral("out-B") );
+    const QString outC = root.filePath( QStringLiteral("out-C") );
+    ASSERT_TRUE(QDir().mkpath( outA + QStringLiteral("/clip") ));
+    ASSERT_TRUE(QDir().mkpath( outA + QStringLiteral("/elsewhere") ));
+    ASSERT_TRUE(QDir().mkpath( outC ));
+    const FolderLink joined( outB + QStringLiteral("/clip"), outA + QStringLiteral("/clip") );
+    ASSERT_TRUE(joined.made);
+    ASSERT_TRUE(!bothAccepted( outA, outB ));
+    ASSERT_TRUE(!bothAccepted( outB, outA ));
+    /* controls */
+    const FolderLink apart( outC + QStringLiteral("/clip"), outA + QStringLiteral("/elsewhere") );
+    ASSERT_TRUE(apart.made);
+    ASSERT_TRUE(bothAccepted( outA, outC ));
+    const FolderLink otherName( outC + QStringLiteral("/other"), outA + QStringLiteral("/clip") );
+    ASSERT_TRUE(otherName.made);
+    ASSERT_TRUE(bothAccepted( outA, outC ));
+}
+
 /* r7 A1: the same input reaching the queue through queue.json. At launch the later job is refused; an add after a
  * load is refused too. No child starts: the program does not exist. */
 TEST(BatchManager, LoadedJobsThatMeetThroughALinkAreRefusedAtLaunchAndAtAdd)

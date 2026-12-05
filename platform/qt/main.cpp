@@ -73,14 +73,11 @@ static bool hasPlaybackProfileFlag(int argc, char *argv[])
 
 /* BATCH-RECEIPT-ENGINE-UNIFY-1: --receipt-parity renders one frame through the real GUI receipt path
  * (MainWindow::setSliders) and through the headless engine (ReceiptApplier + ReceiptGradeApplier) and compares
- * the pixels. It constructs a MainWindow, so it is an automation run and the hub-VM guard refuses it there. */
+ * the pixels. It constructs a MainWindow, so it is an automation run and the hub-VM guard refuses it there.
+ * r10 (adversary 3f4120a7 A2): not in a --batch or --trim-mlv start, where the word is data (receiptParityRequested). */
 static bool hasReceiptParityFlag(int argc, char *argv[])
 {
-    for (int i = 1; i < argc; ++i)
-    {
-        if (std::strcmp(argv[i], "--receipt-parity") == 0) return true;
-    }
-    return false;
+    return hub_host_playback_guard::receiptParityRequested(argc, argv);
 }
 
 static bool hasGuiPlaybackSmokeFlag(int argc, char *argv[])
