@@ -589,16 +589,21 @@ void AudioPlayback::noteSyncOutcome( quint64 ticket, bool landed, const StartRep
 }
 
 //r3 (adversary pass 7 A5 on 86546806): any thread. Waits for a commit in progress (the gate open and its ticket note), so an
-//outcome read after it sees every handover whose gate had already opened. Not a stop.
-void AudioPlayback::syncBarrier()
+//outcome read after it sees every handover whose gate had already opened. Not a stop. r5 (adversary pass 12 A1 on 0608c720):
+//false when the bounded wait timed out with a commit still in progress: the caller leaves its awaited tickets unsettled.
+bool AudioPlayback::syncBarrier()
 {
-    m_session.barrier();
+    return m_session.barrier();
 }
 
+//r5 (adversary pass 12 A1 on 0608c720): the GUI never waits longer than kReportWaitMs on a report mutex a descheduled audio
+//worker may hold (inside a commit): an outcome it could not read is Pending (the ticket stays awaited, reported unsettled)
 playback_audio_start::SyncOutcomeLog::Outcome AudioPlayback::syncOutcome( quint64 ticket ) const
 {
-    QMutexLocker lock( &m_reportMutex );
-    return m_syncOutcomes.outcome( ticket );
+    if( !m_reportMutex.tryLock( kReportWaitMs ) ) return playback_audio_start::SyncOutcomeLog::Outcome::Pending;
+    const playback_audio_start::SyncOutcomeLog::Outcome outcome = m_syncOutcomes.outcome( ticket );
+    m_reportMutex.unlock();
+    return outcome;
 }
 
 void AudioPlayback::watchSyncOutcome( quint64 ticket )
@@ -613,10 +618,13 @@ void AudioPlayback::releaseSyncOutcome( quint64 ticket )
     m_syncOutcomes.release( ticket );
 }
 
+//r5 (pass 12 A1 sibling): read at every tick and present: bounded like syncOutcome; unread is no landed sync (no clock this check)
 AudioPlayback::LandedSync AudioPlayback::landedSync() const
 {
-    QMutexLocker lock( &m_reportMutex );
-    return m_landedSync;
+    if( !m_reportMutex.tryLock( kReportWaitMs ) ) return LandedSync();
+    const LandedSync landed = m_landedSync;
+    m_reportMutex.unlock();
+    return landed;
 }
 
 void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 session, quint64 ticket, StartReport *out )

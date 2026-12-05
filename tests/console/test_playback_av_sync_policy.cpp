@@ -1506,7 +1506,8 @@ TEST( PlaybackAvSyncPolicy, R36_TheSmokeEndSettlesAfterTheSessionBarrier )
     const int barrierAt = source.lastIndexOf( QStringLiteral( "m_pAudioPlayback->syncBarrier();" ), smokeAt );
     AV_CHECK( barrierAt > 0 && settleAt > barrierAt && settleAt - barrierAt < 200, "barrier, then settle" );
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
-    AV_CHECK( audio.contains( QStringLiteral( "void AudioPlayback::syncBarrier()" ) ) && audio.contains( QStringLiteral( "m_session.barrier();" ) ), "the barrier" );
+    // re-pinned in r5 (pass 12 A1): the barrier returns whether it passed
+    AV_CHECK( audio.contains( QStringLiteral( "bool AudioPlayback::syncBarrier()" ) ) && audio.contains( QStringLiteral( "m_session.barrier();" ) ), "the barrier" );
 }
 
 /* R37 (r3, adversary pass 7 A6 on 86546806): a synchronous present whose surface reported the paint at 1200 ms (the swap follows)
@@ -1600,7 +1601,8 @@ TEST( PlaybackAvSyncPolicy, R40_AnUnderrunWithContentLeftIsNoClock )
 TEST( PlaybackAvSyncPolicy, R41_TheBarrierOnlyForAnAwaitedResyncAndNoWatchEviction )
 {
     const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
-    AV_CHECK( source.contains( QStringLiteral( "if( m_pAudioPlayback && !m_avSyncResyncAwaitTickets.empty() ) m_pAudioPlayback->syncBarrier();" ) ),
+    // re-pinned in r5 (pass 12 A1): the barrier's result is kept, and the settle runs only past it
+    AV_CHECK( source.contains( QStringLiteral( "const bool avSyncBarrierPassed = m_avSyncResyncAwaitTickets.empty() || !m_pAudioPlayback || m_pAudioPlayback->syncBarrier();" ) ),
               "a conditional barrier" );
     using Log = playback_audio_start::SyncOutcomeLog;
     Log log;

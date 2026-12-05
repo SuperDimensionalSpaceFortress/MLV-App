@@ -68,8 +68,11 @@ public:
     /*! r2 (adversary A2 on 2a06342c): any thread. Whether THIS ticket's sync handed its content over (Pending while the
      *  audio thread has not processed it). */
     playback_audio_start::SyncOutcomeLog::Outcome syncOutcome( quint64 ticket ) const;
-    /*! r3 (adversary pass 7 A5): any thread. Returns once no sync commit is in progress (it holds only the gate open). */
-    void syncBarrier( void );
+    /*! r3 (adversary pass 7 A5): any thread. Returns once no sync commit is in progress (it holds only the gate open).
+     *  r5 (adversary pass 12 A1): false when the bounded wait (SessionStamp::kBarrierWaitMs) timed out first. */
+    bool syncBarrier( void );
+    /*! r5 (adversary pass 12 A1): the GUI's outcome and landed-sync reads wait at most this on the report mutex. */
+    static constexpr int kReportWaitMs = 5;
     /*! r2 (adversary pass 5 A3 on 09877b30): any thread. Keep \a ticket's outcome until released (an awaited resync). */
     void watchSyncOutcome( quint64 ticket );
     void releaseSyncOutcome( quint64 ticket );
