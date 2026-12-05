@@ -13,6 +13,7 @@
 
 class ReceiptSettings;
 class QCommandLineParser;
+namespace debayeradvisor { struct Verdict; }
 
 /* Orchestrates headless batch CDNG export.
  * Called from main.cpp after CLI args are parsed.
@@ -118,13 +119,16 @@ private:
      * the planned media probe. Emits no dialog and pumps no event loop.
      *
      * Returns a process exit code from the CLAUDE.md table: 0 success, 2 usage/plan
-     * refusal, 3 input unreadable, 4 export failure. */
+     * refusal, 3 input unreadable, 4 export failure.
+     * DEBAYER-ADVISOR-1: adviceOut (optional) receives the clip's debayer advice; it is left untouched when the export
+     * stops before the advice runs. */
 
     static int exportRenderedVideoFile(
         const QString &mlvPath,
         ReceiptSettings *receipt,
         const BatchRenderedVideoJobPlan &preflightPlan,
-        const BatchRenderedVideoRenderSettings &renderSettings);
+        const BatchRenderedVideoRenderSettings &renderSettings,
+        debayeradvisor::Verdict *adviceOut = nullptr);
 };
 
 #endif // BATCHRUNNER_H

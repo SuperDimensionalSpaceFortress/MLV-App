@@ -6,6 +6,7 @@ bool BatchContext::s_skipErrors = false;
 bool BatchContext::s_verbose = false;
 bool BatchContext::s_useDefaultReceipt = false;
 bool BatchContext::s_resumeEnabled = false;
+bool BatchContext::s_debayerAdvisorApply = false;
 uint32_t BatchContext::s_maxFrames = 0;
 int BatchContext::s_cdngCodecOffset = 0;
 BatchExportFormatRequest BatchContext::s_exportFormatRequest;
@@ -71,6 +72,9 @@ QString BatchContext::renderedVideoFfmpegExecutable()
 {
     return s_renderedVideoFfmpegExecutable;
 }
+
+void BatchContext::setDebayerAdvisorApply(bool apply) { s_debayerAdvisorApply = apply; }
+bool BatchContext::debayerAdvisorApply() { return s_debayerAdvisorApply; }
 
 static BatchJob s_job;
 
