@@ -32,6 +32,28 @@ NAMES = {"exe": f"MLVApp-playback-attr-3-cuda-{S12}.exe", "dll": f"igpu_recon_cu
          "packageZip": f"MLVApp-playback-attr-3-cuda-{S12}-pkg.zip"}
 MANIFEST = f"playback-attr-3-cuda-{S12}-build.json"
 
+# r7 (hub ruling: the progress state is replaced): the progress a test hands Invoke-VenueBoundedRead is New-VenueHashProgress's (an immutable snapshot published with
+# Interlocked.Exchange), and a test worker publishes with PUB: copy the current snapshot, set fields, one Exchange, then the tick's Increment (its single writer).
+PUB = ("function Pub($p, [hashtable]$h) { $s = $p.readRef.Invoke($p.snap); $d = [Collections.Generic.Dictionary[string, object]]::new(); "
+       "foreach ($k in $s.Keys) { $d[[string]$k] = $s[$k] }; foreach ($k in $h.Keys) { $d[[string]$k] = $h[$k] }; $d['seq'] = [int64]$s['seq'] + 1; "
+       "[void]$p.exchange.Invoke($p.snap, [Collections.ObjectModel.ReadOnlyDictionary[string, object]]::new($d)); [void]$p.increment.Invoke($p.tick) }")
+
+
+def progress(file: str, stall: float, end: float, bytes_: int = 0, typed: str = "@()") -> str:
+    # the PowerShell that makes $p on a fresh $clock (the record's clock, as the plan check's call clock is)
+    return ("$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            f"$p = & (Get-Module VenueChain) {{ param($c) New-VenueHashProgress -Clock $c -StallSec {stall} -EndSec {end} -File '{file}' -Bytes {bytes_} -Typed {typed} }} $clock\n")
+
+
+def worker(body: str) -> str:
+    # a test worker script as $s (a here-string): param($p), PUB, then body
+    return "$s = @'\nparam($p)\n" + PUB + "\n" + body + "\n'@\n"
+
+
+def bounded(timeout: float, end: str, stall: float) -> str:
+    return (f"$r = & (Get-Module VenueChain) {{ param($c, $p, $s, $end) Invoke-VenueBoundedRead -ScriptText $s -Argument $p -TimeoutSec {timeout} -Clock $c -EndSec $end "
+            f"-Progress $p -StallSec {stall} }} $clock $p $s {end}\n")
+
 
 @requires_windows_pwsh
 class PlanCheckStallTests(unittest.TestCase):
@@ -122,9 +144,7 @@ class PlanCheckStallTests(unittest.TestCase):
         # RED on d63c4843: answered=True (the stall was seen, then the answer acted on).
         out = self.run_ps(
             "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 2000 }\n"
-            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
-            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'packageZip example-pkg.zip'; bytes = [int64]1048576; stallSec = 1.0; stalledOn = ''; finished = $false })\n"
-            "$r = & (Get-Module VenueChain) { param($c, $p) Invoke-VenueBoundedRead -ScriptText 'param($p) [Threading.Thread]::Sleep(1500)' -Argument $p -TimeoutSec 10 -Clock $c -EndSec 10 -Progress $p -StallSec 1 } $clock $p\n"
+            + progress("packageZip example-pkg.zip", 1, 10, 1048576) + worker("[Threading.Thread]::Sleep(1500)") + bounded(10, "10", 1) +
             "'ANSWERED=' + $r.answered + ' ON=[' + $r.stalledOn + ']'")
         self.assertIn("ANSWERED=False ON=[packageZip example-pkg.zip]", out, out)
 
@@ -143,10 +163,7 @@ class PlanCheckStallTests(unittest.TestCase):
         # 1 s stall interval. No interval expired while the worker was unfinished, so the answer is acted on. RED on 4b4bf595: ANSWERED=False (the finished stamp was aged).
         out = self.run_ps(
             "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 2500 }\n"
-            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
-            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = ''; bytes = [int64]0; stallSec = 1.0; stalledOn = ''; finished = $false })\n"
-            "$s = 'param($p) $p.file = ''manifest x-build.json''; $p.atSec = $p.clock.Elapsed.TotalSeconds; $p.finished = $true; ''ok'''\n"
-            "$r = & (Get-Module VenueChain) { param($c, $p, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $p -TimeoutSec 10 -Clock $c -EndSec 10 -Progress $p -StallSec 1 } $clock $p $s\n"
+            + progress("", 1, 10) + worker("Pub $p @{ file = 'manifest x-build.json'; atSec = $p.clock.Elapsed.TotalSeconds; finished = $true }; 'ok'") + bounded(10, "10", 1) +
             "'ANSWERED=' + $r.answered + ' VALUE=[' + ($r.value -join ',') + '] ON=[' + $r.stalledOn + ']'")
         self.assertIn("ANSWERED=True VALUE=[ok] ON=[]", out, out)
 
@@ -166,10 +183,8 @@ class PlanCheckStallTests(unittest.TestCase):
         # the waiter, away 2.5 s, still refuses it naming that file. GREEN on 4b4bf595 and after the fix.
         out = self.run_ps(
             "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 2500 }\n"
-            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
-            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]0; stallSec = 1.0; stalledOn = ''; finished = $false })\n"
-            "$s = 'param($p) $p.stalledOn = ''exe a.exe''; $p.atSec = $p.clock.Elapsed.TotalSeconds; $p.finished = $true; ''ok'''\n"
-            "$r = & (Get-Module VenueChain) { param($c, $p, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $p -TimeoutSec 10 -Clock $c -EndSec 10 -Progress $p -StallSec 1 } $clock $p $s\n"
+            + progress("exe a.exe", 1, 10)
+            + worker("$t = $p.clock.Elapsed.TotalSeconds; Pub $p @{ stalled = $true; stalledOn = 'exe a.exe'; stallAtSec = $t; atSec = $t; finished = $true }; 'ok'") + bounded(10, "10", 1) +
             "'ANSWERED=' + $r.answered + ' ON=[' + $r.stalledOn + ']'")
         self.assertIn("ANSWERED=False ON=[exe a.exe]", out, out)
 
@@ -235,10 +250,9 @@ class PlanCheckStallTests(unittest.TestCase):
 
     def test_r2_p3_a8_a_finished_flag_that_is_not_a_real_boolean_is_not_finished(self) -> None:
         # A8 (minor), its input verbatim: finished='false' (a string), a worker that never stamps and answers at 1.5 s, deadline 1 s. RED on a9bd88ea: answered.
+        # r7: the string is published in a snapshot (Pub keeps the stamp), and only a real [bool] $true is finished
         out = self.run_ps(
-            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
-            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]0; stallSec = 1.0; stalledOn = ''; finished = 'false' })\n"
-            "$r = & (Get-Module VenueChain) { param($c, $p) Invoke-VenueBoundedRead -ScriptText 'param($p) [Threading.Thread]::Sleep(1500); ''ok''' -Argument $p -TimeoutSec 10 -Clock $c -EndSec 10 -Progress $p -StallSec 1 } $clock $p\n"
+            progress("exe a.exe", 1, 10) + worker("Pub $p @{ finished = 'false' }; [Threading.Thread]::Sleep(1500); 'ok'") + bounded(10, "10", 1) +
             "'ANSWERED=' + $r.answered + ' ON=[' + $r.stalledOn + ']'")
         self.assertIn("ANSWERED=False ON=[exe a.exe]", out, out)
 
@@ -248,11 +262,12 @@ class PlanCheckStallTests(unittest.TestCase):
         # A3: another thread holds the progress record's lock from before the call until long after its end (2 s). The waiter only ever TRIES the lock (TryEnter(0)),
         # so it returns at its end, never after a blocking Enter (pre-launch), a 1000 ms try (post-launch) or a 250 ms try (after the loop).
         # RED on a5eb5b23: the pre-launch blocking Enter never returned (the holder never lets go), and the run hit the 180 s subprocess timeout.
+        # r7: the progress state has no lock any more; the holder now takes the Monitor of the progress, its three boxes and the current snapshot, so a waiter that took
+        # any lock on them would wait here past its end
         out = self.run_ps(
-            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
-            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]0; stallSec = 30.0; stalledOn = ''; finished = $false })\n"
+            progress("exe a.exe", 30, 10) +
             "$e = [Threading.ManualResetEventSlim]::new($false)\n"
-            "$h = [powershell]::Create(); [void]$h.AddScript('param($p, $e) [Threading.Monitor]::Enter($p.SyncRoot); $e.Set(); [Threading.Thread]::Sleep(20000)').AddArgument($p).AddArgument($e); $ha = $h.BeginInvoke()\n"
+            "$h = [powershell]::Create(); [void]$h.AddScript('param($p, $e) foreach ($o in @($p, $p.snap, $p.tick, $p.stop, $p.readRef.Invoke($p.snap))) { [Threading.Monitor]::Enter($o) }; $e.Set(); [Threading.Thread]::Sleep(20000)').AddArgument($p).AddArgument($e); $ha = $h.BeginInvoke()\n"
             "[void]$e.Wait(10000)\n"
             "$end = $clock.Elapsed.TotalSeconds + 2.0\n"
             "$r = & (Get-Module VenueChain) { param($c, $p, $end) Invoke-VenueBoundedRead -ScriptText 'param($p) [Threading.Thread]::Sleep(15000)' -Argument $p -TimeoutSec 10 -Clock $c -EndSec $end -Progress $p -StallSec 30 } $clock $p $end\n"
@@ -328,8 +343,7 @@ class PlanCheckStallTests(unittest.TestCase):
             "$cap = [hashtable]::Synchronized(@{ out = $null })\n"
             "& (Get-Module VenueChain) { param($c) $script:VenueTestOutputCapture = $c } $cap\n"
             "$h = [powershell]::Create(); [void]$h.AddScript('param($cap) while ($null -eq $cap.out) { [Threading.Thread]::Sleep(5) }; $s = ([Collections.ICollection]$cap.out).SyncRoot; [Threading.Monitor]::Enter($s); [Threading.Thread]::Sleep(12000); [Threading.Monitor]::Exit($s)').AddArgument($cap); $ha = $h.BeginInvoke()\n"
-            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
-            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]0; stallSec = 1.0; stalledOn = ''; finished = $false })\n"
+            + progress("exe a.exe", 1, 10) +
             "$r = & (Get-Module VenueChain) { param($c, $p) Invoke-VenueBoundedRead -ScriptText 'param($p) [Threading.Thread]::Sleep(15000)' -Argument $p -TimeoutSec 10 -Clock $c -EndSec 10 -Progress $p -StallSec 1 } $clock $p\n"
             "'ANSWERED=' + $r.answered + ' ON=[' + $r.stalledOn + '] SEC=' + $clock.Elapsed.TotalSeconds.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)")
         m = re.search(r"ANSWERED=False ON=\[exe a\.exe\] SEC=([0-9.]+)", out)
@@ -350,11 +364,10 @@ class PlanCheckStallTests(unittest.TestCase):
     def test_r3_p8_a1_typed_results_are_taken_with_the_latch_not_by_a_later_lock_try(self) -> None:
         # A1: the worker records a MISSING, then (never stamping) waits for the waiter's 1 s latch and grabs the record's lock the moment the waiter lets go, holding
         # it 10 s. The typed results are copied under the lock that latched, so the stall keeps them. RED on bad58bdd: the second TryEnter(0) missed (PARTIAL=[]).
+        # r7: the worker publishes the MISSING (without a stamp, as a typed check does) and then parks 10 s, publishing nothing; the stall's typed results are the ones
+        # in the snapshot that carried it, so no later read can lose them
         out = self.run_ps(
-            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
-            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]0; stallSec = 1.0; stalledOn = ''; finished = $false; stalled = $false; stalledBytes = [int64]0; typed = [Collections.Generic.List[string]]::new() })\n"
-            "$s = 'param($p) [Threading.Monitor]::Enter($p.SyncRoot); try { [void]$p.typed.Add(''MISSING:packageZip:z.zip'') } finally { [Threading.Monitor]::Exit($p.SyncRoot) }; while (-not ($p.stalled -eq $true)) { }; [Threading.Monitor]::Enter($p.SyncRoot); [Threading.Thread]::Sleep(10000); [Threading.Monitor]::Exit($p.SyncRoot)'\n"
-            "$r = & (Get-Module VenueChain) { param($c, $p, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $p -TimeoutSec 20 -Clock $c -EndSec 20 -Progress $p -StallSec 1 } $clock $p $s\n"
+            progress("exe a.exe", 1, 20) + worker("Pub $p @{ typed = [string[]]@('MISSING:packageZip:z.zip') }; [Threading.Thread]::Sleep(10000)") + bounded(20, "20", 1) +
             "'STALLED=' + [bool]$r.stalled + ' PARTIAL=[' + (@($r.partial) -join ',') + ']'")
         self.assertIn("STALLED=True PARTIAL=[MISSING:packageZip:z.zip]", out, out)
 
@@ -362,11 +375,9 @@ class PlanCheckStallTests(unittest.TestCase):
         # A2: the worker takes the record's lock at once and holds it 10 s without stamping (paused inside a publication); stall bound 1 s, end 6 s. The waiter judges
         # the age it observes from an unlocked read and refuses at the stall bound, naming the file. RED on bad58bdd: every slice missed the lock and the wait ran to
         # the end as a plain no-answer (no stall named).
+        # r7: the worker parks 10 s holding the Monitor of the progress and of its snapshot box (a worker paused anywhere); stall bound 1 s, end 6 s
         out = self.run_ps(
-            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
-            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]0; stallSec = 1.0; stalledOn = ''; finished = $false; stalled = $false; stalledBytes = [int64]0 })\n"
-            "$s = 'param($p) [Threading.Monitor]::Enter($p.SyncRoot); [Threading.Thread]::Sleep(10000); [Threading.Monitor]::Exit($p.SyncRoot)'\n"
-            "$r = & (Get-Module VenueChain) { param($c, $p, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $p -TimeoutSec 20 -Clock $c -EndSec 6 -Progress $p -StallSec 1 } $clock $p $s\n"
+            progress("exe a.exe", 1, 6) + worker("[Threading.Monitor]::Enter($p); [Threading.Monitor]::Enter($p.snap); [Threading.Thread]::Sleep(10000)") + bounded(20, "6", 1) +
             "'STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] SEC=' + $clock.Elapsed.TotalSeconds.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)")
         m = re.search(r"STALLED=True ON=\[exe a\.exe\] SEC=([0-9.]+)", out)
         self.assertIsNotNone(m, out)
@@ -379,10 +390,7 @@ class PlanCheckStallTests(unittest.TestCase):
         # 10 s without stamping (parked inside a publication); stall bound 1 s. Every TryEnter(0) misses, so the stall is judged from the unlocked age, and the typed
         # snapshot is read with no lock. RED on 3a21a870: the held-lock branch kept no typed result and the later TryEnter missed too (PARTIAL=[]).
         out = self.run_ps(
-            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
-            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]0; stallSec = 1.0; stalledOn = ''; finished = $false; stalled = $false; stalledBytes = [int64]0; typed = [string[]]@('MISSING:packageZip:z.zip') })\n"
-            "$s = 'param($p) [Threading.Monitor]::Enter($p.SyncRoot); [Threading.Thread]::Sleep(10000); [Threading.Monitor]::Exit($p.SyncRoot)'\n"
-            "$r = & (Get-Module VenueChain) { param($c, $p, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $p -TimeoutSec 20 -Clock $c -EndSec 20 -Progress $p -StallSec 1 } $clock $p $s\n"
+            progress("exe a.exe", 1, 20, typed="@('MISSING:packageZip:z.zip')") + worker("[Threading.Monitor]::Enter($p.snap); [Threading.Thread]::Sleep(10000)") + bounded(20, "20", 1) +
             "'STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] PARTIAL=[' + (@($r.partial) -join ',') + '] SEC=' + $clock.Elapsed.TotalSeconds.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)")
         m = re.search(r"STALLED=True ON=\[exe a\.exe\] PARTIAL=\[MISSING:packageZip:z\.zip\] SEC=([0-9.]+)", out)
         self.assertIsNotNone(m, out)
@@ -433,11 +441,9 @@ class PlanCheckStallTests(unittest.TestCase):
         # A1: the worker is parked holding the lock inside the exe's file-start publication, after it wrote the exe's name and before it reset the byte count; its last
         # WHOLE publication (the view) is the zip's EOF stamp. Stall bound 1 s. The refusal names that one publication: the zip and its bytes, never the exe's name with
         # the zip's count. RED on fa751c00: "on exe a.exe after 1048593 bytes" (three separate field reads).
+        # r7: the snapshot IS one publication (immutable), so a stall names its file and bytes together; the worker parks 10 s publishing nothing
         out = self.run_ps(
-            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
-            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]1048593; stallSec = 1.0; stalledOn = ''; finished = $false; stalled = $false; stalledBytes = [int64]0; typed = [string[]]@(); view = [object[]]@(0.0, 'packageZip z.zip', [int64]1048593) })\n"
-            "$s = 'param($p) [Threading.Monitor]::Enter($p.SyncRoot); [Threading.Thread]::Sleep(10000); [Threading.Monitor]::Exit($p.SyncRoot)'\n"
-            "$r = & (Get-Module VenueChain) { param($c, $p, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $p -TimeoutSec 20 -Clock $c -EndSec 20 -Progress $p -StallSec 1 } $clock $p $s\n"
+            progress("packageZip z.zip", 1, 20, 1048593) + worker("[Threading.Thread]::Sleep(10000)") + bounded(20, "20", 1) +
             "'STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] ERR=' + $r.error")
         self.assertIn("STALLED=True ON=[packageZip z.zip] ERR=no progress in 1 s on packageZip z.zip after 1048593 bytes of it", out, out)
 
@@ -476,6 +482,63 @@ class PlanCheckStallTests(unittest.TestCase):
             "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + '] OPENED=[' + ($log -join ',') + ']'")
         self.assertIn("STATE=UNREACHABLE STALL=[exe " + NAMES["exe"] + "]", out, out)
         self.assertNotIn(",exe", out, out)
+
+    # ---- r7 (hub ruling: the progress state replaced; pass 12, adversary-e09d59a1.json A1-A4), one row each ----
+
+    def test_r7_p12_a1_a_waiter_paused_between_its_clock_sample_and_its_snapshot_read_never_ages_a_stale_snapshot(self) -> None:
+        # A1, its input scaled (60 s -> 3 s): stamp 0 at the launch, the worker publishes at 2 s and again at 4 s, then finishes; every gap is 2 s, under the 3 s bound.
+        # The waiter samples its clock at ~0 s and is descheduled 3 s before it reads the snapshot (it then reads the 2 s one). The clock comes FIRST, so the age is never
+        # over 3 s and the sound read is answered. RED (the e09d59a1 order, the snapshot read before the clock; run as a mutation of this code, r7 log): a 3.05 s age, refused.
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestWaiterJudgeDelayMs = 3000 }\n"
+            + progress("packageZip z.zip", 3, 20)
+            + worker("[Threading.Thread]::Sleep(2000); Pub $p @{ atSec = $p.clock.Elapsed.TotalSeconds; bytes = [int64]1048576 }; [Threading.Thread]::Sleep(2000); "
+                     "Pub $p @{ atSec = $p.clock.Elapsed.TotalSeconds; finished = $true }; 'ok'") + bounded(20, "20", 3) +
+            "'ANSWERED=' + $r.answered + ' VALUE=[' + ($r.value -join ',') + '] ON=[' + $r.stalledOn + ']'")
+        self.assertIn("ANSWERED=True VALUE=[ok] ON=[]", out, out)
+
+    def test_r7_p12_a2_a_worker_parked_mid_publish_never_delays_the_waiter_past_either_deadline(self) -> None:
+        # A2, scaled (60 s -> 1 s, 300 s -> 6 s): the worker is parked 10 s INSIDE a publication (after its Exchange, before its Increment), holding the Monitor of the
+        # progress, of all three boxes and of the snapshot it published, as a writer descheduled mid-publish. The waiter takes no lock and reads one reference, so it
+        # refuses at the stall bound naming the file, long before the 6 s end. RED on e09d59a1 (red-a2-a3-e09d59a1.out.txt): its waiter's unlocked read of the
+        # synchronized Hashtable spun on the parked setter's writer flag until the writer resumed (10.1 s, past the 6 s end, no stall named).
+        out = self.run_ps(
+            progress("exe a.exe", 1, 6)
+            + worker("$d = [Collections.Generic.Dictionary[string, object]]::new(); $s0 = $p.readRef.Invoke($p.snap); foreach ($k in $s0.Keys) { $d[[string]$k] = $s0[$k] }; "
+                     "$d['seq'] = [int64]$s0['seq'] + 1; $n = [Collections.ObjectModel.ReadOnlyDictionary[string, object]]::new($d); "
+                     "foreach ($o in @($p, $p.snap, $p.tick, $p.stop, $n)) { [Threading.Monitor]::Enter($o) }; [void]$p.exchange.Invoke($p.snap, $n); "
+                     "[Threading.Thread]::Sleep(10000); [void]$p.increment.Invoke($p.tick)") + bounded(20, "6", 1) +
+            "'STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] SEC=' + $clock.Elapsed.TotalSeconds.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)")
+        m = re.search(r"STALLED=True ON=\[exe a\.exe\] SEC=([0-9.]+)", out)
+        self.assertIsNotNone(m, out)
+        self.assertLess(float(m.group(1)), 4.0, f"a writer parked mid-publish held the waiter: {out}")
+
+    def test_r7_p12_a3_a_stall_published_before_the_end_keeps_its_typed_refusal_when_the_waiter_first_looks_after_the_end(self) -> None:
+        # A3, scaled (300 s -> 4 s, 60 s -> 1 s): the package zip absent (MISSING published), the exe's one read stamped at ~0.1 s, then 2.5 s with no progress: the
+        # worker publishes the stall at ~2.6 s (its instant ~1.1 s), before the 4 s end; the waiter is away 5 s, past the end. The stall's instant came first, so the typed
+        # refusal and the stalled file are kept. RED on e09d59a1 (red-a2-a3-e09d59a1.out.txt): UNREACHABLE (artifactsUnhashed), the plan's SHARE_UNREACHABLE.
+        share = self.stage("p12-a3-stall-before-end", zip_mib=1)
+        (share / "cache" / NAMES["packageZip"]).unlink()
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 5000; $script:VenueTestArtifactChunkDelayMs = 2500 }\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 4 -ArtifactStallSec 1\n"
+            "'STATE=' + $r.state + ' UNHASHED=' + [bool]$r.artifactsUnhashed + ' STALL=[' + $r.artifactStall + '] PROBLEM=' + $r.artifactProblem")
+        self.assertIn("STATE=STAGED UNHASHED=False STALL=[exe " + NAMES["exe"] + "] PROBLEM=BUILD_ARTIFACT_MISSING ", out, out)
+        self.assertIn("packageZip " + NAMES["packageZip"], out, out)
+
+    def test_r7_p12_a4_a_stall_the_waiter_observed_stops_the_worker_before_its_next_read(self) -> None:
+        # A4, scaled (60 s -> 1 s): the healthy zip's first read is stamped; at its second pre-read check the worker samples its clock (gap ~0) and is descheduled 3 s
+        # before it reads the stop word. The waiter observes the 1 s gap, publishes stop, and is itself descheduled 4 s before BeginStop (the finding's input: the waiter
+        # parks before BeginStop, so no pipeline stop reaches the worker in time). The resumed worker reads stop and issues no second read. RED (this code with the stop
+        # read removed, as e09d59a1 had no stop channel; run as a mutation, r7 log): the second read was issued after the observed deadline.
+        share = self.stage("p12-a4-stop", zip_mib=1)
+        out = self.run_ps(
+            "$log = [Collections.ArrayList]::Synchronized([Collections.ArrayList]::new())\n"
+            "& (Get-Module VenueChain) { param($l) $script:VenueTestArtifactOpenLog = $l; $script:VenueTestPubParkFile = 'packageZip'; $script:VenueTestPubParkAfterClockMs = 3000; $script:VenueTestPubParkNth = 4; $script:VenueTestPreStopDelayMs = 4000 } $log\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 300 -ArtifactStallSec 1\n"
+            "[Threading.Thread]::Sleep(4000)\n"
+            "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + '] OPENED=[' + ($log -join ',') + ']'")
+        self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "] OPENED=[packageZip,packageZip:read]", out, out)
 
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
