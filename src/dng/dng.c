@@ -3126,6 +3126,7 @@ void setDngExportOverrides(dngObject_t * dng_data, const dngExportOverrides_t * 
 #include <unistd.h>
 #include <signal.h>
 #include <sys/stat.h> /* r7: stat finds an existing final, which a re-export writes in place */
+#include <sys/file.h> /* DNG-PUBLISH-RACE-HARDEN-1 r11 (adversary 381633c0 A1): flock between the token cut and a rewrite */
 /* adversary e542ecc0 A5: glibc declares O_PATH only under _GNU_SOURCE, which this C file does not set before its first
  * include; the kernel's asm-generic value (every Linux architecture but alpha, parisc and sparc) is used then. */
 #if defined(__linux__) && !defined(O_PATH) && !defined(__alpha__) && !defined(__hppa__) && !defined(__sparc__)
@@ -3853,24 +3854,49 @@ static int dng_append_writer_token(int fd, unsigned char * token, long long * to
  * r11 (adversary 4a99a657 A1): only while the file still ends in this token and nothing after it. Once published, its
  * file can be rewritten in place by another writer's re-export of the same final (dng_copy_into_existing_final); a
  * truncate to this writer's length would then cut that writer's frame. A file of another size or tail is no longer
- * this writer's tokened file, so nothing is cut (0). What stays is the moment between this check and the truncate. */
+ * this writer's tokened file, so nothing is cut (0).
+ * r11 (adversary 381633c0 A1): the check and the truncate run under an exclusive flock of this descriptor, and every
+ * in-place rewrite of an existing final takes the same lock on its own descriptor before its truncation and keeps it
+ * until its last write is done (dng_lock_for_rewrite), so a rewrite is either wholly before the check (the size or the
+ * tail then differs) or wholly after the truncate. Where the file system offers no flock (an error other than EINTR),
+ * the check and the truncate run unlocked: that volume keeps the moment between them. */
 static int dng_drop_writer_token(int fd, const unsigned char * token, long long token_at)
 {
     if(dng_replace_failure_stage == 39 || dng_replace_failure_stage == 40 || dng_replace_failure_stage == 42)
         return 1; /* test seam: fails without effect */
+    int locked = 0;
+    for(int attempt = 0; attempt < 64 && !locked; attempt++)
+    {
+        if(flock(fd, LOCK_EX) == 0) locked = 1;
+        else if(errno != EINTR) break;
+    }
+    int ret = 1;
     struct stat before;
     unsigned char tail[DNG_WRITER_TOKEN_BYTES];
-    if(fstat(fd, &before) != 0) return 1;
-    if((long long)before.st_size != token_at + DNG_WRITER_TOKEN_BYTES) return 0;
-    if(dng_read_at(fd, tail, DNG_WRITER_TOKEN_BYTES, token_at) != (long long)DNG_WRITER_TOKEN_BYTES) return 1;
-    if(memcmp(tail, token, DNG_WRITER_TOKEN_BYTES) != 0) return 0;
-    for(int attempt = 0; attempt < 8; attempt++)
+    if(fstat(fd, &before) != 0) ret = 1;
+    else if((long long)before.st_size != token_at + DNG_WRITER_TOKEN_BYTES) ret = 0;
+    else if(dng_read_at(fd, tail, DNG_WRITER_TOKEN_BYTES, token_at) != (long long)DNG_WRITER_TOKEN_BYTES) ret = 1;
+    else if(memcmp(tail, token, DNG_WRITER_TOKEN_BYTES) != 0) ret = 0;
+    else
     {
-        if(ftruncate(fd, (off_t)token_at) == 0) break;
-        if(errno != EINTR) return 1;
+        for(int attempt = 0; attempt < 8; attempt++)
+        {
+            if(ftruncate(fd, (off_t)token_at) == 0) break;
+            if(errno != EINTR) break;
+        }
+        struct stat st;
+        ret = fstat(fd, &st) == 0 && (long long)st.st_size == token_at ? 0 : 1;
     }
-    struct stat st;
-    return fstat(fd, &st) == 0 && (long long)st.st_size == token_at ? 0 : 1;
+    if(locked) (void)flock(fd, LOCK_UN);
+    return ret;
+}
+
+/* r11 (adversary 381633c0 A1): the lock an in-place rewrite of an existing final holds from before its truncation until
+ * its descriptor is closed (dng_drop_writer_token). Best effort: a file system without flock rewrites unlocked. */
+static void dng_lock_for_rewrite(int fd)
+{
+    for(int attempt = 0; attempt < 64; attempt++)
+        if(flock(fd, LOCK_EX) == 0 || errno != EINTR) return;
 }
 
 /* whether the file `path` opens ends in `token` at token_at (and nothing after it): 1 yes, 0 no, -1 cannot be read */
@@ -4905,6 +4931,9 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
     if(fd >= 0)
     {
         int other_names = 0;
+#if !defined(_WIN32) && !defined(__WIN32)
+        dng_lock_for_rewrite(fd); /* r11 (adversary 381633c0 A1): held until fd is closed, after the last write */
+#endif
         truncate_result = dng_truncate_if_sole_name(fd, &other_names);
         if(other_names) has_other_names = 1;
     }
