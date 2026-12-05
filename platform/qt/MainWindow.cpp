@@ -14250,7 +14250,7 @@ void MainWindow::initGui( void )
                  else if( ui->actionAudioOutput->isChecked() && m_pMlvObject && doesMlvHaveAudio( m_pMlvObject ) )
                  {
                      requestPlaybackAudioSync();
-                     m_pAudioPlayback->clearStartReport();
+                     // r6 fix iteration 2 (pass 16 A3): the Play's start report keeps its FIRST audio start (only Play clears it)
                      // A5 (2e678116): a present must come to apply it, even when the playhead holds one frame (a two-frame
                      // Loop cut): the next draw bypasses the duplicate-frame suppression
                      m_playbackRedrawAfterResize = true;
@@ -21983,7 +21983,8 @@ void MainWindow::abandonAvSyncResyncAwait( void )
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r6 (Grok CoS G8; HUB RULING 2026-12-05T15:4xZ): every resync still awaited is refunded exactly
-// once (a Play start abandoned it, or the smoke end's barrier timed out); its ticket, if it stays awaited, books nothing later.
+// once when a Play start abandons it (the earlier Play's stop invalidated its session, so its ticket can never land after this).
+// Fix iteration 2 (pass 17 A1): a timed-out barrier does NOT refund (that ticket may still land in the same Play).
 void MainWindow::refundAvSyncResyncBookings( void )
 {
     for( const AvSyncResyncBooking &booking : m_avSyncResyncAwaitBookings ) m_avSync.refundResync( booking.token );
@@ -33699,9 +33700,10 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
     // r3 fix iteration 1 (pass 7 A5): first wait out a commit in progress, so a gate that already opened is booked here;
     // fix iteration 2 (pass 8 A5): only when a resync is awaited (a commit holds only the gate open and its ticket note).
     // r5 (adversary pass 12 A1 on 0608c720): a barrier that timed out leaves the awaited tickets unsettled (reported, never booked late)
+    // r6 fix iteration 2 (pass 17 A1 on aea4c4b9): a timed-out barrier refunds nothing (the worker may still open that gate);
+    // the bookings stay held until their own tickets settle, or the Play stops (clearAnchor)
     const bool avSyncBarrierPassed = m_avSyncResyncAwaitTickets.empty() || !m_pAudioPlayback || m_pAudioPlayback->syncBarrier();
     if( avSyncBarrierPassed ) settleAvSyncResyncAwait();
-    else refundAvSyncResyncBookings();
     qInfo().noquote()
         << QStringLiteral( "playback_smoke.av_sync enabled=%1 checks=%2 catch_ups=%3 catch_up_frames=%4 "
                            "audio_resyncs=%5 suppressed=%6 max_abs_drift_ms=%7 final_drift_ms=%8"
