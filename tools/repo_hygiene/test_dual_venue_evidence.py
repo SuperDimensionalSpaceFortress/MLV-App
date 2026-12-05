@@ -25923,7 +25923,8 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
         (reads_a_counted_key_before_the_last_open, the same oracle as the rooted-path test), never from parsing the line."""
         rng = random.Random(20261205)
         names = self.LOCATION_KEYS + ("build", "x86", "a b", "session=2", "my session=2 old", "wgl_swap_interval_actual=1", "lib (session)",
-                                      "q(wgl_swap_interval_actual=1)", "a [session] b", "Program Files (x86)", "{guid}")
+                                      "q(wgl_swap_interval_actual=1)", "a [session] b", "Program Files (x86)", "{guid}", "session(x)", "a(b", "x)(y",
+                                      "lib (wgl_swap_interval_actual(1))")
         lines, expected = [], []
         for i in range(200):
             root = rng.choice(self.DEVICE_ROOTS)
@@ -25990,14 +25991,15 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
     def reads_a_counted_key_before_the_last_open(cls, folders: list[str]) -> bool:
         """r4 (hub ruling on adversary A1 on fea362c1 and A1 and A2 on ee23b29a), from the generated folder list, never from the line: True when the path
         holds ` (` and either the text in front of its last ` (` (the folders before the one that holds it, and that folder's words before it) names a counted
-        key in any form, or the folder text right after that ` (` is no legal first folder of a location (it holds whitespace or a parenthesis, and also `=`
-        or `(`). Under one reading that text is a second declaration, so the leg is UNKNOWN. The generated names hold no character Windows forbids."""
+        key in any form, or the folder text right after that ` (` is no legal first folder of a location (it holds whitespace or a parenthesis, and also `=`;
+        r5, adversary A1 on 3436efeb: a `(` alone no longer makes it illegal). Under one reading that text is a second declaration, so the leg is UNKNOWN.
+        The generated names hold no character Windows forbids."""
         last = max((i for i, folder in enumerate(folders) if " (" in folder), default=None)
         if last is None:
             return False
         front = folders[:last] + [folders[last][:folders[last].rindex(" (")]]
         first = folders[last][folders[last].rindex(" (") + 2:]
-        if re.search(r"[\s()]", first) and re.search(r"[=(]", first):
+        if re.search(r"[\s()]", first) and "=" in first:
             return True
         return any(re.search(rf"(?<![A-Za-z0-9_]){key}(?![A-Za-z0-9_])", folder) for folder in front for key in cls.COUNTED_KEYS)
 
