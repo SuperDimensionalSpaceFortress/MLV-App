@@ -1508,12 +1508,14 @@ TEST( PlaybackAvSyncPolicy, R35_TheUnmuteWaitsForTheOldOutput )
     // (r3 fix iteration 2: in beforeHandOver, outside the commit; pass 8 A5)
     const QString handOver = bodyBetween( audio, QStringLiteral( "void beforeHandOver( double queuedMs ) override" ), QStringLiteral( "\n    }\n" ) );
     // r10 (a-I1/a-I2): the timer is armed by armUnmute, which re-checks the generation, the session and the drain at every fire
-    AV_CHECK( handOver.contains( QStringLiteral( "armUnmute( generation, session, servedMs()," ) ), "a timed unmute" );
+    AV_CHECK( handOver.contains( QStringLiteral( "armUnmute( generation, session, servedAtHandoverMs, d.waitMs );" ) ), "a timed unmute" );
     const QString arm = bodyBetween( audio, QStringLiteral( "void armUnmute( quint64 generation," ), QStringLiteral( "\n    }\n" ) );
     AV_CHECK( arm.contains( QStringLiteral( "QTimer::singleShot(" ) ) && arm.contains( QStringLiteral( "Qt::PreciseTimer" ) ), "a precise timer" );
     AV_CHECK( arm.contains( QStringLiteral( "generation == m_unmuteGeneration && m_owner.m_session.isCurrent( session )" ) ),
               "a later stop or handover cancels it" );
-    AV_CHECK( handOver.contains( QStringLiteral( "m_owner.m_pAudioOutput && m_gate && m_muted && queuedMs > 0.0" ) ), "only a muted sink with old output waits" );
+    // r10 fix iteration 1 (pass 23 A2): every muted sink goes through the drain check, whatever the queued estimate
+    AV_CHECK( handOver.contains( QStringLiteral( "if( !m_owner.m_pAudioOutput || !m_gate || !m_muted ) return;" ) ), "only a muted sink waits" );
+    AV_CHECK( !handOver.contains( QStringLiteral( "queuedMs > 0.0" ) ), "no zero-queue bypass" );
     AV_CHECK( audio.contains( QStringLiteral( "m_pEngine->syncCommit(" ) ), "the engine passes the queued length (R3P7A4)" );
     const QString silence = bodyBetween( audio, QStringLiteral( "void silence() override" ), QStringLiteral( "\n    }\n" ) );
     AV_CHECK( silence.contains( QStringLiteral( "++m_unmuteGeneration;" ) ), "the stop cancels a pending unmute" );
@@ -1600,8 +1602,8 @@ TEST( PlaybackAvSyncPolicy, R39_TheUnmuteWaitsAPeriodPastTheOldOutput )
 {
     AV_CHECK( playback_audio_start::kUnmuteGuardMs >= 10.0, "guard=" + fmt( playback_audio_start::kUnmuteGuardMs ) );
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
-    AV_CHECK( audio.contains( QStringLiteral( "armUnmute( generation, session, servedMs(), queuedMs + playback_audio_start::kUnmuteGuardMs );" ) ),
-              "the guard is in the delay (r10: and in every re-armed fire, decideUnmute)" );
+    // r10: the guard is in decideUnmute (served before the handover + kUnmuteGuardMs - processed), at the handover and every fire
+    AV_CHECK( audio.count( QStringLiteral( "playback_audio_start::decideUnmute(" ) ) == 2, "the guard is in the delay at the handover and each fire" );
 }
 
 /* R40 (r3 fix iteration 2, adversary pass 8 A4 on 2235d773): an underrun while the gate is open with content left (no PCM

@@ -1188,14 +1188,12 @@ TEST(PlaybackAudioStartEngine, R4P9A4_ARejectedHandoverThenAStopCancelsItsUnmute
         unsigned generation = 0;
         unsigned timerGeneration = 0;
         bool timerArmed = false;
+        // r10 fix iteration 1 (sol pass 23 A2): like HeldSink, a muted sink arms its drain-checked unmute whatever the queued estimate
         void beforeHandOver( double queuedMs ) override
         {
-            const unsigned g = ++generation;
-            if( queuedMs > 0.0 )
-            {
-                timerArmed = true;
-                timerGeneration = g;
-            }
+            (void)queuedMs;
+            timerArmed = true;
+            timerGeneration = ++generation;
         }
         void silence() override
         {

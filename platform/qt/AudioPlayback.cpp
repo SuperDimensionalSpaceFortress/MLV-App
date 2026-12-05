@@ -126,14 +126,20 @@ public:
     // session (AudioPlayback::m_handoverSession; a stop bumps the session on the GUI thread before stop() returns). The timed path
     // re-checks the drain at every fire (decideUnmute: the old PCM served before the handover, plus the guard, processed); both
     // paths unmute only through guardedUnmute, under the stop barrier.
+    // r10 fix iteration 1 (sol pass 23 A2 on f0cd31f2): a muted sink is unmuted only through that drain check, also when the
+    // engine's \a queuedMs is 0 (the estimate leaves out the host buffer, where old PCM can still sit); an unmuted sink (a fresh open
+    // plays at full volume) is left alone. Decided once now, then at each timer fire.
     void beforeHandOver( double queuedMs ) override
     {
+        Q_UNUSED( queuedMs );   // r10: the sink's own served/processed counters decide (decideUnmute)
         const quint64 generation = ++m_unmuteGeneration;
         const quint64 session = m_owner.m_handoverSession;
-        if( m_owner.m_pAudioOutput && m_gate && m_muted && queuedMs > 0.0 )
-            armUnmute( generation, session, servedMs(), queuedMs + playback_audio_start::kUnmuteGuardMs );
-        else if( m_owner.m_pAudioOutput )
-            guardedUnmute( session );   // r3 (A5): nothing old is queued: unmuted before the gate opens (r10: unless stopped)
+        if( !m_owner.m_pAudioOutput || !m_gate || !m_muted ) return;
+        const double servedAtHandoverMs = servedMs();   // everything served before the gate opens is old PCM
+        const playback_audio_start::UnmuteDecision d =
+            playback_audio_start::decideUnmute( m_owner.m_session.isCurrent( session ), servedAtHandoverMs, processedMs() );
+        if( d.step == playback_audio_start::UnmuteStep::Wait ) armUnmute( generation, session, servedAtHandoverMs, d.waitMs );
+        else if( d.step == playback_audio_start::UnmuteStep::Unmute ) guardedUnmute( session );   // r3 (A5): drained already: unmuted before the gate opens
     }
 
     // inside the commit (the session lock): only the gate open, and the stall flag of the previous landing cleared
