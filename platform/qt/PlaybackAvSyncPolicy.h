@@ -28,6 +28,10 @@
  * quality or scale change) are repaid in full on the next tick.
  * Every ResyncAudio is rate limited (kMinAudioResyncIntervalMs, and at most kStormMaxAudioResyncs per kStormWindowMs);
  * a refused one is Suppressed. Nothing here reads the audio thread: the audio clock is the wall-clock anchor only.
+ * r2 (adversary A4..A6 on 2a06342c): a landing holds the floor when it is within T plus the measured render-latency floor
+ * (renderFloorMs), and Ineffective resyncs come at most once per kIneffectiveResyncIntervalMs; the anchor's clock counts
+ * only inside its audible window (Eligibility::audibleFromMs, audioEndMs: the queued old output first, nothing past the
+ * PCM's end); and a present's drift is read when the frame is shown (ShownStamp: a deferred paint at that paint).
  *
  * MLVAPP_PLAYBACK_AV_SYNC: "0" off, "1" on everywhere, unset (or anything else) on interactively and off under automation
  * pacing isolation. Off in legacy audio mode (MLVAPP_PLAYBACK_AUDIO_SYNC_LEGACY=1: its re-seek blocks the GUI thread).

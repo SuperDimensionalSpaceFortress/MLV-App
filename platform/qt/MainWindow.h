@@ -1296,7 +1296,9 @@ private:
     double m_avSyncMaxAbsDriftMs = 0.0;   // since the smoke start (reset there)
     double m_avSyncLastDriftMs = 0.0;
     bool m_avSyncResyncRequested = false;   // a ResyncAudio is waiting for the consumer
-    quint64 m_avSyncResyncAwaitTicket = 0;  // the audio sync ticket an A/V resync posted, booked once it lands
+    // the audio sync tickets A/V resyncs posted, each booked once its own outcome is known (r2, A2: more than one may be
+    // in flight when a re-open is slower than the resync interval)
+    std::vector<quint64> m_avSyncResyncAwaitTickets;
     playback_av_sync::ShownStamp m_avSyncShown;   // r2 (A5): the present's drift is read when the frame is shown
     int m_avSyncDeferredFrame = -1;               // r2 (A5): the frame whose check waits for its paint
     double m_lastPlaybackPresentEndStageTime = 0.0;   // r2 (A5): the end of the newest playback hand-off (seconds)

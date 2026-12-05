@@ -21879,7 +21879,7 @@ void MainWindow::forgetAppliedPlaybackAudioSync( void )
     m_avSync.clearAnchor();   // PLAYBACK-AV-SYNC-CONTINUOUS-1: the audio no longer runs from that anchor
     m_avSyncResyncRequested = false;
     settleAvSyncResyncAwait();   // r2 (A2): a resync that already landed is booked before it is forgotten
-    m_avSyncResyncAwaitTicket = 0;
+    m_avSyncResyncAwaitTickets.clear();
     m_avSyncDeferredFrame = -1;   // r2 (A5): no check waits for a paint of a frame from that anchor
 }
 
@@ -21926,11 +21926,15 @@ playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )
 // resync is awaited, at the forget, and at the smoke end (a ticket landing after the last present is booked there).
 void MainWindow::settleAvSyncResyncAwait( void )
 {
-    if( m_avSyncResyncAwaitTicket == 0 || !m_pAudioPlayback ) return;
-    const playback_audio_start::SyncOutcomeLog::Outcome outcome = m_pAudioPlayback->syncOutcome( m_avSyncResyncAwaitTicket );
-    if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Pending ) return;
-    if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Landed ) ++m_avSyncAudioResyncs;
-    m_avSyncResyncAwaitTicket = 0;
+    if( m_avSyncResyncAwaitTickets.empty() || !m_pAudioPlayback ) return;
+    std::vector<quint64> stillPending;
+    for( const quint64 ticket : m_avSyncResyncAwaitTickets )
+    {
+        const playback_audio_start::SyncOutcomeLog::Outcome outcome = m_pAudioPlayback->syncOutcome( ticket );
+        if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Pending ) stillPending.push_back( ticket );
+        else if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Landed ) ++m_avSyncAudioResyncs;
+    }
+    m_avSyncResyncAwaitTickets.swap( stillPending );
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift check of a shown frame (r2, A5 on 2a06342c: \a nowMs is when it was shown,
@@ -36893,8 +36897,8 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                 m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs );
                 if( avSyncResync )
                 {
-                    settleAvSyncResyncAwait();   // A2 (2a06342c): an earlier resync's outcome first
-                    m_avSyncResyncAwaitTicket = m_pAudioPlayback->lastPostedSyncTicket();
+                    settleAvSyncResyncAwait();   // A2 (2a06342c): earlier resyncs' outcomes first; a pending one stays awaited
+                    m_avSyncResyncAwaitTickets.push_back( m_pAudioPlayback->lastPostedSyncTicket() );
                 }
             }
         }

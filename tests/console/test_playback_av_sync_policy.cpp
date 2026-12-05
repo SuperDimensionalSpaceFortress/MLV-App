@@ -926,7 +926,7 @@ TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
     AV_CHECK( finish.contains( QStringLiteral( "settleAvSyncResyncAwait();" ) ), "A3 settled at the present" );
     const int overlayAt = source.indexOf( QStringLiteral( "const double overlay_start = mlv_stage_timing_now();" ) );
     const QString consumer = source.mid( overlayAt, source.indexOf( QStringLiteral( "drawFrameNumberLabel( static_cast<int>(displayFrame) );" ), overlayAt ) - overlayAt );
-    AV_CHECK( consumer.contains( QStringLiteral( "m_avSyncResyncAwaitTicket = m_pAudioPlayback->lastPostedSyncTicket();" ) ),
+    AV_CHECK( consumer.contains( QStringLiteral( "m_avSyncResyncAwaitTickets.push_back( m_pAudioPlayback->lastPostedSyncTicket() );" ) ),
               "A3 the resync's ticket is awaited" );
     // A7 (2e678116), superseded by A5 (2a06342c): the present's drift is read when the frame is shown
     AV_CHECK( finish.contains( QStringLiteral( "m_avSyncShown.atHandOff(" ) ), "A7 displayed stamp" );
@@ -1123,11 +1123,13 @@ TEST( PlaybackAvSyncPolicy, R21_R2WiringClosures )
     // A2: booked by its own ticket, at the present, at the forget and at the smoke end
     AV_CHECK( !source.contains( QStringLiteral( "lastLandedSyncTicket() >= m_avSyncResyncAwaitTicket" ) ), "A2 the >= check is gone" );
     const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
-    AV_CHECK( settle.contains( QStringLiteral( "m_pAudioPlayback->syncOutcome( m_avSyncResyncAwaitTicket )" ) ), "A2 exact ticket" );
+    AV_CHECK( settle.contains( QStringLiteral( "m_pAudioPlayback->syncOutcome( ticket )" ) ), "A2 exact ticket" );
+    // a resync whose ticket is still pending stays awaited when a newer one is posted (a re-open slower than the interval)
+    AV_CHECK( settle.contains( QStringLiteral( "stillPending.push_back( ticket );" ) ), "A2 a pending ticket stays awaited" );
     AV_CHECK( source.count( QStringLiteral( "settleAvSyncResyncAwait();" ) ) >= 4, "A2 settled at the present, the consumer, the forget and the smoke end" );
     const QString forget = bodyBetween( source, QStringLiteral( "void MainWindow::forgetAppliedPlaybackAudioSync( void )" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( forget.indexOf( QStringLiteral( "settleAvSyncResyncAwait();" ) ) >= 0
-              && forget.indexOf( QStringLiteral( "settleAvSyncResyncAwait();" ) ) < forget.indexOf( QStringLiteral( "m_avSyncResyncAwaitTicket = 0;" ) ),
+              && forget.indexOf( QStringLiteral( "settleAvSyncResyncAwait();" ) ) < forget.indexOf( QStringLiteral( "m_avSyncResyncAwaitTickets.clear();" ) ),
               "A2 settled before the forget" );
     const int smokeAt = source.indexOf( QStringLiteral( "\"playback_smoke.av_sync enabled=%1" ) );
     const int smokeSettle = source.lastIndexOf( QStringLiteral( "settleAvSyncResyncAwait();" ), smokeAt );
