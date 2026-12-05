@@ -20729,15 +20729,20 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
     def wake_verdicts(self, cases: list[tuple[str, dict]]) -> list[dict]:
         if not cases:
             return []
-        # each answer carries the log it read, so a row is bound to its input (r1 adversary pass 2 A1: an unreadable table enumerates one null row)
+        # each answer carries the log and the spec text it read, so a row is bound to its whole input (r1 adversary pass 2 A1: an unreadable table
+        # enumerates one null row; pass 3 A1: a swapped spec). The spec goes as JSON text and is parsed per row as the per-row $env:DVE_SPEC was; a row
+        # whose log or spec is not a string (missing, null, another shape, or a date ConvertFrom-Json turned into a DateTime) throws (pass 3 A2, A3)
+        rows = [{"spec": json.dumps(spec), "log": log} for log, spec in cases]
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "cases.json"
-            path.write_text(json.dumps([{"spec": spec, "log": log} for log, spec in cases]), encoding="utf-8")
+            path.write_text(json.dumps(rows), encoding="utf-8")
             proc, out = run_pwsh_json("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
-                                      "@($cases | ForEach-Object { [ordered]@{ log = [string]$_.log; v = (Get-DvDueWakeDeliveryEvidence -Spec $_.spec "
-                                      "-LogText ([string]$_.log)) } }) | ConvertTo-Json -Compress -Depth 6 -AsArray -EscapeHandling EscapeNonAscii", DVE_CASES=str(path))
+                                      "@($cases | ForEach-Object { $l = $_.log; $j = $_.spec\n"
+                                      "if ($l -isnot [string] -or $j -isnot [string]) { throw 'DVE_ROW_NOT_STRING: a row log or spec is not a string' }\n"
+                                      "[ordered]@{ log = $l; spec = $j; v = (Get-DvDueWakeDeliveryEvidence -Spec ($j | ConvertFrom-Json) -LogText $l) } }) | "
+                                      "ConvertTo-Json -Compress -Depth 6 -AsArray -EscapeHandling EscapeNonAscii", DVE_CASES=str(path))
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
-        self.assertEqual([o["log"] for o in out], [log for log, _ in cases], out)
+        self.assertEqual([(o["log"], o["spec"]) for o in out], [(r["log"], r["spec"]) for r in rows], out)
         return [o["v"] for o in out]
 
     def selected_many(self, logs: list[str]) -> list[dict]:
@@ -20747,8 +20752,9 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
             path = Path(d) / "logs.json"
             path.write_text(json.dumps(logs), encoding="utf-8")
             proc, out = run_pwsh_json("$logs = Get-Content -Raw -LiteralPath $env:DVE_LOGS -Encoding utf8 | ConvertFrom-Json\n"
-                                      "@(foreach ($log in @($logs)) { $r = Get-DvSmokeSummaryFields -LogText ([string]$log)\n"
-                                      "[ordered]@{ log = [string]$log; session = $r.session; unreadable = $r.sessionUnreadable } }) | ConvertTo-Json -Compress -AsArray -EscapeHandling EscapeNonAscii",
+                                      "@(foreach ($log in @($logs)) { if ($log -isnot [string]) { throw 'DVE_ROW_NOT_STRING: a row log is not a string' }\n"
+                                      "$r = Get-DvSmokeSummaryFields -LogText $log\n"
+                                      "[ordered]@{ log = $log; session = $r.session; unreadable = $r.sessionUnreadable } }) | ConvertTo-Json -Compress -AsArray -EscapeHandling EscapeNonAscii",
                                       DVE_LOGS=str(path))
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
         self.assertEqual([o.pop("log") for o in out], logs, out)
@@ -20762,6 +20768,37 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
         # CI-FLAKE-DUEWAKE-ANCHOR-TESTS-TIMEOUT-1 r1 adversary A1, its input: selected_many([]), wake_verdicts([]), assert_every_leg_blocks([], None)
         self.assertEqual((self.selected_many([]), self.wake_verdicts([])), ([], []))
         self.assert_every_leg_blocks([], None)
+
+    def test_r1_adversary_pass3_a_row_whose_input_changed_on_the_way_is_refused(self) -> None:
+        # r1 adversary pass 3, its inputs: A1 the posted row's spec replaced by {} between writing and reading the table; A2 a row log null; A3 a date-shaped
+        # log (ConvertFrom-Json makes it a DateTime). Each is refused, never read as another row
+        from unittest import mock
+        real = run_pwsh_json
+
+        def tampered(rewrite):
+            def run(script, **env):
+                path = Path(env.get("DVE_CASES") or env["DVE_LOGS"])
+                path.write_text(json.dumps(rewrite(json.loads(path.read_text(encoding="utf-8")))), encoding="utf-8")
+                return real(script, **env)
+            return run
+
+        def no_post(rows):
+            rows[0]["spec"] = {} if isinstance(rows[0]["spec"], dict) else json.dumps({})
+            return rows
+
+        def null_log(rows):
+            rows[0]["log"] = None
+            return rows
+        log = self.sol_r9_b1_log("3x", "")
+        here = sys.modules[type(self).__module__]
+        for name, rewrite, call in (("A1 swapped spec", no_post, lambda: self.wake_verdicts([(log, {"generatorArgs": {"dueWakeDeliveryPost": True}}), (log, {})])),
+                                    ("A2 null wake log", null_log, lambda: self.wake_verdicts([(log, {})])),
+                                    ("A2 null summary log", lambda logs: [None], lambda: self.selected_many([log]))):
+            with self.subTest(finding=name), mock.patch.object(here, "run_pwsh_json", tampered(rewrite)):
+                with self.assertRaises(AssertionError):
+                    call()
+        with self.subTest(finding="A3 date-shaped log"), self.assertRaises(AssertionError):
+            self.selected_many(["2026-11-01T01:30:00-05:00"])
 
     def test_r10_sol_b1_a_malformed_measured_session_id_never_selects_its_numeric_prefix(self) -> None:
         post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
