@@ -73,22 +73,35 @@ def _ps_args(argv: list[str]) -> str:
 
 
 def ps_function_extent(text: str, name: str) -> str:
-    """The exact source text of the ONE top-level `function <name>` definition in a PowerShell script: from `function` to its matching closing brace. It fails
-    loudly (AssertionError) when the function is missing, defined more than once, or its braces do not balance, so a renamed or reshaped runner function can
-    never be silently left unpatched."""
-    starts = [m.start() for m in re.finditer(r"(?m)^function " + re.escape(name) + r"(?=[\s({])", text)]
-    if len(starts) != 1:
-        raise AssertionError(f"the runner defines `function {name}` {len(starts)} times (want exactly 1): update the virtual-clock mirror")
-    at = text.index("{", starts[0])
-    depth = 0
-    for i in range(at, len(text)):
-        if text[i] == "{":
-            depth += 1
-        elif text[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return text[starts[0]:i + 1]
-    raise AssertionError(f"`function {name}` has no matching closing brace: update the virtual-clock mirror")
+    """The exact source text of the ONE `function <name>` definition in a PowerShell script, as the PowerShell PARSER sees it (its FunctionDefinitionAst extent),
+    so a brace inside a string or a comment never ends it early (adversary-d71c4b9c A1). Every definition at any depth whose name equals <name> case-insensitively
+    counts, as PowerShell's own function lookup does (A2). It fails loudly (AssertionError) when the script does not parse, or the function is missing or defined
+    more than once, so a renamed or reshaped runner function can never be silently left unpatched."""
+    import os
+    import tempfile
+    fd, path = tempfile.mkstemp(prefix="ps-extent-", suffix=".ps1")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                            "$errs = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('" + path.replace("'", "''") + "', [ref]$null, [ref]$errs); "
+                            "if ($errs.Count) { Write-Output ('PARSE_ERROR ' + (($errs | ForEach-Object { $_.Message }) -join '; ')); exit 0 }; "
+                            "ConvertTo-Json -Compress -InputObject @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ieq '"
+                            + name.replace("'", "''") + "' }, $true) | ForEach-Object { $_.Extent.Text })"],
+                           capture_output=True, text=True, timeout=120)
+    finally:
+        os.unlink(path)
+    out = r.stdout.strip()
+    if r.returncode != 0 or not out:
+        raise AssertionError(f"the parser call failed: {r.stdout}{r.stderr}")
+    if out.startswith("PARSE_ERROR "):
+        raise AssertionError(f"the script does not parse ({out[12:]}): update the virtual-clock mirror")
+    found = json.loads(out)
+    if len(found) != 1:
+        raise AssertionError(f"the runner defines `function {name}` {len(found)} times (want exactly 1, names compared case-insensitively): update the virtual-clock mirror")
+    if text.count(found[0]) != 1:
+        raise AssertionError(f"the parsed extent of `function {name}` is not one exact span of the script: update the virtual-clock mirror")
+    return found[0]
 
 
 # CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1 r4 (Grok CoS G5, hub ruling 2026-12-05T00:21:16Z): the virtual thermal clock lives ONLY in a test MIRROR of the runner. The
@@ -1214,8 +1227,24 @@ class ThermalGateRunnerTests(unittest.TestCase):
                 twice = runner + "\n" + ps_function_extent(runner, name) + "\n"
                 with self.assertRaisesRegex(AssertionError, re.escape(f"`function {name}` 2 times")):
                     virtual_clock_runner_patches(twice, clock)
-        with self.assertRaisesRegex(AssertionError, "no matching closing brace"):
+        with self.assertRaisesRegex(AssertionError, "does not parse"):
             ps_function_extent("function Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp()\n", "Get-ThermalClockTs")
+
+    def test_virtual_thermal_clock_r4_adversary_d71c4b9c_a1_a2_the_extent_is_the_parsers(self) -> None:
+        # adversary-d71c4b9c A1: a brace inside a string (or a comment) ended the extent early, leaving invalid source behind the patch. A2: a second definition spelled in another
+        # case (PowerShell function names are case-insensitive) was not counted, so it survived the patch and overrode the virtual clock. The extent is the PowerShell parser's.
+        for text in ("function Get-ThermalClockTs { '}' ; [Diagnostics.Stopwatch]::GetTimestamp() }",
+                     "function Get-ThermalClockTs { # }\n [Diagnostics.Stopwatch]::GetTimestamp() }"):
+            with self.subTest(a1=text):
+                self.assertEqual(ps_function_extent(text, "Get-ThermalClockTs"), text)
+        dup = ("function Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp() }\nfunction get-thermalclockts { 0 }\n"
+               "function Wait-ThermalSleep([int]$Sec) { Start-Sleep -Seconds $Sec }")
+        with self.assertRaisesRegex(AssertionError, re.escape("`function Get-ThermalClockTs` 2 times")):
+            virtual_clock_runner_patches(dup, Path("C:/x/clock.txt"))
+        nested = ("function Wait-ThermalSleep([int]$Sec) { Start-Sleep -Seconds $Sec }\nfunction Outer {\n    function Get-ThermalClockTs { 0 }\n}\n"
+                  "function Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp() }")
+        with self.assertRaisesRegex(AssertionError, re.escape("`function Get-ThermalClockTs` 2 times")):
+            virtual_clock_runner_patches(nested, Path("C:/x/clock.txt"))
 
     def test_adversary_r2b_a1_a_hot_cooldown_probe_during_a_thermal_wait_is_held_to_the_cap(self) -> None:
         # first probe QUIET and hot (the thermal wait starts), every later probe COOLDOWN_UNMET and hot: these used to retry in the lease with no limit, past the cap,
