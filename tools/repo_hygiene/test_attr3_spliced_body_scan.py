@@ -413,24 +413,25 @@ _allow("Open-AttrCudaProcessBaselinePins",
 # r1 fix (adversary A2 on 989d3956; fix 2 on 6e97ab25): the opener reads the caller's -Clock inside its pure $pinBudgetSpent block, once per pid before it opens and once after the last open, and stops at the caller's absolute -BudgetMs
 _allow("Open-AttrCudaProcessBaselinePins",
        "runs the caller's -Clock block (the elapsed ms of the caller's own clock) inside the body's pure $pinBudgetSpent reader, once per pid before it is opened; a clock read only",
-       ("R3", "& $Clock", 1), ("R3", "& $pinBudgetSpent", 9))
+       ("R3", "& $Clock", 1), ("R3", "& $pinBudgetSpent", 8))
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 fix 2 (adversary A2 on cebea179): 5 $pinBudgetSpent calls = the 3 above plus one before the token's privilege read and one in the native opener between
 # OpenProcess and the creation-time read (each native read starts only while the bound is not spent).
 # r8 (adversary A2 on e3b0392f): 8 = the 5 plus one before the token read, one before the role read and one in the native opener right before OpenProcess. The same block is also handed
 # to Names as its spent check ([Func[bool]]$pinBudgetSpent, a conversion, not a call), which reads it before each of its native reads.
 # r8 pass on d90e6920 (A1): 9 = the 8 plus one after the token is acquired and before its SID read (.User reads the token).
+# r11 (adversary pass 16 A1 on 036c12cb): 8 = the 9 less the one between the managed token acquisition and its .User read: the pin native's UserSid now acquires and reads the token
+# itself, behind its own spent checks, so one PowerShell guard sits before each of the three token facts.
 # r2 (hub ruling 20261203T0148Z, adversary A1 on 6e97ab25): the opener reads ONCE whether this token is SYSTEM or an elevated administrator (cross-session evidence is admitted only when it is not)
-# The opener reads this process's own token identity (WindowsIdentity::GetCurrent) and asks its in-memory principal whether it is in the Administrators role (WindowsPrincipal::new,
-# WindowsBuiltInRole::Administrator, .IsInRole()); a read of the current token only, nothing written, opened or started.
+# r11: the opener reads this process's own token SID (UserSid: OpenProcessToken, GetTokenInformation TokenUser, ConvertSidToStringSidW) and its Administrators membership (AdminMember:
+# CreateWellKnownSid, CheckTokenMembership) through the pin native; reads of the current token only, nothing written, opened or started.
 _allow("Open-AttrCudaProcessBaselinePins",
-       "reads this process's own token (WindowsIdentity::GetCurrent) and asks its in-memory principal for the Administrators role; a read only, nothing written, opened or started",
-       ("R4", "Security.Principal.WindowsIdentity::GetCurrent", 1), ("R4", "Security.Principal.WindowsPrincipal::new", 1),
-       ("R4", "Security.Principal.WindowsBuiltInRole::Administrator", 1), ("R4", ".IsInRole()", 1))
-# r3 (adversary A1 on f9874bb4): the token's held privileges count toward elevated (an allow-list of the five standard-user privileges). The opener calls Names once on this process's own
-# token handle. r4 (adversary A1 on b910eede): the compile moved into Initialize-AttrCudaProcessPinNative, and a call with a bound never compiles.
+       "reads this process's own token SID and Administrators membership through the pin native (UserSid, AdminMember); a read only, nothing written, opened or started",
+       ("R4", "AttrCudaWin32.ProcessPinNative5::UserSid", 1), ("R4", "AttrCudaWin32.ProcessPinNative5::AdminMember", 1))
+# r3 (adversary A1 on f9874bb4): the token's held privileges count toward elevated (an allow-list of the five standard-user privileges). r11: the opener calls PrivilegeNames once, which
+# opens this process's own token for query and calls Names on it. r4 (adversary A1 on b910eede): the compile moved into Initialize-AttrCudaProcessPinNative, and a call with a bound never compiles.
 _allow("Open-AttrCudaProcessBaselinePins",
-       "calls a read of this process's own token privileges (GetTokenInformation, LookupPrivilegeNameW); a read only, nothing written, opened or started",
-       ("R4", "AttrCudaWin32.ProcessPinNative5::Names", 1))
+       "calls a read of this process's own token privileges (OpenProcessToken for query, GetTokenInformation, LookupPrivilegeNameW); a read only, nothing written, opened or started",
+       ("R4", "AttrCudaWin32.ProcessPinNative5::PrivilegeNames", 1))
 # r10 (adversary pass 13 A5 on 97351d0a): the token's SID string is parsed into its canonical form (SecurityIdentifier); a malformed one throws and the token stays unknown.
 _allow("Open-AttrCudaProcessBaselinePins",
        "parses this token's SID string in memory (SecurityIdentifier::new) to its canonical form; a parse only, nothing written, opened or started",

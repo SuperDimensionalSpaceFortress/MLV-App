@@ -6227,8 +6227,10 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         # r10 (CoS G6, ACKed "every not-ok"): an unknown listing in time flags a re-pin too (it was the one not-ok set kept as a cache)
         self.assertTrue(got["unknownInTime"], f"every not-ok set flags a re-pin on the next long grant: {got}")
         text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
-        tok = text[text.index("$tokenId = [Security.Principal.WindowsIdentity]::GetCurrent()"):text.index("$factSid = [string]$tokenId.User.Value")]
-        self.assertIn("if (& $pinBudgetSpent) { throw", tok, "the bound is read after the token is acquired and before its SID read")
+        # r11 (adversary pass 16 A1): the SID is read by the pin native (UserSid), whose own spent check sits inside C#; the PowerShell guard stays on the line right before it
+        sid_at = text.index("$factSid = [AttrCudaWin32.ProcessPinNative5]::UserSid([Func[bool]]$pinBudgetSpent)")
+        prev_line = text[text.rindex("\n", 0, text.rindex("\n", 0, sid_at)):text.rindex("\n", 0, sid_at)]
+        self.assertIn("if (& $pinBudgetSpent) { throw", prev_line, "the bound is read right before the SID read")
 
     def test_pin_r9_a1_every_native_fill_read_checks_the_bound_after_its_buffer_is_allocated(self) -> None:
         """r9 (adversary pass 13 A1 / pass 14 A1 on 97351d0a, introduced, major): Names read its spent check BEFORE AllocHGlobal, so an allocation that crossed the bound still started the

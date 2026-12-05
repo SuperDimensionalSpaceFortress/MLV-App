@@ -5143,6 +5143,57 @@ function Initialize-AttrCudaProcessPinNative {
             '        if (spent()) { return null; }',
             '        return names;',
             '    } finally { Marshal.FreeHGlobal(buf); }',
+            '}',
+            # r11 (adversary pass 16 A1 on 036c12cb): the token facts the opener used to read through managed calls (WindowsIdentity::GetCurrent, .User, IsInRole) with no check inside them.
+            # Each reads the caller's spent check right before every native call; spent (or no check) reads nothing: UserSid and PrivilegeNames answer null, AdminMember -1.
+            '[DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);',
+            '[DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();',
+            '[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ConvertSidToStringSidW(IntPtr sid, out IntPtr text);',
+            '[DllImport("kernel32.dll")] private static extern IntPtr LocalFree(IntPtr h);',
+            '[DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CreateWellKnownSid(int type, IntPtr domain, IntPtr sid, ref int size);',
+            '[DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CheckTokenMembership(IntPtr token, IntPtr sid, [MarshalAs(UnmanagedType.Bool)] out bool member);',
+            'private static IntPtr OwnToken(Func<bool> spent) {',
+            '    IntPtr t;',
+            '    if (spent == null || spent()) { return IntPtr.Zero; }',
+            '    if (!OpenProcessToken(GetCurrentProcess(), 8u, out t)) { return IntPtr.Zero; }',
+            '    return t;',
+            '}',
+            'public static string UserSid(Func<bool> spent) {',
+            '    IntPtr token = OwnToken(spent);',
+            '    if (token == IntPtr.Zero) { return null; }',
+            '    try {',
+            '        int need = 0;',
+            '        if (spent()) { return null; }',
+            '        GetTokenInformation(token, 1, IntPtr.Zero, 0, out need);',
+            '        if (need < 8 || need > 65536) { return null; }',
+            '        IntPtr buf = Marshal.AllocHGlobal(need);',
+            '        try {',
+            '            int got = 0;',
+            '            if (spent()) { return null; }',
+            '            if (!GetTokenInformation(token, 1, buf, need, out got)) { return null; }',
+            '            IntPtr text;',
+            '            if (spent()) { return null; }',
+            '            if (!ConvertSidToStringSidW(Marshal.ReadIntPtr(buf, 0), out text)) { return null; }',
+            '            try { return Marshal.PtrToStringUni(text); } finally { LocalFree(text); }',
+            '        } finally { Marshal.FreeHGlobal(buf); }',
+            '    } finally { CloseHandle(token); }',
+            '}',
+            'public static int AdminMember(Func<bool> spent) {',
+            '    if (spent == null || spent()) { return -1; }',
+            '    int size = 68;',
+            '    IntPtr sid = Marshal.AllocHGlobal(size);',
+            '    try {',
+            '        if (!CreateWellKnownSid(26, IntPtr.Zero, sid, ref size)) { return -1; }',
+            '        bool member;',
+            '        if (spent()) { return -1; }',
+            '        if (!CheckTokenMembership(IntPtr.Zero, sid, out member)) { return -1; }',
+            '        return member ? 1 : 0;',
+            '    } finally { Marshal.FreeHGlobal(sid); }',
+            '}',
+            'public static string[] PrivilegeNames(Func<bool> spent) {',
+            '    IntPtr token = OwnToken(spent);',
+            '    if (token == IntPtr.Zero) { return null; }',
+            '    try { return Names(token, spent); } finally { CloseHandle(token); }',
             '}') -join "`n")
 }
 
@@ -5375,17 +5426,18 @@ function Open-AttrCudaProcessBaselinePins {
                     if ($null -ne $TokenFacts) { $factSid = $TokenFacts['sid']; $factAdmin = $TokenFacts['admin']; $factPrivs = $TokenFacts['privileges'] }
                 } elseif ($nativeLoaded) {
                     # r8 (adversary A2 siblings on e3b0392f): the token, its SID and its role are each a read of their own, so the bound is read before the token read and before the role read too
+                    # r11 (adversary pass 16 A1 on 036c12cb): the SID, the Administrators membership and the privileges are read by the pin native (UserSid, AdminMember,
+                    # PrivilegeNames), which reads the same bound inside C# right before each native call (the managed GetCurrent, .User and IsInRole had no check inside them);
+                    # spent at any of them: the fact reads nothing ($null), so the token stays unknown
                     if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
-                    $tokenId = [Security.Principal.WindowsIdentity]::GetCurrent()
-                    # r8 (adversary A1 on d90e6920): .User is a token read of its own (GetTokenInformation), so the bound is read again after the token is acquired and before it
+                    $factSid = [AttrCudaWin32.ProcessPinNative5]::UserSid([Func[bool]]$pinBudgetSpent)
                     if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
-                    $factSid = [string]$tokenId.User.Value
-                    if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
-                    $factAdmin = [bool]([Security.Principal.WindowsPrincipal]::new($tokenId)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+                    $adminRead = [AttrCudaWin32.ProcessPinNative5]::AdminMember([Func[bool]]$pinBudgetSpent)
+                    $factAdmin = $(if ($adminRead -eq 1) { $true } elseif ($adminRead -eq 0) { $false } else { $null })
                     # r7 fix 2 (adversary A2 on cebea179): the privilege read is a new native read, so it starts only while the bound is not spent (spent: the token stays unknown, $null)
                     if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
                     # r8 (adversary A2 on e3b0392f): and Names reads the same bound before each of its own native reads and once at the end (spent at any of them: null, so the token stays unknown)
-                    $factPrivs = [AttrCudaWin32.ProcessPinNative5]::Names($tokenId.Token, [Func[bool]]$pinBudgetSpent)
+                    $factPrivs = [AttrCudaWin32.ProcessPinNative5]::PrivilegeNames([Func[bool]]$pinBudgetSpent)
                 }
                 # r4 (adversary A3 on b910eede): the names and the SID are compared character by character (a HashSet of strings is ordinal); -cnotcontains and -ceq skip ignorable characters
                 $benign = [System.Collections.Generic.HashSet[string]]::new([string[]]@('SeChangeNotifyPrivilege', 'SeShutdownPrivilege', 'SeUndockPrivilege', 'SeIncreaseWorkingSetPrivilege', 'SeTimeZonePrivilege'))
