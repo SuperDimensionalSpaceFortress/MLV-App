@@ -1257,5 +1257,158 @@ class PartJobStructureTests(unittest.TestCase):
         self.assertEqual(_part_job_fingerprint(commented), _part_job_fingerprint(self.part_job))
 
 
+# CI-ORACLE-PART-SEEDS-HEAD-SKEW-1: on pull_request the part job runs the merge ref's workflow against a
+# checkout of the PR head (EXPECTED_ROUTE_HEAD), so a head older than #1004 (5373a3de, 3 parts -> 5) reads
+# a 3-entry seed table under `$partCount = 5`. PR 999 run 47540902733 job 145741214778 and PR 1016 run
+# 47540713892 threw "pipeline part seeds must have one entry per part (seeds=3 parts=5)". A table with
+# fewer seeds than parts (at least one) is extended with its last seed, the rule #1004 itself applied
+# (parts 4 and 5 carry what part 3 carries), so that 3-entry table prices exactly the 5-entry one.
+FIVE_PARTS_COMMIT = "5373a3dee72d0fa234d365b6ce7b3da3de3212d6"
+SEEDS_BEFORE_FIVE_PARTS = [847515, 622750, 379445]  # FIVE_PARTS_COMMIT^:tools/testing/pipeline_test_weights.json
+
+
+def _seed_read_code(part_job: str) -> str:
+    """The pipeline step's top-level run lines from `$weightTable = ` up to `$defaultTestMillis = `: the seed read."""
+    lines = _ps_lines(part_job)
+    _first, run, last = _step_span(lines)
+    body = [line[10:] for line in lines[run + 1 : last + 1] if line.startswith("          ")]
+    start = next(i for i, line in enumerate(body) if line.startswith("$weightTable = "))
+    end = next(i for i, line in enumerate(body) if line.startswith("$defaultTestMillis = "))
+    return "\n".join(body[start:end])
+
+
+def _table_text(seeds: object, drop_seeds: bool = False) -> str:
+    """The live weight table with its partSeedMillis replaced (or removed), as JSON text."""
+    table = json.loads(plan.WEIGHTS_PATH.read_text(encoding="utf-8"))
+    if drop_seeds:
+        del table["partSeedMillis"]
+    else:
+        table["partSeedMillis"] = seeds
+    return json.dumps(table, indent=1)
+
+
+def _pre_split_bytes() -> str | None:
+    """The exact weight table one commit before #1004, or None when the history is not available."""
+    git = shutil.which("git")
+    if not git:
+        return None
+    result = subprocess.run(
+        [git, "-C", str(plan.REPO_ROOT), "show", f"{FIVE_PARTS_COMMIT}^:tools/testing/pipeline_test_weights.json"],
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    return result.stdout if result.returncode == 0 else None
+
+
+class PartSeedHeadSkewTests(unittest.TestCase):
+    """An older head's seed table does not fail the part plan; the plan's checks for the current shape stay."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.part_job = _workflow_job(_read_workflow(), "windows-product-oracles-part")
+        cls.part_count = int(re.findall(r"(?m)^\s*\$partCount = (\d+)$", cls.part_job)[0])
+        cls.weights = plan.load_weights()
+        cls.shards = plan.build_shards(plan.discover_test_names(), _tests_per_shard(cls.part_job), _solo_pattern(cls.part_job))
+
+    def test_a_three_seed_table_is_padded_with_its_last_seed_and_prices_the_five_part_plan(self) -> None:
+        self.assertEqual(self.part_count, 5)
+        self.assertEqual(self.weights["partSeedMillis"], SEEDS_BEFORE_FIVE_PARTS + [SEEDS_BEFORE_FIVE_PARTS[-1]] * 2)
+        older = plan.load_weights_from_text(_table_text(SEEDS_BEFORE_FIVE_PARTS))
+        self.assertEqual(plan.part_seeds(older, self.part_count), self.weights["partSeedMillis"])
+        self.assertEqual(
+            plan.assign_parts(self.shards, older, self.part_count),
+            plan.assign_parts(self.shards, self.weights, self.part_count),
+        )
+
+    def test_the_exact_table_before_the_split_plans_like_the_current_one(self) -> None:
+        text = _pre_split_bytes()
+        if text is None:
+            self.skipTest(f"git history with {FIVE_PARTS_COMMIT}^ is not available")
+        older = plan.load_weights_from_text(text)
+        self.assertEqual(older["partSeedMillis"], SEEDS_BEFORE_FIVE_PARTS)
+        self.assertEqual(plan.part_seeds(older, self.part_count), self.weights["partSeedMillis"])
+        self.assertEqual(
+            plan.assign_parts(self.shards, older, self.part_count),
+            plan.assign_parts(self.shards, self.weights, self.part_count),
+        )
+
+    def test_a_table_with_no_seed_too_many_seeds_or_a_negative_seed_is_still_refused(self) -> None:
+        base = {"defaultTestMillis": 1, "testMillis": {}}
+        for seeds in ([], [1] * (self.part_count + 1), [1, -1, 3], [1, 2.5, 3], [1, True, 3], ["7"], 5, None):
+            with self.subTest(seeds=seeds), self.assertRaises(ValueError):
+                plan.part_seeds(dict(base, partSeedMillis=seeds), self.part_count)
+            with self.subTest(seeds=seeds, via="assign_parts"), self.assertRaises(ValueError):
+                plan.assign_parts(self.shards, dict(base, partSeedMillis=seeds), self.part_count)
+        for seeds in ([], [1, -1, 3]):
+            with self.subTest(seeds=seeds, via="load"), self.assertRaises(ValueError):
+                plan.load_weights_from_text(_table_text(seeds))
+        # The rows the five-part table already had keep their plan: a full table is used as it is.
+        self.assertEqual(plan.part_seeds(self.weights, self.part_count), self.weights["partSeedMillis"])
+        self.assertEqual(plan.part_seeds(dict(base, partSeedMillis=[7]), 3), [7, 7, 7])
+
+    @unittest.skipUnless(PWSH, "pwsh is required to run the workflow's seed read")
+    def test_the_workflow_seed_read_matches_the_mirror_on_every_row(self) -> None:
+        # Each row runs the workflow's own lines (from `$weightTable = ` up to `$defaultTestMillis = `) in
+        # pwsh over a weight table holding those seeds, and compares with plan.part_seeds.
+        rows: list[tuple[str, str]] = [
+            ("three seeds, the exact table before #1004", _pre_split_bytes() or _table_text(SEEDS_BEFORE_FIVE_PARTS)),
+            ("three seeds before CI-TESTS-WALL-TIME-1", _table_text([1010000, 630000, 330000])),
+            ("the live five seeds", plan.WEIGHTS_PATH.read_text(encoding="utf-8")),
+            ("one seed", _table_text([379445])),
+            ("four seeds", _table_text([4, 3, 2, 1])),
+            ("zero seeds", _table_text([])),
+            ("six seeds", _table_text([1, 2, 3, 4, 5, 6])),
+            ("a negative seed", _table_text([847515, -1, 379445])),
+            ("a fractional seed", _table_text([847515, 622750.5, 379445])),
+            ("a string seed", _table_text([847515, "622750", 379445])),
+            ("a boolean seed", _table_text([847515, True, 379445])),
+            ("a null seed", _table_text([847515, None, 379445])),
+            ("a nested list", _table_text([[847515, 622750, 379445]])),
+            ("a scalar, not a list", _table_text(379445)),
+            ("no partSeedMillis key", _table_text(None, drop_seeds=True)),
+        ]
+        script = (
+            "$code = [IO.File]::ReadAllText($args[0])\n"
+            "foreach ($dir in [IO.File]::ReadAllLines($args[1])) {\n"
+            "  Set-Location -LiteralPath $dir\n"
+            "  try {\n"
+            "    $out = @(& ([scriptblock]::Create(\"`$partCount = \" + $args[2] + \"`n\" + $code + \"`n'SEEDS ' + (`$partLoad -join ',')\")))\n"
+            "    'ACCEPT ' + ($out -join ' | ')\n"
+            "  } catch { 'REFUSE' }\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            dirs = []
+            for number, (_label, text) in enumerate(rows):
+                table = folder / f"row{number}" / "tools" / "testing" / "pipeline_test_weights.json"
+                table.parent.mkdir(parents=True)
+                table.write_text(text, encoding="utf-8")
+                dirs.append(str(folder / f"row{number}"))
+            (folder / "seed-read.txt").write_text(_seed_read_code(self.part_job), encoding="utf-8")
+            (folder / "dirs.txt").write_text("\n".join(dirs), encoding="utf-8")
+            (folder / "run.ps1").write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(folder / "run.ps1"),
+                 str(folder / "seed-read.txt"), str(folder / "dirs.txt"), str(self.part_count)],
+                capture_output=True, text=True, encoding="utf-8", timeout=240,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        verdicts = result.stdout.splitlines()
+        self.assertEqual(len(verdicts), len(rows), result.stdout[-2000:])
+        for (label, text), verdict in zip(rows, verdicts):
+            with self.subTest(row=label):
+                try:
+                    seeds = plan.part_seeds(json.loads(text), self.part_count)
+                except ValueError:
+                    self.assertEqual(verdict, "REFUSE")
+                    continue
+                given = len(json.loads(text)["partSeedMillis"])
+                padded = [f"pipeline part seeds padded seeds={given} parts={self.part_count}"] if given < self.part_count else []
+                expected = "ACCEPT " + " | ".join(padded + ["SEEDS " + ",".join(str(seed) for seed in seeds)])
+                self.assertEqual(verdict, expected)
+        accepted = [label for (label, _text), verdict in zip(rows, verdicts) if verdict.startswith("ACCEPT")]
+        self.assertEqual(accepted, [label for label, _text in rows[:5]])
+
+
 if __name__ == "__main__":
     unittest.main()
