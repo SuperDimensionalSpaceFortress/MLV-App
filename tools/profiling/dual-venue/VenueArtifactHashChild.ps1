@@ -1,0 +1,123 @@
+<#
+.SYNOPSIS
+VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r8 (hub ruling 2026-12-05T03:50Z, fallback (a)): the lease batch plan check's artifact hash, run as a CHILD PROCESS that
+Invoke-VenueArtifactHashChild (VenueChain.psm1) starts with explicit arguments, watches through this process's stdout and kills, with its whole tree, at its one deadline.
+.DESCRIPTION
+This process shares no memory with its waiter. Everything it says is one line on stdout, '<tick> <KIND> <payload>', where <tick> is
+[Diagnostics.Stopwatch]::GetTimestamp() (the machine-wide QueryPerformanceCounter the waiter reads too) taken when the event happened, written and flushed before the next
+operation starts:
+  READY                the child is up (the waiter's progress interval starts here, on the first file)
+  FILE <label> <name>  a file's hash starts
+  STEP lookup|open     the file's existence check or its open returned
+  READ <n>             a read of that file returned n bytes (0 = its end)
+  LINE <typed>         a typed result: MISSING:<label>:<name>, MISMATCH:<label>:<name>:<sha256>, NOTIME:<label>:<name>
+  HALT                 the child stopped itself: its last line is older than the deadline, or the end passed (no further lookup, open or read is issued)
+  FAIL <message>       the hash failed (an exception: a sharing violation, a share error)
+  END <n>              the hash finished; n = the number of LINE lines before it
+The waiter is the only judge, by the ticks; HALT is the child's own reading of the SAME integers (stallTicks, endTs), so it never contradicts the waiter.
+-ArtifactMinSec (minTicks) is checked with one counter read, the last thing before each file, lookup and open (floor = the item has a deadline: the three artifacts; the
+manifest re-read has none), as the in-process probe checks it.
+The request (-RequestB64: base64 of UTF-8 JSON) carries items [{label, name, path, sha, floor}], endTs, stallTicks and minTicks (counter ticks, integers), startDelayMs
+(-TestArtifactDelayMs) and the test-only seams chunkDelayMs, openLogPath, parkFile, parkNth, parkMs and parkLateMs (production passes 0 / '').
+#>
+param([Parameter(Mandatory)][string]$RequestB64)
+$ErrorActionPreference = 'Stop'
+$req = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RequestB64)) | ConvertFrom-Json
+$endTs = [long]$req.endTs
+$stallTicks = [long]$req.stallTicks
+$minTicks = [long]$req.minTicks
+$out = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), [Text.UTF8Encoding]::new($false))
+$out.NewLine = "`n"
+$out.AutoFlush = $true
+$script:last = [long]0
+$script:typedN = 0
+$script:parkSeen = 0
+
+function Say([string]$Kind, [string]$Payload = '') {
+    # the event's tick, then the line (flushed): the waiter judges the interval this line closes by this tick
+    $ts = [Diagnostics.Stopwatch]::GetTimestamp()
+    $out.WriteLine($(if ($Payload) { [string]$ts + ' ' + $Kind + ' ' + $Payload } else { [string]$ts + ' ' + $Kind }))
+    $script:last = $ts
+}
+
+function Line([string]$Typed) { Say 'LINE' $Typed; $script:typedN++ }
+
+function Check($Item, [bool]$Park, [bool]$Floor) {
+    # one check before an operation: 'go', 'halt' (the deadline or the end has passed: issue nothing more) or 'notime' (under -ArtifactMinSec left)
+    if ($Park -and [string]$req.parkFile -and [string]$Item.label -ceq [string]$req.parkFile) {
+        $script:parkSeen++
+        $nth = [int]$req.parkNth
+        if ($nth -lt 1) { $nth = 1 }
+        if ($script:parkSeen -eq $nth) {
+            if ([int]$req.parkMs -gt 0) { [Threading.Thread]::Sleep([int]$req.parkMs) }
+            if ([int]$req.parkLateMs -gt 0) { [Threading.Thread]::Sleep([int]$req.parkLateMs) }
+        }
+    }
+    # the ONE counter read of the check, its last statement before the operation
+    $now = [Diagnostics.Stopwatch]::GetTimestamp()
+    if ($now -gt $script:last + $stallTicks -or $now -gt $endTs) { return 'halt' }
+    if ($Floor -and $Item.floor -eq $true -and ($endTs - $now) -lt $minTicks) { return 'notime' }
+    'go'
+}
+
+function Log([string]$Text) { if ([string]$req.openLogPath) { [IO.File]::AppendAllText([string]$req.openLogPath, $Text + "`n") } }
+
+try {
+    Say 'READY'
+    if ([int]$req.startDelayMs -gt 0) { [Threading.Thread]::Sleep([int]$req.startDelayMs) }
+    foreach ($i in @($req.items)) {
+        $tag = [string]$i.label + ':' + [string]$i.name
+        # -ArtifactMinSec is the least EACH file's read may start with (r7 adversary A2)
+        $c = Check $i $false $true
+        if ($c -ceq 'halt') { Say 'HALT'; exit 0 }
+        if ($c -ceq 'notime') { Line ('NOTIME:' + $tag); break }
+        Say 'FILE' ([string]$i.label + ' ' + [string]$i.name)
+        $c = Check $i $true $true
+        if ($c -ceq 'halt') { Say 'HALT'; exit 0 }
+        if ($c -ceq 'notime') { Line ('NOTIME:' + $tag); break }
+        if (-not (Test-Path -LiteralPath ([string]$i.path) -PathType Leaf)) { Line ('MISSING:' + $tag); continue }
+        Say 'STEP' 'lookup'
+        # r8b adversary A1: the existence check can take the time too, so the minimum is checked again before the open
+        $c = Check $i $true $true
+        if ($c -ceq 'halt') { Say 'HALT'; exit 0 }
+        if ($c -ceq 'notime') { Line ('NOTIME:' + $tag); break }
+        $got = $null
+        # FileShare.Read, as the leg job hashes it (AttrCudaArtifacts.psm1 Get-Sha): a writer holding the file open fails this read as it would fail the leg
+        $fs = [IO.File]::Open([string]$i.path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $stop = $false
+        try {
+            Log ([string]$i.label)
+            Say 'STEP' 'open'
+            # r10 adversary A1: the open can take the time too (an SMB open), so the minimum is checked once more with the file open
+            $c = Check $i $false $true
+            if ($c -ceq 'halt') { Say 'HALT'; exit 0 }
+            if ($c -ceq 'notime') { Line ('NOTIME:' + $tag); $stop = $true }
+            else {
+                $sha = [Security.Cryptography.SHA256]::Create()
+                try {
+                    # streamed in 1 MiB reads (ComputeHash read 4 KiB at a time: one SMB round trip per 4 KiB of a large package zip); every read that returns is progress
+                    $buf = [byte[]]::new(1048576)
+                    while ($true) {
+                        $c = Check $i $true $false
+                        if ($c -ceq 'halt') { Say 'HALT'; exit 0 }
+                        Log ([string]$i.label + ':read')
+                        $n = $fs.Read($buf, 0, $buf.Length)
+                        Say 'READ' ([string]$n)
+                        if ($n -le 0) { break }
+                        [void]$sha.TransformBlock($buf, 0, $n, $null, 0)
+                        if ([int]$req.chunkDelayMs -gt 0) { [Threading.Thread]::Sleep([int]$req.chunkDelayMs) }
+                    }
+                    [void]$sha.TransformFinalBlock($buf, 0, 0)
+                    $got = ([BitConverter]::ToString($sha.Hash) -replace '-', '').ToLowerInvariant()
+                } finally { $sha.Dispose() }
+            }
+        } finally { $fs.Dispose() }
+        if ($stop) { break }
+        if ($got -cne [string]$i.sha) { Line ('MISMATCH:' + $tag + ':' + $got) }
+    }
+    Say 'END' ([string]$script:typedN)
+    exit 0
+} catch {
+    try { Say 'FAIL' (([string]$_.Exception.Message) -replace '[\r\n]+', ' ') } catch { }
+    exit 1
+}
