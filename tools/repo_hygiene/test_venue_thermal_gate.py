@@ -1299,6 +1299,28 @@ class ThermalGateRunnerTests(unittest.TestCase):
                            capture_output=True, text=True, timeout=300, env=e)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_virtual_thermal_clock_r6_adversary_a8d993fa_a1_a2_the_callers_default_parameter_values_never_reach_the_pre_declaration_pass(self) -> None:
+        # adversary-a8d993fa.json A1, A2 (pass 10): the r6 pass first read the names through Sort-Object and removed the copy with Remove-Item, so a caller's $PSDefaultParameterValues
+        # cut the name list to one (Sort-Object:Top = 1) or made the removal a dry run (Remove-Item:WhatIf): the collision skipped its refusal or its removal and the declaration threw.
+        # The pass now calls no cmdlet. Each run here ends on an early usage stop (-ClaimRenewSec over half of -ClaimTtlSec, Stop-Usage), so no timing is involved.
+        hostile = "$PSDefaultParameterValues['Sort-Object:Top'] = 1; $PSDefaultParameterValues['Remove-Item:WhatIf'] = $true; $PSDefaultParameterValues['Get-Item:ErrorAction'] = 'Stop'; "
+        args, e = self.batch_cmd([self.specs[0]], "-ClaimTtlSec", "3600", "-ClaimRenewSec", "3000")
+        i = args.index("-File")
+        call = "& '" + args[i + 1].replace("'", "''") + "' " + _ps_args(args[i + 2:]) + "; $code = $LASTEXITCODE; [Console]::Out.WriteLine('CALLER_AFTER ' + (Stop-Usage)); exit $code"
+        for name, pins, want in (
+                ("constant", "Set-Item Function:\\Wait-ThermalSleep -Value { } -Options Constant,AllScope; Set-Item Function:\\Set-Stop -Value { } -Options Constant,AllScope; "
+                             "Set-Item Function:\\Stop-Usage -Value { 'CALLER-STOP-USAGE' } -Options ReadOnly,AllScope; ",
+                 "BATCH_USAGE CALLER_FUNCTION_CONSTANT names=Set-Stop,Wait-ThermalSleep"),
+                ("readonly", "Set-Item Function:\\Stop-Usage -Value { 'CALLER-STOP-USAGE' } -Options ReadOnly,AllScope; ",
+                 "BATCH_USAGE -ClaimRenewSec 3000 is over half of -ClaimTtlSec 3600")):
+            with self.subTest(name):
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", hostile + pins + call], capture_output=True, text=True, timeout=300, env=e)
+                self.assertNotIn("Cannot write to function", r.stdout + r.stderr)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(want, r.stderr)
+                self.assertIn("CALLER_AFTER CALLER-STOP-USAGE", r.stdout, "the caller's own function is left as it was")
+                self.assertEqual(self.kinds(), [], "nothing was opened, probed or run")
+
     def test_virtual_thermal_clock_r5_adversary_0a28b1a8_a1_a_parent_clock_file_never_reaches_a_real_clock_case(self) -> None:
         # adversary-0a28b1a8.json A1: the case's child environment started from os.environ, so a FAKE_THERMAL_CLOCK_FILE the PARENT carried (another fixture's clock, a shell that
         # exported one) reached every real-clock case: its fake probe advanced that other clock instead of sleeping. The virtual clock belongs to the mirror fixture that names it.

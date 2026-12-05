@@ -302,13 +302,20 @@ $ThermalDispatchGraceSec = 1
 # and a ReadOnly or Constant copy made this runner's own `function <name>` declaration throw (Cannot write to function) under Stop, before any batch catch. So, before the first
 # declaration, every function name this script declares (its own AST, at any depth) is checked once: a ReadOnly AllScope copy is removed from THIS scope only (the caller keeps its
 # function), and a Constant AllScope one, which no declaration can replace, is the typed refusal below (exit 2). A function that is not AllScope is shadowed by the declaration as usual
-# and is never touched (Remove-Item would reach the caller's own). `pwsh -File` (the documented call) starts a fresh process and meets neither.
-$runnerFnConstant = @()
-foreach ($runnerFnName in @($MyInvocation.MyCommand.ScriptBlock.Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name } | Sort-Object -Unique)) {
-    $runnerFnItem = Get-Item -LiteralPath "Function:\$runnerFnName" -ErrorAction Ignore
-    if ($null -eq $runnerFnItem -or -not ($runnerFnItem.Options -band [System.Management.Automation.ScopedItemOptions]::AllScope)) { continue }
-    if ($runnerFnItem.Options -band [System.Management.Automation.ScopedItemOptions]::Constant) { $runnerFnConstant += $runnerFnName }
-    elseif ($runnerFnItem.Options -band [System.Management.Automation.ScopedItemOptions]::ReadOnly) { Remove-Item -LiteralPath "Function:\$runnerFnName" -Force }
+# and is never touched (a removal would reach the caller's own). `pwsh -File` (the documented call) starts a fresh process and meets neither.
+# adversary-a8d993fa.json A1, A2: this pass calls NO cmdlet, so nothing of the caller's ($PSDefaultParameterValues such as Sort-Object:Top or Remove-Item:WhatIf, an alias, a function)
+# can change it: the names come from the AST into a set, and the item is read and removed through the engine's provider API ($ExecutionContext.SessionState.InvokeProvider.Item).
+$runnerFnItems = $ExecutionContext.SessionState.InvokeProvider.Item
+$runnerFnNames = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($runnerFnAst in $MyInvocation.MyCommand.ScriptBlock.Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { [void]$runnerFnNames.Add($runnerFnAst.Name) }
+$runnerFnConstant = [System.Collections.Generic.List[string]]::new()
+foreach ($runnerFnName in $runnerFnNames) {
+    $runnerFnPath = [string[]]@("Function:\$runnerFnName")
+    if (-not $runnerFnItems.Exists($runnerFnPath[0], $false, $true)) { continue }
+    $runnerFnOptions = $runnerFnItems.Get($runnerFnPath, $false, $true)[0].Options
+    if (-not ($runnerFnOptions -band [System.Management.Automation.ScopedItemOptions]::AllScope)) { continue }
+    if ($runnerFnOptions -band [System.Management.Automation.ScopedItemOptions]::Constant) { $runnerFnConstant.Add($runnerFnName) }
+    elseif ($runnerFnOptions -band [System.Management.Automation.ScopedItemOptions]::ReadOnly) { $runnerFnItems.Remove($runnerFnPath, $false, $true, $true) }
 }
 if ($runnerFnConstant.Count -gt 0) {
     [Console]::Error.WriteLine("BATCH_USAGE CALLER_FUNCTION_CONSTANT names=$($runnerFnConstant -join ',') (a caller's Constant AllScope function holds a name this runner declares; run it with pwsh -NoProfile -File)")
