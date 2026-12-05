@@ -1916,7 +1916,7 @@ double firstIneffectiveResyncMs( const Controller &c, double fromMs, double toMs
     return std::numeric_limits<double>::infinity();
 }
 
-enum class ResyncOrder { Applied, Landed, Failed, SupersededBySeek, Withdrawn, BarrierTimedOut, Stopped };
+enum class ResyncOrder { Applied, Landed, Failed, SupersededBySeek, SupersededButLanded, Withdrawn, BarrierTimedOut, Stopped };
 
 const char *resyncOrderName( ResyncOrder o )
 {
@@ -1926,6 +1926,7 @@ const char *resyncOrderName( ResyncOrder o )
     case ResyncOrder::Landed: return "landed";
     case ResyncOrder::Failed: return "failed (NotLanded)";
     case ResyncOrder::SupersededBySeek: return "superseded by a seek";
+    case ResyncOrder::SupersededButLanded: return "superseded by a seek, its own ticket still landed";
     case ResyncOrder::Withdrawn: return "withdrawn";
     case ResyncOrder::BarrierTimedOut: return "barrier timed out";
     case ResyncOrder::Stopped: return "stopped (clearAnchor)";
@@ -1942,10 +1943,14 @@ void driveResyncOrder( Controller &c, ResyncOrder o, std::uint64_t token, double
     case ResyncOrder::Applied: break;                                                   // its ticket is still pending
     case ResyncOrder::Landed: c.landResync( token, s ); break;                          // the settle saw it land at s
     case ResyncOrder::Failed: c.refundResync( token ); c.refundResync( token ); c.landResync( token, s ); break;
-    case ResyncOrder::SupersededBySeek:                                                 // the seek's ordinary sync, applied at s
-        c.anchor( reanchorFrame, s );
-        c.refundPendingResyncs();
-        c.refundPendingResyncs();
+    case ResyncOrder::SupersededBySeek:   // the seek's ordinary sync, applied at s, refunds nothing; the resync's ticket was dropped
+        c.anchor( reanchorFrame, s );     // (NotLanded): the settle refunds it
+        c.refundResync( token );
+        c.refundResync( token );
+        c.landResync( token, s );
+        break;
+    case ResyncOrder::SupersededButLanded:   // pass 16 A1: the seek's sync is applied while the resync's ticket is pending, and
+        c.anchor( reanchorFrame, s );        // the worker still runs it and opens the gate: it happened, so it stays booked
         c.landResync( token, s );
         break;
     case ResyncOrder::Withdrawn: break;                                                 // never applied: no anchor, no booking
@@ -1979,13 +1984,15 @@ TEST( PlaybackAvSyncPolicy, R6G8_EveryResyncOrderAgainstEveryRateLimit )
     const double inf = std::numeric_limits<double>::infinity();
     const Eligibility e = allEligible();
     const ResyncOrder orders[] = { ResyncOrder::Applied, ResyncOrder::Landed, ResyncOrder::Failed, ResyncOrder::SupersededBySeek,
-                                   ResyncOrder::Withdrawn, ResyncOrder::BarrierTimedOut, ResyncOrder::Stopped };
+                                   ResyncOrder::SupersededButLanded, ResyncOrder::Withdrawn, ResyncOrder::BarrierTimedOut,
+                                   ResyncOrder::Stopped };
     struct Expect { ResyncOrder order; double interval; double storm; double ineffective; };
     const Expect table[] = {
         { ResyncOrder::Applied,          inf,    inf,    inf },
         { ResyncOrder::Landed,           3500.0, 3100.0, 6000.0 },
         { ResyncOrder::Failed,           3000.0, 2400.0, 2600.0 },
         { ResyncOrder::SupersededBySeek, 3000.0, 2400.0, 2700.0 },   // the seek's fresh anchor at 2000: its first tick has no drift
+        { ResyncOrder::SupersededButLanded, 3500.0, 3100.0, 6000.0 },   // pass 16 A1: booked from its landing, like Landed
         { ResyncOrder::Withdrawn,        3000.0, 2400.0, 2200.0 },
         { ResyncOrder::BarrierTimedOut,  3000.0, 2400.0, 2600.0 },
         { ResyncOrder::Stopped,          3000.0, 2400.0, 2700.0 },   // the fresh Play's anchor at 2000: likewise
@@ -2049,7 +2056,7 @@ TEST( PlaybackAvSyncPolicy, R6G8_EveryResyncOrderAgainstEveryRateLimit )
             driveResyncOrder( twin, row.order, 0, 2000.0, 0 );
             const double got = firstIneffectiveResyncMs( c, 2000.0, 9000.0 );
             AV_CHECK( got == row.ineffective, name + " ineffective: first allowed at " + fmt( got ) + ", expected " + fmt( row.ineffective ) );
-            if( row.order != ResyncOrder::Applied && row.order != ResyncOrder::Landed )
+            if( row.order != ResyncOrder::Applied && row.order != ResyncOrder::Landed && row.order != ResyncOrder::SupersededButLanded )
             {
                 const double never = firstIneffectiveResyncMs( twin, 2000.0, 9000.0 );
                 AV_CHECK( got == never, name + " ineffective: refunded leaves no trace: " + fmt( got ) + " vs never booked " + fmt( never ) );
@@ -2071,7 +2078,9 @@ TEST( PlaybackAvSyncPolicy, R6G8_EveryResyncOrderAgainstEveryRateLimit )
     AV_CHECK( settle.contains( QStringLiteral( "else m_avSync.refundResync( booking->token );" ) ), "failed: refunded at the settle" );
     AV_CHECK( source.contains( QStringLiteral( "m_avSyncResyncAwaitBookings.push_back( { m_avSyncResyncAwaitTickets.back(), m_avSync.bookAppliedResync( m_avSyncResyncCause, syncAnchorMs ) } );" ) ),
               "applied: booked at the apply" );
-    AV_CHECK( source.contains( QStringLiteral( "else m_avSync.refundPendingResyncs();" ) ), "superseded: a seek's sync refunds the one in flight" );
+    // fix iteration 1 (pass 16 A1 on 80f4a523): a seek's sync refunds nothing; the superseded resync's own outcome decides (the
+    // settle: Landed re-stamps it, NotLanded refunds it), since a ticket read Pending at the seek can still open the gate
+    AV_CHECK( !source.contains( QStringLiteral( "refundPendingResyncs" ) ), "superseded: never refunded at the seek's apply" );
     AV_CHECK( source.contains( QStringLiteral( "if( avSyncBarrierPassed ) settleAvSyncResyncAwait();\n    else refundAvSyncResyncBookings();" ) ),
               "barrier timed out: refunded" );
     const QString abandon = bodyBetween( source, QStringLiteral( "void MainWindow::abandonAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
