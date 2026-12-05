@@ -3989,7 +3989,9 @@ static int getMlvRawFrameUint16Direct(mlvObject_t * video, uint64_t frameIndex, 
                     const int status = getMlvRawFrameUint16DirectStatus(video, frameIndex, unpackedFrame);
                     if (status == MLV_RAW_DECODE_DATA_FAILURE)
                     {
-                        __atomic_store_n(h, (uint8_t)MLV_FRAME_HEALTH_UNKNOWN, __ATOMIC_RELEASE);
+                        /* r2 G1: straight from PROBING to BAD (mlvMarkFrameBad's exchange counts it once). Storing
+                         * UNKNOWN first let a waiting reader claim the frame in between and decode it a second time,
+                         * and count it a second time. */
                         mlvMarkFrameBad(video, frameIndex);
                     }
                     else
