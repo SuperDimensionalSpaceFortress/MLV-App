@@ -623,6 +623,67 @@ TEST(CorruptFramePlayback, R2_A1_DamagedSpanHoldsTheIntactFrame)
     mlvResetRawUint16DecodeCountsForTesting( 0 );
 }
 
+// r4 (CoS G7 b): time to first frame on the DRAW path's redraw route, measured against the real reader and the real
+// full render (getMlvProcessedFrame8Scaled, the call drawFrame makes on its CPU route). The fixture has 16 frames, so
+// the longest span it holds is 14 (C1 on 1..14, intact frame 0, request 14, a fresh registry: the first visit). Each
+// redraw step is BadFramePlaybackPolicy::nextBadFrameRedraw, the helper drawFrame calls. The row asserts counts only
+// (15 renders, 14 redraws, intact frame 0 shown, 14 frames BAD); the times are printed for the PR, with the per-step
+// cost times 300 as the projection for a 300-frame span (the console row R4_G7 covers spans of 300 by count).
+TEST(CorruptFramePlayback, R4_G7_DrawPathRedrawAcrossADamagedSpanMeasured)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    std::vector<uint64_t> span;
+    for( uint64_t i = 1; i <= 14; ++i ) span.push_back( i );
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE( openDamaged( &fixture, ws.buildMany( Damage::C1_SoiOverwritten, span, "C1_span_g7" ) ) );
+    mlvObject_t *video = fixture.video();
+    mlvCancelPreviewPrefetch( video );
+    const uint64_t frames = getMlvFrames( video );
+    ASSERT_EQ( (uint64_t)16, frames );
+    std::vector<uint8_t> out( (size_t)fixture.width() * (size_t)fixture.height() * 3u );
+    auto start = std::chrono::steady_clock::now();
+    getMlvProcessedFrame8Scaled( video, 15, out.data(), 2, 1 );   // a clean full render, for scale
+    const double cleanMs = msSince( start );
+
+    ASSERT_EQ( 0, mlvFrameHealthInit( video ) );
+    const int64_t requested = 14;
+    const auto resolve = [video, requested]() -> int64_t
+    {
+        return BadFramePlaybackPolicy::sourceFrameFor( requested,
+                                                       mlvResolveDisplayFrame( video, (uint64_t)requested ) );
+    };
+    const auto isKnownBad = [video]( int64_t f ) -> bool { return mlvFrameIsKnownBad( video, (uint64_t)f ) != 0; };
+    int64_t rendered = resolve();
+    int64_t redraws = 0;
+    int renders = 0;
+    double worstRenderMs = 0.0;
+    const auto firstFrameStart = std::chrono::steady_clock::now();
+    for( ;; )
+    {
+        ++renders;
+        start = std::chrono::steady_clock::now();
+        getMlvProcessedFrame8Scaled( video, (uint64_t)rendered, out.data(), 2, 1 );
+        const double ms = msSince( start );
+        if( ms > worstRenderMs ) worstRenderMs = ms;
+        int64_t next = -1;
+        if( !BadFramePlaybackPolicy::nextBadFrameRedraw( &redraws, frames, rendered, isKnownBad, resolve, &next ) ) break;
+        rendered = next;
+    }
+    const double firstFrameMs = msSince( firstFrameStart );
+    const double perStepMs = renders > 0 ? firstFrameMs / renders : 0.0;
+    std::fprintf( stderr, "R4 G7 draw path: span=14 renders=%d redraws=%lld shown=%lld time_to_first_frame=%.1f ms "
+                          "per_render_mean=%.2f ms worst_render=%.2f ms clean_render=%.2f ms "
+                          "projected_300_span=%.0f ms (300 x per_render_mean)\n",
+                  renders, (long long)redraws, (long long)rendered, firstFrameMs, perStepMs, worstRenderMs, cleanMs,
+                  300.0 * perStepMs );
+    ASSERT_EQ( 15, renders );
+    ASSERT_EQ( (int64_t)14, redraws );
+    ASSERT_EQ( (int64_t)0, rendered );
+    ASSERT_EQ( (int64_t)14, mlvBadFrameCount( video ) );
+    ASSERT_EQ( 0, mlvFrameIsKnownBad( video, 0 ) );
+}
+
 // r2 = pass-2 A2: damaged headers on frames 0 and 2 (C5) keep intact frame 1, which sits before the first good VIDF the
 // walk had seen: it stays GOOD, at index 1, with the clean hash; only 0 and 2 are BAD.
 TEST(CorruptFramePlayback, R2_A2_IntactFrameBeforeTheFirstGoodVidfStaysGood)

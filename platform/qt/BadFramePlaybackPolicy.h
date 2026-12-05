@@ -63,6 +63,25 @@ inline int64_t heldFrameStepBound( uint64_t frames )
     return frames > static_cast<uint64_t>( INT64_MAX ) ? INT64_MAX : static_cast<int64_t>( frames );
 }
 
+// r4 (CoS G7): one step of RenderFrameThread::drawFrame's bad-frame redraw. drawFrame rendered `rendered`, the source it
+// resolved for the slot's request; when that render found the frame bad, the slot is re-resolved and rendered again.
+// A redraw is taken only while *redraws stays under heldFrameStepBound(frames) (the bound acquireHeldFrame takes, so
+// the two sites cannot drift apart), the rendered frame is known bad, and the re-resolution moved. True = render
+// *substituteOut next; *redraws has been counted. isKnownBad(f) is mlvFrameIsKnownBad; resolve() re-resolves the request.
+template <typename IsKnownBad, typename Resolve>
+inline bool nextBadFrameRedraw( int64_t *redraws, uint64_t frames, int64_t rendered, IsKnownBad isKnownBad,
+                                Resolve resolve, int64_t *substituteOut )
+{
+    (void)frames;   // RED: the r2 fixed cap, the mutation G7 describes; the GREEN commit takes heldFrameStepBound
+    if( !redraws || *redraws >= 64 ) return false;
+    if( !isKnownBad( rendered ) ) return false;
+    const int64_t substitute = resolve();
+    if( substitute == rendered ) return false;
+    ++*redraws;
+    if( substituteOut ) *substituteOut = substitute;
+    return true;
+}
+
 // Status-bar text for the bad-frame count; empty when the clip has none.
 inline QString skippedStatusText( uint64_t badCount )
 {

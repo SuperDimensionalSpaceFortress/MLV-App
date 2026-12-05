@@ -2,6 +2,12 @@
 // bad-frame policy (R10, platform/qt/BadFramePlaybackPolicy.h). The real-clip rows (R1/R3/R4/R6/R7/R8/R9) are in
 // tests/pipeline/test_corrupt_frame_playback.cpp, which can open a clip.
 #include "../common/minitest.h"
+#include "../common/repo_paths.h"
+
+#include <QFile>
+#include <QString>
+#include <QStringList>
+#include <QTextStream>
 
 extern "C" {
 #include "../../src/mlv/video_mlv.h"
@@ -289,8 +295,304 @@ TEST(CorruptFrameResilience, R3_A1_AcquireHeldFrameCrossesASpanLongerThanAnyFixe
         }
     }
     ASSERT_EQ( 0, failures );
-    // A clip of N frames never needs more than N steps (each step that continues marks one more frame bad), so the
-    // bound never cuts a real span short.
-    ASSERT_TRUE( heldFrameStepBound( 67 ) >= (int64_t)67 );
-    ASSERT_TRUE( heldFrameStepBound( 100000 ) >= (int64_t)100000 );
+}
+
+namespace
+{
+
+// RenderFrameThread::drawFrame's redraw loop, over the real registry: render the resolved source (render(f) marks f
+// bad when it is in the damage, as the core's decode does), then BadFramePlaybackPolicy::nextBadFrameRedraw decides
+// whether to redraw. Returns the frame finally shown; *renders counts every render, *redraws the redraws taken.
+template <typename Render>
+int64_t runDrawPathRedraw( mlvObject_t *v, uint64_t frames, int64_t requested, Render render, uint64_t *renders,
+                           int64_t *redraws )
+{
+    using namespace BadFramePlaybackPolicy;
+    const auto resolve = [v, requested]() -> int64_t
+    { return sourceFrameFor( requested, mlvResolveDisplayFrame( v, (uint64_t)requested ) ); };
+    const auto isKnownBad = [v]( int64_t f ) -> bool { return mlvFrameIsKnownBad( v, (uint64_t)f ) != 0; };
+    int64_t rendered = resolve();
+    *renders = 0;
+    *redraws = 0;
+    for( ;; )
+    {
+        ++*renders;
+        render( rendered );
+        int64_t next = -1;
+        if( !nextBadFrameRedraw( redraws, frames, rendered, isKnownBad, resolve, &next ) ) break;
+        rendered = next;
+    }
+    return rendered;
+}
+
+} // namespace
+
+// r4 (CoS G7 a): the DRAW path's redraw crosses a damaged span of any length, with the same generated spans and exact
+// oracle as R3_A1 (which drives the decode worker's acquireHeldFrame): the frame shown is the intact frame next to the
+// span, after exactly spanLen + 1 renders and spanLen redraws. A fixed cap of 64 (the r2 bound, and what drawFrame
+// would have if RenderFrameThread.cpp:5901-5904 went back to `badFrameRedraws < 64`) stops spans of 65 and longer.
+TEST(CorruptFrameResilience, R4_G7_DrawPathRedrawCrossesASpanLongerThan64)
+{
+    const uint64_t spanLens[] = { 1, 4, 63, 64, 65, 66, 127, 128, 129, 300 };
+    int failures = 0;
+    for( uint64_t spanLen : spanLens )
+    {
+        for( int leading = 0; leading <= 1; ++leading )
+        {
+            const uint64_t frames = spanLen + 2;
+            const uint64_t first = leading ? 0 : 1;
+            const uint64_t last = first + spanLen - 1;
+            const int64_t oracle = leading ? (int64_t)( last + 1 ) : (int64_t)( first - 1 );
+            auto video = makeRegistryVideo( frames );
+            ASSERT_EQ( 0, mlvFrameHealthInit( video.get() ) );
+            mlvObject_t *v = video.get();
+            const auto render = [v, first, last]( int64_t f )
+            {
+                if( (uint64_t)f >= first && (uint64_t)f <= last ) mlvMarkFrameBad( v, (uint64_t)f );
+            };
+            uint64_t renders = 0;
+            int64_t redraws = 0;
+            const int64_t shown = runDrawPathRedraw( v, frames, (int64_t)last, render, &renders, &redraws );
+            const bool rowOk = shown == oracle && renders == spanLen + 1 && redraws == (int64_t)spanLen
+                               && mlvBadFrameCount( v ) == (int64_t)spanLen && !mlvFrameIsKnownBad( v, (uint64_t)shown );
+            if( !rowOk )
+            {
+                ++failures;
+                std::fprintf( stderr, "R4 G7 draw span=%llu %s: shown=%lld oracle=%lld renders=%llu redraws=%lld "
+                                      "bad=%lld\n",
+                              (unsigned long long)spanLen, leading ? "leading" : "trailing", (long long)shown,
+                              (long long)oracle, (unsigned long long)renders, (long long)redraws,
+                              (long long)mlvBadFrameCount( v ) );
+            }
+            mlvFrameHealthFree( v );
+        }
+    }
+    ASSERT_EQ( 0, failures );
+}
+
+// r4 (CoS G7, bound sweep): the redraw bound IS heldFrameStepBound(frames) at every point, on both sides. A redraw
+// decision that always moves (a resolver that never settles, every frame known bad) is swept over clips of 0..300
+// frames: it takes exactly `frames` redraws and frames + 1 renders, never more (the bound holds) and never fewer
+// (the bound is not a smaller fixed cap). A fixed cap of 64 fails every clip of 65 frames and longer.
+TEST(CorruptFrameResilience, R4_G7_RedrawBoundIsTheFrameCountAcrossASweep)
+{
+    using namespace BadFramePlaybackPolicy;
+    int failures = 0;
+    int points = 0;
+    for( uint64_t frames = 0; frames <= 300; ++frames )
+    {
+        ++points;
+        int64_t redraws = 0;
+        int64_t rendered = 1000000;
+        uint64_t renders = 1;   // the first render
+        int64_t next = -1;
+        while( nextBadFrameRedraw( &redraws, frames, rendered, []( int64_t ) { return true; },
+                                   [&rendered]() -> int64_t { return rendered - 1; }, &next ) )
+        {
+            rendered = next;
+            ++renders;
+            if( renders > frames + 10 ) break;   // a runaway is reported below, never looped forever
+        }
+        if( redraws != (int64_t)frames || renders != frames + 1 )
+        {
+            ++failures;
+            if( failures <= 8 )
+                std::fprintf( stderr, "R4 G7 sweep frames=%llu: redraws=%lld renders=%llu (want %llu / %llu)\n",
+                              (unsigned long long)frames, (long long)redraws, (unsigned long long)renders,
+                              (unsigned long long)frames, (unsigned long long)( frames + 1 ) );
+        }
+    }
+    std::fprintf( stderr, "R4 G7 sweep: %d of %d clip lengths (0..300) off the bound\n", failures, points );
+    ASSERT_EQ( 0, failures );
+    // A rendered frame that is not known bad, or a resolution that does not move, never redraws (and counts nothing).
+    int64_t redraws = 0;
+    int64_t next = -7;
+    ASSERT_FALSE( nextBadFrameRedraw( &redraws, 10, 3, []( int64_t ) { return false; }, []() -> int64_t { return 2; },
+                                      &next ) );
+    ASSERT_FALSE( nextBadFrameRedraw( &redraws, 10, 3, []( int64_t ) { return true; }, []() -> int64_t { return 3; },
+                                      &next ) );
+    ASSERT_EQ( (int64_t)0, redraws );
+    ASSERT_EQ( (int64_t)-7, next );
+}
+
+// r4 (CoS G8, replaces r3's `heldFrameStepBound(N) >= N` asserts): on a FULLY bad clip of N frames, from every request
+// position, the decode worker's acquireHeldFrame decodes at most N + 1 times and the draw path renders at most N + 1
+// times (each continuing step needs a frame newly marked BAD; the one extra is the fall-back to the request once every
+// frame is bad), and nothing is shown as decoded. Swept over N = 1..64 and N = 65, 128, 300, every request; the
+// scaling pin takes the worst count at n, 2n and 4n (75, 150, 300) for each input class: it is exactly n + 1 there.
+TEST(CorruptFrameResilience, R4_G8_FullyBadClipDecodesAtMostNPlusOne)
+{
+    using namespace BadFramePlaybackPolicy;
+    std::vector<uint64_t> sizes;
+    for( uint64_t n = 1; n <= 64; ++n ) sizes.push_back( n );
+    sizes.push_back( 65 );
+    sizes.push_back( 75 );
+    sizes.push_back( 128 );
+    sizes.push_back( 150 );
+    sizes.push_back( 300 );
+    int failures = 0;
+    uint64_t worstDecodeAt[3] = { 0, 0, 0 };   // worker, n = 75 / 150 / 300
+    uint64_t worstRenderAt[3] = { 0, 0, 0 };   // draw path
+    for( uint64_t n : sizes )
+    {
+        uint64_t worstDecodes = 0;
+        uint64_t worstRenders = 0;
+        for( uint64_t requested = 0; requested < n; ++requested )
+        {
+            auto video = makeRegistryVideo( n );
+            ASSERT_EQ( 0, mlvFrameHealthInit( video.get() ) );
+            mlvObject_t *v = video.get();
+            const auto resolve = [v]( int64_t r ) -> int64_t
+            { return sourceFrameFor( r, mlvResolveDisplayFrame( v, (uint64_t)r ) ); };
+            uint64_t decodes = 0;
+            const auto decodeNone = [&]( int64_t f ) -> bool
+            {
+                ++decodes;
+                mlvMarkFrameBad( v, (uint64_t)f );
+                return false;
+            };
+            int64_t source = -1;
+            const bool ok = acquireHeldFrame( (int64_t)requested, resolve, decodeNone, &source, heldFrameStepBound( n ) );
+            const bool workerOk = !ok && decodes <= n + 1 && mlvBadFrameCount( v ) == (int64_t)n;
+
+            ASSERT_EQ( 0, mlvFrameHealthInit( v ) );   // a fresh registry for the draw path's first visit
+            uint64_t renders = 0;
+            int64_t redraws = 0;
+            runDrawPathRedraw( v, n, (int64_t)requested, [v]( int64_t f ) { mlvMarkFrameBad( v, (uint64_t)f ); },
+                               &renders, &redraws );
+            const bool drawOk = renders <= n + 1 && mlvBadFrameCount( v ) == (int64_t)n;
+            if( !workerOk || !drawOk )
+            {
+                ++failures;
+                if( failures <= 8 )
+                    std::fprintf( stderr, "R4 G8 n=%llu request=%llu: ok=%d decodes=%llu renders=%llu bad=%lld\n",
+                                  (unsigned long long)n, (unsigned long long)requested, ok ? 1 : 0,
+                                  (unsigned long long)decodes, (unsigned long long)renders,
+                                  (long long)mlvBadFrameCount( v ) );
+            }
+            if( decodes > worstDecodes ) worstDecodes = decodes;
+            if( renders > worstRenders ) worstRenders = renders;
+            mlvFrameHealthFree( v );
+        }
+        const int at = n == 75 ? 0 : n == 150 ? 1 : n == 300 ? 2 : -1;
+        if( at >= 0 )
+        {
+            worstDecodeAt[at] = worstDecodes;
+            worstRenderAt[at] = worstRenders;
+        }
+    }
+    std::fprintf( stderr, "R4 G8 fully bad: %d failing rows; worst decodes n=75/150/300: %llu/%llu/%llu; worst renders: "
+                          "%llu/%llu/%llu\n",
+                  failures, (unsigned long long)worstDecodeAt[0], (unsigned long long)worstDecodeAt[1],
+                  (unsigned long long)worstDecodeAt[2], (unsigned long long)worstRenderAt[0],
+                  (unsigned long long)worstRenderAt[1], (unsigned long long)worstRenderAt[2] );
+    ASSERT_EQ( 0, failures );
+    // Scaling pin: linear, exactly n + 1 at n, 2n and 4n, for both sites.
+    ASSERT_EQ( (uint64_t)76, worstDecodeAt[0] );
+    ASSERT_EQ( (uint64_t)151, worstDecodeAt[1] );
+    ASSERT_EQ( (uint64_t)301, worstDecodeAt[2] );
+    ASSERT_EQ( (uint64_t)76, worstRenderAt[0] );
+    ASSERT_EQ( (uint64_t)151, worstRenderAt[1] );
+    ASSERT_EQ( (uint64_t)301, worstRenderAt[2] );
+}
+
+namespace
+{
+
+QString readRepoSource( const QString &relativePath )
+{
+    const QString path = repo_file_path( relativePath );
+    if( path.isEmpty() ) return QString();
+    QFile file( path );
+    if( !file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+    QTextStream stream( &file );
+    return stream.readAll();
+}
+
+// The pins that tie both bad-frame step sites of RenderFrameThread.cpp to BadFramePlaybackPolicy's one bound. Each
+// failure is one typed line; an empty list means both sites take heldFrameStepBound (the decode worker directly, the
+// draw path through nextBadFrameRedraw) and neither has a bound of its own.
+QStringList redrawSitePinFailures( const QString &src )
+{
+    QStringList failures;
+    if( src.isEmpty() ) return QStringList{ QStringLiteral( "source unreadable" ) };
+    // Site 1, the decode worker (RenderFrameThread.cpp:2299-2309).
+    if( src.count( QStringLiteral( "BadFramePlaybackPolicy::acquireHeldFrame(" ) ) != 1 )
+        failures << QStringLiteral( "decode worker: not exactly one acquireHeldFrame call" );
+    const int acq = src.indexOf( QStringLiteral( "BadFramePlaybackPolicy::acquireHeldFrame(" ) );
+    const int acqEnd = acq < 0 ? -1 : src.indexOf( QStringLiteral( "slot.rawImage16SourceFrame" ), acq );
+    if( acq < 0 || acqEnd < 0
+        || !src.mid( acq, acqEnd - acq ).contains( QStringLiteral(
+               "BadFramePlaybackPolicy::heldFrameStepBound( static_cast<uint64_t>( getMlvFrames( m_pMlvObject ) ) )" ) ) )
+        failures << QStringLiteral( "decode worker: the bound is not heldFrameStepBound(getMlvFrames)" );
+    // Site 2, the draw path (RenderFrameThread.cpp, the r1 A3 redraw before `goto bad_frame_redraw;`).
+    if( src.count( QStringLiteral( "goto bad_frame_redraw;" ) ) != 1 )
+        failures << QStringLiteral( "draw path: not exactly one goto bad_frame_redraw" );
+    const int jump = src.indexOf( QStringLiteral( "goto bad_frame_redraw;" ) );
+    const int windowStart = jump < 0 ? -1 : src.lastIndexOf( QStringLiteral( "r1 adversary A3" ), jump );
+    const QString window = windowStart < 0 ? QString() : src.mid( windowStart, jump - windowStart );
+    if( !window.contains( QStringLiteral( "BadFramePlaybackPolicy::nextBadFrameRedraw(" ) )
+        || !window.contains( QStringLiteral( "&badFrameRedraws" ) )
+        || !window.contains( QStringLiteral( "getMlvFrames( m_pMlvObject )" ) ) )
+        failures << QStringLiteral( "draw path: the redraw does not go through nextBadFrameRedraw(&badFrameRedraws, "
+                                    "getMlvFrames)" );
+    // Neither site may carry a bound or a count of its own.
+    const QStringList forbidden = { QStringLiteral( "badFrameRedraws <" ), QStringLiteral( "badFrameRedraws<" ),
+                                    QStringLiteral( "badFrameRedraws >" ), QStringLiteral( "++badFrameRedraws" ),
+                                    QStringLiteral( "badFrameRedraws++" ), QStringLiteral( "badFrameRedraws +=" ) };
+    for( const QString &f : forbidden )
+        if( src.contains( f ) ) failures << QStringLiteral( "own bound or count: `%1`" ).arg( f );
+    return failures;
+}
+
+} // namespace
+
+// r4 (CoS G7 a + the per-site mutation check): RenderFrameThread.cpp needs the GUI build (not in console_tests), so the
+// two sites are pinned in its source text. The pin passes on the real file and FAILS on each single-site mutation,
+// built in memory from the real file: the decode worker's bound replaced by 64; the draw path given its own
+// `badFrameRedraws < 64`; the draw path calling a helper other than nextBadFrameRedraw. The header side is behavioural:
+// R4_G7_DrawPathRedrawCrossesASpanLongerThan64 and R4_G7_RedrawBoundIsTheFrameCountAcrossASweep fail when
+// nextBadFrameRedraw's bound is a fixed 64 (the r4 RED commit), and R3_A1 fails when heldFrameStepBound returns 64.
+TEST(CorruptFrameResilience, R4_G7_BothRenderFrameThreadSitesTakeTheOneBound)
+{
+    const QString src = readRepoSource( QStringLiteral( "platform/qt/RenderFrameThread.cpp" ) );
+    ASSERT_FALSE( src.isEmpty() );
+    const QStringList real = redrawSitePinFailures( src );
+    for( const QString &f : real ) std::fprintf( stderr, "R4 G7 pin (real source): %s\n", f.toLocal8Bit().constData() );
+    ASSERT_EQ( 0, (int)real.size() );
+
+    struct Mutation
+    {
+        const char *name;
+        QString source;
+    };
+    std::vector<Mutation> mutations;
+    {
+        QString m = src;
+        m.replace( QStringLiteral(
+                       "BadFramePlaybackPolicy::heldFrameStepBound( static_cast<uint64_t>( getMlvFrames( m_pMlvObject ) ) ) );" ),
+                   QStringLiteral( "64 );" ) );
+        mutations.push_back( { "decode-worker-bound-64", m } );
+    }
+    {
+        QString m = src;
+        const int jump = m.indexOf( QStringLiteral( "goto bad_frame_redraw;" ) );
+        if( jump >= 0 ) m.insert( jump, QStringLiteral( "if( badFrameRedraws < 64 ) " ) );
+        mutations.push_back( { "draw-path-own-cap-64", m } );
+    }
+    {
+        QString m = src;
+        m.replace( QStringLiteral( "BadFramePlaybackPolicy::nextBadFrameRedraw(" ),
+                   QStringLiteral( "BadFramePlaybackPolicy::nextBadFrameRedrawFixed64(" ) );
+        mutations.push_back( { "draw-path-other-helper", m } );
+    }
+    int caught = 0;
+    for( const Mutation &mutation : mutations )
+    {
+        const bool changed = mutation.source != src;
+        const int n = (int)redrawSitePinFailures( mutation.source ).size();
+        std::fprintf( stderr, "R4 G7 mutation %s: changed=%d pin_failures=%d\n", mutation.name, changed ? 1 : 0, n );
+        if( changed && n > 0 ) ++caught;
+    }
+    ASSERT_EQ( (int)mutations.size(), caught );
 }
