@@ -244,7 +244,17 @@ function Get-VenueLegSpecReadBoundSec {
 }
 
 function ConvertTo-VenueNotAfterTicks($NotAfterUtc) {
-    if ($NotAfterUtc -is [datetime] -and $NotAfterUtc -lt [datetime]::MaxValue) { return [long]$NotAfterUtc.ToUniversalTime().Ticks }
+    # 0 = no absolute end ($null, or DateTime.MaxValue). r4 (adversary pass 6 advisory A10): any other value that is not a DateTime is read as a UTC time (invariant
+    # culture); one that cannot be read is an end already passed (1 tick: no read starts, TIMEOUT), never "no end" -- a value the caller meant as an end is never dropped.
+    if ($null -eq $NotAfterUtc) { return [long]0 }
+    $t = $NotAfterUtc
+    if ($t -isnot [datetime]) {
+        $p = [datetime]::MinValue
+        $styles = [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal
+        if (-not [datetime]::TryParse([string]$t, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$p)) { return [long]1 }
+        $t = $p
+    }
+    if ($t -lt [datetime]::MaxValue) { return [long][Math]::Max(1L, $t.ToUniversalTime().Ticks) }
     [long]0
 }
 

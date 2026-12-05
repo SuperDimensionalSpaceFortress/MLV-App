@@ -821,6 +821,21 @@ class VenueChainRunnerTests(unittest.TestCase):
         res = self.preflight(f"Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputDeepDirs @('{deep}') -BoundSec 30 | Select-Object state | ConvertTo-Json -Compress")
         self.assertEqual(res["state"], "OK")
 
+    def test_r4_p6_a10_a_not_after_that_is_not_a_datetime_is_never_no_end(self) -> None:
+        """adversary pass 6 advisory A10 (minor, a5eb9774): -NotAfterUtc is untyped and the converter mapped any non-DateTime (a string) to 0, which the native code reads as
+        NO absolute end, so a read or census whose end had passed ran and returned OK. A string is now read as a UTC time (invariant culture), and one that cannot be read is
+        an end already passed (TIMEOUT, no read), never no end."""
+        spec = self.case / "spec-a10.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        past, future = "2000-01-01T00:00:00Z", "2999-01-01T00:00:00Z"
+        res = self.preflight(
+            f"$o = [ordered]@{{}}; foreach ($n in @('{past}', 'not-a-time', '{future}')) {{ "
+            f"$o['read ' + $n] = (Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30 -NotAfterUtc $n).state; "
+            f"$o['census ' + $n] = (Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 30 -NotAfterUtc $n).state }}; "
+            f"$o['read null'] = (Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30 -NotAfterUtc $null).state; $o | ConvertTo-Json -Compress")
+        self.assertEqual(res, {f"read {past}": "TIMEOUT", f"census {past}": "TIMEOUT", "read not-a-time": "TIMEOUT", "census not-a-time": "TIMEOUT",
+                               f"read {future}": "OK", f"census {future}": "OK", "read null": "OK"})
+
     def test_r2_p2_a1_names_the_chain_never_writes_are_not_outputs(self) -> None:
         """r2 adversary pass 2 A1: every pattern applied to every folder, so a spec hard-linked to <RunDir>\\chain.log while -ChainLog is elsewhere, to <SheetCopyDir>\\gate.log, or to
         a sheet of a leg this plan does not run was refused, though the chain never writes those names."""
