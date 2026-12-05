@@ -2167,6 +2167,45 @@ TEST( PlaybackAvSyncPolicy, R6G8b_TheLandingDelaySweptAcrossEveryLimit )
     AV_CHECK( points == 61 * 2 + 25, "points=" + fmt( points ) );
 }
 
+/* R7P16A5 (r7, adversary pass 16 A5 on 80f4a523): 25 fps, a quick Pause and Play: 20 ms of old ring output and 10 ms of host
+ * latency ahead of the frame-100 handover at 1000 ms (audible from 1030), the timed unmute due at 1032, but the audio event loop
+ * runs it only at 1160. A tick at 1120 ms reads the anchor's clock 120 ms ahead of the picture while the sink is still muted:
+ * nothing is heard, so no check measures it (no catch-up, no measured present, a pending resync withdrawn) until the audio thread
+ * publishes the unmute (Eligibility::sinkMuted). Siblings: the tick (MainWindow.cpp:13746), the present (:21999) and the
+ * consumer's withdraw (:22027) all read playbackAvSyncEligibility(), which carries it. */
+TEST( PlaybackAvSyncPolicy, R7P16A5_AStillMutedSinkIsNoClock )
+{
+    const double fps = 25.0;
+    Eligibility e = allEligible();
+    e.audibleFromMs = 1030.0;
+    e.sinkMuted = true;
+    {
+        Controller c;
+        c.anchor( 100, 1000.0 );
+        AV_CHECK( c.onTick( e, 100.0, 1120.0, fps ).action == Action::None, "a muted sink's clock caught the video up" );
+        AV_CHECK( c.takeCatchUpFrames() == 0.0, "a catch-up queued on a muted clock" );
+        const Decision p = c.onPresent( e, 100, 100.0, 1120.0, fps );
+        AV_CHECK( p.action == Action::None && p.thresholdMs < playback_av_sync::kMinThresholdMs, "a present measured a muted clock" );
+        AV_CHECK( !c.resyncStillWanted( Cause::Ineffective, e, 100, 1120.0, fps ), "a resync kept on a muted clock" );
+    }
+    {
+        Controller c;   // the control: the unmute ran; the same tick catches up
+        c.anchor( 100, 1000.0 );
+        e.sinkMuted = false;
+        AV_CHECK( c.onTick( e, 100.0, 1120.0, fps ).action == Action::CatchUpVideo, "the unmuted clock did not catch up" );
+        AV_CHECK( c.resyncStillWanted( Cause::Ineffective, e, 100, 1120.0, fps ), "the unmuted clock withdrew the resync" );
+    }
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    const QString elig = bodyBetween( source, QStringLiteral( "playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( elig.contains( QStringLiteral( "e.sinkMuted = m_pAudioPlayback->sinkMuted();" ) ), "the eligibility reads the sink's mute" );
+    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
+    const QString silence = bodyBetween( audio, QStringLiteral( "    void silence() override" ), QStringLiteral( "\n    }\n" ) );
+    AV_CHECK( silence.contains( QStringLiteral( "setMuted( true );" ) ), "a stop publishes the mute" );
+    const QString before = bodyBetween( audio, QStringLiteral( "    void beforeHandOver( double queuedMs ) override" ), QStringLiteral( "    void handOver( double contentMs ) override" ) );
+    AV_CHECK( before.count( QStringLiteral( "setMuted( false );" ) ) == 2, "the timed and the immediate unmute publish it" );
+    AV_CHECK( !audio.contains( QStringLiteral( "m_muted = " ) ), "every mute change goes through setMuted" );
+}
+
 /* R6P16A3 (r6 fix iteration 2, adversary pass 16 A3 on 80f4a523): the startup receipt of one Play keeps its FIRST audio start.
  * Play on frame 0, Drop Frame toggled off and back on mid-Play (the audio restarts on frame 75), then Pause: the session's
  * audio_start line must still report sync_frame=0. The Drop Frame handler restarts the audio exactly as Play does, but it never
