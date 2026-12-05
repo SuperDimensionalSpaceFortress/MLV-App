@@ -2486,3 +2486,104 @@ TEST(PlaybackSlipHistogram, R2ARebaseLandingOnItsFrameKeepsTheFirstPresentsJumpF
     ASSERT_EQ( 2LL, t.slipsTotal );
     ASSERT_EQ( 4, t.startupCatchupFrames );
 }
+
+// PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5 (r4 adversary pass 10 A1, the pass's own input): frame 0 adopts a staged
+// window pair and succeeds (total 8, parts [1,2,0,4,0,0.5,0.5]); frame 1 keeps the pair, fails after sampling and shows
+// nothing (total 0, parts [0.5,1,0,1,0,0.25,0.25]); frame 2 allocates a fresh pair (total 70, parts [2,3,0,0,0,64,1]).
+// An allocation is never startup: frame 2 is steady (startup 0, steady 1, steady max 70 on frame 2).
+static playback_slip::PresentSetupSample r5Setup( int frame, double totalMs, std::array<double, 7> parts, bool allocated )
+{
+    playback_slip::PresentSetupSample s;
+    s.displayFrame = frame;
+    s.totalMs = totalMs;
+    for( size_t i = 0; i < parts.size(); ++i ) s.partsMs[i] = parts[i];
+    s.textureAllocated = allocated;
+    return s;
+}
+
+TEST(PlaybackSlipHistogram, AFreshAllocationAfterAnAdoptedPairIsNeverStartup)
+{
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( r5Setup( 0, 8.0, { 1, 2, 0, 4, 0, 0.5, 0.5 }, false ) );        // adopted: the legacy first
+    h.noteUnreportedSetupBlock( r5Setup( 1, 0.0, { 0.5, 1, 0, 1, 0, 0.25, 0.25 }, false ) );
+    h.notePresentSetup( r5Setup( 2, 70.0, { 2, 3, 0, 0, 0, 64, 1 }, true ) );           // a fresh allocation
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+    ASSERT_TRUE( s.presentSetupMaxSteadyMs == 70.0 );
+    ASSERT_EQ( 2, s.presentSetupMaxSteadyFrame );
+
+    // control: the same 70 ms block WITHOUT an allocation (the card's own blur_upload ramp on an early frame) is still
+    // startup, so the flag moves only allocations
+    SlipHistogram c;
+    c.reset( 0, kNativeFps );
+    c.notePresentSetup( r5Setup( 0, 8.0, { 1, 2, 0, 4, 0, 0.5, 0.5 }, false ) );
+    c.noteUnreportedSetupBlock( r5Setup( 1, 0.0, { 0.5, 1, 0, 1, 0, 0.25, 0.25 }, false ) );
+    c.notePresentSetup( r5Setup( 2, 70.0, { 2, 3, 0, 64, 0, 0, 1 }, false ) );
+    const Summary cs = c.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, cs.presentSetupOver50 );
+    ASSERT_EQ( 1, cs.presentSetupOver50Startup );
+    ASSERT_EQ( 0, cs.presentSetupOver50Steady );
+}
+
+// r5: an allocation anywhere in the startup window (ordinals 2..5) is steady, and the ordinals after it are unchanged; an
+// allocating LEGACY FIRST stays the excluded first (the base's allocation).
+TEST(PlaybackSlipHistogram, AnAllocationInsideTheStartupWindowIsSteadyAndKeepsTheOrdinals)
+{
+    for( int at = 1; at <= 4; ++at )
+    {
+        SlipHistogram h;
+        h.reset( 0, kNativeFps );
+        h.notePresentSetup( r5Setup( 0, 70.0, { 0, 0, 0, 0, 0, 69, 1 }, true ) );   // the legacy first, excluded
+        for( int f = 1; f <= 5; ++f )
+            h.notePresentSetup( r5Setup( f, 60.0, { 0, 0, 0, 59, 0, 0, 1 }, f == at ) );
+        const Summary s = h.finish( 1000.0, 0 );
+        ASSERT_TRUE( s.presentSetupFirstMs == 70.0 );
+        ASSERT_EQ( 5, s.presentSetupOver50 );
+        ASSERT_EQ( 3, s.presentSetupOver50Startup );   // the three non-allocating window setups
+        ASSERT_EQ( 2, s.presentSetupOver50Steady );    // the allocation and ordinal 6
+        ASSERT_EQ( at, s.presentSetupMaxSteadyFrame ); // the first steady 60 ms block is the allocation
+    }
+}
+
+// r5: every presenter allocation branch inside the timed realloc span sets texture_allocated, and MainWindow carries it
+// into both setup readers and the stage telemetry (so the presented frame and a replaced snapshot see the same flag).
+TEST(PlaybackSlipHistogram, EveryPresenterAllocationSetsTheTextureAllocatedFlag)
+{
+    const auto read = []( const char *path ) -> QString
+    {
+        QFile file( repo_file_path( QString::fromLatin1( path ) ) );
+        if( !file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+        return QTextStream( &file ).readAll();
+    };
+    const QString window = read( "platform/qt/GpuDisplayWindow.cpp" );
+    const QString viewport = read( "platform/qt/GpuDisplayViewport.cpp" );
+    const QString mainWindow = read( "platform/qt/MainWindow.cpp" );
+    ASSERT_FALSE( window.isEmpty() );
+    ASSERT_FALSE( viewport.isEmpty() );
+    ASSERT_FALSE( mainWindow.isEmpty() );
+    const QString set = QStringLiteral( "setupTiming.texture_allocated = true;" );
+    // the window: the RGBA16 output realloc (plain or after a discarded pair) and the R16 source realloc
+    ASSERT_EQ( 2, static_cast<int>( window.count( set ) ) );
+    ASSERT_TRUE( window.indexOf( set, window.indexOf( QStringLiteral( "\"window_rgba16_texture_realloc\"" ) ) - 200 )
+                 < window.indexOf( QStringLiteral( "\"window_r16_texture_realloc\"" ) ) );
+    // the viewport: the raw route's R16 texture, the AMaZE route's RGBA16 output and R16 source
+    ASSERT_EQ( 3, static_cast<int>( viewport.count( set ) ) );
+    // each set sits before its route's sampling stamp (inside the timed realloc span)
+    int from = 0;
+    for( int k = 0; k < 3; ++k )
+    {
+        const int at = viewport.indexOf( set, from );
+        ASSERT_TRUE( at > 0 );
+        const int sampling = viewport.indexOf( QStringLiteral( "const double samplingStartMs = elapsedMs();" ), at );
+        ASSERT_TRUE( sampling > at );
+        from = at + 1;
+    }
+    ASSERT_EQ( 1, static_cast<int>( mainWindow.count( QStringLiteral( "s.textureAllocated = st.texture_allocated;" ) ) ) );
+    ASSERT_EQ( 1, static_cast<int>( mainWindow.count( QStringLiteral(
+        "s.textureAllocated = telemetryBoolValue( timing, \"gpu_playback_recon_texture_present_setup_texture_allocated\" );" ) ) ) );
+    ASSERT_EQ( 1, static_cast<int>( mainWindow.count( QStringLiteral(
+        "QStringLiteral(\"gpu_playback_recon_texture_present_setup_texture_allocated\"), st.texture_allocated );" ) ) ) );
+}

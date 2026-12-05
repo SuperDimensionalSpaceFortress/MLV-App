@@ -172,6 +172,7 @@ struct PresentSetupSample
     bool tailKnown = false;         // a GpuDisplayWindow recon present reported its tail
     bool fullscreen = false;
     int displayFrame = -1;          // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: this present's frame; -1 = unknown
+    bool textureAllocated = false;  // r5 (r4 pass 10 A1): GpuPresentSetupTiming::texture_allocated (never startup)
 };
 
 /*! PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: setup samples 1..kPresentSetupStartupSamples after the excluded first one
