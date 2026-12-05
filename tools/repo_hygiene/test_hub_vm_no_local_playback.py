@@ -39,6 +39,7 @@ import time
 import tokenize
 import unicodedata
 import unittest
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
@@ -2819,6 +2820,18 @@ def _py_code_text(text: str) -> str:
     return "\n".join(lines)
 
 
+def _py_string_constant_lines(text: str) -> list[str]:
+    """The LF-split lines of every str constant ast builds from TEXT (none when TEXT does not parse; its source spelling is read)."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)  # a candidate's invalid escape is its own business, not the census's
+            tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return []
+    return [ln for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            for ln in _physical_lines(node.value)]
+
+
 # TEXT -> TEXT with every PowerShell comment blanked (by the PowerShell parser); one pwsh run fills it for the whole census.
 _PS_CODE_TEXT_CACHE: dict[str, str] = {}
 _PS_BLANK_COMMENTS = r"""param([string]$Dir, [int]$Count)
@@ -2933,6 +2946,10 @@ def _hub_host_census_code_lines(path: Path, rel: str) -> list[str]:
         code = _py_code_text(text) if suffix == ".py" else _ps_code_text(text)
         for reading in dict.fromkeys((code, _HUB_HOST_BACKSLASH_JOIN.sub("", code))):
             lines.extend(_physical_lines(reading))
+        if suffix == ".py":
+            # r14 fix iteration 2 (adversary A8 on 03ebd5d2): the source spelling hides a value built by implicit concatenation
+            # ("VIRTUAL-" "TEN") or an escape ("VIRTUAL-\x54EN"); every str constant Python itself builds is read too.
+            lines.extend(_py_string_constant_lines(text))
     else:
         for reading in dict.fromkeys((text, _HUB_HOST_BACKSLASH_JOIN.sub("", text))):
             lines.extend(_hash_code_lines(reading, path) if kind == "hash" else _physical_lines(reading))
@@ -3646,6 +3663,8 @@ class HubHostListCopyCensusTests(unittest.TestCase):
             ("A1 py continued", "tools/normal.py", "raw = 'a \\\n# VIRTUAL-TEN'\n", {"VIRTUAL-TEN"}),
             ("A2 py escaped triple", "tools/escaped.py", 'raw = """x\\"""\n# VIRTUAL-TEN\n"""\n', {"VIRTUAL-TEN"}),
             ("A2 py escaped single triple", "tools/escaped.py", "raw = '''x\\'''\n# PC-MINI3\n'''\n", {"PC-MINI3"}),
+            ("A8 py implicit concatenation", "tools/example.py", 'hosts = ["VIRTUAL-" "TEN"]\n', {"VIRTUAL-TEN"}),
+            ("A8 py escape", "tools/example.py", 'hosts = ["VIRTUAL-\\x54EN", "PC-MINI\\u0033"]\n', {"VIRTUAL-TEN", "PC-MINI3"}),
             ("control py comment", "tools/c.py", "# VIRTUAL-TEN\nx = 1\n", set()),
             ("control ps comment", "tools/c.ps1", "# VIRTUAL-TEN\n$x = 1\n", set()),
             ("control ps block", "tools/c.ps1", "<#\n'VIRTUAL-TEN'\n#>\n$x = 1\n", set()),
@@ -7304,6 +7323,30 @@ class LauncherGuardBlockTests(unittest.TestCase):
                 padded = " " + cfg["ciFixtureOverrideValue"] + " "
                 self.assertEqual(cfg["refusalExitCode"], self._run_block(name, "VIRTUAL-TEN", padded).returncode, "a padded value is not the override")
 
+    def test_red_r14_a_shadowing_function_cannot_open_a_launcher_guard(self):
+        # r14 fix iteration 2 (adversary A1 on 03ebd5d2, blocker): the guard piped the host list through an unqualified Where-Object,
+        # so a function of that name inherited from the caller emitted nothing, the count was 0 and the hub host ran. The guard calls
+        # no command: a function named like any pipeline cmdlet changes nothing. Control: the same shadows on a venue host still pass.
+        cfg = _config()
+        shadows = "".join(f"function {cmd} {{ }}\n" for cmd in ("Where-Object", "ForEach-Object", "Select-Object", "Measure-Object",
+                                                                   "Sort-Object", "Get-Variable", "Get-ChildItem", "Test-Path"))
+        for name in GUARDED_LAUNCHERS:
+            for host, refused in (("VIRTUAL-TEN", True), ("PC-Mini3", True), ("BACHELOR", False)):
+                with self.subTest(launcher=name, host=host), tempfile.TemporaryDirectory(prefix="hubvm-shadow-") as tmp:
+                    probe = Path(tmp) / "guard.ps1"
+                    probe.write_text(shadows + self._guard_block(name) + "\nWrite-Output 'GUARD-PASSED'\n", encoding="ascii")
+                    env = dict(os.environ, COMPUTERNAME=host)
+                    env.pop(cfg["ciFixtureOverrideEnv"], None)
+                    done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe)],
+                                          capture_output=True, text=True, timeout=120, env=env)
+                    out = done.stdout + done.stderr
+                    if refused:
+                        self.assertEqual(cfg["refusalExitCode"], done.returncode, out)
+                        self.assertNotIn("GUARD-PASSED", out)
+                    else:
+                        self.assertEqual(0, done.returncode, out)
+                        self.assertIn("GUARD-PASSED", done.stdout)
+
     def test_each_launcher_guard_refuses_every_listed_hub_host_in_any_case(self):
         # HUB-HOSTS-ADD-PC-MINI3-1: the current hub's COMPUTERNAME is 'PC-Mini3'; every host in the json, in every spelling, is refused.
         cfg = _config()
@@ -7445,10 +7488,11 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
         # negative indexing. A record is exactly 'V <listed guard> <unsigned index in range> <0|1>', each slot is filled once, and every
         # other non-empty stdout line fails the collector.
         bad: list[str] = []
-        for ln in done.stdout.splitlines():
+        # r14 fix iteration 2 (adversary advisory A9 on 03ebd5d2): records end at LF only, and an index has at most 9 digits.
+        for ln in _physical_lines(done.stdout):
             if not ln.strip():
                 continue
-            m = re.fullmatch(r"V (GuardProbe\d+) (0|[1-9][0-9]*) ([01])", ln)
+            m = re.fullmatch(r"V (GuardProbe\d{1,3}) (0|[1-9][0-9]{0,8}) ([01])", ln)
             if m is None or m.group(1) not in names or int(m.group(2)) >= len(cases) or out[names[m.group(1)]][int(m.group(2))] != -1:
                 bad.append(ln)
                 continue
@@ -7539,7 +7583,17 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
             "negative verdict": (records, (f"V GuardProbe{{k}} 0 {vector[0]}", "V GuardProbe{k} 0 -1"), ""),
             "unlisted guard": (records, None, f"V GuardProbe{len(GUARDED_LAUNCHERS)} 0 0\n"),
             "stray line": (records, None, "WARNING: synthetic nonterminating warning\n"),
+            # r14 fix iteration 2 (adversary advisory A9 on 03ebd5d2): an index too long for int() fails as a record, not a ValueError
+            "huge index": (records, (f"V GuardProbe{{k}} 0 {vector[0]}", "V GuardProbe{k} " + "9" * 4301 + f" {vector[0]}"), ""),
         }
+        # A9: records separated by U+000B or U+2028 instead of LF are ONE line (str.splitlines invented the seven records).
+        for sep in ("\v", " ", "\f", "\x85"):
+            glued = subprocess.CompletedProcess(args=[], returncode=0, stderr="",
+                                                stdout=sep.join(f"V GuardProbe{k} {i} {v}" for k in range(len(GUARDED_LAUNCHERS))
+                                                                for i, v in enumerate(vector)) + sep)
+            with self.subTest(separator=repr(sep)), mock.patch.object(subprocess, "run", return_value=glued):
+                with self.assertRaisesRegex(AssertionError, "probe record"):
+                    self._verdicts(PWSH, cases)
         for k in range(len(GUARDED_LAUNCHERS)):
             for label, (build, swap, extra) in malformed.items():
                 with self.subTest(guard=k, malformation=label):
