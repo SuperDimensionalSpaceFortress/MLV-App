@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 namespace
@@ -64,6 +65,34 @@ TEST(DebayerAdvisorFixture, TheTinyDualIsoClipIsAdvisedAsValidDualIsoAndNothingI
     const debayeradvisor::Verdict asked = adviseClipDebayer(f.video(), before, 1, frames, true);
     ASSERT_TRUE(asked.applyRequested);
     ASSERT_FALSE(asked.applied);
+}
+
+// r4 G1 (Grok CoS 7441146378): a clip with a CURV linearise table (video->linearise_lut, set from the CURV block in
+// video_mlv.c; freed by freeMlvObject) is advised in the curv domain: Low, reason=curv-domain, never applied, even asked.
+// The fixture has no CURV block, so an identity table is installed the way the loader allocates one (calloc of
+// MLV_LINEARISE_LUT_ENTRIES); the decode maps every sample through it, so the samples are unchanged.
+TEST(DebayerAdvisorFixture, ACurvClipIsAdvisedInTheCurvDomainAndNeverApplied)
+{
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openWithReceipt(&f));
+    const int before = static_cast<int>(f.receipt().debayer());
+    const uint32_t frames = static_cast<uint32_t>(getMlvFrames(f.video()));
+    ASSERT_TRUE(frames > 0);
+    ASSERT_TRUE(f.video()->linearise_lut == nullptr);
+    uint16_t *lut = static_cast<uint16_t *>(calloc(MLV_LINEARISE_LUT_ENTRIES, sizeof(uint16_t)));
+    ASSERT_TRUE(lut != nullptr);
+    for (uint32_t i = 0; i < MLV_LINEARISE_LUT_ENTRIES; ++i) lut[i] = static_cast<uint16_t>(i);
+    f.video()->linearise_lut = lut;
+
+    const debayeradvisor::Verdict v = adviseClipDebayer(f.video(), before, 1, frames, true);
+    ASSERT_EQ(std::string("ok"), debayeradvisor::statusName(v.status).toStdString());
+    ASSERT_EQ(std::string("low"), debayeradvisor::confidenceName(v.confidence).toStdString());
+    ASSERT_EQ(std::string("curv-domain"), v.reason.toStdString());
+    ASSERT_TRUE(v.applyRequested);
+    ASSERT_FALSE(v.applied);
+    ASSERT_EQ(before, v.used);
+    ASSERT_TRUE(v.usedSource == debayeradvisor::UsedSource::Receipt);
+    ASSERT_EQ(before, static_cast<int>(f.receipt().debayer()));
 }
 
 TEST(DebayerAdvisorFixture, TheDecodedSamplesAreInTheNativeBitDepthDomainOfTheLevels)

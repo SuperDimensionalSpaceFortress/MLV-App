@@ -247,6 +247,22 @@ TEST(DebayerAdvisorWiring, TheApplyFlagIsRegisteredRefusedForCdngAndStored)
     ASSERT_TRUE(shapes.contains(QStringLiteral("parser->addOption(QCommandLineOption(QStringLiteral(\"debayer-advisor-apply\"),none));")));
 }
 
+// ---- (5b) the CURV domain (r4 G1) -----------------------------------------------------------------------------------
+
+// The adapter marks a CURV clip (a non-null linearise_lut, video_mlv.c: every sample is mapped through it after the unpack)
+// so the core caps the verdict at Low (reason=curv-domain) and never applies it. Pinned as text because the adapter needs
+// the mlv object; the pipeline fixture test drives the same line on a real object.
+TEST(DebayerAdvisorWiring, TheAdapterMarksACurvClipFromItsLineariseTable)
+{
+    const QString clip = collapseSpaces(stripComments(readRepoFile(QStringLiteral("src/batch/DebayerAdvisorClip.cpp"))));
+    ASSERT_FALSE(clip.isEmpty());
+    const QString facts = clip.mid(clip.indexOf(QStringLiteral("ClipFactsclipFacts(")));
+    ASSERT_EQ(1, countOccurrences(clip, QStringLiteral("facts.curvDomain=mlvObject->linearise_lut!=nullptr;")));
+    // Set after the null-object return, so it reads a live object.
+    ASSERT_TRUE(facts.indexOf(QStringLiteral("if(!mlvObject)returnfacts;"))
+                < facts.indexOf(QStringLiteral("facts.curvDomain=mlvObject->linearise_lut!=nullptr;")));
+}
+
 // ---- (6) defaults ---------------------------------------------------------------------------------------------------
 
 TEST(DebayerAdvisorWiring, TheDefaultsAreUnchanged)

@@ -101,6 +101,26 @@ FrameProvider syntheticProvider(int w, int h, double sigma, int stepEveryPx = 0,
     };
 }
 
+// r4 G1: the synthetic frame mapped through a linear CURV-like table s -> black + gain * (s - black), as
+// getMlvRawFrameUint16 maps every sample through video->linearise_lut after the unpack. gain > 1 is an expanding table:
+// it scales sigma by gain while black and white stay RAWI's, so the measured noise is gain times the real one.
+FrameProvider curvProvider(int w, int h, double sigma, double gain, int stepEveryPx = 0, double stepDn = 0.0)
+{
+    return [=](uint32_t index, std::vector<uint16_t> *frame) {
+        *frame = syntheticFrame(w, h, 4000.0, sigma, 1234u + index, stepEveryPx, stepDn);
+        for (uint16_t &s : *frame)
+            s = clampSample(static_cast<double>(kBlack) + gain * (static_cast<double>(s) - static_cast<double>(kBlack)));
+        return true;
+    };
+}
+
+ClipFacts curvFacts(int w, int h, int current)
+{
+    ClipFacts f = facts(w, h, 100, 0, current);
+    f.curvDomain = true;
+    return f;
+}
+
 QString maskMs(QString fields)
 {
     fields.replace(QRegularExpression(QStringLiteral("analysis_ms=\\d+")), QStringLiteral("analysis_ms=X"));
@@ -419,14 +439,113 @@ TEST(DebayerAdvisor, AnOutOfRangeReceiptDebayerIsNeverReplaced)
     for (int current = -3; current <= 12; ++current) {
         const Verdict v = adviseDebayer(facts(w, h, 100, 0, current), flat, paperRules(), true);
         ASSERT_EQ(std::string("ok"), statusName(v.status).toStdString());
-        ASSERT_EQ(static_cast<int>(kAmaze), v.recommended);
+        // r4 G4: a detail-grade current (IGV, AMaZE, AHD, RCD, DCB) is a match in the clean band.
+        const bool detailGrade = debayerIsExportGrade(current) && current != kLmmse;
+        ASSERT_EQ(detailGrade ? current : static_cast<int>(kAmaze), v.recommended);
         const bool known = current >= kNone && current <= kDcb;
-        const bool expectApplied = known && current != kAmaze;
+        const bool expectApplied = known && !detailGrade;
         ASSERT_EQ(expectApplied, v.applied);
         ASSERT_EQ(expectApplied, debayerAdvisorShouldApply(v, true));
         ASSERT_EQ(expectApplied ? static_cast<int>(kAmaze) : current, v.used);
         ASSERT_TRUE((expectApplied ? UsedSource::Advisor : UsedSource::Receipt) == v.usedSource);
     }
+}
+
+// r4 G4 (Grok CoS 7441146378): in the clean band a detail-grade current pick (IGV, AMaZE, AHD, RCD, DCB) is a match, as
+// any export-grade current already is in the mid band, so --debayer-advisor-apply never overrides a deliberate grading
+// choice with the uncalibrated table. LMMSE (the noise-oriented pick) and the preview grades are still replaced on a
+// clean clip. Every current id from -1 to 9, at high and at medium confidence, through the decision and the whole advice.
+TEST(DebayerAdvisor, TheCleanBandKeepsAnyDetailGradeCurrentPick)
+{
+    const DebayerAdvisorRules r = paperRules();
+    const double cleanNoises[] = { 0.0005, 0.0012 };   // high (past the margin) and medium confidence
+    int kept = 0;
+    for (double n : cleanNoises)
+        for (int current = -1; current <= 9; ++current) {
+            const Recommendation rec = recommendDebayer(r, current, 0, 100, n, 0.5, 3);
+            const bool detailGrade = current == kIgv || current == kAmaze || current == kAhd || current == kRcd
+                                  || current == kDcb;
+            ASSERT_EQ(detailGrade ? current : static_cast<int>(kAmaze), rec.recommended);
+            ASSERT_EQ(std::string("clean-high-detail"), rec.reason.toStdString());
+            ASSERT_EQ(std::string(n < 0.001 ? "high" : "medium"), confidenceName(rec.confidence).toStdString());
+            if (detailGrade) ++kept;
+        }
+    ASSERT_EQ(10, kept);
+
+    const int w = 256, h = 256;
+    for (int current = kNone; current <= kDcb; ++current) {
+        const Verdict v = adviseDebayer(facts(w, h, 100, 0, current), syntheticProvider(w, h, 4.0, 16, 3000.0),
+                                        paperRules(), true);
+        ASSERT_EQ(std::string("ok"), statusName(v.status).toStdString());
+        ASSERT_EQ(std::string("high"), confidenceName(v.confidence).toStdString());
+        const bool detailGrade = current == kIgv || current == kAmaze || current == kAhd || current == kRcd
+                              || current == kDcb;
+        ASSERT_EQ(!detailGrade, v.mismatch);
+        ASSERT_EQ(!detailGrade, v.applied);
+        ASSERT_EQ(detailGrade ? current : static_cast<int>(kAmaze), v.used);
+    }
+}
+
+// r4 G1 (Grok CoS 7441146378): a CURV clip's samples are in its linearise table's output domain while black and white
+// stay RAWI's, so the noise and clip estimates rest on a false invariant. The verdict is capped at Low with
+// reason=curv-domain and is never applied. Row 1: a clean clip graded LMMSE, which a plain clip replaces with AMaZE.
+TEST(DebayerAdvisor, ACurvDomainCleanClipIsNeverApplied)
+{
+    const int w = 256, h = 256;
+    const FrameProvider clean = curvProvider(w, h, 4.0, 1.0, 16, 3000.0);
+    // Control: the same frames on a plain clip are applied.
+    const Verdict plain = adviseDebayer(facts(w, h, 100, 0, kLmmse), clean, paperRules(), true);
+    ASSERT_TRUE(plain.applied);
+    ASSERT_EQ(static_cast<int>(kAmaze), plain.used);
+
+    const Verdict v = adviseDebayer(curvFacts(w, h, kLmmse), clean, paperRules(), true);
+    ASSERT_EQ(std::string("ok"), statusName(v.status).toStdString());
+    ASSERT_EQ(std::string("low"), confidenceName(v.confidence).toStdString());
+    ASSERT_EQ(std::string("curv-domain"), v.reason.toStdString());
+    ASSERT_FALSE(debayerAdvisorShouldApply(v, true));
+    ASSERT_FALSE(v.applied);
+    ASSERT_EQ(static_cast<int>(kLmmse), v.used);
+    ASSERT_TRUE(v.usedSource == UsedSource::Receipt);
+    const QString fields = debayerAdvisorLogFields(v);
+    ASSERT_TRUE(fields.contains(QStringLiteral(" confidence=low reason=curv-domain ")));
+    ASSERT_TRUE(fields.contains(QStringLiteral(" applied=0 used=LMMSE used_source=receipt")));
+}
+
+// r4 G1 row 2: an expanding table (gain > 1) inflates sigma / (white - black) by its gain. A native mid-band clip
+// (sigma 30, noise about 0.0023: keep the AMaZE grade) reads as noisy past the high-confidence margin at gain 3, and a plain
+// clip would flip the pick to LMMSE. On a CURV clip no gain and no current pick (None..DCB) ever flips it.
+TEST(DebayerAdvisor, AnExpandingCurvTableDoesNotFlipThePick)
+{
+    const int w = 256, h = 256;
+    // Controls: native, the mid band keeps AMaZE; through the gain-3 table the same scene would flip to LMMSE at high.
+    const Verdict native = adviseDebayer(facts(w, h, 100, 0, kAmaze), curvProvider(w, h, 30.0, 1.0), paperRules(), true);
+    ASSERT_EQ(std::string("mid-band-keep-current"), native.reason.toStdString());
+    ASSERT_FALSE(native.applied);
+    const Verdict flipped = adviseDebayer(facts(w, h, 100, 0, kAmaze), curvProvider(w, h, 30.0, 3.0), paperRules(), true);
+    ASSERT_TRUE(flipped.noise >= paperRules().noiseNoisyMin);
+    ASSERT_EQ(static_cast<int>(kLmmse), flipped.recommended);
+    ASSERT_TRUE(flipped.applied);
+
+    const double gains[] = { 1.0, 2.0, 3.0, 4.0, 6.0 };
+    int checked = 0;
+    for (double gain : gains)
+        for (int current = kNone; current <= kDcb; ++current) {
+            const Verdict v = adviseDebayer(curvFacts(w, h, current), curvProvider(w, h, 30.0, gain), paperRules(), true);
+            ASSERT_EQ(std::string("ok"), statusName(v.status).toStdString());
+            ASSERT_EQ(std::string("low"), confidenceName(v.confidence).toStdString());
+            ASSERT_EQ(std::string("curv-domain"), v.reason.toStdString());
+            ASSERT_FALSE(v.applied);
+            ASSERT_EQ(current, v.used);
+            ASSERT_TRUE(v.usedSource == UsedSource::Receipt);
+            ++checked;
+        }
+    ASSERT_EQ(45, checked);
+    // Dual-ISO on a CURV clip is still never applied, under the CURV reason.
+    ClipFacts dual = curvFacts(w, h, kLmmse);
+    dual.dualIsoValidity = 2;
+    const Verdict d = adviseDebayer(dual, curvProvider(w, h, 4.0, 1.0), paperRules(), true);
+    ASSERT_EQ(std::string("curv-domain"), d.reason.toStdString());
+    ASSERT_FALSE(d.applied);
 }
 
 TEST(DebayerAdvisor, TheStrideCapsTheQuadsVisited)

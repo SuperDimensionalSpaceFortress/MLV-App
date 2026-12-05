@@ -107,6 +107,10 @@ struct ClipFacts
     uint32_t cutOut1 = 0;
     uint32_t totalFrames = 0;
     int currentDebayer = kAmaze; // the receipt's debayer
+    /* r4 G1: true when the clip maps its samples through a CURV linearise table (mlvObject->linearise_lut non-null). The
+     * samples are then in the table's output domain while black and white stay RAWI's, so the noise and clip estimates
+     * are not trusted: the verdict is capped at Low with reason=curv-domain and is never applied. */
+    bool curvDomain = false;
 };
 
 enum class Status
