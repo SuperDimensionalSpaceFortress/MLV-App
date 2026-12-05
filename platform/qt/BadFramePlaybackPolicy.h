@@ -54,10 +54,13 @@ inline bool acquireHeldFrame( int64_t requested, Resolve resolve, Decode decode,
 
 // r3 (r2b adversary A1): the step bound of acquireHeldFrame and of RenderFrameThread's draw-path bad-frame redraw, for
 // a clip of `frames` frames. Both sites take it from here so they cannot drift apart.
+// The bound is the frame count, never a fixed number. mlvResolveDisplayFrame depends only on the set of BAD frames, and
+// BAD is terminal; a step continues only when the resolution moved, which needs at least one frame newly marked BAD
+// since the last resolve. So a clip of N frames never takes more than N steps, and this bound never cuts a real
+// damaged span short (r2's fixed 64 stopped a 65-frame span one frame before its intact frame and the slot was zeroed).
 inline int64_t heldFrameStepBound( uint64_t frames )
 {
-    (void)frames;
-    return 64;
+    return frames > static_cast<uint64_t>( INT64_MAX ) ? INT64_MAX : static_cast<int64_t>( frames );
 }
 
 // Status-bar text for the bad-frame count; empty when the clip has none.
