@@ -3679,9 +3679,9 @@ TEST(PlaybackInfoLabel, DfCountR4A2ACutActionRestartsTheRun)
     }
     // r9 (sol DC-07): the user's own edit is focus AND a moved value; focus alone is not (DfCountR9DC07* below)
     ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)"))
-                    .contains(QStringLiteral("if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutIn->hasFocus(), cutInMoved ) ") + restartCall));
+                    .contains(QStringLiteral("if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutIn->hasFocus(), cutInMoved ) ) ") + restartCall));
     ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::on_spinBoxCutOut_valueChanged(int arg1)"))
-                    .contains(QStringLiteral("if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutOut->hasFocus(), cutOutMoved ) ") + restartCall));
+                    .contains(QStringLiteral("if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutOut->hasFocus(), cutOutMoved ) ) ") + restartCall));
 }
 
 // r4 (adversary 4ecca9af A1): text the user types or pastes over a Cut box with the same number ("01" over 1) sends no valueChanged.
