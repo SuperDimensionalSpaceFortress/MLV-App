@@ -1406,6 +1406,36 @@ def test_r2_a4_sibling_a_receipt_that_names_a_member_twice_is_unknown(tmp_path) 
 
 
 @needs_pwsh
+@pytest.mark.parametrize("first, reason", [
+    ('{"event":"exit","event":"enqueue","ticket":"%s",}' % R12_R_ID, "ledger-line-1-not-strict-json"),
+    ('{"event":"enqueue","ticket":"%s","x":%s1%s}' % (R12_R_ID, "[" * 65, "]" * 65), "ledger-line-1-not-strict-json"),
+], ids=["trailing-comma-duplicate", "nested-65"])
+def test_r2_pass2_a1_a_line_only_the_lenient_parser_accepts_is_unknown(tmp_path, first, reason) -> None:
+    # Pass 2 A1 (908df685): ConvertFrom-Json accepts a trailing comma and deep nesting; the strict parser refused them, the duplicate guard read
+    # that as "no duplicate", and the last `event` supplied a witness (ahead/0).
+    rival = R12_R.replace(',"waitedMs":900000,"settleMs":0', '')
+    verdict, code, fields = _run(tmp_path, [first, _enq(R12_S_ID), R12_S, rival], R12_S_ID, enqueue=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, reason), fields
+
+
+@needs_pwsh
+def test_r2_pass2_a1_sibling_a_receipt_only_the_lenient_parser_accepts_is_unknown(tmp_path) -> None:
+    text = {R12_R_ID: '{"ticket":"%s","slotName":"Local\\\\X","slotName":"Global\\\\MLV-HeavySlot","slotCount":1,}' % R12_R_ID}
+    verdict, code, fields = _run(tmp_path, [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R], R12_S_ID, enqueue=False, receipt_text=text)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "receipt-not-strict-json"), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("who, reason", [(R12_R_ID, "competitor-reaped-after-enqueue"), (R12_S_ID, "stage-reaped-after-enqueue")],
+                         ids=["witness", "stage"])
+def test_r2_pass2_a2_a_reap_logged_after_the_admit_is_still_a_reap(tmp_path, who, reason) -> None:
+    # Pass 2 A2 (908df685): the reap of R's queue file is logged at 12:05:01, after R's admit, so the between-check never saw it (ahead/0).
+    late = '{"at":"2026-11-28T12:05:01.0000000Z","event":"reaped","kind":"queue","ticket":"%s","pid":200}' % who
+    verdict, code, fields = _run(tmp_path, [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R, late], R12_S_ID, enqueue=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, reason), fields
+
+
+@needs_pwsh
 def test_r2_a6_a_receipt_that_does_not_parse_is_unknown_even_with_a_held_record(tmp_path) -> None:
     # A6 (advisory, in scope): the broken receipt was skipped and the held record supplied the domain (ahead/0 on base and c24c1ba0).
     (tmp_path / "held").mkdir()

@@ -35,6 +35,8 @@
                    (stage-enqueue-event-missing, competitor-enqueue-event-missing), duplicated (duplicate-enqueue-line-for-ticket|competitor)
                    or appended after its own admit (stage-enqueue-after-admit, competitor-enqueue-after-admit); another line naming it
                    between its enqueue and admit (stage-queue-event-between-enqueue-and-admit, competitor-queue-event-between-enqueue-and-admit);
+                   a `reaped` line naming it anywhere after its enqueue, a late-logged reap included (stage|competitor-reaped-after-enqueue);
+                   a ledger line or receipt that only the lenient parser accepts (ledger-line-N-not-strict-json, receipt-not-strict-json);
                    a duplicate admit line (stage or competitor, at any spacing); no admit line for the ticket; an admit class other than
                    exclusive-short; a domain that is unverified, mixed or not Global\ (slot-domain-not-global); a receipt that is not ONE
                    object naming its own ticket, including one that exists but does not parse (receipt-not-one-object / receipt-ticket-missing
@@ -132,20 +134,22 @@ function Test-JsonObject($Value) {
     # ConvertFrom-Json wraps every value in a PSObject, so `-is [pscustomobject]` is true for arrays, numbers and strings too (r12): test the runtime type.
     return ($null -ne $Value -and (Test-Same $Value.GetType().FullName 'System.Management.Automation.PSCustomObject'))
 }
-function Test-DuplicateRootKey([string]$Text) {
+function Get-StrictJsonProblem([string]$Text) {
     # ENQUEUE-BOUNDS-1 r2 (adversary A4): ConvertFrom-Json keeps only the LAST of two root members with one name (any letter case, as
     # PSObject.Properties reads them), so {"event":"exit","event":"enqueue",...} read as an enqueue line and the conflicting value vanished
-    # unseen. A root object that names a member twice is no record heavy-slot wrote: the caller makes the verdict unknown. Text that does not
-    # parse as JSON returns $false here; the caller's own parse refuses it.
+    # unseen. A root object that names a member twice is no record heavy-slot wrote: the caller makes the verdict unknown.
+    # r2 pass 2 A1: ConvertFrom-Json is LENIENT (a trailing comma, more than 64 levels of nesting), so text it accepted but the strict parser
+    # refuses used to return $false here and its last duplicate still won. The guard now fails closed: a strict-parse failure is $true too.
+    # Returns '' for one strict JSON value with no repeated root member, else 'duplicate-key' or 'not-strict-json'.
     try {
         $doc = [System.Text.Json.JsonDocument]::Parse($Text)
         try {
-            if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $false }
+            if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return '' }
             $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-            foreach ($p in $doc.RootElement.EnumerateObject()) { if (-not $seen.Add($p.Name)) { return $true } }
+            foreach ($p in $doc.RootElement.EnumerateObject()) { if (-not $seen.Add($p.Name)) { return 'duplicate-key' } }
         } finally { $doc.Dispose() }
-    } catch { return $false }
-    return $false
+    } catch { return 'not-strict-json' }
+    return ''
 }
 $clockTolerance = [TimeSpan]::FromSeconds(1)
 function Get-Domain([string]$Ticket) {
@@ -163,7 +167,8 @@ function Get-Domain([string]$Ticket) {
         # record could supply the domain the broken receipt never showed. (A file that cannot be opened is still skipped, as before.)
         # -NoEnumerate: a singleton array stays an array and is refused below, never unwrapped into the object it holds (r12 B3).
         try { $j = $rt | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { Out-Proof 'unknown' 4 'receipt-not-one-object' }
-        if (Test-DuplicateRootKey $rt) { Out-Proof 'unknown' 4 'receipt-duplicate-key' }   # r2 (A4 sibling): the last of two slotName/slotCount/ticket members must not win unseen
+        $strict = Get-StrictJsonProblem $rt   # r2 (A4 sibling; pass 2 A1): the last of two slotName/slotCount/ticket members must not win unseen
+        if ($strict) { Out-Proof 'unknown' 4 ('receipt-' + $strict) }
         # r12 B3 (pass 13 A3): the record must be ONE object that names the ticket it is the record for; otherwise its slot domain says nothing about it.
         if (-not (Test-JsonObject $j)) { Out-Proof 'unknown' 4 'receipt-not-one-object' }
         $own = $j.PSObject.Properties['ticket']
@@ -183,6 +188,7 @@ $admitCount = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([S
 $enqLines = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)   # ENQUEUE-BOUNDS-1: ticket -> line numbers of its root enqueue events
 $allAdmits = New-Object System.Collections.Generic.List[object]   # ENQUEUE-BOUNDS-1: Ticket, Class, Idx of EVERY attributable root admit, before the id/stamp filters
 $otherLines = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)   # r2 (A2): ticket -> line numbers of root lines that are neither enqueue nor admit
+$reapedLines = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)   # r2 pass 2 A2: ticket -> line numbers of its root `reaped` events
 $admits = foreach ($line in ($text -split "`n")) {
     $idx++
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -190,7 +196,8 @@ $admits = foreach ($line in ($text -split "`n")) {
     # `"event": "admit"`. A non-empty line that is not one JSON object is no evidence either way, so the verdict is unknown, never a silent skip.
     try { $r = $line | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $r = $null }
     if (-not (Test-JsonObject $r)) { Out-Proof 'unknown' 4 ('ledger-line-{0}-not-a-json-object' -f $idx) }
-    if (Test-DuplicateRootKey $line) { Out-Proof 'unknown' 4 ('ledger-line-{0}-duplicate-key' -f $idx) }   # r2 (adversary A4)
+    $strict = Get-StrictJsonProblem $line   # r2 (adversary A4; pass 2 A1: a line only the lenient parser accepts is refused too)
+    if ($strict) { Out-Proof 'unknown' 4 ('ledger-line-{0}-{1}' -f $idx, $strict) }
     $ev = $r.PSObject.Properties['event']
     # r16 class sweep (B2): heavy-slot writes the event as the literal 'admit' (heavy-slot.ps1:723); an event that is 'admit' in another letter case
     # is no line it wrote, and it must not drop out of the admissions unseen.
@@ -215,6 +222,11 @@ $admits = foreach ($line in ($text -split "`n")) {
         if ($op -and $op.Value -is [string] -and $op.Value) {
             if (-not $otherLines.ContainsKey($op.Value)) { $otherLines[$op.Value] = New-Object System.Collections.Generic.List[int] }
             $otherLines[$op.Value].Add($idx)
+            # r2 pass 2 A2: a reap can be LOGGED late (after the ticket's admit), so a `reaped` line anywhere after its enqueue counts.
+            if ($ev -and (Test-Same $ev.Value 'reaped')) {
+                if (-not $reapedLines.ContainsKey($op.Value)) { $reapedLines[$op.Value] = New-Object System.Collections.Generic.List[int] }
+                $reapedLines[$op.Value].Add($idx)
+            }
         }
         continue
     }
@@ -331,18 +343,26 @@ function Test-Interrupted([string]$Ticket, [int]$From, [int]$To) {
     foreach ($i in $otherLines[$Ticket]) { if ($i -gt $From -and $i -lt $To) { return $true } }
     return $false
 }
+function Test-ReapedAfter([string]$Ticket, [int]$From) {
+    # r2 pass 2 A2: a `reaped` event naming the ticket ANYWHERE after its enqueue line (a reap logged after the admit is still a reap).
+    if (-not $reapedLines.ContainsKey($Ticket)) { return $false }
+    foreach ($i in $reapedLines[$Ticket]) { if ($i -gt $From) { return $true } }
+    return $false
+}
 $aheadBy = New-Object System.Collections.Generic.List[string]
 if ($cands.Count -gt 0) {
     foreach ($c in $cands) { if ($admitCount[$c.Ticket] -gt 1) { Out-Proof 'unknown' 4 'duplicate-admit-line-for-competitor' } }
     # Which of them enqueued before the stage is only in the enqueue events; without them the order is unknown, never guessed from a clock.
     if (-not $stageEnq) { Out-Proof 'unknown' 4 'stage-enqueue-event-missing' }
     if (Test-Interrupted $TicketId $stageEnq[0] $stage.Idx) { Out-Proof 'unknown' 4 'stage-queue-event-between-enqueue-and-admit' }
+    if (Test-ReapedAfter $TicketId $stageEnq[0]) { Out-Proof 'unknown' 4 'stage-reaped-after-enqueue' }
     foreach ($c in $cands) {
         if (-not $enqLines.ContainsKey($c.Ticket)) { Out-Proof 'unknown' 4 'competitor-enqueue-event-missing' }
         $ce = $enqLines[$c.Ticket]
         if ($ce.Count -gt 1) { Out-Proof 'unknown' 4 'duplicate-enqueue-line-for-competitor' }
         if ($ce[0] -gt $c.Idx) { Out-Proof 'unknown' 4 'competitor-enqueue-after-admit' }
         if (Test-Interrupted $c.Ticket $ce[0] $c.Idx) { Out-Proof 'unknown' 4 'competitor-queue-event-between-enqueue-and-admit' }
+        if (Test-ReapedAfter $c.Ticket $ce[0]) { Out-Proof 'unknown' 4 'competitor-reaped-after-enqueue' }
         # Enqueued before the stage, acquired after it: it was queued when the stage was admitted (pass 12 A1: one enqueued after is not).
         if ($ce[0] -lt $stageEnq[0]) { $aheadBy.Add($c.Ticket) }
     }
