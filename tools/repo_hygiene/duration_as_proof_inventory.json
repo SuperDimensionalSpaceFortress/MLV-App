@@ -4075,6 +4075,36 @@
       ]
     },
     {
+      "path": "platform/qt/PlaybackAudioStartPolicy.h",
+      "anchor": "if ( contentExhausted ( openedContentMs , sinceOpenMs , contentEndMs ) && ! ( servedMs - processedMs > 0.0 ) )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 fix iteration 1 (pass 10 A3): the lag probe reports NaN (unknown, the drift check stands down) only when the gate served the track to its end AND nothing served is still queued (served minus processed, a ring length); a value select of the reported lag, never a run-proof.",
+      "lines": [
+        409
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_engine.cpp",
+      "anchor": "ASSERT_NEAR ( 0.0 , report . contentLagMs , 1 e - 9 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 R4P10A3: a short track whose served tail is still queued reports the on-time open's zero lag on the simulated sink (not NaN). A simulated-clock fixture over a pure policy; no stage runs.",
+      "lines": [
+        1013
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( measured . action == Action :: None && measured . thresholdMs == 0.0 , \"an unknown lag measures nothing on the same lap\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 R4P10A1: a NaN landed lag leaves a same-lap present unmeasured (thresholdMs 0 is the policy's 'no measurement' value, not an elapsed time). A pure-policy assertion; no stage or clock runs.",
+      "lines": [
+        1660
+      ]
+    },
+    {
       "path": "tests/console/test_playback_audio_start_engine.cpp",
       "anchor": "if ( queuedMs > 0.0 )",
       "class": "not_run_proof_structural",

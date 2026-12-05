@@ -160,10 +160,17 @@ inline bool deferredSampleUsable( double paintReportMs, double sampleMs )
  *  precedes the swap. One 60 Hz refresh covers a swap that blocks for vsync; a GUI descheduled longer measures nothing. */
 inline constexpr double kHandOffAfterPaintSlackMs = 17.0;
 
-inline bool eligible( const Eligibility &e )
+/*! r4 fix iteration 1 (adversary pass 10 A1 on 652ebb4e): everything but a known landed lag. The Lap repair needs no lag (it
+ *  re-syncs, it measures nothing): a gate opened past the PCM end (NaN lag) must not keep an old-lap anchor for a whole lap. */
+inline bool eligibleForLapRepair( const Eligibility &e )
 {
     return e.enabled && e.playing && e.audioOutput && e.dropFrame && e.conformAllowsAudio && e.clipHasAudio
-        && !e.syncPending && e.fpsMatches && e.paced && e.audioStarted && std::isfinite( e.audioLagMs );
+        && !e.syncPending && e.fpsMatches && e.paced && e.audioStarted;
+}
+
+inline bool eligible( const Eligibility &e )
+{
+    return eligibleForLapRepair( e ) && std::isfinite( e.audioLagMs );
 }
 
 /*! r2 (adversary A6 on 2a06342c): the anchor's content is what plays at \a nowMs (\a audioMs on the audio timeline):
@@ -286,7 +293,7 @@ public:
                         double shownFromMs = std::numeric_limits<double>::quiet_NaN() )
     {
         Decision d;
-        if( !eligible( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
+        if( !eligibleForLapRepair( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
          || !std::isfinite( timelinePos ) )
         {
             m_excursion = false;
@@ -304,6 +311,12 @@ public:
             m_settling = false;
             m_excursion = false;
             return resync( d, Cause::Lap, nowMs );
+        }
+        if( !std::isfinite( e.audioLagMs ) )   // r4 fix iteration 1 (pass 10 A1): only the Lap repair runs on an unknown lag
+        {
+            m_excursion = false;
+            m_pendingFrames = 0.0;
+            return d;
         }
         const double earliestShownMs = std::isnan( shownFromMs ) ? nowMs : ( shownFromMs < nowMs ? shownFromMs : nowMs );
         if( !audibleAt( e, earliestShownMs, audioClockMs( e, nowMs, fps ) ) )
@@ -480,8 +493,14 @@ public:
     bool resyncStillWanted( Cause cause, const Eligibility &e, int displayFrame, double nowMs, double fps ) const
     {
         if( !m_anchorValid ) return true;   // no clock to measure against: the sync re-anchors it
+        // r4 fix iteration 1 (pass 10 A2 on 652ebb4e): the same gates as onPresent, minus the pending request itself: a failed or
+        // stalled sink, and a clock past the PCM end (or not yet audible), is no clock to seek on
+        Eligibility now = e;
+        now.syncPending = false;
+        if( !eligibleForLapRepair( now ) ) return false;
         if( cause == Cause::Lap ) return displayFrame < m_anchorFrame;
-        if( !fpsUsable( fps ) || !std::isfinite( nowMs ) ) return false;
+        if( !fpsUsable( fps ) || !std::isfinite( nowMs ) || !eligible( now ) ) return false;
+        if( !audibleAt( now, nowMs, audioClockMs( now, nowMs, fps ) ) ) return false;
         const double drift = driftMs( m_anchorFrame, m_anchorMs, nowMs, displayFrame, fps ) - e.audioLagMs;
         if( !std::isfinite( drift ) ) return false;   // unmeasurable now (no lag known): nothing is seeked on it
         const double t = thresholdMs( fps );

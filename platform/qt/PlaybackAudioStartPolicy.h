@@ -27,6 +27,7 @@
 #define PLAYBACKAUDIOSTARTPOLICY_H
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -328,7 +329,15 @@ public:
                 servedMs = m_sink.servedMs();
                 processedMs = m_sink.processedMs();
                 tryHandoverMs = m_sink.nowMs();
-                if( tryHandoverMs - beforeReadsMs <= kHandoverSlackMs || read >= kMaxHandoverAttempts ) break;
+                if( tryHandoverMs - beforeReadsMs <= kHandoverSlackMs ) break;
+                // fix iteration 1 (pass 10 A4 on 652ebb4e): at the cap a wide snapshot is positioned for the clock read right
+                // before it, never paired with the later one: the gate then opens late against that clock, and the post-open
+                // check below redoes it (or the lag probe measures what the kept open plays)
+                if( read >= kMaxHandoverAttempts )
+                {
+                    tryHandoverMs = beforeReadsMs;
+                    break;
+                }
             }
             const double tryLatencyMs = outputLatencyMs( servedMs, processedMs, m_hostBufferMs );
             const double tryQueuedMs = outputLatencyMs( servedMs, processedMs, 0.0 );   // pass 7 A4: old output still in the ring
@@ -395,7 +404,10 @@ private:
             const double processedMs = m_sink.processedMs();
             const double afterMs = m_sink.nowMs();
             if( !( afterMs - beforeMs <= kHandoverSlackMs ) ) continue;
-            if( contentExhausted( openedContentMs, sinceOpenMs, contentEndMs ) ) return std::numeric_limits<double>::quiet_NaN();
+            // fix iteration 1 (pass 10 A3 on 652ebb4e): drained = served to the end AND nothing served is still queued (a tail in
+            // the ring still plays, and the newest content served then times it like any other)
+            if( contentExhausted( openedContentMs, sinceOpenMs, contentEndMs ) && !( servedMs - processedMs > 0.0 ) )
+                return std::numeric_limits<double>::quiet_NaN();
             const double midMs = 0.5 * ( beforeMs + afterMs );
             return midMs + outputLatencyMs( servedMs, processedMs, m_hostBufferMs ) - ( plannedAudibleMs + sinceOpenMs );
         }
@@ -435,26 +447,31 @@ class SessionStamp
 {
 public:
     std::uint64_t current() const { return m_generation.load(); }
+    /*! r4 fix iteration 1 (adversary pass 10 A5 on 652ebb4e): the stop is published first (every runIfCurrent that checks after
+     *  this sees it), then a handover already past its check is waited for at most kInvalidateWaitMs: Pause on the GUI thread
+     *  never blocks on a descheduled audio worker. A handover that outlasts the wait finishes on the audio thread, where the
+     *  stop's queued silence follows it. */
+    static constexpr int kInvalidateWaitMs = 5;
     void invalidate()
     {
-        std::lock_guard<std::mutex> lock( m_mutex );
         ++m_generation;
+        if( m_mutex.try_lock_for( std::chrono::milliseconds( kInvalidateWaitMs ) ) ) m_mutex.unlock();
     }
     bool isCurrent( std::uint64_t stamp ) const { return stamp == m_generation.load(); }
     /*! r3 (adversary pass 7 A5 on 86546806): returns once no runIfCurrent() is in progress (a commit holds only the gate open
      *  and its ticket note), so an outcome read after it sees every handover that had already opened its gate. Not a stop. */
     void barrier()
     {
-        std::lock_guard<std::mutex> lock( m_mutex );
+        std::lock_guard<std::timed_mutex> lock( m_mutex );
     }
     /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A3 on 2a06342c): runs \a work (the gate open) only while \a stamp is
-     *  current, as ONE step with the check: invalidate() waits for a \a work in progress, so once a stop's invalidate()
-     *  returns no stale sync can open the gate (a handover that won the race finished before the stop, and the stop's
-     *  queued silence follows it). \a work must not call invalidate(). */
+     *  current, as ONE step with the check: a stop's invalidate() is published before it waits, so no sync checked after it
+     *  can open the gate; it waits (boundedly, r4 fix iteration 1) for a \a work already past its check, and the stop's
+     *  queued silence follows that handover on the audio thread. \a work must not call invalidate(). */
     template <typename Work>
     bool runIfCurrent( std::uint64_t stamp, Work &&work )
     {
-        std::lock_guard<std::mutex> lock( m_mutex );
+        std::lock_guard<std::timed_mutex> lock( m_mutex );
         if( stamp != m_generation.load() ) return false;
         work();
         return true;
@@ -462,7 +479,7 @@ public:
 
 private:
     std::atomic<std::uint64_t> m_generation { 0 };
-    std::mutex m_mutex;   // invalidate() and runIfCurrent()
+    std::timed_mutex m_mutex;   // runIfCurrent() and barrier(); invalidate() waits on it boundedly (r4 fix iteration 1)
 };
 
 /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A2 on 2a06342c): the outcome of each posted sync ticket, so an A/V resync is

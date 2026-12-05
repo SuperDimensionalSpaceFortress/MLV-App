@@ -1008,7 +1008,7 @@ TEST(PlaybackAudioStartEngine, R4P10A3_AServedTailStillQueuedIsMeasured)
     sink.advance(1000.0 - sink.clock);
     const StartReport report = engine.sync(0, sink.clock);
     ASSERT_TRUE(report.handedOver);
-    ASSERT_TRUE(sink.servedMs() - sink.processedMs() > 0.0);   // the fixture: the served tail is still queued
+    ASSERT_TRUE(sink.servedMs() > sink.processedMs());   // the fixture: the served tail is still queued
     ASSERT_TRUE(std::isfinite(report.contentLagMs));
     ASSERT_NEAR(0.0, report.contentLagMs, 1e-9);
 }
