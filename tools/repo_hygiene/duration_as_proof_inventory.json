@@ -4000,14 +4000,26 @@
     },
     {
       "path": "platform/qt/PlaybackSlipHistogram.h",
-      "anchor": "return std :: isfinite ( reallocMs ) && reallocMs > 0.0 ;",
+      "anchor": "if ( std :: isfinite ( s . totalMs ) && s . totalMs > 0.0 ) return true ;",
       "class": "run_proof",
       "clock": "qpc_stage_clock",
-      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r4 (r3 adversary pass 7 A2): presentSetupReachedAllocation reads a finite realloc part above zero as proof that an unreported setup block reached its texture (re)allocation span. The presenters (GpuDisplayViewport/GpuDisplayWindow raw and AMaZE routes, GpuPreviewProcessing) time that span (QElapsedTimer::nsecsElapsed, QPC-backed, ns resolution) only after the program and LUT parts succeeded and reset GpuPresentSetupTiming per present, so a block refused before it (a shader or LUT failure) leaves it 0. Used ONLY by noteUnreportedSetupBlock, and only while no block holds ordinal 1: a block that never reached the allocation does not take the allocation's ordinal, so the block that does allocate stays excluded as in the base. It changes the startup/steady split of later setups by at most one ordinal and never drops a sample from any count. No allocated flag exists in GpuPresentSetupTiming.",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r4 (r3 adversary pass 7 A2; iteration 1, r4 pass 8 A1/A2): presentSetupReachedAllocation reads a published setup total above zero as proof that the block got past its texture (re)allocation span: every presenter route (GpuDisplayViewport raw and AMaZE, GpuDisplayWindow) computes setupMs, the value it publishes as setup_ms, only AFTER that span, and GpuPresentSetupTiming is reset per present, so a block refused before it (shader, LUT or LUT-readiness failure) publishes none. The realloc part is NOT used: updateProcessingTexturesIfNeeded adds the blur allocation to it before the LUT-readiness refusal (pass 8 A1). Used only while no block holds ordinal 1, by notePresentSetup and noteUnreportedSetupBlock: a block that never reached the allocation does not take the allocation's ordinal. It shifts the startup/steady split of later setups by at most one ordinal and never drops a sample from any count. No allocated flag exists in GpuPresentSetupTiming.",
       "status": "open",
       "successor": "PLAYBACK-PRESENT-SETUP-RAN-FLAG-1",
       "lines": [
-        207
+        208
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackSlipHistogram.h",
+      "anchor": "return std :: isfinite ( samplingMs ) && samplingMs > 0.0 ;",
+      "class": "run_proof",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r4 iteration 1 (r4 adversary pass 8 A1): the companion of the published-total row in presentSetupReachedAllocation. A failed texture handoff AFTER the allocation returns before it publishes setup_ms but keeps the sampling part, which every presenter route times only after the allocation span (QElapsedTimer::nsecsElapsed, QPC-backed, ns resolution), so a finite sampling part above zero also proves the block allocated. Same limits as that row: ordinal-1 selection only, no count drops a sample. A sampling span that read 0 ns leaves the allocation undetected, which only moves ordinal 1 to the next allocating block.",
+      "status": "open",
+      "successor": "PLAYBACK-PRESENT-SETUP-RAN-FLAG-1",
+      "lines": [
+        210
       ]
     },
     {
@@ -4025,19 +4037,9 @@
       "anchor": "if ( ! std :: isfinite ( partMs ) || ! ( partMs > 0.0 ) ) return 0 ;",
       "class": "value_fallback_select",
       "clock": "qpc_stage_clock",
-      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (r1 adversary pass 4 A2/A3), r3 (r2 adversary pass 6 A1): presentSetupPartNs converts one timed part to whole nanoseconds for the sum presentSetupEffectiveMs uses ONLY when the setup total was never published (zero or below: a failed texture handoff returned before exporting setup_ms); a published total is read exactly as it is (the neighbouring row). The sum is in integer nanoseconds so parts covering exactly 50000000 ns read exactly 50.0. The > 0.0 only maps a zero, negative or non-finite part to 0 ns (it adds nothing to the sum either way); it never decides whether the block ran (presentSetupMeasured does) and never drops a sample from any count.",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (r1 adversary pass 4 A2/A3), r3 (r2 adversary pass 6 A1): presentSetupPartNs converts one timed part to whole nanoseconds for the sum presentSetupEffectiveMs uses ONLY when the setup total was never published (zero or below: a failed texture handoff returned before exporting setup_ms); a published total is not summed: since r4 iteration 1 (r4 adversary pass 8 A3) it is read rounded to whole ns through the same signed-ns conversion, so a 50000000 ns span published as 50.000000000000114 reads exactly 50.0 (no compare there needs a row; the earlier value-select row was rewritten away). The sum is in integer nanoseconds so parts covering exactly 50000000 ns read exactly 50.0. The > 0.0 only maps a zero, negative or non-finite part to 0 ns (it adds nothing to the sum either way); it never decides whether the block ran (presentSetupMeasured does) and never drops a sample from any count.",
       "lines": [
         280
-      ]
-    },
-    {
-      "path": "platform/qt/PlaybackSlipHistogram.h",
-      "anchor": "if ( ! std :: isfinite ( s . totalMs ) || s . totalMs > 0.0 ) return s . totalMs ;",
-      "class": "value_fallback_select",
-      "clock": "qpc_stage_clock",
-      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 2 (r1 adversary pass 5 A3): presentSetupEffectiveMs reads a published setup total (above zero, or non-finite) exactly as it is and replaces only an unpublished one (zero or below: a failed texture handoff returned before exporting setup_ms) with the sum of its timed parts, so a published 50.0 is never pushed over the strict 50 ms bar by a floating sum. A value select between the measured total and a lower-bound fallback; it never decides whether the block ran (presentSetupMeasured does) and never drops a sample from any count.",
-      "lines": [
-        287
       ]
     }
   ]

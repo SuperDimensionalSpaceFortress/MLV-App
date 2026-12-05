@@ -1467,6 +1467,7 @@ TEST(PlaybackSlipHistogram, AReplacedBlockThatNeverAllocatedNeverTakesTheAllocat
 {
     using playback_slip::SetupPart;
     playback_slip::PresentSetupSample amazeFail = framedSetup( 1.0, 0, SetupPart::Program );   // shader failed: no realloc
+    amazeFail.totalMs = 0.0;   // a refused present never computes or publishes setup_ms
     playback_slip::PresentSetupSample rawRetry = framedSetup( 70.0, 0, SetupPart::Realloc );
     rawRetry.partsMs[static_cast<size_t>( SetupPart::Realloc )] = 65.0;
     rawRetry.partsMs[static_cast<size_t>( SetupPart::Program )] = 5.0;
@@ -1511,6 +1512,108 @@ TEST(PlaybackSlipHistogram, AReplacedBlockThatNeverAllocatedNeverTakesTheAllocat
     ph.notePresentSetup( framedSetup( 70.0, 0 ) );                          // still the allocation
     const Summary phs = ph.finish( 1000.0, 0 );
     ASSERT_EQ( 0, phs.presentSetupOver50 );
+}
+
+// r4 iteration 1 (r4 adversary pass 8 A1): the realloc part is no proof of the allocation: the blur allocation adds to it
+// before the LUT-readiness refusal. An unreported block {total 0, Program 1, Lut 1, Realloc 1} never takes ordinal 1;
+// the allocating retry {total 70, Program 5, Realloc 65} does and is excluded.
+TEST(PlaybackSlipHistogram, ABlurReallocBeforeALutRefusalIsNotTheAllocation)
+{
+    using playback_slip::SetupPart;
+    playback_slip::PresentSetupSample refused;
+    refused.displayFrame = 0;
+    refused.totalMs = 0.0;
+    refused.partsMs[static_cast<size_t>( SetupPart::Program )] = 1.0;
+    refused.partsMs[static_cast<size_t>( SetupPart::Lut )] = 1.0;
+    refused.partsMs[static_cast<size_t>( SetupPart::Realloc )] = 1.0;
+    playback_slip::PresentSetupSample retry;
+    retry.displayFrame = 0;
+    retry.totalMs = 70.0;
+    retry.partsMs[static_cast<size_t>( SetupPart::Program )] = 5.0;
+    retry.partsMs[static_cast<size_t>( SetupPart::Realloc )] = 65.0;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    ASSERT_TRUE( noteUnreportedSample( h, refused ) );
+    h.notePresentSetup( retry );
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 0, s.presentSetupSamplesAfterFirst );
+    ASSERT_EQ( 0, s.presentSetupOver50 );
+    // a failed handoff AFTER the allocation (total unpublished, sampling timed) did allocate: it takes ordinal 1
+    playback_slip::PresentSetupSample handoffFail = refused;
+    handoffFail.partsMs[static_cast<size_t>( SetupPart::Sampling )] = 0.5;
+    SlipHistogram a;
+    a.reset( 0, kNativeFps );
+    ASSERT_TRUE( noteUnreportedSample( a, handoffFail ) );
+    a.notePresentSetup( framedSetup( 70.0, 1 ) );
+    const Summary as = a.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, as.presentSetupOver50Startup );
+}
+
+// r4 iteration 1 (r4 adversary pass 8 A2): a REPORTED setup refused before the allocation (frame 0, shown by the RGB16
+// fallback) takes no ordinal; it is still the legacy first. The allocating setup on frame 1 then holds ordinal 1, which
+// is never startup: it is counted steady (fail-closed), and over_50 stays startup + steady.
+TEST(PlaybackSlipHistogram, AReportedSetupRefusedBeforeTheAllocationNeverMakesTheAllocationStartup)
+{
+    using playback_slip::SetupPart;
+    playback_slip::PresentSetupSample refused;
+    refused.displayFrame = 0;
+    refused.totalMs = 0.0;
+    refused.partsMs[static_cast<size_t>( SetupPart::Program )] = 1.0;
+    playback_slip::PresentSetupSample alloc;
+    alloc.displayFrame = 1;
+    alloc.totalMs = 70.0;
+    alloc.partsMs[static_cast<size_t>( SetupPart::Program )] = 5.0;
+    alloc.partsMs[static_cast<size_t>( SetupPart::Realloc )] = 65.0;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( refused );
+    h.notePresentSetup( alloc );
+    for( int f = 2; f <= 5; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );   // ordinals 2..5: startup
+    h.notePresentSetup( framedSetup( 60.0, 6 ) );                                 // ordinal 6: steady
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_NEAR( 1.0, s.presentSetupFirstMs, 1e-12 );   // the legacy first is unchanged
+    ASSERT_EQ( 2, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 2, s.presentSetupOver50Steady );
+}
+
+// r4 iteration 1 (r4 adversary pass 8 A3, pre-existing): a PUBLISHED total that is a difference of ms stamps
+// (start 1000000001 ns, end 1050000001 ns) reads 50.000000000000114; it is read at ns resolution: exactly 50.0, no stall.
+TEST(PlaybackSlipHistogram, APublishedStampDifferenceIsReadAtNanosecondResolution)
+{
+    playback_slip::PresentSetupSample edge = framedSetup( 50.0, 5 );
+    edge.totalMs = 1050000001.0 / 1000000.0 - 1000000001.0 / 1000000.0;
+    edge.partsMs.fill( 0.0 );
+    ASSERT_TRUE( edge.totalMs > 50.0 );   // the fixture really has the floating excess
+    ASSERT_TRUE( playback_slip::presentSetupEffectiveMs( edge ) == 50.0 );
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    for( int f = 0; f <= 4; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );
+    h.notePresentSetup( edge );
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 0, s.presentSetupOver50 );
+    ASSERT_TRUE( s.presentSetupMaxSteadyMs == 50.0 );
+    // one ns more is a stall; exact decimal totals read back unchanged
+    playback_slip::PresentSetupSample over = edge;
+    over.totalMs = 1050000002.0 / 1000000.0 - 1000000001.0 / 1000000.0;
+    ASSERT_TRUE( playback_slip::presentSetupEffectiveMs( over ) > 50.0 );
+    ASSERT_TRUE( playback_slip::presentSetupEffectiveMs( framedSetup( 50.403, 1 ) ) == 50.403 );
+    // differential: generated published stamp differences against the exact ns oracle
+    unsigned long long state = 0x2545F4914F6CDD1DULL;
+    int mismatches = 0;
+    for( int c = 0; c < 20000; ++c )
+    {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        const long long startNs = static_cast<long long>( ( state >> 17 ) % 100000000000ULL );
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        const long long spanNs = c % 2 == 0 ? 50000000LL - 1 + static_cast<long long>( ( state >> 17 ) % 3 )
+                                            : 1 + static_cast<long long>( ( state >> 17 ) % 100000000ULL );
+        playback_slip::PresentSetupSample g = framedSetup( 1.0, 7 );
+        g.partsMs.fill( 0.0 );
+        g.totalMs = static_cast<double>( startNs + spanNs ) / 1000000.0 - static_cast<double>( startNs ) / 1000000.0;
+        if( !( playback_slip::presentSetupEffectiveMs( g ) == static_cast<double>( spanNs ) / 1000000.0 ) ) ++mismatches;
+    }
+    ASSERT_EQ( 0, mismatches );
 }
 
 // PLAYBACK-PRESENT-TAIL-TIMING-1: each setup block carries the window from the previous present's swap return to its

@@ -198,13 +198,16 @@ inline bool presentSetupMeasured( const PresentSetupSample &s )
     return false;
 }
 
-/*! r4 (r3 adversary pass 7 A2): the block reached its texture (re)allocation span. The presenters time that span
- *  (realloc_ms) only after the program and LUT parts succeeded, so a block refused before it (a shader or LUT failure)
- *  leaves the part 0 and allocated nothing. */
+/*! r4 (r3 adversary pass 7 A2): the block got past its texture (re)allocation span. Every presenter route (the viewport's
+ *  raw and AMaZE routes, the window's route) computes setupMs (published as setup_ms) and times the sampling part only
+ *  AFTER that span, so a block refused before it (a shader, LUT or LUT-readiness failure) has neither. r4 iteration 1
+ *  (pass 8 A1): the realloc part is NOT that proof: updateProcessingTexturesIfNeeded adds the blur allocation to it
+ *  before the LUT-readiness refusal. A failed handoff after the allocation keeps its sampling part. */
 inline bool presentSetupReachedAllocation( const PresentSetupSample &s )
 {
-    const double reallocMs = s.partsMs[static_cast<size_t>( SetupPart::Realloc )];
-    return std::isfinite( reallocMs ) && reallocMs > 0.0;
+    if( std::isfinite( s.totalMs ) && s.totalMs > 0.0 ) return true;
+    const double samplingMs = s.partsMs[static_cast<size_t>( SetupPart::Sampling )];
+    return std::isfinite( samplingMs ) && samplingMs > 0.0;
 }
 
 /*! PLAYBACK-PRESENT-TAIL-TIMING-1: what the window before a setup block held. Pre-registered, first match wins
@@ -295,7 +298,8 @@ inline SetupPart presentSetupMaxPart( const PresentSetupSample &s )
     return static_cast<SetupPart>( best );
 }
 
-/*! The setup's measured duration. A published total (above zero) or a non-finite one is read exactly as it is. A total
+/*! The setup's measured duration. A non-finite total is read exactly as it is; a published one (above zero) is read at
+ *  whole-ns resolution (r4 iteration 1, pass 8 A3: see the body). A total
  *  of zero or below was never published: a failed texture handoff returns before it exports setup_ms while keeping the
  *  parts it timed, so the block is then the sum of its finite timed parts, a lower bound (r2, r1 adversary pass 4
  *  A2/A3). Only the unpublished total is replaced, so a published 50.0 never becomes 50.000000000000007 through a
@@ -314,7 +318,14 @@ inline long long presentSetupPartNs( double partMs )
 
 inline double presentSetupEffectiveMs( const PresentSetupSample &s )
 {
-    if( !std::isfinite( s.totalMs ) || s.totalMs > 0.0 ) return s.totalMs;
+    if( !std::isfinite( s.totalMs ) ) return s.totalMs;
+    // r4 iteration 1 (r4 adversary pass 8 A3): a published total is itself a difference of nsecsElapsed() / 1e6 stamps,
+    // so an exact 50000000 ns span can read 50.000000000000114. It is read at the clock's resolution: rounded to whole
+    // ns (exact totals such as 50.0 or 50.403 read back unchanged); a total at or past the cap is read as it is. A total
+    // that rounds to 0 ns (zero or below: never published) is replaced as before.
+    const long long publishedNs = presentSetupSignedNs( s.totalMs );
+    if( publishedNs > 0 )
+        return publishedNs >= kPresentSetupPartNsCap ? s.totalMs : static_cast<double>( publishedNs ) / 1000000.0;
     long long timedNs = 0;   // saturating: every addend is at most the cap, so the sum never exceeds twice it
     for( const double partMs : s.partsMs )
         timedNs = std::min( kPresentSetupPartNsCap, timedNs + presentSetupPartNs( partMs ) );
@@ -745,7 +756,7 @@ public:
 
     /*! r4 (r3 adversary pass 7 A2): one unreported setup block \a s, as MainWindow sees it. A phantom (presentSetupMeasured
      *  false) takes nothing. Ordinal 1 is the session's one-time texture allocation, so a block that stopped before the
-     *  allocation span (its realloc part never timed, e.g. an AMaZE shader failure) never takes it: the block that does
+     *  allocation span (presentSetupReachedAllocation false, e.g. an AMaZE shader failure) never takes it: the block that does
      *  allocate (the raw retry) then holds ordinal 1 and stays excluded, as in the base. Every later block takes its
      *  ordinal as before (r2 pass 4 A1). */
     void noteUnreportedSetupBlock( const PresentSetupSample &s )
@@ -766,7 +777,13 @@ public:
         // exclusion (it is then counted steady: fail-closed). The ordinal saturates past the window (pass 3 A4), so it
         // never overflows however long the session.
         const bool measured = presentSetupMeasured( s );
-        if( measured && m_setupMeasured <= 1 + kPresentSetupStartupSamples ) ++m_setupMeasured;
+        // r4 iteration 1 (r4 adversary pass 8 A2): ordinal 1 is the allocation, so while it is free a measured setup that
+        // never got past the allocation (a refused present whose frame the RGB16 fallback showed) takes no ordinal. It is
+        // still the legacy first when it comes first; the allocating setup then takes ordinal 1, which is never startup
+        // (counted steady: fail-closed, as for a phantom first, r2 pass 3 A1).
+        if( measured && ( m_setupMeasured > 0 || presentSetupReachedAllocation( s ) )
+         && m_setupMeasured <= 1 + kPresentSetupStartupSamples )
+            ++m_setupMeasured;
         if( !m_setupFirstKnown )
         {
             m_setupFirstKnown = true;
