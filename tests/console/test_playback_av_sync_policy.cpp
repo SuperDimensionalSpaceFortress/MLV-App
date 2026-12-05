@@ -1812,6 +1812,28 @@ TEST( PlaybackAvSyncPolicy, R5P12A1_ATimedOutBarrierLeavesTheAwaitedResyncsUnset
     AV_CHECK( settleAt > 0 && smokeAt - settleAt < 300, "settled only past the barrier" );
 }
 
+/* R5P13A1 (r5 fix iteration 1, adversary pass 13 A1 on 2c3eb453): 25 fps, anchor frame 50 at 1000 ms; frame 60 at 1100 ms asks for
+ * an AudioBehind resync, and a seek supersedes it before the consumer runs: the consumer applies the seek's ordinary sync (anchor 70
+ * at 1150 ms), which is not the A/V resync and books nothing. At 1400 ms frame 85 is 350 ms ahead of the audio: that genuine
+ * AudioBehind resync must not be Suppressed by limits charged to the superseded request. The consumer says whether its anchor
+ * applies the A/V resync (avSyncResync). */
+TEST( PlaybackAvSyncPolicy, R5P13A1_ASupersededResyncBooksNothingAtTheSeeksAnchor )
+{
+    const double fps = 25.0;
+    const Eligibility e = allEligible();
+    Controller c;
+    c.anchor( 50, 1000.0 );
+    const Decision asked = c.onPresent( e, 60, 60.0, 1100.0, fps );
+    AV_CHECK( asked.action == Action::ResyncAudio && asked.cause == Cause::AudioBehind, "asked: drift=" + fmt( asked.driftMs ) );
+    c.anchor( 70, 1150.0 );   // the seek's ordinary sync, applied by the consumer
+    const Decision genuine = c.onPresent( e, 85, 85.0, 1400.0, fps );
+    AV_CHECK( genuine.action == Action::ResyncAudio && genuine.cause == Cause::AudioBehind,
+              "the superseded request was booked: action=" + std::string( playback_av_sync::actionName( genuine.action ) ) );
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    AV_CHECK( source.contains( QStringLiteral( "m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );" ) ),
+              "the consumer says whether it applies the A/V resync" );
+}
+
 /* R5P11A2 (r5, adversary pass 11 A2 on 489c5da4): the tick's catch-up is measured from where the tick's OWN request lands, since
  * MainWindow adds it on top of that request (withCatchUp). The adversary's input: 25 fps, anchor frame 100 at 1000 ms, landed lag
  * 60 ms, picture at 100, tick at 1500 ms with a 12.5-frame request: the audio is at 4440 ms (frame 111), behind where the request
