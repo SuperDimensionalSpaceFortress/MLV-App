@@ -22,11 +22,13 @@ import base64
 import functools
 import hashlib
 import json
+import math
 import re
 import shutil
 import subprocess
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 
 from tools.repo_hygiene.test_dual_venue_evidence import (
@@ -6220,6 +6222,184 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
         tok = text[text.index("$tokenId = [Security.Principal.WindowsIdentity]::GetCurrent()"):text.index("$factSid = [string]$tokenId.User.Value")]
         self.assertIn("if (& $pinBudgetSpent) { throw", tok, "the bound is read after the token is acquired and before its SID read")
+
+    def test_pin_r9_a1_every_native_fill_read_checks_the_bound_after_its_buffer_is_allocated(self) -> None:
+        """r9 (adversary pass 13 A1 / pass 14 A1 on 97351d0a, introduced, major): Names read its spent check BEFORE AllocHGlobal, so an allocation that crossed the bound still started the
+        filling GetTokenInformation; the job list (ListedPids) took no check at all between its allocation and QueryInformationJobObject. Both now read the check right before the filling
+        read (after the allocation), under new type names (ProcessPinNative4, ProcessJobNative2). Property over every stop point k: nothing is read after the check that read spent."""
+        got = self.snapshot_and_wait(
+            "$null = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]4) = [int64[]]@(1) } -Elevated $false\n"
+            "$t4 = 'AttrCudaWin32.ProcessPinNative4' -as [type]; $j2 = $null; Initialize-AttrCudaProcessJobNative; $j2 = 'AttrCudaWin32.ProcessJobNative2' -as [type]\n"
+            "$o = [ordered]@{ pin = ($null -ne $t4); job = ($null -ne $j2) }\n"
+            "if ($null -ne $j2) { $e = 0; $h = $j2::Create([ref]$e)\n"
+            "  $global:c = 0; $o['jobNull'] = ($null -eq $j2::ListedPids($h, $null)); $o['jobSpent'] = @(($null -eq $j2::ListedPids($h, [Func[bool]]{ $global:c++; $true })), $global:c)\n"
+            "  $global:c = 0; $r = $j2::ListedPids($h, [Func[bool]]{ $global:c++; $false }); $o['jobInTime'] = @(($null -ne $r), $global:c); $h.Dispose() }\n"
+            "$o | ConvertTo-Json -Compress -Depth 5", timeout=180)
+        self.assertTrue(got["pin"], f"the changed Names is a new type, ProcessPinNative4: {got}")
+        self.assertTrue(got["job"], f"the changed ListedPids is a new type, ProcessJobNative2: {got}")
+        self.assertTrue(got["jobNull"], "no spent check at all reads nothing (fail closed)")
+        self.assertEqual(got["jobSpent"], [True, 1], f"a check that reads spent starts no QueryInformationJobObject: {got}")
+        self.assertEqual(got["jobInTime"], [True, 1], f"control: in time the empty job is read, after one check: {got}")
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        self.assertNotIn("ProcessPinNative3", text, "a changed native definition takes a new type name")
+        self.assertNotIn("ProcessJobNative1", text, "a changed native definition takes a new type name")
+        for start, end, fill in (("public static string[] Names(", "'}') -join", "GetTokenInformation(token, 3, buf"),
+                                 ("public static long[] ListedPids(", "'}') -join", "QueryInformationJobObject(h, 3, buf")):
+            body = text[text.index(start):]
+            body = body[:body.index(end)]
+            alloc, fill_at = body.index("AllocHGlobal("), body.index(fill)
+            gap = body[alloc:fill_at]
+            self.assertIn("spent()", gap, f"{start}: the bound is read after the allocation and before {fill}")
+
+    def test_pin_r9_g6_every_not_ok_pin_set_flags_a_repin_and_keeps_the_30s_clock(self) -> None:
+        """r9 (CoS G6 + G8, adversary pass 13 A2): a failed pin set used to be signalled by nulling $script:VenueBaselineClock, which also switched off the short-grant 30 s expiry (it runs
+        only on a clock). ONE flag, "re-pin on the next long grant" ($script:VenueBaselineRepin), is now set for EVERY not-ok pin result (native-not-loaded, deadline-exceeded, any other) and the
+        clock is kept. Both outcomes set the flag; the next long grant lists and pins again; and after a failed set a 4 s grant 31 s later clears the listing (G8)."""
+        module = DV / "VenueChain.psm1"
+        proc = run_pwsh(["-Command",
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n"
+            "$exe = (Get-Process -Id $PID).Path; $global:fakeMs = 0.0; $global:pinErr = ''; $global:pinOk = $false; $global:lists = 0\n"
+            "& $m { function script:New-VenueBoundedClock { $c = [pscustomobject]@{}; Add-Member -InputObject $c -MemberType ScriptProperty -Name Elapsed -Value { [pscustomobject]@{ TotalMilliseconds = [double]$global:fakeMs } }; $c }\n"
+            "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, [double]$BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { $global:lists++; return @{ ([int64]600) = [int64[]]@(1) } }; $null }\n"
+            "  function script:Start-VenuePinNativeCompile { }\n"
+            "  function script:Open-AttrCudaProcessBaselinePins { [pscustomobject]@{ ok = $global:pinOk; error = $global:pinErr; closed = $false; pins = @{}; census = @{}; elevated = $null } } }\n"
+            "$o = [ordered]@{}\n"
+            "foreach ($c in @(@('notLoaded', 'pin-open-failed: native-not-loaded'), @('deadline', 'pin-open-failed: deadline-exceeded'), @('unknown', 'baseline-unknown'))) {\n"
+            "  & $m { $script:VenueBaselineClock = $null }; $global:fakeMs = 0.0; $global:pinErr = $c[1]; $global:pinOk = $false\n"
+            "  $null = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -TimeoutSec 5\n"
+            "  $o[$c[0]] = @((& $m { $script:VenueBaselineRepin -eq $true }), (& $m { $null -ne $script:VenueBaselineClock })) }\n"
+            # the next long grant in time lists and pins again, and an ok set clears the flag
+            "$global:lists = 0; $global:pinOk = $true; $global:pinErr = $null\n"
+            "$null = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -TimeoutSec 5\n"
+            "$o['repinned'] = @($global:lists, (& $m { $script:VenueBaselineRepin -eq $true }))\n"
+            # G8: a failed set, then a 4 s grant once the listing is 31 s old: the listing is cleared
+            "$global:pinOk = $false; $global:pinErr = 'pin-open-failed: deadline-exceeded'; & $m { $script:VenueBaselineClock = $null }\n"
+            "$null = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -TimeoutSec 5\n"
+            "& $m { $script:VenueBaselineClock = [pscustomobject]@{ Elapsed = [pscustomobject]@{ TotalSeconds = 31.0 } } }\n"
+            "$null = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -TimeoutSec 4\n"
+            "$o['shortExpiry'] = @((& $m { $null -eq $script:VenueBaseline }), (& $m { $null -eq $script:VenueBaselinePins }))\n"
+            "$o | ConvertTo-Json -Compress"], timeout=180)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout.strip().splitlines()[-1])
+        for case in ("notLoaded", "deadline", "unknown"):
+            self.assertEqual(got[case], [True, True], f"{case}: a not-ok set flags a re-pin and keeps the clock: {got}")
+        self.assertEqual(got["repinned"], [1, False], f"the next long grant lists and pins again, and an ok set clears the flag: {got}")
+        self.assertEqual(got["shortExpiry"], [True, True], f"G8: after a failed set, a short grant past 30 s clears the listing: {got}")
+        text = module.read_text(encoding="utf-8")
+        call = text[text.index("function Invoke-VenueBoundedProcess"):text.index("function Get-VenueDriverScriptMissing")]
+        self.assertNotIn("$script:VenueBaselineClock = $null }", call.split("} elseif ($TimeoutSec -lt 5")[0], "the refresh branch never nulls the clock")
+
+    BUDGET_ORACLE_BUDGETS = (0.0, -0.0, -1.0, 5.0, 1000.0, float("nan"), float("inf"), float("-inf"))
+    BUDGET_ORACLE_ELAPSED = (0.0, 4.999, 5.0, 5.001, 999.0, 1000.0, float("nan"), float("inf"), None, "x")
+
+    @staticmethod
+    def budget_oracle(budget: float, elapsed: object, need: float) -> bool:
+        if budget == 0.0 and not math.isnan(budget):
+            return False
+        if math.isnan(budget) or math.isinf(budget) or budget < 0:
+            return True
+        if not isinstance(elapsed, float) or math.isnan(elapsed) or math.isinf(elapsed):
+            return True
+        if need > 0:
+            return (Fraction(budget) - Fraction(elapsed)) < Fraction(need)
+        return not (Fraction(elapsed) < Fraction(budget))
+
+    def test_pin_r9_g7_one_bound_predicate_is_the_only_reader_of_budget_ms(self) -> None:
+        """r9 (CoS G7, adversary pass 13 A4 / pass 14 A5): three predicates read -BudgetMs with three rules ($pinBudgetSpent and $overBudget took a negative budget as unbounded, $snapSpent
+        as spent, NaN went both ways), so one snapshot refused the pin proof while it ran the scan. Test-AttrCudaBudgetSpent is now the ONLY reader: 0 is no bound, any other budget that is
+        not one finite positive number is spent, an elapsed read that is not one finite number is spent, and a read at the bound has no allowance left. Differential over a generated grid
+        against an exact oracle (fractions.Fraction); the opener and the listing refuse a negative and a NaN budget alike; and a scan allow-list fails on any inline $BudgetMs comparison."""
+        cases = []
+        for b in self.BUDGET_ORACLE_BUDGETS:
+            for e in self.BUDGET_ORACLE_ELAPSED:
+                for n in (0.0, 1000.0):
+                    cases.append((b, e, n))
+        def ps(v: object) -> str:
+            if v is None:
+                return "$null"
+            if isinstance(v, str):
+                return "'" + v + "'"
+            if math.isnan(v):
+                return "[double]::NaN"
+            if math.isinf(v):
+                return "[double]::PositiveInfinity" if v > 0 else "[double]::NegativeInfinity"
+            return "([double]'" + repr(v) + "')"
+        rows = "\n".join(f"$r.Add([bool](Test-AttrCudaBudgetSpent -BudgetMs {ps(b)} -ElapsedMs {ps(e)} -NeedMs {ps(n)}))" for b, e, n in cases)
+        got = self.snapshot_and_wait(
+            "$r = [System.Collections.Generic.List[bool]]::new()\n" + rows + "\n"
+            "$o = [ordered]@{ grid = @($r) }\n"
+            "$o['unbounded'] = @((Test-AttrCudaBudgetSpent -BudgetMs 0.0 -Unbounded), (Test-AttrCudaBudgetSpent -BudgetMs -1.0 -Unbounded), (Test-AttrCudaBudgetSpent -BudgetMs ([double]::NaN) -Unbounded), (Test-AttrCudaBudgetSpent -BudgetMs 5.0 -Unbounded))\n"
+            "$sp = { param($Id, $Ticks) [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = { 'alive' }; reopen = $null; handle = $null } }\n"
+            "foreach ($c in @(@('neg', -5.0), @('nan', [double]::NaN))) {\n"
+            "  $p = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]600) = [int64[]]@(1) } -OpenPin $sp -Elevated $false -BudgetMs $c[1] -Clock { 0.0 }\n"
+            "  $l = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -Processes @((Row 600 4 $t)) -BudgetMs $c[1] -Clock { 0.0 }\n"
+            "  $o[$c[0]] = @($p.ok, [string]$p.error, ($null -eq $l)) }\n"
+            "$p = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]600) = [int64[]]@(1) } -OpenPin $sp -Elevated $false -BudgetMs 4000.0 -Clock { 0.0 }\n"
+            "$l = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -Processes @((Row 600 4 $t)) -BudgetMs 4000.0 -Clock { 0.0 }\n"
+            "$o['inTime'] = @($p.ok, ($null -ne $l))\n"
+            "$o | ConvertTo-Json -Compress -Depth 5", timeout=300)
+        want = [self.budget_oracle(b, e, n) for b, e, n in cases]
+        mismatches = [(cases[i], got["grid"][i], want[i]) for i in range(len(cases)) if got["grid"][i] != want[i]]
+        self.assertEqual(mismatches, [], "the predicate agrees with the exact oracle on every generated case")
+        self.assertEqual(got["unbounded"], [True, False, False, False], f"only a budget of 0 is no bound: {got}")
+        for case in ("neg", "nan"):
+            ok, err, listing_none = got[case]
+            self.assertFalse(ok, f"{case}: the opener refuses an unusable bound: {got}")
+            self.assertIn("deadline-exceeded", err, f"{case}: {got}")
+            self.assertTrue(listing_none, f"{case}: the listing refuses the same bound by the same rule: {got}")
+        self.assertEqual(got["inTime"], [True, True], f"control: a usable bound in time pins and lists: {got}")
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        pred_start = text.index("function Test-AttrCudaBudgetSpent")
+        pred_end = text.index("\n}\n", pred_start)
+        outside = text[:pred_start] + text[pred_end:]
+        allowed = ("-BudgetMs $BudgetMs", "[double]$BudgetMs = 0")
+        stray = []
+        for i, line in enumerate(outside.splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            rest = line
+            for a in allowed:
+                rest = rest.replace(a, "")
+            if "$BudgetMs" in rest:
+                stray.append((i, line.strip()[:160]))
+        self.assertEqual(stray, [], "Test-AttrCudaBudgetSpent is the only reader of $BudgetMs (allow-list: -BudgetMs $BudgetMs, the param declaration)")
+
+    def test_pin_r9_pass14_a2_an_assigned_job_that_cannot_be_read_is_typed_never_the_listing_fallback(self) -> None:
+        """r9 (adversary pass 14 A2 on 97351d0a, introduced, major): once AssignSelf succeeds this process stays in the job, but a first list that could not be read returned ok=$false like
+        a job that was never entered, so the export fell back to the listing proof (and could emit EXPORT_TIMEOUT/40). It now returns assigned=$true with 'job-assigned-unreadable', and
+        the export job reads that as an unconfirmed kill (exit 48), never as the listing fallback."""
+        got = self.snapshot_and_wait(
+            "$j = Enter-AttrCudaProcessJob -ReadPids { $null }\n"
+            "$o = [ordered]@{ bad = @($j.ok, $j.assigned, [string]$j.error, ($null -eq $j.handle)) }\n"
+            "$j2 = Enter-AttrCudaProcessJob; $o['good'] = @($j2.ok, $j2.assigned); Close-AttrCudaProcessJob -Job $j2\n"
+            "$o | ConvertTo-Json -Compress -Depth 5", timeout=180)
+        ok, assigned, err, no_handle = got["bad"]
+        self.assertFalse(ok, got)
+        self.assertTrue(assigned, f"the process is in the job once AssignSelf succeeded: {got}")
+        self.assertTrue(err.startswith("job-assigned-unreadable"), got)
+        self.assertTrue(no_handle, got)
+        self.assertEqual(got["good"], [True, True], got)
+        job = (ROOT / "tools" / "profiling" / "bachelor" / "export-stage-job.ps1").read_text(encoding="utf-8")
+        self.assertIn("if (-not $exportInJob -and -not $exportJobAssigned) { $exportTree =", job, "an assigned job never takes the listing record")
+        self.assertIn("error = 'job-assigned-unreadable'", job, "an assigned job that cannot be read is an unconfirmed kill")
+
+    def test_pin_r9_pass14_a3_a_throw_after_the_native_open_disposes_the_handle(self) -> None:
+        """r9 (adversary pass 14 A3 on 97351d0a, introduced, major): in the native opener a throw after Open (GetNewClosure, a conversion) and before the record is emitted left the acquired
+        handle undisposed (it had not reached the cleanup list). Everything after the open now runs in a try whose catch disposes the handle and rethrows (the set is then refused)."""
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        opener = text[text.index("function Open-AttrCudaProcessBaselinePins"):text.index("function Close-AttrCudaProcessBaselinePins")]
+        native = opener[opener.index("$OpenPin = {"):opener.index("foreach ($bk in @($Baseline.PSBase.Keys))")]
+        after_open = native[native.index("$pinH = [AttrCudaWin32.ProcessPinNative4]::Open("):]
+        self.assertTrue(after_open.splitlines()[1].strip().startswith("try {"), f"the statement after the open starts the guarded block: {after_open.splitlines()[1]}")
+        self.assertIn("} catch { if ($null -ne $pinH) { try { $pinH.Dispose() } catch { } }; throw }", after_open, "a throw before the record is emitted disposes the handle")
+        got = self.snapshot_and_wait(
+            "$o = [ordered]@{}\n"
+            # control: the guarded block changes nothing on the success path (a real open of this process through the native opener)
+            "$p = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]$PID) = [int64[]]@((Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks) } -Elevated $false\n"
+            "$o['control'] = @($p.ok, $p.census['pinned'] + $p.census['mismatch']); Close-AttrCudaProcessBaselinePins -Pins $p\n"
+            "$o | ConvertTo-Json -Compress -Depth 5", timeout=180)
+        self.assertTrue(got["control"][0], f"control: the native opener pins this process: {got}")
 
     def test_job_r4_real_host_an_orphan_stays_listed_and_an_outside_process_never_is(self) -> None:
         """r4, real job, no app and no clip: the harness enters its job, starts a root whose child starts an orphan (its parent exits), and reads the job. The orphan is listed and the kill is
