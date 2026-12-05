@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import re
 import shutil
 import subprocess
@@ -22,6 +23,7 @@ import tempfile
 import unicodedata
 import unittest
 from collections.abc import Iterator
+from fractions import Fraction
 from pathlib import Path
 
 from tools.repo_hygiene import ci_pipeline_part_plan as plan
@@ -59,8 +61,11 @@ def parts_over_budget(load_millis: list[int]) -> list[int]:
     load_millis = list(load_millis)
     if not all(plan._is_whole(millis) for millis in load_millis):
         raise ValueError(f"part loads must be whole milliseconds: {load_millis!r}")
-    # int(): an int subclass cannot answer the comparison its own way (pass 5 A4).
-    return [part for part, millis in enumerate(load_millis, start=1) if int(millis) > PART_BUDGET_SECONDS * 1000]
+    # int.__int__ is the base slot, called unbound: it returns the stored value as a plain int and no
+    # subclass hook runs. A comparison on the subclass would call its own __gt__ (pass 5 A4), and int()
+    # calls its own __int__ (sol r1b B2: an __int__ returning 0 priced 1,560,001 ms as under budget).
+    stored = [int.__int__(millis) for millis in load_millis]
+    return [part for part, millis in enumerate(stored, start=1) if millis > PART_BUDGET_SECONDS * 1000]
 
 
 def _read_workflow() -> str:
@@ -1141,6 +1146,36 @@ class PartJobStructureTests(unittest.TestCase):
                 return False
 
         self.assertEqual(parts_over_budget([NeverGreater(PART_BUDGET_SECONDS * 1000 + 1)]), [1])
+
+    def test_parts_over_budget_ignores_an_overridden_int_conversion(self) -> None:
+        # sol r1b B2: int() calls a subclass's own __int__, so an __int__ returning 0 priced a stored
+        # 1,560,001 ms as 0 and the over-budget part went unreported ([] instead of [1]).
+        class UnderpricedMillis(int):
+            def __int__(self) -> int:
+                return 0
+
+        self.assertEqual(parts_over_budget([UnderpricedMillis(PART_BUDGET_SECONDS * 1000 + 1)]), [1])
+
+    def test_parts_over_budget_matches_an_exact_oracle_on_generated_loads(self) -> None:
+        # Differential property test (FIX-ROUND-CLASS-SWEEP-1 item 4): generated loads around the budget,
+        # some wrapped in subclasses whose every conversion and comparison hook lies, against an exact
+        # Fraction oracle over the stored values. Any hook the helper trusts shows up as a mismatch.
+        budget = PART_BUDGET_SECONDS * 1000
+
+        def liar(name: str, answer: object) -> type:
+            hooks = ("__int__", "__index__", "__gt__", "__lt__", "__ge__", "__le__", "__eq__", "__ne__", "__float__")
+            return type(name, (int,), {hook: (lambda self, *args, _a=answer: _a) for hook in hooks})
+
+        liars = (liar("SaysZero", 0), liar("SaysHuge", 2**62), liar("SaysFalse", False), liar("SaysTrue", True))
+        rng = random.Random(20261205)
+        for case in range(400):
+            count = rng.randint(1, 7)
+            stored = [rng.choice((budget - 1, budget, budget + 1, 0, plan.MAX_MILLIS, rng.randint(0, plan.MAX_MILLIS)))
+                      for _ in range(count)]
+            loads = [rng.choice(liars)(value) if rng.random() < 0.5 else value for value in stored]
+            expected = [part for part, value in enumerate(stored, start=1) if Fraction(value) > Fraction(budget)]
+            with self.subTest(case=case, stored=stored):
+                self.assertEqual(parts_over_budget(loads), expected)
 
     def test_a_comment_inside_a_keyed_block_is_not_a_child(self) -> None:
         # pass 5 A2: a nine-space comment right under `with:` or `run: |` refused the real job.
