@@ -361,6 +361,23 @@ TEST(PlaybackAudioStartSession, R9P20A1b_EveryInterleavingKeepsTheNewestPlaysFir
     ASSERT_TRUE(checked > 9000);
 }
 
+// r9, sol adversary pass 21 A1 on 279b5dfc: Play A (Drop Frame on) starts its audio at frame 100; Pause, Drop Frame off, Play B,
+// Drop Frame on mid-B. B skipped the only clear (it ran only with Drop Frame on), so B's later sync was posted under A's epoch and
+// B's summary printed A's sync_frame=100. Every Play start clears the slot (a new epoch), whatever Audio Output and Drop Frame are.
+TEST(PlaybackAudioStartSession, R9P21A1_EveryPlayStartClearsItsStartReport)
+{
+    const QString mw = sourceFile("platform/qt/MainWindow.cpp");
+    const QString start = bodyBetween(mw, QStringLiteral("//Start Audio"),
+                                      QStringLiteral("m_pAudioPlayback->prepare( ui->horizontalSliderPosition->value() );"));
+    ASSERT_FALSE(start.isEmpty());
+    const int clear = start.indexOf(QStringLiteral("m_pAudioPlayback->clearStartReport();"));
+    const int audioGate = start.indexOf(QStringLiteral("if( ui->actionAudioOutput->isChecked()"));
+    ASSERT_TRUE(clear >= 0);
+    ASSERT_TRUE(audioGate >= 0);
+    ASSERT_TRUE(clear < audioGate);   // before any Audio Output / Drop Frame / conform condition
+    ASSERT_EQ(1, mw.count(QStringLiteral("m_pAudioPlayback->clearStartReport();")));   // still only the Play start clears it
+}
+
 // r9, sol adversary pass 20 A2 on 66f8f2e6: ticket 1's first handover commits (watch, note); the GUI settles and releases it; the
 // worker, descheduled past the handover slack, retries and commits again. The retry registered a second watch nobody releases,
 // so ticket 1 read Landed forever and each accepted retry grew the watch list. A ticket already noted is never watched again.
