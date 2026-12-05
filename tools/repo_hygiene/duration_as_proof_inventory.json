@@ -4136,16 +4136,6 @@
     },
     {
       "path": "tests/console/test_playback_audio_start_engine.cpp",
-      "anchor": "if ( queuedMs > 0.0 )",
-      "class": "not_run_proof_structural",
-      "clock": "other",
-      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 R4P9A4: the test sink models AudioPlayback's timed unmute (armed only when old output is queued ahead of the content). A fixture branch on a simulated queue length; no stage or clock runs.",
-      "lines": [
-        1010
-      ]
-    },
-    {
-      "path": "tests/console/test_playback_audio_start_engine.cpp",
       "anchor": "ASSERT_TRUE ( sink . servedMs ( ) - sink . processedMs ( ) > 0.0 ) ;",
       "class": "not_run_proof_structural",
       "clock": "other",
@@ -4172,16 +4162,6 @@
       "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 R28: the Lap repair of an inaudible old-lap clock is not booked as a measured check (thresholdMs 0 is the policy's 'no measurement' value, not an elapsed time). A pure-policy assertion; no stage or clock runs.",
       "lines": [
         1336
-      ]
-    },
-    {
-      "path": "platform/qt/AudioPlayback.cpp",
-      "anchor": "if ( m_owner . m_pAudioOutput && m_gate && m_muted && queuedMs > 0.0 )",
-      "class": "value_fallback_select",
-      "clock": "other",
-      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 fix iteration 1 (adversary pass 7 A4 on 86546806): the held sink schedules its unmute after the old output still queued only when a stop muted it and some is queued; otherwise it unmutes at once. Selects how the volume is restored, never whether a stage ran.",
-      "lines": [
-        129
       ]
     },
     {
@@ -4232,16 +4212,6 @@
       "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 R33: a pure-policy assertion that the check measured (thresholdMs is the configured threshold when measured, not an elapsed time). No stage or clock runs.",
       "lines": [
         1461
-      ]
-    },
-    {
-      "path": "tests/console/test_playback_av_sync_policy.cpp",
-      "anchor": "AV_CHECK ( handOver . contains ( QStringLiteral ( \"m_owner.m_pAudioOutput && m_gate && m_muted && queuedMs > 0.0\" ) ) , \"only a muted sink with old output waits\" ) ;",
-      "class": "not_run_proof_structural",
-      "clock": "other",
-      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 R35: a source-text pin of the held sink's timed-unmute condition (a string literal, not a comparison that runs). No stage or clock runs.",
-      "lines": [
-        1493
       ]
     },
     {

@@ -1515,7 +1515,7 @@ TEST( PlaybackAvSyncPolicy, R35_TheUnmuteWaitsForTheOldOutput )
               "a later stop or handover cancels it" );
     // r10 fix iteration 1 (pass 23 A2): every muted sink goes through the drain check, whatever the queued estimate
     AV_CHECK( handOver.contains( QStringLiteral( "if( !m_owner.m_pAudioOutput || !m_gate || !m_muted ) return;" ) ), "only a muted sink waits" );
-    AV_CHECK( !handOver.contains( QStringLiteral( "queuedMs > 0.0" ) ), "no zero-queue bypass" );
+    AV_CHECK( handOver.contains( QStringLiteral( "Q_UNUSED( queuedMs );" ) ), "no zero-queue bypass (the estimate decides nothing)" );
     AV_CHECK( audio.contains( QStringLiteral( "m_pEngine->syncCommit(" ) ), "the engine passes the queued length (R3P7A4)" );
     const QString silence = bodyBetween( audio, QStringLiteral( "void silence() override" ), QStringLiteral( "\n    }\n" ) );
     AV_CHECK( silence.contains( QStringLiteral( "++m_unmuteGeneration;" ) ), "the stop cancels a pending unmute" );

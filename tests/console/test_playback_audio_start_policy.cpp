@@ -474,7 +474,7 @@ TEST(PlaybackAudioStartSession, R10A4_AZeroQueueHandoverStillWaitsForTheDrain)
     const QString handOver = bodyBetween(audio, QStringLiteral("void beforeHandOver( double queuedMs ) override"),
                                          QStringLiteral("// inside the commit (the session lock)"));
     ASSERT_FALSE(handOver.isEmpty());
-    ASSERT_FALSE(handOver.contains(QStringLiteral("queuedMs > 0.0")));
+    ASSERT_TRUE(handOver.contains(QStringLiteral("Q_UNUSED( queuedMs );")));   // the estimate decides nothing (no zero-queue bypass)
     ASSERT_TRUE(handOver.contains(QStringLiteral("if( !m_owner.m_pAudioOutput || !m_gate || !m_muted ) return;")));
     ASSERT_TRUE(handOver.contains(QStringLiteral("playback_audio_start::decideUnmute( m_owner.m_session.isCurrent( session ), servedAtHandoverMs, processedMs() )")));
 }
