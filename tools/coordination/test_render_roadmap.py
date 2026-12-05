@@ -1876,6 +1876,75 @@ class ParkedBudgetTests(unittest.TestCase):
         self.assertEqual(text, render_roadmap._render(data, render_roadmap.OWNER_LIST_MAX))
         self.assertIn("n" * 137 + "...", text)
 
+    # adversary r1 A1 (review-adversary-ROADMAP-RENDER-PARKED-BUDGET-1-r1-cf070367): the shrink ran on the collapsed layout only. With 300 open
+    # rows, a 512-char scope note and 80 parked rows with 117-char card ids, the collapsed text at cap 0 was 20002 bytes, so the 41638-byte
+    # full file was written although the base layout, its parked lines shrunk the same way, fits. Class: every layout gets the parked shrink.
+    def a1_board(self, scope_len: int) -> dict:
+        data = self.board(300, 0)
+        data["generated_utc"] = "2026-12-05T16:54:00Z"
+        for r in data["rows"]:
+            r["source_ledger_stamp"] = "2026-12-04T00:00:00Z"
+        data["rows"] += [row("PARKED-" + "A" * 110 + "%03d" % i, "parked", "2026-12-04T00:00:00Z", notes="n" * 140) for i in range(80)]
+        data["scope_notes"] = [{"title": "S", "text": "x" * scope_len}]
+        return data
+
+    def test_r1_a1_the_parked_shrink_also_runs_on_the_base_layout(self) -> None:
+        for scope_len in (511, 512, 520):
+            data = self.a1_board(scope_len)
+            with self.subTest(scope_len=scope_len):
+                text = render_roadmap.render(data)
+                self.assert_fits_with_every_open_row(data, text)
+                self.assertIn("more parked (card-queue.json)", text)
+
+    def test_r1_a1_the_cli_writes_the_fitting_file(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        q, out = Path(tmp.name) / "q.json", Path(tmp.name) / "roadmap.md"
+        q.write_text(json.dumps(self.a1_board(520)), encoding="utf-8")
+        self.assertEqual(render_roadmap.main(["--card-queue", str(q), "--out", str(out)]), 0)
+        self.assertEqual(render_roadmap.main(["--card-queue", str(q), "--out", str(out), "--check"]), 0)
+        self.assertLessEqual(render_roadmap._budget_size(out.read_bytes().decode("utf-8")), ROADMAP_BUDGET_BYTES)
+
+    # adversary r1 A2: the cap loop rendered the whole file once per parked row (567 renders, still running at 30 s, on 4096 parked rows):
+    # a live caller with a 30 s deadline never wrote the file. Class: the shrink search is logarithmic in the parked rows, not linear.
+    def test_r1_a2_the_shrink_search_renders_a_logarithmic_number_of_times(self) -> None:
+        rows = [row("PARKED-" + "A" * 80 + "%04d" % i, "parked", "2026-12-04T00:00:00Z", notes="waiting on a dependency " * 10)
+                for i in range(4096)]
+        data = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T16:54:00Z", "rows": rows}
+        calls = {"n": 0}
+        real_render, real_base = render_roadmap._render, render_roadmap._render_base
+
+        def counted(real):
+            def wrapper(*a, **k):
+                calls["n"] += 1
+                return real(*a, **k)
+            return wrapper
+        render_roadmap._render, render_roadmap._render_base = counted(real_render), counted(real_base)
+        try:
+            text = render_roadmap.render(data)
+        finally:
+            render_roadmap._render, render_roadmap._render_base = real_render, real_base
+        self.assertLessEqual(render_roadmap._budget_size(text), ROADMAP_BUDGET_BYTES)
+        self.assertLessEqual(calls["n"], 120, "26 owner caps, the collapsed and base tiers, then O(log n) shrink renders per layout")
+        listed = [l for l in self.parked_lines(text) if l.startswith("- PARKED-")]
+        bigger = render_roadmap._render(data, 0, collapsed=True, parked_note_max=0, parked_cap=len(listed) + 1)
+        self.assertGreater(render_roadmap._budget_size(bigger), ROADMAP_BUDGET_BYTES, "the binary search still finds the largest cap that fits")
+
+    def test_r1_a4_a_note_limit_below_the_no_note_marker_is_no_note(self) -> None:
+        for limit in (1, 2, 3, 8):
+            for notes in ("abcd", ""):
+                with self.subTest(limit=limit, notes=notes):
+                    self.assertEqual(render_roadmap._note_tail({"notes": notes}, limit), "")
+        self.assertEqual(render_roadmap._note_tail({"notes": "abcdefghijkl"}, 10), ": abcdefg...")
+        self.assertEqual(render_roadmap._note_tail({"notes": ""}, 9), ": (no note)")
+
+    def test_r1_a5_a_negative_parked_cap_is_refused(self) -> None:
+        data = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05", "rows": []}
+        with self.assertRaises(ValueError):
+            render_roadmap._render(data, 0, collapsed=True, parked_note_max=0, parked_cap=-1)
+        with self.assertRaises(ValueError):
+            render_roadmap._render_base(data, parked_note_max=0, parked_cap=-1)
+
     def test_a_board_over_budget_on_open_rows_alone_keeps_every_open_row(self) -> None:
         data = self.board(400, 50)
         data["scope_notes"] = [{"title": "S", "text": "x" * 4000}]
