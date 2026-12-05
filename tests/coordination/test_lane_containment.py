@@ -5666,15 +5666,20 @@ def test_codex_pin_promoter_refuses_when_the_models_cache_is_stale(tmp_path):
 
 
 def test_codex_pin_promoter_child_holding_the_pipes_after_timeout_fails_within_budget(tmp_path):
-    # CODEX-PIN-PROMOTION-BOUNDS-1: after the write probe times out, Kill(true) cannot reach a
-    # grandchild that escaped the tree and holds the stdout/stderr pipes. The drain must give up
-    # within the cleanup budget (10 s) with a named reason, never hang.
+    # CODEX-PIN-PROMOTION-BOUNDS-1: after the write probe times out, Kill(true) could not reach a
+    # grandchild that escaped the tree and held the stdout/stderr pipes, so the drain gave up within
+    # the cleanup budget (10 s) as exit 20 stream-drain-expired. LANE-MODEL-CURRENCY-SOL-6-2-1 r6 (r5 pass 1
+    # A19 siblings): the step's child starts suspended inside a kill-on-close job, so that grandchild is a job
+    # member and the timeout kill reaches it. The drain then completes (it can only complete once every holder
+    # of the pipes is gone, and this one sleeps 120 s), there is no cleanup failure, and the step fails as the
+    # plain timeout it is: exit 19, write probe UNPROVEN (timed-out), still within the budget and with no pin.
+    # Exit 20 stays for a holder outside the job, which a descendant can no longer be.
     code, log, ev, step, pin, elapsed = _promote(tmp_path, "orphan-hang", probe_timeout=8, timeout=90)
-    assert code == 20, log
+    assert code == 19, log
     wp = step["write-probe"]
-    assert wp["outcome"] == "FAILED: cleanup stream-drain-expired", wp
-    assert wp["cleanupFailure"] == "stream-drain-expired" and wp["timedOut"] is True
-    assert "stream-drain-expired" in ev["result"] and not pin.exists()
+    assert wp["timedOut"] is True and wp["cleanupFailure"] is None and wp["exit"] is None, wp
+    assert wp["outcome"].startswith("UNPROVEN: timed-out"), wp
+    assert "stream-drain-expired" not in log and not pin.exists()
     assert elapsed < 60, elapsed
 
 
