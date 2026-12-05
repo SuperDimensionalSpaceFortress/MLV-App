@@ -122,6 +122,59 @@ def virtual_clock_runner_patches(runner_text: str, clock: Path) -> tuple[tuple[s
     return tuple((ps_function_extent(runner_text, n), virtual[n]) for n in VIRTUAL_CLOCK_FUNCTIONS)
 
 
+# r5 (Grok CoS G10, adversary passes 4 and 6 A3): the THERMAL-WAIT REGION of the runner, where every sleep must go through `& ${function:Wait-ThermalSleep}` so the mirror's virtual
+# clock charges it: the leg loop from the wait's state read at its top to the line that ends the wait, plus Invoke-QuietProbe (called during the wait with the leg's thermal state).
+THERMAL_WAIT_REGION = ("$thw = $legThermal[$leg.name]", "$th.firstHotUtc = $null; $th.slowProbeSec = 0; $th.reprobePending = $false")
+
+
+def thermal_wait_sleeps(runner_text: str) -> dict:
+    """Every sleep in the thermal-wait region, as the PowerShell PARSER sees it: `raw` lists the ones that bypass the clock function (a Start-Sleep or `sleep` command, a .NET
+    Sleep/Delay call, or a bare `Wait-ThermalSleep` call, which a caller's alias could answer), `routed` the `& ${function:Wait-ThermalSleep} ...` calls. Each region anchor must
+    appear exactly once (AssertionError otherwise), so a reshaped runner fails loudly instead of leaving the pin checking nothing."""
+    import os
+    import tempfile
+    runner_text = runner_text.removeprefix("﻿")   # the parser drops a BOM, so the offsets are counted without one
+    if any(ord(c) > 0xFFFF for c in runner_text):
+        raise AssertionError("the runner holds a character outside the BMP: Python and .NET offsets would differ, so the region spans would be wrong")
+    for anchor in THERMAL_WAIT_REGION:
+        if runner_text.count(anchor) != 1:
+            raise AssertionError(f"the thermal-wait region anchor {anchor!r} appears {runner_text.count(anchor)} times (want 1): update THERMAL_WAIT_REGION")
+    lo = runner_text.index(THERMAL_WAIT_REGION[0])
+    hi = runner_text.index(THERMAL_WAIT_REGION[1]) + len(THERMAL_WAIT_REGION[1])
+    if hi <= lo:
+        raise AssertionError("the thermal-wait region's end anchor comes before its start: update THERMAL_WAIT_REGION")
+    probe = ps_function_extent(runner_text, "Invoke-QuietProbe")
+    starts = [(lo, hi), (runner_text.index(probe), runner_text.index(probe) + len(probe))]
+    fd, path = tempfile.mkstemp(prefix="ps-sleeps-", suffix=".ps1")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(runner_text)
+        spans = "@(" + ", ".join(f"@({a}, {b})" for a, b in starts) + ")"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                            "$errs = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('" + path.replace("'", "''") + "', [ref]$null, [ref]$errs); "
+                            "if ($errs.Count) { Write-Output ('PARSE_ERROR ' + (($errs | ForEach-Object { $_.Message }) -join '; ')); exit 0 }; "
+                            "$spans = " + spans + "; "
+                            "$in = { param($n) foreach ($s in $spans) { if ($n.Extent.StartOffset -ge $s[0] -and $n.Extent.EndOffset -le $s[1]) { return $true } }; $false }; "
+                            "$raw = @(); $routed = @(); "
+                            "foreach ($n in $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -or $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)) { "
+                            "  if (-not (& $in $n)) { continue }; "
+                            "  if ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) { if ([string]$n.Member.Extent.Text -in @('Sleep', 'Delay')) { $raw += $n.Extent.Text }; continue }; "
+                            "  $cn = $n.GetCommandName(); "
+                            "  if ($cn -in @('Start-Sleep', 'sleep', 'Wait-ThermalSleep')) { $raw += $n.Extent.Text; continue }; "
+                            "  $e0 = $n.CommandElements[0]; "
+                            "  if ($n.InvocationOperator -eq 'Ampersand' -and $e0 -is [System.Management.Automation.Language.VariableExpressionAst] -and $e0.VariablePath.UserPath -ieq 'function:Wait-ThermalSleep') { $routed += $n.Extent.Text } }; "
+                            "ConvertTo-Json -Compress -InputObject ([ordered]@{ raw = @($raw); routed = @($routed) })"],
+                           capture_output=True, text=True, timeout=120)
+    finally:
+        os.unlink(path)
+    out = r.stdout.strip()
+    if r.returncode != 0 or not out:
+        raise AssertionError(f"the parser call failed: {r.stdout}{r.stderr}")
+    if out.startswith("PARSE_ERROR "):
+        raise AssertionError(f"the script does not parse ({out[12:]})")
+    return json.loads(out)
+
+
 FAKE_QUIET_HEAT = tvlb.FAKE_QUIET.replace("switch ($mode) {", HEAT_STUB + "switch ($mode) {", 1)
 assert FAKE_QUIET_HEAT != tvlb.FAKE_QUIET, "the stub heat line could not be placed in the fake quiet probe"
 
@@ -1210,6 +1263,30 @@ class ThermalGateRunnerTests(unittest.TestCase):
         self.assertEqual(ps_function_extent(runner, "Wait-ThermalSleep"), "function Wait-ThermalSleep([int]$Sec) { Start-Sleep -Seconds $Sec }")
         self.assertIn("if ($sleep -gt 0) { & ${function:Wait-ThermalSleep} $sleep }\n                    continue", runner, "the thermal poll sleep goes through Wait-ThermalSleep")
 
+    def test_virtual_thermal_clock_r5_grok_g10_every_sleep_in_the_thermal_wait_goes_through_wait_thermalsleep(self) -> None:
+        # r5 (Grok CoS G10; adversary passes 4 and 6 A3): the busy-retry sleep and the cap-rest sleep called raw Start-Sleep, so in the mirror they took real seconds the virtual
+        # clock never charged. Every sleep in the thermal-wait region goes through `& ${function:Wait-ThermalSleep}` (Start-Sleep in the shipped runner), and a new raw one fails here.
+        runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        got = thermal_wait_sleeps(runner)
+        self.assertEqual(got["raw"], [], "a sleep in the thermal-wait region bypasses Wait-ThermalSleep (the mirror's virtual clock would never charge it)")
+        self.assertEqual(sorted(got["routed"]), sorted(["& ${function:Wait-ThermalSleep} $busySleep", "& ${function:Wait-ThermalSleep} $sleep", "& ${function:Wait-ThermalSleep} $capLeftNow"]), got)
+        # the pin catches each raw shape, in the loop and inside Invoke-QuietProbe (mutations of the real runner)
+        retry = 'L "RETRY_IN_LEASE leg=$($leg.name) batch=$batchNo reason=$($q.verdict)'
+        probe_body = ps_function_extent(runner, "Invoke-QuietProbe")
+        probe_first = probe_body.index("{") + 1
+        for raw in ("Start-Sleep -Seconds 2", "sleep 2", "[Threading.Thread]::Sleep(5)", "Wait-ThermalSleep 2"):
+            with self.subTest(loop=raw):
+                self.assertEqual(thermal_wait_sleeps(runner.replace(retry, raw + "; " + retry, 1))["raw"], [raw])
+            with self.subTest(probe=raw):
+                mutated = runner.replace(probe_body, probe_body[:probe_first] + " " + raw + ";" + probe_body[probe_first:], 1)
+                self.assertEqual(thermal_wait_sleeps(mutated)["raw"], [raw])
+        # a sleep outside the region (the inter-leg cooldown, after the wait has ended) is not the thermal clock's
+        self.assertEqual(thermal_wait_sleeps(runner.replace("$cdSec = [int][Math]::Min([long]$CooldownSec,", "Start-Sleep 0; $cdSec = [int][Math]::Min([long]$CooldownSec,", 1))["raw"], [])
+        for anchor in THERMAL_WAIT_REGION:
+            with self.subTest(anchor_missing=anchor):
+                with self.assertRaisesRegex(AssertionError, "appears 0 times"):
+                    thermal_wait_sleeps(runner.replace(anchor, "# (removed)"))
+
     def test_virtual_thermal_clock_r4_the_mirror_patch_fails_loudly_when_a_target_function_is_missing(self) -> None:
         runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
         clock = Path("C:/x/O'Neil/clock.txt")
@@ -1470,7 +1547,7 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         # the busy-retry sleep is re-planned after its log write, and slept only if something is left (its late wakeup is then caught by the admission, as the poll sleep's is)
         # (BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r5: the deadline cut sits between the re-plan and the sleep, AFTER the budget call, whose -WantSleepSec has a minimum of 1)
         self.assertIn("(Get-ThermalElapsedSec $th) -SlowestReprobeSec $th.slowProbeSec -WantSleepSec $busySleep).sleepSec }\n", runner.replace("\r\n", "\n"))
-        self.assertRegex(runner.replace("\r\n", "\n"), r"\.sleepSec \}\n(?: *#[^\n]*\n)+ *if \(\$thermalActive\) \{ \$busySleep = \[int\]\[Math\]::Min\(\[double\]\$busySleep, [^\n]*\$deadline - \[DateTime\]::UtcNow[^\n]*\}\n {24}if \(\$busySleep -gt 0\) \{ Start-Sleep -Seconds \$busySleep \}")
+        self.assertRegex(runner.replace("\r\n", "\n"), r"\.sleepSec \}\n(?: *#[^\n]*\n)+ *if \(\$thermalActive\) \{ \$busySleep = \[int\]\[Math\]::Min\(\[double\]\$busySleep, [^\n]*\$deadline - \[DateTime\]::UtcNow[^\n]*\}\n {24}if \(\$busySleep -gt 0\) \{ & \$\{function:Wait-ThermalSleep\} \$busySleep \}")   # r5 (Grok CoS G10): through the clock function
         self.assertEqual(runner.count("Get-ThermalElapsedSec $thw -Ceiling"), 1, "the loop-top admission reads the ceiling")
         # LEGS-2 r2 (adversary-0ef116c9.json A3): the probe function reads it twice, for the wait cut and again, fresh, for the admission right before the launch
         self.assertEqual(runner.count("Get-ThermalElapsedSec $ThermalState -Ceiling"), 2, "so does the check inside the probe function, and its re-ask at the launch")

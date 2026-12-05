@@ -2272,7 +2272,7 @@ function Test-LegUnpacedCpu($Leg) {
     Test-VenueUnpacedCpuLeg -Backend $be -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
 }
 # CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1: the ONE clock the thermal wait is timed on (the probe's duration, the first hot reading's anchor, the elapsed wait, the gate's now)
-# and its poll sleep. Always the monotonic Stopwatch and Start-Sleep: this runner has no clock parameter. They are named functions, called through the function drive, only so a
+# and every sleep inside that wait (the poll sleep, the busy-retry sleep and the cap-rest sleep; r5, Grok CoS G10). Always the monotonic Stopwatch and Start-Sleep: this runner has no clock parameter. They are named functions, called through the function drive, only so a
 # test MIRROR of this file can swap these two definitions for a virtual clock (test_venue_thermal_gate.py virtual_clock_runner_patches); a caller's alias never answers for them.
 function Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp() }
 function Wait-ThermalSleep([int]$Sec) { Start-Sleep -Seconds $Sec }
@@ -3027,7 +3027,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                         # above: the budget's -WantSleepSec starts at 1, so a cut made before it (to 0 with under a second left) was an argument error that ended the batch BATCH_ERROR (exit 12)
                         # instead of DEADLINE (exit 3). Cut here, a 0 only skips the sleep and the loop top ends the batch DEADLINE (as the poll sleep below does)
                         if ($thermalActive) { $busySleep = [int][Math]::Min([double]$busySleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))) }
-                        if ($busySleep -gt 0) { Start-Sleep -Seconds $busySleep }
+                        if ($busySleep -gt 0) { & ${function:Wait-ThermalSleep} $busySleep }
                     }
                     continue
                 }
@@ -3109,7 +3109,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                         $roomAfterLog = [int](($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec
                         # (the deadline is read again here too: the append above may have stalled, and a stalled one must not start a sleep that ends past -DeadlineUtc)
                         if ($capLeftNow -le [long](Get-IdleAllowanceSec) -and ($roomAfterLog - $capLeftNow - $legBudget) -ge 1 -and [DateTime]::UtcNow.AddSeconds($capLeftNow + 1) -lt $deadline) {
-                            if ($capLeftNow -gt 0) { Start-Sleep -Seconds $capLeftNow }
+                            if ($capLeftNow -gt 0) { & ${function:Wait-ThermalSleep} $capLeftNow }
                             $waitedSec = [int][Math]::Max([int]$ThermalWaitCapSec, (Get-ThermalElapsedSec $th -Ceiling))
                             $gs = [pscustomobject]@{ step = 'SKIP'; firstHotUtc = $gs.firstHotUtc; waitSec = $waitedSec; remainingSec = 0 }
                             $th.waitSec = $gs.waitSec

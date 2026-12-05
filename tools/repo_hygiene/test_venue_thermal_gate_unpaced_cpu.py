@@ -47,6 +47,9 @@ HEAT_STUB_MEAN = tvtg.HEAT_STUB.replace(
 assert HEAT_STUB_MEAN != tvtg.HEAT_STUB and "mean=$meanTxt" in HEAT_STUB_MEAN and "$meanSpec" in HEAT_STUB_MEAN, "the per-probe mean could not be placed in the stub heat line"
 FAKE_QUIET_MEAN = tvlb.FAKE_QUIET.replace("switch ($mode) {", HEAT_STUB_MEAN + "switch ($mode) {", 1)
 assert FAKE_QUIET_MEAN != tvlb.FAKE_QUIET
+# the rest-of-the-cap sleep, as the runner spells it (r5, Grok CoS G10: through the thermal clock function, as every sleep in the thermal wait is; test_venue_thermal_gate.py
+# thermal_wait_sleeps pins that no raw sleep remains there)
+CAP_REST_SLEEP = "& ${function:Wait-ThermalSleep} $capLeftNow"
 
 
 def verdicts(cases: list[tuple[str, str, str]]) -> list[str]:
@@ -491,7 +494,7 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         self.assertEqual(row["startHeatWaitSec"], row["thermalWaitSec"], row)
         src = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         cap_wait = src[src.index('L "START_HEAT_CAP_WAIT'):src.index("if ($gs.step -ceq 'SKIP' -and -not ($null -ne $startDec")]
-        self.assertLess(cap_wait.index("Get-IdleAllowanceSec"), cap_wait.index("Start-Sleep"), "the idle allowance is read again after the log, before the sleep")
+        self.assertLess(cap_wait.index("Get-IdleAllowanceSec"), cap_wait.index(CAP_REST_SLEEP), "the idle allowance is read again after the log, before the sleep")
         self.assertNotIn("waitSec = [int]$ThermalWaitCapSec", cap_wait, "the recorded wait is never the cap by assignment")
 
     def test_adversary_ea4fbc7e_a1_the_cap_rest_sleep_never_runs_past_the_run_deadline(self) -> None:
@@ -509,7 +512,7 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         self.assertEqual((row["status"], row["counted"], row["outcome"]), ("THERMAL_HOT_SKIPPED", False, "NOT_RUN"), row)
         src = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         cap_wait = src[src.index('L "START_HEAT_CAP_WAIT'):src.index("if ($gs.step -ceq 'SKIP' -and -not ($null -ne $startDec")]
-        self.assertLess(cap_wait.index("$deadline"), cap_wait.index("Start-Sleep"), "the deadline is read before the sleep, after the append that may have stalled")
+        self.assertLess(cap_wait.index("$deadline"), cap_wait.index(CAP_REST_SLEEP), "the deadline is read before the sleep, after the append that may have stalled")
 
     def test_adversary_ec9076a5_a1_a_thermal_poll_sleep_never_runs_past_the_run_deadline(self) -> None:
         # adversary-ec9076a5.json A1: the base read a 75.4 C unpaced CPU start as clear; this card makes it WAIT, and the poll sleep of that wait (and the busy-retry sleep inside it) was
@@ -529,7 +532,8 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         poll = src[src.index('L "THERMAL_WAIT leg='):src.index("                    continue\n                }\n                # item 11")]
         # (CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1: the poll sleep is Wait-ThermalSleep, which is Start-Sleep in the shipped runner; only a test mirror swaps it)
         self.assertLess(poll.index("$deadline - [DateTime]::UtcNow"), poll.index("Wait-ThermalSleep"), "the poll sleep is cut to what is left before -DeadlineUtc")
-        busy = src[src.index("$busySleep = [int][Math]::Max(1,"):src.index("Start-Sleep -Seconds $busySleep")]
+        # (r5, Grok CoS G10: the busy-retry sleep goes through Wait-ThermalSleep too)
+        busy = src[src.index("$busySleep = [int][Math]::Max(1,"):src.index("& ${function:Wait-ThermalSleep} $busySleep")]
         self.assertIn("$deadline - [DateTime]::UtcNow", busy, "so is the busy-retry sleep of a thermal wait")
 
     def test_adversary_b6806aae_a1_a_busy_retry_with_under_a_second_to_the_deadline_ends_the_batch_deadline_not_batch_error(self) -> None:
@@ -603,7 +607,7 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         stored = cap_wait.index("$th.waitSec = $elapsedAfterLog")
         self.assertLess(cap_wait.index("waitSec = $elapsedAfterLog"), stored)
         self.assertLess(stored, cap_wait.index("$roomAfterLog = "), "stored before the room / allowance checks, so the skip branch carries it")
-        self.assertLess(stored, cap_wait.index("Start-Sleep"))
+        self.assertLess(stored, cap_wait.index(CAP_REST_SLEEP))
 
     def test_adversary_pass4_a2_a_spec_with_no_backends_gets_no_unhandled_exception_from_the_class_cache(self) -> None:
         # adversary-9bed3018.json A2: backends [] passes the shape check; [string]@($specBackends)[0] threw 'Index was outside the bounds of the array.' in the cache write, ThermalWaitCapSec 0 included.
