@@ -58,6 +58,9 @@ owner output collapses to one line no longer than the "(no owner ask is parked)"
 r3 pass 7: `state`, `order_chain.chain` and `order_chain.predecessor` must each fit one table cell (a string of at most 120
 printable characters with no pipe), a scope note is one printable line, and rows that tie on every sort key are ordered by
 their canonical JSON, so the output never depends on the input row order.
+ROADMAP-RENDER-PARKED-BUDGET-1: when every tier above is still over 20000 bytes, the last tier shrinks only "Parked with reason" on
+the collapsed text: parked notes are cut PARKED_NOTE_STEP (10) characters at a time from NOTE_MAX down to none, then parked lines are
+capped behind one `- ... and N more parked (card-queue.json)` line. Open rows, the drain section and scope notes are never cut.
 """
 
 from __future__ import annotations
@@ -362,11 +365,37 @@ def render(data: dict) -> str:
         base_available = True
         if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
             return text
+    # (ROADMAP-RENDER-PARKED-BUDGET-1) every tier above is over, and the "Parked with reason" section can be most of the file (the live board of
+    # 2026-12-05: 25122 bytes collapsed, 16849 of them parked). Shrink that section only, on the collapsed text: the note length steps down
+    # PARKED_NOTE_STEP characters at a time to none at all, then the parked lines are capped one at a time behind a count line. The open table,
+    # the drain counts and the scope notes are never touched, so this tier changes no file an earlier tier already fits.
+    shrunk = _shrink_parked(data)
+    if shrunk is not None:
+        return shrunk
     if not base_available:
         _die("this board is over the %d-byte budget in every owner-aware tier, and its generated_utc %r reads as a day whose %d-day window "
              "starts before 0001-01-01 as written, so the base file it would otherwise fall back to cannot be rendered" % (
                  ROADMAP_BUDGET_BYTES, data["generated_utc"], WINDOW_DAYS))
     return collapsed
+
+
+# (ROADMAP-RENDER-PARKED-BUDGET-1) the parked note lengths the last tier tries, longest first: NOTE_MAX - step, ..., step, then 0 (no note).
+PARKED_NOTE_STEP = 10
+
+
+def _shrink_parked(data: dict) -> "str | None":
+    """The collapsed text with its parked section shrunk until the file fits, or None when it cannot fit (the open table, drain section
+    and scope notes alone are over budget; those are never shrunk here). Notes first, longest fitting length; then lines, the most that fit."""
+    for note_max in list(range(NOTE_MAX - PARKED_NOTE_STEP, 0, -PARKED_NOTE_STEP)) + [0]:
+        text = _render(data, 0, collapsed=True, parked_note_max=note_max)
+        if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
+            return text
+    listed = sum(1 for r in data["rows"] if r["kind"] in KINDS and r["state"] == "parked" and r.get("origin") != OWNER)
+    for cap in range(listed - 1, -1, -1):
+        text = _render(data, 0, collapsed=True, parked_note_max=0, parked_cap=cap)
+        if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
+            return text
+    return None
 
 
 def _render_base(data: dict, omit_resolved_owner_lines: bool = False) -> "str | None":
@@ -448,7 +477,12 @@ def _render_base(data: dict, omit_resolved_owner_lines: bool = False) -> "str | 
 OWNER_COLLAPSED_LINE = "- (see card-queue.json)"
 
 
-def _render(data: dict, cap: int, collapsed: bool = False) -> str:
+def _note_tail(r: dict, limit: int) -> str:
+    """': <note>' cut to `limit` characters, or '' when limit is 0 (the last tier's note-free parked line)."""
+    return ": " + _note(r, limit) if limit > 0 else ""
+
+
+def _render(data: dict, cap: int, collapsed: bool = False, parked_note_max: int = NOTE_MAX, parked_cap: "int | None" = None) -> str:
     open_rows, parked, days, landed, queued = _stats(data, collapsed)
     if collapsed:   # (r3 A1) no parked owner ask is listed anywhere: OWNER_COLLAPSED_LINE stands for all of them
         parked = [r for r in parked if r.get("origin") != OWNER]
@@ -509,14 +543,19 @@ def _render(data: dict, cap: int, collapsed: bool = False) -> str:
     # every owner row here carries a resolution (an unresolved one is owed, above). One of another kind is tooling churn: counted, not listed.
     closed_other = [r for r in other_parked if r.get("origin") == OWNER and r["kind"] not in KINDS]
     closed_product_seen = 0   # (r2 pass-4 A2) resolved owner asks of product/playback kind are an owner list too: capped like the others
+    parked_seen = 0   # (ROADMAP-RENDER-PARKED-BUDGET-1) parked product/playback rows listed so far, against parked_cap
     for r in other_parked:
         if r.get("origin") == OWNER:
             if r["kind"] in KINDS:
                 closed_product_seen += 1
                 if closed_product_seen <= cap:
-                    out.append("- %s (P%s, owner ask, %s): %s" % (r["card"], r["priority"], _resolution(r), _note(r)))
+                    out.append("- %s (P%s, owner ask, %s)%s" % (r["card"], r["priority"], _resolution(r), _note_tail(r, parked_note_max)))
             continue
-        out.append("- %s (P%s): %s" % (r["card"], r["priority"], _note(r)))
+        parked_seen += 1
+        if parked_cap is None or parked_seen <= parked_cap:
+            out.append("- %s (P%s)%s" % (r["card"], r["priority"], _note_tail(r, parked_note_max)))
+    if parked_cap is not None and parked_seen > parked_cap:   # no "(P" after the card cell, so it never reads as a parked card line
+        out.append("- ... and %d more parked (card-queue.json)" % (parked_seen - parked_cap))
     if closed_product_seen > cap:
         out.append("- ... and %d more owner asks closed with a resolution (card-queue.json)" % (closed_product_seen - cap))
     if closed_other:

@@ -1811,6 +1811,78 @@ class R4BudgetTests(unittest.TestCase):
                 self.assertEqual(render_roadmap._budget_size(text), self.crlf_size(text))
 
 
+class ParkedBudgetTests(unittest.TestCase):
+    """ROADMAP-RENDER-PARKED-BUDGET-1: the live board of 2026-12-05 rendered 25122 budget bytes in the collapsed tier, its
+    "Parked with reason" section alone 16849, so every tier was over the 20000-byte budget and the over-budget text was written.
+    The parked section now shrinks, note length first and then line count, until the file fits; an open row is never touched."""
+
+    def board(self, open_n: int, parked_n: int, card_pad: int = 0, note: str = "n" * 200) -> dict:
+        rows = [row("PRODUCT-%03d" % i, "queued", "2026-09-01T00:00:00Z") for i in range(open_n)]
+        rows += [row("PARKED-%s%03d" % ("P" * card_pad, i), "parked", "2026-09-01T00:00:00Z", notes=note) for i in range(parked_n)]
+        return {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-10-23T00:00:00Z", "rows": rows}
+
+    def parked_lines(self, text: str) -> list[str]:
+        return [l for l in text.split("## Parked with reason")[1].splitlines() if l.startswith("- ")]
+
+    def assert_fits_with_every_open_row(self, data: dict, text: str) -> None:
+        self.assertLessEqual(render_roadmap._budget_size(text), ROADMAP_BUDGET_BYTES)
+        want = sorted(r["card"] for r in data["rows"] if r["state"] not in render_roadmap.CLOSED_STATES)
+        self.assertEqual(table_cards(text), want)
+        self.assertIn("## Parked with reason", text)
+
+    def test_a_parked_section_alone_over_budget_is_shrunk_by_note_length_and_every_parked_card_stays(self) -> None:
+        data = self.board(60, 140)
+        parked_alone = sum(len(("- %s (P3): %s\r\n" % (r["card"], "n" * 137 + "...")).encode()) for r in data["rows"] if r["state"] == "parked")
+        self.assertGreater(parked_alone, ROADMAP_BUDGET_BYTES, "the fixture's parked section alone must exceed the budget")
+        text = render_roadmap.render(data)
+        self.assert_fits_with_every_open_row(data, text)
+        lines = self.parked_lines(text)
+        self.assertEqual(len(lines), 140, "note length is stepped down before any parked line is left out")
+        self.assertTrue(all(":" in l for l in lines), "the notes still fit at a shorter length here")
+
+    def test_the_note_length_is_the_longest_step_that_fits(self) -> None:
+        data = self.board(60, 140)
+        text = render_roadmap.render(data)
+        note = self.parked_lines(text)[0].split(": ", 1)[1]
+        longer = len(note) + render_roadmap.PARKED_NOTE_STEP
+        self.assertLessEqual(longer, render_roadmap.NOTE_MAX, "a fitting text at full length would not be in this tier")
+        over = render_roadmap._render(data, 0, collapsed=True, parked_note_max=longer)
+        self.assertGreater(render_roadmap._budget_size(over), ROADMAP_BUDGET_BYTES)
+
+    def test_when_even_note_free_parked_lines_overflow_the_list_is_capped_with_a_count_line(self) -> None:
+        data = self.board(60, 400, card_pad=60)
+        text = render_roadmap.render(data)
+        self.assert_fits_with_every_open_row(data, text)
+        lines = self.parked_lines(text)
+        listed = [l for l in lines if l.startswith("- PARKED-")]
+        self.assertTrue(listed, "as many parked cards as fit are still listed")
+        self.assertTrue(all(":" not in l for l in listed), "the cap is reached only after the notes are gone")
+        self.assertEqual(lines[-1], "- ... and %d more parked (card-queue.json)" % (400 - len(listed)))
+        bigger = render_roadmap._render(data, 0, collapsed=True, parked_note_max=0, parked_cap=len(listed) + 1)
+        self.assertGreater(render_roadmap._budget_size(bigger), ROADMAP_BUDGET_BYTES, "the cap is the largest that fits")
+
+    def test_the_cli_writes_a_fitting_file_and_check_agrees(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        q, out = Path(tmp.name) / "q.json", Path(tmp.name) / "roadmap.md"
+        q.write_text(json.dumps(self.board(60, 400, card_pad=60)), encoding="utf-8")
+        self.assertEqual(render_roadmap.main(["--card-queue", str(q), "--out", str(out)]), 0)
+        self.assertEqual(render_roadmap.main(["--card-queue", str(q), "--out", str(out), "--check"]), 0)
+        self.assertLessEqual(len(out.read_bytes().replace(b"\n", b"\r\n")), ROADMAP_BUDGET_BYTES)
+
+    def test_a_board_that_fits_keeps_full_parked_notes(self) -> None:
+        data = self.board(10, 20)
+        text = render_roadmap.render(data)
+        self.assertEqual(text, render_roadmap._render(data, render_roadmap.OWNER_LIST_MAX))
+        self.assertIn("n" * 137 + "...", text)
+
+    def test_a_board_over_budget_on_open_rows_alone_keeps_every_open_row(self) -> None:
+        data = self.board(400, 50)
+        data["scope_notes"] = [{"title": "S", "text": "x" * 4000}]
+        text = render_roadmap.render(data)
+        self.assertEqual(len(table_cards(text)), 400, "open rows are never dropped, even when the file cannot fit")
+
+
 
 if __name__ == "__main__":
     unittest.main()
