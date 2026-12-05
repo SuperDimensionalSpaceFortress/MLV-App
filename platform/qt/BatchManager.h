@@ -37,6 +37,10 @@ public:
     static bool renderedJobsAllowed();
     static void setRenderedJobsAllowed( bool allowed );
 
+    /* Deletes a job folder and its contents, never through a link (r12, adversary 43d3a7f3 A2: public so a test can
+     * hand it a folder that became a link after the caller's own check). */
+    static void removeFolderKeepingLinks( const QString &folder );
+
     BatchJobStore &store() { return m_store; }
     const BatchJobStore &store() const { return m_store; }
     BatchWorkerPool &pool() { return m_pool; }

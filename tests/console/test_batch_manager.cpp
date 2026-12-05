@@ -1173,6 +1173,133 @@ TEST(BatchManager, RemovingAJobNeverDeletesThroughALinkedJobsFolder)
     ASSERT_TRUE(QFileInfo::exists( keep + QStringLiteral("/n/unrelated.txt") ));
 }
 
+namespace {
+
+/* bothAccepted with a given output name for both jobs */
+bool bothAcceptedNamed( const QString &first, const QString &second, const QString &name )
+{
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    if( !m.loadQueue( &error ) ) return false;
+    if( !m.addJob( cdngJob( QStringLiteral("one"), QStringLiteral("C:/clips/A"), name, first ), 0, &error ) ) return false;
+    return m.addJob( cdngJob( QStringLiteral("two"), QStringLiteral("C:/clips/B"), name, second ), 0, &error );
+}
+
+} // namespace
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r12 (adversary 43d3a7f3 A1): a clip's folder is asked on disk by the job's own output
+ * name, never by its folded key. NTFS keeps KELVIN SIGN (U+212A) and "k" apart while the key folds both to "k", so a
+ * link at out-B/<U+212A>lip to out-A/<U+212A>lip was missed (the key probe asks for out-b/klip, which does not exist)
+ * and both jobs were accepted: the json's case-sensitive-volume input, reproduced on Windows. The json's own
+ * uppercase name (CLIP) is checked as well. Control: the same name linked to another folder is still accepted. */
+TEST(BatchManager, ClipFoldersAreAskedByTheirOwnNameNotTheirKey)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString kelvin = QString( QChar( 0x212A ) ) + QStringLiteral("lip");
+    const QString outA = root.filePath( QStringLiteral("out-A") );
+    const QString outB = root.filePath( QStringLiteral("out-B") );
+    const QString outC = root.filePath( QStringLiteral("out-C") );
+    ASSERT_TRUE(QDir().mkpath( outA + QStringLiteral("/") + kelvin ));
+    ASSERT_TRUE(QDir().mkpath( outA + QStringLiteral("/CLIP") ));
+    ASSERT_TRUE(QDir().mkpath( outA + QStringLiteral("/elsewhere") ));
+    ASSERT_TRUE(QDir().mkpath( outB ));
+    ASSERT_TRUE(QDir().mkpath( outC ));
+    const FolderLink joined( outB + QStringLiteral("/") + kelvin, outA + QStringLiteral("/") + kelvin );
+    ASSERT_TRUE(joined.made);
+    ASSERT_TRUE(!bothAcceptedNamed( outA, outB, kelvin ));
+    ASSERT_TRUE(!bothAcceptedNamed( outB, outA, kelvin ));
+    const FolderLink upper( outB + QStringLiteral("/CLIP"), outA + QStringLiteral("/CLIP") );
+    ASSERT_TRUE(upper.made);
+    ASSERT_TRUE(!bothAcceptedNamed( outA, outB, QStringLiteral("CLIP") ));
+    ASSERT_TRUE(!bothAcceptedNamed( outB, outA, QStringLiteral("CLIP") ));
+    /* control */
+    const FolderLink apart( outC + QStringLiteral("/") + kelvin, outA + QStringLiteral("/elsewhere") );
+    ASSERT_TRUE(apart.made);
+    ASSERT_TRUE(bothAcceptedNamed( outA, outC, kelvin ));
+}
+
+/* r12 (adversary 43d3a7f3 A2, the json's shape with temporary folders): jobs/j passed the caller's link check and
+ * was then swapped for a link to keep before the walk. removeFolderKeepingLinks, handed that link, deletes nothing
+ * behind it. Controls: an ordinary folder is removed whole, and a link inside one goes while its target's files stay. */
+TEST(BatchManager, AJobFolderSwappedForALinkAfterTheCheckDeletesNothing)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString keep = root.filePath( QStringLiteral("keep") );
+    writeFile( keep + QStringLiteral("/keep.txt"), "KEEP" );
+    writeFile( keep + QStringLiteral("/sub/inner.txt"), "KEEP" );
+    QTemporaryDir store;
+    ASSERT_TRUE(QDir().mkpath( store.filePath( QStringLiteral("jobs") ) ));
+    {
+        const FolderLink swapped( store.filePath( QStringLiteral("jobs/j") ), keep );
+        ASSERT_TRUE(swapped.made);
+        BatchManager::removeFolderKeepingLinks( store.filePath( QStringLiteral("jobs/j") ) );
+        ASSERT_TRUE(QFileInfo::exists( keep + QStringLiteral("/keep.txt") ));
+        ASSERT_TRUE(QFileInfo::exists( keep + QStringLiteral("/sub/inner.txt") ));
+    }
+    /* controls */
+    const QString plain = store.filePath( QStringLiteral("jobs/p") );
+    writeFile( plain + QStringLiteral("/a.txt"), "x" );
+    writeFile( plain + QStringLiteral("/deep/b.txt"), "x" );
+    BatchManager::removeFolderKeepingLinks( plain );
+    ASSERT_TRUE(!QFileInfo::exists( plain ));
+    const QString holder = store.filePath( QStringLiteral("jobs/h") );
+    writeFile( holder + QStringLiteral("/c.txt"), "x" );
+    {
+        const FolderLink inner( holder + QStringLiteral("/inner"), keep );
+        ASSERT_TRUE(inner.made);
+        BatchManager::removeFolderKeepingLinks( holder );
+        ASSERT_TRUE(!QFileInfo::exists( holder + QStringLiteral("/c.txt") ));
+        ASSERT_TRUE(QFileInfo::exists( keep + QStringLiteral("/keep.txt") ));
+        ASSERT_TRUE(QFileInfo::exists( keep + QStringLiteral("/sub/inner.txt") ));
+    }
+}
+
+/* r12 (adversary 43d3a7f3 A3, the json's shape with an extension-less clip placeholder): a child is started only after
+ * Running and the output claim are saved, so a window killed right after the start reopens the job Paused and Resume
+ * adds --resume. Here queue.json is replaced by a folder before Start queue: the save fails, so the job ends Failed with
+ * the save message, holds no claim, and no child is started. Control: with a writable queue the start is tried and its
+ * own error (no such program) is kept. */
+TEST(BatchManager, AChildStartsOnlyAfterRunningIsSaved)
+{
+    IsolatedSettings settings;
+    const QByteArray queue =
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"queued\",\"job\":{\"id\":\"j\",\"clips\":[{\"path\":\"C:/clips/A\",\"outputName\":\"A\"}],\"output\":\"C:/renders\",\"format\":\"cdng\"}}]}";
+    for( int writable = 0; writable < 2; ++writable )
+    {
+        QTemporaryDir store;
+        writeQueue( store.path(), queue );
+        BatchManager m( store.path() );
+        m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+        QString error;
+        ASSERT_TRUE(m.loadQueue( &error ));
+        const QString queueFile = QDir( store.path() ).filePath( QStringLiteral("queue.json") );
+        if( !writable )
+        {
+            ASSERT_TRUE(QFile::remove( queueFile ));
+            ASSERT_TRUE(QDir().mkpath( queueFile ));
+        }
+        m.startQueue();
+        const QueuedJob *q = findJob( m, QStringLiteral("j") );
+        ASSERT_TRUE(q != nullptr);
+        ASSERT_TRUE(q->state == QueuedJobState::Failed);
+        ASSERT_EQ(0, m.pool().runningCount());
+        if( !writable )
+        {
+            ASSERT_TRUE(q->message.contains( QStringLiteral("could not be saved") ));
+            ASSERT_TRUE(!q->outputClaimed);
+        }
+        else
+        {
+            ASSERT_TRUE(!q->message.isEmpty());
+            ASSERT_TRUE(!q->message.contains( QStringLiteral("could not be saved") ));
+        }
+    }
+}
+
 /* r8 (adversary 15437f24 A2, the json's input): queue.json holds an entry this build cannot read (job schema
  * mlvapp.batch-job/2) with id "hold" and a readable paused CDNG job "hold"; jobs/hold.json is the future document.
  * The kept entry still owns jobs/hold.json, so the readable one is not listed, whichever comes first, and Resume or a

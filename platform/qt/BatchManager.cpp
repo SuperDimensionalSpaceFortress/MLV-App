@@ -105,19 +105,6 @@ bool isLinkOrUnknown( const QString &path )
 #endif
 }
 
-/* Deletes a folder and its contents but never through a link: a link inside stays, and so does its folder. */
-void removeFolderKeepingLinks( const QString &folder )
-{
-    const QFileInfoList entries = QDir( folder ).entryInfoList( QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot );
-    for( const QFileInfo &entry : entries )
-    {
-        if( isLinkOrUnknown( entry.filePath() ) ) continue;
-        if( entry.isDir() ) removeFolderKeepingLinks( entry.filePath() );
-        else QFile::remove( entry.filePath() );
-    }
-    QDir().rmdir( folder );
-}
-
 /* r10 (adversary 27cc02ae A1): a job's files are jobs/<id>.json and jobs/<id>/ in the store. A link at jobs itself,
  * at the job's folder or at its document puts them behind it, so a delete there would land outside the store. The
  * store folder is the queue's own root (queue.json lives there) and is not asked. */
@@ -147,6 +134,19 @@ BatchManager::BatchManager( const QString &storeDirectory, QObject *parent )
         m_lastLog.insert( id, line );
         emit jobLog( id, line );
     } );
+}
+
+/* Deletes a folder and its contents but never through a link: a link inside stays, and so does its folder. */
+void BatchManager::removeFolderKeepingLinks( const QString &folder )
+{
+    const QFileInfoList entries = QDir( folder ).entryInfoList( QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot );
+    for( const QFileInfo &entry : entries )
+    {
+        if( isLinkOrUnknown( entry.filePath() ) ) continue;
+        if( entry.isDir() ) removeFolderKeepingLinks( entry.filePath() );
+        else QFile::remove( entry.filePath() );
+    }
+    QDir().rmdir( folder );
 }
 
 QString BatchManager::defaultStoreDirectory()
