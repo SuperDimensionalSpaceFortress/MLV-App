@@ -47,6 +47,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <errno.h>
+#include <time.h>
 #endif
 
 #define MIN(a,b) (((a)<(b))?(a):(b))
@@ -1206,6 +1208,54 @@ static void llrawproc_gpu_recon_fill_backend_info(llrpGpuPlaybackReconBackendInf
              description ? description : "");
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r13 (adversary pass 22 A2 on 864085d3): the app's acquisition of the backend mutex. A
+ * caller that passed its wedge check just before a startup probe got stuck in create (holding this mutex) used to block in
+ * pthread_mutex_lock for good: setting the wedge could not wake it, and the dialog then waited for that render worker with no
+ * deadline. Each wait is now one slice of at most LLRAWPROC_GPU_RECON_LOCK_SLICE_MS (a holder that lets go wakes it at once,
+ * as before); between slices the latched wedge is read, and a wedged session gives up with 0 (no lock taken), so a waiter
+ * leaves at most one slice after the wedge is set. 1: the mutex is held. Tests replace one slice with
+ * llrpSetGpuReconLockSliceForTesting (the slice index in, 0 acquired / non-zero timed out back), so the bound is swept
+ * without real time. */
+#define LLRAWPROC_GPU_RECON_LOCK_SLICE_MS 20
+static int (* volatile g_llrawproc_gpu_recon_lock_slice_for_testing)(unsigned slice) = NULL;
+void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice));
+void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice))
+{
+    g_llrawproc_gpu_recon_lock_slice_for_testing = slice;
+}
+
+static int llrawproc_gpu_recon_lock_slice(unsigned slice)
+{
+    int (* const seam)(unsigned) = g_llrawproc_gpu_recon_lock_slice_for_testing;
+    struct timespec until;
+    if(seam) return seam(slice);
+    if(clock_gettime(CLOCK_REALTIME, &until) != 0)
+    {
+        /* no clock: one non-blocking attempt, then a short pause, so the loop still reads the wedge */
+        if(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) == 0) return 0;
+        Sleep(1);
+        return ETIMEDOUT;
+    }
+    until.tv_nsec += (long)LLRAWPROC_GPU_RECON_LOCK_SLICE_MS * 1000000L;
+    if(until.tv_nsec >= 1000000000L)
+    {
+        until.tv_sec += 1;
+        until.tv_nsec -= 1000000000L;
+    }
+    return pthread_mutex_timedlock(&g_llrawproc_gpu_recon_backend_mutex, &until);
+}
+
+static int llrawproc_gpu_recon_lock_unless_wedged(void)
+{
+    unsigned slice = 0;
+    for(;;)
+    {
+        if(llrawproc_gpu_recon_lock_slice(slice) == 0) return 1;
+        if(llrpGpuPlaybackReconWedged()) return 0;
+        ++slice;
+    }
+}
+
 int llrpGpuPlaybackReconGetBackendInfo(llrpGpuPlaybackReconBackendInfo_t * info);
 int llrpGpuPlaybackReconGetBackendInfo(llrpGpuPlaybackReconBackendInfo_t * info)
 {
@@ -1214,7 +1264,7 @@ int llrpGpuPlaybackReconGetBackendInfo(llrpGpuPlaybackReconBackendInfo_t * info)
      * playback summary lines) */
     if(llrpGpuPlaybackReconWedged()) return llrpGpuPlaybackReconGetBackendInfoWithin(info, 0);
     memset(info, 0, sizeof(*info));
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;   /* r13 (pass 22 A2): wedged while it waited, info zeroed */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     llrawproc_gpu_recon_fill_backend_info(info);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
@@ -2894,7 +2944,7 @@ static int llrawproc_gpu_export_amaze_symbol_present(void)
 {
     int present = 0;
     if(llrpGpuPlaybackReconWedged()) return 0;   /* r10 adversary A1 */
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;   /* r13 (pass 22 A2): wedged while it waited */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(!llrpGpuCudaSuppressed() && llrawproc_gpu_export_backend_available(0))
         present = g_llrawproc_gpu_export_backend.set_amaze_frame != NULL;
@@ -3290,7 +3340,9 @@ static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll
     memset(refused, 0, sizeof(refused));
     /* r10 adversary A1: a wedged session (a startup probe stuck holding the mutex) has no backend: no wait */
     if(llrpGpuPlaybackReconWedged()) return 0;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    /* r13 (adversary pass 22 A2 on 864085d3): a render worker that passed the check above and then met a probe stuck in
+     * create no longer waits here for good: wedged while it waits, it refuses (the dialog's wait for render idle ends). */
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     /* GPU-DEVICE-LOSS-SELF-HEAL-1 r6: the check can create the backend (a CUDA
      * call), so a suppressed session reads it as unavailable, under the lock. */
@@ -3610,7 +3662,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     if(llrpGpuPlaybackReconWedged()) return 0;
     InterlockedIncrement(&g_llrawproc_gpu_recon_lock_arrivals);
     const double split_lock_start_s = mlv_stage_timing_now();
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;   /* r13 (pass 22 A2): wedged while it waited */
     /* r6 (CoS #437, guard under the serializing lock): a caller that passed the
      * check above and then waited here through a loss must not reach CUDA. */
     if(llrpGpuCudaSuppressed())
@@ -4213,7 +4265,7 @@ int llrpGpuPlaybackReconResetGlTextureResources(void)
     llrpGpuStageTelemetrySink_t telemetry_sink = NULL;
     llrawprocGpuStageTelemetryEvent_t leftovers[2];
     if(llrpGpuPlaybackReconWedged()) return 0;   /* r10 adversary A1: the GPU window's teardown never waits on a stuck probe */
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;   /* r13 (pass 22 A2): wedged while it waited */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(g->backend && g->reset_gl_texture_resources)
     {
@@ -4722,7 +4774,11 @@ int llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture(unsigned int gl_texture
         return 0;
     }
 
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged())   /* r13 (pass 22 A2): wedged while it waited, the same -3 */
+    {
+        if(rc_out) *rc_out = -3;
+        return 0;
+    }
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     /* r6: read again under the lock (see llrawproc_gpu_recon_run_backend). */
     if(llrpGpuCudaSuppressed())
@@ -4793,7 +4849,7 @@ int llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(uint64_t token)
     /* r11 (Grok G4): wedged, the release never waits on a stuck probe. The token is queued for the next holder (the probe
      * itself drains it if it returns), whatever the lever says; a full ring answers 0 and the token stays outstanding. */
     if(llrpGpuPlaybackReconWedged()) return llrawproc_gpu_recon_queue_release(token);
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return llrawproc_gpu_recon_queue_release(token);   /* r13 (pass 22 A2) */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     rc = llrawproc_gpu_recon_release_token_locked(token);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
@@ -4808,7 +4864,7 @@ int llrpGpuPlaybackReconRetainedOutstandingCount(void)
     /* r11 (Grok G4): the session summary reads this on the window's thread at every Stop; wedged, it answers
      * LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN at once instead of waiting on the mutex a stuck probe holds. */
     if(llrpGpuPlaybackReconWedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;   /* r13 (pass 22 A2) */
     /* r7: queued releases first, so the count is what the blocking release gave. */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     count = g_llrawproc_gpu_export_backend.retained_outstanding_count;
@@ -4821,7 +4877,7 @@ uint64_t llrpGpuPlaybackReconClipDimsChangeRefusals(void)
     uint64_t refusals;
     /* r11 (Grok G4): as the outstanding count above: wedged, LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN and no wait */
     if(llrpGpuPlaybackReconWedged()) return LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN;   /* r13 (pass 22 A2) */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     refusals = g_llrawproc_gpu_export_backend.clip_dims_change_refusals;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
@@ -4834,7 +4890,7 @@ int llrpGpuPlaybackReconReducedIsoNotchAvailable(void)
     int available = -1;
     /* r11 (Grok G4): wedged, no backend is loaded as far as this session can see: -1, and no wait */
     if(llrpGpuPlaybackReconWedged()) return available;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return available;   /* r13 (pass 22 A2): wedged while it waited */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(g->backend && !g->unavailable)
     {
@@ -4994,6 +5050,12 @@ void llrpGpuPlaybackReconSetWedged(int wedged)
 int llrpGpuPlaybackReconWedged(void)
 {
     return 0;
+}
+
+void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice));
+void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice))
+{
+    (void)slice;
 }
 
 int llrpResetGpuExportBackendForTesting(void);

@@ -2379,9 +2379,10 @@
       "anchor": "ASSERT_EQ ( 0 , llrpGpuPlaybackReconPreloadBackend ( & ms ) ) ;",
       "class": "not_run_proof_structural",
       "clock": "other",
-      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r11 wedge test: the 0 is the preload's return (no backend for the wedged session), not a duration; ms is only the load-time out-param and is never compared. The scanner matches because the out-param is named ms. Proves a backend was NOT loaded, paired with g_stuckCalls == 1 (nothing probed again).",
+      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r11 wedge test: the 0 is the preload's return (no backend for the wedged session), not a duration; ms is only the load-time out-param and is never compared. The scanner matches because the out-param is named ms. Proves a backend was NOT loaded, paired with g_stuckCalls == 1 (nothing probed again). r13 (adversary pass 22 A1): the second site is the same shape in APresetTurnedOnAfterAMenuReadTimedOutWedgesTheCudaRoute, the preload refused for a session wedged by the preset's CUDA request, paired with g_menuCheckCalls == 1.",
       "lines": [
-        584
+        585,
+        650
       ]
     },
     {

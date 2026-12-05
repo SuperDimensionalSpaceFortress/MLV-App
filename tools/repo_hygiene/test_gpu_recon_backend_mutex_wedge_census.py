@@ -10,6 +10,11 @@ fails unless the function that holds it leaves on a wedged session first (a top-
 that returns, before the lock), or the function is on TEST_SEAM_ALLOWLIST below with the reason no app thread reaches it.
 A new lock site fails here instead of turning up a round later as a review finding. The bounded trylock loops are checked
 too: each one ends on a deadline.
+
+r13 (adversary pass 22 A2 on 864085d3): a wedge check BEFORE a blocking lock is not enough. A caller that passed it just
+before the probe got stuck waited in pthread_mutex_lock for good, because setting the wedge cannot wake that call. So outside
+the test seams there is no blocking acquisition at all: every app site takes the mutex through
+llrawproc_gpu_recon_lock_unless_wedged (timed slices that read the wedge between them) and refuses when it answers 0.
 """
 
 import re
@@ -27,6 +32,11 @@ LOCK_RE = re.compile(r"\bpthread_mutex_lock\s*\)?\s*\(\s*&\s*g_llrawproc_gpu_rec
 TRYLOCK_LOOP_RE = re.compile(r"\bwhile\s*\(\s*pthread_mutex_trylock\s*\(\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)"
                              r"\s*!=\s*0\s*\)")
 WEDGE_GUARD = re.compile(r"^    if\s*\(\s*llrpGpuPlaybackReconWedged\s*\(\s*\)\s*\)", re.MULTILINE)
+# r13 (pass 22 A2): the one app route to the mutex, and the refusing call shape every app site uses
+HELPER = "llrawproc_gpu_recon_lock_unless_wedged"
+HELPER_CALL_RE = re.compile(r"\b" + HELPER + r"\s*\(\s*\)")
+HELPER_REFUSING_CALL_RE = re.compile(r"\bif\s*\(\s*!\s*" + HELPER + r"\s*\(\s*\)\s*\)")
+HELPER_WEDGE_EXIT_RE = re.compile(r"\bif\s*\(\s*llrpGpuPlaybackReconWedged\s*\(\s*\)\s*\)\s*return\s+0\s*;")
 
 # Functions that take the mutex blocking with no wedge check. Each is a test seam: only tests call it, never the app (the
 # test below proves no file under platform/ or src/ other than its own definition names it).
@@ -165,7 +175,9 @@ def guard_leaves(body: str, guard_end: int) -> bool:
 
 
 def census(source: str):
-    """One row per blocking lock: (line, function, verdict), verdict 'guarded', 'allowlisted' or 'UNGUARDED'."""
+    """One row per blocking lock: (line, function, verdict), verdict 'allowlisted' or 'UNGUARDED'. r13 (pass 22 A2): a
+    wedge guard before the lock no longer makes a site 'guarded' (the waiter it let through still waits for good); outside
+    the test seams every blocking lock is UNGUARDED, and the app takes the mutex through HELPER instead."""
     code = blank_if0(blank_comments(source))
     rows = []
     for m in LOCK_RE.finditer(code):
@@ -174,16 +186,41 @@ def census(source: str):
         if found is None:
             rows.append((line, "<no column-0 function>", "UNGUARDED"))
             continue
-        name, body_start, _ = found
-        before = code[body_start:m.start()]
-        guarded = any(guard_leaves(before, g.end()) and guard_is_a_statement_of_its_own(before, g.start())
-                      for g in WEDGE_GUARD.finditer(before))
-        if guarded:
-            rows.append((line, name, "guarded"))
-        elif name in TEST_SEAM_ALLOWLIST:
-            rows.append((line, name, "allowlisted"))
-        else:
-            rows.append((line, name, "UNGUARDED"))
+        name = found[0]
+        rows.append((line, name, "allowlisted" if name in TEST_SEAM_ALLOWLIST else "UNGUARDED"))
+    return rows
+
+
+def helper_body(source: str) -> str:
+    """The helper's body with comments and #if 0 regions blanked, or '' when it is missing."""
+    code = blank_if0(blank_comments(source))
+    at = code.find("static int " + HELPER + "(void)\n{")
+    if at < 0:
+        return ""
+    return code[at: code.index("\n}\n", at)]
+
+
+def helper_leaves_on_the_wedge(source: str) -> bool:
+    """The helper's loop reads the wedge between slices and gives up with 0: a statement of its own that returns."""
+    body = helper_body(source)
+    return any(guard_is_a_statement_of_its_own(body, m.start()) for m in HELPER_WEDGE_EXIT_RE.finditer(body))
+
+
+def helper_sites(source: str):
+    """(function, refuses) for every call of the helper outside its own body: refuses is True when the call is the
+    condition of an `if(!helper())` whose statement returns, so no caller goes on without the mutex."""
+    code = blank_if0(blank_comments(source))
+    rows = []
+    for m in HELPER_CALL_RE.finditer(code):
+        found = enclosing_function(code, m.start())
+        name = found[0] if found else "<no column-0 function>"
+        if name == HELPER:
+            continue
+        refusing = None
+        for r in HELPER_REFUSING_CALL_RE.finditer(code, max(0, m.start() - 40), m.end() + 2):
+            if r.start() <= m.start() < r.end():
+                refusing = r
+        rows.append((name, refusing is not None and guard_leaves(code, refusing.end())))
     return rows
 
 
@@ -208,17 +245,52 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         cls.source = LLRAWPROC_C.read_text(encoding="utf-8", errors="replace")
 
     def test_every_blocking_backend_lock_is_wedge_guarded_or_an_allowlisted_test_seam(self) -> None:
+        # r13 (pass 22 A2): only the test seams still block; each app site goes through the helper
         rows = census(self.source)
-        self.assertGreaterEqual(len(rows), 16, rows)
+        self.assertGreaterEqual(len(rows), len(TEST_SEAM_ALLOWLIST), rows)
         self.assertEqual([], unguarded(rows), "\n".join(f"{l} {n} {v}" for l, n, v in rows))
 
     def test_the_sites_g4_named_are_guarded_not_allowlisted(self) -> None:
+        # r13 (pass 22 A2): guarded now means "takes the mutex only through the helper and refuses on its 0"
         verdicts = {}
         for _, name, verdict in census(self.source):
             verdicts.setdefault(name, set()).add(verdict)
+        helper = {}
+        for name, refuses in helper_sites(self.source):
+            helper.setdefault(name, set()).add(refuses)
         for name in MUST_BE_GUARDED:
             with self.subTest(name=name):
-                self.assertEqual({"guarded"}, verdicts.get(name), name)
+                self.assertNotIn(name, verdicts, name)            # no blocking lock left in it
+                self.assertEqual({True}, helper.get(name), name)  # and the helper, refusing on 0
+
+    def test_every_helper_call_refuses_when_the_helper_gives_up(self) -> None:
+        rows = helper_sites(self.source)
+        self.assertGreaterEqual(len(rows), len(MUST_BE_GUARDED), rows)
+        self.assertEqual([], [name for name, refuses in rows if not refuses], rows)
+
+    def test_the_helper_reads_the_wedge_between_slices(self) -> None:
+        self.assertTrue(helper_leaves_on_the_wedge(self.source))
+        body = helper_body(self.source)
+        self.assertIn("for(;;)", body)
+        self.assertNotRegex(body, LOCK_RE)   # never a blocking lock inside it
+
+    def test_a_helper_whose_wedge_read_is_dead_or_gone_is_reported(self) -> None:
+        exit_line = "        if(llrpGpuPlaybackReconWedged()) return 0;\n        ++slice;\n"
+        self.assertEqual(1, self.source.count(exit_line))
+        for name, mutated in (("removed", self.source.replace(exit_line, "        ++slice;\n")),
+                              ("#if 0", self.source.replace(exit_line, "#if 0\n" + exit_line + "#endif\n")),
+                              ("commented", self.source.replace(exit_line, "        /* " + exit_line.strip() + " */\n"))):
+            with self.subTest(mutant=name):
+                self.assertFalse(helper_leaves_on_the_wedge(mutated))
+
+    def test_a_helper_call_that_goes_on_without_the_mutex_is_reported(self) -> None:
+        call = "    if(!llrawproc_gpu_recon_lock_unless_wedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;"
+        self.assertEqual(1, self.source.count(call))
+        for name, mutated in (("ignored", self.source.replace(call, "    (void)llrawproc_gpu_recon_lock_unless_wedged();")),
+                              ("not returning", self.source.replace(call, "    if(!llrawproc_gpu_recon_lock_unless_wedged()) note_it();"))):
+            with self.subTest(mutant=name):
+                bad = [n for n, refuses in helper_sites(mutated) if not refuses]
+                self.assertEqual(["llrpGpuPlaybackReconRetainedOutstandingCount"], bad)
 
     def test_every_allowlisted_seam_is_a_lock_site_and_no_app_file_calls_it(self) -> None:
         names = {name for _, name, verdict in census(self.source) if verdict == "allowlisted"}
@@ -246,9 +318,10 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
 
     # The census catches what it is for (mutants of the real source).
     def test_a_removed_guard_is_reported(self) -> None:
-        guard = ("    if(llrpGpuPlaybackReconWedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;\n")
-        self.assertEqual(1, self.source.count(guard))
-        rows = census(self.source.replace(guard, ""))
+        # r13 (pass 22 A2): the helper call put back to a blocking lock is reported even with its wedge guard in place
+        call = "    if(!llrawproc_gpu_recon_lock_unless_wedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;"
+        self.assertEqual(1, self.source.count(call))
+        rows = census(self.source.replace(call, "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);"))
         self.assertTrue(any("llrpGpuPlaybackReconRetainedOutstandingCount" in u for u in unguarded(rows)), rows)
 
     def test_a_new_unguarded_lock_site_is_reported(self) -> None:
@@ -275,12 +348,13 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                                "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
         self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
 
-    def test_a_braced_returning_guard_counts(self) -> None:
+    def test_a_braced_returning_guard_before_a_blocking_lock_is_still_reported(self) -> None:
+        # r13 (pass 22 A2): was "counts"; a caller past the guard still waits for good in the lock below it
         added = self.source + ("\nstatic int a_new_site(int * rc_out)\n{\n"
                                "    if(llrpGpuPlaybackReconWedged())\n    {\n        if(rc_out) *rc_out = -3;\n        return 0;\n    }\n"
                                "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
                                "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
-        self.assertEqual([], unguarded(census(added)))
+        self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
 
     def test_an_unbounded_trylock_loop_is_reported(self) -> None:
         for loop in (TRYLOCK_LOOP, "while (pthread_mutex_trylock( &g_llrawproc_gpu_recon_backend_mutex ) != 0)"):
@@ -312,13 +386,13 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
     # r11 (adversary A9 on 73f48105): a guard under #if 0, a guard that is the body of an if(0), and a parenthesized lock
     # call, each on the real retained-count site.
     def test_a_dead_or_conditional_guard_and_a_parenthesized_lock_are_reported(self) -> None:
-        guard = "    if(llrpGpuPlaybackReconWedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;\n"
+        # r13 (pass 22 A2): the guard that matters is now the helper's own wedge exit between slices
+        guard = "        if(llrpGpuPlaybackReconWedged()) return 0;\n        ++slice;\n"
         self.assertEqual(1, self.source.count(guard))
         for name, mutated in (("#if 0", self.source.replace(guard, "#if 0\n" + guard + "#endif\n")),
-                              ("if (0)", self.source.replace(guard, "    if (0)\n" + guard))):
+                              ("if (0)", self.source.replace(guard, "        if (0)\n" + guard))):
             with self.subTest(mutant=name):
-                rows = census(mutated)
-                self.assertTrue(any("llrpGpuPlaybackReconRetainedOutstandingCount" in u for u in unguarded(rows)), rows)
+                self.assertFalse(helper_leaves_on_the_wedge(mutated))
         added = self.source + ("\nstatic int a_new_site(void)\n{\n"
                                "    (pthread_mutex_lock)(&g_llrawproc_gpu_recon_backend_mutex);\n"
                                "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
@@ -336,12 +410,20 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         self.assertLess(wedge, body.index("g_llrawproc_fake_gpu_backend_installed"))
         self.assertLess(wedge, body.index("LoadLibrary"))
 
-    def test_a_spaced_guard_counts(self) -> None:
+    def test_a_spaced_guard_before_a_blocking_lock_is_still_reported(self) -> None:
+        # r13 (pass 22 A2): was "counts"
         added = self.source + ("\nstatic int a_new_site(void)\n{\n"
                                "    if (llrpGpuPlaybackReconWedged ()) return 0;\n"
                                "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
                                "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+        self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+
+    def test_a_new_site_through_the_refusing_helper_is_clean(self) -> None:
+        added = self.source + ("\nstatic int a_new_site(void)\n{\n"
+                               "    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;\n"
+                               "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
         self.assertEqual([], unguarded(census(added)))
+        self.assertIn(("a_new_site", True), helper_sites(added))
 
 
 if __name__ == "__main__":

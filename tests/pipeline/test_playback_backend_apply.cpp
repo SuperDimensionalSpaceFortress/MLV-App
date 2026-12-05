@@ -39,6 +39,7 @@ extern "C" int llrpGpuExportBackendAttemptedForTesting(void);
 extern "C" int llrpSetGpuReconCreateForTesting(void *(*create)(const char *backend_name));
 extern "C" int llrpNoteReleasedCudaErrorForTesting(int channel, int code);
 extern "C" void llrpHoldGpuReconBackendMutexForTesting(int hold);
+extern "C" void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice));
 
 #define ASSERT_QSTR_EQ(EXPECTED, ACTUAL) \
     ASSERT_EQ(std::string(QString(EXPECTED).toStdString()), std::string(QString(ACTUAL).toStdString()))
@@ -806,6 +807,128 @@ TEST(PlaybackBackendApply, ACallerThatWaitedOnTheLockThroughTheWedgeRefusesOnceI
     llrpGpuPlaybackReconSetWedged(0);
     ASSERT_EQ(-1, whileHeld);           // it was waiting on the lock
     ASSERT_EQ(0, preload.load());       // and refused once it got it
+}
+
+// r13 (adversary pass 22 A2 on 864085d3): the render worker that passed its wedge check and then waited on the mutex a probe
+// stuck in create holds used to wait for good (setting the wedge could not wake pthread_mutex_lock), and the dialog waited for
+// that worker with no deadline. It now leaves once the wedge is set, while the mutex is STILL held. RED before r13: the waiter
+// answered only after the holder let go.
+TEST(PlaybackBackendApply, ACallerWaitingOnAStuckHolderLeavesWhenTheWedgeIsSetWithoutTheMutexBeingFreed)
+{
+    Scope scope;
+    ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));
+    llrpGpuPlaybackReconSetWedged(0);
+    struct Shared { std::mutex m; std::condition_variable cv; bool held = false; bool release = false; bool done = false; int preload = -1; };
+    const std::shared_ptr<Shared> s = std::make_shared<Shared>();
+    std::thread holder([s]() {
+        llrpHoldGpuReconBackendMutexForTesting(1);
+        std::unique_lock<std::mutex> lock(s->m);
+        s->held = true;
+        s->cv.notify_all();
+        s->cv.wait(lock, [s]() { return s->release; });
+        llrpHoldGpuReconBackendMutexForTesting(0);
+    });
+    {
+        std::unique_lock<std::mutex> lock(s->m);
+        s->cv.wait(lock, [s]() { return s->held; });
+    }
+    std::thread waiter([s]() {
+        double ms = 0.0;
+        const int rc = llrpGpuPlaybackReconPreloadBackend(&ms);   // not wedged yet: passes the check, waits on the mutex
+        std::lock_guard<std::mutex> lock(s->m);
+        s->preload = rc;
+        s->done = true;
+        s->cv.notify_all();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    bool doneWhileHeld = false;
+    {
+        std::lock_guard<std::mutex> lock(s->m);
+        doneWhileHeld = s->done;
+    }
+    llrpGpuPlaybackReconSetWedged(1);   // the probe times out; the holder keeps the mutex
+    bool leftWhileStillHeld = false;
+    int preload = -1;
+    {
+        std::unique_lock<std::mutex> lock(s->m);
+        leftWhileStillHeld = s->cv.wait_for(lock, std::chrono::milliseconds(2000), [s]() { return s->done; });
+        preload = s->preload;
+        s->release = true;              // now let go (a regression's waiter returns here instead of hanging the suite)
+    }
+    s->cv.notify_all();
+    holder.join();
+    waiter.join();
+    llrpGpuPlaybackReconSetWedged(0);
+    ASSERT_FALSE(doneWhileHeld);        // it was waiting on the lock
+    ASSERT_TRUE(leftWhileStillHeld);    // RED before r13: false
+    ASSERT_EQ(0, preload);              // and it refused: no backend for a wedged session
+}
+
+namespace
+{
+// The slice seam for the sweep below: slice wedgeAt sets the wedge and times out; slice acquireAt takes the (free) mutex for
+// real and reports it held; every other slice times out. A safety wedge at slice 4000 keeps a regression from spinning forever.
+std::atomic<int> g_sliceCalls{0};
+int g_sliceWedgeAt = -1;
+int g_sliceAcquireAt = -1;
+int g_sliceSafety = 4000;
+
+int sliceForSweep(unsigned slice)
+{
+    g_sliceCalls.fetch_add(1);
+    if ((int)slice == g_sliceAcquireAt)
+    {
+        llrpHoldGpuReconBackendMutexForTesting(1);
+        return 0;
+    }
+    if ((int)slice == g_sliceWedgeAt || (int)slice >= g_sliceSafety) llrpGpuPlaybackReconSetWedged(1);
+    return 1;   // timed out
+}
+} // namespace
+
+// r13 (adversary pass 22 A2), TIMING-BOUND-SWEEP: the wait loop's two timing inputs are the slice the wedge is set in and the
+// slice the holder lets go in. Swept with the slice seam (no real time): wedge slice 0..40 against a holder that lets go in
+// slice 0, 1, 5, 20, 40 or never. A waiter leaves in the slice the wedge is set (exactly wedgeAt + 1 slices, nothing taken, the
+// UNKNOWN answer) unless the mutex was free first (exactly acquireAt + 1 slices, a real answer, the mutex let go after).
+TEST(PlaybackBackendApply, TheBackendLockWaitLeavesInTheSliceTheWedgeIsSetSweptAcrossBothTimingInputs)
+{
+    Scope scope;
+    llrpGpuPlaybackReconSetWedged(0);
+    const int acquireCases[] = {0, 1, 5, 20, 40, -1};
+    int points = 0;
+    struct SeamScope
+    {
+        SeamScope() { llrpSetGpuReconLockSliceForTesting(sliceForSweep); }
+        ~SeamScope() { llrpSetGpuReconLockSliceForTesting(nullptr); llrpGpuPlaybackReconSetWedged(0); }
+    } seam;
+    for (int wedgeAt = 0; wedgeAt <= 40; ++wedgeAt)
+    {
+        for (int acquireAt : acquireCases)
+        {
+            llrpGpuPlaybackReconSetWedged(0);
+            g_sliceCalls.store(0);
+            g_sliceWedgeAt = wedgeAt;
+            g_sliceAcquireAt = acquireAt;
+            const int count = llrpGpuPlaybackReconRetainedOutstandingCount();
+            const int calls = g_sliceCalls.load();
+            llrpGpuPlaybackReconSetWedged(0);
+            const bool acquiredFirst = acquireAt >= 0 && acquireAt <= wedgeAt;
+            if (acquiredFirst)
+            {
+                ASSERT_EQ(acquireAt + 1, calls);
+                ASSERT_TRUE(count != LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN);
+                llrpGpuPlaybackReconBackendInfo_t info;
+                ASSERT_EQ(1, llrpGpuPlaybackReconGetBackendInfoWithin(&info, 0));   // it let the mutex go
+            }
+            else
+            {
+                ASSERT_EQ(wedgeAt + 1, calls);
+                ASSERT_EQ((int)LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN, count);
+            }
+            ++points;
+        }
+    }
+    ASSERT_EQ(41 * 6, points);
 }
 
 // r11 (adversary A4 on 73f48105): a preset start whose recon probe timed out still requests GPU AMaZE, whose create (on the

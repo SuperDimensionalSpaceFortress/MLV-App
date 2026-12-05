@@ -609,7 +609,9 @@ QStringList llrawprocLockSitesWithoutAReCheck(const QString & source)
 {
     return lockSitesWithoutAReCheck(source, "llrawproc.c",
         {QStringLiteral("pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex)"),
-         QStringLiteral("pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex)")},
+         QStringLiteral("pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex)"),
+         // PLAYBACK-BACKEND-SETTING-UI-1 r13 (adversary pass 22 A2): the app's acquisition, timed slices that read the wedge
+         QStringLiteral("llrawproc_gpu_recon_lock_unless_wedged()")},
         {QStringLiteral("g->run("), QStringLiteral("g->run_preuploaded("), QStringLiteral("g->set_clip("),
          QStringLiteral("g->set_luts("), QStringLiteral("g->set_reduced_iso_notch("), QStringLiteral("g->preupload_frame("),
          QStringLiteral("g->copy_last_device_output_to_gl_texture("), QStringLiteral("g->retain_last_device_output("),
@@ -651,13 +653,14 @@ TEST(GpuDeviceLossBreaker, EverySerializingLockSiteReChecksSuppressionAfterAcqui
     ASSERT_EQ(std::string(), debayerLockSitesWithoutAReCheck(debayer).join(QStringLiteral(", ")).toStdString());
     // The census sees every site that submits: run_backend, the preupload, the GL copy, the export probe; ensure,
     // and both live AMaZE runs. Each one's re-check removed is reported (the r5 shape).
-    const QString runRecheck = QStringLiteral(
-        "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
+    // r13 (adversary pass 22 A2): the run's acquisition is the wedge-aware helper now
+    const QString runLock = QStringLiteral(
+        "    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;   /* r13 (pass 22 A2): wedged while it waited */\n");
+    const QString runRecheck = runLock + QStringLiteral(
         "    /* r6 (CoS #437, guard under the serializing lock): a caller that passed the\n"
         "     * check above and then waited here through a loss must not reach CUDA. */\n"
         "    if(llrpGpuCudaSuppressed())\n");
-    const QString noRunRecheck = replacedOnce(llrawproc, runRecheck,
-        QStringLiteral("    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n    if(0)\n"));
+    const QString noRunRecheck = replacedOnce(llrawproc, runRecheck, runLock + QStringLiteral("    if(0)\n"));
     ASSERT_EQ(1, (int)llrawprocLockSitesWithoutAReCheck(noRunRecheck).size());
     const QString noPreuploadRecheck = replacedOnce(llrawproc, QStringLiteral("    suppressed = llrpGpuCudaSuppressed();\n"),
                                                     QStringLiteral("    suppressed = 0;\n"));
@@ -670,7 +673,7 @@ TEST(GpuDeviceLossBreaker, EverySerializingLockSiteReChecksSuppressionAfterAcqui
     ASSERT_EQ(1, (int)guardedMissing.size());
     // (r6 merge: anchored on the definition's opening brace, not the forward declaration: master's
     // llrawproc_gpu_export_amaze_symbol_present now holds a lock between the two.)
-    const int guardedLock = llrawproc.indexOf(QStringLiteral("pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);"),
+    const int guardedLock = llrawproc.indexOf(QStringLiteral("llrawproc_gpu_recon_lock_unless_wedged()"),   // r13 (pass 22 A2)
         llrawproc.indexOf(QStringLiteral("static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll, const char * backend_name)\n{")));
     ASSERT_TRUE(guardedLock > 0);
     ASSERT_EQ(QStringLiteral("llrawproc.c:%1").arg(llrawproc.left(guardedLock).count(QLatin1Char('\n')) + 1).toStdString(),
@@ -705,6 +708,9 @@ TEST(GpuDeviceLossBreaker, EverySerializingLockSiteReChecksSuppressionAfterAcqui
         int lock = llrawproc.indexOf(QStringLiteral("_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex)"), fn);
         const int trylock = llrawproc.indexOf(QStringLiteral("_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex)"), fn);
         if (trylock >= 0 && (lock < 0 || trylock < lock)) lock = trylock;
+        // r13 (adversary pass 22 A2): or the wedge-aware helper that replaced the blocking lock
+        const int helper = llrawproc.indexOf(QStringLiteral("llrawproc_gpu_recon_lock_unless_wedged()"), fn);
+        if (helper >= 0 && (lock < 0 || helper < lock)) lock = helper;
         ASSERT_TRUE(check > fn);
         ASSERT_TRUE(check < lock);
     }
@@ -1270,7 +1276,9 @@ QStringList backendAcquisitionsWithoutADrain(const QString & source)
     const QString unlock = QStringLiteral("pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex)");
     QStringList missing;
     for (const QString & acquire : {QStringLiteral("pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex)"),
-                                    QStringLiteral("pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex)")})
+                                    QStringLiteral("pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex)"),
+                                    // r13 (adversary pass 22 A2): each app call site of the wedge-aware helper
+                                    QStringLiteral("llrawproc_gpu_recon_lock_unless_wedged()")})
     {
         for (int at = source.indexOf(acquire); at >= 0; at = source.indexOf(acquire, at + 1))
         {
