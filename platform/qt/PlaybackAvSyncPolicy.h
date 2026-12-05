@@ -32,6 +32,9 @@
  * (renderFloorMs), and Ineffective resyncs come at most once per kIneffectiveResyncIntervalMs; the anchor's clock counts
  * only inside its audible window (Eligibility::audibleFromMs, audioEndMs: the queued old output first, nothing past the
  * PCM's end); and a present's drift is read when the frame is shown (ShownStamp: a deferred paint at that paint).
+ * r2 passes 4 and 5: a catch-up never crosses the Loop seam (onTick's seamRoomFrames: only the tick's own request wraps);
+ * an anchor ahead of the picture (an early wrap whose sync anchored the previous lap) is never chased and the present
+ * re-syncs the audio (Cause::Lap); a tick whose start the frame-range fold corrected is sync-pending (MainWindow).
  *
  * MLVAPP_PLAYBACK_AV_SYNC: "0" off, "1" on everywhere, unset (or anything else) on interactively and off under automation
  * pacing isolation. Off in legacy audio mode (MLVAPP_PLAYBACK_AUDIO_SYNC_LEGACY=1: its re-seek blocks the GUI thread).
