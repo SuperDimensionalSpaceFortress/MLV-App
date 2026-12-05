@@ -82,7 +82,9 @@ signals:
      * restart. */
     void persistFailed( const QString &error );
     /* r13 (CoS G4 on PR 970): a job's document or folder was left on disk because a delete was refused (a link,
-     * not a folder, or held open for writing by another program); message names the path. Also logged. */
+     * not a folder, or held open for writing by another program); message names the path. Also logged. r14
+     * (adversary 734e7bc0 A4): also when Remove is refused because the job's files sit behind a link (the job then
+     * stays listed). */
     void jobFilesKept( const QString &id, const QString &message );
 
 private slots:

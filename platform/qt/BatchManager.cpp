@@ -451,11 +451,15 @@ void BatchManager::removeJob( const QString &id )
     const QString folder = QDir( m_store.directory() ).filePath( QStringLiteral("jobs/%1").arg( m_store.at( index ).job.id ) );
     if( jobFilesCrossALink( m_store.directory(), m_store.at( index ).job.id ) )
     {
-        m_store.find( id )->message = tr( "Not removed: %1, its folder or its jobs folder is a link or cannot be read. "
-                                          "Remove the link, then the job." )
-                                          .arg( QDir::toNativeSeparators( folder ) );
+        const QString message = tr( "Not removed: %1, its folder or its jobs folder is a link or cannot be read. "
+                                    "Remove the link, then the job." )
+                                    .arg( QDir::toNativeSeparators( folder ) );
+        m_store.find( id )->message = message;
         persist();
         emit jobChanged( id );
+        /* r14 (adversary 734e7bc0 A4, CoS G4 on PR 970): logged and announced like every other refused delete */
+        qWarning().noquote() << "BatchManager:" << message;
+        emit jobFilesKept( id, message );
         return;
     }
     /* sol r3 A3: queue.json is saved without the job first; only then are its job document and receipts
