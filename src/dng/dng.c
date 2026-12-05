@@ -3788,6 +3788,8 @@ static volatile unsigned long dng_writer_token_counter = 0;
 static int dng_fd_times_proven(int fd)
 {
     struct stat st;
+    /* r11 (Grok G12): test seam 37 to 40: the held file's volume keeps coarse times (vfat read by a Linux build) */
+    if(dng_replace_failure_stage >= 37 && dng_replace_failure_stage <= 40) return 0;
     if(fd < 0 || fstat(fd, &st) != 0) return 0;
     return dngFileTimesProven(DNG_ST_NSEC_KNOWN, DNG_ST_MTIME_NSEC(st), DNG_ST_CTIME_NSEC(st));
 }
@@ -3845,6 +3847,7 @@ static int dng_append_writer_token(int fd, unsigned char * token, long long * to
 /* cuts the token off the open file `fd` again: 0 when its size is token_at afterwards, 1 when not shown */
 static int dng_drop_writer_token(int fd, long long token_at)
 {
+    if(dng_replace_failure_stage == 39 || dng_replace_failure_stage == 40) return 1; /* test seam: fails without effect */
     for(int attempt = 0; attempt < 8; attempt++)
     {
         if(ftruncate(fd, (off_t)token_at) == 0) break;
@@ -3894,10 +3897,12 @@ static int dng_name_has_bytes_of(const char * path, int held_fd, int * attrs_sam
         if(fstat(held_fd, &held_st) == 0)
             *attrs_same = st.st_nlink == held_st.st_nlink && st.st_size == held_st.st_size
                           && st.st_mode == held_st.st_mode && st.st_uid == held_st.st_uid
-                          && dngFileTimesSame((long long)st.st_mtime, DNG_ST_MTIME_NSEC(st), (long long)st.st_ctime,
+                          /* r11 test seam 37 to 40: a coarse-time volume reads both files' times as one FAT step */
+                          && ((dng_replace_failure_stage >= 37 && dng_replace_failure_stage <= 40) ||
+                              dngFileTimesSame((long long)st.st_mtime, DNG_ST_MTIME_NSEC(st), (long long)st.st_ctime,
                                               DNG_ST_CTIME_NSEC(st), (long long)held_st.st_mtime,
                                               DNG_ST_MTIME_NSEC(held_st), (long long)held_st.st_ctime,
-                                              DNG_ST_CTIME_NSEC(held_st), DNG_ST_NSEC_KNOWN) == 1;
+                                              DNG_ST_CTIME_NSEC(held_st), DNG_ST_NSEC_KNOWN) == 1);
         if(!S_ISREG(st.st_mode)) same = 0;
         else
         {
@@ -4002,9 +4007,16 @@ static int dng_publish_no_clobber_once(const char * from, const char * to, unsig
 #else
     dng_refresh_identity(held_fd, &from_volume, &from_file);
     if(!dng_name_is_file(from, from_volume, from_file)) return 2; /* r4: nothing changed */
-    if(dng_replace_failure_stage == 20 || dng_replace_failure_stage == 27 || dng_replace_failure_stage == 31)
+    if(dng_replace_failure_stage == 20 || dng_replace_failure_stage == 27 || dng_replace_failure_stage == 31
+       || dng_replace_failure_stage == 38)
         dng_seam_add_name(from, from); /* test seam: another process takes the name `from` right before the link */
-    int linked = link(from, to);
+    int linked;
+    if(dng_replace_failure_stage == 38) /* r11 test seam: a volume with no hard links (vfat): the no-replace rename */
+    {
+        linked = -1;
+        errno = EPERM;
+    }
+    else linked = link(from, to);
     if(linked != 0 && errno == ENAMETOOLONG)
     {
         int dirfd = -1;
@@ -4074,9 +4086,11 @@ static int dng_publish_no_clobber_once(const char * from, const char * to, unsig
  * file's times are not proven for its volume (dng_fd_times_proven 0, which includes nanoseconds 0 on both sides) and
  * `may_tag` is 1 (the caller's held_fd is this writer's partial, open read-write), a random token is written at the
  * partial's end before the link or the no-replace rename and the final's name must end in it; it is cut off again
- * afterwards. A token that cannot be written publishes nothing (2). A token that cannot be cut off fails the frame: a
- * published final answers 4 (published, the frame fails, `from` is not asked again), an existing final 2 (the partial
- * is never copied into it with the token). Windows moves by handle and reads nothing back, so it writes no token.
+ * afterwards. A token that cannot be written publishes nothing (2). A token that cannot be cut off fails the frame: an
+ * existing final answers 2 (the partial is never copied into it with the token). r11 (Grok G11): a published final
+ * then holds the frame followed by the token, so its name is removed while it names this file and no longer ends in the
+ * token: 5 (the final is absent; `from` is not asked again), else 6 (the final is left with the token, and says so).
+ * Windows moves by handle and reads nothing back, so it writes no token.
  * may_tag 0 (the put-back of a final kept aside, whose answer only matters when it is 3) writes none, and with unproven
  * times its read-back then proves nothing but the held file's number. */
 static int dng_publish_no_clobber(const char * from, const char * to, unsigned long long from_volume,
@@ -4095,7 +4109,13 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
     const int ret = dng_publish_no_clobber_once(from, to, from_volume, from_file, held_fd, times_proven,
                                                 token_at >= 0 ? token : NULL, token_at);
     if(token_at < 0 || dng_drop_writer_token(held_fd, token_at) == 0) return ret;
-    return ret == 0 ? 4 : (ret == 1 ? 2 : ret);
+    if(ret != 0 && ret != 4) return ret == 1 ? 2 : ret; /* nothing published: the commit's cleanup takes the partial */
+    /* r11 (Grok G11): published with the token still at its end. A drive that numbers each name reports the final as
+     * another file to the identity-bound removal (which then removes nothing), so the token is asked again after it. */
+    dng_refresh_identity(held_fd, &from_volume, &from_file);
+    if(dng_remove_name_of_file(to, from_volume, from_file) == 0 && dng_name_has_writer_token(to, token, token_at) != 1)
+        return 5;
+    return 6;
 #endif
 }
 
@@ -4496,7 +4516,7 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
         if(dng_replace_failure_stage == 32) /* test seam: another process swaps its own file onto the name right now */
             dng_seam_add_name(path, path);
         int removed;
-        if(dng_replace_failure_stage == 16 || dng_replace_failure_stage == 25)
+        if(dng_replace_failure_stage == 16 || dng_replace_failure_stage == 25 || dng_replace_failure_stage == 40)
         {
             removed = -1; /* test seam: every removal of a name of this file fails without effect */
             errno = EIO;
@@ -5096,11 +5116,20 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
             dng_seam_add_name(partial_filename, partial_filename);
         if(published == 1) continue; /* a final appeared: replace it in its own file */
         /* r3 (adversary b8af20ff A2): 4 = published, but the partial's name could not be shown gone (it was asked and
-         * retried there): the frame fails (generic 1) and that name is not removed again here */
-        if(published == 0 || published == 4) partial_consumed = 1;
+         * retried there): the frame fails and that name is not removed again here. r11 (Grok G11): typed, as
+         * DNG_COMMIT_PARTIAL_LEFT (the final holds the whole frame; before r11 the generic 1, and in r10 4 also meant
+         * a token that could not be cut off). 5 and 6 = published, but the per-writer token could not be cut off the
+         * file: 5 the final's name was then removed (DNG_COMMIT_TOKEN_FINAL_REMOVED), 6 it was not shown gone and holds
+         * the frame followed by the 16 token bytes (DNG_COMMIT_TOKEN_FINAL_LEFT). No name is removed again here. */
+        if(published == 0 || published == 4 || published == 5 || published == 6) partial_consumed = 1;
         /* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): 3 = no hard links and no atomic no-replace rename here:
          * nothing was published, never by a rename that could replace a final published meanwhile */
-        ret = published == 0 ? 0 : (published == 3 ? DNG_COMMIT_NO_ATOMIC_PUBLISH : 1);
+        ret = published == 0   ? 0
+              : published == 3 ? DNG_COMMIT_NO_ATOMIC_PUBLISH
+              : published == 4 ? DNG_COMMIT_PARTIAL_LEFT
+              : published == 5 ? DNG_COMMIT_TOKEN_FINAL_REMOVED
+              : published == 6 ? DNG_COMMIT_TOKEN_FINAL_LEFT
+                               : 1;
         done = 1;
     }
     if(!done && !ret) ret = linked_refusals ? DNG_COMMIT_FINAL_HAS_LINKS : 1;
@@ -5120,7 +5149,8 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
 #endif
     free(partial_filename);
     if(ret == DNG_COMMIT_FINAL_HAS_LINKS) errno = EMLINK;
-    else if(ret == DNG_COMMIT_PARTIAL_LEFT) errno = EIO;
+    else if(ret == DNG_COMMIT_PARTIAL_LEFT || ret == DNG_COMMIT_TOKEN_FINAL_REMOVED || ret == DNG_COMMIT_TOKEN_FINAL_LEFT)
+        errno = EIO;
     else if(ret == DNG_COMMIT_NO_ATOMIC_PUBLISH) errno = DNG_NO_ATOMIC_PUBLISH_ERRNO;
     return ret;
 }

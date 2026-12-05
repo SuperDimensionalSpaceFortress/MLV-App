@@ -1392,8 +1392,9 @@ TEST(CdngSequenceExport, APublicationNeverRemovesAFileAnotherProcessPutUnderTheP
 /* DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary b8af20ff A2): a new final is published by link(); the removal of the partial's
  * own name then fails without effect (seam stage 16, EIO). The base hid that failure: the commit reported success and
  * left the partial as the final's second name, so every later re-export of that final was refused. The commit now fails
- * the frame (generic 1) instead of reporting a publication that did not consume its source name. Windows publishes by
- * one atomic move (no second name), so the row is POSIX only; compiled on Linux/macOS CI. */
+ * the frame instead of reporting a publication that did not consume its source name; r11 (Grok G11 sibling): typed,
+ * DNG_COMMIT_PARTIAL_LEFT (r3 to r10: the generic 1). Windows publishes by one atomic move (no second name), so the row is
+ * POSIX only. */
 TEST(CdngSequenceExport, ANewFinalWhosePartialNameCannotBeRemovedFailsTheFrame)
 {
     QTemporaryDir dir;
@@ -1401,7 +1402,7 @@ TEST(CdngSequenceExport, ANewFinalWhosePartialNameCannotBeRemovedFailsTheFrame)
     ReplaceFailureSeamOff seamOff;
     const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
     dngSetReplaceFailureForTesting(16);
-    ASSERT_EQ(1, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_EQ(DNG_COMMIT_PARTIAL_LEFT, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
     ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(freshPath));
     ASSERT_EQ(1, replaceTestPartials(dir.path()));
 }
@@ -1701,6 +1702,115 @@ TEST(CdngSequenceExport, AForeignFileWithTheSameBytesLinkedAsTheFinalIsRefused)
     ASSERT_EQ(1, g_replaceTestAddNameCalls);
     ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(freshPath));
     ASSERT_EQ(std::string("fresh frame"), replaceTestOnlyPartialBytes(dir.path()));
+}
+#endif
+
+namespace {
+/* r11 (Grok G11 prevention, G12 a): exports frames of different lengths through dngOpenPartial / dngCommitPartial under
+ * seam `stage`, then re-exports the first one over its existing final, and checks every final's exact size and bytes
+ * after each commit: a leftover (a writer token, a stale tail of a longer frame) cannot pass. No partial is left. */
+void replaceTestEveryFinalIsExactlyItsFrame(int stage)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    dngSetReplaceFailureForTesting(stage);
+    const char *frames[] = { "frame one, the longest of the three", "frame two", "f3" };
+    QStringList paths;
+    for( int i = 0; i < 3; ++i )
+    {
+        paths << QDir(dir.path()).filePath(QStringLiteral("A_%1.dng").arg(i + 1, 6, 10, QLatin1Char('0')));
+        ASSERT_EQ(0, replaceTestExport(QFile::encodeName(paths.last()), frames[i])) << "frame " << i;
+    }
+    ASSERT_EQ(0, replaceTestExport(QFile::encodeName(paths.first()), "re-export"));
+    const char *expected[] = { "re-export", frames[1], frames[2] };
+    for( int i = 0; i < 3; ++i )
+    {
+        ASSERT_EQ((qint64)strlen(expected[i]), QFileInfo(paths[i]).size()) << "frame " << i;
+        ASSERT_EQ(std::string(expected[i]), replaceTestBytes(paths[i])) << "frame " << i;
+    }
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+}
+
+/* r11 (Grok G11 prevention): every host, the default path. */
+TEST(CdngSequenceExport, EveryFinalHoldsExactlyItsFrameAfterCommit)
+{
+    replaceTestEveryFinalIsExactlyItsFrame(0);
+}
+
+#ifndef Q_OS_WIN
+/* r11 (Grok G12 a): the per-writer token path end to end. Seam stage 37 makes the held file's times unproven (a vfat or
+ * exFAT volume read by a Linux build), so every new final is published with the token at its end and must have it cut
+ * off again: each final is byte-identical to its frame, with no token left. */
+TEST(CdngSequenceExport, ATokenedPublicationLeavesEveryFinalExactlyItsFrame)
+{
+    replaceTestEveryFinalIsExactlyItsFrame(37);
+}
+
+#if defined(Q_OS_LINUX) || defined(Q_OS_MACOS)
+/* r11 (Grok G12 b): the stage-31 attack on the token path. Seam stage 38: coarse times (as 37), no hard links (vfat), and
+ * right before the no-replace rename another process moves this writer's partial away and puts its own file with this
+ * writer's exact bytes under the partial's name; the rename publishes that file. Bytes, link count, size, mode, owner
+ * and the times (one FAT step) all match and the number differs, as it does for two files. RED at d8c0cceb (no token):
+ * dngPublishedFinalOutcome(0, 1, 1, -1) == 0, so the commit reported the foreign file as this frame (0). Now the final
+ * does not end in this writer's token: dng_publish_no_clobber refuses it (2, the commit's generic 1), the foreign file
+ * is left untouched under the final's name, and this writer's file has its token cut off again. */
+TEST(CdngSequenceExport, AForeignSameBytesFileRenamedAsTheFinalOnACoarseTimeVolumeIsRefused)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    g_replaceTestOtherBytes = "fresh frame";
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(38);
+    ASSERT_EQ(1, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_EQ((qint64)11, QFileInfo(freshPath).size());
+    ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(freshPath));
+    const QStringList moved =
+        QDir(dir.path()).entryList(QStringList() << QStringLiteral("*.moved-away"), QDir::Files | QDir::Hidden);
+    ASSERT_EQ(1, moved.size());
+    ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(QDir(dir.path()).filePath(moved.first())));
+}
+#endif
+
+/* r11 (Grok G11 c): seam stage 39: a new final is published with the token (coarse times, as 37), and the truncate that
+ * cuts the token off fails without effect. The final's name, which held the frame followed by the 16 token bytes, is
+ * removed while it names this file: DNG_COMMIT_TOKEN_FINAL_REMOVED, nothing under the final's name, no partial. Before
+ * r11 this was the generic 1 with the tokened final left in place. */
+TEST(CdngSequenceExport, ATokenThatCannotBeCutOffRemovesThePublishedFinal)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(39);
+    ASSERT_EQ(DNG_COMMIT_TOKEN_FINAL_REMOVED, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_FALSE(QFileInfo::exists(freshPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* r11 (Grok G11 c): seam stage 40: as 39, and no name of the file can be removed either (as 25). The final is left and
+ * flagged: DNG_COMMIT_TOKEN_FINAL_LEFT, and the exact bytes under its name are the frame followed by 16 token bytes,
+ * the same file as the partial name that is left too. */
+TEST(CdngSequenceExport, ATokenedFinalThatCannotBeRemovedIsFlagged)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(40);
+    ASSERT_EQ(DNG_COMMIT_TOKEN_FINAL_LEFT, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    const std::string left = replaceTestBytes(freshPath);
+    ASSERT_EQ((size_t)(11 + 16), left.size());
+    ASSERT_EQ((qint64)(11 + 16), QFileInfo(freshPath).size());
+    ASSERT_EQ(std::string("fresh frame"), left.substr(0, 11));
+    ASSERT_EQ(left, replaceTestOnlyPartialBytes(dir.path()));
+    ASSERT_EQ(replaceTestFileIdentity(freshPath),
+              replaceTestFileIdentity(QDir(dir.path()).filePath(
+                  QDir(dir.path()).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden)
+                      .value(0))));
 }
 #endif
 

@@ -150,9 +150,10 @@ int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno);
  * finished bytes into the final's own file, so it keeps its owner, group, mode and ACL; a new final is published by
  * moving the partial over the name. Every failure fails the frame (non-zero) and deletes the partial.
  * DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary b8af20ff A2): one exception: a new final published by link() whose partial
- * name cannot then be removed (checked and retried) fails the frame with 1, and the partial's name is left (it still
- * names the published final). r4: the partial's name is also left when another process has taken it, and with
- * DNG_COMMIT_PARTIAL_LEFT (below). A frame is only reported published when the final is shown to be this file. */
+ * name cannot then be removed (checked and retried) fails the frame, and the partial's name is left (it still names the
+ * published final); r11: with DNG_COMMIT_PARTIAL_LEFT (r3 to r10: 1). r4: the partial's name is also left when another
+ * process has taken it, and with DNG_COMMIT_PARTIAL_LEFT (below). A frame is only reported published when the final is
+ * shown to be this file. r11 (Grok G11): DNG_COMMIT_TOKEN_FINAL_REMOVED and DNG_COMMIT_TOKEN_FINAL_LEFT (below). */
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
 /* INAPP-BATCH-SPLIT-B-RUNNER-1 r8 (adversary dea6e562 A2): dngCommitPartial's typed refusal of an existing final that
  * has more than one name (a hard link): writing into its file would write under the other name too, so nothing is
@@ -170,8 +171,19 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
 /* DNG-PUBLISH-RACE-HARDEN-1 r4 (sol B3, adversary 2d3ca47a A3, 8b16bb02 A4): dngCommitPartial's typed failure that says
  * the partial file is left under its own name. Either its identity could not be read, so nothing is published and the
  * name is never removed blind (it may be another process's file by then), or the frame was written into an existing
- * final but the partial could not be removed afterwards. Errno EIO. */
+ * final but the partial could not be removed afterwards. Errno EIO. r11 (Grok G11 sibling): also a new final published
+ * by link() whose partial name could not be removed afterwards; the final holds the whole frame. */
 #define DNG_COMMIT_PARTIAL_LEFT 4
+/* DNG-PUBLISH-RACE-HARDEN-1 r11 (Grok G11): dngCommitPartial's typed failures for a new final published with the
+ * per-writer token (POSIX, times not proven: dngPublishedFinalProofOutcome below) whose token could not be cut off
+ * again, so the file under the final's name was the frame followed by 16 token bytes. Errno EIO for both; the frame
+ * fails, and --resume exports it again.
+ * DNG_COMMIT_TOKEN_FINAL_REMOVED: the final's name was then removed while it named this file; nothing is under it (the
+ * partial's name is left only where its own removal failed too, holding the same tokened bytes; --resume clears it).
+ * DNG_COMMIT_TOKEN_FINAL_LEFT: the final's name could not be shown gone; it still holds the frame followed by the 16
+ * token bytes, and this code is the flag that says so (the size is the frame's plus 16). Windows never returns either. */
+#define DNG_COMMIT_TOKEN_FINAL_REMOVED 5
+#define DNG_COMMIT_TOKEN_FINAL_LEFT 6
 /* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): the pure rule for publishing without a hard link, any host.
  * `noreplace_rc` and `noreplace_errno` are the atomic no-replace rename's answer (Linux renameat2 RENAME_NOREPLACE,
  * macOS renamex_np/renameatx_np RENAME_EXCL), `primitive_compiled` whether this build has one. Returns 0 published,
@@ -216,7 +228,15 @@ int dngFileTimesProven(int nsec_known, long long mtime_nsec, long long ctime_nse
  * partial before the link or the no-replace rename, checks it on the final name, then truncates it off. `times_proven` is
  * that answer, `token_same` 1 the final ends in this writer's token, 0 it does not, -1 no token was written or it cannot
  * be read. A final without the token is never this file; with unproven times only one with the token (or the held file's
- * number) is. Otherwise as dngPublishedFinalOutcome. Returns 0 this writer's file, 2 not shown to be. */
+ * number) is. Otherwise as dngPublishedFinalOutcome. Returns 0 this writer's file, 2 not shown to be.
+ * r11 (Grok G11): what a reader sees meanwhile. On such a volume the published final carries the token at its end from
+ * the link or rename until the truncate right after the read-back of its name (one open, one fstat and one 16-byte read
+ * later), so a scanner, sync client or player that opens the final in that moment reads the frame followed by 16 random
+ * bytes. That is accepted because a DNG reader locates every IFD and strip by the offsets in its header, so trailing
+ * bytes past the last strip are never read as image data (a byte-exact checksum taken in that moment differs, and is
+ * the residual); and the alternative (no token) let another process's same-bytes file be reported as this writer's
+ * frame (G8). A token that cannot be cut off is never
+ * reported published: dngCommitPartial removes that final or flags it (DNG_COMMIT_TOKEN_FINAL_REMOVED / _LEFT). */
 int dngPublishedFinalProofOutcome(int number_same, int bytes_same, int attrs_same, int source_same, int times_proven,
                                   int token_same);
 /* INAPP-BATCH-SPLIT-B-RUNNER-1 r7 (adversary c5d51302 A2), test-only: makes the next commits over an EXISTING final fail
@@ -266,9 +286,15 @@ int dngPublishedFinalProofOutcome(int number_same, int bytes_same, int attrs_sam
  * every checked removal of a name another process holds that name open without delete sharing for a moment (a scanner
  * or sync client; the hook is called with new_name NULL) (G7). 35 = as 33 with no write failure. 36 = as 35, and the
  * name cannot be moved out of the folder before the older call either, so it stays "delete pending" while another
- * handle is open (adversary bfd76849 A1). */
+ * handle is open (adversary bfd76849 A1).
+ * r11 (Grok G11/G12, POSIX only): 37 = the held file's volume keeps coarse times (vfat or exFAT read by a Linux build):
+ * dng_fd_times_proven answers 0, so a new final is published with the per-writer token, and the attribute compare reads
+ * both files' times as one FAT step. 38 = as 37, the volume has no hard links (link() answers EPERM, so the no-replace
+ * rename publishes), and right before it another process puts its own file under the partial's name (the hook form of
+ * 20, with the bytes the test gives it). 39 = as 37, and the token cannot be cut off again (the truncate fails without
+ * effect). 40 = as 39, and every checked removal of a name of the file fails without effect (as 25). */
 void dngSetReplaceFailureForTesting(int stage);
-/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24, 27, 29 to 34 above the commit calls this hook with the
+/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24, 27, 29 to 34 and 38 above the commit calls this hook with the
  * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the
  * moment another writer could create a new file named new_name). The writer itself never adds a name: the test's hook
  * does (in test code, which the product build never compiles). NULL (the default) = nothing is added, so the stage then
