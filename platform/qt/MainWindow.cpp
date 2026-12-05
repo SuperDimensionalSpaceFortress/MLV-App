@@ -7792,6 +7792,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     }
 
     const double presentEndStageTime = mlv_stage_timing_now();
+    m_lastPlaybackPresentEndStageTime = presentEndStageTime;   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5): not the finish entry
     m_lastDrawFrameReadyPresentMs = (presentEndStageTime - present_start) * 1000.0;
     if( m_playbackSmokeTimelineTelemetry )
     {
@@ -21877,7 +21878,9 @@ void MainWindow::forgetAppliedPlaybackAudioSync( void )
     m_lastPlaybackAudioSyncTime = 0.0;
     m_avSync.clearAnchor();   // PLAYBACK-AV-SYNC-CONTINUOUS-1: the audio no longer runs from that anchor
     m_avSyncResyncRequested = false;
+    settleAvSyncResyncAwait();   // r2 (A2): a resync that already landed is booked before it is forgotten
     m_avSyncResyncAwaitTicket = 0;
+    m_avSyncDeferredFrame = -1;   // r2 (A5): no check waits for a paint of a frame from that anchor
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's eligibility (PlaybackAvSyncPolicy.h), at the tick and at the present.
@@ -21902,8 +21905,65 @@ playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )
     {
         const quint64 postedSync = m_pAudioPlayback->lastPostedSyncTicket();
         e.audioStarted = postedSync != 0 && m_pAudioPlayback->lastLandedSyncTicket() == postedSync;
+        // A6 (2a06342c): that sync's content is audible only after what was queued ahead of it (old output from before
+        // a seek) and only inside the clip's audio (the gate clamps a PCM track shorter than the clip to its end)
+        if( e.audioStarted )
+        {
+            const AudioPlayback::LandedSync landed = m_pAudioPlayback->landedSync();
+            if( landed.ticket == postedSync )
+            {
+                e.audibleFromMs = landed.audibleFromMs;
+                e.audioEndMs = landed.contentEndMs;
+            }
+            else e.audioStarted = false;
+        }
     }
     return e;
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A2 on 2a06342c): an A/V resync is booked by ITS OWN sync ticket once the audio
+// thread processed it (a failed one is never booked, whatever lands after it). Settled at every present, before a newer
+// resync is awaited, at the forget, and at the smoke end (a ticket landing after the last present is booked there).
+void MainWindow::settleAvSyncResyncAwait( void )
+{
+    if( m_avSyncResyncAwaitTicket == 0 || !m_pAudioPlayback ) return;
+    const playback_audio_start::SyncOutcomeLog::Outcome outcome = m_pAudioPlayback->syncOutcome( m_avSyncResyncAwaitTicket );
+    if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Pending ) return;
+    if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Landed ) ++m_avSyncAudioResyncs;
+    m_avSyncResyncAwaitTicket = 0;
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift check of a shown frame (r2, A5 on 2a06342c: \a nowMs is when it was shown,
+// from finishPresentedFrame or from the paint a deferred surface reported). It asks only for audio resyncs.
+void MainWindow::runAvSyncPresentCheck( int displayFrame, double timelinePos, double nowMs )
+{
+    const double avSyncClipFps = m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0;
+    const playback_av_sync::Decision avSync = m_avSync.onPresent( playbackAvSyncEligibility(), displayFrame,
+                                                                  timelinePos, nowMs, avSyncClipFps );
+    if( avSync.thresholdMs > 0.0 )   // measured: eligible, anchored, audible, finite
+    {
+        ++m_avSyncChecks;
+        m_avSyncLastDriftMs = avSync.driftMs;
+        if( std::fabs( avSync.driftMs ) > m_avSyncMaxAbsDriftMs ) m_avSyncMaxAbsDriftMs = std::fabs( avSync.driftMs );
+    }
+    noteAvSyncAction( avSync, displayFrame, nowMs, 0.0 );
+    if( avSync.action == playback_av_sync::Action::ResyncAudio )
+    {
+        m_avSyncResyncRequested = true;   // booked by the consumer where it is applied (A5 on 5a8f73b3)
+        requestPlaybackAudioSync();       // the consumer applies it (duplicate-sync memo) and re-anchors m_avSync
+    }
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A5 on 2a06342c): a surface painted \a serial; the deferred check of the frame
+// handed over under it runs now, at its paint.
+void MainWindow::noteAvSyncPainted( uint64_t serial )
+{
+    if( QThread::currentThread() != thread() ) return;
+    double shownMs = 0.0;
+    if( !m_avSyncShown.atPaint( serial, mlv_stage_timing_now() * 1000.0, &shownMs ) ) return;
+    const int frame = m_avSyncDeferredFrame;
+    m_avSyncDeferredFrame = -1;
+    if( frame >= 0 ) runAvSyncPresentCheck( frame, m_newPosDropMode, shownMs );
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1: books and logs one decision (playback.av_sync). A catch-up is booked as the share the
@@ -29273,7 +29333,10 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
 // \a serial. The surfaces paint on the GUI thread; a report from any other thread is dropped, which only ever withholds a credit.
 void MainWindow::playbackPaintCreditSink( void *context, uint64_t serial )
 {
-    if( context ) static_cast<MainWindow *>( context )->notePlaybackSmokePainted( serial );
+    if( !context ) return;
+    MainWindow *window = static_cast<MainWindow *>( context );
+    window->notePlaybackSmokePainted( serial );
+    window->noteAvSyncPainted( serial );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5): a deferred drift check runs at its paint
 }
 
 void MainWindow::notePlaybackSmokePainted( uint64_t serial )
@@ -33529,7 +33592,8 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                .arg( avgSmokeMs( m_playbackSmokeProcessingCoreCreativeToningSumMs ), 0, 'f', 3 );
 
     // PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift correction over the measured session, on its own line (deltas from
-    // the smoke start; the max and final drift restart there)
+    // the smoke start; the max and final drift restart there). r2 (A2): a resync landing after the last present is booked
+    settleAvSyncResyncAwait();
     qInfo().noquote()
         << QStringLiteral( "playback_smoke.av_sync enabled=%1 checks=%2 catch_ups=%3 catch_up_frames=%4 "
                            "audio_resyncs=%5 suppressed=%6 max_abs_drift_ms=%7 final_drift_ms=%8" )
@@ -36761,30 +36825,22 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     // early advance ticks before this present (adversary A1 on 5a8f73b3). The audio clock is the wall-clock anchor the
     // consumer's applied branch records: the audio thread's gate and sink are never read here.
     {
-        const double avSyncClipFps = m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0;
-        // A7 (2e678116): the drift at the frame's own displayed stamp, not after this handler's scope work
-        const double avSyncNowMs = m_lastDisplayedPlaybackStageTime * 1000.0;
-        // A3 (2e678116): an A/V resync is booked once the audio thread handed its content over
-        if( m_avSyncResyncAwaitTicket != 0 && m_pAudioPlayback
-         && m_pAudioPlayback->lastLandedSyncTicket() >= m_avSyncResyncAwaitTicket )
-        {
-            ++m_avSyncAudioResyncs;
-            m_avSyncResyncAwaitTicket = 0;
-        }
-        const playback_av_sync::Decision avSync = m_avSync.onPresent( playbackAvSyncEligibility(), static_cast<int>( displayFrame ),
-                                                                      m_newPosDropMode, avSyncNowMs, avSyncClipFps );
-        if( avSync.thresholdMs > 0.0 )   // measured: eligible, anchored, finite
-        {
-            ++m_avSyncChecks;
-            m_avSyncLastDriftMs = avSync.driftMs;
-            if( std::fabs( avSync.driftMs ) > m_avSyncMaxAbsDriftMs ) m_avSyncMaxAbsDriftMs = std::fabs( avSync.driftMs );
-        }
-        noteAvSyncAction( avSync, static_cast<int>( displayFrame ), avSyncNowMs, 0.0 );
-        if( avSync.action == playback_av_sync::Action::ResyncAudio )
-        {
-            m_avSyncResyncRequested = true;   // booked by the consumer below where it is applied (A5)
-            requestPlaybackAudioSync();       // the consumer applies it (duplicate-sync memo) and re-anchors m_avSync
-        }
+        // A3 (2e678116) / A2 (2a06342c): an A/V resync is booked once ITS OWN sync ticket handed its content over
+        settleAvSyncResyncAwait();
+        // A7 (2e678116) / A5 (2a06342c): the drift is read when this frame is SHOWN. A surface that paints later (the CPU
+        // pixmap item, the GL viewport, the GL window: a queued update) runs the check at that paint (noteAvSyncPainted);
+        // a frame already painted is read at its paint; one no surface reports at the end of its hand-off.
+        const quint64 avSyncSerial = m_lastDisplayedPlaybackSerial;
+        const bool avSyncPaintPending = avSyncSerial != 0
+            && ( GpuDisplayWindow::paintPendingForSerialIfActive( avSyncSerial )
+                 || GpuDisplayViewport::paintPendingForSerial( ui->graphicsView, avSyncSerial )
+                 || ui->graphicsView->pixmapPaintPendingForSerial( avSyncSerial ) );
+        double avSyncShownMs = 0.0;
+        m_avSyncDeferredFrame = -1;
+        if( m_avSyncShown.atHandOff( avSyncSerial, avSyncPaintPending, m_lastPlaybackPresentEndStageTime * 1000.0, &avSyncShownMs ) )
+            runAvSyncPresentCheck( static_cast<int>( displayFrame ), m_newPosDropMode, avSyncShownMs );
+        else
+            m_avSyncDeferredFrame = static_cast<int>( displayFrame );
     }
 
     const double overlay_start = mlv_stage_timing_now();
@@ -36835,7 +36891,11 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                 // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's audio clock is this very anchor (measured once the audio
                 // thread hands it over); a resync it asked for is booked when that ticket lands (A3 on 2e678116)
                 m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs );
-                if( avSyncResync ) m_avSyncResyncAwaitTicket = m_pAudioPlayback->lastPostedSyncTicket();
+                if( avSyncResync )
+                {
+                    settleAvSyncResyncAwait();   // A2 (2a06342c): an earlier resync's outcome first
+                    m_avSyncResyncAwaitTicket = m_pAudioPlayback->lastPostedSyncTicket();
+                }
             }
         }
     }

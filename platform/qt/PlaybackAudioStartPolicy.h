@@ -211,6 +211,21 @@ public:
     template <typename StillCurrent>
     StartReport sync( int frame, double presentMs, StillCurrent stillCurrent )
     {
+        return syncCommit( frame, presentMs, [&stillCurrent]( auto &&handOver ) -> bool
+        {
+            if( !stillCurrent() ) return false;
+            handOver();
+            return true;
+        } );
+    }
+
+    /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A3 on 2a06342c): as sync(), but the gate opens inside \a commit:
+     *  commit( handOver ) runs handOver() only while the sync is current, in ONE step with that check
+     *  (AudioPlayback: SessionStamp::runIfCurrent, which a stop's invalidate waits for), and returns false for a stale
+     *  sync (report.sink "stale"). Only a sync that handed its content over has report.handedOver (adversary A1). */
+    template <typename Commit>
+    StartReport syncCommit( int frame, double presentMs, Commit commit )
+    {
         StartReport report;
         report.valid = true;
         report.syncFrame = frame;
@@ -236,6 +251,7 @@ public:
             if( m_open ) m_sink.close();
             m_open = false;
             m_suspended = false;
+            m_playing = false;   // r2 (adversary A1 on 2a06342c): the closed sink plays nothing, whether the re-open works or not
             const double openStartMs = m_sink.nowMs();
             const bool opened = openNow();
             report.reopenMs = m_sink.nowMs() - openStartMs;
@@ -249,14 +265,17 @@ public:
         const double processedMs = m_sink.processedMs();
         const double latencyMs = outputLatencyMs( servedMs, processedMs, m_hostBufferMs );
         const double contentMs = handoverContentMs( frame, sinceMs, latencyMs, m_fps );
-        // adversary A4 on 2e678116: asked as the LAST step before the gate opens (no sink call in between)
-        if( !stillCurrent() )
+        // adversary A4 on 2e678116 / A3 on 2a06342c: the session check and the gate open are one step (commit)
+        if( !commit( [this, contentMs]() { m_sink.handOver( contentMs ); } ) )
         {
             report.sink = "stale";
             return report;
         }
-        m_sink.handOver( contentMs );
         m_playing = true;
+        report.handedOver = true;
+        report.handoverMs = handoverMs;
+        report.audibleFromMs = handoverMs + latencyMs;   // A6: what was queued ahead of the content plays first
+        report.contentEndMs = m_sink.contentEndMs();     // A6: the gate clamps a handover past it to the end
 
         const double videoMs = frameMs( frame, m_fps ) + ( sinceMs > 0.0 ? sinceMs : 0.0 );
         report.resumeLagMs = sinceMs;
@@ -302,24 +321,34 @@ class SessionStamp
 {
 public:
     std::uint64_t current() const { return m_generation.load(); }
-    void invalidate() { ++m_generation; }
+    void invalidate()
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        ++m_generation;
+    }
     bool isCurrent( std::uint64_t stamp ) const { return stamp == m_generation.load(); }
     /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A3 on 2a06342c): runs \a work (the gate open) only while \a stamp is
-     *  current. RED stub: the check and the work are not one step. */
+     *  current, as ONE step with the check: invalidate() waits for a \a work in progress, so once a stop's invalidate()
+     *  returns no stale sync can open the gate (a handover that won the race finished before the stop, and the stop's
+     *  queued silence follows it). \a work must not call invalidate(). */
     template <typename Work>
     bool runIfCurrent( std::uint64_t stamp, Work &&work )
     {
-        if( !isCurrent( stamp ) ) return false;
+        std::lock_guard<std::mutex> lock( m_mutex );
+        if( stamp != m_generation.load() ) return false;
         work();
         return true;
     }
 
 private:
     std::atomic<std::uint64_t> m_generation { 0 };
+    std::mutex m_mutex;   // invalidate() and runIfCurrent()
 };
 
 /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A2 on 2a06342c): the outcome of each posted sync ticket, so an A/V resync is
- *  booked by its OWN ticket. RED stub: the newest landed ticket stands for every ticket up to it. */
+ *  booked by its OWN ticket (a later seek ticket landing never books a failed one). The audio thread notes every ticket it
+ *  processes, in order; the newest kCapacity are kept. A ticket the log no longer holds reads NotLanded: never booked.
+ *  Not thread-safe: AudioPlayback guards it. */
 class SyncOutcomeLog
 {
 public:
@@ -327,15 +356,28 @@ public:
     static constexpr std::uint64_t kCapacity = 16;
     void note( std::uint64_t ticket, bool landed )
     {
-        if( landed && ticket > m_newestLanded ) m_newestLanded = ticket;
+        if( ticket == 0 ) return;
+        Slot &slot = m_slots[ticket % kCapacity];
+        slot.ticket = ticket;
+        slot.landed = landed;
+        if( ticket > m_newest ) m_newest = ticket;
     }
     Outcome outcome( std::uint64_t ticket ) const
     {
-        return ticket != 0 && ticket <= m_newestLanded ? Outcome::Landed : Outcome::Pending;
+        if( ticket == 0 ) return Outcome::NotLanded;
+        if( ticket > m_newest ) return Outcome::Pending;
+        const Slot &slot = m_slots[ticket % kCapacity];
+        return slot.ticket == ticket && slot.landed ? Outcome::Landed : Outcome::NotLanded;
     }
 
 private:
-    std::uint64_t m_newestLanded = 0;
+    struct Slot
+    {
+        std::uint64_t ticket = 0;
+        bool landed = false;
+    };
+    Slot m_slots[kCapacity];
+    std::uint64_t m_newest = 0;
 };
 
 /*! MERGE-MASTER r6 (AUDIO-A1 residual, Dot 6544364013): the first present's consumer drops a requested sync that repeats

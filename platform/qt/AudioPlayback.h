@@ -65,6 +65,18 @@ public:
      *  content the audio thread handed over. Equal and non-zero: the audio plays from the last anchor the GUI posted. */
     quint64 lastPostedSyncTicket( void ) const { return m_syncPostedTicket.load(); }
     quint64 lastLandedSyncTicket( void ) const { return m_syncLandedTicket.load(); }
+    /*! r2 (adversary A2 on 2a06342c): any thread. Whether THIS ticket's sync handed its content over (Pending while the
+     *  audio thread has not processed it). */
+    playback_audio_start::SyncOutcomeLog::Outcome syncOutcome( quint64 ticket ) const;
+    /*! r2 (adversary A6 on 2a06342c): any thread. The newest landed sync: its ticket, when its content is audible (the
+     *  handover plus what was queued ahead of it) and where the clip's audio ends (the presents' clock, ms). */
+    struct LandedSync
+    {
+        quint64 ticket = 0;
+        double audibleFromMs = 0.0;
+        double contentEndMs = 0.0;
+    };
+    LandedSync landedSync( void ) const;
 
 private:
     void initEngineFromBytes( const QByteArray &audio, uint32_t sampleRate, uint16_t channels, double frameRate );
@@ -73,7 +85,8 @@ private:
     void playNow( void );
     void stopNow( void );
     void prepareNow( void );
-    void syncAndPlayNow( int frame, double presentWallMs, quint64 session );
+    void syncAndPlayNow( int frame, double presentWallMs, quint64 session, StartReport *out );
+    void noteSyncOutcome( quint64 ticket, bool landed, const StartReport &report );
     void stopHeldNow( void );
     void armHoldTimer( void );
     void storeReport( const StartReport &report );
@@ -109,6 +122,8 @@ private:
     playback_audio_start::SessionStamp m_session;      // stop() invalidates syncs posted before it
     mutable QMutex m_reportMutex;
     StartReport m_report;
+    playback_audio_start::SyncOutcomeLog m_syncOutcomes;   // r2 (A2): under m_reportMutex
+    LandedSync m_landedSync;                               // r2 (A6): under m_reportMutex
 };
 
 #endif // AUDIOPLAYBACK_H

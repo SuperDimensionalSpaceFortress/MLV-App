@@ -120,7 +120,7 @@ struct Eligibility
     bool audioStarted = false;
     // r2 (adversary A6 on 2a06342c): the anchor's clock is audible only from its handover plus what was queued ahead of it
     // (old output from before a seek), and only while the audio timeline is inside the clip's audio (a PCM track shorter
-    // than the clip: the gate clamps to its end and plays nothing). RED stub: not read.
+    // than the clip: the gate clamps to its end and plays nothing). A check outside that window is not measured.
     double audibleFromMs = -std::numeric_limits<double>::infinity();
     double audioEndMs = std::numeric_limits<double>::infinity();
 };
@@ -131,14 +131,23 @@ inline bool eligible( const Eligibility &e )
         && !e.syncPending && e.fpsMatches && e.paced && e.audioStarted;
 }
 
+/*! r2 (adversary A6 on 2a06342c): the anchor's content is what plays at \a nowMs (\a audioMs on the audio timeline):
+ *  its own output has started and the clip's audio has not ended. */
+inline bool audibleAt( const Eligibility &e, double nowMs, double audioMs )
+{
+    return !( nowMs < e.audibleFromMs ) && audioMs < e.audioEndMs;
+}
+
 /*! adversary A7 on 5a8f73b3: the drop-frame tick's request with a catch-up added, never past \a maxFrames (the tick's
- *  request bound, playback_fps_meter::kMaxTickFrames) and never a non-finite or negative catch-up. */
+ *  request bound, playback_fps_meter::kMaxTickFrames) and never a non-finite or negative catch-up. r2 (advisory A7 on
+ *  2a06342c): a request already past the bound returns the bound. */
 inline double withCatchUp( double requestFrames, double catchUpFrames, double maxFrames )
 {
-    if( !std::isfinite( catchUpFrames ) || !( catchUpFrames > 0.0 ) ) return requestFrames;
-    const double room = maxFrames - requestFrames;
-    if( !( room > 0.0 ) ) return requestFrames;
-    return requestFrames + ( catchUpFrames < room ? catchUpFrames : room );
+    const double base = requestFrames > maxFrames ? maxFrames : requestFrames;
+    if( !std::isfinite( catchUpFrames ) || !( catchUpFrames > 0.0 ) ) return base;
+    const double room = maxFrames - base;
+    if( !( room > 0.0 ) ) return base;
+    return base + ( catchUpFrames < room ? catchUpFrames : room );
 }
 
 /*! The share of a tick's granted advance past its own request: the catch-up the guard actually let through. Below
@@ -212,6 +221,9 @@ public:
         m_lastResyncValid = false;
         m_lastPresentValid = false;
         m_discontinuity = Cause::None;
+        m_gapCount = 0;
+        m_gapNext = 0;
+        m_lastIneffectiveValid = false;
     }
 
     bool anchorValid() const { return m_anchorValid; }
@@ -234,9 +246,11 @@ public:
     {
         Decision d;
         if( !eligible( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
-         || !std::isfinite( timelinePos ) )
+         || !std::isfinite( timelinePos )
+         || !audibleAt( e, nowMs, audioTimelineMs( m_anchorFrame, m_anchorMs, nowMs, fps ) ) )
         {
             m_excursion = false;
+            m_pendingFrames = 0.0;   // r2 (advisory A8): a catch-up no grant took never outlives an ineligible present
             return d;
         }
         const double periodMs = 1000.0 / fps;
@@ -251,6 +265,7 @@ public:
         d.driftMs = drift;
 
         m_lastGapMs = m_lastPresentValid ? nowMs - m_lastPresentMs : 0.0;
+        if( m_lastPresentValid ) noteGap( m_lastGapMs );
         m_lastPresentValid = true;
         m_lastPresentMs = nowMs;
         noteDiscontinuitySeen( nowMs );
@@ -266,7 +281,10 @@ public:
                 // and an audio resync would only rebuild the floor. A landing further out (adversary A1 on 2e678116:
                 // a stall longer than kMaxCatchUpMs left 920 ms the guard had already forfeited) is not repaid by more
                 // catch-ups: three of those escalate to an audio resync.
-                if( drift < m_settleIssueDriftMs + 0.5 * periodMs && drift < t + periodMs ) m_ineffective = 0;
+                // r2 (adversary A4 on 2a06342c): the line is T plus the render-latency floor the guard holds the picture
+                // at (one period less than the sustained present gap, never under one period): at a 5-frame render
+                // latency a landing 4 frames behind holds the floor, and a resync there only rebuilt it.
+                if( drift < m_settleIssueDriftMs + 0.5 * periodMs && drift < t + renderFloorMs( periodMs ) ) m_ineffective = 0;
                 m_settling = false;
             }
             else if( nowMs - m_settleAppliedMs >= kSettleTimeoutFrames * periodMs )
@@ -283,7 +301,22 @@ public:
         }
         if( drift <= -t ) return resync( d, Cause::AudioBehind, nowMs );
         if( drift >= t && !m_settling && m_ineffective >= kMaxIneffectiveCatchUps )
-            return resync( d, Cause::Ineffective, nowMs );
+        {
+            // r2 (adversary A4 on 2a06342c): at most one Ineffective resync per kIneffectiveResyncIntervalMs; a sooner
+            // escalation restarts the count (the catch-ups go on holding what they can; no Suppressed line per present)
+            if( m_lastIneffectiveValid && nowMs - m_lastIneffectiveMs < kIneffectiveResyncIntervalMs )
+            {
+                m_ineffective = 0;
+                return d;
+            }
+            const Decision r = resync( d, Cause::Ineffective, nowMs );
+            if( r.action == Action::ResyncAudio )
+            {
+                m_lastIneffectiveValid = true;
+                m_lastIneffectiveMs = nowMs;
+            }
+            return r;
+        }
         return d;
     }
 
@@ -297,7 +330,8 @@ public:
         Decision d;
         m_pendingFrames = 0.0;   // a request no tick took is never applied later
         if( !eligible( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
-         || !std::isfinite( timelinePos ) || m_taken )
+         || !std::isfinite( timelinePos ) || m_taken
+         || !audibleAt( e, nowMs, audioTimelineMs( m_anchorFrame, m_anchorMs, nowMs, fps ) ) )
         {
             m_excursion = false;
             return d;
@@ -376,6 +410,28 @@ private:
         if( !( pos > -2147483648.0 ) ) return -2147483647 - 1;
         if( !( pos < 2147483647.0 ) ) return 2147483647;
         return static_cast<int>( std::floor( pos ) );
+    }
+
+    /*! r2 (adversary A4 on 2a06342c): the newest kFloorGapSamples present gaps. Their minimum is the sustained render
+     *  latency (a one-off stall is one long gap among short ones and does not move it). */
+    static constexpr int kFloorGapSamples = 4;
+    void noteGap( double gapMs )
+    {
+        if( !std::isfinite( gapMs ) || !( gapMs > 0.0 ) ) return;
+        m_gapRing[m_gapNext] = gapMs;
+        m_gapNext = ( m_gapNext + 1 ) % kFloorGapSamples;
+        if( m_gapCount < kFloorGapSamples ) ++m_gapCount;
+    }
+    /*! How far behind the pace guard holds the picture under the sustained render latency (one period less than the
+     *  shortest recent present gap), never under one period (the truncation every landing carries). */
+    double renderFloorMs( double periodMs ) const
+    {
+        if( m_gapCount == 0 ) return periodMs;
+        double shortest = m_gapRing[0];
+        for( int i = 1; i < m_gapCount; ++i )
+            if( m_gapRing[i] < shortest ) shortest = m_gapRing[i];
+        const double floorMs = shortest - periodMs;
+        return floorMs > periodMs ? floorMs : periodMs;
     }
 
     void noteDiscontinuitySeen( double nowMs )
@@ -462,28 +518,67 @@ private:
     double m_lastResyncMs = 0.0;
     double m_stormRing[kStormMaxAudioResyncs] = {};
     int m_stormCount = 0;
+
+    double m_gapRing[kFloorGapSamples] = {};
+    int m_gapCount = 0;
+    int m_gapNext = 0;
+    bool m_lastIneffectiveValid = false;
+    double m_lastIneffectiveMs = 0.0;
 };
 
-/*! r2 (adversary A5 on 2a06342c): the stamp a present's drift is read at is when the frame is SHOWN. RED stub: the
- *  hand-off stamp, always. */
+/*! r2 (adversary A5 on 2a06342c): a present's drift is read when the frame is SHOWN, not when it was handed to the
+ *  display surface. The CPU pixmap item, the GL viewport and the GL window all paint later (a queued update): the check
+ *  then waits for the paint of that very serial (a later serial painted first means it was replaced unseen: never
+ *  measured). A frame already painted when the GUI reaches its finish is read at that paint; one no surface reports (no
+ *  serial) at the end of its hand-off. GUI thread only. */
 class ShownStamp
 {
 public:
     void reset() { *this = ShownStamp(); }
+    /*! At the present: true with *stampMs to measure now, false when the check waits for the paint of \a serial. */
     bool atHandOff( std::uint64_t serial, bool paintPending, double handOffEndMs, double *stampMs )
     {
-        (void)serial;
-        (void)paintPending;
+        m_deferredSerial = 0;
+        if( serial != 0 && m_paintedValid && serial == m_paintedSerial )
+        {
+            if( stampMs ) *stampMs = m_paintedMs;
+            return true;
+        }
+        if( serial != 0 && paintPending )
+        {
+            m_deferredSerial = serial;
+            return false;
+        }
         if( stampMs ) *stampMs = handOffEndMs;
         return true;
     }
+    /*! A surface painted \a serial at \a nowMs: true (with *stampMs) when it is the paint a deferred check waits for. */
     bool atPaint( std::uint64_t serial, double nowMs, double *stampMs )
     {
-        (void)serial;
-        (void)nowMs;
-        (void)stampMs;
+        if( serial == 0 ) return false;
+        if( !m_paintedValid || serial > m_paintedSerial )
+        {
+            m_paintedSerial = serial;
+            m_paintedMs = nowMs;
+            m_paintedValid = true;
+        }
+        if( m_deferredSerial == 0 ) return false;
+        if( serial == m_deferredSerial )
+        {
+            m_deferredSerial = 0;
+            if( stampMs ) *stampMs = nowMs;
+            return true;
+        }
+        if( serial > m_deferredSerial ) m_deferredSerial = 0;   // replaced before it was shown
         return false;
     }
+    bool deferred() const { return m_deferredSerial != 0; }
+
+private:
+    std::uint64_t m_deferredSerial = 0;
+    bool m_paintedValid = false;
+    std::uint64_t m_paintedSerial = 0;
+    double m_paintedMs = 0.0;
 };
 
 /*! catch_up_video log lines: at most one per kCatchUpLogIntervalMs; the line carries how many catch-ups it stands for. */

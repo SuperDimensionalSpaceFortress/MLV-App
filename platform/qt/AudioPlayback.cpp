@@ -111,6 +111,15 @@ public:
     }
     double servedMs() override { return m_gate ? m_gate->msForBytes( m_gate->servedBytes() ) : 0.0; }
 
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A6 on 2a06342c): the clip's audio ends here on the video timeline
+    double contentEndMs() override
+    {
+        const int bytesPerFrame = m_format.channelCount() * 2;
+        const int sampleRate = m_format.sampleRate();
+        if( bytesPerFrame <= 0 || sampleRate <= 0 ) return 0.0;
+        return static_cast<double>( m_content.size() / bytesPerFrame ) * 1000.0 / sampleRate;
+    }
+
     const char *unhealthyReason() override
     {
         if( !m_owner.m_pAudioOutput || !m_gate ) return "closed";
@@ -465,20 +474,54 @@ void AudioPlayback::syncAndPlay( int frame, double presentWallMs )
     const quint64 ticket = m_syncPostedTicket.fetch_add( 1 ) + 1;
     post( [this, frame, presentWallMs, session, ticket]()
     {
-        syncAndPlayNow( frame, presentWallMs, session );
-        if( m_pEngine && m_pEngine->isPlaying() && m_session.isCurrent( session ) ) m_syncLandedTicket.store( ticket );
+        // r2 (adversary A1 on 2a06342c): the ticket lands only when THIS sync handed its content over (its report), never
+        // on the engine's playing state (a failed re-open used to keep it from the sync before)
+        StartReport report;
+        syncAndPlayNow( frame, presentWallMs, session, &report );
+        noteSyncOutcome( ticket, report.handedOver && m_session.isCurrent( session ), report );
     } );
 }
 
-void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 session )
+void AudioPlayback::noteSyncOutcome( quint64 ticket, bool landed, const StartReport &report )
+{
+    {
+        QMutexLocker lock( &m_reportMutex );
+        m_syncOutcomes.note( ticket, landed );
+        if( landed )
+        {
+            m_landedSync.ticket = ticket;
+            m_landedSync.audibleFromMs = report.audibleFromMs;
+            m_landedSync.contentEndMs = report.contentEndMs;
+        }
+    }
+    if( landed ) m_syncLandedTicket.store( ticket );
+}
+
+playback_audio_start::SyncOutcomeLog::Outcome AudioPlayback::syncOutcome( quint64 ticket ) const
+{
+    QMutexLocker lock( &m_reportMutex );
+    return m_syncOutcomes.outcome( ticket );
+}
+
+AudioPlayback::LandedSync AudioPlayback::landedSync() const
+{
+    QMutexLocker lock( &m_reportMutex );
+    return m_landedSync;
+}
+
+void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 session, StartReport *out )
 {
     if( !m_audioEngineInitialized || !m_pEngine ) return;
     if( !m_session.isCurrent( session ) ) return;   // stopped since it was posted: no blip
 
     if( m_pHoldTimer ) m_pHoldTimer->stop();
-    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A6 on 5a8f73b3): a stop() posted while this sync's open or resume blocked
-    // (Drop Frame toggled off, Play off) is seen again right before the handover, so the gate never opens for it.
-    const StartReport report = m_pEngine->sync( frame, presentWallMs, [this, session]() { return m_session.isCurrent( session ); } );
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A6 on 5a8f73b3, A3 on 2a06342c): a stop() posted while this sync's open or
+    // resume blocked (Drop Frame toggled off, Play off) wins the handover: the session check and the gate open are one
+    // step, and the stop's invalidate() waits for a handover already in progress.
+    const StartReport report = m_pEngine->syncCommit( frame, presentWallMs, [this, session]( auto &&handOver )
+    {
+        return m_session.runIfCurrent( session, handOver );
+    } );
     m_audioEngineRunning = m_pEngine->isPlaying();
     if( report.resumeMs > playback_audio_start::kAudioResumeSlackMs )
         qInfo().noquote() << QStringLiteral( "AudioPlayback: slow resume %1 ms; the handover re-anchored the audio" )
@@ -488,6 +531,7 @@ void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 ses
                                  .arg( QString::fromLatin1( report.health ) )
                                  .arg( report.reopenMs, 0, 'f', 3 );
     storeReport( report );
+    if( out ) *out = report;
 }
 
 //The legacy synchronous start (stop, jumpToPos, play on the GUI thread) just ran

@@ -482,9 +482,10 @@ TEST( PlaybackAvSyncPolicy, R6_ResyncGoesThroughTheConformGatedHelperAndTheMemoS
     const QString finish = bodyBetween( source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
                                          QStringLiteral( "const double overlay_start = mlv_stage_timing_now();" ) );
     ASSERT_FALSE( finish.isEmpty() );
-    const int check = finish.indexOf( QStringLiteral( "m_avSync.onPresent(" ) );
-    ASSERT_TRUE( check >= 0 );
-    const QString block = finish.mid( check );
+    // r2 (A5 on 2a06342c): the check moved into runAvSyncPresentCheck, which the present (or the deferred paint) calls
+    ASSERT_TRUE( finish.contains( QStringLiteral( "runAvSyncPresentCheck(" ) ) );
+    const QString block = bodyBetween( source, QStringLiteral( "void MainWindow::runAvSyncPresentCheck(" ), QStringLiteral( "\n}\n" ) );
+    ASSERT_TRUE( block.contains( QStringLiteral( "m_avSync.onPresent(" ) ) );
     ASSERT_TRUE( block.contains( QStringLiteral( "playback_av_sync::Action::ResyncAudio" ) ) );
     ASSERT_TRUE( block.contains( QStringLiteral( "requestPlaybackAudioSync();" ) ) );
     ASSERT_FALSE( block.contains( QStringLiteral( "m_tryToSyncAudio =" ) ) );
@@ -749,7 +750,7 @@ TEST( PlaybackAvSyncPolicy, R10_MainWindowWiring )
     const int finishAt = source.indexOf( QStringLiteral( "void MainWindow::finishPresentedFrame(" ) );
     ASSERT_TRUE( finishAt >= 0 );
     const int overlayAt = source.indexOf( QStringLiteral( "const double overlay_start = mlv_stage_timing_now();" ), finishAt );
-    const int checkAt = source.indexOf( QStringLiteral( "m_avSync.onPresent(" ), finishAt );
+    const int checkAt = source.indexOf( QStringLiteral( "runAvSyncPresentCheck(" ), finishAt );   // r2: the helper (A5)
     ASSERT_TRUE( overlayAt > finishAt );
     ASSERT_TRUE( checkAt > finishAt && checkAt < overlayAt );
     ASSERT_EQ( 1, source.count( QStringLiteral( "m_avSync.onPresent(" ) ) );
@@ -893,7 +894,8 @@ TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
     // sync ticket must be the last one the audio thread handed over
     AV_CHECK( eligibility.contains( QStringLiteral( "m_pAudioPlayback->lastLandedSyncTicket() == postedSync" ) ), "A2/A3 landed ticket" );
     const QString audioSrc = sourceFile( "platform/qt/AudioPlayback.cpp" );
-    AV_CHECK( audioSrc.contains( QStringLiteral( "if( m_pEngine && m_pEngine->isPlaying() && m_session.isCurrent( session ) ) m_syncLandedTicket.store( ticket );" ) ),
+    // (re-pinned in r2: A1 on 2a06342c keys it on the report's own handover)
+    AV_CHECK( audioSrc.contains( QStringLiteral( "noteSyncOutcome( ticket, report.handedOver && m_session.isCurrent( session ), report );" ) ),
               "A2 the ticket is published only for a handed-over, current sync" );
     // A7: the request plus the catch-up stays inside the tick's request bound
     const QString handling = bodyBetween( source, QStringLiteral( "void MainWindow::playbackHandling(int timeDiff)" ),
@@ -915,16 +917,19 @@ TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
     const QString finish = bodyBetween( source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
                                         QStringLiteral( "const double overlay_start = mlv_stage_timing_now();" ) );
     // A5 (5a8f73b3) / A3 (2e678116): an A/V resync is booked only once its sync ticket landed, never at the request
-    const int bookAt = finish.indexOf( QStringLiteral( "++m_avSyncAudioResyncs" ) );
-    const int landedAt = finish.indexOf( QStringLiteral( "m_pAudioPlayback->lastLandedSyncTicket() >= m_avSyncResyncAwaitTicket" ) );
+    // (re-pinned in r2: A2 on 2a06342c books by the ticket's own outcome, in settleAvSyncResyncAwait)
+    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
+    const int bookAt = settle.indexOf( QStringLiteral( "++m_avSyncAudioResyncs" ) );
+    const int landedAt = settle.indexOf( QStringLiteral( "playback_audio_start::SyncOutcomeLog::Outcome::Landed" ) );
     AV_CHECK( bookAt > 0 && landedAt > 0 && landedAt < bookAt && source.count( QStringLiteral( "++m_avSyncAudioResyncs" ) ) == 1,
               "A3 resync booked when it lands" );
+    AV_CHECK( finish.contains( QStringLiteral( "settleAvSyncResyncAwait();" ) ), "A3 settled at the present" );
     const int overlayAt = source.indexOf( QStringLiteral( "const double overlay_start = mlv_stage_timing_now();" ) );
     const QString consumer = source.mid( overlayAt, source.indexOf( QStringLiteral( "drawFrameNumberLabel( static_cast<int>(displayFrame) );" ), overlayAt ) - overlayAt );
-    AV_CHECK( consumer.contains( QStringLiteral( "if( avSyncResync ) m_avSyncResyncAwaitTicket = m_pAudioPlayback->lastPostedSyncTicket();" ) ),
+    AV_CHECK( consumer.contains( QStringLiteral( "m_avSyncResyncAwaitTicket = m_pAudioPlayback->lastPostedSyncTicket();" ) ),
               "A3 the resync's ticket is awaited" );
-    // A7 (2e678116): the present's drift is read at the frame's displayed stamp
-    AV_CHECK( finish.contains( QStringLiteral( "const double avSyncNowMs = m_lastDisplayedPlaybackStageTime * 1000.0;" ) ), "A7 displayed stamp" );
+    // A7 (2e678116), superseded by A5 (2a06342c): the present's drift is read when the frame is shown
+    AV_CHECK( finish.contains( QStringLiteral( "m_avSyncShown.atHandOff(" ) ), "A7 displayed stamp" );
     // A6 (2e678116): the booked share drops the rounding residue
     AV_CHECK( handling.contains( QStringLiteral( "playback_av_sync::appliedCatchUpFrames( grantedDropFrames, avSyncRequestFrames )" ) ), "A6 applied share" );
     // A5 (2e678116): the Drop Frame re-arm forces the present that applies it
@@ -933,7 +938,8 @@ TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
               "A5 forced present" );
     // A6: the worker re-checks its session right before the handover, so a stop posted during a slow reopen wins
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
-    AV_CHECK( audio.contains( QStringLiteral( "m_pEngine->sync( frame, presentWallMs, [this, session]() { return m_session.isCurrent( session ); } )" ) ), "A6 session at handover" );
+    // (re-pinned in r2: A3 on 2a06342c makes the check and the gate open one step)
+    AV_CHECK( audio.contains( QStringLiteral( "m_pEngine->syncCommit( frame, presentWallMs, [this, session]( auto &&handOver )" ) ), "A6 session at handover" );
 }
 
 /* R14 (adversary A1 on 2e678116): a stall longer than kMaxCatchUpMs. The catch-up is capped at 2 s and the guard

@@ -527,10 +527,16 @@ TEST(PlaybackConformWiring, PlayStartLoopWrapSeekAndCutInPathsAllRouteThroughThe
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 (deliberate re-pin, 7 -> 9): the A/V drift check's audio resync (finishPresentedFrame)
     // and the Drop Frame Mode toggled back on while playing
     ASSERT_EQ(9, countOccurrences(source, QStringLiteral("requestPlaybackAudioSync();")));
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (deliberate re-pin, adversary A5 on 2a06342c): the drift check moved into
+    // runAvSyncPresentCheck, which finishPresentedFrame calls before the consumer (or the deferred paint calls)
     const QString finishToConsumer = functionBody(source,
         QStringLiteral("void MainWindow::finishPresentedFrame("),
         QStringLiteral("const double overlay_start = mlv_stage_timing_now();"));
-    ASSERT_EQ(1, countOccurrences(finishToConsumer, QStringLiteral("requestPlaybackAudioSync();")));
+    ASSERT_EQ(1, countOccurrences(finishToConsumer, QStringLiteral("runAvSyncPresentCheck(")));
+    const QString avSyncCheck = functionBody(source,
+        QStringLiteral("void MainWindow::runAvSyncPresentCheck("),
+        QStringLiteral("void MainWindow::noteAvSyncPainted( uint64_t serial )"));
+    ASSERT_EQ(1, countOccurrences(avSyncCheck, QStringLiteral("requestPlaybackAudioSync();")));
     const QString dropFrameToggle = functionBody(source,
         QStringLiteral("connect( ui->actionDropFrameMode,"),
         QStringLiteral("const QString phase3Tooltip"));
