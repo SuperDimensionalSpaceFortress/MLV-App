@@ -13,6 +13,15 @@
 #include <QSettings>
 #include <QStandardPaths>
 
+#ifndef Q_OS_WIN
+/* r13 (adversary 87c40814 A1): the POSIX descriptor walk (FolderPin, removeTreeAt) */
+#include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include "OutputDirIdentity.h" /* last: it pulls in <windows.h> */
 
 namespace {
@@ -98,16 +107,18 @@ std::wstring extendedPath( const QString &path )
 }
 #endif
 
-/* r12 (adversary 43d3a7f3 A2): a folder held while its entries are listed and deleted. r13 (CoS G3 on PR 970): ONLY ON
- * WINDOWS can it not become a link between a check and the walk. There the folder itself is opened
- * (FILE_FLAG_OPEN_REPARSE_POINT: a link is opened as itself, never followed) with read access and shared for reading
- * only, so while it is held nobody can rename or delete it, put a link in its place, or open it for writing to make it
- * a link. held is false for a link, a file, a missing path or a folder another process has open for writing; then
- * nothing in it is deleted. Elsewhere (Linux, macOS) it is a one-time lstat check, NOT a pin: a symlink or anything but
- * a folder is refused at the check, but a folder swapped for a symlink after it is still listed and its entries are
- * deleted through the link. OPEN card=BATCH-POSIX-FOLDER-WALK-BY-FD-1: walk by descriptor there (open with
- * O_DIRECTORY|O_NOFOLLOW, fdopendir, unlinkat relative to the held descriptor). That side is not compiled on the
- * Windows host this PR was built on. */
+/* r12 (adversary 43d3a7f3 A2): a folder held while its entries are listed and deleted, so it cannot become a link
+ * between a check and the walk. On Windows the folder itself is opened (FILE_FLAG_OPEN_REPARSE_POINT: a link is opened
+ * as itself, never followed) with read access and shared for reading only, so while it is held nobody can rename or
+ * delete it, put a link in its place, or open it for writing to make it a link.
+ * r13 (CoS G3 on PR 970, adversary 87c40814 A1): on Linux and macOS it was a one-time lstat check, not a pin. It now
+ * holds a descriptor: the parent is opened, then the folder relative to it with O_DIRECTORY|O_NOFOLLOW, so a symlink
+ * or anything but a folder is refused by the kernel and never followed; what is deleted is deleted relative to that
+ * descriptor (removeTreeAt), so a later swap of the name is never walked. That side is not compiled on the Windows host
+ * this PR was built on, nor by the PR's CI (the Linux and macOS builds are dispatch-only):
+ * card=BATCH-POSIX-FOLDER-WALK-BY-FD-1 carries its compile and run proof.
+ * held is false for a link, a file, a missing path or (Windows) a folder another process has open for writing; then
+ * nothing in it is deleted. */
 class FolderPin
 {
 public:
@@ -121,25 +132,96 @@ public:
             && ( info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) != 0
             && ( info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ) == 0;
 #else
-        const QFileInfo info( path );
-        held = !info.isSymLink() && info.isDir();
+        const QFileInfo info( QDir::cleanPath( QFileInfo( path ).absoluteFilePath() ) );
+        const int parentFd = ::open( QFile::encodeName( info.absolutePath() ).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC );
+        if( parentFd >= 0 )
+        {
+            m_fd = ::openat( parentFd, QFile::encodeName( info.fileName() ).constData(),
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
+            ::close( parentFd );
+        }
+        held = m_fd >= 0;
 #endif
     }
     ~FolderPin()
     {
 #ifdef Q_OS_WIN
         if( m_handle != INVALID_HANDLE_VALUE ) CloseHandle( m_handle );
+#else
+        if( m_fd >= 0 ) ::close( m_fd );
 #endif
     }
     FolderPin( const FolderPin & ) = delete;
     FolderPin &operator=( const FolderPin & ) = delete;
     bool held = false;
+#ifndef Q_OS_WIN
+    int fd() const { return m_fd; }
+#endif
 
 private:
 #ifdef Q_OS_WIN
     HANDLE m_handle = INVALID_HANDLE_VALUE;
+#else
+    int m_fd = -1;
 #endif
 };
+
+/* r13 (CoS G4 on PR 970, adversary 87c40814 A2): a path a delete kept is never silent. It is logged, the first one
+ * is named in *refused, and the result is false. */
+bool keptPath( const QString &path, QString *refused, const char *why )
+{
+    qWarning().noquote() << QStringLiteral( "BatchManager: not deleted (%1): %2" )
+                                .arg( QString::fromLatin1( why ), QDir::toNativeSeparators( path ) );
+    if( refused && refused->isEmpty() ) *refused = path;
+    return false;
+}
+
+#ifndef Q_OS_WIN
+/* r13 (adversary 87c40814 A1, CoS G3): the POSIX walk, by descriptor. `name` is opened relative to parentFd with
+ * O_DIRECTORY|O_NOFOLLOW (a symlink or anything but a folder is refused, never followed), listed through that
+ * descriptor, and every entry is removed relative to it (unlinkat): a name swapped for a symlink after the listing is
+ * then removed as the link itself or refused, never walked. A symlink inside is kept with its folder, and said. A
+ * missing folder is nothing to delete. */
+bool removeTreeAt( int parentFd, const QByteArray &name, const QString &shown, QString *refused )
+{
+    const int fd = ::openat( parentFd, name.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
+    if( fd < 0 ) return errno == ENOENT ? true : keptPath( shown, refused, "a link, not a folder, or unreadable" );
+    const int listFd = ::dup( fd );
+    DIR *dir = listFd >= 0 ? ::fdopendir( listFd ) : nullptr;
+    if( !dir )
+    {
+        if( listFd >= 0 ) ::close( listFd );
+        ::close( fd );
+        return keptPath( shown, refused, "the folder cannot be listed" );
+    }
+    QList<QByteArray> names;
+    while( const dirent *entry = ::readdir( dir ) )
+    {
+        const QByteArray entryName( entry->d_name );
+        if( entryName != "." && entryName != ".." ) names << entryName;
+    }
+    ::closedir( dir ); /* closes listFd */
+    bool whole = true;
+    for( const QByteArray &entryName : names )
+    {
+        const QString entryShown = shown + QLatin1Char('/') + QFile::decodeName( entryName );
+        struct stat st;
+        if( ::fstatat( fd, entryName.constData(), &st, AT_SYMLINK_NOFOLLOW ) != 0 )
+        {
+            if( errno != ENOENT ) whole = keptPath( entryShown, refused, "unreadable" ) && whole;
+            continue;
+        }
+        if( S_ISLNK( st.st_mode ) ) whole = keptPath( entryShown, refused, "a link, kept with its folder" ) && whole;
+        else if( S_ISDIR( st.st_mode ) ) whole = removeTreeAt( fd, entryName, entryShown, refused ) && whole;
+        else if( ::unlinkat( fd, entryName.constData(), 0 ) != 0 && errno != ENOENT )
+            whole = keptPath( entryShown, refused, "in use or read-only" ) && whole;
+    }
+    ::close( fd );
+    if( whole && ::unlinkat( parentFd, name.constData(), AT_REMOVEDIR ) != 0 && errno != ENOENT )
+        whole = keptPath( shown, refused, "the folder could not be removed" );
+    return whole;
+}
+#endif
 
 /* r8 (adversary 15437f24 A1): a link of any kind (any reparse point on Windows) or an unreadable path; not a missing one */
 bool isLinkOrUnknown( const QString &path )
@@ -190,35 +272,45 @@ BatchManager::BatchManager( const QString &storeDirectory, QObject *parent )
 }
 
 /* Deletes a folder and its contents but never through a link: a link inside stays, and so does its folder.
- * r12 (adversary 43d3a7f3 A2): each folder is pinned before it is listed and stays pinned while its entries go, so on
- * Windows a folder swapped for a link after the caller's check is refused, not walked (r13, CoS G3: elsewhere FolderPin
- * is a one-time lstat check, see its comment and card BATCH-POSIX-FOLDER-WALK-BY-FD-1). Its parent is still pinned
- * while it is removed (the recursion), and a folder is removed only after its own pin is released.
- * r13 (CoS G4 on PR 970): a refused folder is never silent. It is logged, *refused names the first one, and the
- * result is false; a missing folder is nothing to delete, not a refusal. */
+ * r12 (adversary 43d3a7f3 A2): on Windows each folder is pinned before it is listed and stays pinned while its entries
+ * go, so a folder swapped for a link after the caller's check is refused, not walked. Its parent is still pinned while
+ * it is removed (the recursion), and a folder is removed only after its own pin is released. r13 (adversary 87c40814
+ * A1): on Linux and macOS the walk goes by descriptor (removeTreeAt).
+ * r13 (CoS G4, adversary 87c40814 A2): nothing kept is silent. A refused folder, a link kept inside, a file that cannot
+ * be deleted and a folder that cannot be removed are each logged, *refused names the first, and the result is false;
+ * a missing folder is nothing to delete, not a refusal. */
 bool BatchManager::removeFolderKeepingLinks( const QString &folder, QString *refused )
 {
+#ifdef Q_OS_WIN
     bool whole = true;
     {
         const FolderPin pin( folder );
         if( !pin.held )
         {
             if( !isLinkOrUnknown( folder ) && !QFileInfo::exists( folder ) ) return true;
-            qWarning().noquote() << "BatchManager: not deleted (a link, not a folder, or open in another program):"
-                                 << QDir::toNativeSeparators( folder );
-            if( refused && refused->isEmpty() ) *refused = folder;
-            return false;
+            return keptPath( folder, refused, "a link, not a folder, or open in another program" );
         }
         const QFileInfoList entries = QDir( folder ).entryInfoList( QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot );
         for( const QFileInfo &entry : entries )
         {
-            if( isLinkOrUnknown( entry.filePath() ) ) continue;
-            if( entry.isDir() ) whole = removeFolderKeepingLinks( entry.filePath(), refused ) && whole;
-            else QFile::remove( entry.filePath() );
+            if( isLinkOrUnknown( entry.filePath() ) )
+                whole = keptPath( entry.filePath(), refused, "a link or unreadable, kept with its folder" ) && whole;
+            else if( entry.isDir() ) whole = removeFolderKeepingLinks( entry.filePath(), refused ) && whole;
+            else if( !QFile::remove( entry.filePath() ) && QFileInfo::exists( entry.filePath() ) )
+                whole = keptPath( entry.filePath(), refused, "in use or read-only" ) && whole;
         }
     }
-    QDir().rmdir( folder );
+    if( !QDir().rmdir( folder ) && whole && QFileInfo::exists( folder ) )
+        whole = keptPath( folder, refused, "the folder could not be removed" );
     return whole;
+#else
+    const QFileInfo info( QDir::cleanPath( QFileInfo( folder ).absoluteFilePath() ) );
+    const int parentFd = ::open( QFile::encodeName( info.absolutePath() ).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC );
+    if( parentFd < 0 ) return errno == ENOENT ? true : keptPath( folder, refused, "its parent folder cannot be opened" );
+    const bool whole = removeTreeAt( parentFd, QFile::encodeName( info.fileName() ), folder, refused );
+    ::close( parentFd );
+    return whole;
+#endif
 }
 
 QString BatchManager::defaultStoreDirectory()
@@ -486,20 +578,29 @@ void BatchManager::discardJobFiles( const QString &id )
     if( jobFilesCrossALink( m_store.directory(), id ) ) refused = jobFolder;
     else
     {
-        /* r12 (adversary 43d3a7f3 A2): jobs is pinned while the job's files go, so on Windows it cannot become a link
-         * after that check (r13, CoS G3: elsewhere the pin is a one-time lstat check); the job's folder is pinned by
-         * removeFolderKeepingLinks itself. A missing jobs folder holds nothing to delete. */
+        /* r12 (adversary 43d3a7f3 A2): jobs is pinned while the job's files go, so it cannot become a link after that
+         * check; the job's folder is pinned by removeFolderKeepingLinks itself. r13 (adversary 87c40814 A1 sibling): on
+         * Linux and macOS the document and the folder are deleted relative to the held jobs descriptor, so a jobs
+         * swapped for a symlink after the pin is never followed. A missing jobs folder holds nothing to delete. */
         const FolderPin jobs( jobsFolder );
         if( jobs.held )
         {
-            QFile::remove( m_store.jobFilePath( id ) );
+            const QString document = m_store.jobFilePath( id );
+#ifdef Q_OS_WIN
+            if( !QFile::remove( document ) && QFileInfo::exists( document ) ) keptPath( document, &refused, "in use or read-only" );
             removeFolderKeepingLinks( jobFolder, &refused );
+#else
+            if( ::unlinkat( jobs.fd(), QFile::encodeName( id + QStringLiteral(".json") ).constData(), 0 ) != 0 && errno != ENOENT )
+                keptPath( document, &refused, "in use or read-only" );
+            removeTreeAt( jobs.fd(), QFile::encodeName( id ), jobFolder, &refused );
+#endif
         }
-        else if( isLinkOrUnknown( jobsFolder ) || QFileInfo::exists( jobsFolder ) ) refused = jobsFolder;
+        else if( isLinkOrUnknown( jobsFolder ) || QFileInfo::exists( jobsFolder ) )
+            keptPath( jobsFolder, &refused, "a link, not a folder, or open in another program" );
     }
     if( refused.isEmpty() ) return;
-    const QString message = tr( "The files of job %1 were kept: %2 is a link, is not a folder, or is open in another "
-                                "program. Delete it by hand once nothing uses it." )
+    const QString message = tr( "The files of job %1 were kept: %2 could not be deleted (a link, not a folder, or in use "
+                                "by another program). Delete it by hand once nothing uses it." )
                                 .arg( id, QDir::toNativeSeparators( refused ) );
     qWarning().noquote() << "BatchManager:" << message;
     emit jobFilesKept( id, message );
