@@ -569,6 +569,34 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertIn("STATE=UNREACHABLE STALL=[exe " + NAMES["exe"] + "] OPENED=[", out, out)
         self.assertNotIn(",exe", out, out)
 
+    # ---- r7 fix iteration 2 (pass 14, adversary-436298ad.json A1/A2) ----
+
+    def test_r7_p14_a1_a_stall_that_expired_while_the_waiter_was_paused_after_its_clock_sample_still_wins_over_the_end(self) -> None:
+        # A1, its input verbatim (the finding's own seam values): the zip absent (MISSING published), the exe stamped at ~0.1 s and then blocked 6 s (stall bound 1.25 s:
+        # the stall's instant ~1.35 s), hash end 4 s; the waiter first looks at 0.5 s, samples its clock (age 0.4 s) and is descheduled 4 s, past the end. The snapshot is
+        # judged against a clock read taken AFTER the snapshot (and the snapshot read again, unchanged), so the expired stall is seen and, coming before the end, wins
+        # with its typed refusal. RED on 436298ad (this row, r7 log): the 0.4 s age sampled before the pause found no stall and the end won (UNREACHABLE).
+        share = self.stage("p14-a1-age-after-pause", zip_mib=1)
+        (share / "cache" / NAMES["packageZip"]).unlink()
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 500; $script:VenueTestWaiterJudgeDelayMs = 4000; $script:VenueTestArtifactChunkDelayMs = 6000 }\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 4 -ArtifactStallSec 1.25\n"
+            "'STATE=' + $r.state + ' UNHASHED=' + [bool]$r.artifactsUnhashed + ' STALL=[' + $r.artifactStall + '] PROBLEM=' + $r.artifactProblem")
+        self.assertIn("STATE=STAGED UNHASHED=False STALL=[exe " + NAMES["exe"] + "] PROBLEM=BUILD_ARTIFACT_MISSING ", out, out)
+
+    def test_r7_p14_a2_progress_is_watched_only_against_ends_on_its_own_clock(self) -> None:
+        # A2: an end on another clock (a foreign -Clock, -EndUtc) can only be projected onto the progress clock by two reads, and that projection was off by the gap
+        # between them (a 299.985 s stall lost to a 299.970 s projected end). With -Progress every end must be an instant on the progress clock itself, so a foreign
+        # -Clock or an -EndUtc is refused as a usage error before any worker starts. RED on 436298ad (this row, r7 log): both were accepted and projected.
+        out = self.run_ps(
+            progress("exe a.exe", 1, 10) +
+            "$other = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$a = try { & (Get-Module VenueChain) { param($c, $p) Invoke-VenueBoundedRead -ScriptText 'param($p) ''ok''' -Argument $p -TimeoutSec 5 -Clock $c -EndSec 5 -Progress $p -StallSec 1 } $other $p; 'ACCEPTED' } catch { 'REFUSED ' + $_.Exception.Message }\n"
+            "$b = try { & (Get-Module VenueChain) { param($c, $p) Invoke-VenueBoundedRead -ScriptText 'param($p) ''ok''' -Argument $p -TimeoutSec 5 -Clock $c -EndSec 5 -EndUtc ([DateTime]::UtcNow.AddSeconds(5)) -Progress $p -StallSec 1 } $clock $p; 'ACCEPTED' } catch { 'REFUSED ' + $_.Exception.Message }\n"
+            "'FOREIGN=' + $a\n'UTC=' + $b")
+        self.assertIn("FOREIGN=REFUSED VENUE_BOUNDED_READ_USAGE", out, out)
+        self.assertIn("UTC=REFUSED VENUE_BOUNDED_READ_USAGE", out, out)
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()

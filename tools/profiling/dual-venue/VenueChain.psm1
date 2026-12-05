@@ -1507,7 +1507,10 @@ function Invoke-VenueBoundedRead {
         [Collections.ObjectModel.ReadOnlyDictionary[string, object]]$Progress = $null, [double]$StallSec = 0)
     $hasUtc = $PSBoundParameters.ContainsKey('EndUtc')
     $watchStall = ($null -ne $Progress -and $StallSec -gt 0)
-    if ($watchStall -and $null -eq $Clock -and -not $hasUtc) { throw 'VENUE_BOUNDED_READ_USAGE -Progress/-StallSec need -Clock or -EndUtc (only the sliced wait watches progress)' }
+    # r7 fix iteration 2 (adversary-436298ad.json A2): with -Progress every end must be an INSTANT on the progress clock itself, so the stall and the end are ordered exactly:
+    # -Clock must be that clock (its -EndSec is then the call's end as is) and -EndUtc is not taken (a wall-clock end, like a foreign clock's, could only be projected by two
+    # reads, and the projection was off by the gap between them). The read's own -TimeoutSec is measured on the progress clock too (below). Refused before any worker starts.
+    if ($watchStall -and (-not [object]::ReferenceEquals($Clock, $Progress.clock) -or $hasUtc)) { throw 'VENUE_BOUNDED_READ_USAGE -Progress/-StallSec need -Clock to be the progress clock itself and take no -EndUtc (every end is then one instant on that clock)' }
     # r28 (sol r27 blocker VENUE-STAGE-NONFINITE-ENDPOINT-ERASES-CAP-1, catalogue B-03, sibling of Get-VenueStagedBuildManifest -CallBudgetEndSec): an -EndSec that is not a
     # finite number is REFUSED, typed, before the worker starts. NaN skipped both the clamp (NaN -lt x is false: the full -TimeoutSec wait) and the late-answer rejection
     # (Elapsed - NaN -gt 0 is false), so an answer past the caller's end was acted on.
@@ -1563,6 +1566,10 @@ function Invoke-VenueBoundedRead {
         } else { $async = $ps.BeginInvoke() }
         # adversary-677afe0a.json A1: -TimeoutSec is measured on this clock, started before any sample, so no stall between a sample and the wait is ever granted again
         $waitClock = [Diagnostics.Stopwatch]::StartNew()
+        # r7 fix iteration 2 (adversary-436298ad.json A2): with -Progress the read's own -TimeoutSec runs on the PROGRESS clock from this sample, so its end is the exact
+        # instant $waitAt0 + -TimeoutSec there (never a projection of another clock); without it, $waitClock as before
+        $waitAt0 = $(if ($watchStall) { $Progress.clock.Elapsed.TotalSeconds } else { 0.0 })
+        $waitElapsed = { if ($watchStall) { $Progress.clock.Elapsed.TotalSeconds - $waitAt0 } else { $waitClock.Elapsed.TotalSeconds } }
         if ($script:VenueTestPreWaitDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPreWaitDelayMs) }
         # r13 (Grok G20 on #814): $endCut = the caller's end, not -TimeoutSec, set the wait (as the nightly's capCut), so the message reports the wait actually given
         $waitSec = $TimeoutSec; $endCut = $false
@@ -1574,49 +1581,43 @@ function Invoke-VenueBoundedRead {
             # VENUE-HOSTLOAD-WAIT-UTC-DEADLINE-1 r1: the wait ends at the earliest of -TimeoutSec (on $waitClock), the caller's end (-EndSec on ITS -Clock) and the UTC end, every one
             # re-read LIVE before every slice (adversary-677afe0a.json A1 and its sibling, the stopwatch-only wait: a remainder sampled once and waited for later was granted again in full
             # after a stall between the two), so a stall or a wall-clock step costs at most one slice
-            # VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r7 (hub ruling; pass-12 A1/A2/A3): with -Progress every pass judges ONE snapshot, wait-free: (1) the progress clock FIRST (A1: a
-            # waiter descheduled between its two reads can only see a NEWER snapshot than its clock sample, which ages it less, never a stale one aged by a later clock);
-            # (2) every end; (3) one Volatile.Read of the snapshot. A stall has an INSTANT on the shared clock: the one the worker published (stallAtSec), or, for an unfinished
-            # worker whose snapshot is older than -StallSec, that snapshot's stamp + -StallSec. It is the verdict when that instant came before EVERY end (A3 / r3 A5:
-            # events are ordered by their own times, never by when this waiter happened to look, so a waiter away across the end still keeps a stall, and its typed results,
-            # that expired inside it, and a stall that expired after an end is never preferred to that end). A finished worker is judged on its result and its own published
-            # stall, never on its last stamp's age (r2 A1). A completion seen by a wait is judged on the next pass, with a fresh clock and snapshot (r1 A1: a stall is final
-            # even when the worker answered by the last look; an offline probe that never stamps is held to its age then).
-            $seen = $false; $s = $null
-            # r7 fix iteration 1 (adversary-d846c9b6.json A1): every end is ONE INSTANT on the progress clock, so the stall and the end are ordered by their own times and
-            # never by a remainder sampled at another moment than $now (a waiter paused between the two compared a stale -0.50 with a later -0.75 and lost an earlier
-            # stall). The call's end on the progress clock itself is -EndSec exactly; an end on another clock is converted by a pair of reads BRACKETED by two reads of the
-            # progress clock, taken again (up to 5 times) when a pause over 50 ms fell inside it, and the EARLIER bound is kept (an end is never moved later). The read's own
-            # bound and the call's end are converted once (both clocks are monotonic); the UTC end on every pass (a wall clock can step).
-            $endOnProgress = {
-                param([scriptblock]$LeftNow)
-                $try = 0
-                do { $try++; $q1 = $Progress.clock.Elapsed.TotalSeconds; $l = [double](& $LeftNow); $q2 = $Progress.clock.Elapsed.TotalSeconds } while (($q2 - $q1) -gt 0.05 -and $try -lt 5)
-                $q1 + $l
-            }
-            if ($watchStall) {
-                $ownEndAt = & $endOnProgress { $TimeoutSec - $waitClock.Elapsed.TotalSeconds }
-                $callEndAt = $(if ($null -eq $Clock) { [double]::PositiveInfinity } elseif ([object]::ReferenceEquals($Clock, $Progress.clock)) { [double]$EndSec } else { & $endOnProgress { $EndSec - $Clock.Elapsed.TotalSeconds } })
-            }
+            # VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r7 (hub ruling; pass-12 A1/A2/A3, pass-13 A1, pass-14 A1/A2): with -Progress the waiter is wait-free and orders events by their own
+            # INSTANTS on ONE clock, the progress clock, never by when it happened to look:
+            # - every end is an exact instant there: the call's end is -EndSec (its -Clock IS the progress clock, enforced above) and the read's own bound is $waitAt0 +
+            #   -TimeoutSec (measured on that clock, above); nothing is projected from another clock;
+            # - a stall's instant is the one the worker published (stallAtSec), or, for an unfinished snapshot, its stamp + -StallSec once a clock read taken AFTER the
+            #   snapshot read is past it AND a second read of the snapshot returns the SAME snapshot (immutable, so the same object): no publication came between, so the
+            #   worker made no progress in that interval (pass-12 A1: a stale snapshot is never aged by a later clock; pass-14 A1: a clock sampled before a pause never hides
+            #   an interval that expired during it). A snapshot that changed is judged once more, newer; one that keeps changing is progress, not a stall;
+            # - the stall is the verdict when its instant came before the first end's instant (A3 / r3 A5); a finished worker is judged on its result and its own published
+            #   stall, never on its last stamp's age (r2 A1); a completion seen by a wait is judged on the next pass (r1 A1: a stall is final even when the worker answered).
+            # Every read is one Volatile.Read of a reference or a Stopwatch read: no lock, no spin, no unbounded retry.
+            $seen = $false; $s = $null; $sFinished = $false; $sStalled = $false
+            if ($watchStall) { $endAt = [Math]::Min([double]$waitAt0 + $TimeoutSec, [double]$EndSec) }
             while ($true) {
                 $now = $(if ($watchStall) { $Progress.clock.Elapsed.TotalSeconds } else { 0.0 })
-                # Test-only (r7, pass-12 A1 / pass-13 A1): the waiter descheduled after its clock sample, before its remainders and its read of the snapshot; production leaves it 0
+                # Test-only (r7, pass-12 A1 / pass-13 A1 / pass-14 A1): the waiter descheduled after a clock sample, before its remainders and its snapshot reads; production leaves it 0
                 if ($watchStall -and $script:VenueTestWaiterJudgeDelayMs -gt 0) { $stallMs = $script:VenueTestWaiterJudgeDelayMs; $script:VenueTestWaiterJudgeDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
-                $left = $TimeoutSec - $waitClock.Elapsed.TotalSeconds
+                $left = $TimeoutSec - (& $waitElapsed)
                 if ($null -ne $Clock) { $left = [Math]::Min($left, $EndSec - $Clock.Elapsed.TotalSeconds) }
                 $utcLeft = $null
                 if ($hasUtc) { $utcLeft = Get-VenueUtcLeftSec -DeadlineUtc $EndUtc; $left = [Math]::Min($left, $utcLeft) }
                 if ($watchStall) {
                     $s = $Progress.readRef.Invoke($Progress.snap)
-                    # r2 pass 3 A8: finished / stalled count only as a real [bool] $true (a string 'false' is not finished)
-                    $sFinished = ($s.finished -is [bool] -and $s.finished); $sStalled = ($s.stalled -is [bool] -and $s.stalled)
-                    $stallAt = $(if ($sStalled) { [double]$s.stallAtSec } elseif (-not $sFinished -and ($now - [double]$s.atSec) -gt $StallSec) { [double]$s.atSec + $StallSec } else { $null })
-                    # the stall wins only when its instant came before the FIRST end's instant (both on the progress clock, neither re-anchored at a sample)
-                    $endAt = [Math]::Min([double]$ownEndAt, [double]$callEndAt)
-                    if ($hasUtc) { $endAt = [Math]::Min([double]$endAt, [double](& $endOnProgress { Get-VenueUtcLeftSec -DeadlineUtc $EndUtc })) }
+                    $stallAt = $null
+                    foreach ($look in 1, 2) {
+                        # r2 pass 3 A8: finished / stalled count only as a real [bool] $true (a string 'false' is not finished)
+                        $sFinished = ($s.finished -is [bool] -and $s.finished); $sStalled = ($s.stalled -is [bool] -and $s.stalled)
+                        if ($sStalled) { $stallAt = [double]$s.stallAtSec; break }
+                        if ($sFinished) { break }
+                        $c = $Progress.clock.Elapsed.TotalSeconds
+                        $s2 = $Progress.readRef.Invoke($Progress.snap)
+                        if ([object]::ReferenceEquals($s2, $s)) { if (($c - [double]$s.atSec) -gt $StallSec) { $stallAt = [double]$s.atSec + $StallSec }; break }
+                        $s = $s2
+                    }
                     if ($null -ne $stallAt -and $stallAt -lt $endAt) {
                         $stalled = $true; $stallSnap = $s
-                        # pass-12 A4: the worker reads this as the last step of its next check, so it issues no further lookup, open or read
+                        # pass-12 A4: the worker reads this in its next check, so it issues no further lookup, open or read
                         [void]$Progress.exchangeLong.Invoke($Progress.stop, [long]1)
                         $done = $async.AsyncWaitHandle.WaitOne(0); break
                     }
@@ -1630,12 +1631,12 @@ function Invoke-VenueBoundedRead {
                 if ($seen) { $done = $true; break }
                 $slice = [Math]::Min($left, $script:VenueUtcWaitSliceSec)
                 # the next stall instant of an unfinished worker bounds the slice too (a finished one adds none: an expired one would end the wait before its completion is signalled)
-                if ($watchStall -and -not ($sFinished -or $sStalled)) { $slice = [Math]::Min([double]$slice, [Math]::Max(0.001, [double]$s.atSec + $StallSec - $now)) }
+                if ($watchStall -and -not ($sFinished -or $sStalled)) { $slice = [Math]::Min([double]$slice, [Math]::Max(0.001, [double]$s.atSec + $StallSec - $Progress.clock.Elapsed.TotalSeconds)) }
                 if ($async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($slice))) { $seen = $true }
             }
         }
         # VENUE-HOSTLOAD-WAIT-UTC-DEADLINE-1 r2 (adversary-48578eab.json A1, and pass-2 ADVISORY A2 on the no-clock path): when the answer was SEEN, on the read's own clock, sampled at the wake
-        $seenSec = $waitClock.Elapsed.TotalSeconds
+        $seenSec = & $waitElapsed
         if ($stalled) {
             # Test-only (r7, pass-12 A4): the waiter descheduled after its judgment (stop already published) and before BeginStop; production leaves it 0
             if ($script:VenueTestPreStopDelayMs -gt 0) { $stallMs = $script:VenueTestPreStopDelayMs; $script:VenueTestPreStopDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
@@ -1648,7 +1649,7 @@ function Invoke-VenueBoundedRead {
             $atBytes = [int64]$(if ($published) { $stallSnap.stalledBytes } else { $stallSnap.bytes })
             $partial = @(@($stallSnap.typed) | ForEach-Object { [string]$_ })
             return [pscustomobject]@{ answered = $false; value = @(); stalledOn = $on; stalled = $true; partial = $partial
-                error = "no progress in $([Math]::Round($StallSec, 2)) s on $(if ($on) { $on } else { 'the first file (none started)' }) after $atBytes bytes of it ($([Math]::Round($waitClock.Elapsed.TotalSeconds, 2)) s into the wait)" }
+                error = "no progress in $([Math]::Round($StallSec, 2)) s on $(if ($on) { $on } else { 'the first file (none started)' }) after $atBytes bytes of it ($([Math]::Round((& $waitElapsed), 2)) s into the wait)" }
         }
         if (-not $done) {
             $abandoned = $true
