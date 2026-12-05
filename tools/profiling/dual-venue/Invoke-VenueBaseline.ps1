@@ -123,16 +123,17 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec) {
         & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
         return [pscustomobject]@{ ok = $false; timedOut = $true; value = $null; error = "no answer in $Sec s" }
     }
+    # r4 (adversary A5 on 21714abc, sibling): the answer (a value or a throw) is TAKEN first and the clock read after it, so an answer first obtained past $Sec
+    # (this process paused between the signal and EndInvoke) is never used
+    $v = @(); $err = $null
+    try { $v = @($ps.EndInvoke($async)) } catch { $err = [string]$_.Exception.Message } finally { $ps.Dispose() }
     $took = $clock.Elapsed.TotalSeconds
     if ($took -gt $Sec) {
-        # the worker is done, so nothing is abandoned; its answer is dropped unread
-        try { [void]$ps.EndInvoke($async) } catch { }
-        $ps.Dispose()
-        return [pscustomobject]@{ ok = $false; timedOut = $true; value = $null; error = "no answer in $Sec s (one was seen $([Math]::Round($took, 2)) s after the launch, past that bound, and is never acted on)" }
+        # the worker is done, so nothing is abandoned; its answer is dropped unused
+        return [pscustomobject]@{ ok = $false; timedOut = $true; value = $null; error = "no answer in $Sec s (one was taken $([Math]::Round($took, 2)) s after the launch, past that bound, and is never acted on)" }
     }
-    try { $v = @($ps.EndInvoke($async)); [pscustomobject]@{ ok = $true; timedOut = $false; value = $(if ($v.Count -gt 0) { $v[0] } else { $null }); error = $null } }
-    catch { [pscustomobject]@{ ok = $false; timedOut = $false; value = $null; error = $_.Exception.Message } }
-    finally { $ps.Dispose() }
+    if ($null -ne $err) { return [pscustomobject]@{ ok = $false; timedOut = $false; value = $null; error = $err } }
+    [pscustomobject]@{ ok = $true; timedOut = $false; value = $(if ($v.Count -gt 0) { $v[0] } else { $null }); error = $null }
 }
 
 function Invoke-BoundedChild([string[]]$ArgList, [int]$Sec) {

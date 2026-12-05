@@ -2129,14 +2129,30 @@ class BoundedProbePausedParentTests(unittest.TestCase):
                 self.assertEqual(self.bounded_answer(path, 3500), "ok=False timedOut=True value=")
                 self.assertEqual(self.bounded_answer(path, 0), "ok=True timedOut=False value=ANSWER")
 
+    def at_prefix(self, fn: str, prefix: str, where: str, pause_ms: int) -> str:
+        # r4: the paused parent right BEFORE or AFTER the first line that starts with prefix (a prefix the old and the fixed text share, so one test runs on both)
+        line = next((l for l in fn.splitlines(True) if l.startswith(prefix)), None)
+        self.assertIsNotNone(line, prefix)
+        if where == "before":
+            body = line[len(line) - len(line.lstrip(" ")):]
+            return fn.replace(line, line[:len(line) - len(body)] + f"Start-Sleep -Milliseconds {pause_ms}; " + body, 1)
+        return self.inject(fn, line, pause_ms)
+
     def child(self, left_sec: float, after_sample_ms: int = 0, before_start_ms: int = 0, after_wait_bound_ms: int = 0, child_delay_ms: int = 0,
-              after_line: tuple[str, int] | None = None) -> tuple[str, bool]:
+              after_line: tuple[str, int] | None = None, at: tuple[str, str, int] | None = None, kill_pause_ms: int = 0) -> tuple[str, bool]:
         # Invoke-Child lifted with its typed not-started stop; a child that runs writes a marker (after child_delay_ms)
         with tempfile.TemporaryDirectory() as tmp:
             marker = Path(tmp) / "child-ran.txt"
             fn = self.lift(DRIVER, "Invoke-Child")
             if after_line:
                 fn = self.inject(fn, after_line[0], after_line[1])
+            if at:
+                fn = self.at_prefix(fn, at[0], at[1], at[2])
+            if kill_pause_ms:
+                # r4 (adversary A1 on 21714abc): the parent pauses after HasExited said "running" and before Kill(true) reaches Windows
+                kill = "try { $p.Kill($true)"
+                self.assertEqual(fn.count(kill), 1)
+                fn = fn.replace(kill, f"try {{ Start-Sleep -Milliseconds {kill_pause_ms}; $p.Kill($true)")
             if after_sample_ms:
                 fn = self.inject(fn, self.REMAIN_LINE, after_sample_ms)
             if after_wait_bound_ms:
@@ -2286,6 +2302,65 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         result, abandoned = self.root_probe(left_sec=6.0, probe_timeout_sec=5, launch_pause_ms=3500)
         self.assertTrue(result.endswith("|SHARE_ACCESS_DENIED \\\\nowhere\\share"), result)
         self.assertEqual(abandoned, "0")
+
+    def test_r4_a1_a_child_that_exits_while_the_kill_is_on_its_way_is_not_killed(self) -> None:
+        # adversary A1 on 21714abc: the wait times out with the child running and HasExited says so; the parent pauses 4 s before Kill(true) reaches Windows and
+        # the child exits on its own (code 0) inside that pause. Windows Kill(true) returns normally on an exited process. RED on 21714abc: killRan and gone were
+        # both true, so KILLED True and exit=killed-at-cap. Fixed: killed is read from the exit the kill leaves (TerminateProcess's -1), never from Kill returning.
+        result, ran = self.child(left_sec=3.5, child_delay_ms=3000, kill_pause_ms=4000)
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertTrue(ran, "the child ran to its own end")
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
+        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=exit-seen-past-cap \(code 0, not acted on\)\r?$")
+
+    def test_r4_a2_output_first_taken_after_the_check_is_never_the_answer(self) -> None:
+        # adversary A2 on 21714abc: the child exits at once inside the cap; the past-cap check passes; the parent pauses 6 s before the first .Result access, past
+        # the cap. RED on 21714abc: started=True timedOut=False, the late output classified the child. Fixed: the clock is read AFTER the output is taken.
+        result, _ = self.child(left_sec=4.5, at=("    $out = $(if ($outTask.IsCompleted)", "before", 6000))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
+
+    def test_r4_a2_a_stalled_log_write_never_delivers_an_answer_past_the_cap(self) -> None:
+        # adversary A2 on 21714abc (sibling :496): the synchronous log write stalls 6 s, past the cap, after every check. RED on 21714abc: timedOut=False. Fixed:
+        # the last clock read is after the write, and the log is rewritten with the past-cap label so log and result agree.
+        result, _ = self.child(left_sec=4.5, at=("    try { [IO.File]::WriteAllText((Join-Path $script:WorkDir", "after", 6000))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
+        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=exit-seen-past-cap \(code 0, not acted on\)\r?$")
+
+    def test_r4_a4_a_pause_in_the_pipe_setup_grants_the_child_no_fresh_seconds(self) -> None:
+        # adversary A4 on 21714abc (parent side): 4.5 s left; the wait bound was sampled right after the start, then the parent pauses 6 s in the pipe setup, past
+        # the cap, while the child runs. RED on 21714abc: WaitForExit was still granted the ~4.4 s sampled before the pause, so the child ran on to write its
+        # marker ~8 s in. Fixed: the bound is sampled right before WaitForExit, after the pipe setup: zero, and the child is killed at once.
+        result, ran = self.child(left_sec=4.5, child_delay_ms=7000, at=("    $outTask = $p.StandardOutput.ReadToEndAsync()", "after", 6000))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertFalse(ran, "no fresh seconds after the cap: the child is killed before it writes")
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED True\r?$")
+
+    END_INVOKE = "    try { $v = @($ps.EndInvoke($async))"
+
+    def bounded_late(self, path: Path, left_sec: float, body: str) -> str:
+        # adversary A5 on 21714abc: the parent pauses 3 s right before EndInvoke (after the handle was signaled in time and the bound check passed), a 2 s read
+        fn = self.at_prefix(self.lift(path, "Invoke-Bounded"), self.END_INVOKE, "before", 3000)
+        script = (self.PRELUDE + fn + f"$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + {left_sec}\n"
+                  f"$r = Invoke-Bounded {{ {body} }} @() 2\n"
+                  "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' capCut=' + $r.capCut + ' value=' + $r.value); [Environment]::Exit(0)\n")
+        m = re.search(r"(?m)^BOUNDED (.*)$", self.run_ps(script))
+        self.assertIsNotNone(m)
+        return m.group(1).rstrip("\r")
+
+    def test_r4_a5_an_answer_taken_after_its_bound_is_never_used(self) -> None:
+        # RED on 21714abc (both files): ok=True value=ANSWER, an answer first taken 3 s after the launch of a 2 s read. Fixed: the clock is read after EndInvoke.
+        for path in (DRIVER, self.BASELINE):
+            with self.subTest(path=path.name):
+                self.assertRegex(self.bounded_late(path, 3600, "'ANSWER'"), r"^ok=False timedOut=True capCut=(False)? value=$")
+
+    def test_r4_a5_an_answer_or_a_throw_taken_after_the_cap_is_the_caps_cut(self) -> None:
+        # the absolute variant: 2.5 s left, the 3 s pause before EndInvoke crosses the cap. RED on 21714abc: a throw (a locked manifest) was ok=False
+        # timedOut=False, the share's error (41, :374 and :634 before :376/:635 checked the cap). Fixed: past the cap, a value or a throw is the cap's cut (50).
+        for body in ("'ANSWER'", "throw 'The process cannot access the file because it is being used by another process.'"):
+            with self.subTest(body=body[:5]):
+                self.assertEqual(self.bounded_late(DRIVER, 2.5, body), "ok=False timedOut=True capCut=True value=")
 
 
 @requires_windows_pwsh
