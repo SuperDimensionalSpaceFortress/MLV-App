@@ -22,6 +22,7 @@
 #include <QRegularExpression>
 #include <QString>
 #include <QStringList>
+#include <QTemporaryDir>
 #include <QTextStream>
 
 namespace
@@ -178,34 +179,82 @@ TEST(DebayerAdvisorWiring, TheCdngExportDoesNotReferenceTheAdvisor)
 
 // ---- (4) no GUI caller ----------------------------------------------------------------------------------------------
 
-TEST(DebayerAdvisorWiring, NoPlatformQtSourceButMainAndTheProjectNamesTheAdvisor)
+// True for a path (relative to platform/qt) inside a folder that holds build output, not sources.
+static bool isBuildOutputPath(const QString & rel)
 {
-    const QString root = repo_file_path(QStringLiteral("platform/qt"));
-    ASSERT_FALSE(root.isEmpty());
+    if (!rel.contains(QLatin1Char('/'))) return false;
+    const QString top = rel.section(QLatin1Char('/'), 0, 0).toLower();
+    // Build output (qmake's release / debug folders, build-* trees) holds generated files, not sources.
+    return top == QStringLiteral("release") || top == QStringLiteral("debug") || top.startsWith(QStringLiteral("build"));
+}
+
+// The sorted paths (relative to root) of the source files under root that name DebayerAdvisor; *scanned counts the
+// source files read.
+static QStringList sourcesNamingTheAdvisor(const QString & root, int * scanned)
+{
     const QStringList suffixes{ QStringLiteral("cpp"), QStringLiteral("h"), QStringLiteral("hpp"), QStringLiteral("c"),
                                 QStringLiteral("mm"), QStringLiteral("ui"), QStringLiteral("pro"), QStringLiteral("pri"),
                                 QStringLiteral("qrc") };
     QStringList naming;
-    int scanned = 0;
     QDirIterator it(root, QDir::Files, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         const QString path = it.next();
         const QString rel = QDir(root).relativeFilePath(path);
-        const QString top = rel.section(QLatin1Char('/'), 0, 0).toLower();
-        // Build output (qmake's release / debug folders, build-* trees) holds generated files, not sources.
-        if (rel.contains(QLatin1Char('/')) && (top == QStringLiteral("release") || top == QStringLiteral("debug")
-                                               || top.startsWith(QStringLiteral("build"))))
-            continue;
+        if (isBuildOutputPath(rel)) continue;
         if (!suffixes.contains(QFileInfo(path).suffix().toLower())) continue;
-        ++scanned;
+        ++*scanned;
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly)) continue;
         if (QString::fromUtf8(file.readAll()).contains(QStringLiteral("DebayerAdvisor"), Qt::CaseInsensitive))
             naming << rel;
     }
-    ASSERT_TRUE(scanned > 50);
     naming.sort();
+    return naming;
+}
+
+TEST(DebayerAdvisorWiring, NoPlatformQtSourceButMainAndTheProjectNamesTheAdvisor)
+{
+    const QString root = repo_file_path(QStringLiteral("platform/qt"));
+    ASSERT_FALSE(root.isEmpty());
+    int scanned = 0;
+    const QStringList naming = sourcesNamingTheAdvisor(root, &scanned);
+    ASSERT_TRUE(scanned > 50);
     ASSERT_EQ(std::string("MLVApp.pro,main.cpp"), naming.join(QLatin1Char(',')).toStdString());
+}
+
+// r5: a local MLVApp build leaves rcc/qrc_DebayerAdvisor.cpp under platform/qt (RCC_DIR), and the scan above reported it
+// as a GUI caller, so the wiring test failed on any tree where MLVApp had been built. A generated file in any qmake
+// output folder MLVApp.pro sets (OBJECTS_DIR / MOC_DIR / UI_DIR / RCC_DIR: obj, moc, ui, rcc on Windows and .obj, .moc,
+// .ui, .rcc elsewhere; .gitignore lists the same folders) is never a caller. Control: a real caller in a source
+// subfolder is still reported.
+TEST(DebayerAdvisorWiring, TheGuiCallerScanSkipsEveryQmakeOutputFolder)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString root = dir.path();
+    const QByteArray names("// DebayerAdvisor\n");
+    const auto plant = [&root](const QString & rel, const QByteArray & text) -> bool {
+        const QString path = root + QLatin1Char('/') + rel;
+        if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly)) return false;
+        return file.write(text) == text.size();
+    };
+    ASSERT_TRUE(plant(QStringLiteral("main.cpp"), names));
+    ASSERT_TRUE(plant(QStringLiteral("MLVApp.pro"), names));
+    ASSERT_TRUE(plant(QStringLiteral("dialogs/Caller.cpp"), names));
+    ASSERT_TRUE(plant(QStringLiteral("MainWindow.cpp"), QByteArray("int unrelated;\n")));
+    const QStringList generated{
+        QStringLiteral("rcc/qrc_DebayerAdvisor.cpp"), QStringLiteral("moc/moc_Caller.cpp"),
+        QStringLiteral("ui/ui_Caller.h"),             QStringLiteral("obj/DebayerAdvisor.c"),
+        QStringLiteral(".rcc/qrc_DebayerAdvisor.cpp"), QStringLiteral(".moc/moc_Caller.cpp"),
+        QStringLiteral(".ui/ui_Caller.h"),             QStringLiteral(".obj/DebayerAdvisor.c"),
+        QStringLiteral("release/qrc_DebayerAdvisor.cpp"), QStringLiteral("debug/moc_Caller.cpp"),
+        QStringLiteral("build-x/qrc_DebayerAdvisor.cpp") };
+    for (const QString & rel : generated) ASSERT_TRUE(plant(rel, names));
+    int scanned = 0;
+    const QStringList naming = sourcesNamingTheAdvisor(root, &scanned);
+    ASSERT_EQ(std::string("MLVApp.pro,dialogs/Caller.cpp,main.cpp"), naming.join(QLatin1Char(',')).toStdString());
 }
 
 // ---- (5) the CLI ----------------------------------------------------------------------------------------------------
