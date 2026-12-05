@@ -2203,7 +2203,10 @@ TEST( PlaybackAvSyncPolicy, R7P16A5_AStillMutedSinkIsNoClock )
     AV_CHECK( silence.contains( QStringLiteral( "setMuted( true );" ) ), "a stop publishes the mute" );
     const QString before = bodyBetween( audio, QStringLiteral( "    void beforeHandOver( double queuedMs ) override" ), QStringLiteral( "    void handOver( double contentMs ) override" ) );
     AV_CHECK( before.count( QStringLiteral( "setMuted( false );" ) ) == 2, "the timed and the immediate unmute publish it" );
-    AV_CHECK( !audio.contains( QStringLiteral( "m_muted = " ) ), "every mute change goes through setMuted" );
+    // every mute change goes through setMuted (its own store, and the member's initializer, are the only other writes)
+    AV_CHECK( audio.count( QStringLiteral( "m_muted = muted;" ) ) == 1 && !audio.contains( QStringLiteral( "m_muted = true;" ) )
+              && audio.count( QStringLiteral( "m_muted = false;" ) ) == 1, "a mute change bypasses setMuted" );
+    AV_CHECK( audio.contains( QStringLiteral( "m_owner.m_sinkMuted.store( muted );" ) ), "setMuted publishes it" );
 }
 
 /* R6P16A3 (r6 fix iteration 2, adversary pass 16 A3 on 80f4a523): the startup receipt of one Play keeps its FIRST audio start.

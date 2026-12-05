@@ -21935,6 +21935,8 @@ playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )
         if( m_pAudioPlayback->sinkFailed() ) e.audioStarted = false;
         // r3 fix iteration 2 (pass 8 A4): nor one that underran with content left since the landing (no PCM reached it)
         if( m_pAudioPlayback->sinkStalled() ) e.audioStarted = false;
+        // r7 (adversary pass 16 A5 on 80f4a523): a sink still muted (its timed unmute not run yet) plays unheard: no clock yet
+        e.sinkMuted = m_pAudioPlayback->sinkMuted();
     }
     return e;
 }

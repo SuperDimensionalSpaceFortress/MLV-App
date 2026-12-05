@@ -96,7 +96,7 @@ public:
         for( int i = 0; i < 20 && m_owner.m_pAudioOutput->processedUSecs() == 0
                         && m_owner.m_pAudioOutput->error() == QAudio::NoError; ++i )
             QThread::msleep( 1 );
-        m_muted = false;   // r3 (pass 7 A4): a fresh open plays at full volume (setVolume above)
+        setMuted( false );   // r3 (pass 7 A4): a fresh open plays at full volume (setVolume above)
         const bool opened = m_owner.m_pAudioOutput->error() == QAudio::NoError
                          && m_owner.m_pAudioOutput->state() != QAudio::StoppedState;
         if( opened ) m_owner.m_sinkFailed.store( false );
@@ -112,7 +112,7 @@ public:
     void silence() override
     {
         ++m_unmuteGeneration;   // r3 (pass 7 A4): an unmute an earlier handover scheduled never runs after this stop
-        m_muted = true;
+        setMuted( true );
         if( m_owner.m_pAudioOutput ) m_owner.m_pAudioOutput->setVolume( 0.0 );
         if( m_gate ) m_gate->closeGate( 0 );
     }
@@ -131,14 +131,14 @@ public:
                                 m_gate.get(), [this, generation]()
             {
                 if( generation != m_unmuteGeneration ) return;
-                m_muted = false;
                 m_owner.m_pAudioOutput->setVolume( 1.0 );
+                setMuted( false );   // r7 (pass 16 A5): published once the sink is really unmuted, never at the handover
             } );
         }
         else if( m_owner.m_pAudioOutput )
         {
-            m_muted = false;
             m_owner.m_pAudioOutput->setVolume( 1.0 );   // r3 (A5): nothing old is queued: unmuted before the gate opens
+            setMuted( false );
         }
     }
 
@@ -209,6 +209,14 @@ private:
              && owner->m_pHeldSink && owner->m_pHeldSink->contentPending() )
                 owner->m_sinkStalled.store( true );
         } );
+    }
+
+    // r7 (adversary pass 16 A5 on 80f4a523): every mute change is published to the GUI (AudioPlayback::sinkMuted), so the drift
+    // check never reads a landed sync as a clock while its content plays unheard
+    void setMuted( bool muted )
+    {
+        m_muted = muted;
+        m_owner.m_sinkMuted.store( muted );
     }
 
     void resetSink()
