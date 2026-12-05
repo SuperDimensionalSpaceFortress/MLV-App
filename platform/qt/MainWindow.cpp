@@ -28884,9 +28884,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
 {
     if( m_playbackSmokeActive )
         finishPlaybackSmokeTelemetry( "play-restart" );
-    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 6 A6): after the earlier session's line reported its unsettled resyncs,
-    // and before this session's counters start: no resync an earlier Play left awaited is booked to this one
-    abandonAvSyncResyncAwait();
+    abandonAvSyncResyncAwait();   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (p6 A6): never booked to this Play
 
     ++m_playbackSmokeSessionId;
     if( m_playbackSmokeSessionId == 0 ) ++m_playbackSmokeSessionId;
