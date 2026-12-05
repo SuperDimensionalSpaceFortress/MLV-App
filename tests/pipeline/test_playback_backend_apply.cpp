@@ -710,100 +710,131 @@ TEST(PlaybackBackendApply, AProbeThreadWhoseDetachFailsStillAnswersTheStart)
 
 namespace
 {
-// r16 (adversary pass 28 A1 on 62bcf2f0): a fake world for steady_poll::waitSteadyPolled. The steady clock and the wall clock
-// both advance only by the waiter's sleeps; the wall clock steps back by g_fakeWallStepMs once the steady clock reaches
-// g_fakeWallStepAtMs. The worker finishes at steady g_fakeFinishAtMs (negative: never).
-long long g_fakeSteadyMs = 0;
-long long g_fakeWallMs = 0;
-long long g_fakeWallStepAtMs = -1;
-long long g_fakeWallStepMs = 0;
+// r16 (adversary pass 28 A1 on 62bcf2f0): a fake world for steady_poll::waitSteadyPolled, in nanoseconds (the steady clock's own
+// unit). The steady clock and the wall clock both advance only by the waiter's sleeps; the wall clock steps back by
+// g_fakeWallStepNs once the steady clock reaches g_fakeWallStepAtNs (negative: no step). The worker finishes at steady
+// g_fakeFinishAtNs (negative: never).
+const long long kNsPerMs = 1000000LL;
+long long g_fakeSteadyNs = 0;
+long long g_fakeWallNs = 0;
+long long g_fakeWallStepAtNs = -1;
+long long g_fakeWallStepNs = 0;
 bool g_fakeWallStepped = false;
-long long g_fakeFinishAtMs = -1;
+long long g_fakeFinishAtNs = -1;
 long long g_fakeSleeps = 0;
-long long g_fakeLongestSleepMs = 0;
+long long g_fakeLongestSleepNs = 0;
 const std::chrono::steady_clock::time_point kFakeEpoch{};
 
 std::chrono::steady_clock::time_point fakeSteadyNow()
 {
-    return kFakeEpoch + std::chrono::milliseconds(g_fakeSteadyMs);
+    return kFakeEpoch + std::chrono::duration_cast<steady_poll::Duration>(std::chrono::nanoseconds(g_fakeSteadyNs));
 }
-void fakeSleep(std::chrono::milliseconds slice)
+void fakeSleep(steady_poll::Duration span)
 {
-    g_fakeSteadyMs += slice.count();
-    g_fakeWallMs += slice.count();
+    const long long ns = std::chrono::duration_cast<std::chrono::nanoseconds>(span).count();
+    g_fakeSteadyNs += ns;
+    g_fakeWallNs += ns;
     ++g_fakeSleeps;
-    if (slice.count() > g_fakeLongestSleepMs) g_fakeLongestSleepMs = slice.count();
-    if (!g_fakeWallStepped && g_fakeWallStepAtMs >= 0 && g_fakeSteadyMs >= g_fakeWallStepAtMs)
+    if (ns > g_fakeLongestSleepNs) g_fakeLongestSleepNs = ns;
+    if (!g_fakeWallStepped && g_fakeWallStepAtNs != -1 && g_fakeSteadyNs >= g_fakeWallStepAtNs)
     {
-        g_fakeWallMs -= g_fakeWallStepMs;
+        g_fakeWallNs -= g_fakeWallStepNs;
         g_fakeWallStepped = true;
     }
 }
 bool fakeFinished()
 {
-    return g_fakeFinishAtMs >= 0 && g_fakeSteadyMs >= g_fakeFinishAtMs;
+    return g_fakeFinishAtNs != -1 && g_fakeSteadyNs >= g_fakeFinishAtNs;
 }
-void resetFakeWorld(long long finishAtMs, long long stepAtMs, long long stepMs)
+void resetFakeWorld(long long finishAtNs, long long stepAtNs, long long stepNs)
 {
-    g_fakeSteadyMs = 0;
-    g_fakeWallMs = 1700000000000LL;
-    g_fakeWallStepAtMs = stepAtMs;
-    g_fakeWallStepMs = stepMs;
+    g_fakeSteadyNs = 0;
+    g_fakeWallNs = 1700000000000LL * kNsPerMs;
+    g_fakeWallStepAtNs = stepAtNs;
+    g_fakeWallStepNs = stepNs;
     g_fakeWallStepped = false;
-    g_fakeFinishAtMs = finishAtMs;
+    g_fakeFinishAtNs = finishAtNs;
     g_fakeSleeps = 0;
-    g_fakeLongestSleepMs = 0;
+    g_fakeLongestSleepNs = 0;
+}
+std::chrono::steady_clock::time_point fakeAt(long long ns)
+{
+    return kFakeEpoch + std::chrono::duration_cast<steady_poll::Duration>(std::chrono::nanoseconds(ns));
 }
 // The r15 wait, as MinGW libstdc++ ran it: the steady deadline turned into a wall-clock one once, at entry, and the wait ends
 // when the wall clock reaches it. The sweep's oracle must call this one late under a step, or it proves nothing.
-bool wallConvertedWait(long long deadlineMs)
+bool wallConvertedWait(long long deadlineNs)
 {
-    const long long wallDeadline = g_fakeWallMs + (deadlineMs - g_fakeSteadyMs);
+    const long long wallDeadline = g_fakeWallNs + (deadlineNs - g_fakeSteadyNs);
     for (;;)
     {
         if (fakeFinished()) return true;
-        if (g_fakeWallMs >= wallDeadline) return fakeFinished();
-        fakeSleep(std::chrono::milliseconds(1));
+        if (g_fakeWallNs >= wallDeadline) return fakeFinished();
+        fakeSleep(std::chrono::duration_cast<steady_poll::Duration>(std::chrono::milliseconds(1)));
     }
+}
+// The 818f15a6 helper's sleep request, kept as the oracle's second defect: what was left rounded UP to whole ms, capped at the
+// slice. The sweep must see it ask past a fractional deadline, or the fractional rows prove nothing.
+long long roundedUpRequestNs(long long leftNs, int sliceMs)
+{
+    long long ms = leftNs / kNsPerMs;
+    if (ms * kNsPerMs < leftNs) ++ms;
+    if (ms > sliceMs) ms = sliceMs;
+    if (ms < 1) ms = 1;
+    return ms * kNsPerMs;
 }
 } // namespace
 
-// r16 (adversary pass 28 A1 on 62bcf2f0, TIMING_SWEEP): every timing input of the bounded wait, on a fake clock. The deadline
-// is swept 0..1000 ms in 25 ms steps against a worker that finishes at once, at 500, 680 or 750 ms, or never, for slices of 1, 2
-// and 10 ms, with and without a 60 s wall clock step back 1 ms after entry. The wait answers exactly when the worker finished by
-// the deadline, returns within one slice of the finish and never after the deadline, sleeps at most one slice at a time, and its
-// sleep count on a worker that never finishes is ceil(deadline / slice) (the scaling pin: n, 2n, 4n). The wall step changes
-// nothing. The same sweep run on the r15 wall-converted wait is late by the step: the oracle sees the defect A1 named.
+// r16 (adversary pass 28 A1 on 62bcf2f0, TIMING_SWEEP; adversary pass on 818f15a6 A1): every timing input of the bounded wait,
+// on a fake clock in nanoseconds. The deadline is swept 0..1000 ms in 25 ms steps, each also 1 ns, 0.5 ms and 999999 ns past
+// the whole ms (fractional deadlines), against a worker that finishes at once, at 500, 680 or 750 ms, or never, for slices of 1,
+// 2 and 10 ms, with and without a 60 s wall clock step back 1 ms after entry. The wait answers exactly when the worker finished
+// by the deadline, returns within one slice of the finish and never after the deadline (no requested sleep ends past it), sleeps
+// at most one slice at a time, and its sleep count on a worker that never finishes is ceil(deadline / slice) (the scaling pin:
+// n, 2n, 4n). The wall step changes nothing. The oracle sees both earlier defects: the r15 wall-converted wait returns 60 s
+// late, and the 818f15a6 round-up request asks past every fractional deadline (the finding's input: 1.5 ms, slice 2 ms).
 TEST(PlaybackBackendApply, TheBoundedWaitFollowsTheSteadyClockAcrossEveryDeadlineFinishSliceAndWallStep)
 {
-    const long long finishes[] = {0, 500, 680, 750, -1};
+    const long long finishesMs[] = {0, 500, 680, 750, -1};
+    const long long fractionsNs[] = {0, 1, 500000, 999999};
     const int slices[] = {1, 2, 10};
-    const long long stepMs = 60000;
+    const long long stepNs = 60000LL * kNsPerMs;
     int points = 0;
-    for (long long deadline = 0; deadline <= 1000; deadline += 25)
+    for (long long deadlineMs = 0; deadlineMs <= 1000; deadlineMs += 25)
     {
-        for (const long long finishAt : finishes)
+        for (const long long fractionNs : fractionsNs)
         {
-            for (const int slice : slices)
+            const long long deadline = deadlineMs * kNsPerMs + fractionNs;
+            for (const long long finishMs : finishesMs)
             {
-                for (int stepped = 0; stepped <= 1; ++stepped)
+                const long long finishAt = finishMs == -1 ? -1 : finishMs * kNsPerMs;
+                for (const int slice : slices)
                 {
-                    resetFakeWorld(finishAt, stepped ? 1 : -1, stepMs);
-                    const bool answered = steady_poll::waitSteadyPolled(fakeFinished, kFakeEpoch + std::chrono::milliseconds(deadline),
-                                                                        slice, fakeSteadyNow, fakeSleep);
-                    const bool inTime = finishAt >= 0 && finishAt <= deadline;
-                    ASSERT_EQ(inTime, answered);
-                    ASSERT_TRUE(g_fakeSteadyMs <= deadline);                       // never past the deadline
-                    if (inTime) ASSERT_TRUE(g_fakeSteadyMs < finishAt + slice);     // within one slice of the finish
-                    else ASSERT_EQ(deadline, g_fakeSteadyMs);                       // a miss returns at the deadline
-                    ASSERT_TRUE(g_fakeLongestSleepMs <= slice);
-                    if (!inTime) ASSERT_EQ((deadline + slice - 1) / slice, g_fakeSleeps);
-                    ++points;
+                    const long long sliceNs = slice * kNsPerMs;
+                    for (int stepped = 0; stepped <= 1; ++stepped)
+                    {
+                        resetFakeWorld(finishAt, stepped ? kNsPerMs : -1, stepNs);
+                        const bool answered = steady_poll::waitSteadyPolled(fakeFinished, fakeAt(deadline), slice, fakeSteadyNow,
+                                                                            fakeSleep);
+                        const bool inTime = finishAt != -1 && finishAt <= deadline;
+                        ASSERT_EQ(inTime, answered);
+                        ASSERT_TRUE(g_fakeSteadyNs <= deadline);                       // never past the deadline
+                        if (inTime) ASSERT_TRUE(g_fakeSteadyNs < finishAt + sliceNs);   // within one slice of the finish
+                        else ASSERT_EQ(deadline, g_fakeSteadyNs);                       // a miss returns at the deadline
+                        ASSERT_TRUE(g_fakeLongestSleepNs <= sliceNs);
+                        if (!inTime) ASSERT_EQ((deadline + sliceNs - 1) / sliceNs, g_fakeSleeps);
+                        ++points;
+                    }
                 }
             }
         }
     }
-    ASSERT_EQ(41 * 5 * 3 * 2, points);
+    ASSERT_EQ(41 * 4 * 5 * 3 * 2, points);
+    // the finding's own input: deadline 1.5 ms, slice 2 ms, a worker that never finishes: one sleep of exactly 1.5 ms
+    resetFakeWorld(-1, -1, 0);
+    ASSERT_FALSE(steady_poll::waitSteadyPolled(fakeFinished, fakeAt(1500000), 2, fakeSteadyNow, fakeSleep));
+    ASSERT_EQ(1500000LL, g_fakeSteadyNs);
+    ASSERT_EQ(1LL, g_fakeSleeps);
     // the scaling pin, as ratios: a worker that never finishes costs ceil(D / slice) sleeps at D = n, 2n and 4n
     for (const int slice : slices)
     {
@@ -811,23 +842,31 @@ TEST(PlaybackBackendApply, TheBoundedWaitFollowsTheSteadyClockAcrossEveryDeadlin
         for (int k = 0; k < 3; ++k)
         {
             resetFakeWorld(-1, -1, 0);
-            (void)steady_poll::waitSteadyPolled(fakeFinished, kFakeEpoch + std::chrono::milliseconds(200LL << k), slice, fakeSteadyNow,
-                                                fakeSleep);
+            (void)steady_poll::waitSteadyPolled(fakeFinished, fakeAt((200LL << k) * kNsPerMs), slice, fakeSteadyNow, fakeSleep);
             sleepsAt[k] = g_fakeSleeps;
         }
         ASSERT_EQ(2 * sleepsAt[0], sleepsAt[1]);
         ASSERT_EQ(2 * sleepsAt[1], sleepsAt[2]);
     }
     // the oracle sees the r15 defect: the wall-converted wait, a never-finishing worker and the 60 s step, returns 60 s late
-    for (long long deadline = 25; deadline <= 1000; deadline += 25)
+    for (long long deadlineMs = 25; deadlineMs <= 1000; deadlineMs += 25)
     {
-        resetFakeWorld(-1, 1, stepMs);
-        ASSERT_FALSE(wallConvertedWait(deadline));
-        ASSERT_EQ(deadline + stepMs, g_fakeSteadyMs);
-        resetFakeWorld(-1, 1, stepMs);
-        ASSERT_FALSE(steady_poll::waitSteadyPolled(fakeFinished, kFakeEpoch + std::chrono::milliseconds(deadline), 1, fakeSteadyNow,
-                                                   fakeSleep));
-        ASSERT_EQ(deadline, g_fakeSteadyMs);
+        resetFakeWorld(-1, kNsPerMs, stepNs);
+        ASSERT_FALSE(wallConvertedWait(deadlineMs * kNsPerMs));
+        ASSERT_EQ(deadlineMs * kNsPerMs + stepNs, g_fakeSteadyNs);
+        resetFakeWorld(-1, kNsPerMs, stepNs);
+        ASSERT_FALSE(steady_poll::waitSteadyPolled(fakeFinished, fakeAt(deadlineMs * kNsPerMs), 1, fakeSteadyNow, fakeSleep));
+        ASSERT_EQ(deadlineMs * kNsPerMs, g_fakeSteadyNs);
+    }
+    // ...and the 818f15a6 defect: the round-up request ends past every fractional deadline at its last sleep
+    for (const long long fractionNs : fractionsNs)
+    {
+        if (fractionNs == 0) continue;
+        for (const int slice : slices)
+        {
+            const long long leftNs = fractionNs;   // what is left at the last read before a deadline fractionNs past a whole ms
+            ASSERT_TRUE(roundedUpRequestNs(leftNs, slice) > leftNs);
+        }
     }
 }
 

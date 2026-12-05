@@ -460,8 +460,14 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
             with self.subTest(wall=wall):
                 self.assertNotIn(wall, body)
         self.assertIn("if( t >= deadline ) return finished();", body)
-        self.assertIn("if( ms > sliceMs ) ms = sliceMs;", body)
-        self.assertIn("std::this_thread::sleep_for( slice );", helper)
+        # r16 (adversary pass on 818f15a6 A1): exactly what is left, in the steady clock's own units, capped at a slice; no
+        # rounding of what is left (a round-up to whole ms asked for up to 1 ms past a fractional deadline)
+        self.assertIn("const Duration left = deadline - t;", body)
+        self.assertIn("sleep( left < slice ? left : slice );", body)
+        for rounding in ("duration_cast<std::chrono::milliseconds>( left )", "++ms", "ceil"):
+            with self.subTest(rounding=rounding):
+                self.assertNotIn(rounding, body)
+        self.assertIn("std::this_thread::sleep_for( span );", helper)
 
     def test_the_slice_that_takes_the_mutex_reads_the_wedge_and_every_bounded_read_leaves_on_it(self) -> None:
         # r16 (adversary pass 28 A2 on 62bcf2f0): a waiter paused after a busy slice read "not wedged"; the GUI thread set the
