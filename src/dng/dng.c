@@ -4242,11 +4242,8 @@ static int dng_rename_handle_back_w(HANDLE h, const wchar_t * to_w)
 static int dng_remove_name_of_file(const char * path, unsigned long long id_volume, unsigned long long id_file)
 {
 #if defined(_WIN32) || defined(__WIN32)
-    DWORD wait_ms = 0; /* r9 (G7): set only by a sharing violation, so no other retry waits */
     for(int attempt = 0; attempt < 8; attempt++)
     {
-        if(wait_ms > 0) Sleep(wait_ms);
-        wait_ms = 0;
         if(dng_replace_failure_stage == 34 && attempt == 0) /* test seam: another process holds the name open, briefly */
             dng_seam_add_name(path, NULL);
         wchar_t * path_w = dng_long_path_w(path, NULL);
@@ -4260,7 +4257,8 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
             if(open_error == ERROR_FILE_NOT_FOUND || open_error == ERROR_PATH_NOT_FOUND) return 0; /* gone */
             if(open_error == ERROR_SHARING_VIOLATION || open_error == ERROR_ACCESS_DENIED)
             {
-                if(attempt < 7) wait_ms = dng_remove_retry_wait_ms[attempt];
+                /* r9 (G7): only a sharing violation waits, and only before another try (none after the eighth) */
+                if(attempt < 7) Sleep(dng_remove_retry_wait_ms[attempt]);
                 continue;
             }
             return 1; /* cannot tell */
