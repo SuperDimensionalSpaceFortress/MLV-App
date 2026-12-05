@@ -1215,7 +1215,7 @@ static void llrawproc_gpu_recon_fill_backend_info(llrpGpuPlaybackReconBackendInf
  * Play, which raises the timer resolution, at most ~15.6 ms otherwise). r13 (adversary pass 23 A1 on 9927a2dd): every wait is
  * relative and monotonic; the earlier pthread_mutex_timedlock slice took an absolute CLOCK_REALTIME deadline, so a wall clock
  * stepped back after it was read stretched the slice by the step before the wedge was read again. So a waiter leaves at most
- * one pause after the wedge is set. 1: the mutex is held. Tests replace one attempt with llrpSetGpuReconLockSliceForTesting
+ * one pause after the wedge is set; r16 (pass 28 A2): the slice that wins re-reads the wedge and lets go on it. 1: held. Tests replace one attempt with llrpSetGpuReconLockSliceForTesting
  * (the slice index in, 0 acquired / non-zero busy back; no pause is taken under it), so the bound is swept without real time. */
 #define LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES 64u
 static int (* volatile g_llrawproc_gpu_recon_lock_slice_for_testing)(unsigned slice) = NULL;
@@ -1237,7 +1237,7 @@ static int llrawproc_gpu_recon_lock_unless_wedged(void)
     unsigned slice = 0;
     for(;;)
     {
-        if(llrawproc_gpu_recon_lock_slice(slice) == 0) return 1;
+        if(llrawproc_gpu_recon_lock_slice(slice) == 0) { if(!llrpGpuPlaybackReconWedged()) return 1; pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); return 0; }
         if(llrpGpuPlaybackReconWedged()) return 0;
         if(!g_llrawproc_gpu_recon_lock_slice_for_testing)
         {
@@ -1274,7 +1274,7 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
     memset(info, 0, sizeof(*info));
     while(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0)
     {
-        if(GetTickCount64() >= deadline) return 0;
+        if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return 0;   /* r16 (pass 28 A6): never waits on a wedge */
         Sleep(1);
     }
     llrawproc_gpu_recon_drain_deferred_releases_locked();
@@ -3360,7 +3360,7 @@ int llrpGpuPlaybackReconDrainCudaErrorsAtTeardown(int wait_ms)
     /* Bounded: a backend call stuck past the wait must not hold exit. */
     while(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0)
     {
-        if(GetTickCount64() >= deadline) return -1;
+        if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return -1;   /* r16 (pass 28 A6 sibling) */
         Sleep(1);
     }
     llrawproc_gpu_recon_drain_deferred_releases_locked();

@@ -1061,6 +1061,9 @@ int sliceForSweep(unsigned slice)
     g_sliceCalls.fetch_add(1);
     if ((int)slice == g_sliceAcquireAt)
     {
+        // r16 (adversary pass 28 A2 on 62bcf2f0): the wedge set in the same slice the mutex comes free (the GUI thread latches
+        // it while this waiter pauses, then the probe returns and unlocks before the next trylock): set before the take
+        if ((int)slice == g_sliceWedgeAt) llrpGpuPlaybackReconSetWedged(1);
         llrpHoldGpuReconBackendMutexForTesting(1);
         return 0;
     }
@@ -1095,18 +1098,20 @@ TEST(PlaybackBackendApply, TheBackendLockWaitLeavesInTheSliceTheWedgeIsSetSweptA
             const int count = llrpGpuPlaybackReconRetainedOutstandingCount();
             const int calls = g_sliceCalls.load();
             llrpGpuPlaybackReconSetWedged(0);
-            const bool acquiredFirst = acquireAt >= 0 && acquireAt <= wedgeAt;
+            // r16 (pass 28 A2): a take in the wedge's own slice reads the wedge again, lets the mutex go and answers UNKNOWN
+            const bool acquiredFirst = acquireAt >= 0 && acquireAt < wedgeAt;
+            llrpGpuPlaybackReconBackendInfo_t info;
             if (acquiredFirst)
             {
                 ASSERT_EQ(acquireAt + 1, calls);
                 ASSERT_TRUE(count != LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN);
-                llrpGpuPlaybackReconBackendInfo_t info;
                 ASSERT_EQ(1, llrpGpuPlaybackReconGetBackendInfoWithin(&info, 0));   // it let the mutex go
             }
             else
             {
                 ASSERT_EQ(wedgeAt + 1, calls);
                 ASSERT_EQ((int)LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN, count);
+                ASSERT_EQ(1, llrpGpuPlaybackReconGetBackendInfoWithin(&info, 0));   // nothing kept: the refusing take let it go
             }
             ++points;
         }

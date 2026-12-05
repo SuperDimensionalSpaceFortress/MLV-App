@@ -420,6 +420,22 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         self.assertIn("if( ms > sliceMs ) ms = sliceMs;", body)
         self.assertIn("std::this_thread::sleep_for( slice );", helper)
 
+    def test_the_slice_that_takes_the_mutex_reads_the_wedge_and_every_bounded_read_leaves_on_it(self) -> None:
+        # r16 (adversary pass 28 A2 on 62bcf2f0): a waiter paused after a busy slice read "not wedged"; the GUI thread set the
+        # wedge and the probe let go before its next trylock, which then returned 1 without reading the wedge. The winning
+        # slice now reads it and lets the mutex go. A6: the two bounded raw loops (the field log's describe and the teardown
+        # drain) read only their clock deadline and could spend their whole wait on the stalled probe after the wedge.
+        code = blank_if0(blank_comments(self.source))
+        body = helper_body(self.source)
+        self.assertIn("if(llrawproc_gpu_recon_lock_slice(slice) == 0) { if(!llrpGpuPlaybackReconWedged()) return 1; "
+                      "pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); return 0; }", body)
+        self.assertNotIn("if(llrawproc_gpu_recon_lock_slice(slice) == 0) return 1;", body)
+        loops = re.findall(r"while\(pthread_mutex_trylock\(&g_llrawproc_gpu_recon_backend_mutex\) != 0\)\s*\{\s*([^\n]*)\n", code)
+        self.assertEqual(2, len(loops), loops)
+        for first in loops:
+            with self.subTest(loop=first):
+                self.assertRegex(first, r"^if\(GetTickCount64\(\) >= deadline \|\| llrpGpuPlaybackReconWedged\(\)\) return -?[01];")
+
     def test_a_timed_condition_wait_put_back_is_reported(self) -> None:
         for rel, timed in (("platform/qt/PlaybackBackend.cpp",
                             "run->done.wait_until( lock, deadline, [&run]() { return run->finished; } )"),
