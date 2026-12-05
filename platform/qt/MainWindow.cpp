@@ -36991,8 +36991,9 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                 if( avSyncResync ) noteAvSyncAction( m_avSyncResyncDecision, static_cast<int>( displayFrame ), syncAnchorMs, 0.0 );
                 // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's audio clock is this very anchor (measured once the audio
                 // thread hands it over); a resync it asked for is booked when that ticket lands (A3 on 2e678116). r5 (G7):
-                // anchor() books the resync's rate limits here, where it is applied
-                m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs );
+                // anchor() books the resync's rate limits here, where it is applied (fix iteration 1, pass 13 A1: only when this
+                // sync IS the A/V resync; a seek's request cleared avSyncResync)
+                m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );
                 if( avSyncResync )
                 {
                     settleAvSyncResyncAwait();   // A2 (2a06342c): earlier resyncs' outcomes first; a pending one stays awaited

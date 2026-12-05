@@ -249,12 +249,14 @@ class Controller
 {
 public:
     /*! The consumer applied a sync at this present: the audio now plays frameMs( \a frame ) at \a presentMs. Ends any
-     *  correction in progress (its drift was measured against the old anchor). */
-    void anchor( int frame, double presentMs )
+     *  correction in progress (its drift was measured against the old anchor). \a appliesResync (r5): the sync is the A/V
+     *  resync this controller asked for (MainWindow's avSyncResync), not a seek's or a Play's own. */
+    void anchor( int frame, double presentMs, bool appliesResync = false )
     {
         // r5 (Grok CoS G7 on 0608c720): the resync this controller asked for is booked against its rate limits HERE, where the
-        // consumer applied it; one the consumer withdrew (or a seek superseded before it was applied) books nothing
-        if( m_resyncAsked && std::isfinite( presentMs ) ) bookResync( m_resyncAskedCause, presentMs );
+        // consumer applied it; one the consumer withdrew books nothing. Fix iteration 1 (pass 13 A1 on 2c3eb453): only when the
+        // consumer says this anchor applies THAT resync (\a appliesResync): a seek that superseded it applies its own sync
+        if( appliesResync && m_resyncAsked && std::isfinite( presentMs ) ) bookResync( m_resyncAskedCause, presentMs );
         m_resyncAsked = false;
         m_anchorValid = frame >= 0 && std::isfinite( presentMs );
         m_anchorFrame = frame;

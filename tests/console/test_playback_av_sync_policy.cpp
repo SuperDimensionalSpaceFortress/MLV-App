@@ -215,7 +215,7 @@ SimResult simulate( const SimConfig &cfg )
                 // the consumer below applies it at this present (syncAndPlay) and its applied branch re-anchors
                 audioFrame = renderFrame;
                 audioMs = stamp;
-                c.anchor( renderFrame, stamp );
+                c.anchor( renderFrame, stamp, true );   // r5: the consumer applies THIS resync
                 ++out.resyncs;
                 out.resyncTimesMs.push_back( stamp );
             }
@@ -523,7 +523,7 @@ TEST( PlaybackAvSyncPolicy, R7_ResyncStormIsRateLimitedAndIneffectiveCatchUpsEsc
             {
                 resyncs.push_back( now );
                 AV_CHECK( d.cause == Cause::AudioBehind, "cause" );
-                c.anchor( audioFrame, now );   // applied; the audio lands two frames behind the picture again
+                c.anchor( audioFrame, now, true );   // applied; the audio lands two frames behind the picture again
             }
             else if( d.action == Action::Suppressed ) ++suppressed;
             else AV_CHECK( false, "present at " + fmt( now ) + " neither resynced nor was suppressed" );
@@ -1743,7 +1743,7 @@ TEST( PlaybackAvSyncPolicy, R5G7a_AWithdrawnIneffectiveResyncBooksNoRateLimit )
     applied.anchor( 0, 1000.0 );
     double ta = 1100.0;
     AV_CHECK( escalateToIneffective( applied, e, &ta ).action == Action::ResyncAudio, "the control asks" );
-    applied.anchor( 0, ta );
+    applied.anchor( 0, ta, true );
     ta += 100.0;
     const Decision refused = escalateToIneffective( applied, e, &ta );
     AV_CHECK( refused.action == Action::None && applied.ineffectiveCount() == 0, "an applied Ineffective resync holds the 4 s limit" );
@@ -1777,7 +1777,7 @@ TEST( PlaybackAvSyncPolicy, R5G7b_WithdrawnResyncsLeaveTheLapRepairUnsuppressed 
     {
         const Decision d = applied.onPresent( e, appliedShown[i], appliedShown[i], at[i], fps );
         AV_CHECK( d.action == Action::ResyncAudio, "applied " + fmt( i ) + " drift=" + fmt( d.driftMs ) );
-        applied.anchor( appliedShown[i], at[i] );
+        applied.anchor( appliedShown[i], at[i], true );
     }
     AV_CHECK( applied.onPresent( e, 3, 3.0, 2400.0, fps ).action == Action::Suppressed, "applied resyncs still rate limit" );
     // MainWindow logs action=resync_audio where it is applied (the consumer), and a withdrawn or memo-refused one as suppressed
