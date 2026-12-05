@@ -6540,6 +6540,22 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                      "[AttrCudaWin32.ProcessPinNative5]::PrivilegeNames([Func[bool]]$pinBudgetSpent)"):
             self.assertIn(call, code)
 
+    def test_pin_r11_pass17_a1_every_token_helper_native_call_follows_a_spent_check(self) -> None:
+        """r11 (adversary pass 17 A1 on bfeb6c69, introduced, major): AdminMember read its spent check, then allocated the SID buffer and called CreateWellKnownSid with no check between, so
+        an allocation that crossed the bound still started the call. Property over every native call of the token helpers (OwnToken, UserSid, AdminMember): the statement right before it
+        is a spent check (releases in finally blocks are not reads)."""
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        start = text.index("'private static IntPtr OwnToken(Func<bool> spent) {',")
+        end = text.index("'public static string[] PrivilegeNames(Func<bool> spent) {',")
+        lines = [ln.strip() for ln in text[start:end].splitlines() if ln.strip()]
+        calls = ("OpenProcessToken(", "GetTokenInformation(", "ConvertSidToStringSidW(", "CreateWellKnownSid(", "CheckTokenMembership(")
+        seen = 0
+        for i, line in enumerate(lines):
+            if any(c in line for c in calls):
+                seen += 1
+                self.assertIn("spent()", lines[i - 1], f"the statement before {line!r} is a spent check (was {lines[i - 1]!r})")
+        self.assertEqual(seen, 6, f"every native read of the token helpers is checked: {seen}")
+
     def test_pin_r11_a4_sibling_the_snapshot_budget_is_taken_as_given(self) -> None:
         """r11 (adversary pass 15 advisory A4 siblings on 5f2be8bb): Get-AttrCudaProcessTreeSnapshot declared -BudgetMs [double] as well, so an explicit $null bound to 0.0 and the
         listing ran unbounded. It is taken as given, like the opener's: an explicit $null is spent and the listing is not taken (no baseline). Control: a numeric zero lists."""
