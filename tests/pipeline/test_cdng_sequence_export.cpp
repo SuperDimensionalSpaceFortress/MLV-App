@@ -1917,6 +1917,56 @@ TEST(CdngSequenceExport, AnInPlaceReExportBeforeATokenedFinalIsRemovedStands)
     ASSERT_EQ(std::string(other), replaceTestBytes(freshPath));
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
+
+/* r13 (adversary 433136df A1): a failed frame's partial is removed (dngCommitPartial with write_failed 1), and right
+ * after dng_name_identity shows the partial's name to be this file another process moves this file to
+ * "<partial>.moved-away" and puts its own file under the partial's name (seam stage 32, the input of the finding; the
+ * Windows row ACleanupNeverRemovesAFileSwappedOntoTheNameAfterItsCheck covers the handle form). RED at 433136df: POSIX
+ * removed the name by its spelling (remove(path)) and deleted the other process's file. Now the name is moved onto the
+ * writer's private name and checked there: the other file is never removed and stands under the partial's name. */
+static void replaceTestSwappedCleanup(int stage)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QByteArray freshName = QFile::encodeName(QDir(dir.path()).filePath(QStringLiteral("A_000000.dng")));
+    char *partial = nullptr;
+    FILE *f = dngOpenPartial(freshName.constData(), &partial);
+    ASSERT_TRUE(f != nullptr);
+    const QString partialPath = QFile::decodeName(partial);
+    const QString movedAway = partialPath + QStringLiteral(".moved-away");
+    fputs("draft", f);
+    dngSetReplaceFailureForTesting(stage);
+    ASSERT_EQ(1, dngCommitPartial(f, partial, freshName.constData(), 1));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    /* the other process's file is whole under the partial's name; this writer's file is where that process moved it */
+    ASSERT_EQ(std::string("other writer's final"), replaceTestBytes(partialPath));
+    ASSERT_EQ(std::string("draft"), replaceTestBytes(movedAway));
+    /* nothing else: no private name of this writer's is left (the partial's name, held by the other file, is the one) */
+    ASSERT_EQ(1, replaceTestPartials(dir.path()));
+    ASSERT_TRUE(!QFileInfo::exists(freshName));
+}
+
+TEST(CdngSequenceExport, APosixCleanupNeverRemovesAFileSwappedOntoTheNameAfterItsCheck)
+{
+    replaceTestSwappedCleanup(32);
+}
+
+/* r13 (A1, the moment the finding names): seam stage 45: the swap happens after the pin is shown to be this file, right
+ * before the move, so the move takes the other process's file onto the writer's private name. RED at 433136df: no such
+ * moment existed and the hook was never called (the removal deleted the partial: 0 calls). Now the moved file is shown
+ * not to be this one and is given the partial's name back with no replace. */
+TEST(CdngSequenceExport, AFileSwappedOntoTheNameRightBeforeItIsMovedAsideIsPutBack)
+{
+    replaceTestSwappedCleanup(45);
+}
+
+/* r13 (A1): seam stage 46: as 45 on a system without an atomic no-replace rename: the private name is reserved O_EXCL
+ * and the rename replaces only that reservation; the other file is put back by a hard link and the private name goes. */
+TEST(CdngSequenceExport, AFileSwappedOntoTheNameIsPutBackWithoutANoReplaceRename)
+{
+    replaceTestSwappedCleanup(46);
+}
 #endif
 
 #ifdef Q_OS_WIN

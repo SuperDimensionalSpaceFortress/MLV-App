@@ -4454,9 +4454,10 @@ static int dng_name_identity(const char * path, unsigned long long * id_volume, 
  * still names that file, at most 8 tries. Returns 0 when `path` no longer names that file (removed, absent, or by now
  * another file's name, which is never removed), 1 when it still does or that cannot be told.
  * r3 (adversary 7c02dc03 A1): the name is asked BEFORE every removal, so a file another process put under the name
- * (after moving this one away) is never removed. One gap stays: a swap between that check and the unlink, which POSIX
- * offers no call to close (there is no unlink-if-this-file); it needs a same-user process renaming this writer's own
- * tokened name at that instant.
+ * (after moving this one away) is never removed. r13 (adversary 433136df A1): the gap that stayed (a swap between that
+ * check and the unlink; POSIX has no unlink-if-this-file) is closed: the name is moved onto this writer's own private
+ * name first and the file is checked and removed there (dng_remove_name_by_moving_aside), and any other file is given
+ * the name back. What stays is a same-user process renaming this writer's own fresh private name at that instant.
  * r7 (adversary 2c37cbc5 A3): Windows closes that gap. The name is opened with DELETE access and without delete sharing,
  * the identity is read on that handle, and the name is removed through it: while the handle is open no other process can
  * rename or delete the file, so the name removed is the name checked. r9 (HUB RULING 2026-12-04T18:14:28Z, G7): the
@@ -4532,6 +4533,135 @@ static int dng_rename_handle_back_w(HANDLE h, const wchar_t * to_w)
                                                (DWORD)(sizeof(FILE_RENAME_INFO) + name_bytes));
     free(rename_info);
     return ok ? 0 : 1;
+}
+#else
+/* DNG-PUBLISH-RACE-HARDEN-1 r13 (adversary 433136df A1): a descriptor that pins the file under `path` now (never through
+ * a symbolic link, never waiting on a FIFO; Linux O_PATH opens nothing of the file itself), so its number can be read
+ * again after this writer's own rename (r5, fable B1: some file systems number a file by its directory slot). -1 when
+ * none can be had. */
+#if defined(O_PATH) && defined(O_NOFOLLOW)
+#define DNG_PIN_FLAGS (O_PATH | O_NOFOLLOW)
+#else
+#define DNG_PIN_FLAGS DNG_OPEN_COMPARE_FLAGS
+#endif
+static int dng_pin_name(const char * path)
+{
+    const int fd = open(path, DNG_PIN_FLAGS);
+    if(fd >= 0 || errno != ENAMETOOLONG) return fd;
+    int dirfd = -1;
+    const char * leaf = NULL;
+    if(dng_open_dir_of(path, &dirfd, &leaf)) return -1;
+    const int at_fd = openat(dirfd, leaf, DNG_PIN_FLAGS);
+    dng_close_dir(dirfd);
+    return at_fd;
+}
+
+/* r13 (A1): gives the file under this writer's own name `aside` the name `path` back, never replacing a file under
+ * `path`: the atomic no-replace rename, or where the system has none a hard link (the private name then goes). 0 done,
+ * 1 not (the file stays whole under `aside`). */
+static int dng_put_name_back(const char * aside, const char * path)
+{
+    const int renamed = dng_replace_failure_stage == 46 ? 3 /* test seam: no atomic no-replace rename */
+                                                        : dng_rename_noreplace(aside, path);
+    if(renamed == 0) return 0;
+    if(renamed != 3) return 1;
+    int linked = link(aside, path);
+    if(linked != 0 && errno == ENAMETOOLONG)
+    {
+        int dirfd = -1;
+        const char * aside_leaf = NULL;
+        if(dng_open_dir_of(aside, &dirfd, &aside_leaf)) return 1;
+        const char * path_slash = strrchr(path, '/');
+        const char * path_leaf = path_slash ? path_slash + 1 : path;
+        if((size_t)(aside_leaf - aside) == (size_t)(path_leaf - path) && strncmp(aside, path, (size_t)(path_leaf - path)) == 0)
+            linked = linkat(dirfd, aside_leaf, dirfd, path_leaf, 0);
+        dng_close_dir(dirfd);
+    }
+    if(linked != 0) return 1;
+    (void)dng_remove_partial(aside); /* the file keeps `path`; only this writer's own private name goes */
+    return 0;
+}
+
+/* r13 (adversary 433136df A1): POSIX has no removal by descriptor, so a name removed by its spelling after an identity
+ * check could have been given to another process's file in between (this file moved away, a new file put under the
+ * name), and remove() then deleted that file. Now the name is first moved, by one atomic rename, onto a fresh name of
+ * this writer's own (dngPartialFilenameFor with this pid and a new n), and the file is checked THERE: whatever the rename
+ * took is under a name no other writer makes or removes, so only this file is ever removed. Any other file (or one that
+ * cannot be told) is given the name `path` back, never replacing a name, and the caller asks the name again.
+ * The move is the atomic no-replace rename onto an unused name (it needs no new inode, so a full inode table does not
+ * stop it); where the system has none, the fresh name is first reserved O_EXCL (as dng_copy_into_existing_final's aside)
+ * and the rename replaces only that empty reservation of this writer's. The pin (dng_pin_name) must be this file before
+ * the move, and its number is read again after it.
+ * Returns 0 removed; 1 not removed and nothing of this file left under another name (`path` did not name it when taken,
+ * and was put back; or the move could not be made): ask the name again; 2 not removed, and the taken file may be left
+ * under this writer's private name (the put back failed): stop, never shown gone. */
+static int dng_remove_name_by_moving_aside(const char * path, unsigned long long id_volume, unsigned long long id_file)
+{
+    const int pin = dng_pin_name(path);
+    if(pin >= 0)
+    {
+        unsigned long long pin_volume = 0, pin_file = 0;
+        const int pin_id = dng_fd_identity(pin, &pin_volume, &pin_file);
+        if(pin_id != 0 || pin_volume != id_volume || pin_file != id_file)
+        {
+            close(pin);
+            return 1; /* another file is under the name by now (or it cannot be told): asked again, nothing moved */
+        }
+    }
+    const size_t aside_bytes = dngPartialFilenameBytes(path);
+    char * aside = (char*)malloc(aside_bytes);
+    if(!aside)
+    {
+        if(pin >= 0) close(pin);
+        return 1;
+    }
+    int moved = 0;
+    for(int attempt = 0; attempt < 16 && !moved; attempt++)
+    {
+        const unsigned long n = (unsigned long)__sync_add_and_fetch(&dng_partial_counter, 1);
+        if(dngPartialFilenameFor(path, (unsigned long)getpid(), n, aside, aside_bytes)) break;
+        if((dng_replace_failure_stage == 45 || dng_replace_failure_stage == 46) && attempt == 0)
+            dng_seam_add_name(path, path); /* test seam: another process swaps its file onto the name, before the move */
+        const int renamed = dng_replace_failure_stage == 46 ? 3 /* test seam: no atomic no-replace rename */
+                                                            : dng_rename_noreplace(path, aside);
+        if(renamed == 0) moved = 1;
+        else if(renamed == 1) continue; /* the fresh name is taken: another n */
+        else if(renamed == 3)
+        {
+            const int reserve_fd = dng_open_partial_fd(aside, 0600);
+            if(reserve_fd < 0)
+            {
+                if(errno == EEXIST) continue;
+                break;
+            }
+            unsigned long long reserve_volume = 0, reserve_file = 0;
+            const int have_reserve_id = dng_fd_identity(reserve_fd, &reserve_volume, &reserve_file) == 0;
+            close(reserve_fd); /* r5 (opus key3 H1): an SMB server refuses a rename over a file open there */
+            if(have_reserve_id && dng_name_is_file(aside, reserve_volume, reserve_file) && dng_rename_partial(path, aside) == 0)
+                moved = 1;
+            else
+            {
+                (void)dng_remove_partial(aside); /* this writer's own empty reservation */
+                break;
+            }
+        }
+        else break;
+    }
+    int ret = 1;
+    if(moved)
+    {
+        if(pin >= 0) dng_refresh_identity(pin, &id_volume, &id_file);
+        unsigned long long moved_volume = 0, moved_file = 0;
+        const int moved_id = dng_name_identity(aside, &moved_volume, &moved_file);
+        if(moved_id == 0 && moved_volume == id_volume && moved_file == id_file && dng_remove_partial(aside) == 0)
+            ret = 0;
+        else
+            /* another process's file, one that cannot be told, or this file whose removal failed: back under `path` */
+            ret = dng_put_name_back(aside, path) == 0 ? 1 : 2;
+    }
+    if(pin >= 0) close(pin);
+    free(aside);
+    return ret;
 }
 #endif
 
@@ -4636,11 +4766,14 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
         int removed;
         if(dng_replace_failure_stage == 16 || dng_replace_failure_stage == 25 || dng_replace_failure_stage == 40)
         {
-            removed = -1; /* test seam: every removal of a name of this file fails without effect */
+            removed = 1; /* test seam: every removal of a name of this file fails without effect */
             errno = EIO;
         }
-        else removed = dng_remove_partial(path);
+        /* r13 (adversary 433136df A1): never remove(path) by its spelling after the check above: the name is moved onto
+         * this writer's own private name first and the file is checked there (dng_remove_name_by_moving_aside) */
+        else removed = dng_remove_name_by_moving_aside(path, id_volume, id_file);
         if(removed == 0) return 0;
+        if(removed == 2) return 1; /* the taken file may be under the private name: never shown gone */
     }
     return 1;
 #endif

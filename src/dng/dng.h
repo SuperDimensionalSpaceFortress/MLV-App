@@ -309,9 +309,13 @@ int dngPublishedFinalProofOutcome(int number_same, int bytes_same, int attrs_sam
  * cannot be cut off (as 39).
  * r12 (adversary 6f85d955 A1): 43 = as 37, and the volume grants no flock (EOPNOTSUPP). 44 = as 37 (hard links), the
  * token cannot be cut off (as 39), and right before the tokened final's name is removed another writer re-exports that
- * final in place (as 41). */
+ * final in place (as 41).
+ * r13 (adversary 433136df A1, POSIX only): 45 = a checked removal of a name: after the pin is shown to be this file and
+ * right before the name is moved onto the writer's private name, another process moves this file away and puts its own
+ * file under the name (the hook form of 32). 46 = as 45, and the system has no atomic no-replace rename (the private
+ * name is reserved O_EXCL and the rename replaces only that reservation). */
 void dngSetReplaceFailureForTesting(int stage);
-/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24, 27, 29 to 34, 38 and 41 above the commit calls this hook with the
+/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24, 27, 29 to 34, 38, 41, 44, 45 and 46 above the commit calls this hook with the
  * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the
  * moment another writer could create a new file named new_name). The writer itself never adds a name: the test's hook
  * does (in test code, which the product build never compiles). NULL (the default) = nothing is added, so the stage then
