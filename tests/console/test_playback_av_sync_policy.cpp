@@ -1872,6 +1872,205 @@ TEST( PlaybackAvSyncPolicy, R5P14A1_AResyncWhoseTicketFailedBooksNothing )
     AV_CHECK( settle.contains( QStringLiteral( "m_avSync.bookLandedResync(" ) ), "booked where its ticket lands" );
 }
 
+namespace
+{
+/* R6G8 probes. Each runs on a COPY of the controller (no side effect on the row's state) over a time grid and returns the first
+ * time the controller asks for the resync, or +infinity when it never does inside [fromMs, toMs]. */
+double firstAudioBehindResyncMs( const Controller &c, double fromMs, double toMs )
+{
+    const Eligibility e = allEligible();
+    for( double t = fromMs; t <= toMs; t += 10.0 )
+    {
+        Controller probe = c;
+        if( !probe.anchorValid() ) return -1.0;
+        // ten frames (400 ms at 25 fps) ahead of where the audio is: an AudioBehind drift
+        const int frame = probe.anchorFrame() + static_cast<int>( std::floor( ( t - probe.anchorMs() ) / 40.0 ) ) + 10;
+        const Decision d = probe.onPresent( e, frame, frame, t, 25.0 );
+        if( d.action == Action::ResyncAudio ) return t;
+    }
+    return std::numeric_limits<double>::infinity();
+}
+
+/* The picture stays on frame 0 (anchor frame 0): from \a s, a tick every 200 ms asks a catch-up that never lands and the present
+ * 200 ms later counts it; the first present that asks an Ineffective resync. */
+double firstIneffectiveResyncMs( const Controller &c, double fromMs, double toMs )
+{
+    const Eligibility e = allEligible();
+    for( double s = fromMs; s <= toMs; s += 50.0 )
+    {
+        Controller probe = c;
+        double t = s;
+        for( int i = 0; i < playback_av_sync::kMaxIneffectiveCatchUps; ++i )
+        {
+            probe.onTick( e, 0.0, t, 25.0 );
+            probe.takeCatchUpFrames();
+            probe.noteCatchUpApplied( 2.5, t );
+            t += 200.0;
+            const Decision d = probe.onPresent( e, 0, 0.0, t, 25.0 );
+            if( d.action == Action::ResyncAudio && d.cause == Cause::Ineffective ) return t;
+        }
+    }
+    return std::numeric_limits<double>::infinity();
+}
+
+enum class ResyncOrder { Applied, Landed, Failed, SupersededBySeek, Withdrawn, BarrierTimedOut, Stopped };
+
+const char *resyncOrderName( ResyncOrder o )
+{
+    switch( o )
+    {
+    case ResyncOrder::Applied: return "applied (still in flight)";
+    case ResyncOrder::Landed: return "landed";
+    case ResyncOrder::Failed: return "failed (NotLanded)";
+    case ResyncOrder::SupersededBySeek: return "superseded by a seek";
+    case ResyncOrder::Withdrawn: return "withdrawn";
+    case ResyncOrder::BarrierTimedOut: return "barrier timed out";
+    case ResyncOrder::Stopped: return "stopped (clearAnchor)";
+    }
+    return "?";
+}
+
+/* What MainWindow does at \a s for each order, on the resync booked at its apply as \a token (0: never applied). Every refund is
+ * driven twice and every refunded one is then landed late: a refund happens exactly once and never re-books. */
+void driveResyncOrder( Controller &c, ResyncOrder o, std::uint64_t token, double s, int reanchorFrame )
+{
+    switch( o )
+    {
+    case ResyncOrder::Applied: break;                                                   // its ticket is still pending
+    case ResyncOrder::Landed: c.landResync( token, s ); break;                          // the settle saw it land at s
+    case ResyncOrder::Failed: c.refundResync( token ); c.refundResync( token ); c.landResync( token, s ); break;
+    case ResyncOrder::SupersededBySeek:                                                 // the seek's ordinary sync, applied at s
+        c.anchor( reanchorFrame, s );
+        c.refundPendingResyncs();
+        c.refundPendingResyncs();
+        c.landResync( token, s );
+        break;
+    case ResyncOrder::Withdrawn: break;                                                 // never applied: no anchor, no booking
+    case ResyncOrder::BarrierTimedOut: c.refundResync( token ); c.refundResync( token ); c.landResync( token, s ); break;
+    case ResyncOrder::Stopped:                                                          // the audio stopped; a fresh Play anchors
+        c.clearAnchor();
+        c.landResync( token, s );
+        c.refundResync( token );
+        c.anchor( reanchorFrame, s );
+        break;
+    }
+}
+}
+
+/* R6G8 (r6, Grok CoS G8 comment 7440605720; adversary pass 15 A1 on d87805ff; HUB RULING 2026-12-05T15:4xZ): ONE table-driven row
+ * over every order of {applied, landed, failed, superseded by a seek, withdrawn, barrier timed out, stopped/clearAnchor} against all
+ * three rate limits (the 500 ms interval, the storm ring of 3 in 2 s, the 4 s Ineffective limit), asserting for each order when the
+ * next ResyncAudio is first allowed. The time base: a resync is booked at its APPLY; while its ticket is in flight it holds every
+ * limit at the present time (no resync can be asked until it settles); once its own ticket LANDS it is re-stamped to the landing
+ * (pass 15 A1: posted at 1100, landed at 3000, the next one waits until 3500, not 1600); a failed, superseded, barrier-timed-out or
+ * stopped one is refunded exactly once; a withdrawn one was never applied and never booked.
+ *  - interval: AudioBehind applied at 1100, the order at 3000.   landed: 3500; in flight: never; otherwise: 3000.
+ *  - storm:    landed resyncs at 1100 and 1600, the third applied at 2100, the order at 2400.
+ *              landed: 3100 (1100 leaves the 2 s window); in flight: never; otherwise: 2400.
+ *  - Ineffective: escalated and applied at 1700, the order at 2000.   landed: 6000 (4 s from the landing); in flight: never;
+ *              withdrawn: 2200 (its count of 3 stands: the next present asks); otherwise: 2600 (three fresh catch-ups). */
+TEST( PlaybackAvSyncPolicy, R6G8_EveryResyncOrderAgainstEveryRateLimit )
+{
+    const double fps = 25.0;
+    const double inf = std::numeric_limits<double>::infinity();
+    const Eligibility e = allEligible();
+    const ResyncOrder orders[] = { ResyncOrder::Applied, ResyncOrder::Landed, ResyncOrder::Failed, ResyncOrder::SupersededBySeek,
+                                   ResyncOrder::Withdrawn, ResyncOrder::BarrierTimedOut, ResyncOrder::Stopped };
+    struct Expect { ResyncOrder order; double interval; double storm; double ineffective; };
+    const Expect table[] = {
+        { ResyncOrder::Applied,          inf,    inf,    inf },
+        { ResyncOrder::Landed,           3500.0, 3100.0, 6000.0 },
+        { ResyncOrder::Failed,           3000.0, 2400.0, 2600.0 },
+        { ResyncOrder::SupersededBySeek, 3000.0, 2400.0, 2600.0 },
+        { ResyncOrder::Withdrawn,        3000.0, 2400.0, 2200.0 },
+        { ResyncOrder::BarrierTimedOut,  3000.0, 2400.0, 2600.0 },
+        { ResyncOrder::Stopped,          3000.0, 2400.0, 2600.0 },
+    };
+    AV_CHECK( sizeof( table ) / sizeof( table[0] ) == sizeof( orders ) / sizeof( orders[0] ), "every order has its row" );
+    for( const Expect &row : table )
+    {
+        const std::string name = resyncOrderName( row.order );
+        const bool applied = row.order != ResyncOrder::Withdrawn;
+        {   // the 500 ms interval
+            Controller c;
+            c.anchor( 50, 1000.0 );
+            const Decision d = c.onPresent( e, 60, 60.0, 1100.0, fps );
+            AV_CHECK( d.action == Action::ResyncAudio && d.cause == Cause::AudioBehind, name + " interval: asked" );
+            std::uint64_t token = 0;
+            if( applied )
+            {
+                c.anchor( 60, 1100.0 );
+                token = c.bookAppliedResync( d.cause, 1100.0 );
+                AV_CHECK( token != 0, name + " interval: booked at its apply" );
+                AV_CHECK( firstAudioBehindResyncMs( c, 1100.0, 1590.0 ) == inf, name + " interval: held from the apply" );
+            }
+            driveResyncOrder( c, row.order, token, 3000.0, 100 );
+            const double got = firstAudioBehindResyncMs( c, 3000.0, 9000.0 );
+            AV_CHECK( got == row.interval, name + " interval: first allowed at " + fmt( got ) + ", expected " + fmt( row.interval ) );
+        }
+        {   // the storm ring: three in 2 s
+            Controller c;
+            c.anchor( 50, 1000.0 );
+            const double at[3] = { 1100.0, 1600.0, 2100.0 };
+            std::uint64_t token = 0;
+            for( int i = 0; i < 3; ++i )
+            {
+                const int frame = c.anchorFrame() + static_cast<int>( std::floor( ( at[i] - c.anchorMs() ) / 40.0 ) ) + 10;
+                const Decision d = c.onPresent( e, frame, frame, at[i], fps );
+                AV_CHECK( d.action == Action::ResyncAudio, name + " storm: asked " + fmt( at[i] ) );
+                if( i == 2 && !applied ) break;
+                c.anchor( frame, at[i] );
+                token = c.bookAppliedResync( d.cause, at[i] );
+                if( i < 2 ) c.landResync( token, at[i] );
+            }
+            driveResyncOrder( c, row.order, token, 2400.0, 200 );
+            const double got = firstAudioBehindResyncMs( c, 2400.0, 9000.0 );
+            AV_CHECK( got == row.storm, name + " storm: first allowed at " + fmt( got ) + ", expected " + fmt( row.storm ) );
+        }
+        {   // the 4 s Ineffective limit
+            Controller c;
+            c.anchor( 0, 1000.0 );
+            double t = 1100.0;
+            const Decision d = escalateToIneffective( c, e, &t );
+            AV_CHECK( d.action == Action::ResyncAudio && d.cause == Cause::Ineffective && t == 1700.0, name + " ineffective: asked" );
+            std::uint64_t token = 0;
+            if( applied )
+            {
+                c.anchor( 0, 1700.0 );
+                token = c.bookAppliedResync( d.cause, 1700.0 );
+            }
+            driveResyncOrder( c, row.order, token, 2000.0, 0 );
+            const double got = firstIneffectiveResyncMs( c, 2000.0, 9000.0 );
+            AV_CHECK( got == row.ineffective, name + " ineffective: first allowed at " + fmt( got ) + ", expected " + fmt( row.ineffective ) );
+        }
+    }
+    // the pass 15 A1 input itself: posted at 1000, landed at 3000: a genuine AudioBehind at 3100 is Suppressed (3500 is the first)
+    Controller p15;
+    p15.anchor( 50, 900.0 );
+    AV_CHECK( p15.onPresent( e, 60, 60.0, 1000.0, fps ).action == Action::ResyncAudio, "p15: asked" );
+    p15.anchor( 60, 1000.0 );
+    p15.landResync( p15.bookAppliedResync( Cause::AudioBehind, 1000.0 ), 3000.0 );
+    AV_CHECK( p15.onPresent( e, 115, 115.0, 3100.0, fps ).action == Action::Suppressed, "p15: 100 ms after the landing" );
+    AV_CHECK( firstAudioBehindResyncMs( p15, 3000.0, 9000.0 ) == 3500.0, "p15: from the landing" );
+    // MainWindow drives every order at exactly one site each (the per-site mutation check deletes each line and runs this row)
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( settle.contains( QStringLiteral( "m_avSync.landResync( booking->token, mlv_stage_timing_now() * 1000.0 );" ) ), "landed: re-stamped at the settle" );
+    AV_CHECK( settle.contains( QStringLiteral( "else m_avSync.refundResync( booking->token );" ) ), "failed: refunded at the settle" );
+    AV_CHECK( source.contains( QStringLiteral( "m_avSyncResyncAwaitBookings.push_back( { m_avSyncResyncAwaitTickets.back(), m_avSync.bookAppliedResync( m_avSyncResyncCause, syncAnchorMs ) } );" ) ),
+              "applied: booked at the apply" );
+    AV_CHECK( source.contains( QStringLiteral( "else m_avSync.refundPendingResyncs();" ) ), "superseded: a seek's sync refunds the one in flight" );
+    AV_CHECK( source.contains( QStringLiteral( "if( avSyncBarrierPassed ) settleAvSyncResyncAwait();\n    else refundAvSyncResyncBookings();" ) ),
+              "barrier timed out: refunded" );
+    const QString abandon = bodyBetween( source, QStringLiteral( "void MainWindow::abandonAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( abandon.contains( QStringLiteral( "refundAvSyncResyncBookings();" ) ), "abandoned at a Play start: refunded" );
+    const QString refund = bodyBetween( source, QStringLiteral( "void MainWindow::refundAvSyncResyncBookings( void )" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( refund.contains( QStringLiteral( "m_avSync.refundResync( booking.token );" ) ) && refund.contains( QStringLiteral( "m_avSyncResyncAwaitBookings.clear();" ) ),
+              "each booking refunded once, then dropped" );
+    const QString forget = bodyBetween( source, QStringLiteral( "void MainWindow::forgetAppliedPlaybackAudioSync( void )" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( forget.contains( QStringLiteral( "m_avSync.clearAnchor();" ) ), "stopped: clearAnchor drops every booking" );
+}
+
 /* R5P11A2 (r5, adversary pass 11 A2 on 489c5da4): the tick's catch-up is measured from where the tick's OWN request lands, since
  * MainWindow adds it on top of that request (withCatchUp). The adversary's input: 25 fps, anchor frame 100 at 1000 ms, landed lag
  * 60 ms, picture at 100, tick at 1500 ms with a 12.5-frame request: the audio is at 4440 ms (frame 111), behind where the request
