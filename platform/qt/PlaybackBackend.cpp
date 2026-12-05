@@ -14,7 +14,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <system_error>
@@ -39,7 +38,6 @@ std::atomic<bool> g_probeTimedOut{ false };
 struct ProbeRun
 {
     std::mutex mutex;
-    std::condition_variable done;
     bool finished = false;
     std::chrono::steady_clock::time_point finishedAt;
     int installed = -1;
@@ -108,7 +106,7 @@ Probe observeCuda( bool runProbe )
             run->finished = true;
             // r11 (adversary A1 on 115f56f4): a probe that returns after the wait leaves the session wedged. It used to clear
             // the wedge, and a late create that succeeded then let the GPU route run CUDA under the latched CPU label.
-            run->done.notify_all();
+            // r16 (pass 28 A1): the waiter polls finished on the steady clock; there is no condition to notify
         } );
     }
     catch( const std::system_error & )
@@ -120,8 +118,12 @@ Probe observeCuda( bool runProbe )
     // r14 (adversary pass 25 A1 on 471437e3): a detach that throws no longer terminates the app; the started probe runs on and
     // is waited for below like a detached one, under the same deadline.
     (void)detachOrKeep( worker, g_beforeDetachForTesting.load() );
+    // r16 (adversary pass 28 A1 on 62bcf2f0): a steady poll, never a wait_until that MinGW hands to the wall clock
+    const bool answered = steady_poll::waitSteadyPolled( [&run]() {
+        std::lock_guard<std::mutex> peek( run->mutex );
+        return run->finished;
+    }, deadline );
     std::unique_lock<std::mutex> lock( run->mutex );
-    const bool answered = run->done.wait_until( lock, deadline, [&run]() { return run->finished; } );
     // r10 adversary A4: a result published after the deadline is a timeout too, even when this thread sees it on waking
     if( !answered || run->finishedAt > deadline )
     {

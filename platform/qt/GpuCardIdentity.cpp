@@ -13,7 +13,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <system_error>
@@ -95,7 +94,6 @@ std::vector<core::GpuIdentity> enumerateNvidiaCards()
 struct Read
 {
     std::mutex mutex;
-    std::condition_variable done;
     bool finished = false;
     std::chrono::steady_clock::time_point finishedAt;
     std::vector<core::GpuIdentity> cards;
@@ -116,8 +114,7 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
             std::lock_guard<std::mutex> lock(read->mutex);
             read->cards = std::move(cards);
             read->finishedAt = std::chrono::steady_clock::now();
-            read->finished = true;
-            read->done.notify_all();
+            read->finished = true;   // r16: polled on the steady clock, nothing to notify
         });
     }
     catch (const std::system_error &)
@@ -126,9 +123,14 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
     }
     // r14 (adversary pass 25 A1 sibling on 471437e3): a detach that throws keeps the started read, never std::terminate
     (void)detachOrKeep(worker, g_beforeDetachForTesting.load());
+    // PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 28 A1 sibling on 62bcf2f0): a steady poll, never a wait_until that
+    // MinGW hands to the wall clock
+    const bool answered = steady_poll::waitSteadyPolled([&read]() {
+        std::lock_guard<std::mutex> peek(read->mutex);
+        return read->finished;
+    }, deadline);
     std::unique_lock<std::mutex> lock(read->mutex);
-    if (!read->done.wait_until(lock, deadline, [&read]() { return read->finished; }))
-        return std::vector<core::GpuIdentity>();
+    if (!answered) return std::vector<core::GpuIdentity>();
     // PLAYBACK-BACKEND-SETTING-UI-1 r10 (adversary A4 sibling on 71e67f52; e8b135b5:A3): a list published after the deadline
     // is unknown, even when this thread sees it on waking
     if (read->finishedAt > deadline) return std::vector<core::GpuIdentity>();

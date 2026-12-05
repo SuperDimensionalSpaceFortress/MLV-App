@@ -710,6 +710,129 @@ TEST(PlaybackBackendApply, AProbeThreadWhoseDetachFailsStillAnswersTheStart)
 
 namespace
 {
+// r16 (adversary pass 28 A1 on 62bcf2f0): a fake world for steady_poll::waitSteadyPolled. The steady clock and the wall clock
+// both advance only by the waiter's sleeps; the wall clock steps back by g_fakeWallStepMs once the steady clock reaches
+// g_fakeWallStepAtMs. The worker finishes at steady g_fakeFinishAtMs (negative: never).
+long long g_fakeSteadyMs = 0;
+long long g_fakeWallMs = 0;
+long long g_fakeWallStepAtMs = -1;
+long long g_fakeWallStepMs = 0;
+bool g_fakeWallStepped = false;
+long long g_fakeFinishAtMs = -1;
+long long g_fakeSleeps = 0;
+long long g_fakeLongestSleepMs = 0;
+const std::chrono::steady_clock::time_point kFakeEpoch{};
+
+std::chrono::steady_clock::time_point fakeSteadyNow()
+{
+    return kFakeEpoch + std::chrono::milliseconds(g_fakeSteadyMs);
+}
+void fakeSleep(std::chrono::milliseconds slice)
+{
+    g_fakeSteadyMs += slice.count();
+    g_fakeWallMs += slice.count();
+    ++g_fakeSleeps;
+    if (slice.count() > g_fakeLongestSleepMs) g_fakeLongestSleepMs = slice.count();
+    if (!g_fakeWallStepped && g_fakeWallStepAtMs >= 0 && g_fakeSteadyMs >= g_fakeWallStepAtMs)
+    {
+        g_fakeWallMs -= g_fakeWallStepMs;
+        g_fakeWallStepped = true;
+    }
+}
+bool fakeFinished()
+{
+    return g_fakeFinishAtMs >= 0 && g_fakeSteadyMs >= g_fakeFinishAtMs;
+}
+void resetFakeWorld(long long finishAtMs, long long stepAtMs, long long stepMs)
+{
+    g_fakeSteadyMs = 0;
+    g_fakeWallMs = 1700000000000LL;
+    g_fakeWallStepAtMs = stepAtMs;
+    g_fakeWallStepMs = stepMs;
+    g_fakeWallStepped = false;
+    g_fakeFinishAtMs = finishAtMs;
+    g_fakeSleeps = 0;
+    g_fakeLongestSleepMs = 0;
+}
+// The r15 wait, as MinGW libstdc++ ran it: the steady deadline turned into a wall-clock one once, at entry, and the wait ends
+// when the wall clock reaches it. The sweep's oracle must call this one late under a step, or it proves nothing.
+bool wallConvertedWait(long long deadlineMs)
+{
+    const long long wallDeadline = g_fakeWallMs + (deadlineMs - g_fakeSteadyMs);
+    for (;;)
+    {
+        if (fakeFinished()) return true;
+        if (g_fakeWallMs >= wallDeadline) return fakeFinished();
+        fakeSleep(std::chrono::milliseconds(1));
+    }
+}
+} // namespace
+
+// r16 (adversary pass 28 A1 on 62bcf2f0, TIMING_SWEEP): every timing input of the bounded wait, on a fake clock. The deadline
+// is swept 0..1000 ms in 25 ms steps against a worker that finishes at once, at 500, 680 or 750 ms, or never, for slices of 1, 2
+// and 10 ms, with and without a 60 s wall clock step back 1 ms after entry. The wait answers exactly when the worker finished by
+// the deadline, returns within one slice of the finish and never after the deadline, sleeps at most one slice at a time, and its
+// sleep count on a worker that never finishes is ceil(deadline / slice) (the scaling pin: n, 2n, 4n). The wall step changes
+// nothing. The same sweep run on the r15 wall-converted wait is late by the step: the oracle sees the defect A1 named.
+TEST(PlaybackBackendApply, TheBoundedWaitFollowsTheSteadyClockAcrossEveryDeadlineFinishSliceAndWallStep)
+{
+    const long long finishes[] = {0, 500, 680, 750, -1};
+    const int slices[] = {1, 2, 10};
+    const long long stepMs = 60000;
+    int points = 0;
+    for (long long deadline = 0; deadline <= 1000; deadline += 25)
+    {
+        for (const long long finishAt : finishes)
+        {
+            for (const int slice : slices)
+            {
+                for (int stepped = 0; stepped <= 1; ++stepped)
+                {
+                    resetFakeWorld(finishAt, stepped ? 1 : -1, stepMs);
+                    const bool answered = steady_poll::waitSteadyPolled(fakeFinished, kFakeEpoch + std::chrono::milliseconds(deadline),
+                                                                        slice, fakeSteadyNow, fakeSleep);
+                    const bool inTime = finishAt >= 0 && finishAt <= deadline;
+                    ASSERT_EQ(inTime, answered);
+                    ASSERT_TRUE(g_fakeSteadyMs <= deadline);                       // never past the deadline
+                    if (inTime) ASSERT_TRUE(g_fakeSteadyMs < finishAt + slice);     // within one slice of the finish
+                    else ASSERT_EQ(deadline, g_fakeSteadyMs);                       // a miss returns at the deadline
+                    ASSERT_TRUE(g_fakeLongestSleepMs <= slice);
+                    if (!inTime) ASSERT_EQ((deadline + slice - 1) / slice, g_fakeSleeps);
+                    ++points;
+                }
+            }
+        }
+    }
+    ASSERT_EQ(41 * 5 * 3 * 2, points);
+    // the scaling pin, as ratios: a worker that never finishes costs ceil(D / slice) sleeps at D = n, 2n and 4n
+    for (const int slice : slices)
+    {
+        long long sleepsAt[3] = {0, 0, 0};
+        for (int k = 0; k < 3; ++k)
+        {
+            resetFakeWorld(-1, -1, 0);
+            (void)steady_poll::waitSteadyPolled(fakeFinished, kFakeEpoch + std::chrono::milliseconds(200LL << k), slice, fakeSteadyNow,
+                                                fakeSleep);
+            sleepsAt[k] = g_fakeSleeps;
+        }
+        ASSERT_EQ(2 * sleepsAt[0], sleepsAt[1]);
+        ASSERT_EQ(2 * sleepsAt[1], sleepsAt[2]);
+    }
+    // the oracle sees the r15 defect: the wall-converted wait, a never-finishing worker and the 60 s step, returns 60 s late
+    for (long long deadline = 25; deadline <= 1000; deadline += 25)
+    {
+        resetFakeWorld(-1, 1, stepMs);
+        ASSERT_FALSE(wallConvertedWait(deadline));
+        ASSERT_EQ(deadline + stepMs, g_fakeSteadyMs);
+        resetFakeWorld(-1, 1, stepMs);
+        ASSERT_FALSE(steady_poll::waitSteadyPolled(fakeFinished, kFakeEpoch + std::chrono::milliseconds(deadline), 1, fakeSteadyNow,
+                                                   fakeSleep));
+        ASSERT_EQ(deadline, g_fakeSteadyMs);
+    }
+}
+
+namespace
+{
 // r11 (Grok G4): holds the backend mutex on a thread of its own, as a probe stuck in create holds it, and marks the session
 // wedged, as PlaybackBackend does when that probe times out. Torn down (a failed assert included): the wedge is cleared and the
 // mutex let go, so a read a regression left waiting returns and the later tests run.
@@ -782,8 +905,11 @@ std::shared_ptr<ReadResult> readWithin(int which, int boundMs, bool *answered)
         result->done = true;
         result->cv.notify_all();
     }));   // r14 (pass 25 A1 class): a failed detach keeps the handle, never std::terminate
-    std::unique_lock<std::mutex> lock(result->m);
-    *answered = result->cv.wait_for(lock, std::chrono::milliseconds(boundMs), [&result]() { return result->done; });
+    // r16 (adversary pass 28 A1 sibling on 62bcf2f0): the bound is a steady poll, so a wall clock step neither cuts nor stretches it
+    *answered = steady_poll::waitSteadyPolled([&result]() {
+        std::lock_guard<std::mutex> peek(result->m);
+        return result->done;
+    }, std::chrono::steady_clock::now() + std::chrono::milliseconds(boundMs));
     return result;
 }
 } // namespace

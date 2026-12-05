@@ -6,6 +6,7 @@
 #ifndef DETACHEDTHREAD_H
 #define DETACHEDTHREAD_H
 
+#include <chrono>
 #include <system_error>
 #include <thread>
 
@@ -29,5 +30,42 @@ inline bool detachOrKeep( std::thread * worker, void ( *beforeDetach )( void ) =
     delete worker;
     return true;
 }
+
+/* r16 (adversary pass 28 A1 on 62bcf2f0, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the probe and card-read waits used
+ * condition_variable::wait_until on a steady_clock deadline. Under MinGW libstdc++ (no pthread_cond_clockwait) that becomes a
+ * system_clock deadline for winpthreads, so a wall clock stepped back during the wait stretched it by the step (60 s in the
+ * finding) on the window's thread, before the window existed. waitSteadyPolled never hands a deadline to anything: it reads
+ * finished() and the steady clock, and between reads sleeps a relative slice (sleep_for: nanosleep / Sleep, a duration, not a
+ * time of day), never past the deadline. It returns once finished() holds, or at the first steady read at or after the deadline
+ * with finished() read once more there. Each caller still judges a result published after its deadline as late (finishedAt).
+ * now and sleep are test seams (a fake clock); the app uses the defaults. */
+namespace steady_poll
+{
+typedef std::chrono::steady_clock::time_point ( *NowFn )( void );
+typedef void ( *SleepFn )( std::chrono::milliseconds );
+constexpr int kSliceMs = 2;
+inline std::chrono::steady_clock::time_point steadyNow( void ) { return std::chrono::steady_clock::now(); }
+inline void relativeSleep( std::chrono::milliseconds slice ) { std::this_thread::sleep_for( slice ); }
+
+template <typename Finished>
+bool waitSteadyPolled( Finished finished, std::chrono::steady_clock::time_point deadline, int sliceMs = kSliceMs,
+                       NowFn now = steadyNow, SleepFn sleep = relativeSleep )
+{
+    if( sliceMs < 1 ) sliceMs = 1;
+    for( ;; )
+    {
+        if( finished() ) return true;
+        const std::chrono::steady_clock::time_point t = now();
+        if( t >= deadline ) return finished();
+        // what is left, rounded up to whole ms, capped at one slice: the last sleep ends at the deadline, not a slice past it
+        const std::chrono::steady_clock::duration left = deadline - t;
+        long long ms = std::chrono::duration_cast<std::chrono::milliseconds>( left ).count();
+        if( std::chrono::milliseconds( ms ) < left ) ++ms;
+        if( ms > sliceMs ) ms = sliceMs;
+        if( ms < 1 ) ms = 1;
+        sleep( std::chrono::milliseconds( ms ) );
+    }
+}
+} // namespace steady_poll
 
 #endif // DETACHEDTHREAD_H

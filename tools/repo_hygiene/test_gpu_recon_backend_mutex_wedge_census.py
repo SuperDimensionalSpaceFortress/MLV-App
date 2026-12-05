@@ -288,6 +288,15 @@ def detach_seam_passed(text: str) -> bool:
     return len(seamed) == 1 and len(re.findall(r"\bdetachOrKeep\b", code)) == 1
 
 
+def bounded_wait_is_steady_polled(text: str) -> bool:
+    """r16 (adversary pass 28 A1 on 62bcf2f0): the file's bounded wait on its worker is the one steady poll, and nothing in it
+    is a timed condition wait (wait_until / wait_for), whose steady deadline MinGW libstdc++ hands to the wall clock."""
+    code = blank_if0(blank_comments(text))
+    if re.search(r"\.\s*wait_(?:until|for)\s*\(", code) or re.search(r"\bcondition_variable\b", code):
+        return False
+    return len(re.findall(r"\bsteady_poll\s*::\s*waitSteadyPolled\s*\(", code)) == 1
+
+
 class BackendMutexWedgeCensusTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -392,6 +401,43 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                                   ("returns on a kept worker", returns_early)):
                 with self.subTest(file=rel, mutant=name):
                     self.assertFalse(detach_seam_passed(mutated))
+
+    def test_each_bounded_wait_worker_is_waited_for_on_the_steady_clock_only(self) -> None:
+        # r16 (adversary pass 28 A1 on 62bcf2f0, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the probe and the card read
+        # waited with condition_variable::wait_until on a steady deadline, which MinGW libstdc++ (no pthread_cond_clockwait)
+        # turns into a wall-clock deadline: a wall clock stepped back stretched the window thread's wait by the step. The
+        # behavioral sweep is PlaybackBackendApply.TheBoundedWaitFollowsTheSteadyClockAcrossEveryDeadlineFinishSliceAndWallStep.
+        for rel in ("platform/qt/PlaybackBackend.cpp", "platform/qt/GpuCardIdentity.cpp"):
+            with self.subTest(file=rel):
+                self.assertTrue(bounded_wait_is_steady_polled((REPO_ROOT / rel).read_text(encoding="utf-8")))
+        helper = blank_if0(blank_comments((REPO_ROOT / "platform" / "qt" / "DetachedThread.h").read_text(encoding="utf-8")))
+        at = helper.index("bool waitSteadyPolled(")
+        body = helper[at: helper.index("\n}\n", at)]
+        for wall in ("wait_until", "wait_for", "system_clock", "GetSystemTime", "time(", "timedlock", "clock_gettime"):
+            with self.subTest(wall=wall):
+                self.assertNotIn(wall, body)
+        self.assertIn("if( t >= deadline ) return finished();", body)
+        self.assertIn("if( ms > sliceMs ) ms = sliceMs;", body)
+        self.assertIn("std::this_thread::sleep_for( slice );", helper)
+
+    def test_a_timed_condition_wait_put_back_is_reported(self) -> None:
+        for rel, timed in (("platform/qt/PlaybackBackend.cpp",
+                            "run->done.wait_until( lock, deadline, [&run]() { return run->finished; } )"),
+                           ("platform/qt/GpuCardIdentity.cpp",
+                            "read->done.wait_until(lock, deadline, [&read]() { return read->finished; })")):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            at = text.index("steady_poll::waitSteadyPolled(")
+            for name, mutated in (("wait_until beside the poll", text[:at] + "(void)" + timed + ";\n    " + text[at:]),
+                                  ("wait_for slices", text[:at] + "(void)" + timed.replace("wait_until", "wait_for") + ";\n    "
+                                   + text[at:]),
+                                  ("poll removed", text.replace("steady_poll::waitSteadyPolled(", "pollGone(", 1)),
+                                  ("poll only in #if 0", text.replace("steady_poll::waitSteadyPolled(",
+                                                                      "pollGone(\n#if 0\nsteady_poll::waitSteadyPolled(\n#endif\n", 1)),
+                                  ("a condition variable back", text.replace("std::mutex mutex;",
+                                                                             "std::mutex mutex;\n    std::condition_variable done;", 1))):
+                with self.subTest(file=rel, mutant=name):
+                    self.assertNotEqual(text, mutated)
+                    self.assertFalse(bounded_wait_is_steady_polled(mutated))
 
     def test_nothing_pauses_between_the_arrival_count_and_the_backend_lock(self) -> None:
         # r15 (Grok G10 on 457da1a1): see ARRIVAL_TO_LOCK_STATEMENTS
