@@ -147,6 +147,93 @@ TEST(CorruptFrameResilience, R10_TickPositions)
     ASSERT_TRUE( tickPositions( { 1 }, 10, 0 ).empty() );
 }
 
+// r6 (CoS G11 on #1007; luna advisory A1 on 0295479e, BadFramePlaybackPolicy.h tickX): frame * (widthPx - 1) wrapped
+// uint64 once the clip length passed UINT64_MAX / (widthPx - 1) frames, so a far frame landed near the left edge.
+// Differential row against an exact oracle (the same rounding, round(frame * (w - 1) / last) half up, in unsigned
+// 128-bit arithmetic): generated clip lengths (2^k - 1, 2^k, 2^k + 1 for k = 1..63, UINT64_MAX, and 256 LCG lengths
+// of every bit length) x widths {1, 2, 3, 101, 1920, 3840, 65536, INT_MAX} x frames {0, 1, last/3, last/2,
+// last/2 + 1, last - 1, last, past the end, UINT64_MAX, 8 LCG frames}. Every tick is also checked to stay in
+// 0..widthPx-1 and to be monotonic in the frame. RED on the r6 RED commit: the wrap gives thousands of mismatches.
+TEST(CorruptFrameResilience, R6_G11_TickXMatchesAnExactOracleAtEveryLength)
+{
+#if defined(__SIZEOF_INT128__)
+    using namespace BadFramePlaybackPolicy;
+    auto oracle = []( uint64_t frame, uint64_t total, int width ) -> int
+    {
+        if( width <= 1 || total <= 1 ) return 0;
+        const uint64_t last = total - 1;
+        const unsigned __int128 c = frame > last ? last : frame;
+        return (int)( ( c * (unsigned __int128)( width - 1 ) + last / 2 ) / last );
+    };
+    uint64_t lcg = 0x9E3779B97F4A7C15ull;
+    auto next = [&lcg]() -> uint64_t
+    {
+        lcg = lcg * 6364136223846793005ull + 1442695040888963407ull;
+        return lcg;
+    };
+    std::vector<uint64_t> totals = { 0, 1, 2, 3, 10, UINT64_MAX, UINT64_MAX - 1 };
+    for( int k = 1; k < 64; ++k )
+    {
+        const uint64_t p = (uint64_t)1 << k;
+        totals.push_back( p - 1 );
+        totals.push_back( p );
+        totals.push_back( p + 1 );
+    }
+    for( int n = 0; n < 256; ++n )
+    {
+        const int bits = 1 + n % 64;
+        uint64_t v = next();
+        if( bits < 64 ) v &= ( ( (uint64_t)1 << bits ) - 1 );
+        totals.push_back( v | ( (uint64_t)1 << ( bits - 1 ) ) );
+    }
+    const int widths[] = { 1, 2, 3, 101, 1920, 3840, 65536, 2147483647 };
+    uint64_t points = 0;
+    uint64_t mismatches = 0;
+    uint64_t outOfRange = 0;
+    uint64_t nonMonotonic = 0;
+    for( uint64_t total : totals )
+    {
+        const uint64_t last = total ? total - 1 : 0;
+        std::vector<uint64_t> frames = { 0, 1, last / 3, last / 2, last / 2 + 1, last ? last - 1 : 0, last, UINT64_MAX };
+        if( last < UINT64_MAX - 7 ) frames.push_back( last + 7 );
+        for( int n = 0; n < 8; ++n ) frames.push_back( last ? next() % ( last + ( last < UINT64_MAX ? 1 : 0 ) ) : 0 );
+        std::sort( frames.begin(), frames.end() );
+        for( int width : widths )
+        {
+            int prevX = -1;
+            for( uint64_t f : frames )
+            {
+                ++points;
+                const int got = tickX( f, total, width );
+                const int want = oracle( f, total, width );
+                if( got != want )
+                {
+                    if( mismatches < 5 )
+                        std::fprintf( stderr, "R6 G11 mismatch total=%llu frame=%llu width=%d got=%d want=%d\n",
+                                      (unsigned long long)total, (unsigned long long)f, width, got, want );
+                    ++mismatches;
+                }
+                if( got < 0 || ( width > 0 && got > ( width > 1 ? width - 1 : 0 ) ) ) ++outOfRange;
+                if( got < prevX ) ++nonMonotonic;
+                prevX = got;
+            }
+        }
+    }
+    std::fprintf( stderr, "R6 G11 tickX points=%llu mismatches=%llu out_of_range=%llu non_monotonic=%llu\n",
+                  (unsigned long long)points, (unsigned long long)mismatches, (unsigned long long)outOfRange,
+                  (unsigned long long)nonMonotonic );
+    ASSERT_TRUE( points > 20000 );
+    ASSERT_EQ( (uint64_t)0, mismatches );
+    ASSERT_EQ( (uint64_t)0, outOfRange );
+    ASSERT_EQ( (uint64_t)0, nonMonotonic );
+    // The far end of the longest clip is on the last pixel, its middle in the middle.
+    ASSERT_EQ( 1919, tickX( UINT64_MAX - 1, UINT64_MAX, 1920 ) );
+    ASSERT_EQ( 960, tickX( ( UINT64_MAX - 1 ) / 2, UINT64_MAX, 1920 ) );
+#else
+    std::fprintf( stderr, "R6 G11 tickX oracle needs unsigned __int128; skipped on this compiler\n" );
+#endif
+}
+
 // R10: status text, including the HUB ADDENDUM's stored-cut text.
 TEST(CorruptFrameResilience, R10_StatusText)
 {
