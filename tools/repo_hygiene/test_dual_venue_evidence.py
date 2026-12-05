@@ -20723,15 +20723,20 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
         return self.ps("$s = $env:DVE_SPEC | ConvertFrom-Json\n(Get-DvDueWakeDeliveryEvidence -Spec $s -LogText $env:DVE_LOG) | ConvertTo-Json -Compress", log, spec)
 
     # CI-FLAKE-DUEWAKE-ANCHOR-TESTS-TIMEOUT-1: a pwsh start and a module import per row made this class ~900 pwsh starts, past the fast-suites 900 s
-    # selector budget on a loaded host. Both readers are pure (no state between calls), so a table of rows reads the same in ONE invariant-culture pwsh,
-    # results in input order. The tr-TR rows keep one fresh pwsh per call (their culture must be set before the process's first reader call).
+    # selector budget on a loaded host. Both readers are pure (no state between calls), so a table of rows reads the same in ONE pwsh, results in input
+    # order. That pwsh keeps the host's default culture, as each per-row pwsh did (r1 adversary A2); the tr-TR rows keep one fresh pwsh per call (their
+    # culture must be set before the process's first reader call). An empty table is an empty answer, not a pwsh that prints nothing (r1 adversary A1).
     def wake_verdicts(self, cases: list[tuple[str, dict]]) -> list[dict]:
+        if not cases:
+            return []
         proc, out = run_pwsh_evidence_cases("Get-DvDueWakeDeliveryEvidence", [(spec, log) for log, spec in cases])
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
         self.assertEqual(len(out), len(cases), out)
         return out
 
     def selected_many(self, logs: list[str]) -> list[dict]:
+        if not logs:
+            return []
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "logs.json"
             path.write_text(json.dumps(logs), encoding="utf-8")
@@ -20746,6 +20751,11 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
     @staticmethod
     def chunks(seq: list, n: int) -> list[list]:
         return [seq[i:i + n] for i in range(0, len(seq), n)]
+
+    def test_r1_adversary_a1_an_empty_row_table_is_an_empty_answer(self) -> None:
+        # CI-FLAKE-DUEWAKE-ANCHOR-TESTS-TIMEOUT-1 r1 adversary A1, its input: selected_many([]), wake_verdicts([]), assert_every_leg_blocks([], None)
+        self.assertEqual((self.selected_many([]), self.wake_verdicts([])), ([], []))
+        self.assert_every_leg_blocks([], None)
 
     def test_r10_sol_b1_a_malformed_measured_session_id_never_selects_its_numeric_prefix(self) -> None:
         post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
