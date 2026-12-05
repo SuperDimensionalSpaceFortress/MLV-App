@@ -205,6 +205,27 @@ inline bool dropRunRestartChangesShownText( bool hadShown, qint64 hadDropped, bo
     return hadShown != armed || ( hadShown && hadDropped != 0 );
 }
 
+/*! \brief r9 (sol DC-07 on ad200690): the last value a Cut box's valueChanged handler saw. setSliders (Reset Receipt, a receipt
+ *  reapply) calls both Cut handlers directly even when the boxes keep their values, so focus alone does not prove a Cut edit.
+ *  moved() is called on EVERY handler run, signal or direct, with the box's own (clamped) value, and reports whether it moved. */
+struct CutValueSeen
+{
+    int value = 0;
+    bool moved( int now )
+    {
+        const bool changed = now != value;
+        value = now;
+        return changed;
+    }
+};
+
+/*! \brief A Cut box's valueChanged restarts the run only for the user's own edit (the box has focus; a clip load sets it without)
+ *  that moved the cut. Text typed over a box with the same number is a Cut action too: the box's textEdited hook restarts that. */
+inline bool cutBoxChangeRestartsDropRun( bool fileLoaded, bool boxHasFocus, bool cutMoved )
+{
+    return fileLoaded && boxHasFocus && cutMoved;
+}
+
 /*! \brief The count as shown: never negative, and past kDroppedCountDisplayMax "999999+" so the field's width stays bounded. */
 constexpr qint64 kDroppedCountDisplayMax = 999999;
 inline QString droppedCountText( qint64 n )

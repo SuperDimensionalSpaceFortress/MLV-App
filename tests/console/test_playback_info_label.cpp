@@ -3677,10 +3677,11 @@ TEST(PlaybackInfoLabel, DfCountR4A2ACutActionRestartsTheRun)
         ASSERT_EQ(1, static_cast<int>(body.count(restartCall)));
         ASSERT_TRUE(body.indexOf(restartCall) > body.indexOf(QStringLiteral("->setValue( ")));
     }
+    // r9 (sol DC-07): the user's own edit is focus AND a moved value; focus alone is not (DfCountR9DC07* below)
     ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)"))
-                    .contains(QStringLiteral("if( m_fileLoaded && ui->spinBoxCutIn->hasFocus() ) ") + restartCall));
+                    .contains(QStringLiteral("if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutIn->hasFocus(), cutInMoved ) ") + restartCall));
     ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::on_spinBoxCutOut_valueChanged(int arg1)"))
-                    .contains(QStringLiteral("if( m_fileLoaded && ui->spinBoxCutOut->hasFocus() ) ") + restartCall));
+                    .contains(QStringLiteral("if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutOut->hasFocus(), cutOutMoved ) ") + restartCall));
 }
 
 // r4 (adversary 4ecca9af A1): text the user types or pastes over a Cut box with the same number ("01" over 1) sends no valueChanged.
@@ -3737,4 +3738,118 @@ TEST(PlaybackInfoLabel, DfCountR6A1AClipOpenedWhilePlayingKeepsCounting)
     // the session's clear has no clip and keeps the disarming restart
     ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::deleteSession()"))
                     .contains(QStringLiteral("restartDropFrameRunCount( false );")));
+}
+
+// r9 (sol DC-07): the behaviour. One handler run = the box's (clamped) value observed on EVERY run, signal or direct, then the gate.
+namespace {
+void cutHandlerRun(playback_info_label::DropFrameRunCount &run, playback_info_label::CutValueSeen &seen, int boxValue, bool focused,
+                   bool playOn)
+{
+    const bool moved = seen.moved(boxValue);
+    if ( playback_info_label::cutBoxChangeRestartsDropRun(true, focused, moved) ) run.restart(playOn);
+}
+}
+
+TEST(PlaybackInfoLabel, DfCountR9DC07ResetReceiptWithUnchangedCutsKeepsTheCount)
+{
+    // cuts 1..3000, Play and DF on, 8 dropped; the seen values are the boxes' (start-up sync or the last handler run)
+    playback_info_label::CutValueSeen cutIn;
+    playback_info_label::CutValueSeen cutOut;
+    cutIn.value = 1;
+    cutOut.value = 3000;
+    playback_info_label::DropFrameRunCount run;
+    run.restart(true);
+    run.add(8);
+
+    // Reset Receipt, Cut In focused, no edit: setValue(1)/setValue(3000) send no signal; setSliders calls each handler directly,
+    // twice (the default receipt has Look Assist on, so setSliders runs again). The count stays 8.
+    for ( int pass = 0; pass < 2; ++pass )
+    {
+        cutHandlerRun(run, cutIn, 1, true, true);
+        cutHandlerRun(run, cutOut, 3000, false, true);
+    }
+    ASSERT_TRUE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(8), run.dropped);
+    // the same with Cut Out focused
+    for ( int pass = 0; pass < 2; ++pass )
+    {
+        cutHandlerRun(run, cutIn, 1, false, true);
+        cutHandlerRun(run, cutOut, 3000, true, true);
+    }
+    ASSERT_EQ(static_cast<qint64>(8), run.dropped);
+    playback_info_label::Facts f = ownerFacts();
+    f.dropCountKnown = run.armed;
+    f.droppedFrames = run.dropped;
+    ASSERT_QSTR_EQ(QStringLiteral("DF on (8 dropped)"), playback_info_label::dropFrameField(f, true));
+
+    // twin: the cut really changes (Cut In focused, arrow up 1 -> 2: the signal runs the handler) -> the run restarts
+    cutHandlerRun(run, cutIn, 2, true, true);
+    ASSERT_TRUE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    run.add(3);
+    // a reapply of that same cut afterwards (direct call, value 2 again) keeps the new run's count
+    cutHandlerRun(run, cutIn, 2, true, true);
+    ASSERT_EQ(static_cast<qint64>(3), run.dropped);
+    // twin through a receipt reapply that really moves Cut Out (3000 -> 2999, focused): the setValue signal restarts once,
+    // and setSliders' direct call with the same value right after does not restart again
+    run.add(5);
+    cutHandlerRun(run, cutOut, 2999, true, true);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    run.add(1);
+    cutHandlerRun(run, cutOut, 2999, true, true);
+    ASSERT_EQ(static_cast<qint64>(1), run.dropped);
+    // a moved cut without focus (a clip load, an engine repair with focus elsewhere) is not the user's Cut edit
+    cutHandlerRun(run, cutIn, 7, false, true);
+    ASSERT_EQ(static_cast<qint64>(1), run.dropped);
+    // and the seen value followed it, so a later focused direct reapply of 7 is not a move either
+    cutHandlerRun(run, cutIn, 7, true, true);
+    ASSERT_EQ(static_cast<qint64>(1), run.dropped);
+
+    // the gate itself: every input combination
+    for ( int bits = 0; bits < 8; ++bits )
+    {
+        const bool loaded = bits & 1, focused = bits & 2, moved = bits & 4;
+        ASSERT_EQ(loaded && focused && moved, playback_info_label::cutBoxChangeRestartsDropRun(loaded, focused, moved));
+    }
+}
+
+// r9 (sol CHANGES_REQUESTED on ad200690, DC-07): Reset Receipt reapplies the cuts through setSliders, which calls both Cut handlers
+// directly even when the boxes keep the same values. Cuts 1..3000, Play and DF on, 8 dropped, Remember Playback Position off, Use
+// Default Receipt off, Cut In focused with no edit, Ctrl+Alt+R: the focus-only check restarted the run and the 8 were lost. Each
+// handler now restarts only when its box's value moved since the last value it saw, so focus alone is not a Cut edit.
+TEST(PlaybackInfoLabel, DfCountR9DC07ResetReceiptWithUnchangedCutsKeepsTheCountWiring)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString restartCall = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
+    struct Box { const char *signature; const char *seen; const char *box; const char *moved; };
+    const Box boxes[] = {
+        { "void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)", "m_cutInSeen", "ui->spinBoxCutIn", "cutInMoved" },
+        { "void MainWindow::on_spinBoxCutOut_valueChanged(int arg1)", "m_cutOutSeen", "ui->spinBoxCutOut", "cutOutMoved" },
+    };
+    for ( const Box &b : boxes )
+    {
+        const QString body = functionBody(source, QString::fromLatin1(b.signature));
+        const QString box = QString::fromLatin1(b.box);
+        const QString moved = QString::fromLatin1(b.moved);
+        // the seen value is updated on every call (signal or direct), from the box itself (post-clamp), before the gate reads it
+        const QString observe = QStringLiteral("const bool %1 = %2.moved( %3->value() );").arg(moved, QString::fromLatin1(b.seen), box);
+        ASSERT_EQ(1, static_cast<int>(body.count(observe)));
+        const QString gate = QStringLiteral("if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, %1->hasFocus(), %2 ) ) ")
+                                 .arg(box, moved) + restartCall;
+        ASSERT_EQ(1, static_cast<int>(body.count(gate)));
+        ASSERT_TRUE(body.indexOf(observe) < body.indexOf(gate));
+        // the focus-only restart is gone
+        ASSERT_FALSE(body.contains(QStringLiteral("if( m_fileLoaded && %1->hasFocus() ) ").arg(box) + restartCall));
+        ASSERT_EQ(1, static_cast<int>(body.count(QStringLiteral("restartDropFrameRunCount("))));
+    }
+    // the seen values start from the boxes, so the first direct reapply after start-up is not a move
+    const int loopAt = source.indexOf(QStringLiteral("for( QSpinBox *cutBox : { ui->spinBoxCutIn, ui->spinBoxCutOut } )"));
+    ASSERT_TRUE(loopAt >= 0);
+    const QString before = source.mid(loopAt - 400, 400);
+    ASSERT_TRUE(before.contains(QStringLiteral("m_cutInSeen.value = ui->spinBoxCutIn->value();")));
+    ASSERT_TRUE(before.contains(QStringLiteral("m_cutOutSeen.value = ui->spinBoxCutOut->value();")));
+    // setSliders still reapplies the cuts through both handlers (the timecode label refresh); the gate above makes that harmless
+    const int reapplyAt = source.indexOf(QStringLiteral("ui->spinBoxCutIn->setValue( receipt->cutIn() );"));
+    ASSERT_TRUE(reapplyAt >= 0);
+    ASSERT_TRUE(source.mid(reapplyAt, 300).contains(QStringLiteral("on_spinBoxCutIn_valueChanged( receipt->cutIn() );")));
 }
