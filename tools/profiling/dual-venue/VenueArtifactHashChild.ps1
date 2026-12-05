@@ -17,12 +17,13 @@ operation starts:
 The waiter is the only judge, by the ticks; HALT is the child's own reading of the SAME integers (stallTicks, endTs), so it never contradicts the waiter.
 -ArtifactMinSec (minTicks) is checked with one counter read, the last thing before each file, lookup and open (floor = the item has a deadline: the three artifacts; the
 manifest re-read has none), as the in-process probe checks it.
-The request (-RequestB64: base64 of UTF-8 JSON) carries items [{label, name, path, sha, floor}], endTs, stallTicks and minTicks (counter ticks, integers), startDelayMs
-(-TestArtifactDelayMs) and the test-only seams chunkDelayMs, openLogPath, parkFile, parkNth, parkMs and parkLateMs (production passes 0 / '').
+The request (-RequestPath: a UTF-8 JSON file the waiter wrote before the launch and deletes after it; r8 fix 1, adversary-3652b5a4.json A6: a file, so no path length reaches
+the command line) carries items [{label, name, path, sha, floor}], endTs, stallTicks and minTicks (counter ticks, integers), startDelayMs (-TestArtifactDelayMs) and the
+test-only seams chunkDelayMs, openLogPath, parkFile, parkNth, parkMs and parkLateMs (production passes 0 / '').
 #>
-param([Parameter(Mandatory)][string]$RequestB64)
+param([Parameter(Mandatory)][string]$RequestPath)
 $ErrorActionPreference = 'Stop'
-$req = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RequestB64)) | ConvertFrom-Json
+$req = [IO.File]::ReadAllText($RequestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
 $endTs = [long]$req.endTs
 $stallTicks = [long]$req.stallTicks
 $minTicks = [long]$req.minTicks
@@ -64,6 +65,8 @@ function Log([string]$Text) { if ([string]$req.openLogPath) { [IO.File]::AppendA
 
 try {
     Say 'READY'
+    # r8 fix 1 (adversary-3652b5a4.json A9): a request with no item hashes nothing, so it can never END as a sound hash
+    if (@($req.items).Count -lt 1) { throw 'the request names no artifact to hash' }
     if ([int]$req.startDelayMs -gt 0) { [Threading.Thread]::Sleep([int]$req.startDelayMs) }
     foreach ($i in @($req.items)) {
         $tag = [string]$i.label + ':' + [string]$i.name
@@ -97,9 +100,13 @@ try {
                 try {
                     # streamed in 1 MiB reads (ComputeHash read 4 KiB at a time: one SMB round trip per 4 KiB of a large package zip); every read that returns is progress
                     $buf = [byte[]]::new(1048576)
+                    $firstRead = $true
                     while ($true) {
-                        $c = Check $i $true $false
+                        # r8 fix 1 (adversary-3652b5a4.json A4): the FIRST read of a file is its hash's start, so the floor is read by that check's one counter read too
+                        $c = Check $i $true $firstRead
+                        $firstRead = $false
                         if ($c -ceq 'halt') { Say 'HALT'; exit 0 }
+                        if ($c -ceq 'notime') { Line ('NOTIME:' + $tag); $stop = $true; break }
                         Log ([string]$i.label + ':read')
                         $n = $fs.Read($buf, 0, $buf.Length)
                         Say 'READ' ([string]$n)

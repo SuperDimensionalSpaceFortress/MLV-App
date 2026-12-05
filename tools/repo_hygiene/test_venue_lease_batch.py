@@ -7240,7 +7240,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         exists, opened = worker.index("Test-Path -LiteralPath $i.path"), worker.index("[IO.File]::Open($i.path")
         checks = [m.start() for m in re.finditer(r"-lt \$i\.minSec\) \{ 'NOTIME:'", worker)]
         self.assertEqual(len(checks), 3, "the minimum is checked before the existence check, again before the open, and again once the file is open (r10 adversary A1)")
-        self.assertTrue(checks[0] < exists < checks[1] < opened < checks[2] < worker.index("ComputeHash"), (checks, exists, opened))
+        # VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r8 fix 1 (adversary-3652b5a4.json A5): the hash streams the open file in 1 MiB reads (TransformBlock), no longer ComputeHash (4 KiB reads)
+        self.assertTrue(checks[0] < exists < checks[1] < opened < checks[2] < worker.index("TransformBlock"), (checks, exists, opened))
 
     # r9 B1 (sol r8b = opus = fable H2 = Dot): `[ValidateRange(1, 600)]` on a `[double]` has Int32 endpoints, so PowerShell validates a ROUNDED INTEGER copy of the value: 0.6 and 600.5
     # bound while the original value went on to the helper (a 0.6 s bound under the 1 s the contract names, a 600.5 s one over the 600 s cap). Double endpoints validate the value as given.

@@ -45,8 +45,8 @@ def q(value: object) -> str:
 
 # a fake child's head: its request (the waiter's), its stdout writer, and Say: one '<tick> <KIND> <payload>' line, with the tick now or the one given
 FAKE_HEAD = (
-    "param([string]$RequestB64)\n"
-    "$req = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RequestB64)) | ConvertFrom-Json\n"
+    "param([string]$RequestPath)\n"
+    "$req = [IO.File]::ReadAllText($RequestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json\n"
     "$o = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), [Text.UTF8Encoding]::new($false)); $o.NewLine = \"`n\"; $o.AutoFlush = $true\n"
     "function Say([string]$k, [string]$p = '', $t = $null) { if ($null -eq $t) { $t = [Diagnostics.Stopwatch]::GetTimestamp() }; "
     "$o.WriteLine([string]$t + ' ' + $k + $(if ($p) { ' ' + $p } else { '' })) }\n"
@@ -627,6 +627,116 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertIn("STATE=UNREACHABLE ERR=the cached artifacts could not be hashed: no time is left", out, out)
         self.assertNotIn(",exe", out, out)
 
+    # ---- r8 fix iteration 1 (pass 16, adversary-3652b5a4.json A1-A9), RED on 3652b5a4 where noted ----
+
+    GRANDCHILD = ("$g = [Diagnostics.Process]::Start([Diagnostics.ProcessStartInfo]@{ FileName = (Join-Path $PSHOME 'pwsh.exe'); "
+                  "Arguments = '-NoProfile -NonInteractive -Command Start-Sleep 60'; UseShellExecute = $false; CreateNoWindow = $true }); ")
+
+    def test_r8_p16_a1_a_root_that_exits_leaves_no_grandchild_behind(self) -> None:
+        # A1, its input: the root starts a grandchild sleeping 60 s, sends READY and exits 3; stall 1 s, end 30 s. The tree kill runs whether or not the root has exited, and
+        # is confirmed before the verdict returns: the grandchild's pid is gone. RED on 3652b5a4: the kill was skipped for an exited root (GRAND_ALIVE=True).
+        pid_file = self.case / "grandchild-a1.pid"
+        out = self.direct(self.GRANDCHILD + f"[IO.File]::WriteAllText({q(pid_file)}, [string]$g.Id); Say READY; exit 3", 1, "30", 30,
+                          tail=f"$gp = [IO.File]::ReadAllText({q(pid_file)})\n"
+                               f"'ANSWERED=' + $r.answered + ' KILLED=' + $r.killConfirmed + ' GRAND_ALIVE=' + {self.alive('$gp')} + ' ERR=' + $r.error")
+        # (the grandchild inherited the child's stdout, so no EOF comes after the root's exit: the verdict is the stall at 1 s, and the tree kill still reaches it)
+        self.assertIn("ANSWERED=False KILLED=True GRAND_ALIVE=False ERR=", out, out)
+
+    def test_r8_p16_a1_with_the_job_proof_an_orphan_of_an_exited_middle_process_is_killed_too(self) -> None:
+        # A1 with the job proof the runner loads (Initialize-VenueBoundedJobType): the root starts a MIDDLE pwsh that starts a grandchild and exits, then the root says
+        # READY and goes silent. The grandchild's parent is dead, so no parent chain reaches it; it is in the root's job, and the job is terminated and read empty.
+        pid_file = self.case / "grandchild-job.pid"
+        middle = (f"$g = [Diagnostics.Process]::Start([Diagnostics.ProcessStartInfo]@{{ FileName = (Join-Path $PSHOME 'pwsh.exe'); Arguments = '-NoProfile -NonInteractive -Command Start-Sleep 60'; "
+                  f"UseShellExecute = $false; CreateNoWindow = $true }}); [IO.File]::WriteAllText({q(pid_file)}, [string]$g.Id)")
+        mid_file = self.case / "middle.ps1"
+        mid_file.write_text(middle + "\n", encoding="utf-8")
+        out = self.direct(f"$m = [Diagnostics.Process]::Start([Diagnostics.ProcessStartInfo]@{{ FileName = (Join-Path $PSHOME 'pwsh.exe'); Arguments = ('-NoProfile -NonInteractive -File \"' + {q(mid_file)} + '\"'); "
+                          "UseShellExecute = $false; CreateNoWindow = $true }); [void]$m.WaitForExit(30000); Say READY; [Threading.Thread]::Sleep(60000)", 1, "60", 60,
+                          seams="[void](Initialize-VenueBoundedJobType); $w = [Diagnostics.Stopwatch]::StartNew(); while (-not (Test-VenueBoundedJobReady) -and $w.Elapsed.TotalSeconds -lt 120) { [Threading.Thread]::Sleep(250) }; "
+                                "$script:JobReadyForTest = [bool](Test-VenueBoundedJobReady)",
+                          tail=f"$gp = [IO.File]::ReadAllText({q(pid_file)})\n"
+                               "$jr = & (Get-Module VenueChain) { $script:JobReadyForTest }\n"
+                               f"'JOB=' + $jr + ' STALLED=' + [bool]$r.stalled + ' KILLED=' + $r.killConfirmed + ' GRAND_ALIVE=' + {self.alive('$gp')}")
+        self.assertIn("JOB=True STALLED=True KILLED=True GRAND_ALIVE=False", out, out)
+
+    def test_r8_p16_a2_an_exhausted_end_launches_no_child(self) -> None:
+        # A2, its input: -ArtifactTimeoutSec 2 -ArtifactStallSec 1 and a 3 s pause after the end is fixed and before the start. Nothing is launched (a fake child that would
+        # leave a marker leaves none) and the refusal is typed. RED on 3652b5a4: the child started after the end.
+        marker = self.case / "launched.marker"
+        child = self.fake(f"[IO.File]::WriteAllText({q(marker)}, 'x'); Say READY; Say END 0")
+        share = self.stage("p16-a2", zip_mib=1)
+        out = self.manifest(share, "-TimeoutSec 30 -ArtifactTimeoutSec 2 -ArtifactStallSec 1",
+                            f"& (Get-Module VenueChain) {{ param($f) $script:VenueTestArtifactHashChildPath = $f; $script:VenueTestPreBeginDelayMs = 3000 }} {q(child)}\n",
+                            f"[Threading.Thread]::Sleep(1500)\n'STATE=' + $r.state + ' LAUNCHED=' + (Test-Path -LiteralPath {q(marker)}) + ' ERR=' + $r.error")
+        self.assertIn("STATE=UNREACHABLE LAUNCHED=False ERR=the cached artifacts could not be hashed: no time is left before the hash's end to start it", out, out)
+
+    def test_r8_p16_a3_a_pause_while_the_end_is_sampled_never_moves_the_end_earlier(self) -> None:
+        # A3, scaled (100 s -> 3 s): the end is 6 s on the call clock; the waiter is paused 3 s inside its sample of it; the child answers at about 4.5 s. The end is the
+        # clock's own start tick + 6 s (a bracket wider than 50 ms is read again), so the answer is in time. On 3652b5a4 the end was projected from the pre-pause read
+        # (3 s early) and this answer read as late (by source trace; the seam is new in this iteration).
+        out = self.direct("Say READY; [Threading.Thread]::Sleep(800); Say END 0", 30, "6.0", 10, seams="$script:VenueTestEndSampleDelayMs = 3000",
+                          tail=f"'ANSWERED=' + $r.answered + ' SEC=' + $clock.Elapsed.TotalSeconds.ToString('0.000', {SEC}) + ' ERR=' + $r.error")
+        m = re.search(r"ANSWERED=True SEC=([0-9.]+) ERR=", out)
+        self.assertIsNotNone(m, out)
+        self.assertLess(float(m.group(1)), 6.0, out)
+
+    def test_r8_p16_a4_the_first_read_of_a_file_needs_the_floor_left(self) -> None:
+        # A4, its input: -ArtifactTimeoutSec 12 -ArtifactMinSec 8 -ArtifactStallSec 10, the child parked 5 s before the dll's FIRST read (parkNth 3). The first read is the hash's
+        # start, so its check reads the floor: NOTIME, and the dll is never read. RED on 3652b5a4: the pre-read check skipped the floor and read the dll with 6 s left.
+        share = self.stage("p16-a4", zip_mib=1)
+        log, seam = self.open_log()
+        out = self.manifest(share, "-TimeoutSec 30 -ArtifactTimeoutSec 12 -ArtifactMinSec 8 -ArtifactStallSec 10",
+                            "& (Get-Module VenueChain) { " + seam + "$script:VenueTestPubParkFile = 'dll'; $script:VenueTestPubParkMs = 5000; $script:VenueTestPubParkNth = 3 }\n",
+                            "'STATE=' + $r.state + ' ERR=' + $r.error + ' |' + " + self.opened(log))
+        self.assertIn("STATE=UNREACHABLE ERR=the cached artifacts could not be hashed: no time is left", out, out)
+        self.assertNotIn("dll:read", out, out)
+
+    def test_r8_p16_a5_the_in_process_hash_streams_1_mib_reads_and_still_hashes_exactly(self) -> None:
+        # A5: the post-claim guard's in-process hash (no -ArtifactStallSec) reads in 1 MiB blocks as the preflight's child does; a sound 3 MiB build is STAGED and a wrong
+        # digest is still its typed MISMATCH (the pin on the probe text is test_venue_lease_batch.py's TransformBlock order)
+        r, _, both = self.call(self.stage("p16-a5", zip_mib=3), "-TimeoutSec 30 -ArtifactTimeoutSec 60")
+        self.assertEqual((r["state"], r["artifactProblem"]), ("STAGED", ""), both)
+        r, _, both = self.call(self.stage("p16-a5-bad", zip_mib=3, claim_override={"packageZip": "0" * 64}), "-TimeoutSec 30 -ArtifactTimeoutSec 60")
+        self.assertTrue(r["artifactProblem"].startswith("BUILD_ARTIFACT_MISMATCH "), both)
+        self.assertIn("packageZip " + NAMES["packageZip"] + " hashes to", r["artifactProblem"], both)
+
+    def test_r8_p16_a6_a_request_of_any_path_length_reaches_the_child(self) -> None:
+        # A6: the request travels in a file, so an item path of 40 000 characters (past the 32 767-character command line) reaches the child whole. RED on 3652b5a4: the
+        # base64 request was a command-line argument and Process.Start failed ("The filename or extension is too long").
+        child = self.fake("Say READY; Say LINE ('LEN:' + ([string]$req.items[0].path).Length); Say END 1")
+        out = self.run_ps(
+            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            f"& (Get-Module VenueChain) {{ param($f) $script:VenueTestArtifactHashChildPath = $f }} {q(child)}\n"
+            "$items = @(@{ label = 'packageZip'; name = 'z.zip'; path = ('C:\\' + ('x' * 39997)); sha = 'unused' })\n"
+            "$r = & (Get-Module VenueChain) { param($c, $i) Invoke-VenueArtifactHashChild -Items $i -Clock $c -EndSec 30 -StallSec 10 } $clock $items\n"
+            "'ANSWERED=' + $r.answered + ' VALUE=[' + ($r.value -join ',') + '] ERR=' + $r.error")
+        self.assertIn("ANSWERED=True VALUE=[LEN:40000] ERR=", out, out)
+
+    def test_r8_p16_a7_every_stall_bound_the_entry_point_accepts_is_taken(self) -> None:
+        # A7, its input: -ArtifactStallSec 0.0005 (inside the public 0..600 range). It runs (a stall that small refuses the hash, typed), never a parameter error.
+        # RED on 3652b5a4: the private [ValidateRange(0.001, 600.0)] threw.
+        share = self.stage("p16-a7", zip_mib=1)
+        out = self.manifest(share, "-TimeoutSec 30 -ArtifactTimeoutSec 300 -ArtifactStallSec 0.0005", "", "'STATE=' + $r.state + ' UNHASHED=' + [bool]$r.artifactsUnhashed")
+        self.assertIn("STATE=UNREACHABLE UNHASHED=True", out, out)
+        self.assertNotIn("Cannot validate", out, out)
+
+    def test_r8_p16_a8_an_end_line_from_a_child_that_then_fails_is_never_an_answer(self) -> None:
+        # A8, its input: READY, then the END line WITHOUT its line end, then exit 3 (EOF completes the line). An END answers only when the child then exits 0.
+        # RED on 3652b5a4: answered=True.
+        out = self.direct("Say READY; $o.Write([string][Diagnostics.Stopwatch]::GetTimestamp() + ' END 0'); $o.Flush(); exit 3", 5, "30", 30,
+                          tail="'ANSWERED=' + $r.answered + ' ERR=' + $r.error")
+        self.assertIn("ANSWERED=False ERR=the hash child ended without its END line (exit code 3", out, out)
+
+    def test_r8_p16_a9_the_child_refuses_a_request_with_no_item(self) -> None:
+        # A9, its input: a request with items []: the child FAILs (exit 1), never READY then END 0. RED on 3652b5a4: END 0, exit 0.
+        req = self.case / "empty-request.json"
+        req.write_text(json.dumps({"items": [], "endTs": 1000000000000000000, "stallTicks": 600000000, "minTicks": 0}), encoding="utf-8")
+        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(CHILD), "-RequestPath", str(req)], capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertRegex(p.stdout, r"(?m)^\d+ FAIL the request names no artifact to hash$")
+        self.assertNotRegex(p.stdout, r"(?m)^\d+ END ")
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()
@@ -657,8 +767,11 @@ class PlanCheckWiringTests(unittest.TestCase):
         self.assertIn("$psi.ArgumentList.Add(", body)
         self.assertIn("Join-Path $PSScriptRoot 'VenueArtifactHashChild.ps1'", body)
         self.assertIn("$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true", body)
-        self.assertIn("$p.Kill($true)", body)
-        self.assertRegex(body, r"\} finally \{\s*& \$kill \$proc")
+        # r8 fix 1 (adversary-3652b5a4.json A1/A6): the request travels as a file path argument; the tree kill is unconditional, confirmed, and repeated in finally
+        self.assertIn("'-RequestPath', $reqPath", body)
+        self.assertIn("try { $proc.Kill($true) } catch { $err = $true }", body)
+        self.assertIn("Start-DvGitInJob -Native $n -Job $j -Psi $s -BeforeResume $b", body)
+        self.assertRegex(body, r"\} finally \{\s*(?:#[^\n]*\n\s*)*\[void\]\(& \$kill\)")
         for gone in ("New-VenueHashProgress", "New-VenueHashSnapshot", "Publish-VenueHashSnapshot", "VenueHashProgressOps", "Interlocked", "-Progress $progress"):
             self.assertNotIn(gone, text, gone)
         self.assertTrue(CHILD.is_file(), CHILD)
