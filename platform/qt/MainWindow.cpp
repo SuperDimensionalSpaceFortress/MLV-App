@@ -21954,6 +21954,15 @@ void MainWindow::settleAvSyncResyncAwait( void )
             stillPending.push_back( ticket );
             continue;
         }
+        // r5 (G7, fix iteration 2: pass 14 A1): the rate limits are booked here too, only for a ticket that landed
+        for( auto booking = m_avSyncResyncAwaitBookings.begin(); booking != m_avSyncResyncAwaitBookings.end(); ++booking )
+        {
+            if( booking->ticket != ticket ) continue;
+            if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Landed )
+                m_avSync.bookLandedResync( booking->cause, booking->appliedMs );
+            m_avSyncResyncAwaitBookings.erase( booking );
+            break;
+        }
         if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Landed ) ++m_avSyncAudioResyncs;
         m_pAudioPlayback->releaseSyncOutcome( ticket );   // pass 5 A3: booked (or not) once; the watch ends
     }
@@ -21968,6 +21977,7 @@ void MainWindow::abandonAvSyncResyncAwait( void )
     if( m_pAudioPlayback )
         for( const quint64 ticket : m_avSyncResyncAwaitTickets ) m_pAudioPlayback->releaseSyncOutcome( ticket );
     m_avSyncResyncAwaitTickets.clear();
+    m_avSyncResyncAwaitBookings.clear();   // r5 (G7): never booked
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift check of a shown frame (r2, A5 on 2a06342c: \a nowMs is when it was shown,
@@ -36991,14 +37001,15 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                 if( avSyncResync ) noteAvSyncAction( m_avSyncResyncDecision, static_cast<int>( displayFrame ), syncAnchorMs, 0.0 );
                 // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's audio clock is this very anchor (measured once the audio
                 // thread hands it over); a resync it asked for is booked when that ticket lands (A3 on 2e678116). r5 (G7):
-                // anchor() books the resync's rate limits here, where it is applied (fix iteration 1, pass 13 A1: only when this
-                // sync IS the A/V resync; a seek's request cleared avSyncResync)
-                m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );
+                // its rate limits are booked once its own ticket lands (settleAvSyncResyncAwait; fix iterations 1 and 2, passes
+                // 13 A1 and 14 A1: never for a seek's sync, which cleared avSyncResync, nor for a ticket that failed)
+                m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs );
                 if( avSyncResync )
                 {
                     settleAvSyncResyncAwait();   // A2 (2a06342c): earlier resyncs' outcomes first; a pending one stays awaited
                     m_avSyncResyncAwaitTickets.push_back( m_pAudioPlayback->lastPostedSyncTicket() );
                     m_pAudioPlayback->watchSyncOutcome( m_avSyncResyncAwaitTickets.back() );   // pass 5 A3: never evicted
+                    m_avSyncResyncAwaitBookings.push_back( { m_avSyncResyncAwaitTickets.back(), m_avSyncResyncCause, syncAnchorMs } );
                 }
             }
         }

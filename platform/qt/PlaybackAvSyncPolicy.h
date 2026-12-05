@@ -249,15 +249,9 @@ class Controller
 {
 public:
     /*! The consumer applied a sync at this present: the audio now plays frameMs( \a frame ) at \a presentMs. Ends any
-     *  correction in progress (its drift was measured against the old anchor). \a appliesResync (r5): the sync is the A/V
-     *  resync this controller asked for (MainWindow's avSyncResync), not a seek's or a Play's own. */
-    void anchor( int frame, double presentMs, bool appliesResync = false )
+     *  correction in progress (its drift was measured against the old anchor). */
+    void anchor( int frame, double presentMs )
     {
-        // r5 (Grok CoS G7 on 0608c720): the resync this controller asked for is booked against its rate limits HERE, where the
-        // consumer applied it; one the consumer withdrew books nothing. Fix iteration 1 (pass 13 A1 on 2c3eb453): only when the
-        // consumer says this anchor applies THAT resync (\a appliesResync): a seek that superseded it applies its own sync
-        if( appliesResync && m_resyncAsked && std::isfinite( presentMs ) ) bookResync( m_resyncAskedCause, presentMs );
-        m_resyncAsked = false;
         m_anchorValid = frame >= 0 && std::isfinite( presentMs );
         m_anchorFrame = frame;
         m_anchorMs = presentMs;
@@ -278,7 +272,17 @@ public:
         m_gapNext = 0;
         m_lastIneffectiveValid = false;
         m_lastGapMs = 0.0;   // r2 (advisory pass 5 A7): a fresh Play classifies with its own gaps
-        m_resyncAsked = false;
+    }
+
+    /*! r5 (Grok CoS G7 on 0608c720; fix iterations 1 and 2, passes 13 A1 and 14 A1): an A/V resync this controller asked for is
+     *  booked against its rate limits (the interval, the storm ring, and for Ineffective the 4 s limit) only once it HAPPENED:
+     *  the consumer applied it (not withdrawn, not superseded by a seek's sync) and its own sync ticket landed (not a failed
+     *  re-open). MainWindow calls this from settleAvSyncResyncAwait with the cause and the time it was applied. A no-op with no
+     *  anchor (the audio stopped since: clearAnchor already restarted the limits). */
+    void bookLandedResync( Cause cause, double appliedMs )
+    {
+        if( !m_anchorValid || !std::isfinite( appliedMs ) ) return;
+        bookResync( cause, appliedMs );
     }
 
     bool anchorValid() const { return m_anchorValid; }
@@ -304,7 +308,6 @@ public:
                         double shownFromMs = std::numeric_limits<double>::quiet_NaN() )
     {
         Decision d;
-        noteRequestState( e );
         if( !eligibleForLapRepair( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
          || !std::isfinite( timelinePos ) )
         {
@@ -414,7 +417,6 @@ public:
     {
         Decision d;
         m_pendingFrames = 0.0;   // a request no tick took is never applied later
-        noteRequestState( e );
         if( !eligible( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
          || !std::isfinite( timelinePos ) || m_taken
          || !audibleAt( e, nowMs, audioClockMs( e, nowMs, fps ) ) )
@@ -609,14 +611,12 @@ private:
             d.action = Action::Suppressed;
             return d;
         }
-        // r5 (Grok CoS G7 on 0608c720): asked, not yet booked: anchor() books it when the consumer applies it
-        m_resyncAsked = true;
-        m_resyncAskedCause = cause;
+        // r5 (Grok CoS G7 on 0608c720): asked, not booked: bookLandedResync() books it once it was applied and its ticket landed
         d.action = Action::ResyncAudio;
         return d;
     }
 
-    /*! r5 (G7): an applied resync at \a appliedMs: the interval, the storm ring and (Ineffective) the 4 s limit. */
+    /*! r5 (G7): a resync that happened at \a appliedMs: the interval, the storm ring and (Ineffective) the 4 s limit. */
     void bookResync( Cause cause, double appliedMs )
     {
         // the ring keeps the newest kStormMaxAudioResyncs resyncs
@@ -633,13 +633,6 @@ private:
             m_lastIneffectiveValid = true;
             m_lastIneffectiveMs = appliedMs;
         }
-    }
-
-    /*! r5 (G7): a resync is outstanding only while its request is pending (Eligibility::syncPending, m_tryToSyncAudio): a check
-     *  that sees none pending means the consumer withdrew it (or the request was never posted), and it is never booked. */
-    void noteRequestState( const Eligibility &e )
-    {
-        if( !e.syncPending ) m_resyncAsked = false;
     }
 
     bool m_anchorValid = false;
@@ -676,8 +669,6 @@ private:
     int m_gapNext = 0;
     bool m_lastIneffectiveValid = false;
     double m_lastIneffectiveMs = 0.0;
-    bool m_resyncAsked = false;           // r5 (G7): asked and not yet applied (booked at anchor())
-    Cause m_resyncAskedCause = Cause::None;
 };
 
 /*! r2 (adversary A5 on 2a06342c): a present's drift is read when the frame is SHOWN, not when it was handed to the

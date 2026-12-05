@@ -1301,6 +1301,9 @@ private:
     // the audio sync tickets A/V resyncs posted, each booked once its own outcome is known (r2, A2: more than one may be
     // in flight when a re-open is slower than the resync interval)
     std::vector<quint64> m_avSyncResyncAwaitTickets;
+    // r5 (G7; passes 13 A1 and 14 A1): each awaited resync's cause and apply time, booked against the rate limits when it lands
+    struct AvSyncResyncBooking { quint64 ticket; playback_av_sync::Cause cause; double appliedMs; };
+    std::vector<AvSyncResyncBooking> m_avSyncResyncAwaitBookings;
     playback_av_sync::ShownStamp m_avSyncShown;   // r2 (A5): the present's drift is read when the frame is shown
     int m_avSyncDeferredFrame = -1;               // r2 (A5): the frame whose check waits for its paint
     double m_lastPlaybackPresentEndStageTime = 0.0;   // r2 (A5): the end of the newest playback hand-off (seconds)
