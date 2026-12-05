@@ -1538,11 +1538,13 @@ function Invoke-VenueArtifactHashChild {
         if ($script:VenueTestPreWaitDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPreWaitDelayMs) }
         while ($null -eq $v) {
             # the waiter's own observation, read BEFORE the drain: it is judged only when that drain finds no new line
-            $now = [Diagnostics.Stopwatch]::GetTimestamp()
+            # r11 (hosted heavy 3/23, run 47540902733): a counter tick, so it is named like $launchTs/$endTs/$seenTs; a bare $now here shared its name with this file's
+            # wall anchor ($now = [DateTime]::UtcNow in the claim writer), and the mixed-clock lint read that pair as a Stopwatch frame on the wall clock
+            $nowTs = [Diagnostics.Stopwatch]::GetTimestamp()
             if ($script:VenueTestWaiterJudgeDelayMs -gt 0) { $stallMs = $script:VenueTestWaiterJudgeDelayMs; $script:VenueTestWaiterJudgeDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
             $moved = $false
             # r9 (adversary-d0956e70.json A8): the output's END (EOF) or a faulted read is not a verdict by itself: no line follows it, so the last line judged is the last
-            # line, and the waiter's read taken before this drain ($now) judges the interval after it exactly as an empty drain's read does (below). An interval that expired
+            # line, and the waiter's read taken before this drain ($nowTs) judges the interval after it exactly as an empty drain's read does (below). An interval that expired
             # before the end is the stall, with the typed lines accepted before it; only otherwise is the EOF a partial result (or the fault a protocol refusal).
             $closed = $null
             $blind = [bool]$script:VenueTestDrainBlindOnce -or ([double]([Diagnostics.Stopwatch]::GetTimestamp() - $launchTs) * 1000.0 / $freq -lt [double]$script:VenueTestDrainBlindUntilMs)
@@ -1606,14 +1608,14 @@ function Invoke-VenueArtifactHashChild {
             if ($null -ne $v) { break }
             $bound = $(if ($ready) { $lastTs + $stallTicks } else { $launchTs + $startTicks })
             if (-not $moved -or $null -ne $closed) {
-                if ($now -gt $bound -and $bound -lt $endTs) {
+                if ($nowTs -gt $bound -and $bound -lt $endTs) {
                     # r9 fix iteration 1 (adversary-6c7f510e.json A2): a child that has EXITED has written every line it ever will, and they may still sit behind a read
                     # that has not completed. Before an expiry is judged on a drain that found nothing, that read is waited for and the output drained again: its lines are
                     # judged by their own ticks, so a healthy finished hash is never refused for a line it had already sent.
                     # r9 fix iteration 2 (adversary-fe9f87bc.json A6): for as long as that takes, up to the end (in slices, each drain judged afresh), not one 1 s settle: a
                     # read completed later than that is still read. Past the end, the expiry is judged as before.
                     $exitedNow = $false
-                    if ($null -eq $closed -and $now -le $endTs) { try { $exitedNow = [bool]$proc.HasExited } catch { $exitedNow = $false } }
+                    if ($null -eq $closed -and $nowTs -le $endTs) { try { $exitedNow = [bool]$proc.HasExited } catch { $exitedNow = $false } }
                     if ($exitedNow) {
                         $settleMs = [double]($endTs + 1 - [Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / $freq
                         if ($settleMs -gt $script:VenueUtcWaitSliceSec * 1000.0) { $settleMs = $script:VenueUtcWaitSliceSec * 1000.0 }
@@ -1626,7 +1628,7 @@ function Invoke-VenueArtifactHashChild {
                 # r9 fix iteration 1 (adversary-6c7f510e.json A6): an EOF (or fault) is SEEN by a counter read after the drain that found it; seen past the end, the end
                 # came first and is the refusal (when the child ended is unknown, so it is judged by when it was seen, as an exit is)
                 if ($null -ne $closed) { $v = $(if ([Diagnostics.Stopwatch]::GetTimestamp() -gt $endTs) { 'end' } else { $closed }); break }
-                if ($now -gt $endTs) { $v = 'end'; break }
+                if ($nowTs -gt $endTs) { $v = 'end'; break }
             }
             # pace the next drain: until just past the earlier of the interval's and the end's instants, from a fresh read; at most one slice, at least 1 ms
             # r9 fix iteration 2 (adversary-fe9f87bc.json A7 sibling): the wait is sized from a read taken right before it is dispatched (the pause seam comes first), so a
