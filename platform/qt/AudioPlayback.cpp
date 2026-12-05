@@ -548,35 +548,41 @@ void AudioPlayback::armHoldTimer()
 }
 
 //Row A, at a present: hand the content over so it is audible on the video timeline (resume or re-open first if needed)
-void AudioPlayback::syncAndPlay( int frame, double presentWallMs )
+void AudioPlayback::syncAndPlay( int frame, double presentWallMs, bool watch )
 {
     const quint64 session = m_session.current();
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A2/A3 on 2e678116): every posted sync gets a ticket; the worker publishes
     // it once the content was handed over (never for a failed, stale or dropped sync)
     const quint64 ticket = m_syncPostedTicket.fetch_add( 1 ) + 1;
-    post( [this, frame, presentWallMs, session, ticket]()
+    post( [this, frame, presentWallMs, session, ticket, watch]()
     {
         // r2 (adversary A1 on 2a06342c): the ticket lands only when THIS sync handed its content over (its report), never
         // on the engine's playing state (a failed re-open used to keep it from the sync before)
         StartReport report;
-        syncAndPlayNow( frame, presentWallMs, session, ticket, &report );
-        noteSyncOutcome( ticket, report.handedOver && m_session.isCurrent( session ), report );
+        syncAndPlayNow( frame, presentWallMs, session, ticket, watch, &report );
+        noteSyncOutcome( ticket, watch, report.handedOver && m_session.isCurrent( session ), report );
     } );
 }
 
 //r2 (adversary pass 4 A1 on 50f4cb3f): inside the commit that opened the gate (the session lock is held): the ticket's outcome
-//is Landed before a stop's invalidate() or any later read can see it pending
-void AudioPlayback::noteSyncHandedOver( quint64 ticket )
+//is Landed before a stop's invalidate() or any later read can see it pending. r7 (adversary pass 16 A2 on 80f4a523): an awaited
+//resync's ticket is watched HERE, with its note (the worker's lock; the GUI never blocks on it to watch)
+void AudioPlayback::noteSyncHandedOver( quint64 ticket, bool watch )
 {
     QMutexLocker lock( &m_reportMutex );
+    if( watch ) m_syncOutcomes.watch( ticket );
     m_syncOutcomes.note( ticket, true );
 }
 
-void AudioPlayback::noteSyncOutcome( quint64 ticket, bool landed, const StartReport &report )
+void AudioPlayback::noteSyncOutcome( quint64 ticket, bool watch, bool landed, const StartReport &report )
 {
     {
         QMutexLocker lock( &m_reportMutex );
-        if( !report.handedOver ) m_syncOutcomes.note( ticket, false );   // a handover's outcome was noted in its commit
+        if( !report.handedOver )   // a handover's outcome (and its watch) was noted in its commit
+        {
+            if( watch ) m_syncOutcomes.watch( ticket );
+            m_syncOutcomes.note( ticket, false );
+        }
         if( landed )
         {
             m_landedSync.ticket = ticket;
@@ -606,16 +612,12 @@ playback_audio_start::SyncOutcomeLog::Outcome AudioPlayback::syncOutcome( quint6
     return outcome;
 }
 
-void AudioPlayback::watchSyncOutcome( quint64 ticket )
-{
-    QMutexLocker lock( &m_reportMutex );
-    m_syncOutcomes.watch( ticket );
-}
-
+//r7 (adversary pass 16 A2 on 80f4a523): GUI thread. Never waits longer than kReportWaitMs; a release it could not apply is kept
+//and applied by the next one that can (a late release only keeps an outcome longer)
 void AudioPlayback::releaseSyncOutcome( quint64 ticket )
 {
-    QMutexLocker lock( &m_reportMutex );
-    m_syncOutcomes.release( ticket );
+    m_deferredReleases.release( m_syncOutcomes, ticket, [this]() { return m_reportMutex.tryLock( kReportWaitMs ); },
+                                [this]() { m_reportMutex.unlock(); } );
 }
 
 //r5 (pass 12 A1 sibling): read at every tick and present: bounded like syncOutcome; unread is no landed sync (no clock this check)
@@ -627,7 +629,8 @@ AudioPlayback::LandedSync AudioPlayback::landedSync() const
     return landed;
 }
 
-void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 session, quint64 ticket, StartReport *out )
+void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 session, quint64 ticket, bool watch,
+                                    StartReport *out )
 {
     if( !m_audioEngineInitialized || !m_pEngine ) return;
     if( !m_session.isCurrent( session ) ) return;   // stopped since it was posted: no blip
@@ -636,12 +639,12 @@ void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 ses
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A6 on 5a8f73b3, A3 on 2a06342c): a stop() posted while this sync's open or
     // resume blocked (Drop Frame toggled off, Play off) wins the handover: the session check and the gate open are one
     // step, and the stop's invalidate() waits for a handover already in progress.
-    const StartReport report = m_pEngine->syncCommit( frame, presentWallMs, [this, session, ticket]( auto &&handOver )
+    const StartReport report = m_pEngine->syncCommit( frame, presentWallMs, [this, session, ticket, watch]( auto &&handOver )
     {
         return m_session.runIfCurrent( session, [&]()
         {
             handOver();
-            noteSyncHandedOver( ticket );
+            noteSyncHandedOver( ticket, watch );
         } );
     } );
     m_audioEngineRunning = m_pEngine->isPlaying();
@@ -668,23 +671,30 @@ void AudioPlayback::noteLegacyStart( int syncFrame, int displayFrame )
     // the frames the sync position is ahead of the presented one
     if( m_mlvFrameRate > 0.0 )
         report.avOffsetEstMs = ( syncFrame - displayFrame ) * 1000.0 / m_mlvFrameRate;
-    storeReport( report );
+    // r7 (adversary pass 16 A2 on 80f4a523): the GUI thread waits at most kReportWaitMs (the report is a diagnostic)
+    if( !m_reportMutex.tryLock( kReportWaitMs ) ) return;
+    m_report.store( report );
+    m_reportMutex.unlock();
 }
 
+//audio thread
 void AudioPlayback::storeReport( const StartReport &report )
 {
     QMutexLocker lock( &m_reportMutex );
-    if( !m_report.valid ) m_report = report;   // the Play's first start; later re-syncs (seek, loop) keep it
+    m_report.store( report );   // the Play's first start; later re-syncs (seek, loop) keep it
 }
 
+//r7 (adversary pass 16 A2 on 80f4a523): GUI thread, no lock: the next store or read applies the clear first
 void AudioPlayback::clearStartReport()
 {
-    QMutexLocker lock( &m_reportMutex );
-    m_report = StartReport();
+    m_report.requestClear();
 }
 
+//r7 (adversary pass 16 A2 on 80f4a523): GUI thread (the smoke summary): waits at most kReportWaitMs; unread is an invalid report
 AudioPlayback::StartReport AudioPlayback::startReport() const
 {
-    QMutexLocker lock( &m_reportMutex );
-    return m_report;
+    if( !m_reportMutex.tryLock( kReportWaitMs ) ) return StartReport();
+    const StartReport report = m_report.read();
+    m_reportMutex.unlock();
+    return report;
 }

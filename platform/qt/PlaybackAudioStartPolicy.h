@@ -518,6 +518,10 @@ public:
         if( ticket > m_newest ) m_newest = ticket;
         for( Watched &w : m_watched )
             if( w.ticket == ticket ) w.outcome = landed ? Outcome::Landed : Outcome::NotLanded;
+        // r7 (pass 16 A2): a release that came before this ticket's watch has nothing left to cancel once the ticket is noted
+        for( std::size_t i = m_releasedUnnoted.size(); i > 0; --i )
+            if( m_releasedUnnoted[i - 1] <= ticket )
+                m_releasedUnnoted.erase( m_releasedUnnoted.begin() + static_cast<std::ptrdiff_t>( i - 1 ) );
     }
     Outcome outcome( std::uint64_t ticket ) const
     {
@@ -531,9 +535,18 @@ public:
     /*! r2 (adversary pass 5 A3 on 09877b30): an awaited ticket keeps its outcome until release(), however many later tickets
      *  pass through the ring (a re-open blocking while many seeks queue behind it). Watch it right after posting it: the
      *  ring still holds it then, since only the poster's later tickets can push it out. */
+    /*! r7 (adversary pass 16 A2 on 80f4a523): the AUDIO WORKER watches a resync's ticket, under the lock it notes the ticket
+     *  with (the GUI never takes the report lock to watch); a ticket the GUI released before the worker reached it is not
+     *  watched (release() left a marker for it). */
     void watch( std::uint64_t ticket )
     {
         if( ticket == 0 ) return;
+        for( std::size_t i = 0; i < m_releasedUnnoted.size(); ++i )
+        {
+            if( m_releasedUnnoted[i] != ticket ) continue;
+            m_releasedUnnoted.erase( m_releasedUnnoted.begin() + static_cast<std::ptrdiff_t>( i ) );
+            return;
+        }
         for( const Watched &w : m_watched )
             if( w.ticket == ticket ) return;
         // r3 fix iteration 2 (advisory pass 6 A7 / 7 A8 / 8 A6): never evicted; the caller releases every ticket it watches
@@ -555,6 +568,8 @@ public:
             m_watched.erase( m_watched.begin() + static_cast<std::ptrdiff_t>( i ) );
             return;
         }
+        // r7 (pass 16 A2): not noted yet, so not watched yet: the worker's watch of it is cancelled (cleared at its note)
+        if( ticket > m_newest ) m_releasedUnnoted.push_back( ticket );
     }
 
 private:
@@ -571,6 +586,59 @@ private:
     Slot m_slots[kCapacity];
     std::uint64_t m_newest = 0;
     std::vector<Watched> m_watched;
+    std::vector<std::uint64_t> m_releasedUnnoted;   // r7 (pass 16 A2): released before the worker watched and noted them
+};
+
+/*! r7 (adversary pass 16 A2 on 80f4a523): the GUI's releases of watched tickets never wait on the report lock the audio worker
+ *  holds (a worker descheduled inside it stalled the GUI). A release whose bounded try fails is kept here (GUI thread only) and
+ *  applied, in order, by the next release that takes the lock; a late release only keeps an outcome longer. */
+class DeferredReleases
+{
+public:
+    /*! \a tryLock takes the lock that guards \a log within its bound (true: taken); \a unlock releases it. True when every
+     *  release kept so far, this one included, was applied. */
+    template <typename TryLock, typename Unlock>
+    bool release( SyncOutcomeLog &log, std::uint64_t ticket, TryLock &&tryLock, Unlock &&unlock )
+    {
+        m_pending.push_back( ticket );
+        if( !tryLock() ) return false;
+        for( const std::uint64_t t : m_pending ) log.release( t );
+        unlock();
+        m_pending.clear();
+        return true;
+    }
+    std::size_t pending() const { return m_pending.size(); }
+
+private:
+    std::vector<std::uint64_t> m_pending;
+};
+
+/*! r7 (adversary pass 16 A2 siblings): the Play's start report (its FIRST audio start; later re-syncs keep it). store() and
+ *  read() run under the report lock; requestClear() takes no lock at all (the GUI's Play), and the next store or read applies
+ *  it first, so the new Play's first start is the one kept. */
+template <typename Report>
+class FirstReportSlot
+{
+public:
+    void requestClear() { m_clearPending.store( true ); }
+    void store( const Report &report )
+    {
+        applyClear();
+        if( !m_report.valid ) m_report = report;
+    }
+    Report read()
+    {
+        applyClear();
+        return m_report;
+    }
+
+private:
+    void applyClear()
+    {
+        if( m_clearPending.exchange( false ) ) m_report = Report();
+    }
+    std::atomic<bool> m_clearPending { false };
+    Report m_report;
 };
 
 /*! MERGE-MASTER r6 (AUDIO-A1 residual, Dot 6544364013): the first present's consumer drops a requested sync that repeats

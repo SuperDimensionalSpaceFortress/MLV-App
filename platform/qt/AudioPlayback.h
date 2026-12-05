@@ -55,11 +55,16 @@ public:
      *  the worker thread. */
     void prepare( int startFrame );
     /*! At a present: hand the audio over for \a frame, presented at \a presentWallMs (mlv_stage_timing_now() ms).
-     *  Dropped on the audio thread when stop() was called after it was posted. */
-    void syncAndPlay( int frame, double presentWallMs );
-    /*! The legacy synchronous start just ran (GUI thread): record it for the report. */
+     *  Dropped on the audio thread when stop() was called after it was posted. r7 (adversary pass 16 A2): \a watch keeps
+     *  this sync ticket's outcome until releaseSyncOutcome() (an awaited resync); the audio thread registers it with the
+     *  ticket's note, so the GUI never takes the report lock to watch. */
+    void syncAndPlay( int frame, double presentWallMs, bool watch = false );
+    /*! The legacy synchronous start just ran (GUI thread): record it for the report (r7, pass 16 A2: skipped when the report
+     *  lock is not free within kReportWaitMs). */
     void noteLegacyStart( int syncFrame, int displayFrame );
+    /*! r7 (adversary pass 16 A2): takes no lock; the next store or read applies it. */
     void clearStartReport( void );
+    /*! r7 (adversary pass 16 A2): waits at most kReportWaitMs on the report lock; unread is an invalid report. */
     StartReport startReport( void ) const;
     /*! PLAYBACK-AV-SYNC-CONTINUOUS-1: any thread. The newest syncAndPlay() posted (0: none yet), and the newest whose
      *  content the audio thread handed over. Equal and non-zero: the audio plays from the last anchor the GUI posted. */
@@ -73,8 +78,9 @@ public:
     bool syncBarrier( void );
     /*! r5 (adversary pass 12 A1): the GUI's outcome and landed-sync reads wait at most this on the report mutex. */
     static constexpr int kReportWaitMs = 5;
-    /*! r2 (adversary pass 5 A3 on 09877b30): any thread. Keep \a ticket's outcome until released (an awaited resync). */
-    void watchSyncOutcome( quint64 ticket );
+    /*! r2 (adversary pass 5 A3 on 09877b30): an awaited resync's outcome is kept until released (r7, pass 16 A2: watched by
+     *  syncAndPlay( ..., true )). GUI thread: waits at most kReportWaitMs; a release it could not apply is kept and applied by
+     *  the next one that can (DeferredReleases). */
     void releaseSyncOutcome( quint64 ticket );
     /*! r2 (adversary A6 on 2a06342c): any thread. The newest landed sync: its ticket, when its content is audible (the
      *  handover plus what was queued ahead of it) and where the clip's audio ends (the presents' clock, ms). */
@@ -100,9 +106,9 @@ private:
     void playNow( void );
     void stopNow( void );
     void prepareNow( void );
-    void syncAndPlayNow( int frame, double presentWallMs, quint64 session, quint64 ticket, StartReport *out );
-    void noteSyncHandedOver( quint64 ticket );
-    void noteSyncOutcome( quint64 ticket, bool landed, const StartReport &report );
+    void syncAndPlayNow( int frame, double presentWallMs, quint64 session, quint64 ticket, bool watch, StartReport *out );
+    void noteSyncHandedOver( quint64 ticket, bool watch );
+    void noteSyncOutcome( quint64 ticket, bool watch, bool landed, const StartReport &report );
     void stopHeldNow( void );
     void armHoldTimer( void );
     void storeReport( const StartReport &report );
@@ -139,7 +145,8 @@ private:
     std::atomic<bool> m_sinkStalled { false };          // r3 (pass 8 A4): underran with content left since the newest handover
     playback_audio_start::SessionStamp m_session;      // stop() invalidates syncs posted before it
     mutable QMutex m_reportMutex;
-    StartReport m_report;
+    mutable playback_audio_start::FirstReportSlot<StartReport> m_report;   // r7 (pass 16 A2): read/store under m_reportMutex
+    playback_audio_start::DeferredReleases m_deferredReleases;            // r7 (pass 16 A2): GUI thread only
     playback_audio_start::SyncOutcomeLog m_syncOutcomes;   // r2 (A2): under m_reportMutex
     LandedSync m_landedSync;                               // r2 (A6): under m_reportMutex
 };

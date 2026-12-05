@@ -37009,7 +37009,8 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                 // or re-opened first when needed) where the video will be when it is audible; this present is the
                 // anchor. The GUI thread never waits on it.
                 const double syncAnchorMs = mlv_stage_timing_now() * 1000.0;
-                m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs );
+                // r7 (pass 16 A2): a resync's ticket is watched by the audio worker with its note (the GUI takes no report lock)
+                m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );
                 // r5 (Grok CoS G7): the resync line is logged here, where it is applied (before the anchor moves)
                 if( avSyncResync ) noteAvSyncAction( m_avSyncResyncDecision, static_cast<int>( displayFrame ), syncAnchorMs, 0.0 );
                 // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's audio clock is this very anchor (measured once the audio
@@ -37022,8 +37023,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                 if( avSyncResync )
                 {
                     settleAvSyncResyncAwait();   // A2 (2a06342c): earlier resyncs' outcomes first; a pending one stays awaited
-                    m_avSyncResyncAwaitTickets.push_back( m_pAudioPlayback->lastPostedSyncTicket() );
-                    m_pAudioPlayback->watchSyncOutcome( m_avSyncResyncAwaitTickets.back() );   // pass 5 A3: never evicted
+                    m_avSyncResyncAwaitTickets.push_back( m_pAudioPlayback->lastPostedSyncTicket() );   // pass 5 A3: watched
                     m_avSyncResyncAwaitBookings.push_back( { m_avSyncResyncAwaitTickets.back(), m_avSync.bookAppliedResync( m_avSyncResyncCause, syncAnchorMs ) } );
                 }
             }

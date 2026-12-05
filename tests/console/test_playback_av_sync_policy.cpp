@@ -909,7 +909,8 @@ TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
     AV_CHECK( eligibility.contains( QStringLiteral( "m_pAudioPlayback->lastLandedSyncTicket() == postedSync" ) ), "A2/A3 landed ticket" );
     const QString audioSrc = sourceFile( "platform/qt/AudioPlayback.cpp" );
     // (re-pinned in r2: A1 on 2a06342c keys it on the report's own handover)
-    AV_CHECK( audioSrc.contains( QStringLiteral( "noteSyncOutcome( ticket, report.handedOver && m_session.isCurrent( session ), report );" ) ),
+    // (r7, deliberate re-pin for pass 16 A2: the note carries the worker-side watch)
+    AV_CHECK( audioSrc.contains( QStringLiteral( "noteSyncOutcome( ticket, watch, report.handedOver && m_session.isCurrent( session ), report );" ) ),
               "A2 the ticket is published only for a handed-over, current sync" );
     // A7: the request plus the catch-up stays inside the tick's request bound
     const QString handling = bodyBetween( source, QStringLiteral( "void MainWindow::playbackHandling(int timeDiff)" ),
@@ -953,7 +954,7 @@ TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
     // A6: the worker re-checks its session right before the handover, so a stop posted during a slow reopen wins
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
     // (re-pinned in r2: A3 on 2a06342c makes the check and the gate open one step)
-    AV_CHECK( audio.contains( QStringLiteral( "m_pEngine->syncCommit( frame, presentWallMs, [this, session, ticket]( auto &&handOver )" ) ), "A6 session at handover" );
+    AV_CHECK( audio.contains( QStringLiteral( "m_pEngine->syncCommit( frame, presentWallMs, [this, session, ticket, watch]( auto &&handOver )" ) ), "A6 session at handover" );
 }
 
 /* R14 (adversary A1 on 2e678116): a stall longer than kMaxCatchUpMs. The catch-up is capped at 2 s and the guard
@@ -1165,7 +1166,8 @@ TEST( PlaybackAvSyncPolicy, R23_Pass4WiringClosures )
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
     // A1: a handover's outcome is recorded inside the same commit as the gate open, so a stop (whose invalidate waits for
     // the commit) or the smoke end never reads it pending; the forget keeps a still-pending ticket awaited
-    AV_CHECK( audio.contains( QStringLiteral( "handOver();\n            noteSyncHandedOver( ticket );" ) ), "A1 outcome inside the commit" );
+    // (r7, deliberate re-pin for pass 16 A2: the note carries the worker-side watch)
+    AV_CHECK( audio.contains( QStringLiteral( "handOver();\n            noteSyncHandedOver( ticket, watch );" ) ), "A1 outcome inside the commit" );
     const QString forget = bodyBetween( source, QStringLiteral( "void MainWindow::forgetAppliedPlaybackAudioSync( void )" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( !forget.contains( QStringLiteral( "m_avSyncResyncAwaitTickets.clear();" ) ), "A1 the forget drops pending tickets" );
     // A3: a tick whose start the frame-range fold corrected is sync-pending (its anchor is gone; the correction re-syncs)
@@ -1254,7 +1256,9 @@ TEST( PlaybackAvSyncPolicy, R26_ALaterSyncRequestSupersedesAWaitingAvResync )
     AV_CHECK( audio.contains( QStringLiteral( "PlaybackAudioGate::audibleFrames( m_content, bytesPerFrame )" ) ), "A6 the alignment pad is not audio" );
     const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( settle.contains( QStringLiteral( "m_pAudioPlayback->releaseSyncOutcome( ticket );" ) ), "A3 released once booked" );
-    AV_CHECK( source.contains( QStringLiteral( "m_pAudioPlayback->watchSyncOutcome( m_avSyncResyncAwaitTickets.back() );" ) ), "A3 watched when awaited" );
+    // (r7, deliberate re-pin for pass 16 A2: the audio worker watches the awaited ticket with its note; R7P16A2a/d)
+    AV_CHECK( source.contains( QStringLiteral( "m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );" ) ), "A3 watched when awaited" );
+    AV_CHECK( audio.contains( QStringLiteral( "if( watch ) m_syncOutcomes.watch( ticket );" ) ), "A3 the worker watches it" );
 }
 
 /* R21 (r2): the MainWindow / AudioPlayback wiring that closes A1, A2, A3, A5 and A6 on 2a06342c. */
@@ -1263,7 +1267,8 @@ TEST( PlaybackAvSyncPolicy, R21_R2WiringClosures )
     const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
     // A1: a ticket lands only for the sync that handed its content over (the report), never on isPlaying()
-    AV_CHECK( audio.contains( QStringLiteral( "noteSyncOutcome( ticket, report.handedOver && m_session.isCurrent( session ), report );" ) ),
+    // (r7, deliberate re-pin for pass 16 A2: the note carries the worker-side watch)
+    AV_CHECK( audio.contains( QStringLiteral( "noteSyncOutcome( ticket, watch, report.handedOver && m_session.isCurrent( session ), report );" ) ),
               "A1 landed by the report" );
     AV_CHECK( !audio.contains( QStringLiteral( "m_pEngine->isPlaying() && m_session.isCurrent( session ) ) m_syncLandedTicket.store" ) ),
               "A1 the isPlaying() predicate is gone" );
@@ -2175,7 +2180,10 @@ TEST( PlaybackAvSyncPolicy, R6P16A3_ADropFrameRestartKeepsThePlaysFirstAudioStar
     AV_CHECK( source.count( QStringLiteral( "m_pAudioPlayback->clearStartReport();" ) ) == 1, "only the Play start clears it" );
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
     const QString store = bodyBetween( audio, QStringLiteral( "void AudioPlayback::storeReport( const StartReport &report )" ), QStringLiteral( "\n}\n" ) );
-    AV_CHECK( store.contains( QStringLiteral( "if( !m_report.valid ) m_report = report;" ) ), "the first start is kept" );
+    // (r7, deliberate re-pin for pass 16 A2: the first-start rule lives in FirstReportSlot::store; R7P16A2c)
+    AV_CHECK( store.contains( QStringLiteral( "m_report.store( report );" ) ), "the first start is kept" );
+    const QString policy = sourceFile( "platform/qt/PlaybackAudioStartPolicy.h" );
+    AV_CHECK( policy.contains( QStringLiteral( "if( !m_report.valid ) m_report = report;" ) ), "the slot keeps the first start" );
 }
 
 /* R5P11A2 (r5, adversary pass 11 A2 on 489c5da4): the tick's catch-up is measured from where the tick's OWN request lands, since
