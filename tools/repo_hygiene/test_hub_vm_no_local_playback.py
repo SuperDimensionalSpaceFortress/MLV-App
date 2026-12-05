@@ -36,6 +36,7 @@ import sys
 import tempfile
 import threading
 import time
+import tokenize
 import unicodedata
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -1640,7 +1641,8 @@ def _pin_problems(opened, closed, allow_open, allow_closed) -> list[str]:
 
 
 def _code_lines(path: Path) -> list[str]:
-    return [ln for ln in path.read_text(encoding="utf-8").splitlines() if not ln.lstrip().startswith("#")]
+    # r14 (adversary on 2ec2c096, A3 sibling): split at LF only, as the census does; splitlines invented lines at U+000B and its kin.
+    return [ln for ln in _physical_lines(path.read_text(encoding="utf-8")) if not ln.lstrip().startswith("#")]
 
 
 # NA2-RULE4-PER-LAUNCHER-SCOPE-1 (CoS post-merge Blocker on PR #448, ask 6216180502; the seventh outside-probe bypass). Rule 4 scored only
@@ -2784,44 +2786,114 @@ def _c_logical_lines(text: str):
 
 
 _HUB_HOST_PS_SUFFIXES = {".ps1", ".psm1", ".psd1"}
-# `#` opens a comment anywhere outside quotes here (Python, CMake, qmake); elsewhere only at the line start or after a blank.
-_HUB_HOST_HASH_ANYWHERE_SUFFIXES = {".py", ".cmake", ".pro", ".pri"}
+# `#` opens a comment anywhere outside quotes here (CMake, qmake); elsewhere only at the line start or after a blank.
+_HUB_HOST_HASH_ANYWHERE_SUFFIXES = {".cmake", ".pro", ".pri"}
+# A backslash, optional blanks and a newline: the second reading joins them (a shell, Python and CMake continue a line there).
+_HUB_HOST_BACKSLASH_JOIN = re.compile(r"\\[ \t]*\r?\n")
+
+
+def _physical_lines(text: str) -> list[str]:
+    """The physical lines of TEXT, split at LF only (a CR before it dropped). r14 (adversary on 2ec2c096, A3): str.splitlines also splits at
+    U+000B, U+000C, U+001C-U+001E, U+0085, U+2028 and U+2029, which Python, PowerShell and a shell read as ordinary characters, so a
+    comment holding one became a comment plus an invented code line."""
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n")]
+
+
+def _py_code_text(text: str) -> str:
+    """TEXT with every comment blanked by Python's own tokenizer (r14, adversary on 2ec2c096, A2/A3: the hand lexer closed a triple string at
+    an escaped quote and invented lines inside comments). String and docstring text is kept. Text that does not tokenize is read
+    whole, comments included (the census errs toward a finding)."""
+    lines = text.split("\n")
+    feed = iter([ln + "\n" for ln in lines[:-1]] + ([lines[-1]] if lines[-1] else []))
+    try:
+        tokens = list(tokenize.generate_tokens(lambda: next(feed, "")))
+    except (tokenize.TokenError, SyntaxError):
+        return text
+    for tok in tokens:
+        if tok.type == tokenize.COMMENT:
+            (row, start), (end_row, end) = tok.start, tok.end
+            if end_row != row:
+                return text
+            ln = lines[row - 1]
+            lines[row - 1] = ln[:start] + " " * (end - start) + ln[end:]
+    return "\n".join(lines)
+
+
+# TEXT -> TEXT with every PowerShell comment blanked (by the PowerShell parser); one pwsh run fills it for the whole census.
+_PS_CODE_TEXT_CACHE: dict[str, str] = {}
+_PS_BLANK_COMMENTS = r"""param([string]$Dir, [int]$Count)
+$ErrorActionPreference = 'Stop'
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+for ($k = 0; $k -lt $Count; $k++) {
+    $text = [System.IO.File]::ReadAllText((Join-Path $Dir "$k.in"), $utf8)
+    $tokens = $null; $errors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errors)
+    if ($errors.Count -gt 0) { [System.IO.File]::WriteAllText((Join-Path $Dir "$k.err"), [string]$errors[0].Message, $utf8); continue }
+    $chars = $text.ToCharArray()
+    foreach ($t in $tokens) {
+        if ($t.Kind -ne [System.Management.Automation.Language.TokenKind]::Comment) { continue }
+        for ($i = $t.Extent.StartOffset; $i -lt $t.Extent.EndOffset; $i++) {
+            if ($chars[$i] -ne [char]10 -and $chars[$i] -ne [char]13) { $chars[$i] = [char]32 }
+        }
+    }
+    [System.IO.File]::WriteAllText((Join-Path $Dir "$k.out"), [string]::new($chars), $utf8)
+}
+"""
+
+
+def _ps_code_texts(texts) -> None:
+    """Fill _PS_CODE_TEXT_CACHE for TEXTS with the PowerShell parser's own reading (r14, adversary on 2ec2c096, A1/A3: the hand lexer
+    reset its quote at each line end, so a string spanning lines lost its `#` lines as comments). A text with a parse error, or no pwsh
+    to parse it, is read whole, comments included (the census errs toward a finding); a probe that fails fails the census."""
+    todo = [t for t in dict.fromkeys(texts) if t not in _PS_CODE_TEXT_CACHE]
+    if not todo:
+        return
+    if PWSH is None:
+        _PS_CODE_TEXT_CACHE.update((t, t) for t in todo)
+        return
+    with tempfile.TemporaryDirectory(prefix="hub-census-ps-") as tmp:
+        work = Path(tmp)
+        for k, t in enumerate(todo):
+            with open(work / f"{k}.in", "w", encoding="utf-8", newline="") as fh:
+                fh.write(t)
+        probe = work / "blank-comments.ps1"
+        probe.write_text(_PS_BLANK_COMMENTS, encoding="utf-8")
+        done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe), str(work), str(len(todo))],
+                              capture_output=True, text=True, timeout=600)
+        if done.returncode != 0 or done.stderr:
+            raise AssertionError(f"hub-host census: the PowerShell comment probe failed rc={done.returncode}: {done.stderr[-1500:]}")
+        for k, t in enumerate(todo):
+            out = work / f"{k}.out"
+            if out.exists():
+                with open(out, encoding="utf-8", newline="") as fh:
+                    _PS_CODE_TEXT_CACHE[t] = fh.read()
+            elif (work / f"{k}.err").exists():
+                _PS_CODE_TEXT_CACHE[t] = t
+            else:
+                raise AssertionError(f"hub-host census: the PowerShell comment probe left no answer for text {k} of {len(todo)}")
+
+
+def _ps_code_text(text: str) -> str:
+    _ps_code_texts([text])
+    return _PS_CODE_TEXT_CACHE[text]
+
+
+def _hub_host_census_prime(files) -> None:
+    """Parse every PowerShell candidate of FILES in ONE pwsh run (each text is then read from the cache)."""
+    _ps_code_texts([_hub_host_census_read(p, r) for p, r in files if p.suffix.lower() in _HUB_HOST_PS_SUFFIXES])
 
 
 def _hash_code_lines(text: str, path: Path) -> list[str]:
-    """The code text of each physical line of a `#`-comment file, string contents kept. r13 (adversary pass 25 A8): a PowerShell
-    here-string (@' / @" at a line end, up to '@ / "@ at a line start) and a Python triple-quoted string are string text across lines,
-    so a `#` line inside one is kept; a PowerShell <# ... #> block is a comment. Inside a one-line quote a backslash or a backtick
-    escapes the next character (either language may use one; reading too much is the safe side)."""
-    suffix = path.suffix.lower()
-    ps, py = suffix in _HUB_HOST_PS_SUFFIXES, suffix == ".py"
-    anywhere = suffix in _HUB_HOST_HASH_ANYWHERE_SUFFIXES or path.name.lower() in _HUB_HOST_HASH_COMMENT_NAMES
+    """The code text of each physical line of a `#`-comment file that is not Python or PowerShell (a shell script, YAML, CMake,
+    qmake, a suffix-less file): string contents kept. r14 (adversary on 2ec2c096, A1): a quote stays open across lines, as a shell, YAML
+    and CMake string does, so a `#` line inside one is string text. Inside a quote a backslash or a backtick escapes the next
+    character (reading too much is the safe side)."""
+    anywhere = path.suffix.lower() in _HUB_HOST_HASH_ANYWHERE_SUFFIXES or path.name.lower() in _HUB_HOST_HASH_COMMENT_NAMES
     out: list[str] = []
-    state = None  # None (code), "block" (<# #>), ("here", closer) or ("triple", quotes)
-    for line in text.splitlines():
-        code, i, n, quote = [], 0, len(line), ""
-        if isinstance(state, tuple) and state[0] == "here":
-            if not line.startswith(state[1]):
-                out.append(line)
-                continue
-            code.append(line[:2])
-            i, state = 2, None
+    quote = ""
+    for line in _physical_lines(text):
+        code, i, n = [], 0, len(line)
         while i < n:
-            if state == "block":
-                end = line.find("#>", i)
-                if end < 0:
-                    break
-                code.append(" ")
-                i, state = end + 2, None
-                continue
-            if isinstance(state, tuple):  # an open triple-quoted string
-                end = line.find(state[1], i)
-                if end < 0:
-                    code.append(line[i:])
-                    break
-                code.append(line[i:end + 3])
-                i, state = end + 3, None
-                continue
             ch = line[i]
             if quote:
                 if ch in "\\`":
@@ -2830,20 +2902,6 @@ def _hash_code_lines(text: str, path: Path) -> list[str]:
                     continue
                 if ch == quote:
                     quote = ""
-            elif py and line.startswith(('"""', "'''"), i):
-                state = ("triple", line[i:i + 3])
-                code.append(line[i:i + 3])
-                i += 3
-                continue
-            elif ps and ch == "@" and line[i + 1:i + 2] in ("'", '"') and not line[i + 2:].strip():
-                state = ("here", line[i + 1] + "@")
-                code.append(line[i:])
-                break
-            elif ps and line.startswith("<#", i):
-                state = "block"
-                code.append(" ")
-                i += 2
-                continue
             elif ch in "\"'":
                 quote = ch
             elif ch == "#" and (anywhere or i == 0 or line[i - 1].isspace()):
@@ -2867,9 +2925,17 @@ def _hub_host_census_code_lines(path: Path, rel: str) -> list[str]:
         if "??" in text:
             readings.append(re.sub(r"\?\?[=(/)'<!>-]", lambda m: _C_TRIGRAPHS[m.group(0)], text))
         return [_c_line_scan(ln, start)[2] for reading in readings for ln, start in _c_logical_lines(reading)]
+    # r14 (adversary on 2ec2c096, A1/A2/A3): Python and PowerShell text is read by the language's own tokenizer, once, before any joining,
+    # so the joined reading never pulls a code line into a comment; every other text is split at LF only.
+    suffix = path.suffix.lower()
     lines = []
-    for reading in dict.fromkeys((text, re.sub(r"\\[ \t]*\r?\n", "", text))):
-        lines.extend(_hash_code_lines(reading, path) if kind == "hash" else reading.splitlines())
+    if suffix == ".py" or suffix in _HUB_HOST_PS_SUFFIXES:
+        code = _py_code_text(text) if suffix == ".py" else _ps_code_text(text)
+        for reading in dict.fromkeys((code, _HUB_HOST_BACKSLASH_JOIN.sub("", code))):
+            lines.extend(_physical_lines(reading))
+    else:
+        for reading in dict.fromkeys((text, _HUB_HOST_BACKSLASH_JOIN.sub("", text))):
+            lines.extend(_hash_code_lines(reading, path) if kind == "hash" else _physical_lines(reading))
     # a PowerShell backtick-newline continues the CODE line as whitespace (a backtick at the end of a comment continues nothing)
     out: list[str] = []
     carry = None
@@ -2890,7 +2956,9 @@ def _hub_host_code_mentions() -> dict[str, set[str]]:
     hosts = [h.upper() for h in _config()["hubHosts"]]
     token = re.compile(r"(?<![\w\-])(" + "|".join(re.escape(h) for h in hosts) + r")(?![\w\-])", re.IGNORECASE)
     found: dict[str, set[str]] = {}
-    for path, rel in _hub_host_census_files():
+    files = _hub_host_census_files()
+    _hub_host_census_prime(files)
+    for path, rel in files:
         for ln in _hub_host_census_code_lines(path, rel):
             for m in token.finditer(ln):
                 found.setdefault(rel, set()).add(m.group(1).upper())
@@ -3043,7 +3111,9 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         found = set()
         # r13 (adversary pass 24 A8/A9/A10, the siblings of the mention census): the same file walk (every source suffix; an unlistable
         # subtree or an unreadable file fails) and the same code text (logical lines; a comment is not a copy).
-        for path, rel in _hub_host_census_files():
+        files = _hub_host_census_files()
+        _hub_host_census_prime(files)
+        for path, rel in files:
             for ln in _hub_host_census_code_lines(path, rel):
                 if any(marker.search(ln) for marker in HUB_HOST_LIST_COPY_MARKERS):
                     found.add(rel)
@@ -3558,6 +3628,83 @@ class HubHostListCopyCensusTests(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(AssertionError, "tools/example.ps1"):
                             _hub_host_code_mentions()
+
+    def _mentions_of(self, rel: str, body: str) -> dict[str, set[str]]:
+        with mock.patch.object(sys.modules[__name__], "ROOT", self._census_tree({rel: body})):
+            return _hub_host_code_mentions()
+
+    def test_red_r14_string_text_across_lines_is_code_and_a_whole_comment_line_is_not(self):
+        # r14 (adversary A1/A2/A3 on 2ec2c096): the hand lexer reset its quote at every line end, so a PowerShell or shell
+        # string spanning lines lost its `#` lines as comments (A1); it closed a Python triple string at an ESCAPED quote (A2); and
+        # str.splitlines invented a line at U+000B and its kin inside a comment, which Python, PowerShell and a shell all read as one
+        # comment line (A3). Rows: the adversary inputs, then every separator x language.
+        rows = [
+            ("A1 ps single", "tools/normal.ps1", "$raw = '\n# VIRTUAL-TEN\n'\n$oldHosts = @($raw.Trim().Substring(2))\n", {"VIRTUAL-TEN"}),
+            ("A1 ps double", "tools/normal.ps1", '$raw = "\n# PC-MINI3\n"\n', {"PC-MINI3"}),
+            ("A1 sh single", "tools/normal.sh", "HOSTS='\n# VIRTUAL-TEN\n'\n", {"VIRTUAL-TEN"}),
+            ("A1 yaml double", "tools/normal.yml", 'hosts: "\n  # PC-MINI3\n"\n', {"PC-MINI3"}),
+            ("A1 py continued", "tools/normal.py", "raw = 'a \\\n# VIRTUAL-TEN'\n", {"VIRTUAL-TEN"}),
+            ("A2 py escaped triple", "tools/escaped.py", 'raw = """x\\"""\n# VIRTUAL-TEN\n"""\n', {"VIRTUAL-TEN"}),
+            ("A2 py escaped single triple", "tools/escaped.py", "raw = '''x\\'''\n# PC-MINI3\n'''\n", {"PC-MINI3"}),
+            ("control py comment", "tools/c.py", "# VIRTUAL-TEN\nx = 1\n", set()),
+            ("control ps comment", "tools/c.ps1", "# VIRTUAL-TEN\n$x = 1\n", set()),
+            ("control ps block", "tools/c.ps1", "<#\n'VIRTUAL-TEN'\n#>\n$x = 1\n", set()),
+            ("control ps here", "tools/c.ps1", "$x = @'\n# VIRTUAL-TEN\n'@\n", {"VIRTUAL-TEN"}),
+        ]
+        for sep in ("\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", " ", " "):
+            rows.append((f"A3 py {sep!r}", "tools/comment.py", f'# nothing{sep}HOSTS = ["VIRTUAL-TEN"]\n', set()))
+            rows.append((f"A3 ps {sep!r}", "tools/comment.ps1", f"# nothing{sep}$h = @('VIRTUAL-TEN')\n", set()))
+            rows.append((f"A3 sh {sep!r}", "tools/comment.sh", f"# nothing{sep}H=VIRTUAL-TEN\n", set()))
+            rows.append((f"A3 py code {sep!r}", "tools/code.py", f'x = "a{sep}"  # c\nHOSTS = ["VIRTUAL-TEN"]\n', {"VIRTUAL-TEN"}))
+        for label, rel, body, want in rows:
+            if rel.endswith(".ps1") and PWSH is None:
+                continue
+            with self.subTest(row=label):
+                self.assertEqual({rel: want} if want else {}, self._mentions_of(rel, body))
+
+    def test_red_r14_the_python_census_agrees_with_pythons_own_parser(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A2/A3 are lexing defects): generated Python sources mixing every string-literal form, escaped
+        # quotes, `#` text inside strings, trailing comments and comment-only lines; the oracle is ast (the hub hosts named, as whole
+        # tokens, inside a str constant). A comment never counts; string text always does.
+        hosts = [h.upper() for h in _config()["hubHosts"]]
+        token = re.compile(r"(?<![\w\-])(" + "|".join(re.escape(h) for h in hosts) + r")(?![\w\-])", re.IGNORECASE)
+        words = ["VIRTUAL-TEN", "pc-mini3", "OTHER-HOST"]
+        rng = random.Random(20261205)
+
+        def literal(w: str) -> str:
+            form = rng.randrange(6)
+            if form < 2:
+                q = "'\""[form]
+                esc = rng.choice(["", "\\" + q + " ", "\\\\ ", "# ", "x\\" + q + " # "])
+                return rng.choice(["", "r", "f"]) + q + esc + w + " " + q
+            q3 = ("'''", '"""')[form % 2]
+            esc = rng.choice(["", "x\\" + q3[0], "x\\" + q3, "x\\" + q3 + "\n", "# "])
+            return rng.choice(["", "r"]) + q3 + esc + "\n# " + w + "\n" + q3
+
+        checked = 0
+        for _ in range(240):
+            lines = []
+            for _ in range(rng.randrange(1, 5)):
+                shape = rng.randrange(4)
+                if shape == 0:
+                    lines.append("# " + rng.choice(words))
+                elif shape == 1:
+                    lines.append("v = " + literal(rng.choice(words)) + "  # " + rng.choice(words))
+                elif shape == 2:
+                    lines.append("# c" + rng.choice(["\v", "\f", "\x1c", " "]) + "v = " + literal(rng.choice(words)))
+                else:
+                    lines.append("v = " + literal(rng.choice(words)))
+            src = "\n".join(lines) + "\n"
+            try:
+                tree = ast.parse(src)
+            except SyntaxError:
+                continue
+            want = {m.group(1).upper() for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    for m in token.finditer(node.value)}
+            with self.subTest(src=src):
+                self.assertEqual({"tools/gen.py": want} if want else {}, self._mentions_of("tools/gen.py", src))
+            checked += 1
+        self.assertGreater(checked, 150, "the generated set must hold many valid sources")
 
     def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
         # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
@@ -7307,7 +7454,7 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
                 continue
             out[names[m.group(1)]][int(m.group(2))] = int(m.group(3))
         self.assertEqual([], bad[:20], f"{exe}: {len(bad)} malformed, unlisted, out-of-range or repeated probe record(s)")
-        self.assertEqual("", done.stderr.strip(), f"{exe}: the probe wrote to stderr rc={done.returncode}")
+        self.assertEqual("", done.stderr, f"{exe}: the probe wrote to stderr rc={done.returncode}")
         missing = [k for k, v in out.items() if -1 in v]
         self.assertEqual([], missing, f"{exe}: probe incomplete rc={done.returncode} stderr={done.stderr[-2000:]}")
         # r11 (adversary pass 22 advisory A9): every record arriving is not enough; the probe must also have exited 0.
@@ -7400,10 +7547,12 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
                     with mock.patch.object(subprocess, "run", return_value=bad):
                         with self.assertRaisesRegex(AssertionError, "probe record"):
                             self._verdicts(PWSH, cases)
-        noisy = subprocess.CompletedProcess(args=[], returncode=0, stdout=records(0), stderr="synthetic nonterminating error")
-        with mock.patch.object(subprocess, "run", return_value=noisy):
-            with self.assertRaisesRegex(AssertionError, "stderr"):
-                self._verdicts(PWSH, cases)
+        # r14 fix iteration 1 (adversary advisory A4 on 2ec2c096): whitespace on stderr is output too; only an EMPTY stderr is quiet.
+        for err in ("synthetic nonterminating error", " \t\n", "\n", " "):
+            noisy = subprocess.CompletedProcess(args=[], returncode=0, stdout=records(0), stderr=err)
+            with self.subTest(stderr=err), mock.patch.object(subprocess, "run", return_value=noisy):
+                with self.assertRaisesRegex(AssertionError, "stderr"):
+                    self._verdicts(PWSH, cases)
         ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=records(0), stderr="")
         with mock.patch.object(subprocess, "run", return_value=ok):
             self.assertEqual({launcher: vector for launcher in GUARDED_LAUNCHERS}, self._verdicts(PWSH, cases))
