@@ -239,6 +239,37 @@ def unguarded(rows):
     return [f"llrawproc.c:{line} {name}" for line, name, verdict in rows if verdict == "UNGUARDED"]
 
 
+# r15 (Grok G10 on 457da1a1): the split-timing rendezvous (tests/pipeline/test_dualiso_gpu_split_timing.cpp) accepts a
+# run seen in DelayExecution (KWAIT_REASON 4), which any Sleep produces. That proves "the run is in the backend-lock wait,
+# its timer started" only while nothing between the arrival count and the helper can pause: the one statement there is
+# the wait timer's start (mlv_stage_timing_now reads QPC and never blocks).
+ARRIVAL_COUNT = "InterlockedIncrement(&g_llrawproc_gpu_recon_lock_arrivals);"
+ARRIVAL_TO_LOCK_STATEMENTS = ["const double split_lock_start_s = mlv_stage_timing_now()"]
+PAUSE_RE = re.compile(r"\b(Sleep\w*|SwitchToThread|sched_yield|usleep|nanosleep|WaitFor\w+|pthread_\w+)\s*\(")
+
+
+def arrival_to_lock_statements(source: str):
+    """The statements between the arrival count and the refusing helper call that follows it (comments and #if 0
+    blanked, whitespace collapsed), or None when the arrival count is not exactly one statement in the file or no
+    refusing helper call follows it in the same function."""
+    code = blank_if0(blank_comments(source))
+    if code.count(ARRIVAL_COUNT) != 1:
+        return None
+    start = code.index(ARRIVAL_COUNT) + len(ARRIVAL_COUNT)
+    found = enclosing_function(code, start)
+    refusing = HELPER_REFUSING_CALL_RE.search(code, start)
+    if found is None or refusing is None or refusing.start() > found[2]:
+        return None
+    region = code[start: refusing.start()]
+    return [" ".join(s.split()) for s in region.split(";") if s.strip()]
+
+
+def detach_seam_passed(text: str) -> bool:
+    """The file's one bounded-wait worker detaches through detachOrKeep with its test seam passed (r15 Grok G9)."""
+    return re.search(r"\bdetachOrKeep\s*\(\s*worker\s*,\s*g_beforeDetachForTesting\s*\.\s*load\s*\(\s*\)\s*\)",
+                     blank_comments(text)) is not None
+
+
 class BackendMutexWedgeCensusTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -315,6 +346,56 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         self.assertLess(helper.index("worker->detach();"), caught)
         self.assertLess(caught, helper.index("return false;"))
         self.assertLess(helper.index("return false;"), helper.index("delete worker;"))
+
+    def test_each_bounded_wait_worker_passes_its_failed_detach_seam(self) -> None:
+        # r15 (Grok G9 on 457da1a1): the behavioral rows (AProbeThreadWhoseDetachFailsStillAnswersTheStart and
+        # ACardReadWhoseDetachFailsStillAnswersAndItsSeamFired) count the seam's calls; this pins the call shape too, so a
+        # site that drops the seam reads RED here before any build.
+        for rel in ("platform/qt/PlaybackBackend.cpp", "platform/qt/GpuCardIdentity.cpp"):
+            with self.subTest(file=rel):
+                text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+                self.assertTrue(detach_seam_passed(text))
+                self.assertIn("void setBeforeDetachForTesting(", " ".join(text.replace("( ", "(").split()))
+
+    def test_a_dropped_or_commented_detach_seam_is_reported(self) -> None:
+        for rel, call in (("platform/qt/PlaybackBackend.cpp", "detachOrKeep( worker, g_beforeDetachForTesting.load() )"),
+                          ("platform/qt/GpuCardIdentity.cpp", "detachOrKeep(worker, g_beforeDetachForTesting.load())")):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertEqual(1, text.count(call), rel)
+            for name, mutated in (("dropped", text.replace(call, "detachOrKeep(worker)")),
+                                  ("nullptr", text.replace(call, "detachOrKeep(worker, nullptr)")),
+                                  ("commented", text.replace(call, "detachOrKeep(worker /* , g_beforeDetachForTesting.load() */)"))):
+                with self.subTest(file=rel, mutant=name):
+                    self.assertFalse(detach_seam_passed(mutated))
+
+    def test_nothing_pauses_between_the_arrival_count_and_the_backend_lock(self) -> None:
+        # r15 (Grok G10 on 457da1a1): see ARRIVAL_TO_LOCK_STATEMENTS
+        statements = arrival_to_lock_statements(self.source)
+        self.assertEqual(ARRIVAL_TO_LOCK_STATEMENTS, statements)
+        self.assertEqual([], [s for s in statements if PAUSE_RE.search(s)])
+        code = blank_if0(blank_comments(self.source))
+        found = enclosing_function(code, code.index(ARRIVAL_COUNT))
+        self.assertEqual("llrawproc_gpu_recon_run_backend", found[0])
+        # ...and the timer read itself never pauses
+        timing = blank_comments((REPO_ROOT / "src" / "debug" / "StageTiming.h").read_text(encoding="utf-8"))
+        at = timing.index("static inline double mlv_stage_timing_now(void)\n{")
+        body = timing[at: timing.index("\n}\n", at)]
+        self.assertIsNone(PAUSE_RE.search(body), body)
+        self.assertIn("QueryPerformanceCounter(&counter)", body)
+
+    def test_a_pause_between_the_arrival_count_and_the_backend_lock_is_reported(self) -> None:
+        timer = "    const double split_lock_start_s = mlv_stage_timing_now();\n"
+        anchor = ARRIVAL_COUNT + "\n" + timer
+        self.assertEqual(1, self.source.count(anchor))
+        for pause in ("Sleep(1);", "SleepEx(1, FALSE);", "SwitchToThread();", "Sleep (0);", "note_it();"):
+            for where, mutated in (("before the timer", self.source.replace(anchor, ARRIVAL_COUNT + "\n    " + pause + "\n" + timer)),
+                                   ("after the timer", self.source.replace(anchor, anchor + "    " + pause + "\n"))):
+                with self.subTest(pause=pause, where=where):
+                    self.assertNotEqual(ARRIVAL_TO_LOCK_STATEMENTS, arrival_to_lock_statements(mutated))
+        # a second arrival count, or the helper call gone from the function, is no pin at all
+        self.assertIsNone(arrival_to_lock_statements(self.source.replace(anchor, ARRIVAL_COUNT + "\n" + anchor)))
+        commented = self.source.replace(anchor, "    /* " + ARRIVAL_COUNT + " */\n" + timer)
+        self.assertIsNone(arrival_to_lock_statements(commented))
 
     def test_a_helper_whose_wedge_read_is_dead_or_gone_is_reported(self) -> None:
         wedge_exit = "        if(llrpGpuPlaybackReconWedged()) return 0;\n"

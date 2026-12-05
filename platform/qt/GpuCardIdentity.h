@@ -17,6 +17,10 @@ namespace GpuCardIdentity
  *  could be read in time, when there is no NVIDIA card, and on every other platform: the caller reads empty as unknown. */
 std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs);
 
+/*! PLAYBACK-BACKEND-SETTING-UI-1 r15 (Grok G9): tests only. Runs between the read worker's start and its detach; a
+ *  std::system_error it throws stands for a detach that failed (detachOrKeep keeps the worker). nullptr turns it off. */
+void setBeforeDetachForTesting(void (*hook)(void));
+
 } // namespace GpuCardIdentity
 
 #endif // GPU_CARD_IDENTITY_H

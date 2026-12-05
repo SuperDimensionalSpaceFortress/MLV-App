@@ -654,9 +654,14 @@ TEST(PlaybackBackendApply, APresetTurnedOnAfterAMenuReadTimedOutWedgesTheCudaRou
 
 namespace
 {
-// r14 (adversary pass 25 A1 on 471437e3): stands for std::thread::detach throwing after the worker started
+// r14 (adversary pass 25 A1 on 471437e3): stands for std::thread::detach throwing after the worker started.
+// r15 (Grok G9 on 457da1a1): each call is counted, so a test proves its seam fired: a worker that detached normally
+// passes every other assert, and a call site that stopped passing the seam must read RED, not GREEN.
+std::atomic<int> g_detachThatFailsCalls{0};
+
 void detachThatFails()
 {
+    g_detachThatFailsCalls.fetch_add(1);
     throw std::system_error(std::make_error_code(std::errc::invalid_argument), "detach failed (test)");
 }
 
@@ -692,7 +697,10 @@ TEST(PlaybackBackendApply, AProbeThreadWhoseDetachFailsStillAnswersTheStart)
     Scope scope;
     FailedDetachScope failedDetach;
     playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    g_detachThatFailsCalls.store(0);
     playback_backend::applyAtStartup(false, false);
+    // r15 (Grok G9): the failed-detach path ran, once: RED when PlaybackBackend.cpp stops passing g_beforeDetachForTesting
+    ASSERT_EQ(1, g_detachThatFailsCalls.load());
     const playback_backend::Probe &probe = playback_backend::sessionProbe();
     ASSERT_EQ(0, probe.installed);
     ASSERT_TRUE(probe.reason != QStringLiteral("probe thread not started"));
@@ -1459,6 +1467,29 @@ TEST(PlaybackBackendApply, TheRealCardReadIsBoundedAndReturnsOnlyKnownIdentities
     const std::vector<Card> cards = GpuCardIdentity::readNvidiaCards(2000);
     ASSERT_TRUE(timer.elapsed() < 10000);
     for (const Card &card : cards) ASSERT_TRUE(GpuDeviceLossBreakerCore::identityKnown(card));
+}
+
+// r15 (Grok G9 on 457da1a1): the card read's own failed-detach path, which had no behavioral test. A read whose detach
+// throws neither terminates nor loses its answer: the kept worker still publishes the same list a detached one does, and
+// the seam fired exactly once (RED when GpuCardIdentity.cpp stops passing it). The non-Windows read starts no thread.
+TEST(PlaybackBackendApply, ACardReadWhoseDetachFailsStillAnswersAndItsSeamFired)
+{
+    const std::vector<Card> detached = GpuCardIdentity::readNvidiaCards(5000);
+    g_detachThatFailsCalls.store(0);
+    GpuCardIdentity::setBeforeDetachForTesting(detachThatFails);
+    const std::vector<Card> kept = GpuCardIdentity::readNvidiaCards(5000);
+    GpuCardIdentity::setBeforeDetachForTesting(nullptr);
+#ifdef Q_OS_WIN
+    ASSERT_EQ(1, g_detachThatFailsCalls.load());
+#else
+    ASSERT_EQ(0, g_detachThatFailsCalls.load());
+#endif
+    ASSERT_EQ(detached.size(), kept.size());
+    for (size_t i = 0; i < kept.size(); ++i)
+    {
+        ASSERT_TRUE(kept[i].renderer == detached[i].renderer);
+        ASSERT_TRUE(kept[i].driver == detached[i].driver);
+    }
 }
 
 // A loss with the application already there is queued by onFault itself; a later delivery adds nothing.

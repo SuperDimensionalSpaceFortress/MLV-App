@@ -11,6 +11,7 @@
 
 #include <QString>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -43,6 +44,9 @@ const GUID kIidDxgiFactory1 = {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x
 const GUID kIidDxgiDevice = {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
 constexpr UINT kNvidiaVendorId = 0x10DE;
 constexpr UINT kMaxAdapters = 32;
+
+// r15 (Grok G9 on 457da1a1): tests only, run between the read worker's start and its detach (a throw = a failed detach)
+std::atomic<void (*)(void)> g_beforeDetachForTesting{nullptr};
 
 std::vector<core::GpuIdentity> enumerateNvidiaCards()
 {
@@ -121,7 +125,7 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
         return std::vector<core::GpuIdentity>();   // no thread: unknown
     }
     // r14 (adversary pass 25 A1 sibling on 471437e3): a detach that throws keeps the started read, never std::terminate
-    (void)detachOrKeep(worker);
+    (void)detachOrKeep(worker, g_beforeDetachForTesting.load());
     std::unique_lock<std::mutex> lock(read->mutex);
     if (!read->done.wait_until(lock, deadline, [&read]() { return read->finished; }))
         return std::vector<core::GpuIdentity>();
@@ -131,11 +135,20 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
     return read->cards;
 }
 
+void setBeforeDetachForTesting(void (*hook)(void))
+{
+    g_beforeDetachForTesting.store(hook);
+}
+
 #else
 
 std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int)
 {
     return std::vector<GpuDeviceLossBreakerCore::GpuIdentity>();
+}
+
+void setBeforeDetachForTesting(void (*)(void))
+{
 }
 
 #endif
