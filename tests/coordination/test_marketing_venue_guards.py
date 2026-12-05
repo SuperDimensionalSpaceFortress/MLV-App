@@ -3,6 +3,7 @@
 G1: a `reg.exe delete` under marketing/tools may only target the one app settings key,
     named once as $script:RegKey in capture-lib.ps1.
 G2: every repo path named in backticks in marketing/README.md resolves at HEAD.
+G7: every such delete comes after a Backup-AppSettings call in the same script.
 G5: every marketing helper that can drive MLVApp refuses hosts other than the venues.
 """
 import pathlib
@@ -29,6 +30,26 @@ class MarketingVenueGuardTests(unittest.TestCase):
                     target = re.search(r"\bdelete\s+(\S+)", line, re.IGNORECASE).group(1)
                     if target not in ("$RegKey", "$script:RegKey"):
                         problems.append(f"{script.relative_to(REPO).as_posix()}:{number}: reg delete of {target}")
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_reg_delete_comes_after_a_backup(self):
+        # G7: a delete of the app key must follow a Backup-AppSettings call earlier in the same script,
+        # or be the delete inside Restore-AppSettings, which only runs after a backup.
+        problems = []
+        for script in sorted(TOOLS.rglob("*.ps1")):
+            lines = script.read_text(encoding="utf-8").splitlines()
+            for index, line in enumerate(lines):
+                if not re.search(r"\breg(\.exe)?\s+delete\b", line, re.IGNORECASE):
+                    continue
+                enclosing = None
+                for earlier in reversed(lines[:index]):
+                    match = re.match(r"\s*function\s+([\w-]+)", earlier)
+                    if match:
+                        enclosing = match.group(1)
+                        break
+                backed_up = any(re.match(r"\s*Backup-AppSettings\b", earlier) for earlier in lines[:index])
+                if enclosing != "Restore-AppSettings" and not backed_up:
+                    problems.append(f"{script.relative_to(REPO).as_posix()}:{index + 1}: reg delete with no Backup-AppSettings before it")
         self.assertEqual(problems, [], "\n".join(problems))
 
     def test_readme_backticked_paths_resolve(self):
