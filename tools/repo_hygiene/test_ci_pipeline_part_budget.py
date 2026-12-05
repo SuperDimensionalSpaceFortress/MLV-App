@@ -1808,16 +1808,16 @@ def _flow_node(rng: random.Random, depth: int) -> tuple[str, list[str]]:
 
     def scalar() -> str:
         style = rng.choice(["double", "single", "plain"])
+        properties = rng.choice(["", "", "&a1 ", "!!str ", "&b2 !!str "])
         if style == "plain":
             token = "".join(rng.choice(_PLAIN_ALPHABET) for _ in range(rng.randint(1, 6)))
             expected.append(token)
-            return token
+            return properties + token
         value = "".join(rng.choice(_FLOW_ALPHABET) for _ in range(rng.randint(0, 8)))
-        if style == "single" and "\n" not in value:
-            expected.append(value)
-            return "'" + value.replace("'", "''") + "'"
         expected.append(value)
-        return _double_quoted(rng, value)
+        if style == "single" and "\n" not in value:
+            return properties + "'" + value.replace("'", "''") + "'"
+        return properties + _double_quoted(rng, value)
 
     for _ in range(rng.randint(1, 4)):
         if mapping:
@@ -1926,6 +1926,49 @@ class WorkflowExpressionLengthTests(unittest.TestCase):
                 over = workflow_expressions_over_cap(text)
                 self.assertEqual(len(over), 1, over)
                 self.assertTrue(over[0].startswith(where + ": "), over)
+
+    def test_node_properties_do_not_hide_a_scalar(self) -> None:
+        # adversary-810d5a90.json A1: an anchor or tag in a flow collection, on its own line, or on a key was read as text.
+        big = "a" * MAX_EXPRESSION_LENGTH
+        hidden = '"\\u0024{{ github.run_id }} ' + big + '"'
+        cases = (
+            ("anchor in a flow mapping", "env: {X: &v " + hidden + "}\n", "line 1"),
+            ("tag in a flow sequence", "env: [!!str " + hidden + "]\n", "line 1"),
+            ("anchored flow key", "env: {&k " + hidden + ": x}\n", "line 1"),
+            ("anchor on its own line", "run: &v\n  " + hidden + "\n", "line 2"),
+            ("anchor on its own line before a block scalar", "run: &v\n  |\n  x ${{ y }} " + big + "\n", "line 2"),
+            ("anchored key", "- &k run: " + hidden + "\n", "line 1"),
+            ("anchored quoted key", '- &k "run": ' + hidden + "\n", "line 1"),
+            ("tagged key", "- !!str run: " + hidden + "\n", "line 1"),
+        )
+        for label, text, where in cases:
+            with self.subTest(case=label):
+                over = workflow_expressions_over_cap(text)
+                self.assertEqual(len(over), 1, over)
+                self.assertTrue(over[0].startswith(where + ": "), over)
+
+    def test_an_if_condition_is_an_expression_without_the_opener(self) -> None:
+        # adversary-810d5a90.json A2: `if:` takes an expression with no `${{ }}` around it, and GitHub measures it too.
+        condition = "github.run_id == '" + "a" * MAX_EXPRESSION_LENGTH + "'"
+        cases = (
+            ("step if", "steps:\n  - if: " + condition + "\n    run: echo ok\n", "line 2"),
+            ("job if", "jobs:\n  a:\n    if: " + condition + "\n", "line 3"),
+            ("quoted key", 'steps:\n  - "if": ' + condition + "\n", "line 2"),
+            ("quoted value", 'steps:\n  - if: "' + condition + '"\n', "line 2"),
+            ("flow step", 'steps: [{if: "' + condition + '", run: x}]\n', "line 1"),
+            ("block scalar", "steps:\n  - if: >-\n      " + condition + "\n", "line 2"),
+            ("anchored key", "- &k if: " + condition + "\n", "line 1"),
+        )
+        for label, text, where in cases:
+            with self.subTest(case=label):
+                over = workflow_expressions_over_cap(text)
+                self.assertEqual(len(over), 1, over)
+                self.assertTrue(over[0].startswith(where + ": "), over)
+        self.assertEqual(workflow_expressions_over_cap("steps:\n  - if: github.run_id == 'x'\n"), [])
+        self.assertEqual(workflow_expressions_over_cap("if: " + "a" * MAX_EXPRESSION_LENGTH + "\n"), [])
+        self.assertEqual(workflow_expressions_over_cap("if: " + "a" * (MAX_EXPRESSION_LENGTH + 1) + "\n"), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
+        # Only `if` is an implicit expression: the same text under another key is a plain string.
+        self.assertEqual(workflow_expressions_over_cap("run: " + condition + "\n"), [])
 
     def test_small_expressions_in_one_flow_collection_are_not_summed(self) -> None:
         # adversary-f8436ef7.json A1 notes: two valid 11029-unit expressions were measured as one 22068-unit expression.
