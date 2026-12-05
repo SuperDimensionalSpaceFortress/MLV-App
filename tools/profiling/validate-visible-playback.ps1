@@ -35,7 +35,7 @@ param(
 # HUB-VM-NO-LOCAL-PLAYBACK-1 guard (tools/profiling/dual-venue/hub-hosts.json; pinned by tools/repo_hygiene/test_hub_vm_no_local_playback.py):
 # no MLVApp playback, smoke or profile run starts on a hub host (VIRTUAL-TEN, a guest on Ultra-Magnus; PC-MINI3, the hub since 2026-11-14). Run it as a venue job through the tracked venue chain.
 $hubHostsNoLocalPlayback = @('VIRTUAL-TEN', 'PC-MINI3')
-if ([Array]::Exists([string[]]$hubHostsNoLocalPlayback, [Predicate[string]]{ param($h) [string]::Equals($h, ([string]$env:COMPUTERNAME).Trim(), [StringComparison]::OrdinalIgnoreCase) }) -and -not [string]::Equals($env:MLVAPP_HUB_PLAYBACK_CI_FIXTURE, 'CI_FIXTURE_ONLY', [StringComparison]::Ordinal)) {
+if (@(foreach ($hubHostNoLocalPlayback in [string[]]$hubHostsNoLocalPlayback) { if ([string]::Equals($hubHostNoLocalPlayback, ([string]$env:COMPUTERNAME).Trim(), [StringComparison]::OrdinalIgnoreCase)) { $true } }).Count -gt 0 -and -not [string]::Equals($env:MLVAPP_HUB_PLAYBACK_CI_FIXTURE, 'CI_FIXTURE_ONLY', [StringComparison]::Ordinal)) {
     [Console]::Error.WriteLine("HUB_VM_LOCAL_PLAYBACK_REFUSED: host $env:COMPUTERNAME is a hub host (tools/profiling/dual-venue/hub-hosts.json); run this as a venue job through the tracked venue chain")
     exit 17
 }

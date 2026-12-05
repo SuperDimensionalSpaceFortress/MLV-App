@@ -7347,6 +7347,39 @@ class LauncherGuardBlockTests(unittest.TestCase):
                         self.assertEqual(0, done.returncode, out)
                         self.assertIn("GUARD-PASSED", done.stdout)
 
+    def test_red_r15_constrained_language_cannot_open_a_launcher_guard(self):
+        # r15 (adversary A1 on f15d3bbb, major, introduced): the r14 guard cast a script block to [Predicate[string]]. Under
+        # ConstrainedLanguage that cast is refused (ConversionSupportedOnlyToCoreTypes), the whole if statement is skipped with
+        # ErrorActionPreference=Continue, and the hub host ran. The guard uses core types only (a foreach statement, [string]::Equals),
+        # so it refuses the hub host in ConstrainedLanguage on both runtimes. Control: a venue host still passes in the same mode.
+        # The refusal line itself ([Console]::Error.WriteLine) is master's text and is refused in this mode too, so this row pins the
+        # exit code and that nothing after the guard runs, not the printed token.
+        cfg = _config()
+        clm = "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'\n$ErrorActionPreference = 'Continue'\n"
+        runtimes = [("pwsh", PWSH)]
+        ps51 = shutil.which("powershell.exe") or shutil.which("powershell")
+        if ps51 and sys.platform == "win32":
+            runtimes.append(("powershell.exe", ps51))
+        for label, exe in runtimes:
+            for name in GUARDED_LAUNCHERS:
+                for host, refused in (("VIRTUAL-TEN", True), ("PC-Mini3", True), ("BACHELOR", False)):
+                    with self.subTest(runtime=label, launcher=name, host=host), tempfile.TemporaryDirectory(prefix="hubvm-clm-") as tmp:
+                        probe = Path(tmp) / "guard.ps1"
+                        probe.write_text(clm + self._guard_block(name) + "\nWrite-Output ('GUARD-PASSED ' + $ExecutionContext.SessionState.LanguageMode)\n",
+                                         encoding="ascii")
+                        env = dict(os.environ, COMPUTERNAME=host)
+                        env.pop(cfg["ciFixtureOverrideEnv"], None)
+                        done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                                              capture_output=True, text=True, timeout=120, env=env)
+                        out = done.stdout + done.stderr
+                        self.assertNotIn("Predicate", out, "the guard must not need a non-core type")
+                        if refused:
+                            self.assertEqual(cfg["refusalExitCode"], done.returncode, out)
+                            self.assertNotIn("GUARD-PASSED", out)
+                        else:
+                            self.assertEqual(0, done.returncode, out)
+                            self.assertIn("GUARD-PASSED ConstrainedLanguage", done.stdout, "the control must run in ConstrainedLanguage")
+
     def test_each_launcher_guard_refuses_every_listed_hub_host_in_any_case(self):
         # HUB-HOSTS-ADD-PC-MINI3-1: the current hub's COMPUTERNAME is 'PC-Mini3'; every host in the json, in every spelling, is refused.
         cfg = _config()
