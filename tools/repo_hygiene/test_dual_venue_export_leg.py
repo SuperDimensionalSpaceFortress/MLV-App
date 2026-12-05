@@ -6503,6 +6503,18 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         for st in ("gone", "mismatch", "unverified"):
             self.assertEqual(got[st], [False, 1], f"A6 {st}: the handle the branch disposed is disposed once, not again by the catch: {got}")
 
+    def test_pin_r11_a4_sibling_the_snapshot_budget_is_taken_as_given(self) -> None:
+        """r11 (adversary pass 15 advisory A4 siblings on 5f2be8bb): Get-AttrCudaProcessTreeSnapshot declared -BudgetMs [double] as well, so an explicit $null bound to 0.0 and the
+        listing ran unbounded. It is taken as given, like the opener's: an explicit $null is spent and the listing is not taken (no baseline). Control: a numeric zero lists."""
+        got = self.snapshot_and_wait(
+            "$a = & $realSnapshot -BaselineOnly -OperationTimeoutSec 5 -BudgetMs $null -Clock { 0.0 }\n"
+            "$b = & $realSnapshot -BaselineOnly -OperationTimeoutSec 5 -BudgetMs 0 -Clock { 0.0 }\n"
+            "[ordered]@{ nullListed = (($a -is [hashtable]) -and $a.Count -gt 0); zeroListed = (($b -is [hashtable]) -and $b.Count -gt 0) } | ConvertTo-Json -Compress", timeout=180)
+        self.assertFalse(got["nullListed"], f"an explicit -BudgetMs $null is spent: no listing is taken: {got}")
+        self.assertTrue(got["zeroListed"], f"control: a numeric zero is unbounded and lists: {got}")
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        self.assertNotIn("[double]$BudgetMs", text, "no -BudgetMs is coerced to a number before the one bound predicate reads it")
+
     def test_job_r11_a2_the_root_membership_read_checks_the_bound_inside_the_native_call(self) -> None:
         """r11 (adversary pass 15 A2 on 5f2be8bb, introduced, major): Wait-AttrCudaProcessJobEmpty read its bound in PowerShell and then called Contains, so the managed binding gap let
         IsProcessInJob start with no allowance left (the guard reads 14999.8 ms, the read starts at 15000.2 ms). Contains now takes the caller's spent check and reads it inside C#, right
