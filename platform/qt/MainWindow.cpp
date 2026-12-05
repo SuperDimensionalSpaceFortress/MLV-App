@@ -8,6 +8,7 @@
 #include "MainWindow.h"
 #include "../../src/batch/CdngSequenceExport.h"
 #include "ui_MainWindow.h"
+#include "BadFrameTickStrip.h"
 #include "CrashForensics.h"
 #include "ExportDimensions.h"
 #include "ExportProcess.h"
@@ -17746,6 +17747,7 @@ void MainWindow::deleteSession()
     m_fileLoaded = false;
     m_dontDraw = true;
     updatePlaybackInfoLabel();   // LOOK-LABEL-PLAYBACK-INFO-1: no clip, no info
+    refreshBadFrameIndicators( true );   // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r1 A13: no clip, no ticks or text
 
     //Set Labels black
     ui->labelScope->setScope( NULL, 0, 0, false, false, ScopesLabel::None );
@@ -19066,6 +19068,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 .arg( m_lastLookAssistAnalysisAutoReason )
                 .arg( static_cast<qulonglong>(
                     m_lastLookAssistAnalysisAutoSampleCount ) ) );
+    }
+    {
+        // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: analyse the frame the viewer shows; a known-bad frame resolves to the
+        // previous good one (never decoded here). r1 adversary A11: after the settled check, which compares the
+        // REQUESTED frame with the last presented request.
+        const int64_t source = mlvResolveDisplayFrame( m_pMlvObject, static_cast<uint64_t>( analysisFrame ) );
+        if( source >= 0 ) analysisFrame = static_cast<int>( source );
     }
 
     // Keep the technical raw fix in sync with the auto look.
@@ -28730,6 +28739,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeStartQualityMode = m_playbackQualityMode;
     m_playbackSmokeStartWorkerThreads = mlvappEffectivePlaybackWorkerThreadCount();
     m_playbackSmokePresentedFrames = 0;
+    m_badFramesSkippedThisPlay = 0;   // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1
     m_playbackSmokePinnedWindow = playback_frame_range::PinnedWindowPresents();   // REFERENCE-FRAME-PRESENTED-COUNT-LOOP-EXIT-1 r8
     m_playbackSmokeParityMatchCount = 0;
     m_playbackSmokeFirstPresentedFrame = -1;
@@ -29276,6 +29286,11 @@ void MainWindow::notePlaybackSmokePresentedFrame(
     m_playbackSmokeLastPresentedTime = now;
     m_playbackSmokeLastPresentedFrame = static_cast<int>( displayFrame );
     ++m_playbackSmokePresentedFrames;
+    // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: a present whose requested frame is known bad showed a substitute (r1
+    // adversary A3: only when one exists; an all-bad clip has none to count).
+    if( m_pMlvObject && mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( displayFrame ) )
+        && mlvResolveDisplayFrame( m_pMlvObject, static_cast<uint64_t>( displayFrame ) ) >= 0 )
+        ++m_badFramesSkippedThisPlay;
     // REFERENCE-FRAME-PRESENTED-COUNT-LOOP-EXIT-1 r8: the distinct source frames of the pinned window shown, which the pinned
     // capture's stop and its exit-11 check both count. The pinned window is the frames Play presents, from the frame after the
     // counter's start frame (on screen when Play starts; Play's first tick advances off it). Armed once, at the first present of a
@@ -32674,6 +32689,14 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                // ENFORCE-4 r2: binds this receipt to the invocation that wrote it (see automationRunNonce()).
                .arg( automationRunNonce() );
 
+    // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 (HUB ADDENDUM): bad_frames_skipped per play. The summary format string is
+    // pinned, so the field rides on this companion line with the same session id.
+    qInfo().noquote()
+        << QStringLiteral( "playback_smoke.summary_bad_frames session=%1 bad_frames_skipped=%2 bad_frames_known=%3" )
+               .arg( static_cast<qulonglong>( m_playbackSmokeSessionId ) )
+               .arg( static_cast<qulonglong>( m_badFramesSkippedThisPlay ) )
+               .arg( static_cast<qlonglong>( m_pMlvObject ? mlvBadFrameCount( m_pMlvObject ) : 0 ) );
+
     // CUDA-HEADROOM-1: an unpaced run says so (the summary format string is pinned); nothing when it is not asked.
     // The nonce goes through a local: the summary's run-nonce .arg is a stop statement pinned to occur exactly once.
     if( mlvappPlaybackUnpacedRequested() )
@@ -35996,7 +36019,12 @@ void MainWindow::whiteBalancePicked( int x, int y )
 
     int temp, tint;
     //qDebug() << "Click in Scene:" << x << y;
-    findMlvWhiteBalance( m_pMlvObject, ui->horizontalSliderPosition->value(), x, y, &temp, &tint, m_wbMode );
+    // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: pick on the frame shown (a known-bad frame shows the previous good one).
+    const int64_t wbSourceFrame = mlvResolveDisplayFrame( m_pMlvObject, ui->horizontalSliderPosition->value() );
+    findMlvWhiteBalance( m_pMlvObject,
+                         wbSourceFrame >= 0 ? static_cast<uint64_t>( wbSourceFrame )
+                                            : static_cast<uint64_t>( ui->horizontalSliderPosition->value() ),
+                         x, y, &temp, &tint, m_wbMode );
     //qDebug() << "wbTemp:" << temp << "wbTint" << tint;
     ui->horizontalSliderTemperature->setValue( temp );
     on_horizontalSliderTemperature_valueChanged( temp );
@@ -37145,10 +37173,110 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
 }
 
 //Draw the frame when render thread is ready
+void MainWindow::refreshBadFrameIndicators( bool force )
+{
+    if( !m_pMlvObject || !m_fileLoaded )
+    {
+        // r1 adversary A13: no clip (closed session, new session): the strip and this indicator's text go away.
+        if( m_badFrameTickStrip ) m_badFrameTickStrip->hide();
+        if( !m_badFrameStatusText.isEmpty() && statusBar()->currentMessage() == m_badFrameStatusText )
+            statusBar()->clearMessage();
+        m_badFrameStatusText.clear();
+        m_badFrameIndicatorClipGeneration = ~0ull;
+        return;
+    }
+    // A new clip: forget the last clip's frames and say what the open found in the index. r1 adversary A7: keyed on
+    // the clip lifecycle generation, which only a clip change moves (a Look Assist toggle does not).
+    const uint64_t clipGeneration = static_cast<uint64_t>( m_clipLifecycleBarrier.generation() );
+    if( clipGeneration != m_badFrameIndicatorClipGeneration )
+    {
+        m_badFrameIndicatorClipGeneration = clipGeneration;
+        m_badFrameLogDedup.reset();
+        m_badFrameIndicatorCount = -1;
+        force = true;
+        if( m_pMlvObject->index_damage_regions > 0 || m_pMlvObject->index_placeholder_frames > 0 )
+        {
+            logInteractionEvent( QStringLiteral( "clip.index_damage" ),
+                                 QStringLiteral( "regions=%1 placeholders=%2 frames=%3" )
+                                     .arg( m_pMlvObject->index_damage_regions )
+                                     .arg( m_pMlvObject->index_placeholder_frames )
+                                     .arg( static_cast<qulonglong>( getMlvFrames( m_pMlvObject ) ) ) );
+        }
+    }
+    const int64_t badCount = mlvBadFrameCount( m_pMlvObject );   // atomic read
+    const int total = static_cast<int>( getMlvFrames( m_pMlvObject ) );
+    const int cutIn = ui->spinBoxCutIn->value();
+    const int cutOut = ui->spinBoxCutOut->value();
+    const int sliderWidth = ui->horizontalSliderPosition->width();
+    if( !force && badCount == m_badFrameIndicatorCount && cutIn == m_badFrameIndicatorCutIn
+        && cutOut == m_badFrameIndicatorCutOut && total == m_badFrameIndicatorTotal
+        && sliderWidth == m_badFrameIndicatorWidth )
+    {
+        // r1 adversary A13: a timed notice that replaced this text and then expired leaves the bar empty; show the
+        // indicator again (another notice still on screen is left alone).
+        if( !m_badFrameStatusText.isEmpty() && statusBar()->currentMessage().isEmpty() )
+            statusBar()->showMessage( m_badFrameStatusText, 0 );
+        return;
+    }
+    const bool countChanged = badCount != m_badFrameIndicatorCount;
+    m_badFrameIndicatorCount = badCount;
+    m_badFrameIndicatorCutIn = cutIn;
+    m_badFrameIndicatorCutOut = cutOut;
+    m_badFrameIndicatorTotal = total;
+    m_badFrameIndicatorWidth = sliderWidth;
+
+    std::vector<uint64_t> badFrames( static_cast<size_t>( qMax<int64_t>( 0, badCount ) ) );
+    if( !badFrames.empty() )
+    {
+        const int copied = mlvCopyBadFrames( m_pMlvObject, badFrames.data(), static_cast<int>( badFrames.size() ) );
+        badFrames.resize( static_cast<size_t>( qMax( 0, copied ) ) );
+    }
+    if( countChanged )
+    {
+        // One INFO line per newly bad frame (the normal app log, not a debug printf).
+        for( uint64_t frame : badFrames )
+        {
+            if( !m_badFrameLogDedup.shouldLog( frame ) ) continue;
+            logInteractionEvent( QStringLiteral( "playback.bad_frame" ),
+                                 BadFramePlaybackPolicy::badFrameLogFields(
+                                     frame,
+                                     m_pMlvObject->video_index && frame < getMlvFrames( m_pMlvObject )
+                                             && m_pMlvObject->video_index[frame].frame_size == 0
+                                         ? "block_lost"
+                                         : "decode_failed",
+                                     mlvResolveDisplayFrame( m_pMlvObject, frame ) ) );
+        }
+    }
+
+    if( !m_badFrameTickStrip ) m_badFrameTickStrip = new BadFrameTickStrip( ui->horizontalSliderPosition );
+    m_badFrameTickStrip->update( badFrames, static_cast<uint64_t>( qMax( 0, total ) ),
+                                 static_cast<uint64_t>( qMax( 1, cutIn ) ), static_cast<uint64_t>( qMax( 1, cutOut ) ) );
+
+    const QString text = BadFramePlaybackPolicy::combinedStatusText(
+        static_cast<uint64_t>( qMax<int64_t>( 0, badCount ) ),
+        static_cast<uint64_t>( qMax( 1, cutIn ) ), static_cast<uint64_t>( qMax( 1, cutOut ) ),
+        static_cast<uint64_t>( qMax( 0, total ) ) );
+    if( text != m_badFrameStatusText )
+    {
+        // Only this indicator's own text is replaced or cleared; another notice in the bar is left alone.
+        if( text.isEmpty() )
+        {
+            if( statusBar()->currentMessage() == m_badFrameStatusText ) statusBar()->clearMessage();
+        }
+        else
+        {
+            statusBar()->showMessage( text, 0 );
+        }
+        m_badFrameStatusText = text;
+    }
+}
+
 void MainWindow::drawFrameReady()
 {
     const GuiOtherBusyScope otherBusySpan( this, gui_present_gap::OtherBusySpan::DrawFrameReady );
     const PlaybackDueWakeDeferScope dueWakeDeferScope( this );   // FULLSCREEN-S1S2-PRESENT-GAP-1: never an advance inside a present
+    // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: an atomic count read; does nothing unless the bad set or the cut changed.
+    refreshBadFrameIndicators( false );
     // A frame that outlasted the drain bound presents on landing, never under the analysis.
     if( m_lookAssistPump.holdsPresentation() )
     {
@@ -38701,12 +38829,14 @@ void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)
         pic.setDevicePixelRatio( devicePixelRatio() );
         m_pTcLabel->setPixmap( pic );
     }
+    refreshBadFrameIndicators( false );   // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 (HUB ADDENDUM): cut text + shading
 }
 
 //Cut Out Value changed
 void MainWindow::on_spinBoxCutOut_valueChanged(int arg1)
 {
     ui->spinBoxCutIn->setMaximum( arg1 );
+    refreshBadFrameIndicators( false );   // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 (HUB ADDENDUM): cut text + shading
 
     //Refresh Timecode Label
     if( m_fileLoaded && m_tcModeDuration )

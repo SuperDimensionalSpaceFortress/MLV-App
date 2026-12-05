@@ -1,0 +1,153 @@
+#ifndef BADFRAMEPLAYBACKPOLICY_H
+#define BADFRAMEPLAYBACKPOLICY_H
+
+// PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: the GUI side of bad-frame playback, header-only so the console suite tests it
+// (tests/console/test_corrupt_frame_resilience.cpp, row R10). The core decides which frames are bad
+// (mlvFrameIsKnownBad / mlvResolveDisplayFrame, src/mlv); this header decides what the viewer shows and says about it.
+//
+// Policy: hold the previous good frame. The requested frame keeps the clock, the slider, audio and telemetry; the
+// SOURCE frame (what is decoded and shown) is the core's resolution of it. A leading bad run falls forward to the first
+// good frame. With no good frame at all the requested frame is rendered and fails like any other bad frame.
+
+#include <QString>
+
+#include <algorithm>
+#include <cstdint>
+#include <unordered_set>
+#include <vector>
+
+namespace BadFramePlaybackPolicy
+{
+
+// resolvedByCore is mlvResolveDisplayFrame(video, requested): the frame to show, or -1 when every frame is bad.
+inline int64_t sourceFrameFor( int64_t requested, int64_t resolvedByCore )
+{
+    return resolvedByCore >= 0 ? resolvedByCore : requested;
+}
+
+inline bool isSubstituted( int64_t requested, int64_t source )
+{
+    return requested != source;
+}
+
+// r1 pass-2 A1 (r2: one copy, run by RenderFrameThread's decode worker and by the pipeline row): decode the source of
+// `requested`; when that decode fails (the core has just marked the frame bad) re-resolve and decode the new substitute,
+// stepping back through a damaged SPAN until an intact frame decodes. Bounded by maxSteps, and it stops as soon as the
+// resolution no longer moves. resolve(requested) is sourceFrameFor(requested, mlvResolveDisplayFrame(...)); decode(f) is
+// true when frame f decoded. *sourceOut is the last frame tried; false = nothing decoded (the caller shows no stale data).
+template <typename Resolve, typename Decode>
+inline bool acquireHeldFrame( int64_t requested, Resolve resolve, Decode decode, int64_t *sourceOut, int maxSteps = 64 )
+{
+    int64_t source = resolve( requested );
+    bool ok = decode( source );
+    for( int step = 0; step < maxSteps && !ok; ++step )
+    {
+        const int64_t substitute = resolve( requested );
+        if( substitute == source ) break;
+        source = substitute;
+        ok = decode( source );
+    }
+    if( sourceOut ) *sourceOut = source;
+    return ok;
+}
+
+// Status-bar text for the bad-frame count; empty when the clip has none.
+inline QString skippedStatusText( uint64_t badCount )
+{
+    if( badCount == 0 ) return QString();
+    if( badCount == 1 ) return QStringLiteral( "Skipped 1 bad frame" );
+    return QStringLiteral( "Skipped %1 bad frames" ).arg( static_cast<qulonglong>( badCount ) );
+}
+
+// HUB ADDENDUM: a stored cut narrower than the clip reads "Cut <in>-<out> of <total>" (1-based, inclusive, as the cut
+// controls show them), so a cut is never mistaken for a damaged-frame wall. Empty when the cut spans the whole clip.
+inline bool cutIsNarrowerThanClip( uint64_t cutIn1, uint64_t cutOut1, uint64_t totalFrames )
+{
+    return totalFrames > 0 && ( cutIn1 > 1 || cutOut1 < totalFrames );
+}
+
+inline QString cutStatusText( uint64_t cutIn1, uint64_t cutOut1, uint64_t totalFrames )
+{
+    if( !cutIsNarrowerThanClip( cutIn1, cutOut1, totalFrames ) ) return QString();
+    return QStringLiteral( "Cut %1-%2 of %3" )
+        .arg( static_cast<qulonglong>( cutIn1 ) )
+        .arg( static_cast<qulonglong>( cutOut1 ) )
+        .arg( static_cast<qulonglong>( totalFrames ) );
+}
+
+// Both texts in one status line ("" when neither applies).
+inline QString combinedStatusText( uint64_t badCount, uint64_t cutIn1, uint64_t cutOut1, uint64_t totalFrames )
+{
+    const QString bad = skippedStatusText( badCount );
+    const QString cut = cutStatusText( cutIn1, cutOut1, totalFrames );
+    if( bad.isEmpty() ) return cut;
+    if( cut.isEmpty() ) return bad;
+    return bad + QStringLiteral( " | " ) + cut;
+}
+
+// Slider x (0..widthPx-1) of a 0-based frame; the slider's range is 0..totalFrames-1.
+inline int tickX( uint64_t frame, uint64_t totalFrames, int widthPx )
+{
+    if( widthPx <= 1 || totalFrames <= 1 ) return 0;
+    const uint64_t last = totalFrames - 1;
+    const uint64_t clamped = frame > last ? last : frame;
+    return static_cast<int>( ( clamped * static_cast<uint64_t>( widthPx - 1 ) + last / 2 ) / last );
+}
+
+// Distinct, ascending tick positions for a set of bad frames (several frames can share a pixel).
+inline std::vector<int> tickPositions( const std::vector<uint64_t> &badFrames, uint64_t totalFrames, int widthPx )
+{
+    std::vector<int> out;
+    if( widthPx <= 0 || totalFrames == 0 ) return out;
+    std::vector<uint64_t> sorted( badFrames );
+    std::sort( sorted.begin(), sorted.end() );
+    for( uint64_t f : sorted )
+    {
+        if( f >= totalFrames ) continue;
+        const int x = tickX( f, totalFrames, widthPx );
+        if( out.empty() || out.back() != x ) out.push_back( x );
+    }
+    return out;
+}
+
+// Shaded spans [x0, x1) of the slider outside an active cut (1-based inclusive cut); empty spans are dropped.
+struct ShadeSpan
+{
+    int x0;
+    int x1;
+};
+
+inline std::vector<ShadeSpan> cutShadeSpans( uint64_t cutIn1, uint64_t cutOut1, uint64_t totalFrames, int widthPx )
+{
+    std::vector<ShadeSpan> out;
+    if( !cutIsNarrowerThanClip( cutIn1, cutOut1, totalFrames ) || widthPx <= 0 ) return out;
+    const int inX = tickX( cutIn1 - 1, totalFrames, widthPx );
+    const int outX = tickX( cutOut1 - 1, totalFrames, widthPx );
+    if( inX > 0 ) out.push_back( ShadeSpan{ 0, inX } );
+    if( outX + 1 < widthPx ) out.push_back( ShadeSpan{ outX + 1, widthPx } );
+    return out;
+}
+
+// One "playback.bad_frame" log line per newly bad frame of a clip; reset on clip change.
+class LogDedup
+{
+public:
+    bool shouldLog( uint64_t frame ) { return m_logged.insert( frame ).second; }
+    void reset() { m_logged.clear(); }
+    size_t loggedCount() const { return m_logged.size(); }
+
+private:
+    std::unordered_set<uint64_t> m_logged;
+};
+
+inline QString badFrameLogFields( uint64_t frame, const char *reason, int64_t substitute )
+{
+    return QStringLiteral( "frame=%1 reason=%2 substitute=%3" )
+        .arg( static_cast<qulonglong>( frame ) )
+        .arg( QString::fromLatin1( reason ? reason : "decode_failed" ) )
+        .arg( static_cast<qlonglong>( substitute ) );
+}
+
+} // namespace BadFramePlaybackPolicy
+
+#endif // BADFRAMEPLAYBACKPOLICY_H
