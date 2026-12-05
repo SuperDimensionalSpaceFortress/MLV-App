@@ -186,9 +186,14 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
  * which takes that name away). Some drives (sshfs, SMB with noserverino) give two names of one file two numbers, so a
  * different number alone never fails. r7 (adversary 2c37cbc5 A1): nor do equal bytes alone prove this file, since
  * another writer's frame has the same bytes: with a different number, only equal bytes AND equal attributes AND a
- * partial name not shown to be another file's are this file; unreadable bytes are never proof. What stays: a file that
- * another process makes equal in every one of these (bytes, link count, size, mode, owner, time) and puts under the
- * final's name in the moment after the link, on a drive that numbers each name. */
+ * partial name not shown to be another file's are this file; unreadable bytes are never proof. r9 (HUB RULING
+ * 2026-12-04T18:14:28Z, G5): the times in `attrs_same` are the modification AND change times, to the nanosecond where
+ * the build reads them (dngFileTimesSame), so a file another process writes with this writer's bytes in the same second
+ * is no longer taken for this file, after the link or after a no-replace rename (where `source_same` is -1). What
+ * stays: a file another process makes equal in every one of these (bytes, link count, size, mode, owner, both times to
+ * the volume's resolution) and puts under the partial's or the final's name in that moment, on a drive that numbers
+ * each name or has no hard links; on a volume that keeps times coarsely (FAT: 2 s modification time; Linux vfat keeps the
+ * change time as the creation time, 10 ms) that is a window of that size, not of a second. */
 int dngPublishedFinalOutcome(int number_same, int bytes_same, int attrs_same, int source_same);
 /* DNG-PUBLISH-RACE-HARDEN-1 r9 (HUB RULING 2026-12-04T18:14:28Z, G5): the time part of `attrs_same` above, any host.
  * a_* are the held file's modification and change times (seconds and nanoseconds), b_* the final's; `nsec_known` is 1

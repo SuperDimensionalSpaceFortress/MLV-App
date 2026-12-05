@@ -3193,14 +3193,17 @@ int dngPublishedFinalOutcome(int number_same, int bytes_same, int attrs_same, in
     return bytes_same == 1 && attrs_same == 1 && source_same != 0 ? 0 : 2;
 }
 
-/* r9 (HUB RULING 2026-12-04T18:14:28Z G5): the time part of the attribute compare (dng.h), compiled on every host */
+/* r9 (HUB RULING 2026-12-04T18:14:28Z G5): the time part of the attribute compare (dng.h), compiled on every host. Before
+ * r9 only the modification second was compared, so a file another process wrote in the same second with this writer's
+ * bytes read as this file on the rename path. Now both the modification and the change time, to the nanosecond where
+ * the build reads it: one file under two names has one inode and so one pair of times. */
 int dngFileTimesSame(long long a_mtime_sec, long long a_mtime_nsec, long long a_ctime_sec, long long a_ctime_nsec,
                      long long b_mtime_sec, long long b_mtime_nsec, long long b_ctime_sec, long long b_ctime_nsec,
                      int nsec_known)
 {
-    (void)a_mtime_nsec; (void)a_ctime_sec; (void)a_ctime_nsec; (void)b_mtime_nsec; (void)b_ctime_sec;
-    (void)b_ctime_nsec; (void)nsec_known;
-    return a_mtime_sec == b_mtime_sec;
+    if(a_mtime_sec != b_mtime_sec || a_ctime_sec != b_ctime_sec) return 0;
+    if(nsec_known && (a_mtime_nsec != b_mtime_nsec || a_ctime_nsec != b_ctime_nsec)) return 0;
+    return 1;
 }
 
 /* the errno dngCommitPartial leaves with DNG_COMMIT_NO_ATOMIC_PUBLISH */
@@ -3724,6 +3727,23 @@ static int dng_open_for_compare(const char * path)
     return at_fd;
 }
 
+/* r9 (G5): the nanoseconds of a struct stat's modification and change times where this build has them. macOS names them
+ * st_mtimespec/st_ctimespec; glibc (POSIX 2008 visible), musl and the BSDs define st_mtime as st_mtim.tv_sec, which is
+ * the sign that st_mtim/st_ctim exist. Otherwise only the seconds are compared (DNG_ST_NSEC_KNOWN 0). */
+#if defined(__APPLE__)
+#define DNG_ST_MTIME_NSEC(s) ((long long)(s).st_mtimespec.tv_nsec)
+#define DNG_ST_CTIME_NSEC(s) ((long long)(s).st_ctimespec.tv_nsec)
+#define DNG_ST_NSEC_KNOWN 1
+#elif defined(st_mtime)
+#define DNG_ST_MTIME_NSEC(s) ((long long)(s).st_mtim.tv_nsec)
+#define DNG_ST_CTIME_NSEC(s) ((long long)(s).st_ctim.tv_nsec)
+#define DNG_ST_NSEC_KNOWN 1
+#else
+#define DNG_ST_MTIME_NSEC(s) 0LL
+#define DNG_ST_CTIME_NSEC(s) 0LL
+#define DNG_ST_NSEC_KNOWN 0
+#endif
+
 /* r5: reads up to `size` bytes at `offset`, all of them unless the file ends first; the count, or -1 on an error */
 static long long dng_read_at(int fd, unsigned char * data, size_t size, long long offset)
 {
@@ -3743,7 +3763,9 @@ static long long dng_read_at(int fd, unsigned char * data, size_t size, long lon
  * file), -1 when either cannot be read. Sizes are not asked: both files are read to their ends.
  * r7 (adversary 2c37cbc5 A1): *attrs_same is whether the attributes of the file `path` opened are the held file's: link
  * count, size, mode, owner and modification time (seconds), all of the file, not of a name, so a drive that numbers each
- * name still reports them alike for two names of one file; -1 when either cannot be read. */
+ * name still reports them alike for two names of one file; -1 when either cannot be read.
+ * r9 (G5): the modification and change times are compared to the nanosecond where the build reads them
+ * (dngFileTimesSame). */
 static int dng_name_has_bytes_of(const char * path, int held_fd, int * attrs_same)
 {
     *attrs_same = -1;
@@ -3759,8 +3781,10 @@ static int dng_name_has_bytes_of(const char * path, int held_fd, int * attrs_sam
         if(fstat(held_fd, &held_st) == 0)
             *attrs_same = st.st_nlink == held_st.st_nlink && st.st_size == held_st.st_size
                           && st.st_mode == held_st.st_mode && st.st_uid == held_st.st_uid
-                          && dngFileTimesSame((long long)st.st_mtime, 0, (long long)st.st_ctime, 0,
-                                              (long long)held_st.st_mtime, 0, (long long)held_st.st_ctime, 0, 0) == 1;
+                          && dngFileTimesSame((long long)st.st_mtime, DNG_ST_MTIME_NSEC(st), (long long)st.st_ctime,
+                                              DNG_ST_CTIME_NSEC(st), (long long)held_st.st_mtime,
+                                              DNG_ST_MTIME_NSEC(held_st), (long long)held_st.st_ctime,
+                                              DNG_ST_CTIME_NSEC(held_st), DNG_ST_NSEC_KNOWN) == 1;
         if(!S_ISREG(st.st_mode)) same = 0;
         else
         {
@@ -4139,14 +4163,87 @@ static int dng_name_identity(const char * path, unsigned long long * id_volume, 
  * offers no call to close (there is no unlink-if-this-file); it needs a same-user process renaming this writer's own
  * tokened name at that instant.
  * r7 (adversary 2c37cbc5 A3): Windows closes that gap. The name is opened with DELETE access and without delete sharing,
- * the identity is read on that handle, and the name is removed through it (FileDispositionInfo): while the handle is open
- * no other process can rename or delete the file, so the name removed is the name checked. A name another process holds
- * open with delete access cannot be opened so: it is retried, and then left (1). */
+ * the identity is read on that handle, and the name is removed through it: while the handle is open no other process can
+ * rename or delete the file, so the name removed is the name checked. r9 (HUB RULING 2026-12-04T18:14:28Z, G7): the
+ * removal is FileDispositionInfoEx (class 21) with POSIX semantics first, then, on a volume without it (FAT), the older
+ * FileDispositionInfo after the name was moved out of the folder by the same handle (G6, dng_rename_handle_aside_w).
+ * A name another process holds open without delete sharing (a scanner, a sync client, an indexer) cannot be opened so:
+ * it is retried after a short wait that doubles (2, 4, ... 64, then 100 ms; 226 ms in all over the 8 tries, never more),
+ * and then left (1). Before r9 the 8 tries ran back to back, all within a moment, so such a handle held for a few
+ * milliseconds failed a re-export whose final already held the new frame (DNG_COMMIT_PARTIAL_LEFT). */
+#if defined(_WIN32) || defined(__WIN32)
+static const DWORD dng_remove_retry_wait_ms[7] = { 2, 4, 8, 16, 32, 64, 100 };
+
+/* r9 (HUB RULING 2026-12-04T18:14:28Z, G6): gives the file open as `h` (by the name path_w, with DELETE access) a new name
+ * next to it that nothing has (path_w + ".gone-<pid>-<n>"), by the handle, without replacing. The older
+ * FileDispositionInfo leaves a removed name in the folder ("delete pending") until the file's last handle closes, which
+ * the writer's own pin keeps open; then the take-away's move onto the aside name fails. Moving the name off first frees
+ * it at once; the new name goes with the last handle. 0 with *renamed_w (the caller frees it), 1 when not renamed. */
+static int dng_rename_handle_aside_w(HANDLE h, const wchar_t * path_w, wchar_t ** renamed_w)
+{
+    static volatile LONG gone_counter = 0;
+    *renamed_w = NULL;
+    const size_t path_chars = wcslen(path_w);
+    for(int attempt = 0; attempt < 4; attempt++)
+    {
+        char suffix[64];
+        snprintf(suffix, sizeof(suffix), ".gone-%lu-%ld", (unsigned long)GetCurrentProcessId(),
+                 (long)InterlockedIncrement(&gone_counter));
+        const size_t suffix_chars = strlen(suffix);
+        wchar_t * name_w = (wchar_t*)malloc((path_chars + suffix_chars + 1) * sizeof(wchar_t));
+        if(!name_w) return 1;
+        memcpy(name_w, path_w, path_chars * sizeof(wchar_t));
+        for(size_t i = 0; i < suffix_chars; i++) name_w[path_chars + i] = (wchar_t)(unsigned char)suffix[i];
+        name_w[path_chars + suffix_chars] = L'\0';
+        const size_t name_bytes = (path_chars + suffix_chars) * sizeof(wchar_t);
+        FILE_RENAME_INFO * rename_info = (FILE_RENAME_INFO*)calloc(1, sizeof(FILE_RENAME_INFO) + name_bytes);
+        if(!rename_info)
+        {
+            free(name_w);
+            return 1;
+        }
+        rename_info->ReplaceIfExists = FALSE;
+        rename_info->FileNameLength = (DWORD)name_bytes;
+        memcpy(rename_info->FileName, name_w, name_bytes);
+        const BOOL ok = SetFileInformationByHandle(h, FileRenameInfo, rename_info,
+                                                   (DWORD)(sizeof(FILE_RENAME_INFO) + name_bytes));
+        const DWORD rename_error = GetLastError();
+        free(rename_info);
+        if(ok)
+        {
+            *renamed_w = name_w;
+            return 0;
+        }
+        free(name_w);
+        if(rename_error != ERROR_ALREADY_EXISTS && rename_error != ERROR_FILE_EXISTS) return 1;
+    }
+    return 1;
+}
+
+/* r9 (G6): gives the file open as `h` the name to_w back, by the handle, without replacing; 0 done, 1 not */
+static int dng_rename_handle_back_w(HANDLE h, const wchar_t * to_w)
+{
+    const size_t name_bytes = wcslen(to_w) * sizeof(wchar_t);
+    FILE_RENAME_INFO * rename_info = (FILE_RENAME_INFO*)calloc(1, sizeof(FILE_RENAME_INFO) + name_bytes);
+    if(!rename_info) return 1;
+    rename_info->ReplaceIfExists = FALSE;
+    rename_info->FileNameLength = (DWORD)name_bytes;
+    memcpy(rename_info->FileName, to_w, name_bytes);
+    const BOOL ok = SetFileInformationByHandle(h, FileRenameInfo, rename_info,
+                                               (DWORD)(sizeof(FILE_RENAME_INFO) + name_bytes));
+    free(rename_info);
+    return ok ? 0 : 1;
+}
+#endif
+
 static int dng_remove_name_of_file(const char * path, unsigned long long id_volume, unsigned long long id_file)
 {
 #if defined(_WIN32) || defined(__WIN32)
+    DWORD wait_ms = 0; /* r9 (G7): set only by a sharing violation, so no other retry waits */
     for(int attempt = 0; attempt < 8; attempt++)
     {
+        if(wait_ms > 0) Sleep(wait_ms);
+        wait_ms = 0;
         if(dng_replace_failure_stage == 34 && attempt == 0) /* test seam: another process holds the name open, briefly */
             dng_seam_add_name(path, NULL);
         wchar_t * path_w = dng_long_path_w(path, NULL);
@@ -4154,33 +4251,39 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
         const HANDLE h = CreateFileW(path_w, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                                      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         const DWORD open_error = GetLastError();
-        free(path_w);
         if(h == INVALID_HANDLE_VALUE)
         {
+            free(path_w);
             if(open_error == ERROR_FILE_NOT_FOUND || open_error == ERROR_PATH_NOT_FOUND) return 0; /* gone */
-            if(open_error == ERROR_SHARING_VIOLATION || open_error == ERROR_ACCESS_DENIED) continue;
+            if(open_error == ERROR_SHARING_VIOLATION || open_error == ERROR_ACCESS_DENIED)
+            {
+                if(attempt < 7) wait_ms = dng_remove_retry_wait_ms[attempt];
+                continue;
+            }
             return 1; /* cannot tell */
         }
         unsigned long long volume = 0, file = 0;
         if(dng_handle_identity(h, &volume, &file) != 0)
         {
             CloseHandle(h);
+            free(path_w);
             return 1; /* cannot tell */
         }
         if(volume != id_volume || file != id_file)
         {
             CloseHandle(h);
+            free(path_w);
             return 0; /* another file's name: never this writer's to remove */
         }
         if(dng_replace_failure_stage == 32) /* test seam: another process swaps its own file onto the name right now */
             dng_seam_add_name(path, path);
         int removed = -1;
+        int name_lost = 0; /* r9 (G6): the name was moved off and could not be given back */
         if(dng_replace_failure_stage != 16 && dng_replace_failure_stage != 25) /* test seam: fails without effect */
         {
             /* POSIX semantics (FileDispositionInfoEx, class 21, flags DELETE | POSIX_SEMANTICS), as DeleteFileW uses:
              * the name leaves the folder when this handle closes, even while another handle (the writer's own pin)
-             * is open; the older FileDispositionInfo would leave it "delete pending" until every handle closes, and
-             * the take-away's move onto that name would fail. Volumes without it (FAT) take the older call. */
+             * is open. */
             ULONG disposition_ex = 0x1u | 0x2u;
             /* test seam 33, 35: the volume has no class 21 (FAT), so the older call is taken */
             if(dng_replace_failure_stage != 33 && dng_replace_failure_stage != 35
@@ -4188,13 +4291,22 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
                 removed = 0;
             else
             {
+                /* r9 (G6): the older FileDispositionInfo, after the name was moved off (above): the name `path` is free
+                 * at once, and the moved name goes with the file's last handle. When the move cannot be made the name
+                 * stays "delete pending" as before r9. When the disposition then fails, the name is given back. */
+                wchar_t * gone_w = NULL;
+                const int moved_off = dng_rename_handle_aside_w(h, path_w, &gone_w) == 0;
                 FILE_DISPOSITION_INFO disposition;
                 disposition.DeleteFile = TRUE;
                 if(SetFileInformationByHandle(h, FileDispositionInfo, &disposition, sizeof(disposition))) removed = 0;
+                else if(moved_off && dng_rename_handle_back_w(h, path_w) != 0) name_lost = 1;
+                free(gone_w);
             }
         }
         CloseHandle(h); /* the name goes with the last handle */
+        free(path_w);
         if(removed == 0) return 0;
+        if(name_lost) return 1; /* this file is under a ".gone" name it could not be shown to leave */
     }
     return 1;
 #else
