@@ -45,6 +45,9 @@ try {
         if ($i.sha -isnot [string]) { throw "the request is not well formed: an item's sha is not a string" }
         if ($i.floor -isnot [bool]) { throw "the request is not well formed: an item's floor is not a Boolean" }
     }
+    # r9 fix iteration 2 (adversary-fe9f87bc.json A1): the waiter's start bound (its launch stamp startTs and startTicks), so READY's delivery is measured too; optional
+    # (a direct call may omit both), and when present each is a JSON integer
+    foreach ($f in 'startTs', 'startTicks') { if ($null -ne $req.$f -and $req.$f -isnot [long] -and $req.$f -isnot [int]) { throw "the request is not well formed: $f is not a JSON integer" } }
 } catch {
     $out.WriteLine([string][Diagnostics.Stopwatch]::GetTimestamp() + ' FAIL ' + (([string]$_.Exception.Message) -replace '[\r\n]+', ' '))
     exit 1
@@ -52,7 +55,9 @@ try {
 $endTs = [long]$req.endTs
 $stallTicks = [long]$req.stallTicks
 $minTicks = [long]$req.minTicks
-$script:last = [long]0
+$script:last = $(if ($null -ne $req.startTs -and $null -ne $req.startTicks) { [long]$req.startTs } else { [long]0 })
+$startTicks = $(if ($null -ne $req.startTicks) { [long]$req.startTicks } else { [long]0 })
+$script:ready = $false
 $script:typedN = 0
 $script:parkSeen = 0
 $script:late = $null
@@ -66,10 +71,13 @@ function Say([string]$Kind, [string]$Payload = '') {
     # r9 fix iteration 1 (adversary-6c7f510e.json A3): the line is DELIVERED once its write (flushed) returned; a counter read now is that instant. A line stamped inside its
     # interval but delivered after it (the child paused between its stamp and its write, or blocked on a full pipe) may already have been judged a stall by the waiter (no
     # line delivered by the interval's end), so the child takes that delivery as its own stall: it records it and issues no further lookup, open or read (Check halts),
-    # and its HALT names it ('late <the interval's start stamp> <delivered>') for the waiter to verify. READY opens the first interval, so it has none to be late in.
+    # and its HALT names it ('late <the interval's start stamp> <delivered>') for the waiter to verify.
+    # r9 fix iteration 2 (adversary-fe9f87bc.json A1): READY is measured too, against the waiter's start bound (startTs + startTicks, when the request carries them).
     $delivered = [Diagnostics.Stopwatch]::GetTimestamp()
-    if ($null -eq $script:late -and $script:last -ne 0 -and $delivered -gt $script:last + $stallTicks) { $script:late = 'late ' + [string]$script:last + ' ' + [string]$delivered }
+    $limit = $(if ($script:ready) { $stallTicks } else { $startTicks })
+    if ($null -eq $script:late -and $script:last -ne 0 -and $delivered -gt $script:last + $limit) { $script:late = 'late ' + [string]$script:last + ' ' + [string]$delivered }
     $script:last = $ts
+    $script:ready = $true
 }
 
 function Stop-Child {
@@ -159,7 +167,11 @@ try {
         if ($stop) { break }
         if ($got -cne [string]$i.sha) { Line ('MISMATCH:' + $tag + ':' + $got) }
     }
+    # r9 fix iteration 2 (adversary-fe9f87bc.json A1): a late delivery already recorded is a stop, never an END; and an END that was ITSELF delivered late is followed by
+    # the HALT naming it and a non-zero exit, so the waiter (an END answers only with a zero exit) never takes it as an answer
+    if ($null -ne $script:late) { Stop-Child }
     Say 'END' ([string]$script:typedN)
+    if ($null -ne $script:late) { Say 'HALT' $script:late; exit 1 }
     exit 0
 } catch {
     try { Say 'FAIL' (([string]$_.Exception.Message) -replace '[\r\n]+', ' ') } catch { }

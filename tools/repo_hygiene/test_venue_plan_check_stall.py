@@ -919,12 +919,14 @@ class PlanCheckStallTests(unittest.TestCase):
 
     def test_r9_p19_a3_the_waiter_reads_a_late_delivery_halt_as_the_stall(self) -> None:
         # A3, the waiter's side: a child whose FILE line is stamped in time but whose own delivery check found it late sends 'HALT late <prev stamp> <delivered>'. The
-        # waiter verifies it against the stamp it accepted and the same integers, so the child's stop and the waiter's verdict agree: the stall, naming the file.
+        # waiter verifies it against the stamp it accepted and the same integers, so the child's stop and the waiter's verdict agree: the stall. (Fix iteration 2, pass-20
+        # A2: the FILE line stamped after that interval's start was delivered after its end, so it is rolled back: the stall names the file in progress at the start, the
+        # first item.)
         out = self.direct("$t = [Diagnostics.Stopwatch]::GetTimestamp(); Say READY '' $t; $u = $t + [long]$req.stallTicks - 5; Say FILE 'exe a.exe' $u; "
                           "$d = $t + [long]$req.stallTicks + 7; while ([Diagnostics.Stopwatch]::GetTimestamp() -le $d) { [Threading.Thread]::Sleep(5) }; Say HALT ('late ' + $t + ' ' + $d); "
                           "[Threading.Thread]::Sleep(500)", 1, "30", 30,
                           tail="'STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] ERR=' + $r.error")
-        self.assertIn("STALLED=True ON=[exe a.exe] ERR=", out, out)
+        self.assertIn("STALLED=True ON=[packageZip example-pkg.zip] ERR=", out, out)
 
     def test_r9_p19_a4_a_kill_that_returns_after_five_seconds_is_unconfirmed(self) -> None:
         # A4, its input (tree proof): the verdict, then Kill returns 5.3 s later (VenueTestKillDelayMs). The confirmation is bounded 5 s from the verdict, so a later
@@ -953,6 +955,80 @@ class PlanCheckStallTests(unittest.TestCase):
                           30, "$clock.Elapsed.TotalSeconds + 2.0", 10, seams="$script:VenueTestPreWaitDelayMs = 4000",
                           tail="'ANSWERED=' + $r.answered + ' ERR=' + $r.error")
         self.assertIn("ANSWERED=False ERR=no answer in ", out, out)
+
+    # ---- r9 fix iteration 2 (pass 20, adversary-fe9f87bc.json A1/A2/A5/A6/A7), RED on fe9f87bc (plus only the seam lines) ----
+
+    def p20_request(self, art: Path, **extra: object) -> dict:
+        return {"items": [{"label": "packageZip", "name": "pkg.zip", "path": str(art), "sha": "0" * 64, "floor": True}], "endTs": 10**18, "stallTicks": 10000000,
+                "minTicks": 0, "startDelayMs": 0, "chunkDelayMs": 0, "openLogPath": "", "parkFile": "", "parkNth": 1, "parkMs": 0, "parkLateMs": 0, **extra}
+
+    def test_r9_p20_a1_a_late_end_or_a_late_ready_never_answers(self) -> None:
+        # A1 (blocker), the child's side: (a) its END stamped in time but delivered 1.2 s later (stall 1 s) is followed by 'HALT late' and a non-zero exit, so the waiter's
+        # exit check refuses it (an END answers only with a zero exit); (b) READY delivered past the start bound the waiter set (startTs + startTicks, in the request)
+        # stops the child before any file. RED on fe9f87bc: the late END exited 0, and READY was never checked.
+        art = self.case / "p20-a1.zip"
+        art.write_bytes(b"abc")
+        p = self.run_child(self.p20_request(art, sayParkKind="END", sayParkMs=1200))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertRegex(p.stdout, r"(?m)^\d+ END 1\n\d+ HALT late \d+ \d+$")
+        p = self.run_child(self.p20_request(art, startTs=1, startTicks=1))
+        self.assertRegex(p.stdout, r"\A\d+ READY\n\d+ HALT late 1 \d+\n\Z")
+
+    def test_r9_p20_a1_the_waiter_refuses_an_end_followed_by_a_late_halt(self) -> None:
+        # A1, the waiter's side (a regression guard, not a RED row: the waiter already refused a non-zero exit after END): END stamped in time, then 'HALT late' and
+        # exit 1 (the child's late-END stop) is never answered
+        out = self.direct("$t = [Diagnostics.Stopwatch]::GetTimestamp(); Say READY '' $t; Say END 0 $t; Say HALT ('late ' + $t + ' ' + ($t + [long]$req.stallTicks + 1)); exit 1",
+                          1, "30", 30, tail="'ANSWERED=' + $r.answered + ' ERR=' + $r.error")
+        self.assertIn("ANSWERED=False ERR=", out, out)
+
+    def test_r9_p20_a2_a_late_halt_rolls_back_every_line_stamped_after_its_interval_start(self) -> None:
+        # A2: FILE exe at s, then LINE MISSING stamped in time but (by the child's own reading) delivered past s + stall, then 'HALT late s d'. The stall is the interval
+        # that began at s: the late MISSING is not a typed result and the file is the one in progress at s. And when the HALT's own tick is past the end, the stall's
+        # instant s + stall still came first. RED on fe9f87bc: PARTIAL kept the late MISSING; the HALT past the end read 'late'.
+        child = ("$t = [Diagnostics.Stopwatch]::GetTimestamp(); Say READY '' $t; Say FILE 'exe a.exe' $t; Say LINE MISSING:exe:a.exe ($t + [long]$req.stallTicks - 5); "
+                 "$d = $t + [long]$req.stallTicks + 7; while ([Diagnostics.Stopwatch]::GetTimestamp() -le {wait}) {{ [Threading.Thread]::Sleep(5) }}; Say HALT ('late ' + $t + ' ' + $d); "
+                 "[Threading.Thread]::Sleep(500)")
+        tail = "'STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] PARTIAL=[' + (@($r.partial) -join ',') + ']'"
+        out = self.direct(child.format(wait="$d"), 1, "30", 30, tail=tail)
+        self.assertIn("STALLED=True ON=[exe a.exe] PARTIAL=[]", out, out)
+        # the priority variant, its input: the interval's instant s + stall is 0.05 s before the end, and the HALT (sent once the end passed) is read with the rest by a
+        # waiter away until then. RED on fe9f87bc: the HALT's own tick past the end read 'late'.
+        prio = ("$t = [long]$req.endTs - [long]$req.stallTicks - 500000; Say READY '' $t; Say FILE 'exe a.exe' $t; Say LINE MISSING:exe:a.exe ($t + [long]$req.stallTicks - 5); "
+                "while ([Diagnostics.Stopwatch]::GetTimestamp() -le [long]$req.endTs) { [Threading.Thread]::Sleep(5) }; Say HALT ('late ' + $t + ' ' + ($t + [long]$req.stallTicks + 7)); "
+                "[Threading.Thread]::Sleep(500)")
+        out = self.direct(prio, 1, "$clock.Elapsed.TotalSeconds + 5.0", 30, seams="$script:VenueTestPreWaitDelayMs = 7000", tail=tail)
+        self.assertIn("STALLED=True ON=[exe a.exe] PARTIAL=[]", out, out)
+
+    def test_r9_p20_a5_the_five_seconds_run_from_the_verdict_on_every_path(self) -> None:
+        # A5: (a) a native start failure whose own cleanup takes 5.3 s (the runner's DvCleanupGate) confirms nothing afterwards; (b) a 5.3 s pause after the verdict and
+        # before the kill (VenueTestPreStopDelayMs) leaves no 5 s for the proof. RED on fe9f87bc: both read killConfirmed=True.
+        out = self.direct("Say READY; [Threading.Thread]::Sleep(60000)", 5, "30", 30,
+                          seams=self.JOB_SEAMS + "& $script:VenueDvRunner { $script:DvNewPipeStream = { param([IntPtr]$h) throw [IO.IOException]::new('pipe setup failed') }; "
+                                "$script:DvCleanupGate = { [Threading.Thread]::Sleep(5300) } }",
+                          tail="'ANSWERED=' + $r.answered + ' KILLED=' + $r.killConfirmed + ' PROOF=' + $r.killProof")
+        self.assertIn("ANSWERED=False KILLED=False PROOF=job", out, out)
+        out = self.direct("Say READY; Say FILE 'exe a.exe'; [Threading.Thread]::Sleep(60000)", 1, "30", 30, seams="$script:VenueTestPreStopDelayMs = 5300",
+                          tail="'KILLED=' + $r.killConfirmed + ' ERR=' + $r.error")
+        self.assertIn("KILLED=False ERR=the hash child's process tree could not be confirmed gone within 5 s", out, out)
+
+    def test_r9_p20_a6_an_exited_childs_lines_are_waited_for_however_late_their_read_completes(self) -> None:
+        # A6, scaled: start bound 3 s, end 30 s; a healthy child answers at once and exits; the waiter first drains at 5 s and every drain is blind until 7 s (a read
+        # completion delayed past one 1 s settle). The exited child's output is waited for until it is read (bounded by the end): answered. RED on fe9f87bc: 'did not start'.
+        out = self.direct("Say READY; Say FILE 'packageZip z.zip'; Say READ 4099; Say READ 0; Say END 0; exit 0", 2, "30", 30,
+                          seams="$script:VenueArtifactChildStartSec = 1.0; $script:VenueTestPreWaitDelayMs = 5000; $script:VenueTestDrainBlindUntilMs = 7000",
+                          tail="'ANSWERED=' + $r.answered + ' ERR=' + $r.error")
+        self.assertIn("ANSWERED=True ERR=", out, out)
+
+    def test_r9_p20_a7_a_wait_sized_before_a_pause_grants_nothing_past_the_end(self) -> None:
+        # A7, scaled: end 3 s, stall 30 s; END at once, the child alive 5 s more; the waiter pauses 3 s (past the end) between sizing its exit wait and dispatching it.
+        # The wait is re-sized from a read after the pause: nothing is left, so it looks once, the END is refused and the child killed at once. RED on fe9f87bc: the
+        # stale 2.4 s grant ran past the end (the result came at about 5.5 s).
+        out = self.direct("Say READY; Say END 0; [Threading.Thread]::Sleep(5000); exit 0", 30, "$clock.Elapsed.TotalSeconds + 3.0", 10,
+                          seams="$script:VenueTestPreExitWaitDelayMs = 3000",
+                          tail=f"'ANSWERED=' + $r.answered + ' SEC=' + $clock.Elapsed.TotalSeconds.ToString('0.000', {SEC}) + ' ERR=' + $r.error")
+        m = re.search(r"ANSWERED=False SEC=([0-9.]+) ERR=no answer in ", out)
+        self.assertIsNotNone(m, out)
+        self.assertLess(float(m.group(1)), 4.8, out)
 
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")

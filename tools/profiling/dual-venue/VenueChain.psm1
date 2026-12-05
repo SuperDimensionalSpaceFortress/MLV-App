@@ -1301,6 +1301,8 @@ $script:VenueTestExitLeftMs = 0
 # and the kill sleeps this many ms before it calls Kill (a kill that returns late). Production $false / 0.
 $script:VenueTestDrainBlindOnce = $false
 $script:VenueTestKillDelayMs = 0
+# Test-only (r9 fix iteration 2, adversary-fe9f87bc.json A6): every drain sees no line until this many ms after the launch (a read completion delayed longer). Production 0.
+$script:VenueTestDrainBlindUntilMs = 0
 # Test-only (VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2, adversary-d10f5241.json A2): Read-VenueFileBytesBounded sleeps this many ms after its read answered and before it judges the answer against
 # -EndUtc, as a caller suspended (or a wall clock stepped) inside the read does. Production leaves it 0.
 $script:VenueTestPostReadDelayMs = 0
@@ -1397,9 +1399,12 @@ function Invoke-VenueArtifactHashChild {
     }
     $endTs = $startTs + [long][Math]::Floor($EndSec * $freq)
     if ($script:VenueTestPreBeginDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPreBeginDelayMs) }
+    # r9 fix iteration 2 (adversary-fe9f87bc.json A1): the launch stamp is taken before the request is built, so the child is handed the waiter's own start bound
+    # (startTs + startTicks) and measures its READY's delivery against it, as it measures every later line against the stall bound
+    $launchTs = [Diagnostics.Stopwatch]::GetTimestamp()
     $request = [ordered]@{
         items = @(foreach ($i in $Items) { [ordered]@{ label = [string]$i.label; name = [string]$i.name; path = [string]$i.path; sha = [string]$i.sha; floor = ($null -ne $i.clock) } })
-        endTs = $endTs; stallTicks = $stallTicks; minTicks = $minTicks; startDelayMs = $StartDelayMs
+        endTs = $endTs; stallTicks = $stallTicks; minTicks = $minTicks; startTs = $launchTs; startTicks = $startTicks; startDelayMs = $StartDelayMs
         chunkDelayMs = [int]$script:VenueTestArtifactChunkDelayMs; openLogPath = [string]$script:VenueTestArtifactOpenLogPath
         parkFile = [string]$script:VenueTestPubParkFile; parkNth = [int]$script:VenueTestPubParkNth; parkMs = [int]$script:VenueTestPubParkMs; parkLateMs = [int]$script:VenueTestPubParkLateMs
     }
@@ -1427,8 +1432,10 @@ function Invoke-VenueArtifactHashChild {
     $proc = $null; $childPid = $null; $errTask = $null; $started = $null
     $v = $null; $detail = ''; $code = $null
     $typed = [Collections.Generic.List[string]]::new()
-    $ready = $false; $launchTs = [long]0; $lastTs = [long]0; $lastFile = $first; $lastBytes = [int64]0
-    $accepted = [Collections.Generic.HashSet[long]]::new(); $settled = $false
+    $ready = $false; $lastTs = [long]0; $lastFile = $first; $lastBytes = [int64]0
+    # r9 fix iteration 2 (adversary-fe9f87bc.json A2): every accepted line after READY, in order ([tick, kind, payload]), so a verified late delivery can roll back
+    # everything stamped after the interval it names
+    $accepted = [Collections.Generic.HashSet[long]]::new(); $hist = [Collections.Generic.List[object]]::new()
     # r8 fix 1 (adversary-3652b5a4.json A2): no launch once less than -MinSec is left of the end, read right before the start (and, in a job, right before the resume)
     $inTime = { ([Diagnostics.Stopwatch]::GetTimestamp() + $minTicks) -le $endTs }.GetNewClosure()
     # r8 fix 1 (adversary-3652b5a4.json A1): the child's whole tree is killed and that is CONFIRMED before any verdict returns. With the job proof (the runner loaded it:
@@ -1445,7 +1452,7 @@ function Invoke-VenueArtifactHashChild {
     # r9 fix iteration 1 (adversary-6c7f510e.json A4): the 5 s confirmation is counted from the moment the kill is DECIDED (its first call: the verdict), before Kill() is
     # called, so a Kill() that returns late spends the same 5 s and a proof read past them confirms nothing; and the kill runs ONCE: a later call (the catch, the finally)
     # repeats the kill and the job's terminate without any wait and returns the first result, so no exit path grants a second 5 s.
-    $killState = @{ done = $false; result = $true }
+    $killState = @{ done = $false; result = $true; clock = $null }
     $kill = {
         if ($null -eq $proc) { return $true }
         if ($killState.done) {
@@ -1454,7 +1461,8 @@ function Invoke-VenueArtifactHashChild {
             return $killState.result
         }
         $killState.done = $true
-        $kc = [Diagnostics.Stopwatch]::StartNew()
+        # r9 fix iteration 2 (adversary-fe9f87bc.json A5): the clock the verdict started (below, right after the final verdict), else one started now (a throw's catch)
+        $kc = $(if ($null -ne $killState.clock) { $killState.clock } else { [Diagnostics.Stopwatch]::StartNew() })
         $err = $false
         if ($script:VenueTestKillDelayMs -gt 0) { $stallMs = $script:VenueTestKillDelayMs; $script:VenueTestKillDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
         try { $proc.Kill($true) } catch { $err = $true }
@@ -1473,7 +1481,6 @@ function Invoke-VenueArtifactHashChild {
     }
     $gone = $true
     try {
-        $launchTs = [Diagnostics.Stopwatch]::GetTimestamp()
         $lastTs = $launchTs
         # r9 fix iteration 1 (adversary-6c7f510e.json A1): the not-in-time check also comes BEFORE the job path's creation, so no child is created once under -MinSec is
         # left of the end; a pause between this check and CreateProcessW can still create one, but only suspended: -BeforeResume reads the same check, so it never runs
@@ -1481,6 +1488,9 @@ function Invoke-VenueArtifactHashChild {
         elseif (Test-VenueBoundedJobReady) {
             try { $job = [MlvVenueBoundedJob]::Create() } catch { $job = [IntPtr]::Zero }
             if ($job -ne [IntPtr]::Zero) {
+                # r9 fix iteration 2 (adversary-fe9f87bc.json A5): a start failure's 5 s of proof are counted from BEFORE the start (the failure, and the runner's own cleanup of
+                # it, happen inside it), so time the runner spent cleaning up is never granted again below
+                $startClock = [Diagnostics.Stopwatch]::StartNew()
                 try { $started = & $script:VenueDvRunner { param($j, $s, $b) $n = Get-DvJobNative; if ($null -ne $n) { Start-DvGitInJob -Native $n -Job $j -Psi $s -BeforeResume $b } } $job $psi $inTime } catch { $started = $null }
                 if ($null -ne $started -and $null -ne $started.Failure) {
                     # r9 (adversary-d0956e70.json A1/A2): a typed failure means a child WAS created, so it is a refusal, never a second start (A2), and its result says how far
@@ -1492,8 +1502,7 @@ function Invoke-VenueArtifactHashChild {
                     $failGone = $false; $failProof = 'unproven'
                     if ($fail -ceq 'DV_GIT_RESUME_REFUSED' -or $fail -ceq 'DV_GIT_RESUME_FAILED' -or $fail -ceq 'DV_GIT_STREAM_FAILED') {
                         try { [void][MlvVenueBoundedJob]::Terminate($job) } catch { $null = $_ }
-                        $fc = [Diagnostics.Stopwatch]::StartNew()
-                        $failGone = [bool](Wait-VenueBoundedJobEmpty -Job $job -Clock { $fc.Elapsed.TotalMilliseconds }.GetNewClosure() -BoundMs 5000.0)
+                        $failGone = [bool](Wait-VenueBoundedJobEmpty -Job $job -Clock { $startClock.Elapsed.TotalMilliseconds }.GetNewClosure() -BoundMs 5000.0)
                         $failProof = 'job'
                     }
                     $failErr = $(if ($fail -ceq 'DV_GIT_RESUME_REFUSED') { "no time is left before the hash's end to start it (under $([Math]::Round($MinSec, 2)) s left; the child was created suspended and never resumed)" }
@@ -1536,7 +1545,7 @@ function Invoke-VenueArtifactHashChild {
             # line, and the waiter's read taken before this drain ($now) judges the interval after it exactly as an empty drain's read does (below). An interval that expired
             # before the end is the stall, with the typed lines accepted before it; only otherwise is the EOF a partial result (or the fault a protocol refusal).
             $closed = $null
-            $blind = [bool]$script:VenueTestDrainBlindOnce
+            $blind = [bool]$script:VenueTestDrainBlindOnce -or ([double]([Diagnostics.Stopwatch]::GetTimestamp() - $launchTs) * 1000.0 / $freq -lt [double]$script:VenueTestDrainBlindUntilMs)
             $script:VenueTestDrainBlindOnce = $false
             while ($null -eq $v -and $pending.IsCompleted -and -not $blind) {
                 if ($pending.Status -ne [Threading.Tasks.TaskStatus]::RanToCompletion) { $closed = 'protocol'; $detail = 'its output could not be read'; break }
@@ -1548,6 +1557,31 @@ function Invoke-VenueArtifactHashChild {
                 $ts = [long]0
                 if ($parts.Count -lt 2 -or -not [long]::TryParse($parts[0], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$ts) -or $ts -lt $lastTs) { $v = 'protocol'; $detail = $line; break }
                 $kind = $parts[1]; $payload = $(if ($parts.Count -gt 2) { $parts[2] } else { '' })
+                # r9 fix iteration 1 (adversary-6c7f510e.json A3): 'HALT late <s> <d>' is the child's stop on a line it DELIVERED at d past the interval that began at s. It is
+                # the stall exactly when s is a stamp this waiter accepted, d > s + stallTicks, d is no later than the HALT's own tick, and that interval's instant
+                # s + stallTicks came before the end (the same integers and the same form); anything else is no protocol line.
+                # r9 fix iteration 2 (adversary-fe9f87bc.json A1/A2): it is judged FIRST, before this line's own tick is held against the later interval or the end (its interval
+                # came earlier, so it wins over both), s may be the launch stamp (READY delivered past the start bound: the start refusal), and every line stamped after s was
+                # delivered after that interval's end, so none of them counts: the typed lines, the file and the bytes are rebuilt from the lines stamped at or before s.
+                if ($ready -and $kind -ceq 'HALT' -and $payload -cmatch '^late (\d+) (\d+)\z') {
+                    $ls = [long]0; $ld = [long]0
+                    $okS = [long]::TryParse($Matches[1], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$ls)
+                    $okD = [long]::TryParse($Matches[2], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$ld)
+                    $isStart = ($okS -and $ls -eq $launchTs)
+                    $lim = $(if ($isStart) { $startTicks } else { $stallTicks })
+                    if ($okS -and $okD -and ($isStart -or $accepted.Contains($ls)) -and $ld -gt $ls + $lim -and $ld -le $ts -and ($ls + $lim) -lt $endTs) {
+                        $typed.Clear(); $lastFile = $first; $lastBytes = [int64]0
+                        foreach ($h in $hist) {
+                            if ([long]$h[0] -gt $ls) { break }
+                            $hn = [long]0
+                            if ($h[1] -ceq 'FILE') { $lastFile = $h[2]; $lastBytes = [int64]0 }
+                            elseif ($h[1] -ceq 'READ' -and [long]::TryParse($h[2], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$hn)) { $lastBytes += $hn }
+                            elseif ($h[1] -ceq 'LINE') { $typed.Add($h[2]) }
+                        }
+                        $v = $(if ($isStart) { 'start' } else { 'stall' }); break
+                    }
+                    $v = 'protocol'; $detail = $line; break
+                }
                 # the line's tick FIRST, before its content counts: the interval it closes, then the end
                 $bound = $(if ($ready) { $lastTs + $stallTicks } else { $launchTs + $startTicks })
                 if ($ts -gt $bound -and $bound -lt $endTs) { $v = $(if ($ready) { 'stall' } else { 'start' }); break }
@@ -1555,16 +1589,6 @@ function Invoke-VenueArtifactHashChild {
                 if (-not $ready) {
                     if ($kind -cne 'READY') { $v = 'protocol'; $detail = $line; break }
                     $ready = $true; $lastTs = $ts; [void]$accepted.Add($ts); continue
-                }
-                # r9 fix iteration 1 (adversary-6c7f510e.json A3): 'HALT late <s> <d>' is the child's stop on a line it DELIVERED at d past the interval that began at s. It is
-                # the stall exactly when s is a stamp this waiter accepted, d > s + stallTicks, d is no later than the HALT's own tick, and that interval's instant
-                # s + stallTicks came before the end (the same integers and the same form); anything else is no protocol line
-                if ($kind -ceq 'HALT' -and $payload -cmatch '^late (\d+) (\d+)\z') {
-                    $ls = [long]0; $ld = [long]0
-                    $okS = [long]::TryParse($Matches[1], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$ls)
-                    $okD = [long]::TryParse($Matches[2], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$ld)
-                    if ($okS -and $okD -and $accepted.Contains($ls) -and $ld -gt $ls + $stallTicks -and $ld -le $ts -and ($ls + $stallTicks) -lt $endTs) { $v = 'stall'; break }
-                    $v = 'protocol'; $detail = $line; break
                 }
                 $n = [long]0
                 if ($kind -ceq 'FILE' -and $payload) { $lastFile = $payload; $lastBytes = [int64]0 }
@@ -1577,18 +1601,26 @@ function Invoke-VenueArtifactHashChild {
                 else { $v = 'protocol'; $detail = $line; break }
                 $lastTs = $ts
                 [void]$accepted.Add($ts)
+                $hist.Add(@($ts, $kind, $payload))
             }
             if ($null -ne $v) { break }
-            if ($moved) { $settled = $false }
             $bound = $(if ($ready) { $lastTs + $stallTicks } else { $launchTs + $startTicks })
             if (-not $moved -or $null -ne $closed) {
                 if ($now -gt $bound -and $bound -lt $endTs) {
                     # r9 fix iteration 1 (adversary-6c7f510e.json A2): a child that has EXITED has written every line it ever will, and they may still sit behind a read
-                    # that has not completed. Before an expiry is judged on a drain that found nothing, that read is waited for (at most 1 s, once per quiet spell) and the
-                    # output drained again: its lines are judged by their own ticks, so a healthy finished hash is never refused for a line it had already sent.
+                    # that has not completed. Before an expiry is judged on a drain that found nothing, that read is waited for and the output drained again: its lines are
+                    # judged by their own ticks, so a healthy finished hash is never refused for a line it had already sent.
+                    # r9 fix iteration 2 (adversary-fe9f87bc.json A6): for as long as that takes, up to the end (in slices, each drain judged afresh), not one 1 s settle: a
+                    # read completed later than that is still read. Past the end, the expiry is judged as before.
                     $exitedNow = $false
-                    if ($null -eq $closed -and -not $settled) { try { $exitedNow = [bool]$proc.HasExited } catch { $exitedNow = $false } }
-                    if ($exitedNow) { $settled = $true; try { [void]$pending.Wait(1000) } catch { $null = $_ }; continue }
+                    if ($null -eq $closed -and $now -le $endTs) { try { $exitedNow = [bool]$proc.HasExited } catch { $exitedNow = $false } }
+                    if ($exitedNow) {
+                        $settleMs = [double]($endTs + 1 - [Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / $freq
+                        if ($settleMs -gt $script:VenueUtcWaitSliceSec * 1000.0) { $settleMs = $script:VenueUtcWaitSliceSec * 1000.0 }
+                        if ($settleMs -lt 1.0) { $settleMs = 1.0 }
+                        try { [void]$pending.Wait([int][Math]::Ceiling($settleMs)) } catch { $null = $_ }
+                        continue
+                    }
                     $v = $(if ($ready) { 'stall' } else { 'start' }); break
                 }
                 # r9 fix iteration 1 (adversary-6c7f510e.json A6): an EOF (or fault) is SEEN by a counter read after the drain that found it; seen past the end, the end
@@ -1597,11 +1629,13 @@ function Invoke-VenueArtifactHashChild {
                 if ($now -gt $endTs) { $v = 'end'; break }
             }
             # pace the next drain: until just past the earlier of the interval's and the end's instants, from a fresh read; at most one slice, at least 1 ms
+            # r9 fix iteration 2 (adversary-fe9f87bc.json A7 sibling): the wait is sized from a read taken right before it is dispatched (the pause seam comes first), so a
+            # pause before the wait cannot hand it a remainder read earlier
+            if ($script:VenueTestPreSliceDelayMs -gt 0) { $stallMs = $script:VenueTestPreSliceDelayMs; $script:VenueTestPreSliceDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
             $target = $(if ($bound -lt $endTs) { $bound } else { $endTs })
             $ms = [double]($target + 1 - [Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / $freq
             if ($ms -gt $script:VenueUtcWaitSliceSec * 1000.0) { $ms = $script:VenueUtcWaitSliceSec * 1000.0 }
             if ($ms -lt 1.0) { $ms = 1.0 }
-            if ($script:VenueTestPreSliceDelayMs -gt 0) { $stallMs = $script:VenueTestPreSliceDelayMs; $script:VenueTestPreSliceDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
             try { [void]$pending.Wait([int][Math]::Ceiling($ms)) } catch { }
         }
         $exitCode = {
@@ -1611,11 +1645,13 @@ function Invoke-VenueArtifactHashChild {
         if ($v -ceq 'done') {
             # r8 fix 1 (adversary-3652b5a4.json A8): an END line answers only when the child then EXITS 0 on its own, before the end (at most 5 s): an END written without its line
             # end by a child that then failed (EOF completes the line) is a partial result, never an answer
+            # r9 fix iteration 2 (adversary-fe9f87bc.json A7): the remainder is read right before the wait is dispatched (the pause seam comes first), so a pause cannot hand
+            # the wait a remainder read before it: past the end, the wait only looks (0 ms) and the END is refused at once
+            if ($script:VenueTestPreExitWaitDelayMs -gt 0) { $stallMs = $script:VenueTestPreExitWaitDelayMs; $script:VenueTestPreExitWaitDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
             $leftMs = [double]($endTs - [Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / $freq
             if ($script:VenueTestExitLeftMs -gt 0) { $leftMs = [double]$script:VenueTestExitLeftMs }
             if ($leftMs -gt 5000.0) { $leftMs = 5000.0 }
             $exitedOk = $false
-            if ($script:VenueTestPreExitWaitDelayMs -gt 0) { $stallMs = $script:VenueTestPreExitWaitDelayMs; $script:VenueTestPreExitWaitDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
             # r9 (adversary-d0956e70.json A7): ANY positive remainder is waited for, rounded up to a whole ms (as Wait-VenueBoundedExit grants it), and none left still LOOKS
             # (a zero wait): d0956e70 skipped the wait under 1 ms and turned a sound END into 'partial'. When the exit is seen decides, below, never the wait's size.
             try { $exitedOk = [bool]$proc.WaitForExit($(if ($leftMs -gt 0.0) { [int][Math]::Ceiling($leftMs) } else { 0 })) } catch { $exitedOk = $false }
@@ -1628,6 +1664,8 @@ function Invoke-VenueArtifactHashChild {
             if ($seenTs -gt $endTs) { $v = 'late' }
             elseif (-not $exitedOk -or $code -ne 0) { $v = 'noexit' }
         }
+        # r9 fix iteration 2 (adversary-fe9f87bc.json A5): the verdict is final HERE, so the kill's 5 s start now, before anything else runs (a pause before the kill spends them)
+        $killState.clock = [Diagnostics.Stopwatch]::StartNew()
         if ($script:VenueTestPreStopDelayMs -gt 0) { $stallMs = $script:VenueTestPreStopDelayMs; $script:VenueTestPreStopDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
         # the verdict is final: the child and its tree are killed now and that is confirmed, before any result is built
         $gone = & $kill
