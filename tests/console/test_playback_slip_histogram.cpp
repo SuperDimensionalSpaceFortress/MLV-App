@@ -2626,6 +2626,52 @@ TEST(PlaybackSlipHistogram, EveryPresenterAllocationSetsTheTextureAllocatedFlag)
         "    const double samplingStartMs = elapsedMs();\n" ) );
 }
 
+// r6 (r5 adversary pass 12 A1 and its siblings): the pins above count the assignment text, so a later overwrite of the
+// same field (an appended "s.textureAllocated = false;" in a reader, "setupSample.textureAllocated = false;" before
+// notePresentSetup, a second telemetry insert of the key, "setupTiming.texture_allocated = false;" after a presenter set)
+// left every one of them passing. Here every mention of the field is counted (so any added write fails), and each
+// reader's assignment is pinned with the "return s;" that follows it (so nothing runs between them).
+TEST(PlaybackSlipHistogram, NoLaterWriteOverwritesTheTextureAllocatedFlag)
+{
+    const auto read = []( const char *path ) -> QString
+    {
+        QFile file( repo_file_path( QString::fromLatin1( path ) ) );
+        if( !file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+        return QTextStream( &file ).readAll();
+    };
+    const QString window = read( "platform/qt/GpuDisplayWindow.cpp" );
+    const QString viewport = read( "platform/qt/GpuDisplayViewport.cpp" );
+    const QString mainWindow = read( "platform/qt/MainWindow.cpp" );
+    ASSERT_FALSE( window.isEmpty() );
+    ASSERT_FALSE( viewport.isEmpty() );
+    ASSERT_FALSE( mainWindow.isEmpty() );
+    const auto count = []( const QString &source, const char *needle ) -> int
+    {
+        return static_cast<int>( source.count( QString::fromLatin1( needle ) ) );
+    };
+    // the presenters: only the guarded sets mention the field (2 in the window, 3 in the viewport)
+    ASSERT_EQ( 2, count( window, "texture_allocated" ) );
+    ASSERT_EQ( 3, count( viewport, "texture_allocated" ) );
+    // MainWindow: the two reader assignments are the only mentions of the sample field
+    ASSERT_EQ( 2, count( mainWindow, "textureAllocated" ) );
+    // and the snapshot field / telemetry key appear only in the one insert (key + field) and the two readers
+    ASSERT_EQ( 4, count( mainWindow, "texture_allocated" ) );
+    ASSERT_EQ( 2, count( mainWindow, "\"gpu_playback_recon_texture_present_setup_texture_allocated\"" ) );
+    // each reader assigns the flag as its last statement
+    ASSERT_EQ( 1, count( mainWindow,
+        "    s.textureAllocated = telemetryBoolValue( timing, \"gpu_playback_recon_texture_present_setup_texture_allocated\" );\n"
+        "    return s;\n"
+        "}\n" ) );
+    ASSERT_EQ( 1, count( mainWindow,
+        "    s.textureAllocated = st.texture_allocated;   // r5 (r4 adversary pass 10 A1)\n"
+        "    return s;\n"
+        "}\n" ) );
+    // the telemetry insert writes the snapshot's own field under the key
+    ASSERT_EQ( 1, count( mainWindow,
+        "            readyFrame.stageTimingTelemetry.insert(\n"
+        "                QStringLiteral(\"gpu_playback_recon_texture_present_setup_texture_allocated\"), st.texture_allocated );\n" ) );
+}
+
 // r5 iteration 1 (r5 adversary pass 11 A2, the pass's own input): frame 0 is a reported pre-allocation refusal (total 0,
 // Program 1, Lut 1). Frame 1 allocates (confirmed), fails its handoff and shows the prepared image: total 0, parts
 // [1,2,0,0,0,67,0] (a sampling span of 0). Frame 2 allocates and succeeds at 8 ms; frames 3-5 keep at 8 ms; frame 6 keeps
