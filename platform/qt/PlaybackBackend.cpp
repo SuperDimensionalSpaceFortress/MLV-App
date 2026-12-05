@@ -38,7 +38,7 @@ std::atomic<bool> g_probeTimedOut{ false };
 struct ProbeRun
 {
     std::mutex mutex;
-    bool finished = false;
+    std::atomic<bool> finished{ false };   // r17 (f117acbd:A1): read with no lock; stored after the fields, outside the mutex
     std::chrono::steady_clock::time_point finishedAt;
     int installed = -1;
     int usable = 0;
@@ -97,13 +97,16 @@ Probe observeCuda( bool runProbe )
                 // r10 adversary A8: the probe's own device loss suppressed CUDA (the breaker recorded it): name it
                 lost = !usable && llrpGpuCudaSuppressed() != 0;
             }
-            std::lock_guard<std::mutex> lock( run->mutex );
-            run->installed = installed;
-            run->usable = usable;
-            run->ms = ms;
-            run->lostInProbe = lost;
-            run->finishedAt = std::chrono::steady_clock::now();
-            run->finished = true;
+            {
+                std::lock_guard<std::mutex> lock( run->mutex );
+                run->installed = installed;
+                run->usable = usable;
+                run->ms = ms;
+                run->lostInProbe = lost;
+                run->finishedAt = std::chrono::steady_clock::now();
+            }
+            // r17 (adversary f117acbd:A1): published after the mutex is let go, so the waiter's lock on a true flag never waits
+            run->finished.store( true, std::memory_order_release );
             // r11 (adversary A1 on 115f56f4): a probe that returns after the wait leaves the session wedged. It used to clear
             // the wedge, and a late create that succeeded then let the GPU route run CUDA under the latched CPU label.
             // r16 (pass 28 A1): the waiter polls finished on the steady clock; there is no condition to notify
@@ -119,11 +122,14 @@ Probe observeCuda( bool runProbe )
     // is waited for below like a detached one, under the same deadline.
     (void)detachOrKeep( worker, g_beforeDetachForTesting.load() );
     // r16 (adversary pass 28 A1 on 62bcf2f0): a steady poll, never a wait_until that MinGW hands to the wall clock
+    // r17 (adversary f117acbd:A1): the peek takes no lock. A worker paused inside its publication (9999 ms into a 10000 ms
+    // probe) held run->mutex, and the peek, then the lock below, waited on it past the deadline. With no answer the lock is
+    // never taken; with one it is free (finished is stored after the worker lets it go).
     const bool answered = steady_poll::waitSteadyPolled( [&run]() {
-        std::lock_guard<std::mutex> peek( run->mutex );
-        return run->finished;
+        return run->finished.load( std::memory_order_acquire );
     }, deadline );
-    std::unique_lock<std::mutex> lock( run->mutex );
+    std::unique_lock<std::mutex> lock( run->mutex, std::defer_lock );
+    if( answered ) lock.lock();
     // r10 adversary A4: a result published after the deadline is a timeout too, even when this thread sees it on waking
     if( !answered || run->finishedAt > deadline )
     {
@@ -250,6 +256,10 @@ void profilingPresetChanged( bool presetOn )
         // answer at once, and a probe waits at most kProbeWaitMs). It used to say CUDA with nothing probed.
         if( s.probe.cuda != Probe::Cuda::Usable && s.probe.cuda != Probe::Cuda::Unavailable ) s.probe = observeCuda( true );
         else if( llrpGpuCudaSuppressed() ) s.probe = observeCuda( true );
+        // r17 (adversary f117acbd:A7): "not installed" is a file check, and the DLL can be added during the session. The preset
+        // reused the start's absence while the live loader could start CUDA recon from the new DLL under a "not installed"
+        // label, so an absence is observed again (a bounded file check, then the probe when the DLL is there now).
+        else if( s.probe.cuda == Probe::Cuda::Unavailable && s.probe.installed == 0 ) s.probe = observeCuda( true );
         Decision d;
         d.setting = s.start.setting;
         presetDecision( d, s.probe, QStringLiteral( "profiling preset turned on" ) );

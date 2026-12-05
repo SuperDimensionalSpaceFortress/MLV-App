@@ -24,6 +24,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -542,6 +546,99 @@ TEST(GpuDeviceLossBreaker, ANumberWrappedInEdgePunctuationIsNeverACardAndAModelW
         }
     }
     ASSERT_EQ(16 * 16 * (17 + 7), cases);
+}
+
+// PLAYBACK-BACKEND-SETTING-UI-1 r17 (adversary f117acbd:A6): the renderer "1,234.5e-6." split at its comma, and its run "5e" passed
+// as a model word; "0x1p+3." gave "0x1p". Either stored renderer cleared safe start against a readable RTX 3060. Differential
+// property test: generated doubles printed by snprintf in decimal, exponent, hex-float and digit-grouped forms, alone, wrapped in
+// edge punctuation and joined in pairs. The oracle is std::strtod on the text with its group commas dropped: every text it reads
+// whole is a number, and no number names a card. A model word beside any of them still names one.
+TEST(GpuDeviceLossBreaker, AGeneratedPrintedNumberInAnyFormNeverNamesACardAndAModelWordBesideOneStillDoes)
+{
+    using Id = core::GpuIdentity;
+    const Id card = {"NVIDIA GeForce RTX 3060", "610.74"};
+    for (const std::string &finding : {std::string("1,234.5e-6."), std::string("0x1p+3."), std::string("-0x1.8p-2"), std::string("1_000")})
+    {
+        ASSERT_EQ(finding + " kept", finding + (core::identityChanged(finding, "610.74", card.renderer, card.driver) ? " changed" : " kept"));
+        const core::IdentityCheck check = core::checkIdentity(Id{finding, "610.74"}, {card}, Id());
+        ASSERT_TRUE(check.verdict == core::IdentityVerdict::Record);
+        ASSERT_EQ(card.renderer, check.record.renderer);
+    }
+    const auto group = [](const std::string &text) {   // "-1234567.25" -> "-1,234,567.25"
+        std::size_t a = (text[0] == '-' || text[0] == '+') ? 1 : 0, b = a;
+        while (b < text.size() && text[b] >= '0' && text[b] <= '9') ++b;
+        std::string out = text.substr(0, a);
+        for (std::size_t k = a; k < b; ++k)
+        {
+            if (k > a && (b - k) % 3 == 0) out.push_back(',');
+            out.push_back(text[k]);
+        }
+        return out + text.substr(b);
+    };
+    const auto oracleNumber = [](const std::string &text) {
+        std::string bare;
+        for (char c : text)
+            if (c != ',' && c != '_') bare.push_back(c);
+        char *stop = nullptr;
+        (void)std::strtod(bare.c_str(), &stop);
+        return !bare.empty() && stop == bare.c_str() + bare.size();
+    };
+    std::uint64_t s = 0x9e3779b97f4a7c15ULL;
+    const auto next = [&s]() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; };
+    const char *const formats[] = {"%g", "%.17g", "%e", "%.3e", "%a", "%.0f", "%.2f"};
+    const std::vector<std::string> edges = {"", ".", "(", ")", ";", ".)", "'"};
+    const std::vector<std::string> joins = {";", ":", "; ", " ", ","};
+    const std::vector<std::string> models = {"RTX", "A10", "T4", "3060Ti", "2000E", "GeForce"};
+    std::vector<std::string> printed;
+    int hexForms = 0, groupedForms = 0, notOracle = 0;
+    for (int n = 0; n < 600; ++n)
+    {
+        const double mantissa = static_cast<double>(next() % 1000000007ULL) / 1000.0;
+        const int exponent = static_cast<int>(next() % 81) - 40;
+        double v = (n % 3 == 0) ? static_cast<double>(next() % 10000000ULL) : std::ldexp(mantissa, exponent);
+        if (next() & 1) v = -v;
+        for (const char *format : formats)
+        {
+            char buf[128];
+            std::snprintf(buf, sizeof buf, format, v);
+            std::string text = buf;
+            if (format[1] == '.' && format[3] == 'f') text = group(text), ++groupedForms;
+            if (format[1] == 'a') ++hexForms;
+            if (!oracleNumber(text))
+            {
+                ++notOracle;
+                continue;
+            }
+            printed.push_back(text);
+        }
+    }
+    ASSERT_EQ(0, notOracle);
+    ASSERT_TRUE(hexForms >= 600);
+    ASSERT_TRUE(groupedForms >= 1200);
+    int cases = 0;
+    for (std::size_t k = 0; k < printed.size(); ++k)
+    {
+        const std::string &text = printed[k];
+        const std::string &other = printed[(k * 7 + 3) % printed.size()];
+        for (const std::string &pre : edges)
+        {
+            for (const std::string &post : edges)
+            {
+                const std::string name = pre + text + post;
+                ASSERT_EQ(name + " no-card", name + (core::namesACard(core::rendererKey(name)) ? " card" : " no-card"));
+                ++cases;
+            }
+        }
+        for (const std::string &join : joins)
+        {
+            const std::string name = text + join + other + ".";
+            ASSERT_EQ(name + " no-card", name + (core::namesACard(core::rendererKey(name)) ? " card" : " no-card"));
+            const std::string withModel = "NVIDIA " + models[k % models.size()] + join + text + ".";
+            ASSERT_EQ(withModel + " card", withModel + (core::namesACard(core::rendererKey(withModel)) ? " card" : " no-card"));
+            cases += 2;
+        }
+    }
+    ASSERT_TRUE(cases > 200000);
 }
 
 TEST(GpuDeviceLossBreaker, NoticesNeverAskForARebootOrRestart)
@@ -1175,8 +1272,9 @@ TEST(GpuDeviceLossBreaker, EveryAmazeRunReChecksSuppressionAfterItsTelemetryEntr
     const QString debayer = readRepoFile(QStringLiteral("platform/qt/GpuDebayer.cpp"));
     ASSERT_TRUE(debayer.contains(QStringLiteral(
         "bool enterAmazeRunUnlessCudaSuppressed(GpuAmazeDebayerRuntime * runtime, bool telemetry)\n{\n"
-        "    if ( telemetry ) enterAmazeStageTelemetry(runtime);\n"
-        "    return !llrpGpuCudaSuppressed();\n}\n")));
+        "    if ( telemetry ) enterAmazeStageTelemetry(runtime);\n")));
+    // PLAYBACK-BACKEND-SETTING-UI-1 r17 (adversary f117acbd:A3): the gate reads the session wedge too, after the entry
+    ASSERT_TRUE(debayer.contains(QStringLiteral("    return !llrpGpuCudaSuppressed() && !llrpGpuPlaybackReconWedged();\n}\n")));
     // The entry is made only there.
     ASSERT_EQ(2, (int)debayer.count(QStringLiteral("enterAmazeStageTelemetry(")));
     const QString enter = QStringLiteral("if ( !enterAmazeRunUnlessCudaSuppressed(&");

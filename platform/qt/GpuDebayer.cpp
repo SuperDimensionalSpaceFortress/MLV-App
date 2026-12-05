@@ -601,7 +601,17 @@ void enterAmazeStageTelemetry(GpuAmazeDebayerRuntime * runtime)
 bool enterAmazeRunUnlessCudaSuppressed(GpuAmazeDebayerRuntime * runtime, bool telemetry)
 {
     if ( telemetry ) enterAmazeStageTelemetry(runtime);
-    return !llrpGpuCudaSuppressed();
+    // PLAYBACK-BACKEND-SETTING-UI-1 r17 (adversary f117acbd:A3): a wedged session submits no fresh AMaZE run either. The gate read
+    // only suppression, so a runtime loaded before the recon probe timed out could still launch CUDA work after it.
+    return !llrpGpuCudaSuppressed() && !llrpGpuPlaybackReconWedged();
+}
+
+/* r17 (adversary f117acbd:A3): the one route to an AMaZE CUDA create. The wedge is read right before it: an entry that passed
+ * its first wedge read and then spent time loading the DLL created a CUDA backend after the recon probe had timed out. */
+igpu_amaze_debayer_backend * createAmazeUnlessWedged(GpuAmazeDebayerRuntime & runtime)
+{
+    if ( llrpGpuPlaybackReconWedged() ) return nullptr;
+    return runtime.create("cuda");
 }
 
 /* GPU-FIELD-TELEMETRY-1: one stage record per AMaZE run wrapper call. Success
@@ -728,7 +738,7 @@ struct GpuAmazeDebayerLiveTextureRuntime
         runtime.downloadBayer16 = reinterpret_cast<GpuAmazeDownloadBayer16Fn>(
             runtime.library.resolve("igpu_amaze_debayer_download_bayer16"));
 
-        backend = runtime.create("cuda");
+        backend = createAmazeUnlessWedged(runtime);   // r17 (f117acbd:A3)
         if ( !backend )
         {
             reason = QStringLiteral("GPU AMaZE debayer backend create('cuda') failed");
@@ -1072,7 +1082,7 @@ GpuAmazeDebayerBackendAvailability gpuAmazeDebayerProbeBackend(void)
         return availability;
     }
 
-    igpu_amaze_debayer_backend * backend = runtime.create("cuda");
+    igpu_amaze_debayer_backend * backend = createAmazeUnlessWedged(runtime);   // r17 (f117acbd:A3 sibling)
     if ( !backend )
     {
         availability.reason = QStringLiteral("GPU AMaZE debayer backend create('cuda') failed");
@@ -1127,7 +1137,7 @@ bool gpuAmazeDebayerApplyGpuOffscreen(const float * inputRawFrame,
         return fail(loadReason.isEmpty() ? gpuAmazeDebayerUnavailableReason() : loadReason);
     }
 
-    igpu_amaze_debayer_backend * backend = runtime.create("cuda");
+    igpu_amaze_debayer_backend * backend = createAmazeUnlessWedged(runtime);   // r17 (adversary f117acbd:A3)
     if ( !backend )
     {
         return fail(QStringLiteral("GPU AMaZE debayer backend create('cuda') failed"));
@@ -1216,7 +1226,7 @@ bool gpuAmazeDebayerRenderPostWbGlTexture(const float * inputRawFrame,
         return fail(reason ? *reason : QStringLiteral("GPU AMaZE post-WB GL texture symbol is unavailable"));
     }
 
-    igpu_amaze_debayer_backend * backend = runtime.create("cuda");
+    igpu_amaze_debayer_backend * backend = createAmazeUnlessWedged(runtime);   // r17 (f117acbd:A3 sibling)
     if ( !backend )
     {
         return fail(QStringLiteral("GPU AMaZE debayer backend create('cuda') failed"));

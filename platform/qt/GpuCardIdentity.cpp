@@ -94,7 +94,7 @@ std::vector<core::GpuIdentity> enumerateNvidiaCards()
 struct Read
 {
     std::mutex mutex;
-    bool finished = false;
+    std::atomic<bool> finished{false};   // r17 (f117acbd:A1 sibling): read with no lock; stored outside the mutex
     std::chrono::steady_clock::time_point finishedAt;
     std::vector<core::GpuIdentity> cards;
 };
@@ -111,10 +111,13 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
     {
         worker = new std::thread([read]() {
             std::vector<core::GpuIdentity> cards = enumerateNvidiaCards();
-            std::lock_guard<std::mutex> lock(read->mutex);
-            read->cards = std::move(cards);
-            read->finishedAt = std::chrono::steady_clock::now();
-            read->finished = true;   // r16: polled on the steady clock, nothing to notify
+            {
+                std::lock_guard<std::mutex> lock(read->mutex);
+                read->cards = std::move(cards);
+                read->finishedAt = std::chrono::steady_clock::now();
+            }
+            // r16: polled on the steady clock, nothing to notify. r17 (f117acbd:A1 sibling): published after the mutex is let go
+            read->finished.store(true, std::memory_order_release);
         });
     }
     catch (const std::system_error &)
@@ -125,12 +128,13 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
     (void)detachOrKeep(worker, g_beforeDetachForTesting.load());
     // PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 28 A1 sibling on 62bcf2f0): a steady poll, never a wait_until that
     // MinGW hands to the wall clock
+    // r17 (adversary f117acbd:A1 sibling): the peek takes no lock, and a read with no answer by the deadline returns without
+    // locking: a worker paused inside its publication held read->mutex and kept this thread past the 2000 ms bound
     const bool answered = steady_poll::waitSteadyPolled([&read]() {
-        std::lock_guard<std::mutex> peek(read->mutex);
-        return read->finished;
+        return read->finished.load(std::memory_order_acquire);
     }, deadline);
-    std::unique_lock<std::mutex> lock(read->mutex);
     if (!answered) return std::vector<core::GpuIdentity>();
+    std::unique_lock<std::mutex> lock(read->mutex);
     // PLAYBACK-BACKEND-SETTING-UI-1 r10 (adversary A4 sibling on 71e67f52; e8b135b5:A3): a list published after the deadline
     // is unknown, even when this thread sees it on waking
     if (read->finishedAt > deadline) return std::vector<core::GpuIdentity>();

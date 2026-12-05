@@ -1277,7 +1277,7 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
         if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return 0;   /* r16 (pass 28 A6): never waits on a wedge */
         Sleep(1);
     }
-    llrawproc_gpu_recon_drain_deferred_releases_locked();
+    if(llrpGpuPlaybackReconWedged()) { pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); return 0; } llrawproc_gpu_recon_drain_deferred_releases_locked();   /* r17 (f117acbd:A2): the acquire reads the wedge */
     llrawproc_gpu_recon_fill_backend_info(info);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
     return 1;
@@ -3363,7 +3363,7 @@ int llrpGpuPlaybackReconDrainCudaErrorsAtTeardown(int wait_ms)
         if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return -1;   /* r16 (pass 28 A6 sibling) */
         Sleep(1);
     }
-    llrawproc_gpu_recon_drain_deferred_releases_locked();
+    if(llrpGpuPlaybackReconWedged()) { pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); return -1; } llrawproc_gpu_recon_drain_deferred_releases_locked();   /* r17 (f117acbd:A2 sibling) */
     llrawproc_gpu_stage_telemetry_take_leftovers(g, leftovers);
     llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);

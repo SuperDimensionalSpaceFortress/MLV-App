@@ -340,7 +340,145 @@ def bounded_wait_is_steady_polled(text: str) -> bool:
     return len(re.findall(r"\bsteady_poll\s*::\s*waitSteadyPolled\s*\(", code)) == 1
 
 
+LOCK_TAKE_RE = re.compile(r"\b(?:lock_guard|unique_lock|scoped_lock)\s*<[^>]*>\s*(?:\w+\s*)?[({]([^)}]*)[)}]"
+                          r"|(?<!if\( answered \) )(?<!if \(answered\) )\b\w+\s*\.\s*lock\s*\(\s*\)")
+
+
+def bounded_wait_misses_its_deadline_on_a_held_publication_mutex(text: str):
+    """r17 (adversary f117acbd:A1): the poll's peek took the worker's publication mutex, so a worker paused while holding it
+    (at 9999 ms of a 10000 ms probe) kept the window's thread past the deadline, and the no-answer path then locked it again
+    before it returned. The peek reads an atomic finished flag with no lock, and no lock is taken (a deferred unique_lock is
+    not a take) between the poll and the `!answered` exit. Returns the reasons it misses; [] when it holds."""
+    code = blank_if0(blank_comments(text))
+    at = code.find("steady_poll::waitSteadyPolled(")
+    if at < 0:
+        return ["no steady poll"]
+    end = code.find("deadline", at)
+    peek = code[at:end]
+    reasons = []
+    if LOCK_TAKE_RE.search(peek):
+        reasons.append("the peek takes a lock")
+    if not re.search(r"\bfinished\s*\.\s*load\s*\(\s*std::memory_order_acquire\s*\)", peek):
+        reasons.append("the peek reads no atomic finished flag")
+    exit_at = re.search(r"\bif\s*\(\s*!\s*answered\b", code[end:])
+    if not exit_at:
+        reasons.append("no !answered exit")
+    else:
+        for m in LOCK_TAKE_RE.finditer(code[end: end + exit_at.start()]):
+            if "defer_lock" not in (m.group(1) or ""):
+                reasons.append("a lock before the !answered exit")
+    if not re.search(r"\bstd::atomic\s*<\s*bool\s*>\s*finished\b", code):
+        reasons.append("finished is not std::atomic<bool>")
+    # the worker publishes finished after it lets the mutex go: the store follows the closing brace of its lock scope
+    store = re.search(r"\}\s*(?:run|read)\s*->\s*finished\s*\.\s*store\s*\(\s*true\s*,\s*std::memory_order_release\s*\)", code)
+    if not store:
+        reasons.append("finished is not stored (release) after the worker's lock scope")
+    return reasons
+
+
+def amaze_creates_or_run_gate_missing_a_wedge_read(debayer: str):
+    """r17 (adversary f117acbd:A3): an AMaZE entry that passed its first wedge read and then loaded the DLL created a CUDA backend
+    after the recon probe timed out, and the run gate read only suppression. Every CUDA create goes through
+    createAmazeUnlessWedged, which reads the wedge right before it, and the run gate reads the wedge. Returns what is missing."""
+    code = blank_if0(blank_comments(debayer))
+    missing = []
+    helper_at = code.find("igpu_amaze_debayer_backend * createAmazeUnlessWedged(GpuAmazeDebayerRuntime & runtime)\n{")
+    helper = code[helper_at: code.index("\n}\n", helper_at)] if helper_at >= 0 else ""
+    if not re.search(r"\{\s*if \( llrpGpuPlaybackReconWedged\(\) \) return nullptr;\s*return runtime\.create\(\"cuda\"\);\s*$", helper):
+        missing.append("createAmazeUnlessWedged: no wedge read right before the create")
+    for m in re.finditer(r"\bcreate\s*\(\s*\"cuda\"\s*\)", code):
+        if not (helper_at >= 0 and helper_at <= m.start() < helper_at + len(helper)):
+            missing.append("a CUDA create outside createAmazeUnlessWedged at line %d" % (code.count("\n", 0, m.start()) + 1))
+    sites = len(re.findall(r"\bcreateAmazeUnlessWedged\s*\(\s*runtime\s*\)", code))
+    if sites < 4:
+        missing.append("createAmazeUnlessWedged: %d create sites, 4 expected" % sites)
+    gate_at = code.find("bool enterAmazeRunUnlessCudaSuppressed(GpuAmazeDebayerRuntime * runtime, bool telemetry)\n{")
+    gate = code[gate_at: code.index("\n}\n", gate_at)] if gate_at >= 0 else ""
+    if "return !llrpGpuCudaSuppressed() && !llrpGpuPlaybackReconWedged();" not in gate:
+        missing.append("run gate: reads no wedge")
+    return missing
+
+
+AFTER_TRYLOCK_WEDGE_RE = re.compile(r"^if\(llrpGpuPlaybackReconWedged\(\)\) \{ pthread_mutex_unlock\(&g_llrawproc_gpu_recon_backend_mutex\); "
+                                    r"return -?[01]; \}")
+
+
+def trylock_loops_whose_acquire_skips_the_wedge(source: str):
+    """r17 (adversary f117acbd:A2): a bounded raw trylock loop reads the wedge only between failed tries, so a first-try acquire,
+    or one made after a pause in which the GUI set the wedge and the probe let go, ran the held work on a wedged session. The
+    statement right after each loop reads the wedge and lets the mutex go. Returns the line numbers of loops that miss it."""
+    code = blank_if0(blank_comments(source))
+    missing = []
+    for m in TRYLOCK_LOOP_RE.finditer(code):
+        open_at = code.index("{", m.end())
+        close_at = code.index("\n    }\n", open_at) + len("\n    }\n")
+        after = code[close_at:].lstrip()
+        if not AFTER_TRYLOCK_WEDGE_RE.match(after):
+            missing.append(code.count("\n", 0, m.start()) + 1)
+    return missing
+
+
 class BackendMutexWedgeCensusTests(unittest.TestCase):
+    def test_r17_no_amaze_cuda_create_or_run_after_the_wedge(self) -> None:
+        # r17 (adversary f117acbd:A3): see amaze_creates_or_run_gate_missing_a_wedge_read
+        debayer = (REPO_ROOT / "platform" / "qt" / "GpuDebayer.cpp").read_text(encoding="utf-8")
+        self.assertEqual([], amaze_creates_or_run_gate_missing_a_wedge_read(debayer))
+        for name, mutated in (
+                ("bare create", debayer.replace("createAmazeUnlessWedged(runtime);   // r17 (adversary f117acbd:A3)",
+                                                "runtime.create(\"cuda\");", 1)),
+                ("helper reads no wedge", debayer.replace("    if ( llrpGpuPlaybackReconWedged() ) return nullptr;\n", "", 1)),
+                ("gate reads suppression only", debayer.replace(
+                    "return !llrpGpuCudaSuppressed() && !llrpGpuPlaybackReconWedged();", "return !llrpGpuCudaSuppressed();", 1))):
+            with self.subTest(mutant=name):
+                self.assertNotEqual(debayer, mutated)
+                self.assertNotEqual([], amaze_creates_or_run_gate_missing_a_wedge_read(mutated))
+
+    def test_r17_every_bounded_trylock_acquire_reads_the_wedge_before_the_held_work(self) -> None:
+        # r17 (adversary f117acbd:A2): see trylock_loops_whose_acquire_skips_the_wedge
+        self.assertEqual(2, len(TRYLOCK_LOOP_RE.findall(blank_if0(blank_comments(self.source)))))
+        self.assertEqual([], trylock_loops_whose_acquire_skips_the_wedge(self.source))
+        for k in range(2):
+            with self.subTest(dropped=k):
+                hits = [m for m in re.finditer(r"if\(llrpGpuPlaybackReconWedged\(\)\) \{ pthread_mutex_unlock\("
+                                               r"&g_llrawproc_gpu_recon_backend_mutex\); return -?[01]; \} ", self.source)]
+                self.assertEqual(2, len(hits))
+                h = hits[k]
+                mutated = self.source[:h.start()] + self.source[h.end():]
+                self.assertEqual(1, len(trylock_loops_whose_acquire_skips_the_wedge(mutated)))
+                commented = self.source[:h.start()] + "/* " + h.group(0) + "*/ " + self.source[h.end():]
+                self.assertEqual(1, len(trylock_loops_whose_acquire_skips_the_wedge(commented)))
+
+    def test_r17_each_bounded_wait_answers_by_its_deadline_while_the_worker_holds_its_publication_mutex(self) -> None:
+        # r17 (adversary f117acbd:A1): see bounded_wait_misses_its_deadline_on_a_held_publication_mutex
+        for rel in ("platform/qt/PlaybackBackend.cpp", "platform/qt/GpuCardIdentity.cpp"):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(file=rel):
+                self.assertEqual([], bounded_wait_misses_its_deadline_on_a_held_publication_mutex(text))
+                self.assertTrue(bounded_wait_is_steady_polled(text))
+
+    def test_r17_a_locked_peek_or_a_lock_before_the_timeout_exit_is_reported(self) -> None:
+        for rel, var in (("platform/qt/PlaybackBackend.cpp", "run"), ("platform/qt/GpuCardIdentity.cpp", "read")):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            load = var + "->finished.load( std::memory_order_acquire )" if var == "run" else \
+                var + "->finished.load(std::memory_order_acquire)"
+            self.assertIn(load, text)
+            exit_at = re.search(r"\bif\s*\(\s*!\s*answered\b", text).start()
+            for name, mutated in (
+                    ("lock in the peek", text.replace(load, "(std::lock_guard<std::mutex>(" + var + "->mutex), " + load + ")", 1)),
+                    ("lock_guard statement in the peek", text.replace(
+                        "return " + load, "std::lock_guard<std::mutex> peek(" + var + "->mutex);\n        return " + load, 1)),
+                    ("lock before the exit", text[:exit_at] + "std::unique_lock<std::mutex> held(" + var + "->mutex);\n    "
+                     + text[exit_at:]),
+                    ("plain bool flag", re.sub(r"std::atomic\s*<\s*bool\s*>\s*finished\s*\{\s*false\s*\}", "bool finished = false",
+                                               text, count=1)),
+                    ("store inside the lock scope", re.sub(r"\}(\s*(?://[^\n]*\n\s*)*)(" + var + r"\s*->\s*finished\s*\.\s*store)",
+                                                           r"\1\2", text, count=1)),
+                    ("an unconditional lock before the exit", text.replace("if( answered ) lock.lock();", "lock.lock();", 1)
+                     if var == "run" else text[:exit_at] + "lock.lock();\n    " + text[exit_at:])):
+                with self.subTest(file=rel, mutant=name):
+                    self.assertNotEqual(text, mutated)
+                    self.assertNotEqual([], bounded_wait_misses_its_deadline_on_a_held_publication_mutex(mutated))
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.source = LLRAWPROC_C.read_text(encoding="utf-8", errors="replace")

@@ -298,6 +298,40 @@ inline bool isNumberWord(const std::string & key, std::size_t start, std::size_t
     return i == end;
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r17 (adversary f117acbd:A6): a C99 hex float or hex integer as printf %a prints it ("0x1p+3",
+ * "-0x1.8p-2", "0x1f"), in a key, so lower case. */
+inline bool isHexNumberWord(const std::string & key, std::size_t start, std::size_t end)
+{
+    std::size_t i = start;
+    if (i < end && (key[i] == '+' || key[i] == '-')) ++i;
+    if (end - i < 2 || key[i] != '0' || key[i + 1] != 'x') return false;
+    i += 2;
+    const auto hex = [&key](std::size_t k) { return (key[k] >= '0' && key[k] <= '9') || (key[k] >= 'a' && key[k] <= 'f'); };
+    std::size_t digits = 0;
+    while (i < end && hex(i)) ++i, ++digits;
+    if (i < end && key[i] == '.')
+        for (++i; i < end && hex(i); ++i) ++digits;
+    if (digits == 0) return false;
+    if (i < end && key[i] == 'p')
+    {
+        ++i;
+        if (i < end && (key[i] == '+' || key[i] == '-')) ++i;
+        std::size_t exponent = 0;
+        while (i < end && key[i] >= '0' && key[i] <= '9') ++i, ++exponent;
+        if (exponent == 0) return false;
+    }
+    return i == end;
+}
+
+/* r17 (adversary f117acbd:A6): a number as any printer may write it, isNumberWord's forms or a hex float. The renderer
+ * "1,234.5e-6." split into the runs "1", "234", "5e" and "6", and "5e" passed as a model word; "0x1p+3." gave "0x1p". Either one
+ * cleared a stored safe start. namesACard reads a comma or an underscore as a separator, so "1,234.5e-6" is the two numbers
+ * "1" and "234.5e-6", and "2000E,1234" keeps its model word. */
+inline bool isPrintedNumber(const std::string & key, std::size_t start, std::size_t end)
+{
+    return isNumberWord(key, start, end) || isHexNumberWord(key, start, end);
+}
+
 /* Every NVIDIA card name holds a model word: a run of ASCII letters and digits with a letter in it that is not the vendor's
  * ("geforce", "rtx", "a10", "t4"). A key without one names no card, so the identity is unknown, never a change: only
  * punctuation or code points this rule does not know to be blank (r6 adversary A1), only a number ("3060", a QVariant 1,
@@ -319,24 +353,51 @@ inline bool namesACard(const std::string & key)
         };
         while (first < last && !numberChar(first)) ++first;
         while (last > first && !numberChar(last - 1)) --last;
-        if (!isNumberWord(key, first, last))
+        if (!isPrintedNumber(key, first, last))
         {
-            for (std::size_t i = start; i < end;)
+            // r17 (adversary f117acbd:A6): the word is read as tokens of the characters a printed number is made of (letters,
+            // digits, point, sign); a token that is a printed number once its edge points are trimmed ("234.5e-6." of
+            // "1,234.5e-6.", "0x1p+3") holds no model word. Any other token's runs are read as before.
+            const auto tokenChar = [&key](std::size_t k) {
+                return (key[k] >= 'a' && key[k] <= 'z') || (key[k] >= '0' && key[k] <= '9') || key[k] == '.' || key[k] == '+' ||
+                       key[k] == '-';
+            };
+            for (std::size_t ts = start; ts < end;)
             {
-                const auto alnum = [&key](std::size_t k) { return (key[k] >= 'a' && key[k] <= 'z') || (key[k] >= '0' && key[k] <= '9'); };
-                if (!alnum(i))
+                if (!tokenChar(ts))
                 {
-                    ++i;
+                    ++ts;
                     continue;
                 }
-                std::size_t runEnd = i;
-                bool letter = false;
-                for (; runEnd < end && alnum(runEnd); ++runEnd) letter = letter || key[runEnd] >= 'a';
-                const std::string run = key.substr(i, runEnd - i);
-                // r16 (pass 28 A4): a run that is itself a number as one prints ("1e3" of "1e3;5") is no model word either
-                if (letter && run != "nvidia" && run != "corporation" && run != "r" && run != "tm" && !isNumberWord(run, 0, run.size()))
-                    return true;
-                i = runEnd;
+                std::size_t te = ts;
+                while (te < end && tokenChar(te)) ++te;
+                std::size_t f = ts, l = te;
+                while (f < l && !numberChar(f)) ++f;
+                while (l > f && !numberChar(l - 1)) --l;
+                if (f < l && isPrintedNumber(key, f, l))
+                {
+                    ts = te;
+                    continue;
+                }
+                for (std::size_t i = ts; i < te;)
+                {
+                    const auto alnum = [&key](std::size_t k) { return (key[k] >= 'a' && key[k] <= 'z') || (key[k] >= '0' && key[k] <= '9'); };
+                    if (!alnum(i))
+                    {
+                        ++i;
+                        continue;
+                    }
+                    std::size_t runEnd = i;
+                    bool letter = false;
+                    for (; runEnd < te && alnum(runEnd); ++runEnd) letter = letter || key[runEnd] >= 'a';
+                    const std::string run = key.substr(i, runEnd - i);
+                    // r16 (pass 28 A4): a run that is itself a number as one prints ("1e3" of "1e3;5") is no model word either
+                    if (letter && run != "nvidia" && run != "corporation" && run != "r" && run != "tm" &&
+                        !isPrintedNumber(run, 0, run.size()))
+                        return true;
+                    i = runEnd;
+                }
+                ts = te;
             }
         }
         start = end + 1;

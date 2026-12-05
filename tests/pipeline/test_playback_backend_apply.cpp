@@ -398,6 +398,27 @@ TEST(PlaybackBackendApply, ThePresetTurnedOnMidSessionLabelsTheBackendTheProbeOb
     }
 }
 
+// PLAYBACK-BACKEND-SETTING-UI-1 r17 (adversary f117acbd:A7): an Auto start with no DLL beside the binary observed "not installed".
+// A compatible DLL added during the session, then the preset turned on, reused that absence: the label said "CPU recon
+// (profiling preset: not installed)" while the live loader could start CUDA recon from the new DLL. The absence is observed again.
+TEST(PlaybackBackendApply, ThePresetTurnedOnAfterTheDllWasAddedMidSessionObservesItAgain)
+{
+    Scope scope;
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    playback_backend::applyAtStartup(false, false);   // no DLL beside the binary
+    ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Unavailable);
+    ASSERT_EQ(0, playback_backend::sessionProbe().installed);
+    {
+        CudaDllScope dll(true);   // the DLL is there now, and usable
+        playback_backend::profilingPresetChanged(true);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow());
+        ASSERT_EQ(1, playback_backend::sessionProbe().installed);
+        playback_backend::profilingPresetChanged(true);   // accepted again: a usable observation is reused, not repeated
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+    }
+}
+
 // r10 (sol S1 on da7f8727, deferred packaging): with no backend DLL in the application directory the CUDA row is disabled and
 // says "not installed", whether or not the probe ran, the stored CUDA choice included; Auto resolves to CPU and says why.
 TEST(PlaybackBackendApply, WithoutTheDllTheCudaRowIsDisabledNotInstalledAndAutoSaysWhy)
@@ -914,7 +935,7 @@ struct ReadResult
 {
     std::mutex m;
     std::condition_variable cv;
-    bool done = false;
+    std::atomic<bool> done{false};   // r17 (f117acbd:A1 sibling): peeked with no lock, stored after the fields
     long long value = 0;
     std::string text;
 };
@@ -938,16 +959,18 @@ std::shared_ptr<ReadResult> readWithin(int which, int boundMs, bool *answered)
         case 5: value = llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture(1u, &rc) * 1000 + rc; break;
         default: value = llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(0x5157ULL); break;
         }
-        std::lock_guard<std::mutex> lock(result->m);
-        result->value = value;
-        result->text = text;
-        result->done = true;
+        {
+            std::lock_guard<std::mutex> lock(result->m);
+            result->value = value;
+            result->text = text;
+        }
+        result->done.store(true, std::memory_order_release);   // r17 (f117acbd:A1 sibling): after the mutex is let go
         result->cv.notify_all();
     }));   // r14 (pass 25 A1 class): a failed detach keeps the handle, never std::terminate
-    // r16 (adversary pass 28 A1 sibling on 62bcf2f0): the bound is a steady poll, so a wall clock step neither cuts nor stretches it
+    // r16 (adversary pass 28 A1 sibling on 62bcf2f0): the bound is a steady poll, so a wall clock step neither cuts nor stretches it.
+    // r17 (adversary f117acbd:A1 sibling): the peek takes no lock, so a thread paused inside its publication cannot stretch it
     *answered = steady_poll::waitSteadyPolled([&result]() {
-        std::lock_guard<std::mutex> peek(result->m);
-        return result->done;
+        return result->done.load(std::memory_order_acquire);
     }, std::chrono::steady_clock::now() + std::chrono::milliseconds(boundMs));
     return result;
 }
