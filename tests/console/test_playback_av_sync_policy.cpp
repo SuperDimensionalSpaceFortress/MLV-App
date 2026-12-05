@@ -179,7 +179,7 @@ SimResult simulate( const SimConfig &cfg )
                 settleArmed = true;
                 settleAppliedMs = t;
             }
-            c.noteCatchUpApplied( pos, t );
+            c.noteCatchUpApplied( pos, t, playback_av_sync::appliedCatchUpFrames( granted, request ) );
         }
         dispatch( t );
     };
@@ -634,7 +634,7 @@ TEST( PlaybackAvSyncPolicy, R8_NoDoubleCorrectionAndNoPingPong )
         const double frames = c.takeCatchUpFrames();
         ASSERT_TRUE( frames > 0.0 );
         ASSERT_EQ( 0.0, c.takeCatchUpFrames() );
-        c.noteCatchUpApplied( 100.2 + frames, 500.0 );
+        c.noteCatchUpApplied( 100.2 + frames, 500.0, frames );
         ASSERT_TRUE( c.onPresent( allEligible(), 101, 100.2 + frames, 530.0, fps ).action == Action::None );   // still settling
         // 20 ms later the timeline has also moved by its own request (20 ms of frames)
         ASSERT_TRUE( c.onTick( allEligible(), 100.2 + frames + 20.0 * fps / 1000.0, 520.0, fps ).action == Action::None );
@@ -737,7 +737,7 @@ TEST( PlaybackAvSyncPolicy, R9_EnvMatrixThresholdsAndNonFiniteInputs )
         c.anchor( 100, 0.0 );
         ASSERT_TRUE( c.onTick( allEligible(), 100.0, 400.0, 25.0 ).action == Action::CatchUpVideo );
         c.takeCatchUpFrames();
-        c.noteCatchUpApplied( 110.9999999995, 420.0 );
+        c.noteCatchUpApplied( 110.9999999995, 420.0, 10.0 );
         ASSERT_TRUE( c.settling() );
         c.onPresent( allEligible(), 110, 110.9999999995, 440.0, 25.0 );
         ASSERT_FALSE( c.settling() );
@@ -745,7 +745,7 @@ TEST( PlaybackAvSyncPolicy, R9_EnvMatrixThresholdsAndNonFiniteInputs )
         m.anchor( 100, 0.0 );
         m.onTick( allEligible(), 100.0, 400.0, 25.0 );
         m.takeCatchUpFrames();
-        m.noteCatchUpApplied( std::numeric_limits<double>::max(), 420.0 );
+        m.noteCatchUpApplied( std::numeric_limits<double>::max(), 420.0, 10.0 );
         m.onPresent( allEligible(), 110, 110.0, 440.0, 25.0 );
         ASSERT_TRUE( m.settling() );
     }
@@ -781,7 +781,8 @@ TEST( PlaybackAvSyncPolicy, R10_MainWindowWiring )
         "m_playbackPaceGuard.grant( playback_av_sync::withCatchUp( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), "
         "playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames(), playback_fps_meter::kMaxTickFrames ), paceNowMs, playbackPaceGuardFps() )," ) ) );
     ASSERT_EQ( 1, handling.count( QStringLiteral( "m_avSync.takeCatchUpFrames()" ) ) );
-    ASSERT_EQ( 1, handling.count( QStringLiteral( "m_avSync.noteCatchUpApplied( m_newPosDropMode, paceNowMs );" ) ) );
+    ASSERT_EQ( 1, handling.count( QStringLiteral( "m_avSync.noteCatchUpApplied( m_newPosDropMode, paceNowMs, "
+                                                   "playback_av_sync::appliedCatchUpFrames( grantedDropFrames, avSyncRequestFrames ) );" ) ) );
     ASSERT_TRUE( handling.indexOf( QStringLiteral( "m_avSync.noteCatchUpApplied(" ) )
                  > handling.indexOf( QStringLiteral( "m_avSync.takeCatchUpFrames()" ) ) );
     ASSERT_TRUE( handling.contains( QStringLiteral( "m_avSync.clearAnchor();" ) ) );
@@ -1718,7 +1719,7 @@ Decision escalateToIneffective( Controller &c, const Eligibility &e, double *t )
         const Decision tick = c.onTick( e, 0.0, *t, 25.0 );
         AV_CHECK( tick.action == Action::CatchUpVideo, "catch-up " + fmt( i ) + " at " + fmt( *t ) );
         c.takeCatchUpFrames();
-        c.noteCatchUpApplied( 2.5, *t );
+        c.noteCatchUpApplied( 2.5, *t, 2.5 );
         *t += 200.0;
         asked = c.onPresent( e, 0, 0.0, *t, 25.0 );
     }
@@ -1912,7 +1913,7 @@ double firstIneffectiveResyncMs( const Controller &c, double fromMs, double toMs
         {
             probe.onTick( e, 0.0, t, 25.0 );
             probe.takeCatchUpFrames();
-            probe.noteCatchUpApplied( 2.5, t );
+            probe.noteCatchUpApplied( 2.5, t, 2.5 );
             t += 200.0;
             const Decision d = probe.onPresent( e, 0, 0.0, t, 25.0 );
             if( d.action == Action::ResyncAudio && d.cause == Cause::Ineffective ) return t;
@@ -2282,4 +2283,75 @@ TEST( PlaybackAvSyncPolicy, R5P11A2_ACatchUpIsMeasuredFromTheTicksOwnRequest )
     const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
     AV_CHECK( source.contains( QStringLiteral( "playbackConformActive() ) - dropFrameStart - avSyncRequestFrames, avSyncRequestFrames );" ) ),
               "MainWindow passes the tick's own request" );
+}
+
+/* R10B2 (r10 design machine (b), invariant b-I2; sol pass 22 A3 on 5ae42410): a catch-up the pace guard refused (the grant holds no
+ * catch-up share) earns no Ineffective credit and arms no settle. 25 fps, zero-lag anchor frame 100 at 1000 ms; at 1240/1280/1320 ms
+ * each tick asks for a catch-up and takes it, and the grant carries none of it; frames 101/102/103 are shown 1 ms later at ~200 ms
+ * drift. The refused rounds leave the count at 0, no settle, and no Ineffective resync; the control (a granted share) counts and
+ * settles as before. */
+TEST( PlaybackAvSyncPolicy, R10B2_ARefusedCatchUpNeverCountsTowardIneffective )
+{
+    const Eligibility e = allEligible();
+    for( int grantedShare = 0; grantedShare <= 1; ++grantedShare )
+    {
+        Controller c;
+        c.anchor( 100, 1000.0 );
+        Decision last;
+        for( int i = 0; i < 3; ++i )
+        {
+            const double t = 1240.0 + 40.0 * i;
+            const Decision tick = c.onTick( e, 100.0 + i, t, 25.0, std::numeric_limits<double>::infinity(), 1.0 );
+            if( grantedShare == 0 )
+                AV_CHECK( tick.action == Action::CatchUpVideo, "round " + fmt( i ) + " asks: drift=" + fmt( tick.driftMs ) );
+            const double took = c.takeCatchUpFrames();
+            const double share = grantedShare ? took : 0.0;
+            c.noteCatchUpApplied( 101.0 + i + share, t, share );
+            if( grantedShare == 0 )
+            {
+                AV_CHECK( c.ineffectiveCount() == 0, "a refused catch-up is never counted (round " + fmt( i ) + ")" );
+                AV_CHECK( !c.settling(), "a refused catch-up arms no settle" );
+            }
+            else if( i == 0 )
+            {
+                AV_CHECK( c.ineffectiveCount() == 1 && c.settling(), "the control: a granted share counts and settles" );
+            }
+            last = c.onPresent( e, 101 + i, 101.0 + i, t + 1.0, 25.0 );
+        }
+        if( grantedShare == 0 )
+            AV_CHECK( !( last.action == Action::ResyncAudio && last.cause == Cause::Ineffective ),
+                      "no Ineffective resync with no catch-up applied" );
+    }
+    // the edges: a non-finite or negative share is a refusal too
+    for( const double share : { 0.0, -1.0, std::numeric_limits<double>::quiet_NaN() } )
+    {
+        Controller c;
+        c.anchor( 100, 1000.0 );
+        AV_CHECK( c.onTick( e, 100.0, 1240.0, 25.0 ).action == Action::CatchUpVideo, "asks" );
+        c.takeCatchUpFrames();
+        c.noteCatchUpApplied( 100.0, 1240.0, share );
+        AV_CHECK( c.ineffectiveCount() == 0 && !c.settling(), "share=" + fmt( share ) );
+    }
+}
+
+/* R10B3 (r10 design machine (b), invariant b-I3; sol pass 22 A4 on 5ae42410): the resync anchor (and the presentation time the
+ * worker positions the content against) is the present's hand-off stamp, not the consumer's later clock; the consumer clock only
+ * stands in for a stamp that is not finite, not positive, or in the future. Swept against an exact oracle. */
+TEST( PlaybackAvSyncPolicy, R10B3_TheAnchorIsThePresentHandOffStamp )
+{
+    for( double now = 0.0; now <= 2000.0; now += 37.0 )
+        for( double handOff = -100.0; handOff <= 2100.0; handOff += 41.0 )
+        {
+            const double oracle = ( handOff > 0.0 && handOff <= now ) ? handOff : now;
+            AV_CHECK( playback_av_sync::presentAnchorMs( handOff, now ) == oracle, "handOff=" + fmt( handOff ) + " now=" + fmt( now ) );
+        }
+    AV_CHECK( playback_av_sync::presentAnchorMs( std::numeric_limits<double>::quiet_NaN(), 5.0 ) == 5.0, "NaN stamp" );
+    AV_CHECK( playback_av_sync::presentAnchorMs( std::numeric_limits<double>::infinity(), 5.0 ) == 5.0, "inf stamp" );
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    AV_CHECK( source.count( QStringLiteral( "playback_av_sync::presentAnchorMs( m_lastPlaybackPresentEndStageTime * 1000.0, syncNow * 1000.0 )" ) ) == 1,
+              "one anchor stamp for both routes" );
+    AV_CHECK( source.contains( QStringLiteral( "m_avSync.anchor( syncFrame, syncAnchorMs );" ) ), "the legacy route anchors at the stamp" );
+    AV_CHECK( source.contains( QStringLiteral( "m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );" ) ),
+              "the worker is posted the stamp" );
+    AV_CHECK( !source.contains( QStringLiteral( "const double syncAnchorMs = mlv_stage_timing_now() * 1000.0;" ) ), "no consumer-time anchor" );
 }

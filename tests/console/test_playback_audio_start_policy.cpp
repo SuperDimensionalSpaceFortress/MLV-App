@@ -13,6 +13,7 @@
 #include <QString>
 #include <QTextStream>
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -364,18 +365,129 @@ TEST(PlaybackAudioStartSession, R9P20A1b_EveryInterleavingKeepsTheNewestPlaysFir
 // r9, sol adversary pass 21 A1 on 279b5dfc: Play A (Drop Frame on) starts its audio at frame 100; Pause, Drop Frame off, Play B,
 // Drop Frame on mid-B. B skipped the only clear (it ran only with Drop Frame on), so B's later sync was posted under A's epoch and
 // B's summary printed A's sync_frame=100. Every Play start clears the slot (a new epoch), whatever Audio Output and Drop Frame are.
+// r10 design machine (a), sol pass 22 A1 on 5ae42410: the clear sat in the checked branch AFTER the no-audio early return, so a Play
+// of a clip with no audio (MLVI.audioClass=0) kept the previous Play's report (sync_frame=100). The clear is the first audio
+// statement of every Play start, before that return.
 TEST(PlaybackAudioStartSession, R9P21A1_EveryPlayStartClearsItsStartReport)
 {
     const QString mw = sourceFile("platform/qt/MainWindow.cpp");
-    const QString start = bodyBetween(mw, QStringLiteral("//Start Audio"),
-                                      QStringLiteral("m_pAudioPlayback->prepare( ui->horizontalSliderPosition->value() );"));
-    ASSERT_FALSE(start.isEmpty());
-    const int clear = start.indexOf(QStringLiteral("m_pAudioPlayback->clearStartReport();"));
-    const int audioGate = start.indexOf(QStringLiteral("if( ui->actionAudioOutput->isChecked()"));
+    const QString play = bodyBetween(mw, QStringLiteral("void MainWindow::on_actionPlay_triggered(bool checked)"),
+                                     QStringLiteral("m_pAudioPlayback->prepare( ui->horizontalSliderPosition->value() );"));
+    ASSERT_FALSE(play.isEmpty());
+    const int clear = play.indexOf(QStringLiteral("if( checked && m_pAudioPlayback ) m_pAudioPlayback->clearStartReport();"));
+    const int noAudioReturn = play.indexOf(QStringLiteral("if( !doesMlvHaveAudio( m_pMlvObject ) )"));
+    const int audioGate = play.indexOf(QStringLiteral("if( ui->actionAudioOutput->isChecked()"));
     ASSERT_TRUE(clear >= 0);
+    ASSERT_TRUE(noAudioReturn >= 0);
     ASSERT_TRUE(audioGate >= 0);
-    ASSERT_TRUE(clear < audioGate);   // before any Audio Output / Drop Frame / conform condition
-    ASSERT_EQ(1, mw.count(QStringLiteral("m_pAudioPlayback->clearStartReport();")));   // still only the Play start clears it
+    ASSERT_TRUE(clear < noAudioReturn);   // r10 (p22-A1): before the no-audio early return
+    ASSERT_TRUE(clear < audioGate);       // before any Audio Output / Drop Frame / conform condition
+    ASSERT_EQ(1, mw.count(QStringLiteral("clearStartReport();")));   // still only the Play start clears it
+}
+
+// r10 design machine (a), invariant a-I1 (sol pass 21 A2 on 279b5dfc): an unmute a handover scheduled never runs once a later stop
+// (or handover) superseded it, whatever the drain says; and the unmute itself runs under the stop barrier (SessionStamp lock) with a
+// re-check inside it, for the timed and the immediate (zero-queue) path alike.
+TEST(PlaybackAudioStartSession, R10A1_ASupersededUnmuteNeverRuns)
+{
+    using playback_audio_start::decideUnmute;
+    using playback_audio_start::UnmuteStep;
+    const double processed[] = { 0.0, 10.0, 500.0, 1.0e9, std::numeric_limits<double>::quiet_NaN() };
+    for (const double p : processed)
+        for (double served = 0.0; served <= 200.0; served += 20.0)
+            ASSERT_TRUE(decideUnmute(false, served, p).step == UnmuteStep::Abandon);
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    const QString unmute = bodyBetween(audio, QStringLiteral("void guardedUnmute( quint64 session )"),
+                                       QStringLiteral("// end guardedUnmute"));
+    ASSERT_FALSE(unmute.isEmpty());
+    ASSERT_TRUE(unmute.contains(QStringLiteral("m_owner.m_session.runIfCurrent( session,")));
+    ASSERT_TRUE(unmute.contains(QStringLiteral("if( !m_owner.m_session.isCurrent( session ) )")));
+    // the only full-volume calls: the fresh open and the guarded unmute
+    ASSERT_EQ(2, audio.count(QStringLiteral("setVolume( 1.0 )")));
+    ASSERT_TRUE(unmute.contains(QStringLiteral("setVolume( 1.0 )")));
+    const QString handOver = bodyBetween(audio, QStringLiteral("void beforeHandOver( double queuedMs ) override"),
+                                         QStringLiteral("// inside the commit (the session lock)"));
+    ASSERT_FALSE(handOver.isEmpty());
+    ASSERT_TRUE(handOver.contains(QStringLiteral("guardedUnmute( session );")));   // the immediate sibling
+    ASSERT_TRUE(handOver.contains(QStringLiteral("armUnmute(")));                 // the timed path
+}
+
+// r10 design machine (a), invariant a-I2 (sol pass 21 A3 on 279b5dfc) and its TIMING_SWEEP: a muted held sink stays muted until the
+// old PCM queued ahead of the handover has been processed plus the host-buffer guard, whenever the timer fires and however long the
+// backend holds its consumer. Swept: old queued 0..80 ms (5 ms steps) x consumer hold 0..300 ms (10 ms steps) x first fire at the
+// production delay ceil(queued + guard) and 0..60 ms either side of it (the timer can fire early or late): the oracle is the time the
+// old PCM is processed plus the guard; the unmute is never before it and at most 1 ms after it (each re-arm waits ceil(remainder)).
+TEST(PlaybackAudioStartSession, R10A2_UnmuteWaitsForTheOldPcmToDrainSweep)
+{
+    using playback_audio_start::decideUnmute;
+    using playback_audio_start::UnmuteStep;
+    using playback_audio_start::kUnmuteGuardMs;
+    int points = 0;
+    for (double queued = 0.0; queued <= 80.0; queued += 5.0)
+        for (double hold = 0.0; hold <= 300.0; hold += 10.0)
+            for (double jitter = -60.0; jitter <= 60.0; jitter += 10.0)
+            {
+                const double served = 1000.0;                     // everything served before the gate opens is old
+                const double processedAtArm = served - queued;    // the queued old PCM is not processed yet
+                auto processedAt = [&](double t) { return processedAtArm + (t > hold ? t - hold : 0.0); };
+                const double oracleMs = hold + queued + kUnmuteGuardMs;   // processed == served + guard
+                double fire = std::ceil(queued + kUnmuteGuardMs) + jitter;
+                if (fire < 0.0) fire = 0.0;
+                bool unmuted = false;
+                for (int step = 0; step < 1000 && !unmuted; ++step)
+                {
+                    const auto d = decideUnmute(true, served, processedAt(fire));
+                    if (d.step == UnmuteStep::Unmute)
+                    {
+                        unmuted = true;
+                        ASSERT_TRUE(processedAt(fire) >= served + kUnmuteGuardMs - 1e-9);
+                        ASSERT_TRUE(fire >= oracleMs - 1e-9);
+                        ASSERT_TRUE(fire <= (oracleMs > std::ceil(queued + kUnmuteGuardMs) + jitter ? oracleMs : std::ceil(queued + kUnmuteGuardMs) + jitter) + 1.0 + 1e-9);
+                        break;
+                    }
+                    ASSERT_TRUE(d.step == UnmuteStep::Wait);
+                    ASSERT_TRUE(d.waitMs > 0.0);
+                    fire += std::ceil(d.waitMs) >= 1.0 ? std::ceil(d.waitMs) : 1.0;
+                }
+                ASSERT_TRUE(unmuted);
+                ++points;
+            }
+    ASSERT_TRUE(points > 5000);
+    // an unreadable processed count never unmutes (it waits one guard)
+    const auto unknown = decideUnmute(true, 100.0, std::numeric_limits<double>::quiet_NaN());
+    ASSERT_TRUE(unknown.step == UnmuteStep::Wait);
+    ASSERT_TRUE(unknown.waitMs == kUnmuteGuardMs);
+}
+
+// r10 design machine (b), invariant b-I1 (sol pass 22 A2 on 5ae42410): a watched resync ticket that a commit landed reads Pending
+// until its sync is FINAL (every late-open retry done), so the GUI books its landing after the retained open, never the first.
+TEST(PlaybackAudioStartSession, R10B1_ALandedTicketIsPendingUntilItsSyncIsFinal)
+{
+    using playback_audio_start::SyncOutcomeLog;
+    SyncOutcomeLog log;
+    log.watch(5);
+    log.noteCommit(5);   // the first open
+    ASSERT_TRUE(log.outcome(5) == SyncOutcomeLog::Outcome::Pending);
+    log.noteCommit(5);   // a late-open retry commits again
+    ASSERT_TRUE(log.outcome(5) == SyncOutcomeLog::Outcome::Pending);
+    log.finish(5);       // the worker's end of the sync
+    ASSERT_TRUE(log.outcome(5) == SyncOutcomeLog::Outcome::Landed);
+    log.release(5);
+    ASSERT_TRUE(log.outcome(5) == SyncOutcomeLog::Outcome::NotLanded);
+    // the control: a sync that never handed over is final at its note
+    log.watch(6);
+    log.note(6, false);
+    ASSERT_TRUE(log.outcome(6) == SyncOutcomeLog::Outcome::NotLanded);
+    log.release(6);
+    // the wiring: the commit notes without finishing; the end of the sync finishes a handed-over ticket
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    const QString commit = bodyBetween(audio, QStringLiteral("void AudioPlayback::noteSyncHandedOver"),
+                                       QStringLiteral("void AudioPlayback::noteSyncOutcome"));
+    ASSERT_TRUE(commit.contains(QStringLiteral("m_syncOutcomes.noteCommit( ticket );")));
+    ASSERT_FALSE(commit.contains(QStringLiteral("m_syncOutcomes.note(")));
+    const QString outcome = bodyBetween(audio, QStringLiteral("void AudioPlayback::noteSyncOutcome"),
+                                        QStringLiteral("bool AudioPlayback::syncBarrier()"));
+    ASSERT_TRUE(outcome.contains(QStringLiteral("else m_syncOutcomes.finish( ticket );")));
 }
 
 // r9, sol adversary pass 20 A2 on 66f8f2e6: ticket 1's first handover commits (watch, note); the GUI settles and releases it; the
