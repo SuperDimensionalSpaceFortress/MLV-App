@@ -7350,8 +7350,8 @@ class LauncherGuardBlockTests(unittest.TestCase):
     def test_red_r15_constrained_language_cannot_open_a_launcher_guard(self):
         # r15 (adversary A1 on f15d3bbb, major, introduced): the r14 guard cast a script block to [Predicate[string]]. Under
         # ConstrainedLanguage that cast is refused (ConversionSupportedOnlyToCoreTypes), the whole if statement is skipped with
-        # ErrorActionPreference=Continue, and the hub host ran. The guard uses core types only (a foreach statement, [string]::Equals),
-        # so it refuses the hub host in ConstrainedLanguage on both runtimes. Control: a venue host still passes in the same mode.
+        # ErrorActionPreference=Continue, and the hub host ran. The guard uses core types only (a script block literal and
+        # [string]::Equals), so it refuses the hub host in ConstrainedLanguage on both runtimes. Control: a venue host still passes in the same mode.
         # The refusal line itself ([Console]::Error.WriteLine) is master's text and is refused in this mode too, so this row pins the
         # exit code and that nothing after the guard runs, not the printed token.
         cfg = _config()
@@ -7379,6 +7379,48 @@ class LauncherGuardBlockTests(unittest.TestCase):
                         else:
                             self.assertEqual(0, done.returncode, out)
                             self.assertIn("GUARD-PASSED ConstrainedLanguage", done.stdout, "the control must run in ConstrainedLanguage")
+
+    def test_red_r15_caller_scope_state_cannot_open_a_launcher_guard(self):
+        # r15 fix iteration 1 (adversary A1 on 4c666fa4, major, introduced): the first r15 guard assigned a foreach loop variable, so a
+        # caller that preset that name ReadOnly (AllScope) made the assignment fail, the if was skipped and the hub host ran. The guard
+        # now assigns no variable of its own and reads no member of the result: it pipes the host list into a script block literal
+        # (no command lookup) whose process block emits $true on a match. Rows: the preset loop variable, a preset $_, and ETS
+        # script members named Where/ForEach/Count/Length on the array types, each in Full and ConstrainedLanguage on both runtimes.
+        # Control: a venue host passes under the same presets.
+        cfg = _config()
+        presets = {
+            "loop variable": "Set-Variable -Name hubHostNoLocalPlayback -Value BACHELOR -Option ReadOnly, AllScope\n",
+            "dollar underbar": "Set-Variable -Name _ -Value BACHELOR -Option ReadOnly, AllScope\n",
+            "ets members": "foreach ($t in 'System.Object[]', 'System.String[]', 'System.Array', 'System.Object') { "
+                           "foreach ($m in 'Where', 'ForEach') { Update-TypeData -TypeName $t -MemberType ScriptMethod -MemberName $m -Value { , @() } -Force }; "
+                           "foreach ($p in 'Count', 'Length') { Update-TypeData -TypeName $t -MemberType ScriptProperty -MemberName $p -Value { 0 } -Force } }\n",
+        }
+        runtimes = [("pwsh", PWSH)]
+        ps51 = shutil.which("powershell.exe") or shutil.which("powershell")
+        if ps51 and sys.platform == "win32":
+            runtimes.append(("powershell.exe", ps51))
+        for label, exe in runtimes:
+            for name in GUARDED_LAUNCHERS:
+                for preset, text in presets.items():
+                    for mode in ("FullLanguage", "ConstrainedLanguage"):
+                        for host, refused in (("VIRTUAL-TEN", True), ("PC-Mini3", True), ("BACHELOR", False)):
+                            with self.subTest(runtime=label, launcher=name, preset=preset, mode=mode, host=host), \
+                                    tempfile.TemporaryDirectory(prefix="hubvm-preset-") as tmp:
+                                probe = Path(tmp) / "guard.ps1"
+                                probe.write_text("$ErrorActionPreference = 'Continue'\n" + text
+                                                 + f"$ExecutionContext.SessionState.LanguageMode = '{mode}'\n"
+                                                 + self._guard_block(name) + "\nWrite-Output 'GUARD-PASSED'\n", encoding="ascii")
+                                env = dict(os.environ, COMPUTERNAME=host)
+                                env.pop(cfg["ciFixtureOverrideEnv"], None)
+                                done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                                                      capture_output=True, text=True, timeout=120, env=env)
+                                out = done.stdout + done.stderr
+                                if refused:
+                                    self.assertEqual(cfg["refusalExitCode"], done.returncode, out)
+                                    self.assertNotIn("GUARD-PASSED", out)
+                                else:
+                                    self.assertEqual(0, done.returncode, out)
+                                    self.assertIn("GUARD-PASSED", done.stdout)
 
     def test_each_launcher_guard_refuses_every_listed_hub_host_in_any_case(self):
         # HUB-HOSTS-ADD-PC-MINI3-1: the current hub's COMPUTERNAME is 'PC-Mini3'; every host in the json, in every spelling, is refused.
