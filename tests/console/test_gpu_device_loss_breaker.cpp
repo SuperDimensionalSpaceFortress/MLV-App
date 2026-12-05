@@ -507,6 +507,43 @@ TEST(GpuDeviceLossBreaker, AStoredNameOfOnlyVendorWordsANumberOrNonAsciiIsUnknow
     ASSERT_TRUE(cards > 10000);
 }
 
+// PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 28 A4 on 62bcf2f0): the stored renderer "1e3." (a number that ends a
+// sentence) kept its point through the edge trim, failed the number rule, and its run "1e3" was taken as a model word, so a
+// readable card read as a changed one and cleared safe start. Property test: every number as one prints, wrapped in any mix of
+// edge punctuation, names no card (the oracle: it is a number); every model word wrapped the same way still names one.
+TEST(GpuDeviceLossBreaker, ANumberWrappedInEdgePunctuationIsNeverACardAndAModelWordStaysOne)
+{
+    using Id = core::GpuIdentity;
+    const Id card = {"NVIDIA GeForce RTX 3060", "610.74"};
+    const core::IdentityCheck finding = core::checkIdentity(Id{"1e3.", "610.74"}, {card}, Id());
+    ASSERT_TRUE(finding.verdict == core::IdentityVerdict::Record);
+    ASSERT_EQ(card.renderer, finding.record.renderer);
+    const std::vector<std::string> numbers = {"1", "3060", "-2", "+7", "2.5", "-2.5", "1.", ".5", "1e3", "1e+03", "1E+3", "-2.5e-7",
+                                              "2e-1", "6.1074e+02", "inf", "-inf", "nan"};
+    const std::vector<std::string> models = {"RTX", "A10", "T4", "3060Ti", "P1000", "2000E", "GeForce"};
+    const std::vector<std::string> edges = {"", ".", "..", ",", "(", ")", "'", "\"", ":", ";", "!", "?", "[", "]", ".)", "(."};
+    int cases = 0;
+    for (const std::string &pre : edges)
+    {
+        for (const std::string &post : edges)
+        {
+            for (const std::string &number : numbers)
+            {
+                const std::string name = pre + number + post;
+                ASSERT_EQ(name + " no-card", name + (core::namesACard(core::rendererKey(name)) ? " card" : " no-card"));
+                ++cases;
+            }
+            for (const std::string &model : models)
+            {
+                const std::string name = "NVIDIA " + pre + model + post;
+                ASSERT_EQ(name + " card", name + (core::namesACard(core::rendererKey(name)) ? " card" : " no-card"));
+                ++cases;
+            }
+        }
+    }
+    ASSERT_EQ(16 * 16 * (17 + 7), cases);
+}
+
 TEST(GpuDeviceLossBreaker, NoticesNeverAskForARebootOrRestart)
 {
     const std::vector<std::string> notices = {

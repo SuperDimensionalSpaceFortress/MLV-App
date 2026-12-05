@@ -310,10 +310,12 @@ inline bool namesACard(const std::string & key)
     {
         std::size_t end = key.find(' ', start);
         if (end == std::string::npos) end = key.size();
-        // A number in brackets or quotes ("(1e+3)", "'1'") is still a number.
+        // A number in brackets or quotes ("(1e+3)", "'1'") is still a number. PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 28
+        // A4 on 62bcf2f0): so is one that ends a sentence ("1e3.", "-2.5e-7."): a point at either edge is punctuation, and
+        // trimming it keeps every number a number ("1." and ".5" read as 1 and 5).
         std::size_t first = start, last = end;
         const auto numberChar = [&key](std::size_t k) {
-            return (key[k] >= 'a' && key[k] <= 'z') || (key[k] >= '0' && key[k] <= '9') || key[k] == '+' || key[k] == '-' || key[k] == '.';
+            return (key[k] >= 'a' && key[k] <= 'z') || (key[k] >= '0' && key[k] <= '9') || key[k] == '+' || key[k] == '-';
         };
         while (first < last && !numberChar(first)) ++first;
         while (last > first && !numberChar(last - 1)) --last;
@@ -331,7 +333,9 @@ inline bool namesACard(const std::string & key)
                 bool letter = false;
                 for (; runEnd < end && alnum(runEnd); ++runEnd) letter = letter || key[runEnd] >= 'a';
                 const std::string run = key.substr(i, runEnd - i);
-                if (letter && run != "nvidia" && run != "corporation" && run != "r" && run != "tm") return true;
+                // r16 (pass 28 A4): a run that is itself a number as one prints ("1e3" of "1e3;5") is no model word either
+                if (letter && run != "nvidia" && run != "corporation" && run != "r" && run != "tm" && !isNumberWord(run, 0, run.size()))
+                    return true;
                 i = runEnd;
             }
         }
