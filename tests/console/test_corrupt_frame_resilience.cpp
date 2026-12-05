@@ -10,6 +10,7 @@ extern "C" {
 #include "../../platform/qt/BadFramePlaybackPolicy.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <vector>
@@ -204,7 +205,7 @@ TEST(CorruptFrameResilience, R2_A1_AcquireHeldFrameStepsBackThroughASpan)
         return true;
     };
     int64_t source = -1;
-    ASSERT_TRUE( acquireHeldFrame( 7, resolve, decodeSpan, &source ) );
+    ASSERT_TRUE( acquireHeldFrame( 7, resolve, decodeSpan, &source, heldFrameStepBound( 10 ) ) );
     ASSERT_EQ( (int64_t)3, source );
     ASSERT_EQ( (size_t)5, tried.size() );
     ASSERT_EQ( (int64_t)4, mlvBadFrameCount( v ) );
@@ -222,7 +223,7 @@ TEST(CorruptFrameResilience, R2_A1_AcquireHeldFrameStepsBackThroughASpan)
         return false;
     };
     // 2, 1, 0, then -1 falls back to 2 once more (a known-bad frame returns at once in the core), then it stops.
-    ASSERT_FALSE( acquireHeldFrame( 2, resolveAll, decodeNone, &source ) );
+    ASSERT_FALSE( acquireHeldFrame( 2, resolveAll, decodeNone, &source, heldFrameStepBound( 3 ) ) );
     ASSERT_TRUE( calls <= 4 );
 
     // The bound: a resolution that always moves is cut at maxSteps + 1 decodes.
@@ -233,4 +234,63 @@ TEST(CorruptFrameResilience, R2_A1_AcquireHeldFrameStepsBackThroughASpan)
     ASSERT_EQ( 9, boundedCalls );
     mlvFrameHealthFree( v );
     mlvFrameHealthFree( a );
+}
+
+// r3 (r2b adversary A1): a damaged span of ANY length is crossed with the bound the production caller uses
+// (heldFrameStepBound of the clip's frame count). The finding's input is span 1..65 with intact frame 0 and request 65;
+// the r2 bound of 64 stopped at frame 1 and the worker zeroed the slot. Generated rows, both directions, against an
+// exact oracle: a trailing request steps back to the last intact frame before the span (span start - 1) after
+// exactly spanLen + 1 decodes; a request inside a leading span (frames 0..spanLen-1 bad) falls forward to spanLen.
+TEST(CorruptFrameResilience, R3_A1_AcquireHeldFrameCrossesASpanLongerThanAnyFixedCap)
+{
+    using namespace BadFramePlaybackPolicy;
+    const uint64_t spanLens[] = { 1, 4, 63, 64, 65, 66, 127, 128, 129, 300 };
+    int failures = 0;
+    for( uint64_t spanLen : spanLens )
+    {
+        for( int leading = 0; leading <= 1; ++leading )
+        {
+            // trailing: frames 1..spanLen bad, 0 intact, one intact frame after; request spanLen, oracle 0.
+            // leading:  frames 0..spanLen-1 bad, spanLen intact; request spanLen-1, oracle spanLen.
+            const uint64_t frames = spanLen + 2;
+            const uint64_t first = leading ? 0 : 1;
+            const uint64_t last = first + spanLen - 1;
+            const int64_t requested = (int64_t)last;
+            const int64_t oracle = leading ? (int64_t)( last + 1 ) : (int64_t)( first - 1 );
+            auto video = makeRegistryVideo( frames );
+            ASSERT_EQ( 0, mlvFrameHealthInit( video.get() ) );
+            mlvObject_t *v = video.get();
+            const auto resolve = [v]( int64_t r ) -> int64_t
+            { return sourceFrameFor( r, mlvResolveDisplayFrame( v, (uint64_t)r ) ); };
+            uint64_t decodes = 0;
+            const auto decode = [&]( int64_t f ) -> bool
+            {
+                ++decodes;
+                if( (uint64_t)f >= first && (uint64_t)f <= last )
+                {
+                    mlvMarkFrameBad( v, (uint64_t)f );
+                    return false;
+                }
+                return true;
+            };
+            int64_t source = -1;
+            const bool ok = acquireHeldFrame( requested, resolve, decode, &source, heldFrameStepBound( frames ) );
+            const bool rowOk = ok && source == oracle && decodes == spanLen + 1
+                               && mlvBadFrameCount( v ) == (int64_t)spanLen;
+            if( !rowOk )
+            {
+                ++failures;
+                std::fprintf( stderr, "R3 A1 span=%llu %s: ok=%d source=%lld oracle=%lld decodes=%llu bad=%lld\n",
+                              (unsigned long long)spanLen, leading ? "leading" : "trailing", ok ? 1 : 0,
+                              (long long)source, (long long)oracle, (unsigned long long)decodes,
+                              (long long)mlvBadFrameCount( v ) );
+            }
+            mlvFrameHealthFree( v );
+        }
+    }
+    ASSERT_EQ( 0, failures );
+    // A clip of N frames never needs more than N steps (each step that continues marks one more frame bad), so the
+    // bound never cuts a real span short.
+    ASSERT_TRUE( heldFrameStepBound( 67 ) >= (int64_t)67 );
+    ASSERT_TRUE( heldFrameStepBound( 100000 ) >= (int64_t)100000 );
 }

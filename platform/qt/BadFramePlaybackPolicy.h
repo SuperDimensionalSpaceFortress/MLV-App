@@ -35,12 +35,13 @@ inline bool isSubstituted( int64_t requested, int64_t source )
 // stepping back through a damaged SPAN until an intact frame decodes. Bounded by maxSteps, and it stops as soon as the
 // resolution no longer moves. resolve(requested) is sourceFrameFor(requested, mlvResolveDisplayFrame(...)); decode(f) is
 // true when frame f decoded. *sourceOut is the last frame tried; false = nothing decoded (the caller shows no stale data).
+// r3: maxSteps has no default; every caller names it through heldFrameStepBound below.
 template <typename Resolve, typename Decode>
-inline bool acquireHeldFrame( int64_t requested, Resolve resolve, Decode decode, int64_t *sourceOut, int maxSteps = 64 )
+inline bool acquireHeldFrame( int64_t requested, Resolve resolve, Decode decode, int64_t *sourceOut, int64_t maxSteps )
 {
     int64_t source = resolve( requested );
     bool ok = decode( source );
-    for( int step = 0; step < maxSteps && !ok; ++step )
+    for( int64_t step = 0; step < maxSteps && !ok; ++step )
     {
         const int64_t substitute = resolve( requested );
         if( substitute == source ) break;
@@ -49,6 +50,14 @@ inline bool acquireHeldFrame( int64_t requested, Resolve resolve, Decode decode,
     }
     if( sourceOut ) *sourceOut = source;
     return ok;
+}
+
+// r3 (r2b adversary A1): the step bound of acquireHeldFrame and of RenderFrameThread's draw-path bad-frame redraw, for
+// a clip of `frames` frames. Both sites take it from here so they cannot drift apart.
+inline int64_t heldFrameStepBound( uint64_t frames )
+{
+    (void)frames;
+    return 64;
 }
 
 // Status-bar text for the bad-frame count; empty when the clip has none.

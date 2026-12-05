@@ -600,7 +600,8 @@ TEST(CorruptFramePlayback, R2_A1_DamagedSpanHoldsTheIntactFrame)
         return getMlvRawFrameUint16Uncached( video, (uint64_t)f, raw.data() ) == 0;
     };
     int64_t source = -1;
-    const bool ok = BadFramePlaybackPolicy::acquireHeldFrame( 7, resolve, decode, &source );
+    const int64_t bound = BadFramePlaybackPolicy::heldFrameStepBound( getMlvFrames( video ) );
+    const bool ok = BadFramePlaybackPolicy::acquireHeldFrame( 7, resolve, decode, &source, bound );
     std::fprintf( stderr, "R2 A1 first visit: ok=%d source=%lld tried=%zu\n", ok ? 1 : 0, (long long)source,
                   tried.size() );
     ASSERT_TRUE( ok );
@@ -615,7 +616,7 @@ TEST(CorruptFramePlayback, R2_A1_DamagedSpanHoldsTheIntactFrame)
     tried.clear();
     mlvResetRawUint16DecodeCountsForTesting( 1 );
     source = -1;
-    ASSERT_TRUE( BadFramePlaybackPolicy::acquireHeldFrame( 7, resolve, decode, &source ) );
+    ASSERT_TRUE( BadFramePlaybackPolicy::acquireHeldFrame( 7, resolve, decode, &source, bound ) );
     ASSERT_EQ( (int64_t)3, source );
     ASSERT_EQ( (size_t)1, tried.size() );
     for( uint64_t i = 4; i <= 7; ++i ) ASSERT_EQ( (uint32_t)0, mlvRawUint16DecodeCountForTesting( i ) );

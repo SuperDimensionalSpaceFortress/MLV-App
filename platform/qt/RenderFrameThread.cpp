@@ -2305,7 +2305,8 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
                 return getMlvRawFrameUint16( m_pMlvObject, static_cast<uint64_t>( source ),
                                              slot.rawImage16.data() ) == 0;
             },
-            &acquiredSource );
+            &acquiredSource,
+            BadFramePlaybackPolicy::heldFrameStepBound( static_cast<uint64_t>( getMlvFrames( m_pMlvObject ) ) ) );
         slot.rawImage16SourceFrame = static_cast<uint32_t>( acquiredSource );
         if( !slot.reconProvenance.acquisitionSucceeded )
         {
@@ -4768,7 +4769,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
      * debayered-16, the inline reduced recon, processed-8 from raw16 / reconned raw16 / scaled) reads the SOURCE
      * frame; the slot (slot.frameNumber), ReadyFrame and presentation keep the requested one. */
     uint32_t resolvedSourceFrame = sourceFrameFor( slot.frameNumber );
-    int badFrameRedraws = 0;   /* r1 pass-2 A1: a damaged SPAN may need several steps back to an intact frame */
+    int64_t badFrameRedraws = 0;   /* r1 pass-2 A1: a damaged SPAN may need several steps back to an intact frame */
 bad_frame_redraw:
     const uint32_t frameNumber = resolvedSourceFrame;
     /* r1 adversary A4: the worker's raw is consumed only when it decoded successfully AND from this very source
@@ -5896,7 +5897,11 @@ bad_frame_redraw:
     /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r1 adversary A3: this draw's own decode found the source frame bad (it
      * was UNKNOWN when resolved, so its picture is the zeroed failure image). Re-resolve and render the substitute
      * once, so a first visit to a bad frame (play or seek) shows the held frame, never black. */
-    if( badFrameRedraws < 64 && m_pMlvObject && mlvFrameIsKnownBad( m_pMlvObject, frameNumber ) )
+    /* r3 (r2b adversary A1): the redraw bound is the decode worker's, BadFramePlaybackPolicy::heldFrameStepBound. */
+    if( m_pMlvObject
+        && badFrameRedraws < BadFramePlaybackPolicy::heldFrameStepBound(
+               static_cast<uint64_t>( getMlvFrames( m_pMlvObject ) ) )
+        && mlvFrameIsKnownBad( m_pMlvObject, frameNumber ) )
     {
         const uint32_t substitute = sourceFrameFor( slot.frameNumber );
         if( substitute != frameNumber )
