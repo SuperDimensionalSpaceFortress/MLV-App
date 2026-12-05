@@ -1366,11 +1366,18 @@ TEST(GpuDeviceLossBreaker, R7EveryBackendMutexAcquisitionRunsTheQueuedReleasesFi
     ASSERT_EQ(2, (int)release.count(QStringLiteral("rc = llrawproc_gpu_recon_release_token_locked(token);")));
     ASSERT_TRUE(release.indexOf(QStringLiteral("if(llrawproc_gpu_release_deferred_enabled())"))
                 < release.indexOf(QStringLiteral("pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex)")));
-    ASSERT_TRUE(release.contains(QStringLiteral(
-        "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
+    // PLAYBACK-BACKEND-SETTING-UI-1 r13 (adversary pass 22 A2): the blocking path takes the mutex through the wedge-aware
+    // helper, and a waiter wedged while it waits queues the token as the pre-lock wedge guard does
+    const QString blockingAcquire = QStringLiteral(
+        "    if(!llrawproc_gpu_recon_lock_unless_wedged()) return llrawproc_gpu_recon_queue_release(token);");
+    const QString blockingBody = QStringLiteral(
         "    llrawproc_gpu_recon_drain_deferred_releases_locked();\n"
         "    rc = llrawproc_gpu_recon_release_token_locked(token);\n"
-        "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n")));
+        "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n");
+    ASSERT_TRUE(release.contains(blockingAcquire));
+    ASSERT_TRUE(release.contains(blockingBody));
+    ASSERT_TRUE(release.indexOf(blockingAcquire) < release.indexOf(blockingBody));
+    ASSERT_FALSE(release.contains(QStringLiteral("pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex)")));
     // The count drains first, so the prewarm line and the session summary see what the blocking release gave.
     ASSERT_TRUE(bodyOf(llrawproc, QStringLiteral("int llrpGpuPlaybackReconRetainedOutstandingCount(void)\n{\n    int count;"))
                     .contains(QStringLiteral("llrawproc_gpu_recon_drain_deferred_releases_locked();\n"

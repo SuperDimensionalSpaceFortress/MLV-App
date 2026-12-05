@@ -565,8 +565,10 @@ TEST(PlaybackBackendWiring, ApplyAtStartupMakesNoCudaCallWhenSuppressedAndLogsOn
     // applyAtStartup calls it only when probeNeeded says so (otherwise the bounded file check alone)
     const int observe = src.indexOf(QStringLiteral("Probe observeCuda( bool runProbe )"));
     const int latch = src.indexOf(QStringLiteral("if( g_probeTimedOut.load() )"));
-    const int thread = src.indexOf(QStringLiteral("std::thread( [run, runProbe]() {"));
-    const int installed = src.indexOf(QStringLiteral("const int installed = llrpGpuPlaybackReconBackendInstalled();"));
+    // r13 (adversary pass 22 A1): the worker also carries the tests-only install check (setInstalledCheckForTesting)
+    const int thread = src.indexOf(QStringLiteral("std::thread( [run, runProbe, installedCheck]() {"));
+    const int installed = src.indexOf(
+        QStringLiteral("const int installed = installedCheck ? installedCheck() : llrpGpuPlaybackReconBackendInstalled();"));
     const int bounded = src.indexOf(QStringLiteral("run->done.wait_until( lock, deadline,"));
     const int late = src.indexOf(QStringLiteral("if( !answered || run->finishedAt > deadline )"));
     const int notInstalled = src.indexOf(QStringLiteral("if( run->installed == 0 )"));
