@@ -161,8 +161,9 @@ SimResult simulate( const SimConfig &cfg )
         int td = playback_native_pace::shapedTickTimeDiffMs( elapsed, fps, false, true, hadPending );
         td = playback_fps_meter::frameBoundedTickTimeDiffMs( td, fps );
         const double request = playback_fps_meter::dropFrameRequestFrames( fps, td );
-        // MainWindow: m_avSync.onTick right before the grant, takeCatchUpFrames inside it, noteCatchUpApplied after
-        const Decision tickDecision = cfg.wired ? c.onTick( elig, pos, t, fps ) : Decision();
+        // MainWindow: m_avSync.onTick right before the grant, takeCatchUpFrames inside it, noteCatchUpApplied after. r5 (pass 11
+        // A2): onTick gets the tick's own request, as MainWindow passes it
+        const Decision tickDecision = cfg.wired ? c.onTick( elig, pos, t, fps, std::numeric_limits<double>::infinity(), request ) : Decision();
         const double catchUp = cfg.wired ? c.takeCatchUpFrames() : 0.0;
         const double granted = guard.grant(
             playback_av_sync::withCatchUp( request, cfg.applyCatchUp ? catchUp : 0.0, playback_fps_meter::kMaxTickFrames ), t, fps );
@@ -323,7 +324,11 @@ TEST( PlaybackAvSyncPolicy, R2_WiredHalfFpsPresenterStaysWithinThreeThresholdsWi
     const double t = playback_av_sync::thresholdMs( cfg.fps );
     const double periodMs = 1000.0 / cfg.fps;
     AV_CHECK( r.catchUps > 0, "catch_ups=" + fmt( r.catchUps ) );
-    AV_CHECK( r.resyncs == 0, "resyncs=" + fmt( r.resyncs ) );
+    std::string resyncDetail;
+    for( const PresentRecord &p : r.presents )
+        if( p.decision.action == Action::ResyncAudio )
+            resyncDetail += std::string( " " ) + playback_av_sync::causeName( p.decision.cause ) + "@" + fmt( p.nowMs ) + "/" + fmt( p.decision.driftMs );
+    AV_CHECK( r.resyncs == 0, "resyncs=" + fmt( r.resyncs ) + resyncDetail );
     AV_CHECK( r.suppressed == 0, "suppressed=" + fmt( r.suppressed ) );
     AV_CHECK( r.maxAbsDriftMs < 3.0 * t, "max_abs_drift_ms=" + fmt( r.maxAbsDriftMs ) + " T=" + fmt( t ) );
     int settled = 0;
@@ -1812,7 +1817,8 @@ TEST( PlaybackAvSyncPolicy, R5P12A1_ATimedOutBarrierLeavesTheAwaitedResyncsUnset
  * 60 ms, picture at 100, tick at 1500 ms with a 12.5-frame request: the audio is at 4440 ms (frame 111), behind where the request
  * alone lands (112.5): no catch-up (it used to queue 11 frames, request 23.5, land at 113.5 and swing the drift to -80 ms, past -T).
  * Then a property check against the exact oracle over generated inputs: the request plus the catch-up lands at
- * max( request's landing, the audio's frame ), never past the audio. */
+ * max( request's landing, the audio's frame + min( request, kCatchUpLeadFrames ) ): never more than one frame (under T) past the
+ * audio. GREEN re-derived the oracle with that bounded lead: a shaped one-period tick keeps its one frame (the half-fps sims R2/R8). */
 TEST( PlaybackAvSyncPolicy, R5P11A2_ACatchUpIsMeasuredFromTheTicksOwnRequest )
 {
     const double fps = 25.0;
@@ -1831,12 +1837,12 @@ TEST( PlaybackAvSyncPolicy, R5P11A2_ACatchUpIsMeasuredFromTheTicksOwnRequest )
         AV_CHECK( 100.0 + playback_av_sync::withCatchUp( 12.5, take, bound ) == 112.5, "the request alone" );
     }
     {
-        Controller c;   // the control: audio well ahead (frame 136 at 2500 ms): the catch-up lands exactly on it
+        Controller c;   // the control: audio well ahead (frame 136 at 2500 ms): the catch-up lands one frame past it
         c.anchor( 100, 1000.0 );
         const Decision d = c.onTick( e, 100.0, 2500.0, fps, inf, 12.5 );
         const double take = c.takeCatchUpFrames();
         AV_CHECK( d.action == Action::CatchUpVideo, "the control catches up" );
-        AV_CHECK( std::fabs( 100.0 + playback_av_sync::withCatchUp( 12.5, take, bound ) - 136.0 ) < 1e-9, "landed off the audio: take=" + fmt( take ) );
+        AV_CHECK( std::fabs( 100.0 + playback_av_sync::withCatchUp( 12.5, take, bound ) - 137.0 ) < 1e-9, "landed off the audio: take=" + fmt( take ) );
     }
     Lcg rng( 20261205u );
     for( int trial = 0; trial < 500; ++trial )
@@ -1850,8 +1856,10 @@ TEST( PlaybackAvSyncPolicy, R5P11A2_ACatchUpIsMeasuredFromTheTicksOwnRequest )
         const double nowMs = 1000.0 + aheadFrames * 1000.0 / fps;
         c.onTick( g, pos, nowMs, fps, inf, request );
         const double landing = pos + playback_av_sync::withCatchUp( request, c.takeCatchUpFrames(), bound );
-        const double audioFrames = pos + aheadFrames;
+        const double lead = request < playback_av_sync::kCatchUpLeadFrames ? request : playback_av_sync::kCatchUpLeadFrames;
+        const double audioFrames = pos + aheadFrames + lead;
         const double oracle = pos + request > audioFrames ? pos + request : audioFrames;
+        AV_CHECK( oracle - ( pos + aheadFrames ) <= playback_av_sync::kCatchUpLeadFrames || oracle == pos + request, "lead bound" );
         AV_CHECK( std::fabs( landing - oracle ) < 1e-9,
                   "trial " + fmt( trial ) + " request=" + fmt( request ) + " ahead=" + fmt( aheadFrames ) + " landing=" + fmt( landing ) );
     }

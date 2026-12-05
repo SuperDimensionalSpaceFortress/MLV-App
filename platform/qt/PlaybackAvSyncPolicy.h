@@ -73,6 +73,10 @@ inline constexpr double kCatchUpLogIntervalMs = 1000.0;
 inline constexpr double kIneffectiveResyncIntervalMs = 4000.0;
 /*! r2 (adversary pass 4 A4 on 50f4cb3f): a catch-up stops this far short of the Loop seam (the wrap fires AT it). */
 inline constexpr double kSeamMarginFrames = 1e-6;
+/*! r5 (adversary pass 11 A2 on 489c5da4): the most a catch-up's landing leads the audio (frames); under kThresholdFrames, so a
+ *  landing alone never drives the drift to -T. */
+inline constexpr double kCatchUpLeadFrames = 1.0;
+static_assert( kCatchUpLeadFrames < kThresholdFrames, "a catch-up's lead must stay under the threshold" );
 
 inline bool fpsUsable( double fps ) { return std::isfinite( fps ) && fps > 0.0; }
 
@@ -399,8 +403,12 @@ public:
      *  this tick moves from is floor( \a timelinePos ) (the ready frame about to be presented on the early advance, the
      *  frame on screen otherwise). Video late by T or more (or an open excursion still at T/2 or more): CatchUpVideo,
      *  the frames to where the audio is now, queued for takeCatchUpFrames() in this same tick. */
+    /*! r5 (adversary pass 11 A2 on 489c5da4): \a requestFrames is this tick's own request; the catch-up is the frames past where
+     *  that request lands (withCatchUp adds it on top). Measured from \a timelinePos it overshot the audio by the whole request
+     *  (a 12.5-frame ordinary tick: drift past -T and an opposite resync); the tick now lands at the audio plus a lead of at most
+     *  kCatchUpLeadFrames (a shaped one-period tick keeps its one frame, which the render latency of the landed frame repays). */
     Decision onTick( const Eligibility &e, double timelinePos, double nowMs, double fps,
-                     double seamRoomFrames = std::numeric_limits<double>::infinity() )
+                     double seamRoomFrames = std::numeric_limits<double>::infinity(), double requestFrames = 0.0 )
     {
         Decision d;
         m_pendingFrames = 0.0;   // a request no tick took is never applied later
@@ -437,7 +445,11 @@ public:
         if( drift < t && !m_excursion ) return d;
         if( m_ineffective >= kMaxIneffectiveCatchUps ) return d;   // the next present asks for an audio resync
 
-        double frames = audioClockMs( e, nowMs, fps ) * fps / 1000.0 - timelinePos;
+        // the lead past the audio is the request's, at most kCatchUpLeadFrames (one shaped tick: the landed frame is shown a render
+        // later); it is under T, so a landing never puts the picture T ahead of the audio
+        const double request = std::isfinite( requestFrames ) && requestFrames > 0.0 ? requestFrames : 0.0;
+        const double lead = request < kCatchUpLeadFrames ? request : kCatchUpLeadFrames;
+        double frames = audioClockMs( e, nowMs, fps ) * fps / 1000.0 + lead - ( timelinePos + request );
         const double maxFrames = kMaxCatchUpMs * fps / 1000.0;
         if( !std::isfinite( frames ) || frames < 0.0 ) frames = 0.0;
         if( frames > maxFrames ) frames = maxFrames;

@@ -13750,7 +13750,8 @@ void MainWindow::playbackHandling(int timeDiff)
                 const playback_av_sync::Decision avSyncTick = m_avSync.onTick(
                     avSyncTickEligibility, dropFrameStart, paceNowMs,
                     m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0,
-                    playback_frame_range::dropFrameLoopWrapAt( ui->spinBoxCutOut->value(), playbackConformActive() ) - dropFrameStart - avSyncRequestFrames );
+                    // r5 (adversary pass 11 A2): the catch-up is measured from where this tick's own request lands
+                    playback_frame_range::dropFrameLoopWrapAt( ui->spinBoxCutOut->value(), playbackConformActive() ) - dropFrameStart - avSyncRequestFrames, avSyncRequestFrames );
                 playback_frame_range::DropFrameTickResult dropFrameTick =   // r2: not const, for the paced hold's landing clamp
                     playback_frame_range::advanceDropFrameTick(
                         m_newPosDropMode,
