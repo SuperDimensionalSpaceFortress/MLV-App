@@ -849,3 +849,47 @@ TEST(CorruptFramePlayback, R2_A5_Jpeg2kLayoutVersionZeroIsBad)
     ASSERT_EQ( (int64_t)( k - 1 ), mlvResolveDisplayFrame( video, k ) );
     ASSERT_EQ( (int64_t)1, mlvBadFrameCount( video ) );
 }
+
+// r5 (luna adversary r5b-6a020734 A1): a VIDF whose type tag alone is damaged ("XIDF": four capitals, so the walk's
+// unknown-but-well-formed skip accepted it) keeps its blockSize and payload. It is a lost frame, not a newer writer's
+// block: every later good frame keeps its index. Swept over every position k = 0..15 of the 16-frame clip, each clip
+// checked against the clean copy's per-index hashes (the exact oracle): k < 15 keeps 16 frames with only k bad; the
+// last frame (k = 15) has no later VIDF to place it, so the clip ends at 15 frames and 0..14 keep their hashes.
+// RED on the r5 RED commit: for every k < 15 the skip shifted frames k+1.. down by one (15 frames).
+TEST(CorruptFramePlayback, R5_A1_RetaggedVidfIsALostFrameAtEveryPosition)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    ASSERT_EQ( (size_t)16, ws.vidfs().size() );
+    int failed = 0;
+    for( uint64_t k = 0; k < 16; ++k )
+    {
+        const std::string stem = "XIDF_" + std::to_string( k );
+        const std::string path = ws.buildCustom( stem.c_str(),
+            [k]( std::vector<uint8_t> *b, const std::vector<corrupt_clip::VidfLoc> &v )
+            {
+                std::memcpy( b->data() + v[k].block, "XIDF", 4 );
+            } );
+        ASSERT_TRUE( !path.empty() );
+        MlvPipelineFixture fixture;
+        ASSERT_TRUE( openDamaged( &fixture, path ) );
+        mlvObject_t *video = fixture.video();
+        const uint64_t expectFrames = k < 15 ? 16 : 15;
+        const uint64_t gotFrames = getMlvFrames( video );
+        bool ok = gotFrames == expectFrames && video->index_damage_regions >= 1;
+        if( ok && k < 15 ) ok = mlvBadFrameCount( video ) == 1 && mlvFrameIsKnownBad( video, k ) == 1;
+        for( uint64_t i = 0; ok && i < expectFrames; ++i )
+        {
+            if( i == k ) continue;
+            uint64_t hash = 0;
+            ok = mlvFrameIsKnownBad( video, i ) == 0 && corrupt_clip::decodedHash( video, i, &hash ) == 0
+                 && hash == ws.cleanHashes()[i] && video->video_index[i].frame_number == ws.vidfs()[i].frameNumber;
+        }
+        std::fprintf( stderr, "R5 A1 XIDF k=%llu frames=%llu expected=%llu regions=%u placeholders=%u bad=%lld ok=%d\n",
+                      (unsigned long long)k, (unsigned long long)gotFrames, (unsigned long long)expectFrames,
+                      (unsigned)video->index_damage_regions, (unsigned)video->index_placeholder_frames,
+                      (long long)mlvBadFrameCount( video ), ok ? 1 : 0 );
+        failed += ok ? 0 : 1;
+    }
+    ASSERT_EQ( 0, failed );
+}
