@@ -961,6 +961,29 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 "-AgentShare", str(self.share), *[x for k, v in defaults.items() if k not in extra for x in (k, v)], *extra]
         return args, e
 
+    def test_efvls_r3_a8_the_scalar_route_refuses_what_the_leg_refuses_before_any_claim(self) -> None:
+        """EFVLS r3 A8 (batch sibling, VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1): the -LegSpec route ran only the shape predicate, so a schema the leg does not know, a backend
+        the spec does not list, an opt-out with no reason or a spec with no card opened a lease and ended LEG_FAILED in the leg. It now runs the shared leg-spec predicate
+        (VenueLegSpecPreflight.psm1, the one the -LegPlan route and the chain call): exit 2, typed, before any probe, claim or lease."""
+        base = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx-bad", "backends": ["cpu"], "scaleFactor": 1}
+        cases = {
+            "schema-v0": ({**base, "schema": "mlv-app/dual-venue-leg/v0"}, (), "schema is 'mlv-app/dual-venue-leg/v0'"),
+            "backend-not-listed": (base, ("-Backend", "cuda"), "backend 'cuda' is not one of this leg's backends"),
+            "opt-out-without-reason": ({**base, "visualCapture": False}, (), "visualCapture false needs a visualCaptureOptOutReason"),
+            "no-card": ({k: v for k, v in base.items() if k != "card"}, (), "the spec has no card"),
+        }
+        for label, (spec, extra, why) in cases.items():
+            with self.subTest(label):
+                self._init_case(Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)))
+                bad = self.case / f"bad-{label}.json"
+                bad.write_text(json.dumps(spec), encoding="utf-8")
+                r = self.run_batch([bad], *extra)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("BATCH_USAGE LEG_SPEC_INVALID", r.stderr)
+                self.assertIn(why, r.stderr)
+                self.assertEqual(self.kinds(), [], "no probe, lease or leg may run")
+                self.assertFalse(self.claim_path.exists(), "no claim may be taken")
+
     def kinds(self) -> list[str]:
         """The event order: OPEN / CLOSE (um-run), QUIET:<mode>, LEG:<leaf>:<leaseBatch>."""
         rows = []
@@ -6720,6 +6743,52 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         before = self._hard_linked(self.run_dir / "gate.log", safe)
         r = self.run_batch([safe])
         self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
+
+    def test_vcpp_r2_r1_adv3_a8_a_scalar_spec_hard_linked_to_a_sheet_copy_name_is_refused_before_the_claim(self) -> None:
+        """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 (r1 adversary pass 3 A8, the batch sibling): -SheetCopyDir was no output zone, so a spec hard-linked to a sheet name the look leg
+        copies over with -Force (sheet-<legId>-<venue>-<backend>-<flavor>.png) was accepted and could be overwritten after the lease opened."""
+        self._fresh_run_dir()
+        sheets = self.case / "sheets-vcpp-r2"
+        shutil.rmtree(sheets, ignore_errors=True)
+        safe = self.case / "safe" / "fx-a.json"
+        safe.unlink(missing_ok=True)
+        before = self._hard_linked(sheets / "sheet-fx-a-bachelor-cpu-cinematic.png", safe)
+        r = self.run_batch([safe], "-SheetCopyDir", str(sheets))
+        self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
+
+    def test_vcpp_r3_a2_a_spec_in_or_hard_linked_into_a_directory_at_a_sheet_name_is_refused_before_the_claim(self) -> None:
+        """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r3 (adversary-95105816.json A2, major): the -SheetCopyDir zone matched only FILES at a sheet/strip name. An ordinary directory at
+        such a name is where Invoke-VenueLeg's Copy-Item writes (inside it), so a spec hard-linked to a file in it, or a spec stored in it, was accepted and could be overwritten
+        after the lease opened. Both are refused before any claim, open, probe or leg."""
+        for leaf, kind in (("sheet-fx-a-bachelor-cpu-cinematic.png", "hardlink"), ("strip-fx-a-bachelor-cpu-abc-1.png", "hardlink"),
+                           ("sheet-fx-a-bachelor-cpu-cinematic.png", "inside"), ("SHEET-fx-a-bachelor-cpu-cinematic.PNG", "nested-inside")):
+            with self.subTest(leaf=leaf, kind=kind):
+                self._fresh_run_dir()
+                sheets = self.case / "sheets-vcpp-r3"
+                shutil.rmtree(sheets, ignore_errors=True)
+                folder = sheets / leaf
+                if kind == "hardlink":
+                    safe = self.case / "safe" / "fx-a.json"
+                    safe.unlink(missing_ok=True)
+                    before = self._hard_linked(folder / "sheet.png", safe)
+                else:
+                    safe = (folder / "deeper" / "fx-a.json") if kind == "nested-inside" else (folder / "fx-a.json")
+                    safe.parent.mkdir(parents=True, exist_ok=True)
+                    safe.write_text(self._valid_leg_spec_text(), encoding="utf-8")
+                    before = safe.read_text(encoding="utf-8")
+                r = self.run_batch([safe], "-SheetCopyDir", str(sheets))
+                self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
+
+    def test_vcpp_r3_a2_control_a_directory_not_at_a_sheet_name_in_the_sheet_folder_is_no_output(self) -> None:
+        """r3 A2 control: only directories whose NAME is a sheet/strip output are the zone's; a spec in any other folder of -SheetCopyDir is still accepted (no over-reach)."""
+        self._fresh_run_dir()
+        sheets = self.case / "sheets-vcpp-r3-ctl"
+        shutil.rmtree(sheets, ignore_errors=True)
+        safe = sheets / "specs" / "fx-a.json"
+        safe.parent.mkdir(parents=True, exist_ok=True)
+        safe.write_text(self._valid_leg_spec_text(), encoding="utf-8")
+        r = self.run_batch([safe], "-SheetCopyDir", str(sheets))
+        self.assertNotIn("IS_RUN_OUTPUT", r.stderr, r.stdout + r.stderr)
 
     def test_r10_a_hard_linked_spec_whose_other_name_is_not_a_runner_output_is_not_refused(self) -> None:
         # more than one name is not the test: the other name must be a file this run writes

@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -28,6 +29,7 @@ import tempfile
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path
 
 from tools.repo_hygiene.venue_fixture_modules import copy_with_siblings, cross_tree_modules, sibling_modules
@@ -41,6 +43,32 @@ requires_windows_pwsh = unittest.skipIf(PWSH is None or sys.platform != "win32",
 
 SHA = "a" * 40
 MANIFEST = "b" * 64
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8): the chain runs the leg's own spec predicate before CHAIN_START, so a fixture spec is one Invoke-VenueLeg accepts
+# (schema, card, legId, backends, the scaleFactor every committed spec carries) -- the shape the lease batch fixtures already use.
+VALID_SPEC = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx", "backends": ["cuda", "cpu"], "scaleFactor": 1}
+SUPP_SPEC_BASE = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "backends": ["cpu"], "scaleFactor": 1}
+
+# r4 (adversary pass 6 A1): the job generators whose own parameter ranges the shared preflight must match, and the numeric generatorArgs members
+# Invoke-VenueLeg forwards to the playback generator (member -> (generator parameter, the leg's cast)); a test pins both to their sources.
+PLAYBACK_GEN = ROOT / "tools" / "profiling" / "bachelor" / "playback-attr-3-cuda-job.ps1"
+EXPORT_GEN = ROOT / "tools" / "profiling" / "bachelor" / "export-stage-job.ps1"
+PLAYBACK_FORWARDED_NUMERIC_ARGS = {
+    "cpuQuiescenceThresholdPercent": ("CpuQuiescenceThresholdPercent", "double"), "swapInterval": ("SwapInterval", "int"),
+    "rawPrefetchDecoders": ("RawPrefetchDecoders", "int"), "playbackMaxThreads": ("PlaybackMaxThreads", "int"),
+    "cudaLaunchTimingMinMs": ("CudaLaunchTimingMinMs", "double"), "reconOmpThreads": ("ReconOmpThreads", "int"),
+    "prepOmpThreads": ("PrepOmpThreads", "int"), "scopeIntervalMs": ("ScopeIntervalMs", "int"),
+    "playbackRenderLookaheadFrames": ("PlaybackRenderLookaheadFrames", "int"),
+}
+
+
+def generator_ranges(path: Path) -> dict[str, tuple[str, float | int, float | int]]:
+    """A generator's [ValidateRange(lo, hi)] [int|double]$Param declarations (comment lines between them allowed): param -> (cast, lo, hi), each bound as the cast reads it."""
+    text = path.read_text(encoding="utf-8")
+    out: dict[str, tuple[str, float | int, float | int]] = {}
+    for m in re.finditer(r"\[ValidateRange\(\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\)\]\s*(?:#[^\n]*\n\s*)*\[(int|double)\]\$(\w+)", text):
+        conv = int if m.group(3) == "int" else float
+        out[m.group(4)] = (m.group(3), conv(float(m.group(1))), conv(float(m.group(2))))
+    return out
 
 # Wait-VenueQuiet stand-in. Mode per call from FAKE_QUIET_MODES (comma list, the last repeats), counted per run dir. Records each call with whether
 # THIS run's claim was held at that moment (the claim file exists and names this run dir).
@@ -318,7 +346,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         cls.specs = []
         for name in ("fx-a", "fx-b", "fx-c"):
             p = cls.tmp / f"{name}.json"
-            p.write_text(json.dumps({"legId": name}), encoding="utf-8")
+            p.write_text(json.dumps({**VALID_SPEC, "legId": name}), encoding="utf-8")
             cls.specs.append(p)
 
     @classmethod
@@ -364,8 +392,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertGreater(found, 0, f"mutation anchor not in the runner: {old!r}")
         if count is not None:
             self.assertEqual(found, count, f"mutation anchor count changed: {old!r}")
+        copy_with_siblings(RUNNER, d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
         (d / RUNNER.name).write_text(text.replace(old, new), encoding="utf-8")
-        copy_with_siblings(MODULE, d)
         return d / RUNNER.name
 
     def write_claim(self, pid: int, created_iso: str, expires: datetime, run_dir: str = "C:\\elsewhere\\lane-OTHER") -> str:
@@ -442,6 +470,833 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.run_chain(rd, [self.specs[0]], runner=mut, deadline_sec=8)
         pre = [c for c in self.quiet_calls() if "maxWait=600" in c]
         self.assertTrue(pre and all("ownClaimHeld=True" in c for c in pre), pre)
+
+    # ---------------------------------------------------------------- VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A1/A6/A8/A9, r1 A2)
+    def assert_refused_before_any_venue_work(self, r: subprocess.CompletedProcess, rd: Path, code: str, spec: Path) -> None:
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(code, r.stderr, r.stdout + r.stderr)
+        self.assertIn(spec.name, r.stderr)
+        self.assertEqual(self.quiet_calls(), [], "no quiet probe may run before the leg's own spec check")
+        self.assertEqual(self.leg_calls(), [], "no leg may start (not even the good first one)")
+        self.assertFalse(self.claim_path.exists(), "no claim may be taken")
+        self.assertFalse((rd / "chain.log").exists() and "CHAIN_START" in (rd / "chain.log").read_text(encoding="utf-8"), "refused before CHAIN_START")
+
+    def test_efvls_r3_a8_r1_a2_a_spec_the_leg_refuses_is_refused_before_any_probe_or_claim(self) -> None:
+        """EFVLS r3 A8 / r1 A2: the chain probed, claimed and re-probed, and only then did Invoke-VenueLeg throw DVE_LEG_SPEC_INVALID on a spec it refuses (a schema it does not
+        know, a backend the spec does not list, a visualCapture opt-out without its reason). The leg's own predicate (the shared Get-VenueLegSpecRefusal, the one the lease batch's
+        preflight calls) now runs on every plan spec before CHAIN_START: exit 2, the typed code, no probe, no leg, no claim."""
+        cases = {
+            "schema-v0": ({**VALID_SPEC, "schema": "mlv-app/dual-venue-leg/v0"}, (), "LEG_SPEC_INVALID"),
+            "backend-not-listed": ({**VALID_SPEC, "backends": ["cpu"]}, ("-Backend", "cuda"), "BAD_BACKEND"),
+            "opt-out-without-reason": ({**VALID_SPEC, "visualCapture": False}, (), "LEG_SPEC_INVALID"),
+            "no-card": ({k: v for k, v in VALID_SPEC.items() if k != "card"}, (), "LEG_SPEC_INVALID"),
+        }
+        for label, (spec, extra, code) in cases.items():
+            with self.subTest(label):
+                bad = self.case / f"bad-{label}.json"
+                bad.write_text(json.dumps({**spec, "legId": f"bad-{label}"}), encoding="utf-8")
+                rd = self.case / f"lane-A8-{label}"
+                r = self.run_chain(rd, [self.specs[0], bad], *extra)
+                self.assert_refused_before_any_venue_work(r, rd, code, bad)
+
+    def test_efvls_r3_a1_a_stalled_spec_read_ends_at_the_deadline_with_exit_3(self) -> None:
+        """EFVLS r3 A1: the -LegSpec read was a synchronous ReadAllBytes with no bound, so a share that stopped answering held the chain past -DeadlineUtc. The read is now the
+        shared bounded read: with the deadline 6 s out and a read that would take 60 s, the chain ends well inside the read's stall, through the existing deadline guard
+        (exit 3, CHAIN_RESULT NOT_RUN DEADLINE), with no probe and no claim."""
+        rd = self.case / "lane-A1-stall"
+        t0 = time.monotonic()
+        r = self.run_chain(rd, [self.specs[0]], "-TestSpecReadDelaySec", "60", deadline_sec=6)
+        took = time.monotonic() - t0
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertLess(took, 40.0, f"the stalled read held the chain {took:.1f} s")
+        res = chain_result(r.stdout)
+        self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "DEADLINE")])
+        self.assertEqual(self.quiet_calls(), [])
+        self.assertFalse(self.claim_path.exists())
+
+    def test_efvls_r3_a1_a_stalled_spec_read_with_room_left_is_typed_spec_read_timeout(self) -> None:
+        """EFVLS r3 A1 (the read's own cap): a read that does not answer within its cap while the deadline is still far is the typed SPEC_READ_TIMEOUT (exit 2) before any probe
+        or claim. The 120 s cap is cut to 2 s in a copy of the runner so the row does not wait two minutes."""
+        mut = self.mutated_runner("$specReadCapSec = 120.0\n", "$specReadCapSec = 2.0\n", count=1)
+        rd = self.case / "lane-A1-cap"
+        t0 = time.monotonic()
+        r = self.run_chain(rd, [self.specs[0]], "-TestSpecReadDelaySec", "60", runner=mut, deadline_sec=300)
+        self.assertLess(time.monotonic() - t0, 40.0)
+        self.assert_refused_before_any_venue_work(r, rd, "SPEC_READ_TIMEOUT", self.specs[0])
+
+    def test_efvls_r3_a6_a_chain_output_that_is_the_spec_is_refused_before_chain_start(self) -> None:
+        """EFVLS r3 A6: the chain appended CHAIN_START to a -ChainLog that is the spec (or a hard link of it), and redirected a probe's output over a spec placed at a probe
+        output name in -RunDir, so the judged bytes changed under the leg. The shared file-identity guard refuses each before CHAIN_START; the spec bytes are untouched."""
+        good = self.case / "leg.json"
+        good.write_text(json.dumps({**VALID_SPEC, "legId": "fx-leg"}), encoding="utf-8")
+        link = self.case / "also.log"
+        os.link(good, link)
+        run_spec_dir = self.case / "lane-A6-runname"
+        run_spec_dir.mkdir()
+        in_run = run_spec_dir / "quiet-01-fx-leg-spec-pre-claim.out.txt"
+        in_run.write_text(good.read_text(encoding="utf-8"), encoding="utf-8")
+        cases = {
+            "chainlog-is-the-spec": (good, self.case / "lane-A6-self", ("-ChainLog", str(good))),
+            "chainlog-is-a-hard-link-of-the-spec": (good, self.case / "lane-A6-link", ("-ChainLog", str(link))),
+            "spec-at-a-probe-output-name": (in_run, run_spec_dir, ()),
+        }
+        for label, (spec, rd, extra) in cases.items():
+            with self.subTest(label):
+                before = spec.read_bytes()
+                r = self.run_chain(rd, [spec], *extra)
+                self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
+                self.assertEqual(spec.read_bytes(), before, "a chain output wrote into the judged spec")
+
+    def test_r1_adv_a2_an_expired_deadline_never_writes_into_a_chainlog_that_is_the_spec(self) -> None:
+        """r1 adversary A2 (55fd8022): a deadline that left no room skipped the identity guard, and CHAIN_START, the deadline line and CHAIN_RESULT were appended to a -ChainLog that IS
+        the spec (or a hard link of it). -ChainLog is now written only once the guard cleared it: the spec is untouched, exit 3, CHAIN_RESULT on stdout."""
+        spec = self.case / "spec.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-a2"}), encoding="utf-8")
+        link = self.case / "spec-link.log"
+        os.link(spec, link)
+        for label, log in (("same-path", spec), ("hard-link", link)):
+            with self.subTest(label):
+                before = spec.read_bytes()
+                rd = self.case / f"lane-A2-{label}"
+                r = self.run_chain(rd, [spec], "-ChainLog", str(log), "-NoSupplementary", deadline_sec=-60)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertEqual([(l["status"], l["verdict"]) for l in chain_result(r.stdout)["legs"]], [("NOT_RUN", "DEADLINE")])
+                self.assertEqual(spec.read_bytes(), before, "the chain wrote into the judged spec through -ChainLog")
+
+    def test_r1_adv_a3_a_probe_output_name_that_is_a_symlink_to_the_spec_is_refused(self) -> None:
+        """r1 adversary A3: a file symlink at a probe output name in -RunDir pointing at the spec (one link name, its final path outside -RunDir) passed the guard and the probe's
+        redirect overwrote the spec. Every existing runner-owned output is now compared by identity."""
+        spec = self.case / "spec.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx"}), encoding="utf-8")
+        rd = self.case / "lane-A3"
+        rd.mkdir()
+        try:
+            os.symlink(spec, rd / "quiet-01-fx-spec-pre-claim.out.txt")
+        except OSError as e:
+            self.skipTest(f"this host cannot make a file symlink: {e}")
+        before = spec.read_bytes()
+        r = self.run_chain(rd, [spec])
+        self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
+        self.assertEqual(spec.read_bytes(), before)
+
+    def test_r1_adv_a4_a_case_twin_named_as_chainlog_is_still_guarded(self) -> None:
+        """r1 adversary A4: A.json and a.json, two files of a case-sensitive folder, with -ChainLog a.json: the case-insensitive de-dup skipped a.json and CHAIN_START was written into it."""
+        d = self.case / "case"
+        d.mkdir()
+        fs = subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(d), "enable"], capture_output=True, text=True)
+        (d / "x.txt").write_text("1", encoding="utf-8")
+        if fs.returncode != 0 or (d / "X.txt").exists():
+            self.skipTest(f"this host cannot make a case-sensitive directory: {(fs.stdout + fs.stderr).strip()}")
+        (d / "x.txt").unlink()
+        upper, lower = d / "A.json", d / "a.json"
+        upper.write_text(json.dumps({**VALID_SPEC, "legId": "fx-upper"}), encoding="utf-8")
+        lower.write_text(json.dumps({**VALID_SPEC, "legId": "fx-lower"}), encoding="utf-8")
+        before = lower.read_bytes()
+        rd = self.case / "lane-A4"
+        r = self.run_chain(rd, [upper, lower], "-ChainLog", str(lower))
+        self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", lower)
+        self.assertEqual(lower.read_bytes(), before)
+
+    def test_r1_adv_a5_a_spec_at_the_claim_path_is_refused_and_never_deleted(self) -> None:
+        """r1 adversary A5: a spec at <ClaimDir>\\bachelor.claim.json is not a claim the module can parse, so the claim request deleted it as stale. The claim files are outputs too."""
+        self.claims.mkdir(parents=True, exist_ok=True)
+        self.claim_path.write_text(json.dumps({**VALID_SPEC, "legId": "fx-claim"}), encoding="utf-8")
+        before = self.claim_path.read_bytes()
+        rd = self.case / "lane-A5"
+        r = self.run_chain(rd, [self.claim_path], "-NoTicket", "-NoSupplementary")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+        self.assertEqual(self.quiet_calls(), [])
+        self.assertTrue(self.claim_path.exists(), "the judged spec was deleted as a stale claim")
+        self.assertEqual(self.claim_path.read_bytes(), before)
+
+    def test_r1_adv3_a5_a_ticketless_chain_never_judges_the_ticket_folder(self) -> None:
+        """r1 adversary pass 3 A5 (8fbc12ff): with -NoTicket the chain never touches <ClaimDir>\\bachelor.tickets (as on base), yet the identity census scanned it and a dangling link
+        there refused the run. The ticket folders are outputs only in ticket mode."""
+        tickets = self.claims / "bachelor.tickets"
+        tickets.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(self.case / "gone.json", tickets / "stale.json")
+        except OSError as e:
+            self.skipTest(f"this host cannot make a file symlink: {e}")
+        rd = self.case / "lane-A5-3"
+        r = self.run_chain(rd, [self.specs[0]], "-NoTicket", "-NoSupplementary")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([l["status"] for l in chain_result(r.stdout)["legs"]], ["RAN"])
+
+    def test_r1_adv_a15_a_provider_qualified_chainlog_that_is_another_file_is_accepted(self) -> None:
+        """r1 adversary A15: -ChainLog 'FileSystem::<path>' (which the log writer accepts) failed the guard's .NET path read and a distinct log was refused as the spec."""
+        log = self.case / "chain-other.log"
+        log.write_text("", encoding="utf-8")
+        rd = self.case / "lane-A15"
+        r = self.run_chain(rd, [self.specs[0]], "-ChainLog", f"FileSystem::{log}", "-NoSupplementary")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("CHAIN_START", log.read_text(encoding="utf-8"))
+
+    # ---------------------------------------------------------------- VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 (adversary-277301d7.json A1-A5, A7, A11; r1 pass 3 A8, A9)
+    def preflight(self, body: str) -> object:
+        """Runs `body` with VenueLegSpecPreflight.psm1 imported and returns the JSON it prints last."""
+        mod = DV / "VenueLegSpecPreflight.psm1"
+        script = f"$ErrorActionPreference='Stop'; Import-Module '{mod}' -DisableNameChecking; " + body
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def spec_refusal(self, spec: dict, backend: str = "cpu", planned: str = "playback") -> dict:
+        p = self.case / "judged.json"
+        p.write_text(json.dumps(spec), encoding="utf-8")
+        return self.preflight(f"$b = [IO.File]::ReadAllBytes('{p}'); Get-VenueLegSpecRefusal -Bytes $b -Path '{p}' -Backend '{backend}' -PlannedLegType '{planned}' | Select-Object code, reason | ConvertTo-Json -Compress")
+
+    def test_r2_adv_a1_a_chainlog_relinked_to_the_spec_after_the_guard_is_never_written(self) -> None:
+        """r2 adversary A1 (r1 pass 3 A3, blocker): the guard saw <RunDir>\\chain.log as a plain file, then (before the next append) it became a hard link of the spec, and every
+        later append wrote into the judged bytes. Every chain-owned write now opens the file, compares the OPEN handle's identity with the specs' and only then writes."""
+        spec = self.case / "spec-a1.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-a1"}), encoding="utf-8")
+        before = spec.read_bytes()
+        rd = self.case / "lane-r2-A1"
+        relink = self.case / "relink-quiet.ps1"
+        log = rd / "chain.log"
+        relink.write_text(
+            f"$m = '{self.case / 'relinked.txt'}'\n"
+            f"if (-not (Test-Path -LiteralPath $m)) {{ [IO.File]::Delete('{log}'); New-Item -ItemType HardLink -Path '{log}' -Target '{spec}' | Out-Null; [IO.File]::WriteAllText($m, '1') }}\n"
+            f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        r = self.run_chain(rd, [spec], "-NoSupplementary", quiet=relink)
+        self.assertTrue((self.case / "relinked.txt").exists(), "the fixture never relinked chain.log")
+        self.assertEqual(spec.read_bytes(), before, "a chain-log append wrote into the judged spec through a link made after the guard\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+        self.assertIn("CHAIN_RESULT=", r.stdout)
+
+    # ---------------------------------------------------------------- r6 (Grok G4: base-parity regressions A9, A10)
+    def test_r6_g4_a9_an_existing_chainlog_is_appended_in_its_own_encoding(self) -> None:
+        """G4 A9 (base parity): the base appended every chain-log line with Add-Content, which reads an existing file's byte-order mark and appends in that encoding. The
+        identity-checked writer appended UTF-8 bytes into a UTF-16 -ChainLog, so CHAIN_START and CHAIN_RESULT were unreadable there. It now appends in the file's own encoding;
+        a new log stays UTF-8 with no BOM."""
+        cases = (("utf-16-le-bom", "utf-16-le", b"\xff\xfe"), ("utf-16-be-bom", "utf-16-be", b"\xfe\xff"), ("utf-8-bom", "utf-8", b"\xef\xbb\xbf"), ("utf-8-no-bom", "utf-8", b""))
+        for label, codec, bom in cases:
+            with self.subTest(label):
+                log = self.case / f"chain-{label}.log"
+                log.write_bytes(bom + "PRIOR é line\r\n".encode(codec))
+                rd = self.case / f"lane-r6-A9-{label}"
+                r = self.run_chain(rd, [self.specs[0]], "-ChainLog", str(log), "-NoSupplementary")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                raw = log.read_bytes()
+                self.assertTrue(raw.startswith(bom), raw[:8])
+                text = raw[len(bom):].decode(codec, errors="replace")
+                lines = text.splitlines()
+                self.assertEqual(lines[0], "PRIOR é line", text[:200])
+                self.assertTrue(any(" CHAIN_START " in l or l.endswith(" CHAIN_START") for l in lines), text[:400])
+                self.assertEqual([l["status"] for l in chain_result(text)["legs"]], ["RAN"], text[-400:])
+        rd = self.case / "lane-r6-A9-new"
+        r = self.run_chain(rd, [self.specs[0]], "-NoSupplementary")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((rd / "chain.log").read_bytes().startswith(b"\xef\xbb\xbf"), "a new chain log gained a BOM")
+
+    def test_r6_g4_a9_write_checked_appends_exactly_as_add_content_differential(self) -> None:
+        """G4 A9 differential: for every byte-order mark .NET's reader detects (and none, and an empty file) and generated texts (ASCII, Latin-1, BMP, astral, CR/LF), the
+        identity-checked append writes the SAME bytes Add-Content (the base's writer) writes, and the Python codec oracle reads back prior + new text exactly."""
+        boms = {"none": ("utf-8", b""), "empty": ("utf-8", b""), "utf-8-bom": ("utf-8", b"\xef\xbb\xbf"), "utf-16-le": ("utf-16-le", b"\xff\xfe"),
+                "utf-16-be": ("utf-16-be", b"\xfe\xff"), "utf-32-le": ("utf-32-le", b"\xff\xfe\x00\x00"), "utf-32-be": ("utf-32-be", b"\x00\x00\xfe\xff")}
+        alphabet = ["a", "Z", "0", " ", "é", "ü", "€", "中", "\U0001f600", "\r\n", "\n", "="]
+        rng = random.Random(6006)
+        texts = ["CHAIN_RESULT={\"legs\":[]}\r\n"] + ["".join(rng.choice(alphabet) for _ in range(rng.randint(1, 24))) for _ in range(5)]
+        d = self.case / "a9-diff"
+        d.mkdir()
+        rows = []
+        for label, (codec, bom) in boms.items():
+            for k, t in enumerate(texts):
+                prior = "" if label == "empty" else f"prior-{label} é\r\n"
+                seed = bom + prior.encode(codec)
+                ours, base = d / f"ours-{label}-{k}.log", d / f"base-{label}-{k}.log"
+                ours.write_bytes(seed); base.write_bytes(seed)
+                tf = d / f"text-{label}-{k}.txt"
+                tf.write_text(t, encoding="utf-8", newline="")
+                rows.append((label, codec, bom, prior, t, ours, base, tf))
+        body = "; ".join(f"$t = [IO.File]::ReadAllText('{tf}', [Text.UTF8Encoding]::new($false)); "
+                         f"$w = Write-VenueChainOutput -Path '{ours}' -Text $t -Append; if ($w.state -cne 'WRITTEN') {{ throw $w.reason }}; "
+                         f"Add-Content -LiteralPath '{base}' -Value $t -NoNewline" for (_l, _c, _b, _p, _t, ours, base, tf) in rows)
+        self.preflight(body + "; '{}'")
+        for label, codec, bom, prior, t, ours, base, _tf in rows:
+            with self.subTest(f"{label}:{t!r}"):
+                got = ours.read_bytes()
+                self.assertEqual(got, base.read_bytes(), "the identity-checked append differs from Add-Content")
+                self.assertTrue(got.startswith(bom))
+                self.assertEqual(got[len(bom):].decode(codec), prior + t)
+
+    def test_r6_g4_a10_a_probe_transcript_that_cannot_be_opened_stops_before_the_probe_runs(self) -> None:
+        """G4 A10 (base parity): the base opened the probe transcript (`*> $out`) before Wait-VenueQuiet started, so a directory at that name stopped the chain before any probe ran.
+        The identity-checked write ran only AFTER the child, so the probe ran (and its result was then lost to the throw). The transcript is now opened, through the identity check,
+        before the child starts: no probe, no claim, no leg."""
+        rd = self.case / "lane-r6-A10"
+        (rd / "quiet-01-fx-a-spec-pre-claim.out.txt").mkdir(parents=True)
+        r = self.run_chain(rd, [self.specs[0]], "-NoSupplementary")
+        self.assertEqual(self.quiet_calls(), [], "the probe ran before its transcript could be opened\n" + r.stdout + r.stderr)
+        self.assertEqual(self.leg_calls(), [])
+        self.assertFalse(self.claim_path.exists(), "a claim was left behind")
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("quiet-01-fx-a-spec-pre-claim.out.txt", r.stdout + r.stderr)
+
+    def test_r6_pass8_a1_a_reader_holding_the_probe_transcript_never_loses_the_verdict(self) -> None:
+        """adversary pass 8 A1 (introduced in r6 cf407b75): the transcript was opened before the probe, CLOSED, and opened again after it, so a reader that opened it with
+        FileShare.Read during the probe made the second open fail and threw the observed verdict away. The handle is now held across the probe, as the base's redirect held it."""
+        rd = self.case / "lane-r6-p8-A1"
+        rd.mkdir()
+        out = rd / "quiet-01-fx-a-spec-pre-claim.out.txt"
+        marker = self.case / "holder-ready.txt"
+        holder = self.case / "holder.ps1"
+        holder.write_text(
+            "param([string]$P, [string]$M)\n"
+            "try { $h = [IO.File]::Open($P, 'Open', 'Read', 'Read'); [IO.File]::WriteAllText($M, 'held'); Start-Sleep -Seconds 8; $h.Dispose() } catch { [IO.File]::WriteAllText($M, 'refused') }\n",
+            encoding="utf-8")
+        wrap = self.case / "hold-quiet.ps1"
+        wrap.write_text(
+            f"if (-not (Test-Path -LiteralPath '{marker}')) {{ Start-Process -FilePath ([Environment]::ProcessPath) -WindowStyle Hidden "
+            f"-ArgumentList @('-NoProfile', '-NonInteractive', '-File', '\"{holder}\"', '-P', '\"{out}\"', '-M', '\"{marker}\"')\n"
+            f"  $t = [DateTime]::UtcNow.AddSeconds(30); while (-not (Test-Path -LiteralPath '{marker}') -and [DateTime]::UtcNow -lt $t) {{ Start-Sleep -Milliseconds 50 }} }}\n"
+            f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        r = self.run_chain(rd, [self.specs[0]], "-NoSupplementary", quiet=wrap)
+        self.assertTrue(marker.exists(), "the holder never ran")
+        self.assertEqual(r.returncode, 0, f"holder={marker.read_text(encoding='utf-8')}\n" + r.stdout + r.stderr)
+        self.assertEqual([l["status"] for l in chain_result(r.stdout)["legs"]], ["RAN"])
+        self.assertIn("QUIET mean=", out.read_text(encoding="utf-8"))
+
+    def test_r6_pass8_a7_every_census_metadata_query_checks_the_bound_itself(self) -> None:
+        """adversary pass 8 A7: after a top-level entry's regex match the census called DirPresent (File.GetAttributes) with no bound check, so a worker resumed after its caller
+        returned TIMEOUT started one more metadata query. Both census metadata helpers now take the bound and check it FIRST, so no call site can skip it."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        for name in ("DirPresent", "Present"):
+            with self.subTest(name):
+                m = re.search(r"static bool " + name + r"\(([^)]*)\) \{\s*(?://[^\n]*\n\s*)*([^\n]*)", text)
+                self.assertIsNotNone(m, name)
+                self.assertIn("Bound cutoff", m.group(1))
+                self.assertTrue(m.group(2).strip().startswith("cutoff.Check("), m.group(2))
+        self.assertEqual(re.findall(r"\b(?:Dir)?Present\(\w+\)", text), [], "a census metadata query called without its bound")
+
+    def test_r6_pass8_a2_core_partition_combinations_match_the_generator_differential(self) -> None:
+        """adversary pass 8 A2 differential: the generator bounds the core-partition members by COMBINATION (Assert-CorePartitionArgs), which the range table cannot hold, so
+        partitionLoadThreads 17 with a load mask (or threads without a mask) passed preflight and was refused after admission. Generated generatorArgs (each member absent, null
+        or drawn from valid and invalid values) are judged by Get-VenueCorePartitionRefusal and by the generator's OWN functions, lifted from playback-attr-3-cuda-job.ps1 by AST
+        and called with the leg's casts (Invoke-VenueLeg.ps1): the refusal text must be identical (empty when both accept). Every shipped leg that sets them is accepted."""
+        gen = ROOT / "tools" / "profiling" / "bachelor" / "playback-attr-3-cuda-job.ps1"
+        masks = ["0x1", "0x2", "0x3", "0xF0", "0x0", "0x00FFF", "0X10", "zz", "0x123456", "", None]
+        threads = [0, 1, 2, 16, 17, -1, None]
+        rng = random.Random(8002)
+        cases = [{"benchAffinityMask": "0x1", "partitionLoadMask": "0x2", "partitionLoadThreads": 17, "corePartitionTelemetry": True, "corePartitionHelperMask": "0x2"},
+                 {"partitionLoadThreads": 1}]
+        for _ in range(160):
+            c: dict = {}
+            for key, pool in (("benchAffinityMask", masks), ("partitionLoadMask", masks), ("partitionLoadThreads", threads),
+                              ("corePartitionTelemetry", [True, False, None]), ("corePartitionHelperMask", masks)):
+                if rng.random() < 0.7:
+                    c[key] = rng.choice(pool)
+            cases.append(c)
+        for leg in sorted((DV / "legs").glob("*.json")):
+            ga = json.loads(leg.read_text(encoding="utf-8-sig")).get("generatorArgs") or {}
+            if any(k in ga for k in ("benchAffinityMask", "partitionLoadMask", "partitionLoadThreads", "corePartitionTelemetry", "corePartitionHelperMask")):
+                cases.append({**ga, "_shipped": leg.name})
+        cf = self.case / "cp-cases.json"
+        cf.write_text(json.dumps(cases), encoding="utf-8")
+        body = (
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{gen}', [ref]$tok, [ref]$perr); "
+            "foreach ($n in 'ConvertFrom-CorePartitionMask', 'Assert-CorePartitionArgs') { "
+            "$f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $n }, $true); "
+            "if (-not $f) { throw \"$n not in the generator\" }; . ([scriptblock]::Create($f.Extent.Text)) }; "
+            f"$cases = [IO.File]::ReadAllText('{cf}') | ConvertFrom-Json -NoEnumerate; "
+            "$rows = foreach ($c in $cases) { "
+            "$has = { param($k) $null -ne $c.PSObject.Properties[$k] }; "
+            "$b = $(if (& $has 'benchAffinityMask') { [string]$c.benchAffinityMask } else { '' }); $l = $(if (& $has 'partitionLoadMask') { [string]$c.partitionLoadMask } else { '' }); "
+            "$t = $(if (& $has 'partitionLoadThreads') { [int]$c.partitionLoadThreads } else { 0 }); $tel = ((& $has 'corePartitionTelemetry') -and [bool]$c.corePartitionTelemetry); "
+            "$h = $(if (& $has 'corePartitionHelperMask') { [string]$c.corePartitionHelperMask } else { '' }); "
+            "$theirs = try { $null = Assert-CorePartitionArgs $b $l $t $tel $h; '' } catch { [string]$_.Exception.Message }; "
+            "$mine = Get-VenueCorePartitionRefusal -GeneratorArgs $c; "
+            "[pscustomobject]@{ mine = [string]$mine; theirs = [string]$theirs; shipped = $(if (& $has '_shipped') { [string]$c._shipped } else { '' }) } }; "
+            "ConvertTo-Json -Compress -Depth 4 -InputObject @($rows)")
+        rows = self.preflight(body)
+        self.assertEqual(len(rows), len(cases))
+        self.assertTrue(rows[0]["theirs"].startswith("CORE_PARTITION_LOAD_THREADS"), rows[0])
+        self.assertTrue(rows[1]["theirs"].startswith("CORE_PARTITION_LOAD_THREADS"), rows[1])
+        self.assertGreater(sum(1 for r in rows if r["theirs"] == ""), 0, "no generated case was accepted: the differential is one-sided")
+        for i, r in enumerate(rows):
+            with self.subTest(i=i, case=cases[i]):
+                self.assertEqual(r["mine"], r["theirs"])
+                if r["shipped"]:
+                    self.assertEqual(r["theirs"], "", f"a shipped leg the generator refuses: {r['shipped']}")
+        spec = self.case / "spec-p8a2.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-p8a2", "generatorArgs": cases[0]}), encoding="utf-8")
+        rd = self.case / "lane-r6-p8-A2"
+        r = self.run_chain(rd, [spec], "-NoSupplementary")
+        self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_INVALID", spec)
+        self.assertIn("CORE_PARTITION_LOAD_THREADS", r.stderr)
+
+    def test_r6_pass8_a6_a_deadline_cut_planning_read_stops_every_later_read(self) -> None:
+        """adversary pass 8 A6: after the deadline cut the first planning read short, a wall clock stepped back gave the second spec a fresh allowance, and its schema refusal
+        (exit 2) pre-empted the recorded deadline (exit 3). The step is simulated in a runner copy by moving -DeadlineUtc 60 s later right after the first read is cut. The deadline
+        is now sticky: no later entry is read or judged, and the plan ends exit 3 with every leg NOT_RUN DEADLINE."""
+        mut = self.mutated_runner("        if (-not $specJudged) { $planDeadlineHit = $true }\n",
+                                  "        if (-not $specJudged) { $planDeadlineHit = $true; $deadline = $deadline.AddSeconds(60) }\n", count=1)
+        bad = self.case / "bad-v0.json"
+        bad.write_text(json.dumps({**VALID_SPEC, "schema": "mlv-app/dual-venue-leg/v0", "legId": "bad-v0"}), encoding="utf-8")
+        rd = self.case / "lane-r6-p8-A6"
+        r = self.run_chain(rd, [self.specs[0], bad], "-TestSpecReadDelaySec", "20", runner=mut, deadline_sec=8)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertNotIn("LEG_SPEC_INVALID", r.stderr)
+        self.assertEqual({(l["status"], l["verdict"]) for l in chain_result(r.stdout)["legs"]}, {("NOT_RUN", "DEADLINE")})
+        self.assertEqual(self.quiet_calls(), [])
+
+    def test_r6_pass8_a4_a_sheet_of_a_longer_leg_id_is_not_this_plans_output(self) -> None:
+        """adversary pass 8 A4: the sheet pattern `<legId>-.+` matched sheet-<legId>-teampart-t20-bachelor-cpu-cinematic.png (a LONGER leg id), so a plan of the shorter leg was
+        refused for a name its leg never writes. The leaf now follows the leg's exact layout (the venue right after the id); the leg's own names are still refused."""
+        cases = {   # (the refused rows first: they assert that no probe ran in this case yet)
+            "own-sheet": ("sheet-fx-p8a4-bachelor-cpu-cinematic.png", True),
+            "own-strip": ("strip-fx-p8a4-bachelor-cpu-a669e33e-20261204121530.png", True),
+            "own-pre-strip": ("strip-fx-p8a4-pre-2-bachelor-cpu-a669e33e-20261204121530.png", True),
+            "longer-id-sheet": ("sheet-fx-p8a4-teampart-t20-bachelor-cpu-cinematic.png", False),
+            "longer-id-strip": ("strip-fx-p8a4-teampart-t20-bachelor-cpu-a669e33e-20261204121530.png", False),
+        }
+        for label, (leaf, refused) in cases.items():
+            with self.subTest(label):
+                spec = self.case / f"spec-p8a4-{label}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-p8a4"}), encoding="utf-8")
+                sheets = self.case / f"sheets-p8a4-{label}"
+                sheets.mkdir()
+                os.link(spec, sheets / leaf)
+                rd = self.case / f"lane-p8a4-{label}"
+                r = self.run_chain(rd, [spec], "-NoSupplementary", "-SheetCopyDir", str(sheets))
+                if refused:
+                    self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+
+    def test_r3_adv_a1_the_judged_identity_is_protected_after_the_spec_is_replaced_before_the_census(self) -> None:
+        """r3 adversary (adversary-95105816.json A1, major): Read-PlanSpec dropped the identity of the handle the planning read went through, so every plan entry kept an empty
+        specIdentity and only the census identity was protected. -ChainLog a hard link of the spec; after the planning read the spec is replaced (renamed aside, identical bytes
+        written as a new file) before the census: the census sees two different files, and CHAIN_START appended into the original judged file through -ChainLog."""
+        for route in ("legspec", "legspec-repeats"):
+            with self.subTest(route=route):
+                spec = self.case / f"spec-r3a1-{route}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-r3a1"}), encoding="utf-8")
+                before = spec.read_bytes()
+                aside = self.case / f"spec-r3a1-{route}.judged.json"
+                aside.unlink(missing_ok=True)
+                chainlog = self.case / f"r3a1-{route}-chain.log"
+                chainlog.unlink(missing_ok=True)
+                os.link(spec, chainlog)
+                seam = ("$chainLogSafe = $false\n"
+                        f"[IO.File]::Move('{spec}', '{aside}'); [IO.File]::WriteAllBytes('{spec}', [IO.File]::ReadAllBytes('{aside}'))   # TEST SEAM: replaced after the planning read\n"
+                        "if (-not $planDeadlineHit) {")
+                runner = self.mutated_runner("$chainLogSafe = $false\nif (-not $planDeadlineHit) {", seam, count=1)
+                extra = ["-NoSupplementary", "-ChainLog", str(chainlog)] + (["-Repeats", "2"] if route == "legspec-repeats" else [])
+                r = self.run_chain(self.case / f"lane-r3-A1-{route}", [spec], *extra, runner=runner)
+                self.assertTrue(aside.exists(), "the fixture never replaced the spec\n" + r.stdout + r.stderr)
+                self.assertEqual(aside.read_bytes(), before, "a chain-log append wrote into the JUDGED file (the identity the planning read went through)\n" + r.stdout + r.stderr)
+                self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr, r.stdout + r.stderr)
+                # r4 pass 7 A4: the judged identity is compared IN the census, so this is refused BEFORE CHAIN_START (a usage refusal, exit 2, no probe), not late
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("whose bytes were judged", r.stderr)
+                self.assertNotIn("CHAIN_START", chainlog.read_text(encoding="utf-8", errors="replace") + aside.read_text(encoding="utf-8", errors="replace"))
+                self.assertEqual(self.quiet_calls(), [])
+
+    def test_r3_adv_a1_read_plan_spec_hands_back_the_identity_of_its_read(self) -> None:
+        """r3 A1 sibling sweep: every plan route keeps the identity Read-PlanSpec returns (the -LegSet route reads $eRead.identity, the -LegSpec route $specRead.identity), so
+        the wrapper must pass the native read's identity through, never drop it."""
+        text = RUNNER.read_text(encoding="utf-8")
+        body = text[text.index("function Read-PlanSpec("):text.index("function Get-PlanSpecText(")]
+        ok_return = [l for l in body.splitlines() if l.strip().startswith("[pscustomobject]@{ state = $planRead.state")]
+        self.assertEqual(len(ok_return), 1, body)
+        self.assertIn("identity = [string]$planRead.identity", ok_return[0])
+        for use in ("[string]$eRead.identity", "[string]$specRead.identity"):
+            self.assertIn(use, text)
+
+    def test_r2_adv_a2_an_output_that_is_gone_when_identified_is_skipped_not_a_failed_census(self) -> None:
+        """r2 adversary A2: a claim released (or a ticket removed, or a link left dangling) between the listing and the identity read named no existing file, yet the census
+        reported FAILED and the chain refused a valid spec. A name that no longer opens as an existing file cannot be a spec: it is skipped. Here: a dangling link in the list."""
+        spec = self.case / "spec-a2.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-a2"}), encoding="utf-8")
+        gone = self.case / "released.claim.json"
+        try:
+            os.symlink(self.case / "never-there.json", gone)
+        except OSError as e:
+            self.skipTest(f"this host cannot make a file symlink: {e}")
+        res = self.preflight(f"Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputFiles @('{gone}') -BoundSec 30 | Select-Object state, reason | ConvertTo-Json -Compress")
+        self.assertEqual(res["state"], "OK", res)
+
+    def test_r2_adv_a3_an_ultra_magnus_ticket_folder_never_refuses_a_bachelor_only_plan(self) -> None:
+        """r2 adversary A3: with supplementary offers on, the census scanned <ClaimDir>\\ultra-magnus.tickets (which the chain only reads) and its claim file even when no planned
+        spec can be offered there, so a dangling link in that folder refused a plain Bachelor run. Neither is an output of this plan."""
+        tickets = self.claims / "ultra-magnus.tickets"
+        tickets.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(self.case / "gone.json", tickets / "stale.json")
+        except OSError as e:
+            self.skipTest(f"this host cannot make a file symlink: {e}")
+        rd = self.case / "lane-r2-A3"
+        r = self.run_chain(rd, [self.specs[0]])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([l["status"] for l in chain_result(r.stdout)["legs"]], ["RAN"])
+
+    def test_r2_adv_a4_the_native_reads_give_up_an_answer_that_came_after_their_cutoff(self) -> None:
+        """r2 adversary A4: a caller suspended between the launch and the wait computed a fresh relative wait and took an answer that arrived after the cap, and the identity
+        worker went on reading after its caller gave up. Structural row (a suspension cannot be scheduled from a test): ONE cutoff is fixed at entry, the worker checks it after
+        the read and before every identity read, and the wait is what is left before it."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
+        self.assertIn("Bound b = new Bound(timeoutMs, notAfterTicks);", read)
+        self.assertRegex(read, r"ms\.Write\(buf, 0, n\);\s*\}\s*b\.Check\(", "an answer after the bound is not given up")
+        self.assertIn("b.WaitFor(t)", read)
+        collect = text[text.index("public static int CollectWithin("):]
+        self.assertIn("Bound cutoff = new Bound(timeoutMs, notAfterTicks);", collect)
+        self.assertIn("AddOutput(op, ok, f, cutoff)", collect)
+        self.assertIn("cutoff.WaitFor(t)", collect)
+
+    def test_r2_p2_a5_the_cap_is_monotonic_and_the_end_is_rechecked_after_the_wait(self) -> None:
+        """r2 adversary pass 2 A5: the cap was counted on the wall clock (a clock step stretched it), and a task that completed before a suspended caller resumed past the absolute
+        end was taken after Wait(0). Structural row: the cap is a Stopwatch, and both native passes re-test the bound after the wait before taking the result."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        bound = text[text.index("sealed class Bound {"):text.index("static string HandleKey(")]
+        self.assertIn("System.Diagnostics.Stopwatch.StartNew()", bound)
+        self.assertIn("sw.ElapsedMilliseconds >= capMs", bound)
+        read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
+        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ return 2; \}")
+        collect = text[text.index("public static int CollectWithin("):]
+        self.assertRegex(collect, r"cutoff\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(cutoff\.Over\(\)\) \{ return 2; \}")
+
+    def test_r4_p6_a5_the_wait_re_samples_the_wall_clock_every_slice(self) -> None:
+        """adversary pass 6 A5 (a5eb9774): LeftMs sampled UTC ONCE before one full Task.Wait, so a wall-clock step across -NotAfterUtc left the caller waiting for the
+        rest of the monotonic cap (about 17 s in the adversary's trace). Structural row (a wall-clock step cannot be scheduled from a test): both native passes wait through
+        Bound.WaitFor, which waits in slices of at most WaitSliceMs and recomputes LeftMs (the wall-clock end) before every slice; no bare t.Wait(<LeftMs>) remains."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        native = text[:text.index("'@")]
+        self.assertNotRegex(native, r"\.Wait\(\w+\.LeftMs\(\)\)", "a single wait on one UTC sample remains")
+        bound = text[text.index("sealed class Bound {"):text.index("static string HandleKey(")]
+        m = re.search(r"const int WaitSliceMs = (\d+);", bound)
+        self.assertIsNotNone(m, "the wait has no slice")
+        self.assertLessEqual(int(m.group(1)), 100)
+        wait_for = bound[bound.index("public bool WaitFor("):]
+        self.assertRegex(wait_for, r"while \(true\) \{\s*int left = expired \? 0 : LeftMs\(\);\s*if \(left <= 0\) \{ expired = true; return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
+        self.assertEqual(native.count(".WaitFor(t)"), 2, "both native passes (the read and the census) wait through WaitFor")
+
+    def test_r2_p2_a6_the_census_checks_its_bound_before_every_metadata_call_and_matches_by_key(self) -> None:
+        """r2 adversary pass 2 A6: Present/DirPresent and the listing ran past the bound, and the match was a specs x outputs scan after the pass."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        collect = text[text.index("public static int CollectWithin("):text.index("'@")]
+        self.assertIn("foreach (string f in files) { cutoff.Check(why); if (Present(f))", collect)
+        self.assertRegex(collect, r"for \(int i = 0; i < topDirs\.Length; i\+\+\) \{\s*cutoff\.Check\(why\);")
+        self.assertRegex(collect, r"foreach \(string d in deepDirs\) \{\s*cutoff\.Check\(why\);")
+        fn = text[text.index("function Get-VenueChainOutputRefusal"):text.index("function Write-VenueChainOutput")]
+        self.assertIn("TryGetValue", fn)
+        self.assertNotIn("for ($j = 0; $j -lt @($op).Count; $j++) {\n            if ([string]::Equals", fn)
+
+    def test_r4_p6_a7_no_listing_step_or_buffer_read_starts_after_the_bound(self) -> None:
+        """adversary pass 6 A7 (a5eb9774): the census checked its bound in the loop BODY only, so the foreach's lazy MoveNext (which lists, and with AllDirectories walks a run of
+        empty folders before it yields) and the read's multi-buffer CopyTo could start I/O after the bound. Structural row (a stall inside one advance cannot be scheduled from a
+        test): every listing goes through Guarded (bound checked before the listing opens and before every advance), the recursive walk checks it before every descent, and the
+        spec read checks it before every buffer read."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        # the C# source only, with its // comments taken out (a comment may name what the code no longer calls)
+        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        for bare in ("Directory.EnumerateFiles(", ".CopyTo(", "SearchOption.AllDirectories"):
+            self.assertNotIn(bare, native, f"an unguarded {bare} remains")
+        self.assertRegex(native, r"Guarded<T>\(Func<IEnumerable<T>> open, Bound cutoff, string why, bool skipGone\) \{\s*cutoff\.Check\(why\);[\s\S]{0,300}?"
+                                 r"while \(true\) \{\s*cutoff\.Check\(why\);\s*if \(!en\.MoveNext\(\)\)")
+        self.assertIn("AttributesToSkip = 0, IgnoreInaccessible = false", native)
+        self.assertRegex(native, r"while \(true\) \{\s*b\.Check\([^)]*\);\s*int n = fs\.Read\(buf, 0, buf\.Length\);")
+        collect = native[native.index("public static int CollectWithin("):]
+        self.assertEqual(collect.count("FilesUnder(e, cutoff, why)") + collect.count("FilesUnder(d, cutoff, why)"), 2)
+        self.assertIn("Guarded<string>(() => Directory.EnumerateFileSystemEntries(top), cutoff, why, false)", collect)
+
+    def test_r4_p7_a3_a11_one_folder_per_guarded_listing_and_a_sticky_bound(self) -> None:
+        """adversary pass 7 (2d0811a0) A3: the built-in recursion ran its recurse predicate at ENQUEUE time, then dequeued and queried the next folder inside one MoveNext after
+        the bound; the reader queried the handle's identity after an open that returned late. A11: WaitFor gave up without marking the bound, so a wall clock stepped back
+        before the worker's next Check let it start a read its caller had already timed out. Structural rows (neither interleaving can be scheduled from a test): the walk is
+        our own stack, one TopDirectoryOnly listing per folder through Guarded; no built-in recursion remains; the reader checks before HandleKey; the bound is sticky."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        for bare in ("RecurseSubdirectories = true", "FileSystemEnumerable<", "ShouldRecursePredicate"):
+            self.assertNotIn(bare, native)
+        walk = native[native.index("static IEnumerable<string> FilesUnder("):native.index("public static int CollectWithin(")]
+        self.assertIn("RecurseSubdirectories = false", walk)
+        self.assertRegex(walk, r"while \(dirs\.Count > 0\) \{[\s\S]*Guarded<FileSystemInfo>\(\(\) => new DirectoryInfo\(dir\)\.EnumerateFileSystemInfos\(\"\*\", one\), cutoff, why, skipGone\)")
+        self.assertRegex(native, r"new FileStream\(path, FileMode\.Open, FileAccess\.Read, FileShare\.Read\)\) \{\s*b\.Check\([^)]*\);\s*"
+                                 r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
+        bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
+        self.assertIn("volatile bool expired;", bound)
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\)\) \{ expired = true; return true; \}")
+        self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
+
+    def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
+        """r4 (pass 7 A3 fix) behaviour: the per-folder walk still finds a spec linked five folders down (a subfolder that vanishes before its descent is skipped by
+        Guarded's skipGone, pinned structurally above; that race cannot be scheduled from here)."""
+        spec = self.case / "spec-p7a3.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        deep = self.case / "deep-p7a3"
+        leaf = deep / "1" / "2" / "3" / "4" / "5"
+        leaf.mkdir(parents=True)
+        os.link(spec, leaf / "y.bin")
+        res = self.preflight(f"Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputDeepDirs @('{deep}') -BoundSec 30 | Select-Object state, reason | ConvertTo-Json -Compress")
+        self.assertEqual(res["state"], "REFUSED", res)
+        self.assertIn("y.bin", res["reason"])
+
+    def test_r4_p7_a1_a_nan_generator_arg_is_refused(self) -> None:
+        """adversary pass 7 (2d0811a0) A1: generatorArgs "NaN" casts to a NaN double and both range comparisons are false, so it passed the r4 table while the generator's binder
+        refuses it after venue admission. The check is now written as "inside", so NaN (and +/-Infinity) is outside."""
+        for member in ("cpuQuiescenceThresholdPercent", "cudaLaunchTimingMinMs"):
+            for v in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(member=member, value=v):
+                    self.assertNotEqual(self.spec_refusal({**VALID_SPEC, "generatorArgs": {member: v}})["code"], "")
+
+    def test_r4_p7_a4_a_judged_identity_replaced_before_the_census_is_refused_in_the_pass(self) -> None:
+        """adversary pass 7 (2d0811a0) A4 (blocker): the census compared outputs with the identities at the spec paths NOW; the judged identity was merged only after it
+        returned OK. A spec renamed aside and replaced by identical bytes on a new identity, with RunDir\\gate.log a hard link to the ORIGINAL (judged) file, passed, and the
+        probe appended into the judged bytes. -JudgedKeys joins the comparison, so it is REFUSED before CHAIN_START; the chain passes every planned identity."""
+        spec = self.case / "spec-p7a4.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rd = self.case / "rd-p7a4"
+        rd.mkdir()
+        judged = self.preflight(f"(Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30).identity | ConvertTo-Json -Compress")
+        aside = self.case / "spec-p7a4.aside.json"
+        spec.rename(aside)
+        spec.write_bytes(aside.read_bytes())
+        os.link(aside, rd / "gate.log")
+        res = self.preflight(f"Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputTopDirs @('{rd}') -OutputTopPatterns @('^gate\\.log\\z') -BoundSec 30 "
+                             f"-JudgedKeys @('{judged}') -JudgedPaths @('{spec}') | Select-Object state, reason, specKeys | ConvertTo-Json -Compress")
+        self.assertEqual(res["state"], "REFUSED", res)
+        self.assertIn("gate.log", res["reason"])
+        self.assertIn("whose bytes were judged", res["reason"])
+        res = self.preflight(f"Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 30 -JudgedKeys @('{judged}', '') | Select-Object state, specKeys | ConvertTo-Json -Compress")
+        self.assertEqual(res["state"], "OK")
+        self.assertIn(judged, res["specKeys"])
+        self.assertIn("-JudgedKeys @($plan | ForEach-Object { [string]$_.specIdentity })", RUNNER.read_text(encoding="utf-8"))
+
+    def test_r4_p6_a7_the_guarded_walk_still_finds_every_file_under_a_deep_folder(self) -> None:
+        """r4 (A7 fix) behaviour: the guarded recursive walk lists what Directory.EnumerateFiles(AllDirectories) listed -- a spec hard-linked three folders down, under a
+        hidden + system subfolder, is still the chain output; a deep tree with no spec in it is OK; a spec read larger than one buffer keeps every byte."""
+        spec = self.case / "spec-a7.json"
+        spec.write_text(json.dumps(VALID_SPEC) + " " * 200000, encoding="utf-8")   # > 2 x 81920: several buffer reads
+        deep = self.case / "deep-a7"
+        hidden = deep / "a" / "h"
+        (hidden / "c").mkdir(parents=True)
+        (deep / "empty1" / "empty2").mkdir(parents=True)
+        subprocess.run(["attrib", "+h", "+s", str(hidden)], check=True, capture_output=True)
+        os.link(spec, hidden / "c" / "x.bin")
+        res = self.preflight(f"$c = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputDeepDirs @('{deep}') -BoundSec 30; $r = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30; "
+                             "@{ state = $c.state; reason = $c.reason; read = $r.state; n = $r.bytes.Length } | ConvertTo-Json -Compress")
+        self.assertEqual(res["state"], "REFUSED", res)
+        self.assertIn("x.bin", res["reason"])
+        self.assertEqual((res["read"], res["n"]), ("OK", spec.stat().st_size))
+        (hidden / "c" / "x.bin").unlink()
+        res = self.preflight(f"Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputDeepDirs @('{deep}') -BoundSec 30 | Select-Object state | ConvertTo-Json -Compress")
+        self.assertEqual(res["state"], "OK")
+
+    def test_r4_p6_a10_a_not_after_that_is_not_a_datetime_is_never_no_end(self) -> None:
+        """adversary pass 6 advisory A10 (minor, a5eb9774): -NotAfterUtc is untyped and the converter mapped any non-DateTime (a string) to 0, which the native code reads as
+        NO absolute end, so a read or census whose end had passed ran and returned OK. A string is now read as a UTC time (invariant culture), and one that cannot be read is
+        an end already passed (TIMEOUT, no read), never no end."""
+        spec = self.case / "spec-a10.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        past, future = "2000-01-01T00:00:00Z", "2999-01-01T00:00:00Z"
+        res = self.preflight(
+            f"$o = [ordered]@{{}}; foreach ($n in @('{past}', 'not-a-time', '{future}')) {{ "
+            f"$o['read ' + $n] = (Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30 -NotAfterUtc $n).state; "
+            f"$o['census ' + $n] = (Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 30 -NotAfterUtc $n).state }}; "
+            f"$o['read null'] = (Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30 -NotAfterUtc $null).state; $o | ConvertTo-Json -Compress")
+        self.assertEqual(res, {f"read {past}": "TIMEOUT", f"census {past}": "TIMEOUT", "read not-a-time": "TIMEOUT", "census not-a-time": "TIMEOUT",
+                               f"read {future}": "OK", f"census {future}": "OK", "read null": "OK"})
+
+    def test_r2_p2_a1_names_the_chain_never_writes_are_not_outputs(self) -> None:
+        """r2 adversary pass 2 A1: every pattern applied to every folder, so a spec hard-linked to <RunDir>\\chain.log while -ChainLog is elsewhere, to <SheetCopyDir>\\gate.log, or to
+        a sheet of a leg this plan does not run was refused, though the chain never writes those names."""
+        sheets = self.case / "sheets-p2a1"
+        sheets.mkdir()
+        for label in ("rundir-chain-log", "sheet-dir-gate-log", "sheet-of-another-leg"):
+            with self.subTest(label):
+                spec = self.case / f"spec-{label}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": f"fx-{label}"}), encoding="utf-8")
+                rd = self.case / f"lane-p2a1-{label}"
+                rd.mkdir()
+                other = {"rundir-chain-log": rd / "chain.log", "sheet-dir-gate-log": sheets / "gate.log", "sheet-of-another-leg": sheets / "sheet-other-bachelor-cpu-cinematic.png"}[label]
+                other.unlink(missing_ok=True)
+                os.link(spec, other)
+                r = self.run_chain(rd, [spec], "-NoSupplementary", "-ChainLog", str(self.case / f"actual-{label}.log"), "-SheetCopyDir", str(sheets))
+                other.unlink()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([l["status"] for l in chain_result(r.stdout)["legs"]], ["RAN"])
+
+    def test_r2_p2_a2_a_strip_name_or_a_directory_at_a_sheet_name_that_holds_the_spec_is_refused(self) -> None:
+        """r2 adversary pass 2 A2: the census matched files only and only sheet-*.png: a hard link of the spec at strip-<legId>-...png, or inside a DIRECTORY named like the sheet
+        (a copy to an existing directory writes inside it), passed and the leg's copy could overwrite the spec."""
+        for label in ("strip-name", "directory-at-sheet-name"):
+            with self.subTest(label):
+                spec = self.case / f"spec-p2a2-{label}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": f"fx-p2a2-{label}"}), encoding="utf-8")
+                sheets = self.case / f"sheets-p2a2-{label}"
+                sheets.mkdir()
+                if label == "strip-name":
+                    os.link(spec, sheets / f"strip-fx-p2a2-{label}-bachelor-cpu-a669e33e-20261204121530.png")
+                else:
+                    d = sheets / f"sheet-fx-p2a2-{label}-bachelor-cpu-cinematic.png"
+                    d.mkdir()
+                    os.link(spec, d / "sheet.png")
+                before = spec.read_bytes()
+                rd = self.case / f"lane-p2a2-{label}"
+                r = self.run_chain(rd, [spec], "-NoSupplementary", "-SheetCopyDir", str(sheets))
+                self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
+                self.assertEqual(spec.read_bytes(), before)
+
+    def test_r2_p2_a4_the_read_answers_the_identity_it_read_through(self) -> None:
+        """r2 adversary pass 2 A4: the census protected only the identity it saw at the spec's path, not the one whose bytes were judged (a file renamed aside and back between them).
+        The read now answers the identity of the handle it read through, and the chain's protected set holds both."""
+        spec = self.case / "spec-p2a4.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        res = self.preflight(f"$r = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30; $c = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 30; "
+                             "@{ read = [string]$r.identity; census = [string]@($c.specKeys)[0] } | ConvertTo-Json -Compress")
+        self.assertRegex(res["read"], r"^[0-9a-f]{8}:[0-9a-f]{16}$", res)
+        self.assertEqual(res["read"], res["census"])
+        self.assertIn("@($plan | ForEach-Object { [string]$_.specIdentity })", RUNNER.read_text(encoding="utf-8"))
+
+    def test_r2_p2_a7_scale_and_backend_values_the_generator_refuses_are_refused_in_preflight(self) -> None:
+        """r2 adversary pass 2 A7: scaleFactor 0 or 17, acceptedEffectiveScale 17 and a backend outside cuda/cpu passed the shared gate, though the playback generator
+        ([ValidateRange(1, 16)] ScaleFactor, [ValidateRange(-1, 16)] ExpectedScaleRequest) and the leg's [ValidateSet('cuda', 'cpu')] refuse them before anything is submitted."""
+        cases = (("scale-0", {**VALID_SPEC, "scaleFactor": 0}, "cpu"), ("scale-17", {**VALID_SPEC, "scaleFactor": 17}, "cpu"),
+                 ("accepted-17", {**VALID_SPEC, "scaleFactor": 1, "acceptedEffectiveScale": {"cpu": 17}}, "cpu"), ("bogus-backend", {**VALID_SPEC, "backends": ["bogus"]}, ""))
+        for label, spec, be in cases:
+            with self.subTest(label):
+                self.assertNotEqual(self.spec_refusal(spec, be)["code"], "", label)
+        for label, spec in (("scale-16", {**VALID_SPEC, "scaleFactor": 16}), ("accepted-minus-1", {**VALID_SPEC, "acceptedEffectiveScale": {"cpu": -1}})):
+            with self.subTest(label):
+                self.assertEqual(self.spec_refusal(spec)["code"], "", label)
+
+    def test_r2_adv_a5_the_supplementary_digest_check_is_the_last_step_before_the_claim(self) -> None:
+        """r2 adversary A5: the re-read and digest compare ran before the idle, share and staged-build reads, so bytes swapped during the staged lookup were claimed and probed for.
+        The bounded re-read now sits after every one of those reads, immediately before Request-VenueClaim."""
+        text = RUNNER.read_text(encoding="utf-8")
+        core = text[text.index("function Invoke-SupplementaryCore("):text.index("function Invoke-Supplementary(")]
+        order = [core.index(s) for s in ("Get-VenueSupplementaryIdle -Venue $suppVenue -ClaimDir $ClaimDir\n", "Get-VenueStagedBuildManifest", "$sRead = Read-VenueLegSpecBytesWithin",
+                                         "'SPEC_CHANGED_AFTER_PLAN'", "$req = Request-VenueClaim")]
+        self.assertEqual(order, sorted(order), "the digest compare is not the last read before the ultra-magnus claim")
+
+    def test_r2_adv_a7_a_schema_that_is_not_one_string_is_refused(self) -> None:
+        """r2 adversary A7: `$spec.schema -ne '<v1>'` with a collection on the left filters instead of comparing, so [] and an array of the right string passed the shared gate."""
+        for label, schema in (("empty-array", []), ("array-of-v1", ["mlv-app/dual-venue-leg/v1", "mlv-app/dual-venue-leg/v1"]), ("one-v1-in-array", ["mlv-app/dual-venue-leg/v1"])):
+            with self.subTest(label):
+                self.assertEqual(self.spec_refusal({**VALID_SPEC, "schema": schema})["code"], "LEG_SPEC_INVALID")
+        self.assertEqual(self.spec_refusal(VALID_SPEC)["code"], "")
+
+    def test_r1_adv3_a8_a_sheet_copy_destination_that_is_the_spec_is_refused(self) -> None:
+        """r1 adversary pass 3 A8: -SheetCopyDir was left out of the identity census, so a sheet destination the look leg copies over with -Force could be the spec."""
+        spec = self.case / "spec-a8.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-a8"}), encoding="utf-8")
+        sheets = self.case / "sheets"
+        sheets.mkdir()
+        os.link(spec, sheets / "sheet-fx-a8-bachelor-cpu-cinematic.png")
+        before = spec.read_bytes()
+        rd = self.case / "lane-r1-A8"
+        r = self.run_chain(rd, [spec], "-NoSupplementary", "-SheetCopyDir", str(sheets))
+        self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
+        self.assertEqual(spec.read_bytes(), before)
+
+    def test_r1_adv3_a9_a_play_window_the_leg_refuses_is_refused_in_preflight(self) -> None:
+        """r1 adversary pass 3 A9: playSeconds 9 (under the lowest floor any clip admits: Invoke-VenueLeg PLAY_WINDOW_TOO_SHORT) and 3601 (over the generator's 10..3600) passed
+        the shared predicate, so a probe, a claim or a lease was spent on a leg that refuses before it generates anything."""
+        for ps, code in ((9, "LEG_SPEC_INVALID"), (3601, "LEG_SPEC_INVALID"), (10, ""), (3600, "")):
+            with self.subTest(playSeconds=ps):
+                self.assertEqual(self.spec_refusal({**VALID_SPEC, "playSeconds": ps})["code"], code)
+
+    # ---------------------------------------------------------------- r4 (adversary pass 6 on a5eb9774, A1, and its sibling sweep)
+    def spec_refusals(self, specs: list[tuple[dict, str]], backend: str = "cpu") -> list[str]:
+        """One pwsh for many specs: the preflight code of each (spec, planned leg type), in order."""
+        paths = []
+        for k, (spec, planned) in enumerate(specs):
+            p = self.case / f"judged-batch-{k}.json"
+            p.write_text(json.dumps(spec), encoding="utf-8")
+            paths.append(f"$cs.Add([string[]]@('{p}', '{planned}'))")   # (one Add per case: a lone @(@(a, b)) would unroll to two strings)
+        body = ("$cs = [Collections.Generic.List[object]]::new(); " + "; ".join(paths) + "; "
+                "$out = [Collections.Generic.List[string]]::new(); foreach ($c in $cs) { $b = [IO.File]::ReadAllBytes($c[0]); "
+                f"$out.Add([string](Get-VenueLegSpecRefusal -Bytes $b -Path $c[0] -Backend '{backend}' -PlannedLegType $c[1]).code) }}; ConvertTo-Json -InputObject @($out) -Compress")
+        return list(self.preflight(body))
+
+    def test_r4_p6_a1_export_play_window_outside_the_export_generator_range_is_refused(self) -> None:
+        """adversary pass 6 A1 (a5eb9774): an export spec skipped the play-window upper bound, so playSeconds 3601 passed preflight and a probe, claim or lease was spent
+        before export-stage-job.ps1 ([ValidateRange(10, 3600)] PlaySeconds, which the started leg forwards) refused it. The oracle is the generator's own range, read from source."""
+        lo, hi = generator_ranges(EXPORT_GEN)["PlaySeconds"][1:]
+        self.assertEqual((lo, hi), (10, 3600), "export-stage-job.ps1 PlaySeconds range moved: re-derive this test's bounds")
+        export_spec = json.loads((DV / "legs" / "m16-1243-export-prores.json").read_text(encoding="utf-8"))
+        values = (lo - 1, lo, 20, hi, hi + 1, 7200)
+        codes = self.spec_refusals([({**export_spec, "playSeconds": v}, "export") for v in values])
+        for v, code in zip(values, codes):
+            with self.subTest(playSeconds=v):
+                self.assertEqual(code != "", not (lo <= v <= hi), f"playSeconds {v}: code {code!r}")
+
+    def test_r4_p6_a1_playback_generator_args_outside_the_generator_range_are_refused(self) -> None:
+        """adversary pass 6 A1 (a5eb9774) and its sibling sweep: generatorArgs.cpuQuiescenceThresholdPercent 0.05 (the schema admits > 0) passed preflight, though
+        playback-attr-3-cuda-job.ps1 [ValidateRange(0.1, 100.0)] refuses what Invoke-VenueLeg forwards, after the chain spent a probe and a claim. The same held for every
+        numeric generatorArgs member the leg forwards whose generator range the shape check does not enforce (swapInterval, rawPrefetchDecoders, playbackMaxThreads,
+        cudaLaunchTimingMinMs, scopeIntervalMs, playbackRenderLookaheadFrames). DIFFERENTIAL: generated values against an exact Fraction oracle built from the
+        generator's own [ValidateRange] and the leg's own cast; every value the generator refuses must be refused in preflight."""
+        ranges = generator_ranges(PLAYBACK_GEN)
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        rng = random.Random(20261205)
+        cases: list[tuple[str, object, bool]] = []
+        for member, (param, cast) in PLAYBACK_FORWARDED_NUMERIC_ARGS.items():
+            # the leg forwards the member with this cast (the oracle's premise), and the generator bounds the parameter
+            self.assertRegex(leg, re.escape(f"$gen['{param}'] = [{cast}]$spec.generatorArgs.{member}"), member)
+            ptype, lo, hi = ranges[param]
+            self.assertEqual(ptype, cast, member)
+            step = Fraction(1) if cast == "int" else Fraction(1, 1000)
+            vals: list[object] = [lo - step, lo, hi, hi + step, lo - 7 * step, hi + 7 * step]
+            vals += [Fraction(rng.randint(int((lo - 5) * 100), int((hi + 5) * 100)), 100) for _ in range(6)]
+            for f in vals:
+                v: object = int(f) if cast == "int" and Fraction(f).denominator == 1 else float(f)
+                as_cast = Fraction(round(v)) if cast == "int" else Fraction(v)   # PowerShell [int] rounds half to even, as Python round() does
+                cases.append((member, v, not (Fraction(lo) <= as_cast <= Fraction(hi))))
+        specs = []
+        for member, v, _ in cases:
+            ga: dict[str, object] = {member: v}
+            if member in ("reconOmpThreads", "prepOmpThreads"):
+                ga = {"reconOmpThreads": 1, "prepOmpThreads": 1, member: v}   # both or neither (the shape check)
+            if member == "playbackRenderLookaheadFrames":
+                ga["forceLookAssist"] = True   # the leg forwards it only on a forced-look speed leg
+            specs.append(({**VALID_SPEC, "generatorArgs": ga}, "playback"))
+        codes = self.spec_refusals(specs)
+        for (member, v, gen_refuses), code in zip(cases, codes):
+            if gen_refuses:
+                with self.subTest(member=member, value=v):
+                    self.assertNotEqual(code, "", f"generatorArgs.{member} {v} is refused by the playback generator but passed preflight")
+        # values the generator, the schema and the shape check all accept still pass (no over-refusal)
+        ok = [({**VALID_SPEC, "generatorArgs": ga}, "playback") for ga in (
+            {"cpuQuiescenceThresholdPercent": 0.1}, {"cpuQuiescenceThresholdPercent": 100}, {"swapInterval": 0}, {"swapInterval": 1}, {"rawPrefetchDecoders": 4},
+            {"playbackMaxThreads": 20}, {"cudaLaunchTimingMinMs": 10000}, {"scopeIntervalMs": 1000}, {"forceLookAssist": True, "playbackRenderLookaheadFrames": 3},
+            {"playbackRenderLookaheadFrames": 9})]   # (no forceLookAssist: the leg does not forward it, so it is not judged here)
+        self.assertEqual(self.spec_refusals(ok), [""] * len(ok))
+        # an export leg's threshold is judged by ITS generator (export-stage-job.ps1: > 0 and <= 100), so 0.05 still passes there
+        export_spec = json.loads((DV / "legs" / "m16-1243-export-prores.json").read_text(encoding="utf-8"))
+        self.assertEqual(self.spec_refusals([({**export_spec, "generatorArgs": {"cpuQuiescenceThresholdPercent": 0.05}}, "export")]), [""])
+
+    def test_r4_p6_a1_the_preflight_table_is_the_generator_ranges(self) -> None:
+        """r4: the preflight's generator-argument table names exactly the forwarded numeric members, each with the generator's own parameter, cast and bounds."""
+        table = self.preflight("& (Get-Module VenueLegSpecPreflight) { $script:VenuePlaybackGeneratorArgRanges.GetEnumerator() | ForEach-Object { "
+                               "[pscustomobject]@{ member = $_.Key; param = $_.Value[0]; cast = $_.Value[1]; lo = [string]$_.Value[2]; hi = [string]$_.Value[3] } } } | ConvertTo-Json -Compress")
+        ranges = generator_ranges(PLAYBACK_GEN)
+        got = {t["member"]: (t["param"], t["cast"], float(t["lo"]), float(t["hi"])) for t in table}
+        want = {m: (p, c, float(ranges[p][1]), float(ranges[p][2])) for m, (p, c) in PLAYBACK_FORWARDED_NUMERIC_ARGS.items()}
+        self.assertEqual(got, want)
+
+    def test_r2_adv_a11_an_omitted_output_list_is_an_empty_one(self) -> None:
+        """r2 adversary A11 (minor): with every output list omitted the census read FAILED (a null list reached the native pass)."""
+        spec = self.case / "spec-a11.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        self.assertEqual(self.preflight(f"Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 30 | Select-Object state | ConvertTo-Json -Compress")["state"], "OK")
+
+    def test_efvls_r3_a9_an_expired_deadline_with_a_valid_plan_still_exits_3_with_chain_result(self) -> None:
+        """EFVLS r3 A9 (NOT-ON-MASTER; a guard for this card's GOAL): a deadline already past never becomes a usage refusal. With no room to read, the spec is not read and the
+        plan falls through to the existing guard: exit 3, CHAIN_RESULT with every leg NOT_RUN DEADLINE, no probe."""
+        rd = self.case / "lane-A9"
+        r = self.run_chain(rd, [self.specs[0], self.specs[1]], deadline_sec=-60)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "DEADLINE")] * 2)
+        self.assertIn("LEG 01-fx-a-spec NOT_RUN DEADLINE reason=deadline-before-leg", r.stdout)
+        self.assertEqual(self.quiet_calls(), [])
 
     # ---------------------------------------------------------------- EXIT 6
     def test_exit6_not_measured_leg_is_not_run_and_the_chain_stops(self) -> None:
@@ -985,7 +1840,7 @@ class VenueChainRunnerTests(unittest.TestCase):
 
     def test_leg_failed_and_not_run_legs_neither_count_nor_reset(self) -> None:
         extra_spec = self.case / "fx-d.json"
-        extra_spec.write_text(json.dumps({"legId": "fx-d"}), encoding="utf-8")
+        extra_spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-d"}), encoding="utf-8")
         four = [*self.specs, extra_spec]
         # K, K, [fx-c exits 3: LEG_FAILED], K -> the third K is the third in a row, so the chain stops at leg 4 and exit 8 replaces 7
         r, res, log, _ = self.streak_chain("lane-LF", [self.K, self.K, "PASS", self.K], specs=four, FAKE_LEG_FAIL_LEAF="fx-c.json", FAKE_LEG_FAIL_CODE="3")
@@ -1106,9 +1961,12 @@ switch ($mode) {
 """
 
 FAKE_LEG_V = r"""
-param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '')
+param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '', [string]$ExpectSpecSha256 = '')
 $leaf = Split-Path -Leaf $LegSpec
 Add-Content -LiteralPath $env:FAKE_LEG_LOG -Value ("START {0} {1} {2} {3}" -f [DateTime]::UtcNow.Ticks, $leaf, $Venue, $BuildManifestSha256.Substring(0, 8))
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: FAKE_LEG_SHA_LOG records the planned hash each child is bound to; FAKE_SWAP_SPEC_PATH/TEXT rewrite a spec after the Bachelor leg (bytes swapped after planning)
+if ($env:FAKE_LEG_SHA_LOG) { Add-Content -LiteralPath $env:FAKE_LEG_SHA_LOG -Value ("{0} {1} {2}" -f $leaf, $Venue, $ExpectSpecSha256) }
+if ($Venue -eq 'bachelor' -and $env:FAKE_SWAP_SPEC_PATH) { [IO.File]::WriteAllText($env:FAKE_SWAP_SPEC_PATH, $env:FAKE_SWAP_SPEC_TEXT) }
 if ($Venue -eq 'ultra-magnus' -and $env:FAKE_UM_LEG_SLEEP) { Start-Sleep -Milliseconds ([int]([double]$env:FAKE_UM_LEG_SLEEP * 1000)) }
 # VENUE-UM-SUPP-REMOTE-IDENTITY-AND-CACHE-BOUND-1: a client that SUBMITTED a remote job (prints its id when FAKE_UM_JOB_ID is set) and then never returns: the chain's bounded
 # child kills it, and the remote job it submitted is still out there. FAKE_JOB_DONE_ON_LEG: the leg of that name finishing is what lands the remote job's result in the share.
@@ -1146,10 +2004,10 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         cls.specs = []        # carry criteria.supplementary for cpu: offered on ultra-magnus
         for name in ("sp-a", "sp-b"):
             p = cls.tmp / f"{name}.json"
-            p.write_text(json.dumps({"legId": name, "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
+            p.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": name, "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
             cls.specs.append(p)
         cls.bare = cls.tmp / "bare.json"   # no supplementary block
-        cls.bare.write_text(json.dumps({"legId": "bare", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}}}), encoding="utf-8")
+        cls.bare.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "bare", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}}}), encoding="utf-8")
         cls.staged_text = '{"fixture":"staged-on-ultra-magnus"}'
 
     @classmethod
@@ -1211,8 +2069,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
         text = RUNNER.read_text(encoding="utf-8")
         self.assertEqual(text.count(old), count, f"mutation anchor count changed: {old!r}")
+        copy_with_siblings(RUNNER, d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
         (d / RUNNER.name).write_text(text.replace(old, new), encoding="utf-8")
-        copy_with_siblings(MODULE, d)
         return d / RUNNER.name
 
     # ---------------------------------------------------------------- (a) after each Bachelor leg, when ultra-magnus is idle
@@ -1247,6 +2105,43 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertTrue(all("maxWait=0" in c and "adm=120" in c for c in um_probes), um_probes)
         self.assertFalse((self.claims / "ultra-magnus.claim.json").exists(), "the ultra-magnus claim was left behind")
         self.assertFalse((self.claims / "bachelor.claim.json").exists())
+
+    # ---------------------------------------------------------------- VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A5, A4)
+    def test_efvls_r3_a5_supplementary_eligibility_is_judged_from_the_planned_bytes(self) -> None:
+        """EFVLS r3 A5: supplementary eligibility came from a SECOND read of the path while the child was bound to the planned hash. A spec planned with no supplementary
+        block and replaced after the Bachelor leg with one that has it passed eligibility, took ultra-magnus's claim and probe, and only the child refused the bytes. The
+        offer now judges the planned bytes after a bounded re-read proves the path still holds them: a typed final skip, no ultra-magnus claim, probe or leg."""
+        no_block = {**SUPP_SPEC_BASE, "criteria": {"acceptance": {"cpu": []}}}
+        with_block = {**SUPP_SPEC_BASE, "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}
+        # (planned bytes, swapped-in bytes, the typed skip): planned without a block -> the planned bytes say no offer; planned with one and swapped -> the bytes moved
+        cases = {
+            "planned-without-a-block": (no_block, with_block, "NO_SUPPLEMENTARY_CRITERIA"),
+            "planned-with-a-block-then-swapped": (with_block, {**with_block, "playSeconds": 21}, "SPEC_CHANGED_AFTER_PLAN"),
+        }
+        for label, (first, second, reason) in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                planned = self.case / "swap.json"
+                planned.write_text(json.dumps({**first, "legId": "swap"}), encoding="utf-8")
+                rd = self.case / "lane-A5"
+                r = self.run_chain(rd, [planned], env=self.env(FAKE_SWAP_SPEC_PATH=str(planned), FAKE_SWAP_SPEC_TEXT=json.dumps({**second, "legId": "swap"})))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([(l, v) for l, v, _ in self.starts()], [("swap.json", "bachelor")], "a supplementary leg ran on bytes nobody planned")
+                self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], "ultra-magnus was probed for bytes nobody planned")
+                sup = chain_result(r.stdout)["supplementary"]
+                self.assertEqual([(s["status"], s["reason"]) for s in sup], [("SKIPPED", reason)], sup)
+                self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
+
+    def test_efvls_r3_a4_the_supplementary_path_never_changes_the_planned_digest(self) -> None:
+        """EFVLS r3 A4 (NOT-ON-MASTER; a guard): every child of a planned entry, Bachelor repeats and ultra-magnus offers alike, is bound to the sha256 of the planned bytes."""
+        import hashlib
+        sha_log = self.case / "leg-sha.log"
+        rd = self.case / "lane-A4"
+        r = self.run_chain(rd, [self.specs[0]], "-Repeats", "2", env=self.env(FAKE_LEG_SHA_LOG=str(sha_log)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        want = hashlib.sha256(self.specs[0].read_bytes()).hexdigest()
+        rows = [l.split() for l in sha_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(v, s) for _, v, s in rows], [("bachelor", want), ("ultra-magnus", want), ("bachelor", want), ("ultra-magnus", want)], rows)
 
     # ---------------------------------------------------------------- (a) busy ultra-magnus: skip, Bachelor unaffected
     def test_busy_ultra_magnus_is_a_typed_skip_and_bachelor_is_unaffected(self) -> None:
@@ -1570,7 +2465,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     # ---------------------------------------------------------------- module helpers
     def test_spec_skip_reasons(self) -> None:
         both = self.case / "both.json"
-        both.write_text(json.dumps({"legId": "x", "backends": ["cuda", "cpu"], "criteria": {"acceptance": {"cuda": [], "cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
+        both.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "x", "backends": ["cuda", "cpu"], "criteria": {"acceptance": {"cuda": [], "cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
         junk = self.case / "junk.json"
         junk.write_text("{not json", encoding="utf-8")
         def skip(path: Path, backend: str) -> str:
