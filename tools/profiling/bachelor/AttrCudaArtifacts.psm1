@@ -5083,8 +5083,12 @@ function Initialize-AttrCudaProcessPinNative {
     # r11 (adversary pass 15 A2 siblings on 5f2be8bb): Open, CreationFileTime and Probe take the caller's spent check too and read it right before OpenProcess, GetProcessTimes and
     # WaitForSingleObject (the PowerShell guard before each left a managed gap in which the read could start past the bound). No check at all (null) or one that reads spent starts no
     # read: Open answers null with err -1, CreationFileTime false with err -1, Probe 0xFFFFFFFE. A changed definition, so a new type name (ProcessPinNative5).
-    if ('AttrCudaWin32.ProcessPinNative5' -as [type]) { return }
-    Add-Type -Namespace AttrCudaWin32 -Name ProcessPinNative5 -ErrorAction Stop -MemberDefinition (@(
+    # r12 (adversary pass 18 A1 and A2 on 93df437d): no native call evaluates a call in its arguments after its spent check (OwnToken passed GetCurrentProcess() and UserSid
+    # Marshal.ReadIntPtr(...), both evaluated after the check); the token opens the documented current-process pseudo-handle (-1) and the SID pointer is read before the check.
+    # bfeb6c69 and 93df437d changed the ProcessPinNative5 definition and kept its name (a host that loaded the older module kept the older code), so this is ProcessPinNative6;
+    # test_dual_venue_export_leg.py test_r12_pass18_a2 fails when a definition changes under a name it already had.
+    if ('AttrCudaWin32.ProcessPinNative6' -as [type]) { return }
+    Add-Type -Namespace AttrCudaWin32 -Name ProcessPinNative6 -ErrorAction Stop -MemberDefinition (@(
             'public sealed class PinHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid {',
             '    private PinHandle() : base(true) {}',
             '    protected override bool ReleaseHandle() { return CloseHandle(handle); }',
@@ -5120,14 +5124,14 @@ function Initialize-AttrCudaProcessPinNative {
             '[DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetTokenInformation(IntPtr token, int cls, IntPtr info, int len, out int ret);',
             '[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool LookupPrivilegeNameW(string sys, ref long luid, System.Text.StringBuilder name, ref int len);',
             'public static string[] Names(IntPtr token, Func<bool> spent) {',
-            '    if (spent == null || spent()) { return null; }',
             '    int need = 0;',
+            '    if (spent == null || spent()) { return null; }',
             '    GetTokenInformation(token, 3, IntPtr.Zero, 0, out need);',
             '    if (need < 4 || need > 1048576) { return null; }',
             '    IntPtr buf = Marshal.AllocHGlobal(need);',
             '    try {',
-            '        if (spent()) { return null; }',
             '        int got = 0;',
+            '        if (spent()) { return null; }',
             '        if (!GetTokenInformation(token, 3, buf, need, out got)) { return null; }',
             '        int count = Marshal.ReadInt32(buf, 0);',
             '        if (count < 0 || 4L + 12L * count > need) { return null; }',
@@ -5147,15 +5151,17 @@ function Initialize-AttrCudaProcessPinNative {
             # r11 (adversary pass 16 A1 on 036c12cb): the token facts the opener used to read through managed calls (WindowsIdentity::GetCurrent, .User, IsInRole) with no check inside them.
             # Each reads the caller's spent check right before every native call; spent (or no check) reads nothing: UserSid and PrivilegeNames answer null, AdminMember -1.
             '[DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);',
-            '[DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();',
             '[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ConvertSidToStringSidW(IntPtr sid, out IntPtr text);',
             '[DllImport("kernel32.dll")] private static extern IntPtr LocalFree(IntPtr h);',
             '[DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CreateWellKnownSid(int type, IntPtr domain, IntPtr sid, ref int size);',
             '[DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CheckTokenMembership(IntPtr token, IntPtr sid, [MarshalAs(UnmanagedType.Bool)] out bool member);',
             'private static IntPtr OwnToken(Func<bool> spent) {',
             '    IntPtr t;',
-            '    if (spent == null || spent()) { return IntPtr.Zero; }',
-            '    if (!OpenProcessToken(GetCurrentProcess(), 8u, out t)) { return IntPtr.Zero; }',
+            '    if (spent == null) { return IntPtr.Zero; }',
+            # r12 (pass 18 A1): GetCurrentProcess() returns this constant pseudo-handle; taking it as a value means no call is evaluated between the check and OpenProcessToken
+            '    IntPtr self = new IntPtr(-1);',
+            '    if (spent()) { return IntPtr.Zero; }',
+            '    if (!OpenProcessToken(self, 8u, out t)) { return IntPtr.Zero; }',
             '    return t;',
             '}',
             'public static string UserSid(Func<bool> spent) {',
@@ -5172,8 +5178,10 @@ function Initialize-AttrCudaProcessPinNative {
             '            if (spent()) { return null; }',
             '            if (!GetTokenInformation(token, 1, buf, need, out got)) { return null; }',
             '            IntPtr text;',
+            # r12 (pass 18 A1 sibling): the SID pointer is read before the check, so the check is the last thing before ConvertSidToStringSidW
+            '            IntPtr sid = Marshal.ReadIntPtr(buf, 0);',
             '            if (spent()) { return null; }',
-            '            if (!ConvertSidToStringSidW(Marshal.ReadIntPtr(buf, 0), out text)) { return null; }',
+            '            if (!ConvertSidToStringSidW(sid, out text)) { return null; }',
             '            try { return Marshal.PtrToStringUni(text); } finally { LocalFree(text); }',
             '        } finally { Marshal.FreeHGlobal(buf); }',
             '    } finally { CloseHandle(token); }',
@@ -5418,7 +5426,7 @@ function Open-AttrCudaProcessBaselinePins {
         $tokenWanted = -not $PSBoundParameters.ContainsKey('Elevated')
         $tokenSeam = $PSBoundParameters.ContainsKey('TokenFacts')
         if ((Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -Unbounded) -and ($null -eq $OpenPin -or ($tokenWanted -and -not $tokenSeam))) { try { Initialize-AttrCudaProcessPinNative } catch { if ($null -eq $OpenPin) { throw } } }
-        $nativeLoaded = $null -ne ('AttrCudaWin32.ProcessPinNative5' -as [type])
+        $nativeLoaded = $null -ne ('AttrCudaWin32.ProcessPinNative6' -as [type])
         # (a listing of kernel pids alone opens nothing, so it needs no native type: the refusal is made at the first pid that has to be opened)
         $openNative = $null -eq $OpenPin
         if ($tokenWanted) {
@@ -5432,14 +5440,14 @@ function Open-AttrCudaProcessBaselinePins {
                     # PrivilegeNames), which reads the same bound inside C# right before each native call (the managed GetCurrent, .User and IsInRole had no check inside them);
                     # spent at any of them: the fact reads nothing ($null), so the token stays unknown
                     if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
-                    $factSid = [AttrCudaWin32.ProcessPinNative5]::UserSid([Func[bool]]$pinBudgetSpent)
+                    $factSid = [AttrCudaWin32.ProcessPinNative6]::UserSid([Func[bool]]$pinBudgetSpent)
                     if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
-                    $adminRead = [AttrCudaWin32.ProcessPinNative5]::AdminMember([Func[bool]]$pinBudgetSpent)
+                    $adminRead = [AttrCudaWin32.ProcessPinNative6]::AdminMember([Func[bool]]$pinBudgetSpent)
                     $factAdmin = $(if ($adminRead -eq 1) { $true } elseif ($adminRead -eq 0) { $false } else { $null })
                     # r7 fix 2 (adversary A2 on cebea179): the privilege read is a new native read, so it starts only while the bound is not spent (spent: the token stays unknown, $null)
                     if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
                     # r8 (adversary A2 on e3b0392f): and Names reads the same bound before each of its own native reads and once at the end (spent at any of them: null, so the token stays unknown)
-                    $factPrivs = [AttrCudaWin32.ProcessPinNative5]::PrivilegeNames([Func[bool]]$pinBudgetSpent)
+                    $factPrivs = [AttrCudaWin32.ProcessPinNative6]::PrivilegeNames([Func[bool]]$pinBudgetSpent)
                 }
                 # r4 (adversary A3 on b910eede): the names and the SID are compared character by character (a HashSet of strings is ordinal); -cnotcontains and -ceq skip ignorable characters
                 $benign = [System.Collections.Generic.HashSet[string]]::new([string[]]@('SeChangeNotifyPrivilege', 'SeShutdownPrivilege', 'SeUndockPrivilege', 'SeIncreaseWorkingSetPrivilege', 'SeTimeZonePrivilege'))
@@ -5461,7 +5469,7 @@ function Open-AttrCudaProcessBaselinePins {
                 # the record is 'unverified' with no handle, and the set is then refused 'deadline-exceeded')
                 if (& $pinBudgetSpent) { return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $null; handle = $null } }
                 # r11 (adversary pass 15 A2 siblings on 5f2be8bb): and Open reads it again inside C#, right before OpenProcess (spent: null with err -1, nothing opened)
-                $pinH = [AttrCudaWin32.ProcessPinNative5]::Open([int]$Id, [Func[bool]]$pinBudgetSpent, [ref]$err)
+                $pinH = [AttrCudaWin32.ProcessPinNative6]::Open([int]$Id, [Func[bool]]$pinBudgetSpent, [ref]$err)
                 try {
                 # r10 (adversary pass 14 A3 on 97351d0a): everything after the open runs guarded; a throw before the record is emitted (a conversion, GetNewClosure) disposes the handle
                 # it had not yet handed to the cleanup list, and rethrows (the set is then refused)
@@ -5469,7 +5477,7 @@ function Open-AttrCudaProcessBaselinePins {
                 $pinErr = [int]$err
                 if ($null -eq $pinH -and $pinErr -eq -1) { return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $null; handle = $null } }
                 # r11: the reopen and the probe take the judge's spent check as their argument and pass it to the native read ('spent' when it read spent; no check: spent)
-                $reopen = { param($SpentCheck) try { $e = 0; $r = [AttrCudaWin32.ProcessPinNative5]::Open($pinPid, $SpentCheck, [ref]$e); if ($null -ne $r) { $r.Dispose(); 'opened' } elseif ($e -eq -1) { 'spent' } elseif ($e -eq 87) { 'gone' } elseif ($e -eq $pinErr) { 'denied' } else { 'other' } } catch { 'other' } }.GetNewClosure()
+                $reopen = { param($SpentCheck) try { $e = 0; $r = [AttrCudaWin32.ProcessPinNative6]::Open($pinPid, $SpentCheck, [ref]$e); if ($null -ne $r) { $r.Dispose(); 'opened' } elseif ($e -eq -1) { 'spent' } elseif ($e -eq 87) { 'gone' } elseif ($e -eq $pinErr) { 'denied' } else { 'other' } } catch { 'other' } }.GetNewClosure()
                 if ($null -eq $pinH) { return [pscustomobject]@{ state = $(if ($pinErr -eq 87) { 'gone' } else { 'refused' }); win32Error = $pinErr; probe = $null; reopen = $reopen; handle = $null } }
                 $ft = [int64]0
                 $ftErr = 0
@@ -5477,8 +5485,8 @@ function Open-AttrCudaProcessBaselinePins {
                 # r7 fix 2 (adversary A2 on cebea179): the creation-time read is a second native read after the open, so the bound is read again first; spent: no read starts and the record
                 # is 'unverified' with its handle (registered as emitted and disposed by the caller), and the set is then refused 'deadline-exceeded'
                 if (& $pinBudgetSpent) { return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $reopen; handle = $pinH } }
-                try { $ftOk = [AttrCudaWin32.ProcessPinNative5]::CreationFileTime($pinH, [Func[bool]]$pinBudgetSpent, [ref]$ft, [ref]$ftErr) } catch { $ftOk = $false }
-                $probe = { param($SpentCheck) try { $w = [AttrCudaWin32.ProcessPinNative5]::Probe($pinH, $SpentCheck); if ($w -eq 0x102) { 'alive' } elseif ($w -eq 0) { 'exited' } elseif ($w -eq [uint32]4294967294) { 'spent' } else { 'unreadable' } } catch { 'unreadable' } }.GetNewClosure()
+                try { $ftOk = [AttrCudaWin32.ProcessPinNative6]::CreationFileTime($pinH, [Func[bool]]$pinBudgetSpent, [ref]$ft, [ref]$ftErr) } catch { $ftOk = $false }
+                $probe = { param($SpentCheck) try { $w = [AttrCudaWin32.ProcessPinNative6]::Probe($pinH, $SpentCheck); if ($w -eq 0x102) { 'alive' } elseif ($w -eq 0) { 'exited' } elseif ($w -eq [uint32]4294967294) { 'spent' } else { 'unreadable' } } catch { 'unreadable' } }.GetNewClosure()
                 if (-not $ftOk) { return [pscustomobject]@{ state = 'unverified'; win32Error = [int]$ftErr; probe = $probe; reopen = $reopen; handle = $pinH } }
                 # microsecond granularity, the handle side normalised through the local-time round trip CIM's CreationDate takes; integer (decimal) division, so no 2^53 rounding
                 $handleUs = [int64][Math]::Floor([decimal][DateTime]::FromFileTimeUtc($ft).ToLocalTime().ToUniversalTime().Ticks / [decimal]10)

@@ -2632,9 +2632,13 @@ function Wait-VenueBoundedExit { param([Parameter(Mandatory)]$Process, [Paramete
 # job off for this process (a start that threw; tests pin the listing path with it).
 $script:VenueBoundedJobType = $null
 $script:VenueBoundedJobCompile = $null
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r12 (adversary pass 18 A1 sibling and A3 on 93df437d): Active took no deadline, so a PowerShell guard that read 14999.8 ms let the query start past
+# the bound (argument evaluation and the call's binding run after the guard). Active now takes the caller's spent check and reads it right before QueryInformationJobObject, after the
+# size is computed: spent (or no check at all) answers -2 and starts no query. A changed definition takes a new name (MlvVenueBoundedJob2): MlvVenueBoundedJob had changed under its
+# name before (0f47e9d1b), and a process that loaded it keeps it.
 $script:VenueBoundedJobSource = @'
 using System; using System.Runtime.InteropServices;
-public static class MlvVenueBoundedJob {
+public static class MlvVenueBoundedJob2 {
     [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateJobObjectW(IntPtr attributes, IntPtr name);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateJobObject(IntPtr job, uint exitCode);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int infoClass, out Accounting info, int length, IntPtr returned);
@@ -2642,13 +2646,19 @@ public static class MlvVenueBoundedJob {
     [StructLayout(LayoutKind.Sequential)] struct Accounting { public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime; public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses; }
     public static IntPtr Create() { return CreateJobObjectW(IntPtr.Zero, IntPtr.Zero); }
     public static bool Terminate(IntPtr job) { return TerminateJobObject(job, 1); }
-    // the processes of the job still running; -1 when the job cannot be read (the caller then confirms nothing)
-    public static long Active(IntPtr job) { Accounting a; if (!QueryInformationJobObject(job, 1, out a, Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero)) { return -1; } return a.ActiveProcesses; }
+    // the processes of the job still running; -1 when the job cannot be read (the caller then confirms nothing); -2 when the caller's spent check reads spent (or there is none): no query starts
+    public static long Active(IntPtr job, Func<bool> spent) {
+        Accounting a;
+        int size = Marshal.SizeOf(typeof(Accounting));
+        if (spent == null || spent()) { return -2; }
+        if (!QueryInformationJobObject(job, 1, out a, size, IntPtr.Zero)) { return -1; }
+        return a.ActiveProcesses;
+    }
     public static void Close(IntPtr job) { if (job != IntPtr.Zero) { CloseHandle(job); } }
 }
 '@
 # the background body: compile, then warm the methods once (JIT)
-$script:VenueBoundedJobCompileScript = 'param($Source) if (-not (''MlvVenueBoundedJob'' -as [type])) { Add-Type -ErrorAction Stop -TypeDefinition $Source }; $w = [MlvVenueBoundedJob]::Create(); [void][MlvVenueBoundedJob]::Active($w); [MlvVenueBoundedJob]::Close($w)'
+$script:VenueBoundedJobCompileScript = 'param($Source) if (-not (''MlvVenueBoundedJob2'' -as [type])) { Add-Type -ErrorAction Stop -TypeDefinition $Source }; $w = [MlvVenueBoundedJob2]::Create(); [void][MlvVenueBoundedJob2]::Active($w, [Func[bool]]{ $false }); [MlvVenueBoundedJob2]::Close($w)'
 # r2: the DualVenueRunner module whose Start-DvGitInJob creates the root suspended in its job. Taken by Initialize-VenueBoundedJobType only (never on a call's path); $null until then,
 # and a call with none uses the listing proof.
 $script:VenueDvRunner = $null
@@ -2667,14 +2677,14 @@ function Start-VenueBoundedJobCompile {
     param([scriptblock]$InTime)
     $bound = $PSBoundParameters.ContainsKey('InTime')
     if ($script:VenueBoundedJobType -eq $false) { return $false }
-    if ('MlvVenueBoundedJob' -as [type]) { return $true }
+    if ('MlvVenueBoundedJob2' -as [type]) { return $true }
     if ($null -eq $script:VenueBoundedJobCompile) {
         try { $ps = [PowerShell]::Create(); [void]$ps.AddScript($script:VenueBoundedJobCompileScript).AddArgument($script:VenueBoundedJobSource)
             if (-not (Test-VenueCompileInTime -InTime $InTime -Bound $bound)) { $ps.Dispose(); return $false }
             $script:VenueBoundedJobCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } }
         catch { $script:VenueBoundedJobType = $false; return $false }
     }
-    return [bool]('MlvVenueBoundedJob' -as [type])
+    return [bool]('MlvVenueBoundedJob2' -as [type])
 }
 function Initialize-VenueBoundedJobType {
     # The warm-up a caller runs once when it loads, never on a call's path (the runner after its DualVenueRunner import, Invoke-VenueChain.ps1 after its VenueChain import): takes hold of
@@ -2701,7 +2711,7 @@ function Start-VenuePinNativeCompile {
     # r8 (adversary A3 on e3b0392f): -InTime is read right before BeginInvoke (see Test-VenueCompileInTime); out of time, nothing is dispatched and a later call in time starts it
     param([scriptblock]$InTime)
     $bound = $PSBoundParameters.ContainsKey('InTime')
-    if (-not $script:VenueProcessTreeHelpersLoaded -or $null -ne $script:VenuePinNativeCompile -or $null -ne ('AttrCudaWin32.ProcessPinNative5' -as [type])) { return }
+    if (-not $script:VenueProcessTreeHelpersLoaded -or $null -ne $script:VenuePinNativeCompile -or $null -ne ('AttrCudaWin32.ProcessPinNative6' -as [type])) { return }
     try { $ps = [PowerShell]::Create(); [void]$ps.AddScript([string]${function:Initialize-AttrCudaProcessPinNative})
         if (-not (Test-VenueCompileInTime -InTime $InTime -Bound $bound)) { $ps.Dispose(); return }
         $script:VenuePinNativeCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } } catch { $script:VenuePinNativeCompile = $false }
@@ -2713,9 +2723,12 @@ function Wait-VenueBoundedJobEmpty {
     # r3 (adversary A1 on 2670eaa9): the clock is read before EVERY query, so no query is made past -BoundMs, and the wait ends once less than 1 ms is left (Start-Sleep's smallest wait):
     # 2670eaa9 slept Max(1, Floor(left)) = 1 ms with 0.5 ms left and then queried the job past the bound.
     # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 sibling on cebea179): a clock that reads exactly -BoundMs has no allowance left: no query starts then, and an answer read at it confirms nothing
+    # r12 (adversary pass 18 A1 sibling / A3 on 93df437d): the same bound is read again inside Active, right before QueryInformationJobObject (-2: spent, no query); a clock read that is
+    # not one finite number is spent
+    $spent = [Func[bool]]{ try { $v = @(& $Clock); if ($v.Count -ne 1 -or $null -eq $v[0]) { return $true }; $d = [double]$v[0]; return (-not ((-not [double]::IsNaN($d)) -and (-not [double]::IsInfinity($d)) -and ($d -lt $BoundMs))) } catch { return $true } }.GetNewClosure()
     while ($true) {
         if ([double](& $Clock) -ge $BoundMs) { return $false }
-        $active = [MlvVenueBoundedJob]::Active($Job)
+        $active = [MlvVenueBoundedJob2]::Active($Job, $spent)
         if ($active -eq 0) { return ([double](& $Clock) -lt $BoundMs) }
         if ($active -lt 0) { return $false }
         $leftMs = $BoundMs - [double](& $Clock)
@@ -2798,15 +2811,15 @@ function Invoke-VenueBoundedProcess {
     $resumeInTime = { [double](& $callMs) -lt $TimeoutSec * 1000.0 }.GetNewClosure()
     $job = [IntPtr]::Zero; $jobProof = $false; $started = $null
     if ($jobReady) {
-        try { $job = [MlvVenueBoundedJob]::Create() } catch { $job = [IntPtr]::Zero }
+        try { $job = [MlvVenueBoundedJob2]::Create() } catch { $job = [IntPtr]::Zero }
         if ($job -ne [IntPtr]::Zero) {
             try { $started = & $script:VenueDvRunner { param($j, $s, $b) $n = Get-DvJobNative; if ($null -ne $n) { Start-DvGitInJob -Native $n -Job $j -Psi $s -BeforeResume $b } } $job $psi $resumeInTime } catch { $started = $null }
             if ($null -ne $started -and $null -ne $started.Failure) {
-                if ($started.Failure -ceq 'DV_GIT_RESUME_REFUSED') { [MlvVenueBoundedJob]::Close($job); return $notStarted }
-                if ($started.Failure -ceq 'DV_GIT_STREAM_FAILED') { [MlvVenueBoundedJob]::Close($job); throw "VENUE_BOUNDED_START_FAILED the root ran but its output could not be read; it was terminated with its job ($($started.Detail))" }
+                if ($started.Failure -ceq 'DV_GIT_RESUME_REFUSED') { [MlvVenueBoundedJob2]::Close($job); return $notStarted }
+                if ($started.Failure -ceq 'DV_GIT_STREAM_FAILED') { [MlvVenueBoundedJob2]::Close($job); throw "VENUE_BOUNDED_START_FAILED the root ran but its output could not be read; it was terminated with its job ($($started.Detail))" }
                 $started = $null
             }
-            if ($null -eq $started) { [MlvVenueBoundedJob]::Close($job); $job = [IntPtr]::Zero } else { $jobProof = $true }
+            if ($null -eq $started) { [MlvVenueBoundedJob2]::Close($job); $job = [IntPtr]::Zero } else { $jobProof = $true }
         }
     }
     if (-not $jobProof -and -not (& $resumeInTime)) { return $notStarted }
@@ -2863,7 +2876,7 @@ function Invoke-VenueBoundedProcess {
         try { $p.Kill($true) } catch { $killErrored = $true }; [void]$p.WaitForExit([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)))
         # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: with the job proof, the job is terminated too (an orphan the tree kill cannot reach dies with it) and the tree is gone only when the job
         # reads no active process inside the same budget; without it, the listing proof decides, as before
-        if ($jobProof) { try { [void][MlvVenueBoundedJob]::Terminate($job) } catch { }; $treeGone = [bool](Wait-VenueBoundedJobEmpty -Job $job -Clock $cleanupMs -BoundMs $CleanupWaitMs) }
+        if ($jobProof) { try { [void][MlvVenueBoundedJob2]::Terminate($job) } catch { }; $treeGone = [bool](Wait-VenueBoundedJobEmpty -Job $job -Clock $cleanupMs -BoundMs $CleanupWaitMs) }
         else { $treeGone = $(if ($null -eq $tree) { $false } else { [bool](Wait-AttrCudaProcessTreeGone -Snapshot $tree -WaitMs $CleanupWaitMs -Clock $cleanupMs).confirmed }) }
         # r7b (adversary A3 on 1413e30f): the wait's own clock starts after its -WaitMs was read from this one, so its bound can end past this allowance; a confirmation
         # that returns past the one cleanup allowance is late evidence and confirms nothing.
@@ -2876,7 +2889,7 @@ function Invoke-VenueBoundedProcess {
     $exitCode = $(if ($timedOut) { $null } elseif ($jobProof) { & $script:VenueDvRunner { param($pp, $s) Get-DvExitCode -Proc $pp -Started $s -Native (Get-DvJobNative) } $p $started } else { $p.ExitCode })
     $result = [pscustomobject]@{ exit = $exitCode; timedOut = $timedOut; started = $true; killConfirmed = $(if ($timedOut) { (-not $killErrored) -and [bool]$p.HasExited -and $treeGone } else { $true })
         stdout = $(if ($outTask.IsCompleted) { $outTask.Result } else { '' }); stderr = $(if ($errTask.IsCompleted) { $errTask.Result } else { '' }) }
-    if ($job -ne [IntPtr]::Zero) { try { [MlvVenueBoundedJob]::Close($job) } catch { } }   # no kill-on-close limit: closing the handle leaves a child that exited in time, and its tree, as they are
+    if ($job -ne [IntPtr]::Zero) { try { [MlvVenueBoundedJob2]::Close($job) } catch { } }   # no kill-on-close limit: closing the handle leaves a child that exited in time, and its tree, as they are
     if ($jobProof) {
         # the process handle the start kept, read last (HasExited and the exit code above); the pipe readers only once both reads are done (closing a pipe under a blocked read can block)
         try { $native = & $script:VenueDvRunner { Get-DvJobNative }; [void]$native::CloseHandle($started.Handle) } catch { }

@@ -4716,7 +4716,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             self.assertEqual(text.count("try { $p.Kill($true) }"), 1, "the survivor seam must apply")
             # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: the root is in a job object now, and the job is terminated after the kill (it reaches a descendant Kill() leaves), so the
             # seam turns that off too: the descendant stays alive in the job, and the job's proof must leave the kill unconfirmed
-            job_kill = "try { [void][MlvVenueBoundedJob]::Terminate($job) } catch { }"
+            job_kill = "try { [void][MlvVenueBoundedJob2]::Terminate($job) } catch { }"
             self.assertEqual(text.count(job_kill), 1, "the job-terminate seam must apply")
             module.write_text(text.replace("try { $p.Kill($true) }", "try { $p.Kill() }").replace(job_kill, "$null = $job"), encoding="utf-8")
             pid_file = root / "child.pid"
@@ -5777,7 +5777,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         Add-Type ran before the first bound check. Each case starts in a FRESH worker (no native type loaded). A bad baseline and a spent bound compile nothing; a call with a bound never
         compiles at all (Add-Type has no bound of its own): a cold one is the typed refusal 'native-not-loaded'. Controls: an unbounded call compiles and pins; a bounded call after it does too."""
         got = self.snapshot_and_wait(
-            "$loaded = { @(@('ProcessPinNative1', 'ProcessPinNative2', 'ProcessPinNative3', 'ProcessPinNative4', 'ProcessPinNative5', 'TokenPrivNative1') | Where-Object { $null -ne (('AttrCudaWin32.' + $_) -as [type]) }).Count }\n"
+            "$loaded = { @(@('ProcessPinNative1', 'ProcessPinNative2', 'ProcessPinNative3', 'ProcessPinNative4', 'ProcessPinNative5', 'ProcessPinNative6', 'TokenPrivNative1') | Where-Object { $null -ne (('AttrCudaWin32.' + $_) -as [type]) }).Count }\n"
             "$bl = @{ 600 = [int64[]]@(1) }; $o = [ordered]@{}\n"
             "$goneRec = { param($Id, $Ticks) $global:opens++; [pscustomobject]@{ state = 'gone'; win32Error = 87; probe = $null; reopen = $null; handle = $null } }\n"
             "$r = Open-AttrCudaProcessBaselinePins -Baseline $null -BudgetMs 5000 -Clock { 5000.0 }; $o['literal'] = @($r.ok, $r.error, (& $loaded))\n"
@@ -5816,10 +5816,10 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         proc = run_pwsh(["-Command",
             "$ErrorActionPreference = 'Stop'\n"
             f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n"
-            "$cold = $null -eq ('AttrCudaWin32.ProcessPinNative5' -as [type])\n"
+            "$cold = $null -eq ('AttrCudaWin32.ProcessPinNative6' -as [type])\n"
             "& $m { Start-VenuePinNativeCompile }; & $m { Start-VenuePinNativeCompile }\n"
-            "$sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt 60 -and $null -eq ('AttrCudaWin32.ProcessPinNative5' -as [type])) { Start-Sleep -Milliseconds 50 }\n"
-            "[ordered]@{ cold = $cold; loaded = ($null -ne ('AttrCudaWin32.ProcessPinNative5' -as [type])) } | ConvertTo-Json -Compress"], timeout=180)
+            "$sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt 60 -and $null -eq ('AttrCudaWin32.ProcessPinNative6' -as [type])) { Start-Sleep -Milliseconds 50 }\n"
+            "[ordered]@{ cold = $cold; loaded = ($null -ne ('AttrCudaWin32.ProcessPinNative6' -as [type])) } | ConvertTo-Json -Compress"], timeout=180)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(json.loads(proc.stdout.strip().splitlines()[-1]), {"cold": True, "loaded": True})
         text = module.read_text(encoding="utf-8")
@@ -6072,7 +6072,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, [double]$BudgetMs, $Clock, [switch]$BaselineOnly)\n"
             "    if ($BaselineOnly) { if ($global:late) { $global:fakeMs = 5001.0; return $null }; return @{ ([int64]600) = [int64[]]@(1) } }\n"
             "    $null } }\n"
-            "$cold = $null -eq ('AttrCudaWin32.ProcessPinNative5' -as [type])\n"
+            "$cold = $null -eq ('AttrCudaWin32.ProcessPinNative6' -as [type])\n"
             "$r = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -TimeoutSec 5\n"
             "$o = [ordered]@{ cold = $cold; started = $r.started; pinCompile = (& $m { $null -ne $script:VenuePinNativeCompile }); jobCompile = (& $m { $null -ne $script:VenueBoundedJobCompile }) }\n"
             # A3: in time, a nonkernel listing; the pin compile is held off (a no-op) so the bounded opener refuses 'native-not-loaded' deterministically
@@ -6099,7 +6099,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         leaves the token unknown ($null), and the clock is read inside the privilege read (at least privileges + 5 reads in all)."""
         got = self.snapshot_and_wait(
             "$null = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]4) = [int64[]]@(1) } -Elevated $false\n"
-            "$t3 = 'AttrCudaWin32.ProcessPinNative5' -as [type]\n"
+            "$t3 = 'AttrCudaWin32.ProcessPinNative6' -as [type]\n"
             "$o = [ordered]@{ loaded = ($null -ne $t3) }\n"
             "if ($null -ne $t3) {\n"
             "  $tok = [Security.Principal.WindowsIdentity]::GetCurrent()\n"
@@ -6179,7 +6179,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         proc = run_pwsh(["-Command",
             "$ErrorActionPreference = 'Stop'\n"
             f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n"
-            "$o = [ordered]@{ cold = ($null -eq ('AttrCudaWin32.ProcessPinNative5' -as [type])) -and ($null -eq ('MlvVenueBoundedJob' -as [type])) }\n"
+            "$o = [ordered]@{ cold = ($null -eq ('AttrCudaWin32.ProcessPinNative6' -as [type])) -and ($null -eq ('MlvVenueBoundedJob2' -as [type])) }\n"
             "$cases = [ordered]@{ spent = { $false }; throws = { throw 'x' }; null = { $null }; text = { 'yes' }; two = { $true; $true } }\n"
             "foreach ($c in @($cases.Keys)) { $ic = $cases[$c]; $o[$c] = & $m { param($InTime) $p = Start-VenuePinNativeCompile -InTime $InTime; $j = Start-VenueBoundedJobCompile -InTime $InTime; @(($null -eq $script:VenuePinNativeCompile), ($null -eq $script:VenueBoundedJobCompile), [bool]$j) } $ic }\n"
             "$o['inTime'] = & $m { $null = Start-VenuePinNativeCompile -InTime { $true }; $null = Start-VenueBoundedJobCompile -InTime { $true }; @(($null -ne $script:VenuePinNativeCompile -and $script:VenuePinNativeCompile -ne $false), ($null -ne $script:VenueBoundedJobCompile)) }\n"
@@ -6228,7 +6228,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertTrue(got["unknownInTime"], f"every not-ok set flags a re-pin on the next long grant: {got}")
         text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
         # r11 (adversary pass 16 A1): the SID is read by the pin native (UserSid), whose own spent check sits inside C#; the PowerShell guard stays on the line right before it
-        sid_at = text.index("$factSid = [AttrCudaWin32.ProcessPinNative5]::UserSid([Func[bool]]$pinBudgetSpent)")
+        sid_at = text.index("$factSid = [AttrCudaWin32.ProcessPinNative6]::UserSid([Func[bool]]$pinBudgetSpent)")
         prev_line = text[text.rindex("\n", 0, text.rindex("\n", 0, sid_at)):text.rindex("\n", 0, sid_at)]
         self.assertIn("if (& $pinBudgetSpent) { throw", prev_line, "the bound is read right before the SID read")
 
@@ -6238,7 +6238,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         read (after the allocation), under new type names (ProcessPinNative4, ProcessJobNative2). Property over every stop point k: nothing is read after the check that read spent."""
         got = self.snapshot_and_wait(
             "$null = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]4) = [int64[]]@(1) } -Elevated $false\n"
-            "$t4 = 'AttrCudaWin32.ProcessPinNative5' -as [type]; $j2 = $null; & (Get-Module AttrCudaArtifacts) { Initialize-AttrCudaProcessJobNative }; $j2 ='AttrCudaWin32.ProcessJobNative3' -as [type]\n"
+            "$t4 = 'AttrCudaWin32.ProcessPinNative6' -as [type]; $j2 = $null; & (Get-Module AttrCudaArtifacts) { Initialize-AttrCudaProcessJobNative }; $j2 ='AttrCudaWin32.ProcessJobNative3' -as [type]\n"
             "$o = [ordered]@{ pin = ($null -ne $t4); job = ($null -ne $j2) }\n"
             "if ($null -ne $j2) { $e = 0; $h = $j2::Create([ref]$e)\n"
             "  $global:c = 0; $o['jobNull'] = ($null -eq $j2::ListedPids($h, $null)); $o['jobSpent'] = @(($null -eq $j2::ListedPids($h, [Func[bool]]{ $global:c++; $true })), $global:c)\n"
@@ -6400,7 +6400,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
         opener = text[text.index("function Open-AttrCudaProcessBaselinePins"):text.index("function Close-AttrCudaProcessBaselinePins")]
         native = opener[opener.index("$OpenPin = {"):opener.index("foreach ($bk in @($Baseline.PSBase.Keys))")]
-        after_open = native[native.index("$pinH = [AttrCudaWin32.ProcessPinNative5]::Open("):]
+        after_open = native[native.index("$pinH = [AttrCudaWin32.ProcessPinNative6]::Open("):]
         self.assertTrue(after_open.splitlines()[1].strip().startswith("try {"), f"the statement after the open starts the guarded block: {after_open.splitlines()[1]}")
         self.assertIn("} catch { if ($null -ne $pinH) { try { $pinH.Dispose() } catch { } }; throw }", after_open, "a throw before the record is emitted disposes the handle")
         got = self.snapshot_and_wait(
@@ -6513,7 +6513,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         CheckTokenMembership). Spent (or no check at all) reads nothing: UserSid and PrivilegeNames answer null, AdminMember -1. In time they answer what the managed reads answered."""
         got = self.snapshot_and_wait(
             "$null = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]4) = [int64[]]@(1) } -Elevated $false\n"
-            "$t5 = 'AttrCudaWin32.ProcessPinNative5' -as [type]; $id = [Security.Principal.WindowsIdentity]::GetCurrent()\n"
+            "$t5 = 'AttrCudaWin32.ProcessPinNative6' -as [type]; $id = [Security.Principal.WindowsIdentity]::GetCurrent()\n"
             "$o = [ordered]@{ hasSid = ($null -ne $t5.GetMethod('UserSid')); hasAdmin = ($null -ne $t5.GetMethod('AdminMember')); hasPrivs = ($null -ne $t5.GetMethod('PrivilegeNames')) }\n"
             "if ($o.hasSid -and $o.hasAdmin -and $o.hasPrivs) {\n"
             "  $o['sidNull'] = ($null -eq $t5::UserSid($null)); $o['adminNull'] = $t5::AdminMember($null); $o['privsNull'] = ($null -eq $t5::PrivilegeNames($null))\n"
@@ -6536,8 +6536,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         code = "\n".join(line for line in opener.splitlines() if not line.lstrip().startswith("#"))
         for managed in ("WindowsIdentity]::GetCurrent()", "$tokenId.User", ".IsInRole("):
             self.assertNotIn(managed, code, f"the opener makes no managed token read ({managed})")
-        for call in ("[AttrCudaWin32.ProcessPinNative5]::UserSid([Func[bool]]$pinBudgetSpent)", "[AttrCudaWin32.ProcessPinNative5]::AdminMember([Func[bool]]$pinBudgetSpent)",
-                     "[AttrCudaWin32.ProcessPinNative5]::PrivilegeNames([Func[bool]]$pinBudgetSpent)"):
+        for call in ("[AttrCudaWin32.ProcessPinNative6]::UserSid([Func[bool]]$pinBudgetSpent)", "[AttrCudaWin32.ProcessPinNative6]::AdminMember([Func[bool]]$pinBudgetSpent)",
+                     "[AttrCudaWin32.ProcessPinNative6]::PrivilegeNames([Func[bool]]$pinBudgetSpent)"):
             self.assertIn(call, code)
 
     def test_pin_r11_pass17_a1_every_token_helper_native_call_follows_a_spent_check(self) -> None:
@@ -6642,6 +6642,40 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                  "IntPtr me = new IntPtr(-1);", "if (spent()) { return IntPtr.Zero; }", "if (!OpenProcessToken(me, 8u, out t)) { return IntPtr.Zero; }"]
         self.assertEqual(self._bounded_native_call_violations(fixed), ([], 1), "control: a call right after the check with plain arguments passes")
 
+    def test_r12_pass18_a3_timing_sweep_the_venue_job_query_never_starts_past_the_bound(self) -> None:
+        """r12 (adversary pass 18 A3 = A1 sibling VenueChain.psm1 :2646 :2718): Wait-VenueBoundedJobEmpty read its clock in PowerShell and then called Active, which queried the job with no
+        check of its own, so a guard read at 99.8 ms let the query start at 100.2 ms. Sweep (fake clock, no sleep): the guard read g in {0, 50, 99.8} and the next read s (the one Active
+        makes, right before QueryInformationJobObject) from 0 to 200 ms in 5 ms steps against a 100 ms bound, on an empty real job whose query is hooked to count. A query starts iff
+        s < 100, and the wait confirms iff s < 100. The hook wraps the extern call itself, so the sweep runs unchanged on the code before the fix (which queries at every point)."""
+        venue = ROOT / "tools" / "profiling" / "dual-venue" / "VenueChain.psm1"
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{str(venue).replace(chr(39), chr(39) * 2)}' -Force -DisableNameChecking -PassThru\n"
+            "$src = & $m { $script:VenueBoundedJobSource }\n"
+            "$call = 'if (!QueryInformationJobObject(job, 1, out a,'\n"
+            "$create = 'public static IntPtr Create()'\n"
+            "if (-not $src.Contains($call) -or -not $src.Contains($create)) { throw 'SEAM_ANCHOR_MISSING' }\n"
+            "$hook = 'public static Func<long> Hook; static bool HookedQuery(IntPtr job, int c, out Accounting a, int l, IntPtr r) { if (Hook != null) { Hook(); } return QueryInformationJobObject(job, c, out a, l, r); } '\n"
+            "Add-Type -TypeDefinition $src.Replace($call, 'if (!HookedQuery(job, 1, out a,').Replace($create, $hook + $create)\n"
+            "$type = ([regex]::Match($src, 'public static class (\\w+)')).Groups[1].Value -as [type]\n"
+            "$global:q = 0; $type::Hook = [Func[long]]{ $global:q++; 0 }\n"
+            "$job = $type::Create(); $rows = [Collections.Generic.List[object]]::new()\n"
+            "foreach ($g in 0.0, 50.0, 99.8) { for ($s = 0.0; $s -le 200.0; $s += 5.0) {\n"
+            "  $global:q = 0; $global:n = 0; $global:g = $g; $global:s = $s\n"
+            "  $clock = { $global:n++; if ($global:n -eq 1) { $global:g } else { $global:s } }\n"
+            "  $r = & $m { param($j, $c) Wait-VenueBoundedJobEmpty -Job $j -Clock $c -BoundMs 100 } $job $clock\n"
+            "  $rows.Add(@($g, $s, $global:q, [bool]$r)) } }\n"
+            "$type::Close($job)\n"
+            "ConvertTo-Json -Compress -Depth 4 -InputObject @($rows)\n")
+        p = run_pwsh(["-Command", script], timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        rows = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(rows), 3 * 41, f"every sweep point ran: {len(rows)}")
+        late = [r for r in rows if r[1] >= 100.0 and r[2] != 0]
+        self.assertEqual(late, [], "a job query started with the clock at or past the 100 ms bound (g, s, queries, confirmed)")
+        wrong = [r for r in rows if (r[2] == 1) != (r[1] < 100.0) or r[3] != (r[1] < 100.0)]
+        self.assertEqual(wrong, [], "in time (s < 100) one query runs and the empty job confirms; at or past the bound none runs and nothing is confirmed")
+
     def test_r12_pass18_a2_a_native_type_name_never_carries_two_definitions(self) -> None:
         """r12 (adversary pass 18 A2 on 93df437d, introduced, major; siblings AttrCudaArtifacts.psm1 :5421 :5435 :5437 :5442, VenueChain.psm1 :2704): bfeb6c69 and 93df437d changed the
         ProcessPinNative5 definition (token natives, then AdminMember's second check) and kept its name. Initialize returns once a type of that name is loaded, so a host that loaded the
@@ -6726,7 +6760,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         got = self.snapshot_and_wait(
             "$self = [int64]$PID; $ticks = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks\n"
             "$p = Open-AttrCudaProcessBaselinePins -Baseline @{ $self = [int64[]]@($ticks) } -Elevated $false\n"
-            "$t5 = 'AttrCudaWin32.ProcessPinNative5' -as [type]; $o = [ordered]@{ pin = ($null -ne $t5); pinned = $p.census['pinned'] + $p.census['mismatch'] }\n"
+            "$t5 = 'AttrCudaWin32.ProcessPinNative6' -as [type]; $o = [ordered]@{ pin = ($null -ne $t5); pinned = $p.census['pinned'] + $p.census['mismatch'] }\n"
             "if ($null -ne $t5) { $e = 0\n"
             "  $o['openNull'] = @(($null -eq $t5::Open([int]$PID, $null, [ref]$e)), $e)\n"
             "  $global:c = 0; $e = 0; $o['openSpent'] = @(($null -eq $t5::Open([int]$PID, [Func[bool]]{ $global:c++; $true }, [ref]$e)), $e, $global:c)\n"
@@ -6759,10 +6793,10 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             body = body[:body.index("'}',")]
             self.assertLess(body.index("spent()"), body.index(call), f"{start}: the bound is read inside C#, right before {call}")
         opener = text[text.index("function Open-AttrCudaProcessBaselinePins"):text.index("function Close-AttrCudaProcessBaselinePins")]
-        self.assertIn("[AttrCudaWin32.ProcessPinNative5]::Open([int]$Id, [Func[bool]]$pinBudgetSpent, [ref]$err)", opener)
-        self.assertIn("[AttrCudaWin32.ProcessPinNative5]::CreationFileTime($pinH, [Func[bool]]$pinBudgetSpent, [ref]$ft, [ref]$ftErr)", opener)
-        self.assertIn("[AttrCudaWin32.ProcessPinNative5]::Open($pinPid, $SpentCheck, [ref]$e)", opener)
-        self.assertIn("[AttrCudaWin32.ProcessPinNative5]::Probe($pinH, $SpentCheck)", opener)
+        self.assertIn("[AttrCudaWin32.ProcessPinNative6]::Open([int]$Id, [Func[bool]]$pinBudgetSpent, [ref]$err)", opener)
+        self.assertIn("[AttrCudaWin32.ProcessPinNative6]::CreationFileTime($pinH, [Func[bool]]$pinBudgetSpent, [ref]$ft, [ref]$ftErr)", opener)
+        self.assertIn("[AttrCudaWin32.ProcessPinNative6]::Open($pinPid, $SpentCheck, [ref]$e)", opener)
+        self.assertIn("[AttrCudaWin32.ProcessPinNative6]::Probe($pinH, $SpentCheck)", opener)
         judge = text[text.index("function Test-AttrCudaBaselinePin"):]
         self.assertIn("& $probe $spentCheck", judge)
         self.assertIn("& $reopen $spentCheck", judge)
