@@ -1685,3 +1685,116 @@ TEST( PlaybackAvSyncPolicy, R4P10A2_TheConsumerReMeasuresOnlyAnAudibleUsableCloc
     AV_CHECK( !c.resyncStillWanted( Cause::AudioBehind, failed, 12, 1480.0, fps ), "a failed or stalled sink is no clock" );
     AV_CHECK( !c.resyncStillWanted( Cause::Ineffective, failed, 12, 1480.0, fps ), "for every drift cause" );
 }
+
+namespace
+{
+/* Three catch-ups that never land (the picture stays on frame 0 at 25 fps, anchor frame 0 at 1000 ms): each tick at \a *t asks
+ * for one, each present 200 ms later times its settle out. Returns the third present's decision (an Ineffective resync). */
+Decision escalateToIneffective( Controller &c, const Eligibility &e, double *t )
+{
+    Decision asked;
+    for( int i = 0; i < playback_av_sync::kMaxIneffectiveCatchUps; ++i )
+    {
+        const Decision tick = c.onTick( e, 0.0, *t, 25.0 );
+        AV_CHECK( tick.action == Action::CatchUpVideo, "catch-up " + fmt( i ) + " at " + fmt( *t ) );
+        c.takeCatchUpFrames();
+        c.noteCatchUpApplied( 2.5, *t );
+        *t += 200.0;
+        asked = c.onPresent( e, 0, 0.0, *t, 25.0 );
+    }
+    return asked;
+}
+}
+
+/* R5G7a (r5, Grok CoS G7 on 0608c720, comment 7439817648): a withdrawn resync books no rate limit. Three catch-ups that never land
+ * escalate to an Ineffective resync at 1700 ms; the consumer withdraws it (its re-measured drift no longer called for it: no
+ * anchor). At 2300 ms the drift is still >= T with the count still at 3, inside 4 s of the withdrawn request: the resync must
+ * still come (it used to be refused by m_lastIneffectiveMs and m_lastResyncMs booked for a resync that never happened). The
+ * control: an APPLIED Ineffective resync (re-anchored at the consumer) still holds the 4 s limit. */
+TEST( PlaybackAvSyncPolicy, R5G7a_AWithdrawnIneffectiveResyncBooksNoRateLimit )
+{
+    const Eligibility e = allEligible();
+    Controller c;
+    c.anchor( 0, 1000.0 );
+    double t = 1100.0;
+    const Decision asked = escalateToIneffective( c, e, &t );
+    AV_CHECK( asked.action == Action::ResyncAudio && asked.cause == Cause::Ineffective, "asked at " + fmt( t ) );
+    AV_CHECK( c.ineffectiveCount() >= playback_av_sync::kMaxIneffectiveCatchUps, "the count stands" );
+    // withdrawn at the consumer: no anchor; the next present (the request cleared, nothing pending) measures afresh
+    const Decision again = c.onPresent( e, 0, 0.0, t + 600.0, 25.0 );
+    AV_CHECK( again.driftMs >= again.thresholdMs && again.thresholdMs > 0.0, "drift=" + fmt( again.driftMs ) );
+    AV_CHECK( again.action == Action::ResyncAudio && again.cause == Cause::Ineffective,
+              "the withdrawn request booked the limits: action=" + std::string( playback_av_sync::actionName( again.action ) ) );
+    // the control: applied (anchored at its present), then escalated again inside 4 s: refused, the count restarts
+    Controller applied;
+    applied.anchor( 0, 1000.0 );
+    double ta = 1100.0;
+    AV_CHECK( escalateToIneffective( applied, e, &ta ).action == Action::ResyncAudio, "the control asks" );
+    applied.anchor( 0, ta );
+    ta += 100.0;
+    const Decision refused = escalateToIneffective( applied, e, &ta );
+    AV_CHECK( refused.action == Action::None && applied.ineffectiveCount() == 0, "an applied Ineffective resync holds the 4 s limit" );
+}
+
+/* R5G7b (r5, Grok CoS G7 adversarial row): three AudioBehind resyncs asked in 2 s (1100, 1700, 2300 ms; anchor frame 50 at
+ * 1000 ms, 25 fps, each drift -300 ms) are all withdrawn at the consumer. A Loop wrap shows frame 3 at 2400 ms: the Lap repair
+ * must not be Suppressed by a storm ring and a 500 ms interval booked for resyncs that never happened. The control: three
+ * APPLIED resyncs still suppress it. */
+TEST( PlaybackAvSyncPolicy, R5G7b_WithdrawnResyncsLeaveTheLapRepairUnsuppressed )
+{
+    const double fps = 25.0;
+    const Eligibility e = allEligible();
+    const double at[3] = { 1100.0, 1700.0, 2300.0 };
+    const int shown[3] = { 60, 75, 90 };
+    Controller c;
+    c.anchor( 50, 1000.0 );
+    for( int i = 0; i < 3; ++i )
+    {
+        const Decision d = c.onPresent( e, shown[i], shown[i], at[i], fps );
+        AV_CHECK( d.action == Action::ResyncAudio && d.cause == Cause::AudioBehind, "asked " + fmt( i ) + " drift=" + fmt( d.driftMs ) );
+    }
+    const Decision lap = c.onPresent( e, 3, 3.0, 2400.0, fps );
+    AV_CHECK( lap.cause == Cause::Lap && lap.action == Action::ResyncAudio,
+              "the lap repair: action=" + std::string( playback_av_sync::actionName( lap.action ) ) );
+    // the control: the same three applied (each re-anchored at its present) still suppress a lap 100 ms after the third
+    Controller applied;
+    applied.anchor( 50, 1000.0 );
+    const int appliedShown[3] = { 60, 90, 120 };
+    for( int i = 0; i < 3; ++i )
+    {
+        const Decision d = applied.onPresent( e, appliedShown[i], appliedShown[i], at[i], fps );
+        AV_CHECK( d.action == Action::ResyncAudio, "applied " + fmt( i ) + " drift=" + fmt( d.driftMs ) );
+        applied.anchor( appliedShown[i], at[i] );
+    }
+    AV_CHECK( applied.onPresent( e, 3, 3.0, 2400.0, fps ).action == Action::Suppressed, "applied resyncs still rate limit" );
+    // MainWindow logs action=resync_audio where it is applied (the consumer), and a withdrawn or memo-refused one as suppressed
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    const QString check = bodyBetween( source, QStringLiteral( "void MainWindow::runAvSyncPresentCheck(" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( check.contains( QStringLiteral( "if( avSync.action != playback_av_sync::Action::ResyncAudio ) noteAvSyncAction( avSync, displayFrame, nowMs, 0.0 );" ) ),
+              "no resync line at the request" );
+    AV_CHECK( source.contains( QStringLiteral( "if( avSyncResync ) noteAvSyncAction( m_avSyncResyncDecision, static_cast<int>( displayFrame ), syncAnchorMs, 0.0 );" ) ),
+              "the resync line where it is applied" );
+    AV_CHECK( source.count( QStringLiteral( "noteAvSyncResyncRefused( static_cast<int>( displayFrame ), syncNow * 1000.0 );" ) ) == 2,
+              "a memo-refused and a withdrawn resync log as suppressed" );
+}
+
+/* R5P12A1 (r5, adversary pass 12 A1 on 0608c720): the smoke end settles the awaited resyncs only when the bounded session barrier
+ * passed (a timed-out barrier leaves them unsettled: reported, never booked late), and the GUI's outcome and landed-sync reads
+ * wait at most kReportWaitMs on a report mutex a descheduled audio worker may hold (unread: Pending / no landed sync). */
+TEST( PlaybackAvSyncPolicy, R5P12A1_ATimedOutBarrierLeavesTheAwaitedResyncsUnsettled )
+{
+    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
+    const QString barrier = bodyBetween( audio, QStringLiteral( "bool AudioPlayback::syncBarrier()" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( barrier.contains( QStringLiteral( "return m_session.barrier();" ) ), "the barrier's result is returned" );
+    const QString outcome = bodyBetween( audio, QStringLiteral( "AudioPlayback::syncOutcome( quint64 ticket ) const" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( outcome.contains( QStringLiteral( "if( !m_reportMutex.tryLock( kReportWaitMs ) ) return playback_audio_start::SyncOutcomeLog::Outcome::Pending;" ) ),
+              "a bounded outcome read" );
+    const QString landed = bodyBetween( audio, QStringLiteral( "AudioPlayback::LandedSync AudioPlayback::landedSync() const" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( landed.contains( QStringLiteral( "if( !m_reportMutex.tryLock( kReportWaitMs ) ) return LandedSync();" ) ), "a bounded landed-sync read" );
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    AV_CHECK( source.contains( QStringLiteral( "const bool avSyncBarrierPassed = m_avSyncResyncAwaitTickets.empty() || !m_pAudioPlayback || m_pAudioPlayback->syncBarrier();" ) ),
+              "the barrier's result is kept" );
+    const int smokeAt = source.indexOf( QStringLiteral( "\"playback_smoke.av_sync enabled=%1" ) );
+    const int settleAt = source.lastIndexOf( QStringLiteral( "if( avSyncBarrierPassed ) settleAvSyncResyncAwait();" ), smokeAt );
+    AV_CHECK( settleAt > 0 && smokeAt - settleAt < 300, "settled only past the barrier" );
+}

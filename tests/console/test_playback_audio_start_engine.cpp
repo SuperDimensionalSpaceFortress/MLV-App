@@ -1027,6 +1027,53 @@ TEST(PlaybackAudioStartEngine, R4P9A1_ADrainedTrackIsNoLag)
     ASSERT_NEAR(0.0, longEngine.sync(0, longTrack.clock).contentLagMs, 1e-9);
 }
 
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r5, adversary pass 12 A2 on 0608c720: the same 85.3125 ms track opened on time at 1000 ms, but the
+// lag probe runs 41 ms after the open: the ring is empty (served equals processed) while the tail still sits in the host buffer
+// and is audible. That tail is a usable clock until the audible content ends (the end bound, Eligibility::audioEndMs, stands the
+// check down after it): the probe falls back to the clock reads around the open (an on-time open: no lag), never NaN, so a drift
+// of 71 ms at 1071 ms is still corrected. The pass 9 A1 control (probe 200 ms later) still invents no lag from the drain.
+TEST(PlaybackAudioStartEngine, R5P12A2_ATailStillInTheHostBufferIsAClock)
+{
+    struct HostBufferTail : public SimulatedSink
+    {
+        double endMs = 85.3125;
+        double probeDelayMs = 41.0;
+        double openedContentMs = 0.0;
+        bool drained = false;
+        double contentEndMs() override { return endMs; }
+        void handOver( double contentMs ) override
+        {
+            openedContentMs = contentMs;
+            SimulatedSink::handOver( contentMs );
+        }
+        double contentServedSinceOpenMs() override
+        {
+            if( !drained )
+            {
+                drained = true;
+                advance( probeDelayMs );   // the device took the whole tail into its host buffer meanwhile
+            }
+            const double left = endMs - openedContentMs;
+            return left > 0.0 ? left : 0.0;
+        }
+        double servedMs() override { return drained ? SimulatedSink::processedMs() : SimulatedSink::servedMs(); }
+    };
+    for( const double delayMs : { 41.0, 200.0 } )
+    {
+        HostBufferTail sink;
+        sink.probeDelayMs = delayMs;
+        StartEngine engine(sink);
+        engine.setFps(25.0);
+        engine.prepare();
+        sink.advance(1000.0 - sink.clock);
+        const StartReport report = engine.sync(0, sink.clock);
+        ASSERT_TRUE(report.handedOver);
+        ASSERT_TRUE(sink.drained);
+        ASSERT_TRUE(std::isfinite(report.contentLagMs));   // the tail in the host buffer is a clock (pass 12 A2)
+        ASSERT_TRUE(std::fabs(report.contentLagMs) <= 2.0);   // and the drain invents no lag (pass 9 A1)
+    }
+}
+
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 fix iteration 1, adversary pass 10 A3 on 652ebb4e: a short track whose remaining content the gate
 // served into the ring at the open, all of it still queued when the probe runs (served well past processed). The track is not
 // drained: what is queued still plays, and its lag is measured (0 for an on-time open), not NaN.
