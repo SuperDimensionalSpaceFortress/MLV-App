@@ -533,7 +533,9 @@ function Resolve-VenueFileSystemPath {
     .SYNOPSIS
     r7 (adversary c329548b A6): the full FILE SYSTEM path a PowerShell path names (relative to the caller's PowerShell location, provider-qualified FileSystem:: spellings
     included), or '' when it names another provider's item (Env:TEMP answers the provider-internal text TEMP, which a .NET call reads as a file in the PROCESS directory),
-    cannot be resolved, or is not fully qualified. The one rule Invoke-VenueChain.ps1 and Invoke-VenueLeaseBatch.ps1 resolve their output folders and -ChainLog by.
+    cannot be resolved, or is not fully qualified. The one rule the venue chain and the lease batch (both named in the file header) resolve their output folders and
+    -ChainLog by. r8: this help block names neither script file, because the consumer exit-code scan (test_playback_evidence_completeness.py) does not strip a
+    block comment and would read this module, which launches nothing, as an unclassified consumer of the chain.
     #>
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
     $prov = $null; $drv = $null
