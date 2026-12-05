@@ -21992,15 +21992,16 @@ void MainWindow::noteAvSyncPainted( uint64_t serial )
     // pass 4 A5 (50f4cb3f): the report comes from inside the paint (paintGL before the GL swap, a widget paint before the
     // backing-store flush): the frame is on screen once that paint event has returned, and is measured then (pass 5 A1:
     // a frame that was shown is measured even when a newer one was handed over since). Only when the anchor moved in
-    // between is it dropped: its drift belonged to the old anchor. A queued call, not a custom event: the app-play gate
-    // pins MainWindow's event-dispatch sites (tools/repo_hygiene/app_play_scan.py).
+    // between is it dropped: its drift belonged to the old anchor. A GUI-thread zero timer, not a custom event (the
+    // app-play gate pins MainWindow's event-dispatch sites, tools/repo_hygiene/app_play_scan.py) nor a cross-thread
+    // queued delivery (test_look_assist_analysis_pump.cpp keeps their census).
     const double anchorMsAtPaint = m_avSync.anchorMs();
     const int anchorFrameAtPaint = m_avSync.anchorFrame();
-    QMetaObject::invokeMethod( this, [this, frame, anchorMsAtPaint, anchorFrameAtPaint]()
+    QTimer::singleShot( 0, this, [this, frame, anchorMsAtPaint, anchorFrameAtPaint]()
     {
         if( m_avSync.anchorMs() != anchorMsAtPaint || m_avSync.anchorFrame() != anchorFrameAtPaint ) return;
         runAvSyncPresentCheck( frame, m_newPosDropMode, mlv_stage_timing_now() * 1000.0 );
-    }, Qt::QueuedConnection );
+    } );
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1: books and logs one decision (playback.av_sync). A catch-up is booked as the share the

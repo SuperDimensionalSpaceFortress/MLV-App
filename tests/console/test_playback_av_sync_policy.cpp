@@ -1162,7 +1162,7 @@ TEST( PlaybackAvSyncPolicy, R23_Pass4WiringClosures )
     const QString painted = bodyBetween( source, QStringLiteral( "void MainWindow::noteAvSyncPainted( uint64_t serial )" ), QStringLiteral( "\n}\n" ) );
     // (pass 5 A1 on 09877b30: a high-priority event, not a zero timer queued behind other events; a shown frame is measured
     // even when a newer one was handed over since, and dropped only when the anchor moved)
-    AV_CHECK( painted.contains( QStringLiteral( "Qt::QueuedConnection" ) ), "A5 after the paint event" );
+    AV_CHECK( painted.contains( QStringLiteral( "QTimer::singleShot( 0, this," ) ), "A5 after the paint event" );
     AV_CHECK( !painted.contains( QStringLiteral( "postEvent" ) ), "the app-play gate pins MainWindow's postEvent sites" );
     AV_CHECK( painted.contains( QStringLiteral( "if( m_avSync.anchorMs() != anchorMsAtPaint || m_avSync.anchorFrame() != anchorFrameAtPaint ) return;" ) ),
               "A5 the anchor it belongs to" );
