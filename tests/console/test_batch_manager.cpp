@@ -957,6 +957,8 @@ TEST(BatchManager, ClipFoldersThatMeetThroughALinkAreOneFolder)
     ASSERT_TRUE(QDir().mkpath( outA + QStringLiteral("/clip") ));
     ASSERT_TRUE(QDir().mkpath( outA + QStringLiteral("/elsewhere") ));
     ASSERT_TRUE(QDir().mkpath( outC ));
+    /* r11: the link's parent must exist, or no link is made (r10's GREEN failed here, so its RED proved nothing) */
+    ASSERT_TRUE(QDir().mkpath( outB ));
     const FolderLink joined( outB + QStringLiteral("/clip"), outA + QStringLiteral("/clip") );
     ASSERT_TRUE(joined.made);
     ASSERT_TRUE(!bothAccepted( outA, outB ));
