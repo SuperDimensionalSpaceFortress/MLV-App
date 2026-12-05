@@ -281,8 +281,10 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [double]$Sec) 
         # runs the read only while the cap has not passed: a worker launched past the deadline by a pause after the check below starts no share I/O at all.
         # r3 fix iteration 2 (adversary A1 on 78f0d7b8): the refusal carries a per-call nonce and is matched by EXACT equality below, so a read error whose text
         # merely contains the token (a path, a share name) is never taken for the gate's refusal.
-        $gateRefusal = "VENUE_READ_NOT_STARTED $([guid]::NewGuid().ToString('N')) the cap had passed when the worker started; nothing was read"
-        [void]$ps.AddScript('param($gateClock, $gateEndSec, $gateText, $body, [object[]]$bodyArgs) if ($gateClock.Elapsed.TotalSeconds -ge $gateEndSec) { throw $gateText }; & ([scriptblock]::Create($body)) @bodyArgs')
+        # r5 (adversary A2 on 0a9653bf): the gate keeps the parent's own floor (under 1 s of the cap left, no read starts), not only "the cap has passed": a worker
+        # the parent's pause delayed to 0.2 s before the deadline started a read the parent itself would never have launched
+        $gateRefusal = "VENUE_READ_NOT_STARTED $([guid]::NewGuid().ToString('N')) less than 1 s of the cap was left when the worker started; nothing was read"
+        [void]$ps.AddScript('param($gateClock, $gateEndSec, $gateText, $body, [object[]]$bodyArgs) if (($gateEndSec - $gateClock.Elapsed.TotalSeconds) -lt 1.0) { throw $gateText }; & ([scriptblock]::Create($body)) @bodyArgs')
         [void]$ps.AddArgument($script:Sw); [void]$ps.AddArgument([double]$script:BudgetSec); [void]$ps.AddArgument($gateRefusal); [void]$ps.AddArgument($Script.ToString()); [void]$ps.AddArgument([object[]]@($ArgList))
     } else {
         [void]$ps.AddScript($Script.ToString())
@@ -519,15 +521,18 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
     $exitLabel = $(if ($killed) { 'killed-at-cap' } elseif ($timedOut -and $p.HasExited) { "exit-seen-past-cap (code $($p.ExitCode), not acted on)" } elseif ($timedOut) { 'still-running-at-cap (kill not confirmed)' } else { $p.ExitCode })
     if ($killError) { $exitLabel = "$exitLabel (the tree kill reported: $killError; a descendant may outlive it)" }
     $logPath = Join-Path $script:WorkDir "$Label.log"
-    try { [IO.File]::WriteAllText((Join-Path $script:WorkDir "$Label.log"), "exit=$exitLabel`n$out$(if ($err) { "`n--- stderr ---`n$err" })") } catch { }
+    # r5 (adversary A5 on 0a9653bf, sibling :522): a failed write is never silent, and the result only names what THIS write left in the log
+    $logError = ''
+    try { [IO.File]::WriteAllText($logPath, "exit=$exitLabel`n$out$(if ($err) { "`n--- stderr ---`n$err" })") } catch { $logError = ([string]$_.Exception.Message -replace '\s+', ' ').Trim() }
     if (-not $timedOut -and (Get-NightlyLeftSec) -le 0.0) {
-        # the write stalled past the cap: the exit was not delivered in time, so it is typed past the cap and the log is rewritten to say so
-        $timedOut = $true; $exitLabel = "exit-seen-past-cap (code $($p.ExitCode), not acted on)"
-        # r4 fix iteration 1 (adversary A7 on 45bbdb76): a rewrite that fails (a reader holding the log) is never silent: the returned label names the log that
-        # still holds the in-time label, so the outcome and the evidence never disagree unannounced
-        try { [IO.File]::WriteAllText($logPath, "exit=$exitLabel`n$out$(if ($err) { "`n--- stderr ---`n$err" })") }
-        catch { $exitLabel = "$exitLabel; the log $logPath could not be rewritten and still names the exit as seen in time ($(([string]$_.Exception.Message -replace '\s+', ' ').Trim()))" }
-    }
+        # the write stalled past the cap: the exit was not delivered in time, so it is typed past the cap.
+        # r5 (adversary A5 on 0a9653bf, siblings :528/:531): the log is NOT written a second time. A second synchronous write once the deadline was observed is one
+        # more unbounded stage operation the cap no longer covers (an SMB -BuildRoot can stall it). The result says what the log holds instead: the exit this
+        # write recorded (it is not acted on), or that the write failed, never a label this call did not write (r4 it1 A7 claimed an in-time label after a
+        # failed first write, when the log held only older text).
+        $timedOut = $true
+        $exitLabel = "exit-seen-past-cap (code $($p.ExitCode), not acted on)" + $(if ($logError) { "; the log $logPath could not be written ($logError)" } else { "; the log $logPath was written before the cap was seen to pass and names exit=$($p.ExitCode), which is not acted on" })
+    } elseif ($timedOut -and $logError) { $exitLabel = "$exitLabel; the log $logPath could not be written ($logError)" }
     [pscustomobject]@{ label = $Label; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; killed = $killed; capState = $(if ($timedOut) { $exitLabel } else { '' }); started = $true; out = $out; err = $err }
 }
 
@@ -674,7 +679,9 @@ New-Item -ItemType Directory -Force -Path $script:WorkDir | Out-Null
 Say "work dir $($script:WorkDir); venue $Venue share $share; sha $commit; night $nightKey"
 $smokeOut = Join-Path $script:WorkDir 'smoke'
 $g = Invoke-Child 'smoke-runner-gen' $SmokeGen @('-SourceCommit', $commit, '-OutDir', $smokeOut, '-AgentRoot', $agentRoot)
-if ($g.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' 'the smoke-runner generator outlived the cap' }
+# r5 (adversary A6 on 0a9653bf, siblings :851/:956): every generator's cap exit carries Invoke-Child's capState, so a kill error (a descendant that may outlive
+# the tree kill) or a log that could not be written reaches the typed result and the receipt, as the um-run and assembler exits already do
+if ($g.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the smoke-runner generator outlived the cap ($($g.capState)) (see $($script:WorkDir)\smoke-runner-gen.log)" }
 $sm = [regex]::Match($g.out, '(?m)^RESULT=SMOKE_RUNNER_STAGE_JOB_EMITTED .*CACHE_DIR_NAME=(smoke-runner-[0-9a-f]{16}) JOB=(.+?\.job\.ps1)\s*$')
 if ($g.exit -ne 0 -or -not $sm.Success) { Stop-Nightly 'SMOKE_RUNNER_STAGE_FAILED' "the smoke-runner generator exit $($g.exit) printed no CACHE_DIR_NAME (see $($script:WorkDir)\smoke-runner-gen.log)" }
 $runnerDirName = $sm.Groups[1].Value
@@ -848,7 +855,7 @@ if ($buildInCache) {
     } else {
         $dllOut = Join-Path $script:WorkDir 'dllpair'
         $gen = Invoke-Child 'dllpair-gen' $DllGen ($dllGenArgs + @('-OutDir', $dllOut))
-        if ($gen.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' 'the DLL-pair generator outlived the cap' }
+        if ($gen.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the DLL-pair generator outlived the cap ($($gen.capState)) (see $($script:WorkDir)\dllpair-gen.log)" }
         $dllJob = Join-Path $dllOut "$dllId.job.ps1"; $dllZip = Join-Path $dllOut "$dllId-source.zip"
         if ($gen.exit -ne 0 -or -not (Test-Path -LiteralPath $dllJob -PathType Leaf) -or -not (Test-Path -LiteralPath $dllZip -PathType Leaf)) { Stop-Nightly 'DLLPAIR_FAILED' "the DLL-pair generator exit $($gen.exit) did not emit $dllId.job.ps1 + -source.zip (see $($script:WorkDir)\dllpair-gen.log)" }
         $u = Invoke-UmRun 'dllpair' $dllJob @($dllZip) $dllId $dllShare 3600 'DLLPAIR_FAILED' -LaterHarvest
@@ -953,7 +960,7 @@ if ($buildInCache) {
         $sgArgs = @('-SourceCommit', $commit, '-BuildDir', $buildDir, '-OutDir', $stageOut, '-AgentRoot', $agentRoot)
         if ($suffix) { $sgArgs += @('-JobIdSuffix', $suffix) }
         $sg = Invoke-Child "stage-gen-$attempt" $StageGen $sgArgs
-        if ($sg.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' 'the stage generator outlived the cap' }
+        if ($sg.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the stage generator outlived the cap ($($sg.capState)) (see $($script:WorkDir)\stage-gen-$attempt.log)" }
         $stageJob = Join-Path $stageOut "$stageId.job.ps1"
         if ($sg.exit -ne 0 -or -not (Test-Path -LiteralPath $stageJob -PathType Leaf)) { Stop-Nightly 'STAGE_FAILED' "the stage generator exit $($sg.exit) did not emit $stageId.job.ps1 (see $($script:WorkDir)\stage-gen-$attempt.log)" }
         $sides = @($names.packageZipName, $names.exeName, $names.reconName, $names.buildManifestName | ForEach-Object { Join-Path $buildDir $_ })
