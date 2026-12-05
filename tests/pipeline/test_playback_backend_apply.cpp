@@ -1864,6 +1864,22 @@ TEST(PlaybackBackendApply, AnExplicitBareNameAndTheDefaultDllNeverShareTheLoader
     }
 }
 
+// PLAYBACK-BACKEND-SETTING-UI-1 r17 (adversary 62bcf2f0:A3 = aa73021f:A4): MLVAPP_GPU_PLAYBACK_RECON_DLL set to the default's own
+// key text, "<application directory>\igpu_recon_cuda.dll", was read as an explicit path: the probe's explicit loader refused it
+// and cached that miss under the default's key, which export (it ignores the playback-only override) then reused before the
+// genuine DLL beside the executable could load. That text now names the default: the install check is the application
+// directory's (0 beside the test binary), not an explicit path's -1.
+TEST(PlaybackBackendApply, AnExplicitDllSpelledAsTheDefaultsKeyIsTheDefault)
+{
+    Scope scope;
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", QByteArrayLiteral("<application directory>\\igpu_recon_cuda.dll"));
+    ASSERT_EQ(0, llrpGpuPlaybackReconBackendInstalled());
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", QByteArrayLiteral("C:\\no-such-dir\\igpu_recon_cuda.dll"));
+    ASSERT_EQ(-1, llrpGpuPlaybackReconBackendInstalled());   // a real explicit path is still the user's choice
+    qunsetenv("MLVAPP_GPU_PLAYBACK_RECON_DLL");
+    ASSERT_EQ(0, llrpGpuPlaybackReconBackendInstalled());
+}
+
 // r2: a real external override (no GUI-managed marker) is still the user's request: unmanaged, untouched, never probed.
 TEST(PlaybackBackendApply, AnUnmarkedBackendNameIsStillAnExternalOverride)
 {

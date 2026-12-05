@@ -1331,7 +1331,7 @@ static const char * llrawproc_gpu_recon_backend_dll_env(int prefer_playback_dll)
         if(!dll_path || !*dll_path) dll_path = getenv("MLVAPP_GPU_RECON_DLL");
     }
 
-    return (dll_path && *dll_path) ? dll_path : NULL;
+    return (dll_path && *dll_path && strcmp(dll_path, g_llrawproc_gpu_recon_default_dll) != 0) ? dll_path : NULL;   /* r17 (62bcf2f0:A3): the default's own key text names the default, never a second explicit entry under that key */
 }
 
 static const char * llrawproc_gpu_recon_backend_dll_path(int prefer_playback_dll)
