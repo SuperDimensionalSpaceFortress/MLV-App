@@ -193,7 +193,10 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
  * stays: a file another process makes equal in every one of these (bytes, link count, size, mode, owner, both times to
  * the volume's resolution) and puts under the partial's or the final's name in that moment, on a drive that numbers
  * each name or has no hard links; on a volume that keeps times coarsely (FAT: 2 s modification time; Linux vfat keeps the
- * change time as the creation time, 10 ms) that is a window of that size, not of a second. */
+ * change time as the creation time, 10 ms) that is a window of that size, not of a second. r10 (Grok G8): that window is
+ * closed for a new final: where the held file's times are not proven for its volume (dngFileTimesProven), the commit
+ * writes a per-writer token into the partial and only a final that ends in it is this file
+ * (dngPublishedFinalProofOutcome); the put-back of a final kept aside writes none and proves nothing but the number. */
 int dngPublishedFinalOutcome(int number_same, int bytes_same, int attrs_same, int source_same);
 /* DNG-PUBLISH-RACE-HARDEN-1 r9 (HUB RULING 2026-12-04T18:14:28Z, G5): the time part of `attrs_same` above, any host.
  * a_* are the held file's modification and change times (seconds and nanoseconds), b_* the final's; `nsec_known` is 1

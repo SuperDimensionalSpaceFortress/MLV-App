@@ -3206,19 +3206,21 @@ int dngFileTimesSame(long long a_mtime_sec, long long a_mtime_nsec, long long a_
     return 1;
 }
 
-/* r10 RED: the r9 behaviour, lifted out unchanged: the build-time switch decides, and no per-writer proof exists */
+/* r10 (Grok G8, hub ACK 7429209284): the rules (dng.h), compiled on every host. Before r10 the build-time switch
+ * DNG_ST_NSEC_KNOWN decided whether equal times proved one file, so a Linux build on vfat (nanoseconds 0) or exFAT (10 ms)
+ * took a same-bytes foreign file written in that window for this writer's file on the rename path. */
 int dngFileTimesProven(int nsec_known, long long mtime_nsec, long long ctime_nsec)
 {
-    (void)mtime_nsec;
-    (void)ctime_nsec;
-    return nsec_known;
+    if(!nsec_known) return 0;
+    return mtime_nsec % 1000000LL != 0 && ctime_nsec % 1000000LL != 0;
 }
 
 int dngPublishedFinalProofOutcome(int number_same, int bytes_same, int attrs_same, int source_same, int times_proven,
                                   int token_same)
 {
-    (void)times_proven;
-    (void)token_same;
+    if(token_same == 0) return 2;         /* the final does not end in this writer's token */
+    if(number_same == 1) return 0;
+    if(times_proven != 1 && token_same != 1) return 2; /* coarse times prove nothing without the token */
     return dngPublishedFinalOutcome(number_same, bytes_same, attrs_same, source_same);
 }
 
@@ -3775,6 +3777,101 @@ static long long dng_read_at(int fd, unsigned char * data, size_t size, long lon
     return (long long)done;
 }
 
+/* r10 (Grok G8, hub ACK 7429209284): the per-writer proof for a publication by name on a volume whose times do not
+ * tell two files apart (dngFileTimesProven 0: vfat, exFAT, HFS+, a build that reads only seconds). A random token is
+ * written at the end of the held partial before the link or the no-replace rename, the final's name is asked for it,
+ * and the token is truncated off again. Another process's file with this writer's bytes does not end in it. */
+#define DNG_WRITER_TOKEN_BYTES 16
+static volatile unsigned long dng_writer_token_counter = 0;
+
+/* 1 when the held file's times are proven for its volume (dngFileTimesProven), 0 when not or unreadable */
+static int dng_fd_times_proven(int fd)
+{
+    struct stat st;
+    if(fd < 0 || fstat(fd, &st) != 0) return 0;
+    return dngFileTimesProven(DNG_ST_NSEC_KNOWN, DNG_ST_MTIME_NSEC(st), DNG_ST_CTIME_NSEC(st));
+}
+
+/* fills `token` from /dev/urandom; where that cannot be read, from the pid, the time, a counter and an address, mixed */
+static void dng_writer_token_fill(unsigned char * token)
+{
+    size_t got = 0;
+    const int fd = open("/dev/urandom", O_RDONLY);
+    while(fd >= 0 && got < DNG_WRITER_TOKEN_BYTES)
+    {
+        const ssize_t r = read(fd, token + got, DNG_WRITER_TOKEN_BYTES - got);
+        if(r < 0 && errno == EINTR) continue;
+        if(r <= 0) break;
+        got += (size_t)r;
+    }
+    if(fd >= 0) close(fd);
+    if(got == DNG_WRITER_TOKEN_BYTES) return;
+    unsigned long long x = (unsigned long long)getpid() * 0x9E3779B97F4A7C15ULL ^ (unsigned long long)time(NULL)
+                           ^ (unsigned long long)(uintptr_t)token ^ ((unsigned long long)++dng_writer_token_counter << 40);
+    for(size_t i = 0; i < DNG_WRITER_TOKEN_BYTES; i++)
+    {
+        x += 0x9E3779B97F4A7C15ULL; /* splitmix64 */
+        unsigned long long z = x;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        token[i] = (unsigned char)((z ^ (z >> 31)) >> 24);
+    }
+}
+
+/* writes a new token at the end of the open file `fd`; 0 with *token_at = the size before it, 1 when it could not be
+ * written (the file is cut back to that size then) */
+static int dng_append_writer_token(int fd, unsigned char * token, long long * token_at)
+{
+    struct stat st;
+    if(fstat(fd, &st) != 0) return 1;
+    dng_writer_token_fill(token);
+    const long long at = (long long)st.st_size;
+    size_t done = 0;
+    while(done < DNG_WRITER_TOKEN_BYTES)
+    {
+        const ssize_t wrote = pwrite(fd, token + done, DNG_WRITER_TOKEN_BYTES - done, (off_t)(at + (long long)done));
+        if(wrote < 0 && errno == EINTR) continue;
+        if(wrote <= 0)
+        {
+            (void)ftruncate(fd, (off_t)at);
+            return 1;
+        }
+        done += (size_t)wrote;
+    }
+    *token_at = at;
+    return 0;
+}
+
+/* cuts the token off the open file `fd` again: 0 when its size is token_at afterwards, 1 when not shown */
+static int dng_drop_writer_token(int fd, long long token_at)
+{
+    for(int attempt = 0; attempt < 8; attempt++)
+    {
+        if(ftruncate(fd, (off_t)token_at) == 0) break;
+        if(errno != EINTR) return 1;
+    }
+    struct stat st;
+    return fstat(fd, &st) == 0 && (long long)st.st_size == token_at ? 0 : 1;
+}
+
+/* whether the file `path` opens ends in `token` at token_at (and nothing after it): 1 yes, 0 no, -1 cannot be read */
+static int dng_name_has_writer_token(const char * path, const unsigned char * token, long long token_at)
+{
+    const int fd = dng_open_for_compare(path);
+    if(fd < 0) return -1;
+    int same = -1;
+    struct stat st;
+    unsigned char tail[DNG_WRITER_TOKEN_BYTES];
+    if(fstat(fd, &st) == 0)
+    {
+        if(!S_ISREG(st.st_mode) || (long long)st.st_size != token_at + DNG_WRITER_TOKEN_BYTES) same = 0;
+        else if(dng_read_at(fd, tail, DNG_WRITER_TOKEN_BYTES, token_at) == (long long)DNG_WRITER_TOKEN_BYTES)
+            same = memcmp(tail, token, DNG_WRITER_TOKEN_BYTES) == 0;
+    }
+    close(fd);
+    return same;
+}
+
 /* r5 (opus key3 B1): whether the bytes of `path` are the held file's: 1 equal, 0 different (or `path` is not a regular
  * file), -1 when either cannot be read. Sizes are not asked: both files are read to their ends.
  * r7 (adversary 2c37cbc5 A1): *attrs_same is whether the attributes of the file `path` opened are the held file's: link
@@ -3823,11 +3920,16 @@ static int dng_name_has_bytes_of(const char * path, int held_fd, int * attrs_sam
 /* r5 (opus key3 B1): whether `to`, just published from `from`, is this writer's file (dngPublishedFinalOutcome): 0 or 2.
  * Read on the held descriptor where it is readable, otherwise on `from`, while that still has this file's number.
  * r7 (adversary 2c37cbc5 A1): the bytes and the attributes are read on the same descriptor. `linked` is 1 after link()
- * (`from` must still name this file), 0 after a no-replace rename (which takes `from` away, so it is not asked). */
+ * (`from` must still name this file), 0 after a no-replace rename (which takes `from` away, so it is not asked).
+ * r10 (Grok G8): decided by dngPublishedFinalProofOutcome. `times_proven` is dng_fd_times_proven of the held file before
+ * the publication; `token` (NULL: none written) is the per-writer token at token_at, asked on `to` first. */
 static int dng_published_outcome(const char * from, const char * to, int held_fd, unsigned long long from_volume,
-                                 unsigned long long from_file, int number_same, int linked)
+                                 unsigned long long from_file, int number_same, int linked, int times_proven,
+                                 const unsigned char * token, long long token_at)
 {
-    if(number_same == 1) return 0;
+    const int token_same = token ? dng_name_has_writer_token(to, token, token_at) : -1;
+    if(number_same == 1 || token_same == 0)
+        return dngPublishedFinalProofOutcome(number_same, -1, -1, -1, times_proven, token_same);
     unsigned long long volume = 0, file = 0;
     const int source_id = dng_name_identity(from, &volume, &file);
     const int source_same = source_id < 0 ? -1 : (source_id == 0 && volume == from_volume && file == from_file);
@@ -3840,7 +3942,8 @@ static int dng_published_outcome(const char * from, const char * to, int held_fd
             bytes_same = dng_name_has_bytes_of(to, source_fd, &attrs_same);
         if(source_fd >= 0) close(source_fd);
     }
-    return dngPublishedFinalOutcome(number_same, bytes_same, attrs_same, linked ? source_same : -1);
+    return dngPublishedFinalProofOutcome(number_same, bytes_same, attrs_same, linked ? source_same : -1, times_proven,
+                                         token_same);
 }
 #endif
 
@@ -3871,13 +3974,19 @@ static int dng_published_outcome(const char * from, const char * to, int held_fd
  * r5 (opus key3 B1): some drives give each name of one file its own number (sshfs, SMB noserverino), so on POSIX a `to`
  * whose number differs is not refused for that alone: dng_published_outcome asks the bytes, the attributes (r7: no longer
  * the link count's rise) and the partial's name, and only a `to` those do not show to be this file answers 2. held_fd is the caller's descriptor of this file (POSIX; -1 = none).
- * r5 (fable B1): its number is read again on held_fd before each comparison. */
-static int dng_publish_no_clobber(const char * from, const char * to, unsigned long long from_volume,
-                                  unsigned long long from_file, int held_fd)
+ * r5 (fable B1): its number is read again on held_fd before each comparison.
+ * r10 (Grok G8): one try; dng_publish_no_clobber (below) adds the per-writer token around it where the held file's times
+ * are not proven (times_proven, token and token_at are passed to dng_published_outcome). */
+static int dng_publish_no_clobber_once(const char * from, const char * to, unsigned long long from_volume,
+                                       unsigned long long from_file, int held_fd, int times_proven,
+                                       const unsigned char * token, long long token_at)
 {
     if(dng_replace_failure_stage == 5) return 3; /* test seam: no hard links and no atomic no-replace rename */
 #if defined(_WIN32) || defined(__WIN32)
     (void)held_fd; /* the move is by handle and gives one file one name, so nothing is read back */
+    (void)times_proven;
+    (void)token;
+    (void)token_at;
     wchar_t * from_w = dng_long_path_w(from, NULL);
     wchar_t * to_w = dng_long_path_w(to, NULL);
     int ret = 2;
@@ -3926,7 +4035,9 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
          * is left as it is. That the file under `to` also has the name `from` does not show that this call made `to`:
          * another writer can publish its own file from that same partial name (its process reused the name after this
          * file was moved off it), and removing `to` would delete that writer's published final. */
-        if(dng_published_outcome(from, to, held_fd, from_volume, from_file, number_same, 1) != 0) return 2;
+        if(dng_published_outcome(from, to, held_fd, from_volume, from_file, number_same, 1, times_proven, token, token_at)
+           != 0)
+            return 2;
         /* r2 (adversary 5d26a69f A1): `from` goes here, so every path consumes it. r3 (adversary b8af20ff A2): and that
          * is checked: removed while it still names the published file, retried, and 4 when it cannot be shown gone.
          * r3 (adversary 7c02dc03 A2): bound to the identity known before the link, never one read after it. */
@@ -3952,9 +4063,39 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
         if(to_id == 1) return 2;
         dng_refresh_identity(held_fd, &from_volume, &from_file);
         const int number_same = to_id != 0 ? -1 : (to_volume == from_volume && to_file == from_file);
-        return dng_published_outcome(from, to, held_fd, from_volume, from_file, number_same, 0);
+        return dng_published_outcome(from, to, held_fd, from_volume, from_file, number_same, 0, times_proven, token,
+                                     token_at);
     }
     return 2;
+#endif
+}
+
+/* r10 (Grok G8, hub ACK 7429209284): dng_publish_no_clobber_once, with the per-writer proof on POSIX. Where the held
+ * file's times are not proven for its volume (dng_fd_times_proven 0, which includes nanoseconds 0 on both sides) and
+ * `may_tag` is 1 (the caller's held_fd is this writer's partial, open read-write), a random token is written at the
+ * partial's end before the link or the no-replace rename and the final's name must end in it; it is cut off again
+ * afterwards. A token that cannot be written publishes nothing (2). A token that cannot be cut off fails the frame: a
+ * published final answers 4 (published, the frame fails, `from` is not asked again), an existing final 2 (the partial
+ * is never copied into it with the token). Windows moves by handle and reads nothing back, so it writes no token.
+ * may_tag 0 (the put-back of a final kept aside, whose answer only matters when it is 3) writes none, and with unproven
+ * times its read-back then proves nothing but the held file's number. */
+static int dng_publish_no_clobber(const char * from, const char * to, unsigned long long from_volume,
+                                  unsigned long long from_file, int held_fd, int may_tag)
+{
+#if defined(_WIN32) || defined(__WIN32)
+    (void)may_tag;
+    return dng_publish_no_clobber_once(from, to, from_volume, from_file, held_fd, 1, NULL, -1);
+#else
+    const int times_proven = dng_fd_times_proven(held_fd);
+    unsigned char token[DNG_WRITER_TOKEN_BYTES];
+    long long token_at = -1;
+    if(!times_proven && may_tag && held_fd >= 0 && dng_replace_failure_stage != 5
+       && dng_append_writer_token(held_fd, token, &token_at) != 0)
+        return 2;
+    const int ret = dng_publish_no_clobber_once(from, to, from_volume, from_file, held_fd, times_proven,
+                                                token_at >= 0 ? token : NULL, token_at);
+    if(token_at < 0 || dng_drop_writer_token(held_fd, token_at) == 0) return ret;
+    return ret == 0 ? 4 : (ret == 1 ? 2 : ret);
 #endif
 }
 
@@ -4183,7 +4324,8 @@ static int dng_name_identity(const char * path, unsigned long long * id_volume, 
  * rename or delete the file, so the name removed is the name checked. r9 (HUB RULING 2026-12-04T18:14:28Z, G7): the
  * removal is FileDispositionInfoEx (class 21) with POSIX semantics first, then, on a volume without it (FAT), the older
  * FileDispositionInfo after the name was moved out of the folder by the same handle (G6, dng_rename_handle_aside_w).
- * A name another process holds open without delete sharing (a scanner, a sync client, an indexer) cannot be opened so:
+ * A name another process holds open without delete sharing (a scanner, a sync client, an indexer) cannot be opened so
+ * (ERROR_SHARING_VIOLATION), nor can a name still delete-pending (ERROR_ACCESS_DENIED; r10, Grok G9: both wait):
  * it is retried after a short wait that doubles (2, 4, ... 64, then 100 ms; 226 ms in all over the 8 tries, never more),
  * and then left (1). Before r9 the 8 tries ran back to back, all within a moment, so such a handle held for a few
  * milliseconds failed a re-export whose final already held the new frame (DNG_COMMIT_PARTIAL_LEFT). */
@@ -4273,7 +4415,8 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
             if(open_error == ERROR_FILE_NOT_FOUND || open_error == ERROR_PATH_NOT_FOUND) return 0; /* gone */
             if(open_error == ERROR_SHARING_VIOLATION || open_error == ERROR_ACCESS_DENIED)
             {
-                /* r9 (G7): only a sharing violation waits, and only before another try (none after the eighth) */
+                /* r9 (G7), r10 (Grok G9): a sharing violation and an access denied (a delete-pending name answers it)
+                 * both wait, and only before another try (none after the eighth) */
                 if(attempt < 7) Sleep(dng_remove_retry_wait_ms[attempt]);
                 continue;
             }
@@ -4445,7 +4588,7 @@ static int dng_take_final_name_off_file(const char * dng_filename, const char * 
             if(dng_remove_name_of_file(aside, id_volume, id_file) != 0) return 1;
         }
         else if(moved_id != 0) return 1; /* r4 (fable, opus): the aside may still be this file, and then is not shown off */
-        else if(dng_publish_no_clobber(aside, dng_filename, moved_volume, moved_file, -1) == 0)
+        else if(dng_publish_no_clobber(aside, dng_filename, moved_volume, moved_file, -1, 0) == 0)
         {
             /* another writer's final, published in between: back under its name, which consumed the aside name (r2,
              * adversary 5d26a69f A1: never removed again, it may already be another writer's) */
@@ -4831,7 +4974,7 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
         /* r5: the pin holds this final's own file, not another writer's that was moved in its place (checked above) */
         const int held_fd = restore_is_own_file ? pin : -1;
 #endif
-        const int restored = dng_publish_no_clobber(aside, dng_filename, restore_volume, restore_file, held_fd);
+        const int restored = dng_publish_no_clobber(aside, dng_filename, restore_volume, restore_file, held_fd, 0);
         /* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): no atomic no-replace publication here: the aside keeps
          * the old bytes under this writer's tokened name rather than risk replacing a final published meanwhile */
         if(restored == 3) restore_refused = 1;
@@ -4946,7 +5089,9 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
 #else
         const int held_fd = partial_pin;
 #endif
-        const int published = dng_publish_no_clobber(partial_filename, dng_filename, partial_volume, partial_file, held_fd);
+        /* r10 (Grok G8): may_tag 1: held_fd is this writer's read-write partial, so the per-writer token may be written */
+        const int published = dng_publish_no_clobber(partial_filename, dng_filename, partial_volume, partial_file, held_fd,
+                                                     1);
         if(dng_replace_failure_stage == 23) /* test seam: then another process takes the closed partial's name */
             dng_seam_add_name(partial_filename, partial_filename);
         if(published == 1) continue; /* a final appeared: replace it in its own file */
