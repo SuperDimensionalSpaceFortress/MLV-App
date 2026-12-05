@@ -107,64 +107,40 @@ std::wstring extendedPath( const QString &path )
 }
 #endif
 
+#ifdef Q_OS_WIN
 /* r12 (adversary 43d3a7f3 A2): a folder held while its entries are listed and deleted, so it cannot become a link
- * between a check and the walk. On Windows the folder itself is opened (FILE_FLAG_OPEN_REPARSE_POINT: a link is opened
- * as itself, never followed) with read access and shared for reading only, so while it is held nobody can rename or
- * delete it, put a link in its place, or open it for writing to make it a link.
- * r13 (CoS G3 on PR 970, adversary 87c40814 A1): on Linux and macOS it was a one-time lstat check, not a pin. It now
- * holds a descriptor: the parent is opened, then the folder relative to it with O_DIRECTORY|O_NOFOLLOW, so a symlink
- * or anything but a folder is refused by the kernel and never followed; what is deleted is deleted relative to that
- * descriptor (removeTreeAt), so a later swap of the name is never walked. That side is not compiled on the Windows host
- * this PR was built on, nor by the PR's CI (the Linux and macOS builds are dispatch-only):
- * card=BATCH-POSIX-FOLDER-WALK-BY-FD-1 carries its compile and run proof.
- * held is false for a link, a file, a missing path or (Windows) a folder another process has open for writing; then
- * nothing in it is deleted. */
+ * between a check and the walk. The folder itself is opened (FILE_FLAG_OPEN_REPARSE_POINT: a link is opened as itself,
+ * never followed) with read access and shared for reading only, so while it is held nobody can rename or delete it,
+ * put a link in its place, or open it for writing to make it a link. held is false for a link, a file, a missing path
+ * or a folder another process has open for writing; then nothing in it is deleted.
+ * r13 (CoS G3 on PR 970, adversary 87c40814 A1): Windows only. On Linux and macOS this was a one-time lstat check, not
+ * a pin; there the deletes now go by descriptor instead (removeTreeAt, and the store descriptor BatchManager holds from
+ * loadQueue). That side is not compiled on the Windows host this PR was built on, nor by the PR's CI (the Linux and
+ * macOS builds are dispatch-only): card=BATCH-POSIX-FOLDER-WALK-BY-FD-1 carries its compile and run proof. */
 class FolderPin
 {
 public:
     explicit FolderPin( const QString &path )
     {
-#ifdef Q_OS_WIN
         m_handle = CreateFileW( extendedPath( path ).c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
                                 nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr );
         BY_HANDLE_FILE_INFORMATION info;
         held = m_handle != INVALID_HANDLE_VALUE && GetFileInformationByHandle( m_handle, &info )
             && ( info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) != 0
             && ( info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ) == 0;
-#else
-        const QFileInfo info( QDir::cleanPath( QFileInfo( path ).absoluteFilePath() ) );
-        const int parentFd = ::open( QFile::encodeName( info.absolutePath() ).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC );
-        if( parentFd >= 0 )
-        {
-            m_fd = ::openat( parentFd, QFile::encodeName( info.fileName() ).constData(),
-                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
-            ::close( parentFd );
-        }
-        held = m_fd >= 0;
-#endif
     }
     ~FolderPin()
     {
-#ifdef Q_OS_WIN
         if( m_handle != INVALID_HANDLE_VALUE ) CloseHandle( m_handle );
-#else
-        if( m_fd >= 0 ) ::close( m_fd );
-#endif
     }
     FolderPin( const FolderPin & ) = delete;
     FolderPin &operator=( const FolderPin & ) = delete;
     bool held = false;
-#ifndef Q_OS_WIN
-    int fd() const { return m_fd; }
-#endif
 
 private:
-#ifdef Q_OS_WIN
     HANDLE m_handle = INVALID_HANDLE_VALUE;
-#else
-    int m_fd = -1;
-#endif
 };
+#endif
 
 /* r13 (CoS G4 on PR 970, adversary 87c40814 A2): a path a delete kept is never silent. It is logged, the first one
  * is named in *refused, and the result is false. */
@@ -271,6 +247,13 @@ BatchManager::BatchManager( const QString &storeDirectory, QObject *parent )
     } );
 }
 
+BatchManager::~BatchManager()
+{
+#ifndef Q_OS_WIN
+    if( m_storeFd >= 0 ) ::close( m_storeFd );
+#endif
+}
+
 /* Deletes a folder and its contents but never through a link: a link inside stays, and so does its folder.
  * r12 (adversary 43d3a7f3 A2): on Windows each folder is pinned before it is listed and stays pinned while its entries
  * go, so a folder swapped for a link after the caller's check is refused, not walked. Its parent is still pinned while
@@ -304,6 +287,9 @@ bool BatchManager::removeFolderKeepingLinks( const QString &folder, QString *ref
         whole = keptPath( folder, refused, "the folder could not be removed" );
     return whole;
 #else
+    /* the caller's own path up to the folder is trusted (opened as given); the folder and all below it go by descriptor.
+     * r13 (adversary bf5cedd3 A1 sibling): the queue's own deletes do not come here; they go relative to the store
+     * descriptor BatchManager holds from loadQueue (discardJobFiles). */
     const QFileInfo info( QDir::cleanPath( QFileInfo( folder ).absoluteFilePath() ) );
     const int parentFd = ::open( QFile::encodeName( info.absolutePath() ).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC );
     if( parentFd < 0 ) return errno == ENOENT ? true : keptPath( folder, refused, "its parent folder cannot be opened" );
@@ -336,6 +322,12 @@ bool BatchManager::loadQueue( QString *error )
      * their own stale list and drop the other's jobs. The first window to open the queue owns it; QLockFile
      * clears a lock whose process has died, so a crash does not lock the queue for good. */
     QDir().mkpath( m_store.directory() );
+#ifndef Q_OS_WIN
+    /* r13 (adversary bf5cedd3 A1): the store folder loaded here is held from now on, and job files are deleted
+     * relative to it, so a store path swapped for a symlink later is never followed. */
+    if( m_storeFd < 0 )
+        m_storeFd = ::open( QFile::encodeName( m_store.directory() ).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC );
+#endif
     m_lock = std::make_unique<QLockFile>( QDir( m_store.directory() ).filePath( QStringLiteral("queue.lock") ) );
     m_lock->setStaleLockTime( 0 );
     m_readOnly = !m_lock->tryLock( 0 );
@@ -578,25 +570,35 @@ void BatchManager::discardJobFiles( const QString &id )
     if( jobFilesCrossALink( m_store.directory(), id ) ) refused = jobFolder;
     else
     {
+        const QString document = m_store.jobFilePath( id );
+#ifdef Q_OS_WIN
         /* r12 (adversary 43d3a7f3 A2): jobs is pinned while the job's files go, so it cannot become a link after that
-         * check; the job's folder is pinned by removeFolderKeepingLinks itself. r13 (adversary 87c40814 A1 sibling): on
-         * Linux and macOS the document and the folder are deleted relative to the held jobs descriptor, so a jobs
-         * swapped for a symlink after the pin is never followed. A missing jobs folder holds nothing to delete. */
+         * check; the job's folder is pinned by removeFolderKeepingLinks itself. The store folder above it cannot be
+         * renamed or replaced while this window holds queue.lock open inside it (QLockFile keeps its handle). A missing
+         * jobs folder holds nothing to delete. */
         const FolderPin jobs( jobsFolder );
         if( jobs.held )
         {
-            const QString document = m_store.jobFilePath( id );
-#ifdef Q_OS_WIN
             if( !QFile::remove( document ) && QFileInfo::exists( document ) ) keptPath( document, &refused, "in use or read-only" );
             removeFolderKeepingLinks( jobFolder, &refused );
-#else
-            if( ::unlinkat( jobs.fd(), QFile::encodeName( id + QStringLiteral(".json") ).constData(), 0 ) != 0 && errno != ENOENT )
-                keptPath( document, &refused, "in use or read-only" );
-            removeTreeAt( jobs.fd(), QFile::encodeName( id ), jobFolder, &refused );
-#endif
         }
         else if( isLinkOrUnknown( jobsFolder ) || QFileInfo::exists( jobsFolder ) )
             keptPath( jobsFolder, &refused, "a link, not a folder, or open in another program" );
+#else
+        /* r13 (adversary 87c40814 A1 sibling, adversary bf5cedd3 A1): on Linux and macOS jobs is opened relative to the
+         * store descriptor held since loadQueue, with O_DIRECTORY|O_NOFOLLOW, and the document and the job's folder are
+         * deleted relative to it: neither a store path nor a jobs swapped for a symlink later is ever followed. */
+        const int jobsFd = m_storeFd >= 0 ? ::openat( m_storeFd, "jobs", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC ) : -1;
+        if( jobsFd >= 0 )
+        {
+            if( ::unlinkat( jobsFd, QFile::encodeName( id + QStringLiteral(".json") ).constData(), 0 ) != 0 && errno != ENOENT )
+                keptPath( document, &refused, "in use or read-only" );
+            removeTreeAt( jobsFd, QFile::encodeName( id ), jobFolder, &refused );
+            ::close( jobsFd );
+        }
+        else if( m_storeFd < 0 || errno != ENOENT )
+            keptPath( jobsFolder, &refused, "a link, not a folder, or the queue folder is not held" );
+#endif
     }
     if( refused.isEmpty() ) return;
     const QString message = tr( "The files of job %1 were kept: %2 could not be deleted (a link, not a folder, or in use "

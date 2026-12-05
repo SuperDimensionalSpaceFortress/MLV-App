@@ -30,6 +30,7 @@ class BatchManager : public QObject
     Q_OBJECT
 public:
     explicit BatchManager( const QString &storeDirectory, QObject *parent = nullptr );
+    ~BatchManager() override;
 
     /* The default store directory: <app data>/batch-queue. */
     static QString defaultStoreDirectory();
@@ -115,6 +116,10 @@ private:
     /* sol r4b A6: declared first so it is destroyed last. ~BatchWorkerPool kills and waits for the children;
      * only then may another window take the queue and start the same jobs. */
     std::unique_ptr<QLockFile> m_lock;
+    /* r13 (adversary bf5cedd3 A1): Linux and macOS: the store folder, held from loadQueue on; job files are deleted
+     * relative to it, so a store path swapped for a symlink later is never followed. -1 until then. (On Windows the
+     * open queue.lock inside it keeps the folder from being renamed or replaced.) */
+    int m_storeFd = -1;
     BatchJobStore m_store;
     BatchWorkerPool m_pool;
     bool m_readOnly = false;
