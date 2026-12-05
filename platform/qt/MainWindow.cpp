@@ -33594,14 +33594,15 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                .arg( m_gpuReducedReconSessionScale )
                .arg( m_gpuReducedReconSessionReason )
                .arg( m_playbackSmokeGpuDualIsoReconFallbackReasonLast )
-               .arg( static_cast<qulonglong>( llrpGpuPlaybackReconClipDimsChangeRefusals() ) )
-               .arg( llrpGpuPlaybackReconRetainedOutstandingCount() );
+               // r11 (Grok G4): every Stop reaches these, CPU sessions too; "unknown" while wedged, never a wait on a stuck probe
+               .arg( playback_backend::reconClipDimsBusyRefusalsText() )
+               .arg( playback_backend::reconRetainedOutstandingText() );
 
     /* HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 r7: the deferred-release
      * lever's engagement, this session's deltas. outstanding_at_stop is read first
      * (it runs any queued release), so drained includes what it ran. */
     {
-        const int outstandingAtStop = llrpGpuPlaybackReconRetainedOutstandingCount();
+        const QString outstandingAtStop = playback_backend::reconRetainedOutstandingText();   // r11 (Grok G4)
         llrpGpuReconReleaseStats_t releaseStats;
         llrpGpuPlaybackReconReleaseStats( &releaseStats, 0 );
         qInfo().noquote()

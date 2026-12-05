@@ -300,7 +300,10 @@ int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms
 int llrpGpuPlaybackReconBackendInstalled(void);
 /* r10 (adversary A1 on 71e67f52): a startup probe that timed out may hold the backend mutex for good. While wedged, the info
  * read only takes the mutex if it is free, and the availability checks, the preload and the GL reset answer "no backend" at
- * once instead of waiting. PlaybackBackend sets it on a probe timeout and clears it if that probe ever returns. */
+ * once instead of waiting. PlaybackBackend sets it on a probe timeout and clears it if that probe ever returns.
+ * r11 (Grok G4 on ac39795e): EVERY blocking acquisition of the backend mutex outside the test seams checks it first: the
+ * recon run, the copy to GL, the retained release, the outstanding count, the size-change refusals and the notch read too
+ * (tools/repo_hygiene/test_gpu_recon_backend_mutex_wedge_census.py lists them and fails on a new unguarded one). */
 void llrpGpuPlaybackReconSetWedged(int wedged);
 int llrpGpuPlaybackReconWedged(void);
 /* PLAYBACK-STARTUP-WAIT-S1-RECON-WARM-RUN-1: the paused recon warm run (platform/qt/PlaybackReconWarmRun.h) runs the
@@ -353,7 +356,12 @@ int llrpGpuPlaybackReconGetLastRetainedDeviceBayer16(
     llrpGpuPlaybackRetainedDeviceBayer16_t * retained_out);
 int llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(uint64_t token);
 /* PLAYBACK-CUDA-HONOUR-SCALE-1: retained outputs not yet released, and how
- * many runs were refused because they needed new clip dimensions meanwhile. */
+ * many runs were refused because they needed new clip dimensions meanwhile.
+ * PLAYBACK-BACKEND-SETTING-UI-1 r11 (Grok G4): in a wedged session
+ * (llrpGpuPlaybackReconWedged) neither waits on the backend mutex; each
+ * answers its UNKNOWN value below at once. */
+#define LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN (-1)
+#define LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN ((uint64_t)-1)
 int llrpGpuPlaybackReconRetainedOutstandingCount(void);
 /* HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 r7: the deferred-release
  * lever's engagement. A release that finds the backend mutex busy is queued

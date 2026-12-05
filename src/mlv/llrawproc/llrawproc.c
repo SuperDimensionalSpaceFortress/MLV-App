@@ -3568,6 +3568,9 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     frame.playback_preview_scale_factor = state->playback_preview_scale_factor;
     frame.apply_dither = state->apply_dither;
 
+    /* PLAYBACK-BACKEND-SETTING-UI-1 r11 (Grok G4 on ac39795e): a wedged session (a startup probe stuck holding this mutex)
+     * has no backend, as the not-available refusal below answers: no wait. */
+    if(llrpGpuPlaybackReconWedged()) return 0;
     InterlockedIncrement(&g_llrawproc_gpu_recon_lock_arrivals);
     const double split_lock_start_s = mlv_stage_timing_now();
     pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
@@ -4675,6 +4678,12 @@ int llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture(unsigned int gl_texture
         return 0;
     }
     if(gl_texture_id == 0) return 0;
+    /* r11 (Grok G4): wedged, there is no backend (the -3 of the no-backend branch below), and no wait on a stuck probe */
+    if(llrpGpuPlaybackReconWedged())
+    {
+        if(rc_out) *rc_out = -3;
+        return 0;
+    }
 
     pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
     llrawproc_gpu_recon_drain_deferred_releases_locked();
@@ -4744,6 +4753,9 @@ int llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(uint64_t token)
         /* Ring full: the blocking release below; the token is never dropped. */
     }
 
+    /* r11 (Grok G4): wedged, the release never waits on a stuck probe. The token is queued for the next holder (the probe
+     * itself drains it if it returns), whatever the lever says; a full ring answers 0 and the token stays outstanding. */
+    if(llrpGpuPlaybackReconWedged()) return llrawproc_gpu_recon_queue_release(token);
     pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     rc = llrawproc_gpu_recon_release_token_locked(token);
@@ -4756,6 +4768,9 @@ int llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(uint64_t token)
 int llrpGpuPlaybackReconRetainedOutstandingCount(void)
 {
     int count;
+    /* r11 (Grok G4): the session summary reads this on the window's thread at every Stop; wedged, it answers
+     * LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN at once instead of waiting on the mutex a stuck probe holds. */
+    if(llrpGpuPlaybackReconWedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;
     pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
     /* r7: queued releases first, so the count is what the blocking release gave. */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
@@ -4767,6 +4782,8 @@ int llrpGpuPlaybackReconRetainedOutstandingCount(void)
 uint64_t llrpGpuPlaybackReconClipDimsChangeRefusals(void)
 {
     uint64_t refusals;
+    /* r11 (Grok G4): as the outstanding count above: wedged, LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN and no wait */
+    if(llrpGpuPlaybackReconWedged()) return LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN;
     pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     refusals = g_llrawproc_gpu_export_backend.clip_dims_change_refusals;
@@ -4778,6 +4795,8 @@ int llrpGpuPlaybackReconReducedIsoNotchAvailable(void)
 {
     llrawprocGpuExportBackend_t * g = &g_llrawproc_gpu_export_backend;
     int available = -1;
+    /* r11 (Grok G4): wedged, no backend is loaded as far as this session can see: -1, and no wait */
+    if(llrpGpuPlaybackReconWedged()) return available;
     pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(g->backend && !g->unavailable)

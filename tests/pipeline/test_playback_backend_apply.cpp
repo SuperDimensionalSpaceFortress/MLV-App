@@ -37,6 +37,7 @@ extern "C" int llrpResetGpuExportBackendForTesting(void);
 extern "C" int llrpGpuExportBackendAttemptedForTesting(void);
 extern "C" int llrpSetGpuReconCreateForTesting(void *(*create)(const char *backend_name));
 extern "C" int llrpNoteReleasedCudaErrorForTesting(int channel, int code);
+extern "C" void llrpHoldGpuReconBackendMutexForTesting(int hold);
 
 #define ASSERT_QSTR_EQ(EXPECTED, ACTUAL) \
     ASSERT_EQ(std::string(QString(EXPECTED).toStdString()), std::string(QString(ACTUAL).toStdString()))
@@ -513,7 +514,9 @@ TEST(PlaybackBackendApply, AProbeThatNeverAnswersIsBoundedLatchedAndTheStartGoes
     // session (the field log's describe, the playback summary's info read, the preload, the GPU window's GL reset) answers at
     // once instead of waiting on it. Each call runs on a thread of its own, so a regression fails here instead of hanging.
     ASSERT_EQ(1, llrpGpuPlaybackReconWedged());
-    for (int call = 0; call < 3; ++call)
+    // r11 (Grok G4 on ac39795e): calls 3 and 4 are the playback session summary's two counts, which every Stop reads on the
+    // window's thread (finishPlaybackSmokeTelemetry), CPU sessions included.
+    for (int call = 0; call < 5; ++call)
     {
         struct Done { std::mutex m; std::condition_variable cv; bool done = false; };
         const std::shared_ptr<Done> done = std::make_shared<Done>();
@@ -528,6 +531,14 @@ TEST(PlaybackBackendApply, AProbeThatNeverAnswersIsBoundedLatchedAndTheStartGoes
                 double ms = 0.0;
                 llrpGpuPlaybackReconPreloadBackend(&ms);
             }
+            else if (call == 3)
+            {
+                (void)playback_backend::reconRetainedOutstandingText();
+            }
+            else if (call == 4)
+            {
+                (void)playback_backend::reconClipDimsBusyRefusalsText();
+            }
             else
             {
                 llrpGpuPlaybackReconResetGlTextureResources();
@@ -540,6 +551,121 @@ TEST(PlaybackBackendApply, AProbeThatNeverAnswersIsBoundedLatchedAndTheStartGoes
         ASSERT_TRUE(done->cv.wait_for(lock, std::chrono::seconds(3), [&done]() { return done->done; }));
     }
     ASSERT_EQ(1, g_stuckCalls.load());   // and none of them probed again
+    ASSERT_QSTR_EQ(QStringLiteral("unknown"), playback_backend::reconRetainedOutstandingText());
+    ASSERT_QSTR_EQ(QStringLiteral("unknown"), playback_backend::reconClipDimsBusyRefusalsText());
+}
+
+namespace
+{
+// r11 (Grok G4): holds the backend mutex on a thread of its own, as a probe stuck in create holds it, and marks the session
+// wedged, as PlaybackBackend does when that probe times out. Torn down (a failed assert included): the wedge is cleared and the
+// mutex let go, so a read a regression left waiting returns and the later tests run.
+struct HeldBackendMutexScope
+{
+    std::mutex m;
+    std::condition_variable cv;
+    bool held = false;
+    bool release = false;
+    std::thread holder;
+
+    HeldBackendMutexScope()
+    {
+        holder = std::thread([this]() {
+            llrpHoldGpuReconBackendMutexForTesting(1);
+            std::unique_lock<std::mutex> lock(m);
+            held = true;
+            cv.notify_all();
+            cv.wait(lock, [this]() { return release; });
+            llrpHoldGpuReconBackendMutexForTesting(0);   // the thread that took it lets it go
+        });
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [this]() { return held; });
+        llrpGpuPlaybackReconSetWedged(1);
+    }
+    ~HeldBackendMutexScope()
+    {
+        llrpGpuPlaybackReconSetWedged(0);
+        {
+            std::lock_guard<std::mutex> lock(m);
+            release = true;
+        }
+        cv.notify_all();
+        holder.join();
+    }
+};
+
+// What one read answered, and whether it answered at all (shared with the thread that runs it, which may outlive the test).
+struct ReadResult
+{
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false;
+    long long value = 0;
+    std::string text;
+};
+
+// Runs read on a thread of its own and waits at most boundMs for it: a read that waits on the held mutex fails the test instead
+// of hanging the suite (it returns once the scope lets the mutex go).
+std::shared_ptr<ReadResult> readWithin(int which, int boundMs, bool *answered)
+{
+    const std::shared_ptr<ReadResult> result = std::make_shared<ReadResult>();
+    std::thread([result, which]() {
+        long long value = 0;
+        std::string text;
+        int rc = 0;
+        switch (which)
+        {
+        case 0: text = playback_backend::reconRetainedOutstandingText().toStdString(); break;
+        case 1: text = playback_backend::reconClipDimsBusyRefusalsText().toStdString(); break;
+        case 2: value = llrpGpuPlaybackReconRetainedOutstandingCount(); break;
+        case 3: value = static_cast<long long>(llrpGpuPlaybackReconClipDimsChangeRefusals() == LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN); break;
+        case 4: value = llrpGpuPlaybackReconReducedIsoNotchAvailable(); break;
+        case 5: value = llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture(1u, &rc) * 1000 + rc; break;
+        default: value = llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(0x5157ULL); break;
+        }
+        std::lock_guard<std::mutex> lock(result->m);
+        result->value = value;
+        result->text = text;
+        result->done = true;
+        result->cv.notify_all();
+    }).detach();
+    std::unique_lock<std::mutex> lock(result->m);
+    *answered = result->cv.wait_for(lock, std::chrono::milliseconds(boundMs), [&result]() { return result->done; });
+    return result;
+}
+} // namespace
+
+// r11 (Grok G4 on ac39795e): r10's A1 fix left the playback session summary's two counts waiting on the backend mutex, and every
+// Play then Stop reaches them on the window's thread (beginPlaybackSmokeTelemetry reads no backend count; finish reads both),
+// so a wedged CPU session froze at its first Stop. With the mutex held as a stuck probe holds it, every read a wedged session
+// can reach answers within the bound: the summary's texts read "unknown", the raw counts their UNKNOWN values, the notch read
+// "no backend", the copy to GL -3, and a release is queued for the next holder instead of waiting.
+TEST(PlaybackBackendApply, AWedgedSessionsStopSummaryAndEveryBackendReadAnswerWithoutWaitingOnTheHeldMutex)
+{
+    Scope scope;
+    ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));   // a loaded backend: the reads have a real answer
+    const int boundMs = 2000;
+    {
+        HeldBackendMutexScope held;
+        ASSERT_EQ(1, llrpGpuPlaybackReconWedged());
+        for (int which = 0; which <= 6; ++which)
+        {
+            bool answered = false;
+            const std::shared_ptr<ReadResult> r = readWithin(which, boundMs, &answered);
+            ASSERT_TRUE(answered);
+            if (which <= 1) ASSERT_EQ(std::string("unknown"), r->text);
+            if (which == 2) ASSERT_EQ((long long)LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN, r->value);
+            if (which == 3) ASSERT_EQ(1LL, r->value);
+            if (which == 4) ASSERT_EQ(-1LL, r->value);
+            if (which == 5) ASSERT_EQ(-3LL, r->value);   // returned 0, rc -3: no backend
+            if (which == 6) ASSERT_EQ(1LL, r->value);    // queued
+        }
+    }
+    // not wedged, the mutex free: the same reads answer from the backend again (the queued release ran; it was no token of it)
+    ASSERT_EQ(0, llrpGpuPlaybackReconWedged());
+    ASSERT_QSTR_EQ(QStringLiteral("0"), playback_backend::reconRetainedOutstandingText());
+    ASSERT_QSTR_EQ(QStringLiteral("0"), playback_backend::reconClipDimsBusyRefusalsText());
+    ASSERT_EQ(1, llrpGpuPlaybackReconReducedIsoNotchAvailable());
 }
 
 // r10 adversary A10 on 71e67f52: the start still READS the setting (its one log line names it); it applies and probes nothing.

@@ -1,0 +1,245 @@
+"""PLAYBACK-BACKEND-SETTING-UI-1 r11 (Grok G4 on ac39795e): the backend-mutex wedge census.
+
+A startup CUDA probe that timed out may hold g_llrawproc_gpu_recon_backend_mutex for good (a driver stuck in create).
+PlaybackBackend then marks the session wedged (llrpGpuPlaybackReconSetWedged). r10 guarded SOME acquisitions of that mutex
+with llrpGpuPlaybackReconWedged(); the playback session summary's two counts (read on the window's thread at every Stop) were
+not, so the first Play then Stop of a wedged CPU session still froze the window.
+
+This census lists EVERY blocking acquisition ``pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex)`` in llrawproc.c and
+fails unless the function that holds it leaves on a wedged session first (a top-level ``if(llrpGpuPlaybackReconWedged())``
+that returns, before the lock), or the function is on TEST_SEAM_ALLOWLIST below with the reason no app thread reaches it.
+A new lock site fails here instead of turning up a round later as a review finding. The bounded trylock loops are checked
+too: each one ends on a deadline.
+"""
+
+import re
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+LLRAWPROC_C = REPO_ROOT / "src" / "mlv" / "llrawproc" / "llrawproc.c"
+
+LOCK = "pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex)"
+TRYLOCK_LOOP = "while(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0)"
+WEDGE_GUARD = re.compile(r"^    if\(llrpGpuPlaybackReconWedged\(\)\)", re.MULTILINE)
+
+# Functions that take the mutex blocking with no wedge check. Each is a test seam: only tests call it, never the app (the
+# test below proves no file under platform/ or src/ other than its own definition names it).
+TEST_SEAM_ALLOWLIST = {
+    "llrpInstallFakeGpuPlaybackReconBackendForTesting": "test seam: installs or removes the in-process fake backend",
+    "llrpFakeGpuBackendFailCreateForTesting": "test seam: the fake backend's create-failure branch",
+    "llrpHoldGpuReconBackendMutexForTesting": "test seam: holds the mutex as a stuck backend call would",
+    "llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting": "test seam: swaps one fake-backend function pointer",
+    "llrpSetFakeGpuBackendIsoPatternSymbolForTesting": "test seam: swaps one fake-backend function pointer",
+    "llrpSetFakeGpuBackendAmazeFrameSymbolForTesting": "test seam: swaps one fake-backend function pointer",
+}
+
+# The sites Grok G4 named (and r10's own), which must stay guarded, not move to the allowlist.
+MUST_BE_GUARDED = (
+    "llrpGpuPlaybackReconGetBackendInfo",
+    "llrawproc_gpu_export_amaze_symbol_present",
+    "llrawproc_gpu_recon_backend_available_guarded",
+    "llrawproc_gpu_recon_run_backend",
+    "llrpGpuPlaybackReconResetGlTextureResources",
+    "llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture",
+    "llrpGpuPlaybackReconReleaseRetainedDeviceBayer16",
+    "llrpGpuPlaybackReconRetainedOutstandingCount",
+    "llrpGpuPlaybackReconClipDimsChangeRefusals",
+    "llrpGpuPlaybackReconReducedIsoNotchAvailable",
+)
+
+
+def blank_comments(source: str) -> str:
+    """The source with every C comment replaced by spaces (newlines kept), so offsets and line numbers stay the same.
+    String and character literals are skipped whole, so a // inside one is not a comment."""
+    out = list(source)
+    i, n = 0, len(source)
+    while i < n:
+        c = source[i]
+        if c in "\"'":
+            j = i + 1
+            while j < n and source[j] != c:
+                j += 2 if source[j] == "\\" else 1
+            i = j + 1
+        elif source.startswith("/*", i):
+            end = source.find("*/", i + 2)
+            end = n if end < 0 else end + 2
+            for k in range(i, end):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = end
+        elif source.startswith("//", i):
+            end = source.find("\n", i)
+            end = n if end < 0 else end
+            for k in range(i, end):
+                out[k] = " "
+            i = end
+        else:
+            i += 1
+    return "".join(out)
+
+
+def enclosing_function(source: str, at: int):
+    """(name, body_start, body_end) of the column-0 function body holding offset at, or None."""
+    open_at = source.rfind("\n{\n", 0, at)
+    if open_at < 0:
+        return None
+    close_at = source.find("\n}\n", open_at + 2)
+    if close_at < 0 or close_at < at:
+        return None
+    # the signature's first line: the nearest line above the "{" that starts in column 0
+    line_end = open_at
+    while True:
+        line_start = source.rfind("\n", 0, line_end) + 1
+        line = source[line_start:line_end]
+        if line and not line[0].isspace():
+            break
+        if line_start == 0:
+            return None
+        line_end = line_start - 1
+    match = re.search(r"(\w+)\s*\(", line)
+    if not match:
+        return None
+    return match.group(1), open_at + 1, close_at + 1
+
+
+def guard_leaves(body: str, guard_end: int) -> bool:
+    """True when the statement the guard controls returns: one statement up to ';', or a braced block."""
+    rest = body[guard_end:].lstrip()
+    if rest.startswith("{"):
+        depth = 0
+        for i, c in enumerate(rest):
+            depth += c == "{"
+            depth -= c == "}"
+            if depth == 0:
+                return re.search(r"\breturn\b", rest[: i + 1]) is not None
+        return False
+    statement = rest.split(";", 1)[0]
+    return re.match(r"return\b", statement) is not None
+
+
+def census(source: str):
+    """One row per blocking lock: (line, function, verdict), verdict 'guarded', 'allowlisted' or 'UNGUARDED'."""
+    code = blank_comments(source)
+    rows = []
+    for m in re.finditer(re.escape(LOCK), code):
+        line = code.count("\n", 0, m.start()) + 1
+        found = enclosing_function(code, m.start())
+        if found is None:
+            rows.append((line, "<no column-0 function>", "UNGUARDED"))
+            continue
+        name, body_start, _ = found
+        before = code[body_start:m.start()]
+        guarded = any(guard_leaves(before, g.end()) for g in WEDGE_GUARD.finditer(before))
+        if guarded:
+            rows.append((line, name, "guarded"))
+        elif name in TEST_SEAM_ALLOWLIST:
+            rows.append((line, name, "allowlisted"))
+        else:
+            rows.append((line, name, "UNGUARDED"))
+    return rows
+
+
+def unbounded_trylock_loops(source: str):
+    """Lines of trylock loops whose body has no deadline exit."""
+    code = blank_comments(source)
+    bad = []
+    for m in re.finditer(re.escape(TRYLOCK_LOOP), code):
+        body = code[m.end(): code.find("}", m.end()) + 1]
+        if "GetTickCount64() >= deadline" not in body or "return" not in body:
+            bad.append(code.count("\n", 0, m.start()) + 1)
+    return bad
+
+
+def unguarded(rows):
+    return [f"llrawproc.c:{line} {name}" for line, name, verdict in rows if verdict == "UNGUARDED"]
+
+
+class BackendMutexWedgeCensusTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.source = LLRAWPROC_C.read_text(encoding="utf-8", errors="replace")
+
+    def test_every_blocking_backend_lock_is_wedge_guarded_or_an_allowlisted_test_seam(self) -> None:
+        rows = census(self.source)
+        self.assertGreaterEqual(len(rows), 16, rows)
+        self.assertEqual([], unguarded(rows), "\n".join(f"{l} {n} {v}" for l, n, v in rows))
+
+    def test_the_sites_g4_named_are_guarded_not_allowlisted(self) -> None:
+        verdicts = {}
+        for _, name, verdict in census(self.source):
+            verdicts.setdefault(name, set()).add(verdict)
+        for name in MUST_BE_GUARDED:
+            with self.subTest(name=name):
+                self.assertEqual({"guarded"}, verdicts.get(name), name)
+
+    def test_every_allowlisted_seam_is_a_lock_site_and_no_app_file_calls_it(self) -> None:
+        names = {name for _, name, verdict in census(self.source) if verdict == "allowlisted"}
+        self.assertEqual(set(TEST_SEAM_ALLOWLIST), names, "a stale or missing allowlist row")
+        for name, reason in TEST_SEAM_ALLOWLIST.items():
+            self.assertTrue(reason.strip(), name)
+            self.assertTrue(name.endswith("ForTesting"), name)
+        code = blank_comments(self.source)
+        for name in TEST_SEAM_ALLOWLIST:
+            with self.subTest(name=name):
+                # its prototype and its definition, nothing else in llrawproc.c
+                self.assertEqual(2, len(re.findall(r"\b" + name + r"\(", code)), name)
+        callers = []
+        for folder in ("platform", "src"):
+            for path in sorted((REPO_ROOT / folder).rglob("*")):
+                if path.suffix not in (".c", ".cpp", ".h", ".hpp", ".mm") or path == LLRAWPROC_C:
+                    continue
+                text = blank_comments(path.read_text(encoding="utf-8", errors="replace"))
+                callers += [f"{path.relative_to(REPO_ROOT).as_posix()} {n}" for n in TEST_SEAM_ALLOWLIST if n in text]
+        self.assertEqual([], callers)
+
+    def test_every_trylock_loop_on_the_backend_mutex_ends_on_a_deadline(self) -> None:
+        self.assertEqual([], unbounded_trylock_loops(self.source))
+        self.assertGreaterEqual(self.source.count(TRYLOCK_LOOP), 2)
+
+    # The census catches what it is for (mutants of the real source).
+    def test_a_removed_guard_is_reported(self) -> None:
+        guard = ("    if(llrpGpuPlaybackReconWedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;\n")
+        self.assertEqual(1, self.source.count(guard))
+        rows = census(self.source.replace(guard, ""))
+        self.assertTrue(any("llrpGpuPlaybackReconRetainedOutstandingCount" in u for u in unguarded(rows)), rows)
+
+    def test_a_new_unguarded_lock_site_is_reported(self) -> None:
+        added = self.source + ("\nstatic int a_new_site(void)\n{\n"
+                               "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
+                               "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+        self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+
+    def test_a_nested_a_non_returning_or_a_commented_guard_does_not_count(self) -> None:
+        for guard in ("    if(x)\n    {\n        if(llrpGpuPlaybackReconWedged()) return 0;\n    }\n",
+                      "    if(llrpGpuPlaybackReconWedged()) note_it();\n",
+                      "    /* if(llrpGpuPlaybackReconWedged()) return 0; */\n",
+                      "    // if(llrpGpuPlaybackReconWedged()) return 0;\n"):
+            with self.subTest(guard=guard):
+                added = self.source + ("\nstatic int a_new_site(void)\n{\n" + guard +
+                                       "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
+                                       "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+                self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+
+    def test_a_guard_after_the_lock_does_not_count(self) -> None:
+        added = self.source + ("\nstatic int a_new_site(void)\n{\n"
+                               "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
+                               "    if(llrpGpuPlaybackReconWedged()) return 0;\n"
+                               "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+        self.assertEqual(["a_new_site"], [u.split(" ", 1)[1] for u in unguarded(census(added))])
+
+    def test_a_braced_returning_guard_counts(self) -> None:
+        added = self.source + ("\nstatic int a_new_site(int * rc_out)\n{\n"
+                               "    if(llrpGpuPlaybackReconWedged())\n    {\n        if(rc_out) *rc_out = -3;\n        return 0;\n    }\n"
+                               "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
+                               "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+        self.assertEqual([], unguarded(census(added)))
+
+    def test_an_unbounded_trylock_loop_is_reported(self) -> None:
+        added = self.source + ("\nstatic int a_spin(void)\n{\n    " + TRYLOCK_LOOP + "\n    {\n        Sleep(1);\n    }\n"
+                               "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n")
+        self.assertEqual(1, len(unbounded_trylock_loops(added)))
+
+
+if __name__ == "__main__":
+    unittest.main()

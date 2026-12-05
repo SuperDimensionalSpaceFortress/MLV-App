@@ -265,6 +265,20 @@ const Probe &sessionProbe()
     return session().probe;
 }
 
+// r11 (Grok G4 on ac39795e): llrawproc answers its UNKNOWN value at once while wedged (no wait on the backend mutex)
+QString reconRetainedOutstandingText()
+{
+    const int count = llrpGpuPlaybackReconRetainedOutstandingCount();
+    return count == LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN ? QStringLiteral( "unknown" ) : QString::number( count );
+}
+
+QString reconClipDimsBusyRefusalsText()
+{
+    const uint64_t refusals = llrpGpuPlaybackReconClipDimsChangeRefusals();
+    return refusals == LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN ? QStringLiteral( "unknown" )
+                                                                 : QString::number( static_cast<qulonglong>( refusals ) );
+}
+
 void setProbeWaitMsForTesting( int waitMs )
 {
     g_probeWaitMsForTesting.store( waitMs > 0 ? waitMs : 0 );

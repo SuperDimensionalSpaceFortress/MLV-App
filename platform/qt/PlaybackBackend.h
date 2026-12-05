@@ -33,6 +33,12 @@ const Probe &sessionProbe();
  *  probe's own probe_ms), so only a stuck driver reaches it; the next start probes again. */
 constexpr int kProbeWaitMs = 10000;
 
+/*! \brief r11 (Grok G4 on ac39795e): the recon backend's two counts the playback session summary prints at every Stop
+ *  (finishPlaybackSmokeTelemetry, on the window's thread), as log text: the number, or "unknown" when the session is wedged
+ *  (a probe that timed out may still hold the backend mutex; the reads then answer at once and never wait on it). */
+QString reconRetainedOutstandingText();
+QString reconClipDimsBusyRefusalsText();
+
 /*! \brief Tests only: the wait in place of kProbeWaitMs (0 restores it), and the session latch cleared. */
 void setProbeWaitMsForTesting( int waitMs );
 void resetProbeLatchForTesting();
