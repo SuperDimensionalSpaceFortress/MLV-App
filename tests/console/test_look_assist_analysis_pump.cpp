@@ -608,9 +608,9 @@ TEST(ReceiptParityWiring, AClipThatCannotBeOpenedEndsWithExit3BeforeAnyDialog)
     const int import = body.indexOf( QStringLiteral( "importNewMlv( clipPath );" ) );
     ASSERT_TRUE( probe >= 0 && import >= 0 );
     ASSERT_TRUE( probe < import );
-    const QString before = body.left( import );
-    ASSERT_TRUE( before.contains( QStringLiteral( "return 3;" ) ) );
-    ASSERT_TRUE( before.indexOf( QStringLiteral( "return 3;" ) ) > probe );
+    /* r15: the earlier-report removal (A9) has its own return 3 before the probe, so the probe's is looked for after it. */
+    const int probeExit = body.indexOf( QStringLiteral( "return 3;" ), probe );
+    ASSERT_TRUE( probeExit > probe && probeExit < import );
 }
 
 // INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary f8b017a7 A3): where Windows has the kill-on-close job object, Linux and macOS
@@ -716,11 +716,10 @@ TEST(BatchWorkerPoolWiring, AQt5BuildNamesNoQt6OnlyProcessApi)
     {
         ++uses;
         const int guard = pool.lastIndexOf( qt6Guard, at );
-        ASSERT_TRUE( guard >= 0 ) << "setChildProcessModifier outside a Qt 6 branch at offset " << at;
+        ASSERT_TRUE( guard >= 0 );
         const QString between = pool.mid( guard, at - guard );
         ASSERT_TRUE( !between.contains( QStringLiteral( "#endif" ) ) && !between.contains( QStringLiteral( "#else" ) )
-                     && !between.contains( QStringLiteral( "#elif" ) ) )
-            << "setChildProcessModifier outside a Qt 6 branch at offset " << at;
+                     && !between.contains( QStringLiteral( "#elif" ) ) );
     }
     ASSERT_EQ( 1, uses );
     ASSERT_TRUE( pool.contains( QStringLiteral( "void setupChildProcess() override" ) ) );

@@ -1720,7 +1720,7 @@ TEST(BatchManager, ClearFinishedClearsEveryRowTheQueueCallsFinished)
     for( const Row &r : rows )
     {
         const bool kept = findJob( m, QString::fromLatin1( r.id ) ) != nullptr;
-        ASSERT_EQ(!BatchJobStore::isFinished( r.state ), kept) << r.id;
+        ASSERT_EQ(!BatchJobStore::isFinished( r.state ), kept);
     }
     ASSERT_EQ(2, m.store().jobs().size());
 }
