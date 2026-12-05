@@ -144,6 +144,172 @@ $AUTH_FAILURE_PATTERN = '(?i)(not logged in|codex login|401 Unauthorized|authent
 # sandbox modes: "fatal: cannot mkdir <name>: Permission denied"; the rest are the Windows, Rust
 # and POSIX spellings of the same denial.
 $WRITE_DENIAL_PATTERN = '(?i)(Permission denied|Access is denied|os error 5\b|EACCES)'
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r6 (r5 pass 2 A2/A3, r5 pass 1 A19 siblings): a bounded probe starts its child
+# SUSPENDED and already inside its own kill-on-close job, so no descendant can be created outside the job (Process.Start
+# runs the child before any assignment), the caller reads its deadline once more before Resume (a child created after
+# the deadline never runs), and disposing the child kills its whole tree, also when the direct child has already exited.
+# The command line is built exactly as Process.Start builds it from FileName and ArgumentList. stdout and stderr are
+# UTF-8 readers; StandardInput is the raw stream. Identical text in Invoke-Lane.ps1 and Promote-CodexPin.ps1.
+function Import-MlvJobChild {
+    if ('MlvJobChild' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public sealed class MlvJobChild : IDisposable {
+  [StructLayout(LayoutKind.Sequential)] struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; public int bInheritHandle; }
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct STARTUPINFO {
+    public int cb; public string lpReserved, lpDesktop, lpTitle;
+    public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+    public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+  [StructLayout(LayoutKind.Sequential)] struct IO_COUNTERS { public UInt64 a,b,c,d,e,f; }
+  [StructLayout(LayoutKind.Sequential)] struct BASIC_LIMIT {
+    public Int64 PerProcessUserTimeLimit, PerJobUserTimeLimit; public UInt32 LimitFlags;
+    public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize; public UInt32 ActiveProcessLimit;
+    public UIntPtr Affinity; public UInt32 PriorityClass, SchedulingClass;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct EXTENDED_LIMIT {
+    public BASIC_LIMIT BasicLimitInformation; public IO_COUNTERS IoInfo;
+    public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+  }
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool CreatePipe(out IntPtr r, out IntPtr w, ref SECURITY_ATTRIBUTES sa, int size);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetHandleInformation(IntPtr h, int mask, int flags);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, int flags, IntPtr env, string cwd, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr CreateJobObjectW(IntPtr a, string name);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int cls, IntPtr info, uint len);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr proc);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateJobObject(IntPtr job, uint code);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateProcess(IntPtr p, uint code);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern int ResumeThread(IntPtr t);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr p, out uint code);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool CloseHandle(IntPtr h);
+  IntPtr job, hProcess, hThread;
+  public int Id { get; private set; }
+  public StreamReader StandardOutput { get; private set; }
+  public StreamReader StandardError { get; private set; }
+  public Stream StandardInput { get; private set; }
+  MlvJobChild() { }
+  // The Windows rule Process.Start applies to each ArgumentList entry (PasteArguments.AppendArgument).
+  static void Append(StringBuilder sb, string a) {
+    if (sb.Length != 0) sb.Append(' ');
+    bool plain = a.Length != 0;
+    foreach (char ch in a) { if (char.IsWhiteSpace(ch) || ch == '"') { plain = false; break; } }
+    if (plain) { sb.Append(a); return; }
+    sb.Append('"');
+    int i = 0;
+    while (i < a.Length) {
+      char ch = a[i++];
+      if (ch == '\\') {
+        int n = 1;
+        while (i < a.Length && a[i] == '\\') { i++; n++; }
+        if (i == a.Length) sb.Append('\\', n * 2);
+        else if (a[i] == '"') { sb.Append('\\', n * 2 + 1); sb.Append('"'); i++; }
+        else sb.Append('\\', n);
+        continue;
+      }
+      if (ch == '"') { sb.Append('\\'); sb.Append('"'); continue; }
+      sb.Append(ch);
+    }
+    sb.Append('"');
+  }
+  public static string CommandLine(string fileName, string[] args) {
+    StringBuilder sb = new StringBuilder();
+    string f = fileName.Trim();
+    bool quoted = f.Length > 1 && f.StartsWith("\"") && f.EndsWith("\"");
+    if (!quoted) sb.Append('"');
+    sb.Append(f);
+    if (!quoted) sb.Append('"');
+    foreach (string a in args ?? new string[0]) Append(sb, a ?? "");
+    return sb.ToString();
+  }
+  static IntPtr KillOnCloseJob() {
+    IntPtr j = CreateJobObjectW(IntPtr.Zero, null);
+    if (j == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateJobObject");
+    EXTENDED_LIMIT v = new EXTENDED_LIMIT(); v.BasicLimitInformation.LimitFlags = 0x2000;
+    int size = Marshal.SizeOf(v); IntPtr mem = Marshal.AllocHGlobal(size);
+    try {
+      Marshal.StructureToPtr(v, mem, false);
+      if (!SetInformationJobObject(j, 9, mem, (uint)size)) { int e = Marshal.GetLastWin32Error(); CloseHandle(j); throw new Win32Exception(e, "SetInformationJobObject"); }
+    } finally { Marshal.FreeHGlobal(mem); }
+    return j;
+  }
+  public static MlvJobChild StartSuspended(string fileName, string[] args, string cwd) {
+    MlvJobChild c = new MlvJobChild();
+    IntPtr inR = IntPtr.Zero, inW = IntPtr.Zero, outR = IntPtr.Zero, outW = IntPtr.Zero, errR = IntPtr.Zero, errW = IntPtr.Zero;
+    bool ok = false;
+    try {
+      c.job = KillOnCloseJob();
+      SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES(); sa.nLength = Marshal.SizeOf(sa); sa.bInheritHandle = 1;
+      if (!CreatePipe(out inR, out inW, ref sa, 0)) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe");
+      if (!CreatePipe(out outR, out outW, ref sa, 0)) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe");
+      if (!CreatePipe(out errR, out errW, ref sa, 0)) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe");
+      foreach (IntPtr mine in new IntPtr[] { inW, outR, errR }) {
+        if (!SetHandleInformation(mine, 1, 0)) throw new Win32Exception(Marshal.GetLastWin32Error(), "SetHandleInformation");
+      }
+      STARTUPINFO si = new STARTUPINFO(); si.cb = Marshal.SizeOf(si); si.dwFlags = 0x100;
+      si.hStdInput = inR; si.hStdOutput = outW; si.hStdError = errW;
+      PROCESS_INFORMATION pi;
+      // CREATE_SUSPENDED | CREATE_NO_WINDOW; the environment is inherited.
+      if (!CreateProcessW(null, new StringBuilder(CommandLine(fileName, args)), IntPtr.Zero, IntPtr.Zero, true, 0x4 | 0x08000000, IntPtr.Zero,
+                          string.IsNullOrEmpty(cwd) ? null : cwd, ref si, out pi))
+        throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcess");
+      c.hProcess = pi.hProcess; c.hThread = pi.hThread; c.Id = pi.dwProcessId;
+      if (!AssignProcessToJobObject(c.job, c.hProcess)) {
+        int e = Marshal.GetLastWin32Error(); TerminateProcess(c.hProcess, 1);
+        throw new Win32Exception(e, "AssignProcessToJobObject");
+      }
+      CloseHandle(inR); inR = IntPtr.Zero; CloseHandle(outW); outW = IntPtr.Zero; CloseHandle(errW); errW = IntPtr.Zero;
+      UTF8Encoding utf8 = new UTF8Encoding(false);
+      c.StandardInput = new FileStream(new SafeFileHandle(inW, true), FileAccess.Write, 4096, false); inW = IntPtr.Zero;
+      c.StandardOutput = new StreamReader(new FileStream(new SafeFileHandle(outR, true), FileAccess.Read, 4096, false), utf8, false, 4096); outR = IntPtr.Zero;
+      c.StandardError = new StreamReader(new FileStream(new SafeFileHandle(errR, true), FileAccess.Read, 4096, false), utf8, false, 4096); errR = IntPtr.Zero;
+      ok = true;
+      return c;
+    } finally {
+      foreach (IntPtr h in new IntPtr[] { inR, inW, outR, outW, errR, errW }) { if (h != IntPtr.Zero) CloseHandle(h); }
+      if (!ok) c.Dispose();
+    }
+  }
+  public void Resume() {
+    if (hThread == IntPtr.Zero) throw new InvalidOperationException("MlvJobChild already resumed");
+    if (ResumeThread(hThread) == -1) throw new Win32Exception(Marshal.GetLastWin32Error(), "ResumeThread");
+    CloseHandle(hThread); hThread = IntPtr.Zero;
+  }
+  public bool WaitForExit(int ms) {
+    uint r = WaitForSingleObject(hProcess, (uint)Math.Max(0, ms));
+    if (r == 0) return true;
+    if (r == 0x102) return false;
+    throw new Win32Exception(Marshal.GetLastWin32Error(), "WaitForSingleObject");
+  }
+  public bool HasExited { get { return WaitForExit(0); } }
+  public int ExitCode {
+    get {
+      if (!HasExited) throw new InvalidOperationException("MlvJobChild has not exited");
+      uint code; if (!GetExitCodeProcess(hProcess, out code)) throw new Win32Exception(Marshal.GetLastWin32Error(), "GetExitCodeProcess");
+      return unchecked((int)code);
+    }
+  }
+  // Kills every process in the job: the child and each descendant, whether or not the child is still alive.
+  public void Kill() {
+    if (job == IntPtr.Zero) return;
+    if (!TerminateJobObject(job, 1)) throw new Win32Exception(Marshal.GetLastWin32Error(), "TerminateJobObject");
+  }
+  // Kill-on-close: closing the job ends whatever is still in it. The readers are not disposed here (a read pending on
+  // another thread completes at EOF once the tree is gone).
+  public void Dispose() {
+    if (job != IntPtr.Zero) { TerminateJobObject(job, 1); CloseHandle(job); job = IntPtr.Zero; }
+    if (hThread != IntPtr.Zero) { CloseHandle(hThread); hThread = IntPtr.Zero; }
+    if (hProcess != IntPtr.Zero) { CloseHandle(hProcess); hProcess = IntPtr.Zero; }
+  }
+}
+'@
+}
 # CODEX-PIN-PROMOTION-BOUNDS-1: after a child exits or is killed, the exit wait and the
 # stdout/stderr drains share this budget; a grandchild that escaped Kill(true) can hold the pipes
 # open forever, so on expiry the step fails with a named reason instead of hanging.
@@ -161,41 +327,37 @@ $evidence = [ordered]@{
 
 function Invoke-Bounded {
     param([string]$Step, [string]$Exe, [string[]]$ArgList, [string]$Cwd, [int]$TimeoutSec, [string]$StdIn = '')
-    $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $Exe
-    foreach ($a in $ArgList) { [void]$psi.ArgumentList.Add($a) }
-    $psi.WorkingDirectory = $Cwd
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
-    $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
     # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A4): ONE deadline, counted from before Process.Start.
     # The exit wait gets only what Process.Start and the stdin write left of it, and a child that ends
     # after the deadline (the caller was held or descheduled) is timedOut with no exit code, never a
     # late exit 0.
     $deadlineMs = [math]::Max(1, $TimeoutSec) * 1000
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $p = [System.Diagnostics.Process]::Start($psi)
+    # r6 (r5 pass 2 A2/A3, r5 pass 1 A19 siblings :183/:194): the child is created SUSPENDED inside its own
+    # kill-on-close job (Import-MlvJobChild), so no descendant escapes the kill (Kill(true) needed a live parent and
+    # missed a grandchild of an exited one), and the deadline is read again AFTER the creation: a child whose creation
+    # ended past it never runs and is timedOut. Every wait below is computed from the clock after the start (Floor).
+    Import-MlvJobChild
+    $p = [MlvJobChild]::StartSuspended($Exe, [string[]]@($ArgList), $Cwd)
+    $neverRan = $sw.Elapsed.TotalMilliseconds -ge $deadlineMs
     $o = $p.StandardOutput.ReadToEndAsync()
     $e = $p.StandardError.ReadToEndAsync()
     # r4 (r2b pass 3 A11 sibling :136): the stdin write shares the same deadline. A synchronous Write held
     # the caller until a child that never read its stdin exited (and then threw "the pipe is being closed").
     # A write the child ended early (broken pipe) is not a timeout: its exit code is judged as usual.
-    $timedOut = $false
-    if ($StdIn) {
+    $timedOut = $neverRan
+    if (-not $neverRan) { $p.Resume() }
+    if ($StdIn -and -not $timedOut) {
         $stdinBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($StdIn)
-        $writeTask = $p.StandardInput.BaseStream.WriteAsync($stdinBytes, 0, $stdinBytes.Length)
-        $writeLeftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
+        $writeTask = $p.StandardInput.WriteAsync($stdinBytes, 0, $stdinBytes.Length)
+        $writeLeftMs = [int][math]::Floor([math]::Max(0.0, $deadlineMs - $sw.Elapsed.TotalMilliseconds))
         $writeEnded = $false
         try { $writeEnded = $writeLeftMs -gt 0 -and $writeTask.Wait($writeLeftMs) } catch { $writeEnded = $true }
         if (-not $writeEnded) { $timedOut = $true }
     }
     # A write still pending is left to fail when the kill below breaks the pipe; closing over it could block.
     if (-not $timedOut) { try { $p.StandardInput.Close() } catch { } }
-    $leftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
+    $leftMs = [int][math]::Floor([math]::Max(0.0, $deadlineMs - $sw.Elapsed.TotalMilliseconds))
     if (-not $timedOut) { $timedOut = -not ($leftMs -gt 0 -and $p.WaitForExit($leftMs)) }
     # r5 (r4 pass A5): full precision and refused AT the deadline; ElapsedMilliseconds truncated 1000.4 ms to 1000,
     # which a greater-than check then accepted.
@@ -204,13 +366,14 @@ function Invoke-Bounded {
     # what is left of the same deadline (the cleanup budget below is for a killed or late child, never a fresh
     # allowance for a result), so output a grandchild held open past the deadline is timedOut, no exit code.
     if (-not $timedOut) {
-        $answerLeftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
+        $answerLeftMs = [int][math]::Floor([math]::Max(0.0, $deadlineMs - $sw.Elapsed.TotalMilliseconds))
         $answered = $false
         try { $answered = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $answerLeftMs) } catch { $answered = $true }
         if (-not $answered -or $sw.Elapsed.TotalMilliseconds -ge $deadlineMs) { $timedOut = $true }
     }
     $killError = $null
-    if ($timedOut -and -not $p.HasExited) { try { $p.Kill($true) } catch { $killError = $_.Exception.Message } }
+    # The job holds the child and every descendant, so this kill also reaches a grandchild of an exited child.
+    if ($timedOut) { try { $p.Kill() } catch { $killError = $_.Exception.Message } }
     # Bounded cleanup: the post-kill exit wait has its own deadline, the stream drains get what is
     # left of the same budget, and neither is ever an unbounded wait.
     $budgetMs = $CLEANUP_BUDGET_SEC * 1000
@@ -218,12 +381,15 @@ function Invoke-Bounded {
     $exited = $p.WaitForExit($budgetMs)
     $drained = $false
     if ($exited) {
-        $leftMs = [int][math]::Max(0, $budgetMs - $cleanup.ElapsedMilliseconds)
+        $leftMs = [int][math]::Floor([math]::Max(0.0, $budgetMs - $cleanup.Elapsed.TotalMilliseconds))
         try { $drained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $leftMs) } catch { $drained = $true }
     }
     $failure = if (-not $exited) { 'exit-wait-expired' } elseif (-not $drained) { 'stream-drain-expired' } else { $null }
+    $childExit = if ($timedOut -or -not $exited) { $null } else { $p.ExitCode }
+    # Kill-on-close: nothing this step started outlives it.
+    $p.Dispose()
     $run = [pscustomobject]@{
-        exit = if ($timedOut -or -not $exited) { $null } else { $p.ExitCode }; timedOut = $timedOut
+        exit = $childExit; timedOut = $timedOut
         out = if ($o.IsCompletedSuccessfully) { $o.Result } else { '' }
         err = if ($e.IsCompletedSuccessfully) { $e.Result } else { '' }
         seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1); argv = @($ArgList)
@@ -647,15 +813,33 @@ foreach ($probeModel in $probeModels) {
     $stepName = "exec-probe:$probeModel"
     $nonce = 'PINPROBE' + [guid]::NewGuid().ToString('N').Substring(0, 8)
     $lastFile = Join-Path $EvidenceDir "exec-probe.$safeName.last.txt"
+    # r6 (r5 pass 2 A8 siblings :681/:683): this probe's three evidence names must be NEW. A name already there (a
+    # hard link to the live pin, or the transcript of another model whose name maps to the same $safeName) would be
+    # written through by codex -o or by the transcript writes below; it is refused before the probe runs instead.
+    foreach ($probeEvidenceName in @($lastFile, (Join-Path $EvidenceDir "exec-probe.$safeName.stdout.txt"), (Join-Path $EvidenceDir "exec-probe.$safeName.stderr.txt"))) {
+        if (Test-Path -LiteralPath $probeEvidenceName) {
+            Add-Step "exec-probe:$probeModel" "FAILED: evidence name already exists: $probeEvidenceName"
+            Stop-Promotion 16 "exec-probe:${probeModel}: evidence name already exists: $probeEvidenceName (one evidence dir per run; nothing is written through an existing name)"
+        }
+    }
     # high, the effort every lane runs at (R16.3): a model proven only at another effort is not proven for a lane.
     $execArgs = @('exec', '-m', $probeModel, '-c', 'model_reasoning_effort="high"', '-s', 'read-only',
         '-c', ('windows.sandbox="{0}"' -f $chosen)) + $mcpArgs + @('-C', $WorkDir, '-o', $lastFile, '--skip-git-repo-check', '-')
     $er = Invoke-Bounded -Step $stepName -Exe $exe -Cwd $WorkDir -TimeoutSec $ExecTimeoutSec -ArgList $execArgs `
         -StdIn ("PIN PROMOTION PROBE. Run exactly one shell command: git --version`nThen reply with exactly this one line and nothing else: $nonce`n")
-    try {
-        [System.IO.File]::WriteAllText((Join-Path $EvidenceDir "exec-probe.$safeName.stdout.txt"), $er.out, [System.Text.UTF8Encoding]::new($false))
-        [System.IO.File]::WriteAllText((Join-Path $EvidenceDir "exec-probe.$safeName.stderr.txt"), $er.err, [System.Text.UTF8Encoding]::new($false))
-    } catch { }
+    # r6 (r5 pass 2 A8 siblings): CreateNew, never an existing name written through (a link planted after the check
+    # above is refused here too). A transcript that cannot be written is recorded, not silently dropped.
+    foreach ($transcriptPart in @(@('stdout', $er.out), @('stderr', $er.err))) {
+        try {
+            $transcriptStream = [System.IO.File]::Open((Join-Path $EvidenceDir "exec-probe.$safeName.$($transcriptPart[0]).txt"), [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            try {
+                $transcriptBytes = [System.Text.UTF8Encoding]::new($false).GetBytes([string]$transcriptPart[1])
+                $transcriptStream.Write($transcriptBytes, 0, $transcriptBytes.Length)
+            } finally { $transcriptStream.Dispose() }
+        } catch {
+            Write-Host "[promote-codex-pin] exec-probe:$probeModel $($transcriptPart[0]) transcript not written: $($_.Exception.Message)"
+        }
+    }
     Test-AuthFailure $er $stepName
     $transcript = $er.err + "`n" + $er.out
     $okCount = [regex]::Matches($transcript, $EXEC_OK_PATTERN).Count

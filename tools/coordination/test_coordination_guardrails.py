@@ -832,7 +832,9 @@ function Get-Primitive($Node) {
         return $null
     }
     if ($Node -is [TypeExpressionAst] -or $Node -is [TypeConstraintAst]) {
-        if ($Node.TypeName.FullName -match '(^|\.)(Process|ProcessStartInfo|wmiclass|wmi|ManagementClass)$') { return 'process-type' }
+        # LANE-MODEL-CURRENCY-SOL-6-2-1 r6: MlvJobChild (Import-MlvJobChild) is the launcher's own process-start type:
+        # its StartSuspended creates the process the bounded probes run.
+        if ($Node.TypeName.FullName -match '(^|\.)(Process|ProcessStartInfo|MlvJobChild|wmiclass|wmi|ManagementClass)$') { return 'process-type' }
     }
     return $null
 }
@@ -1027,6 +1029,7 @@ def _lane_order_mutants(script, lint, helpers):
         "native-inside-the-gate": (script.replace(gate_test, gate_test + "    & git --version\n", 1), lint),
         "native-in-a-param-default": (script.replace("[string]$PromptFile,", "[string]$PromptFile = (& git --version),", 1), lint),
         "process-start": ahead("[System.Diagnostics.Process]::Start('git')"),
+        "job-child-start": ahead("$c = [MlvJobChild]::StartSuspended('git', @('--version'), $null); $c.Resume()"),
         "process-start-info": ahead("$p = [System.Diagnostics.ProcessStartInfo]::new()"),
         "start-process": ahead("Start-Process git"),
         "wmi": ahead("Invoke-CimMethod -ClassName Win32_Process -MethodName Create"),

@@ -373,6 +373,172 @@ function Test-CodexFetchedAtFresh([string]$Text) {
 # cache, or no exact tier match). The caller's own top-level try/catch turns that throw
 # into a well-formed 'failed' receipt naming this exact reason, the same pattern the
 # background-gate self-test above already uses.
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r6 (r5 pass 2 A2/A3, r5 pass 1 A19 siblings): a bounded probe starts its child
+# SUSPENDED and already inside its own kill-on-close job, so no descendant can be created outside the job (Process.Start
+# runs the child before any assignment), the caller reads its deadline once more before Resume (a child created after
+# the deadline never runs), and disposing the child kills its whole tree, also when the direct child has already exited.
+# The command line is built exactly as Process.Start builds it from FileName and ArgumentList. stdout and stderr are
+# UTF-8 readers; StandardInput is the raw stream. Identical text in Invoke-Lane.ps1 and Promote-CodexPin.ps1.
+function Import-MlvJobChild {
+    if ('MlvJobChild' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public sealed class MlvJobChild : IDisposable {
+  [StructLayout(LayoutKind.Sequential)] struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; public int bInheritHandle; }
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct STARTUPINFO {
+    public int cb; public string lpReserved, lpDesktop, lpTitle;
+    public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+    public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+  [StructLayout(LayoutKind.Sequential)] struct IO_COUNTERS { public UInt64 a,b,c,d,e,f; }
+  [StructLayout(LayoutKind.Sequential)] struct BASIC_LIMIT {
+    public Int64 PerProcessUserTimeLimit, PerJobUserTimeLimit; public UInt32 LimitFlags;
+    public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize; public UInt32 ActiveProcessLimit;
+    public UIntPtr Affinity; public UInt32 PriorityClass, SchedulingClass;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct EXTENDED_LIMIT {
+    public BASIC_LIMIT BasicLimitInformation; public IO_COUNTERS IoInfo;
+    public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+  }
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool CreatePipe(out IntPtr r, out IntPtr w, ref SECURITY_ATTRIBUTES sa, int size);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetHandleInformation(IntPtr h, int mask, int flags);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, int flags, IntPtr env, string cwd, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr CreateJobObjectW(IntPtr a, string name);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int cls, IntPtr info, uint len);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr proc);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateJobObject(IntPtr job, uint code);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateProcess(IntPtr p, uint code);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern int ResumeThread(IntPtr t);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr p, out uint code);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool CloseHandle(IntPtr h);
+  IntPtr job, hProcess, hThread;
+  public int Id { get; private set; }
+  public StreamReader StandardOutput { get; private set; }
+  public StreamReader StandardError { get; private set; }
+  public Stream StandardInput { get; private set; }
+  MlvJobChild() { }
+  // The Windows rule Process.Start applies to each ArgumentList entry (PasteArguments.AppendArgument).
+  static void Append(StringBuilder sb, string a) {
+    if (sb.Length != 0) sb.Append(' ');
+    bool plain = a.Length != 0;
+    foreach (char ch in a) { if (char.IsWhiteSpace(ch) || ch == '"') { plain = false; break; } }
+    if (plain) { sb.Append(a); return; }
+    sb.Append('"');
+    int i = 0;
+    while (i < a.Length) {
+      char ch = a[i++];
+      if (ch == '\\') {
+        int n = 1;
+        while (i < a.Length && a[i] == '\\') { i++; n++; }
+        if (i == a.Length) sb.Append('\\', n * 2);
+        else if (a[i] == '"') { sb.Append('\\', n * 2 + 1); sb.Append('"'); i++; }
+        else sb.Append('\\', n);
+        continue;
+      }
+      if (ch == '"') { sb.Append('\\'); sb.Append('"'); continue; }
+      sb.Append(ch);
+    }
+    sb.Append('"');
+  }
+  public static string CommandLine(string fileName, string[] args) {
+    StringBuilder sb = new StringBuilder();
+    string f = fileName.Trim();
+    bool quoted = f.Length > 1 && f.StartsWith("\"") && f.EndsWith("\"");
+    if (!quoted) sb.Append('"');
+    sb.Append(f);
+    if (!quoted) sb.Append('"');
+    foreach (string a in args ?? new string[0]) Append(sb, a ?? "");
+    return sb.ToString();
+  }
+  static IntPtr KillOnCloseJob() {
+    IntPtr j = CreateJobObjectW(IntPtr.Zero, null);
+    if (j == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateJobObject");
+    EXTENDED_LIMIT v = new EXTENDED_LIMIT(); v.BasicLimitInformation.LimitFlags = 0x2000;
+    int size = Marshal.SizeOf(v); IntPtr mem = Marshal.AllocHGlobal(size);
+    try {
+      Marshal.StructureToPtr(v, mem, false);
+      if (!SetInformationJobObject(j, 9, mem, (uint)size)) { int e = Marshal.GetLastWin32Error(); CloseHandle(j); throw new Win32Exception(e, "SetInformationJobObject"); }
+    } finally { Marshal.FreeHGlobal(mem); }
+    return j;
+  }
+  public static MlvJobChild StartSuspended(string fileName, string[] args, string cwd) {
+    MlvJobChild c = new MlvJobChild();
+    IntPtr inR = IntPtr.Zero, inW = IntPtr.Zero, outR = IntPtr.Zero, outW = IntPtr.Zero, errR = IntPtr.Zero, errW = IntPtr.Zero;
+    bool ok = false;
+    try {
+      c.job = KillOnCloseJob();
+      SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES(); sa.nLength = Marshal.SizeOf(sa); sa.bInheritHandle = 1;
+      if (!CreatePipe(out inR, out inW, ref sa, 0)) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe");
+      if (!CreatePipe(out outR, out outW, ref sa, 0)) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe");
+      if (!CreatePipe(out errR, out errW, ref sa, 0)) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe");
+      foreach (IntPtr mine in new IntPtr[] { inW, outR, errR }) {
+        if (!SetHandleInformation(mine, 1, 0)) throw new Win32Exception(Marshal.GetLastWin32Error(), "SetHandleInformation");
+      }
+      STARTUPINFO si = new STARTUPINFO(); si.cb = Marshal.SizeOf(si); si.dwFlags = 0x100;
+      si.hStdInput = inR; si.hStdOutput = outW; si.hStdError = errW;
+      PROCESS_INFORMATION pi;
+      // CREATE_SUSPENDED | CREATE_NO_WINDOW; the environment is inherited.
+      if (!CreateProcessW(null, new StringBuilder(CommandLine(fileName, args)), IntPtr.Zero, IntPtr.Zero, true, 0x4 | 0x08000000, IntPtr.Zero,
+                          string.IsNullOrEmpty(cwd) ? null : cwd, ref si, out pi))
+        throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcess");
+      c.hProcess = pi.hProcess; c.hThread = pi.hThread; c.Id = pi.dwProcessId;
+      if (!AssignProcessToJobObject(c.job, c.hProcess)) {
+        int e = Marshal.GetLastWin32Error(); TerminateProcess(c.hProcess, 1);
+        throw new Win32Exception(e, "AssignProcessToJobObject");
+      }
+      CloseHandle(inR); inR = IntPtr.Zero; CloseHandle(outW); outW = IntPtr.Zero; CloseHandle(errW); errW = IntPtr.Zero;
+      UTF8Encoding utf8 = new UTF8Encoding(false);
+      c.StandardInput = new FileStream(new SafeFileHandle(inW, true), FileAccess.Write, 4096, false); inW = IntPtr.Zero;
+      c.StandardOutput = new StreamReader(new FileStream(new SafeFileHandle(outR, true), FileAccess.Read, 4096, false), utf8, false, 4096); outR = IntPtr.Zero;
+      c.StandardError = new StreamReader(new FileStream(new SafeFileHandle(errR, true), FileAccess.Read, 4096, false), utf8, false, 4096); errR = IntPtr.Zero;
+      ok = true;
+      return c;
+    } finally {
+      foreach (IntPtr h in new IntPtr[] { inR, inW, outR, outW, errR, errW }) { if (h != IntPtr.Zero) CloseHandle(h); }
+      if (!ok) c.Dispose();
+    }
+  }
+  public void Resume() {
+    if (hThread == IntPtr.Zero) throw new InvalidOperationException("MlvJobChild already resumed");
+    if (ResumeThread(hThread) == -1) throw new Win32Exception(Marshal.GetLastWin32Error(), "ResumeThread");
+    CloseHandle(hThread); hThread = IntPtr.Zero;
+  }
+  public bool WaitForExit(int ms) {
+    uint r = WaitForSingleObject(hProcess, (uint)Math.Max(0, ms));
+    if (r == 0) return true;
+    if (r == 0x102) return false;
+    throw new Win32Exception(Marshal.GetLastWin32Error(), "WaitForSingleObject");
+  }
+  public bool HasExited { get { return WaitForExit(0); } }
+  public int ExitCode {
+    get {
+      if (!HasExited) throw new InvalidOperationException("MlvJobChild has not exited");
+      uint code; if (!GetExitCodeProcess(hProcess, out code)) throw new Win32Exception(Marshal.GetLastWin32Error(), "GetExitCodeProcess");
+      return unchecked((int)code);
+    }
+  }
+  // Kills every process in the job: the child and each descendant, whether or not the child is still alive.
+  public void Kill() {
+    if (job == IntPtr.Zero) return;
+    if (!TerminateJobObject(job, 1)) throw new Win32Exception(Marshal.GetLastWin32Error(), "TerminateJobObject");
+  }
+  // Kill-on-close: closing the job ends whatever is still in it. The readers are not disposed here (a read pending on
+  // another thread completes at EOF once the tree is gone).
+  public void Dispose() {
+    if (job != IntPtr.Zero) { TerminateJobObject(job, 1); CloseHandle(job); job = IntPtr.Zero; }
+    if (hThread != IntPtr.Zero) { CloseHandle(hThread); hThread = IntPtr.Zero; }
+    if (hProcess != IntPtr.Zero) { CloseHandle(hProcess); hProcess = IntPtr.Zero; }
+  }
+}
+'@
+}
 # LANE-MODEL-CURRENCY-SOL-6-2-1 r4 (r2b pass 3 A11): the resolver never gets more than this, and never more
 # than what is left of the lane's -TimeoutSec (the caller passes the smaller of the two).
 $CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000
@@ -399,46 +565,39 @@ function Resolve-CodexModelTier {
     if ($TimeoutMs -le 0) {
         throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out (no lane budget left to start it)"
     }
-    $resolverProc = $null
     # r5 (r4 pass A19): the resolver runs in its own kill-on-close job, so a grandchild that outlives it (and holds
     # its pipes) is stopped on every exit from this function, timeout or not, instead of leaking past the lane.
-    $resolverJob = [IntPtr]::Zero
+    # r6 (r5 pass 2 A3): it is CREATED inside that job, suspended (Import-MlvJobChild): with Process.Start followed by
+    # an assignment, a worker the interpreter started in between was outside the job and survived the kill.
+    $resolverChild = $null
     try {
     try {
-        $resolverPsi = [System.Diagnostics.ProcessStartInfo]::new($PythonExe)
-        foreach ($resolverArg in $resolverArgs) { [void]$resolverPsi.ArgumentList.Add($resolverArg) }
-        $resolverPsi.UseShellExecute = $false
-        $resolverPsi.CreateNoWindow = $true
-        $resolverPsi.RedirectStandardInput = $true
-        $resolverPsi.RedirectStandardOutput = $true
-        $resolverPsi.RedirectStandardError = $true
-        $resolverPsi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
-        $resolverPsi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+        Import-MlvJobChild
         # r5 pass 2 A4: `& python` ran in PowerShell's current location; so does this (a relative
         # MLV_CODEX_MODELS_CACHE is the operator's path, not the host process directory's).
-        $resolverPsi.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
-        $resolverJob = [MlvLaneJob]::CreateKillOnClose()
-        # r5 pass 2 A2: the setup above takes time; the deadline is read again immediately before the start.
+        $resolverCwd = (Get-Location -PSProvider FileSystem).ProviderPath
+        $resolverChild = [MlvJobChild]::StartSuspended($PythonExe, [string[]]$resolverArgs, $resolverCwd)
+        # r6 (r5 pass 2 A2): the deadline is read AFTER the setup and the creation and before the child runs at all,
+        # so a resolver whose creation ended past the deadline never executes (the old check preceded Process.Start).
         if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) {
             throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out (no lane budget left to start it)"
         }
-        $resolverProc = [System.Diagnostics.Process]::Start($resolverPsi)
-        [MlvLaneJob]::AssignOrThrow($resolverJob, $resolverProc.Handle)
-        $resolverStdout = $resolverProc.StandardOutput.ReadToEndAsync()
-        $resolverStderr = $resolverProc.StandardError.ReadToEndAsync()
-        $resolverProc.StandardInput.Close()
+        $resolverChild.Resume()
+        $resolverChild.StandardInput.Close()
+        $resolverStdout = $resolverChild.StandardOutput.ReadToEndAsync()
+        $resolverStderr = $resolverChild.StandardError.ReadToEndAsync()
         # r5 pass 2 A2: Floor, never Ceiling: 0.1 ms left is no time to wait, not a fresh 1 ms.
         $resolverLeftMs = [int][math]::Floor([math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds))
-        $resolverExited = $resolverLeftMs -gt 0 -and $resolverProc.WaitForExit($resolverLeftMs)
+        $resolverExited = $resolverLeftMs -gt 0 -and $resolverChild.WaitForExit($resolverLeftMs)
         if ($resolverExited -and $Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) { $resolverExited = $false }
     } catch {
-        if ($null -ne $resolverProc) { try { $resolverProc.Kill($true) } catch { } }
+        if ($null -ne $resolverChild) { try { $resolverChild.Kill() } catch { } }
         if ($_.Exception.Message -like 'codex-tier-resolution-failed:*') { throw }
         throw "codex-tier-resolution-failed: interpreter invocation threw for tier '$Tier': $($_.Exception.Message)"
     }
     if (-not $resolverExited) {
         $resolverKillNote = ''
-        try { [MlvLaneJob]::TerminateOrThrow($resolverJob) } catch { $resolverKillNote = "; job kill failed: $($_.Exception.Message)" }
+        try { $resolverChild.Kill() } catch { $resolverKillNote = "; job kill failed: $($_.Exception.Message)" }
         throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out after $([math]::Round($TimeoutMs / 1000.0, 1)) s$resolverKillNote"
     }
     # A grandchild holding the pipes must not turn the bounded wait into an unbounded drain. r5 (r4 pass A1): the
@@ -449,14 +608,14 @@ function Resolve-CodexModelTier {
     try { $resolverDrained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($resolverStdout, $resolverStderr), $resolverDrainMs) } catch { $resolverDrained = $false }
     if (-not $resolverDrained -or $Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) {
         $resolverKillNote = ''
-        try { [MlvLaneJob]::TerminateOrThrow($resolverJob) } catch { $resolverKillNote = "; job kill failed: $($_.Exception.Message)" }
+        try { $resolverChild.Kill() } catch { $resolverKillNote = "; job kill failed: $($_.Exception.Message)" }
         throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out draining its output after $([math]::Round($TimeoutMs / 1000.0, 1)) s (a child held the pipes)$resolverKillNote"
     }
+    $resolverExit = $resolverChild.ExitCode
     } finally {
         # Kill-on-close: whatever the resolver left running ends with this handle.
-        if ($resolverJob -ne [IntPtr]::Zero) { [void][MlvLaneJob]::CloseHandle($resolverJob) }
+        if ($null -ne $resolverChild) { $resolverChild.Dispose() }
     }
-    $resolverExit = $resolverProc.ExitCode
     $resolverOutputText = [string]$resolverStdout.Result
     $resolverErrorText = [string]$resolverStderr.Result
     try {
@@ -583,32 +742,35 @@ function Get-CodexMcpDisableArgs {
         # unsupported shim is refused before this probe and the probe never runs the shim through cmd.exe.
         [Parameter(Mandatory = $true)]$CodexLaunch,
         [Parameter(Mandatory = $true)][string]$WorkDir,
-        [Parameter(Mandatory = $true)][int]$TimeoutMs
+        # r6 (r5 pass 2 A2): the LANE's clock and the point on it where this probe's time ends (the caller passes
+        # min(now + 60 s, the lane's -TimeoutSec)). A millisecond count computed by the caller went stale if the
+        # launcher was descheduled before this call, and a fresh stopwatch here then started Codex past the lane deadline.
+        [Parameter(Mandatory = $true)][System.Diagnostics.Stopwatch]$Clock,
+        [Parameter(Mandatory = $true)][double]$DeadlineMs
     )
     $featureArgs = @()
     foreach ($f in $CODEX_MCP_DISABLED_FEATURES) { $featureArgs += @('-c', "features.$f=false") }
     $listPsi = [System.Diagnostics.ProcessStartInfo]::new()
-    $listPsi.WorkingDirectory = $WorkDir
-    $listPsi.UseShellExecute = $false
-    $listPsi.CreateNoWindow = $true
-    $listPsi.RedirectStandardInput = $true
-    $listPsi.RedirectStandardOutput = $true
-    $listPsi.RedirectStandardError = $true
+    $listChild = $null
+    $TimeoutMs = [int][math]::Floor([math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds))
     try {
-        # MCP-LIST-STREAM-BOUND-1: ONE shared deadline from the probe start covers the exit wait AND
-        # the stream drain (the drain gets what is LEFT of $TimeoutMs, never a fresh timeout, and the
-        # budget itself is not shrunk to make room for it). A descendant that keeps the redirected
-        # pipe open after the wrapper exits can no longer block the launch in an unbounded
-        # `.Result`, and each stream is capped as it arrives; overflow refuses, never truncates.
-        $probeBudgetMs = [math]::Max(1, $TimeoutMs)
-        $probeSw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        # MCP-LIST-STREAM-BOUND-1: ONE shared deadline covers the exit wait AND the stream drain (the drain gets what
+        # is LEFT of it, never a fresh timeout). A descendant that keeps the redirected pipe open after the wrapper
+        # exits can no longer block the launch in an unbounded `.Result`, and each stream is capped as it arrives;
+        # overflow refuses, never truncates. r6 (r5 pass 2 A2/A3, r5 pass 1 A19 sibling): the probe is created
+        # suspended inside its own kill-on-close job (Import-MlvJobChild), the deadline is read again before it runs,
+        # and leaving this function by any route kills its whole tree, also a grandchild of an exited wrapper.
+        if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) { throw [TimeoutException]::new('launch-budget-exhausted') }
         Set-CodexLaunchStartInfo -Psi $listPsi -Launch $CodexLaunch -Argv @('mcp', 'list', '--json', '-c', 'features.plugins=false')
-        if ($probeSw.ElapsedMilliseconds -ge $probeBudgetMs) { throw [TimeoutException]::new('launch-budget-exhausted') }
-        $listProc = [System.Diagnostics.Process]::Start($listPsi)
-        $listProc.StandardInput.Close()
+        Import-MlvJobChild
+        $listChild = [MlvJobChild]::StartSuspended([string]$listPsi.FileName, [string[]]@($listPsi.ArgumentList), $WorkDir)
+        if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) { throw [TimeoutException]::new('launch-budget-exhausted') }
+        $listChild.Resume()
+        $listChild.StandardInput.Close()
         $pipes = @(
-            @{ Name = 'stdout'; Reader = $listProc.StandardOutput; Task = $null; Eof = $false; Buf = [char[]]::new(4096); Text = [System.Text.StringBuilder]::new() },
-            @{ Name = 'stderr'; Reader = $listProc.StandardError; Task = $null; Eof = $false; Buf = [char[]]::new(4096); Text = [System.Text.StringBuilder]::new() }
+            @{ Name = 'stdout'; Reader = $listChild.StandardOutput; Task = $null; Eof = $false; Buf = [char[]]::new(4096); Text = [System.Text.StringBuilder]::new() },
+            @{ Name = 'stderr'; Reader = $listChild.StandardError; Task = $null; Eof = $false; Buf = [char[]]::new(4096); Text = [System.Text.StringBuilder]::new() }
         )
         while ($true) {
             foreach ($pipe in $pipes) {
@@ -618,37 +780,41 @@ function Get-CodexMcpDisableArgs {
                     $pipe.Task = $null
                     if ($got -le 0) { $pipe.Eof = $true; continue }
                     if ($pipe.Text.Length + $got -gt $CODEX_MCP_LIST_STREAM_CAP_CHARS) {
-                        try { $listProc.Kill($true) } catch { }
+                        try { $listChild.Kill() } catch { }
                         throw "codex-mcp-list-unreadable: 'codex mcp list --json' $($pipe.Name) exceeded the $CODEX_MCP_LIST_STREAM_CAP_CHARS character cap"
                     }
                     [void]$pipe.Text.Append($pipe.Buf, 0, $got)
                 }
                 if (-not $pipe.Eof -and $null -eq $pipe.Task) { $pipe.Task = $pipe.Reader.ReadAsync($pipe.Buf, 0, $pipe.Buf.Length) }
             }
-            $listExited = $listProc.HasExited
+            $listExited = $listChild.HasExited
             # r5 (r4 pass A1 sibling :563): the deadline is checked BEFORE the success break, so an exit and EOF
             # that land after it (the loop was descheduled, or a descendant held the pipe until then) are refused.
-            if ($probeSw.ElapsedMilliseconds -ge $probeBudgetMs) {
+            if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) {
+                try { $listChild.Kill() } catch { }
                 if (-not $listExited) {
-                    try { $listProc.Kill($true) } catch { }
                     throw "codex-mcp-list-unreadable: 'codex mcp list --json' did not exit within $TimeoutMs ms"
                 }
                 throw "codex-mcp-list-unreadable: output streams did not close within $TimeoutMs ms (a descendant may hold the pipe)"
             }
             if ($listExited -and $pipes[0].Eof -and $pipes[1].Eof) { break }
             $pending = @($pipes | Where-Object { -not $_.Eof -and $null -ne $_.Task } | ForEach-Object { $_.Task })
-            $napMs = [int][math]::Max(1, [math]::Min(25, $probeBudgetMs - $probeSw.ElapsedMilliseconds))
+            # Floor, so the nap never outlasts the deadline (0.4 ms left is 0, and the next pass refuses).
+            $napMs = [int][math]::Max(0, [math]::Min(25.0, [math]::Floor($DeadlineMs - $Clock.Elapsed.TotalMilliseconds)))
             if ($pending.Count -gt 0) { [void][System.Threading.Tasks.Task]::WaitAny([System.Threading.Tasks.Task[]]$pending, $napMs) }
-            else { Start-Sleep -Milliseconds $napMs }
+            elseif ($napMs -gt 0) { [void]$listChild.WaitForExit($napMs) }
         }
-        $listProc.WaitForExit()
-        $listExit = $listProc.ExitCode
+        $listExit = $listChild.ExitCode
         $listText = $pipes[0].Text.ToString()
         $listErrText = $pipes[1].Text.ToString()
     } catch {
         if ($_.Exception -is [TimeoutException]) { throw }
         if ($_.Exception.Message -like 'codex-mcp-list-unreadable:*' -or $_.Exception.Message -like 'codex-shim-*' -or $_.Exception.Message -like 'codex-args-too-long:*') { throw }
         throw "codex-mcp-list-unreadable: could not run 'codex mcp list --json': $($_.Exception.Message)"
+    }
+    } finally {
+        # Kill-on-close: a descendant still holding the list's pipes ends here, on success and on every refusal.
+        if ($null -ne $listChild) { $listChild.Dispose() }
     }
     if ($listExit -ne 0) {
         throw "codex-mcp-list-unreadable: 'codex mcp list --json' exited $listExit`: $listErrText $listText"
@@ -712,47 +878,56 @@ function Test-OrdinalMember([object[]]$Allowed, $Value) {
 function Get-CodexCliVersion {
     param(
         [Parameter(Mandatory = $true)][string]$CodexExe,
-        [int]$TimeoutMs = 15000
+        [int]$TimeoutMs = 15000,
+        # r6 (r5 pass 2 A2 sibling, the in-lane global fallback): an optional point on the LANE's clock past which the
+        # probe never starts or waits; the probe's own budget is then the smaller of $TimeoutMs and what is left of it.
+        [System.Diagnostics.Stopwatch]$LaneClock = $null,
+        [double]$LaneDeadlineMs = 0
     )
     $outerShimDeadline = $script:CodexShimDeadline
+    $vChild = $null
+    # One deadline for the whole probe, counted from here: the shim reads, the start, the exit wait and the drain.
+    $vSw = [System.Diagnostics.Stopwatch]::StartNew()
+    if ($null -ne $LaneClock) {
+        $TimeoutMs = [int][math]::Min([double]$TimeoutMs, [math]::Floor([math]::Max(0.0, $LaneDeadlineMs - $LaneClock.Elapsed.TotalMilliseconds)))
+        if ($TimeoutMs -le 0) { return $null }
+    }
     try {
         if (-not (Test-Path -LiteralPath $CodexExe -PathType Leaf)) { return $null }
         $vPsi = [System.Diagnostics.ProcessStartInfo]::new()
         # r12 (ADVISORY A3 on c4f381a7): the probe runs the RESOLVED launch, so an unsupported shim is never run (it answers $null here and
-        # the lane refuses it, typed, at its own resolution); the shim is re-hashed immediately before this Process.Start.
+        # the lane refuses it, typed, at its own resolution); the shim is re-hashed immediately before the start.
         # r12 fix iteration 1 (adversary A2 on 2d55c467): the shim reads count against the same $TimeoutMs as the process wait.
-        $vSw = [System.Diagnostics.Stopwatch]::StartNew()
-        $script:CodexShimDeadline = Get-CodexShimDeadline -Ms $TimeoutMs
+        $script:CodexShimDeadline = Get-CodexShimDeadline -Ms ([int][math]::Max(1.0, $TimeoutMs - $vSw.Elapsed.TotalMilliseconds))
         $vLaunch = Resolve-CodexShimLaunch -Exe $CodexExe
-        $vPsi.UseShellExecute = $false
-        $vPsi.CreateNoWindow = $true
-        $vPsi.RedirectStandardInput = $true
-        $vPsi.RedirectStandardOutput = $true
-        $vPsi.RedirectStandardError = $true
         Set-CodexLaunchStartInfo -Psi $vPsi -Launch $vLaunch -Argv @('--version')
-        $vLeftMs = [int]($TimeoutMs - $vSw.ElapsedMilliseconds)
-        if ($vLeftMs -le 0) { return $null }
-        $vProc = [System.Diagnostics.Process]::Start($vPsi)
-        $vProc.StandardInput.Close()
-        $vOut = $vProc.StandardOutput.ReadToEndAsync()
-        $vErr = $vProc.StandardError.ReadToEndAsync()
-        if (-not $vProc.WaitForExit($vLeftMs)) {
-            try { $vProc.Kill($true) } catch { }
-            return $null
-        }
+        # r6 (r5 pass 2 A2, r5 pass 1 A19 siblings): created suspended inside its own kill-on-close job; the deadline is
+        # read again AFTER the creation and before the child runs, and every wait is computed after that, from the clock.
+        Import-MlvJobChild
+        if ($vSw.Elapsed.TotalMilliseconds -ge $TimeoutMs) { return $null }
+        $vChild = [MlvJobChild]::StartSuspended([string]$vPsi.FileName, [string[]]@($vPsi.ArgumentList), $null)
+        if ($vSw.Elapsed.TotalMilliseconds -ge $TimeoutMs) { return $null }
+        $vChild.Resume()
+        $vChild.StandardInput.Close()
+        $vOut = $vChild.StandardOutput.ReadToEndAsync()
+        $vErr = $vChild.StandardError.ReadToEndAsync()
+        $vLeftMs = [int][math]::Floor([math]::Max(0.0, $TimeoutMs - $vSw.Elapsed.TotalMilliseconds))
+        if (-not ($vLeftMs -gt 0 -and $vChild.WaitForExit($vLeftMs))) { return $null }
         # r5 (r4 pass A1 siblings :670/:676): no unbounded WaitForExit() or .Result after the exit. The output
         # drain gets only what is left of $TimeoutMs, and an answer that completes after it is no answer.
-        $vDrainMs = [int][math]::Max(0, $TimeoutMs - $vSw.ElapsedMilliseconds)
+        $vDrainMs = [int][math]::Floor([math]::Max(0.0, $TimeoutMs - $vSw.Elapsed.TotalMilliseconds))
         $vDrained = $false
         try { $vDrained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($vOut, $vErr), $vDrainMs) } catch { $vDrained = $false }
         # r5 (r4 pass A5): full precision and refused AT the deadline, so a 0.4 ms overrun is not truncated onto it.
         if (-not $vDrained -or $vSw.Elapsed.TotalMilliseconds -ge $TimeoutMs) { return $null }
-        if ($vProc.ExitCode -ne 0) { return $null }
+        if ($vChild.ExitCode -ne 0) { return $null }
         if ($vOut.Result -match '(?m)^codex-cli\s+(\S+)\s*$') { return $Matches[1] }
         return $null
     } catch {
         return $null
     } finally {
+        # Kill-on-close: the probe's whole tree ends here on every route, also a grandchild of an exited parent.
+        if ($null -ne $vChild) { try { $vChild.Dispose() } catch { } }
         # r14 (Dot B4): the narrowing lasts as long as this probe. Left in place, the lane's own deadline (Get-CodexShimDeadline keeps the earlier of the two) inherited this
         # probe's budget, and a later shim read inside a much longer lane budget ended in launch-budget-exhausted.
         $script:CodexShimDeadline = $outerShimDeadline
@@ -845,13 +1020,17 @@ function Set-CodexExeStampModelUnprobed {
     param(
         [Parameter(Mandatory = $true)]$ExeStamp,
         [Parameter(Mandatory = $true)][string]$Model,
-        [Parameter(Mandatory = $true)][string]$GlobalExe
+        [Parameter(Mandatory = $true)][string]$GlobalExe,
+        # r6 (r5 pass 2 A2 sibling): inside a lane the probe is bounded by the lane's own deadline as well.
+        [System.Diagnostics.Stopwatch]$LaneClock = $null,
+        [double]$LaneDeadlineMs = 0
     )
     $probedText = if (@($ExeStamp.probedModels).Count -gt 0) { @($ExeStamp.probedModels) -join ', ' } else { 'none recorded' }
     $ExeStamp.pinState = 'PIN_MODEL_UNPROBED'
     $ExeStamp.detail = "resolved model '$Model' is not among the models pinned codex $($ExeStamp.pinVersion) probed ($probedText)"
     $ExeStamp.path = $GlobalExe
-    $ExeStamp.version = Get-CodexCliVersion -CodexExe $GlobalExe
+    $ExeStamp.version = if ($null -ne $LaneClock) { Get-CodexCliVersion -CodexExe $GlobalExe -LaneClock $LaneClock -LaneDeadlineMs $LaneDeadlineMs }
+                        else { Get-CodexCliVersion -CodexExe $GlobalExe }
     $ExeStamp.pinWindowsSandbox = $null
 }
 
@@ -2913,7 +3092,8 @@ if ($cfg.engine -eq 'claude') {
     if ($CodexExeStamp -and $CodexExeStamp.pinState -eq 'PINNED') {
         $unprobed = Test-PinModelUnprobed -ExeStamp $CodexExeStamp -Model $codexLaunchModel
         if ($unprobed) {
-            Set-CodexExeStampModelUnprobed -ExeStamp $CodexExeStamp -Model $codexLaunchModel -GlobalExe $CODEX_EXE_GLOBAL
+            Set-CodexExeStampModelUnprobed -ExeStamp $CodexExeStamp -Model $codexLaunchModel -GlobalExe $CODEX_EXE_GLOBAL `
+                -LaneClock $sw -LaneDeadlineMs ($TimeoutSec * 1000.0)
             $CODEX_EXE = $CODEX_EXE_GLOBAL
             $REAL_CODEX_EXE = $CODEX_EXE_GLOBAL
             $exe = $CODEX_EXE
@@ -2958,10 +3138,11 @@ if ($cfg.engine -eq 'claude') {
     $mcpServers = 'default'; $mcpDisabledServers = @(); $mcpArgs = @()
     if ($sandbox -eq 'read-only') {
         # r5 (r4 pass A6 sibling): no budget is manufactured from a spent lane; zero or less is the typed launch-budget timeout.
+        # r6 (r5 pass 2 A2): a POINT on the lane's clock, read again inside the call, never a duration computed here.
         $mcpListLeftMs = ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds
         if ($mcpListLeftMs -lt 1.0) { throw [TimeoutException]::new('launch-budget-exhausted') }
-        $mcpListTimeoutMs = [int][math]::Min(60000.0, [math]::Floor($mcpListLeftMs))
-        $mcpDisable = Get-CodexMcpDisableArgs -CodexLaunch $codexLaunch -WorkDir $WorkDir -TimeoutMs $mcpListTimeoutMs
+        $mcpListDeadlineMs = [math]::Min($sw.Elapsed.TotalMilliseconds + 60000.0, $TimeoutSec * 1000.0)
+        $mcpDisable = Get-CodexMcpDisableArgs -CodexLaunch $codexLaunch -WorkDir $WorkDir -Clock $sw -DeadlineMs $mcpListDeadlineMs
         $mcpServers = 'disabled'; $mcpDisabledServers = @($mcpDisable.Servers); $mcpArgs = @($mcpDisable.Args)
     }
     # VISUAL-JUDGE-TERRA-LANE-1: `-i, --image <FILE>...` is VARIADIC on codex 0.160.1 (codex-image-flag.txt), so
