@@ -25,6 +25,7 @@
 #include "PlaybackFrameRange.h"
 #include "PlaybackGatePolicy.h"
 #include "PlaybackPrepPresentationPolicy.h"
+#include "PresentSetupSampleReader.h"
 #include "VisualCaptureSourceDifference.h"
 #include "ClipOpenAbortPolicy.h"
 #include "ResizeStillDrawingWait.h"
@@ -769,43 +770,8 @@ static QString telemetryStringValue( const QJsonObject &telemetry,
     return telemetry.value( QString::fromLatin1( key ) ).toString();
 }
 
-// PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1: a present's setup total and timed parts as stageTimingTelemetry
-// carries them (one reader for the presented frame and the present that showed nothing).
-static playback_slip::PresentSetupSample presentSetupSampleFromTelemetry( const QJsonObject &timing )
-{
-    using playback_slip::SetupPart;
-    playback_slip::PresentSetupSample s;
-    s.totalMs = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_ms" );
-    const auto part = [&s]( SetupPart p ) -> double & { return s.partsMs[static_cast<size_t>( p )]; };
-    part( SetupPart::Program ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_program_ms" );
-    part( SetupPart::Lut ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_lut_ms" );
-    part( SetupPart::BlurDrain ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_drain_ms" );
-    part( SetupPart::BlurUpload ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_upload_ms" );
-    part( SetupPart::BlurCheck ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_check_ms" );
-    part( SetupPart::Realloc ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_realloc_ms" );
-    part( SetupPart::Sampling ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_sampling_ms" );
-    // r5 (r4 adversary pass 10 A1): the presenter allocated a fresh texture (never startup)
-    s.textureAllocated = telemetryBoolValue( timing, "gpu_playback_recon_texture_present_setup_texture_allocated" );
-    return s;
-}
-
-// The same, straight from a presenter's setup snapshot and its setup_ms (before a later presenter replaces them).
-static playback_slip::PresentSetupSample presentSetupSampleFromTiming( const GpuPresentSetupTiming &st, double setupMs )
-{
-    using playback_slip::SetupPart;
-    playback_slip::PresentSetupSample s;
-    s.totalMs = setupMs;
-    const auto part = [&s]( SetupPart p ) -> double & { return s.partsMs[static_cast<size_t>( p )]; };
-    part( SetupPart::Program ) = st.program_ms;
-    part( SetupPart::Lut ) = st.lut_ms;
-    part( SetupPart::BlurDrain ) = st.blur_drain_ms;
-    part( SetupPart::BlurUpload ) = st.blur_upload_ms;
-    part( SetupPart::BlurCheck ) = st.blur_check_ms;
-    part( SetupPart::Realloc ) = st.realloc_ms;
-    part( SetupPart::Sampling ) = st.sampling_ms;
-    s.textureAllocated = st.texture_allocated;   // r5 (r4 adversary pass 10 A1)
-    return s;
-}
+// PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r7 (CoS G10): the setup-sample readers live in PresentSetupSampleReader.h
+// (present_setup_reader::fromTelemetry / fromTiming / forPresentedFrame), where a console test drives them.
 
 static bool buildPostWbRawFloatFromRggbBayer16( const uint16_t *bayer16,
                                                 size_t bayerWords,
@@ -6617,7 +6583,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             // A2): an attempt that stopped before the texture allocation never takes the allocation's ordinal.
             if( m_playbackSmokeActive && texturePresentSetupTimingKnown )
                 m_playbackSlipHistogram.noteUnreportedSetupBlock(
-                    presentSetupSampleFromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms ) );
+                    present_setup_reader::fromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms ) );
             framePresentedByViewport =
                 GpuDisplayViewport::presentGpuPlaybackReconTexture(
                     ui->graphicsView,
@@ -6886,7 +6852,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             readyFrame.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_setup_sampling_ms"), st.sampling_ms );
             // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5: the presenter allocated a fresh texture (read back by
-            // presentSetupSampleFromTelemetry; an allocation is never startup)
+            // present_setup_reader::fromTelemetry; an allocation is never startup)
             readyFrame.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_setup_texture_allocated"), st.texture_allocated );
             readyFrame.stageTimingTelemetry.insert(
@@ -7579,7 +7545,8 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         // shows nothing never reaches notePresentSetup; the startup window still counts it (smoke sessions only).
         if( m_playbackSmokeActive
          && readyFrame.stageTimingTelemetry.contains( QStringLiteral("gpu_playback_recon_texture_present_setup_program_ms") ) )
-            m_playbackSlipHistogram.noteUnreportedSetupBlock( presentSetupSampleFromTelemetry( readyFrame.stageTimingTelemetry ) );
+            m_playbackSlipHistogram.noteUnreportedSetupBlock(
+                present_setup_reader::fromTelemetry( readyFrame.stageTimingTelemetry ) );
         logInteractionEvent(
             QStringLiteral("draw_frame_ready.present_nothing"),
             QStringLiteral("serial=%1 display_frame=%2 amaze_texture_candidate=%3 "
@@ -29783,31 +29750,14 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         // PLAYBACK-GL-PRESENT-SETUP-STALL-1: the texture-present setup split, only for a present a presenter ran.
         if( timing.contains( QStringLiteral("gpu_playback_recon_texture_present_setup_program_ms") ) )
         {
-            using playback_slip::SetupPart;
-            playback_slip::PresentSetupSample setupSample = presentSetupSampleFromTelemetry( timing );
-            setupSample.lutRebuilt = telemetryBoolValue( timing, "gpu_playback_recon_texture_present_setup_lut_rebuilt" );
             const QByteArray lutMiss = timing.value(
                 QStringLiteral("gpu_playback_recon_texture_present_setup_lut_miss") ).toString().toLatin1();
-            setupSample.lutMiss = lutMiss.constData();   // copied by notePresentSetup before lutMiss goes away
-            // PLAYBACK-PRESENT-TAIL-TIMING-1: this frame's own tail (presentPlaybackPreparedFrame read it for this frame)
-            const GpuPresentTailTiming &tail = m_lastPresentTailTiming;
-            setupSample.tailKnown = m_lastPresentTailTimingKnown;
-            setupSample.tail.prevKnown = tail.prev_known;
-            setupSample.tail.prevPostPaintMs = tail.prev_post_paint_ms;
-            setupSample.tail.prevPostSwapMs = tail.prev_post_swap_ms;
-            setupSample.tail.swapReturnToSetupMs = tail.swap_return_to_setup_ms;
-            setupSample.tail.qtPaintSwaps = tail.qt_paint_swaps;
-            setupSample.tail.qtPaintSwapMaxMs = tail.qt_paint_swap_max_ms;
-            setupSample.tail.grabSwaps = tail.grab_swaps;
-            setupSample.tail.guiIdleKnown = tail.gui_idle_known;
-            setupSample.tail.guiIdleMs = tail.gui_idle_ms;
-            setupSample.tail.guiIdleWaits = tail.gui_idle_waits;
-            setupSample.tail.runnerSleepMs = tail.runner_sleep_ms;
-            setupSample.tail.runnerSleeps = tail.runner_sleeps;
-            setupSample.fullscreen = isFullScreen();
-            // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: this same present's display frame (startup vs steady)
-            setupSample.displayFrame = slipSample.displayFrame;
-            m_playbackSlipHistogram.notePresentSetup( setupSample );
+            // PLAYBACK-PRESENT-TAIL-TIMING-1: this frame's own tail (presentPlaybackPreparedFrame read it for this frame);
+            // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: this same present's display frame (startup vs steady). r7 (CoS G10):
+            // the sample goes straight from the tested reader into notePresentSetup, with no local copy to overwrite.
+            m_playbackSlipHistogram.notePresentSetup( present_setup_reader::forPresentedFrame(
+                timing, lutMiss.constData(), m_lastPresentTailTimingKnown, m_lastPresentTailTiming, isFullScreen(),
+                slipSample.displayFrame ) );   // lutMiss outlives the call (notePresentSetup copies it)
         }
     }
     const double presentDrawPresentMs = drawImageMs + drawPresentMs;

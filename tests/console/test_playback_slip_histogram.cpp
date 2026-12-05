@@ -6,6 +6,7 @@
 #include "../common/repo_paths.h"
 
 #include <QFile>
+#include <QJsonObject>
 #include <QString>
 #include <QTextStream>
 
@@ -13,9 +14,11 @@
 #include "../../platform/qt/PlaybackNativePaceGuard.h"
 #include "../../platform/qt/PlaybackSlipHistogram.h"
 #include "../../platform/qt/PlaybackFrameRange.h"
+#include "../../platform/qt/PresentSetupSampleReader.h"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -1128,22 +1131,27 @@ TEST(PlaybackSlipHistogram, MainWindowCountsReplacedAndUnpresentedSetupBlocks)
     ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "noteUnreportedSetupBlocks(" ) ) ) );
     ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "m_playbackSlipHistogram.noteUnreportedSetupBlock(" ) ) ) );
     const int replaced = source.indexOf( QStringLiteral(
-        "presentSetupSampleFromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms )" ) );
+        "present_setup_reader::fromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms )" ) );
     const int rawCall = source.indexOf( QStringLiteral( "GpuDisplayViewport::presentGpuPlaybackReconTexture(" ) );
     ASSERT_TRUE( replaced > 0 );
     ASSERT_TRUE( rawCall > replaced );   // counted BEFORE the raw presenter replaces the snapshot
     const int nothing = source.indexOf( QStringLiteral( "m_presentNothingDropCount.fetch_add( 1, std::memory_order_acq_rel );" ) );
     const int nothingNote = source.indexOf(
-        QStringLiteral( "noteUnreportedSetupBlock( presentSetupSampleFromTelemetry( readyFrame.stageTimingTelemetry ) )" ) );
+        QStringLiteral( "noteUnreportedSetupBlock(\n"
+                        "                present_setup_reader::fromTelemetry( readyFrame.stageTimingTelemetry ) )" ) );
     ASSERT_TRUE( nothing > 0 );
     ASSERT_TRUE( nothingNote > nothing );
-    // the definition, the presented-frame reader and the present-nothing reader
-    ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "presentSetupSampleFromTelemetry( " ) ) ) );
+    // r7 (CoS G10): the readers moved to PresentSetupSampleReader.h. MainWindow calls the present-nothing reader once and
+    // the presented-frame reader once (straight into notePresentSetup), and defines neither.
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "present_setup_reader::fromTelemetry( " ) ) ) );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "present_setup_reader::forPresentedFrame(" ) ) ) );
+    ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "presentSetupSampleFromTelemetry" ) ) ) );
+    ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "presentSetupSampleFromTiming" ) ) ) );
     // r2 iteration 2 (pass 5 A6): each call's whole guard is pinned, so a "false &&" (or any other guard) fails here
     ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral(
         "            if( m_playbackSmokeActive && texturePresentSetupTimingKnown )\n"
         "                m_playbackSlipHistogram.noteUnreportedSetupBlock(\n"
-        "                    presentSetupSampleFromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms ) );\n"
+        "                    present_setup_reader::fromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms ) );\n"
         "            framePresentedByViewport =\n"
         "                GpuDisplayViewport::presentGpuPlaybackReconTexture(" ) ) ) );
     ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral(
@@ -1152,7 +1160,8 @@ TEST(PlaybackSlipHistogram, MainWindowCountsReplacedAndUnpresentedSetupBlocks)
         "        // shows nothing never reaches notePresentSetup; the startup window still counts it (smoke sessions only).\n"
         "        if( m_playbackSmokeActive\n"
         "         && readyFrame.stageTimingTelemetry.contains( QStringLiteral(\"gpu_playback_recon_texture_present_setup_program_ms\") ) )\n"
-        "            m_playbackSlipHistogram.noteUnreportedSetupBlock( presentSetupSampleFromTelemetry( readyFrame.stageTimingTelemetry ) );\n" ) ) ) );
+        "            m_playbackSlipHistogram.noteUnreportedSetupBlock(\n"
+        "                present_setup_reader::fromTelemetry( readyFrame.stageTimingTelemetry ) );\n" ) ) ) );
     // and the raw presenter call sits in the block whose guard admits the AMaZE attempt's fallback
     const int rawGuard = source.lastIndexOf( QStringLiteral( "&& !cpuAmazeSkippedForGpuTextureNoReadback )" ), rawCall );
     ASSERT_TRUE( rawGuard > 0 && rawGuard < replaced );
@@ -2582,9 +2591,13 @@ TEST(PlaybackSlipHistogram, EveryPresenterAllocationSetsTheTextureAllocatedFlag)
         ASSERT_TRUE( sampling > at );
         from = at + 1;
     }
-    ASSERT_EQ( 1, static_cast<int>( mainWindow.count( QStringLiteral( "s.textureAllocated = st.texture_allocated;" ) ) ) );
-    ASSERT_EQ( 1, static_cast<int>( mainWindow.count( QStringLiteral(
-        "s.textureAllocated = telemetryBoolValue( timing, \"gpu_playback_recon_texture_present_setup_texture_allocated\" );" ) ) ) );
+    // r7 (CoS G10): the two readers moved from MainWindow.cpp to PresentSetupSampleReader.h
+    const QString reader = read( "platform/qt/PresentSetupSampleReader.h" );
+    ASSERT_FALSE( reader.isEmpty() );
+    ASSERT_EQ( 1, static_cast<int>( reader.count( QStringLiteral( "s.textureAllocated = st.texture_allocated;" ) ) ) );
+    ASSERT_EQ( 1, static_cast<int>( reader.count( QStringLiteral(
+        "s.textureAllocated = timing.value(\n"
+        "        QStringLiteral( \"gpu_playback_recon_texture_present_setup_texture_allocated\" ) ).toBool();" ) ) ) );
     ASSERT_EQ( 1, static_cast<int>( mainWindow.count( QStringLiteral(
         "QStringLiteral(\"gpu_playback_recon_texture_present_setup_texture_allocated\"), st.texture_allocated );" ) ) ) );
     // r5 iteration 1 (r5 adversary pass 11 A1): each set is guarded by a texture that was really created with storage
@@ -2653,17 +2666,26 @@ TEST(PlaybackSlipHistogram, NoLaterWriteOverwritesTheTextureAllocatedFlag)
     // the presenters: only the guarded sets mention the field (2 in the window, 3 in the viewport)
     ASSERT_EQ( 2, count( window, "texture_allocated" ) );
     ASSERT_EQ( 3, count( viewport, "texture_allocated" ) );
-    // MainWindow: the two reader assignments are the only mentions of the sample field
-    ASSERT_EQ( 2, count( mainWindow, "textureAllocated" ) );
-    // and the snapshot field / telemetry key appear only in the one insert (key + field) and the two readers
-    ASSERT_EQ( 4, count( mainWindow, "texture_allocated" ) );
-    ASSERT_EQ( 2, count( mainWindow, "\"gpu_playback_recon_texture_present_setup_texture_allocated\"" ) );
+    // r7 (CoS G10): the readers live in PresentSetupSampleReader.h. MainWindow never mentions the sample field (it has
+    // no local sample to overwrite: the presented frame's reader feeds notePresentSetup directly), and the snapshot field
+    // and telemetry key appear only in the one insert (key + field).
+    const QString reader = read( "platform/qt/PresentSetupSampleReader.h" );
+    ASSERT_FALSE( reader.isEmpty() );
+    ASSERT_EQ( 0, count( mainWindow, "textureAllocated" ) );
+    ASSERT_EQ( 2, count( mainWindow, "texture_allocated" ) );
+    ASSERT_EQ( 1, count( mainWindow, "\"gpu_playback_recon_texture_present_setup_texture_allocated\"" ) );
+    // the reader header: the two reader assignments are the only mentions of the sample field, and the key and the
+    // snapshot field appear once each
+    ASSERT_EQ( 2, count( reader, "textureAllocated" ) );
+    ASSERT_EQ( 2, count( reader, "texture_allocated" ) );
+    ASSERT_EQ( 1, count( reader, "\"gpu_playback_recon_texture_present_setup_texture_allocated\"" ) );
     // each reader assigns the flag as its last statement
-    ASSERT_EQ( 1, count( mainWindow,
-        "    s.textureAllocated = telemetryBoolValue( timing, \"gpu_playback_recon_texture_present_setup_texture_allocated\" );\n"
+    ASSERT_EQ( 1, count( reader,
+        "    s.textureAllocated = timing.value(\n"
+        "        QStringLiteral( \"gpu_playback_recon_texture_present_setup_texture_allocated\" ) ).toBool();\n"
         "    return s;\n"
         "}\n" ) );
-    ASSERT_EQ( 1, count( mainWindow,
+    ASSERT_EQ( 1, count( reader,
         "    s.textureAllocated = st.texture_allocated;   // r5 (r4 adversary pass 10 A1)\n"
         "    return s;\n"
         "}\n" ) );
@@ -2857,4 +2879,127 @@ TEST(PlaybackSlipHistogram, EverySetupSequenceUpToLengthSixMatchesTheOrdinalOrac
     ASSERT_TRUE( startupSeen > 0 && steadySeen > 0 );   // the oracle exercises both sides
     ASSERT_EQ( std::string(), firstMismatch );   // names the first failing sequence (kind digits) and its counts
     ASSERT_EQ( 0, mismatches );
+}
+
+// r7 (CoS G8, r5 pass 12 A1): presentSetupReachedAllocation reads "the total was published" through
+// presentSetupTotalPublished, the reader presentSetupMeasured uses. Reachability row: a published +inf total with no
+// sampling span and no allocation flag reached the allocation exactly as it is measured, so it takes ordinal 1 (steady)
+// and the next four setups are the startup window. With the propagation broken (h:246 reading only a finite total) the
+// +inf block takes no ordinal and only three later setups are startup.
+TEST(PlaybackSlipHistogram, TheAllocationGateReadsThePublishedTotalLikeMeasured)
+{
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> totals = { inf, -inf, nan, 0.0, -0.0, -1.0, 0.00000049, 0.0000005, 0.000001, 50.0, 1e300 };
+    unsigned long long state = 0xD1B54A32D192ED03ULL;
+    for( int c = 0; c < 2000; ++c )
+    {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        const double mag = static_cast<double>( ( state >> 11 ) % 2000000ULL ) / 1000000000.0;   // 0 .. 0.002 ms
+        totals.push_back( ( state >> 63 ) ? -mag : mag );
+    }
+    int mismatches = 0;
+    for( const double total : totals )
+    {
+        const playback_slip::PresentSetupSample s = r5Setup( 1, total, { 0, 0, 0, 0, 0, 0, 0 }, false );
+        const bool published = playback_slip::presentSetupTotalPublished( total );
+        if( playback_slip::presentSetupReachedAllocation( s ) != published ) ++mismatches;
+        if( playback_slip::presentSetupMeasured( s ) != published ) ++mismatches;
+    }
+    ASSERT_EQ( 0, mismatches );
+    ASSERT_TRUE( playback_slip::presentSetupReachedAllocation( r5Setup( 1, inf, { 0, 0, 0, 0, 0, 0, 0 }, false ) ) );
+
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( r5Setup( 0, 0.0, { 0, 0, 0, 0, 0, 0, 0 }, false ) );     // phantom legacy first
+    h.notePresentSetup( r5Setup( 1, inf, { 0, 0, 0, 0, 0, 0, 0 }, false ) );     // ordinal 1 (steady, over 50)
+    for( int f = 2; f <= 5; ++f ) h.notePresentSetup( r5Setup( f, 60.0, { 1, 1, 0, 57, 0, 0, 1 }, false ) );   // 2..5
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 5, s.presentSetupOver50 );
+    ASSERT_EQ( 4, s.presentSetupOver50Startup );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+}
+
+// r7 (CoS G10, r6 pass 13 A1): a behavioural row through the readers MainWindow uses (PresentSetupSampleReader.h). A fresh
+// allocation arrives with the flag set on every route: the presenter snapshot (fromTiming), the telemetry read-back
+// (fromTelemetry, fed the keys MainWindow inserts) and the presented frame's full sample (forPresentedFrame), and that
+// sample is steady in the histogram. A reader that rebuilds or reassigns the whole sample and drops the flag fails here
+// (proved by mutation in the r7 RED/GREEN job), which no source-text pin can see.
+namespace
+{
+struct FakeSetupTiming   // the fields of GpuPresentSetupTiming the reader reads (that header needs OpenGL)
+{
+    double program_ms = 0.0, lut_ms = 0.0, blur_drain_ms = 0.0, blur_upload_ms = 0.0, blur_check_ms = 0.0;
+    double realloc_ms = 0.0, sampling_ms = 0.0;
+    bool texture_allocated = false;
+};
+
+QJsonObject setupTelemetry( double totalMs, const FakeSetupTiming &st )
+{
+    QJsonObject t;   // the keys MainWindow inserts into stageTimingTelemetry for a present a presenter ran
+    t.insert( QStringLiteral( "gpu_playback_recon_texture_present_setup_ms" ), totalMs );
+    t.insert( QStringLiteral( "gpu_playback_recon_texture_present_setup_program_ms" ), st.program_ms );
+    t.insert( QStringLiteral( "gpu_playback_recon_texture_present_setup_lut_ms" ), st.lut_ms );
+    t.insert( QStringLiteral( "gpu_playback_recon_texture_present_setup_blur_drain_ms" ), st.blur_drain_ms );
+    t.insert( QStringLiteral( "gpu_playback_recon_texture_present_setup_blur_upload_ms" ), st.blur_upload_ms );
+    t.insert( QStringLiteral( "gpu_playback_recon_texture_present_setup_blur_check_ms" ), st.blur_check_ms );
+    t.insert( QStringLiteral( "gpu_playback_recon_texture_present_setup_realloc_ms" ), st.realloc_ms );
+    t.insert( QStringLiteral( "gpu_playback_recon_texture_present_setup_sampling_ms" ), st.sampling_ms );
+    t.insert( QStringLiteral( "gpu_playback_recon_texture_present_setup_texture_allocated" ), st.texture_allocated );
+    t.insert( QStringLiteral( "gpu_playback_recon_texture_present_setup_lut_rebuilt" ), true );
+    return t;
+}
+} // namespace
+
+TEST(PlaybackSlipHistogram, AFreshAllocationArrivesFlaggedThroughEveryReader)
+{
+    using playback_slip::SetupPart;
+    FakeSetupTiming alloc;
+    alloc.program_ms = 2.0;
+    alloc.lut_ms = 3.0;
+    alloc.realloc_ms = 64.0;
+    alloc.sampling_ms = 1.0;
+    alloc.texture_allocated = true;
+    FakeSetupTiming kept = alloc;   // control: the same block keeping its texture
+    kept.texture_allocated = false;
+    GpuPresentTailTiming tail;
+    tail.prev_known = true;
+    tail.swap_return_to_setup_ms = 4.0;
+
+    for( const bool allocated : { true, false } )
+    {
+        const FakeSetupTiming &st = allocated ? alloc : kept;
+        const playback_slip::PresentSetupSample a = present_setup_reader::fromTiming( st, 70.0 );
+        const QJsonObject timing = setupTelemetry( 70.0, st );
+        const playback_slip::PresentSetupSample b = present_setup_reader::fromTelemetry( timing );
+        const playback_slip::PresentSetupSample c =
+            present_setup_reader::forPresentedFrame( timing, "none", true, tail, false, 2 );
+        ASSERT_EQ( allocated, a.textureAllocated );
+        ASSERT_EQ( allocated, b.textureAllocated );
+        ASSERT_EQ( allocated, c.textureAllocated );
+        // the rest of the sample survives too (a rebuilt sample that copied only the flag back fails here)
+        for( const playback_slip::PresentSetupSample *p : { &a, &b, &c } )
+        {
+            ASSERT_TRUE( p->totalMs == 70.0 );
+            ASSERT_TRUE( p->partsMs[static_cast<size_t>( SetupPart::Realloc )] == 64.0 );
+            ASSERT_TRUE( p->partsMs[static_cast<size_t>( SetupPart::Sampling )] == 1.0 );
+        }
+        ASSERT_EQ( 2, c.displayFrame );
+        ASSERT_TRUE( c.lutRebuilt && c.tailKnown && c.tail.prevKnown && c.tail.swapReturnToSetupMs == 4.0 );
+
+        // end to end: an adopted legacy first (frame 0), then the 70 ms block on frame 1 through the presented-frame
+        // reader. An allocation is steady; the same block keeping its texture is ordinal 2, startup.
+        FakeSetupTiming adopted;
+        adopted.program_ms = 1.0;
+        adopted.sampling_ms = 0.5;
+        SlipHistogram h;
+        h.reset( 0, kNativeFps );
+        h.notePresentSetup( present_setup_reader::forPresentedFrame( setupTelemetry( 8.0, adopted ), "none", false, tail,
+                                                                     false, 0 ) );
+        h.notePresentSetup( present_setup_reader::forPresentedFrame( timing, "none", true, tail, false, 1 ) );
+        const Summary s = h.finish( 1000.0, 0 );
+        ASSERT_EQ( 1, s.presentSetupOver50 );
+        ASSERT_EQ( allocated ? 0 : 1, s.presentSetupOver50Startup );
+        ASSERT_EQ( allocated ? 1 : 0, s.presentSetupOver50Steady );
+    }
 }
