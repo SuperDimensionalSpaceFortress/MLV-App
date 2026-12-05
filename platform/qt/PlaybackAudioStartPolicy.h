@@ -85,6 +85,16 @@ inline double outputLatencyMs( double servedMs, double processedMs, double hostB
     return ( queued > 0.0 ? queued : 0.0 ) + ( hostBufferMs > 0.0 ? hostBufferMs : 0.0 );
 }
 
+/*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 (adversary pass 9 A1 on 75194f5d): a gate opened at \a openedContentMs that has served
+ *  \a servedSinceOpenMs since has reached the track's end (\a contentEndMs, within a millisecond of sample rounding): nothing
+ *  newer is served, so the time since the backend drained it says nothing about lag. An unknown end is never reached. */
+inline constexpr double kContentEndToleranceMs = 1.0;
+inline bool contentExhausted( double openedContentMs, double servedSinceOpenMs, double contentEndMs )
+{
+    if( !std::isfinite( contentEndMs ) || !std::isfinite( openedContentMs ) || !std::isfinite( servedSinceOpenMs ) ) return false;
+    return openedContentMs + servedSinceOpenMs >= contentEndMs - kContentEndToleranceMs;
+}
+
 /*! Where the content starts so it is on the video timeline when audible: \a frame was presented \a sincePresentMs
  *  ago, and the content becomes audible \a latencyMs from now. */
 inline double handoverContentMs( int frame, double sincePresentMs, double latencyMs, double fps )
@@ -335,7 +345,7 @@ public:
         report.contentEndMs = m_sink.contentEndMs();     // A6: the gate clamps a handover past it to the end
         // r3 (pass 6 A1 on b881e24b): the attempt cap keeps a late open, and its content then plays behind the timeline: the
         // report says by how much (signed: positive = the audio is late).
-        report.contentLagMs = measuredContentLagMs( handoverMs + latencyMs, openedMs - handoverMs );
+        report.contentLagMs = measuredContentLagMs( handoverMs + latencyMs, openedMs - handoverMs, contentMs, report.contentEndMs );
 
         report.resumeLagMs = openedMs - presentMs;   // the first present -> the gate known to be open
         report.outLatencyMs = latencyMs;
@@ -356,8 +366,11 @@ private:
      *  both sides of the sink reads; a bracket wider than kHandoverSlackMs is read again (up to kMaxHandoverAttempts). Fix
      *  iteration 2 (pass 8 A1 on 2235d773): only a probe inside the slack is used (a wide one cannot say when its reads were
      *  taken: its midpoint invented lag); none: NaN, unknown, and the drift check stands down (Eligibility::audioLagMs).
-     *  A sink that cannot report its served content gives \a clockLagMs, the clock reads around the open. */
-    double measuredContentLagMs( double plannedAudibleMs, double clockLagMs )
+     *  A sink that cannot report its served content gives \a clockLagMs, the clock reads around the open.
+     *  r4 (adversary pass 9 A1 on 75194f5d): the content opened at \a openedContentMs; once the gate has served it up to
+     *  \a contentEndMs the newest content served is the track's end, and the time since the backend drained it is no lag: a
+     *  drained track is no clock (NaN), never an invented lag that pulls an ended clock back inside the end bound. */
+    double measuredContentLagMs( double plannedAudibleMs, double clockLagMs, double openedContentMs, double contentEndMs )
     {
         for( int attempt = 1; attempt <= kMaxHandoverAttempts; ++attempt )
         {
@@ -368,6 +381,7 @@ private:
             const double processedMs = m_sink.processedMs();
             const double afterMs = m_sink.nowMs();
             if( !( afterMs - beforeMs <= kHandoverSlackMs ) ) continue;
+            if( contentExhausted( openedContentMs, sinceOpenMs, contentEndMs ) ) return std::numeric_limits<double>::quiet_NaN();
             const double midMs = 0.5 * ( beforeMs + afterMs );
             return midMs + outputLatencyMs( servedMs, processedMs, m_hostBufferMs ) - ( plannedAudibleMs + sinceOpenMs );
         }

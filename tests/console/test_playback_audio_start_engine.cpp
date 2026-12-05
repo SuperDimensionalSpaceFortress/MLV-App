@@ -923,6 +923,20 @@ TEST(PlaybackAudioStartEngine, R4P9A1_ADrainedTrackIsNoLag)
     ASSERT_NEAR(85.3125, report.contentEndMs, 1e-9);
     ASSERT_TRUE(sink.drained);   // the fixture: the probe ran after the tail drained
     ASSERT_TRUE(!(std::fabs(report.contentLagMs) > 2.0));
+    // the predicate: at the end (within sample rounding) or past it; never for an unknown end or content still to serve
+    using playback_audio_start::contentExhausted;
+    ASSERT_TRUE(contentExhausted(46.0, 39.3125, 85.3125));
+    ASSERT_TRUE(contentExhausted(90.0, 0.0, 85.3125));
+    ASSERT_FALSE(contentExhausted(46.0, 30.0, 85.3125));
+    ASSERT_FALSE(contentExhausted(46.0, 39.3125, std::numeric_limits<double>::infinity()));
+    ASSERT_FALSE(contentExhausted(46.0, std::numeric_limits<double>::quiet_NaN(), 85.3125));
+    // a track with content left still measures its lag (an on-time open: none)
+    SimulatedSink longTrack;
+    StartEngine longEngine(longTrack);
+    longEngine.setFps(25.0);
+    longEngine.prepare();
+    longTrack.advance(1000.0);
+    ASSERT_NEAR(0.0, longEngine.sync(0, longTrack.clock).contentLagMs, 1e-9);
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r4, adversary pass 9 A3 on 75194f5d: a resume on the muted held sink with old output still in its
