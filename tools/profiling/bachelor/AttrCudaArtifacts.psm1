@@ -5343,7 +5343,9 @@ function Open-AttrCudaProcessBaselinePins {
     administrator, and every privilege it holds (enabled or not: a held privilege can be enabled) is one of the five a standard user holds; any other privilege reads $true; a SID, administrator
     flag or privilege list that cannot be read is $null. -TokenFacts is the test seam: @{ sid = <string>; admin = <bool>; privileges = <string array> } in place of the token read.
     #>
-    param([AllowNull()][object]$Baseline, [scriptblock]$OpenPin, [double]$BudgetMs = 0, [scriptblock]$Clock, [AllowNull()][object]$Elevated, [AllowNull()][hashtable]$TokenFacts)
+    # r11 (adversary pass 15 advisory A4 on 5f2be8bb): -BudgetMs is taken as given (it was a [double], so an explicit $null, '' or ' ' bound to 0.0, the unbounded value, before the predicate
+    # saw it); Test-AttrCudaBudgetSpent reads it: only a numeric zero (or no -BudgetMs) is unbounded, anything else that is not one finite number is spent
+    param([AllowNull()][object]$Baseline, [scriptblock]$OpenPin, [AllowNull()][object]$BudgetMs = 0.0, [scriptblock]$Clock, [AllowNull()][object]$Elevated, [AllowNull()][hashtable]$TokenFacts)
     $elevatedRead = $(if ($PSBoundParameters.ContainsKey('Elevated')) { $Elevated } else { $null })
     # r1 fix (adversary A2 on 989d3956): a caller that owns an absolute bound passes it (-BudgetMs on its own -Clock, read at each decision); once the bound is spent no further pid is opened and
     # the set is ok=$false (every handle opened so far disposed). A clock read that is not ONE finite number is a spent bound. No -BudgetMs: unbounded (the job, which has no outer bound here).
@@ -5434,6 +5436,8 @@ function Open-AttrCudaProcessBaselinePins {
         }
         foreach ($bk in @($Baseline.PSBase.Keys)) {
             $id = [int64]$bk
+            # r11 (adversary pass 15 advisory A5 on 5f2be8bb): the duplicate check runs first, for every pid: two keys naming one kernel pid (4 and '4') took the kernel branch before it
+            if (-not $seenPins.Add($id)) { throw [System.InvalidOperationException]::new("duplicate baseline pid=$id") }
             if ($id -eq 0 -or $id -eq 4) {
                 $pins[$id] = [pscustomobject]@{ state = 'kernel'; win32Error = 0; probe = $null; reopen = $null; handle = $null }
                 $census['kernel'] = [int]$census['kernel'] + 1
@@ -5443,7 +5447,6 @@ function Open-AttrCudaProcessBaselinePins {
             if ($null -eq $entry) { continue }
             if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
             if ($openNative -and -not $nativeLoaded) { throw [System.InvalidOperationException]::new('native-not-loaded') }
-            if (-not $seenPins.Add($id)) { throw [System.InvalidOperationException]::new("duplicate baseline pid=$id") }
             $listedTicks = [int64]@($entry)[0]
             # r1 fix (adversary A3 on 989d3956): every handle the opener emitted is registered for cleanup BEFORE the record is validated, so a malformed output never strands one.
             # r1 fix 2 (adversary A3 on 6e97ab25): registered AS IT IS EMITTED (streamed), so an opener that emits a record and then throws strands nothing either.
@@ -5461,9 +5464,10 @@ function Open-AttrCudaProcessBaselinePins {
             switch ($state) {
                 'pinned' { $pins[$id] = $rec; $census['pinned'] = [int]$census['pinned'] + 1 }
                 'refused' { $pins[$id] = $rec; $census['refused'] = [int]$census['refused'] + 1 }
-                'gone' { $census['gone'] = [int]$census['gone'] + 1; if ($null -ne $h) { try { $h.Dispose() } catch { } } }
-                'mismatch' { $census['mismatch'] = [int]$census['mismatch'] + 1; if ($null -ne $h) { try { $h.Dispose() } catch { } } }
-                'unverified' { $census['unverified'] = [int]$census['unverified'] + 1; if ($null -ne $h) { try { $h.Dispose() } catch { } } }
+                # r11 (adversary pass 15 advisory A6 on 5f2be8bb): a handle disposed here leaves the cleanup list, so a later throw does not dispose it a second time
+                'gone' { $census['gone'] = [int]$census['gone'] + 1; if ($null -ne $h) { [void]$opened.Remove($h); try { $h.Dispose() } catch { } } }
+                'mismatch' { $census['mismatch'] = [int]$census['mismatch'] + 1; if ($null -ne $h) { [void]$opened.Remove($h); try { $h.Dispose() } catch { } } }
+                'unverified' { $census['unverified'] = [int]$census['unverified'] + 1; if ($null -ne $h) { [void]$opened.Remove($h); try { $h.Dispose() } catch { } } }
                 default { throw [System.InvalidOperationException]::new("pin state unknown pid=$id state=$state") }
             }
         }
@@ -5586,7 +5590,7 @@ function Get-AttrCudaProcessTreeSnapshot {
     #>
     [CmdletBinding(DefaultParameterSetName = 'Tree')]
     param([Parameter(ParameterSetName = 'Tree', Mandatory = $true)][int]$RootProcessId, [Parameter(ParameterSetName = 'Baseline', Mandatory = $true)][switch]$BaselineOnly,
-          [Parameter(ParameterSetName = 'Tree')][AllowNull()][hashtable]$Baseline, [Parameter(ParameterSetName = 'Tree')][AllowNull()][object]$Pins, [object[]]$Processes, [ValidateRange(1, 120)][int]$OperationTimeoutSec = 20, [int64]$NowTicks, [double]$BudgetMs = 0, [scriptblock]$Clock)
+          [Parameter(ParameterSetName = 'Tree')][AllowNull()][hashtable]$Baseline, [Parameter(ParameterSetName = 'Tree')][AllowNull()][object]$Pins, [object[]]$Processes, [ValidateRange(1, 120)][int]$OperationTimeoutSec = 20, [int64]$NowTicks, [AllowNull()][object]$BudgetMs = 0.0, [scriptblock]$Clock)
     # R2-RESIDUE-3 r2 (sol r8 A3): a relative budget handed across this call boundary goes stale while the caller is suspended before the helper's first statement, and a stopwatch started HERE
     # then reads the suspension as free time. A caller that owns a bound passes -Clock (a scriptblock reading the elapsed ms of ITS OWN clock, the one its bound is measured on) and
     # -BudgetMs as the ABSOLUTE bound on that clock; every decision below (the dispatch guard and each deadline check) reads that clock at the moment of the decision, never a stopwatch started here.

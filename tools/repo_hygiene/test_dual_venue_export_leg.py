@@ -6360,7 +6360,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         pred_start = text.index("function Test-AttrCudaBudgetSpent")
         pred_end = text.index("\n}\n", pred_start)
         outside = text[:pred_start] + text[pred_end:]
-        allowed = ("-BudgetMs $BudgetMs", "[double]$BudgetMs = 0")
+        # r11 (adversary pass 15 advisory A4): the declaration takes the value as given ([object], was [double])
+        allowed = ("-BudgetMs $BudgetMs", "[AllowNull()][object]$BudgetMs = 0.0")
         stray = []
         for i, line in enumerate(outside.splitlines(), 1):
             if line.lstrip().startswith("#"):
@@ -6513,7 +6514,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertFalse(got["nullListed"], f"an explicit -BudgetMs $null is spent: no listing is taken: {got}")
         self.assertTrue(got["zeroListed"], f"control: a numeric zero is unbounded and lists: {got}")
         text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
-        self.assertNotIn("[double]$BudgetMs", text, "no -BudgetMs is coerced to a number before the one bound predicate reads it")
+        self.assertNotIn("[double]$BudgetMs = 0", text, "no -BudgetMs parameter is coerced to a number before the one bound predicate reads it")
 
     def test_job_r11_a2_the_root_membership_read_checks_the_bound_inside_the_native_call(self) -> None:
         """r11 (adversary pass 15 A2 on 5f2be8bb, introduced, major): Wait-AttrCudaProcessJobEmpty read its bound in PowerShell and then called Contains, so the managed binding gap let
