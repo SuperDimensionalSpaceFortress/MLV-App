@@ -226,6 +226,25 @@ function Get-VenueLegSpecSha256 {
     try { ([BitConverter]::ToString($h.ComputeHash($Bytes)) -replace '-', '').ToLowerInvariant() } finally { $h.Dispose() }
 }
 
+# r4 (adversary pass 6 A1 and its sibling sweep): the playback job generator's own bounds (playback-attr-3-cuda-job.ps1 [ValidateRange(lo, hi)]) for every numeric
+# generatorArgs member Invoke-VenueLeg forwards to it ($gen['<Param>'] = [<cast>]$spec.generatorArgs.<member>): member = (generator parameter, the leg's cast, lo, hi).
+# The schema and the leg's shape check are looser for some of them (cpuQuiescenceThresholdPercent > 0 vs >= 0.1; swapInterval, rawPrefetchDecoders, playbackMaxThreads,
+# cudaLaunchTimingMinMs, scopeIntervalMs and playbackRenderLookaheadFrames are not bounded at run time at all), so the generator refused them after a probe and a claim.
+# test_venue_chain_runner.py pins this table to the generator's declarations and to the leg's forwarding lines.
+$script:VenuePlaybackGeneratorArgRanges = [ordered]@{
+    cpuQuiescenceThresholdPercent = @('CpuQuiescenceThresholdPercent', 'double', 0.1, 100.0)
+    swapInterval                  = @('SwapInterval', 'int', -1, 1)
+    rawPrefetchDecoders           = @('RawPrefetchDecoders', 'int', -1, 4)
+    playbackMaxThreads            = @('PlaybackMaxThreads', 'int', 0, 20)
+    cudaLaunchTimingMinMs         = @('CudaLaunchTimingMinMs', 'double', -1.0, 10000.0)
+    reconOmpThreads               = @('ReconOmpThreads', 'int', 0, 20)
+    prepOmpThreads                = @('PrepOmpThreads', 'int', 0, 20)
+    scopeIntervalMs               = @('ScopeIntervalMs', 'int', -1, 1000)
+    playbackRenderLookaheadFrames = @('PlaybackRenderLookaheadFrames', 'int', -1, 3)
+}
+# both job generators' PlaySeconds range (playback-attr-3-cuda-job.ps1 and export-stage-job.ps1 [ValidateRange(10, 3600)]); the leg forwards playSeconds to either
+$script:VenueGeneratorPlaySecondsRange = @(10, 3600)
+
 function Get-VenueLegSpecRefusal {
     <#
     .SYNOPSIS
@@ -257,7 +276,10 @@ function Get-VenueLegSpecRefusal {
         if ($null -ne $spec.PSObject.Properties['playSeconds']) { $ps = [int]$spec.playSeconds }
         if ($ps -lt (Get-DvMinPlaySeconds -LowestAnyClip)) { throw "PLAY_WINDOW_TOO_SHORT playSeconds $ps is under $(Get-DvMinPlaySeconds -LowestAnyClip) s, the lowest play window any clip admits (Invoke-VenueLeg refuses it before anything is generated)" }
         $isExport = [string]::Equals($PlannedLegType, 'export', [StringComparison]::Ordinal)
-        if (-not $isExport -and $ps -gt 3600) { throw "PLAY_WINDOW_TOO_LONG playSeconds $ps is over 3600 s, the longest play window the playback job generator accepts" }
+        # r4 (adversary pass 6 A1): the window is judged by the generator's own range on EVERY leg type -- Invoke-VenueLeg.ps1 forwards playSeconds to export-stage-job.ps1 too
+        $psLo = $script:VenueGeneratorPlaySecondsRange[0]; $psHi = $script:VenueGeneratorPlaySecondsRange[1]
+        if ($ps -lt $psLo) { throw "PLAY_WINDOW_TOO_SHORT playSeconds $ps is under $psLo s, the shortest play window the job generator accepts" }
+        if ($ps -gt $psHi) { throw "PLAY_WINDOW_TOO_LONG playSeconds $ps is over $psHi s, the longest play window the $(if ($isExport) { 'export' } else { 'playback' }) job generator accepts" }
         $null = Get-DvVisualCaptureRequest -Spec $spec
         $scaleEv = Get-DvScaleEvidence -Spec $spec -Backend $be -LogText $null
         # r2 adversary pass 2 A7: what the leg hands the playback generator, judged by the generator's own bounds (playback-attr-3-cuda-job.ps1 [ValidateRange(1, 16)] ScaleFactor,
@@ -268,6 +290,23 @@ function Get-VenueLegSpecRefusal {
             if ($sf -lt 1 -or $sf -gt 16) { throw "SCALE_OUT_OF_RANGE scaleFactor $sf is outside 1..16, the scale the playback job generator accepts" }
             $acc = [int]$scaleEv.acceptedEffectiveScale
             if ($acc -lt -1 -or $acc -gt 16) { throw "SCALE_OUT_OF_RANGE acceptedEffectiveScale $acc for $be is outside -1..16, the expected scale the playback job generator accepts" }
+            # r4 (adversary pass 6 A1 and siblings): each numeric generatorArgs member the leg forwards, read with the leg's own cast and judged by the generator's range.
+            # An export leg forwards only its threshold, to export-stage-job.ps1 (> 0 and <= 100), which Get-DvExportShapeRefusal already enforces.
+            $gaProp = $spec.PSObject.Properties['generatorArgs']
+            if ($null -ne $gaProp -and $null -ne $gaProp.Value) {
+                $ga = $gaProp.Value
+                foreach ($member in $script:VenuePlaybackGeneratorArgRanges.Keys) {
+                    $p = $ga.PSObject.Properties[$member]
+                    if ($null -eq $p) { continue }
+                    # (Invoke-VenueLeg.ps1 forwards the lookahead only on a non-look leg that forces Look Assist; a member the leg does not forward is not judged)
+                    if ($member -ceq 'playbackRenderLookaheadFrames' -and (($spec.legType -ceq 'look') -or -not ($ga.PSObject.Properties['forceLookAssist'] -and [bool]$ga.forceLookAssist))) { continue }
+                    $r = $script:VenuePlaybackGeneratorArgRanges[$member]
+                    $v = $(if ($r[1] -ceq 'int') { [int]$p.Value } else { [double]$p.Value })
+                    if ($v -lt $r[2] -or $v -gt $r[3]) {
+                        throw "GENERATOR_ARG_OUT_OF_RANGE generatorArgs.$member $v is outside $($r[2])..$($r[3]), the -$($r[0]) range the playback job generator accepts"
+                    }
+                }
+            }
         }
         $null = Get-DvDisplayEvidence -Spec $spec -LogText $null
         if ([string]::IsNullOrEmpty([string]$spec.card)) { throw 'the spec has no card (Invoke-VenueLeg binds it to New-DvReceipt, which refuses an empty one)' }

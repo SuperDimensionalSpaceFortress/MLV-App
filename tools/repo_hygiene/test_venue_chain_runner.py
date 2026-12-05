@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -28,6 +29,7 @@ import tempfile
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path
 
 from tools.repo_hygiene.venue_fixture_modules import copy_with_siblings, cross_tree_modules, sibling_modules
@@ -45,6 +47,28 @@ MANIFEST = "b" * 64
 # (schema, card, legId, backends, the scaleFactor every committed spec carries) -- the shape the lease batch fixtures already use.
 VALID_SPEC = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx", "backends": ["cuda", "cpu"], "scaleFactor": 1}
 SUPP_SPEC_BASE = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "backends": ["cpu"], "scaleFactor": 1}
+
+# r4 (adversary pass 6 A1): the job generators whose own parameter ranges the shared preflight must match, and the numeric generatorArgs members
+# Invoke-VenueLeg forwards to the playback generator (member -> (generator parameter, the leg's cast)); a test pins both to their sources.
+PLAYBACK_GEN = ROOT / "tools" / "profiling" / "bachelor" / "playback-attr-3-cuda-job.ps1"
+EXPORT_GEN = ROOT / "tools" / "profiling" / "bachelor" / "export-stage-job.ps1"
+PLAYBACK_FORWARDED_NUMERIC_ARGS = {
+    "cpuQuiescenceThresholdPercent": ("CpuQuiescenceThresholdPercent", "double"), "swapInterval": ("SwapInterval", "int"),
+    "rawPrefetchDecoders": ("RawPrefetchDecoders", "int"), "playbackMaxThreads": ("PlaybackMaxThreads", "int"),
+    "cudaLaunchTimingMinMs": ("CudaLaunchTimingMinMs", "double"), "reconOmpThreads": ("ReconOmpThreads", "int"),
+    "prepOmpThreads": ("PrepOmpThreads", "int"), "scopeIntervalMs": ("ScopeIntervalMs", "int"),
+    "playbackRenderLookaheadFrames": ("PlaybackRenderLookaheadFrames", "int"),
+}
+
+
+def generator_ranges(path: Path) -> dict[str, tuple[str, float | int, float | int]]:
+    """A generator's [ValidateRange(lo, hi)] [int|double]$Param declarations (comment lines between them allowed): param -> (cast, lo, hi), each bound as the cast reads it."""
+    text = path.read_text(encoding="utf-8")
+    out: dict[str, tuple[str, float | int, float | int]] = {}
+    for m in re.finditer(r"\[ValidateRange\(\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\)\]\s*(?:#[^\n]*\n\s*)*\[(int|double)\]\$(\w+)", text):
+        conv = int if m.group(3) == "int" else float
+        out[m.group(4)] = (m.group(3), conv(float(m.group(1))), conv(float(m.group(2))))
+    return out
 
 # Wait-VenueQuiet stand-in. Mode per call from FAKE_QUIET_MODES (comma list, the last repeats), counted per run dir. Records each call with whether
 # THIS run's claim was held at that moment (the claim file exists and names this run dir).
@@ -618,10 +642,10 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return json.loads(r.stdout.strip().splitlines()[-1])
 
-    def spec_refusal(self, spec: dict, backend: str = "cpu") -> dict:
+    def spec_refusal(self, spec: dict, backend: str = "cpu", planned: str = "playback") -> dict:
         p = self.case / "judged.json"
         p.write_text(json.dumps(spec), encoding="utf-8")
-        return self.preflight(f"$b = [IO.File]::ReadAllBytes('{p}'); Get-VenueLegSpecRefusal -Bytes $b -Path '{p}' -Backend '{backend}' -PlannedLegType 'playback' | Select-Object code, reason | ConvertTo-Json -Compress")
+        return self.preflight(f"$b = [IO.File]::ReadAllBytes('{p}'); Get-VenueLegSpecRefusal -Bytes $b -Path '{p}' -Backend '{backend}' -PlannedLegType '{planned}' | Select-Object code, reason | ConvertTo-Json -Compress")
 
     def test_r2_adv_a1_a_chainlog_relinked_to_the_spec_after_the_guard_is_never_written(self) -> None:
         """r2 adversary A1 (r1 pass 3 A3, blocker): the guard saw <RunDir>\\chain.log as a plain file, then (before the next append) it became a hard link of the spec, and every
@@ -841,6 +865,85 @@ class VenueChainRunnerTests(unittest.TestCase):
         for ps, code in ((9, "LEG_SPEC_INVALID"), (3601, "LEG_SPEC_INVALID"), (10, ""), (3600, "")):
             with self.subTest(playSeconds=ps):
                 self.assertEqual(self.spec_refusal({**VALID_SPEC, "playSeconds": ps})["code"], code)
+
+    # ---------------------------------------------------------------- r4 (adversary pass 6 on a5eb9774, A1, and its sibling sweep)
+    def spec_refusals(self, specs: list[tuple[dict, str]], backend: str = "cpu") -> list[str]:
+        """One pwsh for many specs: the preflight code of each (spec, planned leg type), in order."""
+        paths = []
+        for k, (spec, planned) in enumerate(specs):
+            p = self.case / f"judged-batch-{k}.json"
+            p.write_text(json.dumps(spec), encoding="utf-8")
+            paths.append(f"$cs.Add([string[]]@('{p}', '{planned}'))")   # (one Add per case: a lone @(@(a, b)) would unroll to two strings)
+        body = ("$cs = [Collections.Generic.List[object]]::new(); " + "; ".join(paths) + "; "
+                "$out = [Collections.Generic.List[string]]::new(); foreach ($c in $cs) { $b = [IO.File]::ReadAllBytes($c[0]); "
+                f"$out.Add([string](Get-VenueLegSpecRefusal -Bytes $b -Path $c[0] -Backend '{backend}' -PlannedLegType $c[1]).code) }}; ConvertTo-Json -InputObject @($out) -Compress")
+        return list(self.preflight(body))
+
+    def test_r4_p6_a1_export_play_window_outside_the_export_generator_range_is_refused(self) -> None:
+        """adversary pass 6 A1 (a5eb9774): an export spec skipped the play-window upper bound, so playSeconds 3601 passed preflight and a probe, claim or lease was spent
+        before export-stage-job.ps1 ([ValidateRange(10, 3600)] PlaySeconds, which the started leg forwards) refused it. The oracle is the generator's own range, read from source."""
+        lo, hi = generator_ranges(EXPORT_GEN)["PlaySeconds"][1:]
+        self.assertEqual((lo, hi), (10, 3600), "export-stage-job.ps1 PlaySeconds range moved: re-derive this test's bounds")
+        export_spec = json.loads((DV / "legs" / "m16-1243-export-prores.json").read_text(encoding="utf-8"))
+        values = (lo - 1, lo, 20, hi, hi + 1, 7200)
+        codes = self.spec_refusals([({**export_spec, "playSeconds": v}, "export") for v in values])
+        for v, code in zip(values, codes):
+            with self.subTest(playSeconds=v):
+                self.assertEqual(code != "", not (lo <= v <= hi), f"playSeconds {v}: code {code!r}")
+
+    def test_r4_p6_a1_playback_generator_args_outside_the_generator_range_are_refused(self) -> None:
+        """adversary pass 6 A1 (a5eb9774) and its sibling sweep: generatorArgs.cpuQuiescenceThresholdPercent 0.05 (the schema admits > 0) passed preflight, though
+        playback-attr-3-cuda-job.ps1 [ValidateRange(0.1, 100.0)] refuses what Invoke-VenueLeg forwards, after the chain spent a probe and a claim. The same held for every
+        numeric generatorArgs member the leg forwards whose generator range the shape check does not enforce (swapInterval, rawPrefetchDecoders, playbackMaxThreads,
+        cudaLaunchTimingMinMs, scopeIntervalMs, playbackRenderLookaheadFrames). DIFFERENTIAL: generated values against an exact Fraction oracle built from the
+        generator's own [ValidateRange] and the leg's own cast; every value the generator refuses must be refused in preflight."""
+        ranges = generator_ranges(PLAYBACK_GEN)
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        rng = random.Random(20261205)
+        cases: list[tuple[str, object, bool]] = []
+        for member, (param, cast) in PLAYBACK_FORWARDED_NUMERIC_ARGS.items():
+            # the leg forwards the member with this cast (the oracle's premise), and the generator bounds the parameter
+            self.assertRegex(leg, re.escape(f"$gen['{param}'] = [{cast}]$spec.generatorArgs.{member}"), member)
+            ptype, lo, hi = ranges[param]
+            self.assertEqual(ptype, cast, member)
+            step = Fraction(1) if cast == "int" else Fraction(1, 1000)
+            vals: list[object] = [lo - step, lo, hi, hi + step, lo - 7 * step, hi + 7 * step]
+            vals += [Fraction(rng.randint(int((lo - 5) * 100), int((hi + 5) * 100)), 100) for _ in range(6)]
+            for f in vals:
+                v: object = int(f) if cast == "int" and Fraction(f).denominator == 1 else float(f)
+                as_cast = Fraction(round(v)) if cast == "int" else Fraction(v)   # PowerShell [int] rounds half to even, as Python round() does
+                cases.append((member, v, not (Fraction(lo) <= as_cast <= Fraction(hi))))
+        specs = []
+        for member, v, _ in cases:
+            ga: dict[str, object] = {member: v}
+            if member in ("reconOmpThreads", "prepOmpThreads"):
+                ga = {"reconOmpThreads": 1, "prepOmpThreads": 1, member: v}   # both or neither (the shape check)
+            if member == "playbackRenderLookaheadFrames":
+                ga["forceLookAssist"] = True   # the leg forwards it only on a forced-look speed leg
+            specs.append(({**VALID_SPEC, "generatorArgs": ga}, "playback"))
+        codes = self.spec_refusals(specs)
+        for (member, v, gen_refuses), code in zip(cases, codes):
+            if gen_refuses:
+                with self.subTest(member=member, value=v):
+                    self.assertNotEqual(code, "", f"generatorArgs.{member} {v} is refused by the playback generator but passed preflight")
+        # values the generator, the schema and the shape check all accept still pass (no over-refusal)
+        ok = [({**VALID_SPEC, "generatorArgs": ga}, "playback") for ga in (
+            {"cpuQuiescenceThresholdPercent": 0.1}, {"cpuQuiescenceThresholdPercent": 100}, {"swapInterval": 0}, {"swapInterval": 1}, {"rawPrefetchDecoders": 4},
+            {"playbackMaxThreads": 20}, {"cudaLaunchTimingMinMs": 10000}, {"scopeIntervalMs": 1000}, {"forceLookAssist": True, "playbackRenderLookaheadFrames": 3},
+            {"playbackRenderLookaheadFrames": 9})]   # (no forceLookAssist: the leg does not forward it, so it is not judged here)
+        self.assertEqual(self.spec_refusals(ok), [""] * len(ok))
+        # an export leg's threshold is judged by ITS generator (export-stage-job.ps1: > 0 and <= 100), so 0.05 still passes there
+        export_spec = json.loads((DV / "legs" / "m16-1243-export-prores.json").read_text(encoding="utf-8"))
+        self.assertEqual(self.spec_refusals([({**export_spec, "generatorArgs": {"cpuQuiescenceThresholdPercent": 0.05}}, "export")]), [""])
+
+    def test_r4_p6_a1_the_preflight_table_is_the_generator_ranges(self) -> None:
+        """r4: the preflight's generator-argument table names exactly the forwarded numeric members, each with the generator's own parameter, cast and bounds."""
+        table = self.preflight("& (Get-Module VenueLegSpecPreflight) { $script:VenuePlaybackGeneratorArgRanges.GetEnumerator() | ForEach-Object { "
+                               "[pscustomobject]@{ member = $_.Key; param = $_.Value[0]; cast = $_.Value[1]; lo = [string]$_.Value[2]; hi = [string]$_.Value[3] } } } | ConvertTo-Json -Compress")
+        ranges = generator_ranges(PLAYBACK_GEN)
+        got = {t["member"]: (t["param"], t["cast"], float(t["lo"]), float(t["hi"])) for t in table}
+        want = {m: (p, c, float(ranges[p][1]), float(ranges[p][2])) for m, (p, c) in PLAYBACK_FORWARDED_NUMERIC_ARGS.items()}
+        self.assertEqual(got, want)
 
     def test_r2_adv_a11_an_omitted_output_list_is_an_empty_one(self) -> None:
         """r2 adversary A11 (minor): with every output list omitted the census read FAILED (a null list reached the native pass)."""
