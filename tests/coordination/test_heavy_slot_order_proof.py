@@ -1444,3 +1444,117 @@ def test_r2_a6_a_receipt_that_does_not_parse_is_unknown_even_with_a_held_record(
     text = {R12_R_ID: "{broken"}
     verdict, code, fields = _run(tmp_path, [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R], R12_S_ID, enqueue=False, receipt_text=text)
     assert (verdict, code, fields["reason"]) == ("unknown", 4, "receipt-not-one-object"), fields
+
+
+# ---- r3/r4: pass 2 A3 (introduced blocker on 908df685) ----
+# DEFECT_CLASS: contract gap -- two receipts with equal slotName/slotCount text were read as one mutex; no machine identity was in the evidence.
+# Two hosts that share one state directory can both genuinely report Global\HeavySlot x1 while holding two different mutexes, so equal receipt
+# text proves nothing about acquire order. The receipt (or held record) must name a stable `hostId` (a non-blank string; the producer card
+# HEAVY-SLOT-LEDGER-ENQUEUE-EVENT-1 writes it, for example the MachineGuid), and the stage's and every witness's must be ordinal-equal.
+
+A3_ABSENT = object()  # the receipt has no hostId member at all
+A3_LINES = [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R]
+
+
+def _host_receipts(host_s, host_r) -> dict:
+    out = {}
+    for t, h in ((R12_S_ID, host_s), (R12_R_ID, host_r)):
+        body = {"ticket": t, "slotName": "Global\\HeavySlot", "slotCount": 1, "slots": [0]}
+        if h is not A3_ABSENT:
+            body["hostId"] = h
+        out[t] = json.dumps(body)
+    return out
+
+
+@needs_pwsh
+def test_r4_a3_literal_two_hosts_with_equal_receipt_text_are_unknown(tmp_path) -> None:
+    # The adversary's input: both receipts genuinely say Global\HeavySlot x1 but come from two machines (R acquired on B first, S on A).
+    verdict, code, fields = _run(tmp_path, A3_LINES, R12_S_ID, enqueue=False, receipt_text=_host_receipts("HOST-A", "HOST-B"))
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "slot-domain-host-mismatch"), fields
+
+
+@needs_pwsh
+def test_r4_a3_control_the_same_host_on_both_receipts_is_ahead(tmp_path) -> None:
+    verdict, code, fields = _run(tmp_path, A3_LINES, R12_S_ID, enqueue=False, receipt_text=_host_receipts("HOST-A", "HOST-A"))
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("bad", [A3_ABSENT, None, 7, True, "", " ", "\t\n", ["HOST-A"], {"id": "HOST-A"}],
+                         ids=["absent", "null", "number", "bool", "empty", "space", "tab-newline", "array", "object"])
+@pytest.mark.parametrize("where", ["stage", "witness"])
+def test_r4_a3_a_missing_or_unusable_host_id_on_the_stage_or_a_witness_is_unknown(tmp_path, bad, where) -> None:
+    hosts = ("HOST-A", "HOST-A")
+    hosts = (bad, hosts[1]) if where == "stage" else (hosts[0], bad)
+    verdict, code, fields = _run(tmp_path, A3_LINES, R12_S_ID, enqueue=False, receipt_text=_host_receipts(*hosts))
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "slot-domain-host-missing"), fields
+
+
+@needs_pwsh
+def test_r4_a3_a_held_only_witness_record_on_another_host_is_unknown(tmp_path) -> None:
+    # The witness is still running: its held record (no receipt yet) is the evidence, and it names another host.
+    (tmp_path / "receipts").mkdir()
+    (tmp_path / "held").mkdir()
+    (tmp_path / "receipts" / f"{R12_S_ID}.json").write_text(_host_receipts("HOST-A", "HOST-A")[R12_S_ID], encoding="utf-8")
+    (tmp_path / "held" / f"{R12_R_ID}.json").write_text(_host_receipts("HOST-A", "HOST-B")[R12_R_ID], encoding="utf-8")
+    verdict, code, fields = _run(tmp_path, A3_LINES, R12_S_ID, enqueue=False, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "slot-domain-host-mismatch"), fields
+
+
+@needs_pwsh
+def test_r4_a3_control_a_held_only_witness_record_on_the_same_host_is_ahead(tmp_path) -> None:
+    (tmp_path / "receipts").mkdir()
+    (tmp_path / "held").mkdir()
+    (tmp_path / "receipts" / f"{R12_S_ID}.json").write_text(_host_receipts("HOST-A", "HOST-A")[R12_S_ID], encoding="utf-8")
+    (tmp_path / "held" / f"{R12_R_ID}.json").write_text(_host_receipts("HOST-A", "HOST-A")[R12_R_ID], encoding="utf-8")
+    verdict, code, fields = _run(tmp_path, A3_LINES, R12_S_ID, enqueue=False, receipts=False)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
+
+
+@needs_pwsh
+def test_r4_a3_the_host_id_comes_from_the_same_record_that_names_the_domain(tmp_path) -> None:
+    # A receipt that names the domain but no host is not completed from the held record beside it.
+    (tmp_path / "receipts").mkdir()
+    (tmp_path / "held").mkdir()
+    (tmp_path / "receipts" / f"{R12_S_ID}.json").write_text(_host_receipts("HOST-A", "HOST-A")[R12_S_ID], encoding="utf-8")
+    (tmp_path / "receipts" / f"{R12_R_ID}.json").write_text(_host_receipts("HOST-A", A3_ABSENT)[R12_R_ID], encoding="utf-8")
+    (tmp_path / "held" / f"{R12_R_ID}.json").write_text(_host_receipts("HOST-A", "HOST-A")[R12_R_ID], encoding="utf-8")
+    verdict, code, fields = _run(tmp_path, A3_LINES, R12_S_ID, enqueue=False, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "slot-domain-host-missing"), fields
+
+
+A3_HOST_POOL = ["HOST-A", "host-a", "HOST-A ", "HOST­A", "HOST-B", "", "  ", "Hé", "Hé"]
+
+
+@needs_pwsh
+@pytest.mark.parametrize("hs, hr", [(a, b) for a in A3_HOST_POOL for b in A3_HOST_POOL if (A3_HOST_POOL.index(a) + 2 * A3_HOST_POOL.index(b)) % 3 == 0])
+def test_r4_a3_oracle_ahead_iff_both_host_ids_are_non_blank_and_ordinal_equal(tmp_path, hs, hr) -> None:
+    # Oracle: a pair is a proof only when both are non-blank strings that are the same code units (case, trailing space, U+00AD and a
+    # decomposed accent all differ). A blank on either side is `missing` (the stage is read first); otherwise unequal is `mismatch`.
+    verdict, code, fields = _run(tmp_path, A3_LINES, R12_S_ID, enqueue=False, receipt_text=_host_receipts(hs, hr))
+    if not hs.strip() or not hr.strip():
+        want = ("unknown", 4, "slot-domain-host-missing")
+    elif hs != hr:
+        want = ("unknown", 4, "slot-domain-host-mismatch")
+    else:
+        want = ("ahead", 0, "admitted-before-a-shared-ticket-whose-enqueue-event-precedes-the-stage-enqueue")
+    assert (verdict, code, fields["reason"]) == want, (hs, hr, fields)
+
+
+# ---- r3/r4: pass 2 A2, the part no reader can see (DISTINGUISH A2) ----
+# DEFECT_CLASS: contract gap -- a queue-state change the ledger never logs is invisible to a reader that reads only the ledger.
+# A reap whose ledger append failed AND whose restore wrote no enqueue line cannot be told from a ticket that sat in the queue throughout; only
+# producer contract item 2 (HEAVY-SLOT-LEDGER-ENQUEUE-EVENT-1) closes it. What the reader DOES see is a restored queue file: the producer writes a
+# new enqueue line for it, and two enqueue lines for one competitor read unknown wherever they sit. These rows pin that (controls: they pass
+# on a76e8c74 and must keep passing).
+
+
+@needs_pwsh
+@pytest.mark.parametrize("lines", [
+    [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, _enq(R12_R_ID), R12_R],
+    [_enq(R12_R_ID), _enq(R12_S_ID), _enq(R12_R_ID), R12_S, R12_R],
+    [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R, _enq(R12_R_ID)],
+], ids=["restored-after-stage-admit", "restored-before-stage-admit", "restored-after-witness-admit"])
+def test_r4_a2_control_a_restored_queue_file_logs_a_second_enqueue_line_and_is_unknown(tmp_path, lines) -> None:
+    verdict, code, fields = _run(tmp_path, lines, R12_S_ID, enqueue=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "duplicate-enqueue-line-for-competitor"), fields
