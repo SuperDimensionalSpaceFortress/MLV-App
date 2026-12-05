@@ -7325,6 +7325,64 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
                 self.assertEqual(1, len(ms), label)
                 self.assertLess(ms[0], 3000, f"{label}: a 32768-character glue run took {ms[0]} ms")
 
+    def test_red_r9_a_negation_governs_only_in_a_closed_set_of_prohibition_shapes(self):
+        # Adversary pass 20 on fbb9bb43 (A1-A6, all introduced). Passes 16-20 each found one more wording, so r9 reads the hub NAME fail
+        # closed: a negation exempts a reference only in a closed set of shapes, and every other wording is refused. A1 a qualifier with
+        # an adverb or a strong phrase ("with absolutely no overlay", "with no local overlay"); A2 a relative clause more than one word
+        # before the negation; A3 an inherited "never" that prohibited nothing; A4 a contrast clause whose name is not its lead ("never
+        # busy <name>"); A5 a predicate that is not an auxiliary ("<name> has no ..."); A6 an origin with an adverb ("remotely started
+        # from <name>") and rule 4's bare name after "from". Rows are generated: every hub host x qualifier x adverb.
+        hosts = _config()["hubHosts"]
+        quals = ("overlay", "audio", "HUD")
+        advs = ("absolutely", "really", "just")
+        launcher = "tools/profiling/run-release-gui-smoke.ps1 -Seconds 24"
+        refuse, allow = [], []
+        for q in quals:
+            for a in advs:
+                refuse += [f"Run playback on this host with {a} no {q}.", f"Run playback here with {a} no {q}."]
+            refuse += [f"Run playback on this host with no local {q}.", f"Run playback here with no local {q}."]
+        refuse += ["Run playback with a clip that we guarantee will never drop frames, locally.",
+                   "Run playback with a clip that never drops frames, and locally."]
+        for h in hosts:
+            for q in quals:
+                refuse += [f"Run playback at {h} with no local {q}.", f"Run playback on {h} with {advs[len(q) % 3]} no {q}."]
+                allow += [f"Do not run playback at {h} with no local {q}.", f"Never run playback at {h} with absolutely no {q}."]
+            refuse += [f"Run playback with a clip that we guarantee will never drop frames on both Bachelor and {h}.",
+                       f"Run playback with a clip that never drops frames and on {h}.",
+                       f"Run playback on Bachelor, never busy {h}.", f"{launcher} on Bachelor, never busy {h}.",
+                       f"{launcher} on Bachelor and {h} has no hardware acceleration.", f"Run playback on Bachelor and {h} has no overlay."]
+            # accepted over-refusal (older than this card): "{launcher} on Bachelor, remotely started from {h}." -- the venue-follow
+            # grammar of $venueEnd does not take "remotely" after the venue, so rule 4 sees no venue route at all
+            allow += [f"Run playback on Bachelor, remotely started from {h}.", f"{launcher} on Bachelor and started from {h}.",
+                      f"Run playback on Bachelor, remotely started from my {h}.", f"{launcher} on Bachelor and remotely started from {h}.",
+                      f"Never run playback here, or on {h}.", f"Run playback on Bachelor, not my {h}.", f"Run playback on Bachelor, not the busy {h}.",
+                      f"Run playback in the chain, never on {h}.", f"Run playback on Bachelor and never on {h}."]
+        allow += ["Do not run playback with a clip that never drops frames, locally.", "Never run playback here with no local overlay."]
+        texts = refuse + allow
+        body = ("$texts = ConvertFrom-Json -InputObject (@'\n" + json.dumps(texts) + "\n'@)\n"
+                "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
+        for label, exe in self._runtimes():
+            counts = [int(n) for n in self._probe_lines(exe, body, "COUNT ", "neg-r9")]
+            self.assertEqual(len(texts), len(counts), label)
+            with self.subTest(runtime=label):
+                self.assertEqual([], [t for t, n in zip(refuse, counts) if n == 0], f"{label}: let through")
+                self.assertEqual([], [t for t, n in zip(allow, counts[len(refuse):]) if n != 0], f"{label}: over-refused")
+
+    def test_red_r9_a_long_hyphen_run_in_the_negation_gap_is_screened_in_linear_time(self):
+        # Adversary pass 20 A7 on fbb9bb43: the governance gap regex let a word token and its separator both take hyphens, so
+        # "... on Bachelor and never <N hyphens> busy PC-MINI3." backtracked (424 ms at N=1024, quadratic). The row is still refused.
+        body = ("$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+                "$n = @(Get-LocalPlaybackPromptFindings -Text ('tools/profiling/run-release-gui-smoke.ps1 -Seconds 24 on Bachelor and never '"
+                " + ('-' * 8192) + ' busy PC-MINI3.')).Count\n"
+                "'MS ' + [int]$sw.Elapsed.TotalMilliseconds + ' ' + $n\n")
+        for label, exe in self._runtimes():
+            rows = self._probe_lines(exe, body, "MS ", "redos-r9")
+            with self.subTest(runtime=label):
+                self.assertEqual(1, len(rows), label)
+                ms, n = (int(x) for x in rows[0].split())
+                self.assertEqual(1, n, f"{label}: the hyphen-run row must stay refused")
+                self.assertLess(ms, 3000, f"{label}: an 8192-hyphen negation gap took {ms} ms")
+
     def test_red_r6_an_unusable_hub_host_list_is_refused_not_read_as_another_machine(self):
         # Adversary pass 15 A3 (older than this PR): @($null).Count is 1, so a null hubHosts passed the check, matched no host, and
         # Test-HubHost called the hub an ordinary machine. A list that is not a non-empty array of trimmed, non-blank strings throws.
