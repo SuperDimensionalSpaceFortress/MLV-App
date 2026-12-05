@@ -2701,7 +2701,7 @@ function Start-VenuePinNativeCompile {
     # r8 (adversary A3 on e3b0392f): -InTime is read right before BeginInvoke (see Test-VenueCompileInTime); out of time, nothing is dispatched and a later call in time starts it
     param([scriptblock]$InTime)
     $bound = $PSBoundParameters.ContainsKey('InTime')
-    if (-not $script:VenueProcessTreeHelpersLoaded -or $null -ne $script:VenuePinNativeCompile -or $null -ne ('AttrCudaWin32.ProcessPinNative4' -as [type])) { return }
+    if (-not $script:VenueProcessTreeHelpersLoaded -or $null -ne $script:VenuePinNativeCompile -or $null -ne ('AttrCudaWin32.ProcessPinNative5' -as [type])) { return }
     try { $ps = [PowerShell]::Create(); [void]$ps.AddScript([string]${function:Initialize-AttrCudaProcessPinNative})
         if (-not (Test-VenueCompileInTime -InTime $InTime -Bound $bound)) { $ps.Dispose(); return }
         $script:VenuePinNativeCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } } catch { $script:VenuePinNativeCompile = $false }

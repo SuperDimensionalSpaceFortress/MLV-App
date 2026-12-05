@@ -403,8 +403,8 @@ _allow("Close-AttrCudaProcessJob", "sets the job record's own in-memory closed f
 # (CreationFileTime, DateTime::FromFileTimeUtc) and builds the zero-timeout probe block (Probe); a handle reads and waits only, it cannot write, kill or start anything.
 _allow("Open-AttrCudaProcessBaselinePins",
        "opens a read-and-wait handle per listed pid (pin + disposing reopen), reads its creation FILETIME and builds the 0 ms probe; cannot write, kill or start anything",
-       ("R4", "AttrCudaWin32.ProcessPinNative4::Open", 2), ("R4", "AttrCudaWin32.ProcessPinNative4::CreationFileTime", 1),
-       ("R4", "AttrCudaWin32.ProcessPinNative4::Probe", 1), ("R4", "DateTime::FromFileTimeUtc", 1))
+       ("R4", "AttrCudaWin32.ProcessPinNative5::Open", 2), ("R4", "AttrCudaWin32.ProcessPinNative5::CreationFileTime", 1),
+       ("R4", "AttrCudaWin32.ProcessPinNative5::Probe", 1), ("R4", "DateTime::FromFileTimeUtc", 1))
 # Open binds the probe and reopen blocks to this pid's handle and listing error (.GetNewClosure() on two blocks written in this same body); the test-only -OpenPin seam replaces the
 # native open with a caller block that returns a record; production passes none.
 _allow("Open-AttrCudaProcessBaselinePins",
@@ -430,7 +430,7 @@ _allow("Open-AttrCudaProcessBaselinePins",
 # token handle. r4 (adversary A1 on b910eede): the compile moved into Initialize-AttrCudaProcessPinNative, and a call with a bound never compiles.
 _allow("Open-AttrCudaProcessBaselinePins",
        "calls a read of this process's own token privileges (GetTokenInformation, LookupPrivilegeNameW); a read only, nothing written, opened or started",
-       ("R4", "AttrCudaWin32.ProcessPinNative4::Names", 1))
+       ("R4", "AttrCudaWin32.ProcessPinNative5::Names", 1))
 # r10 (adversary pass 13 A5 on 97351d0a): the token's SID string is parsed into its canonical form (SecurityIdentifier); a malformed one throws and the token stays unknown.
 _allow("Open-AttrCudaProcessBaselinePins",
        "parses this token's SID string in memory (SecurityIdentifier::new) to its canonical form; a parse only, nothing written, opened or started",
@@ -447,12 +447,14 @@ _allow("Close-AttrCudaProcessBaselinePins", "sets the pin set's own in-memory cl
 # and the body's pure $no result builder; a read only.
 _allow("Test-AttrCudaBaselinePin",
        "invokes the record's probe (0 ms wait on the pin) or reopen (open-and-dispose) block built by the opener, or a test seam's stand-in, and the pure $no builder (20 typed refusals)",
-       ("R3", "& $probe", 1), ("R3", "& $reopen", 1), ("R3", "& $no", 20))
+       ("R3", "& $probe", 1), ("R3", "& $reopen", 1), ("R3", "& $no", 22))
 # r8 (adversary A2 siblings on e3b0392f): 20 $no calls = the 18 above plus the two 'deadline-exceeded' refusals read right before the probe and the reopen. The caller's -Spent block is read
 # inside the body's pure $spentNow reader (a clock read only), which runs before each of those two native reads.
+# r11 (adversary pass 15 A2 siblings on 5f2be8bb): 22 = the 20 plus the two 'deadline-exceeded' answers for a probe or reopen whose own spent check (read inside C#) read spent; 3
+# $spentNow calls = the 2 plus the one inside $spentCheck, the [Func[bool]] closure over $spentNow handed to the probe and the reopen (one .GetNewClosure() on a block of this body).
 _allow("Test-AttrCudaBaselinePin",
-       "runs the caller's -Spent block (its own bound: a clock read) inside the body's pure $spentNow reader, right before the probe or the reopen; a clock read only",
-       ("R3", "& $Spent", 1), ("R3", "& $spentNow", 2))
+       "runs the caller's -Spent block (its own bound: a clock read) inside the body's pure $spentNow reader, right before the probe or the reopen and inside them; a clock read only",
+       ("R3", "& $Spent", 1), ("R3", "& $spentNow", 3), ("R4", ".GetNewClosure()", 1))
 _allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK + " ($pinProof: the pin proof of a baseline or .others match, recorded in $pinFailed when it fails)", ("R3", "& $pinProof", 2))
 # R2-RESIDUE-3 r2 fix iteration 2 (adversary A2 on 342a1ac7): 11 $overBudget calls = the 9 above plus the baseline decode's per-row check and its check before the table is returned.
 _allow("Get-AttrCudaProcessTreeSnapshot",
