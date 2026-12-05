@@ -396,11 +396,27 @@ def stray_matrix_part_lines(part_job: str, part_count: int) -> list[str]:
     return stray + problems + owned_work_problems(part_job)
 
 
+def part_seeds(weights: dict, part_count: int) -> list[int]:
+    """Each part's seed: the table's partSeedMillis, extended with its last seed up to part_count.
+
+    CI-ORACLE-PART-SEEDS-HEAD-SKEW-1: on pull_request the workflow comes from the merge ref and the table
+    from the PR head, so a head older than the 3 -> 5 split (5373a3de) has 3 seeds for 5 parts. The split
+    gave parts 4 and 5 part 3's seed; a shorter table gets the same rule (the workflow prints
+    `pipeline part seeds padded seeds=<n> parts=<m>`). No seed, more seeds than parts, or a seed that is
+    not a whole non-negative number is refused, as the workflow refuses it.
+    """
+    seeds = weights.get("partSeedMillis")
+    # The workflow's test is `-is [long]`: ConvertFrom-Json reads a number past Int64 as a BigInteger.
+    if not isinstance(seeds, list) or not all(_is_whole(seed) and 0 <= seed <= 2**63 - 1 for seed in seeds):
+        raise ValueError("partSeedMillis must be a list of whole non-negative milliseconds")
+    if not 1 <= len(seeds) <= part_count:
+        raise ValueError(f"partSeedMillis must have one entry per part, or fewer to extend with the last (seeds={len(seeds)} parts={part_count})")
+    return list(seeds) + [seeds[-1]] * (part_count - len(seeds))
+
+
 def assign_parts(shards: list[Shard], weights: dict, part_count: int) -> tuple[dict[str, int], list[int]]:
     """Longest-first greedy onto the least-loaded part, seeded with each part's other work."""
-    load = list(weights["partSeedMillis"])
-    if len(load) != part_count:
-        raise ValueError("partSeedMillis must have one entry per part")
+    load = part_seeds(weights, part_count)
     part_of: dict[str, int] = {}
     ordered = sorted(shards, key=lambda shard: (-shard_millis(shard, weights), shard.index))
     for shard in ordered:

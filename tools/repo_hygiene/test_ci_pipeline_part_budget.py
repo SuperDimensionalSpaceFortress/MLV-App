@@ -144,8 +144,11 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$part = [int]$partText",
     "$weightTable = Get-Content -LiteralPath 'tools\\testing\\pipeline_test_weights.json' -Raw | ConvertFrom-Json -AsHashtable",
     "if ($weightTable.schema -ne 1 -or $weightTable.unit -ne 'milliseconds') { throw \"pipeline test weights have an unexpected schema or unit\" }",
+    "if ($weightTable.partSeedMillis -isnot [array] -or @($weightTable.partSeedMillis | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 }).Count -ne 0) { throw \"pipeline part seeds must be a list of whole non-negative milliseconds\" }",
     "$partLoad = @($weightTable.partSeedMillis | ForEach-Object { [long]$_ })",
-    "if ($partLoad.Count -ne $partCount) { throw \"pipeline part seeds must have one entry per part (seeds=$($partLoad.Count) parts=$partCount)\" }",
+    "if ($partLoad.Count -lt 1 -or $partLoad.Count -gt $partCount) { throw \"pipeline part seeds must have one entry per part, or fewer to extend with the last (seeds=$($partLoad.Count) parts=$partCount)\" }",
+    "if ($partLoad.Count -lt $partCount) { Write-Output (\"pipeline part seeds padded seeds={0} parts={1}\" -f $partLoad.Count, $partCount) }",
+    "while ($partLoad.Count -lt $partCount) { $partLoad += $partLoad[-1] }",
     "$defaultTestMillis = [long]$weightTable.defaultTestMillis",
     "foreach ($planned in $shards) {",
     "$weight = [long]0",
@@ -1333,7 +1336,7 @@ class PartSeedHeadSkewTests(unittest.TestCase):
 
     def test_a_table_with_no_seed_too_many_seeds_or_a_negative_seed_is_still_refused(self) -> None:
         base = {"defaultTestMillis": 1, "testMillis": {}}
-        for seeds in ([], [1] * (self.part_count + 1), [1, -1, 3], [1, 2.5, 3], [1, True, 3], ["7"], 5, None):
+        for seeds in ([], [1] * (self.part_count + 1), [1, -1, 3], [1, 2.5, 3], [1, True, 3], ["7"], [1, 2**63, 3], 5, None):
             with self.subTest(seeds=seeds), self.assertRaises(ValueError):
                 plan.part_seeds(dict(base, partSeedMillis=seeds), self.part_count)
             with self.subTest(seeds=seeds, via="assign_parts"), self.assertRaises(ValueError):
@@ -1363,6 +1366,7 @@ class PartSeedHeadSkewTests(unittest.TestCase):
             ("a boolean seed", _table_text([847515, True, 379445])),
             ("a null seed", _table_text([847515, None, 379445])),
             ("a nested list", _table_text([[847515, 622750, 379445]])),
+            ("a seed past Int64", _table_text([847515, 2**63, 379445])),
             ("a scalar, not a list", _table_text(379445)),
             ("no partSeedMillis key", _table_text(None, drop_seeds=True)),
         ]

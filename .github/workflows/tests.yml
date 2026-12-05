@@ -822,8 +822,15 @@ jobs:
           $part = [int]$partText
           $weightTable = Get-Content -LiteralPath 'tools\testing\pipeline_test_weights.json' -Raw | ConvertFrom-Json -AsHashtable
           if ($weightTable.schema -ne 1 -or $weightTable.unit -ne 'milliseconds') { throw "pipeline test weights have an unexpected schema or unit" }
+          # CI-ORACLE-PART-SEEDS-HEAD-SKEW-1: on pull_request this workflow comes from the merge ref but the table
+          # from the PR head, so a head older than the 3 -> 5 split (5373a3de) has 3 seeds. Fewer seeds than parts
+          # (at least one) are extended with the last seed, the rule that split applied (parts 4 and 5 carry what
+          # part 3 carries); more seeds than parts, none, or a seed that is not a whole non-negative number stop.
+          if ($weightTable.partSeedMillis -isnot [array] -or @($weightTable.partSeedMillis | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 }).Count -ne 0) { throw "pipeline part seeds must be a list of whole non-negative milliseconds" }
           $partLoad = @($weightTable.partSeedMillis | ForEach-Object { [long]$_ })
-          if ($partLoad.Count -ne $partCount) { throw "pipeline part seeds must have one entry per part (seeds=$($partLoad.Count) parts=$partCount)" }
+          if ($partLoad.Count -lt 1 -or $partLoad.Count -gt $partCount) { throw "pipeline part seeds must have one entry per part, or fewer to extend with the last (seeds=$($partLoad.Count) parts=$partCount)" }
+          if ($partLoad.Count -lt $partCount) { Write-Output ("pipeline part seeds padded seeds={0} parts={1}" -f $partLoad.Count, $partCount) }
+          while ($partLoad.Count -lt $partCount) { $partLoad += $partLoad[-1] }
           $defaultTestMillis = [long]$weightTable.defaultTestMillis
           foreach ($planned in $shards) {
             $weight = [long]0
