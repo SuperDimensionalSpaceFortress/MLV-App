@@ -205,6 +205,19 @@ inline bool dropRunRestartChangesShownText( bool hadShown, qint64 hadDropped, bo
     return hadShown != armed || ( hadShown && hadDropped != 0 );
 }
 
+/*! \brief r10 (adversary 1841f201 A1, introduced major): the run's count reaches the relabel key (MainWindow's m_playbackInfoInputs)
+ *  only from a PRESENTED frame (drawFrameReady). A playing tick that adds dropped frames and lands on the frame already presented is
+ *  suppressed as a duplicate draw (resize_playback_policy::suppressDuplicatePlaybackDraw), so nothing is presented and the shown count
+ *  froze while the run grew (24 fps, Cut 1..2, Loop and DF on, 125 ms polls: each tick laps back to frame 0 and adds two). The frame on
+ *  screen IS that tick's landing frame, so the suppressed tick republishes the key when the run's (armed, dropped, generation) differs
+ *  from the one last keyed; while playing that only marks the label dirty, so the one 250 ms gate still relabels (<= 4 Hz). A
+ *  suppressed tick that added nothing (no skipped frames) leaves the key alone and adds no relabel. */
+inline bool suppressedDrawRepublishesDropCount( bool runArmed, qint64 runDropped, quint64 runGeneration,
+                                                bool keyArmed, qint64 keyDropped, quint64 keyGeneration )
+{
+    return runArmed != keyArmed || runDropped != keyDropped || runGeneration != keyGeneration;
+}
+
 /*! \brief r9 (sol DC-07 on ad200690): the last value a Cut box's valueChanged handler saw. setSliders (Reset Receipt, a receipt
  *  reapply) calls both Cut handlers directly even when the boxes keep their values, so focus alone does not prove a Cut edit.
  *  moved() is called on EVERY handler run, signal or direct, with the box's own (clamped) value, and reports whether it moved. */

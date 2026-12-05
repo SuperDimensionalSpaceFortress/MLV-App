@@ -10,6 +10,7 @@
 #include "../../platform/qt/PlaybackInfoLabelPolicy.h"
 #include "../../platform/qt/PlaybackNativePaceGuard.h"
 #include "../../platform/qt/PlaybackScaleLabel.h"
+#include "../../platform/qt/ResizePlaybackPolicy.h"
 
 #include <QChar>
 #include <QDir>
@@ -3872,4 +3873,149 @@ TEST(PlaybackInfoLabel, DfCountR9A1ReceiptPositionThatStaysKeepsTheCount)
     // a moved position reaches the slider's valueChanged, which restarts the run for every non-engine move
     ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::on_horizontalSliderPosition_valueChanged(int position)"))
                     .contains(restartCall));
+}
+
+// r10 (adversary 1841f201 A1, introduced major): the model of timerFrameEvent's tail for one playing Drop Frame tick. The engine
+// tick (advanceDropFrameTick) adds its skipped frames to the run; a tick that lands on the last drawn frame is suppressed as a
+// duplicate draw (suppressDuplicatePlaybackDraw), otherwise the frame is drawn and its presentation keys the run (drawFrameReady's
+// refreshPlaybackInfoOnInputChange). `republishOnSuppressed` is the r10 branch; false is the pre-r10 code.
+namespace {
+struct DfTailModel
+{
+    playback_info_label::DropFrameRunCount run;
+    quint64 generation = 1;
+    bool keyArmed = false;          // m_playbackInfoInputs.dropCountArmed
+    qint64 keyDropped = 0;          // m_playbackInfoInputs.droppedFrames
+    quint64 keyGeneration = 0;      // m_playbackInfoInputs.dropRunGeneration
+    int relabelKeyChanges = 0;      // each one marks the playing label dirty (the one 250 ms gate relabels)
+    double position = 0.0;          // m_newPosDropMode
+    int lastDrawn = -1;
+    bool republishOnSuppressed = true;
+    void keyRun()
+    {
+        if ( keyArmed == run.armed && keyDropped == run.dropped && keyGeneration == generation ) return;   // refresh's equality return
+        keyArmed = run.armed;
+        keyDropped = run.dropped;
+        keyGeneration = generation;
+        ++relabelKeyChanges;
+    }
+    void tick(double frameDelta, int cutIn, int cutOut)
+    {
+        const playback_frame_range::DropFrameTickResult t =
+            playback_frame_range::advanceDropFrameTick(position, frameDelta, cutIn, cutOut, true, false);
+        position = t.position;
+        run.add(playback_frame_range::dropFrameTickSkippedFrames(t));
+        const int frame = playback_frame_range::dropFrameCorrectionFrame(position);
+        if ( resize_playback_policy::suppressDuplicatePlaybackDraw(true, frame, lastDrawn, false) )
+        {
+            if ( republishOnSuppressed
+              && playback_info_label::suppressedDrawRepublishesDropCount(run.armed, run.dropped, generation,
+                                                                         keyArmed, keyDropped, keyGeneration) )
+                keyRun();
+            return;
+        }
+        lastDrawn = frame;
+        keyRun();   // the presented frame keys the run
+    }
+};
+}
+
+TEST(PlaybackInfoLabel, DfCountR10A1SuppressedDuplicateDrawRepublishesTheCount)
+{
+    // the adversary's input: 24 fps, Cut In 1, Cut Out 2, Loop and DF on, conform off, MLVAPP_PLAYBACK_TIMER_POLL_MS=125, due-wake
+    // off, frame 0 already presented, then credited 125 ms ticks (24 * 125 / 1000 = 3 frames each)
+    const double delta = playback_fps_meter::dropFrameRequestFrames(24.0, 125);
+    ASSERT_TRUE(delta == 3.0);
+    // the engine fact the finding rests on: from frame 0 each tick laps back onto frame 0 and skips two
+    {
+        const playback_frame_range::DropFrameTickResult t = playback_frame_range::advanceDropFrameTick(0.0, delta, 1, 2, true, false);
+        ASSERT_EQ(0, playback_frame_range::dropFrameCorrectionFrame(t.position));
+        ASSERT_EQ(static_cast<int64_t>(2), playback_frame_range::dropFrameTickSkippedFrames(t));
+    }
+    for ( int fixed = 0; fixed < 2; ++fixed )
+    {
+        DfTailModel m;
+        m.republishOnSuppressed = fixed != 0;
+        m.run.restart(true);
+        m.tick(0.0, 1, 2);   // frame 0 presented: the run keyed at 0
+        ASSERT_EQ(0, m.lastDrawn);
+        ASSERT_EQ(static_cast<qint64>(0), m.keyDropped);
+        for ( int i = 0; i < 4; ++i ) m.tick(delta, 1, 2);
+        ASSERT_EQ(static_cast<qint64>(8), m.run.dropped);   // the run grew
+        playback_info_label::Facts f = ownerFacts();
+        f.dropCountKnown = m.keyArmed;
+        f.droppedFrames = m.keyDropped;
+        if ( fixed )
+        {
+            // GREEN: the published key follows the run, one key change per tick that added drops (dirty; the gate relabels <= 4 Hz)
+            ASSERT_EQ(static_cast<qint64>(8), m.keyDropped);
+            ASSERT_EQ(5, m.relabelKeyChanges);
+            ASSERT_QSTR_EQ(QStringLiteral("DF on (8 dropped)"), playback_info_label::dropFrameField(f, true));
+        }
+        else
+        {
+            // the pre-r10 code: every tick was suppressed, so the shown count froze at 0 while the run reached 8
+            ASSERT_EQ(static_cast<qint64>(0), m.keyDropped);
+            ASSERT_EQ(1, m.relabelKeyChanges);
+            ASSERT_QSTR_EQ(QStringLiteral("DF on (0 dropped)"), playback_info_label::dropFrameField(f, true));
+        }
+    }
+}
+
+TEST(PlaybackInfoLabel, DfCountR10A1SuppressedDuplicateWithNoSkipKeepsTheCount)
+{
+    // twin: a suppressed duplicate that skipped nothing (polls owing less than a frame: cut 1..3000, 0.2 -> 0.25 -> 0.3 -> 0.35, all
+    // on the frame 0 already drawn) never moves the key and adds no relabel
+    DfTailModel m;
+    m.run.restart(true);
+    m.run.add(8);   // a count already published
+    m.position = 0.2;
+    m.tick(0.0, 1, 3000);
+    ASSERT_EQ(static_cast<qint64>(8), m.keyDropped);
+    const int changesAfterPresent = m.relabelKeyChanges;
+    for ( int i = 0; i < 3; ++i ) m.tick(0.05, 1, 3000);   // 0.2 -> 0.35, all frame 0, suppressed, no skip
+    ASSERT_EQ(0, m.lastDrawn);
+    ASSERT_EQ(static_cast<qint64>(8), m.run.dropped);
+    ASSERT_EQ(static_cast<qint64>(8), m.keyDropped);
+    ASSERT_EQ(changesAfterPresent, m.relabelKeyChanges);
+    // the helper itself: equal keys never republish; any one field that differs does
+    using playback_info_label::suppressedDrawRepublishesDropCount;
+    ASSERT_FALSE(suppressedDrawRepublishesDropCount(true, 8, 3, true, 8, 3));
+    ASSERT_FALSE(suppressedDrawRepublishesDropCount(false, 0, 0, false, 0, 0));
+    ASSERT_TRUE(suppressedDrawRepublishesDropCount(true, 10, 3, true, 8, 3));   // the run grew (the finding)
+    ASSERT_TRUE(suppressedDrawRepublishesDropCount(true, 8, 4, true, 8, 3));    // a restarted run regrew to the keyed count
+    ASSERT_TRUE(suppressedDrawRepublishesDropCount(false, 8, 3, true, 8, 3));   // disarmed
+    ASSERT_TRUE(suppressedDrawRepublishesDropCount(true, std::numeric_limits<qint64>::max(), 3, true, 8, 3));
+}
+
+// r10 wiring: timerFrameEvent's duplicate-draw suppression branch republishes the run's key through refreshPlaybackInfoOnInputChange,
+// which while playing only marks the label dirty (the one 250 ms gate, flushed at the top of every tick, relabels).
+TEST(PlaybackInfoLabel, DfCountR10A1SuppressedDuplicateDrawRepublishesTheCountWiring)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString body = functionBody(source, QStringLiteral("void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )"));
+    const int suppressAt = body.indexOf(QStringLiteral("else if( resize_playback_policy::suppressDuplicatePlaybackDraw( m_frameChanged, "));
+    const int drawAt = body.indexOf(QStringLiteral("if( m_frameChanged && !m_dontDraw && !m_inOpeningProcess )"), suppressAt);
+    ASSERT_TRUE(suppressAt >= 0);
+    ASSERT_TRUE(drawAt > suppressAt);
+    const QString branch = body.mid(suppressAt, drawAt - suppressAt);
+    const int clearAt = branch.indexOf(QStringLiteral("m_frameChanged = false;"));
+    const int gateAt = branch.indexOf(QStringLiteral(
+        "if( playback_info_label::suppressedDrawRepublishesDropCount( m_dropFrameRun.armed, m_dropFrameRun.dropped, m_dropFrameRunGeneration,"));
+    const int keyAt = branch.indexOf(QStringLiteral(
+        "m_playbackInfoInputs.dropCountArmed, m_playbackInfoInputs.droppedFrames, m_playbackInfoInputs.dropRunGeneration ) )"));
+    const int refreshAt = branch.indexOf(QStringLiteral("refreshPlaybackInfoOnInputChange( infoStatus, m_playbackInfoInputs.scopeCaveat );"));
+    ASSERT_TRUE(clearAt >= 0);
+    ASSERT_TRUE(gateAt > clearAt);
+    ASSERT_TRUE(keyAt > gateAt);
+    ASSERT_TRUE(refreshAt > keyAt);
+    ASSERT_TRUE(branch.contains(QStringLiteral("presentedGpuPlaybackPipelineStatus( infoStatus, infoScopeCaveat );")));
+    // the gate the republish relies on: flushed every tick before the draw decision, and a playing refresh only marks dirty
+    const int flushAt = body.indexOf(QStringLiteral("flushPlaybackInfoIfDue();"));
+    ASSERT_TRUE(flushAt >= 0);
+    ASSERT_TRUE(flushAt < suppressAt);
+    const QString refresh = functionBody(source,
+        QStringLiteral("void MainWindow::refreshPlaybackInfoOnInputChange( GpuPlaybackPipelineStatus status, bool scopePerformanceCaveat )"));
+    ASSERT_TRUE(refresh.contains(QStringLiteral("if( ui->actionPlay->isChecked() ) { m_playbackInfoInputsDirty = true; return; }")));
+    ASSERT_TRUE(refresh.contains(QStringLiteral("inputs.droppedFrames = m_dropFrameRun.dropped;")));
 }
