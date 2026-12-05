@@ -1370,6 +1370,14 @@ $script:AttrCudaClosureScanExclusions = @(
             'a $PSScriptRoot sibling script -- and its only argument is the numeric pid Process.Start ' +
             'returned for the probe. It loads and runs no PowerShell/.NET code from a file this ' +
             'census needs to see.'
+    },
+    [pscustomobject]@{
+        repoRelativePath = 'tools/profiling/run-release-gui-smoke.ps1'
+        literal = '& { process { if ([string]::Equals([string]$_, ([string]$env:COMPUTERNAME).Trim(), [StringComparison]::OrdinalIgnoreCase)) { $true } } }'
+        reason = 'HUB-HOSTS-ADD-PC-MINI3-1 r15 (adversary A1 on 4c666fa4): the hub-host guard pipes the host list ' +
+            'into this script block LITERAL, whose whole body is the text above and is visible to this census. ' +
+            'It invokes no file and no command; the literal form is used because it assigns no variable the ' +
+            'caller could preset and reads no member an ETS type extension could shadow.'
     }
 )
 
