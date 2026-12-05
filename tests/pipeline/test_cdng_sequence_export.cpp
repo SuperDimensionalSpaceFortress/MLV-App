@@ -1640,21 +1640,24 @@ TEST(CdngSequenceExport, AForeignFileWithTheSameBytesInTheSameTwoSecondsAndZeroN
     const long long second = 1764892800LL; /* even: one FAT 2-second step */
     const int times = dngFileTimesSame(second, 0, second, 0, second, 0, second, 0, 1);
     ASSERT_EQ(1, times); /* the times cannot tell the two files apart */
-    const int proven = dngFileTimesProven(1, 0, 0);
+    /* r12 (adversary f792e342 A1): the POSIX publication passes times_proven 0 on every volume (dngFileTimesProven is
+     * removed: a coarse kernel clock stamps arbitrary nanoseconds, so no reading of them proves the volume fine) */
+    const int proven = 0;
     /* the foreign file under the final's name: same bytes, same attributes, no token (rename: source -1) */
     ASSERT_EQ(2, dngPublishedFinalProofOutcome(0, 1, times, -1, proven, 0));
-    ASSERT_EQ(0, proven);
     /* the token could not be read back: nothing proves this file either */
     ASSERT_EQ(2, dngPublishedFinalProofOutcome(0, 1, times, -1, proven, -1));
-    /* exFAT: 10 ms times read as whole hundredths, not proven either */
-    ASSERT_EQ(0, dngFileTimesProven(1, 120000000LL, 450000000LL));
-    /* a build that reads only seconds proves nothing */
-    ASSERT_EQ(0, dngFileTimesProven(0, 123456789LL, 987654321LL));
-    /* controls: the writer's own file carries its token (fallback path); a fine-grained volume needs none
-     * (nanosecond path, the r9 rule); the held file's number alone still proves it */
+    /* r12 (adversary f792e342 A1): the pass's input. One coarse tick, mtime = ctime = (1764892800, 3333333): equal times,
+     * nanoseconds that are not a whole millisecond (r10's rule called that proven), link counts 2 and 2, the partial's
+     * name still this file (source 1), a final reporting a number of its own, and no token. RED at f792e342: the times
+     * read proven (1) and this answered 0, a foreign file reported as this writer's. Now not proven: 2. */
+    ASSERT_EQ(1, dngFileTimesSame(second, 3333333LL, second, 3333333LL, second, 3333333LL, second, 3333333LL, 1));
+    ASSERT_EQ(2, dngPublishedFinalProofOutcome(0, 1, 1, 1, proven, -1));
+    ASSERT_EQ(2, dngPublishedFinalProofOutcome(0, 1, 1, 1, proven, 0));
+    /* controls: the writer's own file carries its token (the path of every volume that grants flock); the held file's
+     * number alone still proves it (the path of a volume without flock, which gets no token) */
     ASSERT_EQ(0, dngPublishedFinalProofOutcome(0, 1, 1, -1, 0, 1));
-    ASSERT_EQ(1, dngFileTimesProven(1, 123456789LL, 987654321LL));
-    ASSERT_EQ(0, dngPublishedFinalProofOutcome(0, 1, 1, -1, 1, -1));
+    ASSERT_EQ(0, dngPublishedFinalProofOutcome(0, 1, 1, 1, 0, 1));
     ASSERT_EQ(0, dngPublishedFinalProofOutcome(1, -1, -1, -1, 0, -1));
     /* a final that does not end in the token is never this file, whatever else matches */
     ASSERT_EQ(2, dngPublishedFinalProofOutcome(1, 1, 1, 1, 1, 0));
@@ -1676,21 +1679,22 @@ TEST(CdngSequenceExport, WriterProofRulesMatchTheirOracle)
                             ASSERT_EQ(ours ? 0 : 2,
                                       dngPublishedFinalProofOutcome(number, bytes, attrs, source, proven, token));
                         }
-    /* nanoseconds: whole milliseconds (0, FAT; 10 ms steps, exFAT; 1 ms) and fine values, generated */
-    const long long picks[] = { 0LL, 1LL, 100LL, 999999LL, 1000000LL, 1000001LL, 10000000LL, 120000000LL,
-                                123456789LL, 999000000LL, 999999999LL };
-    const int n = (int)( sizeof(picks) / sizeof(picks[0]) );
+    /* r12 (adversary f792e342 A1): the times-proven half of this oracle went with dngFileTimesProven. What the product
+     * passes now (times_proven 0), over generated equal times of one coarse tick with any nanoseconds: a final with a
+     * number of its own and no token (or another token) is never this file, whatever else matches; with this writer's
+     * token it is exactly when bytes and attributes match and the partial's name is not another file's. */
     unsigned long long seed = 0xD1B54A32D192ED03ULL;
     for( int i = 0; i < 20000; ++i )
     {
         seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
-        const long long m = ( i % 2 ) ? (long long)( ( seed >> 11 ) % 1000000000ULL ) : picks[( seed >> 40 ) % (unsigned)n];
-        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
-        const long long c = ( i % 3 ) ? picks[( seed >> 40 ) % (unsigned)n] : (long long)( ( seed >> 11 ) % 1000000000ULL );
-        const int known = (int)( ( seed >> 7 ) & 1ULL );
-        /* oracle: exact integer division, a whole millisecond is a value with no remainder after 10^6 */
-        const bool oracle = known && ( m - ( m / 1000000LL ) * 1000000LL ) != 0 && ( c - ( c / 1000000LL ) * 1000000LL ) != 0;
-        ASSERT_EQ(oracle ? 1 : 0, dngFileTimesProven(known, m, c));
+        const long long sec = 1700000000LL + (long long)( ( seed >> 20 ) % 100000000ULL );
+        const long long nsec = (long long)( ( seed >> 11 ) % 1000000000ULL );
+        const int times = dngFileTimesSame(sec, nsec, sec, nsec, sec, nsec, sec, nsec, 1);
+        ASSERT_EQ(1, times);
+        const int source = (int)( ( seed >> 3 ) % 3ULL ) - 1;
+        const int token = (int)( ( seed >> 9 ) % 3ULL ) - 1;
+        const bool oracle = token == 1 && source != 0;
+        ASSERT_EQ(oracle ? 0 : 2, dngPublishedFinalProofOutcome(0, 1, times, source, 0, token));
     }
 }
 
@@ -1858,23 +1862,20 @@ TEST(CdngSequenceExport, ATokenedFinalThatCannotBeRemovedIsFlagged)
                       .value(0))));
 }
 
-/* r12 (adversary 6f85d955 A1): seam stage 43: coarse times (as 37) on a volume that grants no flock. The new final is
- * published by link() and proven by its token, and the token is never cut off without the lock (an in-place re-export
- * by another writer could sit between the check and the cut). RED at 6f85d955: the check and the truncate ran unlocked
- * and the commit answered 0. Now nothing published is touched: DNG_COMMIT_TOKEN_FINAL_LEFT, the final holds exactly the
- * frame followed by the 16 token bytes, no partial. */
-TEST(CdngSequenceExport, ANoFlockVolumeNeverCutsThePublishedTokenAndFlagsIt)
+/* r12 (adversary 6f85d955 A1, f792e342 A1): seam stage 43: coarse times (as 37) on a volume that grants no flock. A
+ * token there could not be cut off under the lock (an in-place re-export by another writer could sit between the check
+ * and the cut, which 6f85d955 did unlocked), so none is written: the new final is published by link() and proven by
+ * the held file's number alone. Commit 0, the final is exactly the frame (no token bytes), no partial. */
+TEST(CdngSequenceExport, ANoFlockVolumeWritesNoTokenAndProvesTheFinalByItsNumber)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
     ReplaceFailureSeamOff seamOff;
     const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
     dngSetReplaceFailureForTesting(43);
-    ASSERT_EQ(DNG_COMMIT_TOKEN_FINAL_LEFT, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
-    const std::string left = replaceTestBytes(freshPath);
-    ASSERT_EQ((size_t)(11 + 16), left.size());
-    ASSERT_EQ((qint64)(11 + 16), QFileInfo(freshPath).size());
-    ASSERT_EQ(std::string("fresh frame"), left.substr(0, 11));
+    ASSERT_EQ(0, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_EQ((qint64)11, QFileInfo(freshPath).size());
+    ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(freshPath));
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
 

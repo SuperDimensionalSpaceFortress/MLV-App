@@ -184,10 +184,12 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
  * DNG_COMMIT_TOKEN_FINAL_LEFT: the final's name could not be shown free of this tokened file; it may still hold the frame
  * followed by the 16 token bytes (the size is the frame's plus 16), and this code is the flag that says so. Only a
  * volume that refuses both the truncate and the removal of that one file leads here, or (r12, adversary 6f85d955 A1) a
- * volume that grants no flock: the token cut, the removal of a tokened final and the in-place rewrite of an existing
- * final run only under an exclusive flock of the file, so that none of them can cut or delete another writer's in-place
- * re-export of the same final; without one the tokened final is left as it is and flagged here, and a re-export into
- * an existing final there leaves it untouched and fails the frame (1). --resume does NOT export it again
+ * flock that was granted for the partial before the token was written and is refused (or busy past its 3 s bound,
+ * adversary f792e342 A2) afterwards: the token cut, the removal of a tokened final and the in-place rewrite of an
+ * existing final run only under an exclusive flock of the file, so that none of them can cut or delete another writer's
+ * in-place re-export of the same final; without one the tokened final is left as it is and flagged here. A volume that
+ * grants no flock at all gets no token (dngPublishedFinalProofOutcome), and a re-export into an existing final there
+ * leaves it untouched and fails the frame (1). --resume does NOT export it again
  * (it takes every file under a final's name as complete), so this failure is the signal (adversary 4a99a657 A2,
  * distinguished: a re-export would need the same truncate). Windows never returns either. */
 #define DNG_COMMIT_TOKEN_FINAL_REMOVED 5
@@ -214,7 +216,7 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
  * the volume's resolution) and puts under the partial's or the final's name in that moment, on a drive that numbers
  * each name or has no hard links; on a volume that keeps times coarsely (FAT: 2 s modification time; Linux vfat keeps the
  * change time as the creation time, 10 ms) that is a window of that size, not of a second. r10 (Grok G8): that window is
- * closed for a new final: where the held file's times are not proven for its volume (dngFileTimesProven), the commit
+ * closed for a new final: where the held file's times are not proven for its volume (r12: no volume's are), the commit
  * writes a per-writer token into the partial and only a final that ends in it is this file
  * (dngPublishedFinalProofOutcome); the put-back of a final kept aside writes none and proves nothing but the number. */
 int dngPublishedFinalOutcome(int number_same, int bytes_same, int attrs_same, int source_same);
@@ -225,16 +227,14 @@ int dngPublishedFinalOutcome(int number_same, int bytes_same, int attrs_same, in
 int dngFileTimesSame(long long a_mtime_sec, long long a_mtime_nsec, long long a_ctime_sec, long long a_ctime_nsec,
                      long long b_mtime_sec, long long b_mtime_nsec, long long b_ctime_sec, long long b_ctime_nsec,
                      int nsec_known);
-/* DNG-PUBLISH-RACE-HARDEN-1 r10 (Grok G8, hub ACK 7429209284): whether a file's times show that its VOLUME keeps them
- * finer than a millisecond, any host. `nsec_known` (DNG_ST_NSEC_KNOWN) says only that the build reads nanoseconds; a
- * Linux build reads 0 on vfat (2 s modification time) and whole hundredths of a second on exFAT (10 ms), so equal times
- * there do not tell apart two files written in that window. Returns 1 only when the build reads nanoseconds and neither
- * the modification nor the change time nanoseconds is a whole number of milliseconds (0 included), else 0. */
-int dngFileTimesProven(int nsec_known, long long mtime_nsec, long long ctime_nsec);
 /* DNG-PUBLISH-RACE-HARDEN-1 r10 (Grok G8): dngPublishedFinalOutcome with the per-writer proof, any host. Where the held
- * file's times are not proven (dngFileTimesProven 0), the POSIX publication writes a random token at the end of the
+ * file's times are not proven, the POSIX publication writes a random token at the end of the
  * partial before the link or the no-replace rename, checks it on the final name, then truncates it off. `times_proven` is
- * that answer, `token_same` 1 the final ends in this writer's token, 0 it does not, -1 no token was written or it cannot
+ * that answer (r12, adversary f792e342 A1: the POSIX publication always passes 0. The r10 rule dngFileTimesProven, times
+ * proven where neither nanosecond value is a whole millisecond, is removed: Linux stamps inode times from its coarse
+ * clock, one value per tick of 1 to 10 ms with arbitrary nanoseconds, so two files written in one tick read equal times
+ * that rule called proven, on any volume. The token is now written wherever the partial can be locked, and a volume
+ * without flock proves a final by the held file's number only), `token_same` 1 the final ends in this writer's token, 0 it does not, -1 no token was written or it cannot
  * be read. A final without the token is never this file; with unproven times only one with the token (or the held file's
  * number) is. Otherwise as dngPublishedFinalOutcome. Returns 0 this writer's file, 2 not shown to be.
  * r11 (Grok G11): what a reader sees meanwhile. On such a volume the published final carries the token at its end from
@@ -296,7 +296,7 @@ int dngPublishedFinalProofOutcome(int number_same, int bytes_same, int attrs_sam
  * name cannot be moved out of the folder before the older call either, so it stays "delete pending" while another
  * handle is open (adversary bfd76849 A1).
  * r11 (Grok G11/G12, POSIX only): 37 = the held file's volume keeps coarse times (vfat or exFAT read by a Linux build):
- * dng_fd_times_proven answers 0, so a new final is published with the per-writer token, and the attribute compare reads
+ * a new final is published with the per-writer token (r12: as on every volume that grants flock), and the attribute compare reads
  * both files' times as one FAT step. 38 = as 37, the volume has no hard links (link() answers EPERM, so the no-replace
  * rename publishes), and right before it another process puts its own file under the partial's name (the hook form of
  * 20, with the bytes the test gives it). 39 = as 37, and the token cannot be cut off again (the truncate fails without

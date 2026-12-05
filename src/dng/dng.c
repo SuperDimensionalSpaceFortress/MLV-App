@@ -3207,15 +3207,10 @@ int dngFileTimesSame(long long a_mtime_sec, long long a_mtime_nsec, long long a_
     return 1;
 }
 
-/* r10 (Grok G8, hub ACK 7429209284): the rules (dng.h), compiled on every host. Before r10 the build-time switch
- * DNG_ST_NSEC_KNOWN decided whether equal times proved one file, so a Linux build on vfat (nanoseconds 0) or exFAT (10 ms)
- * took a same-bytes foreign file written in that window for this writer's file on the rename path. */
-int dngFileTimesProven(int nsec_known, long long mtime_nsec, long long ctime_nsec)
-{
-    if(!nsec_known) return 0;
-    return mtime_nsec % 1000000LL != 0 && ctime_nsec % 1000000LL != 0;
-}
-
+/* r10 (Grok G8, hub ACK 7429209284): the rule (dng.h), compiled on every host. r12 (adversary f792e342 A1): the r10
+ * dngFileTimesProven (times proven when neither nanosecond value is a whole millisecond) is gone: Linux stamps inode
+ * times from its coarse clock, one value per tick (1 to 10 ms) with arbitrary nanoseconds, so two files written in one
+ * tick read equal "proven" times on any volume. The POSIX publication passes times_proven 0. */
 int dngPublishedFinalProofOutcome(int number_same, int bytes_same, int attrs_same, int source_same, int times_proven,
                                   int token_same)
 {
@@ -3784,22 +3779,12 @@ static long long dng_read_at(int fd, unsigned char * data, size_t size, long lon
 }
 
 /* r10 (Grok G8, hub ACK 7429209284): the per-writer proof for a publication by name on a volume whose times do not
- * tell two files apart (dngFileTimesProven 0: vfat, exFAT, HFS+, a build that reads only seconds). A random token is
+ * tell two files apart (vfat, exFAT, HFS+, a build that reads only seconds; r12: any Linux volume). A random token is
  * written at the end of the held partial before the link or the no-replace rename, the final's name is asked for it,
- * and the token is truncated off again. Another process's file with this writer's bytes does not end in it. */
+ * and the token is truncated off again. Another process's file with this writer's bytes does not end in it.
+ * r12 (adversary f792e342 A1): on every volume, since no volume's times are proven (dngPublishedFinalProofOutcome). */
 #define DNG_WRITER_TOKEN_BYTES 16
 static volatile unsigned long dng_writer_token_counter = 0;
-
-/* 1 when the held file's times are proven for its volume (dngFileTimesProven), 0 when not or unreadable */
-static int dng_fd_times_proven(int fd)
-{
-    struct stat st;
-    /* r11 (Grok G12): test seam 37 to 42 (r12: and 43, 44): the held file's volume keeps coarse times (vfat read by a
-     * Linux build) */
-    if(dng_replace_failure_stage >= 37 && dng_replace_failure_stage <= 44) return 0;
-    if(fd < 0 || fstat(fd, &st) != 0) return 0;
-    return dngFileTimesProven(DNG_ST_NSEC_KNOWN, DNG_ST_MTIME_NSEC(st), DNG_ST_CTIME_NSEC(st));
-}
 
 /* fills `token` from /dev/urandom; where that cannot be read, from the pid, the time, a counter and an address, mixed */
 static void dng_writer_token_fill(unsigned char * token)
@@ -3851,7 +3836,12 @@ static int dng_append_writer_token(int fd, unsigned char * token, long long * to
     return 0;
 }
 
-/* r12 (adversary 6f85d955 A1): an exclusive flock of `fd`; 1 granted, 0 not (seam 43: a volume without flock) */
+/* r12 (adversary 6f85d955 A1): an exclusive flock of `fd`; 1 granted, 0 not (seam 43: a volume without flock).
+ * r12 (adversary f792e342 A2): never a blocking wait. Another process can hold a lock on the file for as long as it
+ * likes, and a blocking flock then never returned (the final kept aside, the commit and its writer thread hung). Each
+ * attempt is LOCK_NB, a busy lock is asked again after 10 ms, and after DNG_LOCK_ATTEMPTS (3 s in all) the lock is
+ * not granted (0), which every caller handles as a volume without flock. */
+#define DNG_LOCK_ATTEMPTS 300
 static int dng_lock_fd(int fd)
 {
     if(dng_replace_failure_stage == 43) /* r12 test seam: flock is not supported on this volume */
@@ -3859,10 +3849,21 @@ static int dng_lock_fd(int fd)
         errno = EOPNOTSUPP;
         return 0;
     }
-    for(int attempt = 0; attempt < 64; attempt++)
+    for(int attempt = 0; attempt < DNG_LOCK_ATTEMPTS; attempt++)
     {
-        if(flock(fd, LOCK_EX) == 0) return 1;
-        if(errno != EINTR) return 0;
+        if(flock(fd, LOCK_EX | LOCK_NB) == 0) return 1;
+        if(errno == EINTR) continue;
+#if defined(EWOULDBLOCK)
+        if(errno != EAGAIN && errno != EWOULDBLOCK) return 0;
+#else
+        if(errno != EAGAIN) return 0;
+#endif
+#if defined(CLOCK_MONOTONIC)
+        struct timespec delay;
+        delay.tv_sec = 0;
+        delay.tv_nsec = 10000000L;
+        (void)nanosleep(&delay, NULL);
+#endif
     }
     return 0;
 }
@@ -3996,8 +3997,8 @@ static int dng_name_has_bytes_of(const char * path, int held_fd, int * attrs_sam
  * Read on the held descriptor where it is readable, otherwise on `from`, while that still has this file's number.
  * r7 (adversary 2c37cbc5 A1): the bytes and the attributes are read on the same descriptor. `linked` is 1 after link()
  * (`from` must still name this file), 0 after a no-replace rename (which takes `from` away, so it is not asked).
- * r10 (Grok G8): decided by dngPublishedFinalProofOutcome. `times_proven` is dng_fd_times_proven of the held file before
- * the publication; `token` (NULL: none written) is the per-writer token at token_at, asked on `to` first. */
+ * r10 (Grok G8): decided by dngPublishedFinalProofOutcome. `times_proven` is 0 on POSIX since r12 (adversary f792e342
+ * A1: no volume's times are proven), 1 on Windows, which reads nothing back; `token` (NULL: none written) is the per-writer token at token_at, asked on `to` first. */
 static int dng_published_outcome(const char * from, const char * to, int held_fd, unsigned long long from_volume,
                                  unsigned long long from_file, int number_same, int linked, int times_proven,
                                  const unsigned char * token, long long token_at)
@@ -4160,8 +4161,8 @@ static int dng_publish_no_clobber_once(const char * from, const char * to, unsig
 }
 
 /* r10 (Grok G8, hub ACK 7429209284): dng_publish_no_clobber_once, with the per-writer proof on POSIX. Where the held
- * file's times are not proven for its volume (dng_fd_times_proven 0, which includes nanoseconds 0 on both sides) and
- * `may_tag` is 1 (the caller's held_fd is this writer's partial, open read-write), a random token is written at the
+ * file's times are not proven for its volume (r12: every volume, adversary f792e342 A1; where the partial can be locked)
+ * and `may_tag` is 1 (the caller's held_fd is this writer's partial, open read-write), a random token is written at the
  * partial's end before the link or the no-replace rename and the final's name must end in it; it is cut off again
  * afterwards. A token that cannot be written publishes nothing (2). A token that cannot be cut off fails the frame: an
  * existing final answers 2 (the partial is never copied into it with the token). r11 (Grok G11): where this file may be
@@ -4183,13 +4184,20 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
     (void)may_tag;
     return dng_publish_no_clobber_once(from, to, from_volume, from_file, held_fd, 1, NULL, -1, &token_dropped);
 #else
-    const int times_proven = dng_fd_times_proven(held_fd);
+    /* r12 (adversary f792e342 A1): times never prove the final is this file (0), so the token is written wherever it
+     * can later be cut off under the lock: the partial is asked for the flock first (and let go). A volume that grants
+     * none gets no token, and its final is then only this file when it has the held file's number (a drive that numbers
+     * each name fails the frame there, 2): never a cut, a rewrite or a removal without the lock. */
     unsigned char token[DNG_WRITER_TOKEN_BYTES];
     long long token_at = -1;
-    if(!times_proven && may_tag && held_fd >= 0 && dng_replace_failure_stage != 5
-       && dng_append_writer_token(held_fd, token, &token_at) != 0)
-        return 2;
-    const int ret = dng_publish_no_clobber_once(from, to, from_volume, from_file, held_fd, times_proven,
+    int lockable = 0;
+    if(may_tag && held_fd >= 0 && dng_replace_failure_stage != 5)
+    {
+        lockable = dng_lock_fd(held_fd);
+        if(lockable) (void)flock(held_fd, LOCK_UN);
+    }
+    if(lockable && dng_append_writer_token(held_fd, token, &token_at) != 0) return 2;
+    const int ret = dng_publish_no_clobber_once(from, to, from_volume, from_file, held_fd, 0,
                                                 token_at >= 0 ? token : NULL, token_at, &token_dropped);
     if(token_at < 0) return ret;
     if(dng_replace_failure_stage == 41 && ret == 0 && token_dropped < 0)
