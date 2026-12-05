@@ -113,12 +113,22 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec) {
     $ps = [powershell]::Create()
     [void]$ps.AddScript($Script.ToString())
     foreach ($a in $ArgList) { [void]$ps.AddArgument($a) }
+    # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r2 (adversary A2 on 9ea78623, sibling): timed from just before the launch, so an answer SEEN later than $Sec (this
+    # process paused after the launch and the handle was already signaled) is a timed-out read, as Invoke-VenueStageNightly.ps1's Invoke-Bounded types it
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     $async = $ps.BeginInvoke()
     if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($Sec))) {
         try { [void]$ps.BeginStop($null, $null) } catch { }
         # r2 (A2 sibling): counted, so Complete-VenueProcess ends the process at exit instead of waiting for this worker
         & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
         return [pscustomobject]@{ ok = $false; timedOut = $true; value = $null; error = "no answer in $Sec s" }
+    }
+    $took = $clock.Elapsed.TotalSeconds
+    if ($took -gt $Sec) {
+        # the worker is done, so nothing is abandoned; its answer is dropped unread
+        try { [void]$ps.EndInvoke($async) } catch { }
+        $ps.Dispose()
+        return [pscustomobject]@{ ok = $false; timedOut = $true; value = $null; error = "no answer in $Sec s (one was seen $([Math]::Round($took, 2)) s after the launch, past that bound, and is never acted on)" }
     }
     try { $v = @($ps.EndInvoke($async)); [pscustomobject]@{ ok = $true; timedOut = $false; value = $(if ($v.Count -gt 0) { $v[0] } else { $null }); error = $null } }
     catch { [pscustomobject]@{ ok = $false; timedOut = $false; value = $null; error = $_.Exception.Message } }

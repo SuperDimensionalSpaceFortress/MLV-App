@@ -2032,6 +2032,119 @@ class StageNotAfterTypedExitTests(unittest.TestCase):
 
 
 @requires_windows_pwsh
+class BoundedProbePausedParentTests(unittest.TestCase):
+    """NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r2 (adversary A1/A2 on 9ea78623, RED first): the bounded share probes, lifted out of the driver as they are, with a
+    PAUSED PARENT (the process descheduled between two lines) injected as a sleep right after one exact line of the lifted text. No long real sleeps.
+    A1: Invoke-Bounded launched its worker before it re-read the cap, so a pause between Stop-ShareUnreachable's $rbSec sample and the launch started a probe past
+    the total deadline (Invoke-Child the same between its $remain sample and Process.Start). A2: the answer was accepted on the total cap only, so a root answer
+    seen after -ProbeTimeoutSec (the parent paused after the launch) still printed SHARE_ACCESS_DENIED. Invoke-VenueBaseline.ps1 carries the same helper."""
+
+    RB_LINE = "$rbSec = [Math]::Min([int]$ProbeTimeoutSec, [int](Get-RemainingSec))"
+    LAUNCH_LINE = "$async = $ps.BeginInvoke()"
+    REMAIN_LINE = "    $remain = Get-RemainingSec\n"
+    BASELINE = DV / "Invoke-VenueBaseline.ps1"
+    PRELUDE = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "New-Module -Name VenueChain -ScriptBlock { $script:VenueAbandonedReads = 0; function Get-VenueAbandonedReads { $script:VenueAbandonedReads }; "
+        "Export-ModuleMember -Function Get-VenueAbandonedReads } | Import-Module\n"
+        "$script:Sw = [Diagnostics.Stopwatch]::StartNew(); $script:BudgetSec = 3600.0\n"
+        "function Get-NightlyLeftSec { $script:BudgetSec - $script:Sw.Elapsed.TotalSeconds }\n"
+        "function Get-RemainingSec { [int][Math]::Floor((Get-NightlyLeftSec)) }\n"
+        "function Stop-Nightly([string]$Reason, [string]$Detail = '', [string[]]$Verbatim = @()) { throw ('STOP|' + $Reason + '|' + $Detail + '|' + ($Verbatim -join ',')) }\n"
+    )
+
+    @staticmethod
+    def lift(path: Path, name: str) -> str:
+        text = path.read_text(encoding="utf-8")
+        start = text.index(f"function {name}(")
+        return text[start:text.index("\n}\n", start) + 3]
+
+    def inject(self, fn: str, line: str, pause_ms: int) -> str:
+        # the paused parent: the lifted text with a sleep right after ONE exact line (the first one, when the fix samples the same line again later)
+        self.assertIn(line, fn)
+        return fn.replace(line, line.rstrip("\n") + f"; Start-Sleep -Milliseconds {pause_ms}" + ("\n" if line.endswith("\n") else ""), 1)
+
+    def run_ps(self, script: str) -> str:
+        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120,
+                           stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p.stdout
+
+    def root_probe(self, left_sec: float, probe_timeout_sec: int, rb_pause_ms: int = 0, launch_pause_ms: int = 0) -> tuple[str, str]:
+        bounded = self.lift(DRIVER, "Invoke-Bounded")
+        stop = self.lift(DRIVER, "Stop-ShareUnreachable")
+        if launch_pause_ms:
+            bounded = self.inject(bounded, self.LAUNCH_LINE, launch_pause_ms)
+        if rb_pause_ms:
+            stop = self.inject(stop, self.RB_LINE, rb_pause_ms)
+        script = (self.PRELUDE
+                  + f"$shareRootModule = '{psq(DV.parent / 'ShareRootAccess.psm1')}'; $share = '\\\\nowhere\\share'; $ProbeTimeoutSec = {probe_timeout_sec}\n"
+                  "$TestShareRootProbe = { throw [System.UnauthorizedAccessException]::new('Access to the path is denied.') }\n"
+                  + bounded + stop
+                  + f"$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + {left_sec}\n"
+                  "$s = ''; try { Stop-ShareUnreachable 'probe detail' } catch { $s = [string]$_.Exception.Message }\n"
+                  "[Console]::Out.WriteLine('RESULT ' + $s); [Console]::Out.WriteLine('ABANDONED ' + (Get-VenueAbandonedReads)); [Environment]::Exit(0)\n")
+        out = self.run_ps(script)
+        result = re.search(r"(?m)^RESULT (.*)$", out)
+        abandoned = re.search(r"(?m)^ABANDONED (\d+)", out)
+        self.assertIsNotNone(result, out)
+        self.assertIsNotNone(abandoned, out)
+        return result.group(1).rstrip("\r"), abandoned.group(1)
+
+    def test_a1_a_root_probe_is_never_launched_once_a_pause_spent_the_cap(self) -> None:
+        # 1.6 s left at the $rbSec sample (a 1 s probe), then the parent pauses 2 s: the cap has passed when the worker would start. RED on 9ea78623: the worker
+        # was started (and then abandoned, counted) past the deadline. Fixed: what is left is read again right before the launch, and nothing starts.
+        result, abandoned = self.root_probe(left_sec=1.6, probe_timeout_sec=5, rb_pause_ms=2000)
+        self.assertEqual(result, "STOP|SHARE_UNREACHABLE|probe detail|")
+        self.assertEqual(abandoned, "0", "no worker was launched past the total deadline")
+
+    def test_a2_a_root_answer_seen_after_the_probe_bound_supplies_no_access_denied_line(self) -> None:
+        # a 3 s probe, the cap far away; the parent pauses 4 s right after the launch, the worker answers ACCESS_DENIED inside that pause. RED on 9ea78623: the
+        # handle was signaled, the total cap was not passed, so SHARE_ACCESS_DENIED was printed from an answer seen past -ProbeTimeoutSec.
+        result, _ = self.root_probe(left_sec=3600, probe_timeout_sec=3, launch_pause_ms=4000)
+        self.assertEqual(result, "STOP|SHARE_UNREACHABLE|probe detail|")
+
+    def test_a_root_answer_inside_its_bound_still_prints_the_typed_line(self) -> None:
+        # the control for both: no pause, the denied root is typed as before
+        result, abandoned = self.root_probe(left_sec=3600, probe_timeout_sec=5)
+        self.assertTrue(result.startswith("STOP|SHARE_UNREACHABLE|probe detail (the share root \\\\nowhere\\share cannot be read: access denied"), result)
+        self.assertTrue(result.endswith("|SHARE_ACCESS_DENIED \\\\nowhere\\share"), result)
+        self.assertEqual(abandoned, "0")
+
+    def bounded_answer(self, path: Path, pause_ms: int) -> str:
+        # the helper on its own (the driver's Read-Share :329 and cache probe :558 take it; Invoke-VenueBaseline.ps1:117 is the same helper): a 2 s read
+        fn = self.lift(path, "Invoke-Bounded")
+        if pause_ms:
+            fn = self.inject(fn, self.LAUNCH_LINE, pause_ms)
+        script = (self.PRELUDE + fn + "$r = Invoke-Bounded { 'ANSWER' } @() 2\n"
+                  "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' value=' + $r.value); [Environment]::Exit(0)\n")
+        m = re.search(r"(?m)^BOUNDED (.*)$", self.run_ps(script))
+        self.assertIsNotNone(m)
+        return m.group(1).rstrip("\r")
+
+    def test_a2_siblings_an_answer_seen_after_the_read_bound_is_a_timed_out_read(self) -> None:
+        # RED on 9ea78623 for both files: ok=True value=ANSWER, an answer seen 3.5 s after the launch of a 2 s read
+        for path in (DRIVER, self.BASELINE):
+            with self.subTest(path=path.name):
+                self.assertEqual(self.bounded_answer(path, 3500), "ok=False timedOut=True value=")
+                self.assertEqual(self.bounded_answer(path, 0), "ok=True timedOut=False value=ANSWER")
+
+    def test_a1_sibling_a_child_is_never_started_once_a_pause_spent_the_cap(self) -> None:
+        # Invoke-Child (:415): 4.5 s left at its $remain sample (it starts a child with more than 2 s left), then the parent pauses 3 s. RED on 9ea78623: the
+        # child started with 1.5 s left (under the 2 s it refuses to start with). Fixed: re-sampled right before Process.Start.
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "child-ran.txt"
+            fn = self.inject(self.lift(DRIVER, "Invoke-Child"), self.REMAIN_LINE, 3000)
+            script = (self.PRELUDE + f"$pwshExe = [Environment]::ProcessPath; $script:WorkDir = '{psq(tmp)}'\n" + fn
+                      + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 4.5\n"
+                      f"$c = Invoke-Child 'probe' '' @() -CommandText \"[IO.File]::WriteAllText('{psq(marker)}', 'ran')\"\n"
+                      "[Console]::Out.WriteLine('CHILD started=' + $c.started + ' timedOut=' + $c.timedOut); [Environment]::Exit(0)\n")
+            out = self.run_ps(script)
+            self.assertIn("CHILD started=False timedOut=True", out)
+            self.assertFalse(marker.exists(), "no child ran past what the cap left")
+
+
+@requires_windows_pwsh
 class NonFiniteBudgetEndpointTests(unittest.TestCase):
     """VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r28 (sol r27 blocker VENUE-STAGE-NONFINITE-ENDPOINT-ERASES-CAP-1, catalogue B-03): a caller-budget endpoint that is not a
     finite number (NaN, +Inf, -Inf) is REFUSED with the typed VENUE_BUDGET_ENDPOINT_NONFINITE before any read starts, at every site that takes one

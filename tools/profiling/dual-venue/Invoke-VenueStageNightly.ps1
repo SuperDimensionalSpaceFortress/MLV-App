@@ -277,6 +277,16 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [double]$Sec) 
     $ps = [powershell]::Create()
     [void]$ps.AddScript($Script.ToString())
     foreach ($a in $ArgList) { [void]$ps.AddArgument($a) }
+    # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r2 (adversary A1 on 9ea78623, siblings :329/:558 and every Stop-ShareUnreachable caller): $Sec was sampled by the caller
+    # and the process can pause between that sample and here, so what is left of the cap is read again right BEFORE the worker starts. Under 1 s (the floor every
+    # read here needs) nothing is launched: a cap-cut timeout, and no worker runs, or is abandoned, past the deadline.
+    if ($null -ne $script:BudgetSec) {
+        $pre = (Get-NightlyLeftSec)
+        if ($pre -lt 1.0) { $ps.Dispose(); return [pscustomobject]@{ ok = $false; timedOut = $true; capCut = $true; value = $null; error = "not started: $([Math]::Floor([Math]::Max(0.0, $pre) * 100.0) / 100.0) s of the cap left" } }
+    }
+    # r2 (adversary A2 on 9ea78623): the read is timed from just before its launch, so an answer SEEN later than the wait it was given (the parent paused after the
+    # launch and the handle was already signaled) is a timed-out read, never an answer: the total cap alone let a root answer past -ProbeTimeoutSec type a denial.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     $async = $ps.BeginInvoke()
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r12 (adversary A1 on 7754d16e, siblings :235/:255/:467): $Sec is a remainder the caller sampled before this call, so the wait
     # also ends at the deadline itself, sampled right before it (capCut: the deadline, not $Sec, is what ended it; the caller types that STAGE_CAP_EXCEEDED)
@@ -286,6 +296,15 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [double]$Sec) 
         try { [void]$ps.BeginStop($null, $null) } catch { }
         & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
         return [pscustomobject]@{ ok = $false; timedOut = $true; capCut = $capCut; value = $null; error = "no answer in $([Math]::Round($waitSec, 2)) s" }
+    }
+    $took = $clock.Elapsed.TotalSeconds
+    if ($took -gt $waitSec) {
+        # the worker is done (its handle is signaled), so nothing is abandoned; its answer is dropped unread
+        try { [void]$ps.EndInvoke($async) } catch { }
+        $ps.Dispose()
+        # a pause that also spent the cap is the cap's cut (the caller types STAGE_CAP_EXCEEDED), not the share's
+        if ($null -ne $script:BudgetSec -and (Get-NightlyLeftSec) -le 0.0) { $capCut = $true }
+        return [pscustomobject]@{ ok = $false; timedOut = $true; capCut = $capCut; value = $null; error = "no answer in $([Math]::Round($waitSec, 2)) s (one was seen $([Math]::Round($took, 2)) s after the launch, past that bound, and is never acted on)" }
     }
     try { $v = @($ps.EndInvoke($async)); [pscustomobject]@{ ok = $true; timedOut = $false; value = $(if ($v.Count -gt 0) { $v[0] } else { $null }); error = $null } }
     catch { [pscustomobject]@{ ok = $false; timedOut = $false; value = $null; error = $_.Exception.Message } }
@@ -412,6 +431,10 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
     foreach ($a in $argv) { [void]$psi.ArgumentList.Add([string]$a) }
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true; $psi.CreateNoWindow = $true
     foreach ($k in $ChildEnv.Keys) { $psi.Environment[[string]$k] = [string]$ChildEnv[$k] }
+    # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r2 (adversary A1 on 9ea78623, sibling :415): the process can pause between the sample above and the start, so what is
+    # left is sampled again right before it; the child is bounded by that, and never started with 2 s or less of the cap left
+    $remain = Get-RemainingSec
+    if ($remain -le 2) { return [pscustomobject]@{ label = $Label; exit = $null; timedOut = $true; started = $false; out = ''; err = '' } }
     $p = [Diagnostics.Process]::Start($psi)
     $p.StandardInput.Close()
     $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
