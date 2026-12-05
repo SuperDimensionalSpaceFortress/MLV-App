@@ -63,7 +63,7 @@ public static class VenueLegSpecNative {
                 return new object[] { ms.ToArray(), key };
             }
         });
-        try { if (!t.Wait(b.LeftMs())) { return 2; } }
+        try { if (!b.WaitFor(t)) { return 2; } }
         catch (AggregateException e) { if (b.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
         if (b.Over()) { return 2; }
         bytes = (byte[])t.Result[0]; identity = (string)t.Result[1];
@@ -81,6 +81,17 @@ public static class VenueLegSpecNative {
             long left = capMs - sw.ElapsedMilliseconds;
             if (notAfter > 0) { left = Math.Min(left, (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond); }
             return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
+        }
+        // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
+        // monotonic cap. The wait is now sliced and LeftMs (both clocks) is recomputed before every slice, so it ends within one slice of either end. A faulted task still
+        // throws its AggregateException to the caller, as Task.Wait did.
+        const int WaitSliceMs = 50;
+        public bool WaitFor(System.Threading.Tasks.Task t) {
+            while (true) {
+                int left = LeftMs();
+                if (left <= 0) { return false; }
+                if (t.Wait(Math.Min(left, WaitSliceMs))) { return true; }
+            }
         }
     }
     static string HandleKey(SafeFileHandle h, string path) {
@@ -183,7 +194,7 @@ public static class VenueLegSpecNative {
             cutoff.Check("the identity pass answered after its bound");
             return new string[][] { sk.ToArray(), op.ToArray(), ok.ToArray() };
         });
-        try { if (!t.Wait(cutoff.LeftMs())) { return 2; } }
+        try { if (!cutoff.WaitFor(t)) { return 2; } }
         catch (AggregateException e) { if (cutoff.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
         if (cutoff.Over()) { return 2; }
         specKeys = t.Result[0]; outPaths = t.Result[1]; outKeys = t.Result[2];

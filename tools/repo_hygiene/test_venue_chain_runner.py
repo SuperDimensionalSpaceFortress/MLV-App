@@ -738,11 +738,11 @@ class VenueChainRunnerTests(unittest.TestCase):
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
         self.assertIn("Bound b = new Bound(timeoutMs, notAfterTicks);", read)
         self.assertRegex(read, r"fs\.CopyTo\(ms\);\s*b\.Check\(", "an answer after the bound is not given up")
-        self.assertIn("t.Wait(b.LeftMs())", read)
+        self.assertIn("b.WaitFor(t)", read)
         collect = text[text.index("public static int CollectWithin("):]
         self.assertIn("Bound cutoff = new Bound(timeoutMs, notAfterTicks);", collect)
         self.assertIn("AddOutput(op, ok, f, cutoff)", collect)
-        self.assertIn("t.Wait(cutoff.LeftMs())", collect)
+        self.assertIn("cutoff.WaitFor(t)", collect)
 
     def test_r2_p2_a5_the_cap_is_monotonic_and_the_end_is_rechecked_after_the_wait(self) -> None:
         """r2 adversary pass 2 A5: the cap was counted on the wall clock (a clock step stretched it), and a task that completed before a suspended caller resumed past the absolute
@@ -752,9 +752,24 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("System.Diagnostics.Stopwatch.StartNew()", bound)
         self.assertIn("sw.ElapsedMilliseconds >= capMs", bound)
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
-        self.assertRegex(read, r"t\.Wait\(b\.LeftMs\(\)\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ return 2; \}")
+        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ return 2; \}")
         collect = text[text.index("public static int CollectWithin("):]
-        self.assertRegex(collect, r"t\.Wait\(cutoff\.LeftMs\(\)\)[^\n]*\n[^\n]*\n\s*if \(cutoff\.Over\(\)\) \{ return 2; \}")
+        self.assertRegex(collect, r"cutoff\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(cutoff\.Over\(\)\) \{ return 2; \}")
+
+    def test_r4_p6_a5_the_wait_re_samples_the_wall_clock_every_slice(self) -> None:
+        """adversary pass 6 A5 (a5eb9774): LeftMs sampled UTC ONCE before one full Task.Wait, so a wall-clock step across -NotAfterUtc left the caller waiting for the
+        rest of the monotonic cap (about 17 s in the adversary's trace). Structural row (a wall-clock step cannot be scheduled from a test): both native passes wait through
+        Bound.WaitFor, which waits in slices of at most WaitSliceMs and recomputes LeftMs (the wall-clock end) before every slice; no bare t.Wait(<LeftMs>) remains."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        native = text[:text.index("'@")]
+        self.assertNotRegex(native, r"\.Wait\(\w+\.LeftMs\(\)\)", "a single wait on one UTC sample remains")
+        bound = text[text.index("sealed class Bound {"):text.index("static string HandleKey(")]
+        m = re.search(r"const int WaitSliceMs = (\d+);", bound)
+        self.assertIsNotNone(m, "the wait has no slice")
+        self.assertLessEqual(int(m.group(1)), 100)
+        wait_for = bound[bound.index("public bool WaitFor("):]
+        self.assertRegex(wait_for, r"while \(true\) \{\s*int left = LeftMs\(\);\s*if \(left <= 0\) \{ return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
+        self.assertEqual(native.count(".WaitFor(t)"), 2, "both native passes (the read and the census) wait through WaitFor")
 
     def test_r2_p2_a6_the_census_checks_its_bound_before_every_metadata_call_and_matches_by_key(self) -> None:
         """r2 adversary pass 2 A6: Present/DirPresent and the listing ran past the bound, and the match was a specs x outputs scan after the pass."""
