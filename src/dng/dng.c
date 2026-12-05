@@ -3193,6 +3193,16 @@ int dngPublishedFinalOutcome(int number_same, int bytes_same, int attrs_same, in
     return bytes_same == 1 && attrs_same == 1 && source_same != 0 ? 0 : 2;
 }
 
+/* r9 (HUB RULING 2026-12-04T18:14:28Z G5): the time part of the attribute compare (dng.h), compiled on every host */
+int dngFileTimesSame(long long a_mtime_sec, long long a_mtime_nsec, long long a_ctime_sec, long long a_ctime_nsec,
+                     long long b_mtime_sec, long long b_mtime_nsec, long long b_ctime_sec, long long b_ctime_nsec,
+                     int nsec_known)
+{
+    (void)a_mtime_nsec; (void)a_ctime_sec; (void)a_ctime_nsec; (void)b_mtime_nsec; (void)b_ctime_sec;
+    (void)b_ctime_nsec; (void)nsec_known;
+    return a_mtime_sec == b_mtime_sec;
+}
+
 /* the errno dngCommitPartial leaves with DNG_COMMIT_NO_ATOMIC_PUBLISH */
 #if defined(ENOTSUP)
 #define DNG_NO_ATOMIC_PUBLISH_ERRNO ENOTSUP
@@ -3749,7 +3759,8 @@ static int dng_name_has_bytes_of(const char * path, int held_fd, int * attrs_sam
         if(fstat(held_fd, &held_st) == 0)
             *attrs_same = st.st_nlink == held_st.st_nlink && st.st_size == held_st.st_size
                           && st.st_mode == held_st.st_mode && st.st_uid == held_st.st_uid
-                          && st.st_mtime == held_st.st_mtime;
+                          && dngFileTimesSame((long long)st.st_mtime, 0, (long long)st.st_ctime, 0,
+                                              (long long)held_st.st_mtime, 0, (long long)held_st.st_ctime, 0, 0) == 1;
         if(!S_ISREG(st.st_mode)) same = 0;
         else
         {
@@ -4136,6 +4147,8 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
 #if defined(_WIN32) || defined(__WIN32)
     for(int attempt = 0; attempt < 8; attempt++)
     {
+        if(dng_replace_failure_stage == 34 && attempt == 0) /* test seam: another process holds the name open, briefly */
+            dng_seam_add_name(path, NULL);
         wchar_t * path_w = dng_long_path_w(path, NULL);
         if(!path_w) return 1;
         const HANDLE h = CreateFileW(path_w, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
@@ -4169,7 +4182,9 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
              * is open; the older FileDispositionInfo would leave it "delete pending" until every handle closes, and
              * the take-away's move onto that name would fail. Volumes without it (FAT) take the older call. */
             ULONG disposition_ex = 0x1u | 0x2u;
-            if(SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21, &disposition_ex, sizeof(disposition_ex)))
+            /* test seam 33, 35: the volume has no class 21 (FAT), so the older call is taken */
+            if(dng_replace_failure_stage != 33 && dng_replace_failure_stage != 35
+               && SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21, &disposition_ex, sizeof(disposition_ex)))
                 removed = 0;
             else
             {
@@ -4582,7 +4597,7 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
                || dng_replace_failure_stage == 13 || dng_replace_failure_stage == 14
                || dng_replace_failure_stage == 15 || dng_replace_failure_stage == 16
                || dng_replace_failure_stage == 17 || dng_replace_failure_stage == 29 || dng_replace_failure_stage == 30
-               || dng_write_all(fd, buffer, got) != 0)
+               || dng_replace_failure_stage == 33 || dng_write_all(fd, buffer, got) != 0)
                 failed = 1;
         }
         free(buffer);
@@ -4597,7 +4612,8 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
         if(unreadable || links_after != 1) failed = 1;
         if(!unreadable && links_after > 1) has_other_names = 1;
         if(dng_replace_failure_stage == 11 || dng_replace_failure_stage == 13 || dng_replace_failure_stage == 14
-           || dng_replace_failure_stage == 15 || dng_replace_failure_stage == 16 || dng_replace_failure_stage == 29)
+           || dng_replace_failure_stage == 15 || dng_replace_failure_stage == 16 || dng_replace_failure_stage == 29
+           || dng_replace_failure_stage == 33)
             /* test seam: linked back after the last count */
             dng_seam_add_name(aside, dng_filename);
     }

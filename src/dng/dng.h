@@ -190,6 +190,13 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
  * another process makes equal in every one of these (bytes, link count, size, mode, owner, time) and puts under the
  * final's name in the moment after the link, on a drive that numbers each name. */
 int dngPublishedFinalOutcome(int number_same, int bytes_same, int attrs_same, int source_same);
+/* DNG-PUBLISH-RACE-HARDEN-1 r9 (HUB RULING 2026-12-04T18:14:28Z, G5): the time part of `attrs_same` above, any host.
+ * a_* are the held file's modification and change times (seconds and nanoseconds), b_* the final's; `nsec_known` is 1
+ * when this build reads the nanoseconds (POSIX 2008 st_mtim/st_ctim, macOS st_mtimespec/st_ctimespec), 0 when only
+ * seconds are known. Returns 1 when the times are equal, 0 when not. */
+int dngFileTimesSame(long long a_mtime_sec, long long a_mtime_nsec, long long a_ctime_sec, long long a_ctime_nsec,
+                     long long b_mtime_sec, long long b_mtime_nsec, long long b_ctime_sec, long long b_ctime_nsec,
+                     int nsec_known);
 /* INAPP-BATCH-SPLIT-B-RUNNER-1 r7 (adversary c5d51302 A2), test-only: makes the next commits over an EXISTING final fail
  * at one step, so the fail-closed path can be shown on any host. 0 = off, 1 = opening the existing final fails,
  * 2 = a write into the existing final fails.
@@ -231,9 +238,13 @@ int dngPublishedFinalOutcome(int number_same, int bytes_same, int attrs_same, in
  * r7 (adversary 2c37cbc5 A1, A3): 31 = as 27, and the file another process puts under the partial's name has the
  * writer's own bytes (the test hook writes them). 32 = every checked removal of a name of the file calls the hook right
  * after the name was shown to be this file and before it is removed (existing == new_name, as 17 and 18).
- * r7 (A4): at 20 and 27 the final's name is left on the other file (never removed). */
+ * r7 (A4): at 20 and 27 the final's name is left on the other file (never removed).
+ * r9 (HUB RULING 2026-12-04T18:14:28Z, Windows only): 33 = as 11, and every checked removal of a name finds no
+ * FileDispositionInfoEx (class 21, as on a FAT volume), so the older FileDispositionInfo is taken (G6). 34 = before
+ * every checked removal of a name another process holds that name open without delete sharing for a moment (a scanner
+ * or sync client; the hook is called with new_name NULL) (G7). 35 = as 33 with no write failure. */
 void dngSetReplaceFailureForTesting(int stage);
-/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24, 27 and 29 to 32 above the commit calls this hook with the
+/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24, 27, 29 to 34 above the commit calls this hook with the
  * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the
  * moment another writer could create a new file named new_name). The writer itself never adds a name: the test's hook
  * does (in test code, which the product build never compiles). NULL (the default) = nothing is added, so the stage then

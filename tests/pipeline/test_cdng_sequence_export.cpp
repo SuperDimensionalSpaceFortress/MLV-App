@@ -10,6 +10,8 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <tuple>
 #ifdef Q_OS_UNIX
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -785,9 +787,32 @@ int replaceTestDeletedNameStillOpen(const char *path)
  * OWNER-FOOTAGE-NO-HARDLINK-1 keeps every hard-link creation out of the product source). Gives `existing` the extra name
  * `newName` (a real hard link: POSIX link(), Windows CreateHardLinkW, which the writer's deny-all handle does not block).
  * Past PATH_MAX it links folder-relative (both names share a folder). A failure adds nothing, and the test then fails. */
+/* r9 (G7, seam stage 34): how many times "another process" held a name open without delete sharing, and the thread that
+ * lets it go after g_replaceTestHoldMs (joined by the test) */
+int g_replaceTestHolds = 0;
+int g_replaceTestHoldMs = 30;
+std::thread g_replaceTestHolder;
+
 void replaceTestAddName(const char *existing, const char *newName)
 {
     ++g_replaceTestAddNameCalls;
+    if( existing && !newName )
+    {
+        /* stage 34 (r9, G7): another process (a scanner, a sync client) opens the name without delete sharing and lets
+         * it go a moment later. Only the first name that exists is held. */
+#ifdef Q_OS_WIN
+        if( g_replaceTestHolds > 0 ) return;
+        const std::wstring held = replaceTestLongPathW(existing);
+        if( held.empty() ) return;
+        const HANDLE h = CreateFileW(held.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if( h == INVALID_HANDLE_VALUE ) return;
+        ++g_replaceTestHolds;
+        const int holdMs = g_replaceTestHoldMs;
+        g_replaceTestHolder = std::thread([h, holdMs]() { Sleep((DWORD)holdMs); CloseHandle(h); });
+#endif
+        return;
+    }
     if( existing && strcmp(existing, newName) == 0 )
     {
         /* stages 17, 18 (r3, adversary 7c02dc03 A1/A2): another process moves the writer's file away from this name
@@ -855,10 +880,13 @@ struct ReplaceAddNameHookOn
         g_replaceTestAddNameCalls = 0;
         g_replaceTestPinnedAfterRemove = -1;
         g_replaceTestOtherBytes = nullptr;
+        g_replaceTestHolds = 0;
+        g_replaceTestHoldMs = 30;
         dngSetReplaceAddNameHookForTesting(replaceTestAddName);
     }
     ~ReplaceAddNameHookOn()
     {
+        if( g_replaceTestHolder.joinable() ) g_replaceTestHolder.join();
         dngSetReplaceAddNameHookForTesting(nullptr);
         dngSetReplaceFailureForTesting(0);
         g_replaceTestOtherBytes = nullptr;
@@ -1553,6 +1581,45 @@ TEST(CdngSequenceExport, AForeignFinalWithTheSameBytesIsNeverReportedPublished)
     ASSERT_EQ(2, dngPublishedFinalOutcome(-1, -1, -1, -1));
 }
 
+/* r9 (HUB RULING 2026-12-04T18:14:28Z, G5): the rename path (a volume without hard links, renameat2 RENAME_NOREPLACE).
+ * Another process puts a file with this writer's bytes, mode and owner under the partial's name after its check, in the
+ * same second; the rename publishes it. Its modification and change times differ from the held file's only below the
+ * second. Before r9 the times were compared to the second, so attrs_same was 1 and the commit reported the foreign file
+ * as this writer's published frame (dngPublishedFinalOutcome(0, 1, 1, -1) == 0). */
+TEST(CdngSequenceExport, AForeignFileWithTheSameBytesInTheSameSecondIsNotThisFile)
+{
+    const long long second = 1764892800LL;
+    /* held file written at .123456789, the foreign file at .987654321: one second, other nanoseconds */
+    const int times = dngFileTimesSame(second, 123456789, second, 123456789, second, 987654321, second, 987654321, 1);
+    ASSERT_EQ(0, times);
+    ASSERT_EQ(2, dngPublishedFinalOutcome(0, 1, times, -1));
+    /* the change time alone differs (the foreign file's modification time was set back to the writer's) */
+    ASSERT_EQ(0, dngFileTimesSame(second, 5, second, 5, second, 5, second, 6, 1));
+    /* control: the writer's own file reads the same times under both names */
+    ASSERT_EQ(1, dngFileTimesSame(second, 5, second, 7, second, 5, second, 7, 1));
+    ASSERT_EQ(0, dngPublishedFinalOutcome(0, 1, 1, -1));
+    /* seconds only known: equal seconds are equal (the documented residual), a different change second is not */
+    ASSERT_EQ(1, dngFileTimesSame(second, 0, second, 0, second, 0, second, 0, 0));
+    ASSERT_EQ(0, dngFileTimesSame(second, 0, second, 0, second, 0, second + 1, 0, 0));
+    /* exactness oracle: generated inputs against tuple equality of (seconds, nanoseconds) of both times */
+    unsigned long long seed = 0x9E3779B97F4A7C15ULL;
+    for( int i = 0; i < 20000; ++i )
+    {
+        long long v[8];
+        for( int k = 0; k < 8; ++k )
+        {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            const long long small = (long long)((seed >> 33) % 3ULL); /* collisions are frequent on purpose */
+            v[k] = (k % 2 == 0) ? second + small : (long long)small * 333333333LL;
+        }
+        const int known = (int)((seed >> 20) & 1ULL);
+        const bool oracle = known
+            ? std::tie(v[0], v[1], v[2], v[3]) == std::tie(v[4], v[5], v[6], v[7])
+            : ( v[0] == v[4] && v[2] == v[6] );
+        ASSERT_EQ(oracle ? 1 : 0, dngFileTimesSame(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], known));
+    }
+}
+
 #ifndef Q_OS_WIN
 /* r7 (adversary 2c37cbc5 A1): stage 27 with the writer's own bytes (seam stage 31). Another process puts an independent
  * file holding the same "fresh frame" bytes under the partial's name right before the link, on a drive that gives the
@@ -1592,11 +1659,87 @@ TEST(CdngSequenceExport, ACleanupNeverRemovesAFileSwappedOntoTheNameAfterItsChec
     dngSetReplaceFailureForTesting(32);
     ASSERT_EQ(1, dngCommitPartial(f, partial, freshName.constData(), 1));
     ASSERT_EQ(1, g_replaceTestAddNameCalls);
-    /* the other process's file, wherever it got one, survives: either it never got the name, or it still has it */
-    if( QFileInfo::exists(movedAway) )
-        ASSERT_EQ(std::string("other writer's final"), replaceTestBytes(partialPath));
+    /* the other process never got the name (the checked handle has no delete sharing), so nothing of its was deleted */
     ASSERT_TRUE(!QFileInfo::exists(movedAway));
     ASSERT_TRUE(!QFileInfo::exists(partialPath));
+}
+
+/* r9 (HUB RULING 2026-12-04T18:14:28Z, G6): stage 11 (the final's name is linked back onto the damaged file after the last
+ * count) on a volume without FileDispositionInfoEx (seam stage 33, as on FAT): every checked removal takes the older
+ * FileDispositionInfo. The take-away still ends typed: the final's name is taken off the damaged file, nothing is
+ * published, and the folder is empty once the commit returns. Before r9 the older call left the removed aside name in
+ * the folder ("delete pending") while the writer's pin was open, the take-away's move onto it failed, and the commit
+ * ended with the generic 1 and the final's name on the damaged file. */
+TEST(CdngSequenceExport, ATakeAwayWithoutPosixDeleteStaysTyped)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(33);
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    ASSERT_EQ(0, (int)QDir(dir.path()).entryList(QDir::Files | QDir::Hidden | QDir::System).size());
+}
+
+/* r9 (G6 control): with no failure, a re-export and a new final on such a volume (seam stage 35) succeed and leave
+ * nothing but the finals. */
+TEST(CdngSequenceExport, ExportsWithoutPosixDeleteLeaveOnlyTheFinals)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(35);
+    ASSERT_EQ(0, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(0, replaceTestExport(freshPath.toLocal8Bit(), "fresh frame"));
+    ASSERT_EQ(std::string("new frame"), replaceTestBytes(finalPath));
+    ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(freshPath));
+    ASSERT_EQ(2, (int)QDir(dir.path()).entryList(QDir::Files | QDir::Hidden | QDir::System).size());
+}
+
+/* r9 (HUB RULING 2026-12-04T18:14:28Z, G7): a re-export over an existing final, and right before the closed partial is
+ * removed another process (a scanner, a sync client) holds it open without delete sharing for 30 ms (seam stage 34). The
+ * removal waits a short bounded while and then removes it: the frame is a success, the final holds the new frame, and no
+ * partial is left. Before r9 the eight tries ran back to back with no wait, all inside the 30 ms, and the frame failed with
+ * DNG_COMMIT_PARTIAL_LEFT although the final held the new frame. */
+TEST(CdngSequenceExport, ACleanupWaitsOutABriefForeignHandle)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(34);
+    ASSERT_EQ(0, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    if( g_replaceTestHolder.joinable() ) g_replaceTestHolder.join();
+    ASSERT_EQ(1, g_replaceTestHolds);
+    ASSERT_EQ(std::string("new frame"), replaceTestBytes(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* r9 (G7 control): a handle held far longer than the bounded wait (2 s) still ends with the typed DNG_COMMIT_PARTIAL_LEFT,
+ * the final holding the new frame: the wait is bounded, never unbounded. */
+TEST(CdngSequenceExport, ACleanupWaitIsBounded)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    g_replaceTestHoldMs = 2000;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(34);
+    const qint64 started = QDateTime::currentMSecsSinceEpoch();
+    ASSERT_EQ(DNG_COMMIT_PARTIAL_LEFT, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    const qint64 waited = QDateTime::currentMSecsSinceEpoch() - started;
+    if( g_replaceTestHolder.joinable() ) g_replaceTestHolder.join();
+    ASSERT_EQ(1, g_replaceTestHolds);
+    ASSERT_TRUE(waited < 1500);
+    ASSERT_EQ(std::string("new frame"), replaceTestBytes(finalPath));
 }
 #endif
 
