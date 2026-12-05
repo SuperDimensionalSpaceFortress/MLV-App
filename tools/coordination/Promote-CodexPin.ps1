@@ -145,10 +145,22 @@ function Invoke-Bounded {
     $p = [System.Diagnostics.Process]::Start($psi)
     $o = $p.StandardOutput.ReadToEndAsync()
     $e = $p.StandardError.ReadToEndAsync()
-    if ($StdIn) { $p.StandardInput.Write($StdIn) }
-    $p.StandardInput.Close()
+    # r4 (r2b pass 3 A11 sibling :136): the stdin write shares the same deadline. A synchronous Write held
+    # the caller until a child that never read its stdin exited (and then threw "the pipe is being closed").
+    # A write the child ended early (broken pipe) is not a timeout: its exit code is judged as usual.
+    $timedOut = $false
+    if ($StdIn) {
+        $stdinBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($StdIn)
+        $writeTask = $p.StandardInput.BaseStream.WriteAsync($stdinBytes, 0, $stdinBytes.Length)
+        $writeLeftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
+        $writeEnded = $false
+        try { $writeEnded = $writeLeftMs -gt 0 -and $writeTask.Wait($writeLeftMs) } catch { $writeEnded = $true }
+        if (-not $writeEnded) { $timedOut = $true }
+    }
+    # A write still pending is left to fail when the kill below breaks the pipe; closing over it could block.
+    if (-not $timedOut) { try { $p.StandardInput.Close() } catch { } }
     $leftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
-    $timedOut = -not ($leftMs -gt 0 -and $p.WaitForExit($leftMs))
+    if (-not $timedOut) { $timedOut = -not ($leftMs -gt 0 -and $p.WaitForExit($leftMs)) }
     if (-not $timedOut -and $sw.ElapsedMilliseconds -gt $deadlineMs) { $timedOut = $true }
     $killError = $null
     if ($timedOut -and -not $p.HasExited) { try { $p.Kill($true) } catch { $killError = $_.Exception.Message } }

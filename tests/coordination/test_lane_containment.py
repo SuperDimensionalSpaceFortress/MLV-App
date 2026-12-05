@@ -5090,8 +5090,42 @@ def test_codex_pin_promoter_bounded_step_counts_the_time_spent_before_the_exit_w
                         "-Py", sys.executable, "-Out", str(out)], capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, (r.stdout, r.stderr)
     run = json.loads(out.read_text(encoding="utf-8"))
-    assert run["seconds"] > 1.5, run
+    # r4: the stdin write is itself under the deadline now (test_..._bounds_the_stdin_write_itself), so the
+    # step ends near its 1 s deadline instead of after the ~4 s blocked write; it is still never a late exit 0.
+    assert run["seconds"] < 4, run
     assert run["timedOut"] is True and run["exit"] is None, run
+
+
+_BOUNDED_STDIN_HARNESS = r'''param([string]$Promoter, [string]$Py, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+$CLEANUP_BUDGET_SEC = 10
+function Add-Step { }
+function Stop-Promotion([int]$Code, [string]$Why) { throw "Stop-Promotion $Code $Why" }
+# The child NEVER reads its stdin and stays alive 30 s, so a 4 MB stdin write can only end by the deadline.
+$run = Invoke-Bounded -Step 'never-reads' -Exe $Py -ArgList @('-c', 'import time; time.sleep(30)') `
+    -Cwd (Split-Path -Parent $Out) -TimeoutSec 2 -StdIn ('x' * 4MB)
+[System.IO.File]::WriteAllText($Out, ([ordered]@{ exit = $run.exit; timedOut = $run.timedOut; seconds = $run.seconds } | ConvertTo-Json -Compress))
+'''
+
+
+def test_codex_pin_promoter_bounded_step_bounds_the_stdin_write_itself(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r4 (r2b pass 3 A11 sibling Promote-CodexPin.ps1:136, A10 note): the stdin
+    # write ran BEFORE any deadline applied, so a child that never read its stdin held the promoter until it
+    # exited (then the write threw). The write now shares the step's one deadline: timedOut, no exit code.
+    harness = tmp_path / "bounded-stdin-harness.ps1"; harness.write_text(_BOUNDED_STDIN_HARNESS, encoding="utf-8")
+    out = tmp_path / "bounded-stdin.json"
+    started = time.monotonic()
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Promoter", str(PROMOTER),
+                        "-Py", sys.executable, "-Out", str(out)], capture_output=True, text=True, timeout=120)
+    elapsed = time.monotonic() - started
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    run = json.loads(out.read_text(encoding="utf-8"))
+    assert run["timedOut"] is True and run["exit"] is None, run
+    assert run["seconds"] < 8, run
+    assert elapsed < 25, elapsed
 
 
 @pytest.mark.parametrize("tiers", ["SOL", "a" * 33, "sol,lu na", ",".join("t%d" % i for i in range(33))])
