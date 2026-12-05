@@ -881,6 +881,9 @@ const QStringList & nonEmittingUnlockBodies()
         // under the lock (it may load the DLL, like llrawproc_gpu_recon_backend_available_guarded); no CUDA call is
         // captured and nothing is emitted.
         QStringLiteral("llrawproc_gpu_export_amaze_symbol_present"),
+        // PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 28 A2): the wedge-aware lock helper gives back a take it won in a
+        // wedged session at once, before any backend call: nothing is captured and nothing is emitted.
+        QStringLiteral("llrawproc_gpu_recon_lock_unless_wedged"),
         QStringLiteral("llrpGpuPlaybackReconReleaseRetainedDeviceBayer16"),
         QStringLiteral("llrpGpuPlaybackReconRetainedOutstandingCount"),
         QStringLiteral("llrpGpuPlaybackReconClipDimsChangeRefusals"),
@@ -1312,6 +1315,12 @@ QStringList backendAcquisitionsWithoutADrain(const QString & source)
     const QString drain = QStringLiteral("llrawproc_gpu_recon_drain_deferred_releases_locked();");
     const QString unlock = QStringLiteral("pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex)");
     QStringList missing;
+    // PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 28 A2): the wedge-aware helper itself (its one trylock slice and the
+    // give-back of a take won in a wedged session) is the acquisition primitive, not a site: each caller of
+    // llrawproc_gpu_recon_lock_unless_wedged() is scanned below as the acquisition it is.
+    const int helperFrom = source.indexOf(QStringLiteral("static int llrawproc_gpu_recon_lock_slice(unsigned slice)\n{"));
+    const int helperEntry = source.indexOf(QStringLiteral("static int llrawproc_gpu_recon_lock_unless_wedged(void)\n{"));
+    const int helperTo = helperEntry < 0 ? -1 : source.indexOf(QStringLiteral("\n}\n"), helperEntry);
     for (const QString & acquire : {QStringLiteral("pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex)"),
                                     QStringLiteral("pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex)"),
                                     // r13 (adversary pass 22 A2): each app call site of the wedge-aware helper
@@ -1319,6 +1328,7 @@ QStringList backendAcquisitionsWithoutADrain(const QString & source)
     {
         for (int at = source.indexOf(acquire); at >= 0; at = source.indexOf(acquire, at + 1))
         {
+            if (helperFrom >= 0 && helperTo > helperFrom && at > helperFrom && at < helperTo) continue;   // r16: the helper itself
             const int from = at + acquire.size();
             const int next = source.indexOf(unlock, from);
             const QString region = source.mid(from, (next < 0 ? source.size() : next) - from);

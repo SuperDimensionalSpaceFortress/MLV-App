@@ -569,7 +569,9 @@ TEST(PlaybackBackendWiring, ApplyAtStartupMakesNoCudaCallWhenSuppressedAndLogsOn
     const int thread = src.indexOf(QStringLiteral("std::thread( [run, runProbe, installedCheck]() {"));
     const int installed = src.indexOf(
         QStringLiteral("const int installed = installedCheck ? installedCheck() : llrpGpuPlaybackReconBackendInstalled();"));
-    const int bounded = src.indexOf(QStringLiteral("run->done.wait_until( lock, deadline,"));
+    // PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 28 A1): the bound is the steady poll, never a wall-clock wait_until
+    const int bounded = src.indexOf(QStringLiteral("const bool answered = steady_poll::waitSteadyPolled( [&run]() {"));
+    ASSERT_EQ(0, static_cast<int>(src.count(QStringLiteral("wait_until("))));
     const int late = src.indexOf(QStringLiteral("if( !answered || run->finishedAt > deadline )"));
     const int notInstalled = src.indexOf(QStringLiteral("if( run->installed == 0 )"));
     ASSERT_TRUE(observe > 0);
