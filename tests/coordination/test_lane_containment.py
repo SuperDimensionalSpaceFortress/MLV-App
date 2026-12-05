@@ -882,6 +882,37 @@ def test_codex_fetched_at_grammar_matches_an_exact_calendar_oracle_in_the_resolv
         assert [s for s, e, g in zip(stamps, expected, got[consumer]) if e != g] == [], consumer
 
 
+_FRESH_BOUNDARY_HARNESS = r'''param([string]$Launcher, [string]$Promoter, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$result = [ordered]@{}
+foreach ($pair in @(@('launcher', $Launcher), @('promoter', $Promoter))) {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($pair[1], [ref]$null, [ref]$null)
+    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Test-CodexFetchedAtFresh' }, $true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+    # Stamps built from THIS process's clock just before the check: whole seconds plus a .999999 fraction.
+    $now = [DateTime]::UtcNow
+    $ahead = [DateTime]::new($now.AddDays(1).Ticks - ($now.Ticks % 10000000), [DateTimeKind]::Utc).ToString('yyyy-MM-ddTHH:mm:ss') + '.999999Z'
+    $old = [DateTime]::new($now.AddDays(-7).Ticks - ($now.Ticks % 10000000), [DateTimeKind]::Utc).ToString('yyyy-MM-ddTHH:mm:ss') + '.999999Z'
+    $result[$pair[0]] = @([bool](Test-CodexFetchedAtFresh $ahead), [bool](Test-CodexFetchedAtFresh $old))
+}
+[System.IO.File]::WriteAllText($Out, ($result | ConvertTo-Json -Compress))
+'''
+
+
+def test_codex_fetched_at_freshness_counts_the_fraction_like_the_resolver(tmp_path):
+    # r5 pass 2 A1: the consumers' freshness check dropped the fraction, so a stamp 1 day + 0.99 s ahead passed
+    # (the resolver refuses it) and one 6 days 23:59:59.0 old was refused (the resolver accepts it). The check
+    # now keeps microseconds, as the resolver's fromisoformat does: [refused ahead, accepted old] in both scripts.
+    harness = tmp_path / "fresh-boundary.ps1"; harness.write_text(_FRESH_BOUNDARY_HARNESS, encoding="utf-8")
+    out = tmp_path / "fresh-boundary.json"
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Launcher", str(CANDIDATE),
+                        "-Promoter", str(ROOT / "tools" / "coordination" / "Promote-CodexPin.ps1"), "-Out", str(out)],
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    got = json.loads(out.read_text(encoding="utf-8"))
+    assert got == {"launcher": [False, True], "promoter": [False, True]}, got
+
+
 def _semver_pin_oracle(text):
     # Exact, regex-free: <digits>.<digits>.<digits> then optionally '-' and one or more ASCII letters, digits or dots.
     ascii_digits = set("0123456789")
@@ -5170,7 +5201,8 @@ def test_codex_pin_promoter_resolves_every_tier_in_one_bounded_catalogue_read(tm
     resolver_steps = [s for s in step.values() if any("resolve-codex-tier.py" in str(a) for a in (s.get("argv") or []))]
     assert [s["name"] for s in resolver_steps] == ["resolve-tiers"], resolver_steps
     argv = resolver_steps[0]["argv"]
-    assert argv[argv.index("--tiers") + 1] == "sol,luna,astra" and argv[argv.index("--cache") + 1] == str(cache), argv
+    # r5 pass 2 A5: the cache path travels as ONE '--cache=<path>' argument.
+    assert argv[argv.index("--tiers") + 1] == "sol,luna,astra" and "--cache=" + str(cache) in argv, argv
     assert resolver_steps[0]["exit"] == 0 and resolver_steps[0]["timedOut"] is False, resolver_steps[0]
     assert [step["model-" + t]["outcome"] for t in ("sol", "luna", "astra")] == [
         "OK: gpt-6.1-sol", "OK: gpt-6-luna", "OK: gpt-6-astra"], step
@@ -5375,6 +5407,32 @@ def test_codex_pin_promoter_reads_a_relative_models_cache_from_the_work_dir(tmp_
                                            cwd=str(caller), work_files={"models.json": work_cache.read_text(encoding="utf-8")})
     assert code == 0, log
     assert json.loads(pin.read_text(encoding="utf-8"))["probedModels"] == ["gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"]
+
+
+def test_codex_pin_promoter_passes_a_models_cache_name_that_starts_with_a_dash(tmp_path):
+    # r5 pass 2 A5: '--cache', '-models.json' as two arguments made argparse read the file name as an option
+    # (exit 2, no JSON), so the promoter refused exit 18. The path now travels as one '--cache=<path>' argument.
+    work_cache = tmp_path / "work-cache.json"
+    write_codex_models_cache(work_cache, ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"))
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache:-models.json"],
+                                           work_files={"-models.json": work_cache.read_text(encoding="utf-8")})
+    assert code == 0, log
+    assert json.loads(pin.read_text(encoding="utf-8"))["probedModels"] == ["gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"]
+
+
+def test_codex_pin_promoter_claimed_evidence_is_never_an_empty_receipt(tmp_path):
+    # r5 pass 2 A6: the CreateNew claim published an EMPTY promotion.json, so a run that died before its first
+    # evidence write (an untyped throw) left an empty public receipt. The claim now writes the run's evidence.
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    text = PROMOTER.read_text(encoding="utf-8")
+    needle = "$evidence.evidenceDir = $EvidenceDir"
+    assert text.count(needle) == 1
+    (copy_dir / PROMOTER.name).write_text(text.replace(needle, needle + "; throw 'fixture: died after the claim'"), encoding="utf-8")
+    shutil.copyfile(ROOT / "tools" / "coordination" / "resolve-codex-tier.py", copy_dir / "resolve-codex-tier.py")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=copy_dir / PROMOTER.name, read_evidence=False)
+    assert code != 0, log
+    claimed = json.loads((tmp_path / "evidence" / "promotion.json").read_text(encoding="utf-8"))
+    assert claimed["schema"] == "mlv-app/codex-pin-promotion/v1" and claimed["result"].startswith("STARTED"), claimed
 
 
 def test_codex_pin_promoter_tier_refusal_leaves_a_pin_in_the_evidence_dir_untouched(tmp_path):
@@ -5669,7 +5727,7 @@ def test_codex_pin_promoter_launches_the_resolver_exactly_once(tmp_path):
                                            extra_args=["-ModelsCache", str(cache)])
     assert code == 0, log
     lines = launches.read_text(encoding="ascii").splitlines()
-    assert lines == ["--tiers sol,luna,astra --cache " + str(cache)], lines
+    assert lines == ["--tiers sol,luna,astra --cache=" + str(cache)], lines
     assert json.loads(pin.read_text(encoding="utf-8"))["probedModels"] == ["gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"]
 
 
@@ -5712,6 +5770,22 @@ def test_codex_lane_resolver_result_must_drain_inside_the_resolver_deadline(fixt
     assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or ""), (q.get("failure"), r.stdout, r.stderr)
     assert "timed out" in q["failure"], q["failure"]
     assert q["resolvedModel"] == "unknown"
+
+
+def test_codex_lane_resolver_opens_a_relative_cache_from_the_powershell_location(fixture_tree, tmp_path):
+    # r5 pass 2 A4: `& python` ran in PowerShell's current location; the ProcessStartInfo route left
+    # WorkingDirectory empty, so a relative MLV_CODEX_MODELS_CACHE was opened from the host process directory.
+    operator = tmp_path / "operator"; operator.mkdir()
+    write_codex_models_cache(operator / "models.json", ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"))
+    needle = "        $tierResolution = Resolve-CodexModelTier"
+    def mutation(text):
+        assert text.count(needle) == 1
+        return text.replace(needle, "        Set-Location -LiteralPath '%s'\n" % str(operator).replace("'", "''") + needle)
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    env["MLV_CODEX_MODELS_CACHE"] = "models.json"
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["resolvedModel"] == "gpt-6.2-sol", (q.get("failure"), r.stdout[-2000:], r.stderr[-2000:])
 
 
 def test_codex_lane_resolver_timeout_stops_the_resolvers_whole_tree(fixture_tree):

@@ -343,8 +343,9 @@ function Test-CodexFetchedAtStamp([string]$Text) {
 }
 # r5 (r4 pass A9): a success result's stamp must also be FRESH by the resolver's own rule (resolve-codex-tier.py
 # MAX_CACHE_AGE_DAYS = 7, MAX_CLOCK_SKEW = 1 day), so a forged or replayed success naming a stale catalogue is
-# refused here as well. Whole seconds (the fraction is dropped, which can only make a stamp look older). Call only
-# on a stamp Test-CodexFetchedAtStamp accepted. Identical text in both consumers.
+# refused here as well. r5 pass 2 A1: to the microsecond, as the resolver's fromisoformat reads the fraction (digits
+# past the sixth dropped), so both bounds land on the same instants. Call only on a stamp Test-CodexFetchedAtStamp
+# accepted. Identical text in both consumers.
 function Test-CodexFetchedAtFresh([string]$Text) {
     $offset = [TimeSpan]::Zero
     $sign = $Text[$Text.Length - 6]
@@ -352,9 +353,13 @@ function Test-CodexFetchedAtFresh([string]$Text) {
         $offset = [TimeSpan]::new([int]$Text.Substring($Text.Length - 5, 2), [int]$Text.Substring($Text.Length - 2, 2), 0)
         if ($sign -ceq '-') { $offset = $offset.Negate() }
     }
+    $micro = 0
+    if ($Text.Length -gt 20 -and $Text[19] -ceq '.') {
+        $micro = [int]([regex]::Match($Text.Substring(20), '\A[0-9]+').Value.PadRight(6, '0').Substring(0, 6))
+    }
     try {
         $utc = [DateTime]::new([int]$Text.Substring(0, 4), [int]$Text.Substring(5, 2), [int]$Text.Substring(8, 2),
-            [int]$Text.Substring(11, 2), [int]$Text.Substring(14, 2), [int]$Text.Substring(17, 2), [DateTimeKind]::Utc).Subtract($offset)
+            [int]$Text.Substring(11, 2), [int]$Text.Substring(14, 2), [int]$Text.Substring(17, 2), [DateTimeKind]::Utc).AddTicks([long]$micro * 10).Subtract($offset)
     } catch { return $false }
     $age = [DateTime]::UtcNow - $utc
     return ($age -le [TimeSpan]::FromDays(7) -and $age -ge [TimeSpan]::FromDays(-1))
@@ -382,7 +387,8 @@ function Resolve-CodexModelTier {
         [Parameter(Mandatory = $true)][double]$DeadlineMs
     )
     $resolverArgs = @($RESOLVE_CODEX_TIER_SCRIPT, '--tier', $Tier)
-    if ($env:MLV_CODEX_MODELS_CACHE) { $resolverArgs += @('--cache', $env:MLV_CODEX_MODELS_CACHE) }
+    # r5 pass 2 A5: ONE '--cache=<path>' argument, so a path starting with '-' is never read as an option.
+    if ($env:MLV_CODEX_MODELS_CACHE) { $resolverArgs += @("--cache=$($env:MLV_CODEX_MODELS_CACHE)") }
     # r4 (r2b pass 3 A11): `& python ... 2>&1` had no deadline, so a resolver stalled on a cache read (a UNC
     # catalogue) held the lane far past -TimeoutSec. ONE deadline, counted from before Process.Start (the A4
     # rule): on expiry the resolver's tree is killed and the lane fails typed. stdout is the result; stderr is
@@ -408,17 +414,26 @@ function Resolve-CodexModelTier {
         $resolverPsi.RedirectStandardError = $true
         $resolverPsi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
         $resolverPsi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+        # r5 pass 2 A4: `& python` ran in PowerShell's current location; so does this (a relative
+        # MLV_CODEX_MODELS_CACHE is the operator's path, not the host process directory's).
+        $resolverPsi.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
         $resolverJob = [MlvLaneJob]::CreateKillOnClose()
+        # r5 pass 2 A2: the setup above takes time; the deadline is read again immediately before the start.
+        if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) {
+            throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out (no lane budget left to start it)"
+        }
         $resolverProc = [System.Diagnostics.Process]::Start($resolverPsi)
         [MlvLaneJob]::AssignOrThrow($resolverJob, $resolverProc.Handle)
         $resolverStdout = $resolverProc.StandardOutput.ReadToEndAsync()
         $resolverStderr = $resolverProc.StandardError.ReadToEndAsync()
         $resolverProc.StandardInput.Close()
-        $resolverLeftMs = [int][math]::Ceiling([math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds))
+        # r5 pass 2 A2: Floor, never Ceiling: 0.1 ms left is no time to wait, not a fresh 1 ms.
+        $resolverLeftMs = [int][math]::Floor([math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds))
         $resolverExited = $resolverLeftMs -gt 0 -and $resolverProc.WaitForExit($resolverLeftMs)
         if ($resolverExited -and $Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) { $resolverExited = $false }
     } catch {
         if ($null -ne $resolverProc) { try { $resolverProc.Kill($true) } catch { } }
+        if ($_.Exception.Message -like 'codex-tier-resolution-failed:*') { throw }
         throw "codex-tier-resolution-failed: interpreter invocation threw for tier '$Tier': $($_.Exception.Message)"
     }
     if (-not $resolverExited) {
@@ -430,7 +445,7 @@ function Resolve-CodexModelTier {
     # drain gets only what is LEFT of the one deadline, never a fresh allowance, and a result that completes after
     # the deadline is refused like a late exit: a usable result must arrive before the deadline.
     $resolverDrained = $false
-    $resolverDrainMs = [int][math]::Ceiling([math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds))
+    $resolverDrainMs = [int][math]::Floor([math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds))
     try { $resolverDrained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($resolverStdout, $resolverStderr), $resolverDrainMs) } catch { $resolverDrained = $false }
     if (-not $resolverDrained -or $Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) {
         $resolverKillNote = ''

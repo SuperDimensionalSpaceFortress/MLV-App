@@ -288,6 +288,21 @@ class ResolveCodexTierUnitTests(unittest.TestCase):
         self.assertIsNone(multi["clientVersion"])
         json.dumps(multi, ensure_ascii=False).encode("utf-8")
 
+    def test_an_integer_past_the_digit_limit_is_a_typed_unreadable_cache(self):
+        # r5 pass 2 A11: json.load raises a plain ValueError (not JSONDecodeError) for an integer past Python's
+        # 4300-digit conversion limit, which escaped the typed error: no JSON envelope at all. Both routes now
+        # answer cache-unreadable.
+        cache = Path(self._tmp()) / "models_cache.json"
+        _write_cache(cache, ["gpt-6-sol"])
+        text = cache.read_text(encoding="utf-8")
+        cache.write_text(text.rstrip()[:-1] + ', "client_version": ' + "9" * 4301 + "}", encoding="utf-8")
+        meta, error = resolve_codex_tier.resolve_with_meta("sol", str(cache))
+        self.assertIsNone(meta)
+        self.assertTrue(error.startswith("cache-unreadable:"), error)
+        multi, _tier, error = resolve_codex_tier.resolve_tiers(["sol"], str(cache))
+        self.assertIsNone(multi)
+        self.assertTrue(error.startswith("cache-unreadable:"), error)
+
     def test_the_real_catalogue_shape_resolves_the_newest_listed_model_per_tier(self):
         # Shape lifted from the live ~/.codex/models_cache.json (2026-10-12): a 'hide' reserve
         # model, an older sol, and astra/luna families.

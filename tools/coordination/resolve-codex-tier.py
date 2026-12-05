@@ -109,7 +109,9 @@ def _load_catalogue(cache_path, now=None):
         with open(cache_path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
     # r3 (r2b pass 3 advisory A6): a catalogue nested deeper than the decoder's stack is a RecursionError.
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+    # r5 pass 2 A11: and a plain ValueError -- an integer past the 4300-digit conversion limit is not a
+    # JSONDecodeError, and it escaped with no JSON envelope at all.
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
         return None, "cache-unreadable:%s" % exc
     models = data.get("models") if isinstance(data, dict) else None
     if not isinstance(models, list):
