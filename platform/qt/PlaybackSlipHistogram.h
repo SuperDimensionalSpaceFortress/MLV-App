@@ -239,11 +239,13 @@ inline bool presentSetupMeasured( const PresentSetupSample &s )
  *  before the LUT-readiness refusal. A failed handoff after the allocation keeps its sampling part. r5 iteration 1
  *  (r5 adversary pass 11 A2): a confirmed fresh allocation (textureAllocated: the presenter created a texture with
  *  storage) is itself that proof, even when its sampling part reads 0 and its total was never published. Every value
- *  is read at the clock's ns resolution (pass 11 A5). */
+ *  is read at the clock's ns resolution (pass 11 A5). r7 (CoS G8, r5 pass 12 A1): "the total was published" is the one
+ *  reader presentSetupMeasured uses too (presentSetupTotalPublished), so a published +inf total reaches the allocation
+ *  exactly as it is measured. */
 inline bool presentSetupReachedAllocation( const PresentSetupSample &s )
 {
     if( s.textureAllocated ) return true;
-    if( std::isfinite( s.totalMs ) && presentSetupSignedNs( s.totalMs ) > 0 ) return true;
+    if( presentSetupTotalPublished( s.totalMs ) ) return true;
     return presentSetupPartNs( s.partsMs[static_cast<size_t>( SetupPart::Sampling )] ) > 0;
 }
 
