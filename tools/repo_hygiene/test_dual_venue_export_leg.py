@@ -6663,10 +6663,11 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$type = ([regex]::Match($src, 'public static class (\\w+)')).Groups[1].Value -as [type]\n"
             "$global:q = 0; $type::Hook = [Func[long]]{ $global:q++; 0 }\n"
             "$job = $type::Create(); $rows = [Collections.Generic.List[object]]::new()\n"
-            "foreach ($g in 0.0, 50.0, 99.8) { for ($s = 0.0; $s -le 200.0; $s += 5.0) {\n"
+            # r13 (adversary pass 20 A1 sibling): Active's spent check keeps the 100 ms dispatch margin, so the bound is 300 ms here and a query starts iff s + 100 < 300
+            "foreach ($g in 0.0, 150.0, 299.8) { for ($s = 0.0; $s -le 400.0; $s += 10.0) {\n"
             "  $global:q = 0; $global:n = 0; $global:g = $g; $global:s = $s\n"
             "  $clock = { $global:n++; if ($global:n -eq 1) { $global:g } else { $global:s } }\n"
-            "  $r = & $m { param($j, $c) Wait-VenueBoundedJobEmpty -Job $j -Clock $c -BoundMs 100 } $job $clock\n"
+            "  $r = & $m { param($j, $c) Wait-VenueBoundedJobEmpty -Job $j -Clock $c -BoundMs 300 } $job $clock\n"
             "  $rows.Add(@($g, $s, $global:q, [bool]$r)) } }\n"
             "$type::Close($job)\n"
             "ConvertTo-Json -Compress -Depth 4 -InputObject @($rows)\n")
@@ -6674,10 +6675,11 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         rows = json.loads(p.stdout.strip().splitlines()[-1])
         self.assertEqual(len(rows), 3 * 41, f"every sweep point ran: {len(rows)}")
-        late = [r for r in rows if r[1] >= 100.0 and r[2] != 0]
-        self.assertEqual(late, [], "a job query started with the clock at or past the 100 ms bound (g, s, queries, confirmed)")
-        wrong = [r for r in rows if (r[2] == 1) != (r[1] < 100.0) or r[3] != (r[1] < 100.0)]
-        self.assertEqual(wrong, [], "in time (s < 100) one query runs and the empty job confirms; at or past the bound none runs and nothing is confirmed")
+        late = [r for r in rows if r[1] >= 300.0 and r[2] != 0]
+        self.assertEqual(late, [], "a job query started with the clock at or past the 300 ms bound (g, s, queries, confirmed)")
+        inside = lambda r: 300.0 - r[1] >= self.DISPATCH_MARGIN_MS
+        wrong = [r for r in rows if (r[2] == 1) != inside(r) or r[3] != inside(r)]
+        self.assertEqual(wrong, [], "one query runs and the empty job confirms iff Active's read leaves the 100 ms dispatch margin; otherwise none runs and nothing is confirmed")
 
     def test_r12_pass18_a2_a_native_type_name_never_carries_two_definitions(self) -> None:
         """r12 (adversary pass 18 A2 on 93df437d, introduced, major; siblings AttrCudaArtifacts.psm1 :5421 :5435 :5437 :5442, VenueChain.psm1 :2704): bfeb6c69 and 93df437d changed the
@@ -6826,6 +6828,40 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         body = text[text.index("function Wait-VenueBoundedJobEmpty"):text.index("function Invoke-VenueBoundedProcess")]
         exit_fn = text[text.index("function Wait-VenueBoundedExit"):text.index("\n", text.index("function Wait-VenueBoundedExit"))]
         self.assertNotIn("[double](& $Clock)", body + exit_fn, "no bounded wait casts a raw clock read")
+
+    def test_r13_pass20_a1_timing_sweep_every_callback_a_native_read_calls_keeps_the_dispatch_margin(self) -> None:
+        """r13 (adversary pass 20 A1 on 53a9e769, introduced, major; siblings: every spent callback handed to a native read, AttrCudaArtifacts.psm1 $pinBudgetSpent, $snapSpent, $waitSpent,
+        $jobSpent and VenueChain.psm1 Wait-VenueBoundedJobEmpty's $spent): a native read calls the caller's spent callback and starts after it returns, on no clock, so a callback that
+        sampled 3999.8 ms against a 4000 ms bound let OpenProcess start at 4000.1 ms. Each callback is now spent once less than the 100 ms dispatch margin is left. Sweep (fake clock, no
+        sleep): the sample e from 3700 to 4000 ms in 10 ms steps against -BudgetMs/-WaitMs 4000, for the snapshot's and the wait's pin-proof callback (captured by a module-scope stub of
+        Test-AttrCudaBaselinePin that evaluates -Spent at every e while the call is live) and for the real pin opener on this process (warm native type): spent iff e + 100 >= 4000.
+        $jobSpent runs on the wait's own stopwatch, so it is pinned by source."""
+        got = self.snapshot_and_wait(
+            "$global:sweep = @(for ($x = 3700.0; $x -le 4000.0; $x += 10.0) { $x }); $global:e = 0.0; $global:got = [Collections.Generic.List[object]]::new(); $global:tag = 'snap'\n"
+            "& (Get-Module AttrCudaArtifacts) { function script:Test-AttrCudaBaselinePin { param($Pins, $ProcessId, $RowSessionId, $ChildSessionId, [switch]$Continuity, [scriptblock]$Spent)\n"
+            "  foreach ($x in $global:sweep) { $global:e = $x; $global:got.Add(@($global:tag, $x, [bool](& $Spent))) }; $global:e = 0.0; [pscustomobject]@{ proof = $true; reason = 'stub' } } }\n"
+            "$pins = [pscustomobject]@{ ok = $true; closed = $false; error = $null; pins = @{ [int64]600 = [pscustomobject]@{ state = 'pinned' } } }\n"
+            "$rows = @((Row 4 0 $t.AddDays(-1)), (Row 600 999 $t.AddHours(-1)), (Row 100 4 $t), (Row 201 100 $t.AddSeconds(1)))\n"
+            "$bl = @{ 4 = [int64[]]@($t.AddDays(-1).Ticks, 0); 600 = [int64[]]@($t.AddHours(-1).Ticks, 999) }\n"
+            "$s = & $realSnapshot -RootProcessId 100 -Processes $rows -Baseline $bl -Pins $pins -BudgetMs 4000.0 -Clock { $global:e }\n"
+            "$global:tag = 'wait'\n"
+            "$w = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 4000 -Clock { $global:e } -Scan { @((Row 4 0 $t.AddDays(-1)), (Row 600 999 $t.AddHours(-1)), (Row 700 600 $t.AddSeconds(5))) }\n"
+            "& (Get-Module AttrCudaArtifacts) { Initialize-AttrCudaProcessPinNative }\n"
+            "$me = Get-Process -Id $PID; $mine = @{ [int64]$PID = [int64[]]@($me.StartTime.ToUniversalTime().Ticks) }\n"
+            "$open = foreach ($x in $global:sweep) { $global:e = $x; $o = Open-AttrCudaProcessBaselinePins -Baseline $mine -BudgetMs 4000.0 -Clock { $global:e } -Elevated $false -TokenFacts @{}; Close-AttrCudaProcessBaselinePins -Pins $o; ,@($x, [string]$o.error, [bool]$o.ok) }\n"
+            "[ordered]@{ snapOk = $s.ok; snapWhy = $s.error; waitWhy = $w.error; rows = @($global:got); open = @($open) } | ConvertTo-Json -Compress -Depth 6", timeout=300)
+        rows = got["rows"]
+        for tag in ("snap", "wait"):
+            mine = [r for r in rows if r[0] == tag]
+            # the wait re-scans while the fake clock stands still (until it gives up: clock-not-advancing), so its proof is swept once per scan: a whole number of full sweeps
+            self.assertTrue(mine and len(mine) % 31 == 0, f"the {tag} pin-proof callback was swept at every point: {len(mine)} rows")
+            wrong = [r for r in mine if r[2] != (4000.0 - r[1] < self.DISPATCH_MARGIN_MS)]
+            self.assertEqual(wrong, [], f"the {tag} callback is spent iff the sample leaves less than the 100 ms dispatch margin (tag, e, spent)")
+        self.assertEqual(len(got["open"]), 31, f"the opener ran at every point: {got['open']}")
+        wrong = [r for r in got["open"] if ("deadline-exceeded" in r[1]) != (4000.0 - r[0] < self.DISPATCH_MARGIN_MS) or r[2] != (4000.0 - r[0] >= self.DISPATCH_MARGIN_MS)]
+        self.assertEqual(wrong, [], "the pin opener's callback refuses ('deadline-exceeded') iff the sample leaves less than the 100 ms dispatch margin (e, error, ok)")
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        self.assertIn("$jobSpent = [Func[bool]]{ -not (($WaitMs - $watch.Elapsed.TotalMilliseconds) -ge 100.0) }", text, "the job wait's native callback keeps the margin")
 
     def test_r13_pass19_a6_the_spent_check_property_refuses_an_inverted_guard(self) -> None:
         """r13 (adversary pass 19 advisory A6 on 8322b174, introduced, minor; siblings at the other "spent()" substring checks of this file): the r12 property accepted
