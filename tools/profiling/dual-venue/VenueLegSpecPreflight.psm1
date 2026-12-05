@@ -58,7 +58,9 @@ public static class VenueLegSpecNative {
             b.Check("the bound passed before the read started");
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
                 b.Check("the open answered after the bound");   // r4 pass 7 A3: an open that returned late starts no identity query
-                string key = HandleKey(fs.SafeFileHandle, path);
+                // r4 (hosted ubuntu shards on a5eb9774/90f63156, test_dual_venue_paired_seek.BatchPreflightParityTests): the identity is a kernel32 query, so off Windows (the
+                // lease batch's preflight is unit-tested on Linux) the read answers its bytes with NO identity instead of failing every read as "not a JSON object"
+                string key = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? HandleKey(fs.SafeFileHandle, path) : "";
                 MemoryStream ms = new MemoryStream();
                 // r4 (adversary pass 6 A7): CopyTo could issue further reads after the bound; the bound is checked before EVERY buffer read
                 byte[] buf = new byte[81920];
