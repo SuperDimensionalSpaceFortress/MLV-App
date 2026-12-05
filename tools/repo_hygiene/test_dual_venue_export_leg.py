@@ -6556,6 +6556,122 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                 self.assertIn("spent()", lines[i - 1], f"the statement before {line!r} is a spent check (was {lines[i - 1]!r})")
         self.assertEqual(seen, 6, f"every native read of the token helpers is checked: {seen}")
 
+    @staticmethod
+    def _native_type_sources(texts: dict | None = None) -> dict:
+        """r12: the C# of every native type the export kill compiles, by type name -> (repo path, list of C# lines). The AttrCudaWin32 member definitions are single-quoted PowerShell
+        lines (PowerShell comment lines between them are dropped); VenueChain's job type is a here-string. `texts` maps a repo path to its text (a historical revision); default: the tree."""
+        artifacts, venue = "tools/profiling/bachelor/AttrCudaArtifacts.psm1", "tools/profiling/dual-venue/VenueChain.psm1"
+        if texts is None:
+            texts = {p: (ROOT / p).read_text(encoding="utf-8") for p in (artifacts, venue)}
+        out: dict = {}
+        for m in re.finditer(r"Add-Type -Namespace AttrCudaWin32 -Name (\w+) -ErrorAction Stop -MemberDefinition \(@\((.*?)\) -join", texts.get(artifacts) or "", re.S):
+            lines = []
+            for raw in m.group(2).splitlines():
+                s = raw.strip()
+                if not s or s.startswith("#"):
+                    continue
+                s = s.rstrip(",").strip()
+                if s.startswith("'") and s.endswith("'"):
+                    s = s[1:-1].replace("''", "'")
+                lines.append(" ".join(s.split()))
+            out[m.group(1)] = (artifacts, lines)
+        vm = re.search(r"\$script:VenueBoundedJobSource = @'\r?\n(.*?)\r?\n'@", texts.get(venue) or "", re.S)
+        if vm:
+            cm = re.search(r"public static class (\w+)", vm.group(1))
+            if cm:
+                out[cm.group(1)] = (venue, [" ".join(s.split()) for s in vm.group(1).splitlines() if s.strip()])
+        return out
+
+    @staticmethod
+    def _bounded_native_call_violations(lines: list) -> tuple:
+        """r12: every call of a DllImport extern (releases excepted) inside a method that takes the caller's `Func<bool> spent` must (1) come right after a line that reads spent() and
+        (2) evaluate no call in its own argument list (an argument call runs AFTER the check, so it can carry the native read past the bound). Returns (violations, calls checked)."""
+        externs = set(re.findall(r"extern [\w\[\]<>.?]+ (\w+)\(", "\n".join(lines))) - {"CloseHandle", "LocalFree"}
+        violations, seen, method, bounded = [], 0, "?", False
+        for i, ln in enumerate(lines):
+            if "extern " in ln:
+                continue
+            mh = re.search(r"(?:public|private) static [^=;]*?\b(\w+)\(([^)]*)\)\s*\{", ln)
+            if mh:
+                method, bounded = mh.group(1), "Func<bool> spent" in mh.group(2)
+            if not bounded:
+                continue
+            for name in sorted(externs):
+                for cm in re.finditer(rf"\b{name}\(", ln):
+                    seen += 1
+                    depth, j = 0, cm.end() - 1
+                    while j < len(ln):
+                        depth += {"(": 1, ")": -1}.get(ln[j], 0)
+                        if depth == 0:
+                            break
+                        j += 1
+                    args = ln[cm.end():j]
+                    if re.search(r"[A-Za-z_][\w.]*\s*\(", args):
+                        violations.append(f"{method}: {name} evaluates a call in its arguments after the check: ({args})")
+                    if i == 0 or "spent()" not in lines[i - 1] or (mh and mh.start() < cm.start()):
+                        violations.append(f"{method}: the statement before {name} is not a spent check: {lines[i - 1] if i else ''!r}")
+        return violations, seen
+
+    def test_r12_pass18_a1_no_bounded_native_call_evaluates_a_call_after_its_spent_check(self) -> None:
+        """r12 (adversary pass 18 A1 on 93df437d, introduced, major; siblings AttrCudaArtifacts.psm1 :5162 :5176 :5196 and VenueChain.psm1 :2646 :2718): OwnToken read its spent check
+        and then called OpenProcessToken(GetCurrentProcess(), ...): C# evaluates the argument GetCurrentProcess() first, so a check that read 3999.9 ms let the token open start at 4000.1 ms
+        with no check between. UserSid's ConvertSidToStringSidW(Marshal.ReadIntPtr(buf, 0), ...) is the same shape, and VenueChain's MlvVenueBoundedJob.Active took no check at all
+        (QueryInformationJobObject(..., Marshal.SizeOf(...), ...) after the PowerShell guard). Property over EVERY native type the export kill compiles: each extern call of a method that
+        takes the caller's spent check comes right after a spent() read and evaluates no call in its arguments, and the venue job's Active takes that check."""
+        sources = self._native_type_sources()
+        pin = [n for n in sources if n.startswith("ProcessPinNative")]
+        job = [n for n in sources if n.startswith("ProcessJobNative")]
+        venue = [n for n in sources if n.startswith("MlvVenueBoundedJob")]
+        self.assertEqual((len(pin), len(job), len(venue)), (1, 1, 1), f"one pin, one job and one venue job type are compiled: {sorted(sources)}")
+        everything = []
+        for name, minimum in ((pin[0], 12), (job[0], 2), (venue[0], 1)):
+            bad, seen = self._bounded_native_call_violations(sources[name][1])
+            everything += [f"{name}.{b}" for b in bad]
+            self.assertGreaterEqual(seen, minimum, f"{name}: every bounded native read is found ({seen} of at least {minimum}); a venue Active with no spent check counts none")
+        self.assertEqual(everything, [], "a native read starts after the bound")
+        active = [ln for ln in sources[venue[0]][1] if re.search(r"public static long Active\(", ln)]
+        self.assertTrue(active and "Func<bool> spent" in active[0], f"the venue job's Active takes the caller's spent check: {active}")
+        # the oracle rows: the cited shapes are refused by the checker, and the fixed shapes pass
+        for shape in (["private static IntPtr OwnToken(Func<bool> spent) {", "if (spent()) { return IntPtr.Zero; }", "if (!OpenProcessToken(GetCurrentProcess(), 8u, out t)) { return IntPtr.Zero; }"],
+                      ["public static string UserSid(Func<bool> spent) {", "if (spent()) { return null; }", "if (!ConvertSidToStringSidW(Marshal.ReadIntPtr(buf, 0), out text)) { return null; }"],
+                      ["public static long Active(IntPtr job, Func<bool> spent) {", "Accounting a;", "if (!QueryInformationJobObject(job, 1, out a, size, IntPtr.Zero)) { return -1; }"]):
+            decl = ["[DllImport(\"x.dll\")] private static extern bool OpenProcessToken(IntPtr p, uint a, out IntPtr t);", "[DllImport(\"x.dll\")] private static extern IntPtr GetCurrentProcess();",
+                    "[DllImport(\"x.dll\")] private static extern bool ConvertSidToStringSidW(IntPtr s, out IntPtr t);", "[DllImport(\"x.dll\")] static extern bool QueryInformationJobObject(IntPtr j, int c, out Accounting a, int l, IntPtr r);"]
+            self.assertNotEqual(self._bounded_native_call_violations(decl + shape)[0], [], f"the checker refuses the cited shape: {shape}")
+        fixed = ["[DllImport(\"x.dll\")] private static extern bool OpenProcessToken(IntPtr p, uint a, out IntPtr t);", "private static IntPtr OwnToken(Func<bool> spent) {",
+                 "IntPtr me = new IntPtr(-1);", "if (spent()) { return IntPtr.Zero; }", "if (!OpenProcessToken(me, 8u, out t)) { return IntPtr.Zero; }"]
+        self.assertEqual(self._bounded_native_call_violations(fixed), ([], 1), "control: a call right after the check with plain arguments passes")
+
+    def test_r12_pass18_a2_a_native_type_name_never_carries_two_definitions(self) -> None:
+        """r12 (adversary pass 18 A2 on 93df437d, introduced, major; siblings AttrCudaArtifacts.psm1 :5421 :5435 :5437 :5442, VenueChain.psm1 :2704): bfeb6c69 and 93df437d changed the
+        ProcessPinNative5 definition (token natives, then AdminMember's second check) and kept its name. Initialize returns once a type of that name is loaded, so a host that loaded the
+        bfeb6c69 module first keeps the AdminMember with no check after its allocation. Property over every native type the export kill compiles and every commit since its name first
+        appeared: the definition under the current name is the one it had then (a changed definition takes a new name). Skipped without full history (a shallow clone)."""
+        if shutil.which("git") is None:
+            self.skipTest("git is not on PATH")
+        git = lambda *a: subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+        if git("rev-parse", "--is-shallow-repository").stdout.strip() != "false":
+            self.skipTest("a shallow clone has no history to compare")
+        stale = []
+        current = self._native_type_sources()
+        self.assertGreaterEqual(len(current), 3, f"the pin, job and venue job types are found: {sorted(current)}")
+        for name, (rel, lines) in sorted(current.items()):
+            decl = f"-Name {name} -ErrorAction" if rel.endswith("AttrCudaArtifacts.psm1") else f"public static class {name} "
+            intro = [s for s in git("log", "--format=%H", f"-G{re.escape(decl)}", "--", rel).stdout.split() if s]
+            if not intro:
+                continue   # a name new in this tree: no earlier definition to differ from
+            revs = git("rev-list", f"{intro[-1]}^..HEAD", "--", rel)
+            shas = revs.stdout.split() if revs.returncode == 0 else [intro[-1]]
+            for sha in shas:
+                old = git("show", f"{sha}:{rel}")
+                if old.returncode != 0:
+                    continue
+                then = self._native_type_sources({rel: old.stdout}).get(name)
+                if then is not None and then[1] != lines:
+                    stale.append(f"{name} differs from its definition at {sha[:9]}")
+                    break
+        self.assertEqual(stale, [], "a changed native definition kept its type name: a host that loaded the older module keeps the older code")
+
     def test_pin_r11_a4_sibling_the_snapshot_budget_is_taken_as_given(self) -> None:
         """r11 (adversary pass 15 advisory A4 siblings on 5f2be8bb): Get-AttrCudaProcessTreeSnapshot declared -BudgetMs [double] as well, so an explicit $null bound to 0.0 and the
         listing ran unbounded. It is taken as given, like the opener's: an explicit $null is spent and the listing is not taken (no baseline). Control: a numeric zero lists."""
