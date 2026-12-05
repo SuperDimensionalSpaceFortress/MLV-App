@@ -720,6 +720,17 @@ def utc_iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1 r5 (adversary-0a28b1a8.json A1): variables only a FIXTURE may hand a runner child (test_venue_thermal_gate.py's mirror names its
+# own virtual clock file). One the parent process carries (another fixture's clock, a shell that exported one) never reaches a case: a real-clock case would advance that clock
+# instead of sleeping. A case that needs one passes it explicitly.
+FIXTURE_ONLY_ENV = ("FAKE_THERMAL_CLOCK_FILE",)
+
+
+def case_env() -> dict:
+    """The parent's environment for a runner child, less the FIXTURE_ONLY_ENV variables (compared case-insensitively, as Windows names them)."""
+    return {k: v for k, v in os.environ.items() if k.upper() not in FIXTURE_ONLY_ENV}
+
+
 def parse_utc(text: str) -> datetime:
     """An ISO stamp as PowerShell's 'o' writes it (7 fraction digits, Z or an offset), as an aware UTC datetime."""
     body, frac = text.replace("Z", "+00:00"), ""
@@ -944,7 +955,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         return subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
 
     def batch_cmd(self, specs: list[Path] | None = None, *extra: str, **env: str) -> tuple[list[str], dict]:
-        e = dict(os.environ)
+        e = case_env()
         e.update({"FAKE_EVENTS": str(self.events), "FAKE_SHARE": str(self.share), "FAKE_CLAIM_PATH": str(self.claim_path), "FAKE_LEG_ROOT": str(self.case),
                   "FAKE_CAPS_EVENTS": str(self.caps_events)})
         omit = [x for x in env.pop("OMIT_DEFAULTS", "").split(",") if x]
@@ -3767,7 +3778,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         return p
 
     def plan_cmd(self, plan: Path, *extra: str, **env: str) -> tuple[list[str], dict]:
-        e = dict(os.environ)
+        e = case_env()
         e.update({"FAKE_EVENTS": str(self.events), "FAKE_SHARE": str(self.share), "FAKE_CLAIM_PATH": str(self.claim_path), "FAKE_LEG_ROOT": str(self.case),
                   "FAKE_LEG_ARGS": str(self.leg_args)})
         e.update(env)
