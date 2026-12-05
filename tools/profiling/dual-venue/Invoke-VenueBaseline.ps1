@@ -125,9 +125,10 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec) {
     }
     # r4 (adversary A5 on 21714abc, sibling): the answer (a value or a throw) is TAKEN first and the clock read after it, so an answer first obtained past $Sec
     # (this process paused between the signal and EndInvoke) is never used
-    $v = @(); $err = $null
-    try { $v = @($ps.EndInvoke($async)) } catch { $err = [string]$_.Exception.Message } finally { $ps.Dispose() }
-    $took = $clock.Elapsed.TotalSeconds
+    # r4 fix iteration 1 (adversary A8 on 45bbdb76): the clock is read in the same block, right after the take and before Dispose, so the cleanup's time is never
+    # charged to an answer taken in time
+    $v = @(); $err = $null; $took = $null
+    try { $v = @($ps.EndInvoke($async)); $took = $clock.Elapsed.TotalSeconds } catch { $err = [string]$_.Exception.Message; $took = $clock.Elapsed.TotalSeconds } finally { $ps.Dispose() }
     if ($took -gt $Sec) {
         # the worker is done, so nothing is abandoned; its answer is dropped unused
         return [pscustomobject]@{ ok = $false; timedOut = $true; value = $null; error = "no answer in $Sec s (one was taken $([Math]::Round($took, 2)) s after the launch, past that bound, and is never acted on)" }

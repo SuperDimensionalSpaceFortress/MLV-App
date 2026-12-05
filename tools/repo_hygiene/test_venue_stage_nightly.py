@@ -2041,7 +2041,7 @@ class BoundedProbePausedParentTests(unittest.TestCase):
 
     RB_LINE = "$rbSec = [Math]::Min([int]$ProbeTimeoutSec, [int](Get-RemainingSec))"
     LAUNCH_LINE = "$async = $ps.BeginInvoke()"
-    REMAIN_LINE = "    $remain = Get-RemainingSec\n"
+    REMAIN_LINE = "    $remainSec = (Get-NightlyLeftSec)\n"
     BASELINE = DV / "Invoke-VenueBaseline.ps1"
     PRELUDE = (
         "$ErrorActionPreference = 'Stop'\n"
@@ -2139,7 +2139,8 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         return self.inject(fn, line, pause_ms)
 
     def child(self, left_sec: float, after_sample_ms: int = 0, before_start_ms: int = 0, after_wait_bound_ms: int = 0, child_delay_ms: int = 0,
-              after_line: tuple[str, int] | None = None, at: tuple[str, str, int] | None = None, kill_pause_ms: int = 0) -> tuple[str, bool]:
+              after_line: tuple[str, int] | None = None, at: tuple[str, str, int] | None = None, kill_pause_ms: int = 0,
+              until_ms: int = 0, replace: tuple[str, str] | None = None, append_after: tuple[str, str] | None = None) -> tuple[str, bool]:
         # Invoke-Child lifted with its typed not-started stop; a child that runs writes a marker (after child_delay_ms)
         with tempfile.TemporaryDirectory() as tmp:
             marker = Path(tmp) / "child-ran.txt"
@@ -2153,6 +2154,14 @@ class BoundedProbePausedParentTests(unittest.TestCase):
                 kill = "try { $p.Kill($true)"
                 self.assertEqual(fn.count(kill), 1)
                 fn = fn.replace(kill, f"try {{ Start-Sleep -Milliseconds {kill_pause_ms}; $p.Kill($true)")
+            if append_after:
+                line = next((l for l in fn.splitlines(True) if l.startswith(append_after[0])), None)
+                self.assertIsNotNone(line, append_after[0])
+                fn = fn.replace(line, line.rstrip("\n") + "; " + append_after[1] + "\n", 1)
+            if replace:
+                # r4 fix iteration 1: one exact edit of the lifted text (a kill that throws after ending the root, a reader holding the log)
+                self.assertEqual(fn.count(replace[0]), 1, replace[0])
+                fn = fn.replace(replace[0], replace[1])
             if after_sample_ms:
                 fn = self.inject(fn, self.REMAIN_LINE, after_sample_ms)
             if after_wait_bound_ms:
@@ -2163,16 +2172,20 @@ class BoundedProbePausedParentTests(unittest.TestCase):
                 marker_cmd = f"Start-Sleep -Milliseconds {child_delay_ms}; [IO.File]::WriteAllText('{psq(marker)}', 'ran')"
             else:
                 marker_cmd = f"[IO.File]::WriteAllText('{psq(marker)}', 'ran')"
+            if until_ms:
+                # r4 fix iteration 1: the child runs until an ABSOLUTE instant (until_ms after the budget is set), so its end does not move with its start-up time
+                marker_cmd = ("`$t = [DateTime]::Parse('$until').ToUniversalTime(); while ([DateTime]::UtcNow -lt `$t) { Start-Sleep -Milliseconds 20 }; "
+                              f"[IO.File]::WriteAllText('{psq(marker)}', 'ran')")
             if before_start_ms:
                 self.assertEqual(fn.count(self.START_LINE), 1)
                 fn = fn.replace(self.START_LINE, f"    Start-Sleep -Milliseconds {before_start_ms};" + self.START_LINE[3:])
             helper = self.lift(DRIVER, "Stop-ChildNotStarted") if "function Stop-ChildNotStarted(" in DRIVER.read_text(encoding="utf-8") else ""
             script = (self.PRELUDE + f"$pwshExe = [Environment]::ProcessPath; $script:WorkDir = '{psq(tmp)}'; $MaxTotalSec = 600\n" + helper + fn
-                      + f"$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + {left_sec}\n"
+                      + f"$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + {left_sec}; $until = [DateTime]::UtcNow.AddMilliseconds({until_ms}).ToString('o')\n"
                       f"try {{ $c = Invoke-Child 'probe' '' @() -CommandText \"{marker_cmd}\"; "
                       "$s = 'CHILD started=' + $c.started + ' timedOut=' + $c.timedOut } catch { $s = [string]$_.Exception.Message }\n"
                       "Start-Sleep -Milliseconds 1500; [Console]::Out.WriteLine('RESULT ' + $s)\n"
-                      "if ($c) { [Console]::Out.WriteLine('KILLED ' + $c.killed) }\n"
+                      "if ($c) { [Console]::Out.WriteLine('KILLED ' + $c.killed); [Console]::Out.WriteLine('CAPSTATE ' + $c.capState) }\n"
                       "$log = Join-Path $script:WorkDir 'probe.log'; if (Test-Path -LiteralPath $log) { [Console]::Out.WriteLine('LOG ' + @(Get-Content -LiteralPath $log)[0]) }\n"
                       "[Environment]::Exit(0)\n")
             out = self.run_ps(script)
@@ -2361,6 +2374,60 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         for body in ("'ANSWER'", "throw 'The process cannot access the file because it is being used by another process.'"):
             with self.subTest(body=body[:5]):
                 self.assertEqual(self.bounded_late(DRIVER, 2.5, body), "ok=False timedOut=True capCut=True value=")
+
+    def test_r4_it1_a2_an_own_bound_timeout_with_the_cap_open_is_the_shares_never_the_caps(self) -> None:
+        # adversary A2 on 45bbdb76: 7 s left, a 5 s read; the parent pauses 4.5 s after the launch, so the wait is cut to the cap's 2.5 s (capCut latched). The
+        # worker answers ~5.7 s in: past its own 5 s bound, with ~1.3 s of the cap still open. RED on 45bbdb76: capCut=True, so the cache probe and Read-Share
+        # typed STAGE_CAP_EXCEEDED (50) for the share's own timeout. Fixed: whose cut it is, is decided from the cap at the take.
+        fn = self.inject(self.lift(DRIVER, "Invoke-Bounded"), self.LAUNCH_LINE, 4500)
+        script = (self.PRELUDE + fn + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 7.0\n"
+                  "$r = Invoke-Bounded { Start-Sleep -Milliseconds 5500; $false } @() 5\n"
+                  "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' capCut=' + $r.capCut); [Environment]::Exit(0)\n")
+        self.assertIn("BOUNDED ok=False timedOut=True capCut=False", self.run_ps(script))
+
+    def test_r4_it1_a4_a_child_with_more_than_2_s_left_is_started(self) -> None:
+        # adversary A4 on 45bbdb76 (floor variant): 2.95 s left is more than the 2 s the refusal names. RED on 45bbdb76: its integer floor (2) refused it.
+        result, ran = self.child(left_sec=2.95)
+        self.assertEqual(result, "CHILD started=True timedOut=False")
+        self.assertTrue(ran)
+
+    def test_r4_it1_a4_the_wait_is_the_real_remainder_not_its_integer_floor(self) -> None:
+        # adversary A4 on 45bbdb76: 5.95 s left; the child answers 5.45 s in (an absolute instant). RED on 45bbdb76: the wait was Min(floor 5 s, 5.9 s) = 5 s,
+        # so a child that answered inside the cap was killed. Fixed: the wait is the last sample alone.
+        result, ran = self.child(left_sec=5.95, until_ms=5450)
+        self.assertEqual(result, "CHILD started=True timedOut=False")
+        self.assertTrue(ran)
+
+    def test_r4_it1_a6_a_tree_kill_that_throws_after_ending_the_root_is_still_a_kill_and_says_so(self) -> None:
+        # adversary A6 on 45bbdb76: Kill(true) ends the root (-1) and THEN throws for a descendant it could not end. RED on 45bbdb76: the throw skipped
+        # $killRan, so KILLED False and the caller said "was not killed by this call", and the throw was dropped. Fixed: killed, and the throw is named.
+        result, ran = self.child(left_sec=3.5, child_delay_ms=10000,
+                                 replace=("try { $p.Kill($true)", "try { $p.Kill($true); throw [AggregateException]::new('a descendant could not be ended')"))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertFalse(ran)
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED True\r?$")
+        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE killed-at-cap \(the tree kill reported: a descendant could not be ended; a descendant may outlive it\)\r?$")
+
+    def test_r4_it1_a7_a_log_rewrite_that_fails_is_named_in_the_result(self) -> None:
+        # adversary A7 on 45bbdb76: the first log write crosses the cap (a 6 s stall) and a reader then holds the log through the rewrite. RED on 45bbdb76: the
+        # rewrite failed silently, so the result said past the cap and the log said exit=0. Fixed: the result names the log that still says otherwise.
+        hold = ("$script:held = [IO.File]::Open((Join-Path $script:WorkDir \"$Label.log\"), 'Open', 'Read', 'Read'); Start-Sleep -Milliseconds 6000")
+        result, _ = self.child(left_sec=4.5, append_after=("    try { [IO.File]::WriteAllText((Join-Path $script:WorkDir", hold))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-past-cap \(code 0, not acted on\); the log .*probe\.log could not be rewritten and still names the exit as seen in time")
+
+    def test_r4_it1_a8_the_workers_cleanup_is_never_charged_to_an_answer_taken_in_time(self) -> None:
+        # adversary A8 on 45bbdb76: the answer is taken at once, then the worker's cleanup (Dispose) stalls 3 s, a 2 s read. RED on 45bbdb76 (both files): the
+        # clock was read after the cleanup, so an answer taken in time was dropped. Fixed: the clocks are read in the block that takes it.
+        for path in (DRIVER, self.BASELINE):
+            with self.subTest(path=path.name):
+                fn = self.lift(path, "Invoke-Bounded")
+                dispose = "finally { $ps.Dispose() }"
+                self.assertEqual(fn.count(dispose), 1)
+                fn = fn.replace(dispose, "finally { Start-Sleep -Milliseconds 3000; $ps.Dispose() }")
+                script = (self.PRELUDE + fn + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 3600\n$r = Invoke-Bounded { 'ANSWER' } @() 2\n"
+                          "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' value=' + $r.value); [Environment]::Exit(0)\n")
+                self.assertIn("BOUNDED ok=True timedOut=False value=ANSWER", self.run_ps(script))
 
 
 @requires_windows_pwsh

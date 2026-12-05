@@ -310,8 +310,13 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [double]$Sec) 
     }
     # r4 (adversary A5 on 21714abc): the answer (a value or a throw) is TAKEN first and the clocks are read AFTER it, so an answer first obtained past its own
     # bound or past the cap (the parent paused between the signal and EndInvoke) is never used: the rule Invoke-Child keeps, a clock read after the observation.
-    $v = @(); $thrown = $null
-    try { $v = @($ps.EndInvoke($async)) } catch { $thrown = $_ } finally { $ps.Dispose() }
+    # r4 fix iteration 1 (adversary A8 on 45bbdb76): both clocks are read in the SAME block that takes the answer, right after it and before the worker's cleanup
+    # (Dispose), so the cleanup's own time is never charged to an answer taken in time. A pause between taking it and that read can only make a borderline
+    # answer read as late (dropped, the safe side), never make a late one read as in time.
+    $v = @(); $thrown = $null; $took = $null; $leftAt = $null
+    try { $v = @($ps.EndInvoke($async)); $took = $clock.Elapsed.TotalSeconds; if ($null -ne $script:BudgetSec) { $leftAt = (Get-NightlyLeftSec) } }
+    catch { $thrown = $_; $took = $clock.Elapsed.TotalSeconds; if ($null -ne $script:BudgetSec) { $leftAt = (Get-NightlyLeftSec) } }
+    finally { $ps.Dispose() }
     # r3 (adversary A4 on 45237673, siblings Read-Share :359/:362 and the cache probe :608/:609): the worker's own clock gate refusing to start is the cap's cut
     # (STAGE_CAP_EXCEEDED, 50), never a share error (SHARE_UNREACHABLE, 41): the share was never asked.
     if ($null -ne $thrown) {
@@ -323,13 +328,14 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [double]$Sec) 
     }
     # r2 fix iteration 1 (adversary A1 on f17d974c): measured against the read's OWN bound ($Sec, from the launch), never the cap-shortened wait: an answer seen
     # inside both $Sec and the cap is usable; the cap-shortened wait sampled after a pause is not the read's bound.
-    $took = $clock.Elapsed.TotalSeconds
     # r4 (A5, the absolute variant): an answer or a throw first taken past the cap is the cap's cut (the caller types STAGE_CAP_EXCEEDED), never the share's
     # answer (a late false at the cache probe or a late locked-manifest throw was SHARE_UNREACHABLE before the caller's own cap check ran)
-    $pastCap = $null -ne $script:BudgetSec -and (Get-NightlyLeftSec) -le 0.0
+    $pastCap = $null -ne $leftAt -and $leftAt -le 0.0
     if ($took -gt $Sec -or $pastCap) {
         # the worker is done (its handle was signaled), so nothing is abandoned; its answer is dropped unused
-        if ($pastCap) { $capCut = $true }
+        # r4 fix iteration 1 (adversary A2 on 45bbdb76): whose cut it is, is decided HERE from the cap at the take: an answer past its own bound with the cap
+        # still open is the share's timeout (41), never the cap's, whatever the cap-shortened wait above latched (that wait was signaled in time)
+        $capCut = $pastCap
         $why = $(if ($took -gt $Sec) { "past that bound" } else { "past the cap" })
         return [pscustomobject]@{ ok = $false; timedOut = $true; capCut = $capCut; value = $null; error = "no answer in $([Math]::Round($Sec, 2)) s (one was taken $([Math]::Round($took, 2)) s after the launch, $why, and is never acted on)" }
     }
@@ -458,8 +464,9 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
     # r2 fix iteration 1 (adversary A3 on f17d974c, siblings :592/:717/:764/:800/:868): a child the cap leaves no room for is never started, and that is typed HERE
     # (STAGE_CAP_EXCEEDED, nothing started) instead of handed back as timedOut: every caller reads timedOut as "it ran and was killed at the cap", so a refused
     # um-run launch was STAGE_UNRESOLVED ("the agent may still own" a job no child ever submitted) and a refused generator "outlived the cap".
-    $remain = Get-RemainingSec
-    if ($remain -le 2) { Stop-ChildNotStarted $Label }
+    # r4 fix iteration 1 (adversary A4 on 45bbdb76): compared as the exact seconds left, never their integer floor, so 2.9 s left is "more than 2 s", as typed
+    $remainSec = (Get-NightlyLeftSec)
+    if ($remainSec -le 2.0) { Stop-ChildNotStarted $Label }
     $psi = [Diagnostics.ProcessStartInfo]::new($pwshExe)
     $argv = $(if ($CommandText) { @('-NoProfile', '-NonInteractive', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($CommandText))) } else { @('-NoProfile', '-NonInteractive', '-File', $Script) + $ArgList })
     foreach ($a in $argv) { [void]$psi.ArgumentList.Add([string]$a) }
@@ -467,8 +474,8 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
     foreach ($k in $ChildEnv.Keys) { $psi.Environment[[string]$k] = [string]$ChildEnv[$k] }
     # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r2 (adversary A1 on 9ea78623, sibling :415): the process can pause between the sample above and the start, so what is
     # left is sampled again right before it; the child is bounded by that, and never started with 2 s or less of the cap left
-    $remain = Get-RemainingSec
-    if ($remain -le 2) { Stop-ChildNotStarted $Label }
+    $remainSec = (Get-NightlyLeftSec)
+    if ($remainSec -le 2.0) { Stop-ChildNotStarted $Label }
     $p = [Diagnostics.Process]::Start($psi)
     $p.StandardInput.Close()
     $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
@@ -476,19 +483,25 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
     # past the cap. What is left is read again AFTER the start and bounds the wait, with no floor (the old Max(1000, ...) gave even a child started past the
     # cap a full second): a child that started past the cap is killed at once and typed as killed at the cap, never left to run.
     # r4 (adversary A4 on 21714abc): read after the pipe setup too, right before the wait it bounds, so a pause in that setup grants no fresh seconds past the cap.
-    $waitMs = [int][Math]::Max(0.0, [Math]::Min($remain * 1000.0, [Math]::Floor((Get-NightlyLeftSec) * 1000.0)))
+    # r4 fix iteration 1 (adversary A4 on 45bbdb76): the wait is this last sample alone, in whole milliseconds; the old Min with the integer floor of an earlier
+    # sample cut up to a second off the child's real remainder (3.85 s left waited 3 s and killed a child that would have answered in time). The cap clock is
+    # monotonic, so this sample is never later than any earlier one.
+    $waitMs = [int][Math]::Max(0.0, [Math]::Floor((Get-NightlyLeftSec) * 1000.0))
     $timedOut = -not $p.WaitForExit($waitMs)
     # r3 fix iteration 2 (adversary A5 on 78f0d7b8): "killed" only when this call's kill ran on a live child AND the child is gone afterwards; a child that had
     # already exited on its own (it is not killed), or one the kill did not end (still running), is never reported as killed.
     # r4 (adversary A1 on 21714abc): Windows Kill(true) returns normally on a process that already exited (the child can exit on its own between HasExited and
     # TerminateProcess), so Kill returning proves nothing. Killed is read from the exit the kill LEAVES: TerminateProcess ends the child with -1 (0xFFFFFFFF); a
     # child that exited on its own keeps its own code (the children here exit 0..255; a child that itself exits -1 at that instant is the one shape not told apart).
-    $killed = $false
+    # r4 fix iteration 1 (adversary A6 on 45bbdb76): Kill(true) terminates the root first and THEN throws (AggregateException) when a descendant cannot be
+    # ended, so a throw does not mean the root was not killed. The attempt counts as made once it was asked for on a live root; the -1 exit says the root was
+    # killed; the throw's text is kept and named in the result, so a descendant the kill could not end is never dropped.
+    $killed = $false; $killError = ''
     if ($timedOut) {
-        $killRan = $false
-        if (-not $p.HasExited) { try { $p.Kill($true); $killRan = $true } catch { } }
+        $killTried = $false
+        if (-not $p.HasExited) { $killTried = $true; try { $p.Kill($true) } catch { $killError = ([string]$_.Exception.Message -replace '\s+', ' ').Trim() } }
         $gone = $p.WaitForExit(15000)
-        $killed = $killRan -and $gone -and $p.ExitCode -eq -1
+        $killed = $killTried -and $gone -and $p.ExitCode -eq -1
     }
     # r2 fix iteration 2 (adversary A1 on 76c7b057, siblings :605/:730/:777/:813/:881): the parent can pause after the read above while the child runs on and exits
     # past the cap, and WaitForExit then sees an exit. An exit SEEN past the cap is never acted on (the rule for every answer here): it is typed as past the cap,
@@ -504,11 +517,16 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
     # it already holds, so a pause there changes no observation.
     if (-not $timedOut -and (Get-NightlyLeftSec) -le 0.0) { $timedOut = $true }
     $exitLabel = $(if ($killed) { 'killed-at-cap' } elseif ($timedOut -and $p.HasExited) { "exit-seen-past-cap (code $($p.ExitCode), not acted on)" } elseif ($timedOut) { 'still-running-at-cap (kill not confirmed)' } else { $p.ExitCode })
+    if ($killError) { $exitLabel = "$exitLabel (the tree kill reported: $killError; a descendant may outlive it)" }
+    $logPath = Join-Path $script:WorkDir "$Label.log"
     try { [IO.File]::WriteAllText((Join-Path $script:WorkDir "$Label.log"), "exit=$exitLabel`n$out$(if ($err) { "`n--- stderr ---`n$err" })") } catch { }
     if (-not $timedOut -and (Get-NightlyLeftSec) -le 0.0) {
         # the write stalled past the cap: the exit was not delivered in time, so it is typed past the cap and the log is rewritten to say so
         $timedOut = $true; $exitLabel = "exit-seen-past-cap (code $($p.ExitCode), not acted on)"
-        try { [IO.File]::WriteAllText((Join-Path $script:WorkDir "$Label.log"), "exit=$exitLabel`n$out$(if ($err) { "`n--- stderr ---`n$err" })") } catch { }
+        # r4 fix iteration 1 (adversary A7 on 45bbdb76): a rewrite that fails (a reader holding the log) is never silent: the returned label names the log that
+        # still holds the in-time label, so the outcome and the evidence never disagree unannounced
+        try { [IO.File]::WriteAllText($logPath, "exit=$exitLabel`n$out$(if ($err) { "`n--- stderr ---`n$err" })") }
+        catch { $exitLabel = "$exitLabel; the log $logPath could not be rewritten and still names the exit as seen in time ($(([string]$_.Exception.Message -replace '\s+', ' ').Trim()))" }
     }
     [pscustomobject]@{ label = $Label; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; killed = $killed; capState = $(if ($timedOut) { $exitLabel } else { '' }); started = $true; out = $out; err = $err }
 }
@@ -782,7 +800,7 @@ function Invoke-UmRun([string]$Step, [string]$JobFile, [string[]]$Side, [string]
     Say "submit $Step $JobId -> $Share notAfter=$bound ($($notAfter.source)) deadline=$($script:Deadline.ToString('o'))"
     $c = Invoke-Child "umrun-$Step" '' @() -CommandText $text
     if ($c.timedOut -and -not $c.killed) { Stop-Nightly 'STAGE_UNRESOLVED' "um-run for $JobId did not finish inside the $MaxTotalSec s cap and was not killed by this call ($($c.capState)), so its answer is not acted on; the agent may still own $JobId (not retried)" }
-    if ($c.timedOut) { Stop-Nightly 'STAGE_UNRESOLVED' "um-run for $JobId was still waiting at the $MaxTotalSec s cap and was killed; the agent may still own $JobId (not retried)" }
+    if ($c.timedOut) { Stop-Nightly 'STAGE_UNRESOLVED' "um-run for $JobId was still waiting at the $MaxTotalSec s cap and was killed ($($c.capState)); the agent may still own $JobId (not retried)" }
     if ($c.exit -eq 0 -and $c.out -match '(?m)^UMRUN_RETURNED\s*$') { return 'OK' }
     $errLine = Get-LastLine $c.out '^UMRUN_ERROR '
     $msg = $(if ($errLine) { $errLine.Substring('UMRUN_ERROR '.Length).Trim() } else { '' })
@@ -867,7 +885,7 @@ if ($buildInCache) {
         Sync-NightlyDeadline
         $a = Invoke-Child 'assemble' $Assembler @('-SourceCommit', $commit, '-DllPairDir', $dllDir, '-OutDir', $buildDir) -ChildEnv @{ MLV_HEAVY_SLOT_DEADLINE_UTC = $script:Deadline.ToString('o') }
         if ($a.timedOut -and -not $a.killed) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the assembler did not finish inside the $MaxTotalSec s cap and was not killed by this call ($($a.capState)), so its result is not acted on (see $($script:WorkDir)\assemble.log)" }
-        if ($a.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the assembler was still running at the $MaxTotalSec s cap and was killed (see $($script:WorkDir)\assemble.log)" }
+        if ($a.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the assembler was still running at the $MaxTotalSec s cap and was killed ($($a.capState)) (see $($script:WorkDir)\assemble.log)" }
         # A machine heavy-slot REQUEUE (heavy-slot code 75/76/77, or its holder gone before the action) is a capacity refusal
         # like the other two, never an assembly failure (MLV-VM-HEAVY-SLOT-ADOPT-1 r13, sol r12 B1).
         $guard = @($a.out -split "`r?`n" | Where-Object { $_ -match '^(BUILD_MEM_REFUSED|BUILD_SLOT_BUSY|BUILD_HEAVY_SLOT_REQUEUE)\b' })
