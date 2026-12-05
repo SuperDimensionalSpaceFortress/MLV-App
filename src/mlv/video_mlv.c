@@ -3463,7 +3463,8 @@ static int mlv_resync_after_damage(FILE * file, uint64_t from, uint64_t file_siz
         const uint64_t left = file_size - base;
         const size_t want = left < window ? (size_t)left : window;
         file_set_pos(file, base, SEEK_SET);
-        const size_t got = fread(buf, 1, want, file);
+        /* r6 test seam (mode 3): the read returns short with no stream error, as when the file shrank. */
+        const size_t got = fread(buf, 1, injected_failure == 3 ? want / 2 : want, file);
         if ((got < want && ferror(file)) || injected_failure == 2)
         {
             clearerr(file);

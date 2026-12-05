@@ -975,3 +975,96 @@ TEST(CorruptFramePlayback, R6_A1_TerminalRetaggedVidfsKeepTheFullTimeline)
     ASSERT_EQ( 1, mlvFrameIsKnownBad( reopened.video(), 15 ) );
     ASSERT_EQ( (int64_t)1, mlvBadFrameCount( reopened.video() ) );
 }
+
+// r6 (luna adversary r6b-92aa2682 A1): a well-formed block of an unknown type ("ABCD") whose header merely continues
+// the numbering (frame 16 at the last frame's time plus one period) is a newer writer's block, not a lost frame: it
+// carries no frame. Appended after the last VIDF with (a) no payload (blockSize = the VIDF header) and (b) a 64-byte
+// payload with no LJ92 start-of-image marker (this clip is LJ92: every real frame starts FF D8), each clip opens at
+// exactly its 16 good frames, 0 bad, 0 damaged regions, every frame at the clean hash. The retagged VIDFs of R5_A1 and
+// R6_A1 (real frames, FF D8 first) are still lost frames. RED on the r6b RED commit: each clip opened at 17 frames
+// with a phantom BAD frame 16.
+TEST(CorruptFramePlayback, R6_A1b_UnknownBlockWithAVidfShapedHeaderIsNotAFrame)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    ASSERT_EQ( (size_t)16, ws.vidfs().size() );
+    const uint32_t payloads[] = { 0, 64 };
+    int failed = 0;
+    for( uint32_t payload : payloads )
+    {
+        const std::string stem = "ABCD_tail_" + std::to_string( payload );
+        const std::string path = ws.buildCustom( stem.c_str(),
+            [payload]( std::vector<uint8_t> *b, const std::vector<corrupt_clip::VidfLoc> &v )
+            {
+                const corrupt_clip::VidfLoc &last = v.back();
+                const corrupt_clip::VidfLoc &before = v[v.size() - 2];
+                mlv_vidf_hdr_t hdr;
+                std::memset( &hdr, 0, sizeof( hdr ) );
+                std::memcpy( hdr.blockType, "ABCD", 4 );
+                hdr.blockSize = (uint32_t)sizeof( mlv_vidf_hdr_t ) + payload;
+                hdr.timestamp = last.timestamp + ( last.timestamp - before.timestamp );
+                hdr.frameNumber = last.frameNumber + 1;
+                hdr.frameSpace = 0;
+                const uint8_t *raw = reinterpret_cast<const uint8_t *>( &hdr );
+                b->insert( b->end(), raw, raw + sizeof( hdr ) );
+                b->insert( b->end(), (size_t)payload, (uint8_t)0x00 );
+            } );
+        ASSERT_TRUE( !path.empty() );
+        MlvPipelineFixture fixture;
+        ASSERT_TRUE( openDamaged( &fixture, path ) );
+        mlvObject_t *video = fixture.video();
+        const uint64_t gotFrames = getMlvFrames( video );
+        bool ok = gotFrames == 16 && video->index_damage_regions == 0 && video->index_placeholder_frames == 0
+                  && mlvBadFrameCount( video ) == 0;
+        for( uint64_t i = 0; ok && i < 16; ++i )
+        {
+            uint64_t hash = 0;
+            ok = corrupt_clip::decodedHash( video, i, &hash ) == 0 && hash == ws.cleanHashes()[i]
+                 && video->video_index[i].frame_number == ws.vidfs()[i].frameNumber;
+        }
+        std::fprintf( stderr, "R6 A1b ABCD payload=%u frames=%llu regions=%u placeholders=%u bad=%lld ok=%d\n",
+                      (unsigned)payload, (unsigned long long)gotFrames, (unsigned)video->index_damage_regions,
+                      (unsigned)video->index_placeholder_frames, (long long)mlvBadFrameCount( video ), ok ? 1 : 0 );
+        failed += ok ? 0 : 1;
+    }
+    ASSERT_EQ( 0, failed );
+}
+
+// r6 (luna adversary r6b-92aa2682 A2): the resync's window read coming back SHORT with no stream error (the file shrank
+// during the open; test seam mode 3) is not "nothing valid after the damage": the open fails with MLV_ERR_IO and writes
+// no MAPP, like the alloc and read-error modes of R2_A4. The same clip then opens with all 16 frames.
+// RED on the r6b RED commit: the short read ended the resync, and the clip opened short (6 frames) with a MAPP saved.
+TEST(CorruptFramePlayback, R6_A2_ResyncShortReadFailsTheOpenAndWritesNoMapp)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    struct Restore
+    {
+        ~Restore() { mlvSetResyncFailureForTesting( 0 ); }
+    } restore;
+    const std::string clip = ws.buildMany( Damage::C5_HeaderZeroed, { 6 }, "C5_a2_short" );
+    ASSERT_TRUE( !clip.empty() );
+    const std::string mapp = Workspace::mappPath( clip );
+    std::remove( mapp.c_str() );
+    char error[256] = { 0 };
+    int code = MLV_ERR_NONE;
+    mlvSetResyncFailureForTesting( 3 );
+    mlvObject_t *failed = initMlvObjectWithClip( const_cast<char *>( clip.c_str() ), MLV_OPEN_MAPP, &code, error );
+    mlvSetResyncFailureForTesting( 0 );
+    const uint64_t failedFrames = code == MLV_ERR_NONE ? getMlvFrames( failed ) : 0;
+    freeMlvObject( failed );
+    FILE *written = std::fopen( mapp.c_str(), "rb" );
+    const bool mappWritten = written != nullptr;
+    if( written ) std::fclose( written );
+    std::fprintf( stderr, "R6 A2 short read code=%d frames=%llu mapp_written=%d error=%s\n", code,
+                  (unsigned long long)failedFrames, mappWritten ? 1 : 0, error );
+    ASSERT_EQ( (int)MLV_ERR_IO, code );
+    ASSERT_TRUE( !mappWritten );
+
+    int cleanCode = MLV_ERR_NONE;
+    mlvObject_t *opened = initMlvObjectWithClip( const_cast<char *>( clip.c_str() ), MLV_OPEN_MAPP, &cleanCode, error );
+    const uint64_t frames = getMlvFrames( opened );
+    freeMlvObject( opened );
+    ASSERT_EQ( (int)MLV_ERR_NONE, cleanCode );
+    ASSERT_EQ( (uint64_t)16, frames );
+}

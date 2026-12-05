@@ -666,7 +666,8 @@ int mlvCopyBadFrames(mlvObject_t * video, uint64_t * out, int capacity);  /* asc
  * the first good frame after it; -1 when every frame is bad. Registry and index only: it never decodes. */
 int64_t mlvResolveDisplayFrame(mlvObject_t * video, uint64_t requested);
 /* r2 test hooks: a pause (us) at the start of mlvMarkFrameBad (0 = off); the next resync of the open's walk fails as
- * an allocation failure (1) or a read error (2), one-shot (0 = off). */
+ * an allocation failure (1) or a read error (2), one-shot (0 = off). r6: mode 3 = its first window read returns short
+ * with no stream error, as when the file shrinks during the open. */
 void mlvSetMarkFrameBadDelayForTesting(int microseconds);
 void mlvSetResyncFailureForTesting(int mode);
 
