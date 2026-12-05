@@ -3794,8 +3794,9 @@ static volatile unsigned long dng_writer_token_counter = 0;
 static int dng_fd_times_proven(int fd)
 {
     struct stat st;
-    /* r11 (Grok G12): test seam 37 to 42: the held file's volume keeps coarse times (vfat read by a Linux build) */
-    if(dng_replace_failure_stage >= 37 && dng_replace_failure_stage <= 42) return 0;
+    /* r11 (Grok G12): test seam 37 to 42 (r12: and 43, 44): the held file's volume keeps coarse times (vfat read by a
+     * Linux build) */
+    if(dng_replace_failure_stage >= 37 && dng_replace_failure_stage <= 44) return 0;
     if(fd < 0 || fstat(fd, &st) != 0) return 0;
     return dngFileTimesProven(DNG_ST_NSEC_KNOWN, DNG_ST_MTIME_NSEC(st), DNG_ST_CTIME_NSEC(st));
 }
@@ -3850,6 +3851,33 @@ static int dng_append_writer_token(int fd, unsigned char * token, long long * to
     return 0;
 }
 
+/* r12 (adversary 6f85d955 A1): an exclusive flock of `fd`; 1 granted, 0 not (seam 43: a volume without flock) */
+static int dng_lock_fd(int fd)
+{
+    if(dng_replace_failure_stage == 43) /* r12 test seam: flock is not supported on this volume */
+    {
+        errno = EOPNOTSUPP;
+        return 0;
+    }
+    for(int attempt = 0; attempt < 64; attempt++)
+    {
+        if(flock(fd, LOCK_EX) == 0) return 1;
+        if(errno != EINTR) return 0;
+    }
+    return 0;
+}
+
+/* r12: whether the open file `fd` ends in `token` at token_at and nothing after it: 1 yes, 0 no, -1 cannot be read */
+static int dng_fd_ends_in_token(int fd, const unsigned char * token, long long token_at)
+{
+    struct stat st;
+    unsigned char tail[DNG_WRITER_TOKEN_BYTES];
+    if(fstat(fd, &st) != 0) return -1;
+    if((long long)st.st_size != token_at + DNG_WRITER_TOKEN_BYTES) return 0;
+    if(dng_read_at(fd, tail, DNG_WRITER_TOKEN_BYTES, token_at) != (long long)DNG_WRITER_TOKEN_BYTES) return -1;
+    return memcmp(tail, token, DNG_WRITER_TOKEN_BYTES) == 0 ? 1 : 0;
+}
+
 /* cuts the token off the open file `fd` again: 0 when the file no longer carries it afterwards, 1 when not shown.
  * r11 (adversary 4a99a657 A1): only while the file still ends in this token and nothing after it. Once published, its
  * file can be rewritten in place by another writer's re-export of the same final (dng_copy_into_existing_final); a
@@ -3858,26 +3886,23 @@ static int dng_append_writer_token(int fd, unsigned char * token, long long * to
  * r11 (adversary 381633c0 A1): the check and the truncate run under an exclusive flock of this descriptor, and every
  * in-place rewrite of an existing final takes the same lock on its own descriptor before its truncation and keeps it
  * until its last write is done (dng_lock_for_rewrite), so a rewrite is either wholly before the check (the size or the
- * tail then differs) or wholly after the truncate. Where the file system offers no flock (an error other than EINTR),
- * the check and the truncate run unlocked: that volume keeps the moment between them. */
-static int dng_drop_writer_token(int fd, const unsigned char * token, long long token_at)
+ * tail then differs) or wholly after the truncate.
+ * r12 (adversary 6f85d955 A1): where no flock is granted (an error other than EINTR: a volume without flock, ENOLCK),
+ * a file that may be published (`published` 1) is never cut: 1, and dngCommitPartial then reports the token
+ * (dng_publish_no_clobber). Before r12 the check and the truncate ran unlocked there, and an in-place re-export by
+ * another writer in between was cut to this writer's length. A partial that was never published (`published` 0: its
+ * link or rename found a final, or was refused) has no other writer, so its token is still cut unlocked. */
+static int dng_drop_writer_token(int fd, const unsigned char * token, long long token_at, int published)
 {
-    if(dng_replace_failure_stage == 39 || dng_replace_failure_stage == 40 || dng_replace_failure_stage == 42)
+    if(dng_replace_failure_stage == 39 || dng_replace_failure_stage == 40 || dng_replace_failure_stage == 42
+       || dng_replace_failure_stage == 44)
         return 1; /* test seam: fails without effect */
-    int locked = 0;
-    for(int attempt = 0; attempt < 64 && !locked; attempt++)
-    {
-        if(flock(fd, LOCK_EX) == 0) locked = 1;
-        else if(errno != EINTR) break;
-    }
+    const int locked = dng_lock_fd(fd);
+    if(!locked && published) return 1; /* r12 (adversary 6f85d955 A1): never cut a published file unlocked */
     int ret = 1;
-    struct stat before;
-    unsigned char tail[DNG_WRITER_TOKEN_BYTES];
-    if(fstat(fd, &before) != 0) ret = 1;
-    else if((long long)before.st_size != token_at + DNG_WRITER_TOKEN_BYTES) ret = 0;
-    else if(dng_read_at(fd, tail, DNG_WRITER_TOKEN_BYTES, token_at) != (long long)DNG_WRITER_TOKEN_BYTES) ret = 1;
-    else if(memcmp(tail, token, DNG_WRITER_TOKEN_BYTES) != 0) ret = 0;
-    else
+    const int ends = dng_fd_ends_in_token(fd, token, token_at);
+    if(ends == 0) ret = 0;
+    else if(ends == 1)
     {
         for(int attempt = 0; attempt < 8; attempt++)
         {
@@ -3892,11 +3917,12 @@ static int dng_drop_writer_token(int fd, const unsigned char * token, long long 
 }
 
 /* r11 (adversary 381633c0 A1): the lock an in-place rewrite of an existing final holds from before its truncation until
- * its descriptor is closed (dng_drop_writer_token). Best effort: a file system without flock rewrites unlocked. */
-static void dng_lock_for_rewrite(int fd)
+ * its descriptor is closed (dng_drop_writer_token). r12 (adversary 6f85d955 A1): 1 when granted; 0 when not, and the
+ * rewrite then leaves the final untouched (the frame fails), so no file is rewritten in place without the lock. Before
+ * r12 a volume without flock rewrote unlocked, and a token cut could truncate that rewrite. */
+static int dng_lock_for_rewrite(int fd)
 {
-    for(int attempt = 0; attempt < 64; attempt++)
-        if(flock(fd, LOCK_EX) == 0 || errno != EINTR) return;
+    return dng_lock_fd(fd);
 }
 
 /* whether the file `path` opens ends in `token` at token_at (and nothing after it): 1 yes, 0 no, -1 cannot be read */
@@ -3939,8 +3965,10 @@ static int dng_name_has_bytes_of(const char * path, int held_fd, int * attrs_sam
         if(fstat(held_fd, &held_st) == 0)
             *attrs_same = st.st_nlink == held_st.st_nlink && st.st_size == held_st.st_size
                           && st.st_mode == held_st.st_mode && st.st_uid == held_st.st_uid
-                          /* r11 test seam 37 to 41: a coarse-time volume reads both files' times as one FAT step */
-                          && ((dng_replace_failure_stage >= 37 && dng_replace_failure_stage <= 41) ||
+                          /* r11 test seam 37 to 41 (r12: and 43, 44): a coarse-time volume reads both files' times as
+                           * one FAT step */
+                          && ((dng_replace_failure_stage >= 37 && dng_replace_failure_stage <= 41)
+                              || dng_replace_failure_stage == 43 || dng_replace_failure_stage == 44 ||
                               dngFileTimesSame((long long)st.st_mtime, DNG_ST_MTIME_NSEC(st), (long long)st.st_ctime,
                                               DNG_ST_CTIME_NSEC(st), (long long)held_st.st_mtime,
                                               DNG_ST_MTIME_NSEC(held_st), (long long)held_st.st_ctime,
@@ -4097,7 +4125,7 @@ static int dng_publish_no_clobber_once(const char * from, const char * to, unsig
         if(dng_published_outcome(from, to, held_fd, from_volume, from_file, number_same, 1, times_proven, token, token_at)
            != 0)
             return 2;
-        if(token) *token_dropped = dng_drop_writer_token(held_fd, token, token_at); /* r11 A1: two names yet */
+        if(token) *token_dropped = dng_drop_writer_token(held_fd, token, token_at, 1); /* r11 A1: two names yet */
         /* r2 (adversary 5d26a69f A1): `from` goes here, so every path consumes it. r3 (adversary b8af20ff A2): and that
          * is checked: removed while it still names the published file, retried, and 4 when it cannot be shown gone.
          * r3 (adversary 7c02dc03 A2): bound to the identity known before the link, never one read after it. */
@@ -4166,18 +4194,38 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
     if(token_at < 0) return ret;
     if(dng_replace_failure_stage == 41 && ret == 0 && token_dropped < 0)
         dng_seam_add_name(to, NULL); /* test seam: another writer re-exports the final in place right now */
-    if(token_dropped == 0 || (token_dropped < 0 && dng_drop_writer_token(held_fd, token, token_at) == 0)) return ret;
+    /* r12 (adversary 6f85d955 A1): `published` 0 only where nothing was published (1, 3): that partial is cut unlocked */
+    if(token_dropped == 0
+       || (token_dropped < 0 && dng_drop_writer_token(held_fd, token, token_at, ret != 1 && ret != 3) == 0))
+        return ret;
     if(ret == 1 || ret == 3) return ret == 1 ? 2 : 3; /* nothing published: the commit's cleanup takes the partial */
     unsigned long long volume = 0, file = 0;
     if(ret == 2 && (dng_name_has_writer_token(to, token, token_at) == 0 || dng_name_identity(to, &volume, &file) == 1))
         return 2; /* the final's name holds another file, or nothing: this tokened file was not published there */
+    if(dng_replace_failure_stage == 44 && ret == 0)
+        dng_seam_add_name(to, NULL); /* r12 test seam: another writer re-exports the final in place right now */
+    /* r12 (adversary 6f85d955 A1, the class sibling of the cut): the final's name is removed below by this file's
+     * identity, and an in-place re-export by another writer keeps that identity, so the removal would delete that
+     * writer's published frame. It runs under the same flock as the cut and the rewrite, and only while this file still
+     * ends in this writer's token: a file that no longer does was rewritten by another writer and stands (ret, as a cut
+     * that finds another tail). Without the lock nothing published is touched: 6, the final may hold the frame and the
+     * token (after a 2 the partial's own name is still removed, while it names this file). */
+    const int locked = dng_lock_fd(held_fd);
+    if(locked && dng_fd_ends_in_token(held_fd, token, token_at) == 0)
+    {
+        (void)flock(held_fd, LOCK_UN);
+        return ret;
+    }
     /* r11 (Grok G11): this file may be the final with the token at its end. A drive that numbers each name reports the
      * final as another file to the identity-bound removal (which then removes nothing), so the token is asked again. */
     dng_refresh_identity(held_fd, &from_volume, &from_file);
     if(ret == 2) (void)dng_remove_name_of_file(from, from_volume, from_file);
+    if(!locked) return 6;
     (void)dng_remove_name_of_file(to, from_volume, from_file);
     const int left = dng_name_has_writer_token(to, token, token_at);
-    return left == 0 || (left < 0 && dng_name_identity(to, &volume, &file) == 1) ? 5 : 6;
+    const int outcome = left == 0 || (left < 0 && dng_name_identity(to, &volume, &file) == 1) ? 5 : 6;
+    (void)flock(held_fd, LOCK_UN);
+    return outcome;
 #endif
 }
 
@@ -4932,9 +4980,11 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
     {
         int other_names = 0;
 #if !defined(_WIN32) && !defined(__WIN32)
-        dng_lock_for_rewrite(fd); /* r11 (adversary 381633c0 A1): held until fd is closed, after the last write */
+        /* r11 (adversary 381633c0 A1): held until fd is closed, after the last write. r12 (adversary 6f85d955 A1): not
+         * granted, the final is never truncated: untouched (1), it goes back under its name and the frame fails */
+        if(dng_lock_for_rewrite(fd))
 #endif
-        truncate_result = dng_truncate_if_sole_name(fd, &other_names);
+            truncate_result = dng_truncate_if_sole_name(fd, &other_names);
         if(other_names) has_other_names = 1;
     }
     const int truncated = truncate_result == 0;

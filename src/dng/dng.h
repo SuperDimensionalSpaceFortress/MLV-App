@@ -183,7 +183,11 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
  * partial's name is left only where its own removal failed too, holding the same tokened bytes; --resume clears it.
  * DNG_COMMIT_TOKEN_FINAL_LEFT: the final's name could not be shown free of this tokened file; it may still hold the frame
  * followed by the 16 token bytes (the size is the frame's plus 16), and this code is the flag that says so. Only a
- * volume that refuses both the truncate and the removal of that one file leads here. --resume does NOT export it again
+ * volume that refuses both the truncate and the removal of that one file leads here, or (r12, adversary 6f85d955 A1) a
+ * volume that grants no flock: the token cut, the removal of a tokened final and the in-place rewrite of an existing
+ * final run only under an exclusive flock of the file, so that none of them can cut or delete another writer's in-place
+ * re-export of the same final; without one the tokened final is left as it is and flagged here, and a re-export into
+ * an existing final there leaves it untouched and fails the frame (1). --resume does NOT export it again
  * (it takes every file under a final's name as complete), so this failure is the signal (adversary 4a99a657 A2,
  * distinguished: a re-export would need the same truncate). Windows never returns either. */
 #define DNG_COMMIT_TOKEN_FINAL_REMOVED 5
@@ -302,7 +306,10 @@ int dngPublishedFinalProofOutcome(int number_same, int bytes_same, int attrs_sam
  * called with new_name NULL; on POSIX it rewrites `existing` with the bytes the test gives it). r11 (A3): 42 = as 37
  * with no hard links, the renamed final reports a number of its own (as 26), every read-back open of a name fails
  * (EIO), so the renamed final cannot be proven, and the token
- * cannot be cut off (as 39). */
+ * cannot be cut off (as 39).
+ * r12 (adversary 6f85d955 A1): 43 = as 37, and the volume grants no flock (EOPNOTSUPP). 44 = as 37 (hard links), the
+ * token cannot be cut off (as 39), and right before the tokened final's name is removed another writer re-exports that
+ * final in place (as 41). */
 void dngSetReplaceFailureForTesting(int stage);
 /* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24, 27, 29 to 34, 38 and 41 above the commit calls this hook with the
  * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the

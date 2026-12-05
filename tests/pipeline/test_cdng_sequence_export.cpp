@@ -1857,6 +1857,65 @@ TEST(CdngSequenceExport, ATokenedFinalThatCannotBeRemovedIsFlagged)
                   QDir(dir.path()).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden)
                       .value(0))));
 }
+
+/* r12 (adversary 6f85d955 A1): seam stage 43: coarse times (as 37) on a volume that grants no flock. The new final is
+ * published by link() and proven by its token, and the token is never cut off without the lock (an in-place re-export
+ * by another writer could sit between the check and the cut). RED at 6f85d955: the check and the truncate ran unlocked
+ * and the commit answered 0. Now nothing published is touched: DNG_COMMIT_TOKEN_FINAL_LEFT, the final holds exactly the
+ * frame followed by the 16 token bytes, no partial. */
+TEST(CdngSequenceExport, ANoFlockVolumeNeverCutsThePublishedTokenAndFlagsIt)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(43);
+    ASSERT_EQ(DNG_COMMIT_TOKEN_FINAL_LEFT, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    const std::string left = replaceTestBytes(freshPath);
+    ASSERT_EQ((size_t)(11 + 16), left.size());
+    ASSERT_EQ((qint64)(11 + 16), QFileInfo(freshPath).size());
+    ASSERT_EQ(std::string("fresh frame"), left.substr(0, 11));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* r12 (adversary 6f85d955 A1, the rewrite side): seam stage 43 on a re-export over an existing final. The partial's
+ * token is cut unlocked (it was never published: the link found the final), and the in-place rewrite of the existing
+ * final is never done without the lock. RED at 6f85d955: the final was rewritten unlocked (0, "re-export"). Now the
+ * final keeps its exact old bytes and the frame fails (1), no partial. */
+TEST(CdngSequenceExport, ANoFlockVolumeNeverRewritesAnExistingFinalInPlace)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    ASSERT_EQ(0, replaceTestExport(QFile::encodeName(finalPath), "old frame"));
+    dngSetReplaceFailureForTesting(43);
+    ASSERT_EQ(1, replaceTestExport(QFile::encodeName(finalPath), "re-export"));
+    ASSERT_EQ((qint64)9, QFileInfo(finalPath).size());
+    ASSERT_EQ(std::string("old frame"), replaceTestBytes(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* r12 (adversary 6f85d955 A1, the class sibling): seam stage 44: coarse times, hard links, the token cannot be cut off
+ * (as 39), and right before the tokened final's name is removed another writer re-exports that final in place with a
+ * longer frame (as 41). RED at 6f85d955: the removal, bound to this file's identity, which the in-place rewrite keeps,
+ * deleted that writer's published frame (DNG_COMMIT_TOKEN_FINAL_REMOVED, nothing under the name). Now the removal runs
+ * under the flock and only while this file still ends in this writer's token: the other writer's frame stands whole. */
+TEST(CdngSequenceExport, AnInPlaceReExportBeforeATokenedFinalIsRemovedStands)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const char *other = "another writer's longer frame!!!"; /* 32 bytes */
+    g_replaceTestOtherBytes = other;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(44);
+    ASSERT_EQ(0, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_EQ((qint64)strlen(other), QFileInfo(freshPath).size());
+    ASSERT_EQ(std::string(other), replaceTestBytes(freshPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
 #endif
 
 #ifdef Q_OS_WIN
