@@ -364,7 +364,8 @@ _allow("Get-AttrCudaEligibilityVerdict", _LOCAL_BLOCK, ("R3", "& $read", 8))
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1: 18 $unknown calls = the 17 above plus the typed unknown 'baseline-pins-unavailable' (a -Pins set that is $null, not ok or closed).
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on 3ef5fb12; fix 2, A1 on cebea179): 4 $budgetElapsed calls = the 3 above plus the read inside $inBase before a pin proof (a native read)
 # starts, which must be strictly under -BudgetMs (a read at exactly the bound is spent), so it reads $budgetElapsed directly rather than the strict $overBudget.
-_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 18), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 11), ("R3", "& $budgetElapsed", 4))
+# r8 (adversary A2 siblings on e3b0392f): 5 = the 4 plus the read inside $snapSpent, the bound handed to Test-AttrCudaBaselinePin -Spent and read there right before its probe or reopen.
+_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 18), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 11), ("R3", "& $budgetElapsed", 5))
 # ---- EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): the baseline handle pins ----
 # r2 (the full suite's test_no_allowlist_row_is_stale_or_unexplained): every reason is ONE line of at most 220 characters; the r1 detail moved into these comments.
 # Initialize-AttrCudaProcessPinNative compiles the pin's native half ONCE per process (guarded by the versioned type name): OpenProcess with SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -392,8 +393,8 @@ _allow("Close-AttrCudaProcessJob", "sets the job record's own in-memory closed f
 # (CreationFileTime, DateTime::FromFileTimeUtc) and builds the zero-timeout probe block (Probe); a handle reads and waits only, it cannot write, kill or start anything.
 _allow("Open-AttrCudaProcessBaselinePins",
        "opens a read-and-wait handle per listed pid (pin + disposing reopen), reads its creation FILETIME and builds the 0 ms probe; cannot write, kill or start anything",
-       ("R4", "AttrCudaWin32.ProcessPinNative2::Open", 2), ("R4", "AttrCudaWin32.ProcessPinNative2::CreationFileTime", 1),
-       ("R4", "AttrCudaWin32.ProcessPinNative2::Probe", 1), ("R4", "DateTime::FromFileTimeUtc", 1))
+       ("R4", "AttrCudaWin32.ProcessPinNative3::Open", 2), ("R4", "AttrCudaWin32.ProcessPinNative3::CreationFileTime", 1),
+       ("R4", "AttrCudaWin32.ProcessPinNative3::Probe", 1), ("R4", "DateTime::FromFileTimeUtc", 1))
 # Open binds the probe and reopen blocks to this pid's handle and listing error (.GetNewClosure() on two blocks written in this same body); the test-only -OpenPin seam replaces the
 # native open with a caller block that returns a record; production passes none.
 _allow("Open-AttrCudaProcessBaselinePins",
@@ -402,9 +403,11 @@ _allow("Open-AttrCudaProcessBaselinePins",
 # r1 fix (adversary A2 on 989d3956; fix 2 on 6e97ab25): the opener reads the caller's -Clock inside its pure $pinBudgetSpent block, once per pid before it opens and once after the last open, and stops at the caller's absolute -BudgetMs
 _allow("Open-AttrCudaProcessBaselinePins",
        "runs the caller's -Clock block (the elapsed ms of the caller's own clock) inside the body's pure $pinBudgetSpent reader, once per pid before it is opened; a clock read only",
-       ("R3", "& $Clock", 1), ("R3", "& $pinBudgetSpent", 5))
+       ("R3", "& $Clock", 1), ("R3", "& $pinBudgetSpent", 8))
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 fix 2 (adversary A2 on cebea179): 5 $pinBudgetSpent calls = the 3 above plus one before the token's privilege read and one in the native opener between
 # OpenProcess and the creation-time read (each native read starts only while the bound is not spent).
+# r8 (adversary A2 on e3b0392f): 8 = the 5 plus one before the token read, one before the role read and one in the native opener right before OpenProcess. The same block is also handed
+# to Names as its spent check ([Func[bool]]$pinBudgetSpent, a conversion, not a call), which reads it before each of its native reads.
 # r2 (hub ruling 20261203T0148Z, adversary A1 on 6e97ab25): the opener reads ONCE whether this token is SYSTEM or an elevated administrator (cross-session evidence is admitted only when it is not)
 # The opener reads this process's own token identity (WindowsIdentity::GetCurrent) and asks its in-memory principal whether it is in the Administrators role (WindowsPrincipal::new,
 # WindowsBuiltInRole::Administrator, .IsInRole()); a read of the current token only, nothing written, opened or started.
@@ -416,7 +419,7 @@ _allow("Open-AttrCudaProcessBaselinePins",
 # token handle. r4 (adversary A1 on b910eede): the compile moved into Initialize-AttrCudaProcessPinNative, and a call with a bound never compiles.
 _allow("Open-AttrCudaProcessBaselinePins",
        "calls a read of this process's own token privileges (GetTokenInformation, LookupPrivilegeNameW); a read only, nothing written, opened or started",
-       ("R4", "AttrCudaWin32.ProcessPinNative2::Names", 1))
+       ("R4", "AttrCudaWin32.ProcessPinNative3::Names", 1))
 # r4 (adversary A3 on b910eede): the benign privilege names and the SYSTEM SID are held in two in-memory string sets, whose comparison is exact (ordinal).
 _allow("Open-AttrCudaProcessBaselinePins",
        "builds two in-memory string sets (the benign privilege names, the SYSTEM SID) for an exact, ordinal comparison; nothing written, opened or started",
@@ -428,8 +431,13 @@ _allow("Close-AttrCudaProcessBaselinePins", "sets the pin set's own in-memory cl
 # Test invokes the record's probe (a zero-timeout wait on the pin) or reopen (open-and-dispose) block built by Open-AttrCudaProcessBaselinePins, or a test-only seam's stand-in,
 # and the body's pure $no result builder; a read only.
 _allow("Test-AttrCudaBaselinePin",
-       "invokes the record's probe (0 ms wait on the pin) or reopen (open-and-dispose) block built by the opener, or a test seam's stand-in, and the pure $no builder (18 typed refusals)",
-       ("R3", "& $probe", 1), ("R3", "& $reopen", 1), ("R3", "& $no", 18))
+       "invokes the record's probe (0 ms wait on the pin) or reopen (open-and-dispose) block built by the opener, or a test seam's stand-in, and the pure $no builder (20 typed refusals)",
+       ("R3", "& $probe", 1), ("R3", "& $reopen", 1), ("R3", "& $no", 20))
+# r8 (adversary A2 siblings on e3b0392f): 20 $no calls = the 18 above plus the two 'deadline-exceeded' refusals read right before the probe and the reopen. The caller's -Spent block is read
+# inside the body's pure $spentNow reader (a clock read only), which runs before each of those two native reads.
+_allow("Test-AttrCudaBaselinePin",
+       "runs the caller's -Spent block (its own bound: a clock read) inside the body's pure $spentNow reader, right before the probe or the reopen; a clock read only",
+       ("R3", "& $Spent", 1), ("R3", "& $spentNow", 2))
 _allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK + " ($pinProof: the pin proof of a baseline or .others match, recorded in $pinFailed when it fails)", ("R3", "& $pinProof", 2))
 # R2-RESIDUE-3 r2 fix iteration 2 (adversary A2 on 342a1ac7): 11 $overBudget calls = the 9 above plus the baseline decode's per-row check and its check before the table is returned.
 _allow("Get-AttrCudaProcessTreeSnapshot",
@@ -444,9 +452,10 @@ _allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK, ("R3", "& $inBase", 2))
 # left), the post-scan check and the sleep. It reads a clock and runs nothing else. r5 (sol r4 B2): the block now also refuses a read that is not one finite number and takes the larger
 # of that read and the body's own stopwatch; still one `& $Clock` inside it and still 5 calls of it, so the counts are unchanged.
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on 3ef5fb12): 6 calls = the 5 above plus the read inside $pinProof before every pin proof (a native read) starts.
+# r8 (adversary A2 siblings on e3b0392f): 7 = the 6 plus the read inside $waitSpent, the bound handed to Test-AttrCudaBaselinePin -Spent and read there right before its probe or reopen.
 _allow("Wait-AttrCudaProcessTreeGone",
        "runs the caller's -Clock block (the elapsed milliseconds of the caller's own clock, the one the bound -WaitMs is measured on) and the body's pure $elapsedMs reader of it; a clock read only",
-       ("R3", "& $Clock", 1), ("R3", "& $elapsedMs", 6))
+       ("R3", "& $Clock", 1), ("R3", "& $elapsedMs", 7))
 _allow("Get-AttrCudaPresentMonDisplayReport", _LOCAL_BLOCK, ("R3", "& $buildWindow", 2), ("R3", "& $unavailable", 7))
 _allow("Get-AttrCudaSelfHealMetrics", _LOCAL_BLOCK,
        ("R3", "& $count", 4), ("R3", "& $field", 2), ("R3", "& $fps", 2), ("R3", "& $iniFlag", 2), ("R3", "& $readJson", 3),

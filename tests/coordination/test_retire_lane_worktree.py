@@ -4552,8 +4552,9 @@ UNRESOLVED_EXECUTED_SITES = {
          "EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4 (adversary A1 on b910eede): Start-VenuePinNativeCompile runs the text of Initialize-AttrCudaProcessPinNative "
          "on a background runspace of this process. That function is defined in this module only by the dot-source row above (verbatim text extracted from "
          "the tracked tools/profiling/bachelor/AttrCudaArtifacts.psm1, which the census scans in its own file); its body is one Add-Type of the "
-         "AttrCudaWin32.ProcessPinNative2 type from single-quoted C# lines (OpenProcess / GetProcessTimes / WaitForSingleObject / CloseHandle / "
-         "GetTokenInformation / LookupPrivilegeNameW only). It compiles a type; nothing here launches a process"),
+         "AttrCudaWin32.ProcessPinNative3 type from single-quoted C# lines (OpenProcess / GetProcessTimes / WaitForSingleObject / CloseHandle / "
+         "GetTokenInformation / LookupPrivilegeNameW only). It compiles a type; nothing here launches a process. r8 (adversary A3 on e3b0392f): a bounded "
+         "call's -InTime is read after this AddScript and before BeginInvoke; out of time, the runspace is disposed undispatched"),
         ("[void]$ps.AddScript($script:VenueBoundedJobCompileScript)",
          "VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r1 fix 1 (adversary A2 on 5feffadf; classified r2, adversary A1 on c901ad63): Start-VenueBoundedJobCompile "
          "runs $script:VenueBoundedJobCompileScript, the single-quoted literal assigned once at top level beside it (its only writer), on a background "

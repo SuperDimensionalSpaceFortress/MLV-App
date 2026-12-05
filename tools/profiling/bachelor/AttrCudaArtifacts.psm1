@@ -5076,8 +5076,10 @@ function Initialize-AttrCudaProcessPinNative {
     # definition takes a new name). C# 5 only (Windows PowerShell 5.1 compiles it with csc). The handle never crosses into PowerShell as a number: it is a SafeHandle, every access mask
     # and wait result is a uint, FILETIME is an out long, and the last Win32 error is read INSIDE C#, right after the call (PowerShell's own calls overwrite it).
     # r4 (adversary A1 on b910eede): the token-privilege read (Names) is part of this one type, so a process compiles once and a bounded caller asks one question: is the type loaded?
-    if ('AttrCudaWin32.ProcessPinNative2' -as [type]) { return }
-    Add-Type -Namespace AttrCudaWin32 -Name ProcessPinNative2 -ErrorAction Stop -MemberDefinition (@(
+    # r8 (adversary A2 on e3b0392f): Names takes the caller's spent check and reads it before EVERY native read (each GetTokenInformation, each LookupPrivilegeNameW) and once at the end;
+    # a check that reads spent (or no check at all) returns null at once, so no native read starts after the allowance. A changed definition, so a new type name (ProcessPinNative3).
+    if ('AttrCudaWin32.ProcessPinNative3' -as [type]) { return }
+    Add-Type -Namespace AttrCudaWin32 -Name ProcessPinNative3 -ErrorAction Stop -MemberDefinition (@(
             'public sealed class PinHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid {',
             '    private PinHandle() : base(true) {}',
             '    protected override bool ReleaseHandle() { return CloseHandle(handle); }',
@@ -5109,10 +5111,12 @@ function Initialize-AttrCudaProcessPinNative {
             '}',
             '[DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetTokenInformation(IntPtr token, int cls, IntPtr info, int len, out int ret);',
             '[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool LookupPrivilegeNameW(string sys, ref long luid, System.Text.StringBuilder name, ref int len);',
-            'public static string[] Names(IntPtr token) {',
+            'public static string[] Names(IntPtr token, Func<bool> spent) {',
+            '    if (spent == null || spent()) { return null; }',
             '    int need = 0;',
             '    GetTokenInformation(token, 3, IntPtr.Zero, 0, out need);',
             '    if (need < 4 || need > 1048576) { return null; }',
+            '    if (spent()) { return null; }',
             '    IntPtr buf = Marshal.AllocHGlobal(need);',
             '    try {',
             '        int got = 0;',
@@ -5124,9 +5128,11 @@ function Initialize-AttrCudaProcessPinNative {
             '            long luid = Marshal.ReadInt64(buf, 4 + i * 12);',
             '            int len = 128;',
             '            System.Text.StringBuilder sb = new System.Text.StringBuilder(len + 1);',
+            '            if (spent()) { return null; }',
             '            if (!LookupPrivilegeNameW(null, ref luid, sb, ref len)) { return null; }',
             '            names[i] = sb.ToString();',
             '        }',
+            '        if (spent()) { return null; }',
             '        return names;',
             '    } finally { Marshal.FreeHGlobal(buf); }',
             '}') -join "`n")
@@ -5304,7 +5310,7 @@ function Open-AttrCudaProcessBaselinePins {
         $tokenWanted = -not $PSBoundParameters.ContainsKey('Elevated')
         $tokenSeam = $PSBoundParameters.ContainsKey('TokenFacts')
         if ($BudgetMs -le 0 -and ($null -eq $OpenPin -or ($tokenWanted -and -not $tokenSeam))) { try { Initialize-AttrCudaProcessPinNative } catch { if ($null -eq $OpenPin) { throw } } }
-        $nativeLoaded = $null -ne ('AttrCudaWin32.ProcessPinNative2' -as [type])
+        $nativeLoaded = $null -ne ('AttrCudaWin32.ProcessPinNative3' -as [type])
         # (a listing of kernel pids alone opens nothing, so it needs no native type: the refusal is made at the first pid that has to be opened)
         $openNative = $null -eq $OpenPin
         if ($tokenWanted) {
@@ -5313,12 +5319,16 @@ function Open-AttrCudaProcessBaselinePins {
                 if ($tokenSeam) {
                     if ($null -ne $TokenFacts) { $factSid = $TokenFacts['sid']; $factAdmin = $TokenFacts['admin']; $factPrivs = $TokenFacts['privileges'] }
                 } elseif ($nativeLoaded) {
+                    # r8 (adversary A2 siblings on e3b0392f): the token, its SID and its role are each a read of their own, so the bound is read before the token read and before the role read too
+                    if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
                     $tokenId = [Security.Principal.WindowsIdentity]::GetCurrent()
                     $factSid = [string]$tokenId.User.Value
+                    if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
                     $factAdmin = [bool]([Security.Principal.WindowsPrincipal]::new($tokenId)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
                     # r7 fix 2 (adversary A2 on cebea179): the privilege read is a new native read, so it starts only while the bound is not spent (spent: the token stays unknown, $null)
                     if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
-                    $factPrivs = [AttrCudaWin32.ProcessPinNative2]::Names($tokenId.Token)
+                    # r8 (adversary A2 on e3b0392f): and Names reads the same bound before each of its own native reads and once at the end (spent at any of them: null, so the token stays unknown)
+                    $factPrivs = [AttrCudaWin32.ProcessPinNative3]::Names($tokenId.Token, [Func[bool]]$pinBudgetSpent)
                 }
                 # r4 (adversary A3 on b910eede): the names and the SID are compared character by character (a HashSet of strings is ordinal); -cnotcontains and -ceq skip ignorable characters
                 $benign = [System.Collections.Generic.HashSet[string]]::new([string[]]@('SeChangeNotifyPrivilege', 'SeShutdownPrivilege', 'SeUndockPrivilege', 'SeIncreaseWorkingSetPrivilege', 'SeTimeZonePrivilege'))
@@ -5334,10 +5344,13 @@ function Open-AttrCudaProcessBaselinePins {
             $OpenPin = {
                 param([int64]$Id, [int64]$ListedTicks)
                 $err = 0
-                $pinH = [AttrCudaWin32.ProcessPinNative2]::Open([int]$Id, [ref]$err)
+                # r8 (adversary A2 sibling on e3b0392f): the per-pid check of the loop ran a few statements before this open; the bound is read again right before it (spent: nothing is opened,
+                # the record is 'unverified' with no handle, and the set is then refused 'deadline-exceeded')
+                if (& $pinBudgetSpent) { return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $null; handle = $null } }
+                $pinH = [AttrCudaWin32.ProcessPinNative3]::Open([int]$Id, [ref]$err)
                 $pinPid = [int]$Id
                 $pinErr = [int]$err
-                $reopen = { try { $e = 0; $r = [AttrCudaWin32.ProcessPinNative2]::Open($pinPid, [ref]$e); if ($null -ne $r) { $r.Dispose(); 'opened' } elseif ($e -eq 87) { 'gone' } elseif ($e -eq $pinErr) { 'denied' } else { 'other' } } catch { 'other' } }.GetNewClosure()
+                $reopen = { try { $e = 0; $r = [AttrCudaWin32.ProcessPinNative3]::Open($pinPid, [ref]$e); if ($null -ne $r) { $r.Dispose(); 'opened' } elseif ($e -eq 87) { 'gone' } elseif ($e -eq $pinErr) { 'denied' } else { 'other' } } catch { 'other' } }.GetNewClosure()
                 if ($null -eq $pinH) { return [pscustomobject]@{ state = $(if ($pinErr -eq 87) { 'gone' } else { 'refused' }); win32Error = $pinErr; probe = $null; reopen = $reopen; handle = $null } }
                 $ft = [int64]0
                 $ftErr = 0
@@ -5345,8 +5358,8 @@ function Open-AttrCudaProcessBaselinePins {
                 # r7 fix 2 (adversary A2 on cebea179): the creation-time read is a second native read after the open, so the bound is read again first; spent: no read starts and the record
                 # is 'unverified' with its handle (registered as emitted and disposed by the caller), and the set is then refused 'deadline-exceeded'
                 if (& $pinBudgetSpent) { return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $reopen; handle = $pinH } }
-                try { $ftOk = [AttrCudaWin32.ProcessPinNative2]::CreationFileTime($pinH, [ref]$ft, [ref]$ftErr) } catch { $ftOk = $false }
-                $probe = { try { $w = [AttrCudaWin32.ProcessPinNative2]::Probe($pinH); if ($w -eq 0x102) { 'alive' } elseif ($w -eq 0) { 'exited' } else { 'unreadable' } } catch { 'unreadable' } }.GetNewClosure()
+                try { $ftOk = [AttrCudaWin32.ProcessPinNative3]::CreationFileTime($pinH, [ref]$ft, [ref]$ftErr) } catch { $ftOk = $false }
+                $probe = { try { $w = [AttrCudaWin32.ProcessPinNative3]::Probe($pinH); if ($w -eq 0x102) { 'alive' } elseif ($w -eq 0) { 'exited' } else { 'unreadable' } } catch { 'unreadable' } }.GetNewClosure()
                 if (-not $ftOk) { return [pscustomobject]@{ state = 'unverified'; win32Error = [int]$ftErr; probe = $probe; reopen = $reopen; handle = $pinH } }
                 # microsecond granularity, the handle side normalised through the local-time round trip CIM's CreationDate takes; integer (decimal) division, so no 2^53 rounding
                 $handleUs = [int64][Math]::Floor([decimal][DateTime]::FromFileTimeUtc($ft).ToLocalTime().ToUniversalTime().Ticks / [decimal]10)
@@ -5430,8 +5443,12 @@ function Test-AttrCudaBaselinePin {
     # elevated not a boolean: 'refused-token-unknown'. Each is an unconfirmed survivor with that typed reason.
     # r2 pass 3 (adversary A1 on dcbfe1fe): cross-session evidence speaks only of the row's CURRENT occupant; it never shows the pid was held continuously, which the direct-parent rule needs (a
     # child whose parent number was recycled). -Continuity asks for that: a refused pid never proves it ('refused-no-continuity'); only a kernel pid or a pinned handle that probes alive does.
-    param([AllowNull()][object]$Pins, [int64]$ProcessId, [AllowNull()][object]$RowSessionId, [AllowNull()][object]$ChildSessionId, [switch]$Continuity)
+    # r8 (adversary A2 siblings on e3b0392f): -Spent is the caller's bound, read right before the probe or the reopen (both native reads), so the gap between the caller's own guard and the read
+    # starts nothing late: anything but one boolean $false (spent, a throw, $null, another type, two values) dispatches neither and is 'deadline-exceeded'. Not bound: unbounded, as before.
+    param([AllowNull()][object]$Pins, [int64]$ProcessId, [AllowNull()][object]$RowSessionId, [AllowNull()][object]$ChildSessionId, [switch]$Continuity, [scriptblock]$Spent)
     $no = { param([string]$Why) [pscustomobject]@{ proof = $false; reason = $Why } }
+    $spentBound = $PSBoundParameters.ContainsKey('Spent')
+    $spentNow = { if (-not $spentBound) { return $false }; if ($null -eq $Spent) { return $true }; $sr = @(try { & $Spent } catch { $true }); -not ($sr.Count -eq 1 -and $sr[0] -is [bool] -and -not $sr[0]) }
     try {
         if ($null -eq $Pins) { return (& $no 'no-pin') }
         $pp = $Pins.PSObject.Properties
@@ -5446,6 +5463,7 @@ function Test-AttrCudaBaselinePin {
         if ($state -eq 'pinned') {
             $probe = $(if ($null -ne $rp['probe']) { $rp['probe'].Value } else { $null })
             if (-not ($probe -is [scriptblock])) { return (& $no 'unreadable') }
+            if (& $spentNow) { return (& $no 'deadline-exceeded') }
             $read = @(try { & $probe } catch { 'unreadable' })
             $v = $(if ($read.Count -eq 1) { [string]$read[0] } else { 'unreadable' })
             if ($v -eq 'alive') { return [pscustomobject]@{ proof = $true; reason = 'pinned-alive' } }
@@ -5456,6 +5474,7 @@ function Test-AttrCudaBaselinePin {
             if ($Continuity) { return (& $no 'refused-no-continuity') }
             $reopen = $(if ($null -ne $rp['reopen']) { $rp['reopen'].Value } else { $null })
             if (-not ($reopen -is [scriptblock])) { return (& $no 'refused-other') }
+            if (& $spentNow) { return (& $no 'deadline-exceeded') }
             $read = @(try { & $reopen } catch { 'other' })
             $v = $(if ($read.Count -eq 1) { [string]$read[0] } else { 'other' })
             if ($v -eq 'opened') { return (& $no 'refused-now-open') }
@@ -5563,7 +5582,9 @@ function Get-AttrCudaProcessTreeSnapshot {
         # r7 (adversary A1 on 3ef5fb12): the pin proof is a native read, so with a bound it starts only while -BudgetMs is not spent (a spent bound is no proof: the row stays a member, and the
     # next budget check returns the typed unknown); a parent proof never starts after the row's own proof spent the bound. r7 fix 2 (adversary A1 on cebea179): the clock reading exactly
     # -BudgetMs is spent too (the read must be strictly under it; a NaN read or budget is spent as well)
-    $inBase = { param($BasePid, $BaseTicks, $BaseParent, $AsParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsBound) -or ((-not ($BudgetMs -ne 0 -and -not ((& $budgetElapsed) -lt $BudgetMs))) -and [bool](Test-AttrCudaBaselinePin -Pins $Pins -ProcessId ([int64]$BasePid) -RowSessionId $rowSession[[int64]$BasePid] -ChildSessionId $rootSession -Continuity:([bool]$AsParent)).proof)) }
+    # r8 (adversary A2 siblings on e3b0392f): the same bound ($snapSpent) is handed to the pin proof, which reads it again right before its probe or reopen
+    $snapSpent = { [bool]($BudgetMs -ne 0 -and -not ((& $budgetElapsed) -lt $BudgetMs)) }
+    $inBase = { param($BasePid, $BaseTicks, $BaseParent, $AsParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsBound) -or ((-not ($BudgetMs -ne 0 -and -not ((& $budgetElapsed) -lt $BudgetMs))) -and [bool](Test-AttrCudaBaselinePin -Pins $Pins -ProcessId ([int64]$BasePid) -RowSessionId $rowSession[[int64]$BasePid] -ChildSessionId $rootSession -Continuity:([bool]$AsParent) -Spent $snapSpent).proof)) }
         # (adversary A3 on 36c22ed2; pass 2 A1 on 9a98b537) the CIM query is dispatched only when what is LEFT of the budget (the budget less the time spent since the first statement) still holds its own
         # timeout: a budget under it (a grant read just before the bound, or time already spent in this call) starts no scan
         if ($BudgetMs -ne 0 -and -not $PSBoundParameters.ContainsKey('Processes') -and (($BudgetMs - (& $budgetElapsed)) -lt ($OperationTimeoutSec * 1000.0))) { return (& $unknown 'deadline-exceeded') }
@@ -5732,7 +5753,9 @@ function Wait-AttrCudaProcessTreeGone {
     # r7 (adversary A1 on 3ef5fb12): a pin proof is a native read (a refused pid's reopen, a pinned pid's probe), so the clock is read before EVERY one: once -WaitMs is spent no read starts, the
     # pid is recorded 'deadline-exceeded' in $pinFailed and counts as no proof (the row stays a survivor; the scan already ended past the bound, so nothing is confirmed)
     # r7 fix 2 (adversary A1 on cebea179): a clock that reads exactly -WaitMs has no allowance left, so the comparison is -ge (4000.0 -gt 4000 is false and admitted the read)
-    $pinProof = { param($ProofPid, $AsParent) if ((& $elapsedMs) -ge $WaitMs) { $pinFailed[[string][int64]$ProofPid] = 'deadline-exceeded'; return $false }; $pt = Test-AttrCudaBaselinePin -Pins $pinsRaw -ProcessId ([int64]$ProofPid) -RowSessionId $rowSession[[int64]$ProofPid] -ChildSessionId $childSession -Continuity:([bool]$AsParent); if (-not [bool]$pt.proof) { $pinFailed[[string][int64]$ProofPid] = [string]$pt.reason }; [bool]$pt.proof }
+    # r8 (adversary A2 siblings on e3b0392f): the same bound ($waitSpent) is handed to the pin proof, which reads it again right before its probe or reopen
+    $waitSpent = { [bool]((& $elapsedMs) -ge $WaitMs) }
+    $pinProof = { param($ProofPid, $AsParent) if ((& $elapsedMs) -ge $WaitMs) { $pinFailed[[string][int64]$ProofPid] = 'deadline-exceeded'; return $false }; $pt = Test-AttrCudaBaselinePin -Pins $pinsRaw -ProcessId ([int64]$ProofPid) -RowSessionId $rowSession[[int64]$ProofPid] -ChildSessionId $childSession -Continuity:([bool]$AsParent) -Spent $waitSpent; if (-not [bool]$pt.proof) { $pinFailed[[string][int64]$ProofPid] = [string]$pt.reason }; [bool]$pt.proof }
     $skewTicks = 20000000L
     try {
         $rootStamp = [int64]$Snapshot.rootCreationTicks

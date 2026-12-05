@@ -2650,12 +2650,26 @@ $script:VenueBoundedJobCompileScript = 'param($Source) if (-not (''MlvVenueBound
 # r2: the DualVenueRunner module whose Start-DvGitInJob creates the root suspended in its job. Taken by Initialize-VenueBoundedJobType only (never on a call's path); $null until then,
 # and a call with none uses the listing proof.
 $script:VenueDvRunner = $null
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r8 (adversary A3 on e3b0392f): a bounded call hands each background compile its -InTime check, read right before BeginInvoke (PowerShell.Create and AddScript
+# can finish after the call's allowance). Anything but one boolean $true dispatches nothing: the prepared runspace is disposed and the compile stays not started, so a later call in time starts
+# it. No -InTime (the warm-up a caller runs when it loads, never on a call's path): no bound, as before.
+function Test-VenueCompileInTime {
+    param([AllowNull()][scriptblock]$InTime, [bool]$Bound)
+    if (-not $Bound) { return $true }
+    if ($null -eq $InTime) { return $false }
+    $r = @(try { & $InTime } catch { $false })
+    ($r.Count -eq 1) -and ($r[0] -is [bool]) -and $r[0]
+}
 function Start-VenueBoundedJobCompile {
     # Non-blocking and idempotent: starts the background compile once per process (a start that throws turns the job off), and returns whether the type is loaded NOW.
+    param([scriptblock]$InTime)
+    $bound = $PSBoundParameters.ContainsKey('InTime')
     if ($script:VenueBoundedJobType -eq $false) { return $false }
     if ('MlvVenueBoundedJob' -as [type]) { return $true }
     if ($null -eq $script:VenueBoundedJobCompile) {
-        try { $ps = [PowerShell]::Create(); [void]$ps.AddScript($script:VenueBoundedJobCompileScript).AddArgument($script:VenueBoundedJobSource); $script:VenueBoundedJobCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } }
+        try { $ps = [PowerShell]::Create(); [void]$ps.AddScript($script:VenueBoundedJobCompileScript).AddArgument($script:VenueBoundedJobSource)
+            if (-not (Test-VenueCompileInTime -InTime $InTime -Bound $bound)) { $ps.Dispose(); return $false }
+            $script:VenueBoundedJobCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } }
         catch { $script:VenueBoundedJobType = $false; return $false }
     }
     return [bool]('MlvVenueBoundedJob' -as [type])
@@ -2677,13 +2691,18 @@ function Initialize-VenueBoundedJobType {
     Start-VenueBoundedJobCompile
 }
 # On a call's path: never imports and never waits; starts the compile if nothing has (a later call can use it), and is true only when the type is loaded and the runner module is held.
-function Test-VenueBoundedJobReady { (Start-VenueBoundedJobCompile) -and ($null -ne $script:VenueDvRunner) }
+function Test-VenueBoundedJobReady { param([scriptblock]$InTime) $(if ($PSBoundParameters.ContainsKey('InTime')) { Start-VenueBoundedJobCompile -InTime $InTime } else { Start-VenueBoundedJobCompile }) -and ($null -ne $script:VenueDvRunner) }
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4 (adversary A1 on b910eede): the baseline pins' native type, compiled the same way: on a background runspace, never on a call's path and never waited for
 # (Open-AttrCudaProcessBaselinePins under a bound refuses 'native-not-loaded' instead of compiling, so a cold first call has no pins: an unknown tree on the listing fallback, never a late one).
 $script:VenuePinNativeCompile = $null
 function Start-VenuePinNativeCompile {
-    if (-not $script:VenueProcessTreeHelpersLoaded -or $null -ne $script:VenuePinNativeCompile -or $null -ne ('AttrCudaWin32.ProcessPinNative2' -as [type])) { return }
-    try { $ps = [PowerShell]::Create(); [void]$ps.AddScript([string]${function:Initialize-AttrCudaProcessPinNative}); $script:VenuePinNativeCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } } catch { $script:VenuePinNativeCompile = $false }
+    # r8 (adversary A3 on e3b0392f): -InTime is read right before BeginInvoke (see Test-VenueCompileInTime); out of time, nothing is dispatched and a later call in time starts it
+    param([scriptblock]$InTime)
+    $bound = $PSBoundParameters.ContainsKey('InTime')
+    if (-not $script:VenueProcessTreeHelpersLoaded -or $null -ne $script:VenuePinNativeCompile -or $null -ne ('AttrCudaWin32.ProcessPinNative3' -as [type])) { return }
+    try { $ps = [PowerShell]::Create(); [void]$ps.AddScript([string]${function:Initialize-AttrCudaProcessPinNative})
+        if (-not (Test-VenueCompileInTime -InTime $InTime -Bound $bound)) { $ps.Dispose(); return }
+        $script:VenuePinNativeCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } } catch { $script:VenuePinNativeCompile = $false }
 }
 # Test seam (module-private, never exported): the job's confirmation. A test replaces it in the module's scope to make a job read as never empty (an injected unconfirmed kill).
 # Production: poll the job's active count every 25 ms until the job is empty, never past -BoundMs on -Clock (the call's one cleanup budget); $true only for such a read inside the bound.
@@ -2732,13 +2751,15 @@ function Invoke-VenueBoundedProcess {
     # a caller suspended between reading the allowance and the helper's first statement would otherwise hand over a figure that is already stale, and the helper's own stopwatch would read
     # the suspension as free time. Each helper decides at the moment of dispatch against this clock.
     $callMs = { $censusClock.Elapsed.TotalMilliseconds }.GetNewClosure()
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r8 (adversary A3 on e3b0392f): each background compile reads this, the call's ONE clock against its absolute bound, right before it dispatches
+    $callInTime = { [double](& $callMs) -lt $TimeoutSec * 1000.0 }.GetNewClosure()
     if ($script:VenueProcessTreeHelpersLoaded -and $TimeoutSec -ge 5 -and ($null -eq $script:VenueBaselineClock -or $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30)) {
         try { Close-AttrCudaProcessBaselinePins -Pins $script:VenueBaselinePins } catch { }
         $script:VenueBaselinePins = $null
         $script:VenueBaseline = $null
         try { $script:VenueBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec 1 -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } catch { $script:VenueBaseline = $null }
         # r4: non-blocking; a later call can use it. r7 (adversary A4 on cebea179): never started once the listing has used the whole allowance (that call starts nothing)
-        if ($censusClock.Elapsed.TotalMilliseconds -lt $TimeoutSec * 1000.0) { Start-VenuePinNativeCompile }
+        if ($censusClock.Elapsed.TotalMilliseconds -lt $TimeoutSec * 1000.0) { Start-VenuePinNativeCompile -InTime $callInTime }
         # EXPORT-KILL-BASELINE-HANDLE-PIN-1: the pins open right after the listing, before the root starts (no listing: a not-ok set, so the snapshot is the typed unknown)
         try { $script:VenueBaselinePins = Open-AttrCudaProcessBaselinePins -Baseline $script:VenueBaseline -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } catch { $script:VenueBaselinePins = $null }
         $script:VenueBaselineClock = [Diagnostics.Stopwatch]::StartNew()
@@ -2755,7 +2776,7 @@ function Invoke-VenueBoundedProcess {
     # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: whether the job proof is usable NOW (r1 fix 1, adversary A2: never waits for the compile, which runs on a background runspace; r2: never
     # imports the runner module either, Test-VenueBoundedJobReady)
     # r7 (adversary A4 on cebea179): the job compile is not started either once the allowance is spent (the refusal below starts nothing)
-    $jobReady = ($TimeoutSec -ge 5) -and ($censusClock.Elapsed.TotalMilliseconds -lt $TimeoutSec * 1000.0) -and (Test-VenueBoundedJobReady)
+    $jobReady = ($TimeoutSec -ge 5) -and ($censusClock.Elapsed.TotalMilliseconds -lt $TimeoutSec * 1000.0) -and (Test-VenueBoundedJobReady -InTime $callInTime)
     if ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0) { return [pscustomobject]@{ exit = $null; timedOut = $true; started = $false; killConfirmed = $false; stdout = ''; stderr = '' } }
     # r2 (adversary A1 on 5feffadf): the root is created SUSPENDED, put in its job, and only then resumed (Start-DvGitInJob), so every process of its tree is in the job from its first
     # instruction and the job proves the tree. No child created (Start-DvGitInJob's $null), no native type, or no job: Process.Start and the listing proof, as before. A child that was
