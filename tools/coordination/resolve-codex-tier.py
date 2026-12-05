@@ -133,7 +133,16 @@ def _client_version(data):
     # the machine (global and pinned), each rewriting it with the catalogue ITS version was offered,
     # so the receipt records it beside the model it chose.
     client_version = data.get("client_version")
-    return client_version if isinstance(client_version, str) else None
+    if not isinstance(client_version, str):
+        return None
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A8): json.load accepts a lone UTF-16 surrogate ("\ud800"), which
+    # both consumers' System.Text.Json GetString refuses, so the resolver's own success result was refused for an
+    # informational field. Text that is not strict UTF-8 is no client version: it is reported as null.
+    try:
+        client_version.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return client_version
 
 
 def resolve_with_meta(tier, cache_path, now=None):

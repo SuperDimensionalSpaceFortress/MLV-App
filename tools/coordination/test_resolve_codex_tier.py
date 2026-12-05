@@ -275,6 +275,18 @@ class ResolveCodexTierUnitTests(unittest.TestCase):
         cache.write_text(json.dumps(payload), encoding="utf-8")
         meta, _ = resolve_codex_tier.resolve_with_meta("sol", str(cache))
         self.assertIsNone(meta["clientVersion"], "a non-string client_version is recorded as unknown, never coerced")
+        # LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A8): a lone surrogate decodes from JSON but is not text either
+        # consumer can read (System.Text.Json GetString refuses it), so it is recorded as unknown too, in both
+        # the single-tier and the multi-tier result, and the printed result is strict UTF-8.
+        payload["client_version"] = "\ud800"
+        cache.write_text(json.dumps(payload), encoding="utf-8")  # ensure_ascii: written as the escape \ud800
+        meta, error = resolve_codex_tier.resolve_with_meta("sol", str(cache))
+        self.assertIsNone(error)
+        self.assertIsNone(meta["clientVersion"])
+        multi, _tier, error = resolve_codex_tier.resolve_tiers(["sol"], str(cache))
+        self.assertIsNone(error)
+        self.assertIsNone(multi["clientVersion"])
+        json.dumps(multi, ensure_ascii=False).encode("utf-8")
 
     def test_the_real_catalogue_shape_resolves_the_newest_listed_model_per_tier(self):
         # Shape lifted from the live ~/.codex/models_cache.json (2026-10-12): a 'hide' reserve

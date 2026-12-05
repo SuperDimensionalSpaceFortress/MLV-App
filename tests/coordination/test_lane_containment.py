@@ -3597,7 +3597,8 @@ def test_codex_resolver_result_the_lane_cannot_trust_fails_closed(fixture_tree, 
     assert q["resolvedModel"]=="unknown"
 
 
-_R3_STAMP = "2026-12-04T00:00:00.123456789Z"
+# r5 (r4 pass A9): the consumers now refuse a stamp more than 7 days old, so a success fixture is stamped now.
+_R3_STAMP = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + ".123456789Z"
 
 
 @pytest.mark.parametrize("out", [
@@ -3612,6 +3613,9 @@ _R3_STAMP = "2026-12-04T00:00:00.123456789Z"
     '{"ok":true,"tier":"luna","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s"}' % _R3_STAMP,
     '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":{"from":"luna"}}',
     '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"yesterday"}',
+    # r5 (r4 pass A9): a well-formed stamp the resolver itself refuses as stale (or as too far ahead)
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"1900-01-01T00:00:00Z"}',
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"9999-01-01T00:00:00Z"}',
     '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol"}',
     '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s","clientVersion":true}' % _R3_STAMP,
     # r4 pass A5: 'cache' is emitted only on failure; a success result carrying it (here an object) is refused
@@ -5004,7 +5008,7 @@ exit 99
 
 
 def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120, model="fake-model", extra_args=(),
-             cwd=None, work_files=None, pin_file=None, promoter=None, read_evidence=True, version=PIN_VERSION):
+             cwd=None, work_files=None, pin_file=None, promoter=None, read_evidence=True, version=PIN_VERSION, sandbox="elevated"):
     pin_root = tmp_path / "pin-root"; bin_dir = pin_root / PIN_VERSION / "node_modules" / ".bin"
     bin_dir.mkdir(parents=True)
     fake = tmp_path / "fake-codex.ps1"; fake.write_text(FAKE_CODEX_PS1, encoding="ascii")
@@ -5023,7 +5027,7 @@ def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120
                MLV_FAKE_CODEX_ORPHAN_PID=str(tmp_path / "orphan.pid"))
     cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(promoter or PROMOTER), "-Version", version,
            "-PinRoot", str(pin_root), "-PinFile", str(pin_file), "-WorkDir", str(work), "-EvidenceDir", str(ev),
-           "-WindowsSandbox", "elevated", "-ProbeTimeoutSec", str(probe_timeout)]
+           "-WindowsSandbox", sandbox, "-ProbeTimeoutSec", str(probe_timeout)]
     if model:
         cmd += ["-Model", model]
     cmd += list(extra_args)
@@ -5177,7 +5181,8 @@ def test_codex_pin_promoter_resolves_every_tier_in_one_bounded_catalogue_read(tm
     assert written["modelsFetchedAt"] == json.loads(cache.read_text(encoding="utf-8"))["fetched_at"]
 
 
-_NOW_STAMP = "2026-12-04T00:00:00.123456789Z"
+# r5 (r4 pass A9): stamped now, since a stamp more than 7 days old is refused by the promoter too.
+_NOW_STAMP = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + ".123456789Z"
 
 
 @pytest.mark.parametrize("out", [
@@ -5228,6 +5233,9 @@ def _promote_with_resolver_output(tmp_path, out, tiers="sol"):
     '{"ok":true,"tiers":[{"tier":"sol","resolvedModel":"gpt-6.2-sol","model":"gpt-5-sol"}],"fetchedAt":"%s"}' % _NOW_STAMP,
     # A3: a stamp the resolver can never emit, a non-string writer version
     '{"ok":true,"tiers":[%s],"fetchedAt":"yesterday"}' % _R3_SOL_ROW,
+    # r5 (r4 pass A9): a well-formed stamp the resolver itself refuses as stale (or as too far ahead)
+    '{"ok":true,"tiers":[%s],"fetchedAt":"1900-01-01T00:00:00Z"}' % _R3_SOL_ROW,
+    '{"ok":true,"tiers":[%s],"fetchedAt":"9999-01-01T00:00:00Z"}' % _R3_SOL_ROW,
     '{"ok":true,"tiers":[%s],"fetchedAt":"%s\\n"}' % (_R3_SOL_ROW, _NOW_STAMP),
     '{"ok":true,"tiers":[%s],"fetchedAt":"%s","clientVersion":true}' % (_R3_SOL_ROW, _NOW_STAMP),
     # r4 pass A5: 'cache' is emitted only on failure; a success result carrying it (here an object) is refused
@@ -5542,6 +5550,40 @@ def test_codex_pin_promoter_refuses_when_its_final_evidence_cannot_be_written(tm
     assert "final evidence write failed" in log and str(pin) in log, log
 
 
+def test_codex_pin_promoter_refuses_an_evidence_dir_that_already_holds_a_promotion(tmp_path):
+    # r5 (r4 pass A1): two promotions sharing an evidence dir (the same UTC second, or one -EvidenceDir): the later
+    # one's PUBLISHING write replaced the evidence a completed promotion's published pin names. promotion.json is
+    # now claimed for one run (CreateNew): a dir that already holds one is refused, exit 16, that file untouched.
+    ev_dir = tmp_path / "evidence"; ev_dir.mkdir()
+    earlier = ev_dir / "promotion.json"; earlier.write_text('{"result":"PROMOTED by an earlier run"}', encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", read_evidence=False)
+    assert code == 16, log
+    assert "cannot claim" in log, log
+    assert earlier.read_text(encoding="utf-8") == '{"result":"PROMOTED by an earlier run"}'
+    assert not pin.exists()
+
+
+def test_codex_pin_promoter_never_writes_evidence_through_a_link_to_the_pin(tmp_path):
+    # r5 (r4 pass A2): evidence\promotion.json as an NTFS hard link to the live pin passed the containment checks
+    # (the two directories differ), and the PUBLISHING write truncated the shared file, replacing the active pin
+    # with a promotion receipt before the move. Such a name is refused at the claim; the pin is untouched.
+    old_pin = tmp_path / "codex-pin.json"; old_pin.write_text('{"version":"old"}', encoding="utf-8")
+    ev_dir = tmp_path / "evidence"; ev_dir.mkdir()
+    os.link(old_pin, ev_dir / "promotion.json")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=old_pin, read_evidence=False)
+    assert code == 16, log
+    assert old_pin.read_text(encoding="utf-8") == '{"version":"old"}'
+
+
+def test_codex_pin_promoter_refuses_a_sandbox_spelling_the_launcher_refuses(tmp_path):
+    # r5 (r4 pass A10): ValidateSet compares by culture and ignores U+00AD, so 'elev<SHY>ated' bound, was probed
+    # and stored in the pin, which Invoke-Lane then refuses ordinally. The promoter refuses it, exit 2, first.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", sandbox="elev­ated", read_evidence=False)
+    assert code == 2, log
+    assert "-WindowsSandbox must be exactly" in log, log
+    assert not pin.exists()
+
+
 def test_codex_pin_promoter_success_evidence_says_promoted_after_publication(tmp_path):
     # r5 control for the two tests above: an unobstructed promotion ends with PROMOTED / exitCode 0 on disk.
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny")
@@ -5670,6 +5712,29 @@ def test_codex_lane_resolver_result_must_drain_inside_the_resolver_deadline(fixt
     assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or ""), (q.get("failure"), r.stdout, r.stderr)
     assert "timed out" in q["failure"], q["failure"]
     assert q["resolvedModel"] == "unknown"
+
+
+def test_codex_lane_resolver_timeout_stops_the_resolvers_whole_tree(fixture_tree):
+    # r5 (r4 pass A19): when the resolver had exited and only its grandchild held the pipes, the drain timeout
+    # threw with no tree kill (Kill(true) needs a live parent), so the grandchild outlived the lane. The resolver
+    # now runs in its own kill-on-close job: the grandchild is gone when the lane fails, and the lane is not held.
+    needle = "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000"
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=lambda text: text.replace(needle, "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 6000"))
+    pid_file = fixture_tree["root"] / "grandchild.pid"
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text(
+        "import subprocess, sys, time\n"
+        "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdout=sys.stdout, stderr=sys.stderr, close_fds=False)\n"
+        "open(%r, 'w').write(str(g.pid))\n"
+        "time.sleep(1)\n" % str(pid_file), encoding="utf-8")
+    started = time.monotonic()
+    r = run_lane(cmd, env, timeout=140)
+    elapsed = time.monotonic() - started
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "timed out" in (q["failure"] or ""), (q.get("failure"), r.stdout, r.stderr)
+    pid = pid_file.read_text(encoding="ascii").strip()
+    listed = subprocess.run(["tasklist", "/FI", "PID eq " + pid, "/NH"], capture_output=True, text=True).stdout
+    assert (" " + pid + " ") not in listed, listed
+    assert elapsed < 40, elapsed
 
 
 def test_claude_lane_receipt_carries_a_null_codex_exe(fixture_tree):

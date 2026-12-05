@@ -341,6 +341,24 @@ function Test-CodexFetchedAtStamp([string]$Text) {
     $year = [int]$Text.Substring(0, 4); $month = [int]$Text.Substring(5, 2); $day = [int]$Text.Substring(8, 2)
     return ($year -ge 1 -and $day -le [DateTime]::DaysInMonth($year, $month))
 }
+# r5 (r4 pass A9): a success result's stamp must also be FRESH by the resolver's own rule (resolve-codex-tier.py
+# MAX_CACHE_AGE_DAYS = 7, MAX_CLOCK_SKEW = 1 day), so a forged or replayed success naming a stale catalogue is
+# refused here as well. Whole seconds (the fraction is dropped, which can only make a stamp look older). Call only
+# on a stamp Test-CodexFetchedAtStamp accepted. Identical text in both consumers.
+function Test-CodexFetchedAtFresh([string]$Text) {
+    $offset = [TimeSpan]::Zero
+    $sign = $Text[$Text.Length - 6]
+    if ($sign -ceq '+' -or $sign -ceq '-') {
+        $offset = [TimeSpan]::new([int]$Text.Substring($Text.Length - 5, 2), [int]$Text.Substring($Text.Length - 2, 2), 0)
+        if ($sign -ceq '-') { $offset = $offset.Negate() }
+    }
+    try {
+        $utc = [DateTime]::new([int]$Text.Substring(0, 4), [int]$Text.Substring(5, 2), [int]$Text.Substring(8, 2),
+            [int]$Text.Substring(11, 2), [int]$Text.Substring(14, 2), [int]$Text.Substring(17, 2), [DateTimeKind]::Utc).Subtract($offset)
+    } catch { return $false }
+    $age = [DateTime]::UtcNow - $utc
+    return ($age -le [TimeSpan]::FromDays(7) -and $age -ge [TimeSpan]::FromDays(-1))
+}
 
 # LANE-MODEL-CURRENCY-1: resolves a codex-engine lane's TIER (e.g. 'sol') to the current
 # highest-version slug via resolve-codex-tier.py, which reads live from
@@ -357,7 +375,11 @@ function Resolve-CodexModelTier {
     param(
         [Parameter(Mandatory = $true)][string]$Tier,
         [Parameter(Mandatory = $true)][string]$PythonExe,
-        [Parameter(Mandatory = $true)][int]$TimeoutMs
+        # r5 (r4 pass A6): the LANE's clock and the point on it where the resolver's time ends (the caller passes
+        # min(now + 30 s, the lane's -TimeoutSec)). A millisecond count computed by the caller went stale if the
+        # launcher was descheduled before this call, and a fresh stopwatch here then started past the lane deadline.
+        [Parameter(Mandatory = $true)][System.Diagnostics.Stopwatch]$Clock,
+        [Parameter(Mandatory = $true)][double]$DeadlineMs
     )
     $resolverArgs = @($RESOLVE_CODEX_TIER_SCRIPT, '--tier', $Tier)
     if ($env:MLV_CODEX_MODELS_CACHE) { $resolverArgs += @('--cache', $env:MLV_CODEX_MODELS_CACHE) }
@@ -365,11 +387,17 @@ function Resolve-CodexModelTier {
     # catalogue) held the lane far past -TimeoutSec. ONE deadline, counted from before Process.Start (the A4
     # rule): on expiry the resolver's tree is killed and the lane fails typed. stdout is the result; stderr is
     # kept only for the error text, so a warning on stderr can no longer corrupt the JSON.
+    # r5 (r4 pass A5): every check reads the clock's full precision and refuses AT the deadline (-ge), so a
+    # completion 0.4 ms past it is never truncated back onto it and accepted.
+    $TimeoutMs = [math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds)
     if ($TimeoutMs -le 0) {
         throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out (no lane budget left to start it)"
     }
-    $resolverClock = [System.Diagnostics.Stopwatch]::StartNew()
     $resolverProc = $null
+    # r5 (r4 pass A19): the resolver runs in its own kill-on-close job, so a grandchild that outlives it (and holds
+    # its pipes) is stopped on every exit from this function, timeout or not, instead of leaking past the lane.
+    $resolverJob = [IntPtr]::Zero
+    try {
     try {
         $resolverPsi = [System.Diagnostics.ProcessStartInfo]::new($PythonExe)
         foreach ($resolverArg in $resolverArgs) { [void]$resolverPsi.ArgumentList.Add($resolverArg) }
@@ -380,30 +408,38 @@ function Resolve-CodexModelTier {
         $resolverPsi.RedirectStandardError = $true
         $resolverPsi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
         $resolverPsi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+        $resolverJob = [MlvLaneJob]::CreateKillOnClose()
         $resolverProc = [System.Diagnostics.Process]::Start($resolverPsi)
+        [MlvLaneJob]::AssignOrThrow($resolverJob, $resolverProc.Handle)
         $resolverStdout = $resolverProc.StandardOutput.ReadToEndAsync()
         $resolverStderr = $resolverProc.StandardError.ReadToEndAsync()
         $resolverProc.StandardInput.Close()
-        $resolverLeftMs = [int][math]::Max(0, $TimeoutMs - $resolverClock.ElapsedMilliseconds)
+        $resolverLeftMs = [int][math]::Ceiling([math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds))
         $resolverExited = $resolverLeftMs -gt 0 -and $resolverProc.WaitForExit($resolverLeftMs)
-        if ($resolverExited -and $resolverClock.ElapsedMilliseconds -gt $TimeoutMs) { $resolverExited = $false }
+        if ($resolverExited -and $Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) { $resolverExited = $false }
     } catch {
         if ($null -ne $resolverProc) { try { $resolverProc.Kill($true) } catch { } }
         throw "codex-tier-resolution-failed: interpreter invocation threw for tier '$Tier': $($_.Exception.Message)"
     }
     if (-not $resolverExited) {
-        try { $resolverProc.Kill($true) } catch { }
-        [void]$resolverProc.WaitForExit(5000)
-        throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out after $([math]::Round($TimeoutMs / 1000.0, 1)) s"
+        $resolverKillNote = ''
+        try { [MlvLaneJob]::TerminateOrThrow($resolverJob) } catch { $resolverKillNote = "; job kill failed: $($_.Exception.Message)" }
+        throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out after $([math]::Round($TimeoutMs / 1000.0, 1)) s$resolverKillNote"
     }
     # A grandchild holding the pipes must not turn the bounded wait into an unbounded drain. r5 (r4 pass A1): the
     # drain gets only what is LEFT of the one deadline, never a fresh allowance, and a result that completes after
     # the deadline is refused like a late exit: a usable result must arrive before the deadline.
     $resolverDrained = $false
-    $resolverDrainMs = [int][math]::Max(0, $TimeoutMs - $resolverClock.ElapsedMilliseconds)
+    $resolverDrainMs = [int][math]::Ceiling([math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds))
     try { $resolverDrained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($resolverStdout, $resolverStderr), $resolverDrainMs) } catch { $resolverDrained = $false }
-    if (-not $resolverDrained -or $resolverClock.ElapsedMilliseconds -gt $TimeoutMs) {
-        throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out draining its output after $([math]::Round($TimeoutMs / 1000.0, 1)) s (a child held the pipes)"
+    if (-not $resolverDrained -or $Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) {
+        $resolverKillNote = ''
+        try { [MlvLaneJob]::TerminateOrThrow($resolverJob) } catch { $resolverKillNote = "; job kill failed: $($_.Exception.Message)" }
+        throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out draining its output after $([math]::Round($TimeoutMs / 1000.0, 1)) s (a child held the pipes)$resolverKillNote"
+    }
+    } finally {
+        # Kill-on-close: whatever the resolver left running ends with this handle.
+        if ($resolverJob -ne [IntPtr]::Zero) { [void][MlvLaneJob]::CloseHandle($resolverJob) }
     }
     $resolverExit = $resolverProc.ExitCode
     $resolverOutputText = [string]$resolverStdout.Result
@@ -500,6 +536,9 @@ function Resolve-CodexModelTier {
     }
     if (-not (Test-CodexFetchedAtStamp $stjText['fetchedAt'])) {
         throw "codex-tier-resolution-failed: tier '$Tier' produced a fetchedAt that is not an RFC 3339 catalogue stamp"
+    }
+    if (-not (Test-CodexFetchedAtFresh $stjText['fetchedAt'])) {
+        throw "codex-tier-resolution-failed: tier '$Tier' produced a fetchedAt more than 7 days old or more than 1 day ahead"
     }
     return [pscustomobject]@{
         Model         = $stjModel
@@ -691,7 +730,8 @@ function Get-CodexCliVersion {
         $vDrainMs = [int][math]::Max(0, $TimeoutMs - $vSw.ElapsedMilliseconds)
         $vDrained = $false
         try { $vDrained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($vOut, $vErr), $vDrainMs) } catch { $vDrained = $false }
-        if (-not $vDrained -or $vSw.ElapsedMilliseconds -gt $TimeoutMs) { return $null }
+        # r5 (r4 pass A5): full precision and refused AT the deadline, so a 0.4 ms overrun is not truncated onto it.
+        if (-not $vDrained -or $vSw.Elapsed.TotalMilliseconds -ge $TimeoutMs) { return $null }
         if ($vProc.ExitCode -ne 0) { return $null }
         if ($vOut.Result -match '(?m)^codex-cli\s+(\S+)\s*$') { return $Matches[1] }
         return $null
@@ -2844,9 +2884,9 @@ if ($cfg.engine -eq 'claude') {
             throw "codex-tier-resolution-failed: no Python interpreter resolved ($($PYTHON_EXE_RESOLUTION.Source)) to resolve tier '$($cfg.tier)'."
         }
         # r4 (r2b pass 3 A11): bounded by what is left of this lane's -TimeoutSec, and never more than 30 s.
-        $resolverBudgetMs = [int][math]::Max(0.0, [math]::Min([double]$CODEX_TIER_RESOLVER_TIMEOUT_MS,
-            [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds)))
-        $tierResolution = Resolve-CodexModelTier -Tier $cfg.tier -PythonExe $PYTHON_EXE -TimeoutMs $resolverBudgetMs
+        # r5 (r4 pass A6): the deadline is a point on the lane's own clock, read again inside the call.
+        $resolverDeadlineMs = [math]::Min($sw.Elapsed.TotalMilliseconds + [double]$CODEX_TIER_RESOLVER_TIMEOUT_MS, $TimeoutSec * 1000.0)
+        $tierResolution = Resolve-CodexModelTier -Tier $cfg.tier -PythonExe $PYTHON_EXE -Clock $sw -DeadlineMs $resolverDeadlineMs
         $CodexModelsFetchedAt = $tierResolution.FetchedAt
         $CodexModelsClientVersion = $tierResolution.ClientVersion
         $tierResolution.Model
@@ -2902,7 +2942,10 @@ if ($cfg.engine -eq 'claude') {
     $codexLaunch = Resolve-CodexShimLaunch -Exe $exe
     $mcpServers = 'default'; $mcpDisabledServers = @(); $mcpArgs = @()
     if ($sandbox -eq 'read-only') {
-        $mcpListTimeoutMs = [int][math]::Min(60000.0, [math]::Max(1.0, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
+        # r5 (r4 pass A6 sibling): no budget is manufactured from a spent lane; zero or less is the typed launch-budget timeout.
+        $mcpListLeftMs = ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds
+        if ($mcpListLeftMs -lt 1.0) { throw [TimeoutException]::new('launch-budget-exhausted') }
+        $mcpListTimeoutMs = [int][math]::Min(60000.0, [math]::Floor($mcpListLeftMs))
         $mcpDisable = Get-CodexMcpDisableArgs -CodexLaunch $codexLaunch -WorkDir $WorkDir -TimeoutMs $mcpListTimeoutMs
         $mcpServers = 'disabled'; $mcpDisabledServers = @($mcpDisable.Servers); $mcpArgs = @($mcpDisable.Args)
     }

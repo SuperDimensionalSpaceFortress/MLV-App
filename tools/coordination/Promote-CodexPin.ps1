@@ -89,6 +89,11 @@ Set-StrictMode -Version Latest
 # ValidateSet matches case-insensitively; the pin carries the canonical lower-case spelling,
 # which is the only one Invoke-Lane.ps1 accepts.
 $WindowsSandbox = $WindowsSandbox.ToLowerInvariant()
+# r5 (r4 pass A10): ValidateSet compares by culture, which ignores U+00AD, so 'elev<SHY>ated' bound and was
+# forwarded and stored; Invoke-Lane refuses it ordinally. The same ordinal check here, before any probe.
+if (-not (@('auto', 'elevated', 'unelevated') | Where-Object { [string]::Equals($_, $WindowsSandbox, [System.StringComparison]::Ordinal) })) {
+    Write-Host "[promote-codex-pin] REFUSED exit 2 -- -WindowsSandbox must be exactly auto, elevated or unelevated"; exit 2
+}
 
 # Same rule as Invoke-Lane.ps1 ($CODEX_PIN_EXE_RELATIVE / $CODEX_PIN_VERSION_PATTERN); the
 # containment tests pin both literals in both files.
@@ -107,6 +112,24 @@ function Test-CodexFetchedAtStamp([string]$Text) {
     if ($Text -cnotmatch $CODEX_FETCHED_AT_PATTERN) { return $false }
     $year = [int]$Text.Substring(0, 4); $month = [int]$Text.Substring(5, 2); $day = [int]$Text.Substring(8, 2)
     return ($year -ge 1 -and $day -le [DateTime]::DaysInMonth($year, $month))
+}
+# r5 (r4 pass A9): a success result's stamp must also be FRESH by the resolver's own rule (resolve-codex-tier.py
+# MAX_CACHE_AGE_DAYS = 7, MAX_CLOCK_SKEW = 1 day), so a forged or replayed success naming a stale catalogue is
+# refused here as well. Whole seconds (the fraction is dropped, which can only make a stamp look older). Call only
+# on a stamp Test-CodexFetchedAtStamp accepted. Identical text in both consumers.
+function Test-CodexFetchedAtFresh([string]$Text) {
+    $offset = [TimeSpan]::Zero
+    $sign = $Text[$Text.Length - 6]
+    if ($sign -ceq '+' -or $sign -ceq '-') {
+        $offset = [TimeSpan]::new([int]$Text.Substring($Text.Length - 5, 2), [int]$Text.Substring($Text.Length - 2, 2), 0)
+        if ($sign -ceq '-') { $offset = $offset.Negate() }
+    }
+    try {
+        $utc = [DateTime]::new([int]$Text.Substring(0, 4), [int]$Text.Substring(5, 2), [int]$Text.Substring(8, 2),
+            [int]$Text.Substring(11, 2), [int]$Text.Substring(14, 2), [int]$Text.Substring(17, 2), [DateTimeKind]::Utc).Subtract($offset)
+    } catch { return $false }
+    $age = [DateTime]::UtcNow - $utc
+    return ($age -le [TimeSpan]::FromDays(7) -and $age -ge [TimeSpan]::FromDays(-1))
 }
 # codex-exec-health.ps1 classification rule (hub tool, CODEX-KEY-EXEC-PREFLIGHT-1).
 $EXEC_OK_PATTERN = '(?m)^[ \t]*(?:succeeded in \d+ms|exited (?!-1 in 0ms)-?\d+ in \d+ms)'
@@ -169,7 +192,9 @@ function Invoke-Bounded {
     if (-not $timedOut) { try { $p.StandardInput.Close() } catch { } }
     $leftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
     if (-not $timedOut) { $timedOut = -not ($leftMs -gt 0 -and $p.WaitForExit($leftMs)) }
-    if (-not $timedOut -and $sw.ElapsedMilliseconds -gt $deadlineMs) { $timedOut = $true }
+    # r5 (r4 pass A5): full precision and refused AT the deadline; ElapsedMilliseconds truncated 1000.4 ms to 1000,
+    # which a greater-than check then accepted.
+    if (-not $timedOut -and $sw.Elapsed.TotalMilliseconds -ge $deadlineMs) { $timedOut = $true }
     # r5 (r4 pass A1, :175): a child that exited in time has not yet ANSWERED in time. Its output drain gets only
     # what is left of the same deadline (the cleanup budget below is for a killed or late child, never a fresh
     # allowance for a result), so output a grandchild held open past the deadline is timedOut, no exit code.
@@ -177,7 +202,7 @@ function Invoke-Bounded {
         $answerLeftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
         $answered = $false
         try { $answered = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $answerLeftMs) } catch { $answered = $true }
-        if (-not $answered -or $sw.ElapsedMilliseconds -gt $deadlineMs) { $timedOut = $true }
+        if (-not $answered -or $sw.Elapsed.TotalMilliseconds -ge $deadlineMs) { $timedOut = $true }
     }
     $killError = $null
     if ($timedOut -and -not $p.HasExited) { try { $p.Kill($true) } catch { $killError = $_.Exception.Message } }
@@ -230,12 +255,18 @@ function Add-Step([string]$Name, [string]$Outcome, $Run = $null, [hashtable]$Ext
 # on $false; r4 (A7): nothing is written before the evidence dir passed its checks ($evidence.evidenceDir set).
 function Write-Evidence {
     if (-not $evidence.Contains('evidenceDir') -or -not $evidence.evidenceDir) { return $false }
+    # r5 (r4 pass A3/A2): written to a temp file beside it and MOVED over promotion.json, never truncated in place,
+    # so a write that fails part way leaves the previous document whole (the message that names it stays true),
+    # and a promotion.json that is a hard link to another file is replaced as a name, never written through.
+    $evidenceFile = Join-Path $evidence.evidenceDir 'promotion.json'
+    $evidenceTemp = "$evidenceFile.tmp$PID"
     try {
         $evidence.endedUtc = [DateTime]::UtcNow.ToString('o')
-        [System.IO.File]::WriteAllText((Join-Path $evidence.evidenceDir 'promotion.json'),
-            ($evidence | ConvertTo-Json -Depth 8), [System.Text.UTF8Encoding]::new($false))
+        [System.IO.File]::WriteAllText($evidenceTemp, ($evidence | ConvertTo-Json -Depth 8), [System.Text.UTF8Encoding]::new($false))
+        [System.IO.File]::Move($evidenceTemp, $evidenceFile, $true)
         return $true
     } catch {
+        Remove-Item -LiteralPath $evidenceTemp -Force -ErrorAction SilentlyContinue
         Write-Host "[promote-codex-pin] evidence write failed: $($_.Exception.Message)"
         return $false
     }
@@ -320,6 +351,14 @@ while ($probeDir) {
 Remove-Item -LiteralPath $guardPath -Force -ErrorAction SilentlyContinue
 if ($pinInEvidence) {
     Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is inside -EvidenceDir '$EvidenceDir' through another spelling of it ('$probeDir'); the evidence would overwrite it"; exit 2
+}
+# r5 (r4 pass A1/A2): promotion.json belongs to ONE run. It is claimed here with CreateNew, so an evidence dir that
+# already holds one (a concurrent or earlier promotion's evidence, which a later write would replace under that
+# run's published pin, or a hard link to the pin itself) is refused before anything is written there.
+$claimPath = Join-Path $EvidenceDir 'promotion.json'
+try { [System.IO.File]::Open($claimPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None).Dispose() }
+catch {
+    Write-Host "[promote-codex-pin] REFUSED exit 16 -- evidence write failed: cannot claim '$claimPath' for this run (another promotion's evidence or a link already holds that name): $($_.Exception.Message); no pin written"; exit 16
 }
 $evidence.evidenceDir = $EvidenceDir
 
@@ -522,6 +561,7 @@ if ($Model) {
                 if (-not $root.ContainsKey('tiers') -or $root['tiers'].ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { throw 'tiers is not a JSON array' }
                 $stampText = Get-StrictText $root 'fetchedAt'
                 if ($null -eq $stampText -or -not (Test-CodexFetchedAtStamp $stampText)) { throw 'fetchedAt is not an RFC 3339 catalogue stamp' }
+                if (-not (Test-CodexFetchedAtFresh $stampText)) { throw 'fetchedAt is more than 7 days old or more than 1 day ahead' }
                 [void](Get-StrictText $root 'clientVersion' -AllowNull)
                 $modelsFetchedAt = $stampText
                 foreach ($entry in $root['tiers'].EnumerateArray()) {
