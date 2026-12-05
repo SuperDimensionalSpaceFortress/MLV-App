@@ -690,7 +690,11 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertTrue(aside.exists(), "the fixture never replaced the spec\n" + r.stdout + r.stderr)
                 self.assertEqual(aside.read_bytes(), before, "a chain-log append wrote into the JUDGED file (the identity the planning read went through)\n" + r.stdout + r.stderr)
                 self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr, r.stdout + r.stderr)
-                self.assertIn("CHAIN_RESULT=", r.stdout)
+                # r4 pass 7 A4: the judged identity is compared IN the census, so this is refused BEFORE CHAIN_START (a usage refusal, exit 2, no probe), not late
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("whose bytes were judged", r.stderr)
+                self.assertNotIn("CHAIN_START", chainlog.read_text(encoding="utf-8", errors="replace") + aside.read_text(encoding="utf-8", errors="replace"))
+                self.assertEqual(self.quiet_calls(), [])
 
     def test_r3_adv_a1_read_plan_spec_hands_back_the_identity_of_its_read(self) -> None:
         """r3 A1 sibling sweep: every plan route keeps the identity Read-PlanSpec returns (the -LegSet route reads $eRead.identity, the -LegSpec route $specRead.identity), so
@@ -768,7 +772,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIsNotNone(m, "the wait has no slice")
         self.assertLessEqual(int(m.group(1)), 100)
         wait_for = bound[bound.index("public bool WaitFor("):]
-        self.assertRegex(wait_for, r"while \(true\) \{\s*int left = LeftMs\(\);\s*if \(left <= 0\) \{ return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
+        self.assertRegex(wait_for, r"while \(true\) \{\s*int left = expired \? 0 : LeftMs\(\);\s*if \(left <= 0\) \{ expired = true; return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
         self.assertEqual(native.count(".WaitFor(t)"), 2, "both native passes (the read and the census) wait through WaitFor")
 
     def test_r2_p2_a6_the_census_checks_its_bound_before_every_metadata_call_and_matches_by_key(self) -> None:
@@ -792,14 +796,75 @@ class VenueChainRunnerTests(unittest.TestCase):
         native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
         for bare in ("Directory.EnumerateFiles(", ".CopyTo(", "SearchOption.AllDirectories"):
             self.assertNotIn(bare, native, f"an unguarded {bare} remains")
-        self.assertRegex(native, r"Guarded<T>\(Func<IEnumerable<T>> open, Bound cutoff, string why\) \{\s*cutoff\.Check\(why\);\s*using \(IEnumerator<T> en = open\(\)\.GetEnumerator\(\)\) \{\s*"
+        self.assertRegex(native, r"Guarded<T>\(Func<IEnumerable<T>> open, Bound cutoff, string why, bool skipGone\) \{\s*cutoff\.Check\(why\);[\s\S]{0,300}?"
                                  r"while \(true\) \{\s*cutoff\.Check\(why\);\s*if \(!en\.MoveNext\(\)\)")
-        self.assertIn("fse.ShouldRecursePredicate = (ref FileSystemEntry en) => { cutoff.Check(why); return true; };", native)
         self.assertIn("AttributesToSkip = 0, IgnoreInaccessible = false", native)
         self.assertRegex(native, r"while \(true\) \{\s*b\.Check\([^)]*\);\s*int n = fs\.Read\(buf, 0, buf\.Length\);")
         collect = native[native.index("public static int CollectWithin("):]
         self.assertEqual(collect.count("FilesUnder(e, cutoff, why)") + collect.count("FilesUnder(d, cutoff, why)"), 2)
-        self.assertIn("Guarded<string>(() => Directory.EnumerateFileSystemEntries(top), cutoff, why)", collect)
+        self.assertIn("Guarded<string>(() => Directory.EnumerateFileSystemEntries(top), cutoff, why, false)", collect)
+
+    def test_r4_p7_a3_a11_one_folder_per_guarded_listing_and_a_sticky_bound(self) -> None:
+        """adversary pass 7 (2d0811a0) A3: the built-in recursion ran its recurse predicate at ENQUEUE time, then dequeued and queried the next folder inside one MoveNext after
+        the bound; the reader queried the handle's identity after an open that returned late. A11: WaitFor gave up without marking the bound, so a wall clock stepped back
+        before the worker's next Check let it start a read its caller had already timed out. Structural rows (neither interleaving can be scheduled from a test): the walk is
+        our own stack, one TopDirectoryOnly listing per folder through Guarded; no built-in recursion remains; the reader checks before HandleKey; the bound is sticky."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        for bare in ("RecurseSubdirectories = true", "FileSystemEnumerable<", "ShouldRecursePredicate"):
+            self.assertNotIn(bare, native)
+        walk = native[native.index("static IEnumerable<string> FilesUnder("):native.index("public static int CollectWithin(")]
+        self.assertIn("RecurseSubdirectories = false", walk)
+        self.assertRegex(walk, r"while \(dirs\.Count > 0\) \{[\s\S]*Guarded<FileSystemInfo>\(\(\) => new DirectoryInfo\(dir\)\.EnumerateFileSystemInfos\(\"\*\", one\), cutoff, why, skipGone\)")
+        self.assertRegex(native, r"new FileStream\(path, FileMode\.Open, FileAccess\.Read, FileShare\.Read\)\) \{\s*b\.Check\([^)]*\);\s*string key = HandleKey\(")
+        bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
+        self.assertIn("volatile bool expired;", bound)
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\)\) \{ expired = true; return true; \}")
+        self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
+
+    def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
+        """r4 (pass 7 A3 fix) behaviour: the per-folder walk still finds a spec linked five folders down (a subfolder that vanishes before its descent is skipped by
+        Guarded's skipGone, pinned structurally above; that race cannot be scheduled from here)."""
+        spec = self.case / "spec-p7a3.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        deep = self.case / "deep-p7a3"
+        leaf = deep / "1" / "2" / "3" / "4" / "5"
+        leaf.mkdir(parents=True)
+        os.link(spec, leaf / "y.bin")
+        res = self.preflight(f"Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputDeepDirs @('{deep}') -BoundSec 30 | Select-Object state, reason | ConvertTo-Json -Compress")
+        self.assertEqual(res["state"], "REFUSED", res)
+        self.assertIn("y.bin", res["reason"])
+
+    def test_r4_p7_a1_a_nan_generator_arg_is_refused(self) -> None:
+        """adversary pass 7 (2d0811a0) A1: generatorArgs "NaN" casts to a NaN double and both range comparisons are false, so it passed the r4 table while the generator's binder
+        refuses it after venue admission. The check is now written as "inside", so NaN (and +/-Infinity) is outside."""
+        for member in ("cpuQuiescenceThresholdPercent", "cudaLaunchTimingMinMs"):
+            for v in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(member=member, value=v):
+                    self.assertNotEqual(self.spec_refusal({**VALID_SPEC, "generatorArgs": {member: v}})["code"], "")
+
+    def test_r4_p7_a4_a_judged_identity_replaced_before_the_census_is_refused_in_the_pass(self) -> None:
+        """adversary pass 7 (2d0811a0) A4 (blocker): the census compared outputs with the identities at the spec paths NOW; the judged identity was merged only after it
+        returned OK. A spec renamed aside and replaced by identical bytes on a new identity, with RunDir\\gate.log a hard link to the ORIGINAL (judged) file, passed, and the
+        probe appended into the judged bytes. -JudgedKeys joins the comparison, so it is REFUSED before CHAIN_START; the chain passes every planned identity."""
+        spec = self.case / "spec-p7a4.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rd = self.case / "rd-p7a4"
+        rd.mkdir()
+        judged = self.preflight(f"(Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30).identity | ConvertTo-Json -Compress")
+        aside = self.case / "spec-p7a4.aside.json"
+        spec.rename(aside)
+        spec.write_bytes(aside.read_bytes())
+        os.link(aside, rd / "gate.log")
+        res = self.preflight(f"Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputTopDirs @('{rd}') -OutputTopPatterns @('^gate\\.log\\z') -BoundSec 30 "
+                             f"-JudgedKeys @('{judged}') -JudgedPaths @('{spec}') | Select-Object state, reason, specKeys | ConvertTo-Json -Compress")
+        self.assertEqual(res["state"], "REFUSED", res)
+        self.assertIn("gate.log", res["reason"])
+        self.assertIn("whose bytes were judged", res["reason"])
+        res = self.preflight(f"Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 30 -JudgedKeys @('{judged}', '') | Select-Object state, specKeys | ConvertTo-Json -Compress")
+        self.assertEqual(res["state"], "OK")
+        self.assertIn(judged, res["specKeys"])
+        self.assertIn("-JudgedKeys @($plan | ForEach-Object { [string]$_.specIdentity })", RUNNER.read_text(encoding="utf-8"))
 
     def test_r4_p6_a7_the_guarded_walk_still_finds_every_file_under_a_deep_folder(self) -> None:
         """r4 (A7 fix) behaviour: the guarded recursive walk lists what Directory.EnumerateFiles(AllDirectories) listed -- a spec hard-linked three folders down, under a

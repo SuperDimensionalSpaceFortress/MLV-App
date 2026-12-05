@@ -57,6 +57,7 @@ public static class VenueLegSpecNative {
             if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }
             b.Check("the bound passed before the read started");
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                b.Check("the open answered after the bound");   // r4 pass 7 A3: an open that returned late starts no identity query
                 string key = HandleKey(fs.SafeFileHandle, path);
                 MemoryStream ms = new MemoryStream();
                 // r4 (adversary pass 6 A7): CopyTo could issue further reads after the bound; the bound is checked before EVERY buffer read
@@ -82,8 +83,15 @@ public static class VenueLegSpecNative {
     sealed class Bound {
         readonly System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
         readonly long capMs; readonly long notAfter;
+        // r4 pass 7 A11 (and A3's "the worker keeps running"): STICKY. Once either end is seen passed, or the caller gave up waiting (WaitFor false), every later Over() and
+        // Check() in the worker is over too, so a wall clock stepped back afterwards can never let the worker start a read or a census step its caller already timed out.
+        volatile bool expired;
         public Bound(int timeoutMs, long notAfterTicks) { capMs = timeoutMs; notAfter = notAfterTicks; }
-        public bool Over() { return sw.ElapsedMilliseconds >= capMs || Past(notAfter); }
+        public bool Over() {
+            if (expired) { return true; }
+            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter)) { expired = true; return true; }
+            return false;
+        }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
         public int LeftMs() {
             long left = capMs - sw.ElapsedMilliseconds;
@@ -96,8 +104,8 @@ public static class VenueLegSpecNative {
         const int WaitSliceMs = 50;
         public bool WaitFor(System.Threading.Tasks.Task t) {
             while (true) {
-                int left = LeftMs();
-                if (left <= 0) { return false; }
+                int left = expired ? 0 : LeftMs();
+                if (left <= 0) { expired = true; return false; }
                 if (t.Wait(Math.Min(left, WaitSliceMs))) { return true; }
             }
         }
@@ -121,9 +129,13 @@ public static class VenueLegSpecNative {
     }
     // r4 (adversary pass 6 A7): a lazy listing does its I/O inside MoveNext, and constructing it already opens the folder, so a check in the loop BODY let one more listing step
     // start after the bound. Guarded checks the bound before the listing is opened and before EVERY advance, so no listing step starts after it.
-    static IEnumerable<T> Guarded<T>(Func<IEnumerable<T>> open, Bound cutoff, string why) {
+    // skipGone: a folder that vanished before it was opened yields nothing (a subfolder listed, then removed before its descent), never a FAILED pass.
+    static IEnumerable<T> Guarded<T>(Func<IEnumerable<T>> open, Bound cutoff, string why, bool skipGone) {
         cutoff.Check(why);
-        using (IEnumerator<T> en = open().GetEnumerator()) {
+        IEnumerator<T> en = null;
+        try { en = open().GetEnumerator(); } catch (Exception e) { if (!(skipGone && Gone(e))) { throw; } }
+        if (en == null) { yield break; }
+        using (en) {
             while (true) {
                 cutoff.Check(why);
                 if (!en.MoveNext()) { yield break; }
@@ -132,15 +144,20 @@ public static class VenueLegSpecNative {
         }
     }
     // Every file under root, recursively (as Directory.EnumerateFiles(root, "*", AllDirectories) listed them: no attribute skipped, a junction followed, a subfolder that vanished
-    // between its listing and its descent skipped, an unreadable one an error), but ONE advance can no longer walk a run of folders: the bound is checked before every descent.
+    // between its listing and its descent skipped, an unreadable one an error). r4 pass 7 A3: the walk is OURS, one folder per listing, so every folder is opened only after a
+    // bound check (the built-in recursion dequeued and queried the next folder inside one MoveNext, after its recurse predicate had run at enqueue time).
     static IEnumerable<string> FilesUnder(string root, Bound cutoff, string why) {
-        return Guarded<string>(() => {
-            FileSystemEnumerable<string> fse = new FileSystemEnumerable<string>(root, (ref FileSystemEntry en) => en.ToSpecifiedFullPath(),
-                new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0, IgnoreInaccessible = false });
-            fse.ShouldIncludePredicate = (ref FileSystemEntry en) => !en.IsDirectory;
-            fse.ShouldRecursePredicate = (ref FileSystemEntry en) => { cutoff.Check(why); return true; };
-            return fse;
-        }, cutoff, why);
+        EnumerationOptions one = new EnumerationOptions { RecurseSubdirectories = false, AttributesToSkip = 0, IgnoreInaccessible = false, MatchType = MatchType.Win32 };
+        Stack<string> dirs = new Stack<string>();
+        dirs.Push(root);
+        bool isRoot = true;
+        while (dirs.Count > 0) {
+            string dir = dirs.Pop();
+            bool skipGone = !isRoot; isRoot = false;
+            foreach (FileSystemInfo fi in Guarded<FileSystemInfo>(() => new DirectoryInfo(dir).EnumerateFileSystemInfos("*", one), cutoff, why, skipGone)) {
+                if ((fi.Attributes & FileAttributes.Directory) != 0) { dirs.Push(fi.FullName); } else { yield return fi.FullName; }
+            }
+        }
     }
     // r2 adversary A1 (r1 pass 3 A3): a chain-owned write opens the file FIRST, then compares the OPEN handle's identity with the judged specs' identities, and only then writes
     // (append, or truncate-and-write). A name that became a link to a spec after the census is refused on the handle it would write through: no byte of the spec changes.
@@ -211,7 +228,7 @@ public static class VenueLegSpecNative {
                 cutoff.Check(why);
                 if (!DirPresent(topDirs[i])) { continue; }
                 string top = topDirs[i];
-                foreach (string e in Guarded<string>(() => Directory.EnumerateFileSystemEntries(top), cutoff, why)) {
+                foreach (string e in Guarded<string>(() => Directory.EnumerateFileSystemEntries(top), cutoff, why, false)) {
                     cutoff.Check(why);
                     if (!Regex.IsMatch(Path.GetFileName(e), topPatterns[i], RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) { continue; }
                     if (DirPresent(e)) { foreach (string f in FilesUnder(e, cutoff, why)) { AddOutput(op, ok, f, cutoff); } }
@@ -355,7 +372,8 @@ function Get-VenueLegSpecRefusal {
                     if ($member -ceq 'playbackRenderLookaheadFrames' -and (($spec.legType -ceq 'look') -or -not ($ga.PSObject.Properties['forceLookAssist'] -and [bool]$ga.forceLookAssist))) { continue }
                     $r = $script:VenuePlaybackGeneratorArgRanges[$member]
                     $v = $(if ($r[1] -ceq 'int') { [int]$p.Value } else { [double]$p.Value })
-                    if ($v -lt $r[2] -or $v -gt $r[3]) {
+                    # r4 pass 7 A1: written as "inside", so NaN (a "NaN" string casts to it, and both comparisons are false) is outside, as the generator's binder reads it
+                    if (-not ($v -ge $r[2] -and $v -le $r[3])) {
                         throw "GENERATOR_ARG_OUT_OF_RANGE generatorArgs.$member $v is outside $($r[2])..$($r[3]), the -$($r[0]) range the playback job generator accepts"
                     }
                 }
@@ -376,9 +394,12 @@ function Get-VenueChainOutputRefusal {
     -OutputFiles: files the chain writes or deletes by name (absent ones are skipped). -OutputTopDirs + -OutputTopPatterns: folders whose matching leaf names the chain writes;
     -OutputTopPatterns[i] is the ONE regex of -OutputTopDirs[i] (r2 adversary pass 2 A1), and a matching entry that is a directory counts with every file under it (pass 2 A2).
     -OutputDeepDirs: folders everything under which the chain (or a probe it starts) writes.
+    -JudgedKeys (+ -JudgedPaths, the same order, for the message): the file identities whose bytes were JUDGED (Read-VenueLegSpecBytesWithin's identity). r4 pass 7 A4: they are
+    compared with the outputs IN this pass, beside the identities the census reads at the spec paths now, so a spec renamed aside and replaced between the judging read and the
+    census is refused before CHAIN_START when an output is the judged file, never only checked later. specKeys holds both.
     #>
     param([Parameter(Mandatory)][string[]]$SpecPaths, [string[]]$OutputFiles = @(), [string[]]$OutputTopDirs = @(), [string[]]$OutputTopPatterns = @(), [string[]]$OutputDeepDirs = @(),
-          [Parameter(Mandatory)][double]$BoundSec, $NotAfterUtc = $null)
+          [Parameter(Mandatory)][double]$BoundSec, $NotAfterUtc = $null, [string[]]$JudgedKeys = @(), [string[]]$JudgedPaths = @())
     Initialize-VenueLegSpecNative
     $full = { param($List) @($List | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath([string]$_) }) }
     # (assigned INSIDE the try: `$x = try { <one-element array> }` would unroll it to its one string)
@@ -395,16 +416,24 @@ function Get-VenueChainOutputRefusal {
     if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s" } }
     if ($rc -eq 1) { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec or a chain output could not be located ($($err -replace '\s+', ' ')), so a spec cannot be told apart from what the chain writes" } }
     # (r2 adversary pass 2 A6: one keyed lookup per output, never a specs x outputs scan after the bounded pass)
+    $names = [System.Collections.Generic.List[string]]::new(); $keys = [System.Collections.Generic.List[string]]::new()
+    for ($i = 0; $i -lt $specs.Count; $i++) { $names.Add($specs[$i]); $keys.Add([string]$sk[$i]) }
+    # r4 pass 7 A4: the judged identities join the comparison itself (an empty one -- a spec not judged -- names nothing)
+    $jk = @($JudgedKeys); $jp = @($JudgedPaths)
+    for ($i = 0; $i -lt $jk.Count; $i++) {
+        if ([string]::IsNullOrEmpty([string]$jk[$i])) { continue }
+        $names.Add($(if ($i -lt $jp.Count -and $jp[$i]) { "$([string]$jp[$i]) (the file whose bytes were judged)" } else { '(a judged leg spec)' })); $keys.Add([string]$jk[$i])
+    }
     $specByKey = [System.Collections.Generic.Dictionary[string, int]]::new([StringComparer]::Ordinal)
-    for ($i = 0; $i -lt $specs.Count; $i++) { if (-not $specByKey.ContainsKey([string]$sk[$i])) { $specByKey[[string]$sk[$i]] = $i } }
+    for ($i = 0; $i -lt $keys.Count; $i++) { if (-not $specByKey.ContainsKey($keys[$i])) { $specByKey[$keys[$i]] = $i } }
     for ($j = 0; $j -lt @($op).Count; $j++) {
         $i = 0
         if ($specByKey.TryGetValue([string]$ok[$j], [ref]$i)) {
-            return [pscustomobject]@{ state = 'REFUSED'; reason = "the leg spec '$($specs[$i])' is the chain output '$($op[$j])' (the same file identity $($sk[$i])): the chain would write into, or delete, the judged bytes" }
+            return [pscustomobject]@{ state = 'REFUSED'; reason = "the leg spec '$($names[$i])' is the chain output '$($op[$j])' (the same file identity $($keys[$i])): the chain would write into, or delete, the judged bytes" }
         }
     }
     # r2 adversary A1: the specs' identities go back to the caller, which checks every later write of its own against them on the handle it writes through (Write-VenueChainOutput)
-    [pscustomobject]@{ state = 'OK'; reason = ''; specKeys = [string[]]@($sk) }
+    [pscustomobject]@{ state = 'OK'; reason = ''; specKeys = [string[]]@($keys | Sort-Object -Unique) }
 }
 
 function Write-VenueChainOutput {
