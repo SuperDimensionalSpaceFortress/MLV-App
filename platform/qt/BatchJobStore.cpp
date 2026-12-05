@@ -408,6 +408,17 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
             job->clipDone.insert( clip, qMax( job->clipDone.value( clip, 0 ), credit ) );
             refreshTotals( job );
         }
+        /* r10 (adversary 27cc02ae A2): a clip found complete says existing=N and no credit; its N frames are on disk,
+         * so it is settled at N at once (a stop or a save before its DONE keeps them). Its DONE skipped=N settles it
+         * at N again, never 2N: the clip has no credit to add. */
+        const qint64 existing = static_cast<qint64>( event.value( QStringLiteral("existing") ).toDouble( 0 ) );
+        if( event.value( QStringLiteral("state") ).toString() == QLatin1String("already_complete") && existing > 0 )
+        {
+            job->clipDone.insert( clip, existing );
+            job->clipTotal.insert( clip, existing );
+            job->clipSettled.insert( clip );
+            refreshTotals( job );
+        }
         return true;
     }
     const qint64 credit = job->clipCredit.value( clip, 0 );

@@ -118,6 +118,17 @@ void removeFolderKeepingLinks( const QString &folder )
     QDir().rmdir( folder );
 }
 
+/* r10 (adversary 27cc02ae A1): a job's files are jobs/<id>.json and jobs/<id>/ in the store. A link at jobs itself,
+ * at the job's folder or at its document puts them behind it, so a delete there would land outside the store. The
+ * store folder is the queue's own root (queue.json lives there) and is not asked. */
+bool jobFilesCrossALink( const QString &storeDirectory, const QString &id )
+{
+    const QDir store( storeDirectory );
+    for( const QString &part : { QStringLiteral("jobs"), QStringLiteral("jobs/%1").arg( id ), QStringLiteral("jobs/%1.json").arg( id ) } )
+        if( isLinkOrUnknown( store.filePath( part ) ) ) return true;
+    return false;
+}
+
 /* The CLI's own --export-format parser decides, so the queue and the child never disagree. */
 bool isRenderedFormat( const QString &format )
 {
@@ -341,11 +352,13 @@ void BatchManager::removeJob( const QString &id )
     if( m_pool.isRunning( id ) ) return; /* stop it first */
     const int index = m_store.indexOf( id );
     if( index < 0 ) return;
-    /* r8 (adversary 15437f24 A1): a job whose folder is a link stays listed, and its row says why */
+    /* r8 (adversary 15437f24 A1): a job whose folder is a link stays listed, and its row says why.
+     * r10 (adversary 27cc02ae A1): so does one whose jobs folder or document is a link. */
     const QString folder = QDir( m_store.directory() ).filePath( QStringLiteral("jobs/%1").arg( m_store.at( index ).job.id ) );
-    if( isLinkOrUnknown( folder ) )
+    if( jobFilesCrossALink( m_store.directory(), m_store.at( index ).job.id ) )
     {
-        m_store.find( id )->message = tr( "Not removed: %1 is a link or cannot be read. Remove the link, then the job." )
+        m_store.find( id )->message = tr( "Not removed: %1, its folder or its jobs folder is a link or cannot be read. "
+                                          "Remove the link, then the job." )
                                           .arg( QDir::toNativeSeparators( folder ) );
         persist();
         emit jobChanged( id );
@@ -379,10 +392,11 @@ void BatchManager::discardJobFiles( const QString &id )
     /* r5 A3 (adversary 09c50a6c A3): nor files another entry still names. jobs/a and jobs/A are one folder on
      * Windows, so an id still in use, ignoring case (a listed job, or an entry kept verbatim), keeps them. */
     if( m_store.idInUse( id ) ) return;
+    /* r8 (adversary 15437f24 A1): never through a link, at the job's folder or anywhere below it.
+     * r10 (adversary 27cc02ae A1): nor at jobs itself or the job document; then nothing is deleted. */
+    if( jobFilesCrossALink( m_store.directory(), id ) ) return;
     QFile::remove( m_store.jobFilePath( id ) );
-    /* r8 (adversary 15437f24 A1): never through a link, at the job's folder or anywhere below it */
-    const QString folder = QDir( m_store.directory() ).filePath( QStringLiteral("jobs/%1").arg( id ) );
-    if( !isLinkOrUnknown( folder ) ) removeFolderKeepingLinks( folder );
+    removeFolderKeepingLinks( QDir( m_store.directory() ).filePath( QStringLiteral("jobs/%1").arg( id ) ) );
 }
 
 void BatchManager::moveJob( const QString &id, int delta )
