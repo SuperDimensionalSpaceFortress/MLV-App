@@ -1834,6 +1834,27 @@ TEST( PlaybackAvSyncPolicy, R5P13A1_ASupersededResyncBooksNothingAtTheSeeksAncho
               "the consumer says whether it applies the A/V resync" );
 }
 
+/* R5P14A1 (r5 fix iteration 2, adversary pass 14 A1 on bc01160e): the consumer applies an AudioBehind resync at 1100 ms (anchor 60)
+ * and posts its ticket, but the held sink's re-open fails: the ticket settles NotLanded. That resync never happened, so it books no
+ * rate limit: a genuine AudioBehind at 1300 ms (frame 75, 400 ms ahead) must resync. A resync is booked when its OWN ticket lands
+ * (MainWindow's settle, Controller::bookLandedResync). */
+TEST( PlaybackAvSyncPolicy, R5P14A1_AResyncWhoseTicketFailedBooksNothing )
+{
+    const double fps = 25.0;
+    const Eligibility e = allEligible();
+    Controller c;
+    c.anchor( 50, 1000.0 );
+    const Decision asked = c.onPresent( e, 60, 60.0, 1100.0, fps );
+    AV_CHECK( asked.action == Action::ResyncAudio && asked.cause == Cause::AudioBehind, "asked: drift=" + fmt( asked.driftMs ) );
+    c.anchor( 60, 1100.0, true );   // applied by the consumer; its ticket then settles NotLanded (never booked)
+    const Decision genuine = c.onPresent( e, 75, 75.0, 1300.0, fps );
+    AV_CHECK( genuine.action == Action::ResyncAudio && genuine.cause == Cause::AudioBehind,
+              "the failed resync was booked: action=" + std::string( playback_av_sync::actionName( genuine.action ) ) );
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( settle.contains( QStringLiteral( "m_avSync.bookLandedResync(" ) ), "booked where its ticket lands" );
+}
+
 /* R5P11A2 (r5, adversary pass 11 A2 on 489c5da4): the tick's catch-up is measured from where the tick's OWN request lands, since
  * MainWindow adds it on top of that request (withCatchUp). The adversary's input: 25 fps, anchor frame 100 at 1000 ms, landed lag
  * 60 ms, picture at 100, tick at 1500 ms with a 12.5-frame request: the audio is at 4440 ms (frame 111), behind where the request
