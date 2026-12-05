@@ -260,7 +260,11 @@ TEST(PlaybackAudioStartEngine, AStopPostedDuringTheReopenWinsTheHandover)
 TEST(PlaybackAudioStartEngine, AStopPostedAfterTheLatencyReadStillWinsTheHandover)
 {
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A4 on 2e678116): the stop lands while the engine reads the sink's
-    // latency, after the reopen: the session is asked as the last step before the gate opens
+    // latency, after the reopen: the session is asked as the last step before the gate opens.
+    // r2 (deliberate re-pin, adversary pass 4 A7 on 50f4cb3f): the latency and the handover time are read INSIDE the commit,
+    // after its session check (the gate open is timed after every sink read). A stop landing during those reads is
+    // ordered after the handover (SessionStamp::invalidate waits for the commit; its queued silence follows): handed
+    // over. A stop before the commit still wins (the reopen row above, and the stale case below).
     struct StopDuringLatencyRead : public SimulatedSink
     {
         bool *current = nullptr;
@@ -278,7 +282,14 @@ TEST(PlaybackAudioStartEngine, AStopPostedAfterTheLatencyReadStillWinsTheHandove
     sink.advance(1000.0);
     sink.current = &current;   // armed only for the sync's own latency read
     const StartReport report = engine.sync(48, sink.clock, [&]() { return current; });
-    ASSERT_EQ(std::string("stale"), std::string(report.sink));
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_FALSE(current);     // the stop landed during the commit's reads: it follows the handover
+    engine.stop();
+    ASSERT_FALSE(engine.isPlaying());
+    // a stop already in when the commit starts wins: nothing is handed over
+    const StartReport stale = engine.sync(60, sink.clock, [&]() { return current; });
+    ASSERT_EQ(std::string("stale"), std::string(stale.sink));
+    ASSERT_FALSE(stale.handedOver);
     ASSERT_FALSE(engine.isPlaying());
 }
 
@@ -487,4 +498,74 @@ TEST(PlaybackAudioStartEngine, R2A6_TheReportCarriesWhenTheContentIsAudibleAndWh
     ASSERT_TRUE(report.outLatencyMs > 0.0);
     ASSERT_NEAR(report.handoverMs + report.outLatencyMs, report.audibleFromMs, 1e-9);
     ASSERT_NEAR(1000.0, report.contentEndMs, 1e-9);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary pass 4 A6 on 50f4cb3f: the held sink is suspended; its resume leaves the device
+// in error. The engine checks the sink again after the resume and re-opens it, never handing the content to a failed sink.
+TEST(PlaybackAudioStartEngine, R2P4A6_AResumeThatLeavesTheSinkInErrorReopensBeforeTheHandover)
+{
+    struct ResumeFails : public SimulatedSink
+    {
+        bool armed = false;
+        void resume() override
+        {
+            SimulatedSink::resume();
+            if( armed ) unhealthy = "error";
+        }
+        bool open( double primeMs ) override
+        {
+            unhealthy = nullptr;
+            return SimulatedSink::open( primeMs );
+        }
+    };
+    ResumeFails sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);   // playedOffsetMs reads the video timeline at kFps
+    engine.prepare();
+    sink.advance(2000.0);
+    engine.holdExpired();
+    ASSERT_TRUE(engine.isSuspended());
+    sink.armed = true;
+    const double presentMs = sink.clock;
+    const StartReport report = engine.sync(48, presentMs);
+    ASSERT_EQ(std::string("reopen"), std::string(report.mode));
+    ASSERT_EQ(std::string("error"), std::string(report.health));
+    ASSERT_EQ(std::string("opened"), std::string(report.sink));
+    ASSERT_EQ(2, sink.opens);
+    ASSERT_TRUE(report.handedOver);
+    sink.advance(500.0);
+    ASSERT_TRUE(std::fabs(playedOffsetMs(sink, 48, presentMs)) <= 45.0);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2, adversary pass 4 A7 on 50f4cb3f: the worker is descheduled for 200 ms while it reads the
+// output latency. The handover time is taken at the gate open (after every sink read), so the content, the reported
+// handover and the audible window all describe the real open.
+TEST(PlaybackAudioStartEngine, R2P4A7_TheHandoverTimeIsTheGateOpenAfterEverySinkRead)
+{
+    struct SlowLatencyRead : public SimulatedSink
+    {
+        bool armed = false;
+        double processedMs() override
+        {
+            if( armed )
+            {
+                armed = false;
+                advance( 200.0 );
+            }
+            return SimulatedSink::processedMs();
+        }
+    };
+    SlowLatencyRead sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);   // playedOffsetMs reads the video timeline at kFps
+    engine.prepare();
+    sink.advance(1000.0);
+    const double presentMs = sink.clock;
+    sink.armed = true;
+    const StartReport report = engine.sync(100, presentMs);
+    ASSERT_TRUE(report.handedOver);
+    ASSERT_NEAR(sink.clock, report.handoverMs, 1e-9);
+    ASSERT_NEAR(report.handoverMs + report.outLatencyMs, report.audibleFromMs, 1e-9);
+    sink.advance(500.0);
+    ASSERT_TRUE(std::fabs(playedOffsetMs(sink, 100, presentMs)) <= 45.0);
 }

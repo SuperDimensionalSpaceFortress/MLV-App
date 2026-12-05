@@ -939,7 +939,7 @@ TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
     // A6: the worker re-checks its session right before the handover, so a stop posted during a slow reopen wins
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
     // (re-pinned in r2: A3 on 2a06342c makes the check and the gate open one step)
-    AV_CHECK( audio.contains( QStringLiteral( "m_pEngine->syncCommit( frame, presentWallMs, [this, session]( auto &&handOver )" ) ), "A6 session at handover" );
+    AV_CHECK( audio.contains( QStringLiteral( "m_pEngine->syncCommit( frame, presentWallMs, [this, session, ticket]( auto &&handOver )" ) ), "A6 session at handover" );
 }
 
 /* R14 (adversary A1 on 2e678116): a stall longer than kMaxCatchUpMs. The catch-up is capped at 2 s and the guard
@@ -1051,10 +1051,11 @@ TEST( PlaybackAvSyncPolicy, R18_ThePresentDriftIsReadAtThePaint )
     // superseded before its paint: never measured
     AV_CHECK( !s.atHandOff( 105, true, 1300.0, &at ), "deferred 105" );
     AV_CHECK( !s.atPaint( 106, 1350.0, &at ), "a later serial's paint measured the superseded frame" );
-    // painted inside the present (a synchronous route), the finish entered 80 ms later: the paint stamp
+    // painted inside the present (a synchronous route: paintGL at 1400, its swap returning at 1480 = the hand-off end; the
+    // finish entry later still): the hand-off end, never the pre-swap paint report (adversary pass 4 A5 on 50f4cb3f)
     s.atPaint( 107, 1400.0, &at );
     at = -1.0;
-    AV_CHECK( s.atHandOff( 107, false, 1480.0, &at ) && at == 1400.0, "synchronous route stamp=" + fmt( at ) );
+    AV_CHECK( s.atHandOff( 107, false, 1480.0, &at ) && at == 1480.0, "synchronous route stamp=" + fmt( at ) );
     // no surface reports it (no serial): the end of the hand-off
     at = -1.0;
     AV_CHECK( s.atHandOff( 0, false, 1500.0, &at ) && at == 1500.0, "unreported stamp=" + fmt( at ) );
@@ -1108,6 +1109,64 @@ TEST( PlaybackAvSyncPolicy, R20_BoundedRequestAndNoQueuedCatchUpPastAnIneligible
     }
 }
 
+/* R22 (r2, adversary pass 4 A4 on 50f4cb3f): a catch-up never carries the timeline across the Loop seam (or past the cut's
+ * end). 25 fps, cut 1..25 (the seam at 24), anchor frame 20 at 1000 ms, the tick at 1180 ms from 22 with a one-frame
+ * request: the audio is at 24.5, but only the room to the seam (24 - 22 - 1 = 1 frame) may be added; with no room, none. */
+TEST( PlaybackAvSyncPolicy, R22_ACatchUpNeverCrossesTheLoopSeam )
+{
+    const double fps = 25.0;
+    {
+        Controller c;
+        c.anchor( 20, 1000.0 );
+        const Decision d = c.onTick( allEligible(), 22.0, 1180.0, fps, 24.0 - 22.0 - 1.0 );
+        const double frames = c.takeCatchUpFrames();
+        AV_CHECK( frames < 1.0, "the catch-up crossed the seam: frames=" + fmt( frames ) + " action=" + playback_av_sync::actionName( d.action ) );
+        AV_CHECK( 22.0 + 1.0 + frames < 24.0, "landing " + fmt( 22.0 + 1.0 + frames ) + " reaches the seam" );
+    }
+    {
+        Controller c;
+        c.anchor( 20, 1000.0 );
+        AV_CHECK( c.onTick( allEligible(), 23.0, 1180.0, fps, 0.0 ).action == Action::None, "no room to the seam: no catch-up" );
+        AV_CHECK( c.takeCatchUpFrames() == 0.0, "queued with no room" );
+        AV_CHECK( c.ineffectiveCount() == 0, "a catch-up the seam refused was counted" );
+    }
+    {
+        Controller c;   // far from the seam: unchanged
+        c.anchor( 20, 1000.0 );
+        AV_CHECK( c.onTick( allEligible(), 22.0, 1180.0, fps, 100.0 ).action == Action::CatchUpVideo, "far from the seam" );
+        AV_CHECK( std::fabs( c.takeCatchUpFrames() - 2.5 ) < 1e-9, "the full catch-up far from the seam" );
+    }
+}
+
+/* R23 (r2, adversary pass 4 A1, A3, A5, A6 on 50f4cb3f): the wiring. */
+TEST( PlaybackAvSyncPolicy, R23_Pass4WiringClosures )
+{
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
+    // A1: a handover's outcome is recorded inside the same commit as the gate open, so a stop (whose invalidate waits for
+    // the commit) or the smoke end never reads it pending; the forget keeps a still-pending ticket awaited
+    AV_CHECK( audio.contains( QStringLiteral( "handOver();\n            noteSyncHandedOver( ticket );" ) ), "A1 outcome inside the commit" );
+    const QString forget = bodyBetween( source, QStringLiteral( "void MainWindow::forgetAppliedPlaybackAudioSync( void )" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( !forget.contains( QStringLiteral( "m_avSyncResyncAwaitTickets.clear();" ) ), "A1 the forget drops pending tickets" );
+    // A3: a tick whose start the frame-range fold corrected is sync-pending (its anchor is gone; the correction re-syncs)
+    const QString handling = bodyBetween( source, QStringLiteral( "void MainWindow::playbackHandling(int timeDiff)" ),
+                                          QStringLiteral( "void MainWindow::showPerformanceProfilingDialog( void )" ) );
+    AV_CHECK( handling.contains( QStringLiteral( "if( avSyncStartCorrected ) avSyncTickEligibility.syncPending = true;" ) ), "A3 corrected start" );
+    // A4: the tick passes the room to the Loop seam
+    AV_CHECK( handling.contains( QStringLiteral( "playback_frame_range::dropFrameLoopWrapAt( ui->spinBoxCutOut->value(), playbackConformActive() ) - dropFrameStart - avSyncRequestFrames" ) ),
+              "A4 seam room" );
+    // A5: a deferred paint is measured once its paint event returned (after the GL swap / the backing-store flush), and
+    // only while that frame is still the newest one handed over
+    const QString painted = bodyBetween( source, QStringLiteral( "void MainWindow::noteAvSyncPainted( uint64_t serial )" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( painted.contains( QStringLiteral( "QTimer::singleShot( 0, this," ) ), "A5 after the paint event" );
+    AV_CHECK( painted.contains( QStringLiteral( "if( m_lastDisplayedPlaybackSerial != serial ) return;" ) ), "A5 still the shown frame" );
+    // A6: a sink that failed while playing is no clock
+    const QString eligibility = bodyBetween( source, QStringLiteral( "playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )" ),
+                                             QStringLiteral( "\n}\n" ) );
+    AV_CHECK( eligibility.contains( QStringLiteral( "if( m_pAudioPlayback->sinkFailed() ) e.audioStarted = false;" ) ), "A6 sink failure" );
+    AV_CHECK( audio.contains( QStringLiteral( "m_sinkFailed.store( true );" ) ), "A6 the sink's error is published" );
+}
+
 /* R21 (r2): the MainWindow / AudioPlayback wiring that closes A1, A2, A3, A5 and A6 on 2a06342c. */
 TEST( PlaybackAvSyncPolicy, R21_R2WiringClosures )
 {
@@ -1119,7 +1178,7 @@ TEST( PlaybackAvSyncPolicy, R21_R2WiringClosures )
     AV_CHECK( !audio.contains( QStringLiteral( "m_pEngine->isPlaying() && m_session.isCurrent( session ) ) m_syncLandedTicket.store" ) ),
               "A1 the isPlaying() predicate is gone" );
     // A3: the session check and the gate open are one step
-    AV_CHECK( audio.contains( QStringLiteral( "m_session.runIfCurrent( session, handOver )" ) ), "A3 atomic session check" );
+    AV_CHECK( audio.contains( QStringLiteral( "return m_session.runIfCurrent( session, [&]()" ) ), "A3 atomic session check" );
     // A2: booked by its own ticket, at the present, at the forget and at the smoke end
     AV_CHECK( !source.contains( QStringLiteral( "lastLandedSyncTicket() >= m_avSyncResyncAwaitTicket" ) ), "A2 the >= check is gone" );
     const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
@@ -1128,9 +1187,8 @@ TEST( PlaybackAvSyncPolicy, R21_R2WiringClosures )
     AV_CHECK( settle.contains( QStringLiteral( "stillPending.push_back( ticket );" ) ), "A2 a pending ticket stays awaited" );
     AV_CHECK( source.count( QStringLiteral( "settleAvSyncResyncAwait();" ) ) >= 4, "A2 settled at the present, the consumer, the forget and the smoke end" );
     const QString forget = bodyBetween( source, QStringLiteral( "void MainWindow::forgetAppliedPlaybackAudioSync( void )" ), QStringLiteral( "\n}\n" ) );
-    AV_CHECK( forget.indexOf( QStringLiteral( "settleAvSyncResyncAwait();" ) ) >= 0
-              && forget.indexOf( QStringLiteral( "settleAvSyncResyncAwait();" ) ) < forget.indexOf( QStringLiteral( "m_avSyncResyncAwaitTickets.clear();" ) ),
-              "A2 settled before the forget" );
+    // (pass 4 A1 on 50f4cb3f: the forget settles and keeps a still-pending ticket awaited; R23)
+    AV_CHECK( forget.indexOf( QStringLiteral( "settleAvSyncResyncAwait();" ) ) >= 0, "A2 settled at the forget" );
     const int smokeAt = source.indexOf( QStringLiteral( "\"playback_smoke.av_sync enabled=%1" ) );
     const int smokeSettle = source.lastIndexOf( QStringLiteral( "settleAvSyncResyncAwait();" ), smokeAt );
     AV_CHECK( smokeAt > 0 && smokeSettle > 0 && smokeAt - smokeSettle < 400, "A2 settled right before the smoke line" );

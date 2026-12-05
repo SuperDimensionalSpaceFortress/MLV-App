@@ -65,6 +65,8 @@ inline constexpr double kStallGapFloorMs = 150.0;
 inline constexpr double kCatchUpLogIntervalMs = 1000.0;
 /*! r2 (adversary A4 on 2a06342c): at most one Ineffective audio resync per this interval. */
 inline constexpr double kIneffectiveResyncIntervalMs = 4000.0;
+/*! r2 (adversary pass 4 A4 on 50f4cb3f): a catch-up stops this far short of the Loop seam (the wrap fires AT it). */
+inline constexpr double kSeamMarginFrames = 1e-6;
 
 inline bool fpsUsable( double fps ) { return std::isfinite( fps ) && fps > 0.0; }
 
@@ -263,6 +265,7 @@ public:
         if( !std::isfinite( drift ) )
         {
             m_excursion = false;
+            m_pendingFrames = 0.0;   // r2 (advisory pass 4 A10): nor an unmeasurable one
             return d;
         }
         d.thresholdMs = t;
@@ -329,7 +332,8 @@ public:
      *  this tick moves from is floor( \a timelinePos ) (the ready frame about to be presented on the early advance, the
      *  frame on screen otherwise). Video late by T or more (or an open excursion still at T/2 or more): CatchUpVideo,
      *  the frames to where the audio is now, queued for takeCatchUpFrames() in this same tick. */
-    Decision onTick( const Eligibility &e, double timelinePos, double nowMs, double fps )
+    Decision onTick( const Eligibility &e, double timelinePos, double nowMs, double fps,
+                     double seamRoomFrames = std::numeric_limits<double>::infinity() )
     {
         Decision d;
         m_pendingFrames = 0.0;   // a request no tick took is never applied later
@@ -362,6 +366,11 @@ public:
         const double maxFrames = kMaxCatchUpMs * fps / 1000.0;
         if( !std::isfinite( frames ) || frames < 0.0 ) frames = 0.0;
         if( frames > maxFrames ) frames = maxFrames;
+        // r2 (adversary pass 4 A4 on 50f4cb3f): \a seamRoomFrames is how far this tick's own request leaves the timeline
+        // from the Loop seam (or the cut's end): a catch-up never crosses it. Only the request may wrap, and the wrap's
+        // audio resync then describes the new lap (a catch-up wrapping before the ready frame's present anchored the old one).
+        if( std::isnan( seamRoomFrames ) ) frames = 0.0;
+        else if( frames > seamRoomFrames - kSeamMarginFrames ) frames = seamRoomFrames - kSeamMarginFrames;
         if( !( frames > 0.0 ) ) return d;
         m_excursion = true;
         const bool qualityFlag = m_discontinuity == Cause::QualityChange;
@@ -543,16 +552,14 @@ public:
     bool atHandOff( std::uint64_t serial, bool paintPending, double handOffEndMs, double *stampMs )
     {
         m_deferredSerial = 0;
-        if( serial != 0 && m_paintedValid && serial == m_paintedSerial )
-        {
-            if( stampMs ) *stampMs = m_paintedMs;
-            return true;
-        }
-        if( serial != 0 && paintPending )
+        const bool alreadyPainted = serial != 0 && m_paintedValid && serial == m_paintedSerial;
+        if( serial != 0 && paintPending && !alreadyPainted )
         {
             m_deferredSerial = serial;
             return false;
         }
+        // painted inside the hand-off (a paint-per-submit GL window: paintGL, then its swap) or not reported at all: the
+        // end of the hand-off, which follows the swap (adversary pass 4 A5 on 50f4cb3f: the paint report precedes it)
         if( stampMs ) *stampMs = handOffEndMs;
         return true;
     }

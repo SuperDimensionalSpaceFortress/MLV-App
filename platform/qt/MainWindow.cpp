@@ -13740,9 +13740,17 @@ void MainWindow::playbackHandling(int timeDiff)
                 // present) and only while it is itself eligible (A2). The frames join the request INSIDE the pace guard's
                 // grant, so the guard stays the ceiling, bounded to the tick's request limit (A7). Never under conform.
                 const double avSyncRequestFrames = playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff );
+                // r2 (adversary pass 4 A3 on 50f4cb3f): a start the frame-range fold corrects (a cut moved under the playhead)
+                // is re-synced below, so the anchor no longer describes this timeline: the tick is sync-pending
+                const bool avSyncStartCorrected = !( dropFrameStart == m_newPosDropMode );   // dropFrameCorrectedStart moved it
+                playback_av_sync::Eligibility avSyncTickEligibility = playbackAvSyncEligibility();
+                if( avSyncStartCorrected ) avSyncTickEligibility.syncPending = true;
+                // r2 (adversary pass 4 A4 on 50f4cb3f): a catch-up never carries the timeline across the Loop seam (or past
+                // the cut's end); only this tick's own request may wrap, and the wrap's resync then describes the new lap
                 const playback_av_sync::Decision avSyncTick = m_avSync.onTick(
-                    playbackAvSyncEligibility(), dropFrameStart, paceNowMs,
-                    m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0 );
+                    avSyncTickEligibility, dropFrameStart, paceNowMs,
+                    m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0,
+                    playback_frame_range::dropFrameLoopWrapAt( ui->spinBoxCutOut->value(), playbackConformActive() ) - dropFrameStart - avSyncRequestFrames );
                 playback_frame_range::DropFrameTickResult dropFrameTick =   // r2: not const, for the paced hold's landing clamp
                     playback_frame_range::advanceDropFrameTick(
                         m_newPosDropMode,
@@ -21878,8 +21886,9 @@ void MainWindow::forgetAppliedPlaybackAudioSync( void )
     m_lastPlaybackAudioSyncTime = 0.0;
     m_avSync.clearAnchor();   // PLAYBACK-AV-SYNC-CONTINUOUS-1: the audio no longer runs from that anchor
     m_avSyncResyncRequested = false;
-    settleAvSyncResyncAwait();   // r2 (A2): a resync that already landed is booked before it is forgotten
-    m_avSyncResyncAwaitTickets.clear();
+    // r2 (A2; pass 4 A1 on 50f4cb3f): a resync that already landed is booked now; one still pending stays awaited (its
+    // outcome is recorded in the commit that opened the gate, so a stop's invalidate never leaves a handover unrecorded)
+    settleAvSyncResyncAwait();
     m_avSyncDeferredFrame = -1;   // r2 (A5): no check waits for a paint of a frame from that anchor
 }
 
@@ -21917,6 +21926,8 @@ playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )
             }
             else e.audioStarted = false;
         }
+        // pass 4 A6 (50f4cb3f): an output device that failed while playing is no clock, whatever landed before
+        if( m_pAudioPlayback->sinkFailed() ) e.audioStarted = false;
     }
     return e;
 }
@@ -21963,11 +21974,19 @@ void MainWindow::runAvSyncPresentCheck( int displayFrame, double timelinePos, do
 void MainWindow::noteAvSyncPainted( uint64_t serial )
 {
     if( QThread::currentThread() != thread() ) return;
-    double shownMs = 0.0;
-    if( !m_avSyncShown.atPaint( serial, mlv_stage_timing_now() * 1000.0, &shownMs ) ) return;
+    double paintReportMs = 0.0;
+    if( !m_avSyncShown.atPaint( serial, mlv_stage_timing_now() * 1000.0, &paintReportMs ) ) return;
     const int frame = m_avSyncDeferredFrame;
     m_avSyncDeferredFrame = -1;
-    if( frame >= 0 ) runAvSyncPresentCheck( frame, m_newPosDropMode, shownMs );
+    if( frame < 0 ) return;
+    // pass 4 A5 (50f4cb3f): the report comes from inside the paint (paintGL before the GL swap, a widget paint before the
+    // backing-store flush): the frame is on screen once that paint event has returned. Measured then, and only while it
+    // is still the newest frame handed over (a later present supersedes it).
+    QTimer::singleShot( 0, this, [this, frame, serial]()
+    {
+        if( m_lastDisplayedPlaybackSerial != serial ) return;
+        runAvSyncPresentCheck( frame, m_newPosDropMode, mlv_stage_timing_now() * 1000.0 );
+    } );
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1: books and logs one decision (playback.av_sync). A catch-up is booked as the share the

@@ -77,6 +77,9 @@ public:
         double contentEndMs = 0.0;
     };
     LandedSync landedSync( void ) const;
+    /*! r2 (adversary pass 4 A6 on 50f4cb3f): any thread. The output device failed (a stream or open error) since the newest
+     *  successful open: whatever landed is not playing. */
+    bool sinkFailed( void ) const { return m_sinkFailed.load(); }
 
 private:
     void initEngineFromBytes( const QByteArray &audio, uint32_t sampleRate, uint16_t channels, double frameRate );
@@ -85,7 +88,8 @@ private:
     void playNow( void );
     void stopNow( void );
     void prepareNow( void );
-    void syncAndPlayNow( int frame, double presentWallMs, quint64 session, StartReport *out );
+    void syncAndPlayNow( int frame, double presentWallMs, quint64 session, quint64 ticket, StartReport *out );
+    void noteSyncHandedOver( quint64 ticket );
     void noteSyncOutcome( quint64 ticket, bool landed, const StartReport &report );
     void stopHeldNow( void );
     void armHoldTimer( void );
@@ -119,6 +123,7 @@ private:
     std::atomic<quint64> m_prepareTicket { 0 };         // GUI thread bumps it per prepare(); only the newest runs
     std::atomic<quint64> m_syncPostedTicket { 0 };      // PLAYBACK-AV-SYNC-CONTINUOUS-1: GUI thread, per syncAndPlay()
     std::atomic<quint64> m_syncLandedTicket { 0 };      // audio thread: the newest ticket whose content was handed over
+    std::atomic<bool> m_sinkFailed { false };           // r2 (A6 pass 4): the sink's stream failed since its newest open
     playback_audio_start::SessionStamp m_session;      // stop() invalidates syncs posted before it
     mutable QMutex m_reportMutex;
     StartReport m_report;

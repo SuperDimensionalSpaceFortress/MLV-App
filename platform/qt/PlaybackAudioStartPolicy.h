@@ -232,7 +232,7 @@ public:
         report.prepareMs = m_prepareMs;
         const char *unhealthy = m_open ? m_sink.unhealthyReason() : nullptr;
         report.health = !m_open ? "closed" : ( unhealthy ? unhealthy : "ok" );
-        const Mode mode = chooseMode( false, m_open, unhealthy == nullptr );
+        Mode mode = chooseMode( false, m_open, unhealthy == nullptr );
         report.mode = modeName( mode );
         if( mode == Mode::Prepared )
         {
@@ -244,9 +244,17 @@ public:
                 m_suspended = false;
                 report.resumeMs = m_sink.nowMs() - resumeStartMs;
                 report.sink = "resumed";
+                // r2 (adversary pass 4 A6 on 50f4cb3f): a resume can leave the device failed: asked again, and re-opened
+                // rather than handing the content to a failed sink
+                if( const char *afterResume = m_sink.unhealthyReason() )
+                {
+                    report.health = afterResume;
+                    mode = Mode::Reopen;
+                    report.mode = modeName( mode );
+                }
             }
         }
-        else
+        if( mode != Mode::Prepared )
         {
             if( m_open ) m_sink.close();
             m_open = false;
@@ -259,14 +267,24 @@ public:
             if( !opened ) return report;
         }
 
-        const double handoverMs = m_sink.nowMs();
-        const double sinceMs = handoverMs - presentMs;
-        const double servedMs = m_sink.servedMs();
-        const double processedMs = m_sink.processedMs();
-        const double latencyMs = outputLatencyMs( servedMs, processedMs, m_hostBufferMs );
-        const double contentMs = handoverContentMs( frame, sinceMs, latencyMs, m_fps );
-        // adversary A4 on 2e678116 / A3 on 2a06342c: the session check and the gate open are one step (commit)
-        if( !commit( [this, contentMs]() { m_sink.handOver( contentMs ); } ) )
+        // adversary A4 on 2e678116 / A3 on 2a06342c: the session check and the gate open are one step (commit). Pass 4 A7
+        // on 50f4cb3f: the latency and the clock are read INSIDE it, every sink read first and the clock last, right
+        // before the gate opens, so a worker descheduled on the way never times (or positions) the content early.
+        double handoverMs = 0.0;
+        double sinceMs = 0.0;
+        double latencyMs = 0.0;
+        double contentMs = 0.0;
+        const bool handedOver = commit( [&]()
+        {
+            const double servedMs = m_sink.servedMs();
+            const double processedMs = m_sink.processedMs();
+            latencyMs = outputLatencyMs( servedMs, processedMs, m_hostBufferMs );
+            handoverMs = m_sink.nowMs();
+            sinceMs = handoverMs - presentMs;
+            contentMs = handoverContentMs( frame, sinceMs, latencyMs, m_fps );
+            m_sink.handOver( contentMs );
+        } );
+        if( !handedOver )
         {
             report.sink = "stale";
             return report;

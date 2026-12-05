@@ -19,6 +19,7 @@
 #include <QTimer>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 #include <utility>
 #ifdef Q_OS_WIN
 #include <objbase.h>
@@ -77,9 +78,14 @@ public:
         {
             m_owner.m_pAudioOutput = new QAudioSink( device, m_format, &m_owner );
             m_deviceId = device.id();
+            watchSinkErrors();
         }
 #else
-        if( !m_owner.m_pAudioOutput ) m_owner.m_pAudioOutput = new QAudioOutput( m_format, &m_owner );
+        if( !m_owner.m_pAudioOutput )
+        {
+            m_owner.m_pAudioOutput = new QAudioOutput( m_format, &m_owner );
+            watchSinkErrors();
+        }
 #endif
         resetSink();
         m_owner.m_pAudioOutput->setBufferSize( kSinkBufferBytes );
@@ -91,8 +97,10 @@ public:
         for( int i = 0; i < 20 && m_owner.m_pAudioOutput->processedUSecs() == 0
                         && m_owner.m_pAudioOutput->error() == QAudio::NoError; ++i )
             QThread::msleep( 1 );
-        return m_owner.m_pAudioOutput->error() == QAudio::NoError
-            && m_owner.m_pAudioOutput->state() != QAudio::StoppedState;
+        const bool opened = m_owner.m_pAudioOutput->error() == QAudio::NoError
+                         && m_owner.m_pAudioOutput->state() != QAudio::StoppedState;
+        if( opened ) m_owner.m_sinkFailed.store( false );
+        return opened;
     }
 
     void close() override { resetSink(); }
@@ -132,6 +140,21 @@ public:
     }
 
 private:
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary pass 4 A6 on 50f4cb3f): a device that fails while the content plays (a
+    // stream or open error; an underrun is no failure: a closed gate idles the sink) is published at once, so the drift
+    // check stops reading the landed sync as a clock. The next successful open clears it.
+    void watchSinkErrors()
+    {
+        auto *sink = m_owner.m_pAudioOutput;
+        AudioPlayback *owner = &m_owner;
+        QObject::connect( sink, &std::remove_pointer_t<decltype( sink )>::stateChanged, owner, [owner, sink]( QAudio::State )
+        {
+            const QAudio::Error error = sink->error();
+            if( error == QAudio::OpenError || error == QAudio::IOError || error == QAudio::FatalError )
+                owner->m_sinkFailed.store( true );
+        } );
+    }
+
     void resetSink()
     {
         // discard, not drain: the stream stops now and nothing it queued plays
@@ -477,16 +500,24 @@ void AudioPlayback::syncAndPlay( int frame, double presentWallMs )
         // r2 (adversary A1 on 2a06342c): the ticket lands only when THIS sync handed its content over (its report), never
         // on the engine's playing state (a failed re-open used to keep it from the sync before)
         StartReport report;
-        syncAndPlayNow( frame, presentWallMs, session, &report );
+        syncAndPlayNow( frame, presentWallMs, session, ticket, &report );
         noteSyncOutcome( ticket, report.handedOver && m_session.isCurrent( session ), report );
     } );
+}
+
+//r2 (adversary pass 4 A1 on 50f4cb3f): inside the commit that opened the gate (the session lock is held): the ticket's outcome
+//is Landed before a stop's invalidate() or any later read can see it pending
+void AudioPlayback::noteSyncHandedOver( quint64 ticket )
+{
+    QMutexLocker lock( &m_reportMutex );
+    m_syncOutcomes.note( ticket, true );
 }
 
 void AudioPlayback::noteSyncOutcome( quint64 ticket, bool landed, const StartReport &report )
 {
     {
         QMutexLocker lock( &m_reportMutex );
-        m_syncOutcomes.note( ticket, landed );
+        if( !report.handedOver ) m_syncOutcomes.note( ticket, false );   // a handover's outcome was noted in its commit
         if( landed )
         {
             m_landedSync.ticket = ticket;
@@ -509,7 +540,7 @@ AudioPlayback::LandedSync AudioPlayback::landedSync() const
     return m_landedSync;
 }
 
-void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 session, StartReport *out )
+void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 session, quint64 ticket, StartReport *out )
 {
     if( !m_audioEngineInitialized || !m_pEngine ) return;
     if( !m_session.isCurrent( session ) ) return;   // stopped since it was posted: no blip
@@ -518,9 +549,13 @@ void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 ses
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A6 on 5a8f73b3, A3 on 2a06342c): a stop() posted while this sync's open or
     // resume blocked (Drop Frame toggled off, Play off) wins the handover: the session check and the gate open are one
     // step, and the stop's invalidate() waits for a handover already in progress.
-    const StartReport report = m_pEngine->syncCommit( frame, presentWallMs, [this, session]( auto &&handOver )
+    const StartReport report = m_pEngine->syncCommit( frame, presentWallMs, [this, session, ticket]( auto &&handOver )
     {
-        return m_session.runIfCurrent( session, handOver );
+        return m_session.runIfCurrent( session, [&]()
+        {
+            handOver();
+            noteSyncHandedOver( ticket );
+        } );
     } );
     m_audioEngineRunning = m_pEngine->isPlaying();
     if( report.resumeMs > playback_audio_start::kAudioResumeSlackMs )
