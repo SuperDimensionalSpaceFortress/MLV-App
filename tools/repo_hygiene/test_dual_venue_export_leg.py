@@ -48,6 +48,9 @@ BUILD_ID = "e" * 40
 # r11 (fable r9 B1(a)): the measured dual-ISO class of each clip an export leg ships on. M16-1243: 480 of 480 frames ran dual-ISO (receipts 638671c5, 0fc26d37, 2fcd3cf4, 64185ab8, dbd2fc28).
 # M16-1456: 360 of 360 frames ran dual-ISO on the three Bachelor receipts f23fa981, 1e9153b6, 01905cfe (each INVALID CLIP_CLASS_MISMATCH against the first declaration, false).
 KNOWN_CLIP_DUAL_ISO_CLASS = {"M16-1243": True, "M16-1456": True}
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r13 (adversary pass 19 advisory A6 on 8322b174): a native read's spent check is the guard that RETURNS when spent: `if (spent()) { ... return ...; }`
+# or `if (spent == null || spent()) { ... return ...; }`. The substring "spent()" also matched the inverted `if (!spent()) { return -1; }`, which lets the read run past the bound.
+SPENT_GUARD = re.compile(r"\bif \((?:spent == null \|\| )?spent\(\)\) \{[^{}]*\breturn\b[^{}]*\}")
 
 
 def leg(name: str) -> dict:
@@ -6133,7 +6136,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         names = init[init.index("public static string[] Names("):]
         checked = False
         for line in names.splitlines():
-            if "spent()" in line:
+            if SPENT_GUARD.search(line):
                 checked = True
             if "GetTokenInformation(token" in line or "LookupPrivilegeNameW(null" in line:
                 self.assertTrue(checked, f"every native read in Names is preceded by its own spent check: {line.strip()}")
@@ -6258,7 +6261,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             body = body[:body.index(end)]
             alloc, fill_at = body.index("AllocHGlobal("), body.index(fill)
             gap = body[alloc:fill_at]
-            self.assertIn("spent()", gap, f"{start}: the bound is read after the allocation and before {fill}")
+            self.assertRegex(gap, SPENT_GUARD, f"{start}: the bound is read after the allocation and before {fill}")
 
     def test_pin_r9_g6_every_not_ok_pin_set_flags_a_repin_and_keeps_the_30s_clock(self) -> None:
         """r9 (CoS G6 + G8, adversary pass 13 A2): a failed pin set used to be signalled by nulling $script:VenueBaselineClock, which also switched off the short-grant 30 s expiry (it runs
@@ -6553,7 +6556,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         for i, line in enumerate(lines):
             if any(c in line for c in calls):
                 seen += 1
-                self.assertIn("spent()", lines[i - 1], f"the statement before {line!r} is a spent check (was {lines[i - 1]!r})")
+                self.assertRegex(lines[i - 1], SPENT_GUARD, f"the statement before {line!r} is a spent check (was {lines[i - 1]!r})")
         self.assertEqual(seen, 6, f"every native read of the token helpers is checked: {seen}")
 
     @staticmethod
@@ -6608,7 +6611,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                     args = ln[cm.end():j]
                     if re.search(r"[A-Za-z_][\w.]*\s*\(", args):
                         violations.append(f"{method}: {name} evaluates a call in its arguments after the check: ({args})")
-                    if i == 0 or "spent()" not in lines[i - 1] or (mh and mh.start() < cm.start()):
+                    if i == 0 or not SPENT_GUARD.search(lines[i - 1]) or (mh and mh.start() < cm.start()):
                         violations.append(f"{method}: the statement before {name} is not a spent check: {lines[i - 1] if i else ''!r}")
         return violations, seen
 
@@ -6783,6 +6786,67 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         wrong = [r for r in rows if (r[4] == 1) != (5000.0 - r[2] >= r[0] * 1000.0 + self.DISPATCH_MARGIN_MS)]
         self.assertEqual(wrong, [], "a query is dispatched iff the sample leaves its timeout plus the 100 ms dispatch margin (sec, path, e, d, queries)")
 
+    def test_r13_pass19_a3_a_blank_or_missing_clock_read_spends_the_venue_job_wait(self) -> None:
+        """r13 (adversary pass 19 advisory A3 on 8322b174, introduced, minor; siblings VenueChain.psm1 :2730 :2732 :2734 :2616): Wait-VenueBoundedJobEmpty cast every clock read with
+        [double], so a clock answering ' ' read 0 ms (the query started and the empty job confirmed), and a post-query read that returned nothing confirmed with no valid sample. Every read
+        now goes through Read-VenueClockMs: one finite number of a numeric type, anything else NaN (no time left). Controls: a numeric clock inside the bound confirms the empty job.
+        Property: generated reads against a Python oracle (a number type and finite, else NaN)."""
+        venue = DV / "VenueChain.psm1"
+        cases = {"blank": "{ ' ' }", "text": "{ '5' }", "none": "{ }", "nul": "{ $null }", "two": "{ 1.0; 2.0 }", "nan": "{ [double]::NaN }", "inf": "{ [double]::PositiveInfinity }",
+                 "throws": "{ throw 'x' }", "int": "{ 7 }", "long": "{ 7L }", "dbl": "{ 7.5 }", "neg": "{ -3.25 }", "dec": "{ [decimal]2.5 }", "single": "{ [single]1.5 }"}
+        oracle = {"blank": None, "text": None, "none": None, "nul": None, "two": None, "nan": None, "inf": None, "throws": None,
+                  "int": 7.0, "long": 7.0, "dbl": 7.5, "neg": -3.25, "dec": 2.5, "single": 1.5}
+        reads = "; ".join(f"'{k}' = (& $m {{ param($c) $r = Read-VenueClockMs -Clock $c; $(if ([double]::IsNaN($r)) {{ 'NaN' }} else {{ $r }}) }} {v})" for k, v in cases.items())
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{str(venue).replace(chr(39), chr(39) * 2)}' -Force -DisableNameChecking -PassThru\n"
+            "if (-not ('MlvVenueBoundedJob2' -as [type])) { Add-Type -TypeDefinition (& $m { $script:VenueBoundedJobSource }) }\n"
+            "$job = [MlvVenueBoundedJob2]::Create()\n"
+            "$w = { param($c) & $m { param($j, $cc) [bool](Wait-VenueBoundedJobEmpty -Job $j -Clock $cc -BoundMs 100) } $job $c }\n"
+            "$o = [ordered]@{}\n"
+            "$o['blank'] = & $w { ' ' }\n"
+            "$global:n = 0; $o['lastMissing'] = & $w { $global:n++; if ($global:n -le 2) { 0.0 } }\n"
+            "$global:n = 0; $o['lastBlank'] = & $w { $global:n++; if ($global:n -le 2) { 0.0 } else { ' ' } }\n"
+            "$o['inTime'] = & $w { 10.0 }\n"
+            "[MlvVenueBoundedJob2]::Close($job)\n"
+            f"$o['reads'] = $(if (& $m {{ Get-Command Read-VenueClockMs -ErrorAction SilentlyContinue }}) {{ [ordered]@{{ {reads} }} }} else {{ 'reader-missing' }})\n"
+            "$o | ConvertTo-Json -Compress -Depth 5\n")
+        p = run_pwsh(["-Command", script], timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertFalse(got["blank"], f"a clock answering ' ' has no time left: no query, no confirmation: {got}")
+        self.assertFalse(got["lastMissing"], f"a post-query read with no output confirms nothing: {got}")
+        self.assertFalse(got["lastBlank"], f"a blank post-query read confirms nothing: {got}")
+        self.assertTrue(got["inTime"], f"control: a numeric clock inside the bound confirms the empty job: {got}")
+        self.assertIsInstance(got["reads"], dict, f"the one clock reader exists: {got}")
+        for k, want in oracle.items():
+            have = got["reads"][k]
+            self.assertEqual(None if have == "NaN" else float(have), want, f"Read-VenueClockMs {k}: {got['reads']}")
+        text = venue.read_text(encoding="utf-8")
+        body = text[text.index("function Wait-VenueBoundedJobEmpty"):text.index("function Invoke-VenueBoundedProcess")]
+        exit_fn = text[text.index("function Wait-VenueBoundedExit"):text.index("\n", text.index("function Wait-VenueBoundedExit"))]
+        self.assertNotIn("[double](& $Clock)", body + exit_fn, "no bounded wait casts a raw clock read")
+
+    def test_r13_pass19_a6_the_spent_check_property_refuses_an_inverted_guard(self) -> None:
+        """r13 (adversary pass 19 advisory A6 on 8322b174, introduced, minor; siblings at the other "spent()" substring checks of this file): the r12 property accepted
+        `if (!spent()) { return -1; }` before a native call, because it only looked for the substring. Oracle rows: the inverted, the unguarded-expression and the no-return shapes are refused;
+        the two guard shapes the natives use pass. The real AdminMember with its guard inverted in memory is refused by the checker."""
+        ext = '[DllImport("x.dll")] static extern bool CheckTokenMembership(IntPtr t, IntPtr s, out bool m);'
+        head = "public static int AdminMember(Func<bool> spent) {"
+        call = "if (!CheckTokenMembership(IntPtr.Zero, sid, out member)) { return -1; }"
+        for bad in ("if (!spent()) { return -1; }", "bool late = spent();", "if (spent()) { member = false; }", "if (spent() || true) { return -1; }"):
+            self.assertNotEqual(self._bounded_native_call_violations([ext, head, bad, call])[0], [], f"refused: {bad}")
+        for good in ("if (spent()) { return -1; }", "if (spent == null || spent()) { err = -1; return -1; }"):
+            self.assertEqual(self._bounded_native_call_violations([ext, head, good, call]), ([], 1), f"passes: {good}")
+        name = next(n for n in self._native_type_sources() if n.startswith("ProcessPinNative"))
+        rel, lines = self._native_type_sources()[name]
+        at = next(i for i, ln in enumerate(lines) if "CheckTokenMembership(" in ln and "extern" not in ln)
+        self.assertRegex(lines[at - 1], SPENT_GUARD, "the real AdminMember guards CheckTokenMembership")
+        mutated = list(lines)
+        mutated[at - 1] = mutated[at - 1].replace("if (spent())", "if (!spent())", 1)
+        self.assertNotEqual(mutated[at - 1], lines[at - 1], "the mutation applies")
+        self.assertNotEqual(self._bounded_native_call_violations(mutated)[0], [], "the real AdminMember with an inverted guard is refused")
+
     def test_pin_r11_a4_sibling_the_snapshot_budget_is_taken_as_given(self) -> None:
         """r11 (adversary pass 15 advisory A4 siblings on 5f2be8bb): Get-AttrCudaProcessTreeSnapshot declared -BudgetMs [double] as well, so an explicit $null bound to 0.0 and the
         listing ran unbounded. It is taken as given, like the opener's: an explicit $null is spent and the listing is not taken (no baseline). Control: a numeric zero lists."""
@@ -6823,7 +6887,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertNotIn("ProcessJobNative2", text, "a changed native definition takes a new type name")
         body = text[text.index("public static bool? Contains("):]
         body = body[:body.index("'}',")]
-        self.assertLess(body.index("spent()"), body.index("IsProcessInJob(process"), "the bound is read inside C#, right before IsProcessInJob")
+        self.assertLess(SPENT_GUARD.search(body).start(), body.index("IsProcessInJob(process"), "the bound is read inside C#, right before IsProcessInJob")
         wait = text[text.index("function Wait-AttrCudaProcessJobEmpty"):text.index("function Close-AttrCudaProcessJob")]
         self.assertIn("[AttrCudaWin32.ProcessJobNative3]::Contains($jobHandle, $RootHandle, $jobSpent)", wait)
 
@@ -6868,7 +6932,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         for start, call in (("public static PinHandle Open(", "OpenProcess(0x00101000u"), ("public static bool CreationFileTime(", "GetProcessTimes(h,"), ("public static uint Probe(", "WaitForSingleObject(h,")):
             body = text[text.index(start):]
             body = body[:body.index("'}',")]
-            self.assertLess(body.index("spent()"), body.index(call), f"{start}: the bound is read inside C#, right before {call}")
+            self.assertLess(SPENT_GUARD.search(body).start(), body.index(call), f"{start}: the bound is read inside C#, right before {call}")
         opener = text[text.index("function Open-AttrCudaProcessBaselinePins"):text.index("function Close-AttrCudaProcessBaselinePins")]
         self.assertIn("[AttrCudaWin32.ProcessPinNative6]::Open([int]$Id, [Func[bool]]$pinBudgetSpent, [ref]$err)", opener)
         self.assertIn("[AttrCudaWin32.ProcessPinNative6]::CreationFileTime($pinH, [Func[bool]]$pinBudgetSpent, [ref]$ft, [ref]$ftErr)", opener)
