@@ -1297,6 +1297,7 @@ private:
     double m_avSyncLastDriftMs = 0.0;
     bool m_avSyncResyncRequested = false;   // a ResyncAudio is waiting for the consumer
     playback_av_sync::Cause m_avSyncResyncCause = playback_av_sync::Cause::None;   // r4 (pass 9 A2): why it was asked for
+    playback_av_sync::Decision m_avSyncResyncDecision;   // r5 (G7): the request, logged where it is applied or refused
     // the audio sync tickets A/V resyncs posted, each booked once its own outcome is known (r2, A2: more than one may be
     // in flight when a re-open is slower than the resync interval)
     std::vector<quint64> m_avSyncResyncAwaitTickets;
@@ -2404,6 +2405,7 @@ private:
     void noteAvSyncAction( const playback_av_sync::Decision &decision, int displayFrame, double nowMs, double appliedCatchUpFrames );
     void runAvSyncPresentCheck( int displayFrame, double timelinePos, double nowMs, double shownFromMs );   // r2 (A5), r3 (p7 A1/A6)
     bool avSyncResyncWithdrawn( int displayFrame, double nowMs );                     // r4 (p9 A2)
+    void noteAvSyncResyncRefused( int displayFrame, double nowMs );                   // r5 (G7)
     void settleAvSyncResyncAwait( void );                                             // r2 (A2)
     void abandonAvSyncResyncAwait( void );                                            // r3 (pass 6 A6)
     void applyPlaybackConformSettings( bool persist );

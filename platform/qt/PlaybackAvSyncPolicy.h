@@ -248,6 +248,10 @@ public:
      *  correction in progress (its drift was measured against the old anchor). */
     void anchor( int frame, double presentMs )
     {
+        // r5 (Grok CoS G7 on 0608c720): the resync this controller asked for is booked against its rate limits HERE, where the
+        // consumer applied it; one the consumer withdrew (or a seek superseded before it was applied) books nothing
+        if( m_resyncAsked && std::isfinite( presentMs ) ) bookResync( m_resyncAskedCause, presentMs );
+        m_resyncAsked = false;
         m_anchorValid = frame >= 0 && std::isfinite( presentMs );
         m_anchorFrame = frame;
         m_anchorMs = presentMs;
@@ -268,6 +272,7 @@ public:
         m_gapNext = 0;
         m_lastIneffectiveValid = false;
         m_lastGapMs = 0.0;   // r2 (advisory pass 5 A7): a fresh Play classifies with its own gaps
+        m_resyncAsked = false;
     }
 
     bool anchorValid() const { return m_anchorValid; }
@@ -293,6 +298,7 @@ public:
                         double shownFromMs = std::numeric_limits<double>::quiet_NaN() )
     {
         Decision d;
+        noteRequestState( e );
         if( !eligibleForLapRepair( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
          || !std::isfinite( timelinePos ) )
         {
@@ -383,13 +389,7 @@ public:
                 m_ineffective = 0;
                 return d;
             }
-            const Decision r = resync( d, Cause::Ineffective, nowMs );
-            if( r.action == Action::ResyncAudio )
-            {
-                m_lastIneffectiveValid = true;
-                m_lastIneffectiveMs = nowMs;
-            }
-            return r;
+            return resync( d, Cause::Ineffective, nowMs );   // r5 (G7): m_lastIneffectiveMs is booked where it is applied
         }
         return d;
     }
@@ -404,6 +404,7 @@ public:
     {
         Decision d;
         m_pendingFrames = 0.0;   // a request no tick took is never applied later
+        noteRequestState( e );
         if( !eligible( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
          || !std::isfinite( timelinePos ) || m_taken
          || !audibleAt( e, nowMs, audioClockMs( e, nowMs, fps ) ) )
@@ -594,17 +595,37 @@ private:
             d.action = Action::Suppressed;
             return d;
         }
+        // r5 (Grok CoS G7 on 0608c720): asked, not yet booked: anchor() books it when the consumer applies it
+        m_resyncAsked = true;
+        m_resyncAskedCause = cause;
+        d.action = Action::ResyncAudio;
+        return d;
+    }
+
+    /*! r5 (G7): an applied resync at \a appliedMs: the interval, the storm ring and (Ineffective) the 4 s limit. */
+    void bookResync( Cause cause, double appliedMs )
+    {
         // the ring keeps the newest kStormMaxAudioResyncs resyncs
-        if( m_stormCount < kStormMaxAudioResyncs ) m_stormRing[m_stormCount++] = nowMs;
+        if( m_stormCount < kStormMaxAudioResyncs ) m_stormRing[m_stormCount++] = appliedMs;
         else
         {
             for( int i = 1; i < kStormMaxAudioResyncs; ++i ) m_stormRing[i - 1] = m_stormRing[i];
-            m_stormRing[kStormMaxAudioResyncs - 1] = nowMs;
+            m_stormRing[kStormMaxAudioResyncs - 1] = appliedMs;
         }
         m_lastResyncValid = true;
-        m_lastResyncMs = nowMs;
-        d.action = Action::ResyncAudio;
-        return d;
+        m_lastResyncMs = appliedMs;
+        if( cause == Cause::Ineffective )
+        {
+            m_lastIneffectiveValid = true;
+            m_lastIneffectiveMs = appliedMs;
+        }
+    }
+
+    /*! r5 (G7): a resync is outstanding only while its request is pending (Eligibility::syncPending, m_tryToSyncAudio): a check
+     *  that sees none pending means the consumer withdrew it (or the request was never posted), and it is never booked. */
+    void noteRequestState( const Eligibility &e )
+    {
+        if( !e.syncPending ) m_resyncAsked = false;
     }
 
     bool m_anchorValid = false;
@@ -641,6 +662,8 @@ private:
     int m_gapNext = 0;
     bool m_lastIneffectiveValid = false;
     double m_lastIneffectiveMs = 0.0;
+    bool m_resyncAsked = false;           // r5 (G7): asked and not yet applied (booked at anchor())
+    Cause m_resyncAskedCause = Cause::None;
 };
 
 /*! r2 (adversary A5 on 2a06342c): a present's drift is read when the frame is SHOWN, not when it was handed to the

@@ -21983,9 +21983,11 @@ void MainWindow::runAvSyncPresentCheck( int displayFrame, double timelinePos, do
         m_avSyncLastDriftMs = avSync.driftMs;
         if( std::fabs( avSync.driftMs ) > m_avSyncMaxAbsDriftMs ) m_avSyncMaxAbsDriftMs = std::fabs( avSync.driftMs );
     }
-    noteAvSyncAction( avSync, displayFrame, nowMs, 0.0 );
+    // r5 (Grok CoS G7): a resync is logged where the consumer applies it (or as suppressed where it refuses or withdraws it)
+    if( avSync.action != playback_av_sync::Action::ResyncAudio ) noteAvSyncAction( avSync, displayFrame, nowMs, 0.0 );
     if( avSync.action == playback_av_sync::Action::ResyncAudio )
     {
+        m_avSyncResyncDecision = avSync;
         requestPlaybackAudioSync();       // the consumer applies it (duplicate-sync memo) and re-anchors m_avSync
         // booked by the consumer where it is applied (A5 on 5a8f73b3); pass 5 A5: set AFTER the request, which clears it,
         // so a later seek's request clears it again and its sync is never booked as an A/V resync
@@ -22002,6 +22004,15 @@ bool MainWindow::avSyncResyncWithdrawn( int displayFrame, double nowMs )
 {
     const double fps = m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0;
     return !m_avSync.resyncStillWanted( m_avSyncResyncCause, playbackAvSyncEligibility(), displayFrame, nowMs, fps );
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r5 (Grok CoS G7 on 0608c720): the consumer refused (memo) or withdrew the drift-driven resync:
+// booked and logged as suppressed, never as a resync. It booked no rate limit (m_avSync books those where a resync is applied).
+void MainWindow::noteAvSyncResyncRefused( int displayFrame, double nowMs )
+{
+    playback_av_sync::Decision refused = m_avSyncResyncDecision;
+    refused.action = playback_av_sync::Action::Suppressed;
+    noteAvSyncAction( refused, displayFrame, nowMs, 0.0 );
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A5 on 2a06342c): a surface painted \a serial; the deferred check of the frame
@@ -36940,11 +36951,12 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         if( duplicateRecentSync )
         {
             ++m_playbackAudioSyncSkippedCount;
-            if( avSyncResync ) ++m_avSyncSuppressed;   // the memo refused it
+            if( avSyncResync ) noteAvSyncResyncRefused( static_cast<int>( displayFrame ), syncNow * 1000.0 );   // the memo refused it
         }
         else if( avSyncResync && avSyncResyncWithdrawn( static_cast<int>( displayFrame ), syncNow * 1000.0 ) )
         {
-            ++m_avSyncSuppressed;   // r4 (pass 9 A2): its drift, re-measured at this frame, no longer calls for it
+            // r4 (pass 9 A2): its drift, re-measured at this frame, no longer calls for it; r5 (G7): logged as suppressed
+            noteAvSyncResyncRefused( static_cast<int>( displayFrame ), syncNow * 1000.0 );
         }
         else
         {
@@ -36974,8 +36986,11 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                 // anchor. The GUI thread never waits on it.
                 const double syncAnchorMs = mlv_stage_timing_now() * 1000.0;
                 m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs );
+                // r5 (Grok CoS G7): the resync line is logged here, where it is applied (before the anchor moves)
+                if( avSyncResync ) noteAvSyncAction( m_avSyncResyncDecision, static_cast<int>( displayFrame ), syncAnchorMs, 0.0 );
                 // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's audio clock is this very anchor (measured once the audio
-                // thread hands it over); a resync it asked for is booked when that ticket lands (A3 on 2e678116)
+                // thread hands it over); a resync it asked for is booked when that ticket lands (A3 on 2e678116). r5 (G7):
+                // anchor() books the resync's rate limits here, where it is applied
                 m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs );
                 if( avSyncResync )
                 {

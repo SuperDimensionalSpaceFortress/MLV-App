@@ -502,7 +502,8 @@ TEST( PlaybackAvSyncPolicy, R7_ResyncStormIsRateLimitedAndIneffectiveCatchUpsEsc
     const double fps = kFps23976;
     const double periodMs = 1000.0 / fps;
     {
-        // the picture is two frames AHEAD of the audio on every present for 5 s (no re-anchor: the drift persists)
+        // the picture is two frames AHEAD of the audio on every present for 5 s. Re-pinned in r5 (Grok CoS G7: the limits are
+        // booked where a resync is APPLIED): each resync is applied and re-anchored where the audio was, so the drift persists
         Controller c;
         c.anchor( 100, 0.0 );
         std::vector<double> resyncs;
@@ -513,7 +514,12 @@ TEST( PlaybackAvSyncPolicy, R7_ResyncStormIsRateLimitedAndIneffectiveCatchUpsEsc
             const int audioFrame = 100 + static_cast<int>( std::floor( now / periodMs + 1e-9 ) );
             const Decision d = c.onPresent( allEligible(), audioFrame + 2, audioFrame + 2.0, now, fps );
             ++presents;
-            if( d.action == Action::ResyncAudio ) { resyncs.push_back( now ); AV_CHECK( d.cause == Cause::AudioBehind, "cause" ); }
+            if( d.action == Action::ResyncAudio )
+            {
+                resyncs.push_back( now );
+                AV_CHECK( d.cause == Cause::AudioBehind, "cause" );
+                c.anchor( audioFrame, now );   // applied; the audio lands two frames behind the picture again
+            }
             else if( d.action == Action::Suppressed ) ++suppressed;
             else AV_CHECK( false, "present at " + fmt( now ) + " neither resynced nor was suppressed" );
         }
