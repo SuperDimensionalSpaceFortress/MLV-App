@@ -39271,6 +39271,9 @@ void MainWindow::markActiveRawLevelsSource( int source )
     ReceiptSettings *receipt = ACTIVE_RECEIPT;
     if( !receipt ) return;
     receipt->setRawLevelsSource( source );
+    // r6 pass 7 (b6d19a48 A1): a newer manual / header-reset decision supersedes an Auto-fix still queued on this receipt
+    // (as Revert does), so the next open never overwrites the user's pair with the queued measurement.
+    if( receipt->rawLevelsValidatorVersion() == rawlevels::kForcePendingVersion ) receipt->setRawLevelsValidatorVersion( 0 );
     receipt->setRawBlack( ui->horizontalSliderRawBlack->value() );
     receipt->setRawWhite( ui->horizontalSliderRawWhite->value() );
 }

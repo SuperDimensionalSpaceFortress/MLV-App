@@ -226,6 +226,15 @@ class RawLevelsSourcePins(unittest.TestCase):
             self.assertLess(check, write, handler)
             self.assertLess(check, mark, handler)
 
+    def test_r6_pass7_a1_a_manual_decision_drops_a_queued_auto_fix(self):
+        # pass 7 A1 (b6d19a48): a slider action, numeric entry or header reset made after an Auto-fix was queued owns the
+        # pair; the queue marker is dropped where that decision is recorded, as Revert and a one-field paste do.
+        body = _function_body(_read("platform", "qt", "MainWindow.cpp"), "void MainWindow::markActiveRawLevelsSource( int source )")
+        source = body.index("receipt->setRawLevelsSource( source );")
+        clear = body.index(
+            "if( receipt->rawLevelsValidatorVersion() == rawlevels::kForcePendingVersion ) receipt->setRawLevelsValidatorVersion( 0 );")
+        self.assertLess(source, clear)
+
     def test_look_assist_raw_levels_log_format_is_unchanged(self):
         # tools/repo_hygiene/test_compare_look_assist_apply.py parses look_assist.apply.raw_levels
         source = _read("platform", "qt", "MainWindow.cpp")

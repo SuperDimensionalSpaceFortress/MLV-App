@@ -1466,3 +1466,33 @@ TEST(RawLevelsValidator, R6A3_AQueuedAutoFixSurvivesAOneFrameFastOpenPreview)
     rawlevels::resolveReceiptRawLevels( &r, &clip.video, gui, h.reader(), fakeClock() );
     ASSERT_EQ( 0, h.calls );
 }
+
+// r6 pass 7 (b6d19a48) A6: a deliberate User / Pasted pair with a narrow gap (20480 / 2100 over a 2048/6000 header) is
+// measured ONCE; the complete stamp then holds, so later opens read no frame and the pair stays as it is.
+TEST(RawLevelsValidator, R6P7A6_ADeliberatePairIsMeasuredOncePerCompleteStamp)
+{
+    const auto spec = []( uint32_t, int, int k ) -> uint16_t { return k < 64 ? 6000 : 2048; };
+    for( const int source : { rawlevels::SourceUser, rawlevels::SourcePasted } )
+    {
+        Clip clip( 2048, 6000 );
+        ReceiptSettings r;
+        r.setRawLevelsSource( source );
+        r.setRawBlack( 20480 );
+        r.setRawWhite( 2100 );
+        int calls = 0;
+        const rawlevels::Resolution first = rawlevels::resolveReceiptRawLevels( &r, &clip.video, rawlevels::importPolicy( true ),
+                                                                              siteReader( spec, &calls ), fakeClock() );
+        std::printf( "[R6P7A6] source=%d first action=%s calls=%d version=%d\n", source, first.action.toLatin1().constData(),
+                     calls, r.rawLevelsValidatorVersion() );
+        ASSERT_TRUE( calls > 0 );
+        ASSERT_EQ( rawlevels::kValidatorVersion, r.rawLevelsValidatorVersion() );
+        calls = 0;
+        const rawlevels::Resolution second = rawlevels::resolveReceiptRawLevels( &r, &clip.video, rawlevels::importPolicy( true ),
+                                                                               siteReader( spec, &calls ), fakeClock() );
+        std::printf( "[R6P7A6] source=%d second action=%s calls=%d\n", source, second.action.toLatin1().constData(), calls );
+        ASSERT_EQ( 0, calls );
+        ASSERT_EQ( 20480, r.rawBlack() );
+        ASSERT_EQ( 2100, r.rawWhite() );
+        ASSERT_EQ( source, r.rawLevelsSource() );
+    }
+}

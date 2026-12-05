@@ -620,11 +620,12 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     /* RAW-LEVELS-AUTO-DETECT-1 r6 (pass 6 A6, 877fb79e): the GUI's RAW sliders span the clip's NATIVE range
      * (initRawBlackAndWhite: white 0 .. 2^bpp - 1, black x10 0 .. (2^bpp - 1) * 10), so a pasted 14-bit pair on a 12-bit
      * clip grades as the slider's end there; batch applies the same range. */
+    int whiteMax = -1;
     {
         const int bppNative = getMlvBitdepth( mlvObject );
         if( bppNative >= 1 && bppNative <= 16 )
         {
-            const int whiteMax = ( 2 << ( bppNative - 1 ) ) - 1;
+            whiteMax = ( 2 << ( bppNative - 1 ) ) - 1;
             if( receiptRawWhite != -1 ) receiptRawWhite = std::max( 0, std::min( receiptRawWhite, whiteMax ) );
             if( receiptRawBlackX10 != -1 ) receiptRawBlackX10 = std::max( 0, std::min( receiptRawBlackX10, whiteMax * 10 ) );
         }
@@ -638,6 +639,9 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         const double bl = (receiptRawBlackX10 != -1) ? receiptRawBlackX10 / 10.0
                                                      : getMlvBlackLevel( mlvObject );
         if( !rawFixOff && wl <= bl + 1 ) wl = (int)( bl + 1 );
+        /* r6 pass 7 (b6d19a48 A2): the GUI's white slider then caps the raised white at its maximum (setValue clamps),
+         * and the black handler lowers black below it: 1023.0 / 1023 on a 10-bit clip ends as 1022 / 1023 in both. */
+        if( whiteMax > 0 && wl > whiteMax ) wl = whiteMax;
 
         setMlvWhiteLevel( mlvObject, wl );
         processingSetWhiteLevel( processingObject, wl, getMlvBitdepth( mlvObject ) );

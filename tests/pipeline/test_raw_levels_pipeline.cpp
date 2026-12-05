@@ -460,3 +460,29 @@ TEST(RawLevelsPipeline, R6A6_APastedPairIsAppliedWithinTheTargetsNativeRange)
     ASSERT_EQ( 4095, static_cast<int>( getMlvWhiteLevel( video ) ) );
     ASSERT_EQ( 500, static_cast<int>( getMlvBlackLevel( video ) ) );
 }
+
+// r6 pass 7 (b6d19a48) A2: on a 10-bit clip (header 128/1000) a pasted 2048.0 / 6000 is capped to 1023.0 / 1023; the GUI's
+// white slider cannot rise above 1023 and its black handler lowers black below the white, so the GUI applies 1022 / 1023.
+// Batch used to raise the white to 1024, past the native range.
+TEST(RawLevelsPipeline, R6P7A2_ACappedPairStaysInsideTheNativeRange)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    mlvObject_t *video = fixture.video();
+    rewriteHeader( video, 128, 1000, false );
+    video->RAWI.raw_info.bits_per_pixel = 10;
+    ASSERT_EQ( 10, getMlvBitdepth( video ) );
+    ReceiptSettings receipt;
+    receipt.setLookAssistEnabled( false );
+    receipt.setRawFixesEnabled( true );
+    receipt.setRawLevelsSource( rawlevels::SourcePasted );
+    receipt.setRawBlack( 20480 );
+    receipt.setRawWhite( 6000 );
+    const rawlevels::Policy policy = rawlevels::importPolicy( false );
+    ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), &policy );
+    std::printf( "[raw-levels] R6P7A2 in effect=%d/%d\n", static_cast<int>( getMlvBlackLevel( video ) ),
+                 static_cast<int>( getMlvWhiteLevel( video ) ) );
+    ASSERT_EQ( 1023, static_cast<int>( getMlvWhiteLevel( video ) ) );
+    ASSERT_EQ( 1022, static_cast<int>( getMlvBlackLevel( video ) ) );
+}

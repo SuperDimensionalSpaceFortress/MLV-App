@@ -217,8 +217,11 @@ bool pairIsWritable( int blackX10, int white, int headerBlack, int headerWhite, 
 
 bool stampMatches( ReceiptSettings *receipt, int headerBlack, int headerWhite, const QString &key, int bpp )
 {
+    /* r6 pass 7 (b6d19a48 A6): the pair check guards a reused AUTO result only. A User / Pasted pair is deliberate and
+     * kept whatever the measurement says, so re-measuring it on every open (five uncached reads) changes nothing. */
+    const bool deliberate = receipt->rawLevelsSource() == SourceUser || receipt->rawLevelsSource() == SourcePasted;
     if( receipt->rawLevelsValidatorVersion() != kValidatorVersion
-     || !pairIsWritable( receipt->rawBlack(), receipt->rawWhite(), headerBlack, headerWhite, bpp )
+     || ( !deliberate && !pairIsWritable( receipt->rawBlack(), receipt->rawWhite(), headerBlack, headerWhite, bpp ) )
      || receipt->rawLevelsHeaderBlack() != headerBlack
      || receipt->rawLevelsHeaderWhite() != headerWhite
      || receipt->rawLevelsClipKey() != key
