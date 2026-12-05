@@ -3393,15 +3393,19 @@ static int mlv_vidf_continues_recording(FILE * file, uint64_t pos, const mlv_res
 /* r5 (luna A1 on 6a020734): a block of an unknown, well-formed type that is laid out as a VIDF continuing the
  * recording (its size holds a VIDF header and frameSpace, and its frame number and timestamp follow the last good
  * frame, or it is an early frame before any) is a VIDF whose type tag alone was damaged: a lost frame, not a newer
- * writer's block. Moves the file position. */
-static int mlv_block_is_retagged_vidf(FILE * file, uint64_t pos, uint32_t size, const mlv_resync_context_t * ctx)
+ * writer's block. Moves the file position. r6: on a match, `hdr_out` (when given) receives the block's VIDF header,
+ * so the end of the walk can place a retagged last frame that no later VIDF places. */
+static int mlv_block_is_retagged_vidf(FILE * file, uint64_t pos, uint32_t size, const mlv_resync_context_t * ctx,
+                                      mlv_vidf_hdr_t * hdr_out)
 {
     if (!ctx || size < sizeof(mlv_vidf_hdr_t)) return 0;
     mlv_vidf_hdr_t hdr;
     file_set_pos(file, pos, SEEK_SET);
     if (fread(&hdr, sizeof(hdr), 1, file) != 1) return 0;
     if (hdr.frameSpace > size - sizeof(mlv_vidf_hdr_t)) return 0;
-    return mlv_vidf_fields_continue_recording(&hdr, ctx);
+    if (!mlv_vidf_fields_continue_recording(&hdr, ctx)) return 0;
+    if (hdr_out) *hdr_out = hdr;
+    return 1;
 }
 
 static int mlv_vidf_fields_continue_recording(const mlv_vidf_hdr_t * hdr_in, const mlv_resync_context_t * ctx)
@@ -12599,6 +12603,11 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     uint64_t walk_last_vidf_next_block = 0;
     int64_t walk_repair_entry = -1;      /* that VIDF, when its blockSize pointed straight at the damage */
     uint64_t walk_resync_pos = 0;
+    /* r6 (luna A1 on 83f90f4f): the last retagged VIDF the walk recognised. A later VIDF's gap logic places it; when
+     * none follows (it was the clip's last frame), the end of the walk does. */
+    int walk_retag_seen = 0;
+    mlv_vidf_hdr_t walk_retag_hdr;
+    memset(&walk_retag_hdr, 0, sizeof(walk_retag_hdr));
     video->index_damage_regions = 0;
     video->index_placeholder_frames = 0;
 
@@ -12673,10 +12682,11 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                     retag_ctx.period_us = 1000000.0 * (double)video->MLVI.sourceFpsDenom
                                           / (double)video->MLVI.sourceFpsNom;
                 }
-                if (mlv_block_is_retagged_vidf(video->file[i], block_start, unknown_size, &retag_ctx))
+                if (mlv_block_is_retagged_vidf(video->file[i], block_start, unknown_size, &retag_ctx, &walk_retag_hdr))
                 {
                     ++video->index_damage_regions;
                     walk_damage_since_vidf = 1;
+                    walk_retag_seen = 1;
                 }
                 file_set_pos(video->file[i], block_start + unknown_size, SEEK_SET);
                 continue;
@@ -13091,6 +13101,50 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             file_set_pos(video->file[i], next_block, SEEK_SET);
 
             block_num++;
+        }
+    }
+
+    /* r6 (luna A1 on 83f90f4f): a retagged VIDF that no later VIDF placed (the clip's last frames) is still a lost
+     * frame. When it continues the recording from the last indexed VIDF (frame number and timestamp, the same test
+     * that recognised it), every frame from that VIDF to it becomes a BAD placeholder at its own frame number, so the
+     * clip opens at its full length instead of one frame short. A retagged VIDF a later VIDF already placed, or one
+     * numbered at or before the last indexed VIDF, fails that test and adds nothing. */
+    if (walk_retag_seen && walk_last_vidf_valid && open_mode != MLV_OPEN_PREVIEW
+        && video->MLVI.sourceFpsNom > 0 && video->MLVI.sourceFpsDenom > 0)
+    {
+        const frame_index_t prev = video->video_index[walk_last_vidf_entry];
+        mlv_resync_context_t end_ctx;
+        memset(&end_ctx, 0, sizeof(end_ctx));
+        end_ctx.valid = 1;
+        end_ctx.frame_number = prev.frame_number;
+        end_ctx.timestamp = prev.frame_time;
+        end_ctx.period_us = 1000000.0 * (double)video->MLVI.sourceFpsDenom / (double)video->MLVI.sourceFpsNom;
+        if (mlv_vidf_fields_continue_recording(&walk_retag_hdr, &end_ctx))
+        {
+            /* At most MLV_WALK_MAX_PLACEHOLDER_GAP + 1 frames (the continue test bounds the number gap). */
+            const uint64_t lost = (uint64_t)walk_retag_hdr.frameNumber - prev.frame_number;
+            const double actual = (double)(walk_retag_hdr.timestamp - prev.frame_time);
+            if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, video_frames + lost + 2u))
+            {
+                sprintf(error_message, "Out of memory indexing:  %s", video->path);
+                --video->filenum;
+                return MLV_ERR_IO;
+            }
+            for (uint64_t g = 1; g <= lost; ++g)
+            {
+                frame_index_t * ph = &video->video_index[video_frames];
+                memset(ph, 0, sizeof(*ph));
+                ph->frame_type = 1;
+                ph->chunk_num = prev.chunk_num;
+                ph->frame_number = prev.frame_number + (uint32_t)g;
+                ph->frame_size = 0;   /* placeholder: no data, decodes as a DATA failure (BAD) */
+                ph->frame_offset = prev.frame_offset;
+                ph->block_offset = prev.block_offset;
+                ph->frame_time = (g == lost) ? walk_retag_hdr.timestamp
+                    : prev.frame_time + (uint64_t)((actual * (double)g) / (double)lost);
+                ++video_frames;
+                ++video->index_placeholder_frames;
+            }
         }
     }
 
