@@ -184,7 +184,8 @@ Verdict debayerAdvisorStatusVerdict( Status status, const ClipFacts &facts, cons
 Verdict adviseDebayer( const ClipFacts &facts, const FrameProvider &provider, const DebayerAdvisorRules &rules,
                        bool applyRequested );
 
-/* applyRequested && status ok && mismatch && confidence medium or high. */
+/* applyRequested && status ok && mismatch && recommended is export grade (never None, Simple or Bilinear) && confidence
+ * medium or high. BatchRunner calls it again on the verdict it got, so the receipt's debayer is replaced only on this rule. */
 bool debayerAdvisorShouldApply( const Verdict &verdict, bool applyRequested );
 
 /* The [BATCH] DEBAYER_ADVISOR fields, space separated, no leading space:
