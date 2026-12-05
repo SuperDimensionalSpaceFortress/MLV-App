@@ -3,6 +3,7 @@ param(
     # label=fraction pairs; fraction 0..1 of the slider's range, e.g. "Saturation=0.65"
     [string[]]$Set = @()
 )
+if ($env:COMPUTERNAME -notin @('ULTRA-MAGNUS', 'BACHELOR')) { throw "REFUSED: this helper drives MLVApp and runs only on Ultra-Magnus or Bachelor, not $env:COMPUTERNAME" }
 # Move labelled sliders in our own launched MLV App window via UI Automation RangeValue.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes

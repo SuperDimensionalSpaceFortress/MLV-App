@@ -5,13 +5,10 @@ is built from `guide.html` and `guide.css`.
 
 ## Rebuild
 
-```powershell
-pwsh -NoProfile -File marketing/build.ps1 -Python <python with pypdfium2 and Pillow>
-```
-
-`build.ps1` prints the guide with headless Microsoft Edge. It fails if the in-page layout check
-finds a page whose content overflows or runs into the footer. With `-Python` it also renders every
-page plus a contact sheet into `marketing/.render/` (git-ignored) for visual review.
+There is no rebuild script in the repository yet (card MARKETING-GUIDE-BUILD-SCRIPT-1). The committed
+PDF was printed from `guide.html` with headless Microsoft Edge. Until that card lands, the PDF can't
+be rebuilt from source here and the layout-overflow check can't be re-run. `tools/render_pages.py`
+renders the pages of an existing PDF to PNGs for visual review.
 
 ## Sources and claims
 
@@ -36,13 +33,14 @@ Ultra-Magnus. The capture is driven from the hub but runs on the venue:
 
 - `tools/venue/Submit-VenueJob.ps1` takes the venue claim (`tools/profiling/dual-venue/VenueChain.psm1`),
   submits one job through `tools/profiling/um-run.ps1` to the venue's file-drop agent, and releases the claim.
-- `tools/venue/Build-Job.ps1 -Step <name> -Tag <id>` joins `capture-lib.ps1` (UI Automation, PrintWindow,
-  settings backup) with `step-<name>.ps1` into one job under `.capture/` (git-ignored). The lib refuses to run
-  on any host other than ULTRA-MAGNUS or BACHELOR.
+- A capture job is `capture-lib.ps1` (UI Automation, PrintWindow, settings backup) followed by one
+  `step-<name>.ps1`, joined into one file under `.capture/` (git-ignored) before `Submit-VenueJob.ps1` sends it.
+  The joining script is not committed yet (card MARKETING-GUIDE-BUILD-SCRIPT-1). The lib refuses to run on any
+  host other than ULTRA-MAGNUS or BACHELOR.
 - `step-shots.ps1` is the shot list. It exports the app's settings key
   (`HKCU\Software\magiclantern.MLVApp\MLVApp`) before the launch and re-imports it after. The run checks that
   the restored key is byte-identical (`SETTINGS_RESTORED ... identical=True`).
-- `tools/grab_window.ps1`, `uia.ps1`, `set_sliders.ps1` are the earlier local helpers. Do not use them on PC-MINI3.
+- `tools/grab_window.ps1`, `uia.ps1`, `set_sliders.ps1` are the earlier local helpers. Each one refuses to run on any host other than ULTRA-MAGNUS or BACHELOR.
 ## Reviews
 
 `reviews/` holds the brief, the three champion reviews verbatim (Fable, Sol, Astra) and

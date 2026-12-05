@@ -4,6 +4,7 @@ param(
     [string[]]$Path = @(),
     [switch]$List
 )
+if ($env:COMPUTERNAME -notin @('ULTRA-MAGNUS', 'BACHELOR')) { throw "REFUSED: this helper drives MLVApp and runs only on Ultra-Magnus or Bachelor, not $env:COMPUTERNAME" }
 # Drive our own launched window through UI Automation (no synthetic input).
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes

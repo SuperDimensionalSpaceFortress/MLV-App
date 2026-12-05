@@ -1,4 +1,4 @@
-# Shared helpers for the marketing capture jobs. Build-Job.ps1 prepends this file to a step script, so the job that reaches the
+# Shared helpers for the marketing capture jobs. A job is this file followed by a step script (the joining script is card MARKETING-GUIDE-BUILD-SCRIPT-1), so the job that reaches the
 # venue agent is one self-contained script. Everything here runs ON THE VENUE (Ultra-Magnus or Bachelor), in the agent's
 # interactive desktop session. Nothing here may run on PC-MINI3.
 $ErrorActionPreference = 'Stop'

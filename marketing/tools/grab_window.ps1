@@ -5,6 +5,7 @@ param(
     [switch]$Foreground,
     [long]$Hwnd = 0
 )
+if ($env:COMPUTERNAME -notin @('ULTRA-MAGNUS', 'BACHELOR')) { throw "REFUSED: this helper drives MLVApp and runs only on Ultra-Magnus or Bachelor, not $env:COMPUTERNAME" }
 # Capture the main window of a process to a PNG (screen copy of its rectangle).
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
