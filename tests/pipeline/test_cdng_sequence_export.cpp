@@ -4,6 +4,7 @@
 #include "../../src/batch/BatchRunner.h"
 #include "../../src/dng/dng.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -1696,6 +1697,160 @@ TEST(CdngSequenceExport, WriterProofRulesMatchTheirOracle)
         const bool oracle = token == 1 && source != 0;
         ASSERT_EQ(oracle ? 0 : 2, dngPublishedFinalProofOutcome(0, 1, times, source, 0, token));
     }
+}
+
+/* r16 (adversary 9b682a88 A2, TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): a fake monotonic clock for the budgeted retry
+ * loops. Each try takes tryNs, each sleep wakes lateNs after the time asked, and the lock (or the name) is free for a try
+ * that starts at or after freeAt. No real sleep is taken. */
+struct RetrySim
+{
+    long long now = 0;
+    long long tryNs = 0;
+    long long lateNs = 0;
+    long long freeAt = 0;
+    long long lastTryStart = -1;
+    long long maxTryStart = -1;
+    long long asked = 0;
+    long long maxAsk = 0;
+    int tries = 0;
+    bool stuckClock = false;
+};
+static const long long kRetrySimNever = 1LL << 62;
+static long long retrySimNow(void *ctx)
+{
+    const RetrySim *s = static_cast<const RetrySim *>(ctx);
+    return s->stuckClock ? 0 : s->now;
+}
+static void retrySimSleep(void *ctx, long long ns)
+{
+    RetrySim *s = static_cast<RetrySim *>(ctx);
+    s->asked += ns;
+    if( ns > s->maxAsk ) s->maxAsk = ns;
+    s->now += ns + s->lateNs;
+}
+static int retrySimTry(void *ctx)
+{
+    RetrySim *s = static_cast<RetrySim *>(ctx);
+    const long long start = s->now;
+    s->tries++;
+    s->lastTryStart = start;
+    if( start > s->maxTryStart ) s->maxTryStart = start;
+    s->now += s->tryNs;
+    return start >= s->freeAt ? 1 : 0;
+}
+/* the Windows removal loop of dng_remove_name_of_file (src/dng/dng.c), retry part only: 8 tries, a wait before each of
+ * the first 7 retries (2 ... 100 ms) within the 226 ms budget. 0 removed, 1 left. */
+static int retrySimRemovalLoop(RetrySim &s)
+{
+    static const long long waitMs[7] = { 2, 4, 8, 16, 32, 64, 100 };
+    const long long started = retrySimNow(&s);
+    long long slept = 0;
+    for( int attempt = 0; attempt < 8; ++attempt )
+    {
+        if( retrySimTry(&s) ) return 0;
+        if( attempt < 7 && dngRetryWait(started, &slept, waitMs[attempt] * 1000000LL, 226000000LL, retrySimNow,
+                                        retrySimSleep, &s) != 0 )
+            break;
+    }
+    return 1;
+}
+
+/* r16 (A2): the wait rule against its oracle over every small input */
+TEST(CdngSequenceExport, RetryWaitMatchesItsOracle)
+{
+    for( long long budget = 0; budget <= 40; ++budget )
+        for( long long step = -2; step <= 12; ++step )
+            for( long long elapsed = -3; elapsed <= 45; ++elapsed )
+            {
+                const long long e = elapsed < 0 ? 0 : elapsed;
+                const long long st = step < 1 ? 1 : step;
+                const long long oracle = e >= budget ? -1 : std::min(st, budget - e);
+                ASSERT_EQ(oracle, dngRetryWaitNs(elapsed, step, budget));
+            }
+}
+
+/* r16 (adversary 9b682a88 A2): the POSIX flock wait (10 ms steps, "3 s in all") counted only its 300 sleeps, so each
+ * LOCK_NB call and each late wake-up came on top: with a 10 ms call it returned after about 6 s, with a 16 ms late
+ * wake-up after 7.8 s. Swept here over the try time (0 to 4 s), the late wake-up (0 to 100 ms) and the moment the lock
+ * frees (0 to 4 s in 25 ms steps, and never): no try starts later than 3 s plus one late wake-up, the loop returns
+ * within 3 s plus one try plus one late wake-up, no sleep is longer than the step, and a lock that frees by 3 s minus
+ * one try is always granted. RED with the clock ignored (the pre-r16 rule, sleeps alone count). */
+TEST(CdngSequenceExport, ALockWaitEndsWithinItsBudgetForEveryTryTimeAndLateWakeUp)
+{
+    const long long ms = 1000000LL;
+    const long long step = 10 * ms;
+    const long long budget = 3000 * ms;
+    const long long tryTimes[] = { 0, ms / 20, ms, 10 * ms, 500 * ms, 680 * ms, 750 * ms, 2999 * ms, 3000 * ms, 4000 * ms };
+    const long long lateTimes[] = { 0, ms, 5 * ms, 16 * ms, 100 * ms };
+    int points = 0;
+    for( const long long tryNs : tryTimes )
+        for( const long long lateNs : lateTimes )
+            for( long long freeAt = 0; freeAt <= 4000 * ms + 25 * ms; freeAt += 25 * ms )
+            {
+                RetrySim s;
+                s.tryNs = tryNs;
+                s.lateNs = lateNs;
+                s.freeAt = freeAt > 4000 * ms ? kRetrySimNever : freeAt;
+                const int granted = dngRetryWithinBudget(retrySimTry, step, budget, retrySimNow, retrySimSleep, &s);
+                ASSERT_TRUE(s.now <= budget + lateNs + tryNs);
+                ASSERT_TRUE(s.maxTryStart <= budget + lateNs);
+                ASSERT_TRUE(s.maxAsk <= step);
+                ASSERT_EQ(s.lastTryStart >= s.freeAt ? 1 : 0, granted);
+                if( s.freeAt <= budget - tryNs ) ASSERT_EQ(1, granted);
+                ++points;
+            }
+    ASSERT_EQ(10 * 5 * 162, points);
+}
+
+/* r16 (A2) control: a clock that stands still (or cannot be read) still ends the wait, once the sleeps asked for reach
+ * the budget: 300 sleeps of 10 ms, 301 tries. Passes before and after r16. */
+TEST(CdngSequenceExport, ALockWaitOnAClockThatStandsStillEndsAfterItsSleeps)
+{
+    RetrySim s;
+    s.stuckClock = true;
+    s.tryNs = 1000000LL;
+    s.freeAt = kRetrySimNever;
+    ASSERT_EQ(0, dngRetryWithinBudget(retrySimTry, 10000000LL, 3000000000LL, retrySimNow, retrySimSleep, &s));
+    ASSERT_EQ(3000000000LL, s.asked);
+    ASSERT_EQ(301, s.tries);
+}
+
+/* r16 (A2 sibling, src/dng/dng.c Windows removal backoff): "226 ms in all, never more" counted only the waits asked
+ * for; Sleep wakes on the timer tick (15.6 ms by default), so 7 waits took about 335 ms, plus each try. Swept over the
+ * try time (0 to 20 ms), the late wake-up (0 to 31.25 ms) and the moment the name frees (0 to 400 ms in 5 ms steps, and
+ * never): at most 8 tries, none later than 226 ms plus one late wake-up, the loop ends within 226 ms plus one try plus
+ * one late wake-up, and a handle let go by 30 ms (ACleanupWaitsOutABriefForeignHandle) is always waited out. With an
+ * exact clock and instant tries the waits are still 2, 4, ... 64, 100 ms. RED with the clock ignored. */
+TEST(CdngSequenceExport, ARemovalBackoffEndsWithinItsBudgetForEveryTryTimeAndLateWakeUp)
+{
+    const long long ms = 1000000LL;
+    const long long budget = 226 * ms;
+    const long long tryTimes[] = { 0, ms / 20, ms, 5 * ms, 20 * ms };
+    const long long lateTimes[] = { 0, ms, 15625000LL, 31250000LL };
+    int points = 0;
+    for( const long long tryNs : tryTimes )
+        for( const long long lateNs : lateTimes )
+            for( long long freeAt = 0; freeAt <= 405 * ms; freeAt += 5 * ms )
+            {
+                RetrySim s;
+                s.tryNs = tryNs;
+                s.lateNs = lateNs;
+                s.freeAt = freeAt > 400 * ms ? kRetrySimNever : freeAt;
+                const int left = retrySimRemovalLoop(s);
+                ASSERT_TRUE(s.tries <= 8);
+                ASSERT_TRUE(s.now <= budget + lateNs + tryNs);
+                ASSERT_TRUE(s.maxTryStart <= budget + lateNs);
+                ASSERT_EQ(s.lastTryStart >= s.freeAt ? 0 : 1, left);
+                if( s.freeAt <= 30 * ms ) ASSERT_EQ(0, left);
+                ++points;
+            }
+    ASSERT_EQ(5 * 4 * 82, points);
+    RetrySim exact;
+    exact.freeAt = kRetrySimNever;
+    ASSERT_EQ(1, retrySimRemovalLoop(exact));
+    ASSERT_EQ(8, exact.tries);
+    ASSERT_EQ(226 * ms, exact.asked);
+    ASSERT_EQ(100 * ms, exact.maxAsk);
 }
 
 #ifndef Q_OS_WIN

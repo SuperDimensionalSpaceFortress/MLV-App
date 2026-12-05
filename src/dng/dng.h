@@ -247,6 +247,21 @@ int dngFileTimesSame(long long a_mtime_sec, long long a_mtime_nsec, long long a_
  * reported published: dngCommitPartial removes that final or flags it (DNG_COMMIT_TOKEN_FINAL_REMOVED / _LEFT). */
 int dngPublishedFinalProofOutcome(int number_same, int bytes_same, int attrs_same, int source_same, int times_proven,
                                   int token_same);
+/* DNG-PUBLISH-RACE-HARDEN-1 r16 (adversary 9b682a88 A2), any host: the waits of a retry loop that keeps a total budget
+ * on a monotonic clock (the POSIX flock wait: 10 ms steps, 3 s; the Windows removal backoff: 2 ... 100 ms, 226 ms).
+ * dngRetryWaitNs: the wait before the next try when `elapsed_ns` of the budget are spent: `step_ns` (at least 1), cut to
+ * what is left, or -1 when nothing is left (no further try).
+ * dngRetryWait: one such wait, measured from `started_ns` on `now_ns`; `*slept_ns` (0 before the first) adds up the
+ * sleeps asked for and counts as the time spent whenever the clock reads less, so a clock that stands still or cannot be
+ * read still ends the loop once the sleeps reach the budget. Sleeps on `sleep_ns` and returns 0, or -1 without sleeping.
+ * dngRetryWithinBudget: tries `try_once` (1 done, 0 busy: again, -1 refused for good) until it answers 1 (returns 1),
+ * -1 (returns 0), or the budget is spent (returns 0). Bound: no try starts later than the budget plus one late wake-up,
+ * and the loop returns within the budget plus one try plus one late wake-up. */
+long long dngRetryWaitNs(long long elapsed_ns, long long step_ns, long long budget_ns);
+int dngRetryWait(long long started_ns, long long * slept_ns, long long step_ns, long long budget_ns,
+                 long long (*now_ns)(void * ctx), void (*sleep_ns)(void * ctx, long long ns), void * ctx);
+int dngRetryWithinBudget(int (*try_once)(void * ctx), long long step_ns, long long budget_ns,
+                         long long (*now_ns)(void * ctx), void (*sleep_ns)(void * ctx, long long ns), void * ctx);
 /* INAPP-BATCH-SPLIT-B-RUNNER-1 r7 (adversary c5d51302 A2), test-only: makes the next commits over an EXISTING final fail
  * at one step, so the fail-closed path can be shown on any host. 0 = off, 1 = opening the existing final fails,
  * 2 = a write into the existing final fails.

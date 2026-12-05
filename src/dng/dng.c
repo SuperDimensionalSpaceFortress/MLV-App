@@ -3220,6 +3220,75 @@ int dngPublishedFinalProofOutcome(int number_same, int bytes_same, int attrs_sam
     return dngPublishedFinalOutcome(number_same, bytes_same, attrs_same, source_same);
 }
 
+/* r16 (adversary 9b682a88 A2): the waits of a retry loop that keeps a total budget (dng.h), compiled on every host. Before
+ * r16 the flock wait counted only the sleeps it asked for (300 of 10 ms, "3 s in all") and the Windows removal backoff
+ * did the same (226 ms), so the time each try took and each late wake-up came on top, without limit. */
+long long dngRetryWaitNs(long long elapsed_ns, long long step_ns, long long budget_ns)
+{
+    if(elapsed_ns < 0) elapsed_ns = 0;
+    if(step_ns < 1) step_ns = 1;
+    if(elapsed_ns >= budget_ns) return -1;
+    const long long left = budget_ns - elapsed_ns;
+    return step_ns < left ? step_ns : left;
+}
+
+int dngRetryWait(long long started_ns, long long * slept_ns, long long step_ns, long long budget_ns,
+                 long long (*now_ns)(void * ctx), void (*sleep_ns)(void * ctx, long long ns), void * ctx)
+{
+    long long elapsed = now_ns(ctx) - started_ns;
+    if(elapsed < *slept_ns) elapsed = *slept_ns; /* a clock that stands still (or cannot be read): the sleeps count */
+    const long long wait = dngRetryWaitNs(elapsed, step_ns, budget_ns);
+    if(wait < 0) return -1;
+    sleep_ns(ctx, wait);
+    *slept_ns += wait;
+    return 0;
+}
+
+int dngRetryWithinBudget(int (*try_once)(void * ctx), long long step_ns, long long budget_ns,
+                         long long (*now_ns)(void * ctx), void (*sleep_ns)(void * ctx, long long ns), void * ctx)
+{
+    const long long started = now_ns(ctx);
+    long long slept = 0;
+    for(;;)
+    {
+        const int got = try_once(ctx);
+        if(got != 0) return got > 0 ? 1 : 0;
+        if(dngRetryWait(started, &slept, step_ns, budget_ns, now_ns, sleep_ns, ctx) != 0) return 0;
+    }
+}
+
+/* r16: the real clock and sleep of those loops. Without a monotonic clock the time reads 0 and the sleeps alone count. */
+static long long dng_retry_now_ns(void * ctx)
+{
+    (void)ctx;
+#if defined(_WIN32) || defined(__WIN32)
+    LARGE_INTEGER freq, now;
+    if(!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0 || !QueryPerformanceCounter(&now)) return 0;
+    return (now.QuadPart / freq.QuadPart) * 1000000000LL + ((now.QuadPart % freq.QuadPart) * 1000000000LL) / freq.QuadPart;
+#elif defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if(clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long long)ts.tv_sec * 1000000000LL + (long long)ts.tv_nsec;
+#else
+    return 0;
+#endif
+}
+
+static void dng_retry_sleep_ns(void * ctx, long long ns)
+{
+    (void)ctx;
+#if defined(_WIN32) || defined(__WIN32)
+    Sleep((DWORD)((ns + 999999LL) / 1000000LL));
+#elif defined(CLOCK_MONOTONIC)
+    struct timespec delay;
+    delay.tv_sec = (time_t)(ns / 1000000000LL);
+    delay.tv_nsec = (long)(ns % 1000000000LL);
+    (void)nanosleep(&delay, NULL);
+#else
+    (void)ns;
+#endif
+}
+
 /* the errno dngCommitPartial leaves with DNG_COMMIT_NO_ATOMIC_PUBLISH */
 #if defined(ENOTSUP)
 #define DNG_NO_ATOMIC_PUBLISH_ERRNO ENOTSUP
@@ -3839,9 +3908,26 @@ static int dng_append_writer_token(int fd, unsigned char * token, long long * to
 /* r12 (adversary 6f85d955 A1): an exclusive flock of `fd`; 1 granted, 0 not (seam 43: a volume without flock).
  * r12 (adversary f792e342 A2): never a blocking wait. Another process can hold a lock on the file for as long as it
  * likes, and a blocking flock then never returned (the final kept aside, the commit and its writer thread hung). Each
- * attempt is LOCK_NB, a busy lock is asked again after 10 ms, and after DNG_LOCK_ATTEMPTS (3 s in all) the lock is
- * not granted (0), which every caller handles as a volume without flock. */
-#define DNG_LOCK_ATTEMPTS 300
+ * attempt is LOCK_NB, a busy lock is asked again after 10 ms, and then the lock is not granted (0), which every caller
+ * handles as a volume without flock.
+ * r16 (adversary 9b682a88 A2): "3 s in all" counted only the 300 sleeps, so the time of each flock call and each late
+ * wake-up came on top. Now the 3 s budget is read on the monotonic clock (dngRetryWithinBudget): a sleep never runs
+ * past it, no try starts later than one late wake-up after it, and the wait ends within 3 s plus one LOCK_NB call and
+ * one late wake-up. */
+#define DNG_LOCK_STEP_NS 10000000LL
+#define DNG_LOCK_BUDGET_NS 3000000000LL
+static int dng_lock_try(void * ctx)
+{
+    if(flock(*(const int *)ctx, LOCK_EX | LOCK_NB) == 0) return 1;
+    if(errno == EINTR) return 0;
+#if defined(EWOULDBLOCK)
+    if(errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+#else
+    if(errno == EAGAIN) return 0;
+#endif
+    return -1;
+}
+
 static int dng_lock_fd(int fd)
 {
     if(dng_replace_failure_stage == 43) /* r12 test seam: flock is not supported on this volume */
@@ -3849,23 +3935,8 @@ static int dng_lock_fd(int fd)
         errno = EOPNOTSUPP;
         return 0;
     }
-    for(int attempt = 0; attempt < DNG_LOCK_ATTEMPTS; attempt++)
-    {
-        if(flock(fd, LOCK_EX | LOCK_NB) == 0) return 1;
-        if(errno == EINTR) continue;
-#if defined(EWOULDBLOCK)
-        if(errno != EAGAIN && errno != EWOULDBLOCK) return 0;
-#else
-        if(errno != EAGAIN) return 0;
-#endif
-#if defined(CLOCK_MONOTONIC)
-        struct timespec delay;
-        delay.tv_sec = 0;
-        delay.tv_nsec = 10000000L;
-        (void)nanosleep(&delay, NULL);
-#endif
-    }
-    return 0;
+    return dngRetryWithinBudget(dng_lock_try, DNG_LOCK_STEP_NS, DNG_LOCK_BUDGET_NS, dng_retry_now_ns, dng_retry_sleep_ns,
+                                &fd);
 }
 
 /* r12: whether the open file `fd` ends in `token` at token_at and nothing after it: 1 yes, 0 no, -1 cannot be read */
@@ -4465,11 +4536,16 @@ static int dng_name_identity(const char * path, unsigned long long * id_volume, 
  * FileDispositionInfo after the name was moved out of the folder by the same handle (G6, dng_rename_handle_aside_w).
  * A name another process holds open without delete sharing (a scanner, a sync client, an indexer) cannot be opened so
  * (ERROR_SHARING_VIOLATION), nor can a name still delete-pending (ERROR_ACCESS_DENIED; r10, Grok G9: both wait):
- * it is retried after a short wait that doubles (2, 4, ... 64, then 100 ms; 226 ms in all over the 8 tries, never more),
- * and then left (1). Before r9 the 8 tries ran back to back, all within a moment, so such a handle held for a few
- * milliseconds failed a re-export whose final already held the new frame (DNG_COMMIT_PARTIAL_LEFT). */
+ * it is retried after a short wait that doubles (2, 4, ... 64, then 100 ms), and then left (1). Before r9 the 8 tries
+ * ran back to back, all within a moment, so such a handle held for a few milliseconds failed a re-export whose final
+ * already held the new frame (DNG_COMMIT_PARTIAL_LEFT).
+ * r16 (adversary 9b682a88 A2 sibling): "226 ms in all, never more" counted only the waits asked for; Sleep wakes on the
+ * system timer tick (often 15.6 ms), so the 7 waits took longer, and each try's own time came on top. Now the 226 ms are
+ * read on the monotonic clock (dngRetryWait): a wait is cut to what is left, none starts once they are spent, and the
+ * retries end within 226 ms plus one try and one late wake-up. */
 #if defined(_WIN32) || defined(__WIN32)
 static const DWORD dng_remove_retry_wait_ms[7] = { 2, 4, 8, 16, 32, 64, 100 };
+#define DNG_REMOVE_RETRY_BUDGET_NS 226000000LL
 
 /* r9 (HUB RULING 2026-12-04T18:14:28Z, G6): gives the file open as `h` (by the name path_w, with DELETE access) a new name
  * in its folder that nothing has (".dnggone-<pid>-<n>", a short leaf of its own, so a leaf at the 255-character limit
@@ -4668,6 +4744,8 @@ static int dng_remove_name_by_moving_aside(const char * path, unsigned long long
 static int dng_remove_name_of_file(const char * path, unsigned long long id_volume, unsigned long long id_file)
 {
 #if defined(_WIN32) || defined(__WIN32)
+    const long long retry_started = dng_retry_now_ns(NULL);
+    long long retry_slept = 0;
     for(int attempt = 0; attempt < 8; attempt++)
     {
         if(dng_replace_failure_stage == 34 && attempt == 0) /* test seam: another process holds the name open, briefly */
@@ -4684,8 +4762,10 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
             if(open_error == ERROR_SHARING_VIOLATION || open_error == ERROR_ACCESS_DENIED)
             {
                 /* r9 (G7), r10 (Grok G9): a sharing violation and an access denied (a delete-pending name answers it)
-                 * both wait, and only before another try (none after the eighth) */
-                if(attempt < 7) Sleep(dng_remove_retry_wait_ms[attempt]);
+                 * both wait, and only before another try (none after the eighth). r16: within the 226 ms budget. */
+                if(attempt < 7 && dngRetryWait(retry_started, &retry_slept, (long long)dng_remove_retry_wait_ms[attempt] * 1000000LL,
+                                               DNG_REMOVE_RETRY_BUDGET_NS, dng_retry_now_ns, dng_retry_sleep_ns, NULL) != 0)
+                    break; /* the budget is spent: left (1) */
                 continue;
             }
             return 1; /* cannot tell */
