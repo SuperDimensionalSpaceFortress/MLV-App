@@ -195,9 +195,20 @@ static bool isBuildOutputPath(const QString & rel)
     return outputFolders.contains(top) || top.startsWith(QStringLiteral("build"));
 }
 
+// Reads a whole source file; false when it cannot be opened. The scan below takes it as a seam so a test can make one
+// file unreadable without an OS-specific file lock.
+using SourceReader = bool (*)(const QString & path, QByteArray * text);
+static bool readWholeSource(const QString & path, QByteArray * text)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    *text = file.readAll();
+    return true;
+}
+
 // The sorted paths (relative to root) of the source files under root that name DebayerAdvisor; *scanned counts the
 // source files read.
-static QStringList sourcesNamingTheAdvisor(const QString & root, int * scanned)
+static QStringList sourcesNamingTheAdvisor(const QString & root, int * scanned, SourceReader read = readWholeSource)
 {
     const QStringList suffixes{ QStringLiteral("cpp"), QStringLiteral("h"), QStringLiteral("hpp"), QStringLiteral("c"),
                                 QStringLiteral("mm"), QStringLiteral("ui"), QStringLiteral("pro"), QStringLiteral("pri"),
@@ -210,9 +221,9 @@ static QStringList sourcesNamingTheAdvisor(const QString & root, int * scanned)
         if (isBuildOutputPath(rel)) continue;
         if (!suffixes.contains(QFileInfo(path).suffix().toLower())) continue;
         ++*scanned;
-        QFile file(path);
-        if (!file.open(QIODevice::ReadOnly)) continue;
-        if (QString::fromUtf8(file.readAll()).contains(QStringLiteral("DebayerAdvisor"), Qt::CaseInsensitive))
+        QByteArray text;
+        if (!read(path, &text)) continue;
+        if (QString::fromUtf8(text).contains(QStringLiteral("DebayerAdvisor"), Qt::CaseInsensitive))
             naming << rel;
     }
     naming.sort();
@@ -262,6 +273,39 @@ TEST(DebayerAdvisorWiring, TheGuiCallerScanSkipsEveryQmakeOutputFolder)
     int scanned = 0;
     const QStringList naming = sourcesNamingTheAdvisor(root, &scanned);
     ASSERT_EQ(std::string("MLVApp.pro,dialogs/Caller.cpp,main.cpp"), naming.join(QLatin1Char(',')).toStdString());
+}
+
+// r6 (adversary A2): a source file the scan cannot open (another process holding it with a sharing mode that denies
+// reads) was counted as scanned and then skipped, so a real caller in it went unreported and the no-caller test could
+// pass. An unreadable source is reported as unreadable:<path>, which no expected list contains. Control: the readable
+// files around it are still reported as before.
+static bool readAllButTheDialogCaller(const QString & path, QByteArray * text)
+{
+    if (path.endsWith(QStringLiteral("/dialogs/Caller.cpp"))) return false;
+    return readWholeSource(path, text);
+}
+
+TEST(DebayerAdvisorWiring, TheGuiCallerScanReportsASourceItCannotRead)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString root = dir.path();
+    const QByteArray names("// DebayerAdvisor\n");
+    const auto plant = [&root](const QString & rel, const QByteArray & text) -> bool {
+        const QString path = root + QLatin1Char('/') + rel;
+        if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly)) return false;
+        return file.write(text) == text.size();
+    };
+    ASSERT_TRUE(plant(QStringLiteral("main.cpp"), names));
+    ASSERT_TRUE(plant(QStringLiteral("MLVApp.pro"), names));
+    ASSERT_TRUE(plant(QStringLiteral("dialogs/Caller.cpp"), names));
+    ASSERT_TRUE(plant(QStringLiteral("MainWindow.cpp"), QByteArray("int unrelated;\n")));
+    int scanned = 0;
+    const QStringList naming = sourcesNamingTheAdvisor(root, &scanned, readAllButTheDialogCaller);
+    ASSERT_EQ(4, scanned);
+    ASSERT_EQ(std::string("MLVApp.pro,main.cpp,unreadable:dialogs/Caller.cpp"), naming.join(QLatin1Char(',')).toStdString());
 }
 
 // ---- (5) the CLI ----------------------------------------------------------------------------------------------------
