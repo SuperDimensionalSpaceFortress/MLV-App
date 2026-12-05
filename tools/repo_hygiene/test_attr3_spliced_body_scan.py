@@ -368,7 +368,8 @@ _allow("Get-AttrCudaEligibilityVerdict", _LOCAL_BLOCK, ("R3", "& $read", 8))
 # r10 (CoS G7, adversary pass 13 A4 / pass 14 A5): every bound check reads Test-AttrCudaBudgetSpent through two pure blocks: $overBudget (12 = the 11 inline checks plus $snapSpent, now
 # { & $overBudget }) and $dispatchSpent (2: the baseline and tree dispatch guards, with the scan's timeout as the allowance needed); $budgetElapsed is read only inside those two (2), and
 # $inBase reads $snapSpent (1) instead of its own inline comparison.
-_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 18), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 12), ("R3", "& $budgetElapsed", 2),
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r13 (adversary pass 20 A1): $snapSpent reads $budgetElapsed itself with the 100 ms dispatch margin (-NeedMs 100) instead of & $overBudget: 11 and 3.
+_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 18), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 11), ("R3", "& $budgetElapsed", 3),
        ("R3", "& $dispatchSpent", 2), ("R3", "& $snapSpent", 1))
 # ---- EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): the baseline handle pins ----
 # r2 (the full suite's test_no_allowlist_row_is_stale_or_unexplained): every reason is ONE line of at most 220 characters; the r1 detail moved into these comments.

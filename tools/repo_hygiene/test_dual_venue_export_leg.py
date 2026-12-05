@@ -5639,7 +5639,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$goneH = Open-AttrCudaProcessBaselinePins -Baseline @{ 601 = [int64[]]@(1) } -OpenPin { param($Id, $Ticks) [pscustomobject]@{ state = 'gone'; win32Error = 87; probe = $null; reopen = $null; handle = (& $mkH 601) } }\n"
             "$o['noisyOk'] = $noisy.ok; $o['goneOk'] = $goneH.ok; $o['a3Disposed'] = @($global:disposed | Sort-Object)\n"
             # r1 fix 2 (adversary on 6e97ab25): A2 an open that FINISHES past the bound; A3 an opener that emits its record and then throws; A4 two keys naming one pid
-            "$global:disposed.Clear(); $global:fakeMs = 4999.0\n"
+            # r13 (adversary pass 20 A1): the opener's callback keeps the 100 ms dispatch margin, so the last in-time open starts at 4800 ms (4999 is now refused before the open)
+            "$global:disposed.Clear(); $global:fakeMs = 4800.0\n"
             "$lastLate = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1) } -OpenPin $late -BudgetMs 5000 -Clock { $global:fakeMs }\n"
             "$o['lastLateOk'] = $lastLate.ok; $o['lastLateError'] = $lastLate.error; $o['lastLateDisposed'] = @($global:disposed)\n"
             "$global:disposed.Clear()\n"
@@ -6804,7 +6805,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             f"$m = Import-Module '{str(venue).replace(chr(39), chr(39) * 2)}' -Force -DisableNameChecking -PassThru\n"
             "if (-not ('MlvVenueBoundedJob2' -as [type])) { Add-Type -TypeDefinition (& $m { $script:VenueBoundedJobSource }) }\n"
             "$job = [MlvVenueBoundedJob2]::Create()\n"
-            "$w = { param($c) & $m { param($j, $cc) [bool](Wait-VenueBoundedJobEmpty -Job $j -Clock $cc -BoundMs 100) } $job $c }\n"
+            "$w = { param($c) & $m { param($j, $cc) [bool](Wait-VenueBoundedJobEmpty -Job $j -Clock $cc -BoundMs 300) } $job $c }\n"
             "$o = [ordered]@{}\n"
             "$o['blank'] = & $w { ' ' }\n"
             "$global:n = 0; $o['lastMissing'] = & $w { $global:n++; if ($global:n -le 2) { 0.0 } }\n"

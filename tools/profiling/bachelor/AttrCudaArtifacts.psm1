@@ -5328,17 +5328,19 @@ function Wait-AttrCudaProcessJobEmpty {
         # r13 (adversary pass 20 A1 on 53a9e769): a callback a native read calls is spent 100 ms before the bound (the dispatch margin): the callback returns and the native read starts on no clock
         $jobSpent = [Func[bool]]{ -not (($WaitMs - $watch.Elapsed.TotalMilliseconds) -ge 100.0) }
         $rootRead = @(try { if ($null -ne $RootInJob) { & $RootInJob } else { [AttrCudaWin32.ProcessJobNative3]::Contains($jobHandle, $RootHandle, $jobSpent) } } catch { 'unreadable' })
-        if ($rootRead.Count -eq 1 -and $null -eq $rootRead[0] -and $watch.Elapsed.TotalMilliseconds -ge $WaitMs) { return (& $answer $false @() 'deadline-exceeded') }
+        # r13: a null answer the callback's margin refused (less than 100 ms left) is the deadline too, never root-not-in-job
+        if ($rootRead.Count -eq 1 -and $null -eq $rootRead[0] -and -not (($WaitMs - $watch.Elapsed.TotalMilliseconds) -ge 100.0)) { return (& $answer $false @() 'deadline-exceeded') }
         if ($rootRead.Count -ne 1 -or -not ($rootRead[0] -is [bool]) -or -not $rootRead[0]) { return (& $answer $false @() 'root-not-in-job') }
         $left = @()
         while ($true) {
-            if ($watch.Elapsed.TotalMilliseconds -ge $WaitMs) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
+            # r13: no read starts once its callback would refuse it (less than the 100 ms dispatch margin left); the survivors of the last read stand
+            if (-not (($WaitMs - $watch.Elapsed.TotalMilliseconds) -ge 100.0)) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
             $listed = @(try { if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative3]::ListedPids($jobHandle, $jobSpent) } } catch { 'unreadable' })
             # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on e3b0392f): a read that ended at exactly the bound left no allowance, so it is late too (was -gt)
             $late = $watch.Elapsed.TotalMilliseconds -ge $WaitMs
             $readable = ($listed.Count -gt 0) -and (@($listed | Where-Object { -not ($_ -is [long]) }).Count -eq 0) -and (@($listed | Where-Object { $_ -is [long] -and $_ -eq [int64]$PID }).Count -eq 1)
             # r10: a list the bound refused (ListedPids answered null because the check read spent) is the deadline, not an unreadable job
-            if (-not $readable -and $late -and $listed.Count -eq 1 -and $null -eq $listed[0]) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
+            if (-not $readable -and ($late -or -not (($WaitMs - $watch.Elapsed.TotalMilliseconds) -ge 100.0)) -and $listed.Count -eq 1 -and $null -eq $listed[0]) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
             if (-not $readable) { return (& $answer $false @() 'job-unreadable') }
             $left = @($listed | Where-Object { $_ -ne [int64]$PID } | Sort-Object)
             if ($late) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
