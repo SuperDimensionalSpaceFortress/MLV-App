@@ -6706,6 +6706,83 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                     break
         self.assertEqual(stale, [], "a changed native definition kept its type name: a host that loaded the older module keeps the older code")
 
+    # r13 (adversary pass 19 A1 and A2 on 8322b174): the PowerShell work between a dispatch guard's clock sample and the dispatch itself (validating the guard's answer, binding the next
+    # call, building the record, evaluating BeginInvoke or Get-CimInstance's arguments) runs on no clock, so a guard that reads the time strictly inside the bound is not enough. Each
+    # guard now reserves a 100 ms dispatch margin (the margin Wait-AttrCudaProcessTreeGone already keeps for its scans): it dispatches only while the bound less the sample still holds the
+    # margin (plus, for a CIM query, its own timeout). Only a thread suspended for 100 ms or more between the sample and the dispatch can still start one late.
+    DISPATCH_MARGIN_MS = 100.0
+
+    def test_r13_pass19_a1_timing_sweep_no_background_compile_is_dispatched_inside_the_dispatch_margin(self) -> None:
+        """r13 (adversary pass 19 A1 on 8322b174, introduced, major; sibling VenueChain.psm1 :2717): a bounded call's -InTime read 4999.9 ms against a 5000 ms bound, and the
+        validation of the answer plus the record construction carried BeginInvoke to 5000.2 ms. The sweep runs the call's own $callInTime (taken from the source of
+        Invoke-VenueBoundedProcess, so it runs unchanged on the code before the fix) against a fake clock: the guard's sample e from 4800 to 5000 ms in 5 ms steps, and every later
+        read e + d for a drift d in {0, 0.3, 50, 99.9} ms (the unclocked work up to the dispatch), for BOTH compiles (job and pin; their bodies are stubbed so nothing compiles).
+        A compile is dispatched iff e + 100 < 5000, so no dispatch happens at e + d >= 5000 for any drift under the margin."""
+        module = DV / "VenueChain.psm1"
+        text = module.read_text(encoding="utf-8")
+        call = text[text.index("function Invoke-VenueBoundedProcess"):text.index("function Get-VenueDriverScriptMissing")]
+        m = re.search(r"\$callInTime = \{(.*?)\}\.GetNewClosure\(\)", call)
+        self.assertIsNotNone(m, "Invoke-VenueBoundedProcess builds its compile guard $callInTime")
+        guard = m.group(1).replace("'", "''")
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{str(module).replace(chr(39), chr(39) * 2)}' -Force -DisableNameChecking -PassThru\n"
+            f"$guardText = '{guard}'\n"
+            "$rows = & $m { param($guardText)\n"
+            "  $script:VenueBoundedJobCompileScript = 'param($s) 1'\n"
+            "  function script:Initialize-AttrCudaProcessPinNative { 1 }\n"
+            "  $out = [Collections.Generic.List[object]]::new()\n"
+            "  foreach ($d in 0.0, 0.3, 50.0, 99.9) { for ($e = 4800.0; $e -le 5000.0; $e += 5.0) {\n"
+            "    foreach ($rec in @($script:VenueBoundedJobCompile, $script:VenuePinNativeCompile)) { if ($null -ne $rec -and $rec -ne $false) { try { [void]$rec.ps.EndInvoke($rec.async) } catch { }; $rec.ps.Dispose() } }\n"
+            "    $script:VenueBoundedJobCompile = $null; $script:VenuePinNativeCompile = $null\n"
+            "    $global:n = 0; $global:e = $e; $global:d = $d\n"
+            "    $callMs = { $global:n++; if ($global:n -eq 1) { $global:e } else { $global:e + $global:d } }\n"
+            "    $TimeoutSec = 5\n"
+            "    $callInTime = ([scriptblock]::Create($guardText)).GetNewClosure()\n"
+            "    $null = Start-VenueBoundedJobCompile -InTime $callInTime\n"
+            "    $global:n = 0\n"
+            "    Start-VenuePinNativeCompile -InTime $callInTime\n"
+            "    $out.Add(@($e, $d, ($null -ne $script:VenueBoundedJobCompile -and $script:VenueBoundedJobCompile -ne $false), ($null -ne $script:VenuePinNativeCompile -and $script:VenuePinNativeCompile -ne $false))) } }\n"
+            "  foreach ($rec in @($script:VenueBoundedJobCompile, $script:VenuePinNativeCompile)) { if ($null -ne $rec -and $rec -ne $false) { try { [void]$rec.ps.EndInvoke($rec.async) } catch { }; $rec.ps.Dispose() } }\n"
+            "  $script:VenueBoundedJobCompile = $null; $script:VenuePinNativeCompile = $null\n"
+            "  , $out.ToArray() } $guardText\n"
+            "ConvertTo-Json -Compress -Depth 4 -InputObject @($rows)\n")
+        p = run_pwsh(["-Command", script], timeout=300)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        rows = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(rows), 4 * 41, f"every sweep point ran: {len(rows)}")
+        late = [r for r in rows if (r[2] or r[3]) and r[0] + r[1] >= 5000.0]
+        self.assertEqual(late, [], "a background compile was dispatched with the clock at or past the 5000 ms bound (e, d, job, pin)")
+        wrong = [r for r in rows if r[2] != (r[0] + self.DISPATCH_MARGIN_MS < 5000.0) or r[3] != (r[0] + self.DISPATCH_MARGIN_MS < 5000.0)]
+        self.assertEqual(wrong, [], "each compile is dispatched iff the guard's sample leaves the 100 ms dispatch margin (e, d, job, pin)")
+
+    def test_r13_pass19_a2_timing_sweep_no_cim_query_is_granted_a_timeout_that_no_longer_fits_at_dispatch(self) -> None:
+        """r13 (adversary pass 19 A2 on 8322b174, introduced, major; siblings AttrCudaArtifacts.psm1 :5729, VenueChain.psm1 :2778 :2849 :2873): $dispatchSpent sampled the call clock at
+        3999.9 ms against a 5000 ms bound and a 1 s CIM timeout; the predicate and the dispatch work brought the time to 4000.2 ms, and Get-CimInstance started with a 1000 ms timeout and
+        999.8 ms left. Sweep (fake clock; Get-CimInstance is a counting stub, so no query runs): the dispatch sample e swept across the bound less the timeout (from bound - timeout - 300
+        to bound - timeout + 200 ms in 10 ms steps), every later read e + d for d in {0, 0.3, 50, 99.9} ms, for -OperationTimeoutSec 1 and 2 against -BudgetMs 5000, on the cold listing
+        (-BaselineOnly) and on the tree snapshot. A query is dispatched iff bound - e >= timeout + 100, so none starts with less than its own timeout left at e + d."""
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"Import-Module '{str(ARTIFACTS_MODULE).replace(chr(39), chr(39) * 2)}' -Force -DisableNameChecking\n"
+            "function global:Get-CimInstance { $global:q++; $global:at = $global:e + $global:d; @() }\n"
+            "$rows = [Collections.Generic.List[object]]::new()\n"
+            "foreach ($sec in 1, 2) { foreach ($d in 0.0, 0.3, 50.0, 99.9) { for ($e = 5000.0 - $sec * 1000.0 - 300.0; $e -le 5000.0 - $sec * 1000.0 + 200.0; $e += 10.0) { foreach ($path in 'baseline', 'tree') {\n"
+            "  $global:q = 0; $global:n = 0; $global:e = $e; $global:d = $d; $global:at = $null\n"
+            "  $clock = { $global:n++; if ($global:n -eq 1) { $global:e } else { $global:e + $global:d } }\n"
+            "  if ($path -eq 'baseline') { $null = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec $sec -BudgetMs 5000.0 -Clock $clock }\n"
+            "  else { $null = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Baseline @{ 4 = 1L } -OperationTimeoutSec $sec -BudgetMs 5000.0 -Clock $clock }\n"
+            "  $rows.Add(@($sec, $path, $e, $d, $global:q)) } } } }\n"
+            "ConvertTo-Json -Compress -Depth 4 -InputObject @($rows)\n")
+        p = run_pwsh(["-Command", script], timeout=300)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        rows = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(rows), 2 * 4 * 51 * 2, f"every sweep point ran: {len(rows)}")
+        late = [r for r in rows if r[4] and 5000.0 - (r[2] + r[3]) < r[0] * 1000.0]
+        self.assertEqual(late, [], "a CIM query was dispatched with less than its own timeout left (sec, path, e, d, queries)")
+        wrong = [r for r in rows if (r[4] == 1) != (5000.0 - r[2] >= r[0] * 1000.0 + self.DISPATCH_MARGIN_MS)]
+        self.assertEqual(wrong, [], "a query is dispatched iff the sample leaves its timeout plus the 100 ms dispatch margin (sec, path, e, d, queries)")
+
     def test_pin_r11_a4_sibling_the_snapshot_budget_is_taken_as_given(self) -> None:
         """r11 (adversary pass 15 advisory A4 siblings on 5f2be8bb): Get-AttrCudaProcessTreeSnapshot declared -BudgetMs [double] as well, so an explicit $null bound to 0.0 and the
         listing ran unbounded. It is taken as given, like the opener's: an explicit $null is spent and the listing is not taken (no baseline). Control: a numeric zero lists."""
