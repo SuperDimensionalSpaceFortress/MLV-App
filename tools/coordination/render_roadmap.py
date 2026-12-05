@@ -64,6 +64,8 @@ shorter header, no owner section; with an owner row a header no larger that poin
 length on a ladder of PARKED_NOTE_STEP (10) characters from NOTE_MAX down to none, then parked lines are capped behind one
 `- ... and N more parked (card-queue.json)` line. The layout keeping the most lines, then the longest notes, wins. Line sizes are summed,
 not re-rendered, so the tier costs O(n). When no form fits, the smallest is written. Open rows, the drain section and scope notes are never cut.
+r3 (pass 7 A1): within one render() each note is normalised once, each stamp read as a UTC day once and each row serialised once, and owner
+caps at or above the longest owner list (which all render the OWNER_LIST_MAX text) are skipped: 22000 parked 5400-char notes, 22 s -> 1.3 s.
 """
 
 from __future__ import annotations
@@ -73,6 +75,7 @@ import json
 import re
 import sys
 import calendar
+import functools
 from datetime import date, datetime, timedelta
 from fractions import Fraction   # exact instants: a rational number has no precision context to round in
 import math
@@ -222,8 +225,11 @@ def _instant(stamp: str) -> Fraction:
     return Fraction(secs) + (Fraction(int(digits), 10 ** len(digits)) if digits else Fraction(0))
 
 
+@functools.lru_cache(maxsize=None)
 def _utc_day(stamp: str) -> date:
-    """The UTC calendar day of a stamp (an offset can move it off the date its text starts with)."""
+    """The UTC calendar day of a stamp (an offset can move it off the date its text starts with).
+    (ROADMAP-RENDER-PARKED-BUDGET-1 r3, pass 7 A1 class sweep) memoised: every owner cap re-read each open row's stamp as an exact
+    instant (22000 open rows x 26 caps: 6.6 s). render() clears the memo when it returns."""
     whole = math.floor(_instant(stamp))   # exact floor of a rational: 23:59:59.999.. stays on its own day
     try:
         return date(1970, 1, 1) + timedelta(seconds=whole)
@@ -252,8 +258,20 @@ def _landed_stamp(r: dict) -> str:
 
 def _canonical(r: dict) -> str:
     """(r3 pass-7 A3) the row as canonical JSON: the last sort key, so rows that tie on every other key (a duplicate card id
-    whose stamps name the same instant, e.g. 00:00:00Z and 01:00:00+01:00) render in one order whatever the input order."""
-    return json.dumps(r, sort_keys=True, ensure_ascii=True)
+    whose stamps name the same instant, e.g. 00:00:00Z and 01:00:00+01:00) render in one order whatever the input order.
+    (ROADMAP-RENDER-PARKED-BUDGET-1 r3, pass 7 A1) While render() runs, each row is serialised once, not once per sort (5 sorts of every
+    row: 110000 dumps of 5400-char rows on a 22000-row board). The memo keeps the row itself, so a reused id() never returns another's text."""
+    memo = _CANONICAL_MEMO.get("rows")
+    if memo is None:
+        return json.dumps(r, sort_keys=True, ensure_ascii=True)
+    hit = memo.get(id(r))
+    if hit is None or hit[0] is not r:
+        hit = memo[id(r)] = (r, json.dumps(r, sort_keys=True, ensure_ascii=True))
+    return hit[1]
+
+
+# (r3, pass 7 A1) {"rows": {id(row): (row, canonical JSON)}} while render() runs, else empty: _canonical computes directly.
+_CANONICAL_MEMO: dict = {}
 
 
 def _sort_key(r: dict) -> tuple:
@@ -276,8 +294,16 @@ def _scope_notes(data: dict) -> list:
     return out
 
 
+@functools.lru_cache(maxsize=None)
+def _note_text(raw: str) -> str:
+    """A park note with its whitespace normalised. (ROADMAP-RENDER-PARKED-BUDGET-1 r3, pass 7 A1) memoised: every owner cap, layout and
+    ladder probe re-split each raw note, 33 times per row, and 22000 5400-char notes took 20 s against the drift wrapper's 12 s. render()
+    clears the memo when it returns, so it holds one board's notes at most."""
+    return " ".join(raw.split())
+
+
 def _note(r: dict, limit: int = NOTE_MAX) -> str:
-    text = " ".join((r.get("notes") or "").split())
+    text = _note_text(r.get("notes") or "")
     if not text:
         return NO_NOTE
     return text if len(text) <= limit else text[: limit - 3] + "..."
@@ -327,10 +353,21 @@ def _owner_order(r: dict) -> tuple:
 
 def _render_stats(data: dict, collapsed: bool = False) -> tuple:
     """_stats plus the owed owner asks of its parked rows, longest-parked first: everything _render sorts, sorted once per row set
-    (ROADMAP-RENDER-PARKED-BUDGET-1 r2 pass 3 A3 / pass 6 A1). The collapsed render lists no owner ask, so its order is empty."""
+    (ROADMAP-RENDER-PARKED-BUDGET-1 r2 pass 3 A3 / pass 6 A1). The collapsed render lists no owner ask, so its order is empty.
+    (r3, pass 7 A1) Also whether the board holds any owner row, scanned once here instead of once per _render."""
     open_rows, parked, days, landed, queued = _stats(data, collapsed)
     owner_parked = [] if collapsed else sorted((r for r in parked if _undelivered_owner_ask(r)), key=_owner_order)
-    return open_rows, parked, days, landed, queued, owner_parked
+    has_owner_row = any(r.get("origin") == OWNER for r in data["rows"])
+    return open_rows, parked, days, landed, queued, owner_parked, has_owner_row
+
+
+def _longest_owner_list(stats: tuple) -> int:
+    """(r3, pass 7 A1) The longest list an owner cap limits: open owner asks of another kind, owed parked owner asks, and resolved owner asks
+    of product/playback kind. Every cap at or above it renders the same text as OWNER_LIST_MAX, so render() never renders those caps."""
+    open_rows, parked, _days, _landed, _queued, owner_parked, _has_owner = stats
+    other_kind = sum(1 for r in open_rows if r["kind"] not in KINDS)
+    closed_product = sum(1 for r in parked if r.get("origin") == OWNER and _resolution(r) and r["kind"] in KINDS)
+    return max(other_kind, len(owner_parked), closed_product)
 
 
 def drain_line(data: dict) -> str:
@@ -353,10 +390,22 @@ def render(data: dict) -> str:
     """The roadmap text. Each owner list starts at OWNER_LIST_MAX rows and all of them shrink, one row at a time, while the file is
     over ROADMAP_BUDGET_BYTES (_budget_size); product and playback rows are never dropped (a file over budget at cap 0 is over on
     product alone). The collapsed tier drops resolved product-kind owner asks from "Parked with reason"; table rows are never dropped."""
+    _CANONICAL_MEMO["rows"] = {}
+    try:
+        return _render_tiers(data)
+    finally:   # (r3, pass 7 A1) the note, day and row memos live for one render() only
+        _note_text.cache_clear()
+        _utc_day.cache_clear()
+        _CANONICAL_MEMO.clear()
+
+
+def _render_tiers(data: dict) -> str:
     # (ROADMAP-RENDER-PARKED-BUDGET-1 r2, pass 3 A3) the board is read and sorted once per row set, not once per tier: _stats depends on
     # `collapsed` only, never on the owner cap, so 26 owner caps re-sorting 22000 rows cost seconds the drift wrapper's 12 s deadline lacks.
     stats = _render_stats(data)   # (r2 pass 6 A1) the owed-owner-ask order too: 22000 of them re-sorted per cap took 14.8 s
-    for cap in range(OWNER_LIST_MAX, -1, -1):
+    # (r3, pass 7 A1) a cap at or above the longest owner list renders the OWNER_LIST_MAX text, so the loop starts at that list's length:
+    # an owner-free board renders once here, not 26 times. The result is the same text the full loop returned (test-pinned).
+    for cap in range(min(OWNER_LIST_MAX, _longest_owner_list(stats)), -1, -1):
         text = _render(data, cap, stats=stats)
         if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
             return text
@@ -591,13 +640,12 @@ def _render(data: dict, cap: int, collapsed: bool = False, parked_note_max: int 
     _check_parked_limits(parked_note_max, parked_cap)
     if lean and not collapsed:
         raise ValueError("lean applies to the collapsed render only")
-    open_rows, parked, days, landed, queued, owner_parked = stats if stats is not None else _render_stats(data, collapsed)
+    open_rows, parked, days, landed, queued, owner_parked, has_owner_row = stats if stats is not None else _render_stats(data, collapsed)
     if collapsed:   # (r3 A1) no parked owner ask is listed anywhere: OWNER_COLLAPSED_LINE stands for all of them
         parked = [r for r in parked if r.get("origin") != OWNER]
     generated = data["generated_utc"]
     last = days[-1]
     landed_total, queued_total = sum(landed.values()), sum(queued.values())
-    has_owner_row = any(r.get("origin") == OWNER for r in data["rows"])
 
     scope = _scope_notes(data)
     header = (HEADER_LEAN_OWNER if has_owner_row else HEADER_BASE) if lean else HEADER

@@ -56,8 +56,12 @@ def synthetic(open_n: int, landed_n: int, queued_n: int) -> dict:
 
 
 def owner_reference(text: str) -> bool:
-    """The file still points owner asks at card-queue.json: the collapsed owner line, or (lean layout, r2 pass 5 A1) the lean owner header."""
-    return render_roadmap.OWNER_COLLAPSED_LINE + "\n" in text or "`card-queue.json` holds them" in text
+    """The file still points owner asks at card-queue.json: the collapsed owner line, or (lean layout, r2 pass 5 A1) the lean owner header.
+    (r3, pass 7 A8) Scoped: the collapsed line counts only as a whole line of the "## Parked owner asks" section and the pointer only in the
+    header above `generated_from:`, so a park note that quotes either is never read as the reference."""
+    header = text.split("\ngenerated_from:", 1)[0]
+    owner_section = text.split("\n## Parked owner asks\n", 1)[1].split("\n## ", 1)[0] if "\n## Parked owner asks\n" in text else ""
+    return render_roadmap.OWNER_COLLAPSED_LINE in owner_section.splitlines() or "`card-queue.json` holds them" in header
 
 
 def table_cards(text: str) -> list[str]:
@@ -2195,6 +2199,127 @@ class ParkedBudgetR2Tests(unittest.TestCase):
             with self.subTest(**{k: repr(v) for k, v in kwargs.items()}):
                 with self.assertRaises(ValueError):
                     render_roadmap._render(data, 0, collapsed=True, **kwargs)
+
+
+class _CountingNote(str):
+    """A park note that counts its own whitespace splits: the per-row normalisation work render() does (r3, pass 7 A1)."""
+    splits = 0
+
+    def split(self, *args, **kwargs):
+        type(self).splits += 1
+        return super().split(*args, **kwargs)
+
+
+class ParkedBudgetR3Tests(unittest.TestCase):
+    """ROADMAP-RENDER-PARKED-BUDGET-1 r3: adversary pass 7 (review-adversary-ROADMAP-RENDER-PARKED-BUDGET-1-r2-d9c398e2)."""
+
+    @staticmethod
+    def counting_board(n: int, owner_n: int = 0) -> dict:
+        _CountingNote.splits = 0
+        rows = [row("PARK-%05d" % i, "parked", "2026-12-04T00:00:00Z", notes=_CountingNote("Ordinary parking %d. " % i * 20))
+                for i in range(n)]
+        rows += [row("OWN-%05d" % i, "parked", "2026-12-04T00:00:00Z", kind="factory", origin="owner",
+                     notes=_CountingNote("Owner parking %d. " % i * 20)) for i in range(owner_n)]
+        return {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T16:54:00Z", "rows": rows}
+
+    # pass 7 A1: 22000 parked rows with 'Ordinary parking. '*300 notes took 20.4-20.8 s, past the drift wrapper's 12 s: every one of ~30
+    # renders and every ladder probe re-normalised each raw 5400-char note (" ".join(split())), 33 times per row. Class: a note is
+    # normalised once per render(), whatever the number of owner caps, layouts and ladder probes.
+    def test_r3_p7_a1_each_parked_note_is_normalised_once_per_render(self) -> None:
+        for owner_n in (0, 30):
+            with self.subTest(owner_n=owner_n):
+                data = self.counting_board(3000, owner_n)
+                text = render_roadmap.render(data)
+                self.assertLessEqual(render_roadmap._budget_size(text), ROADMAP_BUDGET_BYTES)
+                self.assertLessEqual(_CountingNote.splits, len(data["rows"]), "one normalisation per note, not one per render or probe")
+                _CountingNote.splits = 0
+                self.assertEqual(text, render_roadmap.render(data), "the per-render note memo leaves the output unchanged")
+
+    # pass 7 A1 sibling (lines 508/509, "the legacy three base renders also repeat their sorts"): every sort keyed each row on its canonical
+    # JSON again, 5 serialisations of each 5400-char row. Class: a row is serialised once per render() however many sorts read it.
+    def test_r3_p7_a1_each_row_is_serialised_once_per_render(self) -> None:
+        data = self.counting_board(3000, 30)
+        calls = {"n": 0}
+        real = render_roadmap.json
+
+        class CountingJson:
+            @staticmethod
+            def dumps(*args, **kwargs):
+                calls["n"] += 1
+                return real.dumps(*args, **kwargs)
+        render_roadmap.json = CountingJson
+        try:
+            text = render_roadmap.render(data)
+        finally:
+            render_roadmap.json = real
+        self.assertLessEqual(calls["n"], len(data["rows"]), "one canonical serialisation per row, not one per sort")
+        self.assertEqual(text, render_roadmap.render(data))
+
+    # pass 7 A1 class sweep (line 614, the open table): each owner cap re-read every open row's stamp as an exact instant, so 22000 open rows
+    # and 30 owed owner asks (26 caps) took 6.6 s. Class: a stamp is read a constant number of times per render(), not once per cap.
+    def test_r3_p7_a1_open_row_stamps_are_read_a_constant_number_of_times(self) -> None:
+        rows = [row("OPEN-%04d" % i, "queued", "2026-%02d-%02dT%02d:00:00Z" % (i % 12 + 1, i % 28 + 1, i % 24)) for i in range(600)]
+        rows += [row("OWN-%02d" % i, "parked", "2026-12-04T00:00:00Z", kind="factory", origin="owner", notes="n" * 100) for i in range(30)]
+        rows += [row("PARKED-%04d" % i, "parked", "2026-12-04T00:00:00Z", notes="p" * 140) for i in range(400)]
+        data = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T16:54:00Z", "rows": rows}
+        calls = {"n": 0}
+        real = render_roadmap._instant
+
+        def counted(stamp):
+            calls["n"] += 1
+            return real(stamp)
+        render_roadmap._instant = counted
+        try:
+            text = render_roadmap.render(data)
+        finally:
+            render_roadmap._instant = real
+        self.assertLessEqual(calls["n"], 8 * len(rows), "a constant number of stamp reads per row, not one per owner cap")
+        self.assertEqual(text, render_roadmap.render(data))
+
+    # pass 7 A1 sibling (line 360): with no owner list longer than a cap, that cap renders the same text as OWNER_LIST_MAX, so the 25 caps
+    # above the longest owner list are never rendered (30 whole-board renders on an owner-free board, now 5).
+    def test_r3_p7_a1_owner_caps_that_cannot_change_the_text_are_not_rendered(self) -> None:
+        data = self.counting_board(3000)
+        calls = {"n": 0}
+        real = render_roadmap._render
+
+        def counted(*args, **kwargs):
+            calls["n"] += 1
+            return real(*args, **kwargs)
+        render_roadmap._render = counted
+        try:
+            text = render_roadmap.render(data)
+        finally:
+            render_roadmap._render = real
+        self.assertLessEqual(calls["n"], 5, "one owner cap, the collapsed text, two shrink heads and the chosen text")
+        self.assertEqual(text, render_roadmap.render(data))
+
+    # pass 7 A1 sibling: the skipped caps are exact, not a heuristic. For a board whose longest owner list is m, every cap from m up to
+    # OWNER_LIST_MAX renders the same text, so starting the loop at min(OWNER_LIST_MAX, m) returns what the full loop returned.
+    def test_r3_p7_a1_caps_at_or_above_the_longest_owner_list_render_the_same_text(self) -> None:
+        rows = [row("OPEN-%02d" % i, "queued", "2026-12-04T00:00:00Z") for i in range(5)]
+        rows += [row("OA-%02d" % i, "queued", "2026-12-04T00:00:00Z", kind="factory", origin="owner") for i in range(3)]
+        rows += [row("OP-%02d" % i, "parked", "2026-12-0%dT00:00:00Z" % (i + 1), kind="factory", origin="owner", notes="w") for i in range(4)]
+        rows += [row("OC-%02d" % i, "parked", "2026-12-04T00:00:00Z", origin="owner", resolution="done") for i in range(2)]
+        data = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T16:54:00Z", "rows": rows}
+        longest = render_roadmap._render(data, 4)
+        for cap in range(4, render_roadmap.OWNER_LIST_MAX + 1):
+            with self.subTest(cap=cap):
+                self.assertEqual(render_roadmap._render(data, cap), longest)
+        self.assertNotEqual(render_roadmap._render(data, 3), longest, "below the longest owner list the text changes")
+        self.assertEqual(render_roadmap.render(data), render_roadmap._render(data, render_roadmap.OWNER_LIST_MAX))
+
+    # pass 7 A8 (minor, introduced): owner_reference() matched '`card-queue.json` holds them' anywhere, including an ordinary park note,
+    # so it read an owner-free file as pointing owner asks at card-queue.json. Class: the oracle reads only the header and the owner section.
+    def test_r3_p7_a8_owner_reference_ignores_a_park_note_that_quotes_the_pointer(self) -> None:
+        data = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05",
+                "rows": [row("A", "parked", "2026-12-04", notes="`card-queue.json` holds them"),
+                         row("B", "parked", "2026-12-04", notes="- (see card-queue.json)")]}
+        text = render_roadmap.render(data)
+        self.assertIn("`card-queue.json` holds them", text)
+        self.assertFalse(owner_reference(text))
+        lean_owner = render_roadmap.HEADER_LEAN_OWNER + "generated_from: x\n"
+        self.assertTrue(owner_reference(lean_owner))
 
 
 if __name__ == "__main__":
