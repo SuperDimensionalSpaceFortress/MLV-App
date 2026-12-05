@@ -1244,6 +1244,8 @@ class ThermalGateRunnerTests(unittest.TestCase):
         copy.write_bytes((DV.parent / "um-run.ps1").read_bytes())
         args, e = self.batch_cmd([self.specs[0]])
         args[args.index("-UmRunScript") + 1] = str(copy)
+        if "-LeaseCooldownSec" in args:   # (the fixture's offline cooldown would be LEASE_CAP_RELAXED against a production um-run: the finding's input keeps the production caps)
+            args[args.index("-LeaseCooldownSec") + 1] = "1800"
         lock = str(copy).replace("'", "''")
         r = self._run_wrapped(args, e, f"$h = [IO.File]::Open('{lock}', 'Open', 'ReadWrite', 'None'); try {{", "} finally { $h.Dispose() };", timeout=240)
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
@@ -1314,7 +1316,8 @@ class ThermalGateRunnerTests(unittest.TestCase):
         # spelling, so the stub resolved against it is logged as C:\Users\runneradmin\... . Both name one file: the logged path is compared as a path (canonical_path),
         # never as the literal Python spelled. The native copy is refused the same way (a literal check on its short spelling passed whatever the log held).
         log = self.log()
-        logged = re.findall(r"\blegScript=(.+?) umRunScript=", log)
+        # (adversary-3aeba175 A6: anchored on the stub's own leaf, so a folder spelled with " umRunScript=" in it is captured whole)
+        logged = re.findall(r"\blegScript=(.+?\\" + re.escape(stub.name) + r") umRunScript=", log)
         self.assertEqual(len(logged), 1, log)
         self.assertTrue(Path(logged[0]).is_absolute(), f"the logged leg is not an absolute path: {logged[0]!r}")
         self.assertEqual(canonical_path(logged[0]), canonical_path(stub), "the logged (and launched) leg is the stub, resolved against the PowerShell location")
