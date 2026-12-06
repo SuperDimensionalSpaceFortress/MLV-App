@@ -6010,6 +6010,37 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                 bad.append(row)
         self.assertEqual(bad, [], f"the job wait slept into the 100 ms dispatch margin and returned at or past the 2000 ms bound (or read inside the margin): {bad}")
 
+    def test_r14_pass22_a2_timing_sweep_a_set_whose_native_read_refused_for_time_is_never_complete(self) -> None:
+        """r14 (adversary pass 22 A2 on d6c3cc41, introduced, major). With the completed set judged against the absolute bound (pass 21 A3), a live baseline pid whose native open (or
+        creation-time read) refused because its spent callback read inside the 100 ms margin became 'unverified', was dropped, and the set still read ok: a set incomplete for lack of
+        time was cached as fresh and the listing fallback could count that live outsider as a survivor. A refusal for time now makes the set deadline-exceeded. The REAL native opener
+        on this live process: the loop's own guards read 4850 ms and every later read (the opener's guards, the native callbacks, the final check) reads c, swept over {4850, 4899,
+        4899.9, 4900, 4900.1, 4920, 4950, 4999.9} against BudgetMs 5000: a set is ok exactly when c leaves the margin (5000 - c >= 100), and deadline-exceeded otherwise."""
+        cs = [4850.0, 4899.0, 4899.9, 4900.0, 4900.1, 4920.0, 4950.0, 4999.9]
+        lit = ", ".join(repr(c) for c in cs)
+        got = self.snapshot_and_wait(
+            "$warm = Open-AttrCudaProcessBaselinePins -Baseline @{ 4 = [int64[]]@(1) }; Close-AttrCudaProcessBaselinePins -Pins $warm\n"   # an unbounded call compiles the native half
+            "$me = [int64]$PID; $mine = @{ $me = [int64[]]@((Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks) }; $o = [Collections.Generic.List[string]]::new()\n"
+            f"foreach ($c in @({lit})) {{\n"
+            "  $global:n = 0; $global:c = [double]$c\n"
+            # reads 1-3 are the PowerShell guards (the set's entry check, the loop's per-pid check, the opener's own check before OpenProcess); read 4 on is the native callback and after
+            "  $set = Open-AttrCudaProcessBaselinePins -Baseline $mine -BudgetMs 5000.0 -Clock { $global:n++; if ($global:n -le 3) { 4850.0 } else { $global:c } } -Elevated $false -TokenFacts @{}\n"
+            "  $o.Add(\"reads|$c|$($global:n)\")\n"
+            "  Close-AttrCudaProcessBaselinePins -Pins $set\n"
+            "  $o.Add(\"$c|$($set.ok)|$($set.error)\") }\n"
+            "@{ rows = @($o) } | ConvertTo-Json -Compress", timeout=300)
+        reads = {r.split("|")[1]: int(r.split("|")[2]) for r in got["rows"] if r.startswith("reads|")}
+        self.assertTrue(all(n >= 4 for n in reads.values()), f"the native callback was reached at every point (read 4): {reads}")
+        bad = []
+        for row in (r for r in got["rows"] if not r.startswith("reads|")):
+            c, ok, error = row.split("|", 2)
+            in_margin = 5000.0 - float(c) >= 100.0
+            if in_margin and ok != "True":
+                bad.append(row)
+            if not in_margin and (ok != "False" or "deadline-exceeded" not in error):
+                bad.append(row)
+        self.assertEqual(bad, [], f"a pin set whose native read refused for lack of time was accepted as complete (or an in-time set was refused): {bad}")
+
     def test_r14_pass21_a3_timing_sweep_a_completed_pin_set_is_judged_against_the_absolute_bound(self) -> None:
         """r14 (adversary pass 21 A3 on e3d98131, introduced, major). The 100 ms dispatch margin guards an open about to START (its native read runs on no clock). The completed set was judged
         with the same margin callback, so a last open admitted at a 4850 ms sample that finished at 4900.1 ms against a 5000 ms bound was refused (deadline-exceeded, every handle disposed) and
@@ -7377,8 +7408,6 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         "& $m { function script:New-VenueBoundedClock { $c = [pscustomobject]@{}; Add-Member -InputObject $c -MemberType ScriptProperty -Name Elapsed -Value { $v = [double]$global:fakeMs; $global:fakeMs = $v + [double]$global:stepMs; [pscustomobject]@{ TotalMilliseconds = $v } }; $c } }\n"
         # R2-RESIDUE-3 r2 (adversary A1 on 3853fb75): the real seam takes the caller's clock and the absolute bound and reads the clock once at the dispatch; this fake does the same (one read, the grant is the
         # whole milliseconds left rounded up, nothing left grants no wait), so the read counts of the calibrated cases below are unchanged.
-        # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r14 (adversary pass 21 A4): the REAL seam now grants the milliseconds left after the 100 ms dispatch margin (swept in test_r14_pass21_a4); this fake
-        # keeps the rounded-up grant because the cases below pin the clock read taken when the wait RETURNS, which the margin does not change
         "& $m { function script:Wait-VenueBoundedExit { param($Process, $Clock, [double]$BoundMs) $left = $BoundMs - [double](& $Clock); if ($left -le 0.0) { return $false }; $Ms = [int][Math]::Ceiling($left); $global:waitGrants.Add($Ms); [void]$Process.WaitForExit(60000); $now = [double]$global:fakeMs; $gap = [double]$global:exitAtMs - $now; "
         "if ($Ms + [double]$global:slackMs -ge $gap) { if ($gap -gt 0) { $global:fakeMs = $now + $gap }; return $true } else { $global:fakeMs = $now + $Ms; return $false } } }\n")
 
@@ -7419,9 +7448,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         # R2-RESIDUE-3 r2 (adversary A1 on 3853fb75): the one read moved INTO the seam, at the dispatch, from the caller's clock and the absolute bound; no figure read in the body crosses the call
         self.assertNotIn("$leftMs = $TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds", body)
         # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r13 (adversary pass 19 advisory A3 sibling :2616): the one read goes through Read-VenueClockMs, and an unreadable clock (NaN) grants no wait
-        # r14 (adversary pass 21 A4): the grant keeps the 100 ms dispatch margin (Get-VenueDispatchGrantMs, swept in test_r14_pass21_a4)
-        self.assertIn("$grantMs = Get-VenueDispatchGrantMs -Clock $Clock -BoundMs $BoundMs; if ($grantMs -lt 0) { return $false }; [bool]$Process.WaitForExit($grantMs)", venue)
-        self.assertIn("$leftMs = $BoundMs - (Read-VenueClockMs -Clock $Clock) - 100.0; if (-not ($leftMs -ge 0.0)) { return -1 }", venue)
+        # r14 (adversary pass 22 A1): the root keeps its whole allowance (no dispatch margin on this grant; swept in test_r14_pass22_a1)
+        self.assertIn("$leftMs = $BoundMs - (Read-VenueClockMs -Clock $Clock); if ([double]::IsNaN($leftMs) -or $leftMs -le 0.0) { return $false }; [bool]$Process.WaitForExit([int][Math]::Ceiling($leftMs))", venue)
         self.assertIn("Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs ($TimeoutSec * 1000.0)", body)
         self.assertIn("$timedOut = (-not $exited) -or ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0)", body)
         self.assertLess(body.index("Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs ($TimeoutSec * 1000.0)"), body.index("$timedOut = (-not $exited)"))
@@ -7697,17 +7725,17 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertIs(got["edge"], False, got)
         self.assertLess(got["edgeMs"], 700, got)
         self.assertIs(got["held"], False, got)
-        # r14 (adversary pass 21 A4): 1000 ms left grants 900 ms (the 100 ms dispatch margin is kept)
-        self.assertGreater(got["heldMs"], 800, f"control: 1000 ms left is waited for, less the margin: {got}")
+        self.assertGreater(got["heldMs"], 900, f"control: 1000 ms left is waited for: {got}")
 
-    def test_r14_pass21_a4_timing_sweep_no_root_exit_wait_is_granted_past_the_bound_after_a_dispatch_delay(self) -> None:
-        """r14 (adversary pass 21 A4 on e3d98131, introduced, major). Wait-VenueBoundedExit granted the whole milliseconds left at its clock sample, rounded up, so a 4999.8 ms sample and
-        0.3 ms before Process.WaitForExit dispatched WaitForExit(1) at 5000.1 ms and the root's wait ran past the 5000 ms bound. Every timed wait granted from a sample now keeps the 100 ms
-        dispatch margin: the grant is the whole milliseconds left after the margin (no grant when less than the margin is left), so a dispatch up to 100 ms late still ends by the bound. Fake
-        clock and a fake process (no real sleep): the sample e over 4700..5000 ms in 5 ms steps plus 4899.8, 4899.9, 4900.1 and 4999.8, against a dispatch delay d in {0, 0.3, 50, 99.9} ms.
-        Every granted wait ends (e + d + grant) by 5000 ms, and none is starved past the margin (grant >= left - 100 - 1). Control: a 4000 ms sample grants 900 ms; an unreadable clock grants nothing."""
+    def test_r14_pass22_a1_timing_sweep_the_root_is_granted_its_whole_allowance(self) -> None:
+        """r14 (adversary pass 22 A1 on d6c3cc41, introduced, major; supersedes the pass 21 A4 margin). d6c3cc41 took the 100 ms dispatch margin off the root's wait, so a child due to exit 0
+        at 4950 ms of a 5000 ms allowance was declared timed out at 4900 ms and killed. The root is owed its whole allowance: for every sample under the bound the grant is the whole
+        milliseconds left, rounded UP (an exit due inside the allowance is waited for), and a sample at or past the bound (or an unreadable clock) grants no wait. A wait dispatched late is
+        judged by the clock read when it returns (test_r2_residue_2_b1: an exit seen at or past the bound is a timeout), so a dispatch delay never turns into a late success. Fake clock and
+        fake process (no real sleep): the sample e over 4700..5000 ms in 5 ms steps plus 4000, 4899.8, 4899.9, 4900.1, 4999.4, 4999.8, 5000.1, against the exit time x = e + {0.5, 50, 99.9}
+        ms: an exit due before the bound is always inside the grant (e + grant >= x)."""
         module = DV / "VenueChain.psm1"
-        es = sorted(set([4700.0 + 5.0 * k for k in range(61)] + [4899.8, 4899.9, 4900.1, 4999.8, 4000.0]))
+        es = sorted(set([4700.0 + 5.0 * k for k in range(61)] + [4899.8, 4899.9, 4900.1, 4999.4, 4999.8, 4000.0, 5000.1]))
         lit = ", ".join(repr(e) for e in es)
         proc = run_pwsh(["-Command",
             "$ErrorActionPreference = 'Stop'\n"
@@ -7732,18 +7760,19 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             if verdict != "False" or len(g) > 1:
                 bad.append(row)
                 continue
-            if left < 100.0:
+            if left <= 0.0:
                 if g:
                     bad.append(row)
                 continue
-            if len(g) != 1 or g[0] < left - 100.0 - 1.0:
+            if g != [math.ceil(left)]:
                 bad.append(row)
                 continue
-            for d in (0.0, 0.3, 50.0, 99.9):
-                if e + d + g[0] > 5000.0:
-                    bad.append(f"{row} d={d} end={e + d + g[0]}")
-        self.assertEqual(bad, [], f"a root exit wait granted from a sample ran past the 5000 ms bound after a dispatch delay under the 100 ms margin: {bad}")
-        self.assertIn("4000|False|900", got["rows"], f"control: 1000 ms left grants 900 ms (the margin kept): {got}")
+            for dx in (0.5, 50.0, 99.9):
+                x = e + dx
+                if x < 5000.0 and e + g[0] < x:
+                    bad.append(f"{row} exit={x}")
+        self.assertEqual(bad, [], f"the root's wait was not granted its whole allowance (an in-time exit would be killed), or a spent allowance granted a wait: {bad}")
+        self.assertIn("4000|False|1000", got["rows"], f"control: 1000 ms left grants 1000 ms: {got}")
 
     def test_r2_residue_3_adversary_a2_the_baseline_listing_dispatches_no_query_past_the_bound_and_a6_a_throwing_clock_fails_closed(self) -> None:
         """R2-RESIDUE-3 r2, adversary A2 and A6 on 3853fb75. A2: the cold baseline listing ignored the bound (-BaselineOnly -OperationTimeoutSec 1 -BudgetMs 5000 -Clock {5001} still queried and decoded):
