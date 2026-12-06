@@ -513,3 +513,166 @@ TEST(RawLevelsPipeline, R6P7A2_ACappedPairStaysInsideTheNativeRange)
     ASSERT_EQ( 1023, static_cast<int>( getMlvWhiteLevel( video ) ) );
     ASSERT_EQ( 1022, static_cast<int>( getMlvBlackLevel( video ) ) );
 }
+
+namespace
+{
+
+/* r13 (fable r12 B1 / opus key3 r12 B1): the levels the default batch route leaves in effect after headless Look Assist,
+ * for the fixture opened as a 5D2 (canonical black 1792 at 14 bits) with an out-of-range header black (2300 at 14 bits).
+ * The fixture's own low tail sits near 2047, so nothing confirms 1792 and the validator ABSTAINS on the black; its white
+ * has no clipped highlights. `validated` = the batch route with validation on (applyToMlv with the import policy, as
+ * BatchRunner calls it); otherwise the route as fork/master ran it (no resolver), which is also what the unwired GUI
+ * (master code, Look Assist on) renders. */
+struct AbstainRoute
+{
+    int black = -1;
+    int white = -1;
+    int receiptBlack = -1;
+    int source = -1;
+    QString verdict;
+    bool lookAssistApplied = false;
+    int headerBlack = -1;
+    int headerWhite = -1;
+    int canonical = -1;
+};
+
+AbstainRoute runOutOfRangeBlackRoute( bool validated )
+{
+    AbstainRoute out;
+    qunsetenv( "MLVAPP_NO_LOOK_ASSIST" );
+    MlvPipelineFixture fixture;
+    QString error;
+    if( !fixture.openTinyDualIso( &error ) ) return out;
+    mlvObject_t *video = fixture.video();
+    const int factor = rawlevels::levelScale( getMlvBitdepth( video ) );
+    video->IDNT.cameraModel = 0x80000218;   // 5D2: canonical black 1792 / factor
+    out.headerBlack = 2300 / factor;         // above the 2200 Look Assist's correction accepts
+    out.headerWhite = getMlvOriginalWhiteLevel( video );
+    out.canonical = rawlevels::canonicalBlack( getMlvCameraModel( video ), getMlvBitdepth( video ) );
+    rewriteHeader( video, out.headerBlack, out.headerWhite, false );
+    ReceiptSettings &receipt = fixture.receipt();
+    receipt.setRawFixesEnabled( true );      // the shipped defaults: Raw Fix on, Look Assist on
+    receipt.setLookAssistEnabled( true );
+    receipt.setLookAssistBaselineValid( false );
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), validated ? &policy : nullptr );
+    out.verdict = receipt.rawLevelsVerdict();
+    out.source = receipt.rawLevelsSource();
+    out.lookAssistApplied = ReceiptApplier::applyHeadlessLookAssist( &receipt, video, fixture.processing(), 0 );
+    out.black = static_cast<int>( getMlvBlackLevel( video ) );
+    out.white = static_cast<int>( getMlvWhiteLevel( video ) );
+    out.receiptBlack = receipt.rawBlack();
+    return out;
+}
+
+}
+
+// r13 (fable r12 B1 / opus key3 r12 B1, catalogue rows validator-abstain-suppresses-legacy-fix and look-assist-ownership):
+// an ABSTAINING validator decided nothing, so it must not take the levels from Look Assist. With validation on (the
+// default), the out-of-range header black gets fork/master's canonical-black correction exactly as without the resolver.
+// aea852b2 stamped the abstention SourceAuto, Look Assist's auto fix returned early, and the header black 2300 stayed.
+TEST(RawLevelsPipeline, R13B1_AnAbstainingValidatorLeavesLookAssistsCanonicalBlack)
+{
+    const AbstainRoute master = runOutOfRangeBlackRoute( false );
+    const AbstainRoute batch = runOutOfRangeBlackRoute( true );
+    std::printf( "[raw-levels] R13B1 header=%d/%d canonical=%d master in effect=%d/%d la=%d | validated in effect=%d/%d "
+                 "receipt black=%d source=%d la=%d verdict=%s\n",
+                 batch.headerBlack, batch.headerWhite, batch.canonical, master.black, master.white,
+                 master.lookAssistApplied ? 1 : 0, batch.black, batch.white, batch.receiptBlack, batch.source,
+                 batch.lookAssistApplied ? 1 : 0, batch.verdict.toLatin1().constData() );
+    ASSERT_TRUE( batch.headerBlack > 0 );
+    // the input really is an abstention on the black (the fixture's low tail is not at the 5D2's 1792)
+    ASSERT_TRUE( batch.verdict.startsWith( QStringLiteral( "b=abstain:" ) ) );
+    // the route fork/master ran corrects the out-of-range header black to the canonical one (non-vacuous control)
+    ASSERT_EQ( batch.canonical, master.black );
+    // ... and so does the validated route: the abstention owns nothing
+    ASSERT_EQ( batch.canonical, batch.black );
+    ASSERT_EQ( batch.canonical * 10, batch.receiptBlack );
+    ASSERT_EQ( master.white, batch.white );
+    ASSERT_TRUE( batch.source != rawlevels::SourceAuto || !batch.verdict.contains( QStringLiteral( "w=abstain" ) ) );
+}
+
+// r13 (B1 class, partial verdict): the validator decided the WHITE (a clipping edge at 6000 under a 16200 header) and
+// abstained on the black. Only the decided white is the validator's; Look Assist still corrects the abstained out-of-range
+// black to the canonical one, as fork/master did. aea852b2 left the header black 2300.
+TEST(RawLevelsPipeline, R13B1_APartialVerdictOwnsOnlyTheDecidedLevel)
+{
+    qunsetenv( "MLVAPP_NO_LOOK_ASSIST" );
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    mlvObject_t *video = fixture.video();
+    const bool fixtureIsLj92 = ( video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 ) != 0;
+    const rawlevels::FrameReader reader =
+        compressedReader( video, getMlvOriginalBlackLevel( video ), getMlvOriginalWhiteLevel( video ) );
+    const int factor = rawlevels::levelScale( getMlvBitdepth( video ) );
+    video->IDNT.cameraModel = 0x80000218;   // canonical 1792: the compressed tail at 2048 does not confirm it
+    const int headerBlack = 2300 / factor;
+    rewriteHeader( video, headerBlack, 16200, true );
+    const int canonical = rawlevels::canonicalBlack( getMlvCameraModel( video ), getMlvBitdepth( video ) );
+    ReceiptSettings &receipt = fixture.receipt();
+    receipt.setRawFixesEnabled( true );
+    const rawlevels::Resolution r =
+        rawlevels::resolveReceiptRawLevels( &receipt, video, rawlevels::importPolicy( true ), reader );
+    std::printf( "[raw-levels] R13B1 partial %s\n", rawlevels::formatRawLevelsFields( r ).toLatin1().constData() );
+    ASSERT_TRUE( receipt.rawLevelsVerdict().startsWith( QStringLiteral( "b=abstain:" ) ) );
+    ASSERT_TRUE( receipt.rawLevelsVerdict().endsWith( QStringLiteral( "w=corrected" ) ) );
+    const int correctedWhite = receipt.rawWhite();
+    ASSERT_TRUE( correctedWhite >= 5990 && correctedWhite <= 6000 );
+    if( !fixtureIsLj92 ) video->MLVI.videoClass &= ~MLV_VIDEO_CLASS_FLAG_LJ92; // never decode a non-LJ92 payload as LJ92
+    ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), nullptr );
+
+    receipt.setLookAssistEnabled( true );
+    receipt.setLookAssistBaselineValid( false );
+    const bool applied = ReceiptApplier::applyHeadlessLookAssist( &receipt, video, fixture.processing(), 0 );
+    std::printf( "[raw-levels] R13B1 partial in effect=%d/%d receipt=%d/%d la=%d\n",
+                 static_cast<int>( getMlvBlackLevel( video ) ), static_cast<int>( getMlvWhiteLevel( video ) ),
+                 receipt.rawBlack(), receipt.rawWhite(), applied ? 1 : 0 );
+    ASSERT_EQ( canonical, static_cast<int>( getMlvBlackLevel( video ) ) );
+    ASSERT_EQ( canonical * 10, receipt.rawBlack() );
+    ASSERT_EQ( correctedWhite, static_cast<int>( getMlvWhiteLevel( video ) ) );
+    ASSERT_EQ( correctedWhite, receipt.rawWhite() );
+    // a second pass restores the baseline it captured and decides the same: the white stays the validator's
+    ReceiptApplier::applyHeadlessLookAssist( &receipt, video, fixture.processing(), 0 );
+    ASSERT_EQ( canonical, static_cast<int>( getMlvBlackLevel( video ) ) );
+    ASSERT_EQ( correctedWhite, static_cast<int>( getMlvWhiteLevel( video ) ) );
+    ASSERT_EQ( correctedWhite, receipt.rawWhite() );
+}
+
+// r13 (B1, the other side): a validator that DID decide keeps ownership. Header 1800/16200 is INSIDE the range Look
+// Assist's correction keeps (fork/master's Look Assist leaves 1800), but the data's tail sits at 2048 and its edge at 6000:
+// the validator corrects both, and Look Assist leaves both corrections in effect.
+TEST(RawLevelsPipeline, R13B1_ADecidedVerdictKeepsOwnershipUnderLookAssist)
+{
+    qunsetenv( "MLVAPP_NO_LOOK_ASSIST" );
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    mlvObject_t *video = fixture.video();
+    const bool fixtureIsLj92 = ( video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 ) != 0;
+    const rawlevels::FrameReader reader =
+        compressedReader( video, getMlvOriginalBlackLevel( video ), getMlvOriginalWhiteLevel( video ) );
+    rewriteHeader( video, 1800, 16200, true );
+    ReceiptSettings &receipt = fixture.receipt();
+    receipt.setRawFixesEnabled( true );
+    const rawlevels::Resolution r =
+        rawlevels::resolveReceiptRawLevels( &receipt, video, rawlevels::importPolicy( true ), reader );
+    std::printf( "[raw-levels] R13B1 decided %s\n", rawlevels::formatRawLevelsFields( r ).toLatin1().constData() );
+    ASSERT_TRUE( receipt.rawLevelsVerdict() == QStringLiteral( "b=corrected w=corrected" ) );
+    ASSERT_EQ( rawlevels::SourceAuto, receipt.rawLevelsSource() );
+    ASSERT_EQ( 20480, receipt.rawBlack() );
+    const int correctedWhite = receipt.rawWhite();
+    if( !fixtureIsLj92 ) video->MLVI.videoClass &= ~MLV_VIDEO_CLASS_FLAG_LJ92;
+    ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), nullptr );
+
+    receipt.setLookAssistEnabled( true );
+    receipt.setLookAssistBaselineValid( false );
+    ReceiptApplier::applyHeadlessLookAssist( &receipt, video, fixture.processing(), 0 );
+    std::printf( "[raw-levels] R13B1 decided in effect=%d/%d receipt=%d/%d\n",
+                 static_cast<int>( getMlvBlackLevel( video ) ), static_cast<int>( getMlvWhiteLevel( video ) ),
+                 receipt.rawBlack(), receipt.rawWhite() );
+    ASSERT_EQ( 2048, static_cast<int>( getMlvBlackLevel( video ) ) );
+    ASSERT_EQ( 20480, receipt.rawBlack() );
+    ASSERT_EQ( correctedWhite, static_cast<int>( getMlvWhiteLevel( video ) ) );
+    ASSERT_EQ( correctedWhite, receipt.rawWhite() );
+}
