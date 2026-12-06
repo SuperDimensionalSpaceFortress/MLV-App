@@ -114,9 +114,12 @@ SiteEdge findSiteEdge( const uint64_t *h, int bins, int W, uint64_t sitePixels )
     }
     if( !windowIsEdge( h, cum, W, vStar, sitePixels ) ) return edge;
     /* adversary A1 (e490bb98): a clip edge has NOTHING above it. Samples above v* + W (a brighter patch too small to
-     * reach the window threshold) disprove it; only the top code (stuck / hot pixels) is tolerated. */
+     * reach the window threshold) disprove it. */
     /* r1 pass 2 A3 (a054d98f): "above" starts just past the spike's own noise (v* + max(2, W/8)), not past a whole window */
-    const uint64_t above = rangeSum( cum, vStar + aboveGap( W ), bins - 2 );
+    /* r10 (sol r9 blocker 2): the top code counts too. Before r10 it was skipped as "stuck / hot pixels", so a material
+     * patch AT the top code (16383 on 14 bits) was invisible while the same patch one code lower disproved the edge. Hot
+     * pixels stay tolerated by the same 1e-4 share of the site (about 52 per Bayer site of a 1080p frame). */
+    const uint64_t above = rangeSum( cum, vStar + aboveGap( W ), bins - 1 );
     if( static_cast<double>( above ) > 1e-4 * static_cast<double>( sitePixels ) ) return edge;
 
     const int wLo = std::max( 0, vStar - W );
@@ -507,7 +510,7 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
             for( int site = 0; site < 4 && !brighterThanEdge; ++site )
             {
                 const std::vector<uint64_t> cum = prefix( agg.data() + static_cast<size_t>( site ) * bins, bins );
-                const uint64_t above = rangeSum( cum, edgeTop + aboveGap( W ), bins - 2 );
+                const uint64_t above = rangeSum( cum, edgeTop + aboveGap( W ), bins - 1 ); /* r10: top code included */
                 if( static_cast<double>( above ) > 1e-4 * static_cast<double>( siteTotal[site] ) ) brighterThanEdge = true;
                 /* r6 (pass 6 A8, 877fb79e): the same limit holds in EVERY sampled frame, so a brighter patch in one frame
                  * is not diluted by the frames without it (30 samples of 65536 in one frame disprove the edge, while
@@ -516,7 +519,7 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
                 {
                     const std::vector<uint64_t> frameCum =
                         prefix( frameHist[f].data() + static_cast<size_t>( site ) * bins, bins );
-                    const uint64_t frameAbove = rangeSum( frameCum, edgeTop + aboveGap( W ), bins - 2 );
+                    const uint64_t frameAbove = rangeSum( frameCum, edgeTop + aboveGap( W ), bins - 1 );
                     if( static_cast<double>( frameAbove ) > 1e-4 * static_cast<double>( frameSitePixels[f][site] ) )
                         brighterThanEdge = true;
                 }
@@ -534,7 +537,7 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
                     const uint32_t *h = frameHist[f].data() + static_cast<size_t>( site ) * bins;
                     const std::vector<uint64_t> cum = prefix( h, bins );
                     /* r1 pass 2 A3: a voting frame has no brighter samples above the edge either */
-                    const uint64_t frameAbove = rangeSum( cum, edges[site].vStar + aboveGap( W ), bins - 2 );
+                    const uint64_t frameAbove = rangeSum( cum, edges[site].vStar + aboveGap( W ), bins - 1 );
                     if( windowIsEdge( h, cum, W, edges[site].vStar, frameSitePixels[f][site] )
                      && static_cast<double>( frameAbove ) <= 1e-4 * static_cast<double>( frameSitePixels[f][site] ) )
                         ++sitesInFrame;
@@ -644,6 +647,18 @@ namespace
  * index (a clip not opened from a recording, the unit-test seam) adds nothing. */
 constexpr uint32_t kMaxDigestFrameBytes = 512u << 20;
 
+/* r10 (sol r9 blocker 7): the bytes the decoder reads for an uncompressed frame are the geometry's packed size from the
+ * frame offset (getMlvRawFrameUint16Direct), whatever the index says; 0 for an encoded (LJ92 / JPEG2K) clip, which
+ * reads frame_size. */
+uint64_t uncompressedPackedBytes( mlvObject_t *mlvObject )
+{
+    if( mlvObject->MLVI.videoClass & ( MLV_VIDEO_CLASS_FLAG_LJ92 | MLV_VIDEO_CLASS_FLAG_JPEG2K ) ) return 0;
+    const int bpp = mlvObject->RAWI.raw_info.bits_per_pixel;
+    if( mlvObject->RAWI.xRes <= 0 || mlvObject->RAWI.yRes <= 0 || bpp <= 0 ) return 0;
+    return static_cast<uint64_t>( mlvObject->RAWI.xRes ) * static_cast<uint64_t>( mlvObject->RAWI.yRes )
+         * static_cast<uint64_t>( bpp ) / 8u;
+}
+
 QString payloadDigest( mlvObject_t *mlvObject )
 {
     if( !mlvObject->path || !mlvObject->video_index ) return QString();
@@ -658,12 +673,14 @@ QString payloadDigest( mlvObject_t *mlvObject )
         else if( entry.chunk_num < mlvObject->filenum && base.size() >= 2 )
             file = base.left( base.size() - 2 ) + QStringLiteral( "%1" ).arg( entry.chunk_num - 1, 2, 10, QLatin1Char( '0' ) );
         else return unreadable;
-        if( entry.frame_size == 0 || entry.frame_size > kMaxDigestFrameBytes
+        /* r10 (sol r9 blocker 7): hash every byte the decoder unpacks, also past a short indexed extent */
+        const uint64_t extent = std::max<uint64_t>( entry.frame_size, uncompressedPackedBytes( mlvObject ) );
+        if( entry.frame_size == 0 || extent > kMaxDigestFrameBytes
          || entry.frame_offset > static_cast<uint64_t>( std::numeric_limits<qint64>::max() ) )
             return unreadable;
         QFile in( file );
         if( !in.open( QIODevice::ReadOnly ) || !in.seek( static_cast<qint64>( entry.frame_offset ) ) ) return unreadable;
-        qint64 left = entry.frame_size;
+        qint64 left = static_cast<qint64>( extent );
         while( left > 0 )
         {
             const QByteArray block = in.read( std::min<qint64>( left, 1 << 20 ) );
@@ -742,7 +759,13 @@ FrameReader defaultReader( mlvObject_t *mlvObject )
 {
     return [mlvObject]( uint32_t frame, uint16_t *buf ) -> bool
     {
-        return mlvObject && buf && getMlvRawFrameUint16Uncached( mlvObject, frame, buf ) == 0;
+        if( !mlvObject || !buf ) return false;
+        /* r10 (sol r9 blocker 7): an uncompressed frame whose indexed payload is shorter than its packed geometry would
+         * unpack the next block's bytes as pixels; it is not a measured sample (and so no complete stamp vouches for it) */
+        if( mlvObject->video_index && frame < getMlvFrames( mlvObject )
+         && mlvObject->video_index[frame].frame_size < uncompressedPackedBytes( mlvObject ) )
+            return false;
+        return getMlvRawFrameUint16Uncached( mlvObject, frame, buf ) == 0;
     };
 }
 

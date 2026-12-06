@@ -161,6 +161,28 @@ void ReceiptLoader::printCdngSettings(const ReceiptSettings *receipt)
                                       : QStringLiteral("false") ));
 }
 
+/* RAW-LEVELS-AUTO-DETECT-1 r10 (sol r9 blocker 4): one RAW levels element, the pair (rawBlack / rawWhite) or its
+ * provenance (rawlevels::readReceiptXmlElement). False when the reader is not on one. A rawBlack / rawWhite whose text is
+ * not an integer raises an XML error, so loadFromFile refuses the receipt instead of applying a level of 0. */
+static bool readRawLevelsElement( QXmlStreamReader *Rxml, ReceiptSettings *receipt, int version )
+{
+    if( !Rxml->isStartElement() ) return false;
+    if( rawlevels::readReceiptXmlElement( Rxml, receipt ) ) return true;
+    const bool black = Rxml->name() == QString( "rawBlack" );
+    if( !black && Rxml->name() != QString( "rawWhite" ) ) return false;
+    const QString name = Rxml->name().toString();
+    bool ok = false;
+    const int value = Rxml->readElementText().trimmed().toInt( &ok );
+    if( !ok )
+    {
+        Rxml->raiseError( QStringLiteral( "<%1> is not an integer" ).arg( name ) );
+        return true;
+    }
+    if( black ) receipt->setRawBlack( version < 4 ? value * 10 : value );
+    else receipt->setRawWhite( value );
+    return true;
+}
+
 /* ------------------------------------------------------------------ */
 /* parseXmlElements — verbatim copy of
  * MainWindow::readXmlElementsFromFile() with no MainWindow dependency.
@@ -589,20 +611,13 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             receipt->setDarkFrameEnabled( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( rawlevels::readReceiptXmlElement( Rxml, receipt ) )
+        else if( readRawLevelsElement( Rxml, receipt, version ) )
         {
+            /* r10 (sol r9 blocker 4, f89f0590 A14): a RAW levels element written right after this one, with no
+             * whitespace between them, is the token readNext() lands on; the walk's own readNext() would step over it
+             * (the pin of a <rawLevelsSource> after <rawWhite> was lost), so it is read here. */
             Rxml->readNext();
-        }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "rawBlack" ) )
-        {
-            if( version < 4 ) receipt->setRawBlack( Rxml->readElementText().toInt() * 10 );
-            else receipt->setRawBlack( Rxml->readElementText().toInt() );
-            Rxml->readNext();
-        }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "rawWhite" ) )
-        {
-            receipt->setRawWhite( Rxml->readElementText().toInt() );
-            Rxml->readNext();
+            while( !Rxml->hasError() && readRawLevelsElement( Rxml, receipt, version ) ) Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistEnabled" ) )
         {
