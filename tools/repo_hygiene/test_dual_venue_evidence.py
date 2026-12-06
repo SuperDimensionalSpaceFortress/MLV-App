@@ -10002,7 +10002,7 @@ class LookLegPaceTwinCoverageTests(unittest.TestCase):
 class HybridPCoreLegSpecTests(unittest.TestCase):
     """PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r1: each Ultra-Magnus hybrid arm is the leg it copies except legId, card, backends ["cpu"], the named generatorArgs
     (and, for the unpaced pair, fullscreen and presentTrace false), and a cpu-only criteria list that gates Look Assist ON at the cinematic flavor (D4b), the
-    fail-closed core topology check, and, on a P-core arm only, the applied bench affinity."""
+    fail-closed core topology check, and the affinity the app ran under: the applied bench affinity on a P-core arm, every logical CPU on an unpinned arm."""
     CARD = "PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1"
     HELPER = "0xC0000"   # logical CPUs 18 and 19: E-cores on an 8P+16E part whose P-core logical CPUs come first (0..15)
     PCORE = "0xFFFF"     # logical CPUs 0..15: the eight P-cores with HT
@@ -10028,8 +10028,8 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
             args["benchAffinityMask"] = self.PCORE
         gates = [{"metric": "lookAssistForced", "op": "eq", "value": True}, {"metric": "lookFlavorReported", "op": "eq", "value": "cinematic"},
                  {"metric": "corePartitionTopologyOk", "op": "eq", "value": True}]
-        if pinned:
-            gates.append({"metric": "benchAffinityApplied", "op": "eq", "value": True})
+        # pinned: the job sets the bench mask and proves it (first == last == bench); unpinned: the app's observed mask must be every CPU (adversary A1)
+        gates.append({"metric": "benchAffinityApplied", "op": "eq", "value": True} if pinned else {"metric": "appAffinityObserved", "op": "eq", "value": self.ALL})
         return dict(source, legId=rel[len("legs/"):-len(".json")], card=self.CARD, backends=["cpu"], displayMode="fullscreen", generatorArgs=args,
                     criteria={"acceptance": {"cpu": gates}, "supplementary": {"cpu": gates}})
 
