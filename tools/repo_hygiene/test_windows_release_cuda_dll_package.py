@@ -651,11 +651,39 @@ class KeyR4AdversaryTests(_Tmp):
     def test_a7_the_pinned_abi_names_are_exactly_the_mandatory_symbols_llrawproc_resolves(self) -> None:
         source = (ROOT / "src" / "mlv" / "llrawproc" / "llrawproc.c").read_text(encoding="utf-8", errors="replace")
         resolved = dict(re.findall(r'LLRAWPROC_GPU_RESOLVE_TYPED\((\w+),\s*\w+,\s*"(igpu_recon_\w+)"\)', source))
-        guard = re.search(r"#undef LLRAWPROC_GPU_RESOLVE_TYPED\s*if\(((?:!g->\w+\s*(?:\|\|)?\s*)+)\)\s*\{\s*llrawproc_gpu_export_backend_mark_unavailable", source)
+        guard = MANDATORY_POINTER_GUARD_RE.search(source)
         self.assertIsNotNone(guard, "the mandatory-pointer guard moved: re-pin REQUIRED_ABI_EXPORTS")
         mandatory = set(re.findall(r"!g->(\w+)", guard.group(1)))
         self.assertEqual(set(pkg.REQUIRED_ABI_EXPORTS), {resolved[member] for member in mandatory})
         self.assertTrue(set(pkg.REQUIRED_ABI_EXPORTS) <= set(def_exports()))
+
+    def test_a7_the_mandatory_pointer_guard_regex_does_not_backtrack_on_a_guard_it_cannot_match(self) -> None:
+        import time
+
+        def best_of(operands: int) -> float:
+            text = "#undef LLRAWPROC_GPU_RESOLVE_TYPEDif(!g->0" + " !g->0" * operands  # CodeQL's input: no `||`, no `)`
+            runs = []
+            for _ in range(3):
+                start = time.perf_counter()
+                self.assertIsNone(MANDATORY_POINTER_GUARD_RE.search(text))
+                runs.append(time.perf_counter() - start)
+            return min(runs)
+
+        # The r5 regex took 0.012 s at 16 operands and 0.2 s at 20 (x2 per operand). Doubling the input
+        # here may at most multiply the time by a small constant, at three sizes (input classes: 100, 200, 400).
+        small, middle, large = best_of(100), best_of(200), best_of(400)
+        self.assertLess(middle, 16 * small + 0.01)
+        self.assertLess(large, 16 * middle + 0.01)
+        self.assertLess(large, 1.0)
+        # and the real guard still parses to the exact mandatory-pointer list
+        for text, expected in (
+            ("#undef LLRAWPROC_GPU_RESOLVE_TYPED\n    if(!g->a || !g->b ||\n       !g->c)\n    {\n        llrawproc_gpu_export_backend_mark_unavailable(", "!g->a || !g->b ||\n       !g->c"),
+            ("#undef LLRAWPROC_GPU_RESOLVE_TYPED if(!g->a){llrawproc_gpu_export_backend_mark_unavailable", "!g->a"),
+        ):
+            match = MANDATORY_POINTER_GUARD_RE.search(text)
+            self.assertIsNotNone(match)
+            self.assertEqual(match.group(1), expected)
+        self.assertIsNone(MANDATORY_POINTER_GUARD_RE.search("#undef LLRAWPROC_GPU_RESOLVE_TYPED if(!g->a !g->b){llrawproc_gpu_export_backend_mark_unavailable"))
 
     def test_a8_the_release_tree_is_checked_again_right_before_the_artifact_upload(self) -> None:
         text = WINDOWS_WORKFLOW.read_text(encoding="utf-8")
@@ -665,6 +693,13 @@ class KeyR4AdversaryTests(_Tmp):
         self.assertLess(text.find("name: Generate single-build release evidence"), text.find("name: Check the CUDA playback backend in the upload tree"))
         self.assertEqual(text.find("name: Save build artifact") - text.find("name: Check the CUDA playback backend in the upload tree"), len(final), "no step sits between the final check and the upload")
 
+
+# The llrawproc.c guard `if(!g->a || !g->b ...) { llrawproc_gpu_export_backend_mark_unavailable`. Every
+# separator is mandatory (`||` between operands), so each input has one way to match: the r5 form
+# `(?:!g->\w+\s*(?:\|\|)?\s*)+` let the same text split between the two `\s*` and the optional `||`
+# (CodeQL py/redos, exponential backtracking on a guard whose `||` is missing).
+MANDATORY_POINTER_GUARD_RE = re.compile(
+    r"#undef LLRAWPROC_GPU_RESOLVE_TYPED\s*if\((!g->\w+(?:\s*\|\|\s*!g->\w+)*)\s*\)\s*\{\s*llrawproc_gpu_export_backend_mark_unavailable")
 
 WIN11_ONLY = "GetMachineTypeAttributes"  # kernel32.dll; Microsoft documents it from Windows 11 (build 22000)
 
