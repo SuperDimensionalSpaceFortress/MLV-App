@@ -1365,6 +1365,16 @@ class PlanCheckStallTests(unittest.TestCase):
         out = self.direct(child, 1, "30", 30, seams="$script:VenueArtifactChildStartSec = 1.0; $script:VenueTestPreWaitDelayMs = 3000", tail=self.STALL_TAIL)
         self.assertIn("STALLED=False ON=[] PARTIAL=[] ERR=the hash child did not start in 2 s (no READY line)", out, out)
 
+    def test_r16_a1_a_line_delivered_after_the_drains_sample_is_still_a_candidate(self) -> None:
+        # adversary-1ef01cab.json A1, scaled (stall 1.5 s, times from the launch): READY, FILE and MISSING stamped 0.5 s (the FILE interval ends at 2.0 s) and delivered
+        # together at 3.8 s; the HALT is due at 6.5 s. The waiter samples its counter at 1.5 s (before that interval's end) and is then held 2.5 s before its drain
+        # (VenueTestWaiterJudgeDelayMs), so the drain reads the lines at 4.0 s with a sample that never saw the interval expire. They were read past it, so they are
+        # candidates; the stall comes at the kill before the HALT: no typed line. RED on 1ef01cab: the drain's stale sample kept the MISSING.
+        child = (self.AT + self.BURST + '$r0 = At 0.5; Till (At 3.8); Burst @("$r0 READY", "$r0 FILE packageZip z.zip", "$($r0 + 1) LINE MISSING:packageZip:z.zip"); '
+                 "Till (At 6.5); Say HALT ('late ' + $r0 + ' ' + (At 3.8)); [Threading.Thread]::Sleep(20000)")
+        out = self.direct(child, 1.5, "30", 30, item="packageZip z.zip", seams="$script:VenueTestPreWaitDelayMs = 1500; $script:VenueTestWaiterJudgeDelayMs = 2500", tail=self.STALL_TAIL)
+        self.assertIn("STALLED=True ON=[packageZip z.zip] PARTIAL=[] ERR=", out, out)
+
     def r16_sweep(self, cases: list[tuple[str, str, float, int, str]]) -> list[tuple[str, ...]]:
         # each case (row, child body, stall S, waiter resume W ms, HALT instant H s): the waiter is away W ms after the launch (VenueTestPreWaitDelayMs), end 30 s
         rows_ps = ", ".join(f"@('{row}', {q(self.fake(self.AT + self.BURST + body))}, {s}, {w}, '{h}')" for row, body, s, w, h in cases)

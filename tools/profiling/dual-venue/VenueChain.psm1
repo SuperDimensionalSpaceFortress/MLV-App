@@ -1659,7 +1659,10 @@ function Invoke-VenueArtifactHashChild {
                 $prevKind = $kind
                 # r13 (adversary-2a5e10d2.json A1/A2): this drain's read ($nowTs, taken before it) was already past the interval this line would extend, and that interval's
                 # instant came before the end: the waiter SAW it expire, so the first such interval is kept ($expiredFrom) and nothing read from here on survives a stall
-                if ($ready -and $null -eq $expiredFrom -and ($lastTs + $stallTicks) -lt $endTs -and $nowTs -gt ($lastTs + $stallTicks)) { $expiredFrom = $lastTs }
+                # r16 fix iteration (adversary-1ef01cab.json A1 sibling): by a counter read taken after this line was read ($readTs), never by $nowTs, which a line delivered
+                # between this drain's sample and its read would pass
+                $readTs = [Diagnostics.Stopwatch]::GetTimestamp()
+                if ($ready -and $null -eq $expiredFrom -and ($lastTs + $stallTicks) -lt $endTs -and $readTs -gt ($lastTs + $stallTicks)) { $expiredFrom = $lastTs }
                 # r9 fix iteration 1 (adversary-6c7f510e.json A3): 'HALT late <s> <d>' is the child's stop on a line it DELIVERED at d past the interval that began at s. It is
                 # the stall exactly when s is a stamp this waiter accepted, d > s + stallTicks, d is no later than the HALT's own tick, and that interval's instant
                 # s + stallTicks came before the end (the same integers and the same form); anything else is no protocol line.
@@ -1676,8 +1679,10 @@ function Invoke-VenueArtifactHashChild {
                 $bound = $(if ($ready) { $lastTs + $stallTicks } else { $launchTs + $startTicks })
                 if ($ts -gt $bound -and $bound -lt $endTs) { $v = $(if ($ready) { 'stall' } else { 'start' }); break }
                 if ($ts -gt $endTs) { $v = 'late'; break }
-                # r16 (sol r15 B1): a line whose content counts, read after this drain's own read was past the interval it closes (before the end), is a candidate
-                if ($null -eq $unconfFrom -and $bound -lt $endTs -and $nowTs -gt $bound) { $unconfFrom = $(if ($ready) { $lastTs } else { $launchTs }); $unconfStart = -not $ready }
+                # r16 (sol r15 B1): a line whose content counts, READ past the interval it closes (before the end), is a candidate. r16 fix iteration (adversary-1ef01cab.json
+                # A1): judged by $readTs, the counter read taken after the line was read (its delivery came at or before it), never by $nowTs, which this drain took
+                # before it and which a line delivered between the two reads would pass
+                if ($null -eq $unconfFrom -and $bound -lt $endTs -and $readTs -gt $bound) { $unconfFrom = $(if ($ready) { $lastTs } else { $launchTs }); $unconfStart = -not $ready }
                 if (-not $ready) {
                     if ($kind -cne 'READY') { $v = 'protocol'; $detail = $line; break }
                     $ready = $true; $lastTs = $ts; [void]$accepted.Add($ts); continue
