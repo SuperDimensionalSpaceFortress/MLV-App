@@ -5987,28 +5987,47 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
     def test_r14_pass21_a4_sibling_timing_sweep_the_job_waits_sleep_never_runs_into_the_dispatch_margin(self) -> None:
         """r14 (adversary pass 21 A4 sibling in Wait-AttrCudaProcessJobEmpty). After a read that still lists a survivor the wait slept Min(100, the whole milliseconds left), but the next read
         needs the 100 ms dispatch margin: a sleep into the margin could read nothing after it, and it woke at (or, late, past) -WaitMs before the wait returned. The sleep is now granted what
-        is left after the margin. -Clock reads 0 until the first list read, then e plus the real time since that read. Sweep: e from 1000 to 1980 ms in 20 ms steps against WaitMs 2000: every
-        wait returns 'survivors' (70001 never leaves) before 2000 ms, and every list read starts with the margin left."""
-        es = [1000.0 + 20.0 * k for k in range(50)]
-        lit = ", ".join(repr(e) for e in es)
+        is left after the margin.
+        r15: the r14 sweep drove -Clock with e plus REAL stopwatch time and let the wait really sleep, so a guard read at 100.01 ms left plus the unclocked managed gap before the -ReadPids
+        seam put a read start at 99.95 ms left (fast suites on b8544526, e=1540): the sweep was non-deterministic. It now runs on a pure fake clock through the -Sleep seam (no real sleep,
+        no real elapsed time): the clock reads 0 until the first list read, which returns at e; every later read takes d ms; every sleep takes its grant plus an overshoot o (a late
+        wake-up). Sweep: e from 1000 to 1980 ms in 20 ms steps plus 1899.5, 1899.99, 1900, 1900.01, 1950.3 and 1999.9, against d in {0, 0.3, 7.5, 40} and o in {0, 0.5, 15.6, 99.9}, with
+        WaitMs 2000: every wait returns 'survivors' (70001 never leaves) before 2000 ms, every list read after the first starts with the margin left, and every sleep is granted at least
+        1 ms and ends (before its overshoot) at or before 1900 ms."""
+        es = [1000.0 + 20.0 * k for k in range(50)] + [1899.5, 1899.99, 1900.0, 1900.01, 1950.3, 1999.9]
+        ds = [0.0, 0.3, 7.5, 40.0]
+        os_ = [0.0, 0.5, 15.6, 99.9]
+        pts = ", ".join(f"@({e!r}, {d!r}, {o!r})" for e in es for d in ds for o in os_)
         got = self.snapshot_and_wait(
-            "$me = [int64]$PID; $o = [Collections.Generic.List[string]]::new()\n"
+            "$me = [int64]$PID; $rowsOut = [Collections.Generic.List[string]]::new()\n"
             "$good = [pscustomobject]@{ ok = $true; error = $null; closed = $false; selfPid = $me; handle = 'h' }\n"
-            "$clk = { if ($null -eq $global:sw) { 0.0 } else { [double]$global:e + $global:sw.Elapsed.TotalMilliseconds } }\n"
-            f"foreach ($e in @({lit})) {{\n"
-            "  $global:e = [double]$e; $global:sw = $null; $global:starts = [Collections.Generic.List[double]]::new()\n"
-            "  $w = Wait-AttrCudaProcessJobEmpty -Job $good -RootHandle 'r' -WaitMs 2000 -RootInJob { $true } -Clock $clk -ReadPids { $global:starts.Add((& $clk)); if ($null -eq $global:sw) { $global:sw = [Diagnostics.Stopwatch]::StartNew() }; $me; [int64]70001 }\n"
-            "  $end = & $clk\n"
-            "  $o.Add(\"$e|$($w.confirmed)|$($w.error)|$end|$(@($global:starts) -join ',')\") }\n"
-            "@{ rows = @($o) } | ConvertTo-Json -Compress", timeout=300)
+            "$clk = { [double]$global:t }\n"
+            "$read = { $global:starts.Add([double]$global:t); if ($global:first) { $global:first = $false; $global:t = [double]$global:e } else { $global:t = [double]$global:t + [double]$global:d }; $me; [int64]70001 }\n"
+            "$nap = { param($Ms) $global:sleeps.Add(\"$($global:t)+$Ms\"); $global:t = [double]$global:t + [double]$Ms + [double]$global:o }\n"
+            f"foreach ($pt in @({pts})) {{\n"
+            "  $global:e = [double]$pt[0]; $global:d = [double]$pt[1]; $global:o = [double]$pt[2]; $global:t = 0.0; $global:first = $true\n"
+            "  $global:starts = [Collections.Generic.List[double]]::new(); $global:sleeps = [Collections.Generic.List[string]]::new()\n"
+            "  $w = Wait-AttrCudaProcessJobEmpty -Job $good -RootHandle 'r' -WaitMs 2000 -RootInJob { $true } -Clock $clk -ReadPids $read -Sleep $nap\n"
+            "  $rowsOut.Add(\"$($pt[0])|$($pt[1])|$($pt[2])|$($w.confirmed)|$($w.error)|$($global:t)|$(@($global:starts) -join ',')|$(@($global:sleeps) -join ',')\") }\n"
+            "@{ rows = @($rowsOut) } | ConvertTo-Json -Compress", timeout=300)
+        rows = got["rows"]
+        self.assertEqual(len(rows), len(es) * len(ds) * len(os_), got)
         bad = []
-        for row in got["rows"]:
-            e, confirmed, error, end, starts = row.split("|")
+        slept = 0
+        for row in rows:
+            e, d, o, confirmed, error, end, starts, sleeps = row.split("|")
             st = [float(x) for x in starts.split(",") if x != ""]
-            late_start = [s for s in st if 2000.0 - s < 100.0]
-            if confirmed != "False" or error != "survivors" or float(end) >= 2000.0 or late_start:
+            late_start = [s for s in st[1:] if 2000.0 - s < 100.0]
+            naps = [tuple(float(y) for y in x.split("+")) for x in sleeps.split(",") if x != ""]
+            slept += len(naps)
+            bad_nap = [n for n in naps if n[1] < 1.0 or n[0] + n[1] > 1900.0]
+            if confirmed != "False" or error != "survivors" or float(end) >= 2000.0 or late_start or bad_nap or not st or st[0] != 0.0:
                 bad.append(row)
-        self.assertEqual(bad, [], f"the job wait slept into the 100 ms dispatch margin and returned at or past the 2000 ms bound (or read inside the margin): {bad}")
+        self.assertEqual(bad, [], f"the job wait slept into the 100 ms dispatch margin and returned at or past the 2000 ms bound (or read inside the margin): {bad[:12]} ({len(bad)} rows)")
+        self.assertGreater(slept, len(rows), "control: the sweep reaches the sleep (most points sleep at least once)")
+        body = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        wait = body[body.index("function Wait-AttrCudaProcessJobEmpty"):body.index("function Close-AttrCudaProcessJob")]
+        self.assertIn("if ($null -ne $Sleep) { & $Sleep $grantMs } else { [System.Threading.Thread]::Sleep($grantMs) }", wait, "without -Sleep the wait really sleeps the same grant")
 
     def test_r14_pass22_a2_timing_sweep_a_set_whose_native_read_refused_for_time_is_never_complete(self) -> None:
         """r14 (adversary pass 22 A2 on d6c3cc41, introduced, major). With the completed set judged against the absolute bound (pass 21 A3), a live baseline pid whose native open (or
