@@ -5429,6 +5429,8 @@ function Open-AttrCudaProcessBaselinePins {
     $pinBudgetDone = { if (Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -Unbounded) { return $false }; if ($null -eq $Clock) { return $true }; $read = @(try { & $Clock } catch { $null }); $v = $(if ($read.Count -eq 1) { $read[0] } else { $null })
         Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -ElapsedMs $v }
     $census = [ordered]@{ pinned = 0; refused = 0; kernel = 0; gone = 0; mismatch = 0; unverified = 0 }
+    # r14 (adversary pass 22 A2): set by the native opener when one of its reads was refused for time (a reference, so the opener's child scope sets this one)
+    $spentHit = [ref]$false
     $pins = @{}
     $opened = [System.Collections.Generic.List[object]]::new()
     # r1 fix 2 (adversary A4 on 6e97ab25): two baseline keys that name ONE pid (an int key and a string key) would overwrite one record and strand its handle: refused (typed)
@@ -5482,7 +5484,8 @@ function Open-AttrCudaProcessBaselinePins {
                 $err = 0
                 # r8 (adversary A2 sibling on e3b0392f): the per-pid check of the loop ran a few statements before this open; the bound is read again right before it (spent: nothing is opened,
                 # the record is 'unverified' with no handle, and the set is then refused 'deadline-exceeded')
-                if (& $pinBudgetSpent) { return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $null; handle = $null } }
+                # r14 (adversary pass 22 A2 on d6c3cc41): a refusal for TIME marks the set ($spentHit): the pid is unproven, not gone, so the set is deadline-exceeded, never a complete set
+                if (& $pinBudgetSpent) { $spentHit.Value = $true; return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $null; handle = $null } }
                 # r11 (adversary pass 15 A2 siblings on 5f2be8bb): and Open reads it again inside C#, right before OpenProcess (spent: null with err -1, nothing opened)
                 $pinH = [AttrCudaWin32.ProcessPinNative6]::Open([int]$Id, [Func[bool]]$pinBudgetSpent, [ref]$err)
                 try {
@@ -5490,7 +5493,7 @@ function Open-AttrCudaProcessBaselinePins {
                 # it had not yet handed to the cleanup list, and rethrows (the set is then refused)
                 $pinPid = [int]$Id
                 $pinErr = [int]$err
-                if ($null -eq $pinH -and $pinErr -eq -1) { return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $null; handle = $null } }
+                if ($null -eq $pinH -and $pinErr -eq -1) { $spentHit.Value = $true; return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $null; handle = $null } }
                 # r11: the reopen and the probe take the judge's spent check as their argument and pass it to the native read ('spent' when it read spent; no check: spent)
                 $reopen = { param($SpentCheck) try { $e = 0; $r = [AttrCudaWin32.ProcessPinNative6]::Open($pinPid, $SpentCheck, [ref]$e); if ($null -ne $r) { $r.Dispose(); 'opened' } elseif ($e -eq -1) { 'spent' } elseif ($e -eq 87) { 'gone' } elseif ($e -eq $pinErr) { 'denied' } else { 'other' } } catch { 'other' } }.GetNewClosure()
                 if ($null -eq $pinH) { return [pscustomobject]@{ state = $(if ($pinErr -eq 87) { 'gone' } else { 'refused' }); win32Error = $pinErr; probe = $null; reopen = $reopen; handle = $null } }
@@ -5499,8 +5502,10 @@ function Open-AttrCudaProcessBaselinePins {
                 $ftOk = $false
                 # r7 fix 2 (adversary A2 on cebea179): the creation-time read is a second native read after the open, so the bound is read again first; spent: no read starts and the record
                 # is 'unverified' with its handle (registered as emitted and disposed by the caller), and the set is then refused 'deadline-exceeded'
-                if (& $pinBudgetSpent) { return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $reopen; handle = $pinH } }
+                if (& $pinBudgetSpent) { $spentHit.Value = $true; return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $reopen; handle = $pinH } }
                 try { $ftOk = [AttrCudaWin32.ProcessPinNative6]::CreationFileTime($pinH, [Func[bool]]$pinBudgetSpent, [ref]$ft, [ref]$ftErr) } catch { $ftOk = $false }
+                # (the creation-time read's own callback refused for time: err -1)
+                if (-not $ftOk -and [int]$ftErr -eq -1) { $spentHit.Value = $true }
                 $probe = { param($SpentCheck) try { $w = [AttrCudaWin32.ProcessPinNative6]::Probe($pinH, $SpentCheck); if ($w -eq 0x102) { 'alive' } elseif ($w -eq 0) { 'exited' } elseif ($w -eq [uint32]4294967294) { 'spent' } else { 'unreadable' } } catch { 'unreadable' } }.GetNewClosure()
                 if (-not $ftOk) { return [pscustomobject]@{ state = 'unverified'; win32Error = [int]$ftErr; probe = $probe; reopen = $reopen; handle = $pinH } }
                 # microsecond granularity, the handle side normalised through the local-time round trip CIM's CreationDate takes; integer (decimal) division, so no 2^53 rounding
@@ -5551,7 +5556,8 @@ function Open-AttrCudaProcessBaselinePins {
         # r1 fix 2 (adversary A2 on 6e97ab25): an open that FINISHED past the caller's bound is late too: the set is not ok and every handle is disposed
         # r14 (adversary pass 21 A3 on e3d98131): the 100 ms margin guards an open about to START; the COMPLETED set is judged against the absolute bound (-NeedMs 0), so a set finished at
         # 4900.1 ms of 5000 is kept (the margin refused it, disposed every handle and the venue listing lost its proof)
-        if (& $pinBudgetDone) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
+        # r14 (adversary pass 22 A2 on d6c3cc41): and a set in which any read was refused for time is incomplete for lack of time, whenever the final check reads
+        if ($spentHit.Value -or (& $pinBudgetDone)) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
         [pscustomobject]@{ ok = $true; error = $null; closed = $false; pins = $pins; census = $census; elevated = $elevatedRead }
     } catch {
         foreach ($oh in $opened) { try { $oh.Dispose() } catch { } }

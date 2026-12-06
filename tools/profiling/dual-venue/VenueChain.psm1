@@ -2627,11 +2627,10 @@ function Read-VenueClockMs {
         return $d
     } catch { return [double]::NaN }
 }
-# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r14 (adversary pass 21 A4 on e3d98131): ONE grant for every timed wait dispatched from a clock sample. The wait starts after the sample on no clock, so
-# the grant keeps the 100 ms dispatch margin: the whole milliseconds left after the margin, rounded DOWN, and -1 (no wait) when less than the margin is left or the read is not a number.
-# A wait dispatched up to 100 ms after its sample then still ends by the bound (a 4999.8 ms sample used to grant WaitForExit(1), dispatched at 5000.1 ms).
-function Get-VenueDispatchGrantMs { param([Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs) $leftMs = $BoundMs - (Read-VenueClockMs -Clock $Clock) - 100.0; if (-not ($leftMs -ge 0.0)) { return -1 }; [int][Math]::Floor([Math]::Min($leftMs, [double][int]::MaxValue)) }
-function Wait-VenueBoundedExit { param([Parameter(Mandatory)]$Process, [Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs) $grantMs = Get-VenueDispatchGrantMs -Clock $Clock -BoundMs $BoundMs; if ($grantMs -lt 0) { return $false }; [bool]$Process.WaitForExit($grantMs) }
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r14 (adversary pass 22 A1 on d6c3cc41, superseding pass 21 A4): the root's wait is NOT shortened by the 100 ms dispatch margin. Taking the margin
+# off this grant killed a child due to exit 0 at 4950 ms of a 5000 ms allowance; the root is owed its whole allowance. A wait dispatched late is judged by the clock read when it
+# returns (an exit seen at or past the bound is a timeout, below), so the residual is the dispatch delay itself, never a late success.
+function Wait-VenueBoundedExit { param([Parameter(Mandatory)]$Process, [Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs) $leftMs = $BoundMs - (Read-VenueClockMs -Clock $Clock); if ([double]::IsNaN($leftMs) -or $leftMs -le 0.0) { return $false }; [bool]$Process.WaitForExit([int][Math]::Ceiling($leftMs)) }
 
 # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: the kill of a timed-out child is confirmed from a Windows JOB OBJECT the root is in before it runs. Every process a member starts is
 # in the job (no breakaway limit is set, so none can leave it), so "the job has no active process" proves the whole tree gone, orphans included, with no ancestry guess. The process-listing
@@ -2901,8 +2900,7 @@ function Invoke-VenueBoundedProcess {
         if (-not $earlyRecord -and $script:VenueProcessTreeHelpersLoaded -and $CleanupWaitMs -ge 1000) { try { $grantSec = [int][Math]::Floor(($CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds - 100.0) / 1000.0); if ($grantSec -ge 1) { $tree = Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id -Baseline $script:VenueBaseline -Pins $script:VenueBaselinePins -OperationTimeoutSec ([int][Math]::Floor(($CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds - 100.0) / 1000.0)) -BudgetMs $CleanupWaitMs -Clock $cleanupMs } } catch { $tree = $null } }
         if ($cleanup.Elapsed.TotalMilliseconds -ge $CleanupWaitMs) { $tree = $null }
         # r2 (sol r1 A2): every grant below is the whole milliseconds of the exact remaining time (a double); a truncated ElapsedMilliseconds read granted up to a millisecond too much.
-        # r14 (adversary pass 21 A4 sibling): the wait after the kill keeps the dispatch margin too (a 0 ms poll when less than the margin is left)
-        try { $p.Kill($true) } catch { $killErrored = $true }; [void]$p.WaitForExit([Math]::Max(0, (Get-VenueDispatchGrantMs -Clock $cleanupMs -BoundMs $CleanupWaitMs)))
+        try { $p.Kill($true) } catch { $killErrored = $true }; [void]$p.WaitForExit([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)))
         # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: with the job proof, the job is terminated too (an orphan the tree kill cannot reach dies with it) and the tree is gone only when the job
         # reads no active process inside the same budget; without it, the listing proof decides, as before
         if ($jobProof) { try { [void][MlvVenueBoundedJob2]::Terminate($job) } catch { }; $treeGone = [bool](Wait-VenueBoundedJobEmpty -Job $job -Clock $cleanupMs -BoundMs $CleanupWaitMs) }
@@ -2912,8 +2910,8 @@ function Invoke-VenueBoundedProcess {
         # r10 (pass 13 A7 sibling): a confirmation read at exactly the cleanup bound is late too (was -gt)
         if ($cleanup.Elapsed.TotalMilliseconds -ge $CleanupWaitMs) { $treeGone = $false }
     }
-    # r14 (adversary pass 21 A4 sibling): so do the two output waits
-    [void]$outTask.Wait([Math]::Max(0, (Get-VenueDispatchGrantMs -Clock $cleanupMs -BoundMs $CleanupWaitMs))); [void]$errTask.Wait([Math]::Max(0, (Get-VenueDispatchGrantMs -Clock $cleanupMs -BoundMs $CleanupWaitMs)))
+    # r14 (adversary pass 22 A3 on d6c3cc41): the two output waits keep the whole cleanup allowance (a 100 ms margin here dropped an in-time stderr and its budget refusal)
+    [void]$outTask.Wait([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds))); [void]$errTask.Wait([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)))
     # r2: a root Start-DvGitInJob started was opened by id, whose Process.ExitCode does not read: its exit code is GetExitCodeProcess on the handle the start kept (Get-DvExitCode; $null
     # when that read fails, never a guessed 0)
     $exitCode = $(if ($timedOut) { $null } elseif ($jobProof) { & $script:VenueDvRunner { param($pp, $s) Get-DvExitCode -Proc $pp -Started $s -Native (Get-DvJobNative) } $p $started } else { $p.ExitCode })

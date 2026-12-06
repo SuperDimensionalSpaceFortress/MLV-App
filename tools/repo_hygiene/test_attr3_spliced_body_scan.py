@@ -428,6 +428,11 @@ _allow("Open-AttrCudaProcessBaselinePins",
 _allow("Open-AttrCudaProcessBaselinePins",
        "judges the completed set once against the caller's absolute -BudgetMs through the body's pure $pinBudgetDone reader (a clock read only)",
        ("R3", "& $pinBudgetDone", 1))
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r14 (adversary pass 22 A2 on d6c3cc41): the native opener marks the body's own in-memory [ref] flag when one of its reads was refused for time
+# (before OpenProcess, OpenProcess's callback, before the creation-time read, the creation-time read's callback), so the set is then deadline-exceeded
+_allow("Open-AttrCudaProcessBaselinePins",
+       "sets the body's own in-memory [ref] flag ($spentHit.Value) when an open or creation-time read was refused for time; no file, process or registry access",
+       ("R5", "$spentHit.Value", 4))
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 fix 2 (adversary A2 on cebea179): 5 $pinBudgetSpent calls = the 3 above plus one before the token's privilege read and one in the native opener between
 # OpenProcess and the creation-time read (each native read starts only while the bound is not spent).
 # r8 (adversary A2 on e3b0392f): 8 = the 5 plus one before the token read, one before the role read and one in the native opener right before OpenProcess. The same block is also handed
