@@ -809,6 +809,66 @@ TEST(ReceiptParityPaths, AnOutputNamingTheClipOrTheReceiptIsAnInput)
     ASSERT_TRUE( !outputNamesAnInput( QDir( dir.path() ).filePath( QStringLiteral( "clip.bin.json" ) ), clip, receipt ) );
 }
 
+// INAPP-BATCH-SPLIT-C-GUI-1 r19 (sol S1 on 2b528111): the continuation parts of a spanned input are inputs too. The reader
+// (load_all_chunks in src/mlv/video_mlv.c) opens the parts named by replacing the last two characters of the input path
+// with 00, 01, ... 98, for an input with the MLV extension and for an input path with no '.' at all. This test uses the
+// second shape, so no fixture name here carries a clip extension. A part that exists, the missing next part and the last
+// part the reader probes are inputs however the output spells them; seq 99, a sidecar beside a part, another input's part
+// and the part-shaped name of an input with another extension are not.
+TEST(ReceiptParityPaths, AnOutputNamingAContinuationPartOfASpannedInputIsAnInput)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    // the reader gives continuation parts to a path with no '.' only when no '.' is anywhere in it
+    ASSERT_TRUE( !dir.path().contains( QLatin1Char( '.' ) ) );
+    const QDir d( dir.path() );
+    const QString input = d.filePath( QStringLiteral( "take_xx" ) );
+    const QString receipt = d.filePath( QStringLiteral( "look.marxml" ) );
+    const QString part0 = d.filePath( QStringLiteral( "take_00" ) );
+    const QString part1 = d.filePath( QStringLiteral( "take_01" ) );
+    for( const QString &p : { input, receipt, part0, part1, d.filePath( QStringLiteral( "other_xx" ) ),
+                              d.filePath( QStringLiteral( "other_00" ) ), d.filePath( QStringLiteral( "shot.bin" ) ) } )
+    {
+        QFile f( p );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( "x" );
+    }
+    using receipt_parity::outputNamesAnInput;
+    ASSERT_TRUE( outputNamesAnInput( part0, input, receipt ) );
+    ASSERT_TRUE( outputNamesAnInput( part1, input, receipt ) );
+    ASSERT_TRUE( outputNamesAnInput( d.filePath( QStringLiteral( "take_02" ) ), input, receipt ) );  // the missing next part
+    ASSERT_TRUE( outputNamesAnInput( d.filePath( QStringLiteral( "take_98" ) ), input, receipt ) );  // the last part probed
+    ASSERT_TRUE( outputNamesAnInput( dir.path() + QStringLiteral( "/sub/../take_00" ), input, receipt ) );
+    ASSERT_TRUE( outputNamesAnInput( QDir::toNativeSeparators( part1 ), input, receipt ) );
+    ASSERT_TRUE( outputNamesAnInput( part0, QDir::toNativeSeparators( input ), receipt ) );
+    ASSERT_TRUE( outputNamesAnInput( QDir::current().relativeFilePath( part0 ), input, receipt ) );
+    {
+        // a relative input and a relative output, both resolved against the working directory
+        const QString previous = QDir::currentPath();
+        ASSERT_TRUE( QDir::setCurrent( dir.path() ) );
+        const bool relativeInput = outputNamesAnInput( part0, QStringLiteral( "take_xx" ), receipt );
+        const bool relativeOutput = outputNamesAnInput( QStringLiteral( "take_01" ), input, receipt );
+        const bool relativeBoth = outputNamesAnInput( QStringLiteral( "take_02" ), QStringLiteral( "take_xx" ), receipt );
+        ASSERT_TRUE( QDir::setCurrent( previous ) );
+        ASSERT_TRUE( relativeInput );
+        ASSERT_TRUE( relativeOutput );
+        ASSERT_TRUE( relativeBoth );
+    }
+#ifdef Q_OS_WIN
+    ASSERT_TRUE( outputNamesAnInput( part0.toUpper(), input, receipt ) );
+#endif
+#ifndef Q_OS_WIN
+    const QString link = d.filePath( QStringLiteral( "report-link.json" ) );
+    ASSERT_TRUE( QFile::link( part0, link ) );
+    ASSERT_TRUE( outputNamesAnInput( link, input, receipt ) );
+#endif
+    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "take_99" ) ), input, receipt ) );  // past the last probed
+    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "take_00.json" ) ), input, receipt ) );
+    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "other_00" ) ), input, receipt ) );
+    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "report.json" ) ), input, receipt ) );
+    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "shot.b00" ) ), d.filePath( QStringLiteral( "shot.bin" ) ), receipt ) );
+}
+
 // Adversary A1 on c9759a07: QEvent::clone is Qt 6, and Qt 5 is still a documented kit (macOS-Intel.yml installs it). No code
 // outside the pump's Qt 6 branch names clone, and a Qt 5 build takes the inline route, so no session opens there.
 TEST(LookAssistAnalysisPumpWiring, AQt5BuildAnalysesInlineAndNeverClonesAnEvent)
