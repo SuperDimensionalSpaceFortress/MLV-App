@@ -562,6 +562,26 @@
       ]
     },
     {
+      "path": "src/dng/dng.c",
+      "anchor": "if ( elapsed_ns < 0 ) elapsed_ns = 0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "DNG-PUBLISH-RACE-HARDEN-1 r16 (adversary 9b682a88 A2): dngRetryWaitNs clamps a negative elapsed time (a caller's malformed input) to zero before it computes the next retry wait against the lock/removal budget. A wait-length decision on an input value, never whether any stage ran. The clock is the caller's: dng_retry_now_ns (QueryPerformanceCounter on Windows, CLOCK_MONOTONIC elsewhere) or a test's fake clock.",
+      "lines": [
+        3228
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_cdng_sequence_export.cpp",
+      "anchor": "const long long e = elapsed < 0 ? 0 : elapsed ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "DNG-PUBLISH-RACE-HARDEN-1 r16: RetryWaitMatchesItsOracle's oracle of the dngRetryWaitNs clamp (a negative elapsed input reads as zero), looped over generated integer inputs. Not a measured duration; never whether any stage ran.",
+      "lines": [
+        1765
+      ]
+    },
+    {
       "path": "src/mlv/video_mlv.c",
       "anchor": "const double max_slice_s = ( video -> processed8_prefetch_test_wait_slice_ms > 0 )",
       "class": "value_fallback_select",
