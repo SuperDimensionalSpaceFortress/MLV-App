@@ -404,10 +404,11 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         return result.returncode, text, trace.read_text(encoding="utf-8", errors="replace")
 
     def test_R3A1_control_the_trace_records_the_session_path_api(self):
-        """Control for the R3A1 negatives: a relative key still goes through the session path API, and the trace
-        shows it. Without this, an empty trace would pass the negatives vacuously."""
+        """Control for the R3A1 negatives: a provider-qualified key still goes through the session path API, and
+        the trace shows it. Without this, an empty trace would pass the negatives vacuously. (HARDEN-1: a plain
+        relative key no longer reaches the session API, so the control uses the FileSystem:: spelling.)"""
         rc, text, trace = self._traced(["-Command", "x", "-ResolveKeyOnly", "-SshPath", "none.exe",
-                                        "-KeyPath", "rel\\um_r3_control_marker"])
+                                        "-KeyPath", "FileSystem::rel\\um_r3_control_marker"])
         self.assertEqual(rc, 1, text)
         self.assertIn("um_r3_control_marker", trace)
 
@@ -423,7 +424,9 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         cases = [
             ("env rooted", ["-Command", "x"], {"MLV_UM_SSH_KEY": letter + ":\\um_r3_env_marker\\id"}),
             ("explicit rooted", ["-Command", "x", "-KeyPath", letter + ":\\um_r3_kp_marker\\id"], {}),
-            ("explicit drive-relative", ["-Command", "x", "-KeyPath", letter + ":um_r3_drel_marker_id"], {}),
+            # HARDEN-1: a drive-relative path on a letter that is not the location's drive now goes to the session
+            # API on a bounded worker (only the session knows that drive's location); test_H4_a_stalled_session_
+            # lookup_ends_by_the_bound pins that bound, so the drive-relative case left this negative list.
             ("env forward-slash rooted", ["-Command", "x"], {"MLV_UM_SSH_KEY": letter + ":/um_r3_fwd_marker/id"}),
             ("explicit UNC", ["-Command", "x", "-KeyPath", unc], {}),
             ("env UNC", ["-Command", "x"], {"MLV_UM_SSH_KEY": unc}),
@@ -503,11 +506,12 @@ class UmSshKeyFallbackTests(unittest.TestCase):
 
         A source pin: a stalled SMB short-name lookup cannot be built in a test."""
         code = [l.split("#", 1)[0] for l in UM_SSH.read_text(encoding="utf-8").splitlines()]
-        inline = [l.strip() for l in code if "GetFullPath(" in l or "GetPathRoot(" in l]
+        inline = [l.strip() for l in code if "GetFullPath(" in l or "GetPathRoot(" in l or "GetTempPath(" in l]
         self.assertEqual(inline, [], "path normalization called inline, outside the bounded wait")
         self.assertTrue(any("'GetFullPath'" in l for l in code), "GetFullPath is not bound as a task")
         resolve_only = next(i for i, l in enumerate(code) if l.strip().startswith("if ($ResolveKeyOnly)"))
-        temp_lines = [i for i, l in enumerate(code) if "GetTempPath(" in l]
+        # HARDEN-1 (r4 pass on beeba7e6 A2): GetTempPath is bound as a task too, and only after the key.
+        temp_lines = [i for i, l in enumerate(code) if "'GetTempPath'" in l or "$tempPathMethod)" in l]
         self.assertTrue(temp_lines and all(i > resolve_only for i in temp_lines), temp_lines)
 
     def test_R3P2A1_a_dotted_forward_slash_spelling_still_normalizes(self):
@@ -549,6 +553,722 @@ class UmSshKeyFallbackTests(unittest.TestCase):
                 text = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 0, text)
                 self.assertEqual(result.stdout.strip(), str(self.tmp / "rel" / "id_rel"), text)
+
+    # ---- UM-SSH-FLEET-KEY-FALLBACK-HARDEN-1 r1: the #968 OPEN list ----------------------------------------
+
+    def _run_inner(self, inner, env_extra=None, cwd=None, shell=None):
+        env = dict(os.environ, USERPROFILE=str(self.profile))
+        env.pop("MLV_UM_SSH_KEY", None)
+        env.update(env_extra or {})
+        started = time.monotonic()
+        result = subprocess.run([shell or self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                timeout=RUN_DEADLINE, env=env, cwd=str(cwd or self.tmp))
+        return result.returncode, result.stdout.strip(), result.stdout + result.stderr, time.monotonic() - started
+
+    def _hung_ssh(self):
+        fake_ssh = self.tmp / "hung-ssh.cmd"
+        fake_ssh.write_text("@ping -n 120 127.0.0.1 >nul\r\n", encoding="ascii")
+        return fake_ssh
+
+    def test_H1_home_relative_and_plain_relative_keys_never_reach_the_session_path_api(self):
+        """r4 pass on beeba7e6 A1 (+ siblings): '~\\...' went through GetUnresolvedProviderPathFromPSPath, whose
+        home expansion looks the home drive up (and auto-mounts a letter mapped after startup) before the bounded
+        wait. A ~ path and a plain relative path are now resolved as strings from the current location."""
+        cases = [
+            ("explicit ~\\", ["-Command", "x", "-KeyPath", "~\\um_h1_tilde_marker\\id"], {}),
+            ("env ~/", ["-Command", "x"], {"MLV_UM_SSH_KEY": "~/um_h1_envtilde_marker/id"}),
+            ("explicit relative", ["-Command", "x", "-KeyPath", "rel\\um_h1_rel_marker"], {}),
+            ("explicit dot-relative", ["-Command", "x", "-KeyPath", ".\\um_h1_dot_marker"], {}),
+            ("explicit root-relative", ["-Command", "x", "-KeyPath", "\\um_h1_rootrel_marker\\id"], {}),
+        ]
+        for name, args, env_extra in cases:
+            with self.subTest(case=name):
+                rc, text, trace = self._traced(args + ["-ResolveKeyOnly", "-SshPath", "none.exe",
+                                                       "-TimeoutSeconds", "30"], env_extra)
+                self.assertEqual(rc, 1, text)
+                hits = [l for l in trace.splitlines() if "um_h1_" in l]
+                self.assertEqual(hits, [], "the session path API looked at the key path\n" + text)
+
+    def test_H1_string_route_keeps_the_home_and_relative_answers(self):
+        """The string route still finds what Test-Path found: ~ (both separators), relative, dot-relative, and a
+        relative key under a named PSDrive location (anchored to the drive's folder, as Test-Path did)."""
+        self._place(self.fleet_key)
+        self._place(self.tmp / "rel" / "id_rel")
+        self._assert_chosen(self.fleet_key, key_path="~/.ssh/id_ed25519_fleet")
+        self._assert_chosen(self.fleet_key, key_path="~\\.ssh\\id_ed25519_fleet")
+        self._assert_chosen(self.tmp / "rel" / "id_rel", key_path=".\\rel\\id_rel")
+        alias = self.tmp / "alias"
+        self._place(alias / "rel" / "id_rel")
+        inner = ("Set-Location -LiteralPath '%s'; New-PSDrive -Name UmAlias -PSProvider FileSystem -Root '%s' | Out-Null; "
+                 "Set-Location UmAlias:\\; & '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath 'rel\\id_rel'; "
+                 "exit $LASTEXITCODE") % (str(self.tmp).replace("'", "''"), str(alias).replace("'", "''"),
+                                          str(self.script).replace("'", "''"))
+        rc, out, text, _ = self._run_inner(inner)
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(out, str(alias / "rel" / "id_rel"), text)
+
+    def test_H2_a_drive_relative_key_under_another_drive_location_is_never_misanchored(self):
+        """r4 pass on 6334f3a9 A1 (+ siblings :85, :128): with the location on a named PSDrive (Temp:, here
+        UmAlias:) whose folder is on C:, 'C:rel\\id' was anchored to that drive's folder, so a decoy there was
+        chosen while Test-Path meant C:'s own location (here <tmp>, set before the PSDrive). Only the session knows
+        C:'s location, so the session API answers it on a bounded worker: the real file wins, never the decoy."""
+        letter = str(self.tmp)[0]
+        real = self._place(self.tmp / "rel" / "id_rel")
+        alias = self.tmp / "alias"
+        decoy = self._place(alias / "rel" / "id_rel")
+        for label, kp_arg, env_extra in (("-KeyPath", " -KeyPath '%s:rel\\id_rel'" % letter, {}),
+                                         ("MLV_UM_SSH_KEY", "", {"MLV_UM_SSH_KEY": "%s:rel\\id_rel" % letter})):
+            with self.subTest(case=label):
+                inner = ("Set-Location -LiteralPath '%s'; New-PSDrive -Name UmAlias -PSProvider FileSystem -Root '%s' | Out-Null; "
+                         "Set-Location UmAlias:\\; & '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe'%s; exit $LASTEXITCODE") % (
+                    str(self.tmp).replace("'", "''"), str(alias).replace("'", "''"),
+                    str(self.script).replace("'", "''"), kp_arg)
+                rc, out, text, _ = self._run_inner(inner, env_extra)
+                self.assertNotIn(str(decoy), out, "a drive-relative key was anchored to the PSDrive's folder\n" + text)
+                self.assertEqual(rc, 0, text)
+                self.assertEqual(out, str(real), text)
+
+    def _under_alias(self, script_tail, sub="", env_extra=None):
+        """Run um-ssh from a location on a FileSystem PSDrive UmAlias rooted at <tmp>\\alias (C: keeps <tmp>)."""
+        alias = self.tmp / "alias"
+        (alias / sub).mkdir(parents=True, exist_ok=True)
+        inner = ("Set-Location -LiteralPath '%s'; New-PSDrive -Name UmAlias -PSProvider FileSystem -Root '%s' | Out-Null; "
+                 "Set-Location 'UmAlias:\\%s'; & '%s' %s; exit $LASTEXITCODE") % (
+            str(self.tmp).replace("'", "''"), str(alias).replace("'", "''"), sub,
+            str(self.script).replace("'", "''"), script_tail)
+        return self._run_inner(inner, env_extra)
+
+    def test_H4_a_root_relative_key_is_anchored_to_the_psdrive_root(self):
+        """HARDEN-1 pass on b0ceeff6 A1: '\\id' under UmAlias:\\sub (rooted at <tmp>\\alias) was anchored to the
+        provider root (C:\\id); Test-Path anchored it to the PSDrive's root (<tmp>\\alias\\id)."""
+        key = self._place(self.tmp / "alias" / "um_h4_id")
+        rc, out, text, _ = self._under_alias("-Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '\\um_h4_id'", sub="sub")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(out, str(key), text)
+
+    def test_H4_a_drive_relative_receipt_keeps_its_set_content_meaning(self):
+        """HARDEN-1 pass on b0ceeff6 A2: -ReceiptPath 'C:timeout.json' under a location on another drive was
+        refused; Set-Content wrote it under C:'s own location. The bounded session lookup restores that."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        letter = str(self.tmp)[0]
+        rc, out, text, _ = self._under_alias("-Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s:um-h4-receipt.json'" % (
+            str(fake_ssh).replace("'", "''"), str(self.explicit_key).replace("'", "''"), letter))
+        self.assertEqual(rc, 124, text)
+        receipt = self.tmp / "um-h4-receipt.json"
+        self.assertTrue(receipt.is_file(), text)
+        self.assertIn('"outcome": "timeout"', receipt.read_text(encoding="ascii"))
+        self.assertFalse((self.tmp / "alias" / "um-h4-receipt.json").exists(), text)
+
+    def test_H4_a_late_receipt_open_leaves_no_handle_behind(self):
+        """HARDEN-1 pass on b0ceeff6 A3: an open that finished after the 2 s grace left its FileStream undisposed,
+        holding the receipt exclusively in a long-lived host. The writer now owns open..close, so once the late
+        write lands the file can be opened exclusively and holds the full receipt."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        receipt = self.tmp / "um-h4-late.json"
+        inner = ("& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s'; $rc = $LASTEXITCODE; "
+                 "Start-Sleep -Seconds 4; "
+                 "try { $fs = [System.IO.File]::Open('%s', 'Open', 'ReadWrite', 'None'); $fs.Dispose(); 'EXCLUSIVE-OK' } "
+                 "catch { 'EXCLUSIVE-FAIL ' + $_.Exception.GetBaseException().Message }; exit $rc") % (
+            str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+            str(self.explicit_key).replace("'", "''"), str(receipt).replace("'", "''"), str(receipt).replace("'", "''"))
+        rc, out, text, _ = self._run_inner(inner, {"MLV_UM_SSH_TEST_STALL": "receipt=3000"})
+        self.assertEqual(rc, 124, text)
+        self.assertIn("timeout receipt not written within 2 s", text)
+        self.assertIn("EXCLUSIVE-OK", text)
+        self.assertIn('"outcome": "timeout"', receipt.read_text(encoding="ascii"))
+
+    def test_H5_a_receipt_path_with_percent_sequences_names_exactly_that_file(self):
+        """HARDEN-1 pass on 5319e7aa A1: [Uri]$path unescaped 'receipt%41.json' to receiptA.json and a literal
+        '%2e%2e' folder to '..', so the receipt went to a different file. Set-Content kept them literal."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        odd_dir = self.tmp / "nest" / "%2e%2e"   # nested: a '..' misreading lands at <tmp>\receipt.json, inside this test
+        odd_dir.mkdir(parents=True)
+        shells = [("pwsh", None)]
+        winps = shutil.which("powershell")
+        if winps:
+            shells.append(("powershell 5.1", winps))
+        for label, shell in shells:
+            for name, receipt in (("percent file", self.tmp / "receipt%41.json"),
+                                  ("percent dir", odd_dir / "receipt.json"),
+                                  ("hash and space", self.tmp / "re #ceipt.json")):
+                with self.subTest(shell=label, case=name):
+                    inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s'; exit $LASTEXITCODE" % (
+                        str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+                        str(self.explicit_key).replace("'", "''"), str(receipt).replace("'", "''"))
+                    rc, out, text, _ = self._run_inner(inner, shell=shell)
+                    self.assertEqual(rc, 124, text)
+                    self.assertTrue(receipt.is_file(), "receipt not at the literal path\n" + text)
+                    self.assertIn('"outcome"', receipt.read_text(encoding="ascii"))
+                    receipt.unlink()
+                    self.assertFalse((self.tmp / "receiptA.json").exists(), text)
+                    self.assertFalse((self.tmp / "receipt.json").exists(), text)
+
+    def _file_uri_local_paths(self, spellings, shell=None, culture=None):
+        """Feed each spelling to the script's own ConvertTo-UmSshFileUri (extracted by AST, so the real function
+        runs, not a copy) and return the System.Uri LocalPath of each result, or 'THROW'. With culture, the
+        conversion runs under that CurrentCulture (r5 pass on f88cd18d A3: tr-TR)."""
+        inner = (("[System.Globalization.CultureInfo]::CurrentCulture = '%s'; " % culture if culture else "") +
+                 "$ast = [System.Management.Automation.Language.Parser]::ParseFile('%s', [ref]$null, [ref]$null); "
+                 "$fn = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'ConvertTo-UmSshFileUri' }, $true); "
+                 ". ([scriptblock]::Create($fn.Extent.Text)); "
+                 "foreach ($p in ($env:UM_H6_PATHS -split '\\|')) { try { ([Uri](ConvertTo-UmSshFileUri $p)).LocalPath } catch { 'THROW' } }") % (
+            str(self.script).replace("'", "''"))
+        rc, out, text, _ = self._run_inner(inner, {"UM_H6_PATHS": "|".join(spellings)}, shell=shell)
+        self.assertEqual(rc, 0, text)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), len(spellings), text)
+        return lines
+
+    def test_H6_extended_receipt_paths_keep_their_filesystem_destination(self):
+        """HARDEN-1 pass on 7855d436 A1: '\\\\?\\C:\\x' and '\\\\?\\UNC\\srv\\share\\x' were read as a UNC host '?', so the
+        file: URI's LocalPath was '/' and the receipt was silently never written. Differential: generated spellings
+        (plain, \\\\?\\, \\\\.\\, \\\\?\\UNC\\ in both cases, '/' separators) against an exact oracle built from the
+        components, with literal '%41', '%2e%2e', '#', space, '+', '&' in the names."""
+        import random
+        rnd = random.Random(20261203)
+        names = ["a", "re%41", "%2e%2e", "re #x", "dir b", "x+y", "a&b", "n.json", "%", "100%25"]
+        spellings, expected = [], []
+        for _ in range(60):
+            segs = [rnd.choice(names) for _ in range(rnd.randint(1, 4))]
+            if rnd.random() < 0.5:
+                drive = rnd.choice("CDz")
+                prefix = rnd.choice(["", "\\\\?\\", "\\\\.\\"])
+                spelled = prefix + drive + ":\\" + "\\".join(segs)
+                want = drive + ":\\" + "\\".join(segs)
+            else:
+                prefix = rnd.choice(["\\\\", "\\\\?\\UNC\\", "\\\\.\\UNC\\", "\\\\?\\unc\\"])
+                spelled = prefix + "srv\\share\\" + "\\".join(segs)
+                want = "\\\\srv\\share\\" + "\\".join(segs)
+            if rnd.random() < 0.3:
+                spelled = spelled.replace("\\", "/")
+            spellings.append(spelled)
+            expected.append(want)
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            got = self._file_uri_local_paths(spellings, shell=shell)
+            for spelled, want, have in zip(spellings, expected, got):
+                with self.subTest(shell=label, path=spelled):
+                    self.assertEqual(have, want)
+
+    def test_H6_an_extended_drive_receipt_is_written_where_it_was_asked(self):
+        """End to end: -ReceiptPath '\\\\?\\<tmp>\\receipt.json' lands at that file, and '\\\\.\\' likewise."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        for prefix in ("\\\\?\\", "\\\\.\\"):
+            receipt = self.tmp / ("um-h6-%s.json" % ("q" if "?" in prefix else "dot"))
+            with self.subTest(prefix=prefix):
+                inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s'; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+                    str(self.explicit_key).replace("'", "''"), (prefix + str(receipt)).replace("'", "''"))
+                rc, out, text, _ = self._run_inner(inner)
+                self.assertEqual(rc, 124, text)
+                self.assertTrue(receipt.is_file(), "extended-path receipt was not written\n" + text)
+                self.assertIn('"outcome": "timeout"', receipt.read_text(encoding="ascii"))
+
+    def test_H6_a_device_path_with_no_file_form_says_so_instead_of_dropping_the_receipt(self):
+        """A \\\\?\\Volume{...} path has no file: URI form. It must be refused on stderr (exit stays 124), never
+        silently omitted: the same class as the extended-drive loss, one spelling over."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+            str(self.explicit_key).replace("'", "''"), "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\receipt.json")
+        rc, out, text, _ = self._run_inner(inner)
+        self.assertEqual(rc, 124, text)
+        self.assertIn("timeout receipt not written", text)
+
+    def test_H6_extended_paths_with_literal_dot_space_or_device_segments_are_refused(self):
+        """Adversary r2 pass on 1920987d A3: '\\\\?\\' turns Win32 normalization off, so 'tools.', '..', '.', a
+        trailing space and NUL are literal names there; stripping the prefix made them normalize to another file.
+        Such a spelling is refused (never rewritten). The '\\\\.\\' device prefix is normalized by Win32, so it is
+        still converted."""
+        refused = ["\\\\?\\C:\\a\\tools.\\r.json", "\\\\?\\C:\\a\\..\\r.json", "\\\\?\\C:\\a\\.\\r.json",
+                   "\\\\?\\C:\\a\\b \\r.json", "\\\\?\\C:\\a\\nul.json", "\\\\?\\C:\\a\\CON\\r.json",
+                   "\\\\?\\C:\\a\\\\r.json", "\\\\?\\UNC\\srv\\share\\x.\\r.json", "\\\\?\\C:\\a\\r.json.",
+                   "\\\\?\\C:\\a\\com1.txt", "\\\\?\\C:\\a/b\\r.json",
+                   # pass on 443781c4 A2: the superscript digits are device names too (COM1-COM3, LPT1-LPT3 sup)
+                   "\\\\?\\C:\\a\\COM\u00b9.txt", "\\\\?\\C:\\a\\com\u00b2", "\\\\?\\C:\\a\\LPT\u00b3.json",
+                   "\\\\?\\C:\\a\\lpt\u00b9"]
+        converted = {"\\\\.\\C:\\a\\tools.\\r.json": "C:\\a\\tools.\\r.json",
+                     "\\\\?\\C:\\a\\tools.x\\r.json": "C:\\a\\tools.x\\r.json",
+                     "\\\\?\\C:\\a\\console\\r.json": "C:\\a\\console\\r.json"}
+        got = self._file_uri_local_paths(refused + list(converted))
+        for spelled, have in zip(refused, got):
+            with self.subTest(path=spelled):
+                self.assertEqual(have, "THROW")
+        for (spelled, want), have in zip(converted.items(), got[len(refused):]):
+            with self.subTest(path=spelled):
+                self.assertEqual(have, want)
+        # End to end: the existing 'sub' folder must not receive the receipt meant for the literal 'sub.' one.
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        (self.tmp / "sub").mkdir()
+        inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+            str(self.explicit_key).replace("'", "''"), ("\\\\?\\" + str(self.tmp) + "\\sub.\\r.json").replace("'", "''"))
+        rc, out, text, _ = self._run_inner(inner)
+        self.assertEqual(rc, 124, text)
+        self.assertIn("timeout receipt not written", text)
+        self.assertFalse((self.tmp / "sub" / "r.json").exists(), "the receipt landed in the normalized folder\n" + text)
+
+    def test_H7_a_relative_key_cannot_leave_the_psdrive_root_it_is_anchored_to(self):
+        """Adversary r2 pass on 1920987d A1: under a PSDrive rooted below its volume (UmAlias: = <tmp>\\alias), a
+        string-joined '..\\x' reached <tmp>\\x, which Test-Path refused. Inside the root '..' still works."""
+        outside = self._place(self.tmp / "um_h7_outside")
+        inside = self._place(self.tmp / "alias" / "um_h7_inside")
+        for label, key_path, sub, want_rc in (("dot-dot above root", "..\\um_h7_outside", "", 1),
+                                              ("dot-dot above root from sub", "..\\..\\um_h7_outside", "sub", 1),
+                                              ("root-relative dot-dot", "\\..\\um_h7_outside", "sub", 1),
+                                              ("dot-dot inside root", "sub\\..\\um_h7_inside", "", 0),
+                                              ("dot-dot from sub inside root", "..\\um_h7_inside", "sub", 0)):
+            with self.subTest(case=label):
+                rc, out, text, _ = self._under_alias("-Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '%s'" % key_path, sub=sub)
+                self.assertEqual(rc, want_rc, text)
+                self.assertNotEqual(out, str(outside), "the key escaped the PSDrive root\n" + text)
+                if want_rc == 0:
+                    self.assertEqual(out, str(inside), text)
+
+    def test_H7_provider_qualified_and_psdrive_paths_are_looked_up_on_the_bounded_worker(self):
+        """Adversary r2 pass on 1920987d A2: 'FileSystem::<path>' and 'UmAlias:\\x' ran the synchronous session
+        lookup in line, before the bounded wait, for keys and receipts alike. With the lookup stalled (the
+        session-path seam) the call now ends by its bound: the receipt says so, the key ends the call at 124."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        stall = {"MLV_UM_SSH_TEST_STALL": "session-path=60000"}
+        receipt = self.tmp / "um-h7-receipt.json"
+        inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath 'FileSystem::%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+            str(self.explicit_key).replace("'", "''"), str(receipt).replace("'", "''"))
+        rc, out, text, elapsed = self._run_inner(inner, stall)
+        self.assertEqual(rc, 124, text)
+        self.assertIn("timeout receipt not written within 2 s", text)
+        self.assertLess(elapsed, 2 + 2 + 20, text)
+        inner = "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -TimeoutSeconds 2 -KeyPath 'FileSystem::%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(self.explicit_key).replace("'", "''"))
+        rc, out, text, elapsed = self._run_inner(inner, stall)
+        self.assertEqual(rc, 124, text)
+        self.assertIn("resolving the private key", text)
+        self.assertLess(elapsed, 2 + 20, text)
+        with self.subTest(case="controls: no stall, both spellings still resolve and write"):
+            rc, out, text, _ = self._run_inner(inner)
+            self.assertEqual((rc, out), (0, str(self.explicit_key)), text)
+            rc, out, text, _ = self._under_alias(
+                "-Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath 'UmAlias:\\um-h7-alias.json'" % (
+                    str(fake_ssh).replace("'", "''"), str(self.explicit_key).replace("'", "''")))
+            self.assertEqual(rc, 124, text)
+            self.assertIn('"outcome": "timeout"', (self.tmp / "alias" / "um-h7-alias.json").read_text(encoding="ascii"))
+
+    def test_H7_a_non_filesystem_provider_path_is_never_a_key_or_a_receipt(self):
+        """Adversary r2 pass on 443781c4 A1: 'Environment::<file path>' came back from the session lookup as a
+        rooted path and was taken for a file. Only 'FileSystem::' (or the module-qualified spelling) names the
+        file system; any other provider-qualified spelling is not a path. The FileSystem:: one still resolves."""
+        key = self._place(self.tmp / "um_h7_provider_key")
+        for label, spelled in (("Environment::", "Environment::" + str(key)),
+                               ("Registry::", "Registry::" + str(key)),
+                               ("Function::", "Function::" + str(key))):
+            with self.subTest(case=label):
+                inner = "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '%s'; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), spelled.replace("'", "''"))
+                rc, out, text, _ = self._run_inner(inner)
+                self.assertEqual(rc, 1, text)
+                self.assertNotIn(str(key), out, text)
+        for spelled in ("FileSystem::" + str(key), "Microsoft.PowerShell.Core\\FileSystem::" + str(key)):
+            with self.subTest(case="control " + spelled.split("::")[0]):
+                inner = "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '%s'; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), spelled.replace("'", "''"))
+                rc, out, text, _ = self._run_inner(inner)
+                self.assertEqual((rc, out), (0, str(key)), text)
+
+    def test_H4_a_non_ascii_digit_in_the_stall_seam_is_ignored(self):
+        """HARDEN-1 pass on b0ceeff6 A4: \\d matched U+0661 and the [int] cast then threw before resolution."""
+        self._place(self.explicit_key)
+        inner = "$ErrorActionPreference = 'Stop'; & '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(self.explicit_key).replace("'", "''"))
+        rc, out, text, _ = self._run_inner(inner, {"MLV_UM_SSH_TEST_STALL": "receipt=\u0661"})
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(out, str(self.explicit_key), text)
+
+    def test_H4_a_stalled_session_lookup_ends_by_the_bound(self):
+        """The bounded session lookup (drive-relative key under another drive's location) is held by the seam as
+        a stalled auto-mount would be: the call ends at the bound with exit 124."""
+        letter = str(self.tmp)[0]
+        rc, out, text, elapsed = self._under_alias(
+            "-Command x -ResolveKeyOnly -SshPath 'none.exe' -TimeoutSeconds 2 -KeyPath '%s:rel\\id_rel'" % letter,
+            env_extra={"MLV_UM_SSH_TEST_STALL": "session-path=60000"})
+        self.assertEqual(rc, 124, text)
+        self.assertIn("resolving the private key", text)
+        self.assertLess(elapsed, 2 + 20, text)
+
+    def test_H3_control_the_stall_seam_bites_in_key_resolution(self):
+        """Control for the stall rows: MLV_UM_SSH_TEST_STALL holds the bounded normalize wait, as a stalled share
+        would, and the call ends at the bound with exit 124. Without it the stall rows below could pass vacuously."""
+        self._place(self.explicit_key)
+        env ={"MLV_UM_SSH_TEST_STALL": "normalize=60000"}
+        inner = "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -TimeoutSeconds 2 -KeyPath '%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(self.explicit_key).replace("'", "''"))
+        rc, out, text, elapsed = self._run_inner(inner, env)
+        self.assertEqual(rc, 124, text)
+        self.assertIn("resolving the private key", text)
+        self.assertLess(elapsed, 2 + 20, text)
+
+    def test_H3_a_stalled_temp_folder_ends_the_call_at_the_bound(self):
+        """r4 pass on beeba7e6 A2 / advisory A2 (sibling :103): GetTempPath and the known_hosts folder creation ran
+        inline before the next deadline check, so a TEMP on a stalled share held the call past -TimeoutSeconds.
+        Each is a bounded task now: the stall ends the call with exit 124 and no ssh process is started."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        for stage, where in (("temp-path", "reading the temp folder"), ("temp-dir", "creating ")):
+            with self.subTest(stage=stage):
+                inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s'; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+                    str(self.explicit_key).replace("'", "''"))
+                rc, out, text, elapsed = self._run_inner(inner, {"MLV_UM_SSH_TEST_STALL": stage + "=60000"})
+                self.assertEqual(rc, 124, text)
+                self.assertIn("no ssh process was started", text)
+                self.assertIn(where, text)
+                self.assertLess(elapsed, 2 + 20, text)
+
+    def test_H3_a_stalled_receipt_write_cannot_hold_exit_124(self):
+        """r2 pass on 56023fc1 advisory A2 (= r3 A3, r4 advisory A2): after an ssh timeout the receipt Set-Content
+        ran with no deadline, so a stalled receipt share delayed exit 124. It gets a 2 s grace now and says so."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        receipt = self.tmp / "receipt.json"
+        inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+            str(self.explicit_key).replace("'", "''"), str(receipt).replace("'", "''"))
+        rc, out, text, elapsed = self._run_inner(inner, {"MLV_UM_SSH_TEST_STALL": "receipt=60000"})
+        self.assertEqual(rc, 124, text)
+        self.assertIn("timeout receipt not written within 2 s", text)
+        self.assertLess(elapsed, 2 + 2 + 20, text)
+        # The seam stalls the wait, not the open, so the file itself may exist; the call did not wait for it.
+        receipt.unlink(missing_ok=True)
+        with self.subTest(case="no stall: the receipt is still written"):
+            rc, out, text, elapsed = self._run_inner(inner)
+            self.assertEqual(rc, 124, text)
+            self.assertTrue(receipt.is_file(), text)
+            self.assertIn('"outcome": "timeout"', receipt.read_text(encoding="ascii"))
+
+    def _receipt_inner(self, receipt, bound):
+        return "& '%s' -Command x -SshPath '%s' -TimeoutSeconds %d -KeyPath '%s' -ReceiptPath '%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(self._hung_ssh()).replace("'", "''"), bound,
+            str(self.explicit_key).replace("'", "''"), str(receipt).replace("'", "''"))
+
+    def test_R4_a_slow_cold_start_of_the_receipt_writer_does_not_eat_the_grace(self):
+        """r3 finding (hosted CI heavy 9/23: 'bound: no timeout receipt was written'): the receipt writer's one-time
+        cold-start cost ran INSIDE the 2 s post-budget grace, so on a loaded host it could use the whole grace and the
+        receipt was never written. The cold start is paid while ssh runs now. The seam receipt-cold=2500 stands in
+        for a cold start longer than the grace; with it the receipt must still land, with no stall note."""
+        self._place(self.explicit_key)
+        receipt = self.tmp / "um-r4-cold.json"
+        rc, out, text, elapsed = self._run_inner(self._receipt_inner(receipt, 6), {"MLV_UM_SSH_TEST_STALL": "receipt-cold=2500"})
+        self.assertEqual(rc, 124, text)
+        self.assertNotIn("timeout receipt not written", text)
+        self.assertTrue(receipt.is_file(), "the cold start was charged to the grace and the receipt was lost\n" + text)
+        self.assertIn('"outcome": "timeout"', receipt.read_text(encoding="ascii"))
+
+    def test_R4_a_slow_cold_start_never_outlasts_the_wall_clock_bound(self):
+        """Adversary pass on d6654262 A1: the cold start ran after ssh was started and its seam delay was not bounded, so
+        receipt-cold=60000 left ssh unsupervised for 60 s under a 2 s bound. It runs before ssh now, under the bound:
+        the call ends by it (exit 124, no ssh started) however long the cold start is."""
+        self._place(self.explicit_key)
+        receipt = self.tmp / "um-r4-cold-bound.json"
+        rc, out, text, elapsed = self._run_inner(self._receipt_inner(receipt, 2), {"MLV_UM_SSH_TEST_STALL": "receipt-cold=60000"})
+        self.assertEqual(rc, 124, text)
+        self.assertIn("no ssh process was started", text)
+        self.assertLess(elapsed, 2 + 20, "the cold start held the call past its bound (%.1f s)\n%s" % (elapsed, text))
+
+    def test_R4_a_psdrive_spelling_of_a_non_filesystem_provider_is_never_a_key_or_a_receipt(self):
+        """Adversary pass on d6654262 A2: 'Env:C:\\Windows\\win.ini' came back from the session lookup as the rooted
+        item name 'C:\\Windows\\win.ini' and was taken for that file (the base refused any non-FileSystem provider).
+        Env:, Variable:, Function: and Alias: spellings of an existing file are not paths; a FileSystem PSDrive
+        spelling still resolves."""
+        key = self._place(self.tmp / "um_r4_psdrive_key")
+        for drive in ("Env", "Variable", "Function", "Alias"):
+            with self.subTest(case=drive + ": key"):
+                inner = "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '%s:%s'; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), drive, str(key).replace("'", "''"))
+                rc, out, text, _ = self._run_inner(inner)
+                self.assertEqual(rc, 1, text)
+                self.assertNotIn(str(key), out, text)
+        self._place(self.explicit_key)
+        for drive in ("Env", "Variable"):
+            with self.subTest(case=drive + ": receipt"):
+                receipt = self.tmp / ("um-r4-%s-receipt.json" % drive)
+                inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s:%s'; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), str(self._hung_ssh()).replace("'", "''"),
+                    str(self.explicit_key).replace("'", "''"), drive, str(receipt).replace("'", "''"))
+                rc, out, text, _ = self._run_inner(inner)
+                self.assertEqual(rc, 124, text)
+                self.assertIn("not a filesystem path", text)
+                self.assertFalse(receipt.exists(), text)
+        with self.subTest(case="control: a FileSystem PSDrive spelling still resolves"):
+            alias_key = self._place(self.tmp / "alias" / "um_r4_alias_key")
+            rc, out, text, _ = self._under_alias("-Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath 'UmAlias:\\um_r4_alias_key'")
+            self.assertEqual((rc, out), (0, str(alias_key)), text)
+
+    def test_R4_extended_paths_refuse_exactly_the_reserved_device_names(self):
+        """Adversary pass on d6654262 A3/A4: the device test matched COM0 and LPT0 (ordinary names) and missed a space
+        before the dot or stream colon ('NUL .txt', 'COM1 :s'), which Win32 still treats as the device. Differential
+        over generated segments against an exact oracle: refused iff the stem (up to the first '.' or ':', trailing
+        spaces dropped) is CON, PRN, AUX, NUL, COM1-9, LPT1-9 (superscript 1-3 too), CONIN$ or CONOUT$, or the
+        segment ends in a dot or a space."""
+        import itertools
+        reserved = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+        reserved |= {"%s%s" % (p, d) for p in ("COM", "LPT") for d in "123456789\u00b9\u00b2\u00b3"}
+        stems = ["con", "NUL", "Prn", "aux", "COM0", "com1", "COM9", "LPT0", "lpt5", "Lpt\u00b3", "COM\u00b9", "COM", "LPT",
+                 "CONIN$", "conout$", "CONSOLE", "NULL", "AUXX", "COMA", "a"]
+        gaps = ["", " ", "  "]
+        tails = ["", ".txt", ":s", "x", ".", " "]   # 20 x 3 x 6 = 360 segments, 720 spellings: well under the 32 KB env limit
+        segments = ["".join(parts) for parts in itertools.product(stems, gaps, tails)]
+        spellings, expected = [], []
+        for seg in segments:
+            stem = seg
+            for sep in (".", ":"):
+                stem = stem.split(sep, 1)[0]
+            stem = stem.rstrip(" ")
+            want_refused = stem.upper() in reserved or seg[-1] in ". "
+            for spelled in ("\\\\?\\C:\\a\\" + seg + "\\r.json", "\\\\?\\C:\\a\\" + seg):
+                spellings.append(spelled)
+                expected.append(want_refused)
+        # '|' separates the spellings in the helper's environment variable, so no generated segment may hold one.
+        self.assertFalse(any("|" in s for s in spellings))
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            got = self._file_uri_local_paths(spellings, shell=shell)
+            bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if (have == "THROW") != want]
+            self.assertEqual(bad[:10], [], "%s: %d of %d spellings disagree with the oracle" % (label, len(bad), len(spellings)))
+
+    def test_R5_dot_segments_and_unc_roots_follow_the_win32_root(self):
+        """Adversary pass on 48eb2228 A1/A2. A1: '\\\\localhost\\C$\\..\\Windows\\r.json' became a file: URI whose own
+        dot folding let '..' eat the share (LocalPath '\\\\localhost\\Windows\\r.json'); Win32 keeps the share as the
+        root ('\\\\localhost\\C$\\Windows\\r.json'). A2: the server and share of '\\\\?\\UNC\\AUX\\share' or
+        '\\\\?\\UNC\\srv.example.com.\\share' are the root, not file names, yet were refused as a device or a trailing
+        dot. Differential over generated spellings against an exact oracle of the Win32 rules (probed with
+        GetFullPath): plain UNC folds '.', '..' and empty segments below the share and never above it; a plain drive
+        folds below 'X:\\'; a '\\\\.\\' device path folds too, but its root is only '\\\\.\\', so a '..' that would climb
+        out of the drive or share has no file: form and is refused; a '\\\\?\\' path refuses '', '.', '..' segments, and
+        its server and share are checked only for '', '.' and '..'. A share ending in a dot or space is refused in every
+        spelling: the .NET Framework URI (Windows PowerShell 5.1) strips it. The URI lowercases the server."""
+        import random
+        rnd = random.Random(20261204)
+        below_names = ["a", "b.json", "..", ".", "", "C$", "x y"]
+        servers = ["srv", "AUX", "srv.example.com.", "NUL", "com1", "localhost"]
+        shares = ["share", "C$", "AUX", "share.", "..", "."]
+
+        def fold(segs, device):
+            out = []
+            for s in segs:
+                if s in ("", "."):
+                    continue
+                if s == "..":
+                    if out:
+                        out.pop()
+                    elif device:
+                        return None
+                    continue
+                out.append(s)
+            return out
+
+        spellings, expected = [], []
+        for _ in range(240):
+            segs = [rnd.choice(below_names) for _ in range(rnd.randint(0, 4))]
+            kind = rnd.choice(["unc", "drive", "dev-unc", "dev-drive", "ext-unc", "ext-drive"])
+            if kind.endswith("unc"):
+                server, share = rnd.choice(servers), rnd.choice(shares)
+                lead = {"unc": "\\\\", "dev-unc": "\\\\.\\UNC\\", "ext-unc": "\\\\?\\UNC\\"}[kind]
+                spelled = lead + server + "\\" + share + "\\" + "".join(s + "\\" for s in segs) + "r.json"
+                root = "\\\\" + server.lower() + "\\" + share + "\\"
+                # A share ending in a dot: Win32 keeps it, the .NET Framework URI strips it, so it is refused on both.
+                bad_root = share in (".", "..") or share.endswith(".")
+            else:
+                lead = {"drive": "", "dev-drive": "\\\\.\\", "ext-drive": "\\\\?\\"}[kind]
+                spelled = lead + "C:\\" + "".join(s + "\\" for s in segs) + "r.json"
+                root = "C:\\"
+                bad_root = False
+            if kind.startswith("ext"):
+                folded = None if any(s in ("", ".", "..") for s in segs) else list(segs)
+            else:
+                folded = fold(segs, kind.startswith("dev"))
+            want = "THROW" if bad_root or folded is None else root + "\\".join(folded + ["r.json"])
+            spellings.append(spelled)
+            expected.append(want)
+        self.assertFalse(any("|" in s for s in spellings))
+        # The two findings' own inputs, verbatim.
+        spellings += ["\\\\localhost\\C$\\..\\Windows\\r.json", "\\\\?\\UNC\\AUX\\share\\r.json",
+                      "\\\\?\\UNC\\server.example.com.\\share\\r.json"]
+        expected += ["\\\\localhost\\C$\\Windows\\r.json", "\\\\aux\\share\\r.json",
+                     "\\\\server.example.com.\\share\\r.json"]
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            got = self._file_uri_local_paths(spellings, shell=shell)
+            bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if have != want]
+            self.assertEqual(bad[:10], [], "%s: %d of %d spellings disagree with the oracle" % (label, len(bad), len(spellings)))
+
+    def test_R7_a_control_character_in_a_receipt_path_is_refused_never_dropped(self):
+        """Adversary pass on f88cd18d A1: in '^//[?.]/(.*)$' the '$' matches before a final LF and '.' stops at it, so
+        '\\\\?\\C:\\x\\receipt.json' + LF lost the LF and named the plain receipt.json, another file. Win32 file names
+        cannot hold U+0001-U+001F, so such a path names no file and is refused. Differential over generated spellings
+        (every prefix, every control character, at the end, in a segment and after the root) against an exact
+        oracle: THROW iff the spelling holds a character in U+0001-U+001F; otherwise the plain-path LocalPath."""
+        import random
+        rnd = random.Random(20261206)
+        controls = [chr(c) for c in range(1, 32)]
+        spellings, expected = [], []
+        for i in range(160):
+            segs = [rnd.choice(["a", "b.json", "x y"]) for _ in range(rnd.randint(1, 3))]
+            if rnd.random() < 0.5:
+                prefix = rnd.choice(["", "\\\\?\\", "\\\\.\\", "//?/", "//./"])
+                root = "C:\\"
+                want_root = "C:\\"
+            else:
+                prefix = rnd.choice(["\\\\", "\\\\?\\UNC\\", "\\\\.\\UNC\\"])
+                root = "srv\\share\\"
+                want_root = "\\\\srv\\share\\"
+            body = "\\".join(segs) + "\\r.json"
+            inject = i % 4 != 3   # every fourth spelling is a control with no control character
+            if inject:
+                ch = controls[i % len(controls)]
+                where = rnd.choice(["end", "segment", "root"])
+                if where == "end":
+                    body = body + ch
+                elif where == "segment":
+                    body = body.replace("r.json", "r" + ch + ".json")
+                else:
+                    body = ch + body
+            spellings.append(prefix + root + body)
+            expected.append("THROW" if inject else want_root + body)
+        # The finding's own input, verbatim, and its siblings: CR, TAB and a LF before the file name.
+        for tail in ("\n", "\r", "\t", "\r\n"):
+            spellings.append("\\\\?\\C:\\receipt-fixture\\receipt.json" + tail)
+            expected.append("THROW")
+        self.assertFalse(any("|" in s for s in spellings))
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            got = self._file_uri_local_paths(spellings, shell=shell)
+            bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if have != want]
+            self.assertEqual(bad[:10], [], "%s: %d of %d spellings disagree with the oracle" % (label, len(bad), len(spellings)))
+        # End to end: the plain file must not receive the receipt meant for the name with a LF in it.
+        self._place(self.explicit_key)
+        receipt = self.tmp / "um-r7-lf.json"
+        inner = ("& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath ('%s' + [char]10); "
+                 "exit $LASTEXITCODE") % (
+            str(self.script).replace("'", "''"), str(self._hung_ssh()).replace("'", "''"),
+            str(self.explicit_key).replace("'", "''"), ("\\\\?\\" + str(receipt)).replace("'", "''"))
+        rc, out, text, _ = self._run_inner(inner)
+        self.assertEqual(rc, 124, text)
+        self.assertIn("timeout receipt not written", text)
+        self.assertFalse(receipt.exists(), "the LF was dropped and the receipt landed in the plain file\n" + text)
+
+    def test_R7_an_extended_path_with_a_forward_slash_anywhere_is_refused(self):
+        """Adversary pass on f88cd18d A2: the '\\\\?\\' guard needed a backslash after 'C:' or 'UNC', so
+        '\\\\?\\C:/x/sub/../r.json' fell to the normalizing device route and was folded to 'C:\\x\\r.json'. Under the
+        exact '\\\\?\\' prefix Win32 does not normalize: '/' is a literal character there and the spelling names no
+        ordinary file. Differential: the exact prefix with each separator after it drawn from '\\' and '/' (dot
+        segments included) against an exact oracle: THROW iff a '/' follows the prefix or a segment is '', '.' or
+        '..'; the '\\\\.\\' prefix with the same separators normalizes and is converted (control)."""
+        import random
+        rnd = random.Random(20261207)
+        spellings, expected = [], []
+        for _ in range(200):
+            segs = [rnd.choice(["a", "sub", "..", ".", "n.json"]) for _ in range(rnd.randint(0, 3))]
+            unc = rnd.random() < 0.5
+            parts = (["UNC", "srv", "share"] if unc else ["C:"]) + segs + ["r.json"]
+            seps = [rnd.choice(["\\", "\\", "/"]) for _ in range(len(parts) - 1)]
+            tail = parts[0] + "".join(sep + p for sep, p in zip(seps, parts[1:]))
+            root = "\\\\srv\\share\\" if unc else "C:\\"
+            ext_bad = "/" in seps or any(s in ("", ".", "..") for s in segs)
+            spellings.append("\\\\?\\" + tail)
+            expected.append("THROW" if ext_bad else root + "\\".join(segs + ["r.json"]))
+            folded = []
+            for s in segs:
+                if s == ".":
+                    continue
+                if s == "..":
+                    if not folded:
+                        folded = None
+                        break
+                    folded.pop()
+                    continue
+                folded.append(s)
+            spellings.append("\\\\.\\" + tail)
+            expected.append("THROW" if folded is None else root + "\\".join(folded + ["r.json"]))
+        spellings += ["\\\\?\\C:/receipt-fixture/sub/../receipt.json",
+                      "\\\\?\\UNC/localhost/C$/receipt-fixture/sub/../receipt.json",
+                      "\\\\?\\C:/receipt.json", "\\\\?\\UNC/srv\\share\\r.json"]
+        expected += ["THROW"] * 4
+        self.assertFalse(any("|" in s for s in spellings))
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            got = self._file_uri_local_paths(spellings, shell=shell)
+            bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if have != want]
+            self.assertEqual(bad[:10], [], "%s: %d of %d spellings disagree with the oracle" % (label, len(bad), len(spellings)))
+
+    def test_R7_matching_follows_the_filesystem_not_the_callers_culture(self):
+        """Adversary pass on f88cd18d A3: under CurrentCulture tr-TR the case-insensitive -match folds 'I' to the
+        dotless 'i', so 'FILESYSTEM::<key>' was not seen as the FileSystem provider (exit 1, yet Get-Item takes it) and
+        'conin$.json' after '\\\\?\\' was not seen as the CONIN$ device. The reserved-name and dot-segment
+        differentials of R4 and R5 must give the same answers under tr-TR as under the invariant culture."""
+        key = self._place(self.tmp / "um_r7_culture_key")
+        for spelled in ("FILESYSTEM::" + str(key), "MICROSOFT.POWERSHELL.CORE\\FILESYSTEM::" + str(key),
+                        "filesystem::" + str(key)):
+            with self.subTest(case="key " + spelled.split("::")[0]):
+                inner = ("[System.Globalization.CultureInfo]::CurrentCulture = 'tr-TR'; "
+                         "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '%s'; exit $LASTEXITCODE") % (
+                    str(self.script).replace("'", "''"), spelled.replace("'", "''"))
+                rc, out, text, _ = self._run_inner(inner)
+                self.assertEqual((rc, out), (0, str(key)), text)
+        names = ["conin$", "CONIN$", "Conin$", "conout$", "lpt1", "LPT1", "com1", "nul", "con", "aux", "prn",
+                 "console", "linux", "ifile", "IFILE", "coninx"]
+        reserved = {"CONIN$", "CONOUT$", "LPT1", "COM1", "NUL", "CON", "AUX", "PRN"}
+        spellings = ["\\\\?\\C:\\receipt-fixture\\" + n + ".json" for n in names]
+        expected = ["THROW" if n.upper() in reserved else "C:\\receipt-fixture\\" + n + ".json" for n in names]
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            for culture in ("tr-TR", "az-Latn-AZ"):
+                got = self._file_uri_local_paths(spellings, shell=shell, culture=culture)
+                bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if have != want]
+                self.assertEqual(bad, [], "%s %s: %d of %d disagree" % (label, culture, len(bad), len(spellings)))
+
+    def test_R4_a_failed_receipt_write_says_why_instead_of_staying_silent(self):
+        """r3 finding: the receipt write's bare catch swallowed every failure, so a missing receipt could not be
+        explained (the hosted log held no um-ssh stderr to tell a stall from a throw). A write that fails (here:
+        the folder does not exist) now says so on stderr; the exit code stays 124."""
+        self._place(self.explicit_key)
+        receipt = self.tmp / "no-such-folder" / "um-r4-fail.json"
+        rc, out, text, elapsed = self._run_inner(self._receipt_inner(receipt, 2))
+        self.assertEqual(rc, 124, text)
+        self.assertFalse(receipt.exists(), text)
+        self.assertIn("timeout receipt not written:", text)
+        self.assertIn("no-such-folder", text)
+
+    def test_H3_a_test_net_receipt_or_temp_share_cannot_hold_exit_124(self):
+        """The same two sites with real unreachable input (TEST-NET-1, RFC 5737; no host answers, no real share):
+        a stalled receipt share and a TEMP on it. A host whose stack fails the SMB call fast passes trivially."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        bound = 2
+        unc_dir = "\\\\192.0.2.1\\um-ssh-test\\"
+        cases = (("receipt", " -ReceiptPath '%sreceipt.json'" % unc_dir, {}),
+                 ("TEMP", "", {"TMP": unc_dir, "TEMP": unc_dir}))
+        for label, extra, env_extra in cases:
+            with self.subTest(case=label):
+                inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds %d -KeyPath '%s'%s; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"), bound,
+                    str(self.explicit_key).replace("'", "''"), extra)
+                rc, out, text, elapsed = self._run_inner(inner, env_extra)
+                self.assertEqual(rc, 124, text)
+                self.assertLess(elapsed, bound + 2 + 9, "the call took %.1f s for a %d s bound\n%s" % (elapsed, bound, text))
 
     def test_header_no_longer_says_vm_only(self):
         text = UM_SSH.read_text(encoding="utf-8")
