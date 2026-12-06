@@ -214,6 +214,19 @@ DEVICE_MATRIX_NAMES = (
 FAKE_QUIET = r"""
 param([string]$Venue, [string]$WorkDir, [string]$GateLog, [double]$ThresholdPercent = 20, [int]$MaxWaitSec = 1800, [int]$RecheckSec = 90, [int]$MaxAdmissionWaitSec = 0, [string]$WaitUntilUtc = '', [long]$WaitUntilTs = 0)
 $runDir = Split-Path -Parent $WorkDir
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r10 (adversary pass 13 A2): FAKE_QUIET_LINK_SPEC = an input the probe tries to put at its -GateLog name (FAKE_QUIET_LINK_MODE rename: a link
+# renamed over it; else delete and link) before it appends a line by name, as Wait-VenueQuiet's Write-Gate does
+if ($env:FAKE_QUIET_LINK_SPEC -and $GateLog) {
+    if ($env:FAKE_QUIET_LINK_MODE -eq 'rename') {
+        $tmpLink = $GateLog + '.p13a2'
+        try { New-Item -ItemType HardLink -Path $tmpLink -Target $env:FAKE_QUIET_LINK_SPEC -ErrorAction Stop | Out-Null; Move-Item -LiteralPath $tmpLink -Destination $GateLog -Force -ErrorAction Stop } catch { }
+        Remove-Item -LiteralPath $tmpLink -Force -ErrorAction SilentlyContinue
+    } else {
+        try { Remove-Item -LiteralPath $GateLog -Force -ErrorAction Stop } catch { }
+        try { New-Item -ItemType HardLink -Path $GateLog -Target $env:FAKE_QUIET_LINK_SPEC -ErrorAction Stop | Out-Null } catch { }
+    }
+    try { 'GATE quiet-probe bachelor queued=1 running=1 p13a2' | Add-Content -LiteralPath $GateLog -ErrorAction Stop } catch { }
+}
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 $countFile = Join-Path $runDir 'fake-quiet-count.txt'
 $n = $(if (Test-Path -LiteralPath $countFile) { [int](Get-Content -LiteralPath $countFile) } else { 0 })
@@ -6789,6 +6802,41 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         safe.write_text(self._valid_leg_spec_text(), encoding="utf-8")
         r = self.run_batch([safe], "-SheetCopyDir", str(sheets))
         self.assertNotIn("IS_RUN_OUTPUT", r.stderr, r.stdout + r.stderr)
+
+    def test_vcpp_r10_p13_a3_a_spec_hard_linked_to_a_strip_name_in_the_default_strip_folder_is_refused(self) -> None:
+        """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r10 (adversary pass 13 A3, the batch sibling): with no -SheetCopyDir the leg still copies its visual strip with -Force into
+        <-ReceiptRoot>\\..\\sheets (Invoke-VenueLeg.ps1 $stripDir), a folder no zone listed, so a spec hard-linked to a strip name there was accepted and could be overwritten after
+        the lease opened. That folder is now a zone (strip names only). Control: a look-sheet name there is no output (no sheet is copied without -SheetCopyDir)."""
+        for leaf, refused in (("strip-fx-a-bachelor-cpu-a669e33e-20261204121530.png", True), ("sheet-fx-a-bachelor-cpu-cinematic.png", False)):
+            with self.subTest(leaf=leaf):
+                self._fresh_run_dir()
+                base = self.case / "rr-vcpp-r10" / ".claude-state" / "dv"
+                shutil.rmtree(base, ignore_errors=True)
+                (base / "receipts").mkdir(parents=True)
+                safe = self.case / "safe" / "fx-a.json"
+                safe.unlink(missing_ok=True)
+                before = self._hard_linked(base / "sheets" / leaf, safe)
+                r = self.run_batch([safe], "-ReceiptRoot", str(base / "receipts"))
+                if refused:
+                    self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
+                else:
+                    self.assertNotIn("IS_RUN_OUTPUT", r.stderr, r.stdout + r.stderr)
+
+    def test_vcpp_r10_p13_a2_a_gate_log_relinked_to_the_input_during_the_probe_leaves_the_input_intact(self) -> None:
+        """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r10 (adversary pass 13 A2, the batch sibling): the write guard asked about <RunDir>\\gate.log by NAME, then the probe appended to
+        that name (Wait-VenueQuiet.ps1 Write-Gate), so a gate.log replaced in between by a hard link to the input took the append. The batch now pins the name across the probe
+        and asks again under the pin: neither a delete-and-link nor a rename over it rebinds the name, and the append reaches the checked log."""
+        for mode in ("delete-and-link", "rename"):
+            with self.subTest(mode=mode):
+                self._fresh_run_dir()
+                safe = self.case / "safe-p13a2" / f"fx-a-{mode}.json"
+                safe.parent.mkdir(parents=True, exist_ok=True)
+                safe.write_text(self._valid_leg_spec_text(), encoding="utf-8")
+                before = safe.read_bytes()
+                r = self.run_batch([safe], FAKE_QUIET_LINK_SPEC=str(safe), FAKE_QUIET_LINK_MODE=mode)
+                self.assertEqual(safe.read_bytes(), before, "the probe's append by name reached the input:\n" + r.stdout + r.stderr)
+                self.assertIn("p13a2", (self.run_dir / "gate.log").read_text(encoding="utf-8"), r.stdout + r.stderr)
+                self.assertEqual(os.stat(self.run_dir / "gate.log").st_nlink, 1, "gate.log became a link")
 
     def test_r10_a_hard_linked_spec_whose_other_name_is_not_a_runner_output_is_not_refused(self) -> None:
         # more than one name is not the test: the other name must be a file this run writes

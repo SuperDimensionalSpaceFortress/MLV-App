@@ -350,14 +350,19 @@ if (-not $planDeadlineHit) {
     # r2 adversary pass 2 A2: the sheet folder's names are the look sheet AND the visual strip (strip-<legId>-...png) of THIS plan's legs; a directory at such a name counts with
     # everything under it (the copy writes inside it)
     $topDirs = @($RunDir); $topPatterns = @('^(gate\.log|quiet-.+\.out\.txt|leg-.+\.out\.txt)\z')
-    if ($SheetCopyDir) {
-        $sheetFs = Resolve-ChainOutputFsPath '-SheetCopyDir' $SheetCopyDir
+    # r10 (adversary pass 13 A3): with no -SheetCopyDir the leg STILL copies its visual strip, with -Force, into <its receipt root>\..\sheets (Invoke-VenueLeg.ps1 $stripDir;
+    # the chain passes no -ReceiptRoot, so the leg's default under its main checkout), a folder the census never listed. That folder (VenueLegSpecPreflight.psm1
+    # Get-VenueLegDefaultStripDir, the leg's own rule) is listed now, for the strip names only: no look sheet is copied without -SheetCopyDir.
+    $stripOnly = -not $SheetCopyDir
+    $defaultStripDir = $(if ($stripOnly) { Get-VenueLegDefaultStripDir -LegScript $LegScript } else { '' })
+    if ($SheetCopyDir -or $defaultStripDir) {
+        $sheetFs = $(if ($SheetCopyDir) { Resolve-ChainOutputFsPath '-SheetCopyDir' $SheetCopyDir } else { $defaultStripDir })
         # r7 (adversary pass 10 A3): Invoke-VenueLeg names the sheet and the strip by the spec's OWN legId ("$($spec.legId)"), which the plan name may have replaced (a legId the
         # chain's name rule refuses, such as _fx, plans under the file name), so both ids are this plan's outputs. A legId that is not one plain leaf (a separator, a drive colon,
         # '.' or '..') puts the copy outside this folder's listing, where no census can see it: that plan is refused.
         $specLegIds = @($plan | ForEach-Object { $j = try { ([string]$_.specText) | ConvertFrom-Json } catch { $null }; if ($null -ne $j) { "$($j.legId)" } })
         $badLeaf = @($specLegIds | Where-Object { $_ -match '[\\/:]' -or $_ -ceq '.' -or $_ -ceq '..' }) | Select-Object -First 1
-        if ($null -ne $badLeaf) { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT the leg spec's legId '$badLeaf' is not one plain file name, so its -SheetCopyDir copy (sheet-<legId>-...png) lands outside '$SheetCopyDir' and cannot be told apart from a judged spec ($(@($plan | ForEach-Object { [IO.Path]::GetFileName([string]$_.spec) } | Sort-Object -Unique) -join ', ')); no probe or claim is taken" }
+        if ($null -ne $badLeaf) { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT the leg spec's legId '$badLeaf' is not one plain file name, so its sheet or strip copy (sheet-<legId>-...png, strip-<legId>-...png) lands outside '$sheetFs' and cannot be told apart from a judged spec ($(@($plan | ForEach-Object { [IO.Path]::GetFileName([string]$_.spec) } | Sort-Object -Unique) -join ', ')); no probe or claim is taken" }
         # r6 (adversary pass 8 A4): `<legId>-.+` let a LONGER id that starts with a planned one (m16-...-s1-teampart-t20 for m16-...-s1) match, refusing a plan whose sheets
         # never take that name. The leaf is now the leg's exact layout: sheet-<legId>-<venue>-<backend>-<flavor>.png and strip-<legId>-[pre-<n>-]<venue>-<backend>-<commit8>-<stamp>.png
         # (Invoke-VenueLeg.ps1), the venue being this chain's (or ultra-magnus when a supplementary leg is possible).
@@ -373,7 +378,10 @@ if (-not $planDeadlineHit) {
         })
         $sheetAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:' + $venueAlt + ')-' + $_.be }) -join '|'
         $stripAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $_.be }) -join '|'
-        if ($legAlts.Count -gt 0) { $topDirs += $sheetFs; $topPatterns += ('^(?:sheet-(?:' + $sheetAlt + ')-.+|strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14})\.png\z') }
+        if ($legAlts.Count -gt 0) {
+            $topDirs += $sheetFs
+            $topPatterns += $(if ($stripOnly) { '^strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14}\.png\z' } else { '^(?:sheet-(?:' + $sheetAlt + ')-.+|strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14})\.png\z' })
+        }
     }
     $gBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
     $og = Get-VenueChainOutputRefusal -SpecPaths @($guardSpecs) -OutputFiles (@($chainLogFs) + $claimFiles) -OutputTopDirs $topDirs `
@@ -442,6 +450,16 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [str
     $tx = Open-VenueChainOutput -Path $out -SpecKeys $script:chainSpecKeys
     if ($tx.state -ceq 'REFUSED') { Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT $($tx.reason): the output was not written" }
     elseif ($tx.state -cne 'OPEN') { throw "'$out' could not be written: $($tx.reason)" }
+    # r10 (adversary pass 13 A2): the probe appends to -GateLog BY NAME (Wait-VenueQuiet.ps1 Write-Gate), so a gate.log replaced by a link to a judged spec after the census took
+    # that append into the spec. The name is pinned across the probe (VenueLegSpecPreflight.psm1 Lock-VenueChainOutputName: created when absent, identity-checked against the
+    # judged specs, held without delete sharing, so it cannot be deleted, renamed or replaced while the probe runs). A name that is a spec, a link or a directory, or that cannot
+    # be pinned, is not handed to the probe: it runs with no gate log (its verdict is on stdout), and the reason goes to stderr.
+    $gateLog = Join-Path $RunDir 'gate.log'
+    $gatePin = Lock-VenueChainOutputName -Path $gateLog -SpecKeys $script:chainSpecKeys
+    if ($gatePin.state -ceq 'REFUSED' -or $gatePin.state -ceq 'FAILED') {
+        Write-ChainDiag "$(if ($gatePin.state -ceq 'REFUSED') { 'LEG_SPEC_IS_CHAIN_OUTPUT ' })gate log not handed to the probe ${Name}: $($gatePin.reason -replace '\s+', ' ')"
+        $gi = [Array]::IndexOf($qArgs, '-GateLog'); $qArgs = @($qArgs[0..($gi - 1)] + $qArgs[($gi + 2)..($qArgs.Count - 1)])
+    }
     try {
         $probeOut = @(& $pwshExe @qArgs 2>&1 | ForEach-Object { [string]$_ })
         $code = $LASTEXITCODE
@@ -449,7 +467,10 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [str
             $tw = Write-VenueChainOpenOutput -Stream $tx.stream -Text (($probeOut | ForEach-Object { $_ + [Environment]::NewLine }) -join '')
             if ($tw.state -cne 'WRITTEN') { Write-ChainDiag "probe transcript write failed for ${Name}: $($tw.reason -replace '\s+', ' ')" }
         }
-    } finally { if ($tx.stream) { try { $tx.stream.Dispose() } catch { Write-ChainDiag "probe transcript close failed for ${Name}: $($_.Exception.Message -replace '\s+', ' ')" } } }
+    } finally {
+        if ($tx.stream) { try { $tx.stream.Dispose() } catch { Write-ChainDiag "probe transcript close failed for ${Name}: $($_.Exception.Message -replace '\s+', ' ')" } }
+        if ($gatePin.pin) { $gatePin.pin.Dispose() }
+    }
     $lines = @($probeOut | ForEach-Object { $_ -split "`r?`n" })
     $v = $lines | Where-Object { $_ -match '^(QUIET|COOLDOWN_UNMET) mean=' } | Select-Object -Last 1
     $u = $lines | Where-Object { $_ -like 'VENUE_QUIET_UNKNOWN *' } | Select-Object -Last 1

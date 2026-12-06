@@ -938,6 +938,122 @@ class VenueChainRunnerTests(unittest.TestCase):
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
 
+    # ---------------------------------------------------------------- r10 (adversary pass 13 on 34303364: A2, A3)
+    def test_r10_p13_a2_a_gate_log_relinked_to_the_spec_during_the_probe_leaves_the_spec_intact(self) -> None:
+        """adversary pass 13 A2 (blocker): the census cleared <RunDir>\\gate.log, then the chain handed that NAME to the probe, whose Write-Gate appends by name
+        (Wait-VenueQuiet.ps1:269). A gate.log replaced after the census by a hard link to the judged spec took the append into the spec. The chain now pins the name across
+        each probe (created when absent, identity-checked, held without delete sharing), so neither a delete-and-link nor a rename over it can rebind the name, and the
+        probe's append reaches the checked log. Both attack shapes run inside the probe itself (the stand-in), with the real append by name."""
+        attack = (
+            "if ($env:FAKE_QUIET_LINK_SPEC -and $GateLog) {\n"
+            "    if ($env:FAKE_QUIET_LINK_MODE -eq 'rename') {\n"
+            "        $tmpLink = $GateLog + '.p13a2'\n"
+            "        try { New-Item -ItemType HardLink -Path $tmpLink -Target $env:FAKE_QUIET_LINK_SPEC -ErrorAction Stop | Out-Null; Move-Item -LiteralPath $tmpLink -Destination $GateLog -Force -ErrorAction Stop } catch { }\n"
+            "        Remove-Item -LiteralPath $tmpLink -Force -ErrorAction SilentlyContinue\n"
+            "    } else {\n"
+            "        try { Remove-Item -LiteralPath $GateLog -Force -ErrorAction Stop } catch { }\n"
+            "        try { New-Item -ItemType HardLink -Path $GateLog -Target $env:FAKE_QUIET_LINK_SPEC -ErrorAction Stop | Out-Null } catch { }\n"
+            "    }\n"
+            "    try { 'GATE quiet-probe bachelor queued=1 running=1 p13a2' | Add-Content -LiteralPath $GateLog -ErrorAction Stop } catch { }\n"
+            "}\n")
+        anchor = "$runDir = Split-Path -Parent $WorkDir\n"
+        self.assertEqual(FAKE_QUIET.count(anchor), 1)
+        quiet = self.case / "fake-quiet-p13a2.ps1"
+        quiet.write_text(FAKE_QUIET.replace(anchor, anchor + attack), encoding="utf-8")
+        for mode in ("delete-and-link", "rename"):
+            with self.subTest(mode):
+                spec = self.case / f"spec-p13a2-{mode}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-p13a2"}), encoding="utf-8")
+                before = spec.read_bytes()
+                rd = self.case / f"lane-p13a2-{mode}"
+                r = self.run_chain(rd, [spec], "-NoSupplementary", "-NoTicket", quiet=quiet, env=self.env(FAKE_QUIET_LINK_SPEC=str(spec), FAKE_QUIET_LINK_MODE=mode))
+                self.assertEqual(spec.read_bytes(), before, "the probe's append by name reached the judged spec:\n" + r.stdout + r.stderr)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("p13a2", (rd / "gate.log").read_text(encoding="utf-8"), "the probe's append did not reach the pinned gate log")
+                self.assertEqual(os.stat(rd / "gate.log").st_nlink, 1, "gate.log became a link")
+
+    def test_r10_p13_a2_the_gate_log_pin_refuses_a_spec_or_link_and_holds_the_name(self) -> None:
+        """adversary pass 13 A2, the pin itself (Lock-VenueChainOutputName): a name that is a judged spec's hard link is REFUSED; a fresh name is created and PINNED, and
+        while the pin is held the name can be neither deleted nor renamed over, yet a child can still append to it; once disposed, the name is free again."""
+        spec = self.case / "spec-p13a2-pin.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        linked = self.case / "gate-linked.log"
+        os.link(spec, linked)
+        fresh = self.case / "pin-dir" / "gate.log"
+        fresh.parent.mkdir()
+        other = self.case / "pin-dir" / "other.log"
+        other.write_text("x", encoding="utf-8")
+        body = (
+            f"$k = (Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 10).identity; "
+            f"$a = Lock-VenueChainOutputName -Path '{linked}' -SpecKeys @($k); "
+            f"$b = Lock-VenueChainOutputName -Path '{fresh}' -SpecKeys @($k); "
+            f"$created = Test-Path -LiteralPath '{fresh}' -PathType Leaf; "
+            f"$del = try {{ [IO.File]::Delete('{fresh}'); 'deleted' }} catch {{ 'held' }}; "
+            f"$mv = try {{ [IO.File]::Move('{other}', '{fresh}', $true); 'moved' }} catch {{ 'held' }}; "
+            f"$app = try {{ [IO.File]::AppendAllText('{fresh}', 'GATE x'); 'appended' }} catch {{ 'blocked' }}; "
+            "$b.pin.Dispose(); "
+            f"$after = try {{ [IO.File]::Delete('{fresh}'); 'deleted' }} catch {{ 'held' }}; "
+            "ConvertTo-Json -Compress -InputObject @([string]$a.state, [string]$b.state, $created, $del, $mv, $app, $after)")
+        self.assertEqual(self.preflight(body), ["REFUSED", "PINNED", True, "held", "held", "appended", "deleted"])
+        self.assertEqual(json.loads(spec.read_text(encoding="utf-8")), VALID_SPEC)
+
+    def test_r10_p13_a3_the_default_strip_folder_is_in_the_census(self) -> None:
+        """adversary pass 13 A3 (blocker): with no -SheetCopyDir the leg still copies its visual strip with -Force, into <its receipt root>\\..\\sheets (Invoke-VenueLeg.ps1
+        $stripDir; the receipt root defaults to <main checkout>\\.claude-state\\dual-venue\\receipts), a folder the census never listed, so a spec hard-linked under this plan's
+        strip name there was overwritten. The census now lists that folder too (strip names only: no look sheet is copied without -SheetCopyDir). The leg script sits in a
+        git-initialised fixture repo, so its main checkout is that repo."""
+        repo = self.case / "repo-p13a3"
+        leg_dir = repo / "tools" / "profiling" / "dual-venue"
+        leg_dir.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        leg = leg_dir / "fake-leg.ps1"
+        leg.write_text(FAKE_LEG, encoding="utf-8")
+        sheets = repo / ".claude-state" / "dual-venue" / "sheets"
+        sheets.mkdir(parents=True)
+        cases = {   # label: (leaf, refused) -- -Backend cpu, so a cpu strip is this run's output
+            "own-strip": ("strip-fx-p13a3-bachelor-cpu-a669e33e-20261204121530.png", True),
+            "own-pre-strip": ("strip-fx-p13a3-pre-1-bachelor-cpu-a669e33e-20261204121530.png", True),
+            "look-sheet-not-copied-without-sheetcopydir": ("sheet-fx-p13a3-bachelor-cpu-cinematic.png", False),
+            "other-backend-strip": ("strip-fx-p13a3-bachelor-cuda-a669e33e-20261204121530.png", False),
+        }
+        for label, (leaf, refused) in cases.items():
+            with self.subTest(label):
+                for p in sheets.iterdir():
+                    p.unlink()
+                spec = self.case / f"spec-p13a3-{label}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-p13a3"}), encoding="utf-8")
+                os.link(spec, sheets / leaf)
+                rd = self.case / f"lane-p13a3-{label}"
+                args = self.chain_args(rd, [spec], "-NoSupplementary", "-Backend", "cpu")
+                args[args.index("-LegScript") + 1] = str(leg)
+                r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env())
+                if refused:
+                    self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+
+    def test_r10_p13_a3_the_default_strip_folder_follows_the_legs_own_rule(self) -> None:
+        """adversary pass 13 A3: Get-VenueLegDefaultStripDir is the leg's rule (Invoke-VenueLeg.ps1: -ReceiptRoot's parent \\sheets; its default receipt root is the main
+        checkout's .claude-state\\dual-venue\\receipts, the main checkout being the git common dir's parent of <leg folder>\\..\\..\\..). The leg's own lines are pinned too."""
+        leg_text = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        self.assertIn("$stripDir = $(if (-not [string]::IsNullOrWhiteSpace($SheetCopyDir)) { $SheetCopyDir } else { Join-Path (Split-Path -Parent $ReceiptRoot) 'sheets' })", leg_text)
+        self.assertIn("$ReceiptRoot = Join-Path $mainRoot '.claude-state\\dual-venue\\receipts'", leg_text)
+        self.assertIn("$RepoRoot = (Resolve-Path (Join-Path $here '..\\..\\..')).Path", leg_text)
+        self.assertIn("rev-parse --path-format=absolute --git-common-dir", leg_text)
+        repo = self.case / "repo-p13a3-rule"
+        leg_dir = repo / "tools" / "profiling" / "dual-venue"
+        leg_dir.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        leg = leg_dir / "Invoke-VenueLeg.ps1"
+        leg.write_text("# fixture", encoding="utf-8")
+        rr = self.case / "x" / ".claude-state" / "dv" / "receipts"
+        body = (f"$a = Get-VenueLegDefaultStripDir -LegScript '{leg}'; $b = Get-VenueLegDefaultStripDir -LegScript '{leg}' -ReceiptRoot '{rr}'; "
+                "ConvertTo-Json -Compress -InputObject @($a, $b)")
+        got = self.preflight(body)
+        self.assertEqual([os.path.normcase(g) for g in got],
+                         [os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets")), os.path.normcase(str(self.case / "x" / ".claude-state" / "dv" / "sheets"))])
+
     def test_r7_a10_a_nan_bound_is_a_typed_timeout_never_a_throw(self) -> None:
         """adversary c329548b A10: [double]::NaN as -BoundSec ran through Min/Max/Floor into an [int] cast that threw before the typed answer was built. Both exported bounded
         helpers, and the lease batch's own reader (lifted by AST), now read a NaN bound as no room at all: TIMEOUT, no read started. Control: a finite bound reads OK."""
