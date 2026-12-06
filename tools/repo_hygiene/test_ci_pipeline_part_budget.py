@@ -1820,7 +1820,13 @@ def github_expression(value: str) -> str | None:
 
 
 def workflow_expressions_over_cap(text: str) -> list[str]:
-    """`line N: <UTF-16 length>` for each scalar whose GitHub expression is over MAX_EXPRESSION_LENGTH."""
+    """`line N: <UTF-16 length>` for each scalar whose GitHub expression is over MAX_EXPRESSION_LENGTH.
+
+    Known limits (narrow ruling, ledger `HUB RULING ROUND_TAIL CI-ORACLE-PART-SEEDS-HEAD-SKEW-1: narrow`):
+    this measures `run:` bodies and same-line `if:` conditions. Next-line, explicit-key and alias `if:`
+    values, and the other cases listed in r5's adversary-46facb0a.json (findings A1-A7), are out of scope
+    here and are tracked by the successor card CI-WORKFLOW-EXPR-CHECKER-YAML-LIMITS-1.
+    """
     over = []
     for line, key, value in _workflow_nodes(text):
         expression = github_expression(value)
