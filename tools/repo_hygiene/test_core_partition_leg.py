@@ -728,7 +728,8 @@ foreach ($mode in @('stop-while-alive', 'stop-in-a-pass-polled-before-the-exit',
         $measuredStart = $measured.StartTime.ToUniversalTime().Ticks - 5000000
         # hold on the first pass whose polls track the measured app (live count 1); every earlier pass is let go
         $n = 1; while ((Wait-HelperPass $h $dir $n) -lt 1) { Release-HelperPass $dir $n; $n++ }
-        if ($mode -ne 'stop-while-alive') { $measured.Kill(); [void]$measured.WaitForExit(30000) }
+        $exitTicks = $null
+        if ($mode -ne 'stop-while-alive') { $measured.Kill(); [void]$measured.WaitForExit(30000); $exitTicks = [DateTime]::UtcNow.Ticks }
         [IO.File]::WriteAllText((Join-Path $dir 'measured'), [string]$measured.Id)
         if ($mode -eq 'stop-after-a-pass-polled-the-exit') {
             Release-HelperPass $dir $n; $n++
@@ -739,7 +740,13 @@ foreach ($mode in @('stop-while-alive', 'stop-in-a-pass-polled-before-the-exit',
         if (-not $h.WaitForExit(30000)) { $h.Kill(); throw "the $mode helper did not end on the stop file" }
         if (-not $measured.HasExited) { $measured.Kill() }
         [void]$measured.WaitForExit(30000)
+        # CORE-PARTITION-R14B-A1A-TIMING-1: the host time between the stop and this read (helper teardown, a descheduled driver), injected by the
+        # knob (CP_TEARDOWN_DELAY_MS, default none) so the fixture is proven independent of it.
+        if ($env:CP_TEARDOWN_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:CP_TEARDOWN_DELAY_MS) }
         $measuredEnd = [DateTime]::UtcNow.Ticks
+        # CORE-PARTITION-R14B-A1A-TIMING-1: the runner's end is the measured app's own exit (stamped when its wait returned, before the helper could
+        # poll it gone); the stop-while-alive app has no exit before the helper ends, and nothing here reads its end against a gone stamp.
+        if ($null -ne $exitTicks) { $measuredEnd = $exitTicks }
         $r = Get-Content -LiteralPath (Join-Path $dir 'helper.json') -Raw | ConvertFrom-Json
         $inst = @($r.instances | Where-Object { $_.pid -eq $measured.Id })
         $bench = [int64]@($inst)[0].affinityFirst
@@ -1351,20 +1358,32 @@ class CorePartitionGeneratorTests(unittest.TestCase):
         CORE-PARTITION-HELPER-STOPFILE-OBSERVE-FLAKE-1 (hosted sightings: PR 705 5c638a98 run 40861273862 shard 4/8; PR 722): the steps are ordered
         by the helper's own passes (COVERAGE_HOLD_HOOK), never by sleeps. A stop that lands in a pass which polled the app alive before it exited
         (a slow hosted pass straddling the exit) is the same refusal as an early stop, pinned as its own negative case, never an accepted record."""
+        self.check_coverage(self.run_coverage("coverage"))
+
+    def run_coverage(self, name: str, env_more: dict | None = None) -> dict:
         m = re.search(r"(?m)^\$CorePartitionHelperEncoded = '([A-Za-z0-9+/=]+)'$", self.job("a"))
         self.assertIsNotNone(m)
-        work = self.tmp / "coverage-work"
+        work = self.tmp / f"{name}-work"
         work.mkdir()
         # CORE-PARTITION-HELPER-STOPFILE-OBSERVE-FLAKE-1: the real helper with the hold spliced in before its stop-file check
         src = lf(base64.b64decode(m.group(1)).decode("utf-16-le"))
         self.assertEqual(src.count(COVERAGE_HOLD_ANCHOR), 1, "the helper's stop-file check moved: the coverage hold has no anchor")
-        helper = self.tmp / "coverage-helper.ps1"
+        helper = self.tmp / f"{name}-helper.ps1"
         helper.write_text(src.replace(COVERAGE_HOLD_ANCHOR, COVERAGE_HOLD_HOOK + COVERAGE_HOLD_ANCHOR), encoding="utf-8")
-        driver = self.tmp / "coverage-driver.ps1"
+        driver = self.tmp / f"{name}-driver.ps1"
         driver.write_text(LIFT + COVERAGE_DRIVER, encoding="ascii")
-        proc = run_pwsh(["-File", str(driver)], env_extra={"CP_DIR": str(work), "CP_HELPER_FILE": str(helper), "CP_GEN": str(GENERATOR)})
+        proc = run_pwsh(["-File", str(driver)], env_extra={"CP_DIR": str(work), "CP_HELPER_FILE": str(helper), "CP_GEN": str(GENERATOR), **(env_more or {})})
         self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
-        got = json.loads(proc.stdout.strip().splitlines()[-1])
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def test_a_slow_helper_teardown_does_not_read_as_the_measured_app_gone_before_the_runners_exit(self) -> None:
+        """CORE-PARTITION-R14B-A1A-TIMING-1 (merge_group run 47604600930, the same shape): the driver stamped the runner's end after the helper's
+        process had ended, so a host that took over 2 s to tear the helper down made the app read as gone more than 2 s before the runner's exit
+        (measured-app-gone-before-runner-exit) and refused a record the helper had written correctly. 3000 ms injected between the stop and the
+        driver's end read must change nothing: the end is the measured app's own exit, which precedes the helper's sighting of it."""
+        self.check_coverage(self.run_coverage("coverage-slow-teardown", {"CP_TEARDOWN_DELAY_MS": "3000"}))
+
+    def check_coverage(self, got: dict) -> None:
         # a stop that lands while the app runs, and one that lands in a pass that polled the app alive before it exited (the hosted-runner flake:
         # endedBy stop-file, observed None), both leave the exit unobserved and are refused, never accepted
         for case in ("stop-while-alive", "stop-in-a-pass-polled-before-the-exit"):
@@ -2941,7 +2960,7 @@ $global:cpP | Add-Member -MemberType ScriptProperty -Name StartTime -Value { Get
 $global:cpP | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }
 $global:cpP | Add-Member -MemberType ScriptProperty -Name HasExited -Value {
     $e = $global:cpF.sw.ElapsedMilliseconds -ge $global:cpF.exitAt
-    if ($e -and -not $global:cpF.stopped) { $global:cpF.stopped = $true; [IO.File]::WriteAllText($env:MLV_CP_MEASURED, '5000'); [IO.File]::WriteAllText($env:MLV_CP_STOP, 'stop') }
+    if ($e -and -not $global:cpF.stopped) { $global:cpF.stopped = $true; [IO.File]::WriteAllText($env:MLV_CP_MEASURED, '5000'); [IO.File]::WriteAllText("$($env:MLV_CP_STOP).ticks", [string][DateTime]::UtcNow.Ticks); [IO.File]::WriteAllText($env:MLV_CP_STOP, 'stop') }
     $e }
 $global:cpP | Add-Member -MemberType ScriptProperty -Name ProcessorAffinity -Value {
     $t = $global:cpF.sw.ElapsedMilliseconds
@@ -2973,7 +2992,14 @@ foreach ($mode in @('delayed', 'tight')) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $h = [Diagnostics.Process]::Start($psi)
     if (-not $h.WaitForExit(90000)) { $h.Kill(); throw "the $mode helper did not end" }
+    # CORE-PARTITION-R14B-A1A-TIMING-1: the host time between the helper's stop and this read (its record write, its process teardown, a descheduled
+    # driver); the knob injects it (CP_TEARDOWN_DELAY_MS, default none) so the fixture is proven independent of it.
+    if ($env:CP_TEARDOWN_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:CP_TEARDOWN_DELAY_MS) }
     $end = [DateTime]::UtcNow.Ticks
+    # CORE-PARTITION-R14B-A1A-TIMING-1: the runner's exit is the moment the double's exit was first read, which is when the job writes the stop (the
+    # same call writes this stamp, before the helper stamps the app gone); the helper's own teardown and this driver's wait come after it and are
+    # no part of the runner's window (the PREDECESSOR-CLOCK-STEP-1 reading of the late-read driver, which stamps its end at the stop poll).
+    $end = [int64][IO.File]::ReadAllText((Join-Path $dir 'stop.ticks'))
     $rec = [IO.File]::ReadAllText((Join-Path $dir 'helper.json')) | ConvertFrom-Json
     $i = @($rec.instances | Where-Object { $_.pid -eq 5000 })[0]
     $start = [int64]$i.startUtcTicks
@@ -3496,7 +3522,22 @@ class CorePartitionR10Tests(unittest.TestCase):
         """adversary r14b (c05dc76b) A1, the real helper body: a same-name process alive across the whole run whose Path (or, on the app's path,
         StartTime) read throws was dropped from the helper's enumeration, so the overlap check never saw it and bench was accepted. It is now
         recorded unidentified and the run is refused same-path-instance-unidentified. Control: no second process, accepted as before."""
-        got = self.drive("r14b-a1", R14B_UNIDENTIFIED_DRIVER, True)
+        self.check_r14b_a1(self.drive("r14b-a1", R14B_UNIDENTIFIED_DRIVER, True))
+
+    def test_r14b_a1_a_slow_helper_teardown_does_not_read_as_the_measured_app_gone_before_the_runners_exit(self) -> None:
+        """CORE-PARTITION-R14B-A1A-TIMING-1 (merge_group run 47604600930, PR 990 head c1c040c3, heavy shard 4/23): the control read
+        [0, 'measured-app-gone-before-runner-exit', False, False] instead of [0, '', True, True]. The driver stamped the runner's end after the
+        helper's process had ended; a loaded host took over 2 s between the helper's sighting of the app's exit and that stamp, so the app read as
+        gone more than 2 s before the runner's exit. 3000 ms injected between the helper's stop and the driver's end read must change nothing: the
+        end is the measured app's own exit, which precedes the helper's sighting of it. Every assertion of the base test, unchanged."""
+        self.check_r14b_a1(self.drive("r14b-a1-slow-teardown", R14B_UNIDENTIFIED_DRIVER, True, {"CP_TEARDOWN_DELAY_MS": "3000"}))
+
+    def test_b1_a_slow_helper_teardown_does_not_read_as_the_measured_app_gone_before_the_runners_exit(self) -> None:
+        """CORE-PARTITION-R14B-A1A-TIMING-1, the B1 driver the r14b one is built on: the same 3000 ms between the helper's stop and the driver's end
+        read must leave the delayed and tight cases exactly as check_b1 pins them."""
+        self.check_b1(self.drive("b1-slow-teardown", B1_DRIVER, True, {"CP_TEARDOWN_DELAY_MS": "3000"}))
+
+    def check_r14b_a1(self, got: dict) -> None:
         for mode in ("unreadable-path", "unreadable-start", "tight"):
             self.assertEqual([got[mode]["endedBy"], got[mode]["exit"]], ["stop-file", 0], got)
         for mode in ("unreadable-path", "unreadable-start"):
