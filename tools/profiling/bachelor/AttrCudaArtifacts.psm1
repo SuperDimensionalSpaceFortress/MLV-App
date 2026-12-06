@@ -5348,8 +5348,12 @@ function Wait-AttrCudaProcessJobEmpty {
             if (-not $readable) { return (& $answer $false @() 'job-unreadable') }
             $left = @($listed | Where-Object { $_ -ne [int64]$PID } | Sort-Object)
             if ($late) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
-            if ($left.Count -eq 0) { return (& $answer $true @() $null) }
-            $leftMs = $WaitMs - (& $now)
+            # r14 (adversary pass 21 A5 on e3d98131): the validation and the survivor projection above ran on no clock after $late was read, so a read back at 14999.8 ms whose work ended
+            # at 15000.1 ms confirmed past -WaitMs; the confirmation is judged on a clock read taken AFTER that work, against the absolute bound (no margin: nothing is dispatched after it)
+            if ($left.Count -eq 0) { if (-not ((& $now) -lt $WaitMs)) { return (& $answer $false @() 'deadline-exceeded') }; return (& $answer $true @() $null) }
+            # r14 (adversary pass 21 A4 sibling): the next read needs the 100 ms dispatch margin, so the sleep before it is granted only what is left after the margin (a sleep into the margin
+            # could read nothing after it, and a late wake-up ran it past -WaitMs); nothing left after the margin: the survivors of this read stand now
+            $leftMs = $WaitMs - (& $now) - 100.0
             if (-not ($leftMs -ge 1.0)) { return (& $answer $false $left 'survivors') }
             [System.Threading.Thread]::Sleep([int][Math]::Min(100.0, [Math]::Floor($leftMs)))
         }
@@ -5422,6 +5426,8 @@ function Open-AttrCudaProcessBaselinePins {
     # is spent once less than the 100 ms dispatch margin is left (-NeedMs 100), as the compile and CIM guards are
     $pinBudgetSpent = { if (Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -Unbounded) { return $false }; if ($null -eq $Clock) { return $true }; $read = @(try { & $Clock } catch { $null }); $v = $(if ($read.Count -eq 1) { $read[0] } else { $null })
         Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -ElapsedMs $v -NeedMs 100.0 }
+    $pinBudgetDone = { if (Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -Unbounded) { return $false }; if ($null -eq $Clock) { return $true }; $read = @(try { & $Clock } catch { $null }); $v = $(if ($read.Count -eq 1) { $read[0] } else { $null })
+        Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -ElapsedMs $v }
     $census = [ordered]@{ pinned = 0; refused = 0; kernel = 0; gone = 0; mismatch = 0; unverified = 0 }
     $pins = @{}
     $opened = [System.Collections.Generic.List[object]]::new()
@@ -5543,7 +5549,9 @@ function Open-AttrCudaProcessBaselinePins {
             }
         }
         # r1 fix 2 (adversary A2 on 6e97ab25): an open that FINISHED past the caller's bound is late too: the set is not ok and every handle is disposed
-        if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
+        # r14 (adversary pass 21 A3 on e3d98131): the 100 ms margin guards an open about to START; the COMPLETED set is judged against the absolute bound (-NeedMs 0), so a set finished at
+        # 4900.1 ms of 5000 is kept (the margin refused it, disposed every handle and the venue listing lost its proof)
+        if (& $pinBudgetDone) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
         [pscustomobject]@{ ok = $true; error = $null; closed = $false; pins = $pins; census = $census; elevated = $elevatedRead }
     } catch {
         foreach ($oh in $opened) { try { $oh.Dispose() } catch { } }
