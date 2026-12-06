@@ -674,6 +674,32 @@ TEST(CorruptFrameResilience, R4_G7_BothRenderFrameThreadSitesTakeTheOneBound)
                    QStringLiteral( "BadFramePlaybackPolicy::nextBadFrameRedrawFixed64(" ) );
         mutations.push_back( { "draw-path-other-helper", m } );
     }
+    // r10 (sol r7 advisory A4): a binding that survives only inside a comment is no binding. Each mutation keeps the
+    // pinned text in a comment while the code loses it, so a pin that counts raw tokens still passes on it.
+    {
+        QString m = src;
+        m.replace( QStringLiteral(
+                       "BadFramePlaybackPolicy::heldFrameStepBound( static_cast<uint64_t>( getMlvFrames( m_pMlvObject ) ) ) );" ),
+                   QStringLiteral( "64 /* BadFramePlaybackPolicy::heldFrameStepBound( static_cast<uint64_t>( getMlvFrames( "
+                                   "m_pMlvObject ) ) ) */ );" ) );
+        mutations.push_back( { "decode-worker-bound-only-in-block-comment", m } );
+    }
+    {
+        QString m = src;
+        m.replace( QStringLiteral( "BadFramePlaybackPolicy::nextBadFrameRedraw(" ),
+                   QStringLiteral( "/* BadFramePlaybackPolicy::nextBadFrameRedraw( */ BadFramePlaybackPolicy::nextBadFrameRedrawFixed64(" ) );
+        mutations.push_back( { "draw-path-helper-only-in-block-comment", m } );
+    }
+    {
+        QString m = src;
+        m.replace( QStringLiteral( "BadFramePlaybackPolicy::nextBadFrameRedraw(" ),
+                   QStringLiteral( "BadFramePlaybackPolicy::nextBadFrameRedrawFixed64(" ) );
+        const int jump = m.indexOf( QStringLiteral( "goto bad_frame_redraw;" ) );
+        if( jump >= 0 )
+            m.insert( jump, QStringLiteral( "// BadFramePlaybackPolicy::nextBadFrameRedraw( &badFrameRedraws, getMlvFrames( "
+                                            "m_pMlvObject ) )\n            " ) );
+        mutations.push_back( { "draw-path-helper-only-in-line-comment", m } );
+    }
     int caught = 0;
     for( const Mutation &mutation : mutations )
     {
@@ -915,6 +941,24 @@ TEST(CorruptFrameResilience, R5_A1_EveryIndicatorStatusWriteGoesThroughStatusBar
         const int reshow = body < 0 ? -1 : m.indexOf( QStringLiteral( "applyIndicatorStatus( m_badFrameStatusText );" ), body );
         if( reshow >= 0 ) m.insert( reshow, QStringLiteral( "if( statusBar()->currentMessage().isEmpty() ) " ) );
         mutations.push_back( { "reshow-own-test", m } );
+    }
+    // r10 (sol r7 advisory A4, sibling site): the reshow call left only inside a block comment, and the decision's
+    // show left only inside a line comment, keep every raw count while the code loses the call.
+    {
+        QString m = src;
+        const int body = m.indexOf( QStringLiteral( "void MainWindow::refreshBadFrameIndicators(" ) );
+        const int reshow = body < 0 ? -1 : m.indexOf( QStringLiteral( "applyIndicatorStatus( m_badFrameStatusText );" ), body );
+        if( reshow >= 0 )
+            m.replace( reshow, QStringLiteral( "applyIndicatorStatus( m_badFrameStatusText );" ).size(),
+                       QStringLiteral( "/* applyIndicatorStatus( m_badFrameStatusText ); */" ) );
+        mutations.push_back( { "reshow-only-in-block-comment", m } );
+    }
+    {
+        QString m = src;
+        const int body = m.indexOf( QStringLiteral( "void MainWindow::refreshBadFrameIndicators(" ) );
+        const int show = body < 0 ? -1 : m.indexOf( QStringLiteral( "showMessage(" ), body );
+        if( show >= 0 ) m.insert( show, QStringLiteral( "showMessageAlways(\n// " ) );
+        mutations.push_back( { "show-only-in-line-comment", m } );
     }
     int caught = 0;
     for( const Mutation &mutation : mutations )
