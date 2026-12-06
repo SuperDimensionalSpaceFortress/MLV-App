@@ -289,7 +289,7 @@ class UmSshKeyFallbackTests(unittest.TestCase):
 
         # r8: the blocking wait goes through Wait-UmSshTaskFor (the fake-clock seam of test_R8_B3, which also proves the
         # re-check by behaviour: its 'no deadline re-check' mutant must disagree with the oracle).
-        wait_lines = [l for l in code if "Wait-UmSshTaskFor $check" in l]
+        wait_lines = [l for l in code if l.startswith("if (-not $done")]
         self.assertEqual(len(wait_lines), 1, wait_lines)
         self.assertIn("Test-UmSshExpired", wait_lines[0], "the existence check must re-read the clock after its Wait")
         self.assertIn("Test-UmSshExpired", previous_code_line(lambda l: l.startswith("if ($ResolveKeyOnly)")))
@@ -947,6 +947,8 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         rc, out, text, elapsed = self._run_inner(inner, {"MLV_UM_SSH_TEST_STALL": "receipt=60000"})
         self.assertEqual(rc, 124, text)
         self.assertIn("timeout receipt not written within 2 s", text)
+        # Adversary pass on 2cb846d9 A3: the write is abandoned, not cancelled, so the note never claims it cannot land.
+        self.assertIn("a late write may still land", text)
         self.assertLess(elapsed, 2 + 2 + 20, text)
         # The seam stalls the wait, not the open, so the file itself may exist; the call did not wait for it.
         receipt.unlink(missing_ok=True)
@@ -1436,12 +1438,19 @@ foreach ($v in @('existsMethod', 'fullPathMethod', 'sessionPathMethod', 'firstMe
     . ([scriptblock]::Create($as.Extent.Text))
 }
 'GRACE|' + $receiptGraceMs
+# The production wait is either given the deadline (it reads the clock itself, in the expression that blocks) or, as on
+# 2cb846d9, a grant computed by its caller, which a step in between (the gap) makes stale (adversary A1).
+$waitFn = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq 'Wait-UmSshTaskFor' }, $true)
+$global:grantIsDeadline = @($waitFn.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }) -ccontains 'DeadlineMs'
 $global:fakeNow = [long]0
+$global:gap = [long]0
 $global:dur = @{}
 $clock = New-Object psobject
 Add-Member -InputObject $clock -MemberType ScriptProperty -Name ElapsedMilliseconds -Value { [long]$global:fakeNow }
-function Wait-UmSshTaskFor([System.Threading.Tasks.Task]$Task, [int]$Ms, [string]$Stage) {
+function Wait-UmSshTaskFor([System.Threading.Tasks.Task]$Task, [long]$Arg, [string]$Stage) {
     [void]$Task.Wait(60000)   # the real work (a path lookup, a local file write) is fast; only the fake time counts
+    $global:fakeNow += $global:gap   # time spent between the caller's last step and the block
+    $Ms = if ($global:grantIsDeadline) { [Math]::Max(0, $Arg - $global:fakeNow) } else { $Arg }
     $d = [long]$global:dur[$Stage]
     if ($d -le $Ms) { $global:fakeNow += $d; return $true }
     $global:fakeNow += $Ms
@@ -1450,14 +1459,22 @@ function Wait-UmSshTaskFor([System.Threading.Tasks.Task]$Task, [int]$Ms, [string
 function Start-UmSshSeamDelay([int]$Ms) { $global:fakeNow += $Ms }
 $stallMs = @{}
 $stages = @('session-path', 'normalize', 'exists', 'temp-path', 'temp-dir', 'receipt')
-# S1: one bounded wait. Deadline D, start s and work w swept across the deadline on both sides.
+# S1: one bounded wait. Deadline D, start s, work w and the gap before the block swept across the deadline.
 $i = 0
-foreach ($D in 1000, 2000) { foreach ($s in (0..24 | ForEach-Object { $_ * 100 })) { foreach ($w in (0..24 | ForEach-Object { $_ * 100 })) {
+foreach ($cfg in @(@(1000, 0), @(2000, 0), @(2000, 150))) { $D, $g = $cfg
+  foreach ($s in (0..24 | ForEach-Object { $_ * 100 })) { foreach ($w in (0..24 | ForEach-Object { $_ * 100 })) {
     $stage = $stages[$i % $stages.Count]; $i++
-    $global:fakeNow = [long]$s; $global:dur = @{ $stage = $w }
+    $global:fakeNow = [long]$s; $global:gap = [long]$g; $global:dur = @{ $stage = $w }
     $ok = Wait-UmSshTask ([System.Threading.Tasks.Task]::Delay(0)) $stage $D
-    'S1|{0}|{1}|{2}|{3}|{4}' -f $D, $s, $w, [int][bool]$ok, $global:fakeNow
+    'S1|{0}|{1}|{2}|{3}|{4}|{5}' -f $D, $s, $w, $g, [int][bool]$ok, $global:fakeNow
 } } }
+$global:gap = [long]0
+# S4: work that FAILED, observed before and at/after the deadline (adversary A4): its error only while time is left.
+foreach ($s in 0, 1000, 1999, 2000, 2500) {
+    $global:fakeNow = [long]$s; $global:dur = @{}
+    $r = try { [string][int][bool](Wait-UmSshTask ([System.Threading.Tasks.Task]::FromException([System.Exception]::new('fault'))) 'normalize' 2000) } catch { 'THROW' }
+    'S4|2000|{0}|{1}' -f $s, $r
+}
 # S2: key resolution under the call's budget (session lookup, normalize, exists share it).
 $budgetMs = [long]2000
 $key = Join-Path $Work 'um_r8_key'
@@ -1494,13 +1511,20 @@ foreach ($row in $rows) {
     $res = if ($note -cmatch 'not written within') { 'STALL' } elseif ($note) { 'ERROR ' + ($note -replace '\s+', ' ') } else { 'WRITTEN' }
     'S3|{0}|{1}|{2}|{3}|{4}|{5}' -f $kind, $cold, $a, $b, $res, ($global:fakeNow - $T0)
 }
+# S5: the cold start before ssh (adversary A2): no warming work starts once its deadline is reached.
+function Format-UmSshOneLine([string]$Text) { if ($Text -ceq 'warm') { $global:warmed++ }; $Text }
+foreach ($s in 0, 1000, 1900, 2000, 2100) { foreach ($c in 0, 50, 100, 200, 1000, 3000) {
+    $script:receiptWarm = $false; $stallMs = @{ 'receipt-cold' = $c }; $global:fakeNow = [long]$s; $global:warmed = 0
+    Initialize-UmSshReceiptWriter 2000
+    'S5|2000|{0}|{1}|{2}|{3}' -f $s, $c, $global:warmed, $global:fakeNow
+} }
 'END'
 """
 
     TIMING_MUTANTS = (
-        ("no deadline re-check after the wait", " -or (Test-UmSshExpired $DeadlineMs)) { return $false }", ") { return $false }"),
-        ("waits the whole deadline, not what is left", "$remainingMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $DeadlineMs - $clock.ElapsedMilliseconds))",
-         "$remainingMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $DeadlineMs))"),
+        ("no deadline re-check after the wait", "if (-not $done -or (Test-UmSshExpired $DeadlineMs)) { return $false }", "if (-not $done) { return $false }"),
+        ("a fault seen after the deadline is rethrown", "catch { if (Test-UmSshExpired $DeadlineMs) { return $false }; throw }", "catch { throw }"),
+        ("warming starts after the deadline", "if (Test-UmSshExpired $DeadlineMs) { return }", "if ($false) { return }"),
         ("a longer grace than the stated 2 s", "$receiptGraceMs = 2000", "$receiptGraceMs = 2500"),
         ("cold-start delay not capped by the deadline", "[Math]::Min($stallMs['receipt-cold'], $leftMs)", "$stallMs['receipt-cold']"),
         ("cold start not charged to the grace", "Initialize-UmSshReceiptWriter $deadline", "Initialize-UmSshReceiptWriter ($deadline + 60000)"),
@@ -1524,9 +1548,16 @@ foreach ($row in $rows) {
             return True, t
         f = line.split("|")
         if f[0] == "S1":
-            D, s, w = int(f[1]), int(f[2]), int(f[3])
-            ok, end = chain(s, D, [w])
-            return "S1|%d|%d|%d|%d|%d" % (D, s, w, int(ok), end), max(s, D)
+            D, s, w, g = int(f[1]), int(f[2]), int(f[3]), int(f[4])
+            ok, end = chain(s + g, D, [w])
+            return "S1|%d|%d|%d|%d|%d|%d" % (D, s, w, g, int(ok), end), max(s + g, D)
+        if f[0] == "S4":
+            D, s = int(f[1]), int(f[2])
+            return "S4|%d|%d|%s" % (D, s, "0" if s >= D else "THROW"), None
+        if f[0] == "S5":
+            D, s, c = int(f[1]), int(f[2]), int(f[3])
+            t = s + min(c, max(0, D - s))
+            return "S5|%d|%d|%d|%d|%d" % (D, s, c, int(t < D), t), max(s, D)
         if f[0] == "S2":
             kind, a, b, c = f[1], int(f[2]), int(f[3]), int(f[4])
             ok, end = chain(0, 2000, ([a] if kind == "provider" else []) + [b, c])
@@ -1559,6 +1590,8 @@ foreach ($row in $rows) {
             want, bound = self._timing_oracle(line)
             if line != want:
                 bad.append((line, want))
+            if bound is None:
+                continue
             end = int(line.split("|")[-1])
             if end > bound or (line.startswith("S3") and end > grace):
                 bad.append((line, "returned past its bound of %d ms" % min(bound, grace) if line.startswith("S3") else bound))
@@ -1575,6 +1608,9 @@ foreach ($row in $rows) {
         break one bound must each disagree with the oracle somewhere, so the sweep is not vacuous."""
         source = UM_SSH.read_text(encoding="ascii")
         self.assertIn("$receiptGraceMs = 2000", source, "the stated 2 s grace (um-ssh.ps1:30) is the oracle's bound")
+        # The harness replaces the one blocking primitive, so its production body is pinned: the grant is read from the
+        # clock inside the expression that blocks (adversary pass on 2cb846d9 A1), never handed in by a caller.
+        self.assertIn("$Task.Wait([int][Math]::Min([int]::MaxValue, [Math]::Max(0, $DeadlineMs - $clock.ElapsedMilliseconds)))", source)
         shells = [("pwsh", None)]
         if shutil.which("powershell"):
             shells.append(("powershell 5.1", shutil.which("powershell")))
@@ -1582,7 +1618,7 @@ foreach ($row in $rows) {
             with self.subTest(shell=label):
                 bad, points, text = self._timing_sweep(source, shell=shell)
                 self.assertIsNotNone(bad, text)
-                self.assertEqual(points, 1250 + 392 + 309, text)   # S1 + S2 + S3: every swept point reported
+                self.assertEqual(points, 1875 + 5 + 392 + 309 + 30, text)   # S1 + S4 + S2 + S3 + S5: every swept point reported
                 self.assertEqual(bad[:10], [], "%s: %d of %d sweep points disagree with the oracle" % (label, len(bad), points))
         for name, old, new in self.TIMING_MUTANTS:
             with self.subTest(mutant=name):
@@ -1590,6 +1626,33 @@ foreach ($row in $rows) {
                 bad, points, text = self._timing_sweep(source.replace(old, new))
                 self.assertIsNotNone(bad, text)
                 self.assertNotEqual(bad, [], "the sweep did not see the mutant '%s'" % name)
+
+    def test_R8_A5_a_known_hosts_folder_failure_honours_error_action_stop(self):
+        """Adversary pass on 2cb846d9 A5: base created the known_hosts folder with New-Item -Force, which a caller's
+        -ErrorAction Stop turned into a stop; the bounded CreateDirectory logged the fault and started ssh anyway. A
+        regular file where the folder belongs: under Stop the call stops before ssh, otherwise it reports and goes on."""
+        self._place(self.explicit_key)
+        tmpdir = self.tmp / "um-r8-a5-temp"
+        tmpdir.mkdir()
+        (tmpdir / "mlv-app-ultra-magnus-ssh").write_text("a file, not a folder\n", encoding="ascii")
+        marker = self.tmp / "um-r8-a5-ssh-ran.txt"
+        stub = self.tmp / "um-r8-a5-ssh.cmd"
+        stub.write_text("@echo ran> \"%s\"\r\n@exit /b 7\r\n" % marker, encoding="ascii")
+        env = {"TMP": str(tmpdir), "TEMP": str(tmpdir)}
+        for label, extra, stops in (("-ErrorAction Stop", " -ErrorAction Stop", True), ("default", "", False)):
+            with self.subTest(case=label):
+                marker.unlink(missing_ok=True)
+                inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 30 -KeyPath '%s'%s; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), str(stub).replace("'", "''"),
+                    str(self.explicit_key).replace("'", "''"), extra)
+                rc, out, text, _ = self._run_inner(inner, env)
+                if stops:
+                    self.assertNotEqual(rc, 7, text)
+                    self.assertFalse(marker.exists(), "ssh started although -ErrorAction Stop met the folder failure\n" + text)
+                else:
+                    self.assertEqual(rc, 7, text)
+                    self.assertTrue(marker.exists(), text)
+                    self.assertIn("could not create", text)
 
     def test_R4_a_failed_receipt_write_says_why_instead_of_staying_silent(self):
         """r3 finding: the receipt write's bare catch swallowed every failure, so a missing receipt could not be

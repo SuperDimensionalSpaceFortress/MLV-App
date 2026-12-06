@@ -213,17 +213,23 @@ if ($env:MLV_UM_SSH_TEST_STALL) {
 function Wait-UmSshTask([System.Threading.Tasks.Task]$Task, [string]$Stage, [long]$DeadlineMs = $budgetMs) {
     # Waits for work already started on a worker thread until $DeadlineMs on the call's clock: $true when it
     # finished in time, $false when the deadline came first. Throws when the work threw.
-    $remainingMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $DeadlineMs - $clock.ElapsedMilliseconds))
     $check = $Task
     if ($stallMs.ContainsKey($Stage)) {
         $check = [System.Threading.Tasks.Task]::WhenAll([System.Threading.Tasks.Task[]]@($Task, [System.Threading.Tasks.Task]::Delay($stallMs[$Stage])))
     }
-    if (-not (Wait-UmSshTaskFor $check $remainingMs $Stage) -or (Test-UmSshExpired $DeadlineMs)) { return $false }
+    # Work that failed is reported as its error only while there is time left: a fault seen at or after the deadline is
+    # the timeout (exit 124), never a not-found (exit 1) (adversary pass on 2cb846d9 A4).
+    try { $done = Wait-UmSshTaskFor $check $DeadlineMs $Stage }
+    catch { if (Test-UmSshExpired $DeadlineMs) { return $false }; throw }
+    if (-not $done -or (Test-UmSshExpired $DeadlineMs)) { return $false }
     return $true
 }
 # The two places that block on the clock, as functions: the timing sweep (test_R8_B3) swaps them for a fake clock and
-# drives every bounded wait across its deadline with no real sleep (catalogue TB-01).
-function Wait-UmSshTaskFor([System.Threading.Tasks.Task]$Task, [int]$Ms, [string]$Stage) { $Task.Wait($Ms) }
+# drives every bounded wait across its deadline with no real sleep (catalogue TB-01). The wait's grant is read from the
+# clock inside the very expression that blocks, so no step in between can make it stale (adversary pass on 2cb846d9 A1).
+function Wait-UmSshTaskFor([System.Threading.Tasks.Task]$Task, [long]$DeadlineMs, [string]$Stage) {
+    $Task.Wait([int][Math]::Min([int]::MaxValue, [Math]::Max(0, $DeadlineMs - $clock.ElapsedMilliseconds)))
+}
 function Start-UmSshSeamDelay([int]$Ms) { [System.Threading.Thread]::Sleep($Ms) }
 function Invoke-UmSshBounded([Type]$FuncType, [string]$Arg, [System.Reflection.MethodInfo]$Method, [string]$Stage) {
     # Method(Arg) on a worker thread, bounded by what is left of -TimeoutSeconds: its result, or $null when
@@ -281,7 +287,9 @@ try {
     $dirWork = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[System.IO.DirectoryInfo]], $khDir, $createDirMethod))
     $dirDone = Wait-UmSshTask $dirWork 'temp-dir'
 } catch {
-    # As New-Item -Force did: report it and go on (ssh then warns that it cannot record the host key).
+    # As New-Item -Force did: under a caller's -ErrorAction Stop the failure stops the call (adversary pass on 2cb846d9
+    # A5); otherwise report it and go on (ssh then warns that it cannot record the host key).
+    if ($ErrorActionPreference -eq [System.Management.Automation.ActionPreference]::Stop) { throw }
     $dirDone = $true
     [Console]::Error.WriteLine((Format-UmSshOneLine "um-ssh: could not create $khDir ($($_.Exception.GetBaseException().Message))"))
 }
@@ -447,6 +455,10 @@ function Initialize-UmSshReceiptWriter([long]$DeadlineMs = $budgetMs) {
         $leftMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $DeadlineMs - $clock.ElapsedMilliseconds))
         Start-UmSshSeamDelay ([Math]::Min($stallMs['receipt-cold'], $leftMs))
     }
+    # No warming starts once the deadline is reached: the caller's next step is the timeout (adversary pass on
+    # 2cb846d9 A2). Warming that starts in time is a few in-process calls and is not interruptible; the caller re-reads
+    # the clock right after it.
+    if (Test-UmSshExpired $DeadlineMs) { return }
     try {
         [void](ConvertTo-UmSshFileUri 'C:\um-ssh-warm\receipt.json')
         [void](Format-UmSshOneLine 'warm')
@@ -460,7 +472,9 @@ function Initialize-UmSshReceiptWriter([long]$DeadlineMs = $budgetMs) {
 function Write-UmSshReceipt([string]$Path, [string]$Text) {
     $deadline = $clock.ElapsedMilliseconds + $receiptGraceMs
     Initialize-UmSshReceiptWriter $deadline   # normally a no-op: the main flow warmed it before ssh started
-    $stalled = "um-ssh: timeout receipt not written within $($receiptGraceMs / 1000) s (path=$Path); exiting 124 without it"
+    # Said as what is known: the write was not CONFIRMED in time. It was abandoned, not cancelled, so it may still land
+    # later (adversary pass on 2cb846d9 A3).
+    $stalled = "um-ssh: timeout receipt not written within $($receiptGraceMs / 1000) s (path=$Path); exiting 124 without waiting for it (a late write may still land)"
     try { $full = Resolve-UmSshKeyPath $Path $deadline }
     catch [System.TimeoutException] { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
     catch { $full = '' }
