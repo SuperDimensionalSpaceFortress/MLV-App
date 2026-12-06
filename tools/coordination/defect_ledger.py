@@ -75,6 +75,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
@@ -93,7 +94,8 @@ COLUMNS = ["Defect", "Source", "Claim", "Regression test", "Regression evidence"
 
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_RECORD_FILES = 2000
-GIT_TIMEOUT_S = 30
+GIT_TIMEOUT_S = 30  # one budget for the whole git scan, shared by its attempts
+_monotonic = time.monotonic  # a seam: tests drive the budget with a fake clock, never real sleeps
 
 
 def _read_capped(path, cap=MAX_FILE_BYTES):
@@ -472,21 +474,41 @@ def _git_reverts(repo, lo, hi, notes):
     # integer as an epoch only from 100000000 (1973-03-03) and mangles one from 2**31 on (Windows git): outside that
     # range pass no date; (3) --since stops the walk at the first commit older than the cutoff, so a commit with an
     # earlier date than its parent hides the parent: --since-as-filter filters without stopping the walk.
+    # The filtered walk visits every commit, which can outlast the budget on slow storage; it then (or on a git
+    # older than 2.37, exit 129) falls back to the pruning --since, which the old scan used, and says so. All
+    # attempts share ONE GIT_TIMEOUT_S budget, and only those two cases retry (a git failure such as 128 does not).
     coarse = int(lo - 86400)
-    attempts = [["--since-as-filter=%d" % coarse]] if 100000000 <= coarse < 2 ** 31 - 1 else []
-    attempts.append([])  # no git-side date: also the fallback for a git that predates --since-as-filter (2.37)
+    if 100000000 <= coarse < 2 ** 31 - 1:
+        attempts = [("--since-as-filter=%d" % coarse, GIT_TIMEOUT_S * 2.0 / 3.0), ("--since=%d" % coarse, GIT_TIMEOUT_S)]
+    else:
+        attempts = [(None, GIT_TIMEOUT_S)]
+    started = _monotonic()
     proc = None
-    for since in attempts:
-        cmd = ["git", "-C", repo, "log", "--merges"] + since + ["--format=%H%x1f%ct%x1f%s%x1f%b%x1e"]
+    for index, (date_arg, cap) in enumerate(attempts):
+        last = index == len(attempts) - 1
+        timeout = min(cap, GIT_TIMEOUT_S - (_monotonic() - started))
+        cmd = ["git", "-C", repo, "log", "--merges"] + ([date_arg] if date_arg else []) + ["--format=%H%x1f%ct%x1f%s%x1f%b%x1e"]
         try:
+            if timeout <= 0:
+                raise subprocess.TimeoutExpired(cmd, 0)
             proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                  timeout=GIT_TIMEOUT_S, creationflags=_NO_WINDOW)
+                                  timeout=timeout, creationflags=_NO_WINDOW)
+        except subprocess.TimeoutExpired as exc:
+            if last:
+                notes.append("ESCAPE unreadable git %s" % type(exc).__name__)
+                return found
+            notes.append("ESCAPE git filtered walk timed out; counted with the pruning --since "
+                         "(a commit dated before its parent can hide a revert)")
+            continue
         except (OSError, subprocess.SubprocessError) as exc:
             notes.append("ESCAPE unreadable git %s" % type(exc).__name__)
             return found
         if proc.returncode == 0:
             break
-    if proc.returncode != 0:
+        if proc.returncode == 129 and not last:
+            notes.append("ESCAPE git lacks --since-as-filter; counted with the pruning --since "
+                         "(a commit dated before its parent can hide a revert)")
+            continue
         notes.append("ESCAPE unreadable git exit=%d" % proc.returncode)
         return found
     for chunk in proc.stdout.split("\x1e"):

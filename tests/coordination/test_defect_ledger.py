@@ -776,7 +776,14 @@ class EscapesTests(unittest.TestCase):
     def _date_args(argv):
         return [a for a in argv if a.startswith(("--since", "--until", "--after", "--before", "--max-age", "--min-age"))]
 
+    def _require_since_as_filter(self):
+        """Skip a test that pins the single-call, filtered path when this git predates --since-as-filter (2.37)."""
+        probe = subprocess.run(["git", "rev-parse", "--since-as-filter=1000000000"], capture_output=True)
+        if probe.returncode != 0:
+            self.skipTest("git lacks --since-as-filter")
+
     def test_git_revert_prefilter_is_an_integer_epoch_filter_never_a_bare_date_or_a_walk_pruning_since(self):
+        self._require_since_as_filter()
         lo = dl.parse_utc("2026-12-01T01:00:00Z")
         now = dl.fmt_utc(lo + 7 * 86400)
         repo = self._revert_repo("repo-argv", [int(lo) + 3600])
@@ -785,7 +792,8 @@ class EscapesTests(unittest.TestCase):
         self.assertEqual(self._date_args(log_calls[0]), ["--since-as-filter=%d" % int(lo - 86400)], log_calls[0])
 
     def test_a_window_reaching_before_git_reads_integers_as_epochs_passes_no_git_date_and_still_scans(self):
-        hi = dl.parse_utc("2026-12-08T01:00:00Z")
+        self._require_since_as_filter()
+        hi =dl.parse_utc("2026-12-08T01:00:00Z")
         repo = self._revert_repo("repo-wide", [int(hi) - 3600])
         _lines, log_calls = self._escapes_with_git_child(repo, dl.fmt_utc(hi), {})
         self.assertEqual(len(self._date_args(log_calls[0])), 1, log_calls)  # 7 d: the filter is there
@@ -804,20 +812,86 @@ class EscapesTests(unittest.TestCase):
     def test_a_commit_dated_before_its_parent_does_not_hide_the_revert_behind_it(self):
         # HEAD is dated before the cutoff, its parent (the revert merge) after it: --since would stop the walk at
         # HEAD; --since-as-filter reaches the merge.
-        lo = int(dl.parse_utc("2026-12-01T01:00:00Z"))
+        self._require_since_as_filter()
+        lo =int(dl.parse_utc("2026-12-01T01:00:00Z"))
         hi = lo + 7 * 86400
         repo = self._revert_repo("repo-skew", [lo + 3600], tip_epoch=lo - 3 * 86400)
         lines, log_calls = self._escapes_with_git_child(repo, dl.fmt_utc(hi), {})
         self.assertEqual(len(self._date_args(log_calls[0])), 1, log_calls)
         self.assertIn("reverts=1", lines[0], lines)
 
-    def test_a_git_without_since_as_filter_is_retried_without_a_git_date(self):
+    def test_a_git_without_since_as_filter_falls_back_to_the_pruning_since_and_says_so(self):
         lo = int(dl.parse_utc("2026-12-01T01:00:00Z"))
         repo = self._revert_repo("repo-old-git", [lo + 3600])
         lines, log_calls = self._escapes_with_git_child(repo, dl.fmt_utc(lo + 7 * 86400), {}, reject_since_as_filter=True)
-        self.assertEqual([len(self._date_args(c)) for c in log_calls], [1, 0], log_calls)
+        self.assertEqual([self._date_args(c) for c in log_calls],
+                         [["--since-as-filter=%d" % (lo - 86400)], ["--since=%d" % (lo - 86400)]], log_calls)
         self.assertIn("reverts=1", lines[0], lines)
+        self.assertEqual(len([ln for ln in lines if "lacks --since-as-filter" in ln]), 1, lines)
         self.assertFalse([ln for ln in lines if "unreadable git" in ln], lines)
+
+    def _git_budget_run(self, d1, code1, d2, code2, cutoff_in_range=True):
+        """_git_reverts against a fake clock and a fake git: attempt k lasts dk seconds and exits codek (a run that
+        would outlast its timeout raises TimeoutExpired after consuming the timeout). Returns (elapsed, timeouts, notes)."""
+        clock = [1000.0]
+        timeouts, notes = [], []
+        script = [(d1, code1), (d2, code2)]
+
+        def run(cmd, *a, **kw):
+            timeouts.append(kw["timeout"])
+            d, code = script[len(timeouts) - 1]
+            if d > kw["timeout"]:
+                clock[0] += kw["timeout"]
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            clock[0] += d
+            return subprocess.CompletedProcess(cmd, code, "", "")
+        lo = dl.parse_utc("2026-12-01T01:00:00Z") if cutoff_in_range else 1.0
+        with mock.patch.object(dl, "_monotonic", lambda: clock[0], create=True), \
+                mock.patch.object(dl.subprocess, "run", run):
+            dl._git_reverts("repo", lo, lo + 7 * 86400, notes)
+        return clock[0] - 1000.0, timeouts, notes
+
+    def test_the_git_scan_budget_is_one_shared_30_seconds_swept_over_both_attempts_and_exit_codes(self):
+        # TIMING SWEEP: the filtered walk lasting 0..40 s (step 1, plus both sides of its 20 s cap) x the exit code it
+        # ends with x the pruned retry lasting 0..31 s x its exit code. No sleeps: a fake clock.
+        d1s = sorted(set(list(range(0, 41)) + [19.999, 20.0, 20.001, 29.999, 30.001]))
+        d2s = [0, 5, 9.999, 10.0, 10.001, 20, 29, 30, 31]
+        points = 0
+        for d1 in d1s:
+            for code1 in (0, 128, 129):
+                for d2 in d2s:
+                    for code2 in (0, 128):
+                        elapsed, timeouts, notes = self._git_budget_run(d1, code1, d2, code2)
+                        points += 1
+                        where = (d1, code1, d2, code2, timeouts, notes)
+                        self.assertLessEqual(elapsed, dl.GIT_TIMEOUT_S + 1e-9, where)
+                        consumed_by_first = min(d1, timeouts[0])
+                        self.assertTrue(0 < timeouts[0] <= dl.GIT_TIMEOUT_S, where)
+                        if len(timeouts) == 2:  # the retry may only spend what the first attempt left
+                            self.assertTrue(0 < timeouts[1] <= dl.GIT_TIMEOUT_S - consumed_by_first + 1e-9, where)
+                        timed_out = d1 > timeouts[0]
+                        retry_expected = timed_out or (code1 == 129)
+                        self.assertEqual(len(timeouts), 2 if retry_expected else 1, where)  # 128 never retries
+        self.assertEqual(points, len(d1s) * 3 * len(d2s) * 2)
+
+    def test_the_git_scan_without_an_epoch_range_cutoff_makes_one_attempt_with_the_whole_budget(self):
+        elapsed, timeouts, notes = self._git_budget_run(25, 0, 0, 0, cutoff_in_range=False)
+        self.assertEqual(timeouts, [dl.GIT_TIMEOUT_S], timeouts)
+        self.assertEqual((elapsed, notes), (25.0, []))
+
+    def test_a_git_failure_exit_is_reported_once_and_never_retried(self):
+        _elapsed, timeouts, notes = self._git_budget_run(1, 128, 1, 0)
+        self.assertEqual(len(timeouts), 1, timeouts)
+        self.assertEqual(notes, ["ESCAPE unreadable git exit=128"], notes)
+
+    def test_a_timed_out_filtered_walk_falls_back_with_the_remaining_budget_and_says_so(self):
+        elapsed, timeouts, notes = self._git_budget_run(40, 0, 3, 0)
+        self.assertEqual(timeouts, [20.0, 10.0], timeouts)
+        self.assertEqual(elapsed, 23.0)
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("filtered walk timed out", notes[0])
+        _elapsed, _timeouts, notes = self._git_budget_run(40, 0, 40, 0)
+        self.assertEqual(notes[-1], "ESCAPE unreadable git TimeoutExpired", notes)
 
     def test_replay_on_a_utc_minus_6_host_after_18_local_finds_a_revert_between_lo_and_the_local_opening(self):
         # lo = 01:00Z; the child's wall clock reads 21:00 local (CST6) = 03:00Z, so a bare date resolves to
