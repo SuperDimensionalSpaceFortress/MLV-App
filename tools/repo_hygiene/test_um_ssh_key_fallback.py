@@ -707,10 +707,12 @@ class UmSshKeyFallbackTests(unittest.TestCase):
                     self.assertFalse((self.tmp / "receiptA.json").exists(), text)
                     self.assertFalse((self.tmp / "receipt.json").exists(), text)
 
-    def _file_uri_local_paths(self, spellings, shell=None):
+    def _file_uri_local_paths(self, spellings, shell=None, culture=None):
         """Feed each spelling to the script's own ConvertTo-UmSshFileUri (extracted by AST, so the real function
-        runs, not a copy) and return the System.Uri LocalPath of each result, or 'THROW'."""
-        inner = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('%s', [ref]$null, [ref]$null); "
+        runs, not a copy) and return the System.Uri LocalPath of each result, or 'THROW'. With culture, the
+        conversion runs under that CurrentCulture (r5 pass on f88cd18d A3: tr-TR)."""
+        inner = (("[System.Globalization.CultureInfo]::CurrentCulture = '%s'; " % culture if culture else "") +
+                 "$ast = [System.Management.Automation.Language.Parser]::ParseFile('%s', [ref]$null, [ref]$null); "
                  "$fn = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'ConvertTo-UmSshFileUri' }, $true); "
                  ". ([scriptblock]::Create($fn.Extent.Text)); "
                  "foreach ($p in ($env:UM_H6_PATHS -split '\\|')) { try { ([Uri](ConvertTo-UmSshFileUri $p)).LocalPath } catch { 'THROW' } }") % (
@@ -1109,6 +1111,134 @@ class UmSshKeyFallbackTests(unittest.TestCase):
             got = self._file_uri_local_paths(spellings, shell=shell)
             bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if have != want]
             self.assertEqual(bad[:10], [], "%s: %d of %d spellings disagree with the oracle" % (label, len(bad), len(spellings)))
+
+    def test_R7_a_control_character_in_a_receipt_path_is_refused_never_dropped(self):
+        """Adversary pass on f88cd18d A1: in '^//[?.]/(.*)$' the '$' matches before a final LF and '.' stops at it, so
+        '\\\\?\\C:\\x\\receipt.json' + LF lost the LF and named the plain receipt.json, another file. Win32 file names
+        cannot hold U+0001-U+001F, so such a path names no file and is refused. Differential over generated spellings
+        (every prefix, every control character, at the end, in a segment and after the root) against an exact
+        oracle: THROW iff the spelling holds a character in U+0001-U+001F; otherwise the plain-path LocalPath."""
+        import random
+        rnd = random.Random(20261206)
+        controls = [chr(c) for c in range(1, 32)]
+        spellings, expected = [], []
+        for i in range(160):
+            segs = [rnd.choice(["a", "b.json", "x y"]) for _ in range(rnd.randint(1, 3))]
+            if rnd.random() < 0.5:
+                prefix = rnd.choice(["", "\\\\?\\", "\\\\.\\", "//?/", "//./"])
+                root = "C:\\"
+                want_root = "C:\\"
+            else:
+                prefix = rnd.choice(["\\\\", "\\\\?\\UNC\\", "\\\\.\\UNC\\"])
+                root = "srv\\share\\"
+                want_root = "\\\\srv\\share\\"
+            body = "\\".join(segs) + "\\r.json"
+            inject = i % 4 != 3   # every fourth spelling is a control with no control character
+            if inject:
+                ch = controls[i % len(controls)]
+                where = rnd.choice(["end", "segment", "root"])
+                if where == "end":
+                    body = body + ch
+                elif where == "segment":
+                    body = body.replace("r.json", "r" + ch + ".json")
+                else:
+                    body = ch + body
+            spellings.append(prefix + root + body)
+            expected.append("THROW" if inject else want_root + body)
+        # The finding's own input, verbatim, and its siblings: CR, TAB and a LF before the file name.
+        for tail in ("\n", "\r", "\t", "\r\n"):
+            spellings.append("\\\\?\\C:\\receipt-fixture\\receipt.json" + tail)
+            expected.append("THROW")
+        self.assertFalse(any("|" in s for s in spellings))
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            got = self._file_uri_local_paths(spellings, shell=shell)
+            bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if have != want]
+            self.assertEqual(bad[:10], [], "%s: %d of %d spellings disagree with the oracle" % (label, len(bad), len(spellings)))
+        # End to end: the plain file must not receive the receipt meant for the name with a LF in it.
+        self._place(self.explicit_key)
+        receipt = self.tmp / "um-r7-lf.json"
+        inner = ("& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath ('%s' + [char]10); "
+                 "exit $LASTEXITCODE") % (
+            str(self.script).replace("'", "''"), str(self._hung_ssh()).replace("'", "''"),
+            str(self.explicit_key).replace("'", "''"), ("\\\\?\\" + str(receipt)).replace("'", "''"))
+        rc, out, text, _ = self._run_inner(inner)
+        self.assertEqual(rc, 124, text)
+        self.assertIn("timeout receipt not written", text)
+        self.assertFalse(receipt.exists(), "the LF was dropped and the receipt landed in the plain file\n" + text)
+
+    def test_R7_an_extended_path_with_a_forward_slash_anywhere_is_refused(self):
+        """Adversary pass on f88cd18d A2: the '\\\\?\\' guard needed a backslash after 'C:' or 'UNC', so
+        '\\\\?\\C:/x/sub/../r.json' fell to the normalizing device route and was folded to 'C:\\x\\r.json'. Under the
+        exact '\\\\?\\' prefix Win32 does not normalize: '/' is a literal character there and the spelling names no
+        ordinary file. Differential: the exact prefix with each separator after it drawn from '\\' and '/' (dot
+        segments included) against an exact oracle: THROW iff a '/' follows the prefix or a segment is '', '.' or
+        '..'; the '\\\\.\\' prefix with the same separators normalizes and is converted (control)."""
+        import random
+        rnd = random.Random(20261207)
+        spellings, expected = [], []
+        for _ in range(200):
+            segs = [rnd.choice(["a", "sub", "..", ".", "n.json"]) for _ in range(rnd.randint(0, 3))]
+            unc = rnd.random() < 0.5
+            parts = (["UNC", "srv", "share"] if unc else ["C:"]) + segs + ["r.json"]
+            seps = [rnd.choice(["\\", "\\", "/"]) for _ in range(len(parts) - 1)]
+            tail = parts[0] + "".join(sep + p for sep, p in zip(seps, parts[1:]))
+            root = "\\\\srv\\share\\" if unc else "C:\\"
+            ext_bad = "/" in seps or any(s in ("", ".", "..") for s in segs)
+            spellings.append("\\\\?\\" + tail)
+            expected.append("THROW" if ext_bad else root + "\\".join(segs + ["r.json"]))
+            folded = []
+            for s in segs:
+                if s == ".":
+                    continue
+                if s == "..":
+                    if not folded:
+                        folded = None
+                        break
+                    folded.pop()
+                    continue
+                folded.append(s)
+            spellings.append("\\\\.\\" + tail)
+            expected.append("THROW" if folded is None else root + "\\".join(folded + ["r.json"]))
+        spellings += ["\\\\?\\C:/receipt-fixture/sub/../receipt.json",
+                      "\\\\?\\UNC/localhost/C$/receipt-fixture/sub/../receipt.json",
+                      "\\\\?\\C:/receipt.json", "\\\\?\\UNC/srv\\share\\r.json"]
+        expected += ["THROW"] * 4
+        self.assertFalse(any("|" in s for s in spellings))
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            got = self._file_uri_local_paths(spellings, shell=shell)
+            bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if have != want]
+            self.assertEqual(bad[:10], [], "%s: %d of %d spellings disagree with the oracle" % (label, len(bad), len(spellings)))
+
+    def test_R7_matching_follows_the_filesystem_not_the_callers_culture(self):
+        """Adversary pass on f88cd18d A3: under CurrentCulture tr-TR the case-insensitive -match folds 'I' to the
+        dotless 'i', so 'FILESYSTEM::<key>' was not seen as the FileSystem provider (exit 1, yet Get-Item takes it) and
+        'conin$.json' after '\\\\?\\' was not seen as the CONIN$ device. The reserved-name and dot-segment
+        differentials of R4 and R5 must give the same answers under tr-TR as under the invariant culture."""
+        key = self._place(self.tmp / "um_r7_culture_key")
+        for spelled in ("FILESYSTEM::" + str(key), "MICROSOFT.POWERSHELL.CORE\\FILESYSTEM::" + str(key),
+                        "filesystem::" + str(key)):
+            with self.subTest(case="key " + spelled.split("::")[0]):
+                inner = ("[System.Globalization.CultureInfo]::CurrentCulture = 'tr-TR'; "
+                         "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '%s'; exit $LASTEXITCODE") % (
+                    str(self.script).replace("'", "''"), spelled.replace("'", "''"))
+                rc, out, text, _ = self._run_inner(inner)
+                self.assertEqual((rc, out), (0, str(key)), text)
+        names = ["conin$", "CONIN$", "Conin$", "conout$", "lpt1", "LPT1", "com1", "nul", "con", "aux", "prn",
+                 "console", "linux", "ifile", "IFILE", "coninx"]
+        reserved = {"CONIN$", "CONOUT$", "LPT1", "COM1", "NUL", "CON", "AUX", "PRN"}
+        spellings = ["\\\\?\\C:\\receipt-fixture\\" + n + ".json" for n in names]
+        expected = ["THROW" if n.upper() in reserved else "C:\\receipt-fixture\\" + n + ".json" for n in names]
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            for culture in ("tr-TR", "az-Latn-AZ"):
+                got = self._file_uri_local_paths(spellings, shell=shell, culture=culture)
+                bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if have != want]
+                self.assertEqual(bad, [], "%s %s: %d of %d disagree" % (label, culture, len(bad), len(spellings)))
 
     def test_R4_a_failed_receipt_write_says_why_instead_of_staying_silent(self):
         """r3 finding: the receipt write's bare catch swallowed every failure, so a missing receipt could not be
