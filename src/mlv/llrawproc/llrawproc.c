@@ -1206,12 +1206,57 @@ static void llrawproc_gpu_recon_fill_backend_info(llrpGpuPlaybackReconBackendInf
              description ? description : "");
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r13 (adversary pass 22 A2 on 864085d3): the app's acquisition of the backend mutex. A
+ * caller that passed its wedge check just before a startup probe got stuck in create (holding this mutex) used to block in
+ * pthread_mutex_lock for good: setting the wedge could not wake it, and the dialog then waited for that render worker with no
+ * deadline. Each slice is now one non-blocking attempt; when the mutex is busy the latched wedge is read, a wedged session
+ * gives up with 0 (no lock taken), and otherwise the waiter pauses before the next slice: a yield for the first
+ * LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES slices (a short hold hands over at once), then Sleep(1) (one timer tick: 1 ms during
+ * Play, which raises the timer resolution, at most ~15.6 ms otherwise). r13 (adversary pass 23 A1 on 9927a2dd): every wait is
+ * relative and monotonic; the earlier pthread_mutex_timedlock slice took an absolute CLOCK_REALTIME deadline, so a wall clock
+ * stepped back after it was read stretched the slice by the step before the wedge was read again. So a waiter leaves at most
+ * one pause after the wedge is set; r16 (pass 28 A2): the slice that wins re-reads the wedge and lets go on it. 1: held. Tests replace one attempt with llrpSetGpuReconLockSliceForTesting
+ * (the slice index in, 0 acquired / non-zero busy back; no pause is taken under it), so the bound is swept without real time. */
+#define LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES 64u
+static int (* volatile g_llrawproc_gpu_recon_lock_slice_for_testing)(unsigned slice) = NULL;
+void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice));
+void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice))
+{
+    g_llrawproc_gpu_recon_lock_slice_for_testing = slice;
+}
+
+static int llrawproc_gpu_recon_lock_slice(unsigned slice)
+{
+    int (* const seam)(unsigned) = g_llrawproc_gpu_recon_lock_slice_for_testing;
+    if(seam) return seam(slice);
+    return pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex);
+}
+
+static int llrawproc_gpu_recon_lock_unless_wedged(void)
+{
+    unsigned slice = 0;
+    for(;;)
+    {
+        if(llrawproc_gpu_recon_lock_slice(slice) == 0) { if(!llrpGpuPlaybackReconWedged()) return 1; pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); return 0; }
+        if(llrpGpuPlaybackReconWedged()) return 0;
+        if(!g_llrawproc_gpu_recon_lock_slice_for_testing)
+        {
+            if(slice < LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES) SwitchToThread();
+            else Sleep(1);
+        }
+        ++slice;
+    }
+}
+
 int llrpGpuPlaybackReconGetBackendInfo(llrpGpuPlaybackReconBackendInfo_t * info);
 int llrpGpuPlaybackReconGetBackendInfo(llrpGpuPlaybackReconBackendInfo_t * info)
 {
     if(!info) return 0;
+    /* r10 adversary A1: a wedged session never waits on the mutex a stuck probe holds (the field log's describe, the
+     * playback summary lines) */
+    if(llrpGpuPlaybackReconWedged()) return llrpGpuPlaybackReconGetBackendInfoWithin(info, 0);
     memset(info, 0, sizeof(*info));
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;   /* r13 (pass 22 A2): wedged while it waited, info zeroed */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     llrawproc_gpu_recon_fill_backend_info(info);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
@@ -1229,7 +1274,7 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
     memset(info, 0, sizeof(*info));
     while(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0)
     {
-        if(GetTickCount64() >= deadline) return 0;
+        if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return 0;   /* r16 (pass 28 A6): never waits on a wedge */
         Sleep(1);
     }
     llrawproc_gpu_recon_drain_deferred_releases_locked();
@@ -1238,7 +1283,39 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
     return 1;
 }
 
-static const char * llrawproc_gpu_recon_backend_dll_path(int prefer_playback_dll)
+#ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+#define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 0x00000100
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+#define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS 0x00001000
+#endif
+
+/* PLAYBACK-BACKEND-SETTING-UI-1 r10 (fable B1 on da7f8727): the default DLL. The loader compares the POINTER below to know
+ * that no explicit path was set, and then loads igpu_recon_cuda.dll from the application directory only. The text is also
+ * the cache key (g->dll_path): r10 adversary A2 on 71e67f52, an explicit MLVAPP_GPU_PLAYBACK_RECON_DLL=igpu_recon_cuda.dll
+ * (loaded through the search path) had the same key as the default, so one reused the other's backend or cached miss.
+ * '<' and '>' cannot appear in a Windows path, so no explicit path can equal this key. */
+static const char g_llrawproc_gpu_recon_default_dll[] = "<application directory>\\igpu_recon_cuda.dll";
+
+/* r10 adversary A1 on 71e67f52: a startup probe that timed out may hold g_llrawproc_gpu_recon_backend_mutex for good (a
+ * driver stuck in create). PlaybackBackend marks the session wedged then, and the entry points the window's thread reaches
+ * in a CPU session stop waiting on that mutex: the info read takes it only if free, the availability checks, the preload
+ * and the GL reset answer "no backend" at once. r11 (adversary A1 on 115f56f4): latched for the session (a late return no
+ * longer clears it), so a backend a late create makes is never used under the session's CPU label. */
+static volatile LONG g_llrawproc_gpu_recon_wedged = 0; static volatile LONG g_llrawproc_gpu_recon_default_absence_pinned = 0;   /* r19 (4dd9315f:A1): 1 while the session's label says the default DLL is not installed: the loader refuses it until an install check sees it */ static volatile LONG g_llrawproc_gpu_recon_pinned_off = 0;   /* r19 (6a14e44d:A6): 1 while the session's label says CPU recon for a GPU safe start: every recon DLL is refused, a lifted safe start included, until the session observes CUDA again */
+static MLV_THREAD_LOCAL LONGLONG g_llrawproc_gpu_recon_probe_deadline_qpc = 0;   /* r18 (a3ad0e1d:A1): this probe thread's deadline (QPC ticks), 0 = none */
+void llrpGpuPlaybackReconSetWedged(int wedged)
+{
+    InterlockedExchange(&g_llrawproc_gpu_recon_wedged, wedged ? 1 : 0);
+}
+void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long sampled_qpc, long long remaining_us) { LARGE_INTEGER freq; g_llrawproc_gpu_recon_probe_deadline_qpc = 0; if(QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) g_llrawproc_gpu_recon_probe_deadline_qpc = (LONGLONG)sampled_qpc + (LONGLONG)((double)remaining_us * (double)freq.QuadPart / 1000000.0); }   /* r18 (a3ad0e1d:A1; 6a14e44d:A1): what was left when the caller measured it, from a clock sampled BEFORE that measure, so a pause can only bring the deadline earlier */
+int llrpGpuPlaybackReconWedged(void)
+{
+    LARGE_INTEGER now; return InterlockedCompareExchange(&g_llrawproc_gpu_recon_wedged, 0, 0) != 0 || (g_llrawproc_gpu_recon_probe_deadline_qpc != 0 && QueryPerformanceCounter(&now) && now.QuadPart >= g_llrawproc_gpu_recon_probe_deadline_qpc);   /* r18 (a3ad0e1d:A1): past this probe thread's own deadline, every loader stage refuses as if wedged */
+}
+long long llrpGpuPlaybackReconProbeClockNow(void) { LARGE_INTEGER now; return QueryPerformanceCounter(&now) ? (long long)now.QuadPart : 0; }   /* r18 (6a14e44d:A1): the loader's clock, sampled by the probe worker before it measures what is left */
+/* The user's explicit DLL path, or NULL when none is set. */
+static const char * llrawproc_gpu_recon_backend_dll_env(int prefer_playback_dll)
 {
     const char * dll_path = NULL;
 
@@ -1254,7 +1331,59 @@ static const char * llrawproc_gpu_recon_backend_dll_path(int prefer_playback_dll
         if(!dll_path || !*dll_path) dll_path = getenv("MLVAPP_GPU_RECON_DLL");
     }
 
-    return (dll_path && *dll_path) ? dll_path : "igpu_recon_cuda.dll";
+    return (dll_path && *dll_path && strcmp(dll_path, g_llrawproc_gpu_recon_default_dll) != 0) ? dll_path : NULL;   /* r17 (62bcf2f0:A3): the default's own key text names the default, never a second explicit entry under that key */
+}
+
+static const char * llrawproc_gpu_recon_backend_dll_path(int prefer_playback_dll)
+{
+    const char * dll_path = llrawproc_gpu_recon_backend_dll_env(prefer_playback_dll);
+    return dll_path ? dll_path : g_llrawproc_gpu_recon_default_dll;
+}
+
+/* PLAYBACK-BACKEND-SETTING-UI-1 r11 (adversary A4 on 115f56f4): what GetFileAttributesW said about the application
+ * directory's DLL. Only an observed absence (file or path not found) or a directory is "not there"; any other failure
+ * (access denied, a sharing violation, a network error) may hide a real DLL, so it reads as there and the loader tries the
+ * absolute path itself, whose failure is then reported as a failed load, not as "not installed". */
+static int llrawproc_gpu_recon_dll_attributes_present(DWORD attributes, DWORD last_error)
+{
+    if(attributes != INVALID_FILE_ATTRIBUTES) return (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    return last_error != ERROR_FILE_NOT_FOUND && last_error != ERROR_PATH_NOT_FOUND;
+}
+
+/* Test-only: the decision above for a given attributes word and GetLastError() value. */
+int llrpGpuReconDllAttributesPresentForTesting(unsigned long attributes, unsigned long last_error);
+int llrpGpuReconDllAttributesPresentForTesting(unsigned long attributes, unsigned long last_error)
+{
+    return llrawproc_gpu_recon_dll_attributes_present((DWORD)attributes, (DWORD)last_error);
+}
+
+/* r10 (fable B1): <application dir>\igpu_recon_cuda.dll, the directory of the running executable, into out (capacity in
+ * wide characters). 1 when that file is there (r11: or cannot be ruled out, see above); 0 when it is not; r11 (adversary A5
+ * on 73f48105): -1 when the path cannot be formed (GetModuleFileNameW failed or truncated, or the name does not fit), which
+ * is no observed absence either. The loader loads only on 1 (fail closed: nothing is loaded on 0 or -1). A file check only.
+ * A bare-name LoadLibrary searched the working directory and PATH as well, so a DLL of that name planted there was loaded
+ * and its DllMain run on every default start of a release that ships none. */
+static int llrawproc_gpu_recon_app_dir_dll_present(wchar_t * out, DWORD cap)
+{
+    static const wchar_t name[] = L"igpu_recon_cuda.dll";
+    const DWORD name_chars = (DWORD)(sizeof(name) / sizeof(name[0]));   /* with the terminating NUL */
+    DWORD n;
+    DWORD dir_end = 0;
+    DWORD i;
+    DWORD attributes;
+
+    if(!out || cap == 0) return -1;
+    n = GetModuleFileNameW(NULL, out, cap);
+    if(n == 0 || n >= cap) return -1;                                   /* failed or truncated: unknown */
+    for(i = 0; i < n; ++i)
+    {
+        if(out[i] == L'\\' || out[i] == L'/') dir_end = i + 1;
+    }
+    if(dir_end == 0 || dir_end + name_chars > cap) return -1;
+    memcpy(out + dir_end, name, sizeof(name));
+    attributes = GetFileAttributesW(out);
+    return llrawproc_gpu_recon_dll_attributes_present(attributes,
+                                                      attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0);
 }
 
 static const char * llrawproc_gpu_recon_backend_name(int prefer_playback_dll)
@@ -2514,7 +2643,7 @@ int llrpResetGpuExportBackendForTesting(void);
 int llrpResetGpuExportBackendForTesting(void)
 {
     llrawproc_gpu_export_backend_release(&g_llrawproc_gpu_export_backend);
-    g_llrawproc_fake_gpu_backend_installed = 0;
+    g_llrawproc_fake_gpu_backend_installed = 0; InterlockedExchange(&g_llrawproc_gpu_recon_default_absence_pinned, 0); InterlockedExchange(&g_llrawproc_gpu_recon_pinned_off, 0);   /* r19 (4dd9315f:A1, 6a14e44d:A6) */
     llrawproc_gpu_export_reset_last_run_state();
     return 1;
 }
@@ -2543,13 +2672,50 @@ static FARPROC llrawproc_gpu_export_resolve(HMODULE dll, const char * name)
     return proc;
 }
 
-static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
+/* PLAYBACK-BACKEND-SETTING-UI-1 r2 test-only: stands in for LoadLibrary and the DLL's igpu_recon_create
+ * (device detection) while the backend name still comes from the real resolution below. NULL in the app. */
+typedef void * (*llrawproc_gpu_create_for_testing_fn)(const char * backend_name);
+static llrawproc_gpu_create_for_testing_fn g_llrawproc_gpu_create_for_testing = NULL;
+static volatile LONG g_llrawproc_gpu_recon_install_seen = 0;   /* r18 (383db220:A2): 1 when the latest install check saw the default DLL */
+int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name));
+int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name))
+{
+    g_llrawproc_gpu_create_for_testing = create;
+    return 1;
+}
+static int llrawproc_gpu_recon_note_install_check(int present) { InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, present == 1 ? 1 : 0); return present; }   /* r19: the default-absence pin is NOT lifted here (a render worker could load between this check and the label) */ void llrpGpuPlaybackReconPinDefaultAbsence(int pinned) { InterlockedExchange(&g_llrawproc_gpu_recon_default_absence_pinned, pinned ? 1 : 0); } int llrpGpuPlaybackReconDefaultAbsencePinned(void) { return InterlockedCompareExchange(&g_llrawproc_gpu_recon_default_absence_pinned, 0, 0) != 0; }   /* r19 (4dd9315f:A1): see llrawproc.h */ void llrpGpuPlaybackReconPinOff(int pinned) { InterlockedExchange(&g_llrawproc_gpu_recon_pinned_off, pinned ? 1 : 0); } int llrpGpuPlaybackReconPinnedOff(void) { return InterlockedCompareExchange(&g_llrawproc_gpu_recon_pinned_off, 0, 0) != 0; }   /* r19 (6a14e44d:A6): see llrawproc.h */
+/* r10 (fable B1): see llrawproc.h. The two test seams stand in for an installed DLL, as they do in the loader. r18 (383db220:A2): each answer is noted for the loader's cached default miss (llrawproc_gpu_export_backend_available_named). */
+int llrpGpuPlaybackReconBackendInstalled(void)
+{
+    wchar_t app_dll[4096];
+    if(g_llrawproc_fake_gpu_backend_installed || g_llrawproc_gpu_create_for_testing) return llrawproc_gpu_recon_note_install_check(1);
+    if(llrawproc_gpu_recon_backend_dll_env(1)) return -1;
+    return llrawproc_gpu_recon_note_install_check(llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)(sizeof(app_dll) / sizeof(app_dll[0]))));
+}
+
+/* r11 test-only (adversary A5 on 73f48105): the application-directory check with a buffer of cap wide characters, so a
+ * path that does not fit (GetModuleFileNameW truncates) is exercised: 1 there, 0 observed absent, -1 cannot be formed. */
+int llrpGpuReconAppDirDllPresentWithCapacityForTesting(unsigned long cap);
+int llrpGpuReconAppDirDllPresentWithCapacityForTesting(unsigned long cap)
+{
+    wchar_t app_dll[4096];
+    if(cap > (unsigned long)(sizeof(app_dll) / sizeof(app_dll[0]))) cap = (unsigned long)(sizeof(app_dll) / sizeof(app_dll[0]));
+    return llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)cap);
+}
+
+/* backend_name_override: NULL resolves the name from the environment (llrawproc_gpu_recon_backend_name). */
+static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, const char * backend_name_override)
 {
     llrawprocGpuExportBackend_t * g = &g_llrawproc_gpu_export_backend;
     const char * dll_path;
     const char * backend_name;
 
     (void)prefer_playback_dll;
+    /* PLAYBACK-BACKEND-SETTING-UI-1 r11 (adversary A2 on 73f48105): read again under the backend mutex, which every caller
+     * holds here. A caller that passed its check before the lock and waited there while a startup probe held it sees the
+     * session wedged once it gets the lock (the wedge is latched), and takes its no-backend refusal instead of the backend a
+     * late create left behind. */
+    if(llrpGpuPlaybackReconWedged()) return 0;
     if(g_llrawproc_fake_gpu_backend_installed)
     {
         /* llrpInstallFakeGpuPlaybackReconBackendForTesting() already
@@ -2560,7 +2726,8 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     }
 
     dll_path = llrawproc_gpu_recon_backend_dll_path(prefer_playback_dll);
-    backend_name = llrawproc_gpu_recon_backend_name(prefer_playback_dll);
+    backend_name = backend_name_override ? backend_name_override
+                                         : llrawproc_gpu_recon_backend_name(prefer_playback_dll); if(g_llrawproc_gpu_recon_probe_deadline_qpc == 0 && (llrpGpuPlaybackReconPinnedOff() || (dll_path == g_llrawproc_gpu_recon_default_dll && llrpGpuPlaybackReconDefaultAbsencePinned()))) return 0;   /* r19 (4dd9315f:A1, 6a14e44d:A6): a DLL the session labelled "not installed" or "GPU safe start" runs no CUDA recon under that label; only the session's own probe (the one thread with a probe deadline) loads past the pin, and the session lifts it from that probe's answer */
 
     if(g->backend)
     {
@@ -2570,21 +2737,63 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     }
     if(g->unavailable)
     {
-        if(strcmp(g->dll_path, dll_path) == 0
-        && strcmp(g->backend_name, backend_name) == 0) return 0;
+        if(strcmp(g->dll_path, dll_path) == 0   /* r18 (383db220:A2): a default miss is kept until an install check sees the DLL (the preset turned on after it was added) */
+        && strcmp(g->backend_name, backend_name) == 0 && !(dll_path == g_llrawproc_gpu_recon_default_dll && InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, 0))) return 0;
         llrawproc_gpu_export_backend_release(g);
     }
 
-    g->attempted = 1;
+    g->attempted = 1; InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, 0);   /* r18 (383db220:A2): this attempt is the re-observation */
     snprintf(g->backend_name, sizeof(g->backend_name), "%s", backend_name);
     snprintf(g->dll_path, sizeof(g->dll_path), "%s", dll_path);
 
-    g->dll = LoadLibraryA(dll_path);
+    if(g_llrawproc_gpu_create_for_testing)
+    {
+        /* the in-process fake's function table with the test's create: no DLL, the real name */
+        snprintf(g->dll_resolved_path, sizeof(g->dll_resolved_path), "%s", "<create-for-testing>");
+        g->abi_version = llrawproc_fake_gpu_backend_abi_version;
+        g->describe = llrawproc_fake_gpu_backend_describe;
+        g->set_clip = llrawproc_fake_gpu_backend_set_clip;
+        g->set_luts = llrawproc_fake_gpu_backend_set_luts;
+        g->run = llrawproc_fake_gpu_backend_run;
+        g->last_timing = llrawproc_fake_gpu_backend_last_timing;
+        g->destroy = llrawproc_fake_gpu_backend_destroy;
+        g->backend = (igpu_recon_backend *)g_llrawproc_gpu_create_for_testing(backend_name); if(g->backend && llrpGpuPlaybackReconWedged()) { g->backend = NULL; g->unavailable = 1; return 0; }   /* r19 (6a14e44d:A3): as the DLL route below: a late create is never used */
+        if(!g->backend)
+        {
+            llrawproc_gpu_export_backend_create_failed(g, dll_path, backend_name);
+            return 0;
+        }
+        g->clip_configured = 0;
+        g->luts_configured = 0;
+        g->notch_configured = 0;
+        return 1;
+    }
+
+    if(dll_path == g_llrawproc_gpu_recon_default_dll)
+    {
+        /* r10 (fable B1 on da7f8727): no explicit path, so ONLY <application dir>\igpu_recon_cuda.dll, by its absolute
+         * path. Absent there: unavailable at once, with no search at all. Present: its own dependencies resolve from its
+         * directory and the default safe directories (application directory, System32), never the working directory or
+         * PATH. */
+        wchar_t app_dll[4096];
+        /* r11 (adversary A5 on 73f48105): only 1 loads; -1 (the path could not be formed) never loads a partial path */
+        if(llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)(sizeof(app_dll) / sizeof(app_dll[0]))) != 1)
+        {
+            llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);
+            return 0;
+        }
+        if(llrpGpuPlaybackReconWedged()) { return 0; } g->dll = LoadLibraryExW(app_dll, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
+    else
+    {
+        /* MLVAPP_GPU_PLAYBACK_RECON_DLL / _RECON_DLL / _EXPORT_DLL: the user's own choice, searched as Windows searches it */
+        if(llrpGpuPlaybackReconWedged()) { return 0; } g->dll = LoadLibraryA(dll_path);   /* r16 (aa73021f:A2): the wedge again, after the metadata read */
+    }
     if(!g->dll)
     {
         llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);
         return 0;
-    }
+    } if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_release(g); return 0; /* r19 (6a14e44d:A3): a load that returned after the deadline resolves no export and calls no DLL function */ }
     if(!GetModuleFileNameA(g->dll, g->dll_resolved_path, sizeof(g->dll_resolved_path)))
     {
         snprintf(g->dll_resolved_path,
@@ -2681,7 +2890,7 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     {
         union { FARPROC raw; llrawproc_gpu_cuda_error_pending_word_fn typed; } resolved;
         resolved.raw = GetProcAddress(g->dll, "igpu_recon_cuda_error_pending_word");
-        if(resolved.typed && g->drain_cuda_errors)
+        if(resolved.typed && g->drain_cuda_errors && !llrpGpuPlaybackReconWedged())   /* r19 (6a14e44d:A3): no pending-word callback after the deadline */
         {
             g->cuda_error_pending[IGPU_CUDA_ERROR_CHANNEL_RENDER] =
                 resolved.typed(IGPU_CUDA_ERROR_CHANNEL_RENDER);
@@ -2698,8 +2907,8 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
         llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);
         return 0;
     }
-
-    g->backend = g->create(backend_name);
+    if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_release(g); return 0; }   /* r16 (aa73021f:A2): no fresh create after the wedge */
+    g->backend = g->create(backend_name); if(g->backend && llrpGpuPlaybackReconWedged()) { g->backend = NULL; g->dll = NULL; g->unavailable = 1; return 0; }   /* r19 (6a14e44d:A3): a create that returned after the deadline gets no ABI call, no destroy and no unload (each runs DLL code): the backend and its module are left as a stuck driver leaves them, never used */
     if(!g->backend || g->abi_version(g->backend) != IGPU_RECON_ABI_VERSION)
     {
         llrawproc_gpu_export_backend_create_failed(g, dll_path, backend_name);
@@ -2713,25 +2922,21 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     return 1;
 }
 
-static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll)
+static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
 {
-    int available = 0;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
-    llrawproc_gpu_recon_drain_deferred_releases_locked();
-    /* GPU-DEVICE-LOSS-SELF-HEAL-1 r6: the check can create the backend (a CUDA
-     * call), so a suppressed session reads it as unavailable, under the lock. */
-    if(!llrpGpuCudaSuppressed())
-        available = llrawproc_gpu_export_backend_available(prefer_playback_dll);
-    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
-    return available;
+    return llrawproc_gpu_export_backend_available_named(prefer_playback_dll, NULL);
 }
+
+/* Defined after the stage-telemetry leftovers helpers (PLAYBACK-BACKEND-SETTING-UI-1 r3): it captures, scans and emits. */
+static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll, const char * backend_name);
 
 /* DUALISO-GPU-AMAZE-RECON-CUDA-1: the export backend resolved igpu_recon_set_amaze_frame. Resolved by
  * name, outside the required ABI-v2 set: an older DLL lacks it, and AMaZE then stays on the CPU. */
 static int llrawproc_gpu_export_amaze_symbol_present(void)
 {
     int present = 0;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(llrpGpuPlaybackReconWedged()) return 0;   /* r10 adversary A1 */
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;   /* r13 (pass 22 A2): wedged while it waited */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(!llrpGpuCudaSuppressed() && llrawproc_gpu_export_backend_available(0))
         present = g_llrawproc_gpu_export_backend.set_amaze_frame != NULL;
@@ -2744,7 +2949,20 @@ static int llrawproc_gpu_export_amaze_symbol_present(void)
 int llrpGpuPlaybackReconPreloadBackend(double * load_ms)
 {
     const double start_s = mlv_stage_timing_now();
-    const int available = llrawproc_gpu_recon_backend_available_guarded(1);
+    const int available = llrawproc_gpu_recon_backend_available_guarded(1, NULL);
+    if(load_ms) *load_ms = (mlv_stage_timing_now() - start_s) * 1000.0;
+    return available;
+}
+
+/* PLAYBACK-BACKEND-SETTING-UI-1 r2 (adversary A1, key3 H6 on d1312e56): the startup probe names its backend instead of
+ * reading MLVAPP_GPU_PLAYBACK_RECON_BACKEND / _RECON_BACKEND / _EXPORT_BACKEND, so an inherited value cannot make it
+ * examine a backend other than the one the applied bundle pins. Same DLL path and loader as the preload above. */
+int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms)
+{
+    const double start_s = mlv_stage_timing_now();
+    const int available = (backend_name && *backend_name)
+        ? llrawproc_gpu_recon_backend_available_guarded(1, backend_name)
+        : 0;
     if(load_ms) *load_ms = (mlv_stage_timing_now() - start_s) * 1000.0;
     return available;
 }
@@ -2928,6 +3146,33 @@ static void llrawproc_gpu_stage_telemetry_keep_released(llrawprocGpuExportBacken
     }
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r3 test-only: notes `code` on a released-notes channel, as a create that failed on a
+ * device would leave it. Called from a create-for-testing callback, which runs under the backend mutex. channel -1
+ * frees and empties both channels. */
+int llrpNoteReleasedCudaErrorForTesting(int channel, int code);
+int llrpNoteReleasedCudaErrorForTesting(int channel, int code)
+{
+    llrawprocGpuCudaNotes_t one;
+    if(channel == -1)
+    {
+        for(channel = 0; channel < 2; ++channel)
+        {
+            free(g_llrawproc_gpu_released_notes[channel].notes);
+            memset(&g_llrawproc_gpu_released_notes[channel], 0, sizeof(g_llrawproc_gpu_released_notes[channel]));
+        }
+        return 1;
+    }
+    if(channel < 0 || channel > 1) return 0;
+    memset(&one, 0, sizeof(one));
+    one.notes = (igpu_cuda_error_t *)calloc(1, sizeof(*one.notes));
+    if(!one.notes) return 0;
+    one.notes[0].code = code;
+    snprintf(one.notes[0].site, sizeof(one.notes[0].site), "%s", "create:device_count");
+    one.count = 1;
+    llrawproc_gpu_cuda_notes_append(&g_llrawproc_gpu_released_notes[channel], &one);
+    return 1;
+}
+
 /* r5: at the entry of a captured call (sink installed). Codes still pending on
  * the call's channel were noted by a call nothing captured (GL copy, GL reset,
  * a retain after a successful run, ...): they are taken now, so they are
@@ -3046,6 +3291,64 @@ static int llrawproc_gpu_stage_telemetry_emit_leftovers(llrpGpuStageTelemetrySin
     return emitted;
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r3 (adversary A1, both passes): a refused availability check (create failed, or the DLL
+ * lacks a symbol) has released the backend, so the codes its create noted (create:device_count, ...) sit in the released
+ * notes. Take them under the backend mutex; the caller scans them for a device loss as its last statement before the
+ * unlock, and hands them to the sink after it, so the breaker hears of the loss now, not at the next terminal drain. */
+static void llrawproc_gpu_stage_telemetry_take_refused(llrawprocGpuStageTelemetryEvent_t ev[2])
+{
+    int channel;
+    memset(ev, 0, 2 * sizeof(*ev));
+    for(channel = 0; channel < 2; ++channel)
+    {
+        if(g_llrawproc_gpu_released_notes[channel].count != 0
+         || g_llrawproc_gpu_released_notes[channel].dropped != 0)
+            llrawproc_gpu_stage_telemetry_take_released(channel, &ev[channel].orphans);
+    }
+}
+
+/* After the unlock: emitted as orphans, or freed when no sink is installed. */
+static void llrawproc_gpu_stage_telemetry_emit_refused(llrpGpuStageTelemetrySink_t sink,
+                                                       llrawprocGpuStageTelemetryEvent_t ev[2])
+{
+    if(sink)
+    {
+        llrawproc_gpu_stage_telemetry_emit_leftovers(sink, ev);
+        return;
+    }
+    free(ev[0].orphans.notes);
+    free(ev[1].orphans.notes);
+}
+
+/* backend_name: NULL resolves the name from the environment. PLAYBACK-BACKEND-SETTING-UI-1 r3: the name is a parameter
+ * of this one body, not a second unlocking body. It captures (a refused check's released notes), scans them just before
+ * the unlock and emits after it, so the device-loss guard discovers it as a capturing section
+ * (GpuDeviceLossBreaker.EveryCapturingUnlockSuppressesOnADeviceLossBeforeReleasing). */
+static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll, const char * backend_name)
+{
+    int available = 0;
+    const llrpGpuStageTelemetrySink_t sink = g_llrawproc_gpu_stage_telemetry_sink;
+    llrawprocGpuStageTelemetryEvent_t refused[2];
+    memset(refused, 0, sizeof(refused));
+    /* r10 adversary A1: a wedged session (a startup probe stuck holding the mutex) has no backend: no wait */
+    if(llrpGpuPlaybackReconWedged()) return 0;
+    /* r13 (adversary pass 22 A2 on 864085d3): a render worker that passed the check above and then met a probe stuck in
+     * create no longer waits here for good: wedged while it waits, it refuses (the dialog's wait for render idle ends). */
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;
+    llrawproc_gpu_recon_drain_deferred_releases_locked();
+    /* GPU-DEVICE-LOSS-SELF-HEAL-1 r6: the check can create the backend (a CUDA
+     * call), so a suppressed session reads it as unavailable, under the lock. */
+    if(!llrpGpuCudaSuppressed())
+    {
+        available = llrawproc_gpu_export_backend_available_named(prefer_playback_dll, backend_name);
+        if(!available) llrawproc_gpu_stage_telemetry_take_refused(refused);
+    }
+    llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);
+    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_stage_telemetry_emit_refused(sink, refused);
+    return available;
+}
+
 int llrpGpuPlaybackReconDrainCudaErrorsAtTeardown(int wait_ms);
 int llrpGpuPlaybackReconDrainCudaErrorsAtTeardown(int wait_ms)
 {
@@ -3057,7 +3360,7 @@ int llrpGpuPlaybackReconDrainCudaErrorsAtTeardown(int wait_ms)
     /* Bounded: a backend call stuck past the wait must not hold exit. */
     while(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0)
     {
-        if(GetTickCount64() >= deadline) return -1;
+        if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return -1;   /* r16 (pass 28 A6 sibling) */
         Sleep(1);
     }
     llrawproc_gpu_recon_drain_deferred_releases_locked();
@@ -3090,7 +3393,7 @@ int llrpGpuPlaybackReconPreuploadFrame(uint64_t frame_id,
     int telemetry_entered = 0;
     int telemetry_pending = 0;
     const uint64_t frame_token = llrpGpuPlaybackReconFrameToken(frame_id);
-    if(llrpGpuCudaSuppressed()) return 0;
+    if(llrpGpuCudaSuppressed() || llrpGpuPlaybackReconWedged()) return 0;   /* r17 (adversary 43ca31af:A1): no fresh CUDA upload in a wedged session */
     if(!llrawproc_env_truthy_value(
            getenv("MLVAPP_GPU_PLAYBACK_RECON_ASYNC_H2D"))
      || !raw_input_bayer14
@@ -3128,7 +3431,7 @@ int llrpGpuPlaybackReconPreuploadFrame(uint64_t frame_id,
     /* GPU-DEVICE-LOSS-SELF-HEAL-1 r6: the flag is read again once the lock (or
      * the bypass claim) is held: a loss delivered since the check above stops
      * this upload too. */
-    suppressed = llrpGpuCudaSuppressed();
+    suppressed = llrpGpuCudaSuppressed() || llrpGpuPlaybackReconWedged();   /* r17 (43ca31af:A1): the wedge is read again under the lock or claim */
     if(!suppressed
      && g->backend
      && g->clip_configured
@@ -3346,9 +3649,12 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     frame.playback_preview_scale_factor = state->playback_preview_scale_factor;
     frame.apply_dither = state->apply_dither;
 
+    /* PLAYBACK-BACKEND-SETTING-UI-1 r11 (Grok G4 on ac39795e): a wedged session (a startup probe stuck holding this mutex)
+     * has no backend, as the not-available refusal below answers: no wait. */
+    if(llrpGpuPlaybackReconWedged()) return 0;
     InterlockedIncrement(&g_llrawproc_gpu_recon_lock_arrivals);
     const double split_lock_start_s = mlv_stage_timing_now();
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;   /* r13 (pass 22 A2): wedged while it waited */
     /* r6 (CoS #437, guard under the serializing lock): a caller that passed the
      * check above and then waited here through a loss must not reach CUDA. */
     if(llrpGpuCudaSuppressed())
@@ -3371,8 +3677,15 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(!llrawproc_gpu_export_backend_available(prefer_playback_dll))
     {
+        /* PLAYBACK-BACKEND-SETTING-UI-1 r3 (adversary A1 sibling): the failed create's codes, taken, scanned just before
+         * the unlock and emitted after it (llrawproc_gpu_stage_telemetry_take_refused). */
+        const llrpGpuStageTelemetrySink_t refused_sink = g_llrawproc_gpu_stage_telemetry_sink;
+        llrawprocGpuStageTelemetryEvent_t refused[2];
         llrawproc_gpu_split_book_held_refusal(split_lock_acquired_s);
+        llrawproc_gpu_stage_telemetry_take_refused(refused);
+        llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);
         pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+        llrawproc_gpu_stage_telemetry_emit_refused(refused_sink, refused);
         return 0;
     }
     if(out_kind == IGPU_OUT_DEVICE_BAYER16 && !g->last_device_output)
@@ -3943,7 +4256,8 @@ int llrpGpuPlaybackReconResetGlTextureResources(void)
     int ok = 1;
     llrpGpuStageTelemetrySink_t telemetry_sink = NULL;
     llrawprocGpuStageTelemetryEvent_t leftovers[2];
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(llrpGpuPlaybackReconWedged()) return 0;   /* r10 adversary A1: the GPU window's teardown never waits on a stuck probe */
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;   /* r13 (pass 22 A2): wedged while it waited */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(g->backend && g->reset_gl_texture_resources)
     {
@@ -4445,8 +4759,18 @@ int llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture(unsigned int gl_texture
         return 0;
     }
     if(gl_texture_id == 0) return 0;
+    /* r11 (Grok G4): wedged, there is no backend (the -3 of the no-backend branch below), and no wait on a stuck probe */
+    if(llrpGpuPlaybackReconWedged())
+    {
+        if(rc_out) *rc_out = -3;
+        return 0;
+    }
 
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged())   /* r13 (pass 22 A2): wedged while it waited, the same -3 */
+    {
+        if(rc_out) *rc_out = -3;
+        return 0;
+    }
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     /* r6: read again under the lock (see llrawproc_gpu_recon_run_backend). */
     if(llrpGpuCudaSuppressed())
@@ -4514,7 +4838,10 @@ int llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(uint64_t token)
         /* Ring full: the blocking release below; the token is never dropped. */
     }
 
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    /* r11 (Grok G4): wedged, the release never waits on a stuck probe. The token is queued for the next holder (the probe
+     * itself drains it if it returns), whatever the lever says; a full ring answers 0 and the token stays outstanding. */
+    if(llrpGpuPlaybackReconWedged()) return llrawproc_gpu_recon_queue_release(token);
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return llrawproc_gpu_recon_queue_release(token);   /* r13 (pass 22 A2) */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     rc = llrawproc_gpu_recon_release_token_locked(token);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
@@ -4526,7 +4853,10 @@ int llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(uint64_t token)
 int llrpGpuPlaybackReconRetainedOutstandingCount(void)
 {
     int count;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    /* r11 (Grok G4): the session summary reads this on the window's thread at every Stop; wedged, it answers
+     * LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN at once instead of waiting on the mutex a stuck probe holds. */
+    if(llrpGpuPlaybackReconWedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;   /* r13 (pass 22 A2) */
     /* r7: queued releases first, so the count is what the blocking release gave. */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     count = g_llrawproc_gpu_export_backend.retained_outstanding_count;
@@ -4537,7 +4867,9 @@ int llrpGpuPlaybackReconRetainedOutstandingCount(void)
 uint64_t llrpGpuPlaybackReconClipDimsChangeRefusals(void)
 {
     uint64_t refusals;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    /* r11 (Grok G4): as the outstanding count above: wedged, LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN and no wait */
+    if(llrpGpuPlaybackReconWedged()) return LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN;
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN;   /* r13 (pass 22 A2) */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     refusals = g_llrawproc_gpu_export_backend.clip_dims_change_refusals;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
@@ -4548,7 +4880,9 @@ int llrpGpuPlaybackReconReducedIsoNotchAvailable(void)
 {
     llrawprocGpuExportBackend_t * g = &g_llrawproc_gpu_export_backend;
     int available = -1;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    /* r11 (Grok G4): wedged, no backend is loaded as far as this session can see: -1, and no wait */
+    if(llrpGpuPlaybackReconWedged()) return available;
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return available;   /* r13 (pass 22 A2): wedged while it waited */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(g->backend && !g->unavailable)
     {
@@ -4671,8 +5005,9 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     return 0;
 }
 
-static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll)
+static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll, const char * backend_name)
 {
+    (void)backend_name;
     return llrawproc_gpu_export_backend_available(prefer_playback_dll);
 }
 
@@ -4687,10 +5022,53 @@ int llrpGpuPlaybackReconPreloadBackend(double * load_ms)
     return 0;
 }
 
+int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms)
+{
+    (void)backend_name;
+    if(load_ms) *load_ms = 0.0;
+    return 0;
+}
+
+int llrpGpuPlaybackReconBackendInstalled(void)
+{
+    return 0;
+}
+void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long sampled_qpc, long long remaining_us) { (void)sampled_qpc; (void)remaining_us; } long long llrpGpuPlaybackReconProbeClockNow(void) { return 0; } void llrpGpuPlaybackReconPinDefaultAbsence(int pinned) { (void)pinned; } int llrpGpuPlaybackReconDefaultAbsencePinned(void) { return 0; } void llrpGpuPlaybackReconPinOff(int pinned) { (void)pinned; } int llrpGpuPlaybackReconPinnedOff(void) { return 0; }
+void llrpGpuPlaybackReconSetWedged(int wedged)
+{
+    (void)wedged;
+}
+
+int llrpGpuPlaybackReconWedged(void)
+{
+    return 0;
+}
+
+void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice));
+void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice))
+{
+    (void)slice;
+}
+
 int llrpResetGpuExportBackendForTesting(void);
 int llrpResetGpuExportBackendForTesting(void)
 {
     return 1;
+}
+
+int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name));
+int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name))
+{
+    (void)create;
+    return 0;
+}
+
+int llrpNoteReleasedCudaErrorForTesting(int channel, int code);
+int llrpNoteReleasedCudaErrorForTesting(int channel, int code)
+{
+    (void)channel;
+    (void)code;
+    return 0;
 }
 
 int llrpGpuExportBackendAttemptedForTesting(void);
@@ -6524,7 +6902,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                 {
                     llrawproc_gpu_export_set_skip_code(LLRP_GPU_EXPORT_SKIP_EMPTY_RAW_IMAGE);
                 }
-                else if (!llrawproc_gpu_recon_backend_available_guarded(0))
+                else if (!llrawproc_gpu_recon_backend_available_guarded(0, NULL))
                 {
                     llrawproc_gpu_export_set_skip_code(LLRP_GPU_EXPORT_SKIP_BACKEND_UNAVAILABLE);
                 }

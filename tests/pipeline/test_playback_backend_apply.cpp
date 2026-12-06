@@ -1,0 +1,2506 @@
+// PLAYBACK-BACKEND-SETTING-UI-1: playback_backend::applyAtStartup and profilingPresetChanged (PlaybackBackend.cpp) through
+// the real CrashForensics environment code and the real llrawproc loader: the in-process fake backend stands in for a usable
+// CUDA device; without it the loader really attempts igpu_recon_cuda.dll (unavailable on the board VM and CI).
+#include "../common/minitest.h"
+
+#include "../../platform/qt/AutomationSettings.h"
+#include "../../platform/qt/CrashForensics.h"
+#include "../../platform/qt/DetachedThread.h"
+#include "../../platform/qt/GpuCardIdentity.h"
+#include "../../platform/qt/GpuDebayer.h"
+#include "../../platform/qt/GpuDeviceLossBreaker.h"
+#include "../../platform/qt/GpuDeviceLossBreakerCore.h"
+#include "../../platform/qt/GpuFieldTelemetry.h"
+#include "../../platform/qt/PlaybackBackend.h"
+#include "../../src/mlv/llrawproc/llrawproc.h"
+
+#include <QByteArray>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QList>
+#include <QSettings>
+#include <QString>
+#include <QStringList>
+#include <QUuid>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <thread>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+extern "C" int llrpInstallFakeGpuPlaybackReconBackendForTesting(int install);
+extern "C" int llrpResetGpuExportBackendForTesting(void);
+extern "C" int llrpGpuExportBackendAttemptedForTesting(void);
+extern "C" int llrpSetGpuReconCreateForTesting(void *(*create)(const char *backend_name));
+extern "C" int llrpNoteReleasedCudaErrorForTesting(int channel, int code);
+extern "C" void llrpHoldGpuReconBackendMutexForTesting(int hold);
+extern "C" void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice));
+
+#define ASSERT_QSTR_EQ(EXPECTED, ACTUAL) \
+    ASSERT_EQ(std::string(QString(EXPECTED).toStdString()), std::string(QString(ACTUAL).toStdString()))
+
+namespace
+{
+
+const char *const kBackendRows[][3] = {
+    { "MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT", "MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT_GUI_MANAGED", "1" },
+    { "MLVAPP_EXPERIMENTAL_GPU_PROCESSING", "MLVAPP_EXPERIMENTAL_GPU_PROCESSING_GUI_MANAGED", "1" },
+    { "MLVAPP_GPU_PLAYBACK_RECON", "MLVAPP_GPU_PLAYBACK_RECON_GUI_MANAGED", "1" },
+    { "MLVAPP_GPU_PLAYBACK_RECON_BACKEND", "MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED", "cuda" },
+    { "MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT", "MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT_GUI_MANAGED", "1" },
+    { "MLVAPP_EXPERIMENTAL_GPU_AMAZE_DEBAYER", "MLVAPP_EXPERIMENTAL_GPU_AMAZE_DEBAYER_GUI_MANAGED", "1" },
+    { "MLVAPP_EXPERIMENTAL_GPU_AMAZE_TEXTURE_PRESENT", "MLVAPP_EXPERIMENTAL_GPU_AMAZE_TEXTURE_PRESENT_GUI_MANAGED", "1" },
+};
+
+const char *const kPresetOnly[] = {
+    "MLVAPP_PLAYBACK_PHASE3_UNATTENDED", "MLVAPP_PLAYBACK_QUALITY_MODE", "MLVAPP_PLAYBACK_SCALE_FACTOR", "GOMP_SPINCOUNT",
+};
+
+QList<QByteArray> allNames()
+{
+    QList<QByteArray> names;
+    for (const auto &row : kBackendRows) names << row[0] << row[1];
+    for (const char *name : kPresetOnly) names << name << QByteArray(name) + "_GUI_MANAGED";
+    names << "MLVAPP_EXPERIMENTAL_GL_VIEWPORT" << "MLVAPP_EXPERIMENTAL_GL_VIEWPORT_GUI_MANAGED" << "MLVAPP_EXPERIMENTAL_GPU_DEBAYER";
+    // r2: the loader's other backend-name and DLL-path sources (llrawproc_gpu_recon_backend_name / _dll_path)
+    names << "MLVAPP_GPU_RECON_BACKEND" << "MLVAPP_GPU_EXPORT_BACKEND" << "MLVAPP_GPU_PLAYBACK_RECON_DLL"
+          << "MLVAPP_GPU_RECON_DLL" << "MLVAPP_GPU_EXPORT_DLL";
+    // r18 (adversary 383db220:A4): the raw worker's own CUDA switch is an explicit request now; an earlier test's value must not
+    // turn these starts unmanaged
+    names << "MLVAPP_GPU_EXPORT" << "MLVAPP_GPU_EXPORT_TRUSTED";
+    return names;
+}
+
+// r2 (adversary A1 on d1312e56, key3 H6): igpu_recon_cuda.cu igpu_recon_create's own name rule (NULL or exactly "cuda",
+// else NULL before any device call), then a device answer in place of cudaGetDeviceCount. Only the DLL load and the device
+// detection are seamed: the name is whatever llrawproc's real resolution hands to create.
+std::vector<std::string> g_createdNames;
+bool g_cudaDevicePresent = true;
+char g_cudaBackendSentinel;
+
+void *createLikeTheCudaDll(const char *backendName)
+{
+    g_createdNames.push_back(backendName ? std::string(backendName) : std::string("<null>"));
+    if (backendName && std::strcmp(backendName, "cuda") != 0) return nullptr;   // igpu_recon_cuda.cu:1537
+    return g_cudaDevicePresent ? &g_cudaBackendSentinel : nullptr;
+}
+
+// Declared after Scope, so it is torn down first: the loader drops the seamed backend before the seam goes.
+struct CudaDllScope
+{
+    explicit CudaDllScope(bool devicePresent)
+    {
+        g_createdNames.clear();
+        g_cudaDevicePresent = devicePresent;
+        llrpSetGpuReconCreateForTesting(createLikeTheCudaDll);
+    }
+    ~CudaDllScope()
+    {
+        llrpResetGpuExportBackendForTesting();
+        llrpSetGpuReconCreateForTesting(nullptr);
+        g_createdNames.clear();
+        g_cudaDevicePresent = true;
+    }
+};
+
+std::string createdNames()
+{
+    std::string out;
+    for (const std::string &name : g_createdNames) out += "[" + name + "]";
+    return out;
+}
+
+// Clears every variable the backend can touch for the test and restores the process environment afterwards; isolates the
+// settings store; resets the loader, the fake and the suppression flag both ways.
+struct Scope
+{
+    struct Entry { QByteArray name; bool wasSet; QByteArray value; };
+    QList<Entry> saved;
+    QString dir;
+
+    Scope()
+    {
+        for (const QByteArray &name : allNames())
+        {
+            saved.append({name, qEnvironmentVariableIsSet(name.constData()), qgetenv(name.constData())});
+            qunsetenv(name.constData());
+        }
+        llrpSetGpuCudaSuppressed(0);
+        llrpResetGpuExportBackendForTesting();
+        dir = QDir::tempPath() + QStringLiteral("/mlvapp-playback-backend-apply-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        automation_settings::isolate(dir);
+    }
+    ~Scope()
+    {
+        automation_settings::releaseForTest();
+        QDir(dir).removeRecursively();
+        llrpInstallFakeGpuPlaybackReconBackendForTesting(0);
+        llrpResetGpuExportBackendForTesting();
+        llrpSetGpuCudaSuppressed(0);
+        for (const Entry &e : saved)
+        {
+            if (e.wasSet) qputenv(e.name.constData(), e.value);
+            else qunsetenv(e.name.constData());
+        }
+    }
+};
+
+void setAllBackendRowsMarked()
+{
+    for (const auto &row : kBackendRows)
+    {
+        qputenv(row[0], QByteArray(row[2]));
+        qputenv(row[1], QByteArrayLiteral("1"));
+    }
+}
+
+void assertBackendRows(bool set)
+{
+    for (const auto &row : kBackendRows)
+    {
+        if (set)
+        {
+            ASSERT_EQ(std::string(row[2]), qgetenv(row[0]).toStdString());
+            ASSERT_EQ(std::string("1"), qgetenv(row[1]).toStdString());
+        }
+        else
+        {
+            ASSERT_FALSE(qEnvironmentVariableIsSet(row[0]));
+            ASSERT_FALSE(qEnvironmentVariableIsSet(row[1]));
+        }
+    }
+}
+
+void assertPresetOnly(bool set)
+{
+    for (const char *name : kPresetOnly) ASSERT_EQ(set, qEnvironmentVariableIsSet(name));
+}
+
+// lostThisSession: what GpuDeviceLossBreaker::sessionLost() would say (these tests set the suppression flag directly)
+QString labelNow(bool lostThisSession = true)
+{
+    return playback_backend::sessionLabel(playback_backend::sessionDecision(), llrpGpuCudaSuppressed() != 0, lostThisSession);
+}
+
+} // namespace
+
+// adversary A3 (e901c6bf): CPU with GUI-marked CUDA values inherited from a parent environment used to leave them set (the
+// GPU window, GPU processing and recon all still requested) while the label said CPU.
+TEST(PlaybackBackendApply, ACpuSettingClearsInheritedGuiMarkedBackendValuesAndMakesNoCudaCall)
+{
+    Scope scope;
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    setAllBackendRowsMarked();
+    qputenv("MLVAPP_EXPERIMENTAL_GL_VIEWPORT", QByteArrayLiteral("1"));
+    qputenv("MLVAPP_EXPERIMENTAL_GL_VIEWPORT_GUI_MANAGED", QByteArrayLiteral("1"));
+    playback_backend::applyAtStartup(false, false);
+    assertBackendRows(false);
+    ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_EXPERIMENTAL_GL_VIEWPORT"));
+    ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
+    ASSERT_TRUE(playback_backend::sessionDecision().managed);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU"), labelNow());
+    ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::NotProbed);
+}
+
+TEST(PlaybackBackendApply, AnAutoFallbackClearsInheritedGuiMarkedValuesToo)
+{
+    Scope scope;
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    setAllBackendRowsMarked();
+    llrpSetGpuCudaSuppressed(1);
+    playback_backend::applyAtStartup(false, false);
+    assertBackendRows(false);
+    ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());   // suppressed: no CUDA call at all
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: GPU safe start)"), labelNow());
+}
+
+TEST(PlaybackBackendApply, TheUsersOwnValueIsAnExplicitRequestAndIsNeverTouched)
+{
+    Scope scope;
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON", QByteArrayLiteral("1"));   // no marker: the user's
+    playback_backend::applyAtStartup(false, false);
+    ASSERT_EQ(std::string("1"), qgetenv("MLVAPP_GPU_PLAYBACK_RECON").toStdString());
+    ASSERT_FALSE(playback_backend::sessionDecision().managed);
+    ASSERT_QSTR_EQ(QStringLiteral("Environment"), labelNow());
+}
+
+TEST(PlaybackBackendApply, ASuppressedCudaSettingMakesNoCudaCallAndAppliesNothing)
+{
+    Scope scope;
+    playback_backend::writeSetting(playback_backend::Backend::Cuda);
+    llrpInstallFakeGpuPlaybackReconBackendForTesting(1);
+    llrpSetGpuCudaSuppressed(1);
+    playback_backend::applyAtStartup(false, false);
+    assertBackendRows(false);
+    assertPresetOnly(false);
+    ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Suppressed);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA unavailable: GPU safe start)"), labelNow());
+}
+
+TEST(PlaybackBackendApply, AUsableAutoAppliesTheBackendRowsOnly)
+{
+    Scope scope;
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));
+    playback_backend::applyAtStartup(false, false);
+    ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Usable);
+    assertBackendRows(true);
+    assertPresetOnly(false);
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA (Auto)"), labelNow());
+    // a device loss during the session
+    llrpSetGpuCudaSuppressed(1);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA lost this session)"), labelNow());
+}
+
+// adversary A1 (e901c6bf): Performance Profiling accepted with the preset unchecked stripped the backend rows the setting
+// applied at this start (shared markers), and the label kept reading CUDA.
+TEST(PlaybackBackendApply, TurningThePresetOffKeepsTheBackendRowsThisStartApplied)
+{
+    Scope scope;
+    playback_backend::writeSetting(playback_backend::Backend::Cuda);
+    llrpInstallFakeGpuPlaybackReconBackendForTesting(1);
+    playback_backend::applyAtStartup(false, false);
+    assertBackendRows(true);
+
+    playback_backend::profilingPresetChanged(false);   // the dialog accepted, preset still unchecked
+    assertBackendRows(true);
+    assertPresetOnly(false);
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA"), labelNow());
+
+    playback_backend::profilingPresetChanged(true);    // turned on mid-session: the preset's full set, as on the base
+    assertBackendRows(true);
+    assertPresetOnly(true);
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow());
+
+    playback_backend::profilingPresetChanged(false);   // and off again: back to this start's backend
+    assertBackendRows(true);
+    assertPresetOnly(false);
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA"), labelNow());
+}
+
+TEST(PlaybackBackendApply, APresetTurnedOffMidSessionWithNoBackendRowsReadsCpu)
+{
+    Scope scope;
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+    playback_backend::applyAtStartup(false, false);
+    // r10 (sol S4): the preset start observes CUDA; no backend DLL beside the test binary is "not installed", which loads nothing
+    ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
+    assertBackendRows(true);
+    assertPresetOnly(true);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: not installed)"), labelNow());
+
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
+    playback_backend::profilingPresetChanged(false);
+    assertBackendRows(false);
+    assertPresetOnly(false);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (profiling preset turned off)"), labelNow());
+
+    // a CPU start that never had the preset: the dialog accepted unchanged moves nothing
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    playback_backend::applyAtStartup(false, false);
+    playback_backend::profilingPresetChanged(false);
+    assertBackendRows(false);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU"), labelNow());
+}
+
+// advisory A5 (e901c6bf): a safe start inherited from an earlier session reads as such, not as a loss in this one.
+TEST(PlaybackBackendApply, ASafeStartWithThePresetOnReadsGpuSafeStart)
+{
+    Scope scope;
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+    llrpSetGpuCudaSuppressed(1);
+    playback_backend::applyAtStartup(false, false);
+    // r10 (sol S4): the observed suppression is the preset's label (CPU from the start), never a loss in this session
+    ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: GPU safe start)"), labelNow(false));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: GPU safe start)"), labelNow(true));
+    ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
+}
+
+// r10 (sol S4 on da7f8727, trace 1): the preset on at startup on a CPU-only host reported "CUDA (profiling preset)" with nothing
+// probed. The preset start now probes, and the label is the probe's: CPU with the reason when no usable device answers, CUDA
+// only when one does. The preset's environment is applied as on the base either way.
+TEST(PlaybackBackendApply, ThePresetAtStartupLabelsTheBackendTheProbeObserved)
+{
+    {
+        Scope scope;
+        CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+        CudaDllScope dll(false);   // the DLL loads, no CUDA device
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        assertPresetOnly(true);
+        ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Unavailable);
+        ASSERT_TRUE(playback_backend::sessionDecision().effective == playback_backend::Backend::Cpu);
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: backend load or create failed)"), labelNow());
+        ASSERT_FALSE(labelNow().contains(QStringLiteral("CUDA")));
+    }
+    {
+        Scope scope;
+        CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+        CudaDllScope dll(true);
+        playback_backend::applyAtStartup(false, false);
+        assertPresetOnly(true);
+        ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Usable);
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow());
+        llrpSetGpuCudaSuppressed(1);   // and a loss later in the session
+        ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA lost this session)"), labelNow());
+    }
+    {
+        Scope scope;
+        CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+        playback_backend::applyAtStartup(false, false);   // no DLL beside the binary
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: not installed)"), labelNow());
+        ASSERT_FALSE(labelNow().contains(QStringLiteral("CUDA")));
+    }
+}
+
+// r10 (sol S4 on da7f8727, trace 2): the preset turned on mid-session without the DLL (PlaybackBackend.cpp profilingPresetChanged)
+// recorded CUDA unconditionally, and the menu and the pipeline label both read it.
+TEST(PlaybackBackendApply, ThePresetTurnedOnMidSessionLabelsTheBackendTheProbeObserved)
+{
+    {
+        Scope scope;
+        playback_backend::writeSetting(playback_backend::Backend::Cpu);
+        playback_backend::applyAtStartup(false, false);   // CPU: nothing probed at the start
+        ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::NotProbed);
+        playback_backend::profilingPresetChanged(true);
+        assertPresetOnly(true);
+        ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());   // not installed: nothing loaded
+        ASSERT_TRUE(playback_backend::sessionDecision().effective == playback_backend::Backend::Cpu);
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: not installed)"), labelNow());
+        ASSERT_FALSE(labelNow().contains(QStringLiteral("CUDA")));
+        // the menu reads the same observation
+        const playback_backend::Row &cuda = playback_backend::rowFor(playback_backend::Backend::Cuda);
+        ASSERT_FALSE(playback_backend::rowEnabled(cuda, playback_backend::Backend::Cpu, playback_backend::sessionProbe()));
+    }
+    {
+        Scope scope;
+        playback_backend::writeSetting(playback_backend::Backend::Cpu);
+        CudaDllScope dll(false);   // installed, no device
+        playback_backend::applyAtStartup(false, false);
+        playback_backend::profilingPresetChanged(true);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: backend load or create failed)"), labelNow());
+    }
+    {
+        Scope scope;
+        playback_backend::writeSetting(playback_backend::Backend::Cpu);
+        CudaDllScope dll(true);    // installed, usable
+        playback_backend::applyAtStartup(false, false);
+        playback_backend::profilingPresetChanged(true);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow());
+        playback_backend::profilingPresetChanged(true);   // accepted again: the observation is reused, not repeated
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+    }
+}
+
+// PLAYBACK-BACKEND-SETTING-UI-1 r17 (adversary f117acbd:A7): an Auto start with no DLL beside the binary observed "not installed".
+// A compatible DLL added during the session, then the preset turned on, reused that absence: the label said "CPU recon
+// (profiling preset: not installed)" while the live loader could start CUDA recon from the new DLL. The absence is observed again.
+TEST(PlaybackBackendApply, ThePresetTurnedOnAfterTheDllWasAddedMidSessionObservesItAgain)
+{
+    Scope scope;
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    playback_backend::applyAtStartup(false, false);   // no DLL beside the binary
+    ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Unavailable);
+    ASSERT_EQ(0, playback_backend::sessionProbe().installed);
+    {
+        CudaDllScope dll(true);   // the DLL is there now, and usable
+        playback_backend::profilingPresetChanged(true);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow());
+        ASSERT_EQ(1, playback_backend::sessionProbe().installed);
+        playback_backend::profilingPresetChanged(true);   // accepted again: a usable observation is reused, not repeated
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+    }
+}
+
+// r10 (sol S1 on da7f8727, deferred packaging): with no backend DLL in the application directory the CUDA row is disabled and
+// says "not installed", whether or not the probe ran, the stored CUDA choice included; Auto resolves to CPU and says why.
+TEST(PlaybackBackendApply, WithoutTheDllTheCudaRowIsDisabledNotInstalledAndAutoSaysWhy)
+{
+    const playback_backend::Row &cuda = playback_backend::rowFor(playback_backend::Backend::Cuda);
+    for (playback_backend::Backend stored : {playback_backend::Backend::Auto, playback_backend::Backend::Cuda, playback_backend::Backend::Cpu})
+    {
+        Scope scope;
+        playback_backend::writeSetting(stored);
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
+        const playback_backend::Probe &probe = playback_backend::sessionProbe();
+        ASSERT_EQ(0, probe.installed);
+        ASSERT_FALSE(playback_backend::rowEnabled(cuda, stored, probe));
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (not installed)"),
+                       playback_backend::menuText(cuda, stored, playback_backend::sessionDecision(), probe));
+        assertBackendRows(false);
+        if (stored == playback_backend::Backend::Auto) ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: not installed)"), labelNow());
+        if (stored == playback_backend::Backend::Cuda) ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA unavailable: not installed)"), labelNow());
+        if (stored == playback_backend::Backend::Cpu) ASSERT_QSTR_EQ(QStringLiteral("CPU"), labelNow());
+    }
+    // the stand-in DLL (installed) keeps the row enabled
+    Scope scope;
+    CudaDllScope dll(true);
+    playback_backend::applyAtStartup(false, false);
+    ASSERT_EQ(1, playback_backend::sessionProbe().installed);
+    ASSERT_TRUE(playback_backend::rowEnabled(cuda, playback_backend::Backend::Auto, playback_backend::sessionProbe()));
+}
+
+namespace
+{
+// r10 (sol S3): a stand-in for igpu_recon_create that does not answer until the test releases it (a driver stuck in
+// cudaGetDeviceCount). It runs inside the loader's locked section, exactly where the real create runs.
+std::mutex g_stuckMutex;
+std::condition_variable g_stuckCv;
+bool g_stuckRelease = false;
+std::atomic<int> g_stuckCalls{0};
+std::atomic<bool> g_stuckReturned{false};
+
+void *createThatDoesNotAnswer(const char *)
+{
+    g_stuckCalls.fetch_add(1);
+    std::unique_lock<std::mutex> lock(g_stuckMutex);
+    g_stuckCv.wait(lock, []() { return g_stuckRelease; });
+    g_stuckReturned.store(true);
+    return nullptr;
+}
+
+// Declared after Scope, so it is torn down first: releases the stand-in, waits until the probe thread has left the loader's
+// lock, and puts the seam, the wait and the latch back.
+struct StuckProbeScope
+{
+    StuckProbeScope()
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_stuckMutex);
+            g_stuckRelease = false;
+        }
+        g_stuckCalls.store(0);
+        g_stuckReturned.store(false);
+        playback_backend::resetProbeLatchForTesting();
+        llrpSetGpuReconCreateForTesting(createThatDoesNotAnswer);
+    }
+    ~StuckProbeScope()
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_stuckMutex);
+            g_stuckRelease = true;
+        }
+        g_stuckCv.notify_all();
+        llrpGpuPlaybackReconBackendInfo_t info;
+        llrpGpuPlaybackReconGetBackendInfoWithin(&info, 10000);   // the probe thread has unlocked
+        for (int i = 0; i < 1000 && llrpGpuPlaybackReconWedged(); ++i) std::this_thread::yield();   // it clears the wedge itself
+        llrpGpuPlaybackReconSetWedged(0);
+        llrpResetGpuExportBackendForTesting();
+        llrpSetGpuReconCreateForTesting(nullptr);
+        playback_backend::setProbeWaitMsForTesting(0);
+        playback_backend::resetProbeLatchForTesting();
+    }
+};
+} // namespace
+
+// r10 (sol S3 on da7f8727): the startup probe ran on the window's thread with no bound, so a CUDA driver stuck in
+// initialisation kept the app from ever opening. It now runs on its own thread; the start waits at most the bound, then reads
+// "probe timed out" for the session, starts on CPU, and never probes again from the window's thread.
+TEST(PlaybackBackendApply, AProbeThatNeverAnswersIsBoundedLatchedAndTheStartGoesOnWithCpu)
+{
+    Scope scope;
+    StuckProbeScope stuck;
+    const int waitMs = 300;
+    playback_backend::setProbeWaitMsForTesting(waitMs);
+    QElapsedTimer timer;
+    timer.start();
+    playback_backend::applyAtStartup(false, false);   // Auto (the missing key)
+    const qint64 elapsed = timer.elapsed();
+    ASSERT_TRUE(elapsed < waitMs + 5000);
+    ASSERT_TRUE(elapsed >= waitMs - 50);
+    ASSERT_EQ(1, g_stuckCalls.load());
+    ASSERT_FALSE(g_stuckReturned.load());   // still stuck: the start did not wait for it
+    ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Unavailable);
+    ASSERT_QSTR_EQ(QStringLiteral("probe timed out"), playback_backend::sessionProbe().reason);
+    ASSERT_TRUE(playback_backend::sessionDecision().effective == playback_backend::Backend::Cpu);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: probe timed out)"), labelNow());
+    assertBackendRows(false);
+
+    // latched for the session: neither another start nor the preset turned on probes again, and neither waits
+    timer.restart();
+    playback_backend::applyAtStartup(false, false);
+    playback_backend::profilingPresetChanged(true);
+    ASSERT_TRUE(timer.elapsed() < waitMs);
+    ASSERT_EQ(1, g_stuckCalls.load());
+    ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: probe timed out)"), labelNow());
+    // the product bound itself: 10 s
+    ASSERT_EQ(10000, playback_backend::kProbeWaitMs);
+
+    // r10 adversary A1 on 71e67f52: the stuck probe still holds the backend mutex. What the window's thread reaches in a CPU
+    // session (the field log's describe, the playback summary's info read, the preload, the GPU window's GL reset) answers at
+    // once instead of waiting on it. Each call runs on a thread of its own, so a regression fails here instead of hanging.
+    ASSERT_EQ(1, llrpGpuPlaybackReconWedged());
+    // r11 (Grok G4 on ac39795e): calls 3 and 4 are the playback session summary's two counts, which every Stop reads on the
+    // window's thread (finishPlaybackSmokeTelemetry), CPU sessions included.
+    for (int call = 0; call < 5; ++call)
+    {
+        struct Done { std::mutex m; std::condition_variable cv; bool done = false; };
+        const std::shared_ptr<Done> done = std::make_shared<Done>();
+        (void)detachOrKeep(new std::thread([done, call]() {
+            if (call == 0)
+            {
+                llrpGpuPlaybackReconBackendInfo_t info;
+                llrpGpuPlaybackReconGetBackendInfo(&info);
+            }
+            else if (call == 1)
+            {
+                double ms = 0.0;
+                llrpGpuPlaybackReconPreloadBackend(&ms);
+            }
+            else if (call == 3)
+            {
+                (void)playback_backend::reconRetainedOutstandingText();
+            }
+            else if (call == 4)
+            {
+                (void)playback_backend::reconClipDimsBusyRefusalsText();
+            }
+            else
+            {
+                llrpGpuPlaybackReconResetGlTextureResources();
+            }
+            std::lock_guard<std::mutex> lock(done->m);
+            done->done = true;
+            done->cv.notify_all();
+        }));   // r14 (pass 25 A1 class): a failed detach keeps the handle, never std::terminate
+        std::unique_lock<std::mutex> lock(done->m);
+        ASSERT_TRUE(done->cv.wait_for(lock, std::chrono::seconds(3), [&done]() { return done->done; }));
+    }
+    ASSERT_EQ(1, g_stuckCalls.load());   // and none of them probed again
+    ASSERT_QSTR_EQ(QStringLiteral("unknown"), playback_backend::reconRetainedOutstandingText());
+    ASSERT_QSTR_EQ(QStringLiteral("unknown"), playback_backend::reconClipDimsBusyRefusalsText());
+}
+
+// r11 (adversary A1 on 115f56f4): a probe that answers after the wait used to clear the wedge, so a backend a late create made
+// was used by the GPU route while the session's label stayed "CPU (Auto: probe timed out)". The wedge is now latched with the
+// timeout: after the late return the session still has no backend, and its reads still answer at once.
+TEST(PlaybackBackendApply, AProbeThatAnswersAfterTheWaitLeavesTheSessionWedgedUnderItsCpuLabel)
+{
+    Scope scope;
+    StuckProbeScope stuck;
+    playback_backend::setProbeWaitMsForTesting(300);
+    playback_backend::applyAtStartup(false, false);   // Auto
+    ASSERT_EQ(1, llrpGpuPlaybackReconWedged());
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: probe timed out)"), labelNow());
+
+    // the stuck create answers now: the probe thread returns and leaves the loader's lock
+    {
+        std::lock_guard<std::mutex> lock(g_stuckMutex);
+        g_stuckRelease = true;
+    }
+    g_stuckCv.notify_all();
+    for (int i = 0; i < 2000 && !g_stuckReturned.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(g_stuckReturned.load());
+    llrpGpuPlaybackReconBackendInfo_t info;
+    ASSERT_EQ(1, llrpGpuPlaybackReconGetBackendInfoWithin(&info, 10000));   // the mutex is free again
+    for (int i = 0; i < 100 && llrpGpuPlaybackReconWedged(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_EQ(1, llrpGpuPlaybackReconWedged());   // still wedged after the late return
+    double ms = 0.0;
+    ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(&ms));   // no backend for the session
+    ASSERT_QSTR_EQ(QStringLiteral("unknown"), playback_backend::reconRetainedOutstandingText());
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: probe timed out)"), labelNow());
+    ASSERT_EQ(1, g_stuckCalls.load());   // and nothing probed again
+}
+
+namespace
+{
+// r13 (adversary pass 22 A1 on 864085d3): a DLL install check stuck on a slow share, as a CPU start's menu read meets it. It
+// answers "installed" once released; the scope releases it and waits for it to return before the seam goes.
+std::atomic<bool> g_menuCheckRelease{false};
+std::atomic<int> g_menuCheckCalls{0};
+std::atomic<int> g_menuCheckReturned{0};
+
+int installedCheckThatStalls()
+{
+    g_menuCheckCalls.fetch_add(1);
+    while (!g_menuCheckRelease.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    g_menuCheckReturned.fetch_add(1);
+    return 1;
+}
+
+struct StalledMenuCheckScope
+{
+    StalledMenuCheckScope()
+    {
+        g_menuCheckRelease.store(false);
+        g_menuCheckCalls.store(0);
+        g_menuCheckReturned.store(0);
+        playback_backend::resetProbeLatchForTesting();
+        playback_backend::setInstalledCheckForTesting(installedCheckThatStalls);
+    }
+    ~StalledMenuCheckScope()
+    {
+        g_menuCheckRelease.store(true);
+        for (int i = 0; i < 5000 && g_menuCheckReturned.load() < g_menuCheckCalls.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        playback_backend::setInstalledCheckForTesting(nullptr);
+        playback_backend::setProbeWaitMsForTesting(0);
+        playback_backend::resetProbeLatchForTesting();   // clears the wedge with the latch
+    }
+};
+} // namespace
+
+// r13 (adversary pass 22 A1 on 864085d3): a CPU start whose menu read (a file check) timed out latched the timeout but, holding
+// no lock, wedged nothing. Turning the preset on then set the CUDA flags and reused the latched timeout, so nothing stopped the
+// GUI prewarm from calling the stuck driver's recon create under the label "CPU recon (profiling preset: probe timed out)". The
+// preset's CUDA request now wedges the session: the preload refuses at once, here even with a (fake) backend loaded.
+TEST(PlaybackBackendApply, APresetTurnedOnAfterAMenuReadTimedOutWedgesTheCudaRoute)
+{
+    Scope scope;
+    StalledMenuCheckScope stalled;
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    playback_backend::setProbeWaitMsForTesting(300);
+    playback_backend::applyAtStartup(false, false);   // CPU: only the menu's install check runs, and it stalls
+    ASSERT_EQ(1, g_menuCheckCalls.load());
+    ASSERT_QSTR_EQ(QStringLiteral("probe timed out"), playback_backend::sessionProbe().reason);
+    ASSERT_EQ(0, llrpGpuPlaybackReconWedged());       // a file check holds no lock: the CPU start itself wedges nothing
+
+    ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));   // what a create that did answer would leave cached
+    playback_backend::profilingPresetChanged(true);   // the preset asks for CUDA: the GPU flags go on
+    assertBackendRows(true);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: probe timed out)"), labelNow());
+    ASSERT_EQ(1, llrpGpuPlaybackReconWedged());       // RED before r13: 0, and the prewarm below reached the backend
+    double ms = 0.0;
+    ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(&ms));
+    ASSERT_EQ(1, g_menuCheckCalls.load());            // and nothing was checked or probed again
+}
+
+namespace
+{
+// r14 (adversary pass 25 A1 on 471437e3): stands for std::thread::detach throwing after the worker started.
+// r15 (Grok G9 on 457da1a1): each call is counted, so a test proves its seam fired: a worker that detached normally
+// passes every other assert, and a call site that stopped passing the seam must read RED, not GREEN.
+std::atomic<int> g_detachThatFailsCalls{0};
+
+void detachThatFails()
+{
+    g_detachThatFailsCalls.fetch_add(1);
+    throw std::system_error(std::make_error_code(std::errc::invalid_argument), "detach failed (test)");
+}
+
+std::atomic<int> g_keptWorkerRan{0};
+
+struct FailedDetachScope
+{
+    FailedDetachScope() { playback_backend::setBeforeDetachForTesting(detachThatFails); }
+    ~FailedDetachScope() { playback_backend::setBeforeDetachForTesting(nullptr); }
+};
+} // namespace
+
+// r14 (adversary pass 25 A1 on 471437e3): `std::thread(...).detach()` on a temporary called std::terminate when detach threw,
+// because the still-joinable temporary was destroyed in the unwind before the catch. detachOrKeep keeps that handle instead: no
+// terminate (this process would end here), and the started worker still runs to the end.
+TEST(PlaybackBackendApply, AFailedDetachKeepsTheStartedWorkerAndNeverTerminates)
+{
+    g_keptWorkerRan.store(0);
+    std::thread *worker = new std::thread([]() { g_keptWorkerRan.fetch_add(1); });
+    ASSERT_FALSE(detachOrKeep(worker, detachThatFails));   // kept, still joinable, not destroyed
+    ASSERT_TRUE(worker->joinable());
+    worker->join();                                        // the test may still join the handle it was handed back
+    delete worker;
+    ASSERT_EQ(1, g_keptWorkerRan.load());
+    // ...and a detach that works deletes the handle and reads true
+    ASSERT_TRUE(detachOrKeep(new std::thread([]() {})));
+}
+
+// ...and the probe's own thread: a CPU start whose probe-thread detach fails still answers from that worker within the wait (not
+// installed here), instead of terminating the app or reading "probe thread not started" / "probe timed out".
+TEST(PlaybackBackendApply, AProbeThreadWhoseDetachFailsStillAnswersTheStart)
+{
+    Scope scope;
+    FailedDetachScope failedDetach;
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    g_detachThatFailsCalls.store(0);
+    playback_backend::applyAtStartup(false, false);
+    // r15 (Grok G9): the failed-detach path ran, once: RED when PlaybackBackend.cpp stops passing g_beforeDetachForTesting
+    ASSERT_EQ(1, g_detachThatFailsCalls.load());
+    const playback_backend::Probe &probe = playback_backend::sessionProbe();
+    ASSERT_EQ(0, probe.installed);
+    ASSERT_TRUE(probe.reason != QStringLiteral("probe thread not started"));
+    ASSERT_TRUE(probe.reason != QStringLiteral("probe timed out"));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU"), labelNow());
+}
+
+namespace
+{
+// r16 (adversary pass 28 A1 on 62bcf2f0): a fake world for steady_poll::waitSteadyPolled, in nanoseconds (the steady clock's own
+// unit). The steady clock and the wall clock both advance only by the waiter's sleeps; the wall clock steps back by
+// g_fakeWallStepNs once the steady clock reaches g_fakeWallStepAtNs (negative: no step). The worker finishes at steady
+// g_fakeFinishAtNs (negative: never).
+const long long kNsPerMs = 1000000LL;
+long long g_fakeSteadyNs = 0;
+long long g_fakeWallNs = 0;
+long long g_fakeWallStepAtNs = -1;
+long long g_fakeWallStepNs = 0;
+bool g_fakeWallStepped = false;
+long long g_fakeFinishAtNs = -1;
+long long g_fakeSleeps = 0;
+long long g_fakeLongestSleepNs = 0;
+long long g_fakeOversleepNs = 0;   // r18 (adversary 383db220:A1): the OS wakes the waiter this long after each requested sleep
+long long g_fakeStampAtNs = 0;     // r18 (adversary a3ad0e1d:A2): the time the fake worker's PublishStamp reads
+const std::chrono::steady_clock::time_point kFakeEpoch{};
+
+std::chrono::steady_clock::time_point fakeSteadyNow()
+{
+    return kFakeEpoch + std::chrono::duration_cast<steady_poll::Duration>(std::chrono::nanoseconds(g_fakeSteadyNs));
+}
+void fakeSleep(steady_poll::Duration span)
+{
+    const long long ns = std::chrono::duration_cast<std::chrono::nanoseconds>(span).count();
+    g_fakeSteadyNs += ns + g_fakeOversleepNs;
+    g_fakeWallNs += ns + g_fakeOversleepNs;
+    ++g_fakeSleeps;
+    if (ns > g_fakeLongestSleepNs) g_fakeLongestSleepNs = ns;
+    if (!g_fakeWallStepped && g_fakeWallStepAtNs != -1 && g_fakeSteadyNs >= g_fakeWallStepAtNs)
+    {
+        g_fakeWallNs -= g_fakeWallStepNs;
+        g_fakeWallStepped = true;
+    }
+}
+bool fakeFinished()
+{
+    return g_fakeFinishAtNs != -1 && g_fakeSteadyNs >= g_fakeFinishAtNs;
+}
+void resetFakeWorld(long long finishAtNs, long long stepAtNs, long long stepNs)
+{
+    g_fakeSteadyNs = 0;
+    g_fakeWallNs = 1700000000000LL * kNsPerMs;
+    g_fakeWallStepAtNs = stepAtNs;
+    g_fakeWallStepNs = stepNs;
+    g_fakeWallStepped = false;
+    g_fakeFinishAtNs = finishAtNs;
+    g_fakeSleeps = 0;
+    g_fakeLongestSleepNs = 0;
+    g_fakeOversleepNs = 0;
+}
+std::chrono::steady_clock::time_point fakeAt(long long ns)
+{
+    return kFakeEpoch + std::chrono::duration_cast<steady_poll::Duration>(std::chrono::nanoseconds(ns));
+}
+// The r15 wait, as MinGW libstdc++ ran it: the steady deadline turned into a wall-clock one once, at entry, and the wait ends
+// when the wall clock reaches it. The sweep's oracle must call this one late under a step, or it proves nothing.
+bool wallConvertedWait(long long deadlineNs)
+{
+    const long long wallDeadline = g_fakeWallNs + (deadlineNs - g_fakeSteadyNs);
+    for (;;)
+    {
+        if (fakeFinished()) return true;
+        if (g_fakeWallNs >= wallDeadline) return fakeFinished();
+        fakeSleep(std::chrono::duration_cast<steady_poll::Duration>(std::chrono::milliseconds(1)));
+    }
+}
+// The 818f15a6 helper's sleep request, kept as the oracle's second defect: what was left rounded UP to whole ms, capped at the
+// slice. The sweep must see it ask past a fractional deadline, or the fractional rows prove nothing.
+long long roundedUpRequestNs(long long leftNs, int sliceMs)
+{
+    long long ms = leftNs / kNsPerMs;
+    if (ms * kNsPerMs < leftNs) ++ms;
+    if (ms > sliceMs) ms = sliceMs;
+    if (ms < 1) ms = 1;
+    return ms * kNsPerMs;
+}
+} // namespace
+
+// r16 (adversary pass 28 A1 on 62bcf2f0, TIMING_SWEEP; adversary pass on 818f15a6 A1): every timing input of the bounded wait,
+// on a fake clock in nanoseconds. The deadline is swept 0..1000 ms in 25 ms steps, each also 1 ns, 0.5 ms and 999999 ns past
+// the whole ms (fractional deadlines), against a worker that finishes at once, at 500, 680 or 750 ms, or never, for slices of 1,
+// 2 and 10 ms, with and without a 60 s wall clock step back 1 ms after entry. The wait answers exactly when the worker finished
+// by the deadline, returns within one slice of the finish and never after the deadline (no requested sleep ends past it), sleeps
+// at most one slice at a time, and its sleep count on a worker that never finishes is ceil(deadline / slice) (the scaling pin:
+// n, 2n, 4n). The wall step changes nothing. The oracle sees both earlier defects: the r15 wall-converted wait returns 60 s
+// late, and the 818f15a6 round-up request asks past every fractional deadline (the finding's input: 1.5 ms, slice 2 ms).
+TEST(PlaybackBackendApply, TheBoundedWaitFollowsTheSteadyClockAcrossEveryDeadlineFinishSliceAndWallStep)
+{
+    const long long finishesMs[] = {0, 500, 680, 750, -1};
+    const long long fractionsNs[] = {0, 1, 500000, 999999};
+    const int slices[] = {1, 2, 10};
+    const long long stepNs = 60000LL * kNsPerMs;
+    int points = 0;
+    for (long long deadlineMs = 0; deadlineMs <= 1000; deadlineMs += 25)
+    {
+        for (const long long fractionNs : fractionsNs)
+        {
+            const long long deadline = deadlineMs * kNsPerMs + fractionNs;
+            for (const long long finishMs : finishesMs)
+            {
+                const long long finishAt = finishMs == -1 ? -1 : finishMs * kNsPerMs;
+                for (const int slice : slices)
+                {
+                    const long long sliceNs = slice * kNsPerMs;
+                    for (int stepped = 0; stepped <= 1; ++stepped)
+                    {
+                        resetFakeWorld(finishAt, stepped ? kNsPerMs : -1, stepNs);
+                        const bool answered = steady_poll::waitSteadyPolled(fakeFinished, fakeAt(deadline), slice, fakeSteadyNow,
+                                                                            fakeSleep);
+                        const bool inTime = finishAt != -1 && finishAt <= deadline;
+                        ASSERT_EQ(inTime, answered);
+                        ASSERT_TRUE(g_fakeSteadyNs <= deadline);                       // never past the deadline
+                        if (inTime) ASSERT_TRUE(g_fakeSteadyNs < finishAt + sliceNs);   // within one slice of the finish
+                        else ASSERT_EQ(deadline, g_fakeSteadyNs);                       // a miss returns at the deadline
+                        ASSERT_TRUE(g_fakeLongestSleepNs <= sliceNs);
+                        if (!inTime) ASSERT_EQ((deadline + sliceNs - 1) / sliceNs, g_fakeSleeps);
+                        ++points;
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_EQ(41 * 4 * 5 * 3 * 2, points);
+    // the finding's own input: deadline 1.5 ms, slice 2 ms, a worker that never finishes: one sleep of exactly 1.5 ms
+    resetFakeWorld(-1, -1, 0);
+    ASSERT_FALSE(steady_poll::waitSteadyPolled(fakeFinished, fakeAt(1500000), 2, fakeSteadyNow, fakeSleep));
+    ASSERT_EQ(1500000LL, g_fakeSteadyNs);
+    ASSERT_EQ(1LL, g_fakeSleeps);
+    // the scaling pin, as ratios: a worker that never finishes costs ceil(D / slice) sleeps at D = n, 2n and 4n
+    for (const int slice : slices)
+    {
+        long long sleepsAt[3] = {0, 0, 0};
+        for (int k = 0; k < 3; ++k)
+        {
+            resetFakeWorld(-1, -1, 0);
+            (void)steady_poll::waitSteadyPolled(fakeFinished, fakeAt((200LL << k) * kNsPerMs), slice, fakeSteadyNow, fakeSleep);
+            sleepsAt[k] = g_fakeSleeps;
+        }
+        ASSERT_EQ(2 * sleepsAt[0], sleepsAt[1]);
+        ASSERT_EQ(2 * sleepsAt[1], sleepsAt[2]);
+    }
+    // the oracle sees the r15 defect: the wall-converted wait, a never-finishing worker and the 60 s step, returns 60 s late
+    for (long long deadlineMs = 25; deadlineMs <= 1000; deadlineMs += 25)
+    {
+        resetFakeWorld(-1, kNsPerMs, stepNs);
+        ASSERT_FALSE(wallConvertedWait(deadlineMs * kNsPerMs));
+        ASSERT_EQ(deadlineMs * kNsPerMs + stepNs, g_fakeSteadyNs);
+        resetFakeWorld(-1, kNsPerMs, stepNs);
+        ASSERT_FALSE(steady_poll::waitSteadyPolled(fakeFinished, fakeAt(deadlineMs * kNsPerMs), 1, fakeSteadyNow, fakeSleep));
+        ASSERT_EQ(deadlineMs * kNsPerMs, g_fakeSteadyNs);
+    }
+    // ...and the 818f15a6 defect: the round-up request ends past every fractional deadline at its last sleep
+    for (const long long fractionNs : fractionsNs)
+    {
+        if (fractionNs == 0) continue;
+        for (const int slice : slices)
+        {
+            const long long leftNs = fractionNs;   // what is left at the last read before a deadline fractionNs past a whole ms
+            ASSERT_TRUE(roundedUpRequestNs(leftNs, slice) > leftNs);
+        }
+    }
+}
+
+// r18 (adversary 383db220:A1 = 43ca31af:A2, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1, TIMING_SWEEP): the probe and the card
+// read compared a time their worker stamped BEFORE its release store with the deadline, so a result stamped at 9999 ms,
+// published at 10005 ms and seen at 10012 ms (deadline 10000 ms) passed; and the poll, waking past the deadline, returned true
+// on any answer it then saw. The poll now alone decides "published by the deadline": an answer is accepted only when seen at a
+// steady read at or before it. Swept on the fake clock: the deadline 0..1000 ms in 25 ms steps (whole and +0.5 ms), the
+// publication from 30 ms before to 30 ms after the deadline (14 offsets, 1 ns and 0.5 ms either side of it included), slices of
+// 1, 2 and 10 ms, and an OS oversleep of every sleep by 0, 1 ns, 0.5 ms, 1 ms, 5 ms or 12 ms. Never an answer published after
+// the deadline; always one published a slice plus an oversleep before it; exact with no oversleep; the wait ends at most one
+// oversleep past the deadline. The hazard rows (published after the deadline, within the oversleep: what the old poll
+// accepted) are counted, so the sweep proves it covers them. Then the finding's own inputs, probe and DXGI.
+TEST(PlaybackBackendApply, TheBoundedWaitAcceptsOnlyAnAnswerPublishedByTheDeadlineAcrossEveryPublishOffsetSliceAndOversleep)
+{
+    const long long offsetsNs[] = {-30 * kNsPerMs, -10 * kNsPerMs, -2 * kNsPerMs, -kNsPerMs, -500000, -1, 0,
+                                   1, 500000, kNsPerMs, 2 * kNsPerMs, 5 * kNsPerMs, 10 * kNsPerMs, 30 * kNsPerMs};
+    const long long oversleepsNs[] = {0, 1, 500000, kNsPerMs, 5 * kNsPerMs, 12 * kNsPerMs};
+    const long long fractionsNs[] = {0, 500000};
+    const int slices[] = {1, 2, 10};
+    int points = 0;
+    int hazardPoints = 0;
+    for (long long deadlineMs = 0; deadlineMs <= 1000; deadlineMs += 25)
+    {
+        for (const long long fractionNs : fractionsNs)
+        {
+            const long long deadline = deadlineMs * kNsPerMs + fractionNs;
+            for (const long long offsetNs : offsetsNs)
+            {
+                const long long finishAt = deadline + offsetNs < 0 ? 0 : deadline + offsetNs;
+                for (const long long overNs : oversleepsNs)
+                {
+                    for (const int slice : slices)
+                    {
+                        const long long sliceNs = slice * kNsPerMs;
+                        resetFakeWorld(finishAt, -1, 0);
+                        g_fakeOversleepNs = overNs;
+                        const bool answered = steady_poll::waitSteadyPolled(fakeFinished, fakeAt(deadline), slice, fakeSteadyNow,
+                                                                            fakeSleep);
+                        if (answered) ASSERT_TRUE(finishAt <= deadline);                       // never a late publication
+                        if (finishAt + sliceNs + overNs <= deadline) ASSERT_TRUE(answered);   // never a timely one missed
+                        if (overNs == 0) ASSERT_EQ(finishAt <= deadline, answered);           // exact with no oversleep
+                        ASSERT_TRUE(g_fakeSteadyNs <= deadline + overNs);                       // one oversleep past, at most
+                        if (finishAt > deadline && finishAt <= g_fakeSteadyNs) ++hazardPoints;
+                        ++points;
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_EQ(41 * 2 * 14 * 6 * 3, points);
+    ASSERT_TRUE(hazardPoints > 0);
+    // the finding's inputs: published at 10005 ms (deadline 10000 ms), the window's thread waking late; the DXGI read's 2005 ms
+    // publication against its 2000 ms deadline. Each 2 ms poll here oversleeps by 7 ms, so the last one wakes at 10007 ms
+    // (2007 ms), past the publication and the deadline.
+    const long long cases[][2] = {{10000, 10005}, {2000, 2005}};
+    for (const auto &c : cases)
+    {
+        resetFakeWorld(c[1] * kNsPerMs, -1, 0);
+        g_fakeOversleepNs = 7 * kNsPerMs;
+        ASSERT_FALSE(steady_poll::waitSteadyPolled(fakeFinished, fakeAt(c[0] * kNsPerMs), 2, fakeSteadyNow, fakeSleep));
+        ASSERT_TRUE(g_fakeSteadyNs > c[1] * kNsPerMs);   // it did see the answer, after the deadline
+    }
+}
+
+namespace
+{
+// r18 (adversary a3ad0e1d:A2): one bounded wait as both callers now run it, in the fake world: the poll, then (not seen by the
+// deadline) the worker's PublishStamp, which it writes stampDelayNs after its release at finishAt and which this waiter can see
+// only once its own steady clock has reached it. withStamp false is the a3ad0e1d caller (the poll alone).
+bool fakeCallerWait(long long deadline, long long finishAt, long long stampDelayNs, int slice, bool withStamp)
+{
+    const bool seen = steady_poll::waitSteadyPolled(fakeFinished, fakeAt(deadline), slice, fakeSteadyNow, fakeSleep);
+    if (seen || !withStamp) return seen;
+    steady_poll::PublishStamp stamp;
+    if (finishAt + stampDelayNs <= g_fakeSteadyNs)
+    {
+        const long long at = finishAt + stampDelayNs;
+        g_fakeStampAtNs = at;
+        stamp.stampAfterPublishing([]() { return fakeAt(g_fakeStampAtNs); });
+    }
+    return stamp.publishedBy(fakeAt(deadline));
+}
+} // namespace
+
+// r18 (adversary a3ad0e1d:A2, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1, TIMING_SWEEP): the poll alone refused an answer
+// released at 9999 ms that a waiter oversleeping to 10012 ms saw after its 10000 ms deadline (the DXGI read: 1999 ms against
+// 2000 ms), so a timely probe wedged the session and a timely card list was dropped. Both callers now also read a stamp the
+// worker takes AFTER its release store. Swept: the deadline 0..1000 ms in 25 ms steps (whole and +0.5 ms), the release 30 ms
+// before to 30 ms after it (14 offsets), the stamp 0, 1 ns, 0.5 ms or 3 ms after the release, slices of 1, 2 and 10 ms and an
+// oversleep of 0, 1 ns, 0.5 ms, 1 ms, 5 ms or 12 ms. Never a late release accepted; every release whose stamp is at or before
+// the deadline accepted (the poll alone misses some of those: counted, so the sweep proves it covers the finding).
+TEST(PlaybackBackendApply, ABoundedWaitKeepsAnAnswerReleasedInTimeButSeenLateAcrossEveryStampDelayOffsetSliceAndOversleep)
+{
+    const long long offsetsNs[] = {-30 * kNsPerMs, -10 * kNsPerMs, -2 * kNsPerMs, -kNsPerMs, -500000, -1, 0,
+                                   1, 500000, kNsPerMs, 2 * kNsPerMs, 5 * kNsPerMs, 10 * kNsPerMs, 30 * kNsPerMs};
+    const long long stampDelaysNs[] = {0, 1, 500000, 3 * kNsPerMs};
+    const long long oversleepsNs[] = {0, 1, 500000, kNsPerMs, 5 * kNsPerMs, 12 * kNsPerMs};
+    const long long fractionsNs[] = {0, 500000};
+    const int slices[] = {1, 2, 10};
+    int points = 0, pollAloneMissed = 0;
+    for (long long deadlineMs = 0; deadlineMs <= 1000; deadlineMs += 25)
+        for (const long long fractionNs : fractionsNs)
+        {
+            const long long deadline = deadlineMs * kNsPerMs + fractionNs;
+            for (const long long offsetNs : offsetsNs)
+            {
+                const long long finishAt = deadline + offsetNs < 0 ? 0 : deadline + offsetNs;
+                for (const long long delayNs : stampDelaysNs)
+                    for (const long long overNs : oversleepsNs)
+                        for (const int slice : slices)
+                        {
+                            resetFakeWorld(finishAt, -1, 0);
+                            g_fakeOversleepNs = overNs;
+                            const bool answered = fakeCallerWait(deadline, finishAt, delayNs, slice, true);
+                            if (answered) ASSERT_TRUE(finishAt <= deadline);                     // never a late release
+                            if (finishAt + delayNs <= deadline) ASSERT_TRUE(answered);           // a timely stamp is kept
+                            ASSERT_TRUE(g_fakeSteadyNs <= deadline + overNs);
+                            resetFakeWorld(finishAt, -1, 0);
+                            g_fakeOversleepNs = overNs;
+                            if (finishAt + delayNs <= deadline && !fakeCallerWait(deadline, finishAt, delayNs, slice, false))
+                                ++pollAloneMissed;
+                            ++points;
+                        }
+            }
+        }
+    ASSERT_EQ(41 * 2 * 14 * 4 * 6 * 3, points);
+    ASSERT_TRUE(pollAloneMissed > 0);
+    // the finding's inputs: released at 9999 ms (1999 ms), each 2 ms poll oversleeping by 12 ms, stamped at once
+    const long long cases[][2] = {{10000, 9999}, {2000, 1999}};
+    for (const auto &c : cases)
+    {
+        resetFakeWorld(c[1] * kNsPerMs, -1, 0);
+        g_fakeOversleepNs = 12 * kNsPerMs;
+        ASSERT_TRUE(fakeCallerWait(c[0] * kNsPerMs, c[1] * kNsPerMs, 0, 2, true));
+        resetFakeWorld(c[1] * kNsPerMs, -1, 0);
+        g_fakeOversleepNs = 12 * kNsPerMs;
+        ASSERT_FALSE(fakeCallerWait(c[0] * kNsPerMs, c[1] * kNsPerMs, 0, 2, false));   // the a3ad0e1d caller refused it
+    }
+}
+
+namespace
+{
+// r18 (adversary 383db220:A6): an install check that answers "installed" at 80 ms, and a window's thread paused for 200 ms
+// right after it started the worker (the detach seam), so no wedge is set when the check answers past a 40 ms deadline.
+std::atomic<int> g_lateCheckReturned{0};
+int installedCheckThatAnswersAt80Ms()
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    g_lateCheckReturned.fetch_add(1);
+    return 1;
+}
+void waiterPausedFor200Ms()
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+}
+struct LateStageSeamsScope
+{
+    LateStageSeamsScope()
+    {
+        g_lateCheckReturned.store(0);
+        playback_backend::setInstalledCheckForTesting(installedCheckThatAnswersAt80Ms);
+        playback_backend::setBeforeDetachForTesting(waiterPausedFor200Ms);
+    }
+    ~LateStageSeamsScope()
+    {
+        playback_backend::setBeforeDetachForTesting(nullptr);
+        playback_backend::setInstalledCheckForTesting(nullptr);
+        playback_backend::setProbeWaitMsForTesting(0);
+    }
+};
+} // namespace
+
+// r18 (adversary 383db220:A2, card PLAYBACK-BACKEND-DLL-CACHE-KEY-SOURCE-1): a frame (or probe) with no DLL beside the exe
+// cached the loader's default/cuda miss, and after the DLL was installed the preset's re-observation (r17 f117acbd:A7) read
+// "installed" from the file check but the probe returned the cached miss without loading anything, so the label said the load
+// failed. An install check that sees the DLL now re-opens that one cached default miss for the next attempt; with no install
+// check the miss stays cached (no per-frame file check).
+TEST(PlaybackBackendApply, AnInstallCheckThatSeesTheDllAfterACachedDefaultMissLetsTheNextProbeLoadIt)
+{
+    Scope scope;   // (the probe's load time is not read: nullptr)
+    ASSERT_EQ(0, llrpGpuPlaybackReconBackendInstalled());   // none beside the test binary
+    ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr));   // the miss is cached
+    CudaDllScope dll(true);   // the DLL is installed now (the seam stands in for its load and create)
+    ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr));   // no check: cached
+    ASSERT_QSTR_EQ(QStringLiteral(""), QString::fromStdString(createdNames()));
+    ASSERT_EQ(1, llrpGpuPlaybackReconBackendInstalled());   // the check sees it...
+    ASSERT_EQ(1, llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr));   // ...the probe loads it
+    ASSERT_QSTR_EQ(QStringLiteral("[cuda]"), QString::fromStdString(createdNames()));
+}
+
+// r18 (adversary 383db220:A2): the same through the backend's own route: the preset turned on after the DLL was added reads
+// CUDA usable, not "load or create failed", when a probe had already cached the miss.
+TEST(PlaybackBackendApply, ThePresetTurnedOnAfterTheDllWasAddedLoadsItEvenAfterACachedMiss)
+{
+    Scope scope;
+    playback_backend::resetProbeLatchForTesting();
+    ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr));   // a frame's miss
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    playback_backend::applyAtStartup(false, false);   // CPU start: the menu's file check reads "not installed"
+    ASSERT_EQ(0, playback_backend::sessionProbe().installed);
+    CudaDllScope dll(true);
+    playback_backend::profilingPresetChanged(true);
+    ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Usable);
+    playback_backend::profilingPresetChanged(false);
+}
+
+// PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 4dd9315f:A1, card PLAYBACK-BACKEND-PRESET-LABEL-AMAZE-ROUTE-1): the preset on at
+// startup with no DLL beside the binary applies its full CUDA environment and labels "CPU recon (profiling preset: not
+// installed)". A DLL added before the first clip was loaded by the playback route's preload, and CUDA recon ran under that
+// label. The absence is pinned in the loader: the preload loads nothing until the preset accepted again re-observes the DLL,
+// and then the label says CUDA.
+TEST(PlaybackBackendApply, ADllAddedAfterAPresetStartReadNotInstalledRunsNoCudaReconUnderThatLabel)
+{
+    Scope scope;
+    playback_backend::resetProbeLatchForTesting();
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+    playback_backend::applyAtStartup(false, false);   // no DLL beside the binary
+    ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: not installed)"), labelNow());
+    assertPresetOnly(true);
+    {
+        CudaDllScope dll(true);   // the DLL is added now, before any clip
+        ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(nullptr));   // the playback route's preload (MainWindow) loads nothing
+        ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr));
+        ASSERT_EQ(std::string(), createdNames());
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: not installed)"), labelNow());
+        playback_backend::profilingPresetChanged(true);   // accepted again: the install check sees the DLL, the probe loads it
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow());
+        ASSERT_EQ(1, llrpGpuPlaybackReconPreloadBackend(nullptr));
+    }
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
+    playback_backend::profilingPresetChanged(false);
+}
+
+namespace
+{
+int installedCheckThatReadsTheDll()
+{
+    return 1;
+}
+} // namespace
+
+// r19 (adversary 6a14e44d:A7 = a3ad0e1d:A4 reverse case, card PLAYBACK-BACKEND-DLL-CACHE-KEY-SOURCE-1): the first file check
+// read the DLL (installed=1), the loader's own read found it gone and cached the default miss, and the session kept
+// Unavailable with installed=1. With the DLL restored, the preset turned on skipped the re-check (it re-checked only
+// installed=0), and the cached miss refused the restored DLL: "load or create failed" under a usable DLL. Any unavailable
+// answer is observed again now.
+TEST(PlaybackBackendApply, ThePresetTurnedOnReobservesAnyUnavailableAnswerAndLoadsARestoredDll)
+{
+    Scope scope;
+    playback_backend::resetProbeLatchForTesting();
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    playback_backend::setInstalledCheckForTesting(installedCheckThatReadsTheDll);   // the first read sees the DLL...
+    playback_backend::applyAtStartup(false, false);   // ...the loader's read finds none beside the binary: a cached miss
+    playback_backend::setInstalledCheckForTesting(nullptr);
+    ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Unavailable);
+    ASSERT_EQ(1, playback_backend::sessionProbe().installed);
+    {
+        CudaDllScope dll(true);   // restored
+        playback_backend::profilingPresetChanged(true);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Usable);
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow());
+    }
+    playback_backend::profilingPresetChanged(false);
+}
+
+namespace
+{
+// r19 (adversary 6a14e44d:A3): the probe thread's deadline as it stands when create returns: create samples the loader's clock
+// and moves this thread's deadline to that sample plus g_deadlineOffsetUs (negative or 0: create returned at or after it).
+std::atomic<long long> g_deadlineOffsetUs{0};
+std::atomic<int> g_lateCreates{0};
+void *createThatReturnsAgainstTheDeadline(const char *backendName)
+{
+    g_lateCreates.fetch_add(1);
+    const long long offset = g_deadlineOffsetUs.load();
+    const long long now = llrpGpuPlaybackReconProbeClockNow();
+    // the setter takes microseconds left from the sample; a past deadline is the sample itself less the lateness in ticks
+    if (offset >= 0) llrpGpuPlaybackReconSetProbeDeadlineForThisThread(now, offset);
+    else llrpGpuPlaybackReconSetProbeDeadlineForThisThread(now + offset * 10, 0);   // QPC ticks >= 10 MHz: at least |offset| us
+    (void)backendName;
+    return &g_cudaBackendSentinel;
+}
+} // namespace
+
+// r19 (adversary 6a14e44d:A3, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the loader read the probe thread's deadline before
+// the create, but a create that returned after it went on to the backend's ABI call (DLL code) and was cached and used. Sweep
+// (TIMING-BOUND-SWEEP): the deadline as it stands when create returns, from 1000 us before the return to the return itself in
+// 25 us steps (late: refused, nothing cached as usable, no second create on the next attempt), and 250 ms to 10 s after it
+// (timely: used). The clock is the loader's own (QPC); the timely side keeps a 250 ms margin so a descheduled test thread cannot
+// move a point across the bound, and the late side is late by construction (the deadline is at or before the sample).
+TEST(PlaybackBackendApply, ACreateThatReturnsAfterTheProbeDeadlineIsNeverUsedAcrossEveryLatenessAndMargin)
+{
+    int points = 0, lateUsed = 0, timelyRefused = 0, secondCreates = 0;
+    std::string firstMiss;
+    std::vector<long long> offsets;
+    for (int k = 0; k <= 40; ++k) offsets.push_back(-1000LL + 25LL * k);   // -1000 .. 0
+    for (const long long margin : {250000LL, 500000LL, 1000000LL, 10000000LL}) offsets.push_back(margin);
+    for (const long long offset : offsets)
+    {
+        Scope scope;
+        llrpSetGpuReconCreateForTesting(createThatReturnsAgainstTheDeadline);
+        g_deadlineOffsetUs.store(offset);
+        g_lateCreates.store(0);
+        const int usable = llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr);
+        llrpGpuPlaybackReconSetProbeDeadlineForThisThread(0, 0);   // this thread's deadline: none again
+        const bool late = offset <= 0;
+        ++points;
+        if (late && usable != 0 && lateUsed++ == 0) firstMiss = "late used at " + std::to_string(offset);
+        if (!late && usable != 1 && timelyRefused++ == 0) firstMiss = "timely refused at " + std::to_string(offset);
+        if (late)
+        {
+            // the late backend stays unusable: the next attempt neither uses it nor creates again
+            if (llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr) != 0 && lateUsed++ == 0)
+                firstMiss = "late backend used on the next attempt at " + std::to_string(offset);
+            if (g_lateCreates.load() != 1) ++secondCreates;
+        }
+        llrpSetGpuReconCreateForTesting(nullptr);
+    }
+    ASSERT_EQ(std::string(), firstMiss);
+    ASSERT_EQ(0, lateUsed);
+    ASSERT_EQ(0, timelyRefused);
+    ASSERT_EQ(0, secondCreates);
+    ASSERT_EQ(41 + 4, points);
+}
+
+// r19 (adversary 6a14e44d:A6, card PLAYBACK-BACKEND-PRESET-LABEL-AMAZE-ROUTE-1): the preset on at startup under a saved GPU
+// safe start labels "CPU recon (profiling preset: GPU safe start)" and applies its CUDA environment. A clip open that lifts the
+// safe start (the GL surface shows another driver) let the playback preload start CUDA recon under that label. Recon is pinned
+// off now until the session observes CUDA again (the preset accepted again), and then the label says CUDA.
+TEST(PlaybackBackendApply, ASafeStartLiftedAtClipOpenRunsNoCudaReconUnderTheSafeStartLabel)
+{
+    Scope scope;
+    playback_backend::resetProbeLatchForTesting();
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+    llrpSetGpuCudaSuppressed(1);   // a saved GPU safe start
+    {
+        CudaDllScope dll(true);   // a usable DLL beside the binary
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: GPU safe start)"), labelNow(false));
+        ASSERT_EQ(std::string(), createdNames());
+        llrpSetGpuCudaSuppressed(0);   // clip open lifts the safe start
+        ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(nullptr));   // the playback route's preload loads nothing
+        ASSERT_EQ(std::string(), createdNames());
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: GPU safe start)"), labelNow(false));
+        playback_backend::profilingPresetChanged(true);   // accepted again: CUDA is observed now
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow(false));
+        ASSERT_EQ(1, llrpGpuPlaybackReconPreloadBackend(nullptr));
+    }
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
+    playback_backend::profilingPresetChanged(false);
+}
+
+namespace
+{
+// r19 (self-review of e9f76751): the loader's pins as the session's own probe finds them when it creates the backend
+std::atomic<int> g_pinsSeenAtCreate{-1};
+int pinsNow()
+{
+    return (llrpGpuPlaybackReconDefaultAbsencePinned() ? 1 : 0) + (llrpGpuPlaybackReconPinnedOff() ? 2 : 0);
+}
+void *createThatRecordsThePins(const char *backendName)
+{
+    g_pinsSeenAtCreate.store(pinsNow());
+    (void)backendName;
+    return &g_cudaBackendSentinel;
+}
+} // namespace
+
+// r19 (incomplete-fix sweep of 4dd9315f:A1 and 6a14e44d:A6 in e9f76751): the session lifted its pins BEFORE its re-observation
+// (observeCuda lifted the safe-start pin before starting the probe, the install check lifted the absence pin before the probe
+// ran), so for the whole probe a render worker could load the DLL under the old "not installed" / "GPU safe start" label. The
+// pins stand while the probe runs (its own thread alone loads past them) and are set again from its answer.
+TEST(PlaybackBackendApply, TheLoadersPinsStandWhileTheSessionReobservesAndLiftOnlyFromItsAnswer)
+{
+    for (int safeStart = 0; safeStart < 2; ++safeStart)
+    {
+        Scope scope;
+        playback_backend::resetProbeLatchForTesting();
+        CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+        if (safeStart) llrpSetGpuCudaSuppressed(1);
+        playback_backend::applyAtStartup(false, false);   // no DLL beside the binary, or a saved safe start
+        const int pinned = safeStart ? 2 : 1;
+        ASSERT_EQ(pinned, pinsNow());
+        llrpSetGpuCudaSuppressed(0);   // the safe start lifted at clip open
+        g_pinsSeenAtCreate.store(-1);
+        llrpSetGpuReconCreateForTesting(createThatRecordsThePins);   // a usable DLL now
+        playback_backend::profilingPresetChanged(true);              // accepted again: observed now
+        ASSERT_EQ(pinned, g_pinsSeenAtCreate.load());                // the pin stood while the probe ran
+        ASSERT_EQ(0, pinsNow());                                     // and was lifted from its answer
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow(false));
+        llrpResetGpuExportBackendForTesting();
+        llrpSetGpuReconCreateForTesting(nullptr);
+        CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
+        playback_backend::profilingPresetChanged(false);
+    }
+}
+
+// r18 (adversary 383db220:A4, card PLAYBACK-BACKEND-PRESET-LABEL-AMAZE-ROUTE-1): Playback/Backend=cpu with MLVAPP_GPU_EXPORT=1
+// and _TRUSTED=1 labelled the session "CPU" while the raw worker ran CUDA recon into the displayed HQ Dual ISO frame. The start
+// is unmanaged ("Environment") now, and so is the preset turned off while that switch is on.
+TEST(PlaybackBackendApply, TheRawWorkersGpuExportSwitchMakesTheStartAndThePresetOffUnmanaged)
+{
+    {
+        Scope scope;   // restores MLVAPP_GPU_EXPORT and _TRUSTED
+        qputenv("MLVAPP_GPU_EXPORT", "1");
+        qputenv("MLVAPP_GPU_EXPORT_TRUSTED", "1");
+        playback_backend::writeSetting(playback_backend::Backend::Cpu);
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_FALSE(playback_backend::sessionDecision().managed);
+        ASSERT_QSTR_EQ(QStringLiteral("Environment"), labelNow());
+    }
+    {
+        Scope scope;
+        playback_backend::resetProbeLatchForTesting();
+        CudaDllScope dll(true);
+        playback_backend::writeSetting(playback_backend::Backend::Cpu);
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_QSTR_EQ(QStringLiteral("CPU"), labelNow());
+        playback_backend::profilingPresetChanged(true);
+        ASSERT_TRUE(playback_backend::sessionDecision().managed);
+        qputenv("MLVAPP_GPU_EXPORT", "1");
+        playback_backend::profilingPresetChanged(false);
+        ASSERT_FALSE(playback_backend::sessionDecision().managed);
+        ASSERT_QSTR_EQ(QStringLiteral("Environment"), labelNow());
+        qunsetenv("MLVAPP_GPU_EXPORT");
+    }
+}
+
+// r18 (adversary 383db220:A6, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the worker started the probe (DLL load, backend
+// create) when the file check answered after the deadline, before the window's thread woke and wedged the session, so the
+// create ran unwedged after the wait had given up on it. The worker reads the deadline before each stage and stops.
+TEST(PlaybackBackendApply, AProbeWorkerStartsNoProbeAfterTheDeadlineEvenBeforeTheWaiterWedges)
+{
+    Scope scope;
+    StuckProbeScope stuck;   // counts every backend create (g_stuckCalls)
+    LateStageSeamsScope seams;
+    playback_backend::setProbeWaitMsForTesting(40);
+    playback_backend::applyAtStartup(false, false);   // Auto: a probe is needed
+    ASSERT_EQ(1, g_lateCheckReturned.load());          // the check answered (80 ms) while the waiter was still paused
+    for (int i = 0; i < 100 && g_stuckCalls.load() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    ASSERT_EQ(0, g_stuckCalls.load());                 // and no create started after the deadline
+    ASSERT_EQ(1, llrpGpuPlaybackReconWedged());
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: probe timed out)"), labelNow());
+}
+
+namespace
+{
+// r11 (Grok G4): holds the backend mutex on a thread of its own, as a probe stuck in create holds it, and marks the session
+// wedged, as PlaybackBackend does when that probe times out. Torn down (a failed assert included): the wedge is cleared and the
+// mutex let go, so a read a regression left waiting returns and the later tests run.
+struct HeldBackendMutexScope
+{
+    std::mutex m;
+    std::condition_variable cv;
+    bool held = false;
+    bool release = false;
+    std::thread holder;
+
+    HeldBackendMutexScope()
+    {
+        holder = std::thread([this]() {
+            llrpHoldGpuReconBackendMutexForTesting(1);
+            std::unique_lock<std::mutex> lock(m);
+            held = true;
+            cv.notify_all();
+            cv.wait(lock, [this]() { return release; });
+            llrpHoldGpuReconBackendMutexForTesting(0);   // the thread that took it lets it go
+        });
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [this]() { return held; });
+        llrpGpuPlaybackReconSetWedged(1);
+    }
+    ~HeldBackendMutexScope()
+    {
+        llrpGpuPlaybackReconSetWedged(0);
+        {
+            std::lock_guard<std::mutex> lock(m);
+            release = true;
+        }
+        cv.notify_all();
+        holder.join();
+    }
+};
+
+// What one read answered, and whether it answered at all (shared with the thread that runs it, which may outlive the test).
+struct ReadResult
+{
+    std::mutex m;
+    std::condition_variable cv;
+    std::atomic<bool> done{false};   // r17 (f117acbd:A1 sibling): peeked with no lock, stored after the fields
+    long long value = 0;
+    std::string text;
+};
+
+// Runs read on a thread of its own and waits at most boundMs for it: a read that waits on the held mutex fails the test instead
+// of hanging the suite (it returns once the scope lets the mutex go).
+std::shared_ptr<ReadResult> readWithin(int which, int boundMs, bool *answered)
+{
+    const std::shared_ptr<ReadResult> result = std::make_shared<ReadResult>();
+    (void)detachOrKeep(new std::thread([result, which]() {
+        long long value = 0;
+        std::string text;
+        int rc = 0;
+        switch (which)
+        {
+        case 0: text = playback_backend::reconRetainedOutstandingText().toStdString(); break;
+        case 1: text = playback_backend::reconClipDimsBusyRefusalsText().toStdString(); break;
+        case 2: value = llrpGpuPlaybackReconRetainedOutstandingCount(); break;
+        case 3: value = static_cast<long long>(llrpGpuPlaybackReconClipDimsChangeRefusals() == LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN); break;
+        case 4: value = llrpGpuPlaybackReconReducedIsoNotchAvailable(); break;
+        case 5: value = llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture(1u, &rc) * 1000 + rc; break;
+        default: value = llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(0x5157ULL); break;
+        }
+        {
+            std::lock_guard<std::mutex> lock(result->m);
+            result->value = value;
+            result->text = text;
+        }
+        result->done.store(true, std::memory_order_release);   // r17 (f117acbd:A1 sibling): after the mutex is let go
+        result->cv.notify_all();
+    }));   // r14 (pass 25 A1 class): a failed detach keeps the handle, never std::terminate
+    // r16 (adversary pass 28 A1 sibling on 62bcf2f0): the bound is a steady poll, so a wall clock step neither cuts nor stretches it.
+    // r17 (adversary f117acbd:A1 sibling): the peek takes no lock, so a thread paused inside its publication cannot stretch it
+    *answered = steady_poll::waitSteadyPolled([&result]() {
+        return result->done.load(std::memory_order_acquire);
+    }, std::chrono::steady_clock::now() + std::chrono::milliseconds(boundMs));
+    return result;
+}
+} // namespace
+
+// r11 (Grok G4 on ac39795e): r10's A1 fix left the playback session summary's two counts waiting on the backend mutex, and every
+// Play then Stop reaches them on the window's thread (beginPlaybackSmokeTelemetry reads no backend count; finish reads both),
+// so a wedged CPU session froze at its first Stop. With the mutex held as a stuck probe holds it, every read a wedged session
+// can reach answers within the bound: the summary's texts read "unknown", the raw counts their UNKNOWN values, the notch read
+// "no backend", the copy to GL -3, and a release is queued for the next holder instead of waiting.
+TEST(PlaybackBackendApply, AWedgedSessionsStopSummaryAndEveryBackendReadAnswerWithoutWaitingOnTheHeldMutex)
+{
+    Scope scope;
+    ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));   // a loaded backend: the reads have a real answer
+    const int boundMs = 2000;
+    {
+        HeldBackendMutexScope held;
+        ASSERT_EQ(1, llrpGpuPlaybackReconWedged());
+        for (int which = 0; which <= 6; ++which)
+        {
+            bool answered = false;
+            const std::shared_ptr<ReadResult> r = readWithin(which, boundMs, &answered);
+            ASSERT_TRUE(answered);
+            if (which <= 1) ASSERT_EQ(std::string("unknown"), r->text);
+            if (which == 2) ASSERT_EQ((long long)LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN, r->value);
+            if (which == 3) ASSERT_EQ(1LL, r->value);
+            if (which == 4) ASSERT_EQ(-1LL, r->value);
+            if (which == 5) ASSERT_EQ(-3LL, r->value);   // returned 0, rc -3: no backend
+            if (which == 6) ASSERT_EQ(1LL, r->value);    // queued
+        }
+    }
+    // not wedged, the mutex free: the same reads answer from the backend again (the queued release ran; it was no token of it)
+    ASSERT_EQ(0, llrpGpuPlaybackReconWedged());
+    ASSERT_QSTR_EQ(QStringLiteral("0"), playback_backend::reconRetainedOutstandingText());
+    ASSERT_QSTR_EQ(QStringLiteral("0"), playback_backend::reconClipDimsBusyRefusalsText());
+    ASSERT_EQ(1, llrpGpuPlaybackReconReducedIsoNotchAvailable());
+}
+
+// r11 (adversary A2 on 73f48105): a caller that passed its wedge check before the lock and waited there while the probe held
+// the mutex used to take the backend once it got the lock. The under-lock availability check reads the latched wedge again, so
+// that caller refuses: the preload a waiting caller makes answers 0 although a (here: fake) backend is loaded.
+TEST(PlaybackBackendApply, ACallerThatWaitedOnTheLockThroughTheWedgeRefusesOnceItGetsIt)
+{
+    Scope scope;
+    ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));
+    llrpGpuPlaybackReconSetWedged(0);
+    // the holder stands in for the probe stuck in create: it takes the mutex, and lets it go when told (the probe returning)
+    std::mutex m;
+    std::condition_variable cv;
+    bool held = false;
+    bool release = false;
+    std::thread holder([&]() {
+        llrpHoldGpuReconBackendMutexForTesting(1);
+        std::unique_lock<std::mutex> lock(m);
+        held = true;
+        cv.notify_all();
+        cv.wait(lock, [&]() { return release; });
+        llrpHoldGpuReconBackendMutexForTesting(0);
+    });
+    {
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [&]() { return held; });
+    }
+    std::atomic<int> preload{-1};
+    std::thread waiter([&preload]() {
+        double ms = 0.0;
+        preload.store(llrpGpuPlaybackReconPreloadBackend(&ms));   // not wedged yet: passes the check, waits on the mutex
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const int whileHeld = preload.load();
+    llrpGpuPlaybackReconSetWedged(1);   // the probe times out while the waiter waits
+    {
+        std::lock_guard<std::mutex> lock(m);
+        release = true;                 // then the probe returns late and lets the mutex go
+    }
+    cv.notify_all();
+    holder.join();
+    waiter.join();
+    llrpGpuPlaybackReconSetWedged(0);
+    ASSERT_EQ(-1, whileHeld);           // it was waiting on the lock
+    ASSERT_EQ(0, preload.load());       // and refused once it got it
+}
+
+// r13 (adversary pass 22 A2 on 864085d3): the render worker that passed its wedge check and then waited on the mutex a probe
+// stuck in create holds used to wait for good (setting the wedge could not wake pthread_mutex_lock), and the dialog waited for
+// that worker with no deadline. It now leaves once the wedge is set, while the mutex is STILL held. RED before r13: the waiter
+// answered only after the holder let go.
+TEST(PlaybackBackendApply, ACallerWaitingOnAStuckHolderLeavesWhenTheWedgeIsSetWithoutTheMutexBeingFreed)
+{
+    Scope scope;
+    ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));
+    llrpGpuPlaybackReconSetWedged(0);
+    struct Shared { std::mutex m; std::condition_variable cv; bool held = false; bool release = false; bool done = false; int preload = -1; };
+    const std::shared_ptr<Shared> s = std::make_shared<Shared>();
+    std::thread holder([s]() {
+        llrpHoldGpuReconBackendMutexForTesting(1);
+        std::unique_lock<std::mutex> lock(s->m);
+        s->held = true;
+        s->cv.notify_all();
+        s->cv.wait(lock, [s]() { return s->release; });
+        llrpHoldGpuReconBackendMutexForTesting(0);
+    });
+    {
+        std::unique_lock<std::mutex> lock(s->m);
+        s->cv.wait(lock, [s]() { return s->held; });
+    }
+    std::thread waiter([s]() {
+        double ms = 0.0;
+        const int rc = llrpGpuPlaybackReconPreloadBackend(&ms);   // not wedged yet: passes the check, waits on the mutex
+        std::lock_guard<std::mutex> lock(s->m);
+        s->preload = rc;
+        s->done = true;
+        s->cv.notify_all();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    bool doneWhileHeld = false;
+    {
+        std::lock_guard<std::mutex> lock(s->m);
+        doneWhileHeld = s->done;
+    }
+    llrpGpuPlaybackReconSetWedged(1);   // the probe times out; the holder keeps the mutex
+    bool leftWhileStillHeld = false;
+    int preload = -1;
+    {
+        std::unique_lock<std::mutex> lock(s->m);
+        leftWhileStillHeld = s->cv.wait_for(lock, std::chrono::milliseconds(2000), [s]() { return s->done; });
+        preload = s->preload;
+        s->release = true;              // now let go (a regression's waiter returns here instead of hanging the suite)
+    }
+    s->cv.notify_all();
+    holder.join();
+    waiter.join();
+    llrpGpuPlaybackReconSetWedged(0);
+    ASSERT_FALSE(doneWhileHeld);        // it was waiting on the lock
+    ASSERT_TRUE(leftWhileStillHeld);    // RED before r13: false
+    ASSERT_EQ(0, preload);              // and it refused: no backend for a wedged session
+}
+
+namespace
+{
+// The slice seam for the sweep below: slice wedgeAt sets the wedge and times out; slice acquireAt takes the (free) mutex for
+// real and reports it held; every other slice times out. A safety wedge at slice 4000 keeps a regression from spinning forever.
+std::atomic<int> g_sliceCalls{0};
+int g_sliceWedgeAt = -1;
+int g_sliceAcquireAt = -1;
+int g_sliceSafety = 4000;
+
+int sliceForSweep(unsigned slice)
+{
+    g_sliceCalls.fetch_add(1);
+    if ((int)slice == g_sliceAcquireAt)
+    {
+        // r16 (adversary pass 28 A2 on 62bcf2f0): the wedge set in the same slice the mutex comes free (the GUI thread latches
+        // it while this waiter pauses, then the probe returns and unlocks before the next trylock): set before the take
+        if ((int)slice == g_sliceWedgeAt) llrpGpuPlaybackReconSetWedged(1);
+        llrpHoldGpuReconBackendMutexForTesting(1);
+        return 0;
+    }
+    if ((int)slice == g_sliceWedgeAt || (int)slice >= g_sliceSafety) llrpGpuPlaybackReconSetWedged(1);
+    return 1;   // timed out
+}
+} // namespace
+
+// r13 (adversary pass 22 A2), TIMING-BOUND-SWEEP: the wait loop's two timing inputs are the slice the wedge is set in and the
+// slice the holder lets go in. Swept with the slice seam (no real time): wedge slice 0..40 against a holder that lets go in
+// slice 0, 1, 5, 20, 40 or never. A waiter leaves in the slice the wedge is set (exactly wedgeAt + 1 slices, nothing taken, the
+// UNKNOWN answer) unless the mutex was free first (exactly acquireAt + 1 slices, a real answer, the mutex let go after).
+TEST(PlaybackBackendApply, TheBackendLockWaitLeavesInTheSliceTheWedgeIsSetSweptAcrossBothTimingInputs)
+{
+    Scope scope;
+    llrpGpuPlaybackReconSetWedged(0);
+    const int acquireCases[] = {0, 1, 5, 20, 40, -1};
+    int points = 0;
+    struct SeamScope
+    {
+        SeamScope() { llrpSetGpuReconLockSliceForTesting(sliceForSweep); }
+        ~SeamScope() { llrpSetGpuReconLockSliceForTesting(nullptr); llrpGpuPlaybackReconSetWedged(0); }
+    } seam;
+    for (int wedgeAt = 0; wedgeAt <= 40; ++wedgeAt)
+    {
+        for (int acquireAt : acquireCases)
+        {
+            llrpGpuPlaybackReconSetWedged(0);
+            g_sliceCalls.store(0);
+            g_sliceWedgeAt = wedgeAt;
+            g_sliceAcquireAt = acquireAt;
+            const int count = llrpGpuPlaybackReconRetainedOutstandingCount();
+            const int calls = g_sliceCalls.load();
+            llrpGpuPlaybackReconSetWedged(0);
+            // r16 (pass 28 A2): a take in the wedge's own slice reads the wedge again, lets the mutex go and answers UNKNOWN
+            const bool acquiredFirst = acquireAt >= 0 && acquireAt < wedgeAt;
+            llrpGpuPlaybackReconBackendInfo_t info;
+            if (acquiredFirst)
+            {
+                ASSERT_EQ(acquireAt + 1, calls);
+                ASSERT_TRUE(count != LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN);
+                ASSERT_EQ(1, llrpGpuPlaybackReconGetBackendInfoWithin(&info, 0));   // it let the mutex go
+            }
+            else
+            {
+                ASSERT_EQ(wedgeAt + 1, calls);
+                ASSERT_EQ((int)LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN, count);
+                ASSERT_EQ(1, llrpGpuPlaybackReconGetBackendInfoWithin(&info, 0));   // nothing kept: the refusing take let it go
+            }
+            ++points;
+        }
+    }
+    ASSERT_EQ(41 * 6, points);
+}
+
+// r11 (adversary A4 on 73f48105): a preset start whose recon probe timed out still requests GPU AMaZE, whose create (on the
+// window's thread for the texture present) would stall on the same stuck driver. Every AMaZE entry that can create refuses
+// while the session is wedged, before it loads the DLL.
+TEST(PlaybackBackendApply, AWedgedSessionsAmazeProbeRefusesBeforeItLoads)
+{
+    Scope scope;
+    llrpGpuPlaybackReconSetWedged(1);
+    const GpuAmazeDebayerBackendAvailability wedged = gpuAmazeDebayerProbeBackend();
+    std::vector<uint16_t> out(64 * 64 * 3);
+    std::vector<float> in(64 * 64);
+    QString offscreenReason;
+    const bool offscreen = gpuAmazeDebayerApplyGpuOffscreen(in.data(), out.data(), 64, 64, &offscreenReason);
+    llrpGpuPlaybackReconSetWedged(0);
+    ASSERT_FALSE(wedged.available);
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA probe timed out at startup"), wedged.reason);
+    ASSERT_FALSE(offscreen);
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA probe timed out at startup"), offscreenReason);
+    // not wedged, the same probe reaches the loader (and names what it found there instead)
+    ASSERT_TRUE(gpuAmazeDebayerProbeBackend().reason != QStringLiteral("CUDA probe timed out at startup"));
+}
+
+// r10 adversary A10 on 71e67f52: the start still READS the setting (its one log line names it); it applies and probes nothing.
+TEST(PlaybackBackendApply, AnAutomationRunReadsTheSettingButNeverAppliesOrProbes)
+{
+    Scope scope;
+    playback_backend::writeSetting(playback_backend::Backend::Cuda);
+    // no fake installed: installing it marks the loader attempted, and a probe here would mark it so too
+    playback_backend::applyAtStartup(true, false);
+    ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
+    assertBackendRows(false);
+    assertPresetOnly(false);
+    ASSERT_QSTR_EQ(QString(), labelNow());
+
+    playback_backend::applyAtStartup(false, true);   // a --gpu-* flag: the explicit request wins
+    ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
+    assertBackendRows(false);
+    ASSERT_QSTR_EQ(QStringLiteral("Command line"), labelNow());
+}
+
+// pass-2 A1 (10a55068): the policy's "managed" and CrashForensics' unset agree for every marker value, so a CPU start never
+// logs applied=cleared while the bundle stays on: a marker of "0" / "false" / "off" / "no" makes the values the user's own
+// (an explicit request: unmanaged, untouched), any other non-empty marker makes them GUI-set (cleared).
+TEST(PlaybackBackendApply, TheManagedTestAndTheUnsetAgreeForEveryMarkerValue)
+{
+    for (const char *marker : {"1", "yes", "2", "0", "false", "off", "no", " "})
+    {
+        Scope scope;
+        playback_backend::writeSetting(playback_backend::Backend::Cpu);
+        for (const auto &row : kBackendRows)
+        {
+            qputenv(row[0], QByteArray(row[2]));
+            qputenv(row[1], QByteArray(marker));
+        }
+        const bool managed = playback_backend::managedGpuEnvPresent([](const char *name) { return qgetenv(name); });
+        ASSERT_EQ(!managed, playback_backend::externalGpuEnvPresent([](const char *name) { return qgetenv(name); }));
+        playback_backend::applyAtStartup(false, false);
+        for (const auto &row : kBackendRows) ASSERT_EQ(!managed, qEnvironmentVariableIsSet(row[0]));
+        ASSERT_EQ(managed, playback_backend::sessionDecision().managed);
+        ASSERT_QSTR_EQ(managed ? QStringLiteral("CPU") : QStringLiteral("Environment"), labelNow());
+    }
+}
+
+// pass-2 A2 (10a55068): the breaker's own record of a loss in this process.
+TEST(PlaybackBackendApply, TheBreakerReportsALossInThisSessionOnly)
+{
+    Scope scope;   // the queued loss handler writes its record into this run's own settings store
+    GpuDeviceLossBreaker::resetForTesting();
+    ASSERT_FALSE(GpuDeviceLossBreaker::sessionLost());
+    GpuFieldTelemetry::CudaFault notLoss;
+    notLoss.rc = -1;
+    notLoss.cudaCode = 2;   // out of memory: not a device loss
+    GpuDeviceLossBreaker::onFault(notLoss);
+    ASSERT_FALSE(GpuDeviceLossBreaker::sessionLost());
+    GpuFieldTelemetry::CudaFault loss;
+    loss.dll = "recon";
+    loss.stage = "recon:run";
+    loss.rc = -1;
+    loss.cudaCode = 702;
+    loss.cudaName = "cudaErrorLaunchTimeout";
+    loss.site = "playback backend test";
+    GpuDeviceLossBreaker::onFault(loss);
+    ASSERT_TRUE(GpuDeviceLossBreaker::sessionLost());
+    if (QCoreApplication::instance()) QCoreApplication::processEvents();   // drain the queued handler while isolated
+    GpuDeviceLossBreaker::resetForTesting();
+    ASSERT_FALSE(GpuDeviceLossBreaker::sessionLost());
+}
+
+// r4, adversary A1 (d68fe402): the startup probe runs before main() constructs the application (main.cpp applyAtStartup,
+// then MyApplication). A loss it delivers then used to set the session flag with nothing queued: no notice, no RecentLosses
+// entry, and two such starts never set the persisted safe start. The loss now waits for deliverPendingSessionLoss, which
+// main() calls right after the application exists, and is handled there exactly once.
+namespace
+{
+QStringList storedRecentLosses()
+{
+    const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+    return s->value(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeyRecentLosses)).toStringList();
+}
+
+bool storedSafeStart()
+{
+    const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+    return s->value(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartEnabled), false).toBool();
+}
+} // namespace
+
+TEST(PlaybackBackendApply, AStartupLossBeforeTheApplicationExistsIsHandledOnceTheApplicationExists)
+{
+    Scope scope;
+    GpuFieldTelemetry::CudaFault loss;
+    loss.dll = "recon";
+    loss.stage = "create:device_count";
+    loss.rc = -1;
+    loss.cudaCode = 702;
+    loss.cudaName = "cudaErrorLaunchTimeout";
+    loss.site = "startup probe test";
+    for (int start = 1; start <= 2; ++start)   // two starts that each lose the device in the probe
+    {
+        GpuDeviceLossBreaker::resetForTesting();   // a new process: the settings store (RecentLosses) is kept
+        QStringList notices;
+        GpuDeviceLossBreaker::setNoticeSink([&notices](const QString &text) { notices << text; });
+        GpuDeviceLossBreaker::setApplicationAbsentForTesting(true);   // before MyApplication
+        GpuDeviceLossBreaker::onFault(loss);
+        ASSERT_TRUE(GpuDeviceLossBreaker::sessionLost());
+        ASSERT_EQ(1, llrpGpuCudaSuppressed());
+        GpuDeviceLossBreaker::deliverPendingSessionLoss();   // a call before the app exists claims nothing
+        QCoreApplication::processEvents();
+        ASSERT_EQ(0, (int)notices.size());
+        ASSERT_EQ(start - 1, (int)storedRecentLosses().size());
+
+        GpuDeviceLossBreaker::setApplicationAbsentForTesting(false);   // MyApplication constructed
+        GpuDeviceLossBreaker::deliverPendingSessionLoss();
+        GpuDeviceLossBreaker::deliverPendingSessionLoss();   // a second call queues nothing more
+        QCoreApplication::processEvents();
+        ASSERT_EQ(1, (int)notices.size());
+        ASSERT_FALSE(notices.at(0).isEmpty());
+        ASSERT_EQ(start, (int)storedRecentLosses().size());
+        ASSERT_EQ(start == 2, storedSafeStart());   // two losses on one profile within ten minutes set the safe start
+
+        GpuDeviceLossBreaker::onFault(loss);   // a later fault in the same session is not a second loss
+        GpuDeviceLossBreaker::deliverPendingSessionLoss();
+        QCoreApplication::processEvents();
+        ASSERT_EQ(1, (int)notices.size());
+        ASSERT_EQ(start, (int)storedRecentLosses().size());
+    }
+    GpuDeviceLossBreaker::resetForTesting();
+}
+
+// r5 (key3, sol and fable B1 / B2 on 612be3b6): a safe start across real starts. Each start is install() (with the card read
+// and the GL identity seamed), applyAtStartup and a clip open, over one kept settings store.
+namespace
+{
+using Card = GpuDeviceLossBreakerCore::GpuIdentity;
+
+const char *const kStoredRenderer = "NVIDIA GeForce RTX 3060|PCIe|SSE2";   // as noteGlIdentity stores GL_RENDERER
+const char *const kCardName = "NVIDIA GeForce RTX 3060";                   // as the display adapter names it
+
+// Declared after Scope: the queued handlers run and the breaker is reset while the store is still isolated.
+struct BreakerScope
+{
+    QStringList notices;
+    int cardReads = 0;
+    bool glSurface = false;   // no GL surface exists yet at install(), so the GL identity is blank there
+
+    ~BreakerScope() { stop(); }
+    void stop()
+    {
+        QCoreApplication::processEvents();
+        GpuFieldTelemetry::setFaultListener(nullptr);
+        GpuDeviceLossBreaker::resetForTesting();
+    }
+    void newProcess(const std::vector<Card> &cards, const Card &gl)
+    {
+        stop();
+        llrpResetGpuExportBackendForTesting();
+        g_createdNames.clear();
+        for (const auto &row : kBackendRows)
+        {
+            if (qEnvironmentVariableIsSet(row[1])) qunsetenv(row[0]);
+            qunsetenv(row[1]);
+        }
+        notices.clear();
+        cardReads = 0;
+        glSurface = false;
+        GpuDeviceLossBreaker::installForTesting(
+            [this, cards]() { ++cardReads; return cards; },
+            [this, gl]() {
+                GpuFieldTelemetry::GlIdentity id;
+                if (!glSurface) return id;
+                id.renderer = QString::fromStdString(gl.renderer);
+                id.driver = QString::fromStdString(gl.driver);
+                return id;
+            });
+        GpuDeviceLossBreaker::setNoticeSink([this](const QString &text) { notices << text; });
+    }
+    void startAndOpenAClip(const std::vector<Card> &cards, const Card &gl = Card())
+    {
+        newProcess(cards, gl);
+        playback_backend::applyAtStartup(false, false);
+        glSurface = true;
+        GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
+    }
+};
+
+void storeSafeStart(const char *renderer, const char *driver)
+{
+    const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+    s->setValue(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartEnabled), true);
+    s->setValue(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartGlRenderer), QString::fromUtf8(renderer));
+    s->setValue(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartDriver), QString::fromLatin1(driver));
+    s->sync();
+}
+
+std::string storedIdentity()
+{
+    const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+    return (s->value(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartGlRenderer)).toString() + QStringLiteral(" @ ")
+            + s->value(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartDriver)).toString()).toStdString();
+}
+
+void assertStillSafe(const BreakerScope &breaker)
+{
+    ASSERT_TRUE(storedSafeStart());
+    ASSERT_EQ(1, llrpGpuCudaSuppressed());
+    ASSERT_EQ(std::string(), createdNames());   // no CUDA work on a suppressed start, not even to read an identity
+    ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
+    ASSERT_TRUE(GpuDeviceLossBreaker::startedSafe());
+    ASSERT_EQ(1, (int)breaker.notices.size());
+    ASSERT_EQ(std::string(GpuDeviceLossBreakerCore::kNoticeStartup), breaker.notices.at(0).toStdString());
+}
+
+void loseTheDeviceInTheStartupProbe(BreakerScope &breaker)
+{
+    breaker.newProcess({}, Card());
+    GpuFieldTelemetry::CudaFault loss;
+    loss.dll = "recon";
+    loss.stage = "create:device_count";
+    loss.rc = -1;
+    loss.cudaCode = 702;
+    loss.cudaName = "cudaErrorLaunchTimeout";
+    loss.site = "startup probe test";
+    GpuDeviceLossBreaker::setApplicationAbsentForTesting(true);
+    GpuDeviceLossBreaker::onFault(loss);
+    GpuDeviceLossBreaker::setApplicationAbsentForTesting(false);
+    GpuDeviceLossBreaker::deliverPendingSessionLoss();
+    QCoreApplication::processEvents();
+}
+} // namespace
+
+// B1: a plain start in a safe start makes no GL surface, so the GL identity stays blank; the card read brings the GPU back.
+TEST(PlaybackBackendApply, ADriverOrGpuChangeClearsASafeStartAtAPlainStart)
+{
+    for (const playback_backend::Backend setting : {playback_backend::Backend::Auto, playback_backend::Backend::Cuda})
+    {
+        for (const Card &now : {Card{kCardName, "611.02"}, Card{"NVIDIA GeForce RTX 4090", "610.74"}})
+        {
+            Scope scope;
+            CudaDllScope dll(true);
+            BreakerScope breaker;
+            playback_backend::writeSetting(setting);
+            storeSafeStart(kStoredRenderer, "610.74");
+            breaker.startAndOpenAClip({now});
+            ASSERT_FALSE(storedSafeStart());
+            ASSERT_EQ(1, breaker.cardReads);
+            ASSERT_EQ(0, llrpGpuCudaSuppressed());
+            ASSERT_FALSE(GpuDeviceLossBreaker::startedSafe());
+            ASSERT_EQ(0, (int)breaker.notices.size());
+            ASSERT_EQ(std::string("[cuda]"), createdNames());   // this very start uses the GPU again
+            assertBackendRows(true);
+            ASSERT_QSTR_EQ(setting == playback_backend::Backend::Cuda ? QStringLiteral("CUDA") : QStringLiteral("CUDA (Auto)"),
+                           labelNow(GpuDeviceLossBreaker::sessionLost()));
+        }
+    }
+}
+
+// The controls: the same card and driver, a second card beside it, and nothing readable each keep the flag and its record.
+TEST(PlaybackBackendApply, ASafeStartStaysOnTheSameCardAndDriverAndOnAnUnreadableIdentity)
+{
+    for (const playback_backend::Backend setting : {playback_backend::Backend::Auto, playback_backend::Backend::Cuda})
+    {
+        const std::vector<std::vector<Card>> reads = {
+            {Card{kCardName, "610.74"}},
+            {Card{"NVIDIA GeForce RTX 4090", "610.74"}, Card{kCardName, "610.74"}},
+            {Card{kCardName, ""}},
+            {},
+        };
+        for (const std::vector<Card> &cards : reads)
+        {
+            Scope scope;
+            CudaDllScope dll(true);
+            BreakerScope breaker;
+            playback_backend::writeSetting(setting);
+            storeSafeStart(kStoredRenderer, "610.74");
+            for (int start = 0; start < 2; ++start)
+            {
+                breaker.startAndOpenAClip(cards);
+                assertStillSafe(breaker);
+                assertBackendRows(false);
+                ASSERT_EQ(std::string(kStoredRenderer) + " @ 610.74", storedIdentity());
+            }
+        }
+    }
+}
+
+// r7 (r6 pass-3 adversary A1 on f2de3792): two cards, the RTX 3060 the flag was set on and an RTX 4090, both still in the
+// machine at 610.74. The card read fails (an empty read), and the user's own GL variables put the GL surface on the 4090.
+// GL names one card of maybe several, so it cannot say the 3060 is gone: the flag and its record stay. A card read that
+// worked and does not hold the 3060 is the control: that start clears.
+TEST(PlaybackBackendApply, AnEmptyCardReadNeverLetsTheGlCardStandForEveryCard)
+{
+    const Card other = {"NVIDIA GeForce RTX 4090|PCIe|SSE2", "610.74"};
+    for (const playback_backend::Backend setting : {playback_backend::Backend::Auto, playback_backend::Backend::Cuda})
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        BreakerScope breaker;
+        playback_backend::writeSetting(setting);
+        storeSafeStart(kStoredRenderer, "610.74");
+        qputenv("MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT", QByteArrayLiteral("1"));
+        for (int start = 0; start < 2; ++start)
+        {
+            breaker.startAndOpenAClip({}, other);
+            assertStillSafe(breaker);
+            ASSERT_EQ(std::string(kStoredRenderer) + " @ 610.74", storedIdentity());
+        }
+        breaker.startAndOpenAClip({Card{"NVIDIA GeForce RTX 4090", "610.74"}}, other);
+        ASSERT_FALSE(storedSafeStart());
+        ASSERT_EQ(0, llrpGpuCudaSuppressed());
+    }
+}
+
+// r7b (adversary A2 on 5762235b): the startup card read holds the RTX 3060 at 610.74, the flag's own card and driver, and
+// the GL surface at the first clip names the same card at 611.02. The driver changed between the two reads, so the flag
+// clears at that clip. Both at 610.74 is the control: that start stays safe.
+TEST(PlaybackBackendApply, TheStoredCardAtAnotherDriverInEitherReadClearsTheSafeStart)
+{
+    for (const playback_backend::Backend setting : {playback_backend::Backend::Auto, playback_backend::Backend::Cuda})
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        BreakerScope breaker;
+        playback_backend::writeSetting(setting);
+        storeSafeStart(kStoredRenderer, "610.74");
+        qputenv("MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT", QByteArrayLiteral("1"));
+        breaker.startAndOpenAClip({Card{kCardName, "610.74"}}, Card{kStoredRenderer, "610.74"});
+        assertStillSafe(breaker);
+        breaker.startAndOpenAClip({Card{kCardName, "610.74"}}, Card{kStoredRenderer, "611.02"});
+        ASSERT_FALSE(storedSafeStart());
+        ASSERT_EQ(0, llrpGpuCudaSuppressed());
+    }
+}
+
+// r7b (adversary A3 on 5762235b): a stored name that is only the vendor's or only a number names no card. The card read
+// finds the RTX 3060 at 610.74: that is recorded and the flag stays, never lifted as if the stored card were gone.
+TEST(PlaybackBackendApply, AStoredNameOfOnlyTheVendorOrANumberNeverLiftsTheSafeStart)
+{
+    for (const char *name : {"NVIDIA", "NVIDIA|PCIe|SSE2", "1", "nvidia nvidia"})
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        BreakerScope breaker;
+        playback_backend::writeSetting(playback_backend::Backend::Auto);
+        storeSafeStart(name, "610.74");
+        breaker.startAndOpenAClip({Card{kCardName, "610.74"}});
+        assertStillSafe(breaker);
+        ASSERT_EQ(std::string(kCardName) + " @ 610.74", storedIdentity());
+    }
+}
+
+// r8 (adversary A1 on e8b135b5): the adversary's stored names, through the settings store as UTF-8: the vendor's words, a
+// trademark sign or a combining mark after the vendor's name, a number in exponent form. Each is unknown, so the card read is
+// recorded and the flag stays.
+TEST(PlaybackBackendApply, AStoredNameOfVendorWordsANumberOrNonAsciiNeverLiftsTheSafeStart)
+{
+    for (const char *name : {"NVIDIA Corporation", "NVIDIA\xC2\xAE", "NVIDIA\xCD\x8F", "1e3", "NVIDIA(R)"})
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        BreakerScope breaker;
+        playback_backend::writeSetting(playback_backend::Backend::Auto);
+        storeSafeStart(name, "610.74");
+        breaker.startAndOpenAClip({Card{kCardName, "610.74"}});
+        assertStillSafe(breaker);
+        ASSERT_EQ(std::string(kCardName) + " @ 610.74", storedIdentity());
+    }
+}
+
+// B2: two startup-probe losses store a safe start with no identity. The first real identity is recorded with the flag kept,
+// whether the GL surface of a start with the user's own GPU variables gives it or the card read does; a later driver clears.
+TEST(PlaybackBackendApply, ASafeStartSetByStartupProbeLossesSurvivesTheFirstRealIdentity)
+{
+    for (const bool fromGl : {true, false})
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        BreakerScope breaker;
+        playback_backend::writeSetting(playback_backend::Backend::Auto);
+        loseTheDeviceInTheStartupProbe(breaker);
+        ASSERT_FALSE(storedSafeStart());
+        loseTheDeviceInTheStartupProbe(breaker);
+        ASSERT_TRUE(storedSafeStart());
+        ASSERT_EQ(std::string(" @ "), storedIdentity());
+
+        const auto start = [&breaker, fromGl](const char *driver) {
+            if (fromGl)
+            {
+                qputenv("MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT", QByteArrayLiteral("1"));
+                qputenv("MLVAPP_GPU_PLAYBACK_RECON", QByteArrayLiteral("1"));
+                breaker.startAndOpenAClip({}, Card{kStoredRenderer, driver});
+            }
+            else
+            {
+                breaker.startAndOpenAClip({Card{kCardName, driver}});
+            }
+        };
+        const std::string recorded = std::string(fromGl ? kStoredRenderer : kCardName) + " @ 610.74";
+        for (int i = 0; i < 2; ++i)   // recorded at the first start, the same card and driver at the second
+        {
+            start("610.74");
+            assertStillSafe(breaker);
+            ASSERT_EQ(recorded, storedIdentity());
+        }
+        start("611.02");
+        ASSERT_FALSE(storedSafeStart());
+        ASSERT_EQ(0, llrpGpuCudaSuppressed());
+        ASSERT_EQ(std::string(" @ "), storedIdentity());   // the whole record went with the flag
+    }
+}
+
+// The card read and the GL surface name one card differently; switching between them is not a change. On a laptop whose GL
+// surface runs on the other vendor's GPU the record moves to the NVIDIA card, and that card's driver clears the flag.
+TEST(PlaybackBackendApply, ARecordFromOneSourceIsTheSameCardInTheOther)
+{
+    Scope scope;
+    CudaDllScope dll(true);
+    BreakerScope breaker;
+    const Card intel = {"Intel(R) Iris(R) Xe Graphics", "4.6.0 - Build 31.0.101.4502"};
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    storeSafeStart(kCardName, "610.74");
+    breaker.startAndOpenAClip({}, Card{kStoredRenderer, "610.74"});
+    assertStillSafe(breaker);
+    breaker.startAndOpenAClip({Card{kCardName, "610.74"}}, intel);
+    assertStillSafe(breaker);
+    breaker.startAndOpenAClip({}, intel);
+    assertStillSafe(breaker);
+
+    storeSafeStart(intel.renderer.c_str(), intel.driver.c_str());
+    breaker.startAndOpenAClip({Card{kCardName, "610.74"}}, intel);
+    assertStillSafe(breaker);
+    ASSERT_EQ(std::string(kCardName) + " @ 610.74", storedIdentity());
+    breaker.startAndOpenAClip({Card{kCardName, "611.02"}}, intel);
+    ASSERT_FALSE(storedSafeStart());
+}
+
+// The cards are read only when a safe start is stored and not being cleared by hand.
+TEST(PlaybackBackendApply, TheCardsAreReadOnlyForAStoredSafeStart)
+{
+    Scope scope;
+    BreakerScope breaker;
+    breaker.newProcess({Card{kCardName, "610.74"}}, Card());
+    ASSERT_EQ(0, breaker.cardReads);
+    ASSERT_EQ(0, llrpGpuCudaSuppressed());
+    storeSafeStart(kStoredRenderer, "610.74");
+    qputenv("MLVAPP_GPU_SAFE_START", QByteArrayLiteral("clear"));
+    breaker.newProcess({Card{kCardName, "610.74"}}, Card());
+    qunsetenv("MLVAPP_GPU_SAFE_START");
+    ASSERT_EQ(0, breaker.cardReads);
+    ASSERT_FALSE(storedSafeStart());
+}
+
+// The real read: bounded, and whatever it returns is a complete NVIDIA identity (none on a machine without such a card).
+TEST(PlaybackBackendApply, TheRealCardReadIsBoundedAndReturnsOnlyKnownIdentities)
+{
+    QElapsedTimer timer;
+    timer.start();
+    GpuCardIdentity::readNvidiaCards(0);
+    const std::vector<Card> cards = GpuCardIdentity::readNvidiaCards(2000);
+    ASSERT_TRUE(timer.elapsed() < 10000);
+    for (const Card &card : cards) ASSERT_TRUE(GpuDeviceLossBreakerCore::identityKnown(card));
+}
+
+// r15 (Grok G9 on 457da1a1): the card read's own failed-detach path, which had no behavioral test. A read whose detach
+// throws neither terminates nor loses its answer: the kept worker still publishes the same list a detached one does, and
+// the seam fired exactly once (RED when GpuCardIdentity.cpp stops passing it). The non-Windows read starts no thread.
+TEST(PlaybackBackendApply, ACardReadWhoseDetachFailsStillAnswersAndItsSeamFired)
+{
+    const std::vector<Card> detached = GpuCardIdentity::readNvidiaCards(5000);
+    g_detachThatFailsCalls.store(0);
+    GpuCardIdentity::setBeforeDetachForTesting(detachThatFails);
+    const std::vector<Card> kept = GpuCardIdentity::readNvidiaCards(5000);
+    GpuCardIdentity::setBeforeDetachForTesting(nullptr);
+#ifdef Q_OS_WIN
+    ASSERT_EQ(1, g_detachThatFailsCalls.load());
+#else
+    ASSERT_EQ(0, g_detachThatFailsCalls.load());
+#endif
+    for (const Card &card : kept) ASSERT_TRUE(GpuDeviceLossBreakerCore::identityKnown(card));
+    // r15 (adversary pass 27 A10 on aa73021f): compared only when the detached read answered. An empty first read may be
+    // a timeout, not "no card", and must not fail a correct kept read. On a machine with no NVIDIA card both reads are
+    // empty, so the census pin test_a_dropped_or_commented_detach_seam_is_reported ("returns on a kept worker") is what
+    // catches a caller that drops the kept worker's answer there.
+    if (!detached.empty())
+    {
+        ASSERT_EQ(detached.size(), kept.size());
+        for (size_t i = 0; i < kept.size(); ++i)
+        {
+            ASSERT_TRUE(kept[i].renderer == detached[i].renderer);
+            ASSERT_TRUE(kept[i].driver == detached[i].driver);
+        }
+    }
+}
+
+// A loss with the application already there is queued by onFault itself; a later delivery adds nothing.
+TEST(PlaybackBackendApply, ALossWithTheApplicationPresentIsQueuedByOnFaultOnce)
+{
+    Scope scope;
+    GpuDeviceLossBreaker::resetForTesting();
+    QStringList notices;
+    GpuDeviceLossBreaker::setNoticeSink([&notices](const QString &text) { notices << text; });
+    GpuFieldTelemetry::CudaFault loss;
+    loss.dll = "recon";
+    loss.stage = "recon:run";
+    loss.rc = -1;
+    loss.cudaCode = 700;
+    loss.cudaName = "cudaErrorIllegalAddress";
+    loss.site = "playback backend test";
+    GpuDeviceLossBreaker::onFault(loss);
+    GpuDeviceLossBreaker::deliverPendingSessionLoss();
+    QCoreApplication::processEvents();
+    ASSERT_EQ(1, (int)notices.size());
+    ASSERT_EQ(1, (int)storedRecentLosses().size());
+    GpuDeviceLossBreaker::resetForTesting();
+}
+
+// r2, adversary A1 (d1312e56): a GUI-marked MLVAPP_GPU_PLAYBACK_RECON_BACKEND a parent process left ("cpu", "CUDA",
+// "cuda " or garbage) used to reach the probe's create (llrawproc.c name resolution), which the CUDA DLL refuses before
+// device detection: a working device read Unavailable, the start fell back to CPU and never retried with cuda. Through
+// the real name resolution; only the DLL load and the device detection are seamed.
+TEST(PlaybackBackendApply, AnInheritedGuiManagedBackendNameNeverReachesTheStartupProbe)
+{
+    for (const playback_backend::Backend setting : {playback_backend::Backend::Cuda, playback_backend::Backend::Auto})
+    {
+        for (const char *inherited : {"cpu", "CUDA", "cuda ", "garbage", "cuda"})
+        {
+            Scope scope;
+            CudaDllScope dll(true);
+            playback_backend::writeSetting(setting);
+            qputenv("MLVAPP_GPU_PLAYBACK_RECON_BACKEND", QByteArray(inherited));
+            qputenv("MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED", QByteArrayLiteral("1"));
+            playback_backend::applyAtStartup(false, false);
+            ASSERT_EQ(std::string("[cuda]"), createdNames());   // the probe examined the backend the setting selects
+            ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Usable);
+            assertBackendRows(true);                             // and pinned that same backend for playback
+            ASSERT_QSTR_EQ(setting == playback_backend::Backend::Cuda ? QStringLiteral("CUDA") : QStringLiteral("CUDA (Auto)"),
+                           labelNow());
+            // the playback route's own preload resolves cuda from the applied bundle: a hit, no second create
+            ASSERT_EQ(1, llrpGpuPlaybackReconPreloadBackend(nullptr));
+            ASSERT_EQ(std::string("[cuda]"), createdNames());
+        }
+    }
+}
+
+// r2, key3 H6 (d1312e56): the probe used to take its name from MLVAPP_GPU_RECON_BACKEND / MLVAPP_GPU_EXPORT_BACKEND (not
+// requests: they never make a start unmanaged), while the bundle pins MLVAPP_GPU_PLAYBACK_RECON_BACKEND=cuda, so "usable"
+// described a backend playback never loads.
+TEST(PlaybackBackendApply, TheProbeAndTheAppliedBundleNameTheSameBackend)
+{
+    for (const char *source : {"MLVAPP_GPU_RECON_BACKEND", "MLVAPP_GPU_EXPORT_BACKEND"})
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        playback_backend::writeSetting(playback_backend::Backend::Auto);
+        qputenv(source, QByteArrayLiteral("xyz"));
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Usable);
+        assertBackendRows(true);
+        ASSERT_EQ(std::string("xyz"), qgetenv(source).toStdString());   // the export path's own choice is not touched
+        ASSERT_EQ(1, llrpGpuPlaybackReconPreloadBackend(nullptr));
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+    }
+}
+
+// r2: with no device the probe still asks for cuda (and only once), falls back to CPU and clears the inherited marked value.
+TEST(PlaybackBackendApply, WithNoDeviceTheProbeStillExaminesCudaAndClearsTheInheritedValue)
+{
+    Scope scope;
+    CudaDllScope dll(false);
+    playback_backend::writeSetting(playback_backend::Backend::Cuda);
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON_BACKEND", QByteArrayLiteral("cpu"));
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED", QByteArrayLiteral("1"));
+    playback_backend::applyAtStartup(false, false);
+    ASSERT_EQ(std::string("[cuda]"), createdNames());
+    ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Unavailable);
+    assertBackendRows(false);
+    ASSERT_TRUE(playback_backend::sessionDecision().fellBack);
+}
+
+// r3, adversary A1 (f867c3a9): the startup probe's create fails on a device loss (cudaGetDeviceCount 702). The DLL's note
+// reaches the released notes (llrawproc_gpu_export_backend_release keeps it); the guarded check must classify it before
+// its unlock, so the flag is set and no later availability check (the export's, the preload) calls into CUDA again.
+// A code that is not a device loss (2, out of memory) leaves the flag clear. Only the DLL load and its create are seamed.
+int g_createNotesCode = 0;
+
+void *createThatNotesACodeAndFails(const char *backendName)
+{
+    g_createdNames.push_back(backendName ? std::string(backendName) : std::string("<null>"));
+    llrpNoteReleasedCudaErrorForTesting(0, g_createNotesCode);   // what igpu_recon_create's create:device_count noted
+    return nullptr;
+}
+
+// (adversary pass 2 on 037b5cba: the note must also reach the stage-telemetry sink before the probe returns, so the breaker
+// records a loss in this session; a scan alone left it for the next terminal drain and the label read "GPU safe start".)
+std::vector<int> g_sinkCodes;
+
+void recordingSink(const char *, int, double, int cudaCode, const char *, const char *, const char *, unsigned long long, double)
+{
+    g_sinkCodes.push_back(cudaCode);
+}
+
+TEST(PlaybackBackendApply, ADeviceLossInTheStartupProbesCreateSuppressesBeforeTheUnlock)
+{
+    for (const int code : {702, 2})
+    {
+        Scope scope;
+        const llrpGpuStageTelemetrySink_t previousSink = llrpGetGpuStageTelemetrySinkForTesting();
+        llrpNoteReleasedCudaErrorForTesting(-1, 0);
+        llrpSetGpuDeviceLossClassifier(&GpuDeviceLossBreaker::classifyDeviceLossCodeForBackend);
+        g_sinkCodes.clear();
+        llrpSetGpuStageTelemetrySink(&recordingSink);
+        g_createdNames.clear();
+        g_createNotesCode = code;
+        llrpSetGpuReconCreateForTesting(createThatNotesACodeAndFails);
+        playback_backend::writeSetting(playback_backend::Backend::Auto);
+        playback_backend::applyAtStartup(false, false);
+        const std::string created = createdNames();
+        const int suppressed = llrpGpuCudaSuppressed();
+        const std::vector<int> delivered = g_sinkCodes;
+        // r10 adversary A8 on 71e67f52: the label names the probe's own device loss, not a generic failure
+        const QString label = playback_backend::sessionDecision().label;
+        const QString reason = playback_backend::sessionProbe().reason;
+        llrpResetGpuExportBackendForTesting();
+        llrpSetGpuReconCreateForTesting(nullptr);
+        llrpSetGpuStageTelemetrySink(previousSink);
+        llrpSetGpuDeviceLossClassifier(nullptr);
+        llrpNoteReleasedCudaErrorForTesting(-1, 0);
+        g_createdNames.clear();
+        g_sinkCodes.clear();
+        ASSERT_EQ(std::string("[cuda]"), created);
+        ASSERT_EQ(code == 702 ? 1 : 0, suppressed);
+        ASSERT_EQ(1, (int)delivered.size());   // delivered once, before the probe returned
+        ASSERT_EQ(code, delivered.at(0));
+        ASSERT_QSTR_EQ(code == 702 ? QStringLiteral("CPU (Auto: device lost during the probe)") : QStringLiteral("CPU (Auto: no usable CUDA device)"), label);
+        ASSERT_QSTR_EQ(code == 702 ? QStringLiteral("device lost during the probe") : QStringLiteral("backend load or create failed"), reason);
+    }
+}
+
+// r10 adversary A2 on 71e67f52: an explicit MLVAPP_GPU_PLAYBACK_RECON_DLL=igpu_recon_cuda.dll (searched as Windows searches
+// it) and the default (the application directory only) had the same cache key, so either reused the other's backend or the
+// other's cached miss. The default now has its own key.
+TEST(PlaybackBackendApply, AnExplicitBareNameAndTheDefaultDllNeverShareTheLoadersCache)
+{
+    Scope scope;
+    {
+        CudaDllScope dll(true);
+        qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", QByteArrayLiteral("igpu_recon_cuda.dll"));
+        double ms = 0.0;
+        ASSERT_EQ(1, llrpGpuPlaybackReconProbeBackend("cuda", &ms));   // the explicit choice (the stand-in for the DLL)
+        llrpSetGpuReconCreateForTesting(nullptr);
+        qunsetenv("MLVAPP_GPU_PLAYBACK_RECON_DLL");
+        ASSERT_EQ(0, llrpGpuPlaybackReconBackendInstalled());          // none beside the test binary
+        ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend("cuda", &ms));   // the default never reuses the explicit instance
+    }
+    {
+        double ms = 0.0;
+        ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend("cuda", &ms));   // the default's miss, cached
+        CudaDllScope dll(true);
+        qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", QByteArrayLiteral("igpu_recon_cuda.dll"));
+        ASSERT_EQ(1, llrpGpuPlaybackReconProbeBackend("cuda", &ms));   // and never stands for the explicit choice
+        qunsetenv("MLVAPP_GPU_PLAYBACK_RECON_DLL");
+    }
+}
+
+// PLAYBACK-BACKEND-SETTING-UI-1 r17 (adversary 62bcf2f0:A3 = aa73021f:A4): MLVAPP_GPU_PLAYBACK_RECON_DLL set to the default's own
+// key text, "<application directory>\igpu_recon_cuda.dll", was read as an explicit path: the probe's explicit loader refused it
+// and cached that miss under the default's key, which export (it ignores the playback-only override) then reused before the
+// genuine DLL beside the executable could load. That text now names the default: the install check is the application
+// directory's (0 beside the test binary), not an explicit path's -1.
+TEST(PlaybackBackendApply, AnExplicitDllSpelledAsTheDefaultsKeyIsTheDefault)
+{
+    Scope scope;
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", QByteArrayLiteral("<application directory>\\igpu_recon_cuda.dll"));
+    ASSERT_EQ(0, llrpGpuPlaybackReconBackendInstalled());
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", QByteArrayLiteral("C:\\no-such-dir\\igpu_recon_cuda.dll"));
+    ASSERT_EQ(-1, llrpGpuPlaybackReconBackendInstalled());   // a real explicit path is still the user's choice
+    qunsetenv("MLVAPP_GPU_PLAYBACK_RECON_DLL");
+    ASSERT_EQ(0, llrpGpuPlaybackReconBackendInstalled());
+}
+
+// r2: a real external override (no GUI-managed marker) is still the user's request: unmanaged, untouched, never probed.
+TEST(PlaybackBackendApply, AnUnmarkedBackendNameIsStillAnExternalOverride)
+{
+    for (const char *value : {"cpu", "cuda", "garbage"})
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        playback_backend::writeSetting(playback_backend::Backend::Cuda);
+        qputenv("MLVAPP_GPU_PLAYBACK_RECON_BACKEND", QByteArray(value));
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_EQ(std::string(), createdNames());
+        ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
+        ASSERT_EQ(std::string(value), qgetenv("MLVAPP_GPU_PLAYBACK_RECON_BACKEND").toStdString());
+        ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED"));
+        ASSERT_FALSE(playback_backend::sessionDecision().managed);
+        ASSERT_QSTR_EQ(QStringLiteral("Environment"), labelNow());
+    }
+}
+
+// PLAYBACK-BACKEND-SETTING-UI-1 r20 (adversary a3ad0e1d:A8): a startup loss waits for the application before it is handled, and
+// the handler used to stamp it with the time it ran and the GL surface and clip open by then. The loss now counts at its own
+// fault time, and one that came before the application existed keeps that moment's profile (no surface, no clip). Swept over
+// the ten-minute window: the earlier loss d = window - 1000 .. window + 1000 ms (25 ms steps) before the fault, the fault
+// `lag` before the handler, and a GL surface and clip opened between the fault and its handling. A fault time ahead of the
+// clock (lag -5000), or from before the window (lag window + 1, and a fault in 2001: a wrong clock that would otherwise keep
+// every stored entry in the window), counts as the handler's now.
+TEST(PlaybackBackendApply, AStartupLossCountsAtItsOwnFaultTimeAndProfileAcrossTheWindow)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long kFaultIn2001 = -1;   // a lag meaning "the fault says 1000000000000 ms"
+    int points = 0, set = 0, unset = 0;
+    for (const long long lag : {-5000LL, 1LL, 100000LL, 599000LL, core::kWindowMs + 1, kFaultIn2001})
+    {
+        for (const bool openedBetween : {false, true})
+        {
+            if (openedBetween && lag != 1) continue;
+            for (long long d = core::kWindowMs - 1000; d <= core::kWindowMs + 1000; d += 25)
+            {
+                {
+                    const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+                    for (const char *key : core::kSafeStartKeys) s->remove(QString::fromLatin1(key));
+                    s->remove(QString::fromLatin1(core::kKeyRecentLosses));
+                    s->sync();
+                }
+                breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+                const long long now = QDateTime::currentMSecsSinceEpoch();
+                const long long fault = lag == kFaultIn2001 ? 1000000000000LL : now - lag;
+                const long long seed = fault - d;
+                const bool faultTimeUsed = fault <= now && fault > now - core::kWindowMs;
+                {
+                    core::Loss first;
+                    first.utcMs = seed;
+                    first.key = unknownKey;
+                    const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+                    s->setValue(QString::fromLatin1(core::kKeyRecentLosses),
+                                QStringList{QString::fromStdString(core::serialize(first))});
+                    s->sync();
+                }
+                GpuFieldTelemetry::CudaFault loss;
+                loss.dll = "recon";
+                loss.stage = "create:device_count";
+                loss.rc = -1;
+                loss.cudaCode = 719;
+                loss.cudaName = "cudaErrorLaunchFailure";
+                loss.site = "startup probe test";
+                loss.utcMs = static_cast<double>(fault);
+                GpuDeviceLossBreaker::setApplicationAbsentForTesting(true);
+                GpuDeviceLossBreaker::onFault(loss);
+                GpuDeviceLossBreaker::setApplicationAbsentForTesting(false);
+                if (openedBetween)
+                {
+                    breaker.glSurface = true;   // a GL surface and a clip came before the queued loss ran
+                    GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
+                }
+                GpuDeviceLossBreaker::deliverPendingSessionLoss();
+                QCoreApplication::processEvents();
+                const long long counted = faultTimeUsed ? fault : now;
+                const bool want = counted - seed <= core::kWindowMs;
+                const std::string tag = "lag=" + std::to_string(lag) + " d=" + std::to_string(d)
+                    + (openedBetween ? " opened" : "");
+                ASSERT_EQ(tag + (want ? " set" : " unset"), tag + (storedSafeStart() ? " set" : " unset"));
+                const QStringList recent = storedRecentLosses();
+                ASSERT_EQ(want ? 2 : 1, (int)recent.size());
+                core::Loss last;
+                ASSERT_TRUE(core::parse(recent.last().toStdString(), &last));
+                ASSERT_EQ(unknownKey, last.key);
+                if (faultTimeUsed) ASSERT_EQ(fault, last.utcMs);
+                else ASSERT_TRUE(last.utcMs >= now && last.utcMs < now + 5000);
+                ++(want ? set : unset);
+                ++points;
+            }
+        }
+    }
+    ASSERT_EQ(7 * 81, points);
+    ASSERT_TRUE(set > 150);
+    ASSERT_TRUE(unset > 100);
+}
+
+// r20 (adversary 6a14e44d:A9): a start flagged at 610.74 reads the card at 610.74; GL at clip open shows 611.02, so that flag
+// clears. A loss on 611.02 then sets a fresh flag in the same process. The next clip open used to check it against the start's
+// card read, which predates it: 610.74 read as "another driver" and the fresh flag was removed, so the next launch lost it.
+TEST(PlaybackBackendApply, AFlagThisSessionSetSurvivesTheNextClipOpenAgainstTheStartsOlderCardRead)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    CudaDllScope dll(true);
+    BreakerScope breaker;
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    storeSafeStart(kStoredRenderer, "610.74");
+    breaker.startAndOpenAClip({Card{kCardName, "610.74"}}, Card{kStoredRenderer, "611.02"});
+    ASSERT_FALSE(storedSafeStart());
+    ASSERT_EQ(1, breaker.cardReads);
+    {
+        core::Loss earlier;
+        earlier.utcMs = QDateTime::currentMSecsSinceEpoch() - 60000;
+        earlier.key = core::profileKey(kStoredRenderer, "611.02", 1920, 1080, 14, false);
+        const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+        s->setValue(QString::fromLatin1(core::kKeyRecentLosses), QStringList{QString::fromStdString(core::serialize(earlier))});
+        s->sync();
+    }
+    GpuFieldTelemetry::CudaFault loss;
+    loss.dll = "recon";
+    loss.stage = "recon:run";
+    loss.rc = -1;
+    loss.cudaCode = 719;
+    loss.cudaName = "cudaErrorLaunchFailure";
+    loss.site = "clip-open identity test";
+    GpuDeviceLossBreaker::onFault(loss);
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(storedSafeStart());
+    ASSERT_EQ(std::string(kStoredRenderer) + " @ 611.02", storedIdentity());
+    for (int clip = 0; clip < 2; ++clip)
+    {
+        GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);   // GL still on 611.02
+        ASSERT_TRUE(storedSafeStart());
+        ASSERT_EQ(std::string(kStoredRenderer) + " @ 611.02", storedIdentity());
+        ASSERT_EQ(1, llrpGpuCudaSuppressed());
+    }
+}
+
+// r20 (adversary a3ad0e1d:A7): the card read keeps its completion through install(). A complete read with no NVIDIA card (the
+// stored RTX 3060 replaced by another vendor's card) clears the stored flag at start; the same empty list from a read that did
+// not complete keeps it.
+TEST(PlaybackBackendApply, ACompleteCardReadWithNoNvidiaCardClearsTheStoredSafeStartAtStart)
+{
+    Scope scope;
+    CudaDllScope dll(true);
+    BreakerScope breaker;
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    for (const bool complete : {false, true})
+    {
+        storeSafeStart(kStoredRenderer, "610.74");
+        breaker.stop();
+        int reads = 0;
+        GpuDeviceLossBreaker::installWithCardInventoryForTesting(
+            [complete, &reads]() {
+                ++reads;
+                GpuDeviceLossBreakerCore::CardRead read;
+                read.complete = complete;
+                return read;
+            },
+            []() { return GpuFieldTelemetry::GlIdentity(); });
+        ASSERT_EQ(1, reads);
+        ASSERT_EQ(!complete, storedSafeStart());
+        ASSERT_EQ(complete ? 0 : 1, llrpGpuCudaSuppressed());
+        ASSERT_EQ(!complete, GpuDeviceLossBreaker::startedSafe());
+    }
+}

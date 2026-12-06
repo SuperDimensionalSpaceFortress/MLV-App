@@ -736,58 +736,93 @@ void setCudaPlaybackProfilingSettingsEnabled(bool enabled)
     set.sync();
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1: the CUDA playback flags split into the BACKEND rows (what the user's Playback Backend
+ * setting applies) and the PRESET-ONLY rows (the profiling preset's quality / scale / spin pins). The preset applies both,
+ * in the same order as before the split, so its environment is unchanged. */
+namespace {
+
+struct CudaPlaybackManagedFlag
+{
+    const char *name;
+    const char *managedName;
+    const char *value;
+};
+
+const CudaPlaybackManagedFlag kCudaPlaybackBackendFlags[] = {
+    { "MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT",
+      "MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT_GUI_MANAGED", "1" },
+    { "MLVAPP_EXPERIMENTAL_GPU_PROCESSING",
+      "MLVAPP_EXPERIMENTAL_GPU_PROCESSING_GUI_MANAGED", "1" },
+    { "MLVAPP_GPU_PLAYBACK_RECON",
+      "MLVAPP_GPU_PLAYBACK_RECON_GUI_MANAGED", "1" },
+    { "MLVAPP_GPU_PLAYBACK_RECON_BACKEND",
+      "MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED", kCudaPlaybackReconBackendName },
+    { "MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT",
+      "MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT_GUI_MANAGED", "1" },
+    { "MLVAPP_EXPERIMENTAL_GPU_AMAZE_DEBAYER",
+      "MLVAPP_EXPERIMENTAL_GPU_AMAZE_DEBAYER_GUI_MANAGED", "1" },
+    { "MLVAPP_EXPERIMENTAL_GPU_AMAZE_TEXTURE_PRESENT",
+      "MLVAPP_EXPERIMENTAL_GPU_AMAZE_TEXTURE_PRESENT_GUI_MANAGED", "1" }
+};
+
+const CudaPlaybackManagedFlag kCudaPlaybackPresetOnlyFlags[] = {
+    { "MLVAPP_PLAYBACK_PHASE3_UNATTENDED",
+      "MLVAPP_PLAYBACK_PHASE3_UNATTENDED_GUI_MANAGED", "1" },
+    { "MLVAPP_PLAYBACK_QUALITY_MODE",
+      "MLVAPP_PLAYBACK_QUALITY_MODE_GUI_MANAGED", "phase3_hq" },
+    { "MLVAPP_PLAYBACK_SCALE_FACTOR",
+      "MLVAPP_PLAYBACK_SCALE_FACTOR_GUI_MANAGED", "1" },
+    { "GOMP_SPINCOUNT",
+      "GOMP_SPINCOUNT_GUI_MANAGED", "0" }
+};
+
+const CudaPlaybackManagedFlag kCudaPlaybackLegacyFlags[] = {
+    { "MLVAPP_EXPERIMENTAL_GL_VIEWPORT",
+      "MLVAPP_EXPERIMENTAL_GL_VIEWPORT_GUI_MANAGED", "" }
+};
+
+template <size_t N>
+void unsetCudaPlaybackFlags(const CudaPlaybackManagedFlag (&flags)[N])
+{
+    for (const CudaPlaybackManagedFlag &flag : flags) {
+        unsetManagedEnv(flag.name, flag.managedName);
+    }
+}
+
+template <size_t N>
+void setCudaPlaybackFlags(const CudaPlaybackManagedFlag (&flags)[N])
+{
+    for (const CudaPlaybackManagedFlag &flag : flags) {
+        setManagedEnv(flag.name, QByteArray(flag.value), flag.managedName);
+    }
+}
+
+} // namespace
+
 void applyCudaPlaybackProfilingEnvironment(bool enabled)
 {
-    const struct ManagedFlag
-    {
-        const char *name;
-        const char *managedName;
-        const char *value;
-    } flags[] = {
-        { "MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT",
-          "MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT_GUI_MANAGED", "1" },
-        { "MLVAPP_EXPERIMENTAL_GPU_PROCESSING",
-          "MLVAPP_EXPERIMENTAL_GPU_PROCESSING_GUI_MANAGED", "1" },
-        { "MLVAPP_GPU_PLAYBACK_RECON",
-          "MLVAPP_GPU_PLAYBACK_RECON_GUI_MANAGED", "1" },
-        { "MLVAPP_GPU_PLAYBACK_RECON_BACKEND",
-          "MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED", "cuda" },
-        { "MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT",
-          "MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT_GUI_MANAGED", "1" },
-        { "MLVAPP_EXPERIMENTAL_GPU_AMAZE_DEBAYER",
-          "MLVAPP_EXPERIMENTAL_GPU_AMAZE_DEBAYER_GUI_MANAGED", "1" },
-        { "MLVAPP_EXPERIMENTAL_GPU_AMAZE_TEXTURE_PRESENT",
-          "MLVAPP_EXPERIMENTAL_GPU_AMAZE_TEXTURE_PRESENT_GUI_MANAGED", "1" },
-        { "MLVAPP_PLAYBACK_PHASE3_UNATTENDED",
-          "MLVAPP_PLAYBACK_PHASE3_UNATTENDED_GUI_MANAGED", "1" },
-        { "MLVAPP_PLAYBACK_QUALITY_MODE",
-          "MLVAPP_PLAYBACK_QUALITY_MODE_GUI_MANAGED", "phase3_hq" },
-        { "MLVAPP_PLAYBACK_SCALE_FACTOR",
-          "MLVAPP_PLAYBACK_SCALE_FACTOR_GUI_MANAGED", "1" },
-        { "GOMP_SPINCOUNT",
-          "GOMP_SPINCOUNT_GUI_MANAGED", "0" }
-    };
-    const ManagedFlag legacyFlags[] = {
-        { "MLVAPP_EXPERIMENTAL_GL_VIEWPORT",
-          "MLVAPP_EXPERIMENTAL_GL_VIEWPORT_GUI_MANAGED", "" }
-    };
-
     if (!enabled) {
-        for (const ManagedFlag &flag : flags) {
-            unsetManagedEnv(flag.name, flag.managedName);
-        }
-        for (const ManagedFlag &flag : legacyFlags) {
-            unsetManagedEnv(flag.name, flag.managedName);
-        }
+        unsetCudaPlaybackFlags(kCudaPlaybackBackendFlags);
+        unsetCudaPlaybackFlags(kCudaPlaybackPresetOnlyFlags);
+        unsetCudaPlaybackFlags(kCudaPlaybackLegacyFlags);
         return;
     }
 
-    for (const ManagedFlag &flag : legacyFlags) {
-        unsetManagedEnv(flag.name, flag.managedName);
+    unsetCudaPlaybackFlags(kCudaPlaybackLegacyFlags);
+    setCudaPlaybackFlags(kCudaPlaybackBackendFlags);
+    setCudaPlaybackFlags(kCudaPlaybackPresetOnlyFlags);
+}
+
+void applyCudaPlaybackBackendEnvironment(bool enabled)
+{
+    if (!enabled) {
+        unsetCudaPlaybackFlags(kCudaPlaybackBackendFlags);
+        unsetCudaPlaybackFlags(kCudaPlaybackLegacyFlags);
+        return;
     }
-    for (const ManagedFlag &flag : flags) {
-        setManagedEnv(flag.name, QByteArray(flag.value), flag.managedName);
-    }
+
+    unsetCudaPlaybackFlags(kCudaPlaybackLegacyFlags);
+    setCudaPlaybackFlags(kCudaPlaybackBackendFlags);
 }
 
 bool dngAsyncCompressionProfilingSettingsEnabled()

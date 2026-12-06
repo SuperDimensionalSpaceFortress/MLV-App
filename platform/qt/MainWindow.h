@@ -925,6 +925,7 @@ private:
         QString debayer;          // INFO-2 r1 (pass 21 A1): the debayer name the label shows (playbackInfoDebayerName)
         bool dualIsoOn = false;   // INFO-2 r2 (pass 1 A5): the displayed image's Dual-ISO state (playbackInfoDualIsoOn)
         double playbackRate = 0.0;   // INFO-2 r2 (pass 1 A8): the effective conform rate (getPlaybackFramerate) the fps field shows
+        QString backend;          // PLAYBACK-BACKEND-SETTING-UI-1 (pass-2 A3): the backend label, so a CUDA loss relabels on a CPU frame too
         // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r2 (adversary ca3839a6 A1): the overlay's DF run (m_dropFrameRun), so a presented frame
         // whose count grew relabels through the 250 ms gate even when frames come > 500 ms apart and the fps gate never fires.
         bool dropCountArmed = false;
@@ -940,6 +941,7 @@ private:
                 && debayer == o.debayer
                 && dualIsoOn == o.dualIsoOn
                 && playbackRate == o.playbackRate
+                && backend == o.backend
                 && dropCountArmed == o.dropCountArmed && droppedFrames == o.droppedFrames
                 && dropRunGeneration == o.dropRunGeneration;   // presentedFrameScaleOf is a function of presentedScale + requestContextValid, both keyed
         }
