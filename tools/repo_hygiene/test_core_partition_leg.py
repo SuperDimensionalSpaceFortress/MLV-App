@@ -2960,7 +2960,7 @@ $global:cpP | Add-Member -MemberType ScriptProperty -Name StartTime -Value { Get
 $global:cpP | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }
 $global:cpP | Add-Member -MemberType ScriptProperty -Name HasExited -Value {
     $e = $global:cpF.sw.ElapsedMilliseconds -ge $global:cpF.exitAt
-    if ($e -and -not $global:cpF.stopped) { $global:cpF.stopped = $true; [IO.File]::WriteAllText($env:MLV_CP_MEASURED, '5000'); [IO.File]::WriteAllText("$($env:MLV_CP_STOP).ticks", [string][DateTime]::UtcNow.Ticks); [IO.File]::WriteAllText($env:MLV_CP_STOP, 'stop') }
+    if ($e -and -not $global:cpF.stopped) { $global:cpF.stopped = $true; [IO.File]::WriteAllText($env:MLV_CP_MEASURED, '5000'); [IO.File]::WriteAllText($env:MLV_CP_STOP, 'stop') }
     $e }
 $global:cpP | Add-Member -MemberType ScriptProperty -Name ProcessorAffinity -Value {
     $t = $global:cpF.sw.ElapsedMilliseconds
@@ -2996,10 +2996,11 @@ foreach ($mode in @('delayed', 'tight')) {
     # driver); the knob injects it (CP_TEARDOWN_DELAY_MS, default none) so the fixture is proven independent of it.
     if ($env:CP_TEARDOWN_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:CP_TEARDOWN_DELAY_MS) }
     $end = [DateTime]::UtcNow.Ticks
-    # CORE-PARTITION-R14B-A1A-TIMING-1: the runner's exit is the moment the double's exit was first read, which is when the job writes the stop (the
-    # same call writes this stamp, before the helper stamps the app gone); the helper's own teardown and this driver's wait come after it and are
-    # no part of the runner's window (the PREDECESSOR-CLOCK-STEP-1 reading of the late-read driver, which stamps its end at the stop poll).
-    $end = [int64][IO.File]::ReadAllText((Join-Path $dir 'stop.ticks'))
+    # CORE-PARTITION-R14B-A1A-TIMING-1: the runner's exit is the moment the double's exit was first read, which is when the job writes the stop: the
+    # stop file's own write time (no extra write in the double's exit path, which runs before the helper stamps the app gone, adversary 6006172f A1).
+    # The helper's own teardown and this driver's wait come after it and are no part of the runner's window (the PREDECESSOR-CLOCK-STEP-1 reading
+    # of the late-read driver, which stamps its end at the stop poll).
+    $end = ([IO.FileInfo](Join-Path $dir 'stop')).LastWriteTimeUtc.Ticks
     $rec = [IO.File]::ReadAllText((Join-Path $dir 'helper.json')) | ConvertFrom-Json
     $i = @($rec.instances | Where-Object { $_.pid -eq 5000 })[0]
     $start = [int64]$i.startUtcTicks
@@ -3505,6 +3506,15 @@ class CorePartitionR10Tests(unittest.TestCase):
         makes before it stamps first sight (the StartTime getter). Residual: the few statements between that read and the first-sight stamp have no
         pause point."""
         self.check_b1(self.drive("b1-enum-pause", B1_DRIVER, True, {"CP_ENUM_DELAY_MS": "2000"}))
+
+    def test_the_b1_doubles_exit_path_does_no_io_beyond_the_jobs_own_two_writes(self) -> None:
+        """CORE-PARTITION-R14B-A1A-TIMING-1 (adversary 6006172f A1, major): the double's HasExited getter runs before the helper stamps the app gone,
+        so every write in it is host time added to the endpoint bound (goneMs - aliveMs, 1000 ms) of a control the fixture must leave accepted. The
+        exit path writes what the job's stop writes (the measured pid and the stop file) and nothing else; the runner's end is read back from the
+        stop file's own write time."""
+        m = re.search(r"-Name HasExited -Value \{(.*?)\n    \$e \}", B1_DRIVER, re.S)
+        self.assertIsNotNone(m, "the B1 double's HasExited getter changed shape")
+        self.assertEqual(m.group(1).count("WriteAllText"), 2, f"the double's exit path writes more than the job's measured pid and stop file: {m.group(1)}")
 
     def check_b1(self, got: dict) -> None:
         delayed, tight = got["delayed"], got["tight"]
