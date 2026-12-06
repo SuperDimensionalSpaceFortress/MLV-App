@@ -394,9 +394,9 @@ path; the pair is its own record (`mlv-app/dual-venue-sheet-pair/v1`) because re
   them before playback. The success summary records `lookReceiptSha256`, and the receipt validator accepts it only when the committed
   spec names the same hash. It is a **measurement instrument, not a product setting**. `look-receipts/agx-off.marxml` (Look Assist on,
   AgX, LUT and filter off, default curve) was made so a Cinematic capture could be re-graded frame-locked by `look-flavor-diff.py regrade`, because
-  gradation is followed only by AgX, the LUT and the filter. Since LOOK-ASSIST-FLAVOR-DISTINCT-1 Film lays its own tone row, so that tool
-  refuses every Film re-grade (`REGRADE_INVALID film-tone-unbound`) until a capture-bound input exists (LOOK-REGRADE-CAPTURE-BOUND-STATE-1);
-  only its `--illustrative` strip, `valid=false`, is composed. The legs `m16-1243-look-scale2-{cinematic,film}-agxoff` are byte copies of
+  gradation is followed only by AgX, the LUT and the filter. Since LOOK-REGRADE-CAPTURE-BOUND-STATE-1 that tool reads AgX, LUT and filter
+  from this receipt itself, through the capture's dual-venue receipt (`--capture-receipt`, its pinned sha256, `subject.legSpecSha256`, the
+  leg spec's `look.receiptSha256`), and the tone and grade from the same receipt chain; a field nothing binds is `REGRADE_INVALID`. The legs `m16-1243-look-scale2-{cinematic,film}-agxoff` are byte copies of
   their scale-2 sources plus that receipt.
 * The sheet copy (`-SheetCopyDir`) and the pair files carry the **leg id** --
   `sheet-<legId>-<venue>-<backend>-<flavor>.png`, `sheet-<legId>-<venue>-cuda-vs-cpu-<flavor>.png`,
