@@ -20722,44 +20722,179 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
     def wake_verdict(self, log: str, spec: dict) -> dict:
         return self.ps("$s = $env:DVE_SPEC | ConvertFrom-Json\n(Get-DvDueWakeDeliveryEvidence -Spec $s -LogText $env:DVE_LOG) | ConvertTo-Json -Compress", log, spec)
 
+    # CI-FLAKE-DUEWAKE-ANCHOR-TESTS-TIMEOUT-1: a pwsh start and a module import per row made this class ~900 pwsh starts, past the fast-suites 900 s
+    # selector budget on a loaded host. Both readers are pure (no state between calls), so a table of rows reads the same in ONE pwsh, results in input
+    # order. That pwsh keeps the host's default culture, as each per-row pwsh did (r1 adversary A2); the tr-TR rows keep one fresh pwsh per call (their
+    # culture must be set before the process's first reader call). An empty table is an empty answer, not a pwsh that prints nothing (r1 adversary A1).
+    # r3 (sol r2 on 853d3869, four blockers; one class: the table transport was lossy and shape-blind). The log and the spec text travel as BASE64 of their
+    # UTF-8, so ConvertFrom-Json has no date-shaped (or number- or boolean-shaped) string to coerce and a valid string reads exactly as the scalar reader
+    # reads it (r2 B1). The table is read with -NoEnumerate so its root is what the file holds: a scalar root, a nested table or a row of another shape is
+    # refused before any reader runs (r2 B2). The Python side refuses a case that is not a (str, dict) pair or a log that is not a str, so a mapping row
+    # never unpacks to its own key names (r2 B3).
+    @staticmethod
+    def b64(text: str) -> str:
+        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+    PS_TABLE = ("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json -NoEnumerate\n"
+                "if ($cases -isnot [object[]]) { throw 'DVE_TABLE_NOT_ARRAY: the row table is not one flat array' }\n"
+                "function Read-DveText($x) { if ($x -isnot [string]) { throw 'DVE_ROW_NOT_STRING: a row field is not a string' }\n"
+                "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($x)) }\n"
+                "function Test-DveRow($c, $names) { if ($c -isnot [pscustomobject] -or ((@($c.PSObject.Properties.Name) | Sort-Object) -join ',') -ne $names) "
+                "{ throw 'DVE_ROW_SHAPE: a row is not an object with exactly the expected fields' } }\n")
+
+    def wake_verdicts(self, cases: list[tuple[str, dict]]) -> list[dict]:
+        if not isinstance(cases, (list, tuple)):
+            raise TypeError(f"wake_verdicts takes a list of (log, spec) pairs, not {type(cases).__name__}")
+        for case in cases:
+            if not (isinstance(case, (list, tuple)) and len(case) == 2 and isinstance(case[0], str) and isinstance(case[1], dict)):
+                raise TypeError(f"a wake case is a (log: str, spec: dict) pair, got {case!r}")
+        if not cases:
+            return []
+        # each answer carries the log and the spec text it read, so a row is bound to its whole input (r1 adversary pass 2 A1: an unreadable table
+        # enumerates one null row; pass 3 A1: a swapped spec; r2 B4: a log replaced by another well-formed one). The spec goes as JSON text and is parsed per
+        # row as the per-row $env:DVE_SPEC was; a row whose log or spec is not a string (missing, null, another shape) throws (pass 3 A2, A3)
+        texts = [(log, json.dumps(spec)) for log, spec in cases]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps([{"log": self.b64(log), "spec": self.b64(spec)} for log, spec in texts]), encoding="utf-8")
+            proc, out = run_pwsh_json(self.PS_TABLE +
+                                      "@(foreach ($c in $cases) { Test-DveRow $c 'log,spec'\n"
+                                      "$l = Read-DveText $c.log; $j = Read-DveText $c.spec\n"
+                                      "[ordered]@{ log = $l; spec = $j; v = (Get-DvDueWakeDeliveryEvidence -Spec ($j | ConvertFrom-Json) -LogText $l) } }) | "
+                                      "ConvertTo-Json -Compress -Depth 6 -AsArray -EscapeHandling EscapeNonAscii", DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual([(o["log"], o["spec"]) for o in out], texts, out)
+        return [o["v"] for o in out]
+
+    def selected_many(self, logs: list[str]) -> list[dict]:
+        if not isinstance(logs, (list, tuple)) or not all(isinstance(log, str) for log in logs):
+            raise TypeError(f"selected_many takes a list of str logs, got {logs!r}")
+        if not logs:
+            return []
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "logs.json"
+            path.write_text(json.dumps([self.b64(log) for log in logs]), encoding="utf-8")
+            proc, out = run_pwsh_json(self.PS_TABLE.replace("DVE_CASES", "DVE_LOGS") +
+                                      "@(foreach ($c in $cases) { $log = Read-DveText $c\n"
+                                      "$r = Get-DvSmokeSummaryFields -LogText $log\n"
+                                      "[ordered]@{ log = $log; session = $r.session; unreadable = $r.sessionUnreadable } }) | ConvertTo-Json -Compress -AsArray -EscapeHandling EscapeNonAscii",
+                                      DVE_LOGS=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual([o.pop("log") for o in out], list(logs), out)
+        return out
+
+    @staticmethod
+    def chunks(seq: list, n: int) -> list[list]:
+        return [seq[i:i + n] for i in range(0, len(seq), n)]
+
+    def test_r1_adversary_a1_an_empty_row_table_is_an_empty_answer(self) -> None:
+        # CI-FLAKE-DUEWAKE-ANCHOR-TESTS-TIMEOUT-1 r1 adversary A1, its input: selected_many([]), wake_verdicts([]), assert_every_leg_blocks([], None)
+        self.assertEqual((self.selected_many([]), self.wake_verdicts([])), ([], []))
+        self.assert_every_leg_blocks([], None)
+
+    def test_r1_adversary_pass3_a_row_whose_input_changed_on_the_way_is_refused(self) -> None:
+        # r1 adversary pass 3, its inputs: A1 the posted row's spec replaced by {} between writing and reading the table; A2 a row log null. r3 (sol r2):
+        # B2 a nested table or a scalar root, B4 a log replaced by another well-formed log (in BOTH helpers). Each is refused, never read as another row
+        from unittest import mock
+        real = run_pwsh_json
+
+        def tampered(rewrite):
+            def run(script, **env):
+                path = Path(env.get("DVE_CASES") or env["DVE_LOGS"])
+                path.write_text(json.dumps(rewrite(json.loads(path.read_text(encoding="utf-8")))), encoding="utf-8")
+                return real(script, **env)
+            return run
+
+        def no_post(rows):
+            rows[0]["spec"] = self.b64(json.dumps({}))
+            return rows
+
+        def null_log(rows):
+            rows[0]["log"] = None
+            return rows
+
+        def other_log(rows):
+            rows[0]["log"] = self.b64(self.sol_r9_b1_log("3", ""))
+            return rows
+        log = self.sol_r9_b1_log("3x", "")
+        here = sys.modules[type(self).__module__]
+        post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
+        for name, rewrite, call in (("A1 swapped spec", no_post, lambda: self.wake_verdicts([(log, post), (log, {})])),
+                                    ("A2 null wake log", null_log, lambda: self.wake_verdicts([(log, {})])),
+                                    ("A2 null summary log", lambda logs: [None], lambda: self.selected_many([log])),
+                                    ("r2 B4 another well-formed wake log", other_log, lambda: self.wake_verdicts([(log, post)])),
+                                    ("r2 B4 another well-formed summary log", lambda logs: [self.b64(self.sol_r9_b1_log("3", ""))], lambda: self.selected_many([log])),
+                                    ("r2 B2 nested wake table", lambda rows: [rows], lambda: self.wake_verdicts([(log, {})])),
+                                    ("r2 B2 nested summary table", lambda logs: [logs], lambda: self.selected_many([log])),
+                                    ("r2 B2 scalar wake root", lambda rows: self.b64(log), lambda: self.wake_verdicts([(log, {})])),
+                                    ("r2 B2 scalar summary root", lambda logs: logs[0], lambda: self.selected_many([log])),
+                                    ("r2 B2 a wake row that is an array", lambda rows: [[rows[0]["log"], rows[0]["spec"]]], lambda: self.wake_verdicts([(log, {})])),
+                                    ("r2 B2 a wake row with an extra field", lambda rows: [dict(rows[0], extra="x")], lambda: self.wake_verdicts([(log, {})]))):
+            with self.subTest(finding=name), mock.patch.object(here, "run_pwsh_json", tampered(rewrite)):
+                with self.assertRaises(AssertionError):
+                    call()
+
+    def test_r3_sol_r2_b3_a_row_that_is_not_a_pair_of_str_and_dict_is_refused_before_projection(self) -> None:
+        # sol r2 B3, its input: wake_verdicts([{"log": ..., "spec": {...}}]) unpacked the mapping to its KEY names ("log", "spec") and read NOT_REQUESTED.
+        # A mapping row, a wrong-length row, a non-str log, a non-dict spec, and a non-list table are all refused by the helper itself
+        log, spec = self.sol_r9_b1_log("3x", ""), {"generatorArgs": {"dueWakeDeliveryPost": True}}
+        for name, bad in (("a mapping row", [{"log": log, "spec": spec}]), ("a one-field row", [(log,)]), ("a three-field row", [(log, spec, 1)]),
+                          ("a non-str log", [(None, spec)]), ("a non-dict spec", [(log, json.dumps(spec))]), ("a mapping table", {"log": log}), ("a bare string", log)):
+            with self.subTest(wake=name), self.assertRaises(TypeError):
+                self.wake_verdicts(bad)
+        for name, bad in (("a mapping row", [{"log": log}]), ("a None log", [None]), ("a bytes log", [log.encode()]), ("a bare string", log), ("a mapping table", {"a": log})):
+            with self.subTest(summary=name), self.assertRaises(TypeError):
+                self.selected_many(bad)
+
+    # a valid string is read as the scalar reader reads it, whatever ConvertFrom-Json would have made of it: the oracle is the scalar reader itself, over
+    # transport hazards (date-, number-, boolean- and null-shaped text, whitespace, CRLF, a non-ASCII digit), not only the one date sol r2 reported (B1)
+    TRANSPORT_HAZARD_LOGS = ("2026-11-01T01:30:00-05:00", "2026-11-01", "0001-01-01T00:00:00Z", "/Date(1700000000000)/", "123", "1e3", "0x10", "true", "null", " ",
+                             "a\r\nb\r\n", "﻿playback_smoke.measured_session id=3", "٣", "\U0001d7d1")
+
+    def test_r3_sol_r2_b1_a_valid_string_reads_exactly_as_the_scalar_reader_reads_it(self) -> None:
+        logs = list(self.TRANSPORT_HAZARD_LOGS)
+        self.assertEqual(self.selected_many(logs), [self.selected(log) for log in logs])
+        post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
+        self.assertEqual(self.wake_verdicts([(log, post) for log in logs]), [self.wake_verdict(log, post) for log in logs])
+
     def test_r10_sol_b1_a_malformed_measured_session_id_never_selects_its_numeric_prefix(self) -> None:
         post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
-        for token in self.MALFORMED_TOKENS:
-            for prefix_name, prefix in (("bare", ""), ("crash-forensics prefix", self.PREFIX)):
-                log = self.sol_r9_b1_log(token, prefix)
-                with self.subTest(token=token, prefix=prefix_name):
-                    self.assertEqual(self.selected(log), {"session": None, "unreadable": True})
-                    for leg, spec in (("posted", post), ("head", {})):
-                        v = self.wake_verdict(log, spec)
-                        self.assertEqual((leg, v["verdict"], v["blocks"]), (leg, "NOT_HONOURED", True), v)
-                        self.assertIn("DUE_WAKE_SESSION_UNREADABLE", v["reason"], v)
+        legs = (("posted", post), ("head", {}))
+        rows = [(token, prefix_name, self.sol_r9_b1_log(token, prefix)) for token in self.MALFORMED_TOKENS
+                for prefix_name, prefix in (("bare", ""), ("crash-forensics prefix", self.PREFIX))]
+        picks = self.selected_many([log for _, _, log in rows])
+        verdicts = self.wake_verdicts([(log, spec) for _, _, log in rows for _, spec in legs])
+        for (token, prefix_name, _), pick, vs in zip(rows, picks, self.chunks(verdicts, len(legs)), strict=True):
+            with self.subTest(token=token, prefix=prefix_name):
+                self.assertEqual(pick, {"session": None, "unreadable": True})
+                for (leg, _), v in zip(legs, vs, strict=True):
+                    self.assertEqual((leg, v["verdict"], v["blocks"]), (leg, "NOT_HONOURED", True), v)
+                    self.assertIn("DUE_WAKE_SESSION_UNREADABLE", v["reason"], v)
         # controls: without the malformed marker the reader takes session 4 exactly as before (its send line refuses the posted leg; the head leg reads it)
-        log = self.sol_r9_b1_log(None)
-        self.assertEqual(self.selected(log), {"session": "4", "unreadable": False})
-        v = self.wake_verdict(log, post)
-        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
-        self.assertIn("ROUTE_NOT_ENGAGED", v["reason"])
-        v = self.wake_verdict(log, {})
-        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_REQUESTED", False), v)
         # and a well-formed id=3 still selects session 3 and honours its own posted wake
-        log = self.sol_r9_b1_log("3")
-        self.assertEqual(self.selected(log), {"session": "3", "unreadable": False})
-        v = self.wake_verdict(log, post)
-        self.assertEqual((v["verdict"], v["blocks"]), ("HONOURED", False), v)
+        none_log, three_log = self.sol_r9_b1_log(None), self.sol_r9_b1_log("3")
+        self.assertEqual(self.selected_many([none_log, three_log]), [{"session": "4", "unreadable": False}, {"session": "3", "unreadable": False}])
+        v_post, v_head, v_three = self.wake_verdicts([(none_log, post), (none_log, {}), (three_log, post)])
+        self.assertEqual((v_post["verdict"], v_post["blocks"]), ("NOT_HONOURED", True), v_post)
+        self.assertIn("ROUTE_NOT_ENGAGED", v_post["reason"])
+        self.assertEqual((v_head["verdict"], v_head["blocks"]), ("NOT_REQUESTED", False), v_head)
+        self.assertEqual((v_three["verdict"], v_three["blocks"]), ("HONOURED", False), v_three)
 
     def test_r10_sol_b1_a_malformed_summary_session_never_selects_its_numeric_prefix(self) -> None:
         post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
-        for token in self.MALFORMED_TOKENS:
-            log = self.summary_fallback_log(token)
+        legs = (("posted", post), ("head", {}))
+        logs = [self.summary_fallback_log(token) for token in self.MALFORMED_TOKENS]
+        three = self.summary_fallback_log("3")
+        picks = self.selected_many(logs + [three])
+        verdicts = self.wake_verdicts([(log, spec) for log in logs for _, spec in legs] + [(three, post)])
+        for token, pick, vs in zip(self.MALFORMED_TOKENS, picks[:-1], self.chunks(verdicts[:-1], len(legs)), strict=True):
             with self.subTest(token=token):
-                self.assertEqual(self.selected(log), {"session": None, "unreadable": True})
-                for leg, spec in (("posted", post), ("head", {})):
-                    v = self.wake_verdict(log, spec)
+                self.assertEqual(pick, {"session": None, "unreadable": True})
+                for (leg, _), v in zip(legs, vs, strict=True):
                     self.assertEqual((leg, v["verdict"], v["blocks"]), (leg, "NOT_HONOURED", True), v)
                     self.assertIn("DUE_WAKE_SESSION_UNREADABLE", v["reason"], v)
-        log = self.summary_fallback_log("3")
-        self.assertEqual(self.selected(log), {"session": "3", "unreadable": False})
-        v = self.wake_verdict(log, post)
+        self.assertEqual(picks[-1], {"session": "3", "unreadable": False})
+        v = verdicts[-1]
         self.assertEqual((v["verdict"], v["blocks"]), ("HONOURED", False), v)
 
     def test_r10_sol_b1_class_sweep_every_session_capture_is_a_whole_token(self) -> None:
@@ -20804,12 +20939,15 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
     def leg_wake(self, attr: str) -> str:
         return getattr(self, attr)
 
-    def assert_every_leg_blocks(self, log_for_wake, token: str, **sub) -> None:
-        for leg, spec, wake in self.LEG_WAKES:
-            v = self.wake_verdict(log_for_wake(self.leg_wake(wake)), spec)
-            with self.subTest(leg=leg, **sub):
-                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
-                self.assertIn(token, v["reason"], v)
+    def assert_every_leg_blocks(self, rows: list[tuple], token: str | None) -> None:
+        # rows: (log_for_wake, subTest keys); every leg of every row is read in one pwsh. token None: the row asserts the block alone (no reason token)
+        verdicts = self.wake_verdicts([(log_for_wake(self.leg_wake(wake)), spec) for log_for_wake, _ in rows for _, spec, wake in self.LEG_WAKES])
+        for (_, sub), vs in zip(rows, self.chunks(verdicts, len(self.LEG_WAKES)), strict=True):
+            for (leg, _, _), v in zip(self.LEG_WAKES, vs, strict=True):
+                with self.subTest(leg=leg, **sub):
+                    self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+                    if token is not None:
+                        self.assertIn(token, v["reason"], v)
 
     def test_r11_a1_its_input_verbatim_an_incomplete_first_marker_never_selects_a_later_play(self) -> None:
         spec = json.loads((DV / "legs" / "m16-1457-native-fullscreen-s1-wake-post.json").read_text(encoding="utf-8"))
@@ -20833,15 +20971,19 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
         def summary_log(first: str):
             return lambda wake: "\n".join([first, "playback_smoke.pace_summary session=3", wake, "playback_smoke.summary session=4 reason=play-stop presented_frames=600",
                                            "playback_smoke.pace_summary session=4", wake]) + "\n"
-        for kind, shapes, build in (("marker", self.MARKER_SHAPES, marker_log), ("summary", self.SUMMARY_SHAPES, summary_log)):
-            for shape in shapes:
-                with self.subTest(kind=kind, shape=shape):
-                    self.assertEqual(self.selected(build(shape)(self.WAKE_SEND)), {"session": None, "unreadable": True})
-                self.assert_every_leg_blocks(build(shape), "DUE_WAKE_SESSION_UNREADABLE", kind=kind, shape=shape)
+        rows = [(build(shape), {"kind": kind, "shape": shape})
+                for kind, shapes, build in (("marker", self.MARKER_SHAPES, marker_log), ("summary", self.SUMMARY_SHAPES, summary_log)) for shape in shapes]
         # controls: a marker read whole selects its session; another record name (measured_session_v2) is not a marker
-        self.assertEqual(self.selected(marker_log("playback_smoke.measured_session id=3")(self.WAKE_SEND)), {"session": "3", "unreadable": False})
-        self.assertEqual(self.selected(marker_log("playback_smoke.measured_session_v2 id=9")(self.WAKE_SEND)), {"session": "4", "unreadable": False})
-        self.assertEqual(self.selected(summary_log("playback_smoke.summary session=3 reason=play-stop")(self.WAKE_SEND)), {"session": "3", "unreadable": False})
+        controls = [(marker_log("playback_smoke.measured_session id=3"), {"session": "3", "unreadable": False}),
+                    (marker_log("playback_smoke.measured_session_v2 id=9"), {"session": "4", "unreadable": False}),
+                    (summary_log("playback_smoke.summary session=3 reason=play-stop"), {"session": "3", "unreadable": False})]
+        picks = self.selected_many([b(self.WAKE_SEND) for b, _ in rows + controls])
+        for (_, sub), pick in zip(rows, picks[:len(rows)], strict=True):
+            with self.subTest(**sub):
+                self.assertEqual(pick, {"session": None, "unreadable": True})
+        self.assert_every_leg_blocks(rows, "DUE_WAKE_SESSION_UNREADABLE")
+        for (_, want), pick in zip(controls, picks[len(rows):], strict=True):
+            self.assertEqual(pick, want)
 
     A2_BASE = ["playback_smoke.measured_session id=3", "playback_smoke.summary session=3 reason=play-stop presented_frames=600", "playback_smoke.pace_summary session=3"]
 
@@ -20856,26 +20998,30 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
                     self.assertIn("DUE_WAKE_SESSION_BOUNDARY_UNREADABLE", v["reason"], v)
 
     def test_r11_a2_class_every_intervening_boundary_shape_not_read_whole_blocks_every_leg(self) -> None:
-        for shape in self.BOUNDARY_SHAPES:
-            for prefix_name, prefix in (("bare", ""), ("crash-forensics prefix", self.PREFIX)):
-                build = (lambda s, p: lambda wake: "\n".join(p + l for l in self.A2_BASE + [s, wake]) + "\n")(shape, prefix)
-                self.assert_every_leg_blocks(build, "DUE_WAKE_SESSION_BOUNDARY_UNREADABLE", shape=shape, prefix=prefix_name)
+        self.assert_every_leg_blocks([((lambda s, p: lambda wake: "\n".join(p + l for l in self.A2_BASE + [s, wake]) + "\n")(shape, prefix),
+                                       {"shape": shape, "prefix": prefix_name})
+                                      for shape in self.BOUNDARY_SHAPES for prefix_name, prefix in (("bare", ""), ("crash-forensics prefix", self.PREFIX))],
+                                     "DUE_WAKE_SESSION_BOUNDARY_UNREADABLE")
         # controls, unchanged by r11: a same-session record, a record with no session field and the same marker keep the window open; another
         # session's readable boundary still closes it (the posted leg then has no line, the head leg is not refused)
         post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
-        for keep in ("playback_smoke.gpu_summary session=3 frames=600", "playback_smoke.render_manifest frames=600", "playback_smoke.measured_session id=3"):
+        keeps = ("playback_smoke.gpu_summary session=3 frames=600", "playback_smoke.render_manifest frames=600", "playback_smoke.measured_session id=3")
+        closes = ("playback_smoke.start session=4 position=0", "playback_smoke.measured_session id=4")
+        # an unreadable record AFTER another session's boundary closed the window is that session's, not the measured Play's
+        after = "\n".join(self.A2_BASE + [self.WAKE_POST, "playback_smoke.start session=4", "playback_smoke.start session="]) + "\n"
+        out = self.wake_verdicts([("\n".join(self.A2_BASE + [keep, self.WAKE_POST]) + "\n", post) for keep in keeps]
+                                 + [c for close in closes for c in (("\n".join(self.A2_BASE + [close, self.WAKE_POST]) + "\n", post),
+                                                                    ("\n".join(self.A2_BASE + [close, self.WAKE_SEND]) + "\n", {}))]
+                                 + [(after, post)])
+        for keep, v in zip(keeps, out[:len(keeps)], strict=True):
             with self.subTest(control=keep):
-                v = self.wake_verdict("\n".join(self.A2_BASE + [keep, self.WAKE_POST]) + "\n", post)
                 self.assertEqual((v["verdict"], v["blocks"]), ("HONOURED", False), v)
-        for close in ("playback_smoke.start session=4 position=0", "playback_smoke.measured_session id=4"):
+        for close, (v, v_send) in zip(closes, self.chunks(out[len(keeps):-1], 2), strict=True):
             with self.subTest(control=close):
-                v = self.wake_verdict("\n".join(self.A2_BASE + [close, self.WAKE_POST]) + "\n", post)
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
                 self.assertIn("ROUTE_NOT_ENGAGED", v["reason"], v)
-                v = self.wake_verdict("\n".join(self.A2_BASE + [close, self.WAKE_SEND]) + "\n", {})
-                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_REQUESTED", False), v)
-        # an unreadable record AFTER another session's boundary closed the window is that session's, not the measured Play's
-        v = self.wake_verdict("\n".join(self.A2_BASE + [self.WAKE_POST, "playback_smoke.start session=4", "playback_smoke.start session="]) + "\n", post)
+                self.assertEqual((v_send["verdict"], v_send["blocks"]), ("NOT_REQUESTED", False), v_send)
+        v = out[-1]
         self.assertEqual((v["verdict"], v["blocks"]), ("HONOURED", False), v)
 
     # r11 pass 10 (r11 adversary on 93fa8621) A1: a record naming a session anywhere but as its one whole first field
@@ -20896,10 +21042,10 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
         self.assertIn("DUE_WAKE_SESSION_BOUNDARY_UNREADABLE", v["reason"], v)
 
     def test_r11_p10_a1_class_a_session_named_anywhere_but_whole_and_first_blocks_every_leg(self) -> None:
-        for shape in self.SESSION_ELSEWHERE_SHAPES:
-            for prefix_name, prefix in (("bare", ""), ("crash-forensics prefix", self.PREFIX)):
-                build = (lambda s, p: lambda wake: "\n".join(p + l for l in self.A2_BASE + [s, wake]) + "\n")(shape, prefix)
-                self.assert_every_leg_blocks(build, "DUE_WAKE_SESSION_BOUNDARY_UNREADABLE", shape=shape, prefix=prefix_name)
+        self.assert_every_leg_blocks([((lambda s, p: lambda wake: "\n".join(p + l for l in self.A2_BASE + [s, wake]) + "\n")(shape, prefix),
+                                       {"shape": shape, "prefix": prefix_name})
+                                      for shape in self.SESSION_ELSEWHERE_SHAPES for prefix_name, prefix in (("bare", ""), ("crash-forensics prefix", self.PREFIX))],
+                                     "DUE_WAKE_SESSION_BOUNDARY_UNREADABLE")
         # control: a field whose name only ends in session (measured_session=, x_session=) names no session
         post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
         v = self.wake_verdict("\n".join(self.A2_BASE + ["playback_smoke.gate session=3 measured_session=3 x_session=4", self.WAKE_POST]) + "\n", post)
@@ -20917,19 +21063,14 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
 
     def test_r11_p10_a2_class_a_read_key_in_any_other_shape_is_unreadable_on_every_leg(self) -> None:
-        for key in self.READ_KEYS:
-            for shape in (key, key.upper() + "=1", key + " 1"):
-                build = (lambda s: lambda wake: "\n".join(self.A2_BASE + [wake + " " + s]) + "\n")(shape)
-                for leg, spec, wake in self.LEG_WAKES:
-                    v = self.wake_verdict(build(self.leg_wake(wake)), spec)
-                    with self.subTest(key=key, shape=shape, leg=leg):
-                        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+        self.assert_every_leg_blocks([((lambda s: lambda wake: "\n".join(self.A2_BASE + [wake + " " + s]) + "\n")(shape), {"key": key, "shape": shape})
+                                      for key in self.READ_KEYS for shape in (key, key.upper() + "=1", key + " 1")], None)
         # controls: the app's own lines still read (a sibling key such as x_fired= or rearmed= is not the key)
         post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
-        v = self.wake_verdict("\n".join(self.A2_BASE + [self.WAKE_POST + " rearmed=0 x_fired=9"]) + "\n", post)
+        v, v_control = self.wake_verdicts([("\n".join(self.A2_BASE + [self.WAKE_POST + " rearmed=0 x_fired=9"]) + "\n", post),
+                                           ("\n".join(self.A2_BASE + [self.WAKE_CONTROL]) + "\n", {})])
         self.assertEqual((v["verdict"], v["blocks"]), ("HONOURED", False), v)
-        v = self.wake_verdict("\n".join(self.A2_BASE + [self.WAKE_CONTROL]) + "\n", {})
-        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_REQUESTED", False), v)
+        self.assertEqual((v_control["verdict"], v_control["blocks"]), ("NOT_REQUESTED", False), v_control)
 
     def test_r11_p11_its_inputs_verbatim_a_quoted_or_repeated_mention_is_never_skipped(self) -> None:
         # r11 pass 11 (r11 adversary on 8317f372) A1 / A2 / A3 verbatim, and advisory A4: a mention is the word bounded by ANY non-name character
@@ -20949,19 +21090,14 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
         self.assertEqual(self.selected("playback_smoke.summary session=3 session=4 reason=play-stop\nplayback_smoke.summary session=4\n"), {"session": None, "unreadable": True})
 
     def test_r11_p11_class_punctuated_mentions_block_every_leg(self) -> None:
-        for shape in ('playback_smoke.gpu_summary "session=4"', "playback_smoke.gpu_summary x=(session=4)", "playback_smoke.gpu_summary x=1,session=4",
-                      "playback_smoke.gpu_summary session=3 'session=4'", "playback_smoke.measured_session id=3 id=4",
-                      'playback_smoke.measured_session id=3 "id=4"', "playback_smoke.measured_session id=3,id=4"):
-            build = (lambda s: lambda wake: "\n".join(self.A2_BASE + [s, wake]) + "\n")(shape)
-            self.assert_every_leg_blocks(build, "DUE_WAKE_SESSION_BOUNDARY_UNREADABLE", shape=shape)
-        for key in self.READ_KEYS:
-            # (a ` (`-led tail is the Qt location suffix Get-DvLogRecordBodies strips by design, so it is not a shape of the record body)
-            for shape in (f'"{key}=1"', f"[{key}=1]", f"'{key}=1'", f",{key}=1"):
-                build = (lambda s: lambda wake: "\n".join(self.A2_BASE + [wake + " " + s]) + "\n")(shape)
-                for leg, spec, wake in self.LEG_WAKES:
-                    v = self.wake_verdict(build(self.leg_wake(wake)), spec)
-                    with self.subTest(key=key, shape=shape, leg=leg):
-                        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+        shapes = ('playback_smoke.gpu_summary "session=4"', "playback_smoke.gpu_summary x=(session=4)", "playback_smoke.gpu_summary x=1,session=4",
+                  "playback_smoke.gpu_summary session=3 'session=4'", "playback_smoke.measured_session id=3 id=4",
+                  'playback_smoke.measured_session id=3 "id=4"', "playback_smoke.measured_session id=3,id=4")
+        self.assert_every_leg_blocks([((lambda s: lambda wake: "\n".join(self.A2_BASE + [s, wake]) + "\n")(shape), {"shape": shape}) for shape in shapes],
+                                     "DUE_WAKE_SESSION_BOUNDARY_UNREADABLE")
+        # (a ` (`-led tail is the Qt location suffix Get-DvLogRecordBodies strips by design, so it is not a shape of the record body)
+        self.assert_every_leg_blocks([((lambda s: lambda wake: "\n".join(self.A2_BASE + [wake + " " + s]) + "\n")(shape), {"key": key, "shape": shape})
+                                      for key in self.READ_KEYS for shape in (f'"{key}=1"', f"[{key}=1]", f"'{key}=1'", f",{key}=1")], None)
 
     # r12 (r12 adversary on 7e66a3af): B2, a record body that lost its tail to the LOCATION_UNREADABLE sentinel (the tail may have named a session or
     # a key); B3, a non-ASCII letter that IgnoreCase folds into [A-Za-z] (U+212A KELVIN SIGN, U+0130) beside a mention
@@ -20975,52 +21111,50 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
         wake = "playback_due_wake armed=1 fired=1 post_rescued=0 post_counts_settled=1 disabled=0 delivery=native-msg delivery_kind=post"
         k = self.KELVIN
         sole_pace = "playback_smoke.measured_session id=3\nplayback_smoke.summary session=3 reason=play-stop\nplayback_smoke.pace_summary session=3 (session=4)\n"
-        for name, log, spec in (("B2", base + "playback_smoke.gpu_summary (session=4)\n" + wake, post),
-                                ("B2 sole pace summary", sole_pace + wake, post),
-                                ("B3", base + f"playback_smoke.gpu_summary {k}session=4\n" + wake, post),
-                                ("B3 marker", base + f"playback_smoke.measured_session id=3 {k}id=4\n" + wake, post),
-                                ("B3 head key", base + "playback_due_wake armed=1 fired=0 post_rescued=0 post_counts_settled=1 disabled=0 delivery=native-msg "
-                                 + f"{k}delivery_kind=post", head),
-                                ("B3 record name", base + f"playback_due_wake{k} armed=0 fired=0 disabled=1 delivery=none delivery_kind=post post_rescued=0 "
-                                 "post_counts_settled=1", head)):
+        findings = (("B2", base + "playback_smoke.gpu_summary (session=4)\n" + wake, post),
+                    ("B2 sole pace summary", sole_pace + wake, post),
+                    ("B3", base + f"playback_smoke.gpu_summary {k}session=4\n" + wake, post),
+                    ("B3 marker", base + f"playback_smoke.measured_session id=3 {k}id=4\n" + wake, post),
+                    ("B3 head key", base + "playback_due_wake armed=1 fired=0 post_rescued=0 post_counts_settled=1 disabled=0 delivery=native-msg "
+                     + f"{k}delivery_kind=post", head),
+                    ("B3 record name", base + f"playback_due_wake{k} armed=0 fired=0 disabled=1 delivery=none delivery_kind=post post_rescued=0 "
+                     "post_counts_settled=1", head))
+        for (name, _, _), v in zip(findings, self.wake_verdicts([(log, spec) for _, log, spec in findings]), strict=True):
             with self.subTest(finding=name):
-                v = self.wake_verdict(log, spec)
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
         # at the FIRST position: a marker or summary whose tail was cut, or that names id / session again beside a folded letter, is unreadable
         rest = "playback_smoke.summary session=4 reason=play-stop\n"
-        for first in ("playback_smoke.measured_session id=3 (id=4)", f"playback_smoke.measured_session id=3 {k}id=4",
+        unreadable = ("playback_smoke.measured_session id=3 (id=4)", f"playback_smoke.measured_session id=3 {k}id=4",
                       f"playback_smoke.measured_session id=3 {self.DOTTED_I}d=4 {k}session=4", "playback_smoke.measured_session id=3 (C:/a/MainWindow.cpp)",
-                      "playback_smoke.summary session=3 (session=4)", f"playback_smoke.summary session=3 {k}session=4"):
-            with self.subTest(first=first):
-                self.assertEqual(self.selected(first + "\n" + rest), {"session": None, "unreadable": True})
+                      "playback_smoke.summary session=3 (session=4)", f"playback_smoke.summary session=3 {k}session=4")
         # controls: a readable Qt location is not the record's, whatever its path holds
-        for first in ("playback_smoke.measured_session id=3 (C:/id/MainWindow.cpp:1)", "playback_smoke.measured_session id=3 (C:/session/MainWindow.cpp:1)",
-                      "playback_smoke.summary session=3 (C:/session/MainWindow.cpp:1)"):
+        readable = ("playback_smoke.measured_session id=3 (C:/id/MainWindow.cpp:1)", "playback_smoke.measured_session id=3 (C:/session/MainWindow.cpp:1)",
+                    "playback_smoke.summary session=3 (C:/session/MainWindow.cpp:1)")
+        picks = self.selected_many([first + "\n" + rest for first in unreadable + readable])
+        for first, pick in zip(unreadable, picks[:len(unreadable)], strict=True):
+            with self.subTest(first=first):
+                self.assertEqual(pick, {"session": None, "unreadable": True})
+        for first, pick in zip(readable, picks[len(unreadable):], strict=True):
             with self.subTest(control=first):
-                self.assertEqual(self.selected(first + "\n" + rest), {"session": "3", "unreadable": False})
+                self.assertEqual(pick, {"session": "3", "unreadable": False})
 
     def test_r12_class_every_sentinel_tail_or_folded_neighbour_blocks_every_leg(self) -> None:
         k, i = self.KELVIN, self.DOTTED_I
-        for shape in ("playback_smoke.gpu_summary (session=4)", "playback_smoke.gpu_summary frames=1 (x)", "playback_smoke.pace_summary session=3 (session=4)",
-                      "playback_smoke.measured_session id=3 (id=4)", f"playback_smoke.gpu_summary {k}session=4", f"playback_smoke.gpu_summary {i}session=4",
-                      f"playback_smoke.gpu_summary session=3 x{k}session=4", f"playback_smoke.measured_session id=3 {k}id=4",
-                      f"playback_smoke.measured_session{k} id=4", f"playback_smoke.start{k} session=4"):
-            build = (lambda s: lambda wake: "\n".join(self.A2_BASE + [s, wake]) + "\n")(shape)
-            self.assert_every_leg_blocks(build, "DUE_WAKE_SESSION_BOUNDARY_UNREADABLE", shape=shape)
-        for key in self.READ_KEYS:
-            for shape in (f"({key}=1)", f"{k}{key}=1", f"{i}{key}=1", f"x{k}{key}=1"):
-                build = (lambda s: lambda wake: "\n".join(self.A2_BASE + [wake + " " + s]) + "\n")(shape)
-                for leg, spec, wake in self.LEG_WAKES:
-                    v = self.wake_verdict(build(self.leg_wake(wake)), spec)
-                    with self.subTest(key=key, shape=shape, leg=leg):
-                        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+        shapes = ("playback_smoke.gpu_summary (session=4)", "playback_smoke.gpu_summary frames=1 (x)", "playback_smoke.pace_summary session=3 (session=4)",
+                  "playback_smoke.measured_session id=3 (id=4)", f"playback_smoke.gpu_summary {k}session=4", f"playback_smoke.gpu_summary {i}session=4",
+                  f"playback_smoke.gpu_summary session=3 x{k}session=4", f"playback_smoke.measured_session id=3 {k}id=4",
+                  f"playback_smoke.measured_session{k} id=4", f"playback_smoke.start{k} session=4")
+        self.assert_every_leg_blocks([((lambda s: lambda wake: "\n".join(self.A2_BASE + [s, wake]) + "\n")(shape), {"shape": shape}) for shape in shapes],
+                                     "DUE_WAKE_SESSION_BOUNDARY_UNREADABLE")
+        self.assert_every_leg_blocks([((lambda s: lambda wake: "\n".join(self.A2_BASE + [wake + " " + s]) + "\n")(shape), {"key": key, "shape": shape})
+                                      for key in self.READ_KEYS for shape in (f"({key}=1)", f"{k}{key}=1", f"{i}{key}=1", f"x{k}{key}=1")], None)
         # controls: a readable Qt location on a same-session record or on the wake line is cut, so it names nothing; the legs still read
         post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
-        for lines in ([self.A2_BASE[0] + " (C:/id/session/MainWindow.cpp:7)"] + self.A2_BASE[1:] + ["playback_smoke.gpu_summary session=3 (C:/session/a.cpp:12)",
-                                                                                                    self.WAKE_POST + " (C:/delivery_kind/fired/MainWindow.cpp:9)"],
-                      self.A2_BASE + [self.WAKE_POST + f" note=x{k}y"]):
+        controls = ([self.A2_BASE[0] + " (C:/id/session/MainWindow.cpp:7)"] + self.A2_BASE[1:] + ["playback_smoke.gpu_summary session=3 (C:/session/a.cpp:12)",
+                                                                                                 self.WAKE_POST + " (C:/delivery_kind/fired/MainWindow.cpp:9)"],
+                    self.A2_BASE + [self.WAKE_POST + f" note=x{k}y"])
+        for lines, v in zip(controls, self.wake_verdicts([("\n".join(lines) + "\n", post) for lines in controls]), strict=True):
             with self.subTest(control=lines[-1]):
-                v = self.wake_verdict("\n".join(lines) + "\n", post)
                 self.assertEqual((v["verdict"], v["blocks"]), ("HONOURED", False), v)
 
     # r12 pass 13 (r12 adversary on bbfe69d1) A1: a pace_summary not read whole BEFORE the measured window was first seen
@@ -21037,15 +21171,14 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
         self.assertIn("DUE_WAKE_SESSION_BOUNDARY_UNREADABLE", v["reason"], v)
 
     def test_r12_p13_a1_class_every_unreadable_pace_before_the_measured_window_blocks_every_leg(self) -> None:
-        for shape in self.EARLY_PACE_SHAPES:
-            build = (lambda s: lambda wake: "\n".join(self.A2_BASE[:2] + [s, self.A2_BASE[2], wake]) + "\n")(shape)
-            self.assert_every_leg_blocks(build, "DUE_WAKE_SESSION_BOUNDARY_UNREADABLE", shape=shape)
+        self.assert_every_leg_blocks([((lambda s: lambda wake: "\n".join(self.A2_BASE[:2] + [s, self.A2_BASE[2], wake]) + "\n")(shape), {"shape": shape})
+                                      for shape in self.EARLY_PACE_SHAPES], "DUE_WAKE_SESSION_BOUNDARY_UNREADABLE")
         # controls: a readable pace of another session before the window; an unreadable pace after another session's boundary closed the window
         post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
-        for lines in (self.A2_BASE[:2] + ["playback_smoke.pace_summary session=2", self.A2_BASE[2], self.WAKE_POST],
-                      self.A2_BASE + [self.WAKE_POST, "playback_smoke.start session=4", "playback_smoke.pace_summary  session=4"]):
+        controls = (self.A2_BASE[:2] + ["playback_smoke.pace_summary session=2", self.A2_BASE[2], self.WAKE_POST],
+                    self.A2_BASE + [self.WAKE_POST, "playback_smoke.start session=4", "playback_smoke.pace_summary  session=4"])
+        for lines, v in zip(controls, self.wake_verdicts([("\n".join(lines) + "\n", post) for lines in controls]), strict=True):
             with self.subTest(control=lines):
-                v = self.wake_verdict("\n".join(lines) + "\n", post)
                 self.assertEqual((v["verdict"], v["blocks"]), ("HONOURED", False), v)
 
     # r12 pass 13 (r12 adversary on bbfe69d1) A2: under the tr-TR culture `I` does not fold onto `i` for -match / (?i), so an upper-case marker,
