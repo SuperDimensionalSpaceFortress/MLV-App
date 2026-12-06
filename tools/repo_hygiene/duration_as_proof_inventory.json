@@ -3993,6 +3993,48 @@
         115,
         125
       ]
+    },
+    {
+      "path": "platform/qt/PlaybackSlipHistogram.h",
+      "anchor": "return std :: isfinite ( totalMs ) ? presentSetupSignedNs ( totalMs ) > 0 : totalMs > 0.0 ;",
+      "class": "run_proof",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5 iteration 1 (r5 adversary pass 11 A5): presentSetupTotalPublished, the one reader of 'the setup total was published' for presentSetupMeasured; presentSetupReachedAllocation reads the same ns rule inline and the timed parts through presentSetupPartNs (rounded to whole ns, so a value under half a ns timed nothing and proves nothing). A finite total counts only when it is at least 1 ns at the clock's resolution; +inf counts as before. r5 (r4 adversary pass 10 A1; iteration 1, pass 11 A1/A2): GpuPresentSetupTiming now carries texture_allocated (set only when a presenter really created a display or recon-source texture with storage inside its realloc span), which presentSetupReachedAllocation takes as proof of the allocation and notePresentSetup keeps out of startup; an adopted staged pair is not an allocation. No 'setup ran' flag exists, so this row stays open on that successor. The text below is the r1 row this one replaces. r1 (adversary passes 1-2): presentSetupMeasured decides whether a texture-present setup block ran, so a present refused before its setup (GpuPresentSetupTiming left default, texture timing setup_ms 0, then shown by the RGB16 readback fallback) takes no slot of the slip histogram's startup window and is neither startup nor steady. The setup total (QElapsedTimer::nsecsElapsed, QPC-backed on Windows, ns resolution) being above zero, or any timed part being above zero (the companion row), is the ONLY signal; no completed flag exists in GpuPresentSetupTiming. It only CLASSIFIES (startup vs steady) and picks the max, and a setup over 50 ms is always above zero, so no stall is ever dropped by it. r4 (r3 adversary pass 7 A4; iteration 2, r4 pass 9 A1/A2): the r2 pass 5 A1 first-report correction (counting the first report after an unreported block) is withdrawn, because an unreported block never takes ordinal 1 any more: the first reported setup is always the legacy exclusion, so every existing count again keeps exactly the base's samples.",
+      "status": "open",
+      "successor": "PLAYBACK-PRESENT-SETUP-RAN-FLAG-1",
+      "lines": [
+        217
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackSlipHistogram.h",
+      "anchor": "if ( s . totalMs > 0.0 ) return timed ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5 iteration 1 (r5 adversary pass 11 A5): in presentSetupEffectiveMs, a finite positive total that rounds to 0 ns (under half a ns: never published by a presenter, whose clock is QElapsedTimer::nsecsElapsed at ns resolution) reads as 0 ns, so the block's duration is the whole-ns sum of its finite timed parts (0 when none), never the fractional total. It selects a value only; it proves nothing and drops no sample. A total of zero or below keeps the earlier rule (the larger of the timed sum and the total).",
+      "lines": [
+        349
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_slip_histogram.cpp",
+      "anchor": "ASSERT_NEAR ( 0.0 , s . presentSetupMaxSteadyMs , 1 e - 12 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r1 NoSteadySamplesReportsNone (injected values, no clock): with every setup inside the startup window the steady max is the 0.0 'none' value. Negative check, paired with ASSERT_TRUE(s.presentSetupMaxSteadyPart == SetupPart::Count) and ASSERT_EQ(-1, s.presentSetupMaxSteadyFrame); the part and frame sentinels, not this value, say no steady setup was seen.",
+      "lines": [
+        710
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackSlipHistogram.h",
+      "anchor": "if ( ! std :: isfinite ( partMs ) || ! ( partMs > 0.0 ) ) return 0 ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (r1 adversary pass 4 A2/A3), r3 (r2 adversary pass 6 A1): presentSetupPartNs converts one timed part to whole nanoseconds for the sum presentSetupEffectiveMs uses ONLY when the setup total was never published (zero or below: a failed texture handoff returned before exporting setup_ms); a published total is not summed: since r4 iteration 1 (r4 adversary pass 8 A3) it is read rounded to whole ns through the same signed-ns conversion, so a 50000000 ns span published as 50.000000000000114 reads exactly 50.0 (no compare there needs a row; the earlier value-select row was rewritten away). The sum is in integer nanoseconds so parts covering exactly 50000000 ns read exactly 50.0. The > 0.0 only maps a zero, negative or non-finite part to 0 ns (it adds nothing to the sum either way); it never decides whether the block ran (presentSetupMeasured does) and never drops a sample from any count.",
+      "lines": [
+        280
+      ]
     }
   ]
 }
