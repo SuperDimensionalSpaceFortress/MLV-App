@@ -592,9 +592,11 @@ TEST(RawLevelsPipeline, R13B1_AnAbstainingValidatorLeavesLookAssistsCanonicalBla
     ASSERT_TRUE( batch.source != rawlevels::SourceAuto || !batch.verdict.contains( QStringLiteral( "w=abstain" ) ) );
 }
 
-// r13 (B1 class, partial verdict): the validator decided the WHITE (a clipping edge at 6000 under a 16200 header) and
+// r13 (B1 class, partial verdict): the validator decided the WHITE (a clipping edge at 6000 under a 14000 header) and
 // abstained on the black. Only the decided white is the validator's; Look Assist still corrects the abstained out-of-range
-// black to the canonical one, as fork/master did. aea852b2 left the header black 2300.
+// black to the canonical one, as fork/master did. aea852b2 left the header black 2300. (The header white is 14000, not
+// 16200: over the 5D2's canonical 1792 a 6000 edge on an LJ92 header >= 15000 is the ambiguous restricted / fractional ISO
+// case, and the white abstains too.)
 TEST(RawLevelsPipeline, R13B1_APartialVerdictOwnsOnlyTheDecidedLevel)
 {
     qunsetenv( "MLVAPP_NO_LOOK_ASSIST" );
@@ -608,7 +610,7 @@ TEST(RawLevelsPipeline, R13B1_APartialVerdictOwnsOnlyTheDecidedLevel)
     const int factor = rawlevels::levelScale( getMlvBitdepth( video ) );
     video->IDNT.cameraModel = 0x80000218;   // canonical 1792: the compressed tail at 2048 does not confirm it
     const int headerBlack = 2300 / factor;
-    rewriteHeader( video, headerBlack, 16200, true );
+    rewriteHeader( video, headerBlack, 14000, true );
     const int canonical = rawlevels::canonicalBlack( getMlvCameraModel( video ), getMlvBitdepth( video ) );
     ReceiptSettings &receipt = fixture.receipt();
     receipt.setRawFixesEnabled( true );
