@@ -1506,6 +1506,15 @@ function Invoke-VenueArtifactHashChild {
     # with 'HALT late <s> <d>' right after it. Lines are still judged by their own ticks (a slow waiter never drops a timely line); this only decides how long the trailing
     # read below waits for that HALT: past the end too, when such an expiry was seen (the HALT may be written after the end, A2), else never past the end.
     $expiredFrom = $null
+    # r16 (sol r15 B1): termination is requested at the decision (r15), so a correcting 'HALT late' the child had not yet written is never read. A line a drain reads after
+    # its own read ($nowTs, taken before it) was already past the interval that line closes (and that interval's instant came before the end) is a CANDIDATE late
+    # delivery, and it stays provisional until the child CONFIRMS it: after a late delivery the real child writes only its 'HALT late' (after a late READ, the one MISMATCH
+    # line of that file first; from its catch, a FAIL first), so any other later line (a plain HALT included) shows the candidate was delivered in time, and so does an
+    # output the child closed on its own (it exited first: nothing more was coming). $unconfFrom is the interval start of the earliest candidate still unconfirmed
+    # ($unconfStart: the start interval, READY's), $prevKind the kind of the line before. A refusal decided with one unconfirmed and no valid HALT read is that interval's
+    # stall, with only the lines stamped at or before its start: exactly what the HALT would have said (r14), so an unconfirmed line is never final evidence.
+    # $haltRead: a valid 'HALT late' was read (in a drain or after the kill), which names the late delivery itself, so no candidate is resolved on top of it
+    $unconfFrom = $null; $unconfStart = $false; $prevKind = ''; $haltRead = $false
     # r8 fix 1 (adversary-3652b5a4.json A1): the child's whole tree is killed and that is CONFIRMED before any verdict returns. With the job proof (the runner loaded it:
     # Initialize-VenueBoundedJobType) the child is created SUSPENDED in a job object and resumed only then (Start-DvGitInJob, the one implementation), so every process of its tree
     # is in the job, orphans included; the kill terminates the job and the tree is gone when the job reads no active process. Without it, Kill(entireProcessTree) is called
@@ -1644,6 +1653,10 @@ function Invoke-VenueArtifactHashChild {
                 $ts = [long]0
                 if ($parts.Count -lt 2 -or -not [long]::TryParse($parts[0], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$ts) -or $ts -lt $lastTs) { $v = 'protocol'; $detail = $line; break }
                 $kind = $parts[1]; $payload = $(if ($parts.Count -gt 2) { $parts[2] } else { '' })
+                # r16 (sol r15 B1): this line confirms every candidate before it unless it is one the child writes after a late delivery ('HALT late', a FAIL, or a LINE
+                # right after a READ)
+                if ($null -ne $unconfFrom -and -not ($kind -ceq 'HALT' -and $payload) -and $kind -cne 'FAIL' -and -not ($kind -ceq 'LINE' -and $prevKind -ceq 'READ')) { $unconfFrom = $null; $unconfStart = $false }
+                $prevKind = $kind
                 # r13 (adversary-2a5e10d2.json A1/A2): this drain's read ($nowTs, taken before it) was already past the interval this line would extend, and that interval's
                 # instant came before the end: the waiter SAW it expire, so the first such interval is kept ($expiredFrom) and nothing read from here on survives a stall
                 if ($ready -and $null -eq $expiredFrom -and ($lastTs + $stallTicks) -lt $endTs -and $nowTs -gt ($lastTs + $stallTicks)) { $expiredFrom = $lastTs }
@@ -1656,13 +1669,15 @@ function Invoke-VenueArtifactHashChild {
                 # r12 (sol r11 B2, pass 22 A2): judged by $haltOf, so a valid HALT whose interval reaches the end is the END's refusal, never a protocol line
                 if ($ready -and $kind -ceq 'HALT' -and $payload -cmatch '^late (\d+) (\d+)\z') {
                     $hv = . $haltOf $ts $payload
-                    if ($null -ne $hv) { $v = $hv } else { $v = 'protocol'; $detail = $line }
+                    if ($null -ne $hv) { $v = $hv; $haltRead = $true } else { $v = 'protocol'; $detail = $line }
                     break
                 }
                 # the line's tick FIRST, before its content counts: the interval it closes, then the end
                 $bound = $(if ($ready) { $lastTs + $stallTicks } else { $launchTs + $startTicks })
                 if ($ts -gt $bound -and $bound -lt $endTs) { $v = $(if ($ready) { 'stall' } else { 'start' }); break }
                 if ($ts -gt $endTs) { $v = 'late'; break }
+                # r16 (sol r15 B1): a line whose content counts, read after this drain's own read was past the interval it closes (before the end), is a candidate
+                if ($null -eq $unconfFrom -and $bound -lt $endTs -and $nowTs -gt $bound) { $unconfFrom = $(if ($ready) { $lastTs } else { $launchTs }); $unconfStart = -not $ready }
                 if (-not $ready) {
                     if ($kind -cne 'READY') { $v = 'protocol'; $detail = $line; break }
                     $ready = $true; $lastTs = $ts; [void]$accepted.Add($ts); continue
@@ -1758,11 +1773,15 @@ function Invoke-VenueArtifactHashChild {
         # r15 (sol r14 B1): that read runs AFTER termination is requested and confirmed (below), never before it: the verdict is decided here, so the kill's request
         # comes now and no pipe wait may push it past the stall or the end that decided it. The tree is then gone, so the read only takes what the child WROTE before the
         # kill (its pipe hands that back, then its end) and its 2 s are its own allowance after the kill's. A HALT the child had not written when it was killed is not
-        # waited for.
+        # waited for; r16 (sol r15 B1): the lines it would have corrected are then resolved as unconfirmed ($unconfFrom), never kept as evidence.
         # r9 fix iteration 2 (adversary-fe9f87bc.json A5): the verdict is final HERE, so the kill's 5 s start now, before anything else runs (a pause before the kill spends them)
         # r13 (adversary-2a5e10d2.json A5): as ONE counter tick, so the kill's target is that tick + 5 s exactly, never a second read projected from a first
         $killState.ts = [Diagnostics.Stopwatch]::GetTimestamp()
         if ($script:VenueTestPreStopDelayMs -gt 0) { $stallMs = $script:VenueTestPreStopDelayMs; $script:VenueTestPreStopDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
+        # r16 (sol r15 B1): a child that exited on its own before the kill had written everything it ever would, so a trailing read that finds the output's end confirms
+        # every candidate (no HALT was coming); one the kill ended may have been stopped before its HALT
+        $exitedFirst = $false
+        try { $exitedFirst = [bool]$proc.HasExited } catch { $exitedFirst = $false }
         # the verdict is final: the child and its tree are killed now and that is confirmed, before any result is built
         $gone = & $kill
         if ($null -eq $code) { $code = & $exitCode }
@@ -1773,13 +1792,27 @@ function Invoke-VenueArtifactHashChild {
         if ($v -ceq 'noexit' -or $v -ceq 'late' -or $v -ceq 'fail' -or $v -ceq 'stall' -or $v -ceq 'end') {
             $trailToTs = [Diagnostics.Stopwatch]::GetTimestamp() + [long](2.0 * $freq)
             if ($null -eq $expiredFrom -and $trailToTs -gt $endTs + 1) { $trailToTs = $endTs + 1 }
-            if ([bool](& $waitTo $pending $trailToTs 'trail') -and $pending.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion -and $null -ne $pending.Result) {
+            $trailRead =[bool](& $waitTo $pending $trailToTs 'trail') -and $pending.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion
+            if ($trailRead -and $null -ne $pending.Result) {
                 $tparts = ([string]$pending.Result).Split(' ', 3)
                 $tts = [long]0
-                if ($tparts.Count -eq 3 -and $tparts[1] -ceq 'HALT' -and [long]::TryParse($tparts[0], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$tts) -and $tts -ge $lastTs) {
+                $tok = ($tparts.Count -ge 2 -and [long]::TryParse($tparts[0], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$tts) -and $tts -ge $lastTs)
+                if ($tok -and $tparts.Count -eq 3 -and $tparts[1] -ceq 'HALT') {
                     $hv = . $haltOf $tts $tparts[2]
-                    if ($null -ne $hv) { $v = $hv }
-                }
+                    if ($null -ne $hv) { $v = $hv; $haltRead = $true }
+                } elseif ($tok -and $tparts[1] -cne 'HALT' -and $tparts[1] -cne 'FAIL' -and -not ($tparts[1] -ceq 'LINE' -and $prevKind -ceq 'READ')) {
+                    # r16 (sol r15 B1): a later line the child wrote before the kill confirms the candidates, as it would in the drain
+                    $unconfFrom = $null
+                } elseif ($tok -and $tparts[1] -ceq 'HALT' -and $tparts.Count -eq 2) { $unconfFrom = $null }
+            } elseif ($trailRead -and $exitedFirst) {
+                # r16 (sol r15 B1): the output's end, of a child that exited before the kill: nothing more was coming, so every candidate stands confirmed
+                $unconfFrom = $null
+            }
+            # r16 (sol r15 B1): termination came with a candidate still unconfirmed and no valid HALT read: its interval's stall (or the start's), with only the lines
+            # stamped at or before that interval's start; an unconfirmed line is never final evidence (r14 read the HALT here; r15 kills before it can be written)
+            if (-not $haltRead -and $null -ne $unconfFrom) {
+                $ulim = $(if ($unconfStart) { $startTicks } else { $stallTicks })
+                if (($unconfFrom + $ulim) -ge $endTs) { $v = 'end' } else { . $rollTo $unconfFrom; $v = $(if ($unconfStart) { 'start' } else { 'stall' }) }
             }
         }
         $errText = ''

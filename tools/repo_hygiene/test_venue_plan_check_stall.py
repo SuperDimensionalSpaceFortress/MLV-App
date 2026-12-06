@@ -1046,11 +1046,13 @@ class PlanCheckStallTests(unittest.TestCase):
     def test_r12_b2_a_fail_delivered_late_is_the_stall_with_its_typed_lines(self) -> None:
         # sol B2, the FAIL sibling: a typed MISMATCH, then FAIL stamped in time, then the child's 'HALT late' naming the FAIL's late delivery, exit 1. RED on 135b8197: 'fail'
         # returned the FAIL's message and dropped the MISMATCH.
-        # r15 (sol r14 B1): the FAIL is the decided verdict, so termination is requested at once and the HALT is read AFTER the kill: this child writes its HALT about 1 s
-        # after the FAIL, so the decision and the kill request are held 1.5 s apart (VenueTestPreStopDelayMs, inside the kill's 5 s) and the HALT is in the pipe by the kill
-        child = ("$t = [Diagnostics.Stopwatch]::GetTimestamp(); Say READY '' $t; Say FILE 'exe a.exe' $t; Say LINE MISMATCH:exe:a.exe:00 $t; Say FAIL 'sharing violation' ($t + 1); "
-                 "$d = $t + [long]$req.stallTicks + 7; while ([Diagnostics.Stopwatch]::GetTimestamp() -le $d) { [Threading.Thread]::Sleep(5) }; Say HALT ('late ' + $t + ' ' + $d); exit 1")
-        out = self.direct(child, 1, "30", 30, seams="$script:VenueTestPreStopDelayMs = 1500", tail=self.STALL_TAIL)
+        # r16 (sol r15 B1): the FAIL is WRITTEN at its late delivery d (t + stall + 0.2 s; times from the launch, t = 2 s), the waiter is away until 3.6 s and reads it
+        # then, and the child is descheduled 1 s before its HALT, so termination (requested at the FAIL's decision, r15) comes before the HALT exists, with NO pre-stop
+        # delay. The FAIL was read after the waiter saw its interval expire and nothing confirmed it: the stall, with the MISMATCH. (r12-r14 wrote the FAIL at once, so a
+        # prompt waiter read it inside its interval, which no late delivery can be; r15 then held the kill 1.5 s for the HALT.) RED on 41fe1165: 'fail', no typed line.
+        child = (self.AT + self.BURST + '$t = At 2.0; Till $t; Burst @("$t READY", "$t FILE exe a.exe", "$t LINE MISMATCH:exe:a.exe:00"); '
+                 "$d = $t + [long]$req.stallTicks + [long](0.2 * $f); Till $d; Say FAIL 'sharing violation' ($t + 1); Till ($d + [long]$f); Say HALT ('late ' + $t + ' ' + $d); exit 1")
+        out = self.direct(child, 1, "30", 30, seams="$script:VenueTestPreWaitDelayMs = 3600", tail=self.STALL_TAIL)
         self.assertIn("STALLED=True ON=[exe a.exe] PARTIAL=[MISMATCH:exe:a.exe:00]", out, out)
         # the real child's side: a FAIL whose own delivery is late (parked 1.2 s past a 1 s interval) is followed by the HALT naming it. RED on 135b8197: FAIL alone.
         art = self.case / "r12-b2-fail.zip"
@@ -1149,25 +1151,30 @@ class PlanCheckStallTests(unittest.TestCase):
 
     # the child's clock is the waiter's: $req.startTs is the launch tick, so a fake child can place each line at an instant of the waiter's own timeline
     AT = "$f = [double][Diagnostics.Stopwatch]::Frequency; function At([double]$s) { [long]$req.startTs + [long]($s * $f) }; function Till([long]$x) { while ([Diagnostics.Stopwatch]::GetTimestamp() -le $x) { [Threading.Thread]::Sleep(5) } }; "
+    # r16: lines the child sends at one instant go out in ONE pipe write (Burst), so the waiter's one read takes them together. Written one by one, a loaded host can
+    # complete the waiter's next async read after its drain looked (the drain-freshness row of VENUE-PLAN-CHECK-HASH-TIMEOUT-HARDENING-1), and a stall would be judged
+    # at READY's interval with the lines still in the pipe: a different input from the one each row names.
+    BURST = "function Burst([string[]]$l) { $o.Write(($l -join [string][char]10) + [string][char]10) }; "
 
     def test_r13_a1_a_line_delivered_past_its_interval_never_survives_a_stall_judged_before_its_halt(self) -> None:
         # A1, scaled (stall 1.5 s, end 30 s; times from the launch): READY and FILE stamped t0 = 2 s, a MISSING stamped t0 + 1 tick and delivered at t0 + 1.8 s (past the
         # interval's end at t0 + 1.5 s), its 'HALT late t0 d' written at 5 s. The waiter is away until 4.4 s: it reads the MISSING, then judges the stall on its own read
         # while the HALT is still pending. The stall keeps only the lines stamped at or before t0. RED on 2a5e10d2: the late MISSING entered the typed lines and the stall
         # was judged from its replacement stamp (BUILD_ARTIFACT_MISSING, not SHARE_UNREACHABLE).
-        child = (self.AT + "$t0 = At 2.0; Till $t0; Say READY '' $t0; Say FILE 'packageZip z.zip' $t0; $d = $t0 + [long]($req.stallTicks * 1.2); Till $d; "
+        child = (self.AT + self.BURST + '$t0 = At 2.0; Till $t0; Burst @("$t0 READY", "$t0 FILE packageZip z.zip"); $d = $t0 + [long]($req.stallTicks * 1.2); Till $d; '
                  "Say LINE MISSING:packageZip:z.zip ($t0 + 1); Till (At 5.0); Say HALT ('late ' + $t0 + ' ' + $d); [Threading.Thread]::Sleep(20000)")
-        # r15 (sol r14 B1): termination is requested at the decision (4.4 s) and the HALT is read after the kill, so this child's HALT (written at 5 s; the real child
-        # writes it right after the late line) is honored when it is in the pipe by the kill: the decision and the kill request are held 1 s apart (VenueTestPreStopDelayMs,
-        # inside the kill's 5 s)
-        out = self.direct(child, 1.5, "30", 30, seams="$script:VenueTestPreWaitDelayMs = 4400; $script:VenueTestPreStopDelayMs = 1000", tail=self.STALL_TAIL)
+        # r16 (sol r15 B1): NO pre-stop delay (r15 held the kill 1 s so the HALT was in the pipe): termination is requested at the 4.4 s decision, before the 5 s HALT
+        # exists, and the MISSING, unconfirmed, is still not evidence. RED on 41fe1165: PARTIAL=[MISSING:packageZip:z.zip].
+        out = self.direct(child, 1.5, "30", 30, seams="$script:VenueTestPreWaitDelayMs = 4400", tail=self.STALL_TAIL)
         self.assertIn("STALLED=True ON=[packageZip z.zip] PARTIAL=[] ERR=", out, out)
 
     def test_r13_a1_a_timely_line_read_late_by_a_slow_waiter_keeps_its_typed_refusal(self) -> None:
         # A1's contrast (the r7 p12 A3 rule): the same slow waiter and a MISSING delivered in time, then a real stall with no HALT: the MISSING stays.
-        child = (self.AT + "$t0 = At 2.0; Till $t0; Say READY '' $t0; Say FILE 'packageZip z.zip' $t0; Say LINE MISSING:packageZip:z.zip ($t0 + 1); [Threading.Thread]::Sleep(20000)")
+        # r16 (sol r15 B1): the MISSING is CONFIRMED by the child's next lines (the real child writes the next file's FILE right after a MISSING, with no I/O between),
+        # and the stall comes in the DLL's lookup. A MISSING with no later line is, at a kill before any HALT, the same input as A1's late one (above), so it is not kept.
+        child = self.AT + self.BURST + self.R16_CONFIRMED
         out = self.direct(child, 1.5, "30", 30, seams="$script:VenueTestPreWaitDelayMs = 4400", tail=self.STALL_TAIL)
-        self.assertIn("STALLED=True ON=[packageZip z.zip] PARTIAL=[MISSING:packageZip:z.zip] ERR=", out, out)
+        self.assertIn("STALLED=True ON=[dll d.dll] PARTIAL=[MISSING:packageZip:z.zip] ERR=", out, out)
 
     def test_r13_a1_a_healthy_hash_read_late_by_a_slow_waiter_still_answers(self) -> None:
         # A1's contrast: the same slow waiter (away until 6 s) and a child that answers at once and exits 0: the rollback touches only refusals, so it answers.
@@ -1180,12 +1187,12 @@ class PlanCheckStallTests(unittest.TestCase):
         # (past the DLL's interval, which ended at t0 + 1 s, before the end), its HALT written 0.1 s past the end. The waiter is away until 4.5 s, so it SAW that interval
         # expire and reads the HALT past the end: the DLL stall, with the ZIP MISSING. RED on 2a5e10d2: the follow-up stopped at the end before the HALT, so the FAIL's
         # generic refusal dropped both the typed ZIP refusal and the DLL stall.
-        child = (self.AT + "$t0 = At 2.0; Till $t0; Say READY '' $t0; Say FILE 'packageZip z.zip' $t0; Say LINE MISSING:packageZip:z.zip $t0; Say FILE 'dll d.dll' $t0; "
+        child = (self.AT + self.BURST + '$t0 = At 2.0; Till $t0; Burst @("$t0 READY", "$t0 FILE packageZip z.zip", "$t0 LINE MISSING:packageZip:z.zip", "$t0 FILE dll d.dll"); '
                  "$d = $t0 + [long]($req.stallTicks * 1.5); Till $d; Say FAIL 'sharing violation' ($t0 + 1); Till ([long]$req.endTs + [long](0.1 * $f)); "
                  "Say HALT ('late ' + $t0 + ' ' + $d); exit 1")
-        # r15 (sol r14 B1): the FAIL decides at 4.5 s and termination is requested then; the HALT (written 0.1 s past the end) is read after the kill, so the decision
-        # and the kill request are held 2 s apart (VenueTestPreStopDelayMs, inside the kill's 5 s) and the HALT is in the pipe by the kill
-        out = self.direct(child, 1, "$clock.Elapsed.TotalSeconds + 6.0", 30, seams="$script:VenueTestPreWaitDelayMs = 4500; $script:VenueTestPreStopDelayMs = 2000", tail=self.STALL_TAIL)
+        # r16 (sol r15 B1): NO pre-stop delay (r15 held the kill 2 s so the HALT was in the pipe): the FAIL decides at 4.5 s, termination is requested then, before the
+        # HALT exists, and the unconfirmed FAIL resolves to the DLL stall with the timely MISSING. RED on 41fe1165: the FAIL's generic refusal.
+        out = self.direct(child, 1, "$clock.Elapsed.TotalSeconds + 6.0", 30, seams="$script:VenueTestPreWaitDelayMs = 4500", tail=self.STALL_TAIL)
         self.assertIn("STALLED=True ON=[dll d.dll] PARTIAL=[MISSING:packageZip:z.zip] ERR=", out, out)
 
     def test_r13_a3_an_exit_seen_past_its_5_s_target_does_not_answer(self) -> None:
@@ -1312,6 +1319,100 @@ class PlanCheckStallTests(unittest.TestCase):
             if kill_at < decided - 0.05:
                 bad.append(("termination before the decision's instant", branch, s, e, kill_at, decided, err))
         self.assertEqual(bad, [], out)
+
+    # ---- r16 (sol r15 B1 on 41fe1165): a line the child had not yet confirmed is never final evidence when termination came before its correction ----
+
+    # the plan's refusal code for a Get-VenueStagedBuildManifest result, as Invoke-VenueLeaseBatch.ps1 decides it (artifactsUnhashed: SHARE_UNREACHABLE; else the
+    # artifactProblem's first word), with the stall it names
+    PLAN_TAIL = ("'PLAN=' + $(if ($r.artifactsUnhashed) { 'SHARE_UNREACHABLE' } elseif ($r.artifactProblem) { ([string]$r.artifactProblem -split ' ', 2)[0] } else { 'NONE' }) + "
+                 "' STALL=[' + $r.artifactStall + '] ERR=' + $r.error")
+    # sol r15's catalogue rows (times from the launch, no pre-stop delay): READY and FILE stamped t0 = 2 s; the child is descheduled between its late line and its HALT
+    # (each body runs after AT and BURST; the lines of one instant go out in one Burst)
+    R16_LATE_MISSING = ('$t0 = At 2.0; Till $t0; Burst @("$t0 READY", "$t0 FILE packageZip z.zip"); $d = $t0 + [long]($req.stallTicks * 1.2); Till $d; '
+                        "Say LINE MISSING:packageZip:z.zip ($t0 + 1); Till (At {halt}); Say HALT ('late ' + $t0 + ' ' + $d); [Threading.Thread]::Sleep(20000)")
+    R16_LATE_FAIL = ('$t0 = At 2.0; Till $t0; Burst @("$t0 READY", "$t0 FILE packageZip z.zip", "$t0 LINE MISSING:packageZip:z.zip", "$t0 FILE dll d.dll"); '
+                     "$d = $t0 + [long]($req.stallTicks * 1.5); Till $d; Say FAIL 'sharing violation' ($t0 + 1); Till (At {halt}); Say HALT ('late ' + $t0 + ' ' + $d); exit 1")
+    # the contrast: a timely MISSING the child CONFIRMED by writing its next lines (the real child writes the next FILE right after a MISSING, with no I/O between)
+    R16_CONFIRMED = ('$t0 = At 2.0; Till $t0; Burst @("$t0 READY", "$t0 FILE packageZip z.zip", "$($t0 + 1) LINE MISSING:packageZip:z.zip", "$($t0 + 2) FILE dll d.dll", '
+                     '"$($t0 + 3) STEP lookup"); [Threading.Thread]::Sleep(20000)')
+
+    def test_r16_b1_a_late_missing_killed_before_its_halt_is_share_unreachable(self) -> None:
+        # sol r15 B1, its row: stall 1.5 s, end 30 s; READY/FILE at 2.0 s, MISSING stamped one tick later and delivered at 3.8 s (past the interval's end at 3.5 s), the
+        # waiter resumes at 4.4 s, the HALT is due at 5.0 s, and NO pre-stop delay: termination is requested at the 4.4 s decision, before the HALT exists. The MISSING was
+        # read after the waiter saw its interval expire and nothing of the child confirmed it, so it is not evidence: SHARE_UNREACHABLE (r14's code). RED on 41fe1165:
+        # the late MISSING was kept and the plan refused BUILD_ARTIFACT_MISSING.
+        child = self.fake(self.AT + self.BURST + self.R16_LATE_MISSING.format(halt="5.0"))
+        out = self.manifest(self.stage("r16-late-missing"), "-TimeoutSec 30 -ArtifactTimeoutSec 30 -ArtifactStallSec 1.5",
+                            seams=f"& (Get-Module VenueChain) {{ $script:VenueTestArtifactHashChildPath = {q(child)}; $script:VenueTestPreWaitDelayMs = 4400 }}\n",
+                            tail=self.PLAN_TAIL)
+        self.assertIn("PLAN=SHARE_UNREACHABLE STALL=[packageZip z.zip] ERR=", out, out)
+
+    def test_r16_b1_a_late_fail_killed_before_its_halt_keeps_the_timely_missing(self) -> None:
+        # sol r15 B1, the FAIL sibling: stall 1 s; a timely ZIP MISSING and the DLL's FILE at 2.0 s, FAIL stamped one tick later and delivered at 3.5 s (past the DLL's
+        # interval at 3.0 s), the waiter decides on the FAIL at 4.5 s, the HALT is due at 6.1 s, no pre-stop delay. The FAIL is unconfirmed, so the verdict is the DLL
+        # stall the waiter saw, with the timely MISSING: BUILD_ARTIFACT_MISSING (r14's code). RED on 41fe1165: the FAIL's generic refusal (SHARE_UNREACHABLE).
+        child = self.fake(self.AT + self.BURST + self.R16_LATE_FAIL.format(halt="6.1"))
+        out = self.manifest(self.stage("r16-late-fail"), "-TimeoutSec 30 -ArtifactTimeoutSec 30 -ArtifactStallSec 1",
+                            seams=f"& (Get-Module VenueChain) {{ $script:VenueTestArtifactHashChildPath = {q(child)}; $script:VenueTestPreWaitDelayMs = 4500 }}\n",
+                            tail=self.PLAN_TAIL)
+        self.assertIn("PLAN=BUILD_ARTIFACT_MISSING STALL=[dll d.dll] ERR=", out, out)
+
+    def test_r16_b1_sibling_a_late_ready_killed_before_its_halt_is_the_start_refusal(self) -> None:
+        # sol r15 B1's class, the START interval (READY is measured against the launch + the start bound, r9 A1): start bound 2 s (stall 1 s + VenueArtifactChildStartSec
+        # 1 s); READY stamped 0.5 s and delivered at 2.5 s, its 'HALT late <launch> <d>' due at 5 s; the waiter resumes at 3 s and requests termination at its decision.
+        # The READY is unconfirmed, so the hash never started: the start refusal, never a stall of a hash judged to have started. RED on 41fe1165: a stall on the file.
+        child = (self.AT + "$r0 = At 0.5; $d = At 2.5; Till $d; Say READY '' $r0; Till (At 5.0); Say HALT ('late ' + [long]$req.startTs + ' ' + $d); [Threading.Thread]::Sleep(20000)")
+        out = self.direct(child, 1, "30", 30, seams="$script:VenueArtifactChildStartSec = 1.0; $script:VenueTestPreWaitDelayMs = 3000", tail=self.STALL_TAIL)
+        self.assertIn("STALLED=False ON=[] PARTIAL=[] ERR=the hash child did not start in 2 s (no READY line)", out, out)
+
+    def r16_sweep(self, cases: list[tuple[str, str, float, int, str]]) -> list[tuple[str, ...]]:
+        # each case (row, child body, stall S, waiter resume W ms, HALT instant H s): the waiter is away W ms after the launch (VenueTestPreWaitDelayMs), end 30 s
+        rows_ps = ", ".join(f"@('{row}', {q(self.fake(self.AT + self.BURST + body))}, {s}, {w}, '{h}')" for row, body, s, w, h in cases)
+        body = (
+            "$items = @(@{ label = 'packageZip'; name = 'z.zip'; path = 'unused'; sha = 'unused' })\n"
+            f"foreach ($case in @({rows_ps})) {{\n"
+            "  & (Get-Module VenueChain) { param($f, $w) $script:VenueTestArtifactHashChildPath = $f; $script:VenueTestPreWaitDelayMs = $w; $script:VenueTestKillLogOn = $true\n"
+            "    $script:VenueTestKillLog = $null } $case[1] $case[3]\n"
+            "  $clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "  $r = & (Get-Module VenueChain) { param($c, $i, $s) Invoke-VenueArtifactHashChild -Items $i -Clock $c -EndSec 30 -StallSec $s -TimeoutSec 30 } $clock $items $case[2]\n"
+            "  'R16SWEEP ' + $case[0] + ' ' + $case[3] + ' ' + $case[4] + ' ' + " + self.KILL_AT + " + ' STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] PARTIAL=[' + "
+            "(@($r.partial) -join ',') + '] ERR=' + $r.error\n"
+            "}\n"
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 0; $script:VenueTestKillLogOn = $false }")
+        out = self.run_ps(body)
+        rows = re.findall(r"^R16SWEEP (\w+) (\d+) ([0-9.]+) " + self.KILL_RE + r" (STALLED=\w+ ON=\[[^\]]*\] PARTIAL=\[[^\]]*\]) ERR=(.*)$", out, re.M)
+        self.assertEqual(len(rows), len(cases), out)
+        return rows
+
+    def r16_judge(self, rows: list[tuple[str, ...]], want: dict[str, str]) -> list[tuple[object, ...]]:
+        # every row: its typed result, and termination requested within 0.5 s of the decision (the later of the waiter's resume and the interval's instant)
+        bad: list[tuple[object, ...]] = []
+        for row, w, h, kill_at, stall_at, _end_at, got, err in rows:
+            if got != want[row]:
+                bad.append(("evidence", row, w, h, got, err))
+            decided = max(int(w) / 1000.0, float(stall_at))
+            if float(kill_at) - decided > 0.5:
+                bad.append(("termination requested late", row, w, h, round(float(kill_at) - decided, 3)))
+        return bad
+
+    def test_r16_b1_timing_sweep_a_late_missing_never_survives_a_kill_before_its_halt(self) -> None:
+        # TIMING_SWEEP (sol r15 B1, the MISSING row): the late MISSING (delivered 3.8 s, interval end 3.5 s) against the waiter's resume W = 3.0 (the waiter decides
+        # the stall at 3.5 s itself, before the MISSING is written), 3.9, 4.4, 5.5 s and the HALT's write H = 4.2 s and 6.5 s (before and after each decision).
+        # Every point: the stall on the ZIP with no typed line. RED on 41fe1165 at every point whose HALT comes after the kill (W 3.9/4.4 with H 4.2/6.5, W 5.5 with H 6.5).
+        cases = [("missing", self.R16_LATE_MISSING.format(halt=h), 1.5, w, h) for w in (3000, 3900, 4400, 5500) for h in ("4.2", "6.5")]
+        rows = self.r16_sweep(cases)
+        self.assertEqual(self.r16_judge(rows, {"missing": "STALLED=True ON=[packageZip z.zip] PARTIAL=[]"}), [], rows)
+
+    def test_r16_b1_timing_sweep_a_late_fail_and_a_confirmed_missing(self) -> None:
+        # TIMING_SWEEP (sol r15 B1, the FAIL sibling and the contrast): the late FAIL (delivered 3.5 s, the DLL interval's end 3.0 s, stall 1 s) against W = 2.8 s
+        # (the stall decided at 3.0 s, before the FAIL is written), 3.7, 4.5 s and H = 4.0 s and 6.1 s: always the DLL stall with the timely ZIP MISSING. The contrast,
+        # a timely MISSING the child confirmed with its next FILE and STEP lines (stall 1.5 s), against W = 3.0, 4.4, 5.5 s: the DLL stall with the MISSING kept (a slow
+        # waiter never drops a CONFIRMED timely line). RED on 41fe1165 at the FAIL points whose HALT comes after the kill (W 3.7/4.5 with H 4.0/6.1).
+        cases = [("fail", self.R16_LATE_FAIL.format(halt=h), 1, w, h) for w in (2800, 3700, 4500) for h in ("4.0", "6.1")]
+        cases += [("confirmed", self.R16_CONFIRMED, 1.5, w, "0") for w in (3000, 4400, 5500)]
+        rows = self.r16_sweep(cases)
+        want = {"fail": "STALLED=True ON=[dll d.dll] PARTIAL=[MISSING:packageZip:z.zip]", "confirmed": "STALLED=True ON=[dll d.dll] PARTIAL=[MISSING:packageZip:z.zip]"}
+        self.assertEqual(self.r16_judge(rows, want), [], rows)
 
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
