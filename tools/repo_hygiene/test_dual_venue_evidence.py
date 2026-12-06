@@ -366,6 +366,17 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_OFF_TWIN_LEGS)
 # cinematic flavor: no contact sheet inside the timed Play, so it is capture-matched with the OFF twin); test_la_onoff_ab_leg pins its shape and criteria.
 LA_ON_PACE_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json",)
 SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
+# PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r1: the Ultra-Magnus (8P+16E, 32 logical) hybrid P-core measurement, cpu only, Look Assist ON (cinematic) on every arm, keyed to
+# the leg each one copies. Four paced owner-shape look arms (worker cap 16 or 8, unpinned or pinned to the P-core logical CPUs 0x0FFFF) of the fullscreen s1 display
+# cell, and an unpaced headroom pair (cap 16, unpinned or P-core) of the B1 partition leg at fullscreen. Every arm runs the core-partition helper on two E-cores
+# (0xC0000). HybridPCoreLegSpecTests pins the shape.
+HYBRID_UM_LEGS = {**{f"legs/m16-1243-hybrid-um-{arm}-fullscreen-s1.json": "legs/m16-1243-display-fullscreen-s1.json"
+                     for arm in ("t16-unpinned", "t16-pcore", "t8-pcore", "t8-unpinned")},
+                  **{f"legs/m16-1243-hybrid-um-{arm}-unpaced-fullscreen-s1.json": "legs/m16-1243-partition-b1-pcore-unpaced-windowed-s1.json"
+                     for arm in ("t16-unpinned", "t16-pcore")}}
+HYBRID_UM_PACED_LEGS = tuple(rel for rel in HYBRID_UM_LEGS if "-unpaced-" not in rel)
+HYBRID_UM_UNPACED_LEGS = tuple(rel for rel in HYBRID_UM_LEGS if "-unpaced-" in rel)
+SHIPPED_LEGS = (*SHIPPED_LEGS, *HYBRID_UM_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -9384,7 +9395,7 @@ class LegSpecSchemaTests(unittest.TestCase):
         TEARING flag). Every headroom leg says so in presentTearingExpectedReason; no other leg carries it, and the schema refuses it on any leg
         that is not unpaced at swap interval 0, so the exemption can never reach a paced or vsync leg."""
         tearing = (*HEADROOM_LEGS, *PARTITION_LEGS, *AGXOFF_UNPACED_LEGS, *AGXOFF_REMEASURE_LEGS, *UTIL_SAMPLE_LEGS, *UTIL_FULLSCREEN_STAGE_LEGS, *HEADROOM_UTIL_1457_LEGS, *DRIFT_LEGS,
-                   CPU_S1_HEAVY_UNPACED_LEG, *EVERY_FRAME_OLDEST_FIRST_LEGS)
+                   CPU_S1_HEAVY_UNPACED_LEG, *EVERY_FRAME_OLDEST_FIRST_LEGS, *HYBRID_UM_UNPACED_LEGS)
         for rel in tearing:
             spec = json.loads((DV / rel).read_text(encoding="utf-8"))
             self.jsonschema.validate(spec, self.schema)
@@ -9621,6 +9632,12 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertEqual(spec["legId"], path.stem, path.name)
                 self.assertEqual(spec["legType"], "speed", path.name)
                 self.assertIs(spec["generatorArgs"]["forceLookAssist"], True, path.name)
+            elif spec["card"] == "PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1":   # the Ultra-Magnus hybrid P-core arms (cinematic, cpu only), named by cap and pinning
+                self.assertIn("legs/" + path.name, HYBRID_UM_LEGS, path.name)
+                self.assertEqual(spec["legId"], path.stem, path.name)
+                self.assertRegex(spec["legId"], r"^m16-1243-hybrid-um-(t16|t8)-(unpinned|pcore)(-unpaced)?-fullscreen-s1$", path.name)
+                self.assertEqual(spec["backends"], ["cpu"], path.name)
+                self.assertEqual("unpaced" in spec["generatorArgs"], "-unpaced-" in spec["legId"], path.name)
             else:   # the scale-4 flavored look leg, or its scale-2 twin (LOOK-ASSIST-CINEMATIC-BENCH-PAIR-1), or that twin's AgX-off copy (LOOK-ASSIST-FILM-FLAVOR-2 r2)
                 self.assertIn(spec["legId"], (f"m16-1243-look-{flavor}", f"m16-1243-look-scale2-{flavor}", f"m16-1243-look-scale2-{flavor}-agxoff"), path.name)
                 self.assertEqual(spec["legId"], path.stem, path.name)
@@ -9906,6 +9923,9 @@ NO_PACE_TWIN_BY_DESIGN = {
     # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the team-size arms above the old cap of 16 (t16p20, t20) of the two s1 -teampart sources.
     **{f"m16-1243-display-{mode}-s1-teampart-{arm}": "OpenMP team-size (above 16) A/B arm of the s1 team-partition source: its figures compare it with the T16 arm on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
        for mode in ("fullscreen", "windowed") for arm in OMP_CAP_ARMS},
+    # PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r1: the four paced owner-shape arms of the Ultra-Magnus hybrid P-core measurement.
+    **{rel[len("legs/"):-len(".json")]: "hybrid P-core worker-cap / affinity A/B arm on Ultra-Magnus: its figures compare it with the other arms on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
+       for rel in HYBRID_UM_PACED_LEGS},
 }
 
 
@@ -9977,6 +9997,63 @@ class LookLegPaceTwinCoverageTests(unittest.TestCase):
         for leg_id in (*(rel[len("legs/"):-len(".json")] for rel in (*DISPLAY_MATRIX_LEGS, *CPU_REDUCED_LEGS, *PTRACE_LEGS, *IDENTITY_LEGS, *MISSDUMP_LEGS)),
                        "m16-1243-look-cinematic", "m16-1243-look-scale2-cinematic"):
             self.assertIsNotNone(find_capture_free_pace_twin(self.looks[leg_id], self.specs), leg_id)
+
+
+class HybridPCoreLegSpecTests(unittest.TestCase):
+    """PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r1: each Ultra-Magnus hybrid arm is the leg it copies except legId, card, backends ["cpu"], the named generatorArgs
+    (and, for the unpaced pair, fullscreen and presentTrace false), and a cpu-only criteria list that gates Look Assist ON at the cinematic flavor (D4b), the
+    fail-closed core topology check, and, on a P-core arm only, the applied bench affinity."""
+    CARD = "PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1"
+    HELPER = "0xC0000"   # logical CPUs 18 and 19: E-cores on an 8P+16E part whose P-core logical CPUs come first (0..15)
+    PCORE = "0xFFFF"     # logical CPUs 0..15: the eight P-cores with HT
+
+    def setUp(self) -> None:
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest("jsonschema is required")
+        self.jsonschema = jsonschema
+        self.schema = json.loads((DV / "leg-spec.schema.json").read_text(encoding="utf-8"))
+
+    def expected(self, rel: str, source: dict) -> dict:
+        arm = rel[len("legs/m16-1243-hybrid-um-"):].split("-")
+        threads, pinned = int(arm[0][1:]), arm[1] == "pcore"
+        args = dict(source["generatorArgs"])
+        args.pop("benchAffinityMask", None)
+        if "-unpaced-" in rel:
+            args["presentTrace"] = False
+        args.update({"playbackMaxThreads": threads, "corePartitionTelemetry": True, "corePartitionHelperMask": self.HELPER})
+        if pinned:
+            args["benchAffinityMask"] = self.PCORE
+        gates = [{"metric": "lookAssistForced", "op": "eq", "value": True}, {"metric": "lookFlavorReported", "op": "eq", "value": "cinematic"},
+                 {"metric": "corePartitionTopologyOk", "op": "eq", "value": True}]
+        if pinned:
+            gates.append({"metric": "benchAffinityApplied", "op": "eq", "value": True})
+        return dict(source, legId=rel[len("legs/"):-len(".json")], card=self.CARD, backends=["cpu"], displayMode="fullscreen", generatorArgs=args,
+                    criteria={"acceptance": {"cpu": gates}, "supplementary": {"cpu": gates}})
+
+    def test_each_arm_is_its_source_plus_only_the_hybrid_keys(self) -> None:
+        self.assertEqual(len(HYBRID_UM_PACED_LEGS), 4)
+        self.assertEqual(len(HYBRID_UM_UNPACED_LEGS), 2)
+        for rel, source_rel in HYBRID_UM_LEGS.items():
+            with self.subTest(leg=rel):
+                spec = json.loads((DV / rel).read_text(encoding="utf-8"))
+                source = json.loads((DV / source_rel).read_text(encoding="utf-8"))
+                self.jsonschema.validate(spec, self.schema)
+                self.assertEqual(spec, self.expected(rel, source))
+                self.assertEqual(list(spec), list(source), "the source's keys in the source's order")
+
+    def test_the_bench_and_helper_masks_share_no_cpu_and_look_assist_is_on_everywhere(self) -> None:
+        self.assertEqual(int(self.PCORE, 16) & int(self.HELPER, 16), 0)
+        for rel in HYBRID_UM_LEGS:
+            spec = json.loads((DV / rel).read_text(encoding="utf-8"))
+            self.assertNotIn("disableLookAssist", spec["generatorArgs"], rel)
+            if spec["legType"] == "look":
+                self.assertEqual(spec["look"]["lookFlavor"], "cinematic", rel)
+                self.assertNotIn("unpaced", spec["generatorArgs"], rel)
+            else:
+                self.assertEqual((spec["generatorArgs"]["forceLookAssist"], spec["generatorArgs"]["lookFlavor"]), (True, "cinematic"), rel)
+                self.assertIs(spec["generatorArgs"]["unpaced"], True, rel)
 
 
 @requires_windows_pwsh
