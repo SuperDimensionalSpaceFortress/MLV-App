@@ -80,7 +80,7 @@ def _heading_span(text: str, heading: str, required: bool = True) -> "tuple[int,
     scope note or park note that quotes "## Parked with reason" mid-line is text, not the section. (r5, sol r4 hardening) A heading that is
     missing is an AssertionError, not an empty section: a test that inspects a required section (and asserts an owner is NOT in it) must
     fail when the section itself is gone. `required=False` is for a test that asserts the heading is absent: it gets (len, len)."""
-    m = re.search(r"^%s\r?$" % re.escape(heading), text, re.M)
+    m = re.search(r"^%s(?=\r?\n|\Z)" % re.escape(heading), text, re.M)   # (r8, sol r7 A5) LF, CRLF or the end of the text: never a lone CR
     if m:
         return m.start(), m.end()
     if required:
@@ -2457,35 +2457,45 @@ class MemoScopeTests(unittest.TestCase):
 
     # pass 8 A3 (minor, introduced) kept: a nested render() never empties what the outer one is still using.
     def test_r5_a_nested_scope_restores_the_outer_scope_on_exit(self) -> None:
-        with render_roadmap._memo_scope():
+        def outer_body():
             outer = render_roadmap._MEMO.get()
             render_roadmap._note_text("outer  note")
-            with render_roadmap._memo_scope():
+
+            def inner_body():
                 self.assertIsNot(render_roadmap._MEMO.get(), outer, "the inner scope has a memo of its own")
                 render_roadmap._note_text("inner  note")
+            render_roadmap._in_memo_scope(inner_body)
             self.assertIs(render_roadmap._MEMO.get(), outer)
             self.assertEqual(outer.notes, {"outer  note": "outer note"}, "the inner scope never wrote to the outer memo")
+        render_roadmap._in_memo_scope(outer_body)
         self.assertIsNone(render_roadmap._MEMO.get())
 
     def test_r5_threads_see_no_scope_of_another_thread(self) -> None:
         seen, inside, release = [], threading.Event(), threading.Event()
 
-        def holder():
-            with render_roadmap._memo_scope():
-                inside.set()
-                release.wait(10)
+        def held():
+            inside.set()
+            release.wait(10)
 
-        t = threading.Thread(target=holder)
+        t = threading.Thread(target=lambda: render_roadmap._in_memo_scope(held))
         t.start()
         self.assertTrue(inside.wait(10))
         try:
             seen.append(render_roadmap._MEMO.get())
-            with render_roadmap._memo_scope():
-                self.assertEqual(render_roadmap._MEMO.get().rows, {})
+            render_roadmap._in_memo_scope(lambda: self.assertEqual(render_roadmap._MEMO.get().rows, {}))
         finally:
             release.set()
             t.join(10)
         self.assertEqual(seen, [None])
+
+    def test_r8_a_heading_line_ends_at_LF_or_CRLF_or_the_end_of_the_text_only(self) -> None:
+        """(sol r7 A5) `\\r?$` consumed a lone CR before the end of the text, so 'x\\n## H\\r' read as the heading line."""
+        for bad in ("x\n## H\r", "x\n## H\rbody", "x\n## H\vbody", "x\n## H\x85", "x\n## H "):
+            with self.subTest(text=bad), self.assertRaises(AssertionError):
+                _heading_span(bad, "## H")
+        for good in ("x\n## H", "x\n## H\n", "x\n## H\r\nbody", "## H\nbody"):
+            with self.subTest(text=good):
+                self.assertIsNotNone(_heading_span(good, "## H"))
 
     # sol r3 hardening (pass 8 A5): a section heading is a whole line, so a note that quotes one mid-line is not the section.
     def test_r4_heading_readers_match_whole_lines_only(self) -> None:
@@ -2592,6 +2602,33 @@ class ParkedBudgetR5Tests(unittest.TestCase):
                 def copy(self):
                     counts[key] += len(self)
                     return list.copy(self)
+
+                # (r8, sol r7 A4) the C-level whole-list reads that bypass __iter__ and __getitem__: `L + []`, `[] + L`, `L * 1`, `x in L`, `L.index`, `L.count`
+                def __add__(self, other):
+                    counts[key] += len(self)
+                    return list.__add__(self, other)
+
+                def __radd__(self, other):
+                    counts[key] += len(self)
+                    return list(other) + list.copy(self)
+
+                def __mul__(self, times):
+                    counts[key] += len(self)
+                    return list.__mul__(self, times)
+
+                __rmul__ = __mul__
+
+                def __contains__(self, item):
+                    counts[key] += len(self)
+                    return list.__contains__(self, item)
+
+                def index(self, *args):
+                    counts[key] += len(self)
+                    return list.index(self, *args)
+
+                def count(self, item):
+                    counts[key] += len(self)
+                    return list.count(self, item)
             return CountingRows
 
         InputRows, DerivedRows = counting_list("row_reads"), counting_list("derived_reads")
@@ -2659,6 +2696,27 @@ class ParkedBudgetR5Tests(unittest.TestCase):
                     counts.append(self.traced_work(self.class_board(kind, n)))
             with self.subTest(kind=kind, derived_reads=[c["derived_reads"] for c in counts]):
                 self.assertGreater(counts[1]["derived_reads"], 3.5 * counts[0]["derived_reads"], "doubling the rows quadruples the reads of a per-row copy")
+
+    def test_r8_the_work_measure_sees_every_form_of_whole_list_read_once_per_row(self) -> None:
+        """(sol r7 A4) The mutation above in other spellings. `for _ in L: L + []` read the whole list through C code that the wrapper did not
+        count, and passed the scaling tests while copying 160,000, 640,000 and 2,560,000 references. Each form must now go red."""
+        real_render = render_roadmap._render
+        forms = {"concatenate": lambda part: part + [], "prepend": lambda part: [] + part, "repeat": lambda part: part * 1,
+                 "contains": lambda part: object() in part, "index": lambda part: part.index(part[0]) if len(part) > 1 else 0,
+                 "count": lambda part: part.count(None), "slice": lambda part: part[:], "copy": lambda part: part.copy(),
+                 "unpack": lambda part: [*part], "sorted": lambda part: sorted(part, key=id)}
+        for name, form in forms.items():
+            def copying(data, cap, *args, _form=form, **kwargs):
+                part = kwargs["stats"][0]
+                for _ in part:
+                    _form(part)
+                return real_render(data, cap, *args, **kwargs)
+            counts = []
+            with mock.patch.object(render_roadmap, "_render", copying):
+                for n in (400, 800):
+                    counts.append(self.traced_work(self.class_board("open", n)))
+            with self.subTest(form=name, derived_reads=[c["derived_reads"] for c in counts]):
+                self.assertGreater(counts[1]["derived_reads"], 3.5 * counts[0]["derived_reads"], "doubling the rows quadruples the reads")
 
     def test_r5_the_parked_boards_really_reach_the_shrink_tier(self) -> None:
         for kind in ("parked", "mixed", "owner"):
@@ -2761,10 +2819,11 @@ class MemoIsolationTests(unittest.TestCase):
 
     def test_r5_a_scope_opened_inside_another_reads_its_own_rows(self) -> None:
         data = self.tied_board("a")
-        with render_roadmap._memo_scope():
+        def body():
             self.assertEqual(self.parked_lines(render_roadmap.render(data)), ["- A (P3): a", "- A (P3): b"])
             data["rows"][0]["notes"] = "z"
             self.assertEqual(self.parked_lines(render_roadmap.render(data)), ["- A (P3): b", "- A (P3): z"])
+        render_roadmap._in_memo_scope(body)
 
     def test_r5_boards_that_completed_while_another_scope_is_open_are_not_retained(self) -> None:
         refs = []
@@ -2992,20 +3051,21 @@ class MemoValueSemanticsTests(unittest.TestCase):
 
     def test_r7_a_worker_inside_the_open_scope_still_fills_it(self) -> None:
         """The other side of the race: a write that lands while the scope is open is kept (the memo is not simply disabled)."""
-        with render_roadmap._memo_scope():
+        def body():
             memo = render_roadmap._MEMO.get()
             worker = threading.Thread(target=lambda ctx=contextvars.copy_context(): ctx.run(render_roadmap._note_text, "a  b"))
             worker.start()
             worker.join(10)
             self.assertEqual(memo.notes, {"a  b": "a b"})
+        render_roadmap._in_memo_scope(body)
 
     def test_r7_an_interrupt_at_any_line_of_the_scope_leaves_the_caller_clean(self) -> None:
         """(sol r6 blocker) KeyboardInterrupt injected before each executable line of the scope's entry and exit code, in render and in drain_line:
         afterwards the caller's context holds no memo, and every memo the scope made is closed and empty (so a context a callback captured keeps
         no row). One interrupt per run, as a Ctrl-C delivers one."""
         import dis
-        scope = render_roadmap._memo_scope.__wrapped__.__code__
-        codes = [scope, render_roadmap._Memo.close.__code__] + ([render_roadmap._release.__code__] if hasattr(render_roadmap, "_release") else [])
+        scope = render_roadmap._in_memo_scope.__code__
+        codes = [scope, render_roadmap._Memo.close.__code__, render_roadmap._release.__code__]
         targets = [(code, line) for code in codes for _off, line in dis.findlinestarts(code) if line is not None]
         self.assertGreater(len(targets), 8)
         created, installed, delivered = [], [], 0
@@ -3070,6 +3130,116 @@ class MemoValueSemanticsTests(unittest.TestCase):
                             self.assertFalse(memo.open, "a context a callback captured would still fill this memo")
         self.assertGreaterEqual(delivered, 10, "the sweep delivered an interrupt at each executable line of the scope")
 
+    def test_r8_an_interrupt_at_any_trace_event_of_any_entry_leaves_the_caller_clean(self) -> None:
+        """(sol r7 A1) The line sweep above never reached the frames BETWEEN lines: the call of a function, its return, and the frames of the
+        library that wraps it. An interrupt at the call of contextlib's __exit__ (or the return of its __enter__) never resumed the scope's
+        generator, so its finally never ran and the memo stayed installed and open. Here one KeyboardInterrupt is raised at EVERY call, line and
+        return event of every frame that belongs to the scope in render, drain_line and the CLI's load (this module's own scope code, plus any
+        frame of contextlib: none may stand between the install and the release), and afterwards the caller's context holds no memo and every
+        memo the scope made is closed and empty."""
+        own = {render_roadmap.render.__code__, render_roadmap.drain_line.__code__, render_roadmap.main.__code__,
+               render_roadmap._release.__code__, render_roadmap._Memo.close.__code__, render_roadmap._Memo.__init__.__code__}
+        for name in ("_in_memo_scope", "_memo_scope"):
+            if hasattr(render_roadmap, name):
+                own.add(getattr(render_roadmap, name).__code__)
+        created, installed, real_var = [], [], render_roadmap._MEMO
+
+        class Recording(render_roadmap._Memo):
+            __slots__ = ()
+
+            def __init__(self):
+                super().__init__()
+                created.append(self)
+
+        class Probe:
+            def get(self):
+                return real_var.get()
+
+            def set(self, value):
+                installed.append(value)
+                return real_var.set(value)
+
+        probe = Probe()
+        entries = {"render": lambda: render_roadmap.render(self.board("wait", "wait")),
+                   "drain_line": lambda: render_roadmap.drain_line(self.board("wait", "wait")),
+                   "main --drain-line": lambda: render_roadmap.main(["--card-queue", str(FIXTURE), "--drain-line"])}
+
+        def run(entry, at):
+            """(events seen, interrupt delivered, interrupt reached the caller, what the caller's context holds afterwards). at=None only counts."""
+            seen, fired, visited = [0], [], set()
+
+            def hit():
+                seen[0] += 1
+                if seen[0] == at and not fired:
+                    fired.append(True)
+                    raise KeyboardInterrupt
+
+            def local(frame, event, arg):
+                if event == "line":
+                    # The second visit of a line inside one call is a `with` statement's implicit __exit__ (the lock in _Memo.close): CPython
+                    # delivers a signal there only after the __exit__ call has returned, which a trace hook can pre-empt (it leaked the lock
+                    # and deadlocked the sweep). A real Ctrl-C cannot land there, so that point is not swept; every call, return and first visit is.
+                    if (frame, frame.f_lineno) in visited:
+                        return local
+                    visited.add((frame, frame.f_lineno))
+                if event in ("line", "return"):
+                    hit()
+                return local
+
+            def tracer(frame, event, arg):
+                code = frame.f_code
+                if code in own or code.co_filename == contextlib.__file__:
+                    hit()   # the call event
+                    return local
+                return None
+            created.clear()
+            installed.clear()
+            raised = False
+            old = sys.gettrace()
+            with mock.patch.object(render_roadmap, "_Memo", Recording), mock.patch.object(render_roadmap, "_MEMO", probe), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                sys.settrace(tracer)
+                try:
+                    entry()
+                except KeyboardInterrupt:
+                    raised = True
+                finally:
+                    sys.settrace(old)
+            return seen[0], bool(fired), raised, probe.get()
+
+        for name, entry in entries.items():
+            total = contextvars.Context().run(run, entry, None)[0]
+            self.assertGreater(total, 8, "%s: the sweep sees the scope's events" % name)
+            for at in range(1, total + 1):
+                with self.subTest(entry=name, event=at, of=total):
+                    _seen, fired, raised, left = contextvars.Context().run(run, entry, at)
+                    self.assertTrue(fired and raised, "the interrupt was delivered and reached the caller")
+                    self.assertIsNone(left, "the caller's context holds a memo")
+                    for memo in created:
+                        for store in ("rows", "notes", "subnotes", "days"):
+                            self.assertEqual(getattr(memo, store, {}), {}, "the scope's %s memo is emptied" % store)
+                        if any(memo is seen_memo for seen_memo in installed):
+                            self.assertFalse(memo.open, "a context a callback captured would still fill this memo")
+
+    def test_r8_a_note_whose_split_answers_differently_per_call_is_read_once_per_render(self) -> None:
+        """(sol r7 A2) The layout search measured one answer of a note's split() and the chosen layout was formatted from another: a text
+        that overflowed the budget (20,088 CRLF bytes) was returned as the fitting one. A str subclass is still read by its own split(), but
+        once per render, so what is measured is what is written."""
+        class Changing(str):
+            def split(self, *args, **kwargs):
+                self.calls = getattr(self, "calls", 0) + 1
+                return ["x"] if 6 <= self.calls <= 9 else ["x" * 140]
+
+        def board(note) -> dict:
+            return {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T00:00:00Z",
+                    "rows": [row("PARK-A", "parked", "2026-12-05T00:00:00Z", notes=note)],
+                    "scope_notes": [{"title": "S", "text": "s" * 9123}]}
+        note = Changing("x")
+        text = render_roadmap.render(board(note))
+        self.assertTrue(render_roadmap._fits(text), "the chosen layout fits: %d bytes" % render_roadmap._budget_size(text))
+        self.assertEqual(note.calls, 1, "the note's split() ran once in the render")
+        self.assertEqual(text, render_roadmap.render(board("x" * 140)), "read as its own (first) answer, as a plain string of that value is")
+
     def test_r7_owner_reference_reads_a_line_as_LF_or_CRLF_only(self) -> None:
         """(sol r6 hardening) A pointer line glued between VT, FF or U+2028 inside one line of text is ordinary text, not the collapsed line."""
         pointer = render_roadmap.OWNER_COLLAPSED_LINE
@@ -3101,13 +3271,14 @@ class MemoValueSemanticsTests(unittest.TestCase):
         self.assertTrue(memo is None or not (memo.rows or memo.notes or memo.days), "and holds nothing")
 
     def test_r6_a_plain_string_is_still_memoised_inside_a_scope(self) -> None:
-        with render_roadmap._memo_scope():
+        def body():
             render_roadmap._note_text("a  b")
             render_roadmap._note_text("a  b")
             render_roadmap._utc_day(self.STAMP)
             memo = render_roadmap._MEMO.get()
             self.assertEqual(memo.notes, {"a  b": "a b"})
             self.assertEqual(list(memo.days), [self.STAMP])
+        render_roadmap._in_memo_scope(body)
 
 
 if __name__ == "__main__":

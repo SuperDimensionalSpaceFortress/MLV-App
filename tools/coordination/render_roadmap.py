@@ -75,7 +75,6 @@ import json
 import re
 import sys
 import calendar
-import contextlib
 import contextvars
 import threading
 from datetime import date, datetime, timedelta
@@ -229,16 +228,20 @@ def _instant(stamp: str) -> Fraction:
 
 class _Memo:
     """(ROADMAP-RENDER-PARKED-BUDGET-1 r5, sol r4 blocker) What one memo scope remembers: canonical row text by row identity, normalised
-    notes and UTC days by content. One object per _memo_scope(), reachable only from that scope, so it dies with it: no call can read
+    notes and UTC days by content. One object per _in_memo_scope(), reachable only from that scope, so it dies with it: no call can read
     another call's entries (a row edited between two renders is read afresh) and no completed board outlives its own scope.
     (r6, sol r5 blockers) Two more rules. The note and day memos hold only an exact `str` as a key: an equal-valued subclass (its own split(),
     no hash) is read directly, as the uncached call reads it. And a closed memo is emptied and refuses new entries: a callback scheduled during
     a render copies the render's context, so the memo stays reachable after the scope; being empty and closed it keeps no board alive."""
-    __slots__ = ("rows", "notes", "days", "open", "_lock")
+    __slots__ = ("rows", "notes", "subnotes", "days", "open", "_lock")
 
     def __init__(self) -> None:
         self.rows: dict = {}    # {id(row): (row, canonical JSON)}: the row is kept, so a reused id() never returns another's text
         self.notes: dict = {}   # {raw note: normalised note}: exact `str` keys only
+        # (r8, sol r7 A2) {id(note): (note, normalised note)} for a str SUBCLASS: it is read by its own split(), once per scope. The layout search
+        # measures a note and the chosen layout is formatted later; a split() that answers differently per call made those two disagree (a text
+        # that overflowed the budget was returned as the fitting one). The note is kept, so a reused id() never returns another's text.
+        self.subnotes: dict = {}
         self.days: dict = {}    # {stamp: UTC day}: exact `str` keys only
         self.open = True
         self._lock = threading.Lock()
@@ -256,6 +259,17 @@ class _Memo:
             if self.open:
                 self.notes[raw] = text
 
+    def put_subnote(self, raw: str, text: str) -> str:
+        """Store-or-return: the first answer stored for this note object stands (a concurrent reader of the same note gets the same text)."""
+        with self._lock:
+            if not self.open:
+                return text
+            hit = self.subnotes.get(id(raw))
+            if hit is not None and hit[0] is raw:
+                return hit[1]
+            self.subnotes[id(raw)] = (raw, text)
+            return text
+
     def put_day(self, stamp: str, day: date) -> None:
         with self._lock:
             if self.open:
@@ -266,6 +280,7 @@ class _Memo:
             self.open = False
             self.rows.clear()
             self.notes.clear()
+            self.subnotes.clear()
             self.days.clear()
 
 
@@ -362,8 +377,13 @@ def _note_text(raw: str) -> str:
     cap, layout and ladder probe re-split each raw note, 33 times per row, and 22000 5400-char notes took 20 s against the drift wrapper's
     12 s. The scope's memo dies with it, so it holds one board's notes at most."""
     memo = _live_memo()
-    if memo is None or type(raw) is not str:   # (r6) a str subclass is read as itself: its own split(), and it may not be hashable
+    if memo is None:
         return _normalise_note(raw)
+    if type(raw) is not str:   # (r6) a str subclass is read as itself: its own split(), and it may not be hashable
+        hit = memo.subnotes.get(id(raw))   # (r8, A2) ... but only once per scope, so the search and the final format read the same text
+        if hit is not None and hit[0] is raw:
+            return hit[1]
+        return memo.put_subnote(raw, _normalise_note(raw))
     text = memo.notes.get(raw)
     if text is None:
         text = _normalise_note(raw)
@@ -445,8 +465,8 @@ def _longest_owner_list(stats: tuple) -> int:
 
 def drain_line(data: dict) -> str:
     """One line for the board snapshot (inflight.md); no trailing newline."""
-    with _memo_scope():   # (r4) _stats fills the day and row memos: a caller that never renders must not keep them
-        open_rows, _parked, _days, landed, queued = _stats(data)
+    # (r4) _stats fills the day and row memos: a caller that never renders must not keep them
+    open_rows, _parked, _days, landed, queued = _in_memo_scope(_stats, data)
     landed_total, queued_total = sum(landed.values()), sum(queued.values())
     return "Product drain: %d open, %d landed vs %d queued over %d UTC days (card-queue %s): %s" % (
         len(open_rows), landed_total, queued_total, WINDOW_DAYS, data["generated_utc"],
@@ -464,13 +484,11 @@ def render(data: dict) -> str:
     """The roadmap text. Each owner list starts at OWNER_LIST_MAX rows and all of them shrink, one row at a time, while the file is
     over ROADMAP_BUDGET_BYTES (_budget_size); product and playback rows are never dropped (a file over budget at cap 0 is over on
     product alone). The collapsed tier drops resolved product-kind owner asks from "Parked with reason"; table rows are never dropped."""
-    with _memo_scope():
-        return _render_tiers(data)
+    return _in_memo_scope(_render_tiers, data)
 
 
-@contextlib.contextmanager
-def _memo_scope():
-    """(r3, pass 7 A1) The note, day and row memos live for one scope.
+def _in_memo_scope(fn, *args):
+    """Run fn(*args) in a memo scope of its own and return its result. (r3, pass 7 A1) The note, day and row memos live for one scope.
     (r5, sol r4 blocker) Each scope owns a fresh _Memo, installed in the _MEMO ContextVar and removed on exit (a nested scope gets its own and
     restores the outer one). Nothing is shared between scopes, so no scope reads another's entries or keeps them alive: r3 and r4 counted
     scopes in module globals, which let a render that overlapped another reuse the stale canonical text of a row edited since (an independent
@@ -482,10 +500,13 @@ def _memo_scope():
     # first: _release is idempotent, and wherever the first run was cut (even before its first line) the second finishes it. Installing sits
     # inside the try for the same reason. r6 reset a token that did not exist yet when the interrupt came between `set` and `try`, and closed the
     # memo only after the reset, so an interrupt in between left a populated memo in a context a callback had captured.
+    # (r8, sol r7 A1) This is a function, not a `with` block over a @contextmanager generator: contextlib's __enter__ and __exit__ are frames of
+    # their own, and an interrupt at the call of __exit__ (or the return of __enter__) never reaches the generator's finally, so the memo stayed
+    # installed and open. Every try/finally here is in this frame, so there is no boundary between install and release that no finally covers.
     try:
         try:
             _MEMO.set(memo)
-            yield
+            return fn(*args)
         finally:
             _release(memo, previous)
     finally:
@@ -1034,8 +1055,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="print the one-line drain summary for the board snapshot; write nothing")
     args = ap.parse_args(argv)
 
-    with _memo_scope():   # (r4) _load reads the generated_utc day through the memo
-        data = _load(args.card_queue)
+    data = _in_memo_scope(_load, args.card_queue)   # (r4) _load reads the generated_utc day through the memo
     if args.drain_line:
         print(drain_line(data))
         return 0
