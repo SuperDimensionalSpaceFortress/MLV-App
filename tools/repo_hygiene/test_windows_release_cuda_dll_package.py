@@ -666,6 +666,86 @@ class KeyR4AdversaryTests(_Tmp):
         self.assertEqual(text.find("name: Save build artifact") - text.find("name: Check the CUDA playback backend in the upload tree"), len(final), "no step sits between the final check and the upload")
 
 
+WIN11_ONLY = "GetMachineTypeAttributes"  # kernel32.dll; Microsoft documents it from Windows 11 (build 22000)
+
+
+class KeyR5SystemImportBaselineTests(_Tmp):
+    """r5 rows (adversary r4 A5): a system DLL is judged by (DLL, symbol), never by DLL name alone.
+
+    Each fails on 24b4a9c8, which accepted ``kernel32.dll!GetMachineTypeAttributes`` (a Windows 11
+    only entry point) in every position because the basename was on the allow-list.
+    """
+
+    def refused_with(self, tag: str, text: str) -> None:
+        self.assertIn(text, self.refused(tag).detail)
+
+    def test_a5_a_normal_system_import_outside_the_baseline_is_refused_and_named(self) -> None:
+        self.put_backend([("KERNEL32.dll", [WIN11_ONLY])])
+        self.refused_with("system-import-unbaselined", f"kernel32.dll!{WIN11_ONLY}")
+
+    def test_a5_a_delay_load_system_import_outside_the_baseline_is_refused(self) -> None:
+        self.put_backend(["KERNEL32.dll"], delay_imports=[("KERNEL32.dll", [WIN11_ONLY])])
+        self.refused_with("system-import-unbaselined", f"kernel32.dll!{WIN11_ONLY}")
+
+    def test_a5_a_staged_dependencys_system_import_is_judged_the_same_way(self) -> None:
+        self.put_backend([("helper.dll", ["f"])])
+        (self.staged / "helper.dll").write_bytes(make_pe(["f"], [("KERNEL32.dll", [WIN11_ONLY])]))
+        self.refused_with("system-import-unbaselined", f"kernel32.dll!{WIN11_ONLY}")
+
+    def test_a5_a_forwarder_into_a_system_dll_is_judged_by_its_target_symbol(self) -> None:
+        self.put_backend([("shim.dll", ["f"])])
+        (self.staged / "shim.dll").write_bytes(make_pe([], forwarders={"f": f"KERNEL32.{WIN11_ONLY}"}))
+        self.refused_with("system-import-unbaselined", f"kernel32.dll!{WIN11_ONLY}")
+        (self.staged / "shim.dll").write_bytes(make_pe([], forwarders={"f": "KERNEL32.Sleep"}))
+        self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["bundled"], ["shim.dll"])
+
+    def test_a5_an_ordinal_import_from_a_system_dll_cannot_be_verified_and_is_refused(self) -> None:
+        for delay in (False, True):
+            with self.subTest(delay=delay):
+                imports = [("KERNEL32.dll", ["#5"])]
+                self.put_backend(*([] if delay else [imports]), **({"delay_imports": imports} if delay else {}))
+                self.refused_with("system-import-ordinal", "kernel32.dll!#5")
+
+    def test_a5_every_system_contract_is_closed_world_not_only_kernel32(self) -> None:
+        for dll in ("api-ms-win-crt-stdio-l1-1-0.dll", "api-ms-win-core-synch-l1-2-0.dll", "ucrtbase.dll", "nvcuda.dll", "OPENGL32.dll"):
+            with self.subTest(dll=dll):
+                self.put_backend([(dll, ["mlv_not_a_baselined_symbol"])])
+                self.refused_with("system-import-unbaselined", f"{dll.lower()}!mlv_not_a_baselined_symbol")
+
+    def test_a5_the_baseline_names_only_listed_system_dlls_in_lower_case(self) -> None:
+        self.assertTrue(pkg.SYSTEM_IMPORT_BASELINE)
+        for dll, symbols in pkg.SYSTEM_IMPORT_BASELINE.items():
+            with self.subTest(dll=dll):
+                self.assertEqual(dll, dll.lower())
+                self.assertTrue(pkg.is_system_dll(dll))
+                self.assertTrue(symbols and all(symbol and not symbol.startswith("#") for symbol in symbols))
+
+    def test_a5_the_whole_baseline_is_admitted_in_both_descriptor_kinds(self) -> None:
+        normal = [(dll, sorted(symbols)) for dll, symbols in pkg.SYSTEM_IMPORT_BASELINE.items()]
+        for kwargs in ({"imports": normal}, {"imports": ["KERNEL32.dll"], "delay_imports": normal}):
+            with self.subTest(kind=sorted(kwargs)):
+                self.put_backend(**kwargs)
+                report = pkg.check_staged(self.staged, DEF_PATH)
+                self.assertEqual(set(report["system_imports"]), set(pkg.SYSTEM_IMPORT_BASELINE) | {"kernel32.dll"})
+
+    def test_a5_generated_system_imports_match_an_exact_set_oracle(self) -> None:
+        rng = random.Random(20261206)
+        pool = {dll: sorted(symbols) for dll, symbols in pkg.SYSTEM_IMPORT_BASELINE.items()}
+        dlls = sorted(pool)
+        for case in range(150):
+            dll = rng.choice(dlls)
+            wanted = set(rng.sample(pool[dll], rng.randint(1, min(6, len(pool[dll])))))
+            stray = {f"MlvStray{case}_{n}" for n in range(rng.randint(0, 2))}
+            symbols = sorted(wanted | stray)
+            rng.shuffle(symbols)
+            delay = rng.random() < 0.5
+            self.put_backend(["KERNEL32.dll"] if delay else [(dll, symbols)], **({"delay_imports": [(dll, symbols)]} if delay else {}))
+            if stray:
+                self.assertIn(f"{dll}!{sorted(stray)[0]}", self.refused("system-import-unbaselined").detail)
+            else:
+                self.assertIn(dll, pkg.check_staged(self.staged, DEF_PATH)["system_imports"])
+
+
 @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell 7")
 class BuildScriptCudaRootGuardTests(unittest.TestCase):
     """key3 B4: build-backend-dll.ps1 refuses a -CudaRoot cmd would re-expand, before any toolchain lookup."""

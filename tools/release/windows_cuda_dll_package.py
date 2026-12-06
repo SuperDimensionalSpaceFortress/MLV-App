@@ -18,9 +18,12 @@ tests on any OS and on the hosted Windows runner:
            DLL whose export table resolves every name in ``igpu_recon_cuda.def`` to a file-backed
            entry point it implements, inside a section marked executable (a forwarder, zero-fill
            data or a non-executable section is refused), and whose whole import closure is
-           an exactly named Windows system DLL or API set, or a DLL staged beside it that exports
-           every symbol imported from it by name (code, zero-fill data, or a forwarder whose
-           target is resolved the same way). Only the imported names of a dependency are judged.
+           an exactly named Windows system DLL or API set AND every symbol imported from it (in a
+           normal or delay-load table, or as a forwarder target) is in SYSTEM_IMPORT_BASELINE, the
+           closed-world Windows 10 floor (an unlisted symbol or an ordinal import is refused), or a
+           DLL staged beside it that exports every symbol imported from it by name (code, zero-fill
+           data, or a forwarder whose target is resolved the same way). Only the imported names of
+           a dependency are judged.
 
 Exit codes: 0 OK, 2 usage, 3 REFUSED (one ``REFUSED <tag> <detail>`` line on stdout).
 """
@@ -113,9 +116,92 @@ class PackageError(Exception):
         self.detail = detail
 
 
+def _symbols(text: str) -> frozenset[str]:
+    return frozenset(text.split())
+
+
+# The (system DLL -> symbols) pairs the release closure may import. A system DLL is judged by the
+# symbols imported from it, never by its file name alone (adversary r4 A5: kernel32.dll is on every
+# Windows machine, but kernel32.dll!GetMachineTypeAttributes exists only from Windows 11, so a
+# backend importing it loads nowhere on Windows 10). The table is CLOSED-WORLD: a symbol (or a whole
+# DLL or API set) with no entry here is refused, and an ordinal import from a system DLL is refused
+# too, because neither can be shown to exist on the Windows 10 1507 floor. Each entry below was read
+# from the import tables of real images that load on that floor: the shipped backend build and the
+# MSVC 14.38 vcruntime140 / vcruntime140_1 / msvcp140 redistributables, which the stage step copies
+# beside the backend, so their own system imports are part of the closure. Extending the table is
+# a reviewed edit: confirm the symbol's "Minimum supported client" is Windows 10 or earlier first.
+# nvcuda.dll (a driver DLL whose surface depends on the driver, not on Windows) has no row: the
+# backend reaches it through cudart's LoadLibrary, so a static import of it is refused.
+SYSTEM_IMPORT_BASELINE: dict[str, frozenset[str]] = {
+    "kernel32.dll": _symbols("""
+        AcquireSRWLockExclusive AcquireSRWLockShared AreFileApisANSI CloseHandle CloseThreadpoolTimer
+        CloseThreadpoolWait CloseThreadpoolWork CompareStringEx CopyFileW CreateDirectoryA CreateDirectoryW
+        CreateEventExW CreateFileW CreateHardLinkW CreateSemaphoreExW CreateSymbolicLinkW
+        CreateThreadpoolTimer CreateThreadpoolWait CreateThreadpoolWork DecodePointer DeleteCriticalSection
+        DisableThreadLibraryCalls EncodePointer EnterCriticalSection FindClose FindFirstFileExW
+        FindNextFileW FlushProcessWriteBuffers FormatMessageA FreeLibrary FreeLibraryWhenCallbackReturns
+        GetCPInfo GetCurrentProcess GetCurrentProcessId GetCurrentProcessorNumber GetCurrentThreadId
+        GetDiskFreeSpaceExW GetEnvironmentVariableA GetExitCodeThread GetFileAttributesExW
+        GetFileInformationByHandle GetFileInformationByHandleEx GetLastError GetLocaleInfoEx
+        GetModuleFileNameW GetModuleHandleExW GetModuleHandleW GetNativeSystemInfo GetProcAddress
+        GetStringTypeW GetSystemTimeAsFileTime GetSystemTimePreciseAsFileTime GetTempPathW GetTickCount64
+        HeapAlloc HeapCreate HeapDestroy HeapFree InitOnceExecuteOnce InitializeCriticalSection
+        InitializeCriticalSectionAndSpinCount InitializeCriticalSectionEx InitializeSListHead
+        InitializeSRWLock InterlockedFlushSList InterlockedPushEntrySList IsDebuggerPresent
+        IsProcessorFeaturePresent LCMapStringEx LeaveCriticalSection LoadLibraryExA LoadLibraryExW
+        LocalFree MultiByteToWideChar QueryPerformanceCounter QueryPerformanceFrequency RaiseException
+        ReleaseSRWLockExclusive ReleaseSRWLockShared RtlCaptureContext RtlCaptureStackBackTrace
+        RtlLookupFunctionEntry RtlPcToFileHeader RtlUnwind RtlUnwindEx RtlVirtualUnwind SetFileAttributesW
+        SetFileInformationByHandle SetFileTime SetLastError SetThreadpoolTimer SetThreadpoolWait
+        SetUnhandledExceptionFilter Sleep SleepConditionVariableSRW SubmitThreadpoolWork SwitchToThread
+        TerminateProcess TlsAlloc TlsFree TlsGetValue TlsSetValue TryAcquireSRWLockExclusive
+        TryEnterCriticalSection UnhandledExceptionFilter WaitForSingleObjectEx
+        WaitForThreadpoolTimerCallbacks WakeAllConditionVariable WakeConditionVariable
+        WideCharToMultiByte
+    """),
+    "api-ms-win-crt-convert-l1-1-0.dll": _symbols("atoi atol btowc strtod strtof"),
+    "api-ms-win-crt-environment-l1-1-0.dll": _symbols("_wgetcwd getenv"),
+    "api-ms-win-crt-filesystem-l1-1-0.dll": _symbols("_lock_file _unlock_file _wchdir _wremove _wrename _wrmdir"),
+    "api-ms-win-crt-heap-l1-1-0.dll": _symbols("_callnewh calloc free malloc realloc"),
+    "api-ms-win-crt-locale-l1-1-0.dll": _symbols("""
+        ___lc_codepage_func ___lc_collate_cp_func ___lc_locale_name_func ___mb_cur_max_func __pctype_func
+        _lock_locales _unlock_locales localeconv setlocale
+    """),
+    "api-ms-win-crt-math-l1-1-0.dll": _symbols("_dclass _ldclass ceil copysign copysignf frexp ldexp log logf pow"),
+    "api-ms-win-crt-runtime-l1-1-0.dll": _symbols("""
+        _beginthreadex _cexit _configure_narrow_argv _crt_atexit _endthreadex _errno _execute_onexit_table
+        _initialize_narrow_environment _initialize_onexit_table _initterm _initterm_e
+        _invalid_parameter_noinfo_noreturn _register_onexit_function _seh_filter_dll _set_new_handler abort
+        terminate
+    """),
+    "api-ms-win-crt-stdio-l1-1-0.dll": _symbols("""
+        __acrt_iob_func __stdio_common_vfprintf __stdio_common_vsprintf __stdio_common_vsprintf_s
+        _fseeki64 _fsopen _get_stream_buffer_pointers _wfsopen fclose fflush fgetc fgetpos fgetwc fopen
+        fputc fputs fputwc fread fseek fsetpos fwrite setvbuf ungetc ungetwc
+    """),
+    "api-ms-win-crt-string-l1-1-0.dll": _symbols("""
+        __strncnt _wcsdup isalnum isdigit islower isspace isupper iswalnum iswdigit iswspace iswxdigit
+        isxdigit strcmp strcpy_s strcspn strncmp strncpy tolower wcscpy_s wcsncmp wcsnlen
+    """),
+    "api-ms-win-crt-time-l1-1-0.dll": _symbols("_Getdays _Getmonths _Gettnames _Strftime _W_Getdays _W_Getmonths _W_Gettnames _Wcsftime _time64"),
+    "api-ms-win-crt-utility-l1-1-0.dll": _symbols("rand_s"),
+}
+
+
 def is_system_dll(name: str) -> bool:
     lowered = name.lower()
     return lowered in SYSTEM_DLLS or lowered in SYSTEM_API_SETS
+
+
+def _check_system_symbols(dll: str, symbols: list[str], owner: str) -> None:
+    """Refuse a system import (normal, delay-load, or a forwarder target) outside the baseline."""
+    ordinals = [symbol for symbol in symbols if symbol.startswith("#")]
+    if ordinals:
+        raise PackageError("system-import-ordinal", f"{dll}!{', '.join(ordinals[:8])} imported by {owner} by ordinal: a system DLL's ordinals are not stable across Windows builds")
+    known = SYSTEM_IMPORT_BASELINE.get(dll, frozenset())
+    unbaselined = sorted(symbol for symbol in set(symbols) if symbol not in known)
+    if unbaselined:
+        raise PackageError("system-import-unbaselined", f"{', '.join(f'{dll}!{symbol}' for symbol in unbaselined[:8])} imported by {owner} is not in the Windows 10 baseline (SYSTEM_IMPORT_BASELINE)")
 
 
 def _u16(data: bytes, offset: int, what: str) -> int:
@@ -503,6 +589,7 @@ def _resolve_closure(root: PeImage, root_name: str, locate) -> tuple[list[tuple[
         lowered = name.lower()
         if is_system_dll(lowered):
             system.add(lowered)
+            _check_system_symbols(lowered, symbols, owner)
             continue
         if lowered not in loaded:
             target = locate(lowered)
