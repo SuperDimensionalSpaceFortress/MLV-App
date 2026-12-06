@@ -2943,9 +2943,17 @@ B1_DRIVER = HELPER_SOURCE + r"""
 $cat = "[Diagnostics.PerformanceCounterCategory]::new('Processor Information')"
 if (-not $hb.Contains($cat)) { throw 'the helper no longer reads the Processor Information category (the stub anchor)' }
 $hb = $hb.Replace($cat, '$cpFakeCat')
+# CORE-PARTITION-R14B-A1A-TIMING-1 r2: the knob (CP_LOAD_STARVE_MS, default none) holds the real load worker off its first pass for that long, as a host that
+# gives a BelowNormal thread no CPU does, so the fixture is proven independent of how soon the worker's first pass completes. The hold is a 5 ms sleep loop
+# that ends at the stop flag, so Halt() joins it at once, as it joins a starved worker that gets CPU again (the hold is not a second, join-time mechanism).
+if ($env:CP_LOAD_STARVE_MS) {
+    $lp = 'while (!stop) {'
+    if (-not $hb.Contains($lp)) { throw 'the helper no longer has the load worker loop (the starve anchor)' }
+    $hb = $hb.Replace($lp, "for (int sl = 0; sl < $([int]$env:CP_LOAD_STARVE_MS) && !stop; sl += 5) { System.Threading.Thread.Sleep(5); } " + $lp)
+}
 $prelude = @'
 $cpFakeCat = [pscustomobject]@{}; $cpFakeCat | Add-Member -MemberType ScriptMethod -Name ReadCategory -Value { @{} }
-$global:cpF = @{ sw = [Diagnostics.Stopwatch]::StartNew(); firstAt = $null; exitAt = [long]::MaxValue; stalled = $false; stopped = $false; start = $null }
+$global:cpF = @{ sw = [Diagnostics.Stopwatch]::StartNew(); firstAt = $null; exitAt = [long]::MaxValue; stalled = $false; stopped = $false; start = $null; loadSeen = $false }
 # CORE-PARTITION-B1-RECUR-1: a slow host (hosted Windows: the helper's Add-Type compile and topology read before its first poll) spends real time between this
 # prelude and the helper's first sighting; the knob injects that time (CP_SETUP_DELAY_MS, default none) so the fixture is proven independent of it.
 if ($env:CP_SETUP_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:CP_SETUP_DELAY_MS) }
@@ -2955,6 +2963,14 @@ if ($env:CP_SETUP_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:CP_SETUP_DELA
 # between the enumeration and its first sighting (CP_ENUM_DELAY_MS), cannot push the first sighting past the runner-launch tolerance. Residual: the few
 # statements between that read and the first-sight stamp have no pause point.
 function global:Get-CpBirth { if ($null -eq $global:cpF.start) { $global:cpF.start = [DateTime]::UtcNow }; $global:cpF.start }
+# CORE-PARTITION-R14B-A1A-TIMING-1 r2: the double's life is tied to the load it is asserted against, never to the wall clock alone. The helper's one load
+# worker (BelowNormal) adds to its byte total only after a full pass, and the helper keeps the count read at its last alive poll, so a host that starves the
+# worker for the double's whole life leaves loadBytes 0 and partitionLoadApplied false. The double therefore exits only after a poll has read the worker's
+# bytes above 0 (Test-CpLoadRan answers for an EARLIER call: the alive poll after the one that saw them reads them before its liveness query, so the
+# count it keeps is above 0), at the earliest 2500 ms after its first sighting and at the latest 30000 ms after it (a worker that never ran then fails the
+# control honestly, never hangs it). A helper with no load worker (MLV_CP_THREADS 0) waits for nothing.
+function global:Test-CpLoadRan { $was = $global:cpF.loadSeen; if (-not $was) { $global:cpF.loadSeen = ([int]$env:MLV_CP_THREADS -le 0) -or ($null -ne $ld -and $ld.Bytes -gt 0) }; $was }
+function global:Test-CpExitDue([long]$T, [long]$FirstAt, [bool]$LoadRan) { $T -ge $FirstAt + 2500 -and ($LoadRan -or $T -ge $FirstAt + 30000) }
 $global:cpP =[pscustomobject]@{ Id = 5000; Path = $env:MLV_CP_EXE; PriorityClass = 'Normal'; Handle = [IntPtr]1 }
 $global:cpP | Add-Member -MemberType ScriptProperty -Name StartTime -Value { Get-CpBirth }
 $global:cpP | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }
@@ -2965,7 +2981,7 @@ $global:cpP | Add-Member -MemberType ScriptProperty -Name HasExited -Value {
 $global:cpP | Add-Member -MemberType ScriptProperty -Name ProcessorAffinity -Value {
     $t = $global:cpF.sw.ElapsedMilliseconds
     if ($null -eq $global:cpF.firstAt) { $global:cpF.firstAt = $t }
-    elseif (-not $global:cpF.stalled -and $t -ge $global:cpF.firstAt + 2500) { $global:cpF.stalled = $true; $global:cpF.exitAt = $t + 100; if ($env:CP_MODE -eq 'delayed') { Start-Sleep -Milliseconds 1500 } }
+    elseif (-not $global:cpF.stalled -and (Test-CpExitDue $t $global:cpF.firstAt (Test-CpLoadRan))) { $global:cpF.stalled = $true; $global:cpF.exitAt = $t + 100; if ($env:CP_MODE -eq 'delayed') { Start-Sleep -Milliseconds 1500 } }
     [int64]4095 }
 function Get-Process { [CmdletBinding()] param([string]$Name, [int]$Id) if ($PSBoundParameters.ContainsKey('Id')) { return (@($global:cpP, $global:cpQ) | Where-Object { $null -ne $_ -and $_.Id -eq $Id }) }; if (-not $global:cpF.stopped -and $global:cpF.sw.ElapsedMilliseconds -lt $global:cpF.exitAt) { if ($env:CP_ENUM_DELAY_MS -and -not $global:cpF.enumDelayed) { $global:cpF.enumDelayed = $true; Start-Sleep -Milliseconds ([int]$env:CP_ENUM_DELAY_MS) }; $global:cpP } }
 '@
@@ -3088,6 +3104,40 @@ def _r14b_unidentified_driver() -> str:
 
 
 R14B_UNIDENTIFIED_DRIVER = _r14b_unidentified_driver()
+
+# CORE-PARTITION-R14B-A1A-TIMING-1 r2 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the B1 double's own exit, driven by a fake clock (no real sleeps) over every
+# timing input of its gate: the real load worker's first-pass delay (0..36000 ms in 500 ms steps, across the 2500 ms minimum life and the 30000 ms cap), the
+# helper's first-poll phase (0, 50, 100, 150 ms against its 200 ms poll). The prelude is the driver's own text (CP_PRELUDE); the helper's alive poll is
+# replayed in its order (the load byte count read, the liveness query, the affinity read, then the byte count kept). Each point reports the poll at which
+# the double was first read gone (relative to the first poll) and the byte count kept at the last alive poll.
+B1_EXIT_SWEEP_DRIVER = r"""
+$ErrorActionPreference = 'Stop'
+$pre = [IO.File]::ReadAllText($env:CP_PRELUDE)
+$passMs = 20
+$rows = [Collections.Generic.List[object]]::new()
+foreach ($phase in 0, 50, 100, 150) {
+    foreach ($step in 0..72) {
+        $starve = $step * 500
+        $d = Join-Path $env:CP_DIR "p$($rows.Count)"; [void](New-Item -ItemType Directory -Path $d)
+        $env:MLV_CP_EXE = Join-Path $d 'mlvfake.exe'; $env:MLV_CP_MEASURED = Join-Path $d 'measured'; $env:MLV_CP_STOP = Join-Path $d 'stop'
+        $env:MLV_CP_THREADS = '1'; $env:CP_MODE = 'tight'
+        . ([scriptblock]::Create($pre))
+        $global:fakeNow = [long]0; $global:bytesAt = [long]($phase + $starve + $passMs)
+        $global:cpF.sw = [pscustomobject]@{}; $global:cpF.sw | Add-Member -MemberType ScriptProperty -Name ElapsedMilliseconds -Value { [long]$global:fakeNow }
+        $ld = [pscustomobject]@{}; $ld | Add-Member -MemberType ScriptProperty -Name Bytes -Value { if ($global:fakeNow -ge $global:bytesAt) { [int64]33554432 } else { [int64]0 } }
+        $lb = [int64]0; $goneAt = $null
+        for ($t = [long]$phase; $t -lt 200000; $t += 200) {
+            $global:fakeNow = $t
+            $bn = $ld.Bytes
+            if ($global:cpP.HasExited) { $goneAt = $t - $phase; break }
+            [void]$global:cpP.ProcessorAffinity
+            $lb = $bn
+        }
+        $rows.Add(@($phase, $starve, $goneAt, $lb))
+    }
+}
+ConvertTo-Json -Compress -Depth 3 -InputObject @($rows)
+"""
 
 # CORE-PARTITION-SAME-PATH-HANDOVER-RACE-1: the real helper body against process doubles whose reads fail on a schedule counted in the helper's own
 # enumerations, never in time, so a failed first-sight read is forced with no timing dependence. Each double: id; from/to, the enumerations that list
@@ -3546,6 +3596,38 @@ class CorePartitionR10Tests(unittest.TestCase):
         """CORE-PARTITION-R14B-A1A-TIMING-1, the B1 driver the r14b one is built on: the same 3000 ms between the helper's stop and the driver's end
         read must leave the delayed and tight cases exactly as check_b1 pins them."""
         self.check_b1(self.drive("b1-slow-teardown", B1_DRIVER, True, {"CP_TEARDOWN_DELAY_MS": "3000"}))
+
+    def test_r14b_a1_a_starved_load_worker_does_not_read_as_the_load_not_applied(self) -> None:
+        """CORE-PARTITION-R14B-A1A-TIMING-1 r2 (50x loop of r1, 1 failure in 50: the control read [0, '', True, False]): the helper's one load worker runs at
+        BelowNormal and adds to its byte total only after a full pass, so a host that gives it no CPU for the double's whole 2.5 s life leaves loadBytes 0
+        and partitionLoadApplied false, with no reason on the record. The double now stays alive until the worker's bytes have been read at an alive poll.
+        6000 ms injected before the worker's first pass (a starved worker, deterministic) must change nothing. Every assertion of the base test, unchanged."""
+        self.check_r14b_a1(self.drive("r14b-a1-starved-load", R14B_UNIDENTIFIED_DRIVER, True, {"CP_LOAD_STARVE_MS": "6000"}))
+
+    def test_b1_a_starved_load_worker_does_not_read_as_the_load_not_applied(self) -> None:
+        """CORE-PARTITION-R14B-A1A-TIMING-1 r2, the B1 driver the r14b one is built on: the same 6000 ms before the worker's first pass must leave the delayed
+        and tight cases exactly as check_b1 pins them (the delayed case is refused for its endpoint gap whether or not the load ran)."""
+        self.check_b1(self.drive("b1-starved-load", B1_DRIVER, True, {"CP_LOAD_STARVE_MS": "6000"}))
+
+    def test_the_b1_doubles_exit_waits_for_the_load_worker_across_every_worker_delay_and_poll_phase(self) -> None:
+        """CORE-PARTITION-R14B-A1A-TIMING-1 r2, TIMING_SWEEP over the double's exit gate on a fake clock: the worker's first-pass delay 0..36000 ms (500 ms
+        steps, both sides of the 2500 ms minimum life and the 30000 ms cap) against four poll phases. At every point the double lives at least 2500 ms
+        (the endpoint rows read its life), is read gone within the gate's own bound (the larger of 2500 ms and the worker's first byte, capped at 30000 ms,
+        plus three polls), and keeps a non-zero byte count whenever the worker's first pass lands inside the cap with two polls to spare."""
+        m = re.search(r"\$prelude = @'\n(.*?)\n'@", B1_DRIVER, re.S)
+        self.assertIsNotNone(m, "the B1 driver's prelude changed shape")
+        prelude = self.tmp / "b1-sweep-prelude.ps1"
+        prelude.write_text(m.group(1), encoding="utf-8")
+        rows = self.drive("b1-exit-sweep", B1_EXIT_SWEEP_DRIVER, False, {"CP_PRELUDE": str(prelude)})
+        self.assertEqual(len(rows), 4 * 73, "every point of the sweep reported")
+        pass_ms, poll_ms, minimum, cap = 20, 200, 2500, 30000
+        bad = []
+        for phase, starve, gone_at, kept in rows:
+            first_byte = starve + pass_ms
+            bound = min(max(minimum, first_byte), cap) + 3 * poll_ms
+            if gone_at is None or gone_at < minimum or gone_at > bound or (first_byte + 2 * poll_ms <= cap and kept <= 0):
+                bad.append((phase, starve, gone_at, kept, bound))
+        self.assertEqual(bad, [], f"{len(bad)} of {len(rows)} points left the gate's bound or kept no load bytes (phase, worker delay, gone at, bytes kept, bound): {bad[:12]}")
 
     def check_r14b_a1(self, got: dict) -> None:
         for mode in ("unreadable-path", "unreadable-start", "tight"):
