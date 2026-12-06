@@ -619,9 +619,12 @@ function Get-VenueLegDefaultStripDir {
     <#
     .SYNOPSIS
     r10 (adversary pass 13 A3): the folder Invoke-VenueLeg copies its visual strip into (with -Force) when it is given no -SheetCopyDir: <its receipt root>\..\sheets
-    (Invoke-VenueLeg.ps1 `$stripDir`), the receipt root being -ReceiptRoot, else <the MAIN checkout of the leg script's repo>\.claude-state\dual-venue\receipts (the leg's own
+    (the leg's `$stripDir`), the receipt root being -ReceiptRoot, else <the MAIN checkout of the leg script's repo>\.claude-state\dual-venue\receipts (the leg's own
     default: its -RepoRoot defaults to <leg script folder>\..\..\.., and the main checkout is the git common dir's parent). '' when the folder cannot be derived (the leg could
     not derive it either). The census of the venue chain and the lease batch lists this folder, so a spec linked under one of its strip names is refused before venue work.
+    r11 (key3 r10 B2): the leg certifies its receipt root (Test-DvLocalReceiptRoot, which returns the FINAL link-resolved path) BEFORE it takes the parent, so this does the same:
+    a junctioned receipts folder moves the strip folder beside the junction's target. A root the leg refuses derives '' (the leg throws before it copies any strip).
+    r11 (key3 r10 B1): no line of this help block spells a venue script's file name (see Resolve-VenueFileSystemPath above).
     #>
     param([Parameter(Mandatory)][string]$LegScript, [string]$ReceiptRoot = '')
     try {
@@ -631,7 +634,9 @@ function Get-VenueLegDefaultStripDir {
             $mainRoot = $(if ($LASTEXITCODE -eq 0 -and $common) { Split-Path -Parent ([string]$common) } else { $repo })
             $ReceiptRoot = Join-Path $mainRoot '.claude-state\dual-venue\receipts'
         }
-        [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $ReceiptRoot) 'sheets'))
+        $rrCert = Test-DvLocalReceiptRoot -Path $ReceiptRoot
+        if (-not $rrCert) { return '' }
+        [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent ([string]$rrCert)) 'sheets'))
     } catch { '' }
 }
 

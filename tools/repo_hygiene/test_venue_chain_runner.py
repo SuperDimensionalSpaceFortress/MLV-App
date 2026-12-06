@@ -1052,7 +1052,71 @@ class VenueChainRunnerTests(unittest.TestCase):
                 "ConvertTo-Json -Compress -InputObject @($a, $b)")
         got = self.preflight(body)
         self.assertEqual([os.path.normcase(g) for g in got],
-                         [os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets")), os.path.normcase(str(self.case / "x" / ".claude-state" / "dv" / "sheets"))])
+                         [os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets")), os.path.normcase(str(self.case.resolve() / "x" / ".claude-state" / "dv" / "sheets"))])
+
+    def _p13a3_junctioned_repo(self, name: str) -> tuple[Path, Path, Path]:
+        """A git-initialised fixture repo whose <repo>\\.claude-state\\dual-venue\\receipts is a JUNCTION to <case>\\far-<name>\\.claude-state\\dual-venue\\receipts
+        (the leg accepts that layout: its final path is still under .claude-state). Returns (leg folder, the receipts junction, the junction's final target)."""
+        repo = self.case / f"repo-{name}"
+        leg_dir = repo / "tools" / "profiling" / "dual-venue"
+        leg_dir.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        link = repo / ".claude-state" / "dual-venue" / "receipts"
+        link.parent.mkdir(parents=True)
+        far = self.case / f"far-{name}" / ".claude-state" / "dual-venue" / "receipts"
+        far.mkdir(parents=True)
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(far)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        return leg_dir, link, far
+
+    def test_r11_b2_a_junctioned_receipts_folder_moves_the_default_strip_folder_with_it(self) -> None:
+        """key3 r10 B2 (blocker): the leg certifies its receipt root with Test-DvLocalReceiptRoot (Invoke-VenueLeg.ps1, the FINAL link-resolved path) BEFORE it takes the
+        parent's sheets folder, so with a junctioned receipts folder it writes strips beside the junction's TARGET. Get-VenueLegDefaultStripDir follows the same step, for the
+        defaulted root and for a given -ReceiptRoot alike; a root the leg refuses (not under .claude-state) derives no folder (''), as the leg throws before any strip."""
+        leg_text = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        self.assertIn("Test-DvLocalReceiptRoot -Path $ReceiptRoot })", leg_text)
+        self.assertIn("$ReceiptRoot = $rrCert", leg_text)
+        leg_dir, link, far = self._p13a3_junctioned_repo("r11b2-rule")
+        leg = leg_dir / "Invoke-VenueLeg.ps1"
+        leg.write_text("# fixture", encoding="utf-8")
+        outside = r"\\fixture-host\share\.claude-state\dual-venue\receipts"   # a UNC root: the leg refuses it (DVE_RECEIPT_ROOT_MUST_STAY_LOCAL) wherever TEMP is
+        body = (f"$a = Get-VenueLegDefaultStripDir -LegScript '{leg}'; $b = Get-VenueLegDefaultStripDir -LegScript '{leg}' -ReceiptRoot '{link}'; "
+                f"$c = Get-VenueLegDefaultStripDir -LegScript '{leg}' -ReceiptRoot '{outside}'; "
+                "ConvertTo-Json -Compress -InputObject @($a, $b, $c)")
+        want = os.path.normcase(str(far.resolve().parent / "sheets"))
+        got = self.preflight(body)
+        self.assertEqual([os.path.normcase(g) for g in got[:2]], [want, want])
+        self.assertEqual(got[2], "")
+
+    def test_r11_b2_the_census_lists_the_strip_folder_beside_the_junctions_target(self) -> None:
+        """key3 r10 B2, end to end: <repo>\\.claude-state\\dual-venue\\receipts is a junction, so the leg copies its strip into <target>\\..\\sheets. A spec hard-linked under
+        this plan's strip name THERE is refused before any venue work. Control: the same name under the spelled <repo>\\.claude-state\\dual-venue\\sheets, which the leg
+        never writes, is no chain output and is not refused."""
+        leg_dir, _link, far = self._p13a3_junctioned_repo("r11b2-e2e")
+        leg = leg_dir / "fake-leg.ps1"
+        leg.write_text(FAKE_LEG, encoding="utf-8")
+        target_sheets = far.parent / "sheets"
+        spelled_sheets = leg_dir.parent.parent.parent / ".claude-state" / "dual-venue" / "sheets"
+        target_sheets.mkdir()
+        spelled_sheets.mkdir()
+        leaf = "strip-fx-r11b2-bachelor-cpu-a669e33e-20261204121530.png"
+        for label, folder, refused in (("beside-the-target", target_sheets, True), ("spelled-folder-the-leg-never-writes", spelled_sheets, False)):
+            with self.subTest(label):
+                for d in (target_sheets, spelled_sheets):
+                    for p in d.iterdir():
+                        p.unlink()
+                spec = self.case / f"spec-r11b2-{label}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-r11b2"}), encoding="utf-8")
+                os.link(spec, folder / leaf)
+                rd = self.case / f"lane-r11b2-{label}"
+                args = self.chain_args(rd, [spec], "-NoSupplementary", "-Backend", "cpu")
+                args[args.index("-LegScript") + 1] = str(leg)
+                r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env())
+                if refused:
+                    self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
 
     def test_r7_a10_a_nan_bound_is_a_typed_timeout_never_a_throw(self) -> None:
         """adversary c329548b A10: [double]::NaN as -BoundSec ran through Min/Max/Floor into an [int] cast that threw before the typed answer was built. Both exported bounded
