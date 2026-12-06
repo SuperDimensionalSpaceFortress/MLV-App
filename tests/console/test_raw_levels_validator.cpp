@@ -950,7 +950,18 @@ TEST(RawLevelsValidator, R2A15_TheBadgeClaimsOnlyWhatAMeasurementSupports)
     }
     // a white abstention is never replaced by the header as a "data suggests" value
     {
+        // r12 (sol r9 B5): the badge needs a stamp this process measured, so the receipt is resolved here first (a hand-set
+        // 20480/8000 over a 2048/16200 clip that clips at exactly 6000: b=agrees w=corrected, measured 2048/6000)
+        Harness h;
+        h.scene = fieldScene();
+        h.scene.clipSpread = 0;
+        Clip clip( 2048, 16200 );
         ReceiptSettings r;
+        r.setRawBlack( 20480 );
+        r.setRawWhite( 8000 );
+        resolve( &r, clip, h );
+        std::printf( "[R2A15] setup verdict=%s measured=%d/%d\n", r.rawLevelsVerdict().toLatin1().constData(),
+                     r.rawLevelsMeasuredBlack(), r.rawLevelsMeasuredWhite() );
         r.setRawLevelsSource( rawlevels::SourceUser );
         r.setRawLevelsHeaderBlack( 2048 );
         r.setRawLevelsHeaderWhite( 16200 );
@@ -1043,7 +1054,22 @@ TEST(RawLevelsValidator, R3A2_AnIncompleteOrUnmeasuredStampIsNeverReused)
     resolve( &agrees, agreeing, h );
     ASSERT_TRUE( h.calls > 0 );
 
+    // r12 (sol r9 B5): the badge needs a stamp this process measured, so the User receipt is resolved here first (a
+    // hand-set 20480/8000 over a 2048/16200 clip that clips at exactly 16200: b=agrees w=agrees, measured 2048/16200),
+    // then its measurement is taken off the record for the first check
+    Harness atHeader;
+    atHeader.scene = fieldScene();
+    atHeader.scene.clipValue = 16200;
+    atHeader.scene.clipSpread = 0;
+    Clip userClip( 2048, 16200 );
     ReceiptSettings user;
+    user.setRawBlack( 20480 );
+    user.setRawWhite( 8000 );
+    resolve( &user, userClip, atHeader );
+    std::printf( "[R3A2] setup verdict=%s measured=%d/%d\n", user.rawLevelsVerdict().toLatin1().constData(),
+                 user.rawLevelsMeasuredBlack(), user.rawLevelsMeasuredWhite() );
+    user.setRawLevelsMeasuredBlack( -1 );
+    user.setRawLevelsMeasuredWhite( -1 );
     user.setRawLevelsSource( rawlevels::SourceUser );
     user.setRawLevelsHeaderBlack( 2048 );
     user.setRawLevelsHeaderWhite( 16200 );
@@ -1737,4 +1763,134 @@ TEST(RawLevelsValidator, R10S4_TheBatchReaderKeepsAdjacentElementsAndRefusesNonN
         std::printf( "[R10S4] %s ok=%d error=%s\n", bad.constData(), ok ? 1 : 0, error.toLatin1().constData() );
         ASSERT_FALSE( ok );
     }
+}
+
+// ---- r12: sol r9 B1 (batch half) and B5, RED rows fed each repro's input ---------------------------------------------
+
+// sol r9 B1: a pasted pair (rawLevelsSource 4, which a batch --receipt carries in through ReceiptLoader and
+// ReceiptApplier::applyToMlv) is judged as the CLAIM it is, not through the header's verdict. Header 2047/6000 with a
+// pasted 16200 over a proven 6000 edge: the data contradicts the pasted white, so it is corrected to the edge (on 039f36ef
+// the header "agreed" and 16200 stayed). Header 16200 with a pasted 6010 over the same edge: the data supports the pasted
+// white, so 6010 stays (on 039f36ef the header's verdict rewrote it to the edge). Either way the stamp keeps the clip's
+// real header pair.
+TEST(RawLevelsValidator, R12B1_APastedWhiteTheDataContradictsIsCorrected)
+{
+    Harness h;
+    h.scene = fieldScene();
+    {
+        Clip clip( 2047, 6000 );
+        ReceiptSettings r;
+        r.setRawLevelsSource( rawlevels::SourcePasted );
+        r.setRawBlack( 20470 );
+        r.setRawWhite( 16200 );
+        const rawlevels::Resolution res = resolve( &r, clip, h );
+        std::printf( "[R12B1] paste 2047/16200 over header 2047/6000: %s\n",
+                     rawlevels::formatRawLevelsFields( res ).toLatin1().constData() );
+        ASSERT_TRUE( res.action == QStringLiteral( "pasted_corrected" ) );
+        ASSERT_TRUE( r.rawWhite() >= 5990 && r.rawWhite() <= 6000 );
+        ASSERT_EQ( 20470, r.rawBlack() );
+        ASSERT_EQ( 2047, r.rawLevelsHeaderBlack() );
+        ASSERT_EQ( 6000, r.rawLevelsHeaderWhite() );
+    }
+}
+
+TEST(RawLevelsValidator, R12B1_APastedWhiteTheDataSupportsIsKept)
+{
+    Harness h;
+    h.scene = fieldScene();
+    {
+        Clip clip( 2047, 16200 );
+        ReceiptSettings r;
+        r.setRawLevelsSource( rawlevels::SourcePasted );
+        r.setRawBlack( 20470 );
+        r.setRawWhite( 6010 );
+        const rawlevels::Resolution res = resolve( &r, clip, h );
+        std::printf( "[R12B1] paste 2047/6010 over header 2047/16200: %s\n",
+                     rawlevels::formatRawLevelsFields( res ).toLatin1().constData() );
+        ASSERT_EQ( 6010, r.rawWhite() );
+        ASSERT_EQ( 20470, r.rawBlack() );
+        ASSERT_EQ( rawlevels::SourcePasted, r.rawLevelsSource() );
+        ASSERT_EQ( 2047, r.rawLevelsHeaderBlack() );
+        ASSERT_EQ( 16200, r.rawLevelsHeaderWhite() );
+    }
+}
+
+// sol r9 B5: a stamp is reused only when THIS process measured it. Each repro starts from a real in-process resolve, then
+// forges one field the way a hand-edited or foreign receipt carries it, under the clip's real key. On 039f36ef both
+// forgeries were reused with zero reads.
+TEST(RawLevelsValidator, R12B5_AForgedCorrectedWhiteIsNeverReused)
+{
+    Harness h;
+    h.scene = fieldScene();
+    // rawWhite 12000 with measuredWhite 12000 and w=corrected
+    {
+        Clip clip( 2174, 16200 );
+        ReceiptSettings r;
+        resolve( &r, clip, h );
+        ASSERT_TRUE( r.rawLevelsVerdict() == QStringLiteral( "b=corrected w=corrected" ) );
+        h.calls = 0;
+        resolve( &r, clip, h );
+        ASSERT_EQ( 0, h.calls ); // control: the stamp this process measured is reused
+        r.setRawWhite( 12000 );
+        r.setRawLevelsMeasuredWhite( 12000 );
+        h.calls = 0;
+        const rawlevels::Resolution res = resolve( &r, clip, h );
+        std::printf( "[R12B5] forged white: calls=%d %s\n", h.calls,
+                     rawlevels::formatRawLevelsFields( res ).toLatin1().constData() );
+        ASSERT_TRUE( h.calls > 0 );
+        ASSERT_TRUE( res.action == QStringLiteral( "remeasured" ) );
+        ASSERT_TRUE( r.rawWhite() >= 5990 && r.rawWhite() <= 6000 );
+    }
+}
+
+TEST(RawLevelsValidator, R12B5_AForgedAgreeingBlackMeasurementIsNeverReused)
+{
+    Harness h;
+    h.scene = fieldScene();
+    // b=agrees with measured black 3000 over header 2048
+    {
+        Clip clip( 2048, 16200 );
+        ReceiptSettings r;
+        resolve( &r, clip, h );
+        ASSERT_TRUE( r.rawLevelsVerdict().startsWith( QStringLiteral( "b=agrees " ) ) );
+        r.setRawLevelsMeasuredBlack( 3000 );
+        h.calls = 0;
+        const rawlevels::Resolution res = resolve( &r, clip, h );
+        std::printf( "[R12B5] forged black: calls=%d %s\n", h.calls,
+                     rawlevels::formatRawLevelsFields( res ).toLatin1().constData() );
+        ASSERT_TRUE( h.calls > 0 );
+        ASSERT_TRUE( r.rawLevelsMeasuredBlack() != 3000 );
+    }
+}
+
+// sol r9 B5 sibling (tooltipText): the badge states a correction or a "data suggests" value only for a stamp this process
+// measured. On 039f36ef the forged Auto receipt read "levels corrected: header 2174/16200 -> 2048/6000" and the forged
+// User receipt "hand-set; data suggests 2048/6000".
+TEST(RawLevelsValidator, R12B5_TheBadgeShowsOnlyAMeasurementThisProcessMade)
+{
+    ReceiptSettings forged;
+    forged.setRawLevelsSource( rawlevels::SourceAuto );
+    forged.setRawLevelsHeaderBlack( 2174 );
+    forged.setRawLevelsHeaderWhite( 16200 );
+    forged.setRawBlack( 20480 );
+    forged.setRawWhite( 6000 );
+    forged.setRawLevelsMeasuredBlack( 2048 );
+    forged.setRawLevelsMeasuredWhite( 6000 );
+    forged.setRawLevelsVerdict( QStringLiteral( "b=corrected w=corrected" ) );
+    forged.setRawLevelsValidatorVersion( rawlevels::kValidatorVersion );
+    forged.setRawLevelsClipKey( QStringLiteral( "forged|take.MLV|5|128x96" ) );
+    ReceiptSettings user = forged;
+    user.setRawLevelsSource( rawlevels::SourceUser );
+    user.setRawWhite( 8000 );
+    std::printf( "[R12B5] forged auto badge=\"%s\"\n", rawlevels::tooltipText( &forged ).toLatin1().constData() );
+    std::printf( "[R12B5] forged user badge=\"%s\"\n", rawlevels::tooltipText( &user ).toLatin1().constData() );
+    ASSERT_TRUE( rawlevels::tooltipText( &forged ).isEmpty() );
+    ASSERT_TRUE( rawlevels::tooltipText( &user ).isEmpty() );
+    // control: the same claim measured in this process is badged
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    ReceiptSettings measured;
+    resolve( &measured, clip, h );
+    ASSERT_TRUE( rawlevels::tooltipText( &measured ).startsWith( QStringLiteral( "levels corrected: header 2174/16200 -> 2048/" ) ) );
 }

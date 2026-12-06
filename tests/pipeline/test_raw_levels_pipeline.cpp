@@ -256,22 +256,23 @@ TEST(RawLevelsPipeline, P6_AutoCorrectedLevelsSurviveLookAssistAndBecomeTheBasel
     QString error;
     ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
     mlvObject_t *video = fixture.video();
+    ReceiptSettings &receipt = fixture.receipt();
+    // an auto result stamped for this clip (the validator's version and header): reused, never re-measured.
+    // r12 (sol r9 B5): only a stamp THIS process measured is reused, so the auto result comes from an in-process resolve
+    // (P2's wrong 2174/16200 header over the fixture's frames range-compressed onto 2048..6000), not a hand-built receipt.
+    const rawlevels::FrameReader reader =
+        compressedReader( video, getMlvOriginalBlackLevel( video ), getMlvOriginalWhiteLevel( video ) );
+    rewriteHeader( video, 2174, 16200, true );
     const int headerBlack = getMlvOriginalBlackLevel( video );
     const int headerWhite = getMlvOriginalWhiteLevel( video );
-    ReceiptSettings &receipt = fixture.receipt();
-    // an auto result stamped for this clip (the validator's version and header): reused, never re-measured
-    const int correctedBlackX10 = ( headerBlack + 1 ) * 10;
-    const int correctedWhite = headerWhite - 200;
-    receipt.setRawLevelsSource( rawlevels::SourceAuto );
-    receipt.setRawLevelsHeaderBlack( headerBlack );
-    receipt.setRawLevelsHeaderWhite( headerWhite );
-    receipt.setRawLevelsValidatorVersion( rawlevels::kValidatorVersion );
-    receipt.setRawLevelsVerdict( QStringLiteral( "b=corrected w=corrected" ) );
-    receipt.setRawLevelsClipKey( rawlevels::clipKey( video ) );
-    receipt.setRawLevelsMeasuredBlack( headerBlack + 1 );     // a correction on record names its measurement
-    receipt.setRawLevelsMeasuredWhite( headerWhite - 200 );
-    receipt.setRawBlack( correctedBlackX10 );
-    receipt.setRawWhite( correctedWhite );
+    const rawlevels::Resolution setup =
+        rawlevels::resolveReceiptRawLevels( &receipt, video, rawlevels::importPolicy( true ), reader );
+    std::printf( "[raw-levels] P6 setup %s\n", rawlevels::formatRawLevelsFields( setup ).toLatin1().constData() );
+    ASSERT_EQ( rawlevels::SourceAuto, receipt.rawLevelsSource() );
+    ASSERT_TRUE( receipt.rawLevelsVerdict() == QStringLiteral( "b=corrected w=corrected" ) );
+    const int correctedBlackX10 = receipt.rawBlack();
+    const int correctedWhite = receipt.rawWhite();
+    ASSERT_TRUE( correctedBlackX10 != headerBlack * 10 && correctedWhite != headerWhite );
     const rawlevels::Policy policy = rawlevels::importPolicy( true );
     mlvResetRawUint16DecodeCountsForTesting( 1 );
     ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), &policy );
