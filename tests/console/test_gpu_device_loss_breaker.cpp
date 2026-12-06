@@ -698,6 +698,8 @@ NanPayloadSweep sweepNanWithPayload()
             check(text + join + text + ".", false);
             check(text + join + models[n % models.size()], true);
             check("NVIDIA " + models[(n + 1) % models.size()] + join + text, true);
+            // r18 (adversary a3ad0e1d:A5): edge punctuation on a NaN that is joined to another number (".NaN(payload);5")
+            for (const std::string &pre : edges) check(pre + text + join + "5", false);
         }
     }
     return r;
@@ -723,8 +725,17 @@ TEST(GpuDeviceLossBreaker, AGeneratedNanWithAPayloadNeverNamesACardAndAModelWord
     ASSERT_EQ(0, r.notOracle);
     ASSERT_EQ(0, r.misses);
     ASSERT_EQ(0, r.modelMisses);
-    ASSERT_EQ(480 * (8 * 8 + 5 * 3), r.cases);
+    ASSERT_EQ(480 * (8 * 8 + 5 * 3 + 5 * 8), r.cases);
     ASSERT_EQ(480 * 5 * 2, r.modelCases);
+    // r18 (adversary a3ad0e1d:A5 and A6): the findings' inputs. A renderer stored as a QVariant Boolean reads "true" or "false"
+    for (const std::string &stored : {std::string(".NaN(payload);5"), std::string("true"), std::string("false"), std::string("True"),
+                                      std::string("FALSE"), std::string("true;5"), std::string("(false).")})
+    {
+        ASSERT_EQ(stored + " no-card", stored + (core::namesACard(core::rendererKey(stored)) ? " card" : " no-card"));
+        const core::IdentityCheck held = core::checkIdentity(Id{stored, "610.74"}, {card}, Id());
+        ASSERT_TRUE(held.verdict == core::IdentityVerdict::Record);
+    }
+    ASSERT_TRUE(core::namesACard(core::rendererKey("NVIDIA GeForce RTX 3060 true")));   // a model word beside it still names one
 }
 
 TEST(GpuDeviceLossBreaker, NoticesNeverAskForARebootOrRestart)
@@ -927,7 +938,10 @@ TEST(GpuDeviceLossBreaker, EverySerializingLockSiteReChecksSuppressionAfterAcqui
     {
         const int fn = llrawproc.indexOf(QString::fromLatin1(entry));
         ASSERT_TRUE(fn >= 0);
-        const int check = llrawproc.indexOf(QStringLiteral("if(llrpGpuCudaSuppressed())"), fn);
+        // PLAYBACK-BACKEND-SETTING-UI-1 r18 (forced companion of 383db220, 43ca31af:A1): the preupload's entry check reads the wedge
+        // too, `if(llrpGpuCudaSuppressed() || llrpGpuPlaybackReconWedged())`, so the suppression read is matched without its
+        // closing bracket (r18 build-1 at a3ad0e1d: check < lock failed on the preupload entry)
+        const int check = llrawproc.indexOf(QStringLiteral("if(llrpGpuCudaSuppressed()"), fn);
         int lock = llrawproc.indexOf(QStringLiteral("_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex)"), fn);
         const int trylock = llrawproc.indexOf(QStringLiteral("_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex)"), fn);
         if (trylock >= 0 && (lock < 0 || trylock < lock)) lock = trylock;

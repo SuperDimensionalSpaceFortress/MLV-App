@@ -388,8 +388,11 @@ inline bool namesACard(const std::string & key)
                     continue;
                 }
                 // r18 (adversary 383db220:A3): a NaN with its payload ("nan(pay_load)" of "nan(pay_load);5") is one number,
-                // although its brackets and underscore are no token characters
-                const std::size_t nanEnd = nanWithPayloadEnd(key, ts, end, true);
+                // although its brackets and underscore are no token characters. r18 (a3ad0e1d:A5): read past the token's edge
+                // points first, as the number rule trims them (".nan(payload);5" started on the point and kept "payload")
+                std::size_t nanAt = ts;
+                while (nanAt < end && key[nanAt] == '.') ++nanAt;
+                const std::size_t nanEnd = nanWithPayloadEnd(key, nanAt, end, true);
                 if (nanEnd != std::string::npos)
                 {
                     ts = nanEnd;
@@ -418,8 +421,10 @@ inline bool namesACard(const std::string & key)
                     for (; runEnd < te && alnum(runEnd); ++runEnd) letter = letter || key[runEnd] >= 'a';
                     const std::string run = key.substr(i, runEnd - i);
                     // r16 (pass 28 A4): a run that is itself a number as one prints ("1e3" of "1e3;5") is no model word either
-                    if (letter && run != "nvidia" && run != "corporation" && run != "r" && run != "tm" &&
-                        !isPrintedNumber(run, 0, run.size()))
+                    // r18 (adversary a3ad0e1d:A6): "true" and "false" are a QVariant bool as text (a renderer stored as a
+                    // Boolean), not a card's model word
+                    if (letter && run != "nvidia" && run != "corporation" && run != "r" && run != "tm" && run != "true" &&
+                        run != "false" && !isPrintedNumber(run, 0, run.size()))
                         return true;
                     i = runEnd;
                 }

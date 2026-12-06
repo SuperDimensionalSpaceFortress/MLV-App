@@ -309,6 +309,11 @@ int llrpGpuPlaybackReconBackendInstalled(void);
  * (tools/repo_hygiene/test_gpu_recon_backend_mutex_wedge_census.py lists them and fails on a new unguarded one). */
 void llrpGpuPlaybackReconSetWedged(int wedged);
 int llrpGpuPlaybackReconWedged(void);
+/* PLAYBACK-BACKEND-SETTING-UI-1 r18 (adversary a3ad0e1d:A1): a bounded probe's worker hands its shared deadline to the loader
+ * (what is left of it, in microseconds; none left means it has come). On this thread only, llrpGpuPlaybackReconWedged() then answers 1 once the
+ * deadline has come, so every wedge read before a loader stage (the DLL load, the backend create) refuses a stage the waiter has
+ * already given up on, before the window's thread has woken to set the session's wedge. */
+void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long remaining_us);
 /* PLAYBACK-STARTUP-WAIT-S1-RECON-WARM-RUN-1: the paused recon warm run (platform/qt/PlaybackReconWarmRun.h) runs the
  * Play frame-0 prepare-only recon on the recon worker thread. Save moves this thread's last-run playback recon state
  * (what the llrpGpuPlaybackReconGetLast* calls return) aside and leaves it empty; Restore drops what the warm left and

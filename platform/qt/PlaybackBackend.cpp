@@ -12,6 +12,7 @@
 #include <QDebug>
 #include <QString>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -41,6 +42,7 @@ struct ProbeRun
     std::atomic<bool> finished{ false };   // r17 (f117acbd:A1): read with no lock; stored after the fields, outside the mutex
     // r18 (adversary 383db220:A1): no finish stamp. A time the worker stamped before its release store said nothing about when the
     // waiter could see the result; steady_poll::waitSteadyPolled alone decides "published by the deadline".
+    steady_poll::PublishStamp published;   // r18 (adversary a3ad0e1d:A2): taken AFTER the release store of finished
     int installed = -1;
     int usable = 0;
     double ms = 0.0;
@@ -96,6 +98,9 @@ Probe observeCuda( bool runProbe )
             if( runProbe && installed != 0 )
             {
                 if( std::chrono::steady_clock::now() >= deadline ) return;
+                // r18 (adversary a3ad0e1d:A1): the loader's own stages (the DLL load and the backend create, each behind a wedge
+                // read) refuse on this thread once the deadline has come, before the window's thread wakes to wedge the session
+                llrpGpuPlaybackReconSetProbeDeadlineForThisThread( std::max<long long>( 0, std::chrono::duration_cast<std::chrono::microseconds>( deadline - std::chrono::steady_clock::now() ).count() ) );
                 // Loads igpu_recon_cuda.dll, resolves its symbols, creates the backend and checks the ABI; 0 on any failure.
                 // r2 (adversary A1, key3 H6 on d1312e56): it creates the backend the setting selects, by name, never one an
                 // inherited GUI-marked MLVAPP_GPU_PLAYBACK_RECON_BACKEND or MLVAPP_GPU_RECON/EXPORT_BACKEND names. A usable
@@ -113,6 +118,7 @@ Probe observeCuda( bool runProbe )
             }
             // r17 (adversary f117acbd:A1): published after the mutex is let go, so the waiter's lock on a true flag never waits
             run->finished.store( true, std::memory_order_release );
+            run->published.stampAfterPublishing();   // r18 (adversary a3ad0e1d:A2)
             // r11 (adversary A1 on 115f56f4): a probe that returns after the wait leaves the session wedged. It used to clear
             // the wedge, and a late create that succeeded then let the GPU route run CUDA under the latched CPU label.
             // r16 (pass 28 A1): the waiter polls finished on the steady clock; there is no condition to notify
@@ -133,7 +139,7 @@ Probe observeCuda( bool runProbe )
     // never taken; with one it is free (finished is stored after the worker lets it go).
     const bool answered = steady_poll::waitSteadyPolled( [&run]() {
         return run->finished.load( std::memory_order_acquire );
-    }, deadline );
+    }, deadline ) || run->published.publishedBy( deadline );   // r18 (adversary a3ad0e1d:A2): seen late, released in time
     std::unique_lock<std::mutex> lock( run->mutex, std::defer_lock );
     if( answered ) lock.lock();
     // r10 adversary A4: a result published after the deadline is a timeout too, even when this thread sees it on waking.
@@ -254,10 +260,14 @@ void profilingPresetChanged( bool presetOn )
     // the preset's CUDA environment goes on. observeCuda below wedges it too, but only after the environment was applied, so
     // a render worker scheduled in between read MLVAPP_GPU_PLAYBACK_RECON and entered backend creation unwedged.
     if( presetOn && g_probeTimedOut.load() ) llrpGpuPlaybackReconSetWedged( 1 );
-    CrashForensics::applyCudaPlaybackProfilingEnvironment( presetOn );
     Session &s = session();
     if( presetOn )
     {
+        // r18 (adversary a3ad0e1d:A3): CUDA is observed BEFORE the preset's environment goes on, as applyAtStartup does. With
+        // the environment on first, a playback-active HQ Dual ISO frame read MLVAPP_GPU_PLAYBACK_RECON, took the backend mutex
+        // before the probe and entered a create stuck in the driver: the probe's timeout wedged later entries but could not free
+        // that render worker, and the next settings change waited on it in the render-idle barrier with no bound. Now a probe
+        // that times out has wedged the session before any render worker can see the preset's CUDA rows.
         // r10 (sol S4 on da7f8727): the label names what was observed. This start's probe answers when it ran and CUDA is not
         // suppressed since; otherwise CUDA is observed now (observeCuda: suppression, the timed-out latch and "not installed"
         // answer at once, and a probe waits at most kProbeWaitMs). It used to say CUDA with nothing probed.
@@ -267,6 +277,7 @@ void profilingPresetChanged( bool presetOn )
         // reused the start's absence while the live loader could start CUDA recon from the new DLL under a "not installed"
         // label, so an absence is observed again (a bounded file check, then the probe when the DLL is there now).
         else if( s.probe.cuda == Probe::Cuda::Unavailable && s.probe.installed == 0 ) s.probe = observeCuda( true );
+        CrashForensics::applyCudaPlaybackProfilingEnvironment( true );
         Decision d;
         d.setting = s.start.setting;
         presetDecision( d, s.probe, QStringLiteral( "profiling preset turned on" ) );
@@ -276,6 +287,7 @@ void profilingPresetChanged( bool presetOn )
                                  .arg( QString::fromLatin1( token( d.effective ) ) );
         return;
     }
+    CrashForensics::applyCudaPlaybackProfilingEnvironment( false );
     if( s.start.applyCudaBackendEnv )
     {
         // the preset's removal took the shared backend rows with it: put back what this start's setting applied

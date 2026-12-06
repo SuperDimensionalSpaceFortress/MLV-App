@@ -81,11 +81,14 @@ std::vector<core::GpuIdentity> enumerateNvidiaCards(std::chrono::steady_clock::t
             break;
         }
         DXGI_ADAPTER_DESC1 desc = {};
+        // r18 (adversary a3ad0e1d:A1 sibling): the adapter's own reads are driver calls too; none starts after the deadline
+        if (pastDeadline(deadline)) { adapter->Release(); break; }   // incomplete: cleared below
         bool readable = SUCCEEDED(adapter->GetDesc1(&desc));
         if (readable && desc.VendorId == kNvidiaVendorId && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
         {
             // CheckInterfaceSupport reports the installed user-mode driver's version; no device is created.
             LARGE_INTEGER version = {};
+            if (pastDeadline(deadline)) { adapter->Release(); break; }   // incomplete: cleared below
             readable = SUCCEEDED(adapter->CheckInterfaceSupport(kIidDxgiDevice, &version));
             desc.Description[sizeof(desc.Description) / sizeof(desc.Description[0]) - 1] = L'\0';
             core::GpuIdentity card;
@@ -106,7 +109,9 @@ struct Read
 {
     std::mutex mutex;
     std::atomic<bool> finished{false};   // r17 (f117acbd:A1 sibling): read with no lock; stored outside the mutex
-    // r18 (adversary 383db220:A1 sibling): no finishedAt; steady_poll::waitSteadyPolled decides "published by the deadline"
+    // r18 (adversary 383db220:A1 sibling): no stamp taken before the release store; steady_poll::waitSteadyPolled decides
+    // "published by the deadline", and (a3ad0e1d:A2) a stamp taken AFTER the store keeps a list seen late but released in time
+    steady_poll::PublishStamp published;
     std::vector<core::GpuIdentity> cards;
 };
 
@@ -131,6 +136,7 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
             }
             // r16: polled on the steady clock, nothing to notify. r17 (f117acbd:A1 sibling): published after the mutex is let go
             read->finished.store(true, std::memory_order_release);
+            read->published.stampAfterPublishing();   // r18 (adversary a3ad0e1d:A2 sibling)
         });
     }
     catch (const std::system_error &)
@@ -145,7 +151,7 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
     // locking: a worker paused inside its publication held read->mutex and kept this thread past the 2000 ms bound
     const bool answered = steady_poll::waitSteadyPolled([&read]() {
         return read->finished.load(std::memory_order_acquire);
-    }, deadline);
+    }, deadline) || read->published.publishedBy(deadline);   // r18 (adversary a3ad0e1d:A2 sibling): seen late, released in time
     // PLAYBACK-BACKEND-SETTING-UI-1 r10 (adversary A4 sibling on 71e67f52; e8b135b5:A3): a list published after the deadline
     // is unknown, even when this thread sees it on waking. r18 (adversary 383db220:A1 sibling): answered is false for it; the
     // time the worker used to stamp before its release store let a list published at 2005 ms (stamp 1999 ms) through.

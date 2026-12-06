@@ -384,9 +384,46 @@ BOUNDED_WORKER_STAGES = (
     ("platform/qt/GpuCardIdentity.cpp", "HMODULE dll = LoadLibraryExW(L\"dxgi.dll\""),
     ("platform/qt/GpuCardIdentity.cpp", "if (FAILED(createFactory(kIidDxgiFactory1"),
     ("platform/qt/GpuCardIdentity.cpp", "const HRESULT found = factory->EnumAdapters1(i, &adapter);"),
+    # r18 (adversary a3ad0e1d:A1): the adapter's own driver reads
+    ("platform/qt/GpuCardIdentity.cpp", "bool readable = SUCCEEDED(adapter->GetDesc1(&desc));"),
+    ("platform/qt/GpuCardIdentity.cpp", "readable = SUCCEEDED(adapter->CheckInterfaceSupport(kIidDxgiDevice, &version));"),
 )
 DEADLINE_READ_RE = re.compile(r"^\s*if\s*\(\s*(?:std::chrono::steady_clock::now\(\)\s*>=\s*deadline|pastDeadline\(deadline\))\s*\)"
-                              r"\s*(?:return\b[^;]*|break);")
+                              r"\s*(?:return\b[^;]*;|break;|\{[^{}]*\b(?:return|break)\b[^{}]*\})")
+# r18 (adversary a3ad0e1d:A1): the probe worker hands the loader its deadline right before the probe (the loader's wedge reads
+# before LoadLibrary and create then refuse on that thread once it has come)
+PROBE_DEADLINE_HANDOFF = "llrpGpuPlaybackReconSetProbeDeadlineForThisThread("
+LOADER_WEDGED_READS_PROBE_DEADLINE = ("g_llrawproc_gpu_recon_probe_deadline_qpc != 0 && QueryPerformanceCounter(&now) && "
+                                      "now.QuadPart >= g_llrawproc_gpu_recon_probe_deadline_qpc")
+
+
+def preset_on_observes_after_its_environment(text: str):
+    """r13 (pass 24 A1) and r18 (adversary a3ad0e1d:A3): in profilingPresetChanged the latched-timeout wedge comes first, then
+    (preset on) every observeCuda, and only then the preset's environment; the preset-off branch takes it off. `text` has its
+    comments blanked. Returns what is out of order."""
+    at = text.find("void profilingPresetChanged( bool presetOn )\n{")
+    if at < 0:
+        return ["no profilingPresetChanged"]
+    body = text[at: text.index("\n}\n", at)]
+    wedge = body.find("if( presetOn && g_probeTimedOut.load() ) llrpGpuPlaybackReconSetWedged( 1 );")
+    on = body.find("if( presetOn )\n    {")
+    ret = body.find("return;", on) if on >= 0 else -1
+    branch = body[on: ret] if on >= 0 and ret > on else ""
+    env_on = branch.find("CrashForensics::applyCudaPlaybackProfilingEnvironment( true );")
+    observes = [m.start() for m in re.finditer(r"observeCuda\(\s*true\s*\)", branch)]
+    missing = []
+    if wedge < 0 or on < 0 or wedge > on:
+        missing.append("the latched-timeout wedge does not come before the preset-on branch")
+    if env_on < 0:
+        missing.append("the preset-on branch applies no environment")
+    elif not observes or max(observes) > env_on:
+        missing.append("an observeCuda comes after the preset's environment")
+    if body.find("CrashForensics::applyCudaPlaybackProfilingEnvironment( presetOn );") >= 0 and (
+            body.find("CrashForensics::applyCudaPlaybackProfilingEnvironment( presetOn );") < on):
+        missing.append("the environment goes on before the preset-on branch")
+    if body.find("CrashForensics::applyCudaPlaybackProfilingEnvironment( false );", ret if ret > 0 else 0) < 0:
+        missing.append("the preset-off branch does not take the environment off")
+    return missing
 
 
 def bounded_worker_stages_missing_a_deadline_read(rel: str, text: str):
@@ -405,6 +442,24 @@ def bounded_worker_stages_missing_a_deadline_read(rel: str, text: str):
         before = [line for line in code[:at].split("\n")[:-1] if line.strip()][-2:]
         if not any(DEADLINE_READ_RE.search(line) for line in before):
             missing.append("no deadline read before: %s" % stage)
+        if "llrpGpuPlaybackReconProbeBackend(" in stage and not (before and PROBE_DEADLINE_HANDOFF in before[-1]):
+            missing.append("the probe's deadline is not handed to the loader right before it")
+    return missing
+
+
+def loader_wedge_read_ignores_the_probe_deadline(source: str):
+    """r18 (adversary a3ad0e1d:A1): llrpGpuPlaybackReconWedged() (the read before LoadLibrary and before create) answers 1 on a
+    probe thread past its handed-over deadline. Returns what is missing."""
+    code = blank_if0(blank_comments(source))
+    at = code.find("int llrpGpuPlaybackReconWedged(void)\n{")
+    if at < 0:
+        return ["no llrpGpuPlaybackReconWedged"]
+    body = code[at: code.index("\n}\n", at)]
+    missing = []
+    if LOADER_WEDGED_READS_PROBE_DEADLINE not in body:
+        missing.append("the wedge read ignores the probe thread's deadline")
+    if not re.search(r"static MLV_THREAD_LOCAL LONGLONG g_llrawproc_gpu_recon_probe_deadline_qpc = 0;", code):
+        missing.append("the probe deadline is not thread-local")
     return missing
 
 
@@ -475,6 +530,16 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                 for read in reads:
                     commented = commented.replace(read, "// " + read.strip(), 1)
                 self.assertNotEqual([], bounded_worker_stages_missing_a_deadline_read(rel, commented))
+        # r18 (adversary a3ad0e1d:A1): the probe's deadline reaches the loader's own stage reads
+        pb = (REPO_ROOT / "platform/qt/PlaybackBackend.cpp").read_text(encoding="utf-8")
+        handoff = [line for line in pb.split("\n") if PROBE_DEADLINE_HANDOFF in line]
+        self.assertEqual(1, len(handoff), handoff)
+        self.assertNotEqual([], bounded_worker_stages_missing_a_deadline_read("platform/qt/PlaybackBackend.cpp",
+                                                                              pb.replace(handoff[0] + "\n", "", 1)))
+        lr = LLRAWPROC_C.read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], loader_wedge_read_ignores_the_probe_deadline(lr))
+        self.assertNotEqual([], loader_wedge_read_ignores_the_probe_deadline(
+            lr.replace(" || (" + LOADER_WEDGED_READS_PROBE_DEADLINE + ")", "", 1)))
 
     def test_r17_no_amaze_cuda_create_or_run_after_the_wedge(self) -> None:
         # r17 (adversary f117acbd:A3): see amaze_creates_or_run_gate_missing_a_wedge_read
@@ -597,14 +662,18 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         # r13 (adversary pass 24 A1 on 5d5683ca): profilingPresetChanged applied the preset's CUDA environment first and only
         # then reached observeCuda, which turns a latched timeout into the wedge. A render worker scheduled in between read
         # MLVAPP_GPU_PLAYBACK_RECON and entered backend creation unwedged. The wedge now comes before the environment.
+        # r18 (adversary a3ad0e1d:A3): and every observeCuda of the preset-on branch comes before the preset's environment goes
+        # on, so a render worker cannot enter a stuck create before the probe's timeout wedges the session.
         text = blank_comments((REPO_ROOT / "platform" / "qt" / "PlaybackBackend.cpp").read_text(encoding="utf-8"))
-        at = text.index("void profilingPresetChanged( bool presetOn )\n{")
-        body = text[at: text.index("\n}\n", at)]
-        wedge = body.find("if( presetOn && g_probeTimedOut.load() ) llrpGpuPlaybackReconSetWedged( 1 );")
-        env = body.find("CrashForensics::applyCudaPlaybackProfilingEnvironment( presetOn );")
-        self.assertGreater(env, 0)
-        self.assertGreater(wedge, 0)
-        self.assertLess(wedge, env)
+        self.assertEqual([], preset_on_observes_after_its_environment(text))
+        bad = text.replace("        CrashForensics::applyCudaPlaybackProfilingEnvironment( true );\n", "", 1).replace(
+            "    if( presetOn )\n    {\n", "    if( presetOn )\n    {\n        CrashForensics::applyCudaPlaybackProfilingEnvironment( true );\n", 1)
+        self.assertNotEqual(text, bad)
+        self.assertNotEqual([], preset_on_observes_after_its_environment(bad))
+        old = text.replace("        CrashForensics::applyCudaPlaybackProfilingEnvironment( true );\n", "", 1).replace(
+            "    CrashForensics::applyCudaPlaybackProfilingEnvironment( false );\n", "", 1).replace(
+            "    Session &s = session();\n", "    CrashForensics::applyCudaPlaybackProfilingEnvironment( presetOn );\n    Session &s = session();\n", 1)
+        self.assertNotEqual([], preset_on_observes_after_its_environment(old))
 
     def test_no_bounded_wait_worker_detaches_a_temporary_thread(self) -> None:
         # r14 (adversary pass 25 A1 on 471437e3): the probe (whose stuck create holds this mutex) and the card read ran on

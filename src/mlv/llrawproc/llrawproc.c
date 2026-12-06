@@ -1303,15 +1303,15 @@ static const char g_llrawproc_gpu_recon_default_dll[] = "<application directory>
  * and the GL reset answer "no backend" at once. r11 (adversary A1 on 115f56f4): latched for the session (a late return no
  * longer clears it), so a backend a late create makes is never used under the session's CPU label. */
 static volatile LONG g_llrawproc_gpu_recon_wedged = 0;
-
+static MLV_THREAD_LOCAL LONGLONG g_llrawproc_gpu_recon_probe_deadline_qpc = 0;   /* r18 (a3ad0e1d:A1): this probe thread's deadline (QPC ticks), 0 = none */
 void llrpGpuPlaybackReconSetWedged(int wedged)
 {
     InterlockedExchange(&g_llrawproc_gpu_recon_wedged, wedged ? 1 : 0);
 }
-
+void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long remaining_us) { LARGE_INTEGER now, freq; g_llrawproc_gpu_recon_probe_deadline_qpc = 0; if(QueryPerformanceCounter(&now) && QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) g_llrawproc_gpu_recon_probe_deadline_qpc = now.QuadPart + (LONGLONG)((double)remaining_us * (double)freq.QuadPart / 1000000.0); }   /* r18 (a3ad0e1d:A1): what is left, from now; none left = the deadline has come */
 int llrpGpuPlaybackReconWedged(void)
 {
-    return InterlockedCompareExchange(&g_llrawproc_gpu_recon_wedged, 0, 0) != 0;
+    LARGE_INTEGER now; return InterlockedCompareExchange(&g_llrawproc_gpu_recon_wedged, 0, 0) != 0 || (g_llrawproc_gpu_recon_probe_deadline_qpc != 0 && QueryPerformanceCounter(&now) && now.QuadPart >= g_llrawproc_gpu_recon_probe_deadline_qpc);   /* r18 (a3ad0e1d:A1): past this probe thread's own deadline, every loader stage refuses as if wedged */
 }
 
 /* The user's explicit DLL path, or NULL when none is set. */
@@ -5033,7 +5033,7 @@ int llrpGpuPlaybackReconBackendInstalled(void)
 {
     return 0;
 }
-
+void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long remaining_us) { (void)remaining_us; }
 void llrpGpuPlaybackReconSetWedged(int wedged)
 {
     (void)wedged;

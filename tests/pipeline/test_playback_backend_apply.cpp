@@ -748,6 +748,7 @@ long long g_fakeFinishAtNs = -1;
 long long g_fakeSleeps = 0;
 long long g_fakeLongestSleepNs = 0;
 long long g_fakeOversleepNs = 0;   // r18 (adversary 383db220:A1): the OS wakes the waiter this long after each requested sleep
+long long g_fakeStampAtNs = 0;     // r18 (adversary a3ad0e1d:A2): the time the fake worker's PublishStamp reads
 const std::chrono::steady_clock::time_point kFakeEpoch{};
 
 std::chrono::steady_clock::time_point fakeSteadyNow()
@@ -955,6 +956,82 @@ TEST(PlaybackBackendApply, TheBoundedWaitAcceptsOnlyAnAnswerPublishedByTheDeadli
         g_fakeOversleepNs = 7 * kNsPerMs;
         ASSERT_FALSE(steady_poll::waitSteadyPolled(fakeFinished, fakeAt(c[0] * kNsPerMs), 2, fakeSteadyNow, fakeSleep));
         ASSERT_TRUE(g_fakeSteadyNs > c[1] * kNsPerMs);   // it did see the answer, after the deadline
+    }
+}
+
+namespace
+{
+// r18 (adversary a3ad0e1d:A2): one bounded wait as both callers now run it, in the fake world: the poll, then (not seen by the
+// deadline) the worker's PublishStamp, which it writes stampDelayNs after its release at finishAt and which this waiter can see
+// only once its own steady clock has reached it. withStamp false is the a3ad0e1d caller (the poll alone).
+bool fakeCallerWait(long long deadline, long long finishAt, long long stampDelayNs, int slice, bool withStamp)
+{
+    const bool seen = steady_poll::waitSteadyPolled(fakeFinished, fakeAt(deadline), slice, fakeSteadyNow, fakeSleep);
+    if (seen || !withStamp) return seen;
+    steady_poll::PublishStamp stamp;
+    if (finishAt + stampDelayNs <= g_fakeSteadyNs)
+    {
+        const long long at = finishAt + stampDelayNs;
+        g_fakeStampAtNs = at;
+        stamp.stampAfterPublishing([]() { return fakeAt(g_fakeStampAtNs); });
+    }
+    return stamp.publishedBy(fakeAt(deadline));
+}
+} // namespace
+
+// r18 (adversary a3ad0e1d:A2, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1, TIMING_SWEEP): the poll alone refused an answer
+// released at 9999 ms that a waiter oversleeping to 10012 ms saw after its 10000 ms deadline (the DXGI read: 1999 ms against
+// 2000 ms), so a timely probe wedged the session and a timely card list was dropped. Both callers now also read a stamp the
+// worker takes AFTER its release store. Swept: the deadline 0..1000 ms in 25 ms steps (whole and +0.5 ms), the release 30 ms
+// before to 30 ms after it (14 offsets), the stamp 0, 1 ns, 0.5 ms or 3 ms after the release, slices of 1, 2 and 10 ms and an
+// oversleep of 0, 1 ns, 0.5 ms, 1 ms, 5 ms or 12 ms. Never a late release accepted; every release whose stamp is at or before
+// the deadline accepted (the poll alone misses some of those: counted, so the sweep proves it covers the finding).
+TEST(PlaybackBackendApply, ABoundedWaitKeepsAnAnswerReleasedInTimeButSeenLateAcrossEveryStampDelayOffsetSliceAndOversleep)
+{
+    const long long offsetsNs[] = {-30 * kNsPerMs, -10 * kNsPerMs, -2 * kNsPerMs, -kNsPerMs, -500000, -1, 0,
+                                   1, 500000, kNsPerMs, 2 * kNsPerMs, 5 * kNsPerMs, 10 * kNsPerMs, 30 * kNsPerMs};
+    const long long stampDelaysNs[] = {0, 1, 500000, 3 * kNsPerMs};
+    const long long oversleepsNs[] = {0, 1, 500000, kNsPerMs, 5 * kNsPerMs, 12 * kNsPerMs};
+    const long long fractionsNs[] = {0, 500000};
+    const int slices[] = {1, 2, 10};
+    int points = 0, pollAloneMissed = 0;
+    for (long long deadlineMs = 0; deadlineMs <= 1000; deadlineMs += 25)
+        for (const long long fractionNs : fractionsNs)
+        {
+            const long long deadline = deadlineMs * kNsPerMs + fractionNs;
+            for (const long long offsetNs : offsetsNs)
+            {
+                const long long finishAt = deadline + offsetNs < 0 ? 0 : deadline + offsetNs;
+                for (const long long delayNs : stampDelaysNs)
+                    for (const long long overNs : oversleepsNs)
+                        for (const int slice : slices)
+                        {
+                            resetFakeWorld(finishAt, -1, 0);
+                            g_fakeOversleepNs = overNs;
+                            const bool answered = fakeCallerWait(deadline, finishAt, delayNs, slice, true);
+                            if (answered) ASSERT_TRUE(finishAt <= deadline);                     // never a late release
+                            if (finishAt + delayNs <= deadline) ASSERT_TRUE(answered);           // a timely stamp is kept
+                            ASSERT_TRUE(g_fakeSteadyNs <= deadline + overNs);
+                            resetFakeWorld(finishAt, -1, 0);
+                            g_fakeOversleepNs = overNs;
+                            if (finishAt + delayNs <= deadline && !fakeCallerWait(deadline, finishAt, delayNs, slice, false))
+                                ++pollAloneMissed;
+                            ++points;
+                        }
+            }
+        }
+    ASSERT_EQ(41 * 2 * 14 * 4 * 6 * 3, points);
+    ASSERT_TRUE(pollAloneMissed > 0);
+    // the finding's inputs: released at 9999 ms (1999 ms), each 2 ms poll oversleeping by 12 ms, stamped at once
+    const long long cases[][2] = {{10000, 9999}, {2000, 1999}};
+    for (const auto &c : cases)
+    {
+        resetFakeWorld(c[1] * kNsPerMs, -1, 0);
+        g_fakeOversleepNs = 12 * kNsPerMs;
+        ASSERT_TRUE(fakeCallerWait(c[0] * kNsPerMs, c[1] * kNsPerMs, 0, 2, true));
+        resetFakeWorld(c[1] * kNsPerMs, -1, 0);
+        g_fakeOversleepNs = 12 * kNsPerMs;
+        ASSERT_FALSE(fakeCallerWait(c[0] * kNsPerMs, c[1] * kNsPerMs, 0, 2, false));   // the a3ad0e1d caller refused it
     }
 }
 

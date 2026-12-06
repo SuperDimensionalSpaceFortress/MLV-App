@@ -6,6 +6,7 @@
 #ifndef DETACHEDTHREAD_H
 #define DETACHEDTHREAD_H
 
+#include <atomic>
 #include <chrono>
 #include <system_error>
 #include <thread>
@@ -71,6 +72,27 @@ bool waitSteadyPolled( Finished finished, std::chrono::steady_clock::time_point 
         sleep( left < slice ? left : slice );
     }
 }
+
+/* r18 (adversary a3ad0e1d:A2): the poll alone refused an answer released at 9999 ms that a waiter oversleeping to 10012 ms saw
+ * only after its 10000 ms deadline, so a timely probe wedged the session and a timely card list was dropped. The worker stamps
+ * its own steady time right AFTER its release store of finished, so the stamp is at or after the publication: a stamp at or
+ * before the deadline proves a timely publication, and a stamp not yet written proves nothing (refused). The waiter reads it
+ * only when the poll did not see the answer by the deadline. Unlike the r17 time taken BEFORE the store, no late publication
+ * can carry an early stamp. */
+struct PublishStamp
+{
+    std::atomic<bool> stamped{ false };
+    std::chrono::steady_clock::time_point at;
+    void stampAfterPublishing( NowFn now = steadyNow )
+    {
+        at = now();
+        stamped.store( true, std::memory_order_release );
+    }
+    bool publishedBy( std::chrono::steady_clock::time_point deadline ) const
+    {
+        return stamped.load( std::memory_order_acquire ) && at <= deadline;
+    }
+};
 } // namespace steady_poll
 
 #endif // DETACHEDTHREAD_H
