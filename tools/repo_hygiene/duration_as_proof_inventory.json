@@ -3975,16 +3975,6 @@
       ]
     },
     {
-      "path": "platform/qt/PlaybackAudioStartPolicy.h",
-      "anchor": "if ( remainingMs > 0.0 )",
-      "class": "value_fallback_select",
-      "clock": "other",
-      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r10 design machine (a) (sol pass 21 A3 on 279b5dfc): decideUnmute keeps a held sink muted (re-arming its timer for the remainder) while the old PCM served before the handover plus kUnmuteGuardMs has not been processed by the backend (sink counters, not a wall clock). Selects mute or unmute, never a proof that any stage ran.",
-      "lines": [
-        482
-      ]
-    },
-    {
       "path": "platform/qt/PlaybackAvSyncPolicy.h",
       "anchor": "return ( handOffMs > 0.0 && handOffMs <= nowMs ) ? handOffMs : nowMs ;",
       "class": "value_fallback_select",
@@ -3992,16 +3982,6 @@
       "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r10 design machine (b) (sol pass 22 A4 on 5ae42410): presentAnchorMs anchors an applied audio sync at the present's hand-off stamp, falling back to the consumer clock for a stamp that is not positive or lies in the future. Picks which timestamp an anchor uses, never a proof that any stage ran.",
       "lines": [
         224
-      ]
-    },
-    {
-      "path": "tests/console/test_playback_audio_start_policy.cpp",
-      "anchor": "ASSERT_TRUE ( d . waitMs > 0.0 ) ;",
-      "class": "not_run_proof_structural",
-      "clock": "other",
-      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r10 test R10A2 (TIMING_SWEEP over a simulated clock, no real sleep): a Wait decision always carries a positive re-arm delay (the decideUnmute value_fallback_select row in PlaybackAudioStartPolicy.h).",
-      "lines": [
-        449
       ]
     },
     {
@@ -4132,16 +4112,6 @@
       "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 R4P10A1: a NaN landed lag leaves a same-lap present unmeasured (thresholdMs 0 is the policy's 'no measurement' value, not an elapsed time). A pure-policy assertion; no stage or clock runs.",
       "lines": [
         1660
-      ]
-    },
-    {
-      "path": "tests/console/test_playback_audio_start_engine.cpp",
-      "anchor": "ASSERT_TRUE ( sink . servedMs ( ) - sink . processedMs ( ) > 0.0 ) ;",
-      "class": "not_run_proof_structural",
-      "clock": "other",
-      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 R4P9A4: a fixture precondition (old output is still queued in the simulated ring after the Pause). A simulated-clock fixture assertion; no stage runs.",
-      "lines": [
-        1032
       ]
     },
     {

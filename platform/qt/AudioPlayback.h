@@ -98,9 +98,6 @@ public:
     /*! r3 fix iteration 2 (adversary pass 8 A4): any thread. The sink underran with the gate open and content left since the
      *  newest handover: the landed sync is no clock until the next one. */
     bool sinkStalled( void ) const { return m_sinkStalled.load(); }
-    /*! r7 (adversary pass 16 A5 on 80f4a523): any thread. The held sink is muted (a stop's mute, or a handover's timed unmute
-     *  the audio event loop has not run yet): what it plays is not heard, so the landed sync is no clock until it unmutes. */
-    bool sinkMuted( void ) const { return m_sinkMuted.load(); }
 
 private:
     void initEngineFromBytes( const QByteArray &audio, uint32_t sampleRate, uint16_t channels, double frameRate );
@@ -147,9 +144,8 @@ private:
     std::atomic<quint64> m_syncLandedTicket { 0 };      // audio thread: the newest ticket whose content was handed over
     std::atomic<bool> m_sinkFailed { false };           // r2 (A6 pass 4): the sink's stream failed since its newest open
     std::atomic<bool> m_sinkStalled { false };          // r3 (pass 8 A4): underran with content left since the newest handover
-    std::atomic<bool> m_sinkMuted { false };            // r7 (pass 16 A5): the held sink's volume is 0 (HeldSink::setMuted)
     playback_audio_start::SessionStamp m_session;      // stop() invalidates syncs posted before it
-    quint64 m_handoverSession = 0;                      // r10 (a): the session of the sync being handed over (audio thread only)
+    playback_audio_start::SyncFinishGate m_syncFinish; // r11 (pass 24 A5): a committed sync until its outcome is final
     mutable QMutex m_reportMutex;
     mutable playback_audio_start::FirstReportSlot<StartReport> m_report;   // r7 (pass 16 A2): read/store under m_reportMutex
     playback_audio_start::DeferredReleases m_deferredReleases;            // r7 (pass 16 A2): GUI thread only

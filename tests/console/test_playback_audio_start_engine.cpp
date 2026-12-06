@@ -837,33 +837,6 @@ TEST(PlaybackAudioStartEngine, R3P7A3_APauseAfterAnOnTimeOpenIsNoLag)
     ASSERT_TRUE(std::fabs(played - report.avOffsetAudibleMs) <= 5.0);
 }
 
-// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3, adversary pass 7 A4 on 86546806: a stop leaves old PCM in the sink's ring (muted); a handover
-// on the same sink 20 ms later must not unmute it. The engine hands the gate the length of what is still queued ahead of the
-// new content (served minus processed), so the sink unmutes only once that old output has played out.
-TEST(PlaybackAudioStartEngine, R3P7A4_TheHandoverCarriesTheOldOutputStillQueued)
-{
-    // (r3 fix iteration 2, pass 8 A5: the queued length reaches the sink in beforeHandOver, outside the commit)
-    struct RecordsQueued : public SimulatedSink
-    {
-        double queuedAtHandover = -1.0;
-        void beforeHandOver( double queuedMs ) override { queuedAtHandover = queuedMs; }
-    };
-    RecordsQueued sink;
-    StartEngine engine(sink);
-    engine.setFps(kFps);
-    engine.prepare();
-    sink.advance(1000.0);
-    engine.sync(100, sink.clock);
-    sink.advance(500.0);
-    engine.stop();                       // the ring keeps the old content
-    sink.advance(20.0);
-    const double queued = sink.servedMs() - sink.processedMs();
-    ASSERT_TRUE(queued > 20.0);          // the fixture: old output is still queued
-    const StartReport report = engine.sync(200, sink.clock);
-    ASSERT_TRUE(report.handedOver);
-    ASSERT_NEAR(queued, sink.queuedAtHandover, 1e-9);
-}
-
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r3, adversary pass 7 A5 on 86546806: the worker opened a watched resync's gate and is descheduled
 // inside the commit before it notes the ticket Landed; the GUI closes the Play summary meanwhile. The summary first passes the
 // session barrier, which waits for a commit in progress (it holds only the open and the note), so its settle sees Landed.
@@ -928,50 +901,6 @@ TEST(PlaybackAudioStartEngine, R3P8A1_AProbeWithAWideBracketInventsNoLag)
     ASSERT_TRUE(report.handedOver);
     ASSERT_TRUE(std::isnan(report.contentLagMs) || std::fabs(report.contentLagMs) <= 2.0);
     ASSERT_TRUE(!(std::fabs(report.contentLagMs) > 2.0));
-}
-
-// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 fix iteration 2, adversary pass 8 A5 on 2235d773: the commit holds ONLY the gate open. The
-// volume work for the handover (an unmute, or the timed unmute after the old output) runs before the commit, outside the session
-// lock a stop's invalidate() and the summary barrier wait on.
-TEST(PlaybackAudioStartEngine, R3P8A5_TheVolumeWorkRunsOutsideTheCommit)
-{
-    struct CountsBeforeHandOver : public SimulatedSink
-    {
-        const bool *inCommit = nullptr;
-        int calls = 0;
-        int callsInCommit = 0;
-        double lastQueuedMs = -1.0;
-        void beforeHandOver( double queuedMs ) override
-        {
-            ++calls;
-            lastQueuedMs = queuedMs;
-            if( inCommit && *inCommit ) ++callsInCommit;
-        }
-    };
-    CountsBeforeHandOver sink;
-    StartEngine engine(sink);
-    engine.setFps(kFps);
-    engine.prepare();
-    sink.advance(1000.0);
-    engine.sync(100, sink.clock);
-    sink.advance(500.0);
-    engine.stop();
-    sink.advance(20.0);
-    const double queued = sink.servedMs() - sink.processedMs();
-    bool inCommit = false;
-    sink.inCommit = &inCommit;
-    sink.calls = 0;
-    const StartReport report = engine.syncCommit(200, sink.clock, [&]( auto &&openGate ) -> bool
-    {
-        inCommit = true;
-        openGate();
-        inCommit = false;
-        return true;
-    });
-    ASSERT_TRUE(report.handedOver);
-    ASSERT_EQ(1, sink.calls);
-    ASSERT_EQ(0, sink.callsInCommit);
-    ASSERT_NEAR(queued, sink.lastQueuedMs, 1e-9);
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r4, adversary pass 9 A1 on 75194f5d: 25 fps from frame 0, a PCM track of 85.3125 ms whose tail
@@ -1177,47 +1106,34 @@ TEST(PlaybackAudioStartEngine, R4P9A3_TheQueueSnapshotAndTheClockAreOneRead)
     ASSERT_TRUE(std::fabs(playedOffsetMs(sink, 200, presentMs)) <= 45.0);
 }
 
-// PLAYBACK-AV-SYNC-CONTINUOUS-1 r4, adversary pass 9 A4 on 75194f5d: Pause left the held sink muted and the engine not playing.
-// A resume with old PCM still queued installs the timed unmute (beforeHandOver), then Drop Frame off invalidates the session
-// before the commit: the commit is rejected (stale), and the queued stop runs while the engine is still not playing. That stop
-// must cancel the timed unmute too (the sink's silence() advances the unmute generation), or the old PCM is heard after the stop.
-TEST(PlaybackAudioStartEngine, R4P9A4_ARejectedHandoverThenAStopCancelsItsUnmute)
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r4, adversary pass 9 A4 on 75194f5d (r11: the timed unmute it pinned moved out with machine (a)):
+// a handover rejected as stale, then the queued stop while the engine is not playing: the open sink is still silenced.
+TEST(PlaybackAudioStartEngine, R4P9A4_ARejectedHandoverThenAStopStillSilences)
 {
-    struct UnmuteTimer : public SimulatedSink
+    struct CountsSilence : public SimulatedSink
     {
-        unsigned generation = 0;
-        unsigned timerGeneration = 0;
-        bool timerArmed = false;
-        // r10 fix iteration 1 (sol pass 23 A2): like HeldSink, a muted sink arms its drain-checked unmute whatever the queued estimate
-        void beforeHandOver( double queuedMs ) override
-        {
-            (void)queuedMs;
-            timerArmed = true;
-            timerGeneration = ++generation;
-        }
+        int silences = 0;
         void silence() override
         {
-            ++generation;
+            ++silences;
             SimulatedSink::silence();
         }
-        bool timerWouldUnmute() const { return timerArmed && timerGeneration == generation; }
     };
-    UnmuteTimer sink;
+    CountsSilence sink;
     StartEngine engine(sink);
     engine.setFps(kFps);
     engine.prepare();
     sink.advance(1000.0);
     engine.sync(100, sink.clock);
     sink.advance(500.0);
-    engine.stop();                            // Pause: muted, not playing
+    engine.stop();                            // Pause: not playing
     sink.advance(20.0);
-    ASSERT_TRUE(sink.servedMs() - sink.processedMs() > 0.0);   // the fixture: old output is still queued
     const StartReport stale = engine.sync(200, sink.clock, []() { return false; });   // Drop Frame off before the commit
     ASSERT_EQ(std::string("stale"), std::string(stale.sink));
     ASSERT_FALSE(engine.isPlaying());
-    ASSERT_TRUE(sink.timerWouldUnmute());     // the fixture: the rejected handover left a timed unmute
+    sink.silences = 0;
     engine.stop();                            // the queued stop of Drop Frame off
-    ASSERT_FALSE(sink.timerWouldUnmute());
+    ASSERT_EQ(1, sink.silences);
 }
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r7, adversary pass 16 A4 on 80f4a523: 25 fps, frame 100 handed over at 1000 ms on a track whose PCM

@@ -96,7 +96,6 @@ public:
         for( int i = 0; i < 20 && m_owner.m_pAudioOutput->processedUSecs() == 0
                         && m_owner.m_pAudioOutput->error() == QAudio::NoError; ++i )
             QThread::msleep( 1 );
-        setMuted( false );   // r3 (pass 7 A4): a fresh open plays at full volume (setVolume above)
         const bool opened = m_owner.m_pAudioOutput->error() == QAudio::NoError
                          && m_owner.m_pAudioOutput->state() != QAudio::StoppedState;
         if( opened ) m_owner.m_sinkFailed.store( false );
@@ -106,41 +105,9 @@ public:
     void close() override { resetSink(); }
     void suspend() override { if( m_owner.m_pAudioOutput ) m_owner.m_pAudioOutput->suspend(); }
     void resume() override { if( m_owner.m_pAudioOutput ) m_owner.m_pAudioOutput->resume(); }
-    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 6 A5 on b881e24b): a stop (Drop Frame off, Pause, conform, resize, the
-    // clip end) closes the gate AND mutes the sink: what Qt already pulled into its ring (up to ~80 ms of PCM) plays at zero
-    // volume instead of running on after the stop. Not a reset: that stops the stream, and the next Play would re-open it.
-    void silence() override
-    {
-        ++m_unmuteGeneration;   // r3 (pass 7 A4): an unmute an earlier handover scheduled never runs after this stop
-        setMuted( true );
-        if( m_owner.m_pAudioOutput ) m_owner.m_pAudioOutput->setVolume( 0.0 );
-        if( m_gate ) m_gate->closeGate( 0 );
-    }
-
-    // r3 (adversary pass 7 A4 on 86546806): \a queuedMs of old output (served before the stop, still in Qt's ring) plays ahead
-    // of the new content. A muted sink stays muted until it has played out (plus kUnmuteGuardMs, pass 8 A3: Qt moves the ring
-    // into the host buffer once a device period): a precise single-shot timer on this (the audio) thread unmutes it then, unless
-    // a later stop or handover superseded it. The gate is the timer's context, so a sink reset (which destroys the gate) cancels
-    // it. Fix iteration 2 (pass 8 A5 on 2235d773): called BEFORE the commit, so no volume call runs under the session lock.
-    // r10 design machine (a) (sol pass 21 A2/A3 on 279b5dfc): the unmute belongs to this handover's unmute generation AND its play
-    // session (AudioPlayback::m_handoverSession; a stop bumps the session on the GUI thread before stop() returns). The timed path
-    // re-checks the drain at every fire (decideUnmute: the old PCM served before the handover, plus the guard, processed); both
-    // paths unmute only through guardedUnmute, under the stop barrier.
-    // r10 fix iteration 1 (sol pass 23 A2 on f0cd31f2): a muted sink is unmuted only through that drain check, also when the
-    // engine's \a queuedMs is 0 (the estimate leaves out the host buffer, where old PCM can still sit); an unmuted sink (a fresh open
-    // plays at full volume) is left alone. Decided once now, then at each timer fire.
-    void beforeHandOver( double queuedMs ) override
-    {
-        Q_UNUSED( queuedMs );   // r10: the sink's own served/processed counters decide (decideUnmute)
-        const quint64 generation = ++m_unmuteGeneration;
-        const quint64 session = m_owner.m_handoverSession;
-        if( !m_owner.m_pAudioOutput || !m_gate || !m_muted ) return;
-        const double servedAtHandoverMs = servedMs();   // everything served before the gate opens is old PCM
-        const playback_audio_start::UnmuteDecision d =
-            playback_audio_start::decideUnmute( m_owner.m_session.isCurrent( session ), servedAtHandoverMs, processedMs() );
-        if( d.step == playback_audio_start::UnmuteStep::Wait ) armUnmute( generation, session, servedAtHandoverMs, d.waitMs );
-        else if( d.step == playback_audio_start::UnmuteStep::Unmute ) guardedUnmute( session );   // r3 (A5): drained already: unmuted before the gate opens
-    }
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r11: the base's stop. The stop mute and its timed volume restore (r3-r10, machine (a)) moved
+    // to PLAYBACK-HELD-SINK-STOP-MUTE-1: what Qt already pulled into its ring still plays out after a stop, as on the base.
+    void silence() override { if( m_gate ) m_gate->closeGate( 0 ); }
 
     // inside the commit (the session lock): only the gate open, and the stall flag of the previous landing cleared
     void handOver( double contentMs ) override
@@ -211,50 +178,6 @@ private:
         } );
     }
 
-    // r10 (a-I2): a precise single-shot on this (the audio) thread; the gate is its context, so a sink reset (which destroys the
-    // gate) cancels it. A fire whose drain is not done re-arms for the remainder; a superseded one (a newer handover or silence()
-    // bumped the generation, or a stop the session) does nothing.
-    void armUnmute( quint64 generation, quint64 session, double servedAtHandoverMs, double delayMs )
-    {
-        if( !m_gate ) return;
-        QTimer::singleShot( static_cast<int>( std::ceil( delayMs > 1.0 ? delayMs : 1.0 ) ), Qt::PreciseTimer, m_gate.get(),
-                            [this, generation, session, servedAtHandoverMs]()
-        {
-            const bool current = generation == m_unmuteGeneration && m_owner.m_session.isCurrent( session );
-            const playback_audio_start::UnmuteDecision d =
-                playback_audio_start::decideUnmute( current, servedAtHandoverMs, processedMs() );
-            if( d.step == playback_audio_start::UnmuteStep::Wait ) armUnmute( generation, session, servedAtHandoverMs, d.waitMs );
-            else if( d.step == playback_audio_start::UnmuteStep::Unmute ) guardedUnmute( session );
-        } );
-    }
-
-    // r10 (a-I1): the one unmute. It runs only while \a session is current, inside the stop barrier (SessionStamp's lock, which a
-    // stop's invalidate() waits for after publishing the stop), and re-checks the session after the volume call: a stop that
-    // returned is never followed by an unmute. r7 (pass 16 A5): sinkMuted is published once the sink is really unmuted.
-    void guardedUnmute( quint64 session )
-    {
-        m_owner.m_session.runIfCurrent( session, [this, session]()
-        {
-            if( !m_owner.m_pAudioOutput ) return;
-            m_owner.m_pAudioOutput->setVolume( 1.0 );
-            setMuted( false );
-            if( !m_owner.m_session.isCurrent( session ) )
-            {
-                m_owner.m_pAudioOutput->setVolume( 0.0 );
-                setMuted( true );
-            }
-        } );
-    }
-    // end guardedUnmute
-
-    // r7 (adversary pass 16 A5 on 80f4a523): every mute change is published to the GUI (AudioPlayback::sinkMuted), so the drift
-    // check never reads a landed sync as a clock while its content plays unheard
-    void setMuted( bool muted )
-    {
-        m_muted = muted;
-        m_owner.m_sinkMuted.store( muted );
-    }
-
     void resetSink()
     {
         // discard, not drain: the stream stops now and nothing it queued plays
@@ -267,8 +190,6 @@ private:
     QAudioFormat m_format;
     QByteArray m_deviceId;
     std::unique_ptr<PlaybackAudioGate> m_gate;
-    quint64 m_unmuteGeneration = 0;   // r3 (pass 7 A4): audio thread only
-    bool m_muted = false;
     qint64 m_audibleFrames = -1;      // r3 fix iteration 2 (pass 8 A2): scanned at the first contentEndMs()
 };
 
@@ -608,6 +529,7 @@ void AudioPlayback::syncAndPlay( int frame, double presentWallMs, bool watch )
         StartReport report;
         syncAndPlayNow( frame, presentWallMs, session, ticket, watch, reportEpoch, &report );
         noteSyncOutcome( ticket, watch, report.handedOver && m_session.isCurrent( session ), report );
+        m_syncFinish.leave();   // r11 (sol pass 24 A5): the outcome is final; the smoke barrier may pass (entered in the commit)
     } );
 }
 
@@ -647,7 +569,8 @@ void AudioPlayback::noteSyncOutcome( quint64 ticket, bool watch, bool landed, co
 //false when the bounded wait timed out with a commit still in progress: the caller leaves its awaited tickets unsettled.
 bool AudioPlayback::syncBarrier()
 {
-    return m_session.barrier();
+    // r11 (sol adversary pass 24 A5 on 246b9232): and for a committed sync's finish(), so a retained open is booked, never Pending
+    return m_session.barrier() && m_syncFinish.wait( playback_audio_start::SessionStamp::kBarrierWaitMs );
 }
 
 //r5 (adversary pass 12 A1 on 0608c720): the GUI never waits longer than kReportWaitMs on a report mutex a descheduled audio
@@ -684,7 +607,6 @@ void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 ses
     if( !m_session.isCurrent( session ) ) return;   // stopped since it was posted: no blip
 
     if( m_pHoldTimer ) m_pHoldTimer->stop();
-    m_handoverSession = session;   // r10 (a): the session the held sink's unmute of this handover belongs to
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A6 on 5a8f73b3, A3 on 2a06342c): a stop() posted while this sync's open or
     // resume blocked (Drop Frame toggled off, Play off) wins the handover: the session check and the gate open are one
     // step, and the stop's invalidate() waits for a handover already in progress.
@@ -692,6 +614,7 @@ void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 ses
     {
         return m_session.runIfCurrent( session, [&]()
         {
+            m_syncFinish.enter();   // r11 (sol pass 24 A5): held from the first commit until the outcome is final
             handOver();
             noteSyncHandedOver( ticket, watch );
         } );

@@ -6229,6 +6229,15 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                                   task.readyFrame.rawImage8Bytes,
                                   sourceImageBytes );
     bool framePresentedByViewport = false;
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r11 (sol adversary pass 24 A4 on 246b9232): the hand-off stamp is taken when a presenter returns
+    // true (a synchronous GL window has swapped by then) and at the pixmap swap, before the frame-slot release and the preview cache
+    // copy below; the A/V anchor reads it (m_lastPlaybackPresentEndStageTime), the end-of-present time only when nothing stamped.
+    double presentHandOffStageTime = 0.0;
+    auto notePresentHandOff = [&presentHandOffStageTime]( bool presented )
+    {
+        if( presented ) presentHandOffStageTime = mlv_stage_timing_now();
+        return presented;
+    };
     const size_t expectedAmazeTextureRawFloats =
         static_cast<size_t>( sourceWidth ) * static_cast<size_t>( sourceHeight );
     const bool gpuAmazeTexturePresentRequested =
@@ -6259,7 +6268,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         QString textureReason;
         QString textureRenderer;
         GpuAmazeDebayerBackendTiming textureTiming;
-        framePresentedByViewport =
+        framePresentedByViewport = notePresentHandOff(
             GpuDisplayViewport::presentAmazePostWbTexture(
                 ui->graphicsView,
                 m_pGraphicsItem,
@@ -6271,7 +6280,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 task.gpuPresentationOptions,
                 &textureReason,
                 &textureRenderer,
-                &textureTiming );
+                &textureTiming ) );
         readyFrame.stageTimingTelemetry.insert(
             QStringLiteral("gpu_amaze_texture_present_active"),
             framePresentedByViewport );
@@ -6327,13 +6336,13 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 fallbackOk );
             if( fallbackOk )
             {
-                framePresentedByViewport =
+                framePresentedByViewport = notePresentHandOff(
                     GpuDisplayViewport::presentRgb16( ui->graphicsView,
                                                       m_pGraphicsItem,
                                                       fallbackRgb16.data(),
                                                       sourceWidth,
                                                       sourceHeight,
-                                                      task.gpuPresentationOptions );
+                                                      task.gpuPresentationOptions ) );
                 readyFrame.usedGpuAmazeDebayer = framePresentedByViewport;
                 if( framePresentedByViewport ) readyFrame.usedGpuBilinearDebayer = false;   // r21 (Grok G1)
                 readyFrame.gpuAmazeFallbackReason =
@@ -6529,7 +6538,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                         textureDisplaySourceHeight,
                         task.stretchX,
                         task.stretchY );
-                framePresentedByViewport =
+                framePresentedByViewport = notePresentHandOff(
                     GpuDisplayWindow::presentGpuPlaybackReconAmazePostWbTextureIfActive(
                         task.gpuPlaybackReconTextureInputBayerFrame,
                         task.gpuPlaybackReconTextureInputBayerFrameSize,
@@ -6546,7 +6555,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                         task.gpuPlaybackReconTextureRetainedDeviceHeight,
                         textureDisplaySize.width(),
                         textureDisplaySize.height(),
-                        task.requestSerial );
+                        task.requestSerial ) );
                 texturePresentSetupTiming =
                     GpuDisplayWindow::lastPresentSetupTimingIfActive();
                 texturePresentSetupTimingKnown = true;
@@ -6557,7 +6566,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             }
             else
             {
-                framePresentedByViewport =
+                framePresentedByViewport = notePresentHandOff(
                     GpuDisplayViewport::presentGpuPlaybackReconAmazePostWbTexture(
                         ui->graphicsView,
                         m_pGraphicsItem,
@@ -6573,7 +6582,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                         noReadbackOutputValidationEnabled,
                         task.gpuPlaybackReconTextureRetainedDeviceBayer16,
                         task.gpuPlaybackReconTextureRetainedDeviceWidth,
-                        task.gpuPlaybackReconTextureRetainedDeviceHeight );
+                        task.gpuPlaybackReconTextureRetainedDeviceHeight ) );
                 texturePresentSetupTiming =
                     GpuDisplayViewport::lastPresentSetupTimingFor( ui->graphicsView );
                 texturePresentSetupTimingKnown = true;
@@ -6604,7 +6613,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
          && !gpuWindowTexturePresentActive
          && !cpuAmazeSkippedForGpuTextureNoReadback )
         {
-            framePresentedByViewport =
+            framePresentedByViewport = notePresentHandOff(
                 GpuDisplayViewport::presentGpuPlaybackReconTexture(
                     ui->graphicsView,
                     m_pGraphicsItem,
@@ -6613,7 +6622,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                     &gpuReconState,
                     task.gpuPresentationOptions,
                     &texturePresentReason,
-                    &texturePresentTiming );
+                    &texturePresentTiming ) );
             texturePresentSetupTiming =
                 GpuDisplayViewport::lastPresentSetupTimingFor( ui->graphicsView );
             texturePresentSetupTimingKnown = true;
@@ -6703,14 +6712,14 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             }
             if( fallbackOk )
             {
-                framePresentedByViewport =
+                framePresentedByViewport = notePresentHandOff(
                     GpuDisplayViewport::presentRgb16(
                         ui->graphicsView,
                         m_pGraphicsItem,
                         fallbackRgb16.data(),
                         sourceWidth,
                         sourceHeight,
-                        task.gpuPresentationOptions );
+                        task.gpuPresentationOptions ) );
                 if( framePresentedByViewport )
                 {
                     texturePresentSource =
@@ -7395,13 +7404,13 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     if( !framePresentedByViewport && gpuPlaybackReconTextureReadbackCandidate )
     {
         const double texturePresentStart = mlv_stage_timing_now();
-        framePresentedByViewport =
+        framePresentedByViewport = notePresentHandOff(
             GpuDisplayViewport::presentBayer16( ui->graphicsView,
                                                 m_pGraphicsItem,
                                                 task.gpuPlaybackReconTextureBayerFrame,
                                                 sourceWidth,
                                                 sourceHeight,
-                                                task.gpuPresentationOptions );
+                                                task.gpuPresentationOptions ) );
         const double texturePresentMs =
             (mlv_stage_timing_now() - texturePresentStart) * 1000.0;
         if( framePresentedByViewport )
@@ -7467,12 +7476,12 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     if( !framePresentedByViewport && gpu16PreviewActive && rgb16DisplaySource
      && presentDisplayShaderRefusedStages.isEmpty() )
     {
-        framePresentedByViewport = GpuDisplayViewport::presentRgb16( ui->graphicsView,
+        framePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentRgb16( ui->graphicsView,
                                                                     m_pGraphicsItem,
                                                                     rgb16DisplaySource,
                                                                     sourceWidth,
                                                                     sourceHeight,
-                                                                    task.gpuPresentationOptions );
+                                                                    task.gpuPresentationOptions ) );
     }
 
     prepRegionGpuMs = prepRegionElapsedMs( prepRegionGpuStartNs );
@@ -7650,10 +7659,10 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         GpuDisplayViewport::PresentationOptions presentationOptions = task.gpuPresentationOptions;
         presentationOptions.presentationSerial = task.requestSerial;
         const qint64 prepRegionImageViewportStartNs = prepRegionClock.nsecsElapsed();
-        imagePresentedByViewport = GpuDisplayViewport::presentImage( ui->graphicsView,
+        imagePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentImage( ui->graphicsView,
                                                                       m_pGraphicsItem,
                                                                       displayImage,
-                                                                      presentationOptions );
+                                                                      presentationOptions ) );
         prepRegionImageViewportMs = prepRegionElapsedMs( prepRegionImageViewportStartNs );
     }
 
@@ -7718,6 +7727,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         m_pGraphicsItem->setPixmap( pic );
         m_graphicsItemPresentedSerial = task.requestSerial;
         ui->graphicsView->notePixmapPresentSerial( static_cast<quint64>( task.requestSerial ) );   // r28: its paint is deferred
+        notePresentHandOff( true );   // r11 (pass 24 A4): the swap, before the frame-slot release below
         prepRegionImageSetPixmapMs = prepRegionElapsedMs( prepRegionImageSetPixmapStartNs );
         if( !displayPreviewCachingAllowed
          && m_pRenderThread
@@ -7806,7 +7816,8 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     }
 
     const double presentEndStageTime = mlv_stage_timing_now();
-    m_lastPlaybackPresentEndStageTime = presentEndStageTime;   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5): not the finish entry
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5): not the finish entry; r11 (pass 24 A4): the presenter's hand-off, not after the release
+    m_lastPlaybackPresentEndStageTime = presentHandOffStageTime > 0.0 ? presentHandOffStageTime : presentEndStageTime;
     m_lastDrawFrameReadyPresentMs = (presentEndStageTime - present_start) * 1000.0;
     if( m_playbackSmokeTimelineTelemetry )
     {
@@ -21991,8 +22002,6 @@ playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )
         if( m_pAudioPlayback->sinkFailed() ) e.audioStarted = false;
         // r3 fix iteration 2 (pass 8 A4): nor one that underran with content left since the landing (no PCM reached it)
         if( m_pAudioPlayback->sinkStalled() ) e.audioStarted = false;
-        // r7 (adversary pass 16 A5 on 80f4a523): a sink still muted (its timed unmute not run yet) plays unheard: no clock yet
-        e.sinkMuted = m_pAudioPlayback->sinkMuted();
     }
     return e;
 }

@@ -149,9 +149,6 @@ struct Eligibility
     // r3 (adversary pass 6 A1 on b881e24b): the landed sync's gate opened this late after the clock read that positioned its
     // content (StartReport::contentLagMs): the anchor's clock runs that much ahead of what plays. Not finite: no clock.
     double audioLagMs = 0.0;
-    // r7 (adversary pass 16 A5 on 80f4a523): the sink is still muted (a stop's mute, or a handover's timed unmute that the audio
-    // event loop has not run yet): its content plays unheard, so its clock is not audible (audibleAt) until the unmute runs.
-    bool sinkMuted = false;
 };
 
 /*! r3 (adversary pass 6 A3 on b881e24b, and pass 5 A1's priority part): a deferred check samples the clock in a GUI zero timer
@@ -188,11 +185,10 @@ inline bool eligible( const Eligibility &e )
 }
 
 /*! r2 (adversary A6 on 2a06342c): the anchor's content is what plays at \a nowMs (\a audioMs on the audio timeline):
- *  its own output has started and the clip's audio has not ended. r3 (advisory pass 6 A8): a NaN bound is never audible.
- *  r7 (adversary pass 16 A5 on 80f4a523): nor while the sink is still muted (Eligibility::sinkMuted). */
+ *  its own output has started and the clip's audio has not ended. r3 (advisory pass 6 A8): a NaN bound is never audible. */
 inline bool audibleAt( const Eligibility &e, double nowMs, double audioMs )
 {
-    return !e.sinkMuted && nowMs >= e.audibleFromMs && audioMs < e.audioEndMs;
+    return nowMs >= e.audibleFromMs && audioMs < e.audioEndMs;
 }
 
 /*! adversary A7 on 5a8f73b3: the drop-frame tick's request with a catch-up added, never past \a maxFrames (the tick's

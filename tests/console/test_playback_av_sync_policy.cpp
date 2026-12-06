@@ -1396,19 +1396,11 @@ TEST( PlaybackAvSyncPolicy, R29_ADeferredSampleIsUsedOnlyCloseToItsPaint )
     AV_CHECK( painted.contains( QStringLiteral( "[this, frame, anchorMsAtPaint, anchorFrameAtPaint, paintReportMs]()" ) ), "the report stamp is kept" );
 }
 
-/* R30 (r3, adversary pass 6 A5 on b881e24b): Drop Frame off (and every held-sink stop: Pause, conform, resize, the clip end)
- * closes the gate AND mutes the sink, so the up to ~80 ms of PCM Qt already pulled into its ring is not heard; the handover
- * that follows restores the volume before it opens the gate. */
-TEST( PlaybackAvSyncPolicy, R30_AHeldSinkStopMutesWhatItAlreadyQueued )
+/* R30 (r3, adversary pass 6 A5 on b881e24b; r11: the stop mute moved out with machine (a), R11S1): the commit's open holds only
+ * the gate open, no volume call. */
+TEST( PlaybackAvSyncPolicy, R30_TheCommitsOpenHoldsNoVolumeCall )
 {
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
-    const QString silence = bodyBetween( audio, QStringLiteral( "void silence() override" ), QStringLiteral( "\n    }\n" ) );
-    AV_CHECK( silence.contains( QStringLiteral( "m_owner.m_pAudioOutput->setVolume( 0.0 );" ) ), "the stop mutes the queued output" );
-    AV_CHECK( silence.contains( QStringLiteral( "m_gate->closeGate( 0 );" ) ), "and closes the gate" );
-    // (r3 fix iterations 1 and 2, pass 7 A4 / pass 8 A5: the unmute is in beforeHandOver, which the engine calls before the
-    // commit that opens the gate (R3P8A5), immediate only with no old output queued; R35)
-    const QString before = bodyBetween( audio, QStringLiteral( "void beforeHandOver( double queuedMs ) override" ), QStringLiteral( "\n    }\n" ) );
-    AV_CHECK( before.contains( QStringLiteral( "guardedUnmute( session );   // r3 (A5)" ) ), "the handover unmutes (r10: guarded)" );
     const QString handOver = bodyBetween( audio, QStringLiteral( "void handOver( double contentMs ) override" ), QStringLiteral( "\n    }\n" ) );
     AV_CHECK( handOver.contains( QStringLiteral( "m_gate->openAt(" ) ) && !handOver.contains( QStringLiteral( "setVolume" ) ),
               "the commit's open holds no volume call" );
@@ -1500,27 +1492,6 @@ TEST( PlaybackAvSyncPolicy, R34_TheDuplicateMemoRecordsTheFrameTheAudioWasSynced
     AV_CHECK( !source.contains( QStringLiteral( "const int syncFrame = m_newPosDropMode;" ) ), "the timeline is no longer the memo" );
 }
 
-/* R35 (r3, adversary pass 7 A4 on 86546806): the held sink unmutes only once the old output queued ahead of the new content has
- * played out (a precise single-shot timer on the audio thread, cancelled by a later stop), never at the handover itself. */
-TEST( PlaybackAvSyncPolicy, R35_TheUnmuteWaitsForTheOldOutput )
-{
-    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
-    // (r3 fix iteration 2: in beforeHandOver, outside the commit; pass 8 A5)
-    const QString handOver = bodyBetween( audio, QStringLiteral( "void beforeHandOver( double queuedMs ) override" ), QStringLiteral( "\n    }\n" ) );
-    // r10 (a-I1/a-I2): the timer is armed by armUnmute, which re-checks the generation, the session and the drain at every fire
-    AV_CHECK( handOver.contains( QStringLiteral( "armUnmute( generation, session, servedAtHandoverMs, d.waitMs );" ) ), "a timed unmute" );
-    const QString arm = bodyBetween( audio, QStringLiteral( "void armUnmute( quint64 generation," ), QStringLiteral( "\n    }\n" ) );
-    AV_CHECK( arm.contains( QStringLiteral( "QTimer::singleShot(" ) ) && arm.contains( QStringLiteral( "Qt::PreciseTimer" ) ), "a precise timer" );
-    AV_CHECK( arm.contains( QStringLiteral( "generation == m_unmuteGeneration && m_owner.m_session.isCurrent( session )" ) ),
-              "a later stop or handover cancels it" );
-    // r10 fix iteration 1 (pass 23 A2): every muted sink goes through the drain check, whatever the queued estimate
-    AV_CHECK( handOver.contains( QStringLiteral( "if( !m_owner.m_pAudioOutput || !m_gate || !m_muted ) return;" ) ), "only a muted sink waits" );
-    AV_CHECK( handOver.contains( QStringLiteral( "Q_UNUSED( queuedMs );" ) ), "no zero-queue bypass (the estimate decides nothing)" );
-    AV_CHECK( audio.contains( QStringLiteral( "m_pEngine->syncCommit(" ) ), "the engine passes the queued length (R3P7A4)" );
-    const QString silence = bodyBetween( audio, QStringLiteral( "void silence() override" ), QStringLiteral( "\n    }\n" ) );
-    AV_CHECK( silence.contains( QStringLiteral( "++m_unmuteGeneration;" ) ), "the stop cancels a pending unmute" );
-}
-
 /* R36 (r3, adversary pass 7 A5 on 86546806): the smoke end passes the audio session barrier before it settles the awaited resyncs. */
 TEST( PlaybackAvSyncPolicy, R36_TheSmokeEndSettlesAfterTheSessionBarrier )
 {
@@ -1530,8 +1501,8 @@ TEST( PlaybackAvSyncPolicy, R36_TheSmokeEndSettlesAfterTheSessionBarrier )
     const int barrierAt = source.lastIndexOf( QStringLiteral( "m_pAudioPlayback->syncBarrier();" ), smokeAt );
     AV_CHECK( barrierAt > 0 && settleAt > barrierAt && settleAt - barrierAt < 200, "barrier, then settle" );
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
-    // re-pinned in r5 (pass 12 A1): the barrier returns whether it passed
-    AV_CHECK( audio.contains( QStringLiteral( "bool AudioPlayback::syncBarrier()" ) ) && audio.contains( QStringLiteral( "m_session.barrier();" ) ), "the barrier" );
+    // re-pinned in r5 (pass 12 A1): the barrier returns whether it passed; r11 (pass 24 A5, R11B5): and waits for the sync's finish
+    AV_CHECK( audio.contains( QStringLiteral( "bool AudioPlayback::syncBarrier()" ) ) && audio.contains( QStringLiteral( "m_session.barrier() && m_syncFinish.wait(" ) ), "the barrier" );
 }
 
 /* R37 (r3, adversary pass 7 A6 on 86546806): a synchronous present whose surface reported the paint at 1200 ms (the swap follows)
@@ -1593,17 +1564,6 @@ TEST( PlaybackAvSyncPolicy, R38_TheAudioEndsAfterItsLastNonzeroFrame )
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
     AV_CHECK( audio.contains( QStringLiteral( "PlaybackAudioGate::audibleFrames( m_content, bytesPerFrame )" ) ), "the sink's end is the last nonzero frame" );
     AV_CHECK( !audio.contains( QStringLiteral( "kMlvAudioPadFrames" ) ), "no fixed pad" );
-}
-
-/* R39 (r3 fix iteration 2, adversary pass 8 A3 on 2235d773): the timed unmute waits for the old output AND one device period
- * (Qt 6.10's WASAPI stream moves the ring into the host buffer once a 10 ms period, so 1 ms of old PCM left in the ring is
- * taken at the next refill, not 1 ms later). */
-TEST( PlaybackAvSyncPolicy, R39_TheUnmuteWaitsAPeriodPastTheOldOutput )
-{
-    AV_CHECK( playback_audio_start::kUnmuteGuardMs >= 10.0, "guard=" + fmt( playback_audio_start::kUnmuteGuardMs ) );
-    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
-    // r10: the guard is in decideUnmute (served before the handover + kUnmuteGuardMs - processed), at the handover and every fire
-    AV_CHECK( audio.count( QStringLiteral( "playback_audio_start::decideUnmute(" ) ) == 2, "the guard is in the delay at the handover and each fire" );
 }
 
 /* R40 (r3 fix iteration 2, adversary pass 8 A4 on 2235d773): an underrun while the gate is open with content left (no PCM
@@ -1814,7 +1774,9 @@ TEST( PlaybackAvSyncPolicy, R5P12A1_ATimedOutBarrierLeavesTheAwaitedResyncsUnset
 {
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
     const QString barrier = bodyBetween( audio, QStringLiteral( "bool AudioPlayback::syncBarrier()" ), QStringLiteral( "\n}\n" ) );
-    AV_CHECK( barrier.contains( QStringLiteral( "return m_session.barrier();" ) ), "the barrier's result is returned" );
+    // r11 (pass 24 A5, R11B5): both bounded waits' result is returned
+    AV_CHECK( barrier.contains( QStringLiteral( "return m_session.barrier() && m_syncFinish.wait( playback_audio_start::SessionStamp::kBarrierWaitMs );" ) ),
+              "the barrier's result is returned" );
     const QString outcome = bodyBetween( audio, QStringLiteral( "AudioPlayback::syncOutcome( quint64 ticket ) const" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( outcome.contains( QStringLiteral( "if( !m_reportMutex.tryLock( kReportWaitMs ) ) return playback_audio_start::SyncOutcomeLog::Outcome::Pending;" ) ),
               "a bounded outcome read" );
@@ -2172,52 +2134,6 @@ TEST( PlaybackAvSyncPolicy, R6G8b_TheLandingDelaySweptAcrossEveryLimit )
         ++points;
     }
     AV_CHECK( points == 61 * 2 + 25, "points=" + fmt( points ) );
-}
-
-/* R7P16A5 (r7, adversary pass 16 A5 on 80f4a523): 25 fps, a quick Pause and Play: 20 ms of old ring output and 10 ms of host
- * latency ahead of the frame-100 handover at 1000 ms (audible from 1030), the timed unmute due at 1032, but the audio event loop
- * runs it only at 1160. A tick at 1120 ms reads the anchor's clock 120 ms ahead of the picture while the sink is still muted:
- * nothing is heard, so no check measures it (no catch-up, no measured present, a pending resync withdrawn) until the audio thread
- * publishes the unmute (Eligibility::sinkMuted). Siblings: the tick (MainWindow.cpp:13746), the present (:21999) and the
- * consumer's withdraw (:22027) all read playbackAvSyncEligibility(), which carries it. */
-TEST( PlaybackAvSyncPolicy, R7P16A5_AStillMutedSinkIsNoClock )
-{
-    const double fps = 25.0;
-    Eligibility e = allEligible();
-    e.audibleFromMs = 1030.0;
-    e.sinkMuted = true;
-    {
-        Controller c;
-        c.anchor( 100, 1000.0 );
-        AV_CHECK( c.onTick( e, 100.0, 1120.0, fps ).action == Action::None, "a muted sink's clock caught the video up" );
-        AV_CHECK( c.takeCatchUpFrames() == 0.0, "a catch-up queued on a muted clock" );
-        const Decision p = c.onPresent( e, 100, 100.0, 1120.0, fps );
-        AV_CHECK( p.action == Action::None && p.thresholdMs < playback_av_sync::kMinThresholdMs, "a present measured a muted clock" );
-        AV_CHECK( !c.resyncStillWanted( Cause::Ineffective, e, 100, 1120.0, fps ), "a resync kept on a muted clock" );
-    }
-    {
-        Controller c;   // the control: the unmute ran; the same tick catches up
-        c.anchor( 100, 1000.0 );
-        e.sinkMuted = false;
-        AV_CHECK( c.onTick( e, 100.0, 1120.0, fps ).action == Action::CatchUpVideo, "the unmuted clock did not catch up" );
-        AV_CHECK( c.resyncStillWanted( Cause::Ineffective, e, 100, 1120.0, fps ), "the unmuted clock withdrew the resync" );
-    }
-    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
-    const QString elig = bodyBetween( source, QStringLiteral( "playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )" ), QStringLiteral( "\n}\n" ) );
-    AV_CHECK( elig.contains( QStringLiteral( "e.sinkMuted = m_pAudioPlayback->sinkMuted();" ) ), "the eligibility reads the sink's mute" );
-    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
-    const QString silence = bodyBetween( audio, QStringLiteral( "    void silence() override" ), QStringLiteral( "\n    }\n" ) );
-    AV_CHECK( silence.contains( QStringLiteral( "setMuted( true );" ) ), "a stop publishes the mute" );
-    const QString before = bodyBetween( audio, QStringLiteral( "    void beforeHandOver( double queuedMs ) override" ), QStringLiteral( "    void handOver( double contentMs ) override" ) );
-    // r10 (a-I1): the timed and the immediate unmute both go through guardedUnmute, which publishes it once the sink is unmuted
-    AV_CHECK( before.contains( QStringLiteral( "armUnmute(" ) ) && before.contains( QStringLiteral( "guardedUnmute( session );" ) ),
-              "the timed and the immediate unmute" );
-    const QString guarded = bodyBetween( audio, QStringLiteral( "    void guardedUnmute( quint64 session )" ), QStringLiteral( "// end guardedUnmute" ) );
-    AV_CHECK( guarded.count( QStringLiteral( "setMuted( false );" ) ) == 1, "the guarded unmute publishes it" );
-    // every mute change goes through setMuted (its own store, and the member's initializer, are the only other writes)
-    AV_CHECK( audio.count( QStringLiteral( "m_muted = muted;" ) ) == 1 && !audio.contains( QStringLiteral( "m_muted = true;" ) )
-              && audio.count( QStringLiteral( "m_muted = false;" ) ) == 1, "a mute change bypasses setMuted" );
-    AV_CHECK( audio.contains( QStringLiteral( "m_owner.m_sinkMuted.store( muted );" ) ), "setMuted publishes it" );
 }
 
 /* R6P16A3 (r6 fix iteration 2, adversary pass 16 A3 on 80f4a523): the startup receipt of one Play keeps its FIRST audio start.

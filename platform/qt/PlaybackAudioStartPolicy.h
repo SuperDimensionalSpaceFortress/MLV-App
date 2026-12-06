@@ -165,16 +165,7 @@ public:
      *  the served and processed counts it times the content that actually plays, whenever the open happened. NaN: unknown
      *  (the engine then takes the clock reads around the open as the lag, which can only over-state it). */
     virtual double contentServedSinceOpenMs() { return std::numeric_limits<double>::quiet_NaN(); }
-    /*! r3 (adversary pass 7 A4 on 86546806): right before a handover (OUTSIDE its commit, pass 8 A5 on 2235d773: the session
-     *  lock holds only the gate open), with \a queuedMs of earlier output (served, not yet processed) still ahead of the content:
-     *  a sink muted by a stop stays muted until that old output has played out. */
-    virtual void beforeHandOver( double queuedMs ) { (void)queuedMs; }
 };
-
-/*! r3 fix iteration 2 (adversary pass 8 A3 on 2235d773): a muted sink unmutes this long after the old output it still queued
- *  should have left Qt's ring: Qt 6.10's WASAPI stream moves the ring into the host buffer once per 10 ms device period, so the
- *  last old PCM leaves it up to a period after the queued length says. */
-inline constexpr double kUnmuteGuardMs = 12.0;
 
 /*! The held-sink state machine. Audio thread only. */
 class StartEngine
@@ -219,9 +210,8 @@ public:
     }
 
     /*! A public stop (pause, seek, resize): silence, but keep the sink running and held.
-     *  r4 (adversary pass 9 A4 on 75194f5d): an open sink is silenced whether or not it plays: a handover rejected as stale
-     *  (the stop's invalidate won its commit) already ran beforeHandOver, which may have scheduled a timed unmute; this stop's
-     *  silence() supersedes it, so old PCM still queued is never unmuted after the stop. */
+     *  r4 (adversary pass 9 A4 on 75194f5d): an open sink is silenced whether or not it plays (a gate an earlier attempt
+     *  opened is closed by the stop that won the later commit). */
     void stop()
     {
         if( m_open ) m_sink.silence();
@@ -342,10 +332,7 @@ public:
                 }
             }
             const double tryLatencyMs = outputLatencyMs( servedMs, processedMs, m_hostBufferMs );
-            const double tryQueuedMs = outputLatencyMs( servedMs, processedMs, 0.0 );   // pass 7 A4: old output still in the ring
             const double tryContentMs = handoverContentMs( frame, tryHandoverMs - presentMs, tryLatencyMs, m_fps );
-            // pass 8 A5: the volume work (an unmute, or one timed after the old output) runs here, outside the commit
-            m_sink.beforeHandOver( tryQueuedMs );
             // a stale commit opens nothing; a gate an earlier attempt opened stays this sync's (the stop's silence follows it)
             if( !commit( [&]() { m_sink.handOver( tryContentMs ); } ) ) break;
             handedOver = true;
@@ -456,38 +443,38 @@ private:
     int m_openCount = 0;
 };
 
-/*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r10 design machine (a) (sol pass 21 A2/A3 on 279b5dfc): the held sink's timed unmute, decided at
- *  each timer fire. \a current: the handover's unmute generation is unchanged AND its play session is current (a stop bumps the
- *  session on the GUI thread before stop() returns). \a servedAtHandoverMs: what the gate had served when the handover was
- *  prepared (all of it old PCM); \a processedMs: what the backend has consumed now. The old PCM has played once processed reaches
- *  it plus kUnmuteGuardMs (the host buffer Qt moves the ring into); until then the timer is re-armed for the remainder. A count
- *  that is not finite waits one guard: never an unmute on an unreadable drain. */
-enum class UnmuteStep { Abandon, Wait, Unmute };
-struct UnmuteDecision
+/*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r11 (sol adversary pass 24 A5 on 246b9232): a sync from its first commit (the gate open, inside
+ *  SessionStamp::runIfCurrent) until its outcome is final (SyncOutcomeLog::finish, after every late-open retry). The audio thread
+ *  enters it inside the commit (once per sync, whatever the retries) and leaves it after the outcome; the smoke end's barrier waits
+ *  for it (bounded), so a barrier that passes never reads a ticket whose gate already opened as Pending. enter() and leave() run on
+ *  the audio thread only; wait() on any other thread. */
+class SyncFinishGate
 {
-    UnmuteStep step = UnmuteStep::Abandon;
-    double waitMs = 0.0;
+public:
+    void enter()
+    {
+        if( m_held ) return;
+        m_mutex.lock();
+        m_held = true;
+    }
+    void leave()
+    {
+        if( !m_held ) return;
+        m_held = false;
+        m_mutex.unlock();
+    }
+    /*! Waits at most \a ms; false when a committed sync was still unfinished then. */
+    bool wait( int ms )
+    {
+        if( !m_mutex.try_lock_for( std::chrono::milliseconds( ms ) ) ) return false;
+        m_mutex.unlock();
+        return true;
+    }
+
+private:
+    std::timed_mutex m_mutex;
+    bool m_held = false;   // audio thread only
 };
-inline UnmuteDecision decideUnmute( bool current, double servedAtHandoverMs, double processedMs )
-{
-    UnmuteDecision d;
-    if( !current ) return d;
-    const double remainingMs = servedAtHandoverMs + kUnmuteGuardMs - processedMs;
-    if( !std::isfinite( remainingMs ) )
-    {
-        d.step = UnmuteStep::Wait;
-        d.waitMs = kUnmuteGuardMs;
-        return d;
-    }
-    if( remainingMs > 0.0 )
-    {
-        d.step = UnmuteStep::Wait;
-        d.waitMs = remainingMs;
-        return d;
-    }
-    d.step = UnmuteStep::Unmute;
-    return d;
-}
 
 /*! A play-session stamp: a sync posted before a stop (pause, seek, resize) is dropped when it reaches the audio
  *  thread, so a pause before the first present cannot blip the audio on. */
