@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TOOL = os.path.join(ROOT, "tools", "coordination", "defect_ledger.py")
@@ -712,6 +713,100 @@ class EscapesTests(unittest.TestCase):
         later = dl.escapes(merged_log=no_log, records_dir=no_dir, since_days=7, known_flakes=None,
                            now=dl.fmt_utc(time.time() + 30 * 86400), git_repo=repo)
         self.assertIn("reverts=0", later[0])  # the same merge is outside a window that ended 30 days later
+
+    # --- DEFECT-LEDGER-REVERT-SCAN-EPOCH-SINCE-1: the git prefilter must not depend on the child's local clock ---
+
+    def _revert_repo(self, name, merge_epochs):
+        """A repo whose master carries one 'Revert "..."' --no-ff merge per epoch (committer date = the epoch)."""
+        repo = os.path.join(self.dir, name)
+        os.makedirs(repo)
+
+        def git(*a, when=None):
+            env = dict(os.environ)
+            if when is not None:
+                env["GIT_COMMITTER_DATE"] = env["GIT_AUTHOR_DATE"] = "%d +0000" % when
+            subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                            "-c", "commit.gpgsign=false"] + list(a), check=True, capture_output=True, env=env)
+        try:
+            git("init", "-q", "-b", "master")
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("git unavailable")
+        write(os.path.join(repo, "a.txt"), "a")
+        git("add", "a.txt")
+        git("commit", "-q", "-m", "base", when=1700000000)
+        for i, epoch in enumerate(merge_epochs):
+            git("checkout", "-q", "-b", "side%d" % i, "master~%d" % i if i else "master")
+            write(os.path.join(repo, "s%d.txt" % i), "s")
+            git("add", "s%d.txt" % i)
+            git("commit", "-q", "-m", "side work %d" % i, when=epoch)
+            git("checkout", "-q", "master")
+            git("merge", "--no-ff", "-q", "-m", 'Revert "earlier change %d"' % i, "side%d" % i, when=epoch)
+        return repo
+
+    def _escapes_with_git_child(self, repo, now, child_env):
+        """escapes() with `child_env` added to the git child only (and the git argv recorded)."""
+        real_run = subprocess.run
+        calls = []
+
+        def run(cmd, *a, **kw):
+            if cmd[:1] == ["git"]:
+                calls.append(list(cmd))
+                kw["env"] = dict(os.environ, **child_env)
+            return real_run(cmd, *a, **kw)
+        with mock.patch.object(dl.subprocess, "run", run):
+            lines = dl.escapes(merged_log=os.path.join(self.dir, "no-log.jsonl"), records_dir=os.path.join(self.dir, "nodir"),
+                               since_days=7, known_flakes=None, now=now, git_repo=repo)
+        return lines, calls
+
+    def test_git_revert_prefilter_since_is_an_integer_epoch_never_a_bare_date(self):
+        lo = dl.parse_utc("2026-12-01T01:00:00Z")
+        now = dl.fmt_utc(lo + 7 * 86400)
+        repo = self._revert_repo("repo-argv", [int(lo) + 3600])
+        _lines, calls = self._escapes_with_git_child(repo, now, {})
+        log_calls = [c for c in calls if "log" in c]
+        self.assertEqual(len(log_calls), 1, calls)
+        since = [a for a in log_calls[0] if a.startswith("--since")]
+        self.assertEqual(since, ["--since=%d" % int(lo - 86400)], log_calls[0])
+        self.assertNotIn("--until", " ".join(log_calls[0]))
+
+    def test_a_window_reaching_before_git_reads_integers_as_epochs_drops_the_prefilter_and_still_scans(self):
+        hi = dl.parse_utc("2026-12-08T01:00:00Z")
+        repo = self._revert_repo("repo-wide", [int(hi) - 3600])
+        _lines, calls = self._escapes_with_git_child(repo, dl.fmt_utc(hi), {})
+        log_calls = [c for c in calls if "log" in c]
+        self.assertEqual(len(log_calls), 1, calls)
+        self.assertEqual(len([a for a in log_calls[0] if a.startswith("--since")]), 1, log_calls[0])  # 7 d: kept
+        wide = dl.escapes(merged_log=os.path.join(self.dir, "no-log.jsonl"), records_dir=os.path.join(self.dir, "nodir"),
+                          since_days=1e6, known_flakes=None, now=dl.fmt_utc(hi), git_repo=repo)
+        self.assertIn("reverts=1", wide[0], wide)  # a prefilter of "-86400000" would be read as 'now' and hide it
+
+    def test_replay_on_a_utc_minus_6_host_after_18_local_finds_a_revert_between_lo_and_the_local_opening(self):
+        # lo = 01:00Z; the child's wall clock reads 21:00 local (CST6) = 03:00Z, so a bare date resolves to
+        # local 21:00 on 2026-11-30 = 2026-12-01T03:00Z, after lo. The revert at 02:00Z sits between the two.
+        lo = dl.parse_utc("2026-12-01T01:00:00Z")
+        now = dl.fmt_utc(lo + 7 * 86400)
+        repo = self._revert_repo("repo-replay", [int(lo) + 3600])
+        child_env = {"TZ": "CST6", "GIT_TEST_DATE_NOW": str(int(dl.parse_utc("2026-12-08T03:00:00Z")))}
+        lines, _calls = self._escapes_with_git_child(repo, now, child_env)
+        self.assertIn("reverts=1", lines[0], lines)
+        self.assertEqual(len([ln for ln in lines if ln.startswith("ESCAPE revert ")]), 1, lines)
+
+    def test_revert_scan_is_independent_of_the_child_time_zone_and_time_of_day(self):
+        # Sweep: child TZ (west of, at and east of UTC) x child wall-clock hour (every hour of the day) x lo early
+        # and late in its UTC day. A revert exactly at lo and one exactly at hi are both inside the inclusive window.
+        wall0 = int(dl.parse_utc("2026-12-08T00:00:00Z"))
+        points = 0
+        for lo_text in ("2026-12-01T01:00:00Z", "2026-12-01T13:00:00Z"):
+            lo = int(dl.parse_utc(lo_text))
+            hi = lo + 7 * 86400
+            repo = self._revert_repo("repo-sweep-%d" % lo, [lo, hi])
+            for tz in ("CST6", "UTC0", "JST-9", "NZDT-13"):
+                for hour in range(24):
+                    child_env = {"TZ": tz, "GIT_TEST_DATE_NOW": str(wall0 + hour * 3600 + 1234)}
+                    lines, _calls = self._escapes_with_git_child(repo, dl.fmt_utc(hi), child_env)
+                    points += 1
+                    self.assertIn("reverts=2", lines[0], (lo_text, tz, hour, lines))
+        self.assertEqual(points, 2 * 4 * 24)
 
 
 if __name__ == "__main__":
