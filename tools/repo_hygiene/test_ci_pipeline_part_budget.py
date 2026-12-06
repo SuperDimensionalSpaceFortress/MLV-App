@@ -1473,10 +1473,11 @@ EXPRESSION_CLOSE = "}}"
 # expression ends at the first `}}` outside an Actions '...' string, a scalar that is one expression and nothing
 # else is that expression (no format() around it), and lengths are UTF-16 code units, which GitHub's .NET counts.
 _KEY_VALUE = re.compile(
-    r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s'"#{}\[\],|>&*!%@`][^#]*?)[ \t]*:(?:[ \t]+(?P<value>.*)|[ \t]*)$"""
+    r"""(?P<key>"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s'"#{}\[\],|>&*!%@`][^#]*?)[ \t]*:(?:[ \t]+(?P<value>.*)|[ \t]*)$"""
 )
 _BLOCK_HEADER = re.compile(r"^[|>](?:(?P<i1>[1-9])(?P<c1>[-+])?|(?P<c2>[-+])(?P<i2>[1-9])?)?[ \t]*(?:#.*)?$")
-_NODE_PROPERTIES = re.compile(r"^(?:[&!]\S*[ \t]+)+")
+# Anchors and tags in front of a node; a line that holds only them (`key: &a`) leaves the value to the next line.
+_NODE_PROPERTIES = re.compile(r"^(?:[&!]\S*(?:[ \t]+|$))+")
 _DOUBLE_QUOTED_ESCAPES = {
     "0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r",
     "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", "N": "\x85", "_": "\xa0", "L": " ", "P": " ",
@@ -1590,15 +1591,30 @@ _FLOW_INDICATORS = ",[]{}"
 _FLOW_BLANKS = " \t\n"
 
 
-def _flow_scalars(lines: list[str], index: int, first: str) -> tuple[list[tuple[int, str]], int]:
-    """(line offset, value) for every scalar, key or value, of the flow collection that starts `first`, and the next line.
+def _key_text(raw: str) -> str:
+    """A mapping key as YAML decodes it (a key that does not decode is kept as written)."""
+    if raw[:1] == '"' and raw[-1:] == '"' and len(raw) > 1:
+        try:
+            return _unescape(raw[1:-1])
+        except ValueError:
+            return raw
+    if raw[:1] == "'" and raw[-1:] == "'" and len(raw) > 1:
+        return raw[1:-1].replace("''", "'")
+    return raw.strip()
+
+
+def _flow_scalars(lines: list[str], index: int, first: str) -> tuple[list[tuple[int, str | None, str]], int]:
+    """(line offset, key, value) for every scalar, key or value, of the flow collection that starts `first`, and the next line.
 
     The collection runs until its brackets balance, over as many lines as that takes. Each quoted scalar is decoded as in
     block context, and each plain scalar ends at a flow indicator, at `: `, or at ` #`, so one scalar is never joined to its
-    neighbour and an escaped opener (`\\u0024{{`) reaches github_expression as the `${{` YAML decodes it to.
+    neighbour and an escaped opener (`\\u0024{{`) reaches github_expression as the `${{` YAML decodes it to. Anchors and tags
+    are skipped. A value carries the key written before its `:`, a key and a sequence item carry None.
     """
     text = first
-    found: list[tuple[int, str]] = []
+    found: list[tuple[int, str | None, str]] = []
+    key: str | None = None
+    previous: str | None = None  # the scalar just before this token, when the last token was one
 
     def more() -> bool:
         nonlocal text, index
@@ -1623,27 +1639,37 @@ def _flow_scalars(lines: list[str], index: int, first: str) -> tuple[list[tuple[
         if char in "[{":
             depth += 1
             pos += 1
+            key = previous = None
         elif char in "]}":
             depth -= 1
             pos += 1
+            key = previous = None
             if depth == 0:
                 return found, index
-        elif char in _FLOW_BLANKS or char == ",":
+        elif char in _FLOW_BLANKS:
             pos += 1
+        elif char == ",":
+            pos += 1
+            key = previous = None
         elif char == "#" and blank_before(pos):
             newline = text.find("\n", pos)
             pos = len(text) if newline < 0 else newline
+        elif char in "&!" and (blank_before(pos) or text[pos - 1] in _FLOW_INDICATORS or text[pos - 1] == ":"):
+            while pos < len(text) and text[pos] not in _FLOW_BLANKS + _FLOW_INDICATORS:
+                pos += 1
         elif char in "\"'":
             while (end := _closing_quote(text[pos + 1 :], char)) is None:
                 if not more():
                     raise ValueError("unclosed quoted scalar")
             pieces = text[pos + 1 : pos + 1 + end].split("\n")
             value = _fold(pieces, escapes=False).replace("''", "'") if char == "'" else _unescape(_fold(pieces, escapes=True))
-            found.append((text.count("\n", 0, pos), value))
+            found.append((text.count("\n", 0, pos), key, value))
             pos += end + 2
             quoted_end = pos
+            key, previous = None, value
         elif char == ":" and (pos == quoted_end or pos + 1 >= len(text) or text[pos + 1] in _FLOW_BLANKS + _FLOW_INDICATORS):
             pos += 1
+            key, previous = previous, None
         else:
             end = pos
             while True:
@@ -1659,7 +1685,8 @@ def _flow_scalars(lines: list[str], index: int, first: str) -> tuple[list[tuple[
                 end += 1
             plain = _fold(text[pos:end].rstrip(_FLOW_BLANKS).split("\n") + [""], escapes=False).strip(" \t")
             if plain:
-                found.append((text.count("\n", 0, pos), plain))
+                found.append((text.count("\n", 0, pos), key, plain))
+                key, previous = None, plain
             pos = end
 
 
@@ -1696,12 +1723,16 @@ def _block_value(lines: list[str], index: int, header: str, parent: int) -> tupl
     return (text + "\n" if body else ""), index
 
 
-def _workflow_scalars(text: str) -> Iterator[tuple[int, str]]:
-    """(1-based line, value) for every scalar of a workflow, decoded as YAML decodes it (`>` read as `|`, an upper bound)."""
+def _workflow_nodes(text: str) -> Iterator[tuple[int, str | None, str]]:
+    """(1-based line, key, value) for every scalar of a workflow, decoded as YAML decodes it (`>` read as `|`, an upper bound).
+
+    The key is the mapping key the value sits under, decoded, or None for a sequence item and for a key itself.
+    """
     lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
     if lines and lines[-1] == "":
         lines.pop()
     index = 0
+    carry: int | None = None  # the column a value that waits on the next line belongs to (`key: &anchor`, then the value)
     while index < len(lines):
         line = lines[index]
         start = index
@@ -1711,17 +1742,29 @@ def _workflow_scalars(text: str) -> Iterator[tuple[int, str]]:
             continue
         column = parent = _indent(line)
         rest = line[column:]
+        dashed = False
         while rest.startswith("-") and (len(rest) == 1 or rest[1] in " \t"):
+            dashed = True
             parent = column
             after = rest[1:].lstrip(" \t")
             column += len(rest) - len(after)
             rest = after
+        rest = _NODE_PROPERTIES.sub("", rest)
+        key: str | None = None
         mapping = _KEY_VALUE.match(rest)
         if mapping:
             parent = column
+            key = _key_text(mapping.group("key"))
             rest = mapping.group("value") or ""
+        elif carry is not None and not dashed:
+            parent = carry
+        waiting, carry = carry, None
         value = _NODE_PROPERTIES.sub("", rest)
         if not value or value.startswith(("#", "*")):
+            if not value and (mapping or dashed):
+                carry = parent
+            elif not value and waiting is not None:
+                carry = waiting
             continue
         if value[0] in "|>" and _BLOCK_HEADER.match(value):
             scalar, index = _block_value(lines, index, value, parent)
@@ -1729,12 +1772,18 @@ def _workflow_scalars(text: str) -> Iterator[tuple[int, str]]:
             scalar, index = _quoted_value(lines, index, value)
         elif value[0] in "[{":
             flow, index = _flow_scalars(lines, index, value)
-            for offset, scalar in flow:
-                yield start + 1 + offset, scalar
+            for offset, flow_key, scalar in flow:
+                yield start + 1 + offset, flow_key, scalar
             continue
         else:
             scalar, index = _plain_value(lines, index, value, parent)
-        yield start + 1, scalar
+        yield start + 1, key, scalar
+
+
+def _workflow_scalars(text: str) -> Iterator[tuple[int, str]]:
+    """(1-based line, value) for every scalar of a workflow."""
+    for line, _key, value in _workflow_nodes(text):
+        yield line, value
 
 
 def _expression_end(value: str, index: int) -> int:
@@ -1773,8 +1822,10 @@ def github_expression(value: str) -> str | None:
 def workflow_expressions_over_cap(text: str) -> list[str]:
     """`line N: <UTF-16 length>` for each scalar whose GitHub expression is over MAX_EXPRESSION_LENGTH."""
     over = []
-    for line, value in _workflow_scalars(text):
+    for line, key, value in _workflow_nodes(text):
         expression = github_expression(value)
+        if expression is None and key == "if":
+            expression = value  # an `if:` condition is an expression with no `${{ }}` around it
         if expression is not None and _utf16_length(expression) > MAX_EXPRESSION_LENGTH:
             over.append(f"line {line}: {_utf16_length(expression)}")
     return over
@@ -1822,8 +1873,9 @@ def _flow_node(rng: random.Random, depth: int) -> tuple[str, list[str]]:
     for _ in range(rng.randint(1, 4)):
         if mapping:
             key = scalar()
-            glue = ":" if key.startswith('"') and rng.random() < 0.4 else ": "
-            items.append(key + glue + _flow_value(rng, depth, scalar, expected))
+            value = _flow_value(rng, depth, scalar, expected)
+            glue = ":" if key.startswith('"') and value[:1] not in "&!" and rng.random() < 0.4 else ": "
+            items.append(key + glue + value)
         else:
             items.append(_flow_value(rng, depth, scalar, expected))
     open_, close = ("{", "}") if mapping else ("[", "]")
