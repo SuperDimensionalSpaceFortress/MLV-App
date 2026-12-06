@@ -38,15 +38,18 @@ Promotion gate, in order; the first failure refuses with its exit code and write
 
 Exit codes:
   0   promoted (pin written)
-  2   bad arguments (version not plain semver, no version resolvable, WorkDir missing)
+  2   bad arguments (version not plain semver, no version resolvable, WorkDir missing, a -*TimeoutSec
+      outside 1..86400, -PinFile inside -EvidenceDir); nothing is written
   10  npm install failed
   11  installed exe missing, or its --version is not <version>
   12  read-only sandbox probe failed in every candidate sandbox mode
   13  write probe NOT denied (the read-only sandbox let a write through)
-  14  an exec probe not EXEC_OK (no shell exec ran: blind, timed out, or no exec attempted); the
-      message names the model, and no pin is written even if earlier models passed
+  14  an exec probe not EXEC_OK (no shell exec ran: blind, or no exec attempted; or the probe did not
+      end on its own with exit 0: EXEC_TIMED_OUT / EXEC_EXIT_NONZERO); the message names the model,
+      and no pin is written even if earlier models passed
   15  a probe reported an auth/login failure -- stopped; this script never runs auth commands
-  16  pin or evidence write failed
+  16  pin or evidence write failed (promotion.json is written before the pin is published, so a
+      failed evidence write leaves no pin)
   17  `codex mcp list --json` unreadable, so MCP could not be disabled for the exec probe
   18  model resolution failed for the exec probe: some tier in -Tiers did not resolve (stale or
       missing models cache, no listed model) (pass -Model to skip it)
@@ -74,6 +77,7 @@ param(
     # codex lanes: sol, luna, astra).
     [string[]]$Tiers = @('sol', 'luna', 'astra'),
     # Models cache the resolver reads (default: ~/.codex/models_cache.json); tests point it at a fixture.
+    # Every tier resolves from ONE resolver read of it (--tiers); a relative path is opened from -WorkDir.
     [string]$ModelsCache = '',
     [int]$ExecTimeoutSec = 240,
     [int]$ProbeTimeoutSec = 60,
@@ -85,11 +89,53 @@ Set-StrictMode -Version Latest
 # ValidateSet matches case-insensitively; the pin carries the canonical lower-case spelling,
 # which is the only one Invoke-Lane.ps1 accepts.
 $WindowsSandbox = $WindowsSandbox.ToLowerInvariant()
+# r5 (r4 pass A10): ValidateSet compares by culture, which ignores U+00AD, so 'elev<SHY>ated' bound and was
+# forwarded and stored; Invoke-Lane refuses it ordinally. The same ordinal check here, before any probe.
+if (-not (@('auto', 'elevated', 'unelevated') | Where-Object { [string]::Equals($_, $WindowsSandbox, [System.StringComparison]::Ordinal) })) {
+    Write-Host "[promote-codex-pin] REFUSED exit 2 -- -WindowsSandbox must be exactly auto, elevated or unelevated"; exit 2
+}
 
 # Same rule as Invoke-Lane.ps1 ($CODEX_PIN_EXE_RELATIVE / $CODEX_PIN_VERSION_PATTERN); the
 # containment tests pin both literals in both files.
 $CODEX_PIN_EXE_RELATIVE = 'node_modules\.bin\codex.cmd'
-$CODEX_PIN_VERSION_PATTERN = '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+$CODEX_PIN_VERSION_PATTERN = '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z'
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r4 (r2b pass 3 A10): every -*TimeoutSec is 1..86400 s, so its milliseconds
+# always fit the Int32 waits below (2147484 s overflowed them into an untyped throw).
+$MAX_TIMEOUT_SEC = 86400
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A3): resolve-codex-tier.py's FETCHED_AT_RE (RFC 3339), the
+# one stamp grammar the resolver, this promoter and Invoke-Lane.ps1 share; a test keeps the three equal.
+$CODEX_FETCHED_AT_PATTERN = '\A[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])[Tt ](?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\z'
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A4): the pattern bounds every field, and this check adds what a
+# pattern cannot see: the day must exist in its month (no 2026-02-30) in a year >= 1. Together they accept
+# exactly what the resolver's FETCHED_AT_RE plus datetime.fromisoformat accept. Identical text in both consumers.
+function Test-CodexFetchedAtStamp([string]$Text) {
+    if ($Text -cnotmatch $CODEX_FETCHED_AT_PATTERN) { return $false }
+    $year = [int]$Text.Substring(0, 4); $month = [int]$Text.Substring(5, 2); $day = [int]$Text.Substring(8, 2)
+    return ($year -ge 1 -and $day -le [DateTime]::DaysInMonth($year, $month))
+}
+# r5 (r4 pass A9): a success result's stamp must also be FRESH by the resolver's own rule (resolve-codex-tier.py
+# MAX_CACHE_AGE_DAYS = 7, MAX_CLOCK_SKEW = 1 day), so a forged or replayed success naming a stale catalogue is
+# refused here as well. r5 pass 2 A1: to the microsecond, as the resolver's fromisoformat reads the fraction (digits
+# past the sixth dropped), so both bounds land on the same instants. Call only on a stamp Test-CodexFetchedAtStamp
+# accepted. Identical text in both consumers.
+function Test-CodexFetchedAtFresh([string]$Text) {
+    $offset = [TimeSpan]::Zero
+    $sign = $Text[$Text.Length - 6]
+    if ($sign -ceq '+' -or $sign -ceq '-') {
+        $offset = [TimeSpan]::new([int]$Text.Substring($Text.Length - 5, 2), [int]$Text.Substring($Text.Length - 2, 2), 0)
+        if ($sign -ceq '-') { $offset = $offset.Negate() }
+    }
+    $micro = 0
+    if ($Text.Length -gt 20 -and $Text[19] -ceq '.') {
+        $micro = [int]([regex]::Match($Text.Substring(20), '\A[0-9]+').Value.PadRight(6, '0').Substring(0, 6))
+    }
+    try {
+        $utc = [DateTime]::new([int]$Text.Substring(0, 4), [int]$Text.Substring(5, 2), [int]$Text.Substring(8, 2),
+            [int]$Text.Substring(11, 2), [int]$Text.Substring(14, 2), [int]$Text.Substring(17, 2), [DateTimeKind]::Utc).AddTicks([long]$micro * 10).Subtract($offset)
+    } catch { return $false }
+    $age = [DateTime]::UtcNow - $utc
+    return ($age -le [TimeSpan]::FromDays(7) -and $age -ge [TimeSpan]::FromDays(-1))
+}
 # codex-exec-health.ps1 classification rule (hub tool, CODEX-KEY-EXEC-PREFLIGHT-1).
 $EXEC_OK_PATTERN = '(?m)^[ \t]*(?:succeeded in \d+ms|exited (?!-1 in 0ms)-?\d+ in \d+ms)'
 $EXEC_REJECTED_PATTERN = '(?m)^.*(?:Failed to create unified exec process|setup refresh had errors|CreateProcess \{ message: "Rejected).*$'
@@ -126,15 +172,45 @@ function Invoke-Bounded {
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
     $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A4): ONE deadline, counted from before Process.Start.
+    # The exit wait gets only what Process.Start and the stdin write left of it, and a child that ends
+    # after the deadline (the caller was held or descheduled) is timedOut with no exit code, never a
+    # late exit 0.
+    $deadlineMs = [math]::Max(1, $TimeoutSec) * 1000
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $p = [System.Diagnostics.Process]::Start($psi)
     $o = $p.StandardOutput.ReadToEndAsync()
     $e = $p.StandardError.ReadToEndAsync()
-    if ($StdIn) { $p.StandardInput.Write($StdIn) }
-    $p.StandardInput.Close()
-    $timedOut = -not $p.WaitForExit([math]::Max(1, $TimeoutSec) * 1000)
+    # r4 (r2b pass 3 A11 sibling :136): the stdin write shares the same deadline. A synchronous Write held
+    # the caller until a child that never read its stdin exited (and then threw "the pipe is being closed").
+    # A write the child ended early (broken pipe) is not a timeout: its exit code is judged as usual.
+    $timedOut = $false
+    if ($StdIn) {
+        $stdinBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($StdIn)
+        $writeTask = $p.StandardInput.BaseStream.WriteAsync($stdinBytes, 0, $stdinBytes.Length)
+        $writeLeftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
+        $writeEnded = $false
+        try { $writeEnded = $writeLeftMs -gt 0 -and $writeTask.Wait($writeLeftMs) } catch { $writeEnded = $true }
+        if (-not $writeEnded) { $timedOut = $true }
+    }
+    # A write still pending is left to fail when the kill below breaks the pipe; closing over it could block.
+    if (-not $timedOut) { try { $p.StandardInput.Close() } catch { } }
+    $leftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
+    if (-not $timedOut) { $timedOut = -not ($leftMs -gt 0 -and $p.WaitForExit($leftMs)) }
+    # r5 (r4 pass A5): full precision and refused AT the deadline; ElapsedMilliseconds truncated 1000.4 ms to 1000,
+    # which a greater-than check then accepted.
+    if (-not $timedOut -and $sw.Elapsed.TotalMilliseconds -ge $deadlineMs) { $timedOut = $true }
+    # r5 (r4 pass A1, :175): a child that exited in time has not yet ANSWERED in time. Its output drain gets only
+    # what is left of the same deadline (the cleanup budget below is for a killed or late child, never a fresh
+    # allowance for a result), so output a grandchild held open past the deadline is timedOut, no exit code.
+    if (-not $timedOut) {
+        $answerLeftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
+        $answered = $false
+        try { $answered = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $answerLeftMs) } catch { $answered = $true }
+        if (-not $answered -or $sw.Elapsed.TotalMilliseconds -ge $deadlineMs) { $timedOut = $true }
+    }
     $killError = $null
-    if ($timedOut) { try { $p.Kill($true) } catch { $killError = $_.Exception.Message } }
+    if ($timedOut -and -not $p.HasExited) { try { $p.Kill($true) } catch { $killError = $_.Exception.Message } }
     # Bounded cleanup: the post-kill exit wait has its own deadline, the stream drains get what is
     # left of the same budget, and neither is ever an unbounded wait.
     $budgetMs = $CLEANUP_BUDGET_SEC * 1000
@@ -180,20 +256,40 @@ function Add-Step([string]$Name, [string]$Outcome, $Run = $null, [hashtable]$Ext
     Write-Host ("[promote-codex-pin] {0}: {1}" -f $Name, $Outcome)
 }
 
+# Returns $true only when promotion.json was written. r4 (r2b pass 3 A8): the success path refuses (exit 16)
+# on $false; r4 (A7): nothing is written before the evidence dir passed its checks ($evidence.evidenceDir set).
 function Write-Evidence {
-    if (-not $EvidenceDir) { return }
+    if (-not $evidence.Contains('evidenceDir') -or -not $evidence.evidenceDir) { return $false }
+    # r5 (r4 pass A3/A2): written to a temp file beside it and MOVED over promotion.json, never truncated in place,
+    # so a write that fails part way leaves the previous document whole (the message that names it stays true),
+    # and a promotion.json that is a hard link to another file is replaced as a name, never written through.
+    $evidenceFile = Join-Path $evidence.evidenceDir 'promotion.json'
+    # r5 pass 2 A8: an unpredictable temp name created with CreateNew, never an existing name written through (a
+    # pre-placed 'promotion.json.tmp<PID>' hard link to the live pin was overwritten by the old WriteAllText).
+    $evidenceTemp = "$evidenceFile.tmp-" + [guid]::NewGuid().ToString('N')
     try {
         $evidence.endedUtc = [DateTime]::UtcNow.ToString('o')
-        [System.IO.File]::WriteAllText((Join-Path $EvidenceDir 'promotion.json'),
-            ($evidence | ConvertTo-Json -Depth 8), [System.Text.UTF8Encoding]::new($false))
+        $tempStream = [System.IO.File]::Open($evidenceTemp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $evidenceBytes = [System.Text.UTF8Encoding]::new($false).GetBytes(($evidence | ConvertTo-Json -Depth 8))
+            $tempStream.Write($evidenceBytes, 0, $evidenceBytes.Length)
+        } finally { $tempStream.Dispose() }
+        [System.IO.File]::Move($evidenceTemp, $evidenceFile, $true)
+        return $true
     } catch {
+        Remove-Item -LiteralPath $evidenceTemp -Force -ErrorAction SilentlyContinue
         Write-Host "[promote-codex-pin] evidence write failed: $($_.Exception.Message)"
+        return $false
     }
 }
 
 function Stop-Promotion([int]$Code, [string]$Why) {
     $evidence.result = "REFUSED: $Why"; $evidence.exitCode = $Code
-    Write-Evidence
+    # r5 (r4 pass A3, :229): a refusal whose evidence rewrite fails says so, instead of leaving whatever an
+    # earlier write put in promotion.json to stand unremarked (only once the evidence dir is in use).
+    if (-not (Write-Evidence) -and $evidence.Contains('evidenceDir') -and $evidence.evidenceDir) {
+        Write-Host "[promote-codex-pin] evidence rewrite failed: promotion.json does not record this refusal (exit $Code)"
+    }
     Write-Host "[promote-codex-pin] REFUSED exit $Code -- $Why"
     exit $Code
 }
@@ -206,6 +302,11 @@ function Test-AuthFailure($Run, [string]$Step) {
 }
 
 # ------------------------------------------------------------------ 0. arguments
+foreach ($bound in @(@('-ExecTimeoutSec', $ExecTimeoutSec), @('-ProbeTimeoutSec', $ProbeTimeoutSec), @('-InstallTimeoutSec', $InstallTimeoutSec))) {
+    if ($bound[1] -lt 1 -or $bound[1] -gt $MAX_TIMEOUT_SEC) {
+        Write-Host "[promote-codex-pin] REFUSED exit 2 -- $($bound[0]) $($bound[1]) is outside 1..$MAX_TIMEOUT_SEC seconds"; exit 2
+    }
+}
 if (-not (Test-Path -LiteralPath $WorkDir -PathType Container)) {
     Write-Host "[promote-codex-pin] REFUSED exit 2 -- WorkDir not found: $WorkDir"; exit 2
 }
@@ -217,7 +318,7 @@ if (-not $Version) {
     }
     if (-not $Version) { Write-Host '[promote-codex-pin] REFUSED exit 2 -- no -Version and the global codex version is unreadable'; exit 2 }
 }
-if ($Version -notmatch $CODEX_PIN_VERSION_PATTERN) {
+if ($Version -cnotmatch $CODEX_PIN_VERSION_PATTERN) {   # r4 pass A6: case-sensitive (U+212A is not [A-Za-z])
     Write-Host "[promote-codex-pin] REFUSED exit 2 -- version '$Version' is not plain semver"; exit 2
 }
 $prefix = [System.IO.Path]::Combine($PinRoot, $Version)
@@ -226,8 +327,59 @@ $evidence.version = $Version; $evidence.prefix = $prefix; $evidence.exe = $exe
 if (-not $EvidenceDir) {
     $EvidenceDir = [System.IO.Path]::Combine($PinRoot, ('{0}-promotion-{1}' -f $Version, [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')))
 }
+# r4 (r2b pass 3 A7): the evidence dir is this script's scratch (promotion.json, probe transcripts, the
+# write-probe dirs), so a -PinFile inside it was overwritten by evidence. Both are compared as full paths
+# (PowerShell's location for a relative path, as Move-Item reads it) and the pin is refused, exit 2, before
+# anything is written. $PinFile stays that full path, so the staged pin and the move name one file.
+# r4 pass A10: a path PowerShell cannot resolve (a drive that does not exist) is a typed exit 2, not a raw throw.
+foreach ($pathArg in @(@('-PinFile', $PinFile), @('-EvidenceDir', $EvidenceDir))) {
+    try { [void][System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($pathArg[1])) }
+    catch { Write-Host "[promote-codex-pin] REFUSED exit 2 -- $($pathArg[0]) '$($pathArg[1])' cannot be resolved: $($_.Exception.Message)"; exit 2 }
+}
+$PinFile = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PinFile))
+$evidenceFull = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidenceDir)).TrimEnd('\', '/')
+if ($PinFile.Equals($evidenceFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+    $PinFile.StartsWith($evidenceFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is inside -EvidenceDir '$evidenceFull' (the evidence would overwrite it)"; exit 2
+}
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
 $EvidenceDir = (Resolve-Path -LiteralPath $EvidenceDir).Path
+# r4 pass A2: the string check above misses another SPELLING of the same directory (a junction, symlink or
+# 8.3 alias). Containment is checked physically: a uniquely named marker created in the evidence dir must not
+# be visible from the pin's directory or from any of its ancestors. The marker is removed at once.
+$guardName = '.pin-guard-' + [guid]::NewGuid().ToString('N')
+$guardPath = Join-Path $EvidenceDir $guardName
+try { [System.IO.File]::WriteAllText($guardPath, '') }
+catch { Write-Host "[promote-codex-pin] REFUSED exit 2 -- -EvidenceDir '$EvidenceDir' is not writable: $($_.Exception.Message)"; exit 2 }
+$pinInEvidence = $false
+$probeDir = [System.IO.Path]::GetDirectoryName($PinFile)
+while ($probeDir) {
+    if (Test-Path -LiteralPath (Join-Path $probeDir $guardName)) { $pinInEvidence = $true; break }
+    $parentDir = [System.IO.Path]::GetDirectoryName($probeDir)
+    if ($parentDir -eq $probeDir) { break }
+    $probeDir = $parentDir
+}
+Remove-Item -LiteralPath $guardPath -Force -ErrorAction SilentlyContinue
+if ($pinInEvidence) {
+    Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is inside -EvidenceDir '$EvidenceDir' through another spelling of it ('$probeDir'); the evidence would overwrite it"; exit 2
+}
+# r5 (r4 pass A1/A2): promotion.json belongs to ONE run. It is claimed here with CreateNew, so an evidence dir that
+# already holds one (a concurrent or earlier promotion's evidence, which a later write would replace under that
+# run's published pin, or a hard link to the pin itself) is refused before anything is written there.
+$claimPath = Join-Path $EvidenceDir 'promotion.json'
+# r5 pass 2 A6: the claim writes this run's evidence (result STARTED), never an empty receipt, so a run that dies
+# before its next evidence write still leaves a readable promotion.json naming what it was.
+$evidence.result = "STARTED (pid $PID; no outcome recorded yet)"
+try {
+    $claim = [System.IO.File]::Open($claimPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $claimBytes = [System.Text.UTF8Encoding]::new($false).GetBytes(($evidence | ConvertTo-Json -Depth 8))
+        $claim.Write($claimBytes, 0, $claimBytes.Length)
+    } finally { $claim.Dispose() }
+}
+catch {
+    Write-Host "[promote-codex-pin] REFUSED exit 16 -- evidence write failed: cannot claim '$claimPath' for this run (another promotion's evidence or a link already holds that name): $($_.Exception.Message); no pin written"; exit 16
+}
 $evidence.evidenceDir = $EvidenceDir
 
 function Get-ExeVersion {
@@ -238,7 +390,8 @@ function Get-ExeVersion {
 }
 
 # ------------------------------------------------------------------ 1. install
-if ((Get-ExeVersion) -ceq $Version) {
+# r3 (r2b pass 3 A2 class): ordinal, never -ceq (a culture compare ignores U+00AD).
+if ([string]::Equals((Get-ExeVersion), $Version, [System.StringComparison]::Ordinal)) {
     Add-Step 'install' "SKIPPED: $exe already reports $Version"
 } else {
     New-Item -ItemType Directory -Force -Path $prefix | Out-Null
@@ -255,7 +408,7 @@ if ((Get-ExeVersion) -ceq $Version) {
 
 # ------------------------------------------------------------------ 2. version
 $actual = Get-ExeVersion
-if ($actual -cne $Version) {
+if (-not [string]::Equals($actual, $Version, [System.StringComparison]::Ordinal)) {
     Add-Step 'version' "FAILED: $exe reports '$actual'"
     Stop-Promotion 11 "installed exe reports '$actual', expected '$Version'"
 }
@@ -350,23 +503,113 @@ if ($Model) {
     $pyArgs = @()
     if ((Split-Path -Leaf $py) -ieq 'py.exe') { $pyArgs += '-3' }
     # `pwsh -File ... -Tiers sol,luna` arrives as ONE string, so each entry is split on commas.
-    $tierList = @($Tiers | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+    # r3 (r2b pass 3 A2 class): duplicates are dropped ORDINALLY (Select-Object -Unique compares by culture).
+    $tierSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $tierList = @($Tiers | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Where-Object { $tierSeen.Add($_) })
     if ($tierList.Count -eq 0) { Add-Step 'model' 'FAILED: no tiers'; Stop-Promotion 18 '-Tiers is empty and no -Model was given: nothing to probe' }
-    foreach ($tierName in $tierList) {
-        $resolverArgs = $pyArgs + @($resolver, '--tier', $tierName)
-        if ($ModelsCache) { $resolverArgs += @('--cache', $ModelsCache) }
-        $mr = Invoke-Bounded -Step "model-$tierName" -Exe $py -Cwd $WorkDir -TimeoutSec 30 -ArgList $resolverArgs
-        try { $mj = $mr.out | ConvertFrom-Json } catch { $mj = $null }
-        $okProp = if ($null -ne $mj) { $mj.PSObject.Properties['ok'] } else { $null }
-        if ($null -eq $okProp -or -not [bool]$okProp.Value) {
-            $errProp = if ($null -ne $mj) { $mj.PSObject.Properties['error'] } else { $null }
-            $why = if ($null -ne $errProp) { [string]$errProp.Value } else { 'unparseable resolver output' }
-            Add-Step "model-$tierName" "FAILED: $why" $mr
-            Stop-Promotion 18 "tier '$tierName' did not resolve: $why"
+    # r2b (r2b pass 2 A2): a tier is the resolver's tier grammar ([a-z0-9]+, as in its SLUG_RE), at most
+    # 32 characters, and at most 32 tiers, so the one --tiers argument stays far below the CreateProcess
+    # command-line limit and a bad list is a typed exit 18, never a Process.Start throw.
+    $badTiers = @($tierList | Where-Object { $_ -cnotmatch '\A[a-z0-9]{1,32}\z' })
+    if ($badTiers.Count -gt 0 -or $tierList.Count -gt 32) {
+        $shown = if ($badTiers.Count -gt 0) { [string]$badTiers[0] } else { "$($tierList.Count) tiers" }
+        if ($shown.Length -gt 40) { $shown = $shown.Substring(0, 40) + '...' }
+        Add-Step 'model' "FAILED: bad -Tiers ($shown)"
+        Stop-Promotion 18 "-Tiers must be at most 32 names of 1-32 characters [a-z0-9] (first refused: $shown)"
+    }
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2b (r2 adversary A4, then r2 pass A1-A5): every codex CLI on the
+    # machine rewrites the shared cache, so one read per tier could pair a model from one catalogue
+    # with the stamp of the next. ONE bounded resolver call (--tiers) reads the catalogue once and
+    # resolves every tier from it: no copy beside the evidence or the pin, no live re-read per tier,
+    # a relative -ModelsCache still opened from -WorkDir, and all catalogue I/O under the timeout.
+    $resolverArgs = $pyArgs + @($resolver, '--tiers', ($tierList -join ','))
+    # r5 pass 2 A5: ONE '--cache=<path>' argument, so a path starting with '-' is never read as an option.
+    if ($ModelsCache) { $resolverArgs += @("--cache=$ModelsCache") }
+    # The aggregate step is 'resolve-tiers' so it can never share a name with a 'model-<tier>' step.
+    try { $mr = Invoke-Bounded -Step 'resolve-tiers' -Exe $py -Cwd $WorkDir -TimeoutSec 30 -ArgList $resolverArgs }
+    catch { Add-Step 'resolve-tiers' "FAILED: $($_.Exception.Message)"; Stop-Promotion 18 "the tier resolver could not be started: $($_.Exception.Message)" }
+    # The result is read with System.Text.Json: ConvertFrom-Json turns a short enough ISO stamp into a
+    # [datetime], and [string] then dropped its zone ('12/04/2026 03:25:08' in a real pin). A success
+    # needs a JSON true 'ok' AND exit 0; anything else is a typed exit-18 refusal, never a throw.
+    # r2b pass 2 A1: tier rows are matched case-sensitively (an [ordered] map folds 'SOL' into 'sol'),
+    # a repeated or unrequested row is refused, each model must be a gpt-<version>-<tier> slug of ITS
+    # tier, and the stamp must be non-blank text.
+    # r3 (r2b pass 3 A1-A3): the result is read STRICTLY. The root and every tier row must be a JSON object
+    # whose member names are known and appear ONCE (a repeated member made the first string and the last ok
+    # win), compared ORDINALLY (-ceq/-ccontains compare by culture and ignore U+00AD, so 'so<SHY>l' passed
+    # as sol and 'fetched<SHY>At' as fetchedAt). Every value has its JSON type: ok a boolean, tiers an array,
+    # tier/resolvedModel/error/cache strings, fetchedAt RFC 3339 text in the resolver's own grammar
+    # ($CODEX_FETCHED_AT_PATTERN; 'yesterday' never was a catalogue stamp), clientVersion a string or null.
+    $why = $null; $failedTier = $tierList[0]
+    $requestedTiers = [System.Collections.Generic.HashSet[string]]::new([string[]]$tierList, [System.StringComparer]::Ordinal)
+    $resolvedByTier = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+    # One JSON object -> an ordinal name -> element map. Throws on a non-object, an unknown or a repeated name.
+    function Read-StrictObject($Element, [string[]]$Known, [string]$What) {
+        if ($Element.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { throw "$What is not a JSON object" }
+        $members = [System.Collections.Generic.Dictionary[string, System.Text.Json.JsonElement]]::new([System.StringComparer]::Ordinal)
+        foreach ($p in $Element.EnumerateObject()) {
+            if ([Array]::IndexOf($Known, $p.Name) -lt 0) { throw "$What has an unknown member '$($p.Name)'" }
+            if ($members.ContainsKey($p.Name)) { throw "$What names member '$($p.Name)' twice" }
+            $members[$p.Name] = $p.Value
         }
-        $resolved = [string]$mj.resolvedModel
-        $fetchedProp = $mj.PSObject.Properties['fetchedAt']
-        if ($null -ne $fetchedProp) { $modelsFetchedAt = [string]$fetchedProp.Value }
+        return , $members
+    }
+    # A member as text: $null when absent (or JSON null and -AllowNull); throws for any other JSON type.
+    function Get-StrictText($Members, [string]$Name, [switch]$AllowNull) {
+        if (-not $Members.ContainsKey($Name)) { return $null }
+        $value = $Members[$Name]
+        if ($value.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { return $value.GetString() }
+        if ($AllowNull -and $value.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { return $null }
+        throw "member '$Name' is not a JSON string"
+    }
+    try {
+        $tierDoc = [System.Text.Json.JsonDocument]::Parse([string]$mr.out)
+        try {
+            $root = Read-StrictObject $tierDoc.RootElement @('ok', 'tier', 'tiers', 'fetchedAt', 'clientVersion', 'error', 'cache') 'the resolver result'
+            $okKind = if ($root.ContainsKey('ok')) { $root['ok'].ValueKind } else { [System.Text.Json.JsonValueKind]::Undefined }
+            if ($okKind -ne [System.Text.Json.JsonValueKind]::True -and $okKind -ne [System.Text.Json.JsonValueKind]::False) {
+                throw 'ok is not a JSON boolean'
+            }
+            if ($okKind -eq [System.Text.Json.JsonValueKind]::False) {
+                $tierText = Get-StrictText $root 'tier' -AllowNull
+                if ($null -ne $tierText -and $requestedTiers.Contains($tierText)) { $failedTier = $tierText }
+                $errText = Get-StrictText $root 'error' -AllowNull
+                $why = if ($errText) { $errText } else { 'resolver answered ok:false with no error' }
+            } elseif ($mr.timedOut -or $mr.exit -ne 0) { $why = "resolver answered ok but exited $($mr.exit) (timedOut=$($mr.timedOut))" }
+            else {
+                # r4 pass A5: 'cache' too -- the resolver emits it only on failure, so on success it is never read or typed.
+                foreach ($stray in @('tier', 'error', 'cache')) { if ($root.ContainsKey($stray)) { throw "a success result carries '$stray'" } }
+                if (-not $root.ContainsKey('tiers') -or $root['tiers'].ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { throw 'tiers is not a JSON array' }
+                $stampText = Get-StrictText $root 'fetchedAt'
+                if ($null -eq $stampText -or -not (Test-CodexFetchedAtStamp $stampText)) { throw 'fetchedAt is not an RFC 3339 catalogue stamp' }
+                if (-not (Test-CodexFetchedAtFresh $stampText)) { throw 'fetchedAt is more than 7 days old or more than 1 day ahead' }
+                [void](Get-StrictText $root 'clientVersion' -AllowNull)
+                $modelsFetchedAt = $stampText
+                foreach ($entry in $root['tiers'].EnumerateArray()) {
+                    $row = Read-StrictObject $entry @('tier', 'resolvedModel') 'a tier row'
+                    $t = Get-StrictText $row 'tier'; $m = Get-StrictText $row 'resolvedModel'
+                    if ($null -eq $t -or $t -cnotmatch '\A[a-z0-9]{1,32}\z' -or -not $requestedTiers.Contains($t)) { $why = "resolver result names a tier that was not requested ($t)"; break }
+                    $failedTier = $t
+                    if ($resolvedByTier.ContainsKey($t)) { $why = 'resolver result names this tier twice'; break }
+                    if ($null -eq $m -or $m -cnotmatch ('\Agpt-[0-9]+(?:\.[0-9]+)*-' + [regex]::Escape($t) + '\z')) { $why = "resolver result model '$m' is not a gpt-<version>-$t slug"; break }
+                    $resolvedByTier[$t] = $m
+                }
+                if ($null -eq $why) {
+                    foreach ($tierName in $tierList) {
+                        if (-not $resolvedByTier.ContainsKey($tierName)) { $failedTier = $tierName; $why = 'resolver result names no model for this tier'; break }
+                    }
+                }
+            }
+        } finally { $tierDoc.Dispose() }
+    } catch { $why = "unreadable resolver result: $($_.Exception.Message)" }
+    if ($null -ne $why) {
+        Add-Step 'resolve-tiers' "FAILED: tier '$failedTier': $why" $mr
+        if ($requestedTiers.Contains([string]$failedTier)) { Add-Step "model-$failedTier" "FAILED: $why" }
+        Stop-Promotion 18 "tier '$failedTier' did not resolve: $why"
+    }
+    Add-Step 'resolve-tiers' ("OK: " + (($tierList | ForEach-Object { '{0}={1}' -f $_, $resolvedByTier[$_] }) -join ', ')) $mr
+    foreach ($tierName in $tierList) {
+        $resolved = $resolvedByTier[$tierName]
         if (-not $probeTiersByModel.Contains($resolved)) { $probeModels.Add($resolved); $probeTiersByModel[$resolved] = @() }
         $probeTiersByModel[$resolved] += $tierName
         Add-Step "model-$tierName" "OK: $resolved"
@@ -384,7 +627,9 @@ try {
     foreach ($server in $listed) {
         $np = if ($null -ne $server) { $server.PSObject.Properties['name'] } else { $null }
         $name = if ($null -ne $np) { [string]$np.Value } else { '' }
-        if ($name -notmatch '^[A-Za-z0-9_-]+$') { throw "unusable server name '$name'" }
+        # r4: \A...\z, since `$` also matches before a final LF ('node_repl<LF>' passed); -cnotmatch, since a
+        # case-insensitive match lets U+212A KELVIN SIGN and U+0130 pass as [A-Za-z] (r4 pass A6).
+        if ($name -cnotmatch '\A[A-Za-z0-9_-]+\z') { throw "unusable server name '$name'" }
         $mcpArgs += @('-c', "mcp_servers.$name.enabled=false")
     }
 } catch {
@@ -415,7 +660,11 @@ foreach ($probeModel in $probeModels) {
     $transcript = $er.err + "`n" + $er.out
     $okCount = [regex]::Matches($transcript, $EXEC_OK_PATTERN).Count
     $rejCount = [regex]::Matches($transcript, $EXEC_REJECTED_PATTERN).Count
-    $execClass = if ($okCount -gt 0) { 'EXEC_OK' } elseif ($rejCount -gt 0) { 'EXEC_BLIND' } else { 'UNKNOWN' }
+    # r4 (r2b pass 3 A9): a transcript line proves a shell exec ran, not that the probe finished. A CLI that
+    # printed ' succeeded in 1ms:' and then hung to -ExecTimeoutSec (or failed) was EXEC_OK; the probe must
+    # also end on its own with exit 0. The ok/rejected counts are still recorded either way.
+    $execClass = if ($er.timedOut) { 'EXEC_TIMED_OUT' } elseif ($er.exit -ne 0) { 'EXEC_EXIT_NONZERO' }
+                 elseif ($okCount -gt 0) { 'EXEC_OK' } elseif ($rejCount -gt 0) { 'EXEC_BLIND' } else { 'UNKNOWN' }
     $nonceEchoed = (Test-Path -LiteralPath $lastFile) -and ((Get-Content -LiteralPath $lastFile -Raw) -match [regex]::Escape($nonce))
     $execExtra = @{ model = $probeModel; tiers = @($probeTiersByModel[$probeModel]); execClass = $execClass
                     execOkCount = $okCount; execRejectedCount = $rejCount; nonceEchoed = $nonceEchoed }
@@ -450,14 +699,41 @@ $pin = [ordered]@{
         execProbe    = $execProbeText
     }
 }
+# r5 pass 2 A8 sibling: the staged pin too is an unpredictable name created with CreateNew, never written through.
+$tmp = "$PinFile.tmp-" + [guid]::NewGuid().ToString('N')
 try {
-    $tmp = "$PinFile.tmp$PID"
-    [System.IO.File]::WriteAllText($tmp, (($pin | ConvertTo-Json -Depth 4) + "`n"), [System.Text.UTF8Encoding]::new($false))
-    Move-Item -LiteralPath $tmp -Destination $PinFile -Force
+    $pinStream = [System.IO.File]::Open($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $pinBytes = [System.Text.UTF8Encoding]::new($false).GetBytes((($pin | ConvertTo-Json -Depth 4) + "`n"))
+        $pinStream.Write($pinBytes, 0, $pinBytes.Length)
+    } finally { $pinStream.Dispose() }
 } catch {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     Stop-Promotion 16 "pin write failed: $($_.Exception.Message)"
 }
-$evidence.result = "PROMOTED codex $Version ($chosen sandbox, models: $(@($probeModels) -join ', ')) -> $PinFile"; $evidence.exitCode = 0
-Write-Evidence
+# r4 (r2b pass 3 A8): the evidence the pin names (promotionEvidence) is written BEFORE the pin is published.
+# A failed write used to print a line and still exit 0 with a pin pointing at nothing; now it is exit 16
+# and no pin is written. A failed move afterwards rewrites the evidence as REFUSED (exit 16).
+# r5 (r4 pass A3, :604): that pre-publication write said PROMOTED / exitCode 0 before the move, so a failed move
+# whose REFUSED rewrite also failed (a reader held promotion.json) left durable PROMOTED evidence beside exit 16,
+# and a reader could see the success before it happened. It now says PUBLISHING with no exit code; only after
+# the move is the evidence PROMOTED / 0, and a failed final rewrite is exit 16 naming the published pin.
+$promotedText = "PROMOTED codex $Version ($chosen sandbox, models: $(@($probeModels) -join ', ')) -> $PinFile"
+$evidence.result = "PUBLISHING codex $Version ($chosen sandbox, models: $(@($probeModels) -join ', ')) -> $PinFile"; $evidence.exitCode = $null
+if (-not (Write-Evidence)) {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    Stop-Promotion 16 "evidence write failed ($evidencePath); no pin written"
+}
+try {
+    Move-Item -LiteralPath $tmp -Destination $PinFile -Force
+} catch {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    Stop-Promotion 16 "pin write failed: $($_.Exception.Message)"
+}
+$evidence.result = $promotedText; $evidence.exitCode = 0
+if (-not (Write-Evidence)) {
+    Write-Host "[promote-codex-pin] REFUSED exit 16 -- final evidence write failed ($evidencePath still says PUBLISHING); the pin IS published at $PinFile"
+    exit 16
+}
 Write-Host "[promote-codex-pin] PROMOTED codex $Version ($chosen sandbox); models $(@($probeModels) -join ', '); pin $PinFile; evidence $evidencePath"
 exit 0

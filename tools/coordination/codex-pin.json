@@ -1,30 +1,30 @@
 {
   "schema": "mlv-app/codex-pin/v1",
-  "version": "0.160.1",
+  "version": "0.168.0",
   "windowsSandbox": "elevated",
-  "installPrefix": "<Invoke-Lane -CodexPinRoot, default C:\\mlvtmp\\codex-pin>\\0.160.1 (exe node_modules\\.bin\\codex.cmd); written by Promote-CodexPin.ps1",
-  "promotedAt": "2026-10-12T19:42:06.2816204Z",
-  "promotionEvidence": "C:\\mlvtmp\\codex-pin\\0.160.1-promotion-20261012T194125Z\\promotion.json",
+  "installPrefix": "<Invoke-Lane -CodexPinRoot, default C:\\mlvtmp\\codex-pin>\\0.168.0 (exe node_modules\\.bin\\codex.cmd); written by Promote-CodexPin.ps1",
+  "promotedAt": "2026-12-05T12:01:04.7656191Z",
+  "promotionEvidence": "C:\\!Layi Wkspc\\MLV-App\\.claude-state\\fleet-runs\\lane-LANE-MODEL-CURRENCY-SOL-6-2-1-r7-20261205T1155Z\\promotion-r7\\promotion.json",
   "probedModels": [
-    "gpt-6.1-sol",
+    "gpt-6.2-sol",
     "gpt-6-luna",
-    "gpt-6-astra"
+    "gpt-6.2-astra"
   ],
   "probedTiers": {
-    "gpt-6.1-sol": [
+    "gpt-6.2-sol": [
       "sol"
     ],
     "gpt-6-luna": [
       "luna"
     ],
-    "gpt-6-astra": [
+    "gpt-6.2-astra": [
       "astra"
     ]
   },
-  "modelsFetchedAt": "2026-10-12T19:40:32.269811800Z",
+  "modelsFetchedAt": "2026-12-05T11:59:00.345185Z",
   "gate": {
     "sandboxProbe": "codex sandbox -P :read-only -- git --version rc 0 (elevated)",
     "writeProbe": "DENIED (exit 128, stderr 'Permission denied'; unsandboxed control git init exit 0)",
-    "execProbe": "EXEC_OK ok=1 rejected=0 model=gpt-6.1-sol; EXEC_OK ok=1 rejected=0 model=gpt-6-luna; EXEC_OK ok=1 rejected=0 model=gpt-6-astra"
+    "execProbe": "EXEC_OK ok=1 rejected=0 model=gpt-6.2-sol; EXEC_OK ok=1 rejected=0 model=gpt-6-luna; EXEC_OK ok=1 rejected=0 model=gpt-6.2-astra"
   }
 }
