@@ -1539,6 +1539,8 @@ function Invoke-VenueArtifactHashChild {
         $kcMs = { [double]([Diagnostics.Stopwatch]::GetTimestamp() - $kcTs) * 1000.0 / $kcFreq }.GetNewClosure()
         $err = $false
         if ($script:VenueTestKillDelayMs -gt 0) { $stallMs = $script:VenueTestKillDelayMs; $script:VenueTestKillDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
+        # r15 test seam (sol r14 B1): the counter tick at which termination is REQUESTED, beside the waiter's launch, last accepted tick, stall ticks and end (module memory, no file)
+        if ($script:VenueTestKillLogOn) { $script:VenueTestKillLog = @([Diagnostics.Stopwatch]::GetTimestamp(), $launchTs, $lastTs, $stallTicks, $endTs) }
         try { $proc.Kill($true) } catch { $err = $true }
         if ($jobProof) {
             try { [void][MlvVenueBoundedJob]::Terminate($job) } catch { $null = $_ }
@@ -1749,10 +1751,25 @@ function Invoke-VenueArtifactHashChild {
         # child then says 'HALT late <s> <d>' after it and exits non-zero. That next line is read (toward the end's tick; past it, one look) and judged by $haltOf: a valid
         # one decides the stall it names (or the end, when the end came first), with the typed lines stamped at or before s, so a MISSING or MISMATCH accepted before the
         # stall is never lost to the terminal line's generic refusal. Any other next line, or none, leaves the verdict as it is.
-        # The child writes that HALT right after its terminal line and exits, so the read is given at most 2 s (and never past the end).
+        # The child writes that HALT right after its terminal line and exits.
         # r13 (adversary-2a5e10d2.json A1): a stall or end the waiter judged on its OWN read may still have a HALT pending (a line delivered past its interval is followed by
         # one): it is read the same way, so a line the HALT shows was delivered late never survives the stall. (A2): when the waiter itself saw an interval expire before
-        # the end ($expiredFrom), that HALT may be written after the end, so the read keeps its 2 s past the end too; it is a refusal either way and never answers.
+        # the end ($expiredFrom), that HALT may have been written after the end, so the read keeps its 2 s past the end too; it is a refusal either way and never answers.
+        # r15 (sol r14 B1): that read runs AFTER termination is requested and confirmed (below), never before it: the verdict is decided here, so the kill's request
+        # comes now and no pipe wait may push it past the stall or the end that decided it. The tree is then gone, so the read only takes what the child WROTE before the
+        # kill (its pipe hands that back, then its end) and its 2 s are its own allowance after the kill's. A HALT the child had not written when it was killed is not
+        # waited for.
+        # r9 fix iteration 2 (adversary-fe9f87bc.json A5): the verdict is final HERE, so the kill's 5 s start now, before anything else runs (a pause before the kill spends them)
+        # r13 (adversary-2a5e10d2.json A5): as ONE counter tick, so the kill's target is that tick + 5 s exactly, never a second read projected from a first
+        $killState.ts = [Diagnostics.Stopwatch]::GetTimestamp()
+        if ($script:VenueTestPreStopDelayMs -gt 0) { $stallMs = $script:VenueTestPreStopDelayMs; $script:VenueTestPreStopDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
+        # the verdict is final: the child and its tree are killed now and that is confirmed, before any result is built
+        $gone = & $kill
+        if ($null -eq $code) { $code = & $exitCode }
+        if (-not $gone) {
+            return [pscustomobject]@{ answered = $false; value = @(); stalled = $false; stalledOn = $null; partial = @(); childPid = $childPid; killConfirmed = $false; killProof = $proofName
+                error = "the hash child's process tree could not be confirmed gone within 5 s of its verdict ($v), so no result of it is acted on$(if ($jobProof) { ' (its job still reads an active process)' } else { ' (the tree kill threw or the child has not exited)' })" }
+        }
         if ($v -ceq 'noexit' -or $v -ceq 'late' -or $v -ceq 'fail' -or $v -ceq 'stall' -or $v -ceq 'end') {
             $trailToTs = [Diagnostics.Stopwatch]::GetTimestamp() + [long](2.0 * $freq)
             if ($null -eq $expiredFrom -and $trailToTs -gt $endTs + 1) { $trailToTs = $endTs + 1 }
@@ -1764,17 +1781,6 @@ function Invoke-VenueArtifactHashChild {
                     if ($null -ne $hv) { $v = $hv }
                 }
             }
-        }
-        # r9 fix iteration 2 (adversary-fe9f87bc.json A5): the verdict is final HERE, so the kill's 5 s start now, before anything else runs (a pause before the kill spends them)
-        # r13 (adversary-2a5e10d2.json A5): as ONE counter tick, so the kill's target is that tick + 5 s exactly, never a second read projected from a first
-        $killState.ts = [Diagnostics.Stopwatch]::GetTimestamp()
-        if ($script:VenueTestPreStopDelayMs -gt 0) { $stallMs = $script:VenueTestPreStopDelayMs; $script:VenueTestPreStopDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
-        # the verdict is final: the child and its tree are killed now and that is confirmed, before any result is built
-        $gone = & $kill
-        if ($null -eq $code) { $code = & $exitCode }
-        if (-not $gone) {
-            return [pscustomobject]@{ answered = $false; value = @(); stalled = $false; stalledOn = $null; partial = @(); childPid = $childPid; killConfirmed = $false; killProof = $proofName
-                error = "the hash child's process tree could not be confirmed gone within 5 s of its verdict ($v), so no result of it is acted on$(if ($jobProof) { ' (its job still reads an active process)' } else { ' (the tree kill threw or the child has not exited)' })" }
         }
         $errText = ''
         # r12 (sol r11 B3, TB-01): the tree is gone, so its stderr is complete or about to be; it is read toward a TICK, the earlier of 1 s from now and the end (past the

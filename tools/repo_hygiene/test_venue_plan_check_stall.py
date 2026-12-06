@@ -1046,9 +1046,11 @@ class PlanCheckStallTests(unittest.TestCase):
     def test_r12_b2_a_fail_delivered_late_is_the_stall_with_its_typed_lines(self) -> None:
         # sol B2, the FAIL sibling: a typed MISMATCH, then FAIL stamped in time, then the child's 'HALT late' naming the FAIL's late delivery, exit 1. RED on 135b8197: 'fail'
         # returned the FAIL's message and dropped the MISMATCH.
+        # r15 (sol r14 B1): the FAIL is the decided verdict, so termination is requested at once and the HALT is read AFTER the kill: this child writes its HALT about 1 s
+        # after the FAIL, so the decision and the kill request are held 1.5 s apart (VenueTestPreStopDelayMs, inside the kill's 5 s) and the HALT is in the pipe by the kill
         child = ("$t = [Diagnostics.Stopwatch]::GetTimestamp(); Say READY '' $t; Say FILE 'exe a.exe' $t; Say LINE MISMATCH:exe:a.exe:00 $t; Say FAIL 'sharing violation' ($t + 1); "
                  "$d = $t + [long]$req.stallTicks + 7; while ([Diagnostics.Stopwatch]::GetTimestamp() -le $d) { [Threading.Thread]::Sleep(5) }; Say HALT ('late ' + $t + ' ' + $d); exit 1")
-        out = self.direct(child, 1, "30", 30, tail=self.STALL_TAIL)
+        out = self.direct(child, 1, "30", 30, seams="$script:VenueTestPreStopDelayMs = 1500", tail=self.STALL_TAIL)
         self.assertIn("STALLED=True ON=[exe a.exe] PARTIAL=[MISMATCH:exe:a.exe:00]", out, out)
         # the real child's side: a FAIL whose own delivery is late (parked 1.2 s past a 1 s interval) is followed by the HALT naming it. RED on 135b8197: FAIL alone.
         art = self.case / "r12-b2-fail.zip"
@@ -1155,7 +1157,10 @@ class PlanCheckStallTests(unittest.TestCase):
         # was judged from its replacement stamp (BUILD_ARTIFACT_MISSING, not SHARE_UNREACHABLE).
         child = (self.AT + "$t0 = At 2.0; Till $t0; Say READY '' $t0; Say FILE 'packageZip z.zip' $t0; $d = $t0 + [long]($req.stallTicks * 1.2); Till $d; "
                  "Say LINE MISSING:packageZip:z.zip ($t0 + 1); Till (At 5.0); Say HALT ('late ' + $t0 + ' ' + $d); [Threading.Thread]::Sleep(20000)")
-        out = self.direct(child, 1.5, "30", 30, seams="$script:VenueTestPreWaitDelayMs = 4400", tail=self.STALL_TAIL)
+        # r15 (sol r14 B1): termination is requested at the decision (4.4 s) and the HALT is read after the kill, so this child's HALT (written at 5 s; the real child
+        # writes it right after the late line) is honored when it is in the pipe by the kill: the decision and the kill request are held 1 s apart (VenueTestPreStopDelayMs,
+        # inside the kill's 5 s)
+        out = self.direct(child, 1.5, "30", 30, seams="$script:VenueTestPreWaitDelayMs = 4400; $script:VenueTestPreStopDelayMs = 1000", tail=self.STALL_TAIL)
         self.assertIn("STALLED=True ON=[packageZip z.zip] PARTIAL=[] ERR=", out, out)
 
     def test_r13_a1_a_timely_line_read_late_by_a_slow_waiter_keeps_its_typed_refusal(self) -> None:
@@ -1178,7 +1183,9 @@ class PlanCheckStallTests(unittest.TestCase):
         child = (self.AT + "$t0 = At 2.0; Till $t0; Say READY '' $t0; Say FILE 'packageZip z.zip' $t0; Say LINE MISSING:packageZip:z.zip $t0; Say FILE 'dll d.dll' $t0; "
                  "$d = $t0 + [long]($req.stallTicks * 1.5); Till $d; Say FAIL 'sharing violation' ($t0 + 1); Till ([long]$req.endTs + [long](0.1 * $f)); "
                  "Say HALT ('late ' + $t0 + ' ' + $d); exit 1")
-        out = self.direct(child, 1, "$clock.Elapsed.TotalSeconds + 6.0", 30, seams="$script:VenueTestPreWaitDelayMs = 4500", tail=self.STALL_TAIL)
+        # r15 (sol r14 B1): the FAIL decides at 4.5 s and termination is requested then; the HALT (written 0.1 s past the end) is read after the kill, so the decision
+        # and the kill request are held 2 s apart (VenueTestPreStopDelayMs, inside the kill's 5 s) and the HALT is in the pipe by the kill
+        out = self.direct(child, 1, "$clock.Elapsed.TotalSeconds + 6.0", 30, seams="$script:VenueTestPreWaitDelayMs = 4500; $script:VenueTestPreStopDelayMs = 2000", tail=self.STALL_TAIL)
         self.assertIn("STALLED=True ON=[dll d.dll] PARTIAL=[MISSING:packageZip:z.zip] ERR=", out, out)
 
     def test_r13_a3_an_exit_seen_past_its_5_s_target_does_not_answer(self) -> None:
@@ -1233,6 +1240,78 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertNotIn("$kc.Elapsed", chain)
         self.assertIn("$killEndTs = $kcTs + [long][Math]::Floor(5.0 * $freq)", chain)
         self.assertIn("if ([Diagnostics.Stopwatch]::GetTimestamp() -gt $killEndTs) { $ok = $false }", chain)
+
+    # ---- r15 (sol r14 B1 on 5c5a210c): termination is requested AT the decided verdict; no trailing pipe wait runs before it ----
+
+    # the kill's request tick, the waiter's last accepted tick + its stall ticks, and its end, each in seconds from the launch (the module seam VenueTestKillLog)
+    KILL_ON = "& (Get-Module VenueChain) { $script:VenueTestKillLogOn = $true; $script:VenueTestKillLog = $null }\n"
+    KILL_AT = ("$(& { $kl = & (Get-Module VenueChain) { $script:VenueTestKillLog }; $kf = [double][Diagnostics.Stopwatch]::Frequency; "
+               "if ($null -eq $kl) { 'KILLAT=none' } else { 'KILLAT=' + (([double]$kl[0] - [double]$kl[1]) / $kf).ToString('0.000', " + SEC + ") + "
+               "' STALLAT=' + ((([double]$kl[2] + [double]$kl[3]) - [double]$kl[1]) / $kf).ToString('0.000', " + SEC + ") + "
+               "' ENDAT=' + (([double]$kl[4] - [double]$kl[1]) / $kf).ToString('0.000', " + SEC + ") } })")
+    KILL_RE = r"KILLAT=([0-9.]+) STALLAT=(-?[0-9.]+) ENDAT=([0-9.]+)"
+
+    def test_r15_b1_sol_row_a_stall_requests_termination_when_it_is_decided(self) -> None:
+        # sol r14 B1, its own scaled rows (the card's 60 s stall / 300 s end become a 1 s and a 2 s stall / 25 s end): a valid staged manifest, and the REAL child emits
+        # READY and then stays silent for 9 s (the preflight delay seam, -TestArtifactDelayMs). The stall is decided at READY + the stall bound, and termination is requested
+        # right then: the kill's request tick is within 0.5 s of that instant (one 50 ms grant and the loop), never after a further pipe wait. RED on 5c5a210c (with the
+        # seam line only): a fresh 2 s pipe wait ran first (sol measured the refusal 3.54 s and 4.43 s into the hash).
+        for stall in (1, 2):
+            with self.subTest(stall=stall):
+                out = self.manifest(self.stage(f"r15-sol-{stall}"), f"-TimeoutSec 30 -ArtifactTimeoutSec 25 -ArtifactStallSec {stall} -TestArtifactDelayMs 9000",
+                                    seams=self.KILL_ON, tail="'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + '] ' + " + self.KILL_AT + " + ' ERR=' + $r.error")
+                self.assertIn("STATE=UNREACHABLE STALL=[", out, out)
+                m = re.search(self.KILL_RE, out)
+                self.assertIsNotNone(m, out)
+                kill_at, stall_at = float(m.group(1)), float(m.group(2))
+                self.assertGreaterEqual(kill_at, stall_at, out)
+                self.assertLessEqual(kill_at - stall_at, 0.5, f"termination was requested {kill_at - stall_at:.3f} s after the stall was decided: {out}")
+
+    def test_r15_b1_timing_sweep_every_trail_branch_requests_termination_at_its_decision(self) -> None:
+        # TIMING_SWEEP (sol r14 B1 and the five trail branches it names): each verdict is decided at a known instant D of the waiter's timeline (seconds from the launch),
+        # the child stays alive and silent after it, and termination must be requested within 0.5 s of D (one 50 ms grant and the loop), whatever the stall S and the end E:
+        # - stall: READY at 1.5 s, then silence; S = 0.5, 1, 2, 3 s, E = 25 s: D = 1.5 + S (the waiter's own read);
+        # - fail: READY and FAIL at 1.5 s, then the child hangs; S = 1, 3 s: D = 1.5 (the FAIL is read);
+        # - noexit: READY and END 0 at 1.5 s, then the child hangs; the exit target 0.3 s (VenueTestExitLeftMs): D = 1.8;
+        # - late: READY at 1.5 s and a FILE stamped one tick past the end; S = 30 s, E = 3, 5 s: D = 1.5;
+        # - end (the control: its trailing read was already capped at the end, so it is GREEN before the fix too): READY at 1.5 s, silence, S = 30 s, E = 3, 4 s: D = E.
+        # RED on 5c5a210c (with the seam line only): stall, fail and noexit requested termination 2 s after D, late E - 1.5 s after it.
+        # each line carries its REAL write tick (a child started late on a loaded host writes them later, never stamped earlier than it wrote them), so D is taken from
+        # READY's own tick R (the kill log's last accepted tick): stall D = R + S, fail and late D = R, noexit D = R + 0.3 s
+        kids = {
+            "stall": self.fake(self.AT + "Till (At 1.5); Say READY; [Threading.Thread]::Sleep(30000)"),
+            "fail": self.fake(self.AT + "Till (At 1.5); Say READY; Say FAIL 'sharing violation'; [Threading.Thread]::Sleep(30000)"),
+            "noexit": self.fake(self.AT + "Till (At 1.5); Say READY; Say END 0; [Threading.Thread]::Sleep(30000)"),
+            "late": self.fake(self.AT + "Till (At 1.5); Say READY; Say FILE 'exe a.exe' ([long]$req.endTs + 1); [Threading.Thread]::Sleep(30000)"),
+        }
+        kids["end"] = kids["stall"]
+        # (branch, S, E, exit target ms)
+        cases = [("stall", 0.5, 25, 0), ("stall", 1, 25, 0), ("stall", 2, 25, 0), ("stall", 3, 25, 0), ("fail", 1, 25, 0), ("fail", 3, 25, 0), ("noexit", 30, 25, 300),
+                 ("late", 30, 3, 0), ("late", 30, 5, 0), ("end", 30, 3, 0), ("end", 30, 4, 0)]
+        rows_ps = ", ".join(f"@('{b}', {q(kids[b])}, {s}, {e}, {x})" for b, s, e, x in cases)
+        body = (
+            "$items = @(@{ label = 'packageZip'; name = 'example-pkg.zip'; path = 'unused'; sha = 'unused' })\n"
+            f"foreach ($case in @({rows_ps})) {{\n"
+            "  & (Get-Module VenueChain) { param($f, $x) $script:VenueTestArtifactHashChildPath = $f; $script:VenueTestExitLeftMs = $x; $script:VenueTestKillLogOn = $true\n"
+            "    $script:VenueTestKillLog = $null } $case[1] $case[4]\n"
+            "  $clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "  $r = & (Get-Module VenueChain) { param($c, $i, $s, $e) Invoke-VenueArtifactHashChild -Items $i -Clock $c -EndSec $e -StallSec $s -TimeoutSec 30 } $clock $items $case[2] $case[3]\n"
+            "  'TSWEEP ' + $case[0] + ' ' + $case[2] + ' ' + $case[3] + ' ' + " + self.KILL_AT + " + ' ERR=' + $r.error\n"
+            "}\n"
+            "& (Get-Module VenueChain) { $script:VenueTestExitLeftMs = 0; $script:VenueTestKillLogOn = $false }")
+        out = self.run_ps(body)
+        rows = re.findall(r"^TSWEEP (\w+) ([0-9.]+) ([0-9.]+) " + self.KILL_RE + r" ERR=(.*)$", out, re.M)
+        self.assertEqual(len(rows), len(cases), out)
+        bad = []
+        for branch, s, e, kill_at, stall_at, end_at, err in rows:
+            kill_at, stall_at, end_at = float(kill_at), float(stall_at), float(end_at)
+            ready_at = stall_at - float(s)
+            decided = {"stall": stall_at, "fail": ready_at, "noexit": ready_at + 0.3, "late": ready_at, "end": end_at}[branch]
+            if kill_at - decided > 0.5:
+                bad.append(("termination requested late", branch, s, e, round(kill_at - decided, 3), err))
+            if kill_at < decided - 0.05:
+                bad.append(("termination before the decision's instant", branch, s, e, kill_at, decided, err))
+        self.assertEqual(bad, [], out)
 
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
