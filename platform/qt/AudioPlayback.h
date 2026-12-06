@@ -38,6 +38,11 @@ public:
     void jumpToPos( int frame );
     void play( void );
     void stop( void );
+    /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (sol r12 key B2 on 087255fa): GUI thread. Publishes a stop to the sync session only (no
+     *  silence queued): every sync commit that checks after it, a late-open retry of a sync already past its first open included,
+     *  opens nothing. Transport Stop calls it BEFORE the smoke end's barrier, so a retry the barrier waits out cannot open new PCM
+     *  after Play was unchecked; stop() later invalidates again and queues the silence. */
+    void invalidateSyncSession( void ) { m_session.invalidate(); }
 
     // PLAYBACK-STARTUP-WAIT-PREWARM-1 Row A: the audio device is opened, held and handed its content on its own thread,
     // so the GUI thread never blocks on it (the first Play-present waited ~0.3-0.65 s on Bachelor). The policy is
@@ -118,6 +123,10 @@ private:
     void armHoldTimer( void );
     void storeReport( const StartReport &report );
     template <typename F> void post( F &&work );
+    // r13 (sol r12 key B1): the GUI's report-lock waits (playback_audio_start::tryLockBy / readBy on one steady deadline)
+    static std::chrono::steady_clock::time_point reportDeadline( void );
+    bool lockReportBy( std::chrono::steady_clock::time_point deadline ) const;
+    template <typename Read> bool readReportBy( std::chrono::steady_clock::time_point deadline, Read &&read ) const;
 
     uint8_t *m_pMlvAudioData;
     uint64_t m_mlvAudioSize;

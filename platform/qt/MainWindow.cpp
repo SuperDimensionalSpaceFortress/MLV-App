@@ -34849,6 +34849,10 @@ void MainWindow::on_actionPlay_toggled(bool checked)
         m_playbackDisplayRequiredActive = false;
         // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1 Row K: a kick still held ends with its Play
         endPlaybackGpuClockKick( "play_stop" );
+        // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (sol r12 key B2 on 087255fa): the stop fences the audio sync session BEFORE the smoke end's
+        // barrier waits out a committed sync: a late-open retry it waits for is stale and opens no new PCM after Play was unchecked
+        // (Stop and the clip end both reach here first; on_actionPlay_triggered's stop() later queues the silence)
+        if( m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();
         finishPlaybackSmokeTelemetry( "play-stop" );
         m_conformDropDebtFrames = 0.0;   // r30 (Dot D1): a stop clears it only after the conform line printed it (carried_debt)
         // CPU-SCOPE-LIVE-HEAP-CORRUPTION-1 F2: selectDebayerAlgorithm and applyEffectiveDualIsoPlaybackSettings

@@ -577,7 +577,7 @@ bool AudioPlayback::finalSyncOutcomes( const std::vector<quint64> &tickets,
     return playback_audio_start::finalOutcomeSnapshot( m_syncFinish, deadline,
         [this]( std::chrono::steady_clock::time_point d )
         {   // r12 (sol pass 27 A1/A2): a steady poll of non-timed tries against the one deadline, never a relative wait that starts late
-            return playback_audio_start::tryLockBy( d, [this]() { return m_reportMutex.tryLock(); },
+            return playback_audio_start::tryLockBy( d, [this]() { return m_reportMutex.tryLock(); }, [this]() { m_reportMutex.unlock(); },
                                                     playback_audio_start::steadyNow, playback_audio_start::yieldPause );
         },
         [this]() { m_reportMutex.unlock(); },
@@ -589,30 +589,54 @@ bool AudioPlayback::finalSyncOutcomes( const std::vector<quint64> &tickets,
         []() { return std::chrono::steady_clock::now(); } );   // r11 fix iteration 2 (pass 26 A1): a lock past the deadline reads nothing
 }
 
+//r13 (sol r12 key B1 on 087255fa): the GUI's report-lock waits are steady polls of non-timed tries against ONE kReportWaitMs
+//deadline (playback_audio_start::tryLockBy / readBy), never QMutex::tryLock( ms ), whose fast path returns a lock freed after
+//its bound to a thread resumed late. A read is kept only when it ended inside the deadline.
+std::chrono::steady_clock::time_point AudioPlayback::reportDeadline()
+{
+    return playback_audio_start::steadyNow() + std::chrono::milliseconds( kReportWaitMs );
+}
+
+bool AudioPlayback::lockReportBy( std::chrono::steady_clock::time_point deadline ) const
+{
+    return playback_audio_start::tryLockBy( deadline, [this]() { return m_reportMutex.tryLock(); }, [this]() { m_reportMutex.unlock(); },
+                                            playback_audio_start::steadyNow, playback_audio_start::yieldPause );
+}
+
+template <typename Read>
+bool AudioPlayback::readReportBy( std::chrono::steady_clock::time_point deadline, Read &&read ) const
+{
+    return playback_audio_start::readBy( deadline, [this]() { return m_reportMutex.tryLock(); }, [this]() { m_reportMutex.unlock(); },
+                                         read, playback_audio_start::steadyNow, playback_audio_start::yieldPause );
+}
+
 //r5 (adversary pass 12 A1 on 0608c720): the GUI never waits longer than kReportWaitMs on a report mutex a descheduled audio
-//worker may hold (inside a commit): an outcome it could not read is Pending (the ticket stays awaited, reported unsettled)
+//worker may hold (inside a commit): an outcome it could not read is Pending (the ticket stays awaited, reported unsettled).
+//r13 (B1): an outcome read past the deadline is Pending too (never settled late)
 playback_audio_start::SyncOutcomeLog::Outcome AudioPlayback::syncOutcome( quint64 ticket ) const
 {
-    if( !m_reportMutex.tryLock( kReportWaitMs ) ) return playback_audio_start::SyncOutcomeLog::Outcome::Pending;
-    const playback_audio_start::SyncOutcomeLog::Outcome outcome = m_syncOutcomes.outcome( ticket );
-    m_reportMutex.unlock();
+    playback_audio_start::SyncOutcomeLog::Outcome outcome = playback_audio_start::SyncOutcomeLog::Outcome::Pending;
+    if( !readReportBy( reportDeadline(), [&]() { outcome = m_syncOutcomes.outcome( ticket ); } ) )
+        return playback_audio_start::SyncOutcomeLog::Outcome::Pending;
     return outcome;
 }
 
 //r7 (adversary pass 16 A2 on 80f4a523): GUI thread. Never waits longer than kReportWaitMs; a release it could not apply is kept
-//and applied by the next one that can (a late release only keeps an outcome longer)
+//and applied by the next one that can (a late release only keeps an outcome longer). r13 (B1): a steady poll; a lock past the
+//deadline is let go and the release kept
 void AudioPlayback::releaseSyncOutcome( quint64 ticket )
 {
-    m_deferredReleases.release( m_syncOutcomes, ticket, [this]() { return m_reportMutex.tryLock( kReportWaitMs ); },
+    const std::chrono::steady_clock::time_point deadline = reportDeadline();
+    m_deferredReleases.release( m_syncOutcomes, ticket, [this, deadline]() { return lockReportBy( deadline ); },
                                 [this]() { m_reportMutex.unlock(); } );
 }
 
-//r5 (pass 12 A1 sibling): read at every tick and present: bounded like syncOutcome; unread is no landed sync (no clock this check)
+//r5 (pass 12 A1 sibling): read at every tick and present: bounded like syncOutcome; unread is no landed sync (no clock this check).
+//r13 (B1): a read past the deadline is unread
 AudioPlayback::LandedSync AudioPlayback::landedSync() const
 {
-    if( !m_reportMutex.tryLock( kReportWaitMs ) ) return LandedSync();
-    const LandedSync landed = m_landedSync;
-    m_reportMutex.unlock();
+    LandedSync landed;
+    if( !readReportBy( reportDeadline(), [&]() { landed = m_landedSync; } ) ) return LandedSync();
     return landed;
 }
 
@@ -661,8 +685,9 @@ void AudioPlayback::noteLegacyStart( int syncFrame, int displayFrame )
     if( m_mlvFrameRate > 0.0 )
         report.avOffsetEstMs = ( syncFrame - displayFrame ) * 1000.0 / m_mlvFrameRate;
     report.epoch = m_report.epoch();   // r9 (pass 20 A1): this Play's (the GUI thread cleared it at the Play)
-    // r7 (adversary pass 16 A2 on 80f4a523): the GUI thread waits at most kReportWaitMs (the report is a diagnostic)
-    if( !m_reportMutex.tryLock( kReportWaitMs ) ) return;
+    // r7 (adversary pass 16 A2 on 80f4a523): the GUI thread waits at most kReportWaitMs (the report is a diagnostic).
+    // r13 (B1): a steady poll; a lock past the deadline stores nothing
+    if( !lockReportBy( reportDeadline() ) ) return;
     m_report.store( report );
     m_reportMutex.unlock();
 }
@@ -680,11 +705,11 @@ void AudioPlayback::clearStartReport()
     m_report.requestClear();
 }
 
-//r7 (adversary pass 16 A2 on 80f4a523): GUI thread (the smoke summary): waits at most kReportWaitMs; unread is an invalid report
+//r7 (adversary pass 16 A2 on 80f4a523): GUI thread (the smoke summary): waits at most kReportWaitMs; unread is an invalid report.
+//r13 (B1): a read past the deadline is unread
 AudioPlayback::StartReport AudioPlayback::startReport() const
 {
-    if( !m_reportMutex.tryLock( kReportWaitMs ) ) return StartReport();
-    const StartReport report = m_report.read();
-    m_reportMutex.unlock();
+    StartReport report;
+    if( !readReportBy( reportDeadline(), [&]() { report = m_report.read(); } ) ) return StartReport();
     return report;
 }

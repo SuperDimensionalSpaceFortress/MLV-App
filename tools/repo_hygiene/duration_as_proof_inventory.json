@@ -4016,6 +4016,16 @@
     },
     {
       "path": "tests/console/test_playback_audio_start_policy.cpp",
+      "anchor": "ASSERT_EQ ( offsetMs <= 0 ? 1 : 0 , locks ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 test R11P26A1 (sol r12 key B3, fake clock, no sleep): a snapshot whose clock is already past its one deadline takes no gate hold and so tries no report lock. A test assertion over synthetic offsets; it proves no stage ran.",
+      "lines": [
+        659
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_policy.cpp",
       "anchor": "ASSERT_EQ ( lockMs <= 0 ? 1 : 0 , reads ) ;",
       "class": "not_run_proof_structural",
       "clock": "other",

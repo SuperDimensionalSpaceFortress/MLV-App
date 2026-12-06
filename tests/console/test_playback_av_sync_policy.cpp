@@ -1783,10 +1783,13 @@ TEST( PlaybackAvSyncPolicy, R5P12A1_ATimedOutBarrierLeavesTheAwaitedResyncsUnset
     AV_CHECK( barrier.contains( QStringLiteral( "return playback_audio_start::finalOutcomeSnapshot( m_syncFinish, deadline," ) ),
               "the barrier's result is returned" );
     const QString outcome = bodyBetween( audio, QStringLiteral( "AudioPlayback::syncOutcome( quint64 ticket ) const" ), QStringLiteral( "\n}\n" ) );
-    AV_CHECK( outcome.contains( QStringLiteral( "if( !m_reportMutex.tryLock( kReportWaitMs ) ) return playback_audio_start::SyncOutcomeLog::Outcome::Pending;" ) ),
+    // r13 (sol r12 key B1): a steady readBy poll on one kReportWaitMs deadline; a read past it is unread
+    AV_CHECK( outcome.contains( QStringLiteral( "if( !readReportBy( reportDeadline(), [&]() { outcome = m_syncOutcomes.outcome( ticket ); } ) )" ) )
+              && outcome.contains( QStringLiteral( "return playback_audio_start::SyncOutcomeLog::Outcome::Pending;" ) ),
               "a bounded outcome read" );
     const QString landed = bodyBetween( audio, QStringLiteral( "AudioPlayback::LandedSync AudioPlayback::landedSync() const" ), QStringLiteral( "\n}\n" ) );
-    AV_CHECK( landed.contains( QStringLiteral( "if( !m_reportMutex.tryLock( kReportWaitMs ) ) return LandedSync();" ) ), "a bounded landed-sync read" );
+    AV_CHECK( landed.contains( QStringLiteral( "if( !readReportBy( reportDeadline(), [&]() { landed = m_landedSync; } ) ) return LandedSync();" ) ),
+              "a bounded landed-sync read" );
     const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
     AV_CHECK( source.contains( QStringLiteral( "|| m_pAudioPlayback->finalSyncOutcomes( m_avSyncResyncAwaitTickets, &avSyncFinalOutcomes );" ) ),
               "the barrier's result is kept" );

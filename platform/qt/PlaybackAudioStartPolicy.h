@@ -454,18 +454,42 @@ private:
  *  (or 5 ms) wait to about a minute. A1: a relative wait (QMutex::tryLock(ms)) computed before a deschedule started late and then ran
  *  its whole span past the deadline. Here every try is non-blocking and the first one is immediate; after a failed try the steady
  *  clock is read, and once it has reached \a deadline no further try is made, so the wait ends at most one \a pause and one try after
- *  the deadline whatever the wall clock does. \a pause runs between tries (a yield in production: no timed sleep). A lock taken late
- *  (descheduled between the sample and the try) is still returned true: a caller that must not read late re-checks its clock while
- *  holding the lock (finalOutcomeSnapshot). */
-template <typename TryLock, typename Now, typename Pause>
-inline bool tryLockBy( std::chrono::steady_clock::time_point deadline, TryLock &&tryLock, Now &&now, Pause &&pause )
+ *  the deadline whatever the wall clock does. \a pause runs between tries (a yield in production: no timed sleep).
+ *  r13 (sol r12 key B3 on 087255fa): no admission after the deadline. The steady clock is read BEFORE every try (the first one
+ *  included): once it is past \a deadline no try is made, so a GUI resumed past the deadline (before its first try, or after a
+ *  pause) takes nothing. A try that succeeds is followed by another read: a lock taken past the deadline (the thread descheduled
+ *  between that check and the try) is let go at once through \a unlock, before the caller does any work under it, and false is
+ *  returned. True therefore means the lock was held at a clock read at or before \a deadline. A failed try is followed by one
+ *  \a pause and the next check, so the poll ends at most one pause (and one failed try) past the deadline. */
+template <typename TryLock, typename Unlock, typename Now, typename Pause>
+inline bool tryLockBy( std::chrono::steady_clock::time_point deadline, TryLock &&tryLock, Unlock &&unlock, Now &&now, Pause &&pause )
 {
     for( ;; )
     {
-        if( tryLock() ) return true;
-        if( !( now() < deadline ) ) return false;
+        if( now() > deadline ) return false;   // r13 B3: no try once the deadline has passed
+        if( tryLock() )
+        {
+            if( !( now() > deadline ) ) return true;
+            unlock();   // r13 B3: taken late: let go before any work under it
+            return false;
+        }
         pause();
     }
+}
+
+/*! r13 (sol r12 key B1 on 087255fa): a bounded read under a lock: \a read runs only under a lock tryLockBy took inside \a deadline,
+ *  and the steady clock is read again after it, the lock still held. True exactly when the read itself ended at or before the
+ *  deadline; otherwise the caller discards what was read (an outcome read late is Pending, a report read late is invalid). The lock
+ *  is released either way. */
+template <typename TryLock, typename Unlock, typename Read, typename Now, typename Pause>
+inline bool readBy( std::chrono::steady_clock::time_point deadline, TryLock &&tryLock, Unlock &&unlock, Read &&read, Now &&now,
+                    Pause &&pause )
+{
+    if( !tryLockBy( deadline, tryLock, unlock, now, pause ) ) return false;
+    read();
+    const bool timely = !( now() > deadline );
+    unlock();
+    return timely;
 }
 
 inline std::chrono::steady_clock::time_point steadyNow() { return std::chrono::steady_clock::now(); }
@@ -494,18 +518,21 @@ public:
     /*! Waits at most \a ms (steady, r12 tryLockBy); false when a committed sync was still unfinished then. */
     bool wait( int ms )
     {
-        if( !tryLockBy( steadyNow() + std::chrono::milliseconds( ms ), [this]() { return m_mutex.try_lock(); }, steadyNow, yieldPause ) )
+        if( !tryLockBy( steadyNow() + std::chrono::milliseconds( ms ), [this]() { return m_mutex.try_lock(); },
+                        [this]() { m_mutex.unlock(); }, steadyNow, yieldPause ) )
             return false;
         m_mutex.unlock();
         return true;
     }
     /*! r11 fix iteration 1 (sol pass 25 A2): any thread but the audio one. Holds the gate until \a deadline at most (false: a
      *  committed sync was still unfinished then); while held, a sync that commits blocks in enter() before its gate opens.
-     *  r12 (sol pass 27 A2): polled against \a deadline on the steady \a now (tryLockBy), never a timed lock. */
+     *  r12 (sol pass 27 A2): polled against \a deadline on the steady \a now (tryLockBy), never a timed lock. r13 (sol r12 key B3):
+     *  no hold is taken once \a deadline is reached, and a hold taken past it is let go at once, so an expired snapshot never
+     *  delays a commit. */
     template <typename Now>
     bool holdBy( std::chrono::steady_clock::time_point deadline, Now &&now )
     {
-        return tryLockBy( deadline, [this]() { return m_mutex.try_lock(); }, now, yieldPause );
+        return tryLockBy( deadline, [this]() { return m_mutex.try_lock(); }, [this]() { m_mutex.unlock(); }, now, yieldPause );
     }
     void release() { m_mutex.unlock(); }
 
@@ -561,7 +588,7 @@ public:
     {
         ++m_generation;
         if( tryLockBy( steadyNow() + std::chrono::milliseconds( kInvalidateWaitMs ), [this]() { return m_mutex.try_lock(); },
-                       steadyNow, yieldPause ) )
+                       [this]() { m_mutex.unlock(); }, steadyNow, yieldPause ) )
             m_mutex.unlock();
     }
     bool isCurrent( std::uint64_t stamp ) const { return stamp == m_generation.load(); }
@@ -573,7 +600,7 @@ public:
     bool barrier()
     {
         if( !tryLockBy( steadyNow() + std::chrono::milliseconds( kBarrierWaitMs ), [this]() { return m_mutex.try_lock(); },
-                        steadyNow, yieldPause ) )
+                        [this]() { m_mutex.unlock(); }, steadyNow, yieldPause ) )
             return false;   // r12 (sol pass 27 A2 sibling): a steady poll, never a timed lock
         m_mutex.unlock();
         return true;
