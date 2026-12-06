@@ -9,16 +9,58 @@
 # WHAT IT DOES, in order:
 #   1. Memory pre-flight: free physical >= 6 GB AND free commit >= 8 GB. Polls every 30 s up to a
 #      bounded deadline (default 20 min), then prints  BUILD_MEM_REFUSED ...  and exits 3.
-#   2. One host-global build slot: a lock file (default C:\mlvtmp\locks\build-slot.lock) created with
-#      CreateNew, recording owner pid + start time + expiry (default 90 min). A lock is reclaimed when
-#      its owner pid is dead (pid + start time must both match, so a reused pid does not hold it), or
-#      when it has expired. A slot still held at the deadline prints  BUILD_SLOT_BUSY ...  and exits 3.
-#      The slot is held ONLY around the build command, is released in finally, and must never be held
+#   2. N host-global build slots (BUILD-SLOT-SCALE-TO-HOST-1, owner order 2026-12-03: one slot serialised every product compile
+#      on a 32-thread, ~94 GB host). Slot k (k = 1..N) is the lock file <LockPath stem>-<k><LockPath extension> in the -LockPath
+#      directory (default C:\mlvtmp\locks\build-slot-1.lock .. build-slot-8.lock), created with CreateNew, recording owner pid +
+#      start time + expiry (default 90 min). A build takes the FIRST free slot k <= N and releases it in finally.
+#        N = max(1, min(floor(logical processors / 8), floor(free physical GB at admission / per-build memory floor))), at most 8,
+#      the per-build memory floor being -MinFreePhysGB (6 GB). It is taken from each admission sample, so every admitted build
+#      still finds its own floor of free memory (the memory pre-flight above runs for every build, unchanged). An explicit
+#      -BuildSlots N (Options.BuildSlots), else env MLV_BUILD_SLOTS, replaces the computed N; only a whole number 1..8 counts:
+#      anything else (blank is "not given") prints one BUILD_SLOTS_OVERRIDE_REFUSED line on stderr and FAILS CLOSED to the
+#      computed N (a refused parameter never falls through to the environment). An override never goes past the memory bound,
+#      floor(free GB / floor) (slotBasis=override-memory-capped), so each of its builds keeps its own floor. The N in force and its
+#      basis are on the "admitted" line (slots=<N> slotBasis=computed|override|override-memory-capped slotIndex=<k>|none).
+#      Every slot file 1..8 is looked at under the one slot mutex, not only 1..N: a slot above this guard's N held by a guard that
+#      computed a larger N counts as in use. Each slot record carries the N its holder divided its jobs by ("slots"), and a guard
+#      is admitted only while the slots in use stay below the SMALLEST N among itself and every live holder that recorded one
+#      (a build at N = 1 took the whole share, so nobody joins it); a holder whose N is UNKNOWN limits the count to 1 (fail closed):
+#      a numbered slot whose record cannot be read or whose slots field is missing or not a whole number 1..8 (r4, sol B1), and the
+#      legacy lock below.
+#      HEAVY SLOT FIRST: the machine heavy slot below is taken before the build slot. The guard strips every INHERITED HEAVY_SLOT_*
+#      variable from the heavy-slot it starts and gives it HEAVY_SLOT_COUNT = the CANONICAL count (r2), read fresh from the registry
+#      (Machine scope first, then User scope; a whole number 1..16; anything else, a failed read, or absent is 1, fail closed), never
+#      from its own environment. While a build holds the heavy slot (or an ancestor does), N is capped at that count
+#      (slotBasis=heavy-slot-count:<n>:<machine|user|none|machine-invalid|...>+<computed|override|override-memory-capped>), with the
+#      memory and processor bounds above as the other caps: no more guarded builds than the count can run at once, and dividing the
+#      share by more would only shrink the ones that run. -PrintJobs answers the same way when a heavy-slot shim resolves. On the
+#      fail-open path (no usable heavy-slot) the count does not apply. Raising the count is the owner's registry setting, never made here.
+#      Only a CANONICAL holder counts (r3, adversary bc7014fd-A1): a lease whose holder named a slot owner, or an inherited
+#      HEAVY_SLOT_HELD whose held record proves one slot of the canonical set. A bogus or foreign inherited value, and a lease heavy-slot
+#      admitted without its slot (owner=none), hold nothing: the computed N and its per-build share apply, never N = 1 with 16 jobs.
+#      A build that asked heavy-slot for --class exclusive-short holds EVERY slot of the canonical set (installed heavy-slot.ps1:598,
+#      :278-286), so one build runs: N = 1 and the single-build job count (r4, fable B1; slotBasis=heavy-slot-whole:<count>:<scope>+...).
+#      Each build keeps the 2-job minimum, so N's memory bound divides by max(-MinFreePhysGB, 2 x the per-job GB), not the floor alone
+#      (r4, fable B2): N x 2 jobs x per-job GB stays inside the free sample, and the override's memory cap uses the same divisor.
+#      A lock is reclaimed (per slot) when its owner pid is dead (pid + start time must both match, so a reused pid does not hold
+#      it), or when it has expired. No slot freed by the deadline prints  BUILD_SLOT_BUSY ... heldBy=[slot<k> ...; ...]  and
+#      exits 3. A slot is held ONLY around the build command, is released in finally, and must never be held
 #      across a venue leg (Bachelor / Ultra-Magnus jobs are not gated by this script).
+#      LEGACY LOCK (an older guard still running in another worktree holds -LockPath itself, build-slot.lock): it is read under the
+#      same mutex the older guard creates it under, with the same stale rules, and while it is held and unexpired it counts as one
+#      slot in use AND limits the count to 1 (heldBy names it legacy; r4, sol B1): an older guard's record has no N and it may have taken
+#      the whole host share (-j16), so a divided-share build waits for it instead of joining it (21 jobs against a 16-job budget).
+#      This guard never writes it, and reclaims it only when it is stale, as an older guard would. An older guard does not see
+#      build-slot-<k>.lock, so while one is still in use it can run beside the N slots (one build more than N at most, each still
+#      behind its own memory floor); that ends once every worktree carries this guard.
 #   3. Job count (BUILD-GUARD-JOBS-SCALE-TO-HOST-1): scaled to the host, min(logical processors, floor(free physical GB / 2.5)),
 #      clamped to [2, 16] (the old fixed -j4 came from a much smaller host); halved (never below 2) when another live cc1plus or
 #      mingw32-make process exists on this host. The inputs and the binding one are on the "admitted" log line. See
 #      Get-BuildGuardJobChoice for the per-job budget's source. Peers are identified by pid + start time (reported as pid@startUtc).
+#      With N > 1 slots the host share is divided by N (never by the slots in use, which would let the first build keep the whole
+#      host while N - 1 more join): threads floor(procs / N), memory floor(free GB / N / 2.5), cap max(2, floor(16 / N)), so N
+#      concurrent builds stay inside one build's budget. The peer halving then does not apply again (the division already counts
+#      the other slots); at N = 1 everything is as before, the halving included. -PrintJobs computes N the same way, takes no slot.
 #   4. -ExemptReason "<text>" (or env MLV_BUILD_GUARD_EXEMPT) skips ONLY the memory floor, for a hub
 #      ruling, mirroring HOST_COMMIT_EXEMPT. The reason is written to stderr and appended to the
 #      exemption log. The slot and the job count still apply. An empty, whitespace or false-y value
@@ -132,8 +174,9 @@
 #   Lane FULL-SUITE runs take the same slot by hand, no new runner: from the lane worktree,
 #      $env:HEAVY_SLOT_EXPECT_SHA256 = '<pin below>'; $env:HEAVY_SLOT_EXPECT_KEEPER = '1'
 #      heavy-slot.cmd run --class shared --label mlv:<lane>:pytest --eta 45m --wait 60m --exit-file <fresh> -- py -3 -m pytest <args>
-#   with HEAVY_SLOT_NAME, HEAVY_SLOT_COUNT, HEAVY_SLOT_DIR and HEAVY_SLOT_KEEPER_OWNER unset (the guard removes them from
-#   its own heavy-slot call: they select other slots or more of them, r5b adversary A1), and judge 75-77 by the same marker rule (matched = REQUEUE, unmatched = COULD-NOT-CHECK); every other
+#   with HEAVY_SLOT_NAME, HEAVY_SLOT_DIR and HEAVY_SLOT_KEEPER_OWNER unset and HEAVY_SLOT_COUNT unset or the canonical registry count
+#   (the guard removes the inherited ones from its own heavy-slot call, as they select other slots or more of them, r5b adversary A1,
+#   and sets the count from the registry, r2), and judge 75-77 by the same marker rule (matched = REQUEUE, unmatched = COULD-NOT-CHECK); every other
 #   code is pytest's own. The hub's fast-suites-for-diff.ps1 -Run wraps each selector the same way. Never
 #   wrap an Invoke-Lane lane, a venue leg or a scheduled beat.
 #
@@ -217,6 +260,9 @@ param(
     [double]$HeavySlotEtaMinutes = 20,
     [double]$HeavySlotWaitMinutes = 60,
     [object]$HeavySlotClass = 'shared',   # r15 pass 17 A2: [string] would bind @('exclusive-short') to its text before any check; Invoke-BuildGuard judges the type
+    # BUILD-SLOT-SCALE-TO-HOST-1: an explicit build slot count, judged by Resolve-BuildGuardSlotOverride ([string], so '2.5' or 'abc'
+    # reaches the check and fails closed instead of failing to bind). Blank = not given (env MLV_BUILD_SLOTS, else computed).
+    [string]$BuildSlots = '',
     [string]$Command = ''
 )
 
@@ -240,6 +286,7 @@ $script:BuildGuardDefaults = @{
     HeavySlotWaitMinutes = 60
     HeavySlotDeadlineUtc = ''
     HeavySlotClass       = 'shared'
+    BuildSlots           = ''
 }
 $script:BuildGuardCimTimeoutSec = 30
 $script:HeavySlotInstallCmd = 'C:\ProgramData\HeavySlot\bin\heavy-slot.cmd'
@@ -579,7 +626,7 @@ function Resolve-BuildGuardActualProcessors {
     # not be read, which fails closed to the old default of 4 (or fewer, when the environment's count is lower).
     param([int]$EnvironmentCount, $OsCount)
     $n = [math]::Max(1, $EnvironmentCount)
-    if ($null -eq $OsCount -or [int]$OsCount -le 0) { return [int][math]::Min($n, [int]$script:BuildGuardUnknownMemoryJobs) }
+    if ($null -eq $OsCount -or [int]$OsCount -le 0) { return [int][math]::Min($n, 4) }
     return [int][math]::Min($n, [int]$OsCount)
 }
 
@@ -616,10 +663,10 @@ function Resolve-BuildGuardJobInputs {
         $given = [int]$Options['HostLogicalProcessors']
         if ($given -gt 0) { $procs = if ($seam) { $given } else { [math]::Min($given, $ActualProcessors) } }
     }
-    $perJob = [double]$script:BuildGuardPerJobGB
+    $perJob = 2.5
     if ($Options.ContainsKey('PerJobPeakGB') -and $null -ne $Options['PerJobPeakGB']) {
         $given = [double]$Options['PerJobPeakGB']
-        if ($given -gt 0) { $perJob = if ($seam) { $given } else { [math]::Max($given, $script:BuildGuardPerJobGB) } }
+        if ($given -gt 0) { $perJob = if ($seam) { $given } else { [math]::Max($given, 2.5) } }
     }
     return @{ Procs = [int]$procs; PerJobGB = [double]$perJob }
 }
@@ -635,42 +682,119 @@ function Resolve-BuildGuardJobInputs {
 # CAP 16: this host has 16 physical cores (32 SMT threads, which add far less than 2x for compiler work), and a build at the cap still leaves
 # the other half of the threads to the lanes that run tests and agents on the same machine.
 # A caller's -RequestedJobs still only LOWERS the result (see Invoke-BuildGuard); the memory floor, both slots and -ExemptReason are untouched.
-$script:BuildGuardPerJobGB = 2.5
-$script:BuildGuardJobsCap = 16
-$script:BuildGuardJobsMin = 2
-# Free memory the caller could not give (a standalone Get-BuildGuardJobs call): the old fixed default.
-$script:BuildGuardUnknownMemoryJobs = 4
+# LIMITS ARE LITERALS (BUILD-SLOT-SCALE-TO-HOST-1 r3, adversary bc7014fd-A2): per-job 2.5 GB, cap 16, minimum 2, and 4 jobs (or processors)
+# when a figure is unknown (the old fixed default) are written as literals where they are used, never script variables: in Library mode
+# a caller that froze such a variable (ReadOnly) before dot-sourcing kept its own value, because the guard's assignment failed
+# nonterminating. The same holds for the slot limits below. The same rule as the one-week heavy-slot cap (adversary c0a8936e-A1).
 
 function Get-BuildGuardJobChoice {
     # A pure function of (logical processors, free physical GB, another compiler live, per-job GB, cap): no host read, no I/O.
     # $FreePhysGB = $null means "unknown" and bounds the count at the old default of 4. Returns Jobs, Bound (threads | memory | cap | min)
     # and the inputs, so a receipt shows why.
-    param([int]$LogicalProcessors, $FreePhysGB, [bool]$PeersLive, [double]$PerJobGB = 2.5, [int]$Cap = 16)
+    # BUILD-SLOT-SCALE-TO-HOST-1: $Slots = N build slots. N > 1 divides the host share by N (threads, free memory and the cap; see header
+    # item 3) and the peer halving does not apply again. N <= 1 is the single-build count, unchanged.
+    param([int]$LogicalProcessors, $FreePhysGB, [bool]$PeersLive, [double]$PerJobGB = 2.5, [int]$Cap = 16, [int]$Slots = 1)
     $ErrorActionPreference = 'Stop'
-    $min = $script:BuildGuardJobsMin
-    if (-not ($PerJobGB -gt 0)) { $PerJobGB = $script:BuildGuardPerJobGB }
+    $min = 2
+    if (-not ($PerJobGB -gt 0)) { $PerJobGB = 2.5 }
+    $share = [math]::Max(1, $Slots)
+    if ($share -gt 1) { $Cap = [int][math]::Floor($Cap / $share) }
     if ($Cap -lt $min) { $Cap = $min }
-    $procs = [math]::Max(1, $LogicalProcessors)
+    $hostProcs = [math]::Max(1, $LogicalProcessors)
+    $procs = if ($share -gt 1) { [int][math]::Max(1, [math]::Floor($hostProcs / $share)) } else { $hostProcs }
     if ($null -eq $FreePhysGB) {
-        $memJobs = [int]$script:BuildGuardUnknownMemoryJobs
+        $memJobs = 4
     } else {
         $free = [double]$FreePhysGB
         if ([double]::IsNaN($free) -or $free -lt 0) { $free = 0.0 }
-        $memJobs = [int][math]::Min([double]([int]::MaxValue), [math]::Floor($free / $PerJobGB))
+        $memJobs = [int][math]::Min([double]([int]::MaxValue), [math]::Floor($free / $share / $PerJobGB))
     }
     $jobs = [math]::Min($procs, $memJobs)
     $bound = if ($procs -le $memJobs) { 'threads' } else { 'memory' }
     if ($jobs -gt $Cap) { $jobs = $Cap; $bound = 'cap' }
     if ($jobs -lt $min) { $jobs = $min; $bound = 'min' }
-    if ($PeersLive) {
+    if ($PeersLive -and $share -le 1) {
         $jobs = [int][math]::Floor($jobs / 2)
         if ($jobs -lt $min) { $jobs = $min; $bound = 'min' }
     }
-    return @{ Jobs = [int]$jobs; Bound = $bound; Procs = $procs; PerJobGB = $PerJobGB; Cap = $Cap; PeersLive = $PeersLive }
+    return @{ Jobs = [int]$jobs; Bound = $bound; Procs = $hostProcs; ShareProcs = $procs; PerJobGB = $PerJobGB; Cap = $Cap; PeersLive = $PeersLive; Slots = $share }
 }
 
-function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
-    # Scaled to the host (see Get-BuildGuardJobChoice); halved when another live cc1plus / mingw32-make exists. Peers are pid@startUtc.
+# BUILD-SLOT-SCALE-TO-HOST-1: N build slots (header item 2). 8 logical processors per slot, at most 8 slots (the override's range too).
+# Both are literals where they are used (r3, adversary bc7014fd-A2; see LIMITS ARE LITERALS above): 8 per slot, 1..8 slots.
+
+function Resolve-BuildGuardSlotCount {
+    # Pure. N = max(1, min(floor(procs / 8), floor(free GB / per-build floor))), at most 8. Unknown free memory ($FreePhysGB = $null)
+    # gives one slot (fail closed); a floor that is not positive (a caller turned the floor off) leaves only the processor bound.
+    param([int]$LogicalProcessors, $FreePhysGB, [double]$FloorGB)
+    $byProcs = [int][math]::Floor([math]::Max(0, $LogicalProcessors) / 8)
+    if ($null -eq $FreePhysGB) {
+        $byMem = 1
+    } elseif (-not ($FloorGB -gt 0)) {
+        $byMem = 8
+    } else {
+        $free = [double]$FreePhysGB
+        if ([double]::IsNaN($free) -or $free -lt 0) { $free = 0.0 }
+        $byMem = [int][math]::Min(8.0, [math]::Floor($free / $FloorGB))
+    }
+    $n = [math]::Min($byProcs, $byMem)
+    if ($n -lt 1) { $n = 1 }
+    if ($n -gt 8) { $n = 8 }
+    return @{ Slots = [int]$n; ByProcs = $byProcs; ByMemory = $byMem }
+}
+
+function Resolve-BuildGuardSlotOverride {
+    # Pure. The explicit slot count: the parameter (Options.BuildSlots) when it is not blank, else the environment value. Only a whole
+    # number of ASCII digits in 1..8 counts. Anything else returns Slots = 0 (use the computed N) and the one typed line to print; a
+    # refused parameter never falls through to the environment (fail closed means the computed N, not another source).
+    param($ParamValue, $EnvValue)
+    $source = ''
+    $raw = ''
+    if ($null -ne $ParamValue -and ([string]$ParamValue).Trim()) { $source = 'param'; $raw = [string]$ParamValue }
+    elseif ($null -ne $EnvValue -and ([string]$EnvValue).Trim()) { $source = 'env'; $raw = [string]$EnvValue }
+    if (-not $source) { return @{ Slots = 0; Source = ''; Refused = '' } }
+    $text = $raw.Trim()
+    $why = ''
+    if ($text -notmatch '^[0-9]{1,9}$') { $why = 'not-a-whole-number' }
+    elseif ([int]$text -lt 1 -or [int]$text -gt 8) { $why = 'out-of-range' }
+    if ($why) {
+        $line = 'BUILD_SLOTS_OVERRIDE_REFUSED source={0} value={1} reason={2} range=1..8 using=computed utc={3}' -f $source, ($raw -replace '[\x00-\x1f]', '?'), $why, [DateTime]::UtcNow.ToString('o')
+        return @{ Slots = 0; Source = $source; Refused = $line }
+    }
+    return @{ Slots = [int]$text; Source = $source; Refused = '' }
+}
+
+function Get-BuildSlotPath([string]$LockPath, [int]$Index) {
+    # Slot k beside the (already resolved, full) legacy lock path: build-slot.lock -> build-slot-<k>.lock. [IO.Path] only, never a cmdlet.
+    $dir = [IO.Path]::GetDirectoryName($LockPath)
+    $name = '{0}-{1}{2}' -f [IO.Path]::GetFileNameWithoutExtension($LockPath), $Index, [IO.Path]::GetExtension($LockPath)
+    return [IO.Path]::Combine($dir, $name)
+}
+
+function Get-BuildGuardSlotFloorGB([hashtable]$Options) {
+    # r4 (fable B2): the per-build memory the slot count divides the free sample by: the larger of the memory floor and what one build costs at
+    # the 2-job minimum (2 x the per-job GB Resolve-BuildGuardJobInputs picks: the measured 2.5 outside the test seam, only ever raised there).
+    # A floor that is not a number reads as 0. Pure but for that one read of the seam switch.
+    $floor = 0.0
+    try { $floor = [double]$Options['MinFreePhysGB'] } catch { $floor = 0.0 }
+    if ([double]::IsNaN($floor)) { $floor = 0.0 }
+    $perJob = (Resolve-BuildGuardJobInputs -Options $Options -ActualProcessors 1).PerJobGB
+    return [math]::Max($floor, 2.0 * [double]$perJob)
+}
+
+function Get-BuildGuardSlotProcs([hashtable]$Options) {
+    # The processor count the slot count scales to, read like Get-BuildGuardJobs reads it: the test seam's count as given, else the host's
+    # (the lower of .NET's and the OS's). r2 adversary a0ef2b66-A3: outside the seam N is the HOST's count, never a tightened
+    # -HostLogicalProcessors: a lower count gave a smaller N and so a LARGER per-build share. The job count still reads the tightened
+    # count, so -HostLogicalProcessors only tightens jobs.
+    $seamGiven = (Test-BuildGuardJobSeam) -and [int]$Options['HostLogicalProcessors'] -gt 0
+    if (-not $seamGiven) { return Get-BuildGuardActualProcessors $Options }
+    return (Resolve-BuildGuardJobInputs -Options $Options -ActualProcessors ([Environment]::ProcessorCount)).Procs
+}
+
+function Get-BuildGuardProcessTable([hashtable]$Options) {
+    # The process table: the seam file (Options.ProcessTableFile) or Win32_Process bounded by the admission deadline. ONE probe site,
+    # shared by the peer census (Get-BuildGuardJobs) and the holder-ancestry proof (Test-BuildGuardDescendsFrom, r6 sol B3).
     # It runs while both slots are held: Stop-scoped, and a table that cannot be read is logged (r7, a34e2098-A1).
     $ErrorActionPreference = 'Stop'
     if ($Options.ProcessTableFile) {
@@ -696,6 +820,14 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
             if ($table.Count -eq 0) { Write-BuildGuardLog 'process table unreadable (Win32_Process returned nothing): no peers counted' }
         }
     }
+    return , $table
+}
+
+function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
+    # Scaled to the host (see Get-BuildGuardJobChoice); halved when another live cc1plus / mingw32-make exists. Peers are pid@startUtc.
+    # It runs while both slots are held: Stop-scoped, and a table that cannot be read is logged (r7, a34e2098-A1).
+    $ErrorActionPreference = 'Stop'
+    $table = Get-BuildGuardProcessTable $Options
     # This process and its ancestors are not peers (a guard launched from make must not downgrade itself).
     $ancestors = New-Object 'System.Collections.Generic.HashSet[int]'
     [void]$ancestors.Add($SelfPid)
@@ -720,7 +852,10 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
     # Free memory is the admission sample Invoke-BuildGuard just took; a caller that gave none leaves it unknown.
     $free = $null
     if ($Options.ContainsKey('JobsFreePhysGB') -and $null -ne $Options['JobsFreePhysGB']) { $free = [double]$Options['JobsFreePhysGB'] }
-    $c = Get-BuildGuardJobChoice -LogicalProcessors $procs -FreePhysGB $free -PeersLive ($peers.Count -gt 0) -PerJobGB $perJob -Cap $script:BuildGuardJobsCap
+    # The N build slots in force at admission (BUILD-SLOT-SCALE-TO-HOST-1); a caller that gave none is one slot, as before.
+    $slots = 1
+    if ($Options.ContainsKey('SlotCount') -and $null -ne $Options['SlotCount']) { $slots = [math]::Max(1, [int]$Options['SlotCount']) }
+    $c = Get-BuildGuardJobChoice -LogicalProcessors $procs -FreePhysGB $free -PeersLive ($peers.Count -gt 0) -PerJobGB $perJob -Cap 16 -Slots $slots
     $c.Reason = if ($peers.Count -gt 0) { 'peer-build' } else { 'default' }
     $c.Peers = @($peers)
     return $c
@@ -733,9 +868,195 @@ function Test-BuildGuardOwnerAlive([int]$OwnerPid, [long]$StartTicks) {
     return ([math]::Abs($actual - $StartTicks) -le [TimeSpan]::FromSeconds(2).Ticks)
 }
 
-function Invoke-BuildSlotAcquire([hashtable]$Options, [string]$Label, [int]$MutexWaitMs = 15000) {
+# r6 sol B4: the read of one slot file (stat, open, read, age) as ONE self-contained script made only of .NET calls. With an admission
+# deadline it runs in a runspace of its own and the caller waits at most what is left of the deadline (Read-BuildGuardLockFile): a read
+# that stalls (a slow UNC LockPath) can then no longer hold the local slot mutex and the machine heavy slot past the deadline. It only
+# READS: the stale-lock decision and the delete stay on the caller's thread, under the mutex, so a read that is abandoned can never
+# delete a slot a successor created after the mutex went back. $DelayMs is the test stall (MLV_BUILD_GUARD_TEST_SCAN_STALL, seam only).
+$script:BuildGuardScanRunspace = $null
+$script:BuildGuardLockReadSource = @'
+param($Path, $DelayMs)
+$r = @{ IsDir = $false; Exists = $true; Readable = $true; Text = ''; Age = 0.0 }
+if ($DelayMs -gt 0) { [Threading.Thread]::Sleep([int]$DelayMs) }
+if ([IO.Directory]::Exists($Path)) { $r.IsDir = $true; return $r }
+$fs = $null
+try { $fs = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete') }
+catch [IO.FileNotFoundException] { $r.Exists = $false; return $r }
+catch [IO.DirectoryNotFoundException] { $r.Exists = $false; return $r }
+catch { $r.Readable = $false }
+if ($fs) {
+    try { $sr = [IO.StreamReader]::new($fs, $true); $r.Text = [string]$sr.ReadToEnd() } catch { $r.Readable = $false } finally { $fs.Dispose() }
+}
+try { $r.Age = ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($Path)).TotalSeconds } catch { $r.Age = 0.0 }
+return $r
+'@
+
+function Get-BuildGuardScanStallMs([string]$Path) {
+    # Test seam only (MLV_BUILD_GUARD_TEST_SEAM=1): MLV_BUILD_GUARD_TEST_SCAN_STALL = "<file name>=<ms>;..." stalls the read of that file
+    # inside the read script, as a slow network share would. No other source: nothing outside the seam can slow a read.
+    if (-not (Test-BuildGuardJobSeam)) { return 0 }
+    $spec = [string][Environment]::GetEnvironmentVariable('MLV_BUILD_GUARD_TEST_SCAN_STALL')
+    $leaf = [IO.Path]::GetFileName($Path)
+    foreach ($part in ($spec -split ';')) {
+        $kv = $part -split '=', 2
+        $ms = 0
+        if ($kv.Count -eq 2 -and $kv[0].Trim() -ceq $leaf -and [int]::TryParse($kv[1].Trim(), [ref]$ms) -and $ms -gt 0) { return $ms }
+    }
+    return 0
+}
+
+function Resolve-BuildGuardScanBudgetMs {
+    # Pure. What is left of the admission deadline in whole milliseconds, rounded up: 0 once it has passed (the read must not start).
+    # $DeadlineUtc = $null is no deadline: $null is returned (an unbounded read, as before).
+    param($DeadlineUtc, [DateTime]$NowUtc)
+    if ($null -eq $DeadlineUtc) { return $null }
+    $left = ([DateTime]$DeadlineUtc - $NowUtc).TotalMilliseconds
+    if ([double]::IsNaN($left) -or $left -le 0) { return 0 }
+    return [int][math]::Min([math]::Ceiling($left), [double][int]::MaxValue)
+}
+
+function Read-BuildGuardLockFile([string]$Path, $DeadlineUtc) {
+    # @{ Status = 'ok' | 'timeout'; IsDir; Exists; Readable; Text; Age }. 'timeout': the deadline passed before or during the read. The
+    # worker is then abandoned (its runspace is dropped so the next read gets a fresh one) and nothing it does later is acted on.
+    $delayMs = Get-BuildGuardScanStallMs $Path
+    $budget = Resolve-BuildGuardScanBudgetMs -DeadlineUtc $DeadlineUtc -NowUtc ([DateTime]::UtcNow)
+    if ($null -eq $budget) {
+        $r = & ([scriptblock]::Create($script:BuildGuardLockReadSource)) $Path $delayMs
+        $r.Status = 'ok'
+        return $r
+    }
+    if ($budget -le 0) { return @{ Status = 'timeout' } }
+    try {
+        if ($null -eq $script:BuildGuardScanRunspace) {
+            $rs = [runspacefactory]::CreateRunspace()
+            $rs.Open()
+            $script:BuildGuardScanRunspace = $rs
+            # Opening it took time of its own: the wait is what is left NOW.
+            $budget = Resolve-BuildGuardScanBudgetMs -DeadlineUtc $DeadlineUtc -NowUtc ([DateTime]::UtcNow)
+            if ($budget -le 0) { return @{ Status = 'timeout' } }
+        }
+        $ps = [powershell]::Create($script:BuildGuardScanRunspace)
+        [void]$ps.AddScript($script:BuildGuardLockReadSource).AddArgument($Path).AddArgument($delayMs)
+        $ar = $ps.BeginInvoke()
+        if (-not $ar.AsyncWaitHandle.WaitOne($budget)) {
+            # A blocked read holds its pipeline: this runspace is never used again.
+            $script:BuildGuardScanRunspace = $null
+            try { [void]$ps.BeginStop($null, $null) } catch { }
+            return @{ Status = 'timeout' }
+        }
+        $out = @($ps.EndInvoke($ar))
+        $ps.Dispose()
+        if ($out.Count -ge 1 -and $out[-1] -is [hashtable]) { $r = $out[-1]; $r.Status = 'ok'; return $r }
+    } catch {
+        Write-BuildGuardLog ('lock read worker failed ({0}): {1} read as unreadable' -f ($_.Exception.Message -replace '\s+', ' '), $Path)
+    }
+    return @{ Status = 'ok'; IsDir = $false; Exists = $true; Readable = $false; Text = ''; Age = 0.0 }
+}
+
+function Initialize-BuildGuardScanRunspace {
+    # Opens (and warms with one trivial script) the runspace the bounded reads use, BEFORE the admission deadline starts counting: on a
+    # loaded host that start-up took over a second, which a short deadline would otherwise spend before the first read. Never throws; a
+    # runspace that cannot be made leaves the reads to try again (and fail closed as unreadable) inside their own budget.
+    if ($null -ne $script:BuildGuardScanRunspace) { return }
+    try {
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.Open()
+        $ps = [powershell]::Create($rs)
+        [void]$ps.AddScript('1')
+        [void]$ps.Invoke()
+        $ps.Dispose()
+        $script:BuildGuardScanRunspace = $rs
+    } catch { $script:BuildGuardScanRunspace = $null }
+}
+
+function Close-BuildGuardScanRunspace {
+    # Best effort, never throws; a runspace dropped after a timeout was already set to $null, and is left to the process exit.
+    $rs = $script:BuildGuardScanRunspace
+    $script:BuildGuardScanRunspace = $null
+    if ($rs) { try { $rs.Dispose() } catch { } }
+}
+
+function Get-BuildSlotLockState([string]$Path, $DeadlineUtc = $null) {
+    # One slot (or the legacy lock) under the slot mutex: @{ Free; Held; Refused }. A stale lock (unreadable and older than 60 s,
+    # expired, or its owner dead) is reclaimed here and the slot is free; one that cannot be removed is a slot still in use, logged.
+    # Called only by Invoke-BuildSlotAcquire, inside its Stop scope and its mutex.
+    # r6 sol B4: with a $DeadlineUtc the read of the file is bounded by it (Read-BuildGuardLockFile); a read that outlasts it comes
+    # back @{ TimedOut = $true } and the caller refuses admission, giving both holds back at the deadline.
+    $ErrorActionPreference = 'Stop'
+    $file = Read-BuildGuardLockFile $Path $DeadlineUtc
+    if ($file.Status -eq 'timeout') {
+        return @{ Free = $false; Held = "scan-timeout: reading $Path outlasted the admission deadline"; Refused = ''; Slots = 0; Unreadable = $true; TimedOut = $true }
+    }
+    # One made after the path was checked is refused here, under the mutex, never reclaimed (r12, d4a586f2-A2).
+    if ($file.IsDir) { return @{ Free = $false; Held = ''; Refused = "$Path is a directory, not a lock file" } }
+    if (-not $file.Exists) { return @{ Free = $true; Held = ''; Refused = '' } }
+    $info = $null
+    # The record is read field by field and cast inside the catch (r6 sol B2 sweep): one that is not an object, lacks
+    # its owner or holds a field that is not a number is unreadable (reclaimed once old), in a strict-mode host too,
+    # never a throw.
+    try {
+        if (-not $file.Readable) { throw 'the lock cannot be read' }
+        $rec = $file.Text | ConvertFrom-Json -ErrorAction Stop
+        $recOwner = Get-BuildGuardJsonField $rec 'ownerPid'
+        if ($recOwner) {
+            $info = @{ ownerPid = [int]$recOwner; startTicks = [long](Get-BuildGuardJsonField $rec 'startTicks')
+                expiresTicks = [long](Get-BuildGuardJsonField $rec 'expiresTicks'); label = [string](Get-BuildGuardJsonField $rec 'label'); slots = 0
+                reserveGB = 0.0; admittedTicks = 0L }
+            # The holder's N, when it is a whole number 1..8 written as one (adversary 4921c603-A3: [int]1.6 is 2); anything else is "not recorded".
+            $s = Get-BuildGuardJsonText $rec 'slots'
+            if ($s -match '^[1-8]$') { $info.slots = [int]$s }
+            # r6 sol B1: the memory the holder planned (reserveGB) and when it was admitted. A value that is not a finite number in
+            # 0..1024, or a missing one (an older guard's record), is "no reserve": it can only make a later guard less careful by the
+            # amount that older guard never recorded, and its N is unknown, which already limits the count to 1.
+            $rg = Get-BuildGuardJsonField $rec 'reserveGB'
+            if (($rg -is [double] -or $rg -is [int] -or $rg -is [long]) -and -not [double]::IsNaN([double]$rg) -and [double]$rg -gt 0 -and [double]$rg -le 1024) { $info.reserveGB = [double]$rg }
+            $at = Get-BuildGuardJsonField $rec 'admittedTicks'
+            if ($at -is [long] -or $at -is [int]) { $info.admittedTicks = [long]$at }
+        }
+    } catch { $info = $null }
+    $nowTicks = [DateTime]::UtcNow.Ticks
+    $reclaim = ''
+    if (-not $info -or -not $info.ownerPid) {
+        # empty or half-written; a writer finishes in milliseconds, so only an old file is stale. One that vanished or
+        # cannot be stat'ed now is not reclaimed on this poll (the next one sees it again).
+        $age = [double]$file.Age
+        if ($age -gt 60) { $reclaim = 'unreadable' }
+    } elseif ($nowTicks -ge [long]$info.expiresTicks) {
+        $reclaim = 'expired'
+    } elseif (-not (Test-BuildGuardOwnerAlive -OwnerPid ([int]$info.ownerPid) -StartTicks ([long]$info.startTicks))) {
+        $reclaim = 'owner-dead'
+    }
+    if (-not $reclaim) {
+        # The expiry is shown only when it is a real instant (adversary d060c362-A3: a record any process can write held
+        # expiresTicks = [long]::MaxValue, and the DateTime built from it threw outside every catch, so one bad slot file failed the guard).
+        $exp = 'unreadable'
+        if ($info -and $info.ownerPid) { try { $exp = [datetime]::new([long]$info.expiresTicks, 'Utc').ToString('o') } catch { $exp = 'unreadable' } }
+        $held = if ($info -and $info.ownerPid) { 'pid={0} label={1} expiresUtc={2}' -f $info.ownerPid, $info.label, $exp } else { 'lock-being-written' }
+        # The N its holder divided its job share by (adversary d060c362-A1); 0 = not recorded (a legacy guard's record has none).
+        # A record that cannot be read at all (held open without a read share, or not yet whole) has an UNKNOWN N, which fails closed
+        # to 1 (adversary 4921c603-A2): its holder may have taken the whole share. Invoke-BuildSlotAcquire applies that only to a numbered slot.
+        $recSlots = 0
+        $recReserve = 0.0
+        $recAdmitted = 0L
+        if ($info) { $recSlots = $info.slots; $recReserve = $info.reserveGB; $recAdmitted = $info.admittedTicks }
+        return @{ Free = $false; Held = $held; Refused = ''; Slots = $recSlots; Unreadable = (-not $info); ReserveGB = $recReserve; AdmittedTicks = $recAdmitted }
+    }
+    Write-BuildGuardLog "reclaiming stale build slot ($reclaim): $Path"
+    try { Remove-Item -LiteralPath $Path -Force -WhatIf:$false -Confirm:$false } catch {
+        $why = $_.Exception.Message -replace '\s+', ' '
+        Write-BuildGuardLog "stale build slot not removed ($reclaim): $Path ($why)"
+        # r2 adversary a0ef2b66-A1: a slot still in use carries its N like a held one: the record's N, or, when the record could not be
+        # read, an UNKNOWN N that limits the count to 1 (fail closed), so no guard joins a holder that may have taken the whole share.
+        return @{ Free = $false; Held = "stale-lock-not-removed ($reclaim): $why"; Refused = ''; Slots = $(if ($info) { $info.slots } else { 0 }); Unreadable = (-not $info) }
+    }
+    return @{ Free = $true; Held = ''; Refused = '' }
+}
+
+function Invoke-BuildSlotAcquire([hashtable]$Options, [string]$Label, [int]$MutexWaitMs = 15000, [int]$SlotCount = 1) {
     # Returns @{ Acquired; Held; Ticket }. The whole read-check-reclaim-create runs under a named mutex so
-    # two reclaimers cannot delete each other's fresh lock. The mutex wait is what is left of the admission deadline when
+    # two reclaimers cannot delete each other's fresh lock. BUILD-SLOT-SCALE-TO-HOST-1: under that one mutex it looks at the legacy
+    # lock (Options.LockPath, an older guard's) and every slot file 1..8, counts the ones in use, and creates the first free slot
+    # k <= $SlotCount only while fewer than $SlotCount are in use (header item 2). The mutex wait is what is left of the admission deadline when
     # the caller has one (r12, sol r11 B2 sibling: a fixed 15 s wait held the machine slot past a 0.6 s deadline).
     # It runs while the machine heavy slot is held, so it is Stop-scoped (r7, a34e2098-A1): an error record would be rendered
     # to stderr past the bounded writer. A failure that should refuse admission throws to Invoke-BuildGuard, whose finally
@@ -753,46 +1074,70 @@ function Invoke-BuildSlotAcquire([hashtable]$Options, [string]$Label, [int]$Mute
     try {
         try { $got = $mutex.WaitOne([math]::Max(0, $MutexWaitMs)) } catch [System.Threading.AbandonedMutexException] { $got = $true }
         if (-not $got) { return @{ Acquired = $false; Held = 'acquire-mutex-busy' } }
-        $path = $Options.LockPath
-        # One made after the path was checked is refused here, under the mutex, never reclaimed (r12, d4a586f2-A2).
-        if ([IO.Directory]::Exists($path)) { return @{ Acquired = $false; Held = ''; Refused = "$path is a directory, not a lock file" } }
-        if (Test-Path -LiteralPath $path) {
-            $info = $null
-            # The record is read field by field and cast inside the catch (r6 sol B2 sweep): one that is not an object, lacks
-            # its owner or holds a field that is not a number is unreadable (reclaimed once old), in a strict-mode host too,
-            # never a throw.
-            try {
-                $rec = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-                $recOwner = Get-BuildGuardJsonField $rec 'ownerPid'
-                if ($recOwner) {
-                    $info = @{ ownerPid = [int]$recOwner; startTicks = [long](Get-BuildGuardJsonField $rec 'startTicks')
-                        expiresTicks = [long](Get-BuildGuardJsonField $rec 'expiresTicks'); label = [string](Get-BuildGuardJsonField $rec 'label') }
-                }
-            } catch { $info = $null }
-            $nowTicks = [DateTime]::UtcNow.Ticks
-            $reclaim = ''
-            if (-not $info -or -not $info.ownerPid) {
-                # empty or half-written; a writer finishes in milliseconds, so only an old file is stale. One that vanished or
-                # cannot be stat'ed now is not reclaimed on this poll (the next one sees it again).
-                $age = 0
-                try { $age = ([DateTime]::UtcNow - (Get-Item -LiteralPath $path).LastWriteTimeUtc).TotalSeconds } catch { }
-                if ($age -gt 60) { $reclaim = 'unreadable' }
-            } elseif ($nowTicks -ge [long]$info.expiresTicks) {
-                $reclaim = 'expired'
-            } elseif (-not (Test-BuildGuardOwnerAlive -OwnerPid ([int]$info.ownerPid) -StartTicks ([long]$info.startTicks))) {
-                $reclaim = 'owner-dead'
-            }
-            if (-not $reclaim) {
-                $held = if ($info -and $info.ownerPid) { 'pid={0} label={1} expiresUtc={2}' -f $info.ownerPid, $info.label, ([datetime]::new([long]$info.expiresTicks, 'Utc').ToString('o')) } else { 'lock-being-written' }
-                return @{ Acquired = $false; Held = $held }
-            }
-            Write-BuildGuardLog "reclaiming stale build slot ($reclaim): $path"
-            try { Remove-Item -LiteralPath $path -Force -WhatIf:$false -Confirm:$false } catch {
-                $why = $_.Exception.Message -replace '\s+', ' '
-                Write-BuildGuardLog "stale build slot not removed ($reclaim): $path ($why)"
-                return @{ Acquired = $false; Held = "stale-lock-not-removed ($reclaim): $why" }
+        $n = [math]::Min([math]::Max(1, $SlotCount), 8)
+        $inUse = 0
+        $helds = [System.Collections.Generic.List[string]]::new()
+        # The legacy lock first: an older guard's live, unexpired hold is one slot in use (header item 2, LEGACY LOCK).
+        # r6 sol B4: every file read below is bounded by the admission deadline when the caller has one (Options.DeadlineUtc).
+        # A look is bounded by the later of the deadline and 1.5 s after it began (a literal): the one look after expiry that has always
+        # decided between "busy" and "admitted late" still reads its files, and a read that stalls is still ended by a bound the caller can state.
+        $dl = $null
+        if ($Options.ContainsKey('DeadlineUtc') -and $null -ne $Options['DeadlineUtc']) {
+            $dl = [DateTime]$Options['DeadlineUtc']
+            $lookFloor = [DateTime]::UtcNow.AddMilliseconds(1500)
+            if ($lookFloor -gt $dl) { $dl = $lookFloor }
+        }
+        # r6 sol B1: this build's planned memory and the sample it was planned from (set by Invoke-BuildGuard; none = not checked).
+        $reserveGB = 0.0
+        $freePhysGB = 0.0
+        $freeCommitGB = 0.0
+        if ($Options.ContainsKey('ReserveGB') -and $null -ne $Options['ReserveGB']) {
+            $reserveGB = [double]$Options['ReserveGB']
+            $freePhysGB = [double]$Options['AdmitFreePhysGB']
+            $freeCommitGB = [double]$Options['AdmitFreeCommitGB']
+        }
+        $legacy = Get-BuildSlotLockState ([string]$Options.LockPath) $dl
+        if ($legacy['TimedOut']) { return @{ Acquired = $false; Held = $legacy.Held; TimedOut = $true } }
+        if ($legacy.Refused) { return @{ Acquired = $false; Held = ''; Refused = $legacy.Refused } }
+        # adversary d060c362-A1: a holder took its job share assuming at most ITS N concurrent builds, so the limit is the smallest N
+        # among this guard and every live holder that recorded one (a guard at N = 1 with 16 jobs admits nobody beside it).
+        # r4 (sol B1): a holder whose N is UNKNOWN limits the count to 1: an older guard's record has none (it may have taken the whole
+        # host share, -j16 with no compiler peer), and neither has a numbered slot whose record cannot be read or whose slots field is
+        # missing or not a whole number 1..8. A divided-share build beside such a holder over-commits the host, so it waits for it.
+        $limit = $n
+        if (-not $legacy.Free) { $inUse++; $limit = 1; $helds.Add('legacy ' + $legacy.Held) }
+        $index = 0
+        # r6 sol B1: the memory the holders admitted within the ramp window (180 s, a literal) still have to allocate. A holder's planned
+        # memory (reserveGB, its job count x the per-job budget, an upper bound taken at its admission) is not in the free-memory sample
+        # until its compilers have started, so a second build that read the same sample would plan against memory the first one is about
+        # to take. Past the window the holder's real use is in the sample and its reserve no longer counts.
+        $outstanding = 0.0
+        $nowTicks = [DateTime]::UtcNow.Ticks
+        for ($k = 1; $k -le 8; $k++) {
+            $st = Get-BuildSlotLockState (Get-BuildSlotPath ([string]$Options.LockPath) $k) $dl
+            if ($st['TimedOut']) { return @{ Acquired = $false; Held = $st.Held; TimedOut = $true } }
+            if ($st.Refused) { return @{ Acquired = $false; Held = ''; Refused = $st.Refused } }
+            if ($st.Free) {
+                if ($index -eq 0 -and $k -le $n) { $index = $k }
+            } else {
+                $inUse++
+                if ([int]$st['Slots'] -ge 1) { if ([int]$st['Slots'] -lt $limit) { $limit = [int]$st['Slots'] } } else { $limit = 1 }
+                if ($st['Unreadable']) { $limit = 1 }
+                $helds.Add(('slot{0} {1}' -f $k, $st.Held))
+                $ageTicks = $nowTicks - [long]$st['AdmittedTicks']
+                if ([double]$st['ReserveGB'] -gt 0 -and $ageTicks -ge -50000000 -and $ageTicks -le 1800000000) { $outstanding += [double]$st['ReserveGB'] }
             }
         }
+        if ($inUse -ge $limit -or $index -eq 0) {
+            return @{ Acquired = $false; Held = ('{0} of {1} slots in use: {2}' -f $inUse, $limit, ($helds -join '; ')) }
+        }
+        if ($outstanding -gt 0 -and $reserveGB -gt 0) {
+            $needGB = $outstanding + $reserveGB
+            if ($freePhysGB -lt $needGB -or $freeCommitGB -lt $needGB) {
+                return @{ Acquired = $false; Held = ('memory-committed: {0} GB planned by builds admitted in the last 180 s plus {1} GB for this one is more than {2} GB free physical / {3} GB free commit' -f [math]::Round($outstanding, 2), [math]::Round($reserveGB, 2), [math]::Round($freePhysGB, 2), [math]::Round($freeCommitGB, 2)) }
+            }
+        }
+        $path = Get-BuildSlotPath ([string]$Options.LockPath) $index
         $self = Get-Process -Id $PID
         $startTicks = $self.StartTime.ToUniversalTime().Ticks
         $record = [ordered]@{
@@ -802,6 +1147,9 @@ function Invoke-BuildSlotAcquire([hashtable]$Options, [string]$Label, [int]$Mute
             expiresTicks = [DateTime]::UtcNow.AddMinutes($Options.LockExpiryMinutes).Ticks
             label        = $Label
             host         = $env:COMPUTERNAME
+            slots        = $n
+            reserveGB    = [math]::Round([math]::Min([math]::Max($reserveGB, 0.0), 1024.0), 2)
+            admittedTicks = [DateTime]::UtcNow.Ticks
         }
         $bytes = [System.Text.Encoding]::ASCII.GetBytes(($record | ConvertTo-Json -Compress))
         try {
@@ -813,7 +1161,7 @@ function Invoke-BuildSlotAcquire([hashtable]$Options, [string]$Label, [int]$Mute
             # A lock another guard is still deleting refuses CreateNew this way: busy for this poll, never a throw (r9).
             return @{ Acquired = $false; Held = 'lock-create-denied: ' + ($_.Exception.Message -replace '\s+', ' ') }
         }
-        return @{ Acquired = $true; Held = ''; Ticket = @{ Path = $path; OwnerPid = $PID; StartTicks = $startTicks; MutexName = $Options.MutexName } }
+        return @{ Acquired = $true; Held = ''; Ticket = @{ Path = $path; Index = $index; OwnerPid = $PID; StartTicks = $startTicks; MutexName = $Options.MutexName } }
     } finally {
         if ($got) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
@@ -890,13 +1238,62 @@ function Resolve-HeavySlotCmd([hashtable]$Options) {
     return ''
 }
 
-function Test-HeavySlotHeldCanonical([string]$Held) {
-    # $null when the holder an inherited HEAVY_SLOT_HELD (<ticket>:<pid>) names holds the canonical machine slot: its held record
-    # in heavy-slot's default state dir (the guard strips HEAVY_SLOT_DIR) says slot set Global\HeavySlot, one slot, slot 0.
+function Get-HeavySlotRegistryText([string]$Scope) {
+    # BUILD-SLOT-SCALE-TO-HOST-1 r2: HEAVY_SLOT_COUNT as stored at Machine or User scope (HKLM / HKCU Environment), read fresh on
+    # every call and never from this process's environment, which a caller or an ancestor can set. Read-only: nothing here writes it.
+    return [Environment]::GetEnvironmentVariable('HEAVY_SLOT_COUNT', [EnvironmentVariableTarget]$Scope)
+}
+
+function Get-HeavySlotCanonicalCount {
+    # BUILD-SLOT-SCALE-TO-HOST-1 r2: the machine heavy slot's canonical count, @{ Count = 1..16; Scope = <where it came from> }.
+    # Machine scope first (only an administrator writes it), then User scope; a blank value is absent. The first present value decides:
+    # a whole number 1..16 in ASCII digits (surrounding whitespace aside) is the count (Scope machine or user); anything else, a read
+    # that throws included, is 1 (Scope <scope>-invalid or <scope>-unreadable) and never falls through to the next scope (fail closed).
+    # Absent in both scopes is 1 (Scope none), heavy-slot's own default. Test seam: under MLV_BUILD_GUARD_TEST_SEAM=1 only, env
+    # MLV_BUILD_GUARD_TEST_HEAVY_SLOT_REG (JSON {"Machine": text|null, "User": text|null}) stands for the registry; a seam that is not
+    # that shape is 1 (Scope seam-unreadable). No test reads or writes the real registry.
+    $seam = $null
+    if (Test-BuildGuardJobSeam) {
+        $seamRaw = [Environment]::GetEnvironmentVariable('MLV_BUILD_GUARD_TEST_HEAVY_SLOT_REG')
+        if ($null -ne $seamRaw) {
+            try { $seam = ConvertFrom-Json -InputObject $seamRaw -NoEnumerate -ErrorAction Stop } catch { return @{ Count = 1; Scope = 'seam-unreadable' } }
+            if ($seam -isnot [System.Management.Automation.PSCustomObject]) { return @{ Count = 1; Scope = 'seam-unreadable' } }
+            # r3 (adversary bc7014fd-A3): both scopes are checked for shape BEFORE either is used, so a valid Machine value never hides
+            # an invalid User one ({"Machine": "3", "User": []} is seam-unreadable, not 3).
+            foreach ($scope in 'Machine', 'User') {
+                $prop = $seam.PSObject.Properties[$scope]
+                if ($prop -and $null -ne $prop.Value -and $prop.Value -isnot [string]) { return @{ Count = 1; Scope = 'seam-unreadable' } }
+            }
+        }
+    }
+    foreach ($scope in 'Machine', 'User') {
+        $tag = $scope.ToLowerInvariant()
+        $value = $null
+        if ($null -ne $seam) {
+            $prop = $seam.PSObject.Properties[$scope]
+            if ($prop) { $value = $prop.Value }
+            if ($null -ne $value -and $value -isnot [string]) { return @{ Count = 1; Scope = 'seam-unreadable' } }
+        } else {
+            try { $value = Get-HeavySlotRegistryText $scope } catch { return @{ Count = 1; Scope = "$tag-unreadable" } }
+        }
+        $text = ([string]$value).Trim()
+        if (-not $text) { continue }
+        if ($text -cmatch '^[0-9]{1,2}\z' -and [int]$text -ge 1 -and [int]$text -le 16) { return @{ Count = [int]$text; Scope = $tag } }
+        return @{ Count = 1; Scope = "$tag-invalid" }
+    }
+    return @{ Count = 1; Scope = 'none' }
+}
+
+function Test-HeavySlotHeldCanonical([string]$Held, [int]$CanonicalSlots = 1, [hashtable]$RecordOut = $null) {
+    # $null when the holder an inherited HEAVY_SLOT_HELD (<ticket>:<pid>) names holds a canonical machine slot: its held record
+    # in heavy-slot's default state dir (the guard strips HEAVY_SLOT_DIR) says slot set Global\HeavySlot, $CanonicalSlots slots (the
+    # canonical count, Get-HeavySlotCanonicalCount), and exactly one slot k, 0 <= k < $CanonicalSlots (BUILD-SLOT-SCALE-TO-HOST-1 r2: a nested guarded
+    # build under slot 2 of the canonical three runs under it; dropping it would make each chain wait for a second slot).
     # Otherwise why not (r7b adversary 01aa4e7b-A2). The name is compared case-sensitively, as the kernel names its mutexes:
     # Global\HEAVYSLOT-0 is another slot (r7b adversary df03e61e-A1). heavy-slot still verifies the holder's identity and ancestry.
     if ($Held -notmatch '^([0-9A-Za-z-]+):(\d+)$') { return "malformed value '$Held'" }
     $ticket = $Matches[1]
+    $heldPidText = $Matches[2]
     # The held dir goes through the one resolver (r9, 2ab4b1b6-A1 sibling :541): one on a missing drive is a reason, no record.
     $dir = Resolve-BuildGuardPath $script:HeavySlotHeldDir
     if ($dir.Why) { return "no readable held record: held dir $($script:HeavySlotHeldDir) unusable ($($dir.Why))" }
@@ -907,10 +1304,114 @@ function Test-HeavySlotHeldCanonical([string]$Held) {
     $name = Get-BuildGuardJsonText $rec 'slotName'
     $count = Get-BuildGuardJsonText $rec 'slotCount'
     $slots = @(Get-BuildGuardJsonField $rec 'slots')
-    if ($name -cne 'Global\HeavySlot' -or $count -cne '1' -or $slots.Count -ne 1 -or [string]$slots[0] -cne '0') {
-        return "its held record names slot set '$name' x$count slots=[$($slots -join ',')], not Global\HeavySlot x1 slot 0"
+    # The slot index is a JSON integer, as heavy-slot writes it: [string]@(0) would read a nested array as '0' (pass 16 A2 class).
+    $slotText = if ($slots.Count -eq 1 -and ($slots[0] -is [long] -or $slots[0] -is [int])) { [string]$slots[0] } else { '' }
+    if ($name -cne 'Global\HeavySlot' -or $count -cne [string]$CanonicalSlots -or $slots.Count -ne 1 -or $slotText -cnotmatch '^[0-9]{1,2}\z' -or [int]$slotText -ge $CanonicalSlots) {
+        return "its held record names slot set '$name' x$count slots=[$($slots -join ',')], not one slot of Global\HeavySlot x$CanonicalSlots"
     }
+    # r6 sol B3: the record must be the one this value names: its ticket and its pid are the ones in HEAVY_SLOT_HELD (heavy-slot's own
+    # Test-HeldPassthrough checks both). A record of another process read as this holder's slot, and the ticket's slot as this build's.
+    $recTicket = Get-BuildGuardJsonText $rec 'ticket'
+    $recPid = Get-BuildGuardJsonText $rec 'pid'
+    $heldPid = 0L
+    $recPidNum = 0L
+    if ($recTicket -cne $ticket -or -not [long]::TryParse($heldPidText, [ref]$heldPid) -or -not [long]::TryParse($recPid, [ref]$recPidNum) -or $recPidNum -ne $heldPid) {
+        return "its held record names ticket '$recTicket' pid '$recPid', not ticket $ticket pid $heldPidText"
+    }
+    if ($null -ne $RecordOut) { $RecordOut.Record = $rec; $RecordOut.Pid = $heldPid; $RecordOut.Ticket = $ticket }
     return $null
+}
+
+function Test-BuildGuardDescendsFrom([long]$AncestorPid, $Options) {
+    # r6 sol B3: does this process descend from $AncestorPid? Walks the real process table's parents (at most 32 levels). The table is the
+    # live one, never the test table file (an ancestry is a fact about the host), read through the one probe site under the admission
+    # deadline. A table or a parent that cannot be read is NOT proof: $false (fail closed). Stop-scoped like the other probes.
+    $ErrorActionPreference = 'Stop'
+    $live = @{}
+    if ($Options -is [hashtable] -and $Options.ContainsKey('DeadlineUtc')) { $live['DeadlineUtc'] = $Options['DeadlineUtc'] }
+    $table = Get-BuildGuardProcessTable $live
+    $cursor = [long]$PID
+    for ($depth = 0; $depth -lt 32; $depth++) {
+        if ($cursor -eq $AncestorPid) { return $true }
+        $row = $table | Where-Object { [long]$_.ProcessId -eq $cursor } | Select-Object -First 1
+        if (-not $row -or -not $row.ParentProcessId -or [long]$row.ParentProcessId -eq $cursor) { return $false }
+        $cursor = [long]$row.ParentProcessId
+    }
+    return $false
+}
+
+function Test-HeavySlotHolderVerified([string]$Held, [int]$CanonicalSlots, $Options) {
+    # r6 sol B3: $null when $Held names a CANONICAL holder this process really runs under, otherwise why not. The static record check
+    # (Test-HeavySlotHeldCanonical, now ticket and pid too) plus what heavy-slot's Test-HeldPassthrough proves when a shim is there: the
+    # pid is running, it started when the record says (and when HEAVY_SLOT_HELD_START says), and this process descends from it. Used where
+    # no shim verifies them (the shim missing or failed open, and -NoSlot standing for a build that would pass through).
+    $out = @{}
+    $why = Test-HeavySlotHeldCanonical $Held $CanonicalSlots $out
+    if ($why) { return $why }
+    $pidNum = [long]$out.Pid
+    $rec = $out.Record
+    # ConvertFrom-Json turns an ISO date string into a [DateTime] (Get-BuildGuardJsonText would call that "not a scalar"), so the field is read raw.
+    $recStart = $null
+    try {
+        $startProp = $rec.PSObject.Properties['pidStart']
+        $startVal = if ($startProp) { $startProp.Value } else { $null }
+        if ($startVal -is [DateTime]) { $recStart = ([DateTime]$startVal).ToUniversalTime().Ticks }
+        elseif ($startVal -is [string] -and $startVal.Trim()) { $recStart = [DateTime]::Parse($startVal, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime().Ticks }
+    } catch { $recStart = $null }
+    if ($null -eq $recStart) { return 'its held record has no readable pid start time' }
+    $p = Get-Process -Id ([int][math]::Min($pidNum, [int]::MaxValue)) -ErrorAction SilentlyContinue
+    if (-not $p -or $pidNum -gt [int]::MaxValue) { return "holder pid $pidNum is not running" }
+    try { $actual = $p.StartTime.ToUniversalTime().Ticks } catch { return "the start time of pid $pidNum cannot be read" }
+    $tol = [TimeSpan]::FromSeconds(2).Ticks
+    if ([math]::Abs($actual - $recStart) -gt $tol) { return "pid $pidNum is not the process its held record names (pid reuse)" }
+    $exported = [string]$env:HEAVY_SLOT_HELD_START
+    if ($exported.Trim()) {
+        try { $expTicks = [DateTime]::Parse($exported, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime().Ticks }
+        catch { return "HEAVY_SLOT_HELD_START is unreadable ('$exported')" }
+        if ([math]::Abs($expTicks - $recStart) -gt $tol) { return 'HEAVY_SLOT_HELD_START disagrees with the held record' }
+    }
+    if (-not (Test-BuildGuardDescendsFrom $pidNum $Options)) { return "this process does not descend from holder pid $pidNum" }
+    return $null
+}
+
+function Test-BuildGuardUnderHeavySlot($Lease, [bool]$NoSlot, [hashtable]$Options, [hashtable]$CanonicalCount) {
+    # BUILD-SLOT-SCALE-TO-HOST-1 r3 (adversary bc7014fd-A1): does this build run under a canonical machine heavy slot, so that the
+    # canonical count caps N? @{ Under = bool; Why = <why a holder that was there does not count, or ''> }. Fail closed here means the
+    # count does NOT apply: the build gets the computed N and the per-build job share of that N, never N = 1 with the whole host's jobs.
+    #  - its own lease: only when the holder named a slot owner. owner=none is heavy-slot's own fail-open (M6, a slot mutex it could not
+    #    open): it ran the holder without its slot.
+    #  - -NoSlot (it takes no slot and answers for the build it stands for): a shim that resolves, as that build would take a canonical slot.
+    #  - otherwise (no lease: the shim is missing or failed open): an inherited HEAVY_SLOT_HELD whose held record proves one slot of the
+    #    canonical set (Test-HeavySlotHeldCanonical, the check Enter-HeavySlot passes it through on). A bogus value or another set's holder
+    #    serialises nothing.
+    #  - Whole (r4, fable B1): the build asked for --class exclusive-short, which heavy-slot makes whole-machine (it takes EVERY slot of the
+    #    set), so one build runs and the count does not divide its share: N = 1. Only a build that takes the slot itself (its own lease, or
+    #    -NoSlot standing for one) can say so: an inherited holder's class is not read from its held record, and its record must name
+    #    exactly one slot to be canonical at all.
+    #  - r6 sol B2: a build that passes through an ancestor's slot (heavy-slot's ticket is passthrough-<pid>; for -NoSlot, an inherited holder
+    #    that Test-HeavySlotHolderVerified proves) holds that ONE shared slot whatever class it asked for: heavy-slot's passthrough runs before
+    #    its class handling. It is sized as one of the canonical count's builds (Whole = $false, Inherited = $true), never as a whole machine.
+    $whole = ($null -ne $Options -and $Options.ContainsKey('HeavySlotClass') -and $Options['HeavySlotClass'] -is [string] -and $Options['HeavySlotClass'] -ceq 'exclusive-short')
+    if ($null -ne $Lease) {
+        if ($null -ne $Lease['Owner']) {
+            $inherited = ([string]$Lease['Ticket']) -cmatch '^passthrough-'
+            return @{ Under = $true; Why = ''; Whole = ($whole -and -not $inherited); Inherited = $inherited }
+        }
+        return @{ Under = $false; Why = 'the lease was admitted with owner=none (heavy-slot ran its holder without the slot)'; Whole = $false }
+    }
+    if ($NoSlot -and (Resolve-HeavySlotCmd $Options)) {
+        $inherited = $false
+        $heldEnv = [string]$env:HEAVY_SLOT_HELD
+        if ($heldEnv.Trim()) { $inherited = -not (Test-HeavySlotHolderVerified $heldEnv ([int]$CanonicalCount.Count) $Options) }
+        return @{ Under = $true; Why = ''; Whole = ($whole -and -not $inherited); Inherited = $inherited }
+    }
+    $held = [string]$env:HEAVY_SLOT_HELD
+    if (-not $held.Trim()) { return @{ Under = $false; Why = ''; Whole = $false } }
+    # r6 sol B3: no shim verified this holder, so the guard proves it itself: its record names this ticket and pid, the pid is running
+    # from the recorded start, and this process descends from it.
+    $notCanonical = Test-HeavySlotHolderVerified $held ([int]$CanonicalCount.Count) $Options
+    if ($notCanonical) { return @{ Under = $false; Why = (('inherited HEAVY_SLOT_HELD={0} is not a canonical holder ({1})' -f $held, $notCanonical) -replace '[\x00-\x1f]', '?'); Whole = $false } }
+    return @{ Under = $true; Why = ''; Whole = $false; Inherited = $true }
 }
 
 function Get-HeavySlotLane {
@@ -1264,7 +1765,7 @@ function Exit-HeavySlotUnreadable($Lease, [string]$Label, [string]$What = 'ready
     exit 1
 }
 
-function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
+function Enter-HeavySlot([hashtable]$Options, [string]$Label, [hashtable]$CanonicalCount) {
     # Takes the machine heavy slot for one build unit (see the header). Returns the lease, or $null when it fails
     # open. A pin mismatch, a REQUEUE or a COULD-NOT-CHECK prints its typed line and exits here: nothing ran.
     # A deadline that is not an instant is refused FIRST, so a missing shim cannot fail it open into a build that ignores the bound
@@ -1275,7 +1776,7 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
     # them held AllScope is refused before anything is taken. The second names every script variable it reads: one the caller froze
     # before dot-sourcing (read-only, constant or AllScope) kept the caller's value, so that is refused too. The check calls no cmdlet
     # (a caller's $PSDefaultParameterValues cannot bend it) and assigns nothing.
-    @('Options', 'Label', 'raw', 'at', 'styles', 'deadline', 'maxMin', 'slackMin', 'cmd', 'shim', 'cli', 'actual', 'expected', 'lock', 'dir', 'exe', 'pct',
+    @('Options', 'Label', 'CanonicalCount', 'raw', 'at', 'styles', 'deadline', 'maxMin', 'slackMin', 'cmd', 'shim', 'cli', 'actual', 'expected', 'lock', 'dir', 'exe', 'pct',
         'why', 'id', 'lease', 'giveUp', 'inv', 'boundNote', 'waitMin', 'etaMin', 'd', 'waitArg', 'etaArg', 'a', 'e', 'psi', 'v', 'heldDropped',
         'notCanonical', 'holderCmd', 'head', 'tail', 'logArg', 'quoted', 'waitClock', 'admitted', 's', 'holder', 'code', 'i', 'what', 'num', 'back', 'classRaw', 'classVal', 'classArg', 'classWhy', 'etaProbe', 'demotion', 'demoteKey').Where(
         { $null -ne $ExecutionContext.SessionState.PSVariable.Get($_) -and ($ExecutionContext.SessionState.PSVariable.Get($_).Options -band [System.Management.Automation.ScopedItemOptions]::AllScope) }, 'First').ForEach(
@@ -1476,13 +1977,19 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
     # A guarded build always takes the canonical machine slot: an inherited mutex name, slot count, state dir or keeper
     # owner would let it queue on other slots, or beside the canonical holder (r5b adversary A1).
     foreach ($v in 'HEAVY_SLOT_NAME', 'HEAVY_SLOT_COUNT', 'HEAVY_SLOT_DIR', 'HEAVY_SLOT_KEEPER_OWNER') { $null = $psi.Environment.Remove($v) }
+    # BUILD-SLOT-SCALE-TO-HOST-1 r2: the inherited count is gone; the count heavy-slot gets is the canonical one, read from the registry
+    # (Get-HeavySlotCanonicalCount: Machine, then User, 1..16, else 1), the same value Invoke-BuildGuard caps N at. It is never the
+    # count of this process's environment. A direct caller that passes none gets a fresh read.
+    if ($null -eq $CanonicalCount) { $CanonicalCount = Get-HeavySlotCanonicalCount }
+    $psi.Environment['HEAVY_SLOT_COUNT'] = [string][int]$CanonicalCount.Count
     # heavy-slot passes an inherited HEAVY_SLOT_HELD through for a live ancestor that holds ANY slot of the set, whatever its
     # slot count, so an ancestor run with HEAVY_SLOT_COUNT=2 on slot 1 would admit this build beside the canonical holder. The
-    # holder is kept only when its held record proves slot 0 of the one-slot set; otherwise heavy-slot takes slot 0 for this
-    # build (r7b adversary 01aa4e7b-A2). The line is logged after the launch, so the hung-tool clock still starts first.
+    # holder is kept only when its held record proves one slot of the canonical set (r2: slot k < the canonical count, of a set of
+    # that count); otherwise heavy-slot takes a canonical slot for this build (r7b adversary 01aa4e7b-A2). The line is logged after
+    # the launch, so the hung-tool clock still starts first.
     $heldDropped = ''
     if ($env:HEAVY_SLOT_HELD) {
-        $notCanonical = Test-HeavySlotHeldCanonical $env:HEAVY_SLOT_HELD
+        $notCanonical = Test-HeavySlotHeldCanonical $env:HEAVY_SLOT_HELD ([int]$CanonicalCount.Count)
         if ($notCanonical) {
             foreach ($v in 'HEAVY_SLOT_HELD', 'HEAVY_SLOT_HELD_START', 'HEAVY_SLOT_HELD_NAME') { $null = $psi.Environment.Remove($v) }
             $heldDropped = 'heavy-slot: inherited HEAVY_SLOT_HELD={0} not passed through ({1}); taking the canonical slot' -f $env:HEAVY_SLOT_HELD, $notCanonical
@@ -1773,13 +2280,25 @@ function Invoke-BuildGuard {
             # -NoSlot is for a caller that builds nothing (-PrintJobs): it takes neither slot, so the bypass is a typed line a
             # receipt can classify, never a silent one (r4 adversary A1).
             Write-BuildGuardLog ('BUILD_GUARD_NO_SLOT label={0} reason=-NoSlot: no machine heavy slot and no build slot taken; for callers that build nothing' -f $Label)
+            # r3 (adversary bc7014fd-A2 sibling): -NoSlot never reaches Enter-HeavySlot's frozen-variable refusal, yet its N and job count read
+            # the defaults (the memory floor divides free memory into slots): defaults a caller froze before dot-sourcing kept the caller's.
+            $frozen = $ExecutionContext.SessionState.PSVariable.Get('script:BuildGuardDefaults')
+            if ($null -ne $frozen -and ($frozen.Options -band ([System.Management.Automation.ScopedItemOptions]::AllScope -bor [System.Management.Automation.ScopedItemOptions]::ReadOnly -bor [System.Management.Automation.ScopedItemOptions]::Constant))) {
+                Write-BuildGuardTyped ('BUILD_GUARD_REFUSED label={0} reason=caller-frozen-variable name=BuildGuardDefaults utc={1}' -f $Label, [DateTime]::UtcNow.ToString('o'))
+                exit 2
+            }
         }
+        # BUILD-SLOT-SCALE-TO-HOST-1 r2: the canonical machine heavy-slot count, read once from the registry (never this process's
+        # environment): heavy-slot gets it as HEAVY_SLOT_COUNT, and it caps N below.
+        $heavyCount = Get-HeavySlotCanonicalCount
         if (-not $NoSlot) {
             # The lock path is resolved once, before anything is taken, and every later use is the full path (r9, 2ab4b1b6-A1):
             # one that cannot be is a typed refusal here, never a throw the host renders past the bounded writer.
             $o.LockPath = (Get-BuildGuardLockPath $o $Label).Full
-            $heavy = Enter-HeavySlot -Options $o -Label $Label
+            $heavy = Enter-HeavySlot -Options $o -Label $Label -CanonicalCount $heavyCount
         }
+        # r6 sol B4: the runspace the bounded lock reads use is opened before the deadline starts (see Initialize-BuildGuardScanRunspace).
+        if ([double]$o.DeadlineMinutes -gt 0 -and -not $NoSlot) { Initialize-BuildGuardScanRunspace }
         $started = [DateTime]::UtcNow
         $deadline = $started.AddMinutes($o.DeadlineMinutes)
         # r12 (sol r11 B2): a positive deadline bounds the whole admission, the last look included. A deadline of 0 or less
@@ -1788,17 +2307,74 @@ function Invoke-BuildGuard {
         # The CIM probes (memory, processes, the OS processor count) take their timeout from what is left of it (adversary e4fa3319-A1).
         $o['DeadlineUtc'] = if ($bounded) { $deadline } else { $null }
         $ticket = $null
+        $lastHeld = ''
         $mem = @{ PhysGB = 0.0; CommitGB = 0.0 }
+        # BUILD-SLOT-SCALE-TO-HOST-1: the explicit slot count is judged once; a refused one is one typed stderr line and the computed N.
+        $slotOverride = Resolve-BuildGuardSlotOverride $o['BuildSlots'] ([Environment]::GetEnvironmentVariable('MLV_BUILD_SLOTS'))
+        if ($slotOverride.Refused) { Write-BuildGuardStderr $slotOverride.Refused }
+        $slotCount = 1
+        $slotBasis = 'computed'
+        $slotProcs = $null
+        # adversary 4921c603-A1, r2: the machine heavy slot is taken before the build slot, and admits at most the canonical count of
+        # builds at once (heavy-slot runs with the registry count, $heavyCount). While a build runs under it (its own lease, or an
+        # ancestor's exported HEAVY_SLOT_HELD) no more than that many guarded builds can run, so N is capped at the count
+        # (slotBasis=heavy-slot-count:<n>:<scope>+<computed|override|override-memory-capped>): dividing the share by more would only
+        # shrink the builds that run. -PrintJobs takes no slot, so it answers for the build it stands for: under the heavy slot when
+        # a shim resolves. Without a usable heavy-slot (fail open) the count does not apply.
+        # r3 (adversary bc7014fd-A1): only a CANONICAL holder counts (Test-BuildGuardUnderHeavySlot), never a nonblank inherited HEAVY_SLOT_HELD
+        # or a lease heavy-slot admitted without its slot (owner=none): those builds run without the slot, at the computed N and its share.
+        $under = Test-BuildGuardUnderHeavySlot -Lease $heavy -NoSlot ([bool]$NoSlot) -Options $o -CanonicalCount $heavyCount
+        if ($under.Why) { Write-BuildGuardLog ('heavy-slot: {0}; the heavy-slot count does not cap N' -f $under.Why) }
+        if ($under['Inherited'] -and [string]$o['HeavySlotClass'] -ceq 'exclusive-short') {
+            Write-BuildGuardLog 'heavy-slot: exclusive-short was asked, but this build runs under an ancestor''s one shared slot (heavy-slot passes it through before its class): sized as one of the canonical count, not as the whole machine'
+        }
+        # r4 (fable B1): an exclusive-short build holds every slot of the set, so only ONE build runs and its share is not divided.
+        $heavyCap = if ($under.Under -and $under.Whole) { 1 } elseif ($under.Under) { [int]$heavyCount.Count } else { 0 }
+        $heavyBasisTag = if ($under.Under -and $under.Whole) { 'heavy-slot-whole' } else { 'heavy-slot-count' }
         while ($true) {
             $mem = Get-BuildGuardMemory -Options $o
             $memOk = [bool]$exempt -or ($mem.PhysGB -ge $o.MinFreePhysGB -and $mem.CommitGB -ge $o.MinFreeCommitGB)
+            # N from this admission sample (header item 2). The processor count is read once, and only when memory alone allows N >= 2.
+            $slotFree = Get-BuildGuardJobsFreeGB $mem
+            # r4 (fable B2): each build keeps the 2-job minimum at the per-job budget, so N's memory bound divides by what ONE build costs at
+            # that minimum, not by the floor alone: max(-MinFreePhysGB, 2 x per-job GB). The override's memory cap below uses it too.
+            $floorGB = Get-BuildGuardSlotFloorGB $o
+            if ($slotOverride.Slots -gt 0) {
+                # adversary d060c362-A2: an override never goes past the memory bound, so every one of its N builds keeps its own floor
+                # of the admission sample (8 slots on 10 GB gave 8 x -j2 against 10 GB). It may still go past the processor bound.
+                $slotCount = $slotOverride.Slots
+                $slotBasis = 'override'
+                # 64 = 8 slots x 8 processors: only the memory bound applies to an override.
+                $memCap = (Resolve-BuildGuardSlotCount -LogicalProcessors 64 -FreePhysGB $slotFree -FloorGB $floorGB).Slots
+                if ($memCap -lt $slotCount) { $slotCount = $memCap; $slotBasis = 'override-memory-capped' }
+            } else {
+                $slotBasis = 'computed'
+                # The processor count is not read when the heavy-slot count is 1: N is 1 whatever it says.
+                if ($null -eq $slotProcs -and $heavyCap -ne 1 -and (-not ($floorGB -gt 0) -or [math]::Floor([math]::Max(0.0, $slotFree) / $floorGB) -ge 2)) { $slotProcs = Get-BuildGuardSlotProcs $o }
+                $slotCount = (Resolve-BuildGuardSlotCount -LogicalProcessors ([int]($slotProcs ?? 0)) -FreePhysGB $slotFree -FloorGB $floorGB).Slots
+            }
+            if ($heavyCap -gt 0) {
+                if ($heavyCap -lt $slotCount) { $slotCount = $heavyCap }
+                # whole-machine: the registry count is named (not the cap of 1), so the line still shows what heavy-slot was given.
+                $slotBasis = '{0}:{1}:{2}+{3}' -f $heavyBasisTag, $(if ($under.Whole) { [int]$heavyCount.Count } else { $heavyCap }), $heavyCount.Scope, $slotBasis
+            }
+            $o['SlotCount'] = $slotCount
+            # r6 sol B1: this build's planned memory, an upper bound of what its job count will be (the processor count and the peer halving
+            # only lower it; Get-BuildGuardJobs reads the same sample and slot count), recorded in its slot file so that a build admitted
+            # beside it sees what it still has to allocate (Invoke-BuildSlotAcquire).
+            $reserveJobs = (Get-BuildGuardJobChoice -LogicalProcessors 1024 -FreePhysGB $slotFree -PeersLive $false -PerJobGB ((Resolve-BuildGuardJobInputs -Options $o -ActualProcessors 1).PerJobGB) -Cap 16 -Slots $slotCount).Jobs
+            if ($RequestedJobs -gt 0) { $reserveJobs = [math]::Min($reserveJobs, $RequestedJobs) }
+            $o['ReserveGB'] = [math]::Round([double]$reserveJobs * [double](Resolve-BuildGuardJobInputs -Options $o -ActualProcessors 1).PerJobGB, 2)
+            $o['AdmitFreePhysGB'] = [double]$slotFree
+            $o['AdmitFreeCommitGB'] = [double]$mem.CommitGB
             $held = ''
+            $scanTimedOut = $false
             if ($memOk) {
                 if ($NoSlot) { break }
                 # Never past the deadline (r12, sol r11 B2 sibling): the slot mutex waits at most what is left of it.
                 $mutexWaitMs = 15000
                 if ($bounded) { $mutexWaitMs = [int][math]::Max(0, [math]::Min(15000, [math]::Ceiling(($deadline - [DateTime]::UtcNow).TotalMilliseconds))) }
-                $slot = Invoke-BuildSlotAcquire -Options $o -Label $Label -MutexWaitMs $mutexWaitMs
+                $slot = Invoke-BuildSlotAcquire -Options $o -Label $Label -MutexWaitMs $mutexWaitMs -SlotCount $slotCount
                 if ($slot.Acquired) { $ticket = $slot.Ticket; break }
                 if ($slot['Refused']) {
                     # The heavy slot goes back before the typed refusal (r6 sol B1), as at the deadline below.
@@ -1807,8 +2383,15 @@ function Invoke-BuildGuard {
                     Exit-BuildGuardPathRefused $Label 'LockPath' $o.LockPath $slot.Refused
                 }
                 $held = $slot.Held
+                # r6 sol B4: a numbered-lock read that outlasted the look's bound (the admission deadline, or 1.5 s after the look began when
+                # the deadline had already passed: Invoke-BuildSlotAcquire) is the end of admission: both holds go back now, typed BUSY,
+                # with the reason of the last look that finished beside it.
+                if ($slot['TimedOut']) {
+                    $scanTimedOut = $true
+                    if ($lastHeld) { $held = '{0} (last full look: {1})' -f $slot.Held, $lastHeld }
+                } elseif ($held) { $lastHeld = $held }
             }
-            if ([DateTime]::UtcNow -ge $deadline) {
+            if ($scanTimedOut -or [DateTime]::UtcNow -ge $deadline) {
                 $waited = [int]([DateTime]::UtcNow - $started).TotalSeconds
                 # The machine heavy slot is given back BEFORE the typed refusal (r6 sol B1): a stdout nobody drains may block
                 # that line, never the slot. Nothing is built after it; $heavy is cleared only once the release has run.
@@ -1860,7 +2443,7 @@ function Invoke-BuildGuard {
                     exit 3
                 }
                 if ($check -eq 1) {
-                    Write-BuildGuardLog ('admitted label={0} jobs={1} reason={2} peers=[{3}] freePhysGB={4} freeCommitGB={5} slot={6} hostProcs={7} perJobGB={8} jobsCap={9} bound={10} requested={11}' -f $Label, $jobs, $choice.Reason, ($choice.Peers -join ','), $mem.PhysGB, $mem.CommitGB, $(if ($ticket) { 'held' } else { 'none' }), ($choice.Procs ?? 'na'), [string]($choice.PerJobGB ?? 'na'), ($choice.Cap ?? 'na'), ($choice.Bound ?? 'na'), $RequestedJobs)
+                    Write-BuildGuardLog ('admitted label={0} jobs={1} reason={2} peers=[{3}] freePhysGB={4} freeCommitGB={5} slot={6} hostProcs={7} perJobGB={8} jobsCap={9} bound={10} requested={11} slots={12} slotBasis={13} slotIndex={14}' -f $Label, $jobs, $choice.Reason, ($choice.Peers -join ','), $mem.PhysGB, $mem.CommitGB, $(if ($ticket) { 'held' } else { 'none' }), ($choice.Procs ?? 'na'), [string]($choice.PerJobGB ?? 'na'), ($choice.Cap ?? 'na'), ($choice.Bound ?? 'na'), $RequestedJobs, $slotCount, $slotBasis, $(if ($ticket) { $ticket.Index } else { 'none' }))
                 }
             }
             $actionStarted = $true
@@ -1882,7 +2465,7 @@ function Invoke-BuildGuard {
         # The caller's preferences come back after both (r11): for an AllScope one this is the caller's own variable.
         . $guardPrefs
         try {
-            try { Exit-HeavySlot $heavy -ActionStarted:$actionStarted } finally { Complete-BuildGuardOutput }
+            try { Exit-HeavySlot $heavy -ActionStarted:$actionStarted } finally { Close-BuildGuardScanRunspace; Complete-BuildGuardOutput }
         } finally { . $callerPrefsBack }
     }
 }
@@ -1920,6 +2503,7 @@ $guardOptions = @{
     HeavySlotEtaMinutes  = $HeavySlotEtaMinutes
     HeavySlotWaitMinutes = $HeavySlotWaitMinutes
     HeavySlotClass       = $HeavySlotClass
+    BuildSlots           = $BuildSlots
 }
 if ($PrintJobs) {
     try { Invoke-BuildGuard -Label $Label -RequestedJobs $RequestedJobs -ExemptReason $ExemptReason -NoSlot -Options $guardOptions -Action {

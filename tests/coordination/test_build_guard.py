@@ -62,6 +62,14 @@ def _env(exempt=None, heavy_slot: Path = NO_HEAVY_SLOT, extra: dict = None) -> d
     # The one explicit test-only switch that lets -HostLogicalProcessors / -PerJobPeakGB LOOSEN the job count (adversary 656d1dde-A1):
     # on for every guard these tests start, off only in the cases that prove the public path (extra value None removes a variable).
     env["MLV_BUILD_GUARD_TEST_SEAM"] = "1"
+    # BUILD-SLOT-SCALE-TO-HOST-1: every case written for the one host-global slot runs at N = 1, so the slot count the guard
+    # would compute from the injected memory and processors never changes what those cases measure. The N-slot cases below
+    # remove it (extra value None) or set their own.
+    env["MLV_BUILD_SLOTS"] = "1"
+    # BUILD-SLOT-SCALE-TO-HOST-1 r2: the guard reads the canonical HEAVY_SLOT_COUNT from the registry (Machine, then User). No test
+    # reads the real registry: this seam (honoured only under MLV_BUILD_GUARD_TEST_SEAM=1) stands for it, absent in both scopes by
+    # default, so heavy-slot's count is 1 as before. The r2 cases below set their own.
+    env["MLV_BUILD_GUARD_TEST_HEAVY_SLOT_REG"] = json.dumps({"Machine": None, "User": None})
     if exempt is not None:
         env["MLV_BUILD_GUARD_EXEMPT"] = exempt
     for name, value in (extra or {}).items():
@@ -93,6 +101,7 @@ def box(tmp_path: Path) -> dict:
     return {
         "dir": tmp_path,
         "lock": tmp_path / "build-slot.lock",
+        "slot1": tmp_path / "build-slot-1.lock",  # BUILD-SLOT-SCALE-TO-HOST-1: the slot a build at N = 1 holds
         "exempt_log": tmp_path / "exempt.log",
         "marker": tmp_path / "ran.txt",
         "argv_echo": _write_argv_echo(tmp_path),
@@ -188,7 +197,7 @@ def test_memory_timeout_exits_3_with_the_typed_line_and_runs_nothing(box, low) -
     assert "BUILD_MEM_REFUSED" in done.stdout
     assert "need=6/8" in done.stdout
     assert not box["marker"].exists(), "a refused build must not start"
-    assert not box["lock"].exists(), "a memory refusal must not leave a slot behind"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "a memory refusal must not leave a slot behind"
 
 
 def test_exempt_reason_skips_the_memory_floor_and_is_logged(box) -> None:
@@ -249,7 +258,7 @@ def test_exempt_env_with_a_real_reason_skips_the_memory_floor(box) -> None:
 
 
 def test_exempt_build_still_takes_the_slot(box) -> None:
-    fragment = f"Write-Output \"held=$(Test-Path -LiteralPath '{box['lock']}')\""
+    fragment = f"Write-Output \"held=$(Test-Path -LiteralPath '{box['slot1']}')\""
     done = _guard(
         box,
         [LOW_PHYS],
@@ -259,7 +268,7 @@ def test_exempt_build_still_takes_the_slot(box) -> None:
     )
     assert done.returncode == 0, done.stdout + done.stderr
     assert "held=True" in done.stdout, "an exemption skips only the memory floor, never the slot"
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 # --- job count ---------------------------------------------------------------------------------
@@ -816,7 +825,7 @@ def test_command_mode_delivers_the_job_count_as_one_quoted_token(box) -> None:
 def test_command_mode_returns_the_childs_exit_code_and_releases_the_slot(box) -> None:
     done = _guard(box, OK_MEMORY, [], [], ["-Command", "cmd /c exit 9"])
     assert done.returncode == 9, done.stdout + done.stderr
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 @pytest.mark.parametrize(
@@ -831,14 +840,14 @@ def test_command_mode_returns_the_childs_exit_code_and_releases_the_slot(box) ->
 def test_command_mode_fails_when_the_fragment_fails_without_a_native_exit_code(box, fragment, reason) -> None:
     # BG-01: none of these touch LASTEXITCODE, so the guard used to report a failed build as exit 0.
     after = f"; Set-Content -LiteralPath '{box['marker']}' -Value ran -Encoding ascii"
-    probe = f"Set-Content -LiteralPath '{box['dir'] / 'held.txt'}' -Value $(Test-Path -LiteralPath '{box['lock']}'); "
+    probe = f"Set-Content -LiteralPath '{box['dir'] / 'held.txt'}' -Value $(Test-Path -LiteralPath '{box['slot1']}'); "
     done = _guard(box, OK_MEMORY, [], [], ["-Command", probe + fragment + after])
     assert done.returncode == 1, done.stdout + done.stderr
     assert "BUILD_GUARD_COMMAND_FAILED label=build" in done.stderr
     assert reason in done.stderr
     assert (box["dir"] / "held.txt").read_text(encoding="ascii").strip() == "True"
     assert not box["marker"].exists(), "the fragment must stop at its first failure"
-    assert not box["lock"].exists(), "the slot must be released after a failed fragment"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the slot must be released after a failed fragment"
 
 
 @pytest.mark.parametrize(
@@ -855,7 +864,7 @@ def test_command_mode_returns_native_exit_codes_unchanged(box, fragment, code) -
     done = _guard(box, OK_MEMORY, [], [], ["-Command", fragment])
     assert done.returncode == code, done.stdout + done.stderr
     assert "BUILD_GUARD_COMMAND_FAILED" not in done.stderr
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 @pytest.mark.parametrize(
@@ -875,7 +884,7 @@ def test_command_mode_stops_at_the_first_failing_native_command(box, first, code
     done = _guard(box, OK_MEMORY, [], [], ["-Command", f"{first}; {second}"])
     assert done.returncode == code, done.stdout + done.stderr
     assert "BUILD_GUARD_COMMAND_FAILED" not in done.stderr
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
     if code == 0:
         assert box["marker"].exists(), "a fragment with no failure must run to the end"
         return
@@ -898,7 +907,7 @@ def test_command_mode_fails_on_an_error_record_that_did_not_stop_the_fragment(bo
     assert "AFTER" in done.stdout
     assert "BUILD_GUARD_COMMAND_FAILED label=build lastNativeExit=0 errors=1" in done.stderr
     assert "BUILD_FAILED_CONTINUE" in done.stderr
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 @pytest.mark.parametrize(
@@ -914,7 +923,7 @@ def test_command_mode_does_not_invent_a_failure(box, fragment) -> None:
     assert done.returncode == 0, done.stdout + done.stderr
     assert "AFTER" in done.stdout
     assert "BUILD_GUARD_COMMAND_FAILED" not in done.stderr
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 @pytest.mark.parametrize(
@@ -945,7 +954,7 @@ def test_command_mode_adjudicates_every_way_out_of_the_fragment(box, fragment, c
     # were judged, so a failed build read as 0. fable r4: an error record before a failing native command
     # was dropped from the verdict. Every way out now reaches one verdict: a non-zero code is kept, error
     # records add the typed line (and turn a zero code into 1), and the slot is released on every path.
-    probe = f"Set-Content -LiteralPath '{box['dir'] / 'held.txt'}' -Value $(Test-Path -LiteralPath '{box['lock']}'); "
+    probe = f"Set-Content -LiteralPath '{box['dir'] / 'held.txt'}' -Value $(Test-Path -LiteralPath '{box['slot1']}'); "
     done = _guard(box, OK_MEMORY, [], [], ["-Command", probe + fragment])
     assert done.returncode == code, done.stdout + done.stderr
     typed_lines = [line for line in done.stderr.splitlines() if line.startswith("BUILD_GUARD_COMMAND_FAILED ")]
@@ -955,7 +964,7 @@ def test_command_mode_adjudicates_every_way_out_of_the_fragment(box, fragment, c
         if "BUILD_FAILED_EXIT" in fragment:
             assert "errors=1 " in typed_lines[0] and "BUILD_FAILED_EXIT" in typed_lines[0]
     assert (box["dir"] / "held.txt").read_text(encoding="ascii").strip() == "True"
-    assert not box["lock"].exists(), "the slot must be released on every way out of the fragment"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the slot must be released on every way out of the fragment"
 
 
 # BG-04 (sol r5): every way a native failure or error record can be observed and then masked, and where it
@@ -1030,7 +1039,7 @@ def test_command_mode_adjudicates_every_way_out_of_the_fragment(box, fragment, c
 def test_command_mode_never_lets_a_native_failure_be_masked(box, fragment, code, reason) -> None:
     # BG-04 (sol r5): a caught native failure followed by a native success read as 0. The first failing
     # native code now survives every masking shape in the table above, and the slot is released on each.
-    probe = f"Set-Content -LiteralPath '{box['dir'] / 'held.txt'}' -Value $(Test-Path -LiteralPath '{box['lock']}'); "
+    probe = f"Set-Content -LiteralPath '{box['dir'] / 'held.txt'}' -Value $(Test-Path -LiteralPath '{box['slot1']}'); "
     done = _guard(box, OK_MEMORY, [], [], ["-Command", probe + fragment])
     assert done.returncode == code, done.stdout + done.stderr
     typed_lines = [line for line in done.stderr.splitlines() if line.startswith("BUILD_GUARD_COMMAND_FAILED ")]
@@ -1041,13 +1050,13 @@ def test_command_mode_never_lets_a_native_failure_be_masked(box, fragment, code,
     if "CAUGHT" in fragment:
         assert "CAUGHT" in done.stdout, "the fragment's own catch still runs"
     assert (box["dir"] / "held.txt").read_text(encoding="ascii").strip() == "True"
-    assert not box["lock"].exists(), "the slot must be released on every way out of the fragment"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the slot must be released on every way out of the fragment"
 
 
 def test_command_mode_without_a_command_is_a_usage_error(box) -> None:
     done = _guard(box, OK_MEMORY, [], [], [])
     assert done.returncode == 2
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_library_mode_keeps_the_quoted_token_and_script_scope_results(box) -> None:
@@ -1056,15 +1065,17 @@ def test_library_mode_keeps_the_quoted_token_and_script_scope_results(box) -> No
         "param([string]$Guard, [string]$Echo, [string]$Py, [string]$Lock, [string]$Mem, [string]$Table)\n"
         ". $Guard -Library\n"
         "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; HostLogicalProcessors = 32; PollSeconds = 0.2 }\n"
+        # BUILD-SLOT-SCALE-TO-HOST-1: the slot held is build-slot-1.lock beside the -LockPath given.
+        "$script:slotFile = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Lock), 'build-slot-1.lock')\n"
         "Invoke-BuildGuard -Label 'lib-test' -Options $opts -Action {\n"
         "    param($Jobs)\n"
         "    $script:seen = $Jobs\n"
         "    $script:out = @(& $Py $Echo \"-j$Jobs\" 2>&1 | ForEach-Object { [string]$_ })\n"
         "    $script:rc = $LASTEXITCODE\n"
-        "    $script:lockWhileBuilding = Test-Path -LiteralPath $Lock\n"
+        "    $script:lockWhileBuilding = Test-Path -LiteralPath $script:slotFile\n"
         "}\n"
         "Write-Output \"seen=$seen rc=$rc held=$lockWhileBuilding out=$($out -join '|')\"\n"
-        "Write-Output \"lockAfter=$(Test-Path -LiteralPath $Lock)\"\n",
+        "Write-Output \"lockAfter=$((Test-Path -LiteralPath $script:slotFile) -or (Test-Path -LiteralPath $Lock))\"\n",
         encoding="ascii",
     )
     done = _ps(
@@ -1111,21 +1122,24 @@ def _run_with_slot(box: dict, extra: list = ()) -> subprocess.CompletedProcess:
 
 
 def test_slot_is_held_while_building_and_gone_afterwards(box) -> None:
-    fragment = f"Write-Output \"held=$(Test-Path -LiteralPath '{box['lock']}')\""
+    # BUILD-SLOT-SCALE-TO-HOST-1: the slot is build-slot-<k>.lock beside -LockPath (k = 1 at N = 1); the legacy path is never written.
+    slot = box["dir"] / "build-slot-1.lock"
+    fragment = f"Write-Output \"held=$(Test-Path -LiteralPath '{slot}') legacy=$(Test-Path -LiteralPath '{box['lock']}')\""
     done = _guard(box, OK_MEMORY, [], [], ["-Command", fragment])
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "held=True" in done.stdout
-    assert not box["lock"].exists()
+    assert "held=True legacy=False" in done.stdout
+    assert not slot.exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_release_leaves_a_successors_lock_alone(box) -> None:
     # A successor reclaimed the slot while this build ran (for example after expiry): its lock must survive.
     successor = json.dumps({"ownerPid": 1, "startTicks": 1, "expiresTicks": 1, "label": "successor"})
-    fragment = f"Set-Content -LiteralPath '{box['lock']}' -Value '{successor}' -Encoding ascii -NoNewline"
+    slot = box["dir"] / "build-slot-1.lock"
+    fragment = f"Set-Content -LiteralPath '{slot}' -Value '{successor}' -Encoding ascii -NoNewline"
     done = _guard(box, OK_MEMORY, [], [], ["-Command", fragment])
     assert done.returncode == 0, done.stdout + done.stderr
-    assert box["lock"].exists(), "release must never delete another owner's lock"
-    assert json.loads(box["lock"].read_text(encoding="ascii"))["label"] == "successor"
+    assert slot.exists(), "release must never delete another owner's lock"
+    assert json.loads(slot.read_text(encoding="ascii"))["label"] == "successor"
 
 
 def test_release_reads_and_deletes_the_lock_under_the_slot_mutex(box) -> None:
@@ -1148,7 +1162,7 @@ def test_release_reads_and_deletes_the_lock_under_the_slot_mutex(box) -> None:
     )
     holder = subprocess.Popen(
         [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(holder_script),
-         "-Name", mutex, "-Lock", str(box["lock"]), "-Go", str(go), "-Ready", str(ready), "-Result", str(result)]
+         "-Name", mutex, "-Lock", str(box["dir"] / "build-slot-1.lock"), "-Go", str(go), "-Ready", str(ready), "-Result", str(result)]
     )
     try:
         fragment = (
@@ -1163,7 +1177,7 @@ def test_release_reads_and_deletes_the_lock_under_the_slot_mutex(box) -> None:
             holder.wait()
     assert done.returncode == 0, done.stdout + done.stderr
     assert result.read_text(encoding="ascii").strip() == "lockWhileHeld=True", "release ran outside the mutex"
-    assert not box["lock"].exists(), "release must still delete our own lock once the mutex is free"
+    assert not (box["dir"] / "build-slot-1.lock").exists(), "release must still delete our own lock once the mutex is free"
 
 
 def test_reclaim_waits_for_the_slot_mutex(box) -> None:
@@ -1203,7 +1217,7 @@ def test_reclaim_waits_for_the_slot_mutex(box) -> None:
     assert done.returncode == 0, done.stdout + done.stderr
     assert "reclaiming stale build slot (owner-dead)" in done.stderr
     assert box["marker"].exists()
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_two_contenders_for_one_stale_slot_admit_exactly_one_owner(box) -> None:
@@ -1245,7 +1259,7 @@ def test_two_contenders_for_one_stale_slot_admit_exactly_one_owner(box) -> None:
     admitted = [n for n in (1, 2) if (box["dir"] / f"admitted-{n}.txt").exists()]
     assert len(admitted) == 1, outs
     assert sum("BUILD_SLOT_BUSY" in out for out, _ in outs) == 1, outs
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_stale_lock_with_a_dead_owner_is_reclaimed(box) -> None:
@@ -1254,7 +1268,7 @@ def test_stale_lock_with_a_dead_owner_is_reclaimed(box) -> None:
     assert done.returncode == 0, done.stdout + done.stderr
     assert "reclaiming stale build slot (owner-dead)" in done.stderr
     assert box["marker"].exists()
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_expired_lock_is_reclaimed_even_when_its_owner_pid_is_alive(box) -> None:
@@ -1304,6 +1318,805 @@ def test_live_unexpired_lock_blocks_the_build_with_slot_busy(box) -> None:
         holder.wait()
 
 
+# --- N build slots (BUILD-SLOT-SCALE-TO-HOST-1) ------------------------------------------------
+# Owner order 2026-12-03: the one host-global slot serialised every product compile on a 32-thread, ~94 GB host. The guard now
+# holds N slots, build-slot-<k>.lock beside -LockPath, N = max(1, min(floor(procs / 8), floor(free GB / per-build floor))) or an
+# explicit -BuildSlots / MLV_BUILD_SLOTS in 1..8. A live legacy build-slot.lock (an older guard) counts as one slot in use.
+# Every case reads injected processors and memory, never the host, and is bounded by _ps's timeout or its own.
+
+NO_SLOT_PIN = {"MLV_BUILD_SLOTS": None}
+BIG_MEMORY = [{"freePhysGB": 94, "freeCommitGB": 60}]  # memory for 8 slots of 6 GB, so only the case under test binds N
+
+
+def _slot_lock(box: dict, k: int) -> Path:
+    return box["dir"] / f"build-slot-{k}.lock"
+
+
+def _live_holder() -> tuple:
+    holder = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-Command", "Start-Sleep -Seconds 120"])
+    probe = _ps(["-Command", f"(Get-Process -Id {holder.pid}).StartTime.ToUniversalTime().Ticks"])
+    assert probe.returncode == 0, probe.stderr
+    return holder, int(probe.stdout.strip())
+
+
+def _seed_lock(path: Path, owner_pid: int, start_ticks: int, expires_in_minutes: float = 60, label: str = "seeded-slot") -> None:
+    now_ticks = 621355968000000000 + int(time.time() * 10_000_000)
+    path.write_text(json.dumps({"ownerPid": owner_pid, "startTicks": start_ticks, "startUtc": "test",
+                                "expiresTicks": now_ticks + int(expires_in_minutes * 60 * 10_000_000),
+                                "label": label, "host": "test"}), encoding="ascii")
+
+
+def _admitted_line(done: subprocess.CompletedProcess) -> str:
+    return next((l for l in done.stderr.splitlines() if "[build-guard] admitted label=" in l), "")
+
+
+def _private_mutex(box: dict) -> list:
+    # r4: a test that expects a typed BUSY inside a ~2 s deadline gets its own slot mutex: the default Global\MLV-BuildGuardSlot is shared
+    # by every guard on the host, so a parallel chunk run (or a live lane) made it read heldBy=[acquire-mutex-busy] instead of the holder.
+    return ["-MutexName", f"Local\\MLV-BuildGuardTest-r4-{os.getpid()}-{abs(hash(str(box['dir'])))}"]
+
+
+def _slots_of(done: subprocess.CompletedProcess) -> int:
+    m = re.search(r" slots=(\d+) ", _admitted_line(done) + " ")
+    assert m, done.stdout + done.stderr
+    return int(m.group(1))
+
+
+@pytest.mark.parametrize(
+    "procs, free, expected",
+    [
+        (32, 10, 1),    # floor(10 / 6) = 1
+        (32, 13, 2),    # memory binds: floor(13 / 6) = 2
+        (32, 46, 4),    # threads bind: floor(32 / 8) = 4 (the measured 2026-12-03 host)
+        (16, 46, 2),
+        (8, 94, 1),
+        (4, 94, 1),     # never below one
+        (64, 94, 8),
+        (128, 400, 8),  # never above eight
+    ],
+)
+def test_n_slots_is_computed_from_injected_processors_and_memory(box, procs, free, expected) -> None:
+    done = _print_jobs(box, [{"freePhysGB": free, "freeCommitGB": 40}], [], ["-HostLogicalProcessors", str(procs)], env_extra=NO_SLOT_PIN)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _slots_of(done) == expected, _admitted_line(done)
+    assert "slotBasis=computed" in _admitted_line(done)
+
+
+@pytest.mark.parametrize(
+    "param, env, expected, basis",
+    [
+        ("3", None, 3, "override"),
+        (None, "5", 5, "override"),
+        ("2", "7", 2, "override"),   # the parameter outranks the environment
+        ("8", None, 8, "override"),
+        ("1", None, 1, "override"),
+    ],
+)
+def test_n_slots_override_from_parameter_or_environment(box, param, env, expected, basis) -> None:
+    extra = ["-HostLogicalProcessors", "32"] + (["-BuildSlots", param] if param is not None else [])
+    done = _print_jobs(box, [{"freePhysGB": 94, "freeCommitGB": 40}], [], extra, env_extra={"MLV_BUILD_SLOTS": env})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _slots_of(done) == expected, _admitted_line(done)
+    assert f"slotBasis={basis}" in _admitted_line(done)
+    assert "BUILD_SLOTS_OVERRIDE_REFUSED" not in done.stderr
+
+
+@pytest.mark.parametrize("source", ["param", "env"])
+@pytest.mark.parametrize("value", ["0", "9", "-1", "2.5", "abc", "1e1", "99999999999", "3 4"])
+def test_n_slots_override_out_of_range_or_not_an_integer_fails_closed_to_computed(box, source, value) -> None:
+    extra = ["-HostLogicalProcessors", "32"] + (["-BuildSlots", value] if source == "param" else [])
+    env = {"MLV_BUILD_SLOTS": value if source == "env" else None}
+    done = _print_jobs(box, [{"freePhysGB": 13, "freeCommitGB": 40}], [], extra, env_extra=env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _slots_of(done) == 2, "fails closed to the computed N (32 procs, 13 GB): " + _admitted_line(done)
+    assert "slotBasis=computed" in _admitted_line(done)
+    refused = [l for l in done.stderr.splitlines() if "BUILD_SLOTS_OVERRIDE_REFUSED" in l]
+    assert len(refused) == 1, done.stderr
+    assert f"source={source}" in refused[0] and "range=1..8" in refused[0] and "using=computed" in refused[0], refused[0]
+
+
+def test_n_slots_a_refused_parameter_does_not_fall_through_to_the_environment(box) -> None:
+    done = _print_jobs(box, [{"freePhysGB": 13, "freeCommitGB": 40}], [], ["-HostLogicalProcessors", "32", "-BuildSlots", "0"],
+                       env_extra={"MLV_BUILD_SLOTS": "6"})
+    assert _slots_of(done) == 2, _admitted_line(done)
+
+
+@pytest.mark.parametrize(
+    "slots_env, free, peers, expected",
+    [
+        ("1", 46, [], "-j16"),   # one slot: the single-build count, unchanged
+        ("2", 46, [], "-j8"),    # threads 16, memory floor(23 / 2.5) = 9, cap 16 / 2 = 8
+        ("4", 46, [], "-j4"),    # threads 8, memory floor(11.5 / 2.5) = 4, cap 4
+        ("8", 94, [], "-j2"),    # threads 4, memory 4, cap 2
+        (None, 46, [], "-j4"),   # computed N = 4 on the measured host
+        ("2", 46, "peer", "-j8"),  # with N > 1 the share is already divided: a live peer does not halve it again
+        ("1", 46, "peer", "-j8"),  # with N = 1 a live peer halves, as before
+    ],
+)
+def test_n_slots_per_build_job_count_is_the_host_share_divided_by_n(box, slots_env, free, peers, expected) -> None:
+    table = [_row(4242, "cc1plus.exe")] if peers == "peer" else []
+    done = _print_jobs(box, [{"freePhysGB": free, "freeCommitGB": 60}], table, ["-HostLogicalProcessors", "32"],
+                       env_extra={"MLV_BUILD_SLOTS": slots_env})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.strip() == expected, _admitted_line(done)
+
+
+def _hold_fragment(box: dict, n: int, release: Path) -> str:
+    return (
+        f"Set-Content -LiteralPath '{box['dir'] / f'admitted-{n}.txt'}' -Value ok -Encoding ascii; "
+        f"$d = (Get-Date).AddSeconds(45); "
+        f"while (-not (Test-Path -LiteralPath '{release}') -and (Get-Date) -lt $d) {{ Start-Sleep -Milliseconds 50 }}"
+    )
+
+
+def _start_guard(box: dict, fragment: str, mutex: str, memory_file: str, table_file: str, extra=(), env_extra=None) -> subprocess.Popen:
+    return subprocess.Popen(
+        [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(GUARD),
+         "-HostLogicalProcessors", "32", "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"]),
+         "-ExemptLogPath", str(box["exempt_log"]), "-MutexName", mutex, *FAST, *extra, "-Command", fragment],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_env(extra=env_extra),
+    )
+
+
+def test_n_slots_two_concurrent_builds_are_both_admitted_when_n_is_two(box) -> None:
+    release = box["dir"] / "release.txt"
+    memory_file = _write_json(box["dir"] / "memory.json", [{"freePhysGB": 13, "freeCommitGB": 40}])  # computed N = 2
+    table_file = _write_json(box["dir"] / "table.json", [])
+    mutex = f"Local\\MLV-BuildGuardTest-{os.getpid()}-{time.time_ns()}"
+    guards = [_start_guard(box, _hold_fragment(box, n, release), mutex, memory_file, table_file, ["-DeadlineMinutes", "0.5"], NO_SLOT_PIN)
+              for n in (1, 2)]
+    try:
+        deadline = time.monotonic() + 60
+        while not all((box["dir"] / f"admitted-{n}.txt").exists() for n in (1, 2)):
+            assert time.monotonic() < deadline and all(g.poll() is None for g in guards), \
+                [g.communicate(timeout=30) if g.poll() is not None else "running" for g in guards]
+            time.sleep(0.05)
+        # Both hold a slot at the same time, each its own lock file.
+        assert _slot_lock(box, 1).exists() and _slot_lock(box, 2).exists()
+        assert not box["lock"].exists(), "the legacy lock is never written by an N-slot guard"
+        release.write_text("go", encoding="ascii")
+        outs = [g.communicate(timeout=60) for g in guards]
+    finally:
+        for g in guards:
+            if g.poll() is None:
+                g.kill()
+                g.wait()
+    assert [g.returncode for g in guards] == [0, 0], outs
+    indexes = sorted(re.search(r"slotIndex=(\d+)", err).group(1) for _, err in outs)
+    assert indexes == ["1", "2"], outs
+    assert not _slot_lock(box, 1).exists() and not _slot_lock(box, 2).exists(), "each slot is released in finally"
+
+
+def test_n_slots_a_third_build_is_refused_slot_busy_when_n_is_two(box) -> None:
+    release = box["dir"] / "release.txt"
+    memory_file = _write_json(box["dir"] / "memory.json", [{"freePhysGB": 13, "freeCommitGB": 40}])
+    table_file = _write_json(box["dir"] / "table.json", [])
+    mutex = f"Local\\MLV-BuildGuardTest-{os.getpid()}-{time.time_ns()}"
+    guards = [_start_guard(box, _hold_fragment(box, n, release), mutex, memory_file, table_file, ["-DeadlineMinutes", "0.5"], NO_SLOT_PIN)
+              for n in (1, 2)]
+    try:
+        deadline = time.monotonic() + 60
+        while not all((box["dir"] / f"admitted-{n}.txt").exists() for n in (1, 2)):
+            assert time.monotonic() < deadline and all(g.poll() is None for g in guards), "the two holders were not both admitted"
+            time.sleep(0.05)
+        third = _guard(box, [{"freePhysGB": 13, "freeCommitGB": 40}], [], ["-MutexName", mutex, *FAST, "-DeadlineMinutes", "0.03"],
+                       ["-Command", _marker_command(box)], env_extra=NO_SLOT_PIN)
+        release.write_text("go", encoding="ascii")
+        outs = [g.communicate(timeout=60) for g in guards]
+    finally:
+        for g in guards:
+            if g.poll() is None:
+                g.kill()
+                g.wait()
+    assert third.returncode == 3, third.stdout + third.stderr
+    assert "BUILD_SLOT_BUSY" in third.stdout
+    assert "slot1" in third.stdout and "slot2" in third.stdout, third.stdout
+    assert not box["marker"].exists(), "the third build must not run"
+    assert [g.returncode for g in guards] == [0, 0], outs
+
+
+def test_n_slots_seeded_live_slot_locks_fill_n_and_refuse(box) -> None:
+    holder, ticks = _live_holder()
+    try:
+        # r4: the holders record the N they took their share at (3); a record without one is an unknown N and limits the count to 1.
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, 3)
+        _seed_slots_record(_slot_lock(box, 2), holder.pid, ticks, 3)
+        done = _guard(box, BIG_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
+        assert done.returncode == 3, done.stdout + done.stderr
+        assert "BUILD_SLOT_BUSY" in done.stdout and f"pid={holder.pid}" in done.stdout
+        assert not box["marker"].exists()
+        assert _slot_lock(box, 1).exists() and _slot_lock(box, 2).exists(), "live owners' locks survive a refused contender"
+        # One more slot admits it, in slot 3.
+        fragment = f"Write-Output \"held3=$(Test-Path -LiteralPath '{_slot_lock(box, 3)}')\""
+        ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "3"], ["-Command", fragment])
+        assert ok.returncode == 0, ok.stdout + ok.stderr
+        assert "held3=True" in ok.stdout and "slotIndex=3" in _admitted_line(ok)
+        assert not _slot_lock(box, 3).exists()
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_n_slots_a_slot_above_n_held_by_a_wider_guard_still_counts(box) -> None:
+    # A guard that computed N = 4 holds slot 4; this one computes N = 2: slot 4 is one in use, slot 1 is free, so it is admitted.
+    holder, ticks = _live_holder()
+    try:
+        # r4: the wider guard recorded its N (4); a record without one is an unknown N and limits the count to 1.
+        _seed_slots_record(_slot_lock(box, 4), holder.pid, ticks, 4)
+        ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "2"], ["-Command", "cmd /c exit 0"])
+        assert ok.returncode == 0, ok.stdout + ok.stderr
+        assert "slotIndex=1" in _admitted_line(ok)
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, 4)
+        busy = _guard(box, BIG_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
+        assert busy.returncode == 3 and "BUILD_SLOT_BUSY" in busy.stdout, busy.stdout + busy.stderr
+        assert "slot4" in busy.stdout, busy.stdout
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_n_slots_a_live_legacy_lock_limits_n_to_one_and_the_newcomer_waits(box) -> None:
+    # r4 sol B1 (was: a live legacy lock counted as one slot in use and an N = 2 or 3 build joined it). An older guard's record has no N,
+    # and that guard may have taken the whole host share (-j16 with no compiler peer), so a divided-share build beside it over-commits
+    # the host: the legacy holder limits the count to ONE, like a numbered slot whose record cannot be read.
+    holder, ticks = _live_holder()
+    try:
+        _write_lock(box, holder.pid, ticks, expires_in_minutes=60)
+        for slots in ("2", "3"):
+            busy = _guard(box, BIG_MEMORY, [], [*FAST, *_private_mutex(box), "-DeadlineMinutes", "0.03", "-BuildSlots", slots], ["-Command", _marker_command(box)])
+            assert busy.returncode == 3 and "BUILD_SLOT_BUSY" in busy.stdout, busy.stdout + busy.stderr
+            assert "1 of 1 slots in use" in busy.stdout, busy.stdout
+            assert "legacy" in busy.stdout and f"pid={holder.pid}" in busy.stdout, busy.stdout
+            assert not box["marker"].exists(), "nothing runs beside a live legacy holder"
+            assert not any(box["dir"].glob("build-slot-?.lock")), "no numbered slot is taken beside a live legacy holder"
+        assert box["lock"].exists(), "a live legacy lock is never removed"
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_r4_sol_b1_repro_32_procs_46gb_count_3_a_live_legacy_j16_holder_makes_the_newcomer_wait(box) -> None:
+    # The reviewer's literal input: 32 processors, 46 GB free, canonical count 3, a live legacy -j16 holder. Before: slot 1 and -j5 beside
+    # the legacy holder (21 jobs, 52.5 GB budgeted against 46 GB). After: wait.
+    holder, ticks = _live_holder()
+    try:
+        _write_lock(box, holder.pid, ticks, expires_in_minutes=60)
+        busy = _heavy(box, "run", [*FAST, *_private_mutex(box), "-DeadlineMinutes", "0.03", "-Command", _marker_command(box)],
+                      extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None}, memory=[{"freePhysGB": 46, "freeCommitGB": 60}])
+        assert busy.returncode == 3 and "BUILD_SLOT_BUSY" in busy.stdout, busy.stdout + busy.stderr
+        assert "1 of 1 slots in use" in busy.stdout and "legacy" in busy.stdout, busy.stdout
+        assert not box["marker"].exists()
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_n_slots_an_expired_legacy_lock_does_not_count(box) -> None:
+    _write_lock(box, os.getpid(), 1, expires_in_minutes=-1)
+    holder, ticks = _live_holder()
+    try:
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, 2)   # r4: a holder that recorded its N (an unknown N limits the count to 1)
+        ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "2"], ["-Command", "cmd /c exit 0"])
+        assert ok.returncode == 0, ok.stdout + ok.stderr
+        assert "slotIndex=2" in _admitted_line(ok)
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_n_slots_a_stale_slot_lock_is_reclaimed_per_slot(box) -> None:
+    _seed_lock(_slot_lock(box, 1), _dead_pid(), 1)
+    done = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "2"], ["-Command", _marker_command(box)])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"reclaiming stale build slot (owner-dead): {_slot_lock(box, 1)}" in done.stderr
+    assert "slotIndex=1" in _admitted_line(done)
+    assert box["marker"].exists() and not _slot_lock(box, 1).exists()
+
+
+def _seed_slots_record(path: Path, owner_pid: int, start_ticks: int, slots, expires_ticks: int = None) -> None:
+    now_ticks = 621355968000000000 + int(time.time() * 10_000_000)
+    rec = {"ownerPid": owner_pid, "startTicks": start_ticks, "startUtc": "test",
+           "expiresTicks": now_ticks + 60 * 60 * 10_000_000 if expires_ticks is None else expires_ticks,
+           "label": "seeded-slot", "host": "test"}
+    if slots is not None:
+        rec["slots"] = slots
+    path.write_text(json.dumps(rec), encoding="ascii")
+
+
+def test_n_slots_adversary_a1_a_holder_that_took_the_whole_share_admits_nobody_beside_it(box) -> None:
+    # d060c362-A1: A ran at N = 1 (16 jobs); B at N = 2 must not join it, or the host runs 24 jobs.
+    holder, ticks = _live_holder()
+    try:
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, 1)
+        busy = _guard(box, BIG_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
+        assert busy.returncode == 3 and "BUILD_SLOT_BUSY" in busy.stdout, busy.stdout + busy.stderr
+        assert "1 of 1 slots in use" in busy.stdout, busy.stdout
+        assert not box["marker"].exists()
+        # A holder that divided by 2 admits one more.
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, 2)
+        ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "2"], ["-Command", "cmd /c exit 0"])
+        assert ok.returncode == 0 and "slotIndex=2" in _admitted_line(ok), ok.stdout + ok.stderr
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_n_slots_adversary_a1_the_slot_record_carries_its_n(box) -> None:
+    fragment = f"Write-Output (Get-Content -LiteralPath '{_slot_lock(box, 1)}' -Raw)"
+    done = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "3"], ["-Command", fragment])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert json.loads(done.stdout.strip().splitlines()[-1])["slots"] == 3
+
+
+@pytest.mark.parametrize("free, override, expected", [(10, "8", 1), (13, "8", 2), (46, "8", 7), (94, "8", 8)])
+def test_n_slots_adversary_a2_an_override_never_goes_past_the_memory_bound(box, free, override, expected) -> None:
+    done = _print_jobs(box, [{"freePhysGB": free, "freeCommitGB": 60}], [], ["-HostLogicalProcessors", "32", "-BuildSlots", override])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _slots_of(done) == expected, _admitted_line(done)
+    if expected < int(override):
+        assert "slotBasis=override-memory-capped" in _admitted_line(done)
+    # Each build's share keeps the per-job budget: N x jobs x 2.5 GB never exceeds the free memory sampled (jobs >= 2 floor aside).
+    jobs = int(done.stdout.strip()[2:])
+    assert expected * jobs * 2.5 <= max(free, expected * 2 * 2.5), _admitted_line(done)
+
+
+def test_n_slots_adversary_a3_a_slot_record_with_an_out_of_range_expiry_is_a_held_slot_not_a_guard_error(box) -> None:
+    holder, ticks = _live_holder()
+    try:
+        _seed_slots_record(_slot_lock(box, 8), holder.pid, ticks, None, expires_ticks=9223372036854775807)
+        done = _guard(box, OK_MEMORY, [], [*FAST, *_private_mutex(box), "-DeadlineMinutes", "0.03", "-BuildSlots", "1"], ["-Command", "cmd /c exit 0"])
+        assert done.returncode == 3, done.stdout + done.stderr
+        assert "BUILD_GUARD_ERROR" not in done.stdout and "BUILD_SLOT_BUSY" in done.stdout, done.stdout
+        assert "expiresUtc=unreadable" in done.stdout, done.stdout
+        # The legacy lock with the same record is read the same way.
+        _slot_lock(box, 8).unlink()
+        _seed_slots_record(box["lock"], holder.pid, ticks, None, expires_ticks=9223372036854775807)
+        legacy = _guard(box, OK_MEMORY, [], [*FAST, *_private_mutex(box), "-DeadlineMinutes", "0.03"], ["-Command", "cmd /c exit 0"])
+        assert legacy.returncode == 3 and "BUILD_GUARD_ERROR" not in legacy.stdout, legacy.stdout + legacy.stderr
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_n_slots_adversary2_a1_a_build_under_the_one_slot_machine_heavy_slot_runs_at_n_1(box) -> None:
+    # 4921c603-A1: with a canonical heavy-slot count of 1 (absent in the registry seam, _env's default) heavy-slot is one slot for
+    # every build, taken before the build slot, so builds are serial there; dividing by a computed N = 4 gave the one build that runs
+    # 4 jobs instead of 16. r2: the cap is the canonical count, here 1.
+    done = _heavy(box, "run", ["-Command", "cmd /c exit 0"], extra={"MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    line = _admitted_line(done)
+    assert "slots=1 slotBasis=heavy-slot-count:1:none+computed" in line and "jobs=16" in line, line
+    over = _heavy(box, "run", ["-Command", "cmd /c exit 0", "-BuildSlots", "4"], memory=BIG_MEMORY, extra={"MLV_BUILD_SLOTS": None})
+    assert "slots=1 slotBasis=heavy-slot-count:1:none+override" in _admitted_line(over), over.stdout + over.stderr
+
+
+def test_n_slots_adversary2_a1_print_jobs_answers_for_a_build_under_the_heavy_slot(box) -> None:
+    done = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "32"], env_extra={"MLV_BUILD_SLOTS": None, "MLV_HEAVY_SLOT_CMD": str(HEAVY_STUB)})
+    assert done.returncode == 0 and done.stdout.strip() == "-j16", done.stdout + done.stderr
+    assert "slots=1 slotBasis=heavy-slot-count:1:none+computed" in _admitted_line(done)
+    # Without a usable heavy-slot (fail open) the computed N applies.
+    open_ = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "32"], env_extra=NO_SLOT_PIN)
+    assert "slots=4 slotBasis=computed" in _admitted_line(open_), open_.stderr
+
+
+# --- BUILD-SLOT-SCALE-TO-HOST-1 r2: the canonical heavy-slot count ------------------------------------------------------------
+# The hub set HEAVY_SLOT_COUNT=3 at user scope (ledger 2026-12-01T17:48:34Z), so heavy-slot admits three units, but every guarded
+# build stayed on slot 0: the guard stripped the count (heavy-slot's default 1) and forced N = 1. The guard still strips every
+# INHERITED HEAVY_SLOT_* variable, and now gives heavy-slot the count read fresh from the registry (Machine scope first, then User;
+# a whole number 1..16; anything else, or absent, is 1), never from its own environment, and caps N at that count
+# (slotBasis=heavy-slot-count:<n>:<scope>+<the other basis>).
+
+
+def _reg(machine=None, user=None) -> dict:
+    return {"MLV_BUILD_GUARD_TEST_HEAVY_SLOT_REG": json.dumps({"Machine": machine, "User": user})}
+
+
+def test_r2_a_registry_count_of_3_reaches_heavy_slot_and_caps_n_at_3(box) -> None:
+    done = _heavy(box, "run", ["-Command", "cmd /c exit 0"], extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    [call] = _stub_calls(box)
+    assert call["slotEnv"]["count"] == "3", call["slotEnv"]
+    line = _admitted_line(done)
+    # Computed N is 4 (32 procs / 8, 94 GB / 6); the count caps it at 3, and the host share is divided by 3:
+    # threads floor(32 / 3) = 10, memory floor(94 / 3 / 2.5) = 12, cap max(2, floor(16 / 3)) = 5.
+    assert " slots=3 slotBasis=heavy-slot-count:3:user+computed " in line + " ", line
+    assert "jobs=5 " in line, line
+
+
+def test_r2_the_count_caps_an_override_and_memory_still_caps_the_count(box) -> None:
+    over = _heavy(box, "run", ["-Command", "cmd /c exit 0", "-BuildSlots", "8"], extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None},
+                  memory=BIG_MEMORY)
+    assert over.returncode == 0, over.stdout + over.stderr
+    assert " slots=3 slotBasis=heavy-slot-count:3:user+override " in _admitted_line(over) + " ", _admitted_line(over)
+    # 13 GB free: the memory bound (floor(13 / 6) = 2) is below the count, so N = 2 and both caps are named.
+    low = _heavy(box, "run", ["-Command", "cmd /c exit 0"], extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None},
+                 memory=[{"freePhysGB": 13, "freeCommitGB": 60}])
+    assert low.returncode == 0, low.stdout + low.stderr
+    assert " slots=2 slotBasis=heavy-slot-count:3:user+computed " in _admitted_line(low) + " ", _admitted_line(low)
+
+
+def test_r2_print_jobs_answers_with_the_canonical_count(box) -> None:
+    done = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "32"],
+                       env_extra={**_reg(machine="2"), "MLV_BUILD_SLOTS": None, "MLV_HEAVY_SLOT_CMD": str(HEAVY_STUB)})
+    assert done.returncode == 0 and done.stdout.strip() == "-j8", done.stdout + done.stderr
+    assert " slots=2 slotBasis=heavy-slot-count:2:machine+computed " in _admitted_line(done) + " ", _admitted_line(done)
+
+
+@pytest.mark.parametrize("machine, user, count, scope", [
+    (None, "1", "1", "user"), (None, "3", "3", "user"), ("1", None, "1", "machine"), ("3", None, "3", "machine"),
+    # Machine scope first: a machine value decides even when the user value differs.
+    ("1", "3", "1", "machine"), ("3", "1", "3", "machine"), (" 16 ", None, "16", "machine"), ("03", None, "3", "machine"),
+])
+def test_r2_an_inherited_count_is_ignored_and_the_registry_decides(box, machine, user, count, scope) -> None:
+    done = _heavy(box, "run", ["-Command", "cmd /c exit 0", "-BuildSlots", "1"],
+                  extra={**_reg(machine=machine, user=user), "HEAVY_SLOT_COUNT": "2"}, memory=BIG_MEMORY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    [call] = _stub_calls(box)
+    assert call["slotEnv"]["count"] == count, call["slotEnv"]
+    assert f"slotBasis=heavy-slot-count:{count}:{scope}+" in _admitted_line(done), _admitted_line(done)
+
+
+@pytest.mark.parametrize("machine, user, scope", [
+    (None, None, "none"), (None, "", "none"), (None, "   ", "none"), ("", None, "none"),
+    (None, "0", "user-invalid"), (None, "17", "user-invalid"), (None, "abc", "user-invalid"), (None, "3.0", "user-invalid"),
+    (None, "+3", "user-invalid"), (None, "-1", "user-invalid"), (None, "0x3", "user-invalid"), (None, "3 3", "user-invalid"),
+    (None, "99999999999999999999", "user-invalid"), (None, "٣", "user-invalid"), (None, "３", "user-invalid"),
+    # A machine value that is not a count fails closed to 1; it never falls through to a valid user value.
+    ("garbage", "3", "machine-invalid"), ("0", "3", "machine-invalid"), ("17", "3", "machine-invalid"),
+])
+def test_r2_a_count_that_is_absent_or_not_a_whole_number_1_to_16_is_1(box, machine, user, scope) -> None:
+    done = _heavy(box, "run", ["-Command", "cmd /c exit 0"],
+                  extra={**_reg(machine=machine, user=user), "HEAVY_SLOT_COUNT": "3", "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    [call] = _stub_calls(box)
+    assert call["slotEnv"]["count"] == "1", call["slotEnv"]
+    assert " slots=1 " in _admitted_line(done) and f"slotBasis=heavy-slot-count:1:{scope}+computed" in _admitted_line(done), _admitted_line(done)
+
+
+@pytest.mark.parametrize("seam", ["{", "[3]", "\"3\"", "{\"Machine\": [3]}", "{\"User\": {\"n\": 3}}",
+                                  # r3 adversary bc7014fd-A3: a valid Machine value never hides an invalid User one.
+                                  "{\"Machine\": \"3\", \"User\": []}"])
+def test_r2_an_unreadable_registry_seam_is_1(box, seam) -> None:
+    done = _heavy(box, "run", ["-Command", "cmd /c exit 0"],
+                  extra={"MLV_BUILD_GUARD_TEST_HEAVY_SLOT_REG": seam, "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    [call] = _stub_calls(box)
+    assert call["slotEnv"]["count"] == "1", call["slotEnv"]
+    assert " slots=1 " in _admitted_line(done), _admitted_line(done)
+
+
+def test_r2_the_registry_seam_counts_only_under_the_test_switch_and_a_failed_read_is_1() -> None:
+    reader = (f". '{GUARD}' -Library\n"
+              "function Get-HeavySlotRegistryText { param($Scope) if ($Scope -eq 'User') { '2' } else { $null } }\n"
+              "$c = Get-HeavySlotCanonicalCount; Write-Output ('count=' + $c.Count + ' scope=' + $c.Scope)\n")
+    off = _ps(["-Command", reader], env_extra={**_reg(user="7"), "MLV_BUILD_GUARD_TEST_SEAM": None})
+    assert "count=2 scope=user" in off.stdout, off.stdout + off.stderr
+    on = _ps(["-Command", reader], env_extra=_reg(user="7"))
+    assert "count=7 scope=user" in on.stdout, on.stdout + on.stderr
+    failing = (f". '{GUARD}' -Library\n"
+               "function Get-HeavySlotRegistryText { param($Scope) throw 'registry read denied' }\n"
+               "$c = Get-HeavySlotCanonicalCount; Write-Output ('count=' + $c.Count + ' scope=' + $c.Scope)\n")
+    denied = _ps(["-Command", failing], env_extra={"MLV_BUILD_GUARD_TEST_SEAM": None})
+    assert "count=1 scope=machine-unreadable" in denied.stdout, denied.stdout + denied.stderr
+
+
+def test_r2_a_held_record_is_canonical_for_one_slot_below_the_canonical_count(tmp_path) -> None:
+    records = {
+        "zeroOfOne": {"slotName": "Global\\HeavySlot", "slotCount": 1, "slots": [0]},
+        "zeroOfThree": {"slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [0]},
+        "twoOfThree": {"slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [2]},
+        "oneOfTwo": {"slotName": "Global\\HeavySlot", "slotCount": 2, "slots": [1]},
+        "threeOfThree": {"slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [3]},
+        "twoSlots": {"slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [0, 1]},
+        "negative": {"slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [-1]},
+        "otherSet": {"slotName": "Global\\HeavySlotTest", "slotCount": 3, "slots": [1]},
+    }
+    for ticket, rec in records.items():
+        _write_json(tmp_path / f"{ticket}.json", {**rec, "ticket": ticket, "pid": 1})  # r6 sol B3: a record names its own ticket and pid
+    passes = {1: {"zeroOfOne"}, 3: {"zeroOfThree", "twoOfThree"}}
+    for count, ok in passes.items():
+        done = _ps(["-Command",
+                    f". '{GUARD}' -Library\n$script:HeavySlotHeldDir = '{tmp_path}'\n"
+                    + "".join(f"Write-Output ('{p}:1 -> ' + [string](Test-HeavySlotHeldCanonical '{p}:1' {count}))\n" for p in records)])
+        out = done.stdout + done.stderr
+        for p in records:
+            if p in ok:
+                assert re.search(rf"^{p}:1 -> $", done.stdout, re.M), (count, out)
+            else:
+                assert re.search(rf"^{p}:1 -> \S", done.stdout, re.M), (count, out)
+
+
+def test_r2_an_ancestor_on_a_slot_of_the_canonical_count_is_passed_through(box) -> None:
+    # A nested guarded build under a holder of slot 2 of the canonical three runs under that slot; dropping it would make the chain
+    # wait for a second slot (all three nested chains would then deadlock). A holder of slot 1 of two is still not canonical.
+    held_dir = box["dir"] / "held"
+    held_dir.mkdir()
+    _write_json(held_dir / "t-3.json", {"ticket": "t-3", "pid": 4242, "slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [2]})
+    _write_json(held_dir / "t-2.json", {"ticket": "t-2", "pid": 4242, "slotName": "Global\\HeavySlot", "slotCount": 2, "slots": [1]})
+    for ticket, passed in (("t-3", True), ("t-2", False)):
+        log = box["dir"] / "stub.log"
+        if log.exists():
+            log.unlink()
+        held = f"{ticket}:4242"
+        done = _library_driver(
+            box,
+            f"$script:HeavySlotHeldDir = '{held_dir}'\n"
+            "Invoke-BuildGuard -Label 'build' -Options $opts -Action { param($Jobs) Write-Output \"built=$Jobs\" }\n",
+            str(box["lock"]),
+            extra={**_reg(user="3"), "HEAVY_SLOT_HELD": held, "HEAVY_SLOT_HELD_START": "2026-12-03T00:00:00.0000000Z",
+                   "HEAVY_SLOT_HELD_NAME": "Global\\HeavySlot"},
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+        [call] = _stub_calls(box)
+        assert call["slotEnv"]["count"] == "3", call["slotEnv"]
+        assert (call["slotEnv"]["held"] == held) is passed, (ticket, call["slotEnv"], done.stderr)
+
+
+def test_r2_adversary_a1_an_unreadable_slot_that_cannot_be_reclaimed_still_limits_n_to_one(box) -> None:
+    # adversary a0ef2b66-A1: an unreadable numbered slot older than 60 s is reclaimed; when the delete fails (held open with no share)
+    # the state came back without Slots/Unreadable, so it counted as one slot in use but did not lower the limit, and a -BuildSlots 2
+    # guard took slot 2 beside a holder that may have taken the whole share.
+    lock = _slot_lock(box, 1)
+    lock.write_text("{\"ownerPid\": ", encoding="ascii")
+    old = time.time() - 120
+    os.utime(lock, (old, old))
+    holder = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-Command",
+                               f"$f = [IO.File]::Open('{lock}', 'Open', 'Read', 'None'); Write-Output held; [Console]::Out.Flush(); Start-Sleep -Seconds 60; $f.Dispose()"],
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        done = _guard(box, BIG_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
+        assert done.returncode == 3 and "BUILD_SLOT_BUSY" in done.stdout, done.stdout + done.stderr
+        assert "stale-lock-not-removed (unreadable)" in done.stdout, done.stdout
+        assert not box["marker"].exists() and not _slot_lock(box, 2).exists()
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_r2_adversary_a3_a_lower_host_processor_count_never_loosens_the_job_count_outside_the_seam(box) -> None:
+    # adversary a0ef2b66-A3: outside the test seam -HostLogicalProcessors may only tighten. N was computed from the tightened count, so
+    # a lower count gave a smaller N and a LARGER per-build share (32 actual: default N=4 -> 4 jobs; 16 given -> N=2 -> 8 jobs).
+    actual = os.cpu_count() or 1
+    seam_off = {"MLV_BUILD_GUARD_TEST_SEAM": None, "MLV_BUILD_SLOTS": None}
+    default = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "0"], env_extra=seam_off)
+    lower = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", str(max(1, actual // 2))], env_extra=seam_off)
+    assert default.returncode == 0 and lower.returncode == 0, default.stderr + lower.stderr
+    jobs_default, jobs_lower = int(default.stdout.strip()[2:]), int(lower.stdout.strip()[2:])
+    assert jobs_lower <= jobs_default, (_admitted_line(default), _admitted_line(lower))
+    assert _slots_of(lower) == _slots_of(default), (_admitted_line(default), _admitted_line(lower))
+
+
+# --- BUILD-SLOT-SCALE-TO-HOST-1 r3 (adversary bc7014fd A1, A2) ----------------------------------------------------------------
+# A1: "under the heavy slot" was read from a nonblank inherited HEAVY_SLOT_HELD, or from any lease, so a build that runs WITHOUT
+# the slot (shim missing, a bogus or non-canonical inherited holder, heavy-slot's own owner=none fail-open) took the heavy-slot
+# cap: N collapsed to the count (1) while the job share stayed the single-build one (16). Only a canonical holder applies the cap.
+
+
+@pytest.mark.parametrize("held", ["bogus", "r3-no-such-ticket-7f1c:4242"])
+def test_r3_adversary_a1_a_non_canonical_inherited_holder_without_a_shim_is_not_under_the_heavy_slot(box, held) -> None:
+    env = {"HEAVY_SLOT_HELD": held, "MLV_BUILD_SLOTS": None}
+    printed = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "32"], env_extra=env)
+    assert printed.returncode == 0 and printed.stdout.strip() == "-j4", printed.stdout + printed.stderr
+    assert " slots=4 slotBasis=computed " in _admitted_line(printed) + " ", _admitted_line(printed)
+    built = _guard(box, BIG_MEMORY, [], [], ["-Command", "cmd /c exit 0"], env_extra=env)
+    assert built.returncode == 0, built.stdout + built.stderr
+    line = _admitted_line(built)
+    assert " slots=4 slotBasis=computed " in line + " " and "jobs=4 " in line, line
+
+
+def test_r3_adversary_a1_only_a_canonical_inherited_holder_applies_the_count_without_a_shim(box) -> None:
+    # r6 sol B3: with no shim the guard verifies the holder itself, so the holder is this test process (a live ancestor of the guard).
+    held_dir = box["dir"] / "held"
+    held_dir.mkdir()
+    start = _proc_start_iso(os.getpid())
+    _write_json(held_dir / "t-3.json", {"ticket": "t-3", "pid": os.getpid(), "pidStart": start, "slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [2]})
+    _write_json(held_dir / "t-2.json", {"ticket": "t-2", "pid": os.getpid(), "pidStart": start, "slotName": "Global\\HeavySlot", "slotCount": 2, "slots": [1]})
+    big = _write_json(box["dir"] / "big-memory.json", BIG_MEMORY)
+    for ticket, basis in (("t-3", " slots=3 slotBasis=heavy-slot-count:3:user+computed "), ("t-2", " slots=4 slotBasis=computed ")):
+        done = _library_driver(
+            box,
+            f"$script:HeavySlotHeldDir = '{held_dir}'\n$opts.MemoryProbeFile = '{big}'\n"
+            "Invoke-BuildGuard -Label 'build' -Options $opts -Action { param($Jobs) Write-Output \"built=$Jobs\" }\n",
+            str(box["lock"]),
+            extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None, "MLV_HEAVY_SLOT_CMD": str(NO_HEAVY_SLOT), "HEAVY_SLOT_HELD": f"{ticket}:{os.getpid()}",
+                   "HEAVY_SLOT_HELD_START": start},
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert basis in _admitted_line(done) + " ", (ticket, _admitted_line(done))
+
+
+def test_r3_adversary_a1_a_lease_heavy_slot_ran_without_its_slot_is_not_under_the_heavy_slot(box) -> None:
+    # heavy-slot's own fail-open (M6): it runs the holder unguarded, so the holder writes owner=none. That build holds no slot.
+    done = _heavy(box, "unguarded", ["-Command", "cmd /c exit 0"], extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    line = _admitted_line(done)
+    assert " slots=4 slotBasis=computed " in line + " " and "jobs=4 " in line, line
+    # Control: the same stub WITH its slot (owner=<pid>@<ticks>) is under the count.
+    held = _heavy(box, "run", ["-Command", "cmd /c exit 0"], extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+    assert " slots=3 slotBasis=heavy-slot-count:3:user+computed " in _admitted_line(held) + " ", _admitted_line(held)
+
+
+# A2: the slot and job limits were script variables. A Library caller that froze one (ReadOnly) before dot-sourcing kept its
+# value, because the guard's own assignment failed nonterminating under ErrorActionPreference=Continue: 16 slots, 2 jobs each.
+_FROZEN_LIMITS = (
+    "$ErrorActionPreference = 'Continue'\n"
+    "Set-Variable -Scope Script -Name BuildGuardSlotsMax -Value 16 -Option ReadOnly\n"
+    "Set-Variable -Scope Script -Name BuildGuardProcsPerSlot -Value 4 -Option ReadOnly\n"
+    "Set-Variable -Scope Script -Name BuildGuardJobsCap -Value 64 -Option ReadOnly\n"
+    "Set-Variable -Scope Script -Name BuildGuardJobsMin -Value 1 -Option ReadOnly\n"
+    "Set-Variable -Scope Script -Name BuildGuardPerJobGB -Value 0.1 -Option ReadOnly\n"
+    "Set-Variable -Scope Script -Name BuildGuardUnknownMemoryJobs -Value 64 -Option ReadOnly\n"
+)
+
+
+def test_r3_adversary_a2_a_caller_cannot_pre_set_the_slot_and_job_limits(box) -> None:
+    done = _library_driver(
+        box,
+        "Write-Output ('ov=' + (Resolve-BuildGuardSlotOverride '16' $null).Slots)\n"
+        "Write-Output ('cnt=' + (Resolve-BuildGuardSlotCount -LogicalProcessors 32 -FreePhysGB 94 -FloorGB 6).Slots)\n"
+        "Write-Output ('max=' + (Resolve-BuildGuardSlotCount -LogicalProcessors 512 -FreePhysGB 10000 -FloorGB 6).Slots)\n"
+        "Write-Output ('act=' + (Resolve-BuildGuardActualProcessors -EnvironmentCount 64 -OsCount $null))\n"
+        "Write-Output ('unk=' + (Get-BuildGuardJobChoice -LogicalProcessors 64 -FreePhysGB $null -PeersLive $false).Jobs)\n"
+        "Invoke-BuildGuard -Label 'build' -Options $opts -Action { param($Jobs) Write-Output \"built=$Jobs\" }\n",
+        str(box["lock"]),
+        prelude=_FROZEN_LIMITS,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    out = done.stdout
+    assert "ov=0" in out, out + done.stderr  # 16 is outside 1..8: refused, the computed N is used
+    assert "cnt=4" in out and "max=8" in out, out  # 8 processors per slot, at most 8 slots
+    assert "act=4" in out and "unk=4" in out, out  # the unknown-figure default stays 4
+    # 32 processors, 10 GB free, N = 1: floor(10 / 2.5) = 4 jobs, never 10 / 0.1 capped at 64.
+    assert "built=4" in out, out + done.stderr
+
+
+def test_r3_adversary_a2_sibling_print_jobs_refuses_defaults_a_caller_froze(box) -> None:
+    # -NoSlot never reaches Enter-HeavySlot's frozen-variable refusal, yet its N reads the memory floor: frozen defaults with the floor off
+    # gave N = 8 from memory alone.
+    done = _library_driver(
+        box,
+        "Invoke-BuildGuard -Label 'jobs' -Options $opts -NoSlot -Action { param($Jobs) Write-Output \"jobs=$Jobs\" }\n",
+        str(box["lock"]),
+        prelude="$ErrorActionPreference = 'Continue'\nSet-Variable -Scope Script -Name BuildGuardDefaults -Option ReadOnly "
+                "-Value @{ MinFreePhysGB = 0; MinFreeCommitGB = 0; DeadlineMinutes = 0; PollSeconds = 0.2; MutexName = 'Local\\r3-frozen' }\n",
+    )
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_GUARD_REFUSED label=jobs reason=caller-frozen-variable name=BuildGuardDefaults " in done.stdout, done.stdout + done.stderr
+    assert "jobs=" not in done.stdout
+
+
+def test_r3_adversary_a2_the_limits_are_literals_no_caller_can_seed() -> None:
+    text = GUARD.read_text(encoding="utf-8")
+    for name in ("BuildGuardSlotsMax", "BuildGuardProcsPerSlot", "BuildGuardJobsCap", "BuildGuardJobsMin", "BuildGuardPerJobGB",
+                 "BuildGuardUnknownMemoryJobs"):
+        assert f"$script:{name}" not in text, name
+
+
+def test_n_slots_adversary2_a2_a_numbered_slot_whose_record_cannot_be_read_limits_n_to_one(box) -> None:
+    # 4921c603-A2: a live holder's record held open without a read share read as "no N", so a second build joined a build at N = 1.
+    holder, ticks = _live_holder()
+    try:
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, 1)
+        fragment = "cmd /c exit 0"
+        done = _ps(["-Command",
+                    f"$h = [IO.File]::Open('{_slot_lock(box, 1)}', 'Open', 'Read', 'None'); "
+                    f"try {{ & '{GUARD}' -MemoryProbeFile '{_write_json(box['dir'] / 'memory.json', BIG_MEMORY)}' "
+                    f"-ProcessTableFile '{_write_json(box['dir'] / 'table.json', [])}' -LockPath '{box['lock']}' -ExemptLogPath '{box['exempt_log']}' "
+                    f"-HostLogicalProcessors 32 -PollSeconds 0.2 -DeadlineMinutes 0.03 -BuildSlots 2 -Command '{fragment}'; Write-Output \"rc=$LASTEXITCODE\" }} "
+                    "finally { $h.Dispose() }"], env_extra=NO_SLOT_PIN)
+        assert "rc=3" in done.stdout and "BUILD_SLOT_BUSY" in done.stdout, done.stdout + done.stderr
+        assert "1 of 1 slots in use" in done.stdout, done.stdout
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+@pytest.mark.parametrize("value", [1.6, 0, 9, True, [1], None])
+def test_n_slots_adversary2_a3_a_slots_field_that_is_not_a_whole_number_1_to_8_is_not_recorded(box, value) -> None:
+    # 4921c603-A3: [int]1.6 is 2, so a malformed field must not read as a recorded N. r4 sol B1 sibling: "not recorded" is an UNKNOWN N
+    # (the holder may have taken the whole share), which limits the count to ONE, like a record that cannot be read at all. Before r4
+    # this guard joined such holders (slotIndex=3 beside two of them).
+    holder, ticks = _live_holder()
+    try:
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, value)
+        _seed_slots_record(_slot_lock(box, 2), holder.pid, ticks, value)
+        busy = _guard(box, BIG_MEMORY, [], [*FAST, *_private_mutex(box), "-DeadlineMinutes", "0.03", "-BuildSlots", "8"], ["-Command", _marker_command(box)])
+        assert busy.returncode == 3 and "BUILD_SLOT_BUSY" in busy.stdout, busy.stdout + busy.stderr
+        assert "2 of 1 slots in use" in busy.stdout, busy.stdout
+        assert not box["marker"].exists()
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_r4_sol_b1_sibling_a_recorded_n_still_admits_beside_a_holder_of_the_same_n(box) -> None:
+    # The fail-closed rule is for an UNKNOWN N only: two builds that both recorded N = 3 still run side by side.
+    holder, ticks = _live_holder()
+    try:
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, 3)
+        ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "3"], ["-Command", "cmd /c exit 0"])
+        assert ok.returncode == 0 and "slotIndex=2" in _admitted_line(ok), ok.stdout + ok.stderr
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+# --- BUILD-SLOT-SCALE-TO-HOST-1 r4: Fable B1 (exclusive-short holds every slot) and B2 (the memory bound counts the 2-job minimum) ----
+
+
+def test_r4_fable_b1_an_exclusive_short_build_on_a_count_3_host_is_one_build_at_the_single_build_share(box) -> None:
+    # exclusive-short is whole-machine in heavy-slot (it takes every slot), so one build runs: slots=1 and the single-build job count,
+    # never the share of 3 (-j5, a third of the pre-PR -j16).
+    shared = _heavy(box, "run", ["-Command", "cmd /c exit 0"], extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+    assert " slots=3 slotBasis=heavy-slot-count:3:user+computed " in _admitted_line(shared) + " " and "jobs=5 " in _admitted_line(shared)
+    for override in ([], ["-BuildSlots", "8"]):
+        done = _heavy(box, "run", ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "12", *override, "-Command", "cmd /c exit 0"],
+                      extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+        assert done.returncode == 0, done.stdout + done.stderr
+        line = _admitted_line(done)
+        assert " slots=1 " in line and "slotBasis=heavy-slot-whole:3:user+" in line and "jobs=16 " in line, line
+        assert _stub_calls(box)[-1]["slotEnv"]["count"] == "3", "heavy-slot still gets the canonical count"
+
+
+def test_r4_fable_b1_sibling_print_jobs_for_an_exclusive_short_build_answers_the_single_build_share(box) -> None:
+    done = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "32", "-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "12"],
+                       env_extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None, "MLV_HEAVY_SLOT_CMD": str(HEAVY_STUB)})
+    assert done.returncode == 0 and done.stdout.strip() == "-j16", done.stdout + done.stderr
+    assert " slots=1 " in _admitted_line(done) + " " and "heavy-slot-whole:3:user+" in _admitted_line(done), _admitted_line(done)
+
+
+@pytest.mark.parametrize("floor, per_job, free, expected_slots", [
+    ("1", None, 7, 1),       # (i)   7 GB free, 3 slots of 2 jobs = 15 GB budgeted against 7 GB
+    ("0", None, 3, 1),       # (ii)  the floor off: the 2-job minimum still costs 5 GB per build
+    ("6", "4", 13, 1),       # (iii) per-job 4 GB: the 2-job minimum costs 8 GB per build, so floor(13 / 8) = 1
+    ("1", None, 10, 2),      # 2 builds of 2 jobs = 10 GB fit in 10 GB
+    ("6", None, 46, 4),      # the default floor and per-job: unchanged (4 builds of 4 jobs = 40 GB)
+    ("6", "4", 46, 4),       # floor(46 / max(6, 8)) = 5, threads bind at 4
+])
+def test_r4_fable_b2_n_never_commits_more_than_the_free_sample_at_the_two_job_minimum(box, floor, per_job, free, expected_slots) -> None:
+    extra = ["-HostLogicalProcessors", "32", "-MinFreePhysGB", floor, *(["-PerJobPeakGB", per_job] if per_job else [])]
+    done = _print_jobs(box, [{"freePhysGB": free, "freeCommitGB": 60}], [], extra, env_extra=NO_SLOT_PIN)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _slots_of(done) == expected_slots, _admitted_line(done)
+    jobs = int(done.stdout.strip().removeprefix("-j"))
+    per = float(per_job or 2.5)
+    # The invariant, for every N >= 2: N builds at their job count stay inside the free sample.
+    if expected_slots >= 2:
+        assert expected_slots * jobs * per <= free, (expected_slots, jobs, per, free)
+
+
+def test_r4_fable_b2_an_override_never_goes_past_the_two_job_minimum_bound(box) -> None:
+    done = _print_jobs(box, [{"freePhysGB": 7, "freeCommitGB": 60}], [], ["-HostLogicalProcessors", "32", "-MinFreePhysGB", "1", "-BuildSlots", "8"],
+                       env_extra=NO_SLOT_PIN)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _slots_of(done) == 1 and "override-memory-capped" in _admitted_line(done), _admitted_line(done)
+
+
+def test_r4_fable_b2_differential_the_per_build_memory_floor_matches_an_exact_oracle(box) -> None:
+    # Oracle: fractions.Fraction. N by memory = floor(free / max(floor, 2 x per-job)); every N >= 2 fits N x 2 x per-job inside free.
+    from fractions import Fraction
+    import math
+    # The test seam (MLV_BUILD_GUARD_TEST_SEAM=1, set for every guard here) takes -PerJobPeakGB as given, so the oracle takes it as given too.
+    for floor, per_job, free in [("1", "2.5", 7), ("0", "2.5", 3), ("6", "4", 13), ("1", "3", 12), ("2", "1", 9), ("5", "2.5", 15), ("6", "2.5", 94)]:
+        per = Fraction(per_job)
+        bound = max(Fraction(floor), 2 * per)
+        expected = max(1, min(8, math.floor(Fraction(free) / bound)))   # 128 processors: the processor bound is 16, above 8
+        done = _print_jobs(box, [{"freePhysGB": free, "freeCommitGB": 60}], [],
+                           ["-HostLogicalProcessors", "128", "-MinFreePhysGB", floor, "-PerJobPeakGB", per_job], env_extra=NO_SLOT_PIN)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert _slots_of(done) == expected, (floor, per_job, free, expected, _admitted_line(done))
+        if expected >= 2:
+            assert expected * 2 * per <= free, (floor, per_job, free)
+
+
+def test_n_slots_print_jobs_takes_no_slot(box) -> None:
+    done = _print_jobs(box, [{"freePhysGB": 46, "freeCommitGB": 60}], [], ["-HostLogicalProcessors", "32"], env_extra=NO_SLOT_PIN)
+    assert done.returncode == 0 and done.stdout.strip() == "-j4", done.stdout + done.stderr
+    assert "slotIndex=none" in _admitted_line(done)
+    assert not any(box["dir"].glob("build-slot*.lock"))
+
+
 # --- the machine heavy slot (MLV-VM-HEAVY-SLOT-ADOPT-1) -----------------------------------------
 
 
@@ -1339,7 +2152,7 @@ def test_heavy_slot_is_outermost_and_the_build_exit_passes_through(box) -> None:
     stamp = box["dir"] / "built-at.txt"
     fragment = (
         f"Set-Content -LiteralPath '{stamp}' -Value ([DateTime]::UtcNow.ToString('o')) -Encoding ascii; "
-        f"Write-Output \"held=$(Test-Path -LiteralPath '{box['lock']}')\"; cmd /c exit 9"
+        f"Write-Output \"held=$(Test-Path -LiteralPath '{box['slot1']}')\"; cmd /c exit 9"
     )
     done = _heavy(box, "run", ["-Command", fragment])
     assert done.returncode == 9, done.stdout + done.stderr
@@ -1354,7 +2167,7 @@ def test_heavy_slot_is_outermost_and_the_build_exit_passes_through(box) -> None:
     assert call["expectSha"] == _stub_sha() and call["expectKeeper"] == "1"
     # Outermost: the holder (heavy-slot's child) started before the build ran and ended after it.
     assert call["childStart"] < stamp.read_text(encoding="ascii").strip() < call["childEnd"]
-    assert not Path(argv[sep - 1]).exists() and not box["lock"].exists()
+    assert not Path(argv[sep - 1]).exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_each_call_gets_a_fresh_exit_file(box) -> None:
@@ -1371,7 +2184,7 @@ def test_a_marked_75_is_a_requeue_never_a_build_failure(box) -> None:
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build code=75 ticket=stub-" in done.stdout
     assert "BUILD_HEAVY_SLOT_COULD_NOT_CHECK" not in done.stdout
     assert "BUILD_GUARD_COMMAND_FAILED" not in done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built or held without the heavy slot"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built or held without the heavy slot"
 
 
 @pytest.mark.parametrize(
@@ -1468,7 +2281,7 @@ def test_a_pin_mismatch_refuses_before_anything_runs(box) -> None:
     assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=pin-mismatch" in done.stdout
     assert f"expected={PINNED_HEAVY_SLOT_SHA} actual={_stub_sha()}" in done.stdout
     assert _stub_calls(box) == [], "heavy-slot is never called"
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 # --- STAGE-BUILD-HEAVY-SLOT-TIMEOUT-LOSES-TURN-1: a staging build's wait is bounded by its driver's deadline -------------
@@ -2539,7 +3352,7 @@ def test_a_ready_file_from_a_holder_that_already_exited_is_a_requeue(box) -> Non
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build code=0 ticket=stub-" in done.stdout, done.stdout + done.stderr
     assert "reason=holder-exited-after-ready" in done.stdout
     assert "heavy-slot: admitted" not in done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
     assert list((box["dir"] / "heavy-slot").iterdir()) == []
 
 
@@ -2646,7 +3459,7 @@ def test_heavy_slots_own_pin_mismatch_refuses_before_the_build(box) -> None:
     done = _heavy(box, "pinwarn", ["-Command", _marker_command(box)])
     assert done.returncode == 3, done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=pin-mismatch-at-run" in done.stdout
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
     [call] = _stub_calls(box)
     assert call["childEnd"], "the slot was given back before the refusal"
 
@@ -2662,7 +3475,7 @@ def test_a_ready_file_from_an_ended_holder_is_a_requeue_while_heavy_slot_still_r
     assert done.returncode == 3, done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build code=0 ticket=stub-" in done.stdout
     assert "reason=holder-exited-after-ready" in done.stdout
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_a_string_wait_is_numeric_in_the_hung_tool_bound(box) -> None:
@@ -2684,7 +3497,7 @@ def test_an_unreadable_heavy_slot_log_at_admission_fails_closed(box) -> None:
     done = _heavy(box, "locklog", ["-Command", _marker_command(box)])
     assert done.returncode == 1, done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_COULD_NOT_CHECK label=build code=1 reason=heavy-slot log unreadable at admission" in done.stdout
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
     [call] = _stub_calls(box)
     assert call["childEnd"], "the slot was given back"
 
@@ -2763,7 +3576,7 @@ def test_a_heavy_slot_lost_while_waiting_for_memory_is_a_requeue_before_the_acti
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build code=0 ticket=stub-" in done.stdout, done.stdout + done.stderr
     assert "reason=holder-exited-before-action" in done.stdout
     assert "HEAVY_SLOT_LOST_DURING_ACTION" not in done.stdout + done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
     assert list((box["dir"] / "heavy-slot").iterdir()) == []
 
 
@@ -2801,7 +3614,7 @@ def test_a_ready_file_whose_slot_owner_died_is_no_admission(box) -> None:
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build " in done.stdout, done.stdout + done.stderr
     assert re.search(r"reason=(slot-owner|holder)-exited-after-ready", done.stdout), done.stdout
     assert "heavy-slot: admitted" not in done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built on a slot whose owner is gone"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built on a slot whose owner is gone"
     assert "holder-ended=True" in done.stdout, "the orphaned holder is stopped while the host lives on"
 
 
@@ -2821,7 +3634,7 @@ def test_a_heavy_slot_lost_during_the_process_census_is_a_requeue_before_the_act
     assert "heavy-slot: admitted" in done.stderr
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build " in done.stdout and "reason=holder-exited-before-action" in done.stdout, done.stdout + done.stderr
     assert "HEAVY_SLOT_LOST_DURING_ACTION" not in done.stdout + done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
 
 
 def test_a_holder_that_outlived_its_slot_owner_still_sees_the_release(box) -> None:
@@ -2903,7 +3716,7 @@ def test_a_partly_written_ready_file_never_skips_the_owner_check(box) -> None:
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build " in done.stdout, done.stdout + done.stderr
     assert "reason=slot-owner-exited-after-ready" in done.stdout, done.stdout
     assert "heavy-slot: admitted" not in done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built before the owner line is read"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built before the owner line is read"
 
 
 def test_a_complete_ready_file_that_does_not_parse_is_could_not_check(box) -> None:
@@ -2914,7 +3727,7 @@ def test_a_complete_ready_file_that_does_not_parse_is_could_not_check(box) -> No
     assert done.returncode == 1, done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_COULD_NOT_CHECK label=build code=1 reason=ready file unreadable" in done.stdout, done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_REQUEUE" not in done.stdout and "heavy-slot: admitted" not in done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 @pytest.mark.parametrize("final", ["none", "empty"])
@@ -2927,7 +3740,7 @@ def test_an_incomplete_ready_file_left_by_an_ended_heavy_slot_is_could_not_check
     assert "BUILD_HEAVY_SLOT_COULD_NOT_CHECK label=build code=1 reason=ready file incomplete (heavy-slot exit 1)" in done.stdout, \
         done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_REQUEUE" not in done.stdout and "heavy-slot: admitted" not in done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
     # r8 (3e68ca85-A1): the partial record's written holder line names a holder that has ended, so everything goes; an empty
     # one names nobody, so nothing proves its holder gone and the stop file stays.
     left = sorted(p.suffix for p in (box["dir"] / "heavy-slot").iterdir())
@@ -3074,7 +3887,7 @@ def test_a_slot_owner_whose_start_time_is_not_the_exported_one_is_no_admission(b
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build " in done.stdout, done.stdout + done.stderr
     assert re.search(r"reason=(slot-owner|holder)-exited-after-ready", done.stdout), done.stdout
     assert "heavy-slot: admitted" not in done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_a_slot_lost_while_the_admitted_line_is_written_is_a_requeue_before_the_action(box) -> None:
@@ -3093,7 +3906,7 @@ def test_a_slot_lost_while_the_admitted_line_is_written_is_a_requeue_before_the_
     assert done.returncode == 3, done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build " in done.stdout and "reason=holder-exited-before-action" in done.stdout, done.stdout + done.stderr
     assert "HEAVY_SLOT_LOST_DURING_ACTION" not in done.stdout + done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
 
 
 # r10 (sol r9 B1, row 8): the loss label follows whether the action started. Every release reached before the action (the
@@ -3133,7 +3946,7 @@ def test_a_holder_lost_before_the_memory_deadline_refusal_is_not_lost_during_the
     _assert_lost_before_the_action(box, done)
     assert "BUILD_MEM_REFUSED label=build freePhysGB=0 freeCommitGB=0" in done.stdout, done.stdout
     assert done.stdout.index("BUILD_HEAVY_SLOT_REQUEUE") < done.stdout.index("BUILD_MEM_REFUSED"), "the slot goes back first"
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
     assert list((box["dir"] / "heavy-slot").iterdir()) == []
 
 
@@ -3162,7 +3975,7 @@ def test_a_throw_before_the_action_with_the_holder_gone_is_not_lost_during_the_a
     )
     assert "caught=census exploded" in done.stdout, done.stdout + done.stderr
     _assert_lost_before_the_action(box, done)
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_a_holder_lost_before_a_path_refusal_is_not_lost_during_the_action(box) -> None:
@@ -3408,6 +4221,8 @@ def test_inherited_slot_selection_variables_never_reach_heavy_slot(box) -> None:
     # r5b adversary 7cea1a1d-A1: HEAVY_SLOT_NAME picks other mutexes, HEAVY_SLOT_COUNT raises the capacity, HEAVY_SLOT_DIR
     # moves the queue and HEAVY_SLOT_KEEPER_OWNER relaxes the keeper check. A guarded build always takes the canonical
     # machine slot, so none of them is passed on, whichever caller (build-release, qscreen-probe, attr-3) set it.
+    # BUILD-SLOT-SCALE-TO-HOST-1 r2: the count heavy-slot gets is the canonical registry count (absent in _env's seam, so 1), never
+    # the inherited 2.
     done = _library_driver(
         box,
         "Invoke-BuildGuard -Label 'build' -Options $opts -Action { param($Jobs) Write-Output \"built=$Jobs\" }\n",
@@ -3417,7 +4232,7 @@ def test_inherited_slot_selection_variables_never_reach_heavy_slot(box) -> None:
     )
     assert done.returncode == 0 and "built=4" in done.stdout, done.stdout + done.stderr
     [call] = _stub_calls(box)
-    assert call["slotEnv"] == {"name": None, "count": None, "dir": None, "keeperOwner": None,
+    assert call["slotEnv"] == {"name": None, "count": "1", "dir": None, "keeperOwner": None,
                                "held": None, "heldStart": None, "heldName": None}, call["slotEnv"]
 
 
@@ -3447,7 +4262,7 @@ def test_only_a_held_record_for_slot_0_of_one_counts_as_the_canonical_slot(tmp_p
         "upper": {"slotName": "Global\\HEAVYSLOT", "slotCount": 1, "slots": [0]},
     }
     for ticket, rec in records.items():
-        _write_json(tmp_path / f"{ticket}.json", rec)
+        _write_json(tmp_path / f"{ticket}.json", {**rec, "ticket": ticket, "pid": 1})  # r6 sol B3: a record names its own ticket and pid
     (tmp_path / "junk.json").write_text("{", encoding="ascii")
     probes = ["canon:1", "two:1", "zeroOfTwo:1", "other:1", "upper:1", "missing:1", "junk:1", "no-pid"]
     done = _ps(["-Command",
@@ -3471,7 +4286,7 @@ def test_r15_pass16_a2_a_held_record_field_that_is_an_array_is_not_the_scalar_it
         "nameObj": {**canon, "slotName": {"n": "Global\\HeavySlot"}},
     }
     for ticket, rec in records.items():
-        _write_json(tmp_path / f"{ticket}.json", rec)
+        _write_json(tmp_path / f"{ticket}.json", rec if isinstance(rec, list) else {**rec, "ticket": ticket, "pid": 1})
     probes = list(records)
     done = _ps(["-Command",
                 f". '{GUARD}' -Library\n$script:HeavySlotHeldDir = '{tmp_path}'\n"
@@ -3578,7 +4393,7 @@ def test_a_wait_the_hung_tool_bound_cannot_hold_is_refused_before_heavy_slot_sta
     assert _stub_calls(box) == [], "heavy-slot is never started"
     hs = box["dir"] / "heavy-slot"
     assert not hs.exists() or list(hs.iterdir()) == []
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_the_hung_tool_bound_is_monotonic() -> None:
@@ -3660,7 +4475,7 @@ def test_a_marker_of_any_shape_is_a_typed_verdict_in_a_strict_mode_host(box, sha
         assert done.returncode == code, out
         assert f"BUILD_HEAVY_SLOT_COULD_NOT_CHECK label=build code={code} reason=" in done.stdout, out
         assert "BUILD_HEAVY_SLOT_REQUEUE" not in done.stdout, out
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built on a marker verdict"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built on a marker verdict"
 
 
 def test_a_foreign_marker_in_a_strict_mode_host_is_refused_as_foreign(box) -> None:
@@ -3699,7 +4514,8 @@ def test_the_other_json_records_read_in_a_strict_mode_host_never_throw(box, text
     out = done.stdout + done.stderr
     assert "threw=" not in done.stdout, out
     if text != "null":
-        assert "fresh acquired=False held=lock-being-written" in done.stdout, out
+        # BUILD-SLOT-SCALE-TO-HOST-1: -LockPath is the legacy lock, counted as one slot in use while it is being written.
+        assert "fresh acquired=False held=1 of 1 slots in use: legacy lock-being-written" in done.stdout, out
     assert "old acquired=True" in done.stdout, out
     assert "mem=0/0" in done.stdout and "jobs=4" in done.stdout, out
 
@@ -3805,7 +4621,7 @@ def test_an_undrained_full_stderr_never_keeps_the_heavy_slot(box) -> None:
     assert released, f"the heavy slot was still held {_RELEASE_BOUND_S} s after launch behind an undrained stderr"
     assert took < _RELEASE_BOUND_S
     assert code == 0, "the guard stayed blocked on its own diagnostics after the release"
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_an_undrained_full_stdout_gives_the_heavy_slot_back_before_the_refusal(box) -> None:
@@ -3821,7 +4637,7 @@ def test_an_undrained_full_stdout_gives_the_heavy_slot_back_before_the_refusal(b
     assert released, "the heavy slot was still held while the refusal line waited on an undrained stdout"
     assert guard.returncode == 3, out
     assert "BUILD_MEM_REFUSED label=build freePhysGB=0 freeCommitGB=0" in out, out
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 # r8 (adversary 3e68ca85-A2): an ancestor that holds a heavy slot (it exported HEAVY_SLOT_HELD) keeps it until this guard
@@ -3846,7 +4662,7 @@ def test_a_refusal_under_an_ancestor_slot_never_waits_on_an_undrained_stdout(box
     finally:
         _release_pipe(pipe, guard)
     assert code == want, f"the {refusal} refusal waited on an undrained stdout while an ancestor held the machine heavy slot"
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 def _open_exclusive(path: Path):
@@ -4150,7 +4966,7 @@ def test_an_allscope_caller_preference_never_suppresses_the_release(box, setup, 
     assert "did not end within 60 s of release" not in out, out
     assert "stop file not written" not in out, out
     assert "What if:" not in out, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
     assert list((box["dir"] / "heavy-slot").iterdir()) == [], "every lease file is deleted on release"
     assert _stub_calls(box)[0]["childEnd"]
 
@@ -4204,7 +5020,7 @@ def test_an_action_that_locks_an_allscope_preference_never_skips_a_release(box, 
     assert "released=True" in done.stdout, out
     assert "did not end within 60 s of release" not in out, out
     assert "What if:" not in out, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
     assert list((box["dir"] / "heavy-slot").iterdir()) == [], "every lease file is deleted on release"
     assert _stub_calls(box)[0]["childEnd"]
 
@@ -4265,7 +5081,7 @@ def test_an_action_that_locks_error_action_preference_never_skips_the_build_slot
     assert "built=4" in done.stdout, out
     assert "caught=" not in done.stdout, out
     assert "released=True" in done.stdout, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
     assert list((box["dir"] / "heavy-slot").iterdir()) == [], "every lease file is deleted on release"
 
 
@@ -4296,7 +5112,7 @@ def test_an_action_that_locks_allscope_defaults_never_changes_the_release(box, l
     assert "after defaults=Remove-Item:Exclude,Set-Content:PassThru" in done.stdout, f"the caller's defaults come back unchanged\n{out}"
     assert "released=True" in done.stdout, out
     assert "did not end within 60 s of release" not in out, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
     assert list((box["dir"] / "heavy-slot").iterdir()) == [], "every lease file is deleted on release"
 
 
@@ -4323,7 +5139,7 @@ def test_an_action_that_installs_read_only_defaults_never_changes_the_release(bo
     assert "count=1 values=ACTION" in done.stdout, f"the action's output is exactly the action's\n{out}"
     assert "released=True" in done.stdout, out
     assert "did not end within 60 s of release" not in out, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
     assert list((box["dir"] / "heavy-slot").iterdir()) == [], "every lease file is deleted on release"
 
 
@@ -4348,7 +5164,7 @@ def test_read_only_get_variable_defaults_never_lose_the_callers_exit_code(box, s
     assert "caught=" not in done.stdout, out
     assert "returned=ACTION code=7" in done.stdout, out
     assert "stop file not written" in done.stderr, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
 
 
 @pytest.mark.parametrize("strict", [False, True], ids=["non-strict", "strict"])
@@ -4391,7 +5207,7 @@ def test_read_only_get_content_defaults_never_keep_the_build_slot_lock(box) -> N
     assert "returned=ACTION" in done.stdout, out
     assert "build slot not released" not in out, out
     assert "released=True" in done.stdout, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
     assert list((box["dir"] / "heavy-slot").iterdir()) == [], "every lease file is deleted on release"
 
 
@@ -4436,7 +5252,7 @@ def test_a_locked_lastexitcode_in_a_library_action_keeps_the_release_warning_onl
     assert "caught=" not in done.stdout, out
     assert "returned=ACTION code=7" in done.stdout, out
     assert "stop file not written" in done.stderr, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
 
 
 # r11 (sol r10 B2): the admission wait slept a whole -PollSeconds while it held the machine heavy slot, so PollSeconds=3600 with
@@ -4520,7 +5336,7 @@ def _assert_refused_after_the_deadline(box: dict, done: subprocess.CompletedProc
     assert _LATE in done.stdout, out
     assert not box["marker"].exists(), "no action starts after the admission deadline"
     assert "[build-guard] admitted label=" not in done.stderr, out
-    assert not box["lock"].exists(), "the build slot taken after the deadline is given back"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot taken after the deadline is given back"
     if not slots:
         assert _stub_calls(box) == [], "-NoSlot takes no machine slot"
         return
@@ -4674,7 +5490,7 @@ def test_an_allscope_error_action_preference_comes_back_on_the_build_slot_path(b
     assert "ACTION_PREF=Continue" in done.stdout, out
     assert "ACTION_TAIL" in done.stdout, out
     assert "CALLER_AFTER=Continue" in done.stdout, out
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 # r9 class guard (2ab4b1b6-A1 siblings :887 :888, which no input reaches once :868/:869 resolve): no function the guard runs
@@ -4739,7 +5555,7 @@ def test_a_closed_output_reader_still_gives_the_typed_verdict(box, stream) -> No
         os.close(write_fd)
     assert guard.wait(timeout=90) == code
     assert _released_within(box, 5)
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_a_drained_stderr_keeps_every_guard_line_in_order(box) -> None:
@@ -4927,8 +5743,8 @@ def test_the_hung_tool_clock_starts_before_any_diagnostic_line() -> None:
 # cmdlets write while a slot is held is rendered by the host, synchronously, to stderr, past the bounded writer. Command mode
 # runs Invoke-BuildGuard under the default Continue, so a full undrained stderr blocked the release before the heavy-slot stop.
 def _hold_lock_fragment(box: dict) -> str:
-    # The action leaves build-slot.lock open with FileShare.Read (no Delete share), so the release cannot delete it.
-    return f"$global:BuildGuardR7Hold = [IO.File]::Open('{box['lock']}', 'Open', 'Read', 'Read'); exit 0"
+    # The action leaves build-slot-1.lock (its own slot) open with FileShare.Read (no Delete share), so the release cannot delete it.
+    return f"$global:BuildGuardR7Hold = [IO.File]::Open('{box['slot1']}', 'Open', 'Read', 'Read'); exit 0"
 
 
 def test_a_build_slot_that_cannot_be_deleted_never_keeps_the_heavy_slot_behind_an_undrained_stderr(box) -> None:
@@ -4993,7 +5809,7 @@ def test_the_slot_functions_write_no_error_record_under_continue(box) -> None:
         assert re.search(rf"^{what} errors=0 ", done.stdout, re.M), out
     assert re.search(r"^memory-empty errors=0 value=CommitGB=0;PhysGB=0", done.stdout, re.M), out
     assert re.search(r"^jobs-empty errors=0 value=.*Jobs=4", done.stdout, re.M), out
-    assert re.search(r"^stale-held errors=0 value=Acquired=False;Held=stale-lock-not-removed", done.stdout, re.M), out
+    assert re.search(r"^stale-held errors=0 value=Acquired=False;Held=1 of 1 slots in use: legacy stale-lock-not-removed", done.stdout, re.M), out
     assert re.search(r"^memory errors=0 value=CommitGB=0;PhysGB=0", done.stdout, re.M), out
     assert re.search(r"^jobs errors=0 value=.*Jobs=4", done.stdout, re.M), out
     # A mutex name taken by another kernel object refuses admission: it throws past the acquire (the caller's finally
@@ -5499,3 +6315,184 @@ def test_a_valid_exclusive_short_request_on_a_host_without_heavy_slot_still_fail
     assert "HEAVY_SLOT_WARN" in done.stderr and "fail open" in done.stderr, done.stderr
     assert box["marker"].exists()
     assert "BUILD_HEAVY_SLOT_CLASS" not in done.stdout, "no heavy-slot was started, so there is no class to name"
+
+
+# --- BUILD-SLOT-SCALE-TO-HOST-1 r6 (sol r6 B1..B4) ----------------------------------------------------------------------------
+# B1 concurrent admissions over-commit memory; B2 a nested exclusive-short is sized as a whole machine; B3 a missing-shim inherited holder is
+# trusted without proof; B4 the numbered-lock scan is not bounded by the admission deadline.
+
+
+def _proc_start_iso(pid: int) -> str:
+    probe = _ps(["-Command", f"(Get-Process -Id {pid}).StartTime.ToUniversalTime().ToString('o')"])
+    assert probe.returncode == 0, probe.stderr
+    return probe.stdout.strip()
+
+
+def _now_ticks() -> int:
+    return 621355968000000000 + int(time.time() * 10_000_000)
+
+
+def _seed_reserved(path: Path, owner_pid: int, start_ticks: int, slots: int, reserve_gb: float, admitted_ago_s: float) -> None:
+    path.write_text(json.dumps({"ownerPid": owner_pid, "startTicks": start_ticks, "startUtc": "test", "expiresTicks": _now_ticks() + 60 * 60 * 10_000_000,
+                                "label": "seeded-slot", "host": "test", "slots": slots, "reserveGB": reserve_gb,
+                                "admittedTicks": _now_ticks() - int(admitted_ago_s * 10_000_000)}), encoding="ascii")
+
+
+@pytest.mark.parametrize("override", [[], ["-BuildSlots", "8"]], ids=["computed-n", "override-8"])
+@pytest.mark.parametrize("memory, holder_reserve, admitted_ago, refused", [
+    ({"freePhysGB": 13, "freeCommitGB": 60}, 12.5, 5, True),      # sol B1: A planned -j5 (12.5 GB) against 46 GB, B now sees 13 GB: 17.5 GB planned
+    ({"freePhysGB": 13, "freeCommitGB": 9}, 5.0, 5, True),         # sol B1: two -j2 builds budget 10 GB against 9 GB of free commit
+    ({"freePhysGB": 13, "freeCommitGB": 60}, 5.0, 5, False),       # two -j2 builds, 10 GB planned against 13 GB: admitted
+    ({"freePhysGB": 13, "freeCommitGB": 60}, 12.5, 600, False),    # past the 180 s ramp window the holder's use is in the sample: admitted
+])
+def test_r6_sol_b1_a_second_admission_counts_what_a_recent_holder_has_still_to_allocate(box, memory, holder_reserve, admitted_ago, refused, override) -> None:
+    holder, ticks = _live_holder()
+    try:
+        _seed_reserved(_slot_lock(box, 1), holder.pid, ticks, 3, holder_reserve, admitted_ago)
+        done = _guard(box, [memory], [], [*_private_mutex(box), "-DeadlineMinutes", "0.03", *override], ["-Command", "cmd /c exit 0"],
+                      env_extra={"MLV_BUILD_SLOTS": None})
+        if refused:
+            assert done.returncode == 3 and "BUILD_SLOT_BUSY" in done.stdout and "memory-committed" in done.stdout, done.stdout + done.stderr
+            assert not _slot_lock(box, 2).exists()
+        else:
+            assert done.returncode == 0, done.stdout + done.stderr
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_r6_sol_b1_the_admitted_record_carries_the_planned_memory(box) -> None:
+    # The record a build writes is what a later admission reads: reserveGB is jobs x per-job GB of its own admission sample.
+    done = _guard(box, [{"freePhysGB": 13, "freeCommitGB": 60}], [], [*_private_mutex(box)],
+                  ["-Command", f"Get-Content -Raw -LiteralPath '{_slot_lock(box, 1)}'"], env_extra={"MLV_BUILD_SLOTS": "2"})
+    assert done.returncode == 0, done.stdout + done.stderr
+    rec = json.loads(next(l for l in done.stdout.splitlines() if l.startswith("{")))
+    assert rec["reserveGB"] == 5.0 and rec["admittedTicks"] > 0 and rec["slots"] == 2, rec
+
+
+def _scan_stall_run(box, stall_ms: int, deadline_minutes: float):
+    started = time.monotonic()
+    done = _heavy(box, "run", [*_private_mutex(box), "-DeadlineMinutes", str(deadline_minutes), "-PollSeconds", "0.2", "-Command", "cmd /c exit 0"],
+                  extra={"MLV_BUILD_GUARD_TEST_SCAN_STALL": f"build-slot-8.lock={stall_ms}"}, memory=BIG_MEMORY)
+    return done, time.monotonic() - started
+
+
+@pytest.mark.parametrize("stall_ms, deadline_minutes", [(6000, 0.01), (6000, 0.03), (12000, 0.01), (12000, 0.03)])
+def test_r6_sol_b4_a_stalled_numbered_lock_read_gives_both_holds_back_at_the_deadline(box, stall_ms, deadline_minutes) -> None:
+    # TIMING_SWEEP: the stall (6 s, 12 s: the bound must not scale with it) x the deadline (0.6 s, 1.8 s). The guard's own waitedSec is the
+    # measure: a bounded scan returns by the deadline plus a runspace start, an unbounded one waits the stall out.
+    done, wall = _scan_stall_run(box, stall_ms, deadline_minutes)
+    assert done.returncode == 3 and "BUILD_SLOT_BUSY" in done.stdout and "scan-timeout" in done.stdout, done.stdout + done.stderr
+    waited = int(re.search(r"waitedSec=(\d+)", done.stdout).group(1))
+    assert waited <= math.ceil(deadline_minutes * 60) + 2 < stall_ms / 1000, (waited, done.stdout)
+    # Both holds are back: the machine heavy slot (the stub that stands for it ended) and the local one (no slot file, a second guard admits).
+    [call] = _stub_calls(box)
+    assert call["childEnd"] is not None or call["childStart"] is None, call
+    assert not any(_slot_lock(box, k).exists() for k in range(1, 9))
+    again = _heavy(box, "run", [*_private_mutex(box), "-DeadlineMinutes", "0.5", "-Command", "cmd /c exit 0"], memory=BIG_MEMORY)
+    assert again.returncode == 0, again.stdout + again.stderr
+
+
+def test_r6_sol_b4_the_scan_budget_is_what_is_left_of_the_deadline(tmp_path) -> None:
+    # TIMING_SWEEP: -100 ms .. +1000 ms around the deadline in 25 ms steps (pure, a fixed clock): 0 once passed, never more than the time left
+    # rounded up, and no deadline is no bound.
+    probe = (f". '{GUARD}' -Library\n$now = [DateTime]::new(2026, 12, 5, 12, 0, 0, [DateTimeKind]::Utc)\n"
+             "foreach ($ms in -100..1000) { if ($ms % 25 -ne 0) { continue }\n"
+             "  $b = Resolve-BuildGuardScanBudgetMs -DeadlineUtc $now.AddMilliseconds($ms) -NowUtc $now\n"
+             "  Write-Output ('{0}={1}' -f $ms, $b) }\n"
+             "Write-Output ('none=' + [string]($null -eq (Resolve-BuildGuardScanBudgetMs -DeadlineUtc $null -NowUtc $now)))\n")
+    done = _ps(["-Command", probe])
+    assert done.returncode == 0, done.stdout + done.stderr
+    got = dict(l.split("=") for l in done.stdout.split())
+    points = [k for k in got if k != "none"]
+    assert len(points) == 45 and got["none"] == "True", got
+    for k in points:
+        assert int(got[k]) == max(0, int(k)), (k, got[k])
+
+
+# B2: a nested exclusive-short under a verified ancestor shared slot is that ONE shared slot, sized as one of the canonical count.
+def _nested_driver(box, class_args: str, no_slot: bool = False):
+    held_dir = box["dir"] / "held"
+    held_dir.mkdir(exist_ok=True)
+    start = _proc_start_iso(os.getpid())
+    _write_json(held_dir / "t-3.json", {"ticket": "t-3", "pid": os.getpid(), "pidStart": start, "slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [2]})
+    big = _write_json(box["dir"] / "big-memory.json", BIG_MEMORY)
+    return _library_driver(
+        box,
+        f"$script:HeavySlotHeldDir = '{held_dir}'\n$opts.MemoryProbeFile = '{big}'\n{class_args}\n"
+        f"Invoke-BuildGuard -Label 'build' -Options $opts {'-NoSlot ' if no_slot else ''}-Action {{ param($Jobs) Write-Output \"built=$Jobs\" }}\n",
+        str(box["lock"]),
+        extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None, "STUB_HEAVY_SLOT_MODE": "passthrough", "HEAVY_SLOT_HELD": f"t-3:{os.getpid()}",
+               "HEAVY_SLOT_HELD_START": start, "HEAVY_SLOT_HELD_NAME": "Global\\HeavySlot"},
+    )
+
+
+@pytest.mark.parametrize("no_slot", [False, True], ids=["passthrough-lease", "no-slot"])
+def test_r6_sol_b2_a_nested_exclusive_short_is_sized_from_the_inherited_shared_slot(box, no_slot) -> None:
+    done = _nested_driver(box, "$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = 12", no_slot)
+    assert done.returncode == 0, done.stdout + done.stderr
+    line = _admitted_line(done)
+    assert " slots=3 slotBasis=heavy-slot-count:3:user+computed " in line + " " and "jobs=5 " in line, line + done.stderr
+    assert "heavy-slot-whole" not in line, line
+    assert "ancestor's one shared slot" in done.stderr, done.stderr
+    if not no_slot:
+        [call] = _stub_calls(box)
+        assert call["slotEnv"]["held"] == f"t-3:{os.getpid()}", "the ancestor's holder was passed through, not replaced"
+
+
+def test_r6_sol_b2_sibling_a_shared_request_under_the_same_ancestor_is_unchanged(box) -> None:
+    done = _nested_driver(box, "$opts.HeavySlotClass = 'shared'")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert " slots=3 slotBasis=heavy-slot-count:3:user+computed " in _admitted_line(done) + " " and "jobs=5 " in _admitted_line(done), _admitted_line(done)
+
+
+# B3: with no shim nothing verifies an inherited holder, so the guard does: ticket and pid of the record, a running pid from the recorded
+# start, HEAVY_SLOT_HELD_START, and a process that descends from it.
+@pytest.mark.parametrize("case", ["other-pid", "other-ticket", "pid-reuse", "not-an-ancestor", "held-start-disagrees", "no-pid-start", "pid-field-array"])
+def test_r6_sol_b3_a_missing_shim_trusts_an_inherited_holder_only_when_the_guard_can_prove_it(box, case) -> None:
+    held_dir = box["dir"] / "held"
+    held_dir.mkdir()
+    me = os.getpid()
+    start = _proc_start_iso(me)
+    rec = {"ticket": "t-3", "pid": me, "pidStart": start, "slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [2]}
+    held_pid, held_start = me, start
+    stranger = None
+    try:
+        if case == "other-pid":
+            rec["pid"] = 2147483647
+        elif case == "other-ticket":
+            rec["ticket"] = "t-9"
+        elif case == "pid-reuse":
+            rec["pidStart"] = "2020-01-01T00:00:00.0000000Z"
+        elif case == "not-an-ancestor":
+            stranger, _ = _live_holder()
+            held_pid = rec["pid"] = stranger.pid
+            held_start = rec["pidStart"] = _proc_start_iso(stranger.pid)
+        elif case == "held-start-disagrees":
+            held_start = "2020-01-01T00:00:00.0000000Z"
+        elif case == "no-pid-start":
+            del rec["pidStart"]
+        elif case == "pid-field-array":
+            rec["pid"] = [me]
+        _write_json(held_dir / "t-3.json", rec)
+        big = _write_json(box["dir"] / "big-memory.json", BIG_MEMORY)
+        done = _library_driver(
+            box,
+            f"$script:HeavySlotHeldDir = '{held_dir}'\n$opts.MemoryProbeFile = '{big}'\n"
+            "Invoke-BuildGuard -Label 'build' -Options $opts -Action { param($Jobs) Write-Output \"built=$Jobs\" }\n",
+            str(box["lock"]),
+            extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None, "MLV_HEAVY_SLOT_CMD": str(NO_HEAVY_SLOT), "HEAVY_SLOT_HELD": f"t-3:{held_pid}",
+                   "HEAVY_SLOT_HELD_START": held_start},
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+        line = _admitted_line(done)
+        assert " slots=4 slotBasis=computed " in line + " ", (case, line)
+        assert "is not a canonical holder" in done.stderr and "the heavy-slot count does not cap N" in done.stderr, done.stderr
+        reason = {"other-pid": "names ticket 't-3' pid '2147483647'", "other-ticket": "names ticket 't-9'", "pid-reuse": "(pid reuse)",
+                  "not-an-ancestor": "does not descend from holder pid", "held-start-disagrees": "HEAVY_SLOT_HELD_START disagrees",
+                  "no-pid-start": "no readable pid start time", "pid-field-array": "pid '<not-a-scalar>'"}[case]
+        assert reason in done.stderr, (case, done.stderr)
+    finally:
+        if stranger:
+            stranger.kill()
+            stranger.wait()
