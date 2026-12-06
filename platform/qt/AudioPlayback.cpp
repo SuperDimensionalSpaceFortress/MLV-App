@@ -576,8 +576,9 @@ bool AudioPlayback::finalSyncOutcomes( const std::vector<quint64> &tickets,
         std::chrono::steady_clock::now() + std::chrono::milliseconds( playback_audio_start::SessionStamp::kBarrierWaitMs );
     return playback_audio_start::finalOutcomeSnapshot( m_syncFinish, deadline,
         [this]( std::chrono::steady_clock::time_point d )
-        {
-            return m_reportMutex.tryLock( playback_audio_start::msUntil( d, std::chrono::steady_clock::now() ) );
+        {   // r12 (sol pass 27 A1/A2): a steady poll of non-timed tries against the one deadline, never a relative wait that starts late
+            return playback_audio_start::tryLockBy( d, [this]() { return m_reportMutex.tryLock(); },
+                                                    playback_audio_start::steadyNow, playback_audio_start::yieldPause );
         },
         [this]() { m_reportMutex.unlock(); },
         [this, &tickets, outcomes]()

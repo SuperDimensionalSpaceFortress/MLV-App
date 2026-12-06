@@ -564,30 +564,18 @@ TEST(PlaybackAudioStartSession, R11B5_TheSmokeBarrierCoversASyncUntilItsFinish)
 // wait, so a ticket that opened after the barrier, or a report mutex held 10 ms by an ordinary ticket, read Pending after a barrier
 // that passed. Now ONE deadline covers the finish-gate hold and the report-lock wait, and the outcomes are read while the gate is
 // held (no sync can open its gate meanwhile): a snapshot that passes holds every opened ticket's final outcome.
-// TIMING_SWEEP: msUntil over remaining budgets -50..+150 ms in 0.25 ms steps (fake clock: time points, no sleep) never grants more
-// than what remains; the snapshot swept over {free, gate held by an unfinished sync, report lock held} with an expired deadline.
+// The snapshot swept over {free, gate held by an unfinished sync, report lock held} with an expired deadline. (r12, sol pass 27
+// A1/A2: the msUntil remainder sweep left with msUntil itself; the steady poll that replaced it is swept in R12P27A1A2_TryLockBy...)
 TEST(PlaybackAudioStartSession, R11P25A1A2_OneDeadlineSnapshotOfFinalOutcomes)
 {
     using playback_audio_start::SyncFinishGate;
     using playback_audio_start::SyncOutcomeLog;
     using Outcome = SyncOutcomeLog::Outcome;
     using Clock = std::chrono::steady_clock;
-    const Clock::time_point base = Clock::now();
-    int points = 0;
-    for (int us = -50000; us <= 150000; us += 250)
-    {
-        const Clock::time_point deadline = base + std::chrono::microseconds(us);
-        const int granted = playback_audio_start::msUntil(deadline, base);
-        const int oracle = us <= 0 ? 0 : us / 1000;   // whole ms that remain, never rounded up
-        ASSERT_EQ(oracle, granted);
-        ASSERT_TRUE(granted * 1000 <= (us > 0 ? us : 0));
-        ++points;
-    }
-    ASSERT_EQ(801, points);
     for (int state = 0; state < 3; ++state)   // 0 free, 1 an unfinished sync holds the gate, 2 another holder has the report lock
     {
         SyncFinishGate gate;
-        std::timed_mutex reportLock;
+        std::mutex reportLock;
         SyncOutcomeLog log;
         log.watch(17);
         log.noteCommit(17);
@@ -606,7 +594,10 @@ TEST(PlaybackAudioStartSession, R11P25A1A2_OneDeadlineSnapshotOfFinalOutcomes)
         Outcome seen = Outcome::Pending;
         const Clock::time_point expired = Clock::now();   // no budget left: a second wait gets none either
         const bool passed = playback_audio_start::finalOutcomeSnapshot(gate, expired,
-            [&](Clock::time_point d) { return reportLock.try_lock_until(d); },
+            [&](Clock::time_point d)
+            {
+                return playback_audio_start::tryLockBy(d, [&]() { return reportLock.try_lock(); }, [&]() { return expired; }, []() {});
+            },
             [&]() { reportLock.unlock(); },
             [&]() { seen = log.outcome(17); },
             [&]() { return expired; });   // r11 fix iteration 2: the fake clock still at the deadline after the lock
@@ -618,10 +609,10 @@ TEST(PlaybackAudioStartSession, R11P25A1A2_OneDeadlineSnapshotOfFinalOutcomes)
     }
     const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
     const QString snap = bodyBetween(audio, QStringLiteral("bool AudioPlayback::finalSyncOutcomes("), QStringLiteral("\n}\n"));
-    // one deadline is taken; the report wait reads the clock only to hand that deadline's remainder on
+    // one deadline is taken; the report wait polls it on the steady clock (r12: no remainder handed to a relative wait)
     ASSERT_EQ(1, snap.count(QStringLiteral("std::chrono::steady_clock::now() + std::chrono::milliseconds(")));
-    ASSERT_EQ(3, snap.count(QStringLiteral("std::chrono::steady_clock::now()")));   // r11 fix iteration 2: + the post-lock check
-    ASSERT_TRUE(snap.contains(QStringLiteral("m_reportMutex.tryLock( playback_audio_start::msUntil( d, std::chrono::steady_clock::now() ) )")));
+    ASSERT_EQ(2, snap.count(QStringLiteral("std::chrono::steady_clock::now()")));   // + the snapshot's post-lock / post-read clock
+    ASSERT_TRUE(snap.contains(QStringLiteral("playback_audio_start::tryLockBy( d, [this]() { return m_reportMutex.tryLock(); },")));
     ASSERT_FALSE(audio.contains(QStringLiteral("bool AudioPlayback::syncBarrier()")));
     const QString mw = sourceFile("platform/qt/MainWindow.cpp");
     ASSERT_TRUE(mw.contains(QStringLiteral("m_pAudioPlayback->finalSyncOutcomes( m_avSyncResyncAwaitTickets, &avSyncFinalOutcomes )")));
@@ -661,6 +652,123 @@ TEST(PlaybackAudioStartSession, R11P26A1_ASnapshotPastItsDeadlineReadsNothing)
     const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
     const QString snap = bodyBetween(audio, QStringLiteral("bool AudioPlayback::finalSyncOutcomes("), QStringLiteral("\n}\n"));
     ASSERT_TRUE(snap.contains(QStringLiteral("[]() { return std::chrono::steady_clock::now(); }")));
+}
+
+// r12 (sol adversary pass 27 A1 on 2ff21bc1, first schedule): the post-lock sample read 99 ms against a 100 ms deadline, the GUI was
+// descheduled, and the read ran at 150 ms; the snapshot passed. Now the clock is read again AFTER the read, both locks still held:
+// a snapshot passes only when the read itself ended inside the deadline (a timeout leaves the tickets unsettled). Swept with a fake
+// clock: the post-lock time from deadline - 50 ms to deadline + 10 ms in 5 ms steps, times a read (deschedule) of 0..100 ms in 5 ms
+// steps (273 points); passed exactly when the read ended at or before the deadline, and a lock past the deadline reads nothing.
+TEST(PlaybackAudioStartSession, R12P27A1_ASnapshotWhoseReadEndsPastTheDeadlineIsNotTimely)
+{
+    using playback_audio_start::SyncFinishGate;
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point deadline = Clock::now() + std::chrono::hours(1);   // the gate hold itself never runs out here
+    int points = 0;
+    for (int lockMs = -50; lockMs <= 10; lockMs += 5)
+        for (int readMs = 0; readMs <= 100; readMs += 5)
+        {
+            SyncFinishGate gate;
+            Clock::time_point t = deadline - std::chrono::milliseconds(100);   // the snapshot starts with its whole budget
+            int reads = 0;
+            int unlocks = 0;
+            const bool passed = playback_audio_start::finalOutcomeSnapshot(gate, deadline,
+                [&](Clock::time_point) { t = deadline + std::chrono::milliseconds(lockMs); return true; },
+                [&]() { ++unlocks; },
+                [&]() { ++reads; t += std::chrono::milliseconds(readMs); },   // the GUI descheduled inside the read
+                [&]() { return t; });
+            const bool oracle = lockMs + readMs <= 0;
+            ASSERT_EQ(oracle, passed);
+            ASSERT_EQ(lockMs <= 0 ? 1 : 0, reads);   // a lock past the deadline reads nothing (r11 pass 26 A1)
+            ASSERT_EQ(1, unlocks);
+            ASSERT_TRUE(gate.wait(0));
+            ++points;
+        }
+    ASSERT_EQ(273, points);
+}
+
+// r12 (sol adversary pass 27 A1 second schedule, A2 on 2ff21bc1): every bounded wait on this card polls a non-timed try against ONE
+// steady deadline. A2: MinGW's libstdc++ timed_mutex (try_lock_for / try_lock_until) converts through system_clock, and a wall-clock
+// step stretched the 100 ms gate wait and SessionStamp::invalidate's 5 ms wait to about a minute. A1: the report wait was relative
+// (QMutex::tryLock(msUntil(...))) and started late after a deschedule. No timed lock is left in the policy header, and the snapshot's
+// report wait polls QMutex::tryLock() against the deadline.
+TEST(PlaybackAudioStartSession, R12P27A1A2_EveryBoundedWaitPollsOneSteadyDeadline)
+{
+    const QString h = sourceFile("platform/qt/PlaybackAudioStartPolicy.h");
+    ASSERT_FALSE(h.contains(QStringLiteral("try_lock_for")));
+    ASSERT_FALSE(h.contains(QStringLiteral("try_lock_until")));
+    ASSERT_FALSE(h.contains(QStringLiteral("timed_mutex")));
+    ASSERT_FALSE(h.contains(QStringLiteral("msUntil")));
+    ASSERT_TRUE(h.contains(QStringLiteral("inline bool tryLockBy( std::chrono::steady_clock::time_point deadline,")));
+    for (const char *wait : { "void invalidate()", "bool barrier()", "bool wait( int ms )", "bool holdBy(" })
+    {
+        const QString body = bodyBetween(h, QLatin1String(wait), QStringLiteral("\n    }\n"));
+        ASSERT_FALSE(body.isEmpty());
+        ASSERT_TRUE(body.contains(QStringLiteral("tryLockBy(")));
+    }
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    const QString snap = bodyBetween(audio, QStringLiteral("bool AudioPlayback::finalSyncOutcomes("), QStringLiteral("\n}\n"));
+    ASSERT_FALSE(snap.contains(QStringLiteral("msUntil")));
+    ASSERT_TRUE(snap.contains(QStringLiteral("playback_audio_start::tryLockBy( d, [this]() { return m_reportMutex.tryLock(); },")));
+}
+
+// r12 (sol adversary pass 27 A1/A2 on 2ff21bc1). TIMING_SWEEP of the steady poll every bounded wait now uses, on a fake steady clock
+// (integer microseconds, no sleep): the lock frees at 0..200 ms in 2.5 ms steps against a 100 ms deadline, times a pause slice of
+// 0.1, 1 and 5 ms, times a deschedule of 0 or 60 s injected into the first pause (a stalled GUI; and the size of A2's wall-clock step,
+// which the steady poll never reads). Oracle (exact, integer): tries run at 0, then after each pause, until a failed try finds the clock
+// at or past the deadline; true exactly when some try ran at or after the free time; a false return ends at most one slice past the
+// deadline (or at the deschedule's end, when that already passed it) after at most deadline/slice + 2 tries.
+TEST(PlaybackAudioStartSession, R12P27A1A2_TryLockBySweepEndsWithinOneSliceOfTheDeadline)
+{
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point origin = Clock::now();
+    const long long deadlineUs = 100000;
+    int points = 0;
+    for (const long long stallUs : { 0LL, 60000000LL })
+        for (const long long sliceUs : { 100LL, 1000LL, 5000LL })
+            for (long long freeUs = 0; freeUs <= 200000; freeUs += 2500)
+            {
+                long long t = 0;
+                int tries = 0;
+                int pauses = 0;
+                const bool got = playback_audio_start::tryLockBy(origin + std::chrono::microseconds(deadlineUs),
+                    [&]() { ++tries; return t >= freeUs; },
+                    [&]() { return origin + std::chrono::microseconds(t); },
+                    [&]() { t += sliceUs + (pauses++ == 0 ? stallUs : 0); });
+                // the oracle: the try times are 0, then 0 + stall + slice, then one slice apart
+                long long tryAt = 0;
+                bool expect = false;
+                long long endAt = 0;
+                int expectTries = 0;
+                for (int k = 0;; ++k)
+                {
+                    ++expectTries;
+                    if (tryAt >= freeUs) { expect = true; endAt = tryAt; break; }
+                    if (tryAt >= deadlineUs) { endAt = tryAt; break; }
+                    tryAt += sliceUs + (k == 0 ? stallUs : 0);
+                }
+                ASSERT_EQ(expect, got);
+                ASSERT_EQ(endAt, t);
+                ASSERT_EQ(expectTries, tries);
+                if (!got) ASSERT_TRUE(t <= (stallUs > deadlineUs ? stallUs + sliceUs : deadlineUs + sliceUs));
+                ASSERT_TRUE(tries <= deadlineUs / sliceUs + 2);
+                // no stall: the last try runs at the first slice boundary at or past the deadline, and no lock freeing later is taken
+                // (a stalled first pause tries once more after the stall: a late lock, which finalOutcomeSnapshot re-checks)
+                if (stallUs == 0) ASSERT_EQ(freeUs <= (deadlineUs + sliceUs - 1) / sliceUs * sliceUs, got);
+                ++points;
+            }
+    ASSERT_EQ(2 * 3 * 81, points);
+
+    // the waits built on it end: a held gate and a held session lock with an expired steady deadline make one try and return false
+    playback_audio_start::SyncFinishGate gate;
+    gate.enter();
+    std::atomic<bool> held { false };
+    std::thread other([&]() { held.store(!gate.holdBy(Clock::now(), []() { return Clock::now(); })); });
+    other.join();
+    ASSERT_TRUE(held.load());
+    gate.leave();
+    ASSERT_TRUE(gate.holdBy(Clock::now(), []() { return Clock::now(); }));   // free: the first, immediate try takes it
+    gate.release();
 }
 
 // r11 fix iteration 1 (sol adversary pass 25 A4 on c85eced8): 24 fps; the frame-0 sync's slow reopen is rejected as stale (Drop

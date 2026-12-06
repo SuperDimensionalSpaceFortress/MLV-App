@@ -3996,12 +3996,12 @@
     },
     {
       "path": "tests/console/test_playback_audio_start_policy.cpp",
-      "anchor": "const int oracle = us <= 0 ? 0 : us / 1000 ;",
+      "anchor": "const bool oracle = lockMs + readMs <= 0 ;",
       "class": "not_run_proof_structural",
       "clock": "other",
-      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r11 test R11P25A1A2 (TIMING_SWEEP over fixed steady_clock time points, no sleep): the exact whole-millisecond oracle for msUntil's remaining budget. A test oracle over synthetic offsets; it proves no stage ran.",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r12 test R12P27A1 (TIMING_SWEEP over a fake clock, no sleep): the final-outcome snapshot passes exactly when its read ended at or before the one deadline. A test oracle over synthetic offsets; it proves no stage ran.",
       "lines": [
-        581
+        680
       ]
     },
     {
@@ -4016,12 +4016,12 @@
     },
     {
       "path": "tests/console/test_playback_audio_start_policy.cpp",
-      "anchor": "ASSERT_TRUE ( granted * 1000 <= ( us > 0 ? us : 0 ) ) ;",
+      "anchor": "ASSERT_EQ ( lockMs <= 0 ? 1 : 0 , reads ) ;",
       "class": "not_run_proof_structural",
       "clock": "other",
-      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r11 test R11P25A1A2: msUntil never grants more than the synthetic remaining budget (the one-deadline property). A test assertion over synthetic offsets; it proves no stage ran.",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r12 test R12P27A1: a lock taken past the synthetic deadline reads nothing (the r11 pass 26 A1 property kept). A test assertion over synthetic offsets; it proves no stage ran.",
       "lines": [
-        583
+        682
       ]
     },
     {

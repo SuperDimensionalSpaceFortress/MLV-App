@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <limits>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace playback_audio_start
@@ -447,6 +448,29 @@ private:
     int m_openCount = 0;
 };
 
+/*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r12 (sol adversary pass 27 A1/A2 on 2ff21bc1): every bounded wait on this card polls a NON-timed
+ *  \a tryLock against ONE steady \a deadline, read on \a now. A2: MinGW's libstdc++ timed mutex (its relative and absolute timed
+ *  locks) converts the steady remainder through system_clock and winpthreads re-reads the wall clock, so a wall-clock step stretched a 100 ms
+ *  (or 5 ms) wait to about a minute. A1: a relative wait (QMutex::tryLock(ms)) computed before a deschedule started late and then ran
+ *  its whole span past the deadline. Here every try is non-blocking and the first one is immediate; after a failed try the steady
+ *  clock is read, and once it has reached \a deadline no further try is made, so the wait ends at most one \a pause and one try after
+ *  the deadline whatever the wall clock does. \a pause runs between tries (a yield in production: no timed sleep). A lock taken late
+ *  (descheduled between the sample and the try) is still returned true: a caller that must not read late re-checks its clock while
+ *  holding the lock (finalOutcomeSnapshot). */
+template <typename TryLock, typename Now, typename Pause>
+inline bool tryLockBy( std::chrono::steady_clock::time_point deadline, TryLock &&tryLock, Now &&now, Pause &&pause )
+{
+    for( ;; )
+    {
+        if( tryLock() ) return true;
+        if( !( now() < deadline ) ) return false;
+        pause();
+    }
+}
+
+inline std::chrono::steady_clock::time_point steadyNow() { return std::chrono::steady_clock::now(); }
+inline void yieldPause() { std::this_thread::yield(); }
+
 /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r11 (sol adversary pass 24 A5 on 246b9232): a sync from its first commit (the gate open, inside
  *  SessionStamp::runIfCurrent) until its outcome is final (SyncOutcomeLog::finish, after every late-open retry). The audio thread
  *  enters it inside the commit (once per sync, whatever the retries) and leaves it after the outcome; the smoke end's barrier waits
@@ -467,48 +491,54 @@ public:
         m_held = false;
         m_mutex.unlock();
     }
-    /*! Waits at most \a ms; false when a committed sync was still unfinished then. */
+    /*! Waits at most \a ms (steady, r12 tryLockBy); false when a committed sync was still unfinished then. */
     bool wait( int ms )
     {
-        if( !m_mutex.try_lock_for( std::chrono::milliseconds( ms ) ) ) return false;
+        if( !tryLockBy( steadyNow() + std::chrono::milliseconds( ms ), [this]() { return m_mutex.try_lock(); }, steadyNow, yieldPause ) )
+            return false;
         m_mutex.unlock();
         return true;
     }
     /*! r11 fix iteration 1 (sol pass 25 A2): any thread but the audio one. Holds the gate until \a deadline at most (false: a
-     *  committed sync was still unfinished then); while held, a sync that commits blocks in enter() before its gate opens. */
-    bool holdUntil( std::chrono::steady_clock::time_point deadline ) { return m_mutex.try_lock_until( deadline ); }
+     *  committed sync was still unfinished then); while held, a sync that commits blocks in enter() before its gate opens.
+     *  r12 (sol pass 27 A2): polled against \a deadline on the steady \a now (tryLockBy), never a timed lock. */
+    template <typename Now>
+    bool holdBy( std::chrono::steady_clock::time_point deadline, Now &&now )
+    {
+        return tryLockBy( deadline, [this]() { return m_mutex.try_lock(); }, now, yieldPause );
+    }
     void release() { m_mutex.unlock(); }
 
 private:
-    std::timed_mutex m_mutex;
+    std::mutex m_mutex;    // r12 (sol pass 27 A2): no timed mutex; every wait on it is a tryLockBy poll
     bool m_held = false;   // audio thread only
 };
-
-/*! r11 fix iteration 1 (sol adversary pass 25 A1 on c85eced8): the whole milliseconds left before \a deadline at \a now (never
- *  rounded up, never negative), so a wait handed it never runs past the one deadline. */
-inline int msUntil( std::chrono::steady_clock::time_point deadline, std::chrono::steady_clock::time_point now )
-{
-    if( deadline <= now ) return 0;
-    return static_cast<int>( std::chrono::duration_cast<std::chrono::milliseconds>( deadline - now ).count() );
-}
 
 /*! r11 fix iteration 1 (sol adversary pass 25 A1/A2 on c85eced8): the smoke end's view of the awaited resyncs. ONE \a deadline
  *  covers holding the finish gate (no committed sync unfinished, and none can open its gate meanwhile) and taking the report lock
  *  (\a tryLockReportUntil); \a read then reads the outcomes, all final for every ticket that opened its gate before. False (nothing
  *  read) when the deadline ran out first: the caller leaves the tickets unsettled. */
 /*! r11 fix iteration 2 (sol adversary pass 26 A1 on 3bda267b): a relative report wait (QMutex::tryLock(ms)) can start late (the
- *  GUI descheduled after msUntil) and so end past the deadline: \a now is read after the lock, and a lock past the deadline reads
+ *  GUI descheduled after computing its remainder) and so end past the deadline: \a now is read after the lock, and a lock past the deadline reads
  *  nothing (released, false). */
+/*! r12 (sol adversary pass 27 A1/A2 on 2ff21bc1): the gate is held by a steady poll on \a now (tryLockBy; \a tryLockReportUntil
+ *  must poll the same way), and \a now is read again AFTER \a read while both locks are still held: a read the GUI was descheduled
+ *  inside, past the deadline, is not timely (false: the caller leaves its tickets unsettled and ignores what was read). While both
+ *  locks are held no commit opens a gate and no outcome is noted, so what \a read saw is the live state at that last sample. */
 template <typename TryLockReportUntil, typename UnlockReport, typename Read, typename Now>
 inline bool finalOutcomeSnapshot( SyncFinishGate &gate, std::chrono::steady_clock::time_point deadline,
                                   TryLockReportUntil &&tryLockReportUntil, UnlockReport &&unlockReport, Read &&read, Now &&now )
 {
-    if( !gate.holdUntil( deadline ) ) return false;
+    if( !gate.holdBy( deadline, now ) ) return false;
     bool passed = tryLockReportUntil( deadline );
     if( passed )
     {
         passed = !( now() > deadline );
-        if( passed ) read();
+        if( passed )
+        {
+            read();
+            passed = !( now() > deadline );   // r12 (pass 27 A1): the read itself ended inside the deadline
+        }
         unlockReport();
     }
     gate.release();
@@ -526,10 +556,13 @@ public:
      *  never blocks on a descheduled audio worker. A handover that outlasts the wait finishes on the audio thread, where the
      *  stop's queued silence follows it. */
     static constexpr int kInvalidateWaitMs = 5;
+    /*! r12 (sol pass 27 A2 sibling): the 5 ms wait is a steady tryLockBy poll, never a timed lock (a wall-clock step stretched it). */
     void invalidate()
     {
         ++m_generation;
-        if( m_mutex.try_lock_for( std::chrono::milliseconds( kInvalidateWaitMs ) ) ) m_mutex.unlock();
+        if( tryLockBy( steadyNow() + std::chrono::milliseconds( kInvalidateWaitMs ), [this]() { return m_mutex.try_lock(); },
+                       steadyNow, yieldPause ) )
+            m_mutex.unlock();
     }
     bool isCurrent( std::uint64_t stamp ) const { return stamp == m_generation.load(); }
     /*! r3 (adversary pass 7 A5 on 86546806): returns once no runIfCurrent() is in progress (a commit holds only the gate open
@@ -539,7 +572,9 @@ public:
     static constexpr int kBarrierWaitMs = 100;
     bool barrier()
     {
-        if( !m_mutex.try_lock_for( std::chrono::milliseconds( kBarrierWaitMs ) ) ) return false;
+        if( !tryLockBy( steadyNow() + std::chrono::milliseconds( kBarrierWaitMs ), [this]() { return m_mutex.try_lock(); },
+                        steadyNow, yieldPause ) )
+            return false;   // r12 (sol pass 27 A2 sibling): a steady poll, never a timed lock
         m_mutex.unlock();
         return true;
     }
@@ -550,7 +585,7 @@ public:
     template <typename Work>
     bool runIfCurrent( std::uint64_t stamp, Work &&work )
     {
-        std::lock_guard<std::timed_mutex> lock( m_mutex );
+        std::lock_guard<std::mutex> lock( m_mutex );
         if( stamp != m_generation.load() ) return false;
         work();
         return true;
@@ -558,7 +593,7 @@ public:
 
 private:
     std::atomic<std::uint64_t> m_generation { 0 };
-    std::timed_mutex m_mutex;   // runIfCurrent() and barrier(); invalidate() waits on it boundedly (r4 fix iteration 1)
+    std::mutex m_mutex;   // runIfCurrent() and barrier(); invalidate() waits on it boundedly (r4 fix iteration 1; r12: a steady poll)
 };
 
 /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A2 on 2a06342c): the outcome of each posted sync ticket, so an A/V resync is
