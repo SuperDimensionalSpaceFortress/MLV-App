@@ -95,7 +95,8 @@ EOL_FIELDS = {
 }
 SCALAR_NAMES = ["corePartitionTelemetry", "corePartitionTopologyOk", "appAffinityObserved", "benchAffinityRequested", "benchAffinityApplied", "partitionLoadMask",
                 "partitionLoadThreads", "partitionLoadApplied", "partitionLoadGBps", "pkgWattsMean", "pkgWattsMax", "pkgTempCMean", "pkgTempCMax", "pkgThrottledRows",
-                "pkgTempCAtStart", "pcoreMHzMean", "ecoreMHzMean", "pcoreParkedSampleFraction", "playbackWorkerThreads", "corePartitionNullReasons"]
+                "pkgTempCAtStart", "pcoreMHzMean", "ecoreMHzMean", "pcoreParkedSampleFraction", "playbackWorkerThreads",
+                "helperAffinityApplied", "corePartitionPMask", "corePartitionEMask", "corePartitionLogicalCpus", "corePartitionNullReasons"]
 REGION = re.compile(r"(?ms)^[ \t]*" + re.escape(OPEN) + r"\n.*?^[ \t]*" + re.escape(CLOSE) + r"\n")
 
 
@@ -673,7 +674,8 @@ Write-CorePartitionNewFile $fresh 'ok'
 # writes pass-N.polled (the count of processes it still tracks after its polls and enumeration) and waits, bounded at 60 s and named on timeout, for
 # pass-N.go, so a driver decides what happens between a pass's polls and its stop check instead of racing the host's scheduler for it.
 # CORE-PARTITION-HELPER-PID-REUSE-1: the encoded helper carries no space around an assignment '=' (the generator drops them to make room)
-COVERAGE_HOLD_ANCHOR = "\nif (Test-Path -LiteralPath $stop) { $rec.endedBy='stop-file'; break }\n"
+# r3: the generator now also drops the space after ';' and '{' and before '}' (token-checked), so the anchor is the squeezed text
+COVERAGE_HOLD_ANCHOR = "\nif (Test-Path -LiteralPath $stop) {$rec.endedBy='stop-file';break}\n"
 COVERAGE_HOLD_HOOK = r"""
 $cpPass++; $cpHold = [string]$env:CP_HOLD_DIR; $cpHw = [Diagnostics.Stopwatch]::StartNew()
 [IO.File]::WriteAllText("$cpHold\pass-$cpPass.polled", [string]$live.Count)
@@ -991,7 +993,7 @@ class CorePartitionGeneratorTests(unittest.TestCase):
                 measured = text.index("Publish-AttrCudaText -Path $corePartitionMeasuredFile")
                 self.assertLess(measured, text.index("Publish-AttrCudaText -Path $corePartitionStopFile"), "the measured pid must reach the helper before it stops")
                 # r8 A1: and the job's own wall/monotonic clock gap; r3 (adversary f5182886 A1): and the runner's monotonic launch..end
-                self.assertIn("$corePartitionHelperWhy $corePartitionHelperNotReady $corePartitionMeasuredPid $corePartitionPublishWhy $corePartitionMeasuredStartTicks $corePartitionMeasuredEndTicks $corePartitionJobClockSkewMs $corePartitionMeasuredExitTicks $corePartitionMeasuredRunnerElapsedMonoMs\n", text)
+                self.assertIn("$corePartitionHelperWhy $corePartitionHelperNotReady $corePartitionMeasuredPid $corePartitionPublishWhy $corePartitionMeasuredStartTicks $corePartitionMeasuredEndTicks $corePartitionJobClockSkewMs $corePartitionMeasuredExitTicks $corePartitionMeasuredRunnerElapsedMonoMs $CorePartitionHelperAffinity\n", text)
                 self.assertIn("ConvertTo-CorePartitionUtcTicks $cpRunnerProcess.startedAtUtc", text)
                 for fn in ("function Test-CorePartitionMeasuredApp", "function Get-CorePartitionFeedHandleInfo", "function ConvertTo-CorePartitionUtcTicks", "function Get-CorePartitionClockSkewMs",
                            "function Test-CorePartitionReadyMarker", "function Get-CorePartitionReadyToken", "function Get-CorePartitionMonoMs"):
@@ -1329,8 +1331,14 @@ class CorePartitionGeneratorTests(unittest.TestCase):
             self.assertIsNotNone(m, f.name)
             src = base64.b64decode(m.group(1)).decode("utf-16-le")
             for name in ("function Get-CorePartitionTopology", "function Test-CorePartitionMaskClass", "function Format-CorePartitionMask", "MlvCorePartitionLoad",
-                         "ReadCategory()", "'Parking Status'", "MLV_CP_DEADLINE_MS", "$cw.ElapsedMilliseconds -ge $deadline"):
+                         "ReadCategory()", "'Parking Status'", "MLV_CP_DEADLINE_MS", "$cw.ElapsedMilliseconds -ge $deadline",
+                         # r3 (adversary 3de0b9ef A1, A3): the per-poll folds of the app's and the helper's own mask reach the encoded helper
+                         "$q.r.affinityAnd=$q.r.affinityAnd -band $v", "$rec.helperAffinityAnd=$rec.helperAffinityAnd -band $v", "logical=$n",
+                         # r4 (adversary e383b5db A2, A6): a failed read of the helper's own mask breaks its fold; the uniform refusal carries the count
+                         "catch {$rec.helperAffinityOr=-1}", "logical=$Map.Count"):
                 self.assertIn(name, src, f.name)
+            # r4 (adversary e383b5db A1): both unread app polls break the fold (the failed affinity read and the unknown liveness)
+            self.assertEqual(src.count("$q.r.affinityOr=-1"), 2, f.name)
             self.assertLess(len(m.group(1)), 32000)
             h = self.tmp / (f.stem + ".helper.ps1")
             h.write_text(src, encoding="utf-8")
@@ -2018,7 +2026,7 @@ foreach ($c in $cases) {
         errors = @($corePartitionErrors)
         # core-partition.json carries no refused record, and the summary scalars were computed (the summary line's input)
         publishedHelper = $(if ($null -ne $global:cpSaved) { $null -ne $global:cpSaved.helper } else { 'not-published' })
-        scalars = ($null -ne $s -and @($s.Keys).Count -eq 20)
+        scalars = ($null -ne $s -and @($s.Keys).Count -eq 24)
         status = $(if ($null -ne $global:cpStatus) { [ordered]@{ why = $global:cpStatus.why; stage = $global:cpStatus.stage; staleRecordOnDisk = $global:cpStatus.staleRecordOnDisk; errors = @($global:cpStatus.errors) } })
     }
   } catch { $out[$c.name] = [ordered]@{ threw = [string]$_.Exception.Message } }
@@ -5677,6 +5685,131 @@ class PlaybackMaxThreadsSpecTests(unittest.TestCase):
         for bad in (0, 21, -1, "12", 12.5, True):
             with self.subTest(bad=bad), self.assertRaises(jsonschema.ValidationError):
                 jsonschema.validate(dict(spec, generatorArgs=dict(spec["generatorArgs"], playbackMaxThreads=bad)), self.schema)
+
+
+# PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r2 (adversary 3de0b9ef A1, A3, A4): the job's own summary scalars, lifted as in CorePartitionPureHelperTests.
+# A1: a poll sequence restricted mid-play and then restored (first == last) must fail appAffinityObserved / benchAffinityApplied.
+# A3: helperAffinityApplied needs the helper's mask equal to the requested one at the final read AND every measured poll.
+# A4: the classified topology (group-0 P and E masks, every logical CPU) is published so a spec can pin the host it measured.
+HYBRID_FIXTURES = r"""
+$r = [ordered]@{}
+$feed = [ordered]@{ reasons = [ordered]@{} }
+$w = @{ value = 16; why = $null }
+$mp = @{ MeasuredPid = [int64]5000; MeasuredStartTicks = [int64]639286128030000000; MeasuredEndTicks = [int64]639286128230000000 }
+$hasHelper = (Get-Command Get-CorePartitionScalars).Parameters.ContainsKey('HelperAffinity')
+$one = '"instances":[{"pid":5000,"startUtcTicks":639286128040000000,"firstSeenUtcTicks":639286128041000000,"firstMs":4100,"lastSeenUtcTicks":639286128220000000,"goneUtcTicks":639286128222000000,"aliveMs":16000,"goneMs":16200}],"clockSkewMaxMs":0'
+function Rec([string]$App, [string]$Helper = '"helperAffinityObserved":786432,"helperAffinityAnd":786432,"helperAffinityOr":786432', [string]$Topo = '"ok":true,"reason":null,"pMask":65535,"eMask":4294901760,"logical":32') {
+    ('{"topologyCheck":{' + $Topo + '},' + $Helper + ',"app":{"pid":5000,"startUtcTicks":639286128040000000,' + $App + '},"load":{"seconds":0.0,"bytes":0,"joined":true},"samples":[],' + $one + '}') | ConvertFrom-Json
+}
+function S($Rec, [int64]$Bench, [int64]$HelperAff = 786432) {
+    $x = @{}; if ($hasHelper) { $x.HelperAffinity = $HelperAff }
+    Get-CorePartitionScalars $Rec $feed $Bench 0 0 $w $null $false @mp @x
+}
+$all = 4294967295; $p = 65535
+$cases = [ordered]@{
+    unpinnedSteady = @("affinityFirst:$all,affinityLast:$all,affinityAnd:$all,affinityOr:$all", 0)
+    unpinnedRestoredMidRun = @("affinityFirst:$all,affinityLast:$all,affinityAnd:$p,affinityOr:$all", 0)
+    unpinnedLegacyEndpoints = @("affinityFirst:$all,affinityLast:$all", 0)
+    unpinnedHalfHistory = @("affinityFirst:$all,affinityLast:$all,affinityAnd:$all", 0)
+    pinnedSteady = @("affinityFirst:$p,affinityLast:$p,affinityAnd:$p,affinityOr:$p", $p)
+    pinnedWidenedMidRun = @("affinityFirst:$p,affinityLast:$p,affinityAnd:$p,affinityOr:$all", $p)
+    pinnedLegacyEndpoints = @("affinityFirst:$p,affinityLast:$p", $p)
+}
+foreach ($k in $cases.Keys) {
+    $app = (($cases[$k][0] -split ',') | ForEach-Object { $kv = $_ -split ':'; '"' + $kv[0] + '":' + $kv[1] }) -join ','
+    $s = S (Rec $app) $cases[$k][1]
+    $r[$k] = @($s.appAffinityObserved, $s.benchAffinityApplied)
+}
+$steady = "`"affinityFirst`":$p,`"affinityLast`":$p,`"affinityAnd`":$p,`"affinityOr`":$p"
+$helperCases = [ordered]@{
+    helperSteady = '"helperAffinityObserved":786432,"helperAffinityAnd":786432,"helperAffinityOr":786432'
+    helperDriftedAndBack = '"helperAffinityObserved":786432,"helperAffinityAnd":0,"helperAffinityOr":851967'
+    helperEndedOnP = '"helperAffinityObserved":65535,"helperAffinityAnd":786432,"helperAffinityOr":786432'
+    helperNoHistory = '"helperAffinityObserved":786432'
+    # r3: the helper's record starts the fold at And = -1 / Or = 0, so a record whose measured window saw no poll keeps that pair
+    helperNoPoll = '"helperAffinityObserved":786432,"helperAffinityAnd":-1,"helperAffinityOr":0'
+}
+foreach ($k in $helperCases.Keys) { $r[$k] = (S (Rec $steady $helperCases[$k]) $p).helperAffinityApplied }
+$r.helperUnrequested = (S (Rec $steady) $p 0).helperAffinityApplied
+$t32 = S (Rec $steady) $p
+$t28 = S (Rec $steady -Topo '"ok":true,"reason":null,"pMask":65535,"eMask":268369920,"logical":28') $p
+$r.topology = @($t32.corePartitionPMask, $t32.corePartitionEMask, $t32.corePartitionLogicalCpus, $t28.corePartitionPMask, $t28.corePartitionEMask, $t28.corePartitionLogicalCpus, $t28.corePartitionTopologyOk)
+$map = @{}; for ($i = 0; $i -lt 32; $i++) { $map["0,$i"] = $(if ($i -lt 16) { 1 } else { 0 }) }
+$tc = Test-CorePartitionMaskClass $map 65535 @(786432)
+$map28 = @{}; for ($i = 0; $i -lt 28; $i++) { $map28["0,$i"] = $(if ($i -lt 16) { 1 } else { 0 }) }
+$tc28 = Test-CorePartitionMaskClass $map28 65535 @(786432)
+$r.classCheck = @($tc.ok, $tc.pMask, $tc.eMask, $tc.logical, $tc28.ok, $tc28.eMask, $tc28.logical)
+# r4 (adversary e383b5db A1, A2): the helper marks an unread poll with Or = -1; the scalars must fail on it
+$r.unpinnedUnreadPoll = (S (Rec "`"affinityFirst`":$all,`"affinityLast`":$all,`"affinityAnd`":$all,`"affinityOr`":-1") 0).appAffinityObserved
+$r.pinnedUnreadPoll = (S (Rec "`"affinityFirst`":$p,`"affinityLast`":$p,`"affinityAnd`":$p,`"affinityOr`":-1") $p).benchAffinityApplied
+$r.helperUnreadPoll = (S (Rec $steady '"helperAffinityObserved":786432,"helperAffinityAnd":786432,"helperAffinityOr":-1') $p).helperAffinityApplied
+# r4 (adversary e383b5db A6): a uniform host publishes its logical count with the refusal
+$mapU = @{}; for ($i = 0; $i -lt 32; $i++) { $mapU["0,$i"] = 0 }
+$tcU = Test-CorePartitionMaskClass $mapU 65535 @(786432)
+$r.uniformCheck = @($tcU.ok, $tcU.logical)
+# r4 (adversary e383b5db A9): a publication failure names helperAffinityApplied among the fields it forced false
+$sPub = Get-CorePartitionScalars (Rec $steady) $feed $p 0 0 $w $null $false @mp -PublishWhy 'core-partition-json-unpublished' -HelperAffinity 786432
+$r.publishWhy = @($sPub.helperAffinityApplied, [string]$sPub.corePartitionNullReasons)
+$r | ConvertTo-Json -Depth 6 -Compress
+"""
+
+
+@requires_windows_pwsh
+class HybridPCoreJobScalarTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="core-partition-hybrid-")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        script = Path(cls._tmp.name) / "hybrid.ps1"
+        script.write_text(LIFT + HYBRID_FIXTURES, encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_GEN": str(GENERATOR), "CP_TMP": cls._tmp.name})
+        cls.raw = proc
+        cls.r = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.returncode == 0 and proc.stdout.strip() else None
+
+    def setUp(self) -> None:
+        self.assertIsNotNone(self.r, f"the lifted helpers did not run: {self.raw.stdout[-3000:]}{self.raw.stderr[-3000:]}")
+
+    def test_a1_a_mask_restricted_mid_play_then_restored_fails_the_observed_and_applied_fields(self) -> None:
+        r = self.r
+        self.assertEqual(r["unpinnedSteady"], ["0xFFFFFFFF", False])
+        self.assertNotEqual(r["unpinnedRestoredMidRun"][0], "0xFFFFFFFF", "a mid-run 0xFFFF that was restored before the last poll")
+        self.assertEqual(r["unpinnedRestoredMidRun"][0], "0xFFFFFFFF/varied(0x0FFFF..0xFFFFFFFF)/0xFFFFFFFF")
+        self.assertEqual(r["pinnedSteady"], ["0x0FFFF", True])
+        self.assertEqual(r["pinnedWidenedMidRun"][1], False, "a pinned app widened mid-run and re-pinned is no applied bench affinity")
+        self.assertNotEqual(r["pinnedWidenedMidRun"][0], "0x0FFFF")
+        # a record with one of the pair is no history: unread, never the endpoints
+        self.assertEqual(r["unpinnedHalfHistory"], [None, False])
+        # a record written before the pair existed folds its two endpoints (today's verdicts on today's fixtures)
+        self.assertEqual(r["unpinnedLegacyEndpoints"], ["0xFFFFFFFF", False])
+        self.assertEqual(r["pinnedLegacyEndpoints"], ["0x0FFFF", True])
+
+    def test_a3_the_helper_mask_must_equal_the_requested_mask_at_every_poll(self) -> None:
+        r = self.r
+        self.assertIs(r["helperSteady"], True)
+        self.assertIs(r["helperDriftedAndBack"], False, "the helper drifted onto the P CPUs and back")
+        self.assertIs(r["helperEndedOnP"], False)
+        self.assertIs(r["helperNoHistory"], False, "no measured-window history proves nothing")
+        self.assertIs(r["helperNoPoll"], False, "the fold's starting pair (no poll in the measured window) proves nothing")
+        self.assertIs(r["helperUnrequested"], False)
+
+    def test_a4_the_classified_topology_is_published(self) -> None:
+        self.assertEqual(self.r["topology"], ["0x0FFFF", "0xFFFF0000", 32, "0x0FFFF", "0xFFF0000", 28, True],
+                         "a 28-CPU host passes the subset check (topologyOk) but publishes its own E mask and count")
+        self.assertEqual(self.r["classCheck"], [True, 65535, 4294901760, 32, True, 268369920, 28])
+
+    def test_r4_an_unread_poll_fails_every_folded_field(self) -> None:
+        # adversary e383b5db A1 / A2: the helper writes Or = -1 for a poll it could not read; no field may pass on that record
+        self.assertNotEqual(self.r["unpinnedUnreadPoll"], "0xFFFFFFFF")
+        self.assertIs(self.r["pinnedUnreadPoll"], False)
+        self.assertIs(self.r["helperUnreadPoll"], False)
+
+    def test_r4_the_uniform_refusal_and_the_publish_failure_keep_their_diagnostics(self) -> None:
+        # adversary e383b5db A6: the uniform-class refusal still publishes the logical count
+        self.assertEqual(self.r["uniformCheck"], [False, 32])
+        # adversary e383b5db A9: helperAffinityApplied forced false by a publication failure names that reason
+        applied, reasons = self.r["publishWhy"]
+        self.assertIs(applied, False)
+        self.assertRegex(reasons, r"(^|;)helperAffinityApplied=[^;]*core-partition-json-unpublished")
 
 
 if __name__ == "__main__":
