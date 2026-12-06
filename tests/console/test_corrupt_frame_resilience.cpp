@@ -597,13 +597,63 @@ QString readRepoSource( const QString &relativePath )
     return stream.readAll();
 }
 
+// r10 (sol r7 advisory A4): the C++ source with every comment removed, so a pinned binding must be in the code itself.
+// A block comment becomes one space plus the newlines it spanned (line structure such as "\nvoid MainWindow::" stays);
+// a line comment is dropped up to its newline. String and character literals are copied as they are, escapes included,
+// so a "//" or "/*" inside one is not a comment. A quote with no closing quote on its line is copied as one character.
+QString stripCppComments( const QString &src )
+{
+    QString out;
+    out.reserve( src.size() );
+    const int n = src.size();
+    int i = 0;
+    while( i < n )
+    {
+        const QChar c = src.at( i );
+        const QChar next = i + 1 < n ? src.at( i + 1 ) : QChar();
+        if( c == QLatin1Char( '/' ) && next == QLatin1Char( '/' ) )
+        {
+            while( i < n && src.at( i ) != QLatin1Char( '\n' ) ) ++i;
+            continue;
+        }
+        if( c == QLatin1Char( '/' ) && next == QLatin1Char( '*' ) )
+        {
+            out += QLatin1Char( ' ' );
+            i += 2;
+            while( i < n && !( src.at( i ) == QLatin1Char( '*' ) && i + 1 < n && src.at( i + 1 ) == QLatin1Char( '/' ) ) )
+            {
+                if( src.at( i ) == QLatin1Char( '\n' ) ) out += QLatin1Char( '\n' );
+                ++i;
+            }
+            i = i < n ? i + 2 : n;
+            continue;
+        }
+        if( c == QLatin1Char( '"' ) || c == QLatin1Char( '\'' ) )
+        {
+            int j = i + 1;
+            while( j < n && src.at( j ) != c && src.at( j ) != QLatin1Char( '\n' ) )
+                j += src.at( j ) == QLatin1Char( '\\' ) && j + 1 < n ? 2 : 1;
+            if( j < n && src.at( j ) == c )
+            {
+                out += src.mid( i, j + 1 - i );
+                i = j + 1;
+                continue;
+            }
+        }
+        out += c;
+        ++i;
+    }
+    return out;
+}
+
 // The pins that tie both bad-frame step sites of RenderFrameThread.cpp to BadFramePlaybackPolicy's one bound. Each
 // failure is one typed line; an empty list means both sites take heldFrameStepBound (the decode worker directly, the
 // draw path through nextBadFrameRedraw) and neither has a bound of its own.
-QStringList redrawSitePinFailures( const QString &src )
+QStringList redrawSitePinFailures( const QString &rawSrc )
 {
     QStringList failures;
-    if( src.isEmpty() ) return QStringList{ QStringLiteral( "source unreadable" ) };
+    if( rawSrc.isEmpty() ) return QStringList{ QStringLiteral( "source unreadable" ) };
+    const QString src = stripCppComments( rawSrc );   // r10 A4: only code counts
     // Site 1, the decode worker (RenderFrameThread.cpp:2299-2309).
     if( src.count( QStringLiteral( "BadFramePlaybackPolicy::acquireHeldFrame(" ) ) != 1 )
         failures << QStringLiteral( "decode worker: not exactly one acquireHeldFrame call" );
@@ -613,11 +663,14 @@ QStringList redrawSitePinFailures( const QString &src )
         || !src.mid( acq, acqEnd - acq ).contains( QStringLiteral(
                "BadFramePlaybackPolicy::heldFrameStepBound( static_cast<uint64_t>( getMlvFrames( m_pMlvObject ) ) )" ) ) )
         failures << QStringLiteral( "decode worker: the bound is not heldFrameStepBound(getMlvFrames)" );
-    // Site 2, the draw path (RenderFrameThread.cpp, the r1 A3 redraw before `goto bad_frame_redraw;`).
+    // Site 2, the draw path (RenderFrameThread.cpp, the r1 A3 redraw before `goto bad_frame_redraw;`). r10 A4: the
+    // window starts at the redraw's own code (`int64_t redrawSource`), not at its comment, which the strip removes.
     if( src.count( QStringLiteral( "goto bad_frame_redraw;" ) ) != 1 )
         failures << QStringLiteral( "draw path: not exactly one goto bad_frame_redraw" );
+    if( src.count( QStringLiteral( "int64_t redrawSource" ) ) != 1 )
+        failures << QStringLiteral( "draw path: not exactly one redrawSource declaration (the window anchor)" );
     const int jump = src.indexOf( QStringLiteral( "goto bad_frame_redraw;" ) );
-    const int windowStart = jump < 0 ? -1 : src.lastIndexOf( QStringLiteral( "r1 adversary A3" ), jump );
+    const int windowStart = jump < 0 ? -1 : src.lastIndexOf( QStringLiteral( "int64_t redrawSource" ), jump );
     const QString window = windowStart < 0 ? QString() : src.mid( windowStart, jump - windowStart );
     if( !window.contains( QStringLiteral( "BadFramePlaybackPolicy::nextBadFrameRedraw(" ) )
         || !window.contains( QStringLiteral( "&badFrameRedraws" ) )
@@ -709,6 +762,70 @@ TEST(CorruptFrameResilience, R4_G7_BothRenderFrameThreadSitesTakeTheOneBound)
         if( changed && n > 0 ) ++caught;
     }
     ASSERT_EQ( (int)mutations.size(), caught );
+}
+
+// r10 (A4): stripCppComments against a token oracle. Each generated source is a sequence of tokens whose stripped form
+// is known by construction (code and literals unchanged, a line comment to its newline, a block comment to one space
+// plus its newlines), including literals that hold "//", "/*" and escaped quotes, and comments that hold quotes.
+TEST(CorruptFrameResilience, R10_A4_StripCppCommentsMatchesATokenOracle)
+{
+    struct Token
+    {
+        const char *text;
+        const char *stripped;
+    };
+    const Token pool[] = {
+        { "x = f( a );", "x = f( a );" },
+        { "\n", "\n" },
+        { "a / b * c", "a / b * c" },
+        { "\"a // b /* c */ \\\" d\"", "\"a // b /* c */ \\\" d\"" },
+        { "'\"'", "'\"'" },
+        { "'\\''", "'\\''" },
+        { "'/'", "'/'" },
+        { "// note 'x' \"y\" /* z\n", "\n" },
+        { "/* a\n b // c ' \" */", " \n" },
+        { "/**/", " " },
+        { "/* one */", " " },
+        { "/* x\n\n*/", " \n\n" },
+    };
+    const int poolSize = (int)( sizeof( pool ) / sizeof( pool[0] ) );
+    uint32_t seed = 0x5eed1234u;
+    const auto rnd = [&seed]( int bound ) {
+        seed = seed * 1664525u + 1013904223u;
+        return (int)( ( seed >> 8 ) % (uint32_t)bound );
+    };
+    int cases = 0, failed = 0;
+    for( int t = 0; t < 3000; ++t )
+    {
+        QString in, expect;
+        const int len = 1 + rnd( 14 );
+        for( int k = 0; k < len; ++k )
+        {
+            const Token &tok = pool[rnd( poolSize )];
+            in += QString::fromLatin1( tok.text );
+            expect += QString::fromLatin1( tok.stripped );
+        }
+        ++cases;
+        const QString got = stripCppComments( in );
+        if( got != expect )
+        {
+            if( failed < 4 )
+                std::fprintf( stderr, "R10 A4 strip mismatch:\n in=[%s]\n got=[%s]\n exp=[%s]\n", in.toLocal8Bit().constData(),
+                              got.toLocal8Bit().constData(), expect.toLocal8Bit().constData() );
+            ++failed;
+        }
+    }
+    std::fprintf( stderr, "R10 A4 strip oracle cases=%d failed=%d\n", cases, failed );
+    ASSERT_EQ( 3000, cases );
+    ASSERT_EQ( 0, failed );
+    // The real files strip without losing the pinned code.
+    for( const char *rel : { "platform/qt/RenderFrameThread.cpp", "platform/qt/MainWindow.cpp" } )
+    {
+        const QString raw = readRepoSource( QString::fromLatin1( rel ) );
+        ASSERT_FALSE( raw.isEmpty() );
+        const QString code = stripCppComments( raw );
+        ASSERT_EQ( (int)raw.count( QLatin1Char( '\n' ) ), (int)code.count( QLatin1Char( '\n' ) ) );
+    }
 }
 
 // ---- r5 (luna adversary r5b-ad18d99b A1): the bad-frame indicator never replaces another status-bar notice. ----------
@@ -880,7 +997,7 @@ QString refreshBadFrameIndicatorsBody( const QString &src )
 QStringList indicatorStatusPinFailures( const QString &src )
 {
     QStringList failures;
-    const QString body = refreshBadFrameIndicatorsBody( src );
+    const QString body = refreshBadFrameIndicatorsBody( stripCppComments( src ) );   // r10 A4: only code counts
     if( body.isEmpty() ) return QStringList{ QStringLiteral( "refreshBadFrameIndicators not found" ) };
     const QString decide = QStringLiteral( "BadFramePlaybackPolicy::statusBarAction( statusBar()->currentMessage(), m_badFrameStatusText," );
     if( body.count( QStringLiteral( "statusBarAction(" ) ) != 1 || body.count( decide ) != 1 )
