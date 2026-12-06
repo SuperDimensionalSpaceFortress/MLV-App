@@ -958,6 +958,128 @@ class UmSshKeyFallbackTests(unittest.TestCase):
             self.assertTrue(receipt.is_file(), text)
             self.assertIn('"outcome": "timeout"', receipt.read_text(encoding="ascii"))
 
+    def test_R9_A3_an_abandoned_receipt_writer_never_replaces_a_newer_receipt(self):
+        """Adversary pass on 2cb846d9 A3 (open half): in a long-lived host, call 1's abandoned writer finished its open
+        after call 2 had written and, opening with FileMode.Create, replaced the newer receipt. The seam receipt-open=8000
+        holds call 1's open on the worker past the grace and past call 2's write. The writer now opens with OpenOrCreate
+        and claims the write atomically after the open; the timed-out call marks it abandoned first, so the late open
+        writes nothing and call 2's receipt (timeoutSeconds 3) stands. The note says the abandoned write will not land."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        receipt = self.tmp / "um-r9-a3.json"
+        call = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds %%d -KeyPath '%s' -ReceiptPath '%s'" % (
+            str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+            str(self.explicit_key).replace("'", "''"), str(receipt).replace("'", "''"))
+        inner = ("$env:MLV_UM_SSH_TEST_STALL = 'receipt-open=8000'; " + (call % 2) + "; $rc1 = $LASTEXITCODE; "
+                 "$env:MLV_UM_SSH_TEST_STALL = $null; " + (call % 3) + "; $rc2 = $LASTEXITCODE; "
+                 "Start-Sleep -Seconds 8; "
+                 "try { $fs = [System.IO.File]::Open('%s', 'Open', 'ReadWrite', 'None'); $fs.Dispose(); 'EXCLUSIVE-OK' } "
+                 "catch { 'EXCLUSIVE-FAIL ' + $_.Exception.GetBaseException().Message }; "
+                 "'RC|' + $rc1 + '|' + $rc2; exit 0") % str(receipt).replace("'", "''")
+        rc, out, text, elapsed = self._run_inner(inner)
+        self.assertIn("RC|124|124", text)
+        self.assertIn("timeout receipt not written within 2 s", text, "call 1's open was not held past the grace\n" + text)
+        self.assertIn("abandoned before it opened the file", text)
+        self.assertNotIn("a late write may still land", text, "call 1 claimed a late write may land, but it was abandoned\n" + text)
+        self.assertIn("EXCLUSIVE-OK", text)
+        self.assertIn('"timeoutSeconds": 3', receipt.read_text(encoding="ascii"),
+                      "the abandoned writer of call 1 replaced call 2's newer receipt\n" + text)
+
+    # The A3 writer on its own: generated interleavings of the write and the abandon against an exact oracle. abandon
+    # answers 0 (it won: the file keeps its old bytes and the write reports 2) or 1 (the write had claimed: the file holds
+    # the new bytes and the write reports 1). Nothing else is allowed, at any interleaving.
+    WRITER_HARNESS = r"""
+param([string]$Script, [string]$Work)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
+foreach ($name in @('New-UmSshReceiptJob')) {
+    $fn = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq $name }, $true)
+    if (-not $fn) { 'MISSING ' + $name; exit 3 }
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+foreach ($v in @('receiptOpenMethod', 'casMethod')) {
+    $as = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $a.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $a.Left.VariablePath.UserPath -ceq $v }, $true)
+    if (-not $as) { 'MISSING $' + $v; exit 3 }
+    . ([scriptblock]::Create($as.Extent.Text))
+}
+$f = Join-Path $Work 'um-r9-writer.json'
+$ascii = [System.Text.Encoding]::ASCII
+$rng = [System.Random]::new(986)
+for ($i = 0; $i -lt 300; $i++) {
+    [System.IO.File]::WriteAllBytes($f, $ascii.GetBytes('OLD'))
+    $job = New-UmSshReceiptJob $f $ascii.GetBytes('NEW' + $i) 0
+    $mode = $i % 3
+    if ($mode -eq 0) {
+        $ab = $job.Abandon.Invoke(); $t = [System.Threading.Tasks.Task]::Run($job.Write)
+    } else {
+        $t = [System.Threading.Tasks.Task]::Run($job.Write)
+        [System.Threading.Thread]::SpinWait($(if ($mode -eq 1) { $rng.Next(0, 20000) } else { $rng.Next(0, 2000000) }))
+        $ab = $job.Abandon.Invoke()
+    }
+    [void]$t.Wait(30000)
+    'P|{0}|{1}|{2}|{3}|{4}' -f $i, $mode, $ab, $t.Result, $ascii.GetString([System.IO.File]::ReadAllBytes($f))
+}
+# A late open: the abandoned writer opens only after a newer receipt was written.
+[System.IO.File]::WriteAllBytes($f, $ascii.GetBytes('OLD'))
+$late = New-UmSshReceiptJob $f $ascii.GetBytes('LATE') 1500
+$lt = [System.Threading.Tasks.Task]::Run($late.Write)
+$lab = $late.Abandon.Invoke()
+$newer = New-UmSshReceiptJob $f $ascii.GetBytes('NEWER') 0
+$nt = [System.Threading.Tasks.Task]::Run($newer.Write)
+[void]$nt.Wait(30000); [void]$lt.Wait(30000)
+'L|{0}|{1}|{2}|{3}' -f $lab, $lt.Result, $nt.Result, $ascii.GetString([System.IO.File]::ReadAllBytes($f))
+'END'
+"""
+
+    def test_R9_A3_receipt_writer_claim_is_exact_at_every_interleaving(self):
+        """Adversary pass on 2cb846d9 A3: the writer and the abandon race on one atomic claim (Interlocked.CompareExchange
+        after the open, before the truncate). 300 generated interleavings (abandon first; abandon after a short or a long
+        random spin) per shell, each checked against the exact oracle above, plus the late-open case of the finding."""
+        harness = self.tmp / "um-r9-writer-harness.ps1"
+        harness.write_text(self.WRITER_HARNESS, encoding="ascii")
+        work = self.tmp / "writer-work"
+        work.mkdir(exist_ok=True)
+        shells = [("pwsh", self.pwsh)]
+        if shutil.which("powershell"):
+            shells.append(("powershell 5.1", shutil.which("powershell")))
+        for label, shell in shells:
+            with self.subTest(shell=label):
+                result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(harness),
+                                         "-Script", str(UM_SSH), "-Work", str(work)],
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, cwd=str(self.tmp))
+                lines = result.stdout.splitlines()
+                text = result.stdout[-3000:] + result.stderr[-3000:]
+                self.assertEqual(result.returncode, 0, text)
+                self.assertTrue(lines and lines[-1] == "END", text)
+                rows = [l.split("|") for l in lines if l.startswith("P|")]
+                self.assertEqual(len(rows), 300, text)
+                bad = []
+                for _, i, mode, ab, res, got in rows:
+                    want = ("0", "2", "OLD") if ab == "0" else ("1", "1", "NEW" + i)
+                    if (ab, res, got) != want or (mode == "0" and ab != "0"):
+                        bad.append((i, mode, ab, res, got))
+                self.assertEqual(bad[:10], [], "%s: %d of 300 interleavings disagree with the oracle" % (label, len(bad)))
+                self.assertIn("L|0|2|1|NEWER", lines, "the late open replaced the newer receipt\n" + text)
+        # RED side: each mutant breaks the protocol in one place and must be seen, so the check is not vacuous.
+        source = UM_SSH.read_text(encoding="ascii")
+        for name, old, new in (("the open truncates (FileMode.Create)", "[System.IO.FileMode]::OpenOrCreate", "[System.IO.FileMode]::Create"),
+                               ("the write ignores the claim", "$X::IfThen($claim, $write)", "$write"),
+                               ("the abandon never wins", "$X::Constant(2), $X::Constant(0)", "$X::Constant(2), $X::Constant(5)")):
+            with self.subTest(mutant=name):
+                self.assertEqual(source.count(old), 1, "mutant site moved: " + old)
+                mutant = self.tmp / ("um-ssh-writer-mutant-%d.ps1" % len(list(self.tmp.glob("um-ssh-writer-mutant-*.ps1"))))
+                mutant.write_text(source.replace(old, new), encoding="ascii")
+                result = subprocess.run([self.pwsh, "-NoProfile", "-NonInteractive", "-File", str(harness),
+                                         "-Script", str(mutant), "-Work", str(work)],
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, cwd=str(self.tmp))
+                lines = result.stdout.splitlines()
+                rows = [l.split("|") for l in lines if l.startswith("P|")]
+                seen = (result.returncode != 0 or "L|0|2|1|NEWER" not in lines or
+                        any((ab, res, got) != (("0", "2", "OLD") if ab == "0" else ("1", "1", "NEW" + i)) or (mode == "0" and ab != "0")
+                            for _, i, mode, ab, res, got in rows))
+                self.assertTrue(seen, "the writer check did not see the mutant '%s'" % name)
+
     def _receipt_inner(self, receipt, bound):
         return "& '%s' -Command x -SshPath '%s' -TimeoutSeconds %d -KeyPath '%s' -ReceiptPath '%s'; exit $LASTEXITCODE" % (
             str(self.script).replace("'", "''"), str(self._hung_ssh()).replace("'", "''"), bound,
@@ -1426,12 +1548,12 @@ $ErrorActionPreference = 'Stop'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
 foreach ($name in @('Format-UmSshOneLine', 'Test-UmSshExpired', 'Invoke-UmSshSessionPath', 'Confine-UmSshToDrive',
         'Resolve-UmSshKeyPath', 'Wait-UmSshTaskFor', 'Start-UmSshSeamDelay', 'Wait-UmSshTask', 'Invoke-UmSshBounded',
-        'Test-UmSshKeyFile', 'ConvertTo-UmSshFileUri', 'Initialize-UmSshReceiptWriter', 'Write-UmSshReceipt')) {
+        'Test-UmSshKeyFile', 'ConvertTo-UmSshFileUri', 'New-UmSshReceiptJob', 'Initialize-UmSshReceiptWriter', 'Write-UmSshReceipt')) {
     $fn = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq $name }, $true)
     if (-not $fn) { 'MISSING ' + $name; exit 3 }
     . ([scriptblock]::Create($fn.Extent.Text))
 }
-foreach ($v in @('existsMethod', 'fullPathMethod', 'sessionPathMethod', 'firstMethod', 'receiptGraceMs', 'uploadMethod', 'zipMethod')) {
+foreach ($v in @('existsMethod', 'fullPathMethod', 'sessionPathMethod', 'firstMethod', 'receiptGraceMs', 'receiptOpenMethod', 'casMethod')) {
     $as = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and
         $a.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $a.Left.VariablePath.UserPath -ceq $v }, $true)
     if (-not $as) { 'MISSING $' + $v; exit 3 }

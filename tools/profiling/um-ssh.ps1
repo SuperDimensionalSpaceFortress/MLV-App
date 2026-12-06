@@ -202,8 +202,9 @@ function Resolve-UmSshKeyPath([string]$Path, [long]$DeadlineMs = $budgetMs) {
 }
 # Test seam (UM-SSH-FLEET-KEY-FALLBACK-HARDEN-1): MLV_UM_SSH_TEST_STALL='<stage>=<ms>[,...]' makes the bounded
 # wait of that stage also wait for a <ms> delay, as a stalled share would. Stages: session-path, normalize,
-# exists, temp-path, temp-dir, receipt. Unset, it changes nothing; no real share is ever needed to test a
-# stall. Only ASCII digits are read ([0-9], not \d, which also matches other scripts' digits: b0ceeff6 A4).
+# exists, temp-path, temp-dir, receipt. Two more stall work itself rather than the wait: receipt-cold (the writer's
+# cold start) and receipt-open (the receipt file's open, on the worker). Unset, it changes nothing; no real share is
+# ever needed to test a stall. Only ASCII digits are read ([0-9], not \d, which also matches other scripts' digits: b0ceeff6 A4).
 $stallMs = @{}
 if ($env:MLV_UM_SSH_TEST_STALL) {
     foreach ($pair in ($env:MLV_UM_SSH_TEST_STALL -split ',')) {
@@ -337,14 +338,47 @@ function Stop-UmSshTree([System.Diagnostics.Process]$Proc) {
 # share can delay exit 124 by at most that (adversary r2 pass on 56023fc1 advisory A2; r3 A3, r4 advisory
 # A2). The path is resolved as the key is (~, relative, root-relative and drive-relative spellings as
 # Set-Content took them; another drive's location through the bounded session lookup, HARDEN-1 pass on
-# b0ceeff6 A2). The write is ONE call on a worker thread that opens, writes and closes the file itself
-# (WebClient.UploadString to the file: URI, a FileWebRequest PUT: FileMode.Create, then close), fed its
-# two arguments through Enumerable.Zip + First. An open that returns after the grace therefore still closes
-# its own handle: no stream is left undisposed holding the file in a long-lived host (b0ceeff6 A3). A
-# runspace cannot do this: the host waits for it at exit, which held exit 124 for the whole stall.
+# b0ceeff6 A2). The write is ONE delegate on a worker thread that opens, writes and closes the file itself, so
+# an open that returns after the grace still closes its own handle: no stream is left undisposed holding the
+# file in a long-lived host (b0ceeff6 A3). A runspace cannot do this: the host waits for it at exit, which held
+# exit 124 for the whole stall. See New-UmSshReceiptJob for how a late open is kept from replacing a newer receipt.
 $receiptGraceMs = 2000
-$uploadMethod = [System.Net.WebClient].GetMethod('UploadString', [Type[]]@([string], [string]))
-$zipMethod = ([System.Linq.Enumerable].GetMethods() | Where-Object { [string]::Equals($_.Name, 'Zip', [System.StringComparison]::Ordinal) -and $_.GetParameters().Count -eq 3 } | Select-Object -First 1).MakeGenericMethod([string], [string], [string])
+$receiptOpenMethod = [System.IO.File].GetMethod('Open', [Type[]]@([string], [System.IO.FileMode], [System.IO.FileAccess], [System.IO.FileShare]))
+$casMethod = [System.Threading.Interlocked].GetMethod('CompareExchange', [Type[]]@([int].MakeByRefType(), [int], [int]))
+function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelayMs) {
+    # The receipt write as two compiled delegates sharing one state cell (0 pending, 1 claimed by the writer, 2 abandoned):
+    #   Write   (worker): open with OpenOrCreate (an open truncates nothing), then CompareExchange(state, 1, 0); only
+    #                     when that claim wins: SetLength(0), write the bytes; always close. Returns the final state.
+    #   Abandon (caller, at the end of the grace): CompareExchange(state, 2, 0); returns what it found.
+    # Abandon answering 0 means the writer had not claimed, so it never truncates or writes, however late its open
+    # returns: an abandoned call can no longer replace the receipt of a later call in a long-lived host (adversary
+    # pass on 2cb846d9 A3). Answering 1 means the writer opened in time; it holds the file for writing (FileShare.Read)
+    # until it closes, so a later writer's open fails instead of being overwritten afterwards.
+    # Built with System.Linq.Expressions and compiled to IL: no script block runs on the worker thread, and nothing is
+    # compiled from source (Add-Type). The path is the file: URI's LocalPath, exactly the file WebClient's file: PUT
+    # opened before (FileWebRequest: new FileStream(uri.LocalPath, ...)), so the receipt's destination is unchanged.
+    # Seam: MLV_UM_SSH_TEST_STALL='receipt-open=<ms>' holds the open on the worker, as a stalled share would.
+    $X = [System.Linq.Expressions.Expression]
+    $state = $X::Field($X::Constant([System.Runtime.CompilerServices.StrongBox[int]]::new(0)), 'Value')
+    $fs = $X::Variable([System.IO.FileStream], 'fs')
+    $steps = [System.Collections.Generic.List[System.Linq.Expressions.Expression]]::new()
+    if ($OpenDelayMs -gt 0) { $steps.Add($X::Call([System.Threading.Thread].GetMethod('Sleep', [Type[]]@([int])), [System.Linq.Expressions.Expression[]]@($X::Constant($OpenDelayMs)))) }
+    $steps.Add($X::Assign($fs, $X::Call($receiptOpenMethod, [System.Linq.Expressions.Expression[]]@($X::Constant($LocalPath),
+        $X::Constant([System.IO.FileMode]::OpenOrCreate), $X::Constant([System.IO.FileAccess]::Write), $X::Constant([System.IO.FileShare]::Read)))))
+    $claim = $X::Equal($X::Call($casMethod, [System.Linq.Expressions.Expression[]]@($state, $X::Constant(1), $X::Constant(0))), $X::Constant(0))
+    $write = $X::Block([System.Linq.Expressions.Expression[]]@(
+        $X::Call($fs, [System.IO.Stream].GetMethod('SetLength', [Type[]]@([long])), [System.Linq.Expressions.Expression[]]@($X::Constant([long]0))),
+        $X::Call($fs, [System.IO.Stream].GetMethod('Write', [Type[]]@([byte[]], [int], [int])),
+            [System.Linq.Expressions.Expression[]]@($X::Constant($Bytes), $X::Constant(0), $X::Constant($Bytes.Length)))))
+    $steps.Add($X::TryFinally($X::IfThen($claim, $write), $X::Call($fs, [System.IO.Stream].GetMethod('Dispose', [Type[]]@()))))
+    $steps.Add($state)
+    $body = $X::Block([int], [System.Linq.Expressions.ParameterExpression[]]@($fs), $steps.ToArray())
+    $abandon = $X::Call($casMethod, [System.Linq.Expressions.Expression[]]@($state, $X::Constant(2), $X::Constant(0)))
+    return @{
+        Write   = $X::Lambda([Func[int]], $body, [System.Linq.Expressions.ParameterExpression[]]@()).Compile()
+        Abandon = $X::Lambda([Func[int]], $abandon, [System.Linq.Expressions.ParameterExpression[]]@()).Compile()
+    }
+}
 function ConvertTo-UmSshFileUri([string]$Full) {
     # The file: URI of an absolute path with every segment escaped (EscapeDataString), so a literal '%41',
     # '%2e%2e', '#' or space in a folder or file name stays literal and the URI names exactly that file
@@ -440,11 +474,11 @@ function ConvertTo-UmSshFileUri([string]$Full) {
     }
     return $prefix + '/' + ((@($rootSegs) + @($kept) | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
 }
-# The receipt writer's one-time cold-start cost (assembly loads and first-use compilation of WebClient, the file:
-# request handler and the URI builder) must not be charged to the post-budget grace: on a loaded host it can take
+# The receipt writer's one-time cold-start cost (assembly loads and first use of the expression compiler and the URI
+# builder) must not be charged to the post-budget grace: on a loaded host it can take
 # longer than the grace and the receipt was then never written (r4: hosted CI heavy 9/23). It is paid inside the
-# bound, just before ssh starts (never in the grace), so the grace times only the file I/O a stalled share would delay. A request object for a file: URI is
-# created and never sent. Seam: MLV_UM_SSH_TEST_STALL='receipt-cold=<ms>' stands in for a slow cold start.
+# bound, just before ssh starts (never in the grace), so the grace times only the file I/O a stalled share would delay. The writer's delegates are
+# compiled and never run. Seam: MLV_UM_SSH_TEST_STALL='receipt-cold=<ms>' stands in for a slow cold start.
 $receiptWarm = $false
 function Initialize-UmSshReceiptWriter([long]$DeadlineMs = $budgetMs) {
     # Runs before ssh is started (so the bound still covers it and no ssh runs unsupervised) and, as a no-op
@@ -462,19 +496,16 @@ function Initialize-UmSshReceiptWriter([long]$DeadlineMs = $budgetMs) {
     try {
         [void](ConvertTo-UmSshFileUri 'C:\um-ssh-warm\receipt.json')
         [void](Format-UmSshOneLine 'warm')
-        $warmClient = New-Object System.Net.WebClient
-        $warmClient.Encoding = [System.Text.Encoding]::ASCII
-        $warmSend = [Delegate]::CreateDelegate([Func[string, string, string]], $warmClient, $uploadMethod)
-        [void]$zipMethod.Invoke($null, @([string[]]@('file:///C:/um-ssh-warm/receipt.json'), [string[]]@('warm'), $warmSend))
-        [void][System.Net.WebRequest]::Create('file:///C:/um-ssh-warm/receipt.json')
+        # Builds and compiles the writer's two delegates (the expression compiler's first use) and never runs them: no I/O.
+        [void](New-UmSshReceiptJob ([System.Uri]::new('file:///C:/um-ssh-warm/receipt.json').LocalPath) ([System.Text.Encoding]::ASCII.GetBytes('warm')) 0)
     } catch { }   # warming is best effort: the real write below still reports its own failure
 }
 function Write-UmSshReceipt([string]$Path, [string]$Text) {
     $deadline = $clock.ElapsedMilliseconds + $receiptGraceMs
     Initialize-UmSshReceiptWriter $deadline   # normally a no-op: the main flow warmed it before ssh started
-    # Said as what is known: the write was not CONFIRMED in time. It was abandoned, not cancelled, so it may still land
-    # later (adversary pass on 2cb846d9 A3).
-    $stalled = "um-ssh: timeout receipt not written within $($receiptGraceMs / 1000) s (path=$Path); exiting 124 without waiting for it (a late write may still land)"
+    # Said as what is known: the write was not CONFIRMED in time (adversary pass on 2cb846d9 A3). Before the write starts
+    # nothing is pending; once it has, the abandon says whether it can still land (see New-UmSshReceiptJob).
+    $stalled = "um-ssh: timeout receipt not written within $($receiptGraceMs / 1000) s (path=$Path); exiting 124 without waiting for it"
     try { $full = Resolve-UmSshKeyPath $Path $deadline }
     catch [System.TimeoutException] { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
     catch { $full = '' }
@@ -483,12 +514,16 @@ function Write-UmSshReceipt([string]$Path, [string]$Text) {
     try { $uri = ConvertTo-UmSshFileUri $full }
     catch { [Console]::Error.WriteLine((Format-UmSshOneLine "um-ssh: timeout receipt not written: no file: form for this path (path=$Path)")); return }
     try {
-        $client = New-Object System.Net.WebClient
-        $client.Encoding = [System.Text.Encoding]::ASCII   # as Set-Content -Encoding ascii wrote it
-        $send = [Delegate]::CreateDelegate([Func[string, string, string]], $client, $uploadMethod)
-        $one = $zipMethod.Invoke($null, @([string[]]@($uri), [string[]]@($Text), $send))
-        $write = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[string]], $one, $firstMethod))
-        if (-not (Wait-UmSshTask $write 'receipt' $deadline)) { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
+        $openDelayMs = if ($stallMs.ContainsKey('receipt-open')) { $stallMs['receipt-open'] } else { 0 }
+        # ASCII, as Set-Content -Encoding ascii (and WebClient with an ASCII encoding) wrote it.
+        $job = New-UmSshReceiptJob ([System.Uri]::new($uri, [System.UriKind]::Absolute).LocalPath) ([System.Text.Encoding]::ASCII.GetBytes($Text)) $openDelayMs
+        $write = [System.Threading.Tasks.Task]::Run($job.Write)
+        if (-not (Wait-UmSshTask $write 'receipt' $deadline)) {
+            $found = $job.Abandon.Invoke()
+            $tail = if ($found -eq 0) { ' (abandoned before it opened the file: this call will never write it)' }
+                    else { ' (it had already opened the file, so a late write may still land; it holds the file until it closes, so it cannot replace a newer receipt)' }
+            [Console]::Error.WriteLine((Format-UmSshOneLine ($stalled + $tail))); return
+        }
     } catch {
         # A failed receipt write never changes the exit code, as before, but it is said on stderr: a missing
         # receipt must be explainable (a throw, not only a stall).
