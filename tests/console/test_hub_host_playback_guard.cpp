@@ -44,6 +44,20 @@ TEST(HubHostPlaybackGuard, TheHubVmIsRefusedAnyCase)
     ASSERT_TRUE(hub_host_playback_guard::refuses(QStringLiteral("  Virtual-Ten \r\n"), noOverride()));
 }
 
+// HUB-HOSTS-ADD-PC-MINI3-1 (owner 2026-12-01): PC-MINI3 is the hub host since 2026-11-14; its COMPUTERNAME is 'PC-Mini3'.
+TEST(HubHostPlaybackGuard, TheCurrentHubPcMini3IsRefusedAnyCase)
+{
+    ASSERT_TRUE(hub_host_playback_guard::refuses(QStringLiteral("PC-Mini3"), noOverride()));
+    ASSERT_TRUE(hub_host_playback_guard::refuses(QStringLiteral("pc-mini3"), noOverride()));
+    ASSERT_TRUE(hub_host_playback_guard::refuses(QStringLiteral("PC-MINI3"), noOverride()));
+    ASSERT_TRUE(hub_host_playback_guard::refuses(QStringLiteral(" PC-Mini3\r\n"), noOverride()));
+    ASSERT_FALSE(hub_host_playback_guard::refuses(QStringLiteral("PC-Mini3"), fixtureOverride()));
+    ASSERT_FALSE(hub_host_playback_guard::refuses(QStringLiteral("PC-Mini2"), noOverride()));
+    ASSERT_FALSE(hub_host_playback_guard::refuses(QStringLiteral("PC-MINI3-2"), noOverride()));
+    // VIRTUAL-TEN stays listed: it may still run hub tooling.
+    ASSERT_TRUE(hub_host_playback_guard::refuses(QStringLiteral("Virtual-Ten"), noOverride()));
+}
+
 TEST(HubHostPlaybackGuard, VenuesAndOtherMachinesAreNotRefused)
 {
     ASSERT_FALSE(hub_host_playback_guard::refuses(QStringLiteral("BACHELOR"), noOverride()));
@@ -58,7 +72,7 @@ TEST(HubHostPlaybackGuard, VenuesAndOtherMachinesAreNotRefused)
 TEST(HubHostPlaybackGuard, OnlyTheExactFixtureOverrideLiftsTheRefusal)
 {
     ASSERT_FALSE(hub_host_playback_guard::refuses(QStringLiteral("VIRTUAL-TEN"), fixtureOverride()));
-    // Untrimmed, as the launcher guards (-cne) and the lane lint (-ceq) compare: a padded value is not the override.
+    // Untrimmed, as the launcher guards and the lane lint compare (ordinal): a padded value is not the override.
     ASSERT_TRUE(hub_host_playback_guard::refuses(QStringLiteral("VIRTUAL-TEN"), QByteArray(" CI_FIXTURE_ONLY ")));
     ASSERT_TRUE(hub_host_playback_guard::refuses(QStringLiteral("VIRTUAL-TEN"), QByteArray("CI_FIXTURE_ONLY\n")));
     // A truthy-looking value is NOT the override (an inherited MLVAPP_*=1 habit must not open the guard).

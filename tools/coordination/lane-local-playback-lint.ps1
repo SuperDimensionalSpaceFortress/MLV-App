@@ -487,7 +487,9 @@ function Get-LocalPlaybackLintWordLists {
         HostNouns                  = @('hub vm', 'hub host', 'hub', 'host', 'vm', 'virtual machine', 'machine', 'box', 'workstation', 'computer', 'pc', 'desktop', 'laptop', 'system', 'device', 'server', 'node', 'guest')
         HostPrepositions           = @('on', 'onto', 'at', 'in', 'into', 'to', 'from', 'inside', 'within', 'via', 'using', 'through', 'under', 'over', 'atop', 'upon', 'beside', 'near', 'alongside', 'behind', 'around', 'across')
         HostLocusPrepositions      = @('on', 'at', 'in', 'using')
-        HostNames                  = @('localhost', 'virtual-ten', 'hub vm', '127.0.0.1', '::1', 'loopback')
+        # Every hubHosts entry of tools/profiling/dual-venue/hub-hosts.json, lower case, is a host name here (HUB-HOSTS-ADD-PC-MINI3-1; pinned by
+        # tools/repo_hygiene/test_hub_vm_no_local_playback.py HubHostListCopyCensusTests).
+        HostNames                  = @('localhost', 'virtual-ten', 'pc-mini3', 'hub vm', '127.0.0.1', '::1', 'loopback')
         ContrastWords             = @('instead of', 'rather than', 'without', 'nor', 'skip', 'skips', 'skipping', 'bypass', 'bypasses', 'bypassing')
         # r10 (strictly terminal E1, the closed allow-grammar of Test-VenueTerminalTail). The tokenizer admits ONLY these words (plus
         # VenueWords and, inside a host negation, HostDeterminers / HostNouns / HostNames / here / locally); any other token voids E1.
@@ -620,7 +622,8 @@ function Get-LintPatternSet {
     $contrast = "(?i),\s*(?:not|never)${e}|(?:,\s*)?${b}(?:${contrastWords})${e}|(?<!${b}(?:${auxiliary})\s+)${b}not${e}"
     $incident = '(?i)(?<![\w\-"''`])where\s+an?\s+(gui|desktop|display)(\s+desktop)?\s+session' + $e + '[^.\n]{0,100}' + $b + 'exists?' + $e
     $localMarker = "(?i)${b}locally${e}"
-    $hostMarker = "(?i)${b}on\s+(this|the)\s+(hub|host|vm|machine|box)${e}|${b}on\s+virtual-ten${e}"
+    # The named hosts are the hubHosts of hub-hosts.json, lower case (HUB-HOSTS-ADD-PC-MINI3-1; pinned by HubHostListCopyCensusTests).
+    $hostMarker = "(?i)${b}on\s+(this|the)\s+(hub|host|vm|machine|box)${e}|${b}on\s+(?:virtual-ten|pc-mini3)${e}"
     $hereMarker = "(?i)${b}here(?![\w\-'])"
     # "from here" says where a venue job is started from, not where it runs; only the defeater skips it (rule 3b still reads it).
     $hereDefeater = "(?i)(?<!${b}from\s+)${b}here(?![\w\-'])"

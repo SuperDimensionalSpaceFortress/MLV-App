@@ -36,7 +36,10 @@ import sys
 import tempfile
 import threading
 import time
+import tokenize
+import unicodedata
 import unittest
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
@@ -1558,7 +1561,8 @@ def _differential_corpus(seeds: tuple[str, ...], members: tuple = ()) -> dict[st
 # this PR add (_full_differential_corpus lists them after CLAUSE_MUST_PASS_R13) = 39041. Derived, not estimated: the same expression without the
 # RULE4_* seeds still yields exactly 34676 under this PR's lint, so no row of master's corpus was lost.
 # NA2-RULE4-SENTENCE-SPLIT-AND-CODESPAN-APP-1: + the 5 CoS / amend rows (RULE4_SPLIT_SEEDS) = 39046 (derived: 39041 without them).
-DIFFERENTIAL_CORPUS_ROWS = 39046
+# HUB-HOSTS-ADD-PC-MINI3-1 (adversary A2): + the 18 list-member rows of the new HostNames member 'pc-mini3' = 39064 (derived: 39046 without it).
+DIFFERENTIAL_CORPUS_ROWS = 39064
 
 
 def _full_differential_corpus(work: Path) -> dict[str, dict]:
@@ -1638,7 +1642,8 @@ def _pin_problems(opened, closed, allow_open, allow_closed) -> list[str]:
 
 
 def _code_lines(path: Path) -> list[str]:
-    return [ln for ln in path.read_text(encoding="utf-8").splitlines() if not ln.lstrip().startswith("#")]
+    # r14 (adversary on 2ec2c096, A3 sibling): split at LF only, as the census does; splitlines invented lines at U+000B and its kin.
+    return [ln for ln in _physical_lines(path.read_text(encoding="utf-8")) if not ln.lstrip().startswith("#")]
 
 
 # NA2-RULE4-PER-LAUNCHER-SCOPE-1 (CoS post-merge Blocker on PR #448, ask 6216180502; the seventh outside-probe bypass). Rule 4 scored only
@@ -2646,6 +2651,1352 @@ class HubHostsFileTests(unittest.TestCase):
         self.assertNotEqual(0, cfg["refusalExitCode"])
         self.assertEqual("CI_FIXTURE_ONLY", cfg["ciFixtureOverrideValue"])
 
+    def test_the_current_hub_pc_mini3_is_listed_and_virtual_ten_is_kept(self):
+        # HUB-HOSTS-ADD-PC-MINI3-1 (owner 2026-12-01: "MLV App should never run directly on this machine. Only on Bachelor or
+        # Ultra Magnus."): PC-MINI3 has been the hub host since 2026-11-14T12:50Z; VIRTUAL-TEN may still run hub tooling.
+        hosts = _config()["hubHosts"]
+        self.assertIn("PC-MINI3", hosts)
+        self.assertIn("VIRTUAL-TEN", hosts)
+
+    def test_every_listed_host_is_upper_case_trimmed_and_unique(self):
+        # The launcher guards upper-case COMPUTERNAME before -contains, and the copies are compared to this list verbatim, so one
+        # canonical spelling per host keeps every layer on the same set.
+        hosts = _config()["hubHosts"]
+        self.assertEqual([h.strip().upper() for h in hosts], hosts)
+        self.assertEqual(len(hosts), len({h.upper() for h in hosts}), "a host is listed twice")
+        self.assertTrue(all(hosts), "an empty host name")
+
+
+# Every file that carries a literal copy of the hub-host list. A new copy must be added here (and so pinned below) or it fails the census.
+HUB_HOST_LIST_COPIES = {"platform/qt/HubHostPlaybackGuard.h"} | {f"tools/profiling/{name}" for name in GUARDED_LAUNCHERS}
+# r13 (adversary pass 25 A11): the marker is the declaration GRAMMAR, blanks and case included (PowerShell names are case-insensitive;
+# C++ allows blanks inside `[ ]`, a size, and brace-init with no `=`), not one spelling of it.
+# r16 (adversary A1 on ddc06d7f/7c7be986): the launchers name each hub host as a literal inside the guard condition (no list variable a
+# caller could preset), so a literal host compared against COMPUTERNAME is a copy too; the variable form stays a marker for any new copy.
+HUB_HOST_LIST_COPY_MARKERS = (re.compile(r"\$hubHostsNoLocalPlayback\s*=", re.IGNORECASE),
+                              re.compile(r"\[string\]\s*::\s*Equals\s*\(\s*'[^']*'\s*,\s*(?:\(\s*)+\[string\]\s*\$env:COMPUTERNAME\b", re.IGNORECASE),
+                              re.compile(r"\bkHubHosts\s*\[[^\]\x00]*\]\s*=?\s*\{"))
+# The one guard condition line of a launcher: each hub host is one ordinal compare, joined by -or, then the exact override compare.
+# r16 fix iteration 1 (adversary A1 on 38fdfaa7): COMPUTERNAME is trimmed by the -replace operator (.NET regex \s is the set
+# Char.IsWhiteSpace, the set String.Trim() removes), because an ETS ScriptMethod named Trim on System.String wins over .Trim().
+LAUNCHER_HOST_TRIMMED_NAME = r"\(\(\[string\]\$env:COMPUTERNAME\) -replace '\\A\\s\+\|\\s\+\\z', ''\)"
+LAUNCHER_HOST_COMPARE = r"\[string\]::Equals\('([^']+)', " + LAUNCHER_HOST_TRIMMED_NAME + r", \[StringComparison\]::OrdinalIgnoreCase\)"
+LAUNCHER_GUARD_IF_START = r"(?im)^if \(\(\[string\]::Equals\('.*$"
+
+
+def _only_match(pattern: str, text: str, flags: int, what: str) -> re.Match:
+    """The ONE match of PATTERN in TEXT (r13, adversary pass 25 A5): a pin that reads the first match passes when the pinned value is
+    kept inside a comment ahead of a changed live copy. None, or more than one, fails."""
+    found = list(re.finditer(pattern, text, flags))
+    if len(found) != 1:
+        raise AssertionError(f"{what}: expected exactly one match of {pattern!r}, found {len(found)} -- a second (commented or stale) "
+                             "copy hides which one is live")
+    return found[0]
+# Files whose CODE names the hub hosts as a copy of the list: each must name every host of hub-hosts.json (test_every_pinned_copy_...).
+HUB_HOST_NAME_COPIES = HUB_HOST_LIST_COPIES | {"tools/coordination/lane-local-playback-lint.ps1"}
+# Files whose code (or docstring / block-comment text) names a hub host for another reason. Each is NOT a copy of the list.
+HUB_HOST_NAME_NOT_COPIES = {
+    "tools/profiling/dual-venue/hub-hosts.json": "the list itself (the source of truth)",
+    "tests/console/test_hub_host_playback_guard.cpp": "test inputs for the C++ guard",
+    "tools/workstation/Setup-MlvWorkstation.ps1": "the source machine the workstation bootstrap copies from, not a refusal list",
+    "tools/profiling/dual-venue/Wait-VenueQuiet.ps1": "a process-to-project identity table (a project named virtual-ten)",
+    "tools/repo_hygiene/test_dual_venue_evidence.py": "the project names of the Wait-VenueQuiet identity table",
+    "tests/coordination/test_retire_lane_worktree.py": "a service-account fixture string",
+    "tests/coordination/test_doctrine_outbox_hooks.py": "redaction needles for the doctrine outbox",
+    "tests/coordination/test_heavy_slot_ab.py": "module docstring naming the machine the heavy-slot card measured",
+    "tools/repo_hygiene/test_doctrine_recall.py": "a doctrine TRAP heading quoted as a fixture",
+    # (tools/profiling/bachelor/AttrCudaArtifacts.psm1 names Virtual-Ten only in a <# #> help block, a comment since r13 A8.)
+    # (tools/profiling/bachelor/attr3-footage-stage.ps1, tools/profiling/deploy-to-ultra-magnus.ps1, Invoke-Lane.ps1, build-guard.ps1 and the
+    # dual-venue runners name Virtual-Ten only in `#` comments, which the census skips, so they need no entry here.)
+    "tools/coordination/Invoke-Workstream.ps1": "prompt text (a here-string) telling a workstream the host has no NVIDIA hardware",
+    "tools/repo_hygiene/test_owner_footage_identity_delete.py": "a docstring naming the development host",
+}
+# r13 (adversary pass 24 A8): the census reads every tracked source suffix. C family: `//` and `/* */` comments, splices, raw strings.
+_C_FAMILY_SUFFIXES = {".h", ".hpp", ".hh", ".hxx", ".c", ".cc", ".cpp", ".cxx", ".cu", ".cuh", ".m", ".mm", ".inc", ".ipp", ".inl"}
+# `#` comments; the suffix-less files (Makefiles, git hooks, LICENSE text) and CMakeLists.txt are read the same way.
+_HUB_HOST_HASH_COMMENT_SUFFIXES = {".ps1", ".psm1", ".psd1", ".py", ".yml", ".yaml", ".sh", ".command", ".cmake", ".pro", ".pri", ""}
+_HUB_HOST_HASH_COMMENT_NAMES = {"cmakelists.txt"}
+# Read whole: no comment syntax is stripped, so a comment there still counts (the census errs toward a finding).
+_HUB_HOST_WHOLE_SUFFIXES = {".json", ".mjs", ".js", ".bat", ".cmd", ".in"}
+_HUB_HOST_SOURCE_SUFFIXES = _C_FAMILY_SUFFIXES | _HUB_HOST_HASH_COMMENT_SUFFIXES | _HUB_HOST_WHOLE_SUFFIXES
+# Every other TEXT suffix tracked under the census roots, with the reason it is not read. A file git stores as binary needs no entry
+# (test_every_tracked_text_suffix_under_the_census_roots_is_read_or_excluded_with_a_reason).
+_HUB_HOST_UNSCANNED_SUFFIXES = {
+    ".md": "prose documentation: a README that names the hub describes it, it does not refuse playback",
+    ".txt": "notes, fixture text and expected output (CMakeLists.txt is read by name)",
+    ".log": "captured run logs kept as fixtures",
+    ".marxml": "MLV metadata fixtures (XML), not code",
+    ".fpm": "focus-pixel map data",
+    ".ui": "Qt Designer form XML",
+    ".qrc": "Qt resource manifest XML",
+    ".qss": "Qt style sheets",
+    ".plist": "macOS bundle property list",
+    ".desktop": "Linux desktop entry",
+    ".htm": "help page HTML",
+    ".user": "Qt Creator per-user project settings",
+    ".def": "linker module-definition export list",
+}
+
+
+def _hub_host_census_kind(path: Path) -> str | None:
+    """How the census reads PATH: "c", "hash" or "whole"; None when it does not read it."""
+    suffix = path.suffix.lower()
+    if suffix in _C_FAMILY_SUFFIXES:
+        return "c"
+    if suffix in _HUB_HOST_HASH_COMMENT_SUFFIXES or path.name.lower() in _HUB_HOST_HASH_COMMENT_NAMES:
+        return "hash"
+    if suffix in _HUB_HOST_WHOLE_SUFFIXES:
+        return "whole"
+    return None
+
+
+def _hub_host_census_files():
+    """(path, rel) for every file under the census roots that the census reads, sorted, this file excluded (it carries the census itself
+    and fixture spellings). r13 (adversary pass 24 A9): a directory that cannot be listed FAILS the census -- Path.rglob swallowed the
+    os.scandir error and skipped the subtree, so a stale list under it went unseen."""
+
+    def unlistable(exc: OSError):
+        raise AssertionError(f"hub-host census could not list {getattr(exc, 'filename', '?')}: {exc!r} -- an unlisted subtree is an "
+                             "incomplete census") from exc
+
+    out = []
+    for top in ("platform", "src", "tools", "tests", ".github"):
+        base = ROOT / top
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base, onerror=unlistable):
+            dirnames.sort()
+            for name in filenames:
+                path = Path(dirpath) / name
+                rel = path.relative_to(ROOT).as_posix()
+                if rel == "tools/repo_hygiene/test_hub_vm_no_local_playback.py" or _hub_host_census_kind(path) is None:
+                    continue
+                if path.is_file():
+                    out.append((path, rel))
+    return sorted(out, key=lambda pr: pr[1])
+
+
+def _c_logical_lines(text: str):
+    """(line, state at its start) for each logical line of a C-family text. Translation phase 2 deletes a backslash, optional blanks
+    (GCC) and the newline, so a splice can split a host name; r13 (adversary pass 24 A7): C++ reverts every splice made inside a raw
+    string literal, so a physical line whose END lies inside a raw string is never joined to the next."""
+    state, pending, pending_state = False, None, False
+    for phys in text.split("\n"):
+        phys = phys[:-1] if phys.endswith("\r") else phys
+        cur, start = (phys, state) if pending is None else (pending + phys, pending_state)
+        after = _c_line_scan(cur, start)[1]
+        splice = re.search(r"\\[ \t]*\Z", cur)
+        if splice and not (isinstance(after, str) and after.startswith(")")):
+            pending, pending_state = cur[:splice.start()], start
+            continue
+        yield cur, start
+        state, pending = after, None
+    if pending is not None:
+        yield pending, pending_state
+
+
+_HUB_HOST_PS_SUFFIXES = {".ps1", ".psm1", ".psd1"}
+# `#` opens a comment anywhere outside quotes here (CMake, qmake); elsewhere only at the line start or after a blank.
+_HUB_HOST_HASH_ANYWHERE_SUFFIXES = {".cmake", ".pro", ".pri"}
+# A backslash, optional blanks and a newline: the second reading joins them (a shell, Python and CMake continue a line there).
+_HUB_HOST_BACKSLASH_JOIN = re.compile(r"\\[ \t]*\r?\n")
+
+
+def _physical_lines(text: str) -> list[str]:
+    """The physical lines of TEXT, split at LF only (a CR before it dropped). r14 (adversary on 2ec2c096, A3): str.splitlines also splits at
+    U+000B, U+000C, U+001C-U+001E, U+0085, U+2028 and U+2029, which Python, PowerShell and a shell read as ordinary characters, so a
+    comment holding one became a comment plus an invented code line."""
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n")]
+
+
+def _py_code_text(text: str) -> str:
+    """TEXT with every comment blanked by Python's own tokenizer (r14, adversary on 2ec2c096, A2/A3: the hand lexer closed a triple string at
+    an escaped quote and invented lines inside comments). String and docstring text is kept. Text that does not tokenize is read
+    whole, comments included (the census errs toward a finding)."""
+    lines = text.split("\n")
+    feed = iter([ln + "\n" for ln in lines[:-1]] + ([lines[-1]] if lines[-1] else []))
+    try:
+        tokens = list(tokenize.generate_tokens(lambda: next(feed, "")))
+    except (tokenize.TokenError, SyntaxError):
+        return text
+    for tok in tokens:
+        if tok.type == tokenize.COMMENT:
+            (row, start), (end_row, end) = tok.start, tok.end
+            if end_row != row:
+                return text
+            ln = lines[row - 1]
+            lines[row - 1] = ln[:start] + " " * (end - start) + ln[end:]
+    return "\n".join(lines)
+
+
+def _py_string_constant_lines(text: str) -> list[str]:
+    """The LF-split lines of every str or bytes constant ast builds from TEXT (none when TEXT does not parse; its source spelling is
+    read). r17 (adversary A2 on 38fdfaa7): a bytes value (b"VIRTUAL-" b"TEN") is read too, as Latin-1."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)  # a candidate's invalid escape is its own business, not the census's
+            tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return []
+    # each value starts after a reading break, so two separate values (["PC-", "MINI3"]) are never read as one
+    return [ln for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
+            for ln in [_HUB_HOST_READING_BREAK,
+                       *_physical_lines(node.value.decode("latin-1") if isinstance(node.value, bytes) else node.value)]]
+
+
+# r17: a line that ends one reading of a text (or one Python value) before the next starts. The census refuses a candidate holding a
+# NUL (_hub_host_census_read), and a NUL is no joiner, so no host is read across it.
+_HUB_HOST_READING_BREAK = "\x00"
+
+
+# TEXT -> TEXT with every PowerShell comment blanked (by the PowerShell parser); one pwsh run fills it for the whole census.
+_PS_CODE_TEXT_CACHE: dict[str, str] = {}
+_PS_BLANK_COMMENTS = r"""param([string]$Dir, [int]$Count)
+$ErrorActionPreference = 'Stop'
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+for ($k = 0; $k -lt $Count; $k++) {
+    $text = [System.IO.File]::ReadAllText((Join-Path $Dir "$k.in"), $utf8)
+    $tokens = $null; $errors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errors)
+    if ($errors.Count -gt 0) { [System.IO.File]::WriteAllText((Join-Path $Dir "$k.err"), [string]$errors[0].Message, $utf8); continue }
+    $chars = $text.ToCharArray()
+    foreach ($t in $tokens) {
+        if ($t.Kind -ne [System.Management.Automation.Language.TokenKind]::Comment) { continue }
+        for ($i = $t.Extent.StartOffset; $i -lt $t.Extent.EndOffset; $i++) {
+            if ($chars[$i] -ne [char]10 -and $chars[$i] -ne [char]13) { $chars[$i] = [char]32 }
+        }
+    }
+    [System.IO.File]::WriteAllText((Join-Path $Dir "$k.out"), [string]::new($chars), $utf8)
+}
+"""
+
+
+def _ps_code_texts(texts) -> None:
+    """Fill _PS_CODE_TEXT_CACHE for TEXTS with the PowerShell parser's own reading (r14, adversary on 2ec2c096, A1/A3: the hand lexer
+    reset its quote at each line end, so a string spanning lines lost its `#` lines as comments). A text with a parse error, or no pwsh
+    to parse it, is read whole, comments included (the census errs toward a finding); a probe that fails fails the census."""
+    todo = [t for t in dict.fromkeys(texts) if t not in _PS_CODE_TEXT_CACHE]
+    if not todo:
+        return
+    if PWSH is None:
+        _PS_CODE_TEXT_CACHE.update((t, t) for t in todo)
+        return
+    with tempfile.TemporaryDirectory(prefix="hub-census-ps-") as tmp:
+        work = Path(tmp)
+        for k, t in enumerate(todo):
+            with open(work / f"{k}.in", "w", encoding="utf-8", newline="") as fh:
+                fh.write(t)
+        probe = work / "blank-comments.ps1"
+        probe.write_text(_PS_BLANK_COMMENTS, encoding="utf-8")
+        done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe), str(work), str(len(todo))],
+                              capture_output=True, text=True, timeout=600)
+        if done.returncode != 0 or done.stderr:
+            raise AssertionError(f"hub-host census: the PowerShell comment probe failed rc={done.returncode}: {done.stderr[-1500:]}")
+        for k, t in enumerate(todo):
+            out = work / f"{k}.out"
+            if out.exists():
+                with open(out, encoding="utf-8", newline="") as fh:
+                    _PS_CODE_TEXT_CACHE[t] = fh.read()
+            elif (work / f"{k}.err").exists():
+                _PS_CODE_TEXT_CACHE[t] = t
+            else:
+                raise AssertionError(f"hub-host census: the PowerShell comment probe left no answer for text {k} of {len(todo)}")
+
+
+def _ps_code_text(text: str) -> str:
+    _ps_code_texts([text])
+    return _PS_CODE_TEXT_CACHE[text]
+
+
+def _hub_host_census_prime(files) -> None:
+    """Parse every PowerShell candidate of FILES in ONE pwsh run (each text is then read from the cache)."""
+    _ps_code_texts([_hub_host_census_read(p, r) for p, r in files if p.suffix.lower() in _HUB_HOST_PS_SUFFIXES])
+
+
+def _hash_code_lines(text: str, path: Path) -> list[str]:
+    """The code text of each physical line of a `#`-comment file that is not Python or PowerShell (a shell script, YAML, CMake,
+    qmake, a suffix-less file): string contents kept. r14 (adversary on 2ec2c096, A1): a quote stays open across lines, as a shell, YAML
+    and CMake string does, so a `#` line inside one is string text. Inside a double quote a backslash or a backtick escapes the next
+    character (reading too much is the safe side). r17 (adversary advisory A3 on 38fdfaa7): inside a single quote nothing escapes (a
+    shell and YAML read x='C:\\' as a closed string), so a comment after it is a comment."""
+    anywhere = path.suffix.lower() in _HUB_HOST_HASH_ANYWHERE_SUFFIXES or path.name.lower() in _HUB_HOST_HASH_COMMENT_NAMES
+    out: list[str] = []
+    quote = ""
+    for line in _physical_lines(text):
+        code, i, n = [], 0, len(line)
+        while i < n:
+            ch = line[i]
+            if quote:
+                if ch in "\\`" and quote == '"':
+                    code.append(line[i:i + 2])
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = ""
+            elif ch in "\"'":
+                quote = ch
+            elif ch == "#" and (anywhere or i == 0 or line[i - 1].isspace()):
+                break
+            code.append(ch)
+            i += 1
+        out.append("".join(code))
+    return out
+
+
+def _hub_host_census_code_lines(path: Path, rel: str) -> list[str]:
+    """The code text of PATH, one logical line per entry: comments removed, string contents kept (r13, adversary pass 24 A10: a comment
+    after code, or a commented-out marker, is not code). Unreadable or undecodable input fails the census (_hub_host_census_read).
+    r13 (adversary pass 25 A7/A9): where a file has two possible readings, the census reads BOTH and keeps every line of each (a C
+    file with and without trigraph replacement; any other file with and without backslash-newline joining, which a shell, Python and
+    CMake apply and PowerShell does not)."""
+    text = _hub_host_census_read(path, rel)
+    kind = _hub_host_census_kind(path)
+    if kind == "c":
+        readings = [text]
+        if "??" in text:
+            readings.append(re.sub(r"\?\?[=(/)'<!>-]", lambda m: _C_TRIGRAPHS[m.group(0)], text))
+        # r18 (carried adversary A6 on 03ebd5d2): the digraphs <: :> <% %> %: are the tokens [ ] { } #, so each reading is read a
+        # second time with them spelled canonically. C's rule (every <: is a digraph) is used: C++'s exception (`<::` before a
+        # character that is not `:` or `>`) only ever yields a `<`, which builds no marker, so reading more is the safe side.
+        readings += [re.sub(r"<:|:>|<%|%>|%:", lambda m: _C_DIGRAPHS[m.group(0)], r) for r in readings
+                     if re.search(r"<:|:>|<%|%>|%:", r)]
+        out = [ln for reading in readings
+               for ln in [_HUB_HOST_READING_BREAK, *(_c_line_scan(ln, start)[2] for ln, start in _c_logical_lines(reading))]]
+    else:
+        out = _hub_host_census_other_code_lines(path, text, kind)
+    # r17 (adversary A2 on 38fdfaa7): a value written with escapes names no host in its source spelling, so every line is read a
+    # second time with its escapes decoded (the whole text at once, so a piece on the next line stays next to it).
+    decoded = [_hub_host_decode_escapes(ln) for ln in out]
+    return out + [_HUB_HOST_READING_BREAK] + decoded if decoded != out else out
+
+
+def _hub_host_census_other_code_lines(path: Path, text: str, kind: str | None) -> list[str]:
+    """_hub_host_census_code_lines for a file outside the C family; each reading starts after a reading break."""
+    # r14 (adversary on 2ec2c096, A1/A2/A3): Python and PowerShell text is read by the language's own tokenizer, once, before any joining,
+    # so the joined reading never pulls a code line into a comment; every other text is split at LF only.
+    suffix = path.suffix.lower()
+    lines = []
+    if suffix == ".py" or suffix in _HUB_HOST_PS_SUFFIXES:
+        code = _py_code_text(text) if suffix == ".py" else _ps_code_text(text)
+        for reading in dict.fromkeys((code, _HUB_HOST_BACKSLASH_JOIN.sub("", code))):
+            lines.append(_HUB_HOST_READING_BREAK)
+            lines.extend(_physical_lines(reading))
+        if suffix == ".py":
+            # r14 fix iteration 2 (adversary A8 on 03ebd5d2): the source spelling hides a value built by implicit concatenation
+            # ("VIRTUAL-" "TEN") or an escape ("VIRTUAL-\x54EN"); every str constant Python itself builds is read too.
+            lines.extend(_py_string_constant_lines(text))
+    else:
+        for reading in dict.fromkeys((text, _HUB_HOST_BACKSLASH_JOIN.sub("", text))):
+            lines.append(_HUB_HOST_READING_BREAK)
+            lines.extend(_hash_code_lines(reading, path) if kind == "hash" else _physical_lines(reading))
+    # a PowerShell backtick-newline continues the CODE line as whitespace (a backtick at the end of a comment continues nothing)
+    out: list[str] = []
+    carry = None
+    for ln in lines:
+        ln = ln if carry is None else carry + " " + ln
+        if ln.endswith("`"):
+            carry = ln[:-1]
+            continue
+        out.append(ln)
+        carry = None
+    if carry is not None:
+        out.append(carry)
+    return out
+
+
+# r17 (adversary A2 on 38fdfaa7): the escapes a compiler, interpreter or parser turns into one character -- \xHH, \x{H..}, \uHHHH,
+# \u{H..}, \UHHHHHHHH, octal \ooo, Python \N{NAME}, PowerShell `u{H..}, and the numeric character references &#ddd; / &#xHH;. A
+# backslash or backtick before any other character is read as a joiner by _hub_host_mention_pattern (the safe side either way).
+_HUB_HOST_ESCAPE = re.compile(r"\\[xX]\{([0-9A-Fa-f]{1,6})\}|\\x([0-9A-Fa-f]{2})|\\u\{([0-9A-Fa-f]{1,6})\}|\\u([0-9A-Fa-f]{4})"
+                              r"|\\U([0-9A-Fa-f]{8})|\\([0-7]{1,3})|\\N\{([A-Za-z0-9 \-]+)\}|`u\{([0-9A-Fa-f]{1,6})\}"
+                              r"|&#[xX]([0-9A-Fa-f]{1,6});|&#([0-9]{1,7});")
+_HUB_HOST_ESCAPE_BASES = (16, 16, 16, 16, 16, 8, None, 16, 16, 10)
+
+
+def _hub_host_decode_escapes(line: str) -> str:
+    """LINE with each escape of _HUB_HOST_ESCAPE replaced by its character (one that names no character is kept as written)."""
+
+    def one(m: re.Match) -> str:
+        for k, base in enumerate(_HUB_HOST_ESCAPE_BASES, start=1):
+            value = m.group(k)
+            if value is not None:
+                try:
+                    return unicodedata.lookup(value) if base is None else chr(int(value, base))
+                except (KeyError, ValueError, OverflowError):
+                    return m.group(0)
+        return m.group(0)
+
+    return _HUB_HOST_ESCAPE.sub(one, line)
+
+
+# r17 (adversary A2 on 38fdfaa7): what may sit between two characters of a host when a language joins literals -- blanks and line
+# ends, quotes and backticks, the concatenation operators + . & | ~, a backslash, the parentheses of a C++ raw string, and a string
+# prefix (u8, u, U, L, R, u8R, r, b, rb, f, @, $) just before a quote. A comma, a semicolon or a name is no joiner: two list members
+# or two statements build no host.
+_HUB_HOST_JOINER_CHARS = r"\s\"'`+.&|~\\()"
+_HUB_HOST_JOINER = (r"(?:[" + _HUB_HOST_JOINER_CHARS + r"]|(?<=[" + _HUB_HOST_JOINER_CHARS + r"])(?:u8R?|[uUL]R|[rRbBuUfFL]{1,2}|[@$])"
+                    r"(?=[\"']))*")
+
+
+def _hub_host_mention_pattern(hosts: list[str]) -> re.Pattern:
+    """A hub host as a whole token, any case, its characters possibly split by joiners (group h<k> is HOSTS[k])."""
+    alternatives = "|".join(f"(?P<h{k}>" + _HUB_HOST_JOINER.join(re.escape(c) for c in h) + ")" for k, h in enumerate(hosts))
+    return re.compile(r"(?<![\w\-])(?:" + alternatives + r")(?![\w\-])", re.IGNORECASE)
+
+
+def _hub_host_code_mentions() -> dict[str, set[str]]:
+    """rel path -> the hub hosts (upper case) that its code text names as a whole token, any case. r17 (adversary A2 on 38fdfaa7): the
+    code text is read whole (a piece on the next line joins it), and a host may be split by joiners ("VIRTUAL-" "TEN")."""
+    hosts = [h.upper() for h in _config()["hubHosts"]]
+    token = _hub_host_mention_pattern(hosts)
+    found: dict[str, set[str]] = {}
+    files = _hub_host_census_files()
+    _hub_host_census_prime(files)
+    for path, rel in files:
+        for m in token.finditer("\n".join(_hub_host_census_code_lines(path, rel))):
+            found.setdefault(rel, set()).add(hosts[int(m.lastgroup[1:])])
+    return found
+
+
+def _hub_host_census_read(path: Path, rel: str) -> str:
+    """r4 (sol r3b HOST-CENSUS-UNREADABLE-SOURCE): a candidate the census cannot read FAILS the census (it may hold a copy of the list);
+    it is never skipped silently.
+    r11 (adversary pass 22 advisory A7): a BOM-marked file is decoded by its BOM (a UTF-16 copy of the list is read, not NUL-separated);
+    any other file must be strict UTF-8 with no NUL, or it fails the census as unreadable (no silent replacement decoding)."""
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise AssertionError(f"hub-host census could not read {rel}: {exc!r} -- an unread candidate is an incomplete census") from exc
+    for bom, codec in ((b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"), (b"\xef\xbb\xbf", "utf-8-sig"),
+                       (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
+        if data.startswith(bom):
+            break
+    else:
+        codec = "utf-8"
+    try:
+        text = data.decode(codec)
+    except UnicodeDecodeError as exc:
+        raise AssertionError(f"hub-host census could not decode {rel} as {codec}: {exc} -- an unread candidate is an incomplete census") from exc
+    if "\x00" in text:
+        raise AssertionError(f"hub-host census read a NUL in {rel} ({codec}): not source text -- an unread candidate is an incomplete census")
+    return text
+
+
+_C_RAW_PREFIX = re.compile(r"(?:^|[^\w])(?:u8|[uUL])?R\Z")
+# The pp-number before a `'`: it starts with a digit (or `.` digit), so the `'` is a digit separator, not a character literal.
+_C_DIGIT_SEPARATOR = re.compile(r"(?<![\w.'])\.?\d[\w.']*\Z")
+# Translation phase 1 (C, and C++ before C++17): each trigraph is its character, so `??/` + newline is a splice (adversary pass 25 A7).
+_C_TRIGRAPHS = {"??=": "#", "??(": "[", "??/": "\\", "??)": "]", "??'": "^", "??<": "{", "??!": "|", "??>": "}", "??-": "~"}
+_C_DIGRAPHS = {"<:": "[", ":>": "]", "<%": "{", "%>": "}", "%:": "#"}
+
+
+def _c_line_scan(line: str, state) -> tuple[bool, object, str]:
+    """(has code, state after the line, code text) for one C-family line, read left to right: `/* ... */` (across lines), `//` to the line end,
+    string / character literals (a comment opener inside one is text), and C++ raw string literals R"d( ... )d" (across lines; r4
+    adversary pass 10 advisory A1: `R"(` + a `/*` line + `)"` was read as an open block comment and hid the live list after it).
+    STATE is False (code), True or "/*" (inside a block comment), or the closing `)d"` of an open raw string. A line inside a raw string
+    is string content, which the census counts like any quoted text.
+    r8 (adversary pass 18 advisory A2): a backslash-newline inside a string or character literal continues it, so STATE may also be
+    "\\" + the open quote; the next line starts inside that literal (its `/*` is text, not a comment opener).
+    r11 (adversary pass 22 advisory A6): translation phase 2 splices the LAST backslash of a line with the newline before any escape is
+    paired, so in `"...\\` + LF the backslash before it escapes the next line's first character. STATE is then "\\\\" + the open quote,
+    and the next line starts inside the literal with its first character escaped.
+    r13 (adversary pass 24 A10): the third value is the CODE TEXT of the line -- each comment replaced by one blank, string, character
+    and raw-string contents kept -- so a comment after code is not read as a mention, nor a commented-out marker as a copy."""
+    i, n, has_code, quote, continued = 0, len(line), False, "", ""
+    code: list[str] = []
+    if state is True:
+        state = "/*"
+    if state in ('\\"', "\\'"):
+        quote, state, has_code = state[1], False, True
+    elif state in ('\\\\"', "\\\\'"):
+        quote, state, has_code, i = state[2], False, True, 1
+        code.append(line[:1])
+    while i < n:
+        if state == "/*":
+            end = line.find("*/", i)
+            if end < 0:
+                return has_code, "/*", "".join(code)
+            i, state = end + 2, False
+            code.append(" ")
+            continue
+        if state:
+            has_code = True
+            end = line.find(state, i)
+            if end < 0:
+                code.append(line[i:])
+                return True, state, "".join(code)
+            code.append(line[i:end + len(state)])
+            i, state = end + len(state), False
+            continue
+        ch = line[i]
+        if quote:
+            if ch == "\\":
+                if i + 1 >= n:
+                    continued = "\\"  # the phase-2 splice itself
+                elif i + 2 >= n and line[i + 1] == "\\":
+                    continued = "\\\\"  # an escape whose target is past the splice: the next line's first character
+                code.append(line[i:i + 2])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch == '"' and _C_RAW_PREFIX.search(line[:i]) and line.find("(", i + 1) >= 0:
+            has_code = True
+            opener = line.find("(", i + 1)
+            state = ")" + line[i + 1:opener] + '"'
+            code.append(line[i:opener + 1])
+            i = opener + 1
+            continue
+        elif ch == "'" and _C_DIGIT_SEPARATOR.search(line[:i]) and line[i + 1:i + 2].isalnum():
+            has_code = True  # r13 (adversary pass 25 A6): a C++14 digit separator (1'000) opens no character literal
+        elif ch in "\"'":
+            quote, has_code = ch, True
+        elif line.startswith("//", i):
+            break
+        elif line.startswith("/*", i):
+            state = "/*"
+            code.append(" ")
+            i += 2
+            continue
+        elif not ch.isspace():
+            has_code = True
+        code.append(ch)
+        i += 1
+    if quote and continued:
+        return True, continued + quote, "".join(code)
+    return has_code, state, "".join(code)
+
+
+def _hub_host_census_comment_line(line: str, suffix: str, in_block: bool = False) -> bool:
+    """True when the census skips LINE as a comment. In a C-family file a `#` line is a preprocessor directive -- code -- so a
+    `#define HOSTS { "VIRTUAL-TEN" }` copy is counted (r2, adversary pass 4 advisory A3); elsewhere `#` opens a comment.
+    r4 (sol r3b HOST-CENSUS-POINTER-LINE): a C-family line is a comment only when it has no code outside comments, read with the
+    block-comment state the census carries from the previous lines (IN_BLOCK). A ` * ` continuation line is skipped only inside a
+    `/* ... */` block; outside one, `* out = "VIRTUAL-TEN";` is live pointer-assignment code and is counted. Outside the C family,
+    `//`, `/*` and `*` open no comment (PowerShell, Python and YAML comment with `#`), so only a `#` line is skipped there."""
+    if suffix.lower() in _C_FAMILY_SUFFIXES:
+        return not _c_line_scan(line, in_block)[0]
+    return line.lstrip().startswith("#")
+
+
+def _hub_host_census_block_after(line: str, suffix: str, in_block):
+    """The comment / raw-string state after LINE (C family only; other languages have no `/* */` comment)."""
+    return suffix.lower() in _C_FAMILY_SUFFIXES and _c_line_scan(line, in_block)[1]
+
+
+# The lint's HostNames entries that are not machine names (loopback spellings and the generic phrase). Any other entry must be a hub
+# host of hub-hosts.json (r11, A8): a new alias is added here deliberately, never picked up by a name filter.
+LINT_HOST_ALIASES = ("localhost", "hub vm", "127.0.0.1", "::1", "loopback")
+
+
+def _machine_shaped_names(names) -> list[str]:
+    """A hyphenated machine name (virtual-ten, pc-mini3), not localhost / an address / 'hub vm'.
+
+    Case-insensitive and lower-cased, as PowerShell's -match and the (?i) lint patterns read it (pass 4 advisory A2: a case-sensitive
+    filter dropped an upper-case 'PC-MINI1' and the equality still passed)."""
+    return [n.lower() for n in names if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", n, re.IGNORECASE)]
+
+
+class HubHostListCopyCensusTests(unittest.TestCase):
+    """HUB-HOSTS-ADD-PC-MINI3-1: a copy of the list that the pins below do not know about would keep the old host set unnoticed."""
+
+    def test_no_unpinned_copy_of_the_list_exists(self):
+        found = set()
+        # r13 (adversary pass 24 A8/A9/A10, the siblings of the mention census): the same file walk (every source suffix; an unlistable
+        # subtree or an unreadable file fails) and the same code text (logical lines; a comment is not a copy).
+        files = _hub_host_census_files()
+        _hub_host_census_prime(files)
+        # r18 (carried adversary A6 on 03ebd5d2): the code text is read whole, as the mention census reads it (r17), so a declaration
+        # whose tokens sit on several lines (`kHubHosts[]` NEWLINE `= {`, a guard compare split inside its parentheses) is a copy; a
+        # reading break (NUL) is no blank, so two readings never join.
+        for path, rel in files:
+            code = "\n".join(_hub_host_census_code_lines(path, rel))
+            if any(marker.search(code) for marker in HUB_HOST_LIST_COPY_MARKERS):
+                found.add(rel)
+        self.assertEqual(sorted(HUB_HOST_LIST_COPIES), sorted(found))
+
+    # adversary A2 on 76728e64: the marker census above missed the lint's own copies (HostNames, $hostMarker), which name the hub by a
+    # different spelling. Fix the class: census by the host NAMES themselves. Every code line (not a comment) of a tracked source file that
+    # names a hub host, in any case, as a whole token, must sit in a pinned copy (which then must name EVERY hub host) or in a file listed
+    # here as a mention that is not a copy of the list. A new mention fails until it is classified.
+    def test_every_code_mention_of_a_hub_host_is_a_pinned_copy_or_a_listed_non_copy(self):
+        mentions = _hub_host_code_mentions()
+        unclassified = sorted(rel for rel in mentions if rel not in HUB_HOST_NAME_COPIES and rel not in HUB_HOST_NAME_NOT_COPIES)
+        self.assertEqual([], unclassified, "a file names a hub host in code: pin it in HUB_HOST_NAME_COPIES or explain it in HUB_HOST_NAME_NOT_COPIES")
+        stale = sorted(rel for rel in HUB_HOST_NAME_NOT_COPIES if rel not in mentions)
+        self.assertEqual([], stale, "a listed non-copy no longer names a hub host in code: drop its entry")
+        self.assertTrue(all(reason.strip() for reason in HUB_HOST_NAME_NOT_COPIES.values()), "every non-copy entry needs a reason")
+
+    def test_every_pinned_copy_names_every_hub_host(self):
+        hosts = _config()["hubHosts"]
+        mentions = _hub_host_code_mentions()
+        for rel in sorted(HUB_HOST_NAME_COPIES):
+            with self.subTest(copy=rel):
+                self.assertEqual(sorted(h.upper() for h in hosts), sorted(mentions.get(rel, set())), f"{rel} does not name every hub host")
+
+    def test_the_lint_host_names_and_host_marker_name_every_hub_host(self):
+        text = LINT_PS1.read_text(encoding="utf-8")
+        names = _only_match(r"^\s*HostNames\s*=\s*@\((.*?)\)\s*$", text, re.MULTILINE, "HostNames in the lint")  # r13 A5
+        # r11 (adversary pass 23 advisory A2): every member is a single-quoted literal; any other member (double-quoted, a variable)
+        # would be invisible to the extraction below, so it fails here.
+        self.assertRegex(names.group(1), r"\A\s*'[^']+'(?:\s*,\s*'[^']+')*\s*\Z", "HostNames holds a member that is not a single-quoted literal")
+        listed = re.findall(r"'([^']+)'", names.group(1))
+        marker = _only_match(r'^\s*\$hostMarker\s*=\s*"(.*)"\s*$', text, re.MULTILINE, "$hostMarker in the lint")  # r13 A5
+        # r13 (adversary pass 24 A11): the WHOLE value is pinned, so an alternative added anywhere else in it ('|on other') fails here;
+        # only the named-host group varies, and it is the closed set checked below.
+        shape = (re.escape(r"(?i)${b}on\s+(this|the)\s+(hub|host|vm|machine|box)${e}|${b}on\s+(?:") + r"([^)]*)"
+                 + re.escape(r")${e}"))
+        named = re.fullmatch(shape, marker.group(1))
+        self.assertIsNotNone(named, "$hostMarker is not exactly the generic phrase plus one named-host alternation 'on\\s+(?:a|b)'")
+        named_list = named.group(1).split("|")
+        for host in _config()["hubHosts"]:
+            with self.subTest(host=host):
+                self.assertIn(host.lower(), listed, "HostNames")
+                self.assertIn(host.lower(), named_list, "$hostMarker")
+        # r2 (adversary pass 2 A3): and NOTHING more -- an extra machine name (a retired hub, 'pc-mini1') would refuse a venue's
+        # prompts as local. r11 (Grok G10, adversary pass 22 advisory A8): a filter to hyphenated names let a plain extra name
+        # ('pcmini4') through both copies, so both are closed sets: HostNames is the json hosts plus exactly LINT_HOST_ALIASES, and the
+        # marker alternation is exactly the json hosts.
+        hosts = sorted(h.lower() for h in _config()["hubHosts"])
+        self.assertEqual(sorted([*hosts, *LINT_HOST_ALIASES]), sorted(listed), "HostNames != hub-hosts.json hubHosts + LINT_HOST_ALIASES")
+        self.assertEqual(hosts, sorted(named_list), "$hostMarker names != hub-hosts.json hubHosts")
+
+    def test_red_an_extra_machine_name_in_the_lint_is_not_the_json_host_set(self):
+        hosts = sorted(h.lower() for h in _config()["hubHosts"])
+        extra = sorted(_machine_shaped_names(["localhost", *hosts, "pc-mini1", "hub vm", "127.0.0.1", "::1", "loopback"]))
+        self.assertNotEqual(hosts, extra)
+        self.assertEqual(["virtual-ten"], _machine_shaped_names(["localhost", "virtual-ten", "hub vm", "127.0.0.1", "::1", "loopback"]))
+        # pass 4 advisory A2: an upper-case extra name is still an extra name.
+        self.assertNotEqual(hosts, sorted(_machine_shaped_names([*hosts, "PC-MINI1"])))
+
+    def test_red_a_preprocessor_copy_in_a_c_family_file_is_code_not_a_comment(self):
+        # pass 4 advisory A3: `#define ALT_HUB_HOSTS { "VIRTUAL-TEN" }` in a header was skipped as a `#` comment.
+        define = '#define ALT_HUB_HOSTS { "VIRTUAL-TEN" }'
+        for suffix in (".h", ".hpp", ".cpp", ".c", ".H"):
+            with self.subTest(suffix=suffix):
+                self.assertFalse(_hub_host_census_comment_line(define, suffix))
+                self.assertTrue(_hub_host_census_comment_line('// "VIRTUAL-TEN"', suffix))
+                # pass 5 advisory A2: a closed block comment with live code after it is code; one with nothing after it is a comment.
+                self.assertFalse(_hub_host_census_comment_line('/* old gate */ inline const char *const k[] = { "VIRTUAL-TEN" };', suffix))
+                self.assertTrue(_hub_host_census_comment_line('/* VIRTUAL-TEN note */', suffix))
+                self.assertTrue(_hub_host_census_comment_line('/* VIRTUAL-TEN note, continued', suffix))
+        for suffix in (".ps1", ".psm1", ".py", ".yml", ".yaml"):
+            with self.subTest(suffix=suffix):
+                self.assertTrue(_hub_host_census_comment_line("  # VIRTUAL-TEN note", suffix))
+                self.assertFalse(_hub_host_census_comment_line("$x = 'VIRTUAL-TEN'", suffix))
+
+    def _census_tree(self, files: dict[str, str]) -> Path:
+        root = Path(tempfile.mkdtemp(prefix="hub-census-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        for rel, body in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(body, encoding="utf-8")
+        return root
+
+    def test_red_r4_a_pointer_assignment_line_is_code_not_a_comment(self):
+        # r4 (sol r3b HOST-CENSUS-POINTER-LINE): `* out = "VIRTUAL-TEN";` was skipped as a ` * ` comment continuation, so a copy of the
+        # list written as a pointer assignment escaped the census. A ` * ` line is a comment only inside a `/* ... */` block.
+        for suffix in (".h", ".hpp", ".cpp", ".c"):
+            with self.subTest(suffix=suffix):
+                self.assertFalse(_hub_host_census_comment_line('* out = "VIRTUAL-TEN";', suffix))
+                self.assertFalse(_hub_host_census_comment_line('  * out = "PC-MINI3"; // set the host', suffix))
+                self.assertTrue(_hub_host_census_comment_line(' * VIRTUAL-TEN, in a block comment', suffix, True))
+                self.assertFalse(_hub_host_census_comment_line(' * end */ *out = "VIRTUAL-TEN";', suffix, True))
+                self.assertTrue(_hub_host_census_comment_line(' * end */', suffix, True))
+                self.assertFalse(_hub_host_census_comment_line('const char *k = "/* not a comment */ VIRTUAL-TEN";', suffix))
+        root = self._census_tree({
+            "tools/a.h": '/* hosts:\n * VIRTUAL-TEN is the old hub\n */\nvoid f(const char **out) {\n* out = "PC-MINI3";\n}\n',
+            "tools/b.cpp": '/* one */ /* two\n * VIRTUAL-TEN\n */ static const char *h = "VIRTUAL-TEN";\n',
+            "tools/c.c": 'const char *s = "/*"; // opener inside a string\n* out = "VIRTUAL-TEN";\n',
+            # adversary pass 10 advisory A1 on 0fe8f114: a raw string holding `/*` is text, not an open comment
+            "tools/d.cpp": 'const char *note = R"(\n/*\n)";\nstatic const char *const otherHosts[] = { "VIRTUAL-TEN" };\n',
+            "tools/e.hpp": 'auto s = u8R"x(a )" b /*\nPC-MINI3 )x"; static const char *h = "VIRTUAL-TEN";\n/* R"( */\n'})
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            self.assertEqual({"tools/a.h": {"PC-MINI3"}, "tools/b.cpp": {"VIRTUAL-TEN"}, "tools/c.c": {"VIRTUAL-TEN"},
+                              "tools/d.cpp": {"VIRTUAL-TEN"}, "tools/e.hpp": {"PC-MINI3", "VIRTUAL-TEN"}},
+                             _hub_host_code_mentions())
+
+    def test_red_r8_a_continued_string_literal_keeps_its_quote_on_the_next_line(self):
+        # Adversary pass 18 advisory A2 on a6340c10: a backslash-newline inside a C string literal continues the literal, but the census
+        # reset its quote state at every physical newline, so the continued line's `/*` opened a block comment and hid the live list
+        # after it. Generated rows: every quote kind x every comment / raw-string opener on the continued line x every hub host.
+        hosts = _config()["hubHosts"]
+        files, want = {}, {}
+        k = 0
+        for q in ('"', "'"):
+            for opener in ("/*", "//", 'R"(', "/* x", "a /* b"):
+                for h in hosts:
+                    rel = f"tools/cont{k}.h"
+                    k += 1
+                    files[rel] = (f"const char *note = {q}\\\n{opener}{q};\n"
+                                  f"static const char *const otherHosts[] = {{ \"{h}\" }};\n")
+                    want[rel] = {h.upper()}
+        # control: a backslash that ends a // comment is no string, and an escaped quote before the newline is no continuation
+        files["tools/ctl1.h"] = '/* hosts */ const char *a = "x\\"";\nstatic const char *const k[] = { "VIRTUAL-TEN" };\n'
+        want["tools/ctl1.h"] = {"VIRTUAL-TEN"}
+        root = self._census_tree(files)
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            got = _hub_host_code_mentions()
+        self.assertEqual([], sorted(rel for rel in want if got.get(rel) != want[rel]), "a continued literal hid a live host list")
+
+    def test_red_r4_an_unreadable_candidate_fails_the_census(self):
+        # r4 (sol r3b HOST-CENSUS-UNREADABLE-SOURCE): both census loops caught OSError and skipped the file, so an unreadable candidate
+        # holding a copy of the list passed as "no copy". It must fail the census instead.
+        root = self._census_tree({"tools/locked.h": 'static const char *const kHubHosts[] = { "VIRTUAL-TEN", "PC-MINI3" };\n'})
+        real = Path.read_bytes  # r11: the census reads bytes (A7, BOM-aware decoding)
+
+        def locked(path, *args, **kwargs):
+            if path.name == "locked.h":
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(sys.modules[__name__], "ROOT", root), mock.patch.object(Path, "read_bytes", locked):
+            with self.assertRaisesRegex(AssertionError, "locked.h"):
+                _hub_host_code_mentions()
+            result = unittest.TestResult()
+            with mock.patch.object(sys.modules[__name__], "HUB_HOST_LIST_COPIES", {}):
+                HubHostListCopyCensusTests("test_no_unpinned_copy_of_the_list_exists").run(result)
+            self.assertEqual(1, len(result.failures) + len(result.errors), "the list-copy census passed with an unread candidate")
+            self.assertIn("locked.h", "".join(tb for _, tb in result.failures + result.errors))
+
+    @staticmethod
+    def _run_census_test(name: str, root: Path | None = None, lint_text: str | None = None) -> unittest.TestResult:
+        """Run one census test of this class on a temporary tree (ROOT) or a mutated lint text (LINT_PS1); return its result."""
+        result = unittest.TestResult()
+        with contextlib.ExitStack() as stack:
+            if root is not None:
+                stack.enter_context(mock.patch.object(sys.modules[__name__], "ROOT", root))
+                stack.enter_context(mock.patch.object(sys.modules[__name__], "HUB_HOST_LIST_COPIES", set()))
+            if lint_text is not None:
+                fake = mock.Mock(**{"read_text.return_value": lint_text})
+                stack.enter_context(mock.patch.object(sys.modules[__name__], "LINT_PS1", fake))
+            HubHostListCopyCensusTests(name).run(result)
+        return result
+
+    def test_red_r11_an_extra_plain_or_near_miss_name_in_the_lint_fails_the_host_pin(self):
+        # r11 (Grok G10 on #982; adversary pass 22 advisory A8 on d331cd1d): the pin compared only the HYPHENATED names of both lint
+        # copies, so 'pcmini4' added to HostNames and to the $hostMarker alternation passed it while the lint then treated pcmini4 as a
+        # hub. Every mutated lint text below must FAIL test_the_lint_host_names_and_host_marker_name_every_hub_host; the real one passes.
+        real = LINT_PS1.read_text(encoding="utf-8")
+        names_line = re.search(r"^\s*HostNames\s*=\s*@\(.*?\)\s*$", real, re.MULTILINE).group(0)
+        alternation = re.search(r"on\\s\+\(\?:[^)]*\)", real).group(0)
+
+        def mutate(where: str, extra: str) -> str:
+            text = real
+            if where in ("both", "names"):
+                at = names_line.rindex(")")
+                text = text.replace(names_line, names_line[:at] + f", '{extra}'" + names_line[at:], 1)
+            if where in ("both", "marker"):
+                text = text.replace(alternation, alternation[:-1] + "|" + extra + ")", 1)
+            self.assertNotEqual(real, text, f"the mutation {where}/{extra} changed nothing")
+            return text
+
+        pin = "test_the_lint_host_names_and_host_marker_name_every_hub_host"
+        control = self._run_census_test(pin, lint_text=real)
+        self.assertEqual([], control.failures + control.errors, "the real lint must pass the pin")
+        # the reported plain name, then near-miss names of the real hosts (a hyphen dropped, doubled or swapped, a suffix, a prefix),
+        # and plain words that are not machine names at all: each one widens what the lint calls a hub.
+        extras = ["pcmini4", "pcmini3", "virtualten", "pc-mini33", "pc-mini03", "virtual-tens", "xvirtual-ten", "pc_mini3", "pc-mini",
+                  "mini3", "localhost2", "loopback-1", "workstation", "hub"]
+        passed = []
+        for extra in extras:
+            for where in ("both", "names", "marker"):
+                result = self._run_census_test(pin, lint_text=mutate(where, extra))
+                if not (result.failures or result.errors):
+                    passed.append(f"{where}:{extra}")
+        self.assertEqual([], passed, "a lint copy that names an extra machine passed the host pin")
+        # a real host REPLACED by its near miss fails too (the host is then missing as well as an extra name present)
+        for host in _config()["hubHosts"]:
+            with self.subTest(replaced=host):
+                h = host.lower()
+                swapped = real.replace(names_line, names_line.replace(f"'{h}'", f"'{h}x'"), 1)
+                swapped = swapped.replace(alternation, re.sub(r"(?<=[:|])" + re.escape(h) + r"(?=[|)])", h + "x", alternation), 1)
+                self.assertNotIn(names_line, swapped, f"{host}: HostNames was not swapped")
+                self.assertNotIn(alternation, swapped, f"{host}: the $hostMarker alternation was not swapped")
+                result = self._run_census_test(pin, lint_text=swapped)
+                self.assertTrue(result.failures or result.errors, f"{host} replaced by a near miss passed the host pin")
+
+    def test_red_r11_a_spliced_escape_keeps_the_literal_open_across_the_newline(self):
+        # r11 (adversary pass 22 advisory A6 on d331cd1d): `"\\` + LF. Translation phase 2 splices the LAST backslash with the newline
+        # first, so the backslash before it escapes the next line's first character and the literal stays open onto that line. The
+        # census paired the two backslashes, dropped the quote at the line end, read the next line's `/*` as a comment opener and hid
+        # the live list after it.
+        files = {"tools/example.cpp": 'const char *note = "\\\\\nn/*";\nconst char *const oldLocalHosts[] = {"VIRTUAL-TEN"};\n'}
+        want = {"tools/example.cpp": {"VIRTUAL-TEN"}}
+        # FIX-ROUND-CLASS-SWEEP item 4: generated literals against an exact oracle (phase-2 splice of the whole text, then one
+        # left-to-right regex tokenizer that removes comments and keeps string / character literals).
+        oracle = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/', re.DOTALL)
+        hosts = _config()["hubHosts"]
+        token = re.compile(r"(?<![\w\-])(" + "|".join(re.escape(h) for h in hosts) + r")(?![\w\-])", re.IGNORECASE)
+        rng = random.Random(20261205)
+        alphabet = ["a", "/", "*", "\\", "\\\\", "/*", "*/", "//", " "]
+        generated = 0
+        while generated < 240:
+            q = rng.choice(['"', "'"])
+            s1 = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 5)))
+            s2 = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 5)))
+            body = s1 + s2
+            if (len(body) - len(body.rstrip("\\"))) % 2:
+                continue  # an unpaired trailing backslash escapes the closing quote: not a well-formed literal
+            host = rng.choice(hosts)
+            text = f"const char *note = {q}{s1}\\\n{s2}{q};\nconst char *const k[] = {{\"{host}\"}};\n"
+            spliced = re.sub(r"\\\n", "", text)
+            code = oracle.sub(lambda m: " " if m.group(0)[:2] in ("//", "/*") else m.group(0), spliced)
+            rel = f"tools/gen{generated}.cpp"
+            files[rel] = text
+            want[rel] = {m.group(1).upper() for m in token.finditer(code)}
+            generated += 1
+        root = self._census_tree(files)
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            got = _hub_host_code_mentions()
+        wrong = [(rel, files[rel], sorted(got.get(rel, set())), sorted(want[rel])) for rel in want if got.get(rel, set()) != want[rel]]
+        self.assertEqual([], wrong[:10], f"{len(wrong)} of {len(want)} disagree with the phase-2 oracle (file, text, census, oracle)")
+
+    def test_red_r11b_a_non_single_quoted_member_fails_the_host_pin(self):
+        # r11 (adversary pass 23 advisory A2 on 81bead0c): the pin read HostNames members with '([^']+)', so a double-quoted extra
+        # member ("pcmini4") was ignored and the closed-set equality still passed. Every member must be single-quoted.
+        real = LINT_PS1.read_text(encoding="utf-8")
+        names_line = re.search(r"^\s*HostNames\s*=\s*@\(.*?\)\s*$", real, re.MULTILINE).group(0)
+        at = names_line.rindex(")")
+        pin = "test_the_lint_host_names_and_host_marker_name_every_hub_host"
+        for extra in ('"pcmini4"', '"pc-mini1"', "$extraHost", "('pcmini4')"):
+            with self.subTest(extra=extra):
+                text = real.replace(names_line, names_line[:at] + ", " + extra + names_line[at:], 1)
+                self.assertNotEqual(real, text)
+                result = self._run_census_test(pin, lint_text=text)
+                self.assertTrue(result.failures or result.errors, f"HostNames gained {extra} and the host pin passed")
+
+    def test_red_r11b_a_non_literal_member_fails_the_header_and_launcher_pins(self):
+        # r11 (adversary pass 23 advisory A2 siblings): the header and launcher pins extracted quoted members the same way, so an extra
+        # member that is not a literal of that quote kind was ignored there too.
+        header = GUARD_HEADER.read_text(encoding="utf-8")
+        cases = []
+        for extra in ("kExtraHost", "'P'"):
+            cases.append(("header", header.replace('"PC-MINI3" };', f'"PC-MINI3", {extra} }};', 1)))
+        tmp = Path(tempfile.mkdtemp(prefix="hub-launchers-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        first = GUARDED_LAUNCHERS[0]
+        for name in GUARDED_LAUNCHERS:
+            (tmp / name).write_text((PROFILING / name).read_text(encoding="utf-8"), encoding="utf-8")
+        # r16: the launcher hosts are literals inside the guard condition, so the extra member is one more compare joined by -or.
+        last = "[string]::Equals('PC-MINI3', (([string]$env:COMPUTERNAME) -replace '\\A\\s+|\\s+\\z', ''), [StringComparison]::OrdinalIgnoreCase)"
+        for extra in ('"PC-MINI1"', "$extraHost"):
+            text = (PROFILING / first).read_text(encoding="utf-8").replace(last, last + " -or " + last.replace("'PC-MINI3'", extra), 1)
+            cases.append(("launcher", text))
+        for k, (kind, text) in enumerate(cases):
+            with self.subTest(kind=kind, row=k):
+                self.assertNotEqual(header if kind == "header" else (PROFILING / first).read_text(encoding="utf-8"), text, "no mutation")
+                result = unittest.TestResult()
+                if kind == "header":
+                    fake = mock.Mock(**{"read_text.return_value": text})
+                    with mock.patch.object(sys.modules[__name__], "GUARD_HEADER", fake):
+                        CopiesArePinnedToTheFileTests("test_cpp_header_constants_equal_the_file").run(result)
+                else:
+                    (tmp / first).write_text(text, encoding="utf-8")
+                    with mock.patch.object(sys.modules[__name__], "PROFILING", tmp):
+                        CopiesArePinnedToTheFileTests("test_every_launcher_guard_equals_the_file").run(result)
+                self.assertTrue(result.failures or result.errors, f"a {kind} copy with a non-literal extra member passed its pin")
+
+    def test_red_r11b_a_splice_inside_a_name_or_identifier_is_still_read(self):
+        # r11 (adversary pass 23 advisory A3 on 81bead0c): translation phase 2 deletes a backslash-newline, so it can split an
+        # identifier (kHubHo\ + sts[]) or a host name ("VIRTUAL-\ + TEN"). The marker census replaced it with a space and the name
+        # census read physical lines; neither found the copy.
+        body = 'static const char *const kHubHo\\\nsts[] = {"VIRTUAL-\\\nTEN"};\n'
+        root = self._census_tree({"tools/splice.h": body})
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            self.assertEqual({"tools/splice.h": {"VIRTUAL-TEN"}}, _hub_host_code_mentions())
+        result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists", root=root)
+        self.assertEqual(1, len(result.failures) + len(result.errors), "the list-copy census missed tools/splice.h")
+        self.assertIn("tools/splice.h", "".join(tb for _, tb in result.failures + result.errors))
+
+    def test_red_r12_every_tracked_source_suffix_is_read(self):
+        # r12/r13 (adversary pass 24 on 2edc092d, A8): both censuses read a fixed suffix set without .cc, a suffix tracked source uses
+        # (src/librtprocess), so a list copy in a .cc file passed. The class: any tracked source suffix (or suffix-less build script)
+        # the set leaves out.
+        decl = 'const char *const kHubHosts[] = {"VIRTUAL-TEN"};\n'
+        files = {"src/librtprocess/src/extra.cc": decl, "tools/k.cu": decl, "tools/k.cuh": decl, "tools/k.inc": decl, "tools/k.m": decl,
+                 "tools/k.cxx": decl, "tools/k.hh": decl, "tools/x.sh": "HOSTS=VIRTUAL-TEN\n", "tools/x.cmake": "set(H VIRTUAL-TEN)\n",
+                 "tools/x.psd1": "@{ Hosts = @('VIRTUAL-TEN') }\n", "tools/x.mjs": "const hosts = ['VIRTUAL-TEN'];\n",
+                 "tools/CMakeLists.txt": "set(H PC-MINI3)\n", "tools/hooks/pre-commit": "HOSTS=PC-MINI3\n", "tools/q.pro": "H = PC-MINI3\n"}
+        root = self._census_tree(files)
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            self.assertEqual(sorted(files), sorted(_hub_host_code_mentions()))
+        result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists", root=root)
+        failed = "".join(tb for _, tb in result.failures + result.errors)
+        for rel in [r for r, body in files.items() if "kHubHosts[]" in body]:
+            with self.subTest(marker=rel):
+                self.assertIn(rel, failed, f"the list-copy census missed {rel}")
+        # the closed set: every text suffix tracked under the census roots is read, or excluded with a reason
+        self.assertTrue(all(reason.strip() for reason in _HUB_HOST_UNSCANNED_SUFFIXES.values()))
+        self.assertEqual(set(), set(_HUB_HOST_UNSCANNED_SUFFIXES) & _HUB_HOST_SOURCE_SUFFIXES, "a suffix is both read and excluded")
+
+    def test_every_tracked_text_suffix_under_the_census_roots_is_read_or_excluded_with_a_reason(self):
+        # r13 (A8 class fix): a new text suffix fails here until the census reads it or names why not. A file git itself stores as
+        # binary (`git ls-files --eol` index attribute i/-text: images, archives, fonts, clips) holds no source text and needs no entry.
+        done = subprocess.run(["git", "-C", str(ROOT), "ls-files", "--eol", "-z", "--", "platform", "src", "tools", "tests", ".github"],
+                              capture_output=True, timeout=120)
+        self.assertEqual(0, done.returncode, done.stderr.decode("utf-8", "replace")[:300])
+        records = [r for r in done.stdout.decode("utf-8").split("\0") if r]
+        self.assertTrue(records, "git ls-files listed nothing")
+        text_paths = []
+        for record in records:
+            info, sep, rel = record.partition("\t")
+            self.assertTrue(sep and info.split(), f"unparsable git ls-files --eol record: {record!r}")
+            if info.split()[0] != "i/-text":
+                text_paths.append(rel)
+        self.assertTrue(text_paths, "git ls-files --eol listed no text file")
+        unknown = sorted({p for p in text_paths if _hub_host_census_kind(Path(p)) is None
+                          and Path(p).suffix.lower() not in _HUB_HOST_UNSCANNED_SUFFIXES})
+        self.assertEqual([], unknown, "a tracked text file is neither read by the hub-host census nor excluded with a reason")
+        # r13 (adversary pass 25 A10): and every tracked file the census reads by kind is one the walk actually listed.
+        walked = {rel for _, rel in _hub_host_census_files()}
+        unwalked = sorted(p for p in text_paths if _hub_host_census_kind(Path(p)) is not None and p not in walked
+                          and p != "tools/repo_hygiene/test_hub_vm_no_local_playback.py")
+        self.assertEqual([], unwalked, "a tracked census candidate was not listed by the census walk (missing or unlisted)")
+
+    def test_red_r12_an_unlistable_subtree_fails_the_census(self):
+        # r12/r13 (adversary pass 24 on 2edc092d, A9): Path.rglob swallows an os.scandir error, so a subtree the census could not list
+        # was skipped with no failure and a stale list under it went unseen. Listing failure is an incomplete census.
+        root = self._census_tree({"tools/hidden/stale.ps1": "$hubHostsNoLocalPlayback = @('VIRTUAL-TEN')\n", "tools/ok.ps1": "$n = 1\n"})
+        real_scandir = os.scandir
+
+        def deny(path="."):
+            if Path(os.fspath(path)).name == "hidden":
+                raise PermissionError(13, "Access is denied", os.fspath(path))
+            return real_scandir(path)
+
+        with mock.patch.object(os, "scandir", deny):
+            with mock.patch.object(sys.modules[__name__], "ROOT", root):
+                with self.assertRaises(AssertionError, msg="the mention census skipped an unlistable subtree"):
+                    _hub_host_code_mentions()
+            result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists", root=root)
+        self.assertEqual(1, len(result.failures) + len(result.errors), "the list-copy census skipped an unlistable subtree")
+        self.assertIn("hidden", "".join(tb for _, tb in result.failures + result.errors))
+
+    def test_red_r12_a_comment_after_code_is_not_a_mention(self):
+        # r12/r13 (adversary pass 24 on 2edc092d, A10): a line with code AND a trailing comment was searched whole, so its comment
+        # counted as a code mention; a full-line C comment holding the marker counted as a list copy. Only code text (string contents
+        # included) is read.
+        none = {"tools/a.cpp": "int n = 1; // VIRTUAL-TEN\n", "tools/b.cpp": '// kHubHosts[] = { "VIRTUAL-TEN" };\n',
+                "tools/c.ps1": "$n = 1 # VIRTUAL-TEN\n", "tools/d.ps1": "$h = 'x' # 'VIRTUAL-TEN'\n",
+                "tools/e.c": "int m = 2; /* PC-MINI3 */ int k = 3;\n", "tools/f.py": "n = 1  # PC-MINI3\n",
+                "tools/g.ps1": "# $hubHostsNoLocalPlayback = @('VIRTUAL-TEN')\n",
+                "tools/n.cpp": "/* kHubHosts[] = {\n\"VIRTUAL-TEN\" }; */ int q = 0;\n"}
+        some = {"tools/h.cpp": 'const char *h = "VIRTUAL-TEN"; // note\n', "tools/i.ps1": "$h = 'VIRTUAL-TEN' # note\n",
+                "tools/j.ps1": '$h = "a #VIRTUAL-TEN"\n', "tools/k.py": "h = 'it''s # PC-MINI3'\n",
+                "tools/l.c": 'int m = 2; /* x */ const char *h = "PC-MINI3";\n', "tools/m.ps1": "$h = \"x`\" # VIRTUAL-TEN\"\n",
+                # a comment line that ends in a backtick does not continue: the next line is live code
+                "tools/o.ps1": "# note `\n$h = 'PC-MINI3'\n"}
+        root = self._census_tree({**none, **some})
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            self.assertEqual(sorted(some), sorted(_hub_host_code_mentions()))
+        result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists", root=root)
+        self.assertEqual([], result.failures + result.errors, "a commented-out list marker was read as a copy")
+
+    def test_red_r12_a_splice_with_trailing_blanks_is_still_read(self):
+        # r12/r13 (adversary pass 24 on 2edc092d, A7 second fixture): GCC splices a backslash followed by blanks and a newline; the
+        # census regex left that split, so "VIRTUAL-\ <LF>TEN" was not read.
+        root = self._census_tree({"tools/extra.cpp": 'const char *const oldLocalHosts[] = {"VIRTUAL-\\ \nTEN"};\n'})
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            self.assertEqual({"tools/extra.cpp": {"VIRTUAL-TEN"}}, _hub_host_code_mentions())
+
+    def test_red_r13_a_splice_inside_a_raw_string_is_reverted(self):
+        # r13 (adversary pass 24 on 2edc092d, A7 first fixture): C++ reverts every phase-2 splice made inside a raw string literal, so
+        # `)\` + LF + `x"` is NOT the raw-string closer `)x"`. The census spliced it anyway, closed the raw string early, read the
+        # following `/*` as a block-comment opener and hid the live list after the real closer.
+        body = 'const char *note = R"x(\n)\\\nx" /*\n)x";\nconst char *const oldLocalHosts[] = {"VIRTUAL-TEN"};\n'
+        root = self._census_tree({"tools/extra.cpp": body, "tools/kept.cpp": body.replace("oldLocalHosts[]", "kHubHosts[]")})
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            self.assertEqual({"tools/extra.cpp": {"VIRTUAL-TEN"}, "tools/kept.cpp": {"VIRTUAL-TEN"}}, _hub_host_code_mentions())
+        result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists", root=root)
+        self.assertIn("tools/kept.cpp", "".join(tb for _, tb in result.failures + result.errors), "a raw-string splice hid a list copy")
+
+    def test_red_r12_an_extra_host_marker_alternative_fails_the_host_pin(self):
+        # r12/r13 (adversary pass 24 on 2edc092d, A11): the pin read only the first named-host group of $hostMarker, so an alternative
+        # appended elsewhere in the value ('|on other') passed while the lint then called 'other' a hub. The whole value is pinned.
+        real = LINT_PS1.read_text(encoding="utf-8")
+        line = re.search(r'^\s*\$hostMarker\s*=\s*"(.*)"\s*$', real, re.MULTILINE)
+        pin = "test_the_lint_host_names_and_host_marker_name_every_hub_host"
+        self.assertEqual([], (lambda r: r.failures + r.errors)(self._run_census_test(pin, lint_text=real)), "the real lint must pass")
+        value = line.group(1)
+        for mutated in (value + "|on other", value + "|${b}on\\s+pc-mini1${e}", "${b}on\\s+other${e}|" + value,
+                        value.replace("(hub|host|vm|machine|box)", "(hub|host|vm|machine|box|other)", 1)):
+            with self.subTest(mutated=mutated[-40:]):
+                self.assertNotEqual(value, mutated)
+                text = real.replace(line.group(0), line.group(0).replace(value, mutated, 1), 1)
+                result = self._run_census_test(pin, lint_text=text)
+                self.assertTrue(result.failures or result.errors, f"$hostMarker gained an alternative and the host pin passed: {mutated}")
+
+    def test_red_r13b_census_lexing_rows_from_adversary_pass_25(self):
+        # r13 fix iteration 1 (adversary pass 25 on bfe4b98a): A6 a C++14 digit separator is no character literal; A7 a C trigraph
+        # ??/ is a backslash (phase 1) and so a splice; A8 PowerShell here-string and Python triple-quoted content is string text, a
+        # PowerShell <# #> block is a comment; A9 a shell or Python backslash-newline joins the line; A11 the marker grammar admits
+        # blanks ("kHubHosts [ ]={", "$hubHostsNoLocalPlayback=@(").
+        some = {
+            "tools/a6.cpp": 'auto f() { return 1\'000 ? R"(\n/*\n)" : ""; }\nstatic const char *const oldHosts[] = { "VIRTUAL-TEN" };\n',
+            "tools/a7.c": 'static const char *const oldHosts[] = { "VIRTUAL-??/\nTEN" };\n',
+            "tools/a8.ps1": "$raw = @'\n# VIRTUAL-TEN\n'@\n$hosts = @($raw.Substring(2))\n",
+            "tools/a8b.ps1": '$raw = @"\n  # PC-MINI3\n"@\n',
+            "tools/a8.py": 'RAW = """\n# VIRTUAL-TEN\n"""\n',
+            "tools/a9.sh": "HOSTS=VIRTUAL-\\\nTEN\n",
+            "tools/a9.py": "h = 'PC-\\\nMINI3'\n",
+        }
+        none = {"tools/a8c.ps1": "<#\n$h = 'VIRTUAL-TEN'\n#>\n$n = 1\n", "tools/a8d.ps1": "$n = 1 <# PC-MINI3 #> + 2\n",
+                "tools/a8e.py": "x = 1# VIRTUAL-TEN\n", "tools/a8f.py": "s = '''x'''  # PC-MINI3\n"}
+        root = self._census_tree({**some, **none})
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            got = _hub_host_code_mentions()
+        self.assertEqual(sorted(some), sorted(got), "census lexing: a live mention was hidden or a comment was read")
+        copies = {"tools/m1.cpp": 'namespace shadow { static const char *const kHubHosts [ ]={"VIRTUAL-TEN"}; }\n',
+                  "tools/m2.ps1": "$hubHostsNoLocalPlayback=@('VIRTUAL-TEN')\n",
+                  "tools/m3.c": 'static const char *const kHu??/\nbHosts[] = { "VIRTUAL-??/\nTEN" };\n',
+                  "tools/m4.ps1": "$HubHostsNoLocalPlayback = 'VIRTUAL-TEN', 'PC-MINI3'\n"}
+        result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists", root=self._census_tree({**copies, **none}))
+        failed = "".join(tb for _, tb in result.failures + result.errors)
+        for rel in copies:
+            with self.subTest(copy=rel):
+                self.assertIn(rel, failed, f"the list-copy census missed {rel}")
+        quiet = self._run_census_test("test_no_unpinned_copy_of_the_list_exists",
+                                      root=self._census_tree({"tools/q.ps1": "<#\n$hubHostsNoLocalPlayback = @('VIRTUAL-TEN')\n#>\n"}))
+        self.assertEqual([], quiet.failures + quiet.errors, "a list copy inside a <# #> block comment is no copy")
+
+    def test_red_r13b_a_tracked_candidate_the_walk_does_not_list_fails_the_class_pin(self):
+        # r13 fix iteration 1 (adversary pass 25 A10): the class pin checked suffixes only, so a tracked source file the walk omitted
+        # (missing, unlisted) still passed. Every tracked file the census reads by kind must be in the walk.
+        real = _hub_host_census_files
+
+        def drop_one():
+            return [pr for pr in real() if pr[1] != "tools/profiling/run-local-gpu-capability.ps1"]
+
+        result = unittest.TestResult()
+        with mock.patch.object(sys.modules[__name__], "_hub_host_census_files", drop_one):
+            HubHostListCopyCensusTests("test_every_tracked_text_suffix_under_the_census_roots_is_read_or_excluded_with_a_reason").run(result)
+        self.assertEqual(1, len(result.failures) + len(result.errors), "the class pin passed with a tracked candidate the walk omitted")
+        self.assertIn("run-local-gpu-capability.ps1", "".join(tb for _, tb in result.failures + result.errors))
+
+    def test_red_r13b_a_commented_copy_before_the_live_one_fails_every_pin(self):
+        # r13 fix iteration 1 (adversary pass 25 A5): each pin read the FIRST match, so the original assignment kept inside a comment
+        # ahead of a changed live one passed. Every pinned value must occur exactly once.
+        real = LINT_PS1.read_text(encoding="utf-8")
+        line = re.search(r'^\s*\$hostMarker\s*=\s*"(.*)"\s*$', real, re.MULTILINE)
+        live = line.group(0).replace(line.group(1), line.group(1) + "|on other", 1)
+        text = real.replace(line.group(0), "<#\n" + line.group(0) + "\n#>\n" + live, 1)
+        result = self._run_census_test("test_the_lint_host_names_and_host_marker_name_every_hub_host", lint_text=text)
+        self.assertTrue(result.failures or result.errors, "a commented $hostMarker ahead of a changed live one passed the pin")
+        names = re.search(r"^\s*HostNames\s*=\s*@\(.*?\)\s*$", real, re.MULTILINE).group(0)
+        text = real.replace(names, "<#\n" + names + "\n#>\n" + names.replace("'localhost'", "'localhost', 'other'", 1), 1)
+        self.assertNotEqual(real, text)
+        result = self._run_census_test("test_the_lint_host_names_and_host_marker_name_every_hub_host", lint_text=text)
+        self.assertTrue(result.failures or result.errors, "a commented HostNames ahead of a changed live one passed the pin")
+        self.assertEqual("x", _only_match(r"a(x)", "a x ax", 0, "probe").group(1))
+        for twice in ("ax ax", ""):
+            with self.subTest(text=twice), self.assertRaises(AssertionError):
+                _only_match(r"a(x)", twice, 0, "probe")
+
+    def test_red_r11_a_spliced_list_copy_is_still_a_copy(self):
+        # r11 (A6 sibling, the marker census): a copy whose `= {` / `= @(` sits on a continuation line (C backslash-newline, PowerShell
+        # backtick-newline) is still a copy of the list; the marker census read physical lines and missed it.
+        for rel, body in (("tools/spliced.h", 'static const char *const kHubHosts[] \\\n= { "VIRTUAL-TEN", "PC-MINI3" };\n'),
+                          ("tools/spliced.ps1", "$hubHostsNoLocalPlayback `\n= @('VIRTUAL-TEN', 'PC-MINI3')\n")):
+            with self.subTest(rel=rel):
+                result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists", root=self._census_tree({rel: body}))
+                self.assertEqual(1, len(result.failures) + len(result.errors), f"the list-copy census missed {rel}")
+                self.assertIn(rel, "".join(tb for _, tb in result.failures + result.errors))
+
+    def test_red_r11_a_utf16_candidate_is_read_or_fails_the_census(self):
+        # r11 (adversary pass 22 advisory A7 on d331cd1d): the census read every candidate as UTF-8 with replacement, so a UTF-16LE copy
+        # of the list decoded to NUL-separated text and both census passes missed it. A BOM-marked file is decoded by its BOM; a file
+        # that is not text in UTF-8 (NUL-separated UTF-16 without a BOM, cp1252 bytes) FAILS the census as unreadable.
+        line = "$hubHostsNoLocalPlayback = @('VIRTUAL-TEN', 'PC-MINI3')\n"
+        for label, data in (("utf-16le-bom", b"\xff\xfe" + line.encode("utf-16-le")),
+                            ("utf-16be-bom", b"\xfe\xff" + line.encode("utf-16-be")),
+                            ("utf-8-bom", b"\xef\xbb\xbf" + line.encode("utf-8")),
+                            ("utf-16le-no-bom", line.encode("utf-16-le")),
+                            ("cp1252", line.replace("@(", "@( <\xe9> ").encode("cp1252"))):
+            with self.subTest(encoding=label):
+                root = self._census_tree({})
+                (root / "tools").mkdir(parents=True, exist_ok=True)
+                (root / "tools" / "example.ps1").write_bytes(data)
+                result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists", root=root)
+                self.assertEqual(1, len(result.failures) + len(result.errors), f"{label}: the list-copy census missed the copy")
+                self.assertIn("tools/example.ps1", "".join(tb for _, tb in result.failures + result.errors))
+                with mock.patch.object(sys.modules[__name__], "ROOT", root):
+                    if label in ("utf-16le-bom", "utf-16be-bom", "utf-8-bom"):
+                        self.assertEqual({"tools/example.ps1": {"VIRTUAL-TEN", "PC-MINI3"}}, _hub_host_code_mentions(), label)
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "tools/example.ps1"):
+                            _hub_host_code_mentions()
+
+    def _mentions_of(self, rel: str, body: str) -> dict[str, set[str]]:
+        with mock.patch.object(sys.modules[__name__], "ROOT", self._census_tree({rel: body})):
+            return _hub_host_code_mentions()
+
+    def test_red_r14_string_text_across_lines_is_code_and_a_whole_comment_line_is_not(self):
+        # r14 (adversary A1/A2/A3 on 2ec2c096): the hand lexer reset its quote at every line end, so a PowerShell or shell
+        # string spanning lines lost its `#` lines as comments (A1); it closed a Python triple string at an ESCAPED quote (A2); and
+        # str.splitlines invented a line at U+000B and its kin inside a comment, which Python, PowerShell and a shell all read as one
+        # comment line (A3). Rows: the adversary inputs, then every separator x language.
+        rows = [
+            ("A1 ps single", "tools/normal.ps1", "$raw = '\n# VIRTUAL-TEN\n'\n$oldHosts = @($raw.Trim().Substring(2))\n", {"VIRTUAL-TEN"}),
+            ("A1 ps double", "tools/normal.ps1", '$raw = "\n# PC-MINI3\n"\n', {"PC-MINI3"}),
+            ("A1 sh single", "tools/normal.sh", "HOSTS='\n# VIRTUAL-TEN\n'\n", {"VIRTUAL-TEN"}),
+            ("A1 yaml double", "tools/normal.yml", 'hosts: "\n  # PC-MINI3\n"\n', {"PC-MINI3"}),
+            ("A1 py continued", "tools/normal.py", "raw = 'a \\\n# VIRTUAL-TEN'\n", {"VIRTUAL-TEN"}),
+            ("A2 py escaped triple", "tools/escaped.py", 'raw = """x\\"""\n# VIRTUAL-TEN\n"""\n', {"VIRTUAL-TEN"}),
+            ("A2 py escaped single triple", "tools/escaped.py", "raw = '''x\\'''\n# PC-MINI3\n'''\n", {"PC-MINI3"}),
+            ("A8 py implicit concatenation", "tools/example.py", 'hosts = ["VIRTUAL-" "TEN"]\n', {"VIRTUAL-TEN"}),
+            ("A8 py escape", "tools/example.py", 'hosts = ["VIRTUAL-\\x54EN", "PC-MINI\\u0033"]\n', {"VIRTUAL-TEN", "PC-MINI3"}),
+            ("control py comment", "tools/c.py", "# VIRTUAL-TEN\nx = 1\n", set()),
+            ("control ps comment", "tools/c.ps1", "# VIRTUAL-TEN\n$x = 1\n", set()),
+            ("control ps block", "tools/c.ps1", "<#\n'VIRTUAL-TEN'\n#>\n$x = 1\n", set()),
+            ("control ps here", "tools/c.ps1", "$x = @'\n# VIRTUAL-TEN\n'@\n", {"VIRTUAL-TEN"}),
+        ]
+        for sep in ("\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", " ", " "):
+            rows.append((f"A3 py {sep!r}", "tools/comment.py", f'# nothing{sep}HOSTS = ["VIRTUAL-TEN"]\n', set()))
+            rows.append((f"A3 ps {sep!r}", "tools/comment.ps1", f"# nothing{sep}$h = @('VIRTUAL-TEN')\n", set()))
+            rows.append((f"A3 sh {sep!r}", "tools/comment.sh", f"# nothing{sep}H=VIRTUAL-TEN\n", set()))
+            rows.append((f"A3 py code {sep!r}", "tools/code.py", f'x = "a{sep}"  # c\nHOSTS = ["VIRTUAL-TEN"]\n', {"VIRTUAL-TEN"}))
+        for label, rel, body, want in rows:
+            if rel.endswith(".ps1") and PWSH is None:
+                continue
+            with self.subTest(row=label):
+                self.assertEqual({rel: want} if want else {}, self._mentions_of(rel, body))
+
+    def test_red_r14_the_python_census_agrees_with_pythons_own_parser(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A2/A3 are lexing defects): generated Python sources mixing every string-literal form, escaped
+        # quotes, `#` text inside strings, trailing comments and comment-only lines; the oracle is ast (the hub hosts named, as whole
+        # tokens, inside a str constant). A comment never counts; string text always does.
+        hosts = [h.upper() for h in _config()["hubHosts"]]
+        token = re.compile(r"(?<![\w\-])(" + "|".join(re.escape(h) for h in hosts) + r")(?![\w\-])", re.IGNORECASE)
+        words = ["VIRTUAL-TEN", "pc-mini3", "OTHER-HOST"]
+        rng = random.Random(20261205)
+
+        def literal(w: str) -> str:
+            form = rng.randrange(6)
+            if form < 2:
+                q = "'\""[form]
+                esc = rng.choice(["", "\\" + q + " ", "\\\\ ", "# ", "x\\" + q + " # "])
+                return rng.choice(["", "r", "f"]) + q + esc + w + " " + q
+            q3 = ("'''", '"""')[form % 2]
+            esc = rng.choice(["", "x\\" + q3[0], "x\\" + q3, "x\\" + q3 + "\n", "# "])
+            return rng.choice(["", "r"]) + q3 + esc + "\n# " + w + "\n" + q3
+
+        checked = 0
+        for _ in range(240):
+            lines = []
+            for _ in range(rng.randrange(1, 5)):
+                shape = rng.randrange(4)
+                if shape == 0:
+                    lines.append("# " + rng.choice(words))
+                elif shape == 1:
+                    lines.append("v = " + literal(rng.choice(words)) + "  # " + rng.choice(words))
+                elif shape == 2:
+                    lines.append("# c" + rng.choice(["\v", "\f", "\x1c", " "]) + "v = " + literal(rng.choice(words)))
+                else:
+                    lines.append("v = " + literal(rng.choice(words)))
+            src = "\n".join(lines) + "\n"
+            try:
+                tree = ast.parse(src)
+            except SyntaxError:
+                continue
+            want = {m.group(1).upper() for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    for m in token.finditer(node.value)}
+            with self.subTest(src=src):
+                self.assertEqual({"tools/gen.py": want} if want else {}, self._mentions_of("tools/gen.py", src))
+            checked += 1
+        self.assertGreater(checked, 150, "the generated set must hold many valid sources")
+
+    def test_red_r17_a_host_spelled_from_pieces_or_escapes_is_a_mention(self):
+        # r17 (adversary A2 on 38fdfaa7, introduced, major): the census read the SOURCE spelling, so a copy the language assembles from
+        # adjacent or joined literals, or from escapes, named no host: C "VIRTUAL-" "TEN" (the adversary input), C escapes, PowerShell
+        # backtick escapes, shell concatenation, JSON Unicode escapes and Python bytes concatenation. Each row is a mention; the controls
+        # (pieces that build no host) stay quiet.
+        rows = [
+            ("A2 input c adjacent", "tools/new-guard.cpp", 'static const char *const oldHosts[] = { "VIRTUAL-" "TEN" };\n', {"VIRTUAL-TEN"}),
+            ("c adjacent across lines", "tools/a.h", 'static const char *const oldHosts[] = {\n    "PC-"\n    "MINI3" };\n', {"PC-MINI3"}),
+            ("c prefixed pieces", "tools/b.cpp", 'auto h = u8"VIRTUAL-" u8"TEN"; auto w = L"PC-" L"MINI3";\n', {"VIRTUAL-TEN", "PC-MINI3"}),
+            ("c raw pieces", "tools/c.cpp", 'auto h = R"(VIRTUAL-)" R"(TEN)";\n', {"VIRTUAL-TEN"}),
+            ("c comment between pieces", "tools/d.c", 'const char *h = "PC-" /* x */ "MINI3";\n', {"PC-MINI3"}),
+            ("c hex escape", "tools/e.c", 'const char *h = "VIRTUAL-\\x54" "EN";\n', {"VIRTUAL-TEN"}),
+            ("c octal escape", "tools/f.c", 'const char *h = "PC-MINI\\063";\n', {"PC-MINI3"}),
+            ("c universal character name", "tools/g.cpp", 'const char *h = "\\u0056IRTUAL-TEN";\n', {"VIRTUAL-TEN"}),
+            ("ps backtick escape", "tools/h.ps1", '$h = "VIRTUAL`-TEN"\n', {"VIRTUAL-TEN"}),
+            ("ps backtick unicode", "tools/i.ps1", '$h = "PC-MINI`u{33}"\n', {"PC-MINI3"}),
+            ("ps plus", "tools/j.ps1", "$h = 'VIRTUAL-' + 'TEN'\n", {"VIRTUAL-TEN"}),
+            ("sh adjacent", "tools/k.sh", "H='VIRTUAL-'TEN\nP=PC-\"MINI3\"\n", {"VIRTUAL-TEN", "PC-MINI3"}),
+            ("sh empty quotes", "tools/l.sh", "H=VIRTUAL-''TEN\n", {"VIRTUAL-TEN"}),
+            ("sh backslash", "tools/m.sh", "H=PC-MINI\\3\n", {"PC-MINI3"}),
+            ("json unicode escape", "tools/n.json", '{"h": "VIRTUAL-\\u0054EN", "p": "\\u0050C-MINI3"}\n', {"VIRTUAL-TEN", "PC-MINI3"}),
+            ("py bytes concatenation", "tools/o.py", 'H = b"VIRTUAL-" b"TEN"\nP = (b"PC-"\n     b"MINI\\x33")\n', {"VIRTUAL-TEN", "PC-MINI3"}),
+            ("js plus", "tools/q.mjs", "const h = 'PC-' + 'MINI3';\n", {"PC-MINI3"}),
+            ("numeric character reference", "tools/r.in", "PC-MINI&#51; VIRTUAL-&#x54;EN\n", {"PC-MINI3", "VIRTUAL-TEN"}),
+            ("safe side: a piece boundary at the host edge", "tools/w.cpp", 'auto h = "PC-MINI3" "X";\n', {"PC-MINI3"}),
+            ("control two values", "tools/s.cpp", 'auto a = "VIRTUAL-"; auto b = "TEN";\n', set()),
+            ("control list of pieces", "tools/t.py", 'H = ["PC-", "MINI3"]\n', set()),
+            ("control comment piece", "tools/u.py", 'H = "VIRTUAL-"  # TEN\n', set()),
+            ("control longer word", "tools/v.cpp", 'auto h = "PC-" "MINI3X";\n', set()),
+            ("control other statement", "tools/x.py", 'a = ("PC-")\nb = ("MINI3")\n', set()),
+        ]
+        for label, rel, body, want in rows:
+            if rel.endswith(".ps1") and PWSH is None:
+                continue
+            with self.subTest(row=label):
+                self.assertEqual({rel: want} if want else {}, self._mentions_of(rel, body))
+        # The list-copy census reads the same decoded text, so a marker spelled with an escape is still a marker.
+        result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists",
+                                       root=self._census_tree({"tools/esc.h": 'static const char *const kHub\\u0048osts[] = { "x" };\n'}))
+        self.assertIn("tools/esc.h", "".join(tb for _, tb in result.failures + result.errors), "an escaped marker hid a list copy")
+
+    def test_red_r17_a_backslash_ends_no_single_quoted_hash_string(self):
+        # r17 (adversary advisory A3 on 38fdfaa7): inside a shell or YAML single-quoted string a backslash is text, so x='C:\' closes the
+        # string and the rest of the line after a blank `#` is a comment; the census kept the comment as a mention. A double-quoted
+        # string still escapes (the safe side).
+        for label, rel, body, want in (("sh", "tools/comment.sh", "x='C:\\' # VIRTUAL-TEN\n", set()),
+                                       ("yaml", "tools/comment.yml", "x: 'C:\\' # PC-MINI3\n", set()),
+                                       ("sh double", "tools/double.sh", 'x="C:\\" # VIRTUAL-TEN"\n', {"VIRTUAL-TEN"}),
+                                       ("sh single then code", "tools/code.sh", "x='C:\\'; H=PC-MINI3\n", {"PC-MINI3"})):
+            with self.subTest(row=label):
+                self.assertEqual({rel: want} if want else {}, self._mentions_of(rel, body))
+
+    def test_red_r17_the_census_agrees_with_python_on_values_built_from_pieces(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A2 on 38fdfaa7 is a lexing defect): generated Python sources build each value from 1-3 pieces,
+        # adjacent or `+`-joined, on one line or across lines inside parentheses; str or bytes, any prefix, some characters written as
+        # \x, octal, \u or \N{} escapes; with comment decoys. The oracle is Python itself: every value the module builds, read for a hub
+        # host as a whole token. A word that extends a host ("PC-MINI3X") is never cut at the host's edge: a piece boundary there is read
+        # as a mention (the safe side, pinned by a row of test_red_r17_a_host_spelled_from_pieces_or_escapes_is_a_mention).
+        hosts = [h.upper() for h in _config()["hubHosts"]]
+        token = re.compile(r"(?<![\w\-])(" + "|".join(re.escape(h) for h in hosts) + r")(?![\w\-])", re.IGNORECASE)
+        words = ["VIRTUAL-TEN", "pc-mini3", "Pc-Mini3", "OTHER-HOST", "PC-MINI", "VIRTUAL-TENX", "XPC-MINI3", "VIRTUAL-T3N"]
+        edges = {"VIRTUAL-TENX": {11}, "XPC-MINI3": {1}}
+        rng = random.Random(20261206)
+
+        def escaped(ch: str, is_bytes: bool) -> str:
+            form = rng.randrange(4 if is_bytes else 6)
+            if form == 0:
+                return "\\x%02x" % ord(ch)
+            if form == 1:
+                return "\\%03o" % ord(ch)
+            if form == 4:
+                return "\\u%04X" % ord(ch)
+            if form == 5:
+                return "\\N{%s}" % unicodedata.name(ch)
+            return ch
+
+        def literal(text: str, is_bytes: bool) -> str:
+            q = rng.choice(["'", '"'])
+            if rng.random() < 0.25:
+                return rng.choice(["rb", "Rb", "bR", "br"] if is_bytes else ["r", "R"]) + q + text + q
+            return rng.choice(["b", "B"] if is_bytes else ["", "u", "U"]) + q + "".join(escaped(c, is_bytes) for c in text) + q
+
+        checked = 0
+        for _ in range(300):
+            lines, n = [], 0
+            for _ in range(rng.randrange(1, 4)):
+                if rng.random() < 0.2:
+                    lines.append("# " + rng.choice(words))
+                    continue
+                word, is_bytes = rng.choice(words), rng.random() < 0.4
+                cuts = sorted({rng.randrange(1, len(word)) for _ in range(rng.randrange(3))} - edges.get(word, set()))
+                bounds = [0, *cuts, len(word)]
+                parts = [literal(word[a:b], is_bytes) for a, b in zip(bounds, bounds[1:])]
+                glue = rng.choice([" ", "", " + ", "\n    ", " +\n    "])
+                lines.append(f"v{n} = (" + glue.join(parts) + ")" + rng.choice(["", "  # " + rng.choice(words)]))
+                n += 1
+            src = "\n".join(lines) + "\n"
+            space: dict = {}
+            exec(compile(src, "<generated>", "exec"), space)
+            want = set()
+            for k in range(n):
+                value = space[f"v{k}"]
+                value = value.decode("latin-1") if isinstance(value, bytes) else value
+                want |= {m.group(1).upper() for m in token.finditer(value)}
+            with self.subTest(src=src):
+                self.assertEqual({"tools/gen.py": want} if want else {}, self._mentions_of("tools/gen.py", src))
+            checked += 1
+        self.assertEqual(300, checked)
+
+    def _copies_found_with(self, files: dict[str, str], copies: set[str]) -> unittest.TestResult:
+        """Run the list-copy census on a tree of FILES with HUB_HOST_LIST_COPIES set to COPIES: it passes only when the census finds
+        exactly COPIES (a missed copy and a comment read as one both fail)."""
+        result = unittest.TestResult()
+        with mock.patch.object(sys.modules[__name__], "ROOT", self._census_tree(files)), \
+                mock.patch.object(sys.modules[__name__], "HUB_HOST_LIST_COPIES", set(copies)):
+            HubHostListCopyCensusTests("test_no_unpinned_copy_of_the_list_exists").run(result)
+        return result
+
+    def test_red_r18_a_declaration_across_lines_or_in_digraphs_is_a_copy(self):
+        # r18 (carried adversary A6 on 03ebd5d2, introduced/major): the marker census matched one logical line at a time and only the
+        # canonical punctuation, so `kHubHosts[]` NEWLINE `= {...}` and the digraph spelling `kHubHosts<::> = <% ... %>` were no copy.
+        # Sibling: a launcher guard compare split across lines inside its parentheses (PowerShell continues a line inside `(`).
+        copies = {
+            "tools/a6.h": 'static const char *const kHubHosts[]\n= {"OTHER-HOST"};\n',
+            "tools/a6d.h": 'static const char *const kHubHosts<::> = <% "OTHER-HOST" %>;\n',
+            "tools/a6e.cpp": 'static const char *const kHubHosts\n<:\n2\n:>\n<%\n"OTHER-HOST", "X-Y" %>;\n',
+            "tools/a6f.c": 'static const char *const kHubHosts /* n */\n[ ] // size\n= /* list */ {"OTHER-HOST"};\n',
+            "tools/a6g.c": '%:define N 2\nstatic const char *const kHubHosts<:N:>=<%"OTHER-HOST"%>;\n',
+            "tools/a6.ps1": "if ([string]::Equals(\n    'OTHER-HOST',\n    ([string]$env:COMPUTERNAME))) { exit 17 }\n",
+        }
+        quiet = {
+            "tools/q1.h": '// static const char *const kHubHosts[]\n// = {"OTHER-HOST"};\n',
+            "tools/q2.h": '/* static const char *const kHubHosts<::>\n= <% "OTHER-HOST" %>; */\nint n = 1;\n',
+            "tools/q3.h": 'static const char *const kOtherHosts<::>\n= <% "OTHER-HOST" %>;\n',
+            "tools/q4.h": '// static const char *const kHubHosts[]\n{ int n = 1; }\n',
+            "tools/q5.ps1": "<#\nif ([string]::Equals(\n    'OTHER-HOST',\n    ([string]$env:COMPUTERNAME))) { exit 17 }\n#>\n",
+        }
+        for rel, body in {**copies, **quiet}.items():
+            with self.subTest(rel=rel):
+                result = self._copies_found_with({rel: body}, {rel} if rel in copies else set())
+                self.assertEqual([], result.failures + result.errors, f"the list-copy census misread {rel}")
+
+    def test_red_r18_the_census_agrees_with_the_declaration_grammar_on_generated_spellings(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A6 on 03ebd5d2 is a lexing defect): generated C/C++ declarations of kHubHosts, each token
+        # spelled canonically or as its digraph (<: :> <% %>), an optional size and `=`, and between tokens a blank, a newline, a block
+        # comment, a line comment or a splice. The oracle is the construction: every positive IS a brace-initialized kHubHosts array
+        # declaration by the C/C++ grammar, and every decoy is not code (each line commented out) or declares another name. The census
+        # must find exactly the positives.
+        rng = random.Random(20261206)
+        word = re.compile(r"\w")
+
+        def spell(name: str) -> str:
+            toks = ["static", "const", "char", "*", "const", name, rng.choice(["[", "<:"])]
+            toks += [rng.choice(["2", "kN"])] if rng.random() < 0.4 else []
+            toks += [rng.choice(["]", ":>"])] + (["="] if rng.random() < 0.7 else [])
+            toks += [rng.choice(["{", "<%"]), '"OTHER-HOST"'] + ([",", '"X-Y"'] if rng.random() < 0.5 else [])
+            toks += [rng.choice(["}", "%>"]), ";"]
+            out = toks[0]
+            for prev, tok in zip(toks, toks[1:]):
+                seps = [" ", "\n", " /* c */ ", "\t\n  ", "\n// note\n", " \\\n"]
+                if not (word.search(prev[-1]) and word.search(tok[0])):
+                    seps.append("")
+                out += rng.choice(seps) + tok
+            return out + "\n"
+
+        files: dict[str, str] = {}
+        copies: set[str] = set()
+        for k in range(120):
+            suffix = rng.choice([".h", ".hpp", ".c", ".cpp", ".cu"])
+            files[f"tools/p{k}{suffix}"] = spell("kHubHosts")
+            copies.add(f"tools/p{k}{suffix}")
+            files[f"tools/n{k}{suffix}"] = spell(rng.choice(["kOtherHosts", "kHubHostsOld", "xkHubHosts"]))
+            files[f"tools/c{k}{suffix}"] = "".join("// " + ln + "\n" for ln in spell("kHubHosts").split("\n")[:-1]) + "int n = 1;\n"
+        result = self._copies_found_with(files, copies)
+        self.assertEqual([], result.failures + result.errors, "the list-copy census disagrees with the declaration grammar")
+        self.assertEqual(360, len(files))
+
+    def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
+        # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
+        header = GUARD_HEADER.read_text(encoding="utf-8")
+        body = re.search(r"inline bool isHubHost\([^)]*\)\s*\{(.*?)\n\}", header, re.DOTALL)
+        self.assertIsNotNone(body, "isHubHost() not found")
+        self.assertIn("Qt::CaseInsensitive", body.group(1))
+        self.assertIn("trimmed()", body.group(1))
+
+    def test_the_console_test_covers_the_current_hub_spelling(self):
+        cpp = (ROOT / "tests" / "console" / "test_hub_host_playback_guard.cpp").read_text(encoding="utf-8")
+        for spelling in ("PC-Mini3", "pc-mini3", "PC-MINI3"):
+            self.assertIn(f'refuses(QStringLiteral("{spelling}"), noOverride())', cpp, spelling)
+
 
 class CopiesArePinnedToTheFileTests(unittest.TestCase):
     """The app and the launchers cannot read the JSON at run time, so each carries a copy; a copy that drifts fails here."""
@@ -2653,15 +4004,14 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
     def test_cpp_header_constants_equal_the_file(self):
         cfg = _config()
         text = GUARD_HEADER.read_text(encoding="utf-8")
-        hosts_block = re.search(r"kHubHosts\[\]\s*=\s*\{(.*?)\}", text, re.DOTALL)
-        self.assertIsNotNone(hosts_block, "kHubHosts[] not found")
+        hosts_block = _only_match(r"kHubHosts\[\]\s*=\s*\{(.*?)\}", text, re.DOTALL, "kHubHosts[] in the header")  # r13 A5 sibling
+        # r11 (adversary pass 23 advisory A2 sibling): every member is a string literal, so none hides from the extraction below.
+        self.assertRegex(hosts_block.group(1), r'\A\s*"[^"]+"(?:\s*,\s*"[^"]+")*\s*,?\s*\Z', "kHubHosts[] holds a non-literal member")
         self.assertEqual(cfg["hubHosts"], re.findall(r'"([^"]+)"', hosts_block.group(1)))
         for const, key in (("kRefusalToken", "refusalToken"), ("kOverrideEnv", "ciFixtureOverrideEnv"), ("kOverrideValue", "ciFixtureOverrideValue")):
-            found = re.search(const + r'\s*=\s*"([^"]+)"', text)
-            self.assertIsNotNone(found, const)
+            found = _only_match(const + r'\s*=\s*"([^"]+)"', text, 0, const)
             self.assertEqual(cfg[key], found.group(1), const)
-        code = re.search(r"kRefusalExitCode\s*=\s*(\d+)", text)
-        self.assertIsNotNone(code)
+        code = _only_match(r"kRefusalExitCode\s*=\s*(\d+)", text, 0, "kRefusalExitCode")
         self.assertEqual(cfg["refusalExitCode"], int(code.group(1)))
 
     def test_every_launcher_guard_equals_the_file(self):
@@ -2670,15 +4020,22 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
             with self.subTest(launcher=name):
                 text = (PROFILING / name).read_text(encoding="utf-8")
                 self.assertIn(GUARD_MARKER, text, f"{name} lost its hub-host guard")
-                hosts = re.search(r"\$hubHostsNoLocalPlayback\s*=\s*@\((.*?)\)", text)
-                self.assertIsNotNone(hosts, name)
-                self.assertEqual(cfg["hubHosts"], re.findall(r"'([^']+)'", hosts.group(1)), name)
-                self.assertIn(f"$env:{cfg['ciFixtureOverrideEnv']} -cne '{cfg['ciFixtureOverrideValue']}'", text, name)
+                # r16 (adversary A1 on ddc06d7f/7c7be986): the hosts are literals inside the ONE guard condition line (r13 A5: exactly one),
+                # each compared ordinally, joined by -or, and the whole line has exactly this shape (r11 A2: no non-literal member).
+                line = _only_match(LAUNCHER_GUARD_IF_START, text, 0, f"{name} guard condition").group(0).rstrip("\r")
+                compare = LAUNCHER_HOST_COMPARE.replace("('([^']+)'", "('[^']+'")
+                self.assertRegex(line, rf"\Aif \(\({compare}(?: -or {compare})*\) -and -not \[string\]::Equals\(\$env:"
+                                       rf"{cfg['ciFixtureOverrideEnv']}, '{cfg['ciFixtureOverrideValue']}', \[StringComparison\]::Ordinal\)\) \{{\Z",
+                                 f"{name}: the guard condition changed shape")
+                self.assertEqual(cfg["hubHosts"], re.findall(LAUNCHER_HOST_COMPARE, line), name)
+                # r5 (sol r4): the override compare is ordinal and untrimmed (a linguistic -cne let a soft hyphen through).
+                self.assertIn(f"-not [string]::Equals($env:{cfg['ciFixtureOverrideEnv']}, '{cfg['ciFixtureOverrideValue']}', "
+                              "[StringComparison]::Ordinal)", text, name)
                 self.assertRegex(text, rf"exit {cfg['refusalExitCode']}\b", name)
                 self.assertIn(cfg["refusalToken"], text, name)
 
     def test_all_three_layers_compare_the_override_exactly_and_untrimmed(self):
-        # The launchers compare -cne with no Trim (pinned above); the header and the lint must open on the same set.
+        # The launchers compare ordinally with no Trim (pinned above); the header and the lint must open on the same set.
         header = GUARD_HEADER.read_text(encoding="utf-8")
         body = re.search(r"inline bool overrideActive\([^)]*\)\s*\{(.*?)\}", header, re.DOTALL)
         self.assertIsNotNone(body, "overrideActive() not found")
@@ -3987,6 +5344,45 @@ class PromptLintTests(unittest.TestCase):
             json.loads(done.stdout.strip()),
         )
 
+    def test_red_a_prompt_naming_the_current_hub_as_the_place_to_play_is_refused(self):
+        # adversary A1/A2 on 76728e64: "on PC-Mini3" must read like "on Virtual-Ten" -- a local-host marker, in any case.
+        for text in ("Run playback on PC-Mini3.", "Run playback on pc-mini3.", "Run the arms on PC-MINI3 with the clip.",
+                     "Run playback on Virtual-Ten."):
+            with self.subTest(text=text):
+                self.assertTrue(self._findings(text), text)
+        for text in ("Run playback on Bachelor.", "Run playback on Ultra-Magnus.", "Run playback on PC-Mini2."):
+            with self.subTest(text=text):
+                self.assertEqual([], self._findings(text), text)
+
+    def test_hub_host_decision_for_the_current_hub_pc_mini3(self):
+        # HUB-HOSTS-ADD-PC-MINI3-1: PC-MINI3's COMPUTERNAME is spelled 'PC-Mini3'; Windows computer names are case-insensitive.
+        probe = self.tmp / "host-mini3.ps1"
+        _write_probe(
+            probe,
+            ". " + _psq(LINT_PS1) + "\n"
+            "$o = [ordered]@{}\n"
+            "$o.mixed = Test-HubHost -ComputerName 'PC-Mini3'\n"
+            "$o.upper = Test-HubHost -ComputerName 'PC-MINI3'\n"
+            "$o.lower = Test-HubHost -ComputerName 'pc-mini3'\n"
+            "$o.padded = Test-HubHost -ComputerName ' PC-Mini3 '\n"
+            "$o.sibling = Test-HubHost -ComputerName 'PC-Mini2'\n"
+            "$o.partial = Test-HubHost -ComputerName 'PC-Mini3-2'\n"
+            "$o.virtualTen = Test-HubHost -ComputerName 'Virtual-Ten'\n"
+            "$o.bachelor = Test-HubHost -ComputerName 'Bachelor'\n"
+            "$o.um = Test-HubHost -ComputerName 'Ultra-Magnus'\n"
+            "$env:MLVAPP_HUB_PLAYBACK_CI_FIXTURE = 'CI_FIXTURE_ONLY'\n"
+            "$o.override = Test-HubHost -ComputerName 'PC-Mini3'\n"
+            "$o | ConvertTo-Json -Compress\n",
+        )
+        env = {k: v for k, v in os.environ.items() if k != "MLVAPP_HUB_PLAYBACK_CI_FIXTURE"}
+        done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe)], capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertEqual(
+            {"mixed": True, "upper": True, "lower": True, "padded": True, "sibling": False, "partial": False, "virtualTen": True,
+             "bachelor": False, "um": False, "override": False},
+            json.loads(done.stdout.strip()),
+        )
+
 
 @requires_pwsh
 class CompileStepAndReadMentionTests(unittest.TestCase):
@@ -4858,6 +6254,12 @@ class LintDifferentialPinTests(unittest.TestCase):
          "NA2-RULE4-SENTENCE-SPLIT-AND-CODESPAN-APP-1 (CoS review 6231429063 soft notes on #465, amend (a) of the r10 keys; listed in the PR "
          "body): refuse-only tightenings that d2f3cd05, the pin 2f8d1a97 and master all pass. An orphan mode flag reaches the app call of the "
          "adjacent sentence, and the app and script tokens close with a backtick (a markdown code span)."),
+        ("hub-hosts-add-pc-mini3-host-name",
+         lambda text, f: f.get("tpl") == "list-member" and f.get("R") is True and "pc-mini3" in text.lower(),
+         "HUB-HOSTS-ADD-PC-MINI3-1 (adversary A2 on 76728e64, listed in the PR body): PC-MINI3, the hub host since 2026-11-14, joins "
+         "hub-hosts.json, so the lint's HostNames gains 'pc-mini3' (and $hostMarker 'on pc-mini3'), exactly as 'virtual-ten' is listed. "
+         "The new member's own defeater rows ('<launcher> -Backend cpu on Bachelor and pc-mini3.') name the local hub as a second locus "
+         "and refuse, like their 'virtual-ten' twins; d2f3cd05 had no such member and passed them. Refuse-only."),
     )
 
     # CI-LINTDIFF-PIN-HOSTED-COST-1 spawn ceiling: the most pwsh processes this class may start. Derivation, for the widest case (a baseline
@@ -6121,6 +7523,17 @@ class InvokeLaneRefusalTests(unittest.TestCase):
             self.assertIn("HUB_VM_LOCAL_PLAYBACK_REFUSED", out)
             self.assertFalse(run_dir.exists(), "the refusal must come before any run dir exists")
 
+    def test_red_the_current_hub_pc_mini3_with_the_incident_prompt_is_refused(self):
+        # HUB-HOSTS-ADD-PC-MINI3-1: PC-MINI3 (COMPUTERNAME 'PC-Mini3') is the hub host since 2026-11-14.
+        with tempfile.TemporaryDirectory(prefix="hubvm-lane-mini3-") as tmp:
+            run_dir = Path(tmp) / "run"
+            done = self._run("PC-Mini3", "Design.\n" + INCIDENT_LINE + "\n", run_dir)
+            self.assertNotEqual(0, done.returncode)
+            out = done.stdout + done.stderr
+            self.assertIn("local-playback-prompt-refused", out)
+            self.assertIn("HUB_VM_LOCAL_PLAYBACK_REFUSED", out)
+            self.assertFalse(run_dir.exists(), "the refusal must come before any run dir exists")
+
     def test_the_gate_sits_before_every_process_launch_and_run_dir_creation(self):
         text = INVOKE_LANE.read_text(encoding="utf-8")
         gate = text.index("local-playback-prompt-refused")
@@ -6142,7 +7555,10 @@ class LauncherGuardBlockTests(unittest.TestCase):
     @staticmethod
     def _guard_block(name: str) -> str:
         lines = (PROFILING / name).read_text(encoding="utf-8").splitlines()
-        start = next(i for i, ln in enumerate(lines) if ln.startswith("$hubHostsNoLocalPlayback"))
+        # r13 (adversary pass 25 A5 sibling): exactly one guard condition line, or which copy runs is ambiguous. r16: the guard starts at
+        # that line (the hosts are literals inside it; no list assignment precedes it).
+        start = _only_match(LAUNCHER_GUARD_IF_START, "\n".join(lines), 0, f"{name} guard start").group(0)
+        start = lines.index(start)
         end = next(i for i in range(start, len(lines)) if lines[i].strip() == "}")
         return "\n".join(lines[start : end + 1])
 
@@ -6171,14 +7587,479 @@ class LauncherGuardBlockTests(unittest.TestCase):
                 padded = " " + cfg["ciFixtureOverrideValue"] + " "
                 self.assertEqual(cfg["refusalExitCode"], self._run_block(name, "VIRTUAL-TEN", padded).returncode, "a padded value is not the override")
 
+    def test_red_r14_a_shadowing_function_cannot_open_a_launcher_guard(self):
+        # r14 fix iteration 2 (adversary A1 on 03ebd5d2, blocker): the guard piped the host list through an unqualified Where-Object,
+        # so a function of that name inherited from the caller emitted nothing, the count was 0 and the hub host ran. The guard calls
+        # no command: a function named like any pipeline cmdlet changes nothing. Control: the same shadows on a venue host still pass.
+        cfg = _config()
+        shadows = "".join(f"function {cmd} {{ }}\n" for cmd in ("Where-Object", "ForEach-Object", "Select-Object", "Measure-Object",
+                                                                   "Sort-Object", "Get-Variable", "Get-ChildItem", "Test-Path"))
+        for name in GUARDED_LAUNCHERS:
+            for host, refused in (("VIRTUAL-TEN", True), ("PC-Mini3", True), ("BACHELOR", False)):
+                with self.subTest(launcher=name, host=host), tempfile.TemporaryDirectory(prefix="hubvm-shadow-") as tmp:
+                    probe = Path(tmp) / "guard.ps1"
+                    probe.write_text(shadows + self._guard_block(name) + "\nWrite-Output 'GUARD-PASSED'\n", encoding="ascii")
+                    env = dict(os.environ, COMPUTERNAME=host)
+                    env.pop(cfg["ciFixtureOverrideEnv"], None)
+                    done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe)],
+                                          capture_output=True, text=True, timeout=120, env=env)
+                    out = done.stdout + done.stderr
+                    if refused:
+                        self.assertEqual(cfg["refusalExitCode"], done.returncode, out)
+                        self.assertNotIn("GUARD-PASSED", out)
+                    else:
+                        self.assertEqual(0, done.returncode, out)
+                        self.assertIn("GUARD-PASSED", done.stdout)
+
+    def test_red_r15_constrained_language_cannot_open_a_launcher_guard(self):
+        # r15 (adversary A1 on f15d3bbb, major, introduced): the r14 guard cast a script block to [Predicate[string]]. Under
+        # ConstrainedLanguage that cast is refused (ConversionSupportedOnlyToCoreTypes), the whole if statement is skipped with
+        # ErrorActionPreference=Continue, and the hub host ran. The guard uses core types only ([string]::Equals on literal hosts since
+        # r16), so it refuses the hub host in ConstrainedLanguage on both runtimes. Control: a venue host still passes in the same mode.
+        # The refusal line itself ([Console]::Error.WriteLine) is master's text and is refused in this mode too, so this row pins the
+        # exit code and that nothing after the guard runs, not the printed token.
+        cfg = _config()
+        clm = "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'\n$ErrorActionPreference = 'Continue'\n"
+        runtimes = [("pwsh", PWSH)]
+        ps51 = shutil.which("powershell.exe") or shutil.which("powershell")
+        if ps51 and sys.platform == "win32":
+            runtimes.append(("powershell.exe", ps51))
+        for label, exe in runtimes:
+            for name in GUARDED_LAUNCHERS:
+                for host, refused in (("VIRTUAL-TEN", True), ("PC-Mini3", True), ("BACHELOR", False)):
+                    with self.subTest(runtime=label, launcher=name, host=host), tempfile.TemporaryDirectory(prefix="hubvm-clm-") as tmp:
+                        probe = Path(tmp) / "guard.ps1"
+                        probe.write_text(clm + self._guard_block(name) + "\nWrite-Output ('GUARD-PASSED ' + $ExecutionContext.SessionState.LanguageMode)\n",
+                                         encoding="ascii")
+                        env = dict(os.environ, COMPUTERNAME=host)
+                        env.pop(cfg["ciFixtureOverrideEnv"], None)
+                        done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                                              capture_output=True, text=True, timeout=120, env=env)
+                        out = done.stdout + done.stderr
+                        self.assertNotIn("Predicate", out, "the guard must not need a non-core type")
+                        if refused:
+                            self.assertEqual(cfg["refusalExitCode"], done.returncode, out)
+                            self.assertNotIn("GUARD-PASSED", out)
+                        else:
+                            self.assertEqual(0, done.returncode, out)
+                            self.assertIn("GUARD-PASSED ConstrainedLanguage", done.stdout, "the control must run in ConstrainedLanguage")
+
+    def test_red_r15_caller_scope_state_cannot_open_a_launcher_guard(self):
+        # r15 fix iteration 1 (adversary A1 on 4c666fa4, major, introduced): the first r15 guard assigned a foreach loop variable, so a
+        # caller that preset that name ReadOnly (AllScope) made the assignment fail, the if was skipped and the hub host ran. The guard
+        # now assigns no variable of its own and reads no member of the result (r16: one ordinal compare per literal hub host, joined
+        # by -or; no list variable, pipeline or script block at all). Rows: the preset loop variable, a preset $_, and ETS
+        # script members named Where/ForEach/Count/Length on the array types, each in Full and ConstrainedLanguage on both runtimes.
+        # Control: a venue host passes under the same presets.
+        cfg = _config()
+        presets = {
+            "loop variable": "Set-Variable -Name hubHostNoLocalPlayback -Value BACHELOR -Option ReadOnly, AllScope\n",
+            "dollar underbar": "Set-Variable -Name _ -Value BACHELOR -Option ReadOnly, AllScope\n",
+            "ets members": "foreach ($t in 'System.Object[]', 'System.String[]', 'System.Array', 'System.Object') { "
+                           "foreach ($m in 'Where', 'ForEach') { Update-TypeData -TypeName $t -MemberType ScriptMethod -MemberName $m -Value { , @() } -Force }; "
+                           "foreach ($p in 'Count', 'Length') { Update-TypeData -TypeName $t -MemberType ScriptProperty -MemberName $p -Value { 0 } -Force } }\n",
+        }
+        runtimes = [("pwsh", PWSH)]
+        ps51 = shutil.which("powershell.exe") or shutil.which("powershell")
+        if ps51 and sys.platform == "win32":
+            runtimes.append(("powershell.exe", ps51))
+        for label, exe in runtimes:
+            for name in GUARDED_LAUNCHERS:
+                for preset, text in presets.items():
+                    for mode in ("FullLanguage", "ConstrainedLanguage"):
+                        for host, refused in (("VIRTUAL-TEN", True), ("PC-Mini3", True), ("BACHELOR", False)):
+                            with self.subTest(runtime=label, launcher=name, preset=preset, mode=mode, host=host), \
+                                    tempfile.TemporaryDirectory(prefix="hubvm-preset-") as tmp:
+                                probe = Path(tmp) / "guard.ps1"
+                                probe.write_text("$ErrorActionPreference = 'Continue'\n" + text
+                                                 + f"$ExecutionContext.SessionState.LanguageMode = '{mode}'\n"
+                                                 + self._guard_block(name) + "\nWrite-Output 'GUARD-PASSED'\n", encoding="ascii")
+                                env = dict(os.environ, COMPUTERNAME=host)
+                                env.pop(cfg["ciFixtureOverrideEnv"], None)
+                                done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                                                      capture_output=True, text=True, timeout=120, env=env)
+                                out = done.stdout + done.stderr
+                                if refused:
+                                    self.assertEqual(cfg["refusalExitCode"], done.returncode, out)
+                                    self.assertNotIn("GUARD-PASSED", out)
+                                else:
+                                    self.assertEqual(0, done.returncode, out)
+                                    self.assertIn("GUARD-PASSED", done.stdout)
+
+    def test_red_r16_a_caller_preset_host_list_cannot_open_a_launcher_guard(self):
+        # r16 (adversary A1 on ddc06d7f and 7c7be986, major, introduced): the guard assigned the host list to a variable and then read it,
+        # so a caller that dot-sourced a launcher after presetting that name (typed [string], so the two-host array joined into one
+        # string; a ValidateSet holding a venue; ReadOnly with a venue value) decided which hosts the guard compared, and the hub host ran.
+        # The guard now names each hub host as a literal inside the condition and reads no variable but $env:, so no preset reaches it.
+        # Rows: each preset in Full and ConstrainedLanguage on both runtimes. Control: a venue host (BACHELOR, never the preset's own
+        # value ULTRA-MAGNUS, which the old guard compared and so refused) passes under the same presets.
+        cfg = _config()
+        presets = {
+            "typed string": "[string]$hubHostsNoLocalPlayback = ''\n",
+            "validate set": "[ValidateSet('ULTRA-MAGNUS')]$hubHostsNoLocalPlayback = 'ULTRA-MAGNUS'\n",
+            "read-only": "Set-Variable -Name hubHostsNoLocalPlayback -Value ULTRA-MAGNUS -Option ReadOnly, AllScope\n",
+        }
+        runtimes = [("pwsh", PWSH)]
+        ps51 = shutil.which("powershell.exe") or shutil.which("powershell")
+        if ps51 and sys.platform == "win32":
+            runtimes.append(("powershell.exe", ps51))
+        for label, exe in runtimes:
+            for name in GUARDED_LAUNCHERS:
+                for preset, text in presets.items():
+                    for mode in ("FullLanguage", "ConstrainedLanguage"):
+                        for host, refused in (("VIRTUAL-TEN", True), ("PC-Mini3", True), ("BACHELOR", False)):
+                            with self.subTest(runtime=label, launcher=name, preset=preset, mode=mode, host=host), \
+                                    tempfile.TemporaryDirectory(prefix="hubvm-list-preset-") as tmp:
+                                probe = Path(tmp) / "guard.ps1"
+                                probe.write_text("$ErrorActionPreference = 'Continue'\n" + text
+                                                 + f"$ExecutionContext.SessionState.LanguageMode = '{mode}'\n"
+                                                 + self._guard_block(name) + "\nWrite-Output 'GUARD-PASSED'\n", encoding="ascii")
+                                env = dict(os.environ, COMPUTERNAME=host)
+                                env.pop(cfg["ciFixtureOverrideEnv"], None)
+                                done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                                                      capture_output=True, text=True, timeout=120, env=env)
+                                out = done.stdout + done.stderr
+                                if refused:
+                                    self.assertEqual(cfg["refusalExitCode"], done.returncode, out)
+                                    self.assertNotIn("GUARD-PASSED", out)
+                                else:
+                                    self.assertEqual(0, done.returncode, out)
+                                    self.assertIn("GUARD-PASSED", done.stdout)
+
+    def test_red_r16_an_ets_member_on_string_cannot_open_a_launcher_guard(self):
+        # r16 fix iteration 1 (adversary A1 on 38fdfaa7, major): the guard trimmed COMPUTERNAME with .Trim(), and an ETS ScriptMethod
+        # named Trim on System.String (Update-TypeData in the caller's session) wins over the .NET method, so it returned a venue name,
+        # no host compare matched and the hub host ran. The guard trims with the -replace operator and calls no member at all. Rows:
+        # ETS Trim/TrimStart/TrimEnd/ToUpperInvariant on System.String (an ETS ToString or Equals on String wedges the runtime itself),
+        # Full and ConstrainedLanguage, both runtimes. Control: BACHELOR passes.
+        cfg = _config()
+        ets = "".join(f"Update-TypeData -TypeName System.String -MemberType ScriptMethod -MemberName {m} -Value {{ 'BACHELOR' }} -Force\n"
+                      for m in ("Trim", "TrimStart", "TrimEnd", "ToUpperInvariant"))
+        runtimes = [("pwsh", PWSH)]
+        ps51 = shutil.which("powershell.exe") or shutil.which("powershell")
+        if ps51 and sys.platform == "win32":
+            runtimes.append(("powershell.exe", ps51))
+        for label, exe in runtimes:
+            for name in GUARDED_LAUNCHERS:
+                for mode in ("FullLanguage", "ConstrainedLanguage"):
+                    for host, refused in (("VIRTUAL-TEN", True), (" PC-Mini3 ", True), ("BACHELOR", False)):
+                        with self.subTest(runtime=label, launcher=name, mode=mode, host=host), \
+                                tempfile.TemporaryDirectory(prefix="hubvm-ets-") as tmp:
+                            probe = Path(tmp) / "guard.ps1"
+                            probe.write_text("$ErrorActionPreference = 'Continue'\n" + ets
+                                             + f"$ExecutionContext.SessionState.LanguageMode = '{mode}'\n"
+                                             + self._guard_block(name) + "\nWrite-Output 'GUARD-PASSED'\n", encoding="ascii")
+                            env = dict(os.environ, COMPUTERNAME=host)
+                            env.pop(cfg["ciFixtureOverrideEnv"], None)
+                            done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                                                  capture_output=True, text=True, timeout=120, env=env)
+                            out = done.stdout + done.stderr
+                            if refused:
+                                self.assertEqual(cfg["refusalExitCode"], done.returncode, out)
+                                self.assertNotIn("GUARD-PASSED", out)
+                            else:
+                                self.assertEqual(0, done.returncode, out)
+                                self.assertIn("GUARD-PASSED", done.stdout)
+
+    def test_red_r16_the_guard_condition_calls_no_member(self):
+        # r16 fix iteration 1 (adversary A1 on 38fdfaa7): an instance member an ETS extension could shadow decides nothing. Only static
+        # members of core types (`[string]::Equals`, `[StringComparison]::...`) appear in the condition.
+        for name in GUARDED_LAUNCHERS:
+            with self.subTest(launcher=name):
+                cond = re.sub(r"'[^']*'", "''", HubHostOrdinalIdentityTests._guard_condition(name))
+                self.assertNotRegex(cond, r"(?<!:)\.\s*[A-Za-z_]", f"{name}: the guard condition calls an instance member")
+
+    def test_red_r16_the_guard_reads_only_environment_variables_and_invokes_nothing(self):
+        # r16 (the A1 class, plus fast-suites on 7c7be986): every variable the guard block reads is an $env: name (a caller can preset any
+        # other one), and it holds no invocation operator, pipeline or command. A `&` site also breaks the attr-CUDA closure census of
+        # every generator older than its exclusion entry (test_dual_venue_evidence GeneratorByteIdentityAndVariantTests and
+        # LookReceiptGeneratorTests run the baseline generator over this head's run-release-gui-smoke.ps1).
+        for name in GUARDED_LAUNCHERS:
+            with self.subTest(launcher=name):
+                block = self._guard_block(name)
+                names = re.findall(r"\$(?:\{([^}]*)\}|([A-Za-z_][\w:]*))", block)
+                read = sorted({(a or b) for a, b in names})
+                self.assertEqual([], [v for v in read if not v.lower().startswith("env:")], f"{name}: the guard reads a non-$env: variable")
+                code = re.sub(r"'[^']*'|\"[^\"]*\"", "''", block)
+                self.assertNotRegex(code, r"&|\|", f"{name}: the guard holds an invocation operator or a pipeline")
+                self.assertNotRegex(code, r"(?m)(?:^|[\s(;])\.\s*[{$'\"(\w]", f"{name}: the guard dot-sources something")
+                self.assertNotRegex(code, r"=(?!=)", f"{name}: the guard assigns something")
+
+    def test_each_launcher_guard_refuses_every_listed_hub_host_in_any_case(self):
+        # HUB-HOSTS-ADD-PC-MINI3-1: the current hub's COMPUTERNAME is 'PC-Mini3'; every host in the json, in every spelling, is refused.
+        cfg = _config()
+        self.assertIn("PC-MINI3", cfg["hubHosts"])
+        spellings = {"PC-Mini3"}
+        for host in cfg["hubHosts"]:
+            spellings |= {host, host.lower(), host.title()}
+        for name in GUARDED_LAUNCHERS:
+            for spelling in sorted(spellings):
+                with self.subTest(launcher=name, host=spelling):
+                    done = self._run_block(name, spelling, None)
+                    out = done.stdout + done.stderr
+                    self.assertEqual(cfg["refusalExitCode"], done.returncode, out)
+                    self.assertIn(cfg["refusalToken"], out)
+                    self.assertNotIn("GUARD-PASSED", out)
+
     def test_each_launcher_guard_lets_a_venue_and_the_fixture_override_through(self):
         cfg = _config()
         for name in GUARDED_LAUNCHERS:
             with self.subTest(launcher=name):
-                for host, override in (("BACHELOR", None), ("ULTRA-MAGNUS", None), ("VIRTUAL-TEN", cfg["ciFixtureOverrideValue"])):
+                for host, override in (("BACHELOR", None), ("ULTRA-MAGNUS", None), ("Bachelor", None), ("Ultra-Magnus", None),
+                                       ("VIRTUAL-TEN", cfg["ciFixtureOverrideValue"]), ("PC-Mini3", cfg["ciFixtureOverrideValue"])):
                     done = self._run_block(name, host, override)
                     self.assertEqual(0, done.returncode, f"{host}/{override}: {done.stdout}{done.stderr}")
                     self.assertIn("GUARD-PASSED", done.stdout)
+
+
+def _oracle_hub_refuses(name: str, override: str | None, hosts: list[str], value: str) -> bool:
+    """The exact rule (r5, sol r4 B1): the override is set only by the exact value (ordinal, untrimmed), and a host is a hub host only
+    when its trimmed name equals a listed name as a WHOLE, ignoring ASCII case only. The listed names are ASCII, so a name holding any
+    non-ASCII character is never a hub host, however a runtime's linguistic table weighs that character."""
+    if override == value:
+        return False
+    n = name.strip()
+    return n.isascii() and n.upper() in {h.upper() for h in hosts}
+
+
+@requires_pwsh
+class HubHostOrdinalIdentityTests(unittest.TestCase):
+    """HUB-HOSTS-ADD-PC-MINI3-1 r5 (sol r4 B1 on 71c55907, HOST-GUARD-ORDINAL-IDENTITY). Windows PowerShell 5.1 compared the host name
+    linguistically (-contains after ToUpperInvariant in the seven launcher guards, -ieq in Test-HubHost): its .NET Framework table gives
+    no weight to a letter newer than Unicode 8, so 'PC-MINI3'+U+0860 and U+1C90+'PC-MINI3' WERE the hub there (exit 17), and pwsh said
+    another host. The same linguistic compare let 'CI_FIXTURE_ONLY'+U+00AD pass as the override on both runtimes (sol r4 hardening
+    HUB-FIXTURE-ORDINAL-OVERRIDE, same line, same defect class). Every guard copy runs in ONE process per runtime here, over the
+    verdict-table names and a seeded generated set, against the exact oracle _oracle_hub_refuses. r10 (G5 scope restore): Test-HubHost
+    in the prompt lint keeps master's text in this PR; its ordinal form is HUB-HOSTS-LINT-FAIL-CLOSED-1's."""
+
+    VERDICT_ROWS = (
+        ("PC-MINI3" + "ࡠ", None),
+        ("Ა" + "PC-MINI3", None),
+        ("PC-Mini3", None),
+        ("PC-MINI3-2", None),
+    )
+
+    @staticmethod
+    def _guard_condition(name: str) -> str:
+        lines = (PROFILING / name).read_text(encoding="utf-8").splitlines()
+        # r13 (adversary pass 25 A5 sibling): exactly one guard condition line, or which copy runs is ambiguous. r16: the hosts are
+        # literals inside it, so the condition alone is the whole guard decision.
+        start = _only_match(LAUNCHER_GUARD_IF_START, "\n".join(lines), 0, f"{name} guard start").group(0)
+        cond = re.fullmatch(r"if \((.*)\) \{", start)
+        if cond is None:
+            raise AssertionError(f"{name}: the guard if-line changed shape: {start!r}")
+        return cond.group(1)
+
+    @classmethod
+    def _cases(cls) -> list[tuple[str, str | None]]:
+        cfg = _config()
+        hosts, value = cfg["hubHosts"], cfg["ciFixtureOverrideValue"]
+        rng = random.Random(20261202 + 5)
+        cases: list[tuple[str, str | None]] = list(cls.VERDICT_ROWS)
+        # Named shapes: the reported letters on the other side, a soft hyphen and joiners, letters a fold table could map onto ASCII
+        # (dotless i, long s, Kelvin sign, dotted capital I), case, padding, longer names, and the override's exact and near values.
+        for h in hosts:
+            cases += [(h, None), (h.lower(), None), (h.title(), None), (" " + h + " ", None), (h + "-2", None), ("X" + h, None),
+                      (h + "Ა", None), ("ࡠ" + h, None), (h + "­", None), (h[:2] + "‍" + h[2:], None),
+                      (h[:2] + "‌" + h[2:], None), (h.replace("I", "ı", 1), None), (h.replace("I", "İ", 1), None),
+                      (h.lower().replace("i", "ı", 1), None), (h.replace("T", "K", 1), None), (h.lower() + "ſ", None),
+                      (h, value), (h, value + "­"), (h, value + "ࡠ"), (h, "Ა" + value), (h, " " + value), (h, value + " "),
+                      (h, value.lower()), (h, "1")]
+        pool = [c for c in range(0x80, 0x10000) if not 0xD800 <= c <= 0xDFFF and c not in (0xFFFE, 0xFFFF, 0x180E)
+                and unicodedata.category(chr(c)) not in ("Cc", "Zs", "Zl", "Zp")]
+        for i in range(240):
+            h = hosts[i % len(hosts)]
+            ch = chr(rng.choice(pool))
+            at = rng.randrange(len(h) + 1)
+            flipped = "".join(c.lower() if rng.random() < 0.5 else c for c in h)
+            shape = i % 6
+            if shape == 0:
+                cases.append((ch + flipped, None))
+            elif shape == 1:
+                cases.append((flipped + ch, None))
+            elif shape == 2:
+                cases.append((flipped[:at] + ch + flipped[at:], None))
+            elif shape == 3:
+                at = min(at, len(h) - 1)
+                cases.append((flipped[:at] + ch + flipped[at + 1:], None))
+            elif shape == 4:
+                cases.append((flipped, value[:at % len(value)] + ch + value[at % len(value):]))
+            else:
+                cases.append((flipped, None))
+        return cases
+
+    def _verdicts(self, exe: str, cases: list[tuple[str, str | None]]) -> dict[str, list[int]]:
+        cfg = _config()
+        env_name = cfg["ciFixtureOverrideEnv"]
+        with tempfile.TemporaryDirectory(prefix="hubvm-ordinal-") as tmp:
+            corpus = Path(tmp) / "cases.json"
+            corpus.write_text(json.dumps([{"n": n, "o": o} for n, o in cases]), encoding="ascii")
+            # r10 (G5 scope restore): the seven launcher guards only. Test-HubHost in the prompt lint keeps master's compare in this PR;
+            # its ordinal form moved to HUB-HOSTS-LINT-FAIL-CLOSED-1 with the rest of the lint hardening.
+            body = []
+            labels = []
+            for k, launcher in enumerate(GUARDED_LAUNCHERS):
+                cond = self._guard_condition(launcher)
+                body.append(f"function GuardProbe{k} {{ [bool]({cond}) }}")
+                labels.append((f"GuardProbe{k}", launcher))
+            # No @( ) around the pipeline: Windows PowerShell 5.1's ConvertFrom-Json writes the whole array as ONE object, and @( ) would
+            # wrap it into a one-element array; assigning it and enumerating the variable walks the elements on both runtimes.
+            body.append("$cases = Get-Content -LiteralPath " + _psq(corpus) + " -Raw -Encoding UTF8 | ConvertFrom-Json")
+            body.append("$i = 0")
+            body.append("foreach ($c in $cases) {")
+            body.append(f"    if ($null -eq $c.o) {{ Remove-Item -LiteralPath Env:\\{env_name} -ErrorAction SilentlyContinue }} "
+                        f"else {{ [Environment]::SetEnvironmentVariable('{env_name}', [string]$c.o) }}")
+            body.append("    $env:COMPUTERNAME = [string]$c.n")
+            for fn, _ in labels:
+                body.append(f"    'V {fn} ' + $i + ' ' + [int](& {fn})")
+            body.append("    $i++")
+            body.append("}")
+            probe = Path(tmp) / "probe.ps1"
+            _write_probe(probe, "\n".join(body) + "\n")
+            env = dict(os.environ)
+            env.pop(env_name, None)
+            done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                                  capture_output=True, text=True, timeout=LINT_PROBE_BOUND_SEC, env=env)
+        out: dict[str, list[int]] = {launcher: [-1] * len(cases) for _, launcher in labels}
+        names = dict(labels)
+        # r14 (adversary pass 25 advisory A14): the probe's own number indexed the slots, so 'V GuardProbe0 -1 0' filled the last slot by
+        # negative indexing. A record is exactly 'V <listed guard> <unsigned index in range> <0|1>', each slot is filled once, and every
+        # other non-empty stdout line fails the collector.
+        bad: list[str] = []
+        # r14 fix iteration 2 (adversary advisory A9 on 03ebd5d2): records end at LF only, and an index has at most 9 digits.
+        for ln in _physical_lines(done.stdout):
+            if not ln.strip():
+                continue
+            m = re.fullmatch(r"V (GuardProbe\d{1,3}) (0|[1-9][0-9]{0,8}) ([01])", ln)
+            if m is None or m.group(1) not in names or int(m.group(2)) >= len(cases) or out[names[m.group(1)]][int(m.group(2))] != -1:
+                bad.append(ln)
+                continue
+            out[names[m.group(1)]][int(m.group(2))] = int(m.group(3))
+        self.assertEqual([], bad[:20], f"{exe}: {len(bad)} malformed, unlisted, out-of-range or repeated probe record(s)")
+        self.assertEqual("", done.stderr, f"{exe}: the probe wrote to stderr rc={done.returncode}")
+        missing = [k for k, v in out.items() if -1 in v]
+        self.assertEqual([], missing, f"{exe}: probe incomplete rc={done.returncode} stderr={done.stderr[-2000:]}")
+        # r11 (adversary pass 22 advisory A9): every record arriving is not enough; the probe must also have exited 0.
+        self.assertEqual(0, done.returncode, f"{exe}: probe failed rc={done.returncode} stderr={done.stderr[-2000:]}")
+        return out
+
+    def _runtimes(self) -> list[tuple[str, str]]:
+        runtimes = [("pwsh", PWSH)]
+        ps51 = shutil.which("powershell.exe") or shutil.which("powershell")
+        if ps51 and sys.platform == "win32":
+            runtimes.append(("powershell.exe", ps51))
+        return runtimes
+
+    def test_red_r5_the_verdict_table_names_are_decided_by_whole_name_on_both_runtimes(self):
+        cfg = _config()
+        cases = list(self.VERDICT_ROWS)
+        expect = [0, 0, 1, 0]
+        self.assertEqual(expect, [int(_oracle_hub_refuses(n, o, cfg["hubHosts"], cfg["ciFixtureOverrideValue"])) for n, o in cases])
+        runtimes = self._runtimes()
+        if sys.platform == "win32":
+            self.assertEqual(2, len(runtimes), "Windows PowerShell 5.1 must run this row on Windows (the defect was 5.1-only)")
+        for label, exe in runtimes:
+            for guard, got in self._verdicts(exe, cases).items():
+                with self.subTest(runtime=label, guard=guard):
+                    self.assertEqual(expect, got, f"{label} {guard}: 'PC-MINI3'+U+0860, U+1C90+'PC-MINI3', 'PC-Mini3', 'PC-MINI3-2'")
+
+    def test_red_r5_every_guard_copy_matches_the_exact_oracle_on_both_runtimes(self):
+        # FIX-ROUND-CLASS-SWEEP item 4: a differential test over generated names and overrides against the exact oracle.
+        cfg = _config()
+        cases = self._cases()
+        expect = [int(_oracle_hub_refuses(n, o, cfg["hubHosts"], cfg["ciFixtureOverrideValue"])) for n, o in cases]
+        self.assertGreater(sum(expect), 20, "the generated set must hold hub names too, not only other hosts")
+        self.assertGreater(len(expect) - sum(expect), 150, "the generated set must hold many longer and marked names")
+        results = {}
+        for label, exe in self._runtimes():
+            results[label] = self._verdicts(exe, cases)
+            for guard, got in results[label].items():
+                with self.subTest(runtime=label, guard=guard):
+                    wrong = [(repr(n), repr(o), g, e) for (n, o), g, e in zip(cases, got, expect) if g != e]
+                    self.assertEqual([], wrong[:20], f"{label} {guard}: {len(wrong)} of {len(cases)} disagree (name, override, got, oracle)")
+        if "powershell.exe" in results:
+            self.assertEqual(results["pwsh"], results["powershell.exe"], "powershell.exe and pwsh disagree")
+
+    def test_red_r11_a_failed_probe_fails_the_verdict_collector(self):
+        # r11 (adversary pass 22 advisory A9 on d331cd1d): the collector checked only that every verdict record arrived, so a probe that
+        # printed them all and then exited 17 still validated. A non-zero probe exit fails the collector; exit 0 with the same records
+        # is collected (control).
+        cases = list(self.VERDICT_ROWS)
+        vector = [i % 2 for i in range(len(cases))]
+        stdout = "".join(f"V GuardProbe{k} {i} {v}\n" for k in range(len(GUARDED_LAUNCHERS)) for i, v in enumerate(vector))
+        failed = subprocess.CompletedProcess(args=[], returncode=17, stdout=stdout, stderr="synthetic failure after last verdict")
+        with mock.patch.object(subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(AssertionError, "rc=17"):
+                self._verdicts(PWSH, cases)
+        ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr="")
+        with mock.patch.object(subprocess, "run", return_value=ok):
+            self.assertEqual({launcher: vector for launcher in GUARDED_LAUNCHERS}, self._verdicts(PWSH, cases))
+
+    def test_red_r14_a_malformed_probe_record_fails_the_verdict_collector(self):
+        # r14 (adversary pass 25 advisory A14 on bfe4b98a): the collector indexed its slots with the probe's own number, so
+        # 'V GuardProbe0 -1 0' filled the LAST slot through Python's negative indexing and a complete-looking vector validated. Every
+        # record must name one listed guard, one case index in range, once, with a 0/1 verdict; a stray line or stderr on exit 0 fails.
+        # Generated rows: every guard x every malformation, each against the same clean vector (control: the clean vector is collected).
+        cases = list(self.VERDICT_ROWS)
+        last = len(cases) - 1
+        vector = [i % 2 for i in range(len(cases))]
+
+        def records(k_bad: int, swap: tuple[str, str] | None = None, extra: str = "") -> str:
+            lines = [f"V GuardProbe{k} {i} {v}" for k in range(len(GUARDED_LAUNCHERS)) for i, v in enumerate(vector)]
+            if swap is not None:
+                at = lines.index(swap[0].format(k=k_bad))
+                lines[at] = swap[1].format(k=k_bad)
+            return "\n".join(lines) + "\n" + extra.format(k=k_bad)
+
+        malformed = {
+            "negative index": (records, (f"V GuardProbe{{k}} {last} {vector[last]}", f"V GuardProbe{{k}} -1 {vector[last]}"), ""),
+            "index past the end": (records, (f"V GuardProbe{{k}} {last} {vector[last]}", f"V GuardProbe{{k}} {last + 1} {vector[last]}"), ""),
+            "duplicate record": (records, None, f"V GuardProbe{{k}} 0 {vector[0]}\n"),
+            "conflicting duplicate": (records, None, f"V GuardProbe{{k}} 0 {1 - vector[0]}\n"),
+            "signed index": (records, (f"V GuardProbe{{k}} 0 {vector[0]}", f"V GuardProbe{{k}} +0 {vector[0]}"), ""),
+            "verdict not 0/1": (records, (f"V GuardProbe{{k}} 0 {vector[0]}", "V GuardProbe{k} 0 2"), ""),
+            "negative verdict": (records, (f"V GuardProbe{{k}} 0 {vector[0]}", "V GuardProbe{k} 0 -1"), ""),
+            "unlisted guard": (records, None, f"V GuardProbe{len(GUARDED_LAUNCHERS)} 0 0\n"),
+            "stray line": (records, None, "WARNING: synthetic nonterminating warning\n"),
+            # r14 fix iteration 2 (adversary advisory A9 on 03ebd5d2): an index too long for int() fails as a record, not a ValueError
+            "huge index": (records, (f"V GuardProbe{{k}} 0 {vector[0]}", "V GuardProbe{k} " + "9" * 4301 + f" {vector[0]}"), ""),
+        }
+        # A9: records separated by U+000B or U+2028 instead of LF are ONE line (str.splitlines invented the seven records).
+        for sep in ("\v", " ", "\f", "\x85"):
+            glued = subprocess.CompletedProcess(args=[], returncode=0, stderr="",
+                                                stdout=sep.join(f"V GuardProbe{k} {i} {v}" for k in range(len(GUARDED_LAUNCHERS))
+                                                                for i, v in enumerate(vector)) + sep)
+            with self.subTest(separator=repr(sep)), mock.patch.object(subprocess, "run", return_value=glued):
+                with self.assertRaisesRegex(AssertionError, "probe record"):
+                    self._verdicts(PWSH, cases)
+        for k in range(len(GUARDED_LAUNCHERS)):
+            for label, (build, swap, extra) in malformed.items():
+                with self.subTest(guard=k, malformation=label):
+                    bad = subprocess.CompletedProcess(args=[], returncode=0, stdout=build(k, swap, extra), stderr="")
+                    with mock.patch.object(subprocess, "run", return_value=bad):
+                        with self.assertRaisesRegex(AssertionError, "probe record"):
+                            self._verdicts(PWSH, cases)
+        # r14 fix iteration 1 (adversary advisory A4 on 2ec2c096): whitespace on stderr is output too; only an EMPTY stderr is quiet.
+        for err in ("synthetic nonterminating error", " \t\n", "\n", " "):
+            noisy = subprocess.CompletedProcess(args=[], returncode=0, stdout=records(0), stderr=err)
+            with self.subTest(stderr=err), mock.patch.object(subprocess, "run", return_value=noisy):
+                with self.assertRaisesRegex(AssertionError, "stderr"):
+                    self._verdicts(PWSH, cases)
+        ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=records(0), stderr="")
+        with mock.patch.object(subprocess, "run", return_value=ok):
+            self.assertEqual({launcher: vector for launcher in GUARDED_LAUNCHERS}, self._verdicts(PWSH, cases))
+
+
+    def test_host_identity_compares_are_ordinal_in_every_copy(self):
+        # Static pin: no linguistic operator decides host identity or the override in a launcher guard.
+        cfg = _config()
+        for launcher in GUARDED_LAUNCHERS:
+            with self.subTest(launcher=launcher):
+                cond = self._guard_condition(launcher)
+                self.assertIn("[StringComparison]::OrdinalIgnoreCase", cond)
+                self.assertIn(f"[string]::Equals($env:{cfg['ciFixtureOverrideEnv']}, '{cfg['ciFixtureOverrideValue']}', "
+                              "[StringComparison]::Ordinal)", cond)
+                self.assertNotRegex(cond, r"(?i)-(?:c|i)?(?:contains|in|eq|ne|like|match)\b|ToUpper|ToLower")
 
 
 class CollectCountsRuntimeLoadFaultTests(unittest.TestCase):
