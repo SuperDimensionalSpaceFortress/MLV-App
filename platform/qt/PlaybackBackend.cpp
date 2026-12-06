@@ -78,6 +78,9 @@ Probe observeCuda( bool runProbe )
         return probe;
     }
 
+    // r19 (adversary 6a14e44d:A6): this observation's probe is the re-observation a safe-start pin waits for (suppression is
+    // not live, checked above); the caller pins again from what it answers
+    if( runProbe ) llrpGpuPlaybackReconPinOff( 0 );
     const int waitMs = g_probeWaitMsForTesting.load() > 0 ? g_probeWaitMsForTesting.load() : kProbeWaitMs;
     const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( waitMs );
     const std::shared_ptr<ProbeRun> run = std::make_shared<ProbeRun>();
@@ -223,6 +226,9 @@ void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
     // before the first clip was loaded by the playback route and ran CUDA recon under that label. The absence is pinned in the
     // loader BEFORE any CUDA row goes on; only the session's next install check (the preset accepted again) lifts it.
     llrpGpuPlaybackReconPinDefaultAbsence( pinsDefaultAbsence( decision, probe ) ? 1 : 0 );
+    // r19 (adversary 6a14e44d:A6): and a "GPU safe start" label pins recon off, so a safe start lifted at clip open runs no
+    // CUDA recon under it
+    llrpGpuPlaybackReconPinOff( pinsReconOff( decision, probe ) ? 1 : 0 );
     const char *applied = "none";
     if( decision.applyProfilingPreset )
     {
@@ -289,6 +295,7 @@ void profilingPresetChanged( bool presetOn )
         else if( s.probe.cuda == Probe::Cuda::Unavailable ) s.probe = observeCuda( true );
         // r19 (adversary 4dd9315f:A1): pinned (or lifted) from this observation BEFORE the preset's CUDA rows go on
         llrpGpuPlaybackReconPinDefaultAbsence( observedNotInstalled( s.probe ) ? 1 : 0 );
+        llrpGpuPlaybackReconPinOff( s.probe.cuda == Probe::Cuda::Suppressed ? 1 : 0 );   // r19 (6a14e44d:A6)
         CrashForensics::applyCudaPlaybackProfilingEnvironment( true );
         Decision d;
         d.setting = s.start.setting;
@@ -303,6 +310,7 @@ void profilingPresetChanged( bool presetOn )
     // r19 (adversary 4dd9315f:A1): the pin belongs to the preset's "not installed" label, which goes with the preset (a user's
     // own GPU request left in the environment is unmanaged and loads what it names)
     llrpGpuPlaybackReconPinDefaultAbsence( 0 );
+    llrpGpuPlaybackReconPinOff( 0 );   // r19 (6a14e44d:A6): the safe-start pin goes with the preset's label too
     if( s.start.applyCudaBackendEnv )
     {
         // the preset's removal took the shared backend rows with it: put back what this start's setting applied

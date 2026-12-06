@@ -1222,6 +1222,34 @@ TEST(PlaybackBackendApply, ACreateThatReturnsAfterTheProbeDeadlineIsNeverUsedAcr
     ASSERT_EQ(41 + 4, points);
 }
 
+// r19 (adversary 6a14e44d:A6, card PLAYBACK-BACKEND-PRESET-LABEL-AMAZE-ROUTE-1): the preset on at startup under a saved GPU
+// safe start labels "CPU recon (profiling preset: GPU safe start)" and applies its CUDA environment. A clip open that lifts the
+// safe start (the GL surface shows another driver) let the playback preload start CUDA recon under that label. Recon is pinned
+// off now until the session observes CUDA again (the preset accepted again), and then the label says CUDA.
+TEST(PlaybackBackendApply, ASafeStartLiftedAtClipOpenRunsNoCudaReconUnderTheSafeStartLabel)
+{
+    Scope scope;
+    playback_backend::resetProbeLatchForTesting();
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+    llrpSetGpuCudaSuppressed(1);   // a saved GPU safe start
+    {
+        CudaDllScope dll(true);   // a usable DLL beside the binary
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: GPU safe start)"), labelNow(false));
+        ASSERT_EQ(std::string(), createdNames());
+        llrpSetGpuCudaSuppressed(0);   // clip open lifts the safe start
+        ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(nullptr));   // the playback route's preload loads nothing
+        ASSERT_EQ(std::string(), createdNames());
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: GPU safe start)"), labelNow(false));
+        playback_backend::profilingPresetChanged(true);   // accepted again: CUDA is observed now
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow(false));
+        ASSERT_EQ(1, llrpGpuPlaybackReconPreloadBackend(nullptr));
+    }
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
+    playback_backend::profilingPresetChanged(false);
+}
+
 // r18 (adversary 383db220:A4, card PLAYBACK-BACKEND-PRESET-LABEL-AMAZE-ROUTE-1): Playback/Backend=cpu with MLVAPP_GPU_EXPORT=1
 // and _TRUSTED=1 labelled the session "CPU" while the raw worker ran CUDA recon into the displayed HQ Dual ISO frame. The start
 // is unmanaged ("Environment") now, and so is the preset turned off while that switch is on.

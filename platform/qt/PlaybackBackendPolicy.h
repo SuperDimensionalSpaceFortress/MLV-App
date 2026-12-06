@@ -222,6 +222,14 @@ inline bool pinsDefaultAbsence( const Decision &d, const Probe &probe )
     return d.managed && ( d.applyProfilingPreset || d.applyCudaBackendEnv ) && observedNotInstalled( probe );
 }
 
+/*! \brief r19 (adversary 6a14e44d:A6): the same for a GPU safe start. The preset's label says "CPU recon (profiling preset:
+ *  GPU safe start)" while its CUDA rows are on; a clip open that lifts the safe start (another driver) let the loader start CUDA
+ *  recon under that label. Recon is pinned off (llrpGpuPlaybackReconPinOff) until the session's own probe re-observes CUDA. */
+inline bool pinsReconOff( const Decision &d, const Probe &probe )
+{
+    return d.managed && ( d.applyProfilingPreset || d.applyCudaBackendEnv ) && probe.cuda == Probe::Cuda::Suppressed;
+}
+
 /*! \brief The start-time decision, in this order:
  *  a. automation run: unmanaged, label "" (smoke / profile / autoplay unchanged). The preset keeps its base behaviour.
  *  b. profiling preset on: the preset is applied exactly as on the base; r10 (sol S4): effective CUDA and "CUDA (profiling

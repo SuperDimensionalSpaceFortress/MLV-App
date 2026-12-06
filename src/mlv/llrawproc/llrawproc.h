@@ -307,6 +307,12 @@ int llrpGpuPlaybackReconBackendInstalled(void);
  * only the session's own observation makes that check, and it re-labels the session from what it found. */
 void llrpGpuPlaybackReconPinDefaultAbsence(int pinned);
 int llrpGpuPlaybackReconDefaultAbsencePinned(void);
+/* r19 (adversary 6a14e44d:A6): PlaybackBackend pins recon OFF while the session's label says "CPU recon (profiling preset:
+ * GPU safe start)" and the preset's CUDA environment is on. A clip open can lift the safe start (GpuDeviceLossBreaker), and
+ * the loader then started CUDA recon from any DLL under that label. While pinned the loader refuses every recon DLL; only the
+ * session lifts it, right before its own probe (the preset accepted again), or when the preset is turned off. */
+void llrpGpuPlaybackReconPinOff(int pinned);
+int llrpGpuPlaybackReconPinnedOff(void);
 /* r10 (adversary A1 on 71e67f52): a startup probe that timed out may hold the backend mutex for good. While wedged, the info
  * read only takes the mutex if it is free, and the availability checks, the preload and the GL reset answer "no backend" at
  * once instead of waiting. PlaybackBackend sets it on a probe timeout; r11 (adversary A1 on 115f56f4): it stays set for the

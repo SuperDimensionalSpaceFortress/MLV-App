@@ -1302,7 +1302,7 @@ static const char g_llrawproc_gpu_recon_default_dll[] = "<application directory>
  * in a CPU session stop waiting on that mutex: the info read takes it only if free, the availability checks, the preload
  * and the GL reset answer "no backend" at once. r11 (adversary A1 on 115f56f4): latched for the session (a late return no
  * longer clears it), so a backend a late create makes is never used under the session's CPU label. */
-static volatile LONG g_llrawproc_gpu_recon_wedged = 0; static volatile LONG g_llrawproc_gpu_recon_default_absence_pinned = 0;   /* r19 (4dd9315f:A1): 1 while the session's label says the default DLL is not installed: the loader refuses it until an install check sees it */
+static volatile LONG g_llrawproc_gpu_recon_wedged = 0; static volatile LONG g_llrawproc_gpu_recon_default_absence_pinned = 0;   /* r19 (4dd9315f:A1): 1 while the session's label says the default DLL is not installed: the loader refuses it until an install check sees it */ static volatile LONG g_llrawproc_gpu_recon_pinned_off = 0;   /* r19 (6a14e44d:A6): 1 while the session's label says CPU recon for a GPU safe start: every recon DLL is refused, a lifted safe start included, until the session observes CUDA again */
 static MLV_THREAD_LOCAL LONGLONG g_llrawproc_gpu_recon_probe_deadline_qpc = 0;   /* r18 (a3ad0e1d:A1): this probe thread's deadline (QPC ticks), 0 = none */
 void llrpGpuPlaybackReconSetWedged(int wedged)
 {
@@ -2643,7 +2643,7 @@ int llrpResetGpuExportBackendForTesting(void);
 int llrpResetGpuExportBackendForTesting(void)
 {
     llrawproc_gpu_export_backend_release(&g_llrawproc_gpu_export_backend);
-    g_llrawproc_fake_gpu_backend_installed = 0; InterlockedExchange(&g_llrawproc_gpu_recon_default_absence_pinned, 0);   /* r19 (4dd9315f:A1) */
+    g_llrawproc_fake_gpu_backend_installed = 0; InterlockedExchange(&g_llrawproc_gpu_recon_default_absence_pinned, 0); InterlockedExchange(&g_llrawproc_gpu_recon_pinned_off, 0);   /* r19 (4dd9315f:A1, 6a14e44d:A6) */
     llrawproc_gpu_export_reset_last_run_state();
     return 1;
 }
@@ -2683,7 +2683,7 @@ int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name))
     g_llrawproc_gpu_create_for_testing = create;
     return 1;
 }
-static int llrawproc_gpu_recon_note_install_check(int present) { InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, present == 1 ? 1 : 0); if(present == 1) InterlockedExchange(&g_llrawproc_gpu_recon_default_absence_pinned, 0); return present; } void llrpGpuPlaybackReconPinDefaultAbsence(int pinned) { InterlockedExchange(&g_llrawproc_gpu_recon_default_absence_pinned, pinned ? 1 : 0); } int llrpGpuPlaybackReconDefaultAbsencePinned(void) { return InterlockedCompareExchange(&g_llrawproc_gpu_recon_default_absence_pinned, 0, 0) != 0; }   /* r19 (4dd9315f:A1): see llrawproc.h */
+static int llrawproc_gpu_recon_note_install_check(int present) { InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, present == 1 ? 1 : 0); if(present == 1) InterlockedExchange(&g_llrawproc_gpu_recon_default_absence_pinned, 0); return present; } void llrpGpuPlaybackReconPinDefaultAbsence(int pinned) { InterlockedExchange(&g_llrawproc_gpu_recon_default_absence_pinned, pinned ? 1 : 0); } int llrpGpuPlaybackReconDefaultAbsencePinned(void) { return InterlockedCompareExchange(&g_llrawproc_gpu_recon_default_absence_pinned, 0, 0) != 0; }   /* r19 (4dd9315f:A1): see llrawproc.h */ void llrpGpuPlaybackReconPinOff(int pinned) { InterlockedExchange(&g_llrawproc_gpu_recon_pinned_off, pinned ? 1 : 0); } int llrpGpuPlaybackReconPinnedOff(void) { return InterlockedCompareExchange(&g_llrawproc_gpu_recon_pinned_off, 0, 0) != 0; }   /* r19 (6a14e44d:A6): see llrawproc.h */
 /* r10 (fable B1): see llrawproc.h. The two test seams stand in for an installed DLL, as they do in the loader. r18 (383db220:A2): each answer is noted for the loader's cached default miss (llrawproc_gpu_export_backend_available_named). */
 int llrpGpuPlaybackReconBackendInstalled(void)
 {
@@ -2727,7 +2727,7 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
 
     dll_path = llrawproc_gpu_recon_backend_dll_path(prefer_playback_dll);
     backend_name = backend_name_override ? backend_name_override
-                                         : llrawproc_gpu_recon_backend_name(prefer_playback_dll); if(dll_path == g_llrawproc_gpu_recon_default_dll && llrpGpuPlaybackReconDefaultAbsencePinned()) return 0;   /* r19 (4dd9315f:A1): a default DLL the session labelled "not installed" (added since, or cached in memory) runs no CUDA recon under that label until an install check re-observes it */
+                                         : llrawproc_gpu_recon_backend_name(prefer_playback_dll); if(llrpGpuPlaybackReconPinnedOff() || (dll_path == g_llrawproc_gpu_recon_default_dll && llrpGpuPlaybackReconDefaultAbsencePinned())) return 0;   /* r19 (4dd9315f:A1): a default DLL the session labelled "not installed" (added since, or cached in memory) runs no CUDA recon under that label until an install check re-observes it */
 
     if(g->backend)
     {
@@ -5033,7 +5033,7 @@ int llrpGpuPlaybackReconBackendInstalled(void)
 {
     return 0;
 }
-void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long sampled_qpc, long long remaining_us) { (void)sampled_qpc; (void)remaining_us; } long long llrpGpuPlaybackReconProbeClockNow(void) { return 0; } void llrpGpuPlaybackReconPinDefaultAbsence(int pinned) { (void)pinned; } int llrpGpuPlaybackReconDefaultAbsencePinned(void) { return 0; }
+void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long sampled_qpc, long long remaining_us) { (void)sampled_qpc; (void)remaining_us; } long long llrpGpuPlaybackReconProbeClockNow(void) { return 0; } void llrpGpuPlaybackReconPinDefaultAbsence(int pinned) { (void)pinned; } int llrpGpuPlaybackReconDefaultAbsencePinned(void) { return 0; } void llrpGpuPlaybackReconPinOff(int pinned) { (void)pinned; } int llrpGpuPlaybackReconPinnedOff(void) { return 0; }
 void llrpGpuPlaybackReconSetWedged(int wedged)
 {
     (void)wedged;
