@@ -78,9 +78,9 @@ Probe observeCuda( bool runProbe )
         return probe;
     }
 
-    // r19 (adversary 6a14e44d:A6): this observation's probe is the re-observation a safe-start pin waits for (suppression is
-    // not live, checked above); the caller pins again from what it answers
-    if( runProbe ) llrpGpuPlaybackReconPinOff( 0 );
+    // r19 (adversary 6a14e44d:A6, 4dd9315f:A1): the loader's pins stand while this observation runs (the probe thread alone
+    // loads past them, by its probe deadline); the caller sets them again from what it answers, so no render worker loads a DLL
+    // under the old label in between
     const int waitMs = g_probeWaitMsForTesting.load() > 0 ? g_probeWaitMsForTesting.load() : kProbeWaitMs;
     const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( waitMs );
     const std::shared_ptr<ProbeRun> run = std::make_shared<ProbeRun>();
@@ -224,7 +224,7 @@ void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
     // PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 4dd9315f:A1): the preset applies the full CUDA environment whatever was
     // observed, so a start that read the DLL absent labelled "CPU recon (profiling preset: not installed)" while a DLL added
     // before the first clip was loaded by the playback route and ran CUDA recon under that label. The absence is pinned in the
-    // loader BEFORE any CUDA row goes on; only the session's next install check (the preset accepted again) lifts it.
+    // loader BEFORE any CUDA row goes on; only the session's next observation (the preset accepted again) lifts it.
     llrpGpuPlaybackReconPinDefaultAbsence( pinsDefaultAbsence( decision, probe ) ? 1 : 0 );
     // r19 (adversary 6a14e44d:A6): and a "GPU safe start" label pins recon off, so a safe start lifted at clip open runs no
     // CUDA recon under it

@@ -1250,6 +1250,51 @@ TEST(PlaybackBackendApply, ASafeStartLiftedAtClipOpenRunsNoCudaReconUnderTheSafe
     playback_backend::profilingPresetChanged(false);
 }
 
+namespace
+{
+// r19 (self-review of e9f76751): the loader's pins as the session's own probe finds them when it creates the backend
+std::atomic<int> g_pinsSeenAtCreate{-1};
+int pinsNow()
+{
+    return (llrpGpuPlaybackReconDefaultAbsencePinned() ? 1 : 0) + (llrpGpuPlaybackReconPinnedOff() ? 2 : 0);
+}
+void *createThatRecordsThePins(const char *backendName)
+{
+    g_pinsSeenAtCreate.store(pinsNow());
+    (void)backendName;
+    return &g_cudaBackendSentinel;
+}
+} // namespace
+
+// r19 (incomplete-fix sweep of 4dd9315f:A1 and 6a14e44d:A6 in e9f76751): the session lifted its pins BEFORE its re-observation
+// (observeCuda lifted the safe-start pin before starting the probe, the install check lifted the absence pin before the probe
+// ran), so for the whole probe a render worker could load the DLL under the old "not installed" / "GPU safe start" label. The
+// pins stand while the probe runs (its own thread alone loads past them) and are set again from its answer.
+TEST(PlaybackBackendApply, TheLoadersPinsStandWhileTheSessionReobservesAndLiftOnlyFromItsAnswer)
+{
+    for (int safeStart = 0; safeStart < 2; ++safeStart)
+    {
+        Scope scope;
+        playback_backend::resetProbeLatchForTesting();
+        CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+        if (safeStart) llrpSetGpuCudaSuppressed(1);
+        playback_backend::applyAtStartup(false, false);   // no DLL beside the binary, or a saved safe start
+        const int pinned = safeStart ? 2 : 1;
+        ASSERT_EQ(pinned, pinsNow());
+        llrpSetGpuCudaSuppressed(0);   // the safe start lifted at clip open
+        g_pinsSeenAtCreate.store(-1);
+        llrpSetGpuReconCreateForTesting(createThatRecordsThePins);   // a usable DLL now
+        playback_backend::profilingPresetChanged(true);              // accepted again: observed now
+        ASSERT_EQ(pinned, g_pinsSeenAtCreate.load());                // the pin stood while the probe ran
+        ASSERT_EQ(0, pinsNow());                                     // and was lifted from its answer
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow(false));
+        llrpResetGpuExportBackendForTesting();
+        llrpSetGpuReconCreateForTesting(nullptr);
+        CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
+        playback_backend::profilingPresetChanged(false);
+    }
+}
+
 // r18 (adversary 383db220:A4, card PLAYBACK-BACKEND-PRESET-LABEL-AMAZE-ROUTE-1): Playback/Backend=cpu with MLVAPP_GPU_EXPORT=1
 // and _TRUSTED=1 labelled the session "CPU" while the raw worker ran CUDA recon into the displayed HQ Dual ISO frame. The start
 // is unmanaged ("Environment") now, and so is the preset turned off while that switch is on.

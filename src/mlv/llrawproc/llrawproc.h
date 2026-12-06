@@ -303,14 +303,16 @@ int llrpGpuPlaybackReconBackendInstalled(void);
 /* PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 4dd9315f:A1): PlaybackBackend pins the default DLL's absence while the session's
  * label says "not installed" and the CUDA environment is on anyway (the profiling preset applies it whatever was observed).
  * While pinned, the loader refuses the default application-directory DLL (one added since, or one still cached), so the route
- * stays the CPU recon the label names. An install check (llrpGpuPlaybackReconBackendInstalled) that sees the DLL lifts the pin:
- * only the session's own observation makes that check, and it re-labels the session from what it found. */
+ * stays the CPU recon the label names. Only the session's own probe (the one thread with a probe deadline,
+ * llrpGpuPlaybackReconSetProbeDeadlineForThisThread) loads past the pin, and the session sets the pin again from that probe's
+ * answer, so no other thread loads a DLL between the check and the new label. */
 void llrpGpuPlaybackReconPinDefaultAbsence(int pinned);
 int llrpGpuPlaybackReconDefaultAbsencePinned(void);
 /* r19 (adversary 6a14e44d:A6): PlaybackBackend pins recon OFF while the session's label says "CPU recon (profiling preset:
  * GPU safe start)" and the preset's CUDA environment is on. A clip open can lift the safe start (GpuDeviceLossBreaker), and
- * the loader then started CUDA recon from any DLL under that label. While pinned the loader refuses every recon DLL; only the
- * session lifts it, right before its own probe (the preset accepted again), or when the preset is turned off. */
+ * the loader then started CUDA recon from any DLL under that label. While pinned the loader refuses every recon DLL except on
+ * the session's own probe thread; the session lifts it from that probe's answer (the preset accepted again), or when the preset
+ * is turned off. */
 void llrpGpuPlaybackReconPinOff(int pinned);
 int llrpGpuPlaybackReconPinnedOff(void);
 /* r10 (adversary A1 on 71e67f52): a startup probe that timed out may hold the backend mutex for good. While wedged, the info
