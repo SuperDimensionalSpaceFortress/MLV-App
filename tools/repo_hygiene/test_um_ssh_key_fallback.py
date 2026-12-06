@@ -287,7 +287,9 @@ class UmSshKeyFallbackTests(unittest.TestCase):
             idx = next(i for i, l in enumerate(code) if predicate(l))
             return code[idx - 1]
 
-        wait_lines = [l for l in code if ".Wait(" in l and "$check" in l]
+        # r8: the blocking wait goes through Wait-UmSshTaskFor (the fake-clock seam of test_R8_B3, which also proves the
+        # re-check by behaviour: its 'no deadline re-check' mutant must disagree with the oracle).
+        wait_lines = [l for l in code if "Wait-UmSshTaskFor $check" in l]
         self.assertEqual(len(wait_lines), 1, wait_lines)
         self.assertIn("Test-UmSshExpired", wait_lines[0], "the existence check must re-read the clock after its Wait")
         self.assertIn("Test-UmSshExpired", previous_code_line(lambda l: l.startswith("if ($ResolveKeyOnly)")))
@@ -908,7 +910,7 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         """Control for the stall rows: MLV_UM_SSH_TEST_STALL holds the bounded normalize wait, as a stalled share
         would, and the call ends at the bound with exit 124. Without it the stall rows below could pass vacuously."""
         self._place(self.explicit_key)
-        env ={"MLV_UM_SSH_TEST_STALL": "normalize=60000"}
+        env = {"MLV_UM_SSH_TEST_STALL": "normalize=60000"}
         inner = "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -TimeoutSeconds 2 -KeyPath '%s'; exit $LASTEXITCODE" % (
             str(self.script).replace("'", "''"), str(self.explicit_key).replace("'", "''"))
         rc, out, text, elapsed = self._run_inner(inner, env)
@@ -1239,6 +1241,355 @@ class UmSshKeyFallbackTests(unittest.TestCase):
                 got = self._file_uri_local_paths(spellings, shell=shell, culture=culture)
                 bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if have != want]
                 self.assertEqual(bad, [], "%s %s: %d of %d disagree" % (label, culture, len(bad), len(spellings)))
+
+    # ---- r8: fable key on fcc4a5c3 (B1 linguistic segment compare, B2 culture IndexOf, B3 timing sweep) --------
+
+    IGNORABLES = ["\u00ad", "\u200b", "\u200c", "\u200d", "\ufeff", "\u2060", "\u034f", "\u0301"]
+
+    def _file_uris(self, spellings, shell=None):
+        """Feed each spelling to the script's own ConvertTo-UmSshFileUri and return the file: URI text itself, or
+        'THROW'. The spellings travel percent-escaped and are unescaped in the shell, so U+0000 and any code point
+        survive the environment block, and the URI comes back escaped (ASCII), so no console code page touches it."""
+        from urllib.parse import quote
+        inner = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('%s', [ref]$null, [ref]$null); "
+                 "$fn = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'ConvertTo-UmSshFileUri' }, $true); "
+                 ". ([scriptblock]::Create($fn.Extent.Text)); "
+                 "foreach ($e in ($env:UM_R8_PATHS -split '\\|')) { try { ConvertTo-UmSshFileUri ([Uri]::UnescapeDataString($e)) } catch { 'THROW' } }") % (
+            str(self.script).replace("'", "''"))
+        rc, out, text, _ = self._run_inner(inner, {"UM_R8_PATHS": "|".join(quote(s, safe="") for s in spellings)}, shell=shell)
+        self.assertEqual(rc, 0, text)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), len(spellings), text)
+        return lines
+
+    @staticmethod
+    def _uri_oracle(kind, segs, device_names=()):
+        """The file: URI ConvertTo-UmSshFileUri must give, from the components, comparing ORDINALLY: only a segment
+        that is exactly '', '.' or '..' is a dot segment. kind: plain/dev (fold below the root; dev refuses a '..'
+        above it and a device name) or ext (literal: refuse '', '.', '..', a trailing dot or space, a device name)."""
+        from urllib.parse import quote
+        if kind == "ext":
+            if any(s in ("", ".", "..") or s[-1] in ". " or s.upper() in device_names for s in segs):
+                return "THROW"
+            kept = list(segs)
+        else:
+            kept = []
+            for s in segs:
+                if s in ("", "."):
+                    continue
+                if s == "..":
+                    if kept:
+                        kept.pop()
+                    elif kind == "dev":
+                        return "THROW"
+                    continue
+                if kind == "dev" and s.upper() in device_names:
+                    return "THROW"
+                kept.append(s)
+        return "file:///C:/" + "/".join(quote(s, safe="") for s in kept + ["r.json"])
+
+    def test_R8_B1_a_segment_compares_ordinally_never_linguistically(self):
+        """fable key on fcc4a5c3 B1: '', '.' and '..' were folded with PowerShell -eq (an InvariantCulture linguistic
+        compare that ignores U+00AD, U+200B and other ignorable code points), so a folder named only by an ignorable
+        character was dropped and '..' + U+200D popped its parent: the receipt went to another, existing file.
+        Differential over generated segments (ignorables alone, before or after a dot pair, inside a name) against an
+        ordinal oracle on the plain, '\\\\.\\' and '\\\\?\\' routes, then the key's two inputs end to end."""
+        import random
+        rnd = random.Random(20261208)
+        ign = self.IGNORABLES
+        pool = ["a", "n.json", "..", ".", ""] + ign + [".." + c for c in ign] + ["." + c for c in ign] + \
+               [c + ".." for c in ign] + [c + c for c in ign] + ["b" + c for c in ign]
+        spellings, expected = [], []
+        for _ in range(300):
+            segs = [rnd.choice(pool) for _ in range(rnd.randint(1, 4))]
+            kind = rnd.choice(["plain", "dev", "ext"])
+            lead = {"plain": "", "dev": "\\\\.\\", "ext": "\\\\?\\"}[kind]
+            spellings.append(lead + "C:\\" + "".join(s + "\\" for s in segs) + "r.json")
+            expected.append(self._uri_oracle(kind, segs))
+        # The key's own inputs, verbatim.
+        spellings += ["C:\\receipt-fixture\\\u00ad\\receipt.json", "C:\\receipt-fixture\\sub\\..\u200b\\receipt.json",
+                      "C:\\receipt-fixture\\sub\\..\u200d\\receipt.json", "\\\\?\\C:\\a\\\u00ad\\r.json"]
+        expected += ["file:///C:/receipt-fixture/%C2%AD/receipt.json", "file:///C:/receipt-fixture/sub/..%E2%80%8B/receipt.json",
+                     "file:///C:/receipt-fixture/sub/..%E2%80%8D/receipt.json", "file:///C:/a/%C2%AD/r.json"]
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            got = self._file_uris(spellings, shell=shell)
+            bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if have != want]
+            self.assertEqual(bad[:10], [], "%s: %d of %d spellings disagree with the ordinal oracle" % (label, len(bad), len(spellings)))
+        # End to end: each receipt lands in the folder its name gives, never in the plain receipt beside it.
+        self._place(self.explicit_key)
+        for label, built, folder in (("U+00AD folder", "'%s\\' + [char]0xAD + '\\um-r8-receipt.json'", self.tmp / "\u00ad"),
+                                     ("'..' + U+200B", "'%s\\sub\\..' + [char]0x200B + '\\um-r8-receipt.json'", self.tmp / "sub" / "..\u200b"),
+                                     ("'..' + U+200D", "'%s\\sub\\..' + [char]0x200D + '\\um-r8-receipt.json'", self.tmp / "sub" / "..\u200d")):
+            with self.subTest(case=label):
+                folder.mkdir(parents=True, exist_ok=True)
+                decoy = self.tmp / "um-r8-receipt.json"
+                inner = ("& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath (%s); exit $LASTEXITCODE") % (
+                    str(self.script).replace("'", "''"), str(self._hung_ssh()).replace("'", "''"),
+                    str(self.explicit_key).replace("'", "''"), built % str(self.tmp).replace("'", "''"))
+                rc, out, text, _ = self._run_inner(inner)
+                self.assertEqual(rc, 124, text)
+                self.assertFalse(decoy.exists(), "the ignorable segment was folded and the plain receipt was written\n" + text)
+                self.assertTrue((folder / "um-r8-receipt.json").is_file(), text)
+                (folder / "um-r8-receipt.json").unlink()
+
+    def test_R8_B1_sibling_a_key_segment_under_a_psdrive_compares_ordinally(self):
+        """B1 sibling (um-ssh.ps1:112-113): Confine-UmSshToDrive folded a key's segments with -eq, so '<U+00AD>\\id'
+        under UmAlias:\\ chose <alias>\\id and 'sub\\..<U+200D>\\id' popped 'sub'. Test-Path meant the literal folder."""
+        from urllib.parse import quote
+        alias = self.tmp / "alias"
+        decoy = self._place(alias / "um_r8_id")
+        cases = (("U+00AD folder", "([string][char]0xAD + '\\um_r8_id')", alias / "\u00ad" / "um_r8_id"),
+                 ("'..' + U+200D", "('sub\\..' + [char]0x200D + '\\um_r8_id')", alias / "sub" / "..\u200d" / "um_r8_id"),
+                 ("'..' + U+200B", "('sub\\..' + [char]0x200B + '\\um_r8_id')", alias / "sub" / "..\u200b" / "um_r8_id"))
+        for label, spelled, real in cases:
+            for present in (False, True):
+                with self.subTest(case=label, present=present):
+                    if present:
+                        self._place(real)
+                    inner = ("Set-Location -LiteralPath '%s'; New-PSDrive -Name UmAlias -PSProvider FileSystem -Root '%s' | Out-Null; "
+                             "Set-Location 'UmAlias:\\'; $o = & '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath %s; "
+                             "$rc = $LASTEXITCODE; if ($o) { 'URI ' + [Uri]::EscapeDataString([string]$o) }; exit $rc") % (
+                        str(self.tmp).replace("'", "''"), str(alias).replace("'", "''"), str(self.script).replace("'", "''"), spelled)
+                    rc, out, text, _ = self._run_inner(inner)
+                    self.assertNotIn("URI " + quote(str(decoy), safe=""), out, "an ignorable segment was folded onto the decoy\n" + text)
+                    if present:
+                        self.assertEqual((rc, out), (0, "URI " + quote(str(real), safe="")), text)
+                    else:
+                        self.assertEqual(rc, 1, text)
+                    if present:
+                        real.unlink()
+
+    def test_R8_B2_a_forward_slash_after_the_extended_prefix_is_found_ordinally(self):
+        """fable key on fcc4a5c3 B2: $Full.IndexOf('/', 4) is a CurrentCulture search, which does not match a '/'
+        that a combining or joining character follows, so '\\\\?\\C:\\a\\sub/' + U+0301 passed the r7 refusal. The
+        '//' UNC test and the '~' test had the same shape. Differential: an extended path with '/' + one of those
+        characters in any position is refused; '\\\\' + U+0301 + 'srv' names no server a file: URI can hold."""
+        import random
+        rnd = random.Random(20261209)
+        marks = ["\u0301", "\u0300", "\u200d", "\u20dd", "\ufe0f", "\u00ad"]
+        spellings, expected = [], []
+        for _ in range(120):
+            segs = [rnd.choice(["a", "sub", "n.json", "x"]) for _ in range(rnd.randint(1, 3))]
+            pos = rnd.randrange(len(segs))
+            segs[pos] = segs[pos] + "/" + rnd.choice(marks) + rnd.choice(["", "..", "b"])
+            spellings.append("\\\\?\\C:\\" + "\\".join(segs) + "\\r.json")
+            expected.append("THROW")
+        spellings += ["\\\\?\\C:\\a\\sub/\u200d..\\r.json", "\\\\?\\C:\\a\\sub/\u0301x\\r.json",
+                      "\\\\?\\UNC\\srv\\share\\sub/\u0301..\\r.json",
+                      "\\\\\u0301srv\\share\\r.json", "//\u0301srv/share/r.json", "\\\\srv\\share\\r.json"]
+        expected += ["THROW"] * 5 + ["file://srv/share/r.json"]
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            got = self._file_uris(spellings, shell=shell)
+            bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if have != want]
+            self.assertEqual(bad[:10], [], "%s: %d of %d spellings disagree" % (label, len(bad), len(spellings)))
+
+    def test_R8_hardening_nul_and_device_names_after_the_device_prefix_are_refused(self):
+        """Key hardening on fcc4a5c3: U+0000 was outside the refused control range (UM-SSH-RECEIPT-NUL-CHAR-REFUSE-1);
+        '\\\\.\\C:\\x\\NUL' names a FILE called NUL (Win32 normalizes that prefix but never maps a device name there),
+        while the plain spelling the URI needs is the NUL device, so the receipt was lost silently
+        (UM-SSH-RECEIPT-DEVICE-PREFIX-DEVICE-NAME-1). Non-ASCII segments keep their exact bytes
+        (UM-SSH-RECEIPT-NON-ASCII-SEGMENT-TEST-1)."""
+        devices = {"CON", "PRN", "AUX", "NUL", "COM1", "LPT1", "CONIN$", "CONOUT$"}
+        spellings, expected = [], []
+        for lead in ("", "\\\\?\\", "\\\\.\\"):
+            for at in ("C:\\a\\r.json\x00", "C:\\a\x00\\r.json", "C:\\\x00a\\r.json"):
+                spellings.append(lead + at)
+                expected.append("THROW")
+        for name in ("NUL", "nul", "CON", "aux", "COM1", "lpt1", "CONIN$", "NUL.txt", "console", "nullx", "a"):
+            for lead, kind in (("\\\\.\\", "dev"), ("//./", "dev"), ("//?/", "dev"), ("\\\\?\\", "ext")):
+                sep = "/" if lead.startswith("//") else "\\"
+                spellings.append(lead + "C:" + sep + "x" + sep + name + sep + "r.json")
+                stem = name.split(".", 1)[0].upper()
+                expected.append("THROW" if stem in devices else self._uri_oracle(kind, ["x", name]))
+        for name in ("caf\u00e9", "\u65e5\u672c", "\u0130stanbul", "\U0001f600", "Stra\u00dfe", "a\u0301"):
+            spellings.append("C:\\Users\\" + name + "\\AppData\\Local\\Temp\\r.json")
+            expected.append(self._uri_oracle("plain", ["Users", name, "AppData", "Local", "Temp"]))
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            got = self._file_uris(spellings, shell=shell)
+            bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if have != want]
+            self.assertEqual(bad[:10], [], "%s: %d of %d spellings disagree" % (label, len(bad), len(spellings)))
+
+    # The B3 sweep harness: the script's own functions on a FAKE clock. Wait-UmSshTaskFor (the one blocking wait) and
+    # Start-UmSshSeamDelay (the cold-start seam) are replaced so a stage's work takes exactly the swept fake time: no
+    # real sleep, so every point is deterministic and the whole sweep takes seconds.
+    TIMING_HARNESS = r"""
+param([string]$Script, [string]$Work)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
+foreach ($name in @('Format-UmSshOneLine', 'Test-UmSshExpired', 'Invoke-UmSshSessionPath', 'Confine-UmSshToDrive',
+        'Resolve-UmSshKeyPath', 'Wait-UmSshTaskFor', 'Start-UmSshSeamDelay', 'Wait-UmSshTask', 'Invoke-UmSshBounded',
+        'Test-UmSshKeyFile', 'ConvertTo-UmSshFileUri', 'Initialize-UmSshReceiptWriter', 'Write-UmSshReceipt')) {
+    $fn = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq $name }, $true)
+    if (-not $fn) { 'MISSING ' + $name; exit 3 }
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+foreach ($v in @('existsMethod', 'fullPathMethod', 'sessionPathMethod', 'firstMethod', 'receiptGraceMs', 'uploadMethod', 'zipMethod')) {
+    $as = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $a.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $a.Left.VariablePath.UserPath -ceq $v }, $true)
+    if (-not $as) { 'MISSING $' + $v; exit 3 }
+    . ([scriptblock]::Create($as.Extent.Text))
+}
+'GRACE|' + $receiptGraceMs
+$global:fakeNow = [long]0
+$global:dur = @{}
+$clock = New-Object psobject
+Add-Member -InputObject $clock -MemberType ScriptProperty -Name ElapsedMilliseconds -Value { [long]$global:fakeNow }
+function Wait-UmSshTaskFor([System.Threading.Tasks.Task]$Task, [int]$Ms, [string]$Stage) {
+    [void]$Task.Wait(60000)   # the real work (a path lookup, a local file write) is fast; only the fake time counts
+    $d = [long]$global:dur[$Stage]
+    if ($d -le $Ms) { $global:fakeNow += $d; return $true }
+    $global:fakeNow += $Ms
+    return $false
+}
+function Start-UmSshSeamDelay([int]$Ms) { $global:fakeNow += $Ms }
+$stallMs = @{}
+$stages = @('session-path', 'normalize', 'exists', 'temp-path', 'temp-dir', 'receipt')
+# S1: one bounded wait. Deadline D, start s and work w swept across the deadline on both sides.
+$i = 0
+foreach ($D in 1000, 2000) { foreach ($s in (0..24 | ForEach-Object { $_ * 100 })) { foreach ($w in (0..24 | ForEach-Object { $_ * 100 })) {
+    $stage = $stages[$i % $stages.Count]; $i++
+    $global:fakeNow = [long]$s; $global:dur = @{ $stage = $w }
+    $ok = Wait-UmSshTask ([System.Threading.Tasks.Task]::Delay(0)) $stage $D
+    'S1|{0}|{1}|{2}|{3}|{4}' -f $D, $s, $w, [int][bool]$ok, $global:fakeNow
+} } }
+# S2: key resolution under the call's budget (session lookup, normalize, exists share it).
+$budgetMs = [long]2000
+$key = Join-Path $Work 'um_r8_key'
+$steps = 0..6 | ForEach-Object { $_ * 400 }
+foreach ($kind in 'plain', 'provider') {
+    $p = if ($kind -ceq 'plain') { $key } else { 'FileSystem::' + $key }
+    foreach ($a in $(if ($kind -ceq 'plain') { @(0) } else { $steps })) { foreach ($b in $steps) { foreach ($c in $steps) {
+        $global:fakeNow = [long]0; $global:dur = @{ 'session-path' = $a; 'normalize' = $b; 'exists' = $c }
+        $r = Test-UmSshKeyFile $p
+        $res = if ($null -eq $r) { 'TIMEOUT' } elseif ($r) { 'FOUND' } else { 'NONE' }
+        'S2|{0}|{1}|{2}|{3}|{4}|{5}' -f $kind, $a, $b, $c, $res, $global:fakeNow
+    } } }
+}
+# S3: the timeout receipt after the budget is spent: cold start (when not yet warmed), session lookup and write
+# share the post-budget grace.
+$T0 = [long]5000
+$receipt = Join-Path $Work 'um-r8-receipt.json'
+$bSteps = 0..12 | ForEach-Object { $_ * 200 }
+$rows = @()
+foreach ($cold in 'warm', 0, 1000, 1900, 2000, 2100, 3000) { foreach ($b in $bSteps) { $rows += , @('plain', $cold, 0, $b) } }
+foreach ($a in $bSteps) { foreach ($b in $bSteps) { $rows += , @('provider', 'warm', $a, $b) } }
+foreach ($a in $steps) { foreach ($b in $steps) { $rows += , @('provider', 1000, $a, $b) } }
+foreach ($row in $rows) {
+    $kind, $cold, $a, $b = $row
+    $p = if ($kind -ceq 'plain') { $receipt } else { 'FileSystem::' + $receipt }
+    $script:receiptWarm = ($cold -is [string])
+    $stallMs = if ($cold -is [string]) { @{} } else { @{ 'receipt-cold' = [int]$cold } }
+    $global:fakeNow = $T0; $global:dur = @{ 'session-path' = $a; 'receipt' = $b }
+    $sw = New-Object System.IO.StringWriter
+    $old = [Console]::Error
+    [Console]::SetError($sw)
+    try { Write-UmSshReceipt $p '{"outcome": "timeout"}' } finally { [Console]::SetError($old) }
+    $note = $sw.ToString()
+    $res = if ($note -cmatch 'not written within') { 'STALL' } elseif ($note) { 'ERROR ' + ($note -replace '\s+', ' ') } else { 'WRITTEN' }
+    'S3|{0}|{1}|{2}|{3}|{4}|{5}' -f $kind, $cold, $a, $b, $res, ($global:fakeNow - $T0)
+}
+'END'
+"""
+
+    TIMING_MUTANTS = (
+        ("no deadline re-check after the wait", " -or (Test-UmSshExpired $DeadlineMs)) { return $false }", ") { return $false }"),
+        ("waits the whole deadline, not what is left", "$remainingMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $DeadlineMs - $clock.ElapsedMilliseconds))",
+         "$remainingMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $DeadlineMs))"),
+        ("a longer grace than the stated 2 s", "$receiptGraceMs = 2000", "$receiptGraceMs = 2500"),
+        ("cold-start delay not capped by the deadline", "[Math]::Min($stallMs['receipt-cold'], $leftMs)", "$stallMs['receipt-cold']"),
+        ("cold start not charged to the grace", "Initialize-UmSshReceiptWriter $deadline", "Initialize-UmSshReceiptWriter ($deadline + 60000)"),
+        ("receipt write waited on the spent budget", "'receipt' $deadline", "'receipt' $budgetMs"),
+        ("receipt path lookup waited on the spent budget", "Resolve-UmSshKeyPath $Path $deadline", "Resolve-UmSshKeyPath $Path $budgetMs"),
+    )
+
+    @staticmethod
+    def _timing_oracle(line, grace=2000):
+        """Exact expected result for one harness line: each bounded wait takes min(work, what is left of its
+        deadline); it succeeds iff the work fits AND the clock is still before the deadline afterwards (a result at
+        the deadline is refused). Returns (expected fields, end time bound) for the line."""
+        def chain(t, deadline, works):
+            for w in works:
+                left = max(0, deadline - t)
+                if w > left:
+                    return False, t + left
+                t += w
+                if t >= deadline:
+                    return False, t
+            return True, t
+        f = line.split("|")
+        if f[0] == "S1":
+            D, s, w = int(f[1]), int(f[2]), int(f[3])
+            ok, end = chain(s, D, [w])
+            return "S1|%d|%d|%d|%d|%d" % (D, s, w, int(ok), end), max(s, D)
+        if f[0] == "S2":
+            kind, a, b, c = f[1], int(f[2]), int(f[3]), int(f[4])
+            ok, end = chain(0, 2000, ([a] if kind == "provider" else []) + [b, c])
+            return "S2|%s|%d|%d|%d|%s|%d" % (kind, a, b, c, "FOUND" if ok else "TIMEOUT", end), 2000
+        kind, cold, a, b = f[1], f[2], int(f[3]), int(f[4])
+        t = 0 if cold == "warm" else min(int(cold), grace)
+        ok, end = chain(t, grace, ([a] if kind == "provider" else []) + [b])
+        return "S3|%s|%s|%d|%d|%s|%d" % (kind, cold, a, b, "WRITTEN" if ok else "STALL", end), grace
+
+    def _timing_sweep(self, script_text, shell=None):
+        """Run the harness over script_text; return (disagreements, points, over-the-bound lines)."""
+        mutant = self.tmp / ("um-ssh-sweep-%d.ps1" % len(list(self.tmp.glob("um-ssh-sweep-*.ps1"))))
+        mutant.write_text(script_text, encoding="ascii")
+        harness = self.tmp / "um-r8-timing-harness.ps1"
+        harness.write_text(self.TIMING_HARNESS, encoding="ascii")
+        work = self.tmp / "sweep-work"
+        work.mkdir(exist_ok=True)
+        self._place(work / "um_r8_key")
+        result = subprocess.run([shell or self.pwsh, "-NoProfile", "-NonInteractive", "-File", str(harness),
+                                 "-Script", str(mutant), "-Work", str(work)],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600,
+                                env=dict(os.environ, USERPROFILE=str(self.profile)), cwd=str(self.tmp))
+        lines = result.stdout.splitlines()
+        text = result.stdout[-3000:] + result.stderr[-3000:]
+        if result.returncode != 0 or not lines or lines[-1] != "END":
+            return None, 0, text
+        grace = int(lines[0].split("|")[1])
+        bad = []
+        for line in lines[1:-1]:
+            want, bound = self._timing_oracle(line)
+            if line != want:
+                bad.append((line, want))
+            end = int(line.split("|")[-1])
+            if end > bound or (line.startswith("S3") and end > grace):
+                bad.append((line, "returned past its bound of %d ms" % min(bound, grace) if line.startswith("S3") else bound))
+        return bad, len(lines) - 2, text
+
+    def test_R8_B3_timing_sweep_every_bounded_wait_across_its_deadline(self):
+        """fable key on fcc4a5c3 B3 (catalogue TB-01): every timing test was a single instant. This sweep runs the
+        script's own Wait-UmSshTask, Test-UmSshKeyFile, Initialize-UmSshReceiptWriter and Write-UmSshReceipt on a fake
+        clock, with each stage's work, the start time and the cold start swept from 0 to past the bound on both sides
+        (S1: 2 deadlines x 25 starts x 25 durations, 100 ms steps; S2: session lookup, normalize and exists under the
+        2 s budget, 400 ms steps; S3: cold start, session lookup and receipt write after the budget, 200 ms steps),
+        against an exact oracle of the stated bounds (um-ssh.ps1:30 and :321: the receipt gets at most 2 s more; a
+        stage never waits past its deadline; a result at the deadline is refused). RED side: seven mutants that each
+        break one bound must each disagree with the oracle somewhere, so the sweep is not vacuous."""
+        source = UM_SSH.read_text(encoding="ascii")
+        self.assertIn("$receiptGraceMs = 2000", source, "the stated 2 s grace (um-ssh.ps1:30) is the oracle's bound")
+        shells = [("pwsh", None)]
+        if shutil.which("powershell"):
+            shells.append(("powershell 5.1", shutil.which("powershell")))
+        for label, shell in shells:
+            with self.subTest(shell=label):
+                bad, points, text = self._timing_sweep(source, shell=shell)
+                self.assertIsNotNone(bad, text)
+                self.assertEqual(points, 1250 + 392 + 309, text)   # S1 + S2 + S3: every swept point reported
+                self.assertEqual(bad[:10], [], "%s: %d of %d sweep points disagree with the oracle" % (label, len(bad), points))
+        for name, old, new in self.TIMING_MUTANTS:
+            with self.subTest(mutant=name):
+                self.assertEqual(source.count(old), 1, "mutant site moved: " + old)
+                bad, points, text = self._timing_sweep(source.replace(old, new))
+                self.assertIsNotNone(bad, text)
+                self.assertNotEqual(bad, [], "the sweep did not see the mutant '%s'" % name)
 
     def test_R4_a_failed_receipt_write_says_why_instead_of_staying_silent(self):
         """r3 finding: the receipt write's bare catch swallowed every failure, so a missing receipt could not be

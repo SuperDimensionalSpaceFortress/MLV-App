@@ -86,7 +86,7 @@ $fullPathMethod = [System.IO.Path].GetMethod('GetFullPath', [Type[]]@([string]))
 # The session API's one-argument lookup, run on a worker thread: bound to the session's path intrinsics and
 # fed its one argument through Enumerable.Select + First, so no script block runs off the pipeline thread.
 $sessionPathMethod = [System.Management.Automation.PathIntrinsics].GetMethod('GetUnresolvedProviderPathFromPSPath', [Type[]]@([string]))
-$firstMethod = ([System.Linq.Enumerable].GetMethods() | Where-Object { $_.Name -ceq 'First' -and $_.GetParameters().Count -eq 1 } | Select-Object -First 1).MakeGenericMethod([string])
+$firstMethod = ([System.Linq.Enumerable].GetMethods() | Where-Object { [string]::Equals($_.Name, 'First', [System.StringComparison]::Ordinal) -and $_.GetParameters().Count -eq 1 } | Select-Object -First 1).MakeGenericMethod([string])
 function Invoke-UmSshSessionPath([string]$Path, [long]$DeadlineMs) {
     # The provider path the session gives $Path, waited for until $DeadlineMs. Throws TimeoutException when the
     # deadline came first, and the lookup's own error when it failed.
@@ -105,12 +105,16 @@ function Confine-UmSshToDrive([string]$Candidate, [string]$DriveRoot) {
     # Every pattern in this script is matched case-sensitively (-cmatch, explicit ASCII classes) and ends with \z,
     # never $: a case-insensitive -match folds letters by the caller's culture (tr-TR: 'I' is not 'i'), and $ also
     # matches before a final line feed (pass on f88cd18d A1, A3).
+    # Every string comparison on path text is ORDINAL ([string]::Equals with Ordinal, .Length, a char IndexOf, an Ordinal
+    # StartsWith), never -eq, -ceq or -contains: those compare linguistically with the invariant culture, which ignores
+    # code points such as U+00AD and U+200B, so a folder named only by one equalled '' and '..' + U+200D equalled '..'
+    # (fable key on fcc4a5c3 B1, B2).
     if (-not $DriveRoot -or $DriveRoot -cmatch '^[A-Za-z]:[\\/]*\z' -or $DriveRoot -cmatch '^[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/]*\z') { return $Candidate }
-    $rootSegs = @($DriveRoot -split '[\\/]+' | Where-Object { $_ -ne '' })
+    $rootSegs = @($DriveRoot -split '[\\/]+' | Where-Object { $_.Length -gt 0 })
     $stack = [System.Collections.Generic.List[string]]::new()
     foreach ($seg in ($Candidate -split '[\\/]+')) {
-        if ($seg -eq '' -or $seg -eq '.') { continue }
-        if ($seg -eq '..') {
+        if ($seg.Length -eq 0 -or [string]::Equals($seg, '.', [System.StringComparison]::Ordinal)) { continue }
+        if ([string]::Equals($seg, '..', [System.StringComparison]::Ordinal)) {
             if ($stack.Count -gt $rootSegs.Count) { $stack.RemoveAt($stack.Count - 1); continue }
             return ''
         }
@@ -130,7 +134,7 @@ function Resolve-UmSshKeyPath([string]$Path, [long]$DeadlineMs = $budgetMs) {
     # The current location only (its own drive, already in use; no other drive is looked up); '' when it is
     # not a filesystem location.
     $loc = $ExecutionContext.SessionState.Path.CurrentLocation
-    $here = if ($loc.Provider.Name -ceq 'FileSystem') { [string]$loc.ProviderPath } else { '' }
+    $here = if ([string]::Equals($loc.Provider.Name, 'FileSystem', [System.StringComparison]::Ordinal)) { [string]$loc.ProviderPath } else { '' }
     if ($Path -cmatch '^[A-Za-z]:') {
         # Drive-relative: the location's PowerShell path names its drive (C:\x -> C, Temp:\ -> Temp).
         if ($here -and $loc.Path -cmatch '^([A-Za-z]):' -and [string]::Equals($Matches[1], $Path.Substring(0, 1), [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -141,10 +145,10 @@ function Resolve-UmSshKeyPath([string]$Path, [long]$DeadlineMs = $budgetMs) {
         if ($viaSession -cmatch '^([\\/]{2}|[A-Za-z]:[\\/])') { return $viaSession }
         return ''
     }
-    if ($Path -ceq '~' -or $Path -cmatch '^~[\\/]') {
+    if ([string]::Equals($Path, '~', [System.StringComparison]::Ordinal) -or $Path -cmatch '^~[\\/]') {
         # Home, as Test-Path expanded it: the Home of the location's provider (FileSystem only).
         $homeDir = if ($here) { [string]$loc.Provider.Home } else { '' }
-        if (-not $homeDir -or $homeDir.StartsWith('~')) { return '' }
+        if (-not $homeDir -or $homeDir.StartsWith('~', [System.StringComparison]::Ordinal)) { return '' }
         return Resolve-UmSshKeyPath ($homeDir.TrimEnd('\', '/') + '\' + $Path.Substring(1).TrimStart('\', '/')) $DeadlineMs
     }
     if ($Path -cnotmatch '::' -and $Path -cnotmatch '^[^\\/:]+:') {
@@ -214,9 +218,13 @@ function Wait-UmSshTask([System.Threading.Tasks.Task]$Task, [string]$Stage, [lon
     if ($stallMs.ContainsKey($Stage)) {
         $check = [System.Threading.Tasks.Task]::WhenAll([System.Threading.Tasks.Task[]]@($Task, [System.Threading.Tasks.Task]::Delay($stallMs[$Stage])))
     }
-    if (-not $check.Wait($remainingMs) -or (Test-UmSshExpired $DeadlineMs)) { return $false }
+    if (-not (Wait-UmSshTaskFor $check $remainingMs $Stage) -or (Test-UmSshExpired $DeadlineMs)) { return $false }
     return $true
 }
+# The two places that block on the clock, as functions: the timing sweep (test_R8_B3) swaps them for a fake clock and
+# drives every bounded wait across its deadline with no real sleep (catalogue TB-01).
+function Wait-UmSshTaskFor([System.Threading.Tasks.Task]$Task, [int]$Ms, [string]$Stage) { $Task.Wait($Ms) }
+function Start-UmSshSeamDelay([int]$Ms) { [System.Threading.Thread]::Sleep($Ms) }
 function Invoke-UmSshBounded([Type]$FuncType, [string]$Arg, [System.Reflection.MethodInfo]$Method, [string]$Stage) {
     # Method(Arg) on a worker thread, bounded by what is left of -TimeoutSeconds: its result, or $null when
     # the bound ran out. Throws when Method throws.
@@ -328,7 +336,7 @@ function Stop-UmSshTree([System.Diagnostics.Process]$Proc) {
 # runspace cannot do this: the host waits for it at exit, which held exit 124 for the whole stall.
 $receiptGraceMs = 2000
 $uploadMethod = [System.Net.WebClient].GetMethod('UploadString', [Type[]]@([string], [string]))
-$zipMethod = ([System.Linq.Enumerable].GetMethods() | Where-Object { $_.Name -ceq 'Zip' -and $_.GetParameters().Count -eq 3 } | Select-Object -First 1).MakeGenericMethod([string], [string], [string])
+$zipMethod = ([System.Linq.Enumerable].GetMethods() | Where-Object { [string]::Equals($_.Name, 'Zip', [System.StringComparison]::Ordinal) -and $_.GetParameters().Count -eq 3 } | Select-Object -First 1).MakeGenericMethod([string], [string], [string])
 function ConvertTo-UmSshFileUri([string]$Full) {
     # The file: URI of an absolute path with every segment escaped (EscapeDataString), so a literal '%41',
     # '%2e%2e', '#' or space in a folder or file name stays literal and the URI names exactly that file
@@ -336,25 +344,31 @@ function ConvertTo-UmSshFileUri([string]$Full) {
     # '\\?\' (backslashes) switches Win32 normalization OFF: '.', '..', a trailing dot or space, '/' and a device
     # name such as NUL are literal there, but the plain spelling a file: URI needs would normalize them to some
     # other file (adversary r2 pass on 1920987d A3). Such a path is refused, never rewritten.
-    # Win32 file names cannot hold U+0001-U+001F, so a path with one names no file: it is refused before any pattern
-    # runs, never trimmed ('\\?\C:\x\r.json' + LF lost its LF and named r.json: pass on f88cd18d A1).
-    if ($Full -cmatch '[\u0001-\u001F]') { throw [System.ArgumentException]::new('a path with a control character has no file: URI form') }
+    # Win32 file names cannot hold U+0000-U+001F, so a path with one names no file: it is refused before any pattern
+    # runs, never trimmed ('\\?\C:\x\r.json' + LF lost its LF and named r.json: pass on f88cd18d A1; U+0000 too,
+    # key hardening on fcc4a5c3).
+    if ($Full -cmatch '[\u0000-\u001F]') { throw [System.ArgumentException]::new('a path with a control character has no file: URI form') }
+    # Segments are compared ORDINALLY (see Confine-UmSshToDrive): only a segment that is exactly '', '.' or '..' is a dot
+    # segment; one made of ignorable code points, or '..' + U+200D, is an ordinary name (fable key on fcc4a5c3 B1).
+    $ord = [System.StringComparison]::Ordinal
+    # COM1-9 and LPT1-9, with the superscript digits 1-3 (U+00B9, U+00B2, U+00B3) Windows also reserves; the
+    # script stays ASCII, so those are built from their code points (pass on 443781c4 A2).
+    $sup = [string][char]0xB9 + [char]0xB2 + [char]0xB3
+    # Reserved are COM1-9 and LPT1-9 only (COM0 and LPT0 are ordinary names: pass on d6654262 A3). Win32 drops the
+    # spaces between the name and the dot or stream colon, so 'NUL .txt' and 'COM1 :s' are the device too (A4).
+    # Matched case-insensitively with the invariant culture: under tr-TR a culture-folded match missed 'conin$'
+    # (pass on f88cd18d A3).
+    $deviceRx = [regex]::new('^(?:CON|PRN|AUX|NUL|COM[1-9' + $sup + ']|LPT[1-9' + $sup + ']|CONIN\$|CONOUT\$) *(?:[.:]|\z)',
+        [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
     # Any path that starts with the exact '\\?\' prefix is literal, whatever follows: '/' is an ordinary character
     # there, so '\\?\C:/x/../r.json' names no ordinary file and is refused, never folded (pass on f88cd18d A2). Only
     # 'X:\' and 'UNC\' roots have a plain spelling; any other root (Volume{guid}, GLOBALROOT) has none.
-    if ($Full.StartsWith('\\?\', [System.StringComparison]::Ordinal)) {
-        if ($Full.IndexOf('/', 4) -ge 0) { throw [System.ArgumentException]::new('an extended path with a forward slash has no file: URI form') }
+    if ($Full.StartsWith('\\?\', $ord)) {
+        # A char search is ordinal; IndexOf('/') with a string is a CurrentCulture search that misses a '/' a
+        # combining or joining character follows ('/' + U+0301: fable key on fcc4a5c3 B2).
+        if ($Full.IndexOf([char]47, 4) -ge 0) { throw [System.ArgumentException]::new('an extended path with a forward slash has no file: URI form') }
         if ($Full -cnotmatch '^\\\\\?\\(?:[Uu][Nn][Cc]\\|[A-Za-z]:\\)') { throw [System.ArgumentException]::new('a device path has no file: URI form') }
         $parts = @($Full.Substring(4) -split '\\' | Select-Object -Skip 1)   # drops 'UNC' or 'C:'
-        # COM1-9 and LPT1-9, with the superscript digits 1-3 (U+00B9, U+00B2, U+00B3) Windows also reserves; the
-        # script stays ASCII, so those are built from their code points (pass on 443781c4 A2).
-        $sup = [string][char]0xB9 + [char]0xB2 + [char]0xB3
-        # Reserved are COM1-9 and LPT1-9 only (COM0 and LPT0 are ordinary names: pass on d6654262 A3). Win32 drops the
-        # spaces between the name and the dot or stream colon, so 'NUL .txt' and 'COM1 :s' are the device too (A4).
-        # Matched case-insensitively with the invariant culture: under tr-TR a culture-folded match missed 'conin$'
-        # (pass on f88cd18d A3).
-        $deviceRx = [regex]::new('^(?:CON|PRN|AUX|NUL|COM[1-9' + $sup + ']|LPT[1-9' + $sup + ']|CONIN\$|CONOUT\$) *(?:[.:]|\z)',
-            [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
         # The server and share of '\\?\UNC\srv\share' are the root, not file names: the plain spelling keeps a device
         # name or a trailing dot there as it is ('\\AUX\share', '\\srv.example.com.\share'), so only '', '.' and '..',
         # which the file: URI would fold away, are refused in them (pass on 48eb2228 A2).
@@ -362,7 +376,8 @@ function ConvertTo-UmSshFileUri([string]$Full) {
         if ($parts.Count -lt $rootCount) { throw [System.ArgumentException]::new('an extended UNC path with no share has no file: URI form') }
         for ($i = 0; $i -lt $parts.Count; $i++) {
             $s = $parts[$i]
-            if ($s -ceq '' -or $s -ceq '.' -or $s -ceq '..' -or ($i -ge $rootCount -and ($s -cmatch '[. ]\z' -or $deviceRx.IsMatch($s)))) {
+            if ($s.Length -eq 0 -or [string]::Equals($s, '.', $ord) -or [string]::Equals($s, '..', $ord) -or
+                ($i -ge $rootCount -and ($s -cmatch '[. ]\z' -or $deviceRx.IsMatch($s)))) {
                 throw [System.ArgumentException]::new('an extended path with literal dot, space or device-name segments has no file: URI form')
             }
         }
@@ -385,11 +400,15 @@ function ConvertTo-UmSshFileUri([string]$Full) {
     # folded here, below that root and never above it, before the URI exists. The URI folds '..' itself with the
     # server as its only root, so '\\localhost\C$\..\Windows\r.json' would lose the share 'C$' and name
     # '\\localhost\Windows\r.json' (pass on 48eb2228 A1).
-    if ($p.StartsWith('//')) {
+    if ($p.StartsWith('//', $ord)) {
         $segs = @($p.Substring(2).Split('/'))
-        if ($segs.Count -lt 2 -or @('', '.', '..') -contains $segs[0] -or @('', '.', '..') -contains $segs[1]) {
+        if ($segs.Count -lt 2 -or $segs[0].Length -eq 0 -or [string]::Equals($segs[0], '.', $ord) -or [string]::Equals($segs[0], '..', $ord) -or
+            $segs[1].Length -eq 0 -or [string]::Equals($segs[1], '.', $ord) -or [string]::Equals($segs[1], '..', $ord)) {
             throw [System.ArgumentException]::new('not a UNC file path')
         }
+        # The server goes into the URI's host unescaped, so only a plain host name (ASCII letters, digits, '.', '-', '_')
+        # is taken; any other ('\\' + U+0301 + 'srv', which an ordinal '//' test now sees as UNC) is refused, not guessed.
+        if ($segs[0] -cnotmatch '^[A-Za-z0-9._-]+\z') { throw [System.ArgumentException]::new('a UNC server name that is not a plain host name has no file: URI form') }
         # Win32 keeps a share's trailing dot or space ('\\srv\share.'), but the .NET Framework URI (Windows PowerShell
         # 5.1) strips it and names the share 'share': such a share has no file: form that holds on both engines.
         if ($segs[1] -cmatch '[. ]\z') { throw [System.ArgumentException]::new('a share name ending in a dot or space has no file: URI form') }
@@ -399,12 +418,16 @@ function ConvertTo-UmSshFileUri([string]$Full) {
     } else { throw [System.ArgumentException]::new('not an absolute file path') }
     $kept = [System.Collections.Generic.List[string]]::new()
     foreach ($s in $below) {
-        if ($s -eq '' -or $s -eq '.') { continue }
-        if ($s -eq '..') {
+        if ($s.Length -eq 0 -or [string]::Equals($s, '.', $ord)) { continue }
+        if ([string]::Equals($s, '..', $ord)) {
             if ($kept.Count -gt 0) { $kept.RemoveAt($kept.Count - 1) }
             elseif ($device) { throw [System.ArgumentException]::new('a device path whose .. leaves its drive or share has no file: URI form') }
             continue
         }
+        # Win32 never maps a device name inside a '\\.\' path ('\\.\C:\x\NUL' is a FILE called NUL), but the plain
+        # spelling the URI needs is the NUL device, so the receipt would be lost silently: refused (key hardening on
+        # fcc4a5c3, card UM-SSH-RECEIPT-DEVICE-PREFIX-DEVICE-NAME-1).
+        if ($device -and $deviceRx.IsMatch($s)) { throw [System.ArgumentException]::new('a device path with a device-name segment has no file: URI form') }
         $kept.Add($s)
     }
     return $prefix + '/' + ((@($rootSegs) + @($kept) | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
@@ -422,7 +445,7 @@ function Initialize-UmSshReceiptWriter([long]$DeadlineMs = $budgetMs) {
     $script:receiptWarm = $true
     if ($stallMs.ContainsKey('receipt-cold')) {
         $leftMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $DeadlineMs - $clock.ElapsedMilliseconds))
-        [System.Threading.Thread]::Sleep([Math]::Min($stallMs['receipt-cold'], $leftMs))
+        Start-UmSshSeamDelay ([Math]::Min($stallMs['receipt-cold'], $leftMs))
     }
     try {
         [void](ConvertTo-UmSshFileUri 'C:\um-ssh-warm\receipt.json')
@@ -472,7 +495,7 @@ $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
 Initialize-UmSshReceiptWriter   # the receipt writer's cold start is paid here, inside the bound and before ssh, not in the post-budget grace
 if (Test-UmSshExpired) { Exit-UmSshEarlyTimeout 'before starting ssh' }
-$proc =[System.Diagnostics.Process]::Start($psi)
+$proc = [System.Diagnostics.Process]::Start($psi)
 $proc.StandardInput.Close()   # MUT:stdin-close
 $outTask = $proc.StandardOutput.ReadLineAsync()
 $errTask = $proc.StandardError.ReadLineAsync()
