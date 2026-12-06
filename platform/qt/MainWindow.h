@@ -31,7 +31,6 @@
 #include <QItemSelectionModel>
 #include <QToolButton>
 #include "../../src/batch/LookAssistAnalysis.h"   // LookAssistFlavor, and the LookAssistAppliedMarker member below
-#include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
 #include "LookLabelPolicy.h"                        // look_label::LabelGrade member below (r16)
 #include "PlaybackInfoLabelPolicy.h"                // playback_info_label::Toggles member below
@@ -1050,9 +1049,6 @@ private:
     // r4 (adversary A4): bumped by every successful clip open; a deferred reopen scheduled under an older value
     // is a no-op, and so is one that fires while an export holds a clip (GUI block to final reopen).
     unsigned long long m_clipOpenGeneration = 0;
-    // RAW-LEVELS-AUTO-DETECT-1 r2 (adversary f89f0590 A10): bumped by every explicit RAW-level decision (Revert, Auto-fix,
-    // double-click, numeric entry, setSliders); a slider mark queued under an older value is dropped.
-    unsigned long long m_rawLevelsDecisionSerial = 0;
     // r5 (Dot 29eac4d5 A1): the file the last successful open loaded; receiptOwnedByLoadedClip compares it with
     // the active row. A refused direct receipt write is logged once per clip-open generation.
     QString m_loadedClipFileName;
@@ -2522,18 +2518,7 @@ private:
     uint16_t autoCorrectRawBlackLevel( void );
     uint16_t autoCorrectRawWhiteLevel( void );
     uint16_t restrictedLosslessDualIsoOutputWhiteLevel( void );
-    void applyRawLevelsAutoFix( ReceiptSettings *graded );
-    // RAW-LEVELS-AUTO-DETECT-1: thin GUI shims over src/batch/RawLevelsValidator
-    rawlevels::Policy rawLevelsImportPolicy( bool forceRemeasure );
-    void resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );
-    void markActiveRawLevelsSource( int source );
-    ReceiptSettings *rawLevelsActionOwner( void );
-    void markRawLevelsSourceForAction( int source, ReceiptSettings *owner, unsigned long long generation );
-    void setRawLevelSliders( int blackX10, int white );
-    void autoFixRawLevelsForRows( const QList<int> &rows );
-    void revertRawLevelsForRows( const QList<int> &rows );
-    QList<int> rawLevelsSelectedRows( void );
-    void setupRawLevelsActions( void );
+    void applyRawLevelsAutoFix( void );
     QRecentFilesMenu *m_pRecentFilesMenu;
     void selectDebayerAlgorithm( void );
     void enableCreativeAdjustments( bool enable );
