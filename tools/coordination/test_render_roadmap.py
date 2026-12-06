@@ -8,6 +8,7 @@ Run: py -3 -m unittest tools.coordination.test_render_roadmap -v
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import importlib.util
 import io
@@ -65,6 +66,8 @@ def owner_reference(text: str) -> bool:
     (r3, pass 7 A8) Scoped: the collapsed line counts only as a whole line of the "## Parked owner asks" section and the pointer only in the
     header above `generated_from:`, so a park note that quotes either is never read as the reference. (pass 8 A4) A CRLF checkout reads the same."""
     text = text.replace("\r\n", "\n")
+    if "\ngenerated_from:" not in text:   # (r6, sol r5 hardening) without the delimiter "the header" is the whole file, park notes included
+        raise AssertionError("the roadmap header delimiter `generated_from:` is missing from the rendered text")
     header = text.split("\ngenerated_from:", 1)[0]
     owner_section = text.split("\n## Parked owner asks\n", 1)[1].split("\n## ", 1)[0] if "\n## Parked owner asks\n" in text else ""
     return render_roadmap.OWNER_COLLAPSED_LINE in owner_section.splitlines() or "`card-queue.json` holds them" in header
@@ -2232,25 +2235,28 @@ class ParkedBudgetR2Tests(unittest.TestCase):
                     render_roadmap._render(data, 0, collapsed=True, **kwargs)
 
 
-class _CountingNote(str):
-    """A park note that counts its own whitespace splits: the per-row normalisation work render() does (r3, pass 7 A1)."""
-    splits = 0
-
-    def split(self, *args, **kwargs):
-        type(self).splits += 1
-        return super().split(*args, **kwargs)
-
-
 class ParkedBudgetR3Tests(unittest.TestCase):
-    """ROADMAP-RENDER-PARKED-BUDGET-1 r3: adversary pass 7 (review-adversary-ROADMAP-RENDER-PARKED-BUDGET-1-r2-d9c398e2)."""
+    """ROADMAP-RENDER-PARKED-BUDGET-1 r3: adversary pass 7 (review-adversary-ROADMAP-RENDER-PARKED-BUDGET-1-r2-d9c398e2).
+    (r6) The note normalisations are counted at `_normalise_note`, on plain str notes: only an exact str is memoised, so a counting str
+    subclass (the r3 way) is read directly every time, by design."""
 
-    @staticmethod
-    def counting_board(n: int, owner_n: int = 0) -> dict:
-        _CountingNote.splits = 0
-        rows = [row("PARK-%05d" % i, "parked", "2026-12-04T00:00:00Z", notes=_CountingNote("Ordinary parking %d. " % i * 20))
+    def setUp(self) -> None:
+        self.counts = {"splits": 0}
+        real = render_roadmap._normalise_note
+
+        def counted(raw):
+            self.counts["splits"] += 1
+            return real(raw)
+        patcher = mock.patch.object(render_roadmap, "_normalise_note", counted)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def counting_board(self, n: int, owner_n: int = 0) -> dict:
+        self.counts["splits"] = 0
+        rows = [row("PARK-%05d" % i, "parked", "2026-12-04T00:00:00Z", notes="Ordinary parking %d. " % i * 20)
                 for i in range(n)]
         rows += [row("OWN-%05d" % i, "parked", "2026-12-04T00:00:00Z", kind="factory", origin="owner",
-                     notes=_CountingNote("Owner parking %d. " % i * 20)) for i in range(owner_n)]
+                     notes="Owner parking %d. " % i * 20) for i in range(owner_n)]
         return {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T16:54:00Z", "rows": rows}
 
     # pass 7 A1: 22000 parked rows with 'Ordinary parking. '*300 notes took 20.4-20.8 s, past the drift wrapper's 12 s: every one of ~30
@@ -2262,8 +2268,9 @@ class ParkedBudgetR3Tests(unittest.TestCase):
                 data = self.counting_board(3000, owner_n)
                 text = render_roadmap.render(data)
                 self.assertLessEqual(render_roadmap._budget_size(text), ROADMAP_BUDGET_BYTES)
-                self.assertLessEqual(_CountingNote.splits, len(data["rows"]), "one normalisation per note, not one per render or probe")
-                _CountingNote.splits = 0
+                self.assertLessEqual(self.counts["splits"], len(data["rows"]), "one normalisation per note, not one per render or probe")
+                self.assertGreater(self.counts["splits"], 0, "the counter sees the render")
+                self.counts["splits"] = 0
                 self.assertEqual(text, render_roadmap.render(data), "the per-render note memo leaves the output unchanged")
 
     # pass 7 A1 sibling (lines 508/509, "the legacy three base renders also repeat their sorts"): every sort keyed each row on its canonical
@@ -2405,6 +2412,16 @@ class ParkedBudgetR3Tests(unittest.TestCase):
                 self.assertTrue(owner_reference(text))
                 self.assertTrue(owner_reference(text.replace("\n", "\r\n")))
 
+    # sol r5 hardening: a document with no `generated_from:` line has no header, so a park note's quote is no reference.
+    def test_r6_owner_reference_requires_the_header_delimiter(self) -> None:
+        data = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05",
+                "rows": [row("A", "parked", "2026-12-04", notes="`card-queue.json` holds them")]}
+        text = render_roadmap.render(data)
+        self.assertFalse(owner_reference(text))
+        for variant in (text.replace("generated_from:", "generated-from:"), text.replace("\n", "\r\n").replace("generated_from:", "x:")):
+            with self.subTest(crlf="\r\n" in variant), self.assertRaises(AssertionError):
+                owner_reference(variant)
+
 
 class MemoScopeTests(unittest.TestCase):
     """ROADMAP-RENDER-PARKED-BUDGET-1 r5: the memo scope is local to its caller (see MemoIsolationTests for the cross-call behaviour).
@@ -2545,6 +2562,73 @@ class ParkedBudgetR5Tests(unittest.TestCase):
             for small, big in zip(counts, counts[1:]):
                 self.assertEqual(big["_render"], small["_render"], "%s: the number of whole-board renders does not depend on n" % kind)
             self.assertLessEqual(counts[-1]["_render"], render_roadmap.OWNER_LIST_MAX + 5, "%s: one render per owner cap plus a constant" % kind)
+
+    @staticmethod
+    def traced_work(data: dict) -> dict:
+        """(r6, sol r5 hardening) The work `work` cannot see: every source line the renderer executes during one render(), and every element of
+        the board's row list it reads (the list is instrumented, so a full copy or scan of it per row shows as n*n reads). No clock."""
+        script = str(SCRIPT)
+        counts = {"lines": 0, "row_reads": 0}
+
+        class CountingRows(list):
+            def __iter__(self):
+                for item in list.__iter__(self):
+                    counts["row_reads"] += 1
+                    yield item
+
+            def __reversed__(self):
+                for item in list.__reversed__(self):
+                    counts["row_reads"] += 1
+                    yield item
+
+            def __getitem__(self, index):
+                got = list.__getitem__(self, index)
+                counts["row_reads"] += len(got) if isinstance(index, slice) else 1
+                return got
+
+            def copy(self):
+                counts["row_reads"] += len(self)
+                return list.copy(self)
+
+        def local(frame, event, arg):
+            if event == "line":
+                counts["lines"] += 1
+            return local
+
+        def tracer(frame, event, arg):
+            return local if frame.f_code.co_filename == script else None
+
+        data = dict(data, rows=CountingRows(data["rows"]))
+        old = sys.gettrace()
+        sys.settrace(tracer)
+        try:
+            render_roadmap.render(data)
+        finally:
+            sys.settrace(old)
+        return counts
+
+    def test_r6_uncounted_work_grows_linearly_in_every_input_class(self) -> None:
+        for kind in ("parked", "mixed", "owner", "open", "merged"):
+            counts = [self.traced_work(self.class_board(kind, n)) for n in (400, 800, 1600)]
+            for name in counts[0]:
+                with self.subTest(kind=kind, measure=name, counts=[c[name] for c in counts]):
+                    self.assertGreater(counts[0][name], 0, "the measure sees the render")
+                    for small, big in zip(counts, counts[1:]):   # n -> 2n: at most about double, never the square
+                        self.assertLessEqual(big[name], 2.2 * small[name] + 50)
+
+    def test_r6_the_work_measure_sees_a_row_list_copied_once_per_row(self) -> None:
+        """The measure is only worth keeping if it goes red on the mutation sol r5 named: one full row-list copy per row inside render."""
+        real_stats = render_roadmap._render_stats
+
+        def copying(data, collapsed=False):
+            for _ in data["rows"]:
+                list(data["rows"])
+            return real_stats(data, collapsed)
+        counts = []
+        with mock.patch.object(render_roadmap, "_render_stats", copying):
+            for n in (400, 800):
+                counts.append(self.traced_work(self.class_board("open", n)))
+        self.assertGreater(counts[1]["row_reads"], 3.5 * counts[0]["row_reads"], "doubling the rows quadruples the reads of a per-row copy")
 
     def test_r5_the_parked_boards_really_reach_the_shrink_tier(self) -> None:
         for kind in ("parked", "mixed", "owner"):
@@ -2710,6 +2794,119 @@ class MemoIsolationTests(unittest.TestCase):
             self.assertEqual(table_cards(text), table_cards(expected), "the open table is the clean render's")
         gc.collect()
         self.assertEqual(sum(1 for ref in refs if ref() is not None), 0)
+
+
+class _SplitsToSecond(str):
+    """Equal to "same" by value, yet split() yields ["second"]: the renderer must read the string it was given, not an equal one it saw earlier."""
+
+    def split(self, *args, **kwargs):
+        return ["second"]
+
+
+class _Unhashable(str):
+    __hash__ = None
+
+
+class _SchedulingNote(str):
+    """A note whose split() hands the running render's context to an event-loop callback, the way any callback scheduled mid-render does."""
+    loop = None
+    handles: list = []
+
+    def split(self, *args, **kwargs):
+        type(self).handles.append(type(self).loop.call_soon(lambda: None))
+        return str.split(self, *args, **kwargs)
+
+
+class MemoValueSemanticsTests(unittest.TestCase):
+    """ROADMAP-RENDER-PARKED-BUDGET-1 r6 (sol r5 blockers). Class: a memo whose answer can differ from the uncached call.
+    1. The note and UTC-day memos were keyed by the string's value, so an equal-valued string with its own split() read the first one's text,
+       and a string that cannot be hashed raised where the uncached call renders it. Only an exact `str` is memoised now.
+    2. A callback scheduled during a render copies the render's context; the context kept the scope's memo, and so every row of the board,
+       after the scope had ended. A closed scope's memo is empty and stays empty (a callback running later in that context fills nothing)."""
+
+    STAMP = "2026-12-04T00:00:00Z"
+
+    def board(self, note_a="same", note_b="same", stamp=None, generated=None, merged=None) -> dict:
+        stamp = stamp or self.STAMP
+        rows = [row("A", "parked", stamp, notes=note_a), row("B", "parked", stamp, notes=note_b),
+                row("OPEN-1", "queued", stamp), row("MERGED-1", "merged", stamp, merged_utc=merged or "2026-12-03T00:00:00Z")]
+        return {"schema": "mlv-app/card-queue/v1", "generated_utc": generated or "2026-12-05T00:00:00Z", "rows": rows}
+
+    def test_r6_an_equal_valued_string_with_its_own_split_renders_its_own_note(self) -> None:
+        text = render_roadmap.render(self.board("same", _SplitsToSecond("same")))
+        self.assertIn("- A (P3): same\n", text)
+        self.assertIn("- B (P3): second\n", text, "B's own split() decides B's note, as the uncached call reads it")
+        self.assertEqual(text, render_roadmap.render(self.board("same", "second")))
+        flipped = render_roadmap.render(self.board(_SplitsToSecond("same"), "same"))   # the other order: the subclass is seen first
+        self.assertIn("- A (P3): second\n", flipped)
+        self.assertIn("- B (P3): same\n", flipped)
+
+    def test_r6_a_string_that_cannot_be_hashed_renders_as_its_value_would(self) -> None:
+        plain = render_roadmap.render(self.board("wait", "wait"))
+        self.assertEqual(render_roadmap.render(self.board(_Unhashable("wait"), _Unhashable("wait"))), plain, "notes")
+        self.assertEqual(render_roadmap.render(self.board("wait", "wait", stamp=_Unhashable(self.STAMP))), plain, "source stamp")
+        self.assertEqual(render_roadmap.render(self.board("wait", "wait", generated=_Unhashable("2026-12-05T00:00:00Z"))), plain, "generated stamp")
+        self.assertEqual(render_roadmap.render(self.board("wait", "wait", merged=_Unhashable("2026-12-03T00:00:00Z"))), plain, "merged stamp")
+
+    def test_r6_drain_line_reads_a_string_that_cannot_be_hashed(self) -> None:
+        expected = render_roadmap.drain_line(self.board("wait"))
+        for name, kwargs in (("source", {"stamp": _Unhashable(self.STAMP)}), ("generated", {"generated": _Unhashable("2026-12-05T00:00:00Z")}),
+                             ("merged", {"merged": _Unhashable("2026-12-03T00:00:00Z")})):
+            with self.subTest(stamp=name):
+                self.assertEqual(render_roadmap.drain_line(self.board("wait", **kwargs)), expected)
+
+    def retained_after(self, entry) -> int:
+        """Rows still alive after `entry(board)` returned and the callbacks it scheduled ran, while their handles (and so contexts) are kept."""
+        import asyncio
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
+        _SchedulingNote.loop, _SchedulingNote.handles = loop, []
+        self.addCleanup(lambda: setattr(_SchedulingNote, "handles", []))
+        rows = [_Row(row("CARD-%d" % i, "parked", self.STAMP, notes=_SchedulingNote("wait %d" % i))) for i in range(5)]
+        refs = [weakref.ref(r) for r in rows]
+        board = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T00:00:00Z", "rows": rows}
+        entry(board)
+        del rows, board
+        loop.call_soon(loop.stop)
+        loop.run_forever()   # the scheduled callbacks run; the handles stay in _SchedulingNote.handles
+        gc.collect()
+        self.assertGreater(len(_SchedulingNote.handles), 0, "the scheduling note ran")
+        return sum(1 for ref in refs if ref() is not None)
+
+    def test_r6_a_callback_scheduled_during_a_render_does_not_keep_the_board(self) -> None:
+        self.assertEqual(self.retained_after(render_roadmap.render), 0)
+
+    def test_r6_a_callback_scheduled_during_a_drain_line_does_not_keep_the_board(self) -> None:
+        self.assertEqual(self.retained_after(lambda board: (render_roadmap.drain_line(board), render_roadmap.render(board))), 0)
+
+    def test_r6_a_closed_scope_stays_empty_when_its_context_is_entered_later(self) -> None:
+        captured = {}
+
+        class Capturing(str):
+            def split(self, *args, **kwargs):
+                captured["ctx"] = contextvars.copy_context()
+                return str.split(self, *args, **kwargs)
+
+        render_roadmap.render(self.board(Capturing("wait")))
+        later = _Row(row("LATER", "parked", self.STAMP, notes="n"))
+        ref = weakref.ref(later)
+        captured["ctx"].run(render_roadmap._canonical, later)   # a callback that runs in the render's context after the render ended
+        captured["ctx"].run(render_roadmap._note_text, "late  note")
+        captured["ctx"].run(render_roadmap._utc_day, self.STAMP)
+        del later
+        gc.collect()
+        self.assertIsNone(ref(), "the closed scope's memo took nothing from a later call")
+        memo = captured["ctx"].run(render_roadmap._MEMO.get)
+        self.assertTrue(memo is None or not (memo.rows or memo.notes or memo.days), "and holds nothing")
+
+    def test_r6_a_plain_string_is_still_memoised_inside_a_scope(self) -> None:
+        with render_roadmap._memo_scope():
+            render_roadmap._note_text("a  b")
+            render_roadmap._note_text("a  b")
+            render_roadmap._utc_day(self.STAMP)
+            memo = render_roadmap._MEMO.get()
+            self.assertEqual(memo.notes, {"a  b": "a b"})
+            self.assertEqual(list(memo.days), [self.STAMP])
 
 
 if __name__ == "__main__":

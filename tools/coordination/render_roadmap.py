@@ -229,13 +229,29 @@ def _instant(stamp: str) -> Fraction:
 class _Memo:
     """(ROADMAP-RENDER-PARKED-BUDGET-1 r5, sol r4 blocker) What one memo scope remembers: canonical row text by row identity, normalised
     notes and UTC days by content. One object per _memo_scope(), reachable only from that scope, so it dies with it: no call can read
-    another call's entries (a row edited between two renders is read afresh) and no completed board outlives its own scope."""
-    __slots__ = ("rows", "notes", "days")
+    another call's entries (a row edited between two renders is read afresh) and no completed board outlives its own scope.
+    (r6, sol r5 blockers) Two more rules. The note and day memos hold only an exact `str` as a key: an equal-valued subclass (its own split(),
+    no hash) is read directly, as the uncached call reads it. And a closed memo is emptied and refuses new entries: a callback scheduled during
+    a render copies the render's context, so the memo stays reachable after the scope; being empty and closed it keeps no board alive."""
+    __slots__ = ("rows", "notes", "days", "open")
 
     def __init__(self) -> None:
         self.rows: dict = {}    # {id(row): (row, canonical JSON)}: the row is kept, so a reused id() never returns another's text
-        self.notes: dict = {}   # {raw note: normalised note}
-        self.days: dict = {}    # {stamp: UTC day}
+        self.notes: dict = {}   # {raw note: normalised note}: exact `str` keys only
+        self.days: dict = {}    # {stamp: UTC day}: exact `str` keys only
+        self.open = True
+
+    def close(self) -> None:
+        self.open = False
+        self.rows.clear()
+        self.notes.clear()
+        self.days.clear()
+
+
+def _live_memo() -> "_Memo | None":
+    """The open scope's memo, else None: a memo whose scope has ended (reached through a context a callback captured) is never read or filled."""
+    memo = _MEMO.get()
+    return memo if memo is not None and memo.open else None
 
 
 # The innermost open memo scope of this thread or task, else None (every memo function then computes directly). A ContextVar, not a module
@@ -247,8 +263,8 @@ def _utc_day(stamp: str) -> date:
     """The UTC calendar day of a stamp (an offset can move it off the date its text starts with).
     (ROADMAP-RENDER-PARKED-BUDGET-1 r3, pass 7 A1 class sweep) memoised in the open scope: every owner cap re-read each open row's stamp
     as an exact instant (22000 open rows x 26 caps: 6.6 s)."""
-    memo = _MEMO.get()
-    if memo is None:
+    memo = _live_memo()
+    if memo is None or type(stamp) is not str:   # (r6) a str subclass is read as itself: equal by value is not the same string
         return _utc_day_of(stamp)
     day = memo.days.get(stamp)
     if day is None:
@@ -288,7 +304,7 @@ def _canonical(r: dict) -> str:
     whose stamps name the same instant, e.g. 00:00:00Z and 01:00:00+01:00) render in one order whatever the input order.
     (ROADMAP-RENDER-PARKED-BUDGET-1 r3, pass 7 A1) While render() runs, each row is serialised once, not once per sort (5 sorts of every
     row: 110000 dumps of 5400-char rows on a 22000-row board). The memo keeps the row itself, so a reused id() never returns another's text."""
-    memo = _MEMO.get()
+    memo = _live_memo()
     if memo is None:
         return json.dumps(r, sort_keys=True, ensure_ascii=True)
     hit = memo.rows.get(id(r))
@@ -321,13 +337,17 @@ def _note_text(raw: str) -> str:
     """A park note with its whitespace normalised. (ROADMAP-RENDER-PARKED-BUDGET-1 r3, pass 7 A1) memoised in the open scope: every owner
     cap, layout and ladder probe re-split each raw note, 33 times per row, and 22000 5400-char notes took 20 s against the drift wrapper's
     12 s. The scope's memo dies with it, so it holds one board's notes at most."""
-    memo = _MEMO.get()
-    if memo is None:
-        return " ".join(raw.split())
+    memo = _live_memo()
+    if memo is None or type(raw) is not str:   # (r6) a str subclass is read as itself: its own split(), and it may not be hashable
+        return _normalise_note(raw)
     text = memo.notes.get(raw)
     if text is None:
-        text = memo.notes[raw] = " ".join(raw.split())
+        text = memo.notes[raw] = _normalise_note(raw)
     return text
+
+
+def _normalise_note(raw: str) -> str:
+    return " ".join(raw.split())
 
 
 def _note(r: dict, limit: int = NOTE_MAX) -> str:
@@ -431,11 +451,13 @@ def _memo_scope():
     scopes in module globals, which let a render that overlapped another reuse the stale canonical text of a row edited since (an independent
     CLI queue read held the scope open) and kept every completed board until the count reached zero. Every public entry that fills a memo
     (render, drain_line, main's load) enters this scope, so no caller leaves a memo behind."""
-    token = _MEMO.set(_Memo())
+    memo = _Memo()
+    token = _MEMO.set(memo)
     try:
         yield
     finally:
         _MEMO.reset(token)
+        memo.close()   # (r6) a callback's captured context still names this memo: it is empty and closed, so it keeps no row
 
 
 def _render_tiers(data: dict) -> str:
