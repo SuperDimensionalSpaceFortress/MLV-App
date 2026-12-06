@@ -627,6 +627,41 @@ TEST(PlaybackAudioStartSession, R11P25A1A2_OneDeadlineSnapshotOfFinalOutcomes)
     ASSERT_TRUE(mw.contains(QStringLiteral("if( avSyncBarrierPassed ) settleAvSyncResyncAwait( &avSyncFinalOutcomes );")));
 }
 
+// r11 fix iteration 2 (sol adversary pass 26 A1 on 3bda267b): the report wait is relative (QMutex::tryLock(ms)); a GUI descheduled
+// between msUntil and the call, or a lock taken late, returned true after the one deadline. The snapshot reads only when the clock,
+// read after the report lock, is still inside the deadline. Swept with a fake clock: the post-lock time from deadline - 50 ms to
+// deadline + 50 ms in 1 ms steps (101 points); passed exactly when it is not past the deadline, and nothing is read otherwise.
+TEST(PlaybackAudioStartSession, R11P26A1_ASnapshotPastItsDeadlineReadsNothing)
+{
+    using playback_audio_start::SyncFinishGate;
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point deadline = Clock::now() + std::chrono::hours(1);   // the gate hold itself never runs out here
+    int points = 0;
+    for (int offsetMs = -50; offsetMs <= 50; ++offsetMs)
+    {
+        SyncFinishGate gate;
+        int locks = 0;
+        int unlocks = 0;
+        int reads = 0;
+        const Clock::time_point afterLock = deadline + std::chrono::milliseconds(offsetMs);
+        const bool passed = playback_audio_start::finalOutcomeSnapshot(gate, deadline,
+            [&](Clock::time_point) { ++locks; return true; },
+            [&]() { ++unlocks; },
+            [&]() { ++reads; },
+            [&]() { return afterLock; });
+        ASSERT_EQ(offsetMs <= 0, passed);
+        ASSERT_EQ(passed ? 1 : 0, reads);
+        ASSERT_EQ(1, locks);
+        ASSERT_EQ(1, unlocks);              // the report lock is released either way
+        ASSERT_TRUE(gate.wait(0));          // and so is the gate
+        ++points;
+    }
+    ASSERT_EQ(101, points);
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    const QString snap = bodyBetween(audio, QStringLiteral("bool AudioPlayback::finalSyncOutcomes("), QStringLiteral("\n}\n"));
+    ASSERT_TRUE(snap.contains(QStringLiteral("[]() { return std::chrono::steady_clock::now(); }")));
+}
+
 // r11 fix iteration 1 (sol adversary pass 25 A4 on c85eced8): 24 fps; the frame-0 sync's slow reopen is rejected as stale (Drop
 // Frame off during it), then Drop Frame on and frame 12 lands in the same Play. The stale report used to fill the Play's slot, so the
 // summary read sync_frame=0 seek_frame=-1 sink=stale. A stale report is no audio start: a later one replaces it; a real start is kept.

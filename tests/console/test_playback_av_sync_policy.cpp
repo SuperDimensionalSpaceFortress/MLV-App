@@ -2291,6 +2291,12 @@ TEST( PlaybackAvSyncPolicy, R11B4_TheHandOffStampIsTakenAtThePresenter )
     const int swapAt3 = window.indexOf( QStringLiteral( "        glContext->swapBuffers(this);\n" ) );
     const int swapStamp3 = window.indexOf( QStringLiteral( "m_lastPresentTailTiming.swap_return_stage_time = mlv_stage_timing_now();" ), swapAt3 );
     AV_CHECK( swapAt3 > 0 && swapStamp3 > swapAt3 && swapStamp3 - swapAt3 < 400, "the window stamps its own swap return" );
+    // r11 fix iteration 2 (sol pass 26 A2 on 3bda267b): the stamp is the swap's very next statement (no telemetry clock read first)
+    AV_CHECK( window.mid( swapAt3, swapStamp3 - swapAt3 ).trimmed() == QStringLiteral( "glContext->swapBuffers(this);" ),
+              "the swap-return stamp directly follows the swap" );
+    // and the pixmap hand-off is stamped by the statement right after setPixmap (sibling MainWindow.cpp:7734)
+    AV_CHECK( source.contains( QStringLiteral( "        m_pGraphicsItem->setPixmap( pic );\n        notePresentHandOff( true );" ) ),
+              "the pixmap swap is stamped at once" );
     AV_CHECK( source.contains( QStringLiteral( "presentHandOffStageTime = playback_av_sync::presentHandOffStageTime( presentHandOffStageTime, m_lastPresentTailTiming.swap_return_stage_time );" ) ),
               "the window presenter's hand-off is its swap return" );
     for( double presenterS = 0.5; presenterS <= 2.0; presenterS += 0.125 )
