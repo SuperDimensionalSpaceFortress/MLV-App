@@ -864,17 +864,17 @@ function Invoke-UmRun([string]$Step, [string]$JobFile, [string[]]$Side, [string]
     # a drop refusal that says the job was never made visible is no job the agent can own (STAGE_CAP_EXCEEDED); any other end (UMRUN_RETURNED, UNRESOLVED:,
     # an untyped error) may have left a job, so it stays STAGE_UNRESOLVED, and the text says the exit was in time.
     # r8 fix iteration 1 (adversary pass 17 A1/A2/A3 on c0cc74f1): the in-time exit is told apart however the cap passed after it (capPassedAt). Its output
-    # is read only when it was taken in time ('log'). Two more ends are no job the agent can own: um-run's own pre-drop refusals (SHARE_ACCESS_DENIED, um-run.ps1
-    # :188; 'No agent heartbeat', :191, both before the drop at :205) and a retraction; and UMRUN_RETURNED means the job ENDED (its result lands by name).
+    # is read only when it was taken in time ('log'). um-run's own pre-drop refusals are no job the agent can own either (SHARE_ACCESS_DENIED, um-run.ps1
+    # :188; 'No agent heartbeat', :191, both before the drop at :205).
     if ($c.timedOut -and $c.endedInTime) {
         if ($c.capPassedAt -ceq 'log') {
             $seenLine = Get-LastLine $c.out '^UMRUN_ERROR '
             $seenMsg = $(if ($seenLine) { $seenLine.Substring('UMRUN_ERROR '.Length).Trim() } else { '' })
-            if ($seenMsg -match '^(UMRUN_NOT_AFTER_CAP_PASSED|UMRUN_NOT_AFTER_PLACEMENT_STALL|UMRUN_MOVE_ACCESS_DENIED|UMRUN_JOB_METADATA_VERIFY_FAILED|SHARE_ACCESS_DENIED)(\s|$)' -or $seenMsg -match '^(No agent heartbeat|RETRACTED:)') {
-                Stop-Nightly 'STAGE_CAP_EXCEEDED' "um-run $Step ($JobId) exited in time (exit $($c.exitSeenInTime)) with a refusal before any claim: the job was never made visible or never claimed, nothing was submitted ($seenMsg); the $MaxTotalSec s cap passed before the result was used ($($c.capState)), so nothing more is done"
-            }
-            if ($c.exitSeenInTime -eq 0 -and $c.out -match '(?m)^UMRUN_RETURNED\s*$') {
-                Stop-Nightly 'STAGE_CAP_EXCEEDED' "um-run $Step ($JobId) returned in time (exit 0): the job ended and its result is in the outbox by name; the $MaxTotalSec s cap passed before it was read ($($c.capState)), so it is not read in this call"
+            # r8 fix iteration 2 (adversary pass 18 A4/A5 on 5a3e7962): only refusals thrown BEFORE the job was ever visible count. A retraction (RETRACTED:,
+            # um-run.ps1 :514-523) withdraws a job the agent may already have listed, and UMRUN_RETURNED is not proof the job ended (the result reader takes
+            # any object at its name, unchecked, and it is never read here past the cap): both stay STAGE_UNRESOLVED below, as before this card.
+            if ($seenMsg -match '^(UMRUN_NOT_AFTER_CAP_PASSED|UMRUN_NOT_AFTER_PLACEMENT_STALL|UMRUN_MOVE_ACCESS_DENIED|UMRUN_JOB_METADATA_VERIFY_FAILED|SHARE_ACCESS_DENIED)(\s|$)' -or $seenMsg -match '^No agent heartbeat') {
+                Stop-Nightly 'STAGE_CAP_EXCEEDED' "um-run $Step ($JobId) exited in time (exit $($c.exitSeenInTime)) with a refusal thrown before any job was published: the job was never made visible, nothing was submitted ($seenMsg); the $MaxTotalSec s cap passed before the result was used ($($c.capState)), so nothing more is done"
             }
         }
         Stop-Nightly 'STAGE_UNRESOLVED' "um-run for $JobId exited in time (exit $($c.exitSeenInTime)), but the $MaxTotalSec s cap passed before its $(if ($c.capPassedAt -ceq 'log') { 'result was used' } else { 'output was taken, so its output is not read' }) ($($c.capState)); the agent may still own $JobId (not retried)"

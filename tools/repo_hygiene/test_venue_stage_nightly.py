@@ -2546,7 +2546,7 @@ class BoundedProbePausedParentTests(unittest.TestCase):
                       "UMRUN_NOT_AFTER_CAP_PASSED the cap passed before the claim (fixture)")
 
     # r8 fix iteration 1 (adversary pass 17 A2 on c0cc74f1): um-run's own refusals before its drop (um-run.ps1 :188/:191, the drop is :205) and a retraction
-    PRE_DROP = ("SHARE_ACCESS_DENIED \\\\h\\s", "No agent heartbeat at \\\\h\\s\\heartbeat.txt (fixture)", "RETRACTED: stage-job was never claimed (fixture)")
+    PRE_DROP = ("SHARE_ACCESS_DENIED \\\\h\\s", "No agent heartbeat at \\\\h\\s\\heartbeat.txt (fixture)")
     OUTPUT_TAKE_PREFIX = "    $out = $(if ($outTask.IsCompleted)"
 
     def um_run_with_real_child(self, cases: list[tuple[str, int]], log_stall_ms: int, output_pause_ms: int = 0) -> list[str]:
@@ -2597,8 +2597,11 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         # r8 fix iteration 1 (adversary pass 17 A2 on c0cc74f1): um-run's own pre-drop refusals and a retraction are no job the agent can own either, and
         # UMRUN_RETURNED means the job ended. RED on c0cc74f1: all four said STAGE_UNRESOLVED "may still own".
         refusals = list(self.PRE_VISIBILITY) + list(self.PRE_DROP)
-        cases = ([(f"UMRUN_ERROR {m}", 1) for m in refusals] + [("UMRUN_RETURNED", 0)]
-                 + [("UMRUN_ERROR UNRESOLVED: the agent claimed it (fixture)", 1)])
+        # r8 fix iteration 2 (adversary pass 18 A4/A5 on 5a3e7962): UMRUN_RETURNED (no proof the job ended: the result reader takes any object at its name)
+        # and RETRACTED: (a withdrawn job the agent may already have listed) are controls: they may still be owned. RED on 5a3e7962: both STAGE_CAP_EXCEEDED.
+        controls = [("UMRUN_RETURNED", 0), ("UMRUN_ERROR UNRESOLVED: the agent claimed it (fixture)", 1),
+                    ("UMRUN_ERROR RETRACTED: stage-job was withdrawn after the agent listed it (fixture)", 1)]
+        cases = [(f"UMRUN_ERROR {m}", 1) for m in refusals] + controls
         results = self.um_run_with_real_child(cases, log_stall_ms=6000)
         for m, result in zip(refusals, results):
             with self.subTest(refusal=m.split(" ")[0]):
@@ -2608,17 +2611,14 @@ class BoundedProbePausedParentTests(unittest.TestCase):
                 self.assertIn("nothing was submitted", result)
                 self.assertNotIn("may still own", result)
                 self.assertNotIn("did not finish inside", result)
-        returned, unresolved = results[len(refusals):]
-        with self.subTest(control="UMRUN_RETURNED"):
-            self.assertTrue(returned.startswith("STOP|STAGE_CAP_EXCEEDED|"), returned)
-            self.assertIn("returned in time (exit 0): the job ended", returned)
-            self.assertNotIn("may still own", returned)
-        # control: a job the agent claimed (UNRESOLVED:) may still be owned; the text says the exit was in time
-        with self.subTest(control="UNRESOLVED"):
-            self.assertTrue(unresolved.startswith("STOP|STAGE_UNRESOLVED|"), unresolved)
-            self.assertIn("may still own stage-job", unresolved)
-            self.assertIn("exited in time (exit 1)", unresolved)
-            self.assertNotIn("did not finish inside", unresolved)
+        # controls: a job um-run may have left with the agent; the text says the exit was in time
+        for (line, code), result in zip(controls, results[len(refusals):]):
+            with self.subTest(control=line[:30]):
+                self.assertTrue(result.startswith("STOP|STAGE_UNRESOLVED|"), result)
+                self.assertIn("may still own stage-job", result)
+                self.assertIn(f"exited in time (exit {code})", result)
+                self.assertNotIn("did not finish inside", result)
+                self.assertNotIn("nothing was submitted", result)
 
     def test_r8_fi1_a1_an_exit_seen_in_time_whose_output_was_taken_late_is_never_called_outliving(self) -> None:
         # adversary pass 17 A1 on c0cc74f1 (:538): the child exits at once and the wait sees it in time; the parent pauses 6 s before it takes the output, past
