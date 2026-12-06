@@ -100,7 +100,9 @@ Probe observeCuda( bool runProbe )
                 if( std::chrono::steady_clock::now() >= deadline ) return;
                 // r18 (adversary a3ad0e1d:A1): the loader's own stages (the DLL load and the backend create, each behind a wedge
                 // read) refuse on this thread once the deadline has come, before the window's thread wakes to wedge the session
-                llrpGpuPlaybackReconSetProbeDeadlineForThisThread( std::max<long long>( 0, std::chrono::duration_cast<std::chrono::microseconds>( deadline - std::chrono::steady_clock::now() ).count() ) );
+                // r18 (6a14e44d:A1): the loader's clock is sampled BEFORE what is left is measured (a pause between the two can
+                // only bring the loader's deadline earlier; the r18 setter sampled after, so a pause there moved it later)
+                const long long probeClock = llrpGpuPlaybackReconProbeClockNow(); llrpGpuPlaybackReconSetProbeDeadlineForThisThread( probeClock, std::max<long long>( 0, std::chrono::duration_cast<std::chrono::microseconds>( deadline - std::chrono::steady_clock::now() ).count() ) );
                 // Loads igpu_recon_cuda.dll, resolves its symbols, creates the backend and checks the ABI; 0 on any failure.
                 // r2 (adversary A1, key3 H6 on d1312e56): it creates the backend the setting selects, by name, never one an
                 // inherited GUI-marked MLVAPP_GPU_PLAYBACK_RECON_BACKEND or MLVAPP_GPU_RECON/EXPORT_BACKEND names. A usable

@@ -447,6 +447,22 @@ def bounded_worker_stages_missing_a_deadline_read(rel: str, text: str):
     return missing
 
 
+def probe_deadline_handoff_problems(line: str):
+    """r18 (adversary 6a14e44d:A1): the setter used to sample the loader's clock itself, after the caller had measured what
+    was left, so a worker paused in between moved the loader's deadline later than the waiter's. The handoff line samples
+    llrpGpuPlaybackReconProbeClockNow() in a statement of its own, before the measure, and passes that sample."""
+    problems = []
+    sample = re.search(r"const long long (\w+) = llrpGpuPlaybackReconProbeClockNow\(\);", line)
+    measure = line.find("deadline - std::chrono::steady_clock::now()")
+    if not sample:
+        problems.append("no clock sample in a statement of its own")
+    elif measure < 0 or sample.end() > measure:
+        problems.append("the clock is not sampled before what is left is measured")
+    elif not re.search(r"llrpGpuPlaybackReconSetProbeDeadlineForThisThread\(\s*" + sample.group(1) + r"\s*,", line):
+        problems.append("the sample is not what the setter is handed")
+    return problems
+
+
 def loader_wedge_read_ignores_the_probe_deadline(source: str):
     """r18 (adversary a3ad0e1d:A1): llrpGpuPlaybackReconWedged() (the read before LoadLibrary and before create) answers 1 on a
     probe thread past its handed-over deadline. Returns what is missing."""
@@ -534,6 +550,14 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         pb = (REPO_ROOT / "platform/qt/PlaybackBackend.cpp").read_text(encoding="utf-8")
         handoff = [line for line in pb.split("\n") if PROBE_DEADLINE_HANDOFF in line]
         self.assertEqual(1, len(handoff), handoff)
+        # r18 (adversary 6a14e44d:A1): the loader's clock is sampled before what is left is measured, and handed over with it
+        self.assertEqual([], probe_deadline_handoff_problems(handoff[0]))
+        self.assertNotEqual([], probe_deadline_handoff_problems(
+            "llrpGpuPlaybackReconSetProbeDeadlineForThisThread( std::max<long long>( 0, std::chrono::duration_cast<"
+            "std::chrono::microseconds>( deadline - std::chrono::steady_clock::now() ).count() ) );"))   # the 6a14e44d line
+        self.assertNotEqual([], probe_deadline_handoff_problems(
+            "llrpGpuPlaybackReconSetProbeDeadlineForThisThread( std::max<long long>( 0, std::chrono::duration_cast<std::chrono::"
+            "microseconds>( deadline - std::chrono::steady_clock::now() ).count() ), llrpGpuPlaybackReconProbeClockNow() );"))
         self.assertNotEqual([], bounded_worker_stages_missing_a_deadline_read("platform/qt/PlaybackBackend.cpp",
                                                                               pb.replace(handoff[0] + "\n", "", 1)))
         lr = LLRAWPROC_C.read_text(encoding="utf-8", errors="replace")

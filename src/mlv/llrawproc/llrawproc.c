@@ -1308,12 +1308,12 @@ void llrpGpuPlaybackReconSetWedged(int wedged)
 {
     InterlockedExchange(&g_llrawproc_gpu_recon_wedged, wedged ? 1 : 0);
 }
-void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long remaining_us) { LARGE_INTEGER now, freq; g_llrawproc_gpu_recon_probe_deadline_qpc = 0; if(QueryPerformanceCounter(&now) && QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) g_llrawproc_gpu_recon_probe_deadline_qpc = now.QuadPart + (LONGLONG)((double)remaining_us * (double)freq.QuadPart / 1000000.0); }   /* r18 (a3ad0e1d:A1): what is left, from now; none left = the deadline has come */
+void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long sampled_qpc, long long remaining_us) { LARGE_INTEGER freq; g_llrawproc_gpu_recon_probe_deadline_qpc = 0; if(QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) g_llrawproc_gpu_recon_probe_deadline_qpc = (LONGLONG)sampled_qpc + (LONGLONG)((double)remaining_us * (double)freq.QuadPart / 1000000.0); }   /* r18 (a3ad0e1d:A1; 6a14e44d:A1): what was left when the caller measured it, from a clock sampled BEFORE that measure, so a pause can only bring the deadline earlier */
 int llrpGpuPlaybackReconWedged(void)
 {
     LARGE_INTEGER now; return InterlockedCompareExchange(&g_llrawproc_gpu_recon_wedged, 0, 0) != 0 || (g_llrawproc_gpu_recon_probe_deadline_qpc != 0 && QueryPerformanceCounter(&now) && now.QuadPart >= g_llrawproc_gpu_recon_probe_deadline_qpc);   /* r18 (a3ad0e1d:A1): past this probe thread's own deadline, every loader stage refuses as if wedged */
 }
-
+long long llrpGpuPlaybackReconProbeClockNow(void) { LARGE_INTEGER now; return QueryPerformanceCounter(&now) ? (long long)now.QuadPart : 0; }   /* r18 (6a14e44d:A1): the loader's clock, sampled by the probe worker before it measures what is left */
 /* The user's explicit DLL path, or NULL when none is set. */
 static const char * llrawproc_gpu_recon_backend_dll_env(int prefer_playback_dll)
 {
@@ -5033,7 +5033,7 @@ int llrpGpuPlaybackReconBackendInstalled(void)
 {
     return 0;
 }
-void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long remaining_us) { (void)remaining_us; }
+void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long sampled_qpc, long long remaining_us) { (void)sampled_qpc; (void)remaining_us; } long long llrpGpuPlaybackReconProbeClockNow(void) { return 0; }
 void llrpGpuPlaybackReconSetWedged(int wedged)
 {
     (void)wedged;

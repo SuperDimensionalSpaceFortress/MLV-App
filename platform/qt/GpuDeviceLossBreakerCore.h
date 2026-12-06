@@ -289,12 +289,48 @@ inline std::size_t nanWithPayloadEnd(const std::string & key, std::size_t start,
     return (closeOptional && i == end) ? i : std::string::npos;
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r18 (adversary 6a14e44d:A8): a special value as the legacy msvcrt printf writes it ("1.#QNAN",
+ * "1.#QNAN0", "1.#INF00", "-1.#IND", "1.#QNAN0e+000", "1.#QO"), in a key, so lower case: an optional sign, digits, an optional
+ * point and digits, "#", one to four letters, digits, an optional exponent. Returns the index just past it when one starts at
+ * start (and is not followed by a letter or digit within end), else std::string::npos. */
+inline std::size_t msvcrtSpecialEnd(const std::string & key, std::size_t start, std::size_t end)
+{
+    std::size_t i = start;
+    const auto digit = [&key](std::size_t k) { return key[k] >= '0' && key[k] <= '9'; };
+    if (i < end && (key[i] == '+' || key[i] == '-')) ++i;
+    const std::size_t first = i;
+    while (i < end && digit(i)) ++i;
+    if (i == first) return std::string::npos;
+    if (i < end && key[i] == '.')
+        for (++i; i < end && digit(i); ++i) {}
+    if (i >= end || key[i] != '#') return std::string::npos;
+    ++i;
+    // qnan / snan / inf / ind, or what msvcrt's rounding of that text prints at a small precision ("1.#QO", "1.#J", "-1.#IO",
+    // "1.#R"): one to four letters (the msvcrt.dll sprintf oracle in the r18 run dir's a8_harness.cpp printed each of them)
+    std::size_t word = 0;
+    while (i + word < end && word < 5 && key[i + word] >= 'a' && key[i + word] <= 'z') ++word;
+    if (word == 0 || word > 4) return std::string::npos;
+    for (i += word; i < end && digit(i); ++i) {}
+    if (i < end && key[i] == 'e')
+    {
+        std::size_t k = i + 1;
+        if (k < end && (key[k] == '+' || key[k] == '-')) ++k;
+        const std::size_t expFirst = k;
+        while (k < end && digit(k)) ++k;
+        if (k > expFirst) i = k;
+    }
+    if (i < end && ((key[i] >= 'a' && key[i] <= 'z') || digit(i))) return std::string::npos;
+    return i;
+}
+
 /* A word as a number prints: QVariant and QString::number give "1", "-2.5", "1e+03", "inf" and "nan". In a key, so lower
  * case. */
 inline bool isNumberWord(const std::string & key, std::size_t start, std::size_t end)
 {
     // r18 (adversary 383db220:A3): "nan(payload)" too, which UCRT strtod reads whole
     if (nanWithPayloadEnd(key, start, end, true) == end) return true;
+    // r18 (adversary 6a14e44d:A8): and the legacy msvcrt spellings ("1.#QNAN", "-1.#IND00")
+    if (msvcrtSpecialEnd(key, start, end) == end) return true;
     std::size_t i = start;
     if (i < end && (key[i] == '+' || key[i] == '-')) ++i;
     // r17 (adversary 43ca31af:A3): "Infinity" too, as .NET, JavaScript and strtod spell it
@@ -396,6 +432,14 @@ inline bool namesACard(const std::string & key)
                 if (nanEnd != std::string::npos)
                 {
                     ts = nanEnd;
+                    continue;
+                }
+                // r18 (adversary 6a14e44d:A8): a legacy msvcrt special ("1.#qnan" of "1.#QNAN;5") is one number, although
+                // its "#" is no token character
+                const std::size_t specialEnd = msvcrtSpecialEnd(key, nanAt, end);
+                if (specialEnd != std::string::npos)
+                {
+                    ts = specialEnd;
                     continue;
                 }
                 std::size_t te = ts;

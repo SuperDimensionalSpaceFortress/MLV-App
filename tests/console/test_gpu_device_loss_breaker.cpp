@@ -736,6 +736,27 @@ TEST(GpuDeviceLossBreaker, AGeneratedNanWithAPayloadNeverNamesACardAndAModelWord
         ASSERT_TRUE(held.verdict == core::IdentityVerdict::Record);
     }
     ASSERT_TRUE(core::namesACard(core::rendererKey("NVIDIA GeForce RTX 3060 true")));   // a model word beside it still names one
+    // r18 (adversary 6a14e44d:A8): the legacy msvcrt printf spellings of NaN and infinity, as the finding printed them with
+    // msvcrt.dll's sprintf (%g, %f, %e); the r18 run dir's a8_harness.cpp also runs msvcrt's own sprintf as the oracle
+    const std::vector<std::string> specials = {"1.#QNAN", "1.#INF", "-1.#INF", "1.#QNAN0", "1.#QNAN0e+000", "-1.#IND",
+                                               "-1.#IND00", "1.#INF00", "1.#INF0e+000", "-1.#IND0e+000", "1.#SNAN", "-1.#QNAN",
+                                               "1.#QO", "1.#J", "-1.#IO", "1.#R"};   // the last four: msvcrt's rounded forms
+    int specialCases = 0;
+    for (const std::string &special : specials)
+    {
+        for (const std::string &pre : {std::string(""), std::string("."), std::string("("), std::string("'")})
+            for (const std::string &post : {std::string(""), std::string("."), std::string(")"), std::string(";5"), std::string(",610.74")})
+            {
+                const std::string stored = pre + special + post;
+                ASSERT_EQ(stored + " no-card", stored + (core::namesACard(core::rendererKey(stored)) ? " card" : " no-card"));
+                ++specialCases;
+            }
+        const core::IdentityCheck held = core::checkIdentity(Id{special, "550.54"}, {Id{"NVIDIA GeForce RTX 4090", "550.54"}}, Id());
+        ASSERT_TRUE(held.verdict == core::IdentityVerdict::Record);
+        const std::string withModel = "NVIDIA RTX " + special;
+        ASSERT_EQ(withModel + " card", withModel + (core::namesACard(core::rendererKey(withModel)) ? " card" : " no-card"));
+    }
+    ASSERT_EQ(16 * 4 * 5, specialCases);
 }
 
 TEST(GpuDeviceLossBreaker, NoticesNeverAskForARebootOrRestart)
