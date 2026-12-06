@@ -75,7 +75,9 @@ import json
 import re
 import sys
 import calendar
+import contextlib
 import functools
+import threading
 from datetime import date, datetime, timedelta
 from fractions import Fraction   # exact instants: a rational number has no precision context to round in
 import math
@@ -372,7 +374,8 @@ def _longest_owner_list(stats: tuple) -> int:
 
 def drain_line(data: dict) -> str:
     """One line for the board snapshot (inflight.md); no trailing newline."""
-    open_rows, _parked, _days, landed, queued = _stats(data)
+    with _memo_scope():   # (r4) _stats fills the day and row memos: a caller that never renders must not keep them
+        open_rows, _parked, _days, landed, queued = _stats(data)
     landed_total, queued_total = sum(landed.values()), sum(queued.values())
     return "Product drain: %d open, %d landed vs %d queued over %d UTC days (card-queue %s): %s" % (
         len(open_rows), landed_total, queued_total, WINDOW_DAYS, data["generated_utc"],
@@ -390,20 +393,35 @@ def render(data: dict) -> str:
     """The roadmap text. Each owner list starts at OWNER_LIST_MAX rows and all of them shrink, one row at a time, while the file is
     over ROADMAP_BUDGET_BYTES (_budget_size); product and playback rows are never dropped (a file over budget at cap 0 is over on
     product alone). The collapsed tier drops resolved product-kind owner asks from "Parked with reason"; table rows are never dropped."""
-    if not _RENDER_DEPTH[0]:
-        _CANONICAL_MEMO["rows"] = {}
-    _RENDER_DEPTH[0] += 1
-    try:
+    with _memo_scope():
         return _render_tiers(data)
-    finally:   # (r3, pass 7 A1) the note, day and row memos live for one render() only; (pass 8 A3) the outermost one clears them, so a
-        _RENDER_DEPTH[0] -= 1   # nested or concurrent render() never empties the memos of one still running (every memo entry is exact)
+
+
+@contextlib.contextmanager
+def _memo_scope():
+    """(r3, pass 7 A1) the note, day and row memos live for one outermost scope only; (pass 8 A3) only the outermost scope clears them, so a
+    nested or concurrent render() never empties the memos of one still running (every memo entry is exact).
+    (r4, sol r3 blocker) The depth is a read-modify-write on state shared by every thread: two renders that both read depth 2 before
+    either stored left it at 1, so no later render ever reached 0 and the completed boards stayed in the memos for good. The count and its
+    zero-transition (memo creation on entry, clearing on exit) are one step under _MEMO_LOCK. Every public entry that fills a memo
+    (render, drain_line, main's load) enters this scope, so no caller leaves a memo behind."""
+    with _MEMO_LOCK:
         if not _RENDER_DEPTH[0]:
-            _note_text.cache_clear()
-            _utc_day.cache_clear()
-            _CANONICAL_MEMO.clear()
+            _CANONICAL_MEMO["rows"] = {}
+        _RENDER_DEPTH[0] += 1
+    try:
+        yield
+    finally:
+        with _MEMO_LOCK:
+            _RENDER_DEPTH[0] -= 1
+            if not _RENDER_DEPTH[0]:
+                _note_text.cache_clear()
+                _utc_day.cache_clear()
+                _CANONICAL_MEMO.clear()
 
 
-_RENDER_DEPTH = [0]   # (r3, pass 8 A3) render() calls in progress
+_RENDER_DEPTH = [0]   # (r3, pass 8 A3) memo scopes in progress; read and written only under _MEMO_LOCK
+_MEMO_LOCK = threading.Lock()
 
 
 def _render_tiers(data: dict) -> str:
@@ -941,7 +959,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="print the one-line drain summary for the board snapshot; write nothing")
     args = ap.parse_args(argv)
 
-    data = _load(args.card_queue)
+    with _memo_scope():   # (r4) _load reads the generated_utc day through the memo
+        data = _load(args.card_queue)
     if args.drain_line:
         print(drain_line(data))
         return 0

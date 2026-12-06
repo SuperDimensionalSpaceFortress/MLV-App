@@ -12,9 +12,11 @@ import copy
 import importlib.util
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import date
 from pathlib import Path
@@ -65,10 +67,29 @@ def owner_reference(text: str) -> bool:
     return render_roadmap.OWNER_COLLAPSED_LINE in owner_section.splitlines() or "`card-queue.json` holds them" in header
 
 
+def _heading_span(text: str, heading: str) -> "tuple[int, int]":
+    """(start, end) of the first line that IS `heading` (CRLF or LF), or (len, len) when none is. (r4, sol r3 hardening, pass 8 A5) A section
+    heading is a whole line: a scope note or park note that quotes "## Parked with reason" mid-line is text, not the section."""
+    m = re.search(r"^%s\r?$" % re.escape(heading), text, re.M)
+    return (m.start(), m.end()) if m else (len(text), len(text))
+
+
+def before_heading(text: str, heading: str) -> str:
+    return text[: _heading_span(text, heading)[0]]
+
+
+def after_heading(text: str, heading: str) -> str:
+    return text[_heading_span(text, heading)[1]:]
+
+
+def between_headings(text: str, first: str, second: str) -> str:
+    return before_heading(after_heading(text, first), second)
+
+
 def table_cards(text: str) -> list[str]:
     """Card column of the open-rows table, in rendered order."""
     out = []
-    for line in text.split("## Drain")[0].splitlines():
+    for line in before_heading(text, "## Drain").splitlines():
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         if line.startswith("| ") and len(cells) == 6 and cells[0].isdigit():
             out.append(cells[1])
@@ -104,7 +125,7 @@ class OpenTableTests(unittest.TestCase):
 class ParkedSectionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.text = render_roadmap.render(load_fixture())
-        self.section = self.text.split("## Parked with reason")[1]
+        self.section = after_heading(self.text, "## Parked with reason")
 
     def test_lists_only_parked_product_rows(self) -> None:
         self.assertIn("PARKED-E", self.section)
@@ -122,7 +143,7 @@ class ParkedSectionTests(unittest.TestCase):
     def test_a_short_note_is_kept_whole_and_an_empty_one_says_so(self) -> None:
         data = load_fixture()
         data["rows"].append(row("PARKED-SHORT", "parked", "2026-10-02T00:00:00Z", notes="line one\nline two"))
-        section = render_roadmap.render(data).split("## Parked with reason")[1]
+        section = after_heading(render_roadmap.render(data), "## Parked with reason")
         self.assertIn("line one line two", section)
         self.assertIn("(no note)", section)
 
@@ -164,10 +185,10 @@ class ScopeNoteTests(unittest.TestCase):
     def test_note_sits_beside_the_open_table_and_the_parked_section(self) -> None:
         text = render_roadmap.render(self.with_notes(SCOPE_NOTE))
         self.assertEqual(text.count(SCOPE_NOTE_LINE), 2)
-        open_part, rest = text.split("## Drain")
+        open_part, rest = before_heading(text, "## Drain"), after_heading(text, "## Drain")
         self.assertIn(SCOPE_NOTE_LINE, open_part)
         self.assertLess(open_part.index(SCOPE_NOTE_LINE), open_part.index("| P | card |"))
-        self.assertIn(SCOPE_NOTE_LINE, rest.split("## Parked with reason")[1])
+        self.assertIn(SCOPE_NOTE_LINE, after_heading(rest, "## Parked with reason"))
 
     def test_note_text_is_data_so_the_not_deferred_clause_survives_verbatim(self) -> None:
         text = render_roadmap.render(self.with_notes(SCOPE_NOTE))
@@ -176,7 +197,7 @@ class ScopeNoteTests(unittest.TestCase):
     def test_several_notes_render_in_queue_order(self) -> None:
         second = {"title": "Second", "text": "Later note."}
         text = render_roadmap.render(self.with_notes(SCOPE_NOTE, second))
-        part = text.split("## Drain")[0]
+        part = before_heading(text, "## Drain")
         self.assertLess(part.index(SCOPE_NOTE_LINE), part.index("**Second.** Later note."))
 
     def test_empty_scope_notes_list_renders_no_note(self) -> None:
@@ -581,8 +602,8 @@ class OwnerAskTests(unittest.TestCase):
 
     def test_parked_owner_asks_section_lists_reason_and_age(self) -> None:
         text = render_roadmap.render(self.owner_board())
-        self.assertIn("## Parked owner asks", text)
-        section = text.split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        self.assertIn("## Parked owner asks", text.splitlines())
+        section = between_headings(text, "## Parked owner asks", "## Parked with reason")
         self.assertIn("- OWNER-UNC-PARKED (P3, unclassified): parked 10 d (since 2026-10-13): INTAKE-GUARD 2026-10-13", section)
         # the park age counts from pinned_utc when the row has one (the hub's -Set park), else from source_ledger_stamp
         self.assertIn("- OWNER-PROD-PARKED (P6, product): parked 3 d (since 2026-10-20): throughput swarm 3", section)
@@ -596,7 +617,7 @@ class OwnerAskTests(unittest.TestCase):
         self.assertNotIn("x" * 98, line)
 
     def test_an_owner_ask_is_not_listed_twice(self) -> None:
-        reason = render_roadmap.render(self.owner_board()).split("## Parked with reason")[1]
+        reason = after_heading(render_roadmap.render(self.owner_board()), "## Parked with reason")
         self.assertNotIn("OWNER-UNC-PARKED", reason)
         self.assertNotIn("OWNER-PROD-PARKED", reason)
         self.assertIn("PARKED-E", reason)
@@ -613,8 +634,8 @@ class OwnerAskTests(unittest.TestCase):
                 notes="design r1 says no", resolution="no_go"),
         ]
         text = render_roadmap.render(data)
-        asks = text.split("## Parked owner asks")[1].split("## Parked with reason")[0]
-        reason = text.split("## Parked with reason")[1]
+        asks = between_headings(text, "## Parked owner asks", "## Parked with reason")
+        reason = after_heading(text, "## Parked with reason")
         for card in ("OWNER-DONE-PARKED", "OWNER-SUPERSEDED-PARKED", "OWNER-PRODUCT-NOGO"):
             self.assertNotIn(card, asks)
         # a resolved owner ask of another kind is tooling churn like any other: counted on one line, not listed one by one
@@ -629,7 +650,7 @@ class OwnerAskTests(unittest.TestCase):
                 "rows": [row("OWNER-1", "parked", stamp, kind="product", origin="owner", notes=notes, **extra)]}
 
     def owed(self, data: dict) -> str:
-        return render_roadmap.render(data).split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        return between_headings(render_roadmap.render(data), "## Parked owner asks", "## Parked with reason")
 
     def test_a1_an_unfinished_ask_naming_done_or_a_closed_card_stays_owed(self) -> None:
         for notes in ("waits for #123 to be done", "not DONE yet; waits for #123", "until it has shipped",
@@ -713,8 +734,8 @@ class OwnerAskTests(unittest.TestCase):
 
     def test_no_parked_owner_ask_says_so(self) -> None:
         text = render_roadmap.render(load_fixture())
-        self.assertIn("## Parked owner asks", text)
-        self.assertIn("- (no owner ask is parked)", text.split("## Parked owner asks")[1])
+        self.assertIn("## Parked owner asks", text.splitlines())
+        self.assertIn("- (no owner ask is parked)", after_heading(text, "## Parked owner asks"))
         self.assertIn("product+playback open: 4\n", text)
 
     def test_non_string_origin_exits_2_naming_the_row(self) -> None:
@@ -752,7 +773,7 @@ class R2AdversaryTests(unittest.TestCase):
         return row(card, "parked", extra.pop("stamp", "2026-10-20T00:00:00Z"), origin="owner", notes=notes, **extra)
 
     def owed(self, data: dict) -> str:
-        return render_roadmap.render(data).split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        return between_headings(render_roadmap.render(data), "## Parked owner asks", "## Parked with reason")
 
     def load_code(self, data: dict) -> tuple[int, str]:
         p = Path(self.tmp.name) / "q.json"
@@ -827,7 +848,7 @@ class R2AdversaryTests(unittest.TestCase):
     def test_a3_112_parked_owner_rows_with_100_char_notes_fit_the_budget(self) -> None:
         text = render_roadmap.render(self.adversary_a3_board())
         self.assertLessEqual(render_roadmap._budget_size(text), ROADMAP_BUDGET_BYTES)
-        owed = text.split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        owed = between_headings(text, "## Parked owner asks", "## Parked with reason")
         self.assertEqual(sum(1 for l in owed.splitlines() if l.startswith("- OWNER-")), render_roadmap.OWNER_LIST_MAX)
         self.assertIn("- ... and %d more owner asks parked (card-queue.json)" % (112 - render_roadmap.OWNER_LIST_MAX), owed)
 
@@ -1054,7 +1075,7 @@ class R3Tests(unittest.TestCase):
             with self.subTest(variant=name):
                 text = render_roadmap.render(self.a1_board(owner))
                 self.assertLessEqual(render_roadmap._budget_size(text), ROADMAP_BUDGET_BYTES)
-                self.assertNotIn("owner ask", text.split("## Parked owner asks")[0].split("## Drain")[1])   # no (incl. ...) suffix
+                self.assertNotIn("owner ask", after_heading(before_heading(text, "## Parked owner asks"), "## Drain"))   # no (incl. ...) suffix
                 self.assertNotIn("more owner asks", text)
                 self.assertEqual(sum(1 for c in table_cards(text) if c.startswith("PRODUCT-")), 300)   # product rows never drop
 
@@ -1071,7 +1092,7 @@ class R3Tests(unittest.TestCase):
     def test_a1_the_collapsed_owner_line_is_no_longer_than_the_placeholder(self) -> None:
         self.assertLessEqual(len(render_roadmap.OWNER_COLLAPSED_LINE), len("- (no owner ask is parked)"))
         text = render_roadmap.render(self.a1_board(row("OWNER-1", "parked", self.STAMP, kind="hub-tooling", origin="owner")))
-        owed = text.split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        owed = between_headings(text, "## Parked owner asks", "## Parked with reason")
         self.assertEqual([l for l in owed.splitlines() if l], [render_roadmap.OWNER_COLLAPSED_LINE])
 
     def test_a1_a_board_that_fits_still_lists_its_owner_asks(self) -> None:
@@ -1802,7 +1823,7 @@ class R4BudgetTests(unittest.TestCase):
 
     def test_a1_p2_the_owner_section_is_back_whenever_it_fits(self) -> None:
         text = render_roadmap.render(self.window_board(100))
-        self.assertIn("## Parked owner asks", text)
+        self.assertIn("## Parked owner asks", text.splitlines())
         self.assertIn("(no owner ask is parked)", text)
 
     def test_a3_check_on_an_output_that_is_not_utf8_is_a_comparison_status(self) -> None:
@@ -1832,13 +1853,13 @@ class ParkedBudgetTests(unittest.TestCase):
         return {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-10-23T00:00:00Z", "rows": rows}
 
     def parked_lines(self, text: str) -> list[str]:
-        return [l for l in text.split("## Parked with reason")[1].splitlines() if l.startswith("- ")]
+        return [l for l in after_heading(text, "## Parked with reason").splitlines() if l.startswith("- ")]
 
     def assert_fits_with_every_open_row(self, data: dict, text: str) -> None:
         self.assertLessEqual(render_roadmap._budget_size(text), ROADMAP_BUDGET_BYTES)
         want = sorted(r["card"] for r in data["rows"] if r["state"] not in render_roadmap.CLOSED_STATES)
         self.assertEqual(table_cards(text), want)
-        self.assertIn("## Parked with reason", text)
+        self.assertIn("## Parked with reason", text.splitlines())
 
     def test_a_parked_section_alone_over_budget_is_shrunk_by_note_length_and_every_parked_card_stays(self) -> None:
         data = self.board(60, 140)
@@ -2052,7 +2073,7 @@ class ParkedBudgetR2Tests(unittest.TestCase):
         self.assert_fits_with_every_open_row(data, text)
         self.assertTrue(owner_reference(text), "the owner queue reference is kept")
         self.assertNotIn("- PARKED-OWNER (P1)", text, "an owed owner ask is never an ordinary parked line")
-        self.assertIn("x" * 520, text.split("## Open product and playback cards")[1].split("| P |")[0], "scope note kept above the table")
+        self.assertIn("x" * 520, after_heading(text, "## Open product and playback cards").split("| P |")[0], "scope note kept above the table")
 
     # pass 4 A2: the same gate fired on a closed factory owner row (any(origin == owner)).
     def test_r2_p4_a2_a_closed_owner_row_of_another_kind_does_not_remove_the_lean_layout(self) -> None:
@@ -2374,6 +2395,164 @@ class ParkedBudgetR3Tests(unittest.TestCase):
             with self.subTest(text=text[:20]):
                 self.assertTrue(owner_reference(text))
                 self.assertTrue(owner_reference(text.replace("\n", "\r\n")))
+
+
+class _PausingDepth(list):
+    """Stands in for render_roadmap._RENDER_DEPTH. Once `armed`, each thread's first read of the depth waits (up to 0.3 s) for the other
+    thread's first read, so both read before either stores: the read-modify-write interleaving of `depth -= 1` made deterministic. A
+    correct renderer holds a lock across the read and the store, so the second thread cannot arrive: the wait times out and both
+    proceed one after the other."""
+
+    def __init__(self) -> None:
+        super().__init__([0])
+        self.barrier = threading.Barrier(2)
+        self.armed = False
+        self.seen = threading.local()
+
+    def __getitem__(self, index):
+        value = super().__getitem__(index)
+        if self.armed and not getattr(self.seen, "paused", False):
+            self.seen.paused = True
+            try:
+                self.barrier.wait(timeout=0.3)
+            except threading.BrokenBarrierError:
+                pass
+        return value
+
+
+class MemoScopeThreadTests(unittest.TestCase):
+    """ROADMAP-RENDER-PARKED-BUDGET-1 r4 (sol r3 blocker): the memos live for one outermost render and are then empty, whatever the
+    threads. Class: shared read-modify-write state (the depth count and its zero test) updated without a lock."""
+
+    def setUp(self) -> None:
+        self.addCleanup(self.clear_memos)
+        self.clear_memos()
+
+    @staticmethod
+    def clear_memos() -> None:
+        render_roadmap._note_text.cache_clear()
+        render_roadmap._utc_day.cache_clear()
+        render_roadmap._CANONICAL_MEMO.clear()
+
+    def memos_empty(self) -> bool:
+        return (render_roadmap._note_text.cache_info().currsize == 0 and render_roadmap._utc_day.cache_info().currsize == 0
+                and render_roadmap._CANONICAL_MEMO == {})
+
+    def race_two_renders(self, raising: bool) -> tuple:
+        """Two renders inside at once (depth 2), then both leave together. Returns (final depth, memos empty, depth seen inside)."""
+        pausing = _PausingDepth()
+        real_depth, real_tiers = render_roadmap._RENDER_DEPTH, render_roadmap._render_tiers
+        first_in, second_in = threading.Event(), threading.Event()
+        state = {"entered": 0, "depth_inside": None}
+        guard = threading.Lock()
+
+        def tiers(data):
+            render_roadmap._note_text("seed %s" % data["tag"])
+            render_roadmap._canonical({"tag": data["tag"]})
+            with guard:
+                state["entered"] += 1
+                first = state["entered"] == 1
+            if first:
+                first_in.set()
+                second_in.wait(5)
+            else:
+                state["depth_inside"] = list.__getitem__(pausing, 0)
+                second_in.set()
+            pausing.armed = True
+            if raising:
+                raise RuntimeError("boom")
+            return "x"
+
+        def worker(tag):
+            try:
+                render_roadmap.render({"tag": tag})
+            except RuntimeError:
+                pass
+
+        render_roadmap._RENDER_DEPTH, render_roadmap._render_tiers = pausing, tiers
+        try:
+            a = threading.Thread(target=worker, args=("PARK-1",))
+            a.start()
+            first_in.wait(5)
+            b = threading.Thread(target=worker, args=("PARK-2",))
+            b.start()
+            a.join(10)
+            b.join(10)
+        finally:
+            render_roadmap._RENDER_DEPTH, render_roadmap._render_tiers = real_depth, real_tiers
+        return list.__getitem__(pausing, 0), self.memos_empty(), state["depth_inside"]
+
+    def test_r4_two_renders_that_finish_together_leave_depth_zero_and_empty_memos(self) -> None:
+        for raising in (False, True):
+            with self.subTest(raising=raising):
+                self.clear_memos()
+                depth, empty, inside = self.race_two_renders(raising)
+                self.assertEqual(inside, 2, "both renders were inside at once")
+                self.assertEqual(depth, 0, "the last render to return takes the depth to zero")
+                self.assertTrue(empty, "and clears every memo")
+
+    def test_r4_a_render_after_the_race_starts_from_a_clean_depth(self) -> None:
+        self.race_two_renders(False)
+        expected = render_roadmap.render(load_fixture())
+        self.assertEqual(render_roadmap._RENDER_DEPTH[0], 0)
+        self.assertTrue(self.memos_empty())
+        self.assertEqual(render_roadmap.render(load_fixture()), expected)
+
+    def test_r4_many_threads_rendering_repeatedly_leave_depth_zero_and_empty_memos(self) -> None:
+        data = load_fixture()
+        expected = render_roadmap.render(data)
+        results, failures = [], []
+
+        def work():
+            try:
+                for _ in range(25):
+                    results.append(render_roadmap.render(copy.deepcopy(data)))
+            except Exception as exc:   # pragma: no cover - reported below
+                failures.append(exc)
+
+        old_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            threads = [threading.Thread(target=work) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(120)
+        finally:
+            sys.setswitchinterval(old_interval)
+        self.assertEqual(failures, [])
+        self.assertEqual(results, [expected] * 200)
+        self.assertEqual(render_roadmap._RENDER_DEPTH[0], 0)
+        self.assertTrue(self.memos_empty())
+
+    def test_r4_drain_line_and_the_cli_load_keep_no_memo_after_they_return(self) -> None:
+        render_roadmap.drain_line(load_fixture())
+        self.assertTrue(self.memos_empty(), "drain_line fills the day memo through _stats and must clear it")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        q = Path(tmp.name) / "q.json"
+        q.write_text(json.dumps(load_fixture()), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(render_roadmap.main(["--card-queue", str(q), "--drain-line"]), 0)
+        self.assertTrue(self.memos_empty(), "main's load reads generated_utc through the day memo and must clear it")
+        self.assertEqual(render_roadmap._RENDER_DEPTH[0], 0)
+
+    # sol r3 hardening (pass 8 A5): a section heading is a whole line, so a note that quotes one mid-line is not the section.
+    def test_r4_heading_readers_match_whole_lines_only(self) -> None:
+        data = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05",
+                "rows": [row("A", "parked", "2026-12-04", notes="n")],
+                "scope_notes": [{"title": "S", "text": "quote ## Parked with reason"}]}
+        text = render_roadmap.render(data)
+        self.assertIn("**S.** quote ## Parked with reason", text, "the renderer accepts the note")
+        for variant in (text, text.replace("\n", "\r\n")):
+            with self.subTest(crlf="\r\n" in variant):
+                lines = [l for l in after_heading(variant, "## Parked with reason").splitlines() if l.startswith("- ")]
+                self.assertEqual(lines, ["- A (P3): n"])
+                self.assertEqual(table_cards(variant), [])
+        self.assertEqual(after_heading("x ## H\nbody\n## H\ntail", "## H"), "\ntail")
+        self.assertEqual(after_heading("no heading here", "## H"), "")
+        self.assertEqual(before_heading("a\n## H\nb", "## H"), "a\n")
+        self.assertEqual(between_headings("p\n## A\nmid\n## B\nq", "## A", "## B"), "\nmid\n")
 
 
 if __name__ == "__main__":
