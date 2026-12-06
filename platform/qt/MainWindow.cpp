@@ -7729,9 +7729,9 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             pic.setDevicePixelRatio( devicePixelRatioF() );
         }
         m_pGraphicsItem->setPixmap( pic );
+        notePresentHandOff( true );   // r11 (pass 24 A4, pass 26 A2 sibling): the swap itself, before any other work and the slot release
         m_graphicsItemPresentedSerial = task.requestSerial;
         ui->graphicsView->notePixmapPresentSerial( static_cast<quint64>( task.requestSerial ) );   // r28: its paint is deferred
-        notePresentHandOff( true );   // r11 (pass 24 A4): the swap, before the frame-slot release below
         prepRegionImageSetPixmapMs = prepRegionElapsedMs( prepRegionImageSetPixmapStartNs );
         if( !displayPreviewCachingAllowed
          && m_pRenderThread

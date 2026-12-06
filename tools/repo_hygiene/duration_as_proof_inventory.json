@@ -3986,6 +3986,16 @@
     },
     {
       "path": "tests/console/test_playback_audio_start_policy.cpp",
+      "anchor": "ASSERT_EQ ( offsetMs <= 0 , passed ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r11 test R11P26A1 (TIMING_SWEEP over a fake clock, no sleep): the final-outcome snapshot passes exactly when the post-lock clock is not past its one deadline. A test oracle over synthetic offsets; it proves no stage ran.",
+      "lines": [
+        653
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_policy.cpp",
       "anchor": "ASSERT_TRUE ( granted * 1000 <= ( us > 0 ? us : 0 ) ) ;",
       "class": "not_run_proof_structural",
       "clock": "other",

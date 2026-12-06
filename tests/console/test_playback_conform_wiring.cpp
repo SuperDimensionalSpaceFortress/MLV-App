@@ -229,8 +229,10 @@ TEST(PlaybackConformWiring, DropFrameTickQuantisesTheConformedCatchupToWholeFram
         ASSERT_TRUE(paintBody.contains(QStringLiteral("GpuDisplayViewport::paintPendingForSerial( ui->graphicsView, m_lastDisplayedPlaybackSerial )")));
         // fix iteration 2 (adversary A1 on 4201a437): the CPU pixmap route too -- the present notes the serial, the view's paint promotes it
         ASSERT_TRUE(paintBody.contains(QStringLiteral("ui->graphicsView->pixmapPaintPendingForSerial( m_lastDisplayedPlaybackSerial )")));
+        // (PLAYBACK-AV-SYNC-CONTINUOUS-1 r11, sol pass 26 A2 sibling: the A/V hand-off stamp is the swap's very next statement)
         ASSERT_EQ(1, countOccurrences(src, QStringLiteral(
             "        m_pGraphicsItem->setPixmap( pic );\n"
+            "        notePresentHandOff( true );   // r11 (pass 24 A4, pass 26 A2 sibling): the swap itself, before any other work and the slot release\n"
             "        m_graphicsItemPresentedSerial = task.requestSerial;\n"
             "        ui->graphicsView->notePixmapPresentSerial( static_cast<quint64>( task.requestSerial ) );")));
         const QString zoomView = readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.cpp"));

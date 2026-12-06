@@ -1748,10 +1748,9 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         paintGL();
         const double swapCallStartMs = elapsedMs();
         glContext->swapBuffers(this);
+        m_lastPresentTailTiming.swap_return_stage_time = mlv_stage_timing_now();   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r11: the A/V hand-off
         const double swapCallMs = elapsedMs() - swapCallStartMs;
         const qint64 tailSwapReturnNs = m_tailClock.nsecsElapsed();
-        // PLAYBACK-AV-SYNC-CONTINUOUS-1 r11 (sol pass 25 A3): the A/V hand-off stamp (stage clock), read by MainWindow after this call
-        m_lastPresentTailTiming.swap_return_stage_time = mlv_stage_timing_now();
         // PLAYBACK-PRESENT-TAIL-TIMING-1: this call's tail; the swap return opens the window the next setup closes
         m_tailWindow.open(tailSwapReturnNs, swapCallStartMs - postPaintStartMs, swapCallMs);
         m_lastPresentTailTiming.painted = true;

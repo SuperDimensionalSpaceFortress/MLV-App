@@ -496,19 +496,23 @@ inline int msUntil( std::chrono::steady_clock::time_point deadline, std::chrono:
  *  covers holding the finish gate (no committed sync unfinished, and none can open its gate meanwhile) and taking the report lock
  *  (\a tryLockReportUntil); \a read then reads the outcomes, all final for every ticket that opened its gate before. False (nothing
  *  read) when the deadline ran out first: the caller leaves the tickets unsettled. */
-template <typename TryLockReportUntil, typename UnlockReport, typename Read>
+/*! r11 fix iteration 2 (sol adversary pass 26 A1 on 3bda267b): a relative report wait (QMutex::tryLock(ms)) can start late (the
+ *  GUI descheduled after msUntil) and so end past the deadline: \a now is read after the lock, and a lock past the deadline reads
+ *  nothing (released, false). */
+template <typename TryLockReportUntil, typename UnlockReport, typename Read, typename Now>
 inline bool finalOutcomeSnapshot( SyncFinishGate &gate, std::chrono::steady_clock::time_point deadline,
-                                  TryLockReportUntil &&tryLockReportUntil, UnlockReport &&unlockReport, Read &&read )
+                                  TryLockReportUntil &&tryLockReportUntil, UnlockReport &&unlockReport, Read &&read, Now &&now )
 {
     if( !gate.holdUntil( deadline ) ) return false;
-    const bool locked = tryLockReportUntil( deadline );
-    if( locked )
+    bool passed = tryLockReportUntil( deadline );
+    if( passed )
     {
-        read();
+        passed = !( now() > deadline );
+        if( passed ) read();
         unlockReport();
     }
     gate.release();
-    return locked;
+    return passed;
 }
 
 /*! A play-session stamp: a sync posted before a stop (pause, seek, resize) is dropped when it reaches the audio

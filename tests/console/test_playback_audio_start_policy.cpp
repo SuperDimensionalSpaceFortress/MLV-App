@@ -608,7 +608,8 @@ TEST(PlaybackAudioStartSession, R11P25A1A2_OneDeadlineSnapshotOfFinalOutcomes)
         const bool passed = playback_audio_start::finalOutcomeSnapshot(gate, expired,
             [&](Clock::time_point d) { return reportLock.try_lock_until(d); },
             [&]() { reportLock.unlock(); },
-            [&]() { seen = log.outcome(17); });
+            [&]() { seen = log.outcome(17); },
+            [&]() { return expired; });   // r11 fix iteration 2: the fake clock still at the deadline after the lock
         phase.store(2);
         holder.join();
         ASSERT_EQ(state == 0, passed);
@@ -619,7 +620,7 @@ TEST(PlaybackAudioStartSession, R11P25A1A2_OneDeadlineSnapshotOfFinalOutcomes)
     const QString snap = bodyBetween(audio, QStringLiteral("bool AudioPlayback::finalSyncOutcomes("), QStringLiteral("\n}\n"));
     // one deadline is taken; the report wait reads the clock only to hand that deadline's remainder on
     ASSERT_EQ(1, snap.count(QStringLiteral("std::chrono::steady_clock::now() + std::chrono::milliseconds(")));
-    ASSERT_EQ(2, snap.count(QStringLiteral("std::chrono::steady_clock::now()")));
+    ASSERT_EQ(3, snap.count(QStringLiteral("std::chrono::steady_clock::now()")));   // r11 fix iteration 2: + the post-lock check
     ASSERT_TRUE(snap.contains(QStringLiteral("m_reportMutex.tryLock( playback_audio_start::msUntil( d, std::chrono::steady_clock::now() ) )")));
     ASSERT_FALSE(audio.contains(QStringLiteral("bool AudioPlayback::syncBarrier()")));
     const QString mw = sourceFile("platform/qt/MainWindow.cpp");

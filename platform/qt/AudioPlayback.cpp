@@ -584,7 +584,8 @@ bool AudioPlayback::finalSyncOutcomes( const std::vector<quint64> &tickets,
         {
             outcomes->clear();
             for( const quint64 ticket : tickets ) outcomes->push_back( m_syncOutcomes.outcome( ticket ) );
-        } );
+        },
+        []() { return std::chrono::steady_clock::now(); } );   // r11 fix iteration 2 (pass 26 A1): a lock past the deadline reads nothing
 }
 
 //r5 (adversary pass 12 A1 on 0608c720): the GUI never waits longer than kReportWaitMs on a report mutex a descheduled audio
