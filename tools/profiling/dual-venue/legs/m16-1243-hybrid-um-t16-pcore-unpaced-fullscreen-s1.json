@@ -17,7 +17,7 @@
     "lookFlavor": "cinematic",
     "swapInterval": 0,
     "unpaced": true,
-    "presentTrace": false,
+    "presentTrace": true,
     "playbackMaxThreads": 16,
     "benchAffinityMask": "0xFFFF",
     "corePartitionTelemetry": true,

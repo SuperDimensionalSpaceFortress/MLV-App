@@ -10001,7 +10001,7 @@ class LookLegPaceTwinCoverageTests(unittest.TestCase):
 
 class HybridPCoreLegSpecTests(unittest.TestCase):
     """PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r1: each Ultra-Magnus hybrid arm is the leg it copies except legId, card, backends ["cpu"], the named generatorArgs
-    (and, for the unpaced pair, fullscreen and presentTrace false), and a cpu-only criteria list that gates Look Assist ON at the cinematic flavor (D4b), the
+    (and, for the unpaced pair, fullscreen), and a cpu-only criteria list that gates Look Assist ON at the cinematic flavor (D4b), the
     fail-closed core topology check, and the affinity the app ran under: the applied bench affinity on a P-core arm, every logical CPU on an unpinned arm."""
     CARD = "PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1"
     HELPER = "0xC0000"   # logical CPUs 18 and 19: E-cores on an 8P+16E part whose P-core logical CPUs come first (0..15)
@@ -10020,9 +10020,7 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
         arm = rel[len("legs/m16-1243-hybrid-um-"):].split("-")
         threads, pinned = int(arm[0][1:]), arm[1] == "pcore"
         args = dict(source["generatorArgs"])
-        args.pop("benchAffinityMask", None)
-        if "-unpaced-" in rel:
-            args["presentTrace"] = False
+        args.pop("benchAffinityMask", None)   # the unpaced pair keeps the source's presentTrace true (adversary A3: false would inherit an ambient value)
         args.update({"playbackMaxThreads": threads, "corePartitionTelemetry": True, "corePartitionHelperMask": self.HELPER})
         if pinned:
             args["benchAffinityMask"] = self.PCORE
