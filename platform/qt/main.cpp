@@ -15,6 +15,7 @@
 #include "PlaybackSwapInterval.h"
 #include "AutomationSettings.h"
 #include "HubHostPlaybackGuard.h"
+#include "ReceiptParityPaths.h"
 #include "../../src/batch/BatchContext.h"
 #include "../../src/batch/BatchRunner.h"
 #include "../../src/batch/BatchLogger.h"
@@ -1325,6 +1326,12 @@ static int runReceiptParity(QApplication &app)
     if( !parser.isSet(inputOpt) || !parser.isSet(receiptOpt) || !parser.isSet(outputOpt) )
     {
         QTextStream(stderr) << "[PARITY] ERROR: --input, --receipt and --output are required.\n";
+        return 2;
+    }
+    /* r17 (sol S1): the run removes an earlier report at --output first, so --output must not be one of its inputs */
+    if( receipt_parity::outputNamesAnInput(parser.value(outputOpt), parser.value(inputOpt), parser.value(receiptOpt)) )
+    {
+        QTextStream(stderr) << "[PARITY] ERROR: --output is the --input clip or the --receipt; name a new report file.\n";
         return 2;
     }
 

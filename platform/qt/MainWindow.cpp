@@ -18,6 +18,7 @@
 #include "BatchManager.h"
 #include "../../src/batch/BatchJob.h"
 #include "BatchPanel.h"
+#include "ReceiptParityPaths.h"
 #include "../../src/batch/ReceiptXmlWalk.h"
 #include "DualIsoLevelSyncPolicy.h"
 #include "PlaybackFpsMeterPolicy.h"
@@ -8616,6 +8617,12 @@ bool MainWindow::reportUnattended( const QString &text, bool isError )
 int MainWindow::runReceiptParity(const QString & clipPath, const QString & receiptPath, int frameIndex, const QString & reportPath)
 {
     QTextStream err( stderr );
+    /* r17 (sol S1): the removal below would delete the run's own clip or receipt when --output names one of them */
+    if( receipt_parity::outputNamesAnInput( reportPath, clipPath, receiptPath ) )
+    {
+        err << "[PARITY] ERROR: --output is the --input clip or the --receipt; name a new report file: " << reportPath << "\n";
+        return 2;
+    }
     /* r15 (adversary c169d8ed A9): a run that fails or ends early must not leave an earlier report standing at this
      * path, so it goes first; one that cannot go ends the run here. */
     if( !QFile::remove( reportPath ) && QFileInfo::exists( reportPath ) )

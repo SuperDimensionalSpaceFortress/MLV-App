@@ -106,10 +106,13 @@ private:
      * empty; *otherJobName names that job. atLaunch: compare with the jobs queued before it, and with any later
      * job that has already claimed its output (sol r6 A2: queue order is not proof of who wrote first). */
     QString outputCollision( const BatchJob &job, QString *otherJobName, bool atLaunch = false ) const;
-    /* sol r6 A2: true when q has started writing its output or will resume into it: Running, Paused or Done, or
-     * Failed/Cancelled with exported frames. sol r8b A3: or q.outputClaimed, which keeps that claim through
-     * resume, retry and reorder. */
+    /* sol r6 A2: true when q has started writing its output or will resume into it: Running or Done, or
+     * Paused/Failed/Cancelled with exported frames (r17: a job paused while Queued never launched). sol r8b A3: or
+     * q.outputClaimed, which keeps that claim through resume, retry and reorder. */
     static bool hasClaimedOutput( const QueuedJob &q );
+    /* r17 (opus key3 B1): the first <destination>/<output name> of `job` that already holds something (a folder with any
+     * entry, or a file where the folder goes), or empty. launch refuses a CDNG job's first run into one. */
+    QString occupiedClipFolder( const BatchJob &job ) const;
     /* The absolute destination the child writes into (relative paths resolve against its working directory). */
     QString absoluteDestination( const QString &outputPath ) const;
     /* Delete a job's document and receipt folder. */

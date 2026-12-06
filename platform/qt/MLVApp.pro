@@ -390,6 +390,7 @@ HEADERS += MainWindow.h \
            PlaybackSourceAdvanceTracker.h \
            AutomationSettings.h \
            HubHostPlaybackGuard.h \
+           ReceiptParityPaths.h \
            PlaybackFrameRange.h \
            OutputDirIdentity.h \
            PlaybackFpsMeterPolicy.h \

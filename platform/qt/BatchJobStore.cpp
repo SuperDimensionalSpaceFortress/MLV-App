@@ -139,14 +139,16 @@ bool BatchJobStore::load( QString *error )
             continue;
         }
         q.state = stateFromName( o.value( QStringLiteral("state") ).toString() );
-        if( q.state == QueuedJobState::Running ) q.state = QueuedJobState::Paused;
+        /* r17 (opus key3 B1): a saved running job launched, so it owns its output even when its claim was not saved */
+        const bool wasRunning = q.state == QueuedJobState::Running;
+        if( wasRunning ) q.state = QueuedJobState::Paused;
         q.framesDone = static_cast<qint64>( o.value( QStringLiteral("framesDone") ).toDouble() );
         q.framesTotal = static_cast<qint64>( o.value( QStringLiteral("framesTotal") ).toDouble() );
         q.estimateTotal = static_cast<qint64>( o.value( QStringLiteral("estimateTotal") ).toDouble( q.framesTotal ) );
         q.exitCode = o.value( QStringLiteral("exitCode") ).toInt( -1 );
         q.message = o.value( QStringLiteral("message") ).toString();
         /* sol r8b A3: a queue written before the flag existed still says a job wrote when it has frames done */
-        q.outputClaimed = o.value( QStringLiteral("outputClaimed") ).toBool( false ) || q.framesDone > 0;
+        q.outputClaimed = o.value( QStringLiteral("outputClaimed") ).toBool( false ) || q.framesDone > 0 || wasRunning;
         readable.append( qMakePair( q, value ) );
     }
     QHash<QString, int> uses; /* r8 pass 8 A1: an id two entries share names one document, so neither is listed */

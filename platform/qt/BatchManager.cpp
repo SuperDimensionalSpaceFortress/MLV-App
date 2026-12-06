@@ -303,9 +303,12 @@ bool BatchManager::hasClaimedOutput( const QueuedJob &q )
     switch( q.state )
     {
     case QueuedJobState::Running:
-    case QueuedJobState::Paused:
     case QueuedJobState::Done:
         return true;
+    /* r17 (opus key3 B1): a job paused while still Queued never launched and wrote nothing. A Paused job owns its output
+     * only once it launched (outputClaimed, set before the child starts; a saved running entry reloads with it) or
+     * has frames done. */
+    case QueuedJobState::Paused:
     case QueuedJobState::Failed:
     case QueuedJobState::Cancelled:
         return q.framesDone > 0;
@@ -345,6 +348,12 @@ QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobNam
         const QString name = batch_job::outputNameFor( job, i, nullptr );
         names.insert( batch_job::windowsFolderKey( name ), name );
     }
+    /* r17 (sol S2, pass17-A2): a launching job that already owns its output (it wrote there before) is blocked only by
+     * other owners; a job that never wrote, earlier in the queue or not, is refused at its own launch instead. */
+    bool selfClaimed = false;
+    if( atLaunch )
+        for( const QueuedJob &q : m_store.jobs() )
+            if( BatchJobStore::sameJobId( q.job.id, job.id ) ) selfClaimed = hasClaimedOutput( q );
     bool pastSelf = false;
     for( const QueuedJob &q : m_store.jobs() )
     {
@@ -355,7 +364,7 @@ QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobNam
         }
         /* sol r6 A2: at launch a later job counts once it has written (it was moved behind this one, or ran
          * before it); a later job still waiting is refused at its own launch instead. */
-        if( atLaunch && pastSelf && !hasClaimedOutput( q ) ) continue;
+        if( atLaunch && !hasClaimedOutput( q ) && ( pastSelf || selfClaimed ) ) continue;
         for( int i = 0; i < q.job.clips.size(); ++i )
         {
             const QString name = batch_job::outputNameFor( q.job, i, nullptr );
@@ -367,6 +376,23 @@ QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobNam
                 return name;
             }
         }
+    }
+    return QString();
+}
+
+QString BatchManager::occupiedClipFolder( const BatchJob &job ) const
+{
+    const QString destination = absoluteDestination( job.outputPath );
+    for( int i = 0; i < job.clips.size(); ++i )
+    {
+        const QString name = batch_job::outputNameFor( job, i, nullptr );
+        if( name.isEmpty() ) continue; /* the child refuses it before it writes */
+        const QString folder = QDir( destination ).filePath( name );
+        const QFileInfo info( folder ); /* a link is followed: the child writes where it points */
+        if( !info.exists() ) continue;
+        /* a file where the folder goes, or a folder with any entry, hidden ones included */
+        if( !info.isDir() || !QDir( folder ).entryList( QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot ).isEmpty() )
+            return folder;
     }
     return QString();
 }
@@ -565,14 +591,18 @@ void BatchManager::resumeJob( const QString &id )
     /* A CDNG job picks up from the frames already written. sol A9: frame progress is not persisted, so a job
      * that was running when the window closed comes back Paused with framesDone 0; resume regardless, since
      * --resume with nothing on disk simply exports from the start, and it re-exports the frames a stop may
-     * have left half-written (BatchRunner's resume tail). */
-    if( !isRenderedFormat( q->job.exportFormat ) && !q->job.resume )
+     * have left half-written (BatchRunner's resume tail).
+     * r17 (opus key3 B1): only a job that launched resumes. The runner's resume counts every frame file name already
+     * in the folder as done, so a job that never launched (paused while Queued) would take frames an earlier export
+     * left there as its own; it starts from the first frame, and its first launch refuses a folder that holds files. */
+    const bool claimed = hasClaimedOutput( *q );
+    if( !isRenderedFormat( q->job.exportFormat ) && q->job.resume != claimed )
     {
-        q->job.resume = true;
+        q->job.resume = claimed;
         QString error;
         m_store.writeJobFile( *q, &error );
     }
-    if( hasClaimedOutput( *q ) ) q->outputClaimed = true; /* sol r8b A3: Queued again, still the owner */
+    if( claimed ) q->outputClaimed = true; /* sol r8b A3: Queued again, still the owner */
     q->state = QueuedJobState::Queued;
     persist();
     emit jobChanged( id );
@@ -699,6 +729,16 @@ bool BatchManager::launch( QueuedJob *job )
         emit jobChanged( job->job.id );
         return false;
     };
+    /* r17 (opus key3 B1): a CDNG job's first launch never writes into a clip folder that already holds files. They are
+     * not this job's (an earlier export of the same name, kept after Clear finished or Remove), and a resume or an
+     * export over them would end Done with old frames, or old and new mixed. Nothing is deleted; the user moves them. */
+    if( !claimedBefore && !isRenderedFormat( job->job.exportFormat ) )
+    {
+        const QString occupied = occupiedClipFolder( job->job );
+        if( !occupied.isEmpty() )
+            return fail( tr( "%1 already holds files this job did not write (an earlier export?). Move or delete them, "
+                             "or pick another destination or name rule, then Retry." ).arg( QDir::toNativeSeparators( occupied ) ) );
+    }
     if( !m_store.writeJobFile( *job, &error ) ) return fail( error );
     /* r12 (adversary 43d3a7f3 A3): Running and the output claim are saved BEFORE the child starts. A window killed after
      * the start then reopens the job Paused (BatchJobStore::load maps running to paused) and Resume adds --resume; it

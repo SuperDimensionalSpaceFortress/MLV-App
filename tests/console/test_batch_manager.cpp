@@ -1724,3 +1724,133 @@ TEST(BatchManager, ClearFinishedClearsEveryRowTheQueueCallsFinished)
     }
     ASSERT_EQ(2, m.store().jobs().size());
 }
+
+namespace {
+
+/* r17: one file in <destination>/<name>, standing for frames an earlier export left there */
+void leaveEarlierFrame( const QString &destination, const QString &name )
+{
+    QDir().mkpath( QDir( destination ).filePath( name ) );
+    QFile f( QDir( destination ).filePath( name + QStringLiteral("/shot_000000.dng") ) );
+    f.open( QIODevice::WriteOnly );
+    f.write( "old" );
+}
+
+} // namespace
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r17 (opus key3 B1, never-started variant): a job paused while still Queued has written
+// nothing, so Resume must not add --resume (the runner's resume trusts every frame file name already on disk). The same
+// for a saved paused entry that never claimed its output. A job that was running when the window closed (saved
+// running) still resumes, and so does one that wrote frames.
+TEST(BatchManager, AJobPausedBeforeItsFirstLaunchResumesWithoutResume)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    writeQueue( store.path(), QByteArray(
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"queued\",\"job\":{\"id\":\"q\",\"clips\":[{\"path\":\"C:/c/Q\",\"outputName\":\"q\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"paused\",\"framesDone\":0,\"job\":{\"id\":\"p\",\"clips\":[{\"path\":\"C:/c/P\",\"outputName\":\"p\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"running\",\"framesDone\":0,\"job\":{\"id\":\"r\",\"clips\":[{\"path\":\"C:/c/R\",\"outputName\":\"r\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"paused\",\"framesDone\":7,\"job\":{\"id\":\"w\",\"clips\":[{\"path\":\"C:/c/W\",\"outputName\":\"w\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"paused\",\"framesDone\":0,\"outputClaimed\":true,\"job\":{\"id\":\"c\",\"clips\":[{\"path\":\"C:/c/C\",\"outputName\":\"c\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}}]}") );
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_EQ(5, m.store().jobs().size());
+    m.pauseJob( QStringLiteral("q") );
+    ASSERT_TRUE(findJob( m, QStringLiteral("q") )->state == QueuedJobState::Paused);
+    for( const char *id : { "q", "p", "r", "w", "c" } ) m.resumeJob( QString::fromLatin1( id ) );
+    for( const char *id : { "q", "p", "r", "w", "c" } )
+        ASSERT_TRUE(findJob( m, QString::fromLatin1( id ) )->state == QueuedJobState::Queued);
+    ASSERT_TRUE(!findJob( m, QStringLiteral("q") )->job.resume);
+    ASSERT_TRUE(!findJob( m, QStringLiteral("p") )->job.resume);
+    ASSERT_TRUE(!findJob( m, QStringLiteral("q") )->outputClaimed);
+    ASSERT_TRUE(!findJob( m, QStringLiteral("p") )->outputClaimed);
+    ASSERT_TRUE(findJob( m, QStringLiteral("r") )->job.resume);
+    ASSERT_TRUE(findJob( m, QStringLiteral("w") )->job.resume);
+    ASSERT_TRUE(findJob( m, QStringLiteral("c") )->job.resume);
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r17 (opus key3 B1, the repro): the destination already holds <name> from an earlier export
+// (Clear finished keeps the frames). A job that never launched is refused at its first launch, with a visible message,
+// before any child starts: queued directly, or paused and resumed first. Nothing is deleted. An empty folder is no
+// refusal, and a job that already owns that folder (it launched before) is not refused by it.
+TEST(BatchManager, AFirstLaunchIntoAClipFolderThatHoldsEarlierFilesIsRefused)
+{
+    IsolatedSettings settings;
+    for( const char *route : { "queued", "paused-then-resumed" } )
+    {
+        QTemporaryDir store;
+        QTemporaryDir destination;
+        leaveEarlierFrame( destination.path(), QStringLiteral("shot") );
+        QDir().mkpath( QDir( destination.path() ).filePath( QStringLiteral("empty") ) );
+        leaveEarlierFrame( destination.path(), QStringLiteral("mine") );
+        BatchManager m( store.path() );
+        m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+        QString error;
+        ASSERT_TRUE(m.loadQueue( &error ));
+        ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("a"), QStringLiteral("C:/c/A"), QStringLiteral("shot"), destination.path() ), 0, &error ));
+        ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("e"), QStringLiteral("C:/c/E"), QStringLiteral("empty"), destination.path() ), 0, &error ));
+        ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("o"), QStringLiteral("C:/c/O"), QStringLiteral("mine"), destination.path() ), 0, &error ));
+        QueuedJob *owner = m.store().find( QStringLiteral("o") );
+        owner->state = QueuedJobState::Paused;
+        owner->framesDone = 1;
+        if( QByteArray( route ) == "paused-then-resumed" )
+        {
+            m.pauseJob( QStringLiteral("a") );
+            m.resumeJob( QStringLiteral("a") );
+            ASSERT_TRUE(!findJob( m, QStringLiteral("a") )->job.resume);
+        }
+        m.resumeJob( QStringLiteral("o") );
+        m.startQueue();
+        const QueuedJob *a = findJob( m, QStringLiteral("a") );
+        const QueuedJob *e = findJob( m, QStringLiteral("e") );
+        const QueuedJob *o = findJob( m, QStringLiteral("o") );
+        ASSERT_TRUE(a != nullptr && e != nullptr && o != nullptr);
+        ASSERT_TRUE(a->state == QueuedJobState::Failed);
+        ASSERT_TRUE(a->message.contains( QStringLiteral("already holds files") ));
+        ASSERT_TRUE(!a->outputClaimed);
+        ASSERT_TRUE(!e->message.contains( QStringLiteral("already holds files") ));
+        ASSERT_TRUE(!o->message.contains( QStringLiteral("already holds files") ));
+        ASSERT_TRUE(QFileInfo::exists( QDir( destination.path() ).filePath( QStringLiteral("shot/shot_000000.dng") ) ));
+        ASSERT_EQ(0, m.pool().runningCount());
+        /* Retry is refused the same way while the earlier files stay */
+        m.retryJob( QStringLiteral("a") );
+        m.startQueue();
+        a = findJob( m, QStringLiteral("a") );
+        ASSERT_TRUE(a->state == QueuedJobState::Failed);
+        ASSERT_TRUE(a->message.contains( QStringLiteral("already holds files") ));
+    }
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r17 (sol S2, pass17-A2; the json's input with placeholder clip paths): queue [b Queued with no
+// frames, a Paused/Failed/Cancelled with 10 frames], one output. Resume or Retry a, Start queue: b is refused because a
+// owns the output, and a must not then be refused because of b, which never wrote anything.
+TEST(BatchManager, AnEarlierJobThatNeverWroteDoesNotBlockTheOutputsOwner)
+{
+    IsolatedSettings settings;
+    for( const char *previous : { "paused", "failed", "cancelled" } )
+    {
+        QTemporaryDir store;
+        writeQueue( store.path(), QByteArray(
+            "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+            "{\"state\":\"queued\",\"job\":{\"id\":\"b\",\"clips\":[{\"path\":\"C:/clips/B\",\"outputName\":\"same\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+            "{\"state\":\"" ) + QByteArray( previous ) + QByteArray( "\",\"framesDone\":10,\"framesTotal\":20,"
+            "\"job\":{\"id\":\"a\",\"clips\":[{\"path\":\"C:/clips/A\",\"outputName\":\"same\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}}]}") );
+        BatchManager m( store.path() );
+        m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+        QString error;
+        ASSERT_TRUE(m.loadQueue( &error ));
+        if( QByteArray( previous ) == "paused" ) m.resumeJob( QStringLiteral("a") );
+        else m.retryJob( QStringLiteral("a") );
+        m.startQueue();
+        const QueuedJob *a = findJob( m, QStringLiteral("a") );
+        const QueuedJob *b = findJob( m, QStringLiteral("b") );
+        ASSERT_TRUE(a != nullptr && b != nullptr);
+        ASSERT_TRUE(b->state == QueuedJobState::Failed);
+        ASSERT_TRUE(b->message.contains( QStringLiteral("also the output") ));
+        ASSERT_TRUE(!a->message.contains( QStringLiteral("also the output") ));
+        ASSERT_TRUE(a->outputClaimed);
+        ASSERT_EQ(0, m.pool().runningCount());
+    }
+}

@@ -5,6 +5,9 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/LookAssistAnalysisPump.h"
+#include "../../platform/qt/ReceiptParityPaths.h"
+
+#include <QTemporaryDir>
 
 #include <QCoreApplication>
 #include <QDir>
@@ -737,11 +740,73 @@ TEST(ReceiptParityWiring, AnEarlierReportIsGoneBeforeTheRunCanEnd)
     ASSERT_TRUE( !body.isEmpty() );
     const int removal = body.indexOf( QStringLiteral( "QFile::remove( reportPath )" ) );
     ASSERT_TRUE( removal >= 0 );
-    const int firstReturn = body.indexOf( QStringLiteral( "return " ) );
+    /* r17 (sol S1): the one return before the removal is the exit 2 refusal of an --output that is an input
+     * (AnOutputThatIsAnInputIsRefusedBeforeAnyRemoval pins it); the first return after it must be the guard's. */
+    const int firstReturn = body.indexOf( QStringLiteral( "return " ), removal );
     ASSERT_TRUE( firstReturn > removal );
     const QString guard = body.mid( removal, firstReturn - removal + 12 );
     ASSERT_TRUE( guard.contains( QStringLiteral( "QFileInfo::exists( reportPath )" ) ) );
     ASSERT_TRUE( guard.contains( QStringLiteral( "return 3;" ) ) );
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r17 (sol S1): an --output that is the --input clip or the --receipt is refused with exit 2 before
+// the report removal, in main.cpp's wrapper and in MainWindow::runReceiptParity, so the run never deletes its own input.
+// The only return before the removal is that refusal.
+TEST(ReceiptParityWiring, AnOutputThatIsAnInputIsRefusedBeforeAnyRemoval)
+{
+    const QString body = functionBody( mainWindowSource(), QStringLiteral( "int MainWindow::runReceiptParity(" ) );
+    ASSERT_TRUE( !body.isEmpty() );
+    const int check = body.indexOf( QStringLiteral( "receipt_parity::outputNamesAnInput( reportPath, clipPath, receiptPath )" ) );
+    const int removal = body.indexOf( QStringLiteral( "QFile::remove( reportPath )" ) );
+    ASSERT_TRUE( check >= 0 && removal > check );
+    const QString before = body.left( removal );
+    ASSERT_EQ( 1, static_cast<int>( before.count( QStringLiteral( "return " ) ) ) );
+    ASSERT_TRUE( before.indexOf( QStringLiteral( "return 2;" ) ) > check );
+
+    const QString path = repo_file_path( QStringLiteral( "platform/qt/main.cpp" ) );
+    QFile file( path );
+    ASSERT_TRUE( !path.isEmpty() && file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString wrapper = functionBody( QTextStream( &file ).readAll(), QStringLiteral( "static int runReceiptParity(QApplication &app)" ) );
+    ASSERT_TRUE( !wrapper.isEmpty() );
+    const int wrapperCheck = wrapper.indexOf( QStringLiteral( "receipt_parity::outputNamesAnInput(" ) );
+    ASSERT_TRUE( wrapperCheck >= 0 );
+    ASSERT_TRUE( wrapperCheck < wrapper.indexOf( QStringLiteral( "MainWindow window(" ) ) );
+    ASSERT_TRUE( wrapper.indexOf( QStringLiteral( "return 2;" ), wrapperCheck ) > wrapperCheck );
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r17 (sol S1): the helper both callers use. One file named several ways is one file: the same
+// path, a path through "." and "..", a relative path, and (Windows) another case; a link resolves to its target. Another
+// file, an empty output and a missing output beside the inputs are not.
+TEST(ReceiptParityPaths, AnOutputNamingTheClipOrTheReceiptIsAnInput)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString clip = QDir( dir.path() ).filePath( QStringLiteral( "clip.bin" ) );
+    const QString receipt = QDir( dir.path() ).filePath( QStringLiteral( "look.marxml" ) );
+    for( const QString &p : { clip, receipt } )
+    {
+        QFile f( p );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( "x" );
+    }
+    using receipt_parity::outputNamesAnInput;
+    ASSERT_TRUE( outputNamesAnInput( clip, clip, receipt ) );
+    ASSERT_TRUE( outputNamesAnInput( receipt, clip, receipt ) );
+    ASSERT_TRUE( outputNamesAnInput( dir.path() + QStringLiteral( "/sub/../look.marxml" ), clip, receipt ) );
+    ASSERT_TRUE( outputNamesAnInput( dir.path() + QStringLiteral( "/./clip.bin" ), clip, receipt ) );
+    ASSERT_TRUE( outputNamesAnInput( QDir::toNativeSeparators( receipt ), clip, receipt ) );
+    ASSERT_TRUE( outputNamesAnInput( QDir::current().relativeFilePath( receipt ), clip, receipt ) );
+#ifdef Q_OS_WIN
+    ASSERT_TRUE( outputNamesAnInput( receipt.toUpper(), clip, receipt ) );
+#endif
+#ifndef Q_OS_WIN
+    const QString link = QDir( dir.path() ).filePath( QStringLiteral( "report-link.json" ) );
+    ASSERT_TRUE( QFile::link( receipt, link ) );
+    ASSERT_TRUE( outputNamesAnInput( link, clip, receipt ) );
+#endif
+    ASSERT_TRUE( !outputNamesAnInput( QDir( dir.path() ).filePath( QStringLiteral( "report.json" ) ), clip, receipt ) );
+    ASSERT_TRUE( !outputNamesAnInput( QString(), clip, receipt ) );
+    ASSERT_TRUE( !outputNamesAnInput( QDir( dir.path() ).filePath( QStringLiteral( "clip.bin.json" ) ), clip, receipt ) );
 }
 
 // Adversary A1 on c9759a07: QEvent::clone is Qt 6, and Qt 5 is still a documented kit (macOS-Intel.yml installs it). No code
