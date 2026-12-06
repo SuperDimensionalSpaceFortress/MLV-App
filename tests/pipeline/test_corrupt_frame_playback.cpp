@@ -1005,8 +1005,10 @@ TEST(CorruptFramePlayback, R6_A1b_UnknownBlockWithAVidfShapedHeaderIsNotAFrame)
                 hdr.timestamp = last.timestamp + ( last.timestamp - before.timestamp );
                 hdr.frameNumber = last.frameNumber + 1;
                 hdr.frameSpace = 0;
-                const uint8_t *raw = reinterpret_cast<const uint8_t *>( &hdr );
-                b->insert( b->end(), raw, raw + sizeof( hdr ) );
+                // r7: append the header by memcpy into a resized buffer (CodeQL cpp/suspicious-add-sizeof flagged raw + sizeof).
+                const size_t at = b->size();
+                b->resize( at + sizeof( hdr ) );
+                std::memcpy( b->data() + at, &hdr, sizeof( hdr ) );
                 b->insert( b->end(), (size_t)payload, (uint8_t)0x00 );
             } );
         ASSERT_TRUE( !path.empty() );
