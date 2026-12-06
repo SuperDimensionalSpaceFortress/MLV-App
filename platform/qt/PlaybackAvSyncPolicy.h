@@ -220,6 +220,15 @@ inline double presentAnchorMs( double handOffMs, double nowMs )
     return ( handOffMs > 0.0 && handOffMs <= nowMs ) ? handOffMs : nowMs;
 }
 
+/*! r11 fix iteration 1 (sol adversary pass 25 A3 on c85eced8): a presenter that swapped synchronously and recorded when its swap
+ *  returned (\a swapReturnS, mlv_stage_timing_now() seconds; 0 or not finite: none this call) hands the frame off then, not when
+ *  the presenter returned (\a presenterReturnS), which can be later (warm-output verification on a reuse hit). A swap stamp after
+ *  the presenter's return is no stamp of this call. */
+inline double presentHandOffStageTime( double presenterReturnS, double swapReturnS )
+{
+    return ( swapReturnS > 0.0 && swapReturnS <= presenterReturnS ) ? swapReturnS : presenterReturnS;
+}
+
 enum class Action { None, CatchUpVideo, ResyncAudio, Suppressed };
 enum class Cause { None, QualityChange, Stall, Warmup, Underpace, AudioBehind, Ineffective, Lap };
 

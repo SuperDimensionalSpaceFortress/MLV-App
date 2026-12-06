@@ -6561,6 +6561,10 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 texturePresentSetupTimingKnown = true;
                 m_lastPresentTailTiming = GpuDisplayWindow::lastPresentTailTimingIfActive();
                 m_lastPresentTailTimingKnown = true;
+                // r11 fix iteration 1 (sol pass 25 A3 on c85eced8): a paint-per-submit window can return well after its swap (warm-output
+                // verification on a reuse hit); its own swap-return stamp is the hand-off
+                if( framePresentedByViewport )
+                    presentHandOffStageTime = playback_av_sync::presentHandOffStageTime( presentHandOffStageTime, m_lastPresentTailTiming.swap_return_stage_time );
                 gpuPlaybackReconAmazeTexturePresentedByWindow =
                     framePresentedByViewport;
             }
@@ -22009,13 +22013,16 @@ playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A2 on 2a06342c): an A/V resync is booked by ITS OWN sync ticket once the audio
 // thread processed it (a failed one is never booked, whatever lands after it). Settled at every present, before a newer
 // resync is awaited, at the forget, and at the smoke end (a ticket landing after the last present is booked there).
-void MainWindow::settleAvSyncResyncAwait( void )
+void MainWindow::settleAvSyncResyncAwait( const std::vector<playback_audio_start::SyncOutcomeLog::Outcome> *finals )
 {
     if( m_avSyncResyncAwaitTickets.empty() || !m_pAudioPlayback ) return;
+    const bool useFinals = finals && finals->size() == m_avSyncResyncAwaitTickets.size();   // r11 (pass 25 A2)
     std::vector<quint64> stillPending;
-    for( const quint64 ticket : m_avSyncResyncAwaitTickets )
+    for( std::size_t index = 0; index < m_avSyncResyncAwaitTickets.size(); ++index )
     {
-        const playback_audio_start::SyncOutcomeLog::Outcome outcome = m_pAudioPlayback->syncOutcome( ticket );
+        const quint64 ticket = m_avSyncResyncAwaitTickets[index];
+        const playback_audio_start::SyncOutcomeLog::Outcome outcome =
+            useFinals ? ( *finals )[index] : m_pAudioPlayback->syncOutcome( ticket );
         if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Pending )
         {
             stillPending.push_back( ticket );
@@ -33792,8 +33799,11 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
     // r5 (adversary pass 12 A1 on 0608c720): a barrier that timed out leaves the awaited tickets unsettled (reported, never booked late)
     // r6 fix iteration 2 (pass 17 A1 on aea4c4b9): a timed-out barrier refunds nothing (the worker may still open that gate);
     // the bookings stay held until their own tickets settle, or the Play stops (clearAnchor)
-    const bool avSyncBarrierPassed = m_avSyncResyncAwaitTickets.empty() || !m_pAudioPlayback || m_pAudioPlayback->syncBarrier();
-    if( avSyncBarrierPassed ) settleAvSyncResyncAwait();
+    // r11 fix iteration 1 (sol pass 25 A1/A2 on c85eced8): one deadline, and the outcomes read inside it (a final snapshot)
+    std::vector<playback_audio_start::SyncOutcomeLog::Outcome> avSyncFinalOutcomes;
+    const bool avSyncBarrierPassed = m_avSyncResyncAwaitTickets.empty() || !m_pAudioPlayback
+                                  || m_pAudioPlayback->finalSyncOutcomes( m_avSyncResyncAwaitTickets, &avSyncFinalOutcomes );
+    if( avSyncBarrierPassed ) settleAvSyncResyncAwait( &avSyncFinalOutcomes );
     qInfo().noquote()
         << QStringLiteral( "playback_smoke.av_sync enabled=%1 checks=%2 catch_ups=%3 catch_up_frames=%4 "
                            "audio_resyncs=%5 suppressed=%6 max_abs_drift_ms=%7 final_drift_ms=%8"

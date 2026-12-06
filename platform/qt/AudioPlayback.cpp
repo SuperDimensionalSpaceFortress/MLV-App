@@ -564,13 +564,27 @@ void AudioPlayback::noteSyncOutcome( quint64 ticket, bool watch, bool landed, co
     if( landed ) m_syncLandedTicket.store( ticket );
 }
 
-//r3 (adversary pass 7 A5 on 86546806): any thread. Waits for a commit in progress (the gate open and its ticket note), so an
-//outcome read after it sees every handover whose gate had already opened. Not a stop. r5 (adversary pass 12 A1 on 0608c720):
-//false when the bounded wait timed out with a commit still in progress: the caller leaves its awaited tickets unsettled.
-bool AudioPlayback::syncBarrier()
+//r3 (adversary pass 7 A5 on 86546806): the smoke end's barrier, so every handover whose gate had already opened is booked. Not a
+//stop. r5 (adversary pass 12 A1 on 0608c720): false when the bounded wait timed out: the caller leaves its tickets unsettled.
+//r11 (sol pass 24 A5): a committed sync is waited for until its outcome is final (SyncFinishGate). Fix iteration 1 (sol pass 25
+//A1/A2 on c85eced8): ONE deadline covers the gate hold and the report-lock wait, and the outcomes are read while the gate is held
+//(a commit blocks in enter() before its gate opens), so a snapshot that passed never reads an opened ticket Pending.
+bool AudioPlayback::finalSyncOutcomes( const std::vector<quint64> &tickets,
+                                       std::vector<playback_audio_start::SyncOutcomeLog::Outcome> *outcomes )
 {
-    // r11 (sol adversary pass 24 A5 on 246b9232): and for a committed sync's finish(), so a retained open is booked, never Pending
-    return m_session.barrier() && m_syncFinish.wait( playback_audio_start::SessionStamp::kBarrierWaitMs );
+    const std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds( playback_audio_start::SessionStamp::kBarrierWaitMs );
+    return playback_audio_start::finalOutcomeSnapshot( m_syncFinish, deadline,
+        [this]( std::chrono::steady_clock::time_point d )
+        {
+            return m_reportMutex.tryLock( playback_audio_start::msUntil( d, std::chrono::steady_clock::now() ) );
+        },
+        [this]() { m_reportMutex.unlock(); },
+        [this, &tickets, outcomes]()
+        {
+            outcomes->clear();
+            for( const quint64 ticket : tickets ) outcomes->push_back( m_syncOutcomes.outcome( ticket ) );
+        } );
 }
 
 //r5 (adversary pass 12 A1 on 0608c720): the GUI never waits longer than kReportWaitMs on a report mutex a descheduled audio

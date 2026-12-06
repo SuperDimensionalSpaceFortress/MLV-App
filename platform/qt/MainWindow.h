@@ -2425,7 +2425,8 @@ private:
     void runAvSyncPresentCheck( int displayFrame, double timelinePos, double nowMs, double shownFromMs );   // r2 (A5), r3 (p7 A1/A6)
     bool avSyncResyncWithdrawn( int displayFrame, double nowMs );                     // r4 (p9 A2)
     void noteAvSyncResyncRefused( int displayFrame, double nowMs );                   // r5 (G7)
-    void settleAvSyncResyncAwait( void );                                             // r2 (A2)
+    // r2 (A2); r11 (sol pass 25 A2): \a finals, when given, is the smoke end's final snapshot (one outcome per awaited ticket)
+    void settleAvSyncResyncAwait( const std::vector<playback_audio_start::SyncOutcomeLog::Outcome> *finals = nullptr );
     void abandonAvSyncResyncAwait( void );                                            // r3 (pass 6 A6)
     void refundAvSyncResyncBookings( void );                                          // r6 (G8)
     void applyPlaybackConformSettings( bool persist );

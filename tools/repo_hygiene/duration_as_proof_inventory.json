@@ -3975,6 +3975,26 @@
       ]
     },
     {
+      "path": "tests/console/test_playback_audio_start_policy.cpp",
+      "anchor": "const int oracle = us <= 0 ? 0 : us / 1000 ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r11 test R11P25A1A2 (TIMING_SWEEP over fixed steady_clock time points, no sleep): the exact whole-millisecond oracle for msUntil's remaining budget. A test oracle over synthetic offsets; it proves no stage ran.",
+      "lines": [
+        581
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_policy.cpp",
+      "anchor": "ASSERT_TRUE ( granted * 1000 <= ( us > 0 ? us : 0 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r11 test R11P25A1A2: msUntil never grants more than the synthetic remaining budget (the one-deadline property). A test assertion over synthetic offsets; it proves no stage ran.",
+      "lines": [
+        583
+      ]
+    },
+    {
       "path": "platform/qt/PlaybackAvSyncPolicy.h",
       "anchor": "return ( handOffMs > 0.0 && handOffMs <= nowMs ) ? handOffMs : nowMs ;",
       "class": "value_fallback_select",

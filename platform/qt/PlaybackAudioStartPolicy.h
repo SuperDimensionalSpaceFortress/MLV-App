@@ -140,6 +140,9 @@ struct StartReport
     double contentLagMs = 0.0;
     // r9 (sol adversary pass 20 A1 on 66f8f2e6): the FirstReportSlot epoch the sync was posted in (its Play)
     std::uint64_t epoch = 0;
+    // r11 fix iteration 1 (sol adversary pass 25 A4 on c85eced8): a stop won this sync's commit; it is no audio start, and the
+    // Play's first real one replaces it in the FirstReportSlot
+    bool stale = false;
 };
 
 /*! What the engine drives: AudioPlayback adapts QAudioSink and the gate, the tests a simulated sink. Every call is
@@ -348,6 +351,7 @@ public:
         if( !handedOver )
         {
             report.sink = "stale";
+            report.stale = true;   // r11 (pass 25 A4)
             return report;
         }
         m_playing = true;
@@ -470,11 +474,42 @@ public:
         m_mutex.unlock();
         return true;
     }
+    /*! r11 fix iteration 1 (sol pass 25 A2): any thread but the audio one. Holds the gate until \a deadline at most (false: a
+     *  committed sync was still unfinished then); while held, a sync that commits blocks in enter() before its gate opens. */
+    bool holdUntil( std::chrono::steady_clock::time_point deadline ) { return m_mutex.try_lock_until( deadline ); }
+    void release() { m_mutex.unlock(); }
 
 private:
     std::timed_mutex m_mutex;
     bool m_held = false;   // audio thread only
 };
+
+/*! r11 fix iteration 1 (sol adversary pass 25 A1 on c85eced8): the whole milliseconds left before \a deadline at \a now (never
+ *  rounded up, never negative), so a wait handed it never runs past the one deadline. */
+inline int msUntil( std::chrono::steady_clock::time_point deadline, std::chrono::steady_clock::time_point now )
+{
+    if( deadline <= now ) return 0;
+    return static_cast<int>( std::chrono::duration_cast<std::chrono::milliseconds>( deadline - now ).count() );
+}
+
+/*! r11 fix iteration 1 (sol adversary pass 25 A1/A2 on c85eced8): the smoke end's view of the awaited resyncs. ONE \a deadline
+ *  covers holding the finish gate (no committed sync unfinished, and none can open its gate meanwhile) and taking the report lock
+ *  (\a tryLockReportUntil); \a read then reads the outcomes, all final for every ticket that opened its gate before. False (nothing
+ *  read) when the deadline ran out first: the caller leaves the tickets unsettled. */
+template <typename TryLockReportUntil, typename UnlockReport, typename Read>
+inline bool finalOutcomeSnapshot( SyncFinishGate &gate, std::chrono::steady_clock::time_point deadline,
+                                  TryLockReportUntil &&tryLockReportUntil, UnlockReport &&unlockReport, Read &&read )
+{
+    if( !gate.holdUntil( deadline ) ) return false;
+    const bool locked = tryLockReportUntil( deadline );
+    if( locked )
+    {
+        read();
+        unlockReport();
+    }
+    gate.release();
+    return locked;
+}
 
 /*! A play-session stamp: a sync posted before a stop (pause, seek, resize) is dropped when it reaches the audio
  *  thread, so a pause before the first present cannot blip the audio on. */
@@ -671,7 +706,8 @@ public:
     {
         applyClear();
         if( report.epoch != m_appliedEpoch ) return;   // an earlier Play's late store
-        if( !m_report.valid ) m_report = report;
+        // r11 fix iteration 1 (sol pass 25 A4): a stale report (a stop won its commit) is no audio start: the next one replaces it
+        if( !m_report.valid || ( reportIsStale( m_report, 0 ) && !reportIsStale( report, 0 ) ) ) m_report = report;
     }
     Report read()
     {
@@ -680,6 +716,12 @@ public:
     }
 
 private:
+    // r11 (pass 25 A4): a report type with a `stale` member says it; one without (the tests' plain reports) is never stale
+    template <typename R>
+    static auto reportIsStale( const R &r, int ) -> decltype( static_cast<bool>( r.stale ) ) { return r.stale; }
+    template <typename R>
+    static bool reportIsStale( const R &, long ) { return false; }
+
     void applyClear()
     {
         const std::uint64_t now = m_epoch.load();

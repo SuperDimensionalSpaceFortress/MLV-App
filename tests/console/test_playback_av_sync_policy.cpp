@@ -933,7 +933,7 @@ TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
                                         QStringLiteral( "const double overlay_start = mlv_stage_timing_now();" ) );
     // A5 (5a8f73b3) / A3 (2e678116): an A/V resync is booked only once its sync ticket landed, never at the request
     // (re-pinned in r2: A2 on 2a06342c books by the ticket's own outcome, in settleAvSyncResyncAwait)
-    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
+    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( const std::vector<playback_audio_start::SyncOutcomeLog::Outcome> *finals )" ), QStringLiteral( "\n}\n" ) );
     const int bookAt = settle.indexOf( QStringLiteral( "++m_avSyncAudioResyncs" ) );
     const int landedAt = settle.indexOf( QStringLiteral( "playback_audio_start::SyncOutcomeLog::Outcome::Landed" ) );
     AV_CHECK( bookAt > 0 && landedAt > 0 && landedAt < bookAt && source.count( QStringLiteral( "++m_avSyncAudioResyncs" ) ) == 1,
@@ -1254,7 +1254,7 @@ TEST( PlaybackAvSyncPolicy, R26_ALaterSyncRequestSupersedesAWaitingAvResync )
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
     // (r3 fix iteration 2, deliberate re-pin for pass 8 A2: the pad is found, not assumed: the last nonzero frame; R38)
     AV_CHECK( audio.contains( QStringLiteral( "PlaybackAudioGate::audibleFrames( m_content, bytesPerFrame )" ) ), "A6 the alignment pad is not audio" );
-    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
+    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( const std::vector<playback_audio_start::SyncOutcomeLog::Outcome> *finals )" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( settle.contains( QStringLiteral( "m_pAudioPlayback->releaseSyncOutcome( ticket );" ) ), "A3 released once booked" );
     // (r7, deliberate re-pin for pass 16 A2: the audio worker watches the awaited ticket with its note; R7P16A2a/d)
     AV_CHECK( source.contains( QStringLiteral( "m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );" ) ), "A3 watched when awaited" );
@@ -1276,16 +1276,19 @@ TEST( PlaybackAvSyncPolicy, R21_R2WiringClosures )
     AV_CHECK( audio.contains( QStringLiteral( "return m_session.runIfCurrent( session, [&]()" ) ), "A3 atomic session check" );
     // A2: booked by its own ticket, at the present, at the forget and at the smoke end
     AV_CHECK( !source.contains( QStringLiteral( "lastLandedSyncTicket() >= m_avSyncResyncAwaitTicket" ) ), "A2 the >= check is gone" );
-    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
+    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( const std::vector<playback_audio_start::SyncOutcomeLog::Outcome> *finals )" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( settle.contains( QStringLiteral( "m_pAudioPlayback->syncOutcome( ticket )" ) ), "A2 exact ticket" );
     // a resync whose ticket is still pending stays awaited when a newer one is posted (a re-open slower than the interval)
     AV_CHECK( settle.contains( QStringLiteral( "stillPending.push_back( ticket );" ) ), "A2 a pending ticket stays awaited" );
-    AV_CHECK( source.count( QStringLiteral( "settleAvSyncResyncAwait();" ) ) >= 4, "A2 settled at the present, the consumer, the forget and the smoke end" );
+    // (r11, pass 25 A2: the smoke end settles from its final snapshot)
+    AV_CHECK( source.count( QStringLiteral( "settleAvSyncResyncAwait();" ) )
+                  + source.count( QStringLiteral( "settleAvSyncResyncAwait( &avSyncFinalOutcomes );" ) ) >= 4,
+              "A2 settled at the present, the consumer, the forget and the smoke end" );
     const QString forget = bodyBetween( source, QStringLiteral( "void MainWindow::forgetAppliedPlaybackAudioSync( void )" ), QStringLiteral( "\n}\n" ) );
     // (pass 4 A1 on 50f4cb3f: the forget settles and keeps a still-pending ticket awaited; R23)
     AV_CHECK( forget.indexOf( QStringLiteral( "settleAvSyncResyncAwait();" ) ) >= 0, "A2 settled at the forget" );
     const int smokeAt = source.indexOf( QStringLiteral( "\"playback_smoke.av_sync enabled=%1" ) );
-    const int smokeSettle = source.lastIndexOf( QStringLiteral( "settleAvSyncResyncAwait();" ), smokeAt );
+    const int smokeSettle = source.lastIndexOf( QStringLiteral( "settleAvSyncResyncAwait( &avSyncFinalOutcomes );" ), smokeAt );
     AV_CHECK( smokeAt > 0 && smokeSettle > 0 && smokeAt - smokeSettle < 400, "A2 settled right before the smoke line" );
     // A5: the drift is read at the shown stamp, and a deferred paint runs the check at that paint
     const QString finish = bodyBetween( source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
@@ -1497,12 +1500,13 @@ TEST( PlaybackAvSyncPolicy, R36_TheSmokeEndSettlesAfterTheSessionBarrier )
 {
     const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
     const int smokeAt = source.indexOf( QStringLiteral( "\"playback_smoke.av_sync enabled=%1" ) );
-    const int settleAt = source.lastIndexOf( QStringLiteral( "settleAvSyncResyncAwait();" ), smokeAt );
-    const int barrierAt = source.lastIndexOf( QStringLiteral( "m_pAudioPlayback->syncBarrier();" ), smokeAt );
+    // r11 fix iteration 1 (sol pass 25 A1/A2): the barrier is the final snapshot, and the settle books from it
+    const int settleAt = source.lastIndexOf( QStringLiteral( "settleAvSyncResyncAwait( &avSyncFinalOutcomes );" ), smokeAt );
+    const int barrierAt = source.lastIndexOf( QStringLiteral( "m_pAudioPlayback->finalSyncOutcomes( m_avSyncResyncAwaitTickets, &avSyncFinalOutcomes );" ), smokeAt );
     AV_CHECK( barrierAt > 0 && settleAt > barrierAt && settleAt - barrierAt < 200, "barrier, then settle" );
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
-    // re-pinned in r5 (pass 12 A1): the barrier returns whether it passed; r11 (pass 24 A5, R11B5): and waits for the sync's finish
-    AV_CHECK( audio.contains( QStringLiteral( "bool AudioPlayback::syncBarrier()" ) ) && audio.contains( QStringLiteral( "m_session.barrier() && m_syncFinish.wait(" ) ), "the barrier" );
+    // re-pinned in r5 (pass 12 A1): the barrier returns whether it passed; r11 (R11B5, R11P25A1A2): the one-deadline snapshot
+    AV_CHECK( audio.contains( QStringLiteral( "bool AudioPlayback::finalSyncOutcomes(" ) ) && audio.contains( QStringLiteral( "playback_audio_start::finalOutcomeSnapshot( m_syncFinish, deadline," ) ), "the barrier" );
 }
 
 /* R37 (r3, adversary pass 7 A6 on 86546806): a synchronous present whose surface reported the paint at 1200 ms (the swap follows)
@@ -1586,8 +1590,9 @@ TEST( PlaybackAvSyncPolicy, R40_AnUnderrunWithContentLeftIsNoClock )
 TEST( PlaybackAvSyncPolicy, R41_TheBarrierOnlyForAnAwaitedResyncAndNoWatchEviction )
 {
     const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
-    // re-pinned in r5 (pass 12 A1): the barrier's result is kept, and the settle runs only past it
-    AV_CHECK( source.contains( QStringLiteral( "const bool avSyncBarrierPassed = m_avSyncResyncAwaitTickets.empty() || !m_pAudioPlayback || m_pAudioPlayback->syncBarrier();" ) ),
+    // re-pinned in r5 (pass 12 A1): the barrier's result is kept, and the settle runs only past it (r11: the final snapshot)
+    AV_CHECK( source.contains( QStringLiteral( "const bool avSyncBarrierPassed = m_avSyncResyncAwaitTickets.empty() || !m_pAudioPlayback\n"
+                                               "                                  || m_pAudioPlayback->finalSyncOutcomes( m_avSyncResyncAwaitTickets, &avSyncFinalOutcomes );" ) ),
               "a conditional barrier" );
     using Log = playback_audio_start::SyncOutcomeLog;
     Log log;
@@ -1773,9 +1778,9 @@ TEST( PlaybackAvSyncPolicy, R5G7b_WithdrawnResyncsLeaveTheLapRepairUnsuppressed 
 TEST( PlaybackAvSyncPolicy, R5P12A1_ATimedOutBarrierLeavesTheAwaitedResyncsUnsettled )
 {
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
-    const QString barrier = bodyBetween( audio, QStringLiteral( "bool AudioPlayback::syncBarrier()" ), QStringLiteral( "\n}\n" ) );
-    // r11 (pass 24 A5, R11B5): both bounded waits' result is returned
-    AV_CHECK( barrier.contains( QStringLiteral( "return m_session.barrier() && m_syncFinish.wait( playback_audio_start::SessionStamp::kBarrierWaitMs );" ) ),
+    const QString barrier = bodyBetween( audio, QStringLiteral( "bool AudioPlayback::finalSyncOutcomes(" ), QStringLiteral( "\n}\n" ) );
+    // r11 (R11B5, R11P25A1A2): the one-deadline snapshot's result is returned
+    AV_CHECK( barrier.contains( QStringLiteral( "return playback_audio_start::finalOutcomeSnapshot( m_syncFinish, deadline," ) ),
               "the barrier's result is returned" );
     const QString outcome = bodyBetween( audio, QStringLiteral( "AudioPlayback::syncOutcome( quint64 ticket ) const" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( outcome.contains( QStringLiteral( "if( !m_reportMutex.tryLock( kReportWaitMs ) ) return playback_audio_start::SyncOutcomeLog::Outcome::Pending;" ) ),
@@ -1783,10 +1788,10 @@ TEST( PlaybackAvSyncPolicy, R5P12A1_ATimedOutBarrierLeavesTheAwaitedResyncsUnset
     const QString landed = bodyBetween( audio, QStringLiteral( "AudioPlayback::LandedSync AudioPlayback::landedSync() const" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( landed.contains( QStringLiteral( "if( !m_reportMutex.tryLock( kReportWaitMs ) ) return LandedSync();" ) ), "a bounded landed-sync read" );
     const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
-    AV_CHECK( source.contains( QStringLiteral( "const bool avSyncBarrierPassed = m_avSyncResyncAwaitTickets.empty() || !m_pAudioPlayback || m_pAudioPlayback->syncBarrier();" ) ),
+    AV_CHECK( source.contains( QStringLiteral( "|| m_pAudioPlayback->finalSyncOutcomes( m_avSyncResyncAwaitTickets, &avSyncFinalOutcomes );" ) ),
               "the barrier's result is kept" );
     const int smokeAt = source.indexOf( QStringLiteral( "\"playback_smoke.av_sync enabled=%1" ) );
-    const int settleAt = source.lastIndexOf( QStringLiteral( "if( avSyncBarrierPassed ) settleAvSyncResyncAwait();" ), smokeAt );
+    const int settleAt = source.lastIndexOf( QStringLiteral( "if( avSyncBarrierPassed ) settleAvSyncResyncAwait( &avSyncFinalOutcomes );" ), smokeAt );
     AV_CHECK( settleAt > 0 && smokeAt - settleAt < 300, "settled only past the barrier" );
 }
 
@@ -1845,7 +1850,7 @@ TEST( PlaybackAvSyncPolicy, R5P14A1_AResyncWhoseTicketFailedBooksNothing )
     stopped.anchor( 50, 1200.0 );
     AV_CHECK( stopped.onPresent( e, 70, 70.0, 1300.0, fps ).action == Action::ResyncAudio, "booked after the stop" );
     const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
-    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
+    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( const std::vector<playback_audio_start::SyncOutcomeLog::Outcome> *finals )" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( settle.contains( QStringLiteral( "else m_avSync.refundResync( booking->token );" ) ), "refunded where its ticket fails (r6)" );
 }
 
@@ -2055,7 +2060,7 @@ TEST( PlaybackAvSyncPolicy, R6G8_EveryResyncOrderAgainstEveryRateLimit )
     AV_CHECK( firstAudioBehindResyncMs( p15, 3000.0, 9000.0 ) == 3500.0, "p15: from the landing" );
     // MainWindow drives every order at exactly one site each (the per-site mutation check deletes each line and runs this row)
     const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
-    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( void )" ), QStringLiteral( "\n}\n" ) );
+    const QString settle = bodyBetween( source, QStringLiteral( "void MainWindow::settleAvSyncResyncAwait( const std::vector<playback_audio_start::SyncOutcomeLog::Outcome> *finals )" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( settle.contains( QStringLiteral( "m_avSync.landResync( booking->token, mlv_stage_timing_now() * 1000.0 );" ) ), "landed: re-stamped at the settle" );
     AV_CHECK( settle.contains( QStringLiteral( "else m_avSync.refundResync( booking->token );" ) ), "failed: refunded at the settle" );
     AV_CHECK( source.contains( QStringLiteral( "m_avSyncResyncAwaitBookings.push_back( { m_avSyncResyncAwaitTickets.back(), m_avSync.bookAppliedResync( m_avSyncResyncCause, syncAnchorMs ) } );" ) ),
@@ -2152,7 +2157,9 @@ TEST( PlaybackAvSyncPolicy, R6P16A3_ADropFrameRestartKeepsThePlaysFirstAudioStar
     // (r7, deliberate re-pin for pass 16 A2: the first-start rule lives in FirstReportSlot::store; R7P16A2c)
     AV_CHECK( store.contains( QStringLiteral( "m_report.store( report );" ) ), "the first start is kept" );
     const QString policy = sourceFile( "platform/qt/PlaybackAudioStartPolicy.h" );
-    AV_CHECK( policy.contains( QStringLiteral( "if( !m_report.valid ) m_report = report;" ) ), "the slot keeps the first start" );
+    // (r11, deliberate re-pin for sol pass 25 A4: a stale first report is no start; R11P25A4)
+    AV_CHECK( policy.contains( QStringLiteral( "if( !m_report.valid || ( reportIsStale( m_report, 0 ) && !reportIsStale( report, 0 ) ) ) m_report = report;" ) ),
+              "the slot keeps the first start" );
 }
 
 /* R5P11A2 (r5, adversary pass 11 A2 on 489c5da4): the tick's catch-up is measured from where the tick's OWN request lands, since

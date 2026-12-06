@@ -417,7 +417,7 @@ TEST(PlaybackAudioStartSession, R10B1_ALandedTicketIsPendingUntilItsSyncIsFinal)
     ASSERT_TRUE(commit.contains(QStringLiteral("m_syncOutcomes.noteCommit( ticket );")));
     ASSERT_FALSE(commit.contains(QStringLiteral("m_syncOutcomes.note(")));
     const QString outcome = bodyBetween(audio, QStringLiteral("void AudioPlayback::noteSyncOutcome"),
-                                        QStringLiteral("bool AudioPlayback::syncBarrier()"));
+                                        QStringLiteral("bool AudioPlayback::finalSyncOutcomes("));
     ASSERT_TRUE(outcome.contains(QStringLiteral("else m_syncOutcomes.finish( ticket );")));
 }
 
@@ -617,7 +617,9 @@ TEST(PlaybackAudioStartSession, R11P25A1A2_OneDeadlineSnapshotOfFinalOutcomes)
     }
     const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
     const QString snap = bodyBetween(audio, QStringLiteral("bool AudioPlayback::finalSyncOutcomes("), QStringLiteral("\n}\n"));
-    ASSERT_EQ(1, snap.count(QStringLiteral("std::chrono::steady_clock::now()")));   // one deadline
+    // one deadline is taken; the report wait reads the clock only to hand that deadline's remainder on
+    ASSERT_EQ(1, snap.count(QStringLiteral("std::chrono::steady_clock::now() + std::chrono::milliseconds(")));
+    ASSERT_EQ(2, snap.count(QStringLiteral("std::chrono::steady_clock::now()")));
     ASSERT_TRUE(snap.contains(QStringLiteral("m_reportMutex.tryLock( playback_audio_start::msUntil( d, std::chrono::steady_clock::now() ) )")));
     ASSERT_FALSE(audio.contains(QStringLiteral("bool AudioPlayback::syncBarrier()")));
     const QString mw = sourceFile("platform/qt/MainWindow.cpp");

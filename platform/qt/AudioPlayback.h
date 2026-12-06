@@ -20,6 +20,7 @@
 #include <Qt>
 #include <atomic>
 #include <memory>
+#include <vector>
 #include "../../src/mlv_include.h"
 #include "PlaybackAudioStartPolicy.h"
 
@@ -73,9 +74,12 @@ public:
     /*! r2 (adversary A2 on 2a06342c): any thread. Whether THIS ticket's sync handed its content over (Pending while the
      *  audio thread has not processed it). */
     playback_audio_start::SyncOutcomeLog::Outcome syncOutcome( quint64 ticket ) const;
-    /*! r3 (adversary pass 7 A5): any thread. Returns once no sync commit is in progress (it holds only the gate open).
-     *  r5 (adversary pass 12 A1): false when the bounded wait (SessionStamp::kBarrierWaitMs) timed out first. */
-    bool syncBarrier( void );
+    /*! r3 (adversary pass 7 A5): the smoke end's barrier. r5 (adversary pass 12 A1): false when the bounded wait
+     *  (SessionStamp::kBarrierWaitMs) timed out first. r11 fix iteration 1 (sol pass 25 A1/A2): GUI thread; within ONE deadline it
+     *  holds the finish gate (no committed sync unfinished, none opening meanwhile) and reads each of \a tickets' outcomes into
+     *  \a outcomes (same order), all final for every ticket whose gate opened before it. False: nothing read (left unsettled). */
+    bool finalSyncOutcomes( const std::vector<quint64> &tickets,
+                            std::vector<playback_audio_start::SyncOutcomeLog::Outcome> *outcomes );
     /*! r5 (adversary pass 12 A1): the GUI's outcome and landed-sync reads wait at most this on the report mutex. */
     static constexpr int kReportWaitMs = 5;
     /*! r2 (adversary pass 5 A3 on 09877b30): an awaited resync's outcome is kept until released (r7, pass 16 A2: watched by
