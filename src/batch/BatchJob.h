@@ -44,6 +44,10 @@ QByteArray toJson(const BatchJob &job);
  * expanded. Empty with *error set when the result is empty or would leave the destination directory. */
 QString outputNameFor(const BatchJob &job, int index, QString *error);
 
+/* The folder Windows makes of a name: trailing dots and spaces dropped, case folded. Two output names with one key
+ * export into one folder (the queue's cross-job check uses it too, INAPP-BATCH-SPLIT-C-GUI-1 r4 B2). */
+QString windowsFolderKey(const QString &name);
+
 /* sol r4b A8: "<a> and <b>" for the first two clip paths whose base names are one name ignoring case (on a
  * case-sensitive file system, clip files whose names differ only in case would both export to <output>/<name>),
  * or empty. */

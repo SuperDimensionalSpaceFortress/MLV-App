@@ -1211,6 +1211,55 @@ pass runs after gamma/profile conversion and before output.
 - **Post-export scripting** (macOS): see
   [Section 11.9](#119-post-export-scripting-macos).
 
+### Batch Queue panel
+
+**View → Batch Queue** opens a dock that exports in the background
+while you keep working in the main window. Each job runs in its own
+`MLVApp --batch --job ... --progress-json` process, so a failing export
+never takes the window down.
+
+- **Add clips**: select clips in the session and press **Add selected
+  clips**, or drop clip files on the panel. Each clip becomes one job
+  and keeps a copy of its receipt as it was when you added it, so later
+  slider edits do not change a queued job. A dropped clip that is not
+  in the session uses the batch defaults.
+- **Preset, destination, name**: these apply to the jobs you add next.
+  Name tokens: `{clip}`, `{index}`, `{index:3}` (zero-padded), `{job}`.
+- **Progress**: every row shows its own bar, frames, fps and ETA. The
+  **Batch** bar at the bottom is weighted by frames, so a long clip
+  moves it more than a short one.
+- **Controls**: per job, **Pause** / **Resume** (a CinemaDNG job that
+  has started resumes from the frames it already wrote; a job paused
+  before it started begins at the first frame), **Cancel**, **Retry**,
+  **Up** / **Down** and **Remove**. For the whole queue: **Start queue**,
+  **Pause queue**, **Cancel all**, **Clear finished**.
+- **Earlier exports are never mixed in**: a CinemaDNG job does not start
+  when its output folder already holds files it did not write (for
+  example an earlier export of the same name, which **Clear finished**
+  leaves on disk). The row fails and names the folder; move or delete
+  its files, or change the destination or name rule, then press
+  **Retry**. Nothing is deleted for you.
+- The queue is saved in the app data folder (`batch-queue/`) and comes
+  back when you reopen the panel. Jobs that were running come back
+  paused. Only one MLV App window can change the queue at a time; a second
+  window shows it read-only, and so does a window that cannot read the
+  saved queue (the file is left as it is). If the queue cannot be saved,
+  the panel says so; a newly added job is not kept and a removed job
+  stays, with its receipt. Two jobs that would write the same output into one folder
+  are refused (a relative destination means the folder next to
+  MLVApp).
+- **GPU**: each job's process gets MLV App's own environment, so the
+  CLI's GPU switches apply unchanged. Start MLV App with
+  `MLVAPP_GPU_EXPORT=1` (plus `MLVAPP_GPU_EXPORT_TRUSTED=1` where you
+  use it with the CLI) and the queue exports CinemaDNG the way
+  `MLVApp --batch` does with those variables (Dual ISO clips reconstruct
+  on the GPU when they are eligible). The panel has no GPU switch of its
+  own.
+- **Rendered video** presets (ProRes, H.264) stay greyed out until the
+  receipt parity check (`MLVApp --receipt-parity`) has passed on a real
+  machine. Until then, use **File → Export** for rendered video. The
+  modal Export dialog works as before.
+
 ### CLI flags
 
 ```bash

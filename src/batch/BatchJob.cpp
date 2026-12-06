@@ -13,8 +13,9 @@ namespace batch_job {
 
 /* INAPP-BATCH-SPLIT-A-ENGINE-1 r2 (adversary a423ff7f A2): the folder Windows makes of an output name. Win32 drops
  * the trailing dots and spaces of a path's last part and compares names without case, so "A", "A." and "a . ."
- * are one folder. Two names with the same key export into one folder; an empty key is the destination itself. */
-static QString windowsFolderKey( const QString &name )
+ * are one folder. Two names with the same key export into one folder; an empty key is the destination itself.
+ * INAPP-BATCH-SPLIT-C-GUI-1 r4 B2: declared in BatchJob.h, so the queue compares jobs with this same key. */
+QString windowsFolderKey( const QString &name )
 {
     QString n = name;
     while( !n.isEmpty() && ( n.endsWith( QLatin1Char('.') ) || n.endsWith( QLatin1Char(' ') ) ) ) n.chop( 1 );
