@@ -46,6 +46,15 @@ IMPORT_DIRECTORY = 1
 DELAY_IMPORT_DIRECTORY = 13
 ORDINAL_FLAG64 = 1 << 63
 
+# The symbols src/mlv/llrawproc/llrawproc.c resolves with LLRAWPROC_GPU_RESOLVE_TYPED and then
+# requires non-null before it accepts a backend (the ``if(!g->create || ...)`` guard). They are
+# pinned HERE, apart from the .def file, so a .def that dropped one cannot define its own
+# contract (adversary r4 A7); a test reads llrawproc.c and fails when the two drift.
+REQUIRED_ABI_EXPORTS = (
+    "igpu_recon_create", "igpu_recon_destroy", "igpu_recon_abi_version", "igpu_recon_describe",
+    "igpu_recon_set_clip", "igpu_recon_set_luts", "igpu_recon_run", "igpu_recon_last_timing",
+)
+
 # Module-definition statements that end an EXPORTS section; matched case-sensitively.
 DEF_STATEMENTS = frozenset({"LIBRARY", "NAME", "DESCRIPTION", "STACKSIZE", "SECTIONS", "HEAPSIZE", "VERSION"})
 
@@ -156,6 +165,7 @@ class PeImage:
         if optional_size < 112:
             raise PackageError("malformed-pe", f"{label} optional header is {optional_size} bytes")
         self.image_base = _u64(data, optional + 24, "ImageBase")
+        self.size_of_image = _u32(data, optional + 56, "SizeOfImage")
         rva_count = _u32(data, optional + 108, "NumberOfRvaAndSizes")
         rva_count = min(rva_count, 16, (optional_size - 112) // 8)
         self.directories: list[tuple[int, int]] = []
@@ -173,6 +183,11 @@ class PeImage:
             raw_pointer = _u32(data, header + 20, "section PointerToRawData")
             section_flags = _u32(data, header + 36, "section Characteristics")
             self.sections.append((virtual_address, max(virtual_size, raw_size), raw_pointer, raw_size, section_flags))
+        # The loader maps SizeOfImage bytes; an image declaring less than its sections need (or 0)
+        # cannot be mapped (adversary r4 A2).
+        mapped_end = max(virtual_address + span for virtual_address, span, _, _, _ in self.sections)
+        if self.size_of_image == 0 or self.size_of_image < mapped_end:
+            raise PackageError("malformed-pe", f"{label} SizeOfImage 0x{self.size_of_image:x} does not cover its sections (they end at 0x{mapped_end:x})")
 
     @property
     def is_dll(self) -> bool:
@@ -185,21 +200,33 @@ class PeImage:
     def directory(self, index: int) -> tuple[int, int]:
         return self.directories[index] if index < len(self.directories) else (0, 0)
 
-    def offset(self, rva: int, what: str) -> int:
+    def offset(self, rva: int, what: str, size: int = 1) -> int:
+        """File offset of ``rva``, where all ``size`` bytes of the record are file-backed in ONE
+        section (a record that straddles the end of a section's raw data reads zero-fill the file
+        does not hold, adversary r4 A4)."""
         for virtual_address, span, raw_pointer, raw_size, _ in self.sections:
             if virtual_address <= rva < virtual_address + span:
                 delta = rva - virtual_address
                 if delta >= raw_size:
                     raise PackageError("malformed-pe", f"{self.label} {what} RVA 0x{rva:x} has no file bytes")
+                if delta + size > raw_size:
+                    raise PackageError("malformed-pe", f"{self.label} {what} RVA 0x{rva:x} ({size} bytes) runs past the file-backed bytes of its section")
                 position = raw_pointer + delta
-                if position >= len(self.data):
+                if position + size > len(self.data):
                     raise PackageError("malformed-pe", f"{self.label} {what} RVA 0x{rva:x} maps past the end of the file")
                 return position
         raise PackageError("malformed-pe", f"{self.label} {what} RVA 0x{rva:x} is in no section")
 
+    def _raw_end(self, rva: int) -> int:
+        """File offset just past the file-backed bytes of the section holding ``rva``."""
+        for virtual_address, span, raw_pointer, raw_size, _ in self.sections:
+            if virtual_address <= rva < virtual_address + span:
+                return min(raw_pointer + raw_size, len(self.data))
+        return 0
+
     def ascii_at(self, rva: int, what: str) -> str:
         start = self.offset(rva, what)
-        end = self.data.find(b"\0", start, start + MAX_NAME_BYTES + 1)
+        end = self.data.find(b"\0", start, min(start + MAX_NAME_BYTES + 1, self._raw_end(rva)))
         if end < 0:
             raise PackageError("malformed-pe", f"{self.label} {what} at RVA 0x{rva:x} is unterminated or longer than {MAX_NAME_BYTES} bytes")
         raw = self.data[start:end]
@@ -216,36 +243,65 @@ class PeImage:
         ?_Clocptr@_Locimp@locale@std@@0PEAV123@EA at RVA 0x851a0, SizeOfRawData ends at 0x84c00),
         and that is not a malformed dependency.
         """
-        rva, size = self.directory(EXPORT_DIRECTORY)
-        if rva == 0 or size == 0:
+        header = self._export_header()
+        if header is None:
             return {}
-        base = self.offset(rva, "export directory")
-        function_count = _u32(self.data, base + 20, "export NumberOfFunctions")
-        name_count = _u32(self.data, base + 24, "export NumberOfNames")
-        functions_rva = _u32(self.data, base + 28, "export AddressOfFunctions")
-        names_rva = _u32(self.data, base + 32, "export AddressOfNames")
-        ordinals_rva = _u32(self.data, base + 36, "export AddressOfNameOrdinals")
-        if name_count > MAX_EXPORT_NAMES or function_count > MAX_EXPORT_NAMES:
-            raise PackageError("malformed-pe", f"{self.label} declares {name_count} export names and {function_count} functions")
+        base, function_count, name_count, functions_rva, names_rva, ordinals_rva = header[0], header[2], header[3], header[4], header[5], header[6]
         entries: dict[str, int] = {}
         if not name_count:
             return entries
-        name_table = self.offset(names_rva, "export name table")
-        ordinal_table = self.offset(ordinals_rva, "export ordinal table")
-        function_table = self.offset(functions_rva, "export address table")
+        name_table = self.offset(names_rva, "export name table", 4 * name_count)
+        ordinal_table = self.offset(ordinals_rva, "export ordinal table", 2 * name_count)
+        function_table = self.offset(functions_rva, "export address table", 4 * max(function_count, 1))
+        previous = b""
         for index in range(name_count):
             name = self.ascii_at(_u32(self.data, name_table + index * 4, "export name RVA"), "export name")
+            # The loader binary-searches this table: names must be in strictly ascending byte order
+            # (adversary r4 A3: a reversed or duplicated table hides names GetProcAddress needs).
+            if name.encode("ascii") <= previous:
+                raise PackageError("malformed-pe", f"{self.label} export names are not in strictly ascending (sorted) order at {name!r}")
+            previous = name.encode("ascii")
             ordinal = _u16(self.data, ordinal_table + index * 2, "export name ordinal")
             if ordinal >= function_count:
                 raise PackageError("malformed-pe", f"{self.label} export {name} has ordinal index {ordinal} past NumberOfFunctions {function_count}")
-            entries.setdefault(name, _u32(self.data, function_table + ordinal * 4, "export address"))
+            entries[name] = _u32(self.data, function_table + ordinal * 4, "export address")
         return entries
 
+    def _export_header(self) -> "tuple[int, int, int, int, int, int, int] | None":
+        """(file offset, ordinal base, function count, name count, functions RVA, names RVA, ordinals RVA)."""
+        rva, size = self.directory(EXPORT_DIRECTORY)
+        if rva == 0 or size == 0:
+            return None
+        if size < 40:
+            raise PackageError("malformed-pe", f"{self.label} export directory is {size} bytes, shorter than its 40-byte header")
+        base = self.offset(rva, "export directory", 40)
+        ordinal_base = _u32(self.data, base + 16, "export Base")
+        function_count = _u32(self.data, base + 20, "export NumberOfFunctions")
+        name_count = _u32(self.data, base + 24, "export NumberOfNames")
+        if name_count > MAX_EXPORT_NAMES or function_count > MAX_EXPORT_NAMES:
+            raise PackageError("malformed-pe", f"{self.label} declares {name_count} export names and {function_count} functions")
+        return (base, ordinal_base, function_count, name_count, _u32(self.data, base + 28, "export AddressOfFunctions"),
+                _u32(self.data, base + 32, "export AddressOfNames"), _u32(self.data, base + 36, "export AddressOfNameOrdinals"))
+
+    def export_ordinals(self) -> dict[int, int]:
+        """Exported ordinal (Base + table index) -> address-table RVA, for every non-empty slot."""
+        header = self._export_header()
+        if header is None or not header[2]:
+            return {}
+        table = self.offset(header[4], "export address table", 4 * header[2])
+        found: dict[int, int] = {}
+        for index in range(header[2]):
+            entry = _u32(self.data, table + index * 4, "export address")
+            if entry:
+                found[header[1] + index] = entry
+        return found
+
     def export_kind(self, name: str, entry: int) -> tuple[str, str]:
-        """("code", "") for an entry point backed by file bytes in a section marked executable
-        (IMAGE_SCN_MEM_EXECUTE or IMAGE_SCN_CNT_CODE), ("data", "") for one in a section's zero-fill
+        """("code", "") for an entry point backed by file bytes in a section marked
+        IMAGE_SCN_MEM_EXECUTE, ("data", "") for one in a section's zero-fill
         tail or in a section that is not executable (key3 G2 on 976f7a36: .rdata/.data bytes were
-        called code), ("forwarder", "<DLL>.<symbol>") for an RVA inside the export directory.
+        called code; adversary r4 A1: CNT_CODE alone does not make a section executable),
+        ("forwarder", "<DLL>.<symbol>") for an RVA inside the export directory.
 
         Raises malformed-pe for a zero RVA or one outside every section.
         """
@@ -263,7 +319,9 @@ class PeImage:
                 if entry - virtual_address >= raw_size:
                     return "data", ""
                 self.offset(entry, f"export {name} entry point")  # file-backed and inside the file
-                if not section_flags & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE):
+                # IMAGE_SCN_CNT_CODE only labels a section's content; the loader's NX rule is
+                # MEM_EXECUTE (adversary r4 A1).
+                if not section_flags & IMAGE_SCN_MEM_EXECUTE:
                     return "data", ""
                 return "code", ""
         raise PackageError("malformed-pe", f"{self.label} export {name} entry point RVA 0x{entry:x} is in no section")
@@ -272,11 +330,14 @@ class PeImage:
         """By-name symbols of one import thunk array (an ordinal import is recorded as #<n>)."""
         if thunk_rva == 0:
             return []
-        base = self.offset(thunk_rva, what)
+        base = self.offset(thunk_rva, what, 8)
+        limit = self._raw_end(thunk_rva)
         symbols: list[str] = []
         for index in range(MAX_THUNKS + 1):
             if index == MAX_THUNKS:
                 raise PackageError("malformed-pe", f"{self.label} {what} has no terminator within {MAX_THUNKS} entries")
+            if base + index * 8 + 8 > limit:
+                raise PackageError("malformed-pe", f"{self.label} {what} entry {index} runs past the file-backed bytes of its section")
             value = _u64(self.data, base + index * 8, what)
             if value == 0:
                 break
@@ -285,7 +346,12 @@ class PeImage:
                 continue
             if value > 0xFFFFFFFF:
                 raise PackageError("malformed-pe", f"{self.label} {what} entry 0x{value:x} is neither an ordinal nor an RVA")
-            symbols.append(self.ascii_at(int(value) + 2, "imported symbol name"))
+            name = self.ascii_at(int(value) + 2, "imported symbol name")
+            if name.startswith("#"):
+                # "#<n>" is how an ordinal import is recorded here and how a forwarder names an
+                # ordinal, so a by-name symbol spelled that way is ambiguous: refuse it (r4 A6).
+                raise PackageError("malformed-pe", f"{self.label} {what} imports by name {name!r}, which reads as an ordinal")
+            symbols.append(name)
         return symbols
 
     def imports(self) -> list[tuple[str, list[str]]]:
@@ -293,26 +359,36 @@ class PeImage:
         result: list[tuple[str, list[str]]] = []
         rva, size = self.directory(IMPORT_DIRECTORY)
         if rva and size:
-            base = self.offset(rva, "import directory")
+            base = self.offset(rva, "import directory", 20)
+            limit = self._raw_end(rva)
             for index in range(MAX_DESCRIPTORS + 1):
                 if index == MAX_DESCRIPTORS:
                     raise PackageError("malformed-pe", f"{self.label} import directory has no terminator within {MAX_DESCRIPTORS} entries")
                 entry = base + index * 20
+                if entry + 20 > limit:
+                    raise PackageError("malformed-pe", f"{self.label} import descriptor {index} runs past the file-backed bytes of its section")
                 fields = [_u32(self.data, entry + field, "import descriptor") for field in range(0, 20, 4)]
                 if not any(fields):
                     break
+                if (index + 1) * 20 > size:
+                    raise PackageError("malformed-pe", f"{self.label} import directory size {size} ends inside descriptor {index}")
                 name = self.ascii_at(fields[3], "import DLL name")
                 result.append((name, self._thunk_symbols(fields[0] or fields[4], f"import thunks of {name}")))
         rva, size = self.directory(DELAY_IMPORT_DIRECTORY)
         if rva and size:
-            base = self.offset(rva, "delay import directory")
+            base = self.offset(rva, "delay import directory", 32)
+            limit = self._raw_end(rva)
             for index in range(MAX_DESCRIPTORS + 1):
                 if index == MAX_DESCRIPTORS:
                     raise PackageError("malformed-pe", f"{self.label} delay import directory has no terminator within {MAX_DESCRIPTORS} entries")
                 entry = base + index * 32
+                if entry + 32 > limit:
+                    raise PackageError("malformed-pe", f"{self.label} delay import descriptor {index} runs past the file-backed bytes of its section")
                 fields = [_u32(self.data, entry + field, "delay import descriptor") for field in range(0, 32, 4)]
                 if not any(fields):
                     break
+                if (index + 1) * 32 > size:
+                    raise PackageError("malformed-pe", f"{self.label} delay import directory size {size} ends inside descriptor {index}")
                 name_ref, names_ref = fields[1], fields[4]
                 if not fields[0] & 1:
                     # Version-1 descriptors hold virtual addresses, not RVAs.
@@ -374,21 +450,27 @@ def _load_dependency(path: Path, owner: str) -> PeImage:
     return image
 
 
-def _imported_symbol_forwards(image: PeImage, entries: dict[str, int], owner: str, symbols: list[str]) -> list[tuple[str, str, str]]:
-    """Verify ONLY the by-name symbols ``owner`` imports from ``image`` (fable B1 on a25a9d19).
+def _imported_symbol_forwards(image: PeImage, entries: dict[str, int], ordinals: dict[int, int], owner: str, symbols: list[str]) -> list[tuple[str, str, str]]:
+    """Verify ONLY the symbols ``owner`` imports from ``image`` (fable B1 on a25a9d19): by name,
+    or by ordinal (``#<n>``; adversary r4 A6: these were skipped, so an absent ordinal passed).
 
     Each must be exported with an entry point inside the image (code, or data: a zero-fill tail
     or a non-executable section) or be a forwarder. Returns (target DLL, target symbol, forwarded name) for each
     forwarder, so the caller resolves the target through the closure instead of counting the
     forwarder string as an entry point (key3 B1 class sweep: ``_load_dependency``).
     """
-    wanted = [symbol for symbol in symbols if not symbol.startswith("#")]
-    missing = [symbol for symbol in wanted if symbol not in entries]
+    def entry_of(symbol: str) -> "int | None":
+        if not symbol.startswith("#"):
+            return entries.get(symbol)
+        return ordinals.get(int(symbol[1:])) if symbol[1:].isdigit() else None
+
+    wanted = list(symbols)
+    missing = [symbol for symbol in wanted if entry_of(symbol) is None]
     if missing:
         raise PackageError("import-symbol-missing", f"{image.label} does not export {', '.join(missing[:8])} imported by {owner}")
     forwards: list[tuple[str, str, str]] = []
     for symbol in wanted:
-        kind, target = image.export_kind(symbol, entries[symbol])
+        kind, target = image.export_kind(symbol, entry_of(symbol))  # type: ignore[arg-type]
         if kind == "forwarder":
             dll, _, target_symbol = target.rpartition(".")
             if not dll.lower().endswith(".dll"):
@@ -411,7 +493,7 @@ def _resolve_closure(root: PeImage, root_name: str, locate) -> tuple[list[tuple[
     system: set[str] = set()
     found: list[tuple[Path, PeImage]] = []
     loaded: dict[str, PeImage] = {root_name.lower(): root}
-    entries: dict[str, dict[str, int]] = {}
+    entries: dict[str, tuple[dict[str, int], dict[int, int]]] = {}
     verified: set[tuple[str, str]] = set()
     edges: list[tuple[str, str, list[str], int]] = [(root_name, name, symbols, 0) for name, symbols in root.imports()]
     while edges:
@@ -436,11 +518,11 @@ def _resolve_closure(root: PeImage, root_name: str, locate) -> tuple[list[tuple[
         # A forwarded symbol (depth > 0) is always followed, so a loop reaches the depth cap.
         todo = [symbol for symbol in symbols if depth or (lowered, symbol) not in verified]
         verified.update((lowered, symbol) for symbol in todo)
-        if not any(not symbol.startswith("#") for symbol in todo):
+        if not todo:
             continue
         if lowered not in entries:
-            entries[lowered] = image.export_entries()
-        for dll, target_symbol, via in _imported_symbol_forwards(image, entries[lowered], owner, todo):
+            entries[lowered] = (image.export_entries(), image.export_ordinals())
+        for dll, target_symbol, via in _imported_symbol_forwards(image, entries[lowered][0], entries[lowered][1], owner, todo):
             edges.append((f"{image.label} (forwarding {via})", dll, [target_symbol], depth + 1))
     return found, system
 
@@ -460,6 +542,9 @@ def check_staged(staged_dir: Path, def_path: Path) -> dict[str, object]:
     missing = [name for name in required if name not in exported]
     if missing:
         raise PackageError("exports-missing", f"{DLL_NAME} lacks {len(missing)} export(s) named in {def_path.name}: {', '.join(missing)}")
+    unpinned = [name for name in REQUIRED_ABI_EXPORTS if name not in required]
+    if unpinned:
+        raise PackageError("def-abi-missing", f"{def_path.name} does not export {', '.join(unpinned)}, which MLVApp requires from the backend (src/mlv/llrawproc/llrawproc.c)")
     for name in required:
         kind, target = image.export_kind(name, exported[name])
         if kind == "forwarder":

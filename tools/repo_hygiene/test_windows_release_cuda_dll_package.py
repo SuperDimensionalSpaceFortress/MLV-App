@@ -58,6 +58,8 @@ def make_pe(
     data_exports: list[str] = (),  # type: ignore[assignment]
     forwarders: dict[str, str] | None = None,
     section_flags: int = 0x60000020,
+    name_order: str = "sorted",
+    size_of_image: "int | None" = None,
 ) -> bytes:
     """A minimal PE32+ image: one section holding code, the export and the import directories.
 
@@ -65,7 +67,11 @@ def make_pe(
     ``data_exports`` point into a zero-fill tail of the section (VirtualSize > SizeOfRawData),
     the layout of msvcp140.dll's data exports; ``forwarders`` maps a name to a ``DLL.symbol``
     string stored inside the export directory, the PE forwarder form. ``section_flags`` is the
-    one section's Characteristics (default: CNT_CODE | MEM_EXECUTE | MEM_READ).
+    one section's Characteristics (default: CNT_CODE | MEM_EXECUTE | MEM_READ). The name table is
+    written in byte order, as the PE format requires (``name_order`` "given" keeps the caller's
+    order and "reversed" inverts the sorted one, with the ordinal table following each name);
+    ``size_of_image`` overrides the honest SizeOfImage. An import symbol "#<n>" is an ordinal
+    import; ``("by-name", "#2")`` is a hint/name entry whose literal name starts with a hash.
     """
     forwarders = dict(forwarders or {})
     body = bytearray()
@@ -80,10 +86,17 @@ def make_pe(
     def string(text: str) -> int:
         return put(text.encode("ascii") + b"\0", 1)
 
-    def thunks(symbols: list[str], va: bool = False) -> int:
+    def thunks(symbols: list, va: bool = False) -> int:
         if not symbols:
             return 0
-        rvas = [put(struct.pack("<H", 0) + symbol.encode("ascii") + b"\0", 2) for symbol in symbols]
+        rvas = []
+        for symbol in symbols:
+            if isinstance(symbol, tuple):
+                rvas.append(put(struct.pack("<H", 0) + symbol[1].encode("ascii") + b"\0", 2))
+            elif symbol.startswith("#"):
+                rvas.append((1 << 63) | int(symbol[1:]))
+            else:
+                rvas.append(put(struct.pack("<H", 0) + symbol.encode("ascii") + b"\0", 2))
         table = put(b"".join(struct.pack("<Q", rva) for rva in rvas) + b"\0" * 8, 8)
         return image_base + table if va else table
 
@@ -97,10 +110,13 @@ def make_pe(
     forwarder_rvas: list[int] = []
     if all_names:
         name_rvas = [string(name) for name in all_names]
-        names_table = put(b"".join(struct.pack("<I", rva) for rva in name_rvas))
+        order = list(range(len(all_names)))
+        if name_order != "given":
+            order.sort(key=lambda index: all_names[index].encode("ascii"), reverse=name_order == "reversed")
+        names_table = put(b"".join(struct.pack("<I", name_rvas[index]) for index in order))
         if export_tables:
             functions = put(b"\0" * 4 * len(all_names))  # filled in once the tail is known
-            ordinals = put(b"".join(struct.pack("<H", index) for index in range(len(all_names))), 2)
+            ordinals = put(b"".join(struct.pack("<H", index) for index in order), 2)
         else:
             ordinals = 0
         export_rva = put(struct.pack("<IIHHIIIIIII", 0, 0, 0, 0, string("igpu_recon_cuda.dll"), 1, len(all_names), len(all_names), functions, names_table, ordinals))
@@ -147,6 +163,9 @@ def make_pe(
     struct.pack_into("<H", optional, 0, magic)
     struct.pack_into("<Q", optional, 24, image_base)
     struct.pack_into("<II", optional, 32, 0x1000, 0x200)
+    honest_image_size = (SECTION_RVA + max(virtual_size, raw_size) + 0xFFF) & ~0xFFF
+    struct.pack_into("<I", optional, 56, honest_image_size if size_of_image is None else size_of_image)
+    struct.pack_into("<I", optional, 60, SECTION_RAW)
     struct.pack_into("<I", optional, 108, 16)
     for index, (rva, size) in enumerate(directories):
         struct.pack_into("<II", optional, 112 + index * 8, rva, size)
@@ -465,7 +484,7 @@ class KeyR2BlockerTests(_Tmp):
         self.assertIn("export igpu_recon_create ", stdout.getvalue())
 
     def test_key3_g2_an_executable_or_code_section_still_passes(self) -> None:
-        for flags in (0x60000020, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE | 0x40000000):
+        for flags in (0x60000020, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE | 0x40000000):
             with self.subTest(flags=hex(flags)):
                 (self.staged / "igpu_recon_cuda.dll").write_bytes(make_pe(def_exports(), section_flags=flags))
                 self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["required_exports"], len(def_exports()))
@@ -479,6 +498,172 @@ class KeyR2BlockerTests(_Tmp):
         self.put_backend([("helper.dll", ["g_table"])])
         (self.staged / "helper.dll").write_bytes(make_pe(["g_table"], ["KERNEL32.dll"], section_flags=DATA_ONLY_FLAGS))
         self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["bundled"], ["helper.dll"])
+
+
+OPTIONAL_HEADER = 64 + 24  # make_pe: e_lfanew is 64 and the COFF header is 20 bytes after "PE\0\0"
+
+
+def _cut_raw_data_at(image: "pkg.PeImage", file_offset: int) -> None:
+    """Make the image's one section end its file-backed bytes at ``file_offset`` (the zero-fill tail begins there)."""
+    virtual_address, span, raw_pointer, _, flags = image.sections[0]
+    image.sections[0] = (virtual_address, max(span, file_offset - raw_pointer), raw_pointer, file_offset - raw_pointer, flags)
+
+
+def _file_offset(rva: int) -> int:
+    return SECTION_RAW + rva - SECTION_RVA
+
+
+class KeyR4AdversaryTests(_Tmp):
+    """r4: adversary pass on 635def78 (A1-A8). Each test fails on d1981281's module and passes on the fix."""
+
+    def refused_with(self, tag: str, *needles: str) -> pkg.PackageError:
+        error = self.refused(tag)
+        for needle in needles:
+            self.assertIn(needle, error.detail)
+        return error
+
+    def test_a1_cnt_code_without_mem_execute_is_not_an_executable_entry_point(self) -> None:
+        (self.staged / "igpu_recon_cuda.dll").write_bytes(make_pe(def_exports(), section_flags=0x40000020))
+        self.refused_with("export-not-code", "igpu_recon_create", "IMAGE_SCN_MEM_EXECUTE")
+
+    def test_a2_size_of_image_must_cover_every_section(self) -> None:
+        for size in (0, 0x1000, SECTION_RVA, SECTION_RVA + 0x200 - 1):
+            with self.subTest(size_of_image=size):
+                (self.staged / "igpu_recon_cuda.dll").write_bytes(make_pe(def_exports(), size_of_image=size))
+                self.refused_with("malformed-pe", "SizeOfImage")
+        self.put_backend()
+        self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["required_exports"], len(def_exports()))
+
+    def test_a2_the_same_rule_holds_for_a_staged_dependency_and_for_stage(self) -> None:
+        self.put_backend([("helper.dll", ["f"])])
+        (self.staged / "helper.dll").write_bytes(make_pe(["f"], size_of_image=0))
+        self.refused_with("malformed-pe", "SizeOfImage")
+        built = self.tmp / "built.dll"
+        built.write_bytes(make_pe(def_exports(), size_of_image=0))
+        with self.assertRaises(pkg.PackageError) as caught:
+            pkg.stage(built, DEF_PATH, self.tmp / "out", [])
+        self.assertEqual(caught.exception.tag, "malformed-pe")
+
+    def test_a3_export_names_must_be_in_the_sorted_order_the_loader_searches(self) -> None:
+        for order in ("reversed", "given"):
+            with self.subTest(order=order):
+                (self.staged / "igpu_recon_cuda.dll").write_bytes(make_pe(def_exports(), name_order=order))
+                self.refused_with("malformed-pe", "sorted")
+        self.put_backend()
+        self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["exports"], len(def_exports()))
+
+    def test_a3_a_duplicate_export_name_is_refused(self) -> None:
+        (self.staged / "igpu_recon_cuda.dll").write_bytes(make_pe(def_exports() + ["igpu_recon_run"]))
+        self.refused_with("malformed-pe", "sorted")
+
+    def test_a4_a_name_may_not_run_past_the_file_backed_bytes_of_its_section(self) -> None:
+        data = make_pe(def_exports())
+        start = data.index(b"igpu_recon_abi_version\0")
+        image = pkg.PeImage(data, "straddle")
+        _cut_raw_data_at(image, start + 1)
+        with self.assertRaises(pkg.PackageError) as caught:
+            image.ascii_at(SECTION_RVA + start - SECTION_RAW, "export name")
+        self.assertEqual(caught.exception.tag, "malformed-pe")
+
+    def test_a4_table_records_may_not_straddle_the_end_of_the_file_backed_bytes(self) -> None:
+        data = make_pe(def_exports(), [("VCRUNTIME140.dll", ["memcpy"])])
+        for what, cut in (
+            ("export directory header", lambda image: _file_offset(image.directory(0)[0]) + 10),
+            ("export name table", lambda image: _file_offset(struct.unpack_from("<I", data, _file_offset(image.directory(0)[0]) + 32)[0]) + 2),
+            ("export ordinal table", lambda image: _file_offset(struct.unpack_from("<I", data, _file_offset(image.directory(0)[0]) + 36)[0]) + 1),
+            ("export address table", lambda image: _file_offset(struct.unpack_from("<I", data, _file_offset(image.directory(0)[0]) + 28)[0]) + 2),
+            ("import descriptor", lambda image: _file_offset(image.directory(1)[0]) + 12),
+        ):
+            with self.subTest(what=what):
+                image = pkg.PeImage(data, "straddle")
+                _cut_raw_data_at(image, cut(image))
+                with self.assertRaises(pkg.PackageError) as caught:
+                    image.export_entries()
+                    image.imports()
+                self.assertEqual(caught.exception.tag, "malformed-pe")
+
+    def test_a4_an_import_thunk_array_may_not_straddle_the_end_of_the_file_backed_bytes(self) -> None:
+        data = make_pe(def_exports(), [("VCRUNTIME140.dll", ["memcpy", "memset"])])
+        image = pkg.PeImage(data, "straddle")
+        descriptor = _file_offset(image.directory(1)[0])
+        first_thunk = struct.unpack_from("<I", data, descriptor)[0]
+        _cut_raw_data_at(image, _file_offset(first_thunk) + 12)
+        with self.assertRaises(pkg.PackageError) as caught:
+            image.imports()
+        self.assertEqual(caught.exception.tag, "malformed-pe")
+
+    def test_a4_a_directory_size_that_ends_before_a_descriptor_refuses(self) -> None:
+        data = bytearray(make_pe(def_exports(), [("VCRUNTIME140.dll", ["memcpy"])], [("nvcuda.dll", ["cuInit"])]))
+        for index, name in ((1, "import"), (13, "delay import")):
+            with self.subTest(directory=name):
+                patched = bytearray(data)
+                struct.pack_into("<I", patched, OPTIONAL_HEADER + 112 + index * 8 + 4, 1)
+                with self.assertRaises(pkg.PackageError) as caught:
+                    pkg.PeImage(bytes(patched), "small").imports()
+                self.assertEqual(caught.exception.tag, "malformed-pe")
+
+    def test_a6_an_ordinal_import_must_exist_in_the_staged_dependency(self) -> None:
+        for delay in (False, True):
+            with self.subTest(delay=delay):
+                imports = [("helper.dll", ["#2"])]
+                self.put_backend(*([] if delay else [imports]), **({"delay_imports": imports} if delay else {}))
+                (self.staged / "helper.dll").write_bytes(make_pe(["f"]))
+                self.refused_with("import-symbol-missing", "#2")
+                (self.staged / "helper.dll").write_bytes(make_pe(["f", "g"]))
+                self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["bundled"], ["helper.dll"])
+                (self.staged / "helper.dll").unlink()
+
+    def test_a6_a_forwarder_to_an_ordinal_is_resolved_not_skipped(self) -> None:
+        self.put_backend([("shim.dll", ["f"])])
+        (self.staged / "shim.dll").write_bytes(make_pe([], forwarders={"f": "helper.#2"}))
+        (self.staged / "helper.dll").write_bytes(make_pe(["f"]))
+        self.refused_with("import-symbol-missing", "#2")
+        (self.staged / "helper.dll").write_bytes(make_pe(["f", "g"]))
+        self.assertEqual(sorted(pkg.check_staged(self.staged, DEF_PATH)["bundled"]), ["helper.dll", "shim.dll"])
+
+    def test_a6_a_by_name_import_that_starts_with_a_hash_is_refused_as_ambiguous(self) -> None:
+        self.put_backend([("helper.dll", [("by-name", "#2")])])
+        (self.staged / "helper.dll").write_bytes(make_pe(["f", "g"]))
+        self.refused_with("malformed-pe", "#2")
+
+    def test_a6_generated_ordinal_imports_match_an_exact_oracle(self) -> None:
+        rng = random.Random(20261206)
+        for _ in range(150):
+            count = rng.randint(1, 6)
+            wanted = sorted(rng.sample(range(0, count + 4), rng.randint(1, 3)))
+            (self.staged / "helper.dll").write_bytes(make_pe([f"x{index}" for index in range(count)]))
+            self.put_backend([("helper.dll", [f"#{ordinal}" for ordinal in wanted])])
+            absent = [ordinal for ordinal in wanted if not 1 <= ordinal <= count]
+            if absent:
+                self.assertIn(f"#{absent[0]}", self.refused("import-symbol-missing").detail)
+            else:
+                self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["bundled"], ["helper.dll"])
+
+    def test_a7_the_abi_names_the_application_resolves_do_not_depend_on_the_def_file(self) -> None:
+        trimmed = self.tmp / "trimmed.def"
+        trimmed.write_text("".join(line for line in DEF_PATH.read_text(encoding="ascii").splitlines(keepends=True) if "igpu_recon_abi_version" not in line), encoding="ascii")
+        (self.staged / "igpu_recon_cuda.dll").write_bytes(make_pe(pkg.read_def_exports(trimmed)))
+        with self.assertRaises(pkg.PackageError) as caught:
+            pkg.check_staged(self.staged, trimmed)
+        self.assertEqual(caught.exception.tag, "def-abi-missing")
+        self.assertIn("igpu_recon_abi_version", caught.exception.detail)
+
+    def test_a7_the_pinned_abi_names_are_exactly_the_mandatory_symbols_llrawproc_resolves(self) -> None:
+        source = (ROOT / "src" / "mlv" / "llrawproc" / "llrawproc.c").read_text(encoding="utf-8", errors="replace")
+        resolved = dict(re.findall(r'LLRAWPROC_GPU_RESOLVE_TYPED\((\w+),\s*\w+,\s*"(igpu_recon_\w+)"\)', source))
+        guard = re.search(r"#undef LLRAWPROC_GPU_RESOLVE_TYPED\s*if\(((?:!g->\w+\s*(?:\|\|)?\s*)+)\)\s*\{\s*llrawproc_gpu_export_backend_mark_unavailable", source)
+        self.assertIsNotNone(guard, "the mandatory-pointer guard moved: re-pin REQUIRED_ABI_EXPORTS")
+        mandatory = set(re.findall(r"!g->(\w+)", guard.group(1)))
+        self.assertEqual(set(pkg.REQUIRED_ABI_EXPORTS), {resolved[member] for member in mandatory})
+        self.assertTrue(set(pkg.REQUIRED_ABI_EXPORTS) <= set(def_exports()))
+
+    def test_a8_the_release_tree_is_checked_again_right_before_the_artifact_upload(self) -> None:
+        text = WINDOWS_WORKFLOW.read_text(encoding="utf-8")
+        final = _step(text, "Check the CUDA playback backend in the upload tree")
+        self.assertRegex(final, r"windows_cuda_dll_package check --staged-dir \"\$\{\{ env\.SOURCE_DIR \}\}\\build\\MLVApp\"")
+        self.assertNotRegex(final, r"(?m)^\s+(if|continue-on-error)\s*:")
+        self.assertLess(text.find("name: Generate single-build release evidence"), text.find("name: Check the CUDA playback backend in the upload tree"))
+        self.assertEqual(text.find("name: Save build artifact") - text.find("name: Check the CUDA playback backend in the upload tree"), len(final), "no step sits between the final check and the upload")
 
 
 @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell 7")
@@ -557,7 +742,7 @@ class ExportKindOracleTests(unittest.TestCase):
             if not (code or data or forwards):
                 continue
             flags = rng.choice([0x60000020, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_CNT_CODE, DATA_ONLY_FLAGS, 0xC0000040, 0x40000000, 0])
-            executable = bool(flags & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE))  # key3 G2: only an executable section holds code
+            executable = bool(flags & IMAGE_SCN_MEM_EXECUTE)  # adversary r4 A1: CNT_CODE alone is a label, not permission to run
             image = pkg.PeImage(make_pe(code, data_exports=data, forwarders=forwards, section_flags=flags), "gen")
             entries = image.export_entries()
             self.assertEqual(set(entries), set(code) | set(data) | set(forwards))

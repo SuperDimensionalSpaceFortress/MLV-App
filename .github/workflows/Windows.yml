@@ -409,6 +409,11 @@ jobs:
         path: ${{ runner.temp }}\release-evidence
         if-no-files-found: error
 
+    - name: Check the CUDA playback backend in the upload tree
+      run: |
+           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.def"
+           if ($LASTEXITCODE -ne 0) { throw "the tree about to be uploaded lacks a loadable igpu_recon_cuda.dll (exit $LASTEXITCODE)" }
+
     - name: Save build artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
       with:
