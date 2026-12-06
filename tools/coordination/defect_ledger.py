@@ -466,19 +466,26 @@ def _in_window(utc, lo, hi):
 
 def _git_reverts(repo, lo, hi, notes):
     found = []
-    # An integer epoch, never a bare date: git resolves a bare date at the child's LOCAL wall-clock time of day,
-    # so in a replay on a host west of UTC the window could open after `lo` and hide reverts inside it.
-    # A day of slack stays; the exact lo <= when <= hi test below is the real filter.
-    # git reads a bare integer as an epoch only from 100000000 (1973-03-03) up; an earlier lo needs no prefilter.
+    # The git-side date is only a coarse prefilter (a day of slack); the exact lo <= when <= hi test below is the
+    # real filter. Three traps, each measured: (1) a bare date resolves at the child's LOCAL wall-clock time of day,
+    # so a replay on a host west of UTC could open the window after `lo`: pass an integer epoch; (2) git reads a bare
+    # integer as an epoch only from 100000000 (1973-03-03) and mangles one from 2**31 on (Windows git): outside that
+    # range pass no date; (3) --since stops the walk at the first commit older than the cutoff, so a commit with an
+    # earlier date than its parent hides the parent: --since-as-filter filters without stopping the walk.
     coarse = int(lo - 86400)
-    since = ["--since=%d" % coarse] if coarse >= 100000000 else []
-    cmd = ["git", "-C", repo, "log", "--merges"] + since + ["--format=%H%x1f%ct%x1f%s%x1f%b%x1e"]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=GIT_TIMEOUT_S, creationflags=_NO_WINDOW)
-    except (OSError, subprocess.SubprocessError) as exc:
-        notes.append("ESCAPE unreadable git %s" % type(exc).__name__)
-        return found
+    attempts = [["--since-as-filter=%d" % coarse]] if 100000000 <= coarse < 2 ** 31 - 1 else []
+    attempts.append([])  # no git-side date: also the fallback for a git that predates --since-as-filter (2.37)
+    proc = None
+    for since in attempts:
+        cmd = ["git", "-C", repo, "log", "--merges"] + since + ["--format=%H%x1f%ct%x1f%s%x1f%b%x1e"]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  timeout=GIT_TIMEOUT_S, creationflags=_NO_WINDOW)
+        except (OSError, subprocess.SubprocessError) as exc:
+            notes.append("ESCAPE unreadable git %s" % type(exc).__name__)
+            return found
+        if proc.returncode == 0:
+            break
     if proc.returncode != 0:
         notes.append("ESCAPE unreadable git exit=%d" % proc.returncode)
         return found
