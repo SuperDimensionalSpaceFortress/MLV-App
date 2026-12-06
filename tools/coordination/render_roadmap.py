@@ -58,6 +58,14 @@ owner output collapses to one line no longer than the "(no owner ask is parked)"
 r3 pass 7: `state`, `order_chain.chain` and `order_chain.predecessor` must each fit one table cell (a string of at most 120
 printable characters with no pipe), a scope note is one printable line, and rows that tie on every sort key are ordered by
 their canonical JSON, so the output never depends on the input row order.
+ROADMAP-RENDER-PARKED-BUDGET-1: when every tier above is still over 20000 bytes (and the base renders: a board it cannot render is still
+refused, exit 2), the last tier shrinks only "Parked with reason", on the collapsed text and on its lean variant (UTC days, the base's
+shorter header, no owner section; with an owner row a header no larger that points at card-queue.json): parked notes take the longest fitting
+length on a ladder of PARKED_NOTE_STEP (10) characters from NOTE_MAX down to none, then parked lines are capped behind one
+`- ... and N more parked (card-queue.json)` line. The layout keeping the most lines, then the longest notes, wins. Line sizes are summed,
+not re-rendered, so the tier costs O(n). When no form fits, the smallest is written. Open rows, the drain section and scope notes are never cut.
+r3 (pass 7 A1): within one render() each note is normalised once, each stamp read as a UTC day once and each row serialised once, and owner
+caps at or above the longest owner list (which all render the OWNER_LIST_MAX text) are skipped: 22000 parked 5400-char notes, 22 s -> 1.3 s.
 """
 
 from __future__ import annotations
@@ -67,6 +75,8 @@ import json
 import re
 import sys
 import calendar
+import contextvars
+import threading
 from datetime import date, datetime, timedelta
 from fractions import Fraction   # exact instants: a rational number has no precision context to round in
 import math
@@ -129,6 +139,14 @@ Only rows with `kind` of `product` or `playback` are shown. Hub-tooling, factory
 hygiene and ci-flake cards are tooling churn and are not counted here. Rows the board has
 not classified are not counted either, even when the card name says PLAYBACK.
 """
+# (ROADMAP-RENDER-PARKED-BUDGET-1 r2, pass 5 A1) the lean layout of a board with any owner row: no owner section (51 bytes on a board that fit
+# without the row), but the same header with its last sentences swapped for a pointer to card-queue.json. It is no larger than HEADER_BASE
+# (test-pinned), so in that layout an owner ask adds zero bytes, as OWNER_COLLAPSED_LINE adds none in the collapsed one.
+HEADER_LEAN_OWNER = HEADER_BASE.replace(
+    "hygiene and ci-flake cards are tooling churn and are not counted here. Rows the board has\n"
+    "not classified are not counted either, even when the card name says PLAYBACK.\n",
+    "hygiene, ci-flake and unclassified cards are not counted. Owner asks other than open\n"
+    "product or playback cards are not listed here: `card-queue.json` holds them.\n")   # (pass 6 A2) an open product owner ask IS listed
 OWNER = "owner"
 
 
@@ -208,8 +226,90 @@ def _instant(stamp: str) -> Fraction:
     return Fraction(secs) + (Fraction(int(digits), 10 ** len(digits)) if digits else Fraction(0))
 
 
+class _Memo:
+    """(ROADMAP-RENDER-PARKED-BUDGET-1 r5, sol r4 blocker) What one memo scope remembers: canonical row text by row identity, normalised
+    notes and UTC days by content. One object per _in_memo_scope(), reachable only from that scope, so it dies with it: no call can read
+    another call's entries (a row edited between two renders is read afresh) and no completed board outlives its own scope.
+    (r6, sol r5 blockers) Two more rules. The note and day memos hold only an exact `str` as a key: an equal-valued subclass (its own split(),
+    no hash) is read directly, as the uncached call reads it. And a closed memo is emptied and refuses new entries: a callback scheduled during
+    a render copies the render's context, so the memo stays reachable after the scope; being empty and closed it keeps no board alive."""
+    __slots__ = ("rows", "notes", "subnotes", "days", "open", "_lock")
+
+    def __init__(self) -> None:
+        self.rows: dict = {}    # {id(row): (row, canonical JSON)}: the row is kept, so a reused id() never returns another's text
+        self.notes: dict = {}   # {raw note: normalised note}: exact `str` keys only
+        # (r8, sol r7 A2) {id(note): (note, normalised note)} for a str SUBCLASS: it is read by its own split(), once per scope. The layout search
+        # measures a note and the chosen layout is formatted later; a split() that answers differently per call made those two disagree (a text
+        # that overflowed the budget was returned as the fitting one). The note is kept, so a reused id() never returns another's text.
+        self.subnotes: dict = {}
+        self.days: dict = {}    # {stamp: UTC day}: exact `str` keys only
+        self.open = True
+        self._lock = threading.Lock()
+
+    # (r7, sol r6 blocker) Every store is a check-and-write under one lock, and close() takes the same lock: `is the scope open` is decided at the
+    # moment of the write, never before the value was computed. A worker that copied the render's context and was still computing when the scope
+    # ended finds the memo closed and stores nothing (r6 checked `open` first, computed, then wrote, so its value landed in the emptied memo).
+    def put_row(self, r: dict, text: str) -> None:
+        with self._lock:
+            if self.open:
+                self.rows[id(r)] = (r, text)
+
+    def put_note(self, raw: str, text: str) -> None:
+        with self._lock:
+            if self.open:
+                self.notes[raw] = text
+
+    def put_subnote(self, raw: str, text: str) -> str:
+        """Store-or-return: the first answer stored for this note object stands (a concurrent reader of the same note gets the same text)."""
+        with self._lock:
+            if not self.open:
+                return text
+            hit = self.subnotes.get(id(raw))
+            if hit is not None and hit[0] is raw:
+                return hit[1]
+            self.subnotes[id(raw)] = (raw, text)
+            return text
+
+    def put_day(self, stamp: str, day: date) -> None:
+        with self._lock:
+            if self.open:
+                self.days[stamp] = day
+
+    def close(self) -> None:
+        with self._lock:
+            self.open = False
+            self.rows.clear()
+            self.notes.clear()
+            self.subnotes.clear()
+            self.days.clear()
+
+
+def _live_memo() -> "_Memo | None":
+    """The open scope's memo, else None: a memo whose scope has ended (reached through a context a callback captured) is never read or filled."""
+    memo = _MEMO.get()
+    return memo if memo is not None and memo.open else None
+
+
+# The innermost open memo scope of this thread or task, else None (every memo function then computes directly). A ContextVar, not a module
+# global: independent threads, tasks and nested scopes each see their own _Memo, so there is no shared depth count, no lock and nothing to clear.
+_MEMO: contextvars.ContextVar = contextvars.ContextVar("render_roadmap_memo", default=None)
+
+
 def _utc_day(stamp: str) -> date:
-    """The UTC calendar day of a stamp (an offset can move it off the date its text starts with)."""
+    """The UTC calendar day of a stamp (an offset can move it off the date its text starts with).
+    (ROADMAP-RENDER-PARKED-BUDGET-1 r3, pass 7 A1 class sweep) memoised in the open scope: every owner cap re-read each open row's stamp
+    as an exact instant (22000 open rows x 26 caps: 6.6 s)."""
+    memo = _live_memo()
+    if memo is None or type(stamp) is not str:   # (r6) a str subclass is read as itself: equal by value is not the same string
+        return _utc_day_of(stamp)
+    day = memo.days.get(stamp)
+    if day is None:
+        day = _utc_day_of(stamp)
+        memo.put_day(stamp, day)
+    return day
+
+
+def _utc_day_of(stamp: str) -> date:
     whole = math.floor(_instant(stamp))   # exact floor of a rational: 23:59:59.999.. stays on its own day
     try:
         return date(1970, 1, 1) + timedelta(seconds=whole)
@@ -238,8 +338,18 @@ def _landed_stamp(r: dict) -> str:
 
 def _canonical(r: dict) -> str:
     """(r3 pass-7 A3) the row as canonical JSON: the last sort key, so rows that tie on every other key (a duplicate card id
-    whose stamps name the same instant, e.g. 00:00:00Z and 01:00:00+01:00) render in one order whatever the input order."""
-    return json.dumps(r, sort_keys=True, ensure_ascii=True)
+    whose stamps name the same instant, e.g. 00:00:00Z and 01:00:00+01:00) render in one order whatever the input order.
+    (ROADMAP-RENDER-PARKED-BUDGET-1 r3, pass 7 A1) While render() runs, each row is serialised once, not once per sort (5 sorts of every
+    row: 110000 dumps of 5400-char rows on a 22000-row board). The memo keeps the row itself, so a reused id() never returns another's text."""
+    memo = _live_memo()
+    if memo is None:
+        return json.dumps(r, sort_keys=True, ensure_ascii=True)
+    hit = memo.rows.get(id(r))
+    if hit is None or hit[0] is not r:
+        text = json.dumps(r, sort_keys=True, ensure_ascii=True)
+        memo.put_row(r, text)
+        return text
+    return hit[1]
 
 
 def _sort_key(r: dict) -> tuple:
@@ -262,10 +372,33 @@ def _scope_notes(data: dict) -> list:
     return out
 
 
+def _note_text(raw: str) -> str:
+    """A park note with its whitespace normalised. (ROADMAP-RENDER-PARKED-BUDGET-1 r3, pass 7 A1) memoised in the open scope: every owner
+    cap, layout and ladder probe re-split each raw note, 33 times per row, and 22000 5400-char notes took 20 s against the drift wrapper's
+    12 s. The scope's memo dies with it, so it holds one board's notes at most."""
+    memo = _live_memo()
+    if memo is None:
+        return _normalise_note(raw)
+    if type(raw) is not str:   # (r6) a str subclass is read as itself: its own split(), and it may not be hashable
+        hit = memo.subnotes.get(id(raw))   # (r8, A2) ... but only once per scope, so the search and the final format read the same text
+        if hit is not None and hit[0] is raw:
+            return hit[1]
+        return memo.put_subnote(raw, _normalise_note(raw))
+    text = memo.notes.get(raw)
+    if text is None:
+        text = _normalise_note(raw)
+        memo.put_note(raw, text)
+    return text
+
+
+def _normalise_note(raw: str) -> str:
+    return " ".join(raw.split())
+
+
 def _note(r: dict, limit: int = NOTE_MAX) -> str:
-    text = " ".join((r.get("notes") or "").split())
+    text = _note_text(r.get("notes") or "")
     if not text:
-        return "(no note)"
+        return NO_NOTE
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
@@ -307,9 +440,33 @@ def _stats(data: dict, collapsed: bool = False) -> tuple:
     return open_rows, parked, days, landed, queued
 
 
+def _owner_order(r: dict) -> tuple:
+    return (_instant(_parked_since(r)), r["priority"], r["card"], _canonical(r))   # (r3 pass-7 A3) total order
+
+
+def _render_stats(data: dict, collapsed: bool = False) -> tuple:
+    """_stats plus the owed owner asks of its parked rows, longest-parked first: everything _render sorts, sorted once per row set
+    (ROADMAP-RENDER-PARKED-BUDGET-1 r2 pass 3 A3 / pass 6 A1). The collapsed render lists no owner ask, so its order is empty.
+    (r3, pass 7 A1) Also whether the board holds any owner row, scanned once here instead of once per _render."""
+    open_rows, parked, days, landed, queued = _stats(data, collapsed)
+    owner_parked = [] if collapsed else sorted((r for r in parked if _undelivered_owner_ask(r)), key=_owner_order)
+    has_owner_row = any(r.get("origin") == OWNER for r in data["rows"])
+    return open_rows, parked, days, landed, queued, owner_parked, has_owner_row
+
+
+def _longest_owner_list(stats: tuple) -> int:
+    """(r3, pass 7 A1) The longest list an owner cap limits: open owner asks of another kind, owed parked owner asks, and resolved owner asks
+    of product/playback kind. Every cap at or above it renders the same text as OWNER_LIST_MAX, so render() never renders those caps."""
+    open_rows, parked, _days, _landed, _queued, owner_parked, _has_owner = stats
+    other_kind = sum(1 for r in open_rows if r["kind"] not in KINDS)
+    closed_product = sum(1 for r in parked if r.get("origin") == OWNER and _resolution(r) and r["kind"] in KINDS)
+    return max(other_kind, len(owner_parked), closed_product)
+
+
 def drain_line(data: dict) -> str:
     """One line for the board snapshot (inflight.md); no trailing newline."""
-    open_rows, _parked, _days, landed, queued = _stats(data)
+    # (r4) _stats fills the day and row memos: a caller that never renders must not keep them
+    open_rows, _parked, _days, landed, queued = _in_memo_scope(_stats, data)
     landed_total, queued_total = sum(landed.values()), sum(queued.values())
     return "Product drain: %d open, %d landed vs %d queued over %d UTC days (card-queue %s): %s" % (
         len(open_rows), landed_total, queued_total, WINDOW_DAYS, data["generated_utc"],
@@ -327,15 +484,58 @@ def render(data: dict) -> str:
     """The roadmap text. Each owner list starts at OWNER_LIST_MAX rows and all of them shrink, one row at a time, while the file is
     over ROADMAP_BUDGET_BYTES (_budget_size); product and playback rows are never dropped (a file over budget at cap 0 is over on
     product alone). The collapsed tier drops resolved product-kind owner asks from "Parked with reason"; table rows are never dropped."""
-    for cap in range(OWNER_LIST_MAX, -1, -1):
-        text = _render(data, cap)
+    return _in_memo_scope(_render_tiers, data)
+
+
+def _in_memo_scope(fn, *args):
+    """Run fn(*args) in a memo scope of its own and return its result. (r3, pass 7 A1) The note, day and row memos live for one scope.
+    (r5, sol r4 blocker) Each scope owns a fresh _Memo, installed in the _MEMO ContextVar and removed on exit (a nested scope gets its own and
+    restores the outer one). Nothing is shared between scopes, so no scope reads another's entries or keeps them alive: r3 and r4 counted
+    scopes in module globals, which let a render that overlapped another reuse the stale canonical text of a row edited since (an independent
+    CLI queue read held the scope open) and kept every completed board until the count reached zero. Every public entry that fills a memo
+    (render, drain_line, main's load) enters this scope, so no caller leaves a memo behind."""
+    memo = _Memo()
+    previous = _MEMO.get()
+    # (r7, sol r6 blocker) An interrupt can land between any two lines, so the exit runs twice, the second time from a finally that encloses the
+    # first: _release is idempotent, and wherever the first run was cut (even before its first line) the second finishes it. Installing sits
+    # inside the try for the same reason. r6 reset a token that did not exist yet when the interrupt came between `set` and `try`, and closed the
+    # memo only after the reset, so an interrupt in between left a populated memo in a context a callback had captured.
+    # (r8, sol r7 A1) This is a function, not a `with` block over a @contextmanager generator: contextlib's __enter__ and __exit__ are frames of
+    # their own, and an interrupt at the call of __exit__ (or the return of __enter__) never reaches the generator's finally, so the memo stayed
+    # installed and open. Every try/finally here is in this frame, so there is no boundary between install and release that no finally covers.
+    try:
+        try:
+            _MEMO.set(memo)
+            return fn(*args)
+        finally:
+            _release(memo, previous)
+    finally:
+        _release(memo, previous)
+
+
+def _release(memo: "_Memo", previous: "_Memo | None") -> None:
+    """Hand the caller's memo back and empty this scope's. Idempotent. (r6) A callback's captured context still names this memo: closed and
+    empty, it keeps no row."""
+    _MEMO.set(previous)
+    memo.close()
+
+
+def _render_tiers(data: dict) -> str:
+    # (ROADMAP-RENDER-PARKED-BUDGET-1 r2, pass 3 A3) the board is read and sorted once per row set, not once per tier: _stats depends on
+    # `collapsed` only, never on the owner cap, so 26 owner caps re-sorting 22000 rows cost seconds the drift wrapper's 12 s deadline lacks.
+    stats = _render_stats(data)   # (r2 pass 6 A1) the owed-owner-ask order too: 22000 of them re-sorted per cap took 14.8 s
+    # (r3, pass 7 A1) a cap at or above the longest owner list renders the OWNER_LIST_MAX text, so the loop starts at that list's length:
+    # an owner-free board renders once here, not 26 times. The result is the same text the full loop returned (test-pinned).
+    for cap in range(min(OWNER_LIST_MAX, _longest_owner_list(stats)), -1, -1):
+        text = _render(data, cap, stats=stats)
         if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
             return text
     # (r3 A1 on 6c9167ce, hub ruling: FIX) cap 0 is still over budget, yet its count lines, the "(incl. N ...)" suffix and the
     # owner rows' drain counts still cost bytes. Collapse: render the board as the base did (product/playback rows only, an owner
     # ask of another kind not counted) and replace ALL owner output with OWNER_COLLAPSED_LINE, no longer than the placeholder it
     # replaces. Owner asks then add zero bytes to what the board renders without them; product rows are still never dropped.
-    collapsed = _render(data, 0, collapsed=True)
+    collapsed_stats = _render_stats(data, collapsed=True)
+    collapsed = _render(data, 0, collapsed=True, stats=collapsed_stats)
     if _budget_size(collapsed) <= ROADMAP_BUDGET_BYTES:
         return collapsed
     # (r4 pass 2 A1, r7 A1) the owner section, the owner-aware header and the UTC-instant day reading all cost bytes the base never spent:
@@ -362,11 +562,98 @@ def render(data: dict) -> str:
         base_available = True
         if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
             return text
+    # (ROADMAP-RENDER-PARKED-BUDGET-1 r2, pass 4 A1) refused BEFORE the parked shrink: the shrink tier exists only where the base renders, so a
+    # board with no base file is refused exactly as before this card, never written by a later tier.
     if not base_available:
         _die("this board is over the %d-byte budget in every owner-aware tier, and its generated_utc %r reads as a day whose %d-day window "
              "starts before 0001-01-01 as written, so the base file it would otherwise fall back to cannot be rendered" % (
                  ROADMAP_BUDGET_BYTES, data["generated_utc"], WINDOW_DAYS))
-    return collapsed
+    # (ROADMAP-RENDER-PARKED-BUDGET-1) every tier above is over, and the "Parked with reason" section can be most of the file (the live board of
+    # 2026-12-05: 25122 bytes collapsed, 16849 of them parked). Shrink that section only; the open table, the drain counts and the scope notes are
+    # never touched, so this tier changes no file an earlier tier already fits. Nothing parked, nothing to shrink: never a new full-size tier.
+    parked = [r for r in collapsed_stats[1] if r.get("origin") != OWNER]
+    if parked:
+        return _shrink_parked(data, collapsed_stats, parked)
+    # (r3, pass 8 A1) nothing parked to shrink, yet the lean layout (the base's shorter header, no owner section, UTC days) can still fit where
+    # the collapsed text does not (19999 vs 20146 bytes). The smaller of the two is written, so a fitting lean text always wins.
+    lean = _render(data, 0, collapsed=True, lean=True, stats=collapsed_stats)
+    return lean if _budget_size(lean) < _budget_size(collapsed) else collapsed
+
+
+# (ROADMAP-RENDER-PARKED-BUDGET-1) the parked note lengths the last tier tries, longest first: NOTE_MAX, NOTE_MAX - step, ..., step, then 0
+# (no note). (r2 pass 4 A3) NOTE_MAX is on the ladder: the lean layout was never tried at full length by any earlier tier.
+PARKED_NOTE_STEP = 10
+PARKED_LADDER = tuple(range(NOTE_MAX, 0, -PARKED_NOTE_STEP)) + (0,)
+
+
+PARKED_MORE_LINE = "- ... and %d more parked (card-queue.json)"   # no "(P" after a card id, so it never reads as a parked card line
+
+
+def _fits(text: str) -> bool:
+    return _budget_size(text) <= ROADMAP_BUDGET_BYTES
+
+
+def _parked_line(r: dict, note_max: int) -> str:
+    """One ordinary "Parked with reason" line, its note cut to note_max characters (none below the "(no note)" marker's length)."""
+    return "- %s (P%s)%s" % (r["card"], r["priority"], _note_tail(r, note_max))
+
+
+def _shrink_parked(data: dict, stats: tuple, parked: list) -> str:
+    """The collapsed text with only "Parked with reason" shrunk until the file fits (`parked`: its ordinary lines' rows, in order).
+    Two layouts: the collapsed text, and (r2 pass 3 A1 / pass 4 A2) its lean variant (`_render(lean=True)`: the base's shorter header and no
+    owner section; (pass 5 A1) on a board with an owner row of any kind, HEADER_LEAN_OWNER, no larger, points owner asks at card-queue.json,
+    so an owner row adds zero bytes and an owed owner ask is never an ordinary parked line). Both read UTC days (pass 2 A2): the textual-day
+    base file is never shrunk (pass 5 A2, DISTINGUISH: its counts can drop a landing inside the window). Per layout: the longest note on PARKED_LADDER that fits with every parked line, else the most note-free lines that fit behind
+    one PARKED_MORE_LINE. The layout keeping the most (lines, then note length) wins; on a tie the collapsed text (r2 pass 4 A3).
+    (r2 pass 3 A3) Arithmetic, not re-rendering: each layout's text before the parked lines is rendered once (with the board's stats already
+    sorted), each line's budget bytes are summed (the CRLF budget size of a text is the sum of its lines'), and the cap is an exact linear
+    scan over prefix sums, so the tier costs O(n) line formats, never O(log n) whole-board renders. The chosen text is rendered once.
+    (r2 pass 3 A2) When no form fits (the note-free lines and the count line each overflow by a few bytes), the SMALLEST candidate is written,
+    never the full-note text: over budget then only by the parked reference no form can drop (parked cards are never silently omitted)."""
+    n = len(parked)
+    tail = PARKED_MORE_LINE % n + "\n"
+    heads = []
+    for lean in (False, True):
+        text = _render(data, 0, collapsed=True, lean=lean, parked_note_max=0, parked_cap=0, stats=stats)
+        if not text.endswith(tail):   # the parked lines are the last thing a collapsed render writes; anything else is a bug here
+            raise AssertionError("collapsed render does not end with its parked count line")
+        heads.append((lean, _budget_size(text[: -len(tail)])))
+    totals = {}
+
+    def total(note_max: int) -> int:   # budget bytes of all n parked lines at this note length (cached: shared by both layouts)
+        if note_max not in totals:
+            totals[note_max] = sum(_budget_size(_parked_line(r, note_max) + "\n") for r in parked)
+        return totals[note_max]
+
+    note_free = [_budget_size(_parked_line(r, 0) + "\n") for r in parked]
+    best, smallest = None, None   # (key, lean, note_max, cap); (size, lean, note_max, cap)
+    for lean, head in heads:
+        room = ROADMAP_BUDGET_BYTES - head
+        for size, nm, cap in ((head + total(0), 0, None), (head + _budget_size(tail), 0, 0)):
+            if smallest is None or size < smallest[0]:
+                smallest = (size, lean, nm, cap)
+        lo, hi = 0, len(PARKED_LADDER)   # a shorter note never lengthens a line, so the fitting notes are a suffix of the ladder
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if total(PARKED_LADDER[mid]) <= room:
+                hi = mid
+            else:
+                lo = mid + 1
+        if lo < len(PARKED_LADDER):
+            choice = ((n, PARKED_LADDER[lo]), lean, PARKED_LADDER[lo], None)
+        else:
+            cap, used = None, 0   # caps 0..n-1, exact: the count line's digits shrink as the cap grows, so no monotonicity is assumed
+            for c in range(n):
+                if used + _budget_size(PARKED_MORE_LINE % (n - c) + "\n") <= room:
+                    cap = c
+                used += note_free[c]
+            choice = None if cap is None else ((cap, 0), lean, 0, cap)
+        if choice is not None and (best is None or choice[0] > best[0]):
+            best = choice
+    if best is None:
+        best = (None,) + smallest[1:]
+    _key, lean, note_max, cap = best
+    return _render(data, 0, collapsed=True, lean=lean, parked_note_max=note_max, parked_cap=cap, stats=stats)
 
 
 def _render_base(data: dict, omit_resolved_owner_lines: bool = False) -> "str | None":
@@ -448,8 +735,38 @@ def _render_base(data: dict, omit_resolved_owner_lines: bool = False) -> "str | 
 OWNER_COLLAPSED_LINE = "- (see card-queue.json)"
 
 
-def _render(data: dict, cap: int, collapsed: bool = False) -> str:
-    open_rows, parked, days, landed, queued = _stats(data, collapsed)
+NO_NOTE = "(no note)"
+
+
+def _note_tail(r: dict, limit: int) -> str:
+    """': <note>' cut to `limit` characters, or '' (the last tier's note-free parked line) when limit is shorter than the "(no note)"
+    marker: (r1 A4) below that no note, not even the marker, is bounded by the limit."""
+    return ": " + _note(r, limit) if limit >= len(NO_NOTE) else ""
+
+
+def _whole(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _check_parked_limits(parked_note_max: object, parked_cap: object) -> None:
+    """(r1 A5, r2 pass 4 A5) a cap counts whole rows and a note limit whole characters: a negative, fractional, NaN or bool value is refused,
+    never rounded (0.5 listed no row yet counted one too few; NaN dropped every row; 10.5 reached a slice and raised TypeError)."""
+    if parked_cap is not None and not _whole(parked_cap):
+        raise ValueError("parked_cap must be None or an int >= 0, not %r" % (parked_cap,))
+    if not _whole(parked_note_max):
+        raise ValueError("parked_note_max must be an int >= 0, not %r" % (parked_note_max,))
+
+
+def _render(data: dict, cap: int, collapsed: bool = False, parked_note_max: int = NOTE_MAX, parked_cap: "int | None" = None,
+            lean: bool = False, stats: "tuple | None" = None) -> str:
+    """One owner-aware render. `stats` is `_render_stats(data, collapsed)` when the caller already has it (render() sorts once per row set).
+    (ROADMAP-RENDER-PARKED-BUDGET-1 r2) `lean` (collapsed only): the base's shorter header and no owner section; (pass 5 A1) on a board with
+    an owner row of any kind the header is HEADER_LEAN_OWNER (no larger, it points owner asks at card-queue.json), so an owner row adds zero
+    bytes here. Everything else is the collapsed text."""
+    _check_parked_limits(parked_note_max, parked_cap)
+    if lean and not collapsed:
+        raise ValueError("lean applies to the collapsed render only")
+    open_rows, parked, days, landed, queued, owner_parked, has_owner_row = stats if stats is not None else _render_stats(data, collapsed)
     if collapsed:   # (r3 A1) no parked owner ask is listed anywhere: OWNER_COLLAPSED_LINE stands for all of them
         parked = [r for r in parked if r.get("origin") != OWNER]
     generated = data["generated_utc"]
@@ -457,7 +774,8 @@ def _render(data: dict, cap: int, collapsed: bool = False) -> str:
     landed_total, queued_total = sum(landed.values()), sum(queued.values())
 
     scope = _scope_notes(data)
-    out = [HEADER, "generated_from: %s" % generated, "", "## Open product and playback cards", "", *scope]
+    header = (HEADER_LEAN_OWNER if has_owner_row else HEADER_BASE) if lean else HEADER
+    out = [header, "generated_from: %s" % generated, "", "## Open product and playback cards", "", *scope]
     out.append("| P | card | kind | state | queued since | order_chain |")
     out.append("|---|---|---|---|---|---|")
     other_kind_seen = 0
@@ -487,36 +805,40 @@ def _render(data: dict, cap: int, collapsed: bool = False) -> str:
     for d in days:
         out.append("| %s | %d | %d |" % (d.isoformat(), landed[d], queued[d]))
     out.append("| total | %d | %d |" % (landed_total, queued_total))
-    owner_parked = sorted((r for r in parked if _undelivered_owner_ask(r)),
-                          key=lambda r: (_instant(_parked_since(r)), r["priority"], r["card"], _canonical(r)))   # (r3 pass-7 A3) total order
     generated_at = _instant(generated)
     other_parked = [r for r in parked if not _undelivered_owner_ask(r)]
     out += ["", _drain_line(len(open_rows), landed_total, queued_total), ""]
-    out += ["## Parked owner asks", ""]
-    for r in owner_parked[:cap]:   # r2 A3: the longest-parked `cap` (OWNER_LIST_MAX unless the budget is short), then one count line
-        since = _parked_since(r)
-        age = max(0, math.floor((generated_at - _instant(since)) / 86400))   # elapsed whole days between exact instants, not a date difference
-        out.append("- %s (P%s, %s): parked %d d (since %s): %s" % (
-            r["card"], r["priority"], r["kind"], age, _utc_day(since).isoformat(), _note(r, OWNER_NOTE_MAX)))
-    if len(owner_parked) > cap:
-        out.append("- ... and %d more owner asks parked (card-queue.json)" % (len(owner_parked) - cap))
-    if collapsed and any(r.get("origin") == OWNER for r in data["rows"]):
-        out.append(OWNER_COLLAPSED_LINE)   # (r3 A1) the one owner line: no list, no count, no suffix
-    elif not owner_parked:
-        out.append("- (no owner ask is parked)")
-    out.append("")
+    if not lean:   # (r2, pass 5 A1) the lean text has no owner section, as the base has none; its header carries the owner pointer
+        out += ["## Parked owner asks", ""]
+        for r in owner_parked[:cap]:   # r2 A3: the longest-parked `cap` (OWNER_LIST_MAX unless the budget is short), then one count line
+            since = _parked_since(r)
+            age = max(0, math.floor((generated_at - _instant(since)) / 86400))   # elapsed whole days between exact instants, not a date difference
+            out.append("- %s (P%s, %s): parked %d d (since %s): %s" % (
+                r["card"], r["priority"], r["kind"], age, _utc_day(since).isoformat(), _note(r, OWNER_NOTE_MAX)))
+        if len(owner_parked) > cap:
+            out.append("- ... and %d more owner asks parked (card-queue.json)" % (len(owner_parked) - cap))
+        if collapsed and has_owner_row:
+            out.append(OWNER_COLLAPSED_LINE)   # (r3 A1) the one owner line: no list, no count, no suffix
+        elif not owner_parked:
+            out.append("- (no owner ask is parked)")
+        out.append("")
     out += ["## Parked with reason", "", *scope]
     # every owner row here carries a resolution (an unresolved one is owed, above). One of another kind is tooling churn: counted, not listed.
     closed_other = [r for r in other_parked if r.get("origin") == OWNER and r["kind"] not in KINDS]
     closed_product_seen = 0   # (r2 pass-4 A2) resolved owner asks of product/playback kind are an owner list too: capped like the others
+    parked_seen = 0   # (ROADMAP-RENDER-PARKED-BUDGET-1) parked product/playback rows listed so far, against parked_cap
     for r in other_parked:
         if r.get("origin") == OWNER:
             if r["kind"] in KINDS:
                 closed_product_seen += 1
                 if closed_product_seen <= cap:
-                    out.append("- %s (P%s, owner ask, %s): %s" % (r["card"], r["priority"], _resolution(r), _note(r)))
+                    out.append("- %s (P%s, owner ask, %s)%s" % (r["card"], r["priority"], _resolution(r), _note_tail(r, parked_note_max)))
             continue
-        out.append("- %s (P%s): %s" % (r["card"], r["priority"], _note(r)))
+        parked_seen += 1
+        if parked_cap is None or parked_seen <= parked_cap:
+            out.append(_parked_line(r, parked_note_max))
+    if parked_cap is not None and parked_seen > parked_cap:
+        out.append(PARKED_MORE_LINE % (parked_seen - parked_cap))
     if closed_product_seen > cap:
         out.append("- ... and %d more owner asks closed with a resolution (card-queue.json)" % (closed_product_seen - cap))
     if closed_other:
@@ -733,7 +1055,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="print the one-line drain summary for the board snapshot; write nothing")
     args = ap.parse_args(argv)
 
-    data = _load(args.card_queue)
+    data = _in_memo_scope(_load, args.card_queue)   # (r4) _load reads the generated_utc day through the memo
     if args.drain_line:
         print(drain_line(data))
         return 0
