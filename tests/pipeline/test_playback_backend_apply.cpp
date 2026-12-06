@@ -1162,6 +1162,66 @@ TEST(PlaybackBackendApply, ThePresetTurnedOnReobservesAnyUnavailableAnswerAndLoa
     playback_backend::profilingPresetChanged(false);
 }
 
+namespace
+{
+// r19 (adversary 6a14e44d:A3): the probe thread's deadline as it stands when create returns: create samples the loader's clock
+// and moves this thread's deadline to that sample plus g_deadlineOffsetUs (negative or 0: create returned at or after it).
+std::atomic<long long> g_deadlineOffsetUs{0};
+std::atomic<int> g_lateCreates{0};
+void *createThatReturnsAgainstTheDeadline(const char *backendName)
+{
+    g_lateCreates.fetch_add(1);
+    const long long offset = g_deadlineOffsetUs.load();
+    const long long now = llrpGpuPlaybackReconProbeClockNow();
+    // the setter takes microseconds left from the sample; a past deadline is the sample itself less the lateness in ticks
+    if (offset >= 0) llrpGpuPlaybackReconSetProbeDeadlineForThisThread(now, offset);
+    else llrpGpuPlaybackReconSetProbeDeadlineForThisThread(now + offset * 10, 0);   // QPC ticks >= 10 MHz: at least |offset| us
+    (void)backendName;
+    return &g_cudaBackendSentinel;
+}
+} // namespace
+
+// r19 (adversary 6a14e44d:A3, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the loader read the probe thread's deadline before
+// the create, but a create that returned after it went on to the backend's ABI call (DLL code) and was cached and used. Sweep
+// (TIMING-BOUND-SWEEP): the deadline as it stands when create returns, from 1000 us before the return to the return itself in
+// 25 us steps (late: refused, nothing cached as usable, no second create on the next attempt), and 250 ms to 10 s after it
+// (timely: used). The clock is the loader's own (QPC); the timely side keeps a 250 ms margin so a descheduled test thread cannot
+// move a point across the bound, and the late side is late by construction (the deadline is at or before the sample).
+TEST(PlaybackBackendApply, ACreateThatReturnsAfterTheProbeDeadlineIsNeverUsedAcrossEveryLatenessAndMargin)
+{
+    int points = 0, lateUsed = 0, timelyRefused = 0, secondCreates = 0;
+    std::string firstMiss;
+    std::vector<long long> offsets;
+    for (long long us = -1000; us <= 0; us += 25) offsets.push_back(us);
+    for (const long long us : {250000LL, 500000LL, 1000000LL, 10000000LL}) offsets.push_back(us);
+    for (const long long offset : offsets)
+    {
+        Scope scope;
+        llrpSetGpuReconCreateForTesting(createThatReturnsAgainstTheDeadline);
+        g_deadlineOffsetUs.store(offset);
+        g_lateCreates.store(0);
+        const int usable = llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr);
+        llrpGpuPlaybackReconSetProbeDeadlineForThisThread(0, 0);   // this thread's deadline: none again
+        const bool late = offset <= 0;
+        ++points;
+        if (late && usable != 0 && lateUsed++ == 0) firstMiss = "late used at " + std::to_string(offset);
+        if (!late && usable != 1 && timelyRefused++ == 0) firstMiss = "timely refused at " + std::to_string(offset);
+        if (late)
+        {
+            // the late backend stays unusable: the next attempt neither uses it nor creates again
+            if (llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr) != 0 && lateUsed++ == 0)
+                firstMiss = "late backend used on the next attempt at " + std::to_string(offset);
+            if (g_lateCreates.load() != 1) ++secondCreates;
+        }
+        llrpSetGpuReconCreateForTesting(nullptr);
+    }
+    ASSERT_EQ(std::string(), firstMiss);
+    ASSERT_EQ(0, lateUsed);
+    ASSERT_EQ(0, timelyRefused);
+    ASSERT_EQ(0, secondCreates);
+    ASSERT_EQ(41 + 4, points);
+}
+
 // r18 (adversary 383db220:A4, card PLAYBACK-BACKEND-PRESET-LABEL-AMAZE-ROUTE-1): Playback/Backend=cpu with MLVAPP_GPU_EXPORT=1
 // and _TRUSTED=1 labelled the session "CPU" while the raw worker ran CUDA recon into the displayed HQ Dual ISO frame. The start
 // is unmanaged ("Environment") now, and so is the preset turned off while that switch is on.

@@ -308,6 +308,42 @@ def loader_steps_missing_a_wedge_read(llrawproc: str):
     return missing
 
 
+def loader_late_returns_missing_a_wedge_read(llrawproc: str):
+    """PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 6a14e44d:A3): the loader read the wedge (and the probe thread's deadline)
+    before the DLL load and before the create, but a load or a create that RETURNED after the deadline went on: the load to
+    module-path and export resolution and the pending-word callbacks, the create to the backend's ABI call. Each late return is
+    followed by a wedge read before the next DLL call: right after the load's failure branch (before GetModuleFileNameA), on the
+    line of each create (the DLL's and the test seam's) after the create, and in the pending-word callback's condition. Returns
+    what is missing."""
+    code = blank_if0(blank_comments(llrawproc))
+    at = code.index("static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, const char * backend_name_override)\n{")
+    body = code[at: code.index("\n}\n", at)]
+    missing = []
+    resolve = body.find("if(!GetModuleFileNameA(g->dll")
+    if resolve < 0:
+        missing.append("GetModuleFileNameA (gone)")
+    else:
+        prev = [line for line in body[:resolve].split("\n")[:-1] if line.strip()][-1:]
+        if not prev or "llrpGpuPlaybackReconWedged()" not in prev[0]:
+            missing.append("no wedge read between the load's return and the export resolution")
+    for create in ("g->backend = g->create(backend_name);",
+                   "g->backend = (igpu_recon_backend *)g_llrawproc_gpu_create_for_testing(backend_name);"):
+        where = body.find(create)
+        if where < 0:
+            missing.append(create + " (gone)")
+            continue
+        rest = body[where + len(create): body.find("\n", where)]
+        if not re.search(r"if\(g->backend && llrpGpuPlaybackReconWedged\(\)\)\s*\{[^{}]*\breturn 0;", rest):
+            missing.append("no wedge read after: " + create)
+    pending = body.find("resolved.typed(IGPU_CUDA_ERROR_CHANNEL_RENDER)")
+    cond = body.rfind("if(resolved.typed && g->drain_cuda_errors", 0, pending) if pending >= 0 else -1
+    if pending < 0 or cond < 0:
+        missing.append("the pending-word callback (gone)")
+    elif "!llrpGpuPlaybackReconWedged()" not in body[cond: body.find("\n", cond)]:
+        missing.append("no wedge read before the pending-word callback")
+    return missing
+
+
 def amaze_entries_missing_a_wedge_read(debayer: str):
     """r16 (adversary pass 27 A3 on aa73021f): the AMaZE live runtime's ensure() refuses a loaded runtime once the session
     is wedged (it returned the cached result before its wedge read), and each entry that never calls ensure() reads the
@@ -382,6 +418,8 @@ BOUNDED_WORKER_STAGES = (
     ("platform/qt/PlaybackBackend.cpp", "usable = llrpGpuPlaybackReconProbeBackend("),
     ("platform/qt/GpuCardIdentity.cpp", "std::vector<core::GpuIdentity> cards = enumerateNvidiaCards(deadline);"),
     ("platform/qt/GpuCardIdentity.cpp", "HMODULE dll = LoadLibraryExW(L\"dxgi.dll\""),
+    # r19 (adversary 6a14e44d:A3): the export resolution after a load that may have returned late
+    ("platform/qt/GpuCardIdentity.cpp", "const CreateFactoryFn createFactory ="),
     ("platform/qt/GpuCardIdentity.cpp", "if (FAILED(createFactory(kIidDxgiFactory1"),
     ("platform/qt/GpuCardIdentity.cpp", "const HRESULT found = factory->EnumAdapters1(i, &adapter);"),
     # r18 (adversary a3ad0e1d:A1): the adapter's own driver reads
@@ -564,6 +602,25 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         self.assertEqual([], loader_wedge_read_ignores_the_probe_deadline(lr))
         self.assertNotEqual([], loader_wedge_read_ignores_the_probe_deadline(
             lr.replace(" || (" + LOADER_WEDGED_READS_PROBE_DEADLINE + ")", "", 1)))
+
+    def test_r19_no_dll_call_after_a_load_or_create_that_returned_late(self) -> None:
+        # r19 (adversary 6a14e44d:A3): see loader_late_returns_missing_a_wedge_read. Behavioral row (the create, swept):
+        # PlaybackBackendApply.ACreateThatReturnsAfterTheProbeDeadlineIsNeverUsedAcrossEveryLatenessAndMargin
+        lr = LLRAWPROC_C.read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], loader_late_returns_missing_a_wedge_read(lr))
+        late_load = ("if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_release(g); return 0; /* r19 (6a14e44d:A3): "
+                     "a load that returned after the deadline resolves no export and calls no DLL function */ }")
+        late_create = "if(g->backend && llrpGpuPlaybackReconWedged()) { g->backend = NULL; g->dll = NULL; g->unavailable = 1; return 0; }"
+        late_seam = "if(g->backend && llrpGpuPlaybackReconWedged()) { g->backend = NULL; g->unavailable = 1; return 0; }"
+        pending = "if(resolved.typed && g->drain_cuda_errors && !llrpGpuPlaybackReconWedged())"
+        for name, mutated in (("load", lr.replace(late_load, "", 1)),
+                              ("create", lr.replace(late_create, "", 1)),
+                              ("seam create", lr.replace(late_seam, "", 1)),
+                              ("pending word", lr.replace(pending, "if(resolved.typed && g->drain_cuda_errors)", 1)),
+                              ("load guard in a comment", lr.replace(late_load, "/* " + late_load.replace("*/", "") + " */", 1))):
+            with self.subTest(mutant=name):
+                self.assertNotEqual(lr, mutated)
+                self.assertNotEqual([], loader_late_returns_missing_a_wedge_read(mutated))
 
     def test_r17_no_amaze_cuda_create_or_run_after_the_wedge(self) -> None:
         # r17 (adversary f117acbd:A3): see amaze_creates_or_run_gate_missing_a_wedge_read

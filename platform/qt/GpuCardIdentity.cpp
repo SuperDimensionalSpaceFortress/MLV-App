@@ -62,6 +62,8 @@ std::vector<core::GpuIdentity> enumerateNvidiaCards(std::chrono::steady_clock::t
     // System32 only, never the application directory. Not freed: Qt and the display drivers use the same DLL.
     HMODULE dll = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!dll) return cards;
+    // PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 6a14e44d:A3): a load that returned after the deadline resolves nothing
+    if (pastDeadline(deadline)) return cards;
     const CreateFactoryFn createFactory =
         reinterpret_cast<CreateFactoryFn>(reinterpret_cast<void *>(GetProcAddress(dll, "CreateDXGIFactory1")));
     if (!createFactory) return cards;

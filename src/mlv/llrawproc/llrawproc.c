@@ -2757,7 +2757,7 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
         g->run = llrawproc_fake_gpu_backend_run;
         g->last_timing = llrawproc_fake_gpu_backend_last_timing;
         g->destroy = llrawproc_fake_gpu_backend_destroy;
-        g->backend = (igpu_recon_backend *)g_llrawproc_gpu_create_for_testing(backend_name);
+        g->backend = (igpu_recon_backend *)g_llrawproc_gpu_create_for_testing(backend_name); if(g->backend && llrpGpuPlaybackReconWedged()) { g->backend = NULL; g->unavailable = 1; return 0; }   /* r19 (6a14e44d:A3): as the DLL route below: a late create is never used */
         if(!g->backend)
         {
             llrawproc_gpu_export_backend_create_failed(g, dll_path, backend_name);
@@ -2793,7 +2793,7 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
     {
         llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);
         return 0;
-    }
+    } if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_release(g); return 0; /* r19 (6a14e44d:A3): a load that returned after the deadline resolves no export and calls no DLL function */ }
     if(!GetModuleFileNameA(g->dll, g->dll_resolved_path, sizeof(g->dll_resolved_path)))
     {
         snprintf(g->dll_resolved_path,
@@ -2890,7 +2890,7 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
     {
         union { FARPROC raw; llrawproc_gpu_cuda_error_pending_word_fn typed; } resolved;
         resolved.raw = GetProcAddress(g->dll, "igpu_recon_cuda_error_pending_word");
-        if(resolved.typed && g->drain_cuda_errors)
+        if(resolved.typed && g->drain_cuda_errors && !llrpGpuPlaybackReconWedged())   /* r19 (6a14e44d:A3): no pending-word callback after the deadline */
         {
             g->cuda_error_pending[IGPU_CUDA_ERROR_CHANNEL_RENDER] =
                 resolved.typed(IGPU_CUDA_ERROR_CHANNEL_RENDER);
@@ -2908,7 +2908,7 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
         return 0;
     }
     if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_release(g); return 0; }   /* r16 (aa73021f:A2): no fresh create after the wedge */
-    g->backend = g->create(backend_name);
+    g->backend = g->create(backend_name); if(g->backend && llrpGpuPlaybackReconWedged()) { g->backend = NULL; g->dll = NULL; g->unavailable = 1; return 0; }   /* r19 (6a14e44d:A3): a create that returned after the deadline gets no ABI call, no destroy and no unload (each runs DLL code): the backend and its module are left as a stuck driver leaves them, never used */
     if(!g->backend || g->abi_version(g->backend) != IGPU_RECON_ABI_VERSION)
     {
         llrawproc_gpu_export_backend_create_failed(g, dll_path, backend_name);
