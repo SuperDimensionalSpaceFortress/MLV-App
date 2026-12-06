@@ -473,7 +473,9 @@ jobs:
     # not the 20400 s the table held, so jobs expected at 24 min ran 33-43 min (heavy part 2/14 up to 45). Three
     # venue-lease-batch classes that alone exceeded one part were split in two, 19 more classes moved here, and
     # parts went 14 -> 23: every part and light shard is expected at or under 92 % of the 1074 s limit.
-    name: Repo Hygiene Python windows unittest heavy ${{ matrix.part }}/23
+    # Twenty-four parts since WORKSTATION-PS1-SUITES-CI-WIRE-1: the whole tools/workstation/test-workstation-state.ps1
+    # suite (test_workstation_state_suite, weighted 600 s) joined the heavy set and parts went 23 -> 24.
+    name: Repo Hygiene Python windows unittest heavy ${{ matrix.part }}/24
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
@@ -483,7 +485,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
 
     steps:
       - name: Record the job start for the shard budget clock
