@@ -874,7 +874,7 @@
    "tools.repo_hygiene.test_venue_raw_identity.RawIdentityReaderTests": 15.4,
    "tools.repo_hygiene.test_venue_raw_identity.UmRunResultReaderTests": 1.1,
    "tools.repo_hygiene.test_venue_stage_nightly.BoundedProbePausedParentTests": 265.0,
-   "tools.repo_hygiene.test_venue_stage_nightly.BoundedWaitFromLaunchSweepTests": 55.0,
+   "tools.repo_hygiene.test_venue_stage_nightly.BoundedWaitFromLaunchSweepTests": 95.0,
    "tools.repo_hygiene.test_venue_stage_nightly.NonFiniteBudgetEndpointTests": 2.8,
    "tools.repo_hygiene.test_venue_stage_nightly.ShareRootProbeAsksTheRefusingShareTests": 4.0,
    "tools.repo_hygiene.test_venue_stage_nightly.SoundnessReadCapNeverZeroTests": 0.0,

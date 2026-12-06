@@ -299,6 +299,9 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [double]$Sec) 
     }
     # r2 (adversary A2 on 9ea78623): the read is timed from just before its launch, so an answer SEEN later than the wait it was given (the parent paused after the
     # launch and the handle was already signaled) is a timed-out read, never an answer: the total cap alone let a root answer past -ProbeTimeoutSec type a denial.
+    # r7 fix iteration 2 (adversary pass 15 A1 on f93fa074): the launch is also stamped on the budget clock, BEFORE $clock starts, so the wait below can take
+    # both remainders from ONE read of that clock (and its launch-relative bound never ends later than $clock's)
+    $launchSw = $(if ($null -ne $script:BudgetSec) { $script:Sw.Elapsed.TotalSeconds } else { 0.0 })
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $async = $ps.BeginInvoke()
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r12 (adversary A1 on 7754d16e, siblings :235/:255/:467): $Sec is a remainder the caller sampled before this call, so the wait
@@ -306,7 +309,14 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [double]$Sec) 
     # r7 (adversary pass 14 A2 on 9f176f84, read variant): the read's own bound runs from the launch, so a pause between the launch and this line is charged to
     # it. It used to be granted whole ($waitSec = $Sec), so a 4.5 s pause after launching a 5 s read waited on to the cap and called it the cap's cut.
     $waitSec = [Math]::Max(0.0, $Sec - $clock.Elapsed.TotalSeconds); $capCut = $false
-    if ($null -ne $script:BudgetSec) { $dl = (Get-NightlyLeftSec); if ($dl -lt $waitSec) { $waitSec = [Math]::Max(0.0, $dl); $capCut = $true } }
+    # r7 fix iteration 2 (pass 15 A1): the read's own remainder and the cap's used to be two clock reads, so a pause between them left the first one stale (a
+    # 5 s read paused 4.5 s there waited on to the cap, 7 s after its launch, and called it the cap's cut). Both now come from the same read of the budget
+    # clock. A pause after that read and before WaitOne stays the check-then-act gap no clock read can close.
+    if ($null -ne $script:BudgetSec) {
+        $nowSw = $script:Sw.Elapsed.TotalSeconds
+        $ownLeft = $Sec - ($nowSw - $launchSw); $capLeft = $script:BudgetSec - $nowSw
+        $waitSec = [Math]::Max(0.0, [Math]::Min($ownLeft, $capLeft)); $capCut = ($capLeft -lt $ownLeft)
+    }
     if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($waitSec))) {
         try { [void]$ps.BeginStop($null, $null) } catch { }
         & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }

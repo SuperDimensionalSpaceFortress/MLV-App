@@ -2768,10 +2768,19 @@ class BoundedWaitFromLaunchSweepTests(unittest.TestCase):
     LAUNCH_LINE = "$async = $ps.BeginInvoke()"
     TOL = 0.4
 
-    def sweep(self, path: Path, points: list[tuple[int, float]], sec: str) -> list[tuple[int, float, float, str, str]]:
+    # r7 fix iteration 2 (adversary pass 15 A1 on f93fa074): the second pause point, right AFTER the read's own remainder is sampled. On f93fa074 the cap was
+    # a second clock read after it, so a pause here left the own remainder stale. The line is the same text in both versions.
+    OWN_SAMPLE_LINE = "$waitSec = [Math]::Max(0.0, $Sec - $clock.Elapsed.TotalSeconds); $capCut = $false"
+
+    def sweep(self, path: Path, points: list[tuple[int, float]], sec: str, anchor: str | None = None) -> list[tuple[int, float, float, str, str]]:
         fn = BoundedProbePausedParentTests.lift(path, "Invoke-Bounded")
         self.assertIn(self.LAUNCH_LINE, fn)
-        fn = fn.replace(self.LAUNCH_LINE, self.LAUNCH_LINE + "; $script:LaunchAt = $script:Sw.Elapsed.TotalSeconds; Start-Sleep -Milliseconds $script:PauseMs", 1)
+        if anchor is None:
+            fn = fn.replace(self.LAUNCH_LINE, self.LAUNCH_LINE + "; $script:LaunchAt = $script:Sw.Elapsed.TotalSeconds; Start-Sleep -Milliseconds $script:PauseMs", 1)
+        else:
+            self.assertIn(anchor, fn)
+            fn = fn.replace(self.LAUNCH_LINE, self.LAUNCH_LINE + "; $script:LaunchAt = $script:Sw.Elapsed.TotalSeconds", 1)
+            fn = fn.replace(anchor, anchor + "; Start-Sleep -Milliseconds $script:PauseMs", 1)
         loop = "".join(
             f"$script:PauseMs = {p}; $script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + {left}\n"
             f"$r = Invoke-Bounded {{ Start-Sleep -Seconds 30 }} @() {sec}\n"
@@ -2790,6 +2799,19 @@ class BoundedWaitFromLaunchSweepTests(unittest.TestCase):
         # pause of 1 s or more said capCut
         points = [(p, 3600.0) for p in (0, 500, 1000, 2000, 3500)] + [(p, 3.6) for p in (0, 500, 1000, 2000)] + [(p, 2.0) for p in (0, 500)]
         for pause, left, took, timed_out, cap_cut in self.sweep(DRIVER, points, "3.0"):
+            with self.subTest(pause_ms=pause, cap_left=left, took=took):
+                self.assertEqual(timed_out, "True")
+                bound = min(max(pause / 1000.0, 3.0), max(pause / 1000.0, left))
+                self.assertLessEqual(took, bound + self.TOL, "the wait outlived the read's bound from its launch (or the cap)")
+                self.assertGreaterEqual(took, min(3.0, left) - 0.05, "the wait ended before the read's bound and the cap")
+                self.assertEqual(cap_cut, "True" if left < 3.0 else "False", "capCut only when the cap, not the read's own bound, ended the wait")
+
+    def test_a_pause_after_the_own_remainder_sample_never_regrants_it_sweep(self) -> None:
+        # Pass 15 A1: the same points with the pause right after the own remainder is sampled. RED on f93fa074: with the cap far, every pause of 0.5 s or more
+        # returned pause + 3 s after the launch, and with the cap 3.6 s away it waited on to the cap and said capCut. Fixed: one read of the budget clock gives
+        # both remainders, after the pause.
+        points = [(p, 3600.0) for p in (0, 500, 1000, 2000, 3500)] + [(p, 3.6) for p in (0, 500, 1000, 2000)] + [(p, 2.0) for p in (0, 500)]
+        for pause, left, took, timed_out, cap_cut in self.sweep(DRIVER, points, "3.0", anchor=self.OWN_SAMPLE_LINE):
             with self.subTest(pause_ms=pause, cap_left=left, took=took):
                 self.assertEqual(timed_out, "True")
                 bound = min(max(pause / 1000.0, 3.0), max(pause / 1000.0, left))
