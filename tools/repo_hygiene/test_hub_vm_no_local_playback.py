@@ -2830,15 +2830,23 @@ def _py_code_text(text: str) -> str:
 
 
 def _py_string_constant_lines(text: str) -> list[str]:
-    """The LF-split lines of every str constant ast builds from TEXT (none when TEXT does not parse; its source spelling is read)."""
+    """The LF-split lines of every str or bytes constant ast builds from TEXT (none when TEXT does not parse; its source spelling is
+    read). r17 (adversary A2 on 38fdfaa7): a bytes value (b"VIRTUAL-" b"TEN") is read too, as Latin-1."""
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)  # a candidate's invalid escape is its own business, not the census's
             tree = ast.parse(text)
     except (SyntaxError, ValueError):
         return []
-    return [ln for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)
-            for ln in _physical_lines(node.value)]
+    # each value starts after a reading break, so two separate values (["PC-", "MINI3"]) are never read as one
+    return [ln for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
+            for ln in [_HUB_HOST_READING_BREAK,
+                       *_physical_lines(node.value.decode("latin-1") if isinstance(node.value, bytes) else node.value)]]
+
+
+# r17: a line that ends one reading of a text (or one Python value) before the next starts. The census refuses a candidate holding a
+# NUL (_hub_host_census_read), and a NUL is no joiner, so no host is read across it.
+_HUB_HOST_READING_BREAK = "\x00"
 
 
 # TEXT -> TEXT with every PowerShell comment blanked (by the PowerShell parser); one pwsh run fills it for the whole census.
@@ -2908,8 +2916,9 @@ def _hub_host_census_prime(files) -> None:
 def _hash_code_lines(text: str, path: Path) -> list[str]:
     """The code text of each physical line of a `#`-comment file that is not Python or PowerShell (a shell script, YAML, CMake,
     qmake, a suffix-less file): string contents kept. r14 (adversary on 2ec2c096, A1): a quote stays open across lines, as a shell, YAML
-    and CMake string does, so a `#` line inside one is string text. Inside a quote a backslash or a backtick escapes the next
-    character (reading too much is the safe side)."""
+    and CMake string does, so a `#` line inside one is string text. Inside a double quote a backslash or a backtick escapes the next
+    character (reading too much is the safe side). r17 (adversary advisory A3 on 38fdfaa7): inside a single quote nothing escapes (a
+    shell and YAML read x='C:\\' as a closed string), so a comment after it is a comment."""
     anywhere = path.suffix.lower() in _HUB_HOST_HASH_ANYWHERE_SUFFIXES or path.name.lower() in _HUB_HOST_HASH_COMMENT_NAMES
     out: list[str] = []
     quote = ""
@@ -2918,7 +2927,7 @@ def _hash_code_lines(text: str, path: Path) -> list[str]:
         while i < n:
             ch = line[i]
             if quote:
-                if ch in "\\`":
+                if ch in "\\`" and quote == '"':
                     code.append(line[i:i + 2])
                     i += 2
                     continue
@@ -2946,7 +2955,18 @@ def _hub_host_census_code_lines(path: Path, rel: str) -> list[str]:
         readings = [text]
         if "??" in text:
             readings.append(re.sub(r"\?\?[=(/)'<!>-]", lambda m: _C_TRIGRAPHS[m.group(0)], text))
-        return [_c_line_scan(ln, start)[2] for reading in readings for ln, start in _c_logical_lines(reading)]
+        out = [ln for reading in readings
+               for ln in [_HUB_HOST_READING_BREAK, *(_c_line_scan(ln, start)[2] for ln, start in _c_logical_lines(reading))]]
+    else:
+        out = _hub_host_census_other_code_lines(path, text, kind)
+    # r17 (adversary A2 on 38fdfaa7): a value written with escapes names no host in its source spelling, so every line is read a
+    # second time with its escapes decoded (the whole text at once, so a piece on the next line stays next to it).
+    decoded = [_hub_host_decode_escapes(ln) for ln in out]
+    return out + [_HUB_HOST_READING_BREAK] + decoded if decoded != out else out
+
+
+def _hub_host_census_other_code_lines(path: Path, text: str, kind: str | None) -> list[str]:
+    """_hub_host_census_code_lines for a file outside the C family; each reading starts after a reading break."""
     # r14 (adversary on 2ec2c096, A1/A2/A3): Python and PowerShell text is read by the language's own tokenizer, once, before any joining,
     # so the joined reading never pulls a code line into a comment; every other text is split at LF only.
     suffix = path.suffix.lower()
@@ -2954,6 +2974,7 @@ def _hub_host_census_code_lines(path: Path, rel: str) -> list[str]:
     if suffix == ".py" or suffix in _HUB_HOST_PS_SUFFIXES:
         code = _py_code_text(text) if suffix == ".py" else _ps_code_text(text)
         for reading in dict.fromkeys((code, _HUB_HOST_BACKSLASH_JOIN.sub("", code))):
+            lines.append(_HUB_HOST_READING_BREAK)
             lines.extend(_physical_lines(reading))
         if suffix == ".py":
             # r14 fix iteration 2 (adversary A8 on 03ebd5d2): the source spelling hides a value built by implicit concatenation
@@ -2961,6 +2982,7 @@ def _hub_host_census_code_lines(path: Path, rel: str) -> list[str]:
             lines.extend(_py_string_constant_lines(text))
     else:
         for reading in dict.fromkeys((text, _HUB_HOST_BACKSLASH_JOIN.sub("", text))):
+            lines.append(_HUB_HOST_READING_BREAK)
             lines.extend(_hash_code_lines(reading, path) if kind == "hash" else _physical_lines(reading))
     # a PowerShell backtick-newline continues the CODE line as whitespace (a backtick at the end of a comment continues nothing)
     out: list[str] = []
@@ -2977,17 +2999,57 @@ def _hub_host_census_code_lines(path: Path, rel: str) -> list[str]:
     return out
 
 
+# r17 (adversary A2 on 38fdfaa7): the escapes a compiler, interpreter or parser turns into one character -- \xHH, \x{H..}, \uHHHH,
+# \u{H..}, \UHHHHHHHH, octal \ooo, Python \N{NAME}, PowerShell `u{H..}, and the numeric character references &#ddd; / &#xHH;. A
+# backslash or backtick before any other character is read as a joiner by _hub_host_mention_pattern (the safe side either way).
+_HUB_HOST_ESCAPE = re.compile(r"\\[xX]\{([0-9A-Fa-f]{1,6})\}|\\x([0-9A-Fa-f]{2})|\\u\{([0-9A-Fa-f]{1,6})\}|\\u([0-9A-Fa-f]{4})"
+                              r"|\\U([0-9A-Fa-f]{8})|\\([0-7]{1,3})|\\N\{([A-Za-z0-9 \-]+)\}|`u\{([0-9A-Fa-f]{1,6})\}"
+                              r"|&#[xX]([0-9A-Fa-f]{1,6});|&#([0-9]{1,7});")
+_HUB_HOST_ESCAPE_BASES = (16, 16, 16, 16, 16, 8, None, 16, 16, 10)
+
+
+def _hub_host_decode_escapes(line: str) -> str:
+    """LINE with each escape of _HUB_HOST_ESCAPE replaced by its character (one that names no character is kept as written)."""
+
+    def one(m: re.Match) -> str:
+        for k, base in enumerate(_HUB_HOST_ESCAPE_BASES, start=1):
+            value = m.group(k)
+            if value is not None:
+                try:
+                    return unicodedata.lookup(value) if base is None else chr(int(value, base))
+                except (KeyError, ValueError, OverflowError):
+                    return m.group(0)
+        return m.group(0)
+
+    return _HUB_HOST_ESCAPE.sub(one, line)
+
+
+# r17 (adversary A2 on 38fdfaa7): what may sit between two characters of a host when a language joins literals -- blanks and line
+# ends, quotes and backticks, the concatenation operators + . & | ~, a backslash, the parentheses of a C++ raw string, and a string
+# prefix (u8, u, U, L, R, u8R, r, b, rb, f, @, $) just before a quote. A comma, a semicolon or a name is no joiner: two list members
+# or two statements build no host.
+_HUB_HOST_JOINER_CHARS = r"\s\"'`+.&|~\\()"
+_HUB_HOST_JOINER = (r"(?:[" + _HUB_HOST_JOINER_CHARS + r"]|(?<=[" + _HUB_HOST_JOINER_CHARS + r"])(?:u8R?|[uUL]R|[rRbBuUfFL]{1,2}|[@$])"
+                    r"(?=[\"']))*")
+
+
+def _hub_host_mention_pattern(hosts: list[str]) -> re.Pattern:
+    """A hub host as a whole token, any case, its characters possibly split by joiners (group h<k> is HOSTS[k])."""
+    alternatives = "|".join(f"(?P<h{k}>" + _HUB_HOST_JOINER.join(re.escape(c) for c in h) + ")" for k, h in enumerate(hosts))
+    return re.compile(r"(?<![\w\-])(?:" + alternatives + r")(?![\w\-])", re.IGNORECASE)
+
+
 def _hub_host_code_mentions() -> dict[str, set[str]]:
-    """rel path -> the hub hosts (upper case) that its code text names as a whole token, any case."""
+    """rel path -> the hub hosts (upper case) that its code text names as a whole token, any case. r17 (adversary A2 on 38fdfaa7): the
+    code text is read whole (a piece on the next line joins it), and a host may be split by joiners ("VIRTUAL-" "TEN")."""
     hosts = [h.upper() for h in _config()["hubHosts"]]
-    token = re.compile(r"(?<![\w\-])(" + "|".join(re.escape(h) for h in hosts) + r")(?![\w\-])", re.IGNORECASE)
+    token = _hub_host_mention_pattern(hosts)
     found: dict[str, set[str]] = {}
     files = _hub_host_census_files()
     _hub_host_census_prime(files)
     for path, rel in files:
-        for ln in _hub_host_census_code_lines(path, rel):
-            for m in token.finditer(ln):
-                found.setdefault(rel, set()).add(m.group(1).upper())
+        for m in token.finditer("\n".join(_hub_host_census_code_lines(path, rel))):
+            found.setdefault(rel, set()).add(hosts[int(m.lastgroup[1:])])
     return found
 
 
@@ -3735,6 +3797,115 @@ class HubHostListCopyCensusTests(unittest.TestCase):
                 self.assertEqual({"tools/gen.py": want} if want else {}, self._mentions_of("tools/gen.py", src))
             checked += 1
         self.assertGreater(checked, 150, "the generated set must hold many valid sources")
+
+    def test_red_r17_a_host_spelled_from_pieces_or_escapes_is_a_mention(self):
+        # r17 (adversary A2 on 38fdfaa7, introduced, major): the census read the SOURCE spelling, so a copy the language assembles from
+        # adjacent or joined literals, or from escapes, named no host: C "VIRTUAL-" "TEN" (the adversary input), C escapes, PowerShell
+        # backtick escapes, shell concatenation, JSON Unicode escapes and Python bytes concatenation. Each row is a mention; the controls
+        # (pieces that build no host) stay quiet.
+        rows = [
+            ("A2 input c adjacent", "tools/new-guard.cpp", 'static const char *const oldHosts[] = { "VIRTUAL-" "TEN" };\n', {"VIRTUAL-TEN"}),
+            ("c adjacent across lines", "tools/a.h", 'static const char *const oldHosts[] = {\n    "PC-"\n    "MINI3" };\n', {"PC-MINI3"}),
+            ("c prefixed pieces", "tools/b.cpp", 'auto h = u8"VIRTUAL-" u8"TEN"; auto w = L"PC-" L"MINI3";\n', {"VIRTUAL-TEN", "PC-MINI3"}),
+            ("c raw pieces", "tools/c.cpp", 'auto h = R"(VIRTUAL-)" R"(TEN)";\n', {"VIRTUAL-TEN"}),
+            ("c comment between pieces", "tools/d.c", 'const char *h = "PC-" /* x */ "MINI3";\n', {"PC-MINI3"}),
+            ("c hex escape", "tools/e.c", 'const char *h = "VIRTUAL-\\x54" "EN";\n', {"VIRTUAL-TEN"}),
+            ("c octal escape", "tools/f.c", 'const char *h = "PC-MINI\\063";\n', {"PC-MINI3"}),
+            ("c universal character name", "tools/g.cpp", 'const char *h = "\\u0056IRTUAL-TEN";\n', {"VIRTUAL-TEN"}),
+            ("ps backtick escape", "tools/h.ps1", '$h = "VIRTUAL`-TEN"\n', {"VIRTUAL-TEN"}),
+            ("ps backtick unicode", "tools/i.ps1", '$h = "PC-MINI`u{33}"\n', {"PC-MINI3"}),
+            ("ps plus", "tools/j.ps1", "$h = 'VIRTUAL-' + 'TEN'\n", {"VIRTUAL-TEN"}),
+            ("sh adjacent", "tools/k.sh", "H='VIRTUAL-'TEN\nP=PC-\"MINI3\"\n", {"VIRTUAL-TEN", "PC-MINI3"}),
+            ("sh empty quotes", "tools/l.sh", "H=VIRTUAL-''TEN\n", {"VIRTUAL-TEN"}),
+            ("sh backslash", "tools/m.sh", "H=PC-MINI\\3\n", {"PC-MINI3"}),
+            ("json unicode escape", "tools/n.json", '{"h": "VIRTUAL-\\u0054EN", "p": "\\u0050C-MINI3"}\n', {"VIRTUAL-TEN", "PC-MINI3"}),
+            ("py bytes concatenation", "tools/o.py", 'H = b"VIRTUAL-" b"TEN"\nP = (b"PC-"\n     b"MINI\\x33")\n', {"VIRTUAL-TEN", "PC-MINI3"}),
+            ("js plus", "tools/q.mjs", "const h = 'PC-' + 'MINI3';\n", {"PC-MINI3"}),
+            ("numeric character reference", "tools/r.in", "PC-MINI&#51; VIRTUAL-&#x54;EN\n", {"PC-MINI3", "VIRTUAL-TEN"}),
+            ("safe side: a piece boundary at the host edge", "tools/w.cpp", 'auto h = "PC-MINI3" "X";\n', {"PC-MINI3"}),
+            ("control two values", "tools/s.cpp", 'auto a = "VIRTUAL-"; auto b = "TEN";\n', set()),
+            ("control list of pieces", "tools/t.py", 'H = ["PC-", "MINI3"]\n', set()),
+            ("control comment piece", "tools/u.py", 'H = "VIRTUAL-"  # TEN\n', set()),
+            ("control longer word", "tools/v.cpp", 'auto h = "PC-" "MINI3X";\n', set()),
+            ("control other statement", "tools/x.py", 'a = ("PC-")\nb = ("MINI3")\n', set()),
+        ]
+        for label, rel, body, want in rows:
+            if rel.endswith(".ps1") and PWSH is None:
+                continue
+            with self.subTest(row=label):
+                self.assertEqual({rel: want} if want else {}, self._mentions_of(rel, body))
+        # The list-copy census reads the same decoded text, so a marker spelled with an escape is still a marker.
+        result = self._run_census_test("test_no_unpinned_copy_of_the_list_exists",
+                                       root=self._census_tree({"tools/esc.h": 'static const char *const kHub\\u0048osts[] = { "x" };\n'}))
+        self.assertIn("tools/esc.h", "".join(tb for _, tb in result.failures + result.errors), "an escaped marker hid a list copy")
+
+    def test_red_r17_a_backslash_ends_no_single_quoted_hash_string(self):
+        # r17 (adversary advisory A3 on 38fdfaa7): inside a shell or YAML single-quoted string a backslash is text, so x='C:\' closes the
+        # string and the rest of the line after a blank `#` is a comment; the census kept the comment as a mention. A double-quoted
+        # string still escapes (the safe side).
+        for label, rel, body, want in (("sh", "tools/comment.sh", "x='C:\\' # VIRTUAL-TEN\n", set()),
+                                       ("yaml", "tools/comment.yml", "x: 'C:\\' # PC-MINI3\n", set()),
+                                       ("sh double", "tools/double.sh", 'x="C:\\" # VIRTUAL-TEN"\n', {"VIRTUAL-TEN"}),
+                                       ("sh single then code", "tools/code.sh", "x='C:\\'; H=PC-MINI3\n", {"PC-MINI3"})):
+            with self.subTest(row=label):
+                self.assertEqual({rel: want} if want else {}, self._mentions_of(rel, body))
+
+    def test_red_r17_the_census_agrees_with_python_on_values_built_from_pieces(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A2 on 38fdfaa7 is a lexing defect): generated Python sources build each value from 1-3 pieces,
+        # adjacent or `+`-joined, on one line or across lines inside parentheses; str or bytes, any prefix, some characters written as
+        # \x, octal, \u or \N{} escapes; with comment decoys. The oracle is Python itself: every value the module builds, read for a hub
+        # host as a whole token. A word that extends a host ("PC-MINI3X") is never cut at the host's edge: a piece boundary there is read
+        # as a mention (the safe side, pinned by a row of test_red_r17_a_host_spelled_from_pieces_or_escapes_is_a_mention).
+        hosts = [h.upper() for h in _config()["hubHosts"]]
+        token = re.compile(r"(?<![\w\-])(" + "|".join(re.escape(h) for h in hosts) + r")(?![\w\-])", re.IGNORECASE)
+        words = ["VIRTUAL-TEN", "pc-mini3", "Pc-Mini3", "OTHER-HOST", "PC-MINI", "VIRTUAL-TENX", "XPC-MINI3", "VIRTUAL-T3N"]
+        edges = {"VIRTUAL-TENX": {11}, "XPC-MINI3": {1}}
+        rng = random.Random(20261206)
+
+        def escaped(ch: str, is_bytes: bool) -> str:
+            form = rng.randrange(4 if is_bytes else 6)
+            if form == 0:
+                return "\\x%02x" % ord(ch)
+            if form == 1:
+                return "\\%03o" % ord(ch)
+            if form == 4:
+                return "\\u%04X" % ord(ch)
+            if form == 5:
+                return "\\N{%s}" % unicodedata.name(ch)
+            return ch
+
+        def literal(text: str, is_bytes: bool) -> str:
+            q = rng.choice(["'", '"'])
+            if rng.random() < 0.25:
+                return rng.choice(["rb", "Rb", "bR", "br"] if is_bytes else ["r", "R"]) + q + text + q
+            return rng.choice(["b", "B"] if is_bytes else ["", "u", "U"]) + q + "".join(escaped(c, is_bytes) for c in text) + q
+
+        checked = 0
+        for _ in range(300):
+            lines, n = [], 0
+            for _ in range(rng.randrange(1, 4)):
+                if rng.random() < 0.2:
+                    lines.append("# " + rng.choice(words))
+                    continue
+                word, is_bytes = rng.choice(words), rng.random() < 0.4
+                cuts = sorted({rng.randrange(1, len(word)) for _ in range(rng.randrange(3))} - edges.get(word, set()))
+                bounds = [0, *cuts, len(word)]
+                parts = [literal(word[a:b], is_bytes) for a, b in zip(bounds, bounds[1:])]
+                glue = rng.choice([" ", "", " + ", "\n    ", " +\n    "])
+                lines.append(f"v{n} = (" + glue.join(parts) + ")" + rng.choice(["", "  # " + rng.choice(words)]))
+                n += 1
+            src = "\n".join(lines) + "\n"
+            space: dict = {}
+            exec(compile(src, "<generated>", "exec"), space)
+            want = set()
+            for k in range(n):
+                value = space[f"v{k}"]
+                value = value.decode("latin-1") if isinstance(value, bytes) else value
+                want |= {m.group(1).upper() for m in token.finditer(value)}
+            with self.subTest(src=src):
+                self.assertEqual({"tools/gen.py": want} if want else {}, self._mentions_of("tools/gen.py", src))
+            checked += 1
+        self.assertEqual(300, checked)
 
     def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
         # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
