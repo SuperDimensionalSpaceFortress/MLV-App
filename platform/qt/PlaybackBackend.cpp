@@ -218,6 +218,11 @@ void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
     else if( !automationRun ) probe = observeCuda( false );
 
     Decision decision = resolve( setting, probe, overrides );
+    // PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 4dd9315f:A1): the preset applies the full CUDA environment whatever was
+    // observed, so a start that read the DLL absent labelled "CPU recon (profiling preset: not installed)" while a DLL added
+    // before the first clip was loaded by the playback route and ran CUDA recon under that label. The absence is pinned in the
+    // loader BEFORE any CUDA row goes on; only the session's next install check (the preset accepted again) lifts it.
+    llrpGpuPlaybackReconPinDefaultAbsence( pinsDefaultAbsence( decision, probe ) ? 1 : 0 );
     const char *applied = "none";
     if( decision.applyProfilingPreset )
     {
@@ -278,7 +283,12 @@ void profilingPresetChanged( bool presetOn )
         // r17 (adversary f117acbd:A7): "not installed" is a file check, and the DLL can be added during the session. The preset
         // reused the start's absence while the live loader could start CUDA recon from the new DLL under a "not installed"
         // label, so an absence is observed again (a bounded file check, then the probe when the DLL is there now).
-        else if( s.probe.cuda == Probe::Cuda::Unavailable && s.probe.installed == 0 ) s.probe = observeCuda( true );
+        // r19 (adversary 6a14e44d:A7, a3ad0e1d:A4): ANY unavailable answer is observed again, not only "not installed". A
+        // first file check that read the DLL while the loader's own read found it gone cached the miss under installed=1; the
+        // restored DLL was then never re-checked, and the cached miss refused it. The install check re-opens that miss.
+        else if( s.probe.cuda == Probe::Cuda::Unavailable ) s.probe = observeCuda( true );
+        // r19 (adversary 4dd9315f:A1): pinned (or lifted) from this observation BEFORE the preset's CUDA rows go on
+        llrpGpuPlaybackReconPinDefaultAbsence( observedNotInstalled( s.probe ) ? 1 : 0 );
         CrashForensics::applyCudaPlaybackProfilingEnvironment( true );
         Decision d;
         d.setting = s.start.setting;
@@ -290,6 +300,9 @@ void profilingPresetChanged( bool presetOn )
         return;
     }
     CrashForensics::applyCudaPlaybackProfilingEnvironment( false );
+    // r19 (adversary 4dd9315f:A1): the pin belongs to the preset's "not installed" label, which goes with the preset (a user's
+    // own GPU request left in the environment is unmanaged and loads what it names)
+    llrpGpuPlaybackReconPinDefaultAbsence( 0 );
     if( s.start.applyCudaBackendEnv )
     {
         // the preset's removal took the shared backend rows with it: put back what this start's setting applied

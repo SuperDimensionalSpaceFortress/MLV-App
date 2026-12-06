@@ -307,20 +307,28 @@ inline std::size_t msvcrtSpecialEnd(const std::string & key, std::size_t start, 
     ++i;
     // qnan / snan / inf / ind, or what msvcrt's rounding of that text prints at a small precision ("1.#QO", "1.#J", "-1.#IO",
     // "1.#R"): one to four letters (the msvcrt.dll sprintf oracle in the r18 run dir's a8_harness.cpp printed each of them)
-    std::size_t word = 0;
-    while (i + word < end && word < 5 && key[i + word] >= 'a' && key[i + word] <= 'z') ++word;
-    if (word == 0 || word > 4) return std::string::npos;
-    for (i += word; i < end && digit(i); ++i) {}
-    if (i < end && key[i] == 'e')
+    // PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 4dd9315f:A3): the exponent mark is a letter too, so "1.#qnane+000" is the
+    // word "qnan" and the exponent "e+000", not the five letters "qnane". Each word length of one to four letters is tried,
+    // and the longest text the rest of the grammar (digits, an optional exponent, then no letter or digit) completes is the
+    // answer: "1#qe+000" is the word "q" and the exponent "e+000", not the word "qe" with "+000" left over.
+    std::size_t letters = 0, best = std::string::npos;
+    while (i + letters < end && key[i + letters] >= 'a' && key[i + letters] <= 'z') ++letters;
+    for (std::size_t word = 1; word <= letters && word <= 4; ++word)
     {
-        std::size_t k = i + 1;
-        if (k < end && (key[k] == '+' || key[k] == '-')) ++k;
-        const std::size_t expFirst = k;
+        std::size_t k = i + word;
         while (k < end && digit(k)) ++k;
-        if (k > expFirst) i = k;
+        if (k < end && key[k] == 'e')
+        {
+            std::size_t e = k + 1;
+            if (e < end && (key[e] == '+' || key[e] == '-')) ++e;
+            const std::size_t expFirst = e;
+            while (e < end && digit(e)) ++e;
+            if (e > expFirst) k = e;
+        }
+        if (k < end && ((key[k] >= 'a' && key[k] <= 'z') || digit(k))) continue;
+        if (best == std::string::npos || k > best) best = k;
     }
-    if (i < end && ((key[i] >= 'a' && key[i] <= 'z') || digit(i))) return std::string::npos;
-    return i;
+    return best;
 }
 
 /* A word as a number prints: QVariant and QString::number give "1", "-2.5", "1e+03", "inf" and "nan". In a key, so lower

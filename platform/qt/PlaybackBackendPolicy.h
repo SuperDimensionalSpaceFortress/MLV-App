@@ -142,6 +142,14 @@ inline bool backendNotInstalled( const Probe &probe )
     return probe.installed == 0 || ( probe.cuda == Probe::Cuda::Unavailable && probe.reason == QLatin1String( kReasonNotInstalled ) );
 }
 
+/*! \brief PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 4dd9315f:A1): this observation's answer is "not installed" (the file
+ *  check read the default DLL absent), the one answer the loader's default-DLL pin (llrpGpuPlaybackReconPinDefaultAbsence)
+ *  holds to. */
+inline bool observedNotInstalled( const Probe &probe )
+{
+    return probe.cuda == Probe::Cuda::Unavailable && probe.installed == 0;
+}
+
 /*! \brief What outranks the setting at this start. */
 struct Overrides
 {
@@ -204,6 +212,14 @@ inline void presetDecision( Decision &d, const Probe &probe, const QString &reas
     d.effective = Backend::Cpu;
     d.label = QStringLiteral( "CPU recon (profiling preset: " ) + unavailableReason( probe ) + QStringLiteral( ")" );
     d.reason = reasonPrefix + QStringLiteral( "; cuda " ) + unavailableReason( probe );
+}
+
+/*! \brief r19 (adversary 4dd9315f:A1): a managed decision that turns CUDA rows on (the preset applies them whatever it
+ *  observed) while its label says the DLL is not installed pins that absence in the loader, so a DLL added later never runs
+ *  CUDA recon under the "not installed" label. */
+inline bool pinsDefaultAbsence( const Decision &d, const Probe &probe )
+{
+    return d.managed && ( d.applyProfilingPreset || d.applyCudaBackendEnv ) && observedNotInstalled( probe );
 }
 
 /*! \brief The start-time decision, in this order:

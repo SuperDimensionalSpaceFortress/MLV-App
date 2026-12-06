@@ -1101,6 +1101,67 @@ TEST(PlaybackBackendApply, ThePresetTurnedOnAfterTheDllWasAddedLoadsItEvenAfterA
     playback_backend::profilingPresetChanged(false);
 }
 
+// PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 4dd9315f:A1, card PLAYBACK-BACKEND-PRESET-LABEL-AMAZE-ROUTE-1): the preset on at
+// startup with no DLL beside the binary applies its full CUDA environment and labels "CPU recon (profiling preset: not
+// installed)". A DLL added before the first clip was loaded by the playback route's preload, and CUDA recon ran under that
+// label. The absence is pinned in the loader: the preload loads nothing until the preset accepted again re-observes the DLL,
+// and then the label says CUDA.
+TEST(PlaybackBackendApply, ADllAddedAfterAPresetStartReadNotInstalledRunsNoCudaReconUnderThatLabel)
+{
+    Scope scope;
+    playback_backend::resetProbeLatchForTesting();
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+    playback_backend::applyAtStartup(false, false);   // no DLL beside the binary
+    ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: not installed)"), labelNow());
+    assertPresetOnly(true);
+    {
+        CudaDllScope dll(true);   // the DLL is added now, before any clip
+        ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(nullptr));   // the playback route's preload (MainWindow) loads nothing
+        ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr));
+        ASSERT_EQ(std::string(), createdNames());
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: not installed)"), labelNow());
+        playback_backend::profilingPresetChanged(true);   // accepted again: the install check sees the DLL, the probe loads it
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow());
+        ASSERT_EQ(1, llrpGpuPlaybackReconPreloadBackend(nullptr));
+    }
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
+    playback_backend::profilingPresetChanged(false);
+}
+
+namespace
+{
+int installedCheckThatReadsTheDll()
+{
+    return 1;
+}
+} // namespace
+
+// r19 (adversary 6a14e44d:A7 = a3ad0e1d:A4 reverse case, card PLAYBACK-BACKEND-DLL-CACHE-KEY-SOURCE-1): the first file check
+// read the DLL (installed=1), the loader's own read found it gone and cached the default miss, and the session kept
+// Unavailable with installed=1. With the DLL restored, the preset turned on skipped the re-check (it re-checked only
+// installed=0), and the cached miss refused the restored DLL: "load or create failed" under a usable DLL. Any unavailable
+// answer is observed again now.
+TEST(PlaybackBackendApply, ThePresetTurnedOnReobservesAnyUnavailableAnswerAndLoadsARestoredDll)
+{
+    Scope scope;
+    playback_backend::resetProbeLatchForTesting();
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    playback_backend::setInstalledCheckForTesting(installedCheckThatReadsTheDll);   // the first read sees the DLL...
+    playback_backend::applyAtStartup(false, false);   // ...the loader's read finds none beside the binary: a cached miss
+    playback_backend::setInstalledCheckForTesting(nullptr);
+    ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Unavailable);
+    ASSERT_EQ(1, playback_backend::sessionProbe().installed);
+    {
+        CudaDllScope dll(true);   // restored
+        playback_backend::profilingPresetChanged(true);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Usable);
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow());
+    }
+    playback_backend::profilingPresetChanged(false);
+}
+
 // r18 (adversary 383db220:A4, card PLAYBACK-BACKEND-PRESET-LABEL-AMAZE-ROUTE-1): Playback/Backend=cpu with MLVAPP_GPU_EXPORT=1
 // and _TRUSTED=1 labelled the session "CPU" while the raw worker ran CUDA recon into the displayed HQ Dual ISO frame. The start
 // is unmanaged ("Environment") now, and so is the preset turned off while that switch is on.

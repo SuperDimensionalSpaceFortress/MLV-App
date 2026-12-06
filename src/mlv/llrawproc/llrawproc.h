@@ -300,6 +300,13 @@ int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms
  * application-directory path cannot be formed (the loader then loads nothing). A file check only: no load, no lock.
  * Always 0 in a build without the GPU recon loader. */
 int llrpGpuPlaybackReconBackendInstalled(void);
+/* PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 4dd9315f:A1): PlaybackBackend pins the default DLL's absence while the session's
+ * label says "not installed" and the CUDA environment is on anyway (the profiling preset applies it whatever was observed).
+ * While pinned, the loader refuses the default application-directory DLL (one added since, or one still cached), so the route
+ * stays the CPU recon the label names. An install check (llrpGpuPlaybackReconBackendInstalled) that sees the DLL lifts the pin:
+ * only the session's own observation makes that check, and it re-labels the session from what it found. */
+void llrpGpuPlaybackReconPinDefaultAbsence(int pinned);
+int llrpGpuPlaybackReconDefaultAbsencePinned(void);
 /* r10 (adversary A1 on 71e67f52): a startup probe that timed out may hold the backend mutex for good. While wedged, the info
  * read only takes the mutex if it is free, and the availability checks, the preload and the GL reset answer "no backend" at
  * once instead of waiting. PlaybackBackend sets it on a probe timeout; r11 (adversary A1 on 115f56f4): it stays set for the

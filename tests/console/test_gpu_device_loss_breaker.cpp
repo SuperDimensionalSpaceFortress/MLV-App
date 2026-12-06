@@ -759,6 +759,73 @@ TEST(GpuDeviceLossBreaker, AGeneratedNanWithAPayloadNeverNamesACardAndAModelWord
     ASSERT_EQ(16 * 4 * 5, specialCases);
 }
 
+// PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 4dd9315f:A3, card PLAYBACK-BACKEND-CARD-IDENTITY-HARDENING-1): the stored renderer
+// "1.#QNANe+000" is msvcrt's NaN with its optional exponent, but the reader took "qnane" as one five-letter word, refused it, and
+// the fallback read "qnane" as a model word, so a numeric renderer cleared a stored safe start against a readable RTX 3060.
+// Differential test: every generated spelling (sign, digits, point, "#", a special word or msvcrt's rounding of one, digits, an
+// exponent, malformed exponents too) and three mutations of each are read by msvcrtSpecialEnd and by an independent oracle, the
+// grammar as a QRegularExpression; they agree on every text, and none the grammar takes names a card, in edge punctuation too.
+TEST(GpuDeviceLossBreaker, AGeneratedMsvcrtSpecialWithAnExponentMatchesTheGrammarOracleAndNeverNamesACard)
+{
+    using Id = core::GpuIdentity;
+    const Id card = {"NVIDIA GeForce RTX 3060", "550.54"};
+    const Id finding = {"1.#QNANe+000", "550.54"};
+    ASSERT_TRUE(core::checkIdentity(finding, {card}, Id()).verdict == core::IdentityVerdict::Record);
+    ASSERT_TRUE(!core::identityChanged(finding.renderer, finding.driver, card.renderer, card.driver));
+    const QRegularExpression oracle(QStringLiteral("\\A[+-]?[0-9]+(\\.[0-9]*)?#[a-z]{1,4}[0-9]*(e[+-]?[0-9]+)?\\z"));
+    ASSERT_TRUE(oracle.isValid());
+    const auto special = [](const std::string &key) { return core::msvcrtSpecialEnd(key, 0, key.size()) == key.size(); };
+    const auto upper = [](std::string s) {
+        for (char &c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return s;
+    };
+    const std::vector<std::string> words = {"q", "qn", "qna", "qnan", "s", "sn", "sna", "snan", "i", "in", "inf", "ind",
+                                            "o", "j", "r", "io"};
+    const std::string alphabet = "0e#.+-qnx";
+    int cases = 0, matches = 0, disagreements = 0, cardMisses = 0, modelMisses = 0;
+    std::string firstDisagreement, firstCardMiss;
+    unsigned int h = 2166136261u;
+    for (const char *sign : {"", "+", "-"})
+        for (const char *digits : {"1", "0", "12"})
+            for (const char *fraction : {"", ".", ".0"})
+                for (const std::string &word : words)
+                    for (const char *tail : {"", "0", "00"})
+                        for (const char *exponent : {"", "e+000", "e-05", "e000", "e", "e+"})
+                        {
+                            const std::string body = std::string(sign) + digits + fraction + "#" + word + tail + exponent;
+                            h = (h ^ static_cast<unsigned int>(body.size())) * 16777619u;
+                            std::string removed = body, inserted = body, replaced = body;
+                            removed.erase(h % body.size(), 1);
+                            inserted.insert((h >> 8) % (body.size() + 1), 1, alphabet[(h >> 16) % alphabet.size()]);
+                            replaced[(h >> 4) % body.size()] = alphabet[(h >> 12) % alphabet.size()];
+                            const std::string keys[4] = {body, removed, inserted, replaced};
+                            for (int k = 0; k < 4; ++k)
+                            {
+                                const std::string &key = keys[k];
+                                if (k > 0 && key == body) continue;
+                                ++cases;
+                                const bool want = oracle.match(QString::fromStdString(key)).hasMatch();
+                                if (special(key) != want && disagreements++ == 0) firstDisagreement = key;
+                                if (!want) continue;
+                                ++matches;
+                                for (const char *pre : {"", "(", "."})
+                                    for (const char *post : {"", ";5", ")", ",550.54"})
+                                    {
+                                        const std::string stored = pre + upper(key) + post;
+                                        if (core::namesACard(core::rendererKey(stored)) && cardMisses++ == 0) firstCardMiss = stored;
+                                    }
+                                if (!core::namesACard(core::rendererKey("NVIDIA RTX " + upper(key)))) ++modelMisses;
+                            }
+                        }
+    ASSERT_EQ(std::string(), firstDisagreement);
+    ASSERT_EQ(std::string(), firstCardMiss);
+    ASSERT_EQ(0, disagreements);
+    ASSERT_EQ(0, cardMisses);
+    ASSERT_EQ(0, modelMisses);
+    ASSERT_TRUE(cases > 3 * 7776 && cases <= 4 * 7776);
+    ASSERT_TRUE(matches > 7776 / 2 && matches < cases);
+}
+
 TEST(GpuDeviceLossBreaker, NoticesNeverAskForARebootOrRestart)
 {
     const std::vector<std::string> notices = {
