@@ -7244,7 +7244,12 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r8 fix 1 (adversary-3652b5a4.json A5): the hash streams the open file in 1 MiB reads (TransformBlock), no longer ComputeHash (4 KiB reads)
         # r12 (sol r11 B4): the third check comes before the FIRST read of the file ($fs.Read), not only before TransformBlock: a read before it spends the guarded time
         first_read = worker.find("$fs.Read(")
-        return (0 <= first_read and checks[0] < exists < checks[1] < opened < checks[2] < first_read < worker.index("TransformBlock")), (checks, exists, opened, first_read)
+        # r13 (adversary-2a5e10d2.json A6): and it is the LAST statement before that read: the hasher and the 1 MiB buffer are made before it, so their setup cannot spend the
+        # floor between the check and the first read (the child's first-read check has the same place)
+        sha_new, buf_new = worker.find("[Security.Cryptography.SHA256]::Create()"), worker.find("[byte[]]::new(1048576)")
+        between = worker[checks[2]:first_read] if 0 <= first_read else ""
+        last = 0 <= sha_new < checks[2] and 0 <= buf_new < checks[2] and between.count("\n") <= 1
+        return (0 <= first_read and last and checks[0] < exists < checks[1] < opened < checks[2] < first_read < worker.index("TransformBlock")), (checks, exists, opened, sha_new, buf_new, first_read)
 
     def test_artifact_preflight_r8b_adv_a1_the_hash_worker_checks_the_minimum_again_after_the_existence_check(self) -> None:
         ok, why = self._hash_worker_minimum_order(MODULE.read_text(encoding="utf-8"))
@@ -7260,6 +7265,21 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         read = text.index("while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) {", line_end)
         mutant = text[:text.index("\n", start) + 1] + text[line_end + 1:read] + "$n0 = $fs.Read($buf, 0, $buf.Length)\n" + check + text[read:]
         self.assertTrue(self._hash_worker_minimum_order(text)[0])
+        ok, why = self._hash_worker_minimum_order(mutant)
+        self.assertFalse(ok, why)
+
+    def test_r13_a6_a_post_open_check_placed_before_the_hash_setup_is_refused(self) -> None:
+        # adversary-2a5e10d2.json A6, its shape: the post-open minimum check sits before the SHA256 setup and the 1 MiB allocation (2a5e10d2's order), so 20 ms of setup can
+        # start the first read under the 2 s floor. The ordering rule must refuse that order. RED on 2a5e10d2: its own module text passed the rule.
+        text = MODULE.read_text(encoding="utf-8")
+        self.assertTrue(self._hash_worker_minimum_order(text)[0])
+        start = text.index("# r10 adversary A1: the open can take the time too (an SMB open), so the minimum is checked once more with the file open, before the hash starts")
+        block_start = text.rindex("\n", 0, start) + 1
+        block_end = text.index("\n", text.index("'NOTIME:'", start)) + 1
+        block = text[block_start:block_end]
+        sha = text.rindex("\n", 0, text.index("$sha = [Security.Cryptography.SHA256]::Create()", block_start - 2000)) + 1
+        self.assertLess(sha, block_start)
+        mutant = text[:sha] + block + text[sha:block_start] + text[block_end:]
         ok, why = self._hash_worker_minimum_order(mutant)
         self.assertFalse(ok, why)
 

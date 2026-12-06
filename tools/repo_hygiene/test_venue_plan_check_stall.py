@@ -1143,6 +1143,96 @@ class PlanCheckStallTests(unittest.TestCase):
                     bad.append(("exit wait granted time its target had spent", phase, p, sec, t0))
         self.assertEqual(bad, [], out)
 
+    # ---- r13 (adversary-2a5e10d2.json A1-A6, pass 23 on 2a5e10d2, all introduced and major), RED on 2a5e10d2 ----
+
+    # the child's clock is the waiter's: $req.startTs is the launch tick, so a fake child can place each line at an instant of the waiter's own timeline
+    AT = "$f = [double][Diagnostics.Stopwatch]::Frequency; function At([double]$s) { [long]$req.startTs + [long]($s * $f) }; function Till([long]$x) { while ([Diagnostics.Stopwatch]::GetTimestamp() -le $x) { [Threading.Thread]::Sleep(5) } }; "
+
+    def test_r13_a1_a_line_delivered_past_its_interval_never_survives_a_stall_judged_before_its_halt(self) -> None:
+        # A1, scaled (stall 1.5 s, end 30 s; times from the launch): READY and FILE stamped t0 = 2 s, a MISSING stamped t0 + 1 tick and delivered at t0 + 1.8 s (past the
+        # interval's end at t0 + 1.5 s), its 'HALT late t0 d' written at 5 s. The waiter is away until 4.4 s: it reads the MISSING, then judges the stall on its own read
+        # while the HALT is still pending. The stall keeps only the lines stamped at or before t0. RED on 2a5e10d2: the late MISSING entered the typed lines and the stall
+        # was judged from its replacement stamp (BUILD_ARTIFACT_MISSING, not SHARE_UNREACHABLE).
+        child = (self.AT + "$t0 = At 2.0; Till $t0; Say READY '' $t0; Say FILE 'packageZip z.zip' $t0; $d = $t0 + [long]($req.stallTicks * 1.2); Till $d; "
+                 "Say LINE MISSING:packageZip:z.zip ($t0 + 1); Till (At 5.0); Say HALT ('late ' + $t0 + ' ' + $d); [Threading.Thread]::Sleep(20000)")
+        out = self.direct(child, 1.5, "30", 30, seams="$script:VenueTestPreWaitDelayMs = 4400", tail=self.STALL_TAIL)
+        self.assertIn("STALLED=True ON=[packageZip z.zip] PARTIAL=[] ERR=", out, out)
+
+    def test_r13_a1_a_timely_line_read_late_by_a_slow_waiter_keeps_its_typed_refusal(self) -> None:
+        # A1's contrast (the r7 p12 A3 rule): the same slow waiter and a MISSING delivered in time, then a real stall with no HALT: the MISSING stays.
+        child = (self.AT + "$t0 = At 2.0; Till $t0; Say READY '' $t0; Say FILE 'packageZip z.zip' $t0; Say LINE MISSING:packageZip:z.zip ($t0 + 1); [Threading.Thread]::Sleep(20000)")
+        out = self.direct(child, 1.5, "30", 30, seams="$script:VenueTestPreWaitDelayMs = 4400", tail=self.STALL_TAIL)
+        self.assertIn("STALLED=True ON=[packageZip z.zip] PARTIAL=[MISSING:packageZip:z.zip] ERR=", out, out)
+
+    def test_r13_a1_a_healthy_hash_read_late_by_a_slow_waiter_still_answers(self) -> None:
+        # A1's contrast: the same slow waiter (away until 6 s) and a child that answers at once and exits 0: the rollback touches only refusals, so it answers.
+        child = "Say READY; Say FILE 'packageZip z.zip'; Say READ 4099; Say READ 0; Say END 0; exit 0"
+        out = self.direct(child, 1.5, "30", 30, seams="$script:VenueTestPreWaitDelayMs = 6000", tail="'ANSWERED=' + $r.answered + ' ERR=' + $r.error")
+        self.assertIn("ANSWERED=True ERR=", out, out)
+
+    def test_r13_a2_a_fail_whose_halt_comes_just_past_the_end_is_the_earlier_stall_with_its_timely_lines(self) -> None:
+        # A2, scaled (stall 1 s, end 6 s; times from the launch): a ZIP MISSING and the DLL's FILE stamped t0 = 2 s, FAIL stamped t0 + 1 tick and delivered at t0 + 1.5 s
+        # (past the DLL's interval, which ended at t0 + 1 s, before the end), its HALT written 0.1 s past the end. The waiter is away until 4.5 s, so it SAW that interval
+        # expire and reads the HALT past the end: the DLL stall, with the ZIP MISSING. RED on 2a5e10d2: the follow-up stopped at the end before the HALT, so the FAIL's
+        # generic refusal dropped both the typed ZIP refusal and the DLL stall.
+        child = (self.AT + "$t0 = At 2.0; Till $t0; Say READY '' $t0; Say FILE 'packageZip z.zip' $t0; Say LINE MISSING:packageZip:z.zip $t0; Say FILE 'dll d.dll' $t0; "
+                 "$d = $t0 + [long]($req.stallTicks * 1.5); Till $d; Say FAIL 'sharing violation' ($t0 + 1); Till ([long]$req.endTs + [long](0.1 * $f)); "
+                 "Say HALT ('late ' + $t0 + ' ' + $d); exit 1")
+        out = self.direct(child, 1, "$clock.Elapsed.TotalSeconds + 6.0", 30, seams="$script:VenueTestPreWaitDelayMs = 4500", tail=self.STALL_TAIL)
+        self.assertIn("STALLED=True ON=[dll d.dll] PARTIAL=[MISSING:packageZip:z.zip] ERR=", out, out)
+
+    def test_r13_a3_an_exit_seen_past_its_5_s_target_does_not_answer(self) -> None:
+        # A3, scaled: END 0 at once, the exit target 300 ms (VenueTestExitLeftMs), the child exits 0 about 400 ms after END, and the exit wait's first grant is dispatched
+        # 1.5 s late ('exit'): the exit it returns was seen past the target. RED on 2a5e10d2: only the hash end was checked, so it answered.
+        out = self.direct("Say READY; Say END 0; [Threading.Thread]::Sleep(400); exit 0", 30, "30", 30,
+                          seams="$script:VenueTestExitLeftMs = 300; $script:VenueTestPreDispatchTag = 'exit'; $script:VenueTestPreDispatchDelayMs = 1500",
+                          tail="'ANSWERED=' + $r.answered + ' ERR=' + $r.error")
+        self.assertIn("ANSWERED=False ERR=", out, out)
+        # its contrast: the same child, no late dispatch, a 5 s target: answered
+        out = self.direct("Say READY; Say END 0; [Threading.Thread]::Sleep(400); exit 0", 30, "30", 30, tail="'ANSWERED=' + $r.answered + ' ERR=' + $r.error")
+        self.assertIn("ANSWERED=True ERR=", out, out)
+
+    def test_r13_a3_timing_sweep_the_exit_answers_only_when_seen_inside_its_target(self) -> None:
+        # TIMING_SWEEP (A3): the exit target T = 300 ms (VenueTestExitLeftMs); the exit wait's first grant dispatched P late ('exit'), P = 0 .. 900 ms in 150 ms steps;
+        # the child exits D after END, D = 0 (fast) or 600 ms (slow). An exit can be SEEN only at or after P, so: P past T + 150 ms never answers; D = 600 ms never
+        # answers (its exit is past T whatever P is); P = 0 with D = 0 answers. RED on 2a5e10d2: every P with D = 0 answered (only the hash end was checked).
+        pauses = [0, 150, 300, 450, 600, 750, 900]
+        kids = {0: self.fake("Say READY; Say END 0; exit 0"), 600: self.fake("Say READY; Say END 0; [Threading.Thread]::Sleep(600); exit 0")}
+        cases = ", ".join(f"@({d}, {q(k)})" for d, k in kids.items())
+        body = (
+            "$items = @(@{ label = 'packageZip'; name = 'example-pkg.zip'; path = 'unused'; sha = 'unused' })\n"
+            f"foreach ($case in @({cases})) {{ foreach ($p in @({', '.join(str(p) for p in pauses)})) {{\n"
+            "  & (Get-Module VenueChain) { param($f, $ms) $script:VenueTestArtifactHashChildPath = $f; $script:VenueTestExitLeftMs = 300; $script:VenueTestPreDispatchTag = 'exit'\n"
+            "    $script:VenueTestPreDispatchDelayMs = $ms } $case[1] $p\n"
+            "  $clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "  $r = & (Get-Module VenueChain) { param($c, $i) Invoke-VenueArtifactHashChild -Items $i -Clock $c -EndSec 30 -StallSec 30 -TimeoutSec 30 } $clock $items\n"
+            "  'XSWEEP ' + $case[0] + ' ' + $p + ' ' + $r.answered\n"
+            "} }")
+        out = self.run_ps(body)
+        rows = re.findall(r"^XSWEEP (\d+) (\d+) (True|False)$", out, re.M)
+        self.assertEqual(len(rows), 2 * len(pauses), out)
+        bad = []
+        for d, p, answered in rows:
+            d, p, answered = int(d), int(p), answered == "True"
+            if answered and (p > 450 - 1 or d == 600):
+                bad.append(("answered with the exit seen past its target", d, p))
+            if d == 0 and p == 0 and not answered:
+                bad.append(("a fast exit inside its target did not answer", d, p))
+        self.assertEqual(bad, [], out)
+
+    def test_r13_a4_a5_every_cleanup_target_is_one_tick_and_every_grant_is_sized_at_its_dispatch(self) -> None:
+        # A4 (DualVenueRunner.psm1 native failure cleanup): the exit wait ran one grant of a remainder read before its dispatch; A5 (the waiter's fallback kill): the target
+        # was projected from a counter read and a LATER elapsed read, so a pause between them moved it earlier. Both are now one target tick with bounded grants.
+        # RED on 2a5e10d2: WaitForExit([int][Math]::Ceiling($cleanupLeftMs)) and the $kc.Elapsed projection were both there.
+        runner = (MODULE.parent / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        self.assertNotIn("WaitForExit([int][Math]::Ceiling($cleanupLeftMs))", runner)
+        self.assertIn("$cleanupEndTs = $failedTs + [long][Math]::Floor(5.0 * [System.Diagnostics.Stopwatch]::Frequency)", runner)
+        self.assertIn("$grantMs = [int][Math]::Ceiling([Math]::Min($cleanupLeftMs, 50.0))", runner)
+        chain = MODULE.read_text(encoding="utf-8")
+        self.assertNotIn("$kc.Elapsed", chain)
+        self.assertIn("$killEndTs = $kcTs + [long][Math]::Floor(5.0 * $freq)", chain)
+        self.assertIn("if ([Diagnostics.Stopwatch]::GetTimestamp() -gt $killEndTs) { $ok = $false }", chain)
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()
