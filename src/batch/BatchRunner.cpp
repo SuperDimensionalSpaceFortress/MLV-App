@@ -9,6 +9,7 @@
 #include "ReceiptLoader.h"
 #include "ReceiptApplier.h"
 #include "ReceiptGradeApplier.h"
+#include "DebayerAdvisorClip.h"
 #include "WorkerThreadCount.h"
 #include "BatchRenderStageTiming.h"
 
@@ -689,7 +690,8 @@ int BatchRunner::exportRenderedVideoFile(
     const QString &mlvPath,
     ReceiptSettings *receipt,
     const BatchRenderedVideoJobPlan &preflightPlan,
-    const BatchRenderedVideoRenderSettings &renderSettings)
+    const BatchRenderedVideoRenderSettings &renderSettings,
+    debayeradvisor::Verdict *adviceOut)
 {
     QElapsedTimer clipTimer;
     clipTimer.start();
@@ -794,6 +796,26 @@ int BatchRunner::exportRenderedVideoFile(
         BatchLogger::out(QStringLiteral("[BATCH] RENDER_LOOK applied=true exposure=%1 contrast=%2\n")
             .arg( QString::number( receipt->exposure() ), QString::number( receipt->contrast() ) ));
     }
+
+    /* DEBAYER-ADVISOR-1: recommend a debayer from the clip's own RAW frames (first, middle and last of the cut), in the
+     * state the receipt and Look Assist left. It reads RAW frames only (getMlvRawFrameUint16Uncached: no cache, no
+     * processing state), so the export is unchanged unless --debayer-advisor-apply is given AND the verdict is a
+     * medium/high-confidence mismatch; then the receipt's debayer is replaced before the shared debayer switch below.
+     * Any exception is status=error and the job continues unchanged. */
+    debayeradvisor::Verdict verdict;
+    try
+    {
+        verdict = adviseClipDebayer( mlvObject, receipt->debayer(), cutIn, cutOut, BatchContext::debayerAdvisorApply() );
+    }
+    catch( ... )
+    {
+        verdict = debayerAdvisorErrorVerdict( receipt->debayer(), BatchContext::debayerAdvisorApply() );
+    }
+    if( debayeradvisor::debayerAdvisorShouldApply( verdict, BatchContext::debayerAdvisorApply() ) )
+        receipt->setDebayer( verdict.recommended );
+    BatchLogger::out(QStringLiteral("[BATCH] DEBAYER_ADVISOR %1 %2\n")
+        .arg( baseName, debayeradvisor::debayerAdvisorLogFields( verdict ) ));
+    if( adviceOut ) *adviceOut = verdict;
 
     /* A Ctrl+C during the analysis is the typed cancellation before the plan is checked or the
      * encoder spawned; every exit from here to the frame loop checks the flag first (r2 B3). */
@@ -1373,6 +1395,7 @@ void BatchRunner::addBatchOptionShapes(QCommandLineParser *parser)
     parser->addOption(QCommandLineOption(QStringLiteral("cdng-codec"), none, v));
     parser->addOption(QCommandLineOption(QStringLiteral("job"), none, v));
     parser->addOption(QCommandLineOption(QStringLiteral("progress-json"), none));
+    parser->addOption(QCommandLineOption(QStringLiteral("debayer-advisor-apply"), none));
 }
 
 bool BatchRunner::progressJsonRequested(const QStringList &args)
@@ -1765,6 +1788,10 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         int failed = 0;
         int lastFailureExit = 0;
         int singleClipExit = 0;
+        int advisorAnalysed = 0;
+        int advisorMismatched = 0;
+        int advisorApplied = 0;
+        int advisorNotAnalysed = 0;
         /* INAPP-BATCH-SPLIT-B-RUNNER-1 (r8b A2): in a folder, a job or under --progress-json every clip ends with a
          * DONE or FAIL record, so a progress consumer never keeps the credit of a clip that published nothing. The
          * plain single-clip CLI keeps master's log and exit codes: no FAIL line, and a preflight refusal exits 2. */
@@ -1800,6 +1827,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             }
 
             BatchRenderedVideoJobPlan basePlan;
+            debayeradvisor::Verdict advice;
             if( clipExit == 0 )
             {
                 basePlan = batchRenderedVideoJobPlanFromRequest(
@@ -1852,8 +1880,19 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                                  ffmpegBinaryPlan.resolvedExecutable ));
 
                 clipExit = BatchRunner::exportRenderedVideoFile(
-                    mlvPath, &clipReceipt, basePlan, renderSettings );
+                    mlvPath, &clipReceipt, basePlan, renderSettings, &advice );
             }
+            /* DEBAYER-ADVISOR-1: a clip that never reached the advice keeps the default verdict (not ok) */
+            if( advice.status == debayeradvisor::Status::Ok )
+            {
+                advisorAnalysed++;
+                if( advice.mismatch ) advisorMismatched++;
+            }
+            else
+            {
+                advisorNotAnalysed++;
+            }
+            if( advice.applied ) advisorApplied++;
 
             /* r8b A2: a clip that failed anywhere (job setup, preflight, export) ends with FAIL, the clip set first */
             if( clipExit != 0 && reportEachClip )
@@ -1878,6 +1917,10 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         }
 
         const double totalElapsedRendered = totalTimer.elapsed() / 1000.0;
+        BatchLogger::out(QStringLiteral("[BATCH] DEBAYER_ADVISOR_SUMMARY analysed=%1 mismatched=%2 applied=%3 not_analysed=%4 rules=%5\n")
+                   .arg( QString::number( advisorAnalysed ), QString::number( advisorMismatched ),
+                         QString::number( advisorApplied ), QString::number( advisorNotAnalysed ),
+                         debayerAdvisorShippedRulesId() ));
         BatchLogger::out(QStringLiteral("[BATCH] COMPLETE files=%1 succeeded=%2 failed=%3 total_elapsed=%4\n")
                    .arg( QString::number( clipCount ), QString::number( succeeded ),
                          QString::number( failed ), QString::number( totalElapsedRendered, 'f', 1 ) ));
