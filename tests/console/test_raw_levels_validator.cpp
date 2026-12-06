@@ -1616,3 +1616,125 @@ TEST(RawLevelsValidator, R8P7A5_AnUnreadablePayloadNeverReusesTheStamp)
     std::printf( "[R8P7A5] unreadable second calls=%d\n", h.calls );
     ASSERT_TRUE( h.calls > 0 );
 }
+
+// ---- r10: sol r9 key blockers 2, 4 (batch reader) and 7 ------------------------------------------------------------
+
+// sol r9 blocker 2: a material patch at the TOP code (16383 on a 14-bit clip) in one sampled frame disproves a lower
+// edge, as the same patch one code lower already does. 64 photosites (16 per Bayer site, far above 1e-4 of a site) at
+// the top code in frame 1. On 2c0434e8 every brighter-sample check stopped at bins - 2, so the patch was invisible and
+// the white was "corrected" from 16383 to the 6000 scene peak.
+TEST(RawLevelsValidator, R10S2_APatchAtTheTopCodeDisprovesALowerEdge)
+{
+    for( const int patchCode : { 16382, 16383 } )
+    {
+        Harness h;
+        h.scene = fieldScene();
+        const rawlevels::FrameReader base = h.reader();
+        const rawlevels::FrameReader reader = [base, patchCode]( uint32_t frame, uint16_t *buf ) -> bool
+        {
+            if( !base( frame, buf ) ) return false;
+            if( frame == 1 )
+                for( int k = 0; k < 64; ++k ) buf[static_cast<size_t>( 10 + k / 8 ) * kW + 20 + k % 8] = static_cast<uint16_t>( patchCode );
+            return true;
+        };
+        const rawlevels::Verdict v = rawlevels::validate( input( 2048, 16383, true ), reader, fakeClock() );
+        std::printf( "[R10S2] patch=%d white=%s apply=%d reason=%s\n", patchCode,
+                     v.white == Decision::Corrected ? "corrected" : v.white == Decision::Agrees ? "agrees" : "abstain",
+                     v.whiteToApply, v.whiteReason.toLatin1().constData() );
+        ASSERT_TRUE( v.white != Decision::Corrected );
+        ASSERT_EQ( 16383, v.whiteToApply );
+    }
+    // control: without the patch the same scene IS corrected to its edge, so the rows above are not vacuous
+    Harness h;
+    h.scene = fieldScene();
+    const rawlevels::Verdict control = rawlevels::validate( input( 2048, 16383, true ), h.reader(), fakeClock() );
+    ASSERT_TRUE( control.white == Decision::Corrected );
+    ASSERT_TRUE( control.whiteToApply >= 5990 && control.whiteToApply <= 6000 );
+}
+
+// sol r9 blocker 7: the clip key's payload digest covers every byte the decoder reads. An uncompressed 8x8 14-bit frame
+// unpacks 112 packed bytes from its offset even when the index says 96, so a change in bytes 96..111 changes what is
+// measured. On 2c0434e8 the digest hashed the 96 indexed bytes only and the key did not change.
+TEST(RawLevelsValidator, R10S7_TheDigestCoversTheBytesTheDecoderReads)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString mainFile = dir.filePath( QStringLiteral( "take.Mxx" ) );
+    QByteArray bytes = QByteArray( 32, 'h' ) + QByteArray( 5 * 112, 'a' );
+    ASSERT_TRUE( writeBytes( mainFile, bytes ) );
+    QByteArray path = mainFile.toLocal8Bit();
+    std::vector<frame_index_t> index( 5, frame_index_t{} );
+    for( uint32_t i = 0; i < 5; ++i )
+    {
+        index[i].frame_type = 1;
+        index[i].frame_number = i;
+        index[i].frame_size = 96;
+        index[i].frame_offset = 32 + 112ull * i;
+    }
+    Clip clip( 2048, 16383 );
+    clip.video.MLVI.videoClass = 1; // uncompressed
+    clip.video.RAWI.xRes = 8;
+    clip.video.RAWI.yRes = 8;
+    clip.video.path = path.data();
+    clip.video.filenum = 1;
+    clip.video.video_index = index.data();
+    const QString before = rawlevels::clipKey( &clip.video );
+    bytes[32 + 100] = 'z'; // inside frame 0's packed extent, past its indexed 96 bytes
+    ASSERT_TRUE( writeBytes( mainFile, bytes ) );
+    const QString after = rawlevels::clipKey( &clip.video );
+    std::printf( "[R10S7] key changed=%d unreadable=%d\n", after != before ? 1 : 0, after.endsWith( QStringLiteral( "|h!" ) ) ? 1 : 0 );
+    ASSERT_TRUE( !before.endsWith( QStringLiteral( "|h!" ) ) );
+    ASSERT_TRUE( after != before );
+}
+
+namespace
+{
+QString writeReceiptWith( const QTemporaryDir &dir, const QString &leaf, const QByteArray &inner )
+{
+    QFile base( repo_file_path( QStringLiteral( "receipts/FastProxy.marxml" ) ) );
+    if( !base.open( QIODevice::ReadOnly ) ) return QString();
+    QByteArray text = base.readAll();
+    text.replace( "</receipt>", inner + "\n</receipt>" );
+    const QString path = dir.filePath( leaf );
+    return writeBytes( path, text ) ? path : QString();
+}
+}
+
+// sol r9 blocker 4 (batch reader; f89f0590 A14): an element written directly after a RAW level element (no whitespace
+// between them) is read, and a RAW level that is not a number refuses the receipt instead of becoming 0. On 2c0434e8 the
+// loader's readNext() after </rawWhite> stepped onto <rawLevelsSource> and the loop's own readNext() skipped it, so the
+// pin was lost; and "oops" loaded as white 0.
+TEST(RawLevelsValidator, R10S4_TheBatchReaderKeepsAdjacentElementsAndRefusesNonNumericLevels)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    QString error;
+    const QString adjacent = writeReceiptWith( dir, QStringLiteral( "adjacent.marxml" ),
+                                               "<rawWhite>16200</rawWhite><rawLevelsSource>3</rawLevelsSource>" );
+    ASSERT_TRUE( !adjacent.isEmpty() );
+    ReceiptSettings read;
+    ASSERT_TRUE( ReceiptLoader::loadFromFile( adjacent, &read, &error ) );
+    std::printf( "[R10S4] adjacent white=%d source=%d\n", read.rawWhite(), read.rawLevelsSource() );
+    ASSERT_EQ( 16200, read.rawWhite() );
+    ASSERT_EQ( 3, read.rawLevelsSource() );
+    // sibling: a chain of three adjacent provenance elements, then an ordinary element
+    const QString chain = writeReceiptWith( dir, QStringLiteral( "chain.marxml" ),
+        "<rawLevelsHeaderBlack>2174</rawLevelsHeaderBlack><rawLevelsHeaderWhite>16200</rawLevelsHeaderWhite>"
+        "<rawLevelsMeasuredWhite>5998</rawLevelsMeasuredWhite><rawBlack>20480</rawBlack>" );
+    ReceiptSettings chained;
+    ASSERT_TRUE( ReceiptLoader::loadFromFile( chain, &chained, &error ) );
+    ASSERT_EQ( 2174, chained.rawLevelsHeaderBlack() );
+    ASSERT_EQ( 16200, chained.rawLevelsHeaderWhite() );
+    ASSERT_EQ( 5998, chained.rawLevelsMeasuredWhite() );
+    ASSERT_EQ( 20480, chained.rawBlack() );
+    for( const QByteArray &bad : { QByteArray( "<rawWhite>oops</rawWhite>" ), QByteArray( "<rawBlack>20x</rawBlack>" ),
+                                   QByteArray( "<rawWhite></rawWhite>" ) } )
+    {
+        const QString path = writeReceiptWith( dir, QStringLiteral( "bad.marxml" ), bad );
+        ReceiptSettings refused;
+        error.clear();
+        const bool ok = ReceiptLoader::loadFromFile( path, &refused, &error );
+        std::printf( "[R10S4] %s ok=%d error=%s\n", bad.constData(), ok ? 1 : 0, error.toLatin1().constData() );
+        ASSERT_FALSE( ok );
+    }
+}

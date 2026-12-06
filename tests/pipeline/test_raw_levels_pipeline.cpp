@@ -163,6 +163,32 @@ TEST(RawLevelsPipeline, P3_DefaultReaderIsTheUncachedUnpackNotLlrawproc)
     mlvResetRawUint16DecodeCountsForTesting( 0 );
 }
 
+/* RAW-LEVELS-AUTO-DETECT-1 r10 (sol r9 blocker 7): an uncompressed frame whose indexed payload is shorter than its
+ * geometry is not a measured sample. The decoder reads the geometry's packed size from the frame offset, so a short
+ * extent would unpack the next block's bytes as pixels. The fixture is LJ92, so the row views it as a 16x16 uncompressed
+ * 14-bit clip (448 packed bytes) whose frame 0 is indexed at 100 bytes: plenty of file bytes follow, so the decoder
+ * itself succeeds. On 2c0434e8 the default reader returned true for that frame. */
+TEST(RawLevelsPipeline, R10S7_AShortUncompressedExtentIsNotAMeasuredSample)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    mlvObject_t *video = fixture.video();
+    video->MLVI.videoClass &= ~MLV_VIDEO_CLASS_FLAG_LJ92;
+    video->RAWI.xRes = 16;
+    video->RAWI.yRes = 16;
+    ASSERT_TRUE( video->video_index[0].frame_size >= 448u ); // control: the whole extent is readable as indexed
+    std::vector<uint16_t> buf( 16 * 16 + 64, 0 );
+    const bool whole = rawlevels::defaultReader( video )( 0, buf.data() );
+    const uint32_t realSize = video->video_index[0].frame_size;
+    video->video_index[0].frame_size = 100;
+    const bool shortExtent = rawlevels::defaultReader( video )( 0, buf.data() );
+    video->video_index[0].frame_size = realSize;
+    std::printf( "[raw-levels] R10S7 whole=%d short=%d\n", whole ? 1 : 0, shortExtent ? 1 : 0 );
+    ASSERT_TRUE( whole );
+    ASSERT_FALSE( shortExtent );
+}
+
 TEST(RawLevelsPipeline, P4_GuiAndBatchResolveIdentically)
 {
     ReceiptSettings viaBatch;
