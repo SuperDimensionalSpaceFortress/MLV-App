@@ -626,7 +626,7 @@ TEST(PlaybackSlipHistogram, PresentSetupStartupAndSteadySplitSumsToTheTotal)
     h.reset( 0, kNativeFps );
     h.notePresentSetup( framedSetup( 400.0, 0 ) );     // first: allocation, apart
     h.notePresentSetup( framedSetup( 9.0, 1 ) );       // sample 1: startup
-    h.notePresentSetup( framedSetup( 50.403, 2 ) );    // sample 2: startup (the 7291db15 shape)
+    h.notePresentSetup( framedSetup( 50.403, 2 ) );    // sample 2: startup. SYNTHETIC frame 2: receipt 7291db15 recorded no setup frame
     h.notePresentSetup( framedSetup( 8.0, 3 ) );       // sample 3: startup
     h.notePresentSetup( framedSetup( 30.0, 4 ) );      // sample 4: startup (the last one)
     h.notePresentSetup( framedSetup( 6.0, 5 ) );       // sample 5: steady
@@ -645,6 +645,51 @@ TEST(PlaybackSlipHistogram, PresentSetupStartupAndSteadySplitSumsToTheTotal)
     ASSERT_NEAR( 10.914, s.presentSetupMaxSteadyMs, 1e-12 );
     ASSERT_TRUE( s.presentSetupMaxSteadyPart == SetupPart::BlurDrain );
     ASSERT_EQ( 6, s.presentSetupMaxSteadyFrame );
+}
+
+// r11 (sol r10 B2): receipt 7291db15 (build 858a33ee) recorded present_setup_max_ms=50.403 (blur_upload) but NO
+// present_setup_max_frame: that build predates the key. Its max_interval_frame=1 is the frame of the longest
+// PRESENTATION INTERVAL (89.558 ms), not of the setup. So the historical setup's frame is UNKNOWN. Replayed as the
+// receipt saw it (no measured frame), the sample reports frame -1 and counts steady, never startup. The frame-2 case
+// in PresentSetupStartupAndSteadySplitSumsToTheTotal is SYNTHETIC, and no comment may assign the historical setup a frame.
+TEST(PlaybackSlipHistogram, TheHistoricalBlurUploadSetupHasNoRecordedFrame)
+{
+    using playback_slip::SetupPart;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( framedSetup( 400.0, 0 ) );     // first: allocation, apart
+    h.notePresentSetup( framedSetup( 50.403, -1 ) );   // the 7291db15 setup, as recorded: no frame
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+    ASSERT_EQ( -1, s.presentSetupMaxFrame );           // emitted as present_setup_max_frame=-1: unknown
+    ASSERT_TRUE( s.presentSetupMaxPart == SetupPart::BlurUpload );
+
+    const auto read = []( const char *path ) -> QString
+    {
+        QFile file( repo_file_path( QString::fromLatin1( path ) ) );
+        if( !file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+        return QTextStream( &file ).readAll();
+    };
+    // The header's evidence comment, joined across its " * " continuation lines: no sentence that names the 50.403 ms
+    // setup may also name a frame number ("frame 1", "frame=2", "f1" counts too), and it says the frame is unknown.
+    QString header = read( "platform/qt/PlaybackSlipHistogram.h" );
+    ASSERT_FALSE( header.isEmpty() );
+    header.replace( QRegularExpression( QStringLiteral( "\\n\\s*\\*\\s*" ) ), QStringLiteral( " " ) );
+    header.replace( QRegularExpression( QStringLiteral( "\\n\\s*//\\s*" ) ), QStringLiteral( " " ) );
+    static const QRegularExpression claim( QStringLiteral(
+        "50\\.403(?:(?!\\.\\s|\\.$|\\*/).)*?(?:\\bframe\\W{0,3}\\d|\\bf\\d\\b)" ) );
+    const QRegularExpressionMatch bad = claim.match( header );
+    ASSERT_EQ( std::string(), bad.hasMatch() ? bad.captured( 0 ).toStdString() : std::string() );
+    ASSERT_TRUE( header.contains( QStringLiteral( "setup frame unknown" ) ) );
+    // The split test's 50.403 ms row marks its frame as synthetic.
+    const QString self = read( "tests/console/test_playback_slip_histogram.cpp" );
+    ASSERT_FALSE( self.isEmpty() );
+    const int row = static_cast<int>( self.indexOf( QStringLiteral( "h.notePresentSetup( framedSetup( 50.403, 2 ) );" ) ) );
+    ASSERT_TRUE( row > 0 );
+    const QString rowLine = self.mid( row, self.indexOf( QLatin1Char( '\n' ), row ) - row );
+    ASSERT_TRUE( rowLine.contains( QStringLiteral( "SYNTHETIC" ) ) );
 }
 
 TEST(PlaybackSlipHistogram, ASteadyStallIsCountedSteadyWithItsFrame)
@@ -2756,7 +2801,8 @@ struct SetupTimingScan
 };
 
 // A whole-object write is "<name> =" (not "==") where <name> is setupTiming or m_lastPresentSetupTiming, reached directly,
-// through "*", or through a member chain ("viewport->m_lastPresentSetupTiming", "a.b->setupTiming"). A field write
+// through "*", or through a member chain ("viewport->m_lastPresentSetupTiming", "a.b->setupTiming"), with or without
+// parentheses around the lvalue ("(setupTiming) = {};", r11 sol r10 H1). A field write
 // ("setupTiming.texture_allocated = true;", "setupTiming->lut_ms = ...") is not one. The binding itself is excluded.
 // A function ends at its first column-0 "}" (the presenter files' function style).
 SetupTimingScan scanSetupTimingWrites( const QString &file )
@@ -2766,7 +2812,8 @@ SetupTimingScan scanSetupTimingWrites( const QString &file )
     static const QRegularExpression binding( QStringLiteral(
         "GpuPresentSetupTiming\\s*&\\s*setupTiming\\s*=\\s*m_lastPresentSetupTiming\\s*;" ) );
     static const QRegularExpression write( QStringLiteral(
-        "(?<![\\w&])(?:\\*\\s*)?(?:\\w+\\s*(?:->|\\.)\\s*)*(?:m_lastPresentSetupTiming|setupTiming)\\s*=(?!=)" ) );
+        "(?<![\\w&])(?:\\(\\s*)*(?:\\*\\s*)?(?:\\w+\\s*(?:->|\\.)\\s*)*(?:m_lastPresentSetupTiming|setupTiming)"
+        "(?:\\s*\\))*\\s*=(?!=)" ) );
     static const QRegularExpression bulk( QStringLiteral(
         "\\b(?:memset|memcpy|memmove|swap|exchange)\\s*\\([^;]*\\b(?:m_lastPresentSetupTiming|setupTiming)\\b" ) );
     std::vector<int> bindingEnds;
@@ -2822,6 +2869,13 @@ TEST(PlaybackSlipHistogram, TheSetupTimingWriteScanSeesEveryWholeObjectWriteForm
         "    m_lastPresentSetupTiming = GpuPresentSetupTiming();\n",
         "    this->m_lastPresentSetupTiming = {};\n",
         "    if ( x ) { y(); setupTiming = fresh; }\n",
+        // r11 (sol r10 H1): a parenthesized lvalue is the same write
+        "    (setupTiming) = {};\n",
+        "    ( setupTiming ) = GpuPresentSetupTiming();\n",
+        "    (m_lastPresentSetupTiming) = {};\n",
+        "    (this->m_lastPresentSetupTiming) = {};\n",
+        "    (*viewport->m_lastPresentSetupTiming) = {};\n",
+        "    ((setupTiming)) = {};\n",
     };
     for( const char *form : forms )
     {

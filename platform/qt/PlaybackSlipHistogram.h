@@ -177,9 +177,11 @@ struct PresentSetupSample
 
 /*! PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: setup samples 1..kPresentSetupStartupSamples after the excluded first one
  *  are STARTUP (play-start cost); later ones are STEADY. Evidence: in receipts 7291db15 and 08c74a5e (Bachelor CUDA
- *  windowed s2) the AMaZE clock was still ramping through f1/f2 (f0 90.8 ms, f1 73.5 ms at about 209 MHz), and the
- *  only setup over 50 ms (50.403 ms blur_upload) and the only interval over 100 ms (104.126 ms) sat on frame 1.
- *  A sample is startup only when its display frame was MEASURED (displayFrame >= 0): an unknown frame is always
+ *  windowed s2) the AMaZE clock was still ramping through f1/f2 (f0 90.8 ms, f1 73.5 ms at about 209 MHz). In
+ *  08c74a5e the only interval over 100 ms (104.126 ms) sat on its max_interval_frame=1. In 7291db15 the only setup
+ *  over 50 ms (50.403 ms blur_upload) has no recorded frame, so its setup frame unknown is the honest reading: build
+ *  858a33ee predates present_setup_max_frame, and that receipt's max_interval_frame=1 belongs to its longest
+ *  presentation interval (89.558 ms), not to the setup (r11, sol r10 B2). A sample is startup only when its display frame was MEASURED (displayFrame >= 0): an unknown frame is always
  *  steady, so a missing frame can never hide a stall. The window counts MEASURED setups (presentSetupMeasured) over
  *  the whole session: the first measured one is the allocation (the one the legacy counters exclude when it comes
  *  first), the next kPresentSetupStartupSamples are startup. A present refused before its setup reports all-zero
