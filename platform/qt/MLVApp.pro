@@ -387,6 +387,8 @@ HEADERS += MainWindow.h \
            AutomationSettings.h \
            HubHostPlaybackGuard.h \
            PlaybackFrameRange.h \
+           BadFramePlaybackPolicy.h \
+           BadFrameTickStrip.h \
            OutputDirIdentity.h \
            PlaybackFpsMeterPolicy.h \
            Debayered16ReconReusePolicy.h \

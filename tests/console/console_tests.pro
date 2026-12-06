@@ -32,6 +32,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_main.cpp \
     $$REPO_ROOT/tests/console/test_clip_golden.cpp \
     $$REPO_ROOT/tests/console/test_cache_behavior.cpp \
+    $$REPO_ROOT/tests/console/test_corrupt_frame_resilience.cpp \
     $$REPO_ROOT/tests/console/test_avx_golden.cpp \
     $$REPO_ROOT/tests/console/test_worker_thread_count.cpp \
     $$REPO_ROOT/tests/console/test_env_flags.cpp \

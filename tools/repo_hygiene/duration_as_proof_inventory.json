@@ -592,6 +592,56 @@
       ]
     },
     {
+      "path": "src/mlv/video_mlv.c",
+      "anchor": "if ( ctx -> period_us <= 0.0 ) return 0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 resilient walk, mlv_vidf_continues_recording(): period_us is the clip's NOMINAL frame period from MLVI sourceFpsNom/Denom (file metadata, not a measured time). A clip with no frame rate gives 0, and then the timestamp-continuity rule is simply not applied (the candidate block needs its chain check instead). Never a measured duration and never proof that a stage ran.",
+      "lines": [
+        3391
+      ]
+    },
+    {
+      "path": "tests/console/test_corrupt_frame_resilience.cpp",
+      "anchor": "expiresAtMs = timeoutMs > 0 ? nowMs + timeoutMs : - 1 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r5 (luna A1) test-only FakeStatusBar::show(): models QStatusBar::showMessage(text, timeoutMs) on the test's own fake millisecond clock. timeoutMs is a hand-chosen notice length (0 = stays until replaced, Qt's own rule), nowMs is the sweep's frame time (t += 40), and -1 is the 'never expires' sentinel. No timer is read; a sentinel select on synthetic input, never a stage run-proof.",
+      "lines": [
+        642
+      ]
+    },
+    {
+      "path": "tests/console/test_corrupt_frame_resilience.cpp",
+      "anchor": "if ( expiresAtMs >= 0 && nowMs >= expiresAtMs ) clear ( ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r5 (luna A1) test-only FakeStatusBar::tick(): the fake bar's timed notice expires once the sweep's fake clock (nowMs, a multiple of 40 set by the loop) reaches its expiry; -1 means it never expires. No timer is read and nothing here can tell ran from not-run; it is the simulated expiry the sweep drives.",
+      "lines": [
+        647
+      ]
+    },
+    {
+      "path": "tests/console/test_corrupt_frame_resilience.cpp",
+      "anchor": "const bool noticeDue = noticeMs == 0 || t < noticeMs ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r5 (luna A1) R5_A1_ForeignNoticeOutlivesTheIndicatorAcrossASweep: the invariant's window. t is the sweep's own fake frame time (0..12000 step 40) and noticeMs a hand-chosen notice length (0 = stays). It selects the frames at which the foreign notice must still be on the fake bar; no timer is read.",
+      "lines": [
+        729
+      ]
+    },
+    {
+      "path": "tests/console/test_corrupt_frame_resilience.cpp",
+      "anchor": "if ( noticeMs > 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r5 (luna A1) R5_A1_ForeignNoticeOutlivesTheIndicatorAcrossASweep: noticeMs is a hand-chosen notice length from a fixed list; 0 means a notice that stays (expected show time stays the -1 sentinel), otherwise the expected show time is the first fake frame at or after max(noticeMs, detection time). No timer is read; a sentinel select on synthetic input.",
+      "lines": [
+        735
+      ]
+    },
+    {
       "path": "tests/console/test_clip_golden.cpp",
       "anchor": "if ( sample . value ( QStringLiteral ( \"raw_uint16_ms\" ) ) . toDouble ( ) > 0.0 ) {",
       "class": "run_proof",
