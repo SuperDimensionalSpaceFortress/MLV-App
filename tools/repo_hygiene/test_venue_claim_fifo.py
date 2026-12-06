@@ -61,7 +61,7 @@ class VenueClaimFifoTests(unittest.TestCase):
         cls.specs = []
         for name in ("fx-a", "fx-b", "fx-c"):
             p = cls.tmp / f"{name}.json"
-            p.write_text(json.dumps({"legId": name}), encoding="utf-8")
+            p.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": name, "backends": ["cuda", "cpu"], "scaleFactor": 1}), encoding="utf-8")   # a spec the leg accepts: the chain runs the leg's own spec predicate before CHAIN_START (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1)
             cls.specs.append(p)
 
     @classmethod
@@ -372,8 +372,8 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
         text = RUNNER.read_text(encoding="utf-8")
         self.assertEqual(text.count(old), 1, f"mutation anchor moved: {old}")
+        copy_with_siblings(RUNNER, d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
         (d / RUNNER.name).write_text(text.replace(old, new), encoding="utf-8")
-        copy_with_siblings(MODULE, d)
         return d / RUNNER.name
 
     def run_kept_head_scenario(self, runner: Path | None) -> tuple[list[str], list[str], list[str]]:

@@ -41,7 +41,7 @@
 #      criteria.supplementary block for the backend; ultra-magnus's own claim FREE and no live ticket (Get-VenueSupplementaryIdle, never a process scan); the build ALREADY staged in its
 #      cache (the chain stages and builds nothing); the venue's claim taken (one shot, never waited on) and, UNDER it before any work, still no live ticket (else YIELDED_TO_TICKET:
 #      released at once, so a waiter that queued meanwhile is served first); one quiet probe (-MaxWaitSec 0) QUIET or COOLDOWN_UNMET. Anything else is one typed
-#      `SUPPLEMENTARY_SKIPPED leg=<n> trigger=<t> reason=<R>` line (NO_SUPPLEMENTARY_CRITERIA, BACKEND_NOT_IN_SPEC, SPEC_UNREADABLE, CHAIN_STOPPED, DEADLINE_NEAR, UM_BUSY, YIELDED_TO_TICKET, UM_NOT_QUIET,
+#      `SUPPLEMENTARY_SKIPPED leg=<n> trigger=<t> reason=<R>` line (NO_SUPPLEMENTARY_CRITERIA, BACKEND_NOT_IN_SPEC, SPEC_UNREADABLE, SPEC_CHANGED_AFTER_PLAN, SPEC_READ_TIMEOUT, CHAIN_STOPPED, DEADLINE_NEAR, UM_BUSY, YIELDED_TO_TICKET, UM_NOT_QUIET,
 #      UM_SHARE_UNREACHABLE, UM_SHARE_UNKNOWN, UM_REMOTE_JOB_UNRESOLVED, BUILD_NOT_STAGED, SUPPLEMENTARY_ERROR) and the chain goes on. A run writes `LEG <n> SUPPLEMENTARY_RUN` then SUPPLEMENTARY_RAN | SUPPLEMENTARY_FAILED |
 #      SUPPLEMENTARY_TIMEOUT, each with `venue=ultra-magnus role=supplementary`, its own receipt (Invoke-VenueLeg) and leg-<n>-ultra-magnus-supplementary.out.txt. It is a bounded child
 #      (-SupplementaryMaxSec, 1800, and never past the chain deadline). A supplementary result lives ONLY in CHAIN_RESULT's `supplementary` list: it is never in `legs`, never in ran / failed /
@@ -68,7 +68,16 @@
 # VENUE-CHAIN-STREAK-DETAIL-NORMALISE-1: the leading reason token, else the text with every number replaced by #, so 'freeDiskGiB 42.4 < 50' and '41.9 < 50' are one fault),
 # or the first one carried an owner-only detail token; the rest are NOT_RUN VENUE_UNHEALTHY_STREAK. 8 replaces 0 or 7 (it stops the chain, 7 does not); codes 2-6 above are kept.
 # -UnhealthyStreakStop 0 switches off the COUNT rule only: the owner-only first-occurrence stop applies whatever N is.
-# -QuietScript / -LegScript / -ClaimDir / -NowUtc / -SupplementaryAgentShare / -TestSupplementaryCapSec (a bound under 60 s for the supplementary child) are seams for the offline tests (tools/repo_hygiene/test_venue_chain_runner.py); production passes none.
+# -QuietScript / -LegScript / -ClaimDir / -NowUtc / -SupplementaryAgentShare / -TestSupplementaryCapSec (a bound under 60 s for the supplementary child) / -TestSpecReadDelaySec (a spec read that
+# stalls) are seams for the offline tests (tools/repo_hygiene/test_venue_chain_runner.py); production passes none.
+# PLAN PREFLIGHT (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1; EVERY-FRAME-VISUAL-LEG-SPEC-1 r3 adversary A1/A5/A6/A8 and r1 A2). Before CHAIN_START, a probe or a claim, every planned spec
+# is judged by VenueLegSpecPreflight.psm1, the ONE preflight the lease batch calls too: its bytes are read with the bounded read (what is left before -DeadlineUtc less 2 s, under a
+# 120 s cap); the leg's own refusals (Get-VenueLegSpecRefusal: schema, backend, shape, visual-capture pair, scale, display, card, legId) are a usage refusal (exit 2, `CHAIN_USAGE
+# LEG_SPEC_INVALID|BAD_BACKEND ...`); a spec the chain's own outputs would write into (-ChainLog by identity, a runner-owned name in -RunDir) is `CHAIN_USAGE LEG_SPEC_IS_CHAIN_OUTPUT
+# ...`; a read that does not answer within its cap is `CHAIN_USAGE SPEC_READ_TIMEOUT ...`. A read cut short by -DeadlineUtc itself is NOT a usage refusal: the plan falls through to the
+# deadline guard (exit 3, `LEG <n> NOT_RUN DEADLINE reason=deadline-before-leg`, CHAIN_RESULT), as an expired deadline always did. Each plan entry keeps the sha256 and text of the
+# bytes judged for it; a supplementary offer judges eligibility from that text after a bounded re-read proves the path still holds those bytes (else one typed final
+# `SUPPLEMENTARY_SKIPPED ... reason=SPEC_CHANGED_AFTER_PLAN`), and never writes the entry's digest.
 [CmdletBinding(DefaultParameterSetName = 'Chain')]
 param(
     [ValidateSet('bachelor', 'ultra-magnus')][string]$Venue = 'bachelor',
@@ -99,6 +108,7 @@ param(
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(60, 14400)][int]$SupplementaryMaxSec = 1800,
     [Parameter(ParameterSetName = 'Chain')][string]$SupplementaryAgentShare = '',
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(0, 600)][int]$TestSupplementaryCapSec = 0,
+    [Parameter(ParameterSetName = 'Chain')][ValidateRange(0.0, 3600.0)][double]$TestSpecReadDelaySec = 0,
     [Parameter(ParameterSetName = 'Chain')][string]$ChainLog = '',
     [Parameter(ParameterSetName = 'Chain')][switch]$PreferQuietWindows,
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(0, 50)][int]$UnhealthyStreakStop = 3,
@@ -120,6 +130,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg-spec preflight shared with Invoke-VenueLeaseBatch.ps1 (bounded read, the leg's refusals, the output identity guard)
+Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
 # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r2: the bounded supplementary child's warm-up (Invoke-VenueBoundedProcess, below), as the lease batch runner does: the job type's background
 # compile starts here and DualVenueRunner.psm1 is held, so the child starts suspended in its job and its lease-end kill is proved by the job, long before the first leg
 [void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
@@ -180,12 +192,64 @@ if (-not $Purpose) { $Purpose = "Invoke-VenueChain $(Split-Path -Leaf $RunDir)" 
 
 function L([string]$Message) {
     $line = "$([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')) $Message"
-    Add-Content -LiteralPath $ChainLog -Value $line
+    # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (r1 adversary A2): -ChainLog is written only once the identity guard proved it is no leg spec ($chainLogSafe); stdout always gets the line
+    # r2 adversary A1 (r1 pass 3 A3): and every append goes through the identity-checked writer, so a -ChainLog name that became a link to a judged spec AFTER the guard is refused on
+    # the handle the append would use (the spec is untouched; the log stops, stdout goes on). Any other write failure throws, as the append always did.
+    if ($script:chainLogSafe) {
+        $w = Write-VenueChainOutput -Path $script:chainLogFs -Text ($line + [Environment]::NewLine) -Append -SpecKeys $script:chainSpecKeys
+        if ($w.state -ceq 'REFUSED') { $script:chainLogSafe = $false; Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT -ChainLog $($w.reason): the chain log is not written from here on" }
+        elseif ($w.state -cne 'WRITTEN') { throw "the chain log '$ChainLog' could not be written: $($w.reason)" }
+    }
     Write-Output $line
 }
+function Write-ChainFile([string]$Path, [string]$Text) {
+    # r2 adversary A1: a chain-owned output file (a probe's output, a leg transcript) written through the identity-checked writer (truncate and write). REFUSED (the name is a
+    # judged spec by now) leaves the spec untouched and is reported on stderr; any other failure throws, as the direct write did.
+    $w = Write-VenueChainOutput -Path $Path -Text $Text -SpecKeys $script:chainSpecKeys
+    if ($w.state -ceq 'REFUSED') { Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT $($w.reason): the output was not written"; return }
+    if ($w.state -cne 'WRITTEN') { throw "'$Path' could not be written: $($w.reason)" }
+}
+$chainSpecKeys = [string[]]::new(0)
+$chainLogFs = $ChainLog
 # DV-PLANNED-SPEC-HASH-BIND-R9-RESIDUE-1 r2 (adversary pass 2 A2): a diagnostic written from a catch is best-effort too: a stderr that cannot be written (closed or disposed by the
 # caller) never replaces the observed result, CHAIN_RESULT or the next leg.
 function Write-ChainDiag([string]$Text) { try { [Console]::Error.WriteLine($Text) } catch { } }
+
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (header, PLAN PREFLIGHT): the bounded read's cap, and $planDeadlineHit, set when -DeadlineUtc itself left no room for a read (or cut one short): the
+# plan then falls through to the deadline guard in the leg loop (exit 3), never to a usage refusal and never to a probe.
+$specReadCapSec = 120.0
+$planDeadlineHit = $false
+function Read-PlanSpec([string]$Path) {
+    # One bounded read of a planned spec (VenueLegSpecPreflight.psm1, the lease batch's read). state OK (bytes) | FAILED (error) | TIMEOUT (no answer within the cap while the deadline
+    # was further off) | DEADLINE (the room before -DeadlineUtc, less 2 s, was the bound and it ran out)
+    # r1 adversary A8: the read is also handed -DeadlineUtc itself (no read starts, and no answer is taken, at or after it), and a timeout is classified by the room left NOW: only a
+    # read that used its whole cap while the deadline is still more than the reserve away is the typed SPEC_READ_TIMEOUT; any other is the deadline's (the fall-through).
+    # r6 (adversary pass 8 A6): STICKY. Once the deadline has cut one planning read short, no later entry is read or judged (a wall clock stepped back would otherwise hand the next
+    # read a fresh allowance and a usage refusal could pre-empt the recorded deadline): every later entry is the deadline's too, and the plan falls through to exit 3.
+    if ($script:planDeadlineHit) { return [pscustomobject]@{ state = 'DEADLINE'; bytes = $null; error = $null; bound = 0.0; identity = '' } }
+    $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $specReadCapSec
+    $capBound = ($bound -ge $specReadCapSec)
+    $planRead = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline
+    if ($planRead.state -ceq 'TIMEOUT') {
+        $roomNow = ($deadline - [DateTime]::UtcNow).TotalSeconds
+        return [pscustomobject]@{ state = $(if ($capBound -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }); bytes = $null; error = $null; bound = $bound; identity = '' }
+    }
+    # r3 adversary (adversary-95105816.json A1): the identity of the handle the bytes were read through goes back with them; dropped here, every plan entry kept an empty
+    # specIdentity and only the census identity was protected (a spec replaced between this read and the census left the judged file writable through -ChainLog)
+    [pscustomobject]@{ state = $planRead.state; bytes = $planRead.bytes; error = $planRead.error; bound = $bound; identity = [string]$planRead.identity }
+}
+function Get-PlanSpecText([byte[]]$Bytes) {
+    # decoded BOM-detected, as File.ReadAllText does (the text the legId and the planned leg type are read from)
+    try { $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$Bytes), [Text.Encoding]::UTF8, $true); try { $rdr.ReadToEnd() } finally { $rdr.Dispose() } } catch { '' }
+}
+function Assert-PlanSpecRunnable([string]$Path, [byte[]]$Bytes, [string]$SpecText, [string]$LegBackend, [string]$PlannedSha) {
+    # EFVLS r3 A8 / r1 A2: the refusals Invoke-VenueLeg throws before it generates or submits anything, judged on THESE bytes by the predicate the lease batch calls
+    # (Get-VenueLegSpecRefusal), so a spec the leg refuses costs no probe, claim or queue place. The strict legType read is this plan's own (Get-VenuePlannedLegType).
+    $strictType = Get-VenuePlannedLegType -SpecText $SpecText   # the planning read's own strict type (the same text), never a re-read at classification
+    $rf = try { Get-VenueLegSpecRefusal -Bytes $Bytes -Path $Path -Backend $LegBackend -PlannedLegType $strictType }
+    catch { [pscustomobject]@{ code = 'LEG_SPEC_INVALID'; message = "'$Path' cannot be run: the leg spec cannot be judged ($($_.Exception.Message -replace '\s+', ' '))" } }
+    if ($rf.code) { Stop-Usage "$($rf.code) $($rf.message)$(if ($PlannedSha) { " (planned_sha256=$PlannedSha)" }); no probe or claim is taken on it" }
+}
 
 # The planned legs: name, spec path, backend ('' = whatever the spec lists, as Invoke-VenueLeg does with no -Backend).
 $plan = [System.Collections.Generic.List[object]]::new()
@@ -200,8 +264,21 @@ if ($LegSet) {
     # below is bound to it with -ExpectSpecSha256, so bytes swapped in after planning (a committed visual twin's) are refused by the leg, never run in the planned speed slot
     foreach ($e in $sp.plan) {
         $ePlanned = $(if ($null -ne $e.PSObject.Properties['plannedLegType']) { $e.PSObject.Properties['plannedLegType'].Value } else { $null })
+        # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8, r1 A2, as the lease batch's -LegSet route): one bounded read of the entry's path; its bytes must be the ones the planner
+        # judged (SPEC_CHANGED_AFTER_PREFLIGHT otherwise), and they must pass the leg's own refusals before any probe or claim. Their text is kept for the supplementary offer (A5).
+        $eRead = Read-PlanSpec ([string]$e.specPath)
+        if ($eRead.state -ceq 'TIMEOUT') { Stop-Usage "SPEC_READ_TIMEOUT '$($e.specPath)' cannot be run: the leg spec could not be read within $([Math]::Round($eRead.bound, 1)) s (planned_sha256=$($e.specSha256)); no probe or claim is taken on it" }
+        if ($eRead.state -ceq 'FAILED') { Stop-Usage "LEG_SPEC_UNREADABLE '$($e.specPath)' could not be read after the leg-set planner judged it ($($eRead.error -replace '\s+', ' ')) (planned_sha256=$($e.specSha256))" }
+        $eText = ''
+        if ($eRead.state -ceq 'OK') {
+            $eSha = Get-VenueLegSpecSha256 -Bytes ([byte[]]$eRead.bytes)
+            if ($eSha -cne [string]$e.specSha256) { Stop-Usage "SPEC_CHANGED_AFTER_PREFLIGHT '$($e.specPath)' cannot be run: the leg spec read as sha256 $eSha after the leg-set planner judged sha256 $($e.specSha256) (planned_sha256=$($e.specSha256)); no probe or claim is taken on bytes the planner did not judge" }
+            $eText = Get-PlanSpecText ([byte[]]$eRead.bytes)
+            Assert-PlanSpecRunnable ([string]$e.specPath) ([byte[]]$eRead.bytes) $eText ([string]$e.backend) ([string]$e.specSha256)
+        } else { $planDeadlineHit = $true }
         $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f $e.seq, $e.legId, $e.backend); spec = $e.specPath; backend = $e.backend; specSha256 = [string]$e.specSha256
-            plannedLegType = $(if ($ePlanned -is [string] -and ($ePlanned -ceq 'export' -or $ePlanned -ceq 'playback')) { $ePlanned } else { 'unknown' }) })
+            plannedLegType = $(if ($ePlanned -is [string] -and ($ePlanned -ceq 'export' -or $ePlanned -ceq 'playback')) { $ePlanned } else { 'unknown' }); specText = $eText
+            legId = [string]$e.legId; specIdentity = $(if ($eRead.state -ceq 'OK') { [string]$eRead.identity } else { '' }) })   # (r2 pass 2 A1 sheet names; A4 the judged identity)
     }
 } else {
     $seq = 0
@@ -214,15 +291,110 @@ if ($LegSet) {
         # an unread spec has no planned hash to bind the child to.
         # (r2, adversary A2: a direct assignment, so an empty file is a zero-length array; `$x = try { <empty array> }` enumerates it to $null and the hash then threw)
         # r6 (adversary-fa329743.json A4): the spec is read ONCE at planning; its legId and its planned leg type both come from that one decoded text (the same bytes the hash covers)
-        try { [byte[]]$specBytes = [IO.File]::ReadAllBytes($path) } catch { Stop-Usage "LEG_SPEC_UNREADABLE '$path' could not be read to plan it ($($_.Exception.Message -replace '\s+', ' '))" }
-        $specSha256 = ([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([byte[]]$specBytes)) -replace '-', '').ToLowerInvariant()
-        $specText = try { $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$specBytes), [Text.Encoding]::UTF8, $true); try { $rdr.ReadToEnd() } finally { $rdr.Dispose() } } catch { '' }
+        # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A1): that one read is the shared BOUNDED read, never a synchronous ReadAllBytes a stalled share could hold past -DeadlineUtc.
+        # No answer within the 120 s cap is the typed SPEC_READ_TIMEOUT; a read the deadline itself cut short leaves the entry unjudged and the plan falls through to the deadline guard.
+        $specRead = Read-PlanSpec $path
+        if ($specRead.state -ceq 'TIMEOUT') { Stop-Usage "SPEC_READ_TIMEOUT '$path' cannot be run: the leg spec could not be read within $([Math]::Round($specRead.bound, 1)) s; no probe or claim is taken on it" }
+        if ($specRead.state -ceq 'FAILED') { Stop-Usage "LEG_SPEC_UNREADABLE '$path' could not be read to plan it ($($specRead.error -replace '\s+', ' '))" }
+        $specJudged = ($specRead.state -ceq 'OK')
+        if (-not $specJudged) { $planDeadlineHit = $true }
+        $specBytes = [byte[]]::new(0)
+        if ($specJudged) { $specBytes = [byte[]]$specRead.bytes }
+        $specSha256 = $(if ($specJudged) { Get-VenueLegSpecSha256 -Bytes $specBytes } else { '' })
+        $specText = Get-PlanSpecText $specBytes
         $legId = try { [string](($specText | ConvertFrom-Json).legId) } catch { '' }
         if ($legId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$') { $legId = [IO.Path]::GetFileNameWithoutExtension($path) }
         $plannedType = Get-VenuePlannedLegType -SpecText $specText   # r6 (adversary-de8e3799.json A3): read at planning, before any leg runs
+        # EFVLS r3 A8 / r1 A2: the leg's own refusals on these bytes, before CHAIN_START, a probe or a claim
+        if ($specJudged) { Assert-PlanSpecRunnable $path $specBytes $specText $(if ($Backend) { $Backend } else { '' }) '' }
         for ($r = 1; $r -le $Repeats; $r++) {
-            $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f ($plan.Count + 1), $legId, $(if ($Backend) { $Backend } else { 'spec' })); spec = $path; backend = $(if ($Backend) { $Backend } else { '' }); specSha256 = $specSha256; plannedLegType = $plannedType })
+            $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f ($plan.Count + 1), $legId, $(if ($Backend) { $Backend } else { 'spec' })); spec = $path; backend = $(if ($Backend) { $Backend } else { '' }); specSha256 = $specSha256; plannedLegType = $plannedType; specText = $specText
+                legId = $legId; specIdentity = $(if ($specJudged) { [string]$specRead.identity } else { '' }) })   # (r2 pass 2 A1 sheet names; A4 the judged identity)
         }
+    }
+}
+
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A6): the chain's outputs must not be able to write into a judged spec. -ChainLog is appended to from CHAIN_START on, every probe's output
+# is redirected to <RunDir>\quiet-<name>-<phase>.out.txt, and so on: a spec that IS one of them (by name, by another spelling or by a hard link: the same file identity) is refused
+# here, before CHAIN_START, by the shared identity guard (Get-VenueChainOutputRefusal). Its reads are bounded like the spec read; the deadline cutting them short falls through to the
+# deadline guard, as above.
+# r1 adversary A1-A6/A8/A15: ONE bounded native pass compares the identity of every distinct spec (paths kept ordinally: two files of a case-sensitive folder are two specs) with
+# the identity of every EXISTING file the chain writes or deletes: -ChainLog (its file system path: a provider-qualified spelling is resolved first), this venue's claim file and
+# ultra-magnus's when a supplementary offer can claim it (a claim file the chain cannot parse is deleted as stale), the runner-owned names in -RunDir, everything under -RunDir\quiet
+# and the ticket folders. A link, junction, UNC or 8.3 spelling reaches the same identity; a location the pass cannot read is refused (fail closed). Until the pass proves -ChainLog
+# is not a spec, nothing is written to it ($chainLogSafe): a plan the deadline ended before the pass could run still prints its LEG and CHAIN_RESULT lines on stdout (exit 3).
+function Resolve-ChainOutputFsPath([string]$Name, [string]$PathText) {
+    # r7 (adversary c329548b A6): the FILE SYSTEM path of a chain output parameter, or a usage refusal. A provider-internal path (Env:TEMP is the bare text TEMP) was read by
+    # the census and the native append as a file in the PROCESS directory; the base handed the original spelling to Add-Content and never retargeted it. The one rule is
+    # VenueLegSpecPreflight.psm1 Resolve-VenueFileSystemPath (FileSystem provider, fully qualified), which the lease batch resolves -SheetCopyDir by too.
+    $fs = Resolve-VenueFileSystemPath -Path $PathText
+    if (-not $fs) { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT $Name '$PathText' is not a file system path (another provider's item, or a path that cannot be resolved); no probe or claim is taken" }
+    $fs
+}
+
+$chainLogSafe = $false
+if (-not $planDeadlineHit) {
+    $guardSpecs = [System.Collections.Generic.List[string]]::new()
+    $guardSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($pe in $plan) { if ($guardSeen.Add([string]$pe.spec)) { $guardSpecs.Add([string]$pe.spec) } }
+    $chainLogFs = Resolve-ChainOutputFsPath '-ChainLog' $ChainLog
+    # (r1 adversary pass 3 A5: the ticket folders are this invocation's outputs only in ticket mode; -NoTicket never touches them, as on base)
+    $claimFiles = @((Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir))
+    $ticketDirs = @($(if (-not [bool]$NoTicket) { Get-VenueTicketDir -Venue $Venue -ClaimDir $ClaimDir }))
+    # r2 adversary A3: ultra-magnus's claim file is an output only when a planned leg can be offered there (its planned text has the supplementary block for its backend), and its
+    # ticket folder never is (the supplementary path only READS ultra-magnus tickets; its claim request takes no ticket)
+    $suppPossible = ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary -and @($plan | Where-Object { -not (Get-VenueSupplementarySpecSkip -SpecPath ([string]$_.spec) -Backend ([string]$_.backend) -SpecText ([string]$_.specText)) }).Count -gt 0)
+    if ($suppPossible) { $claimFiles += Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir }
+    # r1 adversary pass 3 A8: -SheetCopyDir is an output too: the look leg copies its contact sheet there with -Force as sheet-<legId>-<venue>-<backend>-<flavor>.png
+    # r2 adversary pass 2 A1: each folder has its OWN names (a pattern never applies to another folder), and <RunDir>\chain.log is no output unless it IS -ChainLog (in -OutputFiles)
+    # r2 adversary pass 2 A2: the sheet folder's names are the look sheet AND the visual strip (strip-<legId>-...png) of THIS plan's legs; a directory at such a name counts with
+    # everything under it (the copy writes inside it)
+    $topDirs = @($RunDir); $topPatterns = @('^(gate\.log|quiet-.+\.out\.txt|leg-.+\.out\.txt)\z')
+    # r10 (adversary pass 13 A3): with no -SheetCopyDir the leg STILL copies its visual strip, with -Force, into <its receipt root>\..\sheets (Invoke-VenueLeg.ps1 $stripDir;
+    # the chain passes no -ReceiptRoot, so the leg's default under its main checkout), a folder the census never listed. That folder (VenueLegSpecPreflight.psm1
+    # Get-VenueLegDefaultStripDir, the leg's own rule) is listed now, for the strip names only: no look sheet is copied without -SheetCopyDir.
+    $stripOnly = -not $SheetCopyDir
+    $defaultStripDir = $(if ($stripOnly) { Get-VenueLegDefaultStripDir -LegScript $LegScript } else { '' })
+    if ($SheetCopyDir -or $defaultStripDir) {
+        $sheetFs = $(if ($SheetCopyDir) { Resolve-ChainOutputFsPath '-SheetCopyDir' $SheetCopyDir } else { $defaultStripDir })
+        # r7 (adversary pass 10 A3): Invoke-VenueLeg names the sheet and the strip by the spec's OWN legId ("$($spec.legId)"), which the plan name may have replaced (a legId the
+        # chain's name rule refuses, such as _fx, plans under the file name), so both ids are this plan's outputs. A legId that is not one plain leaf (a separator, a drive colon,
+        # '.' or '..') puts the copy outside this folder's listing, where no census can see it: that plan is refused.
+        $specLegIds = @($plan | ForEach-Object { $j = try { ([string]$_.specText) | ConvertFrom-Json } catch { $null }; if ($null -ne $j) { "$($j.legId)" } })
+        $badLeaf = @($specLegIds | Where-Object { $_ -match '[\\/:]' -or $_ -ceq '.' -or $_ -ceq '..' }) | Select-Object -First 1
+        if ($null -ne $badLeaf) { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT the leg spec's legId '$badLeaf' is not one plain file name, so its sheet or strip copy (sheet-<legId>-...png, strip-<legId>-...png) lands outside '$sheetFs' and cannot be told apart from a judged spec ($(@($plan | ForEach-Object { [IO.Path]::GetFileName([string]$_.spec) } | Sort-Object -Unique) -join ', ')); no probe or claim is taken" }
+        # r6 (adversary pass 8 A4): `<legId>-.+` let a LONGER id that starts with a planned one (m16-...-s1-teampart-t20 for m16-...-s1) match, refusing a plan whose sheets
+        # never take that name. The leaf is now the leg's exact layout: sheet-<legId>-<venue>-<backend>-<flavor>.png and strip-<legId>-[pre-<n>-]<venue>-<backend>-<commit8>-<stamp>.png
+        # (Invoke-VenueLeg.ps1), the venue being this chain's (or ultra-magnus when a supplementary leg is possible).
+        # r8 (adversary pass 12 A1): the backend was `[^-]+`, so a -Backend cpu run refused a spec linked from sheet-<legId>-<venue>-cuda-...png, a name its leg never writes. Each plan
+        # entry's ids (the plan's and the spec's own legId) now pair with THAT entry's backend as the leg resolves it (Invoke-VenueLeg.ps1: a blank -Backend is the spec's first listed
+        # backend). An entry whose backend cannot be read keeps `[^-]+` (fail closed: a refusal, never a missed output).
+        $venueAlt = (@($Venue) + $(if ($suppPossible) { @('ultra-magnus') } else { @() }) | ForEach-Object { [regex]::Escape([string]$_) }) -join '|'
+        $legAlts = @($plan | ForEach-Object {
+            $j = try { ([string]$_.specText) | ConvertFrom-Json } catch { $null }
+            $ids = @(@([string]$_.legId) + $(if ($null -ne $j) { @("$($j.legId)") } else { @() }) | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) } | Sort-Object -Unique)
+            $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$_.backend)) { [string]$_.backend } elseif ($null -ne $j) { [string]@($j.backends)[0] } else { '' })
+            if ($ids.Count -gt 0) { [pscustomobject]@{ ids = ($ids -join '|'); be = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) }) } }
+        })
+        $sheetAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:' + $venueAlt + ')-' + $_.be }) -join '|'
+        $stripAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $_.be }) -join '|'
+        if ($legAlts.Count -gt 0) {
+            $topDirs += $sheetFs
+            $topPatterns += $(if ($stripOnly) { '^strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14}\.png\z' } else { '^(?:sheet-(?:' + $sheetAlt + ')-.+|strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14})\.png\z' })
+        }
+    }
+    $gBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
+    $og = Get-VenueChainOutputRefusal -SpecPaths @($guardSpecs) -OutputFiles (@($chainLogFs) + $claimFiles) -OutputTopDirs $topDirs `
+        -OutputTopPatterns $topPatterns -OutputDeepDirs (@((Join-Path $RunDir 'quiet')) + $ticketDirs) -BoundSec $gBound -NotAfterUtc $deadline `
+        -JudgedKeys @($plan | ForEach-Object { [string]$_.specIdentity }) -JudgedPaths @($plan | ForEach-Object { [string]$_.spec })   # r4 pass 7 A4: compared in the pass
+    if ($og.state -ceq 'TIMEOUT') {
+        if ($gBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { $planDeadlineHit = $true }   # the deadline's: the fall-through (exit 3), -ChainLog untouched
+        else { Stop-Usage "SPEC_READ_TIMEOUT the leg specs cannot be told apart from the chain's outputs: $($og.reason); no probe or claim is taken" }
+    } elseif ($og.state -cne 'OK') { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT $($og.reason); no probe or claim is taken on it" }
+    else {
+        # (r2 adversary pass 2 A4: the identities the census saw AND the identities whose bytes were judged, so a spec renamed aside and back is protected either way)
+        $chainSpecKeys = [string[]]@(@($og.specKeys) + @($plan | ForEach-Object { [string]$_.specIdentity }) | Where-Object { $_ } | Sort-Object -Unique)
+        $chainLogSafe = $true
     }
 }
 
@@ -270,9 +442,36 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [str
     }
     $qArgs = @('-NoProfile', '-NonInteractive', '-File', $QuietScript, '-Venue', $pv, '-WorkDir', (Join-Path $RunDir 'quiet'), '-GateLog', (Join-Path $RunDir 'gate.log'),
         '-ThresholdPercent', [string]$ThresholdPercent, '-MaxWaitSec', [string]$MaxWaitSec, '-RecheckSec', [string]$RecheckSec, '-MaxAdmissionWaitSec', [string]$ProbeAdmissionWaitSec)
-    & $pwshExe @qArgs *> $out
-    $code = $LASTEXITCODE
-    $lines = @(if (Test-Path -LiteralPath $out) { Get-Content -LiteralPath $out })
+    # r2 adversary A1: the probe's output is captured here and written through the identity-checked writer, never redirected by name into a file that may by now be a spec's link
+    # r6 (Grok G4 A10, base parity): the base's `*> $out` opened (and truncated) the transcript BEFORE the child started, so a name that cannot be opened (a directory squatting on
+    # it, a denied ACL) stopped the chain before any probe ran. The transcript is opened the same way here, through the identity check, before the child: a failure throws now.
+    # r6 (adversary pass 8 A1): and the handle is HELD across the probe and the transcript written through it, as the base's redirect held it, so a reader that opens the file
+    # during the probe cannot fail a second open; a write that still fails is reported on stderr and never replaces the observed verdict.
+    $tx = Open-VenueChainOutput -Path $out -SpecKeys $script:chainSpecKeys
+    if ($tx.state -ceq 'REFUSED') { Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT $($tx.reason): the output was not written" }
+    elseif ($tx.state -cne 'OPEN') { throw "'$out' could not be written: $($tx.reason)" }
+    # r10 (adversary pass 13 A2): the probe appends to -GateLog BY NAME (Wait-VenueQuiet.ps1 Write-Gate), so a gate.log replaced by a link to a judged spec after the census took
+    # that append into the spec. The name is pinned across the probe (VenueLegSpecPreflight.psm1 Lock-VenueChainOutputName: created when absent, identity-checked against the
+    # judged specs, held without delete sharing, so it cannot be deleted, renamed or replaced while the probe runs). A name that is a spec, a link or a directory, or that cannot
+    # be pinned, is not handed to the probe: it runs with no gate log (its verdict is on stdout), and the reason goes to stderr.
+    $gateLog = Join-Path $RunDir 'gate.log'
+    $gatePin = Lock-VenueChainOutputName -Path $gateLog -SpecKeys $script:chainSpecKeys
+    if ($gatePin.state -ceq 'REFUSED' -or $gatePin.state -ceq 'FAILED') {
+        Write-ChainDiag "$(if ($gatePin.state -ceq 'REFUSED') { 'LEG_SPEC_IS_CHAIN_OUTPUT ' })gate log not handed to the probe ${Name}: $($gatePin.reason -replace '\s+', ' ')"
+        $gi = [Array]::IndexOf($qArgs, '-GateLog'); $qArgs = @($qArgs[0..($gi - 1)] + $qArgs[($gi + 2)..($qArgs.Count - 1)])
+    }
+    try {
+        $probeOut = @(& $pwshExe @qArgs 2>&1 | ForEach-Object { [string]$_ })
+        $code = $LASTEXITCODE
+        if ($tx.stream) {
+            $tw = Write-VenueChainOpenOutput -Stream $tx.stream -Text (($probeOut | ForEach-Object { $_ + [Environment]::NewLine }) -join '')
+            if ($tw.state -cne 'WRITTEN') { Write-ChainDiag "probe transcript write failed for ${Name}: $($tw.reason -replace '\s+', ' ')" }
+        }
+    } finally {
+        if ($tx.stream) { try { $tx.stream.Dispose() } catch { Write-ChainDiag "probe transcript close failed for ${Name}: $($_.Exception.Message -replace '\s+', ' ')" } }
+        if ($gatePin.pin) { $gatePin.pin.Dispose() }
+    }
+    $lines = @($probeOut | ForEach-Object { $_ -split "`r?`n" })
     $v = $lines | Where-Object { $_ -match '^(QUIET|COOLDOWN_UNMET) mean=' } | Select-Object -Last 1
     $u = $lines | Where-Object { $_ -like 'VENUE_QUIET_UNKNOWN *' } | Select-Object -Last 1
     $ff = $lines | Where-Object { $_ -match '^FOREIGN_FLOOR ' } | Select-Object -Last 1   # BACHELOR-VENUE-FOREIGN-FLOOR-FAST-FAIL-1 r3: the early-exit marker survives into the leg class
@@ -357,9 +556,12 @@ function Format-RemoteJobIds($Ids) { $v = @($Ids | ForEach-Object { if ($_) { $_
 
 function Write-SuppSkip([object]$Leg, [string]$Trigger, [string]$Reason, [string]$Detail, [bool]$Final) {
     Add-SuppResult $Leg $Trigger 'SKIPPED' @{ reason = $Reason; detail = $Detail }
-    L "SUPPLEMENTARY_SKIPPED leg=$($Leg.name) trigger=$Trigger reason=$Reason venue=$suppVenue role=supplementary$(if ($Detail) { " detail=$Detail" })"
+    # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (r1 adversary A10): the offer's state is settled BEFORE the log line, and the line is best effort, so a -ChainLog that cannot be written
+    # never adds a second (SUPPLEMENTARY_ERROR) row for the same offer nor escapes the wrapper
     $st = $suppState[$Leg.name]
     if ($Final) { $st.done = $true } else { $st.nextUtc = [DateTime]::UtcNow.AddSeconds($suppRetrySec) }
+    $skipLine = "SUPPLEMENTARY_SKIPPED leg=$($Leg.name) trigger=$Trigger reason=$Reason venue=$suppVenue role=supplementary$(if ($Detail) { " detail=$Detail" })"
+    try { L $skipLine } catch { Write-ChainDiag "$skipLine (chain log write failed: $($_.Exception.Message -replace '\s+', ' '))" }
 }
 
 function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
@@ -367,7 +569,11 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     if ($null -eq $st) { $st = @{ done = $false; nextUtc = [DateTime]::MinValue }; $suppState[$Leg.name] = $st }
     if ($st.done) { return }
     if ($Trigger -ceq 'held' -and [DateTime]::UtcNow -lt $st.nextUtc) { return }
-    $why = Get-VenueSupplementarySpecSkip -SpecPath $Leg.spec -Backend $Leg.backend
+    # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A5, A1): eligibility is judged from the PLANNED bytes (the text this entry was planned and shape-checked from), never from a
+    # second read whose bytes the child is not bound to; it reads no file, so it keeps its place in the order. After the stop and deadline checks, a bounded re-read (handed the
+    # deadline itself) proves the path still holds the planned bytes: bytes swapped after planning are one typed final skip, before ultra-magnus is claimed or probed (the child
+    # would refuse them anyway). A re-read the deadline cuts short is DEADLINE_NEAR and one that uses its 30 s is SPEC_READ_TIMEOUT (both retried); one that fails is SPEC_UNREADABLE.
+    $why = Get-VenueSupplementarySpecSkip -SpecPath $Leg.spec -Backend $Leg.backend -SpecText ([string]$Leg.specText)
     if ($why) { Write-SuppSkip $Leg $Trigger $why '' $true; return }
     if ($null -ne $stopReason) { Write-SuppSkip $Leg $Trigger 'CHAIN_STOPPED' "stopReason=$stopReason" $true; return }
     $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
@@ -390,6 +596,22 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     if ($built.state -ceq 'NOT_STAGED') { Write-SuppSkip $Leg $Trigger 'BUILD_NOT_STAGED' "no staged build manifest for $($SourceCommit.Substring(0, 12)) at $($built.path); the chain stages and builds nothing" $true; return }
     # LEASE-BATCH-PLAN-ARTIFACT-PREFLIGHT-1: a staged manifest whose cached exe/dll/zip is absent or differs from its digest would fail in the leg job after the claim and the probe
     if ($built.artifactProblem) { $ap = $built.artifactProblem -split ' ', 2; Write-SuppSkip $Leg $Trigger $ap[0] "$($ap[1])" $true; return }
+    # r2 adversary A5: the bounded re-read and its digest compare are the LAST step before the claim (after the idle, share, remote-job and staged-build reads), so bytes swapped
+    # while those ran are still one typed SPEC_CHANGED_AFTER_PLAN skip before ultra-magnus is claimed or probed
+    $sBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
+    $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline
+    # (r1 adversary pass 3 A6: the bound that ran out names the timeout -- the full 30 s cap is SPEC_READ_TIMEOUT whatever room is left, a deadline-limited bound is DEADLINE_NEAR)
+    if ($sRead.state -ceq 'TIMEOUT') {
+        $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
+        if ($sBound -lt 30.0) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (the leg spec's re-read)" $false; return }
+        Write-SuppSkip $Leg $Trigger 'SPEC_READ_TIMEOUT' 'the leg spec did not answer a bounded 30 s re-read' $false; return
+    }
+    if ($sRead.state -cne 'OK') { Write-SuppSkip $Leg $Trigger 'SPEC_UNREADABLE' "$($sRead.error -replace '\s+', ' ')" $true; return }
+    $sNowSha = Get-VenueLegSpecSha256 -Bytes ([byte[]]$sRead.bytes)
+    if ($sNowSha -cne [string]$Leg.specSha256) { Write-SuppSkip $Leg $Trigger 'SPEC_CHANGED_AFTER_PLAN' "planned_sha256=$($Leg.specSha256) read_sha256=$sNowSha" $true; return }
+    # (r1 adversary pass 3 A7: the re-read spent part of the room; the launch room is judged again, and the claim's lifetime below uses this fresh value, never the one before the read)
+    $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
+    if ($remainSec -lt 60) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (after the leg spec's re-read)" $false; return }
     $req = Request-VenueClaim -Venue $suppVenue -RunDir $RunDir -Purpose "$Purpose supplementary leg $($Leg.name)" -TtlSec ([Math]::Max(60, [Math]::Min($SupplementaryMaxSec, $remainSec) + $suppProbeStaleSec)) -ClaimDir $ClaimDir
     foreach ($b in $req.broken) { L "CLAIM_STALE_BROKEN venue=$suppVenue reason=$($b.reason) ownerPid=$($b.claim.ownerPid) runDir=$($b.claim.runDir) expiresUtc=$($b.claim.expiresUtc)" }
     if (-not $req.granted) { Write-SuppSkip $Leg $Trigger 'UM_BUSY' "claim state=$($req.state)" $false; return }
@@ -425,7 +647,7 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
         }
         # DV-PLANNED-SPEC-HASH-BIND-R9-R2-RESIDUE-1 (adversary pass 2 A1): the transcript copy is best-effort (as the primary leg's is): a write that fails (a directory squatting on the path) must not pre-empt
         # the typed refusal read from the child's stdout below, nor turn a timeout/failure into SUPPLEMENTARY_ERROR; the armed remote-job guard above and the receipt/refusal reads do not depend on it
-        try { [IO.File]::WriteAllText($sOut, $sr.stdout + $(if ($sr.stderr) { "`n--- stderr ---`n$($sr.stderr)" } else { '' })) } catch { Write-ChainDiag "supplementary transcript write failed for $($Leg.name): $($_.Exception.Message -replace '\s+', ' ')" }
+        try { Write-ChainFile $sOut ($sr.stdout + $(if ($sr.stderr) { "`n--- stderr ---`n$($sr.stderr)" } else { '' })) } catch { Write-ChainDiag "supplementary transcript write failed for $($Leg.name): $($_.Exception.Message -replace '\s+', ' ')" }
         $sLines = @($sr.stdout -split "`r?`n")
         $so = $sLines | Where-Object { $_ -match '^DVE_OUTCOME=(\S+)' } | Select-Object -Last 1
         $sOutcome = $(if ($so -and $so -match '^DVE_OUTCOME=(\S+)') { $Matches[1] } else { 'NONE' })
@@ -487,7 +709,8 @@ foreach ($leg in $plan) {
     $legPreFF = $false; $legPreFFLine = ''; $legReFF = $false; $legReFFLine = ''   # r4: a FOREIGN_FLOOR on ANY probe of this leg sticks across GATE_BUSY retries of the same leg, never into the next
     $legWaitStart = [DateTime]::UtcNow   # the supplementary 'held' clock: how long this leg has waited in any gate
     while (-not $ran) {
-        if ([DateTime]::UtcNow -ge $deadline) { $stopReason = 'DEADLINE'; $exitCode = 3; Add-Result $leg 'NOT_RUN' @{ verdict = 'DEADLINE'; reason = 'deadline-before-leg' }; L "LEG $($leg.name) NOT_RUN DEADLINE reason=deadline-before-leg"; break }
+        # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: $planDeadlineHit = the deadline left the plan preflight no room; that plan ends here, before any probe, exactly as an expired deadline does)
+        if ($planDeadlineHit -or [DateTime]::UtcNow -ge $deadline) { $stopReason = 'DEADLINE'; $exitCode = 3; Add-Result $leg 'NOT_RUN' @{ verdict = 'DEADLINE'; reason = 'deadline-before-leg' }; L "LEG $($leg.name) NOT_RUN DEADLINE reason=deadline-before-leg"; break }
         # (a0) held more than -SupplementaryHeldSec in a gate: offer the same leg on ultra-magnus (header item 6); the Bachelor path below is unchanged
         if ($suppEnabled -and ([DateTime]::UtcNow - $legWaitStart).TotalSeconds -ge $SupplementaryHeldSec) { Invoke-Supplementary $leg 'held' }
         # (a) a better quiet window, waited for WITHOUT the claim
@@ -596,7 +819,7 @@ foreach ($leg in $plan) {
             $legLines = @($legCaptured | ForEach-Object { [string]$_ })
             $legStdoutLines = @($legCaptured | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { [string]$_ })
             # (r2, adversary pass 1 A2: the operator's copy is written best-effort; a write failure never costs the refusal, exit 7, CHAIN_RESULT or the next leg)
-            try { $legLines | Out-File -LiteralPath $out } catch { Write-ChainDiag "leg transcript write failed for $($leg.name): $($_.Exception.Message -replace '\s+', ' ')" }
+            try { Write-ChainFile $out (($legLines | ForEach-Object { $_ + [Environment]::NewLine }) -join '') } catch { Write-ChainDiag "leg transcript write failed for $($leg.name): $($_.Exception.Message -replace '\s+', ' ')" }
             # (r2, adversary pass 1 A1: outcome, receipt and detail are the child's STDOUT records too; a DVE_ line on its stderr is no result of the leg)
             $o = $legStdoutLines | Where-Object { $_ -match '^DVE_OUTCOME=(\S+)' } | Select-Object -Last 1
             $outcome = $(if ($o -and $o -match '^DVE_OUTCOME=(\S+)') { $Matches[1] } else { 'NONE' })
@@ -690,7 +913,11 @@ $summary = [ordered]@{
 }
 if ($streakStop) { $summary['unhealthyStop'] = $streakStop }
 $resultLine = 'CHAIN_RESULT=' + ($summary | ConvertTo-Json -Compress -Depth 6)
-Add-Content -LiteralPath $ChainLog -Value $resultLine
+if ($chainLogSafe) {   # (r1 adversary A2: never into a -ChainLog the identity guard did not clear; r2 adversary A1: and only through the identity-checked writer)
+    $w = Write-VenueChainOutput -Path $chainLogFs -Text ($resultLine + [Environment]::NewLine) -Append -SpecKeys $chainSpecKeys
+    if ($w.state -ceq 'REFUSED') { Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT -ChainLog $($w.reason): CHAIN_RESULT goes to stdout only" }
+    elseif ($w.state -cne 'WRITTEN') { throw "the chain log '$ChainLog' could not be written: $($w.reason)" }
+}
 Write-Output $resultLine
 Complete-VenueProcess -ExitCode $exitCode   # a share read abandoned at its timeout would otherwise keep this process alive until it ends
 exit $exitCode
