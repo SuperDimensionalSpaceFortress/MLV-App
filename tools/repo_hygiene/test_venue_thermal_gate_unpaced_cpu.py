@@ -527,7 +527,8 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         self.assertLess(gap, 10, f"the poll sleep ran past the run deadline: {gap} s between {lines[at[0]][:60]} and {lines[at[0] + 1][:60]}")
         src = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
         poll = src[src.index('L "THERMAL_WAIT leg='):src.index("                    continue\n                }\n                # item 11")]
-        self.assertLess(poll.index("$deadline - [DateTime]::UtcNow"), poll.index("Start-Sleep"), "the poll sleep is cut to what is left before -DeadlineUtc")
+        # (CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1: the poll sleep is Wait-ThermalSleep, which is Start-Sleep in the shipped runner; only a test mirror swaps it)
+        self.assertLess(poll.index("$deadline - [DateTime]::UtcNow"), poll.index("Wait-ThermalSleep"), "the poll sleep is cut to what is left before -DeadlineUtc")
         busy = src[src.index("$busySleep = [int][Math]::Max(1,"):src.index("Start-Sleep -Seconds $busySleep")]
         self.assertIn("$deadline - [DateTime]::UtcNow", busy, "so is the busy-retry sleep of a thermal wait")
 
