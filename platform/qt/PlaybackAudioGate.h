@@ -17,7 +17,9 @@
 #include <QtGlobal>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 
 class PlaybackAudioGate : public QIODevice
@@ -72,12 +74,21 @@ public:
         m_primeLeft = primeZeroBytes > 0 ? primeZeroBytes - primeZeroBytes % m_bytesPerFrame : 0;
     }
 
-    /*! Serve the content from \a byteOffset (rounded down to a frame, clamped to the content) and let the sink pull. */
-    void openAt( qint64 byteOffset )
+    /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (adversary pass r13 A1 on 662f165c): the play session's generation (SessionStamp), read on
+     *  the sink's pull thread. An open gate serves its content only while that generation is still the one it was opened under:
+     *  once a stop has published a newer one, the gate serves nothing (and reports nothing available), so a handover that passed
+     *  its session check before the stop and opened after it (a worker descheduled between the two) plays no fresh PCM. */
+    void setFence( const std::atomic<std::uint64_t> *generation ) { m_fence = generation; }
+    bool fenced() const { return m_open && m_fence && m_fence->load() != m_openGeneration; }
+
+    /*! Serve the content from \a byteOffset (rounded down to a frame, clamped to the content) and let the sink pull. r13: \a
+     *  generation is the session the opening sync was checked against (the fence above). */
+    void openAt( qint64 byteOffset, std::uint64_t generation = 0 )
     {
         m_primeLeft = 0;
         m_pos = clampToContent( byteOffset );
         m_openedAt = m_pos;
+        m_openGeneration = generation;
         m_open = true;
         emit readyRead();
     }
@@ -91,7 +102,7 @@ public:
 
     qint64 bytesAvailable() const override
     {
-        const qint64 own = m_open ? m_content.size() - m_pos : m_primeLeft;
+        const qint64 own = m_open ? ( fenced() ? 0 : m_content.size() - m_pos ) : m_primeLeft;   // r13: a fenced gate offers nothing
         return ( own > 0 ? own : 0 ) + QIODevice::bytesAvailable();
     }
 
@@ -108,6 +119,7 @@ protected:
             m_served += zeros;
             return zeros;
         }
+        if( fenced() ) return 0;   // r13 (pass r13 A1): opened under a session a stop has since ended: no fresh PCM
         const qint64 n = std::min( maxSize, static_cast<qint64>( m_content.size() ) - m_pos );
         if( n <= 0 ) return 0;
         std::memcpy( data, m_content.constData() + m_pos, static_cast<size_t>( n ) );
@@ -134,6 +146,8 @@ private:
     qint64 m_openedAt = 0;
     qint64 m_primeLeft = 0;
     qint64 m_served = 0;
+    const std::atomic<std::uint64_t> *m_fence = nullptr;   // r13: the session generation (none: never fenced)
+    std::uint64_t m_openGeneration = 0;
 };
 
 #endif // PLAYBACKAUDIOGATE_H

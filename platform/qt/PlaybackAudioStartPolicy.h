@@ -578,6 +578,9 @@ class SessionStamp
 {
 public:
     std::uint64_t current() const { return m_generation.load(); }
+    /*! r13 (adversary pass r13 A1 on 662f165c): the generation itself, for the PCM gate's fence (PlaybackAudioGate::setFence): an
+     *  open made under a generation a stop has since replaced serves nothing, whenever the open landed. */
+    const std::atomic<std::uint64_t> *generationSource() const { return &m_generation; }
     /*! r4 fix iteration 1 (adversary pass 10 A5 on 652ebb4e): the stop is published first (every runIfCurrent that checks after
      *  this sees it), then a handover already past its check is waited for at most kInvalidateWaitMs: Pause on the GUI thread
      *  never blocks on a descheduled audio worker. A handover that outlasts the wait finishes on the audio thread, where the

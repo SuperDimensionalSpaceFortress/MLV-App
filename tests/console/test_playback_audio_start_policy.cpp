@@ -957,10 +957,20 @@ TEST(PlaybackAudioStartSession, R13B2_StopFencesTheSyncSessionBeforeTheSmokeBarr
     const QString toggled = bodyBetween(mw, QStringLiteral("void MainWindow::on_actionPlay_toggled(bool checked)"), QStringLiteral("\n}\n"));
     ASSERT_FALSE(toggled.isEmpty());
     const int stopBlock = toggled.indexOf(QStringLiteral("if( !checked )\n    {"));
-    const int fenceAt = toggled.indexOf(QStringLiteral("if( m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();"), stopBlock);
+    // r13 fix iteration 1 (adversary pass r13 A1 on 662f165c): the fence is the toggle's FIRST statement (no GUI work between Play
+    // turning off and it), and Stop and the clip end fence again before they uncheck Play
+    const int fenceAt = toggled.indexOf(QStringLiteral("if( !checked && m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();"));
+    const int firstWorkAt = toggled.indexOf(QStringLiteral("invalidatePlaybackPrepForDisplayChange("));
     const int barrierAt = toggled.indexOf(QStringLiteral("finishPlaybackSmokeTelemetry( \"play-stop\" );"), stopBlock);
     ASSERT_TRUE(stopBlock >= 0 && barrierAt > stopBlock);
-    const bool fenceFirst = fenceAt > stopBlock && fenceAt < barrierAt;
+    const bool fenceFirst = fenceAt >= 0 && fenceAt < firstWorkAt && fenceAt < barrierAt;
+    const QString stopAction = bodyBetween(mw, QStringLiteral("void MainWindow::on_actionStop_triggered()"), QStringLiteral("\n}\n"));
+    const int stopFence = stopAction.indexOf(QStringLiteral("if( m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();"));
+    ASSERT_TRUE(stopFence > 0 && stopFence < stopAction.indexOf(QStringLiteral("ui->actionPlay->setChecked( false );")));
+    const int clipEndAt = mw.indexOf(QStringLiteral("//Stop on last frame of clip"));
+    const int clipEndFence = mw.indexOf(QStringLiteral("m_pAudioPlayback->invalidateSyncSession();"), clipEndAt);
+    ASSERT_TRUE(clipEndAt > 0 && clipEndFence > clipEndAt
+                && clipEndFence < mw.indexOf(QStringLiteral("ui->actionPlay->setChecked( false );"), clipEndAt));
 
     using playback_audio_start::SessionStamp;
     using playback_audio_start::SyncFinishGate;
@@ -1030,6 +1040,13 @@ TEST(PlaybackAudioStartSession, R13B2_StopFencesTheSyncSessionBeforeTheSmokeBarr
     ASSERT_TRUE(stop.contains(QStringLiteral("m_session.invalidate();")));
     const QString header = sourceFile("platform/qt/AudioPlayback.h");
     ASSERT_TRUE(header.contains(QStringLiteral("void invalidateSyncSession( void ) { m_session.invalidate(); }")));
+    // r13 fix iteration 1 (pass r13 A1, second schedule): a retry past its check when the fence lands opens a FENCED gate. The held
+    // sink's gate is fenced on the session generation, and the commit arms the generation it checked before the open.
+    ASSERT_TRUE(audio.contains(QStringLiteral("m_gate->setFence( m_owner.m_session.generationSource() );")));
+    ASSERT_TRUE(audio.contains(QStringLiteral("if( m_gate ) m_gate->openAt( m_gate->bytesForMs( contentMs ), m_openGeneration );")));
+    const QString commitBody = bodyBetween(audio, QStringLiteral("return m_session.runIfCurrent( session, [&]()"), QStringLiteral("} );"));
+    const int armAt = commitBody.indexOf(QStringLiteral("if( m_pHeldSink ) m_pHeldSink->armOpenGeneration( session );"));
+    ASSERT_TRUE(armAt > 0 && armAt < commitBody.indexOf(QStringLiteral("handOver();")));
 }
 
 // r11 fix iteration 1 (sol adversary pass 25 A4 on c85eced8): 24 fps; the frame-0 sync's slow reopen is rejected as stale (Drop

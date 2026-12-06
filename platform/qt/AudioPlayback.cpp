@@ -91,6 +91,7 @@ public:
         m_owner.m_pAudioOutput->setVolume( 1.0 );
         m_gate.reset( new PlaybackAudioGate( m_content, m_format.channelCount() * 2, m_format.sampleRate() ) );
         m_gate->closeGate( m_gate->bytesForMs( primeMs ) );
+        m_gate->setFence( m_owner.m_session.generationSource() );   // r13 (pass r13 A1): no fresh PCM from an open a stop outdated
         m_owner.m_pAudioOutput->start( m_gate.get() );
         // the first fill runs on Qt's stream thread, started inside start(): give it a moment to land
         for( int i = 0; i < 20 && m_owner.m_pAudioOutput->processedUSecs() == 0
@@ -113,8 +114,12 @@ public:
     void handOver( double contentMs ) override
     {
         m_owner.m_sinkStalled.store( false );   // r3 fix iteration 2 (pass 8 A4): a new landing is a new clock
-        if( m_gate ) m_gate->openAt( m_gate->bytesForMs( contentMs ) );
+        // r13 (adversary pass r13 A1 on 662f165c): opened under the session the commit checked, never the live one (a stop can
+        // publish a newer generation between that check and this open; the fenced gate then serves nothing)
+        if( m_gate ) m_gate->openAt( m_gate->bytesForMs( contentMs ), m_openGeneration );
     }
+    /*! r13: the session stamp of the sync whose commit is about to hand over (set inside runIfCurrent, before handOver). */
+    void armOpenGeneration( std::uint64_t generation ) { m_openGeneration = generation; }
 
     // r3 fix iteration 2 (pass 8 A4 on 2235d773): the gate is open with content left to serve (an underrun then is a stall)
     bool contentPending() const { return m_gate && m_gate->gateOpen() && m_gate->bytesAvailable() > 0; }
@@ -190,6 +195,7 @@ private:
     QAudioFormat m_format;
     QByteArray m_deviceId;
     std::unique_ptr<PlaybackAudioGate> m_gate;
+    std::uint64_t m_openGeneration = 0;   // r13 (pass r13 A1): armed inside the commit, before handOver
     qint64 m_audibleFrames = -1;      // r3 fix iteration 2 (pass 8 A2): scanned at the first contentEndMs()
 };
 
@@ -655,6 +661,7 @@ void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 ses
         return m_session.runIfCurrent( session, [&]()
         {
             m_syncFinish.enter();   // r11 (sol pass 24 A5): held from the first commit until the outcome is final
+            if( m_pHeldSink ) m_pHeldSink->armOpenGeneration( session );   // r13 (pass r13 A1): the gate's fence generation
             handOver();
             noteSyncHandedOver( ticket, watch );
         } );

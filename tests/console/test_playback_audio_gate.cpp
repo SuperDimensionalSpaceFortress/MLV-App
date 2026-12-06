@@ -12,6 +12,8 @@
 #include <QThread>
 
 #include <atomic>
+#include <cstdint>
+#include <vector>
 
 namespace
 {
@@ -72,6 +74,41 @@ TEST(PlaybackAudioGate, PositionsAreClampedAndSilenceStopsTheContent)
     ASSERT_FALSE(gate.gateOpen());
     ASSERT_EQ(0, static_cast<int>(gate.bytesAvailable()));
     ASSERT_EQ(0, static_cast<int>(gate.bytesForMs(-3.0)));
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 fix iteration 1 (adversary pass r13 A1 on 662f165c): 25 fps, Drop Frame on, watched ticket 41's
+// late-open retry passed its session check (generation 7), the worker was descheduled, Stop published generation 8, and the retry's
+// open landed after it. The gate is fenced on the session generation: an open made under a generation a stop has since replaced
+// serves nothing and offers nothing (Qt pulls only what bytesAvailable() reports), whenever the open landed; a sync of the new
+// session (opened under 8) plays. Swept over the open landing before or after the stop, for every read size.
+TEST(PlaybackAudioGate, R13A1_AnOpenAStopOutdatedServesNoFreshPcm)
+{
+    for (int stopBeforeOpen = 0; stopBeforeOpen <= 1; ++stopBeforeOpen)
+        for (int readBytes : { 4, 64, 1920, 32768 })
+        {
+            std::atomic<std::uint64_t> generation { 7 };
+            PlaybackAudioGate gate(content(1000), 4, 48000);
+            gate.setFence(&generation);
+            gate.closeGate(gate.bytesForMs(100.0));
+            if (stopBeforeOpen) ++generation;           // the stop lands between the retry's check and its open
+            gate.openAt(gate.bytesForMs(200.0), 7);     // opened under the generation its commit checked
+            if (!stopBeforeOpen) ++generation;          // the stop lands right after the open: the open is outdated too
+            ASSERT_TRUE(gate.gateOpen());
+            ASSERT_TRUE(gate.fenced());
+            ASSERT_EQ(0, static_cast<int>(gate.bytesAvailable()));
+            std::vector<char> buffer(static_cast<size_t>(readBytes));
+            ASSERT_EQ(0, static_cast<int>(gate.read(buffer.data(), readBytes)));
+            ASSERT_EQ(0, static_cast<int>(gate.servedBytes()));
+            // the next Play's sync opens under the new generation and plays
+            gate.openAt(gate.bytesForMs(200.0), generation.load());
+            ASSERT_FALSE(gate.fenced());
+            ASSERT_EQ(readBytes, static_cast<int>(gate.read(buffer.data(), readBytes)));
+        }
+    // never fenced without a fence (the legacy and the unit-test gates keep their behaviour)
+    PlaybackAudioGate plain(content(10), 4, 48000);
+    plain.openAt(0, 99);
+    ASSERT_FALSE(plain.fenced());
+    ASSERT_EQ(1920, static_cast<int>(plain.bytesAvailable()));
 }
 
 namespace

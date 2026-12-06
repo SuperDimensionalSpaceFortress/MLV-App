@@ -13720,6 +13720,8 @@ void MainWindow::playbackHandling(int timeDiff)
             else
             {
                 //Stop on last frame of clip
+                // r13 (pass r13 A1): the sync session is fenced before Play turns off (the toggle fences again)
+                m_pAudioPlayback->invalidateSyncSession();
                 ui->actionPlay->setChecked( false );
                 m_pAudioPlayback->stop(); //Stop audio immediately, that is faster on Linux
             }
@@ -24516,6 +24518,8 @@ void MainWindow::on_actionStop_triggered()
     }
     if( ui->actionPlay->isChecked() )
     {
+        // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (adversary pass r13 A1): the sync session is fenced before Play turns off
+        if( m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();
         ui->actionPlay->setChecked( false );
         on_actionPlay_triggered( false );
     }
@@ -34779,6 +34783,9 @@ bool MainWindow::primePlaybackCacheOnPlayStart( void )
 //Play button toggled (by program)
 void MainWindow::on_actionPlay_toggled(bool checked)
 {
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (adversary pass r13 A1 on 662f165c): the stop's sync-session fence is the FIRST thing the
+    // toggle does (no GUI work between Play turning off and it); a handover already past its check opens a fenced gate (silent)
+    if( !checked && m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();
     invalidatePlaybackPrepForDisplayChange(
         checked ? "play-start" : "play-stop" );
     // r3 (adversary A2 on e7e5271e) / r4 (Dot B1, adversary A1 on 391464de and ebe2c4aa): the 8-bit pool
@@ -34849,10 +34856,9 @@ void MainWindow::on_actionPlay_toggled(bool checked)
         m_playbackDisplayRequiredActive = false;
         // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1 Row K: a kick still held ends with its Play
         endPlaybackGpuClockKick( "play_stop" );
-        // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (sol r12 key B2 on 087255fa): the stop fences the audio sync session BEFORE the smoke end's
-        // barrier waits out a committed sync: a late-open retry it waits for is stale and opens no new PCM after Play was unchecked
-        // (Stop and the clip end both reach here first; on_actionPlay_triggered's stop() later queues the silence)
-        if( m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();
+        // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (sol r12 key B2 on 087255fa): the stop fenced the audio sync session (the toggle's first
+        // line) BEFORE the smoke end's barrier waits out a committed sync: a late-open retry it waits for is stale and opens no new PCM
+        // after Play was unchecked (Stop and the clip end both reach here first; on_actionPlay_triggered's stop() queues the silence)
         finishPlaybackSmokeTelemetry( "play-stop" );
         m_conformDropDebtFrames = 0.0;   // r30 (Dot D1): a stop clears it only after the conform line printed it (carried_debt)
         // CPU-SCOPE-LIVE-HEAP-CORRUPTION-1 F2: selectDebayerAlgorithm and applyEffectiveDualIsoPlaybackSettings
