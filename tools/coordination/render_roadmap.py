@@ -77,6 +77,7 @@ import sys
 import calendar
 import contextlib
 import contextvars
+import threading
 from datetime import date, datetime, timedelta
 from fractions import Fraction   # exact instants: a rational number has no precision context to round in
 import math
@@ -233,19 +234,39 @@ class _Memo:
     (r6, sol r5 blockers) Two more rules. The note and day memos hold only an exact `str` as a key: an equal-valued subclass (its own split(),
     no hash) is read directly, as the uncached call reads it. And a closed memo is emptied and refuses new entries: a callback scheduled during
     a render copies the render's context, so the memo stays reachable after the scope; being empty and closed it keeps no board alive."""
-    __slots__ = ("rows", "notes", "days", "open")
+    __slots__ = ("rows", "notes", "days", "open", "_lock")
 
     def __init__(self) -> None:
         self.rows: dict = {}    # {id(row): (row, canonical JSON)}: the row is kept, so a reused id() never returns another's text
         self.notes: dict = {}   # {raw note: normalised note}: exact `str` keys only
         self.days: dict = {}    # {stamp: UTC day}: exact `str` keys only
         self.open = True
+        self._lock = threading.Lock()
+
+    # (r7, sol r6 blocker) Every store is a check-and-write under one lock, and close() takes the same lock: `is the scope open` is decided at the
+    # moment of the write, never before the value was computed. A worker that copied the render's context and was still computing when the scope
+    # ended finds the memo closed and stores nothing (r6 checked `open` first, computed, then wrote, so its value landed in the emptied memo).
+    def put_row(self, r: dict, text: str) -> None:
+        with self._lock:
+            if self.open:
+                self.rows[id(r)] = (r, text)
+
+    def put_note(self, raw: str, text: str) -> None:
+        with self._lock:
+            if self.open:
+                self.notes[raw] = text
+
+    def put_day(self, stamp: str, day: date) -> None:
+        with self._lock:
+            if self.open:
+                self.days[stamp] = day
 
     def close(self) -> None:
-        self.open = False
-        self.rows.clear()
-        self.notes.clear()
-        self.days.clear()
+        with self._lock:
+            self.open = False
+            self.rows.clear()
+            self.notes.clear()
+            self.days.clear()
 
 
 def _live_memo() -> "_Memo | None":
@@ -268,7 +289,8 @@ def _utc_day(stamp: str) -> date:
         return _utc_day_of(stamp)
     day = memo.days.get(stamp)
     if day is None:
-        day = memo.days[stamp] = _utc_day_of(stamp)
+        day = _utc_day_of(stamp)
+        memo.put_day(stamp, day)
     return day
 
 
@@ -309,7 +331,9 @@ def _canonical(r: dict) -> str:
         return json.dumps(r, sort_keys=True, ensure_ascii=True)
     hit = memo.rows.get(id(r))
     if hit is None or hit[0] is not r:
-        hit = memo.rows[id(r)] = (r, json.dumps(r, sort_keys=True, ensure_ascii=True))
+        text = json.dumps(r, sort_keys=True, ensure_ascii=True)
+        memo.put_row(r, text)
+        return text
     return hit[1]
 
 
@@ -342,7 +366,8 @@ def _note_text(raw: str) -> str:
         return _normalise_note(raw)
     text = memo.notes.get(raw)
     if text is None:
-        text = memo.notes[raw] = _normalise_note(raw)
+        text = _normalise_note(raw)
+        memo.put_note(raw, text)
     return text
 
 
@@ -452,12 +477,26 @@ def _memo_scope():
     CLI queue read held the scope open) and kept every completed board until the count reached zero. Every public entry that fills a memo
     (render, drain_line, main's load) enters this scope, so no caller leaves a memo behind."""
     memo = _Memo()
-    token = _MEMO.set(memo)
+    previous = _MEMO.get()
+    # (r7, sol r6 blocker) An interrupt can land between any two lines, so the exit runs twice, the second time from a finally that encloses the
+    # first: _release is idempotent, and wherever the first run was cut (even before its first line) the second finishes it. Installing sits
+    # inside the try for the same reason. r6 reset a token that did not exist yet when the interrupt came between `set` and `try`, and closed the
+    # memo only after the reset, so an interrupt in between left a populated memo in a context a callback had captured.
     try:
-        yield
+        try:
+            _MEMO.set(memo)
+            yield
+        finally:
+            _release(memo, previous)
     finally:
-        _MEMO.reset(token)
-        memo.close()   # (r6) a callback's captured context still names this memo: it is empty and closed, so it keeps no row
+        _release(memo, previous)
+
+
+def _release(memo: "_Memo", previous: "_Memo | None") -> None:
+    """Hand the caller's memo back and empty this scope's. Idempotent. (r6) A callback's captured context still names this memo: closed and
+    empty, it keeps no row."""
+    _MEMO.set(previous)
+    memo.close()
 
 
 def _render_tiers(data: dict) -> str:

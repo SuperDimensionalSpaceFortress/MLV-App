@@ -70,7 +70,9 @@ def owner_reference(text: str) -> bool:
         raise AssertionError("the roadmap header delimiter `generated_from:` is missing from the rendered text")
     header = text.split("\ngenerated_from:", 1)[0]
     owner_section = text.split("\n## Parked owner asks\n", 1)[1].split("\n## ", 1)[0] if "\n## Parked owner asks\n" in text else ""
-    return render_roadmap.OWNER_COLLAPSED_LINE in owner_section.splitlines() or "`card-queue.json` holds them" in header
+    # (r7, sol r6 hardening) a line ends at LF or CRLF and nowhere else: str.splitlines() also breaks at VT, FF, FS, NEL and U+2028, which would
+    # read a pointer glued between two of them inside one line of text as a line of its own.
+    return render_roadmap.OWNER_COLLAPSED_LINE in owner_section.split("\n") or "`card-queue.json` holds them" in header
 
 
 def _heading_span(text: str, heading: str, required: bool = True) -> "tuple[int, int]":
@@ -2568,27 +2570,37 @@ class ParkedBudgetR5Tests(unittest.TestCase):
         """(r6, sol r5 hardening) The work `work` cannot see: every source line the renderer executes during one render(), and every element of
         the board's row list it reads (the list is instrumented, so a full copy or scan of it per row shows as n*n reads). No clock."""
         script = str(SCRIPT)
-        counts = {"lines": 0, "row_reads": 0}
+        counts = {"lines": 0, "row_reads": 0, "derived_reads": 0}
 
-        class CountingRows(list):
-            def __iter__(self):
-                for item in list.__iter__(self):
-                    counts["row_reads"] += 1
-                    yield item
+        def counting_list(key):
+            class CountingRows(list):
+                def __iter__(self):
+                    for item in list.__iter__(self):
+                        counts[key] += 1
+                        yield item
 
-            def __reversed__(self):
-                for item in list.__reversed__(self):
-                    counts["row_reads"] += 1
-                    yield item
+                def __reversed__(self):
+                    for item in list.__reversed__(self):
+                        counts[key] += 1
+                        yield item
 
-            def __getitem__(self, index):
-                got = list.__getitem__(self, index)
-                counts["row_reads"] += len(got) if isinstance(index, slice) else 1
-                return got
+                def __getitem__(self, index):
+                    got = list.__getitem__(self, index)
+                    counts[key] += len(got) if isinstance(index, slice) else 1
+                    return got
 
-            def copy(self):
-                counts["row_reads"] += len(self)
-                return list.copy(self)
+                def copy(self):
+                    counts[key] += len(self)
+                    return list.copy(self)
+            return CountingRows
+
+        InputRows, DerivedRows = counting_list("row_reads"), counting_list("derived_reads")
+        real_stats = render_roadmap._render_stats
+
+        def counting_stats(*args, **kwargs):
+            """(r7, sol r6 hardening) The lists the renderer derives from the board (open, parked and owed-owner rows) are read through the same
+            counter: a copy or scan of one of them per row shows as n*n derived reads, as one of the input list does as n*n row reads."""
+            return tuple(DerivedRows(part) if isinstance(part, list) else part for part in real_stats(*args, **kwargs))
 
         def local(frame, event, arg):
             if event == "line":
@@ -2598,13 +2610,14 @@ class ParkedBudgetR5Tests(unittest.TestCase):
         def tracer(frame, event, arg):
             return local if frame.f_code.co_filename == script else None
 
-        data = dict(data, rows=CountingRows(data["rows"]))
+        data = dict(data, rows=InputRows(data["rows"]))
         old = sys.gettrace()
-        sys.settrace(tracer)
-        try:
-            render_roadmap.render(data)
-        finally:
-            sys.settrace(old)
+        with mock.patch.object(render_roadmap, "_render_stats", counting_stats):
+            sys.settrace(tracer)
+            try:
+                render_roadmap.render(data)
+            finally:
+                sys.settrace(old)
         return counts
 
     def test_r6_uncounted_work_grows_linearly_in_every_input_class(self) -> None:
@@ -2629,6 +2642,23 @@ class ParkedBudgetR5Tests(unittest.TestCase):
             for n in (400, 800):
                 counts.append(self.traced_work(self.class_board("open", n)))
         self.assertGreater(counts[1]["row_reads"], 3.5 * counts[0]["row_reads"], "doubling the rows quadruples the reads of a per-row copy")
+
+    def test_r7_the_work_measure_sees_a_derived_list_copied_once_per_row(self) -> None:
+        """(sol r6 hardening) The same mutation as above, on each list the renderer derives (open rows, parked rows, owed owner asks) instead of
+        the input list: `for _ in L: list(L)` inside _render. It passed all three scaling tests; the derived reads now quadruple when n doubles."""
+        real_render = render_roadmap._render
+        for kind, index in (("open", 0), ("parked", 1), ("owner", 5)):
+            def copying(data, cap, *args, _index=index, **kwargs):
+                part = kwargs["stats"][_index]
+                for _ in part:
+                    list(part)
+                return real_render(data, cap, *args, **kwargs)
+            counts = []
+            with mock.patch.object(render_roadmap, "_render", copying):
+                for n in (400, 800):
+                    counts.append(self.traced_work(self.class_board(kind, n)))
+            with self.subTest(kind=kind, derived_reads=[c["derived_reads"] for c in counts]):
+                self.assertGreater(counts[1]["derived_reads"], 3.5 * counts[0]["derived_reads"], "doubling the rows quadruples the reads of a per-row copy")
 
     def test_r5_the_parked_boards_really_reach_the_shrink_tier(self) -> None:
         for kind in ("parked", "mixed", "owner"):
@@ -2878,6 +2908,177 @@ class MemoValueSemanticsTests(unittest.TestCase):
 
     def test_r6_a_callback_scheduled_during_a_drain_line_does_not_keep_the_board(self) -> None:
         self.assertEqual(self.retained_after(lambda board: (render_roadmap.drain_line(board), render_roadmap.render(board))), 0)
+
+    def test_r7_a_callback_scheduled_from_a_row_lookup_in_drain_line_does_not_keep_the_board(self) -> None:
+        """(sol r6 hardening) drain_line reads no note, so the scheduling note of the tests above never runs inside it. A row lookup does: the
+        callback is now scheduled from inside drain_line's own scope, and nothing else runs there afterwards."""
+        import asyncio
+
+        class SchedulingRow(_Row):
+            loop = None
+            handles: list = []
+
+            def __getitem__(self, key):
+                type(self).handles.append(type(self).loop.call_soon(lambda: None))
+                return dict.__getitem__(self, key)
+
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
+        SchedulingRow.loop, SchedulingRow.handles = loop, []
+        rows = [SchedulingRow(row("CARD-%d" % i, "parked", self.STAMP, notes="wait")) for i in range(5)]
+        refs = [weakref.ref(r) for r in rows]
+        board = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T00:00:00Z", "rows": rows}
+        render_roadmap.drain_line(board)
+        del rows, board
+        loop.call_soon(loop.stop)
+        loop.run_forever()
+        gc.collect()
+        self.assertGreater(len(SchedulingRow.handles), 0, "a row lookup ran inside drain_line")
+        self.assertEqual(sum(1 for ref in refs if ref() is not None), 0)
+
+    def late_write(self, case: str) -> "tuple":
+        """(r7, sol r6 blocker) A worker handed a copy of the render's context is inside a memoised call, past its `is the scope open` check, and
+        blocked in the work that computes the value; the render returns (its scope closes); only then is the worker let go to store its value.
+        Returns (the memo the worker held, weakref to the row it was given or None)."""
+        entered, gate, worker, result = threading.Event(), threading.Event(), {}, {}
+        late = _Row(row("LATE", "factory", self.STAMP, notes="late"))
+        targets = {"row": ("json", "dumps", lambda: render_roadmap._canonical(late)),
+                   "note": (render_roadmap, "_normalise_note", lambda: render_roadmap._note_text("late  note")),
+                   "day": (render_roadmap, "_utc_day_of", lambda: render_roadmap._utc_day("2026-11-20T00:00:00Z"))}   # a stamp the board never reads
+        owner, name, call = targets[case]
+        owner = render_roadmap.json if owner == "json" else owner
+        real = getattr(owner, name)
+        test = self
+
+        def blocking(*args, **kwargs):
+            if threading.current_thread() is worker.get("thread"):
+                entered.set()
+                gate.wait(30)
+            return real(*args, **kwargs)
+
+        class Spawning(str):
+            def split(self, *args, **kwargs):
+                if "thread" not in worker:
+                    ctx = contextvars.copy_context()
+                    worker["ctx"] = ctx
+                    worker["thread"] = threading.Thread(target=lambda: ctx.run(call))
+                    worker["thread"].start()
+                    test.assertTrue(entered.wait(10), "the worker is inside the memoised call")
+                return str.split(self, *args, **kwargs)
+
+        with mock.patch.object(owner, name, blocking):
+            try:
+                render_roadmap.render(self.board(Spawning("wait"), "wait"))
+            finally:
+                gate.set()
+                worker["thread"].join(30)
+        memo = worker["ctx"].run(render_roadmap._MEMO.get)
+        ref = weakref.ref(late) if case == "row" else None
+        worker.clear()
+        del late, targets, call
+        gc.collect()
+        return memo, ref
+
+    def test_r7_a_worker_that_passed_the_open_check_stores_nothing_after_the_scope_closed(self) -> None:
+        for case, store in (("row", "rows"), ("note", "notes"), ("day", "days")):
+            with self.subTest(cache=case):
+                memo, ref = self.late_write(case)
+                self.assertIsNotNone(memo, "the worker's context still names the render's memo")
+                self.assertFalse(memo.open)
+                self.assertEqual(getattr(memo, store), {}, "the closed memo took a late write")
+                self.assertEqual((memo.rows, memo.notes, memo.days), ({}, {}, {}))
+                if ref is not None:
+                    self.assertIsNone(ref(), "the row of a completed render is collectible")
+
+    def test_r7_a_worker_inside_the_open_scope_still_fills_it(self) -> None:
+        """The other side of the race: a write that lands while the scope is open is kept (the memo is not simply disabled)."""
+        with render_roadmap._memo_scope():
+            memo = render_roadmap._MEMO.get()
+            worker = threading.Thread(target=lambda ctx=contextvars.copy_context(): ctx.run(render_roadmap._note_text, "a  b"))
+            worker.start()
+            worker.join(10)
+            self.assertEqual(memo.notes, {"a  b": "a b"})
+
+    def test_r7_an_interrupt_at_any_line_of_the_scope_leaves_the_caller_clean(self) -> None:
+        """(sol r6 blocker) KeyboardInterrupt injected before each executable line of the scope's entry and exit code, in render and in drain_line:
+        afterwards the caller's context holds no memo, and every memo the scope made is closed and empty (so a context a callback captured keeps
+        no row). One interrupt per run, as a Ctrl-C delivers one."""
+        import dis
+        scope = render_roadmap._memo_scope.__wrapped__.__code__
+        codes = [scope, render_roadmap._Memo.close.__code__] + ([render_roadmap._release.__code__] if hasattr(render_roadmap, "_release") else [])
+        targets = [(code, line) for code in codes for _off, line in dis.findlinestarts(code) if line is not None]
+        self.assertGreater(len(targets), 8)
+        created, installed, delivered = [], [], 0
+        real_var = render_roadmap._MEMO
+
+        class Recording(render_roadmap._Memo):
+            __slots__ = ()
+
+            def __init__(self):
+                super().__init__()
+                created.append(self)
+
+        class Probe:
+            """The scope's context variable, noting every memo the scope installs (one never installed is unreachable from any context)."""
+            def get(self):
+                return real_var.get()
+
+            def set(self, value):
+                installed.append(value)
+                return real_var.set(value)
+
+        probe = Probe()
+
+        def attempt(entry, tracer):
+            """Runs in a context of its own, so a scope that leaks a memo cannot colour the next attempt."""
+            raised = False
+            old = sys.gettrace()
+            sys.settrace(tracer)
+            try:
+                entry(self.board("wait", "wait"))
+            except KeyboardInterrupt:
+                raised = True
+            finally:
+                sys.settrace(old)
+            return raised, probe.get()
+
+        for entry in (render_roadmap.render, render_roadmap.drain_line):
+            for code, line in targets:
+                fired = []
+
+                def local(frame, event, arg, line=line):
+                    if event == "line" and frame.f_lineno == line and not fired:
+                        fired.append(True)
+                        raise KeyboardInterrupt
+                    return local
+
+                def tracer(frame, event, arg, code=code, local=local):
+                    return local if frame.f_code is code else None
+                created.clear()
+                installed.clear()
+                with self.subTest(entry=entry.__name__, line=line, function=code.co_name), \
+                        mock.patch.object(render_roadmap, "_Memo", Recording), mock.patch.object(render_roadmap, "_MEMO", probe):
+                    raised, left_in_caller = contextvars.Context().run(attempt, entry, tracer)
+                    if not fired:   # a line the interpreter never reports as a line event (a def or decorator line): nothing was injected
+                        continue
+                    delivered += 1
+                    self.assertTrue(raised, "the interrupt reached the caller")
+                    self.assertIsNone(left_in_caller, "the caller's context holds a memo")
+                    for memo in created:
+                        self.assertEqual((memo.rows, memo.notes, memo.days), ({}, {}, {}))
+                        if any(memo is seen for seen in installed):
+                            self.assertFalse(memo.open, "a context a callback captured would still fill this memo")
+        self.assertGreaterEqual(delivered, 10, "the sweep delivered an interrupt at each executable line of the scope")
+
+    def test_r7_owner_reference_reads_a_line_as_LF_or_CRLF_only(self) -> None:
+        """(sol r6 hardening) A pointer line glued between VT, FF or U+2028 inside one line of text is ordinary text, not the collapsed line."""
+        pointer = render_roadmap.OWNER_COLLAPSED_LINE
+        for sep in ("\v", "\f", "\x1c", "\x85", " "):
+            text = "# Roadmap\n\ngenerated_from: x\n\n## Parked owner asks\n\nnote%s%s%send\n\n## Next\n" % (sep, pointer, sep)
+            with self.subTest(sep=repr(sep)):
+                self.assertFalse(owner_reference(text))
+        for newline in ("\n", "\r\n"):
+            self.assertTrue(owner_reference(("# Roadmap\n\ngenerated_from: x\n\n## Parked owner asks\n\n%s\n\n## Next\n" % pointer).replace("\n", newline)))
 
     def test_r6_a_closed_scope_stays_empty_when_its_context_is_entered_later(self) -> None:
         captured = {}
