@@ -5679,5 +5679,102 @@ class PlaybackMaxThreadsSpecTests(unittest.TestCase):
                 jsonschema.validate(dict(spec, generatorArgs=dict(spec["generatorArgs"], playbackMaxThreads=bad)), self.schema)
 
 
+# PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r2 (adversary 3de0b9ef A1, A3, A4): the job's own summary scalars, lifted as in CorePartitionPureHelperTests.
+# A1: a poll sequence restricted mid-play and then restored (first == last) must fail appAffinityObserved / benchAffinityApplied.
+# A3: helperAffinityApplied needs the helper's mask equal to the requested one at the final read AND every measured poll.
+# A4: the classified topology (group-0 P and E masks, every logical CPU) is published so a spec can pin the host it measured.
+HYBRID_FIXTURES = r"""
+$r = [ordered]@{}
+$feed = [ordered]@{ reasons = [ordered]@{} }
+$w = @{ value = 16; why = $null }
+$mp = @{ MeasuredPid = [int64]5000; MeasuredStartTicks = [int64]639286128030000000; MeasuredEndTicks = [int64]639286128230000000 }
+$hasHelper = (Get-Command Get-CorePartitionScalars).Parameters.ContainsKey('HelperAffinity')
+$one = '"instances":[{"pid":5000,"startUtcTicks":639286128040000000,"firstSeenUtcTicks":639286128041000000,"firstMs":4100,"lastSeenUtcTicks":639286128220000000,"goneUtcTicks":639286128222000000,"aliveMs":16000,"goneMs":16200}],"clockSkewMaxMs":0'
+function Rec([string]$App, [string]$Helper = '"helperAffinityObserved":786432,"helperAffinityAnd":786432,"helperAffinityOr":786432', [string]$Topo = '"ok":true,"reason":null,"pMask":65535,"eMask":4294901760,"logical":32') {
+    ('{"topologyCheck":{' + $Topo + '},' + $Helper + ',"app":{"pid":5000,"startUtcTicks":639286128040000000,' + $App + '},"load":{"seconds":0.0,"bytes":0,"joined":true},"samples":[],' + $one + '}') | ConvertFrom-Json
+}
+function S($Rec, [int64]$Bench, [int64]$HelperAff = 786432) {
+    $x = @{}; if ($hasHelper) { $x.HelperAffinity = $HelperAff }
+    Get-CorePartitionScalars $Rec $feed $Bench 0 0 $w $null $false @mp @x
+}
+$all = 4294967295; $p = 65535
+$cases = [ordered]@{
+    unpinnedSteady = @("affinityFirst:$all,affinityLast:$all,affinityAnd:$all,affinityOr:$all", 0)
+    unpinnedRestoredMidRun = @("affinityFirst:$all,affinityLast:$all,affinityAnd:$p,affinityOr:$all", 0)
+    unpinnedLegacyEndpoints = @("affinityFirst:$all,affinityLast:$all", 0)
+    unpinnedHalfHistory = @("affinityFirst:$all,affinityLast:$all,affinityAnd:$all", 0)
+    pinnedSteady = @("affinityFirst:$p,affinityLast:$p,affinityAnd:$p,affinityOr:$p", $p)
+    pinnedWidenedMidRun = @("affinityFirst:$p,affinityLast:$p,affinityAnd:$p,affinityOr:$all", $p)
+    pinnedLegacyEndpoints = @("affinityFirst:$p,affinityLast:$p", $p)
+}
+foreach ($k in $cases.Keys) {
+    $app = (($cases[$k][0] -split ',') | ForEach-Object { $kv = $_ -split ':'; '"' + $kv[0] + '":' + $kv[1] }) -join ','
+    $s = S (Rec $app) $cases[$k][1]
+    $r[$k] = @($s.appAffinityObserved, $s.benchAffinityApplied)
+}
+$steady = "`"affinityFirst`":$p,`"affinityLast`":$p,`"affinityAnd`":$p,`"affinityOr`":$p"
+$helperCases = [ordered]@{
+    helperSteady = '"helperAffinityObserved":786432,"helperAffinityAnd":786432,"helperAffinityOr":786432'
+    helperDriftedAndBack = '"helperAffinityObserved":786432,"helperAffinityAnd":0,"helperAffinityOr":851967'
+    helperEndedOnP = '"helperAffinityObserved":65535,"helperAffinityAnd":786432,"helperAffinityOr":786432'
+    helperNoHistory = '"helperAffinityObserved":786432'
+}
+foreach ($k in $helperCases.Keys) { $r[$k] = (S (Rec $steady $helperCases[$k]) $p).helperAffinityApplied }
+$r.helperUnrequested = (S (Rec $steady) $p 0).helperAffinityApplied
+$t32 = S (Rec $steady) $p
+$t28 = S (Rec $steady -Topo '"ok":true,"reason":null,"pMask":65535,"eMask":268369920,"logical":28') $p
+$r.topology = @($t32.corePartitionPMask, $t32.corePartitionEMask, $t32.corePartitionLogicalCpus, $t28.corePartitionPMask, $t28.corePartitionEMask, $t28.corePartitionLogicalCpus, $t28.corePartitionTopologyOk)
+$map = @{}; for ($i = 0; $i -lt 32; $i++) { $map["0,$i"] = $(if ($i -lt 16) { 1 } else { 0 }) }
+$tc = Test-CorePartitionMaskClass $map 65535 @(786432)
+$map28 = @{}; for ($i = 0; $i -lt 28; $i++) { $map28["0,$i"] = $(if ($i -lt 16) { 1 } else { 0 }) }
+$tc28 = Test-CorePartitionMaskClass $map28 65535 @(786432)
+$r.classCheck = @($tc.ok, $tc.pMask, $tc.eMask, $tc.logical, $tc28.ok, $tc28.eMask, $tc28.logical)
+$r | ConvertTo-Json -Depth 6 -Compress
+"""
+
+
+@requires_windows_pwsh
+class HybridPCoreJobScalarTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="core-partition-hybrid-")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        script = Path(cls._tmp.name) / "hybrid.ps1"
+        script.write_text(LIFT + HYBRID_FIXTURES, encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_GEN": str(GENERATOR), "CP_TMP": cls._tmp.name})
+        cls.raw = proc
+        cls.r = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.returncode == 0 and proc.stdout.strip() else None
+
+    def setUp(self) -> None:
+        self.assertIsNotNone(self.r, f"the lifted helpers did not run: {self.raw.stdout[-3000:]}{self.raw.stderr[-3000:]}")
+
+    def test_a1_a_mask_restricted_mid_play_then_restored_fails_the_observed_and_applied_fields(self) -> None:
+        r = self.r
+        self.assertEqual(r["unpinnedSteady"], ["0xFFFFFFFF", False])
+        self.assertNotEqual(r["unpinnedRestoredMidRun"][0], "0xFFFFFFFF", "a mid-run 0xFFFF that was restored before the last poll")
+        self.assertEqual(r["unpinnedRestoredMidRun"][0], "0xFFFFFFFF/varied(0x0FFFF..0xFFFFFFFF)/0xFFFFFFFF")
+        self.assertEqual(r["pinnedSteady"], ["0x0FFFF", True])
+        self.assertEqual(r["pinnedWidenedMidRun"][1], False, "a pinned app widened mid-run and re-pinned is no applied bench affinity")
+        self.assertNotEqual(r["pinnedWidenedMidRun"][0], "0x0FFFF")
+        # a record with one of the pair is no history: unread, never the endpoints
+        self.assertEqual(r["unpinnedHalfHistory"], [None, False])
+        # a record written before the pair existed folds its two endpoints (today's verdicts on today's fixtures)
+        self.assertEqual(r["unpinnedLegacyEndpoints"], ["0xFFFFFFFF", False])
+        self.assertEqual(r["pinnedLegacyEndpoints"], ["0x0FFFF", True])
+
+    def test_a3_the_helper_mask_must_equal_the_requested_mask_at_every_poll(self) -> None:
+        r = self.r
+        self.assertIs(r["helperSteady"], True)
+        self.assertIs(r["helperDriftedAndBack"], False, "the helper drifted onto the P CPUs and back")
+        self.assertIs(r["helperEndedOnP"], False)
+        self.assertIs(r["helperNoHistory"], False, "no measured-window history proves nothing")
+        self.assertIs(r["helperUnrequested"], False)
+
+    def test_a4_the_classified_topology_is_published(self) -> None:
+        self.assertEqual(self.r["topology"], ["0x0FFFF", "0xFFFF0000", 32, "0x0FFFF", "0xFFF0000", 28, True],
+                         "a 28-CPU host passes the subset check (topologyOk) but publishes its own E mask and count")
+        self.assertEqual(self.r["classCheck"], [True, 65535, 4294901760, 32, True, 268369920, 28])
+
+
 if __name__ == "__main__":
     unittest.main()

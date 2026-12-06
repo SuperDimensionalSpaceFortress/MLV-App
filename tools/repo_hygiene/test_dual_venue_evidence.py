@@ -10007,6 +10007,11 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
     HELPER = "0xC0000"   # logical CPUs 18 and 19: E-cores on an 8P+16E part whose P-core logical CPUs come first (0..15)
     PCORE = "0xFFFF"     # logical CPUs 0..15: the eight P-cores with HT
     ALL = "0xFFFFFFFF"   # all 32 logical CPUs, as the job formats the app's observed mask (Format-CorePartitionMask)
+    # r2 (adversary 3de0b9ef A3/A4): the job's helperAffinityApplied and the classified topology, as Format-CorePartitionMask prints them
+    TOPOLOGY_GATES = [{"metric": "helperAffinityApplied", "op": "eq", "value": True},
+                      {"metric": "corePartitionPMask", "op": "eq", "value": "0x0FFFF"},
+                      {"metric": "corePartitionEMask", "op": "eq", "value": "0xFFFF0000"},
+                      {"metric": "corePartitionLogicalCpus", "op": "eq", "value": 32}]
 
     def setUp(self) -> None:
         try:
@@ -10028,6 +10033,8 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
                  {"metric": "corePartitionTopologyOk", "op": "eq", "value": True}]
         # pinned: the job sets the bench mask and proves it (first == last == bench); unpinned: the app's observed mask must be every CPU (adversary A1)
         gates.append({"metric": "benchAffinityApplied", "op": "eq", "value": True} if pinned else {"metric": "appAffinityObserved", "op": "eq", "value": self.ALL})
+        # r2 (adversary 3de0b9ef A3, A4): the helper stayed on its requested E CPUs at every poll, and the host is the documented 8P+16E / 32-CPU topology
+        gates.extend(self.TOPOLOGY_GATES)
         return dict(source, legId=rel[len("legs/"):-len(".json")], card=self.CARD, backends=["cpu"], displayMode="fullscreen", generatorArgs=args,
                     criteria={"acceptance": {"cpu": gates}, "supplementary": {"cpu": gates}})
 
@@ -10058,6 +10065,29 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
                     self.assertTrue(passes(criteria, good))
                     for inherited in ("0x0FFFF", "0xFFFF0000", f"{self.ALL}/0x0FFFF"):   # P-core only, E-core only, narrowed mid-run (first/last)
                         self.assertFalse(passes(criteria, dict(good, appAffinityObserved=inherited)), inherited)
+
+    def test_every_arm_fails_alike_on_a_drifted_helper_or_another_topology(self) -> None:
+        """Adversary 3de0b9ef A3/A4: a helper that left its E CPUs, or a host with a cluster offline (28 CPUs: E 0x0FFF0000), must fail EVERY arm, pinned
+        and unpinned alike, so the comparison is never one-sided. A1: a mask that varied mid-run reads first/varied(..)/last and fails the unpinned gate."""
+        def passes(criteria: list, summary: dict) -> bool:
+            return all(c["op"] == "eq" and summary.get(c["metric"]) == c["value"] for c in criteria)
+        base = {"lookAssistForced": True, "lookFlavorReported": "cinematic", "corePartitionTopologyOk": True, "appAffinityObserved": self.ALL,
+                "benchAffinityApplied": True, "helperAffinityApplied": True, "corePartitionPMask": "0x0FFFF", "corePartitionEMask": "0xFFFF0000",
+                "corePartitionLogicalCpus": 32}
+        bad = {"helper drifted": {"helperAffinityApplied": False}, "helper unread": {"helperAffinityApplied": None},
+               "E cluster offline": {"corePartitionEMask": "0xFFF0000", "corePartitionLogicalCpus": 28},
+               "count only": {"corePartitionLogicalCpus": 28}, "P differs": {"corePartitionPMask": "0x000FF"}, "topology unread": {"corePartitionPMask": None}}
+        self.assertEqual(len(HYBRID_UM_LEGS), 6)
+        for rel in HYBRID_UM_LEGS:
+            spec = json.loads((DV / rel).read_text(encoding="utf-8"))
+            for role in ("acceptance", "supplementary"):
+                criteria = spec["criteria"][role]["cpu"]
+                with self.subTest(leg=rel, role=role):
+                    self.assertTrue(passes(criteria, base))
+                    for name, change in bad.items():
+                        self.assertFalse(passes(criteria, dict(base, **change)), name)
+                    if "-unpinned-" in rel:
+                        self.assertFalse(passes(criteria, dict(base, appAffinityObserved=f"{self.ALL}/varied(0x0FFFF..{self.ALL})/{self.ALL}")), "varied")
 
     def test_each_unpaced_arm_declares_the_present_trace_it_runs_with(self) -> None:
         """Adversary A3 on ad755435: presentTrace false sets nothing (the generator only ever sets MLVAPP_PLAYBACK_PRESENT_TRACE=1), so an ambient value in the
