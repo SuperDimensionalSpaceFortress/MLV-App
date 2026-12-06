@@ -1049,6 +1049,38 @@ TEST(PlaybackAudioStartSession, R13B2_StopFencesTheSyncSessionBeforeTheSmokeBarr
     ASSERT_TRUE(armAt > 0 && armAt < commitBody.indexOf(QStringLiteral("handOver();")));
 }
 
+// r13 fix iteration 2 (adversary pass r13-2 A2 on fa3efbf4): watched resync ticket 42 committed (noteCommit: Landed, not final), the
+// worker was descheduled, both Stop fences landed, and the worker then finished: the gate it opened is fenced (zero bytes served), yet
+// finish() made the earlier Landed final and the smoke settle charged the booking (audio_resyncs + 1); the stale handover also took
+// the Play's first-start report. Now an outcome whose session a stop outdated is noted final NotLanded (refunded), and its report
+// is stale (replaced by the next real start). Replayed on the policy log, then the production branch pinned.
+TEST(PlaybackAudioStartSession, R13P2A2_AHandoverAStopOutdatedIsNeverCharged)
+{
+    using playback_audio_start::SyncOutcomeLog;
+    using Outcome = SyncOutcomeLog::Outcome;
+    for (int stopped = 0; stopped <= 1; ++stopped)
+    {
+        SyncOutcomeLog log;
+        log.watch(42);
+        log.noteCommit(42);                               // the commit opened the (to be fenced) gate
+        ASSERT_TRUE(log.outcome(42) == Outcome::Pending);  // in flight until the outcome
+        if (stopped) log.note(42, false);                  // the r13 branch: outdated before its outcome
+        else log.finish(42);                               // still current: the retained open is the landing
+        ASSERT_TRUE(log.outcome(42) == (stopped ? Outcome::NotLanded : Outcome::Landed));
+        log.release(42);
+    }
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    const QString outcome = bodyBetween(audio, QStringLiteral("void AudioPlayback::noteSyncOutcome("), QStringLiteral("\n}\n"));
+    const int staleAt = outcome.indexOf(QStringLiteral("else if( !landed ) m_syncOutcomes.note( ticket, false );"));
+    ASSERT_TRUE(staleAt > 0 && staleAt < outcome.indexOf(QStringLiteral("else m_syncOutcomes.finish( ticket );")));
+    ASSERT_TRUE(audio.contains(QStringLiteral(
+        "noteSyncOutcome( ticket, watch, report.handedOver && !report.stale && m_session.isCurrent( session ), report );")));
+    const QString now = bodyBetween(audio, QStringLiteral("void AudioPlayback::syncAndPlayNow("), QStringLiteral("\n}\n"));
+    const int markAt = now.indexOf(QStringLiteral("if( report.handedOver && !m_session.isCurrent( session ) )"));
+    ASSERT_TRUE(markAt > 0 && markAt < now.indexOf(QStringLiteral("storeReport( report );")));
+    ASSERT_TRUE(now.contains(QStringLiteral("report.stale = true;")));
+}
+
 // r11 fix iteration 1 (sol adversary pass 25 A4 on c85eced8): 24 fps; the frame-0 sync's slow reopen is rejected as stale (Drop
 // Frame off during it), then Drop Frame on and frame 12 lands in the same Play. The stale report used to fill the Play's slot, so the
 // summary read sync_frame=0 seek_frame=-1 sink=stale. A stale report is no audio start: a later one replaces it; a real start is kept.

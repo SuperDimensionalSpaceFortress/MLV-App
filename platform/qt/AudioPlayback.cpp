@@ -534,7 +534,7 @@ void AudioPlayback::syncAndPlay( int frame, double presentWallMs, bool watch )
         // on the engine's playing state (a failed re-open used to keep it from the sync before)
         StartReport report;
         syncAndPlayNow( frame, presentWallMs, session, ticket, watch, reportEpoch, &report );
-        noteSyncOutcome( ticket, watch, report.handedOver && m_session.isCurrent( session ), report );
+        noteSyncOutcome( ticket, watch, report.handedOver && !report.stale && m_session.isCurrent( session ), report );
         m_syncFinish.leave();   // r11 (sol pass 24 A5): the outcome is final; the smoke barrier may pass (entered in the commit)
     } );
 }
@@ -558,6 +558,9 @@ void AudioPlayback::noteSyncOutcome( quint64 ticket, bool watch, bool landed, co
             if( watch ) m_syncOutcomes.watch( ticket );
             m_syncOutcomes.note( ticket, false );
         }
+        // r13 fix iteration 2 (adversary pass r13-2 A2 on fa3efbf4): a handover a stop outdated before its outcome (the gate it
+        // opened is fenced: no fresh PCM) is no landing: final NotLanded, so the awaited resync is refunded, never charged
+        else if( !landed ) m_syncOutcomes.note( ticket, false );
         else m_syncOutcomes.finish( ticket );   // r10 (b-I1): every retry is done: the retained open is the landing
         if( landed )
         {
@@ -675,6 +678,13 @@ void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 ses
                                  .arg( QString::fromLatin1( report.health ) )
                                  .arg( report.reopenMs, 0, 'f', 3 );
     report.epoch = reportEpoch;   // r9 (pass 20 A1): the slot drops it once a later Play has cleared
+    // r13 fix iteration 2 (adversary pass r13-2 A2 on fa3efbf4): a handover a stop outdated (its gate is fenced) is no audio start:
+    // reported stale, so it never occupies the Play's first-start report (a stale report is replaced, r11 pass 25 A4)
+    if( report.handedOver && !m_session.isCurrent( session ) )
+    {
+        report.stale = true;
+        report.sink = "stale";
+    }
     storeReport( report );
     if( out ) *out = report;
 }
