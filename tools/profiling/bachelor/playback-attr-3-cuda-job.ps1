@@ -4812,7 +4812,8 @@ function Get-CorePartitionTopology {
 # highest-class (P) CPU and every bit of each low mask is a lower-class (E) CPU. A bit the map does not hold fails it, never guessed.
 function Test-CorePartitionMaskClass($Map, [int64]$BenchMask, [int64[]]$LowMasks) {
     $classes = @($Map.Values | ForEach-Object { [int]$_ } | Sort-Object -Unique)
-    if ($classes.Count -lt 2) { return [pscustomobject]@{ ok = $false; reason = "topology-uniform ($($classes.Count) efficiency class(es))"; pMask = $null; eMask = $null } }
+    # r4 (adversary e383b5db A6): the uniform refusal publishes the logical count too
+    if ($classes.Count -lt 2) { return [pscustomobject]@{ ok = $false; reason = "topology-uniform ($($classes.Count) efficiency class(es))"; pMask = $null; eMask = $null; logical = $Map.Count } }
     $top = $classes[-1]
     $p = [int64]0; $e = [int64]0
     foreach ($k in $Map.Keys) {
@@ -5621,7 +5622,7 @@ function Get-CorePartitionScalars($Helper, $Feed, [int64]$BenchMask, [int64]$Loa
     else { foreach ($f in @('pcoreMHzMean', 'ecoreMHzMean', 'pcoreParkedSampleFraction')) { if ($null -eq $cs.$f) { $why[$f] = $(if (@($cs.nonFinite) -contains $f) { 'counter-aggregate-non-finite' } else { 'no-app-samples' }) } } }
     if ($PublishWhy) {
         $topoOk = $false; $benchApplied = $false; $loadApplied = $false; $helperApplied = $false
-        foreach ($f in @('corePartitionTopologyOk', 'benchAffinityApplied', 'partitionLoadApplied')) { $why[$f] = Join-CorePartitionWhy ([string]$why[$f]) $PublishWhy }
+        foreach ($f in @('corePartitionTopologyOk', 'benchAffinityApplied', 'partitionLoadApplied', 'helperAffinityApplied')) { $why[$f] = Join-CorePartitionWhy ([string]$why[$f]) $PublishWhy }
     }
     $pkg = Get-CorePartitionReadyFeed $Feed $notReady
     foreach ($k in $pkg.reasons.Keys) { $why[$k] = $pkg.reasons[$k] }
@@ -5885,15 +5886,17 @@ public sealed class MlvCorePartitionLoad {
                 $f = $s = $x = $null; try { $f = Get-Process -Id $q.r.pid -ea 0; $s = $f.StartTime.ToUniversalTime().Ticks } catch { }; try { $x = [string]$f.Path } catch { }
                 if (($s -and $s -ne $q.r.startUtcTicks) -or ($x -and !(& $ie $x))) { $gone = $true } elseif (!($s -and $x -or $q.r.pinned)) { $gone = $null }
             }
+            # PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r4 (adversary e383b5db A1): a poll whose affinity read fails, or whose liveness is unknown, is an
+            # unread poll: Or = -1 breaks the fold (And -ne Or), so the observed / applied field fails instead of skipping the poll.
             if ($gone -eq $false) {
-                try { $v = [int64]$q.p.ProcessorAffinity; $q.r.affinityLast = $v; $q.r.affinityAnd = $q.r.affinityAnd -band $v; $q.r.affinityOr = $q.r.affinityOr -bor $v; $q.r.priorityLast = [string]$q.p.PriorityClass } catch { }
+                try { $v = [int64]$q.p.ProcessorAffinity; $q.r.affinityLast = $v; $q.r.affinityAnd = $q.r.affinityAnd -band $v; $q.r.affinityOr = $q.r.affinityOr -bor $v; $q.r.priorityLast = [string]$q.p.PriorityClass } catch { $q.r.affinityOr = -1 }
                 $q.r.lastSeenUtcTicks = & $clk; $q.r.aliveMs = $mo; if ($k -eq $own -and $loadOn) { $lb = $bn }
             } elseif ($gone) {
                 if ($k -eq $own) { if ($loadOn) { $q.r.loadJoined = $ld.Halt(); $loadOn = $false; & $lc $q.r }; $own = $null }
                 # r5: 2 marks a retired tracked key: its liveness query saw the process exit, or (CORE-PARTITION-HELPER-PID-REUSE-1) the identity re-read
                 # above read another process on its pid. Either way a later listing that carries the key is another process (seen below).
                 $q.r.goneUtcTicks = & $clk; $q.r.goneMs = & $ms; $live.Remove($k); $seen[$k] = 2
-            }
+            } else { $q.r.affinityOr = -1 }
         }
         if ($null -eq $lu -and $lf -and (Test-Path -LP $lf)) {
             try { $lu = $dt::new([int64]([IO.File]::ReadAllText($lf).Trim()), [DateTimeKind]::Utc) } catch { }
@@ -5905,7 +5908,8 @@ public sealed class MlvCorePartitionLoad {
             $me = & $ms
             # PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r2 (A3): the helper's own mask at every poll of the measured window, folded (And / Or). r3: the fold
             # starts from And = -1 (every bit) and Or = 0 (the record's initial values), so a record with no poll keeps And -ne Or and is never applied.
-            try { $v = [int64][Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity; $rec.helperAffinityAnd = $rec.helperAffinityAnd -band $v; $rec.helperAffinityOr = $rec.helperAffinityOr -bor $v } catch { }
+            # r4 (adversary e383b5db A2): a failed read of the helper's own mask is an unread poll; Or = -1 fails helperAffinityApplied.
+            try { $v = [int64][Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity; $rec.helperAffinityAnd = $rec.helperAffinityAnd -band $v; $rec.helperAffinityOr = $rec.helperAffinityOr -bor $v } catch { $rec.helperAffinityOr = -1 }
             $ps = @(Get-Process -Name $appName -ea 0)
             foreach ($p in $ps) {
                 # The handle is opened before the reads and kept with a pending entry ($pe.o). While the process it holds has not exited, that process holds the pid,

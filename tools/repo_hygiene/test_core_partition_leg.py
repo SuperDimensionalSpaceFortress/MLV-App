@@ -1333,8 +1333,12 @@ class CorePartitionGeneratorTests(unittest.TestCase):
             for name in ("function Get-CorePartitionTopology", "function Test-CorePartitionMaskClass", "function Format-CorePartitionMask", "MlvCorePartitionLoad",
                          "ReadCategory()", "'Parking Status'", "MLV_CP_DEADLINE_MS", "$cw.ElapsedMilliseconds -ge $deadline",
                          # r3 (adversary 3de0b9ef A1, A3): the per-poll folds of the app's and the helper's own mask reach the encoded helper
-                         "$q.r.affinityAnd=$q.r.affinityAnd -band $v", "$rec.helperAffinityAnd=$rec.helperAffinityAnd -band $v", "logical=$n"):
+                         "$q.r.affinityAnd=$q.r.affinityAnd -band $v", "$rec.helperAffinityAnd=$rec.helperAffinityAnd -band $v", "logical=$n",
+                         # r4 (adversary e383b5db A2, A6): a failed read of the helper's own mask breaks its fold; the uniform refusal carries the count
+                         "catch {$rec.helperAffinityOr=-1}", "logical=$Map.Count"):
                 self.assertIn(name, src, f.name)
+            # r4 (adversary e383b5db A1): both unread app polls break the fold (the failed affinity read and the unknown liveness)
+            self.assertEqual(src.count("$q.r.affinityOr=-1"), 2, f.name)
             self.assertLess(len(m.group(1)), 32000)
             h = self.tmp / (f.stem + ".helper.ps1")
             h.write_text(src, encoding="utf-8")
@@ -5735,6 +5739,17 @@ $tc = Test-CorePartitionMaskClass $map 65535 @(786432)
 $map28 = @{}; for ($i = 0; $i -lt 28; $i++) { $map28["0,$i"] = $(if ($i -lt 16) { 1 } else { 0 }) }
 $tc28 = Test-CorePartitionMaskClass $map28 65535 @(786432)
 $r.classCheck = @($tc.ok, $tc.pMask, $tc.eMask, $tc.logical, $tc28.ok, $tc28.eMask, $tc28.logical)
+# r4 (adversary e383b5db A1, A2): the helper marks an unread poll with Or = -1; the scalars must fail on it
+$r.unpinnedUnreadPoll = (S (Rec "`"affinityFirst`":$all,`"affinityLast`":$all,`"affinityAnd`":$all,`"affinityOr`":-1") 0).appAffinityObserved
+$r.pinnedUnreadPoll = (S (Rec "`"affinityFirst`":$p,`"affinityLast`":$p,`"affinityAnd`":$p,`"affinityOr`":-1") $p).benchAffinityApplied
+$r.helperUnreadPoll = (S (Rec $steady '"helperAffinityObserved":786432,"helperAffinityAnd":786432,"helperAffinityOr":-1') $p).helperAffinityApplied
+# r4 (adversary e383b5db A6): a uniform host publishes its logical count with the refusal
+$mapU = @{}; for ($i = 0; $i -lt 32; $i++) { $mapU["0,$i"] = 0 }
+$tcU = Test-CorePartitionMaskClass $mapU 65535 @(786432)
+$r.uniformCheck = @($tcU.ok, $tcU.logical)
+# r4 (adversary e383b5db A9): a publication failure names helperAffinityApplied among the fields it forced false
+$sPub = Get-CorePartitionScalars (Rec $steady) $feed $p 0 0 $w $null $false @mp -PublishWhy 'core-partition-json-unpublished' -HelperAffinity 786432
+$r.publishWhy = @($sPub.helperAffinityApplied, [string]$sPub.corePartitionNullReasons)
 $r | ConvertTo-Json -Depth 6 -Compress
 """
 
@@ -5781,6 +5796,20 @@ class HybridPCoreJobScalarTests(unittest.TestCase):
         self.assertEqual(self.r["topology"], ["0x0FFFF", "0xFFFF0000", 32, "0x0FFFF", "0xFFF0000", 28, True],
                          "a 28-CPU host passes the subset check (topologyOk) but publishes its own E mask and count")
         self.assertEqual(self.r["classCheck"], [True, 65535, 4294901760, 32, True, 268369920, 28])
+
+    def test_r4_an_unread_poll_fails_every_folded_field(self) -> None:
+        # adversary e383b5db A1 / A2: the helper writes Or = -1 for a poll it could not read; no field may pass on that record
+        self.assertNotEqual(self.r["unpinnedUnreadPoll"], "0xFFFFFFFF")
+        self.assertIs(self.r["pinnedUnreadPoll"], False)
+        self.assertIs(self.r["helperUnreadPoll"], False)
+
+    def test_r4_the_uniform_refusal_and_the_publish_failure_keep_their_diagnostics(self) -> None:
+        # adversary e383b5db A6: the uniform-class refusal still publishes the logical count
+        self.assertEqual(self.r["uniformCheck"], [False, 32])
+        # adversary e383b5db A9: helperAffinityApplied forced false by a publication failure names that reason
+        applied, reasons = self.r["publishWhy"]
+        self.assertIs(applied, False)
+        self.assertRegex(reasons, r"(^|;)helperAffinityApplied=[^;]*core-partition-json-unpublished")
 
 
 if __name__ == "__main__":
