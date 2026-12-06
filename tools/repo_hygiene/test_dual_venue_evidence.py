@@ -10006,6 +10006,7 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
     CARD = "PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1"
     HELPER = "0xC0000"   # logical CPUs 18 and 19: E-cores on an 8P+16E part whose P-core logical CPUs come first (0..15)
     PCORE = "0xFFFF"     # logical CPUs 0..15: the eight P-cores with HT
+    ALL = "0xFFFFFFFF"   # all 32 logical CPUs, as the job formats the app's observed mask (Format-CorePartitionMask)
 
     def setUp(self) -> None:
         try:
@@ -10042,6 +10043,23 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
                 self.jsonschema.validate(spec, self.schema)
                 self.assertEqual(spec, self.expected(rel, source))
                 self.assertEqual(list(spec), list(source), "the source's keys in the source's order")
+
+    def test_an_unpinned_arm_fails_when_the_app_inherits_a_p_core_only_mask(self) -> None:
+        """Adversary A1 on 4e51cf45: with no bench mask the job sets no affinity, so an unpinned arm whose app inherits a restricted mask (a venue agent at
+        ProcessorAffinity 0xFFFF, say) ran P-core only and is no unrestricted control. Each unpinned arm must gate the app's observed mask on all 32 CPUs."""
+        def passes(criteria: list, summary: dict) -> bool:
+            return all(c["op"] == "eq" and summary.get(c["metric"]) == c["value"] for c in criteria)
+        good = {"lookAssistForced": True, "lookFlavorReported": "cinematic", "corePartitionTopologyOk": True, "appAffinityObserved": self.ALL}
+        unpinned = [rel for rel in HYBRID_UM_LEGS if "-unpinned-" in rel]
+        self.assertEqual(len(unpinned), 3)
+        for rel in unpinned:
+            spec = json.loads((DV / rel).read_text(encoding="utf-8"))
+            for role in ("acceptance", "supplementary"):
+                with self.subTest(leg=rel, role=role):
+                    criteria = spec["criteria"][role]["cpu"]
+                    self.assertTrue(passes(criteria, good))
+                    for inherited in ("0x0FFFF", "0xFFFF0000", f"{self.ALL}/0x0FFFF"):   # P-core only, E-core only, narrowed mid-run (first/last)
+                        self.assertFalse(passes(criteria, dict(good, appAffinityObserved=inherited)), inherited)
 
     def test_the_bench_and_helper_masks_share_no_cpu_and_look_assist_is_on_everywhere(self) -> None:
         self.assertEqual(int(self.PCORE, 16) & int(self.HELPER, 16), 0)
