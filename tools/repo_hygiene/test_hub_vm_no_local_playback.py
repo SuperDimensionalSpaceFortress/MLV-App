@@ -2675,7 +2675,7 @@ HUB_HOST_LIST_COPIES = {"platform/qt/HubHostPlaybackGuard.h"} | {f"tools/profili
 # caller could preset), so a literal host compared against COMPUTERNAME is a copy too; the variable form stays a marker for any new copy.
 HUB_HOST_LIST_COPY_MARKERS = (re.compile(r"\$hubHostsNoLocalPlayback\s*=", re.IGNORECASE),
                               re.compile(r"\[string\]\s*::\s*Equals\s*\(\s*'[^']*'\s*,\s*(?:\(\s*)+\[string\]\s*\$env:COMPUTERNAME\b", re.IGNORECASE),
-                              re.compile(r"\bkHubHosts\s*\[[^\]]*\]\s*=?\s*\{"))
+                              re.compile(r"\bkHubHosts\s*\[[^\]\x00]*\]\s*=?\s*\{"))
 # The one guard condition line of a launcher: each hub host is one ordinal compare, joined by -or, then the exact override compare.
 # r16 fix iteration 1 (adversary A1 on 38fdfaa7): COMPUTERNAME is trimmed by the -replace operator (.NET regex \s is the set
 # Char.IsWhiteSpace, the set String.Trim() removes), because an ETS ScriptMethod named Trim on System.String wins over .Trim().
@@ -2955,6 +2955,11 @@ def _hub_host_census_code_lines(path: Path, rel: str) -> list[str]:
         readings = [text]
         if "??" in text:
             readings.append(re.sub(r"\?\?[=(/)'<!>-]", lambda m: _C_TRIGRAPHS[m.group(0)], text))
+        # r18 (carried adversary A6 on 03ebd5d2): the digraphs <: :> <% %> %: are the tokens [ ] { } #, so each reading is read a
+        # second time with them spelled canonically. C's rule (every <: is a digraph) is used: C++'s exception (`<::` before a
+        # character that is not `:` or `>`) only ever yields a `<`, which builds no marker, so reading more is the safe side.
+        readings += [re.sub(r"<:|:>|<%|%>|%:", lambda m: _C_DIGRAPHS[m.group(0)], r) for r in readings
+                     if re.search(r"<:|:>|<%|%>|%:", r)]
         out = [ln for reading in readings
                for ln in [_HUB_HOST_READING_BREAK, *(_c_line_scan(ln, start)[2] for ln, start in _c_logical_lines(reading))]]
     else:
@@ -3082,6 +3087,7 @@ _C_RAW_PREFIX = re.compile(r"(?:^|[^\w])(?:u8|[uUL])?R\Z")
 _C_DIGIT_SEPARATOR = re.compile(r"(?<![\w.'])\.?\d[\w.']*\Z")
 # Translation phase 1 (C, and C++ before C++17): each trigraph is its character, so `??/` + newline is a splice (adversary pass 25 A7).
 _C_TRIGRAPHS = {"??=": "#", "??(": "[", "??/": "\\", "??)": "]", "??'": "^", "??<": "{", "??!": "|", "??>": "}", "??-": "~"}
+_C_DIGRAPHS = {"<:": "[", ":>": "]", "<%": "{", "%>": "}", "%:": "#"}
 
 
 def _c_line_scan(line: str, state) -> tuple[bool, object, str]:
@@ -3201,10 +3207,13 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         # subtree or an unreadable file fails) and the same code text (logical lines; a comment is not a copy).
         files = _hub_host_census_files()
         _hub_host_census_prime(files)
+        # r18 (carried adversary A6 on 03ebd5d2): the code text is read whole, as the mention census reads it (r17), so a declaration
+        # whose tokens sit on several lines (`kHubHosts[]` NEWLINE `= {`, a guard compare split inside its parentheses) is a copy; a
+        # reading break (NUL) is no blank, so two readings never join.
         for path, rel in files:
-            for ln in _hub_host_census_code_lines(path, rel):
-                if any(marker.search(ln) for marker in HUB_HOST_LIST_COPY_MARKERS):
-                    found.add(rel)
+            code = "\n".join(_hub_host_census_code_lines(path, rel))
+            if any(marker.search(code) for marker in HUB_HOST_LIST_COPY_MARKERS):
+                found.add(rel)
         self.assertEqual(sorted(HUB_HOST_LIST_COPIES), sorted(found))
 
     # adversary A2 on 76728e64: the marker census above missed the lint's own copies (HostNames, $hostMarker), which name the hub by a
@@ -3906,6 +3915,74 @@ class HubHostListCopyCensusTests(unittest.TestCase):
                 self.assertEqual({"tools/gen.py": want} if want else {}, self._mentions_of("tools/gen.py", src))
             checked += 1
         self.assertEqual(300, checked)
+
+    def _copies_found_with(self, files: dict[str, str], copies: set[str]) -> unittest.TestResult:
+        """Run the list-copy census on a tree of FILES with HUB_HOST_LIST_COPIES set to COPIES: it passes only when the census finds
+        exactly COPIES (a missed copy and a comment read as one both fail)."""
+        result = unittest.TestResult()
+        with mock.patch.object(sys.modules[__name__], "ROOT", self._census_tree(files)), \
+                mock.patch.object(sys.modules[__name__], "HUB_HOST_LIST_COPIES", set(copies)):
+            HubHostListCopyCensusTests("test_no_unpinned_copy_of_the_list_exists").run(result)
+        return result
+
+    def test_red_r18_a_declaration_across_lines_or_in_digraphs_is_a_copy(self):
+        # r18 (carried adversary A6 on 03ebd5d2, introduced/major): the marker census matched one logical line at a time and only the
+        # canonical punctuation, so `kHubHosts[]` NEWLINE `= {...}` and the digraph spelling `kHubHosts<::> = <% ... %>` were no copy.
+        # Sibling: a launcher guard compare split across lines inside its parentheses (PowerShell continues a line inside `(`).
+        copies = {
+            "tools/a6.h": 'static const char *const kHubHosts[]\n= {"OTHER-HOST"};\n',
+            "tools/a6d.h": 'static const char *const kHubHosts<::> = <% "OTHER-HOST" %>;\n',
+            "tools/a6e.cpp": 'static const char *const kHubHosts\n<:\n2\n:>\n<%\n"OTHER-HOST", "X-Y" %>;\n',
+            "tools/a6f.c": 'static const char *const kHubHosts /* n */\n[ ] // size\n= /* list */ {"OTHER-HOST"};\n',
+            "tools/a6g.c": '%:define N 2\nstatic const char *const kHubHosts<:N:>=<%"OTHER-HOST"%>;\n',
+            "tools/a6.ps1": "if ([string]::Equals(\n    'OTHER-HOST',\n    ([string]$env:COMPUTERNAME))) { exit 17 }\n",
+        }
+        quiet = {
+            "tools/q1.h": '// static const char *const kHubHosts[]\n// = {"OTHER-HOST"};\n',
+            "tools/q2.h": '/* static const char *const kHubHosts<::>\n= <% "OTHER-HOST" %>; */\nint n = 1;\n',
+            "tools/q3.h": 'static const char *const kOtherHosts<::>\n= <% "OTHER-HOST" %>;\n',
+            "tools/q4.h": '// static const char *const kHubHosts[]\n{ int n = 1; }\n',
+            "tools/q5.ps1": "<#\nif ([string]::Equals(\n    'OTHER-HOST',\n    ([string]$env:COMPUTERNAME))) { exit 17 }\n#>\n",
+        }
+        for rel, body in {**copies, **quiet}.items():
+            with self.subTest(rel=rel):
+                result = self._copies_found_with({rel: body}, {rel} if rel in copies else set())
+                self.assertEqual([], result.failures + result.errors, f"the list-copy census misread {rel}")
+
+    def test_red_r18_the_census_agrees_with_the_declaration_grammar_on_generated_spellings(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A6 on 03ebd5d2 is a lexing defect): generated C/C++ declarations of kHubHosts, each token
+        # spelled canonically or as its digraph (<: :> <% %>), an optional size and `=`, and between tokens a blank, a newline, a block
+        # comment, a line comment or a splice. The oracle is the construction: every positive IS a brace-initialized kHubHosts array
+        # declaration by the C/C++ grammar, and every decoy is not code (each line commented out) or declares another name. The census
+        # must find exactly the positives.
+        rng = random.Random(20261206)
+        word = re.compile(r"\w")
+
+        def spell(name: str) -> str:
+            toks = ["static", "const", "char", "*", "const", name, rng.choice(["[", "<:"])]
+            toks += [rng.choice(["2", "kN"])] if rng.random() < 0.4 else []
+            toks += [rng.choice(["]", ":>"])] + (["="] if rng.random() < 0.7 else [])
+            toks += [rng.choice(["{", "<%"]), '"OTHER-HOST"'] + ([",", '"X-Y"'] if rng.random() < 0.5 else [])
+            toks += [rng.choice(["}", "%>"]), ";"]
+            out = toks[0]
+            for prev, tok in zip(toks, toks[1:]):
+                seps = [" ", "\n", " /* c */ ", "\t\n  ", "\n// note\n", " \\\n"]
+                if not (word.search(prev[-1]) and word.search(tok[0])):
+                    seps.append("")
+                out += rng.choice(seps) + tok
+            return out + "\n"
+
+        files: dict[str, str] = {}
+        copies: set[str] = set()
+        for k in range(120):
+            suffix = rng.choice([".h", ".hpp", ".c", ".cpp", ".cu"])
+            files[f"tools/p{k}{suffix}"] = spell("kHubHosts")
+            copies.add(f"tools/p{k}{suffix}")
+            files[f"tools/n{k}{suffix}"] = spell(rng.choice(["kOtherHosts", "kHubHostsOld", "xkHubHosts"]))
+            files[f"tools/c{k}{suffix}"] = "".join("// " + ln + "\n" for ln in spell("kHubHosts").split("\n")[:-1]) + "int n = 1;\n"
+        result = self._copies_found_with(files, copies)
+        self.assertEqual([], result.failures + result.errors, "the list-copy census disagrees with the declaration grammar")
+        self.assertEqual(360, len(files))
 
     def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
         # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
