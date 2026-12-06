@@ -6,6 +6,8 @@
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QStringList>
 
 #include <algorithm>
@@ -14,6 +16,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <set>
+#include <tuple>
 
 namespace rawlevels
 {
@@ -221,6 +225,47 @@ bool pairIsWritable( int blackX10, int white, int headerBlack, int headerWhite, 
     return white * 10 - blackX10 >= ( 256 / levelScale( bpp ) ) * 10;
 }
 
+/* r12 (sol r9 B5): the stamps THIS process measured. A receipt carries its stamp in from disk, another session or another
+ * build, and every field of it (version, clip key, header pair, measured pair, verdict) is a claim a hand edit can forge;
+ * a forged "w=corrected" with measuredWhite == rawWhite == 12000 under the real key was reused with zero reads. Only a
+ * stamp this process wrote from its own COMPLETE measurement is reused, or shown in the badge as a measurement. Keyed by
+ * the exact tuple stamp() writes; process-local and mutex-guarded (the GUI and batch threads both resolve). */
+using StampRecord = std::tuple<QString, int, int, int, int, int, QString>;
+
+StampRecord stampRecord( ReceiptSettings *receipt )
+{
+    return StampRecord( receipt->rawLevelsClipKey(), receipt->rawLevelsValidatorVersion(), receipt->rawLevelsHeaderBlack(),
+                        receipt->rawLevelsHeaderWhite(), receipt->rawLevelsMeasuredBlack(),
+                        receipt->rawLevelsMeasuredWhite(), receipt->rawLevelsVerdict() );
+}
+
+QMutex &measuredStampsMutex()
+{
+    static QMutex mutex;
+    return mutex;
+}
+
+std::set<StampRecord> &measuredStamps()
+{
+    static std::set<StampRecord> stamps;
+    return stamps;
+}
+
+void recordMeasuredStamp( ReceiptSettings *receipt )
+{
+    const StampRecord record = stampRecord( receipt );
+    QMutexLocker lock( &measuredStampsMutex() );
+    measuredStamps().insert( record );
+}
+
+bool stampMeasuredHere( ReceiptSettings *receipt )
+{
+    if( receipt->rawLevelsValidatorVersion() != kValidatorVersion ) return false;
+    const StampRecord record = stampRecord( receipt );
+    QMutexLocker lock( &measuredStampsMutex() );
+    return measuredStamps().count( record ) != 0;
+}
+
 bool stampMatches( ReceiptSettings *receipt, int headerBlack, int headerWhite, const QString &key, int bpp )
 {
     /* r6 pass 7 (b6d19a48 A6): the pair check guards a reused AUTO result only. A User / Pasted pair is deliberate and
@@ -234,7 +279,8 @@ bool stampMatches( ReceiptSettings *receipt, int headerBlack, int headerWhite, c
      || key.endsWith( QStringLiteral( "|h!" ) ) /* r8 (b6d19a48 A5): an unreadable payload never vouches for a stamp */
      || receipt->rawBlack() == -1
      || receipt->rawWhite() == -1
-     || !storedVerdictIsMeasured( receipt, nullptr, nullptr ) )
+     || !storedVerdictIsMeasured( receipt, nullptr, nullptr )
+     || !stampMeasuredHere( receipt ) /* r12 (sol r9 B5): a receipt-borne claim is never a measurement */ )
         return false;
     return true;
 }
@@ -884,24 +930,28 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
     }
 
     const QString key = clipKey( mlvObject );
-    auto measure = [&]()
+    /* `judged` is the pair the data is judged against: the header, or a pasted claim (r12, sol r9 B1). The stamp always
+     * records the clip's real header pair. */
+    auto measure = [&]( const Input &judged )
     {
         /* r2 pass 3 A13 (f89f0590): a measurement that cannot allocate its frame buffer / histograms (or whose reader
          * throws) is an incomplete abstention, never an exception escaping the import. */
         try
         {
-            r.verdict = validate( input, reader ? reader : defaultReader( mlvObject ), clock );
+            r.verdict = validate( judged, reader ? reader : defaultReader( mlvObject ), clock );
         }
         catch( const std::exception & )
         {
             r.verdict = Verdict();
             abstainBoth( &r.verdict, QStringLiteral( "error" ) );
-            r.verdict.blackToApply = input.headerBlack;
-            r.verdict.whiteToApply = input.headerWhite;
+            r.verdict.blackToApply = judged.headerBlack;
+            r.verdict.whiteToApply = judged.headerWhite;
         }
         r.measured = true;
-        stamp( receipt, r.verdict, input.headerBlack, input.headerWhite, key,
-               verdictIsComplete( r.verdict, input.frameCount ) );
+        const bool complete = verdictIsComplete( r.verdict, input.frameCount );
+        stamp( receipt, r.verdict, input.headerBlack, input.headerWhite, key, complete );
+        /* r12 (sol r9 B5): only a complete measurement made here becomes a reusable stamp */
+        if( complete ) recordMeasuredStamp( receipt );
     };
     auto applyVerdict = [&]()
     {
@@ -913,7 +963,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
 
     if( forced )
     {
-        measure();
+        measure( input );
         applyVerdict();
         r.action = QStringLiteral( "forced" );
         /* r6 (pass 6 A3, 877fb79e): a QUEUED Auto-fix survives until a usable open. An incomplete measurement (a
@@ -932,7 +982,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         case SourceUser:
             if( policy.enabled && !stampCurrent )
             {
-                measure();
+                measure( input );
                 r.action = QStringLiteral( "kept_user_measured" );
             }
             else r.action = QStringLiteral( "kept_user" );
@@ -949,7 +999,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             if( stampCurrent && autoLevelsMatchStamp( receipt ) ) r.action = QStringLiteral( "reuse" );
             else if( policy.enabled )
             {
-                measure();
+                measure( input );
                 applyVerdict();
                 r.action = QStringLiteral( "remeasured" );
             }
@@ -959,7 +1009,16 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             if( stampCurrent ) r.action = QStringLiteral( "kept_pasted" );
             else if( policy.enabled )
             {
-                measure();
+                /* r12 (sol r9 B1): the pasted pair is a CLAIM, and the data is judged against it, not through the
+                 * header's verdict: CORRECTED then means "the data contradicts the pasted value" and AGREES "the data
+                 * supports it". A component left at -1 claims the header. (Judged against the header, a pasted 16200 over
+                 * a 6000 edge on a 2047/6000 clip "agreed" and was kept, and a pasted 6010 on a 16200 header was
+                 * rewritten to the edge.) */
+                Input claim = input;
+                if( receipt->rawBlack() != -1 )
+                    claim.headerBlack = static_cast<int>( std::lround( receipt->rawBlack() / 10.0 ) );
+                if( receipt->rawWhite() != -1 ) claim.headerWhite = receipt->rawWhite();
+                measure( claim );
                 /* r1 pass 2 A6 (a054d98f): only a COMPLETE measurement corrects pasted levels, component by component;
                  * the receipt turns Auto only when both levels are then exactly the verdict's, otherwise it stays
                  * pasted (a later reopen never rewrites the kept component). */
@@ -988,7 +1047,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             if( !blackIsHeader || !whiteIsHeader )
             {
                 receipt->setRawLevelsSource( SourceUser );
-                if( policy.enabled ) measure();
+                if( policy.enabled ) measure( input );
                 r.action = QStringLiteral( "legacy_user" );
             }
             else if( !policy.enabled )
@@ -998,7 +1057,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             }
             else
             {
-                measure();
+                measure( input );
                 applyVerdict();
                 r.action = QStringLiteral( "validated" );
             }
@@ -1073,8 +1132,13 @@ QString tooltipText( ReceiptSettings *receipt )
     const QString whiteToken = verdict.split( QLatin1Char( ' ' ), Qt::SkipEmptyParts ).value( 1 ).mid( 2 );
     /* A correction counts only with its measurement on record; a level "suggested by the data" is a measured correction
      * or a header the data agreed with, never a header substituted for an abstention. */
-    const bool blackCorrected = blackDecision == QLatin1String( "corrected" ) && receipt->rawLevelsMeasuredBlack() >= 0;
-    const bool whiteCorrected = whiteDecision == QLatin1String( "corrected" ) && receipt->rawLevelsMeasuredWhite() >= 0;
+    /* r12 (sol r9 B5): a correction or a "data suggests" value is a MEASUREMENT claim, shown only for a stamp this process
+     * measured; a receipt-borne verdict and measured pair are claims, never a measurement. */
+    const bool measuredHere = stampMeasuredHere( receipt );
+    const bool blackCorrected = measuredHere && blackDecision == QLatin1String( "corrected" )
+                             && receipt->rawLevelsMeasuredBlack() >= 0;
+    const bool whiteCorrected = measuredHere && whiteDecision == QLatin1String( "corrected" )
+                             && receipt->rawLevelsMeasuredWhite() >= 0;
     if( receipt->rawLevelsSource() == SourceAuto && ( blackCorrected || whiteCorrected ) )
     {
         /* a correction is shown only when the applied levels are the corrected ones and differ from the header */
@@ -1095,9 +1159,11 @@ QString tooltipText( ReceiptSettings *receipt )
     {
         /* r2 pass 3 A2 (f89f0590): an "agrees" counts only with its measurement on record too */
         const bool blackKnown = blackCorrected
-                             || ( blackDecision == QLatin1String( "agrees" ) && receipt->rawLevelsMeasuredBlack() >= 0 );
+                             || ( measuredHere && blackDecision == QLatin1String( "agrees" )
+                                  && receipt->rawLevelsMeasuredBlack() >= 0 );
         const bool whiteKnown = whiteCorrected
-                             || ( whiteDecision == QLatin1String( "agrees" ) && receipt->rawLevelsMeasuredWhite() >= 0 );
+                             || ( measuredHere && whiteDecision == QLatin1String( "agrees" )
+                                  && receipt->rawLevelsMeasuredWhite() >= 0 );
         if( !blackKnown || !whiteKnown ) return QString();
         const int suggestedBlack = blackCorrected ? receipt->rawLevelsMeasuredBlack() : headerBlack;
         const int suggestedWhite = whiteCorrected ? receipt->rawLevelsMeasuredWhite() : headerWhite;

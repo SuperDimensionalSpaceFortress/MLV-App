@@ -158,11 +158,13 @@ bool verdictIsComplete( const Verdict &verdict, uint32_t frameCount );
  *   3 header pinned         -> header
  *   1 auto, same stamp      -> reuse without measuring
  *   1 auto, changed stamp   -> re-measure (enabled) / keep (disabled)
- *   4 pasted                -> measure once: CORRECTED parts applied (source 1), else the pasted values stay
+ *   4 pasted                -> measure once, judged against the PASTED pair (r12): parts the data contradicts are
+ *                              corrected (source 1 when the pair is then the verdict's), else the pasted values stay
  *   0 legacy == header / -1 -> validate (source 1); disabled -> source 5, no measurement
  *   0 legacy != header      -> treated as user (source 2)
  *   5 off                   -> keep, no measurement
- * The stamp is (validator version, header black, header white). Updates the Look Assist baseline raw fields when the
+ * The stamp is (validator version, header black, header white), and it is reused only when THIS process measured it
+ * (r12: a receipt-borne measurement claim is never trusted). Updates the Look Assist baseline raw fields when the
  * baseline is valid and the levels changed. reader / clock default to defaultReader / a monotonic clock. */
 Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
                                     mlvObject_t *mlvObject,
@@ -182,7 +184,8 @@ bool sourceOwnsLevels( int source );
 
 /* The ONE field string for the GUI log (raw_levels.validate) and the batch log ([BATCH] RAW_LEVELS). */
 QString formatRawLevelsFields( const Resolution &resolution );
-/* The session-list badge tooltip; empty when there is nothing to say. */
+/* The session-list badge tooltip; empty when there is nothing to say. A correction or a "data suggests" value is shown
+ * only for a stamp this process measured (r12). */
 QString tooltipText( ReceiptSettings *receipt );
 /* (The receipt XML of these fields lives in RawLevelsReceiptXml.h, header-only.) */
 

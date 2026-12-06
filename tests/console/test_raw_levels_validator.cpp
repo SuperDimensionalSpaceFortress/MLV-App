@@ -1136,13 +1136,19 @@ TEST(RawLevelsValidator, R3A7_TheGapIsComparedExactlyInTenths)
         const rawlevels::Resolution res = rawlevels::resolveReceiptRawLevels(
             &pasted, &clip.video, rawlevels::importPolicy( true ),
             siteReader( []( uint32_t, int, int k ) -> uint16_t { return k < 64 ? 6000 : 3000; } ), fakeClock() );
-        ASSERT_TRUE( res.verdict.white == Decision::Corrected );
-        ASSERT_EQ( 6000, res.verdict.whiteToApply );
+        // r12 (sol r9 B1): the pasted pair is judged as the claim, so the white edge is range-checked against the PASTED
+        // black in effect (rounded to whole codes) inside the validator; finish() still refuses the rest exactly in tenths.
+        const int claimBlack = static_cast<int>( std::lround( blackX10 / 10.0 ) );
+        const bool validatorRefuses = 6000 - claimBlack < 256;
+        ASSERT_TRUE( res.verdict.white == ( validatorRefuses ? Decision::Abstain : Decision::Corrected ) );
+        ASSERT_EQ( validatorRefuses ? 16200 : 6000, res.verdict.whiteToApply );
+        ASSERT_TRUE( !validatorRefuses || res.verdict.whiteReason == QStringLiteral( "range" ) );
         const Fraction gap{ 6000LL * 10 - blackX10, 10 };
         const bool oracleRefuses = gap < minGap;
+        ASSERT_TRUE( !validatorRefuses || oracleRefuses ); // the rounding never refuses a pair the exact oracle keeps
         ASSERT_EQ( blackX10, pasted.rawBlack() );
         ASSERT_EQ( oracleRefuses ? 16200 : 6000, pasted.rawWhite() );
-        ASSERT_EQ( oracleRefuses, res.action.contains( QStringLiteral( "inverted_pair_refused" ) ) );
+        ASSERT_EQ( oracleRefuses && !validatorRefuses, res.action.contains( QStringLiteral( "inverted_pair_refused" ) ) );
         if( oracleRefuses ) ++refusedCount; else ++keptCount;
     }
     ASSERT_EQ( 60, refusedCount );   // 57441 .. 57500
