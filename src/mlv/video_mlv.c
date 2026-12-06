@@ -3305,16 +3305,67 @@ static int mlv_block_type_known(const uint8_t * type)
     return 0;
 }
 
+/* r8 (sol A1 on 9272f19b) test hook: the n-th walk validator read from now on (n >= 1) fails once, as a stream error
+ * (fread returns 0 with ferror set); 0 = off. mlvWalkReadFailurePendingForTesting returns the reads still to go (0 once
+ * it fired, or when off). */
+static int64_t g_mlv_walk_read_failure_for_testing = 0;
+
+void mlvSetWalkReadFailureForTesting(int64_t nth)
+{
+#if defined(__GNUC__)
+    __atomic_store_n(&g_mlv_walk_read_failure_for_testing, nth > 0 ? nth : 0, __ATOMIC_RELEASE);
+#else
+    g_mlv_walk_read_failure_for_testing = nth > 0 ? nth : 0;
+#endif
+}
+
+int64_t mlvWalkReadFailurePendingForTesting(void)
+{
+#if defined(__GNUC__)
+    return __atomic_load_n(&g_mlv_walk_read_failure_for_testing, __ATOMIC_ACQUIRE);
+#else
+    return g_mlv_walk_read_failure_for_testing;
+#endif
+}
+
+static int mlv_walk_read_take_failure_for_testing(void)
+{
+#if defined(__GNUC__)
+    int64_t left = __atomic_load_n(&g_mlv_walk_read_failure_for_testing, __ATOMIC_ACQUIRE);
+    while (left > 0)
+    {
+        if (__atomic_compare_exchange_n(&g_mlv_walk_read_failure_for_testing, &left, left - 1, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            return left == 1;
+    }
+    return 0;
+#else
+    if (g_mlv_walk_read_failure_for_testing <= 0) return 0;
+    return --g_mlv_walk_read_failure_for_testing == 0;
+#endif
+}
+
+/* r8 (sol A1 on 9272f19b): every read the walk's validators make is of bytes the measured file_size says exist, so a
+ * short read there (a stream error, or the file shrank during the open) is an I/O failure, never damage: it sets
+ * *io_failed (sticky; NULL = not recorded) and returns 0. Moves the file position. */
+static int mlv_walk_read(FILE * file, uint64_t pos, void * buf, size_t want, int * io_failed)
+{
+    file_set_pos(file, pos, SEEK_SET);
+    if (!mlv_walk_read_take_failure_for_testing() && fread(buf, 1, want, file) == want) return 1;
+    clearerr(file);
+    if (io_failed) *io_failed = 1;
+    return 0;
+}
+
 /* A sane block at pos: known type, blockSize >= 16 and inside the file, and a VIDF/AUDF whose header and frameSpace
- * fit in it. Moves the file position. */
-static int mlv_block_is_sane(FILE * file, uint64_t pos, uint64_t file_size, uint32_t * size_out)
+ * fit in it. Moves the file position. r8: a failed read sets *io_failed (see mlv_walk_read). */
+static int mlv_block_is_sane(FILE * file, uint64_t pos, uint64_t file_size, uint32_t * size_out, int * io_failed)
 {
     if (pos >= file_size || file_size - pos < sizeof(mlv_hdr_t)) return 0;
     uint8_t hdr[sizeof(mlv_vidf_hdr_t)];
     const uint64_t left = file_size - pos;
     const size_t want = left < sizeof(hdr) ? (size_t)left : sizeof(hdr);
-    file_set_pos(file, pos, SEEK_SET);
-    if (fread(hdr, 1, want, file) != want) return 0;
+    if (!mlv_walk_read(file, pos, hdr, want, io_failed)) return 0;
     if (!mlv_block_type_known(hdr)) return 0;
     uint32_t size = 0;
     memcpy(&size, hdr + 4, 4);
@@ -3342,12 +3393,12 @@ static int mlv_block_is_sane(FILE * file, uint64_t pos, uint64_t file_size, uint
 /* r6 (luna A1 on f26339e6): the header half of that test (an unknown [A-Z0-9] type and a size inside the file), with
  * no look at the successor. A retagged VIDF is recognised on this and its own VIDF evidence, because its successor can
  * be another retagged VIDF (a tail of several damaged tags). Moves the file position. */
-static int mlv_block_has_unknown_header(FILE * file, uint64_t pos, uint64_t file_size, uint32_t * size_out)
+static int mlv_block_has_unknown_header(FILE * file, uint64_t pos, uint64_t file_size, uint32_t * size_out,
+                                        int * io_failed)
 {
     if (pos >= file_size || file_size - pos < sizeof(mlv_hdr_t)) return 0;
     uint8_t hdr[sizeof(mlv_hdr_t)];
-    file_set_pos(file, pos, SEEK_SET);
-    if (fread(hdr, 1, sizeof(hdr), file) != sizeof(hdr)) return 0;
+    if (!mlv_walk_read(file, pos, hdr, sizeof(hdr), io_failed)) return 0;
     for (int c = 0; c < 4; ++c)
     {
         if (!((hdr[c] >= 'A' && hdr[c] <= 'Z') || (hdr[c] >= '0' && hdr[c] <= '9'))) return 0;
@@ -3360,12 +3411,13 @@ static int mlv_block_has_unknown_header(FILE * file, uint64_t pos, uint64_t file
     return 1;
 }
 
-static int mlv_block_is_unknown_wellformed(FILE * file, uint64_t pos, uint64_t file_size, uint32_t * size_out)
+static int mlv_block_is_unknown_wellformed(FILE * file, uint64_t pos, uint64_t file_size, uint32_t * size_out,
+                                           int * io_failed)
 {
     uint32_t size = 0;
-    if (!mlv_block_has_unknown_header(file, pos, file_size, &size)) return 0;
+    if (!mlv_block_has_unknown_header(file, pos, file_size, &size, io_failed)) return 0;
     const uint64_t next = pos + size;
-    if (next != file_size && !mlv_block_is_sane(file, next, file_size, NULL)) return 0;
+    if (next != file_size && !mlv_block_is_sane(file, next, file_size, NULL, io_failed)) return 0;
     *size_out = size;
     return 1;
 }
@@ -3391,12 +3443,14 @@ typedef struct
 
 static int mlv_vidf_fields_continue_recording(const mlv_vidf_hdr_t * hdr, const mlv_resync_context_t * ctx);
 
-static int mlv_vidf_continues_recording(FILE * file, uint64_t pos, const mlv_resync_context_t * ctx)
+/* r8 (sol A1 siblings): reads a VIDF header only where the file holds one (a sane non-VIDF block near EOF can be
+ * shorter), so a failed read is an I/O failure. */
+static int mlv_vidf_continues_recording(FILE * file, uint64_t pos, uint64_t file_size, const mlv_resync_context_t * ctx,
+                                        int * io_failed)
 {
-    if (!ctx) return 0;
+    if (!ctx || pos >= file_size || file_size - pos < sizeof(mlv_vidf_hdr_t)) return 0;
     mlv_vidf_hdr_t hdr;
-    file_set_pos(file, pos, SEEK_SET);
-    if (fread(&hdr, sizeof(hdr), 1, file) != 1) return 0;
+    if (!mlv_walk_read(file, pos, &hdr, sizeof(hdr), io_failed)) return 0;
     if (memcmp(hdr.blockType, "VIDF", 4) != 0) return 0;
     return mlv_vidf_fields_continue_recording(&hdr, ctx);
 }
@@ -3407,12 +3461,12 @@ static int mlv_vidf_continues_recording(FILE * file, uint64_t pos, const mlv_res
  * writer's block. Moves the file position. r6: on a match, `hdr_out` (when given) receives the block's VIDF header,
  * so the end of the walk can place a retagged last frame that no later VIDF places. */
 static int mlv_block_is_retagged_vidf(FILE * file, uint64_t pos, uint32_t size, const mlv_resync_context_t * ctx,
-                                      mlv_vidf_hdr_t * hdr_out)
+                                      mlv_vidf_hdr_t * hdr_out, int * io_failed)
 {
     if (!ctx || size < sizeof(mlv_vidf_hdr_t)) return 0;
     mlv_vidf_hdr_t hdr;
-    file_set_pos(file, pos, SEEK_SET);
-    if (fread(&hdr, sizeof(hdr), 1, file) != 1) return 0;
+    /* size <= file_size - pos (mlv_block_has_unknown_header), so these bytes exist. */
+    if (!mlv_walk_read(file, pos, &hdr, sizeof(hdr), io_failed)) return 0;
     if (hdr.frameSpace > size - sizeof(mlv_vidf_hdr_t)) return 0;
     if (!mlv_vidf_fields_continue_recording(&hdr, ctx)) return 0;
     if (hdr_out) *hdr_out = hdr;
@@ -3425,7 +3479,7 @@ static int mlv_block_is_retagged_vidf(FILE * file, uint64_t pos, uint32_t size, 
  * or holds at least one packed raw frame on an uncompressed clip. Other compressed classes (LZMA, DELTA, JPEG2K,
  * MCRAW) carry no such check here, so their unknown blocks keep the plain skip. Moves the file position. */
 static int mlv_retag_payload_is_frame(const mlvObject_t * video, FILE * file, uint64_t pos, uint32_t size,
-                                      const mlv_vidf_hdr_t * hdr)
+                                      const mlv_vidf_hdr_t * hdr, int * io_failed)
 {
     const uint64_t head = (uint64_t)sizeof(mlv_vidf_hdr_t) + (uint64_t)hdr->frameSpace;
     if (head >= size) return 0;   /* no payload: no frame */
@@ -3436,8 +3490,8 @@ static int mlv_retag_payload_is_frame(const mlvObject_t * video, FILE * file, ui
     if (vclass & MLV_VIDEO_CLASS_FLAG_LJ92)
     {
         uint8_t soi[2] = { 0, 0 };
-        file_set_pos(file, pos + head, SEEK_SET);
-        if (fread(soi, 1, 2, file) != 2) return 0;
+        if (payload < 2) return 0;   /* r8: no room for FF D8; the two bytes below lie inside the block */
+        if (!mlv_walk_read(file, pos + head, soi, 2, io_failed)) return 0;
         return soi[0] == 0xFF && soi[1] == 0xD8;
     }
     if (vclass & (MLV_VIDEO_CLASS_FLAG_LZMA | MLV_VIDEO_CLASS_FLAG_DELTA | MLV_VIDEO_CLASS_FLAG_JPEG2K
@@ -3497,6 +3551,7 @@ static int mlv_resync_after_damage(FILE * file, uint64_t from, uint64_t file_siz
     if (!buf) return -1;
     uint64_t base = from;
     int ok = 0;
+    int io_failed = 0;   /* r8 (sol A1 sibling): a candidate's header read failing (mlv_walk_read) */
     while (!ok && base < file_size && file_size - base >= sizeof(mlv_hdr_t))
     {
         const uint64_t left = file_size - base;
@@ -3520,11 +3575,11 @@ static int mlv_resync_after_damage(FILE * file, uint64_t from, uint64_t file_siz
                 continue;
             uint32_t size = 0;
             const uint64_t pos = base + i;
-            if (!mlv_block_is_sane(file, pos, file_size, &size)) continue;
+            if (!mlv_block_is_sane(file, pos, file_size, &size, &io_failed)) continue;
             const uint64_t next = pos + size;
             uint32_t next_size = 0;
-            if (next == file_size || mlv_block_is_sane(file, next, file_size, &next_size)
-                || mlv_vidf_continues_recording(file, pos, ctx))
+            if (next == file_size || mlv_block_is_sane(file, next, file_size, &next_size, &io_failed)
+                || mlv_vidf_continues_recording(file, pos, file_size, ctx, &io_failed))
             {
                 *found = pos;
                 ok = 1;
@@ -12656,6 +12711,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     int walk_retag_seen = 0;
     mlv_vidf_hdr_t walk_retag_hdr;
     memset(&walk_retag_hdr, 0, sizeof(walk_retag_hdr));
+    int walk_io_failed = 0;   /* r8 (sol A1 on 9272f19b): a validator read failed (mlv_walk_read) */
     video->index_damage_regions = 0;
     video->index_placeholder_frames = 0;
 
@@ -12706,7 +12762,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: a damaged block (short header, blockSize < 16 or past EOF, a
              * VIDF/AUDF whose header and frameSpace do not fit, an unknown type) no longer fails the open or ends the
              * walk silently: the walk resyncs to the next validated block and counts the damaged region. */
-            int block_damaged = !mlv_block_is_sane(video->file[i], block_start, file_size, NULL);
+            int block_damaged = !mlv_block_is_sane(video->file[i], block_start, file_size, NULL, &walk_io_failed);
             if (!block_damaged)
             {
                 file_set_pos(video->file[i], block_start, SEEK_SET);
@@ -12714,7 +12770,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             }
             uint32_t unknown_size = 0;
             if (block_damaged
-                && mlv_block_has_unknown_header(video->file[i], block_start, file_size, &unknown_size))
+                && mlv_block_has_unknown_header(video->file[i], block_start, file_size, &unknown_size, &walk_io_failed))
             {
                 /* r5 (luna A1 on 6a020734): a VIDF whose type tag alone was damaged is skipped by its size like any
                  * unknown block, but as damage, so the next VIDF's frame-number gap places it (a placeholder) and
@@ -12733,8 +12789,10 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                                           / (double)video->MLVI.sourceFpsNom;
                 }
                 mlv_vidf_hdr_t retag_hdr;
-                if (mlv_block_is_retagged_vidf(video->file[i], block_start, unknown_size, &retag_ctx, &retag_hdr)
-                    && mlv_retag_payload_is_frame(video, video->file[i], block_start, unknown_size, &retag_hdr))
+                if (mlv_block_is_retagged_vidf(video->file[i], block_start, unknown_size, &retag_ctx, &retag_hdr,
+                                               &walk_io_failed)
+                    && mlv_retag_payload_is_frame(video, video->file[i], block_start, unknown_size, &retag_hdr,
+                                                  &walk_io_failed))
                 {
                     ++video->index_damage_regions;
                     walk_damage_since_vidf = 1;
@@ -12743,7 +12801,8 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                     file_set_pos(video->file[i], block_start + unknown_size, SEEK_SET);
                     continue;
                 }
-                if (mlv_block_is_unknown_wellformed(video->file[i], block_start, file_size, &unknown_size))
+                if (mlv_block_is_unknown_wellformed(video->file[i], block_start, file_size, &unknown_size,
+                                                    &walk_io_failed))
                 {
                     file_set_pos(video->file[i], block_start + unknown_size, SEEK_SET);
                     continue;

@@ -670,6 +670,10 @@ int64_t mlvResolveDisplayFrame(mlvObject_t * video, uint64_t requested);
  * with no stream error, as when the file shrinks during the open. */
 void mlvSetMarkFrameBadDelayForTesting(int microseconds);
 void mlvSetResyncFailureForTesting(int mode);
+/* r8 (sol A1 on 9272f19b): the n-th read the walk's block validators make from now on (n >= 1) fails once as a stream
+ * error; 0 = off. Pending returns the reads still to go (0 once it fired, or when off). */
+void mlvSetWalkReadFailureForTesting(int64_t nth);
+int64_t mlvWalkReadFailurePendingForTesting(void);
 
 /* OLD DEPRACTEDFSDJKHJKLAJSKDLJ KLSDJKL AJSD LKSAJDLKSAJDLK DKJS */
 void cache_mlv_frames(mlvObject_t * video);

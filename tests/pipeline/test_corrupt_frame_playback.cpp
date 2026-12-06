@@ -1070,3 +1070,206 @@ TEST(CorruptFramePlayback, R6_A2_ResyncShortReadFailsTheOpenAndWritesNoMapp)
     ASSERT_EQ( (int)MLV_ERR_NONE, cleanCode );
     ASSERT_EQ( (uint64_t)16, frames );
 }
+
+// r8 (sol adversary r7-9272f19b A1 and its siblings): a read failure in the walk's block validators (fread returns 0
+// with ferror set, once; the file is unchanged) is an I/O failure, never damage: the open fails with MLV_ERR_IO and
+// writes no MAPP, so an intact frame can never be indexed as a BAD placeholder and saved. Swept over EVERY validator
+// read the walk makes (n = 1, 2, ... until the seam no longer fires) on three clips that reach every validator: the
+// clean copy (mlv_block_is_sane at each block, frame 6's block among them: the finding's input), frame 6 retagged
+// XIDF (the unknown-header, retag-header and retag-payload reads) and frame 6's header zeroed (the resync's candidate
+// and successor reads). The oracle per point: the seam fired => MLV_ERR_IO and no MAPP. Then each clip opens clean.
+// RED on the r8 RED commit: each failed read was damage (the clean clip's frame 6 opened as a BAD placeholder, MAPP saved).
+TEST(CorruptFramePlayback, R8_A1_EveryWalkValidatorReadFailureFailsTheOpenAndWritesNoMapp)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    ASSERT_EQ( (size_t)16, ws.vidfs().size() );
+    struct Restore
+    {
+        ~Restore() { mlvSetWalkReadFailureForTesting( 0 ); }
+    } restore;
+    struct Clip { std::string path; const char *name; };
+    std::vector<Clip> clips;
+    clips.push_back( { ws.buildCustom( "R8A1_clean", []( std::vector<uint8_t> *, const std::vector<corrupt_clip::VidfLoc> & ) {} ),
+                       "clean" } );
+    clips.push_back( { ws.buildCustom( "R8A1_xidf6",
+                                       []( std::vector<uint8_t> *b, const std::vector<corrupt_clip::VidfLoc> &v )
+                                       { std::memcpy( b->data() + v[6].block, "XIDF", 4 ); } ),
+                       "xidf6" } );
+    clips.push_back( { ws.buildMany( Damage::C5_HeaderZeroed, { 6 }, "R8A1_c5" ), "c5" } );
+    int failed = 0;
+    int points = 0;
+    for( const Clip &clip : clips )
+    {
+        ASSERT_TRUE( !clip.path.empty() );
+        const std::string mapp = Workspace::mappPath( clip.path );
+        int clipPoints = 0;
+        for( int64_t n = 1; n <= 4096; ++n )
+        {
+            std::remove( mapp.c_str() );
+            char error[256] = { 0 };
+            int code = MLV_ERR_NONE;
+            mlvSetWalkReadFailureForTesting( n );
+            mlvObject_t *opened = initMlvObjectWithClip( const_cast<char *>( clip.path.c_str() ), MLV_OPEN_MAPP, &code, error );
+            const bool fired = mlvWalkReadFailurePendingForTesting() == 0;
+            mlvSetWalkReadFailureForTesting( 0 );
+            const uint64_t frames = code == MLV_ERR_NONE ? getMlvFrames( opened ) : 0;
+            const int64_t bad = code == MLV_ERR_NONE ? mlvBadFrameCount( opened ) : -1;
+            freeMlvObject( opened );
+            if( !fired ) break;
+            ++clipPoints;
+            FILE *written = std::fopen( mapp.c_str(), "rb" );
+            const bool mappWritten = written != nullptr;
+            if( written ) std::fclose( written );
+            const bool ok = code == MLV_ERR_IO && !mappWritten;
+            if( !ok )
+            {
+                ++failed;
+                std::fprintf( stderr, "R8 A1 clip=%s n=%lld code=%d frames=%llu bad=%lld mapp_written=%d FAIL\n", clip.name,
+                              (long long)n, code, (unsigned long long)frames, (long long)bad, mappWritten ? 1 : 0 );
+            }
+        }
+        points += clipPoints;
+        std::remove( mapp.c_str() );
+        char error[256] = { 0 };
+        int cleanCode = MLV_ERR_NONE;
+        mlvObject_t *opened = initMlvObjectWithClip( const_cast<char *>( clip.path.c_str() ), MLV_OPEN_MAPP, &cleanCode, error );
+        const uint64_t frames = cleanCode == MLV_ERR_NONE ? getMlvFrames( opened ) : 0;
+        freeMlvObject( opened );
+        std::fprintf( stderr, "R8 A1 clip=%s points=%d clean_code=%d frames=%llu\n", clip.name, clipPoints, cleanCode,
+                      (unsigned long long)frames );
+        ASSERT_TRUE( clipPoints >= 16 );
+        ASSERT_EQ( (int)MLV_ERR_NONE, cleanCode );
+        ASSERT_EQ( (uint64_t)16, frames );
+    }
+    std::fprintf( stderr, "R8 A1 sweep points=%d failed=%d\n", points, failed );
+    ASSERT_EQ( 0, failed );
+}
+
+// r8 (sol adversary r7-9272f19b A2): a JPEG2K frame whose payload (and frame_size) is 35 bytes, one short of the layout
+// header, fails the length check before any read. That is the frame's data, not a resource: one request marks it BAD, a
+// second does not decode it, and it resolves to the previous frame (the R2_A5 setup, payload 35 instead of 36). Also
+// swept over every short length 1..35. RED on the r8 RED commit: feof was false, so each was RESOURCE (health back to
+// UNKNOWN, every request decoded again, never resolved).
+TEST(CorruptFramePlayback, R8_A2_Jpeg2kFrameShorterThanItsLayoutHeaderIsBad)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    int failed = 0;
+    for( uint32_t length = 1; length <= 35; ++length )
+    {
+        MlvPipelineFixture fixture;
+        ASSERT_TRUE( openDamaged( &fixture, ws.cleanPath() ) );
+        mlvObject_t *video = fixture.video();
+        mlvCancelPreviewPrefetch( video );
+        const uint64_t k = 6;
+        QTemporaryDir dir;
+        ASSERT_TRUE( dir.isValid() );
+        const QByteArray j2kPath = QFile::encodeName( dir.filePath( QStringLiteral( "frame.j2k" ) ) );
+        FILE *file = std::fopen( j2kPath.constData(), "w+b" );
+        ASSERT_TRUE( file != nullptr );
+        const std::vector<uint8_t> lead( sizeof( mlv_vidf_hdr_t ) + 17, 0x5A );
+        const std::vector<uint8_t> payload( length, 0 );
+        ASSERT_EQ( lead.size(), std::fwrite( lead.data(), 1, lead.size(), file ) );
+        ASSERT_EQ( payload.size(), std::fwrite( payload.data(), 1, payload.size(), file ) );
+        ASSERT_EQ( 0, std::fflush( file ) );
+
+        frame_index_t *entry = &video->video_index[k];
+        const int chunk = (int)entry->chunk_num;
+        FILE *const savedFile = video->file[chunk];
+        const frame_index_t savedEntry = *entry;
+        const uint32_t savedClass = video->MLVI.videoClass;
+        const mlv_vidf_hdr_t savedVidf = video->VIDF;
+        video->file[chunk] = file;
+        entry->block_offset = 0;
+        entry->frame_offset = lead.size();
+        entry->frame_size = (uint32_t)payload.size();
+        video->MLVI.videoClass = ( savedClass & ~(uint32_t)MLV_VIDEO_CLASS_FLAG_LJ92 ) | MLV_VIDEO_CLASS_FLAG_JPEG2K;
+        std::vector<uint16_t> raw( (size_t)video->RAWI.xRes * (size_t)video->RAWI.yRes );
+        mlvResetRawUint16DecodeCountsForTesting( 1 );
+        const int first = getMlvRawFrameUint16Uncached( video, k, raw.data() );
+        const int badAfterFirst = mlvFrameIsKnownBad( video, k );
+        const int second = getMlvRawFrameUint16Uncached( video, k, raw.data() );
+        const uint32_t decodes = mlvRawUint16DecodeCountForTesting( k );
+        mlvResetRawUint16DecodeCountsForTesting( 0 );
+        video->MLVI.videoClass = savedClass;
+        *entry = savedEntry;
+        video->file[chunk] = savedFile;
+        video->VIDF = savedVidf;
+        std::fclose( file );
+        const int64_t resolved = mlvResolveDisplayFrame( video, k );
+        const int64_t count = mlvBadFrameCount( video );
+        const bool ok = first == 1 && badAfterFirst == 1 && second == 1 && decodes == 1 && resolved == (int64_t)( k - 1 )
+                        && count == 1;
+        if( !ok || length == 35 )
+            std::fprintf( stderr, "R8 A2 length=%u first=%d bad=%d second=%d decodes=%u resolve=%lld count=%lld ok=%d\n",
+                          (unsigned)length, first, badAfterFirst, second, (unsigned)decodes, (long long)resolved,
+                          (long long)count, ok ? 1 : 0 );
+        failed += ok ? 0 : 1;
+    }
+    ASSERT_EQ( 0, failed );
+}
+
+// r8 (sol adversary r7-9272f19b A3 and its siblings): a recording's VIDFs need not be in frame order on disk. With frames
+// p and p+1 swapped physically (p = 0..13) and frame r retagged XIDF, the walk's LAST VIDF (frame p) is not the highest
+// one indexed (p+1), and placement measured from it "filled" frame p+1 too: 17 entries, 2 BAD. Swept over every p with
+// r = 15 (the finding's input at p = 13: terminal recovery) and r = p + 2 (the next VIDF's gap fill), the exact oracle
+// per clip: 16 entries, only frame r BAD (a placeholder), every other index at the clean copy's frame number and hash.
+// RED on the r8 RED commit: every r = p + 2 clip, and p = 13 with r = 15, opened at 17 entries with 2 BAD.
+TEST(CorruptFramePlayback, R8_A3_OutOfOrderFramesGetPlaceholdersOnlyForLostFrames)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    ASSERT_EQ( (size_t)16, ws.vidfs().size() );
+    int failed = 0;
+    int points = 0;
+    for( uint64_t p = 0; p + 1 < 15; ++p )
+    {
+        std::vector<uint64_t> retags = { 15 };
+        if( p + 2 < 15 ) retags.push_back( p + 2 );
+        for( uint64_t r : retags )
+        {
+            const std::string stem = "R8A3_p" + std::to_string( p ) + "_r" + std::to_string( r );
+            const std::string path = ws.buildCustom( stem.c_str(),
+                [p, r]( std::vector<uint8_t> *b, const std::vector<corrupt_clip::VidfLoc> &v )
+                {
+                    std::memcpy( b->data() + v[r].block, "XIDF", 4 );
+                    const uint64_t a = v[p].block, aEnd = a + v[p].blockSize;
+                    const uint64_t c = v[p + 1].block, cEnd = c + v[p + 1].blockSize;
+                    std::vector<uint8_t> out( b->begin(), b->begin() + (ptrdiff_t)a );
+                    out.insert( out.end(), b->begin() + (ptrdiff_t)c, b->begin() + (ptrdiff_t)cEnd );
+                    out.insert( out.end(), b->begin() + (ptrdiff_t)aEnd, b->begin() + (ptrdiff_t)c );
+                    out.insert( out.end(), b->begin() + (ptrdiff_t)a, b->begin() + (ptrdiff_t)aEnd );
+                    out.insert( out.end(), b->begin() + (ptrdiff_t)cEnd, b->end() );
+                    *b = out;
+                } );
+            ASSERT_TRUE( !path.empty() );
+            ++points;
+            MlvPipelineFixture fixture;
+            ASSERT_TRUE( openDamaged( &fixture, path ) );
+            mlvObject_t *video = fixture.video();
+            const uint64_t gotFrames = getMlvFrames( video );
+            bool ok = gotFrames == 16 && mlvBadFrameCount( video ) == 1 && video->index_placeholder_frames == 1;
+            for( uint64_t i = 0; ok && i < 16; ++i )
+            {
+                ok = video->video_index[i].frame_number == ws.vidfs()[i].frameNumber;
+                if( !ok ) break;
+                if( i == r )
+                {
+                    ok = mlvFrameIsKnownBad( video, i ) == 1 && video->video_index[i].frame_size == 0;
+                    continue;
+                }
+                uint64_t hash = 0;
+                ok = mlvFrameIsKnownBad( video, i ) == 0 && corrupt_clip::decodedHash( video, i, &hash ) == 0
+                     && hash == ws.cleanHashes()[i];
+            }
+            if( !ok )
+                std::fprintf( stderr, "R8 A3 p=%llu r=%llu frames=%llu placeholders=%u bad=%lld FAIL\n",
+                              (unsigned long long)p, (unsigned long long)r, (unsigned long long)gotFrames,
+                              (unsigned)video->index_placeholder_frames, (long long)mlvBadFrameCount( video ) );
+            failed += ok ? 0 : 1;
+        }
+    }
+    std::fprintf( stderr, "R8 A3 sweep points=%d failed=%d\n", points, failed );
+    ASSERT_EQ( 0, failed );
+}
