@@ -1220,24 +1220,30 @@ static void llrawproc_gpu_recon_fill_backend_info(llrpGpuPlaybackReconBackendInf
  *
  * r21 (Grok CoS G8 on 471437e3, option b): past the yield slices the pause is no longer Sleep(1). A Sleep(1) poller could
  * miss the handoff (it slept through a release, and a worker that let go and took the mutex again won every time), and it
- * paid up to one timer tick per slice on the playback path. It now waits on a condition variable that every release of the
- * backend mutex and every wedge set wakes (llrawproc_gpu_recon_wake_waiters), as the old blocking pthread_mutex_lock was
- * woken by the release, so a busy mutex is taken in the slice after its release. The release count is read before each
- * attempt, so a release between the attempt and the wait ends the wait at once (no lost wake). The wait's relative timeout
- * (LLRAWPROC_GPU_RECON_LOCK_BACKSTOP_MS, no wall clock) is only a backstop for the one wedge that nothing sets: a probe
- * thread's own deadline passing (llrpGpuPlaybackReconWedged reads it from the performance counter). Tests drive the wait
- * past the yield slices with llrpSetGpuReconLockWaitForTesting (called where the wait would be, under the slice seam), set
- * the backstop with llrpSetGpuReconLockBackstopMsForTesting, and read llrpGpuReconLockBusySlicesForTesting (busy slices,
- * counted on the contended path only). */
+ * paid up to one timer tick per slice on the playback path. It now sleeps on the release count with WaitOnAddress, which
+ * every release of the backend mutex and every wedge set bumps and wakes (llrawproc_gpu_recon_wake_waiters), as the old
+ * blocking pthread_mutex_lock was woken by the release, so a busy mutex is taken in the slice after its release. The count
+ * is read before each attempt and WaitOnAddress compares it atomically with going to sleep, so a release between the
+ * attempt and the wait ends the wait at once (no lost wake). The wake path takes no lock (adversary 48141834:A2: an SRW
+ * gate there let a waiter descheduled inside it hold up the GUI thread's wedge set). An ordinary waiter sleeps with no
+ * timeout (48141834:A1); only a probe thread, whose own deadline is a wedge that nothing sets, sleeps no longer than what is
+ * left of that deadline (llrawproc_gpu_recon_wait_timeout_ms, relative, no wall clock). Tests drive the wait past the yield
+ * slices with llrpSetGpuReconLockWaitForTesting (called where the wait would be, under the slice seam), cap an ordinary
+ * wait with llrpSetGpuReconLockBackstopMsForTesting (so a missed wake fails a test instead of hanging it), and read
+ * llrpGpuReconLockBusySlicesForTesting (busy slices, contended path only) and llrpGpuReconLockLastTimeoutMsForTesting. */
 #define LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES 64u
-#define LLRAWPROC_GPU_RECON_LOCK_BACKSTOP_MS 16u
+typedef BOOL (WINAPI * llrawproc_wait_on_address_fn)(volatile VOID * address, PVOID compare, SIZE_T size, DWORD ms);
+typedef VOID (WINAPI * llrawproc_wake_by_address_fn)(PVOID address);
 static int (* volatile g_llrawproc_gpu_recon_lock_slice_for_testing)(unsigned slice) = NULL;
 static void (* volatile g_llrawproc_gpu_recon_lock_wait_for_testing)(unsigned slice) = NULL;
-static SRWLOCK g_llrawproc_gpu_recon_release_gate = SRWLOCK_INIT;
-static CONDITION_VARIABLE g_llrawproc_gpu_recon_release_cv = CONDITION_VARIABLE_INIT;
+static PVOID volatile g_llrawproc_gpu_recon_wait_on_address = NULL;   /* WaitOnAddress, resolved once from kernelbase */
+static PVOID volatile g_llrawproc_gpu_recon_wake_by_address = NULL;   /* WakeByAddressAll */
+static volatile LONG g_llrawproc_gpu_recon_address_wait_state = 0;    /* 0 unresolved, 1 resolved, -1 missing */
 static volatile LONG g_llrawproc_gpu_recon_release_epoch = 0;
-static volatile LONG g_llrawproc_gpu_recon_lock_backstop_ms = (LONG)LLRAWPROC_GPU_RECON_LOCK_BACKSTOP_MS;
+static volatile LONG g_llrawproc_gpu_recon_lock_test_cap_ms = 0;     /* test seam: 0 = an ordinary wait has no timeout */
+static volatile LONG g_llrawproc_gpu_recon_lock_last_timeout_ms = 0;
 static volatile LONG g_llrawproc_gpu_recon_lock_busy_slices = 0;
+static DWORD llrawproc_gpu_recon_wait_timeout_ms(void);   /* defined beside the probe deadline it reads */
 void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice));
 void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice))
 {
@@ -1250,11 +1256,11 @@ void llrpSetGpuReconLockWaitForTesting(void (*wait)(unsigned slice))
     g_llrawproc_gpu_recon_lock_wait_for_testing = wait;
 }
 
-/* 0 restores the default backstop */
+/* test seam: caps an ordinary waiter's sleep at ms (0 = no cap, the app's value) */
 void llrpSetGpuReconLockBackstopMsForTesting(unsigned long ms);
 void llrpSetGpuReconLockBackstopMsForTesting(unsigned long ms)
 {
-    InterlockedExchange(&g_llrawproc_gpu_recon_lock_backstop_ms, ms ? (LONG)ms : (LONG)LLRAWPROC_GPU_RECON_LOCK_BACKSTOP_MS);
+    InterlockedExchange(&g_llrawproc_gpu_recon_lock_test_cap_ms, (LONG)ms);
 }
 
 long llrpGpuReconLockBusySlicesForTesting(void);
@@ -1263,25 +1269,56 @@ long llrpGpuReconLockBusySlicesForTesting(void)
     return InterlockedCompareExchange(&g_llrawproc_gpu_recon_lock_busy_slices, 0, 0);
 }
 
-/* r21 (G8): called after every release of the backend mutex, and by a wedge set: a waiter that read the release count
- * before its failed attempt sees it change (under the gate) or is woken from the wait. */
-static void llrawproc_gpu_recon_wake_waiters(void)
+/* the timeout the last wait computed before any test cap (INFINITE for an ordinary waiter) */
+unsigned long llrpGpuReconLockLastTimeoutMsForTesting(void);
+unsigned long llrpGpuReconLockLastTimeoutMsForTesting(void)
 {
-    AcquireSRWLockExclusive(&g_llrawproc_gpu_recon_release_gate);
-    InterlockedIncrement(&g_llrawproc_gpu_recon_release_epoch);
-    ReleaseSRWLockExclusive(&g_llrawproc_gpu_recon_release_gate);
-    WakeAllConditionVariable(&g_llrawproc_gpu_recon_release_cv);
+    return (unsigned long)(DWORD)InterlockedCompareExchange(&g_llrawproc_gpu_recon_lock_last_timeout_ms, 0, 0);
 }
 
-/* r21 (G8): one wait slice. Returns at a release or a wedge set after `released` was read, at the backstop, or at once
- * when either already happened. The timeout is relative (no wall clock). */
+/* 1 when WaitOnAddress and WakeByAddressAll are there (Windows 8 and later; kernelbase is in every process) */
+static LONG llrawproc_gpu_recon_address_wait(void)
+{
+    const LONG state = InterlockedCompareExchange(&g_llrawproc_gpu_recon_address_wait_state, 0, 0);
+    if(state != 0) return state;
+    {
+        const HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+        FARPROC const wait = kernelbase ? GetProcAddress(kernelbase, "WaitOnAddress") : NULL;
+        FARPROC const wake = kernelbase ? GetProcAddress(kernelbase, "WakeByAddressAll") : NULL;
+        if(!wait || !wake) { InterlockedExchange(&g_llrawproc_gpu_recon_address_wait_state, -1); return -1; }
+        InterlockedExchangePointer(&g_llrawproc_gpu_recon_wait_on_address, (PVOID)wait);
+        InterlockedExchangePointer(&g_llrawproc_gpu_recon_wake_by_address, (PVOID)wake);
+        InterlockedExchange(&g_llrawproc_gpu_recon_address_wait_state, 1);
+        return 1;
+    }
+}
+
+/* r21 (G8): called after every release of the backend mutex, and by a wedge set. Takes no lock (48141834:A2): it bumps the
+ * release count, then wakes every thread asleep on it. */
+static void llrawproc_gpu_recon_wake_waiters(void)
+{
+    InterlockedIncrement(&g_llrawproc_gpu_recon_release_epoch);
+    if(llrawproc_gpu_recon_address_wait() == 1)
+        ((llrawproc_wake_by_address_fn)InterlockedCompareExchangePointer(&g_llrawproc_gpu_recon_wake_by_address, NULL, NULL))(
+            (PVOID)&g_llrawproc_gpu_recon_release_epoch);
+}
+
+/* r21 (G8): one wait slice. Returns at a release or a wedge set after `released` was read (at once when one already
+ * happened), and a probe thread at its own deadline. Without WaitOnAddress it is the old one-tick poll. */
 static void llrawproc_gpu_recon_wait_for_release(LONG released)
 {
-    AcquireSRWLockExclusive(&g_llrawproc_gpu_recon_release_gate);
-    if(InterlockedCompareExchange(&g_llrawproc_gpu_recon_release_epoch, 0, 0) == released && !llrpGpuPlaybackReconWedged())
-        (void)SleepConditionVariableSRW(&g_llrawproc_gpu_recon_release_cv, &g_llrawproc_gpu_recon_release_gate,
-                                        (DWORD)InterlockedCompareExchange(&g_llrawproc_gpu_recon_lock_backstop_ms, 0, 0), 0);
-    ReleaseSRWLockExclusive(&g_llrawproc_gpu_recon_release_gate);
+    DWORD timeout;
+    LONG compare = released;
+    if(llrawproc_gpu_recon_address_wait() != 1) { Sleep(1); return; }
+    if(llrpGpuPlaybackReconWedged()) return;
+    timeout = llrawproc_gpu_recon_wait_timeout_ms();
+    InterlockedExchange(&g_llrawproc_gpu_recon_lock_last_timeout_ms, (LONG)timeout);
+    {
+        const DWORD cap = (DWORD)InterlockedCompareExchange(&g_llrawproc_gpu_recon_lock_test_cap_ms, 0, 0);
+        if(cap != 0 && cap < timeout) timeout = cap;
+    }
+    (void)((llrawproc_wait_on_address_fn)InterlockedCompareExchangePointer(&g_llrawproc_gpu_recon_wait_on_address, NULL, NULL))(
+        (volatile VOID *)&g_llrawproc_gpu_recon_release_epoch, &compare, sizeof(compare), timeout);
 }
 
 static int llrawproc_gpu_recon_lock_slice(unsigned slice)
@@ -1297,7 +1334,7 @@ static int llrawproc_gpu_recon_lock_unless_wedged(void)
     for(;;)
     {
         const LONG released = InterlockedCompareExchange(&g_llrawproc_gpu_recon_release_epoch, 0, 0);   /* r21 (G8): before the attempt */
-        if(llrawproc_gpu_recon_lock_slice(slice) == 0) { if(!llrpGpuPlaybackReconWedged()) return 1; pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); return 0; }
+        if(llrawproc_gpu_recon_lock_slice(slice) == 0) { if(!llrpGpuPlaybackReconWedged()) return 1; pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); llrawproc_gpu_recon_wake_waiters(); return 0; }   /* 48141834:A3: a probe thread's own deadline wedges only it, so its give-back wakes the others too */
         InterlockedIncrement(&g_llrawproc_gpu_recon_lock_busy_slices);
         if(llrpGpuPlaybackReconWedged()) return 0;
         if(!g_llrawproc_gpu_recon_lock_slice_for_testing)
@@ -1380,6 +1417,20 @@ void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long sampled_qpc, lo
 int llrpGpuPlaybackReconWedged(void)
 {
     LARGE_INTEGER now; return InterlockedCompareExchange(&g_llrawproc_gpu_recon_wedged, 0, 0) != 0 || (g_llrawproc_gpu_recon_probe_deadline_qpc != 0 && QueryPerformanceCounter(&now) && now.QuadPart >= g_llrawproc_gpu_recon_probe_deadline_qpc);   /* r18 (a3ad0e1d:A1): past this probe thread's own deadline, every loader stage refuses as if wedged */
+}
+
+/* r21 (48141834:A1): an ordinary waiter sleeps until a release or a wedge set wakes it (INFINITE). A probe thread's own
+ * deadline is a wedge nothing sets, so it sleeps no longer than what is left of it, rounded up to whole ms (0 once passed). */
+static DWORD llrawproc_gpu_recon_wait_timeout_ms(void)
+{
+    LARGE_INTEGER now, freq;
+    LONGLONG left;
+    if(g_llrawproc_gpu_recon_probe_deadline_qpc == 0) return INFINITE;
+    if(!QueryPerformanceCounter(&now) || !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0;
+    left = g_llrawproc_gpu_recon_probe_deadline_qpc - now.QuadPart;
+    if(left <= 0) return 0;
+    left = (left * 1000 + freq.QuadPart - 1) / freq.QuadPart;
+    return left >= (LONGLONG)INFINITE ? INFINITE - 1 : (DWORD)left;
 }
 long long llrpGpuPlaybackReconProbeClockNow(void) { LARGE_INTEGER now; return QueryPerformanceCounter(&now) ? (long long)now.QuadPart : 0; }   /* r18 (6a14e44d:A1): the loader's clock, sampled by the probe worker before it measures what is left */
 /* The user's explicit DLL path, or NULL when none is set. */
@@ -5154,6 +5205,12 @@ void llrpSetGpuReconLockBackstopMsForTesting(unsigned long ms)
 
 long llrpGpuReconLockBusySlicesForTesting(void);
 long llrpGpuReconLockBusySlicesForTesting(void)
+{
+    return 0;
+}
+
+unsigned long llrpGpuReconLockLastTimeoutMsForTesting(void);
+unsigned long llrpGpuReconLockLastTimeoutMsForTesting(void)
 {
     return 0;
 }

@@ -45,6 +45,7 @@ extern "C" void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice))
 extern "C" void llrpSetGpuReconLockWaitForTesting(void (*wait)(unsigned slice));   // r21 (Grok CoS G8)
 extern "C" void llrpSetGpuReconLockBackstopMsForTesting(unsigned long ms);
 extern "C" long llrpGpuReconLockBusySlicesForTesting(void);
+extern "C" unsigned long llrpGpuReconLockLastTimeoutMsForTesting(void);   // r21 (adversary 48141834:A1)
 
 #define ASSERT_QSTR_EQ(EXPECTED, ACTUAL) \
     ASSERT_EQ(std::string(QString(EXPECTED).toStdString()), std::string(QString(ACTUAL).toStdString()))
@@ -1754,8 +1755,53 @@ TEST(PlaybackBackendApply, AWaiterPastTheYieldSlicesSleepsUntilTheReleaseOrTheWe
                 if (wedgeInstead) ASSERT_EQ((int)LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN, c);
                 else ASSERT_TRUE(c != LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN);
             }
+            // r21 (adversary 48141834:A1): an ordinary waiter (no probe deadline) asked for no timeout; the cap is the test's
+            ASSERT_EQ(0xFFFFFFFFul, llrpGpuReconLockLastTimeoutMsForTesting());
         }
     }
+}
+
+// r21 (adversary 48141834:A1 and A3): a probe thread's own deadline is a wedge that nothing sets and that wedges only that
+// thread. Behind a held mutex, with no release and no wedge set, a probe thread with 30 ms left leaves on its own by its
+// deadline (UNKNOWN, asking for at most 30 ms), while an ordinary waiter beside it stays asleep; the release then wakes the
+// ordinary waiter. No test cap is set, so a waiter that slept past its wake would hang this row, not pass it.
+TEST(PlaybackBackendApply, AProbeThreadLeavesTheBackendLockWaitAtItsOwnDeadlineWhileAnOrdinaryWaiterSleeps)
+{
+    Scope scope;
+    llrpGpuPlaybackReconSetWedged(0);
+    llrpSetGpuReconLockBackstopMsForTesting(0);
+    using Clock = std::chrono::steady_clock;
+    llrpHoldGpuReconBackendMutexForTesting(1);
+    const long before = llrpGpuReconLockBusySlicesForTesting();
+    std::atomic<int> probeDone{0};
+    std::atomic<int> ordinaryDone{0};
+    int probeCount = 0;
+    int ordinaryCount = 0;
+    unsigned long probeTimeout = 0;
+    std::thread ordinary([&]() { ordinaryCount = llrpGpuPlaybackReconRetainedOutstandingCount(); ordinaryDone = 1; });
+    const Clock::time_point enterBy = Clock::now() + std::chrono::seconds(10);
+    while (llrpGpuReconLockBusySlicesForTesting() - before < 65 && Clock::now() < enterBy) std::this_thread::yield();
+    const Clock::time_point probeStart = Clock::now();
+    std::thread probe([&]() {
+        llrpGpuPlaybackReconSetProbeDeadlineForThisThread(llrpGpuPlaybackReconProbeClockNow(), 30000);
+        probeCount = llrpGpuPlaybackReconRetainedOutstandingCount();
+        probeTimeout = llrpGpuReconLockLastTimeoutMsForTesting();
+        probeDone = 1;
+    });
+    const Clock::time_point probeBy = Clock::now() + std::chrono::seconds(2);
+    while (!probeDone.load() && Clock::now() < probeBy) std::this_thread::yield();
+    const long long probeMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - probeStart).count();
+    const int probeLeft = probeDone.load();
+    const int ordinaryWhileHeld = ordinaryDone.load();
+    llrpHoldGpuReconBackendMutexForTesting(0);
+    probe.join();
+    ordinary.join();
+    fprintf(stderr, "    probeLeft=%d probeMs=%lld probeTimeout=%lu ordinaryWhileHeld=%d\n", probeLeft, probeMs, probeTimeout, ordinaryWhileHeld);
+    ASSERT_EQ(1, probeLeft);
+    ASSERT_EQ((int)LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN, probeCount);
+    ASSERT_TRUE(probeTimeout <= 30ul);
+    ASSERT_EQ(0, ordinaryWhileHeld);
+    ASSERT_TRUE(ordinaryCount != LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN);
 }
 
 // r11 (adversary A4 on 73f48105): a preset start whose recon probe timed out still requests GPU AMaZE, whose create (on the

@@ -843,8 +843,9 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         # drain) read only their clock deadline and could spend their whole wait on the stalled probe after the wedge.
         code = blank_if0(blank_comments(self.source))
         body = helper_body(self.source)
+        # r21 (adversary 48141834:A3): the give-back wakes the other waiters too (a probe's own deadline wedges only it)
         self.assertIn("if(llrawproc_gpu_recon_lock_slice(slice) == 0) { if(!llrpGpuPlaybackReconWedged()) return 1; "
-                      "pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); return 0; }", body)
+                      "pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); llrawproc_gpu_recon_wake_waiters(); return 0; }", body)
         self.assertNotIn("if(llrawproc_gpu_recon_lock_slice(slice) == 0) return 1;", body)
         loops = re.findall(r"while\(pthread_mutex_trylock\(&g_llrawproc_gpu_recon_backend_mutex\) != 0\)\s*\{\s*([^\n]*)\n", code)
         self.assertEqual(2, len(loops), loops)
@@ -1110,24 +1111,21 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         self.assertIn(("a_new_site", True), helper_sites(added))
 
 
-# r21 (Grok CoS G8 on 471437e3, option b): past its yield slices the helper waits on a condition variable that every release
-# of the backend mutex and every wedge set wakes, instead of a Sleep(1) poll that could sleep through a release. A release
-# that does not wake the waiters, or a wedge set that does not, leaves a waiter asleep until the backstop.
+# r21 (Grok CoS G8 on 471437e3, option b): past its yield slices the helper sleeps on the release count (WaitOnAddress),
+# which every release of the backend mutex and every wedge set bumps and wakes, instead of a Sleep(1) poll that could sleep
+# through a release. A release that does not wake the waiters, or a wedge set that does not, leaves an ordinary waiter
+# asleep with no timeout. r21 (adversary 48141834:A3): no release is exempt, the helper's give-back included.
 WAKE = "llrawproc_gpu_recon_wake_waiters();"
-UNLOCK_RE = re.compile(r"\bpthread_mutex_unlock" + CALLEE_CLOSE + r"\(\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)\s*;")
-WEDGED_GIVE_BACK = ("if(llrawproc_gpu_recon_lock_slice(slice) == 0) { if(!llrpGpuPlaybackReconWedged()) return 1; "
-                    "pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); return 0; }")
+UNLOCK_RE = re.compile(r"\bpthread_mutex_unlock" + CALLEE_CLOSE + r"\(\s*\(*\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)*\s*\)\s*\)*\s*;")
+LOCK_TAKING_RE = re.compile(r"\b(Acquire\w*SRWLock\w*|EnterCriticalSection|pthread_mutex_(?:lock|timedlock)|pthread_cond_\w+|"
+                            r"WaitFor\w+|SleepConditionVariable\w*|Sleep\w*)" + CALLEE_CLOSE + r"\(")
 
 
 def unlocks_without_a_wake(source: str):
-    """Lines of each release of the backend mutex whose next statement is not the wake, except the helper's give-back of a
-    take won in a wedged session (the wedge set already woke every waiter; a probe deadline is the backstop's case)."""
+    """Lines of each release of the backend mutex whose next statement is not the wake."""
     code = blank_if0(blank_comments(source))
-    give_back = code.find(WEDGED_GIVE_BACK)
     missing = []
     for m in UNLOCK_RE.finditer(code):
-        if give_back >= 0 and give_back <= m.start() < give_back + len(WEDGED_GIVE_BACK):
-            continue
         following = code[m.end():].lstrip()
         if not following.startswith(WAKE):
             missing.append(code.count("\n", 0, m.start()) + 1)
@@ -1146,7 +1144,6 @@ class BackendLockReleaseWakeTests(unittest.TestCase):
 
     def test_every_release_of_the_backend_mutex_wakes_the_waiters(self) -> None:
         self.assertEqual([], unlocks_without_a_wake(self.source))
-        self.assertEqual(1, self.source.count(WEDGED_GIVE_BACK))
         # the count is real: the app's releases are many and each one is followed by the wake
         self.assertGreaterEqual(len(UNLOCK_RE.findall(blank_if0(blank_comments(self.source)))), 20)
 
@@ -1182,21 +1179,41 @@ class BackendLockReleaseWakeTests(unittest.TestCase):
         self.assertLess(read, body.index("llrawproc_gpu_recon_lock_slice(slice) == 0"))
         code = blank_if0(blank_comments(self.source))
         wait = function_body(code, "static void llrawproc_gpu_recon_wait_for_release(LONG released)\n{")
-        self.assertIn("AcquireSRWLockExclusive(&g_llrawproc_gpu_recon_release_gate);", wait)
-        # under the gate: the count unchanged and no wedge, then one relative wait (no wall clock) on the backstop
-        self.assertIn("if(InterlockedCompareExchange(&g_llrawproc_gpu_recon_release_epoch, 0, 0) == released && "
-                      "!llrpGpuPlaybackReconWedged())", " ".join(wait.split()))
-        self.assertIn("SleepConditionVariableSRW(", wait)
-        self.assertIn("InterlockedCompareExchange(&g_llrawproc_gpu_recon_lock_backstop_ms, 0, 0)", wait)
+        flat = " ".join(wait.split())
+        # one WaitOnAddress on the release count against the value read before the attempt (it compares atomically with the
+        # sleep), after a wedge read, with the computed timeout
+        self.assertIn("LONG compare = released;", flat)
+        self.assertIn("if(llrpGpuPlaybackReconWedged()) return;", flat)
+        self.assertIn("timeout = llrawproc_gpu_recon_wait_timeout_ms();", flat)
+        self.assertIn("(volatile VOID *)&g_llrawproc_gpu_recon_release_epoch, &compare, sizeof(compare), timeout);", flat)
         wake = function_body(code, "static void llrawproc_gpu_recon_wake_waiters(void)\n{")
-        self.assertLess(wake.index("AcquireSRWLockExclusive(&g_llrawproc_gpu_recon_release_gate);"),
-                        wake.index("InterlockedIncrement(&g_llrawproc_gpu_recon_release_epoch);"))
         self.assertLess(wake.index("InterlockedIncrement(&g_llrawproc_gpu_recon_release_epoch);"),
-                        wake.index("ReleaseSRWLockExclusive(&g_llrawproc_gpu_recon_release_gate);"))
-        self.assertIn("WakeAllConditionVariable(&g_llrawproc_gpu_recon_release_cv);", wake)
+                        wake.index("(PVOID)&g_llrawproc_gpu_recon_release_epoch"))
         for wall in ("pthread_cond_timedwait", "pthread_mutex_timedlock", "clock_gettime", "GetSystemTime", "time("):
             with self.subTest(wall=wall):
                 self.assertNotIn(wall, wait)
+        # r21 (48141834:A1): an ordinary waiter has no timeout; a probe thread sleeps at most what is left of its deadline
+        timeout = function_body(code, "static DWORD llrawproc_gpu_recon_wait_timeout_ms(void)\n{")
+        self.assertIn("if(g_llrawproc_gpu_recon_probe_deadline_qpc == 0) return INFINITE;", timeout)
+        self.assertIn("left = g_llrawproc_gpu_recon_probe_deadline_qpc - now.QuadPart;", timeout)
+        self.assertIn("if(left <= 0) return 0;", timeout)
+        self.assertNotRegex(timeout, r"\b(GetSystemTime|time\(|clock_gettime|GetTickCount)")
+
+    def test_the_wake_path_takes_no_lock(self) -> None:
+        # r21 (adversary 48141834:A2): the GUI thread sets the wedge; an SRW gate in the wake let a waiter descheduled inside
+        # it hold the GUI up. Neither the wake nor the setter around it may take a lock or wait.
+        code = blank_if0(blank_comments(self.source))
+        for signature in ("static void llrawproc_gpu_recon_wake_waiters(void)\n{",
+                          "static LONG llrawproc_gpu_recon_address_wait(void)\n{",
+                          "void llrpGpuPlaybackReconSetWedged(int wedged)\n{"):
+            with self.subTest(function=signature.split("(")[0]):
+                body = function_body(code, signature)
+                self.assertTrue(body, signature)
+                self.assertIsNone(LOCK_TAKING_RE.search(body), body)
+        wake_at = code.index("static void llrawproc_gpu_recon_wake_waiters(void)\n{")
+        gate = code[:wake_at] + "static void llrawproc_gpu_recon_wake_waiters(void)\n{\n    AcquireSRWLockExclusive(&g_gate);\n" + \
+            code[wake_at + len("static void llrawproc_gpu_recon_wake_waiters(void)\n{\n"):]
+        self.assertIsNotNone(LOCK_TAKING_RE.search(function_body(gate, "static void llrawproc_gpu_recon_wake_waiters(void)\n{")))
 
     def test_a_sleep_poll_put_back_is_reported(self) -> None:
         wait_call = "            else llrawproc_gpu_recon_wait_for_release(released);\n"
