@@ -35,7 +35,11 @@ Violations are returned as ``path:line: message`` strings; an empty list means t
 
 from __future__ import annotations
 
+import bisect
+import functools
 import re
+
+from tools.repo_hygiene.app_play_reviewed_text import REVIEWED_MACROS, pinned_identifiers, scan_reviewed_text
 
 PLAY_SOURCES = ("platform/qt/MainWindow.cpp", "platform/qt/main.cpp")
 # ENFORCE-4: the header is scanned for the pinned members only (see PINNED_HEADER_USES), never by the whole-text Play scans.
@@ -642,18 +646,28 @@ _STOP_CALL = re.compile(r'programmaticStop\s*\(\s*"([^"]+)"')
 _DIGITS = "0123456789"
 # C++14 [lex.ppnumber]: pp-number: digit | . digit | pp-number (digit | identifier-nondigit | ' digit | ' nondigit | e+ | e- | p+ | p- | .)
 _PP_NUMBER = re.compile(r"\.?[0-9](?:[eEpP][+-]|'[0-9A-Za-z_]|[0-9A-Za-z_.])*")
+_PLAIN_RUN = re.compile(r"[^/\"'R0-9.]+")
 
 
+@functools.lru_cache(maxsize=48)
 def strip_cpp(text: str) -> tuple[str, str]:
     """(code with comments removed and string/char literals BLANKED, code with comments removed and literals kept).
 
     Both keep every newline so offsets map to line numbers. A tokenizer, not a regex: ``//`` inside a string is
     not a comment, ``/*`` inside a string is not a comment, escapes and raw strings are honoured.
+
+    A pure function of its text, so it is memoised (one scan strips the same source about 50 times).
     """
     blank: list[str] = []
     keep: list[str] = []
     i, n = 0, len(text)
     while i < n:
+        run = _PLAIN_RUN.match(text, i)   # characters no rule below treats specially are copied as one run (same result, about 4x faster)
+        if run:
+            blank.append(run.group(0))
+            keep.append(run.group(0))
+            i = run.end()
+            continue
         c = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
         if c == "/" and nxt == "/":
@@ -713,8 +727,16 @@ def strip_cpp(text: str) -> tuple[str, str]:
     return "".join(blank), "".join(keep)
 
 
+@functools.lru_cache(maxsize=48)
+def _newline_offsets(code: str) -> tuple[int, ...]:
+    return tuple(match.start() for match in re.finditer("\n", code))
+
+
 def _line_of(code: str, offset: int) -> int:
-    return code.count("\n", 0, offset) + 1
+    """The 1-based line of ``offset`` (a bisect over cached newline offsets; a negative offset counts from the end, as str.count reads it)."""
+    if offset < 0:
+        return code.count("\n", 0, offset) + 1
+    return bisect.bisect_left(_newline_offsets(code), offset) + 1
 
 
 def _call_second_argument(keep: str, open_paren: int) -> str:
@@ -741,8 +763,17 @@ def _call_second_argument(keep: str, open_paren: int) -> str:
 _FUNCTION_START = re.compile(r"(?m)^(?:[A-Za-z_][^\n;{}()]*?\s)?(?:MainWindow)::(~?\w+)\s*\(")
 
 
+_BRACE = re.compile(r"[{}]")
+
+
 def function_spans(blank: str) -> list[tuple[int, int, str]]:
-    """(body start, body end, 'MainWindow::name') of every column-0 MainWindow:: definition in comment-stripped code."""
+    """(body start, body end, 'MainWindow::name') of every column-0 MainWindow:: definition in comment-stripped code. Memoised on the text;
+    every caller gets its own list."""
+    return list(_function_spans_of(blank))
+
+
+@functools.lru_cache(maxsize=48)
+def _function_spans_of(blank: str) -> tuple[tuple[int, int, str], ...]:
     spans: list[tuple[int, int, str]] = []
     for match in _FUNCTION_START.finditer(blank):
         depth = 0
@@ -761,17 +792,14 @@ def function_spans(blank: str) -> list[tuple[int, int, str]]:
         if cursor >= len(blank) or blank[cursor] == ";":
             continue
         depth = 0
-        end = cursor
-        while end < len(blank):
-            if blank[end] == "{":
-                depth += 1
-            elif blank[end] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            end += 1
+        end = len(blank)
+        for brace in _BRACE.finditer(blank, cursor):   # brace to brace, not character to character; no close -> end of text
+            depth += 1 if brace.group(0) == "{" else -1
+            if depth == 0:
+                end = brace.start()
+                break
         spans.append((cursor, end + 1, "MainWindow::" + match.group(1)))
-    return spans
+    return tuple(spans)
 
 
 def _enclosing(spans: list[tuple[int, int, str]], offset: int) -> str:
@@ -989,6 +1017,8 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
     problems.extend(_scan_budget_writes(main_blank))
     problems.extend(_scan_verdict_latch(main_blank))
     problems.extend(_scan_header_members(sources.get(HEADER_SOURCE, "")))
+    # APP-PLAY-SCAN-PINNED-CAPTURE-GUARD-1 r9: the pinned capture's code is compared with the text that was reviewed (no classification)
+    problems.extend(scan_reviewed_text(sources))
     problems.extend(_scan_main_pins(sources.get("platform/qt/main.cpp", "")))
     # Interactive handlers are never gated.
     for signature in ("void MainWindow::on_actionPlay_triggered(bool checked)",
@@ -1145,6 +1175,7 @@ _QUALIFIER_PINNED_CALLEES = ("pacedMeasuredHoldLanding", "SourceFrameAdvanceCoun
 
 def _scan_counter_macros(sources: dict[str, str], main_blank: str) -> list[str]:
     problems: list[str] = []
+    reviewed_identifiers, reviewed_macros_seen = pinned_identifiers(sources), set()
     for path, text in sources.items():
         normalised = _COUNTER_RESPELL_SPLICE.sub("", text.replace("??=", "#").replace("??/", "\\").replace("%:", "#"))
         blank = main_blank if path == "platform/qt/MainWindow.cpp" and normalised == text else strip_cpp(normalised)[0]
@@ -1152,6 +1183,12 @@ def _scan_counter_macros(sources: dict[str, str], main_blank: str) -> list[str]:
             if match.group(1) in COUNTER_MACRO_IDENTIFIERS:
                 problems.append(f"{path}:{_line_of(blank, match.start())}: #define of {match.group(1)}, a token the source-frame "
                                 "counter's pinned reads and writes rely on")
+            elif match.group(1) in reviewed_identifiers:
+                if path == "platform/qt/MainWindow.cpp" and match.group(1) in REVIEWED_MACROS and match.group(1) not in reviewed_macros_seen:
+                    reviewed_macros_seen.add(match.group(1))   # its one definition is a pinned region; a second one is a finding
+                    continue
+                problems.append(f"{path}:{_line_of(blank, match.start())}: #define of {match.group(1)}, an identifier of the pinned capture's "
+                                "reviewed text (a macro over it changes that code while its text still matches; rename the macro)")
         first_opening = _QUALIFIER_OPENING.search(blank) if path == _QUALIFIER_DEFINING_SOURCE else None
         openings = {first_opening.start(1)} if first_opening else set()
         if path == _QUALIFIER_DEFINING_SOURCE:
