@@ -1227,7 +1227,8 @@ class PlanCheckStallTests(unittest.TestCase):
         runner = (MODULE.parent / "DualVenueRunner.psm1").read_text(encoding="utf-8")
         self.assertNotIn("WaitForExit([int][Math]::Ceiling($cleanupLeftMs))", runner)
         self.assertIn("$cleanupEndTs = $failedTs + [long][Math]::Floor(5.0 * [System.Diagnostics.Stopwatch]::Frequency)", runner)
-        self.assertIn("$grantMs = [int][Math]::Ceiling([Math]::Min($cleanupLeftMs, 50.0))", runner)
+        # r14 (hosted heavy 1/23, run 47605847974): the first operand is a typed double, so the dual-venue Min/Max overload scanner reads it as one
+        self.assertIn("$grantMs = [int][Math]::Ceiling([Math]::Min([double]$cleanupLeftMs, 50.0))", runner)
         chain = MODULE.read_text(encoding="utf-8")
         self.assertNotIn("$kc.Elapsed", chain)
         self.assertIn("$killEndTs = $kcTs + [long][Math]::Floor(5.0 * $freq)", chain)

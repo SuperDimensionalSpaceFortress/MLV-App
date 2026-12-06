@@ -473,7 +473,7 @@ function Start-DvGitInJob {
             while ($null -ne $proc) {
                 $cleanupLeftMs = [double]($cleanupEndTs - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
                 if ($cleanupLeftMs -le 0.0) { break }
-                $grantMs = [int][Math]::Ceiling([Math]::Min($cleanupLeftMs, 50.0))
+                $grantMs = [int][Math]::Ceiling([Math]::Min([double]$cleanupLeftMs, 50.0))
                 if ($null -ne $script:DvCleanupWaitGate) { try { [void](& $script:DvCleanupWaitGate $grantMs) } catch { $null = $_ } }
                 $exitedNow = $true
                 try { $exitedNow = [bool]$proc.WaitForExit($grantMs) } catch { $exitedNow = $true }

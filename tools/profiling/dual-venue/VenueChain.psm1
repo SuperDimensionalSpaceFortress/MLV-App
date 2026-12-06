@@ -1458,7 +1458,7 @@ function Invoke-VenueArtifactHashChild {
         param($Waitable, [long]$TargetTs, [string]$Tag)
         while ($true) {
             $leftMs = [double]($TargetTs - [Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / $freq
-            $grant = $(if ($leftMs -le 0.0) { 0 } else { [int][Math]::Ceiling([Math]::Min($leftMs, [double]$script:VenueWaitGrantMs)) })
+            $grant = $(if ($leftMs -le 0.0) { 0 } else { [int][Math]::Ceiling([Math]::Min([double]$leftMs, [double]$script:VenueWaitGrantMs)) })
             if ($script:VenueTestPreDispatchDelayMs -gt 0 -and $Tag -ceq $script:VenueTestPreDispatchTag) { $stallMs = $script:VenueTestPreDispatchDelayMs; $script:VenueTestPreDispatchDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
             $done = $false
             if ($Waitable -is [Diagnostics.Process]) { try { $done = [bool]$Waitable.WaitForExit($grant) } catch { return $false } }
