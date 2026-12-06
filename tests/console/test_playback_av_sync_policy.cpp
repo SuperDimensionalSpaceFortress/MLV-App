@@ -2316,3 +2316,58 @@ TEST( PlaybackAvSyncPolicy, R10B3_TheAnchorIsThePresentHandOffStamp )
               "the worker is posted the stamp" );
     AV_CHECK( !source.contains( QStringLiteral( "const double syncAnchorMs = mlv_stage_timing_now() * 1000.0;" ) ), "no consumer-time anchor" );
 }
+
+/* R11S1 (r11 split of r10's DESIGN_NOT_CONVERGED): machine (a), the held sink's stop mute and its timed unmute (sol passes 21
+ * A2/A3, 23 A1/A2, 24 A1/A2/A3), leaves this card for PLAYBACK-HELD-SINK-STOP-MUTE-1. The held sink's stop is the base's again
+ * (it closes the gate and touches no volume; the base's two full-volume calls at the open stay), no handover unmutes anything,
+ * and the drift check reads no mute. */
+TEST( PlaybackAvSyncPolicy, R11S1_TheHeldSinkStopIsTheBasesAgain )
+{
+    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
+    AV_CHECK( audio.contains( QStringLiteral( "void silence() override { if( m_gate ) m_gate->closeGate( 0 ); }" ) ), "the base's stop" );
+    AV_CHECK( !audio.contains( QStringLiteral( "setVolume( 0.0 )" ) ), "no stop mute" );
+    AV_CHECK( audio.count( QStringLiteral( "setVolume( 1.0 )" ) ) == 2, "only the base's full-volume opens" );
+    const QString audioHeader = sourceFile( "platform/qt/AudioPlayback.h" );
+    const QString startPolicy = sourceFile( "platform/qt/PlaybackAudioStartPolicy.h" );
+    const QString syncPolicy = sourceFile( "platform/qt/PlaybackAvSyncPolicy.h" );
+    const QString mainWindow = sourceFile( "platform/qt/MainWindow.cpp" );
+    for( const char *name : { "beforeHandOver", "Unmute", "unmute", "sinkMuted", "m_handoverSession", "setMuted" } )
+    {
+        const QString n = QString::fromLatin1( name );
+        AV_CHECK( !audio.contains( n ) && !audioHeader.contains( n ) && !startPolicy.contains( n ) && !syncPolicy.contains( n )
+                      && !mainWindow.contains( n ),
+                  std::string( "machine (a) remains: " ) + name );
+    }
+}
+
+/* R11B4 (r11, sol adversary pass 24 A4 on 246b9232): frame 40, a synchronous GL window that swaps at 1000 ms, then a 100 ms stall
+ * in the frame-slot release (or the preview cache copy) before the old end-of-present stamp: the anchor read 1100 ms and the worker
+ * placed its PCM 100 ms early. The hand-off stamp is taken when a presenter returns true (each of drawFrameReady's presenter
+ * calls, the image presenter, and the pixmap swap), before any release or cache work; the anchor reads that stamp. */
+TEST( PlaybackAvSyncPolicy, R11B4_TheHandOffStampIsTakenAtThePresenter )
+{
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    const int fnAt = source.indexOf( QStringLiteral( "bool framePresentedByViewport = false;" ) );
+    const int endAt = source.indexOf( QStringLiteral( "m_lastDrawFrameReadyPresentMs = (presentEndStageTime - present_start) * 1000.0;" ), fnAt );
+    AV_CHECK( fnAt > 0 && endAt > fnAt, "the present body" );
+    const QString body = source.mid( fnAt, endAt - fnAt );
+    const int assignments = body.count( QStringLiteral( "framePresentedByViewport =" ) ) + body.count( QStringLiteral( "imagePresentedByViewport =" ) );
+    const int stamped = body.count( QStringLiteral( "framePresentedByViewport = notePresentHandOff(" ) )
+                      + body.count( QStringLiteral( "imagePresentedByViewport = notePresentHandOff(" ) );
+    // 11 = the two `bool ... = false;` declarations plus nine presenter calls (eight frame presenters and the image presenter)
+    AV_CHECK( assignments == 11 && stamped == assignments - 2, "presenters=" + fmt( assignments ) + " stamped=" + fmt( stamped ) );
+    const int swapAt = body.indexOf( QStringLiteral( "m_pGraphicsItem->setPixmap( pic );" ) );
+    const int swapStampAt = body.indexOf( QStringLiteral( "notePresentHandOff( true );" ), swapAt );
+    const int releaseAt = body.indexOf( QStringLiteral( "releasePresentedFrameForRequestSerial" ), swapAt );
+    AV_CHECK( swapAt > 0 && swapStampAt > swapAt && swapStampAt < releaseAt, "the pixmap swap is stamped before the slot release" );
+    AV_CHECK( source.contains( QStringLiteral( "m_lastPlaybackPresentEndStageTime = presentHandOffStageTime > 0.0 ? presentHandOffStageTime : presentEndStageTime;" ) ),
+              "the anchor reads the hand-off stamp" );
+    // the oracle: a stall after the stamp moves the old end stamp, never the hand-off one
+    for( double stallMs = 0.0; stallMs <= 200.0; stallMs += 5.0 )
+    {
+        const double swapMs = 1000.0;
+        const double handOffMs = swapMs;                // stamped when the presenter returned
+        const double endMs = swapMs + stallMs;          // the old stamp, after the release
+        AV_CHECK( playback_av_sync::presentAnchorMs( handOffMs, endMs + 10.0 ) == swapMs, "stall=" + fmt( stallMs ) );
+    }
+}

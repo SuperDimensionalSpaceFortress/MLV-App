@@ -13,10 +13,14 @@
 #include <QString>
 #include <QTextStream>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <thread>
 
 using playback_audio_start::Mode;
 using playback_audio_start::chooseMode;
@@ -561,4 +565,89 @@ TEST(PlaybackAudioStartSession, R7P16A2d_NoGuiEntryBlocksOnTheReportMutex)
     const QString mainWindow = sourceFile("platform/qt/MainWindow.cpp");
     ASSERT_FALSE(mainWindow.contains(QStringLiteral("watchSyncOutcome(")));
     ASSERT_TRUE(mainWindow.contains(QStringLiteral("m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );")));
+}
+
+// r11 (sol adversary pass 24 A5 on 246b9232): watched ticket 17 is the only resync; its gate opens (the commit), the worker leaves the
+// retry loop and is descheduled before finish() with both locks free; the smoke end's barrier then passed and read the ticket Pending
+// (audio_resyncs=0 audio_resyncs_unsettled=1). The barrier now covers a sync from its first commit to its finish(): SyncFinishGate is
+// entered inside the commit and left after the outcome is final. Swept over every point of the worker's sequence the barrier can fall
+// on (before the commit, after it, after a late-open retry's commit, after finish), deterministically: the worker advances one step
+// per permission and the barrier waits zero ms (no sleep). Invariant: a barrier that passes never reads an opened ticket Pending.
+TEST(PlaybackAudioStartSession, R11B5_TheSmokeBarrierCoversASyncUntilItsFinish)
+{
+    using playback_audio_start::SessionStamp;
+    using playback_audio_start::SyncFinishGate;
+    using playback_audio_start::SyncOutcomeLog;
+    using Outcome = SyncOutcomeLog::Outcome;
+    for (int barrierAt = 0; barrierAt <= 3; ++barrierAt)
+    {
+        SessionStamp stamp;
+        SyncOutcomeLog log;
+        SyncFinishGate finishGate;
+        std::mutex logMutex;   // stands in for m_reportMutex
+        const std::uint64_t session = stamp.current();
+        const std::uint64_t ticket = 17;
+        std::atomic<int> allowed { -1 };
+        std::atomic<int> done { -1 };
+        std::thread worker([&]()
+        {
+            auto step = [&](int k, const std::function<void()> &work)
+            {
+                while (allowed.load() < k) std::this_thread::yield();
+                work();
+                done.store(k);
+            };
+            auto commit = [&]()
+            {
+                stamp.runIfCurrent(session, [&]()
+                {
+                    finishGate.enter();
+                    std::lock_guard<std::mutex> lock(logMutex);
+                    log.watch(ticket);
+                    log.noteCommit(ticket);
+                });
+            };
+            step(0, commit);   // the first open
+            step(1, commit);   // a late-open retry
+            step(2, [&]()      // the end of the sync: the retained open is final
+            {
+                {
+                    std::lock_guard<std::mutex> lock(logMutex);
+                    log.finish(ticket);
+                }
+                finishGate.leave();
+            });
+        });
+        auto runTo = [&](int k)
+        {
+            allowed.store(k);
+            while (done.load() < k) std::this_thread::yield();
+        };
+        runTo(barrierAt - 1);
+        const bool passed = stamp.barrier() && finishGate.wait(0);
+        Outcome outcome;
+        {
+            std::lock_guard<std::mutex> lock(logMutex);
+            outcome = log.outcome(ticket);
+        }
+        runTo(2);
+        worker.join();
+        if (barrierAt == 0) ASSERT_TRUE(passed);                       // no gate opened yet: nothing to wait for
+        else if (barrierAt < 3) ASSERT_FALSE(passed);                  // an opened ticket is not final yet
+        else ASSERT_TRUE(passed && outcome == Outcome::Landed);        // the control: after finish it is booked
+        if (passed && barrierAt > 0) ASSERT_TRUE(outcome != Outcome::Pending);
+        ASSERT_TRUE(finishGate.wait(0));                               // left exactly once, whatever the retries
+    }
+    // the production wiring: entered inside the commit, left after the outcome, and the smoke barrier waits on both
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    const QString commit = bodyBetween(audio, QStringLiteral("return m_session.runIfCurrent( session, [&]()"), QStringLiteral("} );"));
+    ASSERT_TRUE(commit.contains(QStringLiteral("m_syncFinish.enter();")));
+    ASSERT_TRUE(commit.indexOf(QStringLiteral("m_syncFinish.enter();")) < commit.indexOf(QStringLiteral("handOver();")));
+    const QString posted = bodyBetween(audio, QStringLiteral("void AudioPlayback::syncAndPlay( int frame, double presentWallMs, bool watch )"),
+                                       QStringLiteral("\n}\n"));
+    const int outcomeAt = posted.indexOf(QStringLiteral("noteSyncOutcome( ticket, watch,"));
+    const int leaveAt = posted.indexOf(QStringLiteral("m_syncFinish.leave();"));
+    ASSERT_TRUE(outcomeAt > 0 && leaveAt > outcomeAt);
+    const QString barrier = bodyBetween(audio, QStringLiteral("bool AudioPlayback::syncBarrier()"), QStringLiteral("\n}\n"));
+    ASSERT_TRUE(barrier.contains(QStringLiteral("m_session.barrier() && m_syncFinish.wait( playback_audio_start::SessionStamp::kBarrierWaitMs )")));
 }
