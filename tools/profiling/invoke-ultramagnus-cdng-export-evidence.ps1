@@ -275,6 +275,13 @@ if ([string]::IsNullOrWhiteSpace($RemotePacketPath)) {
         -Root $RemoteStagingLocal `
         -Child "mlvapp-cdng-export-evidence-latest.zip"
 }
+# Compress-Archive appends .zip when GetExtension is empty; name the file it will really write.
+if (-not [System.IO.Path]::GetExtension($RemotePacketPath)) {
+    $RemotePacketPath += ".zip"
+}
+if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($RemotePacketPath) -or $RemotePacketPath.Contains('`')) {
+    throw "Refusing to archive: Compress-Archive would expand the wildcard characters in $RemotePacketPath."
+}
 $remoteRepoShare = Convert-RemoteLocalPathToSharePath `
     -LocalPath $RemoteRepoRoot `
     -RemoteLocalRoot $RemoteStagingLocal `
