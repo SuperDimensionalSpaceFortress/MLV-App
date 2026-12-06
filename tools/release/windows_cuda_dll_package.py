@@ -16,7 +16,8 @@ tests on any OS and on the hosted Windows runner:
            later failure, leaves the output directory empty again.
 ``check``  refuses unless the staged directory holds ``igpu_recon_cuda.dll`` as an x86-64 PE32+
            DLL whose export table resolves every name in ``igpu_recon_cuda.def`` to a file-backed
-           entry point it implements (a forwarder is refused), and whose whole import closure is
+           entry point it implements, inside a section marked executable (a forwarder, zero-fill
+           data or a non-executable section is refused), and whose whole import closure is
            an exactly named Windows system DLL or API set, or a DLL staged beside it that exports
            every symbol imported from it by name (code, zero-fill data, or a forwarder whose
            target is resolved the same way). Only the imported names of a dependency are judged.
@@ -37,11 +38,16 @@ DLL_NAME = "igpu_recon_cuda.dll"
 
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
 IMAGE_FILE_DLL = 0x2000
+IMAGE_SCN_CNT_CODE = 0x00000020
+IMAGE_SCN_MEM_EXECUTE = 0x20000000
 PE32_PLUS_MAGIC = 0x20B
 EXPORT_DIRECTORY = 0
 IMPORT_DIRECTORY = 1
 DELAY_IMPORT_DIRECTORY = 13
 ORDINAL_FLAG64 = 1 << 63
+
+# Module-definition statements that end an EXPORTS section; matched case-sensitively.
+DEF_STATEMENTS = frozenset({"LIBRARY", "NAME", "DESCRIPTION", "STACKSIZE", "SECTIONS", "HEAPSIZE", "VERSION"})
 
 MAX_SECTIONS = 96
 MAX_DESCRIPTORS = 4096
@@ -156,7 +162,8 @@ class PeImage:
         for index in range(rva_count):
             entry = optional + 112 + index * 8
             self.directories.append((_u32(data, entry, "data directory RVA"), _u32(data, entry + 4, "data directory size")))
-        self.sections: list[tuple[int, int, int, int]] = []
+        # (VirtualAddress, span, PointerToRawData, SizeOfRawData, Characteristics)
+        self.sections: list[tuple[int, int, int, int, int]] = []
         table = optional + optional_size
         for index in range(section_count):
             header = table + index * 40
@@ -164,7 +171,8 @@ class PeImage:
             virtual_address = _u32(data, header + 12, "section VirtualAddress")
             raw_size = _u32(data, header + 16, "section SizeOfRawData")
             raw_pointer = _u32(data, header + 20, "section PointerToRawData")
-            self.sections.append((virtual_address, max(virtual_size, raw_size), raw_pointer, raw_size))
+            section_flags = _u32(data, header + 36, "section Characteristics")
+            self.sections.append((virtual_address, max(virtual_size, raw_size), raw_pointer, raw_size, section_flags))
 
     @property
     def is_dll(self) -> bool:
@@ -178,7 +186,7 @@ class PeImage:
         return self.directories[index] if index < len(self.directories) else (0, 0)
 
     def offset(self, rva: int, what: str) -> int:
-        for virtual_address, span, raw_pointer, raw_size in self.sections:
+        for virtual_address, span, raw_pointer, raw_size, _ in self.sections:
             if virtual_address <= rva < virtual_address + span:
                 delta = rva - virtual_address
                 if delta >= raw_size:
@@ -234,8 +242,10 @@ class PeImage:
         return entries
 
     def export_kind(self, name: str, entry: int) -> tuple[str, str]:
-        """("code", "") for an entry point backed by file bytes, ("data", "") for one in a section's
-        zero-fill tail, ("forwarder", "<DLL>.<symbol>") for an RVA inside the export directory.
+        """("code", "") for an entry point backed by file bytes in a section marked executable
+        (IMAGE_SCN_MEM_EXECUTE or IMAGE_SCN_CNT_CODE), ("data", "") for one in a section's zero-fill
+        tail or in a section that is not executable (key3 G2 on 976f7a36: .rdata/.data bytes were
+        called code), ("forwarder", "<DLL>.<symbol>") for an RVA inside the export directory.
 
         Raises malformed-pe for a zero RVA or one outside every section.
         """
@@ -248,11 +258,13 @@ class PeImage:
             if not dot or not dll or not symbol:
                 raise PackageError("malformed-pe", f"{self.label} export {name} forwarder {target!r} is not <DLL>.<symbol>")
             return "forwarder", target
-        for virtual_address, span, _, raw_size in self.sections:
+        for virtual_address, span, _, raw_size, section_flags in self.sections:
             if virtual_address <= entry < virtual_address + span:
                 if entry - virtual_address >= raw_size:
                     return "data", ""
                 self.offset(entry, f"export {name} entry point")  # file-backed and inside the file
+                if not section_flags & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE):
+                    return "data", ""
                 return "code", ""
         raise PackageError("malformed-pe", f"{self.label} export {name} entry point RVA 0x{entry:x} is in no section")
 
@@ -318,6 +330,11 @@ def read_def_exports(def_path: Path) -> list[str]:
 
     The first export may share the EXPORTS line (``EXPORTS igpu_recon_create``); key3 B3 on
     a25a9d19 found that name silently dropped, which shrank the required-export list.
+
+    Module-definition statements and identifiers are case sensitive, so a statement keyword is
+    matched exactly (upper case) and never case-folded: ``version`` is an export name, and
+    ``VERSION`` ends the section (fable B1 on 976f7a36: a case-folded match dropped the name and
+    every later one).
     """
     names: list[str] = []
     in_exports = False
@@ -326,14 +343,13 @@ def read_def_exports(def_path: Path) -> list[str]:
         if not line:
             continue
         keyword, *rest = line.split(None, 1)
-        keyword = keyword.upper()
         if keyword == "EXPORTS":
             in_exports = True
             if not rest:
                 continue
             line = rest[0].strip()
             keyword = ""
-        if keyword in {"LIBRARY", "NAME", "DESCRIPTION", "STACKSIZE", "SECTIONS", "HEAPSIZE", "VERSION"}:
+        if keyword in DEF_STATEMENTS:
             in_exports = False
             continue
         if in_exports:
@@ -361,8 +377,8 @@ def _load_dependency(path: Path, owner: str) -> PeImage:
 def _imported_symbol_forwards(image: PeImage, entries: dict[str, int], owner: str, symbols: list[str]) -> list[tuple[str, str, str]]:
     """Verify ONLY the by-name symbols ``owner`` imports from ``image`` (fable B1 on a25a9d19).
 
-    Each must be exported with an entry point inside the image (code, or data in a zero-fill
-    tail) or be a forwarder. Returns (target DLL, target symbol, forwarded name) for each
+    Each must be exported with an entry point inside the image (code, or data: a zero-fill tail
+    or a non-executable section) or be a forwarder. Returns (target DLL, target symbol, forwarded name) for each
     forwarder, so the caller resolves the target through the closure instead of counting the
     forwarder string as an entry point (key3 B1 class sweep: ``_load_dependency``).
     """
@@ -450,7 +466,7 @@ def check_staged(staged_dir: Path, def_path: Path) -> dict[str, object]:
             # key3 B1 on a25a9d19: a forwarder string is not an entry point of this DLL.
             raise PackageError("export-forwarded", f"{DLL_NAME} export {name} (named in {def_path.name}) forwards to {target} instead of being implemented")
         if kind == "data":
-            raise PackageError("export-not-code", f"{DLL_NAME} export {name} (named in {def_path.name}) points at zero-fill data, not code")
+            raise PackageError("export-not-code", f"{DLL_NAME} export {name} (named in {def_path.name}) points at data (zero-fill, or a section without IMAGE_SCN_MEM_EXECUTE), not code")
     found, system = _resolve_closure(image, DLL_NAME, index.get)
     return {
         "dll": DLL_NAME,

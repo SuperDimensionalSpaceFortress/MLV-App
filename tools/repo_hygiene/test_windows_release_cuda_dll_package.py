@@ -57,13 +57,15 @@ def make_pe(
     image_base: int = 0x180000000,
     data_exports: list[str] = (),  # type: ignore[assignment]
     forwarders: dict[str, str] | None = None,
+    section_flags: int = 0x60000020,
 ) -> bytes:
     """A minimal PE32+ image: one section holding code, the export and the import directories.
 
     An import is a DLL name or a (DLL name, [symbol, ...]) pair; symbols become hint/name thunks.
     ``data_exports`` point into a zero-fill tail of the section (VirtualSize > SizeOfRawData),
     the layout of msvcp140.dll's data exports; ``forwarders`` maps a name to a ``DLL.symbol``
-    string stored inside the export directory, the PE forwarder form.
+    string stored inside the export directory, the PE forwarder form. ``section_flags`` is the
+    one section's Characteristics (default: CNT_CODE | MEM_EXECUTE | MEM_READ).
     """
     forwarders = dict(forwarders or {})
     body = bytearray()
@@ -150,7 +152,7 @@ def make_pe(
         struct.pack_into("<II", optional, 112 + index * 8, rva, size)
     characteristics = 0x0022 | (0x2000 if dll else 0)
     coff = struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, len(optional), characteristics)
-    section = struct.pack("<8sIIIIIIHHI", b".rdata", virtual_size, SECTION_RVA, raw_size, SECTION_RAW, 0, 0, 0, 0, 0x60000020)
+    section = struct.pack("<8sIIIIIIHHI", b".rdata", virtual_size, SECTION_RVA, raw_size, SECTION_RAW, 0, 0, 0, 0, section_flags)
     dos = bytearray(64)
     dos[0:2] = b"MZ"
     struct.pack_into("<I", dos, 0x3C, 64)
@@ -412,6 +414,73 @@ class KeyR1BlockerTests(_Tmp):
         self.assertTrue(lines[1].startswith("CLEANUP-FAILED ") and pkg.DLL_NAME in lines[1], lines)
 
 
+STATEMENT_KEYWORDS = ("LIBRARY", "NAME", "DESCRIPTION", "STACKSIZE", "SECTIONS", "HEAPSIZE", "VERSION")
+IMAGE_SCN_CNT_CODE = 0x00000020
+IMAGE_SCN_MEM_EXECUTE = 0x20000000
+DATA_ONLY_FLAGS = 0x40000040  # CNT_INITIALIZED_DATA | MEM_READ: no MEM_EXECUTE, no CNT_CODE
+
+
+class KeyR2BlockerTests(_Tmp):
+    """r3: fable B1 (case-folded .def statement keywords) and key3 / CoS G2 (check cannot tell code from data)."""
+
+    def test_fable_b1_a_keyword_like_export_name_in_another_case_does_not_end_the_exports_section(self) -> None:
+        text = "LIBRARY igpu_recon_cuda\nEXPORTS\n    igpu_recon_create\n    version\n    igpu_recon_run\n"
+        path = self.tmp / "keyword-like.def"
+        path.write_text(text, encoding="ascii")
+        self.assertEqual(pkg.read_def_exports(path), ["igpu_recon_create", "version", "igpu_recon_run"])
+        (self.staged / "igpu_recon_cuda.dll").write_bytes(make_pe(["igpu_recon_create"]))
+        with self.assertRaises(pkg.PackageError) as caught:  # the false OK the fable repro produced
+            pkg.check_staged(self.staged, path)
+        self.assertEqual(caught.exception.tag, "exports-missing")
+        self.assertIn("version", caught.exception.detail)
+        self.assertIn("igpu_recon_run", caught.exception.detail)
+
+    def test_fable_b1_every_statement_keyword_in_lower_and_title_case_is_an_export_name(self) -> None:
+        for keyword in STATEMENT_KEYWORDS:
+            for spelling in (keyword.lower(), keyword.title(), keyword[:1].lower() + keyword[1:]):
+                with self.subTest(spelling=spelling):
+                    path = self.tmp / f"{spelling}.def"
+                    path.write_text(f"EXPORTS\n    first\n    {spelling}\n    last\n", encoding="ascii")
+                    self.assertEqual(pkg.read_def_exports(path), ["first", spelling, "last"])
+                    same_line = self.tmp / f"{spelling}-same-line.def"
+                    same_line.write_text(f"EXPORTS {spelling}\n    last\n", encoding="ascii")
+                    self.assertEqual(pkg.read_def_exports(same_line), [spelling, "last"])
+
+    def test_fable_b1_an_uppercase_statement_still_ends_the_exports_section(self) -> None:
+        for keyword in STATEMENT_KEYWORDS:
+            with self.subTest(keyword=keyword):
+                path = self.tmp / f"{keyword}.def"
+                path.write_text(f"EXPORTS\n    first\n{keyword} something\n    not_an_export\n", encoding="ascii")
+                self.assertEqual(pkg.read_def_exports(path), ["first"])
+
+    def test_key3_g2_a_required_export_in_a_non_executable_section_is_refused_export_not_code(self) -> None:
+        (self.staged / "igpu_recon_cuda.dll").write_bytes(make_pe(def_exports(), section_flags=DATA_ONLY_FLAGS))
+        error = self.refused("export-not-code")
+        self.assertIn("igpu_recon_create", error.detail)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = pkg.main(["check", "--staged-dir", str(self.staged), "--def", str(DEF_PATH)])
+        self.assertEqual(code, 3)
+        self.assertTrue(stdout.getvalue().startswith("REFUSED export-not-code "), stdout.getvalue())
+        self.assertIn("export igpu_recon_create ", stdout.getvalue())
+
+    def test_key3_g2_an_executable_or_code_section_still_passes(self) -> None:
+        for flags in (0x60000020, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE | 0x40000000):
+            with self.subTest(flags=hex(flags)):
+                (self.staged / "igpu_recon_cuda.dll").write_bytes(make_pe(def_exports(), section_flags=flags))
+                self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["required_exports"], len(def_exports()))
+
+    def test_key3_g2_a_required_export_in_a_zero_fill_tail_is_refused_export_not_code(self) -> None:
+        names = [name for name in def_exports() if name != "igpu_recon_run"]
+        (self.staged / "igpu_recon_cuda.dll").write_bytes(make_pe(names, data_exports=["igpu_recon_run"]))
+        self.assertIn("igpu_recon_run", self.refused("export-not-code").detail)
+
+    def test_key3_g2_a_dependency_symbol_in_a_data_section_is_still_admitted(self) -> None:
+        self.put_backend([("helper.dll", ["g_table"])])
+        (self.staged / "helper.dll").write_bytes(make_pe(["g_table"], ["KERNEL32.dll"], section_flags=DATA_ONLY_FLAGS))
+        self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["bundled"], ["helper.dll"])
+
+
 @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell 7")
 class BuildScriptCudaRootGuardTests(unittest.TestCase):
     """key3 B4: build-backend-dll.ps1 refuses a -CudaRoot cmd would re-expand, before any toolchain lookup."""
@@ -449,6 +518,12 @@ class DefParserOracleTests(unittest.TestCase):
             path = Path(tmp) / "gen.def"
             for _ in range(400):
                 names = [f"f{rng.randrange(10**6)}_{index}" for index in range(rng.randint(1, 6))]
+                for index in range(len(names)):  # fable B1: names equal to a statement keyword in another case
+                    if rng.random() < 0.4:
+                        spelling = rng.choice(STATEMENT_KEYWORDS)
+                        names[index] = "".join(char.lower() if rng.random() < 0.5 else char for char in spelling)
+                        if names[index] in STATEMENT_KEYWORDS:  # all upper case is a real statement, not a name
+                            names[index] = spelling.title()
                 lines = [rng.choice(["", "LIBRARY igpu_recon_cuda", "; header comment"])]
                 rendered = []
                 for name in names:
@@ -481,11 +556,13 @@ class ExportKindOracleTests(unittest.TestCase):
             forwards = {f"w{index}": f"T{index}.s{index}" for index in range(rng.randint(0, 3))}
             if not (code or data or forwards):
                 continue
-            image = pkg.PeImage(make_pe(code, data_exports=data, forwarders=forwards), "gen")
+            flags = rng.choice([0x60000020, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_CNT_CODE, DATA_ONLY_FLAGS, 0xC0000040, 0x40000000, 0])
+            executable = bool(flags & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE))  # key3 G2: only an executable section holds code
+            image = pkg.PeImage(make_pe(code, data_exports=data, forwarders=forwards, section_flags=flags), "gen")
             entries = image.export_entries()
             self.assertEqual(set(entries), set(code) | set(data) | set(forwards))
             for name in code:
-                self.assertEqual(image.export_kind(name, entries[name]), ("code", ""))
+                self.assertEqual(image.export_kind(name, entries[name]), ("code" if executable else "data", ""), hex(flags))
             for name in data:
                 self.assertEqual(image.export_kind(name, entries[name]), ("data", ""))
             for name, target in forwards.items():
