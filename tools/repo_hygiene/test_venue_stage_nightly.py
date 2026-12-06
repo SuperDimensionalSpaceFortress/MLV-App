@@ -2536,6 +2536,119 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         self.assertRegex(self.last_child_out, r"(?m)^STAGE_NIGHTLY_CHILD_LOG_NOT_WRITTEN label=probe log=.*probe\.log could not be written \(")
         self.assertRegex(self.last_child_out, r"(?m)^LOG exit=7\r?$")
 
+    # r8 (adversary pass 16 A3 on 677db389): the drop's refusals that say the job was never made visible (Invoke-UmRun classifies each one)
+    PRE_VISIBILITY = ("UMRUN_MOVE_ACCESS_DENIED source=a.repub destination=b.meta.json attempts=6; the job was not made visible (fixture)",
+                      "UMRUN_JOB_METADATA_VERIFY_FAILED x.meta.json did not round-trip to the share (fixture)",
+                      "UMRUN_NOT_AFTER_PLACEMENT_STALL 300 s passed (fixture)",
+                      "UMRUN_NOT_AFTER_CAP_PASSED the cap passed before the claim (fixture)")
+
+    def um_run_with_real_child(self, cases: list[tuple[str, int]], log_stall_ms: int) -> list[str]:
+        # Invoke-UmRun lifted as it is, over the REAL Invoke-Child (lifted as it is, renamed Invoke-RealChild, the parent paused log_stall_ms right after the
+        # child's log write). The stub sets 4.5 s of the cap left when um-run starts (the drop already took the rest) and runs a child that prints one um-run
+        # line and exits with its code, inside the cap. Each case is one Invoke-UmRun call; the line it ends with is returned.
+        with tempfile.TemporaryDirectory() as tmp:
+            text = DRIVER.read_text(encoding="utf-8")
+            real = self.lift(DRIVER, "Invoke-Child")
+            if log_stall_ms:
+                real = self.at_prefix(real, self.LOG_WRITE_LINE, "after", log_stall_ms)
+            real = real.replace("function Invoke-Child(", "function Invoke-RealChild(", 1)
+            last_line = next(l for l in text.splitlines() if l.startswith("function Get-LastLine(")) + "\n"
+            stubs = ("function Assert-VenueFree { }\nfunction Assert-StagePackageSideFile { }\nfunction Sync-NightlyDeadline { }\nfunction Say { }\n"
+                     "function Test-UmRunJobIdInUseMessage { $false }\n"
+                     "function Stop-ShareUnreachable([string]$Detail, [string]$Root) { throw ('STOP|SHARE_UNREACHABLE|' + $Detail + '|') }\n"
+                     "function Get-DvJobNotAfter { [pscustomobject]@{ budgetSec = $null; notAfterUtc = $null; capUtc = $null; source = 'fixture' } }\n"
+                     "function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [string]$CommandText = '') { "
+                     "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 4.5; Invoke-RealChild $Label '' @() -CommandText $env:FAKE_CHILD }\n"
+                     f"$pwshExe = [Environment]::ProcessPath; $script:WorkDir = '{psq(tmp)}'; $MaxTotalSec = 60\n"
+                     "$script:Deadline = [DateTime]::UtcNow.AddHours(1); $UmRun = 'um-run.ps1'; $TestNotAfterSampleDelayMs = 0\n")
+            helpers = last_line + self.lift(DRIVER, "Stop-ChildNotStarted") + self.lift(DRIVER, "Invoke-Bounded") + real + self.lift(DRIVER, "Invoke-UmRun")
+            calls = ""
+            for line, code in cases:
+                child = f"[Console]::Out.WriteLine('{psq(line)}'); exit {code}"
+                calls += (f"$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 3600; $env:FAKE_CHILD = '{psq(child)}'; $s = ''\n"
+                          "try { $r = Invoke-UmRun 'stage' 'job.ps1' @() 'stage-job' '\\\\h\\s' 3600 'STAGE_FAILED'; $s = 'RETURNED ' + $r } "
+                          "catch { $s = [string]$_.Exception.Message }\n[Console]::Out.WriteLine('RESULT ' + $s)\n")
+            # the lifted text is longer than a command line takes (WinError 206), so it runs from a script file in the temp dir
+            script = Path(tmp) / "umrun-real-child.ps1"
+            script.write_text(self.PRELUDE + stubs + helpers + calls + "[Environment]::Exit(0)\n", encoding="utf-8-sig")
+            p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=180,
+                               stdin=subprocess.DEVNULL)
+            out = p.stdout
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            results = [m.rstrip("\r") for m in re.findall(r"(?m)^RESULT (.*)$", out)]
+            self.assertEqual(len(results), len(cases), out)
+            return results
+
+    def test_r8_a3_a_refusal_seen_in_time_is_never_reported_as_owned_when_only_the_log_passed_the_cap(self) -> None:
+        # adversary pass 16 A3 on 677db389 (:846): um-run exits 1 inside the cap with the drop's typed refusal (the job was never made visible), its output is
+        # taken in time, and only the child's log write runs past the cap. RED on 677db389: STAGE_UNRESOLVED "did not finish inside the cap ... the agent may
+        # still own" a job that was never made visible. Fixed: still the cap's exit (STAGE_CAP_EXCEEDED, the log write overran), but it names the in-time end:
+        # um-run exited in time and the job was never made visible.
+        cases = [(f"UMRUN_ERROR {m}", 1) for m in self.PRE_VISIBILITY] + [("UMRUN_RETURNED", 0), ("UMRUN_ERROR UNRESOLVED: the agent claimed it (fixture)", 1)]
+        results = self.um_run_with_real_child(cases, log_stall_ms=6000)
+        for m, result in zip(self.PRE_VISIBILITY, results):
+            with self.subTest(refusal=m.split(" ")[0]):
+                self.assertTrue(result.startswith("STOP|STAGE_CAP_EXCEEDED|"), result)
+                self.assertIn(m.split(" ")[0], result)
+                self.assertIn("exited in time", result)
+                self.assertIn("never made visible", result)
+                self.assertNotIn("may still own", result)
+                self.assertNotIn("did not finish inside", result)
+        # controls: a job um-run did submit (UMRUN_RETURNED), or one the agent claimed (UNRESOLVED:), may still be owned; the text says the exit was in time
+        for result in results[len(self.PRE_VISIBILITY):]:
+            with self.subTest(control=result[:40]):
+                self.assertTrue(result.startswith("STOP|STAGE_UNRESOLVED|"), result)
+                self.assertIn("may still own stage-job", result)
+                self.assertIn("exited in time", result)
+                self.assertNotIn("did not finish inside", result)
+
+    def test_r8_a3_a_refusal_seen_in_time_is_never_called_owned_at_any_log_stall_sweep(self) -> None:
+        # TIMING SWEEP (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1) over the one timing input this fix reads: the parent's pause right after the child's log write,
+        # swept across what is left of the cap when the write ends (4.5 s left when um-run starts, minus the child's start-up and the write: ~3-4 s). Points
+        # 0/1000/1500 ms end inside it, 6500/9000 ms past it (every point at least 2 s from the band the boundary can fall in). Inside: the refusal is classified
+        # by its token (SHARE_UNREACHABLE). Past: the cap's exit, naming the in-time end. At NO point is a never-visible job "owned". RED on 677db389: the two
+        # past-cap points said STAGE_UNRESOLVED "the agent may still own".
+        refusal = f"UMRUN_ERROR {self.PRE_VISIBILITY[0]}"
+        for stall_ms in (0, 1000, 1500, 6500, 9000):
+            (result,) = self.um_run_with_real_child([(refusal, 1)], log_stall_ms=stall_ms)
+            with self.subTest(stall_ms=stall_ms):
+                self.assertNotIn("may still own", result)
+                self.assertIn("never made visible", result)
+                if stall_ms <= 1500:
+                    self.assertTrue(result.startswith("STOP|SHARE_UNREACHABLE|"), result)
+                else:
+                    self.assertTrue(result.startswith("STOP|STAGE_CAP_EXCEEDED|"), result)
+                    self.assertIn("exited in time (exit 1)", result)
+
+    def test_r8_a3_control_an_in_time_refusal_with_its_log_in_time_is_classified_as_before(self) -> None:
+        # the same children with no log stall: the refusal is classified by its token (SHARE_UNREACHABLE), um-run's return is OK
+        results = self.um_run_with_real_child([(f"UMRUN_ERROR {self.PRE_VISIBILITY[0]}", 1), ("UMRUN_RETURNED", 0)], log_stall_ms=0)
+        self.assertTrue(results[0].startswith("STOP|SHARE_UNREACHABLE|"), results[0])
+        self.assertIn("never made visible", results[0])
+        self.assertEqual(results[1], "RETURNED OK")
+
+    def test_r8_a3_siblings_every_child_cap_exit_names_an_in_time_end_apart(self) -> None:
+        # pass 16 A3 siblings :721/:896/:932/:1001: every caller of Invoke-Child that types its cap exits first tells apart a child that EXITED IN TIME and
+        # whose log write alone passed the cap (logPastCap) from one that outlived the cap, so no exit says "outlived" or "did not finish" about it. RED on
+        # 677db389: no caller read logPastCap (Invoke-Child did not return it).
+        text = DRIVER.read_text(encoding="utf-8")
+        self.assertIn("logPastCap = $logPastCap", self.lift(DRIVER, "Invoke-Child"))
+        children = set(re.findall(r"\$(\w+) = Invoke-Child ", text))
+        lines = text.splitlines()
+        checked = 0
+        for var in sorted(children):
+            at = [i for i, l in enumerate(lines) if re.match(rf"^\s*if \(\${var}\.timedOut", l)]
+            if not at:
+                continue
+            checked += 1
+            # the first cap test of each child, and (for um-run's block form) every line up to its next cap test
+            block = "\n".join(lines[at[0]:at[1]] if len(at) > 1 else lines[at[0]:at[0] + 1])
+            with self.subTest(var=var):
+                self.assertIn(f"${var}.logPastCap", lines[at[0]])
+                self.assertNotRegex(block, r"outlived|did not finish|still running|was killed")
+                self.assertIn("exited in time", block)
+        self.assertGreaterEqual(checked, 5)
+
     def test_r5_a2_a_worker_the_pause_left_under_1_s_of_the_cap_starts_no_read(self) -> None:
         # adversary A2 on 0a9653bf: 1.9 s left passes the parent's 1 s pre-launch floor, then the parent pauses 1.2 s before the launch, so the worker starts with
         # ~0.7 s left; the stop arrives after the read began (BeginStop removed from the lifted text). RED on 0a9653bf: the worker gate tested only "the cap has

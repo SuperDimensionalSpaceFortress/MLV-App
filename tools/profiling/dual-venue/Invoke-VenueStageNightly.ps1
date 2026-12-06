@@ -544,7 +544,7 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
     # (an SMB -BuildRoot can stall it), so it runs on a worker bounded by what is LEFT of the cap (Invoke-Bounded: under 1 s left it is never started, and a
     # write still running at the deadline is abandoned and counted). A child seen past the cap therefore leaves no log; its result says so, never a stall.
     # The worker runspace does not inherit this script's EAP (the $HashByName rule): under its default Continue a failed write came back ok, so it is Stop here.
-    $logError = ''
+    $logError = ''; $logPastCap = $false
     $lw = Invoke-Bounded { param($lp, $lt) $ErrorActionPreference = 'Stop'; [IO.File]::WriteAllText($lp, $lt) } @($logPath, "exit=$exitLabel`n$out$(if ($err) { "`n--- stderr ---`n$err" })") ([Math]::Max(0.0, (Get-NightlyLeftSec)))
     # r6 fix iteration 1 (adversary A4 on 5e5b805b, siblings :540/:543): $logError is the WHOLE phrase after "the log <path>", and it says only what is known: a
     # write never started wrote nothing; a write that threw failed; a write whose answer did not come (or came past the cap) may have landed, in whole or in
@@ -562,12 +562,16 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
         # more unbounded stage operation the cap no longer covers (an SMB -BuildRoot can stall it). The result says what the log holds instead: the exit this
         # write recorded (it is not acted on), or that the write failed, never a label this call did not write (r4 it1 A7 claimed an in-time label after a
         # failed first write, when the log held only older text).
-        $timedOut = $true
+        # r8 (adversary pass 16 A3 on 677db389, siblings :721/:896/:932/:1001): the exit and the output were observed IN TIME (the check above passed after
+        # they were taken); only this call's log write ran past the cap. The result stays past the cap (nothing acts on it), but it says so apart
+        # (logPastCap, and the exit seen in time), so no caller reports a child that ended in time as one that outlived the cap or may still be running.
+        $timedOut = $true; $logPastCap = $true
         $exitLabel = "exit-seen-past-cap (code $($p.ExitCode), not acted on)" + $(if ($logError) { "; the log $logPath $logError" } else { "; the log $logPath was written before the cap was seen to pass and names exit=$($p.ExitCode), which is not acted on" })
     } elseif ($timedOut -and $logError) { $exitLabel = "$exitLabel; the log $logPath $logError" }
     # r5 fix iteration 2 (adversary A2 on e267bc13): an in-time result whose log write failed is never silent either: logError names it on EVERY result (the
     # log may still hold an older call's text), and the callers' failure exits name it beside the log they point at
-    [pscustomobject]@{ label = $Label; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; killed = $killed; capState = $(if ($timedOut) { $exitLabel } else { '' }); started = $true; out = $out; err = $err; logError = $(if ($logError) { "the log $logPath $logError" } else { '' }) }
+    [pscustomobject]@{ label = $Label; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; killed = $killed; capState = $(if ($timedOut) { $exitLabel } else { '' }); started = $true; out = $out; err = $err; logError = $(if ($logError) { "the log $logPath $logError" } else { '' })
+        logPastCap = $logPastCap; exitSeenInTime = $(if ($logPastCap) { $p.ExitCode } else { $null }) }
 }
 
 function Get-LastLine([string]$Text, [string]$Pattern) { @($Text -split "`r?`n" | Where-Object { $_ -match $Pattern }) | Select-Object -Last 1 }
@@ -718,6 +722,8 @@ $smokeOut = Join-Path $script:WorkDir 'smoke'
 $g = Invoke-Child 'smoke-runner-gen' $SmokeGen @('-SourceCommit', $commit, '-OutDir', $smokeOut, '-AgentRoot', $agentRoot)
 # r5 (adversary A6 on 0a9653bf, siblings :851/:956): every generator's cap exit carries Invoke-Child's capState, so a kill error (a descendant that may outlive
 # the tree kill) or a log that could not be written reaches the typed result and the receipt, as the um-run and assembler exits already do
+# r8 (adversary pass 16 A3 sibling): a generator that exited in time and whose log write alone ran past the cap is named as such, never "outlived"
+if ($g.timedOut -and $g.logPastCap) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the smoke-runner generator exited in time (exit $($g.exitSeenInTime)) but its log write then ran past the $MaxTotalSec s cap ($($g.capState)), so its output is not acted on (see $($script:WorkDir)\smoke-runner-gen.log)" }
 if ($g.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the smoke-runner generator outlived the cap ($($g.capState)) (see $($script:WorkDir)\smoke-runner-gen.log)" }
 $sm = [regex]::Match($g.out, '(?m)^RESULT=SMOKE_RUNNER_STAGE_JOB_EMITTED .*CACHE_DIR_NAME=(smoke-runner-[0-9a-f]{16}) JOB=(.+?\.job\.ps1)\s*$')
 if ($g.exit -ne 0 -or -not $sm.Success) { Stop-Nightly 'SMOKE_RUNNER_STAGE_FAILED' "the smoke-runner generator exit $($g.exit) printed no CACHE_DIR_NAME (see $($script:WorkDir)\smoke-runner-gen.log$(if ($g.logError) { "; $($g.logError)" }))" }
@@ -843,6 +849,18 @@ function Invoke-UmRun([string]$Step, [string]$JobFile, [string[]]$Side, [string]
     $bound = $(if ($null -ne $notAfter.budgetSec) { "drop+$($notAfter.budgetSec)s cap=$(if ($notAfter.capUtc) { $notAfter.capUtc } else { 'none' })" } elseif ($notAfter.notAfterUtc) { $notAfter.notAfterUtc } else { 'none' })
     Say "submit $Step $JobId -> $Share notAfter=$bound ($($notAfter.source)) deadline=$($script:Deadline.ToString('o'))"
     $c = Invoke-Child "umrun-$Step" '' @() -CommandText $text
+    # r8 (adversary pass 16 A3 on 677db389): um-run EXITED IN TIME and its output was taken in time; only the child's log write ran past the cap. That is
+    # still the cap's exit (nothing is acted on past it, and there is no time left to probe a share root), but the child state it reports is the one seen:
+    # a drop refusal that says the job was never made visible is no job the agent can own (STAGE_CAP_EXCEEDED); any other end (UMRUN_RETURNED, UNRESOLVED:,
+    # an untyped error) may have left a job, so it stays STAGE_UNRESOLVED, and the text says the exit was in time.
+    if ($c.timedOut -and $c.logPastCap) {
+        $seenLine = Get-LastLine $c.out '^UMRUN_ERROR '
+        $seenMsg = $(if ($seenLine) { $seenLine.Substring('UMRUN_ERROR '.Length).Trim() } else { '' })
+        if ($seenMsg -match '^(UMRUN_NOT_AFTER_CAP_PASSED|UMRUN_NOT_AFTER_PLACEMENT_STALL|UMRUN_MOVE_ACCESS_DENIED|UMRUN_JOB_METADATA_VERIFY_FAILED)(\s|$)') {
+            Stop-Nightly 'STAGE_CAP_EXCEEDED' "um-run $Step ($JobId) exited in time (exit $($c.exitSeenInTime)) with the drop's refusal: the job was never made visible, nothing was submitted ($seenMsg); only the child log write then ran past the $MaxTotalSec s cap ($($c.capState)), so nothing more is done"
+        }
+        Stop-Nightly 'STAGE_UNRESOLVED' "um-run for $JobId exited in time (exit $($c.exitSeenInTime)) but the child log write then ran past the $MaxTotalSec s cap ($($c.capState)), so its answer is not acted on; the agent may still own $JobId (not retried)"
+    }
     if ($c.timedOut -and -not $c.killed) { Stop-Nightly 'STAGE_UNRESOLVED' "um-run for $JobId did not finish inside the $MaxTotalSec s cap and was not killed by this call ($($c.capState)), so its answer is not acted on; the agent may still own $JobId (not retried)" }
     if ($c.timedOut) { Stop-Nightly 'STAGE_UNRESOLVED' "um-run for $JobId was still waiting at the $MaxTotalSec s cap and was killed ($($c.capState)); the agent may still own $JobId (not retried)" }
     if ($c.exit -eq 0 -and $c.out -match '(?m)^UMRUN_RETURNED\s*$') { return 'OK' }
@@ -893,6 +911,7 @@ if ($buildInCache) {
     } else {
         $dllOut = Join-Path $script:WorkDir 'dllpair'
         $gen = Invoke-Child 'dllpair-gen' $DllGen ($dllGenArgs + @('-OutDir', $dllOut))
+        if ($gen.timedOut -and $gen.logPastCap) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the DLL-pair generator exited in time (exit $($gen.exitSeenInTime)) but its log write then ran past the $MaxTotalSec s cap ($($gen.capState)), so its output is not acted on (see $($script:WorkDir)\dllpair-gen.log)" }
         if ($gen.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the DLL-pair generator outlived the cap ($($gen.capState)) (see $($script:WorkDir)\dllpair-gen.log)" }
         $dllJob = Join-Path $dllOut "$dllId.job.ps1"; $dllZip = Join-Path $dllOut "$dllId-source.zip"
         if ($gen.exit -ne 0 -or -not (Test-Path -LiteralPath $dllJob -PathType Leaf) -or -not (Test-Path -LiteralPath $dllZip -PathType Leaf)) { Stop-Nightly 'DLLPAIR_FAILED' "the DLL-pair generator exit $($gen.exit) did not emit $dllId.job.ps1 + -source.zip (see $($script:WorkDir)\dllpair-gen.log$(if ($gen.logError) { "; $($gen.logError)" }))" }
@@ -929,6 +948,7 @@ if ($buildInCache) {
         # It is set in the assembler child's environment only, never this process's (r3, adversary 8eb98036-A3 sibling).
         Sync-NightlyDeadline
         $a = Invoke-Child 'assemble' $Assembler @('-SourceCommit', $commit, '-DllPairDir', $dllDir, '-OutDir', $buildDir) -ChildEnv @{ MLV_HEAVY_SLOT_DEADLINE_UTC = $script:Deadline.ToString('o') }
+        if ($a.timedOut -and $a.logPastCap) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the assembler exited in time (exit $($a.exitSeenInTime)) but its log write then ran past the $MaxTotalSec s cap ($($a.capState)), so its result is not acted on (see $($script:WorkDir)\assemble.log)" }
         if ($a.timedOut -and -not $a.killed) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the assembler did not finish inside the $MaxTotalSec s cap and was not killed by this call ($($a.capState)), so its result is not acted on (see $($script:WorkDir)\assemble.log)" }
         if ($a.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the assembler was still running at the $MaxTotalSec s cap and was killed ($($a.capState)) (see $($script:WorkDir)\assemble.log)" }
         # A machine heavy-slot REQUEUE (heavy-slot code 75/76/77, or its holder gone before the action) is a capacity refusal
@@ -998,6 +1018,7 @@ if ($buildInCache) {
         $sgArgs = @('-SourceCommit', $commit, '-BuildDir', $buildDir, '-OutDir', $stageOut, '-AgentRoot', $agentRoot)
         if ($suffix) { $sgArgs += @('-JobIdSuffix', $suffix) }
         $sg = Invoke-Child "stage-gen-$attempt" $StageGen $sgArgs
+        if ($sg.timedOut -and $sg.logPastCap) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the stage generator exited in time (exit $($sg.exitSeenInTime)) but its log write then ran past the $MaxTotalSec s cap ($($sg.capState)), so its output is not acted on (see $($script:WorkDir)\stage-gen-$attempt.log)" }
         if ($sg.timedOut) { Stop-Nightly 'STAGE_CAP_EXCEEDED' "the stage generator outlived the cap ($($sg.capState)) (see $($script:WorkDir)\stage-gen-$attempt.log)" }
         $stageJob = Join-Path $stageOut "$stageId.job.ps1"
         if ($sg.exit -ne 0 -or -not (Test-Path -LiteralPath $stageJob -PathType Leaf)) { Stop-Nightly 'STAGE_FAILED' "the stage generator exit $($sg.exit) did not emit $stageId.job.ps1 (see $($script:WorkDir)\stage-gen-$attempt.log$(if ($sg.logError) { "; $($sg.logError)" }))" }
