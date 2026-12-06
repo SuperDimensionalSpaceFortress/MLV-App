@@ -10061,6 +10061,17 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
                     for inherited in ("0x0FFFF", "0xFFFF0000", f"{self.ALL}/0x0FFFF"):   # P-core only, E-core only, narrowed mid-run (first/last)
                         self.assertFalse(passes(criteria, dict(good, appAffinityObserved=inherited)), inherited)
 
+    def test_each_unpaced_arm_declares_the_present_trace_it_runs_with(self) -> None:
+        """Adversary A3 on ad755435: presentTrace false sets nothing (the generator only ever sets MLVAPP_PLAYBACK_PRESENT_TRACE=1), so an ambient value in the
+        venue agent's environment would trace a run whose metadata says untraced. The only declaration the job enforces is true, so both unpaced arms carry it
+        and differ only in the bench mask."""
+        args = {}
+        for rel in HYBRID_UM_UNPACED_LEGS:
+            spec = json.loads((DV / rel).read_text(encoding="utf-8"))
+            self.assertIs(spec["generatorArgs"].get("presentTrace"), True, rel)
+            args[rel] = {k: v for k, v in spec["generatorArgs"].items() if k != "benchAffinityMask"}
+        self.assertEqual(len(set(json.dumps(a, sort_keys=True) for a in args.values())), 1, "the unpaced pair differs only in benchAffinityMask")
+
     def test_the_bench_and_helper_masks_share_no_cpu_and_look_assist_is_on_everywhere(self) -> None:
         self.assertEqual(int(self.PCORE, 16) & int(self.HELPER, 16), 0)
         for rel in HYBRID_UM_LEGS:
