@@ -6,6 +6,7 @@
 
 #include "../../platform/qt/LookAssistAnalysisPump.h"
 #include "../../platform/qt/ReceiptParityPaths.h"
+#include "../../src/mlv/mlv_chunk_names.h"
 
 #include <QTemporaryDir>
 
@@ -18,9 +19,14 @@
 #include <QThread>
 #include <QTimer>
 
+#include <QByteArray>
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -867,6 +873,166 @@ TEST(ReceiptParityPaths, AnOutputNamingAContinuationPartOfASpannedInputIsAnInput
     ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "other_00" ) ), input, receipt ) );
     ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "report.json" ) ), input, receipt ) );
     ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "shot.b00" ) ), d.filePath( QStringLiteral( "shot.bin" ) ), receipt ) );
+}
+
+namespace
+{
+
+// The part names load_all_chunks tries for `base_filename`, in order: its code at src/mlv/video_mlv.c:3324-3357,
+// transcribed statement by statement with the fopen probes taken out (so every name the loop could reach is listed).
+// strcasecmp is spelled qstricmp, which is the same compare and builds with every kit. A base shorter than two bytes is
+// listed as having no parts: the reader's strcpy would write before the buffer there, which the helper refuses.
+std::vector<std::string> readerRuleChunkNames( const char *base_filename )
+{
+    std::vector<std::string> names;
+    if( strlen( base_filename ) < 2 ) return names;
+    int seq_number = 0;
+    int max_name_len = (int)strlen( base_filename ) + 16;
+    std::vector<char> buffer( (size_t)max_name_len, '\0' );
+    char *filename = buffer.data();
+    strncpy( filename, base_filename, max_name_len - 1 );
+    char *dot = strrchr( filename, '.' );
+    if( dot )
+    {
+        dot++;
+        if( qstricmp( dot, "mlv" ) )
+        {
+            seq_number = 100;
+        }
+    }
+    while( seq_number < 99 )
+    {
+        char seq_name[8];
+        sprintf( seq_name, "%02d", seq_number );
+        seq_number++;
+        strcpy( &filename[strlen( filename ) - 2], seq_name );
+        names.push_back( std::string( filename ) );
+    }
+    return names;
+}
+
+// Row by row: mlv_chunk_file_name( base, seq ) names exactly the reader's seq-th name, for every seq the reader tries,
+// and nothing for a seq it never tries (-1, 99, 100) or when the reader tries none.
+void expectHelperMatchesReaderRule( const std::string &base )
+{
+    const std::vector<std::string> expected = readerRuleChunkNames( base.c_str() );
+    std::vector<char> out( base.size() + 1, '\x7f' );
+    for( int seq = -1; seq <= MLV_CHUNK_SEQ_COUNT + 1; ++seq )
+    {
+        const bool named = mlv_chunk_file_name( base.c_str(), seq, out.data(), out.size() ) != 0;
+        const bool readerTries = seq >= 0 && (size_t)seq < expected.size();
+        if( named != readerTries )
+            ::minitest::fail( __FILE__, __LINE__, "helper names a part exactly when the reader tries it",
+                              "base='" + base + "' seq=" + std::to_string( seq ) );
+        ASSERT_EQ( readerTries, named );
+        if( named && readerTries ) ASSERT_EQ( expected[(size_t)seq], std::string( out.data() ) );
+    }
+    // the buffer must hold the name and its zero: one byte less is refused and writes nothing
+    if( !expected.empty() )
+    {
+        std::vector<char> small( base.size(), '\x7f' );
+        ASSERT_TRUE( !mlv_chunk_file_name( base.c_str(), 0, small.data(), small.size() ) );
+        ASSERT_TRUE( std::all_of( small.begin(), small.end(), []( char c ) { return c == '\x7f'; } ) );
+    }
+}
+
+} // namespace
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r20: src/mlv/mlv_chunk_names.h states load_all_chunks's part-name rule a second time (the
+// reader is not changed this round; INAPP-BATCH-CHUNK-NAME-DEDUP-1 makes it call the helper). The two statements are
+// checked row by row here, over the named bases and over every string of up to five bytes from an alphabet with '.', a
+// separator, digits and letters (none of which spells the clip extension).
+TEST(MlvChunkNames, TheHelperNamesTheSamePartsAsTheReaderRule)
+{
+    const char *const named[] = {
+        "",                    // length 0
+        "a",                   // length 1
+        "ab",                  // length 2, no '.'
+        "a.",                  // length 2, empty extension
+        ".x",                  // length 2, starts with '.'
+        "take_xx",             // extensionless
+        "dir/take_xx",         // extensionless under a directory
+        "C:\\shots\\take_xx",  // Windows separators
+        "a.b/take_xx",         // a '.' in a directory name: the reader's strrchr stops there, so no parts
+        "a.b\\take_xx",
+        "take.bin",            // three-letter extensions that are not the clip's
+        "take.mlw",
+        "take.MLW",
+        "take.xml",
+        "take.ml",             // near misses of the clip extension
+        "take.mlvx",
+        "take.xmlv",
+        "take.",
+        "./take_xx",
+        "../take_xx",
+    };
+    for( const char *base : named ) expectHelperMatchesReaderRule( base );
+
+    // generated: every string of length 0..5 over the alphabet below
+    const std::string alphabet = "a.b/_0";
+    int generated = 0;
+    std::vector<std::string> level( 1, std::string() );
+    for( int length = 0; length <= 5; ++length )
+    {
+        std::vector<std::string> next;
+        for( const std::string &s : level )
+        {
+            expectHelperMatchesReaderRule( s );
+            ++generated;
+            for( char c : alphabet ) next.push_back( s + c );
+        }
+        level.swap( next );
+    }
+    ASSERT_EQ( 1 + 6 + 36 + 216 + 1296 + 7776, generated );
+
+    // spot rows, so a reader of this test sees the rule without running it
+    char out[32];
+    ASSERT_TRUE( mlv_chunk_file_name( "take_xx", 0, out, sizeof( out ) ) );
+    ASSERT_EQ( std::string( "take_00" ), std::string( out ) );
+    ASSERT_TRUE( mlv_chunk_file_name( "take_xx", 98, out, sizeof( out ) ) );
+    ASSERT_EQ( std::string( "take_98" ), std::string( out ) );
+    ASSERT_TRUE( !mlv_chunk_file_name( "take_xx", 99, out, sizeof( out ) ) );
+    ASSERT_TRUE( !mlv_chunk_file_name( "take.bin", 0, out, sizeof( out ) ) );
+    ASSERT_TRUE( !mlv_chunk_file_name( "a.b/take_xx", 0, out, sizeof( out ) ) );
+    ASSERT_EQ( 99, MLV_CHUNK_SEQ_COUNT );
+}
+
+// The rule the test above transcribes is still the one load_all_chunks runs: its statements, in this order, in its body.
+// When this fails, the reader's rule changed: change mlv_chunk_names.h and readerRuleChunkNames with it (or land
+// INAPP-BATCH-CHUNK-NAME-DEDUP-1, which removes the second statement).
+TEST(MlvChunkNames, TheReaderStillAppliesTheTranscribedRule)
+{
+    const QString path = repo_file_path( QStringLiteral( "src/mlv/video_mlv.c" ) );
+    QFile file( path );
+    ASSERT_TRUE( !path.isEmpty() && file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString body = functionBody( QTextStream( &file ).readAll(),
+                                       QStringLiteral( "static FILE **load_all_chunks(char *base_filename, int *entries)" ) );
+    ASSERT_TRUE( !body.isEmpty() );
+    const QStringList statements = {
+        QStringLiteral( "int seq_number = 0;" ),
+        QStringLiteral( "int max_name_len = strlen(base_filename) + 16;" ),
+        QStringLiteral( "strncpy(filename, base_filename, max_name_len - 1);" ),
+        QStringLiteral( "char *dot = strrchr(filename, '.');" ),
+        QStringLiteral( "if(dot)" ),
+        QStringLiteral( "dot++;" ),
+        QStringLiteral( "if(strcasecmp(dot, \"mlv\"))" ),
+        QStringLiteral( "seq_number = 100;" ),
+        QStringLiteral( "while(seq_number < 99)" ),
+        QStringLiteral( "sprintf(seq_name, \"%02d\", seq_number);" ),
+        QStringLiteral( "seq_number++;" ),
+        QStringLiteral( "strcpy(&filename[strlen(filename) - 2], seq_name);" ),
+        QStringLiteral( "files[*entries] = fopen(filename, \"rb\");" ),
+    };
+    int from = 0;
+    for( const QString &statement : statements )
+    {
+        const int at = body.indexOf( statement, from );
+        if( at < 0 ) ::minitest::fail( __FILE__, __LINE__, "load_all_chunks statement", statement.toStdString() );
+        ASSERT_TRUE( at >= 0 );
+        if( at >= 0 ) from = at + statement.size();
+    }
+    // seq_number appears nowhere else in the function: = 0, = 100, < 99, the %02d argument and ++
+    ASSERT_EQ( 5, (int)body.count( QStringLiteral( "seq_number" ) ) );
 }
 
 // Adversary A1 on c9759a07: QEvent::clone is Qt 6, and Qt 5 is still a documented kit (macOS-Intel.yml installs it). No code

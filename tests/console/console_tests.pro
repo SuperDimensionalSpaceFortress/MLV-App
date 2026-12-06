@@ -174,6 +174,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/AutomationSettings.h \
     $$REPO_ROOT/platform/qt/HubHostPlaybackGuard.h \
     $$REPO_ROOT/platform/qt/ReceiptParityPaths.h \
+    $$REPO_ROOT/src/mlv/mlv_chunk_names.h \
     $$REPO_ROOT/platform/qt/PlaybackPrepPresentationPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackSlotRelease.h \
     $$REPO_ROOT/platform/qt/PlaybackPrepInFlightGate.h \

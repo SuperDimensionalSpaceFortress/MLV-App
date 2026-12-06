@@ -461,6 +461,7 @@ HEADERS += MainWindow.h \
     ../../src/matrix/matrix.h \
     ../../src/mlv/mlv.h \
     ../../src/mlv/mlv_object.h \
+    ../../src/mlv/mlv_chunk_names.h \
     ../../src/mlv/raw.h \
     ../../src/mlv/video_mlv.h \
     ../../src/mlv/mcraw/mcraw.h \
