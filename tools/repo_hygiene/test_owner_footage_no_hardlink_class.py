@@ -79,6 +79,12 @@ HARD_LINK_ALLOWED = {
         "temp file THIS call just created (mkstemp, beside the output, holding only the record's own JSON) "
         "onto the output name, then the temp name is unlinked. It operates only on the ledger record under "
         ".claude-state; it never reads, names or is handed a footage path.",
+    "tools/release/windows_cuda_dll_package.py":
+        "release-packaging validator. The only hit is the text of SYSTEM_IMPORT_BASELINE, a table of "
+        "Windows API NAMES that the MSVC runtime redistributables import (msvcp140.dll imports kernel32's "
+        "CreateHardLinkW for std::filesystem::create_hard_link), read as data to judge a DLL's imports. "
+        "It calls nothing, creates no link and is never handed a footage path; "
+        "test_the_cuda_package_validator_names_the_api_only_inside_its_symbol_table pins that.",
 }
 
 
@@ -204,6 +210,25 @@ class NoHardLinkCreationTests(unittest.TestCase):
         # HARD_LINK_ALLOWED is keyed by file; a SECOND call in that file must not ride the allowance.
         ledger = ROOT / "tools" / "coordination" / "record_workstream_completion.py"
         self.assertEqual(len({number for number, _ in hard_link_hits(ledger)}), 1, hard_link_hits(ledger))
+
+    def test_the_cuda_package_validator_names_the_api_only_inside_its_symbol_table(self) -> None:
+        # HARD_LINK_ALLOWED is keyed by file; a real call in that file must not ride the allowance.
+        validator = ROOT / "tools" / "release" / "windows_cuda_dll_package.py"
+        tree = ast.parse(validator.read_text(encoding="utf-8"))
+        primitives = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in HARD_LINK_PY_ATTRIBUTES:
+                primitives.append(node.lineno)
+            if isinstance(node, ast.Name) and node.id in HARD_LINK_PY_ATTRIBUTES:
+                primitives.append(node.lineno)
+            if isinstance(node, ast.Call) and any(
+                    isinstance(arg, ast.Constant) and arg.value in HARD_LINK_PY_ATTRIBUTES for arg in node.args):
+                primitives.append(node.lineno)
+        self.assertEqual(primitives, [], "the validator must not call or reference a link primitive")
+        table_lines = {node.lineno for node in ast.walk(tree)
+                       if isinstance(node, ast.Constant) and isinstance(node.value, str) and "CreateHardLinkW" in node.value}
+        self.assertTrue(table_lines, "the symbol table no longer names CreateHardLinkW: drop the allowance")
+        self.assertEqual({number for number, _ in hard_link_hits(validator)}, table_lines)
 
     def test_every_named_hard_link_exception_still_matches(self) -> None:
         present = {path.relative_to(ROOT).as_posix() for path in _tool_sources() if hard_link_hits(path)}
