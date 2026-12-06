@@ -148,6 +148,15 @@ foreach ($name in @('Close-LeaseBatchAfterRelease', 'ConvertTo-UtcDateTime', 'Ge
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
     if ($null -eq $fn) { $liftMissing.Add($name) } else { . ([scriptblock]::Create($fn.Extent.Text)) }
 }
+# AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1: the monitor census; lifted when present, so the snapshot cases run (RED) against a base agent.
+$liftCensus = @('Get-AgentUtcNow', 'Get-JobMonitorCensusLimits', 'Stop-JobTreeWithTracked', 'ConvertTo-MonitorPid',
+    'Get-JobMonitorCensusLimit', 'Get-JobMonitorDispatchLeftMs', 'ConvertTo-MonitorIdentity', 'Get-MonitorRootStartEpochMs', 'Get-SnapshotDescendantIdentities',
+    'Start-MonitorSnapshotSample', 'Receive-MonitorSnapshotSample', 'Stop-MonitorSnapshotSample', 'Get-MonitorChildRows', 'New-JobMonitorCensus',
+    'Add-JobMonitorTracked', 'Invoke-JobMonitorGate', 'Get-MonitorFilteredDescendants', 'Update-JobMonitorDescendants', 'Stop-JobMonitorCensus')
+foreach ($name in $liftCensus) {
+    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+    if ($null -eq $fn) { $liftMissing.Add($name) } else { . ([scriptblock]::Create($fn.Extent.Text)) }
+}
 $paramDefaults = @{}
 foreach ($p in $ast.ParamBlock.Parameters) { if ($p.DefaultValue -is [System.Management.Automation.Language.ConstantExpressionAst]) { $paramDefaults[$p.Name.VariablePath.UserPath] = $p.DefaultValue.Value } }
 
@@ -1151,6 +1160,13 @@ try {
     $qjb3 = Get-FunctionBody 'Invoke-QueuedJob'
     $iCheck = $qjb3.IndexOf('$leaseStop = Get-LeaseBatchJobStop -Admission $script:Admission -Lease $script:QuietLease'); $iBreak = $qjb3.IndexOf('if ($null -ne $leaseStop) { break }')
     $iKill = $qjb3.IndexOf('elseif ($null -ne $leaseStop) {'); $iTree = $qjb3.IndexOf('Stop-ProcessTree -RootProcessId $jobProcess.Id', [Math]::Max(0, $iKill))
+    # AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1 r3: the due-stop routes call Stop-JobTreeWithTracked, which runs the same tree stop first.
+    $iTreeR3 = $qjb3.IndexOf('Stop-JobTreeWithTracked -Process $jobProcess', [Math]::Max(0, $iKill))
+    if ($iTreeR3 -ge 0 -and ($iTree -lt 0 -or $iTreeR3 -lt $iTree)) {
+        $jtFn = Get-FunctionBody 'Stop-JobTreeWithTracked'
+        Assert-True ($null -ne $jtFn -and $jtFn.IndexOf('Stop-ProcessTree -RootProcessId $Process.Id') -ge 0) "batch r3: Stop-JobTreeWithTracked stops the whole tree from the root"
+        $iTree = $iTreeR3
+    }
     $iTimeout = $qjb3.IndexOf('$timedOut = $true')
     $iClose = $qjb3.IndexOf('if ($null -ne $leaseStop) { Close-LeaseBatch -Reason "job-stopped-$($leaseStop.reason)"'); $iRes = $qjb3.IndexOf('$result = [pscustomobject]@{')
     Assert-True ($iCheck -ge 0 -and $iCheck -lt $iBreak -and $iBreak -lt $iKill -and $iKill -lt $iTree -and $iTree -lt $iTimeout) "batch r3: the monitor loop checks the bound every slice and a stopped job's whole tree is killed ($iCheck < $iBreak < $iKill < $iTree < $iTimeout)"
@@ -1230,7 +1246,21 @@ try {
         'renew-collect-after-slow-slice', 'renew-stale-still-demotes', 'renew-gap-dst-fallback', 'renew-exit-stamp-transient-step', 'renew-exit-stamp-dst',
         'renew-exit-stamp-late-known-limit', 'renew-gap-reverted-step-known-limit', 'renew-gap-reverted-step-base-neighbour',
         'renew-call-start-before-process-start', 'renew-gap-prestart-stall-no-false-stop', 'renew-gap-reverted-step-record-wall-demotes',
-        'renew-gap-exhausted-start-pair-no-false-stop', 'renew-gap-exhausted-start-pair-stale-demotes', 'renew-gap-unknown-prev-record-ends-at-collection')
+        'renew-gap-exhausted-start-pair-no-false-stop', 'renew-gap-exhausted-start-pair-stale-demotes', 'renew-gap-unknown-prev-record-ends-at-collection',
+        # AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1
+        'snapfast-healthy-tree', 'snapfast-slow-snapshot-budget', 'snapfast-branch-failure', 'snapfast-branch-failure-reversed', 'snapfast-root-unpinned',
+        'snapfast-root-contradicted', 'snapfast-opening-tick-lease-stop', 'snapfast-cutoff-exit-before-cutoff',
+        'snapfast-r1-a6-late-unwind-keeps-verified', 'snapfast-r1-a8-start-throws',
+        'snapfast-r1p2-a1-sibling-after-budget-stop', 'snapfast-r1p2-a6-no-wait-past-cutoff', 'snapfast-r1p2-a9-partial-snapshot-falls-back',
+        'snapfast-r2-a4-step-back-genuine-branch-snapshot',
+        'snapfast-r2-a4-step-back-genuine-branch-fallback', 'snapfast-r2-a2-no-dispatch-after-drain', 'snapfast-r2-a2-grant-fits-at-dispatch',
+        'snapfast-r2-a5-in-flight-across-jobs', 'snapfast-r2-a7-start-stamped-before-dispatch', 'snapfast-r2-a8-census-bounded',
+        'snapfast-r2p3-a1-no-stop-request', 'snapfast-r2p3-a4-no-stale-wait-grant', 'snapfast-r2p3-a8-counters', 'snapfast-r2p3-a12-pidless-row-partial',
+        'snapfast-r2p3-a13-unverified-marker-stamp', 'snapfast-r2p4-a3-wait-within-sample-age',
+        'snapfast-r2p4-a5-sub-threshold-step', 'snapfast-r2p4-a5-step-before-census', 'snapfast-r2p4-a6-parent-gone-child-kept',
+        'snapfast-r2p4-a7-marker-verified-on-retry', 'snapfast-r2p4-a8-refused-sample-not-counted', 'snapfast-r2p4-a11-empty-pid-row',
+        'snapfast-r3-a9-cancel-after-root-exit', 'snapfast-r3-a9-lease-stop-after-root-exit', 'snapfast-r3-a10-age-before-tick', 'snapfast-r3-a11-fractional-ppid', 'snapfast-r3-a6-index-row-bound',
+        'snapfast-r3-pid-property', 'snapfast-r3p6-a1-live-root-no-tracked-stop', 'snapfast-r3p6-a7-no-second-walk', 'snapfast-r3p6-a9-partial-limits', 'snapfast-r3p7-a1-older-stale-ppid', 'snapfast-r3p8-a1-older-subtree', 'snapfast-r3p8-a5-handle-start')
     foreach ($o in $Only) { Assert-True ($notAfterCases -contains $o) "-Only names a known case: '$o' (known: $($notAfterCases -join ', '))" }
     # r3: Test-Case starts a case (a selected one announces itself, Write-SuiteProgress above); Test-CaseSelected only asks (no output).
     function Test-CaseSelected([string]$Name) { return ($Only.Count -eq 0 -or $Only -contains $Name) }
@@ -1965,7 +1995,21 @@ function Exit-HeavySlot {
     $qjCases = @('notafter-queuedjob-pregate', 'notafter-queuedjob-gate', 'notafter-queuedjob-post-admission', 'notafter-prelaunch-marker', 'notafter-prelaunch-confirm', 'notafter-meta-unreadable',
         'queuedjob-cancel-post-admission', 'notafter-meta-sticky', 'liveness-queuedjob', 'liveness-root-shape',
         'queuedjob-queue-expired-post-admission', 'queuedjob-holder-lost-prelaunch', 'batch-close-before-reuse', 'queuedjob-lease-coverage-at-launch',
-        'lease-start-post-start-cleanup-throws')
+        'lease-start-post-start-cleanup-throws',
+        # AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1: the monitor census through the REAL Invoke-QueuedJob loop (scripted provider, fake clock)
+        'snapfast-healthy-tree', 'snapfast-slow-snapshot-budget', 'snapfast-branch-failure', 'snapfast-branch-failure-reversed', 'snapfast-root-unpinned',
+        'snapfast-root-contradicted', 'snapfast-opening-tick-lease-stop', 'snapfast-cutoff-exit-before-cutoff',
+        'snapfast-r1-a6-late-unwind-keeps-verified', 'snapfast-r1-a8-start-throws',
+        'snapfast-r1p2-a1-sibling-after-budget-stop', 'snapfast-r1p2-a6-no-wait-past-cutoff', 'snapfast-r1p2-a9-partial-snapshot-falls-back',
+        'snapfast-r2-a4-step-back-genuine-branch-snapshot',
+        'snapfast-r2-a4-step-back-genuine-branch-fallback', 'snapfast-r2-a2-no-dispatch-after-drain', 'snapfast-r2-a2-grant-fits-at-dispatch',
+        'snapfast-r2-a5-in-flight-across-jobs', 'snapfast-r2-a7-start-stamped-before-dispatch', 'snapfast-r2-a8-census-bounded',
+        'snapfast-r2p3-a1-no-stop-request', 'snapfast-r2p3-a4-no-stale-wait-grant', 'snapfast-r2p3-a8-counters', 'snapfast-r2p3-a12-pidless-row-partial',
+        'snapfast-r2p3-a13-unverified-marker-stamp', 'snapfast-r2p4-a3-wait-within-sample-age',
+        'snapfast-r2p4-a5-sub-threshold-step', 'snapfast-r2p4-a5-step-before-census', 'snapfast-r2p4-a6-parent-gone-child-kept',
+        'snapfast-r2p4-a7-marker-verified-on-retry', 'snapfast-r2p4-a8-refused-sample-not-counted', 'snapfast-r2p4-a11-empty-pid-row',
+        'snapfast-r3-a9-cancel-after-root-exit', 'snapfast-r3-a9-lease-stop-after-root-exit', 'snapfast-r3-a10-age-before-tick', 'snapfast-r3-a11-fractional-ppid', 'snapfast-r3-a6-index-row-bound',
+        'snapfast-r3-pid-property', 'snapfast-r3p6-a1-live-root-no-tracked-stop', 'snapfast-r3p6-a7-no-second-walk', 'snapfast-r3p6-a9-partial-limits', 'snapfast-r3p7-a1-older-stale-ppid', 'snapfast-r3p8-a1-older-subtree', 'snapfast-r3p8-a5-handle-start')
     if (@($qjCases | Where-Object { Test-CaseSelected $_ }).Count -gt 0) {
         Write-SuiteProgress 'group-queuedjob-setup'
         # STAGE-JOB-LEASE-EXEMPT-1 r2: Invoke-QueuedJob classifies the job through Get-GateExemptClass, which reads both patterns.
@@ -5820,6 +5864,441 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             foreach ($f2 in @(Get-ChildItem -LiteralPath $fx -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'jPc[HP]*' })) { Remove-Item -LiteralPath $f2.FullName -Force -ErrorAction SilentlyContinue }
         }
     }
+    # ------------------------------------------------------------ AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1: the monitor census through the REAL caller
+    # Invoke-QueuedJob runs for real past a fake heavy-slot.py lease grant; its child is a fake process on a FAKE clock (Get-AgentUtcNow; the
+    # child's WaitForExit advances it), the snapshot sample and the filtered child read are a scripted provider (each read advances the clock by
+    # its cost and is traced), and the renew tick, the stop routes and every CIM read are traced. RED on fork/master 37aa1916: the base monitor
+    # walks the tree with per-descendant reads (traced as walk:<pid>), tracks nothing from the provider, and adjudicates exit from a later sample.
+    # The row table is built unconditionally (pure, no I/O): the case lists below name it whether or not a snapfast case is selected.
+    $sfT0 = [DateTime]::new(2026, 11, 1, 6, 30, 0, [DateTimeKind]::Utc)   # inside the US fall-back hour (CDT -> CST at 07:00Z)
+    function New-SfRow([int]$Id, [int]$Parent, $StartSec) {
+        return [pscustomobject]@{ ProcessId = $Id; ParentProcessId = $Parent; CreationDate = $(if ($null -ne $StartSec) { $sfT0.AddSeconds([double]$StartSec).ToLocalTime() } else { $null }); ExecutablePath = "C:\unit\p$Id.exe" }
+    }
+    # root 7000 (started at t0); 7001 > 7002 and 7003 under it; 7020 is unrelated; 7031/7032 are an unrelated parent cycle; the root's own row
+    # names 7002 as its parent (a cycle back into the tree). r3: children are linked by parent pid (base semantics), so no row here claims the
+    # root as parent without being its child (chronological reuse protection is AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-2).
+    $sfHealthyRows = @((New-SfRow 7000 7002 0), (New-SfRow 7001 7000 1), (New-SfRow 7002 7001 2), (New-SfRow 7003 7000 3),
+        (New-SfRow 7020 4 1), (New-SfRow 7031 7032 1), (New-SfRow 7032 7031 1))
+    $sfHealthyChildren = @{ '7000' = @((New-SfRow 7001 7000 1), (New-SfRow 7003 7000 3)); '7001' = @((New-SfRow 7002 7001 2)) }
+    if (@($qjCases | Where-Object { $_ -like 'snapfast-*' -and (Test-CaseSelected $_) }).Count -gt 0) {
+        function Invoke-SnapFastCase([string]$JobId, [hashtable]$Spec) {
+            $script:SfSpec = $Spec; $script:SfTrace = [System.Collections.Generic.List[string]]::new(); $script:SfNow = $sfT0
+            $script:SfMaxWaitMs = 0.0; $script:SfMonitoring = $false; $script:SfLeaseStop = $false
+            # r2: keepInFlight carries the agent's in-flight sample (and the overlap count) into a second job on the same agent (A5).
+            if (-not $Spec.keepInFlight) { $script:SfOverlap = 0; $script:SfInFlight = $null; $script:MonitorSnapshotInFlight = $null }
+            $script:MonitorCensusLimits = $Spec.limits; $script:SfCensusMs = [System.Collections.Generic.List[double]]::new(); $script:SfFirstWaitMs = $null
+            # r2 (A3/A4): the wall clock steps by wallStepSec at wallStepAtSec (monotonic, from t0); with no wallStepAtSec it is offset throughout.
+            $script:SfWallOf = { param([DateTime]$t) if ($null -ne $script:SfSpec.wallStepAtSec -and $t -lt $sfT0.AddSeconds([double]$script:SfSpec.wallStepAtSec)) { return $t }; return $t.AddSeconds([double]$script:SfSpec.wallStepSec) }
+            $script:SfStopTree = [System.Collections.Generic.List[int]]::new(); $script:SfStopVerified = [System.Collections.Generic.List[int]]::new()
+            $meta = ([ordered]@{ timeoutSec = [int]$Spec.timeoutSec; maxQueueAgeSec = 600; notAfterUtc = [DateTime]::UtcNow.AddSeconds(600).ToString('o') } | ConvertTo-Json -Compress)
+            $job = Reset-QueuedJobCase @{ request = 'active' } $JobId $meta
+            $script:BeatHook = $Spec.beatHook
+            $p = [pscustomobject]@{ Id = 7000; ExitCode = 0; exitAt = $sfT0.AddSeconds([double]$Spec.exitAfterSec); startUtc = $sfT0; pinned = (-not ($Spec.unpinned -or $Spec.handleUnpinned)) }
+            $p | Add-Member -MemberType ScriptProperty -Name HasExited -Value { $script:SfNow -ge $this.exitAt }
+            $p | Add-Member -MemberType ScriptProperty -Name ExitTime -Value { if ($script:SfNow -ge $this.exitAt) { (& $script:SfWallOf $this.exitAt).ToLocalTime() } else { throw 'unit: not exited' } }
+            $p | Add-Member -MemberType ScriptProperty -Name StartTime -Value { if ($null -ne $script:SfSpec.startTimeCostMs -and -not $script:SfSpec.stSpent) { $script:SfSpec.stSpent = $true; $script:SfNow = $script:SfNow.AddMilliseconds([double]$script:SfSpec.startTimeCostMs) }
+                if ($this.pinned) { $this.startUtc.ToLocalTime() } else { throw 'unit: access denied' } }
+            $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) if ($script:SfNow -ge $sfT0.AddSeconds([double]$script:SfSpec.timeoutSec)) { $script:SfTrace.Add('late-wait') }; if ($null -ne $script:SfSpec.cut) { if (-not $script:SfSpec.armed) { $script:SfSpec.armed = $true; $script:SfTrace.Add('cut-armed') }; if ($script:SfNow -ge $script:SfSpec.cut) { $script:SfTrace.Add('wait-past-cut') } };$to = $script:SfNow.AddMilliseconds([double]$ms); if ($this.exitAt -gt $script:SfNow -and $this.exitAt -lt $to) { $to = $this.exitAt }; $script:SfNow = $to; return ($script:SfNow -ge $this.exitAt) }
+            $p | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+            $script:SfProc = $p
+            $script:SfRealTick = (Get-Command Invoke-QuietLeaseRenewTick -CommandType Function).ScriptBlock
+            $script:SfRealLeaseStop = (Get-Command Get-LeaseBatchJobStop -CommandType Function).ScriptBlock
+            function Get-AgentUtcNow { return $script:SfNow }
+            function Start-WindowlessRedirectedProcess { param([string]$FilePath, [string[]]$ArgumentList, [string]$OutFile, [string]$ErrFile, [string]$WorkingDirectory, [hashtable]$Environment) $script:QJ.launches.Add("$FilePath"); return [pscustomobject]@{ Process = $script:SfProc; OutStream = $null; ErrStream = $null } }
+            function Complete-WindowlessRedirectedProcess { param($Launch) }
+            function Set-LaunchedMarkerFields { param($Marker, $Identity) $Marker | Add-Member -NotePropertyName childStartEpochMs -NotePropertyValue $(if ($script:SfSpec.unpinned -or $script:SfSpec.markerNoStart) { $null } else { ([DateTimeOffset]$sfT0).ToUnixTimeMilliseconds() }) -Force; $script:SfMonitoring = $true }
+            # r2 (c90083d6 A7/A5): markerFailFirst fails only the first write (verified on the first retry); markerCostMs is time spent in it.
+            function Write-StartedMarkerVerified { param([string]$Path, $Marker)
+                $script:SfSpec.mwCalls = 1 + [int]$script:SfSpec.mwCalls
+                if ($null -ne $script:SfSpec.markerCostMs -and $script:SfSpec.mwCalls -eq 1) { $script:SfNow = $script:SfNow.AddMilliseconds([double]$script:SfSpec.markerCostMs) }
+                if ($script:SfSpec.markerFailFirst -and $script:SfSpec.mwCalls -eq 1) { return $false }
+                return (-not $script:SfSpec.markerUnverified) }
+            function Get-ProcessIdentity { param([int]$ProcessId) if ($script:SfMonitoring) { $script:SfTrace.Add("identity:$ProcessId") }; return [pscustomobject]@{ exists = $false; processId = $ProcessId; startUtc = $null; startEpochMs = $null; imagePath = $null; commandLine = $null } }
+            function Get-CimInstance { [CmdletBinding()] param([Parameter(Position = 0)][string]$ClassName, [string]$Filter, [string[]]$Property, [uint32]$OperationTimeoutSec) $script:SfTrace.Add("cim:$Filter"); return @() }
+            function Get-DescendantProcessIdentities { param([int]$ParentProcessId, [scriptblock]$OnEach) if ($null -ne $OnEach) { $null = & $OnEach }; $script:SfTrace.Add("$(if ($script:SfProc.HasExited) { 'cleanup-walk' } else { 'walk' }):$ParentProcessId"); return @() }
+            function Stop-ProcessTree { param([int]$RootProcessId, [string]$RootStartUtc, $RootStartEpochMs, [string]$RootImagePath) $script:SfTrace.Add("stop-tree:$RootProcessId"); $script:Log.Add('unit-stop-decision-reached'); $script:SfStopTree.Add($RootProcessId); if ($script:SfSpec.treeKills) { $script:SfProc.exitAt = $script:SfNow; return @($RootProcessId) }; return @() }   # r3 (1e76d1e9 A7): treeKills = a tree stop that stopped the root
+            function Stop-VerifiedProcessIdentities { param([AllowEmptyCollection()][object[]]$Identities) $script:SfTrace.Add('stop-verified'); $script:Log.Add('unit-stop-decision-reached'); foreach ($i in @($Identities)) { if ($null -ne $i) { $script:SfStopVerified.Add([int]$i.processId) } }; return @($script:SfStopVerified) }
+            function Invoke-QuietLeaseRenewTick { if ($script:SfMonitoring) { $script:SfTrace.Add('tick'); if ($null -ne $script:SfSpec.tickHook) { & $script:SfSpec.tickHook }; return }; & $script:SfRealTick }
+            function Get-LeaseBatchJobStop { param($Admission, $Lease) if ($script:SfLeaseStop) { return [pscustomobject]@{ reason = 'lease-end'; why = 'unit: the opening tick consumed the lease allowance' } }; return (& $script:SfRealLeaseStop -Admission $Admission -Lease $Lease) }
+            function Start-MonitorSnapshotSample { param([int]$Generation, [int]$OperationTimeoutSec = 5, [double]$DispatchLeftMs = -1, [Int64]$DispatchDeadlineTs = 0)
+                $script:SfTrace.Add("snapshot:g$Generation")
+                if ($script:SfSpec.snapStartThrows) { throw 'unit: BeginInvoke resource failure' }
+                if ($null -ne $script:SfInFlight -and -not $script:SfInFlight.done) { $script:SfOverlap++ }
+                # r2 (A7): beginCostMs (generation 1 only) is a monitor thread descheduled between BeginInvoke and the stamp: the worker runs from
+                # $t0, the stamp is read after the delay, as the r1 function stamped it.
+                $t0 = $script:SfNow
+                if ($Generation -eq 1 -and $null -ne $script:SfSpec.beginCostMs) { $script:SfNow = $script:SfNow.AddMilliseconds([double]$script:SfSpec.beginCostMs) }
+                $s = [pscustomobject]@{ generation = $Generation; startedUtc = $script:SfNow; doneAt = $t0.AddMilliseconds([double]$script:SfSpec.snapCostMs); abandoned = $false; done = $false; ps = $null }
+                $s.ps = [pscustomobject]@{ }; $s.ps | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $script:SfTrace.Add('ps-dispose') }; $s.ps | Add-Member -MemberType ScriptMethod -Name BeginStop -Value { param($a, $b) $script:SfTrace.Add('ps-beginstop'); if ($null -ne $script:SfSpec.stopCostMs) { $script:SfNow = $script:SfNow.AddMilliseconds([double]$script:SfSpec.stopCostMs) } }
+                $script:SfInFlight = $s; return $s }
+            function Receive-MonitorSnapshotSample { param($Sample, [int]$WaitMs = 0)
+                $before = $script:SfNow
+                if ($script:SfNow -lt $Sample.doneAt) { $script:SfNow = $script:SfNow.AddMilliseconds([Math]::Min([double]$WaitMs, ($Sample.doneAt - $script:SfNow).TotalMilliseconds)) }
+                $waited = ($script:SfNow - $before).TotalMilliseconds; if ($waited -gt $script:SfMaxWaitMs) { $script:SfMaxWaitMs = $waited }
+                if (-not $Sample.abandoned -and $null -eq $script:SfFirstWaitMs) { $script:SfFirstWaitMs = $waited }   # r2 (c90083d6 A3)
+                if ($script:SfSpec.snapRefused -and $script:SfNow -ge $Sample.doneAt) { $Sample.done = $true; return [pscustomobject]@{ completed = $true; ok = $false; rows = @(); why = 'dispatch deadline passed before the CIM call started' } }   # r2 (c90083d6 A8)
+                if ($script:SfNow -lt $Sample.doneAt) { return [pscustomobject]@{ completed = $false; ok = $false; rows = @(); why = 'in-flight' } }
+                # r2 (A2): draining a completed abandoned sample costs drainCostMs (EndInvoke + Dispose).
+                if ($Sample.abandoned -and -not $Sample.done) { $script:SfTrace.Add('drain'); if ($null -ne $script:SfSpec.drainCostMs) { $script:SfNow = $script:SfNow.AddMilliseconds([double]$script:SfSpec.drainCostMs) } }
+                $Sample.done = $true
+                if ($script:SfSpec.snapOk -eq $false) { return [pscustomobject]@{ completed = $true; ok = $false; rows = @(); why = 'unit: snapshot failed' } }
+                return [pscustomobject]@{ completed = $true; ok = $true; rows = @($script:SfSpec.snapRows); why = $null } }
+            # r2 (370fce18 A1): realStop runs the agent's own Stop-MonitorSnapshotSample (the mock pipeline's BeginStop costs stopCostMs: a lock
+            # a cold worker holds while it opens its runspace).
+            if (-not $Spec.realStop) { function Stop-MonitorSnapshotSample { param($Sample) $Sample.abandoned = $true; $script:SfTrace.Add('snapshot-stop') } }
+            # r2 (370fce18 A4): snapWaitCostMs is time spent inside the snapshot-probe wake helper, after the wait's grant was computed.
+            if ($null -ne $Spec.snapWaitCostMs) { function Get-LeaseSlotSnapshotWaitMs { param([int]$MaxMs) $script:SfNow = $script:SfNow.AddMilliseconds([double]$script:SfSpec.snapWaitCostMs); return $MaxMs } }
+            function Get-MonitorChildRows { param([int]$ParentProcessId, [int]$OperationTimeoutSec = 5)
+                $script:SfTrace.Add("filtered:$ParentProcessId"); $script:SfNow = $script:SfNow.AddMilliseconds([double]$script:SfSpec.filteredCostMs)
+                if (@($script:SfSpec.failPids) -contains $ParentProcessId) { return [pscustomobject]@{ ok = $false; rows = @(); why = 'unit: branch read failed' } }
+                $kids = if ($null -ne $script:SfSpec.children -and $script:SfSpec.children.ContainsKey("$ParentProcessId")) { @($script:SfSpec.children["$ParentProcessId"]) } else { @() }
+                # The parent's own row, as the real read returns it (r1 fix A3): the row a parent's parent listed, unless the case replaces it.
+                $par = if ($null -ne $script:SfSpec.parentRows -and $script:SfSpec.parentRows.ContainsKey("$ParentProcessId")) { $script:SfSpec.parentRows["$ParentProcessId"] } else { @(foreach ($l in @($script:SfSpec.children.Values)) { foreach ($x in @($l)) { if ([int]$x.ProcessId -eq $ParentProcessId) { $x } } }) | Select-Object -First 1 }
+                return [pscustomobject]@{ ok = $true; rows = $kids; parent = $par; why = $null } }
+            function Get-AgentWallUtcNow { return (& $script:SfWallOf $script:SfNow) }
+            # r2 (A8): rowCostMs is the CPU cost of converting one row while indexing; each census's duration is recorded.
+            $script:SfRealIdentity = (Get-Command ConvertTo-MonitorIdentity -CommandType Function -ErrorAction SilentlyContinue).ScriptBlock
+            function ConvertTo-MonitorIdentity { param($Row) if ($null -ne $script:SfSpec.rowCostMs) { $script:SfNow = $script:SfNow.AddMilliseconds([double]$script:SfSpec.rowCostMs) }; & $script:SfRealIdentity -Row $Row }
+            $script:SfRealCensus = (Get-Command Update-JobMonitorDescendants -CommandType Function -ErrorAction SilentlyContinue).ScriptBlock
+            if ($null -ne $script:SfRealCensus) {
+                function Update-JobMonitorDescendants { param($Census, [scriptblock]$Cutoff, [scriptblock]$OnEach)
+                    $c0 = $script:SfNow
+                    try { return (& $script:SfRealCensus -Census $Census -Cutoff $Cutoff -OnEach $OnEach) } finally { $script:SfCensusMs.Add(($script:SfNow - $c0).TotalMilliseconds) } }
+            }
+            try { $null = Invoke-QueuedJob -Job $job } finally { Exit-HeavySlot; $script:BeatHook = $null; $script:MonitorCensusLimits = $null }
+            $pub = @($script:QJ.published)
+            return [pscustomobject]@{ result = $(if ($pub.Count -gt 0) { $pub[0] } else { $null }); trace = @($script:SfTrace); stopTree = @($script:SfStopTree); stopVerified = @($script:SfStopVerified | Sort-Object -Unique)
+                maxWaitMs = $script:SfMaxWaitMs; overlap = $script:SfOverlap; census = @($script:Log | Where-Object { $_ -like "job-monitor census job=$JobId *" }); censusMs = @($script:SfCensusMs); firstWaitMs = $script:SfFirstWaitMs }
+        }
+        # Reads in the monitor (before the job's end): snapshot, filtered, raw CIM, per-descendant walk and identity reads.
+        function Get-SfMonitorReads($Out) { return @($Out.trace | Where-Object { $_ -match '^(snapshot:|filtered:|cim:|walk:|identity:)' }) }
+        function Format-Sf($Out) { return "exit=$($Out.result.exitCode) timedOut=$($Out.result.timedOut) verified=[$($Out.stopVerified -join ',')] tree=[$($Out.stopTree -join ',')] maxWaitMs=$($Out.maxWaitMs) overlap=$($Out.overlap) census=[$($Out.census -join ' | ')] trace=[$(($Out.trace | Select-Object -First 60) -join ' ')]" }
+        function Assert-SfReadsGated([string]$Case, $Out) {
+            # A2/A5: every provider read is preceded by a tick (the gate's opening tick) and followed by one (the gate re-run after it).
+            $t = @($Out.trace | Where-Object { $_ -ne 'snapshot-stop' })
+            for ($i = 0; $i -lt $t.Count; $i++) {
+                if ($t[$i] -notmatch '^(snapshot:|filtered:)') { continue }
+                Assert-True ($i -gt 0 -and $t[$i - 1] -ceq 'tick' -and $i + 1 -lt $t.Count -and $t[$i + 1] -ceq 'tick') "${Case}: provider read [$($t[$i])] at $i is gated by a tick before and after it: $(Format-Sf $Out)"
+            }
+        }
+    }
+    if (Test-Case 'snapfast-healthy-tree') {
+        $o = Invoke-SnapFastCase 'jSfHealthy' @{ timeoutSec = 600; exitAfterSec = 12; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 0 -and $o.result.timedOut -eq $false) "snapfast-healthy-tree: the job exits 0 in time: $(Format-Sf $o)"
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002,7003') "snapfast-healthy-tree: the snapshot tracks exactly the verified descendants (the unrelated rows and cycle are not adopted) and post-exit cleanup revalidates them: $(Format-Sf $o)"
+        $reads = @(Get-SfMonitorReads $o)
+        Assert-True (@($reads | Where-Object { $_ -notlike 'snapshot:*' }).Count -eq 0 -and @($reads).Count -ge 2) "snapfast-healthy-tree: the monitor reads ONLY the snapshot (one query per slice; no per-descendant, filtered or root re-read): $(Format-Sf $o)"
+        Assert-True ($o.overlap -eq 0 -and $o.maxWaitMs -le 2000) "snapfast-healthy-tree: one sample in flight, waited within its bound: $(Format-Sf $o)"
+        Assert-SfReadsGated 'snapfast-healthy-tree' $o
+        $iStopLog = $script:Log.IndexOf('unit-stop-decision-reached'); $iCensusLog = @(for ($k = 0; $k -lt $script:Log.Count; $k++) { if ($script:Log[$k] -like 'job-monitor census job=jSfHealthy *') { $k } }) | Select-Object -Last 1
+        Assert-True ($iStopLog -ge 0 -and $null -ne $iCensusLog -and $iCensusLog -gt $iStopLog) "snapfast-r1-a9: the census log line is written after the stop decision (stop=$iStopLog census=$iCensusLog)"
+        $ord = if (Get-Command Get-SnapshotDescendantIdentities -ErrorAction SilentlyContinue) { @((Get-SnapshotDescendantIdentities -Rows $sfHealthyRows -RootProcessId 7000 -RootStartEpochMs ([DateTimeOffset]$sfT0).ToUnixTimeMilliseconds()).identities | ForEach-Object { $_.processId }) -join ',' } else { 'missing' }
+        Assert-True ($ord -ceq '7002,7001,7003') "snapfast-healthy-tree: child before parent, cycles cut: [$ord]"
+        $results.snapfastHealthyTree = [ordered]@{ verified = $o.stopVerified; reads = $reads.Count; census = $o.census }
+    }
+    # CIM-WALK-SLOW-SNAPSHOT-BUDGET-1 (acceptance row): a 60 s snapshot with 50 ms filtered reads never holds the monitor thread past the 2 s
+    # bound, is never sampled twice at once, and the filtered fallback still tracks the tree.
+    if (Test-Case 'snapfast-slow-snapshot-budget') {
+        $o = Invoke-SnapFastCase 'jSfSlow' @{ timeoutSec = 600; exitAfterSec = 30; snapOk = $true; snapCostMs = 60000; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 0) "snapfast-slow-snapshot-budget: the job exits 0: $(Format-Sf $o)"
+        Assert-True ($o.maxWaitMs -gt 0 -and $o.maxWaitMs -le 2000 -and $o.overlap -eq 0 -and @($o.trace | Where-Object { $_ -like 'snapshot:*' }).Count -eq 1 -and $o.trace -contains 'snapshot-stop') "snapfast-slow-snapshot-budget: the slow sample is waited on at most 2000 ms, abandoned, and never overlapped by a second: $(Format-Sf $o)"
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002,7003' -and @($o.trace | Where-Object { $_ -like 'filtered:*' }).Count -ge 2) "snapfast-slow-snapshot-budget: the budgeted filtered fallback tracks the tree: $(Format-Sf $o)"
+        Assert-True (@($o.trace | Where-Object { $_ -match '^(walk:|cim:|identity:)' }).Count -eq 0) "snapfast-slow-snapshot-budget: no unbudgeted walk or raw read in the monitor: $(Format-Sf $o)"
+        Assert-SfReadsGated 'snapfast-slow-snapshot-budget' $o
+        Assert-True ($o.trace -notcontains 'ps-dispose') "snapfast-r1-a2: the abandoned sample is only asked to stop at the monitor's end, never Disposed (a join): $(Format-Sf $o)"
+        $results.snapfastSlowSnapshotBudget = [ordered]@{ maxWaitMs = $o.maxWaitMs; snapshots = @($o.trace | Where-Object { $_ -like 'snapshot:*' }).Count; census = $o.census }
+    }
+    # A1: a failed branch withholds only its own unverified descendants; the healthy sibling's subtree stays tracked (both orders).
+    foreach ($sfBf in @(@{ name = 'snapfast-branch-failure'; kids = @((New-SfRow 7001 7000 1), (New-SfRow 7003 7000 3), (New-SfRow 7005 7000 $null)) },
+            @{ name = 'snapfast-branch-failure-reversed'; kids = @((New-SfRow 7003 7000 3), (New-SfRow 7005 7000 $null), (New-SfRow 7001 7000 1)) })) {
+        if (-not (Test-Case $sfBf.name)) { continue }
+        $o = Invoke-SnapFastCase "jSfBf$($sfBf.name.Length)" @{ timeoutSec = 600; exitAfterSec = 8; snapOk = $false; snapCostMs = 10; snapRows = @(); filteredCostMs = 50
+            children = @{ '7000' = $sfBf.kids; '7001' = @((New-SfRow 7002 7001 2)); '7003' = @((New-SfRow 7004 7003 4)) }; failPids = @(7001) }
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 0) "$($sfBf.name): the job exits 0: $(Format-Sf $o)"
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7003,7004') "$($sfBf.name): 7001's failed read withholds only its descendants (7002), 7005 without creation evidence is withheld, the healthy 7003 > 7004 stays tracked: $(Format-Sf $o)"
+        Assert-SfReadsGated $sfBf.name $o
+        $results[$sfBf.name] = [ordered]@{ verified = $o.stopVerified; census = $o.census }
+    }
+    # A3: an unpinned root (no handle start, no marker start) and a snapshot that contradicts the held root both fail closed: nothing new is
+    # tracked, and the monitor makes no per-descendant, filtered or root read.
+    foreach ($sfRc in @(@{ name = 'snapfast-root-unpinned'; unpinned = $true; rows = $sfHealthyRows; last = 'root-unpinned'; snaps = 0 },
+            @{ name = 'snapfast-root-contradicted'; unpinned = $false; rows = @(@($sfHealthyRows | Where-Object { $_.ProcessId -ne 7000 }) + @(New-SfRow 7000 4 500)); last = 'root-contradicted'; snaps = -1 })) {
+        if (-not (Test-Case $sfRc.name)) { continue }
+        $o = Invoke-SnapFastCase "jSfRc$($sfRc.name.Length)" @{ timeoutSec = 600; exitAfterSec = 8; snapOk = $true; snapCostMs = 90; snapRows = $sfRc.rows; filteredCostMs = 50; children = $sfHealthyChildren; unpinned = $sfRc.unpinned }
+        $reads = @(Get-SfMonitorReads $o)
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 0 -and $o.stopVerified.Count -eq 0) "$($sfRc.name): fails closed, nothing tracked: $(Format-Sf $o)"
+        Assert-True (@($reads | Where-Object { $_ -notlike 'snapshot:*' }).Count -eq 0 -and ($sfRc.snaps -lt 0 -or $reads.Count -eq $sfRc.snaps)) "$($sfRc.name): no filtered, per-descendant or root re-read$(if ($sfRc.snaps -eq 0) { ', and no snapshot either' }): $(Format-Sf $o)"
+        Assert-True (@($o.census | Where-Object { $_ -match "last=$($sfRc.last)$" }).Count -eq 1) "$($sfRc.name): the census records $($sfRc.last): $(Format-Sf $o)"
+        $results[$sfRc.name] = [ordered]@{ reads = $reads.Count; census = $o.census }
+    }
+    # A2/A5: the census's opening tick consumes the lease allowance (the batch lease stop is due after it): the monitor reaches the stop
+    # decision with an EMPTY provider trace.
+    if (Test-Case 'snapfast-opening-tick-lease-stop') {
+        $o = Invoke-SnapFastCase 'jSfTick' @{ timeoutSec = 600; exitAfterSec = 60; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren; tickHook = { $script:SfLeaseStop = $true } }
+        $iStop = [Array]::IndexOf([string[]]$o.trace, 'stop-tree:7000')
+        $before = if ($iStop -ge 0) { @($o.trace[0..$iStop] | Where-Object { $_ -match '^(snapshot:|filtered:|cim:|walk:|identity:)' }) } else { @('no-stop') }
+        Assert-True ($iStop -ge 0 -and $before.Count -eq 0 -and $o.trace[0] -ceq 'tick') "snapfast-opening-tick-lease-stop: the opening tick comes first and no provider read precedes the stop: before=[$($before -join ' ')] $(Format-Sf $o)"
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 124 -and [string]$o.result.admission.leaseStop.reason -ceq 'lease-end' -and $o.stopTree.Count -eq 1) "snapfast-opening-tick-lease-stop: the job is stopped at the lease's bound (124, leaseStop recorded, one tree stop): $(Format-Sf $o)"
+        $results.snapfastOpeningTickLeaseStop = [ordered]@{ trace = @($o.trace | Select-Object -First 6) }
+    }
+    # A4: one monotonic cutoff for the loop, the census and the wait: a child that exits 1 ms before it publishes its exit code (r3: the exit
+    # is adjudicated as on base; exact exit timing against the cutoff is AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-2).
+    foreach ($sfCo in @(@{ name = 'snapfast-cutoff-exit-before-cutoff'; exitAfterSec = 19.999; timedOut = $false; exit = 0 })) {
+        if (-not (Test-Case $sfCo.name)) { continue }
+        $o = Invoke-SnapFastCase "jSfCo$($sfCo.name.Length)" @{ timeoutSec = 20; exitAfterSec = $sfCo.exitAfterSec; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True ($null -ne $o.result -and $o.result.timedOut -eq $sfCo.timedOut -and $o.result.exitCode -eq $sfCo.exit) "$($sfCo.name): timedOut=$($sfCo.timedOut) exit=$($sfCo.exit): $(Format-Sf $o)"
+        Assert-True ($o.stopTree.Count -eq 0 -and ($o.stopVerified -join ',') -ceq '7001,7002,7003') "$($sfCo.name): the exited root is never tree-stopped; its tracked descendants are revalidated and stopped: $(Format-Sf $o)"
+        if ($sfCo.timedOut) { Assert-True ([string]$o.result.stderr -match 'timed out after 20s') "$($sfCo.name): stderr names the timeout: [$($o.result.stderr)]" }
+        $results[$sfCo.name] = [ordered]@{ timedOut = $o.result.timedOut; exitCode = $o.result.exitCode }
+    }
+    # r1 fixes for adversary pass 1 on 8726b336 (each RED on 8726b336, GREEN after): A3 reused intermediate parent (snapshot and fallback),
+    # A6 a late read ending the walk keeps what was already verified, A8 a sample that cannot start falls back, A4 a wall-clock step back,
+    # A2 the abandoned sample is never Disposed (a join) at the monitor's end, A9 the census log comes after the stop decision.
+    if (Test-Case 'snapfast-r1-a6-late-unwind-keeps-verified') {
+        $o = Invoke-SnapFastCase 'jSfA6' @{ timeoutSec = 600; exitAfterSec = 3; snapOk = $false; snapCostMs = 10; snapRows = @(); filteredCostMs = 4000
+            children = @{ '7000' = @((New-SfRow 7001 7000 1)); '7001' = @((New-SfRow 7002 7001 2)) } }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002') "snapfast-r1-a6-late-unwind-keeps-verified: the late third read ends the walk but 7001 and 7002, verified by timely reads, stay tracked: $(Format-Sf $o)"
+    }
+    if (Test-Case 'snapfast-r1-a8-start-throws') {
+        $o = Invoke-SnapFastCase 'jSfA8' @{ timeoutSec = 600; exitAfterSec = 6; snapOk = $true; snapStartThrows = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 0 -and ($o.stopVerified -join ',') -ceq '7001,7002,7003') "snapfast-r1-a8-start-throws: a sample that cannot start falls back; the job is never abandoned: $(Format-Sf $o)"
+    }
+    # r1 pass-2 fixes (adversary 3abdf742; each RED on 3abdf742, GREEN after): A1 a budget stop in one descent keeps the timely read's
+    # later siblings, A6 no wait starts after the job cutoff, A9 a snapshot with an unverifiable row is partial and falls back.
+    if (Test-Case 'snapfast-r1p2-a1-sibling-after-budget-stop') {
+        $o = Invoke-SnapFastCase 'jSfP2A1' @{ timeoutSec = 600; exitAfterSec = 3; snapOk = $false; snapCostMs = 10; snapRows = @(); filteredCostMs = 4500
+            children = @{ '7000' = @((New-SfRow 7001 7000 1)); '7001' = @((New-SfRow 7002 7001 2), (New-SfRow 7003 7001 3)) } }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002,7003') "snapfast-r1p2-a1-sibling-after-budget-stop: 7003, verified by the same timely read as 7002, is kept after 7002's descent ran out of budget: $(Format-Sf $o)"
+    }
+    if (Test-Case 'snapfast-r1p2-a6-no-wait-past-cutoff') {
+        $o = Invoke-SnapFastCase 'jSfP2A6' @{ timeoutSec = 20; exitAfterSec = 60; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren
+            beatHook = { param($a) if ($script:SfNow -gt $sfT0.AddSeconds(15) -and $script:SfNow -lt $sfT0.AddSeconds(20)) { $script:SfNow = $sfT0.AddSeconds(20.5) } } }
+        Assert-True ($o.trace -notcontains 'late-wait' -and $null -ne $o.result -and $o.result.timedOut -eq $true -and $o.result.exitCode -eq 124) "snapfast-r1p2-a6-no-wait-past-cutoff: a heartbeat that spends the job budget is followed by the stop, never by a wait: $(Format-Sf $o)"
+    }
+    if (Test-Case 'snapfast-r1p2-a9-partial-snapshot-falls-back') {
+        $o = Invoke-SnapFastCase 'jSfP2A9' @{ timeoutSec = 600; exitAfterSec = 3; snapOk = $true; snapCostMs = 90; snapRows = @((New-SfRow 7000 4 0), (New-SfRow 7001 7000 $null), (New-SfRow 7002 7001 2)); filteredCostMs = 50
+            children = @{ '7000' = @((New-SfRow 7001 7000 1)); '7001' = @((New-SfRow 7002 7001 2)) } }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002' -and @($o.trace | Where-Object { $_ -like 'filtered:*' }).Count -ge 1) "snapfast-r1p2-a9-partial-snapshot-falls-back: a row without creation evidence makes the snapshot partial, and the filtered fallback tracks 7001 > 7002: $(Format-Sf $o)"
+    }
+    # A4: the wall clock steps back 60 s just after the root's launch; its genuine child 7001 and grandchild 7002 then read OLDER than the root.
+    # The census sees the step and links them by parent pid (snapshot and filtered fallback alike), so 7002 is tracked for cleanup.
+    foreach ($sfA4 in @(@{ name = 'snapfast-r2-a4-step-back-genuine-branch-snapshot'; snapOk = $true }, @{ name = 'snapfast-r2-a4-step-back-genuine-branch-fallback'; snapOk = $false })) {
+        if (-not (Test-Case $sfA4.name)) { continue }
+        $o = Invoke-SnapFastCase "jSfR2A4$($sfA4.name.Length)" @{ timeoutSec = 600; exitAfterSec = 6; wallStepAtSec = 0.05; wallStepSec = -60; snapOk = $sfA4.snapOk; snapCostMs = 90; filteredCostMs = 50
+            snapRows = @((New-SfRow 7000 4 0), (New-SfRow 7001 7000 -59), (New-SfRow 7002 7001 -58)); children = @{ '7000' = @((New-SfRow 7001 7000 -59)); '7001' = @((New-SfRow 7002 7001 -58)) } }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002') "$($sfA4.name): after a 60 s wall step back the genuine branch 7001 > 7002 is tracked (parent-pid links): $(Format-Sf $o)"
+        $results[$sfA4.name] = [ordered]@{ verified = $o.stopVerified }
+    }
+    # A2: a completed abandoned sample's drain spends the slice's budget; no new sample is dispatched on the gate read before the drain.
+    if (Test-Case 'snapfast-r2-a2-no-dispatch-after-drain') {
+        $o = Invoke-SnapFastCase 'jSfR2A2' @{ timeoutSec = 600; exitAfterSec = 30; snapOk = $true; snapCostMs = 3000; drainCostMs = 15000; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        $iDrain = [Array]::IndexOf([string[]]$o.trace, 'drain')
+        Assert-True ($iDrain -ge 0 -and $iDrain + 1 -lt $o.trace.Count -and $o.trace[$iDrain + 1] -notlike 'snapshot:*') "snapfast-r2-a2-no-dispatch-after-drain: the drain spent the budget, so no sample is started on the earlier gate reading: $(Format-Sf $o)"
+    }
+    # A2 (filtered sibling): every slice's first read leaves 1000.5 ms; a 1 s grant needs that plus the dispatch margin, so 7001 is never read.
+    if (Test-Case 'snapfast-r2-a2-grant-fits-at-dispatch') {
+        $o = Invoke-SnapFastCase 'jSfR2A2g' @{ timeoutSec = 600; exitAfterSec = 25; snapOk = $false; snapCostMs = 10; snapRows = @(); filteredCostMs = 8989.5; children = $sfHealthyChildren }
+        Assert-True (@($o.trace | Where-Object { $_ -ceq 'filtered:7001' }).Count -eq 0 -and @($o.trace | Where-Object { $_ -ceq 'filtered:7000' }).Count -ge 1) "snapfast-r2-a2-grant-fits-at-dispatch: no read is dispatched with less than its whole-second grant plus the margin left: $(Format-Sf $o)"
+    }
+    # A5: job A ends with its 60 s sample still in flight; job B on the same agent never starts a second sample beside it (it falls back).
+    if (Test-Case 'snapfast-r2-a5-in-flight-across-jobs') {
+        $null = Invoke-SnapFastCase 'jSfR2A5a' @{ timeoutSec = 600; exitAfterSec = 3; snapOk = $true; snapCostMs = 60000; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        $o = Invoke-SnapFastCase 'jSfR2A5b' @{ keepInFlight = $true; timeoutSec = 600; exitAfterSec = 6; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True ($o.overlap -eq 0 -and @($o.trace | Where-Object { $_ -like 'snapshot:*' }).Count -eq 0 -and ($o.stopVerified -join ',') -ceq '7001,7002,7003') "snapfast-r2-a5-in-flight-across-jobs: job B starts no sample while job A's is in flight and tracks the tree by the fallback: $(Format-Sf $o)"
+        $script:MonitorSnapshotInFlight = $null; $script:SfInFlight = $null
+        # The receive whose wait throws claims no completion.
+        $thr = [pscustomobject]@{ IsCompleted = $false; AsyncWaitHandle = ([pscustomobject]@{} | Add-Member -MemberType ScriptMethod -Name WaitOne -Value { param($ms) throw 'unit: wait handle closed' } -PassThru) }
+        $rv = Receive-MonitorSnapshotSample -Sample ([pscustomobject]@{ async = $thr; ps = $null }) -WaitMs 10
+        Assert-True ($rv.completed -eq $false -and $rv.ok -eq $false) "snapfast-r2-a5-in-flight-across-jobs: a receive whose wait throws reports completed=false: $($rv | ConvertTo-Json -Compress)"
+    }
+    # A7: the sample completed at 2.2 s, but the monitor thread was descheduled until 2.3 s before stamping its start: it is late, never accepted.
+    if (Test-Case 'snapfast-r2-a7-start-stamped-before-dispatch') {
+        $o = Invoke-SnapFastCase 'jSfR2A7' @{ timeoutSec = 600; exitAfterSec = 4; snapOk = $true; snapCostMs = 2200; beginCostMs = 2300; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        $iSecond = [Array]::IndexOf([string[]]$o.trace, 'snapshot:g2'); if ($iSecond -lt 0) { $iSecond = $o.trace.Count }
+        Assert-True (@($o.trace[0..($iSecond - 1)] | Where-Object { $_ -like 'filtered:*' }).Count -ge 1) "snapfast-r2-a7-start-stamped-before-dispatch: the 2.3 s-old first sample is rejected as late and the slice falls back: $(Format-Sf $o)"
+    }
+    # A8: the renew tick (4 s of collection waits) never runs inside the census past its cutoff, and snapshot indexing (1 s of rows) stops at it.
+    if (Test-Case 'snapfast-r2-a8-census-bounded') {
+        $o = Invoke-SnapFastCase 'jSfR2A8t' @{ timeoutSec = 600; exitAfterSec = 12; snapOk = $false; snapCostMs = 10; snapRows = @(); filteredCostMs = 9690; children = @{ '7000' = @((New-SfRow 7001 7000 1)) }
+            tickHook = { if ($script:SfNow -ge $sfT0.AddSeconds(9.5) -and -not $script:SfSpec.spent) { $script:SfSpec.spent = $true; $script:SfNow = $script:SfNow.AddMilliseconds(4000) } } }
+        $mx = ($o.censusMs | Measure-Object -Maximum).Maximum
+        Assert-True ($null -ne $mx -and $mx -le 10000) "snapfast-r2-a8-census-bounded (tick): no census outlasts its 10 s budget (max=$mx ms): $(Format-Sf $o)"
+        $wide = @((New-SfRow 7000 4 0)) + @(for ($k = 1; $k -le 4000; $k++) { New-SfRow (8000 + $k) 7000 1 })
+        $o = Invoke-SnapFastCase 'jSfR2A8i' @{ timeoutSec = 600; exitAfterSec = 1.5; snapOk = $true; snapCostMs = 1895; snapRows = $wide; rowCostMs = 0.25; filteredCostMs = 50; children = @{}
+            limits = [pscustomobject]@{ snapshotBoundMs = 2000; sliceBudgetMs = 1900; parentStartToleranceMs = 1000 } }
+        $mx = ($o.censusMs | Measure-Object -Maximum).Maximum
+        Assert-True ($null -ne $mx -and $mx -le 2000) "snapfast-r2-a8-census-bounded (indexing): indexing 4000 rows stops at the 1.9 s budget (max=$mx ms): $(Format-Sf $o)"
+    }
+    # r2 fixes for adversary pass 3 on 370fce18 (each RED on 370fce18, GREEN after). A1: abandoning a late sample never sends a stop request
+    # (BeginStop takes the lock a cold worker holds while it opens its runspace: 11 s here).
+    if (Test-Case 'snapfast-r2p3-a1-no-stop-request') {
+        $o = Invoke-SnapFastCase 'jSfP3A1' @{ timeoutSec = 600; exitAfterSec = 6; realStop = $true; stopCostMs = 11000; snapOk = $true; snapCostMs = 60000; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True ($o.trace -notcontains 'ps-beginstop' -and $null -ne $o.result -and $o.result.exitCode -eq 0) "snapfast-r2p3-a1-no-stop-request: the late sample is abandoned without a stop request: $(Format-Sf $o)"
+    }
+    # A4: the wait's grant (2 ms) is computed, then 5 ms pass inside the snapshot-probe helper: no wait starts past the job cutoff.
+    if (Test-Case 'snapfast-r2p3-a4-no-stale-wait-grant') {
+        $o = Invoke-SnapFastCase 'jSfP3A4' ($sfP3A4 = @{ timeoutSec = 20; exitAfterSec = 60; snapWaitCostMs = 5; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren
+            beatHook = { param($a) $c = Get-Variable -Name jobCutoffUtc -ValueOnly -ErrorAction SilentlyContinue   # the monitor's own cutoff (dynamic scope)
+                if ($null -ne $c -and $null -eq $script:SfSpec.cut -and $script:SfNow -gt $c.AddSeconds(-5) -and $script:SfNow -lt $c.AddMilliseconds(-100)) { $script:SfSpec.cut = $c; $script:SfNow = $c.AddMilliseconds(-2) } } })
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 124 -and $o.trace -notcontains 'wait-past-cut' -and $null -ne $sfP3A4.cut)"snapfast-r2p3-a4-no-stale-wait-grant: no wait starts on a grant computed before the cutoff passed: $(Format-Sf $o)"
+    }
+    # A8: one abandoned generation is counted rejected once, however many slices it stays in flight; a sample that cannot start is no query.
+    if (Test-Case 'snapfast-r2p3-a8-counters') {
+        $o = Invoke-SnapFastCase 'jSfP3A8a' @{ timeoutSec = 600; exitAfterSec = 30; snapOk = $true; snapCostMs = 60000; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True (@($o.census | Where-Object { $_ -match ' snapshotsRejected=1 ' }).Count -eq 1) "snapfast-r2p3-a8-counters: one in-flight generation is one rejected sample: $(Format-Sf $o)"
+        $o = Invoke-SnapFastCase 'jSfP3A8b' @{ timeoutSec = 600; exitAfterSec = 6; snapOk = $true; snapStartThrows = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        $nf = @($o.trace | Where-Object { $_ -like 'filtered:*' }).Count
+        Assert-True (@($o.census | Where-Object { $_ -match " queries=$nf " }).Count -eq 1) "snapfast-r2p3-a8-counters: queries counts only the $nf dispatched reads: $(Format-Sf $o)"
+    }
+    # A12: a snapshot row under the root with no pid makes the sample partial; the filtered fallback runs.
+    if (Test-Case 'snapfast-r2p3-a12-pidless-row-partial') {
+        $pidless = [pscustomobject]@{ ProcessId = $null; ParentProcessId = 7000; CreationDate = $sfT0.AddSeconds(2).ToLocalTime(); ExecutablePath = 'C:\unit\nopid.exe' }
+        $o = Invoke-SnapFastCase 'jSfP3A12' @{ timeoutSec = 600; exitAfterSec = 3; snapOk = $true; snapCostMs = 90; snapRows = @((New-SfRow 7000 4 0), (New-SfRow 7001 7000 1), $pidless); filteredCostMs = 50; children = @{ '7000' = @((New-SfRow 7001 7000 1)) } }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001' -and @($o.trace | Where-Object { $_ -like 'filtered:*' }).Count -ge 1) "snapfast-r2p3-a12-pidless-row-partial: a pid-less child row is withheld (partial) and the fallback runs: $(Format-Sf $o)"
+    }
+    # A13: the held handle's start is unreadable and the launched marker was never verified on disk: the root is unpinned (fails closed).
+    if (Test-Case 'snapfast-r2p3-a13-unverified-marker-stamp') {
+        $o = Invoke-SnapFastCase 'jSfP3A13' @{ timeoutSec = 600; exitAfterSec = 6; handleUnpinned = $true; markerUnverified = $true; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True ($o.stopVerified.Count -eq 0 -and @($o.census | Where-Object { $_ -match 'last=root-unpinned$' }).Count -eq 1) "snapfast-r2p3-a13-unverified-marker-stamp: an unverified marker's start never pins the root: $(Format-Sf $o)"
+    }
+    # r2 fixes for adversary pass 4 on c90083d6 (each RED on c90083d6, GREEN after; no pass has reviewed them).
+    # A3: BeginInvoke returned 1.9 s after the pre-dispatch stamp; the monitor waits only the 100 ms left of the sample's 2 s bound.
+    if (Test-Case 'snapfast-r2p4-a3-wait-within-sample-age') {
+        $o = Invoke-SnapFastCase 'jSfP4A3' @{ timeoutSec = 600; exitAfterSec = 4; beginCostMs = 1900; snapOk = $true; snapCostMs = 3800; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True ($null -ne $o.firstWaitMs -and $o.firstWaitMs -le 150) "snapfast-r2p4-a3-wait-within-sample-age: first wait $($o.firstWaitMs) ms <= what is left of the 2 s bound: $(Format-Sf $o)"
+    }
+    # A5: a 200 ms wall step back (under the detection threshold) between the root's and its child's creation, and (variant) a 60 s step during
+    # the launched-marker write, before the census exists: the genuine branch 7001 > 7002 stays tracked in both.
+    foreach ($sfP4A5 in @(@{ name = 'snapfast-r2p4-a5-sub-threshold-step'; at = 0.01; step = -0.2; c1 = -0.18; c2 = -0.17; cost = $null },
+            @{ name = 'snapfast-r2p4-a5-step-before-census'; at = 0.005; step = -60; c1 = -59; c2 = -58; cost = 10 })) {
+        if (-not (Test-Case $sfP4A5.name)) { continue }
+        $o = Invoke-SnapFastCase "jSfP4A5$($sfP4A5.name.Length)" @{ timeoutSec = 600; exitAfterSec = 6; wallStepAtSec = $sfP4A5.at; wallStepSec = $sfP4A5.step; markerCostMs = $sfP4A5.cost; snapOk = $true; snapCostMs = 90; filteredCostMs = 50
+            snapRows = @((New-SfRow 7000 4 0), (New-SfRow 7001 7000 $sfP4A5.c1), (New-SfRow 7002 7001 $sfP4A5.c2)); children = @{} }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002') "$($sfP4A5.name): the genuine branch is tracked: $(Format-Sf $o)"
+    }
+    # A6: 7001 exits before its own filtered read (its row is gone, its pid not reused); its child 7002 (younger) stays reachable.
+    if (Test-Case 'snapfast-r2p4-a6-parent-gone-child-kept') {
+        $o = Invoke-SnapFastCase 'jSfP4A6' @{ timeoutSec = 600; exitAfterSec = 6; snapOk = $false; snapCostMs = 10; snapRows = @(); filteredCostMs = 50
+            children = @{ '7000' = @((New-SfRow 7001 7000 1)); '7001' = @((New-SfRow 7002 7001 2)) }; parentRows = @{ '7001' = $null } }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002') "snapfast-r2p4-a6-parent-gone-child-kept: 7002 is tracked after its parent's row vanished: $(Format-Sf $o)"
+    }
+    # A7: the handle's start is unreadable and the first launched-marker write fails; the retry verifies it and the census is pinned then.
+    if (Test-Case 'snapfast-r2p4-a7-marker-verified-on-retry') {
+        $o = Invoke-SnapFastCase 'jSfP4A7' @{ timeoutSec = 600; exitAfterSec = 6; handleUnpinned = $true; markerFailFirst = $true; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002,7003') "snapfast-r2p4-a7-marker-verified-on-retry: the census is pinned by the marker verified on retry: $(Format-Sf $o)"
+    }
+    # A8 (r3, adversary 104cea1a A8): queries counts reads DISPATCHED; a worker that refused at its dispatch deadline still counts, and no
+    # error text decrements it.
+    if (Test-Case 'snapfast-r2p4-a8-refused-sample-not-counted') {
+        $o = Invoke-SnapFastCase 'jSfP4A8' @{ timeoutSec = 600; exitAfterSec = 3; snapOk = $true; snapRefused = $true; snapCostMs = 10; snapRows = @(); filteredCostMs = 50; children = $sfHealthyChildren }
+        $nf = @($o.trace | Where-Object { $_ -like 'filtered:*' }).Count; $ns = @($o.trace | Where-Object { $_ -like 'snapshot:*' }).Count
+        Assert-True (@($o.census | Where-Object { $_ -match " queries=$($nf + $ns) " }).Count -eq 1) "snapfast-r2p4-a8-refused-sample-not-counted: queries counts the $ns dispatched samples and $nf filtered reads: $(Format-Sf $o)"
+    }
+    # A11: a child row whose pid is '' is no identity (never tracked as pid 0); the sample is partial and falls back.
+    if (Test-Case 'snapfast-r2p4-a11-empty-pid-row') {
+        $emptyPid = [pscustomobject]@{ ProcessId = ''; ParentProcessId = 7000; CreationDate = $sfT0.AddSeconds(1).ToLocalTime(); ExecutablePath = 'C:\unit\fixture.exe' }
+        $o = Invoke-SnapFastCase 'jSfP4A11' @{ timeoutSec = 600; exitAfterSec = 3; snapOk = $true; snapCostMs = 90; snapRows = @((New-SfRow 7000 4 0), (New-SfRow 7001 7000 1), $emptyPid); filteredCostMs = 50; children = @{ '7000' = @((New-SfRow 7001 7000 1)) } }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001' -and @($o.trace | Where-Object { $_ -like 'filtered:*' }).Count -ge 1) "snapfast-r2p4-a11-empty-pid-row: '' is withheld, never pid 0, and the fallback runs: $(Format-Sf $o)"
+    }
+    # r3 fixes for adversary pass 5 on 104cea1a (each RED on 104cea1a, GREEN after). A9: the root exits naturally (50 ms) while the first
+    # census runs; a due stop is then decided in the same slice (cancel seen after the census, or the lease stop at the loop's tick). The root is
+    # gone, so a tree stop of it refuses: the descendants the census tracked (7001 > 7002) are still revalidated and stopped.
+    $sfR3Rows = @((New-SfRow 7000 4 0), (New-SfRow 7001 7000 0.01), (New-SfRow 7002 7001 0.02))
+    foreach ($sfR3A9 in @(@{ name = 'snapfast-r3-a9-cancel-after-root-exit'; exit = 130; hook = { $script:SfSpec.nTick = 1 + [int]$script:SfSpec.nTick; if ($script:SfSpec.nTick -eq 2) { [IO.File]::WriteAllText((Join-Path $cancel 'jSfR3A9c.cancel'), 'x') } } },
+            @{ name = 'snapfast-r3-a9-lease-stop-after-root-exit'; exit = 124; hook = { $script:SfSpec.nTick = 1 + [int]$script:SfSpec.nTick; if ($script:SfSpec.nTick -eq 3) { $script:SfLeaseStop = $true } } })) {
+        if (-not (Test-Case $sfR3A9.name)) { continue }
+        $jid = if ($sfR3A9.exit -eq 130) { 'jSfR3A9c' } else { 'jSfR3A9l' }
+        try { $o = Invoke-SnapFastCase $jid @{ timeoutSec = 600; exitAfterSec = 0.05; snapOk = $true; snapCostMs = 90; snapRows = $sfR3Rows; filteredCostMs = 50; children = @{}; tickHook = $sfR3A9.hook } }
+        finally { Remove-Item -LiteralPath (Join-Path $cancel 'jSfR3A9c.cancel') -Force -ErrorAction SilentlyContinue }
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq $sfR3A9.exit -and ($o.stopVerified -join ',') -ceq '7001,7002') "$($sfR3A9.name): exit $($sfR3A9.exit), and the tracked 7001 > 7002 are stopped although the root already exited: $(Format-Sf $o)"
+        $results[$sfR3A9.name] = [ordered]@{ exitCode = $o.result.exitCode; verified = $o.stopVerified }
+    }
+    # A10: the sample completes at 100 ms; the post-read renew tick then spends 4 s. The sample's age is judged at its receive (100 ms <= 2 s), so
+    # it is accepted; 7001 is gone by the fallback's time, which could no longer reach 7002.
+    if (Test-Case 'snapfast-r3-a10-age-before-tick') {
+        $o = Invoke-SnapFastCase 'jSfR3A10' @{ timeoutSec = 600; exitAfterSec = 6; snapOk = $true; snapCostMs = 100; snapRows = $sfR3Rows; filteredCostMs = 50; children = @{}
+            tickHook = { $script:SfSpec.nTick = 1 + [int]$script:SfSpec.nTick; if ($script:SfSpec.nTick -eq 2) { $script:SfNow = $script:SfNow.AddMilliseconds(4000) } } }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002' -and @($o.census | Where-Object { $_ -match ' snapshotsAccepted=1 ' }).Count -eq 1) "snapfast-r3-a10-age-before-tick: the timely sample is accepted although the tick after it ran 4 s: $(Format-Sf $o)"
+    }
+    # A11: a parent pid that is not an integer (7000.5) links the row nowhere; [int] would round it onto the root.
+    if (Test-Case 'snapfast-r3-a11-fractional-ppid') {
+        $frac = [pscustomobject]@{ ProcessId = 7001; ParentProcessId = 7000.5; CreationDate = $sfT0.AddSeconds(1).ToLocalTime(); ExecutablePath = 'C:\unit\p7001.exe' }
+        $o = Invoke-SnapFastCase 'jSfR3A11' @{ timeoutSec = 600; exitAfterSec = 3; snapOk = $true; snapCostMs = 90; snapRows = @((New-SfRow 7000 4 0), $frac); filteredCostMs = 50; children = @{} }
+        Assert-True ($o.stopVerified -notcontains 7001) "snapfast-r3-a11-fractional-ppid: 7001 (parent 7000.5) is never tracked under the root: $(Format-Sf $o)"
+    }
+    # A6: the r2 indexing fixture (4000 rows at 0.25 ms each, 1.9 s budget, sample done at 1.895 s): indexing stops within one row of the cutoff.
+    if (Test-Case 'snapfast-r3-a6-index-row-bound') {
+        $wide = @((New-SfRow 7000 4 0)) + @(for ($k = 1; $k -le 4000; $k++) { New-SfRow (8000 + $k) 7000 1 })
+        $o = Invoke-SnapFastCase 'jSfR3A6' @{ timeoutSec = 600; exitAfterSec = 1.5; snapOk = $true; snapCostMs = 1895; snapRows = $wide; rowCostMs = 0.25; filteredCostMs = 50; children = @{}
+            limits = [pscustomobject]@{ snapshotBoundMs = 2000; sliceBudgetMs = 1900; parentStartToleranceMs = 1000 } }
+        $mx = ($o.censusMs | Measure-Object -Maximum).Maximum
+        Assert-True ($null -ne $mx -and $mx -le 1900.25) "snapfast-r3-a6-index-row-bound: indexing ends within one row of the 1.9 s budget (max=$mx ms): $(Format-Sf $o)"
+    }
+    # r3 (FIX-ROUND-CLASS-SWEEP-1 item 4, number conversion): ConvertTo-MonitorPid against an exact oracle over generated inputs. The oracle
+    # reads the value's invariant string: a pid is exactly a run of ASCII digits whose BigInteger value is in [1, 2147483647].
+    if (Test-Case 'snapfast-r3-pid-property') {
+        $rng = [Random]::new(20261204)
+        $gen = [System.Collections.Generic.List[object]]::new()
+        foreach ($v in @($null, '', ' ', '0', '00', '007', '-1', '+5', ' 5', '5 ', '1e3', '0x10', '5.0', '7000.5', "7000`n", "7000`0", @('7000'), '2147483647', '2147483648', '99999999999999999999', [uint32]4294967295, [int64]2147483648, [double]7000, [double]7000.5, [decimal]12.25, [int]-3)) { $gen.Add($v) }
+        for ($k = 0; $k -lt 400; $k++) {
+            $n = $rng.Next(0, [int]::MaxValue)
+            switch ($k % 8) {
+                0 { $gen.Add($n) } 1 { $gen.Add([uint32]$n) } 2 { $gen.Add([int64]$n + [int64]$rng.Next(0, 3) * [int64]2147483647) } 3 { $gen.Add([double]$n + 0.5) }
+                4 { $gen.Add("$n") } 5 { $gen.Add("-$n") } 6 { $gen.Add([double]($n % 100000)) } 7 { $gen.Add(" $n") }
+            }
+        }
+        $bad = [System.Collections.Generic.List[string]]::new()
+        foreach ($v in $gen) {
+            $s = if ($null -eq $v) { $null } else { [string]$v }
+            $want = $null
+            if ($null -ne $s -and $s -cmatch '^[0-9]+\z') { $bi = [System.Numerics.BigInteger]::Parse($s, [Globalization.CultureInfo]::InvariantCulture); if ($bi -ge 1 -and $bi -le [int]::MaxValue) { $want = [int]$bi } }
+            $got = ConvertTo-MonitorPid $v
+            if (-not (($null -eq $want -and $null -eq $got) -or ($null -ne $want -and $null -ne $got -and $got -is [int] -and $got -eq $want))) { $bad.Add("[$s] want=$want got=$got") }
+        }
+        Assert-True ($bad.Count -eq 0) "snapfast-r3-pid-property: ConvertTo-MonitorPid matches the digit-run oracle on $($gen.Count) generated inputs: $(($bad | Select-Object -First 8) -join '; ')"
+        $results['snapfast-r3-pid-property'] = [ordered]@{ inputs = $gen.Count; mismatches = $bad.Count }
+    }
+    # r3 fixes for adversary pass 6 on 1e76d1e9 (each RED on 1e76d1e9, GREEN after). A1: a cancel while the root RUNS is the base tree stop only;
+    # identities the census tracked earlier (possibly gone, their pids reused) are never stopped against a live tree.
+    if (Test-Case 'snapfast-r3p6-a1-live-root-no-tracked-stop') {
+        try { $o = Invoke-SnapFastCase 'jSfR3A9c' @{ timeoutSec = 600; exitAfterSec = 60; snapOk = $true; snapCostMs = 90; snapRows = $sfR3Rows; filteredCostMs = 50; children = @{}
+                tickHook = { $script:SfSpec.nTick = 1 + [int]$script:SfSpec.nTick; if ($script:SfSpec.nTick -eq 2) { [IO.File]::WriteAllText((Join-Path $cancel 'jSfR3A9c.cancel'), 'x') } } } }
+        finally { Remove-Item -LiteralPath (Join-Path $cancel 'jSfR3A9c.cancel') -Force -ErrorAction SilentlyContinue }
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 130 -and ($o.stopTree -join ',') -ceq '7000' -and $o.stopVerified.Count -eq 0 -and $o.trace -notcontains 'stop-verified') "snapfast-r3p6-a1-live-root-no-tracked-stop: a live root's cancel is the tree stop only: $(Format-Sf $o)"
+    }
+    # A7: the tree stop stopped the root (it has exited now): no second discovery walk and no tracked stop follow it.
+    if (Test-Case 'snapfast-r3p6-a7-no-second-walk') {
+        try { $o = Invoke-SnapFastCase 'jSfR3A9c' @{ timeoutSec = 600; exitAfterSec = 60; treeKills = $true; snapOk = $true; snapCostMs = 90; snapRows = $sfR3Rows; filteredCostMs = 50; children = @{}
+                tickHook = { $script:SfSpec.nTick = 1 + [int]$script:SfSpec.nTick; if ($script:SfSpec.nTick -eq 2) { [IO.File]::WriteAllText((Join-Path $cancel 'jSfR3A9c.cancel'), 'x') } } } }
+        finally { Remove-Item -LiteralPath (Join-Path $cancel 'jSfR3A9c.cancel') -Force -ErrorAction SilentlyContinue }
+        $iTree = [Array]::IndexOf([string[]]$o.trace, 'stop-tree:7000')
+        Assert-True ($iTree -ge 0 -and @($o.trace[($iTree + 1)..($o.trace.Count)] | Where-Object { $_ -like 'cleanup-walk:*' -or $_ -ceq 'stop-verified' }).Count -eq 0 -and $o.result.exitCode -eq 130) "snapfast-r3p6-a7-no-second-walk: a tree stop that stopped the root ends the route: $(Format-Sf $o)"
+    }
+    # r3 fix for adversary pass 7 on eb993857 (RED on eb993857, GREEN after). A1: 7010 is OLDER than the root (created by an earlier holder of
+    # pid 7000, its parent pid is stale); the root exits and a cancel follows: the post-exit stop never stops 7010.
+    if (Test-Case 'snapfast-r3p7-a1-older-stale-ppid') {
+        try { $o = Invoke-SnapFastCase 'jSfR3A9c' @{ timeoutSec = 600; exitAfterSec = 0.05; snapOk = $true; snapCostMs = 90; snapRows = @($sfR3Rows + @(New-SfRow 7010 7000 -30)); filteredCostMs = 50; children = @{}
+                tickHook = { $script:SfSpec.nTick = 1 + [int]$script:SfSpec.nTick; if ($script:SfSpec.nTick -eq 2) { [IO.File]::WriteAllText((Join-Path $cancel 'jSfR3A9c.cancel'), 'x') } } } }
+        finally { Remove-Item -LiteralPath (Join-Path $cancel 'jSfR3A9c.cancel') -Force -ErrorAction SilentlyContinue }
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 130 -and ($o.stopVerified -join ',') -ceq '7001,7002') "snapfast-r3p7-a1-older-stale-ppid: the older 7010 is never stopped: $(Format-Sf $o)"
+    }
+    # r3 fixes for adversary pass 8 on f8541607 (each RED on f8541607, GREEN after; no pass reviews them: the adversary budget had passed).
+    # A1: the older 7010 (stale parent pid) has a YOUNGER child 7011; neither is stopped after the root exits and a cancel follows.
+    # A5: the launched marker carries no start, the held handle does (the census is pinned by it): the tracked 7001 > 7002 are stopped.
+    foreach ($sfR3P8 in @(@{ name = 'snapfast-r3p8-a1-older-subtree'; rows = @($sfR3Rows + @((New-SfRow 7010 7000 -30), (New-SfRow 7011 7010 0.03))); noStart = $false },
+            @{ name = 'snapfast-r3p8-a5-handle-start'; rows = $sfR3Rows; noStart = $true })) {
+        if (-not (Test-Case $sfR3P8.name)) { continue }
+        try { $o = Invoke-SnapFastCase 'jSfR3A9c' @{ timeoutSec = 600; exitAfterSec = 0.05; markerNoStart = $sfR3P8.noStart; snapOk = $true; snapCostMs = 90; snapRows = $sfR3P8.rows; filteredCostMs = 50; children = @{}
+                tickHook = { $script:SfSpec.nTick = 1 + [int]$script:SfSpec.nTick; if ($script:SfSpec.nTick -eq 2) { [IO.File]::WriteAllText((Join-Path $cancel 'jSfR3A9c.cancel'), 'x') } } } }
+        finally { Remove-Item -LiteralPath (Join-Path $cancel 'jSfR3A9c.cancel') -Force -ErrorAction SilentlyContinue }
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 130 -and ($o.stopVerified -join ',') -ceq '7001,7002') "$($sfR3P8.name): exactly the root's own tracked descendants 7001 > 7002 are stopped: $(Format-Sf $o)"
+    }
+    # A9: a partial limits override (only dispatchMarginMs) keeps the default slice budget and sample bound: the snapshot is still accepted.
+    if (Test-Case 'snapfast-r3p6-a9-partial-limits') {
+        $o = Invoke-SnapFastCase 'jSfR3A9p' @{ timeoutSec = 600; exitAfterSec = 6; snapOk = $true; snapCostMs = 90; snapRows = $sfR3Rows; filteredCostMs = 50; children = @{}
+            limits = [pscustomobject]@{ dispatchMarginMs = 50 } }
+        Assert-True (@($o.census | Where-Object { $_ -match ' snapshotsAccepted=[1-9]' }).Count -eq 1 -and ($o.stopVerified -join ',') -ceq '7001,7002') "snapfast-r3p6-a9-partial-limits: the other limits keep their defaults: $(Format-Sf $o)"
+    }
     # ------------------------------------------------------------ BACHELOR-LEASE-RENEW-MARGIN-1 r1: a slow monitor slice keeps the renew gap well inside 120 s
     # #834's fullscreen-s1 CUDA leg on Bachelor was demoted (exit 124) 2 of 2: renews started 75-95 s apart (cadence 60 s, ticked once per job-monitor
     # slice) and the agent measured the gap between successful renews to the NEXT slice's collection, 123.8-125.7 s > LeaseRenewStaleSec 120. Here
@@ -5898,8 +6377,10 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         # r2 (pass 3 A3): command names are matched case-INsensitively (-eq), as PowerShell resolves them, so a lowercase walk is counted too;
         # the same fix at every GetCommandName() comparison in this suite.
         $rsQj =$ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-QueuedJob' }, $true)
-        $rsLoop = if ($null -ne $rsQj) { $rsQj.Find({ param($n) $n -is [System.Management.Automation.Language.WhileStatementAst] -and $n.Condition.Extent.Text -match '\$jobProcess\.HasExited' }, $true) } else { $null }
-        $rsCalls = if ($null -ne $rsLoop) { @($rsLoop.Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq'Get-DescendantProcessIdentities' }, $true)) } else { @() }
+        $rsLoop = if ($null -ne $rsQj) { $rsQj.Find({ param($n) $n -is [System.Management.Automation.Language.WhileStatementAst] -and $n.Condition.Extent.Text -match '\$jobProcess\.HasExited|Test-JobRootRunning\b.*-Process \$jobProcess' }, $true) } else { $null }   # r2: the loop condition is the bracketed liveness check (A3)
+        # AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1: the loop's census is now Update-JobMonitorDescendants (snapshot + budgeted filtered fallback);
+        # every census call in the loop, of either name, must carry the bare tick (its read gate runs it before and after every provider read).
+        $rsCalls = if ($null -ne $rsLoop) { @($rsLoop.Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in @('Get-DescendantProcessIdentities', 'Update-JobMonitorDescendants') }, $true)) } else { @() }
         # r4 (adversary pass 7 A3): "wired" is read from the AST, never from the call's text: the -OnEach parameter (space or colon form) must be
         # bound to a script block whose one statement is Invoke-QuietLeaseRenewTick. A block comment inside the call carrying that text, which
         # the old regex over the call's extent accepted, binds nothing and is not wired (proved on a synthetic loop below).
