@@ -5953,13 +5953,79 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertEqual(got["survivorLate"], "False|70001|survivors|root=1|pids=2", got)
         self.assertEqual(got["inTime"], "True|||root=1|pids=1", got)
 
+    def test_r14_pass21_a5_timing_sweep_a_job_confirmation_whose_validation_ends_past_the_bound_confirms_nothing(self) -> None:
+        """r14 (adversary pass 21 A5 on e3d98131, introduced, major). The job wait read its late flag right after the list read returned, then validated the list and projected the
+        survivors on no clock, and confirmed: a read back at 14999.8 ms whose validation ended at 15000.1 ms confirmed the kill past -WaitMs. The confirmation is now judged on a clock read
+        taken after that work, against the absolute bound. -Clock is the wait's test seam (fake time, no real sleep): every read before the list read returns 0, the first read after it
+        returns r (the list read's return), and every later read r + v (v = the validation's cost). Sweep: r over 14800..15000 ms in 10 ms steps plus 14999.8 and 14999.9, against v in
+        {0, 0.3, 50, 99.9, 250} ms: a confirmation needs r + v under 15000, and every refusal is deadline-exceeded (the list read named this process alone)."""
+        rs = [14800.0 + 10.0 * k for k in range(21)] + [14999.8, 14999.9]
+        vs = [0.0, 0.3, 50.0, 99.9, 250.0]
+        pts = ", ".join(f"@({r!r}, {v!r})" for r in rs for v in vs)
+        got = self.snapshot_and_wait(
+            "$me = [int64]$PID; $o = [Collections.Generic.List[string]]::new()\n"
+            "$good = [pscustomobject]@{ ok = $true; error = $null; closed = $false; selfPid = $me; handle = 'h' }\n"
+            "$clk = { if ($global:after -lt 0) { 0.0 } elseif ($global:after -eq 0) { $global:after = 1; [double]$global:r } else { [double]$global:r + [double]$global:v } }\n"
+            f"foreach ($pt in @({pts})) {{\n"
+            "  $global:r = [double]$pt[0]; $global:v = [double]$pt[1]; $global:after = -1; $global:pidCalls = 0\n"
+            "  $w = Wait-AttrCudaProcessJobEmpty -Job $good -RootHandle 'r' -WaitMs 15000 -ReadPids { $global:pidCalls++; $global:after = 0; $me } -RootInJob { $true } -Clock $clk\n"
+            "  $o.Add(\"$($global:r)|$($global:v)|$($w.confirmed)|$($w.error)|$($global:pidCalls)\") }\n"
+            "@{ rows = @($o) } | ConvertTo-Json -Compress", timeout=300)
+        rows = got["rows"]
+        self.assertEqual(len(rows), len(rs) * len(vs), got)
+        bad = []
+        for row in rows:
+            r, v, confirmed, error, calls = row.split("|")
+            in_time = float(r) + float(v) < 15000.0
+            want = ("True", "", "1") if in_time else ("False", "deadline-exceeded", "1")
+            if (confirmed, error, calls) != want:
+                bad.append(row)
+        self.assertEqual(bad, [], f"a confirmation judged on the stale late flag (read r) ended past the 15000 ms bound (r + v), or an in-time one was refused: {bad}")
+
+    def test_r14_pass21_a3_timing_sweep_a_completed_pin_set_is_judged_against_the_absolute_bound(self) -> None:
+        """r14 (adversary pass 21 A3 on e3d98131, introduced, major). The 100 ms dispatch margin guards an open about to START (its native read runs on no clock). The completed set was judged
+        with the same margin callback, so a last open admitted at a 4850 ms sample that finished at 4900.1 ms against a 5000 ms bound was refused (deadline-exceeded, every handle disposed) and
+        the venue listing lost its proof. The completed set is now judged against the absolute bound. Sweep: the pre-open sample s in {4800, 4850, 4899.8, 4900, 4900.1, 4950} and the
+        completion c from s to 5000 ms in 5 ms steps plus 4999.9, 5000 and 5000.1 (fake clock, no real sleep): an open starts only when s leaves the 100 ms margin, and an admitted set is ok
+        exactly when c is under 5000."""
+        samples = [4800.0, 4850.0, 4899.8, 4900.0, 4900.1, 4950.0]
+        pts = []
+        for s in samples:
+            cs = sorted({c for c in [s + 5.0 * k for k in range(41)] + [4999.9, 5000.0, 5000.1] if s <= c <= 5000.1})
+            pts.extend((s, c) for c in cs)
+        lit = ", ".join(f"@({s!r}, {c!r})" for s, c in pts)
+        got = self.snapshot_and_wait(
+            "$o = [Collections.Generic.List[string]]::new()\n"
+            "$open = { param($Id, $Ticks) $global:calls++; $global:fakeMs = [double]$global:c; [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = { 'alive' }; reopen = $null; handle = $null } }\n"
+            f"foreach ($pt in @({lit})) {{\n"
+            "  $global:fakeMs = [double]$pt[0]; $global:c = [double]$pt[1]; $global:calls = 0\n"
+            "  $set = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1) } -OpenPin $open -BudgetMs 5000 -Clock { $global:fakeMs }\n"
+            "  $o.Add(\"$($pt[0])|$($pt[1])|$($set.ok)|$($global:calls)|$($set.error)\") }\n"
+            "@{ rows = @($o) } | ConvertTo-Json -Compress", timeout=300)
+        rows = got["rows"]
+        self.assertEqual(len(rows), len(pts), got)
+        bad = []
+        for row in rows:
+            s, c, ok, calls, error = row.split("|", 4)
+            admitted = 5000.0 - float(s) >= 100.0
+            if not admitted:
+                good = ok == "False" and calls == "0" and "deadline-exceeded" in error
+            elif float(c) < 5000.0:
+                good = ok == "True" and calls == "1"
+            else:
+                good = ok == "False" and calls == "1" and "deadline-exceeded" in error
+            if not good:
+                bad.append(row)
+        self.assertEqual(bad, [], f"a completed pin set was judged with the dispatch margin instead of the absolute 5000 ms bound (or an open started inside the margin): {bad}")
+
     def test_job_r7_an_answer_read_at_exactly_the_bound_confirms_nothing(self) -> None:
         """r7 fix 3 (adversary A1 on e3b0392f, introduced, major): the job wait judged a list read late only when the stopwatch read MORE than -WaitMs after it, so a read that ended at
         exactly the bound (14999.9 ms start, 15000.0 ms after) confirmed the kill with no allowance left. The wait has no clock seam (its own stopwatch), so the comparison is pinned in the
         source: every allowance test in the body is -ge (spent at the bound), as in the r6 guards before each read and in the listing and venue job waits."""
         text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
         body = text[text.index("function Wait-AttrCudaProcessJobEmpty"):text.index("function Close-AttrCudaProcessJob")]
-        self.assertIn("$late = $watch.Elapsed.TotalMilliseconds -ge $WaitMs\n", body)
+        # r14 (adversary pass 21 A5): the wait now reads its clock through the -Clock seam ($now), and the test is written so a NaN read is late too (the A5 sweep drives it on a fake clock)
+        self.assertIn("$late = -not ((& $now) -lt $WaitMs)\n", body)
         self.assertNotIn("-gt $WaitMs", body, "no allowance test in the job wait treats a read at exactly the bound as in time")
 
     def test_pin_r7_no_pin_read_starts_after_the_allowance_is_spent(self) -> None:
@@ -7599,6 +7665,51 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertLess(got["edgeMs"], 700, got)
         self.assertIs(got["held"], False, got)
         self.assertGreater(got["heldMs"], 900, f"control: 1000 ms left is waited for: {got}")
+
+    def test_r14_pass21_a4_timing_sweep_no_root_exit_wait_is_granted_past_the_bound_after_a_dispatch_delay(self) -> None:
+        """r14 (adversary pass 21 A4 on e3d98131, introduced, major). Wait-VenueBoundedExit granted the whole milliseconds left at its clock sample, rounded up, so a 4999.8 ms sample and
+        0.3 ms before Process.WaitForExit dispatched WaitForExit(1) at 5000.1 ms and the root's wait ran past the 5000 ms bound. Every timed wait granted from a sample now keeps the 100 ms
+        dispatch margin: the grant is the whole milliseconds left after the margin (no grant when less than the margin is left), so a dispatch up to 100 ms late still ends by the bound. Fake
+        clock and a fake process (no real sleep): the sample e over 4700..5000 ms in 5 ms steps plus 4899.8, 4899.9, 4900.1 and 4999.8, against a dispatch delay d in {0, 0.3, 50, 99.9} ms.
+        Every granted wait ends (e + d + grant) by 5000 ms, and none is starved past the margin (grant >= left - 100 - 1). Control: a 4000 ms sample grants 900 ms; an unreadable clock grants nothing."""
+        module = DV / "VenueChain.psm1"
+        es = sorted(set([4700.0 + 5.0 * k for k in range(61)] + [4899.8, 4899.9, 4900.1, 4999.8, 4000.0]))
+        lit = ", ".join(repr(e) for e in es)
+        proc = run_pwsh(["-Command",
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n"
+            "$fp = [pscustomobject]@{}; $fp | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($Ms) $global:grants.Add([int]$Ms); $false }\n"
+            "$o = [Collections.Generic.List[string]]::new()\n"
+            f"foreach ($e in @({lit})) {{\n"
+            "  $global:grants = [Collections.Generic.List[int]]::new(); $global:e = [double]$e\n"
+            "  $r = & $m { param($p) Wait-VenueBoundedExit -Process $p -Clock { $global:e } -BoundMs 5000.0 } $fp\n"
+            "  $o.Add(\"$e|$r|$(@($global:grants) -join ',')\") }\n"
+            "$global:grants = [Collections.Generic.List[int]]::new(); $blind = & $m { param($p) Wait-VenueBoundedExit -Process $p -Clock { } -BoundMs 5000.0 } $fp\n"
+            "@{ rows = @($o); blind = \"$blind|$(@($global:grants) -join ',')\" } | ConvertTo-Json -Compress"], timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["blind"], "False|", got)
+        bad = []
+        for row in got["rows"]:
+            e, verdict, grants = row.split("|")
+            e = float(e)
+            left = 5000.0 - e
+            g = [int(x) for x in grants.split(",") if x != ""]
+            if verdict != "False" or len(g) > 1:
+                bad.append(row)
+                continue
+            if left < 100.0:
+                if g:
+                    bad.append(row)
+                continue
+            if len(g) != 1 or g[0] < left - 100.0 - 1.0:
+                bad.append(row)
+                continue
+            for d in (0.0, 0.3, 50.0, 99.9):
+                if e + d + g[0] > 5000.0:
+                    bad.append(f"{row} d={d} end={e + d + g[0]}")
+        self.assertEqual(bad, [], f"a root exit wait granted from a sample ran past the 5000 ms bound after a dispatch delay under the 100 ms margin: {bad}")
+        self.assertIn("4000|False|900", got["rows"], f"control: 1000 ms left grants 900 ms (the margin kept): {got}")
 
     def test_r2_residue_3_adversary_a2_the_baseline_listing_dispatches_no_query_past_the_bound_and_a6_a_throwing_clock_fails_closed(self) -> None:
         """R2-RESIDUE-3 r2, adversary A2 and A6 on 3853fb75. A2: the cold baseline listing ignored the bound (-BaselineOnly -OperationTimeoutSec 1 -BudgetMs 5000 -Clock {5001} still queried and decoded):

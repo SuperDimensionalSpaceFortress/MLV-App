@@ -5309,9 +5309,13 @@ function Wait-AttrCudaProcessJobEmpty {
     and this process's own, the root (-RootHandle, its process handle) is in the job, and a read that ended inside -WaitMs listed this process and no other. Once that reads true it stays
     true: only a member can add a member, and the one member left is this process. Anything else is $false with a typed error: job-unavailable, root-not-in-job, job-unreadable, survivors.
     -ReadPids and -RootInJob are the test seams.
+    r14 (adversary pass 21 A5 on e3d98131): -Clock is the clock seam (milliseconds since the wait began; production is the wait's own stopwatch). A read that is not one finite number of a
+    numeric type is NaN, and every comparison below is written so NaN is a spent bound.
     #>
-    param([AllowNull()][object]$Job, [AllowNull()][object]$RootHandle, [ValidateRange(0, 600000)][int]$WaitMs = 15000, [scriptblock]$ReadPids, [scriptblock]$RootInJob)
+    param([AllowNull()][object]$Job, [AllowNull()][object]$RootHandle, [ValidateRange(0, 600000)][int]$WaitMs = 15000, [scriptblock]$ReadPids, [scriptblock]$RootInJob, [scriptblock]$Clock)
     $watch = [Diagnostics.Stopwatch]::StartNew()
+    $now = { $watch.Elapsed.TotalMilliseconds }
+    if ($null -ne $Clock) { $now = { $v = @(try { & $Clock } catch { }); if ($v.Count -eq 1 -and ($v[0] -is [double] -or $v[0] -is [int] -or $v[0] -is [long] -or $v[0] -is [single] -or $v[0] -is [decimal]) -and -not [double]::IsInfinity([double]$v[0])) { [double]$v[0] } else { [double]::NaN } } }
     $answer = { param($Confirmed, $Survivors, $Why) [pscustomobject]@{ confirmed = [bool]$Confirmed; survivors = @($Survivors); error = $Why; pinFailed = @{} } }
     try {
         $jp = $null
@@ -5321,32 +5325,32 @@ function Wait-AttrCudaProcessJobEmpty {
         $jobHandle = $jp['handle'].Value
         # r6 (adversary A1 on 1c6031d9): the clock is read before EVERY job read, so no read starts once -WaitMs is spent (a zero allowance reads nothing; a read that started inside the
         # bound and ended past it is still not believed, below)
-        if ($watch.Elapsed.TotalMilliseconds -ge $WaitMs) { return (& $answer $false @() 'deadline-exceeded') }
+        if (-not ((& $now) -lt $WaitMs)) { return (& $answer $false @() 'deadline-exceeded') }
         # r10 (adversary pass 13 A1 / pass 14 A1): the job list reads this same bound again inside ListedPids, after its allocation and right before QueryInformationJobObject
         # r11 (adversary pass 15 A2 on 5f2be8bb): and the root's membership read reads it inside Contains, right before IsProcessInJob (the managed gap after the guard above started
         # that read past the bound); a null answer read past the bound is the deadline, not a root outside the job
         # r13 (adversary pass 20 A1 on 53a9e769): a callback a native read calls is spent 100 ms before the bound (the dispatch margin): the callback returns and the native read starts on no clock
-        $jobSpent = [Func[bool]]{ -not (($WaitMs - $watch.Elapsed.TotalMilliseconds) -ge 100.0) }
+        $jobSpent = [Func[bool]]{ -not (($WaitMs - (& $now)) -ge 100.0) }
         $rootRead = @(try { if ($null -ne $RootInJob) { & $RootInJob } else { [AttrCudaWin32.ProcessJobNative3]::Contains($jobHandle, $RootHandle, $jobSpent) } } catch { 'unreadable' })
         # r13: a null answer the callback's margin refused (less than 100 ms left) is the deadline too, never root-not-in-job
-        if ($rootRead.Count -eq 1 -and $null -eq $rootRead[0] -and -not (($WaitMs - $watch.Elapsed.TotalMilliseconds) -ge 100.0)) { return (& $answer $false @() 'deadline-exceeded') }
+        if ($rootRead.Count -eq 1 -and $null -eq $rootRead[0] -and -not (($WaitMs - (& $now)) -ge 100.0)) { return (& $answer $false @() 'deadline-exceeded') }
         if ($rootRead.Count -ne 1 -or -not ($rootRead[0] -is [bool]) -or -not $rootRead[0]) { return (& $answer $false @() 'root-not-in-job') }
         $left = @()
         while ($true) {
             # r13: no read starts once its callback would refuse it (less than the 100 ms dispatch margin left); the survivors of the last read stand
-            if (-not (($WaitMs - $watch.Elapsed.TotalMilliseconds) -ge 100.0)) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
+            if (-not (($WaitMs - (& $now)) -ge 100.0)) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
             $listed = @(try { if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative3]::ListedPids($jobHandle, $jobSpent) } } catch { 'unreadable' })
             # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on e3b0392f): a read that ended at exactly the bound left no allowance, so it is late too (was -gt)
-            $late = $watch.Elapsed.TotalMilliseconds -ge $WaitMs
+            $late = -not ((& $now) -lt $WaitMs)
             $readable = ($listed.Count -gt 0) -and (@($listed | Where-Object { -not ($_ -is [long]) }).Count -eq 0) -and (@($listed | Where-Object { $_ -is [long] -and $_ -eq [int64]$PID }).Count -eq 1)
             # r10: a list the bound refused (ListedPids answered null because the check read spent) is the deadline, not an unreadable job
-            if (-not $readable -and ($late -or -not (($WaitMs - $watch.Elapsed.TotalMilliseconds) -ge 100.0)) -and $listed.Count -eq 1 -and $null -eq $listed[0]) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
+            if (-not $readable -and ($late -or -not (($WaitMs - (& $now)) -ge 100.0)) -and $listed.Count -eq 1 -and $null -eq $listed[0]) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
             if (-not $readable) { return (& $answer $false @() 'job-unreadable') }
             $left = @($listed | Where-Object { $_ -ne [int64]$PID } | Sort-Object)
             if ($late) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
             if ($left.Count -eq 0) { return (& $answer $true @() $null) }
-            $leftMs = $WaitMs - $watch.Elapsed.TotalMilliseconds
-            if ($leftMs -lt 1.0) { return (& $answer $false $left 'survivors') }
+            $leftMs = $WaitMs - (& $now)
+            if (-not ($leftMs -ge 1.0)) { return (& $answer $false $left 'survivors') }
             [System.Threading.Thread]::Sleep([int][Math]::Min(100.0, [Math]::Floor($leftMs)))
         }
     } catch { & $answer $false @() 'job-unreadable' }
