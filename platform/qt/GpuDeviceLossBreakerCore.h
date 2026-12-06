@@ -590,7 +590,13 @@ inline IdentityCheck checkIdentity(const GpuIdentity & stored, const std::vector
     if (identityKnown(gl)) known.push_back(gl);
     if (!identityKnown(stored))
     {
-        if (known.empty()) return check;
+        if (known.empty())
+        {
+            // r20 (a3ad0e1d:A7 sibling): every CUDA loss was on an NVIDIA card, so a complete read with none (and no GL card)
+            // proves that card gone even when its identity was never known
+            if (cardsComplete) check.verdict = IdentityVerdict::Changed;
+            return check;
+        }
         for (std::size_t i = 1; i < cardCount; ++i)
         {
             const bool sameCard = rendererKey(known[i].renderer) == rendererKey(known.front().renderer)

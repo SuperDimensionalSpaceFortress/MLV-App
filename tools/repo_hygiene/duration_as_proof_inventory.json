@@ -2195,22 +2195,12 @@
     },
     {
       "path": "platform/qt/GpuDeviceLossBreaker.cpp",
-      "anchor": "loss . utcMs = faultUtcMs > 0 && faultUtcMs < now ? faultUtcMs : now ;",
-      "class": "value_fallback_select",
-      "clock": "other",
-      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r20 (adversary a3ad0e1d:A8): faultUtcMs is an epoch wall-clock timestamp (the fault's own utc ms, 0 = none given), not a duration. The compare selects the fault's own time for the RecentLosses entry, or the handler's now when the fault gave none or a time ahead of the clock. It decides which timestamp a loss is recorded at, never whether any stage ran; that the loss happened is onFault's g_sessionLoss.",
-      "lines": [
-        162
-      ]
-    },
-    {
-      "path": "platform/qt/GpuDeviceLossBreaker.cpp",
       "anchor": "g_sessionLossUtcMs . store ( fault . utcMs > 0.0 && fault . utcMs < 9.0 e15 ? static_cast < long long > ( fault . utcMs ) : 0LL ) ;",
       "class": "value_fallback_select",
       "clock": "other",
       "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r20 (adversary a3ad0e1d:A8): fault.utcMs is the fault's epoch wall-clock timestamp from GpuFieldTelemetry, not a duration. The compare filters a missing (0), NaN or out-of-range value to the 0 sentinel before the cast, so handleSessionLoss falls back to its own now. A data-validity filter on a timestamp, never a proof that a stage ran.",
       "lines": [
-        271
+        273
       ]
     },
     {

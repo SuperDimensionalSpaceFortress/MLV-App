@@ -1783,18 +1783,20 @@ TEST(GpuDeviceLossBreaker, AnUnknownStoredIdentityIsRecordedOnlyFromOneCard)
                         const core::IdentityCheck got = core::checkIdentity(unknown, cards, complete, pool[g]);
                         const std::string tag = "cards=" + std::to_string(code) + "/" + std::to_string(length) + " gl="
                             + std::to_string(g) + (complete ? " complete" : "");
-                        int want = -1;   // the identity recorded, -1 = Keep
+                        // the identity recorded; -1 = Keep; -2 = Changed: a complete read with no card and no GL card shows the
+                        // card the loss was on (an NVIDIA card, whatever it was) is gone (a3ad0e1d:A7 sibling)
+                        int want = -1;
                         if (seen.size() == 1) want = seen.front();
                         else if (seen.empty() && identityOf[g] >= 0) want = identityOf[g];
+                        else if (seen.empty() && complete) want = -2;
                         if (seen.size() > 1) ++ambiguous;
-                        int gotId = -1;
+                        int gotId = got.verdict == V::Changed ? -2 : -1;
                         if (got.verdict == V::Record)
                         {
                             ++recorded;
                             for (int p = 0; p < n; ++p)
                                 if (pool[p].renderer == got.record.renderer && pool[p].driver == got.record.driver) gotId = identityOf[p];
                         }
-                        ASSERT_TRUE(got.verdict != V::Changed);   // an unknown stored identity is never a change
                         ASSERT_EQ(tag + " want=" + std::to_string(want), tag + " want=" + std::to_string(gotId));
                     }
                 }
@@ -1823,7 +1825,10 @@ TEST(GpuDeviceLossBreaker, ACompleteCardReadWithoutTheStoredCardClearsEvenWithNo
     ASSERT_TRUE(core::checkIdentity(stored, {}, blank).verdict == V::Keep);
     ASSERT_TRUE(core::checkIdentity(stored, {Id{"NVIDIA GeForce RTX 3060", "610.74"}}, true, blank).verdict == V::Keep);
     ASSERT_TRUE(core::checkIdentity(stored, {}, true, Id{"NVIDIA GeForce RTX 3060", "610.74"}).verdict == V::Keep);
-    ASSERT_TRUE(core::checkIdentity(blank, {}, true, blank).verdict == V::Keep);        // nothing to record
+    // An unknown stored identity: a complete read with no NVIDIA card still shows the loss's card gone; a failed one does not.
+    ASSERT_TRUE(core::checkIdentity(blank, {}, true, blank).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(blank, {}, true, amd).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(blank, {}, false, blank).verdict == V::Keep);
 
     const std::vector<Id> pool = {
         {"NVIDIA GeForce RTX 3060", "610.74"}, {"NVIDIA GeForce RTX 3060", "611.02"}, {"NVIDIA GeForce RTX 4090", "610.74"},

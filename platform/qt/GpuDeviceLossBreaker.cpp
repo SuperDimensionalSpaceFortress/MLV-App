@@ -159,7 +159,9 @@ void handleSessionLoss()
     const long long now = QDateTime::currentMSecsSinceEpoch();
     const long long faultUtcMs = g_sessionLossUtcMs.load();
     core::Loss loss;
-    loss.utcMs = faultUtcMs > 0 && faultUtcMs < now ? faultUtcMs : now;
+    // A fault time from before the window (a wrong clock) would keep every stored entry in it, and one ahead of the clock is
+    // not a time yet: both count as now.
+    loss.utcMs = faultUtcMs >= now - core::kWindowMs && faultUtcMs < now ? faultUtcMs : now;
     loss.key = core::profileKey(id.renderer.toStdString(), id.driver.toStdString(), clip.width, clip.height,
                                 clip.bitsPerPixel, clip.compressed);
 

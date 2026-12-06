@@ -2356,16 +2356,18 @@ TEST(PlaybackBackendApply, AnUnmarkedBackendNameIsStillAnExternalOverride)
 // the handler used to stamp it with the time it ran and the GL surface and clip open by then. The loss now counts at its own
 // fault time, and one that came before the application existed keeps that moment's profile (no surface, no clip). Swept over
 // the ten-minute window: the earlier loss d = window - 1000 .. window + 1000 ms (25 ms steps) before the fault, the fault
-// `lag` before the handler (a fault time ahead of the clock counts as the handler's now), and a GL surface and clip opened
-// between the fault and its handling.
+// `lag` before the handler, and a GL surface and clip opened between the fault and its handling. A fault time ahead of the
+// clock (lag -5000), or from before the window (lag window + 1, and a fault in 2001: a wrong clock that would otherwise keep
+// every stored entry in the window), counts as the handler's now.
 TEST(PlaybackBackendApply, AStartupLossCountsAtItsOwnFaultTimeAndProfileAcrossTheWindow)
 {
     namespace core = GpuDeviceLossBreakerCore;
     Scope scope;
     BreakerScope breaker;
     const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long kFaultIn2001 = -1;   // a lag meaning "the fault says 1000000000000 ms"
     int points = 0, set = 0, unset = 0;
-    for (const long long lag : {-5000LL, 1LL, 100000LL, 599000LL})
+    for (const long long lag : {-5000LL, 1LL, 100000LL, 599000LL, core::kWindowMs + 1, kFaultIn2001})
     {
         for (const bool openedBetween : {false, true})
         {
@@ -2380,8 +2382,9 @@ TEST(PlaybackBackendApply, AStartupLossCountsAtItsOwnFaultTimeAndProfileAcrossTh
                 }
                 breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
                 const long long now = QDateTime::currentMSecsSinceEpoch();
-                const long long fault = now - lag;
+                const long long fault = lag == kFaultIn2001 ? 1000000000000LL : now - lag;
                 const long long seed = fault - d;
+                const bool faultTimeUsed = fault <= now && fault > now - core::kWindowMs;
                 {
                     core::Loss first;
                     first.utcMs = seed;
@@ -2409,7 +2412,7 @@ TEST(PlaybackBackendApply, AStartupLossCountsAtItsOwnFaultTimeAndProfileAcrossTh
                 }
                 GpuDeviceLossBreaker::deliverPendingSessionLoss();
                 QCoreApplication::processEvents();
-                const long long counted = lag < 0 ? now : fault;
+                const long long counted = faultTimeUsed ? fault : now;
                 const bool want = counted - seed <= core::kWindowMs;
                 const std::string tag = "lag=" + std::to_string(lag) + " d=" + std::to_string(d)
                     + (openedBetween ? " opened" : "");
@@ -2419,14 +2422,14 @@ TEST(PlaybackBackendApply, AStartupLossCountsAtItsOwnFaultTimeAndProfileAcrossTh
                 core::Loss last;
                 ASSERT_TRUE(core::parse(recent.last().toStdString(), &last));
                 ASSERT_EQ(unknownKey, last.key);
-                if (lag >= 0) ASSERT_EQ(fault, last.utcMs);
-                else ASSERT_TRUE(last.utcMs >= now && last.utcMs < fault);
+                if (faultTimeUsed) ASSERT_EQ(fault, last.utcMs);
+                else ASSERT_TRUE(last.utcMs >= now && last.utcMs < now + 5000);
                 ++(want ? set : unset);
                 ++points;
             }
         }
     }
-    ASSERT_EQ(5 * 81, points);
+    ASSERT_EQ(7 * 81, points);
     ASSERT_TRUE(set > 150);
     ASSERT_TRUE(unset > 100);
 }
