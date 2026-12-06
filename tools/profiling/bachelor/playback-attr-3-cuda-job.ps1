@@ -5650,7 +5650,7 @@ function Get-CorePartitionScalars($Helper, $Feed, [int64]$BenchMask, [int64]$Loa
         corePartitionPMask = $topoP
         corePartitionEMask = $topoE
         corePartitionLogicalCpus = $topoN
-        corePartitionNullReasons =$(if ($why.Count -gt 0) { (@($why.Keys | ForEach-Object { "$_=$($why[$_])" }) -join ';') } else { $null })
+        corePartitionNullReasons = $(if ($why.Count -gt 0) { (@($why.Keys | ForEach-Object { "$_=$($why[$_])" }) -join ';') } else { $null })
     }
 }
 
@@ -5795,7 +5795,7 @@ $bench = [int64]$env:MLV_CP_BENCH; $lm = [int64]$env:MLV_CP_LOAD; $hm = [int64]$
 # step, backward or forward, moves it.
 $deadline = [int64]$env:MLV_CP_DEADLINE_MS
 $rec =[ordered]@{ schema = 'mlv-app/core-partition-helper/v1'; pid = $PID; startedUtc = $dt::UtcNow.ToString('o'); topology = $null; topologyReason = $null; topologyCheck = $null
-    helperAffinityObserved = $null; helperAffinityAnd = $null; helperAffinityOr = $null; helperPriorityObserved = $null; app = $null; instances = @(); load = [ordered]@{ threads = $threads; bytes = [int64]0; seconds = 0.0; sessions = 0 }; samples = @(); errors = @(); endedBy = $null; endedUtc = $null; clockSkewMaxMs = 0.0 }
+    helperAffinityObserved = $null; helperAffinityAnd = -1; helperAffinityOr = 0;helperPriorityObserved = $null; app = $null; instances = @(); load = [ordered]@{ threads = $threads; bytes = [int64]0; seconds = 0.0; sessions = 0 }; samples = @(); errors = @(); endedBy = $null; endedUtc = $null; clockSkewMaxMs = 0.0 }
 # r8: the ready marker and the record's MAC are HMACs under the job's key (A4); each wall-clock read in the poll loop keeps the largest gap between
 # wall-clock and monotonic elapsed time since this instant in clockSkewMaxMs (A1).
 $u8 = [Text.Encoding]::UTF8; $hk = [Security.Cryptography.HMACSHA256]::new($u8.GetBytes([string]$env:MLV_CP_NONCE))
@@ -5903,8 +5903,9 @@ public sealed class MlvCorePartitionLoad {
             # 8cf7e883 A3): firstMs, the monotonic time after that enumeration, and the wall first-seen stamp through $clk (which samples the clock
             # gap), so the job can order each process's start, first sight and exit and prove concurrency on the monotonic clock alone.
             $me = & $ms
-            # PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r2 (A3): the helper's own mask at every poll of the measured window, folded (And / Or)
-            try { $v = [int64][Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity; if ($null -eq $rec.helperAffinityAnd) { $rec.helperAffinityAnd = $v; $rec.helperAffinityOr = $v } else { $rec.helperAffinityAnd = $rec.helperAffinityAnd -band $v; $rec.helperAffinityOr = $rec.helperAffinityOr -bor $v } } catch { }
+            # PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r2 (A3): the helper's own mask at every poll of the measured window, folded (And / Or). r3: the fold
+            # starts from And = -1 (every bit) and Or = 0 (the record's initial values), so a record with no poll keeps And -ne Or and is never applied.
+            try { $v = [int64][Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity; $rec.helperAffinityAnd = $rec.helperAffinityAnd -band $v; $rec.helperAffinityOr = $rec.helperAffinityOr -bor $v } catch { }
             $ps = @(Get-Process -Name $appName -ea 0)
             foreach ($p in $ps) {
                 # The handle is opened before the reads and kept with a pending entry ($pe.o). While the process it holds has not exited, that process holds the pid,
@@ -5937,7 +5938,7 @@ public sealed class MlvCorePartitionLoad {
                     # firstSeenUtcTicks and firstMs are the real first sight, also for a process classed late; aliveMs is this poll's, the first it can vouch for.
                     $seen[$k] = 1; $fs = & $clk; if (!$pe) { $pe = @{ f = $fs; m = & $ms } }
                     $r = [ordered]@{ pid = $p.Id; startUtcTicks = $pst.Ticks; firstSeenUtcTicks = $pe.f; lastSeenUtcTicks = $fs; firstMs = $pe.m; goneUtcTicks = $null; aliveMs = $me; goneMs = $null; affinityFirst = $null; affinityLast = $null; affinityAnd = $null; affinityOr = $null; priorityFirst = $null; priorityLast = $null; loadSec = 0.0; loadBytes = [int64]0; loadJoined = $null; pinned = !!$h }
-                    try { $r.affinityFirst = [int64]$p.ProcessorAffinity; $r.affinityLast = $r.affinityFirst; $r.affinityAnd = $r.affinityFirst; $r.affinityOr = $r.affinityFirst; $r.priorityFirst = [string]$p.PriorityClass; $r.priorityLast = $r.priorityFirst } catch { $errs.Add("app-read: $($_.Exception.Message)") }
+                    try { $r.affinityFirst = $r.affinityLast = $r.affinityAnd = $r.affinityOr = [int64]$p.ProcessorAffinity; $r.priorityFirst = [string]$p.PriorityClass; $r.priorityLast = $r.priorityFirst } catch { $errs.Add("app-read: $($_.Exception.Message)") }
                     $live[$k] = @{ p = $p; r = $r }
                     if ($pst -lt $lu) { $others.Add($r) }
                     else {
@@ -6868,15 +6869,19 @@ if ($corePartitionEmit) {
     $cpTk0 = $null; $cpPe = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($cpHelperSource, [ref]$cpTk0, [ref]$cpPe)
     if (@($cpPe).Count -gt 0) { throw "CORE_PARTITION_HELPER_UNPARSED the helper source has $(@($cpPe).Count) parse error(s)" }
+    # PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r3 (room for the per-poll affinity folds): the one space after each ';', ',', '{' or '@{', before each
+    # '}' and on each side of a '|' token is dropped the same way and under the same token check. Tokens are top-level only, so a string's text
+    # is never touched.
+    $cpSqueeze = @{ Equals = 'both'; Semi = 'after'; Comma = 'after'; LCurly = 'after'; AtCurly = 'after'; RCurly = 'before'; Pipe = 'both' }
     $cpSb = [Text.StringBuilder]::new($cpHelperSource)
-    foreach ($cpEq in @($cpTk0 | Where-Object { $_.Kind -eq [System.Management.Automation.Language.TokenKind]::Equals } | Sort-Object { $_.Extent.StartOffset } -Descending)) {
-        $cpAt = $cpEq.Extent.StartOffset
-        if ($cpAt + 1 -lt $cpSb.Length -and $cpSb[$cpAt + 1] -eq ' ') { [void]$cpSb.Remove($cpAt + 1, 1) }
-        if ($cpAt -gt 0 -and $cpSb[$cpAt - 1] -eq ' ') { [void]$cpSb.Remove($cpAt - 1, 1) }
+    foreach ($cpEq in @($cpTk0 | Where-Object { $cpSqueeze.ContainsKey([string]$_.Kind) } | Sort-Object { $_.Extent.StartOffset } -Descending)) {
+        $cpAt = $cpEq.Extent.StartOffset; $cpEnd = $cpEq.Extent.EndOffset; $cpSide = $cpSqueeze[[string]$cpEq.Kind]
+        if ($cpSide -ne 'before' -and $cpEnd -lt $cpSb.Length -and $cpSb[$cpEnd] -eq ' ') { [void]$cpSb.Remove($cpEnd, 1) }
+        if ($cpSide -ne 'after' -and $cpAt -gt 0 -and $cpSb[$cpAt - 1] -eq ' ') { [void]$cpSb.Remove($cpAt - 1, 1) }
     }
     $cpTk1 = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($cpSb.ToString(), [ref]$cpTk1, [ref]$cpPe)
-    if (@($cpPe).Count -gt 0 -or ((@($cpTk0 | ForEach-Object { "$($_.Kind) $($_.Text)" }) -join "`n") -cne (@($cpTk1 | ForEach-Object { "$($_.Kind) $($_.Text)" }) -join "`n"))) { throw 'CORE_PARTITION_HELPER_SQUEEZE_CHANGED_TOKENS dropping the spaces around an assignment changed how the helper tokenizes' }
+    if (@($cpPe).Count -gt 0 -or ((@($cpTk0 | ForEach-Object { "$($_.Kind) $($_.Text)" }) -join "`n") -cne (@($cpTk1 | ForEach-Object { "$($_.Kind) $($_.Text)" }) -join "`n"))) { throw 'CORE_PARTITION_HELPER_SQUEEZE_CHANGED_TOKENS dropping the spaces around an assignment, a separator, a brace or a pipe changed how the helper tokenizes' }
     $cpHelperSource = $cpSb.ToString()
     $cpHelperEncoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cpHelperSource))
     # The limit: CreateProcess takes 32767 command-line chars; the pwsh path and switches before the encoded command are about 120 (sol r6 CP-06's

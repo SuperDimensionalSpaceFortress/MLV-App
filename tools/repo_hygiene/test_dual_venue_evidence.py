@@ -10054,8 +10054,10 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
         ProcessorAffinity 0xFFFF, say) ran P-core only and is no unrestricted control. Each unpinned arm must gate the app's observed mask on all 32 CPUs."""
         def passes(criteria: list, summary: dict) -> bool:
             return all(c["op"] == "eq" and summary.get(c["metric"]) == c["value"] for c in criteria)
-        good = {"lookAssistForced": True, "lookFlavorReported": "cinematic", "corePartitionTopologyOk": True, "appAffinityObserved": self.ALL}
-        unpinned = [rel for rel in HYBRID_UM_LEGS if "-unpinned-" in rel]
+        # r3: a good run also carries the r2 topology scalars every arm now gates (adversary 3de0b9ef A3/A4)
+        good = {"lookAssistForced": True, "lookFlavorReported": "cinematic", "corePartitionTopologyOk": True, "appAffinityObserved": self.ALL,
+                **{g["metric"]: g["value"] for g in self.TOPOLOGY_GATES}}
+        unpinned =[rel for rel in HYBRID_UM_LEGS if "-unpinned-" in rel]
         self.assertEqual(len(unpinned), 3)
         for rel in unpinned:
             spec = json.loads((DV / rel).read_text(encoding="utf-8"))

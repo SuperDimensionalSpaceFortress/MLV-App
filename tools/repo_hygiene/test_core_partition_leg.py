@@ -95,7 +95,8 @@ EOL_FIELDS = {
 }
 SCALAR_NAMES = ["corePartitionTelemetry", "corePartitionTopologyOk", "appAffinityObserved", "benchAffinityRequested", "benchAffinityApplied", "partitionLoadMask",
                 "partitionLoadThreads", "partitionLoadApplied", "partitionLoadGBps", "pkgWattsMean", "pkgWattsMax", "pkgTempCMean", "pkgTempCMax", "pkgThrottledRows",
-                "pkgTempCAtStart", "pcoreMHzMean", "ecoreMHzMean", "pcoreParkedSampleFraction", "playbackWorkerThreads", "corePartitionNullReasons"]
+                "pkgTempCAtStart", "pcoreMHzMean", "ecoreMHzMean", "pcoreParkedSampleFraction", "playbackWorkerThreads",
+                "helperAffinityApplied", "corePartitionPMask", "corePartitionEMask", "corePartitionLogicalCpus", "corePartitionNullReasons"]
 REGION = re.compile(r"(?ms)^[ \t]*" + re.escape(OPEN) + r"\n.*?^[ \t]*" + re.escape(CLOSE) + r"\n")
 
 
@@ -673,7 +674,8 @@ Write-CorePartitionNewFile $fresh 'ok'
 # writes pass-N.polled (the count of processes it still tracks after its polls and enumeration) and waits, bounded at 60 s and named on timeout, for
 # pass-N.go, so a driver decides what happens between a pass's polls and its stop check instead of racing the host's scheduler for it.
 # CORE-PARTITION-HELPER-PID-REUSE-1: the encoded helper carries no space around an assignment '=' (the generator drops them to make room)
-COVERAGE_HOLD_ANCHOR = "\nif (Test-Path -LiteralPath $stop) { $rec.endedBy='stop-file'; break }\n"
+# r3: the generator now also drops the space after ';' and '{' and before '}' (token-checked), so the anchor is the squeezed text
+COVERAGE_HOLD_ANCHOR = "\nif (Test-Path -LiteralPath $stop) {$rec.endedBy='stop-file';break}\n"
 COVERAGE_HOLD_HOOK = r"""
 $cpPass++; $cpHold = [string]$env:CP_HOLD_DIR; $cpHw = [Diagnostics.Stopwatch]::StartNew()
 [IO.File]::WriteAllText("$cpHold\pass-$cpPass.polled", [string]$live.Count)
@@ -991,7 +993,7 @@ class CorePartitionGeneratorTests(unittest.TestCase):
                 measured = text.index("Publish-AttrCudaText -Path $corePartitionMeasuredFile")
                 self.assertLess(measured, text.index("Publish-AttrCudaText -Path $corePartitionStopFile"), "the measured pid must reach the helper before it stops")
                 # r8 A1: and the job's own wall/monotonic clock gap; r3 (adversary f5182886 A1): and the runner's monotonic launch..end
-                self.assertIn("$corePartitionHelperWhy $corePartitionHelperNotReady $corePartitionMeasuredPid $corePartitionPublishWhy $corePartitionMeasuredStartTicks $corePartitionMeasuredEndTicks $corePartitionJobClockSkewMs $corePartitionMeasuredExitTicks $corePartitionMeasuredRunnerElapsedMonoMs\n", text)
+                self.assertIn("$corePartitionHelperWhy $corePartitionHelperNotReady $corePartitionMeasuredPid $corePartitionPublishWhy $corePartitionMeasuredStartTicks $corePartitionMeasuredEndTicks $corePartitionJobClockSkewMs $corePartitionMeasuredExitTicks $corePartitionMeasuredRunnerElapsedMonoMs $CorePartitionHelperAffinity\n", text)
                 self.assertIn("ConvertTo-CorePartitionUtcTicks $cpRunnerProcess.startedAtUtc", text)
                 for fn in ("function Test-CorePartitionMeasuredApp", "function Get-CorePartitionFeedHandleInfo", "function ConvertTo-CorePartitionUtcTicks", "function Get-CorePartitionClockSkewMs",
                            "function Test-CorePartitionReadyMarker", "function Get-CorePartitionReadyToken", "function Get-CorePartitionMonoMs"):
@@ -1329,7 +1331,9 @@ class CorePartitionGeneratorTests(unittest.TestCase):
             self.assertIsNotNone(m, f.name)
             src = base64.b64decode(m.group(1)).decode("utf-16-le")
             for name in ("function Get-CorePartitionTopology", "function Test-CorePartitionMaskClass", "function Format-CorePartitionMask", "MlvCorePartitionLoad",
-                         "ReadCategory()", "'Parking Status'", "MLV_CP_DEADLINE_MS", "$cw.ElapsedMilliseconds -ge $deadline"):
+                         "ReadCategory()", "'Parking Status'", "MLV_CP_DEADLINE_MS", "$cw.ElapsedMilliseconds -ge $deadline",
+                         # r3 (adversary 3de0b9ef A1, A3): the per-poll folds of the app's and the helper's own mask reach the encoded helper
+                         "$q.r.affinityAnd=$q.r.affinityAnd -band $v", "$rec.helperAffinityAnd=$rec.helperAffinityAnd -band $v", "logical=$n"):
                 self.assertIn(name, src, f.name)
             self.assertLess(len(m.group(1)), 32000)
             h = self.tmp / (f.stem + ".helper.ps1")
@@ -2018,7 +2022,7 @@ foreach ($c in $cases) {
         errors = @($corePartitionErrors)
         # core-partition.json carries no refused record, and the summary scalars were computed (the summary line's input)
         publishedHelper = $(if ($null -ne $global:cpSaved) { $null -ne $global:cpSaved.helper } else { 'not-published' })
-        scalars = ($null -ne $s -and @($s.Keys).Count -eq 20)
+        scalars = ($null -ne $s -and @($s.Keys).Count -eq 24)
         status = $(if ($null -ne $global:cpStatus) { [ordered]@{ why = $global:cpStatus.why; stage = $global:cpStatus.stage; staleRecordOnDisk = $global:cpStatus.staleRecordOnDisk; errors = @($global:cpStatus.errors) } })
     }
   } catch { $out[$c.name] = [ordered]@{ threw = [string]$_.Exception.Message } }
@@ -5718,6 +5722,8 @@ $helperCases = [ordered]@{
     helperDriftedAndBack = '"helperAffinityObserved":786432,"helperAffinityAnd":0,"helperAffinityOr":851967'
     helperEndedOnP = '"helperAffinityObserved":65535,"helperAffinityAnd":786432,"helperAffinityOr":786432'
     helperNoHistory = '"helperAffinityObserved":786432'
+    # r3: the helper's record starts the fold at And = -1 / Or = 0, so a record whose measured window saw no poll keeps that pair
+    helperNoPoll = '"helperAffinityObserved":786432,"helperAffinityAnd":-1,"helperAffinityOr":0'
 }
 foreach ($k in $helperCases.Keys) { $r[$k] = (S (Rec $steady $helperCases[$k]) $p).helperAffinityApplied }
 $r.helperUnrequested = (S (Rec $steady) $p 0).helperAffinityApplied
@@ -5768,6 +5774,7 @@ class HybridPCoreJobScalarTests(unittest.TestCase):
         self.assertIs(r["helperDriftedAndBack"], False, "the helper drifted onto the P CPUs and back")
         self.assertIs(r["helperEndedOnP"], False)
         self.assertIs(r["helperNoHistory"], False, "no measured-window history proves nothing")
+        self.assertIs(r["helperNoPoll"], False, "the fold's starting pair (no poll in the measured window) proves nothing")
         self.assertIs(r["helperUnrequested"], False)
 
     def test_a4_the_classified_topology_is_published(self) -> None:
