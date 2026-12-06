@@ -11241,7 +11241,7 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
             f"  while (-not (Test-Path -LiteralPath '{psq(ready_file)}') -and $w.ElapsedMilliseconds -lt 60000) {{ Start-Sleep -Milliseconds 20 }}\n"
             f"  $global:gateSaw.Add($(if (Test-Path -LiteralPath '{psq(ready_file)}') {{ 'orphan-ready-before-assignment' }} else {{ 'orphan-not-ready' }})); $true\n"
             "}\n"
-            "[MlvVenueBoundedJob]::Gate = [Func[bool]]$gate\n"
+            "[MlvVenueBoundedJob2]::Gate = [Func[bool]]$gate\n"
             "[void](& $m { Initialize-VenueBoundedJobType })\n"
             "$dvr = & $m { if ($null -ne (Get-Variable -Name VenueDvRunner -Scope Script -ErrorAction SilentlyContinue)) { $script:VenueDvRunner } }\n"
             "if ($null -ne $dvr) { & $dvr { param($g) $script:DvStartGate = $g } $gate }\n"
@@ -11272,14 +11272,16 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
             "$ErrorActionPreference = 'Stop'\n"
             f"$m = Import-Module '{psq(MODULE)}' -Force -DisableNameChecking -PassThru\n"
             "$src = & $m { $script:VenueBoundedJobSource }\n"
-            "$anchor = 'public static long Active(IntPtr job) {'\n"
+            "$anchor = 'public static long Active(IntPtr job, Func<bool> spent) {'\n"
             "if (-not $src.Contains($anchor)) { throw 'SEAM_ANCHOR_MISSING: the job type no longer has the Active() this seam hooks' }\n"
-            "Add-Type -TypeDefinition $src.Replace($anchor, 'public static Func<long> Hook; ' + $anchor + ' if (Hook != null) { return Hook(); }')\n"
+            # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r14 (adversary pass 21 A1 sibling): the hook answers only a query the call's own spent check admits (the 100 ms dispatch margin), so the
+            # seam no longer skips the check the production Active() reads right before QueryInformationJobObject
+            "Add-Type -TypeDefinition $src.Replace($anchor, 'public static Func<long> Hook; ' + $anchor + ' if (Hook != null) { if (spent == null || spent()) { return -2; } return Hook(); }')\n"
             "$global:sw = [Diagnostics.Stopwatch]::StartNew(); $global:offset = 0.0; $global:pin = $false\n"
             f"$global:counts = @({counts}); $global:queries = [Collections.Generic.List[double]]::new()\n"
             # the first clock read after the first query reads exactly after_first_query_ms (pinned at the read, so no harness overhead moves it); later reads run on from there
             f"$clock = {{ $now = $global:sw.Elapsed.TotalMilliseconds; if ($global:pin) {{ $global:offset = {after_first_query_ms} - $now; $global:pin = $false }}; $now + $global:offset }}\n"
-            "[MlvVenueBoundedJob]::Hook = [Func[long]]{\n"
+            "[MlvVenueBoundedJob2]::Hook = [Func[long]]{\n"
             "  $global:queries.Add($global:sw.Elapsed.TotalMilliseconds + $global:offset)\n"
             "  if ($global:queries.Count -eq 1) { $global:pin = $true }\n"
             "  [long]$global:counts[[Math]::Min($global:queries.Count, $global:counts.Count) - 1]\n"
@@ -11293,10 +11295,12 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
     def test_r3_adversary_a1_no_job_query_is_made_past_the_cleanup_bound(self) -> None:
         # the json's input: -CleanupWaitMs 100 and a job that still reads Active=1 when the cleanup clock reads 99.5 ms (here 99.9: the 1 ms sleep then lands past the bound on any
         # timer). 2670eaa9 slept Max(1, Floor(0.1)) = 1 ms and queried the job again past the bound; here the clock is read before every query and the wait ends with less than 1 ms left.
-        got = self.job_wait("99.9", "1", 100)
+        # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r14 (adversary pass 21 A1 sibling): the hook now honours the 100 ms dispatch margin, so a 100 ms bound admits no query at all; a 300 ms bound
+        # admits the first query and the clock is then pinned 0.1 ms short of it
+        got = self.job_wait("299.9", "1", 300)
         self.assertIs(got["confirmed"], False, got)
         self.assertGreaterEqual(len(got["queries"]), 1, f"the hooked job was never queried: {got}")
-        late = [q for q in got["queries"] if q > 100.0]
+        late = [q for q in got["queries"] if q > 300.0]
         self.assertEqual(late, [], f"a job query was made past the 100 ms cleanup bound (adversary A1 on 2670eaa9): {got}")
 
     def test_r3_a_job_that_empties_inside_the_bound_is_still_confirmed(self) -> None:

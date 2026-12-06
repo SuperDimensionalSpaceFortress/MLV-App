@@ -4542,10 +4542,20 @@ UNRESOLVED_EXECUTED_SITES = {
         (". ([scriptblock]::Create((Get-VenueProcessTreeHelperSource)))",
          "EXPORT-KILL-DESCENDANT-CONFIRM-1 r1 (adversary A4 on 2223cc4d): at the module's top level, once when VenueChain.psm1 loads (r7b, adversary A2 "
          "on 1413e30f and sol r6d B2: it used to run inside Invoke-VenueBoundedProcess, after the child timed out, inside the cleanup allowance). "
-         "Get-VenueProcessTreeHelperSource is this module's own function; it returns the verbatim text of two functions, Get-AttrCudaProcessTreeSnapshot "
-         "and Wait-AttrCudaProcessTreeGone, extracted by a regex from the tracked tools/profiling/bachelor/AttrCudaArtifacts.psm1 "
+         "Get-VenueProcessTreeHelperSource is this module's own function; it returns the verbatim text of six functions, Get-AttrCudaProcessTreeSnapshot, "
+         "Wait-AttrCudaProcessTreeGone and (EXPORT-KILL-BASELINE-HANDLE-PIN-1) Initialize-AttrCudaProcessPinNative, Open-AttrCudaProcessBaselinePins, "
+         "Close-AttrCudaProcessBaselinePins and Test-AttrCudaBaselinePin, extracted by a regex from the tracked tools/profiling/bachelor/AttrCudaArtifacts.psm1 "
          "($script:VenueProcessTreeModulePath, a literal Join-Path under $PSScriptRoot), which the census scans in its own file. Dot-sourcing them only "
-         "defines the two readers (one Win32_Process scan each, Get-CimInstance); nothing here launches a process"),
+         "defines them: two readers (one Win32_Process scan each, Get-CimInstance), a type compile and three pin helpers that open, probe and close "
+         "process handles (OpenProcess / GetProcessTimes / WaitForSingleObject / CloseHandle); nothing here launches a process"),
+        ("[void]$ps.AddScript([string]${function:Initialize-AttrCudaProcessPinNative})",
+         "EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4 (adversary A1 on b910eede): Start-VenuePinNativeCompile runs the text of Initialize-AttrCudaProcessPinNative "
+         "on a background runspace of this process. That function is defined in this module only by the dot-source row above (verbatim text extracted from "
+         "the tracked tools/profiling/bachelor/AttrCudaArtifacts.psm1, which the census scans in its own file); its body is one Add-Type of the "
+         "AttrCudaWin32.ProcessPinNative6 type from single-quoted C# lines (OpenProcess / GetProcessTimes / WaitForSingleObject / CloseHandle / "
+         "GetTokenInformation / LookupPrivilegeNameW / OpenProcessToken / ConvertSidToStringSidW / LocalFree / CreateWellKnownSid / "
+         "CheckTokenMembership only). It compiles a type; nothing here launches a process. r8 (adversary A3 on e3b0392f): a bounded "
+         "call's -InTime is read after this AddScript and before BeginInvoke; out of time, the runspace is disposed undispatched"),
         ("[void]$ps.AddScript($script:VenueBoundedJobCompileScript)",
          "VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r1 fix 1 (adversary A2 on 5feffadf; classified r2, adversary A1 on c901ad63): Start-VenueBoundedJobCompile "
          "runs $script:VenueBoundedJobCompileScript, the single-quoted literal assigned once at top level beside it (its only writer), on a background "
