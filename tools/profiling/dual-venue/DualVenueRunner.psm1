@@ -2881,6 +2881,7 @@ function Get-DvLookAssistEvidence {
         $foundEnabledDiscarded = $false
         $foundEnabledDiscardedOff = $false
         $foundIndex = -1
+        $foundRawEnabledMentionsOff = -1
         $lastMentionIndex = -1
         # VENUE-NATIVE-LEG-LOOKLEG-LABEL-1 r2 (Dot bd11a92): every flavor token of every visual_state record, so duplicate records that disagree can be told from one that is repeated
         $flavorsSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -2951,6 +2952,10 @@ function Get-DvLookAssistEvidence {
                     if ($firstParen -ge 0 -and @(Get-DvLookKeyTokens -Body (Remove-DvKeyPathSegments -Text $rawLines[$li].Substring($firstParen) -Key 'look_assist_enabled') -Key 'look_assist_enabled').Count -gt 0) {
                         $foundEnabledDiscardedOff = $true
                     }
+                    # r9 (adversary pass 19 A1 on f977473e, its input: `... look_assist_enabled=0 look_assist_diagnostics_valid=0
+                    # gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_flavor=none`, no Qt suffix): every bounded mention of
+                    # look_assist_enabled in the WHOLE raw line (prefix, body, cut text and location; path tokens aside), for the OFF arm's tail rule below
+                    $foundRawEnabledMentionsOff = @(Get-DvLookKeyTokens -Body (Remove-DvKeyPathSegments -Text $rawLines[$li] -Key 'look_assist_enabled') -Key 'look_assist_enabled').Count
                 }
             }
         }
@@ -2961,7 +2966,10 @@ function Get-DvLookAssistEvidence {
             $offWhy = $null
             if ($null -eq $found) { $offWhy = 'the run log has no gui_smoke.visual_state line, so nothing shows the app ran with Look Assist off' }
             elseif ($lastMentionIndex -ne $foundIndex) { $offWhy = 'the last line that mentions gui_smoke.visual_state is not a readable record of it, so an earlier record cannot show Look Assist was off' }
-            elseif ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $offWhy = "the app's last gui_smoke.visual_state line lost its tail to an unreadable location, so whether Look Assist was off is unreadable" }
+            # r9 (adversary pass 19 A1): an unreadable tail refuses OFF only when the raw line names look_assist_enabled other than once. A tail can hide
+            # a second value only by NAMING the key, and every mention in the raw line is counted, so a lone mention -- read below only as the record's
+            # first field, saying 0 -- is the one value the line holds, whatever the tail (no suffix after an unquoted ' (', no line number, `()`)
+            elseif ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal) -and $foundRawEnabledMentionsOff -ne 1) { $offWhy = "the app's last gui_smoke.visual_state line lost its tail to an unreadable location, so whether Look Assist was off is unreadable" }
             elseif ($foundEnabledDiscardedOff) { $offWhy = "the app's last gui_smoke.visual_state line names look_assist_enabled in the text cut at its location, so whether Look Assist was off is unreadable" }
             else {
                 # r6 (adversary pass 14 A1 on 4864181c, its input: `[INFO look_assist_enabled=0 ] interaction_trace event=gui_smoke.visual_state

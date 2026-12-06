@@ -760,30 +760,6 @@ function Test-GuiSmokePathMention {
     return $false
 }
 
-function Get-GuiSmokeLocationCut {
-    <#
-    .SYNOPSIS
-    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r5 (adversary pass 11 A2 on a75d5144): where the Qt location suffix (` (<file>:<line>)`, written last by
-    CrashForensics::writeLogLine) starts in -Line, by the Get-DvLogRecordBody rule (DualVenueRunner.psm1): the FIRST ' (' outside every quoted span
-    (-States from Get-GuiSmokeQuoteStates). Returns [pscustomobject]@{ open; readable }: open is the index of that ' ' (-1 when there is none: the
-    whole line is the body); readable is true only when the line then ends with `:<ASCII digits>)` and a non-empty path sits between the '(' and the
-    ':'. An unreadable tail may have cut anything, so the caller refuses it. Ordinal; chars by code.
-    #>
-    param([AllowEmptyString()][string]$Line, [int[]]$States)
-    # r5 pass 12 A3: a caller that passes no (or a mismatched) -States gets the scan computed here, never a null index
-    if ($null -eq $States -or $States.Count -ne $Line.Length + 1) { $States = [int[]]@(Get-GuiSmokeQuoteStates -Text $Line) }
-    $open = -1
-    for ($k = 0; $k + 1 -lt $Line.Length; $k++) {
-        if ([int]$Line[$k] -eq 32 -and [int]$Line[$k + 1] -eq 40 -and $States[$k] -eq 0) { $open = $k; break }
-    }
-    if ($open -lt 0) { return [pscustomobject]@{ open = -1; readable = $true } }
-    $last = $Line.Length - 1
-    $colon = $last - 1
-    while ($colon -gt $open + 1 -and [int]$Line[$colon] -ge 48 -and [int]$Line[$colon] -le 57) { $colon-- }
-    $readable = ([int]$Line[$last] -eq 41) -and ($colon -lt $last - 1) -and ([int]$Line[$colon] -eq 58) -and ($colon -gt $open + 2)
-    [pscustomobject]@{ open = $open; readable = $readable }
-}
-
 function Test-GuiSmokeLookPrefix {
     <#
     .SYNOPSIS
@@ -867,7 +843,7 @@ function Test-GuiSmokeLookAssistOff {
     # r5 (adversary pass 11 A2 on a75d5144, its input: `interaction_trace event=gui_smoke.visual_state look_assist_flavor=none (C:/build/my
     # look_assist_enabled=0 files/MainWindow.cpp:1)`): the gate judged the RAW line, so a key=value in the Qt location supplied the only
     # look_assist_enabled and the parser read it as 0. The record is now judged with its location cut off by the Get-DvLogRecordBody rule
-    # (Get-GuiSmokeLocationCut): an unreadable tail refuses, and any counted mention or look-spelled field key in the cut text refuses OFF (INV-1, as
+    # (r9: from the line's first ' ('; its unreadable-tail refusal is gone, see r9 below): any counted mention or look-spelled field key in the cut text refuses OFF (INV-1, as
     # the DVE arm's discarded-text rule); the parser reads the BODY only. A line whose only gui_smoke.visual_state marker sits in the cut text (the
     # runner selects the line by a substring match) is no visual_state record.
     # r5 pass 12 A1 (its input: `... diagnostic=' (C:/build/' look_assist_enabled=0 /MainWindow.cpp:1)`): a body quote closed inside the path hid
@@ -875,13 +851,14 @@ function Test-GuiSmokeLookAssistOff {
     # EARLIEST ' (' of the line, quoted or not ($first): a mention or key at or after it refuses, and the parser reads only the text before it.
     # r5 pass 12 A2 (its input: `other_record look_assist_enabled=0 (C:/GUI_SMOKE.VISUAL_STATE/x.cpp:1)`): a marker only in the location; refused by
     # the record-start rule at the top (pass 13 A2), which needs the visual_state event at the record start, before any ' ('
+    # r9 (adversary pass 19 A1 + A2 on f977473e, inputs: `... look_assist_enabled=0 ... reject_reason=transform (upside down) enabled
+    # look_assist_flavor=none` with no Qt suffix, and the old writer's `... look_assist_flavor=none (C:/build 1441/MainWindow.cpp:%2)`): an unquoted ' (' whose
+    # tail is no `:<digits>)` no longer refuses on its own. That rule (Get-GuiSmokeLocationCut, now gone) guarded nothing the counts above miss: they run
+    # over the WHOLE line, so a tail can hide a second value only by naming the key, which counts; and the parser reads only the text before the first
+    # ' ('. It refused honest records (A1), and the old writer's `:%2)` ending, which the venue reader reads (A2)
     $first = $Line.IndexOf(' (', [StringComparison]::Ordinal)
-    $cut = Get-GuiSmokeLocationCut -Line $Line -States $states
     $body = $Line
     if ($first -ge 0) {
-        if ($cut.open -ge 0 -and -not $cut.readable) {
-            return [pscustomobject]@{ off = $false; reason = "the line holds an unquoted ' (' with no readable Qt location tail (:<line>)), so the location may have cut look_assist_enabled" }
-        }
         if (@($mentions | Where-Object { $_ -ge $first }).Count -gt 0 -or @($fieldKeys | Where-Object { [int]$_.start -ge $first }).Count -gt 0) {
             return [pscustomobject]@{ off = $false; reason = "the line names look_assist_enabled in the text cut at its location (at or after its first ' (', quoted or not), so whether Look Assist was off is unreadable" }
         }

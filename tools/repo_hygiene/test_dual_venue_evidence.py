@@ -6640,6 +6640,18 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (off, self.log("xlook_assist_enabled=0 look_assist_enabled=1"), "NOT_HONOURED", "first field"),
             (off, self.log("xlook_assist_enabled=1"), "NOT_HONOURED", "carries no look_assist_enabled"),
             (off, self.log("look_assist_enabled=0 \u00e9look_assist_enabled=1"), "NOT_HONOURED", "more than once"),
+            # r9 (adversary pass 19 A1 on f977473e, its input verbatim): no Qt suffix, so the unquoted reject reason's ' (' opens an unreadable tail. The
+            # whole raw line names look_assist_enabled once, as the first field saying 0, so the tail can hide no second value: HONOURED. A second
+            # mention in that tail, or in the legacy `:%2)` location (A2's shape), still refuses
+            (off, "[2026-12-03T00:00:00.001Z] [INFO] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_diagnostics_valid=0 "
+                  "gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_flavor=none", "HONOURED", None),
+            (off, "[2026-12-03T00:00:00.001Z] [INFO] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none "
+                  "(C:/build 1441/MainWindow.cpp:%2)", "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 reason=transform (upside down) enabled look_assist_enabled=1"), "NOT_HONOURED", "LOOK_ASSIST_OFF_UNOBSERVED"),
+            (off, self.log("look_assist_enabled=0 x=1 (C:/b/MainWindow.cpp) LOO\u212a_ASSIST_ENABLED=1"), "NOT_HONOURED", "LOOK_ASSIST_OFF_UNOBSERVED"),
+            (off, self.log("look_assist_enabled=0 (C:/build 1441/look_assist_enabled=1/MainWindow.cpp:%2)"), "NOT_HONOURED", "text cut at its location"),
+            # ...and the ON arm keeps its own tail rule (r24; not this card): the same A1 line is unreadable to it
+            (on, self.log("look_assist_enabled=1 gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_flavor=classic"), "NOT_HONOURED", "unreadable location"),
             # the ON arm's discarded-text rule is NOT this card (card=owed): it still refuses the path-segment location, pinned as it was
             (on, self.log("look_assist_enabled=1 look_assist_flavor=classic (C:/build/look_assist_enabled/MainWindow.cpp:10716)"), "NOT_HONOURED", "text cut at its location"),
         ]
@@ -6800,10 +6812,19 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (rec + "x=1 (C:/b/my look_assist_enabled=0 d/x.cpp:1)", False, "text cut at its location"),
             (rec + "reason=transform (upside down) look_assist_enabled=0 (C:/b/x.cpp:1)", False, "text cut at its location"),
             (rec + "x=1 (C:/b/my loo\u212a_assist_enabled=0 d/x.cpp:1)", False, "text cut at its location"),
-            # ...a ' (' whose tail is no readable location refuses (it may have cut anything), a quoted ' (' cuts nothing, a path token stays path text
-            (rec + "look_assist_enabled=0 (C:/b/x.cpp)", False, "location"),
-            (rec + "look_assist_enabled=0 reason=transform (upside down) enabled", False, "location"),
-            (rec + "look_assist_enabled=0 ()", False, "location"),
+            # r9 (adversary pass 19 A1 + A2 on f977473e, their inputs verbatim): a ' (' whose tail is no `:<digits>)` -- no Qt suffix after the unquoted
+            # reject reason, the old writer's `:%2)`, no line number, `()` -- no longer refuses on its own: every mention in the whole line is counted, so a
+            # lone first field that says 0 is the one value the line holds. A quoted ' (' cuts nothing, a path token stays path text
+            ("[2026-12-03T00:00:00.001Z] [INFO] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_diagnostics_valid=0 "
+             "gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_flavor=none", True, ""),
+            ("[2026-12-03T00:00:00.001Z] [INFO] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none "
+             "(C:/build 1441/MainWindow.cpp:%2)", True, ""),
+            (rec + "look_assist_enabled=0 (C:/b/x.cpp)", True, ""),
+            (rec + "look_assist_enabled=0 reason=transform (upside down) enabled", True, ""),
+            (rec + "look_assist_enabled=0 ()", True, ""),
+            # ...while a second mention anywhere in such a tail still refuses
+            (rec + "look_assist_enabled=0 reason=transform (upside down) enabled look_assist_enabled=1", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 (C:/build 1441/look_assist_enabled=1/MainWindow.cpp:%2)", False, "named 2 times"),
             (rec + "look_assist_enabled=0 note=\"a (b\"", True, ""),
             (rec + "look_assist_enabled=0 reason=transform (upside down) (C:/b/look_assist_enabled/x.cpp:1)", True, ""),
             # ...and a line whose only gui_smoke.visual_state marker sits in its location is no visual_state record (run-release-gui-smoke.ps1 selects
@@ -6839,12 +6860,6 @@ class LookAssistEvidenceTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         out = json.loads(proc.stdout)
         self.assertEqual(len(out), 2 * len(cases))
-        # r5 pass 12 A3 (its input): Get-GuiSmokeLocationCut called without -States computes the quote scan itself instead of indexing null
-        cut_script = (f". '{ROOT / 'tools' / 'profiling' / 'gui-smoke-length-gate.ps1'}'\n$ErrorActionPreference = 'Stop'\n"
-                      "@((Get-GuiSmokeLocationCut -Line ' (x:1)'), (Get-GuiSmokeLocationCut -Line \"a=' (x' (C:/b:1)\")) | ConvertTo-Json -Compress -AsArray")
-        cut_proc = run_pwsh(["-Command", cut_script], {})
-        self.assertEqual(cut_proc.returncode, 0, cut_proc.stdout + cut_proc.stderr)
-        self.assertEqual(json.loads(cut_proc.stdout), [{"open": 0, "readable": True}, {"open": 7, "readable": True}])
         for k, v in enumerate(out):
             line, off, needle = cases[k % len(cases)]
             with self.subTest(line=line, culture=("invariant", "tr-TR")[k // len(cases)]):
@@ -6940,6 +6955,69 @@ class LookAssistEvidenceTests(unittest.TestCase):
                 self.assertEqual(dve[k]["verdict"], "HONOURED" if want else "NOT_HONOURED", dve[k]["reason"])
         self.assertGreater(sum(want for _, want in lines), 10, "too few generated lines read off: the completeness side proved nothing")
         self.assertGreater(sum(not want and line.startswith("[") and key + "=0 look_assist_flavor" in line for line, want in lines), 10)
+
+    def test_both_off_readers_read_a_lone_first_field_off_whatever_the_location_tail(self) -> None:
+        """r9 (adversary pass 19 A1 + A2 on f977473e, generated inputs against an exact oracle). A1: a record with NO Qt suffix whose unquoted reject reason
+        `transform (upside down) enabled` opens a ' (' was refused OFF as an unreadable location, though nothing in the line could say look_assist_enabled=1.
+        A2: the gui gate refused the old writer's `:%2)` tail, which the venue reader reads. The oracle: OFF is shown iff the WHOLE raw line names
+        look_assist_enabled exactly once (the whole name, any case, U+212A folded, a path token aside), and that is the first field, saying 0. Whatever
+        the tail is (none, `:<digits>)`, `:%2)`, no line number, text after the `)`, `()`), both readers in both cultures must agree with it. The
+        generator puts the second mention before, inside and after every kind of ' (' so the refusal side is tested as hard as the completeness side."""
+        key = "look_assist_enabled"
+
+        def counted(text: str) -> int:
+            n = 0
+            for m in re.finditer(r"(?i)(?<![A-Za-z0-9_])look_assist_enabled(?![A-Za-z0-9_])", text):
+                token = re.search(r"\S*\Z", text[:m.start()]).group(0)
+                nxt = text[m.end():m.end() + 1]
+                path = "/" in token or "\\" in token or nxt in ("/", "\\")
+                if nxt in ("", "=", ")", "\x1a") or not path:
+                    n += 1
+            return n
+
+        rng = random.Random(20261206)
+        middles = ["look_assist_diagnostics_valid=0", "gpu_preview_processing_reject_reason=transform (upside down) enabled", "look_assist_flavor=none",
+                   "x=1", "(y)", "()", "a=(b", "c=d)"]
+        seconds = [key + "=1", key.upper() + "=1", "loo\u212a_assist_enabled=1", key, "(C:/b/" + key + "=1/M.cpp:1)", "p=C:/b/" + key + "/y"]
+        tails = ["", " (C:/build/MainWindow.cpp:10011)", " (C:/build 1441/MainWindow.cpp:%2)", " (C:/b/MainWindow.cpp)", " (C:/b/M.cpp:12) x",
+                 " (:%2)", " (C:/b/M.cpp:%3)", " ()", " (C:/b/" + key + "/M.cpp:7)"]
+        states = []
+        for _ in range(160):
+            parts = [rng.choice(middles) for _ in range(rng.randint(0, 4))]
+            if rng.random() < 0.4:
+                parts.insert(rng.randint(0, len(parts)), rng.choice(seconds))
+            tail = rng.choice(tails)
+            if rng.random() < 0.15:
+                tail = tail[:-1] + " " + rng.choice(seconds) + tail[-1:] if tail.endswith(")") else tail + " " + rng.choice(seconds)
+            states.append(" ".join([key + "=0", *parts]) + tail)
+        # adversary pass 19 A1 and A2, their inputs verbatim (the record part after the event)
+        states += ["look_assist_enabled=0 look_assist_diagnostics_valid=0 gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_flavor=none",
+                   "look_assist_enabled=0 look_assist_flavor=none (C:/build 1441/MainWindow.cpp:%2)"]
+        want = [counted(s) == 1 for s in states]
+        self.assertTrue(want[-2] and want[-1])
+        rec = "[2026-12-03T00:00:00.001Z] [INFO] [0x1] interaction_trace event=gui_smoke.visual_state "
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "lines.json"
+            path.write_text(json.dumps([rec + s for s in states]), encoding="utf-8")
+            gate = ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1"
+            script = (f". '{gate}'\n"
+                      "$lines = Get-Content -Raw -LiteralPath $env:LA_OFF_LINES -Encoding utf8 | ConvertFrom-Json\n"
+                      "@(foreach ($culture in @('', 'tr-TR')) { [System.Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($culture)\n"
+                      "  $lines | ForEach-Object { [bool](Test-GuiSmokeLookAssistOff -Line ([string]$_)).off } }) | ConvertTo-Json -Compress -AsArray")
+            proc = run_pwsh(["-Command", script], {"LA_OFF_LINES": str(path)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        gui = json.loads(proc.stdout)
+        self.assertEqual(len(gui), 2 * len(states))
+        proc, dve = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [({"generatorArgs": {"disableLookAssist": True}}, rec + s + "\n") for s in states])
+        self.assertIsNotNone(dve, proc.stdout + proc.stderr)
+        for k, (s, w) in enumerate(zip(states, want, strict=True)):
+            with self.subTest(state=s):
+                self.assertIs(gui[k], w, "gui, invariant culture")
+                self.assertIs(gui[k + len(states)], w, "gui, tr-TR")
+                self.assertEqual(dve[k]["verdict"], "HONOURED" if w else "NOT_HONOURED", dve[k]["reason"])
+        unreadable = ("(upside down) enabled", ":%2)", ".cpp)", ") x", ":%3)", " ()")
+        self.assertGreater(sum(w and any(u in s for u in unreadable) for s, w in zip(states, want)), 10, "too few lone-field lines with a hard tail: A1/A2 untested")
+        self.assertGreater(sum(not w for w in want), 30, "too few second mentions: the refusal side proved nothing")
 
     def test_an_earlier_off_record_never_answers_for_a_later_record_a_generated_prefix_hides(self) -> None:
         """r6 (adversary pass 15 A1 on 45954bc4), generated inputs: a good OFF record, then a visual_state record that says 1 (or names nothing) behind a
