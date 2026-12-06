@@ -1192,8 +1192,8 @@ TEST(PlaybackBackendApply, ACreateThatReturnsAfterTheProbeDeadlineIsNeverUsedAcr
     int points = 0, lateUsed = 0, timelyRefused = 0, secondCreates = 0;
     std::string firstMiss;
     std::vector<long long> offsets;
-    for (long long us = -1000; us <= 0; us += 25) offsets.push_back(us);
-    for (const long long us : {250000LL, 500000LL, 1000000LL, 10000000LL}) offsets.push_back(us);
+    for (int k = 0; k <= 40; ++k) offsets.push_back(-1000LL + 25LL * k);   // -1000 .. 0
+    for (const long long margin : {250000LL, 500000LL, 1000000LL, 10000000LL}) offsets.push_back(margin);
     for (const long long offset : offsets)
     {
         Scope scope;
