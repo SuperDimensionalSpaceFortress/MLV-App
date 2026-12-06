@@ -2809,6 +2809,43 @@ function Get-DvLookKeyTokens {
     }
 }
 
+function Remove-DvKeyPathSegments {
+    <#
+    .SYNOPSIS
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r2 (adversary pass 4 A1, its input: `look_assist_enabled=0 look_assist_flavor=none
+    (C:/build/look_assist_enabled/MainWindow.cpp:10716)`): -Text with every mention of -Key that is a PATH SEGMENT removed -- preceded by '/' or '\' AND
+    followed by '/', '\' or '.'. No '=', ':', space or end follows such a mention, so it is no key=value for any reader and removing it never hides a
+    value; it only stops a source path reading as a second key. Ordinal, any case. Used by the OFF arm of Get-DvLookAssistEvidence only.
+    r3 (adversary pass 6 A1, its input: `(C:/build/look_assist_enabled-build/MainWindow.cpp:10716)`): the rule is the token, not the two neighbours. A
+    mention is PATH TEXT when a '/' or '\' sits earlier in its whitespace-delimited token or right after it, and what follows it is none of '=' (a
+    value: Convert-PlaybackLogLineToObject reads `[A-Za-z0-9_]+=` anywhere), U+001A (a masked '='), ')' or the end of the text. The mentions are the
+    ones Get-DvLookKeyTokens counts (bounded by non-name characters, $script:DvCi, so a U+212A Kelvin spelling is path text too); removing one bounded by
+    non-name characters on both sides can join no new key.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$')][string]$Key)
+    if ([string]::IsNullOrEmpty($Text)) { return [string]$Text }
+    $sb = [System.Text.StringBuilder]::new()
+    $from = 0
+    foreach ($m in [regex]::Matches($Text, ($script:DvLookKeyStart + $Key + '(?!(?-i:[A-Za-z0-9_]))'), $script:DvCi)) {
+        $at = $m.Index
+        $end = $at + $m.Length
+        $next = $(if ($end -lt $Text.Length) { [int]$Text[$end] } else { -1 })
+        if ($next -eq -1 -or $next -eq 61 -or $next -eq 26 -or $next -eq 41) { continue }
+        $path = ($next -eq 47 -or $next -eq 92)
+        for ($k = $at - 1; -not $path -and $k -ge 0 -and -not [char]::IsWhiteSpace($Text[$k]); $k--) { $path = ([int]$Text[$k] -eq 47 -or [int]$Text[$k] -eq 92) }
+        # r5 (hub ruling on adversary pass 11 A1 on a75d5144, its input: `look_assist_enabled=0 reason=transform (upside down C:/x look_assist_enabled :1
+        # /tail (C:/b)/MainWindow.cpp:1)`): r3/r4 also read a WHOLE WORD of a path with spaces as path text, inside a location span that three rules
+        # (last ' (', first ' (' after '=', balanced parens) each failed to bound. That clause is DROPPED: only the path TOKEN above is path text, so any
+        # other mention refuses OFF. The trade: a benign `(C:/build/my look_assist_enabled files/...)` location now refuses too (completeness, not forgery)
+        if ($path) {
+            [void]$sb.Append($Text, $from, $at - $from)
+            $from = $end
+        }
+    }
+    [void]$sb.Append($Text, $from, $Text.Length - $from)
+    $sb.ToString()
+}
+
 function Test-DvLookFlavorSame {
     <#
     .SYNOPSIS
@@ -2831,10 +2868,15 @@ function Get-DvLookAssistEvidence {
     PLAYBACK-CPU-VISUAL-CAPTURE-TIMING-2 r2 (D4b): did a leg whose spec says Look Assist ON (a LOOK leg, or generatorArgs.forceLookAssist = true) actually
     run with it on? Read from the app's own LAST `gui_smoke.visual_state` line in the run log (look_assist_enabled), never from the spec or the job's
     summary. FAIL CLOSED: `blocks` is true when the leg asked for it and the line is absent, carries no look_assist_enabled, or says anything but 1.
-    A leg that does not ask for it never blocks.
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 (#950 fable key3 r2 hardening 2): an OFF leg (generatorArgs.disableLookAssist true, offRequested) is judged
+    from the same record: it counts only when look_assist_enabled is PRESENT as the record's first field, named once and exactly 0; anything else is the typed
+    LOOK_ASSIST_OFF_UNOBSERVED reason (an absent field is never a silent off). A leg that asks for neither never blocks.
     #>
     param([Parameter(Mandatory)]$Spec, [AllowNull()][AllowEmptyString()][string]$LogText)
     $requested = ($null -ne (Get-DvProp $Spec 'look')) -or ((Get-DvProp (Get-DvProp $Spec 'generatorArgs') 'forceLookAssist') -eq $true)
+    # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1: a real boolean only (Test-DvLegSpec refuses any other disableLookAssist), as Invoke-VenueLeg forwards it
+    $disableRaw = Get-DvProp (Get-DvProp $Spec 'generatorArgs') 'disableLookAssist'
+    $offRequested = ($disableRaw -is [bool]) -and $disableRaw
     # VENUE-NATIVE-LEG-LOOKLEG-LABEL-1 r2 (adversary pass 4 A3): `asked` is what Invoke-VenueLeg actually FORWARDS -- a look leg, or a speed leg with generatorArgs.forceLookAssist true.
     # An inert `look` object on a speed spec trips the gate's older `requested` predicate (left as it was) but forwards nothing, so it never backs the lookAssistOn claim.
     $legTypeRaw = Get-DvProp $Spec 'legType'; $forceRaw = Get-DvProp (Get-DvProp $Spec 'generatorArgs') 'forceLookAssist'
@@ -2844,10 +2886,14 @@ function Get-DvLookAssistEvidence {
     $flavorReason = $null
     $verdict = 'NOT_REQUESTED'
     $reason = $null
-    if ($requested) {
+    if ($requested -or $offRequested) {
         $found = $null
         # r27 (sol r26 B1 on af784b7b): whether the answering record's DISCARDED text (Get-DvLogRecordDiscardedText) mentions look_assist_enabled
         $foundEnabledDiscarded = $false
+        $foundEnabledDiscardedOff = $false
+        $foundIndex = -1
+        $foundRawEnabledMentionsOff = -1
+        $lastMentionIndex = -1
         # VENUE-NATIVE-LEG-LOOKLEG-LABEL-1 r2 (Dot bd11a92): every flavor token of every visual_state record, so duplicate records that disagree can be told from one that is repeated
         $flavorsSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         if (-not [string]::IsNullOrEmpty($LogText)) {
@@ -2857,12 +2903,21 @@ function Get-DvLookAssistEvidence {
             $bodies = Get-DvLogRecordBodies -LogText $LogText
             for ($li = 0; $li -lt $bodies.Count; $li++) {
                 $line = $bodies[$li]
+                # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r6 (adversary pass 15 A1 on 45954bc4, its input: an OFF record, then `[INFO '] [0x1]
+                # interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 ...`): a quote or a ' (' in a record's prefix hides it from the
+                # body match below, so an EARLIER off record answered. The OFF arm needs the last RAW line that mentions the event (any case, anywhere,
+                # as run-release-gui-smoke.ps1 selects its line) to be the record that answers
+                # r8 (fable r7e B1, its input: an OFF record, then `[INFO '] [0x1] interaction_trace event=gui_smo<U+212A>e.visual_state
+                # look_assist_enabled=1 ...`): an ordinal IndexOf does not fold U+212A (Kelvin sign) to k and the record match below does, so that
+                # hidden record was seen by neither. The mention is found with the record match's own options ($script:DvCi): it only adds refusals
+                if ([regex]::IsMatch($rawLines[$li], 'gui_smoke\.visual_state', $script:DvCi)) { $lastMentionIndex = $li }
                 # r3 (r2 adversary pass 6 A3): the visual_state record only where it starts the record body (logInteractionEvent writes
                 # `interaction_trace event=<name> ...`), never an `event=gui_smoke.visual_state` text inside another record
                 # r13 (r12 adversary A1): culture-invariant ($script:DvCi), so a tr-TR `INTERACTION_TRACE event=gui_smoke.visual_state look_assist_enabled=0`
                 # record answers (and refuses the leg) as it does in every other culture, never skipped
                 if ([regex]::IsMatch($line, ($script:DvRecordStart + 'interaction_trace event=gui_smoke\.visual_state(\s|$)'), $script:DvCi)) {
                     $found = $line
+                    $foundIndex = $li
                     # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r25 (r25 adversary A1 on 217e0726, its input: `look_assist_flavor=cinematic
                     # diagnostic=' look_assist_flavor=classic`): a flavor key with a MASKED `=` (ConvertTo-DvQuoteMaskedBody) is UNREADABLE, never absent: it
                     # is a flavor token of its own (the mask character, never an applied flavor), so the record names more than one flavor and none is proven.
@@ -2892,15 +2947,62 @@ function Get-DvLookAssistEvidence {
                     # adds the UNREADABLE token and no flavor is proven, in this record or any other. The same for look_assist_enabled in the answering record.
                     $discarded = Get-DvLogRecordDiscardedText -Line $rawLines[$li]
                     $foundEnabledDiscarded = $false
+                    $foundEnabledDiscardedOff = $false
                     if ($discarded.Length -gt 0) {
                         if (@(Get-DvLookKeyTokens -Body $discarded -Key 'look_assist_flavor').Count -gt 0) { [void]$flavorsSeen.Add($script:DvLocationUnreadable) }
                         $foundEnabledDiscarded = (@(Get-DvLookKeyTokens -Body $discarded -Key 'look_assist_enabled').Count -gt 0)
+                        # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r2 (adversary pass 4 A1): the OFF arm skips a path-segment mention (the source location
+                        # C:/build/look_assist_enabled/MainWindow.cpp), which can hold no value; any other discarded mention still makes OFF unreadable
+                        $foundEnabledDiscardedOff = (@(Get-DvLookKeyTokens -Body (Remove-DvKeyPathSegments -Text $discarded -Key 'look_assist_enabled') -Key 'look_assist_enabled').Count -gt 0)
                     }
+                    # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r5 (adversary pass 13 A1 on f7f3cd1e, its input: `interaction_trace event=gui_smoke.visual_state
+                    # diagnostic=" (C:/build/" look_assist_enabled=0 /MainWindow.cpp:1)`): Get-DvLocationOpenIndex stepped over the quoted ' (' (closed
+                    # inside the path), so the location's key stayed in the body and proved OFF. The quote state is the writer's to forge: the OFF arm
+                    # also refuses any mention (path tokens aside) at or after the RAW line's earliest ' (', quoted or not, as the gui-smoke gate does
+                    $firstParen = $rawLines[$li].IndexOf(' (', [StringComparison]::Ordinal)
+                    if ($firstParen -ge 0 -and @(Get-DvLookKeyTokens -Body (Remove-DvKeyPathSegments -Text $rawLines[$li].Substring($firstParen) -Key 'look_assist_enabled') -Key 'look_assist_enabled').Count -gt 0) {
+                        $foundEnabledDiscardedOff = $true
+                    }
+                    # r9 (adversary pass 19 A1 on f977473e, its input: `... look_assist_enabled=0 look_assist_diagnostics_valid=0
+                    # gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_flavor=none`, no Qt suffix): every bounded mention of
+                    # look_assist_enabled in the WHOLE raw line (prefix, body, cut text and location; path tokens aside), for the OFF arm's tail rule below
+                    $foundRawEnabledMentionsOff = @(Get-DvLookKeyTokens -Body (Remove-DvKeyPathSegments -Text $rawLines[$li] -Key 'look_assist_enabled') -Key 'look_assist_enabled').Count
                 }
             }
         }
         $verdict = 'NOT_HONOURED'
-        if ($null -eq $found) { $reason = 'the run log has no gui_smoke.visual_state line, so nothing shows the app ran with Look Assist on' }
+        if ($requested -and $offRequested) { $reason = 'LOOK_ASSIST_OFF_UNOBSERVED: the leg asks for Look Assist both on and off, so no run log shows the arm it names' }
+        elseif ($offRequested) {
+            # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1: the OFF arm, read from the same answering record and unreadable on the same cuts as the ON arm (r24 / r27)
+            $offWhy = $null
+            if ($null -eq $found) { $offWhy = 'the run log has no gui_smoke.visual_state line, so nothing shows the app ran with Look Assist off' }
+            elseif ($lastMentionIndex -ne $foundIndex) { $offWhy = 'the last line that mentions gui_smoke.visual_state is not a readable record of it, so an earlier record cannot show Look Assist was off' }
+            # r9 (adversary pass 19 A1): an unreadable tail refuses OFF only when the raw line names look_assist_enabled other than once. A tail can hide
+            # a second value only by NAMING the key, and every mention in the raw line is counted, so a lone mention -- read below only as the record's
+            # first field, saying 0 -- is the one value the line holds, whatever the tail (no suffix after an unquoted ' (', no line number, `()`)
+            elseif ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal) -and $foundRawEnabledMentionsOff -ne 1) { $offWhy = "the app's last gui_smoke.visual_state line lost its tail to an unreadable location, so whether Look Assist was off is unreadable" }
+            elseif ($foundEnabledDiscardedOff) { $offWhy = "the app's last gui_smoke.visual_state line names look_assist_enabled in the text cut at its location, so whether Look Assist was off is unreadable" }
+            else {
+                # r6 (adversary pass 14 A1 on 4864181c, its input: `[INFO look_assist_enabled=0 ] interaction_trace event=gui_smoke.visual_state
+                # look_assist_flavor=none`): the value was read anywhere in the line, so log-prefix text supplied the only look_assist_enabled. The app
+                # writes it as the record's FIRST field (MainWindow.cpp gui_smoke.visual_state, %1; every build that writes the record), so OFF is read
+                # only there: nothing before it (the prefix) or after it (quoted text, a location) can supply it. Mentions are counted in the whole line
+                $headLength = [regex]::Match($found, ($script:DvRecordStart + 'interaction_trace event=gui_smoke\.visual_state(\s|$)'), $script:DvCi).Length
+                $m = [regex]::Match($found.Substring($headLength), '\Alook_assist_enabled=(?<v>\S+)')
+                # every bounded mention of the key, plain or masked, any case (Get-DvLookKeyTokens): a second one may say 1, so one token only
+                $enabledMentions = @(Get-DvLookKeyTokens -Body (Remove-DvKeyPathSegments -Text $found -Key 'look_assist_enabled') -Key 'look_assist_enabled').Count
+                if ($enabledMentions -eq 0) { $offWhy = 'the app''s gui_smoke.visual_state line carries no look_assist_enabled, so nothing shows the app ran with Look Assist off' }
+                elseif (-not $m.Success) { $offWhy = 'the app''s gui_smoke.visual_state line names look_assist_enabled, but not as the record''s first field (look_assist_enabled=<value>, where the app writes it), so nothing shows the app ran with Look Assist off' }
+                else {
+                    $reported = $m.Groups['v'].Value
+                    if ($enabledMentions -ne 1) { $offWhy = 'the app''s gui_smoke.visual_state line names look_assist_enabled more than once, so whether Look Assist was off is ambiguous' }
+                    elseif (-not [string]::Equals($reported, '0', [StringComparison]::Ordinal)) { $offWhy = "the app's gui_smoke.visual_state line says look_assist_enabled=$reported (the leg asks for Look Assist off)" }
+                    else { $verdict = 'HONOURED' }
+                }
+            }
+            if ($null -ne $offWhy) { $reason = "LOOK_ASSIST_OFF_UNOBSERVED: $offWhy" }
+        }
+        elseif ($null -eq $found) { $reason = 'the run log has no gui_smoke.visual_state line, so nothing shows the app ran with Look Assist on' }
         # r24 (r24 adversary pass 2 A1 sibling): a visual_state record that lost its tail to the LOCATION_UNREADABLE sentinel may have said
         # look_assist_enabled=0 there, so it is unreadable whole, never read from the fields before the cut
         elseif ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $reason = "the app's last gui_smoke.visual_state line lost its tail to an unreadable location, so whether Look Assist was on is unreadable" }
@@ -2945,7 +3047,7 @@ function Get-DvLookAssistEvidence {
             }
         }
     }
-    [ordered]@{ requested = $requested; asked = $asked; reported = $reported; flavor = $flavor; flavorReason = $flavorReason; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED') }
+    [ordered]@{ requested = $requested; offRequested = $offRequested; asked = $asked; reported = $reported; flavor = $flavor; flavorReason = $flavorReason; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED') }
 }
 
 # --- leg sets and the display matrix (DUAL-VENUE-DISPLAY-MATRIX-1) -------------------------------------------------------
@@ -8008,6 +8110,14 @@ function Test-DvCriteria {
             continue
         }
         $actual = $prop.Value; $want = $c.value; $ok = $false
+        # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 items 2 + 3 (#950 fable key3 r2 hardening 3, adversary A1): a boolean on ONE side only is no comparison
+        # (`$true -eq 'false'` casts the string to true, so a "false" criterion passed a forced-on leg), and an ordering op never casts a boolean to [double]
+        $boolSides = [int]($actual -is [bool]) + [int]($want -is [bool])
+        if (($boolSides -eq 1) -or ($boolSides -gt 0 -and [string]$c.op -in @('gt', 'ge', 'lt', 'le'))) {   # -in: the switch below matches ops case-insensitively too
+            # r4 (adversary pass 8 A1 on 328593d4): Get-DvTypeName, never `$actual.GetType()`, which a JSON key `GetType` shadows (a throw, not a failure)
+            $failures.Add("$($c.metric): CRITERION_TYPE_MISMATCH: $($c.op) $want judged against a $(Get-DvTypeName $actual) metric (actual $actual); a boolean compares only eq/ne with a boolean")
+            continue
+        }
         switch ([string]$c.op) {
             # PLAYBACK-LOOK-ASSIST-ONOFF-AB-1 (adversary A1 on 2180ebe6): a criterion whose value is a boolean is met only by a real boolean. PowerShell's coercive
             # `0 -eq $false` / `'false' -eq $false` made a summary lookAssistForced of 0 or "false" pass the Look-Assist-OFF arm (and `1`/"True" the ON arm); every
