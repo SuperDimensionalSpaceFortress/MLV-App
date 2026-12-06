@@ -2674,10 +2674,13 @@ HUB_HOST_LIST_COPIES = {"platform/qt/HubHostPlaybackGuard.h"} | {f"tools/profili
 # r16 (adversary A1 on ddc06d7f/7c7be986): the launchers name each hub host as a literal inside the guard condition (no list variable a
 # caller could preset), so a literal host compared against COMPUTERNAME is a copy too; the variable form stays a marker for any new copy.
 HUB_HOST_LIST_COPY_MARKERS = (re.compile(r"\$hubHostsNoLocalPlayback\s*=", re.IGNORECASE),
-                              re.compile(r"\[string\]\s*::\s*Equals\s*\(\s*'[^']*'\s*,\s*\(\s*\[string\]\s*\$env:COMPUTERNAME\b", re.IGNORECASE),
+                              re.compile(r"\[string\]\s*::\s*Equals\s*\(\s*'[^']*'\s*,\s*(?:\(\s*)+\[string\]\s*\$env:COMPUTERNAME\b", re.IGNORECASE),
                               re.compile(r"\bkHubHosts\s*\[[^\]]*\]\s*=?\s*\{"))
 # The one guard condition line of a launcher: each hub host is one ordinal compare, joined by -or, then the exact override compare.
-LAUNCHER_HOST_COMPARE = r"\[string\]::Equals\('([^']+)', \(\[string\]\$env:COMPUTERNAME\)\.Trim\(\), \[StringComparison\]::OrdinalIgnoreCase\)"
+# r16 fix iteration 1 (adversary A1 on 38fdfaa7): COMPUTERNAME is trimmed by the -replace operator (.NET regex \s is the set
+# Char.IsWhiteSpace, the set String.Trim() removes), because an ETS ScriptMethod named Trim on System.String wins over .Trim().
+LAUNCHER_HOST_TRIMMED_NAME = r"\(\(\[string\]\$env:COMPUTERNAME\) -replace '\\A\\s\+\|\\s\+\\z', ''\)"
+LAUNCHER_HOST_COMPARE = r"\[string\]::Equals\('([^']+)', " + LAUNCHER_HOST_TRIMMED_NAME + r", \[StringComparison\]::OrdinalIgnoreCase\)"
 LAUNCHER_GUARD_IF_START = r"(?im)^if \(\(\[string\]::Equals\('.*$"
 
 
@@ -3406,7 +3409,7 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         for name in GUARDED_LAUNCHERS:
             (tmp / name).write_text((PROFILING / name).read_text(encoding="utf-8"), encoding="utf-8")
         # r16: the launcher hosts are literals inside the guard condition, so the extra member is one more compare joined by -or.
-        last = "[string]::Equals('PC-MINI3', ([string]$env:COMPUTERNAME).Trim(), [StringComparison]::OrdinalIgnoreCase)"
+        last = "[string]::Equals('PC-MINI3', (([string]$env:COMPUTERNAME) -replace '\\A\\s+|\\s+\\z', ''), [StringComparison]::OrdinalIgnoreCase)"
         for extra in ('"PC-MINI1"', "$extraHost"):
             text = (PROFILING / first).read_text(encoding="utf-8").replace(last, last + " -or " + last.replace("'PC-MINI3'", extra), 1)
             cases.append(("launcher", text))
@@ -7474,6 +7477,49 @@ class LauncherGuardBlockTests(unittest.TestCase):
                                 else:
                                     self.assertEqual(0, done.returncode, out)
                                     self.assertIn("GUARD-PASSED", done.stdout)
+
+    def test_red_r16_an_ets_member_on_string_cannot_open_a_launcher_guard(self):
+        # r16 fix iteration 1 (adversary A1 on 38fdfaa7, major): the guard trimmed COMPUTERNAME with .Trim(), and an ETS ScriptMethod
+        # named Trim on System.String (Update-TypeData in the caller's session) wins over the .NET method, so it returned a venue name,
+        # no host compare matched and the hub host ran. The guard trims with the -replace operator and calls no member at all. Rows:
+        # ETS Trim/TrimStart/TrimEnd/ToUpperInvariant on System.String (an ETS ToString or Equals on String wedges the runtime itself),
+        # Full and ConstrainedLanguage, both runtimes. Control: BACHELOR passes.
+        cfg = _config()
+        ets = "".join(f"Update-TypeData -TypeName System.String -MemberType ScriptMethod -MemberName {m} -Value {{ 'BACHELOR' }} -Force\n"
+                      for m in ("Trim", "TrimStart", "TrimEnd", "ToUpperInvariant"))
+        runtimes = [("pwsh", PWSH)]
+        ps51 = shutil.which("powershell.exe") or shutil.which("powershell")
+        if ps51 and sys.platform == "win32":
+            runtimes.append(("powershell.exe", ps51))
+        for label, exe in runtimes:
+            for name in GUARDED_LAUNCHERS:
+                for mode in ("FullLanguage", "ConstrainedLanguage"):
+                    for host, refused in (("VIRTUAL-TEN", True), (" PC-Mini3 ", True), ("BACHELOR", False)):
+                        with self.subTest(runtime=label, launcher=name, mode=mode, host=host), \
+                                tempfile.TemporaryDirectory(prefix="hubvm-ets-") as tmp:
+                            probe = Path(tmp) / "guard.ps1"
+                            probe.write_text("$ErrorActionPreference = 'Continue'\n" + ets
+                                             + f"$ExecutionContext.SessionState.LanguageMode = '{mode}'\n"
+                                             + self._guard_block(name) + "\nWrite-Output 'GUARD-PASSED'\n", encoding="ascii")
+                            env = dict(os.environ, COMPUTERNAME=host)
+                            env.pop(cfg["ciFixtureOverrideEnv"], None)
+                            done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                                                  capture_output=True, text=True, timeout=120, env=env)
+                            out = done.stdout + done.stderr
+                            if refused:
+                                self.assertEqual(cfg["refusalExitCode"], done.returncode, out)
+                                self.assertNotIn("GUARD-PASSED", out)
+                            else:
+                                self.assertEqual(0, done.returncode, out)
+                                self.assertIn("GUARD-PASSED", done.stdout)
+
+    def test_red_r16_the_guard_condition_calls_no_member(self):
+        # r16 fix iteration 1 (adversary A1 on 38fdfaa7): an instance member an ETS extension could shadow decides nothing. Only static
+        # members of core types (`[string]::Equals`, `[StringComparison]::...`) appear in the condition.
+        for name in GUARDED_LAUNCHERS:
+            with self.subTest(launcher=name):
+                cond = re.sub(r"'[^']*'", "''", HubHostOrdinalIdentityTests._guard_condition(name))
+                self.assertNotRegex(cond, r"(?<!:)\.\s*[A-Za-z_]", f"{name}: the guard condition calls an instance member")
 
     def test_red_r16_the_guard_reads_only_environment_variables_and_invokes_nothing(self):
         # r16 (the A1 class, plus fast-suites on 7c7be986): every variable the guard block reads is an $env: name (a caller can preset any
