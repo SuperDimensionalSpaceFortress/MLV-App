@@ -2851,9 +2851,10 @@ _HUB_HOST_READING_BREAK = "\x00"
 
 # TEXT -> TEXT with every PowerShell comment blanked (by the PowerShell parser); one pwsh run fills it for the whole census.
 _PS_CODE_TEXT_CACHE: dict[str, str] = {}
-_PS_BLANK_COMMENTS = r"""param([string]$Dir, [int]$Count)
+_PS_BLANK_COMMENTS = r"""param([string]$Dir, [int]$Count, [int]$BlankStrings = 0)
 $ErrorActionPreference = 'Stop'
 $utf8 = [System.Text.UTF8Encoding]::new($false)
+$stringKinds = @('StringLiteral', 'StringExpandable', 'HereStringLiteral', 'HereStringExpandable')
 for ($k = 0; $k -lt $Count; $k++) {
     $text = [System.IO.File]::ReadAllText((Join-Path $Dir "$k.in"), $utf8)
     $tokens = $null; $errors = $null
@@ -2861,8 +2862,10 @@ for ($k = 0; $k -lt $Count; $k++) {
     if ($errors.Count -gt 0) { [System.IO.File]::WriteAllText((Join-Path $Dir "$k.err"), [string]$errors[0].Message, $utf8); continue }
     $chars = $text.ToCharArray()
     foreach ($t in $tokens) {
-        if ($t.Kind -ne [System.Management.Automation.Language.TokenKind]::Comment) { continue }
-        for ($i = $t.Extent.StartOffset; $i -lt $t.Extent.EndOffset; $i++) {
+        $from = $t.Extent.StartOffset; $to = $t.Extent.EndOffset
+        if ($BlankStrings -ne 0 -and $stringKinds -contains [string]$t.Kind) { $from++; $to-- }
+        elseif ($t.Kind -ne [System.Management.Automation.Language.TokenKind]::Comment) { continue }
+        for ($i = $from; $i -lt $to; $i++) {
             if ($chars[$i] -ne [char]10 -and $chars[$i] -ne [char]13) { $chars[$i] = [char]32 }
         }
     }
@@ -2908,6 +2911,72 @@ def _ps_code_text(text: str) -> str:
     return _PS_CODE_TEXT_CACHE[text]
 
 
+# TEXT -> TEXT with every PowerShell comment AND the content of every string token blanked (offsets and line breaks kept).
+_PS_CODE_MASK_CACHE: dict[str, str] = {}
+
+
+def _ps_code_mask(text: str) -> str:
+    """The live PowerShell CODE of TEXT, by the PowerShell parser: comments and string contents are blanks, every offset is kept, so
+    a match found here is read back from TEXT at the same offset. r19 (carried adversary A5 on 03ebd5d2): a pin that searched the
+    source text passed with the pinned value kept in a <# #> comment or an unused here-string while a live copy of another spelling
+    differed. Fails closed: no pwsh, a parse error or a probe that fails is an AssertionError, never the source text."""
+    if text in _PS_CODE_MASK_CACHE:
+        return _PS_CODE_MASK_CACHE[text]
+    if PWSH is None:
+        raise AssertionError("the PowerShell code mask needs pwsh; a pin cannot tell live code from a comment or a string without it")
+    with tempfile.TemporaryDirectory(prefix="hub-pin-ps-") as tmp:
+        work = Path(tmp)
+        with open(work / "0.in", "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        probe = work / "blank-comments.ps1"
+        probe.write_text(_PS_BLANK_COMMENTS, encoding="utf-8")
+        done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe), str(work), "1", "1"],
+                              capture_output=True, text=True, timeout=600)
+        if done.returncode != 0 or done.stderr or not (work / "0.out").exists():
+            err = (work / "0.err").read_text(encoding="utf-8") if (work / "0.err").exists() else done.stderr[-1500:]
+            raise AssertionError(f"the PowerShell code mask failed rc={done.returncode}: {err}")
+        with open(work / "0.out", encoding="utf-8", newline="") as fh:
+            _PS_CODE_MASK_CACHE[text] = fh.read()
+    return _PS_CODE_MASK_CACHE[text]
+
+
+def _only_live_match(pattern: str, text: str, flags: int, what: str, mask: str) -> re.Match:
+    """The ONE match of PATTERN in the live code MASK of TEXT (comments and string contents blank), read back from TEXT at the same
+    offset (r19, A5): a pinned copy kept in a comment or a string is not live code, so it never satisfies the pin."""
+    live = _only_match(pattern, mask, flags, what)
+    # a leading \s* may have run over blanked comment lines; the source is read from the line of the match's first code character
+    first = len(live.group(0)) - len(live.group(0).lstrip()) + live.start()
+    found = re.compile(pattern, flags).match(text, mask.rfind("\n", 0, first) + 1)
+    if found is None:
+        raise AssertionError(f"{what}: the live code line does not match {pattern!r} in the source text")
+    return found
+
+
+# r19 (A5 sibling): every code spelling of a write to the lint's $hostMarker -- a braced or scope-qualified variable, any assignment
+# operator, Set-Variable / New-Variable naming it -- and of the HostMarker key or member it is published under.
+_LINT_HOST_MARKER_WRITE = re.compile(r"(?i)(\$\{?(?:\w+:)?hostMarker\}?|(?<![\w$:.-])HostMarker|\.HostMarker)\s*((?:[-+*/%]|\?\?)?=)(?!=)"
+                                     r"\s*([^;\n]*)|(?:Set|New)-Variable\b[^;\n]*\bhostMarker\b")
+# The writes the lint makes, exactly and in file order: the pinned literal (its value checked by shape), its publication under the
+# HostMarker key of the cached pattern set, and the reload from that set.
+_LINT_HOST_MARKER_WRITES = [("$hostMarker", "=", "<the pinned literal>"), ("HostMarker", "=", "$hostMarker"),
+                            ("$hostMarker", "=", "$patterns.HostMarker")]
+# A code line that compares the machine name: the launcher guard is the one such line (a receipt that RECORDS the name compares nothing).
+_LAUNCHER_HOST_COMPARE_LINE = re.compile(r"(?im)^.*\bCOMPUTERNAME\b.*(?:::Equals\b|\bCompare\b|-[ic]?(?:eq|ne|in|notin|contains|notcontains|"
+                                         r"like|notlike|match|notmatch)\b|\bswitch\b).*$")
+
+
+def _launcher_guard_line(text: str, what: str) -> re.Match:
+    """The ONE live guard condition line of a launcher TEXT, as its match in TEXT (r19, A5): found in the live code only, and the
+    only live line that compares COMPUTERNAME, so a guard kept in a here-string or comment beside a live guard of another shape
+    fails. Callers locate the line by the match's offset, never by searching for its text (an identical copy may come first)."""
+    mask = _ps_code_mask(text)
+    line = _only_live_match(LAUNCHER_GUARD_IF_START, text, 0, what, mask)
+    compares = [m.start() for m in _LAUNCHER_HOST_COMPARE_LINE.finditer(mask)]
+    if compares != [line.start()]:
+        raise AssertionError(f"{what}: {len(compares)} live line(s) compare COMPUTERNAME; the guard condition must be the only one")
+    return line
+
+
 def _hub_host_census_prime(files) -> None:
     """Parse every PowerShell candidate of FILES in ONE pwsh run (each text is then read from the cache)."""
     _ps_code_texts([_hub_host_census_read(p, r) for p, r in files if p.suffix.lower() in _HUB_HOST_PS_SUFFIXES])
@@ -2918,14 +2987,47 @@ def _hash_code_lines(text: str, path: Path) -> list[str]:
     qmake, a suffix-less file): string contents kept. r14 (adversary on 2ec2c096, A1): a quote stays open across lines, as a shell, YAML
     and CMake string does, so a `#` line inside one is string text. Inside a double quote a backslash or a backtick escapes the next
     character (reading too much is the safe side). r17 (adversary advisory A3 on 38fdfaa7): inside a single quote nothing escapes (a
-    shell and YAML read x='C:\\' as a closed string), so a comment after it is a comment."""
-    anywhere = path.suffix.lower() in _HUB_HOST_HASH_ANYWHERE_SUFFIXES or path.name.lower() in _HUB_HOST_HASH_COMMENT_NAMES
+    shell and YAML read x='C:\\' as a closed string), so a comment after it is a comment.
+    r19 (carried adversary A7 on 03ebd5d2): three strings open with no quote character, and their text is kept whole, `#` lines
+    included: a shell heredoc (`<<WORD`, `<<-WORD`, a quoted or escaped WORD; every hash file but YAML, where `<<` is a merge key)
+    up to its WORD line; a YAML block scalar (`|` or `>` with any indicator, ending a code line of a .yml/.yaml file) over every
+    blank or more-indented line; and a CMake bracket argument (`[=*[` up to the `]=*]` of the same level). A CMake bracket comment
+    (`#[=*[` up to its close) is a comment across its lines, and code after its close is code."""
+    suffix, name = path.suffix.lower(), path.name.lower()
+    anywhere = suffix in _HUB_HOST_HASH_ANYWHERE_SUFFIXES or name in _HUB_HOST_HASH_COMMENT_NAMES
+    cmake = suffix == ".cmake" or name == "cmakelists.txt"
+    yaml = suffix in (".yml", ".yaml")
     out: list[str] = []
     quote = ""
+    heredocs: list[tuple[str, bool]] = []  # (WORD, tabs stripped) of each heredoc still open, oldest first
+    block_indent: int | None = None  # the YAML block scalar's parent indent (-1 at top level) while its text runs
+    bracket: tuple[str, bool] | None = None  # (the close, kept) of an open CMake bracket argument (kept) or comment
     for line in _physical_lines(text):
+        if heredocs:
+            out.append(line)
+            word, tabs = heredocs[0]
+            if (line.lstrip("\t") if tabs else line) == word:
+                heredocs.pop(0)
+            continue
+        if block_indent is not None:
+            body = line.lstrip()
+            # at top level (-1) every line is text up to a document marker (`---` or `...` at column 0)
+            marker = line.rstrip() in ("---", "...") or line.startswith(("--- ", "... "))
+            if not body or (not marker if block_indent < 0 else len(line) - len(body) > block_indent):
+                out.append(line)
+                continue
+            block_indent = None
         code, i, n = [], 0, len(line)
         while i < n:
             ch = line[i]
+            if bracket:
+                end = line.find(bracket[0], i)
+                stop = n if end < 0 else end + len(bracket[0])
+                code.append(line[i:stop] if bracket[1] else " " * (stop - i))
+                i = stop
+                if end >= 0:
+                    bracket = None
+                continue
             if quote:
                 if ch in "\\`" and quote == '"':
                     code.append(line[i:i + 2])
@@ -2935,11 +3037,30 @@ def _hash_code_lines(text: str, path: Path) -> list[str]:
                     quote = ""
             elif ch in "\"'":
                 quote = ch
+            elif cmake and (m := re.match(r"#?\[(=*)\[", line[i:])):
+                bracket = ("]" + m.group(1) + "]", not m.group(0).startswith("#"))
+                code.append(m.group(0) if bracket[1] else " " * len(m.group(0)))
+                i += len(m.group(0))
+                continue
             elif ch == "#" and (anywhere or i == 0 or line[i - 1].isspace()):
                 break
+            elif not yaml and line[i - 1:i] != "<" \
+                    and (m := re.match(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([A-Za-z_][\w.-]*))", line[i:])):
+                # a here-string (<<<) opens nothing: its third `<` fails the match here and the guard above at the next `<`
+                heredocs.append((m.group(2) or m.group(3) or m.group(4), bool(m.group(1))))
+                code.append(m.group(0))
+                i += len(m.group(0))
+                continue
             code.append(ch)
             i += 1
         out.append("".join(code))
+        if yaml and not quote:
+            # the indent of the indicator's line is the parent's (or less, for `- key: |`: more lines read, the safe side)
+            stripped = "".join(code).strip()
+            head = re.match(r"(.*?)(?:^|\s)[|>](?:[1-9][-+]?|[-+][1-9]?)?\Z", stripped)
+            if head:
+                indent = len(line) - len(line.lstrip())
+                block_indent = -1 if indent == 0 and head.group(1) in ("", "---") else indent
     return out
 
 
@@ -3237,12 +3358,28 @@ class HubHostListCopyCensusTests(unittest.TestCase):
 
     def test_the_lint_host_names_and_host_marker_name_every_hub_host(self):
         text = LINT_PS1.read_text(encoding="utf-8")
-        names = _only_match(r"^\s*HostNames\s*=\s*@\((.*?)\)\s*$", text, re.MULTILINE, "HostNames in the lint")  # r13 A5
+        # r19 (carried adversary A5 on 03ebd5d2): each pin reads the LIVE code (comments and string contents blank), so the pinned line
+        # kept in a <# #> comment or a here-string beside a changed live copy fails; and every live write of $hostMarker, in any
+        # spelling (${hostMarker}, $script:hostMarker, Set-Variable), is the closed set the lint makes.
+        mask = _ps_code_mask(text)
+        names = _only_live_match(r"^\s*HostNames\s*=\s*@\((.*?)\)\s*$", text, re.MULTILINE, "HostNames in the lint", mask)  # r13 A5
+        self.assertEqual([names.start()], [m.start() for m in re.finditer(r"(?im)^[ \t]*\S*HostNames\b.*=", mask)],
+                         "HostNames is written by more than the one live list")
+        marker_line = _only_live_match(r'^\s*\$hostMarker\s*=\s*"(.*)"\s*$', text, re.MULTILINE, "$hostMarker in the lint", mask)
+        writes = []
+        for m in _LINT_HOST_MARKER_WRITE.finditer(mask):
+            if m.group(1) is None:
+                writes.append(("Set-Variable", "", m.group(0)))
+                continue
+            rhs = text[m.start(3):m.end(3)].strip()
+            literal = m.start() == marker_line.start() + len(marker_line.group(0)) - len(marker_line.group(0).lstrip())
+            writes.append((m.group(1), m.group(2), "<the pinned literal>" if literal else rhs))
+        self.assertEqual(_LINT_HOST_MARKER_WRITES, writes, "the lint writes $hostMarker (or its HostMarker key) other than the pinned ways")
         # r11 (adversary pass 23 advisory A2): every member is a single-quoted literal; any other member (double-quoted, a variable)
         # would be invisible to the extraction below, so it fails here.
         self.assertRegex(names.group(1), r"\A\s*'[^']+'(?:\s*,\s*'[^']+')*\s*\Z", "HostNames holds a member that is not a single-quoted literal")
         listed = re.findall(r"'([^']+)'", names.group(1))
-        marker = _only_match(r'^\s*\$hostMarker\s*=\s*"(.*)"\s*$', text, re.MULTILINE, "$hostMarker in the lint")  # r13 A5
+        marker = marker_line  # r13 A5, r19 A5: the one live literal
         # r13 (adversary pass 24 A11): the WHOLE value is pinned, so an alternative added anywhere else in it ('|on other') fails here;
         # only the named-host group varies, and it is the closed set checked below.
         shape = (re.escape(r"(?i)${b}on\s+(this|the)\s+(hub|host|vm|machine|box)${e}|${b}on\s+(?:") + r"([^)]*)"
@@ -3984,6 +4121,254 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         self.assertEqual([], result.failures + result.errors, "the list-copy census disagrees with the declaration grammar")
         self.assertEqual(360, len(files))
 
+    def test_red_r19_string_text_without_a_quote_character_is_code_and_a_bracket_comment_is_not(self):
+        # r19 (carried adversary A7 on 03ebd5d2, introduced/major): the hash-comment reader opened a string only at a quote character,
+        # so the text of a CMake bracket argument, a YAML block scalar and a shell heredoc lost its `#` lines as comments; and a CMake
+        # bracket comment (#[=[ ... ]=]) kept its middle lines as code. Rows: the adversary inputs, then each form's variants; the
+        # controls are text after the string ends, and text of a form the file's language does not have.
+        rows = [
+            ("A7 cmake bracket argument", "tools/example.cmake", "set(oldHosts [=[\n# VIRTUAL-TEN\n]=])\n", {"VIRTUAL-TEN"}),
+            ("A7 yaml block scalar", "tools/example.yml", "env:\n  HOSTS: |\n    # VIRTUAL-TEN\n", {"VIRTUAL-TEN"}),
+            ("A7 shell heredoc", "tools/example.sh", "hosts=$(cat <<EOF\n# VIRTUAL-TEN\nEOF\n)\n", {"VIRTUAL-TEN"}),
+            ("A7 reverse cmake bracket comment", "tools/example.cmake", "#[=[\nVIRTUAL-TEN\n]=]\n", set()),
+            ("cmakelists bracket argument level 0", "tools/CMakeLists.txt", "set(h [[\n  # PC-MINI3\n]])\n", {"PC-MINI3"}),
+            ("cmake bracket argument holds a quote and a close of another level", "tools/b.cmake",
+             "set(h [==[ it's ]=] \"\n# PC-MINI3\n]==])\n", {"PC-MINI3"}),
+            ("cmake bracket comment then code on its close line", "tools/c.cmake", "#[[ VIRTUAL-TEN\n]] set(h PC-MINI3)\n", {"PC-MINI3"}),
+            ("cmake bracket comment holds a quote", "tools/d.cmake", "#[[ it's\n]]\n# PC-MINI3\n", set()),
+            ("yaml folded strip in a list", "tools/a.yml", "hosts:\n  - >-\n    # PC-MINI3\n\n    # VIRTUAL-TEN\n", {"PC-MINI3", "VIRTUAL-TEN"}),
+            ("yaml block scalar with a comment on its indicator line", "tools/b.yaml", "k: |+ # note\n  # PC-MINI3\n", {"PC-MINI3"}),
+            ("yaml top-level block scalar (YAML 1.2 example 9.5 shape)", "tools/c.yml", "--- |\n# VIRTUAL-TEN\n...\n# PC-MINI3\n",
+             {"VIRTUAL-TEN"}),
+            ("yaml block scalar text holds an apostrophe", "tools/d.yml", "k: |\n  it's\n# PC-MINI3\n", set()),
+            ("yaml after the block scalar ends", "tools/e.yml", "k: |\n  text\n# PC-MINI3\nj: 1  # VIRTUAL-TEN\n", set()),
+            ("sh heredoc dash quoted", "tools/a.sh", "cat <<-'END'\n\t# PC-MINI3\n\tEND\n# VIRTUAL-TEN\n", {"PC-MINI3"}),
+            ("sh heredoc double quoted word", "tools/b.sh", 'cat << "X"\n# VIRTUAL-TEN\nX\n', {"VIRTUAL-TEN"}),
+            ("sh heredoc escaped word", "tools/c.sh", "cat <<\\EOF\n# PC-MINI3\nEOF\n", {"PC-MINI3"}),
+            ("sh two heredocs on one line", "tools/d.sh", "paste <<A <<B\n# PC-MINI3\nA\n# VIRTUAL-TEN\nB\n", {"PC-MINI3", "VIRTUAL-TEN"}),
+            ("suffix-less hook heredoc", "tools/hooks/pre-push", "#!/bin/sh\ncat <<EOF\n# VIRTUAL-TEN\nEOF\n", {"VIRTUAL-TEN"}),
+            ("sh heredoc text holds an apostrophe", "tools/e.sh", "cat <<EOF\nit's\nEOF\n# PC-MINI3\n", set()),
+            ("sh after the heredoc ends", "tools/f.sh", "cat <<EOF\ntext\nEOF\n# VIRTUAL-TEN\n", set()),
+            ("sh here-string is no heredoc", "tools/g.sh", "cat <<<x\n# PC-MINI3\nx\n", set()),
+            ("sh commented heredoc is no heredoc", "tools/h.sh", "# cat <<EOF\n# PC-MINI3\nEOF\n", set()),
+            ("sh quoted heredoc is no heredoc", "tools/i.sh", "echo '<<EOF'\n# PC-MINI3\nEOF\n", set()),
+            ("qmake has no bracket comment", "tools/a.pro", "#[[\nH = PC-MINI3\n]]\n", {"PC-MINI3"}),
+        ]
+        for label, rel, body, want in rows:
+            with self.subTest(row=label):
+                self.assertEqual({rel: want} if want else {}, self._mentions_of(rel, body))
+
+    def test_red_r19_the_census_agrees_with_the_string_grammar_of_shell_yaml_and_cmake(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A7 on 03ebd5d2 is a lexing defect): generated shell, YAML and CMake files, each built from
+        # blocks: a whole-line comment, a code line, a string with no quote character (a heredoc in every quoting form, a YAML block
+        # scalar with every indicator, a CMake bracket argument of level 0-3), a CMake bracket comment, and decoys (a commented heredoc,
+        # a here-string). String text holds apostrophes and `#` lines. The oracle is the construction: the hub hosts placed in code or
+        # string text, never those placed in a comment. The census must report exactly those.
+        hosts = [h.upper() for h in _config()["hubHosts"]]
+        words = [*hosts, "OTHER-HOST"]
+        rng = random.Random(20261219)
+
+        def text_lines(want: set, indent: str) -> list[str]:
+            lines = []
+            for _ in range(rng.randrange(1, 4)):
+                w = rng.choice(words)
+                want.add(w)
+                lines.append(indent + rng.choice(["# ", "", "it's ", "  # x "]) + w)
+            return lines
+
+        def shell(want: set) -> list[str]:
+            shape = rng.randrange(5)
+            w = rng.choice(words)
+            if shape == 0:
+                return ["# " + w]
+            if shape == 1:
+                want.add(w)
+                return ["H=" + w + rng.choice(["", "  # " + rng.choice(words)])]
+            if shape == 2:
+                word = rng.choice(["EOF", "END_X", "x1"])
+                dash = rng.random() < 0.5
+                opener = rng.choice([word, "'" + word + "'", '"' + word + '"', "\\" + word])
+                indent = "\t" if dash else ""
+                return [rng.choice(["cat ", "hosts=$(cat ", "f "]) + "<<" + ("-" if dash else "") + rng.choice(["", " "]) + opener,
+                        *text_lines(want, indent), indent + word] + ([")"] if rng.random() < 0.3 else [])
+            if shape == 3:
+                return ["# cat <<EOF", "# " + w]
+            return ["cat <<<" + rng.choice(["x", "'y z'"]), "# " + w]
+
+        keys = itertools.count()
+
+        def yaml(want: set) -> list[str]:
+            # every block is a key of one top-level mapping (each key new), so the file stays one valid YAML document
+            shape = rng.randrange(4)
+            w = rng.choice(words)
+            key = "k%d" % next(keys)
+            if shape == 0:
+                return ["# " + w]
+            if shape == 1:
+                want.add(w)
+                return [key + ": " + w + rng.choice(["", "  # " + rng.choice(words)])]
+            if shape == 2:
+                head = rng.choice([key + ": ", key + ":\n  - ", key + ":\n  j: "])
+                base = "    " if "\n" in head else "  "
+                ind = rng.choice(["|", ">", "|-", ">-", "|+", ">+"])
+                body = text_lines(want, base)
+                if rng.random() < 0.4:
+                    body.insert(rng.randrange(1, len(body) + 1), "")
+                return [head + ind + rng.choice(["", " # " + rng.choice(words)]), *body]
+            return ["#  k: |", "# " + w]
+
+        def cmake(want: set) -> list[str]:
+            shape = rng.randrange(5)
+            w = rng.choice(words)
+            eq = "=" * rng.randrange(4)
+            if shape == 0:
+                return ["# " + w]
+            if shape == 1:
+                want.add(w)
+                return ["set(h " + w + ")" + rng.choice(["", " # " + rng.choice(words)])]
+            if shape == 2:
+                return ["set(h [" + eq + "[" + rng.choice(["", " it's"]), *text_lines(want, ""), "]" + eq + "])"]
+            if shape == 3:
+                return ["#[" + eq + "[ " + rng.choice(["", "it's "]) + w, "# " + rng.choice(words), "]" + eq + "]"]
+            return ["# [[ " + w, "set(x 1)"]
+
+        checked = 0
+        for k in range(240):
+            rel, build = [("tools/g%d.sh" % k, shell), ("tools/g%d.yml" % k, yaml), ("tools/g%d.cmake" % k, cmake)][k % 3]
+            want: set = set()
+            lines = [ln for _ in range(rng.randrange(1, 5)) for ln in build(want)]
+            src = "\n".join(lines) + "\n"
+            want = {w for w in want if w in hosts}
+            with self.subTest(src=src):
+                self.assertEqual({rel: want} if want else {}, self._mentions_of(rel, src))
+            checked += 1
+        self.assertEqual(240, checked)
+
+    def test_red_r19_a_pinned_copy_kept_in_a_comment_or_string_satisfies_no_pin(self):
+        # r19 (carried adversary A5 on 03ebd5d2, introduced/major): each source pin searched the SOURCE text for one spelling, so the
+        # pinned line kept in a <# #> comment, an unused here-string or a dead namespace passed while the live copy, written in another
+        # spelling, dropped a host. Rows: the adversary inputs for the lint, the launcher and the header, then their variants. Each
+        # mutation must fail its pin; the real files pass.
+        if PWSH is None:
+            self.skipTest("the PowerShell rows need pwsh")
+        lint_pin = "test_the_lint_host_names_and_host_marker_name_every_hub_host"
+        real = LINT_PS1.read_text(encoding="utf-8")
+        self.assertEqual([], (lambda r: r.failures + r.errors)(self._run_census_test(lint_pin, lint_text=real)), "the real lint must pass")
+        line = re.search(r'^(\s*)\$hostMarker\s*=\s*"(.*)"\s*$', real, re.MULTILINE)
+        pad, dropped = line.group(1), line.group(0).replace("|pc-mini3", "", 1)
+        self.assertNotEqual(line.group(0), dropped)
+        names = re.search(r"^\s*HostNames\s*=\s*@\(.*?\)\s*$", real, re.MULTILINE).group(0)
+        lint_rows = {
+            "A5 input: <# #> comment, live ${hostMarker}": real.replace(
+                line.group(0), "<#\n" + line.group(0) + "\n#>\n" + dropped.replace("$hostMarker", "${hostMarker}", 1), 1),
+            "here-string, live ${hostMarker}": real.replace(
+                line.group(0), pad + "$null = @'\n" + line.group(0) + "\n'@\n" + dropped.replace("$hostMarker", "${hostMarker}", 1), 1),
+            "kept, then rewritten by $script:hostMarker": real.replace(
+                line.group(0), line.group(0) + "\n" + dropped.replace("$hostMarker", "$script:hostMarker", 1), 1),
+            "kept, then rewritten by Set-Variable": real.replace(
+                line.group(0), line.group(0) + "\n" + pad + "Set-Variable -Name hostMarker -Value 'x'", 1),
+            "kept, published under another value": real.replace("HostMarker = $hostMarker", "HostMarker = '(?i)x'", 1),
+            # the decoy is another key of the same hashtable, so the mutated lint still parses
+            "HostNames kept in a here-string, live key quoted": real.replace(
+                names, "        Decoy = @'\n" + names + "\n'@\n" + names.replace("HostNames", "'HostNames'", 1).replace(", 'pc-mini3'", "", 1), 1),
+        }
+        for label, text in lint_rows.items():
+            with self.subTest(row=label):
+                self.assertNotEqual(real, text)
+                result = self._run_census_test(lint_pin, lint_text=text)
+                self.assertTrue(result.failures or result.errors, f"the lint pin passed: {label}")
+
+        name = GUARDED_LAUNCHERS[0]
+        launcher = (PROFILING / name).read_text(encoding="utf-8")
+        guard = re.search(r"(?m)^if \(\(\[string\]::Equals\('.*\n(?:.*\n)*?\}\r?\n", launcher).group(0)
+        one_host = guard.replace(re.search(r" -or \[string\]::Equals\('PC-MINI3'.*?OrdinalIgnoreCase\)", guard).group(0), "", 1)
+        self.assertNotEqual(guard, one_host)
+        launcher_rows = {
+            "A5 input: guard kept in an unused here-string, live guard indented": launcher.replace(
+                guard, "$null = @'\n" + guard + "'@\n" + "".join("    " + ln + "\n" for ln in one_host.splitlines()), 1),
+            "guard kept in a <# #> comment, live guard of another shape": launcher.replace(
+                guard, "<#\n" + guard + "#>\nif ($env:COMPUTERNAME -eq 'VIRTUAL-TEN') { exit 17 }\n", 1),
+            "a second live compare of the machine name": launcher.replace(
+                guard, guard + "if ($env:COMPUTERNAME -in @('VIRTUAL-TEN')) { exit 17 }\n", 1),
+        }
+        pin = CopiesArePinnedToTheFileTests("test_every_launcher_guard_equals_the_file")
+        for label, text in {"control: the real launcher": launcher, **launcher_rows}.items():
+            with self.subTest(row=label):
+                tree = self._census_tree({f"tools/profiling/{name}": text})
+                result = unittest.TestResult()
+                with mock.patch.object(sys.modules[__name__], "PROFILING", tree / "tools" / "profiling"), \
+                        mock.patch.object(sys.modules[__name__], "GUARDED_LAUNCHERS", [name]):
+                    pin.run(result)
+                    try:
+                        block = LauncherGuardBlockTests._guard_block(name)
+                    except AssertionError:
+                        block = None
+                if label.startswith("control"):
+                    self.assertEqual([], result.failures + result.errors, "the real launcher must pass")
+                    self.assertIn("'PC-MINI3'", block)
+                else:
+                    self.assertTrue(result.failures or result.errors, f"the launcher pin passed: {label}")
+                    self.assertTrue(block is None or "'PC-MINI3'" not in block, f"the extractor returned a guard that does not run: {label}")
+
+        header = GUARD_HEADER.read_text(encoding="utf-8")
+        decl = re.search(r"inline const char \*const kHubHosts\[\] = \{.*?\};", header).group(0)
+        header_rows = {
+            "A5 input: original in namespace sample, live kHubHosts[1]": header.replace(
+                decl, 'namespace sample { ' + decl + ' }\ninline const char *const kHubHosts[1] = { "VIRTUAL-TEN" };', 1),
+            "original in a comment, live kHubHosts[1]": header.replace(
+                decl, '/* ' + decl + ' */\ninline const char *const kHubHosts[1] = { "VIRTUAL-TEN" };', 1),
+            "original in a raw string, live kHubHosts[1]": header.replace(
+                decl, 'inline const char *kOld = R"(' + decl + ')";\ninline const char *const kHubHosts[1] = { "VIRTUAL-TEN" };', 1),
+            "kRefusalToken in a comment, live brace-initialized": re.sub(
+                r'inline const char \*const kRefusalToken = ("[^"]+");',
+                lambda m: "// " + m.group(0) + '\ninline const char *const kRefusalToken{ "OTHER" };', header, count=1),
+        }
+        pin = CopiesArePinnedToTheFileTests("test_cpp_header_constants_equal_the_file")
+        for label, text in {"control: the real header": header, **header_rows}.items():
+            with self.subTest(row=label):
+                path = self._census_tree({"HubHostPlaybackGuard.h": text}) / "HubHostPlaybackGuard.h"
+                result = unittest.TestResult()
+                with mock.patch.object(sys.modules[__name__], "GUARD_HEADER", path):
+                    pin.run(result)
+                if label.startswith("control"):
+                    self.assertEqual([], result.failures + result.errors, "the real header must pass")
+                else:
+                    self.assertNotEqual(header, text)
+                    self.assertTrue(result.failures or result.errors, f"the header pin passed: {label}")
+
+    def test_red_r19_the_lint_pin_agrees_with_the_live_code_for_every_decoy_and_live_spelling(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A5 on 03ebd5d2 is a lexing defect: the pin read source text, not live code): every pairing of
+        # a decoy copy of the pinned $hostMarker line (none, a # comment, a <# #> block, a single- or double-quoted here-string, a
+        # quoted string) with a live line (the original, the original with a host dropped, a braced or scope-qualified spelling of
+        # either, a second write after the original, none at all), the decoy before or after the live line. The oracle is the
+        # construction: the lint's live marker is the pinned one exactly when the live line is the original line, unchanged and
+        # alone. The pin must pass exactly then.
+        if PWSH is None:
+            self.skipTest("the lint pin needs pwsh")
+        lint_pin = "test_the_lint_host_names_and_host_marker_name_every_hub_host"
+        real = LINT_PS1.read_text(encoding="utf-8")
+        line = re.search(r'^(\s*)\$hostMarker\s*=\s*"(.*)"\s*$', real, re.MULTILINE)
+        orig, pad = line.group(0), line.group(1)
+        dropped = orig.replace("|pc-mini3", "", 1)
+        decoys = {"none": None, "line comment": pad + "# " + orig.strip(), "block comment": "<#\n" + orig + "\n#>",
+                  "single here-string": pad + "$null = @'\n" + orig + "\n'@", "double here-string": pad + "$null = @\"\n" + orig.replace("$", "`$") + "\n\"@",
+                  "quoted string": pad + "$null = '" + orig.strip() + "'"}
+        lives = {"original": (orig, True), "host dropped": (dropped, False),
+                 "braced original": (orig.replace("$hostMarker", "${hostMarker}", 1), False),
+                 "scoped dropped": (dropped.replace("$hostMarker", "$script:hostMarker", 1), False),
+                 "original then a second write": (orig + "\n" + pad + "$hostMarker += '|x'", False), "none": (pad + "$null = 1", False)}
+        checked = 0
+        for (dname, decoy), (lname, (live, want)), after in itertools.product(decoys.items(), lives.items(), (False, True)):
+            if decoy is None and after:
+                continue
+            block = live if decoy is None else (live + "\n" + decoy if after else decoy + "\n" + live)
+            text = real.replace(orig, block, 1)
+            with self.subTest(decoy=dname, live=lname, decoy_after=after):
+                result = self._run_census_test(lint_pin, lint_text=text)
+                self.assertEqual(want, not (result.failures or result.errors), "".join(tb for _, tb in result.failures + result.errors)[-400:])
+            checked += 1
+        self.assertEqual(66, checked)
+
     def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
         # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
         header = GUARD_HEADER.read_text(encoding="utf-8")
@@ -4003,7 +4388,15 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
 
     def test_cpp_header_constants_equal_the_file(self):
         cfg = _config()
-        text = GUARD_HEADER.read_text(encoding="utf-8")
+        # r19 (carried adversary A5 on 03ebd5d2): the pins read the header's CODE (comments removed), and each pinned name has exactly
+        # one live definition of any spelling: the census marker for kHubHosts (any size, `=` optional, so `kHubHosts[1] = {...}`
+        # beside the original kept in `namespace sample` is two), and `NAME =`, `NAME{` or `NAME(` for each constant.
+        text = "\n".join(_c_line_scan(ln, start)[2] for ln, start in _c_logical_lines(GUARD_HEADER.read_text(encoding="utf-8")))
+        declared = [m.group(0) for m in HUB_HOST_LIST_COPY_MARKERS[2].finditer(text)]
+        self.assertEqual(1, len(declared), f"kHubHosts has {len(declared)} live definitions in the header: {declared}")
+        for const in ("kRefusalToken", "kOverrideEnv", "kOverrideValue", "kRefusalExitCode"):
+            defs = re.findall(r"\b" + const + r"\b\s*(?:\[[^\]]*\]\s*)?(?:=(?!=)|[{(])", text)
+            self.assertEqual(1, len(defs), f"{const} has {len(defs)} live definitions in the header")
         hosts_block = _only_match(r"kHubHosts\[\]\s*=\s*\{(.*?)\}", text, re.DOTALL, "kHubHosts[] in the header")  # r13 A5 sibling
         # r11 (adversary pass 23 advisory A2 sibling): every member is a string literal, so none hides from the extraction below.
         self.assertRegex(hosts_block.group(1), r'\A\s*"[^"]+"(?:\s*,\s*"[^"]+")*\s*,?\s*\Z', "kHubHosts[] holds a non-literal member")
@@ -4022,7 +4415,7 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
                 self.assertIn(GUARD_MARKER, text, f"{name} lost its hub-host guard")
                 # r16 (adversary A1 on ddc06d7f/7c7be986): the hosts are literals inside the ONE guard condition line (r13 A5: exactly one),
                 # each compared ordinally, joined by -or, and the whole line has exactly this shape (r11 A2: no non-literal member).
-                line = _only_match(LAUNCHER_GUARD_IF_START, text, 0, f"{name} guard condition").group(0).rstrip("\r")
+                line = _launcher_guard_line(text, f"{name} guard condition").group(0).rstrip("\r")  # r19 A5: the one LIVE guard line
                 compare = LAUNCHER_HOST_COMPARE.replace("('([^']+)'", "('[^']+'")
                 self.assertRegex(line, rf"\Aif \(\({compare}(?: -or {compare})*\) -and -not \[string\]::Equals\(\$env:"
                                        rf"{cfg['ciFixtureOverrideEnv']}, '{cfg['ciFixtureOverrideValue']}', \[StringComparison\]::Ordinal\)\) \{{\Z",
@@ -4047,12 +4440,20 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
     def test_guard_is_the_first_statement_after_the_param_block(self):
         for name in GUARDED_LAUNCHERS:
             with self.subTest(launcher=name):
-                lines = (PROFILING / name).read_text(encoding="utf-8").splitlines()
+                text = (PROFILING / name).read_text(encoding="utf-8")
+                lines = text.splitlines()
                 marker = next(i for i, ln in enumerate(lines) if GUARD_MARKER in ln)
                 before = lines[:marker]
                 close = max(i for i, ln in enumerate(before) if ln.strip() == ")")
                 between = [ln for ln in before[close + 1 :] if ln.strip() and not ln.lstrip().startswith("#")]
                 self.assertEqual([], between, f"{name}: nothing executable may sit between the param( ) block and the guard")
+                # r19 (carried adversary A5 on 03ebd5d2, sibling): the marker is a comment, so a copy of it (or of the whole guard) in a
+                # here-string could stand first; the LIVE guard line must be the first live code after the param( ) block too.
+                mask = _ps_code_mask(text).split("\n")
+                guard = text.count("\n", 0, _launcher_guard_line(text, f"{name} guard").start())
+                param_close = max(i for i, ln in enumerate(mask[:guard]) if ln.strip() == ")")
+                self.assertEqual([], [ln for ln in mask[param_close + 1:guard] if ln.strip()],
+                                 f"{name}: live code sits between the param( ) block and the live guard")
 
 
 class LauncherCensusTests(unittest.TestCase):
@@ -7556,9 +7957,10 @@ class LauncherGuardBlockTests(unittest.TestCase):
     def _guard_block(name: str) -> str:
         lines = (PROFILING / name).read_text(encoding="utf-8").splitlines()
         # r13 (adversary pass 25 A5 sibling): exactly one guard condition line, or which copy runs is ambiguous. r16: the guard starts at
-        # that line (the hosts are literals inside it; no list assignment precedes it).
-        start = _only_match(LAUNCHER_GUARD_IF_START, "\n".join(lines), 0, f"{name} guard start").group(0)
-        start = lines.index(start)
+        # that line (the hosts are literals inside it; no list assignment precedes it). r19 (A5 on 03ebd5d2): the LIVE line, so a guard
+        # kept in an unused here-string is never the block that runs.
+        text = "\n".join(lines)
+        start = text.count("\n", 0, _launcher_guard_line(text, f"{name} guard start").start())
         end = next(i for i in range(start, len(lines)) if lines[i].strip() == "}")
         return "\n".join(lines[start : end + 1])
 
@@ -7843,8 +8245,8 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
     def _guard_condition(name: str) -> str:
         lines = (PROFILING / name).read_text(encoding="utf-8").splitlines()
         # r13 (adversary pass 25 A5 sibling): exactly one guard condition line, or which copy runs is ambiguous. r16: the hosts are
-        # literals inside it, so the condition alone is the whole guard decision.
-        start = _only_match(LAUNCHER_GUARD_IF_START, "\n".join(lines), 0, f"{name} guard start").group(0)
+        # literals inside it, so the condition alone is the whole guard decision. r19 (A5 on 03ebd5d2): the LIVE line.
+        start = _launcher_guard_line("\n".join(lines), f"{name} guard start").group(0)
         cond = re.fullmatch(r"if \((.*)\) \{", start)
         if cond is None:
             raise AssertionError(f"{name}: the guard if-line changed shape: {start!r}")
