@@ -242,6 +242,9 @@ constexpr ULONG kNtThreadStateWaiting = 5;         // KTHREAD_STATE Waiting
 // not a blocking pthread_mutex_lock, so a queued run sits in DelayExecution (4). It is still voluntary, and still
 // only reachable after the wait timer started (the run's arrival count, mlv_stage_timing_now, then that loop), so
 // it proves the same thing. r13's pipeline-full on 471437e3 failed both contention rows at :433/:456 without it.
+// r21 (Grok CoS G8): past its yield slices that loop now sleeps on a condition variable (SleepConditionVariableSRW) that
+// the release wakes, which a waiting thread shows as WrAlertByThreadId (37), already accepted; DelayExecution (4) stays
+// accepted for an older build's Sleep(1).
 bool isUserWaitReason(ULONG reason) { return reason == 4 || reason == 6 || reason == 13 || reason == 37; }
 
 typedef LONG(WINAPI * NtQuerySystemInformationFn)(ULONG, PVOID, ULONG, PULONG);

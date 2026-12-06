@@ -1216,13 +1216,72 @@ static void llrawproc_gpu_recon_fill_backend_info(llrpGpuPlaybackReconBackendInf
  * relative and monotonic; the earlier pthread_mutex_timedlock slice took an absolute CLOCK_REALTIME deadline, so a wall clock
  * stepped back after it was read stretched the slice by the step before the wedge was read again. So a waiter leaves at most
  * one pause after the wedge is set; r16 (pass 28 A2): the slice that wins re-reads the wedge and lets go on it. 1: held. Tests replace one attempt with llrpSetGpuReconLockSliceForTesting
- * (the slice index in, 0 acquired / non-zero busy back; no pause is taken under it), so the bound is swept without real time. */
+ * (the slice index in, 0 acquired / non-zero busy back; no pause is taken under it), so the bound is swept without real time.
+ *
+ * r21 (Grok CoS G8 on 471437e3, option b): past the yield slices the pause is no longer Sleep(1). A Sleep(1) poller could
+ * miss the handoff (it slept through a release, and a worker that let go and took the mutex again won every time), and it
+ * paid up to one timer tick per slice on the playback path. It now waits on a condition variable that every release of the
+ * backend mutex and every wedge set wakes (llrawproc_gpu_recon_wake_waiters), as the old blocking pthread_mutex_lock was
+ * woken by the release, so a busy mutex is taken in the slice after its release. The release count is read before each
+ * attempt, so a release between the attempt and the wait ends the wait at once (no lost wake). The wait's relative timeout
+ * (LLRAWPROC_GPU_RECON_LOCK_BACKSTOP_MS, no wall clock) is only a backstop for the one wedge that nothing sets: a probe
+ * thread's own deadline passing (llrpGpuPlaybackReconWedged reads it from the performance counter). Tests drive the wait
+ * past the yield slices with llrpSetGpuReconLockWaitForTesting (called where the wait would be, under the slice seam), set
+ * the backstop with llrpSetGpuReconLockBackstopMsForTesting, and read llrpGpuReconLockBusySlicesForTesting (busy slices,
+ * counted on the contended path only). */
 #define LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES 64u
+#define LLRAWPROC_GPU_RECON_LOCK_BACKSTOP_MS 16u
 static int (* volatile g_llrawproc_gpu_recon_lock_slice_for_testing)(unsigned slice) = NULL;
+static void (* volatile g_llrawproc_gpu_recon_lock_wait_for_testing)(unsigned slice) = NULL;
+static SRWLOCK g_llrawproc_gpu_recon_release_gate = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_llrawproc_gpu_recon_release_cv = CONDITION_VARIABLE_INIT;
+static volatile LONG g_llrawproc_gpu_recon_release_epoch = 0;
+static volatile LONG g_llrawproc_gpu_recon_lock_backstop_ms = (LONG)LLRAWPROC_GPU_RECON_LOCK_BACKSTOP_MS;
+static volatile LONG g_llrawproc_gpu_recon_lock_busy_slices = 0;
 void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice));
 void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice))
 {
     g_llrawproc_gpu_recon_lock_slice_for_testing = slice;
+}
+
+void llrpSetGpuReconLockWaitForTesting(void (*wait)(unsigned slice));
+void llrpSetGpuReconLockWaitForTesting(void (*wait)(unsigned slice))
+{
+    g_llrawproc_gpu_recon_lock_wait_for_testing = wait;
+}
+
+/* 0 restores the default backstop */
+void llrpSetGpuReconLockBackstopMsForTesting(unsigned long ms);
+void llrpSetGpuReconLockBackstopMsForTesting(unsigned long ms)
+{
+    InterlockedExchange(&g_llrawproc_gpu_recon_lock_backstop_ms, ms ? (LONG)ms : (LONG)LLRAWPROC_GPU_RECON_LOCK_BACKSTOP_MS);
+}
+
+long llrpGpuReconLockBusySlicesForTesting(void);
+long llrpGpuReconLockBusySlicesForTesting(void)
+{
+    return InterlockedCompareExchange(&g_llrawproc_gpu_recon_lock_busy_slices, 0, 0);
+}
+
+/* r21 (G8): called after every release of the backend mutex, and by a wedge set: a waiter that read the release count
+ * before its failed attempt sees it change (under the gate) or is woken from the wait. */
+static void llrawproc_gpu_recon_wake_waiters(void)
+{
+    AcquireSRWLockExclusive(&g_llrawproc_gpu_recon_release_gate);
+    InterlockedIncrement(&g_llrawproc_gpu_recon_release_epoch);
+    ReleaseSRWLockExclusive(&g_llrawproc_gpu_recon_release_gate);
+    WakeAllConditionVariable(&g_llrawproc_gpu_recon_release_cv);
+}
+
+/* r21 (G8): one wait slice. Returns at a release or a wedge set after `released` was read, at the backstop, or at once
+ * when either already happened. The timeout is relative (no wall clock). */
+static void llrawproc_gpu_recon_wait_for_release(LONG released)
+{
+    AcquireSRWLockExclusive(&g_llrawproc_gpu_recon_release_gate);
+    if(InterlockedCompareExchange(&g_llrawproc_gpu_recon_release_epoch, 0, 0) == released && !llrpGpuPlaybackReconWedged())
+        (void)SleepConditionVariableSRW(&g_llrawproc_gpu_recon_release_cv, &g_llrawproc_gpu_recon_release_gate,
+                                        (DWORD)InterlockedCompareExchange(&g_llrawproc_gpu_recon_lock_backstop_ms, 0, 0), 0);
+    ReleaseSRWLockExclusive(&g_llrawproc_gpu_recon_release_gate);
 }
 
 static int llrawproc_gpu_recon_lock_slice(unsigned slice)
@@ -1237,12 +1296,18 @@ static int llrawproc_gpu_recon_lock_unless_wedged(void)
     unsigned slice = 0;
     for(;;)
     {
+        const LONG released = InterlockedCompareExchange(&g_llrawproc_gpu_recon_release_epoch, 0, 0);   /* r21 (G8): before the attempt */
         if(llrawproc_gpu_recon_lock_slice(slice) == 0) { if(!llrpGpuPlaybackReconWedged()) return 1; pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); return 0; }
+        InterlockedIncrement(&g_llrawproc_gpu_recon_lock_busy_slices);
         if(llrpGpuPlaybackReconWedged()) return 0;
         if(!g_llrawproc_gpu_recon_lock_slice_for_testing)
         {
             if(slice < LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES) SwitchToThread();
-            else Sleep(1);
+            else llrawproc_gpu_recon_wait_for_release(released);
+        }
+        else if(slice >= LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES && g_llrawproc_gpu_recon_lock_wait_for_testing)
+        {
+            g_llrawproc_gpu_recon_lock_wait_for_testing(slice);
         }
         ++slice;
     }
@@ -1260,6 +1325,7 @@ int llrpGpuPlaybackReconGetBackendInfo(llrpGpuPlaybackReconBackendInfo_t * info)
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     llrawproc_gpu_recon_fill_backend_info(info);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return 1;
 }
 
@@ -1280,6 +1346,7 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     llrawproc_gpu_recon_fill_backend_info(info);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return 1;
 }
 
@@ -1307,6 +1374,7 @@ static MLV_THREAD_LOCAL LONGLONG g_llrawproc_gpu_recon_probe_deadline_qpc = 0;  
 void llrpGpuPlaybackReconSetWedged(int wedged)
 {
     InterlockedExchange(&g_llrawproc_gpu_recon_wedged, wedged ? 1 : 0);
+    if(wedged) llrawproc_gpu_recon_wake_waiters();   /* r21 (G8): a waiter in the backend-lock wait reads the wedge now */
 }
 void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long sampled_qpc, long long remaining_us) { LARGE_INTEGER freq; g_llrawproc_gpu_recon_probe_deadline_qpc = 0; if(QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) g_llrawproc_gpu_recon_probe_deadline_qpc = (LONGLONG)sampled_qpc + (LONGLONG)((double)remaining_us * (double)freq.QuadPart / 1000000.0); }   /* r18 (a3ad0e1d:A1; 6a14e44d:A1): what was left when the caller measured it, from a clock sampled BEFORE that measure, so a pause can only bring the deadline earlier */
 int llrpGpuPlaybackReconWedged(void)
@@ -2429,6 +2497,7 @@ int llrpInstallFakeGpuPlaybackReconBackendForTesting(int install)
         g_llrawproc_fake_gpu_backend_installed = 0;
     }
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return 1;
 }
 
@@ -2446,6 +2515,7 @@ int llrpFakeGpuBackendFailCreateForTesting(void)
     llrawproc_gpu_export_backend_create_failed(g, "<in-process-fake>", "fake-test-backend");
     g_llrawproc_fake_gpu_backend_installed = 0;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return 1;
 }
 
@@ -2460,7 +2530,7 @@ void llrpHoldGpuReconBackendMutexForTesting(int hold)
         pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
         llrawproc_gpu_recon_drain_deferred_releases_locked();
     }
-    else pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    else { pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); llrawproc_gpu_recon_wake_waiters(); }
 }
 
 /* GPU-DEVICE-LOSS-SELF-HEAL-1 r10 test-only: how many frames have passed
@@ -2511,6 +2581,7 @@ int llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting(int present)
     /* DUALISO-CONFIGURE-CACHE-1: the symbol came or went, so what was last told to it is unknown. */
     g->notch_configured = 0;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return 1;
 }
 
@@ -2525,6 +2596,7 @@ int llrpSetFakeGpuBackendIsoPatternSymbolForTesting(int present)
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     g->set_iso_pattern = present ? llrawproc_fake_gpu_backend_set_iso_pattern : NULL;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return 1;
 }
 
@@ -2539,6 +2611,7 @@ int llrpSetFakeGpuBackendAmazeFrameSymbolForTesting(int present)
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     g->set_amaze_frame = present ? llrawproc_fake_gpu_backend_set_amaze_frame : NULL;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return 1;
 }
 
@@ -2941,6 +3014,7 @@ static int llrawproc_gpu_export_amaze_symbol_present(void)
     if(!llrpGpuCudaSuppressed() && llrawproc_gpu_export_backend_available(0))
         present = g_llrawproc_gpu_export_backend.set_amaze_frame != NULL;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return present;
 }
 
@@ -3345,6 +3419,7 @@ static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll
     }
     llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     llrawproc_gpu_stage_telemetry_emit_refused(sink, refused);
     return available;
 }
@@ -3367,6 +3442,7 @@ int llrpGpuPlaybackReconDrainCudaErrorsAtTeardown(int wait_ms)
     llrawproc_gpu_stage_telemetry_take_leftovers(g, leftovers);
     llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     llrawproc_gpu_recon_after_unlock_for_testing();
     return llrawproc_gpu_stage_telemetry_emit_leftovers(sink, leftovers);
 }
@@ -3477,7 +3553,7 @@ int llrpGpuPlaybackReconPreuploadFrame(uint64_t frame_id,
         }
     }
     if(telemetry_entered) llrawproc_gpu_suppress_on_device_loss_locked(&telemetry_event, 1);
-    if(locked) pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(locked) { pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); llrawproc_gpu_recon_wake_waiters(); }
     if(bypass_claimed)
     {
         InterlockedDecrement(&g_llrawproc_gpu_preupload_bypass_active);
@@ -3662,6 +3738,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
         llrawproc_gpu_recon_drain_deferred_releases_locked();
         llrawproc_gpu_split_book_suppressed_wait(split_lock_start_s);
         pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+        llrawproc_gpu_recon_wake_waiters();
         if(rc_out) *rc_out = LLRP_GPU_PLAYBACK_RECON_RC_CUDA_SUPPRESSED;
         return 0;
     }
@@ -3685,6 +3762,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
         llrawproc_gpu_stage_telemetry_take_refused(refused);
         llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);
         pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+        llrawproc_gpu_recon_wake_waiters();
         llrawproc_gpu_stage_telemetry_emit_refused(refused_sink, refused);
         return 0;
     }
@@ -3692,6 +3770,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     {
         llrawproc_gpu_split_book_held_refusal(split_lock_acquired_s);
         pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+        llrawproc_gpu_recon_wake_waiters();
         if(rc_out) *rc_out = -3;
         return 0;
     }
@@ -3730,6 +3809,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
         ++g->clip_dims_change_refusals;
         llrawproc_gpu_split_book_held_refusal(split_lock_acquired_s);
         pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+        llrawproc_gpu_recon_wake_waiters();
         if(rc_out) *rc_out = LLRP_GPU_PLAYBACK_RECON_RC_CLIP_DIMS_BUSY;
         return 0;
     }
@@ -3738,6 +3818,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
         /* An older DLL: a reduced recon without the notch shows the ISO mesh. */
         llrawproc_gpu_split_book_held_refusal(split_lock_acquired_s);
         pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+        llrawproc_gpu_recon_wake_waiters();
         if(rc_out) *rc_out = LLRP_GPU_PLAYBACK_RECON_RC_NO_REDUCED_ISO_NOTCH;
         return 0;
     }
@@ -4193,6 +4274,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     llrawproc_gpu_suppress_on_device_loss_locked(telemetry_events, telemetry_event_count);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     llrawproc_gpu_recon_after_unlock_for_testing();
 
     if(telemetry_sink)
@@ -4269,6 +4351,7 @@ int llrpGpuPlaybackReconResetGlTextureResources(void)
     if(telemetry_sink) llrawproc_gpu_stage_telemetry_take_leftovers(g, leftovers);
     if(telemetry_sink) llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     llrawproc_gpu_recon_after_unlock_for_testing();
     if(telemetry_sink) llrawproc_gpu_stage_telemetry_emit_leftovers(telemetry_sink, leftovers);
     return ok;
@@ -4799,6 +4882,7 @@ int llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture(unsigned int gl_texture
      * ahead of the unlock, as in every other capturing section. */
     if(copy_captured) llrawproc_gpu_suppress_on_device_loss_locked(&copy_event, 1);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     if(copy_captured)
         llrawproc_gpu_stage_telemetry_emit(telemetry_sink, &copy_event, rc != 0);
 
@@ -4821,6 +4905,7 @@ int llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(uint64_t token)
             llrawproc_gpu_recon_drain_deferred_releases_locked();
             rc = llrawproc_gpu_recon_release_token_locked(token);
             pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+            llrawproc_gpu_recon_wake_waiters();
             InterlockedIncrement64(&g_llrawproc_gpu_release_sync);
             return rc == 0 || rc == 1;
         }
@@ -4832,6 +4917,7 @@ int llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(uint64_t token)
             {
                 llrawproc_gpu_recon_drain_deferred_releases_locked();
                 pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+                llrawproc_gpu_recon_wake_waiters();
             }
             return 1;
         }
@@ -4845,6 +4931,7 @@ int llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(uint64_t token)
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     rc = llrawproc_gpu_recon_release_token_locked(token);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     InterlockedIncrement64(&g_llrawproc_gpu_release_sync);
 
     return rc == 0 || rc == 1;
@@ -4861,6 +4948,7 @@ int llrpGpuPlaybackReconRetainedOutstandingCount(void)
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     count = g_llrawproc_gpu_export_backend.retained_outstanding_count;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return count;
 }
 
@@ -4873,6 +4961,7 @@ uint64_t llrpGpuPlaybackReconClipDimsChangeRefusals(void)
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     refusals = g_llrawproc_gpu_export_backend.clip_dims_change_refusals;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return refusals;
 }
 
@@ -4889,6 +4978,7 @@ int llrpGpuPlaybackReconReducedIsoNotchAvailable(void)
         available = g->set_reduced_iso_notch ? 1 : 0;
     }
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return available;
 }
 
@@ -5048,6 +5138,24 @@ void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice));
 void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice))
 {
     (void)slice;
+}
+
+void llrpSetGpuReconLockWaitForTesting(void (*wait)(unsigned slice));
+void llrpSetGpuReconLockWaitForTesting(void (*wait)(unsigned slice))
+{
+    (void)wait;
+}
+
+void llrpSetGpuReconLockBackstopMsForTesting(unsigned long ms);
+void llrpSetGpuReconLockBackstopMsForTesting(unsigned long ms)
+{
+    (void)ms;
+}
+
+long llrpGpuReconLockBusySlicesForTesting(void);
+long llrpGpuReconLockBusySlicesForTesting(void)
+{
+    return 0;
 }
 
 int llrpResetGpuExportBackendForTesting(void);

@@ -42,6 +42,9 @@ extern "C" int llrpSetGpuReconCreateForTesting(void *(*create)(const char *backe
 extern "C" int llrpNoteReleasedCudaErrorForTesting(int channel, int code);
 extern "C" void llrpHoldGpuReconBackendMutexForTesting(int hold);
 extern "C" void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice));
+extern "C" void llrpSetGpuReconLockWaitForTesting(void (*wait)(unsigned slice));   // r21 (Grok CoS G8)
+extern "C" void llrpSetGpuReconLockBackstopMsForTesting(unsigned long ms);
+extern "C" long llrpGpuReconLockBusySlicesForTesting(void);
 
 #define ASSERT_QSTR_EQ(EXPECTED, ACTUAL) \
     ASSERT_EQ(std::string(QString(EXPECTED).toStdString()), std::string(QString(ACTUAL).toStdString()))
@@ -1632,6 +1635,127 @@ TEST(PlaybackBackendApply, TheBackendLockWaitLeavesInTheSliceTheWedgeIsSetSweptA
         }
     }
     ASSERT_EQ(41 * 6, points);
+}
+
+namespace
+{
+// r21 (Grok CoS G8): the slices the wait seam was called in, where the real helper waits for a release
+std::vector<unsigned> g_waitSlices;
+void waitForSweep(unsigned slice) { g_waitSlices.push_back(slice); }
+} // namespace
+
+// r21 (Grok CoS G8 on 471437e3, option b), TIMING-BOUND-SWEEP: the wait loop's timing inputs are the slice the wedge is set
+// in, the slice the holder lets go in, and the boundary where the yield slices end (64). Swept with the slice seam (no real
+// time) across that boundary: wedge slice 0..80 against a holder that lets go in slice 0, 1, 63, 64, 65, 70, 80 or never.
+// The waiter still leaves in the slice the wedge is set or takes the mutex in the slice it comes free (as r13 pinned), and
+// every busy slice from 64 on, and only those, is a wait for the release (not a Sleep(1) poll): one wait per busy unwedged
+// slice past the yields, in order, and none in the slice that reads the wedge.
+TEST(PlaybackBackendApply, PastTheYieldSlicesEachBusySliceWaitsForTheReleaseSweptAcrossTheBoundary)
+{
+    Scope scope;
+    llrpGpuPlaybackReconSetWedged(0);
+    const int acquireCases[] = {0, 1, 63, 64, 65, 70, 80, -1};
+    int points = 0;
+    struct SeamScope
+    {
+        SeamScope() { llrpSetGpuReconLockSliceForTesting(sliceForSweep); llrpSetGpuReconLockWaitForTesting(waitForSweep); }
+        ~SeamScope()
+        {
+            llrpSetGpuReconLockSliceForTesting(nullptr);
+            llrpSetGpuReconLockWaitForTesting(nullptr);
+            llrpGpuPlaybackReconSetWedged(0);
+        }
+    } seam;
+    for (int wedgeAt = 0; wedgeAt <= 80; ++wedgeAt)
+    {
+        for (int acquireAt : acquireCases)
+        {
+            llrpGpuPlaybackReconSetWedged(0);
+            g_sliceCalls.store(0);
+            g_waitSlices.clear();
+            g_sliceWedgeAt = wedgeAt;
+            g_sliceAcquireAt = acquireAt;
+            const long busyBefore = llrpGpuReconLockBusySlicesForTesting();
+            const int count = llrpGpuPlaybackReconRetainedOutstandingCount();
+            const int calls = g_sliceCalls.load();
+            const long busy = llrpGpuReconLockBusySlicesForTesting() - busyBefore;
+            llrpGpuPlaybackReconSetWedged(0);
+            const bool acquiredFirst = acquireAt >= 0 && acquireAt < wedgeAt;
+            const int endSlice = acquiredFirst ? acquireAt : wedgeAt;   // the slice that takes the mutex or reads the wedge
+            llrpGpuPlaybackReconBackendInfo_t info;
+            ASSERT_EQ(endSlice + 1, calls);
+            // the slice that takes the mutex is not busy (a take in the wedge's own slice included); a busy slice that
+            // reads the wedge is
+            const bool tookInEndSlice = acquireAt >= 0 && acquireAt <= wedgeAt;
+            ASSERT_EQ(tookInEndSlice ? (long)endSlice : (long)endSlice + 1, busy);
+            if (acquiredFirst) ASSERT_TRUE(count != LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN);
+            else ASSERT_EQ((int)LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN, count);
+            ASSERT_EQ(1, llrpGpuPlaybackReconGetBackendInfoWithin(&info, 0));   // nothing kept
+            const int expectedWaits = endSlice > 64 ? endSlice - 64 : 0;
+            ASSERT_EQ(expectedWaits, (int)g_waitSlices.size());
+            for (int i = 0; i < expectedWaits; ++i) ASSERT_EQ((unsigned)(64 + i), g_waitSlices[(size_t)i]);
+            ++points;
+        }
+    }
+    ASSERT_EQ(81 * 8, points);
+}
+
+// r21 (Grok CoS G8 on 471437e3, option b): two real threads, no slice seam. The main thread holds the backend mutex (as a
+// stuck or long backend call does); one waiter, then two, ask for the outstanding count. Past its 64 yield slices each waiter
+// sleeps in the release wait: across a 100 ms hold its busy slices stay at 65 (the 64 yields and the one slice that entered
+// the wait; a Sleep(1) poller would add one per timer tick), and the release (or, in the second half, the wedge) wakes it at
+// once. The backstop is set to 2000 ms so a missed wake shows as a waiter still asleep at the 1 s check, not as a hang.
+TEST(PlaybackBackendApply, AWaiterPastTheYieldSlicesSleepsUntilTheReleaseOrTheWedgeWakesIt)
+{
+    Scope scope;
+    llrpGpuPlaybackReconSetWedged(0);
+    struct BackstopScope
+    {
+        BackstopScope() { llrpSetGpuReconLockBackstopMsForTesting(2000); }
+        ~BackstopScope() { llrpSetGpuReconLockBackstopMsForTesting(0); llrpGpuPlaybackReconSetWedged(0); }
+    } backstop;
+    using Clock = std::chrono::steady_clock;
+    for (int wedgeInstead = 0; wedgeInstead <= 1; ++wedgeInstead)
+    {
+        for (int waiters = 1; waiters <= 2; ++waiters)
+        {
+            llrpHoldGpuReconBackendMutexForTesting(1);
+            const long before = llrpGpuReconLockBusySlicesForTesting();
+            std::atomic<int> done{0};
+            std::vector<int> counts((size_t)waiters, 0);
+            std::vector<std::thread> threads;
+            for (int w = 0; w < waiters; ++w)
+                threads.emplace_back([&counts, &done, w]() {
+                    counts[(size_t)w] = llrpGpuPlaybackReconRetainedOutstandingCount();
+                    done.fetch_add(1);
+                });
+            const long entered = 65L * waiters;
+            const Clock::time_point enterBy = Clock::now() + std::chrono::seconds(10);
+            while (llrpGpuReconLockBusySlicesForTesting() - before < entered && Clock::now() < enterBy) std::this_thread::yield();
+            const long atEntry = llrpGpuReconLockBusySlicesForTesting() - before;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            const long held = llrpGpuReconLockBusySlicesForTesting() - before;
+            const int doneWhileHeld = done.load();
+            if (wedgeInstead) llrpGpuPlaybackReconSetWedged(1);
+            else llrpHoldGpuReconBackendMutexForTesting(0);
+            const Clock::time_point leaveBy = Clock::now() + std::chrono::seconds(1);
+            while (done.load() < waiters && Clock::now() < leaveBy) std::this_thread::yield();
+            const int leftInTime = done.load();
+            if (wedgeInstead) llrpHoldGpuReconBackendMutexForTesting(0);
+            for (std::thread &t : threads) t.join();
+            llrpGpuPlaybackReconSetWedged(0);
+            fprintf(stderr, "    wedge=%d waiters=%d atEntry=%ld held=%ld left=%d\n", wedgeInstead, waiters, atEntry, held, leftInTime);
+            ASSERT_TRUE(atEntry >= entered && atEntry <= entered + waiters);
+            ASSERT_EQ(0, doneWhileHeld);
+            ASSERT_TRUE(held <= entered + waiters);   // asleep across the hold: at most one spurious wake per waiter
+            ASSERT_EQ(waiters, leftInTime);           // woken by the release or the wedge, not by the 2000 ms backstop
+            for (int c : counts)
+            {
+                if (wedgeInstead) ASSERT_EQ((int)LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN, c);
+                else ASSERT_TRUE(c != LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN);
+            }
+        }
+    }
 }
 
 // r11 (adversary A4 on 73f48105): a preset start whose recon probe timed out still requests GPU AMaZE, whose create (on the
