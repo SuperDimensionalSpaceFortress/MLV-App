@@ -180,12 +180,11 @@ static void restoreHeadlessLookAssistBaseline( ReceiptSettings *receipt )
     receipt->setVibrance( receipt->lookAssistBaselineVibrance() );
     receipt->setShadows( receipt->lookAssistBaselineShadows() );
     receipt->setHighlights( receipt->lookAssistBaselineHighlights() );
-    /* RAW-LEVELS-AUTO-DETECT-1: levels with a provenance (auto / user / header pinned / pasted) are not Look Assist's */
-    if( !rawlevels::sourceOwnsLevels( receipt->rawLevelsSource() ) )
-    {
-        receipt->setRawBlack( receipt->lookAssistBaselineRawBlack() );
-        receipt->setRawWhite( receipt->lookAssistBaselineRawWhite() );
-    }
+    /* RAW-LEVELS-AUTO-DETECT-1: a level that was decided (user / header pinned / pasted, or a level the validator decided)
+     * is not Look Assist's; r13 (B1): an abstained level is, as on fork/master */
+    const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( receipt );
+    if( !owned.black ) receipt->setRawBlack( receipt->lookAssistBaselineRawBlack() );
+    if( !owned.white ) receipt->setRawWhite( receipt->lookAssistBaselineRawWhite() );
     receipt->setChromaSmooth( qBound( 0, receipt->lookAssistBaselineChromaSmooth(), 3 ) );
     restoreHeadlessLookAssistGradationCurve( receipt );
 }
@@ -195,22 +194,29 @@ static void applyHeadlessRawLevelsAutoFix( ReceiptSettings *receipt,
                                            processingObject_t *processingObject )
 {
     if( !receipt || !mlvObject || !processingObject ) return;
-    /* RAW-LEVELS-AUTO-DETECT-1: the validator (or the user) decided these levels; Look Assist leaves them alone. */
-    if( rawlevels::sourceOwnsLevels( receipt->rawLevelsSource() ) ) return;
+    /* RAW-LEVELS-AUTO-DETECT-1: a level the user or the validator decided is left alone. r13 (fable / opus key3 r12 B1):
+     * per level, and an abstained level was decided by nobody, so it gets fork/master's correction (a header black outside
+     * 1700..2200 at 14 bits becomes the canonical black), as the GUI's Look Assist applies it. */
+    const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( receipt );
+    if( owned.black && owned.white ) return;
     /* r2 pass 3 A9 (f89f0590): with Raw Fix OFF the GUI renders the header pair whatever Look Assist puts on the sliders
      * (on_horizontalSliderRaw*_valueChanged), so batch leaves the runtime levels at the header too. */
     if( !receipt->rawFixesEnabled() ) return;
 
-    const uint16_t black = headlessAutoCorrectRawBlackLevel( mlvObject );
-    const uint16_t white = headlessAutoCorrectRawWhiteLevel( receipt, mlvObject );
-
-    receipt->setRawBlack( black * 10 );
-    receipt->setRawWhite( white );
-
-    setMlvBlackLevel( mlvObject, black );
-    processingSetBlackLevel( processingObject, black, getMlvBitdepth( mlvObject ) );
-    setMlvWhiteLevel( mlvObject, white );
-    processingSetWhiteLevel( processingObject, white, getMlvBitdepth( mlvObject ) );
+    if( !owned.black )
+    {
+        const uint16_t black = headlessAutoCorrectRawBlackLevel( mlvObject );
+        receipt->setRawBlack( black * 10 );
+        setMlvBlackLevel( mlvObject, black );
+        processingSetBlackLevel( processingObject, black, getMlvBitdepth( mlvObject ) );
+    }
+    if( !owned.white )
+    {
+        const uint16_t white = headlessAutoCorrectRawWhiteLevel( receipt, mlvObject );
+        receipt->setRawWhite( white );
+        setMlvWhiteLevel( mlvObject, white );
+        processingSetWhiteLevel( processingObject, white, getMlvBitdepth( mlvObject ) );
+    }
     llrpResetFpmStatus( mlvObject );
     llrpResetBpmStatus( mlvObject );
     llrpResetDngBWLevels( mlvObject );

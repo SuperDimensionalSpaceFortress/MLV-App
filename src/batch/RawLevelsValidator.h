@@ -153,7 +153,7 @@ QString clipKey( mlvObject_t *mlvObject );
 bool verdictIsComplete( const Verdict &verdict, uint32_t frameCount );
 
 /* Applies the precedence table and writes rawBlack (x10) / rawWhite plus provenance into the receipt:
- *   forceRemeasure          -> measure; CORRECTED -> measured, else header; source 1
+ *   forceRemeasure          -> measure; CORRECTED -> measured, else header; source 1 (0 when nothing was decided)
  *   2 user                  -> keep the levels; measure (once per stamp) and record the disagreement only
  *   3 header pinned         -> header
  *   1 auto, same stamp      -> reuse without measuring
@@ -161,6 +161,8 @@ bool verdictIsComplete( const Verdict &verdict, uint32_t frameCount );
  *   4 pasted                -> measure once, judged against the PASTED pair (r12): parts the data contradicts are
  *                              corrected (source 1 when the pair is then the verdict's), else the pasted values stay
  *   0 legacy == header / -1 -> validate (source 1); disabled -> source 5, no measurement
+ *   (r13: wherever a measurement is applied as auto, a full abstention or an incomplete measurement leaves source 0,
+ *    the header pair, so Look Assist keeps fork/master's correction; see levelsOwnership)
  *   0 legacy != header      -> treated as user (source 2)
  *   5 off                   -> keep, no measurement
  * The stamp is (validator version, header black, header white), and it is reused only when THIS process measured it
@@ -178,9 +180,17 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
  * routes (--default-receipt and the auto-detected default). */
 void clearClipLocalRawLevels( ReceiptSettings *receipt );
 
-/* Sources whose levels were decided on purpose: the sanitizer, Look Assist's raw-level auto fix and its baseline
- * restore leave the receipt's levels alone for these (1 auto, 2 user, 3 header pinned, 4 pasted). */
-bool sourceOwnsLevels( int source );
+/* r13 (fable / opus key3 r12 B1): which of the receipt's levels were DECIDED, per level. Look Assist's raw-level auto fix
+ * and its baseline restore leave an owned level alone and treat every other one as fork/master did. A user, header-pinned
+ * or pasted pair owns both levels. An auto pair owns only a level its stored verdict decided (agrees / corrected) from a
+ * complete measurement: an abstention, or an incomplete measurement (frames / budget / error), decided nothing. Any other
+ * source (0 legacy, 5 validation off) owns neither. */
+struct LevelsOwnership
+{
+    bool black = false;
+    bool white = false;
+};
+LevelsOwnership levelsOwnership( ReceiptSettings *receipt );
 
 /* The ONE field string for the GUI log (raw_levels.validate) and the batch log ([BATCH] RAW_LEVELS). */
 QString formatRawLevelsFields( const Resolution &resolution );

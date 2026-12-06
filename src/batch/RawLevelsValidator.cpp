@@ -834,9 +834,26 @@ void clearClipLocalRawLevels( ReceiptSettings *receipt )
     receipt->setLookAssistBaselineRawWhite( -1 );
 }
 
-bool sourceOwnsLevels( int source )
+LevelsOwnership levelsOwnership( ReceiptSettings *receipt )
 {
-    return source == SourceAuto || source == SourceUser || source == SourceHeaderPinned || source == SourcePasted;
+    LevelsOwnership owned;
+    if( !receipt ) return owned;
+    const int source = receipt->rawLevelsSource();
+    if( source == SourceUser || source == SourceHeaderPinned || source == SourcePasted )
+    {
+        owned.black = true;
+        owned.white = true;
+        return owned;
+    }
+    if( source != SourceAuto ) return owned;
+    /* the ONE strict reader of a stored result: well-formed, no incomplete-measurement reason, and every decided level
+     * names its measurement */
+    QString black;
+    QString white;
+    if( !storedVerdictIsMeasured( receipt, &black, &white ) ) return owned;
+    owned.black = black != QLatin1String( "abstain" );
+    owned.white = white != QLatin1String( "abstain" );
+    return owned;
 }
 
 Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
@@ -957,7 +974,13 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
     {
         receipt->setRawBlack( r.verdict.blackToApply * 10 );
         receipt->setRawWhite( r.verdict.whiteToApply );
-        receipt->setRawLevelsSource( SourceAuto );
+        /* r13 (fable / opus key3 r12 B1): only a verdict that DECIDED a level takes the levels (source auto). A full
+         * abstention, which includes every incomplete measurement (frames / budget / error abstain both), decided nothing:
+         * the levels stay unowned (legacy, the header pair) so headless Look Assist still applies fork/master's correction,
+         * as the GUI does. A decided level stays auto even when the stamp is not reusable; levelsOwnership says which. */
+        const bool decided = r.verdict.black != Decision::Abstain
+                          || r.verdict.white != Decision::Abstain;
+        receipt->setRawLevelsSource( decided ? SourceAuto : SourceLegacy );
     };
     const bool stampCurrent = stampMatches( receipt, input.headerBlack, input.headerWhite, key, input.bpp );
 
@@ -1149,7 +1172,8 @@ QString tooltipText( ReceiptSettings *receipt )
                 .arg( headerBlack ).arg( headerWhite ).arg( levelText( black, white ) );
         return QString();
     }
-    if( receipt->rawLevelsSource() == SourceAuto )
+    /* r13 (B1): a full abstention now leaves source 0 with its stamp; it is still "unverified" */
+    if( receipt->rawLevelsSource() == SourceAuto || receipt->rawLevelsSource() == SourceLegacy )
     {
         const QString reason = blackToken.startsWith( QLatin1String( "abstain:" ) ) ? blackToken.mid( 8 )
                              : whiteToken.startsWith( QLatin1String( "abstain:" ) ) ? whiteToken.mid( 8 ) : QString();

@@ -1900,3 +1900,128 @@ TEST(RawLevelsValidator, R12B5_TheBadgeShowsOnlyAMeasurementThisProcessMade)
     resolve( &measured, clip, h );
     ASSERT_TRUE( rawlevels::tooltipText( &measured ).startsWith( QStringLiteral( "levels corrected: header 2174/16200 -> 2048/" ) ) );
 }
+
+// r13 (fable / opus key3 r12 B1): a level is owned only when it was DECIDED. Every source (0..5, plus an unknown 9) times
+// every stored black and white token the verdict text can carry (decided, abstained with a complete reason, abstained with
+// an incomplete reason, malformed), checked against an independent oracle written from the contract text: user / header
+// pinned / pasted own both; auto owns a level whose token is "agrees" or "corrected" when neither token names an incomplete
+// measurement (frames, budget, error) and the text is well formed; nothing else owns anything.
+TEST(RawLevelsValidator, R13B1_OwnershipIsPerDecidedLevel)
+{
+    const QStringList blackTokens = { QStringLiteral( "corrected" ), QStringLiteral( "agrees" ),
+                                      QStringLiteral( "abstain:black_unconfirmed" ), QStringLiteral( "abstain:budget" ),
+                                      QStringLiteral( "abstain:frames" ), QStringLiteral( "abstain:error" ),
+                                      QStringLiteral( "abstain" ), QStringLiteral( "uncorrected" ) };
+    const QStringList whiteTokens = { QStringLiteral( "corrected" ), QStringLiteral( "agrees" ),
+                                      QStringLiteral( "abstain:no_clipped_highlights" ), QStringLiteral( "abstain:budget" ),
+                                      QStringLiteral( "abstain:error" ), QStringLiteral( "abstain:range" ),
+                                      QStringLiteral( "corrected:x" ) };
+    const int sources[] = { 0, 1, 2, 3, 4, 5, 9 };
+    auto decided = []( const QString &t ) { return t == QLatin1String( "corrected" ) || t == QLatin1String( "agrees" ); };
+    auto incomplete = []( const QString &t )
+    {
+        return t == QLatin1String( "abstain:budget" ) || t == QLatin1String( "abstain:frames" ) || t == QLatin1String( "abstain:error" );
+    };
+    auto known = [&]( const QString &t )
+    {
+        return decided( t ) || t == QLatin1String( "abstain" ) || t.startsWith( QLatin1String( "abstain:" ) );
+    };
+    int rows = 0;
+    int ownedBlackRows = 0;
+    int ownedWhiteRows = 0;
+    for( const int source : sources )
+    {
+        for( const QString &b : blackTokens )
+        {
+            for( const QString &w : whiteTokens )
+            {
+                ReceiptSettings r;
+                r.setRawLevelsSource( source );
+                r.setRawLevelsVerdict( QStringLiteral( "b=%1 w=%2" ).arg( b, w ) );
+                r.setRawLevelsMeasuredBlack( 2048 );
+                r.setRawLevelsMeasuredWhite( 6000 );
+                r.setRawBlack( 20480 );
+                r.setRawWhite( 6000 );
+                const bool deliberate = source == 2 || source == 3 || source == 4;
+                const bool wellFormed = known( b ) && known( w );
+                const bool complete = wellFormed && !incomplete( b ) && !incomplete( w );
+                const bool expectBlack = deliberate || ( source == 1 && complete && decided( b ) );
+                const bool expectWhite = deliberate || ( source == 1 && complete && decided( w ) );
+                const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( &r );
+                if( owned.black != expectBlack || owned.white != expectWhite )
+                    std::printf( "[R13B1] mismatch source=%d verdict=\"b=%s w=%s\" owned=%d/%d expected=%d/%d\n", source,
+                                 b.toLatin1().constData(), w.toLatin1().constData(), owned.black ? 1 : 0,
+                                 owned.white ? 1 : 0, expectBlack ? 1 : 0, expectWhite ? 1 : 0 );
+                ASSERT_EQ( expectBlack, owned.black );
+                ASSERT_EQ( expectWhite, owned.white );
+                ++rows;
+                if( owned.black ) ++ownedBlackRows;
+                if( owned.white ) ++ownedWhiteRows;
+            }
+        }
+    }
+    std::printf( "[R13B1] ownership rows=%d ownedBlack=%d ownedWhite=%d\n", rows, ownedBlackRows, ownedWhiteRows );
+    ASSERT_EQ( 7 * 8 * 7, rows );
+    // non-vacuous: auto rows decide some levels and abstain on others, so both answers occur for auto
+    ASSERT_TRUE( ownedBlackRows > 3 * 8 * 7 && ownedBlackRows < 4 * 8 * 7 );
+    ASSERT_TRUE( ownedWhiteRows > 3 * 8 * 7 && ownedWhiteRows < 4 * 8 * 7 );
+    // a decided level with no measurement on record is no result either
+    ReceiptSettings unmeasured;
+    unmeasured.setRawLevelsSource( rawlevels::SourceAuto );
+    unmeasured.setRawLevelsVerdict( QStringLiteral( "b=corrected w=abstain:no_clipped_highlights" ) );
+    unmeasured.setRawLevelsMeasuredBlack( -1 );
+    ASSERT_FALSE( rawlevels::levelsOwnership( &unmeasured ).black );
+}
+
+// r13 (B1): the resolver takes the levels (source auto) only for a verdict that decided a level. A full abstention (a
+// bright scene: nothing at the pedestal, no clipped edge) and an incomplete measurement (every sampled frame unreadable,
+// which abstains both) leave source 0 with the header pair, so Look Assist keeps fork/master's correction;
+// the badge still says the levels are unverified. A decided verdict on the same clip takes source 1.
+TEST(RawLevelsValidator, R13B1_AnAbstentionOrAnIncompleteMeasurementTakesNoOwnership)
+{
+    {
+        Harness h;
+        h.scene = fieldScene();
+        h.unreadable = { 0, 1, 2, 3, 4 };
+        Clip clip( 2300, 16200 );
+        ReceiptSettings r;
+        const rawlevels::Resolution res = resolve( &r, clip, h );
+        std::printf( "[R13B1] unreadable %s\n", rawlevels::formatRawLevelsFields( res ).toLatin1().constData() );
+        ASSERT_EQ( rawlevels::SourceLegacy, r.rawLevelsSource() );
+        ASSERT_EQ( 23000, r.rawBlack() );
+        ASSERT_EQ( 16200, r.rawWhite() );
+        ASSERT_FALSE( rawlevels::levelsOwnership( &r ).black );
+        ASSERT_FALSE( rawlevels::levelsOwnership( &r ).white );
+        ASSERT_TRUE( rawlevels::tooltipText( &r ).startsWith( QStringLiteral( "levels unverified: " ) ) );
+        // the forced (explicit Auto-fix) branch obeys the same rule
+        ReceiptSettings forced;
+        forced.setRawLevelsSource( rawlevels::SourceUser );
+        forced.setRawBlack( 20000 );
+        forced.setRawWhite( 9000 );
+        resolve( &forced, clip, h, true, true );
+        ASSERT_EQ( rawlevels::SourceLegacy, forced.rawLevelsSource() );
+        ASSERT_EQ( 23000, forced.rawBlack() );
+    }
+    {
+        Harness h;
+        h.scene = fieldScene();
+        Clip clip( 2300, 16200 );
+        const rawlevels::Input in = input( 2300, 16200, false, 5 );
+        const rawlevels::Verdict v = rawlevels::validate( in,
+            siteReader( []( uint32_t, int, int k ) -> uint16_t { return static_cast<uint16_t>( 5000 + k ); } ), fakeClock() );
+        ASSERT_TRUE( v.black == Decision::Abstain && v.white == Decision::Abstain );
+        ReceiptSettings r;
+        const rawlevels::Resolution res = rawlevels::resolveReceiptRawLevels( &r, &clip.video, rawlevels::importPolicy( true ),
+            siteReader( []( uint32_t, int, int k ) -> uint16_t { return static_cast<uint16_t>( 5000 + k ); } ), fakeClock() );
+        std::printf( "[R13B1] bright %s\n", rawlevels::formatRawLevelsFields( res ).toLatin1().constData() );
+        ASSERT_TRUE( r.rawLevelsVerdict().startsWith( QStringLiteral( "b=abstain:" ) ) );
+        ASSERT_TRUE( r.rawLevelsVerdict().contains( QStringLiteral( " w=abstain:" ) ) );
+        ASSERT_EQ( rawlevels::SourceLegacy, r.rawLevelsSource() );
+        ASSERT_EQ( 23000, r.rawBlack() );
+        // control: the same header over a scene the validator can read is decided and owned
+        ReceiptSettings decided;
+        resolve( &decided, clip, h );
+        ASSERT_EQ( rawlevels::SourceAuto, decided.rawLevelsSource() );
+        ASSERT_TRUE( rawlevels::levelsOwnership( &decided ).black );
+    }
+}
