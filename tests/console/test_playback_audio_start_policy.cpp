@@ -13,8 +13,15 @@
 #include <QString>
 #include <QTextStream>
 
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <thread>
 
 using playback_audio_start::Mode;
 using playback_audio_start::chooseMode;
@@ -203,4 +210,602 @@ TEST(PlaybackAudioStartWiring, PlayPostsThePrepareAndTheAudioObjectLivesOnItsOwn
     const QString open = bodyBetween(audio, QStringLiteral("    bool open( double primeMs ) override"),
                                      QStringLiteral("    void close() override"));
     ASSERT_TRUE(open.contains(QStringLiteral("m_gate.reset( new PlaybackAudioGate(")));
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r7, adversary pass 16 A2 on 80f4a523: the GUI never takes the report mutex with an unbounded lock.
+// The watch of a resync's ticket is registered by the audio worker with the ticket's own note (one lock the worker already takes),
+// so a GUI release that ran before the worker processed the ticket (a stop forgot the resync) must leave no watch behind.
+TEST(PlaybackAudioStartSession, R7P16A2a_AReleaseBeforeTheWorkerWatchesLeavesNoWatch)
+{
+    using playback_audio_start::SyncOutcomeLog;
+    SyncOutcomeLog log;
+    const std::uint64_t later = 2 * SyncOutcomeLog::kCapacity;
+    log.release(5);        // the GUI forgot the resync before the worker reached its ticket
+    log.watch(5);          // the worker: watch then note, under one lock
+    log.note(5, true);
+    for (std::uint64_t t = 6; t < 6 + later; ++t) log.note(t, true);
+    ASSERT_TRUE(log.outcome(5) == SyncOutcomeLog::Outcome::NotLanded);   // nothing kept it (no leaked watch)
+    // the control: a watch registered with the note keeps the outcome however many tickets pass, until its release
+    const std::uint64_t kept = 6 + later;
+    log.watch(kept);
+    log.note(kept, true);
+    for (std::uint64_t t = kept + 1; t < kept + 1 + later; ++t) log.note(t, true);
+    ASSERT_TRUE(log.outcome(kept) == SyncOutcomeLog::Outcome::Landed);
+    log.release(kept);
+    ASSERT_TRUE(log.outcome(kept) == SyncOutcomeLog::Outcome::NotLanded);
+    // a release of a ticket already noted unwatched leaves nothing behind for a later watch
+    log.release(7);
+    const std::uint64_t again = kept + later + 3;
+    log.watch(again);
+    log.note(again, true);
+    for (std::uint64_t t = again + 1; t < again + 1 + later; ++t) log.note(t, true);
+    ASSERT_TRUE(log.outcome(again) == SyncOutcomeLog::Outcome::Landed);
+    log.release(again);
+}
+
+// r7, pass 16 A2: a GUI release that cannot take the report lock within its bound is kept and applied, in order, by the next one
+// that can; a busy lock never blocks the GUI.
+TEST(PlaybackAudioStartSession, R7P16A2b_AGuiReleaseNeverWaitsOnABusyReportLock)
+{
+    using playback_audio_start::SyncOutcomeLog;
+    SyncOutcomeLog log;
+    playback_audio_start::DeferredReleases releases;
+    log.watch(1);
+    log.note(1, true);
+    log.watch(2);
+    log.note(2, true);
+    bool busy = true;
+    int tries = 0;
+    int unlocks = 0;
+    auto tryLock = [&]() { ++tries; return !busy; };
+    auto unlock = [&]() { ++unlocks; };
+    ASSERT_FALSE(releases.release(log, 1, tryLock, unlock));   // the worker holds the lock: kept, never waited on
+    ASSERT_EQ(1u, releases.pending());
+    ASSERT_EQ(0, unlocks);
+    busy = false;
+    ASSERT_TRUE(releases.release(log, 2, tryLock, unlock));
+    ASSERT_EQ(0u, releases.pending());
+    ASSERT_EQ(1, unlocks);
+    ASSERT_EQ(2, tries);
+    for (std::uint64_t t = 3; t < 3 + 2 * SyncOutcomeLog::kCapacity; ++t) log.note(t, true);
+    ASSERT_TRUE(log.outcome(1) == SyncOutcomeLog::Outcome::NotLanded);   // both released
+    ASSERT_TRUE(log.outcome(2) == SyncOutcomeLog::Outcome::NotLanded);
+}
+
+// r7, pass 16 A2 (siblings clearStartReport / storeReport): the GUI's clear of the Play's start report takes no lock at all; the
+// worker's next store (or a read) applies it first, so the new Play's first start is the one kept.
+TEST(PlaybackAudioStartSession, R7P16A2c_TheStartReportClearTakesNoLock)
+{
+    struct Report
+    {
+        bool valid = false;
+        int frame = 0;
+        std::uint64_t epoch = 0;            // r9 (sol pass 20 A1): the Play the report belongs to (the slot's epoch at its post)
+    };
+    playback_audio_start::FirstReportSlot<Report> slot;
+    slot.store(Report { true, 1, 0 });
+    slot.store(Report { true, 2, 0 });
+    ASSERT_EQ(1, slot.read().frame);        // a later re-sync keeps the Play's first start
+    slot.requestClear();                    // the GUI: lock-free
+    ASSERT_FALSE(slot.read().valid);
+    slot.store(Report { true, 3, 1 });
+    slot.requestClear();
+    slot.store(Report { true, 4, 2 });      // the worker applies the clear before it stores
+    ASSERT_EQ(4, slot.read().frame);
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r9, sol adversary pass 20 A1 on 66f8f2e6: Play P's worker holds the report lock with P's frame-100
+// report about to be stored; P is paused, Play Q clears the slot (lock-free) and the old store then runs. It consumed Q's clear and
+// filled the slot with P's report, so Q's own first start (frame 200) was refused and Q's summary printed P's. A report carries the
+// slot epoch of the Play that posted its sync; a store from an earlier epoch is dropped.
+TEST(PlaybackAudioStartSession, R9P20A1a_AnEarlierPlaysLateStoreNeverFillsTheNewPlaysSlot)
+{
+    struct Report
+    {
+        bool valid = false;
+        int frame = 0;
+        std::uint64_t epoch = 0;
+    };
+    playback_audio_start::FirstReportSlot<Report> slot;   // Play P posts its sync at epoch 0
+    slot.requestClear();                                  // Play Q: epoch 1
+    slot.store(Report { true, 100, 0 });                  // P's descheduled store runs late
+    ASSERT_FALSE(slot.read().valid);
+    slot.store(Report { true, 200, 1 });                  // Q's first start
+    ASSERT_EQ(200, slot.read().frame);
+}
+
+// r9, pass 20 A1 (property): every interleaving of up to seven steps of { a Play's clear, a store from the current Play, a late
+// store from the previous Play }, read after each step, against a model oracle: the slot holds the FIRST store of the newest Play
+// since its clear, or nothing; a store from an earlier Play never shows.
+TEST(PlaybackAudioStartSession, R9P20A1b_EveryInterleavingKeepsTheNewestPlaysFirstStart)
+{
+    struct Report
+    {
+        bool valid = false;
+        int frame = 0;
+        std::uint64_t epoch = 0;
+    };
+    int checked = 0;
+    for (int len = 1; len <= 7; ++len)
+    {
+        int total = 1;
+        for (int i = 0; i < len; ++i) total *= 3;
+        for (int code = 0; code < total; ++code)
+        {
+            playback_audio_start::FirstReportSlot<Report> slot;
+            std::uint64_t epoch = 0;          // the clears so far: the current Play's epoch
+            bool modelValid = false;
+            int modelFrame = 0;
+            int c = code;
+            for (int i = 0; i < len; ++i, c /= 3)
+            {
+                const int op = c % 3;         // 0 clear, 1 store from the current Play, 2 late store from the previous Play
+                if (op == 0)
+                {
+                    slot.requestClear();
+                    ++epoch;
+                    modelValid = false;
+                }
+                else if (op == 1 || epoch > 0)
+                {
+                    const std::uint64_t e = op == 1 ? epoch : epoch - 1;
+                    const int frame = static_cast<int>(e) * 100 + i + 1;
+                    slot.store(Report { true, frame, e });
+                    if (e == epoch && !modelValid)
+                    {
+                        modelValid = true;
+                        modelFrame = frame;
+                    }
+                }
+                const Report r = slot.read();
+                ASSERT_TRUE(r.valid == modelValid);
+                if (modelValid) ASSERT_EQ(modelFrame, r.frame);
+                ++checked;
+            }
+        }
+    }
+    ASSERT_TRUE(checked > 9000);
+}
+
+// r9, sol adversary pass 21 A1 on 279b5dfc: Play A (Drop Frame on) starts its audio at frame 100; Pause, Drop Frame off, Play B,
+// Drop Frame on mid-B. B skipped the only clear (it ran only with Drop Frame on), so B's later sync was posted under A's epoch and
+// B's summary printed A's sync_frame=100. Every Play start clears the slot (a new epoch), whatever Audio Output and Drop Frame are.
+// r10 design machine (a), sol pass 22 A1 on 5ae42410: the clear sat in the checked branch AFTER the no-audio early return, so a Play
+// of a clip with no audio (MLVI.audioClass=0) kept the previous Play's report (sync_frame=100). The clear is the first audio
+// statement of every Play start, before that return.
+TEST(PlaybackAudioStartSession, R9P21A1_EveryPlayStartClearsItsStartReport)
+{
+    const QString mw = sourceFile("platform/qt/MainWindow.cpp");
+    const QString play = bodyBetween(mw, QStringLiteral("void MainWindow::on_actionPlay_triggered(bool checked)"),
+                                     QStringLiteral("m_pAudioPlayback->prepare( ui->horizontalSliderPosition->value() );"));
+    ASSERT_FALSE(play.isEmpty());
+    const int clear = play.indexOf(QStringLiteral("if( checked && m_pAudioPlayback ) m_pAudioPlayback->clearStartReport();"));
+    const int noAudioReturn = play.indexOf(QStringLiteral("if( !doesMlvHaveAudio( m_pMlvObject ) )"));
+    const int audioGate = play.indexOf(QStringLiteral("if( ui->actionAudioOutput->isChecked()"));
+    ASSERT_TRUE(clear >= 0);
+    ASSERT_TRUE(noAudioReturn >= 0);
+    ASSERT_TRUE(audioGate >= 0);
+    ASSERT_TRUE(clear < noAudioReturn);   // r10 (p22-A1): before the no-audio early return
+    ASSERT_TRUE(clear < audioGate);       // before any Audio Output / Drop Frame / conform condition
+    ASSERT_EQ(1, mw.count(QStringLiteral("clearStartReport();")));   // still only the Play start clears it
+}
+
+// r10 design machine (b), invariant b-I1 (sol pass 22 A2 on 5ae42410): a watched resync ticket that a commit landed reads Pending
+// until its sync is FINAL (every late-open retry done), so the GUI books its landing after the retained open, never the first.
+TEST(PlaybackAudioStartSession, R10B1_ALandedTicketIsPendingUntilItsSyncIsFinal)
+{
+    using playback_audio_start::SyncOutcomeLog;
+    SyncOutcomeLog log;
+    log.watch(5);
+    log.noteCommit(5);   // the first open
+    ASSERT_TRUE(log.outcome(5) == SyncOutcomeLog::Outcome::Pending);
+    log.noteCommit(5);   // a late-open retry commits again
+    ASSERT_TRUE(log.outcome(5) == SyncOutcomeLog::Outcome::Pending);
+    log.finish(5);       // the worker's end of the sync
+    ASSERT_TRUE(log.outcome(5) == SyncOutcomeLog::Outcome::Landed);
+    log.release(5);
+    ASSERT_TRUE(log.outcome(5) == SyncOutcomeLog::Outcome::Landed);   // the ring still holds the finished landing
+    // the control: a sync that never handed over is final at its note
+    log.watch(6);
+    log.note(6, false);
+    ASSERT_TRUE(log.outcome(6) == SyncOutcomeLog::Outcome::NotLanded);
+    log.release(6);
+    // the wiring: the commit notes without finishing; the end of the sync finishes a handed-over ticket
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    const QString commit = bodyBetween(audio, QStringLiteral("void AudioPlayback::noteSyncHandedOver"),
+                                       QStringLiteral("void AudioPlayback::noteSyncOutcome"));
+    ASSERT_TRUE(commit.contains(QStringLiteral("m_syncOutcomes.noteCommit( ticket );")));
+    ASSERT_FALSE(commit.contains(QStringLiteral("m_syncOutcomes.note(")));
+    const QString outcome = bodyBetween(audio, QStringLiteral("void AudioPlayback::noteSyncOutcome"),
+                                        QStringLiteral("bool AudioPlayback::finalSyncOutcomes("));
+    ASSERT_TRUE(outcome.contains(QStringLiteral("else m_syncOutcomes.finish( ticket );")));
+}
+
+// r9, sol adversary pass 20 A2 on 66f8f2e6: ticket 1's first handover commits (watch, note); the GUI settles and releases it; the
+// worker, descheduled past the handover slack, retries and commits again. The retry registered a second watch nobody releases,
+// so ticket 1 read Landed forever and each accepted retry grew the watch list. A ticket already noted is never watched again.
+TEST(PlaybackAudioStartSession, R9P20A2_AHandoverRetryNeverRewatchesAReleasedTicket)
+{
+    using playback_audio_start::SyncOutcomeLog;
+    SyncOutcomeLog log;
+    log.watch(1);                      // the first handover's commit
+    log.note(1, true);
+    log.release(1);                    // the GUI settled ticket 1
+    for (int retry = 0; retry < 3; ++retry)
+    {
+        log.watch(1);                  // a late-open retry commits again
+        log.note(1, true);
+    }
+    for (std::uint64_t t = 2; t <= 33; ++t) log.note(t, true);
+    ASSERT_TRUE(log.outcome(1) == SyncOutcomeLog::Outcome::NotLanded);   // no ownerless watch kept it
+    // the control: a watch not yet released survives its own retry and keeps the outcome until its release
+    log.watch(34);
+    log.note(34, true);
+    log.watch(34);
+    log.note(34, true);
+    for (std::uint64_t t = 35; t <= 70; ++t) log.note(t, true);
+    ASSERT_TRUE(log.outcome(34) == SyncOutcomeLog::Outcome::Landed);
+    log.release(34);
+    ASSERT_TRUE(log.outcome(34) == SyncOutcomeLog::Outcome::NotLanded);
+}
+
+// r7, pass 16 A2 wiring: no GUI-thread entry of AudioPlayback takes m_reportMutex with a blocking lock (the watch moved to the
+// worker's note; release, the start report read and the legacy store are bounded; the clear takes no lock), and MainWindow no
+// longer watches a ticket itself: it asks syncAndPlay to have the worker watch it.
+TEST(PlaybackAudioStartSession, R7P16A2d_NoGuiEntryBlocksOnTheReportMutex)
+{
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    ASSERT_FALSE(audio.contains(QStringLiteral("void AudioPlayback::watchSyncOutcome")));
+    const struct { const char *from; const char *to; } guiEntries[] = {
+        { "void AudioPlayback::releaseSyncOutcome", "AudioPlayback::LandedSync AudioPlayback::landedSync" },
+        { "void AudioPlayback::noteLegacyStart", "void AudioPlayback::storeReport" },
+        { "void AudioPlayback::clearStartReport", "AudioPlayback::StartReport AudioPlayback::startReport" },
+        { "AudioPlayback::StartReport AudioPlayback::startReport", "\n}\n" },
+    };
+    for (const auto &entry : guiEntries)
+    {
+        const QString body = bodyBetween(audio, QString::fromLatin1(entry.from), QString::fromLatin1(entry.to));
+        ASSERT_FALSE(body.isEmpty());
+        ASSERT_FALSE(body.contains(QStringLiteral("QMutexLocker")));
+        ASSERT_FALSE(body.contains(QStringLiteral("m_reportMutex.lock(")));
+    }
+    const QString mainWindow = sourceFile("platform/qt/MainWindow.cpp");
+    ASSERT_FALSE(mainWindow.contains(QStringLiteral("watchSyncOutcome(")));
+    ASSERT_TRUE(mainWindow.contains(QStringLiteral("m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );")));
+}
+
+// r11 (sol adversary pass 24 A5 on 246b9232): watched ticket 17 is the only resync; its gate opens (the commit), the worker leaves the
+// retry loop and is descheduled before finish() with both locks free; the smoke end's barrier then passed and read the ticket Pending
+// (audio_resyncs=0 audio_resyncs_unsettled=1). The barrier now covers a sync from its first commit to its finish(): SyncFinishGate is
+// entered inside the commit and left after the outcome is final. Swept over every point of the worker's sequence the barrier can fall
+// on (before the commit, after it, after a late-open retry's commit, after finish), deterministically: the worker advances one step
+// per permission and the barrier waits zero ms (no sleep). Invariant: a barrier that passes never reads an opened ticket Pending.
+TEST(PlaybackAudioStartSession, R11B5_TheSmokeBarrierCoversASyncUntilItsFinish)
+{
+    using playback_audio_start::SessionStamp;
+    using playback_audio_start::SyncFinishGate;
+    using playback_audio_start::SyncOutcomeLog;
+    using Outcome = SyncOutcomeLog::Outcome;
+    for (int barrierAt = 0; barrierAt <= 3; ++barrierAt)
+    {
+        SessionStamp stamp;
+        SyncOutcomeLog log;
+        SyncFinishGate finishGate;
+        std::mutex logMutex;   // stands in for m_reportMutex
+        const std::uint64_t session = stamp.current();
+        const std::uint64_t ticket = 17;
+        std::atomic<int> allowed { -1 };
+        std::atomic<int> done { -1 };
+        std::thread worker([&]()
+        {
+            auto step = [&](int k, const std::function<void()> &work)
+            {
+                while (allowed.load() < k) std::this_thread::yield();
+                work();
+                done.store(k);
+            };
+            auto commit = [&]()
+            {
+                stamp.runIfCurrent(session, [&]()
+                {
+                    finishGate.enter();
+                    std::lock_guard<std::mutex> lock(logMutex);
+                    log.watch(ticket);
+                    log.noteCommit(ticket);
+                });
+            };
+            step(0, commit);   // the first open
+            step(1, commit);   // a late-open retry
+            step(2, [&]()      // the end of the sync: the retained open is final
+            {
+                {
+                    std::lock_guard<std::mutex> lock(logMutex);
+                    log.finish(ticket);
+                }
+                finishGate.leave();
+            });
+        });
+        auto runTo = [&](int k)
+        {
+            allowed.store(k);
+            while (done.load() < k) std::this_thread::yield();
+        };
+        runTo(barrierAt - 1);
+        const bool passed = stamp.barrier() && finishGate.wait(0);
+        Outcome outcome;
+        {
+            std::lock_guard<std::mutex> lock(logMutex);
+            outcome = log.outcome(ticket);
+        }
+        runTo(2);
+        worker.join();
+        if (barrierAt == 0) ASSERT_TRUE(passed);                       // no gate opened yet: nothing to wait for
+        else if (barrierAt < 3) ASSERT_FALSE(passed);                  // an opened ticket is not final yet
+        else ASSERT_TRUE(passed && outcome == Outcome::Landed);        // the control: after finish it is booked
+        if (passed && barrierAt > 0) ASSERT_TRUE(outcome != Outcome::Pending);
+        ASSERT_TRUE(finishGate.wait(0));                               // left exactly once, whatever the retries
+    }
+    // the production wiring: entered inside the commit, left after the outcome, and the smoke barrier waits on both
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    const QString commit = bodyBetween(audio, QStringLiteral("return m_session.runIfCurrent( session, [&]()"), QStringLiteral("} );"));
+    ASSERT_TRUE(commit.contains(QStringLiteral("m_syncFinish.enter();")));
+    ASSERT_TRUE(commit.indexOf(QStringLiteral("m_syncFinish.enter();")) < commit.indexOf(QStringLiteral("handOver();")));
+    const QString posted = bodyBetween(audio, QStringLiteral("void AudioPlayback::syncAndPlay( int frame, double presentWallMs, bool watch )"),
+                                       QStringLiteral("\n}\n"));
+    const int outcomeAt = posted.indexOf(QStringLiteral("noteSyncOutcome( ticket, watch,"));
+    const int leaveAt = posted.indexOf(QStringLiteral("m_syncFinish.leave();"));
+    ASSERT_TRUE(outcomeAt > 0 && leaveAt > outcomeAt);
+    const QString barrier = bodyBetween(audio, QStringLiteral("bool AudioPlayback::finalSyncOutcomes("), QStringLiteral("\n}\n"));
+    ASSERT_TRUE(barrier.contains(QStringLiteral("playback_audio_start::finalOutcomeSnapshot( m_syncFinish, deadline,")));
+}
+
+// r11 fix iteration 1 (sol adversary pass 25 A1/A2 on c85eced8). A1: the session wait and the finish wait each had a fresh 100 ms
+// (a commit held to +90 ms and a finish at +150 ms passed). A2: the GUI read the outcomes after the barrier, with its own 5 ms report
+// wait, so a ticket that opened after the barrier, or a report mutex held 10 ms by an ordinary ticket, read Pending after a barrier
+// that passed. Now ONE deadline covers the finish-gate hold and the report-lock wait, and the outcomes are read while the gate is
+// held (no sync can open its gate meanwhile): a snapshot that passes holds every opened ticket's final outcome.
+// The snapshot swept over {free, gate held by an unfinished sync, report lock held} with an expired deadline. (r12, sol pass 27
+// A1/A2: the msUntil remainder sweep left with msUntil itself; the steady poll that replaced it is swept in R12P27A1A2_TryLockBy...)
+TEST(PlaybackAudioStartSession, R11P25A1A2_OneDeadlineSnapshotOfFinalOutcomes)
+{
+    using playback_audio_start::SyncFinishGate;
+    using playback_audio_start::SyncOutcomeLog;
+    using Outcome = SyncOutcomeLog::Outcome;
+    using Clock = std::chrono::steady_clock;
+    for (int state = 0; state < 3; ++state)   // 0 free, 1 an unfinished sync holds the gate, 2 another holder has the report lock
+    {
+        SyncFinishGate gate;
+        std::mutex reportLock;
+        SyncOutcomeLog log;
+        log.watch(17);
+        log.noteCommit(17);
+        std::atomic<int> phase { 0 };
+        std::thread holder([&]()
+        {
+            if (state == 1) gate.enter();
+            if (state == 2) reportLock.lock();
+            phase.store(1);
+            while (phase.load() < 2) std::this_thread::yield();
+            if (state == 1) { log.finish(17); gate.leave(); }
+            if (state == 2) reportLock.unlock();
+        });
+        while (phase.load() < 1) std::this_thread::yield();
+        if (state != 1) log.finish(17);
+        Outcome seen = Outcome::Pending;
+        const Clock::time_point expired = Clock::now();   // no budget left: a second wait gets none either
+        const bool passed = playback_audio_start::finalOutcomeSnapshot(gate, expired,
+            [&](Clock::time_point d)
+            {
+                return playback_audio_start::tryLockBy(d, [&]() { return reportLock.try_lock(); }, [&]() { return expired; }, []() {});
+            },
+            [&]() { reportLock.unlock(); },
+            [&]() { seen = log.outcome(17); },
+            [&]() { return expired; });   // r11 fix iteration 2: the fake clock still at the deadline after the lock
+        phase.store(2);
+        holder.join();
+        ASSERT_EQ(state == 0, passed);
+        if (passed) ASSERT_TRUE(seen == Outcome::Landed);
+        ASSERT_TRUE(gate.wait(0));   // the snapshot released the gate
+    }
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    const QString snap = bodyBetween(audio, QStringLiteral("bool AudioPlayback::finalSyncOutcomes("), QStringLiteral("\n}\n"));
+    // one deadline is taken; the report wait polls it on the steady clock (r12: no remainder handed to a relative wait)
+    ASSERT_EQ(1, snap.count(QStringLiteral("std::chrono::steady_clock::now() + std::chrono::milliseconds(")));
+    ASSERT_EQ(2, snap.count(QStringLiteral("std::chrono::steady_clock::now()")));   // + the snapshot's post-lock / post-read clock
+    ASSERT_TRUE(snap.contains(QStringLiteral("playback_audio_start::tryLockBy( d, [this]() { return m_reportMutex.tryLock(); },")));
+    ASSERT_FALSE(audio.contains(QStringLiteral("bool AudioPlayback::syncBarrier()")));
+    const QString mw = sourceFile("platform/qt/MainWindow.cpp");
+    ASSERT_TRUE(mw.contains(QStringLiteral("m_pAudioPlayback->finalSyncOutcomes( m_avSyncResyncAwaitTickets, &avSyncFinalOutcomes )")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("if( avSyncBarrierPassed ) settleAvSyncResyncAwait( &avSyncFinalOutcomes );")));
+}
+
+// r11 fix iteration 2 (sol adversary pass 26 A1 on 3bda267b): the report wait is relative (QMutex::tryLock(ms)); a GUI descheduled
+// between msUntil and the call, or a lock taken late, returned true after the one deadline. The snapshot reads only when the clock,
+// read after the report lock, is still inside the deadline. Swept with a fake clock: the post-lock time from deadline - 50 ms to
+// deadline + 50 ms in 1 ms steps (101 points); passed exactly when it is not past the deadline, and nothing is read otherwise.
+TEST(PlaybackAudioStartSession, R11P26A1_ASnapshotPastItsDeadlineReadsNothing)
+{
+    using playback_audio_start::SyncFinishGate;
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point deadline = Clock::now() + std::chrono::hours(1);   // the gate hold itself never runs out here
+    int points = 0;
+    for (int offsetMs = -50; offsetMs <= 50; ++offsetMs)
+    {
+        SyncFinishGate gate;
+        int locks = 0;
+        int unlocks = 0;
+        int reads = 0;
+        const Clock::time_point afterLock = deadline + std::chrono::milliseconds(offsetMs);
+        const bool passed = playback_audio_start::finalOutcomeSnapshot(gate, deadline,
+            [&](Clock::time_point) { ++locks; return true; },
+            [&]() { ++unlocks; },
+            [&]() { ++reads; },
+            [&]() { return afterLock; });
+        ASSERT_EQ(offsetMs <= 0, passed);
+        ASSERT_EQ(passed ? 1 : 0, reads);
+        ASSERT_EQ(1, locks);
+        ASSERT_EQ(1, unlocks);              // the report lock is released either way
+        ASSERT_TRUE(gate.wait(0));          // and so is the gate
+        ++points;
+    }
+    ASSERT_EQ(101, points);
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    const QString snap = bodyBetween(audio, QStringLiteral("bool AudioPlayback::finalSyncOutcomes("), QStringLiteral("\n}\n"));
+    ASSERT_TRUE(snap.contains(QStringLiteral("[]() { return std::chrono::steady_clock::now(); }")));
+}
+
+// r12 (sol adversary pass 27 A1 on 2ff21bc1, first schedule): the post-lock sample read 99 ms against a 100 ms deadline, the GUI was
+// descheduled, and the read ran at 150 ms; the snapshot passed. Now the clock is read again AFTER the read, both locks still held:
+// a snapshot passes only when the read itself ended inside the deadline (a timeout leaves the tickets unsettled). Swept with a fake
+// clock: the post-lock time from deadline - 50 ms to deadline + 10 ms in 5 ms steps, times a read (deschedule) of 0..100 ms in 5 ms
+// steps (273 points); passed exactly when the read ended at or before the deadline, and a lock past the deadline reads nothing.
+TEST(PlaybackAudioStartSession, R12P27A1_ASnapshotWhoseReadEndsPastTheDeadlineIsNotTimely)
+{
+    using playback_audio_start::SyncFinishGate;
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point deadline = Clock::now() + std::chrono::hours(1);   // the gate hold itself never runs out here
+    int points = 0;
+    for (int lockMs = -50; lockMs <= 10; lockMs += 5)
+        for (int readMs = 0; readMs <= 100; readMs += 5)
+        {
+            SyncFinishGate gate;
+            Clock::time_point t = deadline - std::chrono::milliseconds(100);   // the snapshot starts with its whole budget
+            int reads = 0;
+            int unlocks = 0;
+            const bool passed = playback_audio_start::finalOutcomeSnapshot(gate, deadline,
+                [&](Clock::time_point) { t = deadline + std::chrono::milliseconds(lockMs); return true; },
+                [&]() { ++unlocks; },
+                [&]() { ++reads; t += std::chrono::milliseconds(readMs); },   // the GUI descheduled inside the read
+                [&]() { return t; });
+            const bool oracle = lockMs + readMs <= 0;
+            ASSERT_EQ(oracle, passed);
+            ASSERT_EQ(lockMs <= 0 ? 1 : 0, reads);   // a lock past the deadline reads nothing (r11 pass 26 A1)
+            ASSERT_EQ(1, unlocks);
+            ASSERT_TRUE(gate.wait(0));
+            ++points;
+        }
+    ASSERT_EQ(273, points);
+}
+
+// r12 (sol adversary pass 27 A1 second schedule, A2 on 2ff21bc1): every bounded wait on this card polls a non-timed try against ONE
+// steady deadline. A2: MinGW's libstdc++ timed_mutex (try_lock_for / try_lock_until) converts through system_clock, and a wall-clock
+// step stretched the 100 ms gate wait and SessionStamp::invalidate's 5 ms wait to about a minute. A1: the report wait was relative
+// (QMutex::tryLock(msUntil(...))) and started late after a deschedule. No timed lock is left in the policy header, and the snapshot's
+// report wait polls QMutex::tryLock() against the deadline.
+TEST(PlaybackAudioStartSession, R12P27A1A2_EveryBoundedWaitPollsOneSteadyDeadline)
+{
+    const QString h = sourceFile("platform/qt/PlaybackAudioStartPolicy.h");
+    ASSERT_FALSE(h.contains(QStringLiteral("try_lock_for")));
+    ASSERT_FALSE(h.contains(QStringLiteral("try_lock_until")));
+    ASSERT_FALSE(h.contains(QStringLiteral("timed_mutex")));
+    ASSERT_FALSE(h.contains(QStringLiteral("msUntil")));
+    ASSERT_TRUE(h.contains(QStringLiteral("inline bool tryLockBy( std::chrono::steady_clock::time_point deadline,")));
+    for (const char *wait : { "void invalidate()", "bool barrier()", "bool wait( int ms )", "bool holdBy(" })
+    {
+        const QString body = bodyBetween(h, QLatin1String(wait), QStringLiteral("\n    }\n"));
+        ASSERT_FALSE(body.isEmpty());
+        ASSERT_TRUE(body.contains(QStringLiteral("tryLockBy(")));
+    }
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    const QString snap = bodyBetween(audio, QStringLiteral("bool AudioPlayback::finalSyncOutcomes("), QStringLiteral("\n}\n"));
+    ASSERT_FALSE(snap.contains(QStringLiteral("msUntil")));
+    ASSERT_TRUE(snap.contains(QStringLiteral("playback_audio_start::tryLockBy( d, [this]() { return m_reportMutex.tryLock(); },")));
+}
+
+// r12 (sol adversary pass 27 A1/A2 on 2ff21bc1). TIMING_SWEEP of the steady poll every bounded wait now uses, on a fake steady clock
+// (integer microseconds, no sleep): the lock frees at 0..200 ms in 2.5 ms steps against a 100 ms deadline, times a pause slice of
+// 0.1, 1 and 5 ms, times a deschedule of 0 or 60 s injected into the first pause (a stalled GUI; and the size of A2's wall-clock step,
+// which the steady poll never reads). Oracle (exact, integer): tries run at 0, then after each pause, until a failed try finds the clock
+// at or past the deadline; true exactly when some try ran at or after the free time; a false return ends at most one slice past the
+// deadline (or at the deschedule's end, when that already passed it) after at most deadline/slice + 2 tries.
+TEST(PlaybackAudioStartSession, R12P27A1A2_TryLockBySweepEndsWithinOneSliceOfTheDeadline)
+{
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point origin = Clock::now();
+    const long long deadlineUs = 100000;
+    int points = 0;
+    for (const long long stallUs : { 0LL, 60000000LL })
+        for (const long long sliceUs : { 100LL, 1000LL, 5000LL })
+            for (long long freeUs = 0; freeUs <= 200000; freeUs += 2500)
+            {
+                long long t = 0;
+                int tries = 0;
+                int pauses = 0;
+                const bool got = playback_audio_start::tryLockBy(origin + std::chrono::microseconds(deadlineUs),
+                    [&]() { ++tries; return t >= freeUs; },
+                    [&]() { return origin + std::chrono::microseconds(t); },
+                    [&]() { t += sliceUs + (pauses++ == 0 ? stallUs : 0); });
+                // the oracle: the try times are 0, then 0 + stall + slice, then one slice apart
+                long long tryAt = 0;
+                bool expect = false;
+                long long endAt = 0;
+                int expectTries = 0;
+                for (int k = 0;; ++k)
+                {
+                    ++expectTries;
+                    if (tryAt >= freeUs) { expect = true; endAt = tryAt; break; }
+                    if (tryAt >= deadlineUs) { endAt = tryAt; break; }
+                    tryAt += sliceUs + (k == 0 ? stallUs : 0);
+                }
+                ASSERT_EQ(expect, got);
+                ASSERT_EQ(endAt, t);
+                ASSERT_EQ(expectTries, tries);
+                if (!got) ASSERT_TRUE(t <= (stallUs > deadlineUs ? stallUs + sliceUs : deadlineUs + sliceUs));
+                ASSERT_TRUE(tries <= deadlineUs / sliceUs + 2);
+                // no stall: the last try runs at the first slice boundary at or past the deadline, and no lock freeing later is taken
+                // (a stalled first pause tries once more after the stall: a late lock, which finalOutcomeSnapshot re-checks)
+                if (stallUs == 0) ASSERT_EQ(freeUs <= (deadlineUs + sliceUs - 1) / sliceUs * sliceUs, got);
+                ++points;
+            }
+    ASSERT_EQ(2 * 3 * 81, points);
+
+    // the waits built on it end: a held gate and a held session lock with an expired steady deadline make one try and return false
+    playback_audio_start::SyncFinishGate gate;
+    gate.enter();
+    std::atomic<bool> held { false };
+    std::thread other([&]() { held.store(!gate.holdBy(Clock::now(), []() { return Clock::now(); })); });
+    other.join();
+    ASSERT_TRUE(held.load());
+    gate.leave();
+    ASSERT_TRUE(gate.holdBy(Clock::now(), []() { return Clock::now(); }));   // free: the first, immediate try takes it
+    gate.release();
+}
+
+// r11 fix iteration 1 (sol adversary pass 25 A4 on c85eced8): 24 fps; the frame-0 sync's slow reopen is rejected as stale (Drop
+// Frame off during it), then Drop Frame on and frame 12 lands in the same Play. The stale report used to fill the Play's slot, so the
+// summary read sync_frame=0 seek_frame=-1 sink=stale. A stale report is no audio start: a later one replaces it; a real start is kept.
+TEST(PlaybackAudioStartSession, R11P25A4_AStaleReportIsNoAudioStart)
+{
+    using playback_audio_start::StartReport;
+    for (int laterFrames = 1; laterFrames <= 4; ++laterFrames)
+    {
+        playback_audio_start::FirstReportSlot<StartReport> slot;
+        StartReport stale;
+        stale.valid = true;
+        stale.stale = true;
+        stale.sink = "stale";
+        stale.syncFrame = 0;
+        stale.epoch = slot.epoch();
+        slot.store(stale);
+        StartReport secondStale = stale;
+        secondStale.syncFrame = 6;
+        slot.store(secondStale);
+        for (int k = 0; k < laterFrames; ++k)
+        {
+            StartReport landed;
+            landed.valid = true;
+            landed.handedOver = true;
+            landed.sink = "running";
+            landed.syncFrame = 12 * (k + 1);
+            landed.seekFrame = 12 * (k + 1);
+            landed.epoch = slot.epoch();
+            slot.store(landed);
+        }
+        const StartReport kept = slot.read();
+        ASSERT_EQ(12, kept.syncFrame);       // the first real start, never the stale one or a later restart
+        ASSERT_FALSE(kept.stale);
+    }
+    const QString policy = sourceFile("platform/qt/PlaybackAudioStartPolicy.h");
+    const QString staleReturn = bodyBetween(policy, QStringLiteral("if( !handedOver )"), QStringLiteral("return report;"));
+    ASSERT_TRUE(staleReturn.contains(QStringLiteral("report.stale = true;")));
 }

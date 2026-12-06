@@ -396,6 +396,7 @@ HEADERS += MainWindow.h \
            PlaybackDueWakeSamples.h \
            PlaybackStartupSplit.h \
            PlaybackAudioStartPolicy.h \
+           PlaybackAvSyncPolicy.h \
            PlaybackFirstPresentIdentity.h \
            PlaybackRoutePrewarmPolicy.h \
            PlaybackRouteStagedSlotPolicy.h \
