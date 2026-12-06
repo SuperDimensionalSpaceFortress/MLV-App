@@ -662,7 +662,8 @@ class VenueStageNightlyTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, out + err)
         dirs = [d.name for d in (self.build_root / "runs").iterdir()]
         self.assertEqual(len(dirs), 1, dirs)
-        self.assertRegex(dirs[0], rf"^\d{{8}}T\d{{6}}Z-{S12}-bachelor-p{proc.pid}$")
+        # r8 fix iteration 1 (adversary pass 17 A7 on c0cc74f1): and a per-invocation nonce (two runspaces of one process). RED on c0cc74f1: no nonce.
+        self.assertRegex(dirs[0], rf"^\d{{8}}T\d{{6}}Z-{S12}-bachelor-p{proc.pid}-[0-9a-f]{{8}}$")
         self.assertIn(str(self.build_root / "runs" / dirs[0]), out)
 
     # ---------------------------------------------------------------- the owner-footage gate: side files are the build package, never anything else
@@ -2376,7 +2377,9 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         self.assertEqual(result, "CHILD started=True timedOut=True")
         self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
         self.assertRegex(self.last_child_out, r"(?m)^LOG exit=0\r?$")
-        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-past-cap \(code 0, not acted on\); the log .*probe\.log was written before the cap was seen to pass "
+        # r8 fix iteration 1 (adversary pass 17 A3 on c0cc74f1): the exit and the output were seen in time and the write ended in time (the pause follows it),
+        # so the label says the exit was seen IN TIME. RED on c0cc74f1: "exit-seen-past-cap".
+        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-in-time \(code 0; the cap passed before it was used, not acted on\); the log .*probe\.log was written before the cap was seen to pass "
                                               r"and names exit=0, which is not acted on\r?$")
 
     def test_r4_a4_a_pause_in_the_pipe_setup_grants_the_child_no_fresh_seconds(self) -> None:
@@ -2454,7 +2457,7 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         hold = ("$script:held = [IO.File]::Open((Join-Path $script:WorkDir \"$Label.log\"), 'Open', 'Read', 'Read'); Start-Sleep -Milliseconds 6000")
         result, _ = self.child(left_sec=4.5, append_after=(self.LOG_WRITE_LINE, hold))
         self.assertEqual(result, "CHILD started=True timedOut=True")
-        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-past-cap \(code 0, not acted on\); the log .*probe\.log was written before the cap was seen to pass and names exit=0")
+        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-in-time \(code 0; the cap passed before it was used, not acted on\); the log .*probe\.log was written before the cap was seen to pass and names exit=0")
         self.assertRegex(self.last_child_out, r"(?m)^LOG exit=0\r?$")
 
     def test_r5_a5_a_log_the_call_could_not_write_is_never_claimed_to_hold_its_exit(self) -> None:
@@ -2465,7 +2468,7 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         result, _ = self.child(left_sec=4.5, append_after=("    $logPath = Join-Path $script:WorkDir", seed))
         self.assertEqual(result, "CHILD started=True timedOut=True")
         # r6: the stall puts the write past the cap, so it is never started (adversary A2 on 0623953d): "was not written"; either way never a claim of its exit
-        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-past-cap \(code 0, not acted on\); the log .*probe\.log (?:could not be|was not) written \(")
+        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-in-time \(code 0; the cap passed before it was used, not acted on\); the log .*probe\.log (?:could not be|was not) written \(")
         self.assertNotIn("seen in time", self.last_child_out)
         self.assertRegex(self.last_child_out, r"(?m)^LOG exit=7\r?$")
 
@@ -2508,7 +2511,7 @@ class BoundedProbePausedParentTests(unittest.TestCase):
                 elif child_delay_ms == 0:
                     # the write did not end inside the cap: past the cap, and the result names the write that did not finish, never a log it holds
                     self.assertEqual(result, "CHILD started=True timedOut=True")
-                    self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-past-cap \(code 0, not acted on\); the log .*probe\.log write did not answer inside "
+                    self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-in-time \(code 0; the cap passed before it was used, not acted on\); the log .*probe\.log write did not answer inside "
                                                           r"the cap \(no answer in .*what the log holds is not known")
                     self.assertNotRegex(self.last_child_out, r"(?m)^LOG ")
                 else:
@@ -2523,7 +2526,7 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         self.assertEqual(result, "CHILD started=True timedOut=True")
         self.assertRegex(self.last_child_out, r"(?m)^LOG exit=0\r?$")
         self.assertNotIn("could not be written", self.last_child_out)
-        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-past-cap \(code 0, not acted on\); the log .*probe\.log write did not answer inside the cap .*"
+        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-in-time \(code 0; the cap passed before it was used, not acted on\); the log .*probe\.log write did not answer inside the cap .*"
                                               r"what the log holds is not known")
 
     def test_r6_it1_a5_an_in_time_log_failure_is_printed_whatever_the_caller_does(self) -> None:
@@ -2542,7 +2545,11 @@ class BoundedProbePausedParentTests(unittest.TestCase):
                       "UMRUN_NOT_AFTER_PLACEMENT_STALL 300 s passed (fixture)",
                       "UMRUN_NOT_AFTER_CAP_PASSED the cap passed before the claim (fixture)")
 
-    def um_run_with_real_child(self, cases: list[tuple[str, int]], log_stall_ms: int) -> list[str]:
+    # r8 fix iteration 1 (adversary pass 17 A2 on c0cc74f1): um-run's own refusals before its drop (um-run.ps1 :188/:191, the drop is :205) and a retraction
+    PRE_DROP = ("SHARE_ACCESS_DENIED \\\\h\\s", "No agent heartbeat at \\\\h\\s\\heartbeat.txt (fixture)", "RETRACTED: stage-job was never claimed (fixture)")
+    OUTPUT_TAKE_PREFIX = "    $out = $(if ($outTask.IsCompleted)"
+
+    def um_run_with_real_child(self, cases: list[tuple[str, int]], log_stall_ms: int, output_pause_ms: int = 0) -> list[str]:
         # Invoke-UmRun lifted as it is, over the REAL Invoke-Child (lifted as it is, renamed Invoke-RealChild, the parent paused log_stall_ms right after the
         # child's log write). The stub sets 4.5 s of the cap left when um-run starts (the drop already took the rest) and runs a child that prints one um-run
         # line and exits with its code, inside the cap. Each case is one Invoke-UmRun call; the line it ends with is returned.
@@ -2551,6 +2558,9 @@ class BoundedProbePausedParentTests(unittest.TestCase):
             real = self.lift(DRIVER, "Invoke-Child")
             if log_stall_ms:
                 real = self.at_prefix(real, self.LOG_WRITE_LINE, "after", log_stall_ms)
+            if output_pause_ms:
+                # the parent pauses right before it takes the output (the child already exited, the wait saw it in time)
+                real = self.at_prefix(real, self.OUTPUT_TAKE_PREFIX, "before", output_pause_ms)
             real = real.replace("function Invoke-Child(", "function Invoke-RealChild(", 1)
             last_line = next(l for l in text.splitlines() if l.startswith("function Get-LastLine(")) + "\n"
             stubs = ("function Assert-VenueFree { }\nfunction Assert-StagePackageSideFile { }\nfunction Sync-NightlyDeadline { }\nfunction Say { }\n"
@@ -2584,23 +2594,44 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         # taken in time, and only the child's log write runs past the cap. RED on 677db389: STAGE_UNRESOLVED "did not finish inside the cap ... the agent may
         # still own" a job that was never made visible. Fixed: still the cap's exit (STAGE_CAP_EXCEEDED, the log write overran), but it names the in-time end:
         # um-run exited in time and the job was never made visible.
-        cases = [(f"UMRUN_ERROR {m}", 1) for m in self.PRE_VISIBILITY] + [("UMRUN_RETURNED", 0), ("UMRUN_ERROR UNRESOLVED: the agent claimed it (fixture)", 1)]
+        # r8 fix iteration 1 (adversary pass 17 A2 on c0cc74f1): um-run's own pre-drop refusals and a retraction are no job the agent can own either, and
+        # UMRUN_RETURNED means the job ended. RED on c0cc74f1: all four said STAGE_UNRESOLVED "may still own".
+        refusals = list(self.PRE_VISIBILITY) + list(self.PRE_DROP)
+        cases = ([(f"UMRUN_ERROR {m}", 1) for m in refusals] + [("UMRUN_RETURNED", 0)]
+                 + [("UMRUN_ERROR UNRESOLVED: the agent claimed it (fixture)", 1)])
         results = self.um_run_with_real_child(cases, log_stall_ms=6000)
-        for m, result in zip(self.PRE_VISIBILITY, results):
+        for m, result in zip(refusals, results):
             with self.subTest(refusal=m.split(" ")[0]):
                 self.assertTrue(result.startswith("STOP|STAGE_CAP_EXCEEDED|"), result)
                 self.assertIn(m.split(" ")[0], result)
                 self.assertIn("exited in time", result)
-                self.assertIn("never made visible", result)
+                self.assertIn("nothing was submitted", result)
                 self.assertNotIn("may still own", result)
                 self.assertNotIn("did not finish inside", result)
-        # controls: a job um-run did submit (UMRUN_RETURNED), or one the agent claimed (UNRESOLVED:), may still be owned; the text says the exit was in time
-        for result in results[len(self.PRE_VISIBILITY):]:
-            with self.subTest(control=result[:40]):
-                self.assertTrue(result.startswith("STOP|STAGE_UNRESOLVED|"), result)
-                self.assertIn("may still own stage-job", result)
-                self.assertIn("exited in time", result)
-                self.assertNotIn("did not finish inside", result)
+        returned, unresolved = results[len(refusals):]
+        with self.subTest(control="UMRUN_RETURNED"):
+            self.assertTrue(returned.startswith("STOP|STAGE_CAP_EXCEEDED|"), returned)
+            self.assertIn("returned in time (exit 0): the job ended", returned)
+            self.assertNotIn("may still own", returned)
+        # control: a job the agent claimed (UNRESOLVED:) may still be owned; the text says the exit was in time
+        with self.subTest(control="UNRESOLVED"):
+            self.assertTrue(unresolved.startswith("STOP|STAGE_UNRESOLVED|"), unresolved)
+            self.assertIn("may still own stage-job", unresolved)
+            self.assertIn("exited in time (exit 1)", unresolved)
+            self.assertNotIn("did not finish inside", unresolved)
+
+    def test_r8_fi1_a1_an_exit_seen_in_time_whose_output_was_taken_late_is_never_called_outliving(self) -> None:
+        # adversary pass 17 A1 on c0cc74f1 (:538): the child exits at once and the wait sees it in time; the parent pauses 6 s before it takes the output, past
+        # the cap. The output is not read (taken past the cap), but the exit was seen in time. RED on c0cc74f1: capState "exit-seen-past-cap" and um-run said
+        # "did not finish inside the cap". Fixed: "exit-seen-in-time", and um-run names the in-time exit and the output it does not read.
+        result, _ = self.child(left_sec=4.5, at=(self.OUTPUT_TAKE_PREFIX, "before", 6000))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-in-time \(code 0; the cap passed before it was used, not acted on\)")
+        (um,) = self.um_run_with_real_child([(f"UMRUN_ERROR {self.PRE_VISIBILITY[0]}", 1)], log_stall_ms=0, output_pause_ms=6000)
+        self.assertTrue(um.startswith("STOP|STAGE_UNRESOLVED|"), um)
+        self.assertIn("exited in time (exit 1)", um)
+        self.assertIn("output was taken, so its output is not read", um)
+        self.assertNotIn("did not finish inside", um)
 
     def test_r8_a3_a_refusal_seen_in_time_is_never_called_owned_at_any_log_stall_sweep(self) -> None:
         # TIMING SWEEP (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1) over the one timing input this fix reads: the parent's pause right after the child's log write,
@@ -2632,7 +2663,8 @@ class BoundedProbePausedParentTests(unittest.TestCase):
         # whose log write alone passed the cap (logPastCap) from one that outlived the cap, so no exit says "outlived" or "did not finish" about it. RED on
         # 677db389: no caller read logPastCap (Invoke-Child did not return it).
         text = DRIVER.read_text(encoding="utf-8")
-        self.assertIn("logPastCap = $logPastCap", self.lift(DRIVER, "Invoke-Child"))
+        # r8 fix iteration 1 (pass 17 A1/A3): the field is endedInTime (the exit seen in time, whatever step the cap passed after)
+        self.assertIn("endedInTime = ($timedOut -and $exitInTime)", self.lift(DRIVER, "Invoke-Child"))
         children = set(re.findall(r"\$(\w+) = Invoke-Child ", text))
         lines = text.splitlines()
         checked = 0
@@ -2644,8 +2676,8 @@ class BoundedProbePausedParentTests(unittest.TestCase):
             # the first cap test of each child, and (for um-run's block form) every line up to its next cap test
             block = "\n".join(lines[at[0]:at[1]] if len(at) > 1 else lines[at[0]:at[0] + 1])
             with self.subTest(var=var):
-                self.assertIn(f"${var}.logPastCap", lines[at[0]])
-                self.assertNotRegex(block, r"outlived|did not finish|still running|was killed")
+                self.assertIn(f"${var}.endedInTime", lines[at[0]])
+                self.assertNotRegex(block, r"outlived|did not finish|still running|was killed|log write then ran past")
                 self.assertIn("exited in time", block)
         self.assertGreaterEqual(checked, 5)
 
