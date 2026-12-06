@@ -51,6 +51,26 @@
           "metric": "appAffinityObserved",
           "op": "eq",
           "value": "0xFFFFFFFF"
+        },
+        {
+          "metric": "helperAffinityApplied",
+          "op": "eq",
+          "value": true
+        },
+        {
+          "metric": "corePartitionPMask",
+          "op": "eq",
+          "value": "0x0FFFF"
+        },
+        {
+          "metric": "corePartitionEMask",
+          "op": "eq",
+          "value": "0xFFFF0000"
+        },
+        {
+          "metric": "corePartitionLogicalCpus",
+          "op": "eq",
+          "value": 32
         }
       ]
     },
@@ -75,6 +95,26 @@
           "metric": "appAffinityObserved",
           "op": "eq",
           "value": "0xFFFFFFFF"
+        },
+        {
+          "metric": "helperAffinityApplied",
+          "op": "eq",
+          "value": true
+        },
+        {
+          "metric": "corePartitionPMask",
+          "op": "eq",
+          "value": "0x0FFFF"
+        },
+        {
+          "metric": "corePartitionEMask",
+          "op": "eq",
+          "value": "0xFFFF0000"
+        },
+        {
+          "metric": "corePartitionLogicalCpus",
+          "op": "eq",
+          "value": 32
         }
       ]
     }
