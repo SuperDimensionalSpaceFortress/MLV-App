@@ -6617,6 +6617,14 @@ class LookAssistEvidenceTests(unittest.TestCase):
                     f"[2026-12-03T00:00:01Z] [INFO {c}] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_flavor=classic (C:/build/MainWindow.cpp:10716)",
                "NOT_HONOURED", "last line that mentions") for c in ("'", '"', "(x", "]")],
             (off, self.log("look_assist_enabled=0 look_assist_flavor=none") + "INTERACTION_TRACE  EVENT=GUI_SMOKE.VISUAL_STATE look_assist_enabled=1\n", "NOT_HONOURED", "last line that mentions"),
+            # r8 (fable r7e B1, its input verbatim, and an upper-case form): the hidden record spells the event with U+212A (Kelvin sign), which the record
+            # match (IgnoreCase,CultureInvariant) folds to k and an ordinal IndexOf did not, so neither saw it and the earlier record answered. The guard
+            # now finds the event with the record match's own options, so that spelling is a mention too
+            *[(off, "[2026-12-03T00:00:00Z] [INFO] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/MainWindow.cpp:10716)\n"
+                    f"[2026-12-03T00:00:01Z] [INFO '] [0x1] interaction_trace event={ev} look_assist_enabled=1 look_assist_flavor=classic (C:/build/MainWindow.cpp:10716)",
+               "NOT_HONOURED", "last line that mentions") for ev in ("gui_smo\u212ae.visual_state", "GUI_SMO\u212aE.VISUAL_STATE")],
+            # ...and the same spelling NOT hidden is the record that answers, so its own 1 refuses (never the earlier record)
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none") + "[INFO] interaction_trace event=gui_smo\u212ae.visual_state look_assist_enabled=1\n", "NOT_HONOURED", "LOOK_ASSIST_OFF_UNOBSERVED"),
             # ...the same for quoted text that closes early, and for any place but the first field (no app build writes it elsewhere)
             (off, self.log("diagnostic=\"a\\\" look_assist_enabled=0 b\" look_assist_flavor=none"), "NOT_HONOURED", "first field"),
             (off, self.log("look_assist_flavor=none look_assist_enabled=0"), "NOT_HONOURED", "first field"),
@@ -6949,6 +6957,45 @@ class LookAssistEvidenceTests(unittest.TestCase):
         proc, dve = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [({"generatorArgs": {"disableLookAssist": True}}, log) for log, _ in logs])
         self.assertIsNotNone(dve, proc.stdout + proc.stderr)
         for (log, want), v in zip(logs, dve):
+            with self.subTest(log=log):
+                self.assertEqual(v["verdict"], "HONOURED" if want else "NOT_HONOURED", v["reason"])
+
+    def test_the_off_last_mention_guard_folds_every_event_letter_as_the_record_match_does(self) -> None:
+        """r8 (fable r7e B1, generated inputs against an exact oracle): the oracle is .NET's own regex under IgnoreCase,CultureInvariant -- the options of the
+        venue reader's record match ($script:DvCi) -- which names every BMP code point that folds to each character of gui_smoke.visual_state (U+212A for k,
+        and any other the runtime folds). For every such spelling at every place, a good OFF record followed by a prefix-hidden record of that spelling that
+        says 1 is never HONOURED. The control: a character the oracle does NOT fold to the one at that place makes another event name, no mention, so the
+        earlier record still answers HONOURED. So the last-mention guard and the record match agree on every character, both ways."""
+        event = "gui_smoke.visual_state"
+        proc, folds = run_pwsh_json(
+            "$o = [System.Text.RegularExpressions.RegexOptions]'IgnoreCase,CultureInvariant'\n"
+            "$all = -join [char[]](@(0..0xD7FF) + @(0xE000..0xFFFF))\n"
+            "$r = [ordered]@{}\n"
+            f"foreach ($c in @('{event}'.ToCharArray() | Select-Object -Unique)) {{\n"
+            "    $r[[string]$c] = @([regex]::Matches($all, [regex]::Escape([string]$c), $o) | ForEach-Object { [int][char]$_.Value })\n"
+            "}\n"
+            "$r | ConvertTo-Json -Compress -Depth 3")
+        self.assertIsNotNone(folds, proc.stdout + proc.stderr)
+        self.assertEqual(set(folds), set(event), folds)
+        self.assertIn(0x212A, folds["k"], "the oracle must fold U+212A (Kelvin sign) to k, as fable r7e B1 has it")
+        for ch in set(event):
+            self.assertIn(ord(ch), folds[ch], f"the oracle must match {ch!r} itself")
+        first = ("[2026-12-03T00:00:00Z] [INFO] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none"
+                 " (C:/build/MainWindow.cpp:10716)\n")
+        later = "[2026-12-03T00:00:01Z] {p}[0x1] interaction_trace event={e} look_assist_enabled=1 look_assist_flavor=classic (C:/build/MainWindow.cpp:10716)\n"
+        rows = []
+        for i, ch in enumerate(event):
+            for cp in folds[ch]:
+                spelled = event[:i] + chr(cp) + event[i + 1:]
+                for p in ("[INFO '] ", "[INFO \"] ", "[INFO (x] "):
+                    rows.append((first + later.format(p=p, e=spelled), False))
+            # the control: 'q' folds to no character of the event (asserted), so the line names another event and the earlier record answers
+            self.assertNotIn(ord("q"), folds[ch])
+            rows.append((first + later.format(p="[INFO '] ", e=event[:i] + "q" + event[i + 1:]), True))
+        self.assertGreater(sum(not want and not all(c.isascii() for c in log) for log, want in rows), 2, "too few non-ASCII spellings: the oracle folded nothing new")
+        proc, dve = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [({"generatorArgs": {"disableLookAssist": True}}, log) for log, _ in rows])
+        self.assertIsNotNone(dve, proc.stdout + proc.stderr)
+        for (log, want), v in zip(rows, dve, strict=True):
             with self.subTest(log=log):
                 self.assertEqual(v["verdict"], "HONOURED" if want else "NOT_HONOURED", v["reason"])
 

@@ -2895,7 +2895,10 @@ function Get-DvLookAssistEvidence {
                 # interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 ...`): a quote or a ' (' in a record's prefix hides it from the
                 # body match below, so an EARLIER off record answered. The OFF arm needs the last RAW line that mentions the event (any case, anywhere,
                 # as run-release-gui-smoke.ps1 selects its line) to be the record that answers
-                if ($rawLines[$li].IndexOf('gui_smoke.visual_state', [StringComparison]::OrdinalIgnoreCase) -ge 0) { $lastMentionIndex = $li }
+                # r8 (fable r7e B1, its input: an OFF record, then `[INFO '] [0x1] interaction_trace event=gui_smo<U+212A>e.visual_state
+                # look_assist_enabled=1 ...`): an ordinal IndexOf does not fold U+212A (Kelvin sign) to k and the record match below does, so that
+                # hidden record was seen by neither. The mention is found with the record match's own options ($script:DvCi): it only adds refusals
+                if ([regex]::IsMatch($rawLines[$li], 'gui_smoke\.visual_state', $script:DvCi)) { $lastMentionIndex = $li }
                 # r3 (r2 adversary pass 6 A3): the visual_state record only where it starts the record body (logInteractionEvent writes
                 # `interaction_trace event=<name> ...`), never an `event=gui_smoke.visual_state` text inside another record
                 # r13 (r12 adversary A1): culture-invariant ($script:DvCi), so a tr-TR `INTERACTION_TRACE event=gui_smoke.visual_state look_assist_enabled=0`
