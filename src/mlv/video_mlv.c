@@ -12274,6 +12274,11 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     int curv_read = 0; /* Flips to 1 if 1st CURV block was read */
     int fread_err = 1;
 
+    /* RAW-LEVELS-AUTO-DETECT-1: RAWI trace starts empty for every open */
+    video->rawi_block_count = 0;
+    video->rawi_first_chunk = -1;
+    video->rawi_last_chunk = -1;
+
     for(int i = 0; i < video->filenum; i++)
     {
         /* Getting size of file in bytes */
@@ -12421,6 +12426,19 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             else if ( memcmp(block_header.blockType, "RAWI", 4) == 0 )
             {
                 fread_err &= fread(&video->RAWI, sizeof(mlv_rawi_hdr_t), 1, video->file[i]);
+                /* RAW-LEVELS-AUTO-DETECT-1: trace only (the last RAWI still wins, as before) */
+                if (video->rawi_block_count == 0)
+                {
+                    video->rawi_first_chunk = i;
+                    video->rawi_first_black = video->RAWI.raw_info.black_level;
+                    video->rawi_first_white = video->RAWI.raw_info.white_level;
+                    video->rawi_first_bpp = video->RAWI.raw_info.bits_per_pixel;
+                }
+                video->rawi_last_chunk = i;
+                video->rawi_last_black = video->RAWI.raw_info.black_level;
+                video->rawi_last_white = video->RAWI.raw_info.white_level;
+                video->rawi_last_bpp = video->RAWI.raw_info.bits_per_pixel;
+                video->rawi_block_count++;
             }
             else if ( memcmp(block_header.blockType, "RAWC", 4) == 0 )
             {

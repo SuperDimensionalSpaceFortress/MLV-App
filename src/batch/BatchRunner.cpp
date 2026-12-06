@@ -8,6 +8,7 @@
 #include "BatchResume.h"
 #include "ReceiptLoader.h"
 #include "ReceiptApplier.h"
+#include "RawLevelsValidator.h"
 #include "ReceiptGradeApplier.h"
 #include "WorkerThreadCount.h"
 #include "BatchRenderStageTiming.h"
@@ -27,6 +28,7 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QStorageInfo>
 #include <QList>
 
@@ -612,6 +614,57 @@ bool BatchRunner::resumeFolderIsNetworkStorage( const QString &folder, const QBy
     return network.contains( t );
 }
 
+/* RAW-LEVELS-AUTO-DETECT-1 r4 (Grok G4): <outputRoot>/<clip>/<clip>.rawlevels names the RAW levels the frames beside
+ * it were written with (batch_resume::rawLevelsRecord); --resume credits a prefix only under a matching record. */
+static QString cdngLevelsRecordPath( const QString &outputRoot, const QString &baseName )
+{
+    return QDir( outputRoot + QStringLiteral("/") + baseName ).filePath( baseName + QStringLiteral(".rawlevels") );
+}
+
+/* r8 (adversary b6d19a48 A4): false when the folder, the open, the write or the commit fails (QSaveFile then leaves no
+ * record), so the caller can say the next --resume restarts from cut-in. */
+static bool writeCdngLevelsRecord( const QString &outputRoot, const QString &baseName, const std::string &record )
+{
+    if( !QDir().mkpath( outputRoot + QStringLiteral("/") + baseName ) ) return false;
+    QSaveFile file( cdngLevelsRecordPath( outputRoot, baseName ) );
+    if( !file.open( QIODevice::WriteOnly ) ) return false;
+    const QByteArray bytes = QByteArray::fromStdString( record + "\n" );
+    if( file.write( bytes ) != bytes.size() )
+    {
+        file.cancelWriting();
+        return false;
+    }
+    return file.commit();
+}
+
+/* r10 (opus key3 r9 blocker, fable r9 B1/B2, sol r9 blocker 3): every frame file of this clip in its own output folder
+ * (<clip>_<digits>.dng, the name CdngSequenceExport gives a frame, compared without case as the file system does). When
+ * the levels record is absent or names other levels, these frames are not vouched for, so they are removed before the
+ * first frame of a new attempt is written: the folder then never holds two RAW level pairs, and the record this attempt
+ * publishes up front is true for every frame on disk from that moment on. False (with the name) when one cannot be
+ * removed; nothing has been written then, and the caller fails the clip. */
+static bool removeUnvouchedCdngFrames( const QString &outputRoot, const QString &baseName, int *removed, QString *failed )
+{
+    QDir dir( outputRoot + QStringLiteral("/") + baseName );
+    if( !dir.exists() ) return true;
+    const QString prefix = baseName + QStringLiteral("_");
+    for( const QString &name : dir.entryList( QDir::Files | QDir::Hidden | QDir::System ) )
+    {
+        if( name.size() <= prefix.size() + 4 || !name.startsWith( prefix, Qt::CaseInsensitive )
+         || !name.endsWith( QStringLiteral(".dng"), Qt::CaseInsensitive ) ) continue;
+        bool digits = true;
+        for( int i = prefix.size(); i < name.size() - 4 && digits; ++i ) digits = name.at( i ).isDigit() && name.at( i ).unicode() < 128;
+        if( !digits ) continue;
+        if( !dir.remove( name ) )
+        {
+            if( failed ) *failed = name;
+            return false;
+        }
+        if( removed ) ++*removed;
+    }
+    return true;
+}
+
 /* adversary 6689da93 A1: whether the folder a resume sweep runs in is on network storage (see the header) */
 static bool resumeSweepFolderIsShared( const QString &folder )
 {
@@ -758,7 +811,8 @@ int BatchRunner::exportRenderedVideoFile(
 
     /* ---- Receipt -> pipeline, the same call the CDNG runner makes ------- */
     knowReceiptStrings( receipt, mlvPath ); /* F5: dark-frame warnings and the GRADE transfer text below */
-    ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject );
+    const rawlevels::Policy rawLevelsPolicy = rawlevels::importPolicy( BatchContext::rawLevelsValidate() );
+    ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject, &rawLevelsPolicy );
 
     /* Look Assist, in the same state and on the same clip-wide anchor frame CDNG analyses
      * (exportSingleFile), so both routes reach the same verdict. Look Assist writes its
@@ -1638,6 +1692,9 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         else
         {
             knowReceiptStrings( &receipt, defaultPath ); /* F5 */
+            /* RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A9): a default receipt never carries clip-local RAW levels
+             * or another clip's provenance (the GUI's resetReceiptWithDefault drops them the same way). */
+            rawlevels::clearClipLocalRawLevels( &receipt );
             BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=default path=%1\n").arg(defaultPath));
             ReceiptLoader::printCdngSettings(&receipt);
         }
@@ -1663,12 +1720,16 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 if( ReceiptLoader::loadFromFile(defaultPath, &receipt, &errMsg) )
                 {
                     knowReceiptStrings( &receipt, defaultPath ); /* F5 */
+                    rawlevels::clearClipLocalRawLevels( &receipt ); /* r2 A9: as the --default-receipt route above */
                     BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=auto-default path=%1\n").arg(defaultPath));
                     ReceiptLoader::printCdngSettings(&receipt);
                 }
                 else
                 {
                     BatchLogger::err(QStringLiteral("[BATCH] WARNING default receipt failed to parse: %1 (using defaults)\n").arg(errMsg));
+                    /* r2 pass 3 A6 (f89f0590): "using defaults" means the defaults: a parse that failed part-way has
+                     * already written fields (RAW provenance among them) into the receipt, so it starts over. */
+                    receipt = ReceiptSettings();
                     BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=none (using defaults)\n"));
                 }
             }
@@ -2078,6 +2139,10 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
      * first frame of the range whose file is missing. When every frame file
      * is there the clip is complete: as on master, nothing is written
      * (RESUME already_complete) and the clip ends with DONE exported=0. */
+    uint32_t resumeComplete = 0;
+    uint32_t resumeFirstMissing = 0;
+    int resumePartialsRemoved = 0;
+    bool resumeAllPresent = false; /* r10: every frame file of the range exists; complete only under a matching record */
     if( BatchContext::resumeEnabled() )
     {
         QString subFolder = outputRoot + QStringLiteral("/") + baseName;
@@ -2119,30 +2184,25 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                 }
                 complete++;
             }
+            /* F4: every frame of cutIn..cutOut is on disk under its final name. As master did, the clip is complete
+             * (nothing is written, no finished file changes) -- r10 (opus key3 r9, fable r9 B2): but only when the
+             * levels record beside the frames names THIS attempt's levels, decided below once the levels resolve. */
             if( firstMissing == 0 )
             {
-                /* F4: every frame of cutIn..cutOut is on disk under its final name. As master did, the clip is
-                 * complete: nothing is written and no finished file changes (this clip's partials are swept above). */
-                BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 already_complete existing=%2 highestSuffix=%3\n")
-                           .arg( baseName, QString::number( complete ),
-                                 QString::number( getMlvFrameNumber( mlvObject, cutOut - 1 ) ) ));
-                result.success = true;
-                result.framesExported = 0;
-                result.framesSkipped = cutOut - cutIn + 1;
-                result.elapsedSeconds = 0.0;
-                freeMlvObject( mlvObject );
-                freeProcessingObject( processingObject );
-                return result;
+                resumeAllPresent = true;
+                resumeComplete = complete;
+                resumePartialsRemoved = partialsRemoved;
             }
             const uint32_t newCutIn = batch_resume::resumeCutIn( firstMissing, cutIn, cutOut );
-            if( newCutIn > cutIn )
+            if( firstMissing == 0 ) { /* decided below */ }
+            else if( newCutIn > cutIn )
             {
                 effectiveCutIn = newCutIn;
-                /* sol r5 A3: credit = the frames this run does not export again, so the queue's progress counts them */
-                BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 advancing cutIn=%2 (was %3) complete=%4 firstMissing=%5 partialsRemoved=%6 credit=%7\n")
-                           .arg( baseName, QString::number( effectiveCutIn ), QString::number( cutIn ),
-                                 QString::number( complete ), QString::number( firstMissing ),
-                                 QString::number( partialsRemoved ), QString::number( effectiveCutIn - cutIn ) ));
+                /* r4 (Grok G4 / adversary 877fb79e A4): the credit is announced only after the RAW levels of this
+                 * attempt are resolved below and match the ones that wrote the credited frames. */
+                resumeComplete = complete;
+                resumeFirstMissing = firstMissing;
+                resumePartialsRemoved = partialsRemoved;
             }
             else
             {
@@ -2164,7 +2224,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
      * Must happen AFTER resume logic (which needs raw mlvObject state for
      * video_index scanning) but BEFORE the export call. */
     knowReceiptStrings( receipt, mlvPath ); /* F5: the dark-frame warnings ReceiptApplier prints */
-    ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject );
+    const rawlevels::Policy rawLevelsPolicy = rawlevels::importPolicy( BatchContext::rawLevelsValidate() );
+    ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject, &rawLevelsPolicy );
 
     /* Analyze the ORIGINAL cut-in frame, NOT effectiveCutIn: --resume advances
      * effectiveCutIn past already-exported frames, and Look Assist defaults are
@@ -2176,6 +2237,110 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         mlvObject,
         processingObject,
         CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, effectiveCutIn ) );
+
+    /* RAW-LEVELS-AUTO-DETECT-1 r4 (Grok G4 / adversary 877fb79e A4): the frames --resume credits were written with the
+     * RAW levels recorded beside them; when this attempt resolved another pair or provenance (e.g. the validator abstained
+     * on its budget this time), or no record exists, the whole range is exported again from the receipt's cut-in, so the
+     * sequence never mixes two RAW level pairs. */
+    /* r8 (adversary b6d19a48 A3/A4): a stale record that cannot be removed fails the clip before any frame is written.
+     * r10 (opus key3 r9 blocker, fable r9 B1/B2, sol r9 blocker 3): the record is the ONE gate for every credit. A full
+     * frame set is complete only under a matching record (no already_complete over unvouched frames). Without a matching
+     * record, the record AND every frame file of the clip are removed before anything is written (the clip fails closed
+     * when one cannot be removed), and this attempt's record is published BEFORE its first frame: from then on every frame
+     * on disk was written with the recorded levels, so an attempt stopped part-way (killed, disk full, a failed frame)
+     * keeps its --resume credit, as on fork/master. A record file over 4096 bytes is never read as a prefix. */
+    const QString levelsRecordPath = cdngLevelsRecordPath( outputRoot, baseName );
+    bool levelsRecordCurrent = false;
+    std::string levelsRecordText;
+    {
+        const std::string levelsRecord = batch_resume::rawLevelsRecord(
+            static_cast<int>( getMlvBlackLevel( mlvObject ) ), static_cast<int>( getMlvWhiteLevel( mlvObject ) ),
+            receipt->rawLevelsSource(), receipt->rawFixesEnabled() );
+        std::string priorRecord;
+        {
+            QFile prior( levelsRecordPath );
+            if( prior.open( QIODevice::ReadOnly ) )
+            {
+                const QByteArray bytes = prior.read( 4097 );
+                priorRecord = bytes.size() > 4096 ? std::string( "oversize" ) : bytes.trimmed().toStdString();
+            }
+        }
+        if( resumeAllPresent )
+        {
+            if( !priorRecord.empty() && priorRecord == levelsRecord )
+            {
+                BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 already_complete existing=%2 highestSuffix=%3\n")
+                           .arg( baseName, QString::number( resumeComplete ),
+                                 QString::number( getMlvFrameNumber( mlvObject, cutOut - 1 ) ) ));
+                result.success = true;
+                result.framesExported = 0;
+                result.framesSkipped = cutOut - cutIn + 1;
+                result.elapsedSeconds = 0.0;
+                freeMlvObject( mlvObject );
+                freeProcessingObject( processingObject );
+                return result;
+            }
+            BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 no_advance firstMissing=none cutIn=%2 partialsRemoved=%3 levels_changed=%4\n")
+                       .arg( baseName, QString::number( cutIn ), QString::number( resumePartialsRemoved ),
+                             priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs") ));
+        }
+        else if( effectiveCutIn > cutIn )
+        {
+            const uint32_t creditedCutIn = batch_resume::resumeCutInForLevels( effectiveCutIn, cutIn, priorRecord, levelsRecord );
+            if( creditedCutIn == effectiveCutIn )
+            {
+                /* sol r5 A3: credit = the frames this run does not export again, so the queue's progress counts them */
+                BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 advancing cutIn=%2 (was %3) complete=%4 firstMissing=%5 partialsRemoved=%6 credit=%7\n")
+                           .arg( baseName, QString::number( effectiveCutIn ), QString::number( cutIn ),
+                                 QString::number( resumeComplete ), QString::number( resumeFirstMissing ),
+                                 QString::number( resumePartialsRemoved ), QString::number( effectiveCutIn - cutIn ) ));
+            }
+            else
+            {
+                BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 no_advance firstMissing=%2 cutIn=%3 partialsRemoved=%4 levels_changed=%5\n")
+                           .arg( baseName, QString::number( resumeFirstMissing ), QString::number( cutIn ),
+                                 QString::number( resumePartialsRemoved ),
+                                 priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs") ));
+                effectiveCutIn = cutIn;
+            }
+        }
+        levelsRecordText = levelsRecord;
+        levelsRecordCurrent = !priorRecord.empty() && priorRecord == levelsRecord;
+        if( !levelsRecordCurrent && QFileInfo::exists( levelsRecordPath ) )
+        {
+            /* removed first, so a stop during the frame removal below leaves no record vouching for any frame */
+            QFile::remove( levelsRecordPath );
+            if( QFileInfo::exists( levelsRecordPath ) )
+            {
+                result.success = false;
+                result.errorMessage = QStringLiteral("levels record stale: the RAW levels record beside the frames could not be removed");
+                freeMlvObject( mlvObject );
+                freeProcessingObject( processingObject );
+                return result;
+            }
+        }
+        if( !levelsRecordCurrent )
+        {
+            int framesRemoved = 0;
+            QString heldFrame;
+            if( !removeUnvouchedCdngFrames( outputRoot, baseName, &framesRemoved, &heldFrame ) )
+            {
+                result.success = false;
+                result.errorMessage = QStringLiteral("levels record stale: frame %1, written under other or unknown RAW levels, could not be removed")
+                                          .arg( heldFrame );
+                freeMlvObject( mlvObject );
+                freeProcessingObject( processingObject );
+                return result;
+            }
+            if( framesRemoved > 0 )
+                BatchLogger::out(QStringLiteral("[BATCH] RAW_LEVELS_RECORD %1 frames_removed=%2 levels_changed=%3\n")
+                           .arg( baseName, QString::number( framesRemoved ),
+                                 priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs") ));
+            if( !writeCdngLevelsRecord( outputRoot, baseName, levelsRecordText ) )
+                BatchLogger::err( QStringLiteral("[BATCH] WARNING %1: the RAW levels record could not be written; a later --resume restarts from cut-in\n")
+                                      .arg( baseName ) );
+        }
+    }
 
     /* Print runtime FINGERPRINT — proves settings reached the pipeline */
     ReceiptApplier::printFingerprint( mlvObject, processingObject );
@@ -2205,7 +2370,6 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         lookAssistApplied,
         receipt->exposure()
     );
-
     /* Clean up */
     freeMlvObject( mlvObject );
     freeProcessingObject( processingObject );

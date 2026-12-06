@@ -33,6 +33,8 @@ STRING_RECEIPT_MEMBERS = {
     "m_transferFunction",
     "m_lookAssistFlavor",
     "m_lookAssistBaselineGradationCurve",
+    "m_rawLevelsVerdict",
+    "m_rawLevelsClipKey",
 }
 
 BOOL_RECEIPT_MEMBERS = {

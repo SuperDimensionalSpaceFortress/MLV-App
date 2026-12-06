@@ -346,6 +346,17 @@ typedef struct {
     /* How many cores, will not neccesarily determine number of threads made in any case, but helps */
     int cpu_cores; /* Default 4 */
 
+    /* RAW-LEVELS-AUTO-DETECT-1: read-only trace of the RAWI blocks openMlvClip saw (every one overwrites RAWI, so the
+     * last one wins). Logged by the RAW levels validator; changes no behaviour. Chunk -1 = none seen. */
+    uint32_t rawi_block_count;
+    int32_t rawi_first_chunk;
+    int32_t rawi_last_chunk;
+    int32_t rawi_first_black;
+    int32_t rawi_first_white;
+    int32_t rawi_first_bpp;
+    int32_t rawi_last_black;
+    int32_t rawi_last_white;
+    int32_t rawi_last_bpp;
 
 } mlvObject_t;
 

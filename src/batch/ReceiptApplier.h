@@ -7,6 +7,7 @@
 #include "LookAssistAnalysis.h"
 
 class ReceiptSettings;
+namespace rawlevels { struct Policy; }
 
 /* Applies parsed ReceiptSettings to the runtime mlvObject_t / processingObject_t
  * using the same C API calls the GUI's setSliders() triggers through its
@@ -25,9 +26,13 @@ public:
      * applyToMlv and ReceiptGradeApplier::applyGrade; idempotent. */
     static void clampToGuiRanges(ReceiptSettings *receipt);
 
+    /* rawLevels (RAW-LEVELS-AUTO-DETECT-1): when given, the RAW levels are validated and fixed into the receipt by
+     * rawlevels::resolveReceiptRawLevels right after the dual-ISO sanitizer (as setSliders does) and logged as
+     * "[BATCH] RAW_LEVELS ..."; nullptr = no validation. */
     static void applyToMlv(ReceiptSettings *receipt,
                             mlvObject_t *mlvObject,
-                            processingObject_t *processingObject);
+                            processingObject_t *processingObject,
+                            const rawlevels::Policy *rawLevels = nullptr);
 
     /* Read back actual runtime state from mlvObject/processingObject and
      * print a structured [BATCH] FINGERPRINT line via BatchLogger.

@@ -203,6 +203,14 @@ QJsonObject actualReceiptDefaults()
     ADD_INT("m_gamma", gamma); ADD_BOOL("m_creativeAdjustments", allowCreativeAdjustments);
     ADD_BOOL("m_exrMode", exrMode); ADD_BOOL("m_agx", agx);
     ADD_INT("m_rawWhite", rawWhite); ADD_INT("m_rawBlack", rawBlack);
+    ADD_INT("m_rawLevelsSource", rawLevelsSource);
+    ADD_INT("m_rawLevelsHeaderBlack", rawLevelsHeaderBlack);
+    ADD_INT("m_rawLevelsHeaderWhite", rawLevelsHeaderWhite);
+    ADD_INT("m_rawLevelsMeasuredBlack", rawLevelsMeasuredBlack);
+    ADD_INT("m_rawLevelsMeasuredWhite", rawLevelsMeasuredWhite);
+    ADD_STRING("m_rawLevelsVerdict", rawLevelsVerdict);
+    ADD_INT("m_rawLevelsValidatorVersion", rawLevelsValidatorVersion);
+    ADD_STRING("m_rawLevelsClipKey", rawLevelsClipKey);
     ADD_BOOL("m_lookAssistEnabled", lookAssistEnabled);
     ADD_STRING("m_lookAssistFlavor", lookAssistFlavor);
     ADD_BOOL("m_lookAssistBaselineValid", lookAssistBaselineValid);

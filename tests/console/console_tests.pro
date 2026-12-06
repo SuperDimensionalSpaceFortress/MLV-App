@@ -28,6 +28,8 @@ SOURCES += \
     $$REPO_ROOT/src/batch/ReceiptLoader.cpp \
     $$REPO_ROOT/src/batch/LookAssistAnalysis.cpp \
     $$REPO_ROOT/src/batch/ReceiptApplier.cpp \
+    $$REPO_ROOT/src/batch/RawLevelsValidator.cpp \
+    $$REPO_ROOT/tests/console/test_raw_levels_validator.cpp \
     $$REPO_ROOT/tests/console/stubs/pipeline_stubs.cpp \
     $$REPO_ROOT/tests/console/test_main.cpp \
     $$REPO_ROOT/tests/console/test_clip_golden.cpp \
