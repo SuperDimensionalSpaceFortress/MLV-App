@@ -406,6 +406,11 @@ _allow("Wait-AttrCudaProcessJobEmpty",
 _allow("Wait-AttrCudaProcessJobEmpty",
        "reads the elapsed time through the body's pure $now reader, which runs the caller's -Clock test seam (a clock read only) when one is passed; production reads its own stopwatch",
        ("R3", "& $now", 8), ("R3", "& $Clock", 1))
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r15: the test-only -Sleep seam stands in for the sleep between list reads (it is handed the whole milliseconds granted); production passes none and
+# sleeps through System.Threading.Thread::Sleep (the row above)
+_allow("Wait-AttrCudaProcessJobEmpty",
+       "test-only seam: runs the caller's -Sleep block in place of the sleep between list reads, handed the granted whole milliseconds; production passes none and really sleeps",
+       ("R3", "& $Sleep", 1))
 _allow("Close-AttrCudaProcessJob", "sets the job record's own in-memory closed flag after disposing its handle; no file, process or registry access",
        ("R5", "$Job.closed", 1))
 # Open opens a SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION handle per listed pid (Open twice: the pin, and the reopen block that disposes at once), reads its creation FILETIME

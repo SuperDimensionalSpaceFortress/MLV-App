@@ -5311,8 +5311,9 @@ function Wait-AttrCudaProcessJobEmpty {
     -ReadPids and -RootInJob are the test seams.
     r14 (adversary pass 21 A5 on e3d98131): -Clock is the clock seam (milliseconds since the wait began; production is the wait's own stopwatch). A read that is not one finite number of a
     numeric type is NaN, and every comparison below is written so NaN is a spent bound.
+    r15: -Sleep is the sleep seam (& $Sleep <whole milliseconds granted>; production really sleeps that grant), so a timing sweep runs on -Clock alone with no real time in it.
     #>
-    param([AllowNull()][object]$Job, [AllowNull()][object]$RootHandle, [ValidateRange(0, 600000)][int]$WaitMs = 15000, [scriptblock]$ReadPids, [scriptblock]$RootInJob, [scriptblock]$Clock)
+    param([AllowNull()][object]$Job, [AllowNull()][object]$RootHandle, [ValidateRange(0, 600000)][int]$WaitMs = 15000, [scriptblock]$ReadPids, [scriptblock]$RootInJob, [scriptblock]$Clock, [scriptblock]$Sleep)
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $now = { $watch.Elapsed.TotalMilliseconds }
     if ($null -ne $Clock) { $now = { $v = @(try { & $Clock } catch { }); if ($v.Count -eq 1 -and ($v[0] -is [double] -or $v[0] -is [int] -or $v[0] -is [long] -or $v[0] -is [single] -or $v[0] -is [decimal]) -and -not [double]::IsInfinity([double]$v[0])) { [double]$v[0] } else { [double]::NaN } } }
@@ -5355,7 +5356,8 @@ function Wait-AttrCudaProcessJobEmpty {
             # could read nothing after it, and a late wake-up ran it past -WaitMs); nothing left after the margin: the survivors of this read stand now
             $leftMs = $WaitMs - (& $now) - 100.0
             if (-not ($leftMs -ge 1.0)) { return (& $answer $false $left 'survivors') }
-            [System.Threading.Thread]::Sleep([int][Math]::Min(100.0, [Math]::Floor($leftMs)))
+            $grantMs = [int][Math]::Min(100.0, [Math]::Floor($leftMs))
+            if ($null -ne $Sleep) { & $Sleep $grantMs } else { [System.Threading.Thread]::Sleep($grantMs) }
         }
     } catch { & $answer $false @() 'job-unreadable' }
 }
