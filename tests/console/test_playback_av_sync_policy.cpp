@@ -2278,6 +2278,22 @@ TEST( PlaybackAvSyncPolicy, R11B4_TheHandOffStampIsTakenAtThePresenter )
     AV_CHECK( swapAt > 0 && swapStampAt > swapAt && swapStampAt < releaseAt, "the pixmap swap is stamped before the slot release" );
     AV_CHECK( source.contains( QStringLiteral( "m_lastPlaybackPresentEndStageTime = presentHandOffStageTime > 0.0 ? presentHandOffStageTime : presentEndStageTime;" ) ),
               "the anchor reads the hand-off stamp" );
+    // r11 fix iteration 1 (sol pass 25 A3 on c85eced8): the paint-per-submit window can return 100 ms after its swap (warm-output
+    // verification on a reuse hit): its own swap-return stamp is the hand-off, recorded right after swapBuffers
+    const QString window = sourceFile( "platform/qt/GpuDisplayWindow.cpp" );
+    const int swapAt3 = window.indexOf( QStringLiteral( "        glContext->swapBuffers(this);\n" ) );
+    const int swapStamp3 = window.indexOf( QStringLiteral( "m_lastPresentTailTiming.swap_return_stage_time = mlv_stage_timing_now();" ), swapAt3 );
+    AV_CHECK( swapAt3 > 0 && swapStamp3 > swapAt3 && swapStamp3 - swapAt3 < 400, "the window stamps its own swap return" );
+    AV_CHECK( source.contains( QStringLiteral( "presentHandOffStageTime = playback_av_sync::presentHandOffStageTime( presentHandOffStageTime, m_lastPresentTailTiming.swap_return_stage_time );" ) ),
+              "the window presenter's hand-off is its swap return" );
+    for( double presenterS = 0.5; presenterS <= 2.0; presenterS += 0.125 )
+        for( double swapS = -0.25; swapS <= 2.25; swapS += 0.0625 )
+        {
+            const double oracle = ( swapS > 0.0 && swapS <= presenterS ) ? swapS : presenterS;
+            AV_CHECK( playback_av_sync::presentHandOffStageTime( presenterS, swapS ) == oracle,
+                      "presenter=" + fmt( presenterS ) + " swap=" + fmt( swapS ) );
+        }
+    AV_CHECK( playback_av_sync::presentHandOffStageTime( 1.0, std::numeric_limits<double>::quiet_NaN() ) == 1.0, "NaN swap stamp" );
     // the oracle: a stall after the stamp moves the old end stamp, never the hand-off one
     for( double stallMs = 0.0; stallMs <= 200.0; stallMs += 5.0 )
     {
