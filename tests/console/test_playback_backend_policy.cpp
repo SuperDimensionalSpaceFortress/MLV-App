@@ -13,6 +13,7 @@
 #include <QDir>
 #include <QFile>
 #include <QMap>
+#include <QRegularExpression>
 #include <QSet>
 #include <QSettings>
 #include <QString>
@@ -365,6 +366,61 @@ TEST(PlaybackBackendPolicy, ExternalGpuEnvIsAnyBackendVariableSetWithoutItsGuiMa
     ASSERT_FALSE(playback_backend::externalGpuEnvPresent(get));
 }
 
+// PLAYBACK-BACKEND-SETTING-UI-1 r18 (adversary 383db220:A4, card PLAYBACK-BACKEND-PRESET-LABEL-AMAZE-ROUTE-1): Playback/Backend=cpu
+// with MLVAPP_GPU_EXPORT=1 (and _TRUSTED=1) resolved a managed "CPU" start while the raw worker's own switch ran CUDA recon into
+// every displayed HQ Dual ISO frame. That switch, read as llrawproc reads it, is the user's explicit GPU request: the start is
+// unmanaged ("Environment") for every setting. The oracle for "on" is llrawproc.c's llrawproc_env_truthy_value, whose four
+// refused spellings are read from the source, so the two readers cannot drift apart.
+TEST(PlaybackBackendPolicy, TheRawWorkersGpuExportSwitchIsAnExplicitRequestNeverACpuLabel)
+{
+    const QString lr = readRepoFile(QStringLiteral("src/mlv/llrawproc/llrawproc.c"));
+    const int at = lr.indexOf(QStringLiteral("static int llrawproc_env_truthy_value(const char * v)"));
+    ASSERT_TRUE(at > 0);
+    const QString body = lr.mid(at, lr.indexOf(QStringLiteral("\n}\n"), at) - at);
+    QStringList refused;
+    QRegularExpressionMatchIterator it = QRegularExpression(QStringLiteral("strcmp\\(v, \"([^\"]*)\"\\) != 0")).globalMatch(body);
+    while (it.hasNext()) refused << it.next().captured(1);
+    ASSERT_QSTR_EQ(QStringLiteral("0|false|FALSE|False"), refused.join(QLatin1Char('|')));
+    ASSERT_TRUE(lr.contains(QStringLiteral("return llrawproc_env_truthy_value(getenv(\"MLVAPP_GPU_EXPORT\"));")));
+    const auto oracleOn = [&refused](const QByteArray &v) { return !v.isEmpty() && !refused.contains(QString::fromLatin1(v)); };
+    const QList<QByteArray> values = {"", "0", "false", "FALSE", "False", "1", "2", "true", "yes", "on", "off", "no", "fAlSe",
+                                      " 0", "0 ", "00", "-1", "x"};
+    QMap<QByteArray, QByteArray> env;
+    auto get = [&env](const char *name) { return env.value(QByteArray(name)); };
+    int on = 0;
+    for (const QByteArray &value : values)
+    {
+        env.clear();
+        env.insert("MLVAPP_GPU_EXPORT", value);
+        env.insert("MLVAPP_GPU_EXPORT_TRUSTED", "1");
+        ASSERT_EQ(oracleOn(value), playback_backend::externalGpuEnvPresent(get));
+        ASSERT_EQ(oracleOn(value), playback_backend::llrawprocEnvTruthy(value));
+        if (!oracleOn(value)) continue;
+        ++on;
+        for (const Backend setting : {Backend::Cpu, Backend::Auto, Backend::Cuda})
+        {
+            Overrides o;
+            o.externalGpuEnv = playback_backend::externalGpuEnvPresent(get);
+            const Decision d = playback_backend::resolve(setting, probeOf(Probe::Cuda::Usable), o);
+            ASSERT_FALSE(d.managed);
+            ASSERT_FALSE(d.applyCudaBackendEnv);
+            ASSERT_QSTR_EQ(QStringLiteral("Environment"), d.label);
+        }
+    }
+    ASSERT_EQ(13, on);
+    // _TRUSTED (or AMAZE) alone switches nothing on
+    env.clear();
+    env.insert("MLVAPP_GPU_EXPORT_TRUSTED", "1");
+    ASSERT_FALSE(playback_backend::externalGpuEnvPresent(get));
+    // the preset turned off under the switch reads the environment, not CPU (PlaybackBackend.cpp)
+    const QString pb = readRepoFile(QStringLiteral("platform/qt/PlaybackBackend.cpp"));
+    const int off = pb.indexOf(QStringLiteral("d.label = QStringLiteral( \"CPU (profiling preset turned off)\" );"));
+    const int env2 = pb.indexOf(QStringLiteral("if( externalGpuEnvPresent( []( const char *name ) { return qgetenv( name ); } ) )"), off);
+    ASSERT_TRUE(off > 0);
+    ASSERT_TRUE(env2 > off);
+    ASSERT_TRUE(pb.indexOf(QStringLiteral("d.label = QStringLiteral( \"Environment\" );"), env2) > env2);
+}
+
 // adversary A4 (e901c6bf): every GPU request main.cpp honours (shouldPreferDesktopOpenGl / shouldShareOpenGlContexts) is an
 // explicit request, the legacy widget viewport and the GPU bilinear debayer included. Auto with a usable CUDA device used to
 // apply the CUDA bundle over MLVAPP_EXPERIMENTAL_GL_VIEWPORT=1 and swap the requested widget viewport for the GPU window.
@@ -566,13 +622,16 @@ TEST(PlaybackBackendWiring, ApplyAtStartupMakesNoCudaCallWhenSuppressedAndLogsOn
     const int observe = src.indexOf(QStringLiteral("Probe observeCuda( bool runProbe )"));
     const int latch = src.indexOf(QStringLiteral("if( g_probeTimedOut.load() )"));
     // r13 (adversary pass 22 A1): the worker also carries the tests-only install check (setInstalledCheckForTesting)
-    const int thread = src.indexOf(QStringLiteral("std::thread( [run, runProbe, installedCheck]() {"));
+    // r18 (adversary 383db220:A6): ...and the shared deadline, read before each blocking stage
+    const int thread = src.indexOf(QStringLiteral("std::thread( [run, runProbe, installedCheck, deadline]() {"));
     const int installed = src.indexOf(
         QStringLiteral("const int installed = installedCheck ? installedCheck() : llrpGpuPlaybackReconBackendInstalled();"));
     // PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 28 A1): the bound is the steady poll, never a wall-clock wait_until
     const int bounded = src.indexOf(QStringLiteral("const bool answered = steady_poll::waitSteadyPolled( [&run]() {"));
     ASSERT_EQ(0, static_cast<int>(src.count(QStringLiteral("wait_until("))));
-    const int late = src.indexOf(QStringLiteral("if( !answered || run->finishedAt > deadline )"));
+    // r18 (adversary 383db220:A1): the poll alone judges lateness; no worker-stamped finishedAt is compared any more
+    const int late = src.indexOf(QStringLiteral("if( !answered )"));
+    ASSERT_EQ(0, static_cast<int>(src.count(QStringLiteral("finishedAt"))));
     const int notInstalled = src.indexOf(QStringLiteral("if( run->installed == 0 )"));
     ASSERT_TRUE(observe > 0);
     ASSERT_TRUE(latch > observe);

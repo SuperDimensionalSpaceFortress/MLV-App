@@ -643,6 +643,90 @@ TEST(GpuDeviceLossBreaker, AGeneratedPrintedNumberInAnyFormNeverNamesACardAndAMo
     ASSERT_TRUE(cases > 200000);
 }
 
+namespace
+{
+// PLAYBACK-BACKEND-SETTING-UI-1 r18 (adversary 383db220:A3): what the NaN-with-payload property found (a03_harness.cpp in the r18
+// run dir is this function on a plain main(), run against 383db220's header for the RED).
+struct NanPayloadSweep
+{
+    int cases = 0, misses = 0, notOracle = 0, modelCases = 0, modelMisses = 0;
+    std::string firstMiss;
+};
+
+NanPayloadSweep sweepNanWithPayload()
+{
+    NanPayloadSweep r;
+    const std::string alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+    const std::vector<std::string> spellings = {"nan", "NaN", "NAN", "nAn"};
+    const std::vector<std::string> signs = {"", "-", "+"};
+    const std::vector<std::string> edges = {"", ".", "(", ")", ";", ".)", "'", ")."};
+    const std::vector<std::string> joins = {";", ":", "; ", " ", ","};
+    const std::vector<std::string> models = {"RTX", "A10", "T4", "3060Ti", "2000E", "GeForce"};
+    std::uint64_t s = 0x2545f4914f6cdd1dULL;
+    const auto next = [&s]() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; };
+    const auto check = [&r](const std::string &name, bool card) {
+        const bool got = core::namesACard(core::rendererKey(name));
+        if (card) ++r.modelCases;
+        else ++r.cases;
+        if (got != card)
+        {
+            if (card) ++r.modelMisses;
+            else ++r.misses;
+            if (r.firstMiss.empty()) r.firstMiss = name + (card ? " (should name a card)" : " (should name no card)");
+        }
+    };
+    for (int n = 0; n < 480; ++n)
+    {
+        std::string payload;
+        const int length = static_cast<int>(next() % 9);   // 0..8, "nan()" included
+        for (int k = 0; k < length; ++k) payload.push_back(alphabet[next() % alphabet.size()]);
+        const std::string text = signs[n % signs.size()] + spellings[(n / 3) % spellings.size()] + "(" + payload + ")";
+        // the oracle: strtod reads the whole text, and it is a NaN
+        char *stop = nullptr;
+        const double v = std::strtod(text.c_str(), &stop);
+        if (stop != text.c_str() + text.size() || !std::isnan(v))
+        {
+            ++r.notOracle;
+            continue;
+        }
+        for (const std::string &pre : edges)
+            for (const std::string &post : edges) check(pre + text + post, false);
+        for (const std::string &join : joins)
+        {
+            check(text + join + "610.74", false);
+            check("610.74" + join + text, false);
+            check(text + join + text + ".", false);
+            check(text + join + models[n % models.size()], true);
+            check("NVIDIA " + models[(n + 1) % models.size()] + join + text, true);
+        }
+    }
+    return r;
+}
+} // namespace
+
+// PLAYBACK-BACKEND-SETTING-UI-1 r18 (adversary 383db220:A3, card PLAYBACK-BACKEND-CARD-IDENTITY-HARDENING-1): the stored renderer
+// "NaN(payload)" is a number UCRT strtod reads whole, but the rule read "payload" as a model word, so it named a card and
+// cleared a stored safe start against a readable RTX 3060. Differential property test: generated NaNs with payloads of 0..8
+// letters, digits and underscores, every sign and spelling, alone, in edge punctuation and joined to numbers and to each other;
+// the oracle is std::strtod (reads the whole text, and it is a NaN). None names a card; a model word beside one still does.
+TEST(GpuDeviceLossBreaker, AGeneratedNanWithAPayloadNeverNamesACardAndAModelWordBesideOneStillDoes)
+{
+    using Id = core::GpuIdentity;
+    const Id card = {"NVIDIA GeForce RTX 3060", "610.74"};
+    const std::string finding = "NaN(payload)";
+    ASSERT_EQ(finding + " kept", finding + (core::identityChanged(finding, "610.74", card.renderer, card.driver) ? " changed" : " kept"));
+    const core::IdentityCheck check = core::checkIdentity(Id{finding, "610.74"}, {card}, Id());
+    ASSERT_TRUE(check.verdict == core::IdentityVerdict::Record);
+    ASSERT_EQ(card.renderer, check.record.renderer);
+    const NanPayloadSweep r = sweepNanWithPayload();
+    ASSERT_EQ(std::string(), r.firstMiss);
+    ASSERT_EQ(0, r.notOracle);
+    ASSERT_EQ(0, r.misses);
+    ASSERT_EQ(0, r.modelMisses);
+    ASSERT_EQ(480 * (8 * 8 + 5 * 3), r.cases);
+    ASSERT_EQ(480 * 5 * 2, r.modelCases);
+}
+
 TEST(GpuDeviceLossBreaker, NoticesNeverAskForARebootOrRestart)
 {
     const std::vector<std::string> notices = {

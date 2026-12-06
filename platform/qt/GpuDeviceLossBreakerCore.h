@@ -275,10 +275,26 @@ inline std::string rendererKey(const std::string & renderer)
     return out;
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r18 (adversary 383db220:A3): C's NaN with a payload, "nan(n-char-sequence)" as strtod reads it
+ * ("NaN(payload)", "-nan(0x7ff8_1)"), in a key, so lower case: an optional sign, "nan(", letters, digits and underscores, ")".
+ * Returns the index just past it when one starts at start and ends by end, else std::string::npos. closeOptional: the ")" may be
+ * missing when the text runs out right there (namesACard trims a closing bracket off a word's edge before it reads it). */
+inline std::size_t nanWithPayloadEnd(const std::string & key, std::size_t start, std::size_t end, bool closeOptional)
+{
+    std::size_t i = start;
+    if (i < end && (key[i] == '+' || key[i] == '-')) ++i;
+    if (end - i < 4 || key.compare(i, 4, "nan(") != 0) return std::string::npos;
+    for (i += 4; i < end && ((key[i] >= 'a' && key[i] <= 'z') || (key[i] >= '0' && key[i] <= '9') || key[i] == '_'); ++i) {}
+    if (i < end && key[i] == ')') return i + 1;
+    return (closeOptional && i == end) ? i : std::string::npos;
+}
+
 /* A word as a number prints: QVariant and QString::number give "1", "-2.5", "1e+03", "inf" and "nan". In a key, so lower
  * case. */
 inline bool isNumberWord(const std::string & key, std::size_t start, std::size_t end)
 {
+    // r18 (adversary 383db220:A3): "nan(payload)" too, which UCRT strtod reads whole
+    if (nanWithPayloadEnd(key, start, end, true) == end) return true;
     std::size_t i = start;
     if (i < end && (key[i] == '+' || key[i] == '-')) ++i;
     // r17 (adversary 43ca31af:A3): "Infinity" too, as .NET, JavaScript and strtod spell it
@@ -369,6 +385,14 @@ inline bool namesACard(const std::string & key)
                 if (!tokenChar(ts))
                 {
                     ++ts;
+                    continue;
+                }
+                // r18 (adversary 383db220:A3): a NaN with its payload ("nan(pay_load)" of "nan(pay_load);5") is one number,
+                // although its brackets and underscore are no token characters
+                const std::size_t nanEnd = nanWithPayloadEnd(key, ts, end, true);
+                if (nanEnd != std::string::npos)
+                {
+                    ts = nanEnd;
                     continue;
                 }
                 std::size_t te = ts;

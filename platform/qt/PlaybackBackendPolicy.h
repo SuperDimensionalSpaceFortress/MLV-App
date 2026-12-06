@@ -367,8 +367,22 @@ inline bool guiManagesName( const char *name )
     return std::strcmp( name, "MLVAPP_EXPERIMENTAL_GL_VIEWPORT" ) == 0;
 }
 
+/*! \brief PLAYBACK-BACKEND-SETTING-UI-1 r18 (adversary 383db220:A4): a switch as llrawproc reads it (llrawproc.c
+ *  llrawproc_env_truthy_value): set, non-empty and none of "0", "false", "FALSE", "False", exactly as written. */
+inline bool llrawprocEnvTruthy( const QByteArray &raw )
+{
+    return !raw.isEmpty() && raw != QByteArrayLiteral( "0" ) && raw != QByteArrayLiteral( "false" )
+        && raw != QByteArrayLiteral( "FALSE" ) && raw != QByteArrayLiteral( "False" );
+}
+
+/*! \brief The raw worker's own CUDA switch (llrawproc_gpu_export_enabled): with it on, the HQ Dual ISO frame path calls the CUDA
+ *  recon backend and shows its result whatever the playback backend setting says. The GUI never sets it. */
+constexpr const char *kRawWorkerGpuSwitchEnvName = "MLVAPP_GPU_EXPORT";
+
 /*! \brief Any GPU request set to a non-empty value WITHOUT its *_GUI_MANAGED marker is the user's explicit request, and so is
- *  one the GUI never manages, marker or not (guiManagesName): a CPU start could not clear it. */
+ *  one the GUI never manages, marker or not (guiManagesName): a CPU start could not clear it. r18 (adversary 383db220:A4): so
+ *  is the raw worker's MLVAPP_GPU_EXPORT switch when llrawproc reads it as on. A managed CPU start used to label the session
+ *  "CPU" while that switch ran CUDA recon into every displayed HQ Dual ISO frame; the start is now unmanaged ("Environment"). */
 inline bool externalGpuEnvPresent( const std::function<QByteArray( const char * )> &get )
 {
     for( const char *name : kExternalGpuRequestEnvNames )
@@ -376,7 +390,7 @@ inline bool externalGpuEnvPresent( const std::function<QByteArray( const char * 
         if( get( name ).isEmpty() ) continue;
         if( !guiManagesName( name ) || !guiManagedMarkerSet( get( guiManagedMarker( name ).constData() ) ) ) return true;
     }
-    return false;
+    return llrawprocEnvTruthy( get( kRawWorkerGpuSwitchEnvName ) );
 }
 
 /*! \brief A GUI-marked backend value (or the marked legacy viewport) is present: something a GUI apply set, in this process or

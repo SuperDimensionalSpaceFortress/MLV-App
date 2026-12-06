@@ -39,9 +39,12 @@ inline bool detachOrKeep( std::thread * worker, void ( *beforeDetach )( void ) =
  * a time of day). Each requested sleep is one slice or exactly what is left of the deadline, in the steady clock's own units,
  * whichever is shorter: no requested sleep ends past the deadline (r16, adversary pass on 818f15a6 A1: rounding what was left up
  * to whole ms asked for up to 1 ms past a fractional deadline). The OS may still oversleep a request (timer granularity); that
- * delay is the platform's, not a deadline handed to a wall clock. It returns once finished() holds, or at the first steady read
- * at or after the deadline with finished() read once more there. Each caller still judges a result published after its deadline
- * as late (finishedAt). now and sleep are test seams (a fake clock); the app uses the defaults. */
+ * delay is the platform's, not a deadline handed to a wall clock. It returns at the first steady read at or after the deadline,
+ * or once finished() holds. r18 (adversary 383db220:A1 = 43ca31af:A2): true means "published by the deadline", decided here and
+ * nowhere else. finished() is read BEFORE the clock, so an answer seen at steady read t was published at or before t, and it is
+ * accepted only when t <= deadline. The callers used to compare a time the worker stamped BEFORE its release store (9999 ms)
+ * with the deadline (10000 ms), so a publication at 10005 ms seen at 10012 ms passed; and a waiter that overslept past the
+ * deadline returned true on any answer it then saw. now and sleep are test seams (a fake clock); the app uses the defaults. */
 namespace steady_poll
 {
 typedef std::chrono::steady_clock::time_point ( *NowFn )( void );
@@ -59,9 +62,10 @@ bool waitSteadyPolled( Finished finished, std::chrono::steady_clock::time_point 
     const Duration slice = std::chrono::duration_cast<Duration>( std::chrono::milliseconds( sliceMs ) );
     for( ;; )
     {
-        if( finished() ) return true;
+        const bool done = finished();   // read first: an answer seen here was published by t
         const std::chrono::steady_clock::time_point t = now();
-        if( t >= deadline ) return finished();
+        if( done ) return t <= deadline;
+        if( t >= deadline ) return false;
         // exactly what is left (positive here: t < deadline, no rounding), capped at one slice
         const Duration left = deadline - t;
         sleep( left < slice ? left : slice );

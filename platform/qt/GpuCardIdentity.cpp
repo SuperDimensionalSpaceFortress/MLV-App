@@ -47,21 +47,32 @@ constexpr UINT kMaxAdapters = 32;
 // r15 (Grok G9 on 457da1a1): tests only, run between the read worker's start and its detach (a throw = a failed detach)
 std::atomic<void (*)(void)> g_beforeDetachForTesting{nullptr};
 
-std::vector<core::GpuIdentity> enumerateNvidiaCards()
+// PLAYBACK-BACKEND-SETTING-UI-1 r18 (adversary 383db220:A6 sibling): true once the read's shared deadline has come. No
+// blocking stage (the DLL load, the factory, each adapter) starts then: its answer could only be late, and a stage the waiter
+// has given up on still runs inside the driver. A read stopped part way is incomplete, so unknown.
+bool pastDeadline(std::chrono::steady_clock::time_point deadline)
+{
+    return std::chrono::steady_clock::now() >= deadline;
+}
+
+std::vector<core::GpuIdentity> enumerateNvidiaCards(std::chrono::steady_clock::time_point deadline)
 {
     std::vector<core::GpuIdentity> cards;
+    if (pastDeadline(deadline)) return cards;
     // System32 only, never the application directory. Not freed: Qt and the display drivers use the same DLL.
     HMODULE dll = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!dll) return cards;
     const CreateFactoryFn createFactory =
         reinterpret_cast<CreateFactoryFn>(reinterpret_cast<void *>(GetProcAddress(dll, "CreateDXGIFactory1")));
     if (!createFactory) return cards;
+    if (pastDeadline(deadline)) return cards;
     IDXGIFactory1 * factory = nullptr;
     if (FAILED(createFactory(kIidDxgiFactory1, reinterpret_cast<void **>(&factory))) || !factory) return cards;
     // All or nothing: a card that is there but could not be read must not look like a card that is gone.
     bool complete = false;
     for (UINT i = 0; i < kMaxAdapters; ++i)
     {
+        if (pastDeadline(deadline)) break;   // incomplete: cleared below
         IDXGIAdapter1 * adapter = nullptr;
         const HRESULT found = factory->EnumAdapters1(i, &adapter);
         if (FAILED(found) || !adapter)
@@ -95,7 +106,7 @@ struct Read
 {
     std::mutex mutex;
     std::atomic<bool> finished{false};   // r17 (f117acbd:A1 sibling): read with no lock; stored outside the mutex
-    std::chrono::steady_clock::time_point finishedAt;
+    // r18 (adversary 383db220:A1 sibling): no finishedAt; steady_poll::waitSteadyPolled decides "published by the deadline"
     std::vector<core::GpuIdentity> cards;
 };
 
@@ -109,12 +120,14 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
     std::thread * worker = nullptr;
     try
     {
-        worker = new std::thread([read]() {
-            std::vector<core::GpuIdentity> cards = enumerateNvidiaCards();
+        worker = new std::thread([read, deadline]() {
+            // r18 (adversary 383db220:A6 sibling): a worker first scheduled after the deadline starts no read; one that stops
+            // here publishes nothing, so the waiter reads unknown
+            if (pastDeadline(deadline)) return;
+            std::vector<core::GpuIdentity> cards = enumerateNvidiaCards(deadline);
             {
                 std::lock_guard<std::mutex> lock(read->mutex);
                 read->cards = std::move(cards);
-                read->finishedAt = std::chrono::steady_clock::now();
             }
             // r16: polled on the steady clock, nothing to notify. r17 (f117acbd:A1 sibling): published after the mutex is let go
             read->finished.store(true, std::memory_order_release);
@@ -133,11 +146,11 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
     const bool answered = steady_poll::waitSteadyPolled([&read]() {
         return read->finished.load(std::memory_order_acquire);
     }, deadline);
+    // PLAYBACK-BACKEND-SETTING-UI-1 r10 (adversary A4 sibling on 71e67f52; e8b135b5:A3): a list published after the deadline
+    // is unknown, even when this thread sees it on waking. r18 (adversary 383db220:A1 sibling): answered is false for it; the
+    // time the worker used to stamp before its release store let a list published at 2005 ms (stamp 1999 ms) through.
     if (!answered) return std::vector<core::GpuIdentity>();
     std::unique_lock<std::mutex> lock(read->mutex);
-    // PLAYBACK-BACKEND-SETTING-UI-1 r10 (adversary A4 sibling on 71e67f52; e8b135b5:A3): a list published after the deadline
-    // is unknown, even when this thread sees it on waking
-    if (read->finishedAt > deadline) return std::vector<core::GpuIdentity>();
     return read->cards;
 }
 

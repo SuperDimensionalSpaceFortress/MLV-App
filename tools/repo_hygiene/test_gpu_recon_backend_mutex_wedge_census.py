@@ -376,6 +376,38 @@ def bounded_wait_misses_its_deadline_on_a_held_publication_mutex(text: str):
     return reasons
 
 
+# r18 (adversary 383db220:A6): each blocking stage a bounded worker starts, and the file it is in
+BOUNDED_WORKER_STAGES = (
+    ("platform/qt/PlaybackBackend.cpp", "const int installed = installedCheck ? installedCheck() : llrpGpuPlaybackReconBackendInstalled();"),
+    ("platform/qt/PlaybackBackend.cpp", "usable = llrpGpuPlaybackReconProbeBackend("),
+    ("platform/qt/GpuCardIdentity.cpp", "std::vector<core::GpuIdentity> cards = enumerateNvidiaCards(deadline);"),
+    ("platform/qt/GpuCardIdentity.cpp", "HMODULE dll = LoadLibraryExW(L\"dxgi.dll\""),
+    ("platform/qt/GpuCardIdentity.cpp", "if (FAILED(createFactory(kIidDxgiFactory1"),
+    ("platform/qt/GpuCardIdentity.cpp", "const HRESULT found = factory->EnumAdapters1(i, &adapter);"),
+)
+DEADLINE_READ_RE = re.compile(r"^\s*if\s*\(\s*(?:std::chrono::steady_clock::now\(\)\s*>=\s*deadline|pastDeadline\(deadline\))\s*\)"
+                              r"\s*(?:return\b[^;]*|break);")
+
+
+def bounded_worker_stages_missing_a_deadline_read(rel: str, text: str):
+    """r18 (adversary 383db220:A6): a bounded worker started a fresh blocking stage after its shared deadline (the probe after
+    metadata answered at 10002 ms of a 10000 ms wait, a card read first scheduled late). One of the two code lines right before
+    each stage reads the deadline and leaves. Returns what is missing."""
+    code = blank_if0(blank_comments(text))
+    missing = []
+    for file_rel, stage in BOUNDED_WORKER_STAGES:
+        if file_rel != rel:
+            continue
+        at = code.find(stage)
+        if at < 0:
+            missing.append("stage not found: %s" % stage)
+            continue
+        before = [line for line in code[:at].split("\n")[:-1] if line.strip()][-2:]
+        if not any(DEADLINE_READ_RE.search(line) for line in before):
+            missing.append("no deadline read before: %s" % stage)
+    return missing
+
+
 def amaze_creates_or_run_gate_missing_a_wedge_read(debayer: str):
     """r17 (adversary f117acbd:A3): an AMaZE entry that passed its first wedge read and then loaded the DLL created a CUDA backend
     after the recon probe timed out, and the run gate read only suppression. Every CUDA create goes through
@@ -424,6 +456,26 @@ def preupload_missing_a_wedge_read(source: str):
 
 
 class BackendMutexWedgeCensusTests(unittest.TestCase):
+    def test_r18_no_bounded_worker_starts_a_stage_after_its_deadline(self) -> None:
+        # r18 (adversary 383db220:A6): see bounded_worker_stages_missing_a_deadline_read. Behavioral row:
+        # PlaybackBackendApply.AProbeWorkerStartsNoProbeAfterTheDeadlineEvenBeforeTheWaiterWedges
+        for rel in ("platform/qt/PlaybackBackend.cpp", "platform/qt/GpuCardIdentity.cpp"):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(file=rel):
+                self.assertEqual([], bounded_worker_stages_missing_a_deadline_read(rel, text))
+            reads = [m.group(0) for line in text.split("\n") for m in [DEADLINE_READ_RE.search(line)] if m]
+            self.assertGreaterEqual(len(reads), 2)
+            for k, read in enumerate(reads):
+                with self.subTest(file=rel, mutant="deadline read %d dropped" % k):
+                    mutated = text.replace(read, "", 1)
+                    self.assertNotEqual(text, mutated)
+                    self.assertNotEqual([], bounded_worker_stages_missing_a_deadline_read(rel, mutated))
+            with self.subTest(file=rel, mutant="deadline read only in a comment"):
+                commented = text
+                for read in reads:
+                    commented = commented.replace(read, "// " + read.strip(), 1)
+                self.assertNotEqual([], bounded_worker_stages_missing_a_deadline_read(rel, commented))
+
     def test_r17_no_amaze_cuda_create_or_run_after_the_wedge(self) -> None:
         # r17 (adversary f117acbd:A3): see amaze_creates_or_run_gate_missing_a_wedge_read
         debayer = (REPO_ROOT / "platform" / "qt" / "GpuDebayer.cpp").read_text(encoding="utf-8")
@@ -612,7 +664,18 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         for wall in ("wait_until", "wait_for", "system_clock", "GetSystemTime", "time(", "timedlock", "clock_gettime"):
             with self.subTest(wall=wall):
                 self.assertNotIn(wall, body)
-        self.assertIn("if( t >= deadline ) return finished();", body)
+        # r18 (adversary 383db220:A1): finished() is read before the clock and an answer is accepted only when seen by the
+        # deadline; the old exit (`if( t >= deadline ) return finished();`) and the old `if( finished() ) return true;` accepted
+        # one published after it (an oversleeping waiter, or a caller trusting a stamp taken before the release store)
+        self.assertIn("const bool done = finished();", body)
+        self.assertIn("if( done ) return t <= deadline;", body)
+        self.assertIn("if( t >= deadline ) return false;", body)
+        self.assertLess(body.index("const bool done = finished();"), body.index("= now();"))
+        self.assertNotIn("return finished();", body)
+        self.assertNotIn("if( finished() ) return true;", body)
+        for rel in ("platform/qt/PlaybackBackend.cpp", "platform/qt/GpuCardIdentity.cpp"):
+            with self.subTest(file=rel, stamp="finishedAt"):
+                self.assertNotIn("finishedAt", blank_comments((REPO_ROOT / rel).read_text(encoding="utf-8")))
         # r16 (adversary pass on 818f15a6 A1): exactly what is left, in the steady clock's own units, capped at a slice; no
         # rounding of what is left (a round-up to whole ms asked for up to 1 ms past a fractional deadline)
         self.assertIn("const Duration left = deadline - t;", body)

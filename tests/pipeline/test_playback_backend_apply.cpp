@@ -71,6 +71,9 @@ QList<QByteArray> allNames()
     // r2: the loader's other backend-name and DLL-path sources (llrawproc_gpu_recon_backend_name / _dll_path)
     names << "MLVAPP_GPU_RECON_BACKEND" << "MLVAPP_GPU_EXPORT_BACKEND" << "MLVAPP_GPU_PLAYBACK_RECON_DLL"
           << "MLVAPP_GPU_RECON_DLL" << "MLVAPP_GPU_EXPORT_DLL";
+    // r18 (adversary 383db220:A4): the raw worker's own CUDA switch is an explicit request now; an earlier test's value must not
+    // turn these starts unmanaged
+    names << "MLVAPP_GPU_EXPORT" << "MLVAPP_GPU_EXPORT_TRUSTED";
     return names;
 }
 
@@ -744,6 +747,7 @@ bool g_fakeWallStepped = false;
 long long g_fakeFinishAtNs = -1;
 long long g_fakeSleeps = 0;
 long long g_fakeLongestSleepNs = 0;
+long long g_fakeOversleepNs = 0;   // r18 (adversary 383db220:A1): the OS wakes the waiter this long after each requested sleep
 const std::chrono::steady_clock::time_point kFakeEpoch{};
 
 std::chrono::steady_clock::time_point fakeSteadyNow()
@@ -753,8 +757,8 @@ std::chrono::steady_clock::time_point fakeSteadyNow()
 void fakeSleep(steady_poll::Duration span)
 {
     const long long ns = std::chrono::duration_cast<std::chrono::nanoseconds>(span).count();
-    g_fakeSteadyNs += ns;
-    g_fakeWallNs += ns;
+    g_fakeSteadyNs += ns + g_fakeOversleepNs;
+    g_fakeWallNs += ns + g_fakeOversleepNs;
     ++g_fakeSleeps;
     if (ns > g_fakeLongestSleepNs) g_fakeLongestSleepNs = ns;
     if (!g_fakeWallStepped && g_fakeWallStepAtNs != -1 && g_fakeSteadyNs >= g_fakeWallStepAtNs)
@@ -777,6 +781,7 @@ void resetFakeWorld(long long finishAtNs, long long stepAtNs, long long stepNs)
     g_fakeFinishAtNs = finishAtNs;
     g_fakeSleeps = 0;
     g_fakeLongestSleepNs = 0;
+    g_fakeOversleepNs = 0;
 }
 std::chrono::steady_clock::time_point fakeAt(long long ns)
 {
@@ -889,6 +894,182 @@ TEST(PlaybackBackendApply, TheBoundedWaitFollowsTheSteadyClockAcrossEveryDeadlin
             ASSERT_TRUE(roundedUpRequestNs(leftNs, slice) > leftNs);
         }
     }
+}
+
+// r18 (adversary 383db220:A1 = 43ca31af:A2, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1, TIMING_SWEEP): the probe and the card
+// read compared a time their worker stamped BEFORE its release store with the deadline, so a result stamped at 9999 ms,
+// published at 10005 ms and seen at 10012 ms (deadline 10000 ms) passed; and the poll, waking past the deadline, returned true
+// on any answer it then saw. The poll now alone decides "published by the deadline": an answer is accepted only when seen at a
+// steady read at or before it. Swept on the fake clock: the deadline 0..1000 ms in 25 ms steps (whole and +0.5 ms), the
+// publication from 30 ms before to 30 ms after the deadline (14 offsets, 1 ns and 0.5 ms either side of it included), slices of
+// 1, 2 and 10 ms, and an OS oversleep of every sleep by 0, 1 ns, 0.5 ms, 1 ms, 5 ms or 12 ms. Never an answer published after
+// the deadline; always one published a slice plus an oversleep before it; exact with no oversleep; the wait ends at most one
+// oversleep past the deadline. The hazard rows (published after the deadline, within the oversleep: what the old poll
+// accepted) are counted, so the sweep proves it covers them. Then the finding's own inputs, probe and DXGI.
+TEST(PlaybackBackendApply, TheBoundedWaitAcceptsOnlyAnAnswerPublishedByTheDeadlineAcrossEveryPublishOffsetSliceAndOversleep)
+{
+    const long long offsetsNs[] = {-30 * kNsPerMs, -10 * kNsPerMs, -2 * kNsPerMs, -kNsPerMs, -500000, -1, 0,
+                                   1, 500000, kNsPerMs, 2 * kNsPerMs, 5 * kNsPerMs, 10 * kNsPerMs, 30 * kNsPerMs};
+    const long long oversleepsNs[] = {0, 1, 500000, kNsPerMs, 5 * kNsPerMs, 12 * kNsPerMs};
+    const long long fractionsNs[] = {0, 500000};
+    const int slices[] = {1, 2, 10};
+    int points = 0;
+    int hazardPoints = 0;
+    for (long long deadlineMs = 0; deadlineMs <= 1000; deadlineMs += 25)
+    {
+        for (const long long fractionNs : fractionsNs)
+        {
+            const long long deadline = deadlineMs * kNsPerMs + fractionNs;
+            for (const long long offsetNs : offsetsNs)
+            {
+                const long long finishAt = deadline + offsetNs < 0 ? 0 : deadline + offsetNs;
+                for (const long long overNs : oversleepsNs)
+                {
+                    for (const int slice : slices)
+                    {
+                        const long long sliceNs = slice * kNsPerMs;
+                        resetFakeWorld(finishAt, -1, 0);
+                        g_fakeOversleepNs = overNs;
+                        const bool answered = steady_poll::waitSteadyPolled(fakeFinished, fakeAt(deadline), slice, fakeSteadyNow,
+                                                                            fakeSleep);
+                        if (answered) ASSERT_TRUE(finishAt <= deadline);                       // never a late publication
+                        if (finishAt + sliceNs + overNs <= deadline) ASSERT_TRUE(answered);   // never a timely one missed
+                        if (overNs == 0) ASSERT_EQ(finishAt <= deadline, answered);           // exact with no oversleep
+                        ASSERT_TRUE(g_fakeSteadyNs <= deadline + overNs);                       // one oversleep past, at most
+                        if (finishAt > deadline && finishAt <= g_fakeSteadyNs) ++hazardPoints;
+                        ++points;
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_EQ(41 * 2 * 14 * 6 * 3, points);
+    ASSERT_TRUE(hazardPoints > 0);
+    // the finding's inputs: published at 10005 ms (deadline 10000 ms), the window's thread waking late; the DXGI read's 2005 ms
+    // publication against its 2000 ms deadline. Each 2 ms poll here oversleeps by 7 ms, so the last one wakes at 10007 ms
+    // (2007 ms), past the publication and the deadline.
+    const long long cases[][2] = {{10000, 10005}, {2000, 2005}};
+    for (const auto &c : cases)
+    {
+        resetFakeWorld(c[1] * kNsPerMs, -1, 0);
+        g_fakeOversleepNs = 7 * kNsPerMs;
+        ASSERT_FALSE(steady_poll::waitSteadyPolled(fakeFinished, fakeAt(c[0] * kNsPerMs), 2, fakeSteadyNow, fakeSleep));
+        ASSERT_TRUE(g_fakeSteadyNs > c[1] * kNsPerMs);   // it did see the answer, after the deadline
+    }
+}
+
+namespace
+{
+// r18 (adversary 383db220:A6): an install check that answers "installed" at 80 ms, and a window's thread paused for 200 ms
+// right after it started the worker (the detach seam), so no wedge is set when the check answers past a 40 ms deadline.
+std::atomic<int> g_lateCheckReturned{0};
+int installedCheckThatAnswersAt80Ms()
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    g_lateCheckReturned.fetch_add(1);
+    return 1;
+}
+void waiterPausedFor200Ms()
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+}
+struct LateStageSeamsScope
+{
+    LateStageSeamsScope()
+    {
+        g_lateCheckReturned.store(0);
+        playback_backend::setInstalledCheckForTesting(installedCheckThatAnswersAt80Ms);
+        playback_backend::setBeforeDetachForTesting(waiterPausedFor200Ms);
+    }
+    ~LateStageSeamsScope()
+    {
+        playback_backend::setBeforeDetachForTesting(nullptr);
+        playback_backend::setInstalledCheckForTesting(nullptr);
+        playback_backend::setProbeWaitMsForTesting(0);
+    }
+};
+} // namespace
+
+// r18 (adversary 383db220:A2, card PLAYBACK-BACKEND-DLL-CACHE-KEY-SOURCE-1): a frame (or probe) with no DLL beside the exe
+// cached the loader's default/cuda miss, and after the DLL was installed the preset's re-observation (r17 f117acbd:A7) read
+// "installed" from the file check but the probe returned the cached miss without loading anything, so the label said the load
+// failed. An install check that sees the DLL now re-opens that one cached default miss for the next attempt; with no install
+// check the miss stays cached (no per-frame file check).
+TEST(PlaybackBackendApply, AnInstallCheckThatSeesTheDllAfterACachedDefaultMissLetsTheNextProbeLoadIt)
+{
+    Scope scope;   // (the probe's load time is not read: nullptr)
+    ASSERT_EQ(0, llrpGpuPlaybackReconBackendInstalled());   // none beside the test binary
+    ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr));   // the miss is cached
+    CudaDllScope dll(true);   // the DLL is installed now (the seam stands in for its load and create)
+    ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr));   // no check: cached
+    ASSERT_QSTR_EQ(QStringLiteral(""), QString::fromStdString(createdNames()));
+    ASSERT_EQ(1, llrpGpuPlaybackReconBackendInstalled());   // the check sees it...
+    ASSERT_EQ(1, llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr));   // ...the probe loads it
+    ASSERT_QSTR_EQ(QStringLiteral("[cuda]"), QString::fromStdString(createdNames()));
+}
+
+// r18 (adversary 383db220:A2): the same through the backend's own route: the preset turned on after the DLL was added reads
+// CUDA usable, not "load or create failed", when a probe had already cached the miss.
+TEST(PlaybackBackendApply, ThePresetTurnedOnAfterTheDllWasAddedLoadsItEvenAfterACachedMiss)
+{
+    Scope scope;
+    playback_backend::resetProbeLatchForTesting();
+    ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr));   // a frame's miss
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    playback_backend::applyAtStartup(false, false);   // CPU start: the menu's file check reads "not installed"
+    ASSERT_EQ(0, playback_backend::sessionProbe().installed);
+    CudaDllScope dll(true);
+    playback_backend::profilingPresetChanged(true);
+    ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Usable);
+    playback_backend::profilingPresetChanged(false);
+}
+
+// r18 (adversary 383db220:A4, card PLAYBACK-BACKEND-PRESET-LABEL-AMAZE-ROUTE-1): Playback/Backend=cpu with MLVAPP_GPU_EXPORT=1
+// and _TRUSTED=1 labelled the session "CPU" while the raw worker ran CUDA recon into the displayed HQ Dual ISO frame. The start
+// is unmanaged ("Environment") now, and so is the preset turned off while that switch is on.
+TEST(PlaybackBackendApply, TheRawWorkersGpuExportSwitchMakesTheStartAndThePresetOffUnmanaged)
+{
+    {
+        Scope scope;   // restores MLVAPP_GPU_EXPORT and _TRUSTED
+        qputenv("MLVAPP_GPU_EXPORT", "1");
+        qputenv("MLVAPP_GPU_EXPORT_TRUSTED", "1");
+        playback_backend::writeSetting(playback_backend::Backend::Cpu);
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_FALSE(playback_backend::sessionDecision().managed);
+        ASSERT_QSTR_EQ(QStringLiteral("Environment"), labelNow());
+    }
+    {
+        Scope scope;
+        playback_backend::resetProbeLatchForTesting();
+        CudaDllScope dll(true);
+        playback_backend::writeSetting(playback_backend::Backend::Cpu);
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_QSTR_EQ(QStringLiteral("CPU"), labelNow());
+        playback_backend::profilingPresetChanged(true);
+        ASSERT_TRUE(playback_backend::sessionDecision().managed);
+        qputenv("MLVAPP_GPU_EXPORT", "1");
+        playback_backend::profilingPresetChanged(false);
+        ASSERT_FALSE(playback_backend::sessionDecision().managed);
+        ASSERT_QSTR_EQ(QStringLiteral("Environment"), labelNow());
+        qunsetenv("MLVAPP_GPU_EXPORT");
+    }
+}
+
+// r18 (adversary 383db220:A6, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the worker started the probe (DLL load, backend
+// create) when the file check answered after the deadline, before the window's thread woke and wedged the session, so the
+// create ran unwedged after the wait had given up on it. The worker reads the deadline before each stage and stops.
+TEST(PlaybackBackendApply, AProbeWorkerStartsNoProbeAfterTheDeadlineEvenBeforeTheWaiterWedges)
+{
+    Scope scope;
+    StuckProbeScope stuck;   // counts every backend create (g_stuckCalls)
+    LateStageSeamsScope seams;
+    playback_backend::setProbeWaitMsForTesting(40);
+    playback_backend::applyAtStartup(false, false);   // Auto: a probe is needed
+    ASSERT_EQ(1, g_lateCheckReturned.load());          // the check answered (80 ms) while the waiter was still paused
+    for (int i = 0; i < 100 && g_stuckCalls.load() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    ASSERT_EQ(0, g_stuckCalls.load());                 // and no create started after the deadline
+    ASSERT_EQ(1, llrpGpuPlaybackReconWedged());
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: probe timed out)"), labelNow());
 }
 
 namespace

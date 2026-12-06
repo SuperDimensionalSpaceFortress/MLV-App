@@ -2676,21 +2676,21 @@ static FARPROC llrawproc_gpu_export_resolve(HMODULE dll, const char * name)
  * (device detection) while the backend name still comes from the real resolution below. NULL in the app. */
 typedef void * (*llrawproc_gpu_create_for_testing_fn)(const char * backend_name);
 static llrawproc_gpu_create_for_testing_fn g_llrawproc_gpu_create_for_testing = NULL;
-
+static volatile LONG g_llrawproc_gpu_recon_install_seen = 0;   /* r18 (383db220:A2): 1 when the latest install check saw the default DLL */
 int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name));
 int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name))
 {
     g_llrawproc_gpu_create_for_testing = create;
     return 1;
 }
-
-/* r10 (fable B1): see llrawproc.h. The two test seams stand in for an installed DLL, as they do in the loader. */
+static int llrawproc_gpu_recon_note_install_check(int present) { InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, present == 1 ? 1 : 0); return present; }
+/* r10 (fable B1): see llrawproc.h. The two test seams stand in for an installed DLL, as they do in the loader. r18 (383db220:A2): each answer is noted for the loader's cached default miss (llrawproc_gpu_export_backend_available_named). */
 int llrpGpuPlaybackReconBackendInstalled(void)
 {
     wchar_t app_dll[4096];
-    if(g_llrawproc_fake_gpu_backend_installed || g_llrawproc_gpu_create_for_testing) return 1;
+    if(g_llrawproc_fake_gpu_backend_installed || g_llrawproc_gpu_create_for_testing) return llrawproc_gpu_recon_note_install_check(1);
     if(llrawproc_gpu_recon_backend_dll_env(1)) return -1;
-    return llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)(sizeof(app_dll) / sizeof(app_dll[0])));
+    return llrawproc_gpu_recon_note_install_check(llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)(sizeof(app_dll) / sizeof(app_dll[0]))));
 }
 
 /* r11 test-only (adversary A5 on 73f48105): the application-directory check with a buffer of cap wide characters, so a
@@ -2737,12 +2737,12 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
     }
     if(g->unavailable)
     {
-        if(strcmp(g->dll_path, dll_path) == 0
-        && strcmp(g->backend_name, backend_name) == 0) return 0;
+        if(strcmp(g->dll_path, dll_path) == 0   /* r18 (383db220:A2): a default miss is kept until an install check sees the DLL (the preset turned on after it was added) */
+        && strcmp(g->backend_name, backend_name) == 0 && !(dll_path == g_llrawproc_gpu_recon_default_dll && InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, 0))) return 0;
         llrawproc_gpu_export_backend_release(g);
     }
 
-    g->attempted = 1;
+    g->attempted = 1; InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, 0);   /* r18 (383db220:A2): this attempt is the re-observation */
     snprintf(g->backend_name, sizeof(g->backend_name), "%s", backend_name);
     snprintf(g->dll_path, sizeof(g->dll_path), "%s", dll_path);
 

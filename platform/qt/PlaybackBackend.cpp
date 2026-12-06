@@ -39,7 +39,8 @@ struct ProbeRun
 {
     std::mutex mutex;
     std::atomic<bool> finished{ false };   // r17 (f117acbd:A1): read with no lock; stored after the fields, outside the mutex
-    std::chrono::steady_clock::time_point finishedAt;
+    // r18 (adversary 383db220:A1): no finish stamp. A time the worker stamped before its release store said nothing about when the
+    // waiter could see the result; steady_poll::waitSteadyPolled alone decides "published by the deadline".
     int installed = -1;
     int usable = 0;
     double ms = 0.0;
@@ -82,13 +83,19 @@ Probe observeCuda( bool runProbe )
     try
     {
         int ( *const installedCheck )( void ) = g_installedCheckForTesting.load();
-        worker = new std::thread( [run, runProbe, installedCheck]() {
+        worker = new std::thread( [run, runProbe, installedCheck, deadline]() {
+            // r18 (adversary 383db220:A6): no blocking stage starts at or after the shared deadline. Its result could only be
+            // late, and a probe started then (metadata answered at 10002 ms of a 10000 ms wait, before the window's thread woke
+            // and wedged the session at 10012 ms) loaded the DLL and created the backend after the wait had given up on it. A
+            // worker that stops here publishes nothing, so the waiter reads a timeout. Read right before each stage.
+            if( std::chrono::steady_clock::now() >= deadline ) return;
             const int installed = installedCheck ? installedCheck() : llrpGpuPlaybackReconBackendInstalled();
             int usable = 0;
             double ms = 0.0;
             bool lost = false;
             if( runProbe && installed != 0 )
             {
+                if( std::chrono::steady_clock::now() >= deadline ) return;
                 // Loads igpu_recon_cuda.dll, resolves its symbols, creates the backend and checks the ABI; 0 on any failure.
                 // r2 (adversary A1, key3 H6 on d1312e56): it creates the backend the setting selects, by name, never one an
                 // inherited GUI-marked MLVAPP_GPU_PLAYBACK_RECON_BACKEND or MLVAPP_GPU_RECON/EXPORT_BACKEND names. A usable
@@ -103,7 +110,6 @@ Probe observeCuda( bool runProbe )
                 run->usable = usable;
                 run->ms = ms;
                 run->lostInProbe = lost;
-                run->finishedAt = std::chrono::steady_clock::now();
             }
             // r17 (adversary f117acbd:A1): published after the mutex is let go, so the waiter's lock on a true flag never waits
             run->finished.store( true, std::memory_order_release );
@@ -130,8 +136,9 @@ Probe observeCuda( bool runProbe )
     }, deadline );
     std::unique_lock<std::mutex> lock( run->mutex, std::defer_lock );
     if( answered ) lock.lock();
-    // r10 adversary A4: a result published after the deadline is a timeout too, even when this thread sees it on waking
-    if( !answered || run->finishedAt > deadline )
+    // r10 adversary A4: a result published after the deadline is a timeout too, even when this thread sees it on waking.
+    // r18 (adversary 383db220:A1): answered is false for it (seen after the deadline), whatever the worker stamped before.
+    if( !answered )
     {
         g_probeTimedOut.store( true );
         // r10 adversary A1: a probe still running may hold the backend mutex for good; the window's thread stops waiting on it.
@@ -284,6 +291,14 @@ void profilingPresetChanged( bool presetOn )
         d.applyProfilingPreset = false;
         d.label = QStringLiteral( "CPU (profiling preset turned off)" );
         d.reason = QStringLiteral( "profiling preset turned off" );
+        // r18 (adversary 383db220:A4 sibling): the user's own GPU request (MLVAPP_GPU_EXPORT on, an unmarked backend row) stays
+        // after the preset's marked rows go, and the raw worker still runs CUDA recon under it: not a CPU label
+        if( externalGpuEnvPresent( []( const char *name ) { return qgetenv( name ); } ) )
+        {
+            d.managed = false;
+            d.label = QStringLiteral( "Environment" );
+            d.reason = QStringLiteral( "profiling preset turned off; gpu backend set in the environment" );
+        }
         s.decision = d;
     }
     qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=0 applied=none" );
