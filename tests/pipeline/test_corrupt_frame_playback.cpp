@@ -1216,6 +1216,8 @@ TEST(CorruptFramePlayback, R8_A2_Jpeg2kFrameShorterThanItsLayoutHeaderIsBad)
 // r = 15 (the finding's input at p = 13: terminal recovery) and r = p + 2 (the next VIDF's gap fill), the exact oracle
 // per clip: 16 entries, only frame r BAD (a placeholder), every other index at the clean copy's frame number and hash.
 // RED on the r8 RED commit: every r = p + 2 clip, and p = 13 with r = 15, opened at 17 entries with 2 BAD.
+// r8b (the sibling sites): r = p - 1 too, where the gap after the lost frame is measured from frame p - 2 across the
+// swapped pair (p >= 2), or, at p = 1, the leading fill before the first VIDF (frame 2) also "fills" frame 1.
 TEST(CorruptFramePlayback, R8_A3_OutOfOrderFramesGetPlaceholdersOnlyForLostFrames)
 {
     Workspace ws;
@@ -1227,6 +1229,7 @@ TEST(CorruptFramePlayback, R8_A3_OutOfOrderFramesGetPlaceholdersOnlyForLostFrame
     {
         std::vector<uint64_t> retags = { 15 };
         if( p + 2 < 15 ) retags.push_back( p + 2 );
+        if( p >= 1 ) retags.push_back( p - 1 );   // r8b: the lost frame BEFORE the swapped pair (p = 1: the leading fill)
         for( uint64_t r : retags )
         {
             const std::string stem = "R8A3_p" + std::to_string( p ) + "_r" + std::to_string( r );
