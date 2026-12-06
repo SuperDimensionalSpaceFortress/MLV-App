@@ -18,6 +18,9 @@ import sys
 import tempfile
 import threading
 import unittest
+import gc
+import weakref
+from unittest import mock
 from datetime import date
 from pathlib import Path
 
@@ -67,23 +70,29 @@ def owner_reference(text: str) -> bool:
     return render_roadmap.OWNER_COLLAPSED_LINE in owner_section.splitlines() or "`card-queue.json` holds them" in header
 
 
-def _heading_span(text: str, heading: str) -> "tuple[int, int]":
-    """(start, end) of the first line that IS `heading` (CRLF or LF), or (len, len) when none is. (r4, sol r3 hardening, pass 8 A5) A section
-    heading is a whole line: a scope note or park note that quotes "## Parked with reason" mid-line is text, not the section."""
+def _heading_span(text: str, heading: str, required: bool = True) -> "tuple[int, int]":
+    """(start, end) of the first line that IS `heading` (CRLF or LF). (r4, sol r3 hardening, pass 8 A5) A section heading is a whole line: a
+    scope note or park note that quotes "## Parked with reason" mid-line is text, not the section. (r5, sol r4 hardening) A heading that is
+    missing is an AssertionError, not an empty section: a test that inspects a required section (and asserts an owner is NOT in it) must
+    fail when the section itself is gone. `required=False` is for a test that asserts the heading is absent: it gets (len, len)."""
     m = re.search(r"^%s\r?$" % re.escape(heading), text, re.M)
-    return (m.start(), m.end()) if m else (len(text), len(text))
+    if m:
+        return m.start(), m.end()
+    if required:
+        raise AssertionError("heading %r is missing from the rendered text" % heading)
+    return len(text), len(text)
 
 
-def before_heading(text: str, heading: str) -> str:
-    return text[: _heading_span(text, heading)[0]]
+def before_heading(text: str, heading: str, required: bool = True) -> str:
+    return text[: _heading_span(text, heading, required)[0]]
 
 
-def after_heading(text: str, heading: str) -> str:
-    return text[_heading_span(text, heading)[1]:]
+def after_heading(text: str, heading: str, required: bool = True) -> str:
+    return text[_heading_span(text, heading, required)[1]:]
 
 
-def between_headings(text: str, first: str, second: str) -> str:
-    return before_heading(after_heading(text, first), second)
+def between_headings(text: str, first: str, second: str, required: bool = True) -> str:
+    return before_heading(after_heading(text, first, required), second, required)
 
 
 def table_cards(text: str) -> list[str]:
@@ -1957,7 +1966,7 @@ class ParkedBudgetTests(unittest.TestCase):
         finally:
             render_roadmap._render, render_roadmap._render_base = real_render, real_base
         self.assertLessEqual(render_roadmap._budget_size(text), ROADMAP_BUDGET_BYTES)
-        self.assertLessEqual(calls["n"], 120, "26 owner caps, the collapsed and base tiers, then O(log n) shrink renders per layout")
+        self.assertLessEqual(calls["n"], 8, "one owner cap, the collapsed text, the three base candidates, two shrink heads and the chosen text (8 observed)")
         listed = [l for l in self.parked_lines(text) if l.startswith("- PARKED-")]
         bigger = render_roadmap._render(data, 0, collapsed=True, parked_note_max=0, parked_cap=len(listed) + 1)
         self.assertGreater(render_roadmap._budget_size(bigger), ROADMAP_BUDGET_BYTES, "the binary search still finds the largest cap that fits")
@@ -2376,7 +2385,7 @@ class ParkedBudgetR3Tests(unittest.TestCase):
         self.assertTrue(nested["done"])
         self.assertLessEqual(calls["n"], len(data["rows"]) + len(inner["rows"]), "the outer render's rows are serialised once")
         self.assertEqual(text, expected)
-        self.assertEqual(render_roadmap._CANONICAL_MEMO, {}, "the outermost render() still clears its memos")
+        self.assertIsNone(render_roadmap._MEMO.get(), "the outermost render() closes its scope")
 
     # pass 7 A8 (minor, introduced): owner_reference() matched '`card-queue.json` holds them' anywhere, including an ordinary park note,
     # so it read an owner-free file as pointing owner asks at card-queue.json. Class: the oracle reads only the header and the owner section.
@@ -2397,145 +2406,67 @@ class ParkedBudgetR3Tests(unittest.TestCase):
                 self.assertTrue(owner_reference(text.replace("\n", "\r\n")))
 
 
-class _PausingDepth(list):
-    """Stands in for render_roadmap._RENDER_DEPTH. Once `armed`, each thread's first read of the depth waits (up to 0.3 s) for the other
-    thread's first read, so both read before either stores: the read-modify-write interleaving of `depth -= 1` made deterministic. A
-    correct renderer holds a lock across the read and the store, so the second thread cannot arrive: the wait times out and both
-    proceed one after the other."""
+class MemoScopeTests(unittest.TestCase):
+    """ROADMAP-RENDER-PARKED-BUDGET-1 r5: the memo scope is local to its caller (see MemoIsolationTests for the cross-call behaviour).
+    Class: process-global mutable state. These pin the scope's own lifecycle through the public entries only."""
 
-    def __init__(self) -> None:
-        super().__init__([0])
-        self.barrier = threading.Barrier(2)
-        self.armed = False
-        self.seen = threading.local()
-
-    def __getitem__(self, index):
-        value = super().__getitem__(index)
-        if self.armed and not getattr(self.seen, "paused", False):
-            self.seen.paused = True
-            try:
-                self.barrier.wait(timeout=0.3)
-            except threading.BrokenBarrierError:
-                pass
-        return value
-
-
-class MemoScopeThreadTests(unittest.TestCase):
-    """ROADMAP-RENDER-PARKED-BUDGET-1 r4 (sol r3 blocker): the memos live for one outermost render and are then empty, whatever the
-    threads. Class: shared read-modify-write state (the depth count and its zero test) updated without a lock."""
-
-    def setUp(self) -> None:
-        self.addCleanup(self.clear_memos)
-        self.clear_memos()
-
-    @staticmethod
-    def clear_memos() -> None:
-        render_roadmap._note_text.cache_clear()
-        render_roadmap._utc_day.cache_clear()
-        render_roadmap._CANONICAL_MEMO.clear()
-
-    def memos_empty(self) -> bool:
-        return (render_roadmap._note_text.cache_info().currsize == 0 and render_roadmap._utc_day.cache_info().currsize == 0
-                and render_roadmap._CANONICAL_MEMO == {})
-
-    def race_two_renders(self, raising: bool) -> tuple:
-        """Two renders inside at once (depth 2), then both leave together. Returns (final depth, memos empty, depth seen inside)."""
-        pausing = _PausingDepth()
-        real_depth, real_tiers = render_roadmap._RENDER_DEPTH, render_roadmap._render_tiers
-        first_in, second_in = threading.Event(), threading.Event()
-        state = {"entered": 0, "depth_inside": None}
-        guard = threading.Lock()
-
-        def tiers(data):
-            render_roadmap._note_text("seed %s" % data["tag"])
-            render_roadmap._canonical({"tag": data["tag"]})
-            with guard:
-                state["entered"] += 1
-                first = state["entered"] == 1
-            if first:
-                first_in.set()
-                second_in.wait(5)
-            else:
-                state["depth_inside"] = list.__getitem__(pausing, 0)
-                second_in.set()
-            pausing.armed = True
-            if raising:
-                raise RuntimeError("boom")
-            return "x"
-
-        def worker(tag):
-            try:
-                render_roadmap.render({"tag": tag})
-            except RuntimeError:
-                pass
-
-        render_roadmap._RENDER_DEPTH, render_roadmap._render_tiers = pausing, tiers
-        try:
-            a = threading.Thread(target=worker, args=("PARK-1",))
-            a.start()
-            first_in.wait(5)
-            b = threading.Thread(target=worker, args=("PARK-2",))
-            b.start()
-            a.join(10)
-            b.join(10)
-        finally:
-            render_roadmap._RENDER_DEPTH, render_roadmap._render_tiers = real_depth, real_tiers
-        return list.__getitem__(pausing, 0), self.memos_empty(), state["depth_inside"]
-
-    def test_r4_two_renders_that_finish_together_leave_depth_zero_and_empty_memos(self) -> None:
-        for raising in (False, True):
-            with self.subTest(raising=raising):
-                self.clear_memos()
-                depth, empty, inside = self.race_two_renders(raising)
-                self.assertEqual(inside, 2, "both renders were inside at once")
-                self.assertEqual(depth, 0, "the last render to return takes the depth to zero")
-                self.assertTrue(empty, "and clears every memo")
-
-    def test_r4_a_render_after_the_race_starts_from_a_clean_depth(self) -> None:
-        self.race_two_renders(False)
-        expected = render_roadmap.render(load_fixture())
-        self.assertEqual(render_roadmap._RENDER_DEPTH[0], 0)
-        self.assertTrue(self.memos_empty())
-        self.assertEqual(render_roadmap.render(load_fixture()), expected)
-
-    def test_r4_many_threads_rendering_repeatedly_leave_depth_zero_and_empty_memos(self) -> None:
-        data = load_fixture()
-        expected = render_roadmap.render(data)
-        results, failures = [], []
-
-        def work():
-            try:
-                for _ in range(25):
-                    results.append(render_roadmap.render(copy.deepcopy(data)))
-            except Exception as exc:   # pragma: no cover - reported below
-                failures.append(exc)
-
-        old_interval = sys.getswitchinterval()
-        sys.setswitchinterval(1e-6)
-        try:
-            threads = [threading.Thread(target=work) for _ in range(8)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(120)
-        finally:
-            sys.setswitchinterval(old_interval)
-        self.assertEqual(failures, [])
-        self.assertEqual(results, [expected] * 200)
-        self.assertEqual(render_roadmap._RENDER_DEPTH[0], 0)
-        self.assertTrue(self.memos_empty())
-
-    def test_r4_drain_line_and_the_cli_load_keep_no_memo_after_they_return(self) -> None:
+    def test_r5_every_public_entry_leaves_no_scope_open_whether_it_returns_or_raises(self) -> None:
+        self.assertIsNone(render_roadmap._MEMO.get())
+        render_roadmap.render(load_fixture())
+        self.assertIsNone(render_roadmap._MEMO.get())
         render_roadmap.drain_line(load_fixture())
-        self.assertTrue(self.memos_empty(), "drain_line fills the day memo through _stats and must clear it")
+        self.assertIsNone(render_roadmap._MEMO.get())
+        with self.assertRaises(KeyError):
+            render_roadmap.render({"rows": []})
+        self.assertIsNone(render_roadmap._MEMO.get(), "a render that raises still closes its scope")
+        with self.assertRaises(KeyError):
+            render_roadmap.drain_line({"rows": []})
+        self.assertIsNone(render_roadmap._MEMO.get())
+
+    def test_r5_the_cli_load_and_render_leave_no_scope_open(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         q = Path(tmp.name) / "q.json"
         q.write_text(json.dumps(load_fixture()), encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(render_roadmap.main(["--card-queue", str(q), "--drain-line"]), 0)
-        self.assertTrue(self.memos_empty(), "main's load reads generated_utc through the day memo and must clear it")
-        self.assertEqual(render_roadmap._RENDER_DEPTH[0], 0)
+        self.assertIsNone(render_roadmap._MEMO.get())
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("locked queue")), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            render_roadmap.main(["--card-queue", str(q), "--drain-line"])
+        self.assertIsNone(render_roadmap._MEMO.get(), "an unreadable queue still closes the load scope")
+
+    # pass 8 A3 (minor, introduced) kept: a nested render() never empties what the outer one is still using.
+    def test_r5_a_nested_scope_restores_the_outer_scope_on_exit(self) -> None:
+        with render_roadmap._memo_scope():
+            outer = render_roadmap._MEMO.get()
+            render_roadmap._note_text("outer  note")
+            with render_roadmap._memo_scope():
+                self.assertIsNot(render_roadmap._MEMO.get(), outer, "the inner scope has a memo of its own")
+                render_roadmap._note_text("inner  note")
+            self.assertIs(render_roadmap._MEMO.get(), outer)
+            self.assertEqual(outer.notes, {"outer  note": "outer note"}, "the inner scope never wrote to the outer memo")
+        self.assertIsNone(render_roadmap._MEMO.get())
+
+    def test_r5_threads_see_no_scope_of_another_thread(self) -> None:
+        seen, inside, release = [], threading.Event(), threading.Event()
+
+        def holder():
+            with render_roadmap._memo_scope():
+                inside.set()
+                release.wait(10)
+
+        t = threading.Thread(target=holder)
+        t.start()
+        self.assertTrue(inside.wait(10))
+        try:
+            seen.append(render_roadmap._MEMO.get())
+            with render_roadmap._memo_scope():
+                self.assertEqual(render_roadmap._MEMO.get().rows, {})
+        finally:
+            release.set()
+            t.join(10)
+        self.assertEqual(seen, [None])
 
     # sol r3 hardening (pass 8 A5): a section heading is a whole line, so a note that quotes one mid-line is not the section.
     def test_r4_heading_readers_match_whole_lines_only(self) -> None:
@@ -2550,9 +2481,235 @@ class MemoScopeThreadTests(unittest.TestCase):
                 self.assertEqual(lines, ["- A (P3): n"])
                 self.assertEqual(table_cards(variant), [])
         self.assertEqual(after_heading("x ## H\nbody\n## H\ntail", "## H"), "\ntail")
-        self.assertEqual(after_heading("no heading here", "## H"), "")
+        self.assertEqual(after_heading("no heading here", "## H", required=False), "")
+        with self.assertRaises(AssertionError):   # (r5, sol r4 hardening) a missing section is never an empty one
+            after_heading("no heading here", "## H")
+        with self.assertRaises(AssertionError):
+            between_headings("p\n## A\nmid\n", "## A", "## B")
         self.assertEqual(before_heading("a\n## H\nb", "## H"), "a\n")
         self.assertEqual(between_headings("p\n## A\nmid\n## B\nq", "## A", "## B"), "\nmid\n")
+
+
+class ParkedBudgetR5Tests(unittest.TestCase):
+    """ROADMAP-RENDER-PARKED-BUDGET-1 r5: sol r4 hardening. The work counts below are exact function-call counts (no clock): a growth claim
+    is pinned as a ratio at n, 2n and 4n across every input class, never as one ceiling at one size."""
+
+    NOTE = "Waiting on a decision. " * 6   # 138 characters: one parked line is about 170 bytes
+
+    @classmethod
+    def class_board(cls, kind: str, n: int) -> dict:
+        stamp = "2026-12-04T00:00:00Z"
+        rows = []
+        if kind == "parked":
+            rows = [row("PARKED-%05d" % i, "parked", stamp, notes=cls.NOTE) for i in range(n)]
+        elif kind == "mixed":
+            rows = [row("OPEN-%05d" % i, "queued", stamp) for i in range(n // 4)]
+            rows += [row("PARKED-%05d" % i, "parked", stamp, notes=cls.NOTE) for i in range(n)]
+            rows += [row("MERGED-%05d" % i, "merged", stamp, merged_utc="2026-12-03T00:00:00Z") for i in range(n // 2)]
+        elif kind == "owner":
+            rows = [row("OWNER-%05d" % i, "parked", stamp, kind="factory", origin="owner", notes=cls.NOTE) for i in range(n)]
+            rows += [row("PARKED-%05d" % i, "parked", stamp, notes=cls.NOTE) for i in range(n // 2)]
+        elif kind == "open":
+            rows = [row("OPEN-%05d" % i, "queued", stamp) for i in range(n)]
+        elif kind == "merged":
+            rows = [row("MERGED-%05d" % i, "merged", stamp, merged_utc="2026-12-03T00:00:00Z") for i in range(n)]
+        return {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T16:54:00Z", "rows": rows}
+
+    @staticmethod
+    def work(data: dict) -> dict:
+        """Calls made by one render(): parked-line formats, whole-board renders, canonical serialisations and stamp reads."""
+        names = ("_parked_line", "_render", "_canonical", "_instant")
+        counts, real = dict.fromkeys(names, 0), {name: getattr(render_roadmap, name) for name in names}
+
+        def counted(name):
+            def wrapper(*args, **kwargs):
+                counts[name] += 1
+                return real[name](*args, **kwargs)
+            return wrapper
+        for name in names:
+            setattr(render_roadmap, name, counted(name))
+        try:
+            render_roadmap.render(data)
+        finally:
+            for name in names:
+                setattr(render_roadmap, name, real[name])
+        return counts
+
+    def test_r5_work_grows_linearly_in_every_input_class(self) -> None:
+        for kind in ("parked", "mixed", "owner", "open", "merged"):
+            counts = [self.work(self.class_board(kind, n)) for n in (800, 1600, 3200)]
+            for name in counts[0]:
+                with self.subTest(kind=kind, call=name, counts=[c[name] for c in counts]):
+                    for small, big in zip(counts, counts[1:]):   # n -> 2n: at most about double, never the square
+                        self.assertLessEqual(big[name], 2.2 * small[name] + 8)
+            for small, big in zip(counts, counts[1:]):
+                self.assertEqual(big["_render"], small["_render"], "%s: the number of whole-board renders does not depend on n" % kind)
+            self.assertLessEqual(counts[-1]["_render"], render_roadmap.OWNER_LIST_MAX + 5, "%s: one render per owner cap plus a constant" % kind)
+
+    def test_r5_the_parked_boards_really_reach_the_shrink_tier(self) -> None:
+        for kind in ("parked", "mixed", "owner"):
+            data = self.class_board(kind, 800)
+            with self.subTest(kind=kind):
+                self.assertGreater(self.work(data)["_parked_line"], 800, "the ladder formats every parked line: the shrink tier ran")
+                self.assertTrue(render_roadmap._fits(render_roadmap.render(data)))
+
+    # sol r4 hardening: `if fit:` skipped every assertion when no scope length in the sweep had a fitting layout.
+    def test_r5_the_boundary_sweep_exercises_both_the_fitting_and_the_non_fitting_branch(self) -> None:
+        fitting, over = 0, 0
+        for scope_len in range(590, 611):
+            data = ParkedBudgetTests.p2_board(ParkedBudgetTests(), scope_len, [row("A", "parked", "2026-12-04T00:00:00Z", notes="n" * 140)])
+            layouts = [render_roadmap._render(data, 0, collapsed=True, lean=lean, parked_note_max=0) for lean in (False, True)]
+            text = render_roadmap.render(data)
+            if any(render_roadmap._fits(lay) for lay in layouts):
+                fitting += 1
+                self.assertTrue(render_roadmap._fits(text), scope_len)
+                self.assertIn("- A (P3)", text)
+            else:
+                over += 1
+        self.assertGreater(fitting, 0, "some scope length in 590..610 has a fitting note-free layout")
+        self.assertGreater(over, 0, "and some does not, so both branches of the sweep ran")
+
+    # sol r4 hardening: the fallback when no form fits had no direct output assertion.
+    def test_r5_when_no_layout_fits_the_smallest_candidate_is_written_with_every_open_row(self) -> None:
+        data = ParkedBudgetTests.p2_board(ParkedBudgetTests(), 4000, [row("PARKED-%02d" % i, "parked", "2026-12-04T00:00:00Z", notes="n" * 140)
+                                                                  for i in range(40)])
+        candidates = [render_roadmap._render(data, 0, collapsed=True, lean=lean, parked_note_max=0, parked_cap=cap)
+                      for lean in (False, True) for cap in (None, 0)]
+        self.assertFalse(any(render_roadmap._fits(c) for c in candidates), "no layout fits this board")
+        expected = min(candidates, key=render_roadmap._budget_size)   # min keeps the first of equals: the shrink tier's own tie order
+        text = render_roadmap.render(data)
+        self.assertEqual(text, expected)
+        self.assertEqual(len(table_cards(text)), 300, "open rows are never cut")
+        self.assertIn("(card-queue.json)", text, "parked cards are never silently omitted: the reference stays")
+
+
+class _Row(dict):
+    """A row that can be weakly referenced: a memo that keeps the board alive after render() returns shows as a live reference."""
+
+
+class _Text(str):
+    """A string that can be weakly referenced (a note or stamp used as a memo key)."""
+
+
+class MemoIsolationTests(unittest.TestCase):
+    """ROADMAP-RENDER-PARKED-BUDGET-1 r5 (sol r4 blocker): the memos belong to one render, never to the process. Class: process-global mutable
+    state (a depth count and the memos it guards) shared by independent calls: a stale read after another call's scope kept the memos alive,
+    and every completed board was retained while any scope stayed open. Every test here states the behaviour (render equals a clean render,
+    and nothing of a returned render stays reachable) and never an internal name, so it runs on the old and the new code alike."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    @contextlib.contextmanager
+    def independent_cli_read_held(self):
+        """An independent main(--drain-line) on another thread, parked inside its queue read: its memo scope is open until the release."""
+        queue = Path(self.tmp.name) / "anchor.json"
+        queue.write_text(json.dumps(load_fixture()), encoding="utf-8")
+        inside, release = threading.Event(), threading.Event()
+        holder, real_read = {}, Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if threading.current_thread() is holder.get("thread") and path == queue:
+                inside.set()
+                release.wait(30)
+            return real_read(path, *args, **kwargs)
+
+        holder["thread"] = threading.Thread(target=lambda: render_roadmap.main(["--card-queue", str(queue), "--drain-line"]))
+        with mock.patch.object(Path, "read_text", read_text), contextlib.redirect_stdout(io.StringIO()):
+            holder["thread"].start()
+            try:
+                self.assertTrue(inside.wait(10), "the independent read is parked inside its scope")
+                yield
+            finally:
+                release.set()
+                holder["thread"].join(30)
+
+    @staticmethod
+    def tied_board(first_note: str) -> dict:
+        """Two parked rows tied on card, priority and stamp: only the canonical JSON (so the notes) orders them."""
+        stamp = "2026-12-04T00:00:00Z"
+        return {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T00:00:00Z",
+                "rows": [row("A", "parked", stamp, notes=first_note), row("A", "parked", stamp, notes="b")]}
+
+    @staticmethod
+    def parked_lines(text: str) -> list:
+        return [l for l in after_heading(text, "## Parked with reason").splitlines() if l.startswith("- ")]
+
+    def test_r5_a_render_after_a_completed_one_reads_the_rows_as_they_are_now(self) -> None:
+        data = self.tied_board("a")
+        with self.independent_cli_read_held():
+            self.assertEqual(self.parked_lines(render_roadmap.render(data)), ["- A (P3): a", "- A (P3): b"])
+            data["rows"][0]["notes"] = "z"   # the same row objects, edited between two renders
+            second = render_roadmap.render(data)
+        self.assertEqual(self.parked_lines(second), ["- A (P3): b", "- A (P3): z"], "r3 and a fresh render order b before z")
+        self.assertEqual(second, render_roadmap.render(copy.deepcopy(data)))
+
+    def test_r5_a_scope_opened_inside_another_reads_its_own_rows(self) -> None:
+        data = self.tied_board("a")
+        with render_roadmap._memo_scope():
+            self.assertEqual(self.parked_lines(render_roadmap.render(data)), ["- A (P3): a", "- A (P3): b"])
+            data["rows"][0]["notes"] = "z"
+            self.assertEqual(self.parked_lines(render_roadmap.render(data)), ["- A (P3): b", "- A (P3): z"])
+
+    def test_r5_boards_that_completed_while_another_scope_is_open_are_not_retained(self) -> None:
+        refs = []
+        with self.independent_cli_read_held():
+            for i in range(300):
+                note, stamp = _Text("note %d" % i), _Text("2026-12-04T%02d:00:00Z" % (i % 24))
+                r = _Row(row("CARD-%d" % i, "parked", stamp, notes=note))
+                refs += [weakref.ref(r), weakref.ref(note), weakref.ref(stamp)]
+                render_roadmap.render({"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T00:00:00Z", "rows": [r]})
+                del r, note, stamp
+            gc.collect()
+            alive = sum(1 for ref in refs if ref() is not None)
+        self.assertEqual(alive, 0, "%d of %d references to completed boards are still held by a memo" % (alive, len(refs)))
+
+    def test_r5_a_returned_render_and_a_returned_drain_line_hold_nothing(self) -> None:
+        note, stamp = _Text("a note"), _Text("2026-12-04T00:00:00Z")
+        r = _Row(row("CARD-1", "parked", stamp, notes=note))
+        board = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-05T00:00:00Z", "rows": [r]}
+        render_roadmap.render(board)
+        render_roadmap.drain_line(board)
+        refs = [weakref.ref(r), weakref.ref(note), weakref.ref(stamp)]
+        del r, note, stamp, board
+        gc.collect()
+        self.assertEqual([ref() for ref in refs], [None, None, None])
+
+    def test_r5_threads_rendering_together_each_get_a_clean_render_and_keep_nothing(self) -> None:
+        data = load_fixture()
+        expected = render_roadmap.render(data)
+        results, failures, refs = [], [], []
+
+        def work(n):
+            try:
+                for i in range(15):
+                    note = _Text("n %d %d" % (n, i))
+                    board = copy.deepcopy(data)
+                    board["rows"].append(_Row(row("T-%d-%d" % (n, i), "parked", "2026-10-20T00:00:00Z", notes=note)))
+                    refs.append(weakref.ref(note))
+                    results.append((render_roadmap.render(board), board["rows"][-1]["card"]))
+                    del board, note
+            except Exception as exc:   # pragma: no cover - reported below
+                failures.append(exc)
+
+        old_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            threads = [threading.Thread(target=work, args=(n,)) for n in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(120)
+        finally:
+            sys.setswitchinterval(old_interval)
+        self.assertEqual(failures, [])
+        self.assertEqual(len(results), 90)
+        for text, card in results:
+            self.assertIn("- %s (P3): n " % card, text)
+            self.assertEqual(table_cards(text), table_cards(expected), "the open table is the clean render's")
+        gc.collect()
+        self.assertEqual(sum(1 for ref in refs if ref() is not None), 0)
 
 
 if __name__ == "__main__":

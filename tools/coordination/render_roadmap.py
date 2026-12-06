@@ -76,8 +76,7 @@ import re
 import sys
 import calendar
 import contextlib
-import functools
-import threading
+import contextvars
 from datetime import date, datetime, timedelta
 from fractions import Fraction   # exact instants: a rational number has no precision context to round in
 import math
@@ -227,11 +226,37 @@ def _instant(stamp: str) -> Fraction:
     return Fraction(secs) + (Fraction(int(digits), 10 ** len(digits)) if digits else Fraction(0))
 
 
-@functools.lru_cache(maxsize=None)
+class _Memo:
+    """(ROADMAP-RENDER-PARKED-BUDGET-1 r5, sol r4 blocker) What one memo scope remembers: canonical row text by row identity, normalised
+    notes and UTC days by content. One object per _memo_scope(), reachable only from that scope, so it dies with it: no call can read
+    another call's entries (a row edited between two renders is read afresh) and no completed board outlives its own scope."""
+    __slots__ = ("rows", "notes", "days")
+
+    def __init__(self) -> None:
+        self.rows: dict = {}    # {id(row): (row, canonical JSON)}: the row is kept, so a reused id() never returns another's text
+        self.notes: dict = {}   # {raw note: normalised note}
+        self.days: dict = {}    # {stamp: UTC day}
+
+
+# The innermost open memo scope of this thread or task, else None (every memo function then computes directly). A ContextVar, not a module
+# global: independent threads, tasks and nested scopes each see their own _Memo, so there is no shared depth count, no lock and nothing to clear.
+_MEMO: contextvars.ContextVar = contextvars.ContextVar("render_roadmap_memo", default=None)
+
+
 def _utc_day(stamp: str) -> date:
     """The UTC calendar day of a stamp (an offset can move it off the date its text starts with).
-    (ROADMAP-RENDER-PARKED-BUDGET-1 r3, pass 7 A1 class sweep) memoised: every owner cap re-read each open row's stamp as an exact
-    instant (22000 open rows x 26 caps: 6.6 s). render() clears the memo when it returns."""
+    (ROADMAP-RENDER-PARKED-BUDGET-1 r3, pass 7 A1 class sweep) memoised in the open scope: every owner cap re-read each open row's stamp
+    as an exact instant (22000 open rows x 26 caps: 6.6 s)."""
+    memo = _MEMO.get()
+    if memo is None:
+        return _utc_day_of(stamp)
+    day = memo.days.get(stamp)
+    if day is None:
+        day = memo.days[stamp] = _utc_day_of(stamp)
+    return day
+
+
+def _utc_day_of(stamp: str) -> date:
     whole = math.floor(_instant(stamp))   # exact floor of a rational: 23:59:59.999.. stays on its own day
     try:
         return date(1970, 1, 1) + timedelta(seconds=whole)
@@ -263,17 +288,13 @@ def _canonical(r: dict) -> str:
     whose stamps name the same instant, e.g. 00:00:00Z and 01:00:00+01:00) render in one order whatever the input order.
     (ROADMAP-RENDER-PARKED-BUDGET-1 r3, pass 7 A1) While render() runs, each row is serialised once, not once per sort (5 sorts of every
     row: 110000 dumps of 5400-char rows on a 22000-row board). The memo keeps the row itself, so a reused id() never returns another's text."""
-    memo = _CANONICAL_MEMO.get("rows")
+    memo = _MEMO.get()
     if memo is None:
         return json.dumps(r, sort_keys=True, ensure_ascii=True)
-    hit = memo.get(id(r))
+    hit = memo.rows.get(id(r))
     if hit is None or hit[0] is not r:
-        hit = memo[id(r)] = (r, json.dumps(r, sort_keys=True, ensure_ascii=True))
+        hit = memo.rows[id(r)] = (r, json.dumps(r, sort_keys=True, ensure_ascii=True))
     return hit[1]
-
-
-# (r3, pass 7 A1) {"rows": {id(row): (row, canonical JSON)}} while render() runs, else empty: _canonical computes directly.
-_CANONICAL_MEMO: dict = {}
 
 
 def _sort_key(r: dict) -> tuple:
@@ -296,12 +317,17 @@ def _scope_notes(data: dict) -> list:
     return out
 
 
-@functools.lru_cache(maxsize=None)
 def _note_text(raw: str) -> str:
-    """A park note with its whitespace normalised. (ROADMAP-RENDER-PARKED-BUDGET-1 r3, pass 7 A1) memoised: every owner cap, layout and
-    ladder probe re-split each raw note, 33 times per row, and 22000 5400-char notes took 20 s against the drift wrapper's 12 s. render()
-    clears the memo when it returns, so it holds one board's notes at most."""
-    return " ".join(raw.split())
+    """A park note with its whitespace normalised. (ROADMAP-RENDER-PARKED-BUDGET-1 r3, pass 7 A1) memoised in the open scope: every owner
+    cap, layout and ladder probe re-split each raw note, 33 times per row, and 22000 5400-char notes took 20 s against the drift wrapper's
+    12 s. The scope's memo dies with it, so it holds one board's notes at most."""
+    memo = _MEMO.get()
+    if memo is None:
+        return " ".join(raw.split())
+    text = memo.notes.get(raw)
+    if text is None:
+        text = memo.notes[raw] = " ".join(raw.split())
+    return text
 
 
 def _note(r: dict, limit: int = NOTE_MAX) -> str:
@@ -399,29 +425,17 @@ def render(data: dict) -> str:
 
 @contextlib.contextmanager
 def _memo_scope():
-    """(r3, pass 7 A1) the note, day and row memos live for one outermost scope only; (pass 8 A3) only the outermost scope clears them, so a
-    nested or concurrent render() never empties the memos of one still running (every memo entry is exact).
-    (r4, sol r3 blocker) The depth is a read-modify-write on state shared by every thread: two renders that both read depth 2 before
-    either stored left it at 1, so no later render ever reached 0 and the completed boards stayed in the memos for good. The count and its
-    zero-transition (memo creation on entry, clearing on exit) are one step under _MEMO_LOCK. Every public entry that fills a memo
+    """(r3, pass 7 A1) The note, day and row memos live for one scope.
+    (r5, sol r4 blocker) Each scope owns a fresh _Memo, installed in the _MEMO ContextVar and removed on exit (a nested scope gets its own and
+    restores the outer one). Nothing is shared between scopes, so no scope reads another's entries or keeps them alive: r3 and r4 counted
+    scopes in module globals, which let a render that overlapped another reuse the stale canonical text of a row edited since (an independent
+    CLI queue read held the scope open) and kept every completed board until the count reached zero. Every public entry that fills a memo
     (render, drain_line, main's load) enters this scope, so no caller leaves a memo behind."""
-    with _MEMO_LOCK:
-        if not _RENDER_DEPTH[0]:
-            _CANONICAL_MEMO["rows"] = {}
-        _RENDER_DEPTH[0] += 1
+    token = _MEMO.set(_Memo())
     try:
         yield
     finally:
-        with _MEMO_LOCK:
-            _RENDER_DEPTH[0] -= 1
-            if not _RENDER_DEPTH[0]:
-                _note_text.cache_clear()
-                _utc_day.cache_clear()
-                _CANONICAL_MEMO.clear()
-
-
-_RENDER_DEPTH = [0]   # (r3, pass 8 A3) memo scopes in progress; read and written only under _MEMO_LOCK
-_MEMO_LOCK = threading.Lock()
+        _MEMO.reset(token)
 
 
 def _render_tiers(data: dict) -> str:
