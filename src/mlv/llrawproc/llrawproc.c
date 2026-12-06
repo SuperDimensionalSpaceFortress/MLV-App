@@ -1293,24 +1293,38 @@ static LONG llrawproc_gpu_recon_address_wait(void)
     }
 }
 
-/* r21 (G8): called after every release of the backend mutex, and by a wedge set. Takes no lock (48141834:A2): it bumps the
- * release count, then wakes every thread asleep on it. */
+/* r21 (adversary a60c26df:A1): the two lookups above take the loader lock, which a probe thread stuck inside a DLL load
+ * holds, so they run once at process start (C runtime init of the executable, one thread, before any probe exists) and
+ * never on the wake path. A waiter that still finds them unresolved (a build without constructor support) resolves them
+ * itself, before it sleeps. */
+#if defined(__GNUC__)
+__attribute__((constructor)) static void llrawproc_gpu_recon_resolve_address_wait_at_start(void)
+{
+    (void)llrawproc_gpu_recon_address_wait();
+}
+#endif
+
+/* r21 (G8): called after every release of the backend mutex, and by a wedge set. Takes no lock and makes no loader call
+ * (48141834:A2, a60c26df:A1): it bumps the release count, then, once WaitOnAddress is resolved, wakes every thread asleep
+ * on it. Unresolved, no thread can be asleep on the count: a waiter resolves before it sleeps, and the count it compares
+ * was read before this bump. */
 static void llrawproc_gpu_recon_wake_waiters(void)
 {
     InterlockedIncrement(&g_llrawproc_gpu_recon_release_epoch);
-    if(llrawproc_gpu_recon_address_wait() == 1)
+    if(InterlockedCompareExchange(&g_llrawproc_gpu_recon_address_wait_state, 0, 0) == 1)
         ((llrawproc_wake_by_address_fn)InterlockedCompareExchangePointer(&g_llrawproc_gpu_recon_wake_by_address, NULL, NULL))(
             (PVOID)&g_llrawproc_gpu_recon_release_epoch);
 }
 
 /* r21 (G8): one wait slice. Returns at a release or a wedge set after `released` was read (at once when one already
- * happened), and a probe thread at its own deadline. Without WaitOnAddress it is the old one-tick poll. */
+ * happened), and a probe thread by its own deadline. Without WaitOnAddress it is the old one-tick poll, which reads the
+ * wedge (the probe's deadline included) first (a60c26df:A3). */
 static void llrawproc_gpu_recon_wait_for_release(LONG released)
 {
     DWORD timeout;
     LONG compare = released;
-    if(llrawproc_gpu_recon_address_wait() != 1) { Sleep(1); return; }
     if(llrpGpuPlaybackReconWedged()) return;
+    if(llrawproc_gpu_recon_address_wait() != 1) { Sleep(1); return; }   /* no WaitOnAddress (before Windows 8): one tick */
     timeout = llrawproc_gpu_recon_wait_timeout_ms();
     InterlockedExchange(&g_llrawproc_gpu_recon_lock_last_timeout_ms, (LONG)timeout);
     {
@@ -1420,7 +1434,8 @@ int llrpGpuPlaybackReconWedged(void)
 }
 
 /* r21 (48141834:A1): an ordinary waiter sleeps until a release or a wedge set wakes it (INFINITE). A probe thread's own
- * deadline is a wedge nothing sets, so it sleeps no longer than what is left of it, rounded up to whole ms (0 once passed). */
+ * deadline is a wedge nothing sets, so it sleeps no longer than what is left of it, rounded DOWN to whole ms (a60c26df:A3:
+ * rounding up asked for 1 ms with 0.4 ms left; under 1 ms left it asks 0 and the loop re-reads the deadline). */
 static DWORD llrawproc_gpu_recon_wait_timeout_ms(void)
 {
     LARGE_INTEGER now, freq;
@@ -1429,7 +1444,7 @@ static DWORD llrawproc_gpu_recon_wait_timeout_ms(void)
     if(!QueryPerformanceCounter(&now) || !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0;
     left = g_llrawproc_gpu_recon_probe_deadline_qpc - now.QuadPart;
     if(left <= 0) return 0;
-    left = (left * 1000 + freq.QuadPart - 1) / freq.QuadPart;
+    left = left * 1000 / freq.QuadPart;
     return left >= (LONGLONG)INFINITE ? INFINITE - 1 : (DWORD)left;
 }
 long long llrpGpuPlaybackReconProbeClockNow(void) { LARGE_INTEGER now; return QueryPerformanceCounter(&now) ? (long long)now.QuadPart : 0; }   /* r18 (6a14e44d:A1): the loader's clock, sampled by the probe worker before it measures what is left */

@@ -1117,8 +1117,11 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
 # asleep with no timeout. r21 (adversary 48141834:A3): no release is exempt, the helper's give-back included.
 WAKE = "llrawproc_gpu_recon_wake_waiters();"
 UNLOCK_RE = re.compile(r"\bpthread_mutex_unlock" + CALLEE_CLOSE + r"\(\s*\(*\s*&\s*g_llrawproc_gpu_recon_backend_mutex\s*\)*\s*\)\s*\)*\s*;")
+# r21 (adversary a60c26df:A1): a loader call (GetModuleHandle, GetProcAddress, LoadLibrary) takes the loader lock, which a
+# probe stuck inside a DLL load holds, so it counts as a lock here; so does the resolver that makes those calls.
 LOCK_TAKING_RE = re.compile(r"\b(Acquire\w*SRWLock\w*|EnterCriticalSection|pthread_mutex_(?:lock|timedlock)|pthread_cond_\w+|"
-                            r"WaitFor\w+|SleepConditionVariable\w*|Sleep\w*)" + CALLEE_CLOSE + r"\(")
+                            r"WaitFor\w+|SleepConditionVariable\w*|Sleep\w*|GetModuleHandle\w*|GetProcAddress|LoadLibrary\w*|"
+                            r"llrawproc_gpu_recon_address_wait)" + CALLEE_CLOSE + r"\(")
 
 
 def unlocks_without_a_wake(source: str):
@@ -1204,12 +1207,25 @@ class BackendLockReleaseWakeTests(unittest.TestCase):
         # it hold the GUI up. Neither the wake nor the setter around it may take a lock or wait.
         code = blank_if0(blank_comments(self.source))
         for signature in ("static void llrawproc_gpu_recon_wake_waiters(void)\n{",
-                          "static LONG llrawproc_gpu_recon_address_wait(void)\n{",
                           "void llrpGpuPlaybackReconSetWedged(int wedged)\n{"):
             with self.subTest(function=signature.split("(")[0]):
                 body = function_body(code, signature)
                 self.assertTrue(body, signature)
                 self.assertIsNone(LOCK_TAKING_RE.search(body), body)
+        # a60c26df:A1: the loader lookups run once at process start, and the wake reads only their published result;
+        # advisory a60c26df:A10: once resolved, the wake always calls WakeByAddressAll on the release count
+        wake = " ".join(function_body(code, "static void llrawproc_gpu_recon_wake_waiters(void)\n{").split())
+        self.assertIn("if(InterlockedCompareExchange(&g_llrawproc_gpu_recon_address_wait_state, 0, 0) == 1) "
+                      "((llrawproc_wake_by_address_fn)InterlockedCompareExchangePointer(&g_llrawproc_gpu_recon_wake_by_address, "
+                      "NULL, NULL))( (PVOID)&g_llrawproc_gpu_recon_release_epoch);", wake)
+        self.assertIn("__attribute__((constructor)) static void llrawproc_gpu_recon_resolve_address_wait_at_start(void)\n{\n"
+                      "    (void)llrawproc_gpu_recon_address_wait();\n}", code)
+        timeout = function_body(code, "static DWORD llrawproc_gpu_recon_wait_timeout_ms(void)\n{")
+        self.assertIn("left = left * 1000 / freq.QuadPart;", timeout)   # a60c26df:A3: rounded down, never past the deadline
+        # a lookup put back on the wake path is reported
+        lookup = function_body(code, "static void llrawproc_gpu_recon_wake_waiters(void)\n{").replace(
+            "InterlockedIncrement(", "(void)GetProcAddress(GetModuleHandleW(L\"kernelbase.dll\"), \"WakeByAddressAll\");\n    InterlockedIncrement(", 1)
+        self.assertIsNotNone(LOCK_TAKING_RE.search(lookup))
         wake_at = code.index("static void llrawproc_gpu_recon_wake_waiters(void)\n{")
         gate = code[:wake_at] + "static void llrawproc_gpu_recon_wake_waiters(void)\n{\n    AcquireSRWLockExclusive(&g_gate);\n" + \
             code[wake_at + len("static void llrawproc_gpu_recon_wake_waiters(void)\n{\n"):]
