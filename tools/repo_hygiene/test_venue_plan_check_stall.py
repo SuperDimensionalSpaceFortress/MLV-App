@@ -1246,7 +1246,13 @@ class PlanCheckWiringTests(unittest.TestCase):
     def test_the_plan_check_passes_the_stall_deadline_and_its_refusal_names_the_stalled_file(self) -> None:
         text = RUNNER.read_text(encoding="utf-8")
         # r12 (sol r11 B4): with the guard's own least room (-ArtifactMinSec $script:GuardReadMinSec)
-        self.assertIn("-ArtifactStallSec 60 -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 -ArtifactMinSec $script:GuardReadMinSec }", text)
+        # r14 (CI run 47605847974): the floor goes BEFORE the stall and the bounds, so the call still ends with the preflight's own 30 s + 300 s bounds that
+        # test_venue_lease_batch.py pins as the 330.0 cap's terms (`-TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 }`)
+        self.assertIn("-ArtifactMinSec $script:GuardReadMinSec -ArtifactStallSec 60 -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 }", text)
+        # and on the CALL line itself (a comment quoting the spelling never satisfies it): the floor, the stall and the bounds, with the bounds last
+        call = re.search(r"^[ \t]*if \(-not \$builds\.Contains\(\$it\.sourceCommit\)\) \{ \$builds\[\$it\.sourceCommit\] = Get-VenueStagedBuildManifest [^\n]*$", text, re.MULTILINE)
+        self.assertIsNotNone(call, "the preflight's staged-build call line")
+        self.assertTrue(call.group(0).rstrip().endswith("-ArtifactMinSec $script:GuardReadMinSec -ArtifactStallSec 60 -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 }"), call.group(0))
         # the token and exit stay SHARE_UNREACHABLE; the file is an added field
         self.assertRegex(text, r"Stop-PlanRefused 'SHARE_UNREACHABLE' \$it\.item \"[^\n]*\$\(\$st\.error\)\$\(if \(\$st\.artifactStall\) \{ ' stalled=' \+")
 

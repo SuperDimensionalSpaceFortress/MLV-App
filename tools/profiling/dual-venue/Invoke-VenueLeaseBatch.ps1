@@ -1764,8 +1764,9 @@ if ($legPlanMode) {
         # cap (330.0 below) is this preflight's own 30 s + 300 s, so it never refuses a hash this preflight accepted.
         # r12 (sol r11 B4): and the least room a file's hash may start with is the guard's own ($script:GuardReadMinSec), so identical inputs the guard refuses for room
         # (1.3 s or 1.6 s left, under its 2 s) are refused by this preflight too, never admitted under the module's 1 s default.
+        # r14 (CI run 47605847974): the call still ENDS with its own 30 s and 300 s bounds (the 330.0 cap's terms, pinned by their spelling), so the floor goes before them.
         foreach ($it in $items) {
-            if (-not $builds.Contains($it.sourceCommit)) { $builds[$it.sourceCommit] = Get-VenueStagedBuildManifest -AgentShare $AgentShare -SourceCommit $it.sourceCommit -ProbeScript $stagedBuildProbe -ArtifactProbeScript $artifactProbe -ArtifactStallSec 60 -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 -ArtifactMinSec $script:GuardReadMinSec }
+            if (-not $builds.Contains($it.sourceCommit)) { $builds[$it.sourceCommit] = Get-VenueStagedBuildManifest -AgentShare $AgentShare -SourceCommit $it.sourceCommit -ProbeScript $stagedBuildProbe -ArtifactProbeScript $artifactProbe -ArtifactMinSec $script:GuardReadMinSec -ArtifactStallSec 60 -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 }
             $st = $builds[$it.sourceCommit]
             $short = $it.sourceCommit.Substring(0, 12)
             # #705 r14 (adversary r14 pass 2 A1): a manifest that WAS read, whose cached artifacts could not be hashed (artifactsUnhashed: a locked or stalled artifact), is refused only

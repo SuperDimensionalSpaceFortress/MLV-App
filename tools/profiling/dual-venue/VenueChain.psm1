@@ -1809,7 +1809,8 @@ function Invoke-VenueArtifactHashChild {
         # every exit path (a return above, a throw, a pipeline stop): the tree is killed again (idempotent), and the job, the start's handle and the request file released
         [void](& $kill)
         # r12 (sol r11 hardening, pass 22 A6): the parent's pipe readers are released here too, never left to the GC
-        foreach ($rd in @($reader, $(if ($null -ne $started) { $started.Err }))) { if ($null -ne $rd) { try { $rd.Dispose() } catch { } } }
+        # r14 (CI run 47605847974): the loop variable is $pipeReader, never $rd (rd is the rmdir alias the owner-footage route census refuses as a delete primitive)
+        foreach ($pipeReader in @($reader, $(if ($null -ne $started) { $started.Err }))) { if ($null -ne $pipeReader) { try { $pipeReader.Dispose() } catch { } } }
         if ($job -ne [IntPtr]::Zero) { try { [MlvVenueBoundedJob]::Close($job) } catch { } }
         if ($jobProof -and $null -ne $started) { try { $native = & $script:VenueDvRunner { Get-DvJobNative }; [void]$native::CloseHandle($started.Handle) } catch { } }
         if ($null -ne $proc) { try { $proc.Dispose() } catch { } }
