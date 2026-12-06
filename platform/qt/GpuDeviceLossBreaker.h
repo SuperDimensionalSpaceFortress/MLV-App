@@ -99,6 +99,10 @@ void resetForTesting();
 void installForTesting(std::function<std::vector<GpuDeviceLossBreakerCore::GpuIdentity>()> cardReader,
                        std::function<GpuFieldTelemetry::GlIdentity()> glIdentity);
 
+/*! Test-only, r20 (adversary a3ad0e1d:A7): the same with a card read that carries its completion (CardRead::complete). */
+void installWithCardInventoryForTesting(std::function<GpuDeviceLossBreakerCore::CardRead()> cardReader,
+                                        std::function<GpuFieldTelemetry::GlIdentity()> glIdentity);
+
 /*! Test-only: onFault and deliverPendingSessionLoss read the application as
  *  absent (a startup before main() constructs it). */
 void setApplicationAbsentForTesting(bool absent);

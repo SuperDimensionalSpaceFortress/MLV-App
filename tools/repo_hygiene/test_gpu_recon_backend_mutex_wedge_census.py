@@ -416,7 +416,8 @@ def bounded_wait_misses_its_deadline_on_a_held_publication_mutex(text: str):
 BOUNDED_WORKER_STAGES = (
     ("platform/qt/PlaybackBackend.cpp", "const int installed = installedCheck ? installedCheck() : llrpGpuPlaybackReconBackendInstalled();"),
     ("platform/qt/PlaybackBackend.cpp", "usable = llrpGpuPlaybackReconProbeBackend("),
-    ("platform/qt/GpuCardIdentity.cpp", "std::vector<core::GpuIdentity> cards = enumerateNvidiaCards(deadline);"),
+    # r20 (adversary a3ad0e1d:A7): the read's answer is a core::CardRead (the cards and their completion)
+    ("platform/qt/GpuCardIdentity.cpp", "core::CardRead cards = enumerateNvidiaCards(deadline);"),
     ("platform/qt/GpuCardIdentity.cpp", "HMODULE dll = LoadLibraryExW(L\"dxgi.dll\""),
     # r19 (adversary 6a14e44d:A3): the export resolution after a load that may have returned late
     ("platform/qt/GpuCardIdentity.cpp", "const CreateFactoryFn createFactory ="),

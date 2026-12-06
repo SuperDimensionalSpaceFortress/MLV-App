@@ -16,6 +16,7 @@
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QList>
@@ -2348,5 +2349,155 @@ TEST(PlaybackBackendApply, AnUnmarkedBackendNameIsStillAnExternalOverride)
         ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED"));
         ASSERT_FALSE(playback_backend::sessionDecision().managed);
         ASSERT_QSTR_EQ(QStringLiteral("Environment"), labelNow());
+    }
+}
+
+// PLAYBACK-BACKEND-SETTING-UI-1 r20 (adversary a3ad0e1d:A8): a startup loss waits for the application before it is handled, and
+// the handler used to stamp it with the time it ran and the GL surface and clip open by then. The loss now counts at its own
+// fault time, and one that came before the application existed keeps that moment's profile (no surface, no clip). Swept over
+// the ten-minute window: the earlier loss d = window - 1000 .. window + 1000 ms (25 ms steps) before the fault, the fault
+// `lag` before the handler (a fault time ahead of the clock counts as the handler's now), and a GL surface and clip opened
+// between the fault and its handling.
+TEST(PlaybackBackendApply, AStartupLossCountsAtItsOwnFaultTimeAndProfileAcrossTheWindow)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    int points = 0, set = 0, unset = 0;
+    for (const long long lag : {-5000LL, 1LL, 100000LL, 599000LL})
+    {
+        for (const bool openedBetween : {false, true})
+        {
+            if (openedBetween && lag != 1) continue;
+            for (long long d = core::kWindowMs - 1000; d <= core::kWindowMs + 1000; d += 25)
+            {
+                {
+                    const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+                    for (const char *key : core::kSafeStartKeys) s->remove(QString::fromLatin1(key));
+                    s->remove(QString::fromLatin1(core::kKeyRecentLosses));
+                    s->sync();
+                }
+                breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+                const long long now = QDateTime::currentMSecsSinceEpoch();
+                const long long fault = now - lag;
+                const long long seed = fault - d;
+                {
+                    core::Loss first;
+                    first.utcMs = seed;
+                    first.key = unknownKey;
+                    const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+                    s->setValue(QString::fromLatin1(core::kKeyRecentLosses),
+                                QStringList{QString::fromStdString(core::serialize(first))});
+                    s->sync();
+                }
+                GpuFieldTelemetry::CudaFault loss;
+                loss.dll = "recon";
+                loss.stage = "create:device_count";
+                loss.rc = -1;
+                loss.cudaCode = 719;
+                loss.cudaName = "cudaErrorLaunchFailure";
+                loss.site = "startup probe test";
+                loss.utcMs = static_cast<double>(fault);
+                GpuDeviceLossBreaker::setApplicationAbsentForTesting(true);
+                GpuDeviceLossBreaker::onFault(loss);
+                GpuDeviceLossBreaker::setApplicationAbsentForTesting(false);
+                if (openedBetween)
+                {
+                    breaker.glSurface = true;   // a GL surface and a clip came before the queued loss ran
+                    GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
+                }
+                GpuDeviceLossBreaker::deliverPendingSessionLoss();
+                QCoreApplication::processEvents();
+                const long long counted = lag < 0 ? now : fault;
+                const bool want = counted - seed <= core::kWindowMs;
+                const std::string tag = "lag=" + std::to_string(lag) + " d=" + std::to_string(d)
+                    + (openedBetween ? " opened" : "");
+                ASSERT_EQ(tag + (want ? " set" : " unset"), tag + (storedSafeStart() ? " set" : " unset"));
+                const QStringList recent = storedRecentLosses();
+                ASSERT_EQ(want ? 2 : 1, (int)recent.size());
+                core::Loss last;
+                ASSERT_TRUE(core::parse(recent.last().toStdString(), &last));
+                ASSERT_EQ(unknownKey, last.key);
+                if (lag >= 0) ASSERT_EQ(fault, last.utcMs);
+                else ASSERT_TRUE(last.utcMs >= now && last.utcMs < fault);
+                ++(want ? set : unset);
+                ++points;
+            }
+        }
+    }
+    ASSERT_EQ(5 * 81, points);
+    ASSERT_TRUE(set > 150);
+    ASSERT_TRUE(unset > 100);
+}
+
+// r20 (adversary 6a14e44d:A9): a start flagged at 610.74 reads the card at 610.74; GL at clip open shows 611.02, so that flag
+// clears. A loss on 611.02 then sets a fresh flag in the same process. The next clip open used to check it against the start's
+// card read, which predates it: 610.74 read as "another driver" and the fresh flag was removed, so the next launch lost it.
+TEST(PlaybackBackendApply, AFlagThisSessionSetSurvivesTheNextClipOpenAgainstTheStartsOlderCardRead)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    CudaDllScope dll(true);
+    BreakerScope breaker;
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    storeSafeStart(kStoredRenderer, "610.74");
+    breaker.startAndOpenAClip({Card{kCardName, "610.74"}}, Card{kStoredRenderer, "611.02"});
+    ASSERT_FALSE(storedSafeStart());
+    ASSERT_EQ(1, breaker.cardReads);
+    {
+        core::Loss earlier;
+        earlier.utcMs = QDateTime::currentMSecsSinceEpoch() - 60000;
+        earlier.key = core::profileKey(kStoredRenderer, "611.02", 1920, 1080, 14, false);
+        const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+        s->setValue(QString::fromLatin1(core::kKeyRecentLosses), QStringList{QString::fromStdString(core::serialize(earlier))});
+        s->sync();
+    }
+    GpuFieldTelemetry::CudaFault loss;
+    loss.dll = "recon";
+    loss.stage = "recon:run";
+    loss.rc = -1;
+    loss.cudaCode = 719;
+    loss.cudaName = "cudaErrorLaunchFailure";
+    loss.site = "clip-open identity test";
+    GpuDeviceLossBreaker::onFault(loss);
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(storedSafeStart());
+    ASSERT_EQ(std::string(kStoredRenderer) + " @ 611.02", storedIdentity());
+    for (int clip = 0; clip < 2; ++clip)
+    {
+        GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);   // GL still on 611.02
+        ASSERT_TRUE(storedSafeStart());
+        ASSERT_EQ(std::string(kStoredRenderer) + " @ 611.02", storedIdentity());
+        ASSERT_EQ(1, llrpGpuCudaSuppressed());
+    }
+}
+
+// r20 (adversary a3ad0e1d:A7): the card read keeps its completion through install(). A complete read with no NVIDIA card (the
+// stored RTX 3060 replaced by another vendor's card) clears the stored flag at start; the same empty list from a read that did
+// not complete keeps it.
+TEST(PlaybackBackendApply, ACompleteCardReadWithNoNvidiaCardClearsTheStoredSafeStartAtStart)
+{
+    Scope scope;
+    CudaDllScope dll(true);
+    BreakerScope breaker;
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    for (const bool complete : {false, true})
+    {
+        storeSafeStart(kStoredRenderer, "610.74");
+        breaker.stop();
+        int reads = 0;
+        GpuDeviceLossBreaker::installWithCardInventoryForTesting(
+            [complete, &reads]() {
+                ++reads;
+                GpuDeviceLossBreakerCore::CardRead read;
+                read.complete = complete;
+                return read;
+            },
+            []() { return GpuFieldTelemetry::GlIdentity(); });
+        ASSERT_EQ(1, reads);
+        ASSERT_EQ(!complete, storedSafeStart());
+        ASSERT_EQ(complete ? 0 : 1, llrpGpuCudaSuppressed());
+        ASSERT_EQ(!complete, GpuDeviceLossBreaker::startedSafe());
     }
 }

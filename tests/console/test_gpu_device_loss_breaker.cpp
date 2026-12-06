@@ -1730,3 +1730,140 @@ TEST(GpuDeviceLossBreaker, R7EveryBackendMutexAcquisitionRunsTheQueuedReleasesFi
     ASSERT_TRUE(mw.contains(QStringLiteral("\"drained=%5 max_depth=%6 outstanding_at_stop=%7\" )")));
     ASSERT_EQ(1, (int)mw.count(QStringLiteral("llrpGpuPlaybackReconReleaseStats( &releaseStats, 1 );")));
 }
+
+// PLAYBACK-BACKEND-SETTING-UI-1 r20 (adversary aa73021f:A6): two pre-GL startup losses store no identity. A card read that holds
+// two cards cannot say which one CUDA's device 0 was, so it records nothing and the flag stays; recording the first one listed
+// let removing that (healthy) card read as a change and lifted suppression on the failing card. Checked over every generated
+// read (0 to 3 entries from a pool, every GL identity) against a rule stated by hand: record iff the read's usable cards name
+// one card at one driver (then that card), or the read has none and GL names one (then GL).
+TEST(GpuDeviceLossBreaker, AnUnknownStoredIdentityIsRecordedOnlyFromOneCard)
+{
+    using Id = core::GpuIdentity;
+    using V = core::IdentityVerdict;
+    const Id blank;
+    const Id rtx3060 = {"NVIDIA GeForce RTX 3060", "610.74"};
+    const Id rtx4090 = {"NVIDIA GeForce RTX 4090", "610.74"};
+    // The adversary's input: both cards listed, the 3060 first; then the 3060 removed.
+    ASSERT_TRUE(core::checkIdentity(blank, {rtx3060, rtx4090}, blank).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(blank, {rtx3060, rtx4090}, true, blank).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(blank, {rtx4090, rtx3060}, rtx3060).verdict == V::Keep);
+    const core::IdentityCheck after = core::checkIdentity(blank, {rtx4090}, true, blank);
+    ASSERT_TRUE(after.verdict == V::Record);
+    ASSERT_EQ(rtx4090.renderer, after.record.renderer);
+
+    const std::vector<Id> pool = {
+        {"NVIDIA GeForce RTX 3060", "610.74"},           {"NVIDIA GeForce RTX 3060|PCIe|SSE2", "610.74"},
+        {"NVIDIA GeForce RTX 3060", "611.02"},           {"NVIDIA GeForce RTX 4090|PCIe|SSE2", "610.74"},
+        {"Intel(R) UHD Graphics 770", "4.6.0 - Build 31.0.101.4502"}, {"", ""}};
+    // By hand: which card and driver each entry is (-1 = not a usable NVIDIA identity). 0 and 1 are one card at one driver.
+    const int identityOf[] = {0, 0, 1, 2, -1, -1};
+    const int n = static_cast<int>(pool.size());
+    int cases = 0, ambiguous = 0, recorded = 0;
+    for (const Id & unknown : {blank, Id{"", "610.74"}, Id{"Intel(R) UHD Graphics 770", "1.0"}})
+    {
+        for (int length = 0; length <= 3; ++length)
+        {
+            int total = 1;
+            for (int i = 0; i < length; ++i) total *= n;
+            for (int code = 0; code < total; ++code)
+            {
+                std::vector<Id> cards;
+                std::vector<int> seen;
+                for (int i = 0, rest = code; i < length; ++i, rest /= n)
+                {
+                    cards.push_back(pool[rest % n]);
+                    const int id = identityOf[rest % n];
+                    if (id >= 0 && std::find(seen.begin(), seen.end(), id) == seen.end()) seen.push_back(id);
+                }
+                for (int g = 0; g < n; ++g)
+                {
+                    for (const bool complete : {false, true})
+                    {
+                        ++cases;
+                        const core::IdentityCheck got = core::checkIdentity(unknown, cards, complete, pool[g]);
+                        const std::string tag = "cards=" + std::to_string(code) + "/" + std::to_string(length) + " gl="
+                            + std::to_string(g) + (complete ? " complete" : "");
+                        int want = -1;   // the identity recorded, -1 = Keep
+                        if (seen.size() == 1) want = seen.front();
+                        else if (seen.empty() && identityOf[g] >= 0) want = identityOf[g];
+                        if (seen.size() > 1) ++ambiguous;
+                        int gotId = -1;
+                        if (got.verdict == V::Record)
+                        {
+                            ++recorded;
+                            for (int p = 0; p < n; ++p)
+                                if (pool[p].renderer == got.record.renderer && pool[p].driver == got.record.driver) gotId = identityOf[p];
+                        }
+                        ASSERT_TRUE(got.verdict != V::Changed);   // an unknown stored identity is never a change
+                        ASSERT_EQ(tag + " want=" + std::to_string(want), tag + " want=" + std::to_string(gotId));
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(cases > 5000);
+    ASSERT_TRUE(ambiguous > 500);
+    ASSERT_TRUE(recorded > 500);
+}
+
+// r20 (adversary a3ad0e1d:A7): a card read that reached the end of the adapter list, having read a hardware adapter, holds every
+// card the machine has. Without the stored card it proves the card gone, also when it holds no NVIDIA card (the RTX 3060 was
+// replaced by an AMD card), which an empty list of an incomplete read never does. Checked over every generated read and GL
+// identity: the completed read changes the verdict only where it holds no usable card, and only from Keep to Changed.
+TEST(GpuDeviceLossBreaker, ACompleteCardReadWithoutTheStoredCardClearsEvenWithNoNvidiaCard)
+{
+    using Id = core::GpuIdentity;
+    using V = core::IdentityVerdict;
+    const Id stored = {"NVIDIA GeForce RTX 3060|PCIe|SSE2", "610.74"};
+    const Id blank;
+    const Id amd = {"AMD Radeon RX 7800 XT", "31.0.24027.1012"};
+    ASSERT_TRUE(core::checkIdentity(stored, {}, true, blank).verdict == V::Changed);    // the adversary's input
+    ASSERT_TRUE(core::checkIdentity(stored, {}, true, amd).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(stored, {}, false, blank).verdict == V::Keep);      // a failed read stays unknown
+    ASSERT_TRUE(core::checkIdentity(stored, {}, blank).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {Id{"NVIDIA GeForce RTX 3060", "610.74"}}, true, blank).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(stored, {}, true, Id{"NVIDIA GeForce RTX 3060", "610.74"}).verdict == V::Keep);
+    ASSERT_TRUE(core::checkIdentity(blank, {}, true, blank).verdict == V::Keep);        // nothing to record
+
+    const std::vector<Id> pool = {
+        {"NVIDIA GeForce RTX 3060", "610.74"}, {"NVIDIA GeForce RTX 3060", "611.02"}, {"NVIDIA GeForce RTX 4090", "610.74"},
+        amd, blank};
+    const bool usable[] = {true, true, true, false, false};
+    const int n = static_cast<int>(pool.size());
+    int cases = 0, flipped = 0;
+    for (int length = 0; length <= 3; ++length)
+    {
+        int total = 1;
+        for (int i = 0; i < length; ++i) total *= n;
+        for (int code = 0; code < total; ++code)
+        {
+            std::vector<Id> cards;
+            bool anyUsable = false;
+            for (int i = 0, rest = code; i < length; ++i, rest /= n)
+            {
+                cards.push_back(pool[rest % n]);
+                anyUsable = anyUsable || usable[rest % n];
+            }
+            for (int g = 0; g < n; ++g)
+            {
+                ++cases;
+                const V legacy = core::checkIdentity(stored, cards, pool[g]).verdict;
+                ASSERT_TRUE(legacy == core::checkIdentity(stored, cards, false, pool[g]).verdict);
+                const V full = core::checkIdentity(stored, cards, true, pool[g]).verdict;
+                const bool glShowsStoredCard = g == 0 || g == 1;
+                if (anyUsable || glShowsStoredCard)
+                {
+                    ASSERT_TRUE(full == legacy);
+                }
+                else
+                {
+                    ASSERT_TRUE(legacy == V::Keep);
+                    ASSERT_TRUE(full == V::Changed);
+                    ++flipped;
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(cases > 700);
+    ASSERT_TRUE(flipped > 20);
+}

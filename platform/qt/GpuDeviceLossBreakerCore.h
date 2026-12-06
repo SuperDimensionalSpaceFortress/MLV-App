@@ -212,6 +212,16 @@ struct GpuIdentity
     std::string driver;
 };
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r20 (adversary a3ad0e1d:A7): one card read. `complete` is true only when the read reached the
+ * end of the machine's adapter list and read at least one hardware adapter: such a read without the stored card proves the card
+ * is gone, even when it holds no NVIDIA card at all. A read that failed, stopped early or saw only software adapters (a remote
+ * session) is not complete, and its empty list is unknown. */
+struct CardRead
+{
+    std::vector<GpuIdentity> cards;
+    bool complete = false;
+};
+
 /* r6 adversary A1 (7379e8d6): a code point that prints nothing is a space in a card name: a C0 or C1 control, a Unicode
  * space, line or paragraph separator (Zs, Zl, Zp) and every format character (Cf: a soft hyphen, a zero-width space, a
  * byte-order mark, a bidi mark). The settings store hands the name back as UTF-8, so U+0085 arrives as C2 85. */
@@ -562,18 +572,31 @@ struct IdentityCheck
  * taken once at startup, GL later, so the two disagree only when the driver changed in between; r7b, adversary A2 on
  * 5762235b), or when a card read that worked does not hold it. A card that is still there with the same driver keeps it,
  * whatever else is in the machine. r7 (r6 pass-3 A1 on f2de3792): GL names one card of maybe several, so it never shows
- * that the stored card is gone; with an empty card read that is unknown. */
-inline IdentityCheck checkIdentity(const GpuIdentity & stored, const std::vector<GpuIdentity> & cards, const GpuIdentity & gl)
+ * that the stored card is gone; with an empty card read that is unknown.
+ * r20 (adversary a3ad0e1d:A7): `cardsComplete` is CardRead::complete. A complete read proves the stored card gone even when
+ * it holds no NVIDIA card; without it, only a read that found a card shows that.
+ * r20 (adversary aa73021f:A6): an unknown stored identity is filled in only from one card. A card read that holds two cards
+ * cannot say which one the loss was on (CUDA picks its device 0, in its own order), so nothing is recorded and the flag stays;
+ * a later read that holds one card records it. */
+inline IdentityCheck checkIdentity(const GpuIdentity & stored, const std::vector<GpuIdentity> & cards, bool cardsComplete,
+                                   const GpuIdentity & gl)
 {
     IdentityCheck check;
     std::vector<GpuIdentity> known;
     for (const GpuIdentity & id : cards)
         if (identityKnown(id)) known.push_back(id);
-    const bool cardsRead = !known.empty();
+    const bool cardsRead = cardsComplete || !known.empty();
+    const std::size_t cardCount = known.size();
     if (identityKnown(gl)) known.push_back(gl);
-    if (known.empty()) return check;
     if (!identityKnown(stored))
     {
+        if (known.empty()) return check;
+        for (std::size_t i = 1; i < cardCount; ++i)
+        {
+            const bool sameCard = rendererKey(known[i].renderer) == rendererKey(known.front().renderer)
+                && known[i].driver == known.front().driver;
+            if (!sameCard) return check;   // two cards: which one is unknown
+        }
         check.verdict = IdentityVerdict::Record;
         check.record = known.front();
         return check;
@@ -588,6 +611,12 @@ inline IdentityCheck checkIdentity(const GpuIdentity & stored, const std::vector
     }
     if (atAnotherDriver || (!atStoredDriver && cardsRead)) check.verdict = IdentityVerdict::Changed;
     return check;
+}
+
+/* A card list with no completion: only a list that holds a card counts as read (the r7 rule). */
+inline IdentityCheck checkIdentity(const GpuIdentity & stored, const std::vector<GpuIdentity> & cards, const GpuIdentity & gl)
+{
+    return checkIdentity(stored, cards, false, gl);
 }
 
 /* One card read that found one card, against the stored identity. An unknown identity, on either side, is never a

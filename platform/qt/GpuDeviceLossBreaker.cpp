@@ -38,6 +38,11 @@ std::atomic<bool> g_startedSafe{false};
  * (exchange to false) by whichever of onFault and deliverPendingSessionLoss first sees an application. */
 std::atomic<bool> g_sessionLossUnqueued{false};
 std::atomic<bool> g_applicationAbsentForTesting{false};
+/* r20 (adversary a3ad0e1d:A8): the loss's own time (the fault's utc ms; 0 = none given) and whether it came before the
+ * application existed (the startup probe: no GL surface and no clip then). Stored by onFault before it publishes
+ * g_sessionLossUnqueued, read by handleSessionLoss. */
+std::atomic<long long> g_sessionLossUtcMs{0};
+std::atomic<bool> g_sessionLossBeforeApplication{false};
 
 /* GUI thread only. */
 bool g_installed = false;
@@ -53,9 +58,11 @@ struct ClipProfile
     bool compressed = false;
 };
 ClipProfile g_clip;
-/* PLAYBACK-BACKEND-SETTING-UI-1 r5: the NVIDIA cards install() read because a safe start is stored; empty = not read. */
-std::vector<core::GpuIdentity> g_cards;
+/* PLAYBACK-BACKEND-SETTING-UI-1 r5: the NVIDIA cards install() read because a safe start is stored; empty = not read.
+ * r20 (adversary a3ad0e1d:A7): with its completion (core::CardRead). */
+core::CardRead g_cards;
 std::function<std::vector<core::GpuIdentity>()> g_cardReaderForTesting;
+std::function<core::CardRead()> g_cardInventoryReaderForTesting;
 std::function<GpuFieldTelemetry::GlIdentity()> g_glIdentityForTesting;
 constexpr int kCardReadTimeoutMs = 2000;
 
@@ -122,8 +129,8 @@ bool clearSafeStartIfIdentityChanged(QSettings & settings)
         settings.value(QString::fromLatin1(core::kKeySafeStartGlRenderer)).toString().toStdString(),
         settings.value(QString::fromLatin1(core::kKeySafeStartDriver)).toString().toStdString()};
     const GpuFieldTelemetry::GlIdentity gl = currentGlIdentity();
-    const core::IdentityCheck check =
-        core::checkIdentity(stored, g_cards, core::GpuIdentity{gl.renderer.toStdString(), gl.driver.toStdString()});
+    const core::IdentityCheck check = core::checkIdentity(stored, g_cards.cards, g_cards.complete,
+                                                         core::GpuIdentity{gl.renderer.toStdString(), gl.driver.toStdString()});
     if (check.verdict == core::IdentityVerdict::Changed)
     {
         clearSafeStart(settings, "cleared_driver_change");
@@ -144,11 +151,17 @@ void handleSessionLoss()
 {
     const std::string codeName = core::cudaNameForCode(g_sessionLossCode.load());
     // Blank for a startup-probe loss (no GL surface yet): stored as it is, read back as UNKNOWN (core::checkIdentity).
-    const GpuFieldTelemetry::GlIdentity id = currentGlIdentity();
+    // r20 (adversary a3ad0e1d:A8): a loss that came before the application existed is recorded as it was then (no GL surface,
+    // no clip), whatever this process has opened since; and every loss at its own fault time, never later than now.
+    const bool beforeApplication = g_sessionLossBeforeApplication.load();
+    const GpuFieldTelemetry::GlIdentity id = beforeApplication ? GpuFieldTelemetry::GlIdentity() : currentGlIdentity();
+    const ClipProfile clip = beforeApplication ? ClipProfile() : g_clip;
+    const long long now = QDateTime::currentMSecsSinceEpoch();
+    const long long faultUtcMs = g_sessionLossUtcMs.load();
     core::Loss loss;
-    loss.utcMs = QDateTime::currentMSecsSinceEpoch();
-    loss.key = core::profileKey(id.renderer.toStdString(), id.driver.toStdString(), g_clip.width, g_clip.height,
-                                g_clip.bitsPerPixel, g_clip.compressed);
+    loss.utcMs = faultUtcMs > 0 && faultUtcMs < now ? faultUtcMs : now;
+    loss.key = core::profileKey(id.renderer.toStdString(), id.driver.toStdString(), clip.width, clip.height,
+                                clip.bitsPerPixel, clip.compressed);
 
     std::unique_ptr<QSettings> settings = automation_settings::openAppSettings();
     std::vector<core::Loss> recent = readRecent(*settings);
@@ -163,11 +176,14 @@ void handleSessionLoss()
         settings->setValue(QString::fromLatin1(core::kKeySafeStartGlRenderer), id.renderer);
         settings->setValue(QString::fromLatin1(core::kKeySafeStartDriver), id.driver);
         settings->setValue(QString::fromLatin1(core::kKeySafeStartClipProfile),
-                           QString::fromStdString(core::clipProfile(g_clip.width, g_clip.height,
-                                                                    g_clip.bitsPerPixel, g_clip.compressed)));
+                           QString::fromStdString(core::clipProfile(clip.width, clip.height,
+                                                                    clip.bitsPerPixel, clip.compressed)));
         settings->setValue(QString::fromLatin1(core::kKeySafeStartSetUtc),
                            QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
         GpuFieldTelemetry::noteRecovery("safe_start_flag", "set");
+        // r20 (adversary 6a14e44d:A9): the card read install() took predates this flag. The flag names what this session saw
+        // at its own loss, so a later clip open checks it against the GL identity only, never against the older read.
+        g_cards = core::CardRead();
         text = core::noticeText(core::kNoticeFlagSet, codeName);
     }
     else
@@ -216,7 +232,10 @@ void installEnabled()
         llrpSetGpuCudaSuppressed(1);
         // r5 (key3 B1 on 612be3b6): this start may never make a GL surface (Playback Backend Auto / CUDA applies nothing
         // in a safe start), so the cards are read here: no GL, no CUDA, bounded, only because a safe start is stored.
-        g_cards = g_cardReaderForTesting ? g_cardReaderForTesting() : GpuCardIdentity::readNvidiaCards(kCardReadTimeoutMs);
+        // r20 (a3ad0e1d:A7): the read keeps its completion. The older list-only test seam reads a list that holds a card as read.
+        if (g_cardInventoryReaderForTesting) g_cards = g_cardInventoryReaderForTesting();
+        else if (g_cardReaderForTesting) g_cards.cards = g_cardReaderForTesting();
+        else g_cards = GpuCardIdentity::readNvidiaCardInventory(kCardReadTimeoutMs);
         if (!clearSafeStartIfIdentityChanged(*settings))
         {
             g_startedSafe.store(true);
@@ -248,6 +267,9 @@ void onFault(const GpuFieldTelemetry::CudaFault & fault)
     if (!GpuFieldTelemetry::isDeviceLossCode(fault.cudaCode)) return;
     if (g_sessionLoss.exchange(true)) return;
     g_sessionLossCode.store(fault.cudaCode);
+    // r20 (adversary a3ad0e1d:A8): the fault's own time and whether the application existed yet, for handleSessionLoss
+    g_sessionLossUtcMs.store(fault.utcMs > 0.0 && fault.utcMs < 9.0e15 ? static_cast<long long>(fault.utcMs) : 0LL);
+    g_sessionLossBeforeApplication.store(application() == nullptr);
     llrpSetGpuCudaSuppressed(1);
     // PLAYBACK-BACKEND-SETTING-UI-1 r4: the startup probe runs before main() constructs the application; its loss stays
     // pending (no notice, no RecentLosses entry yet) until deliverPendingSessionLoss.
@@ -351,15 +373,26 @@ void resetForTesting()
     g_notice.clear();
     g_noticePending = false;
     g_clip = ClipProfile();
-    g_cards.clear();
+    g_cards = core::CardRead();
     g_cardReaderForTesting = nullptr;
+    g_cardInventoryReaderForTesting = nullptr;
     g_glIdentityForTesting = nullptr;
+    g_sessionLossUtcMs.store(0);
+    g_sessionLossBeforeApplication.store(false);
 }
 
 void installForTesting(std::function<std::vector<core::GpuIdentity>()> cardReader,
                        std::function<GpuFieldTelemetry::GlIdentity()> glIdentity)
 {
     g_cardReaderForTesting = std::move(cardReader);
+    g_glIdentityForTesting = std::move(glIdentity);
+    installEnabled();
+}
+
+void installWithCardInventoryForTesting(std::function<core::CardRead()> cardReader,
+                                        std::function<GpuFieldTelemetry::GlIdentity()> glIdentity)
+{
+    g_cardInventoryReaderForTesting = std::move(cardReader);
     g_glIdentityForTesting = std::move(glIdentity);
     installEnabled();
 }
