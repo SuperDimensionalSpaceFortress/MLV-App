@@ -2671,8 +2671,14 @@ class HubHostsFileTests(unittest.TestCase):
 HUB_HOST_LIST_COPIES = {"platform/qt/HubHostPlaybackGuard.h"} | {f"tools/profiling/{name}" for name in GUARDED_LAUNCHERS}
 # r13 (adversary pass 25 A11): the marker is the declaration GRAMMAR, blanks and case included (PowerShell names are case-insensitive;
 # C++ allows blanks inside `[ ]`, a size, and brace-init with no `=`), not one spelling of it.
+# r16 (adversary A1 on ddc06d7f/7c7be986): the launchers name each hub host as a literal inside the guard condition (no list variable a
+# caller could preset), so a literal host compared against COMPUTERNAME is a copy too; the variable form stays a marker for any new copy.
 HUB_HOST_LIST_COPY_MARKERS = (re.compile(r"\$hubHostsNoLocalPlayback\s*=", re.IGNORECASE),
+                              re.compile(r"\[string\]\s*::\s*Equals\s*\(\s*'[^']*'\s*,\s*\(\s*\[string\]\s*\$env:COMPUTERNAME\b", re.IGNORECASE),
                               re.compile(r"\bkHubHosts\s*\[[^\]]*\]\s*=?\s*\{"))
+# The one guard condition line of a launcher: each hub host is one ordinal compare, joined by -or, then the exact override compare.
+LAUNCHER_HOST_COMPARE = r"\[string\]::Equals\('([^']+)', \(\[string\]\$env:COMPUTERNAME\)\.Trim\(\), \[StringComparison\]::OrdinalIgnoreCase\)"
+LAUNCHER_GUARD_IF_START = r"(?im)^if \(\(\[string\]::Equals\('.*$"
 
 
 def _only_match(pattern: str, text: str, flags: int, what: str) -> re.Match:
@@ -3399,8 +3405,10 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         first = GUARDED_LAUNCHERS[0]
         for name in GUARDED_LAUNCHERS:
             (tmp / name).write_text((PROFILING / name).read_text(encoding="utf-8"), encoding="utf-8")
+        # r16: the launcher hosts are literals inside the guard condition, so the extra member is one more compare joined by -or.
+        last = "[string]::Equals('PC-MINI3', ([string]$env:COMPUTERNAME).Trim(), [StringComparison]::OrdinalIgnoreCase)"
         for extra in ('"PC-MINI1"', "$extraHost"):
-            text = (PROFILING / first).read_text(encoding="utf-8").replace("'PC-MINI3')", f"'PC-MINI3', {extra})", 1)
+            text = (PROFILING / first).read_text(encoding="utf-8").replace(last, last + " -or " + last.replace("'PC-MINI3'", extra), 1)
             cases.append(("launcher", text))
         for k, (kind, text) in enumerate(cases):
             with self.subTest(kind=kind, row=k):
@@ -3761,10 +3769,14 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
             with self.subTest(launcher=name):
                 text = (PROFILING / name).read_text(encoding="utf-8")
                 self.assertIn(GUARD_MARKER, text, f"{name} lost its hub-host guard")
-                hosts = _only_match(r"\$hubHostsNoLocalPlayback\s*=\s*@\((.*?)\)", text, re.IGNORECASE, name)  # r13 A5 sibling
-                # r11 (adversary pass 23 advisory A2 sibling): every member is a single-quoted literal.
-                self.assertRegex(hosts.group(1), r"\A\s*'[^']+'(?:\s*,\s*'[^']+')*\s*\Z", f"{name}: a non-literal hub-host member")
-                self.assertEqual(cfg["hubHosts"], re.findall(r"'([^']+)'", hosts.group(1)), name)
+                # r16 (adversary A1 on ddc06d7f/7c7be986): the hosts are literals inside the ONE guard condition line (r13 A5: exactly one),
+                # each compared ordinally, joined by -or, and the whole line has exactly this shape (r11 A2: no non-literal member).
+                line = _only_match(LAUNCHER_GUARD_IF_START, text, 0, f"{name} guard condition").group(0).rstrip("\r")
+                compare = LAUNCHER_HOST_COMPARE.replace("('([^']+)'", "('[^']+'")
+                self.assertRegex(line, rf"\Aif \(\({compare}(?: -or {compare})*\) -and -not \[string\]::Equals\(\$env:"
+                                       rf"{cfg['ciFixtureOverrideEnv']}, '{cfg['ciFixtureOverrideValue']}', \[StringComparison\]::Ordinal\)\) \{{\Z",
+                                 f"{name}: the guard condition changed shape")
+                self.assertEqual(cfg["hubHosts"], re.findall(LAUNCHER_HOST_COMPARE, line), name)
                 # r5 (sol r4): the override compare is ordinal and untrimmed (a linguistic -cne let a soft hyphen through).
                 self.assertIn(f"-not [string]::Equals($env:{cfg['ciFixtureOverrideEnv']}, '{cfg['ciFixtureOverrideValue']}', "
                               "[StringComparison]::Ordinal)", text, name)
@@ -7292,8 +7304,9 @@ class LauncherGuardBlockTests(unittest.TestCase):
     @staticmethod
     def _guard_block(name: str) -> str:
         lines = (PROFILING / name).read_text(encoding="utf-8").splitlines()
-        # r13 (adversary pass 25 A5 sibling): exactly one guard assignment line, or which copy runs is ambiguous
-        start = _only_match(r"(?im)^\$hubHostsNoLocalPlayback\b.*$", "\n".join(lines), 0, f"{name} guard start").group(0)
+        # r13 (adversary pass 25 A5 sibling): exactly one guard condition line, or which copy runs is ambiguous. r16: the guard starts at
+        # that line (the hosts are literals inside it; no list assignment precedes it).
+        start = _only_match(LAUNCHER_GUARD_IF_START, "\n".join(lines), 0, f"{name} guard start").group(0)
         start = lines.index(start)
         end = next(i for i in range(start, len(lines)) if lines[i].strip() == "}")
         return "\n".join(lines[start : end + 1])
@@ -7350,8 +7363,8 @@ class LauncherGuardBlockTests(unittest.TestCase):
     def test_red_r15_constrained_language_cannot_open_a_launcher_guard(self):
         # r15 (adversary A1 on f15d3bbb, major, introduced): the r14 guard cast a script block to [Predicate[string]]. Under
         # ConstrainedLanguage that cast is refused (ConversionSupportedOnlyToCoreTypes), the whole if statement is skipped with
-        # ErrorActionPreference=Continue, and the hub host ran. The guard uses core types only (a script block literal and
-        # [string]::Equals), so it refuses the hub host in ConstrainedLanguage on both runtimes. Control: a venue host still passes in the same mode.
+        # ErrorActionPreference=Continue, and the hub host ran. The guard uses core types only ([string]::Equals on literal hosts since
+        # r16), so it refuses the hub host in ConstrainedLanguage on both runtimes. Control: a venue host still passes in the same mode.
         # The refusal line itself ([Console]::Error.WriteLine) is master's text and is refused in this mode too, so this row pins the
         # exit code and that nothing after the guard runs, not the printed token.
         cfg = _config()
@@ -7383,8 +7396,8 @@ class LauncherGuardBlockTests(unittest.TestCase):
     def test_red_r15_caller_scope_state_cannot_open_a_launcher_guard(self):
         # r15 fix iteration 1 (adversary A1 on 4c666fa4, major, introduced): the first r15 guard assigned a foreach loop variable, so a
         # caller that preset that name ReadOnly (AllScope) made the assignment fail, the if was skipped and the hub host ran. The guard
-        # now assigns no variable of its own and reads no member of the result: it pipes the host list into a script block literal
-        # (no command lookup) whose process block emits $true on a match. Rows: the preset loop variable, a preset $_, and ETS
+        # now assigns no variable of its own and reads no member of the result (r16: one ordinal compare per literal hub host, joined
+        # by -or; no list variable, pipeline or script block at all). Rows: the preset loop variable, a preset $_, and ETS
         # script members named Where/ForEach/Count/Length on the array types, each in Full and ConstrainedLanguage on both runtimes.
         # Control: a venue host passes under the same presets.
         cfg = _config()
@@ -7421,6 +7434,62 @@ class LauncherGuardBlockTests(unittest.TestCase):
                                 else:
                                     self.assertEqual(0, done.returncode, out)
                                     self.assertIn("GUARD-PASSED", done.stdout)
+
+    def test_red_r16_a_caller_preset_host_list_cannot_open_a_launcher_guard(self):
+        # r16 (adversary A1 on ddc06d7f and 7c7be986, major, introduced): the guard assigned the host list to a variable and then read it,
+        # so a caller that dot-sourced a launcher after presetting that name (typed [string], so the two-host array joined into one
+        # string; a ValidateSet holding a venue; ReadOnly with a venue value) decided which hosts the guard compared, and the hub host ran.
+        # The guard now names each hub host as a literal inside the condition and reads no variable but $env:, so no preset reaches it.
+        # Rows: each preset in Full and ConstrainedLanguage on both runtimes. Control: a venue host (BACHELOR, never the preset's own
+        # value ULTRA-MAGNUS, which the old guard compared and so refused) passes under the same presets.
+        cfg = _config()
+        presets = {
+            "typed string": "[string]$hubHostsNoLocalPlayback = ''\n",
+            "validate set": "[ValidateSet('ULTRA-MAGNUS')]$hubHostsNoLocalPlayback = 'ULTRA-MAGNUS'\n",
+            "read-only": "Set-Variable -Name hubHostsNoLocalPlayback -Value ULTRA-MAGNUS -Option ReadOnly, AllScope\n",
+        }
+        runtimes = [("pwsh", PWSH)]
+        ps51 = shutil.which("powershell.exe") or shutil.which("powershell")
+        if ps51 and sys.platform == "win32":
+            runtimes.append(("powershell.exe", ps51))
+        for label, exe in runtimes:
+            for name in GUARDED_LAUNCHERS:
+                for preset, text in presets.items():
+                    for mode in ("FullLanguage", "ConstrainedLanguage"):
+                        for host, refused in (("VIRTUAL-TEN", True), ("PC-Mini3", True), ("BACHELOR", False)):
+                            with self.subTest(runtime=label, launcher=name, preset=preset, mode=mode, host=host), \
+                                    tempfile.TemporaryDirectory(prefix="hubvm-list-preset-") as tmp:
+                                probe = Path(tmp) / "guard.ps1"
+                                probe.write_text("$ErrorActionPreference = 'Continue'\n" + text
+                                                 + f"$ExecutionContext.SessionState.LanguageMode = '{mode}'\n"
+                                                 + self._guard_block(name) + "\nWrite-Output 'GUARD-PASSED'\n", encoding="ascii")
+                                env = dict(os.environ, COMPUTERNAME=host)
+                                env.pop(cfg["ciFixtureOverrideEnv"], None)
+                                done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                                                      capture_output=True, text=True, timeout=120, env=env)
+                                out = done.stdout + done.stderr
+                                if refused:
+                                    self.assertEqual(cfg["refusalExitCode"], done.returncode, out)
+                                    self.assertNotIn("GUARD-PASSED", out)
+                                else:
+                                    self.assertEqual(0, done.returncode, out)
+                                    self.assertIn("GUARD-PASSED", done.stdout)
+
+    def test_red_r16_the_guard_reads_only_environment_variables_and_invokes_nothing(self):
+        # r16 (the A1 class, plus fast-suites on 7c7be986): every variable the guard block reads is an $env: name (a caller can preset any
+        # other one), and it holds no invocation operator, pipeline or command. A `&` site also breaks the attr-CUDA closure census of
+        # every generator older than its exclusion entry (test_dual_venue_evidence GeneratorByteIdentityAndVariantTests and
+        # LookReceiptGeneratorTests run the baseline generator over this head's run-release-gui-smoke.ps1).
+        for name in GUARDED_LAUNCHERS:
+            with self.subTest(launcher=name):
+                block = self._guard_block(name)
+                names = re.findall(r"\$(?:\{([^}]*)\}|([A-Za-z_][\w:]*))", block)
+                read = sorted({(a or b) for a, b in names})
+                self.assertEqual([], [v for v in read if not v.lower().startswith("env:")], f"{name}: the guard reads a non-$env: variable")
+                code = re.sub(r"'[^']*'|\"[^\"]*\"", "''", block)
+                self.assertNotRegex(code, r"&|\|", f"{name}: the guard holds an invocation operator or a pipeline")
+                self.assertNotRegex(code, r"(?m)(?:^|[\s(;])\.\s*[{$'\"(\w]", f"{name}: the guard dot-sources something")
+                self.assertNotRegex(code, r"=(?!=)", f"{name}: the guard assigns something")
 
     def test_each_launcher_guard_refuses_every_listed_hub_host_in_any_case(self):
         # HUB-HOSTS-ADD-PC-MINI3-1: the current hub's COMPUTERNAME is 'PC-Mini3'; every host in the json, in every spelling, is refused.
@@ -7477,15 +7546,15 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
     )
 
     @staticmethod
-    def _guard_condition(name: str) -> tuple[str, str]:
+    def _guard_condition(name: str) -> str:
         lines = (PROFILING / name).read_text(encoding="utf-8").splitlines()
-        # r13 (adversary pass 25 A5 sibling): exactly one guard assignment line, or which copy runs is ambiguous
-        start = _only_match(r"(?im)^\$hubHostsNoLocalPlayback\b.*$", "\n".join(lines), 0, f"{name} guard start").group(0)
-        start = lines.index(start)
-        cond = re.fullmatch(r"if \((.*)\) \{", lines[start + 1])
+        # r13 (adversary pass 25 A5 sibling): exactly one guard condition line, or which copy runs is ambiguous. r16: the hosts are
+        # literals inside it, so the condition alone is the whole guard decision.
+        start = _only_match(LAUNCHER_GUARD_IF_START, "\n".join(lines), 0, f"{name} guard start").group(0)
+        cond = re.fullmatch(r"if \((.*)\) \{", start)
         if cond is None:
-            raise AssertionError(f"{name}: the guard if-line after the host list changed shape: {lines[start + 1]!r}")
-        return lines[start], cond.group(1)
+            raise AssertionError(f"{name}: the guard if-line changed shape: {start!r}")
+        return cond.group(1)
 
     @classmethod
     def _cases(cls) -> list[tuple[str, str | None]]:
@@ -7536,8 +7605,8 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
             body = []
             labels = []
             for k, launcher in enumerate(GUARDED_LAUNCHERS):
-                hosts_line, cond = self._guard_condition(launcher)
-                body.append(f"function GuardProbe{k} {{ {hosts_line}; [bool]({cond}) }}")
+                cond = self._guard_condition(launcher)
+                body.append(f"function GuardProbe{k} {{ [bool]({cond}) }}")
                 labels.append((f"GuardProbe{k}", launcher))
             # No @( ) around the pipeline: Windows PowerShell 5.1's ConvertFrom-Json writes the whole array as ONE object, and @( ) would
             # wrap it into a one-element array; assigning it and enumerating the variable walks the elements on both runtimes.
@@ -7692,7 +7761,7 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
         cfg = _config()
         for launcher in GUARDED_LAUNCHERS:
             with self.subTest(launcher=launcher):
-                _, cond = self._guard_condition(launcher)
+                cond = self._guard_condition(launcher)
                 self.assertIn("[StringComparison]::OrdinalIgnoreCase", cond)
                 self.assertIn(f"[string]::Equals($env:{cfg['ciFixtureOverrideEnv']}, '{cfg['ciFixtureOverrideValue']}', "
                               "[StringComparison]::Ordinal)", cond)
