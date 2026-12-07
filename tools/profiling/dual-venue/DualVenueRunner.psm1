@@ -3934,8 +3934,17 @@ function Get-DvLegSpecShapeRefusal {
             $cpNode = $cpStack.Pop()
             if ($cpNode -is [System.Management.Automation.PSCustomObject]) {
                 $cpMetric = $cpNode.PSObject.Properties['metric']
-                if ($null -ne $cpMetric -and $cpMetric.Value -is [string] -and $cpMetric.Value -like 'clocksPower*') {
-                    return "criteria name $($cpMetric.Value), a clocks/power telemetry scalar: that log is fail-open and never gates a verdict (BENCH-CLOCKS-POWER-LOG-CPU-1)"
+                # r2 pass 2 (adversary 55568951 A1): Test-DvCriteria reads the metric as [string]$c.metric, so a metric given as an array (["clocksPowerStatus"]
+                # casts to "clocksPowerStatus") or any other non-string is checked by that same cast, and each element of an array by its own
+                if ($null -ne $cpMetric -and $null -ne $cpMetric.Value) {
+                    $cpNames = [System.Collections.Generic.List[string]]::new()
+                    try { $cpNames.Add([string]$cpMetric.Value) } catch { }
+                    foreach ($cpEl in @($cpMetric.Value)) { try { $cpNames.Add([string]$cpEl) } catch { } }
+                    foreach ($cpName in $cpNames) {
+                        if ($cpName.Trim() -like 'clocksPower*') {
+                            return "criteria name $cpName, a clocks/power telemetry scalar: that log is fail-open and never gates a verdict (BENCH-CLOCKS-POWER-LOG-CPU-1)"
+                        }
+                    }
                 }
                 foreach ($cpChild in $cpNode.PSObject.Properties) { $cpStack.Push($cpChild.Value) }
             } elseif ($cpNode -is [array]) {

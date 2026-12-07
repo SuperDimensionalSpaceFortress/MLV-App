@@ -1,4 +1,4 @@
-"""Tests for BENCH-CLOCKS-POWER-LOG-1: the opt-in per-leg clocks / power / limit-flag sampler for venue legs (generatorArgs.clocksPower -> -ClocksPower).
+"""Tests for BENCH-CLOCKS-POWER-LOG-1: the opt-in per-leg CPU clocks / power sampler for venue legs (generatorArgs.clocksPower -> -ClocksPower).
 
 WHAT IS PINNED
   * C1 byte identity, from this tree only: a copy of the generator with its one seam ($clocksPowerEmit) turned off emits, given -ClocksPower, the job
@@ -47,8 +47,11 @@ OPEN = "# BENCH-CLOCKS-POWER-LOG-1 >>>"
 CLOSE = "# BENCH-CLOCKS-POWER-LOG-1 <<<"
 UTIL_OPEN = "# CUDA-HEADROOM-UTIL-SAMPLER-1 >>>"
 UTIL_CLOSE = "# CUDA-HEADROOM-UTIL-SAMPLER-1 <<<"
-REGIONS = 6  # r2 (adversary 0ee76eb4 A2): the preflight region before the keep-alive guard, then the five sampler regions
-GUARD_LINE = "$keepAliveHealthBeforeSmokeLaunch = Get-AttrCudaDisplayWakeKeepAliveHealth -Handle $displayWakeKeepAlive"
+REGIONS = 5
+# r2 pass 2 (adversary 55568951 A3/A7): the start region sits before the FIRST keep-alive checkpoint, which precedes PresentMon's start
+GUARD_LINE = "$keepAliveHealthAtMeasurementStart = Get-AttrCudaDisplayWakeKeepAliveHealth -Handle $displayWakeKeepAlive -RequireSuccessSoFar"
+BEFORE_LAUNCH_GUARD_LINE = "$keepAliveHealthBeforeSmokeLaunch = Get-AttrCudaDisplayWakeKeepAliveHealth -Handle $displayWakeKeepAlive"
+PRESENTMON_START_LINE = "$presentMonProc = Start-PresentMonCapture $presentMonPath"
 STAMP_LINE = "$smokeLaunchedAtUtc = (Get-Date).ToUniversalTime()"
 LAUNCH_LINE = "Write-JobTrace 'step smoke-launch start (app launch + load + playback)'"
 DONE_LINE = 'Write-JobTrace "step smoke-launch done rc=$smokeRc"'
@@ -96,7 +99,7 @@ class ClocksPowerGeneratorTests(unittest.TestCase):
             return out
 
         cls.off_generator = tree_copy("seam-off", SEAM_ON.sub(lambda _m: SEAM_OFF, source))
-        cls.no_launch = tree_copy("no-launch", source.replace(LAUNCH_LINE, "Write-JobTrace 'step smoke-launch start (moved)'", 1))
+        cls.no_launch = tree_copy("no-launch", source.replace(GUARD_LINE, GUARD_LINE.replace("$keepAliveHealthAtMeasurementStart =", "$keepAliveHealthAtMeasurementStart  ="), 1))
         cls.no_done = tree_copy("no-done", source.replace(DONE_LINE, 'Write-JobTrace "step smoke-launch finished rc=$smokeRc"', 1))
         requests: list[tuple[str, Path, list[str]]] = [
             ("default", GENERATOR, []), ("cuda", GENERATOR, CUDA_SHAPE), ("cpu", GENERATOR, CPU_SHAPE),
@@ -166,25 +169,27 @@ class ClocksPowerGeneratorTests(unittest.TestCase):
         self.assertIn("DUAL_VENUE_CLOCKS_POWER_INTERVAL", self.proc["frac-mid"].stdout + self.proc["frac-mid"].stderr, "1000.4 is in range, so the whole-number check refuses it")
         self.assertIn("$clocksPowerIntervalMs = [int]250\n", lf(self.job("whole-double")), "a whole double is that whole number")
 
-    def test_r2_a2_the_preflight_runs_before_the_keep_alive_guard_and_the_launch_stamp(self) -> None:
-        """adversary 0ee76eb4 A2: up to 20 s of preflight sat after the keep-alive guard and the launch stamp, so a lock recorded while it ran went unseen and
-        failed-smoke log recovery admitted logs from before the launch. The preflight region now ends right before the guard; the start region (no external
-        read, only the first clock capture and the typeperf start) stays right before the launch line, after the stamp."""
+    def test_r2_a2_the_start_region_runs_before_both_keep_alive_checkpoints_presentmon_and_the_launch_stamp(self) -> None:
+        """adversary 0ee76eb4 A2: up to 20 s of preflight sat after the keep-alive guard and the launch stamp. Pass 2 (adversary 55568951 A3/A7): the typeperf
+        start sat there too (a lock recorded while it started went unseen), and the preflight ran after PresentMon started (spending its capture ceiling). The
+        ONE start region (preflight, first clock capture, typeperf start) now ends right before the FIRST keep-alive checkpoint, before PresentMon's start,
+        the before-launch checkpoint and the launch stamp."""
         text = lf(self.job("cp-cuda"))
         regions = [(m.start(), m.end(), m.group(0)) for m in region_re(OPEN, CLOSE).finditer(text)]
-        guard, stamp, launch = text.index(GUARD_LINE), text.index(STAMP_LINE), text.index(LAUNCH_LINE)
+        guard = text.index(GUARD_LINE)
         self.assertEqual(text.count(GUARD_LINE), 1)
-        pre = [r for r in regions if "Invoke-ClocksPowerPreflight $clocksPowerPreWatch" in r[2]]
-        self.assertEqual(len(pre), 1)
-        self.assertEqual(pre[0][1], guard, "the preflight region ends right before the before-launch keep-alive guard")
         start = [r for r in regions if "step clocks-power start gpu=not-collected" in r[2]]
         self.assertEqual(len(start), 1)
-        self.assertLess(stamp, start[0][0], "the launch stamp is taken after the preflight, before the start region")
-        self.assertEqual(start[0][1], launch, "the start region ends right before the launch line")
-        for read in ("Get-ClocksPowerPlatform", "Get-ClocksPowerPreLaunchList", "Invoke-ClocksPowerBounded", "Get-CimInstance", "Resolve-ClocksPowerTypeperf"):
-            self.assertNotIn(read, start[0][2], f"the start region does no external read: {read}")
-        # every exit between the two (session locked, keep-alive failed) leaves through the outer finally, whose region stops and publishes
-        self.assertTrue(any("variable:clocksPowerStopped" in r[2] for r in regions))
+        self.assertIn("Invoke-ClocksPowerPreflight $clocksPowerPreWatch", start[0][2])
+        self.assertEqual(start[0][1], guard, "the start region ends right before the first keep-alive checkpoint")
+        for later in (PRESENTMON_START_LINE, BEFORE_LAUNCH_GUARD_LINE, STAMP_LINE, LAUNCH_LINE):
+            self.assertEqual(text.count(later), 1, later)
+            self.assertLess(guard, text.index(later), f"before {later}")
+        # every exit between the start and the launch (session locked, keep-alive failed, PresentMon refused) leaves through the outer finally, whose region
+        # stops typeperf and releases the published file's hold
+        fin = [r for r in regions if "variable:clocksPowerStopped" in r[2]]
+        self.assertEqual(len(fin), 1)
+        self.assertIn("$clocksPowerPubHold.Dispose()", fin[0][2])
 
     def test_c2_five_regions_one_process_and_no_gpu_sampler(self) -> None:
         text = lf(self.job("cp-cuda"))
@@ -283,7 +288,11 @@ class ClocksPowerGeneratorTests(unittest.TestCase):
         self.assertIn("-not $script:clocksPowerPublishClosed", publish.group(0))
         stage = re.search(r"(?ms)^function Publish-ClocksPowerReadCopy\b.*?^}", text)
         self.assertIsNotNone(stage)
-        self.assertLess(stage.group(0).index("Test-ClocksPowerPublishedCopy $stage $Read"), stage.group(0).index("[IO.File]::Move($stage, $Dest)"), "proved before it is renamed in")
+        fn = stage.group(0)
+        # r2 pass 2 (adversary 55568951 A4): proved on a READ-ONLY handle that shares no write, and renamed while that handle is held
+        self.assertIn("$rd = [IO.File]::Open($stage, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))", fn)
+        self.assertLess(fn.index("$h.ComputeHash($rd)"), fn.index("[IO.File]::Move($stage, $Dest, $true)"), "proved before it is renamed in")
+        self.assertNotIn("Test-ClocksPowerPublishedCopy", fn, "no second open of the path between the proof and the rename")
         self.assertLess(metrics.index("Publish-ClocksPowerFiles"), metrics.index("$clocksPowerPublishClosed = $true"))
         self.assertLess(metrics.index("$clocksPowerPublishClosed = $true"), metrics.index("Get-ClocksPowerRawFileName"), "closed before the block names what was published")
         stop = re.search(r"(?ms)^function Stop-ClocksPowerAll\b.*?^}", text)
@@ -1066,9 +1075,9 @@ class ClocksPowerRoundTenTests(unittest.TestCase):
         self.assertIsNotNone(job)
         self.assertEqual(len(re.findall(r"\[Diagnostics\.Stopwatch\]::StartNew\(\)", job.group(0))), 1, "ONE deadline stopwatch at the entry of the clocks-power preflight")
         self.assertLess(job.group(0).index("[Diagnostics.Stopwatch]::StartNew()"), job.group(0).index("Invoke-ClocksPowerPreflight $clocksPowerPreWatch $clocksPowerPreBudgetMs"), "taken before the first pre-launch read")
-        start = re.search(r"(?ms)\$cwStart = \$cwOpen.*?'@ \+ \"`n\" \+ \$cwClose", self.text)
-        self.assertIsNotNone(start)
-        self.assertNotIn("StartNew", start.group(0), "the start region reads the preflight's decision, not a second deadline")
+        self.assertLess(job.group(0).index("Invoke-ClocksPowerPreflight $clocksPowerPreWatch"), job.group(0).index("Start-ClocksPowerCpu $clocksPowerTypeperf $clocksPowerCpuCsv $clocksPowerIntervalMs $clocksPowerCounters $clocksPowerPreWatch $clocksPowerPreBudgetMs"),
+                        "the start reads the same deadline once more right before Process.Start (adversary 55568951 A2)")
+        self.assertNotIn("$cwStart", self.text, "one start region")
 
     def test_r10_the_system_directory_comes_from_the_os_not_from_an_environment_variable(self) -> None:
         self.assertEqual(self.r["typeperfUncEnv"], self.r["typeperfExpected"], "an inherited SystemRoot on a share is not consulted")
@@ -1160,7 +1169,23 @@ for ($drop = 1; $drop -le 3; $drop++) {
     $q = ConvertFrom-ClocksPowerCpuCsv $s $utcZ
     $positions.Add([ordered]@{ drop = $drop; unparseable = $q.unparseable; from = @($q.rows | ForEach-Object { if ($null -eq $_.fromUtc) { 'null' } else { $_.fromUtc.ToString('HH:mm:ss') } }) })
 }
-J ([ordered]@{ unparseable = $p.unparseable; kept = $p.rows.Count; lastFromNull = ($null -eq $p.rows[$p.rows.Count - 1].fromUtc); status = $cpu.status; samples = $cpu.samples; positions = @($positions) })
+# r2 pass 2 (adversary 55568951 A6): a torn last row, a malformed interior row (three quoted tokens, not a typeperf row) and a blank interior line each leave
+# the window unverified; the adversary's exact inputs, against the same stream without them (ok)
+$w2 = [ordered]@{ startUtc = [DateTime]::new(2026, 12, 7, 14, 0, 0, 0, [DateTimeKind]::Utc); endUtc = [DateTime]::new(2026, 12, 7, 14, 0, 3, 0, [DateTimeKind]::Utc); clockWhy = $null }
+$h2 = "`"(PDH-CSV 4.0)`",`"\\HOST\Processor Information(_Total)\% Processor Performance`",`"\\HOST\Processor Information(_Total)\Processor Frequency`"`n"
+$r0 = "`"12/07/2026 14:00:00.000`",`"100`",`"3000`"`n"; $r1 = "`"12/07/2026 14:00:01.000`",`"100`",`"3000`"`n"; $r2 = "`"12/07/2026 14:00:02.000`",`"100`",`"3000`"`n"
+$chk = [ordered]@{ intervalMs = 1000; netStepMs = 0; captureWidthMs = 0 }
+$run = [ordered]@{ status = 'running'; reason = $null }
+function S2($text) { $q = ConvertFrom-ClocksPowerCpuCsv $text $utcZ; [ordered]@{ status = (Get-ClocksPowerCpuSummary $q $run $w2 $stop $chk).status; torn = [bool]$q.tornTail; unparseable = $q.unparseable; blank = $q.blankLines } }
+$pass2 = [ordered]@{
+    clean = (S2 ($h2 + $r0 + $r1 + $r2))
+    torn = (S2 ($h2 + $r0 + $r1 + $r2 + "`"12/07/2026 13:59:59.000`",`"100"))
+    malformed = (S2 ($h2 + $r0 + "`"12/07/2026 14:00:01.000`";`"100`"/`"9000`"`n" + $r2))
+    blank = (S2 ($h2 + $r0 + "   `n" + $r1 + $r2))
+    tornInStamp = (S2 ($h2 + $r0 + $r1 + $r2 + "`"12/07/2026 14:00:0"))
+    tornRising = (S2 ($h2 + $r0 + $r1 + $r2 + "`"12/07/2026 14:00:03.000`",`"10"))
+}
+J ([ordered]@{ unparseable = $p.unparseable; kept = $p.rows.Count; lastFromNull = ($null -eq $p.rows[$p.rows.Count - 1].fromUtc); status = $cpu.status; samples = $cpu.samples; positions = @($positions); pass2 = $pass2 })
 """
 
 
@@ -1184,6 +1209,16 @@ class ClocksPowerAdversaryR1Tests(unittest.TestCase):
         self.assertTrue(self.r["lastFromNull"], "the row after a dropped row does not borrow 12:00:10 as its start")
         self.assertEqual(self.r["status"], "unavailable(sample-clock-unverified)", "a reversal the parser dropped is never an ok window")
         self.assertEqual(self.r["samples"], 0)
+
+    def test_pass2_a6_a_torn_tail_a_malformed_row_or_a_blank_line_leaves_the_window_unverified(self) -> None:
+        p = self.r["pass2"]
+        self.assertEqual(p["clean"]["status"], "ok", "the same stream without the defect is ok")
+        self.assertEqual((p["torn"]["status"], p["torn"]["torn"]), ("unavailable(sample-clock-unverified)", True))
+        self.assertEqual((p["malformed"]["status"], p["malformed"]["unparseable"]), ("unavailable(sample-clock-unverified)", 1), "9000 MHz from a non-row is never admitted")
+        self.assertEqual((p["blank"]["status"], p["blank"]["blank"]), ("unavailable(sample-clock-unverified)", 1))
+        # a torn row cut inside its stamp is the stop's kill landing mid-write, and a torn row whose whole stamp rises is no reversal: both stay ok
+        self.assertEqual((p["tornInStamp"]["status"], p["tornInStamp"]["torn"]), ("ok", True))
+        self.assertEqual((p["tornRising"]["status"], p["tornRising"]["torn"]), ("ok", True))
 
     def test_a6_every_position_of_a_dropped_row_breaks_the_chain_once(self) -> None:
         for p in self.r["positions"]:
@@ -1216,6 +1251,10 @@ class ClocksPowerCriteriaRefusalTests(unittest.TestCase):
             "supplementary set": {"acceptance": {"cpu": []}, "supplementary": {"cuda": [{"metric": "clocksPower", "op": "eq", "value": "x"}]}},
             "case variant": {"acceptance": {"cpu": [{"metric": "ClocksPowerStatus", "op": "eq", "value": "ok"}]}},
             "after another row": {"acceptance": {"cpu": [{"metric": "cpuFrames", "op": "ge", "value": 1}, {"metric": "clocksPowerStatus", "op": "ne", "value": "x"}]}},
+            # r2 pass 2 (adversary 55568951 A1): Test-DvCriteria reads [string]$c.metric, so an array metric is the same name
+            "array metric (adversary)": {"acceptance": {"cpu": [{"metric": ["clocksPowerStatus"], "op": "eq", "value": "ok"}]}},
+            "array metric ge 0": {"acceptance": {"cpu": [{"metric": ["clocksPowerStatus"], "op": "ge", "value": 0}]}},
+            "padded name": {"acceptance": {"cpu": [{"metric": " clocksPowerStatus", "op": "eq", "value": "ok"}]}},
         }
         for label, criteria in cases.items():
             with self.subTest(case=label):
@@ -1264,7 +1303,7 @@ function New-FakeStream([string]$Text) {
     $s
 }
 function New-FakeProc([int64]$ExitAfter, [int64]$KillDelay, [string]$Out) {
-    $o = [pscustomobject]@{ Id = 4242; exitAt = [int64]($script:clock.now + $ExitAfter); killDelay = $KillDelay; StandardOutput = (New-FakeStream $Out); StandardError = (New-FakeStream '') }
+    $o = [pscustomobject]@{ Id = 4242; ExitCode = 0; exitAt = [int64]($script:clock.now + $ExitAfter); killDelay = $KillDelay; StandardOutput = (New-FakeStream $Out); StandardError = (New-FakeStream '') }
     $o | Add-Member -MemberType ScriptProperty -Name HasExited -Value { [int64]$script:clock.now -ge [int64]$this.exitAt }
     $o | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
         param([int]$ms)
@@ -1315,7 +1354,30 @@ foreach ($pre in @(0, 5000, 10000, 12000, 15000, 17500, 19000, 19990, 20000, 210
 # no deadline object at all: no time left, so nothing is started
 $script:starts = [Collections.Generic.List[int64]]::new(); $script:cimCalls = [Collections.Generic.List[object]]::new()
 $none = Invoke-ClocksPowerPreflight $null 20000 'C:\fake\typeperf.exe' $starter $cim
-[ordered]@{ negative = $script:negative; points = @($points); noWatch = [ordered]@{ start = [bool]$none.start; past = [bool]$none.pastDeadline; starts = $script:starts.Count; cim = $script:cimCalls.Count } } | ConvertTo-Json -Depth 8 -Compress
+$noWatch = [ordered]@{ start = [bool]$none.start; past = [bool]$none.pastDeadline; starts = $script:starts.Count; cim = $script:cimCalls.Count }
+# r2 pass 2 (adversary 55568951 A12): a tool that exits non-zero, or whose output is not read to its end, is a failed read, never evidence
+$script:clock.now = [int64]0
+$one = { param($psi) $script:nextProc }
+$script:nextProc = New-FakeProc 50 0 'Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)'; $script:nextProc.ExitCode = 1
+$pcExit1 = Get-ClocksPowerPlatform $watch 20000 $one $cim
+$script:clock.now = [int64]0
+$script:nextProc = New-FakeProc 50 0 '\Energy Meter(RAPL_Package0_PKG)\Power'; $script:nextProc.ExitCode = 1
+$listExit1 = Get-ClocksPowerCounterList 'C:\fake\typeperf.exe' 4000 '-qx "Energy Meter"' $null $watch 20000 $one
+$script:clock.now = [int64]0
+$script:nextProc = New-FakeProc 50 0 'x'
+$script:nextProc.StandardOutput = ([pscustomobject]@{ t = 1 } | Add-Member -MemberType ScriptMethod -Name ReadToEndAsync -Value { [Threading.Tasks.TaskCompletionSource[string]]::new().Task } -PassThru)
+$undrained = Invoke-ClocksPowerBounded 'C:\fake\typeperf.exe' '-qx' 4000 $null $watch 19800 $one
+$script:clock.now = [int64]0
+$script:nextProc = New-FakeProc 50 0 'Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)'
+$exit0 = Invoke-ClocksPowerBounded 'C:\fake\powercfg.exe' '/getactivescheme' 4000 $null $watch 20000 $one
+# r2 pass 2 (adversary 55568951 A2): the typeperf start reads the deadline right before Process.Start
+$tp = Join-Path ([Environment]::SystemDirectory) 'typeperf.exe'
+$past = [pscustomobject]@{ ElapsedMilliseconds = [int64]20000 }
+$skip = Start-ClocksPowerCpu $tp (Join-Path $env:CP_TMP 'skip-clocks.csv') 1000 @('\Processor Information(_Total)\Processor Frequency') $past 20000
+try { if ($null -ne $skip.hold) { $skip.hold.Dispose() } } catch { }
+$a12 = [ordered]@{ pcExit1 = [string]$pcExit1.powerPlan; listExit1 = [string]$listExit1.why; listExit1Lines = @($listExit1.lines).Count; undrained = [ordered]@{ ok = [bool]$undrained.ok; lines = @($undrained.lines).Count }; exit0 = [ordered]@{ ok = [bool]$exit0.ok; lines = @($exit0.lines).Count };
+    startPast = [ordered]@{ status = [string]$skip.status; reason = [string]$skip.reason; pid = $skip.pid } }
+[ordered]@{ negative = $script:negative; points = @($points); noWatch = $noWatch; a12 = $a12 } | ConvertTo-Json -Depth 8 -Compress
 """
 
 
@@ -1389,6 +1451,16 @@ class ClocksPowerPreflightDeadlineSweepTests(unittest.TestCase):
     def test_no_deadline_object_is_no_time_left(self) -> None:
         self.assertEqual(self.r["noWatch"], {"start": False, "past": True, "starts": 0, "cim": 0})
 
+    def test_pass2_a12_a_non_zero_exit_or_an_unfinished_output_read_is_a_failed_read(self) -> None:
+        a = self.r["a12"]
+        self.assertEqual(a["pcExit1"], "UNAVAILABLE(powercfg-failed)", "a powercfg that exits 1 names no plan, whatever it printed")
+        self.assertEqual((a["listExit1"], a["listExit1Lines"]), ("energy-meter-enumeration-failed", 0), "a listing that exits 1 installs no package counter")
+        self.assertEqual(a["undrained"], {"ok": False, "lines": 0}, "an output read that did not finish is no evidence")
+        self.assertEqual(a["exit0"], {"ok": True, "lines": 1})
+
+    def test_pass2_a2_the_typeperf_start_reads_the_deadline_right_before_process_start(self) -> None:
+        self.assertEqual(self.r["a12"]["startPast"], {"status": "unavailable", "reason": "skipped: pre-launch deadline", "pid": None})
+
 
 # BENCH-CLOCKS-POWER-LOG-CPU-1 r2, adversary 0ee76eb4 A4/A5: the published CSV is the ONE read itself, staged in the work folder, proved, then renamed in; a
 # source replaced after the read is never published, a name already there is never replaced, and an unproved stage never reaches the published folder.
@@ -1406,19 +1478,29 @@ $read = Read-ClocksPowerSource $src @{ owned = $true; hold = $hold } @{ stopped 
 $hold.Dispose()
 [IO.File]::WriteAllText($src, 'replacement')
 $dest = Join-Path $pub 'cpu-clocks.csv'
-$ok = Publish-ClocksPowerReadCopy $read $work $dest
-$r['a5Replaced'] = @{ ok = $ok; same = ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $read.sha256); text = [IO.File]::ReadAllText($dest); stages = (Stages) }
+$res = Publish-ClocksPowerReadCopy $read $work $dest
+$sha = { param($p) $s = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); try { $h = [Security.Cryptography.SHA256]::Create(); ([BitConverter]::ToString($h.ComputeHash($s)) -replace '-', '').ToLowerInvariant() } finally { $s.Dispose() } }
+$r['a5Replaced'] = @{ ok = $res.ok; same = ((& $sha $dest) -ceq $read.sha256); text = [IO.File]::ReadAllText($dest); stages = (Stages) }
+# A5 (pass 2): while the hold is open, the artifact index's own read (Get-Sha: Read, FileShare.Read) works and an exclusive lock does not
+$exclusive = $false
+try { $x = [IO.File]::Open($dest, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None); $x.Dispose(); $exclusive = $true } catch { }
+$r['a5Hold'] = @{ held = ($null -ne $res.hold); indexRead = ((& $sha $dest) -ceq $read.sha256); exclusiveRefused = (-not $exclusive) }
+$res.hold.Dispose()
+# A8 (pass 2): a stale file already at the name (a reused artifact folder) is replaced by this job's proved read
+[IO.File]::WriteAllText($dest, 'old sample')
 $again = Publish-ClocksPowerReadCopy $read $work $dest
-$r['noOverwrite'] = @{ ok = $again; stillRead = ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $read.sha256); stages = (Stages) }
+$r['staleReplaced'] = @{ ok = $again.ok; isRead = ((& $sha $dest) -ceq $read.sha256); stages = (Stages) }
+if ($null -ne $again.hold) { $again.hold.Dispose() }
 Remove-Item -LiteralPath $dest
 $forged = [ordered]@{ text = $read.text; sha256 = ('0' * 64); bytes = $read.bytes; data = $read.data }
 $bad = Publish-ClocksPowerReadCopy $forged $work $dest
-$r['a4Unproved'] = @{ ok = $bad; pubFiles = @(Get-ChildItem -LiteralPath $pub -File).Count; stages = (Stages) }
-$r['a4NoStage'] = @{ ok = (Publish-ClocksPowerReadCopy $read (Join-Path $root 'no-such-dir') $dest); pubFiles = @(Get-ChildItem -LiteralPath $pub -File).Count }
+$r['a4Unproved'] = @{ ok = $bad.ok; hold = ($null -ne $bad.hold); pubFiles = @(Get-ChildItem -LiteralPath $pub -File).Count; stages = (Stages) }
+$r['a4NoStage'] = @{ ok = (Publish-ClocksPowerReadCopy $read (Join-Path $root 'no-such-dir') $dest).ok; pubFiles = @(Get-ChildItem -LiteralPath $pub -File).Count }
 $lock = [IO.File]::Open($dest, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-$r['a4Locked'] = @{ ok = (Publish-ClocksPowerReadCopy $read $work $dest); stages = (Stages) }
+$lr = Publish-ClocksPowerReadCopy $read $work $dest
+$r['a4Locked'] = @{ ok = $lr.ok; hold = ($null -ne $lr.hold); stages = (Stages) }
 $lock.Dispose(); Remove-Item -LiteralPath $dest
-$r['refused'] = @((Publish-ClocksPowerReadCopy $null $work $dest), (Publish-ClocksPowerReadCopy ([ordered]@{ sha256 = $read.sha256 }) $work $dest), (Publish-ClocksPowerReadCopy ([ordered]@{ sha256 = $read.sha256; data = 'abc' }) $work $dest), (Test-Path -LiteralPath $dest))
+$r['refused'] = @((Publish-ClocksPowerReadCopy $null $work $dest).ok, (Publish-ClocksPowerReadCopy ([ordered]@{ sha256 = $read.sha256 }) $work $dest).ok, (Publish-ClocksPowerReadCopy ([ordered]@{ sha256 = $read.sha256; data = 'abc' }) $work $dest).ok, (Test-Path -LiteralPath $dest))
 J $r
 """
 
@@ -1441,13 +1523,16 @@ class ClocksPowerPublishFromReadTests(unittest.TestCase):
     def test_a5_a_source_replaced_after_the_read_is_never_published(self) -> None:
         self.assertEqual(self.r["a5Replaced"], {"ok": True, "same": True, "text": "a,b\r\n1,2\r\n", "stages": 0})
 
-    def test_a5_a_name_already_published_is_never_replaced(self) -> None:
-        self.assertEqual(self.r["noOverwrite"], {"ok": False, "stillRead": True, "stages": 0})
+    def test_pass2_a5_the_published_file_is_held_against_an_exclusive_lock_through_the_index(self) -> None:
+        self.assertEqual(self.r["a5Hold"], {"held": True, "indexRead": True, "exclusiveRefused": True})
+
+    def test_pass2_a8_a_stale_file_at_the_name_is_replaced_by_the_proved_read(self) -> None:
+        self.assertEqual(self.r["staleReplaced"], {"ok": True, "isRead": True, "stages": 0})
 
     def test_a4_an_unproved_or_unwritable_stage_never_reaches_the_published_folder(self) -> None:
-        self.assertEqual(self.r["a4Unproved"], {"ok": False, "pubFiles": 0, "stages": 0})
+        self.assertEqual(self.r["a4Unproved"], {"ok": False, "hold": False, "pubFiles": 0, "stages": 0})
         self.assertEqual(self.r["a4NoStage"], {"ok": False, "pubFiles": 0})
-        self.assertEqual(self.r["a4Locked"], {"ok": False, "stages": 0}, "a name somebody holds is refused and leaves no stage")
+        self.assertEqual(self.r["a4Locked"], {"ok": False, "hold": False, "stages": 0}, "a name somebody holds is refused and leaves no stage")
         self.assertEqual(self.r["refused"], [False, False, False, False])
 
 
