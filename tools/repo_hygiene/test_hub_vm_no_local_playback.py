@@ -2850,8 +2850,17 @@ def _py_string_constant_lines(text: str) -> list[str]:
             for v in node.values:
                 if isinstance(v, ast.Constant) and isinstance(v.value, str):
                     parts.append(v.value)
-                elif isinstance(v, ast.FormattedValue) and isinstance(v.value, ast.Constant) and isinstance(v.value.value, (str, int)):
-                    parts.append(str(v.value.value))
+                elif isinstance(v, ast.FormattedValue) and isinstance(v.value, ast.Constant):
+                    # r20 fix iteration 1 (adversary A2 on b48bb912): the field is formatted as Python formats it -- its
+                    # conversion (!s !r !a) and its constant format spec ({51:c} is "3") -- not spelled as its literal
+                    spec = v.format_spec.values if isinstance(v.format_spec, ast.JoinedStr) else []
+                    try:
+                        if not all(isinstance(s, ast.Constant) and isinstance(s.value, str) for s in spec):
+                            raise ValueError("a format spec with a field")
+                        value = {115: str, 114: repr, 97: ascii}.get(v.conversion, lambda x: x)(v.value.value)
+                        parts.append(format(value, "".join(s.value for s in spec)))
+                    except (ValueError, TypeError, OverflowError):
+                        parts.append(_HUB_HOST_READING_BREAK)
                 else:
                     parts.append(_HUB_HOST_READING_BREAK)
             out += [_HUB_HOST_READING_BREAK, *_physical_lines("".join(parts))]
@@ -3011,12 +3020,20 @@ _LINT_HOST_MARKER_WRITES = [("$hostMarker", "=", "<the pinned literal>"), ("Host
 _LINT_DYNAMIC_VARIABLE_WRITE = re.compile(r"(?i)\b(?:Set|New|Clear|Remove)-Variable\b|\b(?:Set|New|Clear|Remove)-Item\b|\bvariable:"
                                           r"|\bPSVariable\b|(?<![\w$.-])(?:sv|nv|set|clv|rv|si|ni)(?![\w-])")
 _LINT_LISTS_ASSIGN = re.compile(r"(?i)\$lists[ \t]*=[ \t]*Get-LocalPlaybackLintWordLists[ \t]*\r?$", re.MULTILINE)
-_LINT_LISTS_READ = re.compile(r"(?i)\$lists\.\w+(?![\w.\[(])(?![ \t]*(?:[-+*/%]|\?\?)?=(?!=))")
+# r20 fix iteration 1 (adversary A3 on b48bb912): a read is a member copied into a new array -- `@($lists.X)` or `@($lists.X | ...)` --
+# so neither `($lists.HostNames)[2] = ...` nor an alias of the member array can change the table.
+_LINT_LISTS_READ = re.compile(r"(?i)(?<=@\()\$lists\.\w+(?=\)|[ \t]*\|)")
 # A live code line that reads the machine name, by any source (r20, adversary A9 on b2c1413f: the r19 line pattern wanted the compare
 # AFTER the name, so `[string]::Equals('BACHELOR', $env:COMPUTERNAME, ...)` and a compare split over lines were never seen). The rule is
 # now a closed set of the lines that READ the name at all: the guard condition, its refusal message, and a record `key = $env:COMPUTERNAME`.
 _LAUNCHER_MACHINE_NAME_LINE = re.compile(r"(?im)^.*(?:\bCOMPUTERNAME\b|\bMachineName\b|\bGetHostName\b|\bhostname\b|"
-                                         r"\benv:(?![\w{])).*$")
+                                         r"\benv:(?![\w{])|\bGetEnvironmentVariables?\b).*$")
+# r20 fix iteration 1 (adversary A4 on b48bb912): an environment read by a computed name (('COMPUTER'+'NAME')) has no name in the
+# mask, so a launcher reads the environment by method only in the two shipped save/pass-through shapes.
+_LAUNCHER_ENV_READ_LINES = (
+    re.compile(r"[ \t]*foreach \(\$key in \$envNames\) \{ \$saved\[\$key\] = \[Environment\]::GetEnvironmentVariable\(\$key\) \}[ \t]*\r?"),
+    re.compile(r"[ \t]*-AmbientEnvironment \(\[System\.Environment\]::GetEnvironmentVariables\(\)\)[ \t]*\r?"),
+)
 # The name passed as a string ([Environment]::GetEnvironmentVariable('COMPUTERNAME'), $all['COMPUTERNAME']): its text is blank in the
 # mask, so a live string token whose whole text is the name is found in the source and kept when the mask still holds its quotes.
 _LAUNCHER_MACHINE_NAME_STRING = re.compile(r"(?i)(['\"])COMPUTERNAME\1")
@@ -3038,7 +3055,7 @@ def _launcher_guard_line(text: str, what: str) -> re.Match:
     for m in _LAUNCHER_MACHINE_NAME_LINE.finditer(code):
         if m.start() == line.start():
             continue
-        if _LAUNCHER_MACHINE_NAME_RECORD.fullmatch(m.group(0)):
+        if _LAUNCHER_MACHINE_NAME_RECORD.fullmatch(m.group(0)) or any(p.fullmatch(m.group(0)) for p in _LAUNCHER_ENV_READ_LINES):
             continue
         if m.start() == guard_end + 1 and _LAUNCHER_REFUSAL_MESSAGE.fullmatch(m.group(0)):
             continue
@@ -3122,7 +3139,10 @@ def _hash_code_lines(text: str, path: Path) -> list[str]:
                 code.append(m.group(0) if bracket[1] else " " * len(m.group(0)))
                 i += len(m.group(0))
                 continue
-            elif ch == "#" and (anywhere or i == 0 or line[i - 1].isspace()):
+            elif ch == "#" and (anywhere or i == 0 or line[i - 1].isspace()) \
+                    and not (i >= 2 and line[i - 1] in " \t" and (len(line[:i - 1]) - len(line[:i - 1].rstrip("\\"))) % 2):
+                # r20 fix iteration 1 (adversary A5 on b48bb912): a blank escaped by a backslash (`prefix\ #PC-MINI3`) is word text, so
+                # the `#` after it continues the word and opens no comment
                 break
             elif not yaml and line[i - 1:i] != "<" and line[:i].count("((") <= line[:i].count("))") \
                     and (m := _SHELL_HEREDOC_OPENER.match(line, i)):
@@ -3482,6 +3502,8 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         uses = [m.start() for m in re.finditer(r"(?i)\$\{?(?:\w+:)?lists\}?(?!\w)", mask)]
         assigned = [u for u in uses if _LINT_LISTS_ASSIGN.match(mask, u)]
         self.assertEqual(1, len(assigned), "the lint's word-list table is not assigned exactly once")
+        self.assertEqual(2, len(re.findall(r"(?i)\bGet-LocalPlaybackLintWordLists\b", mask)),
+                         "the word-list table is fetched other than by its one call (a second caller could change the shared table)")
         self.assertEqual([], [mask[u:mask.find("\n", u)].strip() for u in uses if u not in assigned and not _LINT_LISTS_READ.match(mask, u)],
                          "the lint's word-list table is used other than by a plain member read")
         # r11 (adversary pass 23 advisory A2): every member is a single-quoted literal; any other member (double-quoted, a variable)
@@ -4718,6 +4740,64 @@ class HubHostListCopyCensusTests(unittest.TestCase):
                 result = self._run_census_test(lint_pin, lint_text=text)
                 self.assertTrue(result.failures or result.errors, f"the lint pin passed: {label}")
 
+    def test_red_r20_fix1_the_adversary_inputs_on_b48bb912_fail_their_pins(self):
+        # r20 fix iteration 1 (adversary pass on b48bb912, A1-A5, each introduced/major): the header pin missed an `#if 0` copy beside a
+        # digraph macro (A1); the f-string reading spelled a formatted field as its literal (A2); the lint table was changed through a
+        # parenthesized member (A3); a launcher read the machine name by a computed environment name (A4); and a `#` after an escaped
+        # blank was read as a shell comment (A5).
+        header = GUARD_HEADER.read_text(encoding="utf-8")
+        decl = re.search(r"inline const char \*const kHubHosts\[\] = \{.*?\};", header).group(0)
+        header_rows = {
+            "A1 input: #if 0 copy, digraph macro and paste": header.replace(
+                decl, "#if 0\n" + decl + "\n#endif\n%:define HUB_CAT(a,b) a %:%: b\n"
+                      'inline const char *const HUB_CAT(kHub,Hosts)[] = { "VIRTUAL-TEN" };', 1),
+            "an #if 0 copy beside a live copy of another name": header.replace(
+                decl, "#if 0\n" + decl + '\n#else\ninline const char *const kOther[] = { "VIRTUAL-TEN" };\n#endif', 1),
+            "a trigraph define": header.replace(decl, decl + "\n??=define kExtra 1", 1),
+        }
+        pin = CopiesArePinnedToTheFileTests("test_cpp_header_constants_equal_the_file")
+        for label, text in header_rows.items():
+            with self.subTest(row=label):
+                path = self._census_tree({"HubHostPlaybackGuard.h": text}) / "HubHostPlaybackGuard.h"
+                result = unittest.TestResult()
+                with mock.patch.object(sys.modules[__name__], "GUARD_HEADER", path):
+                    pin.run(result)
+                self.assertNotEqual(header, text)
+                self.assertTrue(result.failures or result.errors, f"the header pin passed: {label}")
+        mention_rows = [
+            ("A2 input: a :c format spec", "tools/a.py", "host = f'PC-MINI{51:c}'\n", {"PC-MINI3"}),
+            ("A2 input: a :g format spec", "tools/b.py", "host = f'PC-MINI{3.0:g}'\n", {"PC-MINI3"}),
+            ("a !s conversion with a width", "tools/c.py", "host = f'VIRTUAL-{\"TEN\"!s:3}'\n", {"VIRTUAL-TEN"}),
+            ("control: a format spec with a field", "tools/d.py", "host = f'PC-MINI{3:{w}}'\n", set()),
+            ("A5 input: a # after an escaped blank", "tools/e.sh", "host=prefix\\ #PC-MINI3\nhost=${host##*#}\n", {"PC-MINI3"}),
+            ("control: a # after an escaped backslash and a blank", "tools/f.sh", "x=a\\\\ #PC-MINI3\n", set()),
+        ]
+        for label, rel, body, want in mention_rows:
+            with self.subTest(row=label):
+                self.assertEqual({rel: want} if want else {}, self._mentions_of(rel, body))
+        if PWSH is None:
+            return
+        lint_pin = "test_the_lint_host_names_and_host_marker_name_every_hub_host"
+        real = LINT_PS1.read_text(encoding="utf-8")
+        lists = re.search(r"^(\s*)\$lists = Get-LocalPlaybackLintWordLists\s*$", real, re.MULTILINE)
+        after_lists = lambda extra: real.replace(lists.group(0), lists.group(0) + "\n" + lists.group(1) + extra, 1)
+        for label, text in {"A3 input: a parenthesized member written": after_lists("($lists.HostNames)[2] = 'pc-mini4'"),
+                            "A3 input: an alias of the member array": after_lists("$alias = $lists.HostNames; $alias[2] = 'pc-mini4'"),
+                            "a second fetch of the table": after_lists("$again = Get-LocalPlaybackLintWordLists")}.items():
+            with self.subTest(row=label):
+                result = self._run_census_test(lint_pin, lint_text=text)
+                self.assertTrue(result.failures or result.errors, f"the lint pin passed: {label}")
+        name = GUARDED_LAUNCHERS[0]
+        launcher = (PROFILING / name).read_text(encoding="utf-8")
+        guard = re.search(r"(?m)^if \(\(\[string\]::Equals\('.*\n(?:.*\n)*?\}\r?\n", launcher).group(0)
+        for label, extra in {"A4 input: a computed environment name":
+                             "if ([Environment]::GetEnvironmentVariable(('COMPUTER'+'NAME')) -eq 'BACHELOR') { exit 18 }\n",
+                             "the whole environment read in another shape":
+                             "$all = [Environment]::GetEnvironmentVariables(); if ($all[('COMPUTER'+'NAME')] -eq 'BACHELOR') { exit 18 }\n"}.items():
+            with self.subTest(row=label):
+                result = self._launcher_pin_result(name, launcher.replace(guard, guard + extra, 1))
+                self.assertTrue(result.failures or result.errors, f"the launcher pin passed: {label}")
+
     def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
         # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
         header = GUARD_HEADER.read_text(encoding="utf-8")
@@ -4738,6 +4818,8 @@ _C_LITERAL = re.compile(r"(?<!\w)(?:u8|[uUL])?R\"([^ ()\\\t\n]{0,16})\(.*?\)\1\"
                         r"|(?<!\w)(?:u8|[uUL])?'(?:[^'\\\n]|\\.)*'", re.DOTALL)
 # How often each pinned name occurs in the guard header's live code: kHubHosts in its definition and the isHubHost loop, the
 # refusal token in its definition and refusalMessage(), the override value in its definition and overrideActive(), the rest once.
+_GUARD_HEADER_DIRECTIVES = ["#ifndef HUBHOSTPLAYBACKGUARD_H", "#define HUBHOSTPLAYBACKGUARD_H", "#include <QByteArray>",
+                            "#include <QString>", "#include <QSysInfo>", "#endif"]
 _GUARD_HEADER_NAME_OCCURRENCES = {"kHubHosts": 2, "kRefusalToken": 2, "kOverrideEnv": 1, "kOverrideValue": 2, "kRefusalExitCode": 1}
 
 
@@ -4761,15 +4843,21 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
         # r19 (carried adversary A5 on 03ebd5d2): the pins read the header's CODE (comments removed), and each pinned name has exactly
         # one live definition of any spelling: the census marker for kHubHosts (any size, `=` optional, so `kHubHosts[1] = {...}`
         # beside the original kept in `namespace sample` is two), and `NAME =`, `NAME{` or `NAME(` for each constant.
-        text = "\n".join(_c_line_scan(ln, start)[2] for ln, start in _c_logical_lines(GUARD_HEADER.read_text(encoding="utf-8")))
+        # r20 fix iteration 1 (adversary A1 on b48bb912): the header is read after translation phase 1 and with its digraphs spelled
+        # canonically, so `%:define` is a #define and `%:%:` a paste.
+        raw = re.sub(r"\?\?[=(/)'<!>-]", lambda m: _C_TRIGRAPHS[m.group(0)], GUARD_HEADER.read_text(encoding="utf-8"))
+        raw = re.sub(r"<:|:>|<%|%>|%:", lambda m: _C_DIGRAPHS[m.group(0)], raw)
+        text = "\n".join(_c_line_scan(ln, start)[2] for ln, start in _c_logical_lines(raw))
         # r20 (adversary A7 on b2c1413f): the code text keeps string contents, so a raw-string example of the declaration was counted
         # as THE definition while a macro-named array (`#define HUB_LIST_NAME kHubHosts`) was the live one. Every pin now finds its
         # match in the header's CODE MASK (string and character contents blank, offsets kept) and reads the value back from the code
         # text at the same offset; the header defines no macro but its include guard; and each pinned name occurs in the mask exactly
         # as often as the shipped header uses it (an alias, a reference or a second definition adds an occurrence).
         mask = _c_string_mask(text)
-        defines = re.findall(r"(?m)^[ \t]*#[ \t]*define\b.*$", mask)
-        self.assertEqual(["#define HUBHOSTPLAYBACKGUARD_H"], [d.strip() for d in defines], "the header defines a macro")
+        # r20 fix iteration 1 (A1 on b48bb912): every directive is one of the shipped ones, so no #if 0 hides the pinned copy and no
+        # macro renames the live one.
+        directives = [re.sub(r"\s+", " ", d.strip()) for d in re.findall(r"(?m)^[ \t]*#.*$", mask)]
+        self.assertEqual(_GUARD_HEADER_DIRECTIVES, directives, "the header's preprocessor directives changed")
         self.assertNotIn("##", mask, "the header pastes tokens")
         for const, uses in _GUARD_HEADER_NAME_OCCURRENCES.items():
             found = len(re.findall(r"\b" + const + r"\b", mask))
