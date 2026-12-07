@@ -1004,7 +1004,20 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         return finish();
     }
 
-    const QString key = clipKey( mlvObject );
+    /* r17 (adversary 25011b28 A11): the key reads and hashes the sampled payload extents, so it is computed only where a
+     * measurement or a stamp check needs it: --no-raw-levels-validate (and a receipt already "validation off") reads no
+     * calibration payload at all. */
+    QString keyValue;
+    bool keyComputed = false;
+    auto key = [&]() -> const QString &
+    {
+        if( !keyComputed )
+        {
+            keyValue = clipKey( mlvObject );
+            keyComputed = true;
+        }
+        return keyValue;
+    };
     /* `judged` is the pair the data is judged against: the header, or a pasted claim (r12, sol r9 B1). The stamp always
      * records the clip's real header pair. */
     auto measure = [&]( const Input &judged )
@@ -1024,7 +1037,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         }
         r.measured = true;
         const bool complete = verdictIsComplete( r.verdict, input.frameCount );
-        stamp( receipt, r.verdict, input.headerBlack, input.headerWhite, key, complete );
+        stamp( receipt, r.verdict, input.headerBlack, input.headerWhite, key(), complete );
         /* r12 (sol r9 B5): only a complete measurement made here becomes a reusable stamp.
          * r16 (adversary dcdaa39e A2): and only one whose verdict judged the HEADER: the stamp records the real header,
          * so a verdict judged against a pasted claim (agrees = "the data supports the claim") read as a header verdict
@@ -1055,7 +1068,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
                           || r.verdict.white != Decision::Abstain;
         receipt->setRawLevelsSource( decided ? SourceAuto : SourceLegacy );
     };
-    const bool stampCurrent = stampMatches( receipt, input.headerBlack, input.headerWhite, key, input.bpp );
+    auto stampCurrent = [&]() { return stampMatches( receipt, input.headerBlack, input.headerWhite, key(), input.bpp ); };
 
     if( forced )
     {
@@ -1076,7 +1089,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
     switch( r.sourceBefore )
     {
         case SourceUser:
-            if( policy.enabled && !stampCurrent )
+            if( policy.enabled && !stampCurrent() )
             {
                 measure( input );
                 r.action = QStringLiteral( "kept_user_measured" );
@@ -1092,19 +1105,21 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             r.action = QStringLiteral( "kept_off" );
             break;
         case SourceAuto:
-            if( stampCurrent && autoLevelsMatchStamp( receipt ) ) r.action = QStringLiteral( "reuse" );
-            else if( policy.enabled )
+            /* r17 (adversary 25011b28 A11): with validation off the levels are kept whatever the stamp says, so the
+             * stamp (and the key it needs) is not checked */
+            if( !policy.enabled ) r.action = QStringLiteral( "kept_auto" );
+            else if( stampCurrent() && autoLevelsMatchStamp( receipt ) ) r.action = QStringLiteral( "reuse" );
+            else
             {
                 measure( input );
                 applyVerdict();
                 r.action = QStringLiteral( "remeasured" );
             }
-            else r.action = QStringLiteral( "kept_auto" );
             break;
         case SourcePasted:
             /* r15 (sol r14 B4): the stamp must have judged THIS claim (claimJudgedHere) */
-            if( stampCurrent && claimJudgedHere( receipt ) ) r.action = QStringLiteral( "kept_pasted" );
-            else if( policy.enabled )
+            if( !policy.enabled || ( stampCurrent() && claimJudgedHere( receipt ) ) ) r.action = QStringLiteral( "kept_pasted" );
+            else
             {
                 /* r12 (sol r9 B1): the pasted pair is a CLAIM, and the data is judged against it, not through the
                  * header's verdict: CORRECTED then means "the data contradicts the pasted value" and AGREES "the data
@@ -1139,7 +1154,6 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
                 if( complete ) recordJudgedClaim( receipt, receipt->rawBlack(), receipt->rawWhite() );
                 r.action = corrected ? QStringLiteral( "pasted_corrected" ) : QStringLiteral( "kept_pasted_measured" );
             }
-            else r.action = QStringLiteral( "kept_pasted" );
             break;
         case SourceLegacy:
         default:
@@ -1152,7 +1166,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
                  * of the clip it was saved on, with no provenance; as source User a run-wide --receipt from a 2047/16200
                  * clip exported white 16200 over a clip whose data clips at 6000, where fork/master's Look Assist re-derived
                  * both levels from this clip. A real hand-set pair carries source 2 and still owns both levels. */
-                if( policy.enabled && !stampCurrent ) measure( input );
+                if( policy.enabled && !stampCurrent() ) measure( input );
                 r.action = QStringLiteral( "legacy_user" );
             }
             else if( !policy.enabled )

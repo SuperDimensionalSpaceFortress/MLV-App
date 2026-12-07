@@ -69,6 +69,10 @@ inline int strictReceiptInt( const QString &text, int notOnRecord )
 inline bool readReceiptXmlElement( QXmlStreamReader *xmlReader, ReceiptSettings *receipt )
 {
     if( !xmlReader || !receipt || !xmlReader->isStartElement() ) return false;
+    /* r17 (adversary 25011b28 A10): a receipt writes its elements in no namespace (writeReceiptXml, MainWindow), so an
+     * element in any namespace (<x:rawLevelsSource> under xmlns:x, or a default xmlns on the element) is an extension's,
+     * never the receipt's: it overrode a header pin with source User when matched on the local name. */
+    if( !xmlReader->namespaceUri().isEmpty() ) return false;
     const QString name = xmlReader->name().toString();
     if( name == QLatin1String( "rawLevelsSource" ) ) receipt->setRawLevelsSource( strictReceiptInt( xmlReader->readElementText(), 0 ) );
     else if( name == QLatin1String( "rawLevelsHeaderBlack" ) ) receipt->setRawLevelsHeaderBlack( strictReceiptInt( xmlReader->readElementText(), -1 ) );

@@ -626,7 +626,10 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     /* RAW-LEVELS-AUTO-DETECT-1 r6 (pass 6 A6, 877fb79e): the GUI's RAW sliders span the clip's NATIVE range
      * (initRawBlackAndWhite: white 0 .. 2^bpp - 1, black x10 0 .. (2^bpp - 1) * 10), so a pasted 14-bit pair on a 12-bit
      * clip grades as the slider's end there; batch applies the same range. */
+    /* r17 (adversary 25011b28 A12): with Raw Fix OFF the GUI sends the ORIGINAL pair straight to setMlvWhiteLevel /
+     * setMlvBlackLevel (no slider in between), so batch applies it unclamped too: a 12-bit header white 5000 stays 5000. */
     int whiteMax = -1;
+    if( !rawFixOff )
     {
         const int bppNative = getMlvBitdepth( mlvObject );
         if( bppNative >= 1 && bppNative <= 16 )

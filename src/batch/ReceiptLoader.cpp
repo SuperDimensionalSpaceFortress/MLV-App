@@ -168,6 +168,8 @@ static bool readRawLevelsElement( QXmlStreamReader *Rxml, ReceiptSettings *recei
 {
     if( !Rxml->isStartElement() ) return false;
     if( rawlevels::readReceiptXmlElement( Rxml, receipt ) ) return true;
+    /* r17 (adversary 25011b28 A10, sibling): the pair too is the receipt's own only in no namespace */
+    if( !Rxml->namespaceUri().isEmpty() ) return false;
     const bool black = Rxml->name() == QString( "rawBlack" );
     if( !black && Rxml->name() != QString( "rawWhite" ) ) return false;
     const QString name = Rxml->name().toString();

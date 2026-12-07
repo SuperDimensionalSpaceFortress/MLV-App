@@ -117,33 +117,51 @@ inline bool propertiesDigestStood( const std::string &atPublish, const std::stri
 inline std::string rawLevelsRecord( int black, int white, int source, bool rawFixesEnabled, int dualIsoMode,
                                     int codecProfile, const std::string &dngProperties, bool lookAssistApplied )
 {
-    (void)lookAssistApplied;
-    return rawLevelsRecord( black, white, source, rawFixesEnabled, dualIsoMode, codecProfile, dngProperties );
+    return rawLevelsRecord( black, white, source, rawFixesEnabled, dualIsoMode, codecProfile, dngProperties )
+         + " la=" + ( lookAssistApplied ? "1" : "0" );
 }
 
 /* r17 (adversary 25011b28 A1): whether a levels record may vouch for frames written while the DNG properties file had the
- * digest dngPropertiesAtPublish ("" when absent). */
+ * digest dngPropertiesAtPublish ("" when absent). The writer re-reads that file for EVERY frame (dng_fill_header), so no
+ * digest taken around the export proves which levels each frame got: a change restored before the endpoint digest, or a
+ * stop before it, left a record over mixed frames. Only a folder written with no properties file present is vouched for;
+ * with one present (or unreadable) no record is published, and a --resume rewrites the range. */
 inline bool levelsRecordMayVouch( const std::string &dngPropertiesAtPublish )
 {
-    (void)dngPropertiesAtPublish;
-    return true;
+    return dngPropertiesAtPublish.empty();
 }
 
 /* r17 (adversary 25011b28 A2): what withdrawing the levels record achieved. recordGone: the record no longer exists after
  * the removal; firstFrameGone: the first frame of the requested range no longer exists after its removal (tried only when
- * the record stayed). */
+ * the record stayed: a later --resume then finds the cut-in frame missing, credits nothing and rewrites every frame of the
+ * range). A record that stayed with its first frame is Held, and the caller says so instead of claiming a withdrawal. */
 enum class RecordWithdrawal { Withdrawn, FirstFrameRemoved, Held };
 inline RecordWithdrawal levelsRecordWithdrawal( bool recordGone, bool firstFrameGone )
 {
-    (void)recordGone;
-    (void)firstFrameGone;
-    return RecordWithdrawal::Withdrawn;
+    if( recordGone ) return RecordWithdrawal::Withdrawn;
+    return firstFrameGone ? RecordWithdrawal::FirstFrameRemoved : RecordWithdrawal::Held;
 }
 
-/* r17 (adversary 25011b28 A6): the leaf of the clip folder lock beside the folder whose leaf is folderLeafUtf8. */
+/* r17 (adversary 25011b28 A6): the leaf of the clip folder lock beside the folder whose leaf is folderLeafUtf8. A leaf that
+ * would pass 255 bytes (NAME_MAX on POSIX; NTFS counts UTF-16 units, never more than UTF-8 bytes) keeps a prefix cut at a
+ * UTF-8 character boundary plus "~" and the FNV-1a 64 digest of the WHOLE leaf, so every path to one folder takes one lock
+ * and two long leaves that share the prefix take two. */
 inline std::string clipFolderLockLeaf( const std::string &folderLeafUtf8 )
 {
-    return folderLeafUtf8 + ".rawlevels.lock";
+    static const std::string suffix = ".rawlevels.lock";
+    if( folderLeafUtf8.size() + suffix.size() <= 255 ) return folderLeafUtf8 + suffix;
+    uint64_t h = 1469598103934665603ull;
+    for( const char c : folderLeafUtf8 )
+    {
+        h ^= static_cast<unsigned char>( c );
+        h *= 1099511628211ull;
+    }
+    static const char hex[] = "0123456789abcdef";
+    std::string digest( 16, '0' );
+    for( int i = 15; i >= 0; --i, h >>= 4 ) digest[static_cast<size_t>( i )] = hex[h & 0xF];
+    size_t keep = 255 - suffix.size() - 1 - digest.size();
+    while( keep > 0 && ( static_cast<unsigned char>( folderLeafUtf8[keep] ) & 0xC0 ) == 0x80 ) --keep;
+    return folderLeafUtf8.substr( 0, keep ) + "~" + digest + suffix;
 }
 
 } // namespace batch_resume
