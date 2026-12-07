@@ -81,7 +81,6 @@ extern "C" {
 #include <QVBoxLayout>
 #include <QDir>
 #include <QFile>
-#include <QSaveFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -8617,27 +8616,13 @@ bool MainWindow::reportUnattended( const QString &text, bool isError )
 int MainWindow::runReceiptParity(const QString & clipPath, const QString & receiptPath, int frameIndex, const QString & reportPath)
 {
     QTextStream err( stderr );
-    /* Both paths read the receipt as authored, with Look Assist off: the GUI runs Look Assist
-     * asynchronously after the first settled frame, which is not a receipt-to-pixels question.
-     * r22 (sol A3 on da98518c): the receipt names inputs of its own (the dark frame clip, the LUT), so it is read before
-     * anything is removed. A receipt that does not load ends the run below, after the removal (r15 A9); whatever names it
-     * yielded are checked all the same. */
-    ReceiptSettings guiReceipt;
-    QString receiptError;
-    const bool receiptLoaded = ReceiptLoader::loadFromFile( receiptPath, &guiReceipt, &receiptError );
-    const QStringList receiptFiles = QStringList() << guiReceipt.darkFrameFileName() << guiReceipt.lutName();
-    /* r17 (sol S1): the removal below would delete the run's own clip or receipt when --output names one of them */
-    if( receipt_parity::outputNamesAnInput( reportPath, clipPath, receiptPath, receiptFiles ) )
+    /* r24 (hub ruling 2026-12-07 item 1): a file already at --output is never removed or replaced, whatever it is (an
+     * earlier report, or the clip, the receipt or a file it names under another spelling). It ends the run here, before
+     * anything is read; the report is created below as a new file only. */
+    if( receipt_parity::outputPathTaken( reportPath ) )
     {
-        err << "[PARITY] ERROR: --output is the --input clip or the --receipt; name a new report file: " << reportPath << "\n";
+        err << "[PARITY] ERROR: --output already exists; name a new report file: " << reportPath << "\n";
         return 2;
-    }
-    /* r15 (adversary c169d8ed A9): a run that fails or ends early must not leave an earlier report standing at this
-     * path, so it goes first; one that cannot go ends the run here. */
-    if( !QFile::remove( reportPath ) && QFileInfo::exists( reportPath ) )
-    {
-        err << "[PARITY] ERROR: an earlier report cannot be removed: " << reportPath << "\n";
-        return 3;
     }
     hide();
 
@@ -8646,7 +8631,11 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     QStringList problems;
     UnattendedScope unattended( m_unattendedProblems, &problems );
 
-    if( !receiptLoaded )
+    /* Both paths read the receipt as authored, with Look Assist off: the GUI runs Look Assist
+     * asynchronously after the first settled frame, which is not a receipt-to-pixels question. */
+    ReceiptSettings guiReceipt;
+    QString receiptError;
+    if( !ReceiptLoader::loadFromFile( receiptPath, &guiReceipt, &receiptError ) )
     {
         err << "[PARITY] ERROR: failed to load receipt: " << receiptPath << " " << receiptError << "\n";
         return 5;
@@ -8779,14 +8768,15 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     report.insert( QStringLiteral("gradeFingerprintsMatch"), guiGrade == headlessGrade );
     report.insert( QStringLiteral("headlessUnsupported"), grade.unsupported.join( QLatin1Char(',') ) );
     report.insert( QStringLiteral("pass"), pass );
-    /* sol A7: the report is the evidence, so a run whose report cannot be written is not a pass. QSaveFile
-     * replaces the file only after the whole report is on disk, so no stale or partial report survives. */
+    /* sol A7: the report is the evidence, so a run whose report cannot be written is not a pass. r24: it is created as a
+     * new file only (a file that appeared at --output since the check above is left as it is), and a short write leaves
+     * no partial report. */
     {
-        QSaveFile out( reportPath );
         const QByteArray json = QJsonDocument( report ).toJson( QJsonDocument::Indented );
-        if( !out.open( QIODevice::WriteOnly ) || out.write( json ) != json.size() || !out.commit() )
+        QString writeError;
+        if( !receipt_parity::writeNewReport( reportPath, json, &writeError ) )
         {
-            QTextStream( stdout ) << "[PARITY] ERROR cannot write report " << reportPath << ": " << out.errorString()
+            QTextStream( stdout ) << "[PARITY] ERROR cannot write report " << reportPath << ": " << writeError
                                   << " (result was " << ( pass ? "PASS" : "FAIL" ) << ")\n";
             return 3;
         }

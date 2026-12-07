@@ -1258,7 +1258,10 @@ never takes the window down.
 - **Rendered video** presets (ProRes, H.264) stay greyed out until the
   receipt parity check (`MLVApp --receipt-parity`) has passed on a real
   machine. Until then, use **File → Export** for rendered video. The
-  modal Export dialog works as before.
+  modal Export dialog works as before. The parity check writes its JSON
+  report (`--output`) only as a new file: if anything already exists at
+  that path, the check is refused (exit 2) before it reads anything, and
+  the existing file is left as it is.
 
 ### CLI flags
 

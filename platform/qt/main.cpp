@@ -1317,7 +1317,8 @@ static int runReceiptParity(QApplication &app)
     const QCommandLineOption frameOpt(QStringLiteral("frame"), QStringLiteral("0-based frame index (default 0)."),
                                       QStringLiteral("index"), QStringLiteral("0"));
     const QCommandLineOption outputOpt(QStringList() << QStringLiteral("o") << QStringLiteral("output"),
-                                       QStringLiteral("JSON report path."), QStringLiteral("path"));
+                                       QStringLiteral("JSON report path, created as a new file (an existing file is refused, never replaced)."),
+                                       QStringLiteral("path"));
     parser.addOption(inputOpt);
     parser.addOption(receiptOpt);
     parser.addOption(frameOpt);
@@ -1328,10 +1329,12 @@ static int runReceiptParity(QApplication &app)
         QTextStream(stderr) << "[PARITY] ERROR: --input, --receipt and --output are required.\n";
         return 2;
     }
-    /* r17 (sol S1): the run removes an earlier report at --output first, so --output must not be one of its inputs */
-    if( receipt_parity::outputNamesAnInput(parser.value(outputOpt), parser.value(inputOpt), parser.value(receiptOpt)) )
+    /* r24 (hub ruling 2026-12-07 item 1): a file already at --output is never removed or replaced; it is refused before
+     * the window is built (runReceiptParity checks again before it reads anything) */
+    if( receipt_parity::outputPathTaken(parser.value(outputOpt)) )
     {
-        QTextStream(stderr) << "[PARITY] ERROR: --output is the --input clip or the --receipt; name a new report file.\n";
+        QTextStream(stderr) << "[PARITY] ERROR: --output already exists; name a new report file: "
+                            << parser.value(outputOpt) << "\n";
         return 2;
     }
 

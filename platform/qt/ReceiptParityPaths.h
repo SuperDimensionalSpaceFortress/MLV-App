@@ -1,167 +1,66 @@
 #ifndef RECEIPTPARITYPATHS_H
 #define RECEIPTPARITYPATHS_H
 
-/* INAPP-BATCH-SPLIT-C-GUI-1 r17 (sol S1): --receipt-parity removes its --output report before the run, so an --output
- * that names the --input clip or the --receipt would delete the run's own input. Both callers (main.cpp's wrapper and
- * MainWindow::runReceiptParity) refuse that with exit 2 before anything is removed.
+/* INAPP-BATCH-SPLIT-C-GUI-1 r24 (hub ruling 2026-12-07 item 1; fable B1, sol 1 and 3 on ba4fda72): --receipt-parity
+ * never removes or replaces a file that is already at --output. Both callers (main.cpp's wrapper and
+ * MainWindow::runReceiptParity) refuse an --output at which anything exists with exit 2 before anything is read, and the
+ * report is created only as a new file. Any spelling of an input (another case, a trailing dot, an 8.3 name, a link, a
+ * share or subst drive) names an existing file, so it is refused by construction, with no path-string comparison; and a
+ * new report path is never refused for how it is spelled.
  *
- * r20 (sol S1 on 2b528111): the reader also opens the input's continuation parts, so those are inputs as well. Their
- * names come from mlv_chunk_file_name (src/mlv/mlv_chunk_names.h), every name the reader could probe, whether that
- * part exists or not.
- *
- * r22 (sol A1, A3 on da98518c): an input also counts under the name the C reader really opens for it (readerOpenedNames),
- * and the files the receipt names (dark frame clip, LUT) are inputs as well.
- *
- * Two paths are one file when their canonical paths match (links resolved; only for a path that exists), else when
- * their cleaned absolute paths match. On Windows the comparison ignores case, as the file system does. */
-
-#include "../../src/mlv/mlv_chunk_names.h"
+ * Limit: a file created at --output between the check and the write is not replaced either; the write then fails
+ * (exit 3), because the report is opened with NewOnly. */
 
 #include <QByteArray>
-#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QString>
-#include <QStringList>
+
+#include <sys/types.h>
+#include <sys/stat.h>
 
 namespace receipt_parity {
 
-inline QString pathIdentity( const QString &path )
-{
-    if( path.isEmpty() ) return QString();
-    const QFileInfo info( path );
-    QString identity = info.exists() ? info.canonicalFilePath() : QString();
-    if( identity.isEmpty() ) identity = QDir::cleanPath( info.absoluteFilePath() );
-#ifdef Q_OS_WIN
-    identity = identity.toCaseFolded();
-#endif
-    return identity;
-}
-
-/* r22 (sol A1 on da98518c): the bytes every caller hands the C reader for `path` (initMlvObjectWithClip in
- * MainWindow.cpp and BatchRunner.cpp, the dark frame in ReceiptApplier.cpp, the LUT in ReceiptGradeApplier.cpp), and the
- * name of the file the reader's narrow fopen opens for those bytes. On Unix both are UTF-8, so the name is `path`. On
- * Windows the callers hand over toLatin1() and fopen reads the bytes in the ANSI code page: under a code page other than
- * Latin-1 the reader opens another name than `path`. */
-inline QByteArray readerBytes( const QString &path )
-{
-#ifdef Q_OS_UNIX
-    return path.toUtf8();
-#else
-    return path.toLatin1();
-#endif
-}
-
-inline QString readerName( const QByteArray &bytes )
-{
-#ifdef Q_OS_UNIX
-    return QString::fromUtf8( bytes );
-#else
-    return QString::fromLocal8Bit( bytes );
-#endif
-}
-
-/* The names a file the C reader reads goes by: `path` as given and the name the reader opens for it. Both count. */
-inline QStringList readerOpenedNames( const QString &path )
-{
-    QStringList names;
-    if( path.isEmpty() ) return names;
-    names << path << readerName( readerBytes( path ) );
-    names.removeDuplicates();
-    return names;
-}
-
-/* Every continuation part name the reader can derive from `input`. The rule works on the path's bytes (readerBytes),
- * and it depends on how the path is spelled (a '.' in a directory name ends it), so it is applied to the input as given,
- * to the name the reader opens for it, and to the cleaned absolute and canonical paths of both: whichever spelling
- * reaches the reader, its parts are in the list. On Windows each spelling is also taken in the ANSI code page, and each
- * part is named both ways back (Latin-1, and the code page fopen reads it in). */
-inline QStringList continuationPartNames( const QString &input )
-{
-    QStringList names;
-    if( input.isEmpty() ) return names;
-    QStringList spellings;
-    for( const QString &name : readerOpenedNames( input ) )
-    {
-        const QFileInfo info( name );
-        spellings << name << QDir::cleanPath( info.absoluteFilePath() );
-        if( info.exists() ) spellings << info.canonicalFilePath();
-    }
-    spellings.removeDuplicates();
-    QList<QByteArray> bases;
-    bases << readerBytes( input );
-    for( const QString &spelling : spellings )
-    {
-        if( spelling.isEmpty() ) continue;
-        QList<QByteArray> encoded;
-        encoded << readerBytes( spelling );
-#ifndef Q_OS_UNIX
-        encoded << spelling.toLocal8Bit();
-#endif
-        for( const QByteArray &base : encoded )
-            if( !bases.contains( base ) ) bases << base;
-    }
-    for( const QByteArray &base : bases )
-    {
-        QByteArray name( base.size() + 1, '\0' );
-        for( int seq = 0; seq < MLV_CHUNK_SEQ_COUNT; ++seq )
-        {
-            if( !mlv_chunk_file_name( base.constData(), seq, name.data(), (size_t)name.size() ) ) break;
-#ifdef Q_OS_UNIX
-            names << QString::fromUtf8( name.constData() );
-#else
-            names << QString::fromLatin1( name.constData() ) << readerName( QByteArray( name.constData() ) );
-#endif
-        }
-    }
-    names.removeDuplicates();
-    return names;
-}
-
-/* true when `output` is the same file as `receipt`, or as `input` or one of the `receiptFiles` (r22, sol A3 on da98518c:
- * the dark frame clip and the LUT the receipt names, which the run reads too) under any name the reader opens for it,
- * or one of their continuation parts. */
-inline bool outputNamesAnInput( const QString &output, const QString &input, const QString &receipt,
-                                const QStringList &receiptFiles )
-{
-    const QString out = pathIdentity( output );
-    if( out.isEmpty() ) return false;
-    if( out == pathIdentity( receipt ) ) return true;
-    const QStringList readFiles = QStringList() << input << receiptFiles;
-    for( const QString &file : readFiles )
-    {
-        if( file.isEmpty() ) continue;
-        for( const QString &name : readerOpenedNames( file ) )
-            if( out == pathIdentity( name ) ) return true;
-        for( const QString &part : continuationPartNames( file ) )
-            if( out == pathIdentity( part ) ) return true;
-    }
-    return false;
-}
-
-/* the same, for a caller that has not read the receipt (main.cpp's early check; runReceiptParity checks again with the
- * receipt's files before it removes anything) */
-inline bool outputNamesAnInput( const QString &output, const QString &input, const QString &receipt )
-{
-    return outputNamesAnInput( output, input, receipt, QStringList() );
-}
-
-/* r24 RED seam (fable B1, sol 1 and 3 on ba4fda72): the r22 behaviour, named the way the r24 tests call it. r22 has no
- * rule about a file that already exists at --output: runReceiptParity removes it, and QSaveFile replaces whatever is at
- * the path when the report is written. The fix is the next commit. */
+/* true when anything is at `output`: a file, a directory, or a link (also one whose target is missing). The C runtime's
+ * stat is asked as well, so a spelling the operating system resolves to an existing file (Windows strips a trailing dot
+ * or space) counts as taken. */
 inline bool outputPathTaken( const QString &output )
 {
-    Q_UNUSED( output );
-    return false;
+    if( output.isEmpty() ) return false;
+    const QFileInfo info( output );
+    if( info.exists() || info.isSymLink() ) return true;
+#ifdef Q_OS_WIN
+    struct _stat64 st;
+    return _wstat64( reinterpret_cast<const wchar_t *>( output.utf16() ), &st ) == 0;
+#else
+    struct stat st;
+    return ::lstat( QFile::encodeName( output ).constData(), &st ) == 0;
+#endif
 }
 
+/* Creates `path` as a new file holding `bytes`. Fails, leaving whatever is there untouched, when anything already exists
+ * at `path` (NewOnly: the create itself refuses an existing file, and does not follow a link). A short write removes
+ * only the file this call created. */
 inline bool writeNewReport( const QString &path, const QByteArray &bytes, QString *error )
 {
-    QFile::remove( path );
     QFile out( path );
-    if( !out.open( QIODevice::WriteOnly ) || out.write( bytes ) != bytes.size() )
+    if( !out.open( QIODevice::WriteOnly | QIODevice::NewOnly ) )
     {
         if( error ) *error = out.errorString();
+        return false;
+    }
+    if( out.write( bytes ) != bytes.size() || !out.flush() )
+    {
+        if( error ) *error = out.errorString();
+        out.close();
+        out.remove();
+        return false;
+    }
+    out.close();
+    if( out.error() != QFileDevice::NoError )
+    {
+        if( error ) *error = out.errorString();
+        out.remove();
         return false;
     }
     return true;

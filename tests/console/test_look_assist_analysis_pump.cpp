@@ -6,7 +6,6 @@
 
 #include "../../platform/qt/LookAssistAnalysisPump.h"
 #include "../../platform/qt/ReceiptParityPaths.h"
-#include "../../src/mlv/mlv_chunk_names.h"
 
 #include <QTemporaryDir>
 
@@ -737,281 +736,6 @@ TEST(BatchWorkerPoolWiring, AQt5BuildNamesNoQt6OnlyProcessApi)
     ASSERT_TRUE( pool.contains( QStringLiteral( "QOverload<int, QProcess::ExitStatus>::of( &QProcess::finished )" ) ) );
 }
 
-// INAPP-BATCH-SPLIT-C-GUI-1 r15 (adversary c169d8ed A9): a parity run that fails, or ends early, leaves no earlier report
-// at the requested path. An earlier report is removed before the first return of runReceiptParity, and a report that
-// cannot be removed ends the run with exit 3 before anything else happens.
-TEST(ReceiptParityWiring, AnEarlierReportIsGoneBeforeTheRunCanEnd)
-{
-    const QString body = functionBody( mainWindowSource(), QStringLiteral( "int MainWindow::runReceiptParity(" ) );
-    ASSERT_TRUE( !body.isEmpty() );
-    const int removal = body.indexOf( QStringLiteral( "QFile::remove( reportPath )" ) );
-    ASSERT_TRUE( removal >= 0 );
-    /* r17 (sol S1): the one return before the removal is the exit 2 refusal of an --output that is an input
-     * (AnOutputThatIsAnInputIsRefusedBeforeAnyRemoval pins it); the first return after it must be the guard's. */
-    const int firstReturn = body.indexOf( QStringLiteral( "return " ), removal );
-    ASSERT_TRUE( firstReturn > removal );
-    const QString guard = body.mid( removal, firstReturn - removal + 12 );
-    ASSERT_TRUE( guard.contains( QStringLiteral( "QFileInfo::exists( reportPath )" ) ) );
-    ASSERT_TRUE( guard.contains( QStringLiteral( "return 3;" ) ) );
-}
-
-// INAPP-BATCH-SPLIT-C-GUI-1 r17 (sol S1): an --output that is the --input clip or the --receipt is refused with exit 2 before
-// the report removal, in main.cpp's wrapper and in MainWindow::runReceiptParity, so the run never deletes its own input.
-// The only return before the removal is that refusal.
-TEST(ReceiptParityWiring, AnOutputThatIsAnInputIsRefusedBeforeAnyRemoval)
-{
-    const QString body = functionBody( mainWindowSource(), QStringLiteral( "int MainWindow::runReceiptParity(" ) );
-    ASSERT_TRUE( !body.isEmpty() );
-    /* r22 (sol A3 on da98518c): the check also takes the files the receipt names */
-    const int check = body.indexOf( QStringLiteral( "receipt_parity::outputNamesAnInput( reportPath, clipPath, receiptPath, receiptFiles )" ) );
-    const int removal = body.indexOf( QStringLiteral( "QFile::remove( reportPath )" ) );
-    ASSERT_TRUE( check >= 0 && removal > check );
-    const QString before = body.left( removal );
-    ASSERT_EQ( 1, static_cast<int>( before.count( QStringLiteral( "return " ) ) ) );
-    ASSERT_TRUE( before.indexOf( QStringLiteral( "return 2;" ) ) > check );
-
-    const QString path = repo_file_path( QStringLiteral( "platform/qt/main.cpp" ) );
-    QFile file( path );
-    ASSERT_TRUE( !path.isEmpty() && file.open( QIODevice::ReadOnly | QIODevice::Text ) );
-    const QString wrapper = functionBody( QTextStream( &file ).readAll(), QStringLiteral( "static int runReceiptParity(QApplication &app)" ) );
-    ASSERT_TRUE( !wrapper.isEmpty() );
-    const int wrapperCheck = wrapper.indexOf( QStringLiteral( "receipt_parity::outputNamesAnInput(" ) );
-    ASSERT_TRUE( wrapperCheck >= 0 );
-    ASSERT_TRUE( wrapperCheck < wrapper.indexOf( QStringLiteral( "MainWindow window(" ) ) );
-    ASSERT_TRUE( wrapper.indexOf( QStringLiteral( "return 2;" ), wrapperCheck ) > wrapperCheck );
-}
-
-// INAPP-BATCH-SPLIT-C-GUI-1 r17 (sol S1): the helper both callers use. One file named several ways is one file: the same
-// path, a path through "." and "..", a relative path, and (Windows) another case; a link resolves to its target. Another
-// file, an empty output and a missing output beside the inputs are not.
-TEST(ReceiptParityPaths, AnOutputNamingTheClipOrTheReceiptIsAnInput)
-{
-    QTemporaryDir dir;
-    ASSERT_TRUE( dir.isValid() );
-    const QString clip = QDir( dir.path() ).filePath( QStringLiteral( "clip.bin" ) );
-    const QString receipt = QDir( dir.path() ).filePath( QStringLiteral( "look.marxml" ) );
-    for( const QString &p : { clip, receipt } )
-    {
-        QFile f( p );
-        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
-        f.write( "x" );
-    }
-    using receipt_parity::outputNamesAnInput;
-    ASSERT_TRUE( outputNamesAnInput( clip, clip, receipt ) );
-    ASSERT_TRUE( outputNamesAnInput( receipt, clip, receipt ) );
-    ASSERT_TRUE( outputNamesAnInput( dir.path() + QStringLiteral( "/sub/../look.marxml" ), clip, receipt ) );
-    ASSERT_TRUE( outputNamesAnInput( dir.path() + QStringLiteral( "/./clip.bin" ), clip, receipt ) );
-    ASSERT_TRUE( outputNamesAnInput( QDir::toNativeSeparators( receipt ), clip, receipt ) );
-    ASSERT_TRUE( outputNamesAnInput( QDir::current().relativeFilePath( receipt ), clip, receipt ) );
-#ifdef Q_OS_WIN
-    ASSERT_TRUE( outputNamesAnInput( receipt.toUpper(), clip, receipt ) );
-#endif
-#ifndef Q_OS_WIN
-    const QString link = QDir( dir.path() ).filePath( QStringLiteral( "report-link.json" ) );
-    ASSERT_TRUE( QFile::link( receipt, link ) );
-    ASSERT_TRUE( outputNamesAnInput( link, clip, receipt ) );
-#endif
-    ASSERT_TRUE( !outputNamesAnInput( QDir( dir.path() ).filePath( QStringLiteral( "report.json" ) ), clip, receipt ) );
-    ASSERT_TRUE( !outputNamesAnInput( QString(), clip, receipt ) );
-    ASSERT_TRUE( !outputNamesAnInput( QDir( dir.path() ).filePath( QStringLiteral( "clip.bin.json" ) ), clip, receipt ) );
-}
-
-// INAPP-BATCH-SPLIT-C-GUI-1 r19 (sol S1 on 2b528111): the continuation parts of a spanned input are inputs too. The reader
-// (load_all_chunks in src/mlv/video_mlv.c) opens the parts named by replacing the last two characters of the input path
-// with 00, 01, ... 98, for an input with the MLV extension and for an input path with no '.' at all. This test uses the
-// second shape, so no fixture name here carries a clip extension. A part that exists, the missing next part and the last
-// part the reader probes are inputs however the output spells them; seq 99, a sidecar beside a part, another input's part
-// and the part-shaped name of an input with another extension are not.
-TEST(ReceiptParityPaths, AnOutputNamingAContinuationPartOfASpannedInputIsAnInput)
-{
-    QTemporaryDir dir;
-    ASSERT_TRUE( dir.isValid() );
-    // the reader gives continuation parts to a path with no '.' only when no '.' is anywhere in it
-    ASSERT_TRUE( !dir.path().contains( QLatin1Char( '.' ) ) );
-    const QDir d( dir.path() );
-    const QString input = d.filePath( QStringLiteral( "take_xx" ) );
-    const QString receipt = d.filePath( QStringLiteral( "look.marxml" ) );
-    const QString part0 = d.filePath( QStringLiteral( "take_00" ) );
-    const QString part1 = d.filePath( QStringLiteral( "take_01" ) );
-    for( const QString &p : { input, receipt, part0, part1, d.filePath( QStringLiteral( "other_xx" ) ),
-                              d.filePath( QStringLiteral( "other_00" ) ), d.filePath( QStringLiteral( "shot.bin" ) ) } )
-    {
-        QFile f( p );
-        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
-        f.write( "x" );
-    }
-    using receipt_parity::outputNamesAnInput;
-    ASSERT_TRUE( outputNamesAnInput( part0, input, receipt ) );
-    ASSERT_TRUE( outputNamesAnInput( part1, input, receipt ) );
-    ASSERT_TRUE( outputNamesAnInput( d.filePath( QStringLiteral( "take_02" ) ), input, receipt ) );  // the missing next part
-    ASSERT_TRUE( outputNamesAnInput( d.filePath( QStringLiteral( "take_98" ) ), input, receipt ) );  // the last part probed
-    ASSERT_TRUE( outputNamesAnInput( dir.path() + QStringLiteral( "/sub/../take_00" ), input, receipt ) );
-    ASSERT_TRUE( outputNamesAnInput( QDir::toNativeSeparators( part1 ), input, receipt ) );
-    ASSERT_TRUE( outputNamesAnInput( part0, QDir::toNativeSeparators( input ), receipt ) );
-    ASSERT_TRUE( outputNamesAnInput( QDir::current().relativeFilePath( part0 ), input, receipt ) );
-    {
-        // a relative input and a relative output, both resolved against the working directory
-        const QString previous = QDir::currentPath();
-        ASSERT_TRUE( QDir::setCurrent( dir.path() ) );
-        const bool relativeInput = outputNamesAnInput( part0, QStringLiteral( "take_xx" ), receipt );
-        const bool relativeOutput = outputNamesAnInput( QStringLiteral( "take_01" ), input, receipt );
-        const bool relativeBoth = outputNamesAnInput( QStringLiteral( "take_02" ), QStringLiteral( "take_xx" ), receipt );
-        ASSERT_TRUE( QDir::setCurrent( previous ) );
-        ASSERT_TRUE( relativeInput );
-        ASSERT_TRUE( relativeOutput );
-        ASSERT_TRUE( relativeBoth );
-    }
-#ifdef Q_OS_WIN
-    ASSERT_TRUE( outputNamesAnInput( part0.toUpper(), input, receipt ) );
-#endif
-#ifndef Q_OS_WIN
-    const QString link = d.filePath( QStringLiteral( "report-link.json" ) );
-    ASSERT_TRUE( QFile::link( part0, link ) );
-    ASSERT_TRUE( outputNamesAnInput( link, input, receipt ) );
-#endif
-    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "take_99" ) ), input, receipt ) );  // past the last probed
-    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "take_00.json" ) ), input, receipt ) );
-    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "other_00" ) ), input, receipt ) );
-    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "report.json" ) ), input, receipt ) );
-    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "shot.b00" ) ), d.filePath( QStringLiteral( "shot.bin" ) ), receipt ) );
-}
-
-// INAPP-BATCH-SPLIT-C-GUI-1 r22 (sol A1 on da98518c): the names the C reader really opens are inputs. Every caller hands the
-// reader the path's bytes (UTF-8 on Unix, toLatin1 elsewhere) and the reader opens them with the narrow fopen, which on
-// Windows reads them in the ANSI code page: under a code page other than Latin-1 that is another file name than the one
-// the caller holds. The oracle is that fopen itself. For every byte 0x80..0xFF the test creates the input, its part 00
-// and its part 98 with fopen on the bytes a caller would hand over, reads back the names the file system gave them, and
-// each of those names, as an output, must be an input: for the clip, and for a file the receipt names (sol A3, the dark
-// frame clip). A byte the C library cannot open is skipped and counted; at least one byte must be checked.
-TEST(ReceiptParityPaths, EveryNameTheReaderOpensIsAnInputForEveryHighByte)
-{
-    QTemporaryDir dir;
-    ASSERT_TRUE( dir.isValid() );
-    // the reader gives continuation parts to a path with no '.' only when no '.' is anywhere in it
-    ASSERT_TRUE( !dir.path().contains( QLatin1Char( '.' ) ) );
-    const QDir d( dir.path() );
-    const QString receipt = d.filePath( QStringLiteral( "look.marxml" ) );
-    const QString otherClip = d.filePath( QStringLiteral( "clip_xx" ) );
-    using receipt_parity::outputNamesAnInput;
-    int checked = 0;
-    int skipped = 0;
-    for( int b = 0x80; b <= 0xFF; ++b )
-    {
-        // U+0080..U+00FF: toLatin1 turns this character into the byte b
-        const QString input = d.filePath( QStringLiteral( "t" ) + QString( QChar( char16_t( b ) ) ) + QStringLiteral( "_xx" ) );
-#ifdef Q_OS_UNIX
-        const QByteArray inputBytes = input.toUtf8();
-#else
-        const QByteArray inputBytes = input.toLatin1();
-#endif
-        bool created = true;
-        for( const char *suffix : { "xx", "00", "98" } )
-        {
-            QByteArray bytes = inputBytes;
-            bytes.replace( bytes.size() - 2, 2, suffix );
-            FILE *f = std::fopen( bytes.constData(), "wb" );
-            if( !f )
-            {
-                created = false;
-                break;
-            }
-            std::fclose( f );
-        }
-        const QStringList entries = d.entryList( QDir::Files | QDir::NoDotAndDotDot, QDir::Name );
-        if( !created )
-        {
-            for( const QString &entry : entries ) ASSERT_TRUE( QFile::remove( d.filePath( entry ) ) );
-            ++skipped;
-            continue;
-        }
-        ASSERT_EQ( 3, static_cast<int>( entries.size() ) );
-        QString opened[3];
-        for( const QString &entry : entries )
-        {
-            if( entry.endsWith( QStringLiteral( "_xx" ) ) ) opened[0] = d.filePath( entry );
-            else if( entry.endsWith( QStringLiteral( "_00" ) ) ) opened[1] = d.filePath( entry );
-            else if( entry.endsWith( QStringLiteral( "_98" ) ) ) opened[2] = d.filePath( entry );
-        }
-        if( opened[0].isEmpty() || opened[1].isEmpty() || opened[2].isEmpty() )
-        {
-            // a double-byte code page reads the byte and the '_' after it as one character: no suffix to find the files by
-            for( const QString &entry : entries ) ASSERT_TRUE( QFile::remove( d.filePath( entry ) ) );
-            ++skipped;
-            continue;
-        }
-        for( const QString &name : opened )
-        {
-            if( !outputNamesAnInput( name, input, receipt ) )
-                std::fprintf( stderr, "[ReceiptParityPaths] byte 0x%02X: the reader opens a name the guard misses\n", b );
-            ASSERT_TRUE( outputNamesAnInput( name, input, receipt ) );
-            ASSERT_TRUE( outputNamesAnInput( name, otherClip, receipt, QStringList() << input ) );
-        }
-        for( const QString &entry : entries ) ASSERT_TRUE( QFile::remove( d.filePath( entry ) ) );
-        ++checked;
-    }
-    std::fprintf( stderr, "[ReceiptParityPaths] high bytes checked=%d skipped=%d\n", checked, skipped );
-    ASSERT_TRUE( checked > 0 );
-    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "report_00" ) ), d.filePath( QStringLiteral( "t_xx" ) ), receipt ) );
-}
-
-// INAPP-BATCH-SPLIT-C-GUI-1 r22 (sol A3 on da98518c): the files a receipt names (the dark frame clip, the LUT) are read by
-// the same run, so an output naming one of them, or a continuation part of the dark frame clip, is an input too. The
-// three-argument form, which knows no receipt files, does not know them.
-TEST(ReceiptParityPaths, AnOutputNamingAFileTheReceiptNamesIsAnInput)
-{
-    QTemporaryDir dir;
-    ASSERT_TRUE( dir.isValid() );
-    ASSERT_TRUE( !dir.path().contains( QLatin1Char( '.' ) ) );
-    const QDir d( dir.path() );
-    const QString input = d.filePath( QStringLiteral( "take_xx" ) );
-    const QString receipt = d.filePath( QStringLiteral( "look.marxml" ) );
-    const QString dark = d.filePath( QStringLiteral( "dark_xx" ) );
-    const QString lut = d.filePath( QStringLiteral( "look.cube" ) );
-    for( const QString &p : { input, receipt, dark, lut, d.filePath( QStringLiteral( "dark_00" ) ) } )
-    {
-        QFile f( p );
-        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
-        f.write( "x" );
-    }
-    const QStringList files = QStringList() << dark << lut;
-    using receipt_parity::outputNamesAnInput;
-    ASSERT_TRUE( outputNamesAnInput( dark, input, receipt, files ) );
-    ASSERT_TRUE( outputNamesAnInput( lut, input, receipt, files ) );
-    ASSERT_TRUE( outputNamesAnInput( d.filePath( QStringLiteral( "dark_00" ) ), input, receipt, files ) );
-    ASSERT_TRUE( outputNamesAnInput( d.filePath( QStringLiteral( "dark_98" ) ), input, receipt, files ) );
-    ASSERT_TRUE( outputNamesAnInput( dir.path() + QStringLiteral( "/sub/../look.cube" ), input, receipt, files ) );
-    ASSERT_TRUE( outputNamesAnInput( QDir::toNativeSeparators( dark ), input, receipt, files ) );
-#ifdef Q_OS_WIN
-    ASSERT_TRUE( outputNamesAnInput( lut.toUpper(), input, receipt, files ) );
-#endif
-    // the clip, its parts and the receipt stay inputs when receipt files are given
-    ASSERT_TRUE( outputNamesAnInput( input, input, receipt, files ) );
-    ASSERT_TRUE( outputNamesAnInput( d.filePath( QStringLiteral( "take_00" ) ), input, receipt, files ) );
-    ASSERT_TRUE( outputNamesAnInput( receipt, input, receipt, files ) );
-    // a LUT name has no continuation parts; another file, and empty receipt file names, are no inputs
-    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "look.cu00" ) ), input, receipt, files ) );
-    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "report.json" ) ), input, receipt, files ) );
-    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "report.json" ) ), input, receipt, QStringList() << QString() << QString() ) );
-    ASSERT_TRUE( !outputNamesAnInput( dark, input, receipt ) );
-}
-
-// INAPP-BATCH-SPLIT-C-GUI-1 r22 (sol A3 on da98518c): runReceiptParity reads the receipt before the report removal and hands
-// the files it names (darkFrameFileName, lutName) to the guard. A receipt that does not load still ends the run with exit
-// 5, after the removal, so no earlier report survives a failed run (r15 A9).
-TEST(ReceiptParityWiring, TheFilesTheReceiptNamesAreCheckedBeforeAnyRemoval)
-{
-    const QString body = functionBody( mainWindowSource(), QStringLiteral( "int MainWindow::runReceiptParity(" ) );
-    ASSERT_TRUE( !body.isEmpty() );
-    const int load = body.indexOf( QStringLiteral( "ReceiptLoader::loadFromFile( receiptPath, &guiReceipt, &receiptError )" ) );
-    const int dark = body.indexOf( QStringLiteral( "guiReceipt.darkFrameFileName()" ) );
-    const int lut = body.indexOf( QStringLiteral( "guiReceipt.lutName()" ) );
-    const int check = body.indexOf( QStringLiteral( "receipt_parity::outputNamesAnInput( reportPath, clipPath, receiptPath, receiptFiles )" ) );
-    const int removal = body.indexOf( QStringLiteral( "QFile::remove( reportPath )" ) );
-    ASSERT_TRUE( load >= 0 && dark > load && lut > load );
-    ASSERT_TRUE( check > dark && check > lut && removal > check );
-    ASSERT_TRUE( body.indexOf( QStringLiteral( "return 5;" ) ) > removal );
-}
-
 namespace
 {
 
@@ -1077,6 +801,53 @@ TEST(ReceiptParityOutput, AnExistingOutputIsTakenUnderEveryAlias)
 #endif
     ASSERT_TRUE( !outputPathTaken( d.filePath( QStringLiteral( "report.json" ) ) ) );
     ASSERT_TRUE( !outputPathTaken( QString() ) );
+}
+
+// r24 (property over generated names; the r22 high-byte oracle, kept for the new rule): every caller hands the C reader the
+// path's bytes (UTF-8 on Unix, toLatin1 elsewhere) and the reader's narrow fopen opens them, on Windows in the ANSI code
+// page, so it can open another name than the one the caller holds. For every byte 0x80..0xFF the test creates a file
+// through that fopen, reads back the name the file system gave it, and that name, as an output, must be taken and must
+// not be written over. A byte the C library cannot open is skipped and counted; at least one byte must be checked.
+TEST(ReceiptParityOutput, EveryNameTheReaderOpensIsTakenForEveryHighByte)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QDir d( dir.path() );
+    using receipt_parity::outputPathTaken;
+    using receipt_parity::writeNewReport;
+    int checked = 0;
+    int skipped = 0;
+    for( int b = 0x80; b <= 0xFF; ++b )
+    {
+        // U+0080..U+00FF: toLatin1 turns this character into the byte b
+        const QString input = d.filePath( QStringLiteral( "t" ) + QString( QChar( char16_t( b ) ) ) + QStringLiteral( "_xx" ) );
+#ifdef Q_OS_UNIX
+        const QByteArray inputBytes = input.toUtf8();
+#else
+        const QByteArray inputBytes = input.toLatin1();
+#endif
+        FILE *f = std::fopen( inputBytes.constData(), "wb" );
+        if( !f )
+        {
+            ++skipped;
+            continue;
+        }
+        std::fputs( "clip", f );
+        std::fclose( f );
+        const QStringList entries = d.entryList( QDir::Files | QDir::NoDotAndDotDot, QDir::Name );
+        ASSERT_EQ( 1, static_cast<int>( entries.size() ) );
+        const QString opened = d.filePath( entries.first() );
+        if( !outputPathTaken( opened ) )
+            std::fprintf( stderr, "[ReceiptParityOutput] byte 0x%02X: the reader's file is not taken\n", b );
+        ASSERT_TRUE( outputPathTaken( opened ) );
+        QString error;
+        ASSERT_TRUE( !writeNewReport( opened, QByteArray( "report" ), &error ) );
+        ASSERT_EQ( std::string( "clip" ), fileBytes( opened ) );
+        ASSERT_TRUE( QFile::remove( opened ) );
+        ++checked;
+    }
+    std::fprintf( stderr, "[ReceiptParityOutput] high bytes checked=%d skipped=%d\n", checked, skipped );
+    ASSERT_TRUE( checked > 0 );
 }
 
 // r24: the report is only ever created as a new file. A second report at the same path, the clip under its own name or a
@@ -1197,166 +968,6 @@ TEST(ReceiptParityWiring, AnExistingOutputIsRefusedBeforeAnyReadOrWrite)
     const int wrapperRefusal = wrapper.indexOf( QStringLiteral( "return 2;" ), wrapperTaken );
     ASSERT_TRUE( wrapperRefusal > wrapperTaken && wrapperRefusal < window );
     ASSERT_TRUE( wrapper.contains( QStringLiteral( "an existing file is refused" ) ) );
-}
-
-namespace
-{
-
-// The part names load_all_chunks tries for `base_filename`, in order: its code at src/mlv/video_mlv.c:3324-3357,
-// transcribed statement by statement with the fopen probes taken out (so every name the loop could reach is listed).
-// strcasecmp is spelled qstricmp, which is the same compare and builds with every kit. A base shorter than two bytes is
-// listed as having no parts: the reader's strcpy would write before the buffer there, which the helper refuses.
-std::vector<std::string> readerRuleChunkNames( const char *base_filename )
-{
-    std::vector<std::string> names;
-    if( strlen( base_filename ) < 2 ) return names;
-    int seq_number = 0;
-    int max_name_len = (int)strlen( base_filename ) + 16;
-    std::vector<char> buffer( (size_t)max_name_len, '\0' );
-    char *filename = buffer.data();
-    strncpy( filename, base_filename, max_name_len - 1 );
-    char *dot = strrchr( filename, '.' );
-    if( dot )
-    {
-        dot++;
-        if( qstricmp( dot, "mlv" ) )
-        {
-            seq_number = 100;
-        }
-    }
-    while( seq_number < 99 )
-    {
-        char seq_name[8];
-        sprintf( seq_name, "%02d", seq_number );
-        seq_number++;
-        strcpy( &filename[strlen( filename ) - 2], seq_name );
-        names.push_back( std::string( filename ) );
-    }
-    return names;
-}
-
-// Row by row: mlv_chunk_file_name( base, seq ) names exactly the reader's seq-th name, for every seq the reader tries,
-// and nothing for a seq it never tries (-1, 99, 100) or when the reader tries none.
-void expectHelperMatchesReaderRule( const std::string &base )
-{
-    const std::vector<std::string> expected = readerRuleChunkNames( base.c_str() );
-    std::vector<char> out( base.size() + 1, '\x7f' );
-    for( int seq = -1; seq <= MLV_CHUNK_SEQ_COUNT + 1; ++seq )
-    {
-        const bool named = mlv_chunk_file_name( base.c_str(), seq, out.data(), out.size() ) != 0;
-        const bool readerTries = seq >= 0 && (size_t)seq < expected.size();
-        if( named != readerTries )
-            ::minitest::fail( __FILE__, __LINE__, "helper names a part exactly when the reader tries it",
-                              "base='" + base + "' seq=" + std::to_string( seq ) );
-        ASSERT_EQ( readerTries, named );
-        if( named && readerTries ) ASSERT_EQ( expected[(size_t)seq], std::string( out.data() ) );
-    }
-    // the buffer must hold the name and its zero: one byte less is refused and writes nothing
-    if( !expected.empty() )
-    {
-        std::vector<char> small( base.size(), '\x7f' );
-        ASSERT_TRUE( !mlv_chunk_file_name( base.c_str(), 0, small.data(), small.size() ) );
-        ASSERT_TRUE( std::all_of( small.begin(), small.end(), []( char c ) { return c == '\x7f'; } ) );
-    }
-}
-
-} // namespace
-
-// INAPP-BATCH-SPLIT-C-GUI-1 r20: src/mlv/mlv_chunk_names.h states load_all_chunks's part-name rule a second time (the
-// reader is not changed this round; INAPP-BATCH-CHUNK-NAME-DEDUP-1 makes it call the helper). The two statements are
-// checked row by row here, over the named bases and over every string of up to five bytes from an alphabet with '.', a
-// separator, digits and letters (none of which spells the clip extension).
-TEST(MlvChunkNames, TheHelperNamesTheSamePartsAsTheReaderRule)
-{
-    const char *const named[] = {
-        "",                    // length 0
-        "a",                   // length 1
-        "ab",                  // length 2, no '.'
-        "a.",                  // length 2, empty extension
-        ".x",                  // length 2, starts with '.'
-        "take_xx",             // extensionless
-        "dir/take_xx",         // extensionless under a directory
-        "C:\\shots\\take_xx",  // Windows separators
-        "a.b/take_xx",         // a '.' in a directory name: the reader's strrchr stops there, so no parts
-        "a.b\\take_xx",
-        "take.bin",            // three-letter extensions that are not the clip's
-        "take.mlw",
-        "take.MLW",
-        "take.xml",
-        "take.ml",             // near misses of the clip extension
-        "take.mlvx",
-        "take.xmlv",
-        "take.",
-        "./take_xx",
-        "../take_xx",
-    };
-    for( const char *base : named ) expectHelperMatchesReaderRule( base );
-
-    // generated: every string of length 0..5 over the alphabet below
-    const std::string alphabet = "a.b/_0";
-    int generated = 0;
-    std::vector<std::string> level( 1, std::string() );
-    for( int length = 0; length <= 5; ++length )
-    {
-        std::vector<std::string> next;
-        for( const std::string &s : level )
-        {
-            expectHelperMatchesReaderRule( s );
-            ++generated;
-            for( char c : alphabet ) next.push_back( s + c );
-        }
-        level.swap( next );
-    }
-    ASSERT_EQ( 1 + 6 + 36 + 216 + 1296 + 7776, generated );
-
-    // spot rows, so a reader of this test sees the rule without running it
-    char out[32];
-    ASSERT_TRUE( mlv_chunk_file_name( "take_xx", 0, out, sizeof( out ) ) );
-    ASSERT_EQ( std::string( "take_00" ), std::string( out ) );
-    ASSERT_TRUE( mlv_chunk_file_name( "take_xx", 98, out, sizeof( out ) ) );
-    ASSERT_EQ( std::string( "take_98" ), std::string( out ) );
-    ASSERT_TRUE( !mlv_chunk_file_name( "take_xx", 99, out, sizeof( out ) ) );
-    ASSERT_TRUE( !mlv_chunk_file_name( "take.bin", 0, out, sizeof( out ) ) );
-    ASSERT_TRUE( !mlv_chunk_file_name( "a.b/take_xx", 0, out, sizeof( out ) ) );
-    ASSERT_EQ( 99, MLV_CHUNK_SEQ_COUNT );
-}
-
-// The rule the test above transcribes is still the one load_all_chunks runs: its statements, in this order, in its body.
-// When this fails, the reader's rule changed: change mlv_chunk_names.h and readerRuleChunkNames with it (or land
-// INAPP-BATCH-CHUNK-NAME-DEDUP-1, which removes the second statement).
-TEST(MlvChunkNames, TheReaderStillAppliesTheTranscribedRule)
-{
-    const QString path = repo_file_path( QStringLiteral( "src/mlv/video_mlv.c" ) );
-    QFile file( path );
-    ASSERT_TRUE( !path.isEmpty() && file.open( QIODevice::ReadOnly | QIODevice::Text ) );
-    const QString body = functionBody( QTextStream( &file ).readAll(),
-                                       QStringLiteral( "static FILE **load_all_chunks(char *base_filename, int *entries)" ) );
-    ASSERT_TRUE( !body.isEmpty() );
-    const QStringList statements = {
-        QStringLiteral( "int seq_number = 0;" ),
-        QStringLiteral( "int max_name_len = strlen(base_filename) + 16;" ),
-        QStringLiteral( "strncpy(filename, base_filename, max_name_len - 1);" ),
-        QStringLiteral( "char *dot = strrchr(filename, '.');" ),
-        QStringLiteral( "if(dot)" ),
-        QStringLiteral( "dot++;" ),
-        QStringLiteral( "if(strcasecmp(dot, \"mlv\"))" ),
-        QStringLiteral( "seq_number = 100;" ),
-        QStringLiteral( "while(seq_number < 99)" ),
-        QStringLiteral( "sprintf(seq_name, \"%02d\", seq_number);" ),
-        QStringLiteral( "seq_number++;" ),
-        QStringLiteral( "strcpy(&filename[strlen(filename) - 2], seq_name);" ),
-        QStringLiteral( "files[*entries] = fopen(filename, \"rb\");" ),
-    };
-    int from = 0;
-    for( const QString &statement : statements )
-    {
-        const int at = body.indexOf( statement, from );
-        if( at < 0 ) ::minitest::fail( __FILE__, __LINE__, "load_all_chunks statement", statement.toStdString() );
-        ASSERT_TRUE( at >= 0 );
-        if( at >= 0 ) from = at + statement.size();
-    }
-    // seq_number appears nowhere else in the function: = 0, = 100, < 99, the %02d argument and ++
-    ASSERT_EQ( 5, (int)body.count( QStringLiteral( "seq_number" ) ) );
 }
 
 // Adversary A1 on c9759a07: QEvent::clone is Qt 6, and Qt 5 is still a documented kit (macOS-Intel.yml installs it). No code
