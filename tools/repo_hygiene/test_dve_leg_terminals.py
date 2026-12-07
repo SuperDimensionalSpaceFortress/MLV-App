@@ -317,25 +317,56 @@ class PresentMonWaitFailureCarriesThePreloadSampleTests(SliceHarness, unittest.T
     def setUp(self) -> None:
         self.make_slice_dir()
 
+    WAIT_RECORD_LINE = ("    if ($null -ne $waitFailureGpuSummary -and $null -ne $waitFailureGpuFramesTotal -and -not $waitFailureCountersContradictLeg) "
+                        "{ $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }\n")
+
     def test_r2_the_wait_failure_summary_carries_the_measured_preload_sample(self) -> None:
+        # counters present (478 gpu frames, no cpu frame): the runner writes the advisory FAIL receipt, so the leg is classed by its quiet sample
         code, summary, _pub, out = self.run_wait_failure("preload", um_run_log(), prelude=preload_prelude())
         self.assertEqual(code, 23, out)
         self.assertEqual((summary["result"], summary["reason"]), ("PRESENTMON_UNAVAILABLE", PM_TIMEOUT_REASON))
+        self.assertEqual(summary["gpuFramesTotal"], 478)
         assert_preload_record(self, summary)
+        self.assertEqual(self.derived_backend(summary), "cuda", "the record rides only where the backend is derivable")
 
-    def test_r2_the_record_rides_inside_its_own_bracketed_region_of_the_wait_failure_literal(self) -> None:
+    def test_r2_a1_a_wait_failure_without_counters_carries_no_record(self) -> None:
+        # adversary A1 on c42da8ac, its input: CPU time [12, 12.5, 13] under threshold 20 and the um_run_log(None) wait shape (no gpu_summary line, so null
+        # counters). Its receipt is a typed INVALID (backend not derivable); with the record it read QUIET_PRELOAD_OK and was COUNTED. It keeps today's shape.
+        code, summary, _pub, out = self.run_wait_failure("preload-nocounters", um_run_log(None), prelude=preload_prelude())
+        self.assertEqual(code, 23, out)
+        self.assertIsNone(summary["gpuFramesTotal"])
+        self.assertNotIn("cpuQuiescence", summary)
+
+    def test_r2_a1_a_wait_failure_whose_counters_contradict_the_leg_carries_no_record(self) -> None:
+        # A1 sibling (the class, not the instance): a cuda leg that partly fell back (gpu and cpu frames) is a BACKEND_MISMATCH INVALID, never a FAIL receipt
+        code, summary, _pub, out = self.run_wait_failure("preload-partial", um_run_log(UM_PARTIAL_GPU_SUMMARY_LINE), prelude=preload_prelude())
+        self.assertEqual(code, 23, out)
+        self.assertEqual(summary["gpuSummary"]["cpuFrames"], 12)
+        self.assertNotIn("cpuQuiescence", summary)
+
+    def test_r2_the_record_is_its_own_bracketed_region_after_the_wait_failure_literal(self) -> None:
         block = wait_block()
         literal = _slice(block, "    $displayFailure = [ordered]@{\n        schema='playback-attr-3-cuda-venue.v1'; result='PRESENTMON_UNAVAILABLE'", "    Save-Json $displayFailure")
         self.assertIn("        reason=$presentMonWaitError\n", literal)
-        self.assertIn(f"        {PRELOAD_OPEN}\n        cpuQuiescence=$cpuQuiescenceRecord\n        {PRELOAD_CLOSE}\n", literal)
+        self.assertNotIn("cpuQuiescence", literal.split("    }\n", 1)[0], "the literal itself names no record")
+        self.assertEqual(literal.count(f"    {PRELOAD_OPEN}\n"), 1)
+        self.assertIn(self.WAIT_RECORD_LINE + f"    {PRELOAD_CLOSE}\n", literal)
+        self.assertLess(block.index("$waitFailureCountersContradictLeg = -not"), block.index(self.WAIT_RECORD_LINE), "the gate it reads is computed first")
 
-    def test_r2_mutation_without_the_field_the_sample_is_dropped_again(self) -> None:
-        line = "        cpuQuiescence=$cpuQuiescenceRecord\n"
+    def test_r2_mutation_without_the_line_the_sample_is_dropped_again(self) -> None:
         block = wait_block()
-        self.assertEqual(block.count(line), 1, "the wait-failure literal carries the record once")
-        mutated = TEMPLATE.replace(block, block.replace(line, "", 1), 1)
+        self.assertEqual(block.count(self.WAIT_RECORD_LINE), 1, "the wait-failure terminal carries the record once")
+        mutated = TEMPLATE.replace(block, block.replace(self.WAIT_RECORD_LINE, "", 1), 1)
         _code, summary, _pub, _out = self.run_wait_failure("preload-mut", um_run_log(), prelude=preload_prelude(), text=mutated)
         self.assertNotIn("cpuQuiescence", summary)
+
+    def test_r2_mutation_without_the_counter_gate_a_counterless_wait_failure_is_classed_again(self) -> None:
+        block = wait_block()
+        ungated = "    $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord\n"
+        mutated = TEMPLATE.replace(block, block.replace(self.WAIT_RECORD_LINE, ungated, 1), 1)
+        self.assertNotEqual(mutated, TEMPLATE)
+        _code, summary, _pub, _out = self.run_wait_failure("preload-mut-gate", um_run_log(None), prelude=preload_prelude(), text=mutated)
+        self.assertIn("cpuQuiescence", summary, "the A1 shape: a counter-less (INVALID) terminal carrying a countable sample")
 
 
 @requires_windows_pwsh

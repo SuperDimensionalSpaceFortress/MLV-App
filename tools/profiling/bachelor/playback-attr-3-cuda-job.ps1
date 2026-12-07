@@ -3045,9 +3045,10 @@ if ($cpuTimeUnknown -or -not ($avgTime -le $cpuThresholdPercent)) {
     exit 12
 }
 # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
-# BACHELOR-QUIET-PRELOAD-UNKNOWN-1: the pre-load sample above has passed the gate. The PRESENTMON_UNAVAILABLE terminals below (spawn failure, wait failure, display
-# report, which DISPLAY_ASLEEP shares) carry it as this record -- the same keys and values the evidence manifest publishes on the pass path (test_attr_cuda_cpu_quiescence
-# pins them equal) -- so the batch classes such a leg by its sample, never QUIET_PRELOAD_UNKNOWN. Defined only here: a summary written before the gate never has it.
+# BACHELOR-QUIET-PRELOAD-UNKNOWN-1: the pre-load sample above has passed the gate. The PRESENTMON_UNAVAILABLE terminals below that the runner can still turn into a
+# PASS/FAIL receipt (the wait failure with its counters, the display report's PRESENTMON_UNAVAILABLE) carry it as this record -- the same keys and values the evidence
+# manifest publishes on the pass path (test_attr_cuda_cpu_quiescence pins them equal) -- so the batch classes such a leg by its sample, not QUIET_PRELOAD_UNKNOWN. The spawn
+# failure (no counters: always INVALID), DISPLAY_ASLEEP (VENUE_UNHEALTHY) and every summary written before the gate never carry it.
 $cpuQuiescenceRecord = [ordered]@{
     utilitySamples=$cpuUtilitySamples; utilityMeanPercent=$avgUtility
     timeSamples=$cpuTimeSamples; timeMeanPercent=$avgTime; timeUnknown=$cpuTimeUnknown
@@ -3295,9 +3296,6 @@ if ($null -ne $presentMonSpawnError) {
         presentMonOrphanSweep=$presentMonOrphanSweep
         # UM-PRESENTMON-ORPHAN-SWEEP-1 <<<
         chains=@()
-        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
-        cpuQuiescence=$cpuQuiescenceRecord
-        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<
         display=$displayBlock
         sourceCommit=$SourceCommit; clipId=$ClipId; artifactRoot=$Pub
     }
@@ -3766,9 +3764,6 @@ if ($null -ne $presentMonWaitError) {
         presentMonStatus='unavailable'
         chains=@()
         presentMonCaptureStartUtc=$presentMonCaptureStartUtc.ToString('o')
-        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
-        cpuQuiescence=$cpuQuiescenceRecord
-        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<
         display=$displayBlock
         # PRESENTMON-HARNESS-ROBUSTNESS-1: the smoke run's own frame rows are already parsed and
         # published (above, before PresentMon was ever waited on) by the time a wait failure can
@@ -3781,6 +3776,11 @@ if ($null -ne $presentMonWaitError) {
         # DVE-LEG-TERMINALS-1 <<<
         sourceCommit=$SourceCommit; clipId=$ClipId; artifactRoot=$Pub
     }
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
+    # the sample rides only where the runner can still write a PASS/FAIL receipt: counters present and not contradicting the leg's backend (adversary A1 on c42da8ac).
+    # Without them the receipt is a typed INVALID (backend not derivable, or BACKEND_MISMATCH), which keeps today's QUIET_PRELOAD_UNKNOWN, uncounted.
+    if ($null -ne $waitFailureGpuSummary -and $null -ne $waitFailureGpuFramesTotal -and -not $waitFailureCountersContradictLeg) { $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<
     Save-Json $displayFailure (Join-Path $Pub 'summary.json')
     # PRESENTMON-HARNESS-ROBUSTNESS-2 (fable note, applied here too -- identical convention to the
     # spawn-guard branch above): sanitized so an exception message containing a '"' cannot garble a
@@ -4150,7 +4150,8 @@ if ($displayReport.status -ne 'OK' -and -not $displayAsleepOverridden) {
     $displayFailure['displayAsleepOverride'] = $displayAsleepOverride
     # ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<
     # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
-    $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord
+    # PRESENTMON_UNAVAILABLE only (a product FAIL receipt); DISPLAY_ASLEEP is a venue condition (VENUE_UNHEALTHY) and keeps today's QUIET_PRELOAD_UNKNOWN (adversary A1 on c42da8ac)
+    if ($displayReport.status -eq 'PRESENTMON_UNAVAILABLE' -and -not $parseFailureCountersContradictLeg) { $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }
     # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<
     Save-Json $displayFailure (Join-Path $Pub 'summary.json')
     Write-Output "RESULT=$($displayReport.status) REASON=`"$(ConvertTo-AttrCudaResultLineSafeText $displayReport.reason)`" FRAME_ROWS=$($rows.Count) GPU_FRAMES=$gpuFramesTotal $(Get-AttrCudaDisplayResultTail $displayBlock) ARTIFACTS=$Pub"

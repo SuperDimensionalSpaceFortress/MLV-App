@@ -501,8 +501,9 @@ class ParseFailureKeepsTheFramesTests(_ParseFailureHarness, unittest.TestCase):
 
 @requires_windows_pwsh
 class ParseFailureCarriesThePreloadSampleTests(_ParseFailureHarness, unittest.TestCase):
-    """BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R3: the display-report terminal (PRESENTMON_UNAVAILABLE "output does not exist", and DISPLAY_ASLEEP, which shares it) runs after
-    the smoke run, long after the pre-load sample passed the job's gate, and dropped it. The all-CUDA-DUALISO no-CSV legs read UNKNOWN for exactly that reason."""
+    """BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R3: the display-report terminal (PRESENTMON_UNAVAILABLE "output does not exist") runs after the smoke run, long after the
+    pre-load sample passed the job's gate, and dropped it: the all-CUDA-DUALISO no-CSV legs read UNKNOWN for exactly that reason. DISPLAY_ASLEEP shares the terminal
+    but is a venue condition (VENUE_UNHEALTHY), so it keeps today's shape (adversary A1 on c42da8ac)."""
 
     def setUp(self) -> None:
         self.make_slice_dir()
@@ -513,24 +514,42 @@ class ParseFailureCarriesThePreloadSampleTests(_ParseFailureHarness, unittest.Te
         self.assertEqual(summary["result"], "PRESENTMON_UNAVAILABLE")
         assert_preload_record(self, summary)
 
-    def test_r3_display_asleep_shares_the_terminal_and_carries_it_too(self) -> None:
+    PARSE_RECORD_LINE = ("    if ($displayReport.status -eq 'PRESENTMON_UNAVAILABLE' -and -not $parseFailureCountersContradictLeg) "
+                         "{ $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }\n")
+
+    def test_r3_a1_display_asleep_is_a_venue_condition_and_carries_no_record(self) -> None:
+        # adversary A1 on c42da8ac (display-report sibling): DISPLAY_ASLEEP maps to VENUE_UNHEALTHY (DualVenueRunner VenueConditionResults), never a product
+        # receipt, so a quiet sample must not make it a counted class. It shares the terminal and keeps today's shape.
         code, summary, _pub, out = self.run_parse_failure("preload-asleep", status="DISPLAY_ASLEEP", prelude=preload_prelude())
         self.assertEqual(code, 24, out)
         self.assertEqual(summary["result"], "DISPLAY_ASLEEP")
-        assert_preload_record(self, summary)
+        self.assertNotIn("cpuQuiescence", summary)
+
+    def test_r3_a1_a_partly_fallen_back_leg_carries_no_record(self) -> None:
+        # the same counter gate the frame publish states: gpu AND cpu frames on a cuda leg is a BACKEND_MISMATCH INVALID, never a FAIL receipt
+        code, summary, _pub, out = self.run_parse_failure("preload-partial", gpu_line=UM_PARTIAL_GPU_SUMMARY_LINE, prelude=preload_prelude())
+        self.assertEqual(code, 23, out)
+        self.assertEqual(summary["result"], "PRESENTMON_UNAVAILABLE")
+        self.assertNotIn("cpuQuiescence", summary)
 
     def test_r3_the_assignment_is_its_own_region_after_the_override_record_and_before_the_save(self) -> None:
         branch = _slice(TEMPLATE, PARSE_START, PARSE_END)
-        region = f"    {PRELOAD_OPEN}\n    $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord\n    {PRELOAD_CLOSE}\n"
-        self.assertEqual(branch.count(region), 1)
-        self.assertLess(branch.index("$displayFailure['displayAsleepOverride'] = $displayAsleepOverride"), branch.index(region))
-        self.assertLess(branch.index(region), branch.index("    Save-Json $displayFailure (Join-Path $Pub 'summary.json')"))
+        self.assertEqual(branch.count(f"    {PRELOAD_OPEN}\n"), 1)
+        self.assertEqual(branch.count(self.PARSE_RECORD_LINE + f"    {PRELOAD_CLOSE}\n"), 1)
+        self.assertLess(branch.index("$parseFailureCountersContradictLeg = -not"), branch.index(self.PARSE_RECORD_LINE), "the gate it reads is computed first")
+        self.assertLess(branch.index("$displayFailure['displayAsleepOverride'] = $displayAsleepOverride"), branch.index(self.PARSE_RECORD_LINE))
+        self.assertLess(branch.index(self.PARSE_RECORD_LINE), branch.index("    Save-Json $displayFailure (Join-Path $Pub 'summary.json')"))
 
     def test_r3_mutation_without_the_assignment_the_sample_is_dropped_again(self) -> None:
-        line = "    $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord\n"
-        self.assertEqual(TEMPLATE.count(line), 1)
-        _code, summary, _pub, _out = self.run_parse_failure("preload-mut", prelude=preload_prelude(), text=TEMPLATE.replace(line, "", 1))
+        self.assertEqual(TEMPLATE.count(self.PARSE_RECORD_LINE), 1)
+        _code, summary, _pub, _out = self.run_parse_failure("preload-mut", prelude=preload_prelude(), text=TEMPLATE.replace(self.PARSE_RECORD_LINE, "", 1))
         self.assertNotIn("cpuQuiescence", summary)
+
+    def test_r3_mutation_without_the_status_gate_display_asleep_is_classed_again(self) -> None:
+        mutated = TEMPLATE.replace(self.PARSE_RECORD_LINE, "    $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord\n", 1)
+        self.assertNotEqual(mutated, TEMPLATE)
+        _code, summary, _pub, _out = self.run_parse_failure("preload-mut-status", status="DISPLAY_ASLEEP", prelude=preload_prelude(), text=mutated)
+        self.assertIn("cpuQuiescence", summary, "the A1 shape: a VENUE_UNHEALTHY terminal carrying a countable sample")
 
 
 @requires_windows_pwsh

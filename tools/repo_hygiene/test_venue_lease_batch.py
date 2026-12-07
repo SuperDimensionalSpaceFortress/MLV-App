@@ -1100,10 +1100,21 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
     def _r1_spawn_failure_summary(self) -> dict:
         """The summary.json the job's REAL spawn-failure terminal writes (test_playback_attr_3_cuda_behaviour R1's probe: a quiet pre-load sample, then PresentMon rc=6)."""
         from tools.repo_hygiene.test_playback_attr_3_cuda_behaviour import PresentMonSpawnFailureTests
-        probe = PresentMonSpawnFailureTests("test_r1_a_spawn_failure_summary_carries_the_measured_preload_sample")
+        probe = PresentMonSpawnFailureTests("test_r1_a_spawn_failure_summary_never_carries_a_preload_record")
         probe.tmp = Path(tempfile.mkdtemp(prefix="r1-probe-", dir=self.tmp))
         proc, summary = probe.run_r1_spawn_failure()
         self.assertEqual(proc.returncode, 23, proc.stdout + proc.stderr)
+        self.assertEqual(summary["result"], "PRESENTMON_UNAVAILABLE")
+        return summary
+
+    def _wait_failure_summary(self, counters: bool) -> dict:
+        """The summary.json the job's REAL wait-failure terminal writes after a quiet pre-load sample (test_dve_leg_terminals R2's probe): with the measured session's
+        gpu_summary counters (the runner's advisory FAIL receipt), or without them (A1's shape: a typed INVALID)."""
+        from tools.repo_hygiene.test_dve_leg_terminals import PresentMonWaitFailureCarriesThePreloadSampleTests, preload_prelude, um_run_log
+        probe = PresentMonWaitFailureCarriesThePreloadSampleTests("test_r2_the_wait_failure_summary_carries_the_measured_preload_sample")
+        probe.stmp = Path(tempfile.mkdtemp(prefix="r2-probe-", dir=self.tmp))
+        code, summary, _pub, out = probe.run_wait_failure("probe", um_run_log() if counters else um_run_log(None), prelude=preload_prelude())
+        self.assertEqual(code, 23, out)
         self.assertEqual(summary["result"], "PRESENTMON_UNAVAILABLE")
         return summary
 
@@ -1129,10 +1140,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         return next(l for l in proc.stdout.splitlines() if l.startswith("PRELOAD="))[len("PRELOAD="):]
 
     def test_r6_a_presentmon_unavailable_leg_with_a_quiet_sample_is_classed_by_it_and_counted_as_a_fail(self) -> None:
-        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R6: the summary R1's real spawn terminal wrote, end to end. RED at the base: the summary had no cpuQuiescence, the reader
-        # returned $null, and the leg was QUIET_PRELOAD_UNKNOWN (uncounted) although its pre-load sample was quiet (12.5 %).
-        summary = self._r1_spawn_failure_summary()
-        path = self._write_summary("r1", summary)
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R6: the summary the job's real wait-failure terminal wrote (counters present: the runner's advisory FAIL receipt), end to end.
+        # RED at the base: the summary had no cpuQuiescence, the reader returned $null, and the leg was QUIET_PRELOAD_UNKNOWN (uncounted) although its pre-load sample
+        # was quiet (12.5 %).
+        summary = self._wait_failure_summary(counters=True)
+        path = self._write_summary("r2", summary)
         self.assertEqual(self._read_preload_mean(path), "12.5")
         r = self.run_batch(self.specs[:1], FAKE_LEG_SUMMARY_FILES=str(path), FAKE_LEG_OUTCOMES="FAIL")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1140,10 +1152,25 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         [l] = b["legs"]
         self.assertEqual((l["status"], l["class"], l["counted"], l["outcome"], l["preLoadMean"]), ("RAN", "QUIET_PRELOAD_OK", True, "FAIL", 12.5), l)
 
+    def test_r6_a1_a2_a_terminal_that_cannot_be_a_product_receipt_is_never_counted(self) -> None:
+        # adversary A1 on c42da8ac, its input: the wait failure with no gpu_summary line (null counters: the receipt is a typed INVALID) under a quiet bound host load.
+        # A2, its input: the real spawn failure (no counters, no smoke run) with no smoke result.json at all (FAKE_LEG_HOSTLOADS=none). On c42da8ac the first read
+        # QUIET_PRELOAD_OK and was COUNTED. Neither summary carries the record, so both keep today's QUIET_PRELOAD_UNKNOWN, uncounted.
+        nocounters, spawn = self._wait_failure_summary(counters=False), self._r1_spawn_failure_summary()
+        self.assertNotIn("cpuQuiescence", nocounters)
+        self.assertNotIn("cpuQuiescence", spawn)
+        p1, p2 = self._write_summary("a1", nocounters), self._write_summary("a2", spawn)
+        r = self.run_batch(self.specs[:2], FAKE_LEG_SUMMARY_FILES=f"{p1}|{p2}", FAKE_LEG_OUTCOMES="INVALID", FAKE_LEG_HOSTLOADS="quiet,none")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        got = [(l["status"], l["class"], l["counted"], l["outcome"]) for l in b["legs"]]
+        self.assertEqual(got, [("RAN", "QUIET_PRELOAD_UNKNOWN", False, "INVALID"), ("RAN", "QUIET_PRELOAD_UNKNOWN", False, "INVALID")], b["legs"])
+        self.assertEqual(b["legsCounted"], 0)
+
     def test_r7_a_presentmon_unavailable_summary_without_a_usable_sample_stays_unknown_and_uncounted(self) -> None:
-        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R7 (fail closed; green at the base and after): the same real summary with no cpuQuiescence (a terminal written before the
-        # sample existed), and with cpuQuiescence whose timeMeanPercent is null (an unreadable counter), is never classed by a sample it does not have.
-        summary = self._r1_spawn_failure_summary()
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R7 (fail closed; green at the base and after): the real wait-failure summary with no cpuQuiescence (a terminal written
+        # before the sample existed), and with cpuQuiescence whose timeMeanPercent is null (an unreadable counter), is never classed by a sample it does not have.
+        summary = self._wait_failure_summary(counters=True)
         no_record = {k: v for k, v in summary.items() if k != "cpuQuiescence"}
         null_mean = dict(summary, cpuQuiescence=dict(summary.get("cpuQuiescence") or {}, timeMeanPercent=None, timeUnknown=True, **{"pass": False}))
         p1, p2 = self._write_summary("nokey", no_record), self._write_summary("nullmean", null_mean)

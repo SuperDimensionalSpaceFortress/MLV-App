@@ -19,6 +19,7 @@ current CPU load never makes a test flaky.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -389,9 +390,17 @@ class JobTemplateGateWiringTests(unittest.TestCase):
         gate_exit = self.template.index("    exit 12\n}\n", gate) + len("    exit 12\n}\n")
         before = self.template[:gate_exit]
         self.assertGreater(before.count("Save-Json"), 5, "the span holds the job's early summaries")
-        # (a comment there names "the cpuQuiescence block in the evidence manifest"; only a field, an index assignment or the record itself would put it in a summary)
-        for token in ("cpuQuiescence=", "cpuQuiescence =", "['cpuQuiescence']", "cpuQuiescenceRecord", "BACHELOR-QUIET-PRELOAD-UNKNOWN-1"):
-            self.assertNotIn(token, before)
+        # (a comment there names "the cpuQuiescence block in the evidence manifest"; only a field -- any spacing before '=', adversary A3 on c42da8ac --, an index
+        # assignment, the record itself or the family's sentinel would put one in a summary)
+        self.assertIsNone(re.search(r"cpuQuiescence\s*=|\['cpuQuiescence'\]|cpuQuiescenceRecord|BACHELOR-QUIET-PRELOAD-UNKNOWN-1", before))
+
+    def test_r7_the_static_pin_catches_any_spacing_of_a_pre_gate_field(self) -> None:
+        # adversary A3 on c42da8ac, its input: `cpuQuiescence  = [ordered]@{timeMeanPercent=0}` (two spaces) inside the VENUE_NOT_QUIESCENT summary stayed green
+        refusal = "        cpuThresholdPercent=$cpuThresholdPercent\n"
+        self.assertEqual(self.template.count(refusal), 1)
+        mutated = self.template.replace(refusal, refusal + "        cpuQuiescence  = [ordered]@{timeMeanPercent=0}\n", 1)
+        gate_exit = mutated.index("    exit 12\n}\n", mutated.index("if ($cpuTimeUnknown -or -not ($avgTime -le $cpuThresholdPercent)) {"))
+        self.assertIsNotNone(re.search(r"cpuQuiescence\s*=|\['cpuQuiescence'\]|cpuQuiescenceRecord|BACHELOR-QUIET-PRELOAD-UNKNOWN-1", mutated[:gate_exit]))
 
     def test_result_lines_on_both_paths_carry_cpu_time_and_cpu_utility_fields(self) -> None:
         self.assertIn(
