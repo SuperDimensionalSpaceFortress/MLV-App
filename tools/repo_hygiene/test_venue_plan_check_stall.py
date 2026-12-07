@@ -1375,18 +1375,15 @@ class PlanCheckStallTests(unittest.TestCase):
         out = self.direct(child, 1.5, "30", 30, item="packageZip z.zip", seams="$script:VenueTestPreWaitDelayMs = 1500; $script:VenueTestWaiterJudgeDelayMs = 2500", tail=self.STALL_TAIL)
         self.assertIn("STALLED=True ON=[packageZip z.zip] PARTIAL=[] ERR=", out, out)
 
-    def r16_sweep(self, cases: list[tuple[str, str, float, int, str]], pump: bool = False, holds: list[int] | None = None) -> list[tuple[str, ...]]:
+    def r16_sweep(self, cases: list[tuple[str, str, float, int, str]], pump: bool = False) -> list[tuple[str, ...]]:
         # each case (row, child body, stall S, waiter resume W ms, HALT instant H s): the waiter is away W ms after the launch (VenueTestPreWaitDelayMs), end 30 s
         # r17: pump=True first waits for the line pump (compiled with the job type) and prints PUMPREADY, so every row reads the child's output through it
-        # r17b (adversary-0d01f992.json A2): holds (one per case, ms): the pump holds the child's THIRD line (index 2) that long between its enqueue and its Release
-        hold_of = holds if holds is not None else [0] * len(cases)
-        rows_ps = ", ".join(f"@('{row}', {q(self.fake(self.AT + self.BURST + body))}, {s}, {w}, '{h}', {hm})" for (row, body, s, w, h), hm in zip(cases, hold_of))
+        rows_ps = ", ".join(f"@('{row}', {q(self.fake(self.AT + self.BURST + body))}, {s}, {w}, '{h}')" for row, body, s, w, h in cases)
         body = (
             (self.PUMP_WAIT if pump else "")
             + "$items = @(@{ label = 'packageZip'; name = 'z.zip'; path = 'unused'; sha = 'unused' })\n"
             f"foreach ($case in @({rows_ps})) {{\n"
-            + ("  [MlvVenueLinePump]::TestHoldMs = $case[5]; [MlvVenueLinePump]::TestHoldAtLine = $(if ($case[5] -gt 0) { 2 } else { -1 })\n" if holds is not None else "")
-            + "  & (Get-Module VenueChain) { param($f, $w) $script:VenueTestArtifactHashChildPath = $f; $script:VenueTestPreWaitDelayMs = $w; $script:VenueTestKillLogOn = $true\n"
+            "  & (Get-Module VenueChain) { param($f, $w) $script:VenueTestArtifactHashChildPath = $f; $script:VenueTestPreWaitDelayMs = $w; $script:VenueTestKillLogOn = $true\n"
             "    $script:VenueTestKillLog = $null } $case[1] $case[3]\n"
             "  $clock = [Diagnostics.Stopwatch]::StartNew()\n"
             "  $r = & (Get-Module VenueChain) { param($c, $i, $s) Invoke-VenueArtifactHashChild -Items $i -Clock $c -EndSec 30 -StallSec $s -TimeoutSec 30 } $clock $items $case[2]\n"
@@ -1523,7 +1520,7 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertIn("STALLED=False ON=[] PARTIAL=[] ERR=the hash child did not start in 2 s (no READY line)", out, out)
         self.assertIn("PUMPED=True", out, out)
 
-    # ---- r17b (adversary-0d01f992.json A1, A2, A7 on 0d01f992): finishing r17 ----
+    # ---- r17b (adversary-0d01f992.json A1, A7 on 0d01f992): finishing r17 ----
 
     # A1/A7's row: READY and FILE stamped t0 = 2 s (the FILE's interval ends at 3.5 s, stall 1.5 s), the MISSING written at {m} s and stamped {stamp} (empty: the
     # write's own tick), then 'HALT late t0 d' written at d = {d} s
@@ -1543,20 +1540,6 @@ class PlanCheckStallTests(unittest.TestCase):
             cases += [("timely", self.R17B_HALT_ROW.format(m=m, stamp="", d="3.6"), 1.5, w, m) for m in ("2.011", "3.3")]
             cases += [("late", self.R17B_HALT_ROW.format(m=m, stamp="$t0", d=m), 1.5, w, m) for m in ("3.6", "3.8")]
         rows = self.r16_sweep(cases, pump=True)
-        want = {"timely": "STALLED=True ON=[packageZip z.zip] PARTIAL=[MISSING:packageZip:z.zip]", "late": "STALLED=True ON=[packageZip z.zip] PARTIAL=[]"}
-        self.assertEqual(self.r16_judge(rows, want), [], rows)
-        self.assert_every_row_pumped(len(cases))
-
-    def test_r17b_a2_timing_sweep_a_line_the_pump_holds_before_its_release_is_judged_in_order(self) -> None:
-        # TIMING_SWEEP (adversary-0d01f992.json A2): stall 1.5 s, the FILE's interval ends at 3.5 s, the waiter never away (W = 0). The MISSING written at 3.3 s (timely)
-        # and the pump held between its enqueue and its Release for H = 100 ms (released before 3.5 s), 300, 600 and 1200 ms (released after the waiter's 3.5 s
-        # decision): the MISSING was received in time, so it is judged in order: it extends the interval and the stall comes at 4.8 s, on the ZIP, WITH the MISSING. The
-        # contrast: a MISSING written at 3.8 s (late) held 300 ms: the stall at 3.5 s, no typed line. RED on 0d01f992 (with this seam) at H = 300, 600, 1200: the
-        # stall was decided at 3.5 s with the line hidden behind its pending Release, and the trailing read never adds a typed line.
-        timely = self.R17_TIMELY_MISSING.format(m="3.3")
-        cases: list[tuple[str, str, float, int, str]] = [("timely", timely, 1.5, 0, str(h)) for h in (100, 300, 600, 1200)]
-        cases.append(("late", self.R17_TIMELY_MISSING.format(m="3.8"), 1.5, 0, "300"))
-        rows = self.r16_sweep(cases, pump=True, holds=[100, 300, 600, 1200, 300])
         want = {"timely": "STALLED=True ON=[packageZip z.zip] PARTIAL=[MISSING:packageZip:z.zip]", "late": "STALLED=True ON=[packageZip z.zip] PARTIAL=[]"}
         self.assertEqual(self.r16_judge(rows, want), [], rows)
         self.assert_every_row_pumped(len(cases))

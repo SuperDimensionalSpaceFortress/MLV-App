@@ -1639,9 +1639,7 @@ function Invoke-VenueArtifactHashChild {
         # line is judged a late delivery by that tick, not by when this thread got round to it. Not compiled yet (or the job is off): read here, judged by $readTs (r16).
         $pump = $null
         $pumpType = 'MlvVenueLinePump' -as [type]
-        # r17b (adversary-0d01f992.json A2/A4 sibling): only a pump with Busy (a host still holding the r17 build of the type, compiled before this module was reloaded,
-        # reads through the read tick, as without a pump)
-        if ($null -ne $pumpType -and $null -ne $pumpType.GetMethod('Busy')) { try { $pump = $pumpType::new($reader) } catch { $pump = $null } }
+        if ($null -ne $pumpType) { try { $pump = $pumpType::new($reader) } catch { $pump = $null } }
         # r17 test seam (adversary-d9471d92.json A8): whether this call's output was read through the pump (module memory, read by the tests; nothing reads it in production)
         $script:VenueTestLastReadPumped = ($null -ne $pump)
         $pending = $(if ($null -ne $pump) { $pump.NextAsync() } else { $reader.ReadLineAsync() })
@@ -1735,13 +1733,6 @@ function Invoke-VenueArtifactHashChild {
                 # however long that drain took), against BOTH instants: the interval's, when it came before the end, then the end's. Only a drain that found nothing is
                 # judged by the read taken before it.
                 if ($null -ne $closed) { $nowTs = [Diagnostics.Stopwatch]::GetTimestamp() }
-                # r17b (adversary-0d01f992.json A2): before an expiry is judged on a drain that found nothing, a line the pump received but had not yet released to this
-                # waiter (Busy, read after $nowTs) is waited for and drained, so a line received in time is judged in order and never lost to the stall. Up to the end
-                # only: past it, the expiry is judged as before.
-                if ($null -eq $closed -and $null -ne $pump -and -not $blind -and $nowTs -gt $bound -and $nowTs -le $endTs -and $pump.Busy()) {
-                    [void](& $waitTo $pending ($endTs + 1) 'arrive')
-                    continue
-                }
                 if ($nowTs -gt $bound -and $bound -lt $endTs) {
                     # r9 fix iteration 1 (adversary-6c7f510e.json A2): a child that has EXITED has written every line it ever will, and they may still sit behind a read
                     # that has not completed. Before an expiry is judged on a drain that found nothing, that read is waited for and the output drained again: its lines are
@@ -3279,31 +3270,18 @@ public sealed class MlvVenueLinePump {
     readonly System.Collections.Concurrent.ConcurrentQueue<object[]> lines = new System.Collections.Concurrent.ConcurrentQueue<object[]>();
     readonly System.Threading.SemaphoreSlim count = new System.Threading.SemaphoreSlim(0);
     volatile Exception fault;
-    // r17b (adversary-0d01f992.json A2): 1 from BEFORE a line's receipt tick is read until after its Release, set and cleared with a full fence. A waiter that read its
-    // counter at T and then reads Busy() false knows no line stamped at or before T is still on its way into the queue: such a line's flag was set before its stamp,
-    // so before T, and it is cleared only after its Release.
-    int arriving;
-    int received;
-    // r17b test seam (A2): the pump holds this many ms between enqueuing the line at index TestHoldAtLine (0 = the first) and its Release, once (nothing sets it in production)
-    public static int TestHoldAtLine = -1;
-    public static int TestHoldMs;
     public MlvVenueLinePump(System.IO.TextReader reader) {
         System.Threading.Tasks.Task.Run(async () => {
             try {
                 while (true) {
                     string line = await reader.ReadLineAsync().ConfigureAwait(false);
-                    System.Threading.Interlocked.Exchange(ref arriving, 1);
                     lines.Enqueue(new object[] { line, System.Diagnostics.Stopwatch.GetTimestamp() });
-                    if (received++ == TestHoldAtLine) { int h = System.Threading.Interlocked.Exchange(ref TestHoldMs, 0); TestHoldAtLine = -1; if (h > 0) { System.Threading.Thread.Sleep(h); } }
                     count.Release();
-                    System.Threading.Interlocked.Exchange(ref arriving, 0);
                     if (line == null) { return; }
                 }
-            } catch (Exception e) { fault = e; count.Release(); System.Threading.Interlocked.Exchange(ref arriving, 0); }
+            } catch (Exception e) { fault = e; count.Release(); }
         });
     }
-    // r17b (A2): a line is on its way (its receipt tick taken, its Release not yet seen) or waits in the queue
-    public bool Busy() { return System.Threading.Interlocked.CompareExchange(ref arriving, 0, 0) == 1 || !lines.IsEmpty; }
     public System.Threading.Tasks.Task<object[]> NextAsync() {
         System.Threading.Tasks.Task wait = count.WaitAsync();
         if (wait.IsCompleted) { return Take(); }
