@@ -1333,8 +1333,7 @@ TEST(PlaybackBackendApply, TheNotInstalledPinRefusesAnExplicitExportOrPlaybackDl
             else
             {
                 qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", QByteArrayLiteral("C:\\GPU Kits\\!release\\igpu_recon_cuda.dll"));
-                double ms = 0.0;
-                ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(&ms));
+                ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(nullptr));   // the answer and the create count, never a duration
             }
             ASSERT_EQ(std::string(), createdNames());
             ASSERT_EQ(1, llrpGpuPlaybackReconDefaultAbsencePinned());
