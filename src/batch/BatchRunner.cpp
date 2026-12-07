@@ -56,9 +56,11 @@ extern "C" __declspec(dllimport) int __stdcall MoveFileExW( const wchar_t *from,
 /* adversary 6689da93 A1: and the one the resume sweep asks whether a drive is a network drive (UINT GetDriveTypeW(LPCWSTR)) */
 extern "C" __declspec(dllimport) unsigned int __stdcall GetDriveTypeW( const wchar_t *root );
 /* r16 (adversary dcdaa39e A5): and the three the clip folder lock resolves a junction / symlink with (HANDLE CreateFileW,
- * DWORD GetFinalPathNameByHandleW, BOOL CloseHandle), declared as <windows.h> declares them */
+ * DWORD GetFinalPathNameByHandleW, BOOL CloseHandle), declared as <windows.h> declares them (a TU that also includes it,
+ * as the pipeline tests do, sees the same declaration: LPSECURITY_ATTRIBUTES is struct _SECURITY_ATTRIBUTES *) */
+struct _SECURITY_ATTRIBUTES;
 extern "C" __declspec(dllimport) void * __stdcall CreateFileW( const wchar_t *name, unsigned long access, unsigned long share,
-                                                               void *security, unsigned long disposition,
+                                                               struct _SECURITY_ATTRIBUTES *security, unsigned long disposition,
                                                                unsigned long flags, void *templateFile );
 extern "C" __declspec(dllimport) unsigned long __stdcall GetFinalPathNameByHandleW( void *file, wchar_t *path,
                                                                                     unsigned long size, unsigned long flags );
