@@ -1811,6 +1811,37 @@ function Get-VenueLegPreLoadMean {
     } catch { $null }
 }
 
+function Test-VenueLegTerminalSampleCountable {
+    <#
+    .SYNOPSIS
+    BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r1 fix 2 (adversary A1 on c42da8ac and on 047211cd): may a leg whose pre-load reads quiet be COUNTED, given its receipt outcome?
+    The playback job publishes its pre-load sample on a PRESENTMON_UNAVAILABLE terminal too, so such a leg is classed by that sample; it is counted only when its
+    receipt is a verdict (PASS or FAIL). The receipt can still be downgraded after the job (INVALID: no derivable backend, a missing toggle metric, ...; UNRESOLVED:
+    a run log that will not read), and a terminal that is no verdict is no counted leg. $true for a PASS or FAIL outcome, and for every summary that is not a
+    PRESENTMON_UNAVAILABLE terminal (their counting is unchanged); $false for a PRESENTMON_UNAVAILABLE summary with any other outcome, and when the summary the
+    pre-load came from cannot be found or read again (fail closed). Same evidence layout and read as Get-VenueLegPreLoadMean.
+    #>
+    param([string]$ReceiptPath, [string]$Outcome)
+    if ($Outcome -ceq 'PASS' -or $Outcome -ceq 'FAIL') { return $true }
+    try {
+        if (-not $ReceiptPath) { return $false }
+        $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath)))
+        $evidence = Join-Path (Join-Path (Split-Path -Parent $root) 'evidence') ([IO.Path]::GetFileNameWithoutExtension($ReceiptPath))
+        $summary = $null
+        foreach ($candidate in @((Join-Path $evidence 'summary.json'), (Join-Path (Join-Path $evidence 'export') 'summary.json'))) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $summary = $candidate; break }
+        }
+        if ($null -eq $summary) { return $false }
+        # (a root array, and a result wrapped in an array, are looked through: the pre-load reader's member access unwraps both the same way)
+        foreach ($o in @([IO.File]::ReadAllText($summary) | ConvertFrom-Json)) {
+            if ($o -is [System.Management.Automation.PSCustomObject] -and $o.PSObject.Properties['result']) {
+                foreach ($v in @($o.result)) { if ($v -is [string] -and $v -ceq 'PRESENTMON_UNAVAILABLE') { return $false } }
+            }
+        }
+        return $true
+    } catch { return $false }
+}
+
 function Test-VenueHlObject([object]$O) {
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1: an object or a dictionary to read members from; never a scalar, a string or a list (adversary-8c2884e9.json A1).
     if ($null -eq $O -or $O -is [string] -or $O -is [ValueType]) { return $false }
@@ -2848,5 +2879,5 @@ Export-ModuleMember -Function New-VenueCapsProbeId, Get-VenueDriverScriptMissing
     Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue,
     ConvertFrom-VenueGateLog, Get-VenueQuietRateTable, Format-VenueQuietRateTable, Select-VenueQuietWindow,
     Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle, Get-VenueStagedBuildManifest, Get-VenueStagedArtifactNames, Get-VenueRemoteJobIds, Get-VenueRemoteJobState, Invoke-VenueBoundedProcess, Complete-VenueProcess,
-    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadMean, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
+    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadMean, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
     Get-VenueClaimAgeSec, Update-VenueClaim, Start-VenueKeeper, Stop-VenueKeeper, Start-VenueClaimKeeper, Get-VenueClaimKeeperLoss, New-VenueJobLivenessWrite, Write-VenueJobLiveness, Test-VenueJobLivenessReadback, Start-VenueJobLiveness, Stop-VenueJobLiveness

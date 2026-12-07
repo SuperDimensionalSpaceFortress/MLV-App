@@ -514,8 +514,7 @@ class ParseFailureCarriesThePreloadSampleTests(_ParseFailureHarness, unittest.Te
         self.assertEqual(summary["result"], "PRESENTMON_UNAVAILABLE")
         assert_preload_record(self, summary)
 
-    PARSE_RECORD_LINE = ("    if ($displayReport.status -eq 'PRESENTMON_UNAVAILABLE' -and -not $parseFailureCountersContradictLeg) "
-                         "{ $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }\n")
+    PARSE_RECORD_LINE = "    if ($displayReport.status -eq 'PRESENTMON_UNAVAILABLE') { $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }\n"
 
     def test_r3_a1_display_asleep_is_a_venue_condition_and_carries_no_record(self) -> None:
         # adversary A1 on c42da8ac (display-report sibling): DISPLAY_ASLEEP maps to VENUE_UNHEALTHY (DualVenueRunner VenueConditionResults), never a product
@@ -525,18 +524,10 @@ class ParseFailureCarriesThePreloadSampleTests(_ParseFailureHarness, unittest.Te
         self.assertEqual(summary["result"], "DISPLAY_ASLEEP")
         self.assertNotIn("cpuQuiescence", summary)
 
-    def test_r3_a1_a_partly_fallen_back_leg_carries_no_record(self) -> None:
-        # the same counter gate the frame publish states: gpu AND cpu frames on a cuda leg is a BACKEND_MISMATCH INVALID, never a FAIL receipt
-        code, summary, _pub, out = self.run_parse_failure("preload-partial", gpu_line=UM_PARTIAL_GPU_SUMMARY_LINE, prelude=preload_prelude())
-        self.assertEqual(code, 23, out)
-        self.assertEqual(summary["result"], "PRESENTMON_UNAVAILABLE")
-        self.assertNotIn("cpuQuiescence", summary)
-
     def test_r3_the_assignment_is_its_own_region_after_the_override_record_and_before_the_save(self) -> None:
         branch = _slice(TEMPLATE, PARSE_START, PARSE_END)
         self.assertEqual(branch.count(f"    {PRELOAD_OPEN}\n"), 1)
         self.assertEqual(branch.count(self.PARSE_RECORD_LINE + f"    {PRELOAD_CLOSE}\n"), 1)
-        self.assertLess(branch.index("$parseFailureCountersContradictLeg = -not"), branch.index(self.PARSE_RECORD_LINE), "the gate it reads is computed first")
         self.assertLess(branch.index("$displayFailure['displayAsleepOverride'] = $displayAsleepOverride"), branch.index(self.PARSE_RECORD_LINE))
         self.assertLess(branch.index(self.PARSE_RECORD_LINE), branch.index("    Save-Json $displayFailure (Join-Path $Pub 'summary.json')"))
 

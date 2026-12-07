@@ -1167,6 +1167,54 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual(got, [("RAN", "QUIET_PRELOAD_UNKNOWN", False, "INVALID"), ("RAN", "QUIET_PRELOAD_UNKNOWN", False, "INVALID")], b["legs"])
         self.assertEqual(b["legsCounted"], 0)
 
+    def test_r6_pass2_a1_a_sample_carrying_terminal_whose_receipt_is_no_verdict_is_never_counted(self) -> None:
+        # adversary A1 on 047211cd, its input: the real wait-failure summary WITH counters (it carries the quiet sample), but the receipt is downgraded after the job
+        # (INVALID: a mid-play toggle spec whose exit-23 summary has no toggle metrics; VENUE_UNHEALTHY stands in for any other non-verdict). On 047211cd both read
+        # QUIET_PRELOAD_OK and were COUNTED. A MEASUREMENT_CAPTURED summary with the same INVALID outcome is the control: its counting is unchanged.
+        summary = self._wait_failure_summary(counters=True)
+        self.assertIn("cpuQuiescence", summary)
+        captured = {"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": summary["cpuQuiescence"]}
+        p1, p2, p3 = self._write_summary("pmu-a", summary), self._write_summary("pmu-b", summary), self._write_summary("captured", captured)
+        r = self.run_batch(self.specs[:3], FAKE_LEG_SUMMARY_FILES=f"{p1}|{p2}|{p3}", FAKE_LEG_OUTCOMES="INVALID,VENUE_UNHEALTHY,INVALID")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        got = [(l["status"], l["class"], l["counted"], l["outcome"], l["preLoadMean"]) for l in b["legs"]]
+        self.assertEqual(got, [("RAN", "QUIET_PRELOAD_NO_VERDICT", False, "INVALID", 12.5), ("RAN", "QUIET_PRELOAD_NO_VERDICT", False, "VENUE_UNHEALTHY", 12.5),
+                               ("RAN", "QUIET_PRELOAD_OK", True, "INVALID", 12.5)], b["legs"])
+        self.assertEqual(b["legsCounted"], 1)
+
+    def test_r6_the_countable_helper_reads_the_summary_the_preload_came_from(self) -> None:
+        # Test-VenueLegTerminalSampleCountable directly: PASS/FAIL always count; a PRESENTMON_UNAVAILABLE summary (plain, a root array, a wrapped result) with any other
+        # outcome does not; another or no result counts as before; a summary that is gone or unreadable fails closed.
+        pmu = json.dumps({"result": "PRESENTMON_UNAVAILABLE", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        cases = {"pass": (pmu, "PASS", True), "fail": (pmu, "FAIL", True), "invalid": (pmu, "INVALID", False), "unresolved": (pmu, "UNRESOLVED", False),
+                 "lowercase-pass": (pmu, "pass", False), "array-root": ("[" + pmu + "]", "INVALID", False),
+                 "wrapped-result": (json.dumps({"result": ["PRESENTMON_UNAVAILABLE"]}), "INVALID", False),
+                 "captured": (json.dumps({"result": "MEASUREMENT_CAPTURED"}), "INVALID", True), "no-result": ('{"cpuQuiescence":{"timeMeanPercent":5}}', "INVALID", True),
+                 "unparsable": ("{not json", "INVALID", False), "missing": (None, "INVALID", False)}
+        lines = [f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking"]
+        for name, (body, outcome, _want) in cases.items():
+            rid = f"helper-{name}"
+            receipt = self.case / "hd" / "receipts" / "CARD-1" / "leg" / "bachelor" / f"{rid}.json"
+            receipt.parent.mkdir(parents=True, exist_ok=True)
+            receipt.write_text("{}", encoding="utf-8")
+            if body is not None:
+                (self.case / "hd" / "evidence" / rid).mkdir(parents=True)
+                (self.case / "hd" / "evidence" / rid / "summary.json").write_text(body, encoding="utf-8")
+            lines.append(f"Write-Output ('{name}=' + (Test-VenueLegTerminalSampleCountable -ReceiptPath '{psq(receipt)}' -Outcome '{outcome}'))")
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "\n".join(lines)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = dict(l.split("=", 1) for l in proc.stdout.splitlines() if "=" in l)
+        self.assertEqual(got, {name: str(want) for name, (_b, _o, want) in cases.items()})
+
+    def test_r6_both_counting_runners_apply_the_one_helper_before_they_count(self) -> None:
+        line = "if ($class -ceq 'QUIET_PRELOAD_OK' -and -not (Test-VenueLegTerminalSampleCountable -ReceiptPath $receipt -Outcome $outcome)) { $class = 'QUIET_PRELOAD_NO_VERDICT' }"
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        chain = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
+        self.assertEqual((batch.count(line), chain.count(line)), (1, 1))
+        self.assertLess(batch.index(line), batch.index("$counted = ($class -ceq 'QUIET_PRELOAD_OK')"))
+        self.assertLess(chain.index(line), chain.index("$ranExtra = @{ verdict = $re.verdict"))
+
     def test_r7_a_presentmon_unavailable_summary_without_a_usable_sample_stays_unknown_and_uncounted(self) -> None:
         # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R7 (fail closed; green at the base and after): the real wait-failure summary with no cpuQuiescence (a terminal written
         # before the sample existed), and with cpuQuiescence whose timeMeanPercent is null (an unreadable counter), is never classed by a sample it does not have.

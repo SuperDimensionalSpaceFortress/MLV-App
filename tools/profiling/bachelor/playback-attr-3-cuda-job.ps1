@@ -3047,8 +3047,9 @@ if ($cpuTimeUnknown -or -not ($avgTime -le $cpuThresholdPercent)) {
 # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
 # BACHELOR-QUIET-PRELOAD-UNKNOWN-1: the pre-load sample above has passed the gate. The PRESENTMON_UNAVAILABLE terminals below that the runner can still turn into a
 # PASS/FAIL receipt (the wait failure with its counters, the display report's PRESENTMON_UNAVAILABLE) carry it as this record -- the same keys and values the evidence
-# manifest publishes on the pass path (test_attr_cuda_cpu_quiescence pins them equal) -- so the batch classes such a leg by its sample, not QUIET_PRELOAD_UNKNOWN. The spawn
-# failure (no counters: always INVALID), DISPLAY_ASLEEP (VENUE_UNHEALTHY) and every summary written before the gate never carry it.
+# manifest publishes on the pass path (test_attr_cuda_cpu_quiescence pins them equal) -- so the batch classes such a leg by its sample, not QUIET_PRELOAD_UNKNOWN, and
+# counts it only when its receipt is PASS/FAIL. The spawn failure (no counters: always INVALID), DISPLAY_ASLEEP (VENUE_UNHEALTHY) and every summary written before the
+# gate never carry it.
 $cpuQuiescenceRecord = [ordered]@{
     utilitySamples=$cpuUtilitySamples; utilityMeanPercent=$avgUtility
     timeSamples=$cpuTimeSamples; timeMeanPercent=$avgTime; timeUnknown=$cpuTimeUnknown
@@ -3777,9 +3778,10 @@ if ($null -ne $presentMonWaitError) {
         sourceCommit=$SourceCommit; clipId=$ClipId; artifactRoot=$Pub
     }
     # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
-    # the sample rides only where the runner can still write a PASS/FAIL receipt: counters present and not contradicting the leg's backend (adversary A1 on c42da8ac).
-    # Without them the receipt is a typed INVALID (backend not derivable, or BACKEND_MISMATCH), which keeps today's QUIET_PRELOAD_UNKNOWN, uncounted.
-    if ($null -ne $waitFailureGpuSummary -and $null -ne $waitFailureGpuFramesTotal -and -not $waitFailureCountersContradictLeg) { $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }
+    # the sample rides only where the runner can still write a PASS/FAIL receipt: the counters are present (adversary A1 on c42da8ac); without them the receipt is a
+    # typed INVALID (backend not derivable) and the leg keeps today's QUIET_PRELOAD_UNKNOWN. A receipt downgraded later is never counted either (the batch and the chain
+    # count a PRESENTMON_UNAVAILABLE leg only with a PASS/FAIL outcome: VenueChain.psm1 Test-VenueLegTerminalSampleCountable).
+    if ($null -ne $waitFailureGpuSummary -and $null -ne $waitFailureGpuFramesTotal) { $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }
     # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<
     Save-Json $displayFailure (Join-Path $Pub 'summary.json')
     # PRESENTMON-HARNESS-ROBUSTNESS-2 (fable note, applied here too -- identical convention to the
@@ -4151,7 +4153,7 @@ if ($displayReport.status -ne 'OK' -and -not $displayAsleepOverridden) {
     # ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<
     # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
     # PRESENTMON_UNAVAILABLE only (a product FAIL receipt); DISPLAY_ASLEEP is a venue condition (VENUE_UNHEALTHY) and keeps today's QUIET_PRELOAD_UNKNOWN (adversary A1 on c42da8ac)
-    if ($displayReport.status -eq 'PRESENTMON_UNAVAILABLE' -and -not $parseFailureCountersContradictLeg) { $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }
+    if ($displayReport.status -eq 'PRESENTMON_UNAVAILABLE') { $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }
     # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<
     Save-Json $displayFailure (Join-Path $Pub 'summary.json')
     Write-Output "RESULT=$($displayReport.status) REASON=`"$(ConvertTo-AttrCudaResultLineSafeText $displayReport.reason)`" FRAME_ROWS=$($rows.Count) GPU_FRAMES=$gpuFramesTotal $(Get-AttrCudaDisplayResultTail $displayBlock) ARTIFACTS=$Pub"

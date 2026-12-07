@@ -317,7 +317,7 @@ class PresentMonWaitFailureCarriesThePreloadSampleTests(SliceHarness, unittest.T
     def setUp(self) -> None:
         self.make_slice_dir()
 
-    WAIT_RECORD_LINE = ("    if ($null -ne $waitFailureGpuSummary -and $null -ne $waitFailureGpuFramesTotal -and -not $waitFailureCountersContradictLeg) "
+    WAIT_RECORD_LINE = ("    if ($null -ne $waitFailureGpuSummary -and $null -ne $waitFailureGpuFramesTotal) "
                         "{ $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }\n")
 
     def test_r2_the_wait_failure_summary_carries_the_measured_preload_sample(self) -> None:
@@ -337,12 +337,14 @@ class PresentMonWaitFailureCarriesThePreloadSampleTests(SliceHarness, unittest.T
         self.assertIsNone(summary["gpuFramesTotal"])
         self.assertNotIn("cpuQuiescence", summary)
 
-    def test_r2_a1_a_wait_failure_whose_counters_contradict_the_leg_carries_no_record(self) -> None:
-        # A1 sibling (the class, not the instance): a cuda leg that partly fell back (gpu and cpu frames) is a BACKEND_MISMATCH INVALID, never a FAIL receipt
+    def test_r2_a2_a_partly_fallen_back_wait_failure_still_carries_the_sample(self) -> None:
+        # adversary A2 on 047211cd, its input: cpu_frames=12 beside 466 gpu texture frames. The production validator derives cuda from the gpu counters (it is an
+        # advisory FAIL receipt, not BACKEND_MISMATCH), so 047211cd's contact-frame gate dropped a sample a product FAIL needed. The record follows the counters alone.
         code, summary, _pub, out = self.run_wait_failure("preload-partial", um_run_log(UM_PARTIAL_GPU_SUMMARY_LINE), prelude=preload_prelude())
         self.assertEqual(code, 23, out)
         self.assertEqual(summary["gpuSummary"]["cpuFrames"], 12)
-        self.assertNotIn("cpuQuiescence", summary)
+        assert_preload_record(self, summary)
+        self.assertEqual(self.derived_backend(summary), "cuda")
 
     def test_r2_the_record_is_its_own_bracketed_region_after_the_wait_failure_literal(self) -> None:
         block = wait_block()
@@ -351,7 +353,7 @@ class PresentMonWaitFailureCarriesThePreloadSampleTests(SliceHarness, unittest.T
         self.assertNotIn("cpuQuiescence", literal.split("    }\n", 1)[0], "the literal itself names no record")
         self.assertEqual(literal.count(f"    {PRELOAD_OPEN}\n"), 1)
         self.assertIn(self.WAIT_RECORD_LINE + f"    {PRELOAD_CLOSE}\n", literal)
-        self.assertLess(block.index("$waitFailureCountersContradictLeg = -not"), block.index(self.WAIT_RECORD_LINE), "the gate it reads is computed first")
+        self.assertLess(block.index("$waitFailureGpuFramesTotal = $waitFailureGpuSummary."), block.index(self.WAIT_RECORD_LINE), "the counters it reads are computed first")
 
     def test_r2_mutation_without_the_line_the_sample_is_dropped_again(self) -> None:
         block = wait_block()
