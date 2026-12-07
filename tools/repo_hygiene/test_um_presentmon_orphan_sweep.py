@@ -1067,7 +1067,8 @@ class SweepExecutedTests(SliceHarness, unittest.TestCase):
                f"    $text = \"{LOGMAN_HEADER.replace(chr(10), '`n')}\"\n"
                # the real layout: a name wider than the 40-column field is printed in full, then ONE space
                "    foreach ($n in $live) { $text += ($(if ($n.Length -lt 40) { $n.PadRight(40) } else { $n + ' ' }) + \"Trace                         Running`n\") }\n"
-               "    Write-Output ($text + 'The command completed successfully.'); exit 0\n")
+               # the real layout: one blank line between the rows and the footer (LOGMAN_FOOTER)
+               "    Write-Output ($text + \"`nThe command completed successfully.\"); exit 0\n")
             + "}\n"
             "if ($a[0] -eq 'stop') {\n"
             + ("    Start-Sleep -Seconds 60\n" if logman_stop_hangs else "")
@@ -2444,7 +2445,7 @@ def own_record_ps(session: str, file_job_id: str | None = None, session_field: s
         return f"Set-Content -LiteralPath {path} -Value {ps_quote(raw)} -Encoding utf8\n"
     return (f"Set-Content -LiteralPath {path} -Encoding utf8 -Value (([ordered]@{{ schema = {ps_quote(schema)}; sessionName = {session_field or ps_quote(session)}; "
             f"jobId = {job_field or ps_quote(job_id)}; ownerPid = {owner_pid}; ownerCreatedUtc = {ps_quote(created)}; "
-            f"writtenUtc = (Get-Date).ToUniversalTime().AddSeconds(-{age_seconds}).ToString('o') }}) | ConvertTo-Json -Compress)\n")
+            f"writtenUtc = (Get-Date).ToUniversalTime().AddSeconds(-1 * ({age_seconds})).ToString('o') }}) | ConvertTo-Json -Compress)\n")
 
 
 def marker_ps(name: str = "job-self", child_pid: str = "$PID", raw: str | None = None, file_name: str | None = None) -> str:

@@ -2432,6 +2432,82 @@ function Stop-AttrCudaEtsSession {
     return $result
 }
 
+function Write-AttrCudaPresentMonOwnerRecord {
+    <#
+    .SYNOPSIS
+    Write the job's PresentMon session owner record (<root>\logs\<jobId>.presentmon-owner.json, schema mlvapp.presentmon-session-owner.v1) through a tmp file and one replacing rename. Never throws; returns { written; error }.
+    .DESCRIPTION
+    BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1 (Bachelor, 2026-12-07): the only evidence a later job's own-name phase accepts that an MLVAttr3-<jobId> session is an orphan is THIS record
+    (written by the job that owns the session, before it starts PresentMon) plus a Win32_Process read showing its owner process gone. The record carries sessionName, jobId, ownerPid,
+    ownerCreatedUtc (the owner's own Win32_Process CreationDate as a microsecond UTC text) and writtenUtc. Refused, with nothing written: a session name that is not exactly
+    ^MLVAttr3-[A-Za-z0-9_-]+ (case-sensitive, no trailing line break) or not 'MLVAttr3-' + JobId; a pid that is not positive; an owner instant that is not the microsecond UTC text;
+    a path that is not strictly under -TrustedRoot, that crosses a link below it, or whose leaf is not <jobId>.presentmon-owner.json. The text goes to a fresh tmp name beside the
+    record (Publish-AttrCudaText) and is renamed over the record (Publish-AttrCudaFileMove): the last writer wins, and a reader sees the old record, no record, or the whole new one.
+    The error is a typed, path-free word. Records are never deleted.
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyString()][string]$TrustedRoot = '',
+        [AllowNull()][AllowEmptyString()][string]$Path = '',
+        [AllowNull()][AllowEmptyString()][string]$SessionName = '',
+        [AllowNull()][AllowEmptyString()][string]$JobId = '',
+        [AllowNull()][object]$OwnerPid = $null,
+        [AllowNull()][AllowEmptyString()][string]$OwnerCreatedUtc = ''
+    )
+
+    $result = [ordered]@{ written = $false; error = $null }
+    try {
+        if ($SessionName -cnotmatch '^MLVAttr3-[A-Za-z0-9_-]+\z' -or -not [string]::Equals($SessionName, 'MLVAttr3-' + $JobId, [StringComparison]::Ordinal)) {
+            $result['error'] = 'session_name_refused'
+            return [pscustomobject]$result
+        }
+        $ownerPidText = [string]$OwnerPid
+        if ($ownerPidText -cnotmatch '^[1-9][0-9]{0,8}\z') {
+            $result['error'] = 'owner_pid_refused'
+            return [pscustomobject]$result
+        }
+        if ($OwnerCreatedUtc -cnotmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z\z') {
+            $result['error'] = 'owner_created_refused'
+            return [pscustomobject]$result
+        }
+        if ([string]::IsNullOrEmpty($TrustedRoot) -or [string]::IsNullOrEmpty($Path)) {
+            $result['error'] = 'path_not_under_root'
+            return [pscustomobject]$result
+        }
+        $full = $null
+        try { $full = Assert-AttrCudaNoLinkBelowRoot -TrustedRoot $TrustedRoot -Path $Path } catch {
+            $result['error'] = if ([string]$_.Exception.Message -like 'ATTRCUDA_ANCESTOR_IS_LINK*') { 'link_below_root' } else { 'path_not_under_root' }
+            return [pscustomobject]$result
+        }
+        if (-not [string]::Equals([IO.Path]::GetFileName($full), $JobId + '.presentmon-owner.json', [StringComparison]::Ordinal)) {
+            $result['error'] = 'record_name_refused'
+            return [pscustomobject]$result
+        }
+        $text = [ordered]@{
+            schema          = 'mlvapp.presentmon-session-owner.v1'
+            sessionName     = $SessionName
+            jobId           = $JobId
+            ownerPid        = [int]$ownerPidText
+            ownerCreatedUtc = $OwnerCreatedUtc
+            writtenUtc      = (Get-Date).ToUniversalTime().ToString('o')
+        } | ConvertTo-Json -Compress
+        $tmp = $full + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+        try {
+            [void](Publish-AttrCudaText -Path $tmp -Value $text)
+            [void](Publish-AttrCudaFileMove -Source $tmp -Destination $full)
+        } catch {
+            $message = [string]$_.Exception.Message
+            $result['error'] = if ($message -like 'ATTRCUDA_SLOT_*') { 'slot_refused' } else { 'write_failed' }
+            return [pscustomobject]$result
+        }
+        $result['written'] = $true
+    } catch {
+        $result['written'] = $false
+        $result['error'] = 'write_failed'
+    }
+    return [pscustomobject]$result
+}
+
 function Get-AttrCudaTextEncodingFromHead {
     <#
     .SYNOPSIS
@@ -2733,6 +2809,39 @@ function Add-AttrCudaPresentMonOrphanSweepDetailToReport {
         if (-not [string]::IsNullOrEmpty($listError)) { $parts += "listError=$listError" }
         $sweepError = [string]$field['error']
         if (-not [string]::IsNullOrEmpty($sweepError)) { $parts += "error=$sweepError" }
+        # BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1: the own-name phase's failures follow the legacy parts (whose text and order are unchanged): every session it could not stop
+        # (verdict stop_failed), a failed listing, and every foreign session lost while it acted. The phase record (ownPhase) and each session entry are read like the record itself
+        # (a dictionary by ContainsKey or Contains, anything else by its properties); a clean phase adds nothing.
+        $own = $null
+        if ($hasContainsKey) { if ($Sweep.ContainsKey('ownPhase')) { $own = $Sweep['ownPhase'] } }
+        elseif ($Sweep -is [System.Collections.IDictionary]) { if ($Sweep.Contains('ownPhase')) { $own = $Sweep['ownPhase'] } }
+        else { $property = $Sweep.PSObject.Properties['ownPhase']; if ($null -ne $property) { $own = $property.Value } }
+        if ($null -ne $own) {
+            $ownField = @{}
+            $ownHasContainsKey = ($null -ne $own.PSObject.Methods['ContainsKey'])
+            foreach ($name in @('sessions', 'listError', 'foreignLost')) {
+                if ($ownHasContainsKey) { if ($own.ContainsKey($name)) { $ownField[$name] = $own[$name] } }
+                elseif ($own -is [System.Collections.IDictionary]) { if ($own.Contains($name)) { $ownField[$name] = $own[$name] } }
+                else { $property = $own.PSObject.Properties[$name]; if ($null -ne $property) { $ownField[$name] = $property.Value } }
+            }
+            $stopFailed = @()
+            foreach ($entry in @($ownField['sessions'])) {
+                if ($null -eq $entry) { continue }
+                $entryName = ''
+                $entryVerdict = ''
+                if ($entry -is [System.Collections.IDictionary]) { $entryName = [string]$entry['name']; $entryVerdict = [string]$entry['verdict'] }
+                else {
+                    $property = $entry.PSObject.Properties['name']; if ($null -ne $property) { $entryName = [string]$property.Value }
+                    $property = $entry.PSObject.Properties['verdict']; if ($null -ne $property) { $entryVerdict = [string]$property.Value }
+                }
+                if ([string]::Equals($entryVerdict, 'stop_failed', [StringComparison]::Ordinal)) { $stopFailed += $entryName }
+            }
+            if ($stopFailed.Count -gt 0) { $parts += "ownStopFailed=$($stopFailed -join ',')" }
+            $ownListError = [string]$ownField['listError']
+            if (-not [string]::IsNullOrEmpty($ownListError)) { $parts += "ownListError=$ownListError" }
+            $foreignLost = @(@($ownField['foreignLost']) | Where-Object { -not [string]::IsNullOrEmpty([string]$_) })
+            if ($foreignLost.Count -gt 0) { $parts += "foreignLost=$($foreignLost -join ',')" }
+        }
         if ($parts.Count -eq 0) { return $Report }
         $livePids = @(@($field['livePresentMonProcessIds']) | Where-Object { $null -ne $_ })
         if ($livePids.Count -gt 0) { $parts += "livePids=$($livePids -join ',')" }
@@ -9205,6 +9314,7 @@ Export-ModuleMember -Function `
     Invoke-AttrCudaLogman, `
     Get-AttrCudaTextEncodingFromHead, `
     Stop-AttrCudaEtsSession, `
+    Write-AttrCudaPresentMonOwnerRecord, `
     Publish-AttrCudaFileMove, `
     Publish-AttrCudaFileMoveNonOverwriting, `
     Publish-AttrCudaDirectoryMoveNonOverwriting, `
