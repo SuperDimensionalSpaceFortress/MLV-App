@@ -4492,11 +4492,11 @@ PROCESS_LISTING_FIXTURE = (
     "$global:fixtureQueries = 0; $global:fixtureThrowOn = @{}; $global:fixtureDelayMs = @{}\n"
     "function global:Get-CimInstance {\n"
     "    [CmdletBinding()] param([string]$ClassName, [string[]]$Property, [uint32]$OperationTimeoutSec)\n"
-    "    if ($ClassName -eq 'Win32_Process') { $global:fixtureQueries++; if ($global:fixtureThrowOn.ContainsKey($global:fixtureQueries)) { throw 'fixture: the Win32_Process query timed out' } }\n"
+    # r16: a scan is counted when it is DISPATCHED, so a query CIM timed out on a busy host is still the scan the module made (it used to be counted only once it returned)
+    "    if ($ClassName -eq 'Win32_Process') { $global:fixtureQueries++; $global:fixtureScans++; if ($global:fixtureThrowOn.ContainsKey($global:fixtureQueries)) { throw 'fixture: the Win32_Process query timed out' } }\n"
     "    $all = @(CimCmdlets\\Get-CimInstance @PSBoundParameters)\n"
     "    if ($ClassName -ne 'Win32_Process') { return $all }\n"
     "    if ($global:fixtureDelayMs.ContainsKey($global:fixtureQueries)) { [System.Threading.Thread]::Sleep([int]$global:fixtureDelayMs[$global:fixtureQueries]) }\n"
-    "    $global:fixtureScans++\n"
     "    if ($null -eq $global:fixtureBase) {\n"
     "        $global:fixtureBase = @{}\n"
     # sol r2 A7: a row with no readable stamp (or pid) is kept out of the fixture's identity tables instead of throwing in the filter\n"

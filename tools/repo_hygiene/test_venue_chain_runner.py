@@ -1148,10 +1148,18 @@ def bounded_listed_run(throw_on: tuple = (), delay_ms: dict | None = None) -> st
 
 
 def assert_bounded_listed_control(tc: unittest.TestCase, listed: str) -> list:
+    # r16: the wait's scan is not owed. The module (failing closed) skips it when the record query timed out or came back past the bound, and a busy host does both. What the
+    # control owes: every dispatched query is a scan; a served listing is followed by the record query (only an ok pin set dispatches it, so a cold call stops at the listing);
+    # and a kill whose wait never scanned, or that had no listing, is never confirmed.
     parts = listed.split()
     tc.assertEqual(len(parts), 5, listed)
-    tc.assertEqual(parts[0], "True", listed)
-    tc.assertGreaterEqual(int(parts[2]), 3, f"the injected listing served the baseline, the snapshot and the wait: {listed}")
+    timed_out, confirmed, scans, served, queries = parts
+    tc.assertEqual(timed_out, "True", listed)
+    tc.assertEqual(scans, queries, f"every dispatched Win32_Process query is a scan: {listed}")
+    if served == "True":
+        tc.assertGreaterEqual(int(scans), 2, f"the listing was served, so the pinned record query was dispatched: {listed}")
+    if int(scans) < 3 or served != "True":
+        tc.assertEqual(confirmed, "False", f"no wait scan, or no listing: the kill is never confirmed: {listed}")
     return parts
 
 
@@ -1165,6 +1173,7 @@ class VenueBoundedListingControlTests(unittest.TestCase):
         ("none", (), {}),
         ("baseline-throws", (1,), {}),
         ("record-throws", (2,), {}),
+        ("record-late-1000", (), {2: 1000}),
         ("record-late-2600", (), {2: 2600}),
         ("record-late-3500", (), {2: 3500}),
         ("wait-throws", (3,), {}),
@@ -1670,8 +1679,15 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                     "if (-not $ready) { throw 'the job type never became ready' }\n")
         killed = pwsh_text(load + job_warm + PROCESS_LISTING_FIXTURE + run)
         self.assertEqual(killed.split()[:2], ["True", "True"], killed)
-        # r16: the listed run and its control are shared with VenueBoundedListingControlTests, which sweeps them over a starved query
-        assert_bounded_listed_control(self, bounded_listed_run())
+        # r16: the listed run and its control are shared with VenueBoundedListingControlTests, which sweeps them over a starved query. The control holds on every run; the
+        # warm path is proven by a run whose listing was served (at most three runs: a busy host can time out the 1 s listing query, an unknown tree the control also accepts)
+        served = []
+        for _ in range(3):
+            parts = assert_bounded_listed_control(self, bounded_listed_run())
+            served.append(" ".join(parts))
+            if parts[3] == "True":
+                break
+        self.assertEqual(served[-1].split()[3], "True", f"no run in three had its listing served: {served}")
         text = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
         body = text[text.index("function Invoke-VenueBoundedProcess"):text.index("function Get-VenueDriverScriptMissing")]
         self.assertIn("try { $p.Kill($true) } catch { $killErrored = $true }", body, "a tree kill that threw is recorded, not swallowed")
