@@ -178,11 +178,13 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
     receipt->setDualIsoEvCorrection( 1 );
     receipt->setDualIsoBlackDelta( -1 );
 
-    /* The walk is base's; optOutWatch only observes it (ReceiptXmlWalk.h). */
+    /* advance is the one advance rule, so a compact receipt reads as an indented one; optOutWatch settles the
+     * Look Assist flag after the walk (ReceiptXmlWalk.h). */
     ReceiptXmlWalk::OptOutWatch optOutWatch( Rxml );
+    ReceiptXmlWalk::Advance advance;
     while( !Rxml->atEnd() && !Rxml->isEndElement() )
     {
-        Rxml->readNext();
+        advance.step( Rxml );
 
         if( Rxml->isStartElement() && Rxml->name() == QString( "exposure" ) )
         {
@@ -604,8 +606,7 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             optOutWatch.sawLookAssistEnabled( Rxml );
             const QString lookAssistText = Rxml->readElementText();
             optOutWatch.baseRead( lookAssistText );
-            if( optOutWatch.atDirectChild() )
-                receipt->setLookAssistEnabled( ReceiptXmlWalk::lookAssistEnabledBaseValue( lookAssistText ) );
+            receipt->setLookAssistEnabled( ReceiptXmlWalk::lookAssistEnabledBaseValue( lookAssistText ) );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistFlavor" ) )
@@ -828,12 +829,10 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             Rxml->readElementText();
             Rxml->readNext();
         }
-        optOutWatch.endOfPass( Rxml );
+        advance.afterPass( Rxml );
     }
 
-    /* The last plain direct lookAssistEnabled with a value wins, on or off, when the walk stepped past it or a namespaced
-     * extension overwrote it (EXPORT-PRORES-LOOK-ASSIST-1 r2 B1/B2, r3 A1-A3, r6 A1); one the walk read has base's value
-     * (r10, fable r5 B1). */
+    /* When a namespaced extension overwrote the flag, the last plain direct lookAssistEnabled wins (ReceiptXmlWalk.h). */
     bool lookAssistDirect = true;
     if( optOutWatch.lastDirectValue( Rxml, &lookAssistDirect ) )
         receipt->setLookAssistEnabled( lookAssistDirect );

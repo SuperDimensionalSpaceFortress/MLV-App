@@ -16641,9 +16641,11 @@ void MainWindow::openSession(QString fileNameSession)
                 versionMasxml = Rxml.attributes().at(0).value().toInt();
             }
             //qDebug() << "StartElem";
+            //One advance rule: a compact session (no whitespace between clips) reads as an indented one (ReceiptXmlWalk.h)
+            ReceiptXmlWalk::Advance clipAdvance;
             while( !Rxml.atEnd() && !Rxml.isEndElement() && !abort )
             {
-                Rxml.readNext();
+                clipAdvance.step( &Rxml );
                 if( Rxml.isStartElement() && Rxml.name() == QString( "clip" ) )
                 {
                     //qDebug() << "Clip!" << Rxml.attributes().at(0).name() << Rxml.attributes().at(0).value();
@@ -16737,14 +16739,16 @@ void MainWindow::openSession(QString fileNameSession)
                     else
                     {
                         //If file does not exist we just parse uninteresting data in the right way
+                        ReceiptXmlWalk::Advance skipAdvance;
                         while( !Rxml.atEnd() && !Rxml.isEndElement() )
                         {
-                            Rxml.readNext();
+                            skipAdvance.step( &Rxml );
                             if( Rxml.isStartElement() ) //future features
                             {
                                 Rxml.readElementText();
                                 Rxml.readNext();
                             }
+                            skipAdvance.afterPass( &Rxml );
                         }
                     }
                     Rxml.readNext();
@@ -16754,6 +16758,7 @@ void MainWindow::openSession(QString fileNameSession)
                     //qDebug() << "EndElement! (clip)";
                     Rxml.readNext();
                 }
+                clipAdvance.afterPass( &Rxml );
             }
         }
     }
@@ -16986,11 +16991,13 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
     receipt->setDualIsoEvCorrection( 1 );
     receipt->setDualIsoBlackDelta( -1 );
 
-    //Read tags (the walk is base's; optOutWatch only observes it, ReceiptXmlWalk.h)
+    //Read tags: advance is the one advance rule, so a compact receipt reads as an indented one; optOutWatch settles
+    //the Look Assist flag after the walk (ReceiptXmlWalk.h)
     ReceiptXmlWalk::OptOutWatch optOutWatch( Rxml );
+    ReceiptXmlWalk::Advance advance;
     while( !Rxml->atEnd() && !Rxml->isEndElement() )
     {
-        Rxml->readNext();
+        advance.step( Rxml );
 
         if( Rxml->isStartElement() && Rxml->name() == QString( "exposure" ) )
         {
@@ -17414,8 +17421,7 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
             optOutWatch.sawLookAssistEnabled( Rxml );
             const QString lookAssistText = Rxml->readElementText();
             optOutWatch.baseRead( lookAssistText );
-            if( optOutWatch.atDirectChild() )
-                receipt->setLookAssistEnabled( ReceiptXmlWalk::lookAssistEnabledBaseValue( lookAssistText ) );
+            receipt->setLookAssistEnabled( ReceiptXmlWalk::lookAssistEnabledBaseValue( lookAssistText ) );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistFlavor" ) )
@@ -17643,11 +17649,10 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
             Rxml->readElementText();
             Rxml->readNext();
         }
-        optOutWatch.endOfPass( Rxml );
+        advance.afterPass( Rxml );
     }
 
-    //The last plain direct lookAssistEnabled with a value wins, on or off, when the walk stepped past it or a namespaced
-    //extension overwrote it (EXPORT-PRORES-LOOK-ASSIST-1 r2 B1/B2, r3 A1-A3, r6 A1); one the walk read has base's value (r10)
+    //When a namespaced extension overwrote the flag, the last plain direct lookAssistEnabled wins (ReceiptXmlWalk.h)
     bool lookAssistDirect = true;
     if( optOutWatch.lastDirectValue( Rxml, &lookAssistDirect ) )
         receipt->setLookAssistEnabled( lookAssistDirect );
