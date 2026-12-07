@@ -8039,10 +8039,11 @@ function ConvertFrom-ClocksPowerCpuCsv($Text, [TimeZoneInfo]$Zone) {
         $r.lines++
         $f = @([regex]::Matches($all[$k], '"([^"]*)"') | ForEach-Object { $_.Groups[1].Value })
         $local = [DateTime]::MinValue
-        if ($f.Count -ne $hdr.Count -or -not [DateTime]::TryParseExact($f[0], [string[]]@('MM/dd/yyyy HH:mm:ss.fff', 'MM/dd/yyyy HH:mm:ss'), $inv, [Globalization.DateTimeStyles]::None, [ref]$local)) { $r.unparseable++; continue }
+        # r1 adversary 0ee76eb4 A6: a dropped row breaks the interval chain: the next kept row's start is unknown ($null), never the row before the dropped one
+        if ($f.Count -ne $hdr.Count -or -not [DateTime]::TryParseExact($f[0], [string[]]@('MM/dd/yyyy HH:mm:ss.fff', 'MM/dd/yyyy HH:mm:ss'), $inv, [Globalization.DateTimeStyles]::None, [ref]$local)) { $r.unparseable++; $prevUtc = $null; continue }
         $local = [DateTime]::SpecifyKind($local, [DateTimeKind]::Unspecified)
         $utc = $null
-        try { if ($Zone.IsAmbiguousTime($local)) { $r.unparseable++; continue }; $utc = [TimeZoneInfo]::ConvertTimeToUtc($local, $Zone) } catch { $r.unparseable++; continue }
+        try { if ($Zone.IsAmbiguousTime($local)) { $r.unparseable++; $prevUtc = $null; continue }; $utc = [TimeZoneInfo]::ConvertTimeToUtc($local, $Zone) } catch { $r.unparseable++; $prevUtc = $null; continue }
         $perf = & $num $f $iPerf; $freq = & $num $f $iFreq; $raw = & $num $f $iPkg
         $eff = $null
         if ($null -ne $perf -and $null -ne $freq) { $eff = [math]::Round($freq * $perf / 100.0, 3) }
@@ -8169,6 +8170,9 @@ function Get-ClocksPowerCpuSummary($Parsed, $Start, $Window, $Stop = $null, $Clo
         $s.samplesTotal = $Parsed.rows.Count
         $s.rowGapMs = Get-ClocksPowerRowGapStats $Parsed.rows
         if ($Parsed.why) { return (& $fail "unavailable($($Parsed.why))" $Parsed.why) }
+        # r1 adversary 0ee76eb4 A6: a row the parser dropped hides what its stamp was (a reversal included), so a window over such a stream is unverified, as the
+        # util sampler's witness refuses unparseable rows
+        if ($null -ne $Window -and $Parsed.unparseable -gt 0) { return (& $fail 'unavailable(sample-clock-unverified)' 'sample-clock-unverified') }
         if ($null -ne $Window) { $clockWhy = Get-ClocksPowerClockWhy $Parsed.rows $ClockCheck; if ($clockWhy) { return (& $fail "unavailable($clockWhy)" $clockWhy) } }
         # typeperf rows are interval values: a row counts only when its whole interval lies inside the window (adversary de9ca8e7 A1)
         $in = @(Select-UtilSampleWindowRows $Parsed.rows $Window $true)

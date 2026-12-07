@@ -1063,6 +1063,60 @@ class ClocksPowerPreLaunchDeadlineSweepTests(unittest.TestCase):
         self.assertEqual(self.r["leftNoWatch"], 0, "no deadline stopwatch fails toward skipping the CPU half, never toward an unbounded read")
 
 
+# BENCH-CLOCKS-POWER-LOG-CPU-1 r1, adversary 0ee76eb4 A6: a short backward row is dropped by the parser; the next kept row must not borrow the row before it
+# as its interval start, and a window over a stream with a dropped row is unverified. The adversary's exact input, plus every position of one dropped row in a
+# five-row stream (each kept row after the drop starts unknown).
+DRIVER_R1_A6 = r"""
+function J($v) { $v | ConvertTo-Json -Depth 8 -Compress }
+$utcZ = [TimeZoneInfo]::Utc
+$hdr = "`"(PDH-CSV 4.0) (UTC)(0)`",`"\\B\Processor Information(_Total)\% Processor Performance`",`"\\B\Processor Information(_Total)\Processor Frequency`"`n"
+$t = $hdr + "`"12/07/2026 12:00:10.000`",`"100`",`"3000`"`n" + "`"12/07/2026 12:00:09.000`",`"100`"`n" + "`"12/07/2026 12:00:11.000`",`"100`",`"3000`"`n"
+$p = ConvertFrom-ClocksPowerCpuCsv $t $utcZ
+$win = [ordered]@{ startUtc = [DateTime]::new(2026, 12, 7, 12, 0, 10, 0, [DateTimeKind]::Utc); endUtc = [DateTime]::new(2026, 12, 7, 12, 0, 12, 0, [DateTimeKind]::Utc); clockWhy = $null }
+$stop = [ordered]@{ stopped = $true; exitedBeforeStop = $false; why = $null }
+$cpu = Get-ClocksPowerCpuSummary $p ([ordered]@{ status = 'running'; reason = $null }) $win $stop ([ordered]@{ intervalMs = 1000; netStepMs = 0; captureWidthMs = 0 })
+$positions = [Collections.Generic.List[object]]::new()
+for ($drop = 1; $drop -le 3; $drop++) {
+    $s = $hdr
+    for ($i = 0; $i -lt 5; $i++) {
+        if ($i -eq $drop) { $s += ("`"12/07/2026 12:00:{0:00}.000`",`"100`"`n" -f (10 + $i)) } else { $s += ("`"12/07/2026 12:00:{0:00}.000`",`"100`",`"3000`"`n" -f (10 + $i)) }
+    }
+    $q = ConvertFrom-ClocksPowerCpuCsv $s $utcZ
+    $positions.Add([ordered]@{ drop = $drop; unparseable = $q.unparseable; from = @($q.rows | ForEach-Object { if ($null -eq $_.fromUtc) { 'null' } else { $_.fromUtc.ToString('HH:mm:ss') } }) })
+}
+J ([ordered]@{ unparseable = $p.unparseable; kept = $p.rows.Count; lastFromNull = ($null -eq $p.rows[$p.rows.Count - 1].fromUtc); status = $cpu.status; samples = $cpu.samples; positions = @($positions) })
+"""
+
+
+@requires_windows_pwsh
+class ClocksPowerAdversaryR1Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="clocks-power-r1-")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        script = Path(cls._tmp.name) / "driver.ps1"
+        script.write_text(LIFT + DRIVER_R1_A6, encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_GEN": str(GENERATOR), "CP_TMP": cls._tmp.name})
+        cls.raw = proc
+        cls.r = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.returncode == 0 and proc.stdout.strip() else None
+
+    def setUp(self) -> None:
+        self.assertIsNotNone(self.r, f"the lifted helpers did not run: {self.raw.stdout[-3000:]}{self.raw.stderr[-3000:]}")
+
+    def test_a6_a_dropped_backward_row_leaves_the_next_interval_start_unknown_and_the_window_unverified(self) -> None:
+        self.assertEqual((self.r["unparseable"], self.r["kept"]), (1, 2))
+        self.assertTrue(self.r["lastFromNull"], "the row after a dropped row does not borrow 12:00:10 as its start")
+        self.assertEqual(self.r["status"], "unavailable(sample-clock-unverified)", "a reversal the parser dropped is never an ok window")
+        self.assertEqual(self.r["samples"], 0)
+
+    def test_a6_every_position_of_a_dropped_row_breaks_the_chain_once(self) -> None:
+        for p in self.r["positions"]:
+            with self.subTest(drop=p["drop"]):
+                expected = ["null"] + [f"12:00:{10 + i - 1:02d}" if (i - 1) != p["drop"] else "null" for i in range(1, 5) if i != p["drop"]]
+                self.assertEqual(p["unparseable"], 1)
+                self.assertEqual(p["from"], expected)
+
+
 @requires_windows_pwsh
 class ClocksPowerRunnerMappingTests(RunnerHarness, unittest.TestCase):
     def setUp(self) -> None:
