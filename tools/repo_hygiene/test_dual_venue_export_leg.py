@@ -8026,5 +8026,151 @@ class R16BoundBeforeEveryDecodeTests(unittest.TestCase):
         self.assertEqual(len(lines), 3, lines)
 
 
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r17 (adversary pass 24 on 7c5cfc15). R17CountingTable counts every enumeration step of its entries (GetEnumerator) and of its key collection
+# (Keys: MoveNext and CopyTo), so a key list materialised with @(...) is seen as n steps; R17CountingList does the same for a member list; R17Row counts every property read of a scan row.
+R17_COUNTERS = (
+    "Add-Type -TypeDefinition @'\n"
+    "public static class R17Steps { public static int Moves; public static int Reads; }\n"
+    "public class R17Enum : System.Collections.IEnumerator {\n"
+    "    private System.Collections.IEnumerator inner;\n"
+    "    public R17Enum(System.Collections.IEnumerator e) { inner = e; }\n"
+    "    public bool MoveNext() { R17Steps.Moves++; return inner.MoveNext(); }\n"
+    "    public void Reset() { inner.Reset(); }\n"
+    "    public object Current { get { return inner.Current; } }\n"
+    "}\n"
+    "public class R17DictEnum : System.Collections.IDictionaryEnumerator {\n"
+    "    private System.Collections.IDictionaryEnumerator inner;\n"
+    "    public R17DictEnum(System.Collections.IDictionaryEnumerator e) { inner = e; }\n"
+    "    public bool MoveNext() { R17Steps.Moves++; return inner.MoveNext(); }\n"
+    "    public void Reset() { inner.Reset(); }\n"
+    "    public object Current { get { return inner.Current; } }\n"
+    "    public object Key { get { return inner.Key; } }\n"
+    "    public object Value { get { return inner.Value; } }\n"
+    "    public System.Collections.DictionaryEntry Entry { get { return inner.Entry; } }\n"
+    "}\n"
+    "public class R17Keys : System.Collections.ICollection {\n"
+    "    private System.Collections.ICollection inner;\n"
+    "    public R17Keys(System.Collections.ICollection c) { inner = c; }\n"
+    "    public int Count { get { return inner.Count; } }\n"
+    "    public bool IsSynchronized { get { return false; } }\n"
+    "    public object SyncRoot { get { return inner.SyncRoot; } }\n"
+    "    public void CopyTo(System.Array a, int i) { R17Steps.Moves += inner.Count; inner.CopyTo(a, i); }\n"
+    "    public System.Collections.IEnumerator GetEnumerator() { return new R17Enum(inner.GetEnumerator()); }\n"
+    "}\n"
+    "public class R17CountingTable : System.Collections.Hashtable {\n"
+    "    public override System.Collections.IDictionaryEnumerator GetEnumerator() { return new R17DictEnum(base.GetEnumerator()); }\n"
+    "    public override System.Collections.ICollection Keys { get { return new R17Keys(base.Keys); } }\n"
+    "}\n"
+    "public class R17CountingList : System.Collections.IEnumerable {\n"
+    "    private System.Collections.IList items;\n"
+    "    public R17CountingList(System.Collections.IList l) { items = l; }\n"
+    "    public System.Collections.IEnumerator GetEnumerator() { return new R17Enum(items.GetEnumerator()); }\n"
+    "}\n"
+    "public class R17Row {\n"
+    "    private object p; private object pp; private object s; private object c;\n"
+    "    public R17Row(object pid, object ppid, object sess, object cd) { p = pid; pp = ppid; s = sess; c = cd; }\n"
+    "    public object ProcessId { get { R17Steps.Reads++; return p; } }\n"
+    "    public object ParentProcessId { get { R17Steps.Reads++; return pp; } }\n"
+    "    public object SessionId { get { R17Steps.Reads++; return s; } }\n"
+    "    public object CreationDate { get { R17Steps.Reads++; return c; } }\n"
+    "}\n"
+    "'@\n")
+
+
+@requires_windows_pwsh
+class R17NoWorkAfterTheBoundTests(unittest.TestCase):
+    """EXPORT-KILL-BASELINE-HANDLE-PIN-1 r17 (adversary pass 24 on 7c5cfc15). A1: the snapshot's baseline copy and pin filter, and the tree wait's members / outsiders / baseline decode,
+    copied every key (@(...Keys), @($(...))) before the per-entry bound read, and a later loop copied its keys again after an earlier one was cut. A2: a wait scan that came back past
+    -WaitMs had every row decoded (future-row loop, the row tables, SessionId, the walk, the ancestry and the survivor sort) before the first bound read. Each test counts the work done
+    after the bound was spent at n, 4n and 16n entries: it must stay at most one step (the enumerator step that reaches the bound read), never grow with n."""
+
+    def pwsh_lines(self, body: str) -> list:
+        proc = run_pwsh(["-Command", f"$ErrorActionPreference = 'Stop'; Import-Module '{ARTIFACTS_MODULE}' -Force -DisableNameChecking\n" + R17_COUNTERS + body], timeout=600)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return [line.strip() for line in proc.stdout.strip().splitlines() if line.strip()]
+
+    def test_a1_the_snapshot_copies_no_key_list_after_the_bound(self) -> None:
+        # spend points: (start) spent from the first read; (filter) spent the moment the first pin lookup ran
+        lines = self.pwsh_lines(
+            "foreach ($n in 100, 400, 1600) {\n"
+            "    $b = [R17CountingTable]::new(); $p = [R17CountingTable]::new()\n"
+            "    foreach ($i in 1..$n) { $b.Add([int64](10000 + $i), [int64[]]@(5, 9)); $p.Add([int64](10000 + $i), $true) }\n"
+            "    $pins = [pscustomobject]@{ ok = $true; closed = $false; pins = $p }\n"
+            "    [R17Steps]::Moves = 0\n"
+            "    $s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 201 -Baseline $b -Pins $pins -OperationTimeoutSec 1 -BudgetMs 5000 -Clock { 5000.0 }\n"
+            "    \"$n start $([R17Steps]::Moves) $($s.error)\"\n"
+            "    [R17Steps]::Moves = 0; $global:r17FlipAt = $null\n"
+            "    $s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 201 -Baseline $b -Pins $pins -OperationTimeoutSec 1 -BudgetMs 5000 "
+            "-Clock { if ($null -eq $global:r17FlipAt -and [R17Steps]::Moves -ge 2) { $global:r17FlipAt = [R17Steps]::Moves }; if ($null -ne $global:r17FlipAt) { 5000.0 } else { 0.0 } }\n"
+            "    \"$n filter $([R17Steps]::Moves - [int]$global:r17FlipAt) $($s.error)\"\n"
+            "}\n")
+        for line in lines:
+            n, point, steps, error = line.split()
+            with self.subTest(n=n, point=point):
+                self.assertLessEqual(int(steps), 1, f"no key list is copied once the bound is spent: {line}")
+                self.assertEqual(error, "deadline-exceeded", line)
+        self.assertEqual(len(lines), 6, lines)
+
+    def test_a1_the_tree_wait_copies_no_key_list_after_the_bound(self) -> None:
+        # spend points: (start) spent before the members; (members) spent the moment the members were all decoded (the outsiders and the baseline then copy nothing)
+        lines = self.pwsh_lines(
+            "foreach ($n in 50, 200, 800) {\n"
+            "    $list = [System.Collections.ArrayList]::new(); foreach ($i in 1..$n) { [void]$list.Add([pscustomobject]@{ processId = [int64](7000 + $i); creationTicks = [int64]7 }) }\n"
+            "    $others = [R17CountingTable]::new(); $base = [R17CountingTable]::new()\n"
+            "    foreach ($i in 1..$n) { $others.Add([int64](20000 + $i), [int64[]]@(5, 9)); $base.Add([int64](30000 + $i), [int64[]]@(5, 9)) }\n"
+            "    $snap = [pscustomobject]@{ ok = $true; rootProcessId = [int64]201; rootCreationTicks = [int64]638900000000000000; members = [R17CountingList]::new($list); others = $others; baseline = $base }\n"
+            "    [R17Steps]::Moves = 0\n"
+            "    $w = Wait-AttrCudaProcessTreeGone -Snapshot $snap -WaitMs 5000 -Clock { 5000.0 } -Scan { @() }\n"
+            "    \"$n start $([R17Steps]::Moves) $($w.confirmed) $($w.error)\"\n"
+            "    [R17Steps]::Moves = 0; $global:r17FlipAt = $null; $global:r17N = $n\n"
+            "    $w = Wait-AttrCudaProcessTreeGone -Snapshot $snap -WaitMs 5000 -Scan { @() } "
+            "-Clock { if ($null -eq $global:r17FlipAt -and [R17Steps]::Moves -gt $global:r17N) { $global:r17FlipAt = [R17Steps]::Moves }; if ($null -ne $global:r17FlipAt) { 5000.0 } else { 0.0 } }\n"
+            "    \"$n members $([R17Steps]::Moves - [int]$global:r17FlipAt) $($w.confirmed) $($w.error)\"\n"
+            "}\n")
+        for line in lines:
+            n, point, steps, confirmed, error = line.split(maxsplit=4)
+            with self.subTest(n=n, point=point):
+                self.assertLessEqual(int(steps), 1, f"no member list or key list is copied once the bound is spent: {line}")
+                self.assertEqual((confirmed, error), ("False", "no-time-to-confirm"), line)
+        self.assertEqual(len(lines), 6, lines)
+
+    def test_a2_a_late_wait_scan_decodes_no_row(self) -> None:
+        # the scan is dispatched at 100 ms and returns at each swept time (ms) of a 5000 ms bound; a return at or past the bound decodes no row, one inside it decodes them (the control)
+        lines = self.pwsh_lines(
+            "foreach ($n in 100, 400, 1600) {\n"
+            "    $global:r17Rows = @(foreach ($i in 1..$n) { [R17Row]::new([uint32](10000 + $i), [uint32]4, [uint32]1, [datetime]::new([int64]638900000000000000, [DateTimeKind]::Utc)) })\n"
+            "    foreach ($ret in 4000.0, 4999.9, 5000.0, 5000.1, 5001.0, 6000.0) {\n"
+            "        $snap = [pscustomobject]@{ ok = $true; rootProcessId = [int64]201; rootCreationTicks = [int64]638900000600000000; members = @(); others = @{}; baseline = @{} }\n"
+            "        $global:r17T = 100.0; $global:r17Ret = $ret; [R17Steps]::Reads = 0\n"
+            "        $w = Wait-AttrCudaProcessTreeGone -Snapshot $snap -WaitMs 5000 -NowTicks 638900001000000000 -Clock { $global:r17T } "
+            "-Scan { $global:r17T = $global:r17Ret; [R17Steps]::Reads = 0; $global:r17Rows }\n"
+            "        \"$n $ret $([R17Steps]::Reads) $($w.confirmed) $($w.error)\"\n"
+            "    }\n"
+            "}\n")
+        for line in lines:
+            n, ret, reads, confirmed, error = line.split(maxsplit=4)
+            with self.subTest(n=n, ret=ret):
+                self.assertEqual(confirmed, "False", line)
+                if float(ret) >= 5000.0:
+                    self.assertEqual((reads, error), ("0", "scan-ended-past-the-bound"), f"a scan that came back at or past the bound decodes no row: {line}")
+                else:
+                    self.assertGreater(int(reads), 0, f"control: a scan back inside the bound is decoded: {line}")
+        self.assertEqual(len(lines), 18, lines)
+
+    def test_a1_a2_no_key_list_copy_and_a_bound_read_after_the_wait_scan(self) -> None:
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        snap = text[text.index("function Get-AttrCudaProcessTreeSnapshot"):text.index("function Wait-AttrCudaProcessTreeGone")]
+        tree = snap[snap.index("$unknown = { param([string]$Why)"):]
+        wait = text[text.index("function Wait-AttrCudaProcessTreeGone"):text.index("function Get-AttrCudaProcessCpuSnapshot")]
+        opener = text[text.index("function Open-AttrCudaProcessBaselinePins"):text.index("function Get-AttrCudaProcessTreeSnapshot")]
+        for name, body in (("snapshot", tree), ("wait", wait), ("opener", opener)):
+            with self.subTest(body=name):
+                self.assertIsNone(re.search(r"@\(\$[A-Za-z]+(\.PSBase)?\.Keys\)", body), f"{name}: a key list copied before the per-entry bound read")
+                self.assertNotIn("@($(", body, f"{name}: a member list copied before the per-entry bound read")
+        scan = wait.index("$rows = if ($null -ne $Scan) { @(& $Scan) }")
+        after = wait[scan:wait.index("\n", wait.index("\n", scan) + 1)]
+        self.assertIn("if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break }", after, "the statement right after the wait's scan reads the bound")
+
+
 if __name__ == "__main__":
     unittest.main()
