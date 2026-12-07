@@ -1294,6 +1294,83 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         got = self._run_module(lines)
         self.assertEqual(got, {name: want for name, (_b, _r, _m, want) in cases.items()})
 
+    def _bound_leg(self, rid: str, summary: str, token: str | None, bind_summary: str | None = None, um_run_override: str | None = None) -> tuple[Path, str]:
+        """A leg whose receipt binds its summary (evidence.summaryJsonSha256) and, unless token is None, its um-run.json (evidence.umRunJsonSha256: the job's own
+        exit code and RESULT token, as Invoke-VenueLeg.ps1 writes them). Returns the receipt and the sha256 the child would publish for it."""
+        import hashlib
+        sha = lambda b: hashlib.sha256(b).hexdigest()
+        receipt = self._sample_receipt(rid, summary)
+        ev = self.case / "hd" / "evidence" / rid
+        evidence = {"summaryJsonSha256": sha((bind_summary if bind_summary is not None else summary).encode("utf-8")), "resultJsonSha256": "0" * 64}
+        if token is not None:
+            um = json.dumps({"schema": "mlv-app/dual-venue-um-run/v1", "exitCode": 23 if token == "PRESENTMON_UNAVAILABLE" else 0, "resultToken": token}, separators=(",", ":")) + "\n"
+            (ev / "um-run.json").write_bytes((um_run_override if um_run_override is not None else um).encode("utf-8"))
+            evidence["umRunJsonSha256"] = sha(um.encode("utf-8"))
+        body = json.dumps({"evidence": evidence}).encode("utf-8")
+        receipt.write_bytes(body)
+        return receipt, sha(body)
+
+    def test_r6_r2_pass2_a1_a3_the_jobs_own_token_and_the_bound_mean_decide(self) -> None:
+        # adversary A1 on 5bd81413, its input: a genuine CUDA wait failure (job token PRESENTMON_UNAVAILABLE, exit 23, mean 12.5) whose summary.result was changed
+        # to MEASUREMENT_CAPTURED BEFORE the child collected it, so the receipt binds the changed bytes and the child writes INVALID. On 5bd81413 the gate took the
+        # exemption from summary.result alone and the INVALID leg was counted. The job's own RESULT token (um-run.json, bound by evidence.umRunJsonSha256) now
+        # decides too: a PRESENTMON_UNAVAILABLE token, a token that is not a string, an um-run.json that is not the bound bytes or repeats a member fail closed.
+        # A3 on 5bd81413, its input: a genuine FAIL leg (mean 42.0) whose local summary's timeMeanPercent was changed to 5.0 after publication. FAIL bypassed the
+        # hash check, so the leg read QUIET_PRELOAD_OK. A summary that is not the bytes its receipt binds now has NO mean (UNKNOWN), whatever the outcome.
+        pmu = json.dumps({"result": "PRESENTMON_UNAVAILABLE", "presentMonStatus": "unavailable", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        swapped = pmu.replace('"result": "PRESENTMON_UNAVAILABLE"', '"result": "MEASUREMENT_CAPTURED"')
+        captured = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        high = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 42.0}})
+        lowered = high.replace("42.0", "5.0")
+        # name: (summary, token, outcome, bind_summary, um_run_override, want)
+        cases = {"captured-token-captured": (captured, "MEASUREMENT_CAPTURED", "INVALID", None, None, "12.5|True"),
+                 "a1-summary-swapped-token-pmu": (swapped, "PRESENTMON_UNAVAILABLE", "INVALID", None, None, "12.5|False"),
+                 "a1-token-pmu-lowercase": (swapped, "presentmon_unavailable", "INVALID", None, None, "12.5|False"),
+                 "a1-token-pmu-fail-counts": (swapped, "PRESENTMON_UNAVAILABLE", "FAIL", None, None, "12.5|True"),
+                 "um-run-not-bound-bytes": (captured, "MEASUREMENT_CAPTURED", "INVALID", None, '{"schema":"mlv-app/dual-venue-um-run/v1","exitCode":0,"resultToken":"OTHER"}\n', "12.5|False"),
+                 "um-run-token-not-string": (captured, "MEASUREMENT_CAPTURED", "INVALID", None, None, "12.5|False"),
+                 "a3-mean-lowered-after-publication": (lowered, "MEASUREMENT_CAPTURED", "FAIL", high, None, "<null>|True"),
+                 "a3-mean-lowered-invalid": (lowered, "MEASUREMENT_CAPTURED", "INVALID", high, None, "<null>|False"),
+                 "bound-high": (high, "MEASUREMENT_CAPTURED", "FAIL", None, None, "42|True")}
+        lines = []
+        for name, (summary, token, outcome, bind_summary, override, _want) in cases.items():
+            receipt, rsha = self._bound_leg(f"tok-{name}", summary, token, bind_summary, override)
+            if name == "um-run-token-not-string":
+                # rewrite the bound um-run.json with a non-string token and re-bind it (the bytes match; the shape does not)
+                import hashlib
+                ev = self.case / "hd" / "evidence" / f"tok-{name}"
+                um = b'{"schema":"mlv-app/dual-venue-um-run/v1","exitCode":0,"resultToken":["MEASUREMENT_CAPTURED"]}\n'
+                (ev / "um-run.json").write_bytes(um)
+                rc = json.loads(receipt.read_text(encoding="utf-8"))
+                rc["evidence"]["umRunJsonSha256"] = hashlib.sha256(um).hexdigest()
+                body = json.dumps(rc).encode("utf-8")
+                receipt.write_bytes(body)
+                rsha = hashlib.sha256(body).hexdigest()
+            lines += [f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec 20.0 -CallDeadlineUtc ([DateTime]::UtcNow.AddMinutes(5))",
+                      self.SAMPLE_OUT.format(name=name, outcome=outcome)]
+        got = self._run_module(lines)
+        self.assertEqual(got, {name: c[5] for name, c in cases.items()})
+
+    def test_r6_r2_pass2_a2_the_bound_reads_sweep_the_read_budget_and_the_deadline(self) -> None:
+        # adversary A2 on 5bd81413: the receipt (and now um-run.json) reads must fit the caller's deadline, like Get-VenueLegHostLoad's (one budget: min(-ReadTimeoutSec,
+        # seconds to -CallDeadlineUtc); under 1 s nothing is read and the sample may not count without a verdict). A sweep over BOTH timing inputs, on both sides of the
+        # 1 s bound (kept 0.5 s clear of it so wall-clock jitter cannot flip a point): every point under the bound fails closed, every point over it is the bound answer.
+        # On 5bd81413 there was no budget (the parameters did not exist), so every point read and none was refused.
+        captured = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        receipt, rsha = self._bound_leg("sweep", captured, "MEASUREMENT_CAPTURED")
+        timeouts = [0.0, 0.25, 0.5, 1.5, 2.0, 5.0, 20.0]
+        deadlines = [-60.0, -1.0, 0.0, 0.25, 0.5, 2.0, 5.0, 30.0, 300.0]
+        lines, want = [], {}
+        for i, t in enumerate(timeouts):
+            for j, d in enumerate(deadlines):
+                name = f"t{i}d{j}"
+                lines += [f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec {t} -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds({d}))",
+                          self.SAMPLE_OUT.format(name=name, outcome="INVALID")]
+                want[name] = "12.5|" + str(min(t, d) >= 1.0)
+        got = self._run_module(lines)
+        self.assertEqual(got, want)
+        self.assertEqual(len(want), 63)
+
     def test_r6_the_mean_reader_is_the_sample_readers_mean(self) -> None:
         # Get-VenueLegPreLoadMean keeps its contract for every other caller: it is the one sample read's mean, never a second reader that can drift from it
         module = MODULE.read_text(encoding="utf-8")
@@ -1303,7 +1380,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertNotIn("ReadAllText", body)
 
     def test_r6_both_counting_runners_apply_the_one_helper_before_they_count(self) -> None:
-        read = "$preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt -ExpectReceiptSha256 $receiptSha; $preLoad = $preLoadSample.mean"
+        read = "$preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt -ExpectReceiptSha256 $receiptSha -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline; $preLoad = $preLoadSample.mean"
         line = "if ($class -ceq 'QUIET_PRELOAD_OK' -and -not (Test-VenueLegTerminalSampleCountable -Sample $preLoadSample -Outcome $outcome)) { $class = 'QUIET_PRELOAD_NO_VERDICT' }"
         batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         chain = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
