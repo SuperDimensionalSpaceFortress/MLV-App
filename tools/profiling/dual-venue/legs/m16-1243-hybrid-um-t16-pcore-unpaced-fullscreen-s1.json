@@ -72,6 +72,11 @@
           "metric": "corePartitionLogicalCpus",
           "op": "eq",
           "value": 32
+        },
+        {
+          "metric": "corePartitionPCores",
+          "op": "eq",
+          "value": 8
         }
       ]
     },
@@ -116,6 +121,11 @@
           "metric": "corePartitionLogicalCpus",
           "op": "eq",
           "value": 32
+        },
+        {
+          "metric": "corePartitionPCores",
+          "op": "eq",
+          "value": 8
         }
       ]
     }

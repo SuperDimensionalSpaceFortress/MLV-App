@@ -4776,7 +4776,10 @@ function Get-CorePartitionTopology {
         $buf = $m::AllocHGlobal([int]$len)
         try {
             if (-not [MlvCorePartition.Cpu]::GetLogicalProcessorInformationEx(0xFFFF, $buf, [ref]$len)) { return @{ map = $map; reason = 'GetLogicalProcessorInformationEx failed' } }
-            $bg = @{}; $nd = @{}; $gs = @{}
+            # PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r8 (adversary e383b5db A4): $bc keeps each logical CPU's parent RelationProcessorCore record (its byte
+            # offset, unique per physical core), so the job can count physical P cores (8 SMT cores and 16 single-thread cores share masks). The NUMA
+            # renumbered map below has no core ids ($cm stays $null), so its count is unread (fail closed).
+            $bg = @{}; $nd = @{}; $gs = @{}; $bc = @{}; $cm = $null
             $o = 0
             while ($o + 8 -le $len) {
                 $size = $m::ReadInt32($buf, $o + 4)
@@ -4789,7 +4792,7 @@ function Get-CorePartitionTopology {
                         $mask = $m::ReadInt64($buf, $at); $grp = [int]$m::ReadInt16($buf, $at + 8)
                         for ($bit = 0; $bit -lt 64; $bit++) {
                             if (-not (($mask -shr $bit) -band 1)) { continue }
-                            if ($rel -eq 0) { $bg["$grp,$bit"] = [int]$m::ReadByte($buf, $o + 9); $gs[$grp] = $true }
+                            if ($rel -eq 0) { $bg["$grp,$bit"] = [int]$m::ReadByte($buf, $o + 9); $bc["$grp,$bit"] = $o; $gs[$grp] = $true }
                             else { $node = [int]$m::ReadInt32($buf, $o + 8); if (-not $nd.ContainsKey($node)) { $nd[$node] = @() }; $nd[$node] += ,@($grp, $bit) }
                         }
                     }
@@ -4802,9 +4805,9 @@ function Get-CorePartitionTopology {
                     $ord = 0
                     foreach ($gb in @($nd[$n] | Sort-Object { $_[0] * 1000 + $_[1] })) { $map["$n,$ord"] = $bg["$($gb[0]),$($gb[1])"]; $ord++ }
                 }
-            } else { $map = $bg }
+            } else { $map = $bg; $cm = $bc }
         } finally { $m::FreeHGlobal($buf) }
-        return @{ map = $map; reason = $null }
+        return @{ map = $map; cores = $cm; reason = $null }
     } catch { return @{ map = @{}; reason = [string]$_.Exception.Message } }
 }
 
@@ -4831,6 +4834,39 @@ function Test-CorePartitionMaskClass($Map, [int64]$BenchMask, [int64[]]$LowMasks
         if ($low -ne 0 -and ($low -band (-bnot $e)) -ne 0) { return [pscustomobject]@{ ok = $false; reason = "low-mask-not-all-e ($(Format-CorePartitionMask $low) vs E $(Format-CorePartitionMask $e))"; pMask = $p; eMask = $e; logical = $n } }
     }
     [pscustomobject]@{ ok = $true; reason = $null; pMask = $p; eMask = $e; logical = $n }
+}
+
+# PURE (job only; the helper's command line has no room). PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r8 (adversary e383b5db A4): the number of physical
+# cores whose logical CPUs are highest-class. $Map is the helper record's topology ('g,b' -> EfficiencyClass), $Cores its topologyCores ('g,b' -> the
+# logical CPU's parent RelationProcessorCore record, unique per physical core). $null (a spec gating the count then fails closed) when either is
+# missing, the host has one class, or a highest-class CPU has no core id: 8 SMT P cores and 16 single-thread P cores share their masks and count.
+function Get-CorePartitionPCoreCount($Map, $Cores) {
+    if ($null -eq $Map -or $null -eq $Cores) { return $null }
+    $m = @{}; foreach ($pr in @($Map.PSObject.Properties | ? { $_.MemberType -eq 'NoteProperty' })) { $m[$pr.Name] = $pr.Value }
+    if ($Map -is [Collections.IDictionary]) { $m = $Map }
+    $c = @{}; foreach ($pr in @($Cores.PSObject.Properties | ? { $_.MemberType -eq 'NoteProperty' })) { $c[$pr.Name] = $pr.Value }
+    if ($Cores -is [Collections.IDictionary]) { $c = $Cores }
+    $classes = @($m.Values | ForEach-Object { [int]$_ } | Sort-Object -Unique)
+    if ($classes.Count -lt 2) { return $null }
+    $ids = [Collections.Generic.HashSet[string]]::new()
+    foreach ($k in @($m.Keys)) {
+        if ([int]$m[$k] -ne $classes[-1]) { continue }
+        $id = (ConvertFrom-CorePartitionNumber $c[$k] 'int64').value
+        if ($null -eq $id) { return $null }
+        [void]$ids.Add([string]$id)
+    }
+    $ids.Count
+}
+
+# PURE. PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r8 (adversary e383b5db A3): the helper's own-mask fold over the measured window. $Polls holds one
+# (QPC ms when the read returned, mask) pair per poll since the launch instant, mask -1 for a read that failed; $EndMs is the job's measured-end
+# stamp on the same clock (MLV_CP_END), $null when it was not read. A read stamped after the end is outside the window and dropped; no end stamp
+# is an unread window (Or = -1). And starts at -1 and Or at 0, so a window with no poll keeps And -ne Or and is never applied. Returns @(And, Or).
+function Get-CorePartitionAffinityFold($Polls, $EndMs) {
+    $a = [int64]-1; $o = [int64]0
+    if ($null -eq $EndMs) { return @($a, [int64]-1) }
+    foreach ($x in $Polls) { if ([double]$x[0] -le [double]$EndMs) { $a = $a -band [int64]$x[1]; $o = $o -bor [int64]$x[1] } }
+    @($a, $o)
 }
 
 # PURE. sol r6 CP-07: the ONE guarded parse for every number read from the helper's record or a feed mark. A JSON number (any .NET numeric type
@@ -5347,6 +5383,15 @@ function Test-CorePartitionHelperRecordShape($Record) {
             if ($null -ne $t.ok -and $t.ok -isnot [bool]) { return 'helper-record-malformed' }
             $num.Add(@($t.pMask, 'int64')); $num.Add(@($t.eMask, 'int64')); $num.Add(@($t.logical, 'int64'))
         }
+        # PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r8 (adversary e383b5db A3, A4): each own-mask read is a [QPC ms, mask] pair of two numbers, and each
+        # logical CPU's core id is a number; anything else (a missing half, a null, a string) makes the record unusable
+        if ($null -ne $Record.helperPolls) {
+            foreach ($x in @($Record.helperPolls)) {
+                if (@($x).Count -ne 2 -or $null -eq $x[0] -or $null -eq $x[1]) { return 'helper-record-malformed' }
+                $num.Add(@($x[0], 'double')); $num.Add(@($x[1], 'int64'))
+            }
+        }
+        if ($null -ne $Record.topologyCores) { foreach ($pr in @($Record.topologyCores.PSObject.Properties | Where-Object { $_.MemberType -eq 'NoteProperty' })) { $num.Add(@($pr.Value, 'int64')) } }
         if ($null -ne $Record.app) { foreach ($n in @('pid', 'startUtcTicks', 'affinityFirst', 'affinityLast', 'affinityAnd', 'affinityOr')) { $num.Add(@($Record.app.$n, 'int64')) } }
         foreach ($i in @(@($Record.instances) + @($Record.others) | Where-Object { $null -ne $_ })) {
             # CORE-PARTITION-HELPER-PID-REUSE-1: whether a held handle pinned the process's pid is a JSON flag or absent (0 or a string would compare as a flag)
@@ -5554,7 +5599,7 @@ function Test-CorePartitionMeasuredApp($Helper, [int64]$MeasuredPid, [int64]$Mea
 # $MeasuredPid, $MeasuredStartTicks, $MeasuredEndTicks (sol r4 CP-02): the app evidence is used only when Test-CorePartitionMeasuredApp binds it to them.
 # $PublishWhy (sol r4 CP-05): set when core-partition.json was not published; every acceptance flag is then false with that reason.
 # $ClockSkewMs (r8 A1): the job's own wall/monotonic gap across the measured window, for Test-CorePartitionMeasuredApp.
-function Get-CorePartitionScalars($Helper, $Feed, [int64]$BenchMask, [int64]$LoadMask, [int]$LoadThreads, $Workers, [string]$HelperWhy, [bool]$HelperNotReady, [int64]$MeasuredPid, [string]$PublishWhy, [int64]$MeasuredStartTicks, [int64]$MeasuredEndTicks, $ClockSkewMs = 0, [int64]$MeasuredExitTicks = 0, $RunnerElapsedMonoMs = $null, [int64]$HelperAffinity = 0) {
+function Get-CorePartitionScalars($Helper, $Feed, [int64]$BenchMask, [int64]$LoadMask, [int]$LoadThreads, $Workers, [string]$HelperWhy, [bool]$HelperNotReady, [int64]$MeasuredPid, [string]$PublishWhy, [int64]$MeasuredStartTicks, [int64]$MeasuredEndTicks, $ClockSkewMs = 0, [int64]$MeasuredExitTicks = 0, $RunnerElapsedMonoMs = $null, [int64]$HelperAffinity = 0, $HelperEndMonoMs = $null) {
     $why = [ordered]@{}
     $h = $Helper
     # sol r6 CP-07: a record with a number that does not parse is no record (its reason is appended to the helper's), so nothing below can throw on it.
@@ -5601,15 +5646,26 @@ function Get-CorePartitionScalars($Helper, $Feed, [int64]$BenchMask, [int64]$Loa
     # requested one ($HelperAffinity, the job's -CorePartitionHelperMask or its load mask) at its final read AND at every poll of the measured
     # window (helperAffinityAnd / helperAffinityOr, folded by the helper once the launch instant is known). No request or no history: false.
     $hAnd = $null; $hOr = $null
-    if ($null -ne $h) { $hAnd = (ConvertFrom-CorePartitionNumber $h.helperAffinityAnd 'int64').value; $hOr = (ConvertFrom-CorePartitionNumber $h.helperAffinityOr 'int64').value }
+    # r8 (adversary e383b5db A3): a record with helperPolls (every current helper) is folded here over the reads at or before $HelperEndMonoMs, the
+    # job's measured-end stamp on the QPC clock. Each read carries the helper's stopwatch ms, so the end goes onto that base by the record's monoBaseMs
+    # (the QPC ms its stopwatch started at); either one missing leaves the window unread (Or = -1). A record without helperPolls keeps its own And / Or.
+    if ($null -ne $h -and $null -ne $h.PSObject.Properties['helperPolls']) {
+        $hpBase = (ConvertFrom-CorePartitionNumber $h.monoBaseMs 'double').value
+        $hf = Get-CorePartitionAffinityFold @($h.helperPolls) $(if ($null -ne $hpBase -and $null -ne $HelperEndMonoMs) { [double]$HelperEndMonoMs - $hpBase })
+        $hAnd = $hf[0]; $hOr = $hf[1]
+    }
+    elseif ($null -ne $h) { $hAnd = (ConvertFrom-CorePartitionNumber $h.helperAffinityAnd 'int64').value; $hOr = (ConvertFrom-CorePartitionNumber $h.helperAffinityOr 'int64').value }
     $helperApplied = (-not $notReady -and $HelperAffinity -ne 0 -and $helperAff -eq $HelperAffinity -and $hAnd -eq $HelperAffinity -and $hOr -eq $HelperAffinity)
     # A4: the topology the helper classified, as gateable scalars (group-0 P and E masks, every logical CPU of every group)
-    $topoP = $null; $topoE = $null; $topoN = $null
+    # r8 (adversary e383b5db A4): and the physical P-core count from the record's topology and topologyCores ($null on a record without them, which a
+    # spec gating 8 fails)
+    $topoP = $null; $topoE = $null; $topoN = $null; $topoPc = $null
     if ($null -ne $h -and $null -ne $h.topologyCheck) {
         $v = (ConvertFrom-CorePartitionNumber $h.topologyCheck.pMask 'int64').value; if ($null -ne $v) { $topoP = Format-CorePartitionMask $v }
         $v = (ConvertFrom-CorePartitionNumber $h.topologyCheck.eMask 'int64').value; if ($null -ne $v) { $topoE = Format-CorePartitionMask $v }
         $topoN = (ConvertFrom-CorePartitionNumber $h.topologyCheck.logical 'int64').value
     }
+    if ($null -ne $h) { $topoPc = Get-CorePartitionPCoreCount $h.topology $h.topologyCores }
     # r10 B4 (sol r9 B4): the measured app's load session counts only when every one of its workers joined (load.joined, the helper's Halt()); a
     # worker that outlived its join is that session's typed refusal, and a record without the outcome proves nothing
     $joinWhy = $(if ($null -eq $load -or $load.joined -isnot [bool]) { 'load-join-unverified' } elseif (-not $load.joined) { 'load-worker-not-joined' })
@@ -5651,6 +5707,7 @@ function Get-CorePartitionScalars($Helper, $Feed, [int64]$BenchMask, [int64]$Loa
         corePartitionPMask = $topoP
         corePartitionEMask = $topoE
         corePartitionLogicalCpus = $topoN
+        corePartitionPCores = $topoPc
         corePartitionNullReasons = $(if ($why.Count -gt 0) { (@($why.Keys | ForEach-Object { "$_=$($why[$_])" }) -join ';') } else { $null })
     }
 }
@@ -5796,14 +5853,14 @@ $bench = [int64]$env:MLV_CP_BENCH; $lm = [int64]$env:MLV_CP_LOAD; $hm = [int64]$
 # step, backward or forward, moves it.
 $deadline = [int64]$env:MLV_CP_DEADLINE_MS
 $rec =[ordered]@{ schema = 'mlv-app/core-partition-helper/v1'; pid = $PID; startedUtc = $dt::UtcNow.ToString('o'); topology = $null; topologyReason = $null; topologyCheck = $null
-    helperAffinityObserved = $null; helperAffinityAnd = -1; helperAffinityOr = 0;helperPriorityObserved = $null; app = $null; instances = @(); load = [ordered]@{ threads = $threads; bytes = [int64]0; seconds = 0.0; sessions = 0 }; samples = @(); errors = @(); endedBy = $null; endedUtc = $null; clockSkewMaxMs = 0.0 }
+    helperAffinityObserved = $null; helperPriorityObserved = $null; app = $null; instances = @(); load = [ordered]@{ threads = $threads; bytes = [int64]0; seconds = 0.0; sessions = 0 }; samples = @(); errors = @(); endedBy = $null; endedUtc = $null; clockSkewMaxMs = 0.0 }
 # r8: the ready marker and the record's MAC are HMACs under the job's key (A4); each wall-clock read in the poll loop keeps the largest gap between
 # wall-clock and monotonic elapsed time since this instant in clockSkewMaxMs (A1).
 $u8 = [Text.Encoding]::UTF8; $hk = [Security.Cryptography.HMACSHA256]::new($u8.GetBytes([string]$env:MLV_CP_NONCE))
 $c0 = $dt::UtcNow.Ticks; $rec.monoBaseMs = [Diagnostics.Stopwatch]::GetTimestamp() / [double][Diagnostics.Stopwatch]::Frequency * 1000; $cw = [Diagnostics.Stopwatch]::StartNew(); $ms = { $cw.ElapsedMilliseconds }
 $clk = { $t = $dt::UtcNow.Ticks; $g = [math]::Abs(($t - $c0) / 1e4 - $cw.Elapsed.TotalMilliseconds); if ($g -gt $rec.clockSkewMaxMs) { $rec.clockSkewMaxMs = $g }; $t }
 $errs = [Collections.Generic.List[string]]::new()
-$lo = [Collections.Generic.List[object]]; $sm = $lo::new(); $ins = $lo::new()
+$lo = [Collections.Generic.List[object]]; $sm = $lo::new(); $ins = $lo::new(); $rec.helperPolls = $hp = $lo::new()
 # adversary pass 5 A2 (8ad00092): what finally reads exists before anything that can throw, so a failure before the first poll still publishes its error
 $others = $lo::new(); $pn = @{}
 $un = { param($i) $others.Add(@{ pid = $i; unidentified = 1 }); $pn.Remove($i) }
@@ -5819,7 +5876,7 @@ try {
     $topo = Get-CorePartitionTopology
     $tm = [ordered]@{}; foreach ($k in @($topo.map.Keys | sort)) { $tm[$k] = $topo.map[$k] }
     $rec.topology = $tm; $rec.topologyReason = $topo.reason
-    $rec.topologyCheck = Test-CorePartitionMaskClass $topo.map $bench @($lm, $hm)
+    $rec.topologyCheck = Test-CorePartitionMaskClass $topo.map $bench @($lm, $hm); $rec.topologyCores = $topo.cores
     # r10 B4 (sol r9 B4 = adversary r9 5592421d A3): one object per load session. A worker reads only its own session's stop flag and adds only to
     # its own session's bytes, so a worker that outlives Join (descheduled) can never enter a later session; Halt() (pwsh binds no instance method named End) returns false when any worker
     # did not join, and the owning instance records it (loadJoined), which the job refuses for that session (load-worker-not-joined).
@@ -5909,7 +5966,10 @@ public sealed class MlvCorePartitionLoad {
             # PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r2 (A3): the helper's own mask at every poll of the measured window, folded (And / Or). r3: the fold
             # starts from And = -1 (every bit) and Or = 0 (the record's initial values), so a record with no poll keeps And -ne Or and is never applied.
             # r4 (adversary e383b5db A2): a failed read of the helper's own mask is an unread poll; Or = -1 fails helperAffinityApplied.
-            try { $v = [int64][Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity; $rec.helperAffinityAnd = $rec.helperAffinityAnd -band $v; $rec.helperAffinityOr = $rec.helperAffinityOr -bor $v } catch { $rec.helperAffinityOr = -1 }
+            # r8 (adversary e383b5db A3): each read goes to the record (helperPolls) with the stopwatch ms it returned (monoBaseMs + that = QPC ms), -1
+            # for a failed read; the JOB folds them (Get-CorePartitionAffinityFold) over the reads at or before its own measured-end stamp, so a poll
+            # after the end never counts, however late the stop file lands.
+            try { $v = [int64][Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity } catch { $v = -1 }; $hp.Add(@($cw.Elapsed.TotalMilliseconds, $v))
             $ps = @(Get-Process -Name $appName -ea 0)
             foreach ($p in $ps) {
                 # The handle is opened before the reads and kept with a pending entry ($pe.o). While the process it holds has not exited, that process holds the pid,
@@ -7182,14 +7242,14 @@ if ($cpPublication.unrecorded) {
     Write-Output "RESULT=CORE_PARTITION_UNRECORDED REASON=core-partition-json-unpublished+unpublished-status-unwritten ARTIFACTS=$Pub"
     exit 32
 }
-$corePartitionScalars = Get-CorePartitionScalars $corePartitionHelperRecord $corePartitionFeedSummary $CorePartitionBenchMask $CorePartitionLoadMask $CorePartitionLoadThreads (Get-CorePartitionWorkerThreads $rawLog) $corePartitionHelperWhy $corePartitionHelperNotReady $corePartitionMeasuredPid $corePartitionPublishWhy $corePartitionMeasuredStartTicks $corePartitionMeasuredEndTicks $corePartitionJobClockSkewMs $corePartitionMeasuredExitTicks $corePartitionMeasuredRunnerElapsedMonoMs $CorePartitionHelperAffinity
+$corePartitionScalars = Get-CorePartitionScalars $corePartitionHelperRecord $corePartitionFeedSummary $CorePartitionBenchMask $CorePartitionLoadMask $CorePartitionLoadThreads (Get-CorePartitionWorkerThreads $rawLog) $corePartitionHelperWhy $corePartitionHelperNotReady $corePartitionMeasuredPid $corePartitionPublishWhy $corePartitionMeasuredStartTicks $corePartitionMeasuredEndTicks $corePartitionJobClockSkewMs $corePartitionMeasuredExitTicks $corePartitionMeasuredRunnerElapsedMonoMs $CorePartitionHelperAffinity $corePartitionSmokeEndMonoMs
 '@ + "`n" + $cpClose + "`n" + $cpMetricsAnchor)
     $cpMetricsAt = $text.IndexOf($cpMetricsAnchor, [StringComparison]::Ordinal)
     $cpKeysAnchor = '    cpuFrames = $gpuSummary.cpuFrames' + $cpEol
     $cpKeysAt = $text.IndexOf($cpKeysAnchor, $cpMetricsAt, [StringComparison]::Ordinal)
     if ($cpKeysAt -lt 0) { throw 'CORE_PARTITION_SUMMARY_ANCHOR_MISSING the success summary has no cpuFrames line to put the core-partition scalars after' }
     $cpKeyNames = @('corePartitionTelemetry', 'corePartitionTopologyOk', 'appAffinityObserved', 'benchAffinityRequested', 'benchAffinityApplied', 'partitionLoadMask', 'partitionLoadThreads', 'partitionLoadApplied', 'partitionLoadGBps',
-        'pkgWattsMean', 'pkgWattsMax', 'pkgTempCMean', 'pkgTempCMax', 'pkgThrottledRows', 'pkgTempCAtStart', 'pcoreMHzMean', 'ecoreMHzMean', 'pcoreParkedSampleFraction', 'playbackWorkerThreads', 'helperAffinityApplied', 'corePartitionPMask', 'corePartitionEMask', 'corePartitionLogicalCpus', 'corePartitionNullReasons')
+        'pkgWattsMean', 'pkgWattsMax', 'pkgTempCMean', 'pkgTempCMax', 'pkgThrottledRows', 'pkgTempCAtStart', 'pcoreMHzMean', 'ecoreMHzMean', 'pcoreParkedSampleFraction', 'playbackWorkerThreads', 'helperAffinityApplied', 'corePartitionPMask', 'corePartitionEMask', 'corePartitionLogicalCpus', 'corePartitionPCores', 'corePartitionNullReasons')
     $cpKeyLines = @("    $cpOpen") + @($cpKeyNames | ForEach-Object { "    $_ = `$corePartitionScalars['$_']" }) + @("    $cpClose")
     $text = $text.Substring(0, $cpKeysAt + $cpKeysAnchor.Length) + (($cpKeyLines -join $cpEol) + $cpEol) + $text.Substring($cpKeysAt + $cpKeysAnchor.Length)
     # r14 (sol r13d B1): region 4, the shared finalization boundary. The job's outer finally runs on every exit from its try (each failure

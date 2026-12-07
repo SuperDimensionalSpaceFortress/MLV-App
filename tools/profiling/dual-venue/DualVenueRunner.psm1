@@ -7984,6 +7984,13 @@ function Resolve-DvJobOutcome {
     [pscustomobject]@{ outcome = 'FAIL'; detail = $ResultToken }
 }
 
+# PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r8 (adversary e383b5db A5): true when $Value is a number as ConvertFrom-Json yields one (an integer or a float
+# type), never a boolean, a string or a collection.
+function Test-DvCriteriaNumber($Value) {
+    $Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal] -or $Value -is [single] -or $Value -is [System.Numerics.BigInteger] -or
+        $Value -is [int16] -or $Value -is [byte] -or $Value -is [sbyte] -or $Value -is [uint16] -or $Value -is [uint32] -or $Value -is [uint64]
+}
+
 function Test-DvCriteria {
     <#
     .SYNOPSIS
@@ -8012,8 +8019,10 @@ function Test-DvCriteria {
             # PLAYBACK-LOOK-ASSIST-ONOFF-AB-1 (adversary A1 on 2180ebe6): a criterion whose value is a boolean is met only by a real boolean. PowerShell's coercive
             # `0 -eq $false` / `'false' -eq $false` made a summary lookAssistForced of 0 or "false" pass the Look-Assist-OFF arm (and `1`/"True" the ON arm); every
             # caller (Invoke-VenueLeg, the export outcome, Test-DvReceiptValid) shares this evaluator. Numeric and string criteria compare as before.
-            'eq' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -eq $want) } else { $actual -eq $want }) }
-            'ne' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -ne $want) } else { $actual -ne $want }) }
+            # PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r8 (adversary e383b5db A5): the same for a number. `$true -eq 32` and `'32' -eq 32` are true (the right side
+            # is coerced to the left's type), so a numeric value is met only by a JSON number (an integer or a float), never a boolean, a string or an array.
+            'eq' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -eq $want) } elseif (Test-DvCriteriaNumber $want) { (Test-DvCriteriaNumber $actual) -and ($actual -eq $want) } else { $actual -eq $want }) }
+            'ne' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -ne $want) } elseif (Test-DvCriteriaNumber $want) { (Test-DvCriteriaNumber $actual) -and ($actual -ne $want) } else { $actual -ne $want }) }
             'gt' { $ok = ([double]$actual -gt [double]$want) }
             'ge' { $ok = ([double]$actual -ge [double]$want) }
             'lt' { $ok = ([double]$actual -lt [double]$want) }

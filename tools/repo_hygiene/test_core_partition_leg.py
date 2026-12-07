@@ -993,7 +993,9 @@ class CorePartitionGeneratorTests(unittest.TestCase):
                 measured = text.index("Publish-AttrCudaText -Path $corePartitionMeasuredFile")
                 self.assertLess(measured, text.index("Publish-AttrCudaText -Path $corePartitionStopFile"), "the measured pid must reach the helper before it stops")
                 # r8 A1: and the job's own wall/monotonic clock gap; r3 (adversary f5182886 A1): and the runner's monotonic launch..end
-                self.assertIn("$corePartitionHelperWhy $corePartitionHelperNotReady $corePartitionMeasuredPid $corePartitionPublishWhy $corePartitionMeasuredStartTicks $corePartitionMeasuredEndTicks $corePartitionJobClockSkewMs $corePartitionMeasuredExitTicks $corePartitionMeasuredRunnerElapsedMonoMs $CorePartitionHelperAffinity\n", text)
+                self.assertIn("$corePartitionHelperWhy $corePartitionHelperNotReady $corePartitionMeasuredPid $corePartitionPublishWhy $corePartitionMeasuredStartTicks $corePartitionMeasuredEndTicks $corePartitionJobClockSkewMs $corePartitionMeasuredExitTicks $corePartitionMeasuredRunnerElapsedMonoMs $CorePartitionHelperAffinity $corePartitionSmokeEndMonoMs\n", text)
+                # r8 (adversary e383b5db A3): the end the helper's own-mask fold is bounded by is the smoke-end stamp, taken as the smoke call returns
+                self.assertLess(text.index("$corePartitionSmokeEndMonoMs = Get-CorePartitionMonoMs"), text.index("Publish-AttrCudaText -Path $corePartitionStopFile"))
                 self.assertIn("ConvertTo-CorePartitionUtcTicks $cpRunnerProcess.startedAtUtc", text)
                 for fn in ("function Test-CorePartitionMeasuredApp", "function Get-CorePartitionFeedHandleInfo", "function ConvertTo-CorePartitionUtcTicks", "function Get-CorePartitionClockSkewMs",
                            "function Test-CorePartitionReadyMarker", "function Get-CorePartitionReadyToken", "function Get-CorePartitionMonoMs"):
@@ -1333,20 +1335,19 @@ class CorePartitionGeneratorTests(unittest.TestCase):
             for name in ("function Get-CorePartitionTopology", "function Test-CorePartitionMaskClass", "function Format-CorePartitionMask", "MlvCorePartitionLoad",
                          "ReadCategory()", "'Parking Status'", "MLV_CP_DEADLINE_MS", "$cw.ElapsedMilliseconds -ge $deadline",
                          # r3 (adversary 3de0b9ef A1, A3): the per-poll folds of the app's and the helper's own mask reach the encoded helper
-                         "$q.r.affinityAnd=$q.r.affinityAnd -band $v", "$rec.helperAffinityAnd=$rec.helperAffinityAnd -band $v", "logical=$n",
-                         # r4 (adversary e383b5db A2, A6): a failed read of the helper's own mask breaks its fold; the uniform refusal carries the count
-                         "catch {$rec.helperAffinityOr=-1}", "logical=$Map.Count",
-                         # r8 (adversary e383b5db A3): the helper stamps each own-mask read and folds only those at or before the job's end stamp;
-                         # A4: the topology carries each logical CPU's physical core and the check counts the P cores
-                         "function Get-CorePartitionAffinityFold", "MLV_CP_END", "Get-CorePartitionAffinityFold $hp $ee", "-Cores $topo.cores", "pCores=$pc"):
+                         # r8: the helper's own-mask fold moved into Get-CorePartitionAffinityFold (pinned below), fed by the stamped reads
+                         "$q.r.affinityAnd=$q.r.affinityAnd -band $v", "logical=$n",
+                         # r4 (adversary e383b5db A2, A6): a failed read of the helper's own mask breaks its fold; the uniform refusal carries the count.
+                         # r8 (adversary e383b5db A3): every own-mask read goes to the record with its stopwatch ms (-1 for a failed read, Or = -1 in
+                         # the job's fold); the job folds them against its own end stamp (Get-CorePartitionScalars -HelperEndMonoMs)
+                         "try {$v=[int64][Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity} catch {$v=-1};$hp.Add(@($cw.Elapsed.TotalMilliseconds,$v))",
+                         "$rec.helperPolls=$hp=$lo::new()", "logical=$Map.Count",
+                         # r8 (adversary e383b5db A4): the topology keeps each logical CPU's parent core record and the record carries it
+                         "$bc[\"$grp,$bit\"]=$o", "cores=$cm", "$rec.topologyCores=$topo.cores"):
                 self.assertIn(name, src, f.name)
-            # r8 (A3): the job publishes the end stamp right after taking it, before the measured pid and the stop file
-            text = f.read_text(encoding="utf-8")
-            self.assertIn("$cpPsi.Environment['MLV_CP_END'] = $corePartitionEndFile", text)
-            end_pub = text.index("Publish-AttrCudaText -Path $corePartitionEndFile -Value ([string]$corePartitionSmokeEndMonoMs)")
-            self.assertLess(text.index("$corePartitionSmokeEndMonoMs = Get-CorePartitionMonoMs"), end_pub)
-            self.assertLess(end_pub, text.index("$corePartitionJobProc.ProcessorAffinity = [IntPtr]"), "published before any cleanup")
-            self.assertLess(end_pub, text.index("Publish-AttrCudaText -Path $corePartitionStopFile"))
+            # r8: the fold and the P-core count run in the job (the helper's command line has no room for them)
+            self.assertNotIn("Get-CorePartitionAffinityFold", src, f.name)
+            self.assertNotIn("helperAffinityAnd", src, f.name)
             # r4 (adversary e383b5db A1): both unread app polls break the fold (the failed affinity read and the unknown liveness)
             self.assertEqual(src.count("$q.r.affinityOr=-1"), 2, f.name)
             self.assertLess(len(m.group(1)), 32000)
@@ -5786,19 +5787,31 @@ $r.foldEdges = $(if ($hasFold) { @(
     (Get-CorePartitionAffinityFold $one1 8000),     # every poll after the end: And = -1, Or = 0 (never applied)
     (Get-CorePartitionAffinityFold ([Collections.Generic.List[object]]::new()) 30000)) } else { $null })
 # r8 (adversary e383b5db A4): sixteen single-thread P cores and eight two-thread P cores publish the same masks and count; the physical P-core
-# count (topologyCheck.pCores, from each logical CPU's RelationProcessorCore record) tells them apart
-$m16 = @{}; $c16 = @{}; $m8 = @{}; $c8 = @{}
-for ($i = 0; $i -lt 32; $i++) { $m16["0,$i"] = $(if ($i -lt 16) { 1 } else { 0 }); $m8["0,$i"] = $m16["0,$i"]; $c16["0,$i"] = $i; $c8["0,$i"] = $(if ($i -lt 16) { [math]::Floor($i / 2) } else { 100 + $i }) }
-$hasCores = (Get-Command Test-CorePartitionMaskClass).Parameters.ContainsKey('Cores')
-$x16 = @{}; $x8 = @{}; if ($hasCores) { $x16.Cores = $c16; $x8.Cores = $c8 }
-$tc16 = Test-CorePartitionMaskClass $m16 65535 @(786432) @x16
-$tc8 = Test-CorePartitionMaskClass $m8 65535 @(786432) @x8
-$tcNo = Test-CorePartitionMaskClass $m8 65535 @(786432)
-$r.pCores = @($tc16.pCores, $tc8.pCores, $tcNo.pCores, $tc16.pMask, $tc8.pMask, $tc16.logical, $tc8.logical)
-$s8 = S (Rec $steady -Topo '"ok":true,"reason":null,"pMask":65535,"eMask":4294901760,"logical":32,"pCores":8') $p
-$s16 = S (Rec $steady -Topo '"ok":true,"reason":null,"pMask":65535,"eMask":4294901760,"logical":32,"pCores":16') $p
-$sNo = S (Rec $steady) $p
-$r.pCoresScalar = @($s8.corePartitionPCores, $s16.corePartitionPCores, $sNo.corePartitionPCores)
+# count (Get-CorePartitionPCoreCount over the record's topology and topologyCores, each logical CPU's RelationProcessorCore record) tells them apart
+$m16 = [ordered]@{}; $c16 = [ordered]@{}; $c8 = [ordered]@{}
+for ($i = 0; $i -lt 32; $i++) { $m16["0,$i"] = $(if ($i -lt 16) { 1 } else { 0 }); $c16["0,$i"] = 1000 + 48 * $i; $c8["0,$i"] = $(if ($i -lt 16) { [int64](1000 + 48 * [math]::Floor($i / 2)) } else { 5000 + 48 * $i }) }
+$hasCount = [bool](Get-Command Get-CorePartitionPCoreCount -ea 0)
+$tc16 = Test-CorePartitionMaskClass $m16 65535 @(786432)
+$c8Missing = [ordered]@{}; foreach ($k in $c8.Keys) { if ($k -ne '0,3') { $c8Missing[$k] = $c8[$k] } }
+$mU = [ordered]@{}; foreach ($k in $m16.Keys) { $mU[$k] = 0 }
+$r.pCores = $(if ($hasCount) { @((Get-CorePartitionPCoreCount $m16 $c16), (Get-CorePartitionPCoreCount $m16 $c8), (Get-CorePartitionPCoreCount $m16 $null), (Get-CorePartitionPCoreCount $m16 $c8Missing), (Get-CorePartitionPCoreCount $mU $c8), $tc16.pMask, $tc16.logical) } else { $null })
+# and the scalar, from a record that carries them as JSON (the helper writes both maps)
+function RecTopo($Cores) { $j = '"topology":' + ($m16 | ConvertTo-Json -Compress); if ($null -ne $Cores) { $j += ',"topologyCores":' + ($Cores | ConvertTo-Json -Compress) }; $j }
+function RecWith([string]$Extra) {
+    ('{"topologyCheck":{"ok":true,"reason":null,"pMask":65535,"eMask":4294901760,"logical":32},' + $Extra + ',"helperAffinityObserved":786432,"helperAffinityAnd":786432,"helperAffinityOr":786432,"app":{"pid":5000,"startUtcTicks":639286128040000000,' + $steady + '},"load":{"seconds":0.0,"bytes":0,"joined":true},"samples":[],' + $one + '}') | ConvertFrom-Json
+}
+$r.pCoresScalar = @((S (RecWith (RecTopo $c8)) $p).corePartitionPCores, (S (RecWith (RecTopo $c16)) $p).corePartitionPCores, (S (Rec $steady) $p).corePartitionPCores, (S (RecWith (RecTopo $null)) $p).corePartitionPCores)
+$r.pCoresShape = @((Test-CorePartitionHelperRecordShape (RecWith ((RecTopo $c8) -replace '"0,3":1048', '"0,3":"x"'))), (Test-CorePartitionHelperRecordShape (RecWith (RecTopo $c8))))
+# r8 (adversary e383b5db A3) at the scalar: a record with helperPolls (stopwatch ms) and monoBaseMs is folded against the job's end stamp
+# (-HelperEndMonoMs, QPC ms). monoBaseMs 1000000, reads every 200 ms from 8400 to 31000 ms, a drift (65535) at 30200 ms; end 1030000 (= 30000 on the
+# helper's base) puts the drift after the end, end 1030400 puts it inside.
+$polls = (@(for ($t = 8400; $t -le 31000; $t += 200) { '[' + $t + ',' + $(if ($t -eq 30200) { 65535 } else { 786432 }) + ']' }) -join ',')
+function RecPolls([string]$Polls, [string]$Base = ',"monoBaseMs":1000000') { RecWith ('"helperPolls":[' + $Polls + ']' + $Base) }
+$hasEnd = (Get-Command Get-CorePartitionScalars).Parameters.ContainsKey('HelperEndMonoMs')
+function SE($Rec, $End) { $x = @{}; if ($hasEnd) { $x.HelperEndMonoMs = $End }; Get-CorePartitionScalars $Rec $feed $p 0 0 $w $null $false @mp -HelperAffinity 786432 @x }
+$r.pollScalar = @((SE (RecPolls $polls) 1030000).helperAffinityApplied, (SE (RecPolls $polls) 1030400).helperAffinityApplied, (SE (RecPolls $polls) $null).helperAffinityApplied,
+    (SE (RecPolls $polls '') 1030000).helperAffinityApplied, (SE (RecPolls '') 1030000).helperAffinityApplied, (SE (RecPolls ($polls -replace '\[9000,786432\]', '[9000,-1]')) 1030000).helperAffinityApplied)
+$r.pollShape = @((Test-CorePartitionHelperRecordShape (RecPolls '[8400]')), (Test-CorePartitionHelperRecordShape (RecPolls '[8400,true]')), (Test-CorePartitionHelperRecordShape (RecPolls '[null,786432]')), (Test-CorePartitionHelperRecordShape (RecPolls $polls)))
 $r | ConvertTo-Json -Depth 6 -Compress
 """
 
@@ -5891,10 +5904,21 @@ class HybridPCoreJobScalarTests(unittest.TestCase):
         self.assertEqual(edges[4], [-1, 0], "no poll at all")
 
     def test_r8_the_physical_p_core_count_tells_sixteen_single_thread_cores_from_eight_smt_cores(self) -> None:
-        """Adversary e383b5db A4: both layouts publish P 0x0FFFF / E 0xFFFF0000 / 32; only the P physical-core count differs (16 vs 8). A map with
-        no core identity publishes no count (null), so a spec gating 8 fails closed."""
-        self.assertEqual(self.r["pCores"], [16, 8, None, 65535, 65535, 32, 32])
-        self.assertEqual(self.r["pCoresScalar"], [8, 16, None])
+        """Adversary e383b5db A4: both layouts publish P 0x0FFFF / E 0xFFFF0000 / 32; only the P physical-core count differs (16 vs 8). No core map, a
+        P CPU without a core id or a one-class host publishes no count (null), so a spec gating 8 fails closed."""
+        self.assertIsNotNone(self.r["pCores"], "Get-CorePartitionPCoreCount is missing")
+        self.assertEqual(self.r["pCores"], [16, 8, None, None, None, 65535, 32])
+        # the scalar from a JSON record: 8 SMT cores, 16 single-thread cores, a record without topology, one without topologyCores
+        self.assertEqual(self.r["pCoresScalar"], [8, 16, None, None])
+        # a core id that is not a number (CP-07: a JSON number or numeric text) makes the record unusable
+        self.assertEqual(self.r["pCoresShape"], ["helper-record-malformed", None])
+
+    def test_r8_the_job_folds_the_helpers_stamped_reads_against_its_own_end_stamp(self) -> None:
+        """Adversary e383b5db A3 at the scalar: the drift read at 30200 ms (helper base) is outside a window that ends at 30000 and inside one that ends
+        at 30400. No end stamp, no monoBaseMs, no read, or an unread read inside the window fails helperAffinityApplied; a pair that is not two
+        numbers makes the record unusable."""
+        self.assertEqual(self.r["pollScalar"], [True, False, False, False, False, False])
+        self.assertEqual(self.r["pollShape"], ["helper-record-malformed"] * 3 + [None])
 
 
 if __name__ == "__main__":
