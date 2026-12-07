@@ -1259,6 +1259,41 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         for io in ("ReadAllText", "Test-Path", "Get-Content", "Join-Path", "[IO.File]"):
             self.assertNotIn(io, body, f"the gate must do no I/O ({io})")
 
+    def test_r6_r2_pass1_a1_a2_the_sample_is_bound_to_the_receipt_and_refuses_duplicates(self) -> None:
+        # adversary A1 on 0e2657ae, its input: a genuine PRESENTMON_UNAVAILABLE summary (12.5) whose INVALID receipt binds it (evidence.summaryJsonSha256), with
+        # ONLY its result changed to MEASUREMENT_CAPTURED after the receipt was published and BEFORE the one read. A2: the same leg with the root members
+        # "result":"PRESENTMON_UNAVAILABLE","result":"MEASUREMENT_CAPTURED" (ConvertFrom-Json keeps the last). On 0e2657ae both read countable and the INVALID leg
+        # was counted. A real receipt always carries evidence.summaryJsonSha256 (DualVenueRunner.psm1 builds it, Invoke-VenueLeg.ps1 fills it), so a summary
+        # that is not those bytes, a receipt that binds null or no hex, a receipt that is not the bytes the child published, and any repeated member fail closed.
+        import hashlib
+        pmu = json.dumps({"result": "PRESENTMON_UNAVAILABLE", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        swapped = pmu.replace("PRESENTMON_UNAVAILABLE", "MEASUREMENT_CAPTURED")
+        captured = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        dup = '{"result":"PRESENTMON_UNAVAILABLE","result":"MEASUREMENT_CAPTURED","cpuQuiescence":{"timeMeanPercent":12.5}}'
+        dup_nested = '{"result":"MEASUREMENT_CAPTURED","cpuQuiescence":{"timeMeanPercent":12.5,"timeMeanPercent":12.5}}'
+        sha = lambda s: hashlib.sha256(s.encode("utf-8")).hexdigest()
+        bind = lambda h: json.dumps({"evidence": {"summaryJsonSha256": h, "resultJsonSha256": "0" * 64}})
+        # name: (summary bytes, receipt body, expect-receipt-sha mode, want)
+        cases = {"bound-captured": (captured, bind(sha(captured)), "true", "12.5|True"),
+                 "a1-swapped-before-read": (swapped, bind(sha(pmu)), "true", "12.5|False"),
+                 "a2-duplicate-result": (dup, bind(sha(dup)), "true", "12.5|False"),
+                 "a2-duplicate-nested": (dup_nested, bind(sha(dup_nested)), "true", "12.5|False"),
+                 "binds-null": (captured, bind(None), "true", "12.5|False"),
+                 "binds-no-hex": (captured, bind("not-a-sha"), "true", "12.5|False"),
+                 "binds-upper-hex": (captured, bind(sha(captured).upper()), "true", "12.5|True"),
+                 "receipt-not-published-bytes": (captured, bind(sha(captured)), "wrong", "12.5|False"),
+                 "receipt-sha-empty": (captured, bind(sha(captured)), "empty", "12.5|False"),
+                 "receipt-duplicate-member": (captured, '{"evidence":{"summaryJsonSha256":"' + sha(captured) + '","summaryJsonSha256":"' + sha(captured) + '"}}', "true", "12.5|False"),
+                 "receipt-not-object": (captured, "[" + bind(sha(captured)) + "]", "true", "12.5|False")}
+        lines = []
+        for name, (body, receipt_body, mode, _want) in cases.items():
+            receipt = self._sample_receipt(f"bind-{name}", body)
+            receipt.write_bytes(receipt_body.encode("utf-8"))
+            expect = {"true": hashlib.sha256(receipt_body.encode("utf-8")).hexdigest().upper(), "wrong": "0" * 64, "empty": ""}[mode]
+            lines += [f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{expect}'", self.SAMPLE_OUT.format(name=name, outcome="INVALID")]
+        got = self._run_module(lines)
+        self.assertEqual(got, {name: want for name, (_b, _r, _m, want) in cases.items()})
+
     def test_r6_the_mean_reader_is_the_sample_readers_mean(self) -> None:
         # Get-VenueLegPreLoadMean keeps its contract for every other caller: it is the one sample read's mean, never a second reader that can drift from it
         module = MODULE.read_text(encoding="utf-8")
@@ -1268,7 +1303,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertNotIn("ReadAllText", body)
 
     def test_r6_both_counting_runners_apply_the_one_helper_before_they_count(self) -> None:
-        read = "$preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt; $preLoad = $preLoadSample.mean"
+        read = "$preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt -ExpectReceiptSha256 $receiptSha; $preLoad = $preLoadSample.mean"
         line = "if ($class -ceq 'QUIET_PRELOAD_OK' -and -not (Test-VenueLegTerminalSampleCountable -Sample $preLoadSample -Outcome $outcome)) { $class = 'QUIET_PRELOAD_NO_VERDICT' }"
         batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         chain = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")

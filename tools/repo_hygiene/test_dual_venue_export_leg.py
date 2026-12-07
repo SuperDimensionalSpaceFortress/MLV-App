@@ -4298,7 +4298,7 @@ ConvertTo-Json -InputObject $out -Compress -Depth 4
         (BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r2: that is now Get-VenueLegPreLoadSample, read once per leg; the chain's own wrapper is gone.)"""
         text = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
         self.assertNotIn("function Get-LegPreLoadMean", text)
-        self.assertEqual(text.count("$preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt"), 1)
+        self.assertEqual(text.count("$preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt -ExpectReceiptSha256 $receiptSha"), 1)
         self.assertNotIn("evidence') ([IO.Path]::GetFileNameWithoutExtension", text, "a second copy of the summary path is how the two drifted")
 
     def test_the_time_budget_fits_the_shipped_legs_and_long_windows(self) -> None:
