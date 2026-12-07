@@ -1146,7 +1146,12 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
                     receipt->setRawWhite( r.verdict.whiteToApply );
                     corrected = true;
                 }
-                if( corrected && autoLevelsMatchStamp( receipt ) ) receipt->setRawLevelsSource( SourceAuto );
+                /* r17 (adversary 25011b28 A13): and only when the verdict DECIDED both levels: Auto owns only decided levels
+                 * (levelsOwnership), so promoting over an abstained component (read as the header by autoLevelsMatchStamp)
+                 * dropped the pasted ownership of the component the data left standing */
+                if( corrected && r.verdict.black != Decision::Abstain && r.verdict.white != Decision::Abstain
+                 && autoLevelsMatchStamp( receipt ) )
+                    receipt->setRawLevelsSource( SourceAuto );
                 /* r15 (sol r14 B4): a complete judgement vouches for the pair it left standing.
                  * r16 (adversary dcdaa39e A1): and ONLY for that pair: a claim it corrected was contradicted, so recording
                  * it as judged kept the rejected 16200 on its next open with zero reads. An uncorrected claim is the pair
