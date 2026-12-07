@@ -2864,6 +2864,46 @@ _PY_BINOPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.m
               ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow, ast.LShift: operator.lshift,
               ast.RShift: operator.rshift, ast.BitOr: operator.or_, ast.BitXor: operator.xor, ast.BitAnd: operator.and_}
 _PY_UNARYOPS = {ast.UAdd: operator.pos, ast.USub: operator.neg, ast.Invert: operator.invert, ast.Not: operator.not_}
+# r21 (adversary A10/A11 on 2cfd95d1): the largest width or precision a folded format builds; a larger one, read by VALUE, declines.
+_PY_FOLD_WIDTH_MAX = 4096
+# The format-spec mini-language: [[fill]align][sign][z][#][0][width][grouping][.precision[grouping]][type].
+_PY_FORMAT_SPEC = re.compile(r"(?:.?[<>=^])?[+\- ]?z?#?0?(\d*)[,_]?(?:\.(\d*)[,_]?)?[A-Za-z%]?", re.DOTALL)
+# One printf-style conversion: %[(key)][flags][width or *][.precision or *][length]type.
+_PY_PRINTF_SPEC = re.compile(r"%(\([^)]*\))?[#0\- +]*(\*|\d*)(?:\.(\*|\d*))?[hlL]?(.)", re.DOTALL)
+
+
+def _py_format_spec_too_wide(spec: str, value) -> bool:
+    """True when format(VALUE, SPEC) would build an oversized value: its width, or (for a number) its precision, exceeds
+    _PY_FOLD_WIDTH_MAX by value -- {3:00001} is width 1, a str precision only truncates. A spec outside the mini-language declines."""
+    m = _PY_FORMAT_SPEC.fullmatch(spec)
+    if m is None:
+        return True
+    width, precision = (int(g) if g else 0 for g in m.groups())
+    return width > _PY_FOLD_WIDTH_MAX or (not isinstance(value, str) and precision > _PY_FOLD_WIDTH_MAX)
+
+
+def _py_printf_too_wide(fmt, args) -> bool:
+    """True when FMT % ARGS would build an oversized value: a conversion's width, or (for a number) its precision, exceeds
+    _PY_FOLD_WIDTH_MAX by value, a `*` one read from the ARGS item it consumes ("%*s" % (65537, "3")). A form Python refuses (a
+    mapping key with a tuple, too few items, a `*` that is no int) is left for the operator itself to refuse."""
+    text = fmt.decode("latin-1") if isinstance(fmt, bytes) else fmt
+    items, k = (list(args) if isinstance(args, tuple) else [args]), 0
+    for m in _PY_PRINTF_SPEC.finditer(text):
+        key, width, precision, conv = m.groups()
+        sizes = []
+        for part, bounded in ((width, True), (precision, conv not in "srab")):
+            if part == "*":
+                if key is not None or k >= len(items) or not isinstance(items[k], int):
+                    return False
+                sizes.append((abs(items[k]), bounded))
+                k += 1
+            elif part:
+                sizes.append((int(part), bounded))
+        if any(bounded and size > _PY_FOLD_WIDTH_MAX for size, bounded in sizes):
+            return True
+        if conv != "%" and key is None:
+            k += 1
+    return False
 
 
 def _py_constant_value(node: ast.AST, depth: int = 0):
@@ -2888,7 +2928,8 @@ def _py_constant_value(node: ast.AST, depth: int = 0):
             if value is _PY_NO_VALUE or not isinstance(spec, str) or len(spec) > 64:
                 return _PY_NO_VALUE
             value = {115: str, 114: repr, 97: ascii}.get(node.conversion, lambda x: x)(value)
-            if re.search(r"\d{5,}", spec):  # a width or precision this large builds an oversized value
+            # r21 (adversary A10 on 2cfd95d1): the width and precision are read by VALUE ({3:00001} is width 1), never by digit count
+            if _py_format_spec_too_wide(spec, value):
                 return _PY_NO_VALUE
             return format(value, spec)
         if isinstance(node, ast.UnaryOp) and type(node.op) in _PY_UNARYOPS:
@@ -2903,9 +2944,15 @@ def _py_constant_value(node: ast.AST, depth: int = 0):
                 seq, n = (left, right) if isinstance(left, (str, bytes, tuple)) else (right, left)
                 if not isinstance(n, int) or len(seq) * max(n, 0) > 1 << 16:
                     return _PY_NO_VALUE
-            if isinstance(node.op, ast.Mod) and isinstance(left, (str, bytes)) and re.search(r"\d{5,}", str(left)):
+            # r21 (adversary A11 on 2cfd95d1): a printf-style width or precision is read by value, a `*` one from its tuple item
+            # ("%*s" % (65537, "3")), so no conversion builds more than _PY_FOLD_WIDTH_MAX characters
+            if isinstance(node.op, ast.Mod) and isinstance(left, (str, bytes)) and _py_printf_too_wide(left, right):
                 return _PY_NO_VALUE
             if isinstance(node.op, (ast.Pow, ast.LShift)) and (big(right) or (isinstance(left, int) and left.bit_length() > 4096)):
+                return _PY_NO_VALUE
+            # r21 (A11 sibling): a power's result size is its base's bits times its exponent, so 2**4096 ** ... stays under the bound
+            if isinstance(node.op, ast.Pow) and isinstance(left, int) and isinstance(right, int) and abs(left) > 1 \
+                    and left.bit_length() * abs(right) > 1 << 16:
                 return _PY_NO_VALUE
             return _PY_BINOPS[type(node.op)](left, right)
     except Exception:  # noqa: BLE001 -- an operation Python refuses builds no value
@@ -3093,7 +3140,9 @@ def _ps_names_across_pieces(literal: str, names: re.Pattern) -> list[str]:
 # r20b (adversary A2 on 8f276280): the names a lint write by a run-time name would spell in its string pieces -- the marker or the host
 # list, a variable command or provider, a command run from a string -- and a call operator whose command is computed (& (...), & $x,
 # & 'name', . (...)). The lint does neither.
-_LINT_LITERAL_WRITE_NAMES = re.compile(r"hostmarker|hostnames|-variable|variable:|psvariable|invoke-expression|scriptblock|invokecommand")
+_LINT_LITERAL_WRITE_NAMES = re.compile(r"hostmarker|hostnames|-variable|variable:|psvariable|invoke-expression|scriptblock|invokecommand"
+                                       # r21 (A7 sibling on 2cfd95d1): an alias, function or content write named across pieces
+                                       r"|-alias|alias:|function:|-content|-itemproperty|add-type|addscript|addcommand")
 _PS_COMPUTED_CALL = re.compile(r"(?m)(?:^|[\s;|({=])[&.][ \t]*[($'\"]")
 # r20b (adversary A3 on 8f276280): the machine-name sources a launcher read by a run-time name would spell in its string pieces.
 _LAUNCHER_LITERAL_NAME_SOURCES = re.compile(r"env:|computername|machinename|gethostname")
@@ -3118,7 +3167,15 @@ _LINT_HOST_MARKER_WRITES = [("$hostMarker", "=", "<the pinned literal>"), ("Host
 _LINT_DYNAMIC_VARIABLE_WRITE = re.compile(r"(?i)\b(?:Set|New|Clear|Remove)-Variable\b|\b(?:Set|New|Clear|Remove)-Item\b|\bvariable:"
                                           r"|\bPSVariable\b|(?<![\w$.-])(?:sv|nv|set|clv|rv|si|ni)(?![\w-])"
                                           # r20b (A2 sibling on 8f276280): a variable fetched for a .Value write, or code run from text
-                                          r"|\bGet-Variable\b|\bInvoke-Expression\b|\bExecutionContext\b|(?<![\w$.-])(?:gv|iex)(?![\w-])")
+                                          r"|\bGet-Variable\b|\bInvoke-Expression\b|\bExecutionContext\b|(?<![\w$.-])(?:gv|iex)(?![\w-])"
+                                          # r21 (adversary A7 on 2cfd95d1): a command renamed at run time (an alias or a function
+                                          # made from a string), a variable written through a provider's content or item cmdlets
+                                          # (Set-Content variable:hostMarker), or code built from text in another runspace or type
+                                          r"|\b(?:Set|New|Import)-Alias\b|\balias:|\bfunction:|\b(?:Set|Add|Clear)-Content\b"
+                                          r"|\b(?:Copy|Move|Rename)-Item(?:Property)?\b|\b(?:Set|Clear|New|Remove)-ItemProperty\b"
+                                          r"|\bNew-PSDrive\b|\bscriptblock\b|\[powershell\]|\bAdd(?:Script|Command)\b|\bAdd-Type\b"
+                                          r"|\bInvoke-Command\b|\bImport-Module\b|(?<![\w$.-])(?:sal|nal|ipal|sc|ac|clc|cpi|cpp|copy|cp"
+                                          r"|mi|mp|move|mv|rni|rnp|ren|sp|clp|ndr|mount|icm|ipmo)(?![\w-])")
 _LINT_LISTS_ASSIGN = re.compile(r"(?i)\$lists[ \t]*=[ \t]*Get-LocalPlaybackLintWordLists[ \t]*\r?$", re.MULTILINE)
 # r20 fix iteration 1 (adversary A3 on b48bb912): a read is a member copied into a new array -- `@($lists.X)` or `@($lists.X | ...)` --
 # so neither `($lists.HostNames)[2] = ...` nor an alias of the member array can change the table.
@@ -3239,8 +3296,13 @@ def _hash_code_lines(text: str, path: Path) -> list[str]:
                 continue
             block_indent = None
         code, i, n = [], 0, len(line)
+        # r21 (adversary A8 on 2cfd95d1): the unquoted, unescaped text of the line so far, where an arithmetic `((` is counted; a
+        # quoted or escaped `((` (: '((') is an argument's text and opens no arithmetic, so a heredoc after it still opens.
+        bare: list[str] = []
+        escaped_next = False
         while i < n:
             ch = line[i]
+            was_quoted = bool(quote)
             if bracket:
                 end = line.find(bracket[0], i)
                 stop = n if end < 0 else end + len(bracket[0])
@@ -3268,7 +3330,7 @@ def _hash_code_lines(text: str, path: Path) -> list[str]:
                 # r20 fix iteration 1 (adversary A5 on b48bb912): a blank escaped by a backslash (`prefix\ #PC-MINI3`) is word text, so
                 # the `#` after it continues the word and opens no comment
                 break
-            elif not yaml and line[i - 1:i] != "<" and line[:i].count("((") <= line[:i].count("))") \
+            elif not yaml and line[i - 1:i] != "<" and "".join(bare).count("((") <= "".join(bare).count("))") \
                     and (m := _SHELL_HEREDOC_OPENER.match(line, i)):
                 # a here-string (<<<) opens nothing: its third `<` fails the match here and the guard above at the next `<`; an
                 # arithmetic shift ($((1 << 2))) is inside an open `((` and opens nothing either.
@@ -3278,6 +3340,11 @@ def _hash_code_lines(text: str, path: Path) -> list[str]:
                 code.append(m.group(0))
                 i = m.end()
                 continue
+            if not was_quoted and not quote:
+                bare.append(" " if escaped_next else ch)
+                escaped_next = not escaped_next and ch == "\\"
+            else:
+                escaped_next = False
             code.append(ch)
             i += 1
         out.append("".join(code))
@@ -3310,7 +3377,10 @@ def _hub_host_census_code_lines(path: Path, rel: str) -> list[str]:
                      if re.search(r"<:|:>|<%|%>|%:", r)]
         # r20 (adversary A6 on b2c1413f): a raw string's delimiter sits between two joined pieces (R"tag(VIRTUAL-)tag" R"tag(TEN)tag"),
         # and a delimiter is no joiner; each reading is read once more with every raw string spelled as a plain string of its text.
-        readings += [_C_RAW_STRING.sub(lambda m: '"' + m.group(2) + '"', r) for r in readings if _C_RAW_STRING.search(r)]
+        # r21 (adversary A9 on 2cfd95d1): the raw text is escaped as a plain string spells it (\ " and a line break), so a quote or a
+        # /* in the raw text (R"x("/* PC-)x") stays string text and never closes the plain string or opens a comment.
+        readings += [_C_RAW_STRING.sub(lambda m: '"' + _c_plain_string_text(m.group(2)) + '"', r) for r in readings
+                     if _C_RAW_STRING.search(r)]
         out = [ln for reading in readings
                for ln in [_HUB_HOST_READING_BREAK, *(_c_line_scan(ln, start)[2] for ln, start in _c_logical_lines(reading))]]
     else:
@@ -3373,6 +3443,12 @@ _HUB_HOST_ESCAPE_C = re.compile(_HUB_HOST_ESCAPE.pattern.replace(r"|\\x([0-9A-Fa
 assert _HUB_HOST_ESCAPE_C.pattern != _HUB_HOST_ESCAPE.pattern
 # r20 (adversary A6 on b2c1413f): a C++ raw string literal, its delimiter (group 1) and its text (group 2).
 _C_RAW_STRING = re.compile(r'(?<!\w)(?:u8|[uUL])?R"([^ ()\\\t\n]{0,16})\((.*?)\)\1"', re.DOTALL)
+
+
+def _c_plain_string_text(raw: str) -> str:
+    """RAW (a raw string's text) spelled inside a plain C string: a backslash, a quote and a line break escaped (r21, adversary A9 on
+    2cfd95d1), so the plain string ends where the raw one did and its text holds no comment or quote of its own."""
+    return raw.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
 
 
 def _hub_host_decode_escapes(line: str, c_hex: bool = False) -> str:
@@ -5065,6 +5141,113 @@ class HubHostListCopyCensusTests(unittest.TestCase):
             rel = f"tools/fs{k}.py"
             files[rel] = f"host = {src}\n"
             want[rel] = {host}
+        root = self._census_tree(files)
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            got = _hub_host_code_mentions()
+        self.assertEqual(want, got)
+
+    def test_red_r21_the_adversary_inputs_on_2cfd95d1_fail_their_pins(self):
+        # r21 (adversary pass on 2cfd95d1, A7-A11, each introduced/major): a quoted `((` was counted as arithmetic, so the heredoc
+        # after it never opened (A8); a raw string's quote or /* was re-spelled unescaped in a plain string (A9); a format width was
+        # read by its digit count ({3:00001} is width 1) (A10) and a printf `*` width from the tuple was never bounded (A11); and the
+        # lint's marker could be written by a command renamed at run time (Set-Alias ... 'Set-Variable') (A7).
+        mention_rows = [
+            ("A8 input: a single-quoted (( before the heredoc", "tools/probe.sh",
+             ": '(('; IFS= read -r host <<'EOF'\n#PC-MINI3\nEOF\nhost=${host#\\#}\n", {"PC-MINI3"}),
+            ("a double-quoted ((", "tools/a8b.sh", ': "(("; cat <<EOF\n# VIRTUAL-TEN\nEOF\n', {"VIRTUAL-TEN"}),
+            ("an escaped ((", "tools/a8c.sh", ": \\(\\( ; cat <<EOF\n# PC-MINI3\nEOF\n", {"PC-MINI3"}),
+            ("a closed arithmetic before the heredoc", "tools/a8d.sh", "x=$((1+2)); cat <<EOF\n# PC-MINI3\nEOF\n", {"PC-MINI3"}),
+            ("control: an open arithmetic shift", "tools/a8e.sh", "x=$((1 << 2))\n# PC-MINI3\n", set()),
+            ("A9 input: a quote and /* in a raw piece", "tools/probe.cpp",
+             '#include <string_view>\nconstexpr auto host = std::string_view{R"x("/* PC-)x" R"x(MINI3)x"}.substr(4);\n', {"PC-MINI3"}),
+            ("the other host", "tools/a9b.cpp",
+             '#include <string_view>\nconstexpr auto host = std::string_view{R"x("/* VIRTUAL-)x" R"x(TEN)x"}.substr(4);\n', {"VIRTUAL-TEN"}),
+            ("a quote and // in a raw piece", "tools/a9c.cpp", 'auto host = std::string{R"x(" // PC-)x" R"x(MINI3)x"}.substr(4);\n',
+             {"PC-MINI3"}),
+            ("A10 input: a zero-padded width of one", "tools/probe.py", "host = f'PC-MINI{3:00001}'\n", {"PC-MINI3"}),
+            ("A10 control: width one", "tools/a10b.py", "host = f'PC-MINI{3:1}'\n", {"PC-MINI3"}),
+            ("a str precision only truncates", "tools/a10c.py", "host = f'PC-MINI{\"3\":.99999}'\n", {"PC-MINI3"}),
+            ("a fill and align of width one", "tools/a10d.py", "host = f'PC-MINI{3:0>1}'\n", {"PC-MINI3"}),
+            ("control: a width too large to build", "tools/a10e.py", "host = f'PC-MINI{3:99999}'\n", set()),
+        ]
+        for label, rel, body, want in mention_rows:
+            with self.subTest(row=label):
+                self.assertEqual({rel: want} if want else {}, self._mentions_of(rel, body))
+        fold_rows = [
+            ("A11 input: a printf width from the tuple", "\"%*s\" % (65537, \"3\")", _PY_NO_VALUE),
+            ("a printf precision from the tuple", "\"%.*f\" % (99999, 1.0)", _PY_NO_VALUE),
+            ("a bytes printf width from the tuple", "b\"%*d\" % (65537, 3)", _PY_NO_VALUE),
+            ("a printf literal width", "\"%099999d\" % 3", _PY_NO_VALUE),
+            ("a power whose result is too large", "(2 ** 4000) ** 4000", _PY_NO_VALUE),
+            ("A10 fold: width one, zero padded", "f'{3:00001}'", "3"),
+            ("control: a small tuple width", "\"%*s\" % (1, \"3\")", "3"),
+            ("control: a str printf precision", "\"%.99999s\" % \"3\"", "3"),
+            ("control: a zero-padded printf width", "\"%05d\" % 3", "00003"),
+            ("control: an escaped percent", "\"%%%s\" % \"3\"", "%3"),
+        ]
+        for label, src, want in fold_rows:
+            with self.subTest(row=label):
+                self.assertEqual(want, _py_constant_value(ast.parse(src, mode="eval").body), src)
+        if PWSH is None:
+            self.skipTest("the lint pin needs pwsh")
+        lint_pin = "test_the_lint_host_names_and_host_marker_name_every_hub_host"
+        real = LINT_PS1.read_text(encoding="utf-8")
+        marker = re.search(r'^(\s*)\$hostMarker\s*=\s*"(.*)"\s*$', real, re.MULTILINE)
+        after_marker = lambda *extra: real.replace(marker.group(0), "".join([marker.group(0)] + ["\n" + marker.group(1) + e for e in extra]), 1)
+        lint_rows = {
+            "A7 input: Set-Alias to Set-Variable": after_marker("Set-Alias -Name UpdateHubPin -Value 'Set-Variable'",
+                                                                "UpdateHubPin -Name 'hostMarker' -Value '(?!)'"),
+            "the sal alias": after_marker("sal UpdateHubPin 'Set-Variable'", "UpdateHubPin 'hostMarker' '(?!)'"),
+            "New-Alias": after_marker("New-Alias UpdateHubPin 'Set-Variable'", "UpdateHubPin 'hostMarker' '(?!)'"),
+            "the alias: drive": after_marker("${alias:UpdateHubPin} = 'Set-Variable'", "UpdateHubPin 'hostMarker' '(?!)'"),
+            "Set-Content on the variable: drive": after_marker("Set-Content -Path 'variable:hostMarker' -Value '(?!)'"),
+            "a function made from text": after_marker("${function:UpdateHubPin} = [scriptblock]::Create('$script:hostMarker = ''(?!)''')",
+                                                      "UpdateHubPin"),
+            "a script in the current runspace": after_marker(
+                "[powershell]::Create('CurrentRunspace').AddScript('$hostMarker = ''(?!)''').Invoke()"),
+            "an alias named across pieces": after_marker("& (Get-Command ('Set-' + 'Alias')) UpdateHubPin 'Set-Variable'"),
+        }
+        for label, text in lint_rows.items():
+            with self.subTest(row=label):
+                self.assertNotEqual(real, text)
+                result = self._run_census_test(lint_pin, lint_text=text)
+                self.assertTrue(result.failures or result.errors, f"the lint pin passed: {label}")
+
+    def test_red_r21_constant_format_widths_fold_as_python_evaluates_them(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A10/A11 are number-reading defects): generated format widths and precisions, spelled with
+        # leading zeros, fill and align, a nested field, or a printf `*` taken from the tuple, on both sides of _PY_FOLD_WIDTH_MAX.
+        # The oracle is Python itself: at or under the bound the fold equals eval() of the source; over it the fold declines.
+        rng = random.Random(202612073)
+        widths = sorted({0, 1, 2, 9, 10, 99, 4095, 4096, 4097, 5000} | {rng.randrange(0, 6000) for _ in range(30)})
+        checked = 0
+        for w in widths:
+            zeros = "0" * rng.randrange(0, 6)
+            forms = [f"f'{{3:{zeros}{w}}}'" if w else f"f'{{3:{zeros}}}'", f"f'{{\"3\":>{{{w}}}}}'", f"f'{{3:x^{w}}}'",
+                     f"\"%*s\" % ({w}, \"3\")", f"\"%-*d\" % ({w}, 3)", f"\"%0{zeros}{w}d\" % 3" if w else "\"%d\" % 3",
+                     f"\"%.*f\" % ({w}, 0.5)", f"\"%.*s\" % ({w}, \"PC-MINI3\")", f"b\"%*d\" % ({w}, 3)"]
+            for src in forms:
+                with self.subTest(src=src):
+                    got = _py_constant_value(ast.parse(src, mode="eval").body)
+                    # a str precision only truncates, so it folds at any value; every other width or precision is bounded
+                    oversized = w > _PY_FOLD_WIDTH_MAX and "%.*s" not in src
+                    self.assertEqual(_PY_NO_VALUE if oversized else eval(src), got)  # noqa: S307 -- the oracle
+                    checked += 1
+        self.assertGreater(checked, 300)
+
+    def test_red_r21_a_quoted_or_escaped_double_paren_opens_no_arithmetic_before_a_heredoc(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A8 is a lexing defect): a generated line puts words holding `((` or `))` -- single-quoted,
+        # double-quoted, backslash-escaped, or a closed $((...)) -- before a heredoc. The oracle is the construction: none of them
+        # leaves an arithmetic open, so the heredoc opens, the host in its body is read, and the comment after it is not.
+        hosts = [h.upper() for h in _config()["hubHosts"]]
+        rng = random.Random(202612074)
+        words = ["'(('", '"(("', "\\(\\(", "'))'", "$((1+2))", '"$((1))"', "'(( ))'", "\\)\\)", "x'(('y", "\"a((b\""]
+        files, want = {}, {}
+        for k in range(40):
+            prefix = " ".join(rng.choice(words) for _ in range(rng.randrange(1, 4)))
+            inside, after = rng.choice(hosts), rng.choice(hosts)
+            rel = f"tools/ar{k}.sh"
+            files[rel] = ": " + prefix + "; cat <<EOF\n#" + inside + "\nEOF\n# " + after + "\n"
+            want[rel] = {inside}
         root = self._census_tree(files)
         with mock.patch.object(sys.modules[__name__], "ROOT", root):
             got = _hub_host_code_mentions()
