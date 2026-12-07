@@ -8174,6 +8174,10 @@ class R17NoWorkAfterTheBoundTests(unittest.TestCase):
         scan = wait.index("$rows = if ($null -ne $Scan) { @(& $Scan) }")
         after = wait[scan:wait.index("\n", wait.index("\n", scan) + 1)]
         self.assertIn("if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break }", after, "the statement right after the wait's scan reads the bound")
+        # r17 fix iteration 1 (adversary pass 25 A3 on 5a4c7b38, pre-existing): the walk's queue reads the bound on every dequeue, not only per child (20001 queued pids with no children
+        # each ran Dequeue and the no-children continue after the bound)
+        walk = wait.index("            while ($queue.Count -gt 0) {")
+        self.assertEqual(wait[walk:].split("\n")[1].strip(), "if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break scanLoop }", "the wait's walk reads the bound first on every dequeue")
 
 
 @requires_windows_pwsh
@@ -8213,7 +8217,12 @@ class R17NativeReturnReadsTheBoundTests(unittest.TestCase):
                 ("'        if (!QueryInformationJobObject(h, 3, buf, len, IntPtr.Zero)) { return null; }',", "'        if (spent()) { return null; }',"),
                 ("'        if (!GetTokenInformation(token, 3, buf, need, out got)) { return null; }',", "'        if (spent()) { return null; }',"),
                 ("'            if (!ConvertSidToStringSidW(sid, out text)) { return null; }',", "'            try { if (spent()) { return null; } return Marshal.PtrToStringUni(text); } finally { LocalFree(text); }',"),
-                ("'        if (!CheckTokenMembership(IntPtr.Zero, sid, out member)) { return -1; }',", "'        if (spent()) { return -1; }',")):
+                ("'        if (!CheckTokenMembership(IntPtr.Zero, sid, out member)) { return -1; }',", "'        if (spent()) { return -1; }',"),
+                # r17 fix iteration 1 (adversary pass 25 A1 on 5a4c7b38): the sizing reads and each privilege lookup, too (a late size was validated and allocated, a late name decoded)
+                ("'    GetTokenInformation(token, 3, IntPtr.Zero, 0, out need);',", "'    if (spent()) { return null; }',"),
+                ("'            if (!LookupPrivilegeNameW(null, ref luid, sb, ref len)) { return null; }',", "'            if (spent()) { return null; }',"),
+                ("'        GetTokenInformation(token, 1, IntPtr.Zero, 0, out need);',", "'        if (spent()) { return null; }',"),
+                ("'            if (!GetTokenInformation(token, 1, buf, need, out got)) { return null; }',", "'            if (spent()) { return null; }',")):
             with self.subTest(call=call):
                 at = text.index(call) + len(call)
                 nxt = text[at:].lstrip("\r\n ").split("\n")[0].strip()
