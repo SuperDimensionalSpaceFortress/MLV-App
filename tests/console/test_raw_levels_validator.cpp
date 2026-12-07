@@ -2579,3 +2579,45 @@ TEST(RawLevelsValidator, R17A11_TheValidationOptOutComputesNoClipKey)
     ASSERT_EQ( 0, h.calls );
     ASSERT_TRUE( reuse.action == QStringLiteral( "reuse" ) );
 }
+
+// r17 A13: a paste correction changes only the contradicted component and keeps the pasted ownership of the one the data
+// left standing. A pasted black equal to the header (21740 on a 2174 header) over data with nothing near black (black
+// abstains) and a pasted white 7000 over a 6000 clip edge (white corrected): the receipt was promoted to Auto because
+// autoLevelsMatchStamp reads an abstained black as the header, and Auto owns only decided levels, so headless Look Assist
+// could then replace the intentional black. Control: when both components are decided, the promotion to Auto stands.
+TEST(RawLevelsValidator, R17A13_APasteCorrectionKeepsTheOwnershipOfTheComponentLeftStanding)
+{
+    Harness h;
+    h.scene = fieldScene();
+    h.scene.shadowFraction = 0.0;
+    h.scene.signalMin = 300;
+    Clip clip( 2174, 16200 );
+    ReceiptSettings r;
+    r.setRawLevelsSource( rawlevels::SourcePasted );
+    r.setRawBlack( 21740 );
+    r.setRawWhite( 7000 );
+    const rawlevels::Resolution res = resolve( &r, clip, h );
+    const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( &r );
+    std::printf( "[R17A13] action=%s source=%d pair=%d/%d owned=%d/%d %s\n", res.action.toLatin1().constData(),
+                 r.rawLevelsSource(), r.rawBlack(), r.rawWhite(), owned.black ? 1 : 0, owned.white ? 1 : 0,
+                 rawlevels::formatRawLevelsFields( res ).toLatin1().constData() );
+    ASSERT_TRUE( res.action == QStringLiteral( "pasted_corrected" ) );
+    ASSERT_TRUE( r.rawLevelsVerdict().startsWith( QStringLiteral( "b=abstain" ) ) );
+    ASSERT_EQ( 21740, r.rawBlack() );
+    ASSERT_TRUE( r.rawWhite() >= 5990 && r.rawWhite() <= 6000 );
+    ASSERT_EQ( rawlevels::SourcePasted, r.rawLevelsSource() );
+    ASSERT_TRUE( owned.black );
+    ASSERT_TRUE( owned.white );
+    // control: both components decided (a 2174 header black corrected to 2048, white to the edge) -> Auto
+    Harness d;
+    d.scene = fieldScene();
+    ReceiptSettings both;
+    both.setRawLevelsSource( rawlevels::SourcePasted );
+    both.setRawBlack( 21740 );
+    both.setRawWhite( 7000 );
+    resolve( &both, clip, d );
+    std::printf( "[R17A13] control source=%d pair=%d/%d verdict=%s\n", both.rawLevelsSource(), both.rawBlack(), both.rawWhite(),
+                 both.rawLevelsVerdict().toLatin1().constData() );
+    ASSERT_EQ( 20480, both.rawBlack() );
+    ASSERT_EQ( rawlevels::SourceAuto, both.rawLevelsSource() );
+}
