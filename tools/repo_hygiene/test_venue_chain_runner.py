@@ -2011,7 +2011,8 @@ class PwshGuardCoverageTests(unittest.TestCase):
     scenarios ran: `cmd` and `Get-CimInstance` do not exist there (shard 2/4 of run 41117732120). Deliberately NOT guarded itself: it reads source and runs on every host.
     """
 
-    GUARDED = ("VenueFixtureModuleCopyTests", "VenueChainRunnerTests", "VenueChainSupplementaryTests")
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r17 (r16 fast suites): VenueBoundedListingControlTests (r16) is pwsh-only and already decorated; it joins the list
+    GUARDED = ("VenueFixtureModuleCopyTests", "VenueChainRunnerTests", "VenueChainSupplementaryTests", "VenueBoundedListingControlTests")
 
     def classes(self) -> dict:
         tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
