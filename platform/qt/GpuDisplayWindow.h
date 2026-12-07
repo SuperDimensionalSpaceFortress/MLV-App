@@ -483,7 +483,8 @@ private:
     QFunctionPointer m_wglGetSwapIntervalExt = nullptr;
 
     // LOOK-FULLSCREEN-PARITY-1: the corner label (see setLookLabelIfActive). The image and
-    // texture are rebuilt only when the text or the font size (from the framebuffer height) changes.
+    // texture are rebuilt only when the text, the font size (from the framebuffer height) or, since
+    // PLAYBACK-INFO-LABEL-CPU-WORDING-1 r1b, the fit width (from the framebuffer width) changes.
     QString m_lookLabelText;
     QString m_lookLabelImageText;
     int m_lookLabelImageFontPx = 0;

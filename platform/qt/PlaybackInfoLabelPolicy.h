@@ -94,10 +94,9 @@ inline QString pipelineField( const Facts &facts )
     const QString display = facts.gpuDisplay ? QStringLiteral( "GPU display" ) : QStringLiteral( "CPU display" );
     QString text = display;
     // r1b (adversary A2/A3 on 93e5e38c): compose turns field newlines into spaces later, so they are flattened before the
-    // qualifier is looked for; the index is a qsizetype, never narrowed.
-    QString processing = facts.processingBadge;
-    processing.replace( QLatin1Char( '\r' ), QLatin1Char( ' ' ) ).replace( QLatin1Char( '\n' ), QLatin1Char( ' ' ) );
-    processing = processing.trimmed();
+    // qualifier is looked for; the index is a qsizetype, never narrowed. r2 (adversary advisory A4 on d651eccb/25898b43): every
+    // whitespace run (tab, NBSP, CR, LF) becomes one space, so "CPU\t-\tscopes active" still finds its qualifier.
+    QString processing = facts.processingBadge.simplified();
     if( !processing.isEmpty() )
     {
         const qsizetype qualifier = processing.indexOf( QStringLiteral( " - " ) );

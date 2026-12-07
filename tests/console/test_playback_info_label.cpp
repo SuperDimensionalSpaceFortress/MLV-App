@@ -249,8 +249,16 @@ TEST(PlaybackInfoLabel, CpuWordingQualifierMatchedAfterNewlinesFlatten)
     }
     f.processingBadge = QStringLiteral("CPU\n-\nscopes active");
     ASSERT_QSTR_EQ(QStringLiteral("CPU processing - scopes active") + dot() + QStringLiteral("CPU display"), playback_info_label::pipelineField(f));
+    // r2 (adversary advisory A4 on d651eccb and 25898b43): a tab or NBSP around the hyphen still finds the qualifier.
+    for ( const char *badge : { "CPU\t-\tscopes active", "CPU\xA0-\xA0scopes active", " CPU \t - \xA0 scopes active " } )
+    {
+        f.processingBadge = QString::fromLatin1(badge);
+        ASSERT_QSTR_EQ(QStringLiteral("CPU processing - scopes active") + dot() + QStringLiteral("CPU display"),
+                       playback_info_label::pipelineField(f));
+    }
     const QString policy = readRepoFile(QStringLiteral("platform/qt/PlaybackInfoLabelPolicy.h"));
     const QString body = functionBody(policy, QStringLiteral("inline QString pipelineField( const Facts &facts )"));
+    ASSERT_TRUE(body.contains(QStringLiteral("QString processing = facts.processingBadge.simplified();")));
     ASSERT_TRUE(body.contains(QStringLiteral("const qsizetype qualifier = processing.indexOf( QStringLiteral( \" - \" ) );")));
     ASSERT_TRUE(body.contains(QStringLiteral("return text;")));
 }

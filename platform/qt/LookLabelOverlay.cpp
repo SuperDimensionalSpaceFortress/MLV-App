@@ -30,11 +30,12 @@ QFont lookLabelFont( int fontPx )
 namespace {
 
 // PLAYBACK-INFO-LABEL-CPU-WORDING-1 r2 (adversary A3 on d651eccb): the label's one padding and line math, shared by the
-// metrics-only size query (lookLabelOverlaySize) and the renderer, so the fit can measure without rasterising.
+// metrics-only size query (lookLabelOverlaySize) and the renderer, so the fit can measure without rasterising. `labelFont` is
+// lookLabelFont( fontPx ).
 struct LabelLayout
 {
-    LabelLayout( const QString &text, int fontPx )
-        : font( lookLabelFont( fontPx ) ), metrics( font ),
+    LabelLayout( const QString &text, const QFont &labelFont, int fontPx )
+        : font( labelFont ), metrics( font ),
           padX( qMax( 4, qRound( fontPx * 0.55 ) ) ), padY( qMax( 2, qRound( fontPx * 0.30 ) ) ),
           // LOOK-LABEL-PLAYBACK-INFO-1: one line per '\n' (the look line, then the playback-info lines), each right-aligned in
           // the widest line's width. One line is laid out exactly as before, so its pixels are unchanged.
@@ -59,15 +60,15 @@ struct LabelLayout
 QSize lookLabelOverlaySize( const QString &text, int fontPx )
 {
     if( text.isEmpty() || fontPx <= 0 ) return QSize();
-    return LabelLayout( text, fontPx ).size;
+    return LabelLayout( text, lookLabelFont( fontPx ), fontPx ).size;
 }
 
 QImage renderLookLabelOverlayImage( const QString &text, int fontPx )
 {
     if( text.isEmpty() || fontPx <= 0 ) return QImage();
 
-    const LabelLayout layout( text, fontPx );
-    const QFont &font = layout.font;
+    const QFont font = lookLabelFont( fontPx );
+    const LabelLayout layout( text, font, fontPx );
     const QFontMetrics &metrics = layout.metrics;
     const int padX = layout.padX;
     const int padY = layout.padY;
@@ -114,5 +115,9 @@ QImage renderLookLabelOverlayImageFitted( const QString &text, int fontPx, int m
     const int px = look_label::fittedFontPixels( fontPx, maxWidthPx, [&]( int candidate ) {
         return lookLabelOverlaySize( text, candidate ).width();
     } );
+    // r2 pass 3 A2 (on 25898b43): a label still wider than maxWidthPx at the floor height is never drawn (look_label::labelFitsWidth),
+    // so it is not rasterised either. The null image never replaces a cached label that differs only in its fit width
+    // (look_label::commitLabelRaster), so the last drawable label survives a too-narrow surface.
+    if( !look_label::labelFitsWidth( lookLabelOverlaySize( text, px ).width(), maxWidthPx ) ) return QImage();
     return renderLookLabelOverlayImage( text, px );
 }
