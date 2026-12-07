@@ -2846,17 +2846,36 @@ def _py_string_constant_lines(text: str) -> list[str]:
     # r20 (adversary A6 on b2c1413f): an f-string builds its value from its pieces and the constants in its fields (f'PC-{"MINI3"}'),
     # so each f-string is read once more as that value; a field that is not a constant is a reading break.
     for node in ast.walk(tree):
-        if isinstance(node, ast.JoinedStr):
-            # r20 fix iteration 1 (adversary A2 on b48bb912): a field is formatted as Python formats it -- its conversion (!s !r !a)
-            # and its constant format spec ({51:c} is "3") -- not spelled as its literal. r20b (adversary A4 on 8f276280): a field or
-            # a format spec may itself hold constant fields or a nested f-string (f'PC-MINI{3:{1}}', f'PC-{f"MINI{3}"}'), so each piece
-            # is folded by _py_constant_value; a piece that does not fold (a name, a call) is a reading break.
-            parts = []
-            for v in node.values:
-                value = _py_constant_value(v)
-                parts.append(value if isinstance(value, str) else _HUB_HOST_READING_BREAK)
-            out += [_HUB_HOST_READING_BREAK, *_physical_lines("".join(parts))]
+        # r20 fix iteration 1 (adversary A2 on b48bb912): a field is formatted as Python formats it -- its conversion (!s !r !a)
+        # and its constant format spec ({51:c} is "3") -- not spelled as its literal. r20b (adversary A4 on 8f276280): a field or
+        # a format spec may itself hold constant fields or a nested f-string (f'PC-MINI{3:{1}}', f'PC-{f"MINI{3}"}'), so each piece
+        # is folded by _py_constant_value; a piece that does not fold (a name, a call) is a reading break.
+        # r21 fix iteration 1 (adversary A4 on 16d7d836): an operator builds a value from its operands too -- an f-string joined to a
+        # constant (f'PC-{"MINI"}' + "3"), a printf ("PC-MINI%d" % 3) -- so every operator expression is read once more as its value,
+        # an addition chain piece by piece (_py_partial_text).
+        if isinstance(node, (ast.JoinedStr, ast.BinOp)):
+            out += [_HUB_HOST_READING_BREAK, *_physical_lines(_py_partial_text(node))]
     return out
+
+
+def _py_partial_text(node: ast.AST, depth: int = 0) -> str:
+    """The text Python builds for NODE, with every piece that does not fold from constants read as a reading break (r21): an
+    f-string piece by piece, an addition chain operand by operand (each read the same way), any other node folded whole
+    (_py_constant_value; a bytes value read as Latin-1). Nesting past 64 levels is a reading break."""
+    if depth > 64:
+        return _HUB_HOST_READING_BREAK
+    if isinstance(node, ast.JoinedStr):
+        return "".join(_py_partial_text(v, depth + 1) for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        whole = _py_constant_value(node)
+        if not isinstance(whole, (str, bytes)):
+            return _py_partial_text(node.left, depth + 1) + _py_partial_text(node.right, depth + 1)
+        node_value = whole
+    else:
+        node_value = _py_constant_value(node)
+    if isinstance(node_value, bytes):
+        return node_value.decode("latin-1")
+    return node_value if isinstance(node_value, str) else _HUB_HOST_READING_BREAK
 
 
 _PY_NO_VALUE = object()
@@ -2945,7 +2964,8 @@ def _py_constant_value(node: ast.AST, depth: int = 0):
                 if not isinstance(n, int) or len(seq) * max(n, 0) > 1 << 16:
                     return _PY_NO_VALUE
             # r21 (adversary A11 on 2cfd95d1): a printf-style width or precision is read by value, a `*` one from its tuple item
-            # ("%*s" % (65537, "3")), so no conversion builds more than _PY_FOLD_WIDTH_MAX characters
+            # ("%*s" % (65537, "3")), so no conversion pads or extends past _PY_FOLD_WIDTH_MAX characters beyond its value's own
+            # spelling (r21 fix iteration 1, advisory A5 on 16d7d836: "%.*f" % (4096, 1e308) is 309 digits plus 4096, which is bounded)
             if isinstance(node.op, ast.Mod) and isinstance(left, (str, bytes)) and _py_printf_too_wide(left, right):
                 return _PY_NO_VALUE
             if isinstance(node.op, (ast.Pow, ast.LShift)) and (big(right) or (isinstance(left, int) and left.bit_length() > 4096)):
@@ -3225,10 +3245,25 @@ def _launcher_guard_line(text: str, what: str) -> re.Match:
     # its source in string pieces; the launchers' literal text names no machine-name source at all.
     others += [f"string text spells {s!r}"
                for s in _LAUNCHER_LITERAL_NAME_SOURCES.findall(_ps_literal_text(text, _LAUNCHER_ENV_WRITE_LINES).replace(_PS_PIECE_END, ""))]
+    # r21 fix iteration 1 (adversary A2 on 16d7d836): a backtick inside a name (${env:COMPUTERNA`ME}) hides it from every pattern above
+    others += [f"a backtick escapes a name: {ln}" for ln in _ps_escaped_code_lines(text)]
     if others or not _LAUNCHER_MACHINE_NAME_LINE.fullmatch(code[line.start():guard_end if guard_end >= 0 else len(code)]):
         raise AssertionError(f"{what}: {len(others)} other live line(s) read the machine name; the guard condition must be the only "
                              f"compare, beside its refusal message and bare records: {others[:3]}")
     return line
+
+
+def _ps_escaped_code_lines(text: str) -> list[str]:
+    """Each live code line of TEXT holding a backtick that is not a line continuation (r21 fix iteration 1, adversary A2 on 16d7d836):
+    PowerShell drops the backtick of `Set-Var`iable` or `${hostMar`ker}` or `${env:COMPUTERNA`ME}` when it resolves the name, so the
+    name is not in the code mask's spelling and no pin pattern sees it. Comments and string text (where `n is an escape) are not code."""
+    code = _ps_code_mask(text, 2)
+    out = []
+    for m in re.finditer(r"`(?!\r?\n|\Z)", code):
+        start = code.rfind("\n", 0, m.start()) + 1
+        end = code.find("\n", m.start())
+        out.append(text[start:end if end >= 0 else len(text)].strip())
+    return out
 
 
 def _hub_host_census_prime(files) -> None:
@@ -3258,6 +3293,33 @@ def _shell_quote_removal(word: str) -> str:
         else:
             out.append(escaped if escaped is not None else plain)
     return "".join(out)
+
+
+def _shell_arithmetic_open(bare: str) -> bool:
+    """True when BARE (a line's unquoted, unescaped text so far) leaves a shell arithmetic `((` open (r21 fix iteration 1, adversary
+    A1 on 16d7d836: counting `((` and `))` substrings read $((((1)+2))) as still open). Read as a paren stack: outside arithmetic
+    `((` opens one and `(` a group or subshell ($(cat <<EOF opens its heredoc); inside it every `(` is a group, `)` closes the
+    innermost group, and `))` closes the arithmetic once no group is left in it."""
+    stack: list[str] = []
+    i, n = 0, len(bare)
+    while i < n:
+        ch = bare[i]
+        if ch == "(":
+            if "A" not in stack and bare[i + 1:i + 2] == "(":
+                stack.append("A")
+                i += 2
+                continue
+            stack.append("(")
+        elif ch == ")" and stack:
+            if stack[-1] == "A":
+                if bare[i + 1:i + 2] == ")":
+                    stack.pop()
+                    i += 2
+                    continue
+            else:
+                stack.pop()
+        i += 1
+    return "A" in stack
 
 
 def _hash_code_lines(text: str, path: Path) -> list[str]:
@@ -3330,7 +3392,7 @@ def _hash_code_lines(text: str, path: Path) -> list[str]:
                 # r20 fix iteration 1 (adversary A5 on b48bb912): a blank escaped by a backslash (`prefix\ #PC-MINI3`) is word text, so
                 # the `#` after it continues the word and opens no comment
                 break
-            elif not yaml and line[i - 1:i] != "<" and "".join(bare).count("((") <= "".join(bare).count("))") \
+            elif not yaml and line[i - 1:i] != "<" and not _shell_arithmetic_open("".join(bare)) \
                     and (m := _SHELL_HEREDOC_OPENER.match(line, i)):
                 # a here-string (<<<) opens nothing: its third `<` fails the match here and the guard above at the next `<`; an
                 # arithmetic shift ($((1 << 2))) is inside an open `((` and opens nothing either.
@@ -3447,8 +3509,11 @@ _C_RAW_STRING = re.compile(r'(?<!\w)(?:u8|[uUL])?R"([^ ()\\\t\n]{0,16})\((.*?)\)
 
 def _c_plain_string_text(raw: str) -> str:
     """RAW (a raw string's text) spelled inside a plain C string: a backslash, a quote and a line break escaped (r21, adversary A9 on
-    2cfd95d1), so the plain string ends where the raw one did and its text holds no comment or quote of its own."""
-    return raw.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
+    2cfd95d1), so the plain string ends where the raw one did and its text holds no comment or quote of its own. r21 fix iteration 1
+    (adversary A3 on 16d7d836): a line break is kept as a break, the string closed before it and reopened after it ("" NEWLINE
+    "PC-"), so the text after the break starts its line as a string piece, never after an escape's letter (\\nPC-)."""
+    escaped = raw.replace("\\", "\\\\").replace('"', '\\"')
+    return re.sub(r"\r\n|\r|\n", lambda m: '"' + m.group(0) + '"', escaped)
 
 
 def _hub_host_decode_escapes(line: str, c_hex: bool = False) -> str:
@@ -3704,6 +3769,9 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         # (a computed call, a variable command, Invoke-Expression) is refused above.
         self.assertEqual([], [m.group(0).strip() for m in _PS_COMPUTED_CALL.finditer(mask)],
                          "the lint runs a command whose name is computed, which the pin cannot read")
+        # r21 fix iteration 1 (adversary A2 on 16d7d836): a backtick inside a name (Set-Var`iable, ${hostMar`ker}) hides it from every
+        # pattern of this pin, so the lint's live code holds no backtick but a line continuation
+        self.assertEqual([], _ps_escaped_code_lines(text), "the lint escapes a character of its code, which hides a name from the pin")
         self.assertEqual([], _ps_names_across_pieces(_ps_literal_text(text), _LINT_LITERAL_WRITE_NAMES),
                          "the lint's string pieces spell a write target or a variable command (a name built at run time)")
         uses = [m.start() for m in re.finditer(r"(?i)\$\{?(?:\w+:)?lists\}?(?!\w)", mask)]
@@ -5248,6 +5316,108 @@ class HubHostListCopyCensusTests(unittest.TestCase):
             rel = f"tools/ar{k}.sh"
             files[rel] = ": " + prefix + "; cat <<EOF\n#" + inside + "\nEOF\n# " + after + "\n"
             want[rel] = {inside}
+        root = self._census_tree(files)
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            got = _hub_host_code_mentions()
+        self.assertEqual(want, got)
+
+    def test_red_r21_fix1_the_adversary_inputs_on_16d7d836_fail_their_pins(self):
+        # r21 fix iteration 1 (adversary pass on 16d7d836, A1-A4, each introduced/major): a closed arithmetic with nested groups was
+        # read as still open (A1); a backtick inside a name hid it from the lint and launcher pins (A2); a raw string's line break
+        # was re-spelled as an escape letter before the next piece (A3); and an f-string joined to a constant by + was never read
+        # as one value (A4).
+        mention_rows = [
+            ("A1 input: nested groups in a closed arithmetic", "tools/probe.sh",
+             "x=$((((1)+2))); IFS= read -r host <<'EOF'\n#PC-MINI3\nEOF\nhost=${host#\\#}\n", {"PC-MINI3"}),
+            ("a spaced group in a closed arithmetic", "tools/b1.sh", "x=$(( (1) + (2) )); cat <<EOF\n# VIRTUAL-TEN\nEOF\n", {"VIRTUAL-TEN"}),
+            ("a heredoc inside a command substitution", "tools/b2.sh", "x=$(cat <<EOF\n#PC-MINI3\nEOF\n)\n", {"PC-MINI3"}),
+            ("control: a shift inside an arithmetic with groups", "tools/b3.sh", "x=$(( (1) << 2 ))\n# PC-MINI3\n", set()),
+            ("A3 input: a line break before the raw piece", "tools/probe.cpp",
+             '#include <string_view>\nconstexpr auto host = std::string_view{R"x(\nPC-)x" R"x(MINI3)x"}.substr(1);\n', {"PC-MINI3"}),
+            ("a CR line break before the raw piece", "tools/b5.cpp", 'auto host = std::string{R"x(\r\nVIRTUAL-)x" R"x(TEN)x"};\n',
+             {"VIRTUAL-TEN"}),
+            ("A4 input: an f-string joined to a constant", "tools/probe.py", "host = f'PC-{\"MINI\"}' + \"3\"\n", {"PC-MINI3"}),
+            ("a standalone printf", "tools/b7.py", "host = \"PC-MINI%d\" % 3\n", {"PC-MINI3"}),
+            ("a constant joined to an f-string", "tools/b8.py", "host = \"VIRTUAL-\" + f'{\"T\"}EN'\n", {"VIRTUAL-TEN"}),
+            ("a name before the joined pieces", "tools/b9.py", "host = n + f'PC-{\"MINI\"}' + \"3\"\n", {"PC-MINI3"}),
+            ("an f-string with a name field joined", "tools/b10.py", "host = f'{n}PC-{\"MINI\"}' + \"3\"\n", {"PC-MINI3"}),
+        ]
+        for label, rel, body, want in mention_rows:
+            with self.subTest(row=label):
+                self.assertEqual({rel: want} if want else {}, self._mentions_of(rel, body))
+        if PWSH is None:
+            self.skipTest("the lint and launcher pins need pwsh")
+        lint_pin = "test_the_lint_host_names_and_host_marker_name_every_hub_host"
+        real = LINT_PS1.read_text(encoding="utf-8")
+        marker = re.search(r'^(\s*)\$hostMarker\s*=\s*"(.*)"\s*$', real, re.MULTILINE)
+        after_marker = lambda extra: real.replace(marker.group(0), marker.group(0) + "\n" + marker.group(1) + extra, 1)
+        lint_rows = {
+            "A2 input: a backtick in a braced variable name": after_marker("${hostMar`ker} = '(?!)'"),
+            "a backtick in a command name": after_marker("Set-Var`iable -Name 'hostMarker' -Value '(?!)'"),
+        }
+        for label, text in lint_rows.items():
+            with self.subTest(row=label):
+                result = self._run_census_test(lint_pin, lint_text=text)
+                self.assertTrue(result.failures or result.errors, f"the lint pin passed: {label}")
+        name = GUARDED_LAUNCHERS[0]
+        launcher = (PROFILING / name).read_text(encoding="utf-8")
+        guard = re.search(r"(?m)^if \(\(\[string\]::Equals\('.*\n(?:.*\n)*?\}\r?\n", launcher).group(0)
+        for label, extra in {"A2 launcher sibling: a backtick in ${env:...}": "if (${env:COMPUTERNA`ME} -eq 'BACHELOR') { exit 18 }\n",
+                             "a backtick in a cmdlet name": "if ((Get-I`tem Env:COMPUTERNAME).Value -eq 'BACHELOR') { exit 18 }\n"}.items():
+            with self.subTest(row=label):
+                result = self._launcher_pin_result(name, launcher.replace(guard, guard + extra, 1))
+                self.assertTrue(result.failures or result.errors, f"the launcher pin passed: {label}")
+
+    def test_red_r21_fix1_a_closed_arithmetic_of_any_nesting_leaves_the_heredoc_after_it_open(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A1 is a parser defect): a generated arithmetic expression -- numbers, nested groups, spaced
+        # or not -- is closed by construction, so the heredoc after it opens; the oracle is the construction (and the paren stack's
+        # own reading of the same text as closed).
+        hosts = [h.upper() for h in _config()["hubHosts"]]
+        rng = random.Random(202612075)
+
+        def expr(depth: int) -> str:
+            form = rng.randrange(4) if depth < 4 else 0
+            if form == 0:
+                return str(rng.randrange(10))
+            if form == 1:
+                return "(" + rng.choice(["", " "]) + expr(depth + 1) + rng.choice(["", " "]) + ")"
+            return expr(depth + 1) + rng.choice(["+", " - ", "*"]) + expr(depth + 1)
+
+        files, want = {}, {}
+        for k in range(40):
+            arith = "$((" + expr(0) + "))"
+            self.assertFalse(_shell_arithmetic_open(arith), arith)
+            self.assertTrue(_shell_arithmetic_open(arith[:-2]), arith)
+            inside, after = rng.choice(hosts), rng.choice(hosts)
+            rel = f"tools/ax{k}.sh"
+            files[rel] = "x=" + arith + "; cat <<EOF\n#" + inside + "\nEOF\n# " + after + "\n"
+            want[rel] = {inside}
+        root = self._census_tree(files)
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            got = _hub_host_code_mentions()
+        self.assertEqual(want, got)
+
+    def test_red_r21_fix1_the_census_reads_generated_joined_values_as_python_evaluates_them(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A4 is an exactness defect): a host is split into pieces, each spelled as a constant, an
+        # f-string with a constant field, or a printf, and the pieces are joined by +, sometimes after a name. The oracle is eval()
+        # with the name bound to "": the value is the host, and the census reads it.
+        hosts = [h.upper() for h in _config()["hubHosts"]]
+        rng = random.Random(202612076)
+        files, want = {}, {}
+        for k in range(40):
+            host = rng.choice(hosts)
+            cuts = sorted(rng.sample(range(1, len(host)), rng.randrange(1, 4)))
+            pieces = [host[a:b] for a, b in zip([0] + cuts, cuts + [len(host)])]
+            spelled = []
+            for p in pieces:
+                form = rng.randrange(3)
+                spelled.append(f'"{p}"' if form == 0 else f"f'{{\"{p}\"}}'" if form == 1 else f'"%s" % "{p}"' if len(pieces) == 1
+                               else f'("%s" % "{p}")')
+            src = ("n + " if rng.randrange(2) else "") + " + ".join(spelled)
+            self.assertEqual(host, eval(src, {"n": ""}), src)  # noqa: S307 -- the oracle
+            rel = f"tools/jv{k}.py"
+            files[rel] = f"host = {src}\n"
+            want[rel] = {host}
         root = self._census_tree(files)
         with mock.patch.object(sys.modules[__name__], "ROOT", root):
             got = _hub_host_code_mentions()
