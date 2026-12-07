@@ -10127,6 +10127,12 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
             cases.append((f"eq {want!r} vs {actual!r}", [{"metric": "m", "op": "eq", "value": want}], {"m": actual}, expected))
         cases.append(("ne 'x' vs true", [{"metric": "m", "op": "ne", "value": "x"}], {"m": True}, False))
         cases.append(("ne 'x' vs 'y'", [{"metric": "m", "op": "ne", "value": "x"}], {"m": "y"}, True))
+        # r8 pass 4e6e6d32 A3: PowerShell's culture comparison ignores a soft hyphen or a zero-width space, so a malformed mask met the gate; the string
+        # comparison is ordinal (case still ignored, as before)
+        for metric, bad in (("appAffinityObserved", "0xFFFF­FFFF"), ("corePartitionPMask", "0x0F­FFF"), ("corePartitionEMask", "0xFFFF​0000")):
+            cases.append((f"unpinned {metric} invisible char", unpinned["criteria"]["acceptance"]["cpu"], dict(ugood, **{metric: bad}), False))
+        cases.append(("eq case-insensitive", [{"metric": "m", "op": "eq", "value": "0x0FFFF"}], {"m": "0x0ffff"}, True))
+        cases.append(("ne invisible char", [{"metric": "m", "op": "ne", "value": "ab"}], {"m": "a­b"}, True))
         script = ("Import-Module '" + str(DV / "DualVenueRunner.psm1") + "' -Force\n"
                   "$out = foreach ($c in ($env:DVE_CASES | ConvertFrom-Json)) { [bool](Test-DvCriteria -Criteria $c.criteria -Metrics $c.metrics).pass }\n"
                   "ConvertTo-Json -Compress -InputObject @($out)\n")

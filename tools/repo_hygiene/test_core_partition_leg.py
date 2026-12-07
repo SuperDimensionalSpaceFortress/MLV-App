@@ -1340,13 +1340,16 @@ class CorePartitionGeneratorTests(unittest.TestCase):
                          # r4 (adversary e383b5db A2, A6): a failed read of the helper's own mask breaks its fold; the uniform refusal carries the count.
                          # r8 (adversary e383b5db A3): every own-mask read goes to the record with its stopwatch ms (-1 for a failed read, Or = -1 in
                          # the job's fold); the job folds them against its own end stamp (Get-CorePartitionScalars -HelperEndMonoMs)
-                         # r8 pass c30eed86 A3: the raw QPC timestamp ($qs is [Diagnostics.Stopwatch]), never an origin-relative stopwatch ms
-                         "try {$v=[int64][Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity} catch {$v=-1};$hp.Add(@($qs::GetTimestamp(),$v))",
+                         # r8 pass c30eed86 A3: the raw QPC timestamp ($qs is [Diagnostics.Stopwatch]), never an origin-relative stopwatch ms.
+                         # pass 4e6e6d32 A1: stamped BEFORE the read, so a pause after the read cannot carry a pre-end read past the end
+                         "$t1=$qs::GetTimestamp();try {$v=[int64][Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity} catch {$v=-1};$hp.Add(@($t1,$v))",
                          "$qs=[Diagnostics.Stopwatch];",
                          "$rec.helperPolls=$hp=$lo::new()", "logical=$Map.Count",
                          # r8 (adversary e383b5db A4): the topology keeps each logical CPU's parent core record and the record carries it
                          "$bc[\"$grp,$bit\"]=$o", "cores=$cm", "$rec.topologyCores=$topo.cores"):
                 self.assertIn(name, src, f.name)
+            # r8 pass 4e6e6d32 A2: the own-mask read runs on every poll, before the launch marker is read (the job bounds the window by its stamp)
+            self.assertLess(src.index("$hp.Add(@($t1,$v))"), src.index("if ($null -eq $lu -and $lf"), f.name)
             # r8: the fold and the P-core count run in the job (the helper's command line has no room for them)
             self.assertNotIn("Get-CorePartitionAffinityFold", src, f.name)
             self.assertNotIn("helperAffinityAnd", src, f.name)
@@ -5838,6 +5841,29 @@ $hasLow = $hasCount -and (Get-Command Get-CorePartitionPCoreCount).Parameters.Co
 $r.eCores = $(if ($hasLow) { @((Get-CorePartitionPCoreCount $m16 $c8 -Lower), (Get-CorePartitionPCoreCount $m16 $cE8 -Lower), (Get-CorePartitionPCoreCount $m16 $cE8)) } else { $null })
 $r.eCoresScalar = @((S (RecWith (RecTopo $c8)) $p).corePartitionECores, (S (RecWith (RecTopo $cE8)) $p).corePartitionECores)
 # A7 / A8: numeric text in a read pair or a core id, and a class that is not a number, make the record unusable (the writer emits numbers only)
+# r8 pass 4e6e6d32 A2 (start side of the window): reads are recorded from the helper's first poll; the fold takes the reads stamped at or after the
+# job's launch stamp plus the last one stamped before it (it may have run after the launch: each read runs between its stamp and the next one).
+# Sweep: reads every 200 ms (fast loop) or 700 ms (slow loop) from 7000 ms, one drift read at 8200 / 8400 / 8600 ms, the start swept 8000..9000 ms in
+# 25 ms steps, end 20000 ms. Python computes the expected pair with the same rule.
+$hasStart = $hasFold -and (Get-Command Get-CorePartitionAffinityFold).Parameters.ContainsKey('StartMs')
+$startSweep = [Collections.Generic.List[object]]::new()
+foreach ($step in @(200, 700)) {
+    foreach ($drift in @(8200, 8400, 8600)) {
+        $sp = [Collections.Generic.List[object]]::new()
+        for ($t = 7000; $t -le 21000; $t += $step) { if ($t -ne $drift) { $sp.Add(@($t, 786432)) } }
+        $sp.Add(@($drift, 65535))
+        for ($s = 8000; $s -le 9000; $s += 25) {
+            $f = $(if ($hasStart) { Get-CorePartitionAffinityFold $sp 20000 -StartMs $s } else { @($null, $null) })
+            $startSweep.Add(@($step, $drift, $s, $f[0], $f[1]))
+        }
+    }
+}
+$r.startSweep = $startSweep
+$pre = [Collections.Generic.List[object]]::new(); $pre.Add(@(1000, 786432)); $pre.Add(@(2000, 786432))
+$r.startEdges = $(if ($hasStart) { @((Get-CorePartitionAffinityFold $pre 5000 -StartMs 3000), (Get-CorePartitionAffinityFold $pre 5000 -StartMs 1500)) } else { $null })
+# A5: a record whose helperPolls is null has no stamped reads (no throw; helperAffinityApplied false)
+$recNull = RecWith '"helperPolls":null,"monoBaseMs":0'
+$r.nullPolls = $(try { (SE $recNull 1030000).helperAffinityApplied } catch { 'threw' })
 $r.textShape = @((Test-CorePartitionHelperRecordShape (RecPolls '[8400,"786432"]')), (Test-CorePartitionHelperRecordShape (RecPolls '["8400",786432]')),
     (Test-CorePartitionHelperRecordShape (RecWith ((RecTopo $c8) -replace '"0,3":1048', '"0,3":"1048"'))), (Test-CorePartitionHelperRecordShape (RecWith ((RecTopo $c8) -replace '"0,0":1,', '"0,0":"oops",'))))
 $r | ConvertTo-Json -Depth 6 -Compress
@@ -5961,6 +5987,33 @@ class HybridPCoreJobScalarTests(unittest.TestCase):
         self.assertIsNotNone(self.r["eCores"], "Get-CorePartitionPCoreCount -Lower is missing")
         self.assertEqual(self.r["eCores"], [16, 8, 8])
         self.assertEqual(self.r["eCoresScalar"], [16, 8])
+
+    def test_r8c_the_window_start_takes_the_reads_from_the_launch_plus_the_one_that_may_have_straddled_it(self) -> None:
+        """Adversary 4e6e6d32 A2: reads before the launch marker was read were never recorded, so an in-window drift then was lost. Every read is recorded
+        now and the job bounds the fold by its launch stamp. TIMING_SWEEP: start 8000..9000 ms step 25 against a drift at 8200 / 8400 / 8600 ms and loops
+        of 200 / 700 ms (246 points); the oracle below applies the rule to the same inputs."""
+        sweep = self.r["startSweep"]
+        self.assertEqual(len(sweep), 2 * 3 * 41)
+        for step, drift, start, got_and, got_or in sweep:
+            polls = [(t, 786432) for t in range(7000, 21001, step) if t != drift] + [(drift, 65535)]
+            window = [(t, v) for t, v in polls if start <= t <= 20000]
+            before = [(t, v) for t, v in polls if t < start]
+            if before:
+                window.append(max(before))
+            want = (-1, 0)
+            if any(start <= t <= 20000 for t, _ in polls):
+                a, o = -1, 0
+                for _t, v in window:
+                    a &= v
+                    o |= v
+                want = (a, o)
+            with self.subTest(step=step, drift=drift, start=start):
+                self.assertEqual([got_and, got_or], list(want))
+        # no read stamped inside the window: never applied, even with a read just before the start
+        self.assertEqual(self.r["startEdges"], [[-1, 0], [786432, 786432]])
+
+    def test_r8c_a_null_poll_list_does_not_throw(self) -> None:
+        self.assertIs(self.r["nullPolls"], False)
 
     def test_r8b_numeric_text_and_a_non_numeric_class_make_the_record_unusable(self) -> None:
         """Adversary c30eed86 A7 / A8: the helper writes JSON numbers only, so text in a read pair or a core id, or a class that is not a number, is a
