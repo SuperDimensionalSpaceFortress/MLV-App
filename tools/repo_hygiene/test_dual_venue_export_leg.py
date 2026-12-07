@@ -8253,6 +8253,46 @@ class R17NativeReturnReadsTheBoundTests(unittest.TestCase):
         self.assertEqual((got["throwConfirmed"], got["throwError"]), (False, "deadline-exceeded"), f"A5: a clock that wrote a number and then threw is unreadable (NaN: spent): {got}")
         self.assertEqual((got["sleepCount"], got["sleepConfirmed"]), (1, True), f"A6: the -Sleep seam's output never joins the result: {got}")
 
+    def test_pass26_a3_a_late_read_leaves_the_last_in_time_survivors_standing(self) -> None:
+        # r17 fix iteration 2 (adversary pass 26 A3 on 33a1eb6b, introduced, major). The clock turns late at the k-th read after the last read (or scan) returns, swept k = 0..24: a
+        # wait that ends 'scan-ended-past-the-bound' (tree) or past the bound (job) reports the survivors of the last read that ENDED in time, never those of the late one.
+        got = self.pwsh_json(
+            "$o = [ordered]@{}\n"
+            "$t0 = [datetime]::new([int64]638900000000000000, [DateTimeKind]::Utc)\n"
+            "$tree = foreach ($k in 0..24) {\n"
+            "    $snap = [pscustomobject]@{ ok = $true; rootProcessId = [int64]201; rootCreationTicks = [int64]$t0.Ticks; members = @(); others = @{}; baseline = @{} }\n"
+            "    $global:after = $null; $global:k = $k\n"
+            "    $w = Wait-AttrCudaProcessTreeGone -Snapshot $snap -WaitMs 5000 -NowTicks ($t0.Ticks + 100000000) "
+            "-Clock { if ($null -eq $global:after) { 100.0 } else { $global:after++; if ($global:after -gt $global:k) { 5000.1 } else { 4000.0 } } } "
+            "-Scan { $global:after = 0; @([pscustomobject]@{ ProcessId = [uint32]202; ParentProcessId = [uint32]201; SessionId = [uint32]1; CreationDate = $t0.AddSeconds(1) }) }\n"
+            "    \"$k|$($w.error)|$(@($w.survivors) -join ',')\"\n"
+            "}\n"
+            "$o['tree'] = @($tree)\n"
+            "$jobRec = [pscustomobject]@{ ok = $true; closed = $false; handle = [object]::new(); selfPid = [int64]$PID }\n"
+            "$job = foreach ($k in 0..4) {\n"
+            "    $global:reads = 0; $global:after = $null; $global:k = $k\n"
+            "    $w = Wait-AttrCudaProcessJobEmpty -Job $jobRec -WaitMs 15000 -RootInJob { $true } -Sleep { param($Ms) } "
+            "-ReadPids { $global:reads++; if ($global:reads -eq 1) { @([int64]$PID, [int64]700) } else { $global:after = 0; @([int64]$PID) } } "
+            "-Clock { if ($null -eq $global:after) { 0.0 } else { $global:after++; if ($global:after -gt $global:k) { 15000.0 } else { 0.0 } } }\n"
+            "    \"$k|$($w.confirmed)|$($w.error)|$(@($w.survivors) -join ',')\"\n"
+            "}\n"
+            "$o['job'] = @($job)\n"
+            "$o | ConvertTo-Json -Compress\n")
+        bad = []
+        for row in got["tree"]:
+            k, error, survivors = row.split("|")
+            if error == "scan-ended-past-the-bound" and survivors != "":
+                bad.append(("tree", row))
+            elif error == "survivors" and survivors != "202":
+                bad.append(("tree", row))
+        for row in got["job"]:
+            k, confirmed, error, survivors = row.split("|")
+            if confirmed == "False" and survivors != "700":
+                bad.append(("job", row))
+        self.assertEqual(bad, [], f"a late read or scan replaced the survivors of the last in-time one: {got}")
+        self.assertIn("survivors", {r.split("|")[1] for r in got["tree"]}, f"control: an in-time scan reports its survivor: {got}")
+        self.assertIn("True", {r.split("|")[1] for r in got["job"]}, f"control: an in-time empty list confirms: {got}")
+
 
 if __name__ == "__main__":
     unittest.main()
