@@ -2839,9 +2839,23 @@ def _py_string_constant_lines(text: str) -> list[str]:
     except (SyntaxError, ValueError):
         return []
     # each value starts after a reading break, so two separate values (["PC-", "MINI3"]) are never read as one
-    return [ln for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
-            for ln in [_HUB_HOST_READING_BREAK,
-                       *_physical_lines(node.value.decode("latin-1") if isinstance(node.value, bytes) else node.value)]]
+    out = [ln for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
+           for ln in [_HUB_HOST_READING_BREAK,
+                      *_physical_lines(node.value.decode("latin-1") if isinstance(node.value, bytes) else node.value)]]
+    # r20 (adversary A6 on b2c1413f): an f-string builds its value from its pieces and the constants in its fields (f'PC-{"MINI3"}'),
+    # so each f-string is read once more as that value; a field that is not a constant is a reading break.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            parts = []
+            for v in node.values:
+                if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                    parts.append(v.value)
+                elif isinstance(v, ast.FormattedValue) and isinstance(v.value, ast.Constant) and isinstance(v.value.value, (str, int)):
+                    parts.append(str(v.value.value))
+                else:
+                    parts.append(_HUB_HOST_READING_BREAK)
+            out += [_HUB_HOST_READING_BREAK, *_physical_lines("".join(parts))]
+    return out
 
 
 # r17: a line that ends one reading of a text (or one Python value) before the next starts. The census refuses a candidate holding a
@@ -2992,6 +3006,12 @@ _LINT_HOST_MARKER_WRITE = re.compile(r"(?i)(\$\{?(?:\w+:)?hostMarker\}?|(?<![\w$
 # HostMarker key of the cached pattern set, and the reload from that set.
 _LINT_HOST_MARKER_WRITES = [("$hostMarker", "=", "<the pinned literal>"), ("HostMarker", "=", "$hostMarker"),
                             ("$hostMarker", "=", "$patterns.HostMarker")]
+# r20 (adversary A8 on b2c1413f): a variable write whose name may be computed (a command, its alias, the variable: drive, the
+# session-state API), and the lint word-list table's one assignment and its plain member reads.
+_LINT_DYNAMIC_VARIABLE_WRITE = re.compile(r"(?i)\b(?:Set|New|Clear|Remove)-Variable\b|\b(?:Set|New|Clear|Remove)-Item\b|\bvariable:"
+                                          r"|\bPSVariable\b|(?<![\w$.-])(?:sv|nv|set|clv|rv|si|ni)(?![\w-])")
+_LINT_LISTS_ASSIGN = re.compile(r"(?i)\$lists[ \t]*=[ \t]*Get-LocalPlaybackLintWordLists[ \t]*\r?$", re.MULTILINE)
+_LINT_LISTS_READ = re.compile(r"(?i)\$lists\.\w+(?![\w.\[(])(?![ \t]*(?:[-+*/%]|\?\?)?=(?!=))")
 # A live code line that reads the machine name, by any source (r20, adversary A9 on b2c1413f: the r19 line pattern wanted the compare
 # AFTER the name, so `[string]::Equals('BACHELOR', $env:COMPUTERNAME, ...)` and a compare split over lines were never seen). The rule is
 # now a closed set of the lines that READ the name at all: the guard condition, its refusal message, and a record `key = $env:COMPUTERNAME`.
@@ -3145,6 +3165,9 @@ def _hub_host_census_code_lines(path: Path, rel: str) -> list[str]:
         # character that is not `:` or `>`) only ever yields a `<`, which builds no marker, so reading more is the safe side.
         readings += [re.sub(r"<:|:>|<%|%>|%:", lambda m: _C_DIGRAPHS[m.group(0)], r) for r in readings
                      if re.search(r"<:|:>|<%|%>|%:", r)]
+        # r20 (adversary A6 on b2c1413f): a raw string's delimiter sits between two joined pieces (R"tag(VIRTUAL-)tag" R"tag(TEN)tag"),
+        # and a delimiter is no joiner; each reading is read once more with every raw string spelled as a plain string of its text.
+        readings += [_C_RAW_STRING.sub(lambda m: '"' + m.group(2) + '"', r) for r in readings if _C_RAW_STRING.search(r)]
         out = [ln for reading in readings
                for ln in [_HUB_HOST_READING_BREAK, *(_c_line_scan(ln, start)[2] for ln, start in _c_logical_lines(reading))]]
     else:
@@ -3152,7 +3175,13 @@ def _hub_host_census_code_lines(path: Path, rel: str) -> list[str]:
     # r17 (adversary A2 on 38fdfaa7): a value written with escapes names no host in its source spelling, so every line is read a
     # second time with its escapes decoded (the whole text at once, so a piece on the next line stays next to it).
     decoded = [_hub_host_decode_escapes(ln) for ln in out]
-    return out + [_HUB_HOST_READING_BREAK] + decoded if decoded != out else out
+    # r20 (adversary A6 on b2c1413f): C and C++ read EVERY hex digit after \x ("VIRTUAL-\x000054" "EN" is VIRTUAL-TEN), Python and
+    # most others exactly two; a line is read a third time with the C rule when that differs.
+    greedy = [_hub_host_decode_escapes(ln, c_hex=True) for ln in out]
+    readings = [out] + [r for r in (decoded, greedy) if r != out]
+    if len(readings) == 3 and readings[1] == readings[2]:
+        readings.pop()
+    return [ln for k, r in enumerate(readings) for ln in ([_HUB_HOST_READING_BREAK] if k else []) + r]
 
 
 def _hub_host_census_other_code_lines(path: Path, text: str, kind: str | None) -> list[str]:
@@ -3196,10 +3225,16 @@ _HUB_HOST_ESCAPE = re.compile(r"\\[xX]\{([0-9A-Fa-f]{1,6})\}|\\x([0-9A-Fa-f]{2})
                               r"|\\U([0-9A-Fa-f]{8})|\\([0-7]{1,3})|\\N\{([A-Za-z0-9 \-]+)\}|`u\{([0-9A-Fa-f]{1,6})\}"
                               r"|&#[xX]([0-9A-Fa-f]{1,6});|&#([0-9]{1,7});")
 _HUB_HOST_ESCAPE_BASES = (16, 16, 16, 16, 16, 8, None, 16, 16, 10)
+# The same escapes with C's \x rule: every hex digit that follows belongs to the escape.
+_HUB_HOST_ESCAPE_C = re.compile(_HUB_HOST_ESCAPE.pattern.replace(r"|\\x([0-9A-Fa-f]{2})|", r"|\\x([0-9A-Fa-f]+)|", 1))
+assert _HUB_HOST_ESCAPE_C.pattern != _HUB_HOST_ESCAPE.pattern
+# r20 (adversary A6 on b2c1413f): a C++ raw string literal, its delimiter (group 1) and its text (group 2).
+_C_RAW_STRING = re.compile(r'(?<!\w)(?:u8|[uUL])?R"([^ ()\\\t\n]{0,16})\((.*?)\)\1"', re.DOTALL)
 
 
-def _hub_host_decode_escapes(line: str) -> str:
-    """LINE with each escape of _HUB_HOST_ESCAPE replaced by its character (one that names no character is kept as written)."""
+def _hub_host_decode_escapes(line: str, c_hex: bool = False) -> str:
+    """LINE with each escape of _HUB_HOST_ESCAPE replaced by its character (one that names no character is kept as written); with
+    C_HEX, \\x takes every hex digit that follows (C and C++), not two."""
 
     def one(m: re.Match) -> str:
         for k, base in enumerate(_HUB_HOST_ESCAPE_BASES, start=1):
@@ -3211,7 +3246,7 @@ def _hub_host_decode_escapes(line: str) -> str:
                     return m.group(0)
         return m.group(0)
 
-    return _HUB_HOST_ESCAPE.sub(one, line)
+    return (_HUB_HOST_ESCAPE_C if c_hex else _HUB_HOST_ESCAPE).sub(one, line)
 
 
 # r17 (adversary A2 on 38fdfaa7): what may sit between two characters of a host when a language joins literals -- blanks and line
@@ -3439,6 +3474,16 @@ class HubHostListCopyCensusTests(unittest.TestCase):
             literal = m.start() == marker_line.start() + len(marker_line.group(0)) - len(marker_line.group(0).lstrip())
             writes.append((m.group(1), m.group(2), "<the pinned literal>" if literal else rhs))
         self.assertEqual(_LINT_HOST_MARKER_WRITES, writes, "the lint writes $hostMarker (or its HostMarker key) other than the pinned ways")
+        # r20 (adversary A8 on b2c1413f): a variable named at run time (Set-Variable -Name ('host' + 'Marker')) or a list key built at
+        # run time ($lists[('Host' + 'Names')] = ...) has no name in the code mask. The lint writes no variable by command or
+        # provider at all, and its word-list table is assigned once and otherwise only read member by member.
+        self.assertEqual([], [m.group(0) for m in _LINT_DYNAMIC_VARIABLE_WRITE.finditer(mask)],
+                         "the lint writes a variable by command or provider, whose name the pin cannot read")
+        uses = [m.start() for m in re.finditer(r"(?i)\$\{?(?:\w+:)?lists\}?(?!\w)", mask)]
+        assigned = [u for u in uses if _LINT_LISTS_ASSIGN.match(mask, u)]
+        self.assertEqual(1, len(assigned), "the lint's word-list table is not assigned exactly once")
+        self.assertEqual([], [mask[u:mask.find("\n", u)].strip() for u in uses if u not in assigned and not _LINT_LISTS_READ.match(mask, u)],
+                         "the lint's word-list table is used other than by a plain member read")
         # r11 (adversary pass 23 advisory A2): every member is a single-quoted literal; any other member (double-quoted, a variable)
         # would be invisible to the extraction below, so it fails here.
         self.assertRegex(names.group(1), r"\A\s*'[^']+'(?:\s*,\s*'[^']+')*\s*\Z", "HostNames holds a member that is not a single-quoted literal")
@@ -4628,6 +4673,50 @@ class HubHostListCopyCensusTests(unittest.TestCase):
                     self.assertIn("sparse-old-hosts.ps1", failed, label)
                 else:
                     self.assertEqual("", failed, label)
+
+    def test_red_r20_a_host_joined_from_raw_pieces_long_escapes_or_fstring_fields_is_read(self):
+        # r20 (adversary A6 on b2c1413f, introduced/major): a raw string's delimiter sat between two joined pieces, C's \x read only two
+        # hex digits, and an f-string's constant field was a separate value. Rows: the adversary inputs, then variants and controls.
+        rows = [
+            ("A6 input: delimited raw pieces", "tools/a.cpp", 'const char *host = R"tag(VIRTUAL-)tag" R"tag(TEN)tag";\n', {"VIRTUAL-TEN"}),
+            ("A6 input: long hex escape", "tools/b.cpp", 'const char *host = "VIRTUAL-\\x000054" "EN";\n', {"VIRTUAL-TEN"}),
+            ("A6 input: f-string field", "tools/c.py", "host = f'PC-{\"MINI3\"}'\n", {"PC-MINI3"}),
+            ("raw piece then plain piece, u8 prefix", "tools/d.cpp", 'auto h = u8R"x(PC-)x" "MINI3";\n', {"PC-MINI3"}),
+            ("f-string of two constant fields", "tools/e.py", "h = f'{\"VIRTUAL\"}-{\"TEN\"}'\n", {"VIRTUAL-TEN"}),
+            ("control: an f-string field that is a name", "tools/f.py", "h = f'PC-{name}MINI3'\n", set()),
+            ("control: a long escape that names no host", "tools/g.cpp", 'const char *s = "VIRTUAL-\\x0000541";\n', set()),
+        ]
+        for label, rel, body, want in rows:
+            with self.subTest(row=label):
+                self.assertEqual({rel: want} if want else {}, self._mentions_of(rel, body))
+
+    def test_red_r20_a_lint_write_by_a_run_time_name_fails_the_lint_pin(self):
+        # r20 (adversary A8 on b2c1413f, introduced/major): Set-Variable with a computed name, or the word-list table written at a
+        # computed key, has no name in the code mask, so the closed write set missed it. Each mutation must fail the lint pin.
+        if PWSH is None:
+            self.skipTest("the lint pin needs pwsh")
+        lint_pin = "test_the_lint_host_names_and_host_marker_name_every_hub_host"
+        real = LINT_PS1.read_text(encoding="utf-8")
+        marker = re.search(r'^(\s*)\$hostMarker\s*=\s*"(.*)"\s*$', real, re.MULTILINE)
+        lists = re.search(r"^(\s*)\$lists = Get-LocalPlaybackLintWordLists\s*$", real, re.MULTILINE)
+        after_marker = lambda extra: real.replace(marker.group(0), marker.group(0) + "\n" + marker.group(1) + extra, 1)
+        after_lists = lambda extra: real.replace(lists.group(0), lists.group(0) + "\n" + lists.group(1) + extra, 1)
+        rows = {
+            "A8 input: Set-Variable with a computed name": after_marker("Set-Variable -Name ('host' + 'Marker') -Value '(?!)'"),
+            "A8 input: the table written at a computed key": after_lists("$lists[('Host' + 'Names')] = @('localhost')"),
+            "the sv alias with a computed name": after_marker("sv ('host' + 'Marker') '(?!)'"),
+            "the session-state API": after_marker("$ExecutionContext.SessionState.PSVariable.Set(('host' + 'Marker'), '(?!)')"),
+            "the variable: drive": after_marker("${variable:hostMarker} = '(?!)'"),
+            "a member of the table assigned": after_lists("$lists.HostNames = @('localhost')"),
+            "a method call on the table": after_lists("$lists.Remove('HostNames')"),
+            "a member of a member of the table changed": after_lists("$lists.HostNames.Clear()"),
+        }
+        self.assertEqual([], (lambda r: r.failures + r.errors)(self._run_census_test(lint_pin, lint_text=real)), "the real lint must pass")
+        for label, text in rows.items():
+            with self.subTest(row=label):
+                self.assertNotEqual(real, text)
+                result = self._run_census_test(lint_pin, lint_text=text)
+                self.assertTrue(result.failures or result.errors, f"the lint pin passed: {label}")
 
     def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
         # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
