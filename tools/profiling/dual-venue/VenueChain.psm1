@@ -1627,7 +1627,12 @@ function Invoke-VenueArtifactHashChild {
         }
         $childPid = $proc.Id
         $proofName = $(if ($jobProof) { 'job' } else { 'tree' })
-        $pending = $reader.ReadLineAsync()
+        # r17 (sol r16 B1): the output is read by a pump (MlvVenueLinePump, compiled with the job type off the call path) that stamps each line when it is RECEIVED, so a
+        # line is judged a late delivery by that tick, not by when this thread got round to it. Not compiled yet (or the job is off): read here, judged by $readTs (r16).
+        $pump = $null
+        $pumpType = 'MlvVenueLinePump' -as [type]
+        if ($null -ne $pumpType) { try { $pump = $pumpType::new($reader) } catch { $pump = $null } }
+        $pending = $(if ($null -ne $pump) { $pump.NextAsync() } else { $reader.ReadLineAsync() })
         if ($script:VenueTestPostBeginDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPostBeginDelayMs) }
         if ($script:VenueTestPreWaitDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPreWaitDelayMs) }
         while ($null -eq $v) {
@@ -1646,8 +1651,11 @@ function Invoke-VenueArtifactHashChild {
             while ($null -eq $v -and $pending.IsCompleted -and -not $blind) {
                 if ($pending.Status -ne [Threading.Tasks.TaskStatus]::RanToCompletion) { $closed = 'protocol'; $detail = 'its output could not be read'; break }
                 $line = $pending.Result
+                # r17 (sol r16 B1): the pump's [line, received tick]
+                $rcvTs = $null
+                if ($null -ne $pump) { $rcvTs = [long]$line[1]; $line = $line[0] }
                 if ($null -eq $line) { $closed = 'partial'; break }
-                $pending = $reader.ReadLineAsync()
+                $pending = $(if ($null -ne $pump) { $pump.NextAsync() } else { $reader.ReadLineAsync() })
                 $moved = $true
                 $parts = $line.Split(' ', 3)
                 $ts = [long]0
@@ -1682,7 +1690,11 @@ function Invoke-VenueArtifactHashChild {
                 # r16 (sol r15 B1): a line whose content counts, READ past the interval it closes (before the end), is a candidate. r16 fix iteration (adversary-1ef01cab.json
                 # A1): judged by $readTs, the counter read taken after the line was read (its delivery came at or before it), never by $nowTs, which this drain took
                 # before it and which a line delivered between the two reads would pass
-                if ($null -eq $unconfFrom -and $bound -lt $endTs -and $readTs -gt $bound) { $unconfFrom = $(if ($ready) { $lastTs } else { $launchTs }); $unconfStart = -not $ready }
+                # r17 (sol r16 B1): with the pump, by the tick the line was RECEIVED ($rcvTs, at or before $readTs): a line delivered inside its interval is no candidate
+                # however late this thread read it, so a timely MISSING or MISMATCH stays evidence when the kill comes before the child's next line. A line received past
+                # its interval is a candidate exactly as in r16.
+                $deliveredTs = $(if ($null -ne $rcvTs -and $rcvTs -lt $readTs) { $rcvTs } else { $readTs })
+                if ($null -eq $unconfFrom -and $bound -lt $endTs -and $deliveredTs -gt $bound) { $unconfFrom = $(if ($ready) { $lastTs } else { $launchTs }); $unconfStart = -not $ready }
                 if (-not $ready) {
                     if ($kind -cne 'READY') { $v = 'protocol'; $detail = $line; break }
                     $ready = $true; $lastTs = $ts; [void]$accepted.Add($ts); continue
@@ -1798,8 +1810,11 @@ function Invoke-VenueArtifactHashChild {
             $trailToTs = [Diagnostics.Stopwatch]::GetTimestamp() + [long](2.0 * $freq)
             if ($null -eq $expiredFrom -and $trailToTs -gt $endTs + 1) { $trailToTs = $endTs + 1 }
             $trailRead =[bool](& $waitTo $pending $trailToTs 'trail') -and $pending.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion
-            if ($trailRead -and $null -ne $pending.Result) {
-                $tparts = ([string]$pending.Result).Split(' ', 3)
+            # r17: the pump's result is [line, received tick]; its line is null at the output's end
+            $tline = $null
+            if ($trailRead) { $tline = $pending.Result; if ($null -ne $pump) { $tline = $tline[0] } }
+            if ($trailRead -and $null -ne $tline) {
+                $tparts = ([string]$tline).Split(' ', 3)
                 $tts = [long]0
                 $tok = ($tparts.Count -ge 2 -and [long]::TryParse($tparts[0], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$tts) -and $tts -ge $lastTs)
                 if ($tok -and $tparts.Count -eq 3 -and $tparts[1] -ceq 'HALT') {
@@ -3229,6 +3244,36 @@ public static class MlvVenueBoundedJob {
     // the processes of the job still running; -1 when the job cannot be read (the caller then confirms nothing)
     public static long Active(IntPtr job) { Accounting a; if (!QueryInformationJobObject(job, 1, out a, Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero)) { return -1; } return a.ActiveProcesses; }
     public static void Close(IntPtr job) { if (job != IntPtr.Zero) { CloseHandle(job); } }
+}
+// VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r17 (sol r16 B1): the hash child's output read as it ARRIVES, on a thread-pool read of its own, each line with the counter tick at which it was
+// received. The waiter's own thread may be away (descheduled) when a line arrives; the line is then still known to have been DELIVERED by that tick, so a timely line the
+// waiter reads late is never taken for a late delivery. NextAsync: the next [line, receivedTick] in order (line null at the output's end); faulted when the read failed.
+public sealed class MlvVenueLinePump {
+    readonly System.Collections.Concurrent.ConcurrentQueue<object[]> lines = new System.Collections.Concurrent.ConcurrentQueue<object[]>();
+    readonly System.Threading.SemaphoreSlim count = new System.Threading.SemaphoreSlim(0);
+    volatile Exception fault;
+    public MlvVenueLinePump(System.IO.TextReader reader) {
+        System.Threading.Tasks.Task.Run(async () => {
+            try {
+                while (true) {
+                    string line = await reader.ReadLineAsync().ConfigureAwait(false);
+                    lines.Enqueue(new object[] { line, System.Diagnostics.Stopwatch.GetTimestamp() });
+                    count.Release();
+                    if (line == null) { return; }
+                }
+            } catch (Exception e) { fault = e; count.Release(); }
+        });
+    }
+    public System.Threading.Tasks.Task<object[]> NextAsync() {
+        System.Threading.Tasks.Task wait = count.WaitAsync();
+        if (wait.IsCompleted) { return Take(); }
+        return System.Threading.Tasks.TaskExtensions.Unwrap(wait.ContinueWith(t => Take(), System.Threading.CancellationToken.None, System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously, System.Threading.Tasks.TaskScheduler.Default));
+    }
+    System.Threading.Tasks.Task<object[]> Take() {
+        object[] got;
+        if (lines.TryDequeue(out got)) { return System.Threading.Tasks.Task.FromResult(got); }
+        return System.Threading.Tasks.Task.FromException<object[]>(new System.IO.IOException("the hash child's output could not be read", fault));
+    }
 }
 '@
 # the background body: compile, then warm the methods once (JIT)
