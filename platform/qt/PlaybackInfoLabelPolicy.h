@@ -89,9 +89,17 @@ inline QString separator()
 
 inline QString pipelineField( const Facts &facts )
 {
-    QString text = facts.gpuDisplay ? QStringLiteral( "GPU display" ) : QStringLiteral( "CPU display" );
-    const QString badge = facts.processingBadge.trimmed();
-    if( !badge.isEmpty() ) text += QStringLiteral( " " ) + badge;
+    // PLAYBACK-INFO-LABEL-CPU-WORDING-1 (owner, 2026-12-07): "CPU display CPU" read as a doubled CPU. The field names both
+    // halves, processing first: "CPU processing . CPU display"; a badge qualifier stays after the word ("CPU processing - scopes active").
+    const QString display = facts.gpuDisplay ? QStringLiteral( "GPU display" ) : QStringLiteral( "CPU display" );
+    QString text = display;
+    QString processing = facts.processingBadge.trimmed();
+    if( !processing.isEmpty() )
+    {
+        const int qualifier = processing.indexOf( QStringLiteral( " - " ) );
+        processing.insert( qualifier < 0 ? processing.size() : qualifier, QStringLiteral( " processing" ) );
+        text = processing + separator() + display;
+    }
     return text;
 }
 
