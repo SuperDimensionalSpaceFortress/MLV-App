@@ -12,6 +12,7 @@
  * (exit 3), because the report is opened with NewOnly. */
 
 #include <QByteArray>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QString>
@@ -21,12 +22,31 @@
 
 namespace receipt_parity {
 
+/* Windows: a ':' in the last path component names an NTFS stream of the file before it ("clip.bin:report"). Creating
+ * that stream writes into that file, so such a name is taken whether or not the stream exists yet. */
+inline bool namesAStream( const QString &output )
+{
+#ifdef Q_OS_WIN
+    const QString native = QDir::toNativeSeparators( output );
+    const int separator = native.lastIndexOf( QLatin1Char( '\\' ) );
+    QString component = native.mid( separator + 1 );
+    // a drive-relative path ("C:report.json") starts with its drive, which is not a stream
+    if( separator < 0 && component.size() >= 2 && component.at( 1 ) == QLatin1Char( ':' ) && component.at( 0 ).isLetter() )
+        component = component.mid( 2 );
+    return component.contains( QLatin1Char( ':' ) );
+#else
+    Q_UNUSED( output );
+    return false;
+#endif
+}
+
 /* true when anything is at `output`: a file, a directory, or a link (also one whose target is missing). The C runtime's
  * stat is asked as well, so a spelling the operating system resolves to an existing file (Windows strips a trailing dot
- * or space) counts as taken. */
+ * or space) counts as taken, and so does a Windows stream name (namesAStream). */
 inline bool outputPathTaken( const QString &output )
 {
     if( output.isEmpty() ) return false;
+    if( namesAStream( output ) ) return true;
     const QFileInfo info( output );
     if( info.exists() || info.isSymLink() ) return true;
 #ifdef Q_OS_WIN
@@ -43,6 +63,11 @@ inline bool outputPathTaken( const QString &output )
  * only the file this call created. */
 inline bool writeNewReport( const QString &path, const QByteArray &bytes, QString *error )
 {
+    if( namesAStream( path ) )
+    {
+        if( error ) *error = QStringLiteral( "the path names a stream of another file" );
+        return false;
+    }
     QFile out( path );
     if( !out.open( QIODevice::WriteOnly | QIODevice::NewOnly ) )
     {

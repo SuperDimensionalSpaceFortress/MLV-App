@@ -784,6 +784,11 @@ TEST(ReceiptParityOutput, AnExistingOutputIsTakenUnderEveryAlias)
     ASSERT_TRUE( outputPathTaken( clip + QStringLiteral( "." ) ) );
     ASSERT_TRUE( outputPathTaken( clip + QStringLiteral( " " ) ) );
     ASSERT_TRUE( outputPathTaken( receipt + QStringLiteral( ". ." ) ) );
+    // an NTFS stream of the clip: creating it would write into the clip, so it is taken before it exists
+    ASSERT_TRUE( outputPathTaken( clip + QStringLiteral( ":report" ) ) );
+    ASSERT_TRUE( outputPathTaken( QDir::toNativeSeparators( clip ) + QStringLiteral( ":report:$DATA" ) ) );
+    ASSERT_TRUE( !receipt_parity::namesAStream( QStringLiteral( "C:report.json" ) ) );
+    ASSERT_TRUE( !receipt_parity::namesAStream( d.filePath( QStringLiteral( "report.json" ) ) ) );
     {
         const std::wstring longName = QDir::toNativeSeparators( report ).toStdWString();
         wchar_t shortName[MAX_PATH] = { 0 };
@@ -877,7 +882,8 @@ TEST(ReceiptParityOutput, TheReportIsCreatedOnlyAsANewFile)
     ASSERT_TRUE( !error.isEmpty() );
     ASSERT_EQ( std::string( "clip bytes" ), fileBytes( clip ) );
 #ifdef Q_OS_WIN
-    for( const QString &alias : { clip + QStringLiteral( "." ), clip + QStringLiteral( " " ), clip.toUpper() } )
+    for( const QString &alias : { clip + QStringLiteral( "." ), clip + QStringLiteral( " " ), clip.toUpper(),
+                                  clip + QStringLiteral( ":report" ) } )
     {
         error.clear();
         ASSERT_TRUE( !writeNewReport( alias, QByteArray( "report" ), &error ) );
