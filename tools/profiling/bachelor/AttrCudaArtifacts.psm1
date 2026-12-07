@@ -5360,11 +5360,14 @@ function Wait-AttrCudaProcessJobEmpty {
             # r10: a list the bound refused (ListedPids answered null because the check read spent) is the deadline, not an unreadable job
             if (-not $readable -and ($late -or -not (($WaitMs - (& $now)) -ge 100.0)) -and $listed.Count -eq 1 -and $null -eq $listed[0]) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
             if (-not $readable) { return (& $answer $false @() 'job-unreadable') }
-            $left = @($listed | Where-Object { $_ -ne [int64]$PID } | Sort-Object)
+            # r17 fix iteration 2 (adversary pass 26 A3 siblings on 33a1eb6b): a list that came back late, or whose confirmation re-read is late, never replaces the survivors of the last list
+            # read in time ($left); this read's survivors ($readLeft) stand only once it is known to be in time
             if ($late) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
+            $readLeft = @($listed | Where-Object { $_ -ne [int64]$PID } | Sort-Object)
             # r14 (adversary pass 21 A5 on e3d98131): the validation and the survivor projection above ran on no clock after $late was read, so a read back at 14999.8 ms whose work ended
             # at 15000.1 ms confirmed past -WaitMs; the confirmation is judged on a clock read taken AFTER that work, against the absolute bound (no margin: nothing is dispatched after it)
-            if ($left.Count -eq 0) { if (-not ((& $now) -lt $WaitMs)) { return (& $answer $false @() 'deadline-exceeded') }; return (& $answer $true @() $null) }
+            if ($readLeft.Count -eq 0) { if (-not ((& $now) -lt $WaitMs)) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }; return (& $answer $true @() $null) }
+            $left = $readLeft
             # r14 (adversary pass 21 A4 sibling): the next read needs the 100 ms dispatch margin, so the sleep before it is granted only what is left after the margin (a sleep into the margin
             # could read nothing after it, and a late wake-up ran it past -WaitMs); nothing left after the margin: the survivors of this read stand now
             $leftMs = $WaitMs - (& $now) - 100.0
@@ -6102,7 +6105,9 @@ function Wait-AttrCudaProcessTreeGone {
             # r1 fix 2 (adversary A1 on 348c4357): a descendant the walk found is recorded from then on, so a later scan still sees it after its parent exits.
             foreach ($d in $discovered) { if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break scanLoop }; $recorded[$d] = $rowTicks[$d] }
             if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break }
-            $survivors = @($found | Sort-Object -Unique)
+            # r17 fix iteration 2 (adversary pass 26 A3 on 33a1eb6b): this scan's survivors replace the standing ones only after the final bound read below, so a scan that ended (or whose
+            # decode ended) past the bound leaves the survivors of the last scan that ended in time
+            $scanSurvivors = @($found | Sort-Object -Unique)
             $lastError = 'survivors'
             $noPidUnder = $null
             foreach ($np in $noPidParents) { if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break scanLoop }; if ($expanded.Contains($np) -or $adopted.Contains($np)) { $noPidUnder = $np; break } }
@@ -6113,6 +6118,7 @@ function Wait-AttrCudaProcessTreeGone {
             elseif ($noPidParents.Count -gt 0) { $noPidUnder = $noPidParents[0]; $lastError = "unreadable-row row-without-pid parent=$noPidUnder" }
             # r7 fix 2 (adversary A1 on cebea179): a scan that ends exactly at the bound has used the whole allowance: it confirms nothing either
             if ((& $elapsedMs) -ge $WaitMs) { $lastError = 'scan-ended-past-the-bound'; break }
+            $survivors = $scanSurvivors
             if ($survivors.Count -eq 0 -and $null -eq $noPidUnder) { return [pscustomobject]@{ confirmed = $true; survivors = @(); error = $null; pinFailed = $pinFailed } }
         } catch { $lastError = "scan-failed: $([string]$_.Exception.Message -replace '\s+', ' ')" }
         # r2 (sol r1 A2): the sleep is read from the exact remaining milliseconds (a double), floored, so it never runs into the scan floor and margin.
