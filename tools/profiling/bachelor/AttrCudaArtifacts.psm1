@@ -5473,6 +5473,9 @@ function Open-AttrCudaProcessBaselinePins {
                 $systemSid = [System.Collections.Generic.HashSet[string]]::new([string[]]@('S-1-5-18'))
                 $privsReadable = ($factPrivs -is [array]) -and (@($factPrivs | Where-Object { -not ($_ -is [string]) }).Count -eq 0)
                 # r10 (adversary pass 13 A5 on 97351d0a): the SID is parsed, so a malformed one throws here (the token stays unknown, $null) and the parsed form is the one compared
+                # r16 (adversary pass 23 A1 on 55559aa9): the parse is a native read of its own (SecurityIdentifier calls ConvertStringSidToSidW), so the bound is read right before it;
+                # spent: no parse starts and the token stays unknown ($null), as at every other token read
+                if (($factSid -is [string]) -and (& $pinBudgetSpent)) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
                 if ($factSid -is [string]) { $factSid = [string]([Security.Principal.SecurityIdentifier]::new($factSid)).Value }
                 if (($factSid -is [string]) -and ($factAdmin -is [bool]) -and $privsReadable) {
                     $capable = @($factPrivs | Where-Object { -not $benign.Contains($_) }).Count -gt 0
@@ -5510,6 +5513,9 @@ function Open-AttrCudaProcessBaselinePins {
                 if (-not $ftOk -and [int]$ftErr -eq -1) { $spentHit.Value = $true }
                 $probe = { param($SpentCheck) try { $w = [AttrCudaWin32.ProcessPinNative6]::Probe($pinH, $SpentCheck); if ($w -eq 0x102) { 'alive' } elseif ($w -eq 0) { 'exited' } elseif ($w -eq [uint32]4294967294) { 'spent' } else { 'unreadable' } } catch { 'unreadable' } }.GetNewClosure()
                 if (-not $ftOk) { return [pscustomobject]@{ state = 'unverified'; win32Error = [int]$ftErr; probe = $probe; reopen = $reopen; handle = $pinH } }
+                # r16 (adversary pass 23 A1 sibling): the local-time round trip reads the system's time zone, so it starts only while the bound is not spent (spent: 'unverified' with its
+                # handle, and the set is refused 'deadline-exceeded', as after the open)
+                if (& $pinBudgetSpent) { $spentHit.Value = $true; return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $probe; reopen = $reopen; handle = $pinH } }
                 # microsecond granularity, the handle side normalised through the local-time round trip CIM's CreationDate takes; integer (decimal) division, so no 2^53 rounding
                 $handleUs = [int64][Math]::Floor([decimal][DateTime]::FromFileTimeUtc($ft).ToLocalTime().ToUniversalTime().Ticks / [decimal]10)
                 $listedUs = [int64][Math]::Floor([decimal]$ListedTicks / [decimal]10)
@@ -5722,8 +5728,13 @@ function Get-AttrCudaProcessTreeSnapshot {
     }
     $unknown = { param([string]$Why) [pscustomobject]@{ ok = $false; rootProcessId = [int64]$RootProcessId; rootCreationTicks = $null; members = @(); error = $Why } }
     try {
+        # r16 (adversary pass 23 A2 on 55559aa9): the baseline copy and the pin filter below ran over every key before the first dispatch guard read the clock (20000 keys held a call
+        # past its bound). Each key now reads the bound first: the dispatch guard when the scan is still to come (its own timeout plus the margin must fit), the decode bound with the
+        # -Processes seam; spent: the typed unknown 'deadline-exceeded'
+        $scanSeamed = $PSBoundParameters.ContainsKey('Processes')
+        $filterSpent = { if ($scanSeamed) { & $overBudget } else { & $dispatchSpent } }
         $baseTable = @{}
-        if ($null -ne $Baseline) { foreach ($bk in @($Baseline.Keys)) { if ($null -ne $Baseline[$bk]) { $baseTable[[int64]$bk] = [int64[]]@($Baseline[$bk]) } } }
+        if ($null -ne $Baseline) { foreach ($bk in @($Baseline.Keys)) { if (& $filterSpent) { return (& $unknown 'deadline-exceeded') }; if ($null -ne $Baseline[$bk]) { $baseTable[[int64]$bk] = [int64[]]@($Baseline[$bk]) } } }
         if ($baseTable.Count -eq 0) { return (& $unknown 'baseline-unknown') }
         # EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): with -Pins bound, a baseline identity is believed only while its pin proves it (Test-AttrCudaBaselinePin: a kernel pid, a
         # pinned handle that probes alive, or a pid this token is still refused). A set that is $null, not ok or closed is no proof at all: the typed unknown, before any scan. Entries the set dropped
@@ -5734,7 +5745,7 @@ function Get-AttrCudaProcessTreeSnapshot {
             try { $pinProps = $null; if ($null -ne $Pins) { $pinProps = $Pins.PSObject.Properties }; $pinsOk = ($null -ne $pinProps) -and ($null -ne $pinProps['ok']) -and ($pinProps['ok'].Value -is [bool]) -and [bool]$pinProps['ok'].Value -and ($null -ne $pinProps['closed']) -and ($pinProps['closed'].Value -is [bool]) -and (-not [bool]$pinProps['closed'].Value) -and ($null -ne $pinProps['pins']) -and ($pinProps['pins'].Value -is [hashtable]) } catch { $pinsOk = $false }
             if (-not $pinsOk) { return (& $unknown 'baseline-pins-unavailable') }
             $pinTable = $pinProps['pins'].Value
-            foreach ($bk in @($baseTable.Keys)) { if (-not $pinTable.ContainsKey([int64]$bk)) { $baseTable.Remove($bk) } }
+            foreach ($bk in @($baseTable.Keys)) { if (& $filterSpent) { return (& $unknown 'deadline-exceeded') }; if (-not $pinTable.ContainsKey([int64]$bk)) { $baseTable.Remove($bk) } }
         }
         # an entry is (stamp) or (stamp, parent pid): a row is that baseline process only when its pid, stamp AND (when the entry has one) parent pid all match
         # R3 (sol r9 B1 on d35aca43) ORDERING BELT: a process in the listing taken BEFORE the root started was created strictly before it, so a baseline entry whose own stamp is at or after the
@@ -5925,20 +5936,24 @@ function Wait-AttrCudaProcessTreeGone {
     $waitSpent = { [bool](-not (($WaitMs - (& $elapsedMs)) -ge 100.0)) }
     $pinProof = { param($ProofPid, $AsParent) if ((& $elapsedMs) -ge $WaitMs) { $pinFailed[[string][int64]$ProofPid] = 'deadline-exceeded'; return $false }; $pt = Test-AttrCudaBaselinePin -Pins $pinsRaw -ProcessId ([int64]$ProofPid) -RowSessionId $rowSession[[int64]$ProofPid] -ChildSessionId $childSession -Continuity:([bool]$AsParent) -Spent $waitSpent; if (-not [bool]$pt.proof) { $pinFailed[[string][int64]$ProofPid] = [string]$pt.reason }; [bool]$pt.proof }
     $skewTicks = 20000000L
+    # r16 (adversary pass 23 A2 siblings on 55559aa9): the snapshot's members, outsiders and baseline were decoded over every entry before the loop read the clock. Each entry now reads
+    # it first: once less than a scan's floor plus its margin (1100 ms) is left, no scan could confirm anything, so the decode stops at the typed 'no-time-to-confirm' (NaN: spent)
+    $decodeSpent = { -not (($WaitMs - (& $elapsedMs)) -ge 1100.0) }
+    $decodeCut = $false
     try {
         $rootStamp = [int64]$Snapshot.rootCreationTicks
         $recorded[[int64]$Snapshot.rootProcessId] = [int64]$Snapshot.rootCreationTicks
         # r2b (sol r2 A6): a snapshot with no members field is an unknown tree, not an empty one
         # sol r2-b A7: a members field that is present but $null is as unknown as a missing one
         if ($null -eq $snapProps['members'] -or $null -eq $snapProps['members'].Value) { throw [System.InvalidOperationException]::new('snapshot members missing') }
-        foreach ($m in @($(if ($null -ne $snapProps['members']) { $snapProps['members'].Value } else { @() }))) { $recorded[[int64]$m.processId] = $(if ($null -eq $m.creationTicks) { $null } else { [int64]$m.creationTicks }) }
+        foreach ($m in @($(if ($null -ne $snapProps['members']) { $snapProps['members'].Value } else { @() }))) { if (& $decodeSpent) { $decodeCut = $true; break }; $recorded[[int64]$m.processId] = $(if ($null -eq $m.creationTicks) { $null } else { [int64]$m.creationTicks }) }
         # r3 fix 2 (adversary A1 on 6b788356): the outsiders the snapshot saw (pid -> creation ticks). A snapshot without them knows no outsider: every orphan is unproven.
         $othersRaw = $(if ($null -ne $snapProps['others']) { $snapProps['others'].Value } else { $null })
         # r2 (sol r2 A2): an entry is (stamp) or (stamp, parent pid); a bare number is the older stamp-only form
-        if ($othersRaw -is [hashtable]) { foreach ($k in @($othersRaw.Keys)) { $known[[int64]$k] = $(if ($null -eq $othersRaw[$k]) { $null } else { [int64[]]@($othersRaw[$k]) }) } }
+        if ($othersRaw -is [hashtable]) { foreach ($k in @($othersRaw.Keys)) { if (& $decodeSpent) { $decodeCut = $true; break }; $known[[int64]$k] = $(if ($null -eq $othersRaw[$k]) { $null } else { [int64[]]@($othersRaw[$k]) }) } }
         # A1-CLOCK-FREE-ANCESTRY-1 r1: the listing taken before the root started (pid -> creation ticks). A snapshot without it proves no baseline process.
         $baseRaw = $(if ($null -ne $snapProps['baseline']) { $snapProps['baseline'].Value } else { $null })
-        if ($baseRaw -is [hashtable]) { foreach ($k in @($baseRaw.Keys)) { if ($null -ne $baseRaw[$k]) { $baseTable[[int64]$k] = [int64[]]@($baseRaw[$k]) } } }
+        if ($baseRaw -is [hashtable]) { foreach ($k in @($baseRaw.Keys)) { if (& $decodeSpent) { $decodeCut = $true; break }; if ($null -ne $baseRaw[$k]) { $baseTable[[int64]$k] = [int64[]]@($baseRaw[$k]) } } }
         # EXPORT-KILL-BASELINE-HANDLE-PIN-1: absent or $null pins is the legacy snapshot; anything else must carry a pin table, or the snapshot identity is unreadable
         if ($null -ne $snapProps['pins'] -and $null -ne $snapProps['pins'].Value) {
             $pinsRaw = $snapProps['pins'].Value
@@ -5951,6 +5966,9 @@ function Wait-AttrCudaProcessTreeGone {
         }
         $childSession = $(if ($null -ne $snapProps['rootSessionId']) { $snapProps['rootSessionId'].Value } else { $null })
     } catch { return [pscustomobject]@{ confirmed = $false; survivors = @(); error = "tree-unknown: unreadable snapshot identity"; pinFailed = $pinFailed } }
+    # (a decode cut short answers only after the identity checks above, so an unreadable snapshot is still named as one; the tables it left half built are never scanned against)
+    # (named as the end of the wait names a bound that ran out: a clock that could not be read, or one this body's own stopwatch outran, is reported as such)
+    if ($decodeCut) { $cutError = 'no-time-to-confirm'; if ($clockSeen['unreadable']) { $cutError = 'clock-unreadable' } elseif ($clockSeen['ownWon']) { $cutError = 'clock-not-advancing' }; return [pscustomobject]@{ confirmed = $false; survivors = @(); error = $cutError; pinFailed = $pinFailed } }
     # r1 fix 2 (adversary A2 on 348c4357): a scan is STARTED only while at least $scanFloorMs (CIM's own 1 s OperationTimeoutSec floor) is left, under a timeout no
     # longer than what is left, and no sleep runs into that floor; so no scan is granted past the bound. A bound under 1 s is no time to confirm.
     # r2 (sol r1 A2): a scan costs CIM's 1 s floor PLUS the time between reading the clock and dispatching the call, so it starts only with $scanFloorMs + $scanMarginMs left and
