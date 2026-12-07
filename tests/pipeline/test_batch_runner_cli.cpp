@@ -285,7 +285,7 @@ TEST(BatchRunnerCli, ARenderedClipThatFailsBeforeTheAdviceStillGetsItsAdvisorRec
         ASSERT_TRUE(records.first().contains(QStringLiteral(" recommended=none confidence=none reason=none mismatch=0 ")));
         ASSERT_TRUE(records.first().contains(QStringLiteral(" frames=0 ")));
         ASSERT_TRUE(records.first().contains(QStringLiteral(" applied=0 used=")));
-        ASSERT_TRUE(records.first().endsWith(QStringLiteral(" used_source=receipt")));
+        ASSERT_TRUE(records.first().trimmed().endsWith(QStringLiteral(" used_source=receipt"))); /* the log may end lines with CRLF */
         const QStringList summary = linesStartingWith(text, QStringLiteral("[BATCH] DEBAYER_ADVISOR_SUMMARY "));
         ASSERT_EQ(1, summary.size());
         ASSERT_TRUE(summary.first().startsWith(
