@@ -1632,6 +1632,8 @@ function Invoke-VenueArtifactHashChild {
         $pump = $null
         $pumpType = 'MlvVenueLinePump' -as [type]
         if ($null -ne $pumpType) { try { $pump = $pumpType::new($reader) } catch { $pump = $null } }
+        # r17 test seam (adversary-d9471d92.json A8): whether this call's output was read through the pump (module memory, read by the tests; nothing reads it in production)
+        $script:VenueTestLastReadPumped = ($null -ne $pump)
         $pending = $(if ($null -ne $pump) { $pump.NextAsync() } else { $reader.ReadLineAsync() })
         if ($script:VenueTestPostBeginDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPostBeginDelayMs) }
         if ($script:VenueTestPreWaitDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPreWaitDelayMs) }

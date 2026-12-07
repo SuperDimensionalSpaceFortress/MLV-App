@@ -1389,6 +1389,8 @@ class PlanCheckStallTests(unittest.TestCase):
             "  $r = & (Get-Module VenueChain) { param($c, $i, $s) Invoke-VenueArtifactHashChild -Items $i -Clock $c -EndSec 30 -StallSec $s -TimeoutSec 30 } $clock $items $case[2]\n"
             "  'R16SWEEP ' + $case[0] + ' ' + $case[3] + ' ' + $case[4] + ' ' + " + self.KILL_AT + " + ' STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] PARTIAL=[' + "
             "(@($r.partial) -join ',') + '] ERR=' + $r.error\n"
+            # r17 (adversary-d9471d92.json A8): whether THIS row's call read its output through the pump (the waiter's own record, not the type's presence)
+            "  'R17PUMPED=' + (& (Get-Module VenueChain) { [bool]$script:VenueTestLastReadPumped })\n"
             "}\n"
             "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 0; $script:VenueTestKillLogOn = $false }")
         out = self.run_ps(body)
@@ -1434,7 +1436,11 @@ class PlanCheckStallTests(unittest.TestCase):
     PUMP_SEAM = ("[void](Start-VenueBoundedJobCompile); $pw = [Diagnostics.Stopwatch]::StartNew(); "
                  "while (-not ('MlvVenueBoundedJob' -as [type]) -and $pw.Elapsed.TotalSeconds -lt 120) { [Threading.Thread]::Sleep(50) }; ")
     PUMP_WAIT = "& (Get-Module VenueChain) { " + PUMP_SEAM + "}\n'PUMPREADY=' + [bool]('MlvVenueLinePump' -as [type])\n"
-    PUMP_TAIL = " + ' PUMPREADY=' + [bool]('MlvVenueLinePump' -as [type])"
+    # r17 (adversary-d9471d92.json A8): PUMPED is the waiter's own record that the call read through the pump (a type that exists proves nothing about the route taken)
+    PUMP_TAIL = " + ' PUMPED=' + (& (Get-Module VenueChain) { [bool]$script:VenueTestLastReadPumped })"
+
+    def assert_every_row_pumped(self, n: int) -> None:
+        self.assertEqual(self.last_sweep_out.count("R17PUMPED=True"), n, self.last_sweep_out)
     # sol r16 B1's row: READY and FILE stamped t0 = 2 s, the MISSING stamped and written at {m} s (inside the FILE's interval, which ends at t0 + the stall), and the child
     # then pauses before its next line (no HALT: nothing was delivered late)
     R17_TIMELY_MISSING = ('$t0 = At 2.0; Till $t0; Burst @("$t0 READY", "$t0 FILE packageZip z.zip"); Till (At {m}); Say LINE MISSING:packageZip:z.zip; '
@@ -1448,9 +1454,9 @@ class PlanCheckStallTests(unittest.TestCase):
         child = self.fake(self.AT + self.BURST + self.R17_TIMELY_MISSING.format(m="2.011"))
         out = self.manifest(self.stage("r17-timely-missing"), "-TimeoutSec 30 -ArtifactTimeoutSec 30 -ArtifactStallSec 1.5",
                             seams=self.PUMP_WAIT + f"& (Get-Module VenueChain) {{ $script:VenueTestArtifactHashChildPath = {q(child)}; $script:VenueTestPreWaitDelayMs = 4400 }}\n",
-                            tail=self.PLAN_TAIL)
+                            tail=self.PLAN_TAIL + self.PUMP_TAIL)
         self.assertIn("PLAN=BUILD_ARTIFACT_MISSING STALL=[packageZip z.zip] ERR=", out, out)
-        self.assertIn("PUMPREADY=True", out, out)
+        self.assertIn("PUMPED=True", out, out)
 
     def test_r17_b1_sibling_a_timely_mismatch_after_its_reads_read_late_stays_evidence(self) -> None:
         # the MISMATCH sibling (a LINE right after a READ never confirms that READ, r16): STEP lookup, STEP open, READ 4099, READ 0 and the MISMATCH each written 0.2 s apart
@@ -1460,7 +1466,7 @@ class PlanCheckStallTests(unittest.TestCase):
                  "Say STEP open; Till (At 2.6); Say READ 4099; Till (At 2.8); Say READ 0; Till (At 3.0); Say LINE MISMATCH:packageZip:z.zip:00; [Threading.Thread]::Sleep(20000)")
         out = self.direct(child, 1.5, "30", 30, item="packageZip z.zip", seams=self.PUMP_SEAM + "$script:VenueTestPreWaitDelayMs = 5500", tail=self.STALL_TAIL + self.PUMP_TAIL)
         self.assertIn("STALLED=True ON=[packageZip z.zip] PARTIAL=[MISMATCH:packageZip:z.zip:00] ERR=", out, out)
-        self.assertIn("PUMPREADY=True", out, out)
+        self.assertIn("PUMPED=True", out, out)
 
     def test_r17_b1_timing_sweep_a_timely_missing_stays_and_a_late_one_never_survives_through_the_pump(self) -> None:
         # TIMING_SWEEP (sol r16 B1 against sol r15 B1, both read through the pump): stall 1.5 s, the FILE's interval ends at 3.5 s. The MISSING delivered at M = 2.011 s or
@@ -1474,7 +1480,7 @@ class PlanCheckStallTests(unittest.TestCase):
         rows = self.r16_sweep(cases, pump=True)
         want = {"timely": "STALLED=True ON=[packageZip z.zip] PARTIAL=[MISSING:packageZip:z.zip]", "late": "STALLED=True ON=[packageZip z.zip] PARTIAL=[]"}
         self.assertEqual(self.r16_judge(rows, want), [], rows)
-        self.assertIn("PUMPREADY=True", self.last_sweep_out, self.last_sweep_out)
+        self.assert_every_row_pumped(len(cases))
 
     def test_r17_the_r16_fail_and_confirmed_sweep_rows_hold_through_the_pump(self) -> None:
         # the r16 FAIL sweep and its confirmed contrast (test_r16_b1_timing_sweep_a_late_fail_and_a_confirmed_missing), every row read through the pump: the late FAIL is
@@ -1484,7 +1490,7 @@ class PlanCheckStallTests(unittest.TestCase):
         rows = self.r16_sweep(cases, pump=True)
         want = {"fail": "STALLED=True ON=[dll d.dll] PARTIAL=[MISSING:packageZip:z.zip]", "confirmed": "STALLED=True ON=[dll d.dll] PARTIAL=[MISSING:packageZip:z.zip]"}
         self.assertEqual(self.r16_judge(rows, want), [], rows)
-        self.assertIn("PUMPREADY=True", self.last_sweep_out, self.last_sweep_out)
+        self.assert_every_row_pumped(len(cases))
 
     def test_r17_the_r16_a1_and_late_ready_rows_hold_through_the_pump(self) -> None:
         # test_r16_a1_... and test_r16_b1_sibling_a_late_ready_... with the pump: lines received past their interval are still candidates (A1: no typed line), and a READY
@@ -1494,11 +1500,11 @@ class PlanCheckStallTests(unittest.TestCase):
         out = self.direct(child, 1.5, "30", 30, item="packageZip z.zip", seams=self.PUMP_SEAM + "$script:VenueTestPreWaitDelayMs = 1500; $script:VenueTestWaiterJudgeDelayMs = 2500",
                           tail=self.STALL_TAIL + self.PUMP_TAIL)
         self.assertIn("STALLED=True ON=[packageZip z.zip] PARTIAL=[] ERR=", out, out)
-        self.assertIn("PUMPREADY=True", out, out)
+        self.assertIn("PUMPED=True", out, out)
         child = (self.AT + "$r0 = At 0.5; $d = At 2.5; Till $d; Say READY '' $r0; Till (At 5.0); Say HALT ('late ' + [long]$req.startTs + ' ' + $d); [Threading.Thread]::Sleep(20000)")
         out = self.direct(child, 1, "30", 30, seams=self.PUMP_SEAM + "$script:VenueArtifactChildStartSec = 1.0; $script:VenueTestPreWaitDelayMs = 3000", tail=self.STALL_TAIL + self.PUMP_TAIL)
         self.assertIn("STALLED=False ON=[] PARTIAL=[] ERR=the hash child did not start in 2 s (no READY line)", out, out)
-        self.assertIn("PUMPREADY=True", out, out)
+        self.assertIn("PUMPED=True", out, out)
 
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
