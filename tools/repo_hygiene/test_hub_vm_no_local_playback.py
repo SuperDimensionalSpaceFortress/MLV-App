@@ -2810,6 +2810,13 @@ def _physical_lines(text: str) -> list[str]:
     return [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n")]
 
 
+def _probe_text(data: "bytes | str") -> str:
+    """A child's captured output as text with every CR kept: bytes are decoded as UTF-8 here (a bad byte becomes U+FFFD, which no record
+    matches), never through subprocess's universal newlines, which turn a bare CR into LF before a record check can see it (r22,
+    adversary advisory A13 on 2cfd95d1). Text (a test's fake CompletedProcess) is returned as it is."""
+    return data.decode("utf-8", "replace") if isinstance(data, (bytes, bytearray)) else data
+
+
 def _py_code_text(text: str) -> str:
     """TEXT with every comment blanked by Python's own tokenizer (r14, adversary on 2ec2c096, A2/A3: the hand lexer closed a triple string at
     an escaped quote and invented lines inside comments). String and docstring text is kept. Text that does not tokenize is read
@@ -5423,6 +5430,56 @@ class HubHostListCopyCensusTests(unittest.TestCase):
             got = _hub_host_code_mentions()
         self.assertEqual(want, got)
 
+    def test_red_r22_the_exit_code_pin_reads_the_header_literal_as_cpp_does(self):
+        # r22 (adversary advisory A12 on 2cfd95d1, major, pre-existing): the pin read `kRefusalExitCode = 017;` with Python int(),
+        # which is 17, while C++ reads an unsuffixed leading-zero literal as octal 15, so all three app returns would exit 15.
+        # Rows: the adversary input and other spellings whose C++ value is not 17 (or that are no integer literal) fail the pin;
+        # controls: spellings whose C++ value IS 17 pass it.
+        header = GUARD_HEADER.read_text(encoding="utf-8")
+        self.assertIn("kRefusalExitCode = 17;", header)
+        cpp_value = {"017": 15, "0'17": 15, "017u": 15, "0017": 15, "0x17": 23, "0b17": None, "08": None, "17lL": None, "1''7": None,
+                     "17'": None, "0x": None, "17uu": None,
+                     "17": 17, "021": 17, "0'21": 17, "0x11": 17, "0X11u": 17, "0b10001": 17, "0B1'0001": 17, "1'7": 17, "17u": 17,
+                     "17LL": 17, "17ull": 17, "17Z": 17}
+        pin = CopiesArePinnedToTheFileTests("test_cpp_header_constants_equal_the_file")
+        for literal, value in cpp_value.items():
+            with self.subTest(literal=literal, cpp_value=value):
+                text = header.replace("kRefusalExitCode = 17;", f"kRefusalExitCode = {literal};", 1)
+                path = self._census_tree({"HubHostPlaybackGuard.h": text}) / "HubHostPlaybackGuard.h"
+                result = unittest.TestResult()
+                with mock.patch.object(sys.modules[__name__], "GUARD_HEADER", path):
+                    pin.run(result)
+                problems = result.failures + result.errors
+                if value == _config()["refusalExitCode"]:
+                    self.assertEqual([], problems, f"C++ reads {literal} as {value}; the pin must pass")
+                else:
+                    self.assertTrue(problems, f"C++ reads {literal} as {value}; the pin passed")
+
+    def test_red_r22_cpp_integer_literals_read_by_value_as_the_compiler_reads_them(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A12 is a number-conversion defect): generated values spelled in each C++ base, with random
+        # digit separators and suffixes, read back as the constructed value; a malformed spelling reads None, never a number.
+        # The oracle is the construction (format() of the value in that base).
+        rng = random.Random(202612078)
+        suffixes = ["", "u", "U", "l", "L", "ll", "LL", "ul", "Lu", "ULL", "llU", "z", "uz", "Zu"]
+        for k in range(80):
+            value = [0, 1, 7, 8, 15, 17, 21, 255][k] if k < 8 else rng.randrange(0, 1 << rng.randrange(1, 64))
+            base = (2, 8, 10, 16)[k % 4]
+            digits = {2: format(value, "b"), 8: format(value, "o"), 10: str(value), 16: format(value, rng.choice("xX"))}[base]
+            spaced = "".join(d + ("'" if i < len(digits) - 1 and rng.random() < 0.3 else "") for i, d in enumerate(digits))
+            prefix = {2: rng.choice(["0b", "0B"]), 8: "0", 10: "", 16: rng.choice(["0x", "0X"])}[base]
+            literal = prefix + spaced + rng.choice(suffixes)
+            with self.subTest(literal=literal, value=value):
+                self.assertEqual(value, _cpp_int_literal_value(literal))
+                if base == 10 and value:
+                    # a leading zero turns a decimal spelling into an octal one: never the decimal value unless octal agrees
+                    self.assertEqual(int(str(value), 8) if set(str(value)) <= set("01234567") else None,
+                                     _cpp_int_literal_value("0" + str(value)))
+        malformed = ["", "'", "'17", "17'", "1''7", "08", "019", "0b", "0b2", "0B'1", "0x", "0x'1", "0xG", "0x1'", "17lL", "17Ll",
+                     "17uu", "17lll", "17ulu", "17zl", "17f", "1e3", "17.0", "-17", "+17", " 17", "17 ", "0x 1", "1_7", "１７", "١٧"]
+        for literal in malformed:
+            with self.subTest(malformed=literal):
+                self.assertIsNone(_cpp_int_literal_value(literal))
+
     def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
         # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
         header = GUARD_HEADER.read_text(encoding="utf-8")
@@ -5446,6 +5503,26 @@ _C_LITERAL = re.compile(r"(?<!\w)(?:u8|[uUL])?R\"([^ ()\\\t\n]{0,16})\(.*?\)\1\"
 _GUARD_HEADER_DIRECTIVES = ["#ifndef HUBHOSTPLAYBACKGUARD_H", "#define HUBHOSTPLAYBACKGUARD_H", "#include <QByteArray>",
                             "#include <QString>", "#include <QSysInfo>", "#endif"]
 _GUARD_HEADER_NAME_OCCURRENCES = {"kHubHosts": 2, "kRefusalToken": 2, "kOverrideEnv": 1, "kOverrideValue": 2, "kRefusalExitCode": 1}
+# r22 (adversary advisory A12 on 2cfd95d1): a C++ integer literal ([lex.icon]) in each base, with digit separators and an optional
+# suffix (u, l, ll, z in either order with u; ll and LL never mixed). ASCII digits only: Python's \d would match U+FF11.
+_CPP_INT_LITERAL = re.compile(r"(?:0[xX](?P<hex>[0-9a-fA-F](?:'?[0-9a-fA-F])*)|0[bB](?P<bin>[01](?:'?[01])*)"
+                              r"|(?P<dec>[1-9](?:'?[0-9])*)|(?P<oct>0(?:'?[0-7])*))"
+                              r"(?:[uU](?:ll|LL|[lLzZ])?|(?:ll|LL|[lLzZ])[uU]?)?")
+
+
+def _cpp_int_literal_value(token: str) -> "int | None":
+    """The value C++ gives the integer literal TOKEN, or None when TOKEN is not one. A leading 0 makes it octal (`017` is 15), so
+    Python's int(), which reads `017` as 17, never decides a pinned C++ constant (r22, adversary A12 on 2cfd95d1)."""
+    m = _CPP_INT_LITERAL.fullmatch(token)
+    if m is None:
+        return None
+    for group, base in (("hex", 16), ("bin", 2), ("oct", 8), ("dec", 10)):
+        if m.group(group) is not None:
+            digits = m.group(group).replace("'", "")
+            if base == 10 and len(digits) > 4000:
+                return None  # past int()'s digit limit; no pinned constant is that long, and an error must not stand for a value
+            return int(digits, base)
+    return None
 
 
 def _c_string_mask(code: str) -> str:
@@ -5507,9 +5584,12 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
             found = live(const + r'\s*=\s*"([^"]+)"\s*;', const)
             self.assertIsNotNone(found, const)
             self.assertEqual(cfg[key], found.group(1), const)
-        code = live(r"kRefusalExitCode\s*=\s*(\d+)\s*;", "kRefusalExitCode")
+        # r22 (adversary advisory A12 on 2cfd95d1): the literal is read by value as C++ reads it, so `017` (octal 15) fails and
+        # `0x11` passes; a token that is no integer literal reads None and fails.
+        code = live(r"kRefusalExitCode\s*=\s*([0-9][0-9A-Za-z']*)\s*;", "kRefusalExitCode")
         self.assertIsNotNone(code, "kRefusalExitCode")
-        self.assertEqual(cfg["refusalExitCode"], int(code.group(1)))
+        self.assertEqual(cfg["refusalExitCode"], _cpp_int_literal_value(code.group(1)),
+                         f"kRefusalExitCode = {code.group(1)} is {_cpp_int_literal_value(code.group(1))} in C++")
 
     def test_every_launcher_guard_equals_the_file(self):
         cfg = _config()
@@ -8084,9 +8164,11 @@ class CultureIndependenceTests(unittest.TestCase):
             "}\n"
             "$out\n",
         )
-        done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe)], capture_output=True, text=True, timeout=120)
-        self.assertEqual(0, done.returncode, done.stderr)
-        self.assertEqual(["tr-TR|en-US|0", "tr-TR|tr-TR|0", "en-US|en-US|1", "en-US|tr-TR|1"], done.stdout.split(), done.stdout)
+        # r22 (sibling of adversary advisory A13 on 2cfd95d1): bytes and LF-only records, so no other separator invents a record.
+        done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe)], capture_output=True, timeout=120)
+        stdout = _probe_text(done.stdout)
+        self.assertEqual(0, done.returncode, _probe_text(done.stderr))
+        self.assertEqual(["tr-TR|en-US|0", "tr-TR|tr-TR|0", "en-US|en-US|1", "en-US|tr-TR|1", ""], _physical_lines(stdout), stdout)
 
     def test_every_regex_is_built_by_new_lintregex_under_en_us(self):
         self.assertEqual([], _regex_construction_problems(LINT_PS1.read_text(encoding="utf-8")))
@@ -9424,8 +9506,11 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
             _write_probe(probe, "\n".join(body) + "\n")
             env = dict(os.environ)
             env.pop(env_name, None)
+            # r22 (adversary advisory A13 on 2cfd95d1): bytes, decoded by _probe_text, so a bare CR reaches the record check below
+            # (text=True's universal newlines turned it into LF in the pipe, and CR-terminated records were collected).
             done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
-                                  capture_output=True, text=True, timeout=LINT_PROBE_BOUND_SEC, env=env)
+                                  capture_output=True, timeout=LINT_PROBE_BOUND_SEC, env=env)
+        stdout, stderr = _probe_text(done.stdout), _probe_text(done.stderr)
         out: dict[str, list[int]] = {launcher: [-1] * len(cases) for _, launcher in labels}
         names = dict(labels)
         # r14 (adversary pass 25 advisory A14): the probe's own number indexed the slots, so 'V GuardProbe0 -1 0' filled the last slot by
@@ -9433,7 +9518,7 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
         # other non-empty stdout line fails the collector.
         bad: list[str] = []
         # r14 fix iteration 2 (adversary advisory A9 on 03ebd5d2): records end at LF only, and an index has at most 9 digits.
-        for ln in _physical_lines(done.stdout):
+        for ln in _physical_lines(stdout):
             if not ln.strip():
                 continue
             m = re.fullmatch(r"V (GuardProbe\d{1,3}) (0|[1-9][0-9]{0,8}) ([01])", ln)
@@ -9442,11 +9527,11 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
                 continue
             out[names[m.group(1)]][int(m.group(2))] = int(m.group(3))
         self.assertEqual([], bad[:20], f"{exe}: {len(bad)} malformed, unlisted, out-of-range or repeated probe record(s)")
-        self.assertEqual("", done.stderr, f"{exe}: the probe wrote to stderr rc={done.returncode}")
+        self.assertEqual("", stderr, f"{exe}: the probe wrote to stderr rc={done.returncode}")
         missing = [k for k, v in out.items() if -1 in v]
-        self.assertEqual([], missing, f"{exe}: probe incomplete rc={done.returncode} stderr={done.stderr[-2000:]}")
+        self.assertEqual([], missing, f"{exe}: probe incomplete rc={done.returncode} stderr={stderr[-2000:]}")
         # r11 (adversary pass 22 advisory A9): every record arriving is not enough; the probe must also have exited 0.
-        self.assertEqual(0, done.returncode, f"{exe}: probe failed rc={done.returncode} stderr={done.stderr[-2000:]}")
+        self.assertEqual(0, done.returncode, f"{exe}: probe failed rc={done.returncode} stderr={stderr[-2000:]}")
         return out
 
     def _runtimes(self) -> list[tuple[str, str]]:
@@ -9555,6 +9640,39 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
         with mock.patch.object(subprocess, "run", return_value=ok):
             self.assertEqual({launcher: vector for launcher in GUARDED_LAUNCHERS}, self._verdicts(PWSH, cases))
 
+    def test_red_r22_a_bare_cr_never_ends_a_probe_record(self):
+        # r22 (adversary advisory A13 on 2cfd95d1, minor, introduced): the probe was captured with text=True, whose universal newlines
+        # turn a bare CR into LF in the pipe, so a vector of CR-terminated records was collected as valid. The fake run returns what
+        # subprocess returns for the arguments it is given: bytes, or (text, universal_newlines, encoding or errors set) the decoded
+        # text with CRLF and then CR translated to LF (subprocess._translate_newlines). Controls: LF and CRLF records are collected.
+        cases = list(self.VERDICT_ROWS)
+        vector = [i % 2 for i in range(len(cases))]
+        lines = [f"V GuardProbe{k} {i} {v}" for k in range(len(GUARDED_LAUNCHERS)) for i, v in enumerate(vector)]
+        real_run = subprocess.run
+
+        def fake(stdout: bytes):
+            def run(*args, **kwargs):
+                if Path(str(args[0][-1])).name != "probe.ps1":
+                    return real_run(*args, **kwargs)  # the code mask that reads each guard condition runs for real
+                if kwargs.get("text") or kwargs.get("universal_newlines") or kwargs.get("encoding") or kwargs.get("errors"):
+                    text = stdout.decode(kwargs.get("encoding") or "utf-8", kwargs.get("errors") or "strict")
+                    return subprocess.CompletedProcess(args[0], 0, stdout=text.replace("\r\n", "\n").replace("\r", "\n"), stderr="")
+                return subprocess.CompletedProcess(args[0], 0, stdout=stdout, stderr=b"")
+            return run
+
+        rows = {
+            "A13 input: every record ends at a bare CR": "\r".join(lines) + "\r",
+            "CR CR LF after every record": "\r\r\n".join(lines) + "\r\r\n",
+            "bare CR inside the stream, CRLF at its end": "\r".join(lines) + "\r\n",
+            "one bare CR between two records": "\n".join(lines[:3]) + "\r" + "\n".join(lines[3:]) + "\n",
+        }
+        for label, stdout in rows.items():
+            with self.subTest(row=label), mock.patch.object(subprocess, "run", side_effect=fake(stdout.encode("ascii"))):
+                with self.assertRaisesRegex(AssertionError, "probe record"):
+                    self._verdicts(PWSH, cases)
+        for label, sep in (("control: LF", "\n"), ("control: CRLF", "\r\n")):
+            with self.subTest(row=label), mock.patch.object(subprocess, "run", side_effect=fake((sep.join(lines) + sep).encode("ascii"))):
+                self.assertEqual({launcher: vector for launcher in GUARDED_LAUNCHERS}, self._verdicts(PWSH, cases))
 
     def test_host_identity_compares_are_ordinal_in_every_copy(self):
         # Static pin: no linguistic operator decides host identity or the override in a launcher guard.
