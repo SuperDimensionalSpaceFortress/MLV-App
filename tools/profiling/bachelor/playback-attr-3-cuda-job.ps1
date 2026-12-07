@@ -1050,7 +1050,8 @@ $embeddedFunctions = $embeddedFunctions + "`r`n# UM-PRESENTMON-ORPHAN-SWEEP-1 >>
     'Add-AttrCudaPresentMonEventsLostDetail',
     'Add-AttrCudaPresentMonEventsLostDetailToReport',
     'Add-AttrCudaPresentMonOrphanSweepDetailToReport',
-    'Write-AttrCudaPresentMonOwnerRecord'
+    'Write-AttrCudaPresentMonOwnerRecord',
+    'Start-AttrCudaMonotonicClock'
 )) +"`r`n# UM-PRESENTMON-ORPHAN-SWEEP-1 <<<"
 # VENUE-SESSION-LOCKED-REFUSAL-1: the console-lock read Start-AttrCudaDisplayWake makes first and the keep-alive loop re-reads every
 # tick, spliced inside its own sentinel brackets for the same byte-identity reason as the splice above.
@@ -2046,13 +2047,14 @@ function Get-PresentMonOwnSessionVerdict([string]$Name, $ChildPids) {
     # key ("owner\u0050id"), no field can hide in a nested object, and an offset or other instant shape never matches (ConvertFrom-Json would have turned an offset text into a
     # Local DateTime before any shape check could see it). An UNBOUND record (ownerCreatedUtc null: its job could not read its own instant) never matches either, so it never
     # authorizes a sweep (r1 adversary A1)
-    $recordMatch = [regex]::Match($recordText, '\A\s*\{"schema":"mlvapp\.presentmon-session-owner\.v1","sessionName":"([^"\\]*)","jobId":"([^"\\]*)","ownerPid":([1-9][0-9]{0,8}),"ownerCreatedUtc":"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z)","writtenUtc":"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z)"\}\s*\z')
-    if (-not $recordMatch.Success) { $v['verdict'] = 'owner_record_unreadable'; return $v }
-    if (-not (Test-PresentMonIdentityText $recordMatch.Groups[1].Value $Name) -or -not (Test-PresentMonIdentityText $recordMatch.Groups[2].Value $jobId)) { $v['verdict'] = 'owner_record_mismatch'; return $v }
-    $ownerPid = [int]$recordMatch.Groups[3].Value
+    $recordFields = $null
+    if ($recordText -cmatch '\A\s*\{"schema":"mlvapp\.presentmon-session-owner\.v1","sessionName":"([^"\\]*)","jobId":"([^"\\]*)","ownerPid":([1-9][0-9]{0,8}),"ownerCreatedUtc":"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z)","writtenUtc":"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z)"\}\s*\z') { $recordFields = $Matches }
+    if ($null -eq $recordFields) { $v['verdict'] = 'owner_record_unreadable'; return $v }
+    if (-not (Test-PresentMonIdentityText ([string]$recordFields[1]) $Name) -or -not (Test-PresentMonIdentityText ([string]$recordFields[2]) $jobId)) { $v['verdict'] = 'owner_record_mismatch'; return $v }
+    $ownerPid = [int][string]$recordFields[3]
     $v['ownerPid'] = $ownerPid
-    $createdRaw = $recordMatch.Groups[4].Value
-    $writtenRaw = $recordMatch.Groups[5].Value
+    $createdRaw = [string]$recordFields[4]
+    $writtenRaw = [string]$recordFields[5]
     $created = ConvertTo-PresentMonOwnerRecordUtc $createdRaw
     $written = ConvertTo-PresentMonOwnerRecordUtc $writtenRaw
     if ($null -eq $created -or $null -eq $written) { $v['verdict'] = 'owner_record_unreadable'; return $v }
@@ -2145,8 +2147,8 @@ function Invoke-PresentMonOwnSessionSweep() {
     $phase = [ordered]@{ ran = $false; skippedReason = $null; sessions = @(); foreignBefore = @(); foreignAfter = @(); foreignLost = @(); foreignBeforeCount = 0; foreignAfterCount = 0; foreignLostCount = 0; intelServicePidsBefore = @(); intelServicePidsAfter = @(); intelCensusError = $null; listAttempts = 0; listError = $null; tokens = @(); error = $null }
     try {
         if ([string]$Root -eq '') { $phase['skippedReason'] = 'agent_root_unset'; return $phase }
-        # r2 (r1 adversary pass 3 A4): the budget runs on a monotonic Stopwatch, never on the wall clock
-        $phaseClock = [System.Diagnostics.Stopwatch]::StartNew()
+        # r2 (r1 adversary pass 3 A4): the budget runs on a monotonic Stopwatch (Start-AttrCudaMonotonicClock, spliced from the module), never on the wall clock
+        $phaseClock = Start-AttrCudaMonotonicClock
         $budgetSeconds = Get-PresentMonOwnPhaseBudgetSecond
         # r2 (r1 adversary pass 3 A5): a census that failed is recorded in intelCensusError and is never compared (it is no evidence that a service was lost)
         $intelCensusBefore = Get-PresentMonIntelServicePid

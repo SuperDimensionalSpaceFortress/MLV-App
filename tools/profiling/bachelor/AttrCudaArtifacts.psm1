@@ -2527,6 +2527,20 @@ function Write-AttrCudaPresentMonOwnerRecord {
     return [pscustomobject]$result
 }
 
+function Start-AttrCudaMonotonicClock {
+    <#
+    .SYNOPSIS
+    A started Stopwatch: a monotonic clock whose Elapsed never steps back (the wall clock can). Never throws; $null when it cannot be started.
+    .DESCRIPTION
+    BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1 r2 (r1 adversary pass 3 A4): the job's own-name PresentMon sweep measures its 30 s budget on this clock, so a backward wall-clock
+    step can never let a destructive call start after the budget. It is spliced into the job (the template-side write scan admits no Stopwatch; the spliced-body scan lists
+    System.Diagnostics.Stopwatch::StartNew as inert). A caller treats $null as no time left.
+    #>
+    [CmdletBinding()]
+    param()
+    try { return [System.Diagnostics.Stopwatch]::StartNew() } catch { return $null }
+}
+
 function Get-AttrCudaTextEncodingFromHead {
     <#
     .SYNOPSIS
@@ -9344,6 +9358,7 @@ Export-ModuleMember -Function `
     Get-AttrCudaTextEncodingFromHead, `
     Stop-AttrCudaEtsSession, `
     Write-AttrCudaPresentMonOwnerRecord, `
+    Start-AttrCudaMonotonicClock, `
     Publish-AttrCudaFileMove, `
     Publish-AttrCudaFileMoveNonOverwriting, `
     Publish-AttrCudaDirectoryMoveNonOverwriting, `

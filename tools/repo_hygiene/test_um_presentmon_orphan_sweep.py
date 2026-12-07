@@ -2981,6 +2981,13 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
         self.assertIn("POINTS=5800", out)
         self.assertIn("BADCOUNT=0", out)
 
+    def test_p3_a4_the_phase_clock_is_a_running_stopwatch_spliced_into_the_job(self) -> None:
+        proc = run_pwsh(["-Command", f"Import-Module '{ps(MODULE)}' -Force\n$c = Start-AttrCudaMonotonicClock\n"
+                         "Write-Output ('TYPE=' + $c.GetType().FullName + ' RUNNING=' + $c.IsRunning)"])
+        self.assertIn("TYPE=System.Diagnostics.Stopwatch RUNNING=True", proc.stdout, proc.stdout + proc.stderr)
+        self.assertIn("'Start-AttrCudaMonotonicClock'", _slice(TEMPLATE, "$embeddedFunctions = $embeddedFunctions + \"`r`n# UM-PRESENTMON-ORPHAN-SWEEP-1 >>>", "# UM-PRESENTMON-ORPHAN-SWEEP-1 <<<\""))
+        self.assertIn("$phaseClock = Start-AttrCudaMonotonicClock", TEMPLATE)
+
     def test_p3_a5_a_failed_service_census_is_no_lost_service(self) -> None:
         # A5: the post-check census threw and read as an empty census, which fabricated PRESENTMON_SWEEP_FOREIGN_SESSION_LOST for the still-alive service 195968
         for which, fail_at in (("after", 2), ("before", 1)):
