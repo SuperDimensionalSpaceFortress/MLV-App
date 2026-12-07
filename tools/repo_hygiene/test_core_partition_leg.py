@@ -96,7 +96,7 @@ EOL_FIELDS = {
 SCALAR_NAMES = ["corePartitionTelemetry", "corePartitionTopologyOk", "appAffinityObserved", "benchAffinityRequested", "benchAffinityApplied", "partitionLoadMask",
                 "partitionLoadThreads", "partitionLoadApplied", "partitionLoadGBps", "pkgWattsMean", "pkgWattsMax", "pkgTempCMean", "pkgTempCMax", "pkgThrottledRows",
                 "pkgTempCAtStart", "pcoreMHzMean", "ecoreMHzMean", "pcoreParkedSampleFraction", "playbackWorkerThreads",
-                "helperAffinityApplied", "corePartitionPMask", "corePartitionEMask", "corePartitionLogicalCpus", "corePartitionNullReasons"]
+                "helperAffinityApplied", "corePartitionPMask", "corePartitionEMask", "corePartitionLogicalCpus", "corePartitionPCores", "corePartitionNullReasons"]
 REGION = re.compile(r"(?ms)^[ \t]*" + re.escape(OPEN) + r"\n.*?^[ \t]*" + re.escape(CLOSE) + r"\n")
 
 
@@ -1335,8 +1335,18 @@ class CorePartitionGeneratorTests(unittest.TestCase):
                          # r3 (adversary 3de0b9ef A1, A3): the per-poll folds of the app's and the helper's own mask reach the encoded helper
                          "$q.r.affinityAnd=$q.r.affinityAnd -band $v", "$rec.helperAffinityAnd=$rec.helperAffinityAnd -band $v", "logical=$n",
                          # r4 (adversary e383b5db A2, A6): a failed read of the helper's own mask breaks its fold; the uniform refusal carries the count
-                         "catch {$rec.helperAffinityOr=-1}", "logical=$Map.Count"):
+                         "catch {$rec.helperAffinityOr=-1}", "logical=$Map.Count",
+                         # r8 (adversary e383b5db A3): the helper stamps each own-mask read and folds only those at or before the job's end stamp;
+                         # A4: the topology carries each logical CPU's physical core and the check counts the P cores
+                         "function Get-CorePartitionAffinityFold", "MLV_CP_END", "Get-CorePartitionAffinityFold $hp $ee", "-Cores $topo.cores", "pCores=$pc"):
                 self.assertIn(name, src, f.name)
+            # r8 (A3): the job publishes the end stamp right after taking it, before the measured pid and the stop file
+            text = f.read_text(encoding="utf-8")
+            self.assertIn("$cpPsi.Environment['MLV_CP_END'] = $corePartitionEndFile", text)
+            end_pub = text.index("Publish-AttrCudaText -Path $corePartitionEndFile -Value ([string]$corePartitionSmokeEndMonoMs)")
+            self.assertLess(text.index("$corePartitionSmokeEndMonoMs = Get-CorePartitionMonoMs"), end_pub)
+            self.assertLess(end_pub, text.index("$corePartitionJobProc.ProcessorAffinity = [IntPtr]"), "published before any cleanup")
+            self.assertLess(end_pub, text.index("Publish-AttrCudaText -Path $corePartitionStopFile"))
             # r4 (adversary e383b5db A1): both unread app polls break the fold (the failed affinity read and the unknown liveness)
             self.assertEqual(src.count("$q.r.affinityOr=-1"), 2, f.name)
             self.assertLess(len(m.group(1)), 32000)
@@ -2026,7 +2036,7 @@ foreach ($c in $cases) {
         errors = @($corePartitionErrors)
         # core-partition.json carries no refused record, and the summary scalars were computed (the summary line's input)
         publishedHelper = $(if ($null -ne $global:cpSaved) { $null -ne $global:cpSaved.helper } else { 'not-published' })
-        scalars = ($null -ne $s -and @($s.Keys).Count -eq 24)
+        scalars = ($null -ne $s -and @($s.Keys).Count -eq 25)
         status = $(if ($null -ne $global:cpStatus) { [ordered]@{ why = $global:cpStatus.why; stage = $global:cpStatus.stage; staleRecordOnDisk = $global:cpStatus.staleRecordOnDisk; errors = @($global:cpStatus.errors) } })
     }
   } catch { $out[$c.name] = [ordered]@{ threw = [string]$_.Exception.Message } }
@@ -5750,6 +5760,45 @@ $r.uniformCheck = @($tcU.ok, $tcU.logical)
 # r4 (adversary e383b5db A9): a publication failure names helperAffinityApplied among the fields it forced false
 $sPub = Get-CorePartitionScalars (Rec $steady) $feed $p 0 0 $w $null $false @mp -PublishWhy 'core-partition-json-unpublished' -HelperAffinity 786432
 $r.publishWhy = @($sPub.helperAffinityApplied, [string]$sPub.corePartitionNullReasons)
+# r8 (adversary e383b5db A3): the helper's own-mask fold keeps only the reads stamped at or before the job's measured end (both on the QPC clock).
+# A fake clock: polls every $step ms from 8400 ms (fast 200 ms loop, slow 700 ms loop), each read stamped when it returned; one poll reads 65535
+# (a drift) and every other 786432. The end is swept from 29000 to 31000 ms in 25 ms steps against drifts at 29800, 30000 and 30200 ms. Python
+# computes the expected pair from the same inputs (an exact oracle), never from this code.
+$hasFold = [bool](Get-Command Get-CorePartitionAffinityFold -ea 0)
+$sweep = [Collections.Generic.List[object]]::new()
+foreach ($step in @(200, 700)) {
+    foreach ($drift in @(29800, 30000, 30200)) {
+        $polls = [Collections.Generic.List[object]]::new()
+        for ($t = 8400; $t -le 31400; $t += $step) { $polls.Add(@($t, $(if ($t -eq $drift) { 65535 } else { 786432 }))) }
+        if (-not ($polls | Where-Object { $_[0] -eq $drift })) { $polls.Add(@($drift, 65535)) }
+        for ($end = 29000; $end -le 31000; $end += 25) {
+            $f = $(if ($hasFold) { Get-CorePartitionAffinityFold $polls $end } else { @($null, $null) })
+            $sweep.Add(@($step, $drift, $end, $f[0], $f[1]))
+        }
+    }
+}
+$r.foldSweep = $sweep
+$one1 = [Collections.Generic.List[object]]::new(); $one1.Add(@(9000, 786432)); $one1.Add(@(9200, -1)); $one1.Add(@(31000, -1))
+$r.foldEdges = $(if ($hasFold) { @(
+    (Get-CorePartitionAffinityFold $one1 9100),     # the unread poll (-1) is after the end: dropped
+    (Get-CorePartitionAffinityFold $one1 30000),    # the unread poll is inside the window: Or = -1
+    (Get-CorePartitionAffinityFold $one1 $null),    # no end stamp read: the window is unread
+    (Get-CorePartitionAffinityFold $one1 8000),     # every poll after the end: And = -1, Or = 0 (never applied)
+    (Get-CorePartitionAffinityFold ([Collections.Generic.List[object]]::new()) 30000)) } else { $null })
+# r8 (adversary e383b5db A4): sixteen single-thread P cores and eight two-thread P cores publish the same masks and count; the physical P-core
+# count (topologyCheck.pCores, from each logical CPU's RelationProcessorCore record) tells them apart
+$m16 = @{}; $c16 = @{}; $m8 = @{}; $c8 = @{}
+for ($i = 0; $i -lt 32; $i++) { $m16["0,$i"] = $(if ($i -lt 16) { 1 } else { 0 }); $m8["0,$i"] = $m16["0,$i"]; $c16["0,$i"] = $i; $c8["0,$i"] = $(if ($i -lt 16) { [math]::Floor($i / 2) } else { 100 + $i }) }
+$hasCores = (Get-Command Test-CorePartitionMaskClass).Parameters.ContainsKey('Cores')
+$x16 = @{}; $x8 = @{}; if ($hasCores) { $x16.Cores = $c16; $x8.Cores = $c8 }
+$tc16 = Test-CorePartitionMaskClass $m16 65535 @(786432) @x16
+$tc8 = Test-CorePartitionMaskClass $m8 65535 @(786432) @x8
+$tcNo = Test-CorePartitionMaskClass $m8 65535 @(786432)
+$r.pCores = @($tc16.pCores, $tc8.pCores, $tcNo.pCores, $tc16.pMask, $tc8.pMask, $tc16.logical, $tc8.logical)
+$s8 = S (Rec $steady -Topo '"ok":true,"reason":null,"pMask":65535,"eMask":4294901760,"logical":32,"pCores":8') $p
+$s16 = S (Rec $steady -Topo '"ok":true,"reason":null,"pMask":65535,"eMask":4294901760,"logical":32,"pCores":16') $p
+$sNo = S (Rec $steady) $p
+$r.pCoresScalar = @($s8.corePartitionPCores, $s16.corePartitionPCores, $sNo.corePartitionPCores)
 $r | ConvertTo-Json -Depth 6 -Compress
 """
 
@@ -5810,6 +5859,42 @@ class HybridPCoreJobScalarTests(unittest.TestCase):
         applied, reasons = self.r["publishWhy"]
         self.assertIs(applied, False)
         self.assertRegex(reasons, r"(^|;)helperAffinityApplied=[^;]*core-partition-json-unpublished")
+
+    def test_r8_the_helper_fold_drops_every_read_stamped_after_the_measured_end(self) -> None:
+        """Adversary e383b5db A3: a poll after the job stamped the measured end (before the stop file lands) folded the helper's mask and failed a
+        valid interval. TIMING_SWEEP: the end swept 29000..31000 ms in 25 ms steps against drifts at 29800 / 30000 / 30200 ms and poll loops of
+        200 ms and 700 ms (486 points); the expected pair is computed here from the same inputs."""
+        sweep = self.r["foldSweep"]
+        self.assertEqual(len(sweep), 2 * 3 * 81)
+        for step, drift, end, got_and, got_or in sweep:
+            polls = [(t, 65535 if t == drift else 786432) for t in range(8400, 31401, step)]
+            if drift not in (t for t, _ in polls):
+                polls.append((drift, 65535))
+            want_and, want_or = -1, 0
+            for t, v in polls:
+                if t <= end:
+                    want_and &= v
+                    want_or |= v
+            with self.subTest(step=step, drift=drift, end=end):
+                self.assertEqual([got_and, got_or], [want_and, want_or])
+        # a drift strictly after the end never fails the window; one at or before it always does (the bound, both sides)
+        self.assertTrue(all(row[3] == row[4] == 786432 for row in sweep if row[1] > row[2]))
+        self.assertTrue(all(row[3] != row[4] for row in sweep if row[1] <= row[2]))
+
+    def test_r8_the_fold_edges_fail_closed(self) -> None:
+        edges = self.r["foldEdges"]
+        self.assertIsNotNone(edges, "Get-CorePartitionAffinityFold is missing")
+        self.assertEqual(edges[0], [786432, 786432], "an unread poll after the end is outside the window")
+        self.assertEqual(edges[1][1], -1, "an unread poll inside the window breaks the fold")
+        self.assertEqual(edges[2][1], -1, "no end stamp: the whole window is unread")
+        self.assertEqual(edges[3], [-1, 0], "no poll in the window: And -ne Or, never applied")
+        self.assertEqual(edges[4], [-1, 0], "no poll at all")
+
+    def test_r8_the_physical_p_core_count_tells_sixteen_single_thread_cores_from_eight_smt_cores(self) -> None:
+        """Adversary e383b5db A4: both layouts publish P 0x0FFFF / E 0xFFFF0000 / 32; only the P physical-core count differs (16 vs 8). A map with
+        no core identity publishes no count (null), so a spec gating 8 fails closed."""
+        self.assertEqual(self.r["pCores"], [16, 8, None, 65535, 65535, 32, 32])
+        self.assertEqual(self.r["pCoresScalar"], [8, 16, None])
 
 
 if __name__ == "__main__":

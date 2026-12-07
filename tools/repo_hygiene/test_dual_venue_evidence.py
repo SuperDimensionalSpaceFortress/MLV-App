@@ -10011,7 +10011,9 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
     TOPOLOGY_GATES = [{"metric": "helperAffinityApplied", "op": "eq", "value": True},
                       {"metric": "corePartitionPMask", "op": "eq", "value": "0x0FFFF"},
                       {"metric": "corePartitionEMask", "op": "eq", "value": "0xFFFF0000"},
-                      {"metric": "corePartitionLogicalCpus", "op": "eq", "value": 32}]
+                      {"metric": "corePartitionLogicalCpus", "op": "eq", "value": 32},
+                      # r8 (adversary e383b5db A4): eight physical P cores (two threads each), never sixteen single-thread ones with the same masks
+                      {"metric": "corePartitionPCores", "op": "eq", "value": 8}]
 
     def setUp(self) -> None:
         try:
@@ -10075,8 +10077,9 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
             return all(c["op"] == "eq" and summary.get(c["metric"]) == c["value"] for c in criteria)
         base = {"lookAssistForced": True, "lookFlavorReported": "cinematic", "corePartitionTopologyOk": True, "appAffinityObserved": self.ALL,
                 "benchAffinityApplied": True, "helperAffinityApplied": True, "corePartitionPMask": "0x0FFFF", "corePartitionEMask": "0xFFFF0000",
-                "corePartitionLogicalCpus": 32}
+                "corePartitionLogicalCpus": 32, "corePartitionPCores": 8}
         bad = {"helper drifted": {"helperAffinityApplied": False}, "helper unread": {"helperAffinityApplied": None},
+               "16 single-thread P cores": {"corePartitionPCores": 16}, "P cores unread": {"corePartitionPCores": None},
                "E cluster offline": {"corePartitionEMask": "0xFFF0000", "corePartitionLogicalCpus": 28},
                "count only": {"corePartitionLogicalCpus": 28}, "P differs": {"corePartitionPMask": "0x000FF"}, "topology unread": {"corePartitionPMask": None}}
         self.assertEqual(len(HYBRID_UM_LEGS), 6)
@@ -10090,6 +10093,37 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
                         self.assertFalse(passes(criteria, dict(base, **change)), name)
                     if "-unpinned-" in rel:
                         self.assertFalse(passes(criteria, dict(base, appAffinityObserved=f"{self.ALL}/varied(0x0FFFF..{self.ALL})/{self.ALL}")), "varied")
+
+    def test_r8_a_numeric_gate_needs_a_json_number_in_the_runners_own_evaluator(self) -> None:
+        """Adversary e383b5db A5: Test-DvCriteria's `eq 32` passed an actual true or "32" (PowerShell coerces the right side to the left's type), so a
+        summary that did not report the count 32 met the topology gate. A numeric criterion is met only by a JSON number (an integer or a float, never a
+        boolean or a string), in eq and ne alike; every caller (Invoke-VenueLeg, the export outcome, Test-DvReceiptValid) shares the evaluator."""
+        if PWSH is None:
+            self.skipTest("pwsh is required")
+        spec = json.loads((DV / next(iter(HYBRID_UM_LEGS))).read_text(encoding="utf-8"))
+        good = {"lookAssistForced": True, "lookFlavorReported": "cinematic", "corePartitionTopologyOk": True, "appAffinityObserved": self.ALL,
+                "benchAffinityApplied": True, **{g["metric"]: g["value"] for g in self.TOPOLOGY_GATES}}
+        cases = [("hybrid", spec["criteria"]["acceptance"]["cpu"], good, True)]
+        for bad in (True, "32", "0x20", False, [32]):
+            cases.append((f"logical {bad!r}", spec["criteria"]["acceptance"]["cpu"], dict(good, corePartitionLogicalCpus=bad), False))
+        cases.append(("logical 32.0", spec["criteria"]["acceptance"]["cpu"], dict(good, corePartitionLogicalCpus=32.0), True))
+        cases.append(("pcores '8'", spec["criteria"]["acceptance"]["cpu"], dict(good, corePartitionPCores="8"), False))
+        for want, actual, expected in ((0, 0, True), (0, 0.0, True), (0, False, False), (0, "0", False), (1, True, False), (3, 3, True), (2.5, 2.5, True)):
+            cases.append((f"eq {want!r} vs {actual!r}", [{"metric": "m", "op": "eq", "value": want}], {"m": actual}, expected))
+        for want, actual, expected in ((0, 3, True), (0, "3", False), (0, True, False), (1, 0, True)):
+            cases.append((f"ne {want!r} vs {actual!r}", [{"metric": "m", "op": "ne", "value": want}], {"m": actual}, expected))
+        cases.append(("string eq", [{"metric": "m", "op": "eq", "value": "cinematic"}], {"m": "cinematic"}, True))
+        script = ("Import-Module '" + str(DV / "DualVenueRunner.psm1") + "' -Force\n"
+                  "$out = foreach ($c in ($env:DVE_CASES | ConvertFrom-Json)) { [bool](Test-DvCriteria -Criteria $c.criteria -Metrics $c.metrics).pass }\n"
+                  "ConvertTo-Json -Compress -InputObject @($out)\n")
+        env = dict(os.environ, DVE_CASES=json.dumps([{"criteria": c, "metrics": m} for _, c, m, _ in cases]))
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+                              capture_output=True, text=True, timeout=300, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout.strip().splitlines()[-1])
+        for (name, _c, _m, expected), passed in zip(cases, got, strict=True):
+            with self.subTest(case=name):
+                self.assertIs(passed, expected)
 
     def test_each_unpaced_arm_declares_the_present_trace_it_runs_with(self) -> None:
         """Adversary A3 on ad755435: presentTrace false sets nothing (the generator only ever sets MLVAPP_PLAYBACK_PRESENT_TRACE=1), so an ambient value in the
