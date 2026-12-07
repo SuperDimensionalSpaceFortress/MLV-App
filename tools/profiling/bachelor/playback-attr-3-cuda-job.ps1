@@ -8318,7 +8318,9 @@ function Invoke-ClocksPowerPreflight($Watch, [int]$BudgetMs, [string]$TypeperfPa
             else {
                 $o.pkg = Resolve-ClocksPowerCounters $o.list.lines
                 if ($o.list.why) { $o.pkg = [ordered]@{ pkgPath = $null; reason = $o.list.why } }
-                $o.listRead = $true
+                # r3 (adversary 779edeb5 A5): a listing that failed (could not start, a non-zero exit, an unfinished output read) did not run, so it never
+                # admits the sampler start; a listing that ran and was cut at its own cap (timeout, killed, no survivor) did
+                $o.listRead = ($o.list.why -cne 'energy-meter-enumeration-failed')
             }
         } catch { }
         try { $o.survivor = [bool](Test-ClocksPowerPreflightSurvivor $o.platform $o.list) } catch { $o.survivor = $true }

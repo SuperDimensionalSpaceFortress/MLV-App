@@ -1645,6 +1645,10 @@ $r['a2Aside'] = @{ first = (Move-ClocksPowerStaleAside $dest $work); left = (Tes
 $held = [IO.File]::Open($dest, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
 $r['a2Held'] = (Move-ClocksPowerStaleAside $dest $work)
 $held.Dispose()
+# pass 779edeb5 A5: an Energy Meter listing whose Process.Start throws (a file that is not an executable) did not run: no sampler start
+$notExe = Join-Path $root 'not-an-exe.txt'; [IO.File]::WriteAllText($notExe, 'x')
+$pf = Invoke-ClocksPowerPreflight ([Diagnostics.Stopwatch]::StartNew()) 20000 $notExe
+$r['a5ListFailed'] = @{ why = $pf.list.why; listRead = $pf.listRead; start = $pf.start }
 J $r
 """
 
@@ -1678,6 +1682,9 @@ class ClocksPowerIdentityBoundPublishTests(unittest.TestCase):
     def test_r3_a2_nothing_published_leaves_no_cpu_clocks_csv_for_the_index(self) -> None:
         self.assertEqual(self.r["a2Aside"], {"first": "moved", "left": False, "again": "absent", "staleInWork": 1})
         self.assertEqual(self.r["a2Held"], "left", "a holder that does not share delete keeps the name (typed, traced; never a throw)")
+
+    def test_r3_pass_779edeb5_a5_a_listing_that_could_not_start_admits_no_sampler(self) -> None:
+        self.assertEqual(self.r["a5ListFailed"], {"why": "energy-meter-enumeration-failed", "listRead": False, "start": False})
 
 
 @requires_windows_pwsh
