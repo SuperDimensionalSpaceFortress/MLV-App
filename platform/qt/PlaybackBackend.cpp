@@ -33,6 +33,12 @@ std::atomic<int> g_probeWaitMsForTesting{ 0 };
 std::atomic<int ( * )( void )> g_installedCheckForTesting{ nullptr };
 // r14 (adversary pass 25 A1): tests only, run between the probe thread's start and its detach (a throw = a failed detach)
 std::atomic<void ( * )( void )> g_beforeDetachForTesting{ nullptr };
+// r22 (adversary a60c26df:A6): tests only, run once the preset change's pins hold their final value
+std::atomic<void ( * )( void )> g_afterPresetPinsForTesting{ nullptr };
+void runAfterPresetPinsForTesting()
+{
+    if( void ( *hook )( void ) = g_afterPresetPinsForTesting.load() ) hook();
+}
 // r10 (sol S3): a probe that did not answer within the wait; latched for the session (resetProbeLatchForTesting only)
 std::atomic<bool> g_probeTimedOut{ false };
 
@@ -293,14 +299,23 @@ void profilingPresetChanged( bool presetOn )
         // first file check that read the DLL while the loader's own read found it gone cached the miss under installed=1; the
         // restored DLL was then never re-checked, and the cached miss refused it. The install check re-opens that miss.
         else if( s.probe.cuda == Probe::Cuda::Unavailable ) s.probe = observeCuda( true );
-        // r19 (adversary 4dd9315f:A1): pinned (or lifted) from this observation BEFORE the preset's CUDA rows go on
-        llrpGpuPlaybackReconPinDefaultAbsence( observedNotInstalled( s.probe ) ? 1 : 0 );
-        llrpGpuPlaybackReconPinOff( s.probe.cuda == Probe::Cuda::Suppressed ? 1 : 0 );   // r19 (6a14e44d:A6)
+        // r19 (adversary 4dd9315f:A1): pinned from this observation BEFORE the preset's CUDA rows go on
+        // r22 (adversary a60c26df:A6): but lifted only AFTER the label this observation earned is published. The lift used to
+        // come first, so with the preset's rows already on a render worker passed the pin check and ran CUDA recon while the
+        // session still read "not installed" or "GPU safe start". In between, a pin still held refuses CUDA under the new CUDA
+        // label for a moment: CPU frames under a CUDA label, never CUDA frames under a CPU label.
+        const int pinAbsence = observedNotInstalled( s.probe ) ? 1 : 0;
+        const int pinOff = s.probe.cuda == Probe::Cuda::Suppressed ? 1 : 0;   // r19 (6a14e44d:A6)
+        if( pinAbsence ) llrpGpuPlaybackReconPinDefaultAbsence( 1 );
+        if( pinOff ) llrpGpuPlaybackReconPinOff( 1 );
         CrashForensics::applyCudaPlaybackProfilingEnvironment( true );
         Decision d;
         d.setting = s.start.setting;
         presetDecision( d, s.probe, QStringLiteral( "profiling preset turned on" ) );
         s.decision = d;
+        llrpGpuPlaybackReconPinDefaultAbsence( pinAbsence );
+        llrpGpuPlaybackReconPinOff( pinOff );
+        runAfterPresetPinsForTesting();
         qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=1 applied=preset probe=%1 effective=%2" )
                                  .arg( QString::fromLatin1( probeToken( s.probe.cuda ) ) )
                                  .arg( QString::fromLatin1( token( d.effective ) ) );
@@ -309,13 +324,20 @@ void profilingPresetChanged( bool presetOn )
     CrashForensics::applyCudaPlaybackProfilingEnvironment( false );
     // r19 (adversary 4dd9315f:A1): the pin belongs to the preset's "not installed" label, which goes with the preset (a user's
     // own GPU request left in the environment is unmanaged and loads what it names)
-    llrpGpuPlaybackReconPinDefaultAbsence( 0 );
-    llrpGpuPlaybackReconPinOff( 0 );   // r19 (6a14e44d:A6): the safe-start pin goes with the preset's label too
+    // r22 (adversary a60c26df:A6 sibling): lifted only AFTER the label that replaces the pinned one is published (see
+    // liftPresetPins); the lift used to come first, so that request ran CUDA recon under "not installed" for a moment.
+    const auto liftPresetPins = []()
+    {
+        llrpGpuPlaybackReconPinDefaultAbsence( 0 );
+        llrpGpuPlaybackReconPinOff( 0 );   // r19 (6a14e44d:A6): the safe-start pin goes with the preset's label too
+        runAfterPresetPinsForTesting();
+    };
     if( s.start.applyCudaBackendEnv )
     {
         // the preset's removal took the shared backend rows with it: put back what this start's setting applied
         CrashForensics::applyCudaPlaybackBackendEnvironment( true );
         s.decision = s.start;
+        liftPresetPins();
         qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=0 applied=backend" );
         return;
     }
@@ -336,6 +358,7 @@ void profilingPresetChanged( bool presetOn )
         }
         s.decision = d;
     }
+    liftPresetPins();
     qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=0 applied=none" );
 }
 
@@ -376,6 +399,11 @@ void setInstalledCheckForTesting( int ( *check )( void ) )
 void setBeforeDetachForTesting( void ( *hook )( void ) )
 {
     g_beforeDetachForTesting.store( hook );
+}
+
+void setAfterPresetPinsForTesting( void ( *hook )( void ) )
+{
+    g_afterPresetPinsForTesting.store( hook );
 }
 
 void resetProbeLatchForTesting()

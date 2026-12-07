@@ -2815,7 +2815,7 @@ static FARPROC llrawproc_gpu_export_resolve(HMODULE dll, const char * name)
  * (device detection) while the backend name still comes from the real resolution below. NULL in the app. */
 typedef void * (*llrawproc_gpu_create_for_testing_fn)(const char * backend_name);
 static llrawproc_gpu_create_for_testing_fn g_llrawproc_gpu_create_for_testing = NULL;
-static volatile LONG g_llrawproc_gpu_recon_install_seen = 0;   /* r18 (383db220:A2): 1 when the latest install check saw the default DLL */
+static volatile LONG g_llrawproc_gpu_recon_install_seen = 0;   /* r18 (383db220:A2): 1 when the latest install check saw the default DLL; r22 (a60c26df:A5): or checked an explicit path it cannot read */
 int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name));
 int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name))
 {
@@ -2828,7 +2828,7 @@ int llrpGpuPlaybackReconBackendInstalled(void)
 {
     wchar_t app_dll[4096];
     if(g_llrawproc_fake_gpu_backend_installed || g_llrawproc_gpu_create_for_testing) return llrawproc_gpu_recon_note_install_check(1);
-    if(llrawproc_gpu_recon_backend_dll_env(1)) return -1;
+    if(llrawproc_gpu_recon_backend_dll_env(1)) { InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, 1); return -1; }   /* r22 (a60c26df:A5 = 48141834:A7): an explicit path cannot be read from here, so the next attempt re-observes its cached miss */
     return llrawproc_gpu_recon_note_install_check(llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)(sizeof(app_dll) / sizeof(app_dll[0]))));
 }
 
@@ -2876,8 +2876,8 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
     }
     if(g->unavailable)
     {
-        if(strcmp(g->dll_path, dll_path) == 0   /* r18 (383db220:A2): a default miss is kept until an install check sees the DLL (the preset turned on after it was added) */
-        && strcmp(g->backend_name, backend_name) == 0 && !(dll_path == g_llrawproc_gpu_recon_default_dll && InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, 0))) return 0;
+        if(strcmp(g->dll_path, dll_path) == 0   /* r18 (383db220:A2): a default miss is kept until an install check sees the DLL (the preset turned on after it was added); r22 (a60c26df:A5): an explicit path's miss until any install check of it */
+        && strcmp(g->backend_name, backend_name) == 0 && !InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, 0)) return 0;
         llrawproc_gpu_export_backend_release(g);
     }
 

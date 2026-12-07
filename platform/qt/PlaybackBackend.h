@@ -48,6 +48,9 @@ void setInstalledCheckForTesting( int ( *check )( void ) );
 /*! \brief Tests only (r14, adversary pass 25 A1): run between the probe thread's start and its detach (nullptr clears it); a
  *  std::system_error it throws stands for a failed detach, which must neither terminate the app nor lose the probe's answer. */
 void setBeforeDetachForTesting( void ( *hook )( void ) );
+/*! \brief Tests only (r22, adversary a60c26df:A6): run by profilingPresetChanged once the loader's two pins hold their final
+ *  value for this change (nullptr clears it), so a test reads the pins and the session label a render worker would see then. */
+void setAfterPresetPinsForTesting( void ( *hook )( void ) );
 
 } // namespace playback_backend
 

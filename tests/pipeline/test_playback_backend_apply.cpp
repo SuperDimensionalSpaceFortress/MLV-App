@@ -1167,6 +1167,157 @@ TEST(PlaybackBackendApply, ThePresetTurnedOnReobservesAnyUnavailableAnswerAndLoa
     playback_backend::profilingPresetChanged(false);
 }
 
+// PLAYBACK-BACKEND-SETTING-UI-1 r22 (adversary a60c26df:A5 = 48141834:A7): only the default key's cached miss could be
+// re-opened, so an explicit MLVAPP_GPU_PLAYBACK_RECON_DLL whose file was absent at the first load kept its cached miss for
+// the whole session: the install check answers -1 for an explicit path (it cannot read the user's search), and the loader
+// returned the miss without loading the restored DLL. An install check now re-opens the cached miss of either key once.
+TEST(PlaybackBackendApply, AnInstallCheckReopensTheCachedMissOfAnExplicitDllPath)
+{
+    Scope scope;
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", QByteArrayLiteral("C:\\no-such-dir-r22\\igpu_recon_cuda.dll"));
+    // (the probe's load time is not read: nullptr)
+    ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend("cuda", nullptr));   // the explicit file is absent: the miss is cached
+    ASSERT_EQ(-1, llrpGpuPlaybackReconBackendInstalled());              // the real check of an explicit path (no seam yet)
+    CudaDllScope dll(true);                                              // the DLL is restored at that path (the seam's load)
+    ASSERT_EQ(1, llrpGpuPlaybackReconProbeBackend("cuda", nullptr));    // the check re-opened the miss: the probe loads it
+    ASSERT_EQ(std::string("[cuda]"), createdNames());
+    ASSERT_EQ(1, llrpGpuPlaybackReconProbeBackend("cuda", nullptr));    // the loaded backend is reused, no second create
+    ASSERT_EQ(std::string("[cuda]"), createdNames());
+}
+
+// r22 (a60c26df:A5 input): with no install check the explicit miss stays cached (no per-frame load attempt), and one install
+// check re-opens it for one attempt only.
+TEST(PlaybackBackendApply, AnExplicitDllPathsCachedMissIsReopenedOncePerInstallCheck)
+{
+    Scope scope;
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", QByteArrayLiteral("C:\\no-such-dir-r22\\igpu_recon_cuda.dll"));
+    ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend("cuda", nullptr));
+    {
+        CudaDllScope dll(false);   // restored, but the device is absent: the create fails
+        ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend("cuda", nullptr));   // no check: the cached miss, nothing created
+        ASSERT_EQ(std::string(), createdNames());
+        ASSERT_EQ(1, llrpGpuPlaybackReconBackendInstalled());            // a check (the seam stands in for the file)
+        ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend("cuda", nullptr));   // one attempt: create runs and fails
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_EQ(0, llrpGpuPlaybackReconProbeBackend("cuda", nullptr));   // cached again: no second create
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+    }
+}
+
+// r22 (a60c26df:A5 = 48141834:A7, through the backend's route): Playback/Backend=auto with an explicit DLL path absent at
+// startup, the DLL then put at that exact path and the CUDA profiling preset accepted: the preset's re-observation loads it.
+TEST(PlaybackBackendApply, ThePresetAcceptedAfterAnExplicitDllWasRestoredLoadsIt)
+{
+    Scope scope;
+    playback_backend::resetProbeLatchForTesting();
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", QByteArrayLiteral("C:\\no-such-dir-r22\\igpu_recon_cuda.dll"));
+    playback_backend::applyAtStartup(false, false);   // the explicit file is absent: the loader caches the miss
+    ASSERT_TRUE(playback_backend::sessionProbe().cuda != playback_backend::Probe::Cuda::Usable);
+    {
+        CudaDllScope dll(true);   // restored at that exact path; the environment is unchanged
+        playback_backend::profilingPresetChanged(true);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Usable);
+    }
+    playback_backend::profilingPresetChanged(false);
+}
+
+namespace
+{
+// r22 (adversary a60c26df:A6): what a render worker would see the moment the preset change's pins hold their final value.
+struct PinMoment { int calls = 0; int absencePinned = -1; int pinnedOff = -1; QString label; };
+PinMoment g_pinMoment;
+void recordPinMoment()
+{
+    ++g_pinMoment.calls;
+    g_pinMoment.absencePinned = llrpGpuPlaybackReconDefaultAbsencePinned();
+    g_pinMoment.pinnedOff = llrpGpuPlaybackReconPinnedOff();
+    g_pinMoment.label = playback_backend::sessionLabel(playback_backend::sessionDecision(), llrpGpuCudaSuppressed() != 0, false);
+}
+struct PinMomentScope
+{
+    PinMomentScope() { g_pinMoment = PinMoment(); playback_backend::setAfterPresetPinsForTesting(recordPinMoment); }
+    ~PinMomentScope() { playback_backend::setAfterPresetPinsForTesting(nullptr); }
+};
+bool isPinnedLabel(const QString &label)
+{
+    return label.contains(QStringLiteral("not installed")) || label.contains(QStringLiteral("GPU safe start"));
+}
+// The invariant: a lifted pin never stands beside the label that pinned it (a render worker passes the pin check then).
+std::string pinMomentDefect()
+{
+    if (g_pinMoment.calls != 1) return "the seam ran " + std::to_string(g_pinMoment.calls) + " times";
+    if (g_pinMoment.absencePinned == 0 && g_pinMoment.pinnedOff == 0 && isPinnedLabel(g_pinMoment.label))
+        return "pins lifted under the label " + g_pinMoment.label.toStdString();
+    return std::string();
+}
+} // namespace
+
+// PLAYBACK-BACKEND-SETTING-UI-1 r22 (adversary a60c26df:A6, not-installed variant): the preset already on with no default DLL,
+// the DLL installed, the preset accepted again. The pin was lifted at :297 before the CUDA label was published at :303, so a
+// render worker between them passed the pin check and ran CUDA recon while the session still read "not installed". The pins
+// are lifted only after the new label is published now.
+TEST(PlaybackBackendApply, ThePresetAcceptedAgainLiftsTheAbsencePinOnlyAfterTheCudaLabelIsPublished)
+{
+    Scope scope;
+    playback_backend::resetProbeLatchForTesting();
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+    playback_backend::applyAtStartup(false, false);   // no DLL beside the binary
+    ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: not installed)"), labelNow());
+    ASSERT_EQ(1, llrpGpuPlaybackReconDefaultAbsencePinned());
+    {
+        CudaDllScope dll(true);
+        PinMomentScope moment;
+        playback_backend::profilingPresetChanged(true);
+        ASSERT_EQ(std::string(), pinMomentDefect());
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), g_pinMoment.label);
+        ASSERT_EQ(0, llrpGpuPlaybackReconDefaultAbsencePinned());
+    }
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
+    playback_backend::profilingPresetChanged(false);
+}
+
+// r22 (a60c26df:A6, safe-start variant): the preset on under a saved GPU safe start, the safe start lifted at clip open, the
+// preset accepted again: the recon-off pin is lifted only after the CUDA label replaces "GPU safe start".
+TEST(PlaybackBackendApply, ThePresetAcceptedAgainLiftsTheSafeStartPinOnlyAfterTheCudaLabelIsPublished)
+{
+    Scope scope;
+    playback_backend::resetProbeLatchForTesting();
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+    llrpSetGpuCudaSuppressed(1);
+    {
+        CudaDllScope dll(true);
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: GPU safe start)"), labelNow(false));
+        ASSERT_EQ(1, llrpGpuPlaybackReconPinnedOff());
+        llrpSetGpuCudaSuppressed(0);   // clip open lifts the safe start
+        PinMomentScope moment;
+        playback_backend::profilingPresetChanged(true);
+        ASSERT_EQ(std::string(), pinMomentDefect());
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), g_pinMoment.label);
+    }
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
+    playback_backend::profilingPresetChanged(false);
+}
+
+// r22 (a60c26df:A6 sibling, the preset turned off): the pins were lifted at :312 before the "turned off" label replaced the
+// pinned one; the user's own GPU request left in the environment then ran CUDA recon under "not installed". Same order now.
+TEST(PlaybackBackendApply, ThePresetTurnedOffLiftsItsPinsOnlyAfterItsLabelIsReplaced)
+{
+    Scope scope;
+    playback_backend::resetProbeLatchForTesting();
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+    playback_backend::applyAtStartup(false, false);   // no DLL beside the binary
+    ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: not installed)"), labelNow());
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
+    PinMomentScope moment;
+    playback_backend::profilingPresetChanged(false);
+    ASSERT_EQ(std::string(), pinMomentDefect());
+    ASSERT_FALSE(isPinnedLabel(g_pinMoment.label));
+    ASSERT_EQ(0, llrpGpuPlaybackReconDefaultAbsencePinned());
+}
+
 namespace
 {
 // r19 (adversary 6a14e44d:A3): the probe thread's deadline as it stands when create returns: create samples the loader's clock
