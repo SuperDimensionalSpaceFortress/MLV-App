@@ -130,14 +130,25 @@ QRect GraphicsZoomView::refreshLookLabelPixmap()
     if( m_lookLabelPixmapText != m_lookLabelText || m_lookLabelPixmapFontPx != fontPx || m_lookLabelPixmapDpr != dpr
         || m_lookLabelPixmapFitWidth != fitWidth )
     {
-        m_lookLabelPixmap = QPixmap::fromImage( renderLookLabelOverlayImageFitted( m_lookLabelText, fontPx, fitWidth ) );
-        m_lookLabelPixmap.setDevicePixelRatio( dpr );
-        m_lookLabelPixmapText = m_lookLabelText;
-        m_lookLabelPixmapFontPx = fontPx;
-        m_lookLabelPixmapDpr = dpr;
-        m_lookLabelPixmapFitWidth = fitWidth;
+        // r2 (adversary A2 on d651eccb): a null raster (allocation failure) never replaces a cached label that differs only in its
+        // fit width; the key stays uncommitted, so the next paint retries.
+        QPixmap pixmap = QPixmap::fromImage( renderLookLabelOverlayImageFitted( m_lookLabelText, fontPx, fitWidth ) );
+        const bool onlyFitWidthChanged = m_lookLabelPixmapText == m_lookLabelText && m_lookLabelPixmapFontPx == fontPx
+                                         && m_lookLabelPixmapDpr == dpr;
+        if( look_label::commitLabelRaster( pixmap.isNull(), onlyFitWidthChanged ) )
+        {
+            m_lookLabelPixmap = pixmap;
+            m_lookLabelPixmap.setDevicePixelRatio( dpr );
+            m_lookLabelPixmapText = m_lookLabelText;
+            m_lookLabelPixmapFontPx = fontPx;
+            m_lookLabelPixmapDpr = dpr;
+            m_lookLabelPixmapFitWidth = fitWidth;
+        }
     }
     if( m_lookLabelPixmap.isNull() ) return QRect();
+    // r2 (adversary A1 on d651eccb): a raster still wider than the fit width at the floor height is not drawn (never clipped), so
+    // paintLookLabel reports no text drawn.
+    if( !look_label::labelFitsWidth( m_lookLabelPixmap.width(), fitWidth ) ) return QRect();
     const QRect deviceRect = lookLabelDeviceRect( deviceSize, fontPx );
     if( deviceRect.isEmpty() ) return QRect();
     // Logical pixels, widened by one so a fractional dpr never leaves an undrawn edge.

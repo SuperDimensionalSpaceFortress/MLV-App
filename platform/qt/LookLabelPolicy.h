@@ -445,13 +445,26 @@ inline constexpr int minFitFontPixels() { return 8; }
 
 /*! The next text height to try for a raster labelWidthPx wide at fontPx when maxWidthPx fit: fontPx scaled by
  *  maxWidthPx / labelWidthPx (rounded down, 64-bit), at least one smaller, never under minFitFontPixels. fontPx itself when the
- *  raster fits, when nothing can fit (maxWidthPx <= 0), or when fontPx is already at or under the floor. */
+ *  raster fits, when it is empty (labelWidthPx <= 0, no text), or when fontPx is already at or under the floor.
+ *  r2 (adversary A1 on d651eccb): with no width left (maxWidthPx <= 0) a raster goes to the floor, the narrowest one, instead of
+ *  keeping fontPx; whether it is then drawn is labelFitsWidth's call. */
 inline int fitFontPixels( int fontPx, int labelWidthPx, int maxWidthPx )
 {
-    if( fontPx <= minFitFontPixels() || maxWidthPx <= 0 || labelWidthPx <= maxWidthPx ) return fontPx;
-    const qint64 scaled = qint64( fontPx ) * maxWidthPx / labelWidthPx;   // labelWidthPx > maxWidthPx > 0
+    if( fontPx <= minFitFontPixels() || labelWidthPx <= 0 || labelWidthPx <= maxWidthPx ) return fontPx;
+    const qint64 scaled = qint64( fontPx ) * maxWidthPx / labelWidthPx;   // labelWidthPx > 0 and labelWidthPx > maxWidthPx
     return static_cast<int>( qMax<qint64>( minFitFontPixels(), qMin<qint64>( scaled, qint64( fontPx ) - 1 ) ) );
 }
+
+/*! r2 (adversary A1 and A2 on d651eccb): whether a label raster rasterWidthPx wide is drawn on a surface whose fit width
+ *  (fitWidthPixels) is fitWidthPx: only when it is non-empty and at most that wide. A null raster (an allocation failure) is never
+ *  a fit, and one still wider at the floor height is not drawn at all, so it is never clipped by the CPU blit or squeezed by the
+ *  GPU quad, and the surface reports no text drawn. */
+inline bool labelFitsWidth( int rasterWidthPx, int fitWidthPx ) { return rasterWidthPx > 0 && rasterWidthPx <= fitWidthPx; }
+
+/*! r2 (adversary A2 on d651eccb): whether a fresh raster replaces a surface's cached label. A null raster (an allocation failure)
+ *  never replaces a cache that differs only in its fit width: the valid label stays and the new key stays uncommitted, so the next
+ *  paint retries. For a new text, font size or DPR it does, as before, so a stale text is never shown. */
+inline bool commitLabelRaster( bool rasterNull, bool onlyFitWidthChanged ) { return !rasterNull || !onlyFitWidthChanged; }
 
 /*! The text height a label is drawn at: fontPx, or smaller until widthAt( height ) fits maxWidthPx or the floor is reached.
  *  Ends: each step is strictly smaller and stops at the floor. The last widthAt call is made at the height returned. */
