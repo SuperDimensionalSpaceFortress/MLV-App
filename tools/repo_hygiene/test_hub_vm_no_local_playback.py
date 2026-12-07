@@ -2863,10 +2863,17 @@ for ($k = 0; $k -lt $Count; $k++) {
     $chars = $text.ToCharArray()
     foreach ($t in $tokens) {
         $from = $t.Extent.StartOffset; $to = $t.Extent.EndOffset
-        if ($BlankStrings -ne 0 -and $stringKinds -contains [string]$t.Kind) { $from++; $to-- }
+        $keep = @()
+        if ($BlankStrings -ne 0 -and $stringKinds -contains [string]$t.Kind) {
+            $from++; $to--
+            # mode 2 (r20, A9): the code inside an expandable string ($env:X, $(...)) stays, only its literal text is blanked
+            if ($BlankStrings -eq 2 -and $null -ne $t.NestedTokens) { $keep = @($t.NestedTokens) }
+        }
         elseif ($t.Kind -ne [System.Management.Automation.Language.TokenKind]::Comment) { continue }
         for ($i = $from; $i -lt $to; $i++) {
-            if ($chars[$i] -ne [char]10 -and $chars[$i] -ne [char]13) { $chars[$i] = [char]32 }
+            $kept = $false
+            foreach ($n in $keep) { if ($i -ge $n.Extent.StartOffset -and $i -lt $n.Extent.EndOffset) { $kept = $true; break } }
+            if (-not $kept -and $chars[$i] -ne [char]10 -and $chars[$i] -ne [char]13) { $chars[$i] = [char]32 }
         }
     }
     [System.IO.File]::WriteAllText((Join-Path $Dir "$k.out"), [string]::new($chars), $utf8)
@@ -2911,17 +2918,42 @@ def _ps_code_text(text: str) -> str:
     return _PS_CODE_TEXT_CACHE[text]
 
 
-# TEXT -> TEXT with every PowerShell comment AND the content of every string token blanked (offsets and line breaks kept).
-_PS_CODE_MASK_CACHE: dict[str, str] = {}
+# (TEXT, mode) -> TEXT with every PowerShell comment AND the content of every string token blanked (offsets and line breaks kept);
+# mode 2 keeps the code inside an expandable string.
+_PS_CODE_MASK_CACHE: dict[tuple[str, int], str] = {}
 
 
-def _ps_code_mask(text: str) -> str:
+def _realign_utf16_mask(text: str, mask: str) -> str:
+    """MASK (built by .NET over UTF-16 code units) re-indexed by TEXT's code points (r20, adversary A13 on b2c1413f): a blanked
+    character outside the BMP is two spaces in the mask but one character in TEXT, so every later offset drifted. Fails closed: a mask
+    that does not line up with TEXT character for character (a blank or the same character) is an AssertionError."""
+    out, j = [], 0
+    for ch in text:
+        if mask.startswith(ch, j):
+            out.append(ch)
+            j += 1
+        elif ord(ch) > 0xFFFF and mask.startswith("  ", j):
+            out.append(" ")
+            j += 2
+        elif mask.startswith(" ", j) and ch not in "\r\n":
+            out.append(" ")
+            j += 1
+        else:
+            raise AssertionError(f"the PowerShell code mask does not line up with its text at character {len(out)} ({ch!r})")
+    if j != len(mask):
+        raise AssertionError(f"the PowerShell code mask has {len(mask) - j} character(s) past the end of its text")
+    return "".join(out)
+
+
+def _ps_code_mask(text: str, mode: int = 1) -> str:
     """The live PowerShell CODE of TEXT, by the PowerShell parser: comments and string contents are blanks, every offset is kept, so
     a match found here is read back from TEXT at the same offset. r19 (carried adversary A5 on 03ebd5d2): a pin that searched the
     source text passed with the pinned value kept in a <# #> comment or an unused here-string while a live copy of another spelling
-    differed. Fails closed: no pwsh, a parse error or a probe that fails is an AssertionError, never the source text."""
-    if text in _PS_CODE_MASK_CACHE:
-        return _PS_CODE_MASK_CACHE[text]
+    differed. Fails closed: no pwsh, a parse error or a probe that fails is an AssertionError, never the source text.
+    r20 (adversary A9 on b2c1413f): MODE 2 keeps the code inside an expandable string ("$env:COMPUTERNAME", "$(...)"), which mode 1
+    blanks with the string's text, so a machine-name read inside a string is still seen."""
+    if (text, mode) in _PS_CODE_MASK_CACHE:
+        return _PS_CODE_MASK_CACHE[(text, mode)]
     if PWSH is None:
         raise AssertionError("the PowerShell code mask needs pwsh; a pin cannot tell live code from a comment or a string without it")
     with tempfile.TemporaryDirectory(prefix="hub-pin-ps-") as tmp:
@@ -2930,14 +2962,14 @@ def _ps_code_mask(text: str) -> str:
             fh.write(text)
         probe = work / "blank-comments.ps1"
         probe.write_text(_PS_BLANK_COMMENTS, encoding="utf-8")
-        done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe), str(work), "1", "1"],
+        done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe), str(work), "1", str(mode)],
                               capture_output=True, text=True, timeout=600)
         if done.returncode != 0 or done.stderr or not (work / "0.out").exists():
             err = (work / "0.err").read_text(encoding="utf-8") if (work / "0.err").exists() else done.stderr[-1500:]
             raise AssertionError(f"the PowerShell code mask failed rc={done.returncode}: {err}")
         with open(work / "0.out", encoding="utf-8", newline="") as fh:
-            _PS_CODE_MASK_CACHE[text] = fh.read()
-    return _PS_CODE_MASK_CACHE[text]
+            _PS_CODE_MASK_CACHE[(text, mode)] = _realign_utf16_mask(text, fh.read())
+    return _PS_CODE_MASK_CACHE[(text, mode)]
 
 
 def _only_live_match(pattern: str, text: str, flags: int, what: str, mask: str) -> re.Match:
@@ -2960,26 +2992,54 @@ _LINT_HOST_MARKER_WRITE = re.compile(r"(?i)(\$\{?(?:\w+:)?hostMarker\}?|(?<![\w$
 # HostMarker key of the cached pattern set, and the reload from that set.
 _LINT_HOST_MARKER_WRITES = [("$hostMarker", "=", "<the pinned literal>"), ("HostMarker", "=", "$hostMarker"),
                             ("$hostMarker", "=", "$patterns.HostMarker")]
-# A code line that compares the machine name: the launcher guard is the one such line (a receipt that RECORDS the name compares nothing).
-_LAUNCHER_HOST_COMPARE_LINE = re.compile(r"(?im)^.*\bCOMPUTERNAME\b.*(?:::Equals\b|\bCompare\b|-[ic]?(?:eq|ne|in|notin|contains|notcontains|"
-                                         r"like|notlike|match|notmatch)\b|\bswitch\b).*$")
+# A live code line that reads the machine name, by any source (r20, adversary A9 on b2c1413f: the r19 line pattern wanted the compare
+# AFTER the name, so `[string]::Equals('BACHELOR', $env:COMPUTERNAME, ...)` and a compare split over lines were never seen). The rule is
+# now a closed set of the lines that READ the name at all: the guard condition, its refusal message, and a record `key = $env:COMPUTERNAME`.
+_LAUNCHER_MACHINE_NAME_LINE = re.compile(r"(?im)^.*(?:\bCOMPUTERNAME\b|\bMachineName\b|\bGetHostName\b|\bhostname\b|"
+                                         r"\benv:(?![\w{])).*$")
+# The name passed as a string ([Environment]::GetEnvironmentVariable('COMPUTERNAME'), $all['COMPUTERNAME']): its text is blank in the
+# mask, so a live string token whose whole text is the name is found in the source and kept when the mask still holds its quotes.
+_LAUNCHER_MACHINE_NAME_STRING = re.compile(r"(?i)(['\"])COMPUTERNAME\1")
+_LAUNCHER_MACHINE_NAME_RECORD = re.compile(r"(?i)[ \t]*[A-Za-z_]\w*[ \t]*=[ \t]*\$env:COMPUTERNAME[ \t]*;?[ \t]*\r?")
+_LAUNCHER_REFUSAL_MESSAGE = re.compile(r'(?i)[ \t]*\[Console\]::Error\.WriteLine\("[ \t]*\$env:COMPUTERNAME[ \t]*"\)[ \t]*\r?')
 
 
 def _launcher_guard_line(text: str, what: str) -> re.Match:
     """The ONE live guard condition line of a launcher TEXT, as its match in TEXT (r19, A5): found in the live code only, and the
     only live line that compares COMPUTERNAME, so a guard kept in a here-string or comment beside a live guard of another shape
-    fails. Callers locate the line by the match's offset, never by searching for its text (an identical copy may come first)."""
+    fails. Callers locate the line by the match's offset, never by searching for its text (an identical copy may come first).
+    r20 (A9): every other live line that reads the machine name -- in code or inside an expandable string, in any spelling or
+    operator order -- must be the refusal message right after the guard or a bare record of the name; any other is an AssertionError."""
     mask = _ps_code_mask(text)
     line = _only_live_match(LAUNCHER_GUARD_IF_START, text, 0, what, mask)
-    compares = [m.start() for m in _LAUNCHER_HOST_COMPARE_LINE.finditer(mask)]
-    if compares != [line.start()]:
-        raise AssertionError(f"{what}: {len(compares)} live line(s) compare COMPUTERNAME; the guard condition must be the only one")
+    code = _ps_code_mask(text, 2)
+    guard_end = code.find("\n", line.start())
+    others = []
+    for m in _LAUNCHER_MACHINE_NAME_LINE.finditer(code):
+        if m.start() == line.start():
+            continue
+        if _LAUNCHER_MACHINE_NAME_RECORD.fullmatch(m.group(0)):
+            continue
+        if m.start() == guard_end + 1 and _LAUNCHER_REFUSAL_MESSAGE.fullmatch(m.group(0)):
+            continue
+        others.append(text[m.start():m.end()].strip())
+    for m in _LAUNCHER_MACHINE_NAME_STRING.finditer(text):
+        if mask[m.start()] == m.group(1) and mask[m.end() - 1] == m.group(1):
+            start = text.rfind("\n", 0, m.start()) + 1
+            others.append(text[start:text.find("\n", m.end()) if "\n" in text[m.end():] else len(text)].strip())
+    if others or not _LAUNCHER_MACHINE_NAME_LINE.fullmatch(code[line.start():guard_end if guard_end >= 0 else len(code)]):
+        raise AssertionError(f"{what}: {len(others)} other live line(s) read the machine name; the guard condition must be the only "
+                             f"compare, beside its refusal message and bare records: {others[:3]}")
     return line
 
 
 def _hub_host_census_prime(files) -> None:
     """Parse every PowerShell candidate of FILES in ONE pwsh run (each text is then read from the cache)."""
     _ps_code_texts([_hub_host_census_read(p, r) for p, r in files if p.suffix.lower() in _HUB_HOST_PS_SUFFIXES])
+
+
+# A shell heredoc opener: `<<` or `<<-`, blanks, then one shell word (quoted pieces, escaped characters and plain characters).
+_SHELL_HEREDOC_OPENER = re.compile(r"<<(-?)[ \t]*((?:'[^'\n]*'|\"[^\"\n]*\"|\\.|[^\s;&|<>()'\"\\])+)")
 
 
 def _hash_code_lines(text: str, path: Path) -> list[str]:
@@ -3044,12 +3104,16 @@ def _hash_code_lines(text: str, path: Path) -> list[str]:
                 continue
             elif ch == "#" and (anywhere or i == 0 or line[i - 1].isspace()):
                 break
-            elif not yaml and line[i - 1:i] != "<" \
-                    and (m := re.match(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([A-Za-z_][\w.-]*))", line[i:])):
-                # a here-string (<<<) opens nothing: its third `<` fails the match here and the guard above at the next `<`
-                heredocs.append((m.group(2) or m.group(3) or m.group(4), bool(m.group(1))))
+            elif not yaml and line[i - 1:i] != "<" and line[:i].count("((") <= line[:i].count("))") \
+                    and (m := _SHELL_HEREDOC_OPENER.match(line, i)):
+                # a here-string (<<<) opens nothing: its third `<` fails the match here and the guard above at the next `<`; an
+                # arithmetic shift ($((1 << 2))) is inside an open `((` and opens nothing either.
+                # r20 (adversary A5 on b2c1413f): the WORD is any shell word -- digits (<<123), empty quotes (<<''), mixed quoting
+                # (E"O"F) -- and its delimiter is the word after quote removal, so `<<''` ends at the first empty line.
+                heredocs.append((re.sub(r"'([^']*)'|\"([^\"]*)\"|\\(.)", lambda q: q.group(1) or q.group(2) or q.group(3) or "",
+                                        m.group(2)), bool(m.group(1))))
                 code.append(m.group(0))
-                i += len(m.group(0))
+                i = m.end()
                 continue
             code.append(ch)
             i += 1
@@ -3676,19 +3740,22 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         self.assertEqual(0, done.returncode, done.stderr.decode("utf-8", "replace")[:300])
         records = [r for r in done.stdout.decode("utf-8").split("\0") if r]
         self.assertTrue(records, "git ls-files listed nothing")
-        text_paths = []
+        text_paths, all_paths = [], []
         for record in records:
             info, sep, rel = record.partition("\t")
             self.assertTrue(sep and info.split(), f"unparsable git ls-files --eol record: {record!r}")
+            all_paths.append(rel)
             if info.split()[0] != "i/-text":
                 text_paths.append(rel)
         self.assertTrue(text_paths, "git ls-files --eol listed no text file")
         unknown = sorted({p for p in text_paths if _hub_host_census_kind(Path(p)) is None
                           and Path(p).suffix.lower() not in _HUB_HOST_UNSCANNED_SUFFIXES})
         self.assertEqual([], unknown, "a tracked text file is neither read by the hub-host census nor excluded with a reason")
-        # r13 (adversary pass 25 A10): and every tracked file the census reads by kind is one the walk actually listed.
+        # r13 (adversary pass 25 A10): and every tracked file the census reads by kind is one the walk actually listed. r20 (adversary
+        # A10 on b2c1413f): git stores a BOM-marked UTF-16 source as i/-text, and the census decodes it (_hub_host_census_read), so the
+        # presence check runs over EVERY tracked path of a census kind, binary-flagged or not.
         walked = {rel for _, rel in _hub_host_census_files()}
-        unwalked = sorted(p for p in text_paths if _hub_host_census_kind(Path(p)) is not None and p not in walked
+        unwalked = sorted(p for p in all_paths if _hub_host_census_kind(Path(p)) is not None and p not in walked
                           and p != "tools/repo_hygiene/test_hub_vm_no_local_playback.py")
         self.assertEqual([], unwalked, "a tracked census candidate was not listed by the census walk (missing or unlisted)")
 
@@ -4369,6 +4436,199 @@ class HubHostListCopyCensusTests(unittest.TestCase):
             checked += 1
         self.assertEqual(66, checked)
 
+    def _launcher_pin_result(self, name: str, text: str) -> unittest.TestResult:
+        tree = self._census_tree({f"tools/profiling/{name}": text})
+        result = unittest.TestResult()
+        with mock.patch.object(sys.modules[__name__], "PROFILING", tree / "tools" / "profiling"), \
+                mock.patch.object(sys.modules[__name__], "GUARDED_LAUNCHERS", [name]):
+            CopiesArePinnedToTheFileTests("test_every_launcher_guard_equals_the_file").run(result)
+        return result
+
+    def test_red_r20_every_live_read_of_the_machine_name_is_the_guard_its_message_or_a_record(self):
+        # r20 (adversary A9 on b2c1413f, introduced/major): the r19 compare-line pattern wanted the operator AFTER COMPUTERNAME, so a
+        # second guard `[string]::Equals('BACHELOR', $env:COMPUTERNAME, ...)` after the pinned one passed while the launcher then
+        # refused BACHELOR. Siblings of the class: a compare split over lines, the name read inside an expandable string, and the name
+        # read by another source. A13 (minor): a character outside the BMP before the guard shifted the mask's offsets and broke the pin.
+        if PWSH is None:
+            self.skipTest("the launcher pin needs pwsh")
+        name = GUARDED_LAUNCHERS[0]
+        launcher = (PROFILING / name).read_text(encoding="utf-8")
+        guard = re.search(r"(?m)^if \(\(\[string\]::Equals\('.*\n(?:.*\n)*?\}\r?\n", launcher).group(0)
+        failing = {
+            "A9 input: Equals with the name second": "if ([string]::Equals('BACHELOR', $env:COMPUTERNAME, [StringComparison]::OrdinalIgnoreCase)) { exit 18 }\n",
+            "a compare split over two lines": "if ([string]::Equals('BACHELOR',\n    $env:COMPUTERNAME)) { exit 18 }\n",
+            "the name read inside an expandable string": "if (\"$env:COMPUTERNAME\" -eq 'BACHELOR') { exit 18 }\n",
+            "the name compared in a subexpression of a string": "Write-Host \"$($env:COMPUTERNAME -eq 'BACHELOR')\"\n",
+            "a braced env name, operator first": "if ('BACHELOR' -eq ${env:COMPUTERNAME}) { exit 18 }\n",
+            "[Environment]::MachineName": "if ([Environment]::MachineName -eq 'BACHELOR') { exit 18 }\n",
+            "GetEnvironmentVariable": "if ([Environment]::GetEnvironmentVariable('COMPUTERNAME') -eq 'BACHELOR') { exit 18 }\n",
+            "the name keyed in the whole environment": "$all = [Environment]::GetEnvironmentVariables()\nif ($all[\"ComputerName\"] -eq 'BACHELOR') { exit 18 }\n",
+            "Get-Item on the env drive": "if ((Get-Item env:COMPUTERNAME).Value -eq 'BACHELOR') { exit 18 }\n",
+            "a record that also compares": "$r = @{ host = $env:COMPUTERNAME -eq 'BACHELOR' }\n",
+        }
+        passing = {
+            "control: the real launcher": launcher,
+            "control: a bare record of the name after the guard": launcher.replace(
+                guard, guard + "$rec = @{\n    who = $env:COMPUTERNAME\n}\n", 1),
+            "A13 input: an astral comment before the guard": launcher.replace(guard, "# \U0001F600\n" + guard, 1),
+            "an astral character in a string and a comment before the guard": launcher.replace(
+                guard, "$null = 'a\U0001F600b' # \U0001F600 \U0001F600\n" + guard, 1),
+        }
+        for label, text in passing.items():
+            with self.subTest(row=label):
+                result = self._launcher_pin_result(name, text)
+                self.assertEqual([], result.failures + result.errors, f"the launcher pin failed: {label}")
+        for label, extra in failing.items():
+            with self.subTest(row=label):
+                text = launcher.replace(guard, guard + extra, 1)
+                self.assertNotEqual(launcher, text)
+                result = self._launcher_pin_result(name, text)
+                self.assertTrue(result.failures or result.errors, f"the launcher pin passed: {label}")
+        lint_pin = "test_the_lint_host_names_and_host_marker_name_every_hub_host"
+        real = LINT_PS1.read_text(encoding="utf-8")
+        line = re.search(r'^(\s*)\$hostMarker\s*=\s*"(.*)"\s*$', real, re.MULTILINE).group(0)
+        names = re.search(r"^\s*HostNames\s*=\s*@\(.*?\)\s*$", real, re.MULTILINE).group(0)
+        for label, text in {"A13 input: astral comment before $hostMarker": real.replace(line, "# \U0001F600\n" + line, 1),
+                            "astral comment before HostNames": real.replace(names, "        # \U0001F600 \U0001F600\n" + names, 1)}.items():
+            with self.subTest(row=label):
+                self.assertNotEqual(real, text)
+                result = self._run_census_test(lint_pin, lint_text=text)
+                self.assertEqual([], result.failures + result.errors, f"the lint pin failed: {label}")
+
+    def test_red_r20_the_mask_offsets_agree_with_the_text_for_generated_astral_placements(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A13 is an exactness defect in offsets): generated PowerShell texts with characters outside the
+        # BMP placed in comments, literal strings, expandable strings and code-free lines. The oracle is the construction: every live
+        # token `$v<k> = <k>` sits at the same offset in the mask as in the text, and the mask is as long as the text.
+        if PWSH is None:
+            self.skipTest("the mask needs pwsh")
+        rng = random.Random(20261207)
+        astral = ["\U0001F600", "\U00010348", "\U0001D11E"]
+        lines, live = [], []
+        for k in range(40):
+            a = rng.choice(astral) * rng.randrange(1, 3)
+            shape = rng.randrange(4)
+            lines.append([f"# {a}", f"$null = '{a}'", f"$null = \"{a}\"", f"<# {a} #>"][shape])
+            lines.append(f"$v{k} = {k}")
+            live.append(f"$v{k} = {k}")
+        text = "\n".join(lines) + "\n"
+        for mode in (1, 2):
+            with self.subTest(mode=mode):
+                mask = _ps_code_mask(text, mode)
+                self.assertEqual(len(text), len(mask))
+                for token in live:
+                    at = text.index(token + "\n")
+                    self.assertEqual(token, mask[at:at + len(token)], token)
+
+    def test_red_r20_a_pinned_header_name_occurs_only_where_the_header_uses_it(self):
+        # r20 (adversary A7 on b2c1413f, introduced/major): a raw-string example of the kHubHosts declaration was counted as THE live
+        # definition, while a macro alias named the live, shorter array. Siblings: a token-pasted name, an alias reference, and a
+        # constant whose literal is only the first of two (advisory A14: `17 + 1`, an adjacent "_OTHER").
+        header = GUARD_HEADER.read_text(encoding="utf-8")
+        decl = re.search(r"inline const char \*const kHubHosts\[\] = \{.*?\};", header).group(0)
+        rows = {
+            "A7 input: raw-string example, macro-named live array": header.replace(
+                decl, 'inline const char *const staleExample = R"pin(kHubHosts[] = { "VIRTUAL-TEN", "PC-MINI3" })pin";\n'
+                      '#define HUB_LIST_NAME kHubHosts\ninline const char *const HUB_LIST_NAME[] = { "VIRTUAL-TEN" };', 1),
+            "token-pasted name, raw-string example": header.replace(
+                decl, 'inline const char *const staleExample = R"(kHubHosts[] = { "VIRTUAL-TEN", "PC-MINI3" })";\n'
+                      '#define HUB_CAT(a, b) a##b\ninline const char *const HUB_CAT(kHub, Hosts)[] = { "VIRTUAL-TEN" };', 1),
+            "declaration in a plain string, live array named through an alias": header.replace(
+                decl, 'inline const char *const note = "kHubHosts[] = { \\"VIRTUAL-TEN\\", \\"PC-MINI3\\" }";\n'
+                      'inline const char *const kOnlyHosts[] = { "VIRTUAL-TEN" };\nusing kHubHostsAlias = int;', 1),
+            "an alias reference beside the declaration": header.replace(
+                decl, decl + "\ninline const char *const *const kAlias = kHubHosts;", 1),
+            "A14 input: exit code 17 + 1": header.replace("kRefusalExitCode = 17;", "kRefusalExitCode = 17 + 1;", 1),
+            "A14 input: adjacent literal after the token": header.replace(
+                '"HUB_VM_LOCAL_PLAYBACK_REFUSED";', '"HUB_VM_LOCAL_PLAYBACK_REFUSED" "_OTHER";', 1),
+            "A14 input: adjacent literal after the override value": header.replace(
+                '"CI_FIXTURE_ONLY";', '"CI_FIXTURE_ONLY" "_OTHER";', 1),
+        }
+        pin = CopiesArePinnedToTheFileTests("test_cpp_header_constants_equal_the_file")
+        for label, text in {"control: the real header": header, **rows}.items():
+            with self.subTest(row=label):
+                path = self._census_tree({"HubHostPlaybackGuard.h": text}) / "HubHostPlaybackGuard.h"
+                result = unittest.TestResult()
+                with mock.patch.object(sys.modules[__name__], "GUARD_HEADER", path):
+                    pin.run(result)
+                if label.startswith("control"):
+                    self.assertEqual([], result.failures + result.errors, "the real header must pass")
+                else:
+                    self.assertNotEqual(header, text)
+                    self.assertTrue(result.failures or result.errors, f"the header pin passed: {label}")
+
+    def test_red_r20_a_heredoc_word_is_any_shell_word(self):
+        # r20 (adversary A5 on b2c1413f, introduced/major): an unquoted heredoc word had to start with a letter and a quoted one could
+        # not be empty, so `<<123` and `<<''` opened nothing and their `#` body lines were dropped as comments. Rows: the adversary
+        # inputs, mixed quoting, the dash form with an empty word, and the controls (an arithmetic shift and text after the body).
+        rows = [
+            ("A5 input: digit word", "tools/a.sh", "value=$(cat <<123\n# VIRTUAL-TEN\n123\n)\n", {"VIRTUAL-TEN"}),
+            ("A5 input: empty quoted word", "tools/b.sh", "value=$(cat <<''\n# PC-MINI3\n\n)\n", {"PC-MINI3"}),
+            ("mixed quoting", "tools/c.sh", "cat <<E\"O\"F\n# PC-MINI3\nEOF\n# VIRTUAL-TEN\n", {"PC-MINI3"}),
+            ("dash form, empty double-quoted word", "tools/d.sh", "cat <<-\"\"\n\t# PC-MINI3\n\t\n# VIRTUAL-TEN\n", {"PC-MINI3"}),
+            ("punctuated word", "tools/e.sh", "cat <<a+b@1\n# VIRTUAL-TEN\na+b@1\n# PC-MINI3\n", {"VIRTUAL-TEN"}),
+            ("control: arithmetic shift", "tools/f.sh", "x=$((1 << 2))\n# VIRTUAL-TEN\n", set()),
+            ("control: shift in a (( )) command", "tools/g.sh", "(( y = 1 << 3 ))\n# PC-MINI3\n", set()),
+        ]
+        for label, rel, body, want in rows:
+            with self.subTest(row=label):
+                self.assertEqual({rel: want} if want else {}, self._mentions_of(rel, body))
+
+    def test_red_r20_the_census_agrees_with_the_heredoc_word_grammar_on_generated_words(self):
+        # FIX-ROUND-CLASS-SWEEP item 4 (A5 is a lexing defect): generated heredoc words -- digits, letters and punctuation, empty when
+        # quoted -- in every quoting form (plain, single, double, backslash, two pieces quoted differently), the dash form with tab
+        # indents. The oracle is the construction: the hosts written in the body are read, the host in the comment after the
+        # delimiter line is not.
+        hosts = [h.upper() for h in _config()["hubHosts"]]
+        rng = random.Random(202612070)
+        files, want = {}, {}
+        for k in range(60):
+            word = "".join(rng.choice("abcXYZ0123456789_.+@%") for _ in range(rng.randrange(0 if k % 4 else 1, 6)))
+            if not word:
+                opener = rng.choice(["''", '""'])
+            else:
+                cut = rng.randrange(len(word) + 1)
+                opener = rng.choice([word, "'" + word + "'", '"' + word + '"',
+                                     "\\" + word, word[:cut] + "'" + word[cut:] + "'", '"' + word[:cut] + '"' + word[cut:]])
+            dash = rng.random() < 0.4
+            indent = "\t" if dash else ""
+            inside, after = rng.choice(hosts), rng.choice(hosts)
+            rel = f"tools/w{k}.sh"
+            files[rel] = (rng.choice(["cat ", "v=$(cat "]) + "<<" + ("-" if dash else "") + rng.choice(["", " "]) + opener + "\n"
+                          + indent + "# " + inside + "\n" + indent + word + "\n# " + after + "\n")
+            want[rel] = {inside}
+        root = self._census_tree(files)
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            got = _hub_host_code_mentions()
+        self.assertEqual({rel: w for rel, w in want.items()}, got)
+
+    def test_red_r20_a_binary_flagged_census_source_omitted_from_the_walk_fails_the_coverage_check(self):
+        # r20 (adversary A10 on b2c1413f, introduced/major): git flags a BOM-marked UTF-16 source i/-text, and the coverage check
+        # dropped every i/-text record before asking whether the walk listed it, so a sparse (omitted) UTF-16 copy of the list escaped.
+        name = "test_every_tracked_text_suffix_under_the_census_roots_is_read_or_excluded_with_a_reason"
+        root = self._census_tree({"tools/present.ps1": "$n = 1\n"})
+        listing = (b"i/-text w/ attr/                 \ttools/sparse-old-hosts.ps1\0"
+                   b"i/lf    w/lf   attr/                 \ttools/present.ps1\0")
+        real_run = subprocess.run
+
+        def fake_run(args, *a, **kw):
+            if list(args[:1]) == ["git"] and "ls-files" in args:
+                return subprocess.CompletedProcess(args, 0, listing, b"")
+            return real_run(args, *a, **kw)
+
+        for label, walked, fails in (("A10 input: the BOM source is omitted", ["tools/present.ps1"], True),
+                                     ("control: both are walked", ["tools/present.ps1", "tools/sparse-old-hosts.ps1"], False)):
+            with self.subTest(row=label):
+                result = unittest.TestResult()
+                with mock.patch.object(sys.modules[__name__], "ROOT", root), mock.patch.object(subprocess, "run", fake_run), \
+                        mock.patch.object(sys.modules[__name__], "_hub_host_census_files",
+                                          lambda: [(root / rel, rel) for rel in walked]):
+                    HubHostListCopyCensusTests(name).run(result)
+                failed = "".join(tb for _, tb in result.failures + result.errors)
+                if fails:
+                    self.assertIn("sparse-old-hosts.ps1", failed, label)
+                else:
+                    self.assertEqual("", failed, label)
+
     def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
         # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
         header = GUARD_HEADER.read_text(encoding="utf-8")
@@ -4383,6 +4643,27 @@ class HubHostListCopyCensusTests(unittest.TestCase):
             self.assertIn(f'refuses(QStringLiteral("{spelling}"), noOverride())', cpp, spelling)
 
 
+# r20 (adversary A7 on b2c1413f): a C++ string, raw string or character literal, read left to right (a raw string first, so its
+# quotes and parentheses are text).
+_C_LITERAL = re.compile(r"(?<!\w)(?:u8|[uUL])?R\"([^ ()\\\t\n]{0,16})\(.*?\)\1\"|(?<!\w)(?:u8|[uUL])?\"(?:[^\"\\\n]|\\.)*\""
+                        r"|(?<!\w)(?:u8|[uUL])?'(?:[^'\\\n]|\\.)*'", re.DOTALL)
+# How often each pinned name occurs in the guard header's live code: kHubHosts in its definition and the isHubHost loop, the
+# refusal token in its definition and refusalMessage(), the override value in its definition and overrideActive(), the rest once.
+_GUARD_HEADER_NAME_OCCURRENCES = {"kHubHosts": 2, "kRefusalToken": 2, "kOverrideEnv": 1, "kOverrideValue": 2, "kRefusalExitCode": 1}
+
+
+def _c_string_mask(code: str) -> str:
+    """CODE (C++ code text, comments already removed) with the contents of every literal blank: offsets and line breaks kept, the
+    quotes and prefix kept, so a pin matched here is read back from CODE at the same offset."""
+
+    def blank(m: re.Match) -> str:
+        s = m.group(0)
+        q = min(k for k in (s.find('"'), s.find("'")) if k >= 0)
+        return s[:q + 1] + "".join(c if c == "\n" else " " for c in s[q + 1:-1]) + s[-1]
+
+    return _C_LITERAL.sub(blank, code)
+
+
 class CopiesArePinnedToTheFileTests(unittest.TestCase):
     """The app and the launchers cannot read the JSON at run time, so each carries a copy; a copy that drifts fails here."""
 
@@ -4392,19 +4673,40 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
         # one live definition of any spelling: the census marker for kHubHosts (any size, `=` optional, so `kHubHosts[1] = {...}`
         # beside the original kept in `namespace sample` is two), and `NAME =`, `NAME{` or `NAME(` for each constant.
         text = "\n".join(_c_line_scan(ln, start)[2] for ln, start in _c_logical_lines(GUARD_HEADER.read_text(encoding="utf-8")))
-        declared = [m.group(0) for m in HUB_HOST_LIST_COPY_MARKERS[2].finditer(text)]
+        # r20 (adversary A7 on b2c1413f): the code text keeps string contents, so a raw-string example of the declaration was counted
+        # as THE definition while a macro-named array (`#define HUB_LIST_NAME kHubHosts`) was the live one. Every pin now finds its
+        # match in the header's CODE MASK (string and character contents blank, offsets kept) and reads the value back from the code
+        # text at the same offset; the header defines no macro but its include guard; and each pinned name occurs in the mask exactly
+        # as often as the shipped header uses it (an alias, a reference or a second definition adds an occurrence).
+        mask = _c_string_mask(text)
+        defines = re.findall(r"(?m)^[ \t]*#[ \t]*define\b.*$", mask)
+        self.assertEqual(["#define HUBHOSTPLAYBACKGUARD_H"], [d.strip() for d in defines], "the header defines a macro")
+        self.assertNotIn("##", mask, "the header pastes tokens")
+        for const, uses in _GUARD_HEADER_NAME_OCCURRENCES.items():
+            found = len(re.findall(r"\b" + const + r"\b", mask))
+            self.assertEqual(uses, found, f"{const} occurs {found} time(s) in the header's live code, not {uses}")
+        declared = [m.group(0) for m in HUB_HOST_LIST_COPY_MARKERS[2].finditer(mask)]
         self.assertEqual(1, len(declared), f"kHubHosts has {len(declared)} live definitions in the header: {declared}")
         for const in ("kRefusalToken", "kOverrideEnv", "kOverrideValue", "kRefusalExitCode"):
-            defs = re.findall(r"\b" + const + r"\b\s*(?:\[[^\]]*\]\s*)?(?:=(?!=)|[{(])", text)
+            defs = re.findall(r"\b" + const + r"\b\s*(?:\[[^\]]*\]\s*)?(?:=(?!=)|[{(])", mask)
             self.assertEqual(1, len(defs), f"{const} has {len(defs)} live definitions in the header")
-        hosts_block = _only_match(r"kHubHosts\[\]\s*=\s*\{(.*?)\}", text, re.DOTALL, "kHubHosts[] in the header")  # r13 A5 sibling
+
+        def live(pattern: str, what: str) -> re.Match:
+            at = _only_match(pattern, mask, re.DOTALL, what).start()
+            return re.compile(pattern, re.DOTALL).match(text, at)
+
+        hosts_block = live(r"kHubHosts\[\]\s*=\s*\{(.*?)\}", "kHubHosts[] in the header")  # r13 A5 sibling
         # r11 (adversary pass 23 advisory A2 sibling): every member is a string literal, so none hides from the extraction below.
         self.assertRegex(hosts_block.group(1), r'\A\s*"[^"]+"(?:\s*,\s*"[^"]+")*\s*,?\s*\Z', "kHubHosts[] holds a non-literal member")
         self.assertEqual(cfg["hubHosts"], re.findall(r'"([^"]+)"', hosts_block.group(1)))
+        # r20 (adversary advisory A14 on b2c1413f): the WHOLE initializer is one literal up to the `;`, so `17 + 1` or an adjacent
+        # `"_OTHER"` literal fails here.
         for const, key in (("kRefusalToken", "refusalToken"), ("kOverrideEnv", "ciFixtureOverrideEnv"), ("kOverrideValue", "ciFixtureOverrideValue")):
-            found = _only_match(const + r'\s*=\s*"([^"]+)"', text, 0, const)
+            found = live(const + r'\s*=\s*"([^"]+)"\s*;', const)
+            self.assertIsNotNone(found, const)
             self.assertEqual(cfg[key], found.group(1), const)
-        code = _only_match(r"kRefusalExitCode\s*=\s*(\d+)", text, 0, "kRefusalExitCode")
+        code = live(r"kRefusalExitCode\s*=\s*(\d+)\s*;", "kRefusalExitCode")
+        self.assertIsNotNone(code, "kRefusalExitCode")
         self.assertEqual(cfg["refusalExitCode"], int(code.group(1)))
 
     def test_every_launcher_guard_equals_the_file(self):
