@@ -71,11 +71,11 @@ does not take part in repeat clustering.
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import subprocess
 import sys
-import time
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
@@ -94,8 +94,8 @@ COLUMNS = ["Defect", "Source", "Claim", "Regression test", "Regression evidence"
 
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_RECORD_FILES = 2000
-GIT_TIMEOUT_S = 30  # one budget for the whole git scan, shared by its attempts
-_monotonic = time.monotonic  # a seam: tests drive the budget with a fake clock, never real sleeps
+GIT_TIMEOUT_S = 30
+GIT_PREFILTER_SLACK_S = 3 * 86400
 
 
 def _read_capped(path, cap=MAX_FILE_BYTES):
@@ -468,47 +468,26 @@ def _in_window(utc, lo, hi):
 
 def _git_reverts(repo, lo, hi, notes):
     found = []
-    # The git-side date is only a coarse prefilter (a day of slack); the exact lo <= when <= hi test below is the
-    # real filter. Three traps, each measured: (1) a bare date resolves at the child's LOCAL wall-clock time of day,
-    # so a replay on a host west of UTC could open the window after `lo`: pass an integer epoch; (2) git reads a bare
-    # integer as an epoch only from 100000000 (1973-03-03) and mangles one from 2**31 on (Windows git): outside that
-    # range pass no date; (3) --since stops the walk at the first commit older than the cutoff, so a commit with an
-    # earlier date than its parent hides the parent: --since-as-filter filters without stopping the walk.
-    # The filtered walk visits every commit, which can outlast the budget on slow storage; it then (or on a git
-    # older than 2.37, exit 129) falls back to the pruning --since, which the old scan used, and says so. All
-    # attempts share ONE GIT_TIMEOUT_S budget, and only those two cases retry (a git failure such as 128 does not).
-    coarse = int(lo - 86400)
-    if 100000000 <= coarse < 2 ** 31 - 1:
-        attempts = [("--since-as-filter=%d" % coarse, GIT_TIMEOUT_S * 2.0 / 3.0), ("--since=%d" % coarse, GIT_TIMEOUT_S)]
-    else:
-        attempts = [(None, GIT_TIMEOUT_S)]
-    started = _monotonic()
-    proc = None
-    for index, (date_arg, cap) in enumerate(attempts):
-        last = index == len(attempts) - 1
-        timeout = min(cap, GIT_TIMEOUT_S - (_monotonic() - started))
-        cmd = ["git", "-C", repo, "log", "--merges"] + ([date_arg] if date_arg else []) + ["--format=%H%x1f%ct%x1f%s%x1f%b%x1e"]
-        try:
-            if timeout <= 0:
-                raise subprocess.TimeoutExpired(cmd, 0)
-            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                  timeout=timeout, creationflags=_NO_WINDOW)
-        except subprocess.TimeoutExpired as exc:
-            if last:
-                notes.append("ESCAPE unreadable git %s" % type(exc).__name__)
-                return found
-            notes.append("ESCAPE git filtered walk timed out; counted with the pruning --since "
-                         "(a commit dated before its parent can hide a revert)")
-            continue
-        except (OSError, subprocess.SubprocessError) as exc:
-            notes.append("ESCAPE unreadable git %s" % type(exc).__name__)
-            return found
-        if proc.returncode == 0:
-            break
-        if proc.returncode == 129 and not last:
-            notes.append("ESCAPE git lacks --since-as-filter; counted with the pruning --since "
-                         "(a commit dated before its parent can hide a revert)")
-            continue
+    # The git-side date is only a coarse prefilter; the exact lo <= when <= hi test below is the real filter.
+    # Two traps, each measured: (1) a bare date resolves at the child's LOCAL wall-clock time of day (up to 24 h
+    # after the UTC midnight, or 14 h before it east of UTC), so a replay on a host west of UTC could open the
+    # window after `lo`: pass an integer epoch; (2) git reads a bare integer as an epoch only from 100000000
+    # (1973-03-03) and mangles one from 2**31 on (Windows git): outside that range pass no date at all.
+    # The cutoff is GIT_PREFILTER_SLACK_S before lo, which is never later than the bare date the old scan passed
+    # (a commit dated between the two would otherwise stop the walk before a revert the old scan reached).
+    # ONE call with the whole GIT_TIMEOUT_S: no flag a git might not know, no retry, no split budget. Residual
+    # (the old scan's too): --since stops the walk at the first commit older than the cutoff, so a commit dated
+    # more than the slack before its parent hides the parent.
+    coarse = math.floor(lo - GIT_PREFILTER_SLACK_S)
+    date_arg = ["--since=%d" % coarse] if 100000000 <= coarse < 2 ** 31 - 1 else []
+    cmd = ["git", "-C", repo, "log", "--merges"] + date_arg + ["--format=%H%x1f%ct%x1f%s%x1f%b%x1e"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=GIT_TIMEOUT_S, creationflags=_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError) as exc:
+        notes.append("ESCAPE unreadable git %s" % type(exc).__name__)
+        return found
+    if proc.returncode != 0:
         notes.append("ESCAPE unreadable git exit=%d" % proc.returncode)
         return found
     for chunk in proc.stdout.split("\x1e"):
