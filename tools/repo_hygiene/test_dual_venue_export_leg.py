@@ -6936,8 +6936,12 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertEqual(len(rows), 2 * 4 * 51 * 2, f"every sweep point ran: {len(rows)}")
         late = [r for r in rows if r[4] and 5000.0 - (r[2] + r[3]) < r[0] * 1000.0]
         self.assertEqual(late, [], "a CIM query was dispatched with less than its own timeout left (sec, path, e, d, queries)")
-        wrong = [r for r in rows if (r[4] == 1) != (5000.0 - r[2] >= r[0] * 1000.0 + self.DISPATCH_MARGIN_MS)]
-        self.assertEqual(wrong, [], "a query is dispatched iff the sample leaves its timeout plus the 100 ms dispatch margin (sec, path, e, d, queries)")
+        # r16 (adversary pass 23 A2 on 55559aa9): on the tree path the baseline copy reads the same dispatch guard once per key BEFORE the dispatch, so with this one-key baseline the
+        # copy's read is the first (e) and the dispatch's own guard is the second (e + d): the query is dispatched iff THAT sample leaves the timeout plus the margin (the listing is unchanged)
+        def sample(r: list) -> float:
+            return r[2] + (r[3] if r[1] == "tree" else 0.0)
+        wrong = [r for r in rows if (r[4] == 1) != (5000.0 - sample(r) >= r[0] * 1000.0 + self.DISPATCH_MARGIN_MS)]
+        self.assertEqual(wrong, [], "a query is dispatched iff the dispatch guard's own sample leaves its timeout plus the 100 ms dispatch margin (sec, path, e, d, queries)")
 
     def test_r13_pass19_a3_a_blank_or_missing_clock_read_spends_the_venue_job_wait(self) -> None:
         """r13 (adversary pass 19 advisory A3 on 8322b174, introduced, minor; siblings VenueChain.psm1 :2730 :2732 :2734 :2616): Wait-VenueBoundedJobEmpty cast every clock read with
