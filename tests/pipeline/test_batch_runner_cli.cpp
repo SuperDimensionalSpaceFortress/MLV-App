@@ -22,6 +22,7 @@
 #include <QJsonObject>
 #include <QList>
 #include <QLockFile>
+#include <QProcess>
 #include <QStringList>
 #include <QTemporaryDir>
 
@@ -1686,6 +1687,53 @@ TEST(BatchRunnerCli, R15B3_AnAttemptNeverWritesBesideAnotherLiveAttempt)
     ASSERT_TRUE(folderHasOneWhite(folder, "R15B3 free", &white));
     ASSERT_TRUE(white != firstWhite);
     ASSERT_TRUE(!QFileInfo::exists(QDir(out).filePath(QStringLiteral("levels.rawlevels.lock"))));
+}
+
+/* r16 (adversary dcdaa39e A5): one clip folder, one lock, whatever path reaches it. <outB>/levels is a junction to
+ * <real>/levels; an export to <real> holds <real>/levels.rawlevels.lock (here this test process). On dcdaa39e an export
+ * to <outB> took its own <outB>/levels.rawlevels.lock and rewrote the shared folder at 5000 under the holder's feet. */
+TEST(BatchRunnerCli, R16A5_AJunctionedClipFolderSharesTheLockOfItsTarget)
+{
+#ifdef _WIN32
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString real = QDir(dir.path()).filePath(QStringLiteral("real"));
+    const QString outB = QDir(dir.path()).filePath(QStringLiteral("outB"));
+    const QString folder = QDir(real).filePath(QStringLiteral("levels"));
+    const QString junction = QDir(outB).filePath(QStringLiteral("levels"));
+    const QString first = QDir(dir.path()).filePath(QStringLiteral("first.marxml"));
+    const QString second = QDir(dir.path()).filePath(QStringLiteral("second.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(first, 6000));
+    ASSERT_TRUE(writeLevelsReceipt(second, 5000));
+    ASSERT_EQ(0, runLevelsAttempt(clip, real, first, QDir(dir.path()).filePath(QStringLiteral("first.log"))));
+    long long firstWhite = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder, "R16A5 first", &firstWhite));
+    ASSERT_TRUE(QDir().mkpath(outB));
+    QProcess mklink;
+    mklink.start(QStringLiteral("cmd.exe"), QStringList() << QStringLiteral("/c") << QStringLiteral("mklink")
+                 << QStringLiteral("/J") << QDir::toNativeSeparators(junction) << QDir::toNativeSeparators(folder));
+    ASSERT_TRUE(mklink.waitForFinished(30000));
+    ASSERT_EQ(0, mklink.exitCode());
+    ASSERT_TRUE(QFileInfo::exists(QDir(junction).filePath(QStringLiteral("levels.rawlevels"))));
+    const QString busyLog = QDir(dir.path()).filePath(QStringLiteral("busy.log"));
+    int busyExit = 0;
+    {
+        QLockFile held(QDir(real).filePath(QStringLiteral("levels.rawlevels.lock")));
+        held.setStaleLockTime(0);
+        ASSERT_TRUE(held.tryLock(0));
+        busyExit = runLevelsAttemptWith(clip, outB, second, busyLog, false, 3);
+    }
+    long long white = -1;
+    const bool oneWhite = folderHasOneWhite(folder, "R16A5 busy", &white);
+    std::printf("[raw-levels] R16A5 junction busy exit=%d white=%lld first=%lld\n", busyExit, white, firstWhite);
+    QDir().rmdir(junction); // the link only; the target folder stays
+    ASSERT_TRUE(busyExit != 0);
+    ASSERT_TRUE(readText(busyLog).contains(QStringLiteral("output folder busy")));
+    ASSERT_TRUE(oneWhite);
+    ASSERT_EQ(firstWhite, white);
+#endif
 }
 
 /* adversary e542ecc0 A4: QCommandLineParser takes "-o=<path>", "-o<path>" and "-i=<path>" as --output / --input, so

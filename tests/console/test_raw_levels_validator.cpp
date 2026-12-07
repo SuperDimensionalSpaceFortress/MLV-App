@@ -2211,3 +2211,193 @@ TEST(RawLevelsValidator, R15B2_TheLevelsRecordNamesEveryInputOfThePublishedLevel
     ASSERT_EQ( 1u, batch_resume::resumeCutInForLevels( 2, 1,
         batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceUser, true, 1, 5, std::string() ), base ) );
 }
+
+// ---- r16: adversary pass dcdaa39e (r15b) A1-A6, one RED row per finding fed its own input -----------------------------
+
+// r16 A1: a pasted claim that a complete measurement contradicted stays corrected when it comes back. A pasted 2048/16200
+// on a 2048/16200 clip whose data clips at 6000 is corrected to the edge; the same receipt then came back with the same
+// pasted 16200 (a second job entry carrying the same pasted receipt) and was kept with zero reads (kept_pasted), because
+// the judgement had recorded the claim it rejected as judged.
+TEST(RawLevelsValidator, R16A1_AContradictedPastedClaimIsNeverKeptOnReuse)
+{
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2048, 16200 );
+    ReceiptSettings r;
+    r.setRawLevelsSource( rawlevels::SourcePasted );
+    r.setRawBlack( 20480 );
+    r.setRawWhite( 16200 );
+    const rawlevels::Resolution first = resolve( &r, clip, h );
+    ASSERT_TRUE( first.action == QStringLiteral( "pasted_corrected" ) );
+    ASSERT_TRUE( r.rawWhite() >= 5990 && r.rawWhite() <= 6000 );
+    ASSERT_EQ( rawlevels::kValidatorVersion, r.rawLevelsValidatorVersion() );
+    // the stamp stays; the receipt comes back with the same pasted claim
+    r.setRawLevelsSource( rawlevels::SourcePasted );
+    r.setRawWhite( 16200 );
+    h.calls = 0;
+    const rawlevels::Resolution again = resolve( &r, clip, h );
+    std::printf( "[R16A1] contradicted claim again: calls=%d %s\n", h.calls,
+                 rawlevels::formatRawLevelsFields( again ).toLatin1().constData() );
+    ASSERT_TRUE( again.action != QStringLiteral( "kept_pasted" ) );
+    ASSERT_TRUE( r.rawWhite() >= 5990 && r.rawWhite() <= 6000 );
+    // control: the pair that judgement left standing, pasted, is kept with zero reads
+    r.setRawLevelsSource( rawlevels::SourcePasted );
+    h.calls = 0;
+    const rawlevels::Resolution kept = resolve( &r, clip, h );
+    ASSERT_EQ( 0, h.calls );
+    ASSERT_TRUE( kept.action == QStringLiteral( "kept_pasted" ) );
+}
+
+// r16 A2: a stamp authorizes only what its verdict judged. A pasted 2048/6010 on a 2048/16200 clip whose data clips at
+// 6000 is judged AGAINST THE CLAIM (b=agrees w=agrees: the data supports 6010), but the stamp records the real header
+// 16200, so an Auto replay receipt with the header pair read "agrees" as "the data supports the header 16200" and reused
+// it with zero reads. Sibling (the User path and its badge): the same stamp kept a hand-set pair unmeasured and badged
+// "data suggests 2048/16200".
+TEST(RawLevelsValidator, R16A2_AStampJudgedForAPastedPairNeverVouchesForTheHeader)
+{
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2048, 16200 );
+    {
+        ReceiptSettings r;
+        r.setRawLevelsSource( rawlevels::SourcePasted );
+        r.setRawBlack( 20480 );
+        r.setRawWhite( 6010 );
+        resolve( &r, clip, h );
+        ASSERT_EQ( 6010, r.rawWhite() ); // the data supports the claim: kept
+        ASSERT_EQ( rawlevels::kValidatorVersion, r.rawLevelsValidatorVersion() );
+        r.setRawLevelsSource( rawlevels::SourceAuto );
+        r.setRawWhite( 16200 );
+        h.calls = 0;
+        const rawlevels::Resolution replay = resolve( &r, clip, h );
+        std::printf( "[R16A2] auto replay: calls=%d %s\n", h.calls,
+                     rawlevels::formatRawLevelsFields( replay ).toLatin1().constData() );
+        ASSERT_TRUE( h.calls > 0 );
+        ASSERT_TRUE( replay.action == QStringLiteral( "remeasured" ) );
+        ASSERT_TRUE( r.rawWhite() >= 5990 && r.rawWhite() <= 6000 );
+    }
+    {
+        ReceiptSettings u;
+        u.setRawLevelsSource( rawlevels::SourcePasted );
+        u.setRawBlack( 20480 );
+        u.setRawWhite( 6010 );
+        resolve( &u, clip, h );
+        ASSERT_EQ( 6010, u.rawWhite() );
+        u.setRawLevelsSource( rawlevels::SourceUser );
+        u.setRawWhite( 7000 );
+        h.calls = 0;
+        const rawlevels::Resolution user = resolve( &u, clip, h );
+        const QString badge = rawlevels::tooltipText( &u );
+        std::printf( "[R16A2] user: calls=%d action=%s badge=\"%s\"\n", h.calls, user.action.toLatin1().constData(),
+                     badge.toLatin1().constData() );
+        ASSERT_TRUE( h.calls > 0 );
+        ASSERT_TRUE( badge.startsWith( QStringLiteral( "hand-set; data suggests 2048/" ) ) );
+        ASSERT_FALSE( badge.contains( QStringLiteral( "16200" ) ) );
+        ASSERT_EQ( 7000, u.rawWhite() );
+    }
+}
+
+// r16 A3: the clip key binds every input of the measurement, and the camera model picks the canonical black (1792 for
+// 0x80000218, 2048 for 0x80000285). Measured as a 5D3, then only IDNT.cameraModel changed: the stamp was reused (0 reads)
+// and kept black 2048. Oracle: a fresh receipt resolved on the changed clip.
+TEST(RawLevelsValidator, R16A3_TheClipKeyCoversTheCameraModel)
+{
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    ReceiptSettings r;
+    resolve( &r, clip, h );
+    ASSERT_EQ( rawlevels::SourceAuto, r.rawLevelsSource() );
+    ASSERT_EQ( 20480, r.rawBlack() );
+    h.calls = 0;
+    resolve( &r, clip, h );
+    ASSERT_EQ( 0, h.calls ); // control: nothing changed, stamp reused
+    const QString before = rawlevels::clipKey( &clip.video );
+    clip.video.IDNT.cameraModel = 0x80000218;
+    const QString after = rawlevels::clipKey( &clip.video );
+    h.calls = 0;
+    const rawlevels::Resolution res = resolve( &r, clip, h );
+    std::printf( "[R16A3] key changed=%d calls=%d %s\n", after != before ? 1 : 0, h.calls,
+                 rawlevels::formatRawLevelsFields( res ).toLatin1().constData() );
+    ASSERT_TRUE( after != before );
+    ASSERT_TRUE( h.calls > 0 );
+    ReceiptSettings fresh;
+    resolve( &fresh, clip, h );
+    ASSERT_EQ( fresh.rawBlack(), r.rawBlack() );
+    ASSERT_EQ( fresh.rawWhite(), r.rawWhite() );
+    ASSERT_EQ( fresh.rawLevelsSource(), r.rawLevelsSource() );
+}
+
+// r16 A4: an incomplete measurement leaves the header pair unowned. A read failure on one of the five sampled frames
+// still decided 2048/6000 from the other four; the stamp was version 0 (incomplete) but the receipt turned source Auto,
+// so levelsOwnership owned both levels and headless Look Assist skipped them. Sibling: the forced (Auto-fix) path.
+TEST(RawLevelsValidator, R16A4_AnIncompleteMeasurementOwnsNoLevel)
+{
+    Harness h;
+    h.scene = fieldScene();
+    h.unreadable = { 1 };
+    Clip clip( 2174, 16200 );
+    ReceiptSettings r;
+    const rawlevels::Resolution res = resolve( &r, clip, h );
+    rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( &r );
+    std::printf( "[R16A4] partial read: source=%d owned=%d/%d %s\n", r.rawLevelsSource(), owned.black ? 1 : 0,
+                 owned.white ? 1 : 0, rawlevels::formatRawLevelsFields( res ).toLatin1().constData() );
+    ASSERT_TRUE( res.measured );
+    ASSERT_EQ( 0, r.rawLevelsValidatorVersion() );
+    ASSERT_TRUE( r.rawLevelsSource() != rawlevels::SourceAuto );
+    ASSERT_FALSE( owned.black );
+    ASSERT_FALSE( owned.white );
+    ASSERT_TRUE( r.rawBlack() == -1 || r.rawBlack() == 21740 );
+    ASSERT_TRUE( r.rawWhite() == -1 || r.rawWhite() == 16200 );
+    // the next complete open measures and takes the levels
+    h.unreadable.clear();
+    h.calls = 0;
+    resolve( &r, clip, h );
+    ASSERT_TRUE( h.calls > 0 );
+    ASSERT_EQ( rawlevels::SourceAuto, r.rawLevelsSource() );
+    ASSERT_EQ( 20480, r.rawBlack() );
+    ASSERT_TRUE( rawlevels::levelsOwnership( &r ).black && rawlevels::levelsOwnership( &r ).white );
+    // sibling: a forced Auto-fix over a hand-set pair, with the same partial read
+    Harness f;
+    f.scene = fieldScene();
+    f.unreadable = { 1 };
+    ReceiptSettings user;
+    user.setRawLevelsSource( rawlevels::SourceUser );
+    user.setRawBlack( 20480 );
+    user.setRawWhite( 7000 );
+    resolve( &user, clip, f, true, true );
+    owned = rawlevels::levelsOwnership( &user );
+    std::printf( "[R16A4] forced partial: source=%d owned=%d/%d\n", user.rawLevelsSource(), owned.black ? 1 : 0,
+                 owned.white ? 1 : 0 );
+    ASSERT_TRUE( user.rawLevelsSource() != rawlevels::SourceAuto );
+    ASSERT_FALSE( owned.black );
+    ASSERT_FALSE( owned.white );
+}
+
+// r16 A5: only a clip folder lock this attempt actually holds admits it as the folder's writer. The export ignored every
+// lock failure except LockFailedError, so with a lock refused for PermissionError (an output root that denies file
+// creation but lets the existing clip folder be written) two attempts wrote one folder. Every QLockFile::LockError value
+// (0 NoError, 1 LockFailedError, 2 PermissionError, 3 UnknownError) with the lock not taken refuses.
+TEST(RawLevelsValidator, R16A5_OnlyATakenClipFolderLockAdmitsAWriter)
+{
+    for( int error = 0; error <= 3; ++error )
+    {
+        std::printf( "[R16A5] locked=0 error=%d admits=%d\n", error, batch_resume::clipFolderLockAdmits( false, error ) ? 1 : 0 );
+        ASSERT_FALSE( batch_resume::clipFolderLockAdmits( false, error ) );
+    }
+    ASSERT_TRUE( batch_resume::clipFolderLockAdmits( true, 0 ) );
+}
+
+// r16 A6: the properties digest in the levels record describes the properties of EVERY published frame. dng_fill_header
+// re-reads <Documents>/mlv-dng-params.txt for each frame, so a file changed during the export (6000 for frame 0, 5000 for
+// frame 1) left the record's digest over mixed frames, and once restored a resume reported already_complete. The record
+// stands only when the digest after the export equals the one it was published with.
+TEST(RawLevelsValidator, R16A6_ARecordStandsOnlyWhenThePropertiesFileHeldStill)
+{
+    ASSERT_TRUE( batch_resume::propertiesDigestStood( std::string(), std::string() ) ); // no file before or after
+    ASSERT_TRUE( batch_resume::propertiesDigestStood( "ab12", "ab12" ) );
+    ASSERT_FALSE( batch_resume::propertiesDigestStood( "ab12", "cd34" ) );          // changed during the export
+    ASSERT_FALSE( batch_resume::propertiesDigestStood( std::string(), "ab12" ) );   // created during the export
+    ASSERT_FALSE( batch_resume::propertiesDigestStood( "ab12", std::string() ) );   // removed during the export
+    ASSERT_FALSE( batch_resume::propertiesDigestStood( "unreadable", "unreadable" ) ); // never known
+}

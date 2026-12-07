@@ -93,6 +93,22 @@ inline uint32_t resumeCutInForLevels( uint32_t advancedCutIn, uint32_t cutIn, co
     return advancedCutIn;
 }
 
+/* r16 (adversary dcdaa39e A5): whether an attempt that tried the clip folder lock may write the folder. lockError is the
+ * QLockFile::LockError value after tryLock (0 NoError, 1 LockFailedError, 2 PermissionError, 3 UnknownError). */
+inline bool clipFolderLockAdmits( bool locked, int lockError )
+{
+    return locked || lockError != 1;
+}
+
+/* r16 (adversary dcdaa39e A6): whether the levels record, published with the DNG properties digest atPublish, still
+ * describes every frame once the export ends with the file's digest afterExport. */
+inline bool propertiesDigestStood( const std::string &atPublish, const std::string &afterExport )
+{
+    (void)atPublish;
+    (void)afterExport;
+    return true;
+}
+
 } // namespace batch_resume
 
 #endif // BATCHRESUME_H

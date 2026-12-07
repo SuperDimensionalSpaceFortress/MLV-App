@@ -2183,7 +2183,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     QDir().mkpath( outputRoot );
     QLockFile clipFolderLock( QDir( outputRoot ).filePath( baseName + QStringLiteral(".rawlevels.lock") ) );
     clipFolderLock.setStaleLockTime( 0 );
-    if( !clipFolderLock.tryLock( 0 ) && clipFolderLock.error() == QLockFile::LockFailedError )
+    const bool clipFolderLocked = clipFolderLock.tryLock( 0 );
+    if( !batch_resume::clipFolderLockAdmits( clipFolderLocked, static_cast<int>( clipFolderLock.error() ) ) )
     {
         result.success = false;
         result.errorMessage = QStringLiteral("output folder busy: another export of this clip holds %1.rawlevels.lock")
