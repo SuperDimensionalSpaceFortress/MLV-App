@@ -638,6 +638,12 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
     BLIND_OVERRIDE_OPEN = "ATTR3-PRESENTMON-BLIND-OVERRIDE-2 >>>"
     BLIND_OVERRIDE_CLOSE = "ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<"
     BLIND_OVERRIDE_REGIONS = 7
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1: the pre-load sample the job already measured rides on the PRESENTMON_UNAVAILABLE terminals. Four regions in every job (cuda and cpu),
+    # all INSERT-ONLY: the record's definition right after the gate's `exit 12` block, and its field in the spawn-failure literal, in the wait-failure literal and on the
+    # display-report terminal (DISPLAY_ASLEEP shares it). Absent from the baseline.
+    PRELOAD_RECORD_OPEN = "BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>"
+    PRELOAD_RECORD_CLOSE = "BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<"
+    PRELOAD_RECORD_REGIONS = 4
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5 (CI run 43580040634): the ONE claim-shape predicate (Get-AttrCudaBuildManifestClaimSha256). Two regions in every job: its
     # splice, and $manifestChecks reading each digest through it. The second REPLACES the baseline's member-access block (test_playback_attr_3_cuda_behaviour
     # test_every_claim_reader_calls_the_one_predicate forbids keeping it), so that exact baseline block is pinned below and taken out of the baseline, once, before the
@@ -691,7 +697,8 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
                     "pm-internal-gap": (cls.PM_INTERNAL_GAP_OPEN, cls.PM_INTERNAL_GAP_CLOSE),
                     "session-anchor": (cls.SESSION_ANCHOR_OPEN, cls.SESSION_ANCHOR_CLOSE),
                     "blind-override": (cls.BLIND_OVERRIDE_OPEN, cls.BLIND_OVERRIDE_CLOSE),
-                    "claim-shape": (cls.CLAIM_SHAPE_OPEN, cls.CLAIM_SHAPE_CLOSE)}
+                    "claim-shape": (cls.CLAIM_SHAPE_OPEN, cls.CLAIM_SHAPE_CLOSE),
+                    "preload-record": (cls.PRELOAD_RECORD_OPEN, cls.PRELOAD_RECORD_CLOSE)}
         kept: list[str] = []
         inside: str | None = None
         counts = {name: 0 for name in families}
@@ -749,6 +756,7 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
         self.assertEqual((new_counts["pm-internal-gap"], old_counts["pm-internal-gap"]), (self.PM_INTERNAL_GAP_REGIONS, 0), "the default job carries exactly the pinned number of bracketed PRESENTMON-BACHELOR-CUDA-INTERNAL-GAP-1 regions; the baseline predates them")
         self.assertEqual((new_counts["session-anchor"], old_counts["session-anchor"]), (self.SESSION_ANCHOR_REGIONS, 0), "the default job carries exactly the pinned number of bracketed SESSION-ANCHOR-1 regions; the baseline predates them")
         self.assertEqual((new_counts["blind-override"], old_counts["blind-override"]), (self.BLIND_OVERRIDE_REGIONS, 0), "the default job carries exactly the pinned number of bracketed ATTR3-PRESENTMON-BLIND-OVERRIDE-2 regions; the baseline predates them")
+        self.assertEqual((new_counts["preload-record"], old_counts["preload-record"]), (self.PRELOAD_RECORD_REGIONS, 0), "the default job carries exactly the pinned number of bracketed BACHELOR-QUIET-PRELOAD-UNKNOWN-1 regions; the baseline predates them")
         self.assertEqual(stripped, old_stripped,
                          "the DEFAULT (bachelor/cuda) emitted job changed outside the bracketed regions -- it must stay byte-identical to the pinned baseline")
 
@@ -760,6 +768,26 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
 
     def test_a_longer_play_window_is_still_byte_identical(self) -> None:
         self.assertByteIdenticalToBaseline("playseconds", ["-PlaySeconds", "30"])
+
+    def test_r4_the_preload_record_regions_sit_where_the_sample_exists_in_cuda_and_cpu_jobs(self) -> None:
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R4: the record is defined once, after the gate's refusal (`exit 12`) and before PresentMon is spawned, so every terminal that
+        # carries it runs after the sample exists, and no summary written before the gate can (fail closed). Then one field per PRESENTMON_UNAVAILABLE terminal.
+        for name, extra in (("default", []), ("cpu", ["-Backend", "cpu"])):
+            with self.subTest(job=name):
+                text = lf(self.generate(GENERATOR, f"preload-{name}.job.ps1", extra).read_text(encoding="utf-8"))
+                _kept, counts = self.strip_regions(text)
+                self.assertEqual(counts["preload-record"], self.PRELOAD_RECORD_REGIONS, name)
+                opens = [m.start() for m in re.finditer(re.escape("# " + self.PRELOAD_RECORD_OPEN), text)]
+                gate_exit = text.index("    exit 12\n}\n", text.index("if ($cpuTimeUnknown -or -not ($avgTime -le $cpuThresholdPercent)) {"))
+                spawn = text.index('Write-JobTrace "step presentmon-spawn start session=$PresentMonSessionName"')
+                self.assertTrue(gate_exit < opens[0] < spawn, f"{name}: the definition region sits after the gate's exit 12 and before the PresentMon spawn")
+                self.assertTrue(all(o > spawn for o in opens[1:]), f"{name}: every field region is on a terminal after the spawn")
+                definition = text[opens[0]:text.index("# " + self.PRELOAD_RECORD_CLOSE, opens[0])]
+                self.assertIn("$cpuQuiescenceRecord = [ordered]@{", definition)
+                self.assertIn('Write-JobTrace "step quiescence-record timeMean=$avgTime"', definition)
+                self.assertEqual(text[:gate_exit].count("cpuQuiescence"), 0, f"{name}: no summary written before the gate names cpuQuiescence")
+                self.assertEqual(text.count("cpuQuiescence=$cpuQuiescenceRecord"), 2, f"{name}: the spawn and wait-failure literals")
+                self.assertEqual(text.count("$displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord"), 1, f"{name}: the display-report terminal")
 
     def test_explicit_defaults_of_the_new_parameters_change_nothing(self) -> None:
         default = self.generate(GENERATOR, "explicit-default.job.ps1", [])
@@ -10600,6 +10628,9 @@ class LookReceiptGeneratorTests(unittest.TestCase):
                 # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5: the claim-shape predicate's regions, in every new job (cuda and cpu); the base predates them.
                 self.assertEqual((new_counts.pop("claim-shape"), old_counts.pop("claim-shape")),
                                  (GeneratorByteIdentityAndVariantTests.CLAIM_SHAPE_REGIONS, 0), name)
+                # BACHELOR-QUIET-PRELOAD-UNKNOWN-1: the pre-load record's regions, in every new job (cuda and cpu: the cpu edits leave all four terminals' text in place); the base predates them.
+                self.assertEqual((new_counts.pop("preload-record"), old_counts.pop("preload-record")),
+                                 (GeneratorByteIdentityAndVariantTests.PRELOAD_RECORD_REGIONS, 0), name)
                 self.assertEqual(new_counts, old_counts, f"{name}: the job without -LookReceiptPath carries the base generator's bracketed regions")
                 self.assertEqual(kept, old_kept, f"{name}: the job without -LookReceiptPath must be the base generator's bytes")
                 self.assertNotIn(b"LookReceipt", new)

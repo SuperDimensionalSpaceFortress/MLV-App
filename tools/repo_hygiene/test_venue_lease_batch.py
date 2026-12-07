@@ -496,7 +496,12 @@ New-Item -ItemType Directory -Force -Path $rdir | Out-Null
 $rp = Join-Path $rdir "$id.json"; Set-Content -LiteralPath $rp -Value '{}'
 $edir = Join-Path (Join-Path (Split-Path -Parent $rroot) 'evidence') $id; New-Item -ItemType Directory -Force -Path $edir | Out-Null
 $pre = Pick $env:FAKE_LEG_PRELOADS $k '5'
-if ($pre -ne 'none') { Set-Content -LiteralPath (Join-Path $edir 'summary.json') -Value ('{"cpuQuiescence":{"timeMeanPercent":' + $pre + '}}') }
+# BACHELOR-QUIET-PRELOAD-UNKNOWN-1: FAKE_LEG_SUMMARY_FILES per call ('|'-separated paths) = a whole summary.json to publish verbatim instead (a real job's summary, e.g. a
+# PRESENTMON_UNAVAILABLE one); 'none' or absent keeps FAKE_LEG_PRELOADS
+$summaryFile = @(([string]$env:FAKE_LEG_SUMMARY_FILES) -split '\|' | Where-Object { $_ })
+$summaryFile = $(if ($summaryFile.Count -gt 0) { $summaryFile[[Math]::Min($k, $summaryFile.Count - 1)] } else { 'none' })
+if ($summaryFile -ne 'none') { [IO.File]::WriteAllBytes((Join-Path $edir 'summary.json'), [IO.File]::ReadAllBytes($summaryFile)) }
+elseif ($pre -ne 'none') { Set-Content -LiteralPath (Join-Path $edir 'summary.json') -Value ('{"cpuQuiescence":{"timeMeanPercent":' + $pre + '}}') }
 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1: FAKE_LEG_HOSTLOADS per call = the smoke result.json's hostLoad: quiet (default) | cim (the 2026-11-21 a134532e shape:
 # before/after collected=false CimException, state unknown, provisional true) | missing (a result.json with no hostLoad block) | none (no result.json)
 $hlMode = Pick $env:FAKE_LEG_HOSTLOADS $k 'quiet'
@@ -1090,6 +1095,64 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         [l] = b["legs"]
         self.assertEqual((l["class"], l["counted"], l["hostLoadState"], l["hostLoadProvisional"]), ("QUIET_PRELOAD_OK", True, "quiet", False), l)
         self.assertNotIn("another-receipt", str(l["receipt"]))
+
+    # ---------------------------------------------------------------- BACHELOR-QUIET-PRELOAD-UNKNOWN-1
+    def _r1_spawn_failure_summary(self) -> dict:
+        """The summary.json the job's REAL spawn-failure terminal writes (test_playback_attr_3_cuda_behaviour R1's probe: a quiet pre-load sample, then PresentMon rc=6)."""
+        from tools.repo_hygiene.test_playback_attr_3_cuda_behaviour import PresentMonSpawnFailureTests
+        probe = PresentMonSpawnFailureTests("test_r1_a_spawn_failure_summary_carries_the_measured_preload_sample")
+        probe.tmp = Path(tempfile.mkdtemp(prefix="r1-probe-", dir=self.tmp))
+        proc, summary = probe.run_r1_spawn_failure()
+        self.assertEqual(proc.returncode, 23, proc.stdout + proc.stderr)
+        self.assertEqual(summary["result"], "PRESENTMON_UNAVAILABLE")
+        return summary
+
+    def _write_summary(self, name: str, summary: dict) -> Path:
+        p = self.case / f"{name}.summary.json"
+        p.write_text(json.dumps(summary), encoding="utf-8")
+        return p
+
+    def _read_preload_mean(self, summary_path: Path) -> str:
+        """The real Get-VenueLegPreLoadMean over a receipt laid out as Invoke-VenueLeg writes it (<root>\\<card>\\<leg>\\<venue>\\<id>.json, evidence beside the root)."""
+        rid = uuid.uuid4().hex
+        receipt = self.case / "rd" / "receipts" / "CARD-1" / "leg" / "bachelor" / f"{rid}.json"
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text("{}", encoding="utf-8")
+        ev = self.case / "rd" / "evidence" / rid
+        ev.mkdir(parents=True)
+        shutil.copyfile(summary_path, ev / "summary.json")
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                               f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking; $m = Get-VenueLegPreLoadMean -ReceiptPath '{psq(receipt)}'; "
+                               "Write-Output ('PRELOAD=' + $(if ($null -eq $m) { '<null>' } else { $m.ToString([Globalization.CultureInfo]::InvariantCulture) }))"],
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return next(l for l in proc.stdout.splitlines() if l.startswith("PRELOAD="))[len("PRELOAD="):]
+
+    def test_r6_a_presentmon_unavailable_leg_with_a_quiet_sample_is_classed_by_it_and_counted_as_a_fail(self) -> None:
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R6: the summary R1's real spawn terminal wrote, end to end. RED at the base: the summary had no cpuQuiescence, the reader
+        # returned $null, and the leg was QUIET_PRELOAD_UNKNOWN (uncounted) although its pre-load sample was quiet (12.5 %).
+        summary = self._r1_spawn_failure_summary()
+        path = self._write_summary("r1", summary)
+        self.assertEqual(self._read_preload_mean(path), "12.5")
+        r = self.run_batch(self.specs[:1], FAKE_LEG_SUMMARY_FILES=str(path), FAKE_LEG_OUTCOMES="FAIL")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        [l] = b["legs"]
+        self.assertEqual((l["status"], l["class"], l["counted"], l["outcome"], l["preLoadMean"]), ("RAN", "QUIET_PRELOAD_OK", True, "FAIL", 12.5), l)
+
+    def test_r7_a_presentmon_unavailable_summary_without_a_usable_sample_stays_unknown_and_uncounted(self) -> None:
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R7 (fail closed; green at the base and after): the same real summary with no cpuQuiescence (a terminal written before the
+        # sample existed), and with cpuQuiescence whose timeMeanPercent is null (an unreadable counter), is never classed by a sample it does not have.
+        summary = self._r1_spawn_failure_summary()
+        no_record = {k: v for k, v in summary.items() if k != "cpuQuiescence"}
+        null_mean = dict(summary, cpuQuiescence=dict(summary.get("cpuQuiescence") or {}, timeMeanPercent=None, timeUnknown=True, **{"pass": False}))
+        p1, p2 = self._write_summary("nokey", no_record), self._write_summary("nullmean", null_mean)
+        self.assertEqual((self._read_preload_mean(p1), self._read_preload_mean(p2)), ("<null>", "<null>"))
+        r = self.run_batch(self.specs[:2], FAKE_LEG_SUMMARY_FILES=f"{p1}|{p2}", FAKE_LEG_OUTCOMES="FAIL")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        got = [(l["status"], l["class"], l["counted"]) for l in b["legs"]]
+        self.assertEqual(got, [("RAN", "QUIET_PRELOAD_UNKNOWN", False), ("RAN", "QUIET_PRELOAD_UNKNOWN", False)], b["legs"])
 
     def test_a_quiet_host_load_leaves_todays_counting_unchanged(self) -> None:
         r = self.run_batch(self.specs[:1])

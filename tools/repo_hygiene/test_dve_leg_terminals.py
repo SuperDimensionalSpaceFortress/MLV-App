@@ -86,6 +86,28 @@ def presentmon_functions(text: str = TEMPLATE) -> str:
     return _slice(text, "function Start-PresentMonCapture(", "\nfunction Get-FrameRows(")
 
 
+# BACHELOR-QUIET-PRELOAD-UNKNOWN-1: the job's pre-load gate variables as they stand once the sample passed (the gate's `exit 12` not taken), then the job's REAL
+# definition region (the first BACHELOR-QUIET-PRELOAD-UNKNOWN-1 region, verbatim). The base has no region, so its terminals then carry no record and R2/R3 are RED.
+PRELOAD_OPEN = "# BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>"
+PRELOAD_CLOSE = "# BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<"
+PRELOAD_GATE_VARIABLES = ("$cpuUtilitySamples = @(20, 21, 22); $avgUtility = 21\n$cpuTimeSamples = @(12, 12.5, 13); $avgTime = 12.5\n"
+                          "$cpuTimeUnknown = $false; $cpuThresholdPercent = 20; $topCpuProcesses = @()\n")
+
+
+def preload_prelude(text: str = TEMPLATE) -> str:
+    region = _slice(text, PRELOAD_OPEN, PRELOAD_CLOSE) if PRELOAD_OPEN in text else ""
+    return PRELOAD_GATE_VARIABLES + region + "\n"
+
+
+def assert_preload_record(case: unittest.TestCase, summary: dict) -> None:
+    """The record the gate variables above yield: the manifest cpuQuiescence block's 8 keys, in its order, with the sample's values."""
+    case.assertIn("cpuQuiescence", summary, "the terminal drops the pre-load sample the job already measured")
+    q = summary["cpuQuiescence"]
+    case.assertEqual(list(q), ["utilitySamples", "utilityMeanPercent", "timeSamples", "timeMeanPercent", "timeUnknown", "thresholdPercent", "pass", "topCpuProcesses"])
+    case.assertEqual((q["timeMeanPercent"], q["timeSamples"], q["timeUnknown"], q["pass"], q["thresholdPercent"]), (12.5, [12, 12.5, 13], False, True, 20))
+    case.assertEqual((q["utilitySamples"], q["utilityMeanPercent"], q["topCpuProcesses"]), ([20, 21, 22], 21, []))
+
+
 # --- the real Ultra-Magnus shapes (VENUE-OWNER-LEGS-UM-1 r1, evidence summary.json key lists; the display block is cut to what the validator reads) ----------------
 PM_TIMEOUT_REASON = "PRESENTMON_TIMEOUT: did not exit within 35 s after playback (confirmedExited=True killError=<none> waitError=<none>)"
 UM_GPU_SUMMARY_LINE = ("[2026-10-02T16:12:29.519Z] [INFO] [0xec40] playback_smoke.gpu_summary session=1 cpu_frames=0 gpu_preview_frames=0 "
@@ -134,7 +156,7 @@ class SliceHarness:
         self.stmp = Path(self._stmp.name)
 
     def run_wait_failure(self, name: str, run_log: str | None, backend: str | None = None, contact_frames: dict[str, bytes] | None = None,
-                         enabled: bool = True, text: str | None = None, rows: int = 0, block_contact_dir: bool = False) -> tuple[int, dict, Path, str]:
+                         enabled: bool = True, text: str | None = None, rows: int = 0, block_contact_dir: bool = False, prelude: str = "") -> tuple[int, dict, Path, str]:
         pub = self.stmp / name / "pub"
         pub.mkdir(parents=True)
         if block_contact_dir:
@@ -170,7 +192,7 @@ class SliceHarness:
         with script.open("a", encoding="utf-8") as fh:
             fh.write(f"$rawLog = [IO.File]::ReadAllText('{log_file}')\n$measuredSmokeSessionId = '1'\n"
                      f"$ContactSheetEnabled = ${'true' if enabled else 'false'}\n$contactSheetDir = '{cs}'\n"
-                     + wait_block(body) + "\nWrite-Output 'RESULT=NO_FAILURE_BRANCH_TAKEN'\n")
+                     + prelude + wait_block(body) + "\nWrite-Output 'RESULT=NO_FAILURE_BRANCH_TAKEN'\n")
         proc = run_pwsh(["-File", str(script)])
         summary_path = pub / "summary.json"
         summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
@@ -285,6 +307,35 @@ class PresentMonWaitFailureCarriesTheCountersTests(SliceHarness, unittest.TestCa
         self.assertEqual(code, 23, out)
         self.assertNotIn("gpuSummary", summary)
         self.assertEqual(self.derived_backend(summary), "<none>", "the UM shape of 2026-10-02: no counters, no backend, no receipt")
+
+
+@requires_windows_pwsh
+class PresentMonWaitFailureCarriesThePreloadSampleTests(SliceHarness, unittest.TestCase):
+    """BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R2: the wait-failure terminal (result PRESENTMON_UNAVAILABLE, reason $presentMonWaitError) runs long after the pre-load
+    sample passed the job's gate, and dropped it: the batch read no pre-load and classed the leg QUIET_PRELOAD_UNKNOWN (uncounted) instead of by its sample."""
+
+    def setUp(self) -> None:
+        self.make_slice_dir()
+
+    def test_r2_the_wait_failure_summary_carries_the_measured_preload_sample(self) -> None:
+        code, summary, _pub, out = self.run_wait_failure("preload", um_run_log(), prelude=preload_prelude())
+        self.assertEqual(code, 23, out)
+        self.assertEqual((summary["result"], summary["reason"]), ("PRESENTMON_UNAVAILABLE", PM_TIMEOUT_REASON))
+        assert_preload_record(self, summary)
+
+    def test_r2_the_record_rides_inside_its_own_bracketed_region_of_the_wait_failure_literal(self) -> None:
+        block = wait_block()
+        literal = _slice(block, "    $displayFailure = [ordered]@{\n        schema='playback-attr-3-cuda-venue.v1'; result='PRESENTMON_UNAVAILABLE'", "    Save-Json $displayFailure")
+        self.assertIn("        reason=$presentMonWaitError\n", literal)
+        self.assertIn(f"        {PRELOAD_OPEN}\n        cpuQuiescence=$cpuQuiescenceRecord\n        {PRELOAD_CLOSE}\n", literal)
+
+    def test_r2_mutation_without_the_field_the_sample_is_dropped_again(self) -> None:
+        line = "        cpuQuiescence=$cpuQuiescenceRecord\n"
+        block = wait_block()
+        self.assertEqual(block.count(line), 1, "the wait-failure literal carries the record once")
+        mutated = TEMPLATE.replace(block, block.replace(line, "", 1), 1)
+        _code, summary, _pub, _out = self.run_wait_failure("preload-mut", um_run_log(), prelude=preload_prelude(), text=mutated)
+        self.assertNotIn("cpuQuiescence", summary)
 
 
 @requires_windows_pwsh

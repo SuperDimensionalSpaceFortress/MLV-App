@@ -35,10 +35,14 @@ from tools.repo_hygiene.test_dve_leg_terminals import (
     UM_CPU_GPU_SUMMARY_LINE,
     UM_GPU_SUMMARY_LINE,
     UM_PARTIAL_GPU_SUMMARY_LINE,
+    PRELOAD_CLOSE,
+    PRELOAD_OPEN,
     CpuGeneratedJobs,
     SliceHarness,
     _slice,
+    assert_preload_record,
     gpu_summary_fn,
+    preload_prelude,
     presentmon_functions,
     um_run_log,
     wait_block,
@@ -359,7 +363,7 @@ class _ParseFailureHarness(SliceHarness):
     """Runs the real display-report failure branch against the UM-2 shape."""
 
     def run_parse_failure(self, name: str, status: str = "PRESENTMON_UNAVAILABLE", gpu_line: str = UM2_GPU_SUMMARY, backend: str | None = None, text: str | None = None,
-                          contact_frames: dict[str, bytes] | None = None, enabled: bool = True) -> tuple[int, dict, Path, str]:
+                          contact_frames: dict[str, bytes] | None = None, enabled: bool = True, prelude: str = "") -> tuple[int, dict, Path, str]:
         d = self.stmp / name
         pub = d / "pub"
         pub.mkdir(parents=True)
@@ -386,7 +390,7 @@ class _ParseFailureHarness(SliceHarness):
             "$displayAsleepOverridden = $false\n$presentMonCaptureStartUtc = [datetime]::UtcNow\n$displayWake = [ordered]@{}\n$displayBlock = [ordered]@{ venue = 'ultra-magnus' }\n"
             "$diagnostics = [ordered]@{}\n$rows = @(1..3)\n$stats = [ordered]@{}\n"
             f"$ContactSheetEnabled = ${'true' if enabled else 'false'}\n$contactSheetDir = '{ps(cs)}'\n"
-            + _slice(body, PARSE_START, PARSE_END) + "\nWrite-Output 'RESULT=NO_FAILURE_BRANCH_TAKEN'\n", encoding="utf-8")
+            + prelude + _slice(body, PARSE_START, PARSE_END) + "\nWrite-Output 'RESULT=NO_FAILURE_BRANCH_TAKEN'\n", encoding="utf-8")
         proc = run_pwsh(["-File", str(script)])
         summary_path = pub / "summary.json"
         summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
@@ -493,6 +497,40 @@ class ParseFailureKeepsTheFramesTests(_ParseFailureHarness, unittest.TestCase):
         self.assertNotEqual(mutated, TEMPLATE)
         _c, _s, pub, _o = self.run_parse_failure("mut-status", status="DISPLAY_ASLEEP", text=mutated)
         self.assertTrue((pub / "contact-sheet" / "raw").exists())
+
+
+@requires_windows_pwsh
+class ParseFailureCarriesThePreloadSampleTests(_ParseFailureHarness, unittest.TestCase):
+    """BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R3: the display-report terminal (PRESENTMON_UNAVAILABLE "output does not exist", and DISPLAY_ASLEEP, which shares it) runs after
+    the smoke run, long after the pre-load sample passed the job's gate, and dropped it. The all-CUDA-DUALISO no-CSV legs read UNKNOWN for exactly that reason."""
+
+    def setUp(self) -> None:
+        self.make_slice_dir()
+
+    def test_r3_a_presentmon_unavailable_display_failure_carries_the_measured_preload_sample(self) -> None:
+        code, summary, _pub, out = self.run_parse_failure("preload-pmu", prelude=preload_prelude())
+        self.assertEqual(code, 23, out)
+        self.assertEqual(summary["result"], "PRESENTMON_UNAVAILABLE")
+        assert_preload_record(self, summary)
+
+    def test_r3_display_asleep_shares_the_terminal_and_carries_it_too(self) -> None:
+        code, summary, _pub, out = self.run_parse_failure("preload-asleep", status="DISPLAY_ASLEEP", prelude=preload_prelude())
+        self.assertEqual(code, 24, out)
+        self.assertEqual(summary["result"], "DISPLAY_ASLEEP")
+        assert_preload_record(self, summary)
+
+    def test_r3_the_assignment_is_its_own_region_after_the_override_record_and_before_the_save(self) -> None:
+        branch = _slice(TEMPLATE, PARSE_START, PARSE_END)
+        region = f"    {PRELOAD_OPEN}\n    $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord\n    {PRELOAD_CLOSE}\n"
+        self.assertEqual(branch.count(region), 1)
+        self.assertLess(branch.index("$displayFailure['displayAsleepOverride'] = $displayAsleepOverride"), branch.index(region))
+        self.assertLess(branch.index(region), branch.index("    Save-Json $displayFailure (Join-Path $Pub 'summary.json')"))
+
+    def test_r3_mutation_without_the_assignment_the_sample_is_dropped_again(self) -> None:
+        line = "    $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord\n"
+        self.assertEqual(TEMPLATE.count(line), 1)
+        _code, summary, _pub, _out = self.run_parse_failure("preload-mut", prelude=preload_prelude(), text=TEMPLATE.replace(line, "", 1))
+        self.assertNotIn("cpuQuiescence", summary)
 
 
 @requires_windows_pwsh

@@ -355,6 +355,43 @@ class JobTemplateGateWiringTests(unittest.TestCase):
         self.assertIn("timeUnknown=$cpuTimeUnknown", pass_tail)
         self.assertIn("topCpuProcesses=$topCpuProcesses", pass_tail)
 
+    @staticmethod
+    def _ordered_entries(text: str, opener: str) -> list[tuple[str, str]]:
+        """The key=value entries of the [ordered]@{ ... } literal `opener` starts, in order (one per line or ';'-separated, as the job writes them)."""
+        start = text.index(opener) + len(opener)
+        indent = opener[:len(opener) - len(opener.lstrip(" "))]
+        body = text[start:text.index("\n" + indent + "}\n", start)]
+        entries = []
+        for line in body.split("\n"):
+            for part in line.split(";"):
+                part = part.strip()
+                if part:
+                    key, _eq, value = part.partition("=")
+                    entries.append((key.strip(), value.strip()))
+        return entries
+
+    def test_r5_the_terminal_record_equals_the_manifest_cpu_quiescence_block_key_for_key(self) -> None:
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R5: the PRESENTMON_UNAVAILABLE terminals carry the record the evidence manifest publishes on the pass path. Its 8 keys and
+        # right-hand sides are pinned equal here, so the two can never drift (a reader of either gets the same fields, computed the same way). RED at the base: no record.
+        manifest = self._ordered_entries(self.template, "    cpuQuiescence = [ordered]@{")
+        self.assertEqual([k for k, _v in manifest], ["utilitySamples", "utilityMeanPercent", "timeSamples", "timeMeanPercent", "timeUnknown", "thresholdPercent", "pass",
+                                                     "topCpuProcesses"])
+        self.assertIn("$cpuQuiescenceRecord = [ordered]@{", self.template, "the job defines no terminal pre-load record")
+        record = self._ordered_entries(self.template, "$cpuQuiescenceRecord = [ordered]@{")
+        self.assertEqual(record, manifest)
+        # the success summary still reads the manifest's own block (left exactly as it was)
+        self.assertIn("    cpuQuiescence = $manifest.cpuQuiescence\n", self.template)
+
+    def test_r7_no_summary_written_before_the_gate_carries_a_preload_record(self) -> None:
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R7 (fail closed; green at the base and after): every summary the job writes before the gate's refusal -- the venue,
+        # display, footage and manifest refusals, and VENUE_NOT_QUIESCENT itself -- has no sample to report, so neither the record nor its region may appear there.
+        gate = self.template.index("if ($cpuTimeUnknown -or -not ($avgTime -le $cpuThresholdPercent)) {")
+        gate_exit = self.template.index("    exit 12\n}\n", gate) + len("    exit 12\n}\n")
+        before = self.template[:gate_exit]
+        self.assertGreater(before.count("Save-Json"), 5, "the span holds the job's early summaries")
+        for token in ("cpuQuiescence", "BACHELOR-QUIET-PRELOAD-UNKNOWN-1"):
+            self.assertNotIn(token, before)
+
     def test_result_lines_on_both_paths_carry_cpu_time_and_cpu_utility_fields(self) -> None:
         self.assertIn(
             'Write-Output "RESULT=VENUE_NOT_QUIESCENT CPU_TIME=$cpuTimeField CPU_UTILITY=$avgUtility ARTIFACTS=$Pub"',

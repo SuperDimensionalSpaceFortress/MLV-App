@@ -5554,7 +5554,25 @@ class PresentMonSpawnFailureTests(_PwshCase):
         end = text.index("\n}\n", start) + len("\n}\n")
         return text[start:end]
 
-    def _run(self, *, stub: str, present_mon_path: Path) -> tuple[subprocess.CompletedProcess, dict]:
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R1: the gate's own variables as the job holds them once the pre-load sample passed (the gate's `exit 12`
+    # is not taken), then the job's REAL definition region (the first BACHELOR-QUIET-PRELOAD-UNKNOWN-1 region, extracted verbatim; empty at
+    # the base, which has none, so the summary then lacks the key and the row is RED there).
+    PRELOAD_GATE_VARIABLES = (
+        "$cpuUtilitySamples = @(20, 21, 22); $avgUtility = 21\n"
+        "$cpuTimeSamples = @(12, 12.5, 13); $avgTime = 12.5\n"
+        "$cpuTimeUnknown = $false; $cpuThresholdPercent = 20; $topCpuProcesses = @()\n"
+    )
+
+    def _preload_definition_region(self) -> str:
+        text = ATTRIBUTION_GENERATOR.read_text(encoding="utf-8").replace("\r\n", "\n")
+        opener = "# BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>"
+        if opener not in text:
+            return ""
+        start = text.index(opener)
+        end = text.index("# BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<", start)
+        return text[start:end]
+
+    def _run(self, *, stub: str, present_mon_path: Path, prelude: str = "") -> tuple[subprocess.CompletedProcess, dict]:
         pub = self.tmp / "pub"
         pub.mkdir()
         script = self.tmp / "probe.ps1"
@@ -5579,6 +5597,7 @@ class PresentMonSpawnFailureTests(_PwshCase):
             "function Write-JobTrace([string]$Message) { }\n"
             "$displayBlock = [ordered]@{ displayDegraded = 'unknown' }\n"
             + self._display_result_tail_function() + "\n"
+            + prelude
             + self._spawn_guard() + "\n"
             "Write-Output 'RESULT=NO_FAILURE_BRANCH_TAKEN'\n",
             encoding="utf-8",
@@ -5587,6 +5606,37 @@ class PresentMonSpawnFailureTests(_PwshCase):
         summary_path = pub / "summary.json"
         summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
         return proc, summary
+
+    def test_r1_a_spawn_failure_summary_carries_the_measured_preload_sample(self) -> None:
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R1: the pre-load sample is taken (and passed the job's own gate) before PresentMon is spawned, so a
+        # PresentMon that fails to start must not drop it. RED at the base: the summary had no cpuQuiescence key, Get-VenueLegPreLoadMean read
+        # $null, and the batch classed the leg QUIET_PRELOAD_UNKNOWN (uncounted) instead of by its sample.
+        proc, summary = self.run_r1_spawn_failure()
+
+        self.assertEqual(proc.returncode, 23, proc.stdout + proc.stderr)
+        self.assertEqual(summary.get("result"), "PRESENTMON_UNAVAILABLE")
+        self.assertIn("cpuQuiescence", summary, "the spawn terminal drops the pre-load sample it already measured")
+        q = summary["cpuQuiescence"]
+        self.assertEqual(q["timeMeanPercent"], 12.5)
+        self.assertEqual(q["timeSamples"], [12, 12.5, 13])
+        self.assertIs(q["timeUnknown"], False)
+        self.assertIs(q["pass"], True)
+        self.assertEqual(q["thresholdPercent"], 20)
+        self.assertEqual(q["utilitySamples"], [20, 21, 22])
+        self.assertEqual(q["utilityMeanPercent"], 21)
+        self.assertEqual(list(q), ["utilitySamples", "utilityMeanPercent", "timeSamples", "timeMeanPercent", "timeUnknown", "thresholdPercent", "pass",
+                                   "topCpuProcesses"], "the manifest cpuQuiescence block's 8 keys, in its order")
+
+    def run_r1_spawn_failure(self) -> tuple[subprocess.CompletedProcess, dict]:
+        """R1's probe: PresentMon fails to start (rc=6) after a quiet pre-load sample. test_venue_lease_batch.py R6 runs this same probe and takes the
+        summary.json it wrote (a real PRESENTMON_UNAVAILABLE summary) into a fake leg's evidence."""
+        stub = (
+            "function Start-PresentMonCapture([string]$CsvPath) {\n"
+            "    throw \"PRESENTMON_FAILED rc=6 (6 = ETW access denied)\"\n"
+            "}\n"
+        )
+        prelude = self.PRELOAD_GATE_VARIABLES + self._preload_definition_region() + "\n"
+        return self._run(stub=stub, present_mon_path=self.tmp / "presentmon.csv", prelude=prelude)
 
     def test_a_startup_check_throw_is_a_typed_terminal_not_an_uncaught_exception(self) -> None:
         stub = (
