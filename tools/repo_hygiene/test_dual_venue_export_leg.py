@@ -4294,12 +4294,12 @@ ConvertTo-Json -InputObject $out -Compress -Depth 4
         self.assertIsNone(got["none-1"])
 
     def test_the_chain_driver_does_not_keep_its_own_copy_of_the_preload_reader(self) -> None:
-        """r3: Invoke-VenueChain.ps1 carried a second copy of the same reader, with the same wrong path. It delegates to the module's one function."""
+        """r3: Invoke-VenueChain.ps1 carried a second copy of the same reader, with the same wrong path. It uses the module's one function.
+        (BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r2: that is now Get-VenueLegPreLoadSample, read once per leg; the chain's own wrapper is gone.)"""
         text = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
-        start = text.index("function Get-LegPreLoadMean")
-        body = text[start:text.index("function Add-Result", start)]
-        self.assertIn("Get-VenueLegPreLoadMean", body)
-        self.assertNotIn("summary.json", body, "a second copy of the summary path is how the two drifted")
+        self.assertNotIn("function Get-LegPreLoadMean", text)
+        self.assertEqual(text.count("$preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt"), 1)
+        self.assertNotIn("evidence') ([IO.Path]::GetFileNameWithoutExtension", text, "a second copy of the summary path is how the two drifted")
 
     def test_the_time_budget_fits_the_shipped_legs_and_long_windows(self) -> None:
         """adversary r1 A1: the export's budget is identity read + the app's re-read + the export wait; the shipped M16-1243 legs (two parts, 3.4 GB,

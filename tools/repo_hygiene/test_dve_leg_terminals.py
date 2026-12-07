@@ -317,7 +317,8 @@ class PresentMonWaitFailureCarriesThePreloadSampleTests(SliceHarness, unittest.T
     def setUp(self) -> None:
         self.make_slice_dir()
 
-    WAIT_RECORD_LINE = ("    if ($null -ne $waitFailureGpuSummary -and $null -ne $waitFailureGpuFramesTotal) "
+    # r2 (adversary A3 on 682bf7e7): the gate mirrors the validator's cuda derivation (DualVenueRunner.psm1 Get-DvDerivedBackend: gpu frames > 0), not mere non-null counters
+    WAIT_RECORD_LINE = ("    if ($null -ne $waitFailureGpuSummary -and $null -ne $waitFailureGpuFramesTotal -and $waitFailureGpuFramesTotal -gt 0) "
                         "{ $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }\n")
 
     def test_r2_the_wait_failure_summary_carries_the_measured_preload_sample(self) -> None:
@@ -345,6 +346,20 @@ class PresentMonWaitFailureCarriesThePreloadSampleTests(SliceHarness, unittest.T
         self.assertEqual(summary["gpuSummary"]["cpuFrames"], 12)
         assert_preload_record(self, summary)
         self.assertEqual(self.derived_backend(summary), "cuda")
+
+    def test_r2_pass3_a3_counters_that_derive_no_cuda_backend_carry_no_record(self) -> None:
+        # adversary A3 on 682bf7e7, its inputs: every counter 0, and cpu_frames=478 with every gpu counter 0. Both parse to non-null counters, so 682bf7e7 attached
+        # the sample; but the validator derives no backend (all zero: a typed INVALID) or cpu (contradicting the cuda receipt), so neither can be a PASS/FAIL receipt.
+        # The record rides only where the counters derive the leg's own backend (cuda: gpu frames > 0), the same rule as DualVenueRunner.psm1 Get-DvDerivedBackend.
+        zero = UM_GPU_SUMMARY_LINE.replace("gpu_texture_no_readback_frames=478", "gpu_texture_no_readback_frames=0")
+        cpu_only = UM_CPU_GPU_SUMMARY_LINE.replace("cpu_frames=520", "cpu_frames=478")
+        for name, line, want_backend in (("a3-zero", zero, "<none>"), ("a3-cpu", cpu_only, "cpu")):
+            with self.subTest(name):
+                code, summary, _pub, out = self.run_wait_failure(name, um_run_log(line), prelude=preload_prelude())
+                self.assertEqual(code, 23, out)
+                self.assertEqual(summary["gpuFramesTotal"], 0)
+                self.assertEqual(self.derived_backend(summary), want_backend)
+                self.assertNotIn("cpuQuiescence", summary, "a terminal whose counters derive no cuda backend can never be a PASS/FAIL receipt")
 
     def test_r2_the_record_is_its_own_bracketed_region_after_the_wait_failure_literal(self) -> None:
         block = wait_block()

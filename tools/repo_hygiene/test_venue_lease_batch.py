@@ -1183,37 +1183,101 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                                ("RAN", "QUIET_PRELOAD_OK", True, "INVALID", 12.5)], b["legs"])
         self.assertEqual(b["legsCounted"], 1)
 
-    def test_r6_the_countable_helper_reads_the_summary_the_preload_came_from(self) -> None:
-        # Test-VenueLegTerminalSampleCountable directly: PASS/FAIL always count; a PRESENTMON_UNAVAILABLE summary (plain, a root array, a wrapped result) with any other
-        # outcome does not; another or no result counts as before; a summary that is gone or unreadable fails closed.
-        pmu = json.dumps({"result": "PRESENTMON_UNAVAILABLE", "cpuQuiescence": {"timeMeanPercent": 12.5}})
-        cases = {"pass": (pmu, "PASS", True), "fail": (pmu, "FAIL", True), "invalid": (pmu, "INVALID", False), "unresolved": (pmu, "UNRESOLVED", False),
-                 "lowercase-pass": (pmu, "pass", False), "array-root": ("[" + pmu + "]", "INVALID", False),
-                 "wrapped-result": (json.dumps({"result": ["PRESENTMON_UNAVAILABLE"]}), "INVALID", False),
-                 "captured": (json.dumps({"result": "MEASUREMENT_CAPTURED"}), "INVALID", True), "no-result": ('{"cpuQuiescence":{"timeMeanPercent":5}}', "INVALID", True),
-                 "unparsable": ("{not json", "INVALID", False), "missing": (None, "INVALID", False)}
-        lines = [f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking"]
-        for name, (body, outcome, _want) in cases.items():
-            rid = f"helper-{name}"
-            receipt = self.case / "hd" / "receipts" / "CARD-1" / "leg" / "bachelor" / f"{rid}.json"
-            receipt.parent.mkdir(parents=True, exist_ok=True)
-            receipt.write_text("{}", encoding="utf-8")
-            if body is not None:
-                (self.case / "hd" / "evidence" / rid).mkdir(parents=True)
-                (self.case / "hd" / "evidence" / rid / "summary.json").write_text(body, encoding="utf-8")
-            lines.append(f"Write-Output ('{name}=' + (Test-VenueLegTerminalSampleCountable -ReceiptPath '{psq(receipt)}' -Outcome '{outcome}'))")
-        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "\n".join(lines)], capture_output=True, text=True, timeout=120)
+    def _sample_receipt(self, rid: str, body: str | bytes | None) -> Path:
+        """A receipt laid out as Invoke-VenueLeg writes it, with its evidence summary.json holding body (None: no summary at all)."""
+        receipt = self.case / "hd" / "receipts" / "CARD-1" / "leg" / "bachelor" / f"{rid}.json"
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text("{}", encoding="utf-8")
+        if body is not None:
+            ev = self.case / "hd" / "evidence" / rid
+            ev.mkdir(parents=True, exist_ok=True)
+            (ev / "summary.json").write_bytes(body.encode("utf-8") if isinstance(body, str) else body)
+        return receipt
+
+    def _run_module(self, lines: list[str]) -> dict[str, str]:
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                               "\n".join([f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking"] + lines)], capture_output=True, text=True, timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        got = dict(l.split("=", 1) for l in proc.stdout.splitlines() if "=" in l)
-        self.assertEqual(got, {name: str(want) for name, (_b, _o, want) in cases.items()})
+        return dict(l.split("=", 1) for l in proc.stdout.splitlines() if "=" in l)
+
+    # one sample, one read: the mean and whether a non-verdict outcome may count both come from it (r2, adversary A1/A2/A4 on 682bf7e7)
+    SAMPLE_OUT = ("Write-Output ('{name}=' + $(if ($null -eq $s.mean) {{ '<null>' }} else {{ ([double]$s.mean).ToString([Globalization.CultureInfo]::InvariantCulture) }}) + '|' + "
+                  "(Test-VenueLegTerminalSampleCountable -Sample $s -Outcome '{outcome}'))")
+
+    def test_r6_the_countable_gate_judges_the_one_sample_the_preload_came_from(self) -> None:
+        # Get-VenueLegPreLoadSample + Test-VenueLegTerminalSampleCountable: PASS/FAIL always count; a PRESENTMON_UNAVAILABLE summary (plain, a root array, a wrapped
+        # result at any depth) with any other outcome does not; another or no result counts as before; a summary that is gone, empty or unreadable fails closed.
+        pmu = json.dumps({"result": "PRESENTMON_UNAVAILABLE", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        cases = {"pass": (pmu, "PASS", "12.5|True"), "fail": (pmu, "FAIL", "12.5|True"), "invalid": (pmu, "INVALID", "12.5|False"),
+                 "unresolved": (pmu, "UNRESOLVED", "12.5|False"), "lowercase-pass": (pmu, "pass", "12.5|False"),
+                 # adversary A8 on 682bf7e7: a soft hyphen inside PASS is no PASS (the comparison is ordinal, never culture-aware)
+                 "soft-hyphen-pass": (pmu, "P­ASS", "12.5|False"),
+                 "array-root": ("[" + pmu + "]", "INVALID", "12.5|False"),
+                 # adversary A2 on 682bf7e7, its inputs: a doubly wrapped root and a doubly wrapped result (the reader still reads 12.5 from both)
+                 "double-array-root": ("[[" + pmu + "]]", "INVALID", "12.5|False"),
+                 "double-wrapped-result": (json.dumps({"result": [["PRESENTMON_UNAVAILABLE"]], "cpuQuiescence": {"timeMeanPercent": 12.5}}), "INVALID", "12.5|False"),
+                 "wrapped-result": (json.dumps({"result": ["PRESENTMON_UNAVAILABLE"], "cpuQuiescence": {"timeMeanPercent": 12.5}}), "INVALID", "12.5|False"),
+                 "object-result": (json.dumps({"result": {"x": "PRESENTMON_UNAVAILABLE"}, "cpuQuiescence": {"timeMeanPercent": 12.5}}), "INVALID", "12.5|False"),
+                 "captured": (json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 12.5}}), "INVALID", "12.5|True"),
+                 "no-result": ('{"cpuQuiescence":{"timeMeanPercent":5}}', "INVALID", "5|True"),
+                 "empty": ("", "INVALID", "<null>|False"), "unparsable": ("{not json", "INVALID", "<null>|False"), "missing": (None, "INVALID", "<null>|False")}
+        lines = []
+        for name, (body, outcome, _want) in cases.items():
+            receipt = self._sample_receipt(f"helper-{name}", body)
+            lines += [f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}'", self.SAMPLE_OUT.format(name=name, outcome=psq(outcome))]
+        got = self._run_module(lines)
+        self.assertEqual(got, {name: want for name, (_b, _o, want) in cases.items()})
+
+    def test_r6_pass3_a1_a2_a4_the_gate_never_reads_the_summary_again(self) -> None:
+        # adversary A1 on 682bf7e7, its input: a genuine PRESENTMON_UNAVAILABLE summary (12.5) whose receipt is INVALID, replaced AFTER the pre-load read by
+        # {"result":"MEASUREMENT_CAPTURED"} (and the variant with the root summary gone and the replacement at export\summary.json). A2: truncated to zero bytes after
+        # the read. A4: the evidence gone altogether (a stalled read stands in as a read that never happens). On 682bf7e7 the gate re-read the file, so A1/A2 counted
+        # the INVALID leg and A4's read ran past the caller's deadline check. The gate now answers from the sample alone: no file is touched after the one read.
+        pmu = json.dumps({"result": "PRESENTMON_UNAVAILABLE", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        lines = []
+        for name in ("replaced", "moved-to-export", "truncated", "gone"):
+            receipt = self._sample_receipt(f"reread-{name}", pmu)
+            ev = self.case / "hd" / "evidence" / f"reread-{name}"
+            lines.append(f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}'")
+            if name == "replaced":
+                lines.append(f"[IO.File]::WriteAllText('{psq(ev / 'summary.json')}', '{{\"result\":\"MEASUREMENT_CAPTURED\"}}')")
+            elif name == "moved-to-export":
+                lines += [f"Remove-Item -LiteralPath '{psq(ev / 'summary.json')}'", f"[void](New-Item -ItemType Directory -Path '{psq(ev / 'export')}')",
+                          f"[IO.File]::WriteAllText('{psq(ev / 'export' / 'summary.json')}', '{{\"result\":\"MEASUREMENT_CAPTURED\"}}')"]
+            elif name == "truncated":
+                lines.append(f"[IO.File]::WriteAllText('{psq(ev / 'summary.json')}', '')")
+            else:
+                lines.append(f"Remove-Item -LiteralPath '{psq(ev)}' -Recurse -Force")
+            lines.append(self.SAMPLE_OUT.format(name=name, outcome="INVALID"))
+        got = self._run_module(lines)
+        self.assertEqual(got, {"replaced": "12.5|False", "moved-to-export": "12.5|False", "truncated": "12.5|False", "gone": "12.5|False"})
+        # the gate takes no path at all, so it has nothing to read (and so nothing to read late)
+        module = MODULE.read_text(encoding="utf-8")
+        start = module.index("function Test-VenueLegTerminalSampleCountable")
+        body = module[start:module.index("\nfunction ", start + 10)]
+        self.assertNotIn("ReceiptPath", body)
+        for io in ("ReadAllText", "Test-Path", "Get-Content", "Join-Path", "[IO.File]"):
+            self.assertNotIn(io, body, f"the gate must do no I/O ({io})")
+
+    def test_r6_the_mean_reader_is_the_sample_readers_mean(self) -> None:
+        # Get-VenueLegPreLoadMean keeps its contract for every other caller: it is the one sample read's mean, never a second reader that can drift from it
+        module = MODULE.read_text(encoding="utf-8")
+        start = module.index("function Get-VenueLegPreLoadMean")
+        body = module[start:module.index("\nfunction ", start + 10)]
+        self.assertIn("(Get-VenueLegPreLoadSample -ReceiptPath $ReceiptPath).mean", body)
+        self.assertNotIn("ReadAllText", body)
 
     def test_r6_both_counting_runners_apply_the_one_helper_before_they_count(self) -> None:
-        line = "if ($class -ceq 'QUIET_PRELOAD_OK' -and -not (Test-VenueLegTerminalSampleCountable -ReceiptPath $receipt -Outcome $outcome)) { $class = 'QUIET_PRELOAD_NO_VERDICT' }"
+        read = "$preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt; $preLoad = $preLoadSample.mean"
+        line = "if ($class -ceq 'QUIET_PRELOAD_OK' -and -not (Test-VenueLegTerminalSampleCountable -Sample $preLoadSample -Outcome $outcome)) { $class = 'QUIET_PRELOAD_NO_VERDICT' }"
         batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         chain = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
-        self.assertEqual((batch.count(line), chain.count(line)), (1, 1))
-        self.assertLess(batch.index(line), batch.index("$counted = ($class -ceq 'QUIET_PRELOAD_OK')"))
-        self.assertLess(chain.index(line), chain.index("$ranExtra = @{ verdict = $re.verdict"))
+        self.assertEqual((batch.count(read), chain.count(read), batch.count(line), chain.count(line)), (1, 1, 1, 1))
+        for text, counted in ((batch, "$counted = ($class -ceq 'QUIET_PRELOAD_OK')"), (chain, "$ranExtra = @{ verdict = $re.verdict")):
+            self.assertLess(text.index(read), text.index(line))
+            self.assertLess(text.index(line), text.index(counted))
+            self.assertNotIn("Get-VenueLegPreLoadMean -ReceiptPath $receipt", text, "one read per leg: the class and the count gate share the one sample")
+            self.assertNotIn("Get-LegPreLoadMean $receipt", text)
 
     def test_r7_a_presentmon_unavailable_summary_without_a_usable_sample_stays_unknown_and_uncounted(self) -> None:
         # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R7 (fail closed; green at the base and after): the real wait-failure summary with no cpuQuiescence (a terminal written
