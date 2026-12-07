@@ -1561,7 +1561,7 @@ function Start-PresentMonCapture([string]$CsvPath, [int]$ReadyTimeoutSeconds = 1
         # this session can never be swept later: the fail-closed outcome).
         $ownPhase = $sweepResult['ownPhase']
         if ($null -ne $ownPhase) {
-            Write-JobTrace "step presentmon-own-session-sweep ran=$($ownPhase['ran']) skipped=$($ownPhase['skippedReason']) sessions=$(@($ownPhase['sessions'] | Where-Object { $null -ne $_ } | ForEach-Object { $_['name'] + ':' + $_['verdict'] + ':owner' + $_['ownerPid'] + ':' + $_['ownerRow'] + ':age' + $_['recordAgeSeconds'] + ':' + (@($_['actions'] | ForEach-Object { $_['method'] + '=' + $_['exitCode'] }) -join '+') }) -join ';') foreignLost=$(@($ownPhase['foreignLost']) -join ',') intelBefore=$(@($ownPhase['intelServicePidsBefore']) -join ',') intelAfter=$(@($ownPhase['intelServicePidsAfter']) -join ',') listAttempts=$($ownPhase['listAttempts']) listError=$($ownPhase['listError']) tokens=$(@($ownPhase['tokens']) -join ',') error=$($ownPhase['error'])"
+            Write-JobTrace "step presentmon-own-session-sweep ran=$($ownPhase['ran']) skipped=$($ownPhase['skippedReason']) sessions=$(@($ownPhase['sessions'] | Where-Object { $null -ne $_ } | ForEach-Object { $_['name'] + ':' + $_['verdict'] + ':owner' + $_['ownerPid'] + ':' + $_['ownerRow'] + ':age' + $_['recordAgeSeconds'] + ':' + (@($_['actions'] | ForEach-Object { $_['method'] + '=' + $_['exitCode'] }) -join '+') }) -join ';') foreignLost=$(@($ownPhase['foreignLost']) -join ',') intelBefore=$(@($ownPhase['intelServicePidsBefore']) -join ',') intelAfter=$(@($ownPhase['intelServicePidsAfter']) -join ',') intelCensusError=$($ownPhase['intelCensusError']) listAttempts=$($ownPhase['listAttempts']) listError=$($ownPhase['listError']) tokens=$(@($ownPhase['tokens']) -join ',') error=$($ownPhase['error'])"
         }
         Write-JobTrace "step presentmon-owner-record written=$($ownerRecord['written']) error=$($ownerRecord['error']) unbound=$($ownerRecord['unbound']) unboundError=$($ownerRecord['unboundError']) sessionRenamed=$($ownerRecord['sessionRenamed']) session=$PresentMonSessionName"
     }
@@ -1946,8 +1946,18 @@ function Get-PresentMonEtsSessionNames([string]$ListingText) {
 }
 
 function Get-PresentMonIntelServicePid() {
-    # the ids of every PresentMonService process (Name and Id are readable under a Limited token; Path and StartTime are never read here)
-    try { return @(Get-Process -Name 'PresentMonService' -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.Id } | Sort-Object) } catch { return @() }
+    # the ids of every PresentMonService process (Name and Id are readable under a Limited token; Path and StartTime are never read here), as { pids; error }.
+    # r2 (r1 adversary pass 3 A5): a census that failed is error 'census_failed' and never an empty census (an empty one would fabricate a lost service); only the
+    # cmdlet's own no-such-process answer is an empty census
+    $census = [ordered]@{ pids = @(); error = $null }
+    $found = @()
+    try { $found = @(Get-Process -Name 'PresentMonService' -ErrorAction Stop) }
+    catch {
+        if ([string]$_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenName*') { $found = @() }
+        else { $census['error'] = 'census_failed'; return $census }
+    }
+    try { $census['pids'] = @($found | ForEach-Object { [int]$_.Id } | Sort-Object) } catch { $census['pids'] = @(); $census['error'] = 'census_failed' }
+    return $census
 }
 
 function Get-PresentMonJsonKeyCount([string]$Text, [string]$Key) {
@@ -1984,14 +1994,24 @@ function Get-PresentMonAgentMarkerState() {
             [void](Assert-AttrCudaNoLinkBelowRoot -TrustedRoot ([string]$Root) -Path (Join-Path $runDir $itemName))
             $markerText = [string](Get-Content -LiteralPath $item.FullName -Raw -ErrorAction Stop)
             if ($markerText -notmatch '^\s*\{') { throw 'marker is no JSON object' }
+            # r2 (r1 adversary pass 3 A1): a \u escape can spell a key the raw-text count never sees ("childPid"), so a marker holding one is unresolved (the agent's
+            # writer emits none; an escaped backslash before a 'u' in a path is no escape)
+            if ($markerText -cmatch '(?<!\\)(?:\\\\)*\\u') { throw 'marker holds a unicode escape' }
             $marker = $markerText | ConvertFrom-Json -ErrorAction Stop
         } catch { $unresolved = $true; continue }
         if ($null -eq $marker -or $marker -isnot [System.Management.Automation.PSCustomObject]) { $unresolved = $true; continue }
         if ((Get-PresentMonJsonKeyCount $markerText 'jobId') -ne 1 -or (Get-PresentMonJsonKeyCount $markerText 'childPid') -gt 1 -or (Get-PresentMonJsonKeyCount $markerText 'phase') -gt 1) { $unresolved = $true; continue }
         if ($marker.jobId -isnot [string] -or -not (Test-PresentMonOrdinalText ([string]$marker.jobId) $itemName.Substring(0, $itemName.Length - 13))) { $unresolved = $true; continue }
+        # r2 (r1 adversary pass 3 A3): the phase is exactly one of the agent's three (admission-wait, launching, launched); a marker with NO phase is the agent's legacy
+        # launched form. Any other phase (null, a non-string, an unknown or differently cased word) is unresolved, and a launched marker with no childPid is unresolved
+        $phaseProperty = $marker.PSObject.Properties['phase']
+        $markerPhase = $null
+        if ($null -eq $phaseProperty) { $markerPhase = 'launched' }
+        elseif ($phaseProperty.Value -is [string] -and @('admission-wait', 'launching', 'launched') -ccontains [string]$phaseProperty.Value) { $markerPhase = [string]$phaseProperty.Value }
+        else { $unresolved = $true; continue }
         $childPid = $marker.childPid
         if ($null -eq $childPid) {
-            if ($marker.phase -is [string] -and (Test-PresentMonOrdinalText ([string]$marker.phase) 'launched')) { $unresolved = $true }
+            if (Test-PresentMonOrdinalText $markerPhase 'launched') { $unresolved = $true }
             continue
         }
         if (($childPid -is [int] -or $childPid -is [long]) -and [string]$childPid -cmatch '^[0-9]{1,9}\z') { $childPids += [int][string]$childPid } else { $unresolved = $true }
@@ -2021,20 +2041,18 @@ function Get-PresentMonOwnSessionVerdict([string]$Name, $ChildPids) {
         $record = $recordText | ConvertFrom-Json -ErrorAction Stop
     } catch { $v['verdict'] = 'owner_record_unreadable'; return $v }
     if ($null -eq $record -or $record -isnot [System.Management.Automation.PSCustomObject] -or $record.schema -isnot [string] -or -not (Test-PresentMonOrdinalText $record.schema 'mlvapp.presentmon-session-owner.v1')) { $v['verdict'] = 'owner_record_unreadable'; return $v }
-    # r1 adversary pass 2 A6: every field once (duplicate keys collapse to the last one), and the two instants read from the TEXT in the writer's exact shapes (ConvertFrom-Json
-    # turns an offset text into a Local DateTime before any shape check could see it)
-    foreach ($key in @('schema', 'sessionName', 'jobId', 'ownerPid', 'ownerCreatedUtc', 'writtenUtc')) { if ((Get-PresentMonJsonKeyCount $recordText $key) -ne 1) { $v['verdict'] = 'owner_record_unreadable'; return $v } }
-    if ($record.sessionName -isnot [string] -or $record.jobId -isnot [string] -or -not (Test-PresentMonIdentityText $record.sessionName $Name) -or -not (Test-PresentMonIdentityText $record.jobId $jobId)) { $v['verdict'] = 'owner_record_mismatch'; return $v }
-    $ownerPidValue = $record.ownerPid
-    if (-not ($ownerPidValue -is [int] -or $ownerPidValue -is [long]) -or [string]$ownerPidValue -cnotmatch '^[1-9][0-9]{0,8}\z') { $v['verdict'] = 'owner_record_unreadable'; return $v }
-    $ownerPid = [int][string]$ownerPidValue
+    # r1 adversary pass 2 A6, r2 (r1 adversary pass 3 A1, A2): the record is EXACTLY the text Write-AttrCudaPresentMonOwnerRecord writes (ConvertTo-Json -Compress of its six
+    # fields, in order, once each, at the top level) and every field is read from that one anchored match. No backslash can appear in it, so no escape can spell a duplicate
+    # key ("owner\u0050id"), no field can hide in a nested object, and an offset or other instant shape never matches (ConvertFrom-Json would have turned an offset text into a
+    # Local DateTime before any shape check could see it). An UNBOUND record (ownerCreatedUtc null: its job could not read its own instant) never matches either, so it never
+    # authorizes a sweep (r1 adversary A1)
+    $recordMatch = [regex]::Match($recordText, '\A\s*\{"schema":"mlvapp\.presentmon-session-owner\.v1","sessionName":"([^"\\]*)","jobId":"([^"\\]*)","ownerPid":([1-9][0-9]{0,8}),"ownerCreatedUtc":"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z)","writtenUtc":"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z)"\}\s*\z')
+    if (-not $recordMatch.Success) { $v['verdict'] = 'owner_record_unreadable'; return $v }
+    if (-not (Test-PresentMonIdentityText $recordMatch.Groups[1].Value $Name) -or -not (Test-PresentMonIdentityText $recordMatch.Groups[2].Value $jobId)) { $v['verdict'] = 'owner_record_mismatch'; return $v }
+    $ownerPid = [int]$recordMatch.Groups[3].Value
     $v['ownerPid'] = $ownerPid
-    # an UNBOUND record (ownerCreatedUtc null: its job could not read its own instant) never authorizes a sweep (r1 adversary A1)
-    $createdRaw = $null
-    $writtenRaw = $null
-    if ($recordText -cmatch '"ownerCreatedUtc"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z)"') { $createdRaw = $Matches[1] }
-    if ($recordText -cmatch '"writtenUtc"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z)"') { $writtenRaw = $Matches[1] }
-    if ($null -eq $createdRaw -or $null -eq $writtenRaw) { $v['verdict'] = 'owner_record_unreadable'; return $v }
+    $createdRaw = $recordMatch.Groups[4].Value
+    $writtenRaw = $recordMatch.Groups[5].Value
     $created = ConvertTo-PresentMonOwnerRecordUtc $createdRaw
     $written = ConvertTo-PresentMonOwnerRecordUtc $writtenRaw
     if ($null -eq $created -or $null -eq $written) { $v['verdict'] = 'owner_record_unreadable'; return $v }
@@ -2103,23 +2121,38 @@ function Get-PresentMonOwnPhaseBudgetSecond() {
     return 30
 }
 
-function Test-PresentMonOwnPhaseBudgetLeft($StartUtc, [int]$BudgetSeconds) {
-    # true while the phase is inside its budget; a clock that reads earlier than the phase start (a backward step) is no time left (r1 adversary pass 2 A3)
-    $nowUtc = (Get-Date).ToUniversalTime()
-    if ($nowUtc -lt $StartUtc) { return $false }
-    return (($nowUtc - $StartUtc).TotalSeconds -lt $BudgetSeconds)
+function Get-PresentMonOwnPhaseElapsedSecond($Clock) {
+    # r2 (r1 adversary pass 3 A4): the phase's elapsed seconds from its MONOTONIC clock (the Stopwatch the phase starts; its Elapsed never steps back, the wall clock can).
+    # A clock that cannot be read is $null (no time left)
+    if ($null -eq $Clock) { return $null }
+    $elapsed = $null
+    try { $elapsed = $Clock.Elapsed } catch { return $null }
+    if ($elapsed -isnot [TimeSpan]) { return $null }
+    return [double]$elapsed.TotalSeconds
+}
+
+function Test-PresentMonOwnPhaseBudgetLeft($Clock, [int]$BudgetSeconds) {
+    # true while the phase is inside its budget, measured on the monotonic clock only (r1 adversary pass 2 A3, pass 3 A4: a backward wall-clock step can no longer shorten it);
+    # an unreadable or negative reading is no time left
+    $elapsedSeconds = Get-PresentMonOwnPhaseElapsedSecond $Clock
+    if ($null -eq $elapsedSeconds -or $elapsedSeconds -lt 0) { return $false }
+    return ($elapsedSeconds -lt $BudgetSeconds)
 }
 
 function Invoke-PresentMonOwnSessionSweep() {
     # the own-name phase (see the header above Test-PresentMonOrdinalText). Its record is the sweep record's ownPhase; it never throws (an unexpected failure lands in error,
     # one candidate's in its own entry: r1 adversary A6). Its text is typed and path-free (r1 adversary pass 2 A10)
-    $phase = [ordered]@{ ran = $false; skippedReason = $null; sessions = @(); foreignBefore = @(); foreignAfter = @(); foreignLost = @(); foreignBeforeCount = 0; foreignAfterCount = 0; foreignLostCount = 0; intelServicePidsBefore = @(); intelServicePidsAfter = @(); listAttempts = 0; listError = $null; tokens = @(); error = $null }
+    $phase = [ordered]@{ ran = $false; skippedReason = $null; sessions = @(); foreignBefore = @(); foreignAfter = @(); foreignLost = @(); foreignBeforeCount = 0; foreignAfterCount = 0; foreignLostCount = 0; intelServicePidsBefore = @(); intelServicePidsAfter = @(); intelCensusError = $null; listAttempts = 0; listError = $null; tokens = @(); error = $null }
     try {
         if ([string]$Root -eq '') { $phase['skippedReason'] = 'agent_root_unset'; return $phase }
-        $phaseStartUtc = (Get-Date).ToUniversalTime()
+        # r2 (r1 adversary pass 3 A4): the budget runs on a monotonic Stopwatch, never on the wall clock
+        $phaseClock = [System.Diagnostics.Stopwatch]::StartNew()
         $budgetSeconds = Get-PresentMonOwnPhaseBudgetSecond
-        $intelBefore = @(Get-PresentMonIntelServicePid)
+        # r2 (r1 adversary pass 3 A5): a census that failed is recorded in intelCensusError and is never compared (it is no evidence that a service was lost)
+        $intelCensusBefore = Get-PresentMonIntelServicePid
+        $intelBefore = @($intelCensusBefore['pids'])
         $phase['intelServicePidsBefore'] = $intelBefore
+        if ($null -ne $intelCensusBefore['error']) { $phase['intelCensusError'] = 'before_' + $intelCensusBefore['error'] }
         # a. the first listing; a listing that fails (or shows no table) touches nothing
         $listing = Get-PresentMonEtsListing
         $phase['listAttempts'] = $listing.attempts
@@ -2161,7 +2194,7 @@ function Invoke-PresentMonOwnSessionSweep() {
                     else {
                         $beforeTerminate = Get-PresentMonOwnSessionRecheck -Name $name
                         if (-not (Test-PresentMonOrdinalText ([string]$beforeTerminate['verdict']) 'eligible')) { $entry['verdict'] = $beforeTerminate['verdict'] }
-                        elseif (-not (Test-PresentMonOwnPhaseBudgetLeft $phaseStartUtc $budgetSeconds)) { $entry['verdict'] = 'deferred_time_budget' }
+                        elseif (-not (Test-PresentMonOwnPhaseBudgetLeft $phaseClock $budgetSeconds)) { $entry['verdict'] = 'deferred_time_budget' }
                         else {
                             $acted += $name
                             $ownTerminate = Invoke-PresentMonSessionTerminate -SessionName $name -TimeoutSeconds 10
@@ -2172,7 +2205,7 @@ function Invoke-PresentMonOwnSessionSweep() {
                             if (Test-PresentMonOrdinalText $state 'listed') {
                                 $beforeStop = Get-PresentMonOwnSessionRecheck -Name $name
                                 if (-not (Test-PresentMonOrdinalText ([string]$beforeStop['verdict']) 'eligible')) { $entry['verdict'] = $beforeStop['verdict'] }
-                                elseif (-not (Test-PresentMonOwnPhaseBudgetLeft $phaseStartUtc $budgetSeconds)) { $entry['verdict'] = 'stop_failed_time_budget' }
+                                elseif (-not (Test-PresentMonOwnPhaseBudgetLeft $phaseClock $budgetSeconds)) { $entry['verdict'] = 'stop_failed_time_budget' }
                                 else {
                                     # the same deadline as every other logman call (Get-PresentMonLogmanTimeoutSecond), read into a local first
                                     $ownLogmanTimeout = Get-PresentMonLogmanTimeoutSecond
@@ -2227,9 +2260,11 @@ function Invoke-PresentMonOwnSessionSweep() {
                 if ($lost.Count -gt 0) { $phase['tokens'] = @($phase['tokens']) + @('PRESENTMON_SWEEP_FOREIGN_SESSION_LOST') }
             }
         }
-        $intelAfter = @(Get-PresentMonIntelServicePid)
+        $intelCensusAfter = Get-PresentMonIntelServicePid
+        $intelAfter = @($intelCensusAfter['pids'])
         $phase['intelServicePidsAfter'] = $intelAfter
-        if (@($intelBefore | Where-Object { $intelAfter -notcontains $_ }).Count -gt 0 -and @($phase['tokens']) -notcontains 'PRESENTMON_SWEEP_FOREIGN_SESSION_LOST') { $phase['tokens'] = @($phase['tokens']) + @('PRESENTMON_SWEEP_FOREIGN_SESSION_LOST') }
+        if ($null -ne $intelCensusAfter['error']) { $phase['intelCensusError'] = @(@($phase['intelCensusError']) + @('after_' + $intelCensusAfter['error']) | Where-Object { $null -ne $_ }) -join ',' }
+        if ($null -eq $intelCensusBefore['error'] -and $null -eq $intelCensusAfter['error'] -and @($intelBefore | Where-Object { $intelAfter -notcontains $_ }).Count -gt 0 -and @($phase['tokens']) -notcontains 'PRESENTMON_SWEEP_FOREIGN_SESSION_LOST') { $phase['tokens'] = @($phase['tokens']) + @('PRESENTMON_SWEEP_FOREIGN_SESSION_LOST') }
     } catch {
         $phase['error'] = 'phase_failed'
     }
