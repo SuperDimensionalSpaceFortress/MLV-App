@@ -10013,7 +10013,9 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
                       {"metric": "corePartitionEMask", "op": "eq", "value": "0xFFFF0000"},
                       {"metric": "corePartitionLogicalCpus", "op": "eq", "value": 32},
                       # r8 (adversary e383b5db A4): eight physical P cores (two threads each), never sixteen single-thread ones with the same masks
-                      {"metric": "corePartitionPCores", "op": "eq", "value": 8}]
+                      {"metric": "corePartitionPCores", "op": "eq", "value": 8},
+                      # r8 pass c30eed86 A4: and sixteen physical E cores, so the helper's E CPUs 18 and 19 are two cores
+                      {"metric": "corePartitionECores", "op": "eq", "value": 16}]
 
     def setUp(self) -> None:
         try:
@@ -10077,9 +10079,10 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
             return all(c["op"] == "eq" and summary.get(c["metric"]) == c["value"] for c in criteria)
         base = {"lookAssistForced": True, "lookFlavorReported": "cinematic", "corePartitionTopologyOk": True, "appAffinityObserved": self.ALL,
                 "benchAffinityApplied": True, "helperAffinityApplied": True, "corePartitionPMask": "0x0FFFF", "corePartitionEMask": "0xFFFF0000",
-                "corePartitionLogicalCpus": 32, "corePartitionPCores": 8}
+                "corePartitionLogicalCpus": 32, "corePartitionPCores": 8, "corePartitionECores": 16}
         bad = {"helper drifted": {"helperAffinityApplied": False}, "helper unread": {"helperAffinityApplied": None},
                "16 single-thread P cores": {"corePartitionPCores": 16}, "P cores unread": {"corePartitionPCores": None},
+               "8 two-thread E cores": {"corePartitionECores": 8}, "E cores unread": {"corePartitionECores": None},
                "E cluster offline": {"corePartitionEMask": "0xFFF0000", "corePartitionLogicalCpus": 28},
                "count only": {"corePartitionLogicalCpus": 28}, "P differs": {"corePartitionPMask": "0x000FF"}, "topology unread": {"corePartitionPMask": None}}
         self.assertEqual(len(HYBRID_UM_LEGS), 6)
@@ -10113,6 +10116,17 @@ class HybridPCoreLegSpecTests(unittest.TestCase):
         for want, actual, expected in ((0, 3, True), (0, "3", False), (0, True, False), (1, 0, True)):
             cases.append((f"ne {want!r} vs {actual!r}", [{"metric": "m", "op": "ne", "value": want}], {"m": actual}, expected))
         cases.append(("string eq", [{"metric": "m", "op": "eq", "value": "cinematic"}], {"m": "cinematic"}, True))
+        # r8 pass c30eed86 A5: a string value is met only by a string (`$true -eq '0x0FFFF'` is true); the hybrid mask gates on an unpinned arm too
+        unpinned = json.loads((DV / next(rel for rel in HYBRID_UM_LEGS if "-unpinned-" in rel)).read_text(encoding="utf-8"))
+        ugood = {k: v for k, v in good.items() if k != "benchAffinityApplied"}
+        cases.append(("unpinned good", unpinned["criteria"]["acceptance"]["cpu"], ugood, True))
+        for metric in ("appAffinityObserved", "corePartitionPMask", "corePartitionEMask"):
+            cases.append((f"unpinned {metric} true", unpinned["criteria"]["acceptance"]["cpu"], dict(ugood, **{metric: True}), False))
+        cases.append(("pinned PMask true", spec["criteria"]["acceptance"]["cpu"], dict(good, corePartitionPMask=True), False))
+        for want, actual, expected in (("5", 5, False), ("x", True, False), ("x", "x", True), ("x", ["x"], False)):
+            cases.append((f"eq {want!r} vs {actual!r}", [{"metric": "m", "op": "eq", "value": want}], {"m": actual}, expected))
+        cases.append(("ne 'x' vs true", [{"metric": "m", "op": "ne", "value": "x"}], {"m": True}, False))
+        cases.append(("ne 'x' vs 'y'", [{"metric": "m", "op": "ne", "value": "x"}], {"m": "y"}, True))
         script = ("Import-Module '" + str(DV / "DualVenueRunner.psm1") + "' -Force\n"
                   "$out = foreach ($c in ($env:DVE_CASES | ConvertFrom-Json)) { [bool](Test-DvCriteria -Criteria $c.criteria -Metrics $c.metrics).pass }\n"
                   "ConvertTo-Json -Compress -InputObject @($out)\n")

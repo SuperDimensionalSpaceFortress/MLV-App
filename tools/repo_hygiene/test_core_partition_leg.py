@@ -96,7 +96,7 @@ EOL_FIELDS = {
 SCALAR_NAMES = ["corePartitionTelemetry", "corePartitionTopologyOk", "appAffinityObserved", "benchAffinityRequested", "benchAffinityApplied", "partitionLoadMask",
                 "partitionLoadThreads", "partitionLoadApplied", "partitionLoadGBps", "pkgWattsMean", "pkgWattsMax", "pkgTempCMean", "pkgTempCMax", "pkgThrottledRows",
                 "pkgTempCAtStart", "pcoreMHzMean", "ecoreMHzMean", "pcoreParkedSampleFraction", "playbackWorkerThreads",
-                "helperAffinityApplied", "corePartitionPMask", "corePartitionEMask", "corePartitionLogicalCpus", "corePartitionPCores", "corePartitionNullReasons"]
+                "helperAffinityApplied", "corePartitionPMask", "corePartitionEMask", "corePartitionLogicalCpus", "corePartitionPCores", "corePartitionECores", "corePartitionNullReasons"]
 REGION = re.compile(r"(?ms)^[ \t]*" + re.escape(OPEN) + r"\n.*?^[ \t]*" + re.escape(CLOSE) + r"\n")
 
 
@@ -1348,6 +1348,12 @@ class CorePartitionGeneratorTests(unittest.TestCase):
             # r8: the fold and the P-core count run in the job (the helper's command line has no room for them)
             self.assertNotIn("Get-CorePartitionAffinityFold", src, f.name)
             self.assertNotIn("helperAffinityAnd", src, f.name)
+            # r8 pass c30eed86 A1 (class): every core-partition function the generated job calls is defined in it
+            job = f.read_text(encoding="utf-8")
+            defined = set(re.findall(r"(?m)^\s*function ([A-Za-z]+-CorePartition\w+)", job))
+            called = set(re.findall(r"(?<![\w$:{-])([A-Z][a-z]+(?:From|To)?-CorePartition\w+)\b(?!\})", job))
+            self.assertTrue({"Get-CorePartitionAffinityFold", "Get-CorePartitionPCoreCount"} <= defined, f.name)
+            self.assertEqual(sorted(called - defined), [], f.name)
             # r4 (adversary e383b5db A1): both unread app polls break the fold (the failed affinity read and the unknown liveness)
             self.assertEqual(src.count("$q.r.affinityOr=-1"), 2, f.name)
             self.assertLess(len(m.group(1)), 32000)
@@ -2037,7 +2043,7 @@ foreach ($c in $cases) {
         errors = @($corePartitionErrors)
         # core-partition.json carries no refused record, and the summary scalars were computed (the summary line's input)
         publishedHelper = $(if ($null -ne $global:cpSaved) { $null -ne $global:cpSaved.helper } else { 'not-published' })
-        scalars = ($null -ne $s -and @($s.Keys).Count -eq 25)
+        scalars = ($null -ne $s -and @($s.Keys).Count -eq 26)
         status = $(if ($null -ne $global:cpStatus) { [ordered]@{ why = $global:cpStatus.why; stage = $global:cpStatus.stage; staleRecordOnDisk = $global:cpStatus.staleRecordOnDisk; errors = @($global:cpStatus.errors) } })
     }
   } catch { $out[$c.name] = [ordered]@{ threw = [string]$_.Exception.Message } }
@@ -5805,13 +5811,33 @@ $r.pCoresShape = @((Test-CorePartitionHelperRecordShape (RecWith ((RecTopo $c8) 
 # r8 (adversary e383b5db A3) at the scalar: a record with helperPolls (stopwatch ms) and monoBaseMs is folded against the job's end stamp
 # (-HelperEndMonoMs, QPC ms). monoBaseMs 1000000, reads every 200 ms from 8400 to 31000 ms, a drift (65535) at 30200 ms; end 1030000 (= 30000 on the
 # helper's base) puts the drift after the end, end 1030400 puts it inside.
-$polls = (@(for ($t = 8400; $t -le 31000; $t += 200) { '[' + $t + ',' + $(if ($t -eq 30200) { 65535 } else { 786432 }) + ']' }) -join ',')
+# r8 pass c30eed86 A3: the reads carry raw QPC ticks (Stopwatch.GetTimestamp), here the ticks of QPC ms 1000000 + t
+$FQ = [double][Diagnostics.Stopwatch]::Frequency
+function Tk([double]$Ms) { [int64][math]::Round($Ms * $FQ / 1000) }
+$polls = (@(for ($t = 8400; $t -le 31000; $t += 200) { '[' + (Tk (1000000 + $t)) + ',' + $(if ($t -eq 30200) { 65535 } else { 786432 }) + ']' }) -join ',')
+$pollsUnread = (@(for ($t = 8400; $t -le 31000; $t += 200) { '[' + (Tk (1000000 + $t)) + ',' + $(if ($t -eq 9000) { -1 } else { 786432 }) + ']' }) -join ',')
 function RecPolls([string]$Polls, [string]$Base = ',"monoBaseMs":1000000') { RecWith ('"helperPolls":[' + $Polls + ']' + $Base) }
 $hasEnd = (Get-Command Get-CorePartitionScalars).Parameters.ContainsKey('HelperEndMonoMs')
 function SE($Rec, $End) { $x = @{}; if ($hasEnd) { $x.HelperEndMonoMs = $End }; Get-CorePartitionScalars $Rec $feed $p 0 0 $w $null $false @mp -HelperAffinity 786432 @x }
 $r.pollScalar = @((SE (RecPolls $polls) 1030000).helperAffinityApplied, (SE (RecPolls $polls) 1030400).helperAffinityApplied, (SE (RecPolls $polls) $null).helperAffinityApplied,
-    (SE (RecPolls $polls '') 1030000).helperAffinityApplied, (SE (RecPolls '') 1030000).helperAffinityApplied, (SE (RecPolls ($polls -replace '\[9000,786432\]', '[9000,-1]')) 1030000).helperAffinityApplied)
+    (SE (RecPolls $polls '') 1030000).helperAffinityApplied, (SE (RecPolls '') 1030000).helperAffinityApplied, (SE (RecPolls $pollsUnread) 1030000).helperAffinityApplied)
 $r.pollShape = @((Test-CorePartitionHelperRecordShape (RecPolls '[8400]')), (Test-CorePartitionHelperRecordShape (RecPolls '[8400,true]')), (Test-CorePartitionHelperRecordShape (RecPolls '[null,786432]')), (Test-CorePartitionHelperRecordShape (RecPolls $polls)))
+# r8 pass c30eed86. A3: each read carries the raw QPC timestamp (Stopwatch.GetTimestamp), so no origin (monoBaseMs) can shift it; the job converts it
+# with the formula of Get-CorePartitionMonoMs. Reads at QPC ms 1009400..1031000 every 200 ms, the drift at 1030200 ms; monoBaseMs is a wrong origin (0).
+$F = [double][Diagnostics.Stopwatch]::Frequency
+$qpolls = (@(for ($t = 1009400; $t -le 1031000; $t += 200) { '[' + [int64][math]::Round($t * $F / 1000) + ',' + $(if ($t -eq 1030200) { 65535 } else { 786432 }) + ']' }) -join ',')
+$r.qpcScalar = @((SE (RecPolls $qpolls ',"monoBaseMs":0') 1030000).helperAffinityApplied, (SE (RecPolls $qpolls ',"monoBaseMs":0') 1030400).helperAffinityApplied)
+# A2: a final observation (after the stop) that drifted with every in-window read on the mask is no window evidence: the fold alone decides
+$recA2 = ('{"topologyCheck":{"ok":true,"reason":null,"pMask":65535,"eMask":4294901760,"logical":32},"helperPolls":[' + $qpolls + '],"monoBaseMs":0,"helperAffinityObserved":65535,"app":{"pid":5000,"startUtcTicks":639286128040000000,' + $steady + '},"load":{"seconds":0.0,"bytes":0,"joined":true},"samples":[],' + $one + '}') | ConvertFrom-Json
+$r.finalAfterEnd = (SE $recA2 1030000).helperAffinityApplied
+# A4: the E side too: eight two-thread E cores (helper bits 18 and 19 on one core) are not sixteen single-thread E cores
+$cE8 = [ordered]@{}; foreach ($k in $c8.Keys) { $b = [int]($k.Split(',')[1]); $cE8[$k] = $(if ($b -lt 16) { $c8[$k] } else { [int64](9000 + 48 * [math]::Floor($b / 2)) }) }
+$hasLow = $hasCount -and (Get-Command Get-CorePartitionPCoreCount).Parameters.ContainsKey('Lower')
+$r.eCores = $(if ($hasLow) { @((Get-CorePartitionPCoreCount $m16 $c8 -Lower), (Get-CorePartitionPCoreCount $m16 $cE8 -Lower), (Get-CorePartitionPCoreCount $m16 $cE8)) } else { $null })
+$r.eCoresScalar = @((S (RecWith (RecTopo $c8)) $p).corePartitionECores, (S (RecWith (RecTopo $cE8)) $p).corePartitionECores)
+# A7 / A8: numeric text in a read pair or a core id, and a class that is not a number, make the record unusable (the writer emits numbers only)
+$r.textShape = @((Test-CorePartitionHelperRecordShape (RecPolls '[8400,"786432"]')), (Test-CorePartitionHelperRecordShape (RecPolls '["8400",786432]')),
+    (Test-CorePartitionHelperRecordShape (RecWith ((RecTopo $c8) -replace '"0,3":1048', '"0,3":"1048"'))), (Test-CorePartitionHelperRecordShape (RecWith ((RecTopo $c8) -replace '"0,0":1,', '"0,0":"oops",'))))
 $r | ConvertTo-Json -Depth 6 -Compress
 """
 
@@ -5917,8 +5943,27 @@ class HybridPCoreJobScalarTests(unittest.TestCase):
         """Adversary e383b5db A3 at the scalar: the drift read at 30200 ms (helper base) is outside a window that ends at 30000 and inside one that ends
         at 30400. No end stamp, no monoBaseMs, no read, or an unread read inside the window fails helperAffinityApplied; a pair that is not two
         numbers makes the record unusable."""
-        self.assertEqual(self.r["pollScalar"], [True, False, False, False, False, False])
+        # r8 pass c30eed86 A3: the 4th row (no monoBaseMs) passes now: raw QPC reads need no origin
+        self.assertEqual(self.r["pollScalar"], [True, False, False, True, False, False])
         self.assertEqual(self.r["pollShape"], ["helper-record-malformed"] * 3 + [None])
+
+    def test_r8b_the_reads_carry_raw_qpc_and_the_final_read_after_the_end_never_decides(self) -> None:
+        """Adversary c30eed86 A3: an origin (monoBaseMs) taken apart from the stopwatch shifted every read; raw QPC timestamps cannot be shifted, so a
+        wrong monoBaseMs changes nothing. A2: a final observation after the stop that drifted is outside the window and cannot fail it."""
+        self.assertEqual(self.r["qpcScalar"], [True, False])
+        self.assertIs(self.r["finalAfterEnd"], True)
+
+    def test_r8b_the_e_side_counts_physical_cores_too(self) -> None:
+        """Adversary c30eed86 A4: sixteen E logical CPUs on eight two-thread cores (helper bits 18 and 19 sharing one) are not the documented sixteen
+        single-thread E cores; the job publishes corePartitionECores and every arm gates it on 16."""
+        self.assertIsNotNone(self.r["eCores"], "Get-CorePartitionPCoreCount -Lower is missing")
+        self.assertEqual(self.r["eCores"], [16, 8, 8])
+        self.assertEqual(self.r["eCoresScalar"], [16, 8])
+
+    def test_r8b_numeric_text_and_a_non_numeric_class_make_the_record_unusable(self) -> None:
+        """Adversary c30eed86 A7 / A8: the helper writes JSON numbers only, so text in a read pair or a core id, or a class that is not a number, is a
+        record nobody wrote; it is refused at the shape check, never cast (and thrown) in scoring."""
+        self.assertEqual(self.r["textShape"], ["helper-record-malformed"] * 4)
 
 
 if __name__ == "__main__":
