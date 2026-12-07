@@ -8617,8 +8617,17 @@ bool MainWindow::reportUnattended( const QString &text, bool isError )
 int MainWindow::runReceiptParity(const QString & clipPath, const QString & receiptPath, int frameIndex, const QString & reportPath)
 {
     QTextStream err( stderr );
+    /* Both paths read the receipt as authored, with Look Assist off: the GUI runs Look Assist
+     * asynchronously after the first settled frame, which is not a receipt-to-pixels question.
+     * r22 (sol A3 on da98518c): the receipt names inputs of its own (the dark frame clip, the LUT), so it is read before
+     * anything is removed. A receipt that does not load ends the run below, after the removal (r15 A9); whatever names it
+     * yielded are checked all the same. */
+    ReceiptSettings guiReceipt;
+    QString receiptError;
+    const bool receiptLoaded = ReceiptLoader::loadFromFile( receiptPath, &guiReceipt, &receiptError );
+    const QStringList receiptFiles = QStringList() << guiReceipt.darkFrameFileName() << guiReceipt.lutName();
     /* r17 (sol S1): the removal below would delete the run's own clip or receipt when --output names one of them */
-    if( receipt_parity::outputNamesAnInput( reportPath, clipPath, receiptPath ) )
+    if( receipt_parity::outputNamesAnInput( reportPath, clipPath, receiptPath, receiptFiles ) )
     {
         err << "[PARITY] ERROR: --output is the --input clip or the --receipt; name a new report file: " << reportPath << "\n";
         return 2;
@@ -8637,11 +8646,7 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     QStringList problems;
     UnattendedScope unattended( m_unattendedProblems, &problems );
 
-    /* Both paths read the receipt as authored, with Look Assist off: the GUI runs Look Assist
-     * asynchronously after the first settled frame, which is not a receipt-to-pixels question. */
-    ReceiptSettings guiReceipt;
-    QString receiptError;
-    if( !ReceiptLoader::loadFromFile( receiptPath, &guiReceipt, &receiptError ) )
+    if( !receiptLoaded )
     {
         err << "[PARITY] ERROR: failed to load receipt: " << receiptPath << " " << receiptError << "\n";
         return 5;
