@@ -97,16 +97,18 @@ inline uint32_t resumeCutInForLevels( uint32_t advancedCutIn, uint32_t cutIn, co
  * QLockFile::LockError value after tryLock (0 NoError, 1 LockFailedError, 2 PermissionError, 3 UnknownError). */
 inline bool clipFolderLockAdmits( bool locked, int lockError )
 {
-    return locked || lockError != 1;
+    /* only a lock this attempt holds admits it: a lock refused for any reason (another live holder, a permission the
+     * output root denies, an unknown error) leaves the folder's single-writer guarantee unproven, so the clip fails */
+    return locked && lockError == 0;
 }
 
 /* r16 (adversary dcdaa39e A6): whether the levels record, published with the DNG properties digest atPublish, still
- * describes every frame once the export ends with the file's digest afterExport. */
+ * describes every frame once the export ends with the file's digest afterExport. dng_fill_header re-reads the file for
+ * every frame, so a digest that changed (or a file created or removed) during the export means mixed frames, and an
+ * unreadable file was never known. */
 inline bool propertiesDigestStood( const std::string &atPublish, const std::string &afterExport )
 {
-    (void)atPublish;
-    (void)afterExport;
-    return true;
+    return atPublish == afterExport && afterExport != "unreadable";
 }
 
 } // namespace batch_resume

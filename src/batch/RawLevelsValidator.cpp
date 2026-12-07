@@ -296,6 +296,10 @@ bool stampMatches( ReceiptSettings *receipt, int headerBlack, int headerWhite, c
     /* r6 pass 7 (b6d19a48 A6): the pair check guards a reused AUTO result only. A User / Pasted pair is deliberate and
      * kept whatever the measurement says, so re-measuring it on every open (five uncached reads) changes nothing. */
     const bool deliberate = receipt->rawLevelsSource() == SourceUser || receipt->rawLevelsSource() == SourcePasted;
+    /* r16 (adversary dcdaa39e A2): a pasted receipt is vouched for by a judgement that left its pair standing
+     * (claimJudgedHere); every other source by a stamp whose verdict judged the header (stampMeasuredHere). A stamp judged
+     * against a pasted claim never vouches for the header, and a header judgement never for a pasted claim. */
+    const bool vouched = receipt->rawLevelsSource() == SourcePasted ? claimJudgedHere( receipt ) : stampMeasuredHere( receipt );
     if( receipt->rawLevelsValidatorVersion() != kValidatorVersion
      || ( !deliberate && !pairIsWritable( receipt->rawBlack(), receipt->rawWhite(), headerBlack, headerWhite, bpp ) )
      || receipt->rawLevelsHeaderBlack() != headerBlack
@@ -305,7 +309,7 @@ bool stampMatches( ReceiptSettings *receipt, int headerBlack, int headerWhite, c
      || receipt->rawBlack() == -1
      || receipt->rawWhite() == -1
      || !storedVerdictIsMeasured( receipt, nullptr, nullptr )
-     || !stampMeasuredHere( receipt ) /* r12 (sol r9 B5): a receipt-borne claim is never a measurement */ )
+     || !vouched /* r12 (sol r9 B5): a receipt-borne claim is never a measurement */ )
         return false;
     return true;
 }
@@ -817,6 +821,9 @@ QString clipKey( mlvObject_t *mlvObject )
           * and the video class: packed width, LJ92 / JPEG2K) are identity too */
          + QStringLiteral( "|f%1.%2" ).arg( QString::number( mlvObject->RAWI.raw_info.bits_per_pixel ),
                                             QString::number( static_cast<qulonglong>( mlvObject->MLVI.videoClass ) ) )
+         /* r16 (adversary dcdaa39e A3): and the camera model, which picks the canonical black the verdict judges
+          * against (canonicalBlack: 1792 or 2048 at 14 bits) */
+         + QStringLiteral( "|m%1" ).arg( QString::number( static_cast<qulonglong>( getMlvCameraModel( mlvObject ) ), 16 ) )
          + linearisationDigest( mlvObject )
          + payloadDigest( mlvObject ); /* "|h!" stays last: stampMatches tests the key's end */
 }
@@ -1012,17 +1019,32 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         r.measured = true;
         const bool complete = verdictIsComplete( r.verdict, input.frameCount );
         stamp( receipt, r.verdict, input.headerBlack, input.headerWhite, key, complete );
-        /* r12 (sol r9 B5): only a complete measurement made here becomes a reusable stamp */
-        if( complete ) recordMeasuredStamp( receipt );
+        /* r12 (sol r9 B5): only a complete measurement made here becomes a reusable stamp.
+         * r16 (adversary dcdaa39e A2): and only one whose verdict judged the HEADER: the stamp records the real header,
+         * so a verdict judged against a pasted claim (agrees = "the data supports the claim") read as a header verdict
+         * vouched for a header the data contradicts. The pasted branch records what its judgement left standing. */
+        if( complete && judged.headerBlack == input.headerBlack && judged.headerWhite == input.headerWhite )
+            recordMeasuredStamp( receipt );
     };
     auto applyVerdict = [&]()
     {
+        /* r16 (adversary dcdaa39e A4): only a COMPLETE measurement takes the levels. An incomplete one (a sampled frame
+         * that did not read, the budget, a one-frame view) can still decide from the frames it read, but it is stamped
+         * version 0 and re-measured on the next open, so it owns nothing: the header pair stays, unowned (legacy), and
+         * headless Look Assist applies fork/master's correction meanwhile. */
+        const bool complete = verdictIsComplete( r.verdict, input.frameCount );
+        if( !complete )
+        {
+            receipt->setRawBlack( input.headerBlack * 10 );
+            receipt->setRawWhite( input.headerWhite );
+            receipt->setRawLevelsSource( SourceLegacy );
+            return;
+        }
         receipt->setRawBlack( r.verdict.blackToApply * 10 );
         receipt->setRawWhite( r.verdict.whiteToApply );
         /* r13 (fable / opus key3 r12 B1): only a verdict that DECIDED a level takes the levels (source auto). A full
-         * abstention, which includes every incomplete measurement (frames / budget / error abstain both), decided nothing:
-         * the levels stay unowned (legacy, the header pair) so headless Look Assist still applies fork/master's correction,
-         * as the GUI does. A decided level stays auto even when the stamp is not reusable; levelsOwnership says which. */
+         * abstention decided nothing: the levels stay unowned (legacy, the header pair) so headless Look Assist still
+         * applies fork/master's correction, as the GUI does. levelsOwnership says which decided level is owned. */
         const bool decided = r.verdict.black != Decision::Abstain
                           || r.verdict.white != Decision::Abstain;
         receipt->setRawLevelsSource( decided ? SourceAuto : SourceLegacy );
@@ -1078,8 +1100,6 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             if( stampCurrent && claimJudgedHere( receipt ) ) r.action = QStringLiteral( "kept_pasted" );
             else if( policy.enabled )
             {
-                const int claimBlackX10 = receipt->rawBlack();
-                const int claimWhite = receipt->rawWhite();
                 /* r12 (sol r9 B1): the pasted pair is a CLAIM, and the data is judged against it, not through the
                  * header's verdict: CORRECTED then means "the data contradicts the pasted value" and AGREES "the data
                  * supports it". A component left at -1 claims the header. (Judged against the header, a pasted 16200 over
@@ -1106,12 +1126,11 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
                     corrected = true;
                 }
                 if( corrected && autoLevelsMatchStamp( receipt ) ) receipt->setRawLevelsSource( SourceAuto );
-                /* r15 (sol r14 B4): a complete judgement vouches for the claim it judged and for the pair it left */
-                if( complete )
-                {
-                    recordJudgedClaim( receipt, claimBlackX10, claimWhite );
-                    recordJudgedClaim( receipt, receipt->rawBlack(), receipt->rawWhite() );
-                }
+                /* r15 (sol r14 B4): a complete judgement vouches for the pair it left standing.
+                 * r16 (adversary dcdaa39e A1): and ONLY for that pair: a claim it corrected was contradicted, so recording
+                 * it as judged kept the rejected 16200 on its next open with zero reads. An uncorrected claim is the pair
+                 * left standing. */
+                if( complete ) recordJudgedClaim( receipt, receipt->rawBlack(), receipt->rawWhite() );
                 r.action = corrected ? QStringLiteral( "pasted_corrected" ) : QStringLiteral( "kept_pasted_measured" );
             }
             else r.action = QStringLiteral( "kept_pasted" );

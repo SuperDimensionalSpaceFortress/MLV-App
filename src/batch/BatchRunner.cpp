@@ -41,6 +41,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <climits>
+#include <cstdint>
 
 #include <cstdio>
 #include <cwchar>
@@ -54,6 +55,14 @@
 extern "C" __declspec(dllimport) int __stdcall MoveFileExW( const wchar_t *from, const wchar_t *to, unsigned long flags );
 /* adversary 6689da93 A1: and the one the resume sweep asks whether a drive is a network drive (UINT GetDriveTypeW(LPCWSTR)) */
 extern "C" __declspec(dllimport) unsigned int __stdcall GetDriveTypeW( const wchar_t *root );
+/* r16 (adversary dcdaa39e A5): and the three the clip folder lock resolves a junction / symlink with (HANDLE CreateFileW,
+ * DWORD GetFinalPathNameByHandleW, BOOL CloseHandle), declared as <windows.h> declares them */
+extern "C" __declspec(dllimport) void * __stdcall CreateFileW( const wchar_t *name, unsigned long access, unsigned long share,
+                                                               void *security, unsigned long disposition,
+                                                               unsigned long flags, void *templateFile );
+extern "C" __declspec(dllimport) unsigned long __stdcall GetFinalPathNameByHandleW( void *file, wchar_t *path,
+                                                                                    unsigned long size, unsigned long flags );
+extern "C" __declspec(dllimport) int __stdcall CloseHandle( void *object );
 #endif
 
 #include "../../platform/qt/ExportCodecIds.h"
@@ -625,6 +634,41 @@ bool BatchRunner::resumeFolderIsNetworkStorage( const QString &folder, const QBy
 static QString cdngLevelsRecordPath( const QString &outputRoot, const QString &baseName )
 {
     return QDir( outputRoot + QStringLiteral("/") + baseName ).filePath( baseName + QStringLiteral(".rawlevels") );
+}
+
+/* r16 (adversary dcdaa39e A5): the clip folder lock is named after the folder's FINAL path (junctions and symlinks
+ * resolved), so every path that reaches one folder (<outA>/<clip> and <outB>/<clip> junctioned to it) takes the one lock
+ * beside its target: <final folder>.rawlevels.lock. A folder that does not exist yet is named under the output root's final
+ * path. Unresolvable paths fall back to the absolute path. */
+static QString finalPathOf( const QString &path )
+{
+#ifdef Q_OS_WIN
+    const std::wstring native = QDir::toNativeSeparators( QFileInfo( path ).absoluteFilePath() ).toStdWString();
+    /* FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (a directory handle) */
+    void *handle = CreateFileW( native.c_str(), 0, 0x7, nullptr, 3, 0x02000000, nullptr );
+    if( handle == reinterpret_cast<void *>( static_cast<intptr_t>( -1 ) ) ) return QString();
+    std::vector<wchar_t> buffer( 32768 );
+    const unsigned long n = GetFinalPathNameByHandleW( handle, buffer.data(), static_cast<unsigned long>( buffer.size() ), 0 );
+    CloseHandle( handle );
+    if( n == 0 || n >= buffer.size() ) return QString();
+    QString resolved = QString::fromWCharArray( buffer.data(), static_cast<int>( n ) );
+    if( resolved.startsWith( QStringLiteral( "\\\\?\\UNC\\" ) ) ) resolved = QStringLiteral( "\\\\" ) + resolved.mid( 8 );
+    else if( resolved.startsWith( QStringLiteral( "\\\\?\\" ) ) ) resolved = resolved.mid( 4 );
+    return QDir::fromNativeSeparators( resolved );
+#else
+    return QFileInfo( path ).canonicalFilePath();
+#endif
+}
+
+static QString clipFolderLockPath( const QString &outputRoot, const QString &baseName )
+{
+    QString folder = finalPathOf( QDir( outputRoot ).filePath( baseName ) );
+    if( folder.isEmpty() )
+    {
+        const QString root = finalPathOf( outputRoot );
+        folder = ( root.isEmpty() ? QDir( outputRoot ).absolutePath() : root ) + QStringLiteral( "/" ) + baseName;
+    }
+    return folder + QStringLiteral( ".rawlevels.lock" );
 }
 
 /* r8 (adversary b6d19a48 A4): false when the folder, the open, the write or the commit fails (QSaveFile then leaves no
@@ -2178,17 +2222,22 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
      * mixed folder already_complete. <outputRoot>/<clip>.rawlevels.lock is held from the resume scan until the export
      * ends (released when this function returns). A lock held by a live process (this one included: another thread) fails
      * the clip before anything is read or removed; a lock left by a dead process is taken over (QLockFile). Age never makes
-     * a lock stale (staleLockTime 0): an export can outlast any fixed age. A lock that cannot be created for another
-     * reason (a read-only output root) is not this check's to report: the export's own error says what failed. */
+     * a lock stale (staleLockTime 0): an export can outlast any fixed age.
+     * r16 (adversary dcdaa39e A5): a lock that cannot be taken for ANY reason fails the clip (batch_resume::
+     * clipFolderLockAdmits): an output root that denies file creation while the clip folder stays writable let two
+     * attempts write one folder. The lock is named after the folder's final path (clipFolderLockPath), so a junctioned
+     * or symlinked path to the same folder takes the same lock. */
     QDir().mkpath( outputRoot );
-    QLockFile clipFolderLock( QDir( outputRoot ).filePath( baseName + QStringLiteral(".rawlevels.lock") ) );
+    QLockFile clipFolderLock( clipFolderLockPath( outputRoot, baseName ) );
     clipFolderLock.setStaleLockTime( 0 );
     const bool clipFolderLocked = clipFolderLock.tryLock( 0 );
     if( !batch_resume::clipFolderLockAdmits( clipFolderLocked, static_cast<int>( clipFolderLock.error() ) ) )
     {
         result.success = false;
-        result.errorMessage = QStringLiteral("output folder busy: another export of this clip holds %1.rawlevels.lock")
-                                  .arg( baseName );
+        result.errorMessage = clipFolderLock.error() == QLockFile::LockFailedError
+            ? QStringLiteral("output folder busy: another export of this clip holds %1.rawlevels.lock").arg( baseName )
+            : QStringLiteral("output folder lock unavailable: %1.rawlevels.lock could not be created (error %2)")
+                  .arg( baseName, QString::number( static_cast<int>( clipFolderLock.error() ) ) );
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
         return result;
@@ -2312,6 +2361,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     const QString levelsRecordPath = cdngLevelsRecordPath( outputRoot, baseName );
     bool levelsRecordCurrent = false;
     std::string levelsRecordText;
+    /* r16 (adversary dcdaa39e A6): the properties digest the record names, compared again once the export ends */
+    const std::string propertiesAtPublish = dngPropertiesDigest();
     const int cdngCodecProfile =
         CODEC_CDNG + normalizedBatchCdngCodecOffset( BatchContext::cdngCodecOffset() );
     {
@@ -2319,7 +2370,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         const std::string levelsRecord = batch_resume::rawLevelsRecord(
             static_cast<int>( getMlvBlackLevel( mlvObject ) ), static_cast<int>( getMlvWhiteLevel( mlvObject ) ),
             receipt->rawLevelsSource(), receipt->rawFixesEnabled(), llrpGetDualIsoMode( mlvObject ), cdngCodecProfile,
-            dngPropertiesDigest() );
+            propertiesAtPublish );
         std::string priorRecord;
         {
             QFile prior( levelsRecordPath );
@@ -2451,6 +2502,19 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         lookAssistApplied,
         receipt->exposure()
     );
+    /* r16 (adversary dcdaa39e A6): dng_fill_header re-reads the properties file for every frame, so a file that changed
+     * during the export left frames written under different levels beneath a record naming one digest (and, once the file
+     * was restored, a --resume reported the mixed folder already_complete). Then the record is withdrawn and the clip
+     * fails: the next --resume credits nothing and rewrites the range. */
+    const std::string propertiesAfterExport = dngPropertiesDigest();
+    if( !batch_resume::propertiesDigestStood( propertiesAtPublish, propertiesAfterExport ) )
+    {
+        QFile::remove( levelsRecordPath );
+        result.success = false;
+        result.errorMessage = QStringLiteral("DNG properties file changed during the export: frames may carry different levels; "
+                                             "the RAW levels record was withdrawn, so a later --resume rewrites the range");
+        BatchLogger::err( QStringLiteral("[BATCH] WARNING %1: %2\n").arg( baseName, result.errorMessage ) );
+    }
     /* Clean up */
     freeMlvObject( mlvObject );
     freeProcessingObject( processingObject );
