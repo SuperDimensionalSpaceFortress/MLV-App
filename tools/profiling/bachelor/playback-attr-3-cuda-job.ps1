@@ -3780,8 +3780,10 @@ if ($null -ne $presentMonWaitError) {
     # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
     # the sample rides only where the runner can still write a PASS/FAIL receipt: the counters are present (adversary A1 on c42da8ac); without them the receipt is a
     # typed INVALID (backend not derivable) and the leg keeps today's QUIET_PRELOAD_UNKNOWN. A receipt downgraded later is never counted either (the batch and the chain
-    # count a PRESENTMON_UNAVAILABLE leg only with a PASS/FAIL outcome: VenueChain.psm1 Test-VenueLegTerminalSampleCountable).
-    if ($null -ne $waitFailureGpuSummary -and $null -ne $waitFailureGpuFramesTotal) { $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }
+    # count a PRESENTMON_UNAVAILABLE leg only with a PASS/FAIL outcome: VenueChain.psm1 Test-VenueLegTerminalSampleCountable). r2 (adversary A3 on 682bf7e7): present
+    # counters are not enough -- they must derive this leg's cuda backend (gpu frames > 0, the validator's rule: DualVenueRunner.psm1 Get-DvDerivedBackend); all-zero
+    # counters derive none (INVALID) and cpu-only counters derive cpu (a contradicted receipt), so neither carries the sample.
+    if ($null -ne $waitFailureGpuSummary -and $null -ne $waitFailureGpuFramesTotal -and $waitFailureGpuFramesTotal -gt 0) { $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }
     # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<
     Save-Json $displayFailure (Join-Path $Pub 'summary.json')
     # PRESENTMON-HARNESS-ROBUSTNESS-2 (fable note, applied here too -- identical convention to the

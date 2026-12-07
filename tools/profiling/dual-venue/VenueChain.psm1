@@ -1787,59 +1787,76 @@ function Get-VenueInterleavedLegPlan {
     }
 }
 
+function Get-VenueLegPreLoadSample {
+    <#
+    .SYNOPSIS
+    The leg's own pre-load sample, read ONCE from the run's summary.json, never from the receipt file. Invoke-VenueLeg writes the receipt as
+    <root>\<card>\<legId>\<venue>\<receiptId>.json and the run evidence to <parent of root>\evidence\<receiptId>. Returns { mean; countableWithoutVerdict }:
+    mean is cpuQuiescence.timeMeanPercent ($null when absent; the same value Get-VenueLegPreLoadMean has always returned), and countableWithoutVerdict says whether
+    a leg classed by that mean may be counted with an outcome that is no verdict (Test-VenueLegTerminalSampleCountable). BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r2
+    (adversary A1/A2/A4 on 682bf7e7): both come from the same bytes, so nothing re-reads the file after the class is formed -- a summary replaced, moved, truncated
+    or stalled after this read changes neither. countableWithoutVerdict is $true only for a single JSON object whose result is absent or a string that is not
+    PRESENTMON_UNAVAILABLE; a root that is no object (an array at any depth), a result that is not a plain string, an empty, missing or unreadable summary is $false
+    (fail closed).
+    #>
+    param([string]$ReceiptPath)
+    $mean = $null; $countable = $false
+    try {
+        if ($ReceiptPath) {
+            $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath)))
+            $evidence = Join-Path (Join-Path (Split-Path -Parent $root) 'evidence') ([IO.Path]::GetFileNameWithoutExtension($ReceiptPath))
+            # A playback leg publishes <evidence>\<receiptId>\summary.json; an export leg publishes <evidence>\<receiptId>\export\summary.json (EXPORT-VENUE-LEG-1 r3: the
+            # first venue proof read UNKNOWN because only the first was looked at). The first that exists is read.
+            $summary = $null
+            foreach ($candidate in @((Join-Path $evidence 'summary.json'), (Join-Path (Join-Path $evidence 'export') 'summary.json'))) {
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { $summary = $candidate; break }
+            }
+            if ($null -ne $summary) {
+                $text = [IO.File]::ReadAllText($summary)
+                try {
+                    # the mean exactly as it was always read (the enumerating parse and member access), so no other caller's value changes
+                    $q = ($text | ConvertFrom-Json).cpuQuiescence
+                    if ($null -ne $q -and $null -ne $q.timeMeanPercent) { $mean = [double]$q.timeMeanPercent }
+                } catch { $mean = $null }
+                try {
+                    # the shape from the SAME text, its root not unwrapped (-NoEnumerate): exactly one object, and its result absent or one plain string
+                    $doc = ConvertFrom-Json -InputObject $text -NoEnumerate
+                    if ($doc -is [System.Management.Automation.PSCustomObject]) {
+                        $r = $doc.PSObject.Properties['result']
+                        if ($null -eq $r) { $countable = $true }
+                        elseif ($r.Value -is [string]) { $countable = -not [string]::Equals($r.Value.Trim(), 'PRESENTMON_UNAVAILABLE', [StringComparison]::OrdinalIgnoreCase) }
+                    }
+                } catch { $countable = $false }
+            }
+        }
+    } catch { $mean = $null; $countable = $false }
+    [pscustomobject]@{ mean = $mean; countableWithoutVerdict = [bool]$countable }
+}
+
 function Get-VenueLegPreLoadMean {
     <#
     .SYNOPSIS
-    The leg's own pre-load mean, read from the run's summary.json (cpuQuiescence.timeMeanPercent), never from the receipt file. Invoke-VenueLeg writes the receipt as
-    <root>\<card>\<legId>\<venue>\<receiptId>.json and the run evidence to <parent of root>\evidence\<receiptId>. $null when absent. (Same rule as Invoke-VenueChain's own.)
+    The leg's own pre-load mean (cpuQuiescence.timeMeanPercent of the run's summary.json, never the receipt file): the mean of Get-VenueLegPreLoadSample's one read,
+    so the two never drift. $null when absent. (Same rule as Invoke-VenueChain's own.)
     #>
     param([string]$ReceiptPath)
-    try {
-        if (-not $ReceiptPath) { return $null }
-        $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath)))
-        $evidence = Join-Path (Join-Path (Split-Path -Parent $root) 'evidence') ([IO.Path]::GetFileNameWithoutExtension($ReceiptPath))
-        # A playback leg publishes <evidence>\<receiptId>\summary.json; an export leg publishes <evidence>\<receiptId>\export\summary.json (EXPORT-VENUE-LEG-1 r3: the
-        # first venue proof read UNKNOWN because only the first was looked at). The first that exists is read.
-        $summary = $null
-        foreach ($candidate in @((Join-Path $evidence 'summary.json'), (Join-Path (Join-Path $evidence 'export') 'summary.json'))) {
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $summary = $candidate; break }
-        }
-        if ($null -eq $summary) { return $null }
-        $q = ([IO.File]::ReadAllText($summary) | ConvertFrom-Json).cpuQuiescence
-        if ($null -eq $q -or $null -eq $q.timeMeanPercent) { return $null }
-        [double]$q.timeMeanPercent
-    } catch { $null }
+    (Get-VenueLegPreLoadSample -ReceiptPath $ReceiptPath).mean
 }
 
 function Test-VenueLegTerminalSampleCountable {
     <#
     .SYNOPSIS
-    BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r1 fix 2 (adversary A1 on c42da8ac and on 047211cd): may a leg whose pre-load reads quiet be COUNTED, given its receipt outcome?
-    The playback job publishes its pre-load sample on a PRESENTMON_UNAVAILABLE terminal too, so such a leg is classed by that sample; it is counted only when its
-    receipt is a verdict (PASS or FAIL). The receipt can still be downgraded after the job (INVALID: no derivable backend, a missing toggle metric, ...; UNRESOLVED:
-    a run log that will not read), and a terminal that is no verdict is no counted leg. $true for a PASS or FAIL outcome, and for every summary that is not a
-    PRESENTMON_UNAVAILABLE terminal (their counting is unchanged); $false for a PRESENTMON_UNAVAILABLE summary with any other outcome, and when the summary the
-    pre-load came from cannot be found or read again (fail closed). Same evidence layout and read as Get-VenueLegPreLoadMean.
+    BACHELOR-QUIET-PRELOAD-UNKNOWN-1 (adversary A1 on c42da8ac and on 047211cd; r2: A1/A2/A4/A8 on 682bf7e7): may a leg whose pre-load reads quiet be COUNTED,
+    given its receipt outcome? The playback job publishes its pre-load sample on a PRESENTMON_UNAVAILABLE terminal too, so such a leg is classed by that sample; it
+    is counted only when its receipt is a verdict (PASS or FAIL, compared ordinally: no culture-aware match). The receipt can still be downgraded after the job
+    (INVALID: no derivable backend, a missing toggle metric, ...; UNRESOLVED: a run log that will not read), and a terminal that is no verdict is no counted leg.
+    It judges the SAME sample the class was formed from (Get-VenueLegPreLoadSample) and does no I/O of its own: no path, no read, nothing that can run late after the
+    caller's deadline check. $true for PASS or FAIL; otherwise the sample's countableWithoutVerdict ($false for a missing sample).
     #>
-    param([string]$ReceiptPath, [string]$Outcome)
-    if ($Outcome -ceq 'PASS' -or $Outcome -ceq 'FAIL') { return $true }
-    try {
-        if (-not $ReceiptPath) { return $false }
-        $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath)))
-        $evidence = Join-Path (Join-Path (Split-Path -Parent $root) 'evidence') ([IO.Path]::GetFileNameWithoutExtension($ReceiptPath))
-        $summary = $null
-        foreach ($candidate in @((Join-Path $evidence 'summary.json'), (Join-Path (Join-Path $evidence 'export') 'summary.json'))) {
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $summary = $candidate; break }
-        }
-        if ($null -eq $summary) { return $false }
-        # (a root array, and a result wrapped in an array, are looked through: the pre-load reader's member access unwraps both the same way)
-        foreach ($o in @([IO.File]::ReadAllText($summary) | ConvertFrom-Json)) {
-            if ($o -is [System.Management.Automation.PSCustomObject] -and $o.PSObject.Properties['result']) {
-                foreach ($v in @($o.result)) { if ($v -is [string] -and $v -ceq 'PRESENTMON_UNAVAILABLE') { return $false } }
-            }
-        }
-        return $true
-    } catch { return $false }
+    param([object]$Sample, [string]$Outcome)
+    if ([string]::Equals($Outcome, 'PASS', [StringComparison]::Ordinal) -or [string]::Equals($Outcome, 'FAIL', [StringComparison]::Ordinal)) { return $true }
+    if ($null -eq $Sample -or $null -eq $Sample.PSObject.Properties['countableWithoutVerdict']) { return $false }
+    return ($Sample.countableWithoutVerdict -is [bool] -and $Sample.countableWithoutVerdict)
 }
 
 function Test-VenueHlObject([object]$O) {
@@ -2879,5 +2896,5 @@ Export-ModuleMember -Function New-VenueCapsProbeId, Get-VenueDriverScriptMissing
     Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue,
     ConvertFrom-VenueGateLog, Get-VenueQuietRateTable, Format-VenueQuietRateTable, Select-VenueQuietWindow,
     Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle, Get-VenueStagedBuildManifest, Get-VenueStagedArtifactNames, Get-VenueRemoteJobIds, Get-VenueRemoteJobState, Invoke-VenueBoundedProcess, Complete-VenueProcess,
-    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadMean, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
+    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadSample, Get-VenueLegPreLoadMean, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
     Get-VenueClaimAgeSec, Update-VenueClaim, Start-VenueKeeper, Stop-VenueKeeper, Start-VenueClaimKeeper, Get-VenueClaimKeeperLoss, New-VenueJobLivenessWrite, Write-VenueJobLiveness, Test-VenueJobLivenessReadback, Start-VenueJobLiveness, Stop-VenueJobLiveness

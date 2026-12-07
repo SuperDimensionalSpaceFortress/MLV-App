@@ -303,12 +303,6 @@ function Stop-DriverScriptMissing([object]$Leg, [string]$PathReason, [string]$Ph
     $script:exitCode = 6
 }
 
-function Get-LegPreLoadMean([string]$ReceiptPath) {
-    # The leg's own pre-load mean (cpuQuiescence.timeMeanPercent of the run's summary, never the receipt file): one reader, VenueChain.psm1's, which knows both the
-    # playback and the export evidence layouts. EXPORT-VENUE-LEG-1 r3: this script's own copy of it had the playback path only. $null when absent.
-    Get-VenueLegPreLoadMean -ReceiptPath $ReceiptPath
-}
-
 function Add-Result([object]$Leg, [string]$Status, [hashtable]$Extra) {
     $r = [ordered]@{ name = $Leg.name; spec = $Leg.spec; backend = $Leg.backend; status = $Status }
     foreach ($k in $Extra.Keys) { $r[$k] = $Extra[$k] }
@@ -625,7 +619,10 @@ foreach ($leg in $plan) {
                     catch { Write-ChainDiag "$specRefusal (chain log write failed: $($_.Exception.Message -replace '\s+', ' '))" }
                 }
             } else {
-                $preLoad = Get-LegPreLoadMean $receipt
+                # The leg's own pre-load sample (cpuQuiescence.timeMeanPercent of the run's summary, never the receipt file): one reader, VenueChain.psm1's, which knows both the
+                # playback and the export evidence layouts (EXPORT-VENUE-LEG-1 r3: this script's own copy had the playback path only). BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r2
+                # (adversary A1/A2/A4 on 682bf7e7): read ONCE; the class and the count gate below both use this one sample, so nothing re-reads the summary later.
+                $preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt; $preLoad = $preLoadSample.mean
                 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1: the smoke's own host-load verdict (VenueChain.psm1's one reader); provisional or not collected is never a counted class
                 # r6 (sol r5 B2): the export exemption comes only from the leg's PLANNED type (its spec's legType), never from the receipt's shape
                 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A5): read only from the receipt bytes the child wrote (a receipt and result.json swapped in together read unknown)
@@ -639,8 +636,8 @@ foreach ($leg in $plan) {
                 $hlRefusal = Get-VenueReferenceHostLoadRefusal -LegId $(if ($receipt) { [IO.Path]::GetFileNameWithoutExtension($receipt) } else { "leg:$($leg.name)" }) -Standing $hl
                 # a FOREIGN_FLOOR early exit in ANY probe of the leg (either phase, any attempt, GATE_BUSY retries included) leaves it contended: a later QUIET reading never promotes it to a counted class
                 $class = $(if ($re.verdict -ceq 'COOLDOWN_UNMET' -or $legPreFF -or $legReFF) { 'COOLDOWN_UNMET' } elseif ($null -eq $preLoad) { 'QUIET_PRELOAD_UNKNOWN' } elseif ($preLoad -le 30.0) { $(if ($hlRefusal) { 'HOSTLOAD_PROVISIONAL' } else { 'QUIET_PRELOAD_OK' }) } else { 'QUIET_PRELOAD_HIGH' })
-                # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 (adversary A1 on c42da8ac / 047211cd): a pre-load read from a PRESENTMON_UNAVAILABLE terminal counts only with a PASS/FAIL receipt
-                if ($class -ceq 'QUIET_PRELOAD_OK' -and -not (Test-VenueLegTerminalSampleCountable -ReceiptPath $receipt -Outcome $outcome)) { $class = 'QUIET_PRELOAD_NO_VERDICT' }
+                # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 (adversary A1 on c42da8ac / 047211cd; r2: the one sample, no second read): a pre-load read from a PRESENTMON_UNAVAILABLE terminal counts only with a PASS/FAIL receipt
+                if ($class -ceq 'QUIET_PRELOAD_OK' -and -not (Test-VenueLegTerminalSampleCountable -Sample $preLoadSample -Outcome $outcome)) { $class = 'QUIET_PRELOAD_NO_VERDICT' }
                 $ranExtra = @{ verdict = $re.verdict; quietMean = $re.mean; preClaimVerdict = $pre.verdict; preClaimMean = $pre.mean; preLoadMean = $preLoad; class = $class; hostLoadState = [string]$hl.state; hostLoadProvisional = [bool]$hl.provisional; preClaimForeignFloor = $legPreFF; underClaimForeignFloor = $legReFF; outcome = $outcome; legExit = $legCode; receipt = $receipt; receiptSha256 = $receiptSha }
                 # adversary-7efea617.json A2: the sha256 the leg PUBLISHED for its receipt (DVE_RECEIPT_SHA256, the one the host-load read above is bound to) travels in the
                 # chain row ('' when the child printed none), so a consumer that re-reads the receipt later compares those bytes with it and never with its own read
