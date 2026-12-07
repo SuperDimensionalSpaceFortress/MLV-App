@@ -3913,6 +3913,45 @@ function Get-DvExportShapeRefusal {
     $null
 }
 
+# BENCH-CLOCKS-POWER-LOG-CPU-1 r1 (adversary 0ee76eb4 A7): the clocks/power log is FAIL-OPEN telemetry, so no criterion may read its scalars (clocksPowerStatus,
+# clocksPower): one would turn a missing typeperf into a FAIL, and a numeric op on the status text would throw in Test-DvCriteria. Refused wherever the metric
+# sits in the criteria object (any set, any backend array, matched case-insensitively). r3 (adversary aac4c53a A7): ONE predicate, applied by the leg's shape
+# check before a lease opens (Get-DvLegSpecShapeRefusal), by the playback receipt re-derivation (Test-DvReceiptValid), and by the evaluator itself
+# (Test-DvCriteria), so no caller can reach a verdict through one. Returns the refusal text, or $null.
+function Get-DvClocksPowerCriteriaRefusal {
+    param($Criteria)
+    if ($null -eq $Criteria) { return $null }
+    $cpStack = [System.Collections.Generic.Stack[object]]::new()
+    $cpStack.Push($Criteria)
+    while ($cpStack.Count -gt 0) {
+        $cpNode = $cpStack.Pop()
+        if ($cpNode -is [System.Management.Automation.PSCustomObject]) {
+            $cpMetric = $cpNode.PSObject.Properties['metric']
+            # r2 pass 2 (adversary 55568951 A1): Test-DvCriteria reads the metric as [string]$c.metric, so a metric given as an array (["clocksPowerStatus"]
+            # casts to "clocksPowerStatus") or any other non-string is checked by that same cast, and each element of an array by its own
+            if ($null -ne $cpMetric -and $null -ne $cpMetric.Value) {
+                $cpNames = [System.Collections.Generic.List[string]]::new()
+                try { $cpNames.Add([string]$cpMetric.Value) } catch { }
+                foreach ($cpEl in @($cpMetric.Value)) { try { $cpNames.Add([string]$cpEl) } catch { } }
+                foreach ($cpName in $cpNames) {
+                    if ($cpName.Trim() -like 'clocksPower*') {
+                        return "criteria name $cpName, a clocks/power telemetry scalar: that log is fail-open and never gates a verdict (BENCH-CLOCKS-POWER-LOG-CPU-1)"
+                    }
+                }
+            }
+            foreach ($cpChild in $cpNode.PSObject.Properties) { $cpStack.Push($cpChild.Value) }
+        } elseif ($cpNode -is [System.Collections.IDictionary]) {
+            if ($cpNode.Contains('metric') -and $null -ne $cpNode['metric']) {
+                foreach ($cpEl in @($cpNode['metric'])) { if (([string]$cpEl).Trim() -like 'clocksPower*') { return "criteria name $([string]$cpEl), a clocks/power telemetry scalar: that log is fail-open and never gates a verdict (BENCH-CLOCKS-POWER-LOG-CPU-1)" } }
+            }
+            foreach ($cpChild in $cpNode.Values) { $cpStack.Push($cpChild) }
+        } elseif ($cpNode -is [array]) {
+            foreach ($cpChild in $cpNode) { $cpStack.Push($cpChild) }
+        }
+    }
+    $null
+}
+
 function Get-DvLegSpecShapeRefusal {
     param($Spec)
     if ($Spec -isnot [System.Management.Automation.PSCustomObject]) { return 'the leg spec must be a single JSON object' }
@@ -3923,35 +3962,8 @@ function Get-DvLegSpecShapeRefusal {
             return "$container must be a single JSON object (it is $shape)"
         }
     }
-    # BENCH-CLOCKS-POWER-LOG-CPU-1 r1 (adversary 0ee76eb4 A7): the clocks/power log is FAIL-OPEN telemetry, so no criterion may read its scalars (clocksPowerStatus,
-    # clocksPower): one would turn a missing typeperf into a FAIL, and a numeric op on the status text would throw in Test-DvCriteria. Refused here, before a
-    # lease opens, wherever the metric sits in the criteria object (any set, any backend array, matched case-insensitively).
-    $cpCriteriaProp = $Spec.PSObject.Properties['criteria']
-    if ($null -ne $cpCriteriaProp) {
-        $cpStack = [System.Collections.Generic.Stack[object]]::new()
-        $cpStack.Push($cpCriteriaProp.Value)
-        while ($cpStack.Count -gt 0) {
-            $cpNode = $cpStack.Pop()
-            if ($cpNode -is [System.Management.Automation.PSCustomObject]) {
-                $cpMetric = $cpNode.PSObject.Properties['metric']
-                # r2 pass 2 (adversary 55568951 A1): Test-DvCriteria reads the metric as [string]$c.metric, so a metric given as an array (["clocksPowerStatus"]
-                # casts to "clocksPowerStatus") or any other non-string is checked by that same cast, and each element of an array by its own
-                if ($null -ne $cpMetric -and $null -ne $cpMetric.Value) {
-                    $cpNames = [System.Collections.Generic.List[string]]::new()
-                    try { $cpNames.Add([string]$cpMetric.Value) } catch { }
-                    foreach ($cpEl in @($cpMetric.Value)) { try { $cpNames.Add([string]$cpEl) } catch { } }
-                    foreach ($cpName in $cpNames) {
-                        if ($cpName.Trim() -like 'clocksPower*') {
-                            return "criteria name $cpName, a clocks/power telemetry scalar: that log is fail-open and never gates a verdict (BENCH-CLOCKS-POWER-LOG-CPU-1)"
-                        }
-                    }
-                }
-                foreach ($cpChild in $cpNode.PSObject.Properties) { $cpStack.Push($cpChild.Value) }
-            } elseif ($cpNode -is [array]) {
-                foreach ($cpChild in $cpNode) { $cpStack.Push($cpChild) }
-            }
-        }
-    }
+    $cpCriteriaRefusal = Get-DvClocksPowerCriteriaRefusal -Criteria $(if ($null -ne $Spec.PSObject.Properties['criteria']) { $Spec.criteria } else { $null })
+    if ($null -ne $cpCriteriaRefusal) { return $cpCriteriaRefusal }
     # DUAL-VENUE-RUNNER-BOOL-ARGS-STRICT-1: every generatorArgs switch is a JSON boolean (leg-spec.schema.json types each one boolean), refused here otherwise.
     # Invoke-VenueLeg reads most of them with a plain [bool] cast, which is true for ANY non-empty string: "disableLookAssist": "false" ran a Look-Assist-OFF leg,
     # the failure of the owner's 2026-10-20 objection (hub rule D4b). One check here covers the leg and the lease batch's preflight, so no cast is patched
@@ -7163,6 +7175,10 @@ function Test-DvReceiptValid {
                     $specBackends = @()
                     if ($null -ne $spec.PSObject.Properties['backends']) { $specBackends = @($spec.backends | ForEach-Object { [string]$_ }) }
                     if ($backend -cnotin $specBackends) { $invalid.Add('LEG_SPEC_MISMATCH: the receipt backend is not one of the committed leg spec backends') }
+                    # BENCH-CLOCKS-POWER-LOG-CPU-1 r3 (adversary aac4c53a A7): the re-derivation refuses a committed spec whose criteria read a clocks/power scalar,
+                    # as the leg's shape check does before a lease (a direct generator run never passed that check)
+                    $cpReRefusal = Get-DvClocksPowerCriteriaRefusal -Criteria $(if ($null -ne $spec.PSObject.Properties['criteria']) { $spec.criteria } else { $null })
+                    if ($null -ne $cpReRefusal) { $invalid.Add("LEG_SPEC_SHAPE_REFUSED: $cpReRefusal") }
                 }
             }
         }
@@ -8039,6 +8055,10 @@ function Test-DvCriteria {
     if ($criteriaList.Count -eq 0) { return [pscustomobject]@{ pass = $true; informational = $true; failures = @() } }
     $failures = [System.Collections.Generic.List[string]]::new()
     foreach ($c in $criteriaList) {
+        # BENCH-CLOCKS-POWER-LOG-CPU-1 r3 (adversary aac4c53a A7): a criterion on a clocks/power scalar fails with the typed refusal, whatever the metric's
+        # value (never read, never compared, never a numeric conversion), so no direct caller can get a verdict out of that fail-open telemetry
+        $cpRefusal = Get-DvClocksPowerCriteriaRefusal -Criteria @($c)
+        if ($null -ne $cpRefusal) { $failures.Add("CRITERION_REFUSED: $cpRefusal"); continue }
         $prop = $null
         if ($null -ne $Metrics) { $prop = $Metrics.PSObject.Properties[[string]$c.metric] }
         if ($null -eq $prop -or $null -eq $prop.Value) {
@@ -9662,7 +9682,7 @@ function Get-DvAcceptanceVerdict {
 }
 
 Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
-    ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
+    ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvClocksPowerCriteriaRefusal,Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
     Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,

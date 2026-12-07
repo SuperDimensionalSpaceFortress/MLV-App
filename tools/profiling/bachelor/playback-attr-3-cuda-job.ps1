@@ -8470,9 +8470,20 @@ function Read-ClocksPowerSource([string]$Path, $Start, $StopSide) {
         # file somebody put at the path. No hold (never created, already released) = nothing to read. $Path is only the name the hold is on.
         $fs = $Start.hold
         if ($null -eq $fs -or -not $fs.CanRead -or -not $fs.CanSeek) { return $null }
-        $bytes = $null
-        $fs.Position = 0
-        $ms = [IO.MemoryStream]::new(); $fs.CopyTo($ms); $bytes = $ms.ToArray()
+        # r3 (adversary aac4c53a A8): the hold shares read/write (the writer opens the same file), so once the writer is stopped the bytes are read through a
+        # SECOND handle that shares only read: it opens only when no handle with write access is left (a second writer still open = refused, $null), and while
+        # it is open nobody can open the file for write. The hold (no delete sharing) keeps the name on the job's own file, so this open is that file; the
+        # file IDs of both handles are compared anyway. RESIDUAL (disclosed): a writer that opened, wrote and closed before this open is not seen.
+        $lock = $null
+        try {
+            $lock = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            $idHold = Get-AttrCudaFileId -Stream $fs
+            $idLock = Get-AttrCudaFileId -Stream $lock
+            if ($idHold.VolumeSerialNumber -ne $idLock.VolumeSerialNumber -or $idHold.FileIndexHigh -ne $idLock.FileIndexHigh -or $idHold.FileIndexLow -ne $idLock.FileIndexLow) { return $null }
+            $bytes = $null
+            $lock.Position = 0
+            $ms = [IO.MemoryStream]::new(); $lock.CopyTo($ms); $bytes = $ms.ToArray()
+        } finally { if ($null -ne $lock) { $lock.Dispose() } }
         $h = [Security.Cryptography.SHA256]::Create()
         $hex = $null
         try { $hex = ([BitConverter]::ToString($h.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant() } finally { $h.Dispose() }
@@ -8499,30 +8510,57 @@ function Test-ClocksPowerPublishedCopy([string]$Path, $Read) {
 # the artifact index's own read (FileShare.Read) still opens it, but no other process can take an exclusive lock on it in between. The source path is never
 # copied, and a failed write, proof or rename leaves nothing in the published folder (the stage is deleted). @{ ok; hold }. RESIDUAL (disclosed): when
 # $StageDir and $Dest are on different volumes, .NET moves by copy-and-delete.
+# r3 (adversary aac4c53a A1): a handle that shares delete still lets the held object be RENAMED aside and other bytes be put at the name, and File.Move resolves
+# the path. So the stage's identity (volume serial + file index) is recorded off the handle that CREATED it, the proof handle must carry that identity, and
+# after the rename the published name is opened once more sharing ONLY read (no write, no delete: from then on it cannot be written, renamed or deleted) and
+# must carry that same identity and hash to the read; that handle, not the delete-sharing one, is the returned hold. A stage left behind is removed only
+# through its creator-recorded identity (Remove-AttrCudaFileById), never by its pathname; a name the move put somewhere else is never chased.
+function Test-ClocksPowerSameFileId($A, $B) {
+    ($null -ne $A -and $null -ne $B -and $A.VolumeSerialNumber -eq $B.VolumeSerialNumber -and $A.FileIndexHigh -eq $B.FileIndexHigh -and $A.FileIndexLow -eq $B.FileIndexLow)
+}
+function Get-ClocksPowerStreamSha256($Stream) {
+    $h = [Security.Cryptography.SHA256]::Create()
+    try { $Stream.Position = 0; ([BitConverter]::ToString($h.ComputeHash($Stream)) -replace '-', '').ToLowerInvariant() } finally { $h.Dispose() }
+}
 function Publish-ClocksPowerReadCopy($Read, [string]$StageDir, [string]$Dest) {
     $o = [ordered]@{ ok = $false; hold = $null }
-    $stage = $null; $rd = $null
+    $stage = $null; $stageId = $null; $rd = $null; $pin = $null
     try {
         if ($null -eq $Read -or $null -eq $Read.data -or $Read.data -isnot [byte[]] -or [string]::IsNullOrEmpty([string]$Read.sha256)) { return $o }
         if ([string]::IsNullOrEmpty($StageDir) -or [string]::IsNullOrEmpty($Dest)) { return $o }
         $name = Join-Path $StageDir ('cpu-clocks.publish-' + [guid]::NewGuid().ToString('N') + '.tmp')
-        $fs = [IO.File]::Open($name, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $fs = [IO.File]::Open($name, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
         $stage = $name
-        try { $fs.Write([byte[]]$Read.data, 0, $Read.data.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+        try { $stageId = Get-AttrCudaFileId -Stream $fs; $fs.Write([byte[]]$Read.data, 0, $Read.data.Length); $fs.Flush($true) } finally { $fs.Dispose() }
         $rd = [IO.File]::Open($stage, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
-        $h = [Security.Cryptography.SHA256]::Create()
-        $hex = $null
-        try { $rd.Position = 0; $hex = ([BitConverter]::ToString($h.ComputeHash($rd)) -replace '-', '').ToLowerInvariant() } finally { $h.Dispose() }
-        if ($hex -cne [string]$Read.sha256 -or $rd.Length -ne $Read.data.Length) { return $o }
+        if (-not (Test-ClocksPowerSameFileId $stageId (Get-AttrCudaFileId -Stream $rd))) { return $o }
+        if ((Get-ClocksPowerStreamSha256 $rd) -cne [string]$Read.sha256 -or $rd.Length -ne $Read.data.Length) { return $o }
         [IO.File]::Move($stage, $Dest, $true)
         $stage = $null
-        $o.ok = $true; $o.hold = $rd; $rd = $null
+        $pin = [IO.File]::Open($Dest, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $pinId = Get-AttrCudaFileId -Stream $pin
+        if (-not (Test-ClocksPowerSameFileId $stageId $pinId) -or $pinId.NumberOfLinks -ne 1) { return $o }
+        if ((Get-ClocksPowerStreamSha256 $pin) -cne [string]$Read.sha256 -or $pin.Length -ne $Read.data.Length) { return $o }
+        $o.ok = $true; $o.hold = $pin; $pin = $null
         return $o
     } catch { return $o }
     finally {
+        if ($null -ne $pin) { try { $pin.Dispose() } catch { } }
         if ($null -ne $rd) { try { $rd.Dispose() } catch { } }
-        if ($null -ne $stage) { try { [IO.File]::Delete($stage) } catch { } }
+        if ($null -ne $stage -and $null -ne $stageId) { try { [void](Remove-AttrCudaFileById -Path $stage -FileId $stageId) } catch { } }
     }
+}
+
+# r3 (adversary aac4c53a A2): when this job published no CSV (no read, a refused publish), a cpu-clocks.csv already in the published folder (a reused artifact
+# folder's, or the name a refused publish left with other bytes) is not this job's and must not be indexed as its evidence: it is RENAMED aside into the work
+# folder (a rename only, so a name that is a hard link to anything else loses only that name; its bytes are never opened or deleted). 'absent' | 'moved' |
+# 'left' (the rename was refused: somebody holds the file without sharing delete; the trace names it). Never throws.
+function Move-ClocksPowerStaleAside([string]$Dest, [string]$WorkDir) {
+    try {
+        if ([string]::IsNullOrEmpty($Dest) -or -not (Test-Path -LiteralPath $Dest)) { return 'absent' }
+        [IO.File]::Move($Dest, (Join-Path $WorkDir ('cpu-clocks.stale-' + [guid]::NewGuid().ToString('N') + '.csv')), $false)
+        return 'moved'
+    } catch { return 'left' }
 }
 
 # adversary 16901aea A3: release a sampler CSV's hold on its name, only once its writer is stopped (or was never started); the caller does it AFTER the one read
@@ -8763,7 +8801,7 @@ if ($clocksPowerEmit) {
     $cwOpen = '# BENCH-CLOCKS-POWER-LOG-1 >>>'
     $cwClose = '# BENCH-CLOCKS-POWER-LOG-1 <<<'
     $cwEol = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
-    $cwFunctions = Get-CorePartitionFunctionSource @(${function:New-UtilSampleOwnedFile}, ${function:Stop-UtilSampleProcess}, ${function:Read-UtilSampleText}, ${function:Split-UtilSampleLines}, ${function:Get-UtilSamplePlayWindow}, ${function:Select-UtilSampleWindowRows}, ${function:Get-UtilSampleHostZone}, ${function:Resolve-UtilSampleCaptureZone}, ${function:Test-UtilSampleClockSteady}, ${function:Invoke-ClocksPowerBounded}, ${function:Get-ClocksPowerNetStepMs}, ${function:Get-ClocksPowerClockCapture}, ${function:Get-ClocksPowerClockCheck}, ${function:Get-ClocksPowerRowGapStats}, ${function:Get-ClocksPowerClockWhy}, ${function:Test-ClocksPowerPreflightSurvivor}, ${function:Get-ClocksPowerSeries}, ${function:ConvertFrom-ClocksPowerCpuCsv}, ${function:Get-ClocksPowerCpuSummary}, ${function:ConvertFrom-ClocksPowerPowerCfg}, ${function:Get-ClocksPowerAcState}, ${function:ConvertFrom-ClocksPowerDisplay}, ${function:Get-ClocksPowerPlatform}, ${function:Invoke-ClocksPowerPreflight}, ${function:Resolve-ClocksPowerCounters}, ${function:Resolve-ClocksPowerTypeperf}, ${function:Get-ClocksPowerPreLaunchLeftMs}, ${function:Get-ClocksPowerCounterList}, ${function:Get-ClocksPowerPreLaunchList}, ${function:Get-ClocksPowerRawFileName}, ${function:Read-ClocksPowerSource}, ${function:Test-ClocksPowerPublishedCopy}, ${function:Publish-ClocksPowerReadCopy}, ${function:Close-ClocksPowerHold}, ${function:Start-ClocksPowerCpu}, ${function:Stop-ClocksPowerAll}, ${function:Get-ClocksPowerBlock}) "`n"
+    $cwFunctions = Get-CorePartitionFunctionSource @(${function:New-UtilSampleOwnedFile}, ${function:Stop-UtilSampleProcess}, ${function:Read-UtilSampleText}, ${function:Split-UtilSampleLines}, ${function:Get-UtilSamplePlayWindow}, ${function:Select-UtilSampleWindowRows}, ${function:Get-UtilSampleHostZone}, ${function:Resolve-UtilSampleCaptureZone}, ${function:Test-UtilSampleClockSteady}, ${function:Invoke-ClocksPowerBounded}, ${function:Get-ClocksPowerNetStepMs}, ${function:Get-ClocksPowerClockCapture}, ${function:Get-ClocksPowerClockCheck}, ${function:Get-ClocksPowerRowGapStats}, ${function:Get-ClocksPowerClockWhy}, ${function:Test-ClocksPowerPreflightSurvivor}, ${function:Get-ClocksPowerSeries}, ${function:ConvertFrom-ClocksPowerCpuCsv}, ${function:Get-ClocksPowerCpuSummary}, ${function:ConvertFrom-ClocksPowerPowerCfg}, ${function:Get-ClocksPowerAcState}, ${function:ConvertFrom-ClocksPowerDisplay}, ${function:Get-ClocksPowerPlatform}, ${function:Invoke-ClocksPowerPreflight}, ${function:Resolve-ClocksPowerCounters}, ${function:Resolve-ClocksPowerTypeperf}, ${function:Get-ClocksPowerPreLaunchLeftMs}, ${function:Get-ClocksPowerCounterList}, ${function:Get-ClocksPowerPreLaunchList}, ${function:Get-ClocksPowerRawFileName}, ${function:Read-ClocksPowerSource}, ${function:Test-ClocksPowerPublishedCopy}, ${function:Test-ClocksPowerSameFileId}, ${function:Get-ClocksPowerStreamSha256}, ${function:Publish-ClocksPowerReadCopy}, ${function:Move-ClocksPowerStaleAside},${function:Close-ClocksPowerHold}, ${function:Start-ClocksPowerCpu}, ${function:Stop-ClocksPowerAll}, ${function:Get-ClocksPowerBlock}) "`n"
     $cwDoneLine = 'Write-JobTrace "step smoke-launch done rc=$smokeRc"'
     # r2 (adversary 0ee76eb4 A2; pass 2, adversary 55568951 A3/A7): the start region (the preflight, the first clock capture and the typeperf start) sits right
     # before the FIRST keep-alive checkpoint (start of the measured interval), which is before PresentMon starts: so both keep-alive checkpoints (and their
@@ -8863,6 +8901,8 @@ try {
 Publish-ClocksPowerFiles
 # r2 (adversary 0ee76eb4 A5): the block below names what is published NOW; nothing is published after it
 $clocksPowerPublishClosed = $true
+# r3 (adversary aac4c53a A2): nothing published = no cpu-clocks.csv left in the published folder for the artifact index to credit to this job
+if (-not $clocksPowerCpuPublished) { $clocksPowerStale = Move-ClocksPowerStaleAside (Join-Path $Pub 'cpu-clocks.csv') $Work; if ($clocksPowerStale -cne 'absent') { Write-JobTrace "step clocks-power stale file=cpu-clocks.csv result=$clocksPowerStale" } }
 $clocksPowerCpuFile = Get-ClocksPowerRawFileName $clocksPowerCpuPublished 'cpu-clocks.csv'
 try {
     $clocksPowerWindow = Get-UtilSamplePlayWindow $rawLog

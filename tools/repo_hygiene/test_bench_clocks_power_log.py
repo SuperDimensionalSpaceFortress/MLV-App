@@ -99,7 +99,8 @@ class ClocksPowerGeneratorTests(unittest.TestCase):
             return out
 
         cls.off_generator = tree_copy("seam-off", SEAM_ON.sub(lambda _m: SEAM_OFF, source))
-        cls.no_launch = tree_copy("no-launch", source.replace(GUARD_LINE, GUARD_LINE.replace("$keepAliveHealthAtMeasurementStart =", "$keepAliveHealthAtMeasurementStart  ="), 1))
+        # r3 (advisory aac4c53a A9): the copy that lost the start region's anchor, the FIRST keep-alive checkpoint line (no longer the launch line)
+        cls.no_guard = tree_copy("no-guard", source.replace(GUARD_LINE, GUARD_LINE.replace("$keepAliveHealthAtMeasurementStart =", "$keepAliveHealthAtMeasurementStart  ="), 1))
         cls.no_done = tree_copy("no-done", source.replace(DONE_LINE, 'Write-JobTrace "step smoke-launch finished rc=$smokeRc"', 1))
         requests: list[tuple[str, Path, list[str]]] = [
             ("default", GENERATOR, []), ("cuda", GENERATOR, CUDA_SHAPE), ("cpu", GENERATOR, CPU_SHAPE),
@@ -108,8 +109,8 @@ class ClocksPowerGeneratorTests(unittest.TestCase):
             ("cp-cuda-warm", GENERATOR, [*CUDA_SHAPE, "-ClocksPower", "-ClocksPowerWarmup", "-ClocksPowerIntervalMs", "2000"]),
             ("us-cuda", GENERATOR, [*CUDA_SHAPE, "-UtilSample"]), ("us-cp-cuda", GENERATOR, [*CUDA_SHAPE, "-UtilSample", "-ClocksPower"]),
             ("off-cuda", cls.off_generator, CUDA_SHAPE), ("off-cp-cuda", cls.off_generator, [*CUDA_SHAPE, "-ClocksPower"]),
-            ("no-launch", cls.no_launch, [*CUDA_SHAPE, "-ClocksPower"]), ("no-done", cls.no_done, [*CUDA_SHAPE, "-ClocksPower"]),
-            ("no-launch-plain", cls.no_launch, CUDA_SHAPE),
+            ("no-guard", cls.no_guard, [*CUDA_SHAPE, "-ClocksPower"]), ("no-done", cls.no_done, [*CUDA_SHAPE, "-ClocksPower"]),
+            ("no-guard-plain", cls.no_guard, CUDA_SHAPE),
             ("bad-interval", GENERATOR, [*CUDA_SHAPE, "-ClocksPower", "-ClocksPowerIntervalMs", "100"]),
             # r2 (adversary 0ee76eb4 A8): the adversary's three fractional intervals, and a whole double that binds as itself
             ("frac-low", GENERATOR, [*CUDA_SHAPE, "-ClocksPower", "-ClocksPowerIntervalMs", "249.6"]),
@@ -291,7 +292,12 @@ class ClocksPowerGeneratorTests(unittest.TestCase):
         fn = stage.group(0)
         # r2 pass 2 (adversary 55568951 A4): proved on a READ-ONLY handle that shares no write, and renamed while that handle is held
         self.assertIn("$rd = [IO.File]::Open($stage, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))", fn)
-        self.assertLess(fn.index("$h.ComputeHash($rd)"), fn.index("[IO.File]::Move($stage, $Dest, $true)"), "proved before it is renamed in")
+        self.assertLess(fn.index("(Get-ClocksPowerStreamSha256 $rd)"), fn.index("[IO.File]::Move($stage, $Dest, $true)"), "proved before it is renamed in")
+        # r3 (adversary aac4c53a A1): the published name is re-opened sharing ONLY read, and that handle must carry the stage's creator-recorded identity
+        self.assertLess(fn.index("[IO.File]::Move($stage, $Dest, $true)"), fn.index("$pin = [IO.File]::Open($Dest, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)"))
+        self.assertIn("Test-ClocksPowerSameFileId $stageId $pinId", fn)
+        self.assertIn("$o.hold = $pin", fn)
+        self.assertNotIn("[IO.File]::Delete(", fn, "a stage is removed only by its creator-recorded identity")
         self.assertNotIn("Test-ClocksPowerPublishedCopy", fn, "no second open of the path between the proof and the rename")
         self.assertLess(metrics.index("Publish-ClocksPowerFiles"), metrics.index("$clocksPowerPublishClosed = $true"))
         self.assertLess(metrics.index("$clocksPowerPublishClosed = $true"), metrics.index("Get-ClocksPowerRawFileName"), "closed before the block names what was published")
@@ -333,10 +339,11 @@ class ClocksPowerGeneratorTests(unittest.TestCase):
         self.assertIn("Get-ClocksPowerRawFileName $clocksPowerCpuPublished 'cpu-clocks.csv'", metrics)
 
     def test_c3_a_template_without_the_launch_or_done_line_is_a_typed_refusal(self) -> None:
-        for key in ("no-launch", "no-done"):
+        # r3 (advisory aac4c53a A9): "no-guard" is the copy whose FIRST keep-alive checkpoint line (the start region's anchor) is gone
+        for key in ("no-guard", "no-done"):
             self.assertNotEqual(self.proc[key].returncode, 0, key)
             self.assertIn("DUAL_VENUE_CLOCKS_POWER_ANCHOR_MISSING", self.proc[key].stdout + self.proc[key].stderr)
-        self.assertEqual(self.proc["no-launch-plain"].returncode, 0, "without -ClocksPower the missing anchor is not this feature's business")
+        self.assertEqual(self.proc["no-guard-plain"].returncode, 0, "without -ClocksPower the missing anchor is not this feature's business")
 
     def test_c3_an_interval_below_the_floor_is_refused(self) -> None:
         self.assertNotEqual(self.proc["bad-interval"].returncode, 0)
@@ -354,6 +361,8 @@ class ClocksPowerGeneratorTests(unittest.TestCase):
 
 LIFT = r"""
 $ErrorActionPreference = 'Stop'
+# r3 (adversary aac4c53a A1/A8): the read and the publish compare file identities through the job's embedded Get-AttrCudaFileId / Remove-AttrCudaFileById
+Import-Module '""" + str(GENERATOR.parent / "AttrCudaArtifacts.psm1") + r"""' -Force
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:CP_GEN, [ref]$null, [ref]$null)
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($n.Name -like '*ClocksPower*' -or $n.Name -like '*UtilSample*') }, $false)) {
     . ([scriptblock]::Create($f.Extent.Text))
@@ -926,7 +935,9 @@ class ClocksPowerRoundSevenTests(unittest.TestCase):
         self.assertEqual(hits, [], "an engine type token in the generator trips the splice scan's unproven-binding")
 
     def test_r7_a3_a_csv_is_read_from_the_held_handle_never_from_the_path(self) -> None:
-        self.assertEqual(self.r["a3FromHold"], {"text": "orig,1\r\n", "bytes": 8, "shaIsOrig": True}, "the path argument names a foreign file: the bytes are the hold's")
+        # r3 (adversary aac4c53a A8): the bytes are read through a second, writer-excluding handle on the path that must carry the hold's file identity, so a
+        # path naming a foreign file is refused outright (never its bytes, never a read that pretends to be the hold's)
+        self.assertEqual(self.r["a3FromHold"], {"text": None, "bytes": None, "shaIsOrig": False}, "the path argument names a foreign file: no read")
         self.assertTrue(self.r["a3NoHold"], "no hold: nothing is read, whatever the path holds")
         self.assertTrue(self.r["a3ClosedHold"], "a released hold is not a source")
         self.assertTrue(self.r["a3First"], "a byte-range lock makes the first read fail")
@@ -1579,6 +1590,128 @@ class ClocksPowerPublishFromReadTests(unittest.TestCase):
         self.assertEqual(self.r["a4NoStage"], {"ok": False, "pubFiles": 0})
         self.assertEqual(self.r["a4Locked"], {"ok": False, "hold": False, "stages": 0}, "a name somebody holds is refused and leaves no stage")
         self.assertEqual(self.r["refused"], [False, False, False, False])
+
+
+# BENCH-CLOCKS-POWER-LOG-CPU-1 r3 (adversary aac4c53a A1, A2, A8): identity-bound publish and read, and no stale CSV left for the artifact index.
+DRIVER_R3 = r"""
+function J($v) { $v | ConvertTo-Json -Depth 8 -Compress }
+$r = [ordered]@{}
+$root = $env:CP_TMP
+$work = Join-Path $root 'work3'; $pub = Join-Path $root 'pub3'
+[void](New-Item -ItemType Directory -Path $work -Force); [void](New-Item -ItemType Directory -Path $pub -Force)
+function Stages { @(Get-ChildItem -LiteralPath $work -Filter 'cpu-clocks.publish-*' -File).Count }
+$src = Join-Path $work 'cpu-clocks.csv'
+[IO.File]::WriteAllText($src, "a,b`r`n1,2`r`n", [Text.UTF8Encoding]::new($false))
+# A8: the job's hold (New-UtilSampleOwnedFile's shape: read, sharing read/write) and a SECOND writer still open after the sampler stopped
+$hold = [IO.File]::Open($src, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+$writer = [IO.File]::Open($src, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+$r['a8WriterOpen'] = ($null -eq (Read-ClocksPowerSource $src @{ owned = $true; hold = $hold } @{ stopped = $true }))
+$writer.Dispose()
+$read = Read-ClocksPowerSource $src @{ owned = $true; hold = $hold } @{ stopped = $true }
+$r['a8WriterClosed'] = @{ read = ($null -ne $read); text = $(if ($null -ne $read) { $read.text } else { $null }) }
+# while the read's own handle was open no writer could get in: a writer opened during a read is refused (proved on a second handle pair)
+$hold.Dispose()
+$dest = Join-Path $pub 'cpu-clocks.csv'
+# A1 (case 2): after a publish, the published name can be neither renamed aside nor deleted nor written while the hold is open
+$res = Publish-ClocksPowerReadCopy $read $work $dest
+$aside = $false; $del = $false; $wr = $false
+try { [IO.File]::Move($dest, (Join-Path $root 'aside.csv')); $aside = $true } catch { }
+try { [IO.File]::Delete($dest); if (-not (Test-Path -LiteralPath $dest)) { $del = $true } } catch { }
+try { $w = [IO.File]::Open($dest, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); $w.Dispose(); $wr = $true } catch { }
+$indexSha = (Get-AttrCudaFileSha256Blocks -Path $dest).sha256
+$r['a1Pinned'] = @{ ok = $res.ok; renamedAside = $aside; deleted = $del; writable = $wr; indexIsRead = ($indexSha -ceq $read.sha256); stages = (Stages) }
+if ($null -ne $res.hold) { $res.hold.Dispose() }
+if (Test-Path -LiteralPath (Join-Path $root 'aside.csv')) { [void](Remove-AttrCudaFileByProof -Path (Join-Path $root 'aside.csv') -ExpectedSha256 $read.sha256) }
+# A1 (case 1): the stage is renamed aside and other bytes are put at its name after the proof and before the move: the published name then carries another
+# identity, so nothing is published (ok false, no hold); the stage seam is Get-ClocksPowerStreamSha256's first call (the proof on the delete-sharing handle)
+[void](Remove-AttrCudaFileByProof -Path $dest -ExpectedSha256 $read.sha256)
+$script:swapDone = $false
+$realSha = ${function:Get-ClocksPowerStreamSha256}
+function Get-ClocksPowerStreamSha256($Stream) {
+    if (-not $script:swapDone) {
+        $script:swapDone = $true
+        $st = @(Get-ChildItem -LiteralPath $work -Filter 'cpu-clocks.publish-*' -File)[0].FullName
+        [IO.File]::Move($st, (Join-Path $root 'stage-aside.tmp'))
+        [IO.File]::WriteAllText($st, "a,b`r`n9,9`r`n")
+    }
+    & $realSha $Stream
+}
+$swap = Publish-ClocksPowerReadCopy $read $work $dest
+$r['a1StageSwapped'] = @{ ok = $swap.ok; hold = ($null -ne $swap.hold); destText = $(if (Test-Path -LiteralPath $dest) { [IO.File]::ReadAllText($dest) } else { $null }) }
+${function:Get-ClocksPowerStreamSha256} = $realSha
+# A2: nothing published = the name the refused publish left (or a reused folder's stale file) is renamed aside, never indexed as this job's
+$r['a2Aside'] = @{ first = (Move-ClocksPowerStaleAside $dest $work); left = (Test-Path -LiteralPath $dest); again = (Move-ClocksPowerStaleAside $dest $work); staleInWork = @(Get-ChildItem -LiteralPath $work -Filter 'cpu-clocks.stale-*' -File).Count }
+[IO.File]::WriteAllText($dest, 'old sample')
+$held = [IO.File]::Open($dest, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+$r['a2Held'] = (Move-ClocksPowerStaleAside $dest $work)
+$held.Dispose()
+J $r
+"""
+
+
+@requires_windows_pwsh
+class ClocksPowerIdentityBoundPublishTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="clocks-power-r3-")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        script = Path(cls._tmp.name) / "driver.ps1"
+        script.write_text(LIFT + DRIVER_R3, encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_GEN": str(GENERATOR), "CP_TMP": cls._tmp.name})
+        cls.raw = proc
+        cls.r = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.returncode == 0 and proc.stdout.strip() else None
+
+    def setUp(self) -> None:
+        self.assertIsNotNone(self.r, f"the lifted helpers did not run: {self.raw.stdout[-3000:]}{self.raw.stderr[-3000:]}")
+
+    def test_r3_a8_a_second_writer_still_open_after_the_stop_refuses_the_read(self) -> None:
+        self.assertTrue(self.r["a8WriterOpen"], "a writer that still holds the CSV open could change it under the read: no read")
+        self.assertEqual(self.r["a8WriterClosed"], {"read": True, "text": "a,b\r\n1,2\r\n"})
+
+    def test_r3_a1_the_published_name_is_pinned_against_rename_delete_and_write(self) -> None:
+        self.assertEqual(self.r["a1Pinned"], {"ok": True, "renamedAside": False, "deleted": False, "writable": False, "indexIsRead": True, "stages": 0})
+
+    def test_r3_a1_a_stage_swapped_by_name_after_the_proof_is_never_published(self) -> None:
+        self.assertEqual(self.r["a1StageSwapped"], {"ok": False, "hold": False, "destText": "a,b\r\n9,9\r\n"},
+                         "the other bytes reached the name, so the publish is refused (the stale-aside step then moves them out)")
+
+    def test_r3_a2_nothing_published_leaves_no_cpu_clocks_csv_for_the_index(self) -> None:
+        self.assertEqual(self.r["a2Aside"], {"first": "moved", "left": False, "again": "absent", "staleInWork": 1})
+        self.assertEqual(self.r["a2Held"], "left", "a holder that does not share delete keeps the name (typed, traced; never a throw)")
+
+
+@requires_windows_pwsh
+class ClocksPowerEvaluatorRefusalTests(unittest.TestCase):
+    # r3 (adversary aac4c53a A7): the evaluator itself and the playback receipt re-derivation refuse a clocks/power criterion, not only the pre-lease shape check
+    SCRIPT = (
+        "$m = [pscustomobject]@{ clocksPowerStatus = 'ok'; cpuFrames = 5 }\n"
+        "$u = [pscustomobject]@{ clocksPowerStatus = 'unavailable'; cpuFrames = 5 }\n"
+        "$a = Test-DvCriteria -Criteria @([pscustomobject]@{ metric = 'clocksPowerStatus'; op = 'eq'; value = 'ok' }) -Metrics $m\n"
+        "$b = Test-DvCriteria -Criteria @([pscustomobject]@{ metric = 'clocksPowerStatus'; op = 'ge'; value = 0 }) -Metrics $u\n"
+        "$c = Test-DvCriteria -Criteria @(@{ metric = @('clocksPowerStatus'); op = 'eq'; value = 'ok' }) -Metrics $m\n"
+        "$d = Test-DvCriteria -Criteria @([pscustomobject]@{ metric = 'cpuFrames'; op = 'ge'; value = 1 }) -Metrics $m\n"
+        "[ordered]@{ a = @($a.pass, ($a.failures -join '|')); b = @($b.pass, ($b.failures -join '|')); c = @($c.pass, ($c.failures -join '|')); d = @($d.pass, ($d.failures -join '|')) } | ConvertTo-Json -Compress\n"
+    )
+
+    def test_r3_a7_the_evaluator_fails_a_clocks_power_criterion_whatever_the_value_and_never_throws(self) -> None:
+        proc = run_pwsh(["-Command", f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n" + self.SCRIPT])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        r = json.loads(proc.stdout.strip().splitlines()[-1])
+        for key in ("a", "b", "c"):
+            with self.subTest(case=key):
+                self.assertFalse(r[key][0], f"{key}: a clocks/power criterion never passes")
+                self.assertIn("CRITERION_REFUSED", r[key][1])
+                self.assertIn("clocks/power telemetry scalar", r[key][1])
+        self.assertEqual(r["d"], [True, ""], "another metric is evaluated as before")
+
+    def test_r3_a7_the_playback_receipt_rederivation_applies_the_same_predicate(self) -> None:
+        src = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        reader = src[src.index("$leg = Find-DvCommittedLegSpec -RepoRoot $RepoRoot -Commit $headCommit"):]
+        reader = reader[:reader.index("elseif ($mode -ceq 'offline-test')")]
+        self.assertIn("Get-DvClocksPowerCriteriaRefusal -Criteria", reader)
+        self.assertIn("LEG_SPEC_SHAPE_REFUSED", reader)
+        shape = src[src.index("function Get-DvLegSpecShapeRefusal"):]
+        self.assertIn("Get-DvClocksPowerCriteriaRefusal -Criteria", shape[:shape.index("DUAL-VENUE-RUNNER-BOOL-ARGS-STRICT-1")])
 
 
 @requires_windows_pwsh
