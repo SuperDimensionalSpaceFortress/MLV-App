@@ -373,7 +373,8 @@ TEST(RawLevelsValidator, C11_PrecedenceTable)
         ASSERT_EQ( 1, r.rawLevelsSource() );
         ASSERT_EQ( 20480, r.rawBlack() );
     }
-    // 0 legacy with values != header -> treated as user: kept, measured for the record
+    // 0 legacy with values != header -> kept and measured for the record, but unowned (r15, fable r14 B2: source stays 0,
+    // so Look Assist re-derives the levels as fork/master did; this row asserted source 2 before r15)
     {
         Clip clip( 2174, 16200 );
         ReceiptSettings r;
@@ -382,12 +383,13 @@ TEST(RawLevelsValidator, C11_PrecedenceTable)
         h.calls = 0;
         const rawlevels::Resolution res = resolve( &r, clip, h );
         ASSERT_TRUE( res.action == QStringLiteral( "legacy_user" ) );
-        ASSERT_EQ( 2, r.rawLevelsSource() );
+        ASSERT_EQ( 0, r.rawLevelsSource() );
+        ASSERT_FALSE( rawlevels::levelsOwnership( &r ).black );
+        ASSERT_FALSE( rawlevels::levelsOwnership( &r ).white );
         ASSERT_EQ( 20480, r.rawBlack() );
         ASSERT_EQ( 7000, r.rawWhite() );
         ASSERT_TRUE( h.calls > 0 );
-        ASSERT_TRUE( rawlevels::tooltipText( &r ).startsWith( QStringLiteral( "hand-set; data suggests 2048/" ) ) );
-        // 2 user, stamp current -> kept, no measurement
+        // legacy, stamp current -> kept, no measurement
         h.calls = 0;
         resolve( &r, clip, h );
         ASSERT_EQ( 0, h.calls );
@@ -2024,4 +2026,177 @@ TEST(RawLevelsValidator, R13B1_AnAbstentionOrAnIncompleteMeasurementTakesNoOwner
         ASSERT_EQ( rawlevels::SourceAuto, decided.rawLevelsSource() );
         ASSERT_TRUE( rawlevels::levelsOwnership( &decided ).black );
     }
+}
+
+// r15 (sol r14 B4): a stamp vouches only for the pasted claim it judged. A pasted 2047/6010 on a clip whose data clips at
+// 6000 is judged and kept; the same stamp then met a pasted 2047/16200 and kept it with zero reads (kept_pasted). The
+// changed claim must be measured and corrected to the edge.
+TEST(RawLevelsValidator, R15B4_AStampJudgedForOnePastedClaimNeverKeepsAnother)
+{
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2047, 16200 );
+    ReceiptSettings r;
+    r.setRawLevelsSource( rawlevels::SourcePasted );
+    r.setRawBlack( 20470 );
+    r.setRawWhite( 6010 );
+    resolve( &r, clip, h );
+    ASSERT_EQ( 6010, r.rawWhite() );
+    ASSERT_EQ( rawlevels::kValidatorVersion, r.rawLevelsValidatorVersion() );
+    // control: the same claim is not measured again
+    h.calls = 0;
+    const rawlevels::Resolution same = resolve( &r, clip, h );
+    ASSERT_EQ( 0, h.calls );
+    ASSERT_TRUE( same.action == QStringLiteral( "kept_pasted" ) );
+    // the changed claim under the same stamp
+    r.setRawWhite( 16200 );
+    h.calls = 0;
+    const rawlevels::Resolution changed = resolve( &r, clip, h );
+    std::printf( "[R15B4] changed claim: calls=%d %s\n", h.calls,
+                 rawlevels::formatRawLevelsFields( changed ).toLatin1().constData() );
+    ASSERT_TRUE( h.calls > 0 );
+    ASSERT_TRUE( changed.action == QStringLiteral( "pasted_corrected" ) );
+    ASSERT_TRUE( r.rawWhite() >= 5990 && r.rawWhite() <= 6000 );
+    // the corrected pair is what that judgement left, so the next open keeps it without reading
+    h.calls = 0;
+    resolve( &r, clip, h );
+    ASSERT_EQ( 0, h.calls );
+}
+
+// r15 (sol r14 B5): the clip key covers the CURV table the decoder maps every sample through. Measured with an identity
+// table, then CURV[6000] -> 7000 with nothing else changed: the stamp was reused (0 reads) and kept the 6000 edge.
+TEST(RawLevelsValidator, R15B5_TheClipKeyCoversTheCurvTable)
+{
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    const QString noTable = rawlevels::clipKey( &clip.video );
+    ASSERT_FALSE( noTable.contains( QStringLiteral( "|v" ) ) ); // a clip without CURV keeps its key
+    std::vector<uint16_t> lut( MLV_LINEARISE_LUT_ENTRIES );
+    for( size_t i = 0; i < lut.size(); ++i ) lut[i] = static_cast<uint16_t>( i );
+    clip.video.linearise_lut = lut.data();
+    ReceiptSettings r;
+    resolve( &r, clip, h );
+    ASSERT_EQ( rawlevels::SourceAuto, r.rawLevelsSource() );
+    h.calls = 0;
+    resolve( &r, clip, h );
+    ASSERT_EQ( 0, h.calls ); // control: unchanged table, stamp reused
+    const QString before = rawlevels::clipKey( &clip.video );
+    lut[6000] = 7000;
+    const QString after = rawlevels::clipKey( &clip.video );
+    h.calls = 0;
+    const rawlevels::Resolution res = resolve( &r, clip, h );
+    std::printf( "[R15B5] key changed=%d calls=%d action=%s\n", after != before ? 1 : 0, h.calls,
+                 res.action.toLatin1().constData() );
+    clip.video.linearise_lut = nullptr;
+    ASSERT_TRUE( after != before );
+    ASSERT_TRUE( h.calls > 0 );
+    ASSERT_TRUE( res.action == QStringLiteral( "remeasured" ) );
+}
+
+// r15 (fable r14 B2): a receipt pair with no provenance (a GUI receipt saved on another clip: both levels, no rawLevels*
+// elements) never owns the levels, so Look Assist re-derives them from this clip as fork/master did. The same pair with
+// source User (a real hand-set) still owns both and is badged. Rows: the fable repro (2047/16200 over a 2047/6000 clip),
+// its two siblings (2047/6000 over 2047/16200; a 14-bit black over a 12-bit clip), each with validation on and off.
+TEST(RawLevelsValidator, R15F2_ALegacyPairWithNoProvenanceOwnsNothing)
+{
+    struct Row { int headerBlack; int headerWhite; int bpp; int blackX10; int white; };
+    const Row rows[] = { { 2047, 6000, 14, 20470, 16200 }, { 2047, 16200, 14, 20470, 6000 }, { 512, 4000, 12, 20470, 4000 } };
+    for( const Row &row : rows )
+    {
+        for( const bool enabled : { true, false } )
+        {
+            Harness h;
+            h.scene = fieldScene();
+            Clip clip( row.headerBlack, row.headerWhite );
+            clip.video.RAWI.raw_info.bits_per_pixel = row.bpp;
+            ReceiptSettings r;
+            r.setRawBlack( row.blackX10 );
+            r.setRawWhite( row.white );
+            const rawlevels::Resolution res = resolve( &r, clip, h, enabled );
+            const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( &r );
+            std::printf( "[R15F2] header=%d/%d bpp=%d pair=%d/%d enabled=%d action=%s source=%d owned=%d/%d\n",
+                         row.headerBlack, row.headerWhite, row.bpp, row.blackX10, row.white, enabled ? 1 : 0,
+                         res.action.toLatin1().constData(), r.rawLevelsSource(), owned.black ? 1 : 0, owned.white ? 1 : 0 );
+            ASSERT_TRUE( res.action == QStringLiteral( "legacy_user" ) );
+            ASSERT_EQ( rawlevels::SourceLegacy, r.rawLevelsSource() );
+            ASSERT_FALSE( owned.black );
+            ASSERT_FALSE( owned.white );
+            ASSERT_EQ( row.blackX10, r.rawBlack() ); // kept: with Look Assist off the receipt pair applies, as on master
+            ASSERT_EQ( row.white, r.rawWhite() );
+        }
+    }
+    // control: a hand-set pair (source User) owns both and is badged with what the data suggests
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    ReceiptSettings user;
+    user.setRawLevelsSource( rawlevels::SourceUser );
+    user.setRawBlack( 20480 );
+    user.setRawWhite( 7000 );
+    resolve( &user, clip, h );
+    ASSERT_EQ( rawlevels::SourceUser, user.rawLevelsSource() );
+    ASSERT_TRUE( rawlevels::levelsOwnership( &user ).black );
+    ASSERT_TRUE( rawlevels::levelsOwnership( &user ).white );
+    ASSERT_TRUE( rawlevels::tooltipText( &user ).startsWith( QStringLiteral( "hand-set; data suggests 2048/" ) ) );
+}
+
+// r15 (sol r14 B1 / B3): the removal plan of an attempt without a matching levels record. Only frames it rewrites go; a
+// frame outside its range stays and then no record is published; a folder that could not be listed publishes none either.
+// Checked exhaustively over every subset of a five-frame folder against every contiguous range, against an independent
+// oracle written from the contract text.
+TEST(RawLevelsValidator, R15B1B3_TheRemovalPlanKeepsFramesOutsideTheRangeAndWithholdsTheRecord)
+{
+    const std::vector<std::string> all = { "c_000001.dng", "c_000002.dng", "c_000003.dng", "c_000004.dng", "c_000005.dng" };
+    int rows = 0;
+    int withheld = 0;
+    for( unsigned mask = 0; mask < 32u; ++mask )
+    {
+        std::vector<std::string> present;
+        for( size_t i = 0; i < all.size(); ++i ) if( mask & ( 1u << i ) ) present.push_back( all[i] );
+        for( size_t from = 0; from < all.size(); ++from )
+        {
+            for( size_t to = from; to < all.size(); ++to )
+            {
+                const std::set<std::string> range( all.begin() + static_cast<long>( from ), all.begin() + static_cast<long>( to ) + 1 );
+                for( const bool listed : { true, false } )
+                {
+                    const batch_resume::FrameRemovalPlan plan = batch_resume::planUnvouchedFrameRemoval( listed, present, range );
+                    size_t expectRemove = 0;
+                    size_t expectKept = 0;
+                    for( const std::string &f : present ) ( range.count( f ) ? expectRemove : expectKept ) += 1;
+                    if( !listed ) { expectRemove = 0; expectKept = 0; }
+                    const bool expectPublish = listed && expectKept == 0;
+                    ASSERT_EQ( expectRemove, plan.remove.size() );
+                    ASSERT_EQ( expectKept, plan.keptOutsideRange );
+                    ASSERT_EQ( expectPublish, plan.publishRecord );
+                    for( const size_t i : plan.remove ) ASSERT_TRUE( range.count( present[i] ) == 1 );
+                    ++rows;
+                    if( !plan.publishRecord ) ++withheld;
+                }
+            }
+        }
+    }
+    std::printf( "[R15B1B3] plan rows=%d withheld=%d\n", rows, withheld );
+    ASSERT_EQ( 32 * 15 * 2, rows );
+    ASSERT_TRUE( withheld > 32 * 15 && withheld < 32 * 15 * 2 ); // non-vacuous: both answers occur with a listing
+}
+
+// r15 (sol r14 B2): the levels record names every input that changes the levels the DNG writer publishes, so changing any
+// one of them (dual ISO mode, codec profile, DNG properties file) never matches the old record; the four-field form (an
+// older build's record) never matches the full one.
+TEST(RawLevelsValidator, R15B2_TheLevelsRecordNamesEveryInputOfThePublishedLevels)
+{
+    const std::string base = batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceUser, true, 2, 5, std::string() );
+    ASSERT_TRUE( base.find( " props=none" ) != std::string::npos );
+    ASSERT_TRUE( base != batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceUser, true ) );
+    ASSERT_TRUE( base != batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceUser, true, 1, 5, std::string() ) );
+    ASSERT_TRUE( base != batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceUser, true, 0, 5, std::string() ) );
+    ASSERT_TRUE( base != batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceUser, true, 2, 6, std::string() ) );
+    ASSERT_TRUE( base != batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceUser, true, 2, 5, std::string( "ab12" ) ) );
+    ASSERT_TRUE( base == batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceUser, true, 2, 5, std::string() ) );
+    ASSERT_EQ( batch_resume::resumeCutIn( 0, 1, 2 ), batch_resume::resumeCutInForLevels( 0, 1,
+        batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceUser, true ), base ) );
+    ASSERT_EQ( 1u, batch_resume::resumeCutInForLevels( 2, 1,
+        batch_resume::rawLevelsRecord( 2048, 6000, rawlevels::SourceUser, true, 1, 5, std::string() ), base ) );
 }

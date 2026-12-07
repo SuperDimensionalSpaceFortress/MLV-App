@@ -8,8 +8,11 @@
  * newest: the async writer's threads finish out of order and one can stall on an old frame while the others
  * write far past it. Resume therefore restarts at the first frame of the range whose file is missing. */
 
+#include <cstddef>
 #include <cstdint>
+#include <set>
 #include <string>
+#include <vector>
 
 namespace batch_resume {
 
@@ -32,6 +35,51 @@ inline std::string rawLevelsRecord( int black, int white, int source, bool rawFi
 {
     return "raw-levels v1 black=" + std::to_string( black ) + " white=" + std::to_string( white )
          + " source=" + std::to_string( source ) + " rawfix=" + ( rawFixesEnabled ? "1" : "0" );
+}
+
+/* r15 (sol r14 B2): the RAW pair above is the levels BEFORE the DNG writer's own steps, and three more inputs change the
+ * BlackLevel / WhiteLevel a DNG is written with: dual ISO processing (llrawproc rescales the range and sets
+ * dng_black_level / dng_white_level; a preview 6000 white was published as 63232 with HQ on), the CDNG codec profile, and
+ * the DNG properties file the writer reads (mlv-dng-params.txt "BlackLevel" / "WhiteLevel" override both). The record
+ * names all of them, so a resume after any of them changes credits nothing. dngProperties is a digest of that file's
+ * bytes, "none" when it is absent. An older record (without these fields) never matches. */
+inline std::string rawLevelsRecord( int black, int white, int source, bool rawFixesEnabled, int dualIsoMode,
+                                    int codecProfile, const std::string &dngProperties )
+{
+    return rawLevelsRecord( black, white, source, rawFixesEnabled ) + " diso=" + std::to_string( dualIsoMode )
+         + " codec=" + std::to_string( codecProfile ) + " props=" + ( dngProperties.empty() ? std::string( "none" ) : dngProperties );
+}
+
+/* r15 (sol r14 B1 / B3): which frame files of the clip a CDNG attempt with an unmatched levels record removes before its
+ * first frame. frameKeys: the clip's frame files in its folder (lower-cased <clip>_<digits>.dng); inRangeKeys: the names
+ * of the frames this attempt writes (cutIn..cutOut, lower-cased). Only frames this attempt rewrites are removed: a frame
+ * outside the requested range is the user's and stays (an ordinary --max-frames 1 export removed both frames of a
+ * two-frame folder and wrote one). A frame left in place was written under other or unknown levels, so the attempt then
+ * publishes NO record (publishRecord false) and no later --resume credits anything in that folder. A folder whose listing
+ * failed (listingOk false) is in an unknown state: nothing is known to be removed and no record is published. */
+struct FrameRemovalPlan
+{
+    std::vector<size_t> remove;   /* indices into frameKeys */
+    size_t keptOutsideRange = 0;
+    bool publishRecord = true;
+};
+
+inline FrameRemovalPlan planUnvouchedFrameRemoval( bool listingOk, const std::vector<std::string> &frameKeys,
+                                                   const std::set<std::string> &inRangeKeys )
+{
+    FrameRemovalPlan plan;
+    if( !listingOk )
+    {
+        plan.publishRecord = false;
+        return plan;
+    }
+    for( size_t i = 0; i < frameKeys.size(); ++i )
+    {
+        if( inRangeKeys.count( frameKeys[i] ) ) plan.remove.push_back( i );
+        else ++plan.keptOutsideRange;
+    }
+    plan.publishRecord = plan.keptOutsideRange == 0;
+    return plan;
 }
 
 /* The cut-in a resumed attempt exports from. Frames before advancedCutIn are credited only when the attempt that wrote
