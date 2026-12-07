@@ -373,8 +373,10 @@ _allow("Get-AttrCudaEligibilityVerdict", _LOCAL_BLOCK, ("R3", "& $read", 8))
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r13 (adversary pass 20 A1): $snapSpent reads $budgetElapsed itself with the 100 ms dispatch margin (-NeedMs 100) instead of & $overBudget: 11 and 3.
 # r16 (adversary pass 23 A2 on 55559aa9): the baseline copy and the pin filter read the bound per key through the pure $filterSpent block (2 calls), which reads $dispatchSpent (or
 # $overBudget with the -Processes seam) once each: 12 $overBudget and 3 $dispatchSpent; 20 $unknown = the 18 plus the typed 'deadline-exceeded' of each of those two loops.
-_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 20), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 12), ("R3", "& $budgetElapsed", 3),
-       ("R3", "& $dispatchSpent", 3), ("R3", "& $snapSpent", 1), ("R3", "& $filterSpent", 2))
+# r17 (adversary pass 24 A1 on 7c5cfc15): the copy and the pin filter are ONE pass over the caller's live key collection (1 $filterSpent call, so 19 $unknown), and (pass 24 A2 siblings)
+# the walk's children and the member-id loop read the bound per entry: 14 $overBudget and 21 $unknown (the 19 plus those two 'deadline-exceeded' returns)
+_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 21), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 14), ("R3", "& $budgetElapsed", 3),
+       ("R3", "& $dispatchSpent", 3), ("R3", "& $snapSpent", 1), ("R3", "& $filterSpent", 1))
 # ---- EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): the baseline handle pins ----
 # r2 (the full suite's test_no_allowlist_row_is_stale_or_unexplained): every reason is ONE line of at most 220 characters; the r1 detail moved into these comments.
 # Initialize-AttrCudaProcessPinNative compiles the pin's native half ONCE per process (guarded by the versioned type name): OpenProcess with SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -503,8 +505,11 @@ _allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK, ("R3", "& $inBase", 2))
 # r16 (adversary pass 23 A2 siblings on 55559aa9): 8 = the 7 plus the read inside $decodeSpent, the pure block the members, outsiders and baseline decode read per entry (3 calls)
 _allow("Wait-AttrCudaProcessTreeGone",
        "runs the caller's -Clock block (the elapsed milliseconds of the caller's own clock, the one the bound -WaitMs is measured on) and the body's pure $elapsedMs reader of it; a clock read only",
-       ("R3", "& $Clock", 1), ("R3", "& $elapsedMs", 8))
+       ("R3", "& $Clock", 1), ("R3", "& $elapsedMs", 9))
 _allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK, ("R3", "& $decodeSpent", 3))
+# r17 (adversary pass 24 A2 on 7c5cfc15): 9 $elapsedMs = the 8 plus the read inside $scanLate, the pure block (the absolute bound) read right after each scan returns and first in every
+# loop over its rows and tables (the future-row loop, the row decode, the recorded seeds, the walk's children, the ancestry, the unproven, the discovered, the sort, the no-pid parents)
+_allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK, ("R3", "& $scanLate", 10))
 _allow("Get-AttrCudaPresentMonDisplayReport", _LOCAL_BLOCK, ("R3", "& $buildWindow", 2), ("R3", "& $unavailable", 7))
 _allow("Get-AttrCudaSelfHealMetrics", _LOCAL_BLOCK,
        ("R3", "& $count", 4), ("R3", "& $field", 2), ("R3", "& $fps", 2), ("R3", "& $iniFlag", 2), ("R3", "& $readJson", 3),

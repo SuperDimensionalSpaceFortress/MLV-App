@@ -5524,7 +5524,10 @@ function Open-AttrCudaProcessBaselinePins {
                 } catch { if ($null -ne $pinH) { try { $pinH.Dispose() } catch { } }; throw }
             }
         }
-        foreach ($bk in @($Baseline.PSBase.Keys)) {
+        # r17 (adversary pass 24 A1 sibling on 7c5cfc15): the key list was copied whole (@(...PSBase.Keys)) and the duplicate check, the kernel branch and a null entry ran before the
+        # per-pid bound read; the keys are now walked lazily and the bound is the first read of every pid (the native open still reads it again inside, right before OpenProcess)
+        foreach ($bk in $Baseline.PSBase.Keys) {
+            if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
             $id = [int64]$bk
             # r11 (adversary pass 15 advisory A5 on 5f2be8bb): the duplicate check runs first, for every pid: two keys naming one kernel pid (4 and '4') took the kernel branch before it
             if (-not $seenPins.Add($id)) { throw [System.InvalidOperationException]::new("duplicate baseline pid=$id") }
@@ -5535,7 +5538,6 @@ function Open-AttrCudaProcessBaselinePins {
             }
             $entry = $Baseline[$bk]
             if ($null -eq $entry) { continue }
-            if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
             if ($openNative -and -not $nativeLoaded) { throw [System.InvalidOperationException]::new('native-not-loaded') }
             $listedTicks = [int64]@($entry)[0]
             # r1 fix (adversary A3 on 989d3956): every handle the opener emitted is registered for cleanup BEFORE the record is validated, so a malformed output never strands one.
@@ -5734,19 +5736,23 @@ function Get-AttrCudaProcessTreeSnapshot {
         $scanSeamed = $PSBoundParameters.ContainsKey('Processes')
         $filterSpent = { if ($scanSeamed) { & $overBudget } else { & $dispatchSpent } }
         $baseTable = @{}
-        if ($null -ne $Baseline) { foreach ($bk in @($Baseline.Keys)) { if (& $filterSpent) { return (& $unknown 'deadline-exceeded') }; if ($null -ne $Baseline[$bk]) { $baseTable[[int64]$bk] = [int64[]]@($Baseline[$bk]) } } }
-        if ($baseTable.Count -eq 0) { return (& $unknown 'baseline-unknown') }
         # EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): with -Pins bound, a baseline identity is believed only while its pin proves it (Test-AttrCudaBaselinePin: a kernel pid, a
         # pinned handle that probes alive, or a pid this token is still refused). A set that is $null, not ok or closed is no proof at all: the typed unknown, before any scan. Entries the set dropped
         # (gone, mismatch, unverified: no record) leave the table. Not bound: the row-only legacy match.
+        # r17 (adversary pass 24 A1 on 7c5cfc15): the copy and the pin filter were two loops, each over a key list copied whole (@(...Keys)) before its first bound read, so 20000 keys were
+        # materialised past a spent bound. They are now ONE pass over the caller's table's own enumerator, the bound read first for every entry; nothing is copied ahead of that read. The set's
+        # shape is read before the pass (no entry is touched for it) and its refusal is still answered after the copy's own 'baseline-unknown', as before.
         $pinsBound = $PSBoundParameters.ContainsKey('Pins')
+        $pinsOk = $false
+        $pinTable = $null
         if ($pinsBound) {
-            $pinsOk = $false
             try { $pinProps = $null; if ($null -ne $Pins) { $pinProps = $Pins.PSObject.Properties }; $pinsOk = ($null -ne $pinProps) -and ($null -ne $pinProps['ok']) -and ($pinProps['ok'].Value -is [bool]) -and [bool]$pinProps['ok'].Value -and ($null -ne $pinProps['closed']) -and ($pinProps['closed'].Value -is [bool]) -and (-not [bool]$pinProps['closed'].Value) -and ($null -ne $pinProps['pins']) -and ($pinProps['pins'].Value -is [hashtable]) } catch { $pinsOk = $false }
-            if (-not $pinsOk) { return (& $unknown 'baseline-pins-unavailable') }
-            $pinTable = $pinProps['pins'].Value
-            foreach ($bk in @($baseTable.Keys)) { if (& $filterSpent) { return (& $unknown 'deadline-exceeded') }; if (-not $pinTable.ContainsKey([int64]$bk)) { $baseTable.Remove($bk) } }
+            if ($pinsOk) { $pinTable = $pinProps['pins'].Value }
         }
+        $baseCopied = 0
+        if ($null -ne $Baseline) { foreach ($bk in $Baseline.Keys) { if (& $filterSpent) { return (& $unknown 'deadline-exceeded') }; $bv = $Baseline[$bk]; if ($null -ne $bv) { $baseCopied++; if ($null -eq $pinTable -or $pinTable.ContainsKey([int64]$bk)) { $baseTable[[int64]$bk] = [int64[]]@($bv) } } } }
+        if ($baseCopied -eq 0) { return (& $unknown 'baseline-unknown') }
+        if ($pinsBound -and -not $pinsOk) { return (& $unknown 'baseline-pins-unavailable') }
         # an entry is (stamp) or (stamp, parent pid): a row is that baseline process only when its pid, stamp AND (when the entry has one) parent pid all match
         # R3 (sol r9 B1 on d35aca43) ORDERING BELT: a process in the listing taken BEFORE the root started was created strictly before it, so a baseline entry whose own stamp is at or after the
         # root's ($rootTicks, read from the scan before any row is classified) contradicts 'alive before the root' (a stamp that collides with the root's, or a stepped-back clock) and matches nothing:
@@ -5807,6 +5813,8 @@ function Get-AttrCudaProcessTreeSnapshot {
             $parent = $queue.Dequeue()
             if (-not $byParent.ContainsKey($parent.processId)) { continue }
             foreach ($child in $byParent[$parent.processId]) {
+                # r17 (adversary pass 24 A2 sibling): every child reads the bound first (a root with 20000 children decoded them all past a bound spent mid-walk)
+                if (& $overBudget) { return (& $unknown 'deadline-exceeded') }
                 if ($null -eq $child.ProcessId -or $null -eq $child.CreationDate) { return (& $unknown "descendant-unreadable parent=$($parent.processId)") }
                 $childPid = [int64]$child.ProcessId
                 $childTicks = ([datetime]$child.CreationDate).ToUniversalTime().Ticks
@@ -5824,7 +5832,7 @@ function Get-AttrCudaProcessTreeSnapshot {
         # the tree BEFORE the kill. The wait then needs no clock to judge a later orphan: one that is not a known outsider is unproven, whatever its creation time reads.
         $memberIds = @{}
         $memberIds[[int64]$RootProcessId] = $rootTicks
-        foreach ($m in $members) { $memberIds[$m.processId] = $m.creationTicks }
+        foreach ($m in $members) { if (& $overBudget) { return (& $unknown 'deadline-exceeded') }; $memberIds[$m.processId] = $m.creationTicks }
         $rowTicks = @{}
         $rowParent = @{}
         foreach ($row in $rows) {
@@ -5840,7 +5848,8 @@ function Get-AttrCudaProcessTreeSnapshot {
         # A1-CLOCK-FREE-ANCESTRY-1 r1: no climb and no stamp ordering. A row the walk did not reach is an OUTSIDER only when it is a baseline process (same pid and stamp, alive before the
         # root started) or its DIRECT parent is one; every other row is a member (unproven).
         $late = @{}
-        foreach ($start in @($rowTicks.Keys)) {
+        # r17 (adversary pass 24 A1 siblings): this loop and the next walk their table's live key collection (neither writes the table it walks), so no key list is copied ahead of the bound read
+        foreach ($start in $rowTicks.Keys) {
             # (this ancestry section is pinned to hold no ordering comparison of any kind, so its budget check is the scriptblock form of the inline check used elsewhere)
             if (& $overBudget) { return (& $unknown 'deadline-exceeded') }
             if ($memberIds.ContainsKey([int64]$start)) { continue }
@@ -5852,7 +5861,7 @@ function Get-AttrCudaProcessTreeSnapshot {
             $late[[int64]$start] = -not $outsider
         }
         $others = @{}
-        foreach ($q in @($late.Keys)) {
+        foreach ($q in $late.Keys) {
             if (& $overBudget) { return (& $unknown 'deadline-exceeded') }
             # r2 (sol r2 A2): an outsider is recorded by pid, stamp AND parent pid (immutable): a replacement that reuses the number and, after a rollback, the stamp is another process unless it names the same parent
             if ($late[$q]) { $members.Add([pscustomobject]@{ processId = [int64]$q; creationTicks = $rowTicks[$q] }) }
@@ -5946,14 +5955,17 @@ function Wait-AttrCudaProcessTreeGone {
         # r2b (sol r2 A6): a snapshot with no members field is an unknown tree, not an empty one
         # sol r2-b A7: a members field that is present but $null is as unknown as a missing one
         if ($null -eq $snapProps['members'] -or $null -eq $snapProps['members'].Value) { throw [System.InvalidOperationException]::new('snapshot members missing') }
-        foreach ($m in @($(if ($null -ne $snapProps['members']) { $snapProps['members'].Value } else { @() }))) { if (& $decodeSpent) { $decodeCut = $true; break }; $recorded[[int64]$m.processId] = $(if ($null -eq $m.creationTicks) { $null } else { [int64]$m.creationTicks }) }
+        # r17 (adversary pass 24 A1 on 7c5cfc15): each list is walked through its own enumerator, the bound read first for every entry; the member list (an array subexpression) and the two
+        # key lists (an array of .Keys) used to be copied whole before that read, and a later loop copied its keys again after an earlier one was cut: a cut now skips every later loop
+        $membersRaw = $snapProps['members'].Value
+        foreach ($m in $membersRaw) { if (& $decodeSpent) { $decodeCut = $true; break }; $recorded[[int64]$m.processId] = $(if ($null -eq $m.creationTicks) { $null } else { [int64]$m.creationTicks }) }
         # r3 fix 2 (adversary A1 on 6b788356): the outsiders the snapshot saw (pid -> creation ticks). A snapshot without them knows no outsider: every orphan is unproven.
         $othersRaw = $(if ($null -ne $snapProps['others']) { $snapProps['others'].Value } else { $null })
         # r2 (sol r2 A2): an entry is (stamp) or (stamp, parent pid); a bare number is the older stamp-only form
-        if ($othersRaw -is [hashtable]) { foreach ($k in @($othersRaw.Keys)) { if (& $decodeSpent) { $decodeCut = $true; break }; $known[[int64]$k] = $(if ($null -eq $othersRaw[$k]) { $null } else { [int64[]]@($othersRaw[$k]) }) } }
+        if (-not $decodeCut -and $othersRaw -is [hashtable]) { foreach ($k in $othersRaw.Keys) { if (& $decodeSpent) { $decodeCut = $true; break }; $known[[int64]$k] = $(if ($null -eq $othersRaw[$k]) { $null } else { [int64[]]@($othersRaw[$k]) }) } }
         # A1-CLOCK-FREE-ANCESTRY-1 r1: the listing taken before the root started (pid -> creation ticks). A snapshot without it proves no baseline process.
         $baseRaw = $(if ($null -ne $snapProps['baseline']) { $snapProps['baseline'].Value } else { $null })
-        if ($baseRaw -is [hashtable]) { foreach ($k in @($baseRaw.Keys)) { if (& $decodeSpent) { $decodeCut = $true; break }; if ($null -ne $baseRaw[$k]) { $baseTable[[int64]$k] = [int64[]]@($baseRaw[$k]) } } }
+        if (-not $decodeCut -and $baseRaw -is [hashtable]) { foreach ($k in $baseRaw.Keys) { if (& $decodeSpent) { $decodeCut = $true; break }; if ($null -ne $baseRaw[$k]) { $baseTable[[int64]$k] = [int64[]]@($baseRaw[$k]) } } }
         # EXPORT-KILL-BASELINE-HANDLE-PIN-1: absent or $null pins is the legacy snapshot; anything else must carry a pin table, or the snapshot identity is unreadable
         if ($null -ne $snapProps['pins'] -and $null -ne $snapProps['pins'].Value) {
             $pinsRaw = $snapProps['pins'].Value
@@ -5979,8 +5991,12 @@ function Wait-AttrCudaProcessTreeGone {
     $scanMarginMs = 100
     $survivors = @()
     $lastError = 'no-time-to-confirm'
+    # r17 (adversary pass 24 A2 on 7c5cfc15): a scan that came back at or past -WaitMs had every row decoded (the future-row loop, the row tables, SessionId, the walk, the ancestry and the
+    # survivor sort) before the first bound read. $scanLate (the absolute bound, no margin: it guards decode work, not a dispatch) is now read right after the scan returns and first in
+    # every loop over its rows or tables; late: 'scan-ended-past-the-bound' and the wait ends (break scanLoop), the survivors of the last scan that ended in time standing
+    $scanLate = { (& $elapsedMs) -ge $WaitMs }
     # r7b (adversary A3 on 1413e30f): the clock is read to the fraction of a millisecond; ElapsedMilliseconds truncates, so 1200.6 ms read as inside a 1200 ms bound.
-    while (($WaitMs - (& $elapsedMs)) -ge ($scanFloorMs + $scanMarginMs)) {
+    :scanLoop while (($WaitMs - (& $elapsedMs)) -ge ($scanFloorMs + $scanMarginMs)) {
         try {
             # r5b fix 2 (adversary A2 on e75704ae): the floor is re-checked at the moment the scan's timeout is granted (the 250 ms sleep and the work since the loop
             # test have used budget), so a scan never starts, or is granted its 1 s minimum, with less than $scanFloorMs left.
@@ -5991,10 +6007,12 @@ function Wait-AttrCudaProcessTreeGone {
             $leftSec = [int][Math]::Floor(($WaitMs - (& $elapsedMs) - $scanMarginMs) / 1000.0)
             if ($leftSec -lt 1) { break }
             $rows = if ($null -ne $Scan) { @(& $Scan) } else { @(Get-CimInstance -ClassName Win32_Process -OperationTimeoutSec $leftSec -ErrorAction Stop) }
+            if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break }
             # r5b fix (adversary A2 on 2420b65f; r6 tolerance 10 s -> 2 s): a creation time AHEAD of the clock (beyond 2 s of skew) proves the clock was stepped back after that process started; the
             # creation-time ordering of the climb below is then untrustworthy, so the kill is UNCONFIRMED (fail closed), whatever the other rows show.
             $nowTicks = $(if ($PSBoundParameters.ContainsKey('NowTicks')) { [int64]$NowTicks } else { [DateTime]::UtcNow.Ticks })
             foreach ($futureRow in $rows) {
+                if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break scanLoop }
                 if ($null -ne $futureRow -and $null -ne $futureRow.CreationDate -and ([datetime]$futureRow.CreationDate).ToUniversalTime().Ticks -gt ($nowTicks + $skewTicks)) {
                     return [pscustomobject]@{ confirmed = $false; survivors = @($survivors); error = "clock-stepped-back pid=$($futureRow.ProcessId)"; pinFailed = $pinFailed }
                 }
@@ -6010,6 +6028,7 @@ function Wait-AttrCudaProcessTreeGone {
             # r2 (sol r2 A9): a row with neither a pid nor a parent is no evidence at all, so a scan holding one cannot confirm (it was dropped, and an otherwise empty scan confirmed)
             $blindRow = $false
             foreach ($row in $rows) {
+                if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break scanLoop }
                 if ($null -ne $row -and $null -eq $row.ProcessId -and $null -eq $row.ParentProcessId) { $blindRow = $true }
                 if ($null -ne $row -and $null -eq $row.ProcessId -and $null -ne $row.ParentProcessId) { $noPidParents.Add([int64]$row.ParentProcessId) }
                 if ($null -eq $row -or $null -eq $row.ProcessId) { continue }
@@ -6031,12 +6050,13 @@ function Wait-AttrCudaProcessTreeGone {
             $expanded = [System.Collections.Generic.HashSet[int64]]::new()
             $adopted = [System.Collections.Generic.HashSet[int64]]::new()
             $queue = [System.Collections.Generic.Queue[int64]]::new()
-            foreach ($k in @($recorded.Keys)) { [void]$expanded.Add([int64]$k); $queue.Enqueue([int64]$k) }
+            foreach ($k in $recorded.Keys) { if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break scanLoop }; [void]$expanded.Add([int64]$k); $queue.Enqueue([int64]$k) }
             $discovered = [System.Collections.Generic.List[int64]]::new()
             while ($queue.Count -gt 0) {
                 $parentPid = $queue.Dequeue()
                 if (-not $byParent.ContainsKey($parentPid)) { continue }
                 foreach ($childPid in $byParent[$parentPid]) {
+                    if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break scanLoop }
                     # r2 (sol r2 A1 on b428e461): a child of a recorded member (or the root) is a survivor even when it matches a baseline row: see the snapshot's walk
                     if ($adopted.Add($childPid)) { $found.Add($childPid); $discovered.Add($childPid) }
                     if ($expanded.Add($childPid)) { $queue.Enqueue($childPid) }
@@ -6052,7 +6072,8 @@ function Wait-AttrCudaProcessTreeGone {
             # .others), or it is a baseline process (same pid and stamp in .baseline: alive before the root started), or its DIRECT parent is such a baseline process. Anything else,
             # a recycled parent number reading older included, is unproven: a survivor.
             $unproven = @{}
-            foreach ($start in @($rowTicks.Keys)) {
+            foreach ($start in $rowTicks.Keys) {
+                if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break scanLoop }
                 if ($adopted.Contains([int64]$start)) { continue }
                 $startTicks = $rowTicks[$start]
                 $outsider = [bool](& $inBase $start $startTicks $rowParent[$start]) -or (($null -ne $startTicks) -and $known.ContainsKey([int64]$start) -and ($null -ne $known[[int64]$start]) -and ([int64]$known[[int64]$start][0] -eq [int64]$startTicks) -and (($known[[int64]$start].Count -eq 1) -or (($null -ne $rowParent[$start]) -and ([int64]$known[[int64]$start][1] -eq [int64]$rowParent[$start]))) -and ((-not $pinsOn) -or (-not $baseTable.ContainsKey([int64]$start)) -or (& $pinProof $start)))
@@ -6062,13 +6083,14 @@ function Wait-AttrCudaProcessTreeGone {
                 }
                 if (-not $outsider) { $unproven[[int64]$start] = $true }
             }
-            foreach ($q in @($unproven.Keys)) { if ($unproven[$q] -and $adopted.Add([int64]$q)) { $found.Add([int64]$q); $discovered.Add([int64]$q) } }
+            foreach ($q in $unproven.Keys) { if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break scanLoop }; if ($unproven[$q] -and $adopted.Add([int64]$q)) { $found.Add([int64]$q); $discovered.Add([int64]$q) } }
             # r1 fix 2 (adversary A1 on 348c4357): a descendant the walk found is recorded from then on, so a later scan still sees it after its parent exits.
-            foreach ($d in $discovered) { $recorded[$d] = $rowTicks[$d] }
+            foreach ($d in $discovered) { if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break scanLoop }; $recorded[$d] = $rowTicks[$d] }
+            if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break }
             $survivors = @($found | Sort-Object -Unique)
             $lastError = 'survivors'
             $noPidUnder = $null
-            foreach ($np in $noPidParents) { if ($expanded.Contains($np) -or $adopted.Contains($np)) { $noPidUnder = $np; break } }
+            foreach ($np in $noPidParents) { if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break scanLoop }; if ($expanded.Contains($np) -or $adopted.Contains($np)) { $noPidUnder = $np; break } }
             if ($blindRow -and $null -eq $noPidUnder) { $noPidUnder = 'none'; $lastError = 'descendant-unreadable row-without-pid' }
             elseif ($null -ne $noPidUnder) { $lastError = "descendant-unreadable parent=$noPidUnder" }
             # r5 (sol r4 B3 on eb70c475): a row with no readable pid whose parent the walk did not reach (absent, unrecorded, or an outsider's number that may have been recycled) was dropped and

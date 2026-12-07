@@ -8163,10 +8163,14 @@ class R17NoWorkAfterTheBoundTests(unittest.TestCase):
         tree = snap[snap.index("$unknown = { param([string]$Why)"):]
         wait = text[text.index("function Wait-AttrCudaProcessTreeGone"):text.index("function Get-AttrCudaProcessCpuSnapshot")]
         opener = text[text.index("function Open-AttrCudaProcessBaselinePins"):text.index("function Get-AttrCudaProcessTreeSnapshot")]
-        for name, body in (("snapshot", tree), ("wait", wait), ("opener", opener)):
+        for name, body in (("snapshot", tree), ("wait", wait)):
             with self.subTest(body=name):
                 self.assertIsNone(re.search(r"@\(\$[A-Za-z]+(\.PSBase)?\.Keys\)", body), f"{name}: a key list copied before the per-entry bound read")
                 self.assertNotIn("@($(", body, f"{name}: a member list copied before the per-entry bound read")
+        # (the opener's other key copy, @($dr.PSBase.Keys), walks ONE pin record's own dictionary, a few keys, not the baseline)
+        self.assertNotIn("@($Baseline.PSBase.Keys)", opener, "opener: the baseline's key list copied before the per-pid bound read")
+        loop = opener.index("foreach ($bk in $Baseline.PSBase.Keys) {")
+        self.assertTrue(opener[loop:loop + 200].split("\n")[1].strip().startswith("if (& $pinBudgetSpent) { throw"), "the opener's first read of every pid is the bound")
         scan = wait.index("$rows = if ($null -ne $Scan) { @(& $Scan) }")
         after = wait[scan:wait.index("\n", wait.index("\n", scan) + 1)]
         self.assertIn("if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break }", after, "the statement right after the wait's scan reads the bound")
