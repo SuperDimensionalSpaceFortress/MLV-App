@@ -5087,8 +5087,10 @@ function Initialize-AttrCudaProcessPinNative {
     # Marshal.ReadIntPtr(...), both evaluated after the check); the token opens the documented current-process pseudo-handle (-1) and the SID pointer is read before the check.
     # bfeb6c69 and 93df437d changed the ProcessPinNative5 definition and kept its name (a host that loaded the older module kept the older code), so this is ProcessPinNative6;
     # test_dual_venue_export_leg.py test_r12_pass18_a2 fails when a definition changes under a name it already had.
-    if ('AttrCudaWin32.ProcessPinNative6' -as [type]) { return }
-    Add-Type -Namespace AttrCudaWin32 -Name ProcessPinNative6 -ErrorAction Stop -MemberDefinition (@(
+    # r17 (adversary pass 24 A3 on 7c5cfc15): Names, UserSid and AdminMember read the spent check again right AFTER their last native call returns, before any of its answer is decoded
+    # (a late privilege list, SID string or membership is the typed no-answer). A changed definition, so a new type name (ProcessPinNative7).
+    if ('AttrCudaWin32.ProcessPinNative7' -as [type]) { return }
+    Add-Type -Namespace AttrCudaWin32 -Name ProcessPinNative7 -ErrorAction Stop -MemberDefinition (@(
             'public sealed class PinHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid {',
             '    private PinHandle() : base(true) {}',
             '    protected override bool ReleaseHandle() { return CloseHandle(handle); }',
@@ -5133,6 +5135,7 @@ function Initialize-AttrCudaProcessPinNative {
             '        int got = 0;',
             '        if (spent()) { return null; }',
             '        if (!GetTokenInformation(token, 3, buf, need, out got)) { return null; }',
+            '        if (spent()) { return null; }',
             '        int count = Marshal.ReadInt32(buf, 0);',
             '        if (count < 0 || 4L + 12L * count > need) { return null; }',
             '        string[] names = new string[count];',
@@ -5182,7 +5185,7 @@ function Initialize-AttrCudaProcessPinNative {
             '            IntPtr sid = Marshal.ReadIntPtr(buf, 0);',
             '            if (spent()) { return null; }',
             '            if (!ConvertSidToStringSidW(sid, out text)) { return null; }',
-            '            try { return Marshal.PtrToStringUni(text); } finally { LocalFree(text); }',
+            '            try { if (spent()) { return null; } return Marshal.PtrToStringUni(text); } finally { LocalFree(text); }',
             '        } finally { Marshal.FreeHGlobal(buf); }',
             '    } finally { CloseHandle(token); }',
             '}',
@@ -5197,6 +5200,7 @@ function Initialize-AttrCudaProcessPinNative {
             '        bool member;',
             '        if (spent()) { return -1; }',
             '        if (!CheckTokenMembership(IntPtr.Zero, sid, out member)) { return -1; }',
+            '        if (spent()) { return -1; }',
             '        return member ? 1 : 0;',
             '    } finally { Marshal.FreeHGlobal(sid); }',
             '}',
@@ -5213,8 +5217,10 @@ function Initialize-AttrCudaProcessJobNative {
     # r10 (adversary pass 13 A1 / pass 14 A1 on 97351d0a): ListedPids takes the caller's spent check and reads it after its allocation, right before QueryInformationJobObject; no check at
     # all (null) or one that reads spent returns null and starts no read. A changed definition, so a new type name (the r10 one).
     # r11 (adversary pass 15 A2 on 5f2be8bb): Contains takes the same spent check, read right before IsProcessInJob (null when spent). A changed definition: ProcessJobNative3.
-    if ('AttrCudaWin32.ProcessJobNative3' -as [type]) { return }
-    Add-Type -Namespace AttrCudaWin32 -Name ProcessJobNative3 -ErrorAction Stop -MemberDefinition (@(
+    # r17 (adversary pass 24 A3 on 7c5cfc15): ListedPids reads the spent check again right after QueryInformationJobObject returns, before the headers and the pid slots are decoded (a
+    # late list is null, which the wait reads as the deadline). A changed definition: ProcessJobNative4.
+    if ('AttrCudaWin32.ProcessJobNative4' -as [type]) { return }
+    Add-Type -Namespace AttrCudaWin32 -Name ProcessJobNative4 -ErrorAction Stop -MemberDefinition (@(
             'public sealed class JobHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid {',
             '    private JobHandle() : base(true) {}',
             '    protected override bool ReleaseHandle() { return CloseHandle(handle); }',
@@ -5257,6 +5263,7 @@ function Initialize-AttrCudaProcessJobNative {
             '    try {',
             '        if (spent()) { return null; }',
             '        if (!QueryInformationJobObject(h, 3, buf, len, IntPtr.Zero)) { return null; }',
+            '        if (spent()) { return null; }',
             '        int assigned = Marshal.ReadInt32(buf, 0);',
             '        int listed = Marshal.ReadInt32(buf, 4);',
             '        if (listed < 0 || listed > max || assigned != listed) { return null; }',
@@ -5286,11 +5293,11 @@ function Enter-AttrCudaProcessJob {
     try {
         Initialize-AttrCudaProcessJobNative
         $err = 0
-        $h = [AttrCudaWin32.ProcessJobNative3]::Create([ref]$err)
+        $h = [AttrCudaWin32.ProcessJobNative4]::Create([ref]$err)
         if ($null -eq $h) { throw [System.InvalidOperationException]::new("create error=$err") }
-        if (-not [AttrCudaWin32.ProcessJobNative3]::AssignSelf($h, [ref]$err)) { throw [System.InvalidOperationException]::new("assign error=$err") }
+        if (-not [AttrCudaWin32.ProcessJobNative4]::AssignSelf($h, [ref]$err)) { throw [System.InvalidOperationException]::new("assign error=$err") }
         $assigned = $true
-        $listed = @(if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative3]::ListedPids($h, [Func[bool]]{ $false }) })
+        $listed = @(if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative4]::ListedPids($h, [Func[bool]]{ $false }) })
         if ($listed.Count -ne 1 -or -not ($listed[0] -is [long]) -or $listed[0] -ne [int64]$PID) { throw [System.InvalidOperationException]::new('the new job does not list this process alone') }
         [pscustomobject]@{ ok = $true; assigned = $true; error = $null; closed = $false; selfPid = [int64]$PID; handle = $h }
     } catch {
@@ -5316,7 +5323,8 @@ function Wait-AttrCudaProcessJobEmpty {
     param([AllowNull()][object]$Job, [AllowNull()][object]$RootHandle, [ValidateRange(0, 600000)][int]$WaitMs = 15000, [scriptblock]$ReadPids, [scriptblock]$RootInJob, [scriptblock]$Clock, [scriptblock]$Sleep)
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $now = { $watch.Elapsed.TotalMilliseconds }
-    if ($null -ne $Clock) { $now = { $v = @(try { & $Clock } catch { }); if ($v.Count -eq 1 -and ($v[0] -is [double] -or $v[0] -is [int] -or $v[0] -is [long] -or $v[0] -is [single] -or $v[0] -is [decimal]) -and -not [double]::IsInfinity([double]$v[0])) { [double]$v[0] } else { [double]::NaN } } }
+    # r17 (adversary pass 23 advisory A5): a clock that wrote a number and THEN threw read as that number; a throw is now unreadable whatever was written before it (NaN: spent)
+    if ($null -ne $Clock) { $now = { $clockThrew = $false; $v = @(try { & $Clock } catch { $clockThrew = $true }); if (-not $clockThrew -and $v.Count -eq 1 -and ($v[0] -is [double] -or $v[0] -is [int] -or $v[0] -is [long] -or $v[0] -is [single] -or $v[0] -is [decimal]) -and -not [double]::IsInfinity([double]$v[0])) { [double]$v[0] } else { [double]::NaN } } }
     $answer = { param($Confirmed, $Survivors, $Why) [pscustomobject]@{ confirmed = [bool]$Confirmed; survivors = @($Survivors); error = $Why; pinFailed = @{} } }
     try {
         $jp = $null
@@ -5332,7 +5340,7 @@ function Wait-AttrCudaProcessJobEmpty {
         # that read past the bound); a null answer read past the bound is the deadline, not a root outside the job
         # r13 (adversary pass 20 A1 on 53a9e769): a callback a native read calls is spent 100 ms before the bound (the dispatch margin): the callback returns and the native read starts on no clock
         $jobSpent = [Func[bool]]{ -not (($WaitMs - (& $now)) -ge 100.0) }
-        $rootRead = @(try { if ($null -ne $RootInJob) { & $RootInJob } else { [AttrCudaWin32.ProcessJobNative3]::Contains($jobHandle, $RootHandle, $jobSpent) } } catch { 'unreadable' })
+        $rootRead = @(try { if ($null -ne $RootInJob) { & $RootInJob } else { [AttrCudaWin32.ProcessJobNative4]::Contains($jobHandle, $RootHandle, $jobSpent) } } catch { 'unreadable' })
         # r13: a null answer the callback's margin refused (less than 100 ms left) is the deadline too, never root-not-in-job
         if ($rootRead.Count -eq 1 -and $null -eq $rootRead[0] -and -not (($WaitMs - (& $now)) -ge 100.0)) { return (& $answer $false @() 'deadline-exceeded') }
         if ($rootRead.Count -ne 1 -or -not ($rootRead[0] -is [bool]) -or -not $rootRead[0]) { return (& $answer $false @() 'root-not-in-job') }
@@ -5340,7 +5348,7 @@ function Wait-AttrCudaProcessJobEmpty {
         while ($true) {
             # r13: no read starts once its callback would refuse it (less than the 100 ms dispatch margin left); the survivors of the last read stand
             if (-not (($WaitMs - (& $now)) -ge 100.0)) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
-            $listed = @(try { if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative3]::ListedPids($jobHandle, $jobSpent) } } catch { 'unreadable' })
+            $listed = @(try { if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative4]::ListedPids($jobHandle, $jobSpent) } } catch { 'unreadable' })
             # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on e3b0392f): a read that ended at exactly the bound left no allowance, so it is late too (was -gt)
             $late = -not ((& $now) -lt $WaitMs)
             $readable = ($listed.Count -gt 0) -and (@($listed | Where-Object { -not ($_ -is [long]) }).Count -eq 0) -and (@($listed | Where-Object { $_ -is [long] -and $_ -eq [int64]$PID }).Count -eq 1)
@@ -5357,7 +5365,8 @@ function Wait-AttrCudaProcessJobEmpty {
             $leftMs = $WaitMs - (& $now) - 100.0
             if (-not ($leftMs -ge 1.0)) { return (& $answer $false $left 'survivors') }
             $grantMs = [int][Math]::Min(100.0, [Math]::Floor($leftMs))
-            if ($null -ne $Sleep) { & $Sleep $grantMs } else { [System.Threading.Thread]::Sleep($grantMs) }
+            # r17 (adversary pass 23 advisory A6): the -Sleep seam's output is discarded, so it never joins the wait's result
+            if ($null -ne $Sleep) { $null = & $Sleep $grantMs } else { [System.Threading.Thread]::Sleep($grantMs) }
         }
     } catch { & $answer $false @() 'job-unreadable' }
 }
@@ -5445,7 +5454,7 @@ function Open-AttrCudaProcessBaselinePins {
         $tokenWanted = -not $PSBoundParameters.ContainsKey('Elevated')
         $tokenSeam = $PSBoundParameters.ContainsKey('TokenFacts')
         if ((Test-AttrCudaBudgetSpent -BudgetMs $BudgetMs -Unbounded) -and ($null -eq $OpenPin -or ($tokenWanted -and -not $tokenSeam))) { try { Initialize-AttrCudaProcessPinNative } catch { if ($null -eq $OpenPin) { throw } } }
-        $nativeLoaded = $null -ne ('AttrCudaWin32.ProcessPinNative6' -as [type])
+        $nativeLoaded = $null -ne ('AttrCudaWin32.ProcessPinNative7' -as [type])
         # (a listing of kernel pids alone opens nothing, so it needs no native type: the refusal is made at the first pid that has to be opened)
         $openNative = $null -eq $OpenPin
         if ($tokenWanted) {
@@ -5459,14 +5468,14 @@ function Open-AttrCudaProcessBaselinePins {
                     # PrivilegeNames), which reads the same bound inside C# right before each native call (the managed GetCurrent, .User and IsInRole had no check inside them);
                     # spent at any of them: the fact reads nothing ($null), so the token stays unknown
                     if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
-                    $factSid = [AttrCudaWin32.ProcessPinNative6]::UserSid([Func[bool]]$pinBudgetSpent)
+                    $factSid = [AttrCudaWin32.ProcessPinNative7]::UserSid([Func[bool]]$pinBudgetSpent)
                     if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
-                    $adminRead = [AttrCudaWin32.ProcessPinNative6]::AdminMember([Func[bool]]$pinBudgetSpent)
+                    $adminRead = [AttrCudaWin32.ProcessPinNative7]::AdminMember([Func[bool]]$pinBudgetSpent)
                     $factAdmin = $(if ($adminRead -eq 1) { $true } elseif ($adminRead -eq 0) { $false } else { $null })
                     # r7 fix 2 (adversary A2 on cebea179): the privilege read is a new native read, so it starts only while the bound is not spent (spent: the token stays unknown, $null)
                     if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
                     # r8 (adversary A2 on e3b0392f): and Names reads the same bound before each of its own native reads and once at the end (spent at any of them: null, so the token stays unknown)
-                    $factPrivs = [AttrCudaWin32.ProcessPinNative6]::PrivilegeNames([Func[bool]]$pinBudgetSpent)
+                    $factPrivs = [AttrCudaWin32.ProcessPinNative7]::PrivilegeNames([Func[bool]]$pinBudgetSpent)
                 }
                 # r4 (adversary A3 on b910eede): the names and the SID are compared character by character (a HashSet of strings is ordinal); -cnotcontains and -ceq skip ignorable characters
                 $benign = [System.Collections.Generic.HashSet[string]]::new([string[]]@('SeChangeNotifyPrivilege', 'SeShutdownPrivilege', 'SeUndockPrivilege', 'SeIncreaseWorkingSetPrivilege', 'SeTimeZonePrivilege'))
@@ -5492,7 +5501,7 @@ function Open-AttrCudaProcessBaselinePins {
                 # r14 (adversary pass 22 A2 on d6c3cc41): a refusal for TIME marks the set ($spentHit): the pid is unproven, not gone, so the set is deadline-exceeded, never a complete set
                 if (& $pinBudgetSpent) { $spentHit.Value = $true; return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $null; handle = $null } }
                 # r11 (adversary pass 15 A2 siblings on 5f2be8bb): and Open reads it again inside C#, right before OpenProcess (spent: null with err -1, nothing opened)
-                $pinH = [AttrCudaWin32.ProcessPinNative6]::Open([int]$Id, [Func[bool]]$pinBudgetSpent, [ref]$err)
+                $pinH = [AttrCudaWin32.ProcessPinNative7]::Open([int]$Id, [Func[bool]]$pinBudgetSpent, [ref]$err)
                 try {
                 # r10 (adversary pass 14 A3 on 97351d0a): everything after the open runs guarded; a throw before the record is emitted (a conversion, GetNewClosure) disposes the handle
                 # it had not yet handed to the cleanup list, and rethrows (the set is then refused)
@@ -5500,7 +5509,7 @@ function Open-AttrCudaProcessBaselinePins {
                 $pinErr = [int]$err
                 if ($null -eq $pinH -and $pinErr -eq -1) { $spentHit.Value = $true; return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $null; handle = $null } }
                 # r11: the reopen and the probe take the judge's spent check as their argument and pass it to the native read ('spent' when it read spent; no check: spent)
-                $reopen = { param($SpentCheck) try { $e = 0; $r = [AttrCudaWin32.ProcessPinNative6]::Open($pinPid, $SpentCheck, [ref]$e); if ($null -ne $r) { $r.Dispose(); 'opened' } elseif ($e -eq -1) { 'spent' } elseif ($e -eq 87) { 'gone' } elseif ($e -eq $pinErr) { 'denied' } else { 'other' } } catch { 'other' } }.GetNewClosure()
+                $reopen = { param($SpentCheck) try { $e = 0; $r = [AttrCudaWin32.ProcessPinNative7]::Open($pinPid, $SpentCheck, [ref]$e); if ($null -ne $r) { $r.Dispose(); 'opened' } elseif ($e -eq -1) { 'spent' } elseif ($e -eq 87) { 'gone' } elseif ($e -eq $pinErr) { 'denied' } else { 'other' } } catch { 'other' } }.GetNewClosure()
                 if ($null -eq $pinH) { return [pscustomobject]@{ state = $(if ($pinErr -eq 87) { 'gone' } else { 'refused' }); win32Error = $pinErr; probe = $null; reopen = $reopen; handle = $null } }
                 $ft = [int64]0
                 $ftErr = 0
@@ -5508,10 +5517,10 @@ function Open-AttrCudaProcessBaselinePins {
                 # r7 fix 2 (adversary A2 on cebea179): the creation-time read is a second native read after the open, so the bound is read again first; spent: no read starts and the record
                 # is 'unverified' with its handle (registered as emitted and disposed by the caller), and the set is then refused 'deadline-exceeded'
                 if (& $pinBudgetSpent) { $spentHit.Value = $true; return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $reopen; handle = $pinH } }
-                try { $ftOk = [AttrCudaWin32.ProcessPinNative6]::CreationFileTime($pinH, [Func[bool]]$pinBudgetSpent, [ref]$ft, [ref]$ftErr) } catch { $ftOk = $false }
+                try { $ftOk = [AttrCudaWin32.ProcessPinNative7]::CreationFileTime($pinH, [Func[bool]]$pinBudgetSpent, [ref]$ft, [ref]$ftErr) } catch { $ftOk = $false }
                 # (the creation-time read's own callback refused for time: err -1)
                 if (-not $ftOk -and [int]$ftErr -eq -1) { $spentHit.Value = $true }
-                $probe = { param($SpentCheck) try { $w = [AttrCudaWin32.ProcessPinNative6]::Probe($pinH, $SpentCheck); if ($w -eq 0x102) { 'alive' } elseif ($w -eq 0) { 'exited' } elseif ($w -eq [uint32]4294967294) { 'spent' } else { 'unreadable' } } catch { 'unreadable' } }.GetNewClosure()
+                $probe = { param($SpentCheck) try { $w = [AttrCudaWin32.ProcessPinNative7]::Probe($pinH, $SpentCheck); if ($w -eq 0x102) { 'alive' } elseif ($w -eq 0) { 'exited' } elseif ($w -eq [uint32]4294967294) { 'spent' } else { 'unreadable' } } catch { 'unreadable' } }.GetNewClosure()
                 if (-not $ftOk) { return [pscustomobject]@{ state = 'unverified'; win32Error = [int]$ftErr; probe = $probe; reopen = $reopen; handle = $pinH } }
                 # r16 (adversary pass 23 A1 sibling): the local-time round trip reads the system's time zone, so it starts only while the bound is not spent (spent: 'unverified' with its
                 # handle, and the set is refused 'deadline-exceeded', as after the open)
