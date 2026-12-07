@@ -10895,6 +10895,138 @@ def write_stateful_visual_captures(dest: Path, order: str, natural: str, ordinal
     return unforced
 
 
+def write_fullscreen_stale_captures(dest: Path, paint: str = "distinct", natural: str = "stale") -> None:
+    """UM-FULLSCREEN-CAPTURE-STALE-SURFACE-1: the 2026-12-07 Ultra-Magnus receipts' shape (1cf2d3d6 / f5ff7ec9, m16-1457 native fullscreen s1 cuda), on the
+    r3 forced-first order of stateful_visual_model plus the unforced burst capture: natural "stale" prints ONE picture on every capture (the forced paints and
+    the paused re-render included: the capture surface never changes), "stuck" is the real frozen display (only the forced paints land). Every play capture
+    carries the app's paint record (label_bound_basis gl_window_paint): paint "distinct" gives each capture its own rising painted serial (the GL window
+    painted a new frame per capture, as the receipts show), "frozen" one painted serial on every play capture (the app's frames truly frozen), "missing"
+    no painted_serial_valid on the judged captures (an unreadable record)."""
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    model_natural = "stuck" if natural == "stuck" else "healthy"
+    pictures, visual, _ = stateful_visual_model("forced-first", model_natural)
+    if natural == "stale":
+        pictures = [(file, 3, 120, 0) for file, _seed, _chrome, _bias in pictures]
+    else:
+        pictures = [(file, seed, 120, bias) for file, seed, _chrome, bias in pictures]
+    first = {"kind": "play_first_unbound", "index": 0, "file": "play-first-unbound-0.png", "display_frame": 599, "serial": 899, "play_active": True,
+             "tail_elapsed_ms": 6, "capture_ms": 40.0, "viewport": VIEWPORT, "saved": True, "reason": "", "forced_paints_before": 0, "source_id": f"{599:016x}"}
+    visual["frames"].insert(0, first)
+    pictures.insert(0, ("play-first-unbound-0.png", 3, 120, 0))
+    for f in visual["frames"]:
+        if f["kind"] in ("play", "play_unbound", "play_first_unbound"):
+            # frozen: the forced paints draw their own frames, but the GL window's presented serial never moves across the judged (unforced) captures
+            painted = 950 if paint == "frozen" and f["kind"] != "play" else f["serial"]
+            f.update({"painted_serial": painted, "painted_serial_valid": True, "label_bound": painted == f["serial"], "label_bound_basis": "gl_window_paint"})
+            if paint == "missing" and f["kind"] == "play_unbound":
+                del f["painted_serial_valid"]
+    calls = [f"New-VisPng '{dest / file}' {seed} {chrome} {bias} $false" for file, seed, chrome, bias in pictures]
+    proc = run_pwsh(["-Command", VISUAL_PNG_PS + "\n".join(calls)])
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    (dest / "visual.json").write_text(json.dumps(visual), encoding="utf-8")
+    (dest / "visual-capture-request.json").write_text(json.dumps({"schema": "mlv-app/visual-capture-request/v1", "requested": True, "probe": "supported",
+                                                                  "reason": None, "forwarded": True, "presentMonWindowEndUtc": "2026-10-13T22:00:00.000Z"}), encoding="utf-8")
+
+
+class VisualFullscreenCaptureStaleTests(unittest.TestCase):
+    """UM-FULLSCREEN-CAPTURE-STALE-SURFACE-1: fullscreen GL legs on Ultra-Magnus voided as INVALID FROZEN_DISPLAY because PrintWindow printed one stale
+    surface for the whole tail (forced paints and the paused re-render included) while the GL window painted a new frame per capture. On a fullscreen leg
+    whose capture surface is known stale the gate reads CAPTURE_STALE (counted, surfaced); a truly frozen paint record, an unreadable one, a real frozen
+    display (forced paints land) and every windowed leg keep FROZEN_DISPLAY."""
+
+    def read(self, d: str, fullscreen: bool | None, **kw) -> dict:
+        art = Path(d) / "artifacts"
+        write_fullscreen_stale_captures(art / "visual", **kw)
+        flag = "" if fullscreen is None else f" -Fullscreen ${'true' if fullscreen else 'false'}"
+        proc, out = run_pwsh_json(f"Read-DvVisualCaptures -Requested $true -ArtifactsDir '{art}' -EvidenceDir '{Path(d) / 'evidence'}' -LegId 'unit-leg' -Header 'unit'{flag} "
+                                  "| ConvertTo-Json -Depth 8 -Compress")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        return out
+
+    @requires_windows_imaging
+    def test_visual_fullscreen_stale_capture_with_distinct_app_paints_is_capture_stale_not_frozen(self) -> None:
+        # RED on the base: the 2026-12-07 receipts' shape read FROZEN_DISPLAY (counted false) and voided the leg
+        with tempfile.TemporaryDirectory() as d:
+            out = self.read(d, True)
+            self.assertEqual((out["distinctContentHashes"], out["appDistinctDisplayFrames"], out["sourceDifference"], out["forcedPlayDistinctContentHashes"]),
+                             (1, 6, "known-differ", 1), out["reason"])
+            self.assertIs(out["captureSurfaceStale"], True, out["captureSurfaceStaleReason"])
+            self.assertEqual((out["verdict"], out["counted"]), ("CAPTURE_STALE", True), out["reason"])
+            self.assertIn("the capture surface is stale, not the display", out["reason"])
+            self.assertIn("paused full-quality re-render of frame 612", out["reason"])
+            self.assertIn("6 forced play captures painted serials 900..905", out["reason"])
+
+    @requires_windows_imaging
+    def test_visual_windowed_leg_with_the_same_captures_keeps_frozen_display(self) -> None:
+        for flag in (None, False):
+            with self.subTest(fullscreen=flag), tempfile.TemporaryDirectory() as d:
+                out = self.read(d, flag)
+                self.assertEqual((out["verdict"], out["counted"]), ("FROZEN_DISPLAY", False), out["reason"])
+                self.assertIsNone(out["captureSurfaceStale"])
+                self.assertIsNone(out["captureSurfaceStaleReason"])
+
+    @requires_windows_imaging
+    def test_visual_fullscreen_stale_capture_with_frozen_app_paints_keeps_frozen_display(self) -> None:
+        # control: the app's own frames truly frozen (one painted serial on every play capture) -- the display did not move
+        with tempfile.TemporaryDirectory() as d:
+            out = self.read(d, True, paint="frozen")
+            self.assertIs(out["captureSurfaceStale"], False)
+            self.assertIn("not above the one before it", out["captureSurfaceStaleReason"])
+            self.assertEqual((out["verdict"], out["counted"]), ("FROZEN_DISPLAY", False), out["reason"])
+
+    @requires_windows_imaging
+    def test_visual_fullscreen_stale_capture_with_unreadable_app_paints_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            out = self.read(d, True, paint="missing")
+            self.assertIs(out["captureSurfaceStale"], False)
+            self.assertIn("does not record a valid painted serial", out["captureSurfaceStaleReason"])
+            self.assertEqual((out["verdict"], out["counted"]), ("FROZEN_DISPLAY", False), out["reason"])
+
+    @requires_windows_imaging
+    def test_visual_fullscreen_real_frozen_display_whose_forced_paints_land_keeps_frozen_display(self) -> None:
+        # control: the display's own paint is stuck but the forced paints reach the surface (the masking case) -- a frozen display, not a stale capture
+        with tempfile.TemporaryDirectory() as d:
+            out = self.read(d, True, natural="stuck")
+            self.assertIs(out["captureSurfaceStale"], False)
+            self.assertIn("pictures, so some paint reached the capture surface", out["captureSurfaceStaleReason"])
+            self.assertEqual((out["verdict"], out["counted"]), ("FROZEN_DISPLAY", False), out["reason"])
+
+    def test_visual_verdict_turns_only_a_coherent_frozen_tuple_with_a_true_stale_flag(self) -> None:
+        base = ("Get-DvVisualVerdict -Requested $true -Captured $true -PlayFrames 6 -DistinctContentHashes 1 -FlatPlayFrames 0 -SourceDifference known-differ "
+                "-RepeatedPlayFrames 5 -LabelBound $true -PausedLabelBound $true ")
+        cases = [("-AppDistinctDisplayFrames 6 -CaptureSurfaceStale $true -CaptureSurfaceStaleEvidence 'e'", "CAPTURE_STALE", True),
+                 ("-AppDistinctDisplayFrames 6", "FROZEN_DISPLAY", False),
+                 ("-AppDistinctDisplayFrames 6 -CaptureSurfaceStale $false -CaptureSurfaceStaleEvidence 'e'", "FROZEN_DISPLAY", False),
+                 ("-AppDistinctDisplayFrames 6 -CaptureSurfaceStale 'true' -CaptureSurfaceStaleEvidence 'e'", "FROZEN_DISPLAY", False),
+                 ("-AppDistinctDisplayFrames 6 -CaptureSurfaceStale $true", "FROZEN_DISPLAY", False),
+                 # a tuple whose FROZEN_DISPLAY reason withholds a count (more app frames than judged frames) is never turned
+                 ("-AppDistinctDisplayFrames 7 -CaptureSurfaceStale $true -CaptureSurfaceStaleEvidence 'e'", "FROZEN_DISPLAY", False)]
+        for tail, verdict, counted in cases:
+            with self.subTest(tail=tail):
+                proc, out = run_pwsh_json(base + tail + " | ConvertTo-Json -Compress")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual((out["verdict"], out["counted"]), (verdict, counted), out["reason"])
+        # a stale flag beside an unknown source or several pictures changes nothing
+        for tail, verdict in (("-SourceDifference unknown", "FROZEN_DISPLAY_SUSPECTED"),):
+            proc, out = run_pwsh_json("Get-DvVisualVerdict -Requested $true -Captured $true -PlayFrames 6 -DistinctContentHashes 1 -AppDistinctDisplayFrames 6 -FlatPlayFrames 0 "
+                                      f"{tail} -CaptureSurfaceStale $true -CaptureSurfaceStaleEvidence 'e' | ConvertTo-Json -Compress")
+            self.assertEqual(out["verdict"], verdict, proc.stdout + proc.stderr)
+
+    def test_visual_leg_runner_counts_capture_stale_and_passes_fullscreen_only_on_the_measured_read(self) -> None:
+        runner = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        gate = re.search(r"\} elseif \(\$receipt\.visual\.verdict -cin @\(([^)]*)\)\) \{", runner)
+        self.assertIn("'CAPTURE_STALE'", re.findall(r"'[A-Z_]+'", gate.group(1)), "counted and surfaced, never the exclusion")
+        frozen_branch = runner.split("if ($receipt.visual.verdict -ceq 'FROZEN_DISPLAY') {", 1)[1].split("} elseif", 1)[0]
+        self.assertNotIn("CAPTURE_STALE", frozen_branch)
+        self.assertIn("-ClipId ([string]$spec.clipId) -Fullscreen $legFullscreenObserved", runner)
+        self.assertEqual(runner.count("-Fullscreen $legFullscreenObserved"), 1, "the self-heal pre-launch reads keep the windowed behaviour")
+        self.assertIn("[string]$display.requestedMode -ceq 'fullscreen' -and [string]$display.observedMode -ceq 'fullscreen'", runner)
+        self.assertLess(runner.index("$display = Get-DvDisplayEvidence -Spec $spec -LogText $runLogText"), runner.index("$legFullscreenObserved = "))
+
+
 class VisualCaptureObserverPaintTests(unittest.TestCase):
     """PLAYBACK-CPU-VISUAL-CAPTURE-TIMING-2 r3 (Dot 7dc103f1 B2 on b35aa308): pairing each forced capture with an unforced one in the same slice does not
     isolate the NEXT unforced capture from the forced paint. With the display's own paint stuck, unforced k+1 shows forced k's paint (trace: initial,
