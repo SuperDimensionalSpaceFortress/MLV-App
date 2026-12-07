@@ -421,8 +421,8 @@ _allow("Close-AttrCudaProcessJob", "sets the job record's own in-memory closed f
 # (CreationFileTime, DateTime::FromFileTimeUtc) and builds the zero-timeout probe block (Probe); a handle reads and waits only, it cannot write, kill or start anything.
 _allow("Open-AttrCudaProcessBaselinePins",
        "opens a read-and-wait handle per listed pid (pin + disposing reopen), reads its creation FILETIME and builds the 0 ms probe; cannot write, kill or start anything",
-       ("R4", "AttrCudaWin32.ProcessPinNative7::Open", 2), ("R4", "AttrCudaWin32.ProcessPinNative7::CreationFileTime", 1),
-       ("R4", "AttrCudaWin32.ProcessPinNative7::Probe", 1), ("R4", "DateTime::FromFileTimeUtc", 1))
+       ("R4", "AttrCudaWin32.ProcessPinNative8::Open", 2), ("R4", "AttrCudaWin32.ProcessPinNative8::CreationFileTime", 1),
+       ("R4", "AttrCudaWin32.ProcessPinNative8::Probe", 1), ("R4", "DateTime::FromFileTimeUtc", 1))
 # Open binds the probe and reopen blocks to this pid's handle and listing error (.GetNewClosure() on two blocks written in this same body); the test-only -OpenPin seam replaces the
 # native open with a caller block that returns a record; production passes none.
 _allow("Open-AttrCudaProcessBaselinePins",
@@ -457,12 +457,12 @@ _allow("Open-AttrCudaProcessBaselinePins",
 # CreateWellKnownSid, CheckTokenMembership) through the pin native; reads of the current token only, nothing written, opened or started.
 _allow("Open-AttrCudaProcessBaselinePins",
        "reads this process's own token SID and Administrators membership through the pin native (UserSid, AdminMember); a read only, nothing written, opened or started",
-       ("R4", "AttrCudaWin32.ProcessPinNative7::UserSid", 1), ("R4", "AttrCudaWin32.ProcessPinNative7::AdminMember", 1))
+       ("R4", "AttrCudaWin32.ProcessPinNative8::UserSid", 1), ("R4", "AttrCudaWin32.ProcessPinNative8::AdminMember", 1))
 # r3 (adversary A1 on f9874bb4): the token's held privileges count toward elevated (an allow-list of the five standard-user privileges). r11: the opener calls PrivilegeNames once, which
 # opens this process's own token for query and calls Names on it. r4 (adversary A1 on b910eede): the compile moved into Initialize-AttrCudaProcessPinNative, and a call with a bound never compiles.
 _allow("Open-AttrCudaProcessBaselinePins",
        "calls a read of this process's own token privileges (OpenProcessToken for query, GetTokenInformation, LookupPrivilegeNameW); a read only, nothing written, opened or started",
-       ("R4", "AttrCudaWin32.ProcessPinNative7::PrivilegeNames", 1))
+       ("R4", "AttrCudaWin32.ProcessPinNative8::PrivilegeNames", 1))
 # r10 (adversary pass 13 A5 on 97351d0a): the token's SID string is parsed into its canonical form (SecurityIdentifier); a malformed one throws and the token stays unknown.
 _allow("Open-AttrCudaProcessBaselinePins",
        "parses this token's SID string in memory (SecurityIdentifier::new) to its canonical form; a parse only, nothing written, opened or started",
@@ -509,7 +509,8 @@ _allow("Wait-AttrCudaProcessTreeGone",
 _allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK, ("R3", "& $decodeSpent", 3))
 # r17 (adversary pass 24 A2 on 7c5cfc15): 9 $elapsedMs = the 8 plus the read inside $scanLate, the pure block (the absolute bound) read right after each scan returns and first in every
 # loop over its rows and tables (the future-row loop, the row decode, the recorded seeds, the walk's children, the ancestry, the unproven, the discovered, the sort, the no-pid parents)
-_allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK, ("R3", "& $scanLate", 10))
+# r17 fix iteration 1 (adversary pass 25 A3 on 5a4c7b38): 11 = the 10 plus the read at the top of every dequeue of the walk's queue
+_allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK, ("R3", "& $scanLate", 11))
 _allow("Get-AttrCudaPresentMonDisplayReport", _LOCAL_BLOCK, ("R3", "& $buildWindow", 2), ("R3", "& $unavailable", 7))
 _allow("Get-AttrCudaSelfHealMetrics", _LOCAL_BLOCK,
        ("R3", "& $count", 4), ("R3", "& $field", 2), ("R3", "& $fps", 2), ("R3", "& $iniFlag", 2), ("R3", "& $readJson", 3),
