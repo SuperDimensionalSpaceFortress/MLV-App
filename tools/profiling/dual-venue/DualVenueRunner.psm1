@@ -3978,10 +3978,17 @@ function Get-DvLegSpecShapeRefusal {
                 return "generatorArgs.$($teamProp.Name) must be a whole number from 1 to 20 (it is $(ConvertTo-Json -InputObject $teamProp.Value -Compress -Depth 3))"
             }
         }
-        # BENCH-CLOCKS-POWER-LOG-1: a PRESENT clocksPowerIntervalMs is a whole number from 250 to 5000 (a JSON int, never null or a double), refused before a lease opens
+        # BENCH-CLOCKS-POWER-LOG-1: a PRESENT clocksPowerIntervalMs is a whole number from 250 to 5000 (a JSON int, never null or a double: the team keys'
+        # convention above, so 250.0 is refused here before a lease opens, never rounded), refused before a lease opens
         $cpIntervalProp = $genArgsProp.Value.PSObject.Properties['clocksPowerIntervalMs']
         if ($null -ne $cpIntervalProp -and -not (($cpIntervalProp.Value -is [int] -or $cpIntervalProp.Value -is [long]) -and $cpIntervalProp.Value -ge 250 -and $cpIntervalProp.Value -le 5000)) {
             return "generatorArgs.clocksPowerIntervalMs must be a whole number from 250 to 5000 (it is $(ConvertTo-Json -InputObject $cpIntervalProp.Value -Compress -Depth 3))"
+        }
+        # r2 (adversary 0ee76eb4 A3, design call): clocksPower and utilSample are not run together (the generator refuses it too): the util samplers start beside
+        # a surviving clocks preflight child, and two samplers around one measured launch are not the low-cost log clocksPower is for
+        $cpOnProp = $genArgsProp.Value.PSObject.Properties['clocksPower']; $usOnProp = $genArgsProp.Value.PSObject.Properties['utilSample']
+        if ($null -ne $cpOnProp -and $cpOnProp.Value -is [bool] -and $cpOnProp.Value -and $null -ne $usOnProp -and $usOnProp.Value -is [bool] -and $usOnProp.Value) {
+            return 'generatorArgs.clocksPower and generatorArgs.utilSample are not set together (one sampler per measured launch)'
         }
         if (($null -eq $teamProps[0]) -ne ($null -eq $teamProps[1])) {
             return 'generatorArgs.reconOmpThreads and generatorArgs.prepOmpThreads are both set or neither (the team partition names both teams)'

@@ -521,8 +521,11 @@ param(
     # power where the host has it) for the window, never a process per sample and no pwsh sampler child, published as cpu-clocks.csv plus the summary.json
     # clocksPower block (GPU clocks/power are not collected: BENCH-GPU-CLOCKS-FLUSH-1). FAIL OPEN: never an exit code or a verdict.
     # Absent: the emitted job is the text it was before these parameters. -ClocksPowerWarmup marks the leg a warm-up leg (samples kept, flagged).
+    # r2 (adversary 0ee76eb4 A8): the interval binds as a double and must be a whole number (an [int] binding rounded 1000.4 to 1000 before ValidateRange).
+    # -ClocksPower and -UtilSample are refused together (A3): two samplers around one measured launch, and the util samplers would start beside a surviving
+    # clocks preflight child.
     [switch]$ClocksPower,
-    [ValidateRange(250, 5000)][int]$ClocksPowerIntervalMs = 1000,
+    [ValidateRange(250, 5000)][double]$ClocksPowerIntervalMs = 1000,
     [switch]$ClocksPowerWarmup,
 
     # VENUE-LEG-PLAYBACK-MAX-THREADS-ARG-1: the app's playback worker-thread cap for the run, forwarded as the smoke runner's EXISTING -Threads <n> (the
@@ -7993,7 +7996,7 @@ function Get-UtilSampleScalars($Gpu, $Cpu, [bool]$HasWindow) {
     $o
 }
 
-# --- BENCH-CLOCKS-POWER-LOG-1: per-leg clocks / power / limit-flag sampler helpers ---------------------------------
+# --- BENCH-CLOCKS-POWER-LOG-1: per-leg CPU clocks / power sampler helpers ---------------------------------
 # Spliced verbatim into a -ClocksPower job (Get-CorePartitionFunctionSource); test_bench_clocks_power_log lifts them from this file by AST (*ClocksPower*).
 # COST DESIGN (why this is not the -UtilSample sampler): ONE native typeperf process for the CPU counters (no pwsh child, no per-poll Get-Process /
 # CPU-time snapshots, no BelowNormal pwsh loop that competes with the playback threads for a core). r10: there is NO GPU (nvidia-smi) collection in this
@@ -8232,22 +8235,64 @@ function ConvertFrom-ClocksPowerDisplay($Controllers) {
 }
 
 # Once per leg, before the measured launch (never inside the window): power plan, AC state, display mode. Each read is its own try.
-function Get-ClocksPowerPlatform {
+# r2 (adversary 0ee76eb4 A1): every read takes the ONE pre-launch deadline ($Watch: anything with ElapsedMilliseconds, $BudgetMs): powercfg gets what is left
+# (at most 4 s) for its exit AND its kill wait, and each CIM query gets the whole seconds left (at most 4); with under 1 s left a CIM query is not issued
+# (UNAVAILABLE(pre-launch-deadline)). $Starter and $Cim are test seams (a process starter and a CIM reader on a fake clock).
+function Get-ClocksPowerPlatform($Watch = $null, [int]$BudgetMs = 0, $Starter = $null, $Cim = $null) {
     $p = [ordered]@{ powerPlan = 'UNAVAILABLE(not-read)'; acState = 'UNAVAILABLE(not-read)'; display = 'UNAVAILABLE(not-read)' }
     # adversary de9ca8e7 A2: every read here is bounded (powercfg: killed at 4 s; CIM: -OperationTimeoutSec 4), so a provider that never answers costs at most
     # 4 s each (12 s in all) before the measured launch instead of holding the job
     try {
         # adversary 0fe206f2 A1: the system directory is the OS's own answer, never an inherited SystemRoot variable (a SystemRoot on a slow share stalled the call)
         $pcPath = [Environment]::SystemDirectory + '\powercfg.exe'
-        $pc = Invoke-ClocksPowerBounded $pcPath '/getactivescheme' 4000
-        if ($pc.survived) { $p.powerPlan = 'UNAVAILABLE(powercfg-survivor)' }
+        $pc = Invoke-ClocksPowerBounded $pcPath '/getactivescheme' 4000 $null $Watch $BudgetMs $Starter
+        if ($pc.pastDeadline) { $p.powerPlan = 'UNAVAILABLE(pre-launch-deadline)' }
+        elseif ($pc.survived) { $p.powerPlan = 'UNAVAILABLE(powercfg-survivor)' }
         elseif ($pc.timedOut) { $p.powerPlan = 'UNAVAILABLE(powercfg-timeout)' }
         elseif (-not $pc.ok) { $p.powerPlan = 'UNAVAILABLE(powercfg-failed)' }
         else { $p.powerPlan = ConvertFrom-ClocksPowerPowerCfg (($pc.lines) -join "`n") }
     } catch { $p.powerPlan = 'UNAVAILABLE(powercfg-failed)' }
-    try { $p.acState = Get-ClocksPowerAcState @(Get-CimInstance -ClassName Win32_Battery -OperationTimeoutSec 4 -ErrorAction Stop) } catch { $p.acState = 'UNAVAILABLE(battery-cim-failed)' }
-    try { $p.display = ConvertFrom-ClocksPowerDisplay @(Get-CimInstance -ClassName Win32_VideoController -OperationTimeoutSec 4 -ErrorAction Stop) } catch { $p.display = 'UNAVAILABLE(display-cim-failed)' }
+    $cimRead = {
+        param([string]$Class)
+        $sec = 4
+        if ($null -ne $Watch) {
+            $left = Get-ClocksPowerPreLaunchLeftMs $Watch $BudgetMs
+            if ($left -lt 1000) { throw [TimeoutException]::new('pre-launch-deadline') }
+            $sec = [int][Math]::Min(4, [Math]::Floor($left / 1000.0))
+        }
+        if ($null -ne $Cim) { return , @(& $Cim $Class $sec) }
+        , @(Get-CimInstance -ClassName $Class -OperationTimeoutSec $sec -ErrorAction Stop)
+    }
+    try { $p.acState = Get-ClocksPowerAcState (& $cimRead 'Win32_Battery') } catch [TimeoutException] { $p.acState = 'UNAVAILABLE(pre-launch-deadline)' } catch { $p.acState = 'UNAVAILABLE(battery-cim-failed)' }
+    try { $p.display = ConvertFrom-ClocksPowerDisplay (& $cimRead 'Win32_VideoController') } catch [TimeoutException] { $p.display = 'UNAVAILABLE(pre-launch-deadline)' } catch { $p.display = 'UNAVAILABLE(display-cim-failed)' }
     $p
+}
+
+# r2 (adversary 0ee76eb4 A1/A2): the whole pre-launch PREFLIGHT, run once before the keep-alive guard and the launch stamp (so a lock recorded while it runs is
+# seen by that guard, and the stamp is taken after it). Every read shares the ONE deadline, and the decision to start typeperf is its LAST step: the deadline
+# is read once more after every read, so `start` is true only when every read finished before the deadline, the Energy Meter listing ran, and no child
+# survived its kill. Never throws. @{ platform; list; pkg; listRead; survivor; pastDeadline; start }.
+function Invoke-ClocksPowerPreflight($Watch, [int]$BudgetMs, [string]$TypeperfPath, $Starter = $null, $Cim = $null) {
+    $o = [ordered]@{ platform = $null; list = $null; pkg = [ordered]@{ pkgPath = $null; reason = 'energy-meter-counter-absent' }; listRead = $false; survivor = $false; pastDeadline = $false; start = $false }
+    # no deadline object is no time left (the reads below would otherwise fall back to their own caps, without the shared deadline): nothing is read
+    if ($null -eq $Watch) { $o.pastDeadline = $true; return $o }
+    try {
+        try { $o.platform = Get-ClocksPowerPlatform $Watch $BudgetMs $Starter $Cim } catch { }
+        try {
+            $o.list = Get-ClocksPowerPreLaunchList $TypeperfPath $Watch $BudgetMs '-qx "Energy Meter"' $Starter
+            if ($o.list.pastDeadline) { $o.pastDeadline = $true }
+            else {
+                $o.pkg = Resolve-ClocksPowerCounters $o.list.lines
+                if ($o.list.why) { $o.pkg = [ordered]@{ pkgPath = $null; reason = $o.list.why } }
+                $o.listRead = $true
+            }
+        } catch { }
+        try { $o.survivor = [bool](Test-ClocksPowerPreflightSurvivor $o.platform $o.list) } catch { $o.survivor = $true }
+        # the LAST step: the deadline read after every read (a platform read that spent it, or a deschedule after the listing, is past it)
+        if ((Get-ClocksPowerPreLaunchLeftMs $Watch $BudgetMs) -le 0) { $o.pastDeadline = $true }
+        $o.start = (-not $o.pastDeadline -and -not $o.survivor -and $o.listRead)
+    } catch { $o.start = $false }
+    $o
 }
 
 # adversary c11fb3d0 A2: true when a pre-launch child (the power-plan read, the Energy Meter listing) was still running after its kill. The job then starts NEITHER
@@ -8277,27 +8322,34 @@ function Resolve-ClocksPowerTypeperf {
 
 # adversary 0fe206f2 A1: ONE pre-launch deadline. The job starts one stopwatch at the entry of the clocks-power start; every pre-launch step reads what is
 # left of $BudgetMs, and past it the CPU half is `skipped: pre-launch deadline` and the leg runs unchanged.
-function Get-ClocksPowerPreLaunchLeftMs([Diagnostics.Stopwatch]$Watch, [int]$BudgetMs) {
-    # r1 sweep: no stopwatch is no time left (a $null elapsed would cast to 0 and hand out the whole budget)
+function Get-ClocksPowerPreLaunchLeftMs($Watch, [int]$BudgetMs) {
+    # r1 sweep: no stopwatch is no time left (a $null elapsed would cast to 0 and hand out the whole budget); r2: $Watch is anything with a numeric
+    # ElapsedMilliseconds (the job's Stopwatch, a test's fake clock), and one without it is no time left too
     if ($null -eq $Watch) { return 0 }
-    try { return [int][Math]::Max(0, [int64]$BudgetMs - $Watch.ElapsedMilliseconds) } catch { return 0 }
+    try {
+        $e = $Watch.ElapsedMilliseconds
+        if ($null -eq $e -or $e -is [string] -or $e -is [bool]) { return 0 }
+        return [int][Math]::Max(0, [int64]$BudgetMs - [int64]$e)
+    } catch { return 0 }
 }
 
 # The Energy Meter listing cut at what is left of the deadline (at most its own 4 s): nothing is started once the deadline has passed (pastDeadline).
-function Get-ClocksPowerPreLaunchList([string]$TypeperfPath, [Diagnostics.Stopwatch]$Watch, [int]$BudgetMs, [string]$Arguments = '-qx "Energy Meter"') {
+# r2 (adversary 0ee76eb4 A1): the deadline goes INTO the bounded call, so its kill wait and its output wait are cut at what is left too.
+function Get-ClocksPowerPreLaunchList([string]$TypeperfPath, $Watch, [int]$BudgetMs, [string]$Arguments = '-qx "Energy Meter"', $Starter = $null) {
     $left = Get-ClocksPowerPreLaunchLeftMs $Watch $BudgetMs
     if ($left -le 0) { return [ordered]@{ lines = @(); why = 'pre-launch-deadline'; pastDeadline = $true } }
-    $r = Get-ClocksPowerCounterList $TypeperfPath ([Math]::Min(4000, $left)) $Arguments
-    $r['pastDeadline'] = $false
+    $r = Get-ClocksPowerCounterList $TypeperfPath ([Math]::Min(4000, $left)) $Arguments $null $Watch $BudgetMs $Starter
+    $r['pastDeadline'] = ($r.why -ceq 'pre-launch-deadline')
     $r
 }
 
 # The Energy Meter counter paths this host lists (one short typeperf call, before the measured launch); an empty list when typeperf says nothing
-function Get-ClocksPowerCounterList([string]$TypeperfPath, [int]$TimeoutMs = 4000, [string]$Arguments = '-qx "Energy Meter"', $KillAction = $null) {
+function Get-ClocksPowerCounterList([string]$TypeperfPath, [int]$TimeoutMs = 4000, [string]$Arguments = '-qx "Energy Meter"', $KillAction = $null, $Watch = $null, [int]$BudgetMs = 0, $Starter = $null) {
     $r = [ordered]@{ lines = @(); why = $null }
     if ([string]::IsNullOrEmpty($TypeperfPath)) { return $r }
-    $x = Invoke-ClocksPowerBounded $TypeperfPath $Arguments $TimeoutMs $KillAction
-    if ($x.survived) { $r.why = 'energy-meter-enumeration-survivor' }
+    $x = Invoke-ClocksPowerBounded $TypeperfPath $Arguments $TimeoutMs $KillAction $Watch $BudgetMs $Starter
+    if ($x.pastDeadline) { $r.why = 'pre-launch-deadline' }
+    elseif ($x.survived) { $r.why = 'energy-meter-enumeration-survivor' }
     elseif ($x.timedOut) { $r.why = 'energy-meter-enumeration-timeout' }
     elseif (-not $x.ok) { $r.why = 'energy-meter-enumeration-failed' }
     else { $r.lines = @($x.lines) }
@@ -8307,30 +8359,36 @@ function Get-ClocksPowerCounterList([string]$TypeperfPath, [int]$TimeoutMs = 400
 # adversary de9ca8e7 A2: one short external read, bounded. The tool runs in its own process; when it has not exited inside $TimeoutMs it is killed and the
 # result is timedOut (never waited for). ok = the tool ran to its exit; lines = its stdout. A tool that cannot start is ok=false, timedOut=false. This is the
 # ONLY Process.Start in the clocks helpers besides the two sampler starters, and it is for the pre-launch reads (powercfg, the Energy Meter listing).
-function Invoke-ClocksPowerBounded([string]$Path, [string]$Arguments, [int]$TimeoutMs, $KillAction = $null) {
-    $r = [ordered]@{ ok = $false; timedOut = $false; survived = $false; pid = $null; lines = @() }
+# r2 (adversary 0ee76eb4 A1): with a deadline ($Watch, $BudgetMs), nothing is started once it has passed (pastDeadline), and EVERY wait (the exit wait, the
+# post-kill wait, the one shared output wait) is cut at what is left of it when that wait begins, so the call returns by the deadline; a killed child not
+# seen to exit by then is reported survived. Without a deadline the caps are the old ones, but the two output reads share ONE 2 s wait. $Starter is a test
+# seam (it replaces Process.Start and returns a process-like object).
+function Invoke-ClocksPowerBounded([string]$Path, [string]$Arguments, [int]$TimeoutMs, $KillAction = $null, $Watch = $null, [int]$BudgetMs = 0, $Starter = $null) {
+    $r = [ordered]@{ ok = $false; timedOut = $false; survived = $false; pastDeadline = $false; pid = $null; lines = @() }
     $p = $null
+    $capMs = { param([int]$Cap) if ($null -eq $Watch) { [Math]::Max(0, $Cap) } else { [int][Math]::Max(0, [Math]::Min($Cap, (Get-ClocksPowerPreLaunchLeftMs $Watch $BudgetMs))) } }
     try {
+        if ($null -ne $Watch -and (Get-ClocksPowerPreLaunchLeftMs $Watch $BudgetMs) -le 0) { $r.pastDeadline = $true; return $r }
         $psi = [Diagnostics.ProcessStartInfo]::new($Path, $Arguments)
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
         $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-        $p = [Diagnostics.Process]::Start($psi)
+        $p = $(if ($null -ne $Starter) { & $Starter $psi } else { [Diagnostics.Process]::Start($psi) })
         $r.pid = $p.Id
         $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit($TimeoutMs)) {
+        if (-not $p.WaitForExit((& $capMs $TimeoutMs))) {
             $r.timedOut = $true
-            # adversary c11fb3d0 A2: the tree is killed, then the process; one 2 s wait after the kills (it is in the job-time budget); a child that is STILL
+            # adversary c11fb3d0 A2: the tree is killed, then the process; one wait after the kills (2 s, cut at the deadline); a child that is STILL
             # running is reported (survived), never hidden: the job starts no sampler beside it. $KillAction is a test seam (it replaces both kills).
             if ($null -ne $KillAction) { try { & $KillAction $p } catch { } }
             else {
                 try { $p.Kill($true) } catch { }
                 try { if (-not $p.HasExited) { $p.Kill() } } catch { }
             }
-            try { [void]$p.WaitForExit(2000) } catch { }
+            try { [void]$p.WaitForExit((& $capMs 2000)) } catch { }
             try { $r.survived = (-not $p.HasExited) } catch { $r.survived = $true }
             return $r
         }
-        [void]$outTask.Wait(2000); [void]$errTask.Wait(2000)
+        try { [void][Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask, $errTask), (& $capMs 2000)) } catch { }
         $text = ''
         if ($outTask.IsCompleted) { $text = [string]$outTask.Result }
         $r.lines = @($text -split "\r?\n" | Where-Object { $_ -ne '' })
@@ -8364,7 +8422,7 @@ function Read-ClocksPowerSource([string]$Path, $Start, $StopSide) {
         $hex = $null
         try { $hex = ([BitConverter]::ToString($h.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant() } finally { $h.Dispose() }
         $text = [IO.StreamReader]::new([IO.MemoryStream]::new($bytes), [Text.Encoding]::UTF8).ReadToEnd()
-        return [ordered]@{ text = $text; sha256 = $hex; bytes = $bytes.Length }
+        return [ordered]@{ text = $text; sha256 = $hex; bytes = $bytes.Length; data = $bytes }
     } catch { return $null }
 }
 
@@ -8376,6 +8434,28 @@ function Test-ClocksPowerPublishedCopy([string]$Path, $Read) {
         $h = Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop
         return (([string]$h.Hash).ToLowerInvariant() -ceq [string]$Read.sha256)
     } catch { return $false }
+}
+
+# r2 (adversary 0ee76eb4 A4/A5): publish the ONE read itself, verified BEFORE it reaches the published folder. The read's bytes are written to a new staging
+# file in the job's own work folder ($StageDir, CreateNew, no sharing), the staged file is proved to hash as the read, and only then is it renamed onto
+# $Dest (no overwrite: a name already there is never replaced). The source path is never copied, so a source replaced after the read cannot be published,
+# and a failed write or proof leaves nothing in the published folder (the stage is deleted). True only when the rename happened. RESIDUAL (disclosed): when
+# $StageDir and $Dest are on different volumes, .NET moves by copy-and-delete.
+function Publish-ClocksPowerReadCopy($Read, [string]$StageDir, [string]$Dest) {
+    $stage = $null
+    try {
+        if ($null -eq $Read -or $null -eq $Read.data -or $Read.data -isnot [byte[]] -or [string]::IsNullOrEmpty([string]$Read.sha256)) { return $false }
+        if ([string]::IsNullOrEmpty($StageDir) -or [string]::IsNullOrEmpty($Dest) -or (Test-Path -LiteralPath $Dest)) { return $false }
+        $name = Join-Path $StageDir ('cpu-clocks.publish-' + [guid]::NewGuid().ToString('N') + '.tmp')
+        $fs = [IO.File]::Open($name, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $stage = $name
+        try { $fs.Write([byte[]]$Read.data, 0, $Read.data.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+        if (-not (Test-ClocksPowerPublishedCopy $stage $Read)) { return $false }
+        [IO.File]::Move($stage, $Dest)
+        $stage = $null
+        return $true
+    } catch { return $false }
+    finally { if ($null -ne $stage) { try { [IO.File]::Delete($stage) } catch { } } }
 }
 
 # adversary 16901aea A3: release a sampler CSV's hold on its name, only once its writer is stopped (or was never started); the caller does it AFTER the one read
@@ -8587,10 +8667,12 @@ function Edit-ClocksPowerText([string]$Text, [string]$Old, [string]$New, [string
     $Text.Substring(0, $first) + $newText + $Text.Substring($first + $oldText.Length)
 }
 
-# BENCH-CLOCKS-POWER-LOG-1: a -ClocksPower leg gains five bracketed regions, on the expanded text and only when asked, so every other job is the text it
-# always was. Each anchor must be exactly one site (DUAL_VENUE_CLOCKS_POWER_ANCHOR_MISSING otherwise), the same five places the util sampler uses:
-#   1. right before the MEASURED smoke launch line: ONE pre-launch deadline stopwatch, the once-per-leg platform read (power plan, AC state, display mode),
-#      then ONE typeperf (no GPU / nvidia-smi collection: BENCH-GPU-CLOCKS-FLUSH-1);
+# BENCH-CLOCKS-POWER-LOG-1: a -ClocksPower leg gains six bracketed regions, on the expanded text and only when asked, so every other job is the text it
+# always was. Each anchor must be exactly one site (DUAL_VENUE_CLOCKS_POWER_ANCHOR_MISSING otherwise), the five places the util sampler uses plus one:
+#   0. (r2, adversary 0ee76eb4 A2) right before the before-launch keep-alive guard: ONE pre-launch deadline stopwatch, the once-per-leg platform read (power
+#      plan, AC state, display mode) and the Energy Meter listing, and the start decision, all inside the deadline (Invoke-ClocksPowerPreflight);
+#   1. right before the MEASURED smoke launch line: the first clock capture, then ONE typeperf as decided (no GPU / nvidia-smi collection:
+#      BENCH-GPU-CLOCKS-FLUSH-1);
 #   2. right after that launch's done line: stop it (Stop-ClocksPowerAll);
 #   3. before the SUCCESS summary: the Play-window statistics, then the CPU CSV published beside presentmon.csv (once);
 #   4. two summary keys (clocksPowerStatus, clocksPower) after the summary's cpuFrames line;
@@ -8599,15 +8681,25 @@ function Edit-ClocksPowerText([string]$Text, [string]$Old, [string]$New, [string
 # test_bench_clocks_power_log turns it off in a copy of the generator and requires the job without -ClocksPower.
 $clocksPowerEmit = [bool]$ClocksPower
 if ($clocksPowerEmit) {
+    # r2 (adversary 0ee76eb4 A3, design call): -ClocksPower and -UtilSample are refused together, here and in the runner's shape check: the util samplers start
+    # right before the launch line, so they would run beside a surviving clocks preflight child, and two samplers around one measured launch are not the
+    # low-cost log this feature is for.
+    if ($UtilSample) { throw 'DUAL_VENUE_CLOCKS_POWER_WITH_UTIL_SAMPLE -ClocksPower and -UtilSample are not run together (one sampler per measured launch)' }
+    # r2 (adversary 0ee76eb4 A8): a whole number of milliseconds (ValidateRange already bounded it to 250..5000)
+    if ($ClocksPowerIntervalMs -ne [Math]::Truncate($ClocksPowerIntervalMs)) { throw "DUAL_VENUE_CLOCKS_POWER_INTERVAL -ClocksPowerIntervalMs must be a whole number of milliseconds (it is $ClocksPowerIntervalMs)" }
     $cwOpen = '# BENCH-CLOCKS-POWER-LOG-1 >>>'
     $cwClose = '# BENCH-CLOCKS-POWER-LOG-1 <<<'
     $cwEol = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
-    $cwFunctions = Get-CorePartitionFunctionSource @(${function:New-UtilSampleOwnedFile}, ${function:Stop-UtilSampleProcess}, ${function:Read-UtilSampleText}, ${function:Split-UtilSampleLines}, ${function:Get-UtilSamplePlayWindow}, ${function:Select-UtilSampleWindowRows}, ${function:Get-UtilSampleHostZone}, ${function:Resolve-UtilSampleCaptureZone}, ${function:Test-UtilSampleClockSteady}, ${function:Invoke-ClocksPowerBounded}, ${function:Get-ClocksPowerNetStepMs}, ${function:Get-ClocksPowerClockCapture}, ${function:Get-ClocksPowerClockCheck}, ${function:Get-ClocksPowerRowGapStats}, ${function:Get-ClocksPowerClockWhy}, ${function:Test-ClocksPowerPreflightSurvivor}, ${function:Get-ClocksPowerSeries}, ${function:ConvertFrom-ClocksPowerCpuCsv}, ${function:Get-ClocksPowerCpuSummary}, ${function:ConvertFrom-ClocksPowerPowerCfg}, ${function:Get-ClocksPowerAcState}, ${function:ConvertFrom-ClocksPowerDisplay}, ${function:Get-ClocksPowerPlatform}, ${function:Resolve-ClocksPowerCounters}, ${function:Resolve-ClocksPowerTypeperf}, ${function:Get-ClocksPowerPreLaunchLeftMs}, ${function:Get-ClocksPowerCounterList}, ${function:Get-ClocksPowerPreLaunchList}, ${function:Get-ClocksPowerRawFileName}, ${function:Read-ClocksPowerSource}, ${function:Test-ClocksPowerPublishedCopy}, ${function:Close-ClocksPowerHold}, ${function:Start-ClocksPowerCpu}, ${function:Stop-ClocksPowerAll}, ${function:Get-ClocksPowerBlock}) "`n"
+    $cwFunctions = Get-CorePartitionFunctionSource @(${function:New-UtilSampleOwnedFile}, ${function:Stop-UtilSampleProcess}, ${function:Read-UtilSampleText}, ${function:Split-UtilSampleLines}, ${function:Get-UtilSamplePlayWindow}, ${function:Select-UtilSampleWindowRows}, ${function:Get-UtilSampleHostZone}, ${function:Resolve-UtilSampleCaptureZone}, ${function:Test-UtilSampleClockSteady}, ${function:Invoke-ClocksPowerBounded}, ${function:Get-ClocksPowerNetStepMs}, ${function:Get-ClocksPowerClockCapture}, ${function:Get-ClocksPowerClockCheck}, ${function:Get-ClocksPowerRowGapStats}, ${function:Get-ClocksPowerClockWhy}, ${function:Test-ClocksPowerPreflightSurvivor}, ${function:Get-ClocksPowerSeries}, ${function:ConvertFrom-ClocksPowerCpuCsv}, ${function:Get-ClocksPowerCpuSummary}, ${function:ConvertFrom-ClocksPowerPowerCfg}, ${function:Get-ClocksPowerAcState}, ${function:ConvertFrom-ClocksPowerDisplay}, ${function:Get-ClocksPowerPlatform}, ${function:Invoke-ClocksPowerPreflight}, ${function:Resolve-ClocksPowerCounters}, ${function:Resolve-ClocksPowerTypeperf}, ${function:Get-ClocksPowerPreLaunchLeftMs}, ${function:Get-ClocksPowerCounterList}, ${function:Get-ClocksPowerPreLaunchList}, ${function:Get-ClocksPowerRawFileName}, ${function:Read-ClocksPowerSource}, ${function:Test-ClocksPowerPublishedCopy}, ${function:Publish-ClocksPowerReadCopy}, ${function:Close-ClocksPowerHold}, ${function:Start-ClocksPowerCpu}, ${function:Stop-ClocksPowerAll}, ${function:Get-ClocksPowerBlock}) "`n"
     $cwLaunchLine = "Write-JobTrace 'step smoke-launch start (app launch + load + playback)'"
     $cwDoneLine = 'Write-JobTrace "step smoke-launch done rc=$smokeRc"'
-    $cwStart = $cwOpen + "`n" + $cwFunctions + "`n" + "`$clocksPowerIntervalMs = [int]$ClocksPowerIntervalMs`n`$clocksPowerWarmup = `$$(if ([bool]$ClocksPowerWarmup) { 'true' } else { 'false' })`n" + @'
+    # r2 (adversary 0ee76eb4 A2): the preflight region sits right before the before-launch keep-alive guard, so the guard (and its session-locked and
+    # keep-alive refusals) covers every second the preflight spends, and the launch stamp ($smokeLaunchedAtUtc) is taken after it
+    $cwGuardLine = '$keepAliveHealthBeforeSmokeLaunch = Get-AttrCudaDisplayWakeKeepAliveHealth -Handle $displayWakeKeepAlive'
+    $cwPre = $cwOpen + "`n" + $cwFunctions + "`n" + "`$clocksPowerIntervalMs = [int]$ClocksPowerIntervalMs`n`$clocksPowerWarmup = `$$(if ([bool]$ClocksPowerWarmup) { 'true' } else { 'false' })`n" + @'
 # adversary 0fe206f2 A1: ONE deadline for every pre-launch step of this region, started before the first read (20 s: the platform read's worst 14 s plus the
-# Energy Meter listing's 6 s); past it the CPU half is `skipped: pre-launch deadline` and the leg runs unchanged
+# Energy Meter listing's 6 s); past it the CPU half is `skipped: pre-launch deadline` and the leg runs unchanged. r2 (adversary 0ee76eb4 A1): every wait of
+# every read is cut at what is left, and the decision is the preflight's last step
 $clocksPowerPreWatch = [Diagnostics.Stopwatch]::StartNew()
 $clocksPowerPreBudgetMs = 20000
 $clocksPowerCpuCsv = Join-Path $legOut 'cpu-clocks.csv'
@@ -8616,6 +8708,7 @@ $clocksPowerPlatform = $null
 $clocksPowerStopped = $false
 $clocksPowerStopRecord = $null
 $clocksPowerCpuPublished = $false
+$clocksPowerPublishClosed = $false
 $clocksPowerCpuRead = $null
 $clocksPowerBlock = $null
 $clocksPowerZoneAtStart = $null
@@ -8623,46 +8716,38 @@ $clocksPowerZoneAtStop = $null
 $clocksPowerClk1 = $null
 $clocksPowerClk2 = $null
 # The CPU CSV beside presentmon.csv, once, at the first site (the success summary, else the outer finally) where it is the job's own (a file this job
-# created and whose writer is stopped); a flag is set only after its copy succeeded, so a copy that failed is tried again by the finally's call.
-# adversary 16901aea A3: a CSV is published only from the ONE read of it (Read-ClocksPowerSource: the job's own file, its writer stopped, its name still held),
-# and counts as published only when the copy hashes the same as the bytes the summary was parsed from; a copy that differs is a trace line, not "published"
+# created and whose writer is stopped).
+# adversary 16901aea A3: a CSV is published only from the ONE read of it (Read-ClocksPowerSource: the job's own file, its writer stopped, its name still held).
+# r2 (adversary 0ee76eb4 A4/A5): the read's own bytes are staged in the job's work folder, proved, then renamed into the published folder
+# (Publish-ClocksPowerReadCopy), so nothing unproved ever sits there; and once the success summary has named what it published ($clocksPowerPublishClosed),
+# nothing is published later (the outer finally's retry would put a file beside a summary and an index that do not list it)
 function Publish-ClocksPowerFiles {
     try {
-        if (-not $script:clocksPowerCpuPublished) {
+        if (-not $script:clocksPowerCpuPublished -and -not $script:clocksPowerPublishClosed) {
             if ($null -eq $script:clocksPowerCpuRead -and $null -ne $clocksPowerStopRecord) { $script:clocksPowerCpuRead = Read-ClocksPowerSource $clocksPowerCpuCsv $clocksPowerCpuStart $clocksPowerStopRecord.cpu; if ($null -ne $script:clocksPowerCpuRead) { Close-ClocksPowerHold $clocksPowerCpuStart $clocksPowerStopRecord.cpu } }
             if ($null -ne $script:clocksPowerCpuRead) {
-                $clocksPowerCpuDest = Join-Path $Pub 'cpu-clocks.csv'
-                [void](Publish-AttrCudaFileCopy -Source $clocksPowerCpuCsv -Destination $clocksPowerCpuDest)
-                if (Test-ClocksPowerPublishedCopy $clocksPowerCpuDest $script:clocksPowerCpuRead) { $script:clocksPowerCpuPublished = $true } else { Write-JobTrace 'step clocks-power publish file=cpu-clocks.csv error=published-copy-differs' }
+                if (Publish-ClocksPowerReadCopy $script:clocksPowerCpuRead $Work (Join-Path $Pub 'cpu-clocks.csv')) { $script:clocksPowerCpuPublished = $true } else { Write-JobTrace 'step clocks-power publish file=cpu-clocks.csv error=not-published' }
             }
         }
     } catch { Write-JobTrace "step clocks-power publish file=cpu-clocks.csv error=$([string]$_.CategoryInfo.Reason)" }
 }
-# the host zone both tools stamp in, read before they start (and again at the stop)
+# adversary c11fb3d0 A2: the Energy Meter listing is a pre-launch child like the power-plan read; a pre-launch child that survived its kill means the sampler
+# does not start (it could not be killed, so it would perturb the measured leg). Every read, and the decision, inside the ONE deadline (Invoke-ClocksPowerPreflight)
+$clocksPowerTypeperf = ''
+try { $clocksPowerTypeperf = Resolve-ClocksPowerTypeperf } catch { }
+$clocksPowerPre = [ordered]@{ platform = $null; list = $null; pkg = [ordered]@{ pkgPath = $null; reason = 'energy-meter-counter-absent' }; listRead = $false; survivor = $false; pastDeadline = $true; start = $false }
+try { $clocksPowerPre = Invoke-ClocksPowerPreflight $clocksPowerPreWatch $clocksPowerPreBudgetMs $clocksPowerTypeperf } catch { }
+$clocksPowerPlatform = $clocksPowerPre.platform; $clocksPowerList = $clocksPowerPre.list; $clocksPowerPkg = $clocksPowerPre.pkg
+$clocksPowerPastDeadline = [bool]$clocksPowerPre.pastDeadline; $clocksPowerPreflightSurvivor = [bool]$clocksPowerPre.survivor; $clocksPowerStartDecided = [bool]$clocksPowerPre.start
+Write-JobTrace "step clocks-power preflight elapsedMs=$($clocksPowerPreWatch.ElapsedMilliseconds) start=$clocksPowerStartDecided preflightSurvivor=$clocksPowerPreflightSurvivor pastDeadline=$clocksPowerPastDeadline listRead=$($clocksPowerPre.listRead)"
+'@ + "`n" + $cwClose + "`n"
+    $text = Edit-ClocksPowerText $text ($cwGuardLine + "`n") ($cwPre + $cwGuardLine + "`n") 'read the clocks/power preflight before the before-launch keep-alive guard at'
+    $cwStart = $cwOpen + "`n" + @'
+# the host zone the tool stamps in, read right before it starts (and again at the stop)
 try { $clocksPowerZoneAtStart = Get-UtilSampleHostZone } catch { }
-# once per leg, before the measured launch: power plan, AC state, display mode
-try { $clocksPowerPlatform = Get-ClocksPowerPlatform } catch { }
-# adversary ebfb3c2b A1 / 841c00e1 A1 / 16901aea A2: the first of two bracketed (wall, monotonic) captures, taken BEFORE either sampler starts (a step between a
-# sampler's first row and a later capture would be in neither span); the second is taken after both are stopped, so the net step spans every row they wrote
-$clocksPowerTypeperf = ''; $clocksPowerList = $null; $clocksPowerPkg = [ordered]@{ pkgPath = $null; reason = 'energy-meter-counter-absent' }
-$clocksPowerListRead = $false
-# adversary c11fb3d0 A2: the Energy Meter listing is a pre-launch child like the power-plan read, so it is read BEFORE the first clock capture and the sampler
-# starts; a pre-launch child that survived its kill means neither sampler starts (it could not be killed, so it would perturb the measured leg)
-$clocksPowerPastDeadline = $false
-try {
-    $clocksPowerTypeperf = Resolve-ClocksPowerTypeperf
-    $clocksPowerList = Get-ClocksPowerPreLaunchList $clocksPowerTypeperf $clocksPowerPreWatch $clocksPowerPreBudgetMs
-    if ($clocksPowerList.pastDeadline) { $clocksPowerPastDeadline = $true }
-    else {
-        $clocksPowerPkg = Resolve-ClocksPowerCounters $clocksPowerList.lines
-        if ($clocksPowerList.why) { $clocksPowerPkg = [ordered]@{ pkgPath = $null; reason = $clocksPowerList.why } }
-        $clocksPowerListRead = $true
-    }
-} catch { }
-# the platform read alone may have spent the whole deadline
-if ((Get-ClocksPowerPreLaunchLeftMs $clocksPowerPreWatch $clocksPowerPreBudgetMs) -le 0) { $clocksPowerPastDeadline = $true }
-$clocksPowerPreflightSurvivor = $false
-try { $clocksPowerPreflightSurvivor = [bool](Test-ClocksPowerPreflightSurvivor $clocksPowerPlatform $clocksPowerList) } catch { }
+# adversary ebfb3c2b A1 / 841c00e1 A1 / 16901aea A2: the first of two bracketed (wall, monotonic) captures, taken BEFORE the sampler starts (a step between its
+# first row and a later capture would be in neither span); the second is taken after it is stopped, so the net step spans every row it wrote. The start
+# itself is the preflight's decision (taken inside the deadline, before the keep-alive guard): no external read happens here
 try { $clocksPowerClk1 = Get-ClocksPowerClockCapture } catch { }
 if ($clocksPowerPastDeadline) {
     $clocksPowerCpuStart = [ordered]@{ status = 'unavailable'; reason = 'skipped: pre-launch deadline'; why = $null; proc = $null; pid = $null; owned = $false; hold = $null; csvPath = $clocksPowerCpuCsv; pkgReason = $null }
@@ -8670,7 +8755,7 @@ if ($clocksPowerPastDeadline) {
     $clocksPowerCpuStart = [ordered]@{ status = 'unavailable'; reason = 'preflight-child-survived'; why = $null; proc = $null; pid = $null; owned = $false; hold = $null; csvPath = $clocksPowerCpuCsv; pkgReason = $null }
 } else {
     try {
-        if (-not $clocksPowerListRead) { throw 'the Energy Meter listing did not run' }
+        if (-not $clocksPowerStartDecided) { throw 'the Energy Meter listing did not run' }
         $clocksPowerCounters = @('\Processor Information(_Total)\% Processor Performance', '\Processor Information(_Total)\Processor Frequency')
         if ($null -ne $clocksPowerPkg.pkgPath) { $clocksPowerCounters += [string]$clocksPowerPkg.pkgPath }
         $clocksPowerCpuStart = Start-ClocksPowerCpu $clocksPowerTypeperf $clocksPowerCpuCsv $clocksPowerIntervalMs $clocksPowerCounters
@@ -8703,6 +8788,8 @@ try {
     }
 } catch { }
 Publish-ClocksPowerFiles
+# r2 (adversary 0ee76eb4 A5): the block below names what is published NOW; nothing is published after it
+$clocksPowerPublishClosed = $true
 $clocksPowerCpuFile = Get-ClocksPowerRawFileName $clocksPowerCpuPublished 'cpu-clocks.csv'
 try {
     $clocksPowerWindow = Get-UtilSamplePlayWindow $rawLog
@@ -8750,7 +8837,8 @@ Write-JobTrace "step clocks-power summary status=$($clocksPowerBlock['status']) 
     $text = Edit-ClocksPowerText $text $cwFinallyAnchor ($cwFinally + $cwFinallyAnchor) 'stop and publish the clocks/power samplers in the outer finally at'
     # the worst path (adversary de9ca8e7 A2 and c11fb3d0 A2; r10 adversary 0fe206f2 A1: the pre-launch steps share ONE 20 s deadline, so this sum is a real bound
     # for every step that checks it): the start's pre-launch reads (powercfg, Win32_Battery, Win32_VideoController and typeperf -qx: 4 s each = 16 s, plus the 2 s
-    # kill wait after each of the two that run a child = 4 s) are capped at 20 s by the deadline, up to 10 ms x 5 clock-capture retries (negligible), region 2
+    # kill wait after each of the two that run a child = 4 s) are capped at 20 s by the deadline (r2, adversary 0ee76eb4 A1: every exit, kill and output wait
+    # and every CIM timeout is cut at what is left, so the reads end by the deadline), up to 10 ms x 5 clock-capture retries (negligible), region 2
     # (a kill and a 5 s wait) 5 s, and the outer finally's two more retries (10 s) = 35 s, so the 60 s allowance has headroom. RESIDUAL (disclosed in the PR body):
     # a synchronous call inside one step (Test-Path, Process.Start) cannot be cut in-process; its input (the system directory) comes from the OS, not the environment
     $timeBudget['clocksPowerSec'] = 60

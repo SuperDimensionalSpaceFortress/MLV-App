@@ -47,7 +47,9 @@ OPEN = "# BENCH-CLOCKS-POWER-LOG-1 >>>"
 CLOSE = "# BENCH-CLOCKS-POWER-LOG-1 <<<"
 UTIL_OPEN = "# CUDA-HEADROOM-UTIL-SAMPLER-1 >>>"
 UTIL_CLOSE = "# CUDA-HEADROOM-UTIL-SAMPLER-1 <<<"
-REGIONS = 5
+REGIONS = 6  # r2 (adversary 0ee76eb4 A2): the preflight region before the keep-alive guard, then the five sampler regions
+GUARD_LINE = "$keepAliveHealthBeforeSmokeLaunch = Get-AttrCudaDisplayWakeKeepAliveHealth -Handle $displayWakeKeepAlive"
+STAMP_LINE = "$smokeLaunchedAtUtc = (Get-Date).ToUniversalTime()"
 LAUNCH_LINE = "Write-JobTrace 'step smoke-launch start (app launch + load + playback)'"
 DONE_LINE = 'Write-JobTrace "step smoke-launch done rc=$smokeRc"'
 CUDA_SHAPE = ["-Backend", "cuda", "-ScaleFactor", "1", "-ExpectedScaleRequest", "1", "-DisplayMode", "windowed", "-TelemetryArm", "LIGHT",
@@ -106,6 +108,11 @@ class ClocksPowerGeneratorTests(unittest.TestCase):
             ("no-launch", cls.no_launch, [*CUDA_SHAPE, "-ClocksPower"]), ("no-done", cls.no_done, [*CUDA_SHAPE, "-ClocksPower"]),
             ("no-launch-plain", cls.no_launch, CUDA_SHAPE),
             ("bad-interval", GENERATOR, [*CUDA_SHAPE, "-ClocksPower", "-ClocksPowerIntervalMs", "100"]),
+            # r2 (adversary 0ee76eb4 A8): the adversary's three fractional intervals, and a whole double that binds as itself
+            ("frac-low", GENERATOR, [*CUDA_SHAPE, "-ClocksPower", "-ClocksPowerIntervalMs", "249.6"]),
+            ("frac-mid", GENERATOR, [*CUDA_SHAPE, "-ClocksPower", "-ClocksPowerIntervalMs", "1000.4"]),
+            ("frac-high", GENERATOR, [*CUDA_SHAPE, "-ClocksPower", "-ClocksPowerIntervalMs", "5000.4"]),
+            ("whole-double", GENERATOR, [*CUDA_SHAPE, "-ClocksPower", "-ClocksPowerIntervalMs", "250.0"]),
         ]
         commands = []
         cls.out = {}
@@ -136,11 +143,48 @@ class ClocksPowerGeneratorTests(unittest.TestCase):
             for token in ("clocks-power", "clocks_power", "bench-clocks", "typeperf", "gpu-clocks.csv", "cpu-clocks.csv", "clockspower"):
                 self.assertNotIn(token, text, f"{key} carries {token} without -ClocksPower")
 
-    def test_c1_stripping_the_regions_gives_the_plain_job_with_or_without_util_sample(self) -> None:
+    def test_c1_stripping_the_regions_gives_the_plain_job(self) -> None:
         self.assertEqual(strip_regions(self.job("cp-cuda"), (OPEN, CLOSE)), lf(self.job("cuda")))
         self.assertEqual(strip_regions(self.job("cp-cpu"), (OPEN, CLOSE)), lf(self.job("cpu")))
-        both = strip_regions(self.job("us-cp-cuda"), (OPEN, CLOSE))
-        self.assertEqual(both, lf(self.job("us-cuda")), "the two samplers share the launch anchors but never each other's text")
+
+    def test_r2_a3_clocks_power_and_util_sample_are_refused_together(self) -> None:
+        """adversary 0ee76eb4 A3 (design call): the util samplers start right before the launch line, beside a surviving clocks preflight child; the two
+        switches are refused together (here and in the runner's shape check), and the util-only job carries no clocks text."""
+        proc = self.proc["us-cp-cuda"]
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("DUAL_VENUE_CLOCKS_POWER_WITH_UTIL_SAMPLE", proc.stdout + proc.stderr)
+        self.assertFalse(self.out["us-cp-cuda"].exists(), "no job is written for the refused pair")
+        self.assertNotIn(OPEN, self.job("us-cuda"))
+
+    def test_r2_a8_a_fractional_interval_is_refused_never_rounded(self) -> None:
+        for key in ("frac-low", "frac-mid", "frac-high"):
+            with self.subTest(key=key):
+                proc = self.proc[key]
+                self.assertNotEqual(proc.returncode, 0, f"{key} bound as a rounded whole number")
+                self.assertIn("ClocksPowerIntervalMs", proc.stdout + proc.stderr)
+                self.assertFalse(self.out[key].exists())
+        self.assertIn("DUAL_VENUE_CLOCKS_POWER_INTERVAL", self.proc["frac-mid"].stdout + self.proc["frac-mid"].stderr, "1000.4 is in range, so the whole-number check refuses it")
+        self.assertIn("$clocksPowerIntervalMs = [int]250\n", lf(self.job("whole-double")), "a whole double is that whole number")
+
+    def test_r2_a2_the_preflight_runs_before_the_keep_alive_guard_and_the_launch_stamp(self) -> None:
+        """adversary 0ee76eb4 A2: up to 20 s of preflight sat after the keep-alive guard and the launch stamp, so a lock recorded while it ran went unseen and
+        failed-smoke log recovery admitted logs from before the launch. The preflight region now ends right before the guard; the start region (no external
+        read, only the first clock capture and the typeperf start) stays right before the launch line, after the stamp."""
+        text = lf(self.job("cp-cuda"))
+        regions = [(m.start(), m.end(), m.group(0)) for m in region_re(OPEN, CLOSE).finditer(text)]
+        guard, stamp, launch = text.index(GUARD_LINE), text.index(STAMP_LINE), text.index(LAUNCH_LINE)
+        self.assertEqual(text.count(GUARD_LINE), 1)
+        pre = [r for r in regions if "Invoke-ClocksPowerPreflight $clocksPowerPreWatch" in r[2]]
+        self.assertEqual(len(pre), 1)
+        self.assertEqual(pre[0][1], guard, "the preflight region ends right before the before-launch keep-alive guard")
+        start = [r for r in regions if "step clocks-power start gpu=not-collected" in r[2]]
+        self.assertEqual(len(start), 1)
+        self.assertLess(stamp, start[0][0], "the launch stamp is taken after the preflight, before the start region")
+        self.assertEqual(start[0][1], launch, "the start region ends right before the launch line")
+        for read in ("Get-ClocksPowerPlatform", "Get-ClocksPowerPreLaunchList", "Invoke-ClocksPowerBounded", "Get-CimInstance", "Resolve-ClocksPowerTypeperf"):
+            self.assertNotIn(read, start[0][2], f"the start region does no external read: {read}")
+        # every exit between the two (session locked, keep-alive failed) leaves through the outer finally, whose region stops and publishes
+        self.assertTrue(any("variable:clocksPowerStopped" in r[2] for r in regions))
 
     def test_c2_five_regions_one_process_and_no_gpu_sampler(self) -> None:
         text = lf(self.job("cp-cuda"))
@@ -232,8 +276,16 @@ class ClocksPowerGeneratorTests(unittest.TestCase):
         self.assertIn("ConvertFrom-ClocksPowerCpuCsv $clocksPowerCpuText", metrics)
         publish = re.search(r"(?ms)^function Publish-ClocksPowerFiles\b.*?^}", text)
         self.assertIsNotNone(publish)
-        self.assertEqual(publish.group(0).count("Test-ClocksPowerPublishedCopy"), 1, "the copy is proved against its own read")
-        self.assertEqual(publish.group(0).count("published-copy-differs"), 1)
+        # r2 (adversary 0ee76eb4 A4/A5): the read itself is published (staged, proved, renamed), never a copy of the source path
+        self.assertEqual(publish.group(0).count("Publish-ClocksPowerReadCopy $script:clocksPowerCpuRead $Work (Join-Path $Pub 'cpu-clocks.csv')"), 1)
+        self.assertNotIn("Publish-AttrCudaFileCopy", publish.group(0))
+        self.assertNotIn("Copy-Item", publish.group(0))
+        self.assertIn("-not $script:clocksPowerPublishClosed", publish.group(0))
+        stage = re.search(r"(?ms)^function Publish-ClocksPowerReadCopy\b.*?^}", text)
+        self.assertIsNotNone(stage)
+        self.assertLess(stage.group(0).index("Test-ClocksPowerPublishedCopy $stage $Read"), stage.group(0).index("[IO.File]::Move($stage, $Dest)"), "proved before it is renamed in")
+        self.assertLess(metrics.index("Publish-ClocksPowerFiles"), metrics.index("$clocksPowerPublishClosed = $true"))
+        self.assertLess(metrics.index("$clocksPowerPublishClosed = $true"), metrics.index("Get-ClocksPowerRawFileName"), "closed before the block names what was published")
         stop = re.search(r"(?ms)^function Stop-ClocksPowerAll\b.*?^}", text)
         self.assertIsNotNone(stop)
         self.assertNotIn("Dispose", stop.group(0), "the names stay held past the stop; Close-ClocksPowerHold releases them after the one read")
@@ -241,13 +293,22 @@ class ClocksPowerGeneratorTests(unittest.TestCase):
     def test_r7_a2_the_job_decides_on_a_surviving_pre_launch_child_before_either_sampler_starts(self) -> None:
         text = lf(self.job("cp-cuda"))
         body = "\n".join(region_re(OPEN, CLOSE).findall(text))
-        guard = body.index("Test-ClocksPowerPreflightSurvivor $clocksPowerPlatform")
+        pre = re.search(r"(?ms)^function Invoke-ClocksPowerPreflight\b.*?^}", text)
+        self.assertIsNotNone(pre)
+        fn = pre.group(0)
+        guard = fn.index("Test-ClocksPowerPreflightSurvivor $o.platform $o.list")
         self.assertEqual(len(re.findall(r"(?m)^function Test-ClocksPowerPreflightSurvivor\b", text)), 1)
         self.assertEqual(len(re.findall(r"(?m)^function Get-ClocksPowerRowGapStats\b", text)), 1)
         self.assertIn("preflight-child-survived", body)
-        self.assertLess(body.index("$clocksPowerList = Get-ClocksPowerPreLaunchList"), guard, "the Energy Meter listing is a pre-launch child too")
-        self.assertLess(guard, body.index("$clocksPowerClk1 = Get-ClocksPowerClockCapture"), "decided before the first capture")
-        self.assertLess(guard, body.index("$clocksPowerCpuStart = Start-ClocksPowerCpu"), "and before typeperf starts")
+        self.assertLess(fn.index("$o.list = Get-ClocksPowerPreLaunchList"), guard, "the Energy Meter listing is a pre-launch child too")
+        self.assertLess(fn.index("$o.platform = Get-ClocksPowerPlatform"), guard)
+        # r2 (adversary 0ee76eb4 A1): the deadline is read once more AFTER every read and the survivor check, and the decision is the last step
+        last_check = fn.rindex("Get-ClocksPowerPreLaunchLeftMs $Watch $BudgetMs")
+        self.assertLess(guard, last_check)
+        self.assertLess(last_check, fn.index("$o.start = (-not $o.pastDeadline -and -not $o.survivor -and $o.listRead)"))
+        decided = body.index("Invoke-ClocksPowerPreflight $clocksPowerPreWatch")
+        self.assertLess(decided, body.index("$clocksPowerClk1 = Get-ClocksPowerClockCapture"), "decided before the first capture")
+        self.assertLess(decided, body.index("$clocksPowerCpuStart = Start-ClocksPowerCpu"), "and before typeperf starts")
 
     def test_r6_a3_the_files_are_published_before_the_block_names_them(self) -> None:
         text = lf(self.job("cp-cuda"))
@@ -276,7 +337,7 @@ class ClocksPowerGeneratorTests(unittest.TestCase):
         script = self.tmp / "parse.ps1"
         script.write_text("$bad = 0\nforeach ($p in $args) { $e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$null, [ref]$e); "
                           "if ($e.Count -gt 0) { $bad++; Write-Output ($p + ': ' + $e[0].Message) } }\nWrite-Output \"BAD=$bad\"\n", encoding="utf-8")
-        paths = [str(self.out[k]) for k in ("cp-cuda", "cp-cpu", "cp-cuda-warm", "us-cp-cuda") if self.proc[k].returncode == 0]
+        paths = [str(self.out[k]) for k in ("cp-cuda", "cp-cpu", "cp-cuda-warm", "whole-double") if self.proc[k].returncode == 0]
         self.assertEqual(len(paths), 4, "every -ClocksPower generator run succeeded")
         proc = run_pwsh(["-File", str(script), *paths])
         self.assertIn("BAD=0", proc.stdout, proc.stdout + proc.stderr)
@@ -876,7 +937,6 @@ class ClocksPowerRoundSevenTests(unittest.TestCase):
 # `gpu: not collected (BENCH-GPU-CLOCKS-FLUSH-1)` in one field; Start-UtilSampleGpu is master's bytes again; no gpu sampler process is started. And ONE
 # pre-launch deadline for the CPU half (adversary 0fe206f2 A1): past it the CPU half records `skipped: pre-launch deadline` and the leg runs unchanged.
 GPU_NOT_COLLECTED = "not collected (BENCH-GPU-CLOCKS-FLUSH-1)"
-START_UTIL_SAMPLE_GPU_MASTER_SHA256 = "46ee16dcd9031912da54b1a6b9254f63a693e116b222553eeb2ec17cfcec27b5"  # master 4e306d0d0, LF-normalised function text
 
 DRIVER_R10 = r"""
 function J($v) { $v | ConvertTo-Json -Depth 8 -Compress }
@@ -970,12 +1030,25 @@ class ClocksPowerRoundTenTests(unittest.TestCase):
         for name in ("Start-UtilSampleGpu", "Resolve-UtilSampleNvidiaSmi", "Get-UtilSampleDgpuState"):
             self.assertNotIn("${function:" + name + "}", spliced.group(1), f"the clocks job does not carry {name}")
 
-    def test_r10_start_util_sample_gpu_is_masters_bytes(self) -> None:
-        import hashlib
+    def test_r10_start_util_sample_gpu_carries_no_clocks_collection(self) -> None:
+        """r2 (adversary 0ee76eb4 A9): a sha256 pin of the whole function broke on any unrelated comment; what matters is that the util sampler's GPU starter
+        carries no clocks/power query (the GPU half left this PR), so its CODE (comments dropped) is checked for that, by name."""
         fn = re.search(r"(?ms)^function Start-UtilSampleGpu\b.*?^}", self.text)
         self.assertIsNotNone(fn)
-        self.assertEqual(hashlib.sha256(fn.group(0).encode("utf-8")).hexdigest(), START_UTIL_SAMPLE_GPU_MASTER_SHA256,
-                         "the util sampler's Start-UtilSampleGpu must be byte-identical to master (4e306d0d0)")
+        code = "\n".join(ln for ln in fn.group(0).splitlines() if not ln.lstrip().startswith("#"))
+        for token in ("QueryArgs", "ClocksPower", "clocksPower", "clocks_throttle", "clocks.gr", "clocks.mem", "power.limit", "gpu-clocks"):
+            self.assertNotIn(token, code, f"Start-UtilSampleGpu carries {token}")
+        params = re.search(r"^function Start-UtilSampleGpu\s*\(([^)]*)\)", fn.group(0))
+        self.assertIsNotNone(params, "Start-UtilSampleGpu declares its parameters")
+        self.assertNotRegex(params.group(1), r"(?i)\$(?:query|clocks)", "no caller-supplied query or clocks parameter")
+
+    def test_r2_a9_a_comment_in_start_util_sample_gpu_does_not_break_the_check(self) -> None:
+        fn = re.search(r"(?ms)^function Start-UtilSampleGpu\b.*?^}", self.text)
+        self.assertIsNotNone(fn)
+        commented = fn.group(0).replace("\n", "\n    # Comment only.\n", 1)
+        code = "\n".join(ln for ln in commented.splitlines() if not ln.lstrip().startswith("#"))
+        original = "\n".join(ln for ln in fn.group(0).splitlines() if not ln.lstrip().startswith("#"))
+        self.assertEqual(code, original, "the adversary's comment-only edit leaves the checked code unchanged")
 
     def test_r10_one_pre_launch_deadline_cuts_a_stalled_probe(self) -> None:
         self.assertGreater(self.r["leftFresh"], 15000)
@@ -989,10 +1062,13 @@ class ClocksPowerRoundTenTests(unittest.TestCase):
 
     def test_r10_the_cpu_half_is_skipped_past_the_deadline_and_the_job_reads_one_stopwatch(self) -> None:
         self.assertIn("'skipped: pre-launch deadline'", self.text)
-        job = re.search(r"(?ms)\$cwStart = \$cwOpen.*?'@ \+ \"`n\" \+ \$cwClose", self.text)
+        job = re.search(r"(?ms)\$cwPre = \$cwOpen.*?'@ \+ \"`n\" \+ \$cwClose", self.text)
         self.assertIsNotNone(job)
-        self.assertEqual(len(re.findall(r"\[Diagnostics\.Stopwatch\]::StartNew\(\)", job.group(0))), 1, "ONE deadline stopwatch at the entry of the clocks-power start")
-        self.assertLess(job.group(0).index("[Diagnostics.Stopwatch]::StartNew()"), job.group(0).index("Get-ClocksPowerPlatform"), "taken before the first pre-launch read")
+        self.assertEqual(len(re.findall(r"\[Diagnostics\.Stopwatch\]::StartNew\(\)", job.group(0))), 1, "ONE deadline stopwatch at the entry of the clocks-power preflight")
+        self.assertLess(job.group(0).index("[Diagnostics.Stopwatch]::StartNew()"), job.group(0).index("Invoke-ClocksPowerPreflight $clocksPowerPreWatch $clocksPowerPreBudgetMs"), "taken before the first pre-launch read")
+        start = re.search(r"(?ms)\$cwStart = \$cwOpen.*?'@ \+ \"`n\" \+ \$cwClose", self.text)
+        self.assertIsNotNone(start)
+        self.assertNotIn("StartNew", start.group(0), "the start region reads the preflight's decision, not a second deadline")
 
     def test_r10_the_system_directory_comes_from_the_os_not_from_an_environment_variable(self) -> None:
         self.assertEqual(self.r["typeperfUncEnv"], self.r["typeperfExpected"], "an inherited SystemRoot on a share is not consulted")
@@ -1009,7 +1085,7 @@ class ClocksPowerRoundTenTests(unittest.TestCase):
 # -1000 to 6000 ms in 250 ms steps (29 points). The Energy Meter listing is replaced by a recorder, so no process runs and the sweep reads the exact
 # timeout each point hands the bounded call (the work inside the deadline).
 DRIVER_DEADLINE_SWEEP = r"""
-function Get-ClocksPowerCounterList([string]$TypeperfPath, [int]$TimeoutMs = 4000, [string]$Arguments = '-qx "Energy Meter"', $KillAction = $null) {
+function Get-ClocksPowerCounterList([string]$TypeperfPath, [int]$TimeoutMs = 4000, [string]$Arguments = '-qx "Energy Meter"', $KillAction = $null, $Watch = $null, [int]$BudgetMs = 0, $Starter = $null) {
     $script:calls.Add($TimeoutMs)
     [ordered]@{ lines = @('\Energy Meter(RAPL_Package0_PKG)\Power'); why = $null }
 }
@@ -1147,6 +1223,232 @@ class ClocksPowerCriteriaRefusalTests(unittest.TestCase):
 
     def test_a7_a_criterion_on_another_metric_is_not_refused_by_it(self) -> None:
         self.assertNotIn("clocks/power telemetry scalar", self.refusal({"acceptance": {"cpu": [{"metric": "cpuFrames", "op": "ge", "value": 1}]}}))
+
+    def args_refusal(self, extra: dict) -> str:
+        spec = json.loads((DV / "legs" / "m16-1243-headroom-stage-fullscreen-s1-clocks.json").read_text(encoding="utf-8"))
+        spec["generatorArgs"] = {**spec["generatorArgs"], **extra}
+        proc = run_pwsh(["-Command", f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n" + self.SCRIPT], env_extra={"DVE_SPEC_JSON": json.dumps(spec)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return next(l for l in proc.stdout.splitlines() if l.startswith("REFUSAL="))[len("REFUSAL="):]
+
+    def test_r2_a3_clocks_power_with_util_sample_is_refused_before_a_lease(self) -> None:
+        """adversary 0ee76eb4 A3 (design call): the runner's shape check refuses the pair the generator refuses (the leg and the lease batch's preflight)."""
+        self.assertIn("clocksPower and generatorArgs.utilSample are not set together", self.args_refusal({"clocksPower": True, "utilSample": True}))
+        self.assertNotIn("utilSample are not set together", self.args_refusal({"clocksPower": True, "utilSample": False}))
+        self.assertNotIn("utilSample are not set together", self.args_refusal({"clocksPower": False, "utilSample": True}))
+        self.assertEqual(self.args_refusal({}), "", "the checked-in clocks leg is not refused")
+
+    def test_r2_a8_a_json_interval_is_a_json_int_never_rounded(self) -> None:
+        """adversary 0ee76eb4 A8: 250.0 parses as a double; it is refused before a lease opens (the team keys' convention), never rounded to 250."""
+        for value in (250.0, 1000.4, 249, 5001, "1000", None):
+            with self.subTest(value=value):
+                self.assertIn("clocksPowerIntervalMs must be a whole number", self.args_refusal({"clocksPowerIntervalMs": value}))
+        for value in (250, 1000, 5000):
+            with self.subTest(value=value):
+                self.assertNotIn("clocksPowerIntervalMs", self.args_refusal({"clocksPowerIntervalMs": value}))
+
+
+# BENCH-CLOCKS-POWER-LOG-CPU-1 r2, adversary 0ee76eb4 A1 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the WHOLE preflight (powercfg, the two CIM reads, the Energy
+# Meter listing, the decision) on a FAKE clock, through the bounded call's process seam and the platform read's CIM seam, so every wait it makes is measured
+# against the deadline deterministically. Swept: the elapsed time at entry (0..21000 ms, both sides of the 20 s deadline and the r1 adversary's 17500/19990),
+# powercfg's and the listing's natural exit time and post-kill exit time (fast, just under the 4 s cap, never with a kill that lands at once / after 1.8 s /
+# after 2.5 s / never), and the CIM provider's answer time (fast, just under its 4 s cap, past it). 10 x 6 x 3 x 6 = 1080 points.
+DRIVER_R2_PREFLIGHT_SWEEP = r"""
+$script:clock = [ordered]@{ now = [int64]0 }
+$watch = [pscustomobject]@{ tag = 'fake' }
+$watch | Add-Member -MemberType ScriptProperty -Name ElapsedMilliseconds -Value { [int64]$script:clock.now }
+$never = [int64]1000000000
+function New-FakeStream([string]$Text) {
+    $s = [pscustomobject]@{ text = $Text }
+    $s | Add-Member -MemberType ScriptMethod -Name ReadToEndAsync -Value { [Threading.Tasks.Task]::FromResult([string]$this.text) }
+    $s
+}
+function New-FakeProc([int64]$ExitAfter, [int64]$KillDelay, [string]$Out) {
+    $o = [pscustomobject]@{ Id = 4242; exitAt = [int64]($script:clock.now + $ExitAfter); killDelay = $KillDelay; StandardOutput = (New-FakeStream $Out); StandardError = (New-FakeStream '') }
+    $o | Add-Member -MemberType ScriptProperty -Name HasExited -Value { [int64]$script:clock.now -ge [int64]$this.exitAt }
+    $o | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+        param([int]$ms)
+        if ($ms -lt 0) { $script:negative++ }
+        $script:waits.Add([int64]$ms)
+        if ([int64]$this.exitAt -le [int64]$script:clock.now + $ms) { if ([int64]$this.exitAt -gt [int64]$script:clock.now) { $script:clock.now = [int64]$this.exitAt }; return $true }
+        $script:clock.now = [int64]($script:clock.now + $ms); return $false
+    }
+    $o | Add-Member -MemberType ScriptMethod -Name Kill -Value { param($tree) if ([int64]$this.killDelay -ge 0) { $this.exitAt = [int64][Math]::Min([int64]$this.exitAt, [int64]$script:clock.now + [int64]$this.killDelay) } }
+    $o | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+    $o
+}
+$starter = {
+    param($psi)
+    $script:starts.Add([int64]$script:clock.now)
+    $isPc = ([string]$psi.FileName).EndsWith('powercfg.exe')
+    $plan = $(if ($isPc) { $script:pcPlan } else { $script:listPlan })
+    $out = $(if ($isPc) { 'Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)' } else { '\Energy Meter(RAPL_Package0_PKG)\Power' })
+    New-FakeProc ([int64]$plan[0]) ([int64]$plan[1]) $out
+}
+$cim = {
+    param($Class, $Sec)
+    $script:cimCalls.Add([ordered]@{ sec = [int]$Sec; left = [int64]($script:budget - $script:clock.now) })
+    $cap = [int64]$Sec * 1000
+    if ($script:cimMs -gt $cap) { $script:clock.now = [int64]($script:clock.now + $cap); throw 'cim-timeout' }
+    # no instances, as Get-CimInstance on a desktop with no battery: nothing is emitted
+    $script:clock.now = [int64]($script:clock.now + $script:cimMs)
+}
+$script:budget = 20000
+$script:negative = 0
+$points = [Collections.Generic.List[object]]::new()
+$plans = @(@(50, 0), @(3990, 0), @($never, 0), @($never, 1800), @($never, 2500), @($never, -1))
+foreach ($pre in @(0, 5000, 10000, 12000, 15000, 17500, 19000, 19990, 20000, 21000)) {
+    foreach ($pc in $plans) {
+        foreach ($cimMs in @(10, 3999, 4500)) {
+            foreach ($lp in $plans) {
+                $script:clock.now = [int64]$pre
+                $script:starts = [Collections.Generic.List[int64]]::new(); $script:waits = [Collections.Generic.List[int64]]::new(); $script:cimCalls = [Collections.Generic.List[object]]::new()
+                $script:pcPlan = $pc; $script:listPlan = $lp; $script:cimMs = [int64]$cimMs
+                $o = Invoke-ClocksPowerPreflight $watch $script:budget 'C:\fake\typeperf.exe' $starter $cim
+                $points.Add([ordered]@{ pre = $pre; pc = "$($pc[0])/$($pc[1])"; cim = $cimMs; list = "$($lp[0])/$($lp[1])"; end = [int64]$script:clock.now; starts = @($script:starts); cimCalls = @($script:cimCalls);
+                    start = [bool]$o.start; past = [bool]$o.pastDeadline; survivor = [bool]$o.survivor; listRead = [bool]$o.listRead
+                    plan = $(if ($o.platform.powerPlan -is [string]) { $o.platform.powerPlan } else { 'name=' + $o.platform.powerPlan.name }); ac = [string]$o.platform.acState; why = [string]$o.list.why })
+            }
+        }
+    }
+}
+# no deadline object at all: no time left, so nothing is started
+$script:starts = [Collections.Generic.List[int64]]::new(); $script:cimCalls = [Collections.Generic.List[object]]::new()
+$none = Invoke-ClocksPowerPreflight $null 20000 'C:\fake\typeperf.exe' $starter $cim
+[ordered]@{ negative = $script:negative; points = @($points); noWatch = [ordered]@{ start = [bool]$none.start; past = [bool]$none.pastDeadline; starts = $script:starts.Count; cim = $script:cimCalls.Count } } | ConvertTo-Json -Depth 8 -Compress
+"""
+
+
+@requires_windows_pwsh
+class ClocksPowerPreflightDeadlineSweepTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="clocks-power-r2-sweep-")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        script = Path(cls._tmp.name) / "driver.ps1"
+        script.write_text(LIFT + DRIVER_R2_PREFLIGHT_SWEEP, encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_GEN": str(GENERATOR), "CP_TMP": cls._tmp.name})
+        cls.raw = proc
+        cls.r = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.returncode == 0 and proc.stdout.strip() else None
+
+    def setUp(self) -> None:
+        self.assertIsNotNone(self.r, f"the lifted helpers did not run: {self.raw.stdout[-3000:]}{self.raw.stderr[-3000:]}")
+
+    @staticmethod
+    def as_list(v):
+        return v if isinstance(v, list) else ([] if v is None else [v])
+
+    def test_sweep_every_read_ends_by_the_deadline_and_nothing_starts_at_or_after_it(self) -> None:
+        budget = 20000
+        points = self.r["points"]
+        self.assertEqual(len(points), 1080)
+        self.assertEqual(self.r["negative"], 0, "no wait is ever negative")
+        for p in points:
+            label = f"pre={p['pre']} pc={p['pc']} cim={p['cim']} list={p['list']}"
+            with self.subTest(label):
+                starts = self.as_list(p["starts"])
+                for s in starts:
+                    self.assertLess(s, budget, "a child is never started at or after the deadline")
+                if p["pre"] >= budget:
+                    self.assertEqual((p["end"], starts, self.as_list(p["cimCalls"])), (p["pre"], [], []), "past the deadline at entry: nothing runs")
+                    self.assertTrue(p["past"])
+                else:
+                    self.assertLessEqual(p["end"], budget, "every exit, kill, output and CIM wait is cut at what is left: the preflight ends by the deadline")
+                for c in self.as_list(p["cimCalls"]):
+                    self.assertGreaterEqual(c["left"], 1000, "a CIM read is issued only with a whole second left")
+                    self.assertLessEqual(c["sec"] * 1000, min(4000, c["left"]), "its timeout is the whole seconds left, at most 4")
+                if not p["past"]:
+                    self.assertLess(p["end"], budget, "not past the deadline means the decision was taken before it")
+                if p["start"]:
+                    self.assertFalse(p["past"] or p["survivor"])
+                    self.assertTrue(p["listRead"])
+
+    def test_sweep_a_surviving_child_never_starts_the_sampler(self) -> None:
+        for p in self.r["points"]:
+            if p["pc"].endswith("/-1") and p["plan"] == "UNAVAILABLE(powercfg-survivor)":
+                self.assertFalse(p["start"], p)
+            if p["why"] == "energy-meter-enumeration-survivor":
+                self.assertFalse(p["start"], p)
+        survivors = [p for p in self.r["points"] if p["survivor"]]
+        self.assertTrue(survivors, "the sweep reaches the survivor case")
+
+    def test_sweep_the_r1_adversary_points(self) -> None:
+        pts = {(p["pre"], p["pc"], p["cim"], p["list"]): p for p in self.r["points"]}
+        # the listing reached at 17500 with a kill that lands after 1.8 s: the r1 code returned at 21800 ms
+        p = pts[(17500, "50/0", 10, "1000000000/1800")]
+        self.assertLessEqual(p["end"], 20000)
+        self.assertFalse(p["start"], "the listing timed out: no sampler")
+        # a healthy preflight entered at 19990 ms: the decision reads the deadline after every read, so it is past it, never a stale pass
+        q = pts[(19990, "50/0", 10, "50/0")]
+        self.assertFalse(q["start"])
+        self.assertTrue(q["past"])
+        # a healthy, fast preflight starts the sampler
+        h = pts[(0, "50/0", 10, "50/0")]
+        self.assertEqual((h["start"], h["past"], h["survivor"], h["plan"], h["ac"]), (True, False, False, "name=Balanced", "UNAVAILABLE(no-battery-record)"))
+
+    def test_no_deadline_object_is_no_time_left(self) -> None:
+        self.assertEqual(self.r["noWatch"], {"start": False, "past": True, "starts": 0, "cim": 0})
+
+
+# BENCH-CLOCKS-POWER-LOG-CPU-1 r2, adversary 0ee76eb4 A4/A5: the published CSV is the ONE read itself, staged in the work folder, proved, then renamed in; a
+# source replaced after the read is never published, a name already there is never replaced, and an unproved stage never reaches the published folder.
+DRIVER_R2_PUBLISH = r"""
+function J($v) { $v | ConvertTo-Json -Depth 8 -Compress }
+$r = [ordered]@{}
+$root = $env:CP_TMP
+$work = Join-Path $root 'work'; $pub = Join-Path $root 'pub'
+[void](New-Item -ItemType Directory -Path $work -Force); [void](New-Item -ItemType Directory -Path $pub -Force)
+function Stages { @(Get-ChildItem -LiteralPath $work -Filter 'cpu-clocks.publish-*' -File).Count }
+$src = Join-Path $work 'cpu-clocks.csv'
+[IO.File]::WriteAllText($src, "a,b`r`n1,2`r`n", [Text.UTF8Encoding]::new($false))
+$hold = [IO.File]::Open($src, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+$read = Read-ClocksPowerSource $src @{ owned = $true; hold = $hold } @{ stopped = $true }
+$hold.Dispose()
+[IO.File]::WriteAllText($src, 'replacement')
+$dest = Join-Path $pub 'cpu-clocks.csv'
+$ok = Publish-ClocksPowerReadCopy $read $work $dest
+$r['a5Replaced'] = @{ ok = $ok; same = ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $read.sha256); text = [IO.File]::ReadAllText($dest); stages = (Stages) }
+$again = Publish-ClocksPowerReadCopy $read $work $dest
+$r['noOverwrite'] = @{ ok = $again; stillRead = ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $read.sha256); stages = (Stages) }
+Remove-Item -LiteralPath $dest
+$forged = [ordered]@{ text = $read.text; sha256 = ('0' * 64); bytes = $read.bytes; data = $read.data }
+$bad = Publish-ClocksPowerReadCopy $forged $work $dest
+$r['a4Unproved'] = @{ ok = $bad; pubFiles = @(Get-ChildItem -LiteralPath $pub -File).Count; stages = (Stages) }
+$r['a4NoStage'] = @{ ok = (Publish-ClocksPowerReadCopy $read (Join-Path $root 'no-such-dir') $dest); pubFiles = @(Get-ChildItem -LiteralPath $pub -File).Count }
+$lock = [IO.File]::Open($dest, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+$r['a4Locked'] = @{ ok = (Publish-ClocksPowerReadCopy $read $work $dest); stages = (Stages) }
+$lock.Dispose(); Remove-Item -LiteralPath $dest
+$r['refused'] = @((Publish-ClocksPowerReadCopy $null $work $dest), (Publish-ClocksPowerReadCopy ([ordered]@{ sha256 = $read.sha256 }) $work $dest), (Publish-ClocksPowerReadCopy ([ordered]@{ sha256 = $read.sha256; data = 'abc' }) $work $dest), (Test-Path -LiteralPath $dest))
+J $r
+"""
+
+
+@requires_windows_pwsh
+class ClocksPowerPublishFromReadTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="clocks-power-r2-publish-")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        script = Path(cls._tmp.name) / "driver.ps1"
+        script.write_text(LIFT + DRIVER_R2_PUBLISH, encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_GEN": str(GENERATOR), "CP_TMP": cls._tmp.name})
+        cls.raw = proc
+        cls.r = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.returncode == 0 and proc.stdout.strip() else None
+
+    def setUp(self) -> None:
+        self.assertIsNotNone(self.r, f"the lifted helpers did not run: {self.raw.stdout[-3000:]}{self.raw.stderr[-3000:]}")
+
+    def test_a5_a_source_replaced_after_the_read_is_never_published(self) -> None:
+        self.assertEqual(self.r["a5Replaced"], {"ok": True, "same": True, "text": "a,b\r\n1,2\r\n", "stages": 0})
+
+    def test_a5_a_name_already_published_is_never_replaced(self) -> None:
+        self.assertEqual(self.r["noOverwrite"], {"ok": False, "stillRead": True, "stages": 0})
+
+    def test_a4_an_unproved_or_unwritable_stage_never_reaches_the_published_folder(self) -> None:
+        self.assertEqual(self.r["a4Unproved"], {"ok": False, "pubFiles": 0, "stages": 0})
+        self.assertEqual(self.r["a4NoStage"], {"ok": False, "pubFiles": 0})
+        self.assertEqual(self.r["a4Locked"], {"ok": False, "stages": 0}, "a name somebody holds is refused and leaves no stage")
+        self.assertEqual(self.r["refused"], [False, False, False, False])
 
 
 @requires_windows_pwsh
