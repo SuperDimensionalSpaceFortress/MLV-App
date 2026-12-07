@@ -3287,7 +3287,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     continue
                 }
                 # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r2 (adversary A1/A2/A4 on 682bf7e7): the pre-load sample is read ONCE; the class and the count gate below both use it
-                $preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt; $preLoad = $preLoadSample.mean
+                # r2 fix 1 (adversary A1/A2 on 0e2657ae): bound to the receipt bytes the child published (the same sha the host-load read below binds) and its summary hash
+                $preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt -ExpectReceiptSha256 $receiptSha; $preLoad = $preLoadSample.mean
                 # Only a QUIET probe reaches here, so the class is the lease, then the leg's sticky foreign floor (r5, V-01: a FOREIGN_FLOOR in ANY probe of this
                 # leg, an earlier attempt or batch included, leaves it contended: COOLDOWN_UNMET, never counted), then the pre-load.
                 $legFF = $legForeign.ContainsKey($leg.name)

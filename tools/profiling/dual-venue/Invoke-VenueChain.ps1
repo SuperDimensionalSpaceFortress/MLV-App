@@ -622,7 +622,8 @@ foreach ($leg in $plan) {
                 # The leg's own pre-load sample (cpuQuiescence.timeMeanPercent of the run's summary, never the receipt file): one reader, VenueChain.psm1's, which knows both the
                 # playback and the export evidence layouts (EXPORT-VENUE-LEG-1 r3: this script's own copy had the playback path only). BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r2
                 # (adversary A1/A2/A4 on 682bf7e7): read ONCE; the class and the count gate below both use this one sample, so nothing re-reads the summary later.
-                $preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt; $preLoad = $preLoadSample.mean
+                # r2 fix 1 (adversary A1/A2 on 0e2657ae): bound to the receipt bytes the child published (the same sha the host-load read below binds) and its summary hash
+                $preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt -ExpectReceiptSha256 $receiptSha; $preLoad = $preLoadSample.mean
                 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1: the smoke's own host-load verdict (VenueChain.psm1's one reader); provisional or not collected is never a counted class
                 # r6 (sol r5 B2): the export exemption comes only from the leg's PLANNED type (its spec's legType), never from the receipt's shape
                 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A5): read only from the receipt bytes the child wrote (a receipt and result.json swapped in together read unknown)

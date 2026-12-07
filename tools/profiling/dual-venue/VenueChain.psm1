@@ -1798,8 +1798,14 @@ function Get-VenueLegPreLoadSample {
     or stalled after this read changes neither. countableWithoutVerdict is $true only for a single JSON object whose result is absent or a string that is not
     PRESENTMON_UNAVAILABLE; a root that is no object (an array at any depth), a result that is not a plain string, an empty, missing or unreadable summary is $false
     (fail closed).
+    r2 fix 1 (adversary A1/A2 on 0e2657ae): the summary is judged only as the bytes the leg's receipt bound. -ExpectReceiptSha256 is the sha256 the leg child
+    published for its receipt (DVE_RECEIPT_SHA256, the same value Get-VenueLegHostLoad binds); when it is given, the receipt read here must be those bytes ('' or
+    another hash: $false). A receipt that repeats a member or is no JSON object is $false. A receipt that carries evidence.summaryJsonSha256 (every real receipt
+    does: DualVenueRunner.psm1 builds the member, Invoke-VenueLeg.ps1 fills it) binds the summary: its value must be 64 hex digits equal to the sha256 of the summary
+    bytes read here, or $false (a summary changed after publication, or a binding that is null). A summary that repeats a member anywhere is $false
+    (ConvertFrom-Json keeps the last of two). The mean is unchanged by all of this (its callers' values stay what they were).
     #>
-    param([string]$ReceiptPath)
+    param([string]$ReceiptPath, [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256)
     $mean = $null; $countable = $false
     try {
         if ($ReceiptPath) {
@@ -1812,25 +1818,57 @@ function Get-VenueLegPreLoadSample {
                 if (Test-Path -LiteralPath $candidate -PathType Leaf) { $summary = $candidate; break }
             }
             if ($null -ne $summary) {
-                $text = [IO.File]::ReadAllText($summary)
+                $bytes = [IO.File]::ReadAllBytes($summary)
+                # decoded as File.ReadAllText decodes (BOM detection, UTF-8 otherwise), so the mean is read from the same text as before
+                $text = [IO.StreamReader]::new([IO.MemoryStream]::new($bytes), [Text.Encoding]::UTF8, $true).ReadToEnd()
                 try {
                     # the mean exactly as it was always read (the enumerating parse and member access), so no other caller's value changes
                     $q = ($text | ConvertFrom-Json).cpuQuiescence
                     if ($null -ne $q -and $null -ne $q.timeMeanPercent) { $mean = [double]$q.timeMeanPercent }
                 } catch { $mean = $null }
                 try {
-                    # the shape from the SAME text, its root not unwrapped (-NoEnumerate): exactly one object, and its result absent or one plain string
-                    $doc = ConvertFrom-Json -InputObject $text -NoEnumerate
-                    if ($doc -is [System.Management.Automation.PSCustomObject]) {
-                        $r = $doc.PSObject.Properties['result']
-                        if ($null -eq $r) { $countable = $true }
-                        elseif ($r.Value -is [string]) { $countable = -not [string]::Equals($r.Value.Trim(), 'PRESENTMON_UNAVAILABLE', [StringComparison]::OrdinalIgnoreCase) }
+                    $bound = Test-VenueLegSummaryBoundByReceipt -ReceiptPath $ReceiptPath -SummaryBytes $bytes -ExpectReceiptSha256 $ExpectReceiptSha256 -CheckReceiptSha:($PSBoundParameters.ContainsKey('ExpectReceiptSha256'))
+                    if ($bound -and -not (Find-VenueJsonDuplicateMember -Text $text -All)) {
+                        # the shape from the SAME text, its root not unwrapped (-NoEnumerate): exactly one object, and its result absent or one plain string
+                        $doc = ConvertFrom-Json -InputObject $text -NoEnumerate
+                        if ($doc -is [System.Management.Automation.PSCustomObject]) {
+                            $r = $doc.PSObject.Properties['result']
+                            if ($null -eq $r) { $countable = $true }
+                            elseif ($r.Value -is [string]) { $countable = -not [string]::Equals($r.Value.Trim(), 'PRESENTMON_UNAVAILABLE', [StringComparison]::OrdinalIgnoreCase) }
+                        }
                     }
                 } catch { $countable = $false }
             }
         }
     } catch { $mean = $null; $countable = $false }
     [pscustomobject]@{ mean = $mean; countableWithoutVerdict = [bool]$countable }
+}
+
+function Test-VenueLegSummaryBoundByReceipt {
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r2 fix 1 (adversary A1/A2 on 0e2657ae): are these summary bytes the ones the leg's receipt bound? Get-VenueLegPreLoadSample's
+    # rule (see there): the receipt must be the published bytes when -CheckReceiptSha, one duplicate-free JSON object, and, when it carries
+    # evidence.summaryJsonSha256, bind exactly these bytes. Any error is $false.
+    param([string]$ReceiptPath, [byte[]]$SummaryBytes, [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256, [switch]$CheckReceiptSha)
+    try {
+        $rcBytes = [IO.File]::ReadAllBytes($ReceiptPath)
+        if ($CheckReceiptSha) {
+            $rcGot = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($rcBytes))
+            if ([string]::IsNullOrEmpty($ExpectReceiptSha256) -or -not [string]::Equals($rcGot, $ExpectReceiptSha256, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        }
+        $rcText = ConvertFrom-VenueBomBytes $rcBytes
+        if ($rcText.Length -gt 0 -and $rcText[0] -eq [char]0xFEFF) { $rcText = $rcText.Substring(1) }
+        if (Find-VenueJsonDuplicateMember -Text $rcText -All) { return $false }
+        $rc = ConvertFrom-Json -InputObject $rcText -NoEnumerate
+        if (-not (Test-VenueHlObject $rc)) { return $false }
+        $ev = Get-VenueHlMember $rc 'evidence'
+        if ($null -eq $ev) { return $true }
+        if (-not (Test-VenueHlObject $ev)) { return $false }
+        if (-not (Test-VenueHlHasMember $ev 'summaryJsonSha256')) { return $true }
+        $want = Get-VenueHlMember $ev 'summaryJsonSha256'
+        if (-not ($want -is [string] -and [regex]::IsMatch($want, '\A[0-9a-fA-F]{64}\z'))) { return $false }
+        $got = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($SummaryBytes))
+        return [string]::Equals($got, $want, [StringComparison]::OrdinalIgnoreCase)
+    } catch { return $false }
 }
 
 function Get-VenueLegPreLoadMean {
