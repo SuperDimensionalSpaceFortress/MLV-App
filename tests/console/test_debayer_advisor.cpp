@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <new>
 #include <random>
 #include <vector>
 
@@ -407,7 +408,7 @@ TEST(DebayerAdvisor, NothingToAnalyseRecommendsNothing)
 TEST(DebayerAdvisor, ApplyIsNeverTakenWithoutTheRequest)
 {
     const Status statuses[] = { Status::Ok, Status::Disabled, Status::NoFrames, Status::Geometry,
-                                Status::RulesInvalid, Status::Error };
+                                Status::RulesInvalid, Status::Error, Status::NotReached };
     const Confidence confidences[] = { Confidence::None, Confidence::Low, Confidence::Medium, Confidence::High };
     int requestedApplies = 0;
     for (Status s : statuses)
@@ -546,6 +547,100 @@ TEST(DebayerAdvisor, AnExpandingCurvTableDoesNotFlipThePick)
     const Verdict d = adviseDebayer(dual, curvProvider(w, h, 4.0, 1.0), paperRules(), true);
     ASSERT_EQ(std::string("curv-domain"), d.reason.toStdString());
     ASSERT_FALSE(d.applied);
+}
+
+// r12 (sol r7 B2): the usage text promises Low with reason=curv-domain for a CURV clip, but only the ok path set it. A fully
+// clipped CURV clip (identity table, white 15000, every sample 15000: no unclipped block), a CURV clip whose decode fails,
+// a CURV geometry refusal and a CURV advice that runs out of memory returned confidence=none reason=none. Every verdict the
+// core builds from a CURV clip's facts now carries the documented pair; none recommends or applies. Control: the same rows
+// on a plain clip keep confidence=none reason=none.
+TEST(DebayerAdvisor, EveryCurvVerdictCarriesTheCurvDomainReason)
+{
+    const int w = 64, h = 64;
+    const FrameProvider clipped = [=](uint32_t, std::vector<uint16_t> *frame) {
+        frame->assign(static_cast<size_t>(w) * static_cast<size_t>(h), static_cast<uint16_t>(kWhite));
+        return true;
+    };
+    const FrameProvider failing = [](uint32_t, std::vector<uint16_t> *) { return false; };
+    const FrameProvider oom = [](uint32_t, std::vector<uint16_t> *) -> bool { throw std::bad_alloc(); };
+    ClipFacts geometry = curvFacts(w, h, kLmmse);
+    geometry.width = 0;
+    struct Row { ClipFacts f; FrameProvider p; const char *status; };
+    const Row rows[] = { { curvFacts(w, h, kLmmse), clipped, "no-frames" },
+                         { curvFacts(w, h, kLmmse), failing, "no-frames" },
+                         { geometry, failing, "geometry" },
+                         { curvFacts(w, h, kLmmse), oom, "error" } };
+    int checked = 0;
+    for (const Row &r : rows) {
+        const Verdict v = adviseDebayer(r.f, r.p, paperRules(), true);
+        ASSERT_EQ(std::string(r.status), statusName(v.status).toStdString());
+        ASSERT_EQ(std::string("low"), confidenceName(v.confidence).toStdString());
+        ASSERT_EQ(std::string("curv-domain"), v.reason.toStdString());
+        ASSERT_EQ(-1, v.recommended);
+        ASSERT_FALSE(v.applied);
+        ASSERT_FALSE(debayerAdvisorShouldApply(v, true));
+        ASSERT_EQ(static_cast<int>(kLmmse), v.used);
+        ASSERT_TRUE(v.usedSource == UsedSource::Receipt);
+        ASSERT_TRUE(debayerAdvisorLogFields(v).contains(QStringLiteral(" recommended=none confidence=low reason=curv-domain ")));
+        ClipFacts plain = r.f;
+        plain.curvDomain = false;
+        const Verdict c = adviseDebayer(plain, r.p, paperRules(), true);
+        ASSERT_EQ(std::string(r.status), statusName(c.status).toStdString());
+        ASSERT_EQ(std::string("none"), confidenceName(c.confidence).toStdString());
+        ASSERT_TRUE(c.reason.isEmpty());
+        ++checked;
+    }
+    ASSERT_EQ(4, checked);
+    // The status verdicts the adapter builds from the same facts (disabled, rules-invalid) carry it too.
+    const Verdict disabled = debayerAdvisorStatusVerdict(Status::Disabled, curvFacts(w, h, kLmmse), QStringLiteral("none"), true);
+    ASSERT_EQ(std::string("curv-domain"), disabled.reason.toStdString());
+    ASSERT_EQ(std::string("low"), confidenceName(disabled.confidence).toStdString());
+    ASSERT_FALSE(debayerAdvisorShouldApply(disabled, true));
+}
+
+// r12 (sol r7 B1): the runner hands back debayerAdvisorUnrendered( verdict ) until the first frame is written, so a render
+// refused before the debayer switch (grade exit 5, a cancel, a plan or encoder failure) reports applied=0, used=<receipt
+// pick>, used_source=receipt. The advice itself (status, recommendation, confidence, reason, mismatch) is unchanged.
+TEST(DebayerAdvisor, AnUnrenderedVerdictKeepsTheAdviceButClaimsNoApply)
+{
+    const int w = 256, h = 256;
+    const Verdict v = adviseDebayer(facts(w, h, 100, 0, kBilinear), syntheticProvider(w, h, 4.0, 16, 3000.0),
+                                    paperRules(), true);
+    ASSERT_TRUE(v.applied);
+    ASSERT_EQ(static_cast<int>(kAmaze), v.used);
+    const Verdict u = debayerAdvisorUnrendered(v);
+    ASSERT_FALSE(u.applied);
+    ASSERT_EQ(static_cast<int>(kBilinear), u.used);
+    ASSERT_TRUE(u.usedSource == UsedSource::Receipt);
+    ASSERT_TRUE(u.status == v.status);
+    ASSERT_EQ(v.recommended, u.recommended);
+    ASSERT_TRUE(u.confidence == v.confidence);
+    ASSERT_EQ(v.reason.toStdString(), u.reason.toStdString());
+    ASSERT_EQ(v.mismatch, u.mismatch);
+    ASSERT_EQ(v.frames, u.frames);
+    QString rendered = debayerAdvisorLogFields(v);
+    QString unrendered = debayerAdvisorLogFields(u);
+    ASSERT_TRUE(rendered.endsWith(QStringLiteral(" applied=1 used=AMaZE used_source=advisor")));
+    ASSERT_TRUE(unrendered.endsWith(QStringLiteral(" applied=0 used=Bilinear used_source=receipt")));
+    // Everything before the apply fields is the same advice.
+    ASSERT_EQ(rendered.left(rendered.indexOf(QStringLiteral(" applied="))).toStdString(),
+              unrendered.left(unrendered.indexOf(QStringLiteral(" applied="))).toStdString());
+    // A verdict that applied nothing is unchanged.
+    const Verdict plain = debayerAdvisorUnrendered(u);
+    ASSERT_EQ(debayerAdvisorLogFields(u).toStdString(), debayerAdvisorLogFields(plain).toStdString());
+}
+
+// r12 (sol r7 B3): a clip that never reached the advice gets its record too, status=not-reached, nothing recommended.
+TEST(DebayerAdvisor, ANotReachedVerdictNamesNoAnalysis)
+{
+    ClipFacts f;
+    f.currentDebayer = kLmmse;
+    const Verdict v = debayerAdvisorStatusVerdict(Status::NotReached, f, QStringLiteral("none"), true);
+    ASSERT_EQ(std::string("status=not-reached current=LMMSE recommended=none confidence=none reason=none mismatch=0 iso=NA "
+                          "dual_iso=off noise=NA edge_density=NA frames=0 analysis_ms=X rules=none "
+                          "apply_requested=1 applied=0 used=LMMSE used_source=receipt"),
+              maskMs(debayerAdvisorLogFields(v)).toStdString());
+    ASSERT_FALSE(debayerAdvisorShouldApply(v, true));
 }
 
 TEST(DebayerAdvisor, TheStrideCapsTheQuadsVisited)
