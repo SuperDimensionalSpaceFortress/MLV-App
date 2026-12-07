@@ -1495,13 +1495,14 @@ function Invoke-VenueArtifactHashChild {
         if ($null -ne $rolledTo -and $rolledTo -le $Ts) { return }
         $rolledTo = $Ts
         $typed.Clear(); $lastFile = $first; $lastBytes = [int64]0
-        # r17b (adversary-0d01f992.json A1, A7): a line read through the pump carries the tick it was RECEIVED ([3]) and the instant of the interval it closed ([4]), and
-        # the cut is at the first line RECEIVED past that instant, whatever its stamp. A1: a line received in time is kept even when the child's own 'HALT late' (its
-        # post-write stamp, taken after a pause) says otherwise. A7: a line received late is dropped even when its stamp equals the interval's start. Without the pump
-        # ([3] is $null), the first line stamped after $Ts, as before r17b.
+        # r17b (adversary-0d01f992.json A1, A7): a line read through the pump carries the tick it was RECEIVED ([3]) and the instant of the interval it closed ([4]).
+        # Among the lines stamped at or after $Ts (the rolled-back interval's start), the cut is at the first one RECEIVED past that instant. A1: a line received in
+        # time is kept even when the child's own 'HALT late' (its post-write stamp, taken after a pause) says otherwise. A7: a line received late is dropped even when
+        # its stamp equals the interval's start. adversary-e5edd523.json A3: a line stamped BEFORE $Ts belongs to an earlier interval and is never cut here, even when
+        # it was received late (the child's later lines confirmed it). Without the pump ([3] is $null), the first line stamped after $Ts, as before r17b.
         if ($Ts -eq $launchTs -and $readyRcvLate) { return }
         foreach ($h in $hist) {
-            if ($null -ne $h[3]) { if ([long]$h[3] -gt [long]$h[4]) { break } }
+            if ($null -ne $h[3]) { if ([long]$h[0] -ge $Ts -and [long]$h[3] -gt [long]$h[4]) { break } }
             elseif ([long]$h[0] -gt $Ts) { break }
             $hn = [long]0
             if ($h[1] -ceq 'FILE') { $lastFile = $h[2]; $lastBytes = [int64]0 }

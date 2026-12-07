@@ -1544,6 +1544,22 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertEqual(self.r16_judge(rows, want), [], rows)
         self.assert_every_row_pumped(len(cases))
 
+    # adversary-e5edd523.json A3's row, scaled (stall 1.5 s): every line stamped in time (ZIP FILE 2.0 s, MISSING 2.01, exe FILE 2.2 and lookup 2.21, DLL FILE 2.5 and
+    # lookup 2.51), all but READY/FILE RECEIVED together at {b} s; the DLL open, stamped 2.52, delivered at 4.2 s (past the lookup's interval end at 4.01 s), its HALT at 4.3
+    R17B_EARLIER_LATE = ('$t0 = At 2.0; Till $t0; Burst @("$t0 READY", "$t0 FILE packageZip z.zip"); Till (At {b}); '
+                         'Burst @("$(At 2.01) LINE MISSING:packageZip:z.zip", "$(At 2.2) FILE exe e.exe", "$(At 2.21) STEP lookup", "$(At 2.5) FILE dll d.dll", "$(At 2.51) STEP lookup"); '
+                         "Till (At 4.2); Say STEP open (At 2.52); Till (At 4.3); Say HALT ('late ' + (At 2.51) + ' ' + (At 4.2)); [Threading.Thread]::Sleep(20000)")
+
+    def test_r17b_e5edd523_a3_timing_sweep_a_later_rollback_keeps_an_earlier_confirmed_line(self) -> None:
+        # TIMING_SWEEP (adversary-e5edd523.json A3, read through the pump): the burst received at B = 2.6 s (every line in time), 3.6 or 3.9 s (the MISSING received
+        # past its interval's end at 3.5 s, then CONFIRMED by the exe and DLL lines after it) against the waiter's resume W = 4.4, 5.5 s. The HALT names the DLL lookup's
+        # interval, so only the lines stamped at or after it are judged by their receipt: the DLL stall WITH the MISSING at every point. RED on e5edd523 at B 3.6/3.9:
+        # the rollback cut at the first line received late anywhere, the MISSING, so it named the ZIP with no typed line.
+        cases = [("earlier", self.R17B_EARLIER_LATE.format(b=b), 1.5, w, b) for w in (4400, 5500) for b in ("2.6", "3.6", "3.9")]
+        rows = self.r16_sweep(cases, pump=True)
+        self.assertEqual(self.r16_judge(rows, {"earlier": "STALLED=True ON=[dll d.dll] PARTIAL=[MISSING:packageZip:z.zip]"}), [], rows)
+        self.assert_every_row_pumped(len(cases))
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()
