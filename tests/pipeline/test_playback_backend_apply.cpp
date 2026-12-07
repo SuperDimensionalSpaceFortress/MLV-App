@@ -1401,25 +1401,35 @@ TEST(PlaybackBackendApply, APresetStartWhoseObservationFailedRunsNoCudaReconUnde
     playback_backend::resetProbeLatchForTesting();
     CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
     // r23: the install check reads the DLL (installed=1), so the failed observation is not "not installed" (whose absence pin
-    // already held); without this seam the host's empty application directory answered 0 and the row tested the other pin
-    playback_backend::setInstalledCheckForTesting(installedCheckThatReadsTheDll);
+    // already held); without this seam the host's empty application directory answered 0 and the row tested the other pin.
+    // Restored by a guard: an assertion that returns early must not leave it set for the rows after this one.
+    struct InstalledCheckReadsTheDll
     {
+        InstalledCheckReadsTheDll() { playback_backend::setInstalledCheckForTesting(installedCheckThatReadsTheDll); }
+        ~InstalledCheckReadsTheDll() { playback_backend::setInstalledCheckForTesting(nullptr); }
+    } installedSeam;
+    {
+        // the pins are read inside this scope: CudaDllScope's reset (llrpResetGpuExportBackendForTesting) clears them
         CudaDllScope dll(false);   // the observation fails: the create finds no device
         playback_backend::applyAtStartup(false, false);
-    }
-    ASSERT_TRUE(labelNow().startsWith(QStringLiteral("CPU recon (profiling preset: ")));
-    ASSERT_EQ(1, playback_backend::sessionProbe().installed);
-    ASSERT_EQ(0, llrpGpuPlaybackReconDefaultAbsencePinned());
-    ASSERT_EQ(1, llrpGpuPlaybackReconPinnedOff());
-    {
-        CudaDllScope dll(true);   // resources recover before the first clip
+        ASSERT_TRUE(labelNow().startsWith(QStringLiteral("CPU recon (profiling preset: ")));
+        ASSERT_EQ(1, playback_backend::sessionProbe().installed);
+        ASSERT_EQ(0, llrpGpuPlaybackReconDefaultAbsencePinned());
+        ASSERT_EQ(1, llrpGpuPlaybackReconPinnedOff());
+        ASSERT_EQ(std::string("[cuda]"), createdNames());   // the startup probe's own create, which found no device
+        g_createdNames.clear();
+        g_cudaDevicePresent = true;   // resources recover before the first clip
         ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(nullptr));   // the playback route's preload creates nothing
         ASSERT_EQ(std::string(), createdNames());
-        playback_backend::profilingPresetChanged(true);   // accepted again: observed usable, the pin lifts
+        ASSERT_TRUE(labelNow().startsWith(QStringLiteral("CPU recon (profiling preset: ")));
+    }
+    {
+        CudaDllScope dll(true);
+        playback_backend::profilingPresetChanged(true);   // accepted again: observed usable, the label says CUDA, no pin
         ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow());
         ASSERT_EQ(0, llrpGpuPlaybackReconPinnedOff());
+        ASSERT_EQ(1, llrpGpuPlaybackReconPreloadBackend(nullptr));
     }
-    playback_backend::setInstalledCheckForTesting(nullptr);
     CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
     playback_backend::profilingPresetChanged(false);
 }
