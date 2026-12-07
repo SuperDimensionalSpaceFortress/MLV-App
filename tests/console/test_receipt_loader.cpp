@@ -11,6 +11,11 @@
 #include <QTextStream>
 #include <QTemporaryDir>
 #include <QString>
+#include <QXmlStreamReader>
+#include <QXmlStreamWriter>
+
+#include <cstdio>
+#include <string>
 
 static QString repo_receipt_path(const QString & name)
 {
@@ -716,6 +721,324 @@ TEST(ReceiptLoader, TheLastDirectFlagWinsInEveryLayout)
         "<receipt version=\"4\"><lookAssistEnabled>1</lookAssistEnabled><lookAssistEnabled>0</lookAssistEnabled></receipt>"),
         &off));
     ASSERT_FALSE(off.lookAssistEnabled());
+}
+
+// RECEIPT-XML-ADJACENT-ELEMENTS-1 (PR 1008 adversary f89f0590 A14; PR 970 r22 sol finding 2): a receipt written with no
+// whitespace between elements loads exactly as the same document indented. Each handler ends with readNext() after
+// readElementText(); in compact XML that lands on the next sibling's start element, and the walk used to step past it.
+// The oracle for every row: the same document re-serialised with indentation (QXmlStreamWriter auto-formatting).
+template <typename T>
+static void addReceiptField(QString & s, const char * name, T value)
+{
+    s += QString::fromLatin1(name) + QLatin1Char('=') + QString::number(static_cast<double>(value), 'g', 17)
+       + QLatin1Char(';');
+}
+static void addReceiptField(QString & s, const char * name, const QString & value)
+{
+    s += QString::fromLatin1(name) + QStringLiteral("=\"") + value + QStringLiteral("\";");
+}
+#define RECEIPT_FIELD(getter) addReceiptField(s, #getter, r.getter())
+
+// Every field the batch reader's handlers set (each receipt->setX in ReceiptLoader::parseXmlElements has its getter here).
+static QString full_receipt_summary(ReceiptSettings & r)
+{
+    QString s;
+    RECEIPT_FIELD(camMatrixUsed); RECEIPT_FIELD(dualIsoForced); RECEIPT_FIELD(dualIsoAutoCorrected);
+    RECEIPT_FIELD(dualIsoPattern); RECEIPT_FIELD(dualIsoEvCorrection); RECEIPT_FIELD(dualIsoBlackDelta);
+    RECEIPT_FIELD(exposure); RECEIPT_FIELD(contrast); RECEIPT_FIELD(pivot); RECEIPT_FIELD(temperature);
+    RECEIPT_FIELD(tint); RECEIPT_FIELD(clarity); RECEIPT_FIELD(vibrance); RECEIPT_FIELD(saturation); RECEIPT_FIELD(ls);
+    RECEIPT_FIELD(lr); RECEIPT_FIELD(ds); RECEIPT_FIELD(dr); RECEIPT_FIELD(lightening); RECEIPT_FIELD(shadows);
+    RECEIPT_FIELD(highlights); RECEIPT_FIELD(gradationCurve); RECEIPT_FIELD(hueVsHue); RECEIPT_FIELD(hueVsSaturation);
+    RECEIPT_FIELD(hueVsLuminance); RECEIPT_FIELD(lumaVsSaturation); RECEIPT_FIELD(isGradientEnabled);
+    RECEIPT_FIELD(gradientExposure); RECEIPT_FIELD(gradientContrast); RECEIPT_FIELD(gradientStartX);
+    RECEIPT_FIELD(gradientStartY); RECEIPT_FIELD(gradientLength); RECEIPT_FIELD(gradientAngle); RECEIPT_FIELD(sharpen);
+    RECEIPT_FIELD(shMasking); RECEIPT_FIELD(chromaBlur); RECEIPT_FIELD(isHighlightReconstruction);
+    RECEIPT_FIELD(isChromaSeparation); RECEIPT_FIELD(profile); RECEIPT_FIELD(gamut);
+    RECEIPT_FIELD(allowCreativeAdjustments); RECEIPT_FIELD(gamma); RECEIPT_FIELD(tonemap); RECEIPT_FIELD(transferFunction);
+    RECEIPT_FIELD(exrMode); RECEIPT_FIELD(agx); RECEIPT_FIELD(denoiserWindow); RECEIPT_FIELD(denoiserStrength);
+    RECEIPT_FIELD(rbfDenoiserLuma); RECEIPT_FIELD(rbfDenoiserChroma); RECEIPT_FIELD(rbfDenoiserRange);
+    RECEIPT_FIELD(grainStrength); RECEIPT_FIELD(grainLumaWeight); RECEIPT_FIELD(rawFixesEnabled);
+    RECEIPT_FIELD(verticalStripes); RECEIPT_FIELD(focusPixels); RECEIPT_FIELD(fpiMethod); RECEIPT_FIELD(badPixels);
+    RECEIPT_FIELD(bpsMethod); RECEIPT_FIELD(bpiMethod); RECEIPT_FIELD(chromaSmooth); RECEIPT_FIELD(patternNoise);
+    RECEIPT_FIELD(deflickerTarget); RECEIPT_FIELD(dualIso); RECEIPT_FIELD(dualIsoInterpolation);
+    RECEIPT_FIELD(dualIsoAliasMap); RECEIPT_FIELD(dualIsoFrBlending); RECEIPT_FIELD(dualIsoWhite);
+    RECEIPT_FIELD(dualIsoBlack); RECEIPT_FIELD(darkFrameFileName); RECEIPT_FIELD(darkFrameEnabled);
+    RECEIPT_FIELD(rawBlack); RECEIPT_FIELD(rawWhite); RECEIPT_FIELD(lookAssistEnabled); RECEIPT_FIELD(lookAssistFlavor);
+    RECEIPT_FIELD(lookAssistBaselineValid); RECEIPT_FIELD(lookAssistBaselineExposure);
+    RECEIPT_FIELD(lookAssistBaselineContrast); RECEIPT_FIELD(lookAssistBaselinePivot);
+    RECEIPT_FIELD(lookAssistBaselineTemperature); RECEIPT_FIELD(lookAssistBaselineTint);
+    RECEIPT_FIELD(lookAssistBaselineVibrance); RECEIPT_FIELD(lookAssistBaselineShadows);
+    RECEIPT_FIELD(lookAssistBaselineHighlights); RECEIPT_FIELD(lookAssistBaselineRawBlack);
+    RECEIPT_FIELD(lookAssistBaselineRawWhite); RECEIPT_FIELD(lookAssistBaselineStretchX);
+    RECEIPT_FIELD(lookAssistBaselineStretchY); RECEIPT_FIELD(lookAssistBaselineGradationCurve); RECEIPT_FIELD(tone);
+    RECEIPT_FIELD(toningStrength); RECEIPT_FIELD(lutEnabled); RECEIPT_FIELD(lutName); RECEIPT_FIELD(lutStrength);
+    RECEIPT_FIELD(filterEnabled); RECEIPT_FIELD(filterIndex); RECEIPT_FIELD(filterStrength);
+    RECEIPT_FIELD(vignetteStrength); RECEIPT_FIELD(vignetteRadius); RECEIPT_FIELD(vignetteShape); RECEIPT_FIELD(caRed);
+    RECEIPT_FIELD(caBlue); RECEIPT_FIELD(caDesaturate); RECEIPT_FIELD(caRadius); RECEIPT_FIELD(stretchFactorX);
+    RECEIPT_FIELD(stretchFactorY); RECEIPT_FIELD(upsideDown); RECEIPT_FIELD(vidStabEnabled);
+    RECEIPT_FIELD(vidStabStepsize); RECEIPT_FIELD(vidStabShakiness); RECEIPT_FIELD(vidStabAccuracy);
+    RECEIPT_FIELD(vidStabZoom); RECEIPT_FIELD(vidStabSmoothing); RECEIPT_FIELD(vidStabTripod); RECEIPT_FIELD(cutIn);
+    RECEIPT_FIELD(cutOut); RECEIPT_FIELD(debayer);
+    return s;
+}
+#undef RECEIPT_FIELD
+
+// Re-serialise a document token for token, dropping whitespace-only text: indent=false is the compact form, indent=true
+// the indented one.
+static QByteArray reformatReceipt(const QByteArray & text, bool indent)
+{
+    QByteArray out;
+    QXmlStreamReader reader(text);
+    QXmlStreamWriter writer(&out);
+    writer.setAutoFormatting(indent);
+    while (!reader.atEnd())
+    {
+        reader.readNext();
+        if (reader.hasError()) break;
+        if (reader.isCharacters() && reader.isWhitespace()) continue;
+        writer.writeCurrentToken(reader);
+    }
+    return out;
+}
+
+// The load's whole observable outcome: success, the error class with the path removed, and every field.
+static QString receiptLoadOutcome(const QByteArray & text)
+{
+    QTemporaryDir tempDir;
+    if (!tempDir.isValid()) return QStringLiteral("no temp dir");
+    const QString receiptPath = tempDir.filePath(QStringLiteral("layout.marxml"));
+    QFile file(receiptPath);
+    if (!file.open(QIODevice::WriteOnly)) return QStringLiteral("no temp file");
+    file.write(text);
+    file.close();
+    ReceiptSettings receipt;
+    QString error_message;
+    const bool loaded = ReceiptLoader::loadFromFile(receiptPath, &receipt, &error_message);
+    error_message.replace(receiptPath, QStringLiteral("<path>"));
+    return QStringLiteral("loaded=%1;error=%2;").arg(loaded).arg(error_message) + full_receipt_summary(receipt);
+}
+
+// True when the compact and indented forms of text load the same (the class oracle of this card).
+static bool compactLoadsAsIndented(const QByteArray & text)
+{
+    const QString compact = receiptLoadOutcome(reformatReceipt(text, false));
+    const QString indented = receiptLoadOutcome(reformatReceipt(text, true));
+    if (compact != indented)
+    {
+        printf("    compact : %s\n    indented: %s\n", qPrintable(compact), qPrintable(indented));
+        return false;
+    }
+    return true;
+}
+
+TEST(ReceiptLoader, ACompactReceiptReadsEveryAdjacentElement)
+{
+    ReceiptSettings scalar;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+        "<receipt version=\"4\"><exposure>34</exposure><contrast>12</contrast></receipt>"), &scalar));
+    ASSERT_EQ(34, scalar.exposure());
+    ASSERT_EQ(12, scalar.contrast());
+
+    // The sol r22 literal: the LUT path after a preceding element was never set.
+    ReceiptSettings lut;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+        "<receipt><exposure>0</exposure><lutName>look.cube</lutName></receipt>"), &lut));
+    ASSERT_EQ(std::string("look.cube"), lut.lutName().toStdString());
+
+    ReceiptSettings dark;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+        "<receipt version=\"4\"><exposure>0</exposure><darkFrameFileName>darkframe_fixture</darkFrameFileName></receipt>"),
+        &dark));
+    ASSERT_EQ(std::string("darkframe_fixture"), dark.darkFrameFileName().toStdString());
+
+    // A14: RAW levels after a preceding element, v4 as written and v3 scaled.
+    ReceiptSettings raw4;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+        "<receipt version=\"4\"><rawBlack>20470</rawBlack><rawWhite>2840</rawWhite></receipt>"), &raw4));
+    ASSERT_EQ(20470, raw4.rawBlack());
+    ASSERT_EQ(2840, raw4.rawWhite());
+    ReceiptSettings raw3;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+        "<receipt version=\"3\"><rawWhite>2840</rawWhite><rawBlack>2047</rawBlack></receipt>"), &raw3));
+    ASSERT_EQ(2840, raw3.rawWhite());
+    ASSERT_EQ(20470, raw3.rawBlack());
+
+    // Version-scaled colour: v1 saturation 60 reads as 60 * 2 - 100.
+    ReceiptSettings colour;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+        "<receipt version=\"1\"><exposure>0</exposure><saturation>60</saturation></receipt>"), &colour));
+    ASSERT_EQ(20, colour.saturation());
+
+    // A handler with several effects (v2 profile sets the profile and the gamut).
+    const QByteArray profileText = QByteArrayLiteral(
+        "<receipt version=\"2\"><exposure>0</exposure><profile>0</profile></receipt>");
+    ReceiptSettings profile;
+    ASSERT_TRUE(loadReceiptText(profileText, &profile));
+    ASSERT_EQ(1, (int)profile.profile());
+    ASSERT_TRUE(compactLoadsAsIndented(profileText));
+
+    ReceiptSettings stretch;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+        "<receipt version=\"4\"><exposure>0</exposure><stretchFactorY>0.5</stretchFactorY></receipt>"), &stretch));
+    ASSERT_NEAR(0.5, stretch.stretchFactorY(), 0.0001);
+
+    // The catch-all handler, then known elements.
+    ReceiptSettings unknown;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+        "<receipt version=\"4\"><unknownFutureTag>7</unknownFutureTag><cutIn>3</cutIn><cutOut>9</cutOut></receipt>"),
+        &unknown));
+    ASSERT_EQ(3u, unknown.cutIn());
+    ASSERT_EQ(9u, unknown.cutOut());
+
+    // A self-closing neighbour: base's toInt("") is off, and the element after it is read.
+    ReceiptSettings selfClosing;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+        "<receipt version=\"4\"><lookAssistEnabled/><cutIn>2</cutIn></receipt>"), &selfClosing));
+    ASSERT_EQ(2u, selfClosing.cutIn());
+    ASSERT_FALSE(selfClosing.lookAssistEnabled());
+
+    // The Look Assist flag after a sibling reads with base's toInt rule, as indented.
+    ReceiptSettings flag;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+        "<receipt version=\"4\"><cutIn>1</cutIn><lookAssistEnabled>false</lookAssistEnabled></receipt>"), &flag));
+    ASSERT_EQ(1u, flag.cutIn());
+    ASSERT_FALSE(flag.lookAssistEnabled());
+}
+
+// FIX-ROUND-CLASS-SWEEP-1 item 4 (the class row): every receipt fixture in the repo, and a generated receipt naming
+// every element the batch reader handles, loads compact exactly as indented (success, error class, every field).
+TEST(ReceiptLoader, EveryReceiptLoadsCompactAsIndented)
+{
+    const QStringList dirs = {
+        QStringLiteral("receipts"), QStringLiteral("tests/fixtures/receipts"), QStringLiteral("tools/gates/receipts"),
+        QStringLiteral("tools/profiling/dual-venue/look-receipts"),
+    };
+    int fixtures = 0;
+    for (const QString & dir : dirs)
+    {
+        const QDir folder(repo_file_path(dir));
+        for (const QString & name : folder.entryList(QStringList() << QStringLiteral("*.marxml"), QDir::Files))
+        {
+            QFile file(folder.filePath(name));
+            ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+            const QByteArray text = file.readAll();
+            printf("    fixture %s/%s\n", qPrintable(dir), qPrintable(name));
+            ASSERT_TRUE(compactLoadsAsIndented(text));
+            ++fixtures;
+        }
+    }
+    ASSERT_TRUE(fixtures >= 10);
+
+    // Every element name the batch reader handles, read from its source, with a distinct small value each.
+    QFile loader(repo_file_path(QStringLiteral("src/batch/ReceiptLoader.cpp")));
+    ASSERT_TRUE(loader.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QString::fromUtf8(loader.readAll());
+    const QString marker = QStringLiteral("Rxml->name() == QString( \"");
+    QStringList names;
+    for (int at = source.indexOf(marker); at >= 0; at = source.indexOf(marker, at + 1))
+    {
+        const int begin = at + marker.size();
+        names << source.mid(begin, source.indexOf(QLatin1Char('"'), begin) - begin);
+    }
+    ASSERT_TRUE(names.size() >= 100);
+    for (const QByteArray & version : { QByteArrayLiteral("1"), QByteArrayLiteral("2"), QByteArrayLiteral("4") })
+    {
+        QByteArray generated = QByteArrayLiteral("<receipt version=\"") + version + QByteArrayLiteral("\">");
+        for (int i = 0; i < names.size(); ++i)
+        {
+            const QByteArray name = names[i].toLatin1();
+            generated += "<" + name + ">" + QByteArray::number(i % 5 + 1) + "</" + name + ">";
+        }
+        generated += QByteArrayLiteral("</receipt>");
+        ReceiptSettings receipt;
+        ASSERT_TRUE(loadReceiptText(generated, &receipt));
+        ASSERT_TRUE(compactLoadsAsIndented(generated));
+        // The last elements are read too (the compact walk used to stop at the second element's end).
+        ASSERT_EQ((unsigned int)(names.indexOf(QStringLiteral("cutIn")) % 5 + 1), (unsigned int)receipt.cutIn());
+        ASSERT_EQ((unsigned int)(names.indexOf(QStringLiteral("debayer")) % 5 + 1), (unsigned int)receipt.debayer());
+    }
+}
+
+// RECEIPT-XML-ADJACENT-ELEMENTS-1: the GUI walks are not linked here, so every element walk in the batch reader and in
+// MainWindow (readXmlElementsFromFile and the two openSession clip loops) is pinned to the one advance rule: a walk loop
+// (`while( ... && !<reader>isEndElement() ... )`) opens with `<advance>.step( <reader> );` and closes with
+// `<advance>.afterPass( <reader> );`, so no walk keeps a bare loop-top readNext().
+static int countOf(const QString & text, const QString & needle);
+
+static QString loopBodyAt(const QString & source, int whileAt)
+{
+    const int open = source.indexOf(QLatin1Char('{'), whileAt);
+    int depth = 0;
+    for (int i = open; i < source.size(); ++i)
+    {
+        if (source[i] == QLatin1Char('{')) ++depth;
+        else if (source[i] == QLatin1Char('}') && --depth == 0) return source.mid(open, i - open + 1);
+    }
+    return QString();
+}
+
+static int checkWalksUseTheAdvanceRule(const QString & source, const QString & reader)
+{
+    const QString header = QStringLiteral("isEndElement()");
+    int walks = 0;
+    for (int at = source.indexOf(header); at >= 0; at = source.indexOf(header, at + 1))
+    {
+        const int lineStart = source.lastIndexOf(QLatin1Char('\n'), at) + 1;
+        const QString line = source.mid(lineStart, source.indexOf(QLatin1Char('\n'), at) - lineStart);
+        if (!line.trimmed().startsWith(QStringLiteral("while(")) || !line.contains(QStringLiteral("!") + reader))
+            continue;
+        const QString body = loopBodyAt(source, lineStart);
+        const QStringList lines = body.split(QLatin1Char('\n'));
+        if (lines.size() < 3) return -1;
+        // The first statement of the body and the last one.
+        if (!lines[1].trimmed().endsWith(QStringLiteral(".step( ") + (reader.endsWith(QStringLiteral("->"))
+                ? reader.left(reader.size() - 2) : QStringLiteral("&") + reader.left(reader.size() - 1))
+                + QStringLiteral(" );")))
+        {
+            printf("    walk at %d opens with: %s\n", lineStart, qPrintable(lines[1]));
+            return -1;
+        }
+        if (!lines[lines.size() - 2].trimmed().contains(QStringLiteral(".afterPass( ")))
+        {
+            printf("    walk at %d closes with: %s\n", lineStart, qPrintable(lines[lines.size() - 2]));
+            return -1;
+        }
+        ++walks;
+    }
+    return walks;
+}
+
+TEST(ReceiptLoader, EveryElementWalkUsesTheOneAdvanceRule)
+{
+    QFile loader(repo_file_path(QStringLiteral("src/batch/ReceiptLoader.cpp")));
+    ASSERT_TRUE(loader.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString batch = QString::fromUtf8(loader.readAll());
+    ASSERT_EQ(1, checkWalksUseTheAdvanceRule(batch, QStringLiteral("Rxml->")));
+    ASSERT_EQ(1, countOf(batch, QStringLiteral("ReceiptXmlWalk::Advance advance;")));
+
+    QFile gui(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(gui.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString window = QString::fromUtf8(gui.readAll());
+    // readXmlElementsFromFile, then openSession's clip loop and its missing-file skip loop.
+    ASSERT_EQ(1, checkWalksUseTheAdvanceRule(window, QStringLiteral("Rxml->")));
+    ASSERT_EQ(2, checkWalksUseTheAdvanceRule(window, QStringLiteral("Rxml.")));
+    ASSERT_EQ(1, countOf(window, QStringLiteral("ReceiptXmlWalk::Advance advance;")));
+    ASSERT_EQ(1, countOf(window, QStringLiteral("ReceiptXmlWalk::Advance clipAdvance;")));
+    ASSERT_EQ(1, countOf(window, QStringLiteral("ReceiptXmlWalk::Advance skipAdvance;")));
+
+    // The two element readers share the walk skeleton (the handler chains may differ: the GUI has handlers the batch
+    // reader lacks, such as lookAssistBaselineChromaSmooth).
+    const QString skeleton = QStringLiteral(
+        "    ReceiptXmlWalk::Advance advance;\n"
+        "    while( !Rxml->atEnd() && !Rxml->isEndElement() )\n    {\n        advance.step( Rxml );\n\n"
+        "        if( Rxml->isStartElement() && Rxml->name() == QString( \"exposure\" ) )");
+    const QString tail = QStringLiteral(
+        "            Rxml->readElementText();\n            Rxml->readNext();\n        }\n"
+        "        advance.afterPass( Rxml );\n    }\n");
+    ASSERT_EQ(1, countOf(batch, skeleton));
+    ASSERT_EQ(1, countOf(window, skeleton));
+    ASSERT_EQ(1, countOf(batch, tail));
+    ASSERT_TRUE(countOf(window, tail) >= 1);
 }
 
 // The GUI's copy of the reader (MainWindow::readXmlElementsFromFile, not linked here) keeps the base walk and applies
