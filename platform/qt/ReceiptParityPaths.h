@@ -58,14 +58,17 @@ inline bool outputPathTaken( const QString &output )
 #endif
 }
 
-/* Creates `path` as a new file holding `bytes`. Fails, leaving whatever is there untouched, when anything already exists
- * at `path` (NewOnly: the create itself refuses an existing file, and does not follow a link). A short write removes
- * only the file this call created. */
+/* Creates `path` as a new file holding `bytes`. Fails, leaving whatever is there untouched, when `path` is taken
+ * (outputPathTaken: so every spelling the caller's check refuses is refused here too; Qt opens an absolute Windows path
+ * with the \\?\ prefix, which would otherwise create "clip.bin." as a file of its own beside clip.bin) or when anything
+ * appears at `path` before the create (NewOnly: the create itself refuses an existing file, and does not follow a link).
+ * A short write removes only the file this call created. */
 inline bool writeNewReport( const QString &path, const QByteArray &bytes, QString *error )
 {
-    if( namesAStream( path ) )
+    if( path.isEmpty() || outputPathTaken( path ) )
     {
-        if( error ) *error = QStringLiteral( "the path names a stream of another file" );
+        if( error ) *error = path.isEmpty() ? QStringLiteral( "no report path" )
+                                            : QStringLiteral( "the path already exists or names a stream of another file" );
         return false;
     }
     QFile out( path );
