@@ -11,6 +11,7 @@
 #include <QStringList>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <exception>
 #include <cmath>
@@ -783,9 +784,14 @@ QString linearisationDigest( mlvObject_t *mlvObject )
 
 }
 
+static std::atomic<int> g_clipKeyCount{ 0 };
+int clipKeyCountForTesting() { return g_clipKeyCount.load(); }
+void resetClipKeyCountForTesting() { g_clipKeyCount.store( 0 ); }
+
 QString clipKey( mlvObject_t *mlvObject )
 {
     if( !mlvObject ) return QString();
+    ++g_clipKeyCount;
     /* r1 pass 2 A1 (a054d98f): the identity is the recording's MLVI file GUID (not the file name, which another clip or
      * a replaced file can share), plus frames and size; formatted in ONE pass, so no field can inject a %n. */
     /* r2 pass 3 A3 (f89f0590): plus the file's size and modification time, so an edited replacement that keeps the GUID,

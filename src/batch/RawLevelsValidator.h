@@ -148,6 +148,10 @@ bool clipIsValidatable( mlvObject_t *mlvObject );
 /* The clip identity a reusable stamp must match: "<file name>|<frames>|<w>x<h>" (adversary A7: a receipt carried to
  * another clip with the same header is re-measured; a Fast Open view with fewer frames is too). */
 QString clipKey( mlvObject_t *mlvObject );
+/* r17 (adversary 25011b28 A11): how many clip keys were computed since the last reset (each one reads the sampled payload
+ * extents of a clip on disk); tests prove the validation opt-out reads none. */
+int clipKeyCountForTesting();
+void resetClipKeyCountForTesting();
 /* True when the verdict covers the clip's sampled frames (no read failure, no budget abstain, >= 2 frames): only then is
  * the stamp reusable (adversary A4 / A8). */
 bool verdictIsComplete( const Verdict &verdict, uint32_t frameCount );

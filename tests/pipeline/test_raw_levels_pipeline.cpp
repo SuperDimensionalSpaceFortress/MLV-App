@@ -514,6 +514,49 @@ TEST(RawLevelsPipeline, R6P7A2_ACappedPairStaysInsideTheNativeRange)
     ASSERT_EQ( 1022, static_cast<int>( getMlvBlackLevel( video ) ) );
 }
 
+// r17 (adversary 25011b28 A12): with Raw Fix OFF the GUI's level handlers send the clip's ORIGINAL pair straight to
+// setMlvWhiteLevel / setMlvBlackLevel (MainWindow's Raw Fix off branch), with no slider range in between. On a 12-bit clip
+// with header 512 / 5000 (white above the native 4095) and a receipt 5120 / 4000 with rawFixesEnabled 0, batch selected the
+// original 5000 and then clamped it to 4095. Sibling: an original black above the native range was clamped the same way.
+TEST(RawLevelsPipeline, R17A12_RawFixOffAppliesTheOriginalPairUnclamped)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    mlvObject_t *video = fixture.video();
+    rewriteHeader( video, 512, 5000, false );
+    video->RAWI.raw_info.bits_per_pixel = 12;
+    ASSERT_EQ( 12, getMlvBitdepth( video ) );
+    ReceiptSettings receipt;
+    receipt.setLookAssistEnabled( false );
+    receipt.setRawFixesEnabled( false );
+    receipt.setRawBlack( 5120 );
+    receipt.setRawWhite( 4000 );
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), &policy );
+    std::printf( "[raw-levels] R17A12 in effect=%d/%d receipt=%d/%d\n", static_cast<int>( getMlvBlackLevel( video ) ),
+                 static_cast<int>( getMlvWhiteLevel( video ) ), receipt.rawBlack(), receipt.rawWhite() );
+    ASSERT_EQ( 5000, static_cast<int>( getMlvWhiteLevel( video ) ) );
+    ASSERT_EQ( 512, static_cast<int>( getMlvBlackLevel( video ) ) );
+
+    // sibling: an original black above the native range (12-bit header 4500 / 5000)
+    MlvPipelineFixture second;
+    ASSERT_TRUE( second.openTinyDualIso( &error ) );
+    mlvObject_t *v2 = second.video();
+    rewriteHeader( v2, 4500, 5000, false );
+    v2->RAWI.raw_info.bits_per_pixel = 12;
+    ReceiptSettings r2;
+    r2.setLookAssistEnabled( false );
+    r2.setRawFixesEnabled( false );
+    r2.setRawBlack( 5120 );
+    r2.setRawWhite( 4000 );
+    ReceiptApplier::applyToMlv( &r2, v2, second.processing(), &policy );
+    std::printf( "[raw-levels] R17A12 sibling in effect=%d/%d\n", static_cast<int>( getMlvBlackLevel( v2 ) ),
+                 static_cast<int>( getMlvWhiteLevel( v2 ) ) );
+    ASSERT_EQ( 4500, static_cast<int>( getMlvBlackLevel( v2 ) ) );
+    ASSERT_EQ( 5000, static_cast<int>( getMlvWhiteLevel( v2 ) ) );
+}
+
 namespace
 {
 

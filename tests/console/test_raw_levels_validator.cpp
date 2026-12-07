@@ -2401,3 +2401,181 @@ TEST(RawLevelsValidator, R16A6_ARecordStandsOnlyWhenThePropertiesFileHeldStill)
     ASSERT_FALSE( batch_resume::propertiesDigestStood( "ab12", std::string() ) );   // removed during the export
     ASSERT_FALSE( batch_resume::propertiesDigestStood( "unreadable", "unreadable" ) ); // never known
 }
+
+// ---- r17: adversary pass 25011b28 (r16) A1-A13, one RED row per finding this round fixes, fed its own input -----------
+
+// r17 A1: the DNG writer re-reads the properties file for EVERY frame (dng.c), so no digest taken around the export can
+// prove which levels each frame got: 6000 for frame 0, 5000 for frame 1, 6000 restored before the endpoint digest, gave equal
+// digests and a record that credited both mixed files (and a stop before the endpoint compare kept the record too). A record
+// may vouch for a folder only when no properties file was present when it was published; with one present, no record is
+// published and a --resume rewrites the range.
+TEST(RawLevelsValidator, R17A1_NoRecordVouchesWhileAPropertiesFileIsPresent)
+{
+    const std::string present = "9f2c";   // a digest of the bytes "BlackLevel: 2048\nWhiteLevel: 6000\n"
+    std::printf( "[R17A1] mayVouch(absent)=%d mayVouch(present)=%d mayVouch(unreadable)=%d\n",
+                 batch_resume::levelsRecordMayVouch( std::string() ) ? 1 : 0,
+                 batch_resume::levelsRecordMayVouch( present ) ? 1 : 0,
+                 batch_resume::levelsRecordMayVouch( "unreadable" ) ? 1 : 0 );
+    ASSERT_TRUE( batch_resume::levelsRecordMayVouch( std::string() ) );
+    ASSERT_FALSE( batch_resume::levelsRecordMayVouch( present ) );
+    ASSERT_FALSE( batch_resume::levelsRecordMayVouch( "unreadable" ) );
+}
+
+// r17 A2: a withdrawal is only claimed when the record is really gone. On Windows a reader holding <clip>.rawlevels open
+// without FILE_SHARE_DELETE made QFile::remove fail; the return was ignored, the error said "withdrawn", and the surviving
+// record credited the mixed files once the properties were restored. When the record stays, the first frame of the range
+// is removed instead (a later --resume then restarts at cut-in and rewrites every frame); when that fails too, the
+// withdrawal is held and said so.
+TEST(RawLevelsValidator, R17A2_AWithdrawalIsClaimedOnlyWhenTheRecordIsGone)
+{
+    const batch_resume::RecordWithdrawal held = batch_resume::levelsRecordWithdrawal( false, false );
+    std::printf( "[R17A2] record held, first frame held: outcome=%d (0 withdrawn, 1 first frame removed, 2 held)\n",
+                 static_cast<int>( held ) );
+    ASSERT_TRUE( batch_resume::levelsRecordWithdrawal( true, false ) == batch_resume::RecordWithdrawal::Withdrawn );
+    ASSERT_TRUE( batch_resume::levelsRecordWithdrawal( true, true ) == batch_resume::RecordWithdrawal::Withdrawn );
+    ASSERT_TRUE( batch_resume::levelsRecordWithdrawal( false, true ) == batch_resume::RecordWithdrawal::FirstFrameRemoved );
+    ASSERT_TRUE( held == batch_resume::RecordWithdrawal::Held );
+}
+
+// r17 A3: the record names whether headless Look Assist applied. With --no-raw-levels-validate, Raw Fix on and a properties
+// file 2047/5000, the Look Assist off export wrote white 5000, while an on export writes llrawproc's 6000 over the property;
+// both resolved the same pair, source, Raw Fix, Dual ISO, codec and properties digest, so the on resume credited the 5000
+// files (or kept a 5000 prefix under a 6000 tail).
+TEST(RawLevelsValidator, R17A3_TheRecordNamesWhetherLookAssistApplied)
+{
+    const std::string off = batch_resume::rawLevelsRecord( 2047, 6000, rawlevels::SourceValidationOff, true, 0, 5, "ab12", false );
+    const std::string on = batch_resume::rawLevelsRecord( 2047, 6000, rawlevels::SourceValidationOff, true, 0, 5, "ab12", true );
+    std::printf( "[R17A3] off=\"%s\" on=\"%s\"\n", off.c_str(), on.c_str() );
+    ASSERT_TRUE( off != on );
+    ASSERT_TRUE( off == batch_resume::rawLevelsRecord( 2047, 6000, rawlevels::SourceValidationOff, true, 0, 5, "ab12", false ) );
+    ASSERT_EQ( 1u, batch_resume::resumeCutInForLevels( 2, 1, off, on ) );   // the prefix written with it off is not credited
+    ASSERT_EQ( 2u, batch_resume::resumeCutInForLevels( 2, 1, on, on ) );
+    // an r16 record (no Look Assist field) never matches
+    ASSERT_TRUE( on != batch_resume::rawLevelsRecord( 2047, 6000, rawlevels::SourceValidationOff, true, 0, 5, "ab12" ) );
+    ASSERT_TRUE( off != batch_resume::rawLevelsRecord( 2047, 6000, rawlevels::SourceValidationOff, true, 0, 5, "ab12" ) );
+}
+
+// r17 A6: the lock leaf fits the 255-byte leaf limit whenever the clip's own files do. A stem of 242 'a' has a 246-byte
+// source leaf, a 253-byte DNG leaf and a 252-byte record leaf, but the lock leaf was 257 bytes and the clip failed. A long
+// leaf is shortened to a prefix plus a digest of the whole leaf, so every path to one folder still takes one lock, two
+// different long leaves take different locks, and a multi-byte UTF-8 character is never cut.
+TEST(RawLevelsValidator, R17A6_TheLockLeafFitsTheLeafLimit)
+{
+    const std::string stem( 242, 'a' );
+    const std::string leaf = batch_resume::clipFolderLockLeaf( stem );
+    std::printf( "[R17A6] stem=%zu lock leaf=%zu bytes\n", stem.size(), leaf.size() );
+    ASSERT_TRUE( leaf.size() <= 255 );
+    ASSERT_TRUE( leaf.size() >= 15 && leaf.compare( leaf.size() - 15, 15, ".rawlevels.lock" ) == 0 );
+    ASSERT_TRUE( leaf == batch_resume::clipFolderLockLeaf( stem ) );                         // deterministic
+    ASSERT_TRUE( leaf != batch_resume::clipFolderLockLeaf( std::string( 241, 'a' ) + "b" ) ); // another folder, another lock
+    ASSERT_TRUE( batch_resume::clipFolderLockLeaf( "levels" ) == "levels.rawlevels.lock" );   // a short leaf is unchanged
+    // every length from 1 to 400 bytes, ASCII and a 3-byte character (U+20AC): within 255, no cut character
+    for( size_t n = 1; n <= 400; ++n )
+    {
+        std::string euro;
+        while( euro.size() + 3 <= n ) euro += "\xE2\x82\xAC";
+        for( const std::string &s : { std::string( n, 'q' ), euro } )
+        {
+            if( s.empty() ) continue;
+            const std::string l = batch_resume::clipFolderLockLeaf( s );
+            ASSERT_TRUE( l.size() <= 255 );
+            if( s.size() + 15 <= 255 ) ASSERT_TRUE( l == s + ".rawlevels.lock" );
+            size_t i = 0;
+            while( i < l.size() )
+            {
+                const unsigned char c = static_cast<unsigned char>( l[i] );
+                const size_t len = c < 0x80 ? 1 : ( c >> 5 ) == 0x6 ? 2 : ( c >> 4 ) == 0xE ? 3 : ( c >> 3 ) == 0x1E ? 4 : 0;
+                ASSERT_TRUE( len > 0 && i + len <= l.size() );
+                for( size_t k = 1; k < len; ++k ) ASSERT_TRUE( ( static_cast<unsigned char>( l[i + k] ) & 0xC0 ) == 0x80 );
+                i += len;
+            }
+        }
+    }
+}
+
+// r17 A10: a receipt's RAW levels elements are the receipt's own, never an extension namespace's. With
+// xmlns:x="urn:extension", <rawLevelsSource>3</rawLevelsSource> (a header pin) followed by <x:rawLevelsSource>2
+// </x:rawLevelsSource> read as source User, and the resolver kept a pasted white 5000 instead of the header. Sibling: the
+// pair reader (rawBlack / rawWhite) matched the local name too.
+TEST(RawLevelsValidator, R17A10_ANamespacedElementIsNotAReceiptElement)
+{
+    const QByteArray xml = "<receipt xmlns:x=\"urn:extension\" xmlns:y=\"urn:other\">\n<rawLevelsSource>3</rawLevelsSource>\n"
+                           "<x:rawLevelsSource>2</x:rawLevelsSource>\n<y:rawLevelsHeaderWhite>9</y:rawLevelsHeaderWhite>\n"
+                           "<rawLevelsHeaderWhite xmlns=\"urn:default\">7</rawLevelsHeaderWhite>\n</receipt>";
+    QXmlStreamReader reader( xml );
+    ReceiptSettings r;
+    while( !reader.atEnd() )
+    {
+        reader.readNext();
+        rawlevels::readReceiptXmlElement( &reader, &r );
+    }
+    std::printf( "[R17A10] source=%d headerWhite=%d\n", r.rawLevelsSource(), r.rawLevelsHeaderWhite() );
+    ASSERT_EQ( rawlevels::SourceHeaderPinned, r.rawLevelsSource() );
+    ASSERT_EQ( -1, r.rawLevelsHeaderWhite() );
+    // sibling, through the receipt loader: a namespaced rawWhite / rawBlack leaves the receipt's own pair
+    QFile base( repo_file_path( QStringLiteral( "receipts/FastProxy.marxml" ) ) );
+    ASSERT_TRUE( base.open( QIODevice::ReadOnly ) );
+    QByteArray receipt = base.readAll();
+    receipt.replace( "<receipt version=\"4\"", "<receipt xmlns:x=\"urn:extension\" version=\"4\"" );
+    receipt.replace( "</receipt>", "<x:rawWhite>5000</x:rawWhite>\n<x:rawBlack>30000</x:rawBlack>\n</receipt>" );
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString path = dir.filePath( QStringLiteral( "ns.marxml" ) );
+    {
+        QFile f( path );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( receipt );
+    }
+    ReceiptSettings loaded;
+    QString error;
+    ASSERT_TRUE( ReceiptLoader::loadFromFile( path, &loaded, &error ) );
+    std::printf( "[R17A10] loader pair=%d/%d\n", loaded.rawBlack(), loaded.rawWhite() );
+    ASSERT_EQ( 20470, loaded.rawBlack() );
+    ASSERT_EQ( 2840, loaded.rawWhite() );
+}
+
+// r17 A11: --no-raw-levels-validate reads no calibration payload. Before any disabled branch, the resolver computed the clip
+// key, which reads and hashes five sampled frame extents (about 17 s for a 1080p clip on a 1 MiB/s share) even for a fresh
+// receipt or one already source "validation off"; the decode counter stayed 0, which is why P7 missed it. A stamped Auto
+// receipt and a pasted one under the opt-out are kept with no key either.
+TEST(RawLevelsValidator, R17A11_TheValidationOptOutComputesNoClipKey)
+{
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2174, 16200 );
+    ReceiptSettings stamped;
+    resolve( &stamped, clip, h ); // a complete Auto stamp, made with validation on
+    ASSERT_EQ( rawlevels::SourceAuto, stamped.rawLevelsSource() );
+    const int stampedWhite = stamped.rawWhite();
+    ReceiptSettings fresh;
+    ReceiptSettings off;
+    off.setRawLevelsSource( rawlevels::SourceValidationOff );
+    ReceiptSettings pasted;
+    pasted.setRawLevelsSource( rawlevels::SourcePasted );
+    pasted.setRawBlack( 20480 );
+    pasted.setRawWhite( 7000 );
+    ReceiptSettings user;
+    user.setRawLevelsSource( rawlevels::SourceUser );
+    user.setRawBlack( 20480 );
+    user.setRawWhite( 7000 );
+    for( ReceiptSettings *r : { &fresh, &off, &stamped, &pasted, &user } )
+    {
+        rawlevels::resetClipKeyCountForTesting();
+        h.calls = 0;
+        const rawlevels::Resolution res = resolve( r, clip, h, false );
+        std::printf( "[R17A11] source=%d action=%s keys=%d reads=%d\n", r->rawLevelsSource(), res.action.toLatin1().constData(),
+                     rawlevels::clipKeyCountForTesting(), h.calls );
+        ASSERT_EQ( 0, rawlevels::clipKeyCountForTesting() );
+        ASSERT_EQ( 0, h.calls );
+    }
+    ASSERT_EQ( stampedWhite, stamped.rawWhite() );
+    ASSERT_EQ( 7000, pasted.rawWhite() );
+    ASSERT_EQ( 7000, user.rawWhite() );
+    // control: with validation on, the same stamped receipt computes its key and is reused without reading a frame
+    rawlevels::resetClipKeyCountForTesting();
+    h.calls = 0;
+    const rawlevels::Resolution reuse = resolve( &stamped, clip, h );
+    ASSERT_TRUE( rawlevels::clipKeyCountForTesting() > 0 );
+    ASSERT_EQ( 0, h.calls );
+    ASSERT_TRUE( reuse.action == QStringLiteral( "reuse" ) );
+}

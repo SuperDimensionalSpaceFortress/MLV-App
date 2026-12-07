@@ -111,6 +111,41 @@ inline bool propertiesDigestStood( const std::string &atPublish, const std::stri
     return atPublish == afterExport && afterExport != "unreadable";
 }
 
+/* r17 (adversary 25011b28 A3): headless Look Assist changes the levels the DNG writer publishes (CdngSequenceExport
+ * snapshots llrawproc's levels when it applied, and dng.c writes them over the properties file's), so the record names
+ * whether it applied: an attempt with Look Assist on never continues frames written with it off. */
+inline std::string rawLevelsRecord( int black, int white, int source, bool rawFixesEnabled, int dualIsoMode,
+                                    int codecProfile, const std::string &dngProperties, bool lookAssistApplied )
+{
+    (void)lookAssistApplied;
+    return rawLevelsRecord( black, white, source, rawFixesEnabled, dualIsoMode, codecProfile, dngProperties );
+}
+
+/* r17 (adversary 25011b28 A1): whether a levels record may vouch for frames written while the DNG properties file had the
+ * digest dngPropertiesAtPublish ("" when absent). */
+inline bool levelsRecordMayVouch( const std::string &dngPropertiesAtPublish )
+{
+    (void)dngPropertiesAtPublish;
+    return true;
+}
+
+/* r17 (adversary 25011b28 A2): what withdrawing the levels record achieved. recordGone: the record no longer exists after
+ * the removal; firstFrameGone: the first frame of the requested range no longer exists after its removal (tried only when
+ * the record stayed). */
+enum class RecordWithdrawal { Withdrawn, FirstFrameRemoved, Held };
+inline RecordWithdrawal levelsRecordWithdrawal( bool recordGone, bool firstFrameGone )
+{
+    (void)recordGone;
+    (void)firstFrameGone;
+    return RecordWithdrawal::Withdrawn;
+}
+
+/* r17 (adversary 25011b28 A6): the leaf of the clip folder lock beside the folder whose leaf is folderLeafUtf8. */
+inline std::string clipFolderLockLeaf( const std::string &folderLeafUtf8 )
+{
+    return folderLeafUtf8 + ".rawlevels.lock";
+}
+
 } // namespace batch_resume
 
 #endif // BATCHRESUME_H
