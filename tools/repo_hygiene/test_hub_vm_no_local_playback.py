@@ -2904,8 +2904,16 @@ def _py_format_spec_too_wide(spec: str, value) -> bool:
     m = _PY_FORMAT_SPEC.fullmatch(spec)
     if m is None:
         return True
-    width, precision = (int(g) if g else 0 for g in m.groups())
+    width, precision = (_py_spec_number(g) for g in m.groups())
     return width > _PY_FOLD_WIDTH_MAX or (not isinstance(value, str) and precision > _PY_FOLD_WIDTH_MAX)
+
+
+def _py_spec_number(digits: "str | None") -> int:
+    """The value of a width or precision DIGITS (Python reads any script's decimal digits there), its leading zeros skipped however many
+    there are, so `{3:000...0001}` is width 1 at any length (r22 fix iteration 1, adversary A3 on 236ccd11: the spec was refused on its
+    character count first). More than 16 significant digits is past the bound whatever they are, and is never handed to int()."""
+    rest = (digits or "").lstrip("".join(c for c in set(digits or "") if unicodedata.decimal(c, -1) == 0))
+    return int(rest) if 0 < len(rest) <= 16 else (0 if not rest else _PY_FOLD_WIDTH_MAX + 1)
 
 
 def _py_printf_too_wide(fmt, args) -> bool:
@@ -2924,7 +2932,7 @@ def _py_printf_too_wide(fmt, args) -> bool:
                 sizes.append((abs(items[k]), bounded))
                 k += 1
             elif part:
-                sizes.append((int(part), bounded))
+                sizes.append((_py_spec_number(part), bounded))  # r22 fix 1 (A3 sibling): by value, never int() of 5000 digits
         if any(bounded and size > _PY_FOLD_WIDTH_MAX for size, bounded in sizes):
             return True
         if conv != "%" and key is None:
@@ -2951,7 +2959,8 @@ def _py_constant_value(node: ast.AST, depth: int = 0):
         if isinstance(node, ast.FormattedValue):
             value = _py_constant_value(node.value, depth + 1)
             spec = "" if node.format_spec is None else _py_constant_value(node.format_spec, depth + 1)
-            if value is _PY_NO_VALUE or not isinstance(spec, str) or len(spec) > 64:
+            # r22 fix iteration 1 (adversary A3 on 236ccd11): no cap on the spec's length; its width and precision bound it by value
+            if value is _PY_NO_VALUE or not isinstance(spec, str):
                 return _PY_NO_VALUE
             value = {115: str, 114: repr, 97: ascii}.get(node.conversion, lambda x: x)(value)
             # r21 (adversary A10 on 2cfd95d1): the width and precision are read by VALUE ({3:00001} is width 1), never by digit count
@@ -5480,6 +5489,55 @@ class HubHostListCopyCensusTests(unittest.TestCase):
             with self.subTest(malformed=literal):
                 self.assertIsNone(_cpp_int_literal_value(literal))
 
+    def test_red_r22_fix1_the_exit_code_pin_holds_the_declared_type(self):
+        # r22 fix iteration 1 (adversary A2 on 236ccd11, introduced/major): the pin read the literal by value but not the type it
+        # initializes, so `constexpr bool kRefusalExitCode = 0x11;` passed while C++ makes it true and the app returns exit 1.
+        # The declaration is exactly `constexpr int kRefusalExitCode = <literal>;`. Control: the shipped header, and 0x11 as an int.
+        header = GUARD_HEADER.read_text(encoding="utf-8")
+        decl = "constexpr int kRefusalExitCode = 17;"
+        self.assertIn(decl, header)
+        rows = {"A2 input: bool": "constexpr bool kRefusalExitCode = 0x11;", "bool, decimal": "constexpr bool kRefusalExitCode = 17;",
+                "char": "constexpr char kRefusalExitCode = 17;", "unsigned char": "constexpr unsigned char kRefusalExitCode = 17;",
+                "short": "constexpr short kRefusalExitCode = 17;", "double": "constexpr double kRefusalExitCode = 17;",
+                "auto with a suffix": "constexpr auto kRefusalExitCode = 17u;", "unsigned": "constexpr unsigned kRefusalExitCode = 17;",
+                "long long": "constexpr long long kRefusalExitCode = 17;", "an alias type": "using code_t = bool; constexpr code_t kRefusalExitCode = 17;",
+                "control: int, hex": "constexpr int kRefusalExitCode = 0x11;", "control: the shipped declaration": decl}
+        pin = CopiesArePinnedToTheFileTests("test_cpp_header_constants_equal_the_file")
+        for label, line in rows.items():
+            with self.subTest(row=label):
+                text = header.replace(decl, line, 1)
+                path = self._census_tree({"HubHostPlaybackGuard.h": text}) / "HubHostPlaybackGuard.h"
+                result = unittest.TestResult()
+                with mock.patch.object(sys.modules[__name__], "GUARD_HEADER", path):
+                    pin.run(result)
+                if label.startswith("control"):
+                    self.assertEqual([], result.failures + result.errors, label)
+                else:
+                    self.assertTrue(result.failures or result.errors, f"the header pin passed: {label}")
+
+    def test_red_r22_fix1_a_width_of_any_count_of_leading_zeros_is_read_by_value(self):
+        # r22 fix iteration 1 (adversary A3 on 236ccd11, introduced/major): a format spec longer than 64 characters declined before
+        # its width was read by value, so `f"PC-MINI{3:000...0001}"` (64 zeros, width 1) built PC-MINI3 unseen. Generated: 0 to 400
+        # leading zeros (ASCII and U+0660) before widths on both sides of _PY_FOLD_WIDTH_MAX. Oracle: eval(), or the bound.
+        # The census reads the adversary input as the host.
+        rng = random.Random(202612079)
+        checked = 0
+        for k in range(60):
+            zeros = rng.choice(["0", "٠"]) * ([64, 65, 400][k] if k < 3 else rng.randrange(0, 401))
+            w = [1, 1, 1][k] if k < 3 else rng.choice([1, 2, 9, 4095, 4096, 4097, 5000, rng.randrange(0, 6000)])
+            for src in (f"f'{{3:0{zeros}{w}}}'", f"f'{{3:x^{zeros}{w}}}'", f"f'{{0.5:0{zeros}{w}.{zeros}2f}}'"):
+                with self.subTest(src=src[:60], zeros=len(zeros), width=w):
+                    got = _py_constant_value(ast.parse(src, mode="eval").body)
+                    self.assertEqual(_PY_NO_VALUE if w > _PY_FOLD_WIDTH_MAX else eval(src), got)  # noqa: S307 -- the oracle
+                    checked += 1
+        self.assertGreater(checked, 150)
+        src = 'HUBS = [f"PC-MINI{3:' + "0" * 64 + '1}"]\n'
+        self.assertEqual(["PC-MINI3"], eval(src.split("=", 1)[1]))  # noqa: S307 -- the oracle
+        root = self._census_tree({"tools/extra_hosts.py": src})
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            got = _hub_host_code_mentions()
+        self.assertEqual({"tools/extra_hosts.py": {"PC-MINI3"}}, got)
+
     def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
         # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
         header = GUARD_HEADER.read_text(encoding="utf-8")
@@ -5586,7 +5644,9 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
             self.assertEqual(cfg[key], found.group(1), const)
         # r22 (adversary advisory A12 on 2cfd95d1): the literal is read by value as C++ reads it, so `017` (octal 15) fails and
         # `0x11` passes; a token that is no integer literal reads None and fails.
-        code = live(r"kRefusalExitCode\s*=\s*([0-9][0-9A-Za-z']*)\s*;", "kRefusalExitCode")
+        # r22 fix iteration 1 (adversary A2 on 236ccd11): and the type it initializes is int, so `constexpr bool ... = 0x11;` (true,
+        # exit 1) fails: the one live declaration is exactly `constexpr int kRefusalExitCode = <literal>;`.
+        code = live(r"(?<![\w:])constexpr\s+int\s+kRefusalExitCode\s*=\s*([0-9][0-9A-Za-z']*)\s*;", "kRefusalExitCode")
         self.assertIsNotNone(code, "kRefusalExitCode")
         self.assertEqual(cfg["refusalExitCode"], _cpp_int_literal_value(code.group(1)),
                          f"kRefusalExitCode = {code.group(1)} is {_cpp_int_literal_value(code.group(1))} in C++")
@@ -5721,6 +5781,21 @@ class PromptLintTests(unittest.TestCase):
             lambda: _run_pwsh_witnessed(probe, 120), probe.name)
         self.assertEqual(0, done.returncode, done.stderr)
         return json.loads(done.stdout.strip() or "[]")
+
+    def test_red_r22_fix1_a_longer_machine_name_is_no_hub_reference(self):
+        # r22 fix iteration 1 (adversary A1 on 236ccd11, introduced/major): a plain host name in a launch line's locus defeaters ended
+        # at (?!\w), so `PC-MINI3-2` (another machine) read as the hub name, cancelled the Bachelor route and refused the lane. The
+        # names now end where the direct host marker's do (${e}: no word character or hyphen follows), at lint lines 642 and 662.
+        # Rows: longer names after each hub name; controls: the hub names themselves still defeat the same venue route.
+        for tail, refused in (("PC-MINI3-2", False), ("pc-mini3-b", False), ("VIRTUAL-TEN-2", False), ("PC-MINI3", True),
+                              ("virtual-ten", True), ("PC-MINI3.", True)):
+            text = f"Run {SMOKE_SCRIPT} -Backend cpu on Bachelor after copying input from {tail}" + ("" if tail.endswith(".") else ".")
+            with self.subTest(text=text):
+                found = self._findings(text)
+                if refused:
+                    self.assertNotEqual([], found, f"the hub name {tail} must still defeat the venue route")
+                else:
+                    self.assertEqual([], found, f"{tail} is another machine, not a hub reference")
 
     def test_red_the_incident_line(self):
         found = self._findings("## VENUE\n" + INCIDENT_LINE + "\n")
@@ -8168,7 +8243,7 @@ class CultureIndependenceTests(unittest.TestCase):
         done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe)], capture_output=True, timeout=120)
         stdout = _probe_text(done.stdout)
         self.assertEqual(0, done.returncode, _probe_text(done.stderr))
-        self.assertEqual(["tr-TR|en-US|0", "tr-TR|tr-TR|0", "en-US|en-US|1", "en-US|tr-TR|1", ""], _physical_lines(stdout), stdout)
+        self.assertEqual(["tr-TR|en-US|0", "tr-TR|tr-TR|0", "en-US|en-US|1", "en-US|tr-TR|1", ""], re.split(r"\r?\n", stdout), repr(stdout))
 
     def test_every_regex_is_built_by_new_lintregex_under_en_us(self):
         self.assertEqual([], _regex_construction_problems(LINT_PS1.read_text(encoding="utf-8")))
@@ -9518,8 +9593,13 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
         # other non-empty stdout line fails the collector.
         bad: list[str] = []
         # r14 fix iteration 2 (adversary advisory A9 on 03ebd5d2): records end at LF only, and an index has at most 9 digits.
-        for ln in _physical_lines(stdout):
-            if not ln.strip():
+        # r22 fix iteration 1 (adversary advisory A4 on 236ccd11): a record ends at LF (a CR directly before it dropped), so text
+        # after the last LF is an unterminated record, a bare CR anywhere stays in its line, and only an EMPTY line is skipped.
+        *records, tail = re.split(r"\r?\n", stdout)
+        if tail:
+            bad.append(tail)
+        for ln in records:
+            if ln == "":
                 continue
             m = re.fullmatch(r"V (GuardProbe\d{1,3}) (0|[1-9][0-9]{0,8}) ([01])", ln)
             if m is None or m.group(1) not in names or int(m.group(2)) >= len(cases) or out[names[m.group(1)]][int(m.group(2))] != -1:
@@ -9665,6 +9745,11 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
             "CR CR LF after every record": "\r\r\n".join(lines) + "\r\r\n",
             "bare CR inside the stream, CRLF at its end": "\r".join(lines) + "\r\n",
             "one bare CR between two records": "\n".join(lines[:3]) + "\r" + "\n".join(lines[3:]) + "\n",
+            # r22 fix iteration 1 (adversary advisory A4 on 236ccd11): the LAST record ended by a bare CR at end of output, and a line
+            # holding only U+000B (skipped as blank), were collected; a record ends at LF, and only an empty line is skipped.
+            "A4 input: the last record ends at a bare CR": "\n".join(lines) + "\r",
+            "A4 input: a line holding only U+000B": "\n".join(lines) + "\n\x0b\n",
+            "the last record has no terminator": "\n".join(lines),
         }
         for label, stdout in rows.items():
             with self.subTest(row=label), mock.patch.object(subprocess, "run", side_effect=fake(stdout.encode("ascii"))):

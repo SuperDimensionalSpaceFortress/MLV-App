@@ -639,7 +639,7 @@ function Get-LintPatternSet {
     $hostNounEnd = '(?:[\s\-]?vm)?(?!\w)'
     $hostModifier = "(?:(?!(?:${venueWords})${e})[\w'\-]+\s+){0,2}"
     $hostPreposition = ConvertTo-LintAlternation -Words @($lists.HostPrepositions)
-    $hostRef = "(?i)${b}(?:${hostDeterminer})\s+${hostModifier}(?:${hostNoun})${hostNounEnd}|${b}(?:${hostPreposition})\s+(?:${hostNoun})${hostNounEnd}|${b}(?:${hostName})(?!\w)"
+    $hostRef = "(?i)${b}(?:${hostDeterminer})\s+${hostModifier}(?:${hostNoun})${hostNounEnd}|${b}(?:${hostPreposition})\s+(?:${hostNoun})${hostNounEnd}|${b}(?:${hostName})${e}"
     # A bare `locally` that is not itself routed to a venue ("then run it locally"). The marker's own E1 phrase is excluded, so the scan
     # starting at it does not defeat itself.
     $localDefeater = "(?i)${b}locally${e}(?!\s+(?:${routingLocally})\s+(?:(?:the|a|an)\s+)?${venueLocus})"
@@ -659,7 +659,9 @@ function Get-LintPatternSet {
     # An empty word list would build `(?:)`, which matches everywhere; each name alternative exists only when its list is not empty.
     $hostLocusRef = "(?i)${b}(?:${hostLocusPreposition})\s+(?:(?:${hostDeterminer})\s+${hostModifier})?(?:${hostNoun})${hostNounEnd}"
     if ($plainNames.Count -gt 0) {
-        $hostLocusRef += "|${b}(?:$(ConvertTo-LintAlternation -Words $plainNames -Loose))(?!\w)"
+        # HUB-HOSTS-ADD-PC-MINI3-1 r22 (adversary A1 on 236ccd11): a name ends where the direct host marker's does (${e}), so a longer
+        # machine name (PC-MINI3-2) is not the hub. A host NOUN keeps its looser end ($hostNounEnd: hub-VM, HUB-VM-side).
+        $hostLocusRef += "|${b}(?:$(ConvertTo-LintAlternation -Words $plainNames -Loose))${e}"
     }
     if ($nounNames.Count -gt 0) {
         $hostLocusRef += "|(?<!${b}(?:${destinationPreposition})\s+(?:${hostDeterminer})\s+)${b}(?:$(ConvertTo-LintAlternation -Words $nounNames -Loose))(?!\w)"
