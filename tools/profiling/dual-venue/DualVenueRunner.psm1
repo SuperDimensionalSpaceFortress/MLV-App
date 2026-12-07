@@ -4881,7 +4881,7 @@ function Get-DvVisualVerdict {
         if ($coherent -and $CaptureSurfaceStale -is [bool] -and $CaptureSurfaceStale -and -not [string]::IsNullOrWhiteSpace($CaptureSurfaceStaleEvidence)) {
             return [pscustomobject]@{ verdict = 'CAPTURE_STALE'; counted = $true; reason = "the $PlayFrames play frames show ONE picture while the app presented $appFramesText across them and $differText, but the capture surface is stale, not the display: $CaptureSurfaceStaleEvidence. A fullscreen GL window is not composed into the surface PrintWindow reads, so these pictures judge nothing; the app's paint record is the motion evidence (counted, not a pixel proof)" }
         }
-        return [pscustomobject]@{ verdict = 'FROZEN_DISPLAY';counted = $false; reason = "the $PlayFrames play frames show ONE picture while the app presented $appFramesText across them and $differText" }
+        return [pscustomobject]@{ verdict = 'FROZEN_DISPLAY'; counted = $false; reason = "the $PlayFrames play frames show ONE picture while the app presented $appFramesText across them and $differText" }
     }
     if ($DistinctContentHashes -eq 1 -and $AppDistinctDisplayFrames -gt 1 -and $SourceDifference -ceq 'unknown') {
         return [pscustomobject]@{ verdict = 'FROZEN_DISPLAY_SUSPECTED'; counted = $true; reason = "the $PlayFrames play frames show ONE picture while the app presented $appFramesText across them, but nothing records whether the source frames differ (a static clip shows one picture legitimately): suspected, not excluded" }
