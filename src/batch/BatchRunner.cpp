@@ -813,9 +813,12 @@ int BatchRunner::exportRenderedVideoFile(
     }
     if( debayeradvisor::debayerAdvisorShouldApply( verdict, BatchContext::debayerAdvisorApply() ) )
         receipt->setDebayer( verdict.recommended );
-    BatchLogger::out(QStringLiteral("[BATCH] DEBAYER_ADVISOR %1 %2\n")
-        .arg( baseName, debayeradvisor::debayerAdvisorLogFields( verdict ) ));
-    if( adviceOut ) *adviceOut = verdict;
+    /* r13 (sol r7 B1): until the advisor's pick has rendered a frame the encoder took, the caller holds the advice with
+     * applied=0 and the receipt's debayer as used, so a render refused before that (grade exit 5, a cancel, a plan,
+     * partial, encoder or buffer failure) is never logged or counted as rendered with the advisor's debayer. The frame
+     * loop hands back the verdict itself after the first written frame. BatchRunner::run prints the per-clip record
+     * (sol r7 B3: also for a clip that never reached this point). */
+    if( adviceOut ) *adviceOut = debayeradvisor::debayerAdvisorUnrendered( verdict );
 
     /* A Ctrl+C during the analysis is the typed cancellation before the plan is checked or the
      * encoder spawned; every exit from here to the frame loop checks the flag first (r2 B3). */
@@ -1061,6 +1064,7 @@ int BatchRunner::exportRenderedVideoFile(
         }
 
         framesWritten++;
+        if( framesWritten == 1 && adviceOut ) *adviceOut = verdict; /* r13 B1: the pick has now rendered a frame */
 
         /* Progress on a bounded cadence so a long clip stays legible in a log file
          * without emitting one line per frame. */
@@ -1827,7 +1831,15 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             }
 
             BatchRenderedVideoJobPlan basePlan;
-            debayeradvisor::Verdict advice;
+            /* r13 (sol r7 B3): a clip that never reaches the advice (job setup, preflight, ffmpeg not found, or an
+             * exporter exit before the advice) keeps this verdict, so every clip gets exactly one record. */
+            debayeradvisor::Verdict advice =
+                debayerAdvisorNotReachedVerdict( clipReceipt.debayer(), BatchContext::debayerAdvisorApply() );
+            const auto logAdvice = [&]() {
+                BatchProgressJson::setCurrentClip( baseName );
+                BatchLogger::out(QStringLiteral("[BATCH] DEBAYER_ADVISOR %1 %2\n")
+                    .arg( baseName, debayeradvisor::debayerAdvisorLogFields( advice ) ));
+            };
             if( clipExit == 0 )
             {
                 basePlan = batchRenderedVideoJobPlanFromRequest(
@@ -1844,7 +1856,11 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                     BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video input/output preflight failed. clip=%1 planned-clips=%2 %3.\n")
                         .arg(baseName, QString::number(clipCount),
                              batchRenderedVideoJobPlanSummary(basePlan)));
-                    if( !reportEachClip ) return 2;
+                    if( !reportEachClip )
+                    {
+                        logAdvice();
+                        return 2;
+                    }
                     clipExit = 2;
                 }
 
@@ -1858,7 +1874,11 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                         .arg(ffmpegBinaryPlan.requestedExecutable,
                              ffmpegBinaryPlan.resolvedExecutable,
                              batchRenderedVideoFfmpegBinaryPlanSearchedLocations(ffmpegBinaryPlan)));
-                    if( !reportEachClip ) return 2;
+                    if( !reportEachClip )
+                    {
+                        logAdvice();
+                        return 2;
+                    }
                     clipExit = 2;
                 }
             }
@@ -1882,7 +1902,9 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 clipExit = BatchRunner::exportRenderedVideoFile(
                     mlvPath, &clipReceipt, basePlan, renderSettings, &advice );
             }
-            /* DEBAYER-ADVISOR-1: a clip that never reached the advice keeps the default verdict (not ok) */
+            /* DEBAYER-ADVISOR-1: one record per clip, after its export (r13: applied=1 only once the pick rendered a
+             * frame); a clip that never reached the advice keeps the not-reached verdict (not ok) */
+            logAdvice();
             if( advice.status == debayeradvisor::Status::Ok )
             {
                 advisorAnalysed++;

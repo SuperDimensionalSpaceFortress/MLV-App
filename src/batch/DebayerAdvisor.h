@@ -120,7 +120,8 @@ enum class Status
     NoFrames,
     Geometry,
     RulesInvalid,
-    Error
+    Error,
+    NotReached   // r13 (sol r7 B3): the clip failed before the advice ran (open, cut, Look Assist, job setup, preflight)
 };
 
 enum class Confidence
@@ -137,7 +138,7 @@ enum class UsedSource
     Advisor
 };
 
-QString statusName( Status status );         // ok | disabled | no-frames | geometry | rules-invalid | error
+QString statusName( Status status );         // ok | disabled | no-frames | geometry | rules-invalid | error | not-reached
 QString confidenceName( Confidence c );      // none | low | medium | high
 
 struct Verdict
@@ -180,8 +181,16 @@ Recommendation recommendDebayer( const DebayerAdvisorRules &rules, int current, 
  * the first, middle and last, deduplicated, ascending. Empty when totalFrames is 0 or the range is empty. */
 std::vector<uint32_t> debayerAdvisorFrameIndices( uint32_t cutIn1, uint32_t cutOut1, uint32_t totalFrames );
 
-/* A verdict that analysed nothing: status, no recommendation, the receipt's debayer used. */
+/* A verdict that analysed nothing: status, no recommendation, the receipt's debayer used. r13 (sol r7 B2): a CURV clip's
+ * facts (facts.curvDomain) give confidence=low reason=curv-domain here too, so every verdict built from a CURV clip's facts
+ * (geometry, no-frames, error, disabled, rules-invalid, ok) carries the documented pair; none of them is ever applied. */
 Verdict debayerAdvisorStatusVerdict( Status status, const ClipFacts &facts, const QString &rulesId, bool applyRequested );
+
+/* r13 (sol r7 B1): the verdict as it stands before any frame was rendered with it: the same advice (status,
+ * recommendation, confidence, reason, mismatch, measurements), but applied=false and used=current, used_source=receipt.
+ * The rendered runner hands this back until the advisor's pick has rendered a frame the encoder took, so a render refused
+ * before that (grade exit 5, a cancel, a plan, partial, encoder or buffer failure) never claims the advisor's debayer. */
+Verdict debayerAdvisorUnrendered( const Verdict &verdict );
 
 /* The whole advice for one clip. Geometry (w or h <= 4, white <= black) gives status=geometry without asking the
  * provider. A provider that returns false or a frame of another size than w * h is skipped, as is a frame with no
@@ -197,7 +206,7 @@ Verdict adviseDebayer( const ClipFacts &facts, const FrameProvider &provider, co
 bool debayerAdvisorShouldApply( const Verdict &verdict, bool applyRequested );
 
 /* The [BATCH] DEBAYER_ADVISOR fields, space separated, no leading space:
- * status=<ok|disabled|no-frames|geometry|rules-invalid|error> current=<name> recommended=<name|none>
+ * status=<ok|disabled|no-frames|geometry|rules-invalid|error|not-reached> current=<name> recommended=<name|none>
  * confidence=<high|medium|low|none> reason=<token|none> mismatch=<0|1> iso=<int|NA> dual_iso=<valid|forced|off>
  * noise=<6 decimals|NA> edge_density=<4 decimals|NA> frames=<n> analysis_ms=<n> rules=<id> apply_requested=<0|1>
  * applied=<0|1> used=<name> used_source=<receipt|advisor>

@@ -2,9 +2,10 @@
 // reads the sources as text with comments stripped, as test_export_receipt_debayer_wiring.cpp does, and pins:
 //   (1) inside BatchRunner::exportRenderedVideoFile the advisor runs once, in a try/catch(...), after the Look Assist grade
 //       push and before the first cancel check, the grade and the debayer switch; receipt->setDebayer( appears there only
-//       as the body of the debayerAdvisorShouldApply guard; the DEBAYER_ADVISOR line fills its values in one arg() call;
-//       the shared debayer switch call is textually unchanged;
-//   (2) BatchRunner::run prints DEBAYER_ADVISOR_SUMMARY immediately before the rendered COMPLETE line;
+//       as the body of the debayerAdvisorShouldApply guard; the caller gets the unrendered verdict until the first frame
+//       is written (r13, sol r7 B1); the shared debayer switch call is textually unchanged;
+//   (2) BatchRunner::run prints the one DEBAYER_ADVISOR record per clip (one arg() call; not-reached for a clip that
+//       failed before the advice, r13 sol r7 B3) and DEBAYER_ADVISOR_SUMMARY immediately before the rendered COMPLETE line;
 //   (3) exportSingleFile (CDNG writes Bayer data and never debayers) does not reference the advisor;
 //   (4) no platform/qt source other than main.cpp and MLVApp.pro names DebayerAdvisor (no GUI caller in this slice);
 //       files in qmake's output folders (release, debug, obj, moc, ui, rcc, the dotted forms, and any top folder holding a
@@ -94,10 +95,18 @@ bool advisorIsWired(const QString & body)
         "try{verdict=adviseClipDebayer(mlvObject,receipt->debayer(),cutIn,cutOut,BatchContext::debayerAdvisorApply());}"
         "catch(...){verdict=debayerAdvisorErrorVerdict(receipt->debayer(),BatchContext::debayerAdvisorApply());}")
         + kGuard
-        + QStringLiteral("BatchLogger::out(QStringLiteral(\"[BATCH]DEBAYER_ADVISOR%1%2\\n\")"
-                         ".arg(baseName,debayeradvisor::debayerAdvisorLogFields(verdict)));"
-                         "if(adviceOut)*adviceOut=verdict;");
+        + QStringLiteral("if(adviceOut)*adviceOut=debayeradvisor::debayerAdvisorUnrendered(verdict);");
     if (countOccurrences(c, block) != 1) return false;
+    // r13 (sol r7 B1): the verdict itself (applied=1 when the pick was applied) is handed back only once the first frame
+    // was written to the encoder, inside the frame loop, after the write check.
+    const QString commit = QStringLiteral("framesWritten++;if(framesWritten==1&&adviceOut)*adviceOut=verdict;");
+    if (countOccurrences(c, commit) != 1) return false;
+    if (countOccurrences(c, QStringLiteral("*adviceOut=")) != 2) return false;
+    const int loop = c.indexOf(QStringLiteral("for(uint32_tframeIndex=cutIn-1;frameIndex<cutOut;frameIndex++)"));
+    const int written = c.indexOf(QStringLiteral("if(!written){writeFailed=true;break;}"), loop);
+    if (loop < 0 || written < loop || c.indexOf(commit) < written) return false;
+    // The export prints no per-clip record itself: BatchRunner::run does, once per clip.
+    if (c.contains(QStringLiteral("[BATCH]DEBAYER_ADVISOR%1"))) return false;
     const int at = c.indexOf(block);
     const int push = c.indexOf(QStringLiteral("ReceiptApplier::applyLookAssistGradeToProcessing("));
     const int cancel = c.indexOf(QStringLiteral("BatchRenderCancelScope::cancelled()"), push);
@@ -131,10 +140,50 @@ TEST(DebayerAdvisorWiring, TheRenderedExportRunsTheAdvisorOnceBeforeTheGradeAndT
     otherFlag.replace(QStringLiteral("debayerAdvisorShouldApply( verdict, BatchContext::debayerAdvisorApply() )"),
                       QStringLiteral("debayerAdvisorShouldApply( verdict, true )"));
     ASSERT_FALSE(advisorIsWired(otherFlag));
-    QString chained = body;
-    chained.replace(QStringLiteral(".arg( baseName, debayeradvisor::debayerAdvisorLogFields( verdict ) )"),
-                    QStringLiteral(".arg( baseName ).arg( debayeradvisor::debayerAdvisorLogFields( verdict ) )"));
-    ASSERT_FALSE(advisorIsWired(chained));
+    // r13 (sol r7 B1) mutations: the applied verdict handed back before any frame is rendered (the r7 shape), and the
+    // commit point dropped from the frame loop.
+    QString early = body;
+    early.replace(QStringLiteral("*adviceOut = debayeradvisor::debayerAdvisorUnrendered( verdict );"),
+                  QStringLiteral("*adviceOut = verdict;"));
+    ASSERT_FALSE(early == body);
+    ASSERT_FALSE(advisorIsWired(early));
+    QString noCommit = body;
+    noCommit.replace(QStringLiteral("if( framesWritten == 1 && adviceOut ) *adviceOut = verdict;"), QString());
+    ASSERT_FALSE(noCommit == body);
+    ASSERT_FALSE(advisorIsWired(noCommit));
+}
+
+// r13 (sol r7 B3): BatchRunner::run prints the one per-clip record, from a verdict that starts as not-reached, so a clip
+// that fails before the advice (job setup, preflight, ffmpeg not found, an exporter exit before the advice) gets it too.
+// The record fills its values in ONE arg() call (adversary 4c5834af A1); it is printed after the export returns and before
+// the counts, and before each plain single-clip return 2.
+TEST(DebayerAdvisorWiring, RunPrintsOneRecordPerClipIncludingEarlyFailures)
+{
+    const QString c = collapseSpaces(runBody());
+    ASSERT_FALSE(c.isEmpty());
+    const QString init = QStringLiteral(
+        "debayeradvisor::Verdictadvice=debayerAdvisorNotReachedVerdict(clipReceipt.debayer(),BatchContext::debayerAdvisorApply());");
+    const QString record = QStringLiteral(
+        "constautologAdvice=[&](){BatchProgressJson::setCurrentClip(baseName);"
+        "BatchLogger::out(QStringLiteral(\"[BATCH]DEBAYER_ADVISOR%1%2\\n\")"
+        ".arg(baseName,debayeradvisor::debayerAdvisorLogFields(advice)));};");
+    ASSERT_EQ(1, countOccurrences(c, init));
+    ASSERT_EQ(1, countOccurrences(c, record));
+    ASSERT_EQ(1, countOccurrences(c, QStringLiteral("[BATCH]DEBAYER_ADVISOR%1")));
+    ASSERT_TRUE(c.indexOf(init) < c.indexOf(record));
+    // Each plain single-clip preflight return logs it first; no bare return 2 is left in the rendered clip loop.
+    ASSERT_EQ(2, countOccurrences(c, QStringLiteral("if(!reportEachClip){logAdvice();return2;}")));
+    ASSERT_EQ(0, countOccurrences(c, QStringLiteral("if(!reportEachClip)return2;")));
+    // After the export, before the counts.
+    const int exportAt = c.indexOf(QStringLiteral("clipExit=BatchRunner::exportRenderedVideoFile("));
+    const int logAt = c.indexOf(QStringLiteral("logAdvice();if(advice.status==debayeradvisor::Status::Ok)"));
+    ASSERT_TRUE(exportAt >= 0 && logAt > exportAt);
+    // Mutation: a chained arg() is not the pinned record.
+    QString chained = runBody();
+    chained.replace(QStringLiteral(".arg( baseName, debayeradvisor::debayerAdvisorLogFields( advice ) )"),
+                    QStringLiteral(".arg( baseName ).arg( debayeradvisor::debayerAdvisorLogFields( advice ) )"));
+    ASSERT_FALSE(chained == runBody());
+    ASSERT_EQ(0, countOccurrences(collapseSpaces(chained), record));
 }
 
 TEST(DebayerAdvisorWiring, ReceiptSetDebayerIsOnlyTheGuardedApply)

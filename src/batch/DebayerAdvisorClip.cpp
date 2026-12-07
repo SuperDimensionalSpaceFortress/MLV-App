@@ -66,6 +66,13 @@ Verdict debayerAdvisorErrorVerdict( int currentDebayer, bool applyRequested )
     return debayerAdvisorStatusVerdict( Status::Error, facts, QStringLiteral("none"), applyRequested );
 }
 
+Verdict debayerAdvisorNotReachedVerdict( int currentDebayer, bool applyRequested )
+{
+    ClipFacts facts;
+    facts.currentDebayer = currentDebayer;
+    return debayerAdvisorStatusVerdict( Status::NotReached, facts, QStringLiteral("none"), applyRequested );
+}
+
 Verdict adviseClipDebayer( mlvObject_t *mlvObject, int currentDebayer, uint32_t cutIn1, uint32_t cutOut1,
                            bool applyRequested )
 {

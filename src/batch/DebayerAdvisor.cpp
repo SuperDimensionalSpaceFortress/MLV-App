@@ -284,6 +284,7 @@ QString statusName( Status status )
     case Status::NoFrames:     return QStringLiteral("no-frames");
     case Status::Geometry:     return QStringLiteral("geometry");
     case Status::RulesInvalid: return QStringLiteral("rules-invalid");
+    case Status::NotReached:   return QStringLiteral("not-reached");
     case Status::Error:        break;
     }
     return QStringLiteral("error");
@@ -371,6 +372,22 @@ Verdict debayerAdvisorStatusVerdict( Status status, const ClipFacts &facts, cons
     v.rulesId = rulesId;
     v.applyRequested = applyRequested;
     v.used = facts.currentDebayer;
+    v.usedSource = UsedSource::Receipt;
+    /* r13 (sol r7 B2): the usage text promises Low with reason=curv-domain for a CURV clip, whatever stopped the advice
+     * (an all-clipped frame, a failed decode, a geometry refusal, out of memory, disabled, an invalid table). */
+    if( facts.curvDomain )
+    {
+        v.confidence = Confidence::Low;
+        v.reason = QStringLiteral("curv-domain");
+    }
+    return v;
+}
+
+Verdict debayerAdvisorUnrendered( const Verdict &verdict )
+{
+    Verdict v = verdict;
+    v.applied = false;
+    v.used = verdict.current;
     v.usedSource = UsedSource::Receipt;
     return v;
 }
