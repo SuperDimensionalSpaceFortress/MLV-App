@@ -2812,3 +2812,82 @@ TEST(LookLabelWiring, PolicyCallSitesPassTheWindowStateUnflipped)
     const QString textCall = QStringLiteral("look_label::text(");
     ASSERT_EQ(-1, mw.indexOf(textCall, mw.indexOf(textCall) + 1));
 }
+
+// PLAYBACK-INFO-LABEL-CPU-WORDING-1 r1b (adversary A1 on 93e5e38c): the longer pipeline field made a label raster wider than a
+// narrow fullscreen surface. The CPU blit clipped its tail while reporting the whole text as drawn, and the GPU window squeezed
+// it into the clamped quad. A raster wider than the surface less its right margin is now redrawn at a smaller text height.
+// A1's input: an 800x1280 device-pixel surface, DPR 1, Large label (36 px), info line A "CPU processing . CPU display . Quarter .
+// LMMSE->Scaled". Segoe UI Semibold at 36 px measures 926.3 px of text for it (722.1 px for 37b8a8cc's "CPU display CPU .
+// Quarter . LMMSE->Scaled"); rasterWidth adds renderLookLabelOverlayImage's padding.
+TEST(LookLabelPolicy, FitFontShrinksARasterWiderThanTheSurface)
+{
+    const int fontPx = look_label::fontPixels(1280, look_label::SizePreset::Large);
+    ASSERT_EQ(36, fontPx);
+    const int fit = look_label::fitWidthPixels(800, look_label::marginPixels(fontPx));
+    ASSERT_EQ(764, fit);
+    const auto rasterWidth = [](double textAt36) {
+        return [textAt36](int px) { return int(textAt36 * px / 36.0 + 0.5) + 2 * qMax(4, qRound(px * 0.55)); };
+    };
+    const auto newLine = rasterWidth(926.3);
+    ASSERT_TRUE(newLine(fontPx) > 800);   // unfitted it is wider than the whole surface
+    const int fitted = look_label::fittedFontPixels(fontPx, fit, newLine);
+    ASSERT_EQ(28, fitted);
+    ASSERT_TRUE(newLine(fitted) <= fit);
+    ASSERT_TRUE(newLine(fitted + 1) > fit);
+    // A raster that already fits keeps its size (the base line, 762 px).
+    ASSERT_EQ(fontPx, look_label::fittedFontPixels(fontPx, fit, rasterWidth(722.1)));
+
+    // fitFontPixels: fontPx when it fits, when nothing can fit, or at the floor; otherwise scaled down, at least one smaller.
+    ASSERT_EQ(36, look_label::fitFontPixels(36, 764, 764));
+    ASSERT_EQ(36, look_label::fitFontPixels(36, 900, 0));
+    ASSERT_EQ(36, look_label::fitFontPixels(36, 900, -5));
+    ASSERT_EQ(35, look_label::fitFontPixels(36, 765, 764));
+    ASSERT_EQ(27, look_label::fitFontPixels(36, 1000, 764));
+    ASSERT_EQ(look_label::minFitFontPixels(), look_label::fitFontPixels(36, 100000, 10));
+    ASSERT_EQ(look_label::minFitFontPixels(), look_label::fitFontPixels(look_label::minFitFontPixels(), 900, 100));
+    ASSERT_EQ(5, look_label::fitFontPixels(5, 900, 100));   // already under the floor: left alone
+    const int big = std::numeric_limits<int>::max();
+    ASSERT_EQ(big - 1, look_label::fitFontPixels(big, big, big - 1));   // 64-bit product, no overflow
+    // fitWidthPixels: the surface less the right margin, never below 0; a negative margin counts as 0.
+    ASSERT_EQ(0, look_label::fitWidthPixels(10, 36));
+    ASSERT_EQ(800, look_label::fitWidthPixels(800, -5));
+    ASSERT_EQ(0, look_label::fitWidthPixels(-3, 0));
+    ASSERT_EQ(big, look_label::fitWidthPixels(big, 0));
+    // fittedFontPixels ends: a raster that never fits stops at the floor; an empty raster (no text) keeps the size.
+    ASSERT_EQ(look_label::minFitFontPixels(), look_label::fittedFontPixels(36, 10, [](int) { return 1000; }));
+    ASSERT_EQ(36, look_label::fittedFontPixels(36, 764, [](int) { return 0; }));
+}
+
+// r1b (adversary A1 siblings GraphicsZoomView.cpp:148/166, GpuDisplayViewport.cpp:1179, GpuDisplayWindow.cpp:2507): every
+// surface rasterises through the fitted renderer and keys its cache on the fit width, so a narrower surface re-fits.
+// GraphicsZoomView::refreshLookLabelPixmap serves drawForeground and paintLookLabel, which GpuDisplayViewport::paintGL calls.
+TEST(LookLabelWiring, BothSurfacesFitTheRasterToTheSurfaceWidth)
+{
+    const QString zoom = readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.cpp"));
+    const QString refresh = functionBody(zoom, QStringLiteral("QRect GraphicsZoomView::refreshLookLabelPixmap()"));
+    ASSERT_EQ(1, int(refresh.count(QStringLiteral(
+        "const int fitWidth = look_label::fitWidthPixels( deviceSize.width(), look_label::marginPixels( fontPx ) );"))));
+    ASSERT_EQ(1, int(refresh.count(QStringLiteral("|| m_lookLabelPixmapFitWidth != fitWidth )"))));
+    ASSERT_EQ(1, int(refresh.count(QStringLiteral(
+        "m_lookLabelPixmap = QPixmap::fromImage( renderLookLabelOverlayImageFitted( m_lookLabelText, fontPx, fitWidth ) );"))));
+    ASSERT_EQ(1, int(refresh.count(QStringLiteral("m_lookLabelPixmapFitWidth = fitWidth;"))));
+    ASSERT_FALSE(zoom.contains(QStringLiteral("renderLookLabelOverlayImage(")));
+    ASSERT_TRUE(readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.h")).contains(QStringLiteral("int m_lookLabelPixmapFitWidth = -1;")));
+
+    const QString gpu = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    const QString draw = functionBody(gpu, QStringLiteral("void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)"));
+    ASSERT_EQ(1, int(draw.count(QStringLiteral("const int fitWidth = look_label::fitWidthPixels(fbw, look_label::marginPixels(fontPx));"))));
+    ASSERT_EQ(1, int(draw.count(QStringLiteral("|| m_lookLabelImageFitWidth != fitWidth )"))));
+    ASSERT_EQ(1, int(draw.count(QStringLiteral("m_lookLabelImage = renderLookLabelOverlayImageFitted(m_lookLabelText, fontPx, fitWidth)"))));
+    ASSERT_EQ(1, int(draw.count(QStringLiteral("m_lookLabelImageFitWidth = fitWidth;"))));
+    ASSERT_FALSE(gpu.contains(QStringLiteral("renderLookLabelOverlayImage(")));
+    ASSERT_TRUE(readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.h")).contains(QStringLiteral("int m_lookLabelImageFitWidth = -1;")));
+
+    const QString overlay = readRepoFile(QStringLiteral("platform/qt/LookLabelOverlay.cpp"));
+    const QString fitted =
+        functionBody(overlay, QStringLiteral("QImage renderLookLabelOverlayImageFitted( const QString &text, int fontPx, int maxWidthPx )"));
+    ASSERT_TRUE(fitted.contains(QStringLiteral("look_label::fittedFontPixels( fontPx, maxWidthPx,")));
+    ASSERT_TRUE(fitted.contains(QStringLiteral("image = renderLookLabelOverlayImage( text, candidate );")));
+    ASSERT_TRUE(readRepoFile(QStringLiteral("platform/qt/LookLabelOverlay.h")).contains(QStringLiteral(
+        "QImage renderLookLabelOverlayImageFitted( const QString &text, int fontPx, int maxWidthPx );")));
+}

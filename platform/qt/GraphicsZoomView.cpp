@@ -124,13 +124,18 @@ QRect GraphicsZoomView::refreshLookLabelPixmap()
     const qreal dpr = viewport()->devicePixelRatioF();
     const QSize deviceSize( qRound( viewport()->width() * dpr ), qRound( viewport()->height() * dpr ) );
     const int fontPx = look_label::fontPixels( deviceSize.height(), look_label::activeSizePreset() );
-    if( m_lookLabelPixmapText != m_lookLabelText || m_lookLabelPixmapFontPx != fontPx || m_lookLabelPixmapDpr != dpr )
+    // PLAYBACK-INFO-LABEL-CPU-WORDING-1 r1b (adversary A1 on 93e5e38c): a raster wider than the viewport was clipped here while the
+    // whole text was reported as drawn; it is redrawn smaller to fit, and a resize to another width re-fits it.
+    const int fitWidth = look_label::fitWidthPixels( deviceSize.width(), look_label::marginPixels( fontPx ) );
+    if( m_lookLabelPixmapText != m_lookLabelText || m_lookLabelPixmapFontPx != fontPx || m_lookLabelPixmapDpr != dpr
+        || m_lookLabelPixmapFitWidth != fitWidth )
     {
-        m_lookLabelPixmap = QPixmap::fromImage( renderLookLabelOverlayImage( m_lookLabelText, fontPx ) );
+        m_lookLabelPixmap = QPixmap::fromImage( renderLookLabelOverlayImageFitted( m_lookLabelText, fontPx, fitWidth ) );
         m_lookLabelPixmap.setDevicePixelRatio( dpr );
         m_lookLabelPixmapText = m_lookLabelText;
         m_lookLabelPixmapFontPx = fontPx;
         m_lookLabelPixmapDpr = dpr;
+        m_lookLabelPixmapFitWidth = fitWidth;
     }
     if( m_lookLabelPixmap.isNull() ) return QRect();
     const QRect deviceRect = lookLabelDeviceRect( deviceSize, fontPx );

@@ -231,6 +231,30 @@ TEST(PlaybackInfoLabel, CpuWordingNamesProcessingAndDisplay)
     }
 }
 
+// r1b (adversary advisory A2 on 93e5e38c): the qualifier was matched before compose turned field newlines into spaces, so a badge
+// "CPU\n-\nscopes active" put the word after the qualifier. pipelineField flattens CR and LF to spaces before it looks.
+// (Advisory A3, a qualifier index past 2^31 narrowed to int, is fixed by a qsizetype index; pinned in the source.)
+TEST(PlaybackInfoLabel, CpuWordingQualifierMatchedAfterNewlinesFlatten)
+{
+    playback_info_label::Facts f;
+    f.gpuDisplay = false;
+    for ( const char *badge : { "CPU\n-\nscopes active", "CPU\r-\rscopes active", "CPU\n- scopes active" } )
+    {
+        f.processingBadge = QString::fromLatin1(badge);
+        const QString field = playback_info_label::pipelineField(f);
+        ASSERT_TRUE(field.startsWith(QStringLiteral("CPU processing")));
+        ASSERT_TRUE(field.endsWith(dot() + QStringLiteral("CPU display")));
+        ASSERT_FALSE(field.contains(QLatin1Char('\n')));
+        ASSERT_FALSE(field.contains(QLatin1Char('\r')));
+    }
+    f.processingBadge = QStringLiteral("CPU\n-\nscopes active");
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing - scopes active") + dot() + QStringLiteral("CPU display"), playback_info_label::pipelineField(f));
+    const QString policy = readRepoFile(QStringLiteral("platform/qt/PlaybackInfoLabelPolicy.h"));
+    const QString body = functionBody(policy, QStringLiteral("inline QString pipelineField( const Facts &facts )"));
+    ASSERT_TRUE(body.contains(QStringLiteral("const qsizetype qualifier = processing.indexOf( QStringLiteral( \" - \" ) );")));
+    ASSERT_TRUE(body.contains(QStringLiteral("return text;")));
+}
+
 TEST(PlaybackInfoLabel, DualIsoOmittedForNonDualIsoClip)
 {
     playback_info_label::Facts f = ownerFacts();

@@ -93,10 +93,14 @@ inline QString pipelineField( const Facts &facts )
     // halves, processing first: "CPU processing . CPU display"; a badge qualifier stays after the word ("CPU processing - scopes active").
     const QString display = facts.gpuDisplay ? QStringLiteral( "GPU display" ) : QStringLiteral( "CPU display" );
     QString text = display;
-    QString processing = facts.processingBadge.trimmed();
+    // r1b (adversary A2/A3 on 93e5e38c): compose turns field newlines into spaces later, so they are flattened before the
+    // qualifier is looked for; the index is a qsizetype, never narrowed.
+    QString processing = facts.processingBadge;
+    processing.replace( QLatin1Char( '\r' ), QLatin1Char( ' ' ) ).replace( QLatin1Char( '\n' ), QLatin1Char( ' ' ) );
+    processing = processing.trimmed();
     if( !processing.isEmpty() )
     {
-        const int qualifier = processing.indexOf( QStringLiteral( " - " ) );
+        const qsizetype qualifier = processing.indexOf( QStringLiteral( " - " ) );
         processing.insert( qualifier < 0 ? processing.size() : qualifier, QStringLiteral( " processing" ) );
         text = processing + separator() + display;
     }

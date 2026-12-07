@@ -2466,12 +2466,17 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
 
     // Rasterise only when the text or the size changes; every other paint reuses the texture.
     const int fontPx = look_label::fontPixels(fbh, look_label::activeSizePreset());
-    if ( m_lookLabelImageText != m_lookLabelText || m_lookLabelImageFontPx != fontPx )
+    // PLAYBACK-INFO-LABEL-CPU-WORDING-1 r1b (adversary A1 on 93e5e38c): a raster wider than the framebuffer was squeezed into the
+    // clamped quad; it is redrawn smaller to fit, so the quad stays 1:1, and a resize to another width re-fits it.
+    const int fitWidth = look_label::fitWidthPixels(fbw, look_label::marginPixels(fontPx));
+    if ( m_lookLabelImageText != m_lookLabelText || m_lookLabelImageFontPx != fontPx
+         || m_lookLabelImageFitWidth != fitWidth )
     {
-        m_lookLabelImage = renderLookLabelOverlayImage(m_lookLabelText, fontPx)
+        m_lookLabelImage = renderLookLabelOverlayImageFitted(m_lookLabelText, fontPx, fitWidth)
                                .convertToFormat(QImage::Format_RGBA8888_Premultiplied);
         m_lookLabelImageText = m_lookLabelText;
         m_lookLabelImageFontPx = fontPx;
+        m_lookLabelImageFitWidth = fitWidth;
         m_lookLabelTextureDirty = true;
     }
     if ( m_lookLabelImage.isNull() ) return;

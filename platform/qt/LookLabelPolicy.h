@@ -432,6 +432,41 @@ inline QRect overlayRectAbove( const QSize &surface, const QSize &label, int mar
     return QRect( x, y, w, h );
 }
 
+/*! PLAYBACK-INFO-LABEL-CPU-WORDING-1 r1b (adversary A1 on 93e5e38c): a label raster wider than its surface was clipped by the
+ *  CPU blit (which still reported the whole text as drawn) and squeezed by the GPU window. The widest raster a surface this many
+ *  device pixels wide shows whole with its right margin: the width less the margin, never below 0 (a negative margin is 0). */
+inline int fitWidthPixels( int surfaceWidthPx, int margin )
+{
+    return static_cast<int>( qMax<qint64>( 0, qint64( surfaceWidthPx ) - qMax( 0, margin ) ) );
+}
+
+/*! The smallest text height fitting shrinks to; a narrower surface keeps overlayRectAbove's clamp. */
+inline constexpr int minFitFontPixels() { return 8; }
+
+/*! The next text height to try for a raster labelWidthPx wide at fontPx when maxWidthPx fit: fontPx scaled by
+ *  maxWidthPx / labelWidthPx (rounded down, 64-bit), at least one smaller, never under minFitFontPixels. fontPx itself when the
+ *  raster fits, when nothing can fit (maxWidthPx <= 0), or when fontPx is already at or under the floor. */
+inline int fitFontPixels( int fontPx, int labelWidthPx, int maxWidthPx )
+{
+    if( fontPx <= minFitFontPixels() || maxWidthPx <= 0 || labelWidthPx <= maxWidthPx ) return fontPx;
+    const qint64 scaled = qint64( fontPx ) * maxWidthPx / labelWidthPx;   // labelWidthPx > maxWidthPx > 0
+    return static_cast<int>( qMax<qint64>( minFitFontPixels(), qMin<qint64>( scaled, qint64( fontPx ) - 1 ) ) );
+}
+
+/*! The text height a label is drawn at: fontPx, or smaller until widthAt( height ) fits maxWidthPx or the floor is reached.
+ *  Ends: each step is strictly smaller and stops at the floor. The last widthAt call is made at the height returned. */
+template< typename WidthAt >
+inline int fittedFontPixels( int fontPx, int maxWidthPx, WidthAt widthAt )
+{
+    int px = fontPx;
+    for( ;; )
+    {
+        const int next = fitFontPixels( px, widthAt( px ), maxWidthPx );
+        if( next == px ) return px;
+        px = next;
+    }
+}
+
 /*! \brief Where a label of size `label` sits on a surface of size `surface` (both device pixels,
  *  top-left origin): the bottom-right corner, `margin` in from both edges. Clamped so it never
  *  leaves the surface; empty when the surface or the label is empty. */

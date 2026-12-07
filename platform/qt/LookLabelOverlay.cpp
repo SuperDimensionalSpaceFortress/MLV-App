@@ -4,6 +4,7 @@
  */
 
 #include "LookLabelOverlay.h"
+#include "LookLabelPolicy.h"
 
 #include <QColor>
 #include <QFont>
@@ -72,4 +73,17 @@ QImage renderLookLabelOverlayImage( const QString &text, int fontPx )
     }
     painter.end();
     return image;
+}
+
+QImage renderLookLabelOverlayImageFitted( const QString &text, int fontPx, int maxWidthPx )
+{
+    // fittedFontPixels makes its last width query at the height it returns, so the image rendered there is the one kept.
+    QImage image;
+    int imagePx = 0;
+    const int px = look_label::fittedFontPixels( fontPx, maxWidthPx, [&]( int candidate ) {
+        image = renderLookLabelOverlayImage( text, candidate );
+        imagePx = candidate;
+        return image.width();
+    } );
+    return imagePx == px ? image : renderLookLabelOverlayImage( text, px );
 }

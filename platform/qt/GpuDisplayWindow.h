@@ -487,6 +487,7 @@ private:
     QString m_lookLabelText;
     QString m_lookLabelImageText;
     int m_lookLabelImageFontPx = 0;
+    int m_lookLabelImageFitWidth = -1;   // r1b: the framebuffer width the image was fitted to (look_label::fitWidthPixels)
     QImage m_lookLabelImage;
     QOpenGLTexture *m_lookLabelTexture = nullptr;
     bool m_lookLabelTextureDirty = false;
