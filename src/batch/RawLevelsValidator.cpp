@@ -772,8 +772,8 @@ QString linearisationDigest( mlvObject_t *mlvObject )
 {
     if( !mlvObject->linearise_lut ) return QString();
     QCryptographicHash hash( QCryptographicHash::Sha256 );
-    hash.addData( reinterpret_cast<const char *>( mlvObject->linearise_lut ),
-                  static_cast<int>( MLV_LINEARISE_LUT_ENTRIES * sizeof( uint16_t ) ) );
+    hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>( mlvObject->linearise_lut ),
+                                           static_cast<int>( MLV_LINEARISE_LUT_ENTRIES * sizeof( uint16_t ) ) ) );
     return QStringLiteral( "|v" ) + QString::fromLatin1( hash.result().toHex() );
 }
 
@@ -812,7 +812,12 @@ QString clipKey( mlvObject_t *mlvObject )
                                                         QString::number( mlvObject->RAWI.xRes ),
                                                         QString::number( mlvObject->RAWI.yRes ),
                                                         bytes,
-                                                        mtime ) + chunks + linearisationDigest( mlvObject )
+                                                        mtime ) + chunks
+         /* r15 (sol r14 B5, sibling sweep): the other header fields the decoder unpacks the payload with (the bit depth
+          * and the video class: packed width, LJ92 / JPEG2K) are identity too */
+         + QStringLiteral( "|f%1.%2" ).arg( QString::number( mlvObject->RAWI.raw_info.bits_per_pixel ),
+                                            QString::number( static_cast<qulonglong>( mlvObject->MLVI.videoClass ) ) )
+         + linearisationDigest( mlvObject )
          + payloadDigest( mlvObject ); /* "|h!" stays last: stampMatches tests the key's end */
 }
 

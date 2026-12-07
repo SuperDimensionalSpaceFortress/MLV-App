@@ -2092,6 +2092,17 @@ TEST(RawLevelsValidator, R15B5_TheClipKeyCoversTheCurvTable)
     ASSERT_TRUE( after != before );
     ASSERT_TRUE( h.calls > 0 );
     ASSERT_TRUE( res.action == QStringLiteral( "remeasured" ) );
+    // sibling: the bit depth and the video class the decoder unpacks with are identity too
+    const QString fourteen = rawlevels::clipKey( &clip.video );
+    clip.video.RAWI.raw_info.bits_per_pixel = 12;
+    const QString twelve = rawlevels::clipKey( &clip.video );
+    clip.video.RAWI.raw_info.bits_per_pixel = 14;
+    clip.video.MLVI.videoClass = 1;
+    const QString uncompressed = rawlevels::clipKey( &clip.video );
+    clip.video.MLVI.videoClass = 1 | MLV_VIDEO_CLASS_FLAG_LJ92;
+    ASSERT_TRUE( twelve != fourteen );
+    ASSERT_TRUE( uncompressed != fourteen );
+    ASSERT_TRUE( rawlevels::clipKey( &clip.video ) == fourteen );
 }
 
 // r15 (fable r14 B2): a receipt pair with no provenance (a GUI receipt saved on another clip: both levels, no rawLevels*
