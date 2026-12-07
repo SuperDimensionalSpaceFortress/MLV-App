@@ -20,9 +20,7 @@ Every rule has a mutation test.
 from __future__ import annotations
 
 import ast
-import functools
 import json
-import math
 import re
 import subprocess
 import tempfile
@@ -73,57 +71,101 @@ STUB_EXE = "PresentMon-stub.cmd"
 # DVE-PRESENTMON-STUB-FIXED-LIFETIME-LOAD-1: a stand-in PresentMon that lives a fixed time races the readiness loop's first probe (`while (-not $proc.HasExited)`): under a saturated CPU
 # the stub is already gone when the loop starts, the probe never runs and the csv the probe stub creates is never seen (the same class as the doctrine bus TRAPS entry
 # "a test stand-in that fakes slowness with a fixed delay races the production timeout it is called under", dng-auto-processor 2026-12-06). The double therefore stays alive until the test
-# RELEASES it (a release file the script writes the moment Start-PresentMonCapture returns), with a bounded upper wait so a broken test can never hang CI. The wait is a bounded poll of
-# `if exist` and the stub body holds no delay command at all. r3: the bound is a WALL-CLOCK budget (STUB_BUDGET_SECONDS), turned into a poll count from the cost of one poll measured on
-# this machine (a bare count is a different number of seconds on every machine, and 500000 polls was 14 s: not enough for a stalled pwsh); the stub text holds no path (the release flag is
-# beside the stub, `%~dp0`), so a TEMP with a non-ASCII or a delay-word component cannot break the write or the delay scan; and every live test asserts the probe RAN (probe_calls).
+# RELEASES it (a release file the script writes the moment Start-PresentMonCapture returns), with a bounded upper wait so a broken test can never hang CI.
+# r3: that upper wait is read off a REAL CLOCK, not counted: every poll of `if exist` re-reads %time% (centiseconds, midnight-safe) and the stub leaves once STUB_BUDGET_SECONDS have passed, so
+# the lifetime is the budget plus one poll whatever the host's speed or load (a poll COUNT is a different number of seconds on every machine and moves with load: a count was 14 s, then 100-300 s).
+# The stub text holds no path (the release flag is beside the stub, `%~dp0`), so a TEMP with a non-ASCII, `&` or delay-word component cannot break the write, the launch or the delay scan;
+# every stub is written through write_stub(), which refuses a delay command in the ASSEMBLED text; and every live test asserts the probe RAN (probe_calls).
 STUB_RELEASE_NAME = "stub-release.flag"
 STUB_BUDGET_SECONDS = 120
-STUB_CALIBRATION_POLLS = 50000
-STUB_DELAY_COMMAND = re.compile(r"(?i)\b(ping|timeout|sleep|waitfor|choice|pathping)\b")
+STUB_LOOP_CAP = 20000000  # a safety cap on the iteration count only (below 2**31, where cmd's 32-bit counter wraps); the clock is what bounds the lifetime.
+# The poll is a `goto` loop, not `for /l`: an `exit /b` inside a FOR /L does NOT stop the loop (cmd still counts out the remaining iterations, about 0.5 us each: 10M of them kept a released stub alive 5 s).
+# a delay program, a way to launch one, or a name that hides one. A stub is a few `echo` / `exit` / `if exist` lines and a `for /l` poll.
+STUB_DELAY_COMMAND = re.compile(r"(?i)\b(ping|timeout|sleep|waitfor|choice|pathping|call|start|powershell|pwsh|cscript|wscript|cmd|rundll32|mshta)\b")
+STUB_ENV_EXPANSION = re.compile(r"%(?!%|~dp0)[^%\s]*%")  # %name% can spell any command; %%i (the loop variable) and %~dp0 (the stub's own folder) are the only expansions a stub needs
+_CLOCK_CS = '(1!t:~0,2!-100)*360000+(1!t:~3,2!-100)*6000+(1!t:~6,2!-100)*100+(1!t:~9,2!-100)'  # centiseconds since midnight from the %time% text (leading blank -> 0; 1xx-100 avoids octal 08/09)
 
 
-def live_stub_body(max_polls: int) -> str:
-    """A stub that exits the moment the release flag beside it exists, or after max_polls polls. No path and no delay command in the text."""
+def clock_cs_lines(variable: str, source: str = "time") -> str:
+    """cmd lines that put the centiseconds since midnight of the text in `source` (the %time% clock, or a fake for the sweep) into `variable`. Needs delayed expansion."""
+    return f'set "t=!{source}: =0!"\r\nset /a "{variable}={_CLOCK_CS}"\r\n'
+
+
+def live_stub_body(budget_seconds: float = STUB_BUDGET_SECONDS) -> str:
+    """A stub that exits the moment the release flag beside it exists, or when budget_seconds of wall clock have passed. No path and no delay command in the text."""
+    limit_cs = max(1, round(budget_seconds * 100))
     return ("@echo off\r\n"
-            f'for /l %%i in (1,1,{max_polls}) do if exist "%~dp0{STUB_RELEASE_NAME}" exit /b 0\r\n'
+            f'set "flag=%~dp0{STUB_RELEASE_NAME}"\r\n'
+            "setlocal EnableDelayedExpansion\r\n"
+            + clock_cs_lines("t0")
+            + 'set /a "n=0"\r\n'
+            ":poll\r\n"
+            'if exist "!flag!" exit /b 0\r\n'
+            + clock_cs_lines("now")
+            + 'set /a "el=now-t0"\r\n'
+            'if !el! lss 0 set /a "el+=8640000"\r\n'
+            f"if !el! geq {limit_cs} exit /b 0\r\n"
+            'set /a "n+=1"\r\n'
+            f"if !n! lss {STUB_LOOP_CAP} goto poll\r\n"
             "exit /b 0\r\n")
 
 
-def polls_for_budget(budget_seconds: float, poll_seconds: float) -> int:
-    """The poll count whose lifetime (count x one poll) is at least the budget and less than the budget plus one poll."""
-    return max(1, math.ceil(budget_seconds / poll_seconds))
+def stub_delay_lines(body: str) -> list[str]:
+    """The lines of a .cmd stub that run a delay (or hide one): carets are stripped (`pi^ng` is ping), comment lines (`rem`, `::`) are not code, `%name%` expansions are refused."""
+    bad: list[str] = []
+    for raw in body.splitlines():
+        line = raw.replace("^", "")
+        code = line.lstrip().lstrip("@(").lstrip().lower()
+        if code.startswith("rem ") or code == "rem" or code.startswith("::"):
+            continue
+        if STUB_DELAY_COMMAND.search(line) or STUB_ENV_EXPANSION.search(line):
+            bad.append(raw)
+    return bad
 
 
-def run_stub_unreleased(polls: int) -> float:
-    """Seconds a stub of `polls` polls takes to run out with no release flag (the real cmd.exe loop)."""
+def assert_stub_has_no_delay(body: str) -> None:
+    lines = stub_delay_lines(body)
+    if lines:
+        raise AssertionError(f"a stub with a fixed delay (or a name that can hide one) is the shape that raced: {lines!r}")
+
+
+def write_stub(path: Path, body: str) -> None:
+    """The ONE way this file puts a stub on disk: the ASSEMBLED body is checked, then written (ASCII: the body holds no path)."""
+    assert_stub_has_no_delay(body)
+    path.write_text(body, encoding="ascii")
+
+
+def run_stub_unreleased(budget_seconds: float) -> float:
+    """Seconds a live stub of that budget takes to leave with no release flag (the real cmd.exe loop). cwd is the stub's folder and the command is the bare name, so no path reaches cmd's parser."""
     with tempfile.TemporaryDirectory(prefix="dve-pm-cal-") as tmp:
-        stub = Path(tmp) / "cal.cmd"
-        stub.write_text(live_stub_body(polls), encoding="ascii")
+        write_stub(Path(tmp) / "cal.cmd", live_stub_body(budget_seconds))
         started = time.perf_counter()
-        subprocess.run(["cmd", "/c", str(stub)], check=True, capture_output=True, timeout=300)
+        subprocess.run(["cmd", "/d", "/c", ".\\cal.cmd"], cwd=tmp, check=True, capture_output=True, timeout=600)
         return time.perf_counter() - started
 
 
-@functools.lru_cache(maxsize=1)
-def poll_seconds() -> float:
-    """The measured cost of one iteration of the stub's loop (best of two runs; cmd.exe start-up is inside it, so it can only over-state the cost and shorten the lifetime)."""
-    return min(run_stub_unreleased(STUB_CALIBRATION_POLLS) for _ in range(2)) / STUB_CALIBRATION_POLLS
-
-
-def stub_max_polls() -> int:
-    return polls_for_budget(STUB_BUDGET_SECONDS, poll_seconds())
-
-
 def _flatten_text(node: ast.AST) -> str | None:
-    """The text a string expression builds, or None when it is not a plain string expression: literals (adjacent ones are already one node), f-strings, `+` chains."""
+    """The text a string expression builds, or None when it is not a plain string expression: literals (adjacent ones are already one node), f-strings (a formatted literal is inlined,
+    anything else is a placeholder), `+` chains and `"sep".join([...])` of those."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.JoinedStr):
-        return "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in node.values)
+        parts: list[str] = []
+        for v in node.values:
+            if isinstance(v, ast.Constant):
+                parts.append(str(v.value))
+            elif isinstance(v, ast.FormattedValue):
+                inner = _flatten_text(v.value)
+                parts.append(inner if inner is not None else "{}")
+        return "".join(parts)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         left, right = _flatten_text(node.left), _flatten_text(node.right)
         return None if left is None or right is None else left + right
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join" and len(node.args) == 1
+            and isinstance(node.args[0], (ast.List, ast.Tuple))):
+        sep = _flatten_text(node.func.value)
+        items = [_flatten_text(e) for e in node.args[0].elts]
+        return None if sep is None or any(i is None for i in items) else sep.join(items)  # type: ignore[arg-type]
     return None
 
 
@@ -138,8 +180,8 @@ def stub_expression_texts(source: str) -> list[str]:
 
 
 def stub_delay_findings(source: str) -> list[str]:
-    """Every stub text in `source` that holds a delay command, read from the ASSEMBLED text, not from the source lines."""
-    return [text for text in stub_expression_texts(source) if STUB_DELAY_COMMAND.search(text)]
+    """Every stub text in `source` that holds a delay command, read from the ASSEMBLED text, not from the source lines. (A headerless body or one built at run time is caught by write_stub.)"""
+    return [text for text in stub_expression_texts(source) if stub_delay_lines(text)]
 
 
 def ps(path: Path) -> str:
@@ -268,10 +310,9 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
         (d / "legOut").mkdir()
         self.addCleanup(self.release_stub, d)
         if stub_body is None:
-            stub_body = live_stub_body(stub_max_polls())
+            stub_body = live_stub_body()
         # the guard reads the ASSEMBLED body of every stub this harness launches, however its text was put together
-        self.assertIsNone(STUB_DELAY_COMMAND.search(stub_body), stub_body)
-        (d / "cache" / STUB_EXE).write_text(stub_body, encoding="ascii")
+        write_stub(d / "cache" / STUB_EXE, stub_body)
         body = text if text is not None else TEMPLATE
         early_exit = ""
         if exited_before_probe:
@@ -303,7 +344,7 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
             + "try { $proc = Start-PresentMonCapture $presentMonPath } finally {\n"
             f"    [IO.File]::WriteAllText('{ps(d / 'cache' / STUB_RELEASE_NAME)}', '1')\n"
             "}\n"
-            "[void]$proc.WaitForExit(20000)\n"
+            "if (-not $proc.WaitForExit(20000)) { throw 'the stub was still alive 20 s after its release' }\n"
             "Write-Output ('SEEN=' + $presentMonStreams['csvSeenDuringReadiness'])\n", encoding="utf-8")
         proc = run_pwsh(["-File", str(script)])
         return proc.returncode, {}, d, proc.stdout + proc.stderr
@@ -314,33 +355,37 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
         self.assertIn("stub-stdout-line", (d / "legOut" / "presentmon-stdout.txt").read_text(encoding="utf-8"))
         self.assertIn("stub-stderr-line", (d / "legOut" / "presentmon-stderr.txt").read_text(encoding="utf-8"))
 
+    def seen(self, out: str) -> list[str]:
+        """The value(s) the script PRINTED as its SEEN answer: one per line that begins with SEEN= (the same text inside a warning or a trace is not the answer)."""
+        return re.findall(r"(?m)^SEEN=(\w+)\s*$", out)
+
     def test_a_csv_that_appears_while_readiness_is_awaited_is_noted(self) -> None:
         # a live stub (alive until the script releases it, never a fixed lifetime), so the readiness loop always runs; the probe stub creates the csv on its first answer
         code, _s, d, out = self.run_start("seen", None, create_csv_in_probe=True)
         self.assertEqual(code, 0, out)
-        self.assertIn("SEEN=True", out)
+        self.assertEqual(self.seen(out), ["True"], out)
         self.assertEqual(self.probe_calls(d), 1, "the probe must have run: SEEN=True only means something when the stub was alive at the loop's first check")
-        self.assertIsNone(STUB_DELAY_COMMAND.search((d / "cache" / STUB_EXE).read_text(encoding="ascii")))
+        self.assertEqual(stub_delay_lines((d / "cache" / STUB_EXE).read_text(encoding="ascii")), [])
 
     def test_a_csv_that_never_appears_is_not_noted(self) -> None:
         code, _s, d, out = self.run_start("unseen", None)
         self.assertEqual(code, 0, out)
-        self.assertIn("SEEN=False", out)
+        self.assertEqual(self.seen(out), ["False"], out)
         self.assertEqual(self.probe_calls(d), 1, "the probe must have run: SEEN=False from a stub that exited first is the same text as a probe that found no csv")
-        self.assertIsNone(STUB_DELAY_COMMAND.search((d / "cache" / STUB_EXE).read_text(encoding="ascii")))
+        self.assertEqual(stub_delay_lines((d / "cache" / STUB_EXE).read_text(encoding="ascii")), [])
 
     def test_a_process_that_exited_before_the_first_probe_skips_the_probe_so_a_probe_made_csv_is_not_seen(self) -> None:
         # the characterization of the race: why the stub of the two tests above must still be ALIVE at the loop's first check (no fixed lifetime can promise that under load)
         code, _s, d, out = self.run_start("exited-probe-csv", None, create_csv_in_probe=True, exited_before_probe=True)
         self.assertEqual(code, 0, out)
-        self.assertIn("SEEN=False", out)
+        self.assertEqual(self.seen(out), ["False"], out)
         self.assertEqual(self.probe_calls(d), 0, "the characterization: the loop never probed")
 
     def test_a_csv_the_process_wrote_before_it_exited_is_seen_even_when_the_loop_never_probes(self) -> None:
         # the product's own ordering (a real PresentMon that writes its csv and exits at once) is classified right by the check after the loop
         code, _s, _d, out = self.run_start("exited-own-csv", None, exited_before_probe=True, csv_written_by_process=True)
         self.assertEqual(code, 0, out)
-        self.assertIn("SEEN=True", out)
+        self.assertEqual(self.seen(out), ["True"], out)
 
     def test_the_live_stub_is_alive_at_the_first_probe_so_the_probe_runs_exactly_once(self) -> None:
         # r3 (sol A1/A2): a positive or a negative outcome only means something when the probe ran; a stub that exited first made the negative test green for the wrong reason
@@ -348,81 +393,120 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
             code, _s, d, out = self.run_start(name, None, create_csv_in_probe=create)
             self.assertEqual(code, 0, out)
             self.assertEqual(self.probe_calls(d), 1, out)
-            self.assertIn(f"SEEN={create}", out)
+            self.assertEqual(self.seen(out), [str(create)], out)
 
     def test_a_temp_path_with_a_non_ascii_character_does_not_break_the_live_fixture(self) -> None:
         # r3 (sol A3): C:\Users\Jos<e acute>\AppData\Local\Temp is a valid TEMP; the stub text carries no path, so no encoding can fail
         code, _s, d, out = self.run_start("Jos\u00e9", None, create_csv_in_probe=True)
         self.assertEqual(code, 0, out)
-        self.assertIn("SEEN=True", out)
+        self.assertEqual(self.seen(out), ["True"], out)
         self.assertEqual(self.probe_calls(d), 1, out)
 
     def test_a_temp_path_with_a_delay_word_is_not_read_as_a_delay_command(self) -> None:
-        # r3 (sol A3): C:\Temp\Sleep is a valid TEMP; the delay scan reads the stub text, which must not contain the path
+        # r3 (sol A3): C:\Temp\Sleep is a valid TEMP; the delay scan reads the stub text, which must not contain the path. The probe must have run here too (sol A3 on ace6f3dd).
         code, _s, d, out = self.run_start("Sleep", None)
         self.assertEqual(code, 0, out)
-        self.assertIsNone(STUB_DELAY_COMMAND.search((d / "cache" / STUB_EXE).read_text(encoding="ascii")))
+        self.assertEqual(self.seen(out), ["False"], out)
+        self.assertEqual(self.probe_calls(d), 1, out)
+        self.assertEqual(stub_delay_lines((d / "cache" / STUB_EXE).read_text(encoding="ascii")), [])
+
+    def test_a_temp_path_with_an_ampersand_and_a_space_does_not_break_the_live_fixture(self) -> None:
+        # the stub is a file in a folder named like this and the release flag is found beside it by %~dp0 inside quotes
+        code, _s, d, out = self.run_start("R & D Sleep", None, create_csv_in_probe=True)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.seen(out), ["True"], out)
+        self.assertEqual(self.probe_calls(d), 1, out)
 
     def test_a_stub_with_a_delay_is_refused_whatever_way_its_text_was_assembled(self) -> None:
-        # r3 (sol A4): the guard reads the ASSEMBLED body, so a delay built from adjacent literals, a join or an f-string cannot slip past it
+        # r3 (sol A4): the guard reads the ASSEMBLED body, so a delay built from adjacent literals, a join, an f-string, a caret spelling, a %variable% or a call cannot slip past it
+        # (the header is built from two pieces so the static scan below does not read these deliberate delays as stubs of this file)
+        header = "@echo" + " off\r\n"
         delay_line = " ".join(["ping", "-n", "4", "127.0.0.1", ">nul"])
-        with self.assertRaises(AssertionError):
-            self.run_start("delayed", "@echo off\r\n" + delay_line + "\r\nexit /b 0\r\n")
+        bodies = {
+            "joined": header + delay_line + "\r\nexit /b 0\r\n",
+            "caret": header + "pi^ng -n 4 127.0.0.1 >nul\r\nexit /b 0\r\n",
+            "variable": header + "%comspec% /c exit /b 0\r\nexit /b 0\r\n",
+            "call": header + "call other.cmd\r\nexit /b 0\r\n",
+            "headerless": delay_line + "\r\n",
+        }
+        for label, body in bodies.items():
+            with self.subTest(label):
+                with self.assertRaises(AssertionError):
+                    self.run_start("delayed-" + label, body)
 
-    def test_the_live_stub_holds_no_fixed_delay_no_path_and_is_bounded(self) -> None:
-        body = live_stub_body(stub_max_polls())
-        self.assertIsNone(STUB_DELAY_COMMAND.search(body), body)
+    def test_a_comment_that_names_a_delay_word_is_not_a_delay(self) -> None:
+        # the reciprocal (sol A4): `rem sleep is disabled` runs nothing
+        code, _s, _d, out = self.run_start("rem-comment", "@echo off\r\nrem sleep is disabled\r\nexit /b 0\r\n")
+        self.assertEqual(code, 0, out)
+
+    def test_the_live_stub_holds_no_fixed_delay_no_path_and_is_bounded_by_the_clock(self) -> None:
+        body = live_stub_body()
+        self.assertEqual(stub_delay_lines(body), [], body)
         self.assertIn("if exist", body, "the stub waits for the release file")
         self.assertIn("%~dp0" + STUB_RELEASE_NAME, body, "the release flag is found beside the stub, never by a path baked into the text")
         self.assertIsNone(re.search(r"[A-Za-z]:[\\/]", body), "no drive path in the stub text")
+        self.assertIn("!time:", body, "the bound is read off the real clock")
+        self.assertIn(f"geq {STUB_BUDGET_SECONDS * 100} exit /b 0", body, "the stub leaves when the budget has passed")
+        self.assertLess(STUB_LOOP_CAP, 2 ** 31, "the iteration cap is only a safety: cmd's 32-bit counter wraps past 2**31")
+        self.assertNotIn("for /l", body.lower(), "an exit inside FOR /L does not stop the loop: the released stub would linger")
         body.encode("ascii")
 
-    def test_sweep_the_stub_lifetime_covers_every_stall_below_the_budget_and_never_runs_past_it(self) -> None:
-        # TIMING_SWEEP (fake clock, no real sleep): the cost of one poll swept 5..200 us (the measured idle cost is about 30 us; a saturated host is several times that) x how long pwsh is stalled
-        # before the readiness loop's first probe, swept 0..the budget in budget/24 steps and at budget - one poll. The stub must be alive at the first probe for every stall below the budget, and
-        # its worst-case lifetime must stay within the budget plus one poll (a broken test can never hang CI).
-        points = 0
-        for poll_us in range(5, 205, 5):
-            poll = poll_us / 1e6
-            cap = polls_for_budget(STUB_BUDGET_SECONDS, poll)
-            lifetime = cap * poll
-            self.assertGreaterEqual(lifetime, STUB_BUDGET_SECONDS, poll_us)
-            self.assertLess(lifetime, STUB_BUDGET_SECONDS + poll + 1e-9, poll_us)
-            stalls = [STUB_BUDGET_SECONDS * k / 24 for k in range(0, 24)] + [STUB_BUDGET_SECONDS - poll]
-            for stall in stalls:
-                points += 1
-                self.assertLess(stall, lifetime, f"stub gone before the first probe: poll={poll_us}us stall={stall}s")
-        self.assertEqual(points, 40 * 25)
-        # the bare count this card started from is NOT enough on a fast host: 500000 polls at 5 us is 2.5 s
-        self.assertLess(500000 * 5e-6, STUB_BUDGET_SECONDS / 10)
+    def test_sweep_the_clock_arithmetic_over_every_hour_and_the_octal_digits(self) -> None:
+        # TIMING_SWEEP (real cmd.exe code, no sleep): the stub's own centisecond expression, fed fake %time% texts instead of the clock: 24 hours (the blank-padded 0..9 as cmd prints them and the
+        # two-digit ones) x minutes/seconds/centiseconds that include 08 and 09 (octal traps) = 24 * 7 * 2 points, compared with exact arithmetic; then the midnight wrap of the elapsed time
+        cases: list[tuple[str, int]] = []
+        for hour in range(24):
+            for minute, second, centi in ((0, 0, 0), (8, 9, 8), (9, 8, 9), (30, 45, 67), (59, 59, 99), (1, 2, 3), (10, 20, 30)):
+                for fmt in ("{h:2d}:{m:02d}:{s:02d}.{c:02d}", "{h:02d}:{m:02d}:{s:02d},{c:02d}"):
+                    cases.append((fmt.format(h=hour, m=minute, s=second, c=centi), hour * 360000 + minute * 6000 + second * 100 + centi))
+        lines = ["@echo off", "setlocal EnableDelayedExpansion"]
+        for text, _expected in cases:
+            lines.append(f'set "fake={text}"')
+            lines.append(clock_cs_lines("now", "fake").replace("\r\n", "\n").rstrip("\n"))
+            lines.append("echo !now!")
+        for t0, now, expected in ((8639900, 100, 200), (100, 700, 600), (8640000 - 1, 0, 1)):
+            lines.append(f"set /a \"t0={t0}\"")
+            lines.append(f"set /a \"now={now}\"")
+            lines.append('set /a "el=now-t0"')
+            lines.append('if !el! lss 0 set /a "el+=8640000"')
+            lines.append("echo !el!")
+        with tempfile.TemporaryDirectory(prefix="dve-pm-clk-") as tmp:
+            script = Path(tmp) / "clock.cmd"
+            script.write_text("\r\n".join(lines) + "\r\n", encoding="ascii")
+            done = subprocess.run(["cmd", "/d", "/c", ".\\clock.cmd"], cwd=tmp, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        values = [int(v) for v in done.stdout.split()]
+        self.assertEqual(len(cases), 24 * 7 * 2)
+        self.assertEqual(values[:len(cases)], [expected for _text, expected in cases])
+        self.assertEqual(values[len(cases):], [200, 600, 1])
 
-    def test_the_real_stub_loop_costs_one_poll_each_so_the_budget_is_what_it_says(self) -> None:
-        # scaling ratio over the real cmd.exe loop at n, 2n and 4n polls with no release flag (the stub runs out): time is linear in the poll count, and the measured cost of a poll
-        # (the calibration) predicts the run time within an order of magnitude on either side, so STUB_BUDGET_SECONDS is a real number of seconds and not a hope
-        n = 20000
-        t1, t2, t4 = (min(run_stub_unreleased(n * k) for _ in range(2)) for k in (1, 2, 4))
-        self.assertGreater(t4 / t1, 2.0, (t1, t2, t4))
-        self.assertLess(t4 / t1, 8.0, (t1, t2, t4))
+    def test_the_real_stub_leaves_when_its_wall_clock_budget_has_passed(self) -> None:
+        # TIMING_SWEEP + scaling ratio over the real cmd.exe loop: budgets of 1, 2 and 4 s with no release flag. The stub leaves no earlier than the budget (to the clock's centisecond) and, however
+        # the host is loaded, within a bounded margin after it (the clock is re-read every poll); the elapsed time is linear in the budget.
+        t1, t2, t4 = (run_stub_unreleased(budget) for budget in (1, 2, 4))
+        for budget, took in ((1, t1), (2, t2), (4, t4)):
+            self.assertGreaterEqual(took, budget - 0.05, (budget, took))
+            self.assertLess(took, budget + 10, (budget, took))
+        self.assertGreater(t4 / t1, 1.8, (t1, t2, t4))
+        self.assertLess(t4 / t1, 6.0, (t1, t2, t4))
         self.assertGreater(t2 / t1, 1.2, (t1, t2, t4))
-        predicted = n * poll_seconds()
-        self.assertGreater(t1, predicted / 10, (t1, predicted))
-        self.assertLess(t1, predicted * 10, (t1, predicted))
 
     def test_the_real_stub_exits_at_once_when_released(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dve-pm-rel-") as tmp:
-            stub = Path(tmp) / "rel.cmd"
-            stub.write_text(live_stub_body(stub_max_polls()), encoding="ascii")
+            write_stub(Path(tmp) / "rel.cmd", live_stub_body())
             (Path(tmp) / STUB_RELEASE_NAME).write_text("1", encoding="ascii")
             started = time.perf_counter()
-            subprocess.run(["cmd", "/c", str(stub)], check=True, capture_output=True, timeout=60)
-            self.assertLess(time.perf_counter() - started, 30, "a released stub leaves within the first poll")
+            subprocess.run(["cmd", "/d", "/c", ".\\rel.cmd"], cwd=tmp, check=True, capture_output=True, timeout=60)
+            self.assertLess(time.perf_counter() - started, STUB_BUDGET_SECONDS / 4, "a released stub leaves within the first poll, not at its budget")
 
     def test_no_stub_in_this_file_is_written_with_a_fixed_delay(self) -> None:
-        # every string expression in this file that builds a stub (adjacent literals, an f-string, a `+` chain), read as the ASSEMBLED text: the guard sol A4 saw pass on
-        # `"@echo off\r\n" "ping -n 4 127.0.0.1 >nul\r\n"` (a regex over the source lines) is now an AST walk, so the shape cannot hide in how the text was written
-        found = stub_delay_findings(Path(__file__).read_text(encoding="utf-8"))
-        self.assertEqual(found, [], "a stub with a fixed delay is the shape that raced")
-        self.assertGreaterEqual(len(stub_expression_texts(Path(__file__).read_text(encoding="utf-8"))), 3, "the pin must see the stub expressions it guards")
+        # every string expression in this file that builds a stub (adjacent literals, an f-string, a `+` chain, a join), read as the ASSEMBLED text: the guard sol A4 saw pass on
+        # `"@echo off\r\n" "ping -n 4 127.0.0.1 >nul\r\n"` (a regex over the source lines) is now an AST walk, so the shape cannot hide in how the text was written. Every stub is also
+        # written through write_stub(), which checks the assembled body at run time (headerless and computed bodies included).
+        source = Path(__file__).read_text(encoding="utf-8")
+        self.assertEqual(stub_delay_findings(source), [], "a stub with a fixed delay is the shape that raced")
+        self.assertGreaterEqual(len(stub_expression_texts(source)), 3, "the pin must see the stub expressions it guards")
+        self.assertEqual(len(re.findall(r"\)\.write_text\(\s*stub", source)) + len(re.findall(r"stub\.write_text\(", source)), 0, "stubs go through write_stub()")
 
     def test_the_delay_guard_catches_a_delay_however_the_stub_text_is_written(self) -> None:
         # mutation tests of the guard itself: each source below builds a delayed stub a different way, and each must be reported
@@ -431,12 +515,20 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
             "one literal": 'body = "@echo off\\r\\nping -n 4 127.0.0.1 >nul\\r\\nexit /b 0\\r\\n"\n',
             "plus chain": 'body = "@echo off\\r\\n" + "timeout /t 4 >nul\\r\\n" + "exit /b 0\\r\\n"\n',
             "f-string": 'n = 4\nbody = f"@echo off\\r\\nping -n {n} 127.0.0.1 >nul\\r\\n"\n',
+            "f-string literal field": "body = f\"@echo off\\r\\n{'ping'} -n 4 127.0.0.1 >nul\\r\\n\"\n",
+            "join call": 'body = "".join(["@echo off\\r\\n", "ping -n 4 127.0.0.1 >nul\\r\\n", "exit /b 0\\r\\n"])\n',
+            "caret": 'body = "@echo off\\r\\npi^^ng -n 4 127.0.0.1 >nul\\r\\n"\n',
             "leading blank": 'body = "  @echo off\\r\\nwaitfor never /t 4\\r\\n"\n',
         }
         for label, source in mutations.items():
-            self.assertEqual(len(stub_delay_findings(source)) >= 1, True, label)
-        clean = 'body = ("@echo off\\r\\n" "echo hi\\r\\n" "exit /b 0\\r\\n")\n'
+            with self.subTest(label):
+                self.assertGreaterEqual(len(stub_delay_findings(source)), 1, label)
+        clean = 'body = ("@echo off\\r\\n" "echo hi\\r\\n" "rem sleep is disabled\\r\\n" "exit /b 0\\r\\n")\n'
         self.assertEqual(stub_delay_findings(clean), [])
+        # the run-time form: a headerless body, a comment and the real live body
+        self.assertEqual(len(stub_delay_lines("ping -n 4 127.0.0.1 >nul\r\n")), 1)
+        self.assertEqual(stub_delay_lines("@echo off\r\nrem timeout is not used\r\n:: ping neither\r\n"), [])
+        self.assertEqual(stub_delay_lines(live_stub_body()), [])
 
     def test_mutation_without_the_redirect_nothing_is_captured_again(self) -> None:
         mutated = TEMPLATE.replace(" -RedirectStandardOutput $presentMonStdoutPath -RedirectStandardError $presentMonStderrPath", "", 1)
