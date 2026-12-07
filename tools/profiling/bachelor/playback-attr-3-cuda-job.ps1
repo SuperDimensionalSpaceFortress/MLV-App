@@ -8023,6 +8023,9 @@ function ConvertFrom-ClocksPowerCpuCsv($Text, [TimeZoneInfo]$Zone) {
     if ($null -eq $Text) { $r.why = 'cpu-clocks-missing'; return $r }
     $sp = Split-UtilSampleLines ([string]$Text) { param($l) $l -match '^"[^"]*"(,"[^"]*")+$' }
     $r.tornTail = $sp.torn
+    # r3 (adversary 779edeb5 A4): the torn-tail allowance is for a write cut short, so the dropped last piece must be a PREFIX of a valid quoted row; anything
+    # else (a semicolon after the stamp, junk) is a malformed row and is counted as one, exactly as it would be with a final LF
+    if ($r.tornTail -and ([string]$Text).Split("`n")[-1].TrimEnd("`r") -notmatch '^"[^"]*("(,"[^"]*")*(,("[^"]*)?)?)?$') { $r.unparseable++ }
     # r2 pass 2 (adversary 55568951 A6): the splitter drops a whitespace-only interior line without a trace; it is counted here (the final empty piece after
     # the last LF is not a line)
     $pieces = ([string]$Text) -split "`n"

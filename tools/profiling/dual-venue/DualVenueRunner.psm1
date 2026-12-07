@@ -3942,7 +3942,11 @@ function Get-DvClocksPowerCriteriaRefusal {
             foreach ($cpChild in $cpNode.PSObject.Properties) { $cpStack.Push($cpChild.Value) }
         } elseif ($cpNode -is [System.Collections.IDictionary]) {
             if ($cpNode.Contains('metric') -and $null -ne $cpNode['metric']) {
-                foreach ($cpEl in @($cpNode['metric'])) { if (([string]$cpEl).Trim() -like 'clocksPower*') { return "criteria name $([string]$cpEl), a clocks/power telemetry scalar: that log is fail-open and never gates a verdict (BENCH-CLOCKS-POWER-LOG-CPU-1)" } }
+                # r3 (adversary 779edeb5 A6): the whole cast too (Test-DvCriteria's [string]$c.metric joins an array), as the PSCustomObject branch checks it
+                $cpDictNames = [System.Collections.Generic.List[string]]::new()
+                try { $cpDictNames.Add([string]$cpNode['metric']) } catch { }
+                foreach ($cpEl in @($cpNode['metric'])) { try { $cpDictNames.Add([string]$cpEl) } catch { } }
+                foreach ($cpName in $cpDictNames) { if ($cpName.Trim() -like 'clocksPower*') { return "criteria name $cpName, a clocks/power telemetry scalar: that log is fail-open and never gates a verdict (BENCH-CLOCKS-POWER-LOG-CPU-1)" } }
             }
             foreach ($cpChild in $cpNode.Values) { $cpStack.Push($cpChild) }
         } elseif ($cpNode -is [array]) {

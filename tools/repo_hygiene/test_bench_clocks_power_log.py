@@ -1649,6 +1649,13 @@ $held.Dispose()
 $notExe = Join-Path $root 'not-an-exe.txt'; [IO.File]::WriteAllText($notExe, 'x')
 $pf = Invoke-ClocksPowerPreflight ([Diagnostics.Stopwatch]::StartNew()) 20000 $notExe
 $r['a5ListFailed'] = @{ why = $pf.list.why; listRead = $pf.listRead; start = $pf.start }
+# pass 779edeb5 A4: a torn last piece is allowed only as a PREFIX of a valid quoted row; the adversary's semicolon row is a malformed row
+$hdrLine = '"(PDH-CSV 4.0) (UTC)(0)","\\H\Processor Information(_Total)\% Processor Performance","\\H\Processor Information(_Total)\Processor Frequency"'
+$body = $hdrLine + "`n" + '"12/07/2026 12:00:01.000","100","3000"' + "`n" + '"12/07/2026 12:00:02.000","100","3000"' + "`n"
+$tails = [ordered]@{ semicolon = '"12/07/2026 12:00:03.000";"100";"3000"'; junk = 'garbage'; cutInStamp = '"12/07/2026 12:0'; cutAfterStamp = '"12/07/2026 12:00:03.000"'; cutInField = '"12/07/2026 12:00:03.000","10'; cutAtComma = '"12/07/2026 12:00:03.000","100",' }
+$tr = [ordered]@{}
+foreach ($k in $tails.Keys) { $pp = ConvertFrom-ClocksPowerCpuCsv ($body + $tails[$k]) ([TimeZoneInfo]::Utc); $tr[$k] = @{ torn = $pp.tornTail; unparseable = $pp.unparseable } }
+$r['a4Torn'] = $tr
 J $r
 """
 
@@ -1686,6 +1693,15 @@ class ClocksPowerIdentityBoundPublishTests(unittest.TestCase):
     def test_r3_pass_779edeb5_a5_a_listing_that_could_not_start_admits_no_sampler(self) -> None:
         self.assertEqual(self.r["a5ListFailed"], {"why": "energy-meter-enumeration-failed", "listRead": False, "start": False})
 
+    def test_r3_pass_779edeb5_a4_a_torn_tail_that_is_no_row_prefix_is_a_malformed_row(self) -> None:
+        t = self.r["a4Torn"]
+        for key in ("semicolon", "junk"):
+            with self.subTest(tail=key):
+                self.assertEqual(t[key], {"torn": True, "unparseable": 1}, "not a prefix of a quoted comma row: counted as malformed (window unverified)")
+        for key in ("cutInStamp", "cutAfterStamp", "cutInField", "cutAtComma"):
+            with self.subTest(tail=key):
+                self.assertEqual(t[key]["unparseable"], 0, "a write cut short keeps the torn-tail allowance")
+
 
 @requires_windows_pwsh
 class ClocksPowerEvaluatorRefusalTests(unittest.TestCase):
@@ -1697,14 +1713,18 @@ class ClocksPowerEvaluatorRefusalTests(unittest.TestCase):
         "$b = Test-DvCriteria -Criteria @([pscustomobject]@{ metric = 'clocksPowerStatus'; op = 'ge'; value = 0 }) -Metrics $u\n"
         "$c = Test-DvCriteria -Criteria @(@{ metric = @('clocksPowerStatus'); op = 'eq'; value = 'ok' }) -Metrics $m\n"
         "$d = Test-DvCriteria -Criteria @([pscustomobject]@{ metric = 'cpuFrames'; op = 'ge'; value = 1 }) -Metrics $m\n"
-        "[ordered]@{ a = @($a.pass, ($a.failures -join '|')); b = @($b.pass, ($b.failures -join '|')); c = @($c.pass, ($c.failures -join '|')); d = @($d.pass, ($d.failures -join '|')) } | ConvertTo-Json -Compress\n"
+        "$OFS = ''\n"
+        "$e = Test-DvCriteria -Criteria @(@{ metric = @('clocks', 'PowerStatus'); op = 'eq'; value = 'ok' }) -Metrics $m\n"
+        "Remove-Variable OFS\n"
+        "[ordered]@{ a = @($a.pass, ($a.failures -join '|')); b = @($b.pass, ($b.failures -join '|')); c = @($c.pass, ($c.failures -join '|')); d = @($d.pass, ($d.failures -join '|')); e = @($e.pass, ($e.failures -join '|')) } | ConvertTo-Json -Compress\n"
     )
 
     def test_r3_a7_the_evaluator_fails_a_clocks_power_criterion_whatever_the_value_and_never_throws(self) -> None:
         proc = run_pwsh(["-Command", f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n" + self.SCRIPT])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         r = json.loads(proc.stdout.strip().splitlines()[-1])
-        for key in ("a", "b", "c"):
+        # e: pass 779edeb5 A6, a dictionary criterion whose array metric joins (empty OFS) to clocksPowerStatus
+        for key in ("a", "b", "c", "e"):
             with self.subTest(case=key):
                 self.assertFalse(r[key][0], f"{key}: a clocks/power criterion never passes")
                 self.assertIn("CRITERION_REFUSED", r[key][1])
