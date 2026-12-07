@@ -92,5 +92,14 @@ Verdict adviseClipDebayer( mlvObject_t *mlvObject, int currentDebayer, uint32_t 
         frame->assign( pixels, 0 );
         return getMlvRawFrameUint16Uncached( mlvObject, frameIndex0, frame->data() ) == 0;
     };
-    return adviseDebayer( facts, provider, shipped.rules, applyRequested );
+    /* r13 (sol r7 B2 sibling): any other throw out of the core is status=error built from this clip's facts, so a CURV
+     * clip keeps confidence=low reason=curv-domain (the core already does this for std::bad_alloc). */
+    try
+    {
+        return adviseDebayer( facts, provider, shipped.rules, applyRequested );
+    }
+    catch( ... )
+    {
+        return debayerAdvisorStatusVerdict( Status::Error, facts, shipped.rules.id, applyRequested );
+    }
 }

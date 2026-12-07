@@ -236,7 +236,7 @@ MLVApp.exe --batch --input "C:/footage/clip.mlv" --output "C:/exports" --receipt
 ```
 
 
-`--debayer-advisor-apply` (rendered only; CDNG: usage error, exit 2) renders the advisor's medium/high-confidence pick; logs one `[BATCH] DEBAYER_ADVISOR <clip> <fields>` per clip after its export (`status=not-reached` when it failed before the advice; `applied=1` only once the pick rendered a frame), `DEBAYER_ADVISOR_SUMMARY` pre-COMPLETE. Exit codes unchanged. A receipt debayer outside None..DCB is never replaced: the receipt's own `debayer-out-of-range` refusal still stands (`debayerAdvisorShouldApply`). A CURV clip (non-null `linearise_lut`) is advised at Low, `reason=curv-domain` (every status), so it is never applied. In the clean band a detail-grade receipt pick (IGV, AMaZE, AHD, RCD, DCB) is a match, never overridden.
+`--debayer-advisor-apply` (rendered only; CDNG: usage error, exit 2) renders the advisor's medium/high-confidence pick; logs one `[BATCH] DEBAYER_ADVISOR <clip> <fields>` per clip after its export (`status=not-reached` when it failed before the advice; `applied=1` only once the pick rendered a frame), `DEBAYER_ADVISOR_SUMMARY` pre-COMPLETE. Exit codes unchanged. A receipt debayer outside None..DCB is never replaced: the receipt's own `debayer-out-of-range` refusal still stands (`debayerAdvisorShouldApply`). A CURV clip (non-null `linearise_lut`) is advised at Low, `reason=curv-domain` (any status), so it is never applied. In the clean band a detail-grade receipt pick (IGV, AMaZE, AHD, RCD, DCB) is a match, never overridden.
 
 ## .NET Orchestrator Integration (Later — Not Claude Code's Job)
 - Hardlink .mlv files to temp batch folders (same NTFS volume required)

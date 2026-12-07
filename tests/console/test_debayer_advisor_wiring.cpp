@@ -450,6 +450,11 @@ TEST(DebayerAdvisorWiring, TheAdapterMarksACurvClipFromItsLineariseTable)
     // Set after the null-object return, so it reads a live object.
     ASSERT_TRUE(facts.indexOf(QStringLiteral("if(!mlvObject)returnfacts;"))
                 < facts.indexOf(QStringLiteral("facts.curvDomain=mlvObject->linearise_lut!=nullptr;")));
+    // r13 (sol r7 B2 sibling): any throw out of the core is an error verdict built from the clip's facts (so a CURV clip
+    // keeps reason=curv-domain), never the runner's fact-less catch.
+    ASSERT_EQ(1, countOccurrences(clip, QStringLiteral(
+        "try{returnadviseDebayer(facts,provider,shipped.rules,applyRequested);}"
+        "catch(...){returndebayerAdvisorStatusVerdict(Status::Error,facts,shipped.rules.id,applyRequested);}")));
 }
 
 // ---- (6) defaults ---------------------------------------------------------------------------------------------------
