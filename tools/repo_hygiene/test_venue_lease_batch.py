@@ -1195,8 +1195,10 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         return receipt
 
     def _run_module(self, lines: list[str]) -> dict[str, str]:
-        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-                               "\n".join([f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking"] + lines)], capture_output=True, text=True, timeout=120)
+        # (a script file, not -Command: the sweep's 126 lines are past the Windows command-line limit)
+        script = self.case / f"module-{uuid.uuid4().hex}.ps1"
+        script.write_text("\n".join([f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking"] + lines) + "\n", encoding="utf-8-sig")
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return dict(l.split("=", 1) for l in proc.stdout.splitlines() if "=" in l)
 
@@ -1273,15 +1275,16 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         dup_nested = '{"result":"MEASUREMENT_CAPTURED","cpuQuiescence":{"timeMeanPercent":12.5,"timeMeanPercent":12.5}}'
         sha = lambda s: hashlib.sha256(s.encode("utf-8")).hexdigest()
         bind = lambda h: json.dumps({"evidence": {"summaryJsonSha256": h, "resultJsonSha256": "0" * 64}})
-        # name: (summary bytes, receipt body, expect-receipt-sha mode, want)
+        # name: (summary bytes, receipt body, expect-receipt-sha mode, want). r2 fix 2 (adversary A3 on 5bd81413): a summary provably not the bytes its receipt
+        # bound (another hash, a null or non-hex binding, a receipt that is not the published bytes) also has no mean.
         cases = {"bound-captured": (captured, bind(sha(captured)), "true", "12.5|True"),
-                 "a1-swapped-before-read": (swapped, bind(sha(pmu)), "true", "12.5|False"),
+                 "a1-swapped-before-read": (swapped, bind(sha(pmu)), "true", "<null>|False"),
                  "a2-duplicate-result": (dup, bind(sha(dup)), "true", "12.5|False"),
                  "a2-duplicate-nested": (dup_nested, bind(sha(dup_nested)), "true", "12.5|False"),
-                 "binds-null": (captured, bind(None), "true", "12.5|False"),
-                 "binds-no-hex": (captured, bind("not-a-sha"), "true", "12.5|False"),
+                 "binds-null": (captured, bind(None), "true", "<null>|False"),
+                 "binds-no-hex": (captured, bind("not-a-sha"), "true", "<null>|False"),
                  "binds-upper-hex": (captured, bind(sha(captured).upper()), "true", "12.5|True"),
-                 "receipt-not-published-bytes": (captured, bind(sha(captured)), "wrong", "12.5|False"),
+                 "receipt-not-published-bytes": (captured, bind(sha(captured)), "wrong", "<null>|False"),
                  "receipt-sha-empty": (captured, bind(sha(captured)), "empty", "12.5|False"),
                  "receipt-duplicate-member": (captured, '{"evidence":{"summaryJsonSha256":"' + sha(captured) + '","summaryJsonSha256":"' + sha(captured) + '"}}', "true", "12.5|False"),
                  "receipt-not-object": (captured, "[" + bind(sha(captured)) + "]", "true", "12.5|False")}
