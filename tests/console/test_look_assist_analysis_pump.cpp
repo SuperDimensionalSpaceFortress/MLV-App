@@ -1015,6 +1015,193 @@ TEST(ReceiptParityWiring, TheFilesTheReceiptNamesAreCheckedBeforeAnyRemoval)
 namespace
 {
 
+std::string fileBytes( const QString &path )
+{
+    QFile f( path );
+    if( !f.open( QIODevice::ReadOnly ) ) return std::string( "<unreadable>" );
+    return f.readAll().toStdString();
+}
+
+void writeFileBytes( const QString &path, const QByteArray &bytes )
+{
+    QFile f( path );
+    if( f.open( QIODevice::WriteOnly ) ) f.write( bytes );
+}
+
+} // namespace
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r24 (fable B1 and sol 3 on ba4fda72; hub ruling 2026-12-07 item 1): --receipt-parity never
+// removes or replaces a file that is already at --output. outputPathTaken asks the file system whether anything is at the
+// path, so every spelling that reaches an existing file is taken, with no path-string comparison: the clip, the receipt,
+// a sidecar beside the clip, an earlier report, a directory, the same path through "." and "..", native separators and a
+// relative path; on Windows another case, a trailing dot or space (Win32 strips both) and the 8.3 short name; on Unix a
+// link, also one whose target is missing.
+TEST(ReceiptParityOutput, AnExistingOutputIsTakenUnderEveryAlias)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QDir d( dir.path() );
+    const QString clip = d.filePath( QStringLiteral( "clip.bin" ) );
+    const QString receipt = d.filePath( QStringLiteral( "look.marxml" ) );
+    const QString sidecar = d.filePath( QStringLiteral( "clip.MAPP" ) );
+    const QString report = d.filePath( QStringLiteral( "earlier-report.json" ) );
+    for( const QString &p : { clip, receipt, sidecar, report } ) writeFileBytes( p, QByteArray( "x" ) );
+    ASSERT_TRUE( d.mkpath( QStringLiteral( "folder" ) ) );
+    ASSERT_TRUE( d.mkpath( QStringLiteral( "sub" ) ) );
+    using receipt_parity::outputPathTaken;
+    for( const QString &p : { clip, receipt, sidecar, report, d.filePath( QStringLiteral( "folder" ) ) } )
+        ASSERT_TRUE( outputPathTaken( p ) );
+    ASSERT_TRUE( outputPathTaken( dir.path() + QStringLiteral( "/sub/../clip.bin" ) ) );
+    ASSERT_TRUE( outputPathTaken( dir.path() + QStringLiteral( "/./look.marxml" ) ) );
+    ASSERT_TRUE( outputPathTaken( QDir::toNativeSeparators( sidecar ) ) );
+    ASSERT_TRUE( outputPathTaken( QDir::current().relativeFilePath( report ) ) );
+#ifdef Q_OS_WIN
+    ASSERT_TRUE( outputPathTaken( clip.toUpper() ) );
+    ASSERT_TRUE( outputPathTaken( clip + QStringLiteral( "." ) ) );
+    ASSERT_TRUE( outputPathTaken( clip + QStringLiteral( " " ) ) );
+    ASSERT_TRUE( outputPathTaken( receipt + QStringLiteral( ". ." ) ) );
+    {
+        const std::wstring longName = QDir::toNativeSeparators( report ).toStdWString();
+        wchar_t shortName[MAX_PATH] = { 0 };
+        const DWORD n = GetShortPathNameW( longName.c_str(), shortName, MAX_PATH );
+        ASSERT_TRUE( n > 0 && n < MAX_PATH );
+        ASSERT_TRUE( outputPathTaken( QString::fromWCharArray( shortName ) ) );
+    }
+#else
+    const QString link = d.filePath( QStringLiteral( "report-link.json" ) );
+    ASSERT_TRUE( QFile::link( clip, link ) );
+    ASSERT_TRUE( outputPathTaken( link ) );
+    const QString dangling = d.filePath( QStringLiteral( "dangling.json" ) );
+    ASSERT_TRUE( QFile::link( d.filePath( QStringLiteral( "missing-target.json" ) ), dangling ) );
+    ASSERT_TRUE( outputPathTaken( dangling ) );
+#endif
+    ASSERT_TRUE( !outputPathTaken( d.filePath( QStringLiteral( "report.json" ) ) ) );
+    ASSERT_TRUE( !outputPathTaken( QString() ) );
+}
+
+// r24: the report is only ever created as a new file. A second report at the same path, the clip under its own name or a
+// Windows alias, a directory and (Unix) a link whose target is missing are all refused with an error, and whatever was
+// there is left byte for byte as it was.
+TEST(ReceiptParityOutput, TheReportIsCreatedOnlyAsANewFile)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QDir d( dir.path() );
+    const QString clip = d.filePath( QStringLiteral( "clip.bin" ) );
+    writeFileBytes( clip, QByteArray( "clip bytes" ) );
+    ASSERT_TRUE( d.mkpath( QStringLiteral( "folder" ) ) );
+    using receipt_parity::writeNewReport;
+    QString error;
+    const QString fresh = d.filePath( QStringLiteral( "report.json" ) );
+    ASSERT_TRUE( writeNewReport( fresh, QByteArray( "{\"pass\":true}\n" ), &error ) );
+    ASSERT_EQ( std::string( "{\"pass\":true}\n" ), fileBytes( fresh ) );
+
+    error.clear();
+    ASSERT_TRUE( !writeNewReport( fresh, QByteArray( "second" ), &error ) );
+    ASSERT_TRUE( !error.isEmpty() );
+    ASSERT_EQ( std::string( "{\"pass\":true}\n" ), fileBytes( fresh ) );
+
+    error.clear();
+    ASSERT_TRUE( !writeNewReport( clip, QByteArray( "report" ), &error ) );
+    ASSERT_TRUE( !error.isEmpty() );
+    ASSERT_EQ( std::string( "clip bytes" ), fileBytes( clip ) );
+#ifdef Q_OS_WIN
+    for( const QString &alias : { clip + QStringLiteral( "." ), clip + QStringLiteral( " " ), clip.toUpper() } )
+    {
+        error.clear();
+        ASSERT_TRUE( !writeNewReport( alias, QByteArray( "report" ), &error ) );
+        ASSERT_TRUE( !error.isEmpty() );
+        ASSERT_EQ( std::string( "clip bytes" ), fileBytes( clip ) );
+    }
+#else
+    const QString target = d.filePath( QStringLiteral( "missing-target.json" ) );
+    const QString dangling = d.filePath( QStringLiteral( "dangling.json" ) );
+    ASSERT_TRUE( QFile::link( target, dangling ) );
+    ASSERT_TRUE( !writeNewReport( dangling, QByteArray( "report" ), &error ) );
+    ASSERT_TRUE( !QFileInfo::exists( target ) );
+#endif
+    error.clear();
+    ASSERT_TRUE( !writeNewReport( d.filePath( QStringLiteral( "folder" ) ), QByteArray( "report" ), &error ) );
+    ASSERT_TRUE( !error.isEmpty() );
+    ASSERT_TRUE( QFileInfo( d.filePath( QStringLiteral( "folder" ) ) ).isDir() );
+}
+
+// r24 (sol 1 on ba4fda72): a new report path is never refused for how it is spelled. Names shaped like a continuation part
+// of the input, or carrying a high byte, are valid new reports: none is taken, and each is written. The parity route has
+// no path-string identity left: neither caller names outputNamesAnInput and the header no longer derives part names.
+TEST(ReceiptParityOutput, ANewReportPathIsNeverRefusedForItsSpelling)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QDir d( dir.path() );
+    writeFileBytes( d.filePath( QStringLiteral( "take_xx" ) ), QByteArray( "x" ) );
+    writeFileBytes( d.filePath( QStringLiteral( "clip.bin" ) ), QByteArray( "x" ) );
+    using receipt_parity::outputPathTaken;
+    using receipt_parity::writeNewReport;
+    const QStringList fresh = {
+        d.filePath( QStringLiteral( "take_00" ) ),
+        d.filePath( QStringLiteral( "take_98" ) ),
+        d.filePath( QStringLiteral( "clip.b00" ) ),
+        d.filePath( QStringLiteral( "report_00" ) ),
+        d.filePath( QStringLiteral( "r" ) + QString( QChar( char16_t( 0xE9 ) ) ) + QStringLiteral( "port_01" ) ),
+    };
+    for( const QString &p : fresh )
+    {
+        ASSERT_TRUE( !outputPathTaken( p ) );
+        QString error;
+        ASSERT_TRUE( writeNewReport( p, QByteArray( "{}" ), &error ) );
+        ASSERT_EQ( std::string( "{}" ), fileBytes( p ) );
+    }
+
+    const QString body = functionBody( mainWindowSource(), QStringLiteral( "int MainWindow::runReceiptParity(" ) );
+    ASSERT_TRUE( !body.isEmpty() );
+    ASSERT_TRUE( !body.contains( QStringLiteral( "outputNamesAnInput" ) ) );
+    const QString mainPath = repo_file_path( QStringLiteral( "platform/qt/main.cpp" ) );
+    QFile mainFile( mainPath );
+    ASSERT_TRUE( !mainPath.isEmpty() && mainFile.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    ASSERT_TRUE( !QTextStream( &mainFile ).readAll().contains( QStringLiteral( "outputNamesAnInput" ) ) );
+    const QString headerPath = repo_file_path( QStringLiteral( "platform/qt/ReceiptParityPaths.h" ) );
+    QFile headerFile( headerPath );
+    ASSERT_TRUE( !headerPath.isEmpty() && headerFile.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString header = QTextStream( &headerFile ).readAll();
+    ASSERT_TRUE( !header.contains( QStringLiteral( "outputNamesAnInput" ) ) );
+    ASSERT_TRUE( !header.contains( QStringLiteral( "continuationPartNames" ) ) );
+}
+
+// r24 (hub ruling 2026-12-07 item 1): runReceiptParity refuses an existing --output with exit 2 as its first return, before
+// it reads the receipt, opens the clip or hides the window. It removes nothing and writes the report only through
+// writeNewReport. main.cpp's wrapper refuses it the same way before the window is built, and its help says so.
+TEST(ReceiptParityWiring, AnExistingOutputIsRefusedBeforeAnyReadOrWrite)
+{
+    const QString body = functionBody( mainWindowSource(), QStringLiteral( "int MainWindow::runReceiptParity(" ) );
+    ASSERT_TRUE( !body.isEmpty() );
+    const int taken = body.indexOf( QStringLiteral( "receipt_parity::outputPathTaken( reportPath )" ) );
+    ASSERT_TRUE( taken >= 0 );
+    const int refusal = body.indexOf( QStringLiteral( "return 2;" ), taken );
+    ASSERT_TRUE( refusal > taken );
+    ASSERT_EQ( refusal, body.indexOf( QStringLiteral( "return " ) ) );
+    for( const char *later : { "ReceiptLoader::loadFromFile(", "initMlvObjectWithClip(", "importNewMlv(", "hide();" } )
+        ASSERT_TRUE( body.indexOf( QLatin1String( later ) ) > refusal );
+    ASSERT_TRUE( !body.contains( QStringLiteral( "QFile::remove" ) ) );
+    ASSERT_TRUE( !body.contains( QStringLiteral( "QSaveFile" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "receipt_parity::writeNewReport( reportPath," ) ) );
+
+    const QString path = repo_file_path( QStringLiteral( "platform/qt/main.cpp" ) );
+    QFile file( path );
+    ASSERT_TRUE( !path.isEmpty() && file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString wrapper = functionBody( QTextStream( &file ).readAll(), QStringLiteral( "static int runReceiptParity(QApplication &app)" ) );
+    ASSERT_TRUE( !wrapper.isEmpty() );
+    const int window = wrapper.indexOf( QStringLiteral( "MainWindow window(" ) );
+    const int wrapperTaken = wrapper.indexOf( QStringLiteral( "receipt_parity::outputPathTaken(parser.value(outputOpt))" ) );
+    ASSERT_TRUE( wrapperTaken >= 0 && window > wrapperTaken );
+    const int wrapperRefusal = wrapper.indexOf( QStringLiteral( "return 2;" ), wrapperTaken );
+    ASSERT_TRUE( wrapperRefusal > wrapperTaken && wrapperRefusal < window );
+    ASSERT_TRUE( wrapper.contains( QStringLiteral( "an existing file is refused" ) ) );
+}
+
+namespace
+{
+
 // The part names load_all_chunks tries for `base_filename`, in order: its code at src/mlv/video_mlv.c:3324-3357,
 // transcribed statement by statement with the fopen probes taken out (so every name the loop could reach is listed).
 // strcasecmp is spelled qstricmp, which is the same compare and builds with every kit. A base shorter than two bytes is

@@ -19,6 +19,7 @@
 
 #include <QByteArray>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QString>
 #include <QStringList>
@@ -143,6 +144,27 @@ inline bool outputNamesAnInput( const QString &output, const QString &input, con
 inline bool outputNamesAnInput( const QString &output, const QString &input, const QString &receipt )
 {
     return outputNamesAnInput( output, input, receipt, QStringList() );
+}
+
+/* r24 RED seam (fable B1, sol 1 and 3 on ba4fda72): the r22 behaviour, named the way the r24 tests call it. r22 has no
+ * rule about a file that already exists at --output: runReceiptParity removes it, and QSaveFile replaces whatever is at
+ * the path when the report is written. The fix is the next commit. */
+inline bool outputPathTaken( const QString &output )
+{
+    Q_UNUSED( output );
+    return false;
+}
+
+inline bool writeNewReport( const QString &path, const QByteArray &bytes, QString *error )
+{
+    QFile::remove( path );
+    QFile out( path );
+    if( !out.open( QIODevice::WriteOnly ) || out.write( bytes ) != bytes.size() )
+    {
+        if( error ) *error = out.errorString();
+        return false;
+    }
+    return true;
 }
 
 } // namespace receipt_parity
