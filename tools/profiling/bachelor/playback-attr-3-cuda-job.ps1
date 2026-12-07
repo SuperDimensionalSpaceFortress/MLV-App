@@ -8028,9 +8028,12 @@ function ConvertFrom-ClocksPowerCpuCsv($Text, [TimeZoneInfo]$Zone) {
     $pieces = ([string]$Text) -split "`n"
     for ($b = 0; $b -lt $pieces.Count - 1; $b++) { if ($pieces[$b].Trim().Length -eq 0) { $r.blankLines++ } }
     # r2 pass 2 (adversary 55568951 A6): the torn last row's stamp, when the cut left it whole ($null otherwise: typeperf killed while writing the stamp)
-    $r['tornUtc'] = $null
+    # r2 pass 3 (adversary aac4c53a A5): tornStampWhole says the cut left the stamp whole; such a stamp that cannot be mapped to one UTC instant (ambiguous,
+    # unparseable) leaves tornUtc $null and is refused by the summary like a mapped one off the cadence
+    $r['tornUtc'] = $null; $r['tornStampWhole'] = $false
     if ($r.tornTail) {
         $tm = [regex]::Match($pieces[$pieces.Count - 1], '^"([^"]*)"')
+        $r['tornStampWhole'] = $tm.Success
         $tl = [DateTime]::MinValue
         if ($tm.Success -and [DateTime]::TryParseExact($tm.Groups[1].Value, [string[]]@('MM/dd/yyyy HH:mm:ss.fff', 'MM/dd/yyyy HH:mm:ss'), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$tl)) {
             try { $tl = [DateTime]::SpecifyKind($tl, [DateTimeKind]::Unspecified); if (-not $Zone.IsAmbiguousTime($tl)) { $r['tornUtc'] = [TimeZoneInfo]::ConvertTimeToUtc($tl, $Zone) } } catch { }
@@ -8038,15 +8041,17 @@ function ConvertFrom-ClocksPowerCpuCsv($Text, [TimeZoneInfo]$Zone) {
     }
     $all = @($sp.lines)
     if ($all.Count -eq 0) { $r.why = 'typeperf-no-rows'; return $r }
-    if (-not $all[0].StartsWith('"(PDH-CSV')) { $r.why = 'typeperf-unparseable'; return $r }
+    # r2 pass 3 (adversary aac4c53a A6): the header is a whole quoted-CSV line starting with the PDH-CSV 4.0 marker, the clock counters bind only to the
+    # _Total instance of Processor Information, and a counter named twice (two candidates for one column) is no header
+    if ($all[0] -notmatch '^"\(PDH-CSV 4\.0\)[^"]*"(,"[^"]*")+$') { $r.why = 'typeperf-unparseable'; return $r }
     $hdr = @([regex]::Matches($all[0], '"([^"]*)"') | ForEach-Object { $_.Groups[1].Value })
-    $iPerf = -1; $iFreq = -1; $iPkg = -1
+    $iPerf = -1; $iFreq = -1; $iPkg = -1; $dup = $false
     for ($i = 1; $i -lt $hdr.Count; $i++) {
-        if ($hdr[$i] -match '\\% Processor Performance$') { $iPerf = $i }
-        elseif ($hdr[$i] -match '\\Processor Frequency$') { $iFreq = $i }
-        elseif ($hdr[$i] -match '\\Energy Meter\(RAPL_Package\d+_PKG\)\\Power$') { $iPkg = $i }
+        if ($hdr[$i] -match '\\Processor Information\(_Total\)\\% Processor Performance$') { if ($iPerf -ge 0) { $dup = $true }; $iPerf = $i }
+        elseif ($hdr[$i] -match '\\Processor Information\(_Total\)\\Processor Frequency$') { if ($iFreq -ge 0) { $dup = $true }; $iFreq = $i }
+        elseif ($hdr[$i] -match '\\Energy Meter\(RAPL_Package\d+_PKG\)\\Power$') { if ($iPkg -ge 0) { $dup = $true }; $iPkg = $i }
     }
-    if ($iPerf -lt 0 -and $iFreq -lt 0) { $r.why = 'typeperf-unparseable'; return $r }
+    if ($dup -or ($iPerf -lt 0 -and $iFreq -lt 0)) { $r.why = 'typeperf-unparseable'; return $r }
     $r.hasPkgPower = ($iPkg -ge 0)
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $num = { param($f, $i) $x = 0.0; if ($i -ge 0 -and $i -lt $f.Count -and [double]::TryParse($f[$i].Trim(), [Globalization.NumberStyles]::Float, $inv, [ref]$x) -and -not [double]::IsNaN($x) -and -not [double]::IsInfinity($x)) { $x } else { $null } }
@@ -8194,10 +8199,16 @@ function Get-ClocksPowerCpuSummary($Parsed, $Start, $Window, $Stop = $null, $Clo
         # stamp the cut left whole and that does not rise past the last kept row is a reversal: either leaves the window unverified. A torn row cut inside its
         # stamp is the stop's kill landing mid-write (after the window, which ends at Play's end before the stop); a persistent step it might hide is in the
         # second clock capture's net step
-        $tornReversal = $false
-        try { if ($Parsed.tornTail -and $Parsed.Contains('tornUtc') -and $null -ne $Parsed.tornUtc -and $Parsed.rows.Count -gt 0 -and $Parsed.tornUtc -le $Parsed.rows[$Parsed.rows.Count - 1].utc) { $tornReversal = $true } } catch { $tornReversal = $true }
-        if ($null -ne $Window -and ($Parsed.unparseable -gt 0 -or $tornReversal -or ($Parsed.Contains('blankLines') -and $Parsed.blankLines -gt 0))) { return (& $fail 'unavailable(sample-clock-unverified)' 'sample-clock-unverified') }
-        if ($null -ne $Window) { $clockWhy = Get-ClocksPowerClockWhy $Parsed.rows $ClockCheck; if ($clockWhy) { return (& $fail "unavailable($clockWhy)" $clockWhy) } }
+        # r2 pass 3 (adversary aac4c53a A5): a whole torn stamp is checked as one more row by the clock verdict (a reversal OR a gap off the cadence is
+        # unverified), and a whole stamp that maps to no single UTC instant (ambiguous, unparseable) is unverified outright
+        $tornBad = $false; $clockRows = @($Parsed.rows)
+        try {
+            if ($Parsed.tornTail -and $Parsed.Contains('tornStampWhole') -and $Parsed.tornStampWhole) {
+                if ($null -eq $Parsed.tornUtc) { $tornBad = $true } else { $clockRows = @($Parsed.rows) + @([ordered]@{ utc = $Parsed.tornUtc }) }
+            }
+        } catch { $tornBad = $true }
+        if ($null -ne $Window -and ($Parsed.unparseable -gt 0 -or $tornBad -or ($Parsed.Contains('blankLines') -and $Parsed.blankLines -gt 0))) { return (& $fail 'unavailable(sample-clock-unverified)' 'sample-clock-unverified') }
+        if ($null -ne $Window) { $clockWhy = Get-ClocksPowerClockWhy $clockRows $ClockCheck; if ($clockWhy) { return (& $fail "unavailable($clockWhy)" $clockWhy) } }
         # typeperf rows are interval values: a row counts only when its whole interval lies inside the window (adversary de9ca8e7 A1)
         $in = @(Select-UtilSampleWindowRows $Parsed.rows $Window $true)
         $s.samples = $in.Count
@@ -8281,8 +8292,10 @@ function Get-ClocksPowerPlatform($Watch = $null, [int]$BudgetMs = 0, $Starter = 
             if ($left -lt 1000) { throw [TimeoutException]::new('pre-launch-deadline') }
             $sec = [int][Math]::Min(4, [Math]::Floor($left / 1000.0))
         }
-        if ($null -ne $Cim) { return , @(& $Cim $Class $sec) }
-        , @(Get-CimInstance -ClassName $Class -OperationTimeoutSec $sec -ErrorAction Stop)
+        if ($null -ne $Cim) { $rows = @(& $Cim $Class $sec) } else { $rows = @(Get-CimInstance -ClassName $Class -OperationTimeoutSec $sec -ErrorAction Stop) }
+        # r2 pass 3 (adversary aac4c53a A3): an answer that returns after the deadline is not accepted
+        if ($null -ne $Watch -and (Get-ClocksPowerPreLaunchLeftMs $Watch $BudgetMs) -le 0) { throw [TimeoutException]::new('pre-launch-deadline') }
+        , $rows
     }
     try { $p.acState = Get-ClocksPowerAcState (& $cimRead 'Win32_Battery') } catch [TimeoutException] { $p.acState = 'UNAVAILABLE(pre-launch-deadline)' } catch { $p.acState = 'UNAVAILABLE(battery-cim-failed)' }
     try { $p.display = ConvertFrom-ClocksPowerDisplay (& $cimRead 'Win32_VideoController') } catch [TimeoutException] { $p.display = 'UNAVAILABLE(pre-launch-deadline)' } catch { $p.display = 'UNAVAILABLE(display-cim-failed)' }
@@ -8416,10 +8429,26 @@ function Invoke-ClocksPowerBounded([string]$Path, [string]$Arguments, [int]$Time
         $exit = $null
         try { $exit = $p.ExitCode } catch { $exit = $null }
         if (-not $drained -or $null -eq $exit -or [int]$exit -ne 0) { return $r }
+        # r2 pass 3 (adversary aac4c53a A3): a read that returns after the deadline is not accepted (pastDeadline), even when it completed
+        if ($null -ne $Watch -and (Get-ClocksPowerPreLaunchLeftMs $Watch $BudgetMs) -le 0) { $r.pastDeadline = $true; return $r }
         $text = [string]$outTask.Result
         $r.lines = @($text -split "\r?\n" | Where-Object { $_ -ne '' })
         $r.ok = $true
-    } catch { $r.ok = $false } finally { try { if ($null -ne $p) { $p.Dispose() } } catch { } }
+    } catch {
+        $r.ok = $false
+        # r2 pass 3 (adversary aac4c53a A4): a step that threw AFTER the child started (a stream, a wait) never leaves it unaccounted: it is killed, and one
+        # still running after the (deadline-cut) wait is reported survived, so no sampler starts beside it
+        if ($null -ne $p) {
+            $alive = $true
+            try { $alive = (-not $p.HasExited) } catch { $alive = $true }
+            if ($alive) {
+                if ($null -ne $KillAction) { try { & $KillAction $p } catch { } }
+                else { try { $p.Kill($true) } catch { }; try { if (-not $p.HasExited) { $p.Kill() } } catch { } }
+                try { [void]$p.WaitForExit((& $capMs 2000)) } catch { }
+                try { $r.survived = (-not $p.HasExited) } catch { $r.survived = $true }
+            }
+        }
+    } finally { try { if ($null -ne $p) { $p.Dispose() } } catch { } }
     $r
 }
 
@@ -8511,6 +8540,8 @@ function Start-ClocksPowerCpu([string]$TypeperfPath, [string]$CsvPath, [int]$Int
     try {
         if (@($Counters).Count -eq 0) { $r.reason = 'no-counters'; return $r }
         if ([string]::IsNullOrEmpty($TypeperfPath) -or -not (Test-Path -LiteralPath $TypeperfPath -PathType Leaf)) { $r.reason = 'typeperf-missing'; return $r }
+        # r2 pass 3 (adversary aac4c53a A3): past the deadline the source CSV is not created either (an owned name with no writer would be held to exit)
+        if ($null -ne $Watch -and (Get-ClocksPowerPreLaunchLeftMs $Watch $BudgetMs) -le 0) { $r.reason = 'skipped: pre-launch deadline'; return $r }
         $own = New-UtilSampleOwnedFile $CsvPath
         if ($null -eq $own.hold) { $r.reason = "cpu-clocks-$($own.reason)"; $r.why = $own.why; return $r }
         $r.hold = $own.hold; $r.owned = $true

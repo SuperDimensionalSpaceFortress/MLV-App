@@ -1184,7 +1184,18 @@ $pass2 = [ordered]@{
     blank = (S2 ($h2 + $r0 + "   `n" + $r1 + $r2))
     tornInStamp = (S2 ($h2 + $r0 + $r1 + $r2 + "`"12/07/2026 14:00:0"))
     tornRising = (S2 ($h2 + $r0 + $r1 + $r2 + "`"12/07/2026 14:00:03.000`",`"10"))
+    # r2 pass 3 (adversary aac4c53a A5): a whole torn stamp nine seconds on (a gap off the cadence ending inside Play)
+    tornGap = (S2 ($h2 + $r0 + $r1 + $r2 + "`"12/07/2026 14:00:11.000`","))
+    # r2 pass 3 (adversary aac4c53a A6): a malformed header (';', a garbage PDH marker, core 0's percentage), and a header naming one counter twice
+    badHeader = (S2 ("`"(PDH-CSV garbage`";`"\\VENUE\Processor Information(0,0)\% Processor Performance`",`"\\VENUE\Processor Information(_Total)\Processor Frequency`"`n" + $r0 + $r1 + $r2))
+    coreZero = (S2 ("`"(PDH-CSV 4.0)`",`"\\VENUE\Processor Information(0,0)\% Processor Performance`",`"\\VENUE\Processor Information(_Total)\Processor Frequency`"`n" + $r0 + $r1 + $r2))
+    twice = (S2 ("`"(PDH-CSV 4.0)`",`"\\H\Processor Information(_Total)\% Processor Performance`",`"\\H\Processor Information(_Total)\% Processor Performance`"`n" + $r0 + $r1 + $r2))
 }
+$est = [TimeZoneInfo]::FindSystemTimeZoneById('Eastern Standard Time')
+$hE = "`"(PDH-CSV 4.0) (Eastern Standard Time)(300)`",`"\\H\Processor Information(_Total)\% Processor Performance`",`"\\H\Processor Information(_Total)\Processor Frequency`"`n"
+$qE = ConvertFrom-ClocksPowerCpuCsv ($hE + "`"11/01/2026 00:59:58.000`",`"100`",`"3000`"`n`"11/01/2026 00:59:59.000`",`"100`",`"3000`"`n`"11/01/2026 01:00:00.000`",") $est
+$wE = [ordered]@{ startUtc = [DateTime]::new(2026, 11, 1, 4, 59, 57, 0, [DateTimeKind]::Utc); endUtc = [DateTime]::new(2026, 11, 1, 5, 30, 0, 0, [DateTimeKind]::Utc); clockWhy = $null }
+$pass2['tornAmbiguous'] = [ordered]@{ status = (Get-ClocksPowerCpuSummary $qE $run $wE $stop $chk).status; torn = [bool]$qE.tornTail }
 J ([ordered]@{ unparseable = $p.unparseable; kept = $p.rows.Count; lastFromNull = ($null -eq $p.rows[$p.rows.Count - 1].fromUtc); status = $cpu.status; samples = $cpu.samples; positions = @($positions); pass2 = $pass2 })
 """
 
@@ -1219,6 +1230,17 @@ class ClocksPowerAdversaryR1Tests(unittest.TestCase):
         # a torn row cut inside its stamp is the stop's kill landing mid-write, and a torn row whose whole stamp rises is no reversal: both stay ok
         self.assertEqual((p["tornInStamp"]["status"], p["tornInStamp"]["torn"]), ("ok", True))
         self.assertEqual((p["tornRising"]["status"], p["tornRising"]["torn"]), ("ok", True))
+
+    def test_pass3_a5_a_whole_torn_stamp_off_the_cadence_or_ambiguous_is_unverified(self) -> None:
+        p = self.r["pass2"]
+        self.assertEqual((p["tornGap"]["status"], p["tornGap"]["torn"]), ("unavailable(sample-clock-unverified)", True))
+        self.assertEqual((p["tornAmbiguous"]["status"], p["tornAmbiguous"]["torn"]), ("unavailable(sample-clock-unverified)", True))
+
+    def test_pass3_a6_the_header_binds_only_the_total_counters_once(self) -> None:
+        p = self.r["pass2"]
+        self.assertEqual(p["badHeader"]["status"], "unavailable(typeperf-unparseable)")
+        self.assertEqual(p["twice"]["status"], "unavailable(typeperf-unparseable)")
+        self.assertNotEqual(p["coreZero"]["status"], "ok", "core 0's percentage is never bound as the _Total one")
 
     def test_a6_every_position_of_a_dropped_row_breaks_the_chain_once(self) -> None:
         for p in self.r["positions"]:
@@ -1375,7 +1397,24 @@ $tp = Join-Path ([Environment]::SystemDirectory) 'typeperf.exe'
 $past = [pscustomobject]@{ ElapsedMilliseconds = [int64]20000 }
 $skip = Start-ClocksPowerCpu $tp (Join-Path $env:CP_TMP 'skip-clocks.csv') 1000 @('\Processor Information(_Total)\Processor Frequency') $past 20000
 try { if ($null -ne $skip.hold) { $skip.hold.Dispose() } } catch { }
-$a12 = [ordered]@{ pcExit1 = [string]$pcExit1.powerPlan; listExit1 = [string]$listExit1.why; listExit1Lines = @($listExit1.lines).Count; undrained = [ordered]@{ ok = [bool]$undrained.ok; lines = @($undrained.lines).Count }; exit0 = [ordered]@{ ok = [bool]$exit0.ok; lines = @($exit0.lines).Count };
+# r2 pass 3 (adversary aac4c53a A3): a read that completes after the deadline is not accepted; A4: a wait that throws after the start kills the child and
+# reports a survivor when it is still running
+$script:clock.now = [int64]0
+$late = New-FakeProc 20001 0 'Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)'
+$late | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param([int]$ms) $script:clock.now = [int64]20001; return $true } -Force
+$script:nextProc = $late
+$lateRead = Invoke-ClocksPowerBounded 'C:\fake\powercfg.exe' '/getactivescheme' 4000 $null $watch 20000 $one
+$script:clock.now = [int64]0
+$throws = New-FakeProc $never -1 ''
+$throws | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param([int]$ms) throw [IO.IOException]::new('wait failed') } -Force
+$script:nextProc = $throws
+$thrown = Invoke-ClocksPowerBounded 'C:\fake\powercfg.exe' '/getactivescheme' 4000 $null $watch 20000 $one
+$script:clock.now = [int64]0
+$script:cimMs = [int64]10
+$lateCim = { param($Class, $Sec) $script:clock.now = [int64]20001; [pscustomobject]@{ BatteryStatus = 2 } }
+$script:nextProc = New-FakeProc 50 0 'Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)'
+$platLate = Get-ClocksPowerPlatform $watch 20000 $one $lateCim
+$a12 = [ordered]@{ lateRead = [ordered]@{ ok = [bool]$lateRead.ok; past = [bool]$lateRead.pastDeadline }; thrown = [ordered]@{ ok = [bool]$thrown.ok; survived = [bool]$thrown.survived }; lateAc = [string]$platLate.acState; pcExit1 = [string]$pcExit1.powerPlan; listExit1 = [string]$listExit1.why; listExit1Lines = @($listExit1.lines).Count; undrained = [ordered]@{ ok = [bool]$undrained.ok; lines = @($undrained.lines).Count }; exit0 = [ordered]@{ ok = [bool]$exit0.ok; lines = @($exit0.lines).Count };
     startPast = [ordered]@{ status = [string]$skip.status; reason = [string]$skip.reason; pid = $skip.pid } }
 [ordered]@{ negative = $script:negative; points = @($points); noWatch = $noWatch; a12 = $a12 } | ConvertTo-Json -Depth 8 -Compress
 """
@@ -1457,6 +1496,12 @@ class ClocksPowerPreflightDeadlineSweepTests(unittest.TestCase):
         self.assertEqual((a["listExit1"], a["listExit1Lines"]), ("energy-meter-enumeration-failed", 0), "a listing that exits 1 installs no package counter")
         self.assertEqual(a["undrained"], {"ok": False, "lines": 0}, "an output read that did not finish is no evidence")
         self.assertEqual(a["exit0"], {"ok": True, "lines": 1})
+
+    def test_pass3_a3_a_late_answer_is_not_accepted_and_a4_a_thrown_wait_reports_the_survivor(self) -> None:
+        a = self.r["a12"]
+        self.assertEqual(a["lateRead"], {"ok": False, "past": True}, "a powercfg that answers at 20001 ms is past the deadline, not a plan")
+        self.assertEqual(a["lateAc"], "UNAVAILABLE(pre-launch-deadline)", "a CIM answer after the deadline is not accepted")
+        self.assertEqual(a["thrown"], {"ok": False, "survived": True}, "a child left running after a thrown wait is a survivor, never a plain failure")
 
     def test_pass2_a2_the_typeperf_start_reads_the_deadline_right_before_process_start(self) -> None:
         self.assertEqual(self.r["a12"]["startPast"], {"status": "unavailable", "reason": "skipped: pre-launch deadline", "pid": None})
