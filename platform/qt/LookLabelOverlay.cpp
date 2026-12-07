@@ -27,24 +27,56 @@ QFont lookLabelFont( int fontPx )
     return font;
 }
 
+namespace {
+
+// PLAYBACK-INFO-LABEL-CPU-WORDING-1 r2 (adversary A3 on d651eccb): the label's one padding and line math, shared by the
+// metrics-only size query (lookLabelOverlaySize) and the renderer, so the fit can measure without rasterising.
+struct LabelLayout
+{
+    LabelLayout( const QString &text, int fontPx )
+        : font( lookLabelFont( fontPx ) ), metrics( font ),
+          padX( qMax( 4, qRound( fontPx * 0.55 ) ) ), padY( qMax( 2, qRound( fontPx * 0.30 ) ) ),
+          // LOOK-LABEL-PLAYBACK-INFO-1: one line per '\n' (the look line, then the playback-info lines), each right-aligned in
+          // the widest line's width. One line is laid out exactly as before, so its pixels are unchanged.
+          lines( text.split( QLatin1Char( '\n' ) ) ), lineStep( metrics.lineSpacing() )
+    {
+        for( const QString &line : lines ) textWidth = qMax( textWidth, metrics.horizontalAdvance( line ) );
+        const int textHeight = metrics.height() + ( lines.size() - 1 ) * lineStep;
+        size = QSize( textWidth + 2 * padX, textHeight + 2 * padY );
+    }
+    const QFont font;
+    const QFontMetrics metrics;
+    const int padX;
+    const int padY;
+    const QStringList lines;
+    const int lineStep;
+    int textWidth = 0;
+    QSize size;
+};
+
+} // namespace
+
+QSize lookLabelOverlaySize( const QString &text, int fontPx )
+{
+    if( text.isEmpty() || fontPx <= 0 ) return QSize();
+    return LabelLayout( text, fontPx ).size;
+}
+
 QImage renderLookLabelOverlayImage( const QString &text, int fontPx )
 {
     if( text.isEmpty() || fontPx <= 0 ) return QImage();
 
-    const QFont font = lookLabelFont( fontPx );
-    const QFontMetrics metrics( font );
-    const int padX = qMax( 4, qRound( fontPx * 0.55 ) );
-    const int padY = qMax( 2, qRound( fontPx * 0.30 ) );
-    // LOOK-LABEL-PLAYBACK-INFO-1: one line per '\n' (the look line, then the playback-info lines), each right-aligned in
-    // the widest line's width. One line is laid out exactly as before, so its pixels are unchanged.
-    const QStringList lines = text.split( QLatin1Char( '\n' ) );
-    int textWidth = 0;
-    for( const QString &line : lines ) textWidth = qMax( textWidth, metrics.horizontalAdvance( line ) );
-    const int lineStep = metrics.lineSpacing();
-    const int textHeight = metrics.height() + ( lines.size() - 1 ) * lineStep;
-    const QSize size( textWidth + 2 * padX, textHeight + 2 * padY );
+    const LabelLayout layout( text, fontPx );
+    const QFont &font = layout.font;
+    const QFontMetrics &metrics = layout.metrics;
+    const int padX = layout.padX;
+    const int padY = layout.padY;
+    const QStringList &lines = layout.lines;
+    const int textWidth = layout.textWidth;
+    const int lineStep = layout.lineStep;
+    const QSize size = layout.size;
 
-    QImage image( size, QImage::Format_ARGB32_Premultiplied );
+    QImage image( layout.size, QImage::Format_ARGB32_Premultiplied );
     image.fill( Qt::transparent );
     QPainter painter( &image );
     painter.setRenderHint( QPainter::Antialiasing, true );
@@ -77,13 +109,10 @@ QImage renderLookLabelOverlayImage( const QString &text, int fontPx )
 
 QImage renderLookLabelOverlayImageFitted( const QString &text, int fontPx, int maxWidthPx )
 {
-    // fittedFontPixels makes its last width query at the height it returns, so the image rendered there is the one kept.
-    QImage image;
-    int imagePx = 0;
+    // r2 (adversary A3 on d651eccb): each candidate height is measured from the metrics alone, so the label is rasterised once,
+    // at the height the fit chose (the base rasterised once per cache change too).
     const int px = look_label::fittedFontPixels( fontPx, maxWidthPx, [&]( int candidate ) {
-        image = renderLookLabelOverlayImage( text, candidate );
-        imagePx = candidate;
-        return image.width();
+        return lookLabelOverlaySize( text, candidate ).width();
     } );
-    return imagePx == px ? image : renderLookLabelOverlayImage( text, px );
+    return renderLookLabelOverlayImage( text, px );
 }
