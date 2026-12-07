@@ -65,6 +65,20 @@ for _i in range(6):
 
 STUB_EXE = "PresentMon-stub.cmd"
 
+# DVE-PRESENTMON-STUB-FIXED-LIFETIME-LOAD-1: a stand-in PresentMon that lives a fixed time races the readiness loop's first probe (`while (-not $proc.HasExited)`): under a saturated CPU
+# the stub is already gone when the loop starts, the probe never runs and the csv the probe stub creates is never seen. The double therefore stays alive until the test RELEASES it
+# (a release file the script writes the moment Start-PresentMonCapture returns), with a bounded upper wait so a broken test can never hang CI. The wait is a bounded poll of
+# `if exist` (about 40 us an iteration: 500000 polls is roughly 20 s idle), and the stub body holds no delay command at all.
+STUB_RELEASE_NAME = "stub-release.flag"
+STUB_MAX_POLLS = 500000
+STUB_DELAY_COMMAND = re.compile(r"(?i)\b(ping|timeout|sleep|waitfor|choice|pathping)\b")
+
+
+def live_stub_body(release_flag: Path) -> str:
+    return ("@echo off\r\n"
+            f'for /l %%i in (1,1,{STUB_MAX_POLLS}) do if exist "{release_flag}" exit /b 0\r\n'
+            "exit /b 0\r\n")
+
 
 def ps(path: Path) -> str:
     return str(path).replace("'", "''")
@@ -171,12 +185,34 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
     def setUp(self) -> None:
         self.make_slice_dir()
 
-    def run_start(self, name: str, stub_body: str, text: str | None = None, create_csv_in_probe: bool = False) -> tuple[int, dict, Path, str]:
+    def release_stub(self, d: Path) -> None:
+        """Teardown: let a live stub exit (the script does this itself the moment Start-PresentMonCapture returns; this is the backstop if pwsh never got that far)."""
+        try:
+            (d / STUB_RELEASE_NAME).write_text("1", encoding="ascii")
+        except OSError:
+            pass
+
+    def run_start(self, name: str, stub_body: str | None, text: str | None = None, create_csv_in_probe: bool = False,
+                  exited_before_probe: bool = False, csv_written_by_process: bool = False) -> tuple[int, dict, Path, str]:
+        """stub_body None = the live stub (alive until released, no fixed delay). exited_before_probe replaces Start-Process with a process object
+        that has already exited (the deterministic form of a stub that wins the race against the readiness loop's first probe)."""
         d = self.stmp / name
         (d / "cache").mkdir(parents=True)
         (d / "legOut").mkdir()
+        self.addCleanup(self.release_stub, d)
+        if stub_body is None:
+            stub_body = live_stub_body(d / STUB_RELEASE_NAME)
         (d / "cache" / STUB_EXE).write_text(stub_body, encoding="ascii")
         body = text if text is not None else TEMPLATE
+        early_exit = ""
+        if exited_before_probe:
+            early_exit = ("function Start-Process {\n"
+                          "    param($FilePath, $ArgumentList, $RedirectStandardOutput, $RedirectStandardError, [switch]$PassThru, $WindowStyle)\n"
+                          + (f"    [IO.File]::WriteAllText('{ps(d / 'legOut' / 'presentmon.csv')}', 'h')\n" if csv_written_by_process else "")
+                          + "    $p = [pscustomobject]@{ Id = 4242; HasExited = $true; ExitCode = 0 }\n"
+                          "    $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) $true }\n"
+                          "    $p\n"
+                          "}\n")
         probe = ("function Test-AttrCudaPresentMonTraceReady($Proc) { "
                  + (f"[IO.File]::WriteAllText('{ps(d / 'legOut' / 'presentmon.csv')}', 'h'); " if create_csv_in_probe else "")
                  + "[pscustomobject]@{ ready = $true; detail = 'stub' } }\n")
@@ -193,7 +229,10 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
             "$presentMonTraceReadiness = [ordered]@{}\n$presentMonStreams = [ordered]@{ csvSeenDuringReadiness = $false }\n"
             "function Write-JobTrace([string]$Message) { }\n"
             + presentmon_functions(body) + "\n"
-            "$proc = Start-PresentMonCapture $presentMonPath\n"
+            + early_exit
+            + "try { $proc = Start-PresentMonCapture $presentMonPath } finally {\n"
+            f"    [IO.File]::WriteAllText('{ps(d / STUB_RELEASE_NAME)}', '1')\n"
+            "}\n"
             "[void]$proc.WaitForExit(20000)\n"
             "Write-Output ('SEEN=' + $presentMonStreams['csvSeenDuringReadiness'])\n", encoding="utf-8")
         proc = run_pwsh(["-File", str(script)])
@@ -206,15 +245,44 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
         self.assertIn("stub-stderr-line", (d / "legOut" / "presentmon-stderr.txt").read_text(encoding="utf-8"))
 
     def test_a_csv_that_appears_while_readiness_is_awaited_is_noted(self) -> None:
-        # a live stub, so the readiness loop runs; the probe stub creates the csv on its first answer
-        code, _s, _d, out = self.run_start("seen", "@echo off\r\nping -n 4 127.0.0.1 >nul\r\nexit /b 0\r\n", create_csv_in_probe=True)
+        # a live stub (alive until the script releases it, never a fixed lifetime), so the readiness loop always runs; the probe stub creates the csv on its first answer
+        code, _s, d, out = self.run_start("seen", None, create_csv_in_probe=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("SEEN=True", out)
+        self.assertIsNone(STUB_DELAY_COMMAND.search((d / "cache" / STUB_EXE).read_text(encoding="ascii")))
+
+    def test_a_csv_that_never_appears_is_not_noted(self) -> None:
+        code, _s, d, out = self.run_start("unseen", None)
+        self.assertEqual(code, 0, out)
+        self.assertIn("SEEN=False", out)
+        self.assertIsNone(STUB_DELAY_COMMAND.search((d / "cache" / STUB_EXE).read_text(encoding="ascii")))
+
+    def test_a_process_that_exited_before_the_first_probe_skips_the_probe_so_a_probe_made_csv_is_not_seen(self) -> None:
+        # the characterization of the race: why the stub of the two tests above must still be ALIVE at the loop's first check (no fixed lifetime can promise that under load)
+        code, _s, _d, out = self.run_start("exited-probe-csv", None, create_csv_in_probe=True, exited_before_probe=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("SEEN=False", out)
+
+    def test_a_csv_the_process_wrote_before_it_exited_is_seen_even_when_the_loop_never_probes(self) -> None:
+        # the product's own ordering (a real PresentMon that writes its csv and exits at once) is classified right by the check after the loop
+        code, _s, _d, out = self.run_start("exited-own-csv", None, exited_before_probe=True, csv_written_by_process=True)
         self.assertEqual(code, 0, out)
         self.assertIn("SEEN=True", out)
 
-    def test_a_csv_that_never_appears_is_not_noted(self) -> None:
-        code, _s, _d, out = self.run_start("unseen", "@echo off\r\nping -n 4 127.0.0.1 >nul\r\nexit /b 0\r\n")
-        self.assertEqual(code, 0, out)
-        self.assertIn("SEEN=False", out)
+    def test_the_live_stub_holds_no_fixed_delay_and_is_bounded(self) -> None:
+        body = live_stub_body(Path("X:/stub/release.flag"))
+        self.assertIsNone(STUB_DELAY_COMMAND.search(body), body)
+        self.assertIn("if exist", body, "the stub waits for the release file")
+        self.assertLessEqual(STUB_MAX_POLLS, 1000000, "a bounded upper wait: a broken test can never hang CI")
+
+    def test_no_stub_in_this_file_is_written_with_a_fixed_delay(self) -> None:
+        # every stub body in this file: a delay command written as a literal in a .cmd string is the shape that raced (the two stubs of the readiness tests used ping -n 4)
+        source = Path(__file__).read_text(encoding="utf-8")
+        literals = re.findall(r'"(@echo off(?:[^"\\]|\\.)*)"', source)
+        self.assertGreaterEqual(len(literals), 2, "the pin must see the stub literals it guards")
+        for literal in literals:
+            decoded = literal.encode("ascii", "backslashreplace").decode("unicode_escape")  # \r\n in the source text are line breaks in the stub
+            self.assertIsNone(STUB_DELAY_COMMAND.search(decoded), decoded)
 
     def test_mutation_without_the_redirect_nothing_is_captured_again(self) -> None:
         mutated = TEMPLATE.replace(" -RedirectStandardOutput $presentMonStdoutPath -RedirectStandardError $presentMonStderrPath", "", 1)
