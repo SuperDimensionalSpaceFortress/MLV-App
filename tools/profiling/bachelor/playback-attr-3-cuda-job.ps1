@@ -1520,7 +1520,7 @@ function Start-PresentMonCapture([string]$CsvPath, [int]$ReadyTimeoutSeconds = 1
             $ownerRecord['error'] = 'agent_root_unset'
         } else {
             $selfRows = $null
-            try { $selfRows = @(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $PID" -ErrorAction Stop) } catch { $ownerRecord['error'] = 'owner_cim_unreadable: ' + $_.Exception.Message }
+            try { $selfRows = @(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $PID" -ErrorAction Stop) } catch { $ownerRecord['error'] = 'owner_cim_unreadable' }
             if ($null -ne $selfRows) {
                 $selfCreated = $null
                 if ($selfRows.Count -eq 1) { $selfCreated = ConvertTo-PresentMonUtcInstant $selfRows[0].CreationDate }
@@ -1539,6 +1539,16 @@ function Start-PresentMonCapture([string]$CsvPath, [int]$ReadyTimeoutSeconds = 1
                 $unboundWrite = Write-AttrCudaPresentMonOwnerRecord -TrustedRoot ([string]$Root) -Path (Join-Path ([string]$Root) "logs\$JobId.presentmon-owner.json") -SessionName ([string]$PresentMonSessionName) -JobId ([string]$JobId) -OwnerPid $PID -Unbound
                 $ownerRecord['unbound'] = [bool]$unboundWrite.written
                 if (-not $unboundWrite.written) { $ownerRecord['unboundError'] = $unboundWrite.error }
+                # r1 adversary pass 2 A1: when neither record could be written and a record still sits at the path (an earlier incarnation's, held open so the slot could
+                # not clear it), this capture takes a session name of its own, MLVAttr3-<JobId>-p<PID>: no record exists for that name (or it does not round-trip once
+                # cut to 119 characters), so no sweep can ever act on it, and the old record names a session this job does not run
+                if (-not $unboundWrite.written -and (Test-Path -LiteralPath (Join-Path ([string]$Root) "logs\$JobId.presentmon-owner.json"))) {
+                    $script:PresentMonSessionName = Get-PresentMonSessionName ([string]$JobId + '-p' + [string]$PID)
+                    $pmArgs = @('--process_name', $ExeName, '--output_file', $CsvPath, '--timed', [string]$PresentMonTimedSeconds,
+                                '--terminate_after_timed', '--session_name', $script:PresentMonSessionName, '--stop_existing_session', '--no_console_stats')
+                    if ($PresentMonTerminateOnProcExit) { $pmArgs += '--terminate_on_proc_exit' }
+                    $ownerRecord['sessionRenamed'] = $true
+                }
             }
         }
         $sweepResult['ownerRecord'] = $ownerRecord
@@ -1553,7 +1563,7 @@ function Start-PresentMonCapture([string]$CsvPath, [int]$ReadyTimeoutSeconds = 1
         if ($null -ne $ownPhase) {
             Write-JobTrace "step presentmon-own-session-sweep ran=$($ownPhase['ran']) skipped=$($ownPhase['skippedReason']) sessions=$(@($ownPhase['sessions'] | Where-Object { $null -ne $_ } | ForEach-Object { $_['name'] + ':' + $_['verdict'] + ':owner' + $_['ownerPid'] + ':' + $_['ownerRow'] + ':age' + $_['recordAgeSeconds'] + ':' + (@($_['actions'] | ForEach-Object { $_['method'] + '=' + $_['exitCode'] }) -join '+') }) -join ';') foreignLost=$(@($ownPhase['foreignLost']) -join ',') intelBefore=$(@($ownPhase['intelServicePidsBefore']) -join ',') intelAfter=$(@($ownPhase['intelServicePidsAfter']) -join ',') listAttempts=$($ownPhase['listAttempts']) listError=$($ownPhase['listError']) tokens=$(@($ownPhase['tokens']) -join ',') error=$($ownPhase['error'])"
         }
-        Write-JobTrace "step presentmon-owner-record written=$($ownerRecord['written']) error=$($ownerRecord['error']) unbound=$($ownerRecord['unbound']) unboundError=$($ownerRecord['unboundError'])"
+        Write-JobTrace "step presentmon-owner-record written=$($ownerRecord['written']) error=$($ownerRecord['error']) unbound=$($ownerRecord['unbound']) unboundError=$($ownerRecord['unboundError']) sessionRenamed=$($ownerRecord['sessionRenamed']) session=$PresentMonSessionName"
     }
     # UM-PRESENTMON-ORPHAN-SWEEP-1 <<<
     # Direct child: inherits this job's TEMP/TMP. -PassThru so the exit code is checked.
@@ -1940,12 +1950,18 @@ function Get-PresentMonIntelServicePid() {
     try { return @(Get-Process -Name 'PresentMonService' -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.Id } | Sort-Object) } catch { return @() }
 }
 
+function Get-PresentMonJsonKeyCount([string]$Text, [string]$Key) {
+    # how many times a JSON text names "<Key>": (r1 adversary pass 2 A5/A6: ConvertFrom-Json keeps the LAST of duplicate keys, so a duplicated key is ambiguous evidence)
+    return (@($Text -split ('"' + $Key + '"\s*:')).Count - 1)
+}
+
 function Get-PresentMonAgentMarkerState() {
     # the agent's running\ markers (ultra-magnus-agent.ps1 writes <inbox id>.started.json there, with childPid once the job is launched): a folder that cannot be read, any unresolved
     # marker tmp or unparseable marker, or no readable marker naming THIS job's $PID skips the whole own-name phase. childPids is every marker's child pid (the veto list). Read
-    # again before each destructive call (r1 adversary A9: a marker the agent publishes after the first census still vetoes)
-    # r1 adversary A2: a marker is ONE JSON object (its text starts with '{'; ConvertFrom-Json unwraps a one-element array) and childPid is a JSON integer (an array of one
-    # pid reads as that pid's text): anything else is unresolved
+    # again around each destructive re-check (r1 adversary A9, pass 2 A4: a marker the agent publishes after the first census still vetoes)
+    # r1 adversary A2: a marker is ONE JSON object (its text starts with '{'; ConvertFrom-Json unwraps a one-element array) and childPid is a JSON integer.
+    # r1 adversary pass 2 A5: its jobId is the file's own name (the agent's binding), no key is duplicated, a launched marker carries a childPid, and the leaf is no link.
+    # Anything else is unresolved
     $state = [ordered]@{ skippedReason = $null; childPids = @() }
     $runDir = Join-Path ([string]$Root) 'running'
     $items = $null
@@ -1963,14 +1979,21 @@ function Get-PresentMonAgentMarkerState() {
         if ($itemName -match '(?i)\.tmp\z') { $unresolved = $true; continue }
         if ($itemName -notmatch '(?i)\.started\.json\z') { continue }
         $marker = $null
+        $markerText = ''
         try {
+            [void](Assert-AttrCudaNoLinkBelowRoot -TrustedRoot ([string]$Root) -Path (Join-Path $runDir $itemName))
             $markerText = [string](Get-Content -LiteralPath $item.FullName -Raw -ErrorAction Stop)
             if ($markerText -notmatch '^\s*\{') { throw 'marker is no JSON object' }
             $marker = $markerText | ConvertFrom-Json -ErrorAction Stop
         } catch { $unresolved = $true; continue }
         if ($null -eq $marker -or $marker -isnot [System.Management.Automation.PSCustomObject]) { $unresolved = $true; continue }
+        if ((Get-PresentMonJsonKeyCount $markerText 'jobId') -ne 1 -or (Get-PresentMonJsonKeyCount $markerText 'childPid') -gt 1 -or (Get-PresentMonJsonKeyCount $markerText 'phase') -gt 1) { $unresolved = $true; continue }
+        if ($marker.jobId -isnot [string] -or -not (Test-PresentMonOrdinalText ([string]$marker.jobId) $itemName.Substring(0, $itemName.Length - 13))) { $unresolved = $true; continue }
         $childPid = $marker.childPid
-        if ($null -eq $childPid) { continue }
+        if ($null -eq $childPid) {
+            if ($marker.phase -is [string] -and (Test-PresentMonOrdinalText ([string]$marker.phase) 'launched')) { $unresolved = $true }
+            continue
+        }
         if (($childPid -is [int] -or $childPid -is [long]) -and [string]$childPid -cmatch '^[0-9]{1,9}\z') { $childPids += [int][string]$childPid } else { $unresolved = $true }
     }
     $state['childPids'] = @($childPids)
@@ -1988,6 +2011,7 @@ function Get-PresentMonOwnSessionVerdict([string]$Name, $ChildPids) {
     $recordPath = Join-Path ([string]$Root) "logs\$jobId.presentmon-owner.json"
     if (-not (Test-Path -LiteralPath $recordPath)) { $v['verdict'] = 'owner_record_absent'; return $v }
     $record = $null
+    $recordText = ''
     try {
         [void](Assert-AttrCudaNoLinkBelowRoot -TrustedRoot ([string]$Root) -Path $recordPath)
         if (-not (Test-Path -LiteralPath $recordPath -PathType Leaf)) { throw 'owner record is no file' }
@@ -1997,14 +2021,22 @@ function Get-PresentMonOwnSessionVerdict([string]$Name, $ChildPids) {
         $record = $recordText | ConvertFrom-Json -ErrorAction Stop
     } catch { $v['verdict'] = 'owner_record_unreadable'; return $v }
     if ($null -eq $record -or $record -isnot [System.Management.Automation.PSCustomObject] -or $record.schema -isnot [string] -or -not (Test-PresentMonOrdinalText $record.schema 'mlvapp.presentmon-session-owner.v1')) { $v['verdict'] = 'owner_record_unreadable'; return $v }
+    # r1 adversary pass 2 A6: every field once (duplicate keys collapse to the last one), and the two instants read from the TEXT in the writer's exact shapes (ConvertFrom-Json
+    # turns an offset text into a Local DateTime before any shape check could see it)
+    foreach ($key in @('schema', 'sessionName', 'jobId', 'ownerPid', 'ownerCreatedUtc', 'writtenUtc')) { if ((Get-PresentMonJsonKeyCount $recordText $key) -ne 1) { $v['verdict'] = 'owner_record_unreadable'; return $v } }
     if ($record.sessionName -isnot [string] -or $record.jobId -isnot [string] -or -not (Test-PresentMonIdentityText $record.sessionName $Name) -or -not (Test-PresentMonIdentityText $record.jobId $jobId)) { $v['verdict'] = 'owner_record_mismatch'; return $v }
     $ownerPidValue = $record.ownerPid
     if (-not ($ownerPidValue -is [int] -or $ownerPidValue -is [long]) -or [string]$ownerPidValue -cnotmatch '^[1-9][0-9]{0,8}\z') { $v['verdict'] = 'owner_record_unreadable'; return $v }
     $ownerPid = [int][string]$ownerPidValue
     $v['ownerPid'] = $ownerPid
     # an UNBOUND record (ownerCreatedUtc null: its job could not read its own instant) never authorizes a sweep (r1 adversary A1)
-    $created = ConvertTo-PresentMonOwnerRecordUtc $record.ownerCreatedUtc
-    $written = ConvertTo-PresentMonOwnerRecordUtc $record.writtenUtc
+    $createdRaw = $null
+    $writtenRaw = $null
+    if ($recordText -cmatch '"ownerCreatedUtc"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z)"') { $createdRaw = $Matches[1] }
+    if ($recordText -cmatch '"writtenUtc"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z)"') { $writtenRaw = $Matches[1] }
+    if ($null -eq $createdRaw -or $null -eq $writtenRaw) { $v['verdict'] = 'owner_record_unreadable'; return $v }
+    $created = ConvertTo-PresentMonOwnerRecordUtc $createdRaw
+    $written = ConvertTo-PresentMonOwnerRecordUtc $writtenRaw
     if ($null -eq $created -or $null -eq $written) { $v['verdict'] = 'owner_record_unreadable'; return $v }
     # r1 adversary A6: the owner writes its record after it was created, so a record written before its own owner's instant is no record of that owner
     if ($written -lt $created) { $v['verdict'] = 'owner_record_unreadable'; return $v }
@@ -2038,24 +2070,49 @@ function Get-PresentMonOwnSessionVerdict([string]$Name, $ChildPids) {
     return $v
 }
 
+function Get-PresentMonOwnSessionRecheck([string]$Name) {
+    # the re-check immediately before a destructive call (r1 adversary A9, pass 2 A4): the markers are read, the verdict is re-run with them, and the markers are read AGAIN
+    # after it, so a marker the agent publishes while the verdict's own reads run still vetoes. Returns { verdict }: 'eligible' or 'aborted_<reason>'
+    $markersFirst = Get-PresentMonAgentMarkerState
+    if ($null -ne $markersFirst['skippedReason']) { return [ordered]@{ verdict = 'aborted_' + $markersFirst['skippedReason'] } }
+    $again = Get-PresentMonOwnSessionVerdict -Name $Name -ChildPids $markersFirst['childPids']
+    if (-not (Test-PresentMonOrdinalText ([string]$again['verdict']) 'eligible')) { return [ordered]@{ verdict = 'aborted_' + $again['verdict'] } }
+    $markersAfter = Get-PresentMonAgentMarkerState
+    if ($null -ne $markersAfter['skippedReason']) { return [ordered]@{ verdict = 'aborted_' + $markersAfter['skippedReason'] } }
+    if (@($markersAfter['childPids']) -contains [int]$again['ownerPid']) { return [ordered]@{ verdict = 'aborted_agent_marker_names_owner' } }
+    return [ordered]@{ verdict = 'eligible' }
+}
+
+function Test-PresentMonEtsListingUsable($Listing) {
+    # a listing that answered (exit 0, no error) AND shows logman's table (its rule line); r1 adversary pass 2 A7: an empty or tableless answer proves nothing
+    return ($null -eq $Listing.error -and $Listing.exitCode -eq 0 -and [string]$Listing.text -match '(?m)^\s*-{10,}\s*$')
+}
+
 function Get-PresentMonSessionListedState($Listing, [string]$Name) {
-    # 'listed' or 'absent' from a listing that answered; 'unknown' from one that failed (r1 adversary A4: a failed listing is neither evidence that a session remains, so
-    # no fallback stop runs on it, nor that it is gone, so it is never a sweep)
-    if ($null -ne $Listing.error -or $Listing.exitCode -ne 0) { return 'unknown' }
+    # 'listed' or 'absent' from a usable listing; 'unknown' from one that failed or showed no table (r1 adversary A4, pass 2 A7: such a listing is neither evidence that a
+    # session remains, so no fallback stop runs on it, nor that it is gone, so it is never a sweep)
+    if (-not (Test-PresentMonEtsListingUsable $Listing)) { return 'unknown' }
     if (@(@(Get-AttrCudaPresentMonOrphanSessionName -ListingText $Listing.text) | Where-Object { Test-PresentMonIdentityText ([string]$_) $Name }).Count -gt 0) { return 'listed' }
     return 'absent'
 }
 
 function Get-PresentMonOwnPhaseBudgetSecond() {
-    # r1 adversary A7: the own-name phase starts no destructive step on a new candidate once this many seconds have passed since it began (30 s; a test sets
-    # $presentMonOwnPhaseBudgetSeconds, 0 included); a later candidate is recorded deferred_time_budget and a later job sweeps it
-    if ($null -ne $presentMonOwnPhaseBudgetSeconds -and [string]$presentMonOwnPhaseBudgetSeconds -match '^\d{1,4}\z') { return [int][string]$presentMonOwnPhaseBudgetSeconds }
+    # r1 adversary A7 / pass 2 A3: the own-name phase issues no destructive call once this many seconds have passed since it began (30 s; a test sets
+    # $presentMonOwnPhaseBudgetSeconds to 0..30, never more)
+    if ($null -ne $presentMonOwnPhaseBudgetSeconds -and [string]$presentMonOwnPhaseBudgetSeconds -match '^\d{1,2}\z' -and [int][string]$presentMonOwnPhaseBudgetSeconds -le 30) { return [int][string]$presentMonOwnPhaseBudgetSeconds }
     return 30
+}
+
+function Test-PresentMonOwnPhaseBudgetLeft($StartUtc, [int]$BudgetSeconds) {
+    # true while the phase is inside its budget; a clock that reads earlier than the phase start (a backward step) is no time left (r1 adversary pass 2 A3)
+    $nowUtc = (Get-Date).ToUniversalTime()
+    if ($nowUtc -lt $StartUtc) { return $false }
+    return (($nowUtc - $StartUtc).TotalSeconds -lt $BudgetSeconds)
 }
 
 function Invoke-PresentMonOwnSessionSweep() {
     # the own-name phase (see the header above Test-PresentMonOrdinalText). Its record is the sweep record's ownPhase; it never throws (an unexpected failure lands in error,
-    # one candidate's in its own entry: r1 adversary A6)
+    # one candidate's in its own entry: r1 adversary A6). Its text is typed and path-free (r1 adversary pass 2 A10)
     $phase = [ordered]@{ ran = $false; skippedReason = $null; sessions = @(); foreignBefore = @(); foreignAfter = @(); foreignLost = @(); foreignBeforeCount = 0; foreignAfterCount = 0; foreignLostCount = 0; intelServicePidsBefore = @(); intelServicePidsAfter = @(); listAttempts = 0; listError = $null; tokens = @(); error = $null }
     try {
         if ([string]$Root -eq '') { $phase['skippedReason'] = 'agent_root_unset'; return $phase }
@@ -2063,16 +2120,17 @@ function Invoke-PresentMonOwnSessionSweep() {
         $budgetSeconds = Get-PresentMonOwnPhaseBudgetSecond
         $intelBefore = @(Get-PresentMonIntelServicePid)
         $phase['intelServicePidsBefore'] = $intelBefore
-        # a. the first listing; a listing that fails touches nothing
+        # a. the first listing; a listing that fails (or shows no table) touches nothing
         $listing = Get-PresentMonEtsListing
         $phase['listAttempts'] = $listing.attempts
-        if ($null -ne $listing.error -or $listing.exitCode -ne 0) {
-            $phase['listError'] = "logman query -ets exit=$($listing.exitCode) error=$($listing.error) attempts=$($listing.attempts)"
+        if (-not (Test-PresentMonEtsListingUsable $listing)) {
+            $phase['listError'] = "logman query -ets exit=$($listing.exitCode) timedOut=$($listing.timedOut) failed=$($null -ne $listing.error) attempts=$($listing.attempts)"
             return $phase
         }
         # b. the candidates: MLVAttr3-* names only (never the default PresentMon session), this job's own name excluded. r1 adversary A5: a candidate is also the WHOLE name
         # of a listed row (a session named 'MLVAttr3-job-1 Extended' is never its prefix)
         $allBefore = @(Get-PresentMonEtsSessionNames $listing.text)
+        $latestNames = $allBefore
         $candidates = @()
         $sessions = @()
         foreach ($name in @(Get-AttrCudaPresentMonOrphanSessionName -ListingText $listing.text)) {
@@ -2090,7 +2148,7 @@ function Invoke-PresentMonOwnSessionSweep() {
         $markers = Get-PresentMonAgentMarkerState
         if ($null -ne $markers['skippedReason']) { $phase['skippedReason'] = $markers['skippedReason']; return $phase }
         $phase['ran'] = $true
-        # d, e. each candidate: a verdict, and for an eligible one the markers re-read and the verdict re-run immediately before each destructive call
+        # d, e. each candidate: a verdict, and for an eligible one a re-check (Get-PresentMonOwnSessionRecheck) and the time budget immediately before each destructive call
         $acted = @()
         foreach ($name in $candidates) {
             $entry = [ordered]@{ name = $name; verdict = $null; ownerPid = $null; ownerRow = $null; recordAgeSeconds = $null; actions = @() }
@@ -2098,43 +2156,39 @@ function Invoke-PresentMonOwnSessionSweep() {
                 $first = Get-PresentMonOwnSessionVerdict -Name $name -ChildPids $markers['childPids']
                 $entry['verdict'] = $first['verdict']; $entry['ownerPid'] = $first['ownerPid']; $entry['ownerRow'] = $first['ownerRow']; $entry['recordAgeSeconds'] = $first['recordAgeSeconds']
                 if (Test-PresentMonOrdinalText ([string]$first['verdict']) 'eligible') {
-                    if (((Get-Date).ToUniversalTime() - $phaseStartUtc).TotalSeconds -ge $budgetSeconds) { $entry['verdict'] = 'deferred_time_budget' }
+                    # r1 adversary pass 2 A8: a name the latest usable listing no longer shows (another candidate's stop took it) is never acted on; the post-check counts it lost
+                    if (@($latestNames | Where-Object { Test-PresentMonIdentityText ([string]$_) $name }).Count -eq 0) { $entry['verdict'] = 'vanished_before_action' }
                     else {
-                        $markersBeforeTerminate = Get-PresentMonAgentMarkerState
-                        if ($null -ne $markersBeforeTerminate['skippedReason']) { $entry['verdict'] = 'aborted_' + $markersBeforeTerminate['skippedReason'] }
+                        $beforeTerminate = Get-PresentMonOwnSessionRecheck -Name $name
+                        if (-not (Test-PresentMonOrdinalText ([string]$beforeTerminate['verdict']) 'eligible')) { $entry['verdict'] = $beforeTerminate['verdict'] }
+                        elseif (-not (Test-PresentMonOwnPhaseBudgetLeft $phaseStartUtc $budgetSeconds)) { $entry['verdict'] = 'deferred_time_budget' }
                         else {
-                            $beforeTerminate = Get-PresentMonOwnSessionVerdict -Name $name -ChildPids $markersBeforeTerminate['childPids']
-                            if (-not (Test-PresentMonOrdinalText ([string]$beforeTerminate['verdict']) 'eligible')) { $entry['verdict'] = 'aborted_' + $beforeTerminate['verdict'] }
-                            else {
-                                $acted += $name
-                                $ownTerminate = Invoke-PresentMonSessionTerminate -SessionName $name -TimeoutSeconds 10
-                                $entry['actions'] = @($entry['actions']) + @([ordered]@{ method = 'presentmon_terminate'; exitCode = $ownTerminate.exitCode; timedOut = [bool]$ownTerminate.timedOut; error = $ownTerminate.error })
-                                $afterTerminate = Get-PresentMonEtsListing
-                                $state = Get-PresentMonSessionListedState $afterTerminate $name
-                                if (Test-PresentMonOrdinalText $state 'listed') {
-                                    $markersBeforeStop = Get-PresentMonAgentMarkerState
-                                    $beforeStop = $null
-                                    if ($null -ne $markersBeforeStop['skippedReason']) { $entry['verdict'] = 'aborted_' + $markersBeforeStop['skippedReason'] }
-                                    else {
-                                        $beforeStop = Get-PresentMonOwnSessionVerdict -Name $name -ChildPids $markersBeforeStop['childPids']
-                                        if (-not (Test-PresentMonOrdinalText ([string]$beforeStop['verdict']) 'eligible')) { $entry['verdict'] = 'aborted_' + $beforeStop['verdict'] }
-                                    }
-                                    if ($null -ne $beforeStop -and (Test-PresentMonOrdinalText ([string]$beforeStop['verdict']) 'eligible')) {
-                                        # the same deadline as every other logman call (Get-PresentMonLogmanTimeoutSecond), read into a local first
-                                        $ownLogmanTimeout = Get-PresentMonLogmanTimeoutSecond
-                                        $ownStop = Stop-AttrCudaEtsSession -LogmanPath ([string]$presentMonLogmanPath) -SessionName $name -TimeoutSeconds $ownLogmanTimeout
-                                        $entry['actions'] = @($entry['actions']) + @([ordered]@{ method = 'logman_stop'; exitCode = $ownStop.exitCode; timedOut = [bool]$ownStop.timedOut; error = $ownStop.error })
-                                        $afterStop = Get-PresentMonEtsListing
-                                        $state = Get-PresentMonSessionListedState $afterStop $name
-                                        if (Test-PresentMonOrdinalText $state 'unknown') { $phase['listError'] = "a verification listing failed after the logman stop of ${name}: exit=$($afterStop.exitCode) error=$($afterStop.error) attempts=$($afterStop.attempts)" }
-                                        $entry['verdict'] = $(if (Test-PresentMonOrdinalText $state 'absent') { 'swept' } else { 'stop_failed' })
-                                    }
-                                } elseif (Test-PresentMonOrdinalText $state 'unknown') {
-                                    $phase['listError'] = "a verification listing failed after the terminate of ${name}: exit=$($afterTerminate.exitCode) error=$($afterTerminate.error) attempts=$($afterTerminate.attempts)"
-                                    $entry['verdict'] = 'stop_failed'
-                                } else {
-                                    $entry['verdict'] = 'swept'
+                            $acted += $name
+                            $ownTerminate = Invoke-PresentMonSessionTerminate -SessionName $name -TimeoutSeconds 10
+                            $entry['actions'] = @($entry['actions']) + @([ordered]@{ method = 'presentmon_terminate'; exitCode = $ownTerminate.exitCode; timedOut = [bool]$ownTerminate.timedOut; error = $ownTerminate.error })
+                            $afterTerminate = Get-PresentMonEtsListing
+                            $state = Get-PresentMonSessionListedState $afterTerminate $name
+                            if (-not (Test-PresentMonOrdinalText $state 'unknown')) { $latestNames = @(Get-PresentMonEtsSessionNames $afterTerminate.text) }
+                            if (Test-PresentMonOrdinalText $state 'listed') {
+                                $beforeStop = Get-PresentMonOwnSessionRecheck -Name $name
+                                if (-not (Test-PresentMonOrdinalText ([string]$beforeStop['verdict']) 'eligible')) { $entry['verdict'] = $beforeStop['verdict'] }
+                                elseif (-not (Test-PresentMonOwnPhaseBudgetLeft $phaseStartUtc $budgetSeconds)) { $entry['verdict'] = 'stop_failed_time_budget' }
+                                else {
+                                    # the same deadline as every other logman call (Get-PresentMonLogmanTimeoutSecond), read into a local first
+                                    $ownLogmanTimeout = Get-PresentMonLogmanTimeoutSecond
+                                    $ownStop = Stop-AttrCudaEtsSession -LogmanPath ([string]$presentMonLogmanPath) -SessionName $name -TimeoutSeconds $ownLogmanTimeout
+                                    $entry['actions'] = @($entry['actions']) + @([ordered]@{ method = 'logman_stop'; exitCode = $ownStop.exitCode; timedOut = [bool]$ownStop.timedOut; error = $ownStop.error })
+                                    $afterStop = Get-PresentMonEtsListing
+                                    $state = Get-PresentMonSessionListedState $afterStop $name
+                                    if (Test-PresentMonOrdinalText $state 'unknown') { $phase['listError'] = "a verification listing after a logman stop was unusable: exit=$($afterStop.exitCode) timedOut=$($afterStop.timedOut) attempts=$($afterStop.attempts)" }
+                                    else { $latestNames = @(Get-PresentMonEtsSessionNames $afterStop.text) }
+                                    $entry['verdict'] = $(if (Test-PresentMonOrdinalText $state 'absent') { 'swept' } else { 'stop_failed' })
                                 }
+                            } elseif (Test-PresentMonOrdinalText $state 'unknown') {
+                                $phase['listError'] = "a verification listing after a terminate was unusable: exit=$($afterTerminate.exitCode) timedOut=$($afterTerminate.timedOut) attempts=$($afterTerminate.attempts)"
+                                $entry['verdict'] = 'stop_failed'
+                            } else {
+                                $entry['verdict'] = 'swept'
                             }
                         }
                     }
@@ -2146,16 +2200,22 @@ function Invoke-PresentMonOwnSessionSweep() {
             $phase['sessions'] = $sessions
         }
         # f. the post-check: every name of the first listing that no destructive call was aimed at (r1 adversary A8: a live candidate included) must still be listed, and
-        # every PresentMonService pid still alive (evidence only; nothing is retried or undone). With no destructive call there is nothing to check and no listing is spent (A7)
+        # every PresentMonService pid still alive (evidence only; nothing is retried or undone). With no destructive call there is nothing to check and no listing is spent (A7).
+        # r1 adversary pass 2 A7: a session recorded swept that the final listing still shows is stop_failed
         if ($acted.Count -eq 0) {
             $phase['foreignAfter'] = $phase['foreignBefore']
             $phase['foreignAfterCount'] = $foreignBeforeAll.Count
         } else {
             $final = Get-PresentMonEtsListing
-            if ($null -ne $final.error -or $final.exitCode -ne 0) {
-                $phase['listError'] = "the post-check listing failed: logman query -ets exit=$($final.exitCode) error=$($final.error) attempts=$($final.attempts)"
+            if (-not (Test-PresentMonEtsListingUsable $final)) {
+                $phase['listError'] = "the post-check listing was unusable: exit=$($final.exitCode) timedOut=$($final.timedOut) attempts=$($final.attempts)"
             } else {
                 $allAfter = @(Get-PresentMonEtsSessionNames $final.text)
+                foreach ($done in @($sessions)) {
+                    $doneName = [string]$done['name']
+                    if ((Test-PresentMonOrdinalText ([string]$done['verdict']) 'swept') -and @($allAfter | Where-Object { Test-PresentMonIdentityText ([string]$_) $doneName }).Count -gt 0) { $done['verdict'] = 'stop_failed' }
+                }
+                $phase['sessions'] = $sessions
                 $foreignAfterAll = @($allAfter | Where-Object { $foreignName = [string]$_; @($candidates | Where-Object { Test-PresentMonIdentityText ([string]$_) $foreignName }).Count -eq 0 })
                 $phase['foreignAfter'] = @(@(@($foreignAfterAll | Where-Object { $_ -match '(?i)(presentmon|pm\d|mlvattr3)' }) + @($foreignAfterAll | Where-Object { $_ -notmatch '(?i)(presentmon|pm\d|mlvattr3)' })) | Select-Object -First 20)
                 $phase['foreignAfterCount'] = $foreignAfterAll.Count
@@ -2171,7 +2231,7 @@ function Invoke-PresentMonOwnSessionSweep() {
         $phase['intelServicePidsAfter'] = $intelAfter
         if (@($intelBefore | Where-Object { $intelAfter -notcontains $_ }).Count -gt 0 -and @($phase['tokens']) -notcontains 'PRESENTMON_SWEEP_FOREIGN_SESSION_LOST') { $phase['tokens'] = @($phase['tokens']) + @('PRESENTMON_SWEEP_FOREIGN_SESSION_LOST') }
     } catch {
-        $phase['error'] = $_.Exception.Message
+        $phase['error'] = 'phase_failed'
     }
     return $phase
 }

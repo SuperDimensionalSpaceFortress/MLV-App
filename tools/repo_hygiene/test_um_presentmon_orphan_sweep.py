@@ -988,6 +988,13 @@ class ModuleFunctionTests(unittest.TestCase):
         self.assertEqual(got["reason"], "PresentMon output does not exist: X [PRESENTMON_ORPHAN_SWEEP_INCOMPLETE: skipped=presentmon_process_alive "
                                         "ownStopFailed=MLVAttr3-a ownListError=logman query -ets exit=1 foreignLost=pm2_igs livePids=195968]")
 
+    def test_p2_a9_every_unresolved_own_session_and_the_phase_error_are_named(self) -> None:
+        got = self.sweep_detail("[ordered]@{ ran = $true; ownPhase = [ordered]@{ error = 'phase_failed'; sessions = @("
+                                "[ordered]@{ name = 'MLVAttr3-a'; verdict = 'aborted_agent_markers_unresolved'; actions = @([ordered]@{ method = 'presentmon_terminate'; exitCode = 1 }) }, "
+                                "[ordered]@{ name = 'MLVAttr3-b'; verdict = 'verdict_failed'; actions = @() }, "
+                                "[ordered]@{ name = 'MLVAttr3-c'; verdict = 'aborted_owner_alive'; actions = @() }) } }")
+        self.assertEqual(got["reason"], "PresentMon output does not exist: X [PRESENTMON_ORPHAN_SWEEP_INCOMPLETE: ownStopFailed=MLVAttr3-a ownVerdictFailed=MLVAttr3-b ownError=phase_failed]")
+
     def test_own_phase_failure_alone_makes_a_detail(self) -> None:
         got = self.sweep_detail("[ordered]@{ ran = $true; ownPhase = [pscustomobject]@{ sessions = @([pscustomobject]@{ name = 'MLVAttr3-a'; verdict = 'stop_failed' }) } }")
         self.assertEqual(got["reason"], "PresentMon output does not exist: X [PRESENTMON_ORPHAN_SWEEP_INCOMPLETE: ownStopFailed=MLVAttr3-a]")
@@ -1018,7 +1025,7 @@ class SweepExecutedTests(SliceHarness, unittest.TestCase):
                   job_session: int | str | None = None, command_line_names: dict[int, str] | None = None, start_times: dict | None = None,
                   cim_created: dict | None = None, go_live_from_snapshot: int = 0, reread_start_times: dict | None = None,
                   extra_guard_pids: tuple[str, ...] = (), root_setup: str | None = None, cim_hook: str = "",
-                  terminate_also: tuple[str, str] | None = None) -> tuple[int, dict, Path, str]:
+                  terminate_also: tuple[str, str] | None = None, query_empty: tuple[int, ...] = ()) -> tuple[int, dict, Path, str]:
         # BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1: `root_setup` (PowerShell, run before the job's functions) defines the agent root $Root (d\root, with logs\ and running\) and the
         # job id, and writes the owner records and agent markers a case needs; None leaves $Root undefined, as every earlier case had it. `cim_hook` is PowerShell run first in
         # the stub's filtered Get-CimInstance (after $want is read): a case answers the owner-liveness reads and the job's own row from it. `terminate_also` = (a, b): the
@@ -1080,6 +1087,8 @@ class SweepExecutedTests(SliceHarness, unittest.TestCase):
                "    $qn = @(Get-Content -LiteralPath (Join-Path $d 'queries.txt')).Count\n"
                f"    $exits = @{{ {exits} }}\n"
                "    if ($exits.ContainsKey($qn)) { Write-Output 'ERROR: stub transient logman failure'; exit $exits[$qn] }\n"
+               # query_empty: an answer that exits 0 with no text at all (no table)
+               + f"    if (@({', '.join(str(q) for q in query_empty) or '0'}) -contains $qn) {{ exit 0 }}\n"
                "    $gone = @(Get-Content -LiteralPath (Join-Path $d 'terminated.txt')) + @(Get-Content -LiteralPath (Join-Path $d 'stopped.txt'))\n"
                "    $live = @(Get-Content -LiteralPath (Join-Path $d 'sessions.txt') | Where-Object { $_ -and ($gone -notcontains $_.Trim()) })\n"
                # another job's capture starting between the scan and a later listing: its session is listed from the Nth query on
@@ -2811,7 +2820,7 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
 
     def test_a9_a_marker_published_after_the_census_vetoes_the_terminate(self) -> None:
         late = (f"    if ($ClassName -eq 'Win32_Process' -and $want -eq {DEAD_PID}) {{ $global:ownerReads = 1 + [int]$global:ownerReads; "
-                f"if ($global:ownerReads -eq 1) {{ Set-Content -LiteralPath (Join-Path $Root 'running\\late.started.json') -Encoding utf8 -Value '{{\"childPid\":{DEAD_PID}}}' }}; return }}\n")
+                f"if ($global:ownerReads -eq 1) {{ Set-Content -LiteralPath (Join-Path $Root 'running\\late.started.json') -Encoding utf8 -Value '{{\"jobId\":\"late\",\"phase\":\"launched\",\"childPid\":{DEAD_PID}}}' }}; return }}\n")
         _code, sweep, d, out = self.bachelor("a9", own_record_ps(SEED_SESSION), hooks=late)
         self.assert_untouched(sweep, d, out)
         self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "aborted_agent_marker_names_owner"})
@@ -2822,6 +2831,57 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
         own = self.own(sweep)
         self.assertEqual(sorted(own["foreignLost"]), sorted(many), out)
         self.assertEqual(own["foreignLostCount"], 21)
+
+    # --- r1 adversary pass 2 on 601159f4 (adversary-601159f4.json)
+    def test_p2_a1_an_undeletable_stale_record_moves_this_capture_to_a_name_of_its_own(self) -> None:
+        hold = ("$global:mlvHold = [IO.File]::Open((Join-Path $Root 'logs\\the-new-job.presentmon-owner.json'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)\n")
+        _code, sweep, d, out = self.run_start("p2a1", sessions=("pm2_igs",), root_setup=marker_ps() + own_record_ps("MLVAttr3-the-new-job") + hold,
+                                              cim_hook="    if ($ClassName -eq 'Win32_Process' -and $want -eq $PID) { Write-Error 'stub denied'; return }\n")
+        probe_pid = int(re.search(r"PROBE_PID=(\d+)", out).group(1))
+        spawn = [c for c in self.calls(d) if "--process_name" in c]
+        self.assertEqual(len(spawn), 1, out)
+        self.assertIn(f"--session_name MLVAttr3-the-new-job-p{probe_pid} ", spawn[0] + " ")
+        self.assertTrue(sweep["ownerRecord"]["sessionRenamed"], sweep["ownerRecord"])
+
+    def test_p2_a4_a_marker_published_during_the_rechecks_own_reads_vetoes(self) -> None:
+        late = (f"    if ($ClassName -eq 'Win32_Process' -and $want -eq {DEAD_PID}) {{ $global:ownerReads = 1 + [int]$global:ownerReads; "
+                f"if ($global:ownerReads -eq 2) {{ Set-Content -LiteralPath (Join-Path $Root 'running\\late.started.json') -Encoding utf8 -Value '{{\"jobId\":\"late\",\"phase\":\"launched\",\"childPid\":{DEAD_PID}}}' }}; return }}\n")
+        _code, sweep, d, out = self.bachelor("p2a4", own_record_ps(SEED_SESSION), hooks=late)
+        self.assert_untouched(sweep, d, out)
+        self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "aborted_agent_marker_names_owner"})
+
+    def test_p2_a5_a_marker_bound_to_another_job_or_with_a_duplicated_child_is_unresolved(self) -> None:
+        other = ("Set-Content -LiteralPath (Join-Path $Root 'running\\other.started.json') -Encoding utf8 -Value "
+                 "('{\"schema\":\"mlvapp.agent.started.v1\",\"jobId\":\"different\",\"phase\":\"launched\",\"childPid\":' + $PID + '}')\n")
+        for name, setup in (("other-job", other),
+                            ("dup-child", marker_ps() + marker_ps(raw=f"{{\"jobId\":\"late\",\"phase\":\"launched\",\"childPid\":{DEAD_PID},\"childPid\":null}}", file_name="late.started.json"))):
+            _code, sweep, d, out = self.run_start("p2a5-" + name, sessions=BACHELOR_SESSIONS, root_setup=own_record_ps(SEED_SESSION) + setup, cim_hook=SELF_ROW_HOOK,
+                                                  others=BACHELOR_OTHERS, start_times={195968: None}, processes=BACHELOR_PROCESSES)
+            self.assert_untouched(sweep, d, out)
+            self.assertEqual(self.own(sweep)["skippedReason"], "agent_markers_unresolved", name)
+
+    def test_p2_a6_a_duplicated_owner_pid_or_an_offset_instant_is_never_accepted(self) -> None:
+        dup = (f'{{"schema":"{OWNER_SCHEMA}","sessionName":"{SEED_SESSION}","jobId":"{SEED_SESSION[9:]}","ownerPid":41412,"ownerPid":{DEAD_PID},'
+               f'"ownerCreatedUtc":"{OWNER_CREATED}","writtenUtc":"2026-12-07T00:00:00.1234567Z"}}')
+        offset = (f'{{"schema":"{OWNER_SCHEMA}","sessionName":"{SEED_SESSION}","jobId":"{SEED_SESSION[9:]}","ownerPid":{DEAD_PID},'
+                  f'"ownerCreatedUtc":"2026-12-05T17:33:35.123+00:00","writtenUtc":"2026-12-07T00:00:00.1234567Z"}}')
+        for name, raw in (("dup", dup), ("offset", offset)):
+            _code, sweep, d, out = self.bachelor("p2a6-" + name, own_record_ps(SEED_SESSION, raw=raw))
+            self.assert_untouched(sweep, d, out)
+            self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "owner_record_unreadable"}, name)
+
+    def test_p2_a7_an_empty_successful_listing_is_no_proof_of_a_sweep(self) -> None:
+        _code, sweep, d, out = self.bachelor("p2a7", own_record_ps(SEED_SESSION), helper_works=False, query_empty=(2,))
+        self.assertEqual(self.stopped(d), [], out)
+        self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "stop_failed"})
+
+    def test_p2_a8_a_candidate_another_stop_took_is_lost_not_swept(self) -> None:
+        b = LIVE_SESSION
+        _code, sweep, d, out = self.bachelor("p2a8", own_record_ps(SEED_SESSION) + own_record_ps(b, owner_pid=LIVE_PID), sessions=BACHELOR_SESSIONS + (b,),
+                                             terminate_also=(SEED_SESSION, b))
+        self.assertEqual(self.terminated_names(self.calls(d)), [SEED_SESSION], out)
+        self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "swept", b: "vanished_before_action"})
+        self.assertIn(b, self.own(sweep)["foreignLost"])
 
     # --- mutations: each turns a green row red
     def test_mutation_without_the_liveness_check_a_live_owner_is_swept(self) -> None:
@@ -2835,17 +2895,19 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
         self.assertEqual(self.terminated_names(self.calls(d)), [], out)
 
     def test_mutation_without_the_marker_veto_the_marked_owner_is_swept(self) -> None:
-        mutated = mutate(TEMPLATE, "if (@($ChildPids) -contains $ownerPid) {", "if ($false) {")
+        # both vetoes go: the verdict's, and the re-check's second marker read (r1 adversary pass 2 A4)
+        mutated = mutate(mutate(TEMPLATE, "if (@($ChildPids) -contains $ownerPid) {", "if ($false) {"),
+                         "if (@($markersAfter['childPids']) -contains [int]$again['ownerPid']) {", "if ($false) {")
         _code, _sweep, d, out = self.bachelor("mut-marker", own_record_ps(SEED_SESSION) + marker_ps("other-job", str(DEAD_PID)), text=mutated)
         self.assertEqual(self.terminated_names(self.calls(d)), [SEED_SESSION], out)
 
     def test_mutation_without_the_recheck_before_the_terminate_a_late_owner_is_terminated(self) -> None:
-        mutated = mutate(TEMPLATE, "$beforeTerminate = Get-PresentMonOwnSessionVerdict -Name $name -ChildPids $markersBeforeTerminate['childPids']", "$beforeTerminate = $first")
+        mutated = mutate(TEMPLATE, "$beforeTerminate = Get-PresentMonOwnSessionRecheck -Name $name", "$beforeTerminate = [ordered]@{ verdict = 'eligible' }")
         _code, _sweep, d, out = self.bachelor("mut-recheck-terminate", own_record_ps(SEED_SESSION), hooks=owner_hook(alive_from=2), text=mutated)
         self.assertEqual(self.terminated_names(self.calls(d)), [SEED_SESSION], out)
 
     def test_mutation_without_the_recheck_before_the_stop_a_late_owner_is_stopped(self) -> None:
-        mutated = mutate(TEMPLATE, "$beforeStop = Get-PresentMonOwnSessionVerdict -Name $name -ChildPids $markersBeforeStop['childPids']", "$beforeStop = $beforeTerminate")
+        mutated = mutate(TEMPLATE, "$beforeStop = Get-PresentMonOwnSessionRecheck -Name $name", "$beforeStop = [ordered]@{ verdict = 'eligible' }")
         _code, _sweep, d, out = self.bachelor("mut-recheck-stop", own_record_ps(SEED_SESSION), hooks=owner_hook(alive_from=3), helper_works=False, text=mutated)
         self.assertEqual(self.stopped(d), [SEED_SESSION], out)
 

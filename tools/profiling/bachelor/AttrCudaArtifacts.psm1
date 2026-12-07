@@ -2838,26 +2838,36 @@ function Add-AttrCudaPresentMonOrphanSweepDetailToReport {
         if ($null -ne $own) {
             $ownField = @{}
             $ownHasContainsKey = ($null -ne $own.PSObject.Methods['ContainsKey'])
-            foreach ($name in @('sessions', 'listError', 'foreignLost')) {
+            foreach ($name in @('sessions', 'listError', 'foreignLost', 'error')) {
                 if ($ownHasContainsKey) { if ($own.ContainsKey($name)) { $ownField[$name] = $own[$name] } }
                 elseif ($own -is [System.Collections.IDictionary]) { if ($own.Contains($name)) { $ownField[$name] = $own[$name] } }
                 else { $property = $own.PSObject.Properties[$name]; if ($null -ne $property) { $ownField[$name] = $property.Value } }
             }
+            # r1 adversary pass 2 A9: a session the phase acted on and did not sweep (stop_failed, a stop the budget refused, or one aborted after its terminate) is named
+            # in ownStopFailed, a session whose verdict could not be computed in ownVerdictFailed, and a phase failure in ownError
             $stopFailed = @()
+            $verdictFailed = @()
             foreach ($entry in @($ownField['sessions'])) {
                 if ($null -eq $entry) { continue }
                 $entryName = ''
                 $entryVerdict = ''
-                if ($entry -is [System.Collections.IDictionary]) { $entryName = [string]$entry['name']; $entryVerdict = [string]$entry['verdict'] }
+                $entryActions = @()
+                if ($entry -is [System.Collections.IDictionary]) { $entryName = [string]$entry['name']; $entryVerdict = [string]$entry['verdict']; $entryActions = @($entry['actions'] | Where-Object { $null -ne $_ }) }
                 else {
                     $property = $entry.PSObject.Properties['name']; if ($null -ne $property) { $entryName = [string]$property.Value }
                     $property = $entry.PSObject.Properties['verdict']; if ($null -ne $property) { $entryVerdict = [string]$property.Value }
+                    $property = $entry.PSObject.Properties['actions']; if ($null -ne $property) { $entryActions = @($property.Value | Where-Object { $null -ne $_ }) }
                 }
-                if ([string]::Equals($entryVerdict, 'stop_failed', [StringComparison]::Ordinal)) { $stopFailed += $entryName }
+                $isSwept = [string]::Equals($entryVerdict, 'swept', [StringComparison]::Ordinal)
+                if ([string]::Equals($entryVerdict, 'verdict_failed', [StringComparison]::Ordinal)) { $verdictFailed += $entryName }
+                elseif ([string]::Equals($entryVerdict, 'stop_failed', [StringComparison]::Ordinal) -or [string]::Equals($entryVerdict, 'stop_failed_time_budget', [StringComparison]::Ordinal) -or ($entryActions.Count -gt 0 -and -not $isSwept)) { $stopFailed += $entryName }
             }
             if ($stopFailed.Count -gt 0) { $parts += "ownStopFailed=$($stopFailed -join ',')" }
+            if ($verdictFailed.Count -gt 0) { $parts += "ownVerdictFailed=$($verdictFailed -join ',')" }
             $ownListError = [string]$ownField['listError']
             if (-not [string]::IsNullOrEmpty($ownListError)) { $parts += "ownListError=$ownListError" }
+            $ownError = [string]$ownField['error']
+            if (-not [string]::IsNullOrEmpty($ownError)) { $parts += "ownError=$ownError" }
             $foreignLost = @(@($ownField['foreignLost']) | Where-Object { -not [string]::IsNullOrEmpty([string]$_) })
             if ($foreignLost.Count -gt 0) { $parts += "foreignLost=$($foreignLost -join ',')" }
         }
