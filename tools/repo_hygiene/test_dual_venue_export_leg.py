@@ -4484,12 +4484,18 @@ ORPHAN_ROOT_COMMAND = ("$m = Start-Process -FilePath cmd.exe -ArgumentList '/c s
 # unrelated process churn. The proof is not widened: the module's own Get-CimInstance Win32_Process scan is shadowed by a global function that returns the real rows filtered to (a) every
 # row of the FIRST call (the listing before the root starts: same pid and stamp) and (b) the processes that descend from this harness (the root and its child), so a process another lane
 # starts on a busy host (unproven, hence fail closed in production) is simply not part of the fixture's world. A survivor of the tree stays in it, so the survivor test is unchanged.
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r16: two seams keyed by the n-th Win32_Process query ($global:fixtureQueries, counted at the dispatch): $global:fixtureThrowOn[n] makes that query
+# throw as CIM's own timeout does on a busy host, and $global:fixtureDelayMs[n] holds its rows back that many milliseconds after the real query returned (a slow return). A test sets
+# them AFTER this text; this text resets them.
 PROCESS_LISTING_FIXTURE = (
     "$global:fixtureBase = $null; $global:fixtureHarnessPid = $PID; $global:fixtureScans = 0; $global:fixtureKept = @{}\n"
+    "$global:fixtureQueries = 0; $global:fixtureThrowOn = @{}; $global:fixtureDelayMs = @{}\n"
     "function global:Get-CimInstance {\n"
     "    [CmdletBinding()] param([string]$ClassName, [string[]]$Property, [uint32]$OperationTimeoutSec)\n"
+    "    if ($ClassName -eq 'Win32_Process') { $global:fixtureQueries++; if ($global:fixtureThrowOn.ContainsKey($global:fixtureQueries)) { throw 'fixture: the Win32_Process query timed out' } }\n"
     "    $all = @(CimCmdlets\\Get-CimInstance @PSBoundParameters)\n"
     "    if ($ClassName -ne 'Win32_Process') { return $all }\n"
+    "    if ($global:fixtureDelayMs.ContainsKey($global:fixtureQueries)) { [System.Threading.Thread]::Sleep([int]$global:fixtureDelayMs[$global:fixtureQueries]) }\n"
     "    $global:fixtureScans++\n"
     "    if ($null -eq $global:fixtureBase) {\n"
     "        $global:fixtureBase = @{}\n"
