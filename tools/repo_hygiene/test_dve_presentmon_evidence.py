@@ -19,9 +19,14 @@ Every rule has a mutation test.
 
 from __future__ import annotations
 
+import ast
+import functools
 import json
+import math
 import re
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -66,18 +71,75 @@ for _i in range(6):
 STUB_EXE = "PresentMon-stub.cmd"
 
 # DVE-PRESENTMON-STUB-FIXED-LIFETIME-LOAD-1: a stand-in PresentMon that lives a fixed time races the readiness loop's first probe (`while (-not $proc.HasExited)`): under a saturated CPU
-# the stub is already gone when the loop starts, the probe never runs and the csv the probe stub creates is never seen. The double therefore stays alive until the test RELEASES it
-# (a release file the script writes the moment Start-PresentMonCapture returns), with a bounded upper wait so a broken test can never hang CI. The wait is a bounded poll of
-# `if exist` (about 40 us an iteration: 500000 polls is roughly 20 s idle), and the stub body holds no delay command at all.
+# the stub is already gone when the loop starts, the probe never runs and the csv the probe stub creates is never seen (the same class as the doctrine bus TRAPS entry
+# "a test stand-in that fakes slowness with a fixed delay races the production timeout it is called under", dng-auto-processor 2026-12-06). The double therefore stays alive until the test
+# RELEASES it (a release file the script writes the moment Start-PresentMonCapture returns), with a bounded upper wait so a broken test can never hang CI. The wait is a bounded poll of
+# `if exist` and the stub body holds no delay command at all. r3: the bound is a WALL-CLOCK budget (STUB_BUDGET_SECONDS), turned into a poll count from the cost of one poll measured on
+# this machine (a bare count is a different number of seconds on every machine, and 500000 polls was 14 s: not enough for a stalled pwsh); the stub text holds no path (the release flag is
+# beside the stub, `%~dp0`), so a TEMP with a non-ASCII or a delay-word component cannot break the write or the delay scan; and every live test asserts the probe RAN (probe_calls).
 STUB_RELEASE_NAME = "stub-release.flag"
-STUB_MAX_POLLS = 500000
+STUB_BUDGET_SECONDS = 120
+STUB_CALIBRATION_POLLS = 50000
 STUB_DELAY_COMMAND = re.compile(r"(?i)\b(ping|timeout|sleep|waitfor|choice|pathping)\b")
 
 
-def live_stub_body(release_flag: Path) -> str:
+def live_stub_body(max_polls: int) -> str:
+    """A stub that exits the moment the release flag beside it exists, or after max_polls polls. No path and no delay command in the text."""
     return ("@echo off\r\n"
-            f'for /l %%i in (1,1,{STUB_MAX_POLLS}) do if exist "{release_flag}" exit /b 0\r\n'
+            f'for /l %%i in (1,1,{max_polls}) do if exist "%~dp0{STUB_RELEASE_NAME}" exit /b 0\r\n'
             "exit /b 0\r\n")
+
+
+def polls_for_budget(budget_seconds: float, poll_seconds: float) -> int:
+    """The poll count whose lifetime (count x one poll) is at least the budget and less than the budget plus one poll."""
+    return max(1, math.ceil(budget_seconds / poll_seconds))
+
+
+def run_stub_unreleased(polls: int) -> float:
+    """Seconds a stub of `polls` polls takes to run out with no release flag (the real cmd.exe loop)."""
+    with tempfile.TemporaryDirectory(prefix="dve-pm-cal-") as tmp:
+        stub = Path(tmp) / "cal.cmd"
+        stub.write_text(live_stub_body(polls), encoding="ascii")
+        started = time.perf_counter()
+        subprocess.run(["cmd", "/c", str(stub)], check=True, capture_output=True, timeout=300)
+        return time.perf_counter() - started
+
+
+@functools.lru_cache(maxsize=1)
+def poll_seconds() -> float:
+    """The measured cost of one iteration of the stub's loop (best of two runs; cmd.exe start-up is inside it, so it can only over-state the cost and shorten the lifetime)."""
+    return min(run_stub_unreleased(STUB_CALIBRATION_POLLS) for _ in range(2)) / STUB_CALIBRATION_POLLS
+
+
+def stub_max_polls() -> int:
+    return polls_for_budget(STUB_BUDGET_SECONDS, poll_seconds())
+
+
+def _flatten_text(node: ast.AST) -> str | None:
+    """The text a string expression builds, or None when it is not a plain string expression: literals (adjacent ones are already one node), f-strings, `+` chains."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _flatten_text(node.left), _flatten_text(node.right)
+        return None if left is None or right is None else left + right
+    return None
+
+
+def stub_expression_texts(source: str) -> list[str]:
+    """The assembled text of every string expression in `source` that builds a .cmd stub (it starts with `@echo off`)."""
+    texts: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        text = _flatten_text(node)
+        if text is not None and text.lstrip().lower().startswith("@echo off"):
+            texts.append(text)
+    return texts
+
+
+def stub_delay_findings(source: str) -> list[str]:
+    """Every stub text in `source` that holds a delay command, read from the ASSEMBLED text, not from the source lines."""
+    return [text for text in stub_expression_texts(source) if STUB_DELAY_COMMAND.search(text)]
 
 
 def ps(path: Path) -> str:
@@ -188,9 +250,14 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
     def release_stub(self, d: Path) -> None:
         """Teardown: let a live stub exit (the script does this itself the moment Start-PresentMonCapture returns; this is the backstop if pwsh never got that far)."""
         try:
-            (d / STUB_RELEASE_NAME).write_text("1", encoding="ascii")
+            (d / "cache" / STUB_RELEASE_NAME).write_text("1", encoding="ascii")
         except OSError:
             pass
+
+    def probe_calls(self, d: Path) -> int:
+        """How many times the readiness probe stub was called (it appends one character per call): a live stub must reach the loop's first probe."""
+        f = d / "probe-calls.txt"
+        return len(f.read_text(encoding="ascii")) if f.exists() else 0
 
     def run_start(self, name: str, stub_body: str | None, text: str | None = None, create_csv_in_probe: bool = False,
                   exited_before_probe: bool = False, csv_written_by_process: bool = False) -> tuple[int, dict, Path, str]:
@@ -201,7 +268,9 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
         (d / "legOut").mkdir()
         self.addCleanup(self.release_stub, d)
         if stub_body is None:
-            stub_body = live_stub_body(d / STUB_RELEASE_NAME)
+            stub_body = live_stub_body(stub_max_polls())
+        # the guard reads the ASSEMBLED body of every stub this harness launches, however its text was put together
+        self.assertIsNone(STUB_DELAY_COMMAND.search(stub_body), stub_body)
         (d / "cache" / STUB_EXE).write_text(stub_body, encoding="ascii")
         body = text if text is not None else TEMPLATE
         early_exit = ""
@@ -214,6 +283,7 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
                           "    $p\n"
                           "}\n")
         probe = ("function Test-AttrCudaPresentMonTraceReady($Proc) { "
+                 + f"[IO.File]::AppendAllText('{ps(d / 'probe-calls.txt')}', 'x'); "
                  + (f"[IO.File]::WriteAllText('{ps(d / 'legOut' / 'presentmon.csv')}', 'h'); " if create_csv_in_probe else "")
                  + "[pscustomobject]@{ ready = $true; detail = 'stub' } }\n")
         script = d / "probe.ps1"
@@ -231,7 +301,7 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
             + presentmon_functions(body) + "\n"
             + early_exit
             + "try { $proc = Start-PresentMonCapture $presentMonPath } finally {\n"
-            f"    [IO.File]::WriteAllText('{ps(d / STUB_RELEASE_NAME)}', '1')\n"
+            f"    [IO.File]::WriteAllText('{ps(d / 'cache' / STUB_RELEASE_NAME)}', '1')\n"
             "}\n"
             "[void]$proc.WaitForExit(20000)\n"
             "Write-Output ('SEEN=' + $presentMonStreams['csvSeenDuringReadiness'])\n", encoding="utf-8")
@@ -249,19 +319,22 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
         code, _s, d, out = self.run_start("seen", None, create_csv_in_probe=True)
         self.assertEqual(code, 0, out)
         self.assertIn("SEEN=True", out)
+        self.assertEqual(self.probe_calls(d), 1, "the probe must have run: SEEN=True only means something when the stub was alive at the loop's first check")
         self.assertIsNone(STUB_DELAY_COMMAND.search((d / "cache" / STUB_EXE).read_text(encoding="ascii")))
 
     def test_a_csv_that_never_appears_is_not_noted(self) -> None:
         code, _s, d, out = self.run_start("unseen", None)
         self.assertEqual(code, 0, out)
         self.assertIn("SEEN=False", out)
+        self.assertEqual(self.probe_calls(d), 1, "the probe must have run: SEEN=False from a stub that exited first is the same text as a probe that found no csv")
         self.assertIsNone(STUB_DELAY_COMMAND.search((d / "cache" / STUB_EXE).read_text(encoding="ascii")))
 
     def test_a_process_that_exited_before_the_first_probe_skips_the_probe_so_a_probe_made_csv_is_not_seen(self) -> None:
         # the characterization of the race: why the stub of the two tests above must still be ALIVE at the loop's first check (no fixed lifetime can promise that under load)
-        code, _s, _d, out = self.run_start("exited-probe-csv", None, create_csv_in_probe=True, exited_before_probe=True)
+        code, _s, d, out = self.run_start("exited-probe-csv", None, create_csv_in_probe=True, exited_before_probe=True)
         self.assertEqual(code, 0, out)
         self.assertIn("SEEN=False", out)
+        self.assertEqual(self.probe_calls(d), 0, "the characterization: the loop never probed")
 
     def test_a_csv_the_process_wrote_before_it_exited_is_seen_even_when_the_loop_never_probes(self) -> None:
         # the product's own ordering (a real PresentMon that writes its csv and exits at once) is classified right by the check after the loop
@@ -269,20 +342,101 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
         self.assertEqual(code, 0, out)
         self.assertIn("SEEN=True", out)
 
-    def test_the_live_stub_holds_no_fixed_delay_and_is_bounded(self) -> None:
-        body = live_stub_body(Path("X:/stub/release.flag"))
+    def test_the_live_stub_is_alive_at_the_first_probe_so_the_probe_runs_exactly_once(self) -> None:
+        # r3 (sol A1/A2): a positive or a negative outcome only means something when the probe ran; a stub that exited first made the negative test green for the wrong reason
+        for name, create in (("probe-seen", True), ("probe-unseen", False)):
+            code, _s, d, out = self.run_start(name, None, create_csv_in_probe=create)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self.probe_calls(d), 1, out)
+            self.assertIn(f"SEEN={create}", out)
+
+    def test_a_temp_path_with_a_non_ascii_character_does_not_break_the_live_fixture(self) -> None:
+        # r3 (sol A3): C:\Users\Jos<e acute>\AppData\Local\Temp is a valid TEMP; the stub text carries no path, so no encoding can fail
+        code, _s, d, out = self.run_start("Jos\u00e9", None, create_csv_in_probe=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("SEEN=True", out)
+        self.assertEqual(self.probe_calls(d), 1, out)
+
+    def test_a_temp_path_with_a_delay_word_is_not_read_as_a_delay_command(self) -> None:
+        # r3 (sol A3): C:\Temp\Sleep is a valid TEMP; the delay scan reads the stub text, which must not contain the path
+        code, _s, d, out = self.run_start("Sleep", None)
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(STUB_DELAY_COMMAND.search((d / "cache" / STUB_EXE).read_text(encoding="ascii")))
+
+    def test_a_stub_with_a_delay_is_refused_whatever_way_its_text_was_assembled(self) -> None:
+        # r3 (sol A4): the guard reads the ASSEMBLED body, so a delay built from adjacent literals, a join or an f-string cannot slip past it
+        delay_line = " ".join(["ping", "-n", "4", "127.0.0.1", ">nul"])
+        with self.assertRaises(AssertionError):
+            self.run_start("delayed", "@echo off\r\n" + delay_line + "\r\nexit /b 0\r\n")
+
+    def test_the_live_stub_holds_no_fixed_delay_no_path_and_is_bounded(self) -> None:
+        body = live_stub_body(stub_max_polls())
         self.assertIsNone(STUB_DELAY_COMMAND.search(body), body)
         self.assertIn("if exist", body, "the stub waits for the release file")
-        self.assertLessEqual(STUB_MAX_POLLS, 1000000, "a bounded upper wait: a broken test can never hang CI")
+        self.assertIn("%~dp0" + STUB_RELEASE_NAME, body, "the release flag is found beside the stub, never by a path baked into the text")
+        self.assertIsNone(re.search(r"[A-Za-z]:[\\/]", body), "no drive path in the stub text")
+        body.encode("ascii")
+
+    def test_sweep_the_stub_lifetime_covers_every_stall_below_the_budget_and_never_runs_past_it(self) -> None:
+        # TIMING_SWEEP (fake clock, no real sleep): the cost of one poll swept 5..200 us (the measured idle cost is about 30 us; a saturated host is several times that) x how long pwsh is stalled
+        # before the readiness loop's first probe, swept 0..the budget in budget/24 steps and at budget - one poll. The stub must be alive at the first probe for every stall below the budget, and
+        # its worst-case lifetime must stay within the budget plus one poll (a broken test can never hang CI).
+        points = 0
+        for poll_us in range(5, 205, 5):
+            poll = poll_us / 1e6
+            cap = polls_for_budget(STUB_BUDGET_SECONDS, poll)
+            lifetime = cap * poll
+            self.assertGreaterEqual(lifetime, STUB_BUDGET_SECONDS, poll_us)
+            self.assertLess(lifetime, STUB_BUDGET_SECONDS + poll + 1e-9, poll_us)
+            stalls = [STUB_BUDGET_SECONDS * k / 24 for k in range(0, 24)] + [STUB_BUDGET_SECONDS - poll]
+            for stall in stalls:
+                points += 1
+                self.assertLess(stall, lifetime, f"stub gone before the first probe: poll={poll_us}us stall={stall}s")
+        self.assertEqual(points, 40 * 25)
+        # the bare count this card started from is NOT enough on a fast host: 500000 polls at 5 us is 2.5 s
+        self.assertLess(500000 * 5e-6, STUB_BUDGET_SECONDS / 10)
+
+    def test_the_real_stub_loop_costs_one_poll_each_so_the_budget_is_what_it_says(self) -> None:
+        # scaling ratio over the real cmd.exe loop at n, 2n and 4n polls with no release flag (the stub runs out): time is linear in the poll count, and the measured cost of a poll
+        # (the calibration) predicts the run time within an order of magnitude on either side, so STUB_BUDGET_SECONDS is a real number of seconds and not a hope
+        n = 20000
+        t1, t2, t4 = (min(run_stub_unreleased(n * k) for _ in range(2)) for k in (1, 2, 4))
+        self.assertGreater(t4 / t1, 2.0, (t1, t2, t4))
+        self.assertLess(t4 / t1, 8.0, (t1, t2, t4))
+        self.assertGreater(t2 / t1, 1.2, (t1, t2, t4))
+        predicted = n * poll_seconds()
+        self.assertGreater(t1, predicted / 10, (t1, predicted))
+        self.assertLess(t1, predicted * 10, (t1, predicted))
+
+    def test_the_real_stub_exits_at_once_when_released(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dve-pm-rel-") as tmp:
+            stub = Path(tmp) / "rel.cmd"
+            stub.write_text(live_stub_body(stub_max_polls()), encoding="ascii")
+            (Path(tmp) / STUB_RELEASE_NAME).write_text("1", encoding="ascii")
+            started = time.perf_counter()
+            subprocess.run(["cmd", "/c", str(stub)], check=True, capture_output=True, timeout=60)
+            self.assertLess(time.perf_counter() - started, 30, "a released stub leaves within the first poll")
 
     def test_no_stub_in_this_file_is_written_with_a_fixed_delay(self) -> None:
-        # every stub body in this file: a delay command written as a literal in a .cmd string is the shape that raced (the two stubs of the readiness tests used ping -n 4)
-        source = Path(__file__).read_text(encoding="utf-8")
-        literals = re.findall(r'"(@echo off(?:[^"\\]|\\.)*)"', source)
-        self.assertGreaterEqual(len(literals), 2, "the pin must see the stub literals it guards")
-        for literal in literals:
-            decoded = literal.encode("ascii", "backslashreplace").decode("unicode_escape")  # \r\n in the source text are line breaks in the stub
-            self.assertIsNone(STUB_DELAY_COMMAND.search(decoded), decoded)
+        # every string expression in this file that builds a stub (adjacent literals, an f-string, a `+` chain), read as the ASSEMBLED text: the guard sol A4 saw pass on
+        # `"@echo off\r\n" "ping -n 4 127.0.0.1 >nul\r\n"` (a regex over the source lines) is now an AST walk, so the shape cannot hide in how the text was written
+        found = stub_delay_findings(Path(__file__).read_text(encoding="utf-8"))
+        self.assertEqual(found, [], "a stub with a fixed delay is the shape that raced")
+        self.assertGreaterEqual(len(stub_expression_texts(Path(__file__).read_text(encoding="utf-8"))), 3, "the pin must see the stub expressions it guards")
+
+    def test_the_delay_guard_catches_a_delay_however_the_stub_text_is_written(self) -> None:
+        # mutation tests of the guard itself: each source below builds a delayed stub a different way, and each must be reported
+        mutations = {
+            "adjacent literals": 'body = ("@echo off\\r\\n" "ping -n 4 127.0.0.1 >nul\\r\\n" "exit /b 0\\r\\n")\n',
+            "one literal": 'body = "@echo off\\r\\nping -n 4 127.0.0.1 >nul\\r\\nexit /b 0\\r\\n"\n',
+            "plus chain": 'body = "@echo off\\r\\n" + "timeout /t 4 >nul\\r\\n" + "exit /b 0\\r\\n"\n',
+            "f-string": 'n = 4\nbody = f"@echo off\\r\\nping -n {n} 127.0.0.1 >nul\\r\\n"\n',
+            "leading blank": 'body = "  @echo off\\r\\nwaitfor never /t 4\\r\\n"\n',
+        }
+        for label, source in mutations.items():
+            self.assertEqual(len(stub_delay_findings(source)) >= 1, True, label)
+        clean = 'body = ("@echo off\\r\\n" "echo hi\\r\\n" "exit /b 0\\r\\n")\n'
+        self.assertEqual(stub_delay_findings(clean), [])
 
     def test_mutation_without_the_redirect_nothing_is_captured_again(self) -> None:
         mutated = TEMPLATE.replace(" -RedirectStandardOutput $presentMonStdoutPath -RedirectStandardError $presentMonStderrPath", "", 1)
