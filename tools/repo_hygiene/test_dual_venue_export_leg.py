@@ -7932,5 +7932,95 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertNotIn("[Math]::Max(0,", bounded)
 
 
+# r16 (adversary pass 23 A2 on 55559aa9): a Hashtable that counts the work done on it. Its indexer and ContainsKey are virtual, so the module's own `$t[$k]` and `.ContainsKey()` reach
+# the counters; Flip is set by the first ContainsKey, so a clock can turn spent the moment a filter starts.
+R16_COUNTING_TABLE = (
+    "Add-Type -TypeDefinition @'\n"
+    "public class R16CountingTable : System.Collections.Hashtable {\n"
+    "    public static int Gets; public static int Probes; public static bool Flip;\n"
+    "    public override object this[object key] { get { Gets++; return base[key]; } set { base[key] = value; } }\n"
+    "    public override bool ContainsKey(object key) { Probes++; Flip = true; return base.ContainsKey(key); }\n"
+    "}\n"
+    "'@\n")
+
+
+@requires_windows_pwsh
+class R16BoundBeforeEveryDecodeTests(unittest.TestCase):
+    """EXPORT-KILL-BASELINE-HANDLE-PIN-1 r16 (adversary pass 23 on 55559aa9). A1: the token's SID parse (SecurityIdentifier -> ConvertStringSidToSidW) is a native read that started
+    after the allowance was spent. A2: the snapshot's baseline copy and pin filter, and the tree wait's members / outsiders / baseline decode, ran over every entry before any read of
+    the bound. Each is now a read of the bound per entry; the tests count the work done after the bound was spent, at n, 4n and 16n entries (it must stay 0, not grow with n)."""
+
+    def pwsh_lines(self, body: str) -> list:
+        proc = run_pwsh(["-Command", f"$ErrorActionPreference = 'Stop'; Import-Module '{ARTIFACTS_MODULE}' -Force -DisableNameChecking\n" + R16_COUNTING_TABLE + body], timeout=600)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return [line.strip() for line in proc.stdout.strip().splitlines() if line.strip()]
+
+    def test_a1_the_sid_parse_starts_only_while_the_bound_is_not_spent(self) -> None:
+        # read 1 is the opener's first bound check; read 2 is the check right before the SID parse; reads 3 and on come after it. spendAt = the first read that answers spent.
+        lines = self.pwsh_lines(
+            "foreach ($k in 1..4) {\n"
+            "    $global:r16Reads = 0; $global:r16SpendAt = $k\n"
+            "    $r = Open-AttrCudaProcessBaselinePins -Baseline @{ [int64]4242 = [int64[]]@(1) } -BudgetMs 5000 "
+            "-Clock { $global:r16Reads++; if ($global:r16Reads -ge $global:r16SpendAt) { 5000.0 } else { 0.0 } } "
+            "-OpenPin { param($Id, $T) [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = $null; reopen = $null; handle = $null } } "
+            "-TokenFacts @{ sid = 'S-1-5-21-1-2-3-1001'; admin = $false; privileges = @('SeChangeNotifyPrivilege') }\n"
+            "    \"$k $(if ($null -eq $r.elevated) { 'null' } else { [string]$r.elevated })\"\n"
+            "}\n")
+        got = dict(line.split() for line in lines)
+        self.assertEqual(got, {"1": "null", "2": "null", "3": "False", "4": "False"},
+                         f"a SID is parsed (and the token judged) only when the read right before the parse is in time: {got}")
+
+    def test_a1_sibling_the_local_time_round_trip_reads_the_bound_first(self) -> None:
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        body = text[text.index("function Open-AttrCudaProcessBaselinePins"):text.index("function Get-AttrCudaProcessTreeSnapshot")]
+        ft = body.index("if (-not $ftOk) { return [pscustomobject]@{ state = 'unverified'")
+        conv = body.index("[DateTime]::FromFileTimeUtc($ft).ToLocalTime()")
+        guard = "if (& $pinBudgetSpent) { $spentHit.Value = $true; return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $probe; reopen = $reopen; handle = $pinH } }"
+        self.assertIn(guard, body[ft:conv], "the time-zone conversion starts only while the bound is not spent")
+        sid = body.index("$factSid = [string]([Security.Principal.SecurityIdentifier]::new($factSid)).Value")
+        self.assertIn("if (($factSid -is [string]) -and (& $pinBudgetSpent)) { throw [System.InvalidOperationException]::new('deadline-exceeded') }", body[sid - 400:sid])
+
+    def test_a2_the_snapshot_copies_and_filters_nothing_after_the_bound(self) -> None:
+        lines = self.pwsh_lines(
+            "foreach ($n in 100, 400, 1600) {\n"
+            "    $b = [R16CountingTable]::new(); $p = [R16CountingTable]::new()\n"
+            "    foreach ($i in 1..$n) { $b.Add([int64](10000 + $i), [int64[]]@(5, 9)); $p.Add([int64](10000 + $i), $true) }\n"
+            "    $pins = [pscustomobject]@{ ok = $true; closed = $false; pins = $p }\n"
+            # (1) spent from the start: the copy stops at its first key
+            "    [R16CountingTable]::Gets = 0; [R16CountingTable]::Probes = 0; [R16CountingTable]::Flip = $false\n"
+            "    $s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 201 -Baseline $b -Pins $pins -OperationTimeoutSec 1 -BudgetMs 5000 -Clock { 5000.0 }\n"
+            "    $copyGets = [R16CountingTable]::Gets; $copyErr = $s.error\n"
+            # (2) in time through the copy, spent the moment the filter starts: the filter stops after its first key
+            "    [R16CountingTable]::Gets = 0; [R16CountingTable]::Probes = 0; [R16CountingTable]::Flip = $false\n"
+            "    $s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 201 -Baseline $b -Pins $pins -OperationTimeoutSec 1 -BudgetMs 5000 -Clock { if ([R16CountingTable]::Flip) { 5000.0 } else { 0.0 } }\n"
+            "    \"$n $copyGets $copyErr $([R16CountingTable]::Probes) $($s.error)\"\n"
+            "}\n")
+        for line in lines:
+            n, copy_gets, copy_err, contains, filter_err = line.split()
+            with self.subTest(n=n):
+                self.assertEqual((copy_gets, copy_err), ("0", "deadline-exceeded"), f"no baseline key is read once the bound is spent: {line}")
+                self.assertEqual((contains, filter_err), ("1", "deadline-exceeded"), f"the pin filter stops at its first key once the bound is spent: {line}")
+        self.assertEqual(len(lines), 3, lines)
+
+    def test_a2_siblings_the_tree_wait_decodes_nothing_after_the_bound(self) -> None:
+        lines = self.pwsh_lines(
+            "foreach ($n in 50, 200, 800) {\n"
+            "    $global:r16MemberReads = 0\n"
+            "    $members = foreach ($i in 1..$n) { $o = [pscustomobject]@{ creationTicks = [int64]7 }; $o | Add-Member -MemberType ScriptProperty -Name processId -Value { $global:r16MemberReads++; [int64]7001 }; $o }\n"
+            "    $others = [R16CountingTable]::new(); $base = [R16CountingTable]::new()\n"
+            "    foreach ($i in 1..$n) { $others.Add([int64](20000 + $i), [int64[]]@(5, 9)); $base.Add([int64](30000 + $i), [int64[]]@(5, 9)) }\n"
+            "    $snap = [pscustomobject]@{ ok = $true; rootProcessId = [int64]201; rootCreationTicks = [int64]638900000000000000; members = @($members); others = $others; baseline = $base }\n"
+            "    [R16CountingTable]::Gets = 0\n"
+            "    $w = Wait-AttrCudaProcessTreeGone -Snapshot $snap -WaitMs 5000 -Clock { 5000.0 } -Scan { @() }\n"
+            "    \"$n $($global:r16MemberReads) $([R16CountingTable]::Gets) $($w.confirmed) $($w.error)\"\n"
+            "}\n")
+        for line in lines:
+            n, member_reads, gets, confirmed, error = line.split(maxsplit=4)
+            with self.subTest(n=n):
+                self.assertEqual((member_reads, gets, confirmed), ("0", "0", "False"), f"nothing of the snapshot is decoded once no scan could confirm: {line}")
+                self.assertEqual(error, "no-time-to-confirm", line)
+        self.assertEqual(len(lines), 3, lines)
+
+
 if __name__ == "__main__":
     unittest.main()
