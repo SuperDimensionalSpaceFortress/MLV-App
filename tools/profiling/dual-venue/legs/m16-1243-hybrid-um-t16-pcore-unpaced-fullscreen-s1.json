@@ -77,6 +77,11 @@
           "metric": "corePartitionPCores",
           "op": "eq",
           "value": 8
+        },
+        {
+          "metric": "corePartitionECores",
+          "op": "eq",
+          "value": 16
         }
       ]
     },
@@ -126,6 +131,11 @@
           "metric": "corePartitionPCores",
           "op": "eq",
           "value": 8
+        },
+        {
+          "metric": "corePartitionECores",
+          "op": "eq",
+          "value": 16
         }
       ]
     }

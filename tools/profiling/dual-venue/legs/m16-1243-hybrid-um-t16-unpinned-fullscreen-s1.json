@@ -22,7 +22,8 @@
         { "metric": "corePartitionPMask", "op": "eq", "value": "0x0FFFF" },
         { "metric": "corePartitionEMask", "op": "eq", "value": "0xFFFF0000" },
         { "metric": "corePartitionLogicalCpus", "op": "eq", "value": 32 },
-        { "metric": "corePartitionPCores", "op": "eq", "value": 8 }
+        { "metric": "corePartitionPCores", "op": "eq", "value": 8 },
+        { "metric": "corePartitionECores", "op": "eq", "value": 16 }
       ]
     },
     "supplementary": {
@@ -35,7 +36,8 @@
         { "metric": "corePartitionPMask", "op": "eq", "value": "0x0FFFF" },
         { "metric": "corePartitionEMask", "op": "eq", "value": "0xFFFF0000" },
         { "metric": "corePartitionLogicalCpus", "op": "eq", "value": 32 },
-        { "metric": "corePartitionPCores", "op": "eq", "value": 8 }
+        { "metric": "corePartitionPCores", "op": "eq", "value": 8 },
+        { "metric": "corePartitionECores", "op": "eq", "value": 16 }
       ]
     }
   }

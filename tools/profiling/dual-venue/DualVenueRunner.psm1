@@ -8021,8 +8021,9 @@ function Test-DvCriteria {
             # caller (Invoke-VenueLeg, the export outcome, Test-DvReceiptValid) shares this evaluator. Numeric and string criteria compare as before.
             # PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r8 (adversary e383b5db A5): the same for a number. `$true -eq 32` and `'32' -eq 32` are true (the right side
             # is coerced to the left's type), so a numeric value is met only by a JSON number (an integer or a float), never a boolean, a string or an array.
-            'eq' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -eq $want) } elseif (Test-DvCriteriaNumber $want) { (Test-DvCriteriaNumber $actual) -and ($actual -eq $want) } else { $actual -eq $want }) }
-            'ne' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -ne $want) } elseif (Test-DvCriteriaNumber $want) { (Test-DvCriteriaNumber $actual) -and ($actual -ne $want) } else { $actual -ne $want }) }
+            # r8 (adversary c30eed86 A5): and a string value only by a string (`$true -eq '0x0FFFF'` is true, so a boolean met every mask gate).
+            'eq' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -eq $want) } elseif (Test-DvCriteriaNumber $want) { (Test-DvCriteriaNumber $actual) -and ($actual -eq $want) } elseif ($want -is [string]) { ($actual -is [string]) -and ($actual -eq $want) } else { $actual -eq $want }) }
+            'ne' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -ne $want) } elseif (Test-DvCriteriaNumber $want) { (Test-DvCriteriaNumber $actual) -and ($actual -ne $want) } elseif ($want -is [string]) { ($actual -is [string]) -and ($actual -ne $want) } else { $actual -ne $want }) }
             'gt' { $ok = ([double]$actual -gt [double]$want) }
             'ge' { $ok = ([double]$actual -ge [double]$want) }
             'lt' { $ok = ([double]$actual -lt [double]$want) }

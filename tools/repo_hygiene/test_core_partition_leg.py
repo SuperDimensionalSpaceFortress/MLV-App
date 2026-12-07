@@ -1340,7 +1340,9 @@ class CorePartitionGeneratorTests(unittest.TestCase):
                          # r4 (adversary e383b5db A2, A6): a failed read of the helper's own mask breaks its fold; the uniform refusal carries the count.
                          # r8 (adversary e383b5db A3): every own-mask read goes to the record with its stopwatch ms (-1 for a failed read, Or = -1 in
                          # the job's fold); the job folds them against its own end stamp (Get-CorePartitionScalars -HelperEndMonoMs)
-                         "try {$v=[int64][Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity} catch {$v=-1};$hp.Add(@($cw.Elapsed.TotalMilliseconds,$v))",
+                         # r8 pass c30eed86 A3: the raw QPC timestamp ($qs is [Diagnostics.Stopwatch]), never an origin-relative stopwatch ms
+                         "try {$v=[int64][Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity} catch {$v=-1};$hp.Add(@($qs::GetTimestamp(),$v))",
+                         "$qs=[Diagnostics.Stopwatch];",
                          "$rec.helperPolls=$hp=$lo::new()", "logical=$Map.Count",
                          # r8 (adversary e383b5db A4): the topology keeps each logical CPU's parent core record and the record carries it
                          "$bc[\"$grp,$bit\"]=$o", "cores=$cm", "$rec.topologyCores=$topo.cores"):
