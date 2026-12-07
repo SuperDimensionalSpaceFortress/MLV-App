@@ -4865,10 +4865,22 @@ function Get-CorePartitionPCoreCount($Map, $Cores, [switch]$Lower) {
 # (QPC ms when the read returned, mask) pair per poll since the launch instant, mask -1 for a read that failed; $EndMs is the job's measured-end
 # stamp on the same clock (MLV_CP_END), $null when it was not read. A read stamped after the end is outside the window and dropped; no end stamp
 # is an unread window (Or = -1). And starts at -1 and Or at 0, so a window with no poll keeps And -ne Or and is never applied. Returns @(And, Or).
-function Get-CorePartitionAffinityFold($Polls, $EndMs) {
+# r8 (adversary 4e6e6d32 A1, A2): each read is stamped BEFORE it runs and runs before the next stamp, so a read stamped at or before the end may have
+# run after it (it counts: fail closed) and a read stamped after the end certainly did (dropped). $StartMs (the job's launch stamp) bounds the other
+# side: the reads stamped at or after it count, plus the last read stamped before it (it may have run after the launch). A window with no read stamped
+# inside it is @(-1, 0), never applied.
+function Get-CorePartitionAffinityFold($Polls, $EndMs, $StartMs = $null) {
     $a = [int64]-1; $o = [int64]0
     if ($null -eq $EndMs) { return @($a, [int64]-1) }
-    foreach ($x in $Polls) { if ([double]$x[0] -le [double]$EndMs) { $a = $a -band [int64]$x[1]; $o = $o -bor [int64]$x[1] } }
+    $pre = $null; $in = 0
+    foreach ($x in $Polls) {
+        $t = [double]$x[0]
+        if ($t -gt [double]$EndMs) { continue }
+        if ($null -ne $StartMs -and $t -lt [double]$StartMs) { if ($null -eq $pre -or $t -gt [double]$pre[0]) { $pre = $x }; continue }
+        $in++; $a = $a -band [int64]$x[1]; $o = $o -bor [int64]$x[1]
+    }
+    if ($in -eq 0) { return @([int64]-1, [int64]0) }
+    if ($null -ne $pre) { $a = $a -band [int64]$pre[1]; $o = $o -bor [int64]$pre[1] }
     @($a, $o)
 }
 
@@ -5390,6 +5402,7 @@ function Test-CorePartitionHelperRecordShape($Record) {
         # logical CPU's core id is a number; anything else (a missing half, a null, a string) makes the record unusable
         # adversary c30eed86 A7 / A8: the helper writes JSON numbers only, so numeric text there is refused too, and so is a topology class that is
         # not a number (Get-CorePartitionPCoreCount reads them)
+        if ($null -ne $Record.PSObject.Properties['helperPolls'] -and $null -eq $Record.helperPolls) { return 'helper-record-malformed' }
         if ($null -ne $Record.helperPolls) {
             foreach ($x in @($Record.helperPolls)) {
                 if (@($x).Count -ne 2 -or $null -eq $x[0] -or $null -eq $x[1] -or $x[0] -is [string] -or $x[1] -is [string]) { return 'helper-record-malformed' }
@@ -5607,7 +5620,7 @@ function Test-CorePartitionMeasuredApp($Helper, [int64]$MeasuredPid, [int64]$Mea
 # $MeasuredPid, $MeasuredStartTicks, $MeasuredEndTicks (sol r4 CP-02): the app evidence is used only when Test-CorePartitionMeasuredApp binds it to them.
 # $PublishWhy (sol r4 CP-05): set when core-partition.json was not published; every acceptance flag is then false with that reason.
 # $ClockSkewMs (r8 A1): the job's own wall/monotonic gap across the measured window, for Test-CorePartitionMeasuredApp.
-function Get-CorePartitionScalars($Helper, $Feed, [int64]$BenchMask, [int64]$LoadMask, [int]$LoadThreads, $Workers, [string]$HelperWhy, [bool]$HelperNotReady, [int64]$MeasuredPid, [string]$PublishWhy, [int64]$MeasuredStartTicks, [int64]$MeasuredEndTicks, $ClockSkewMs = 0, [int64]$MeasuredExitTicks = 0, $RunnerElapsedMonoMs = $null, [int64]$HelperAffinity = 0, $HelperEndMonoMs = $null) {
+function Get-CorePartitionScalars($Helper, $Feed, [int64]$BenchMask, [int64]$LoadMask, [int]$LoadThreads, $Workers, [string]$HelperWhy, [bool]$HelperNotReady, [int64]$MeasuredPid, [string]$PublishWhy, [int64]$MeasuredStartTicks, [int64]$MeasuredEndTicks, $ClockSkewMs = 0, [int64]$MeasuredExitTicks = 0, $RunnerElapsedMonoMs = $null, [int64]$HelperAffinity = 0, $HelperEndMonoMs = $null, $HelperStartMonoMs = $null) {
     $why = [ordered]@{}
     $h = $Helper
     # sol r6 CP-07: a record with a number that does not parse is no record (its reason is appended to the helper's), so nothing below can throw on it.
@@ -5658,11 +5671,13 @@ function Get-CorePartitionScalars($Helper, $Feed, [int64]$BenchMask, [int64]$Loa
     # job's measured-end stamp ($null: the window is unread, Or = -1). Each read carries the raw QPC timestamp it returned at (adversary c30eed86 A3:
     # no origin that a deschedule could shift), converted with Get-CorePartitionMonoMs's own formula, so a read at the end's tick reads the end's ms.
     # A record without helperPolls keeps its own And / Or.
+    # adversary 4e6e6d32 A2: and bounded by $HelperStartMonoMs, the job's measured-launch stamp (the helper records every poll). A5: a null list (or a
+    # null entry) is no read, never an index into null: the window then has no read and is not applied (the shape check refuses such a record too).
     $hasPolls = ($null -ne $h -and $null -ne $h.PSObject.Properties['helperPolls'])
     if ($hasPolls) {
         $qf = [double][Diagnostics.Stopwatch]::Frequency
-        $hpMs = @(foreach ($x in @($h.helperPolls)) { , @(([int64]$x[0] / $qf * 1000), $x[1]) })
-        $hf = Get-CorePartitionAffinityFold $hpMs $HelperEndMonoMs
+        $hpMs = @(foreach ($x in @($h.helperPolls | Where-Object { $null -ne $_ -and @($_).Count -eq 2 })) { , @(([int64]$x[0] / $qf * 1000), $x[1]) })
+        $hf = Get-CorePartitionAffinityFold $hpMs $HelperEndMonoMs -StartMs $HelperStartMonoMs
         $hAnd = $hf[0]; $hOr = $hf[1]
     }
     elseif ($null -ne $h) { $hAnd = (ConvertFrom-CorePartitionNumber $h.helperAffinityAnd 'int64').value; $hOr = (ConvertFrom-CorePartitionNumber $h.helperAffinityOr 'int64').value }
@@ -5970,6 +5985,10 @@ public sealed class MlvCorePartitionLoad {
                 $q.r.goneUtcTicks = & $clk; $q.r.goneMs = & $ms; $live.Remove($k); $seen[$k] = 2
             } else { $q.r.affinityOr = -1 }
         }
+        # PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r8 (adversary e383b5db A3, c30eed86 A3, 4e6e6d32 A1/A2): the helper's own mask on EVERY poll, to the record
+        # (helperPolls) as [raw QPC timestamp read BEFORE the mask, mask] (-1 for a failed read). The JOB folds them (Get-CorePartitionAffinityFold)
+        # between its own launch and end stamps, so a launch marker read late cannot hide a read and a pause cannot move one past the end.
+        $t1 = $qs::GetTimestamp(); try { $v = [int64][Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity } catch { $v = -1 }; $hp.Add(@($t1, $v))
         if ($null -eq $lu -and $lf -and (Test-Path -LP $lf)) {
             try { $lu = $dt::new([int64]([IO.File]::ReadAllText($lf).Trim()), [DateTimeKind]::Utc) } catch { }
         }
@@ -5978,13 +5997,7 @@ public sealed class MlvCorePartitionLoad {
             # 8cf7e883 A3): firstMs, the monotonic time after that enumeration, and the wall first-seen stamp through $clk (which samples the clock
             # gap), so the job can order each process's start, first sight and exit and prove concurrency on the monotonic clock alone.
             $me = & $ms
-            # PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r2 (A3): the helper's own mask at every poll of the measured window, folded (And / Or). r3: the fold
-            # starts from And = -1 (every bit) and Or = 0 (the record's initial values), so a record with no poll keeps And -ne Or and is never applied.
-            # r4 (adversary e383b5db A2): a failed read of the helper's own mask is an unread poll; Or = -1 fails helperAffinityApplied.
-            # r8 (adversary e383b5db A3): each read goes to the record (helperPolls) with the raw QPC timestamp it returned at ($qs::GetTimestamp(),
-            # the clock of the job's end stamp; adversary c30eed86 A3: no origin to shift), -1 for a failed read; the JOB folds them
-            # (Get-CorePartitionAffinityFold) over the reads at or before its own measured-end stamp, however late the stop file lands.
-            try { $v = [int64][Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity } catch { $v = -1 }; $hp.Add(@($qs::GetTimestamp(), $v))
+            # (the helper's own-mask read moved above the launch-marker read in r8; r2-r4 folded it here, inside the measured window only)
             $ps = @(Get-Process -Name $appName -ea 0)
             foreach ($p in $ps) {
                 # The handle is opened before the reads and kept with a pending entry ($pe.o). While the process it holds has not exited, that process holds the pid,
@@ -7257,7 +7270,7 @@ if ($cpPublication.unrecorded) {
     Write-Output "RESULT=CORE_PARTITION_UNRECORDED REASON=core-partition-json-unpublished+unpublished-status-unwritten ARTIFACTS=$Pub"
     exit 32
 }
-$corePartitionScalars = Get-CorePartitionScalars $corePartitionHelperRecord $corePartitionFeedSummary $CorePartitionBenchMask $CorePartitionLoadMask $CorePartitionLoadThreads (Get-CorePartitionWorkerThreads $rawLog) $corePartitionHelperWhy $corePartitionHelperNotReady $corePartitionMeasuredPid $corePartitionPublishWhy $corePartitionMeasuredStartTicks $corePartitionMeasuredEndTicks $corePartitionJobClockSkewMs $corePartitionMeasuredExitTicks $corePartitionMeasuredRunnerElapsedMonoMs $CorePartitionHelperAffinity $corePartitionSmokeEndMonoMs
+$corePartitionScalars = Get-CorePartitionScalars $corePartitionHelperRecord $corePartitionFeedSummary $CorePartitionBenchMask $CorePartitionLoadMask $CorePartitionLoadThreads (Get-CorePartitionWorkerThreads $rawLog) $corePartitionHelperWhy $corePartitionHelperNotReady $corePartitionMeasuredPid $corePartitionPublishWhy $corePartitionMeasuredStartTicks $corePartitionMeasuredEndTicks $corePartitionJobClockSkewMs $corePartitionMeasuredExitTicks $corePartitionMeasuredRunnerElapsedMonoMs $CorePartitionHelperAffinity $corePartitionSmokeEndMonoMs $corePartitionMeasuredLaunchMonoMs
 '@ + "`n" + $cpClose + "`n" + $cpMetricsAnchor)
     $cpMetricsAt = $text.IndexOf($cpMetricsAnchor, [StringComparison]::Ordinal)
     $cpKeysAnchor = '    cpuFrames = $gpuSummary.cpuFrames' + $cpEol

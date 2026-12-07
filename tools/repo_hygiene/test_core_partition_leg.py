@@ -993,7 +993,7 @@ class CorePartitionGeneratorTests(unittest.TestCase):
                 measured = text.index("Publish-AttrCudaText -Path $corePartitionMeasuredFile")
                 self.assertLess(measured, text.index("Publish-AttrCudaText -Path $corePartitionStopFile"), "the measured pid must reach the helper before it stops")
                 # r8 A1: and the job's own wall/monotonic clock gap; r3 (adversary f5182886 A1): and the runner's monotonic launch..end
-                self.assertIn("$corePartitionHelperWhy $corePartitionHelperNotReady $corePartitionMeasuredPid $corePartitionPublishWhy $corePartitionMeasuredStartTicks $corePartitionMeasuredEndTicks $corePartitionJobClockSkewMs $corePartitionMeasuredExitTicks $corePartitionMeasuredRunnerElapsedMonoMs $CorePartitionHelperAffinity $corePartitionSmokeEndMonoMs\n", text)
+                self.assertIn("$corePartitionHelperWhy $corePartitionHelperNotReady $corePartitionMeasuredPid $corePartitionPublishWhy $corePartitionMeasuredStartTicks $corePartitionMeasuredEndTicks $corePartitionJobClockSkewMs $corePartitionMeasuredExitTicks $corePartitionMeasuredRunnerElapsedMonoMs $CorePartitionHelperAffinity $corePartitionSmokeEndMonoMs $corePartitionMeasuredLaunchMonoMs\n", text)
                 # r8 (adversary e383b5db A3): the end the helper's own-mask fold is bounded by is the smoke-end stamp, taken as the smoke call returns
                 self.assertLess(text.index("$corePartitionSmokeEndMonoMs = Get-CorePartitionMonoMs"), text.index("Publish-AttrCudaText -Path $corePartitionStopFile"))
                 self.assertIn("ConvertTo-CorePartitionUtcTicks $cpRunnerProcess.startedAtUtc", text)
