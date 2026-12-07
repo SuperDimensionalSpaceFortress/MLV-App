@@ -1127,6 +1127,231 @@ TEST(ReceiptLoader, AdvanceDrivesASessionShapedWalk)
     }
 }
 
+// r4 (fable r3 B1 = sol r3 B1): an unknown element with child elements, directly under <mlv_files> or inside a clip, is
+// skipped whole, so every clip after it loads in both layouts; a compact session never ends early and silently.
+TEST(ReceiptLoader, ASessionSkipsAnUnknownSubtreeInEveryLayout)
+{
+    const QByteArray sessions[] = {
+        // The fable r3 literal.
+        QByteArrayLiteral("<mlv_files><clip f=\"a\"><exposure>1</exposure></clip><foo><bar/></foo>"
+                          "<clip f=\"b\"><exposure>2</exposure></clip></mlv_files>"),
+        QByteArrayLiteral("<mlv_files><clip f=\"a\"><exposure>1</exposure></clip><foo><bar>3</bar><baz><q/></baz></foo>"
+                          "<clip f=\"b\"><exposure>2</exposure></clip></mlv_files>"),
+        // An unknown subtree inside a clip, before and after its fields.
+        QByteArrayLiteral("<mlv_files><clip f=\"a\"><foo><bar/></foo><exposure>1</exposure></clip>"
+                          "<clip f=\"b\"><exposure>2</exposure><foo><bar/></foo></clip></mlv_files>"),
+    };
+    for (const QByteArray & session : sessions)
+    {
+        for (bool indent : { false, true })
+        {
+            const SessionWalkResult result = walkSessionText(reformatReceipt(session, indent));
+            ASSERT_TRUE(result.bounded);
+            ASSERT_EQ(2, (int)result.clips.size());
+            ASSERT_EQ(std::string("a"), result.clips[0].toStdString());
+            ASSERT_EQ(std::string("b"), result.clips[1].toStdString());
+            ASSERT_EQ(1, result.exposures[0]);
+            ASSERT_EQ(2, result.exposures[1]);
+        }
+    }
+    // The sol r3 literal: the unknown subtree comes first.
+    for (bool indent : { false, true })
+    {
+        const SessionWalkResult result = walkSessionText(reformatReceipt(QByteArrayLiteral(
+            "<mlv_files><foo><bar/></foo><clip f=\"b\"><exposure>2</exposure></clip></mlv_files>"), indent));
+        ASSERT_TRUE(result.bounded);
+        ASSERT_EQ(1, (int)result.clips.size());
+        ASSERT_EQ(std::string("b"), result.clips[0].toStdString());
+        ASSERT_EQ(2, result.exposures[0]);
+    }
+}
+
+// r4 (sol r3 B1, receipt half): the receipt walk's catch-all skips an unknown element whole, children included, and reads
+// the field after it, in both layouts.
+TEST(ReceiptLoader, AnUnknownReceiptSubtreeIsSkippedWhole)
+{
+    const QByteArray nested = QByteArrayLiteral("<receipt><foo><bar/></foo><cutIn>2</cutIn></receipt>");
+    ReceiptSettings first;
+    ASSERT_TRUE(loadReceiptText(nested, &first));
+    ASSERT_EQ(2u, first.cutIn());
+    ASSERT_TRUE(compactLoadsAsIndented(nested));
+
+    const QByteArray deep = QByteArrayLiteral(
+        "<receipt version=\"4\"><cutIn>2</cutIn><foo a=\"1\"><bar>x<baz/></bar>tail<cutOut>5</cutOut></foo>"
+        "<cutOut>9</cutOut></receipt>");
+    ReceiptSettings second;
+    ASSERT_TRUE(loadReceiptText(deep, &second));
+    ASSERT_EQ(2u, second.cutIn());
+    ASSERT_EQ(9u, second.cutOut());
+    ASSERT_TRUE(compactLoadsAsIndented(deep));
+}
+
+// r4 (sol r3 B2): Qt gives the start elements an internal entity expands one character offset; the advance keys on token
+// state, never on the offset, so each sibling is read once.
+TEST(ReceiptLoader, EntityExpandedSiblingsAreEachReadOnce)
+{
+    ReceiptSettings pair;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+        "<!DOCTYPE receipt [<!ENTITY pair \"<cutIn>2</cutIn><cutOut>9</cutOut>\">]><receipt>&pair;</receipt>"), &pair));
+    ASSERT_EQ(2u, pair.cutIn());
+    ASSERT_EQ(9u, pair.cutOut());
+
+    // The same name twice in one expansion: the later value wins, as in the expanded text.
+    ReceiptSettings twice;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+        "<!DOCTYPE receipt [<!ENTITY two \"<cutIn>2</cutIn><cutIn>3</cutIn>\">]><receipt>&two;<cutOut>9</cutOut></receipt>"),
+        &twice));
+    ASSERT_EQ(3u, twice.cutIn());
+    ASSERT_EQ(9u, twice.cutOut());
+}
+
+// r4 (sol r3 B4): the load reads the whole document, so an XML error after </receipt> fails it with the typed parse
+// error; a clean trailer (whitespace, a comment, a processing instruction) still loads.
+TEST(ReceiptLoader, AnXmlErrorAfterTheReceiptFailsTheLoad)
+{
+    ReceiptSettings extra;
+    ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArrayLiteral("<receipt><cutIn>2</cutIn></receipt><extra/>"), &extra));
+    ReceiptSettings truncated;
+    ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArrayLiteral("<receipt><cutIn>2</cutIn></receipt><extra"), &truncated));
+    ReceiptSettings trailer;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral("<receipt><cutIn>2</cutIn></receipt>\n<!-- c --><?pi x?>\n"), &trailer));
+    ASSERT_EQ(2u, trailer.cutIn());
+}
+
+// FIX-ROUND-CLASS-SWEEP-1 item 4 (r4): generated receipts against an exact oracle. Each document is a random run of
+// known fields, unknown subtrees (depth 1 to 3, with text, attributes and empty elements), comments and whitespace, with
+// one stretch of it optionally moved into an internal entity; the oracle is the last value written for each field.
+static unsigned int receiptPropertyNext(unsigned int & state)
+{
+    state = state * 1103515245u + 12345u;
+    return (state >> 16) & 0x7fffu;
+}
+
+static QByteArray receiptPropertyUnknown(unsigned int & state, int depth)
+{
+    const QByteArray name = QByteArrayLiteral("u") + QByteArray::number(receiptPropertyNext(state) % 4);
+    QByteArray out = "<" + name + (receiptPropertyNext(state) % 2 ? QByteArrayLiteral(" k='v'") : QByteArray());
+    const unsigned int shape = receiptPropertyNext(state) % 3;
+    if (shape == 0) return out + "/>";
+    out += ">";
+    if (shape == 1) out += "t" + QByteArray::number(receiptPropertyNext(state) % 9);
+    if (depth < 3)
+    {
+        const unsigned int children = receiptPropertyNext(state) % 3;
+        for (unsigned int i = 0; i < children; ++i)
+        {
+            out += receiptPropertyUnknown(state, depth + 1);
+            // A known field name nested in an unknown element is not a field of the receipt.
+            if (receiptPropertyNext(state) % 3 == 0) out += "<cutOut>77</cutOut>";
+        }
+    }
+    return out + "</" + name + ">";
+}
+
+TEST(ReceiptLoader, GeneratedReceiptsMatchTheLastWrittenValueOracle)
+{
+    const char * fields[] = { "exposure", "contrast", "cutIn", "cutOut" };
+    unsigned int state = 20261207u;
+    int checked = 0;
+    for (int doc = 0; doc < 300; ++doc)
+    {
+        int oracle[4] = { 0, 0, 1, -1 };
+        bool written[4] = { false, false, false, false };
+        QList<QByteArray> parts;
+        const int count = 1 + (int)(receiptPropertyNext(state) % 12);
+        for (int i = 0; i < count; ++i)
+        {
+            const unsigned int kind = receiptPropertyNext(state) % 6;
+            if (kind < 3)
+            {
+                const int field = (int)(receiptPropertyNext(state) % 4);
+                const int value = 1 + (int)(receiptPropertyNext(state) % 50);
+                oracle[field] = value;
+                written[field] = true;
+                parts << QByteArray("<") + fields[field] + ">" + QByteArray::number(value) + "</" + fields[field] + ">";
+            }
+            else if (kind < 5) parts << receiptPropertyUnknown(state, 1);
+            else parts << QByteArrayLiteral("<!--c-->");
+        }
+        const bool useEntity = receiptPropertyNext(state) % 2;
+        const int entityFrom = useEntity ? (int)(receiptPropertyNext(state) % parts.size()) : 0;
+        const int entityTo = useEntity ? entityFrom + 1 + (int)(receiptPropertyNext(state) % (parts.size() - entityFrom)) : 0;
+        const unsigned int layout = receiptPropertyNext(state) % 3; // 0 compact, 1 newline, 2 indent-like spaces
+        const QByteArray gap = layout == 0 ? QByteArray() : layout == 1 ? QByteArrayLiteral("\n") : QByteArrayLiteral("\n    ");
+        QByteArray entityText;
+        QByteArray body;
+        for (int i = 0; i < parts.size(); ++i)
+        {
+            if (useEntity && i >= entityFrom && i < entityTo)
+            {
+                if (parts[i] != QByteArrayLiteral("<!--c-->")) entityText += parts[i]; // markup only in the entity
+                if (i == entityTo - 1) body += gap + "&e;";
+                continue;
+            }
+            body += gap + parts[i];
+        }
+        QByteArray text;
+        if (useEntity) text += "<!DOCTYPE receipt [<!ENTITY e \"" + entityText + "\">]>";
+        text += "<receipt version=\"4\">" + body + gap + "</receipt>";
+
+        ReceiptSettings receipt;
+        if (!loadReceiptText(text, &receipt))
+        {
+            printf("    doc %d failed to load: %s\n", doc, text.constData());
+            ASSERT_TRUE(false);
+        }
+        const int got[4] = { receipt.exposure(), receipt.contrast(), (int)receipt.cutIn(), (int)receipt.cutOut() };
+        for (int f = 0; f < 4; ++f)
+        {
+            if (!written[f]) continue;
+            if (got[f] != oracle[f])
+            {
+                printf("    doc %d field %s expected %d got %d: %s\n", doc, fields[f], oracle[f], got[f], text.constData());
+                ASSERT_EQ(oracle[f], got[f]);
+            }
+            ++checked;
+        }
+    }
+    ASSERT_TRUE(checked >= 300);
+}
+
+// r4 (sol r3 B3/B4): Import Receipt and the default receipt walk the whole document through the one shared document walk
+// and refuse a parse error before any setting is applied: import never reaches the copy mask or paste, and the default
+// receipt leaves the clip's settings as they were. (MainWindow is not linked here; the walk itself is executed by
+// TheReceiptDocumentWalkReportsEveryParseError.)
+static QString functionBody(const QString & source, const QString & signature)
+{
+    const int at = source.indexOf(signature);
+    if (at < 0) return QString();
+    const int end = source.indexOf(QStringLiteral("\n}"), at);
+    return end > at ? source.mid(at, end - at) : QString();
+}
+
+TEST(ReceiptLoader, TheGuiReceiptCallersRefuseAParseError)
+{
+    QFile gui(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(gui.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString window = QString::fromUtf8(gui.readAll());
+
+    const QString import = functionBody(window, QStringLiteral("void MainWindow::on_actionImportReceipt_triggered()"));
+    const int importWalk = import.indexOf(QStringLiteral("ReceiptXmlWalk::walkReceiptDocument( &Rxml,"));
+    const int importRefuse = import.indexOf(QStringLiteral("if( document.error )"));
+    ASSERT_TRUE(importWalk >= 0);
+    ASSERT_TRUE(importRefuse > importWalk);
+    ASSERT_TRUE(import.indexOf(QStringLiteral("return;"), importRefuse) < import.indexOf(QStringLiteral("m_pCopyMask->exec();")));
+    ASSERT_TRUE(import.indexOf(QStringLiteral("*m_pReceiptClipboard = imported;")) > importRefuse);
+    ASSERT_EQ(-1, import.indexOf(QStringLiteral("readXmlElementsFromFile( &Rxml, m_pReceiptClipboard")));
+
+    const QString reset = functionBody(window, QStringLiteral("void MainWindow::resetReceiptWithDefault("));
+    const int resetWalk = reset.indexOf(QStringLiteral("ReceiptXmlWalk::walkReceiptDocument( &Rxml,"));
+    const int resetRefuse = reset.indexOf(QStringLiteral("if( document.error )"));
+    ASSERT_TRUE(resetWalk >= 0);
+    ASSERT_TRUE(resetRefuse > resetWalk);
+    ASSERT_TRUE(reset.indexOf(QStringLiteral("return;"), resetRefuse) < reset.indexOf(QStringLiteral("*receipt = loaded;")));
+    ASSERT_TRUE(reset.indexOf(QStringLiteral("*receipt = loaded;")) < reset.indexOf(QStringLiteral("receipt->setRawWhite( -1 );")));
+    ASSERT_EQ(-1, reset.indexOf(QStringLiteral("readXmlElementsFromFile( &Rxml, receipt,")));
+}
+
 TEST(ReceiptLoader, EveryElementWalkUsesTheOneAdvanceRule)
 {
     QFile loader(repo_file_path(QStringLiteral("src/batch/ReceiptLoader.cpp")));
