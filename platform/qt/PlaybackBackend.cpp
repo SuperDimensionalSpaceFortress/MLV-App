@@ -304,14 +304,16 @@ void profilingPresetChanged( bool presetOn )
         // come first, so with the preset's rows already on a render worker passed the pin check and ran CUDA recon while the
         // session still read "not installed" or "GPU safe start". In between, a pin still held refuses CUDA under the new CUDA
         // label for a moment: CPU frames under a CUDA label, never CUDA frames under a CPU label.
-        const int pinAbsence = observedNotInstalled( s.probe ) ? 1 : 0;
-        const int pinOff = s.probe.cuda == Probe::Cuda::Suppressed ? 1 : 0;   // r19 (6a14e44d:A6)
-        if( pinAbsence ) llrpGpuPlaybackReconPinDefaultAbsence( 1 );
-        if( pinOff ) llrpGpuPlaybackReconPinOff( 1 );
-        CrashForensics::applyCudaPlaybackProfilingEnvironment( true );
+        // r23 (adversary 25cc9c1e:A2 sibling): the pins come from the same predicates applyAtStartup uses, on the decision this
+        // observation earns, so every CPU-recon label it publishes is pinned (it pinned only "not installed" and a safe start)
         Decision d;
         d.setting = s.start.setting;
         presetDecision( d, s.probe, QStringLiteral( "profiling preset turned on" ) );
+        const int pinAbsence = pinsDefaultAbsence( d, s.probe ) ? 1 : 0;
+        const int pinOff = pinsReconOff( d, s.probe ) ? 1 : 0;   // r19 (6a14e44d:A6), r23 (25cc9c1e:A2)
+        if( pinAbsence ) llrpGpuPlaybackReconPinDefaultAbsence( 1 );
+        if( pinOff ) llrpGpuPlaybackReconPinOff( 1 );
+        CrashForensics::applyCudaPlaybackProfilingEnvironment( true );
         s.decision = d;
         llrpGpuPlaybackReconPinDefaultAbsence( pinAbsence );
         llrpGpuPlaybackReconPinOff( pinOff );

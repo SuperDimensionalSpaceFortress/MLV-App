@@ -333,7 +333,9 @@ def loader_late_returns_missing_a_wedge_read(llrawproc: str):
             missing.append(create + " (gone)")
             continue
         rest = body[where + len(create): body.find("\n", where)]
-        if not re.search(r"if\(g->backend && llrpGpuPlaybackReconWedged\(\)\)\s*\{[^{}]*\breturn 0;", rest):
+        # r23 (adversary 25cc9c1e:A1): the read is unconditional. It used to be `if(g->backend && wedged)`, so a create that
+        # returned NULL after the deadline went on to create_failed, whose release drained and unloaded the DLL.
+        if not re.match(r"\s*if\(llrpGpuPlaybackReconWedged\(\)\)\s*\{[^{}]*\breturn 0;", rest):
             missing.append("no wedge read after: " + create)
     pending = body.find("resolved.typed(IGPU_CUDA_ERROR_CHANNEL_RENDER)")
     cond = body.rfind("if(resolved.typed && g->drain_cuda_errors", 0, pending) if pending >= 0 else -1
@@ -342,6 +344,36 @@ def loader_late_returns_missing_a_wedge_read(llrawproc: str):
     elif "!llrpGpuPlaybackReconWedged()" not in body[cond: body.find("\n", cond)]:
         missing.append("no wedge read before the pending-word callback")
     return missing
+
+
+LOADER_TEARDOWN_RE = re.compile(r"\bllrawproc_gpu_export_backend_(?:release|create_failed|mark_unavailable)\s*\(|\bFreeLibrary\s*\(|->\s*destroy\s*\(")
+
+
+def loader_wedged_branches_that_tear_down(llrawproc: str):
+    """PLAYBACK-BACKEND-SETTING-UI-1 r23 (adversary 25cc9c1e:A1): every wedged branch of the recon loader abandons what it
+    loaded (llrawproc_gpu_export_backend_abandon: no destroy, no error drain, no FreeLibrary) instead of releasing it. A late
+    load used to be released (FreeLibrary runs the DLL's process detach) and a late NULL create went to create_failed (error
+    drain and FreeLibrary). Returns each wedged branch that tears down, plus a count problem when fewer than the six abandons
+    (seam create, late load, exports resolved late, before create, late create, late ABI call) remain."""
+    code = blank_if0(blank_comments(llrawproc))
+    at = code.index("static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, const char * backend_name_override)\n{")
+    body = code[at: code.index("\n}\n", at)]
+    problems = []
+    abandons = 0
+    for m in re.finditer(r"if\(\s*llrpGpuPlaybackReconWedged\(\)\s*\)\s*\{([^{}]*)\}", body):
+        block = m.group(1)
+        if LOADER_TEARDOWN_RE.search(block):
+            problems.append("wedged branch tears down: " + " ".join(block.split()))
+        if re.search(r"\bllrawproc_gpu_export_backend_abandon\(g\);", block):
+            abandons += 1
+    if abandons < 6:
+        problems.append(f"{abandons} wedged abandons in the loader, 6 expected")
+    helper = re.search(r"static void llrawproc_gpu_export_backend_abandon\(llrawprocGpuExportBackend_t \* g\)\s*\{([^{}]*)\}", code)
+    if not helper:
+        problems.append("the abandon helper (gone)")
+    elif LOADER_TEARDOWN_RE.search(helper.group(1)) or not re.search(r"\bg->unavailable = 1;", helper.group(1)):
+        problems.append("the abandon helper tears down or marks nothing unavailable")
+    return problems
 
 
 def amaze_entries_missing_a_wedge_read(debayer: str):
@@ -609,19 +641,51 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         # PlaybackBackendApply.ACreateThatReturnsAfterTheProbeDeadlineIsNeverUsedAcrossEveryLatenessAndMargin
         lr = LLRAWPROC_C.read_text(encoding="utf-8", errors="replace")
         self.assertEqual([], loader_late_returns_missing_a_wedge_read(lr))
-        late_load = ("if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_release(g); return 0; /* r19 (6a14e44d:A3): "
-                     "a load that returned after the deadline resolves no export and calls no DLL function */ }")
-        late_create = "if(g->backend && llrpGpuPlaybackReconWedged()) { g->backend = NULL; g->dll = NULL; g->unavailable = 1; return 0; }"
-        late_seam = "if(g->backend && llrpGpuPlaybackReconWedged()) { g->backend = NULL; g->unavailable = 1; return 0; }"
+        late_load = ("if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; /* r19 (6a14e44d:A3): "
+                     "a load that returned after the deadline resolves no export and calls no DLL function; r23 (25cc9c1e:A1): "
+                     "nor its unload (process detach) */ }")
+        # r23 (adversary 25cc9c1e:A1): the create rows read the wedge whatever the create returned, and abandon
+        late_create = "g->backend = g->create(backend_name); if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }"
+        late_seam = ("g->backend = (igpu_recon_backend *)g_llrawproc_gpu_create_for_testing(backend_name); "
+                     "if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }")
         pending = "if(resolved.typed && g->drain_cuda_errors && !llrpGpuPlaybackReconWedged())"
         for name, mutated in (("load", lr.replace(late_load, "", 1)),
-                              ("create", lr.replace(late_create, "", 1)),
-                              ("seam create", lr.replace(late_seam, "", 1)),
+                              ("create", lr.replace(late_create, "g->backend = g->create(backend_name);", 1)),
+                              ("seam create", lr.replace(late_seam, late_seam.split(" if(")[0], 1)),
+                              ("create read only a backend (the r19 shape)", lr.replace(
+                                  late_create, late_create.replace("if(llrpGpuPlaybackReconWedged())",
+                                                                   "if(g->backend && llrpGpuPlaybackReconWedged())"), 1)),
+                              ("seam read only a backend (the r19 shape)", lr.replace(
+                                  late_seam, late_seam.replace("if(llrpGpuPlaybackReconWedged())",
+                                                               "if(g->backend && llrpGpuPlaybackReconWedged())"), 1)),
                               ("pending word", lr.replace(pending, "if(resolved.typed && g->drain_cuda_errors)", 1)),
                               ("load guard in a comment", lr.replace(late_load, "/* " + late_load.replace("*/", "") + " */", 1))):
             with self.subTest(mutant=name):
                 self.assertNotEqual(lr, mutated)
                 self.assertNotEqual([], loader_late_returns_missing_a_wedge_read(mutated))
+
+    def test_r23_a_wedged_loader_branch_abandons_and_never_tears_down(self) -> None:
+        # r23 (adversary 25cc9c1e:A1): see loader_wedged_branches_that_tear_down. Behavioral row (a late NULL and a late
+        # backend, teardowns counted): PlaybackBackendApply.ACreateThatReturnsAfterTheDeadlineRunsNoTeardownWhateverItReturns
+        lr = LLRAWPROC_C.read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], loader_wedged_branches_that_tear_down(lr))
+        abandon = "{ llrawproc_gpu_export_backend_abandon(g); return 0;"
+        starts = [m.start() for m in re.finditer(re.escape(abandon), lr)]
+        self.assertGreaterEqual(len(starts), 6)
+        # mutants: each abandon put back as a release (the r19-r22 shape), and the helper made to unload
+        for i, s in enumerate(starts):
+            mutated = lr[:s] + "{ llrawproc_gpu_export_backend_release(g); return 0;" + lr[s + len(abandon):]
+            with self.subTest(mutant=f"abandon {i} released"):
+                self.assertNotEqual([], loader_wedged_branches_that_tear_down(mutated))
+        for name, old, new in (
+                ("helper unloads", "g->attempted = 1; g->unavailable = 1; }", "g->attempted = 1; g->unavailable = 1; FreeLibrary(g->dll); }"),
+                ("helper marks nothing", "g->attempted = 1; g->unavailable = 1; }", "g->attempted = 1; }"),
+                ("late NULL to create_failed", "{ llrawproc_gpu_export_backend_abandon(g); return 0; } llrawproc_gpu_export_backend_create_failed(",
+                 "{ llrawproc_gpu_export_backend_create_failed(g, dll_path, backend_name); return 0; } llrawproc_gpu_export_backend_create_failed(")):
+            mutated = lr.replace(old, new, 1)
+            with self.subTest(mutant=name):
+                self.assertNotEqual(lr, mutated)
+                self.assertNotEqual([], loader_wedged_branches_that_tear_down(mutated))
 
     def test_r17_no_amaze_cuda_create_or_run_after_the_wedge(self) -> None:
         # r17 (adversary f117acbd:A3): see amaze_creates_or_run_gate_missing_a_wedge_read
@@ -862,8 +926,9 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         # mutants: each wedge read dropped is reported
         for name, mutated in (("load", self.source.replace("if(llrpGpuPlaybackReconWedged()) { return 0; } g->dll = LoadLibraryExW(",
                                                             "g->dll = LoadLibraryExW(", 1)),
-                              ("create", self.source.replace(
-                                  "if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_release(g); return 0; }", "", 1))):
+                              ("create", self.source.replace(   # r23 (25cc9c1e:A1): the read before create now abandons
+                                  "if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r16 (aa73021f:A2)",
+                                  "/* r16 (aa73021f:A2)", 1))):
             with self.subTest(mutant=name):
                 self.assertNotEqual(self.source, mutated)
                 self.assertNotEqual([], loader_steps_missing_a_wedge_read(mutated))

@@ -1539,8 +1539,8 @@ static const char * llrawproc_gpu_recon_backend_name(int prefer_playback_dll)
     return (backend_name && *backend_name) ? backend_name : "cuda";
 }
 
-static void llrawproc_gpu_stage_telemetry_keep_released(llrawprocGpuExportBackend_t * g);
-
+static void llrawproc_gpu_stage_telemetry_keep_released(llrawprocGpuExportBackend_t * g); static volatile LONG g_llrawproc_gpu_export_release_count = 0;   /* r22 (adversary 25cc9c1e:A1) test-only: teardowns run (each may call DLL code) */
+/* r23 (adversary 25cc9c1e:A1): a load or create that returned after the probe deadline is abandoned, never released: no destroy, no error drain, no FreeLibrary (each runs DLL code), whatever it returned. The module and any backend stay as a stuck driver leaves them; the loader keeps only its name, path and unavailable mark, so no later teardown reaches a stale DLL pointer. */ static void llrawproc_gpu_export_backend_abandon(llrawprocGpuExportBackend_t * g) { char name[sizeof(g->backend_name)]; char path[sizeof(g->dll_path)]; memcpy(name, g->backend_name, sizeof(name)); memcpy(path, g->dll_path, sizeof(path)); memset(g, 0, sizeof(*g)); memcpy(g->backend_name, name, sizeof(name)); memcpy(g->dll_path, path, sizeof(path)); g->attempted = 1; g->unavailable = 1; }
 static void llrawproc_gpu_export_backend_release(llrawprocGpuExportBackend_t * g)
 {
     /* A decoder may be submitting N+1 while the recon call owns the main
@@ -1562,7 +1562,7 @@ static void llrawproc_gpu_export_backend_release(llrawprocGpuExportBackend_t * g
     {
         FreeLibrary(g->dll);
     }
-    memset(g, 0, sizeof(*g));
+    memset(g, 0, sizeof(*g)); InterlockedIncrement(&g_llrawproc_gpu_export_release_count);
 }
 
 static void llrawproc_gpu_export_backend_mark_unavailable(llrawprocGpuExportBackend_t * g,
@@ -2791,7 +2791,7 @@ int llrpGpuExportBackendAttemptedForTesting(void);
 int llrpGpuExportBackendAttemptedForTesting(void)
 {
     return g_llrawproc_gpu_export_backend.attempted;
-}
+} int llrpGpuExportBackendReleasesForTesting(void); int llrpGpuExportBackendReleasesForTesting(void) { return (int)InterlockedCompareExchange(&g_llrawproc_gpu_export_release_count, 0, 0); }   /* r22 (25cc9c1e:A1) */
 
 int llrpGpuExportBackendUnavailableForTesting(void);
 int llrpGpuExportBackendUnavailableForTesting(void)
@@ -2896,7 +2896,7 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
         g->run = llrawproc_fake_gpu_backend_run;
         g->last_timing = llrawproc_fake_gpu_backend_last_timing;
         g->destroy = llrawproc_fake_gpu_backend_destroy;
-        g->backend = (igpu_recon_backend *)g_llrawproc_gpu_create_for_testing(backend_name); if(g->backend && llrpGpuPlaybackReconWedged()) { g->backend = NULL; g->unavailable = 1; return 0; }   /* r19 (6a14e44d:A3): as the DLL route below: a late create is never used */
+        g->backend = (igpu_recon_backend *)g_llrawproc_gpu_create_for_testing(backend_name); if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r19 (6a14e44d:A3): as the DLL route below: a late create is never used; r23 (25cc9c1e:A1): a late NULL is abandoned too, never torn down */
         if(!g->backend)
         {
             llrawproc_gpu_export_backend_create_failed(g, dll_path, backend_name);
@@ -2932,7 +2932,7 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
     {
         llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);
         return 0;
-    } if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_release(g); return 0; /* r19 (6a14e44d:A3): a load that returned after the deadline resolves no export and calls no DLL function */ }
+    } if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; /* r19 (6a14e44d:A3): a load that returned after the deadline resolves no export and calls no DLL function; r23 (25cc9c1e:A1): nor its unload (process detach) */ }
     if(!GetModuleFileNameA(g->dll, g->dll_resolved_path, sizeof(g->dll_resolved_path)))
     {
         snprintf(g->dll_resolved_path,
@@ -3043,14 +3043,14 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
     if(!g->create || !g->destroy || !g->abi_version || !g->describe ||
        !g->set_clip || !g->set_luts || !g->run || !g->last_timing)
     {
-        llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);
+        if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; } llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);   /* r23 (25cc9c1e:A1 sibling): the deadline passed while the exports were resolved: no unload */
         return 0;
     }
-    if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_release(g); return 0; }   /* r16 (aa73021f:A2): no fresh create after the wedge */
-    g->backend = g->create(backend_name); if(g->backend && llrpGpuPlaybackReconWedged()) { g->backend = NULL; g->dll = NULL; g->unavailable = 1; return 0; }   /* r19 (6a14e44d:A3): a create that returned after the deadline gets no ABI call, no destroy and no unload (each runs DLL code): the backend and its module are left as a stuck driver leaves them, never used */
-    if(!g->backend || g->abi_version(g->backend) != IGPU_RECON_ABI_VERSION)
+    if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r16 (aa73021f:A2): no fresh create after the wedge; r23 (25cc9c1e:A1 sibling): and no unload either */
+    g->backend = g->create(backend_name); if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r19 (6a14e44d:A3): a create that returned after the deadline gets no ABI call, no destroy and no unload (each runs DLL code): the backend and its module are left as a stuck driver leaves them, never used; r23 (25cc9c1e:A1): a NULL it returned as well (create_failed drained and unloaded it) */
+    if(!g->backend || g->abi_version(g->backend) != IGPU_RECON_ABI_VERSION || llrpGpuPlaybackReconWedged())   /* r23 (25cc9c1e:A1 sibling): an ABI call that returned after the deadline */
     {
-        llrawproc_gpu_export_backend_create_failed(g, dll_path, backend_name);
+        if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; } llrawproc_gpu_export_backend_create_failed(g, dll_path, backend_name);
         return 0;
     }
     /* DUALISO-CONFIGURE-CACHE-1: a new backend holds no clip, LUTs or notch flag. */
@@ -5255,7 +5255,7 @@ int llrpGpuExportBackendAttemptedForTesting(void);
 int llrpGpuExportBackendAttemptedForTesting(void)
 {
     return 0;
-}
+} int llrpGpuExportBackendReleasesForTesting(void); int llrpGpuExportBackendReleasesForTesting(void) { return 0; }   /* r22 (25cc9c1e:A1) */
 
 int llrpGpuExportBackendUnavailableForTesting(void);
 int llrpGpuExportBackendUnavailableForTesting(void)

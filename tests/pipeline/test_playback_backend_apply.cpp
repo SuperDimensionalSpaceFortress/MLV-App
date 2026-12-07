@@ -46,6 +46,8 @@ extern "C" void llrpSetGpuReconLockWaitForTesting(void (*wait)(unsigned slice));
 extern "C" void llrpSetGpuReconLockBackstopMsForTesting(unsigned long ms);
 extern "C" long llrpGpuReconLockBusySlicesForTesting(void);
 extern "C" unsigned long llrpGpuReconLockLastTimeoutMsForTesting(void);   // r21 (adversary 48141834:A1)
+extern "C" int llrpGpuExportBackendReleasesForTesting(void);              // r22 (adversary 25cc9c1e:A1)
+extern "C" int llrpGpuExportBackendUnavailableForTesting(void);
 
 #define ASSERT_QSTR_EQ(EXPECTED, ACTUAL) \
     ASSERT_EQ(std::string(QString(EXPECTED).toStdString()), std::string(QString(ACTUAL).toStdString()))
@@ -1320,6 +1322,110 @@ TEST(PlaybackBackendApply, ThePresetTurnedOffLiftsItsPinsOnlyAfterItsLabelIsRepl
 
 namespace
 {
+// r22 (adversary 25cc9c1e:A1): a create that the probe deadline overtakes (the wedge is set while it runs), returning NULL or
+// a backend.
+void *createThatReturnsNullAfterTheWedge(const char *)
+{
+    llrpGpuPlaybackReconSetWedged(1);
+    return nullptr;
+}
+void *createThatReturnsABackendAfterTheWedge(const char *)
+{
+    llrpGpuPlaybackReconSetWedged(1);
+    return &g_cudaBackendSentinel;
+}
+} // namespace
+
+// PLAYBACK-BACKEND-SETTING-UI-1 r22 (adversary 25cc9c1e:A1): r19 (6a14e44d:A3) left a create that returned a backend after the
+// deadline untouched, but one that returned NULL skipped that check, and create_failed -> mark_unavailable -> release ran the
+// DLL's error drain and FreeLibrary (its process-detach code) after the deadline. Either answer now gets no teardown: the
+// loader is marked unavailable and nothing of the DLL is called.
+TEST(PlaybackBackendApply, ACreateThatReturnsAfterTheDeadlineRunsNoTeardownWhateverItReturns)
+{
+    Scope scope;
+    std::string defects;
+    for (void *(*create)(const char *) : {createThatReturnsNullAfterTheWedge, createThatReturnsABackendAfterTheWedge})
+    {
+        playback_backend::resetProbeLatchForTesting();
+        llrpResetGpuExportBackendForTesting();
+        llrpSetGpuReconCreateForTesting(create);
+        const int before = llrpGpuExportBackendReleasesForTesting();
+        const int answer = llrpGpuPlaybackReconProbeBackend("cuda", nullptr);
+        const int teardowns = llrpGpuExportBackendReleasesForTesting() - before;
+        const char *which = create == createThatReturnsNullAfterTheWedge ? "null" : "backend";
+        if (answer != 0) defects += std::string("[") + which + " answered " + std::to_string(answer) + "]";
+        if (teardowns != 0) defects += std::string("[") + which + " ran " + std::to_string(teardowns) + " teardown(s)]";
+        if (llrpGpuExportBackendUnavailableForTesting() != 1) defects += std::string("[") + which + " not marked unavailable]";
+        llrpSetGpuReconCreateForTesting(nullptr);
+    }
+    playback_backend::resetProbeLatchForTesting();
+    ASSERT_EQ(std::string(), defects);
+}
+
+// PLAYBACK-BACKEND-SETTING-UI-1 r22 (adversary 25cc9c1e:A2): a preset start whose observation failed (the probe thread could not
+// start: Unavailable with installed=-1, no refusal latch) labelled "CPU recon (profiling preset: ...)" while neither pin held,
+// and the preset's CUDA rows let a later preload create and run CUDA recon under that label. Property over every observation
+// the preset can label: a CPU-recon label always comes with a pin, and a CUDA label never does.
+TEST(PlaybackBackendApply, EveryPresetCpuReconLabelComesWithALoaderPin)
+{
+    using Cuda = playback_backend::Probe::Cuda;
+    std::string defects;
+    int points = 0;
+    for (Cuda cuda : {Cuda::NotProbed, Cuda::Usable, Cuda::Unavailable, Cuda::Suppressed})
+        for (int installed : {-1, 0, 1})
+            for (const char *reason : {"", "not installed", "probe timed out", "backend load or create failed", "probe thread could not start"})
+            {
+                playback_backend::Probe probe;
+                probe.cuda = cuda;
+                probe.installed = installed;
+                probe.reason = QString::fromLatin1(reason);
+                playback_backend::Decision d;
+                playback_backend::presetDecision(d, probe, QStringLiteral("profiling preset turned on"));
+                const bool cpuRecon = d.label.startsWith(QStringLiteral("CPU recon"));
+                const bool pinned = playback_backend::pinsDefaultAbsence(d, probe) || playback_backend::pinsReconOff(d, probe);
+                ++points;
+                if (cpuRecon != pinned)
+                    defects += "[cuda=" + std::to_string(static_cast<int>(cuda)) + " installed=" + std::to_string(installed)
+                               + " reason=" + reason + " label=" + d.label.toStdString() + (pinned ? " pinned]" : " unpinned]");
+            }
+    ASSERT_EQ(std::string(), defects);
+    ASSERT_EQ(4 * 3 * 5, points);
+}
+
+// r22 (25cc9c1e:A2, through applyAtStartup): the preset on, a usable DLL, and an observation that fails without a refusal
+// latch (here the install check answers -1 and the probe reads Unavailable): recon is pinned off under the CPU-recon label, so
+// the playback route's preload creates nothing; the preset accepted again observes CUDA and lifts it.
+TEST(PlaybackBackendApply, APresetStartWhoseObservationFailedRunsNoCudaReconUnderItsCpuLabel)
+{
+    Scope scope;
+    playback_backend::resetProbeLatchForTesting();
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+    // r23: the install check reads the DLL (installed=1), so the failed observation is not "not installed" (whose absence pin
+    // already held); without this seam the host's empty application directory answered 0 and the row tested the other pin
+    playback_backend::setInstalledCheckForTesting(installedCheckThatReadsTheDll);
+    {
+        CudaDllScope dll(false);   // the observation fails: the create finds no device
+        playback_backend::applyAtStartup(false, false);
+    }
+    ASSERT_TRUE(labelNow().startsWith(QStringLiteral("CPU recon (profiling preset: ")));
+    ASSERT_EQ(1, playback_backend::sessionProbe().installed);
+    ASSERT_EQ(0, llrpGpuPlaybackReconDefaultAbsencePinned());
+    ASSERT_EQ(1, llrpGpuPlaybackReconPinnedOff());
+    {
+        CudaDllScope dll(true);   // resources recover before the first clip
+        ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(nullptr));   // the playback route's preload creates nothing
+        ASSERT_EQ(std::string(), createdNames());
+        playback_backend::profilingPresetChanged(true);   // accepted again: observed usable, the pin lifts
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), labelNow());
+        ASSERT_EQ(0, llrpGpuPlaybackReconPinnedOff());
+    }
+    playback_backend::setInstalledCheckForTesting(nullptr);
+    CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
+    playback_backend::profilingPresetChanged(false);
+}
+
+namespace
+{
 // r19 (adversary 6a14e44d:A3): the probe thread's deadline as it stands when create returns: create samples the loader's clock
 // and moves this thread's deadline to that sample plus g_deadlineOffsetUs (negative or 0: create returned at or after it).
 std::atomic<long long> g_deadlineOffsetUs{0};
@@ -1376,6 +1482,56 @@ TEST(PlaybackBackendApply, ACreateThatReturnsAfterTheProbeDeadlineIsNeverUsedAcr
     ASSERT_EQ(0, timelyRefused);
     ASSERT_EQ(0, secondCreates);
     ASSERT_EQ(41 + 4, points);
+}
+
+namespace
+{
+// r23 (adversary 25cc9c1e:A1): the r19 create against the deadline, answering NULL (a create that failed) when asked to
+std::atomic<int> g_createAnswersNull{0};
+void *createThatAnswersNullOrABackendAgainstTheDeadline(const char *backendName)
+{
+    void *const backend = createThatReturnsAgainstTheDeadline(backendName);
+    return g_createAnswersNull.load() ? nullptr : backend;
+}
+} // namespace
+
+// PLAYBACK-BACKEND-SETTING-UI-1 r23 (adversary 25cc9c1e:A1): the r19 sweep above covered a late create that returned a backend.
+// One that returned NULL skipped the post-create wedge read and went to create_failed, whose release ran the DLL's error drain
+// and FreeLibrary after the deadline. Sweep (TIMING-BOUND-SWEEP) over the same deadline offsets (1000 us before the return to
+// the return itself in 25 us steps, then 250 ms to 10 s after it) x both answers (NULL, a backend), teardowns counted by the
+// release counter: late = no teardown, refused, marked unavailable, whatever it answered; timely NULL = one teardown (the
+// failed create is unloaded before the deadline); timely backend = used, no teardown.
+TEST(PlaybackBackendApply, ALateCreateRunsNoTeardownAcrossEveryLatenessAndEitherAnswer)
+{
+    int points = 0;
+    std::string defects;
+    std::vector<long long> offsets;
+    for (int k = 0; k <= 40; ++k) offsets.push_back(-1000LL + 25LL * k);   // -1000 .. 0
+    for (const long long margin : {250000LL, 500000LL, 1000000LL, 10000000LL}) offsets.push_back(margin);
+    for (const int answersNull : {1, 0})
+        for (const long long offset : offsets)
+        {
+            Scope scope;
+            llrpSetGpuReconCreateForTesting(createThatAnswersNullOrABackendAgainstTheDeadline);
+            g_createAnswersNull.store(answersNull);
+            g_deadlineOffsetUs.store(offset);
+            const int before = llrpGpuExportBackendReleasesForTesting();
+            const int usable = llrpGpuPlaybackReconProbeBackend(CrashForensics::kCudaPlaybackReconBackendName, nullptr);
+            const int teardowns = llrpGpuExportBackendReleasesForTesting() - before;
+            llrpGpuPlaybackReconSetProbeDeadlineForThisThread(0, 0);   // this thread's deadline: none again
+            const bool late = offset <= 0;
+            const int wantUsable = (!late && !answersNull) ? 1 : 0;
+            const int wantTeardowns = (!late && answersNull) ? 1 : 0;
+            const std::string at = std::string(answersNull ? "[null" : "[backend") + " at " + std::to_string(offset) + "us: ";
+            if (usable != wantUsable) defects += at + "usable " + std::to_string(usable) + "]";
+            if (teardowns != wantTeardowns) defects += at + std::to_string(teardowns) + " teardown(s)]";
+            if (late && llrpGpuExportBackendUnavailableForTesting() != 1) defects += at + "not marked unavailable]";
+            ++points;
+            llrpSetGpuReconCreateForTesting(nullptr);
+        }
+    g_createAnswersNull.store(0);
+    ASSERT_EQ(std::string(), defects);
+    ASSERT_EQ(2 * (41 + 4), points);
 }
 
 // r19 (adversary 6a14e44d:A6, card PLAYBACK-BACKEND-PRESET-LABEL-AMAZE-ROUTE-1): the preset on at startup under a saved GPU

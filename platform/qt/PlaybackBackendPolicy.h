@@ -224,10 +224,15 @@ inline bool pinsDefaultAbsence( const Decision &d, const Probe &probe )
 
 /*! \brief r19 (adversary 6a14e44d:A6): the same for a GPU safe start. The preset's label says "CPU recon (profiling preset:
  *  GPU safe start)" while its CUDA rows are on; a clip open that lifts the safe start (another driver) let the loader start CUDA
- *  recon under that label. Recon is pinned off (llrpGpuPlaybackReconPinOff) until the session's own probe re-observes CUDA. */
+ *  recon under that label. Recon is pinned off (llrpGpuPlaybackReconPinOff) until the session's own probe re-observes CUDA.
+ *  PLAYBACK-BACKEND-SETTING-UI-1 r23 (adversary 25cc9c1e:A2): ANY observation short of usable that the absence pin does not
+ *  cover, not only a safe start. An observation that failed with no refusal latch (the probe thread could not start, a create
+ *  that found no device) labelled "CPU recon (profiling preset: ...)" with neither pin, and the preset's CUDA rows let a later
+ *  preload create and run CUDA recon under that label. A CPU-recon label now always comes with one of the two pins. */
 inline bool pinsReconOff( const Decision &d, const Probe &probe )
 {
-    return d.managed && ( d.applyProfilingPreset || d.applyCudaBackendEnv ) && probe.cuda == Probe::Cuda::Suppressed;
+    return d.managed && ( d.applyProfilingPreset || d.applyCudaBackendEnv ) && probe.cuda != Probe::Cuda::Usable
+        && !observedNotInstalled( probe );
 }
 
 /*! \brief The start-time decision, in this order:
