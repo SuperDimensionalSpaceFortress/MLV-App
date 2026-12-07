@@ -8176,5 +8176,64 @@ class R17NoWorkAfterTheBoundTests(unittest.TestCase):
         self.assertIn("if (& $scanLate) { $lastError = 'scan-ended-past-the-bound'; break }", after, "the statement right after the wait's scan reads the bound")
 
 
+@requires_windows_pwsh
+class R17NativeReturnReadsTheBoundTests(unittest.TestCase):
+    """EXPORT-KILL-BASELINE-HANDLE-PIN-1 r17 (adversary pass 24 A3 on 7c5cfc15): the job list (QueryInformationJobObject), the token's privilege list (GetTokenInformation) and its SID
+    (ConvertSidToStringSidW) decoded a result that came back past the bound before the next bound read. Each native wrapper now reads its spent check right after the call returns, before
+    any decode; spent: the typed no-answer (null). The type names are read from the module source, so the test runs against whichever definition the module compiles.
+    Also the pass 1 advisories on the job wait: A5 (a -Clock that writes a number and then throws read as that number) and A6 (the -Sleep seam's output leaked into the result)."""
+
+    def pwsh_json(self, body: str) -> dict:
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        job = re.search(r"-Name (ProcessJobNative\d+) ", text).group(1)
+        pin = re.search(r"-Name (ProcessPinNative\d+) ", text).group(1)
+        proc = run_pwsh(["-Command", f"$ErrorActionPreference = 'Stop'; Import-Module '{ARTIFACTS_MODULE}' -Force -DisableNameChecking\n"
+                         f"$jobType = 'AttrCudaWin32.{job}'; $pinType = 'AttrCudaWin32.{pin}'\n" + body], timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def test_a3_a_native_answer_that_came_back_past_the_bound_is_not_decoded(self) -> None:
+        # each spent callback answers in time on its first k reads and spent from read k+1; k = the reads up to and including the one right before the native call
+        got = self.pwsh_json(
+            "$o = [ordered]@{}\n"
+            "$job = Enter-AttrCudaProcessJob; $o['jobOk'] = [bool]$job.ok\n"
+            "foreach ($k in 1, 2) { $global:c = 0; $r = ($jobType -as [type])::ListedPids($job.handle, [Func[bool]]{ $global:c++; $global:c -gt $k }); $o[\"list$k\"] = @($r).Count; $o[\"listNull$k\"] = ($null -eq $r) }\n"
+            "& (Get-Module AttrCudaArtifacts) { Initialize-AttrCudaProcessPinNative }\n"
+            "foreach ($k in 4, 5) { $global:c = 0; $r = ($pinType -as [type])::UserSid([Func[bool]]{ $global:c++; $global:c -gt $k }); $o[\"sidNull$k\"] = ($null -eq $r) }\n"
+            "$o | ConvertTo-Json -Compress\n")
+        self.assertTrue(got["jobOk"], got)
+        self.assertTrue(got["listNull1"], f"a job list whose callback read spent right after the query is not decoded: {got}")
+        self.assertFalse(got["listNull2"], f"control: a list read in time is decoded: {got}")
+        self.assertTrue(got["sidNull4"], f"a SID whose callback read spent right after ConvertSidToStringSidW is not decoded: {got}")
+        self.assertFalse(got["sidNull5"], f"control: a SID read in time is decoded: {got}")
+
+    def test_a3_every_native_call_is_followed_by_a_spent_read(self) -> None:
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        for call, guard in (
+                ("'        if (!QueryInformationJobObject(h, 3, buf, len, IntPtr.Zero)) { return null; }',", "'        if (spent()) { return null; }',"),
+                ("'        if (!GetTokenInformation(token, 3, buf, need, out got)) { return null; }',", "'        if (spent()) { return null; }',"),
+                ("'            if (!ConvertSidToStringSidW(sid, out text)) { return null; }',", "'            try { if (spent()) { return null; } return Marshal.PtrToStringUni(text); } finally { LocalFree(text); }',"),
+                ("'        if (!CheckTokenMembership(IntPtr.Zero, sid, out member)) { return -1; }',", "'        if (spent()) { return -1; }',")):
+            with self.subTest(call=call):
+                at = text.index(call) + len(call)
+                nxt = text[at:].lstrip("\r\n ").split("\n")[0].strip()
+                if nxt.startswith("#"):
+                    nxt = text[at:].lstrip("\r\n ").split("\n")[1].strip()
+                self.assertEqual(nxt, guard, f"the line right after the native call reads the spent check: {call}")
+
+    def test_a5_a6_the_job_wait_clock_and_sleep_seams(self) -> None:
+        got = self.pwsh_json(
+            "$o = [ordered]@{}\n"
+            "$jobRec = [pscustomobject]@{ ok = $true; closed = $false; handle = [object]::new(); selfPid = [int64]$PID }\n"
+            "$w = @(Wait-AttrCudaProcessJobEmpty -Job $jobRec -WaitMs 5000 -RootInJob { $true } -ReadPids { @([int64]$PID) } -Clock { 0.0; throw 'clock broke' })\n"
+            "$o['throwConfirmed'] = $w[-1].confirmed; $o['throwError'] = $w[-1].error\n"
+            "$global:reads = 0\n"
+            "$w = @(Wait-AttrCudaProcessJobEmpty -Job $jobRec -WaitMs 5000 -RootInJob { $true } -ReadPids { $global:reads++; if ($global:reads -eq 1) { @([int64]$PID, [int64]999999) } else { @([int64]$PID) } } -Clock { 0.0 } -Sleep { param($Ms) 'leaked' })\n"
+            "$o['sleepCount'] = $w.Count; $o['sleepConfirmed'] = $w[-1].confirmed\n"
+            "$o | ConvertTo-Json -Compress\n")
+        self.assertEqual((got["throwConfirmed"], got["throwError"]), (False, "deadline-exceeded"), f"A5: a clock that wrote a number and then threw is unreadable (NaN: spent): {got}")
+        self.assertEqual((got["sleepCount"], got["sleepConfirmed"]), (1, True), f"A6: the -Sleep seam's output never joins the result: {got}")
+
+
 if __name__ == "__main__":
     unittest.main()
