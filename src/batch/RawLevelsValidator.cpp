@@ -266,6 +266,31 @@ bool stampMeasuredHere( ReceiptSettings *receipt )
     return measuredStamps().count( record ) != 0;
 }
 
+/* r15 (sol r14 B4): a pasted pair is a CLAIM judged against the data, so a stamp vouches only for the claim it judged
+ * (and for the pair that judgement left applied). A stamp judged for a pasted 2048/6010 kept a later pasted 2048/16200 on
+ * the same clip with zero reads. Keyed by the stamp tuple plus the pair (rawBlack x10, rawWhite) as the receipt holds it. */
+using ClaimRecord = std::tuple<StampRecord, int, int>;
+
+std::set<ClaimRecord> &judgedClaims()
+{
+    static std::set<ClaimRecord> claims;
+    return claims;
+}
+
+void recordJudgedClaim( ReceiptSettings *receipt, int blackX10, int white )
+{
+    const ClaimRecord record( stampRecord( receipt ), blackX10, white );
+    QMutexLocker lock( &measuredStampsMutex() );
+    judgedClaims().insert( record );
+}
+
+bool claimJudgedHere( ReceiptSettings *receipt )
+{
+    const ClaimRecord record( stampRecord( receipt ), receipt->rawBlack(), receipt->rawWhite() );
+    QMutexLocker lock( &measuredStampsMutex() );
+    return judgedClaims().count( record ) != 0;
+}
+
 bool stampMatches( ReceiptSettings *receipt, int headerBlack, int headerWhite, const QString &key, int bpp )
 {
     /* r6 pass 7 (b6d19a48 A6): the pair check guards a reused AUTO result only. A User / Pasted pair is deliberate and
@@ -738,6 +763,20 @@ QString payloadDigest( mlvObject_t *mlvObject )
     return QStringLiteral( "|h" ) + QString::fromLatin1( hash.result().toHex() );
 }
 
+/* r15 (sol r14 B5): the decoder maps every unpacked sample through the clip's CURV linearisation table
+ * (getMlvRawFrameUint16Direct: lut[sample]), so the samples a measurement judges depend on the table as much as on the
+ * payload bytes. An in-place CURV edit that keeps the file size, time, GUID and sampled payload bytes kept the old stamp
+ * (a 6000 edge reused after CURV[6000] became 7000). "|v" + SHA-256 over the whole table the reader allocated
+ * (MLV_LINEARISE_LUT_ENTRIES entries); no table adds nothing, so a clip without CURV keeps its key. */
+QString linearisationDigest( mlvObject_t *mlvObject )
+{
+    if( !mlvObject->linearise_lut ) return QString();
+    QCryptographicHash hash( QCryptographicHash::Sha256 );
+    hash.addData( reinterpret_cast<const char *>( mlvObject->linearise_lut ),
+                  static_cast<int>( MLV_LINEARISE_LUT_ENTRIES * sizeof( uint16_t ) ) );
+    return QStringLiteral( "|v" ) + QString::fromLatin1( hash.result().toHex() );
+}
+
 }
 
 QString clipKey( mlvObject_t *mlvObject )
@@ -773,7 +812,8 @@ QString clipKey( mlvObject_t *mlvObject )
                                                         QString::number( mlvObject->RAWI.xRes ),
                                                         QString::number( mlvObject->RAWI.yRes ),
                                                         bytes,
-                                                        mtime ) + chunks + payloadDigest( mlvObject );
+                                                        mtime ) + chunks + linearisationDigest( mlvObject )
+         + payloadDigest( mlvObject ); /* "|h!" stays last: stampMatches tests the key's end */
 }
 
 bool clipIsValidatable( mlvObject_t *mlvObject )
@@ -1029,9 +1069,12 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             else r.action = QStringLiteral( "kept_auto" );
             break;
         case SourcePasted:
-            if( stampCurrent ) r.action = QStringLiteral( "kept_pasted" );
+            /* r15 (sol r14 B4): the stamp must have judged THIS claim (claimJudgedHere) */
+            if( stampCurrent && claimJudgedHere( receipt ) ) r.action = QStringLiteral( "kept_pasted" );
             else if( policy.enabled )
             {
+                const int claimBlackX10 = receipt->rawBlack();
+                const int claimWhite = receipt->rawWhite();
                 /* r12 (sol r9 B1): the pasted pair is a CLAIM, and the data is judged against it, not through the
                  * header's verdict: CORRECTED then means "the data contradicts the pasted value" and AGREES "the data
                  * supports it". A component left at -1 claims the header. (Judged against the header, a pasted 16200 over
@@ -1058,6 +1101,12 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
                     corrected = true;
                 }
                 if( corrected && autoLevelsMatchStamp( receipt ) ) receipt->setRawLevelsSource( SourceAuto );
+                /* r15 (sol r14 B4): a complete judgement vouches for the claim it judged and for the pair it left */
+                if( complete )
+                {
+                    recordJudgedClaim( receipt, claimBlackX10, claimWhite );
+                    recordJudgedClaim( receipt, receipt->rawBlack(), receipt->rawWhite() );
+                }
                 r.action = corrected ? QStringLiteral( "pasted_corrected" ) : QStringLiteral( "kept_pasted_measured" );
             }
             else r.action = QStringLiteral( "kept_pasted" );
@@ -1069,8 +1118,11 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             const bool whiteIsHeader = receipt->rawWhite() == -1 || receipt->rawWhite() == input.headerWhite;
             if( !blackIsHeader || !whiteIsHeader )
             {
-                receipt->setRawLevelsSource( SourceUser );
-                if( policy.enabled ) measure( input );
+                /* r15 (fable r14 B2): the pair is kept but stays source 0, unowned. Every GUI receipt carries both levels
+                 * of the clip it was saved on, with no provenance; as source User a run-wide --receipt from a 2047/16200
+                 * clip exported white 16200 over a clip whose data clips at 6000, where fork/master's Look Assist re-derived
+                 * both levels from this clip. A real hand-set pair carries source 2 and still owns both levels. */
+                if( policy.enabled && !stampCurrent ) measure( input );
                 r.action = QStringLiteral( "legacy_user" );
             }
             else if( !policy.enabled )

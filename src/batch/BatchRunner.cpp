@@ -31,6 +31,12 @@
 #include <QSaveFile>
 #include <QStorageInfo>
 #include <QList>
+#include <QCryptographicHash>
+#include <QLockFile>
+#include <QStandardPaths>
+
+#include <set>
+#include <vector>
 
 #include <csignal>
 #include <cstdlib>
@@ -642,27 +648,59 @@ static bool writeCdngLevelsRecord( const QString &outputRoot, const QString &bas
  * the levels record is absent or names other levels, these frames are not vouched for, so they are removed before the
  * first frame of a new attempt is written: the folder then never holds two RAW level pairs, and the record this attempt
  * publishes up front is true for every frame on disk from that moment on. False (with the name) when one cannot be
- * removed; nothing has been written then, and the caller fails the clip. */
-static bool removeUnvouchedCdngFrames( const QString &outputRoot, const QString &baseName, int *removed, QString *failed )
+ * removed; nothing has been written then, and the caller fails the clip.
+ * r15 (sol r14 B1 / B3, batch_resume::planUnvouchedFrameRemoval): only frames of the requested range (inRangeKeys) are
+ * removed; a frame outside it is kept (*keptOutside), and so is the folder's state when its listing fails (*listingOk
+ * false: a readable folder always lists "."). *publishRecord says whether the record may then vouch for the folder. */
+static bool removeUnvouchedCdngFrames( const QString &outputRoot, const QString &baseName,
+                                       const std::set<std::string> &inRangeKeys, int *removed, int *keptOutside,
+                                       bool *listingOk, bool *publishRecord, QString *failed )
 {
     QDir dir( outputRoot + QStringLiteral("/") + baseName );
     if( !dir.exists() ) return true;
     const QString prefix = baseName + QStringLiteral("_");
-    for( const QString &name : dir.entryList( QDir::Files | QDir::Hidden | QDir::System ) )
+    const QStringList listing = dir.entryList( QDir::AllEntries | QDir::Hidden | QDir::System );
+    QStringList frames;
+    std::vector<std::string> frameKeys;
+    for( const QString &name : listing )
     {
         if( name.size() <= prefix.size() + 4 || !name.startsWith( prefix, Qt::CaseInsensitive )
          || !name.endsWith( QStringLiteral(".dng"), Qt::CaseInsensitive ) ) continue;
         bool digits = true;
         for( int i = prefix.size(); i < name.size() - 4 && digits; ++i ) digits = name.at( i ).isDigit() && name.at( i ).unicode() < 128;
-        if( !digits ) continue;
-        if( !dir.remove( name ) )
+        if( !digits || !QFileInfo( dir.filePath( name ) ).isFile() ) continue;
+        frames << name;
+        frameKeys.push_back( name.toLower().toStdString() );
+    }
+    const bool listed = listing.contains( QStringLiteral(".") );
+    const batch_resume::FrameRemovalPlan plan = batch_resume::planUnvouchedFrameRemoval( listed, frameKeys, inRangeKeys );
+    if( listingOk ) *listingOk = listed;
+    if( keptOutside ) *keptOutside = static_cast<int>( plan.keptOutsideRange );
+    if( publishRecord ) *publishRecord = plan.publishRecord;
+    for( const size_t i : plan.remove )
+    {
+        if( !dir.remove( frames.at( static_cast<int>( i ) ) ) )
         {
-            if( failed ) *failed = name;
+            if( failed ) *failed = frames.at( static_cast<int>( i ) );
             return false;
         }
         if( removed ) ++*removed;
     }
     return true;
+}
+
+/* r15 (sol r14 B2): what the DNG writer reads from its properties file (CdngSequenceExport passes
+ * <Documents>/mlv-dng-params.txt to saveDngFrame, whose "BlackLevel" / "WhiteLevel" lines override the levels written):
+ * a SHA-256 of its bytes for the levels record, empty when the file is absent or unreadable (the writer then reads none). */
+static std::string dngPropertiesDigest()
+{
+    const QString path = QStandardPaths::writableLocation( QStandardPaths::DocumentsLocation )
+                       + QStringLiteral("/mlv-dng-params.txt");
+    QFile file( path );
+    if( !file.open( QIODevice::ReadOnly ) ) return std::string();
+    QCryptographicHash hash( QCryptographicHash::Sha256 );
+    if( !hash.addData( &file ) ) return std::string( "unreadable" );
+    return hash.result().toHex().toStdString();
 }
 
 /* adversary 6689da93 A1: whether the folder a resume sweep runs in is on network storage (see the header) */
@@ -2134,6 +2172,27 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                                           getMlvAspectRatio( mlvObject ),
                                           &stretchX, &stretchY );
 
+    /* r15 (sol r14 B3): one CDNG attempt per clip folder at a time. The levels record is the one gate for every credit,
+     * and it is true only while no other attempt writes beside it: A published 6000 and wrote frame 0, B completed a
+     * one-frame 5000 rewrite and published 5000, A then wrote frame 1 at 6000, and a later 5000 --resume reported the
+     * mixed folder already_complete. <outputRoot>/<clip>.rawlevels.lock is held from the resume scan until the export
+     * ends (released when this function returns). A lock held by a live process (this one included: another thread) fails
+     * the clip before anything is read or removed; a lock left by a dead process is taken over (QLockFile). Age never makes
+     * a lock stale (staleLockTime 0): an export can outlast any fixed age. A lock that cannot be created for another
+     * reason (a read-only output root) is not this check's to report: the export's own error says what failed. */
+    QDir().mkpath( outputRoot );
+    QLockFile clipFolderLock( QDir( outputRoot ).filePath( baseName + QStringLiteral(".rawlevels.lock") ) );
+    clipFolderLock.setStaleLockTime( 0 );
+    if( !clipFolderLock.tryLock( 0 ) && clipFolderLock.error() == QLockFile::LockFailedError )
+    {
+        result.success = false;
+        result.errorMessage = QStringLiteral("output folder busy: another export of this clip holds %1.rawlevels.lock")
+                                  .arg( baseName );
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return result;
+    }
+
     /* ---- Resume logic (--resume flag) ----
      * Scan the output subfolder for existing DNG files and restart at the
      * first frame of the range whose file is missing. When every frame file
@@ -2252,10 +2311,14 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     const QString levelsRecordPath = cdngLevelsRecordPath( outputRoot, baseName );
     bool levelsRecordCurrent = false;
     std::string levelsRecordText;
+    const int cdngCodecProfile =
+        CODEC_CDNG + normalizedBatchCdngCodecOffset( BatchContext::cdngCodecOffset() );
     {
+        /* r15 (sol r14 B2): plus every other input that changes the levels the DNG writer publishes */
         const std::string levelsRecord = batch_resume::rawLevelsRecord(
             static_cast<int>( getMlvBlackLevel( mlvObject ) ), static_cast<int>( getMlvWhiteLevel( mlvObject ) ),
-            receipt->rawLevelsSource(), receipt->rawFixesEnabled() );
+            receipt->rawLevelsSource(), receipt->rawFixesEnabled(), llrpGetDualIsoMode( mlvObject ), cdngCodecProfile,
+            dngPropertiesDigest() );
         std::string priorRecord;
         {
             QFile prior( levelsRecordPath );
@@ -2322,8 +2385,19 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         if( !levelsRecordCurrent )
         {
             int framesRemoved = 0;
+            int framesKeptOutside = 0;
+            bool folderListed = true;
+            bool publishRecord = true;
             QString heldFrame;
-            if( !removeUnvouchedCdngFrames( outputRoot, baseName, &framesRemoved, &heldFrame ) )
+            /* r15 (sol r14 B1): the frames this attempt writes, named as the resume scan and CdngSequenceExport name them */
+            std::set<std::string> inRangeKeys;
+            for( uint32_t fi = cutIn - 1; fi < cutOut; fi++ )
+                inRangeKeys.insert( QStringLiteral("%1_%2.dng")
+                                        .arg( baseName,
+                                              QStringLiteral("%1").arg( getMlvFrameNumber( mlvObject, fi ), 6, 10, QChar('0') ) )
+                                        .toLower().toStdString() );
+            if( !removeUnvouchedCdngFrames( outputRoot, baseName, inRangeKeys, &framesRemoved, &framesKeptOutside,
+                                            &folderListed, &publishRecord, &heldFrame ) )
             {
                 result.success = false;
                 result.errorMessage = QStringLiteral("levels record stale: frame %1, written under other or unknown RAW levels, could not be removed")
@@ -2336,7 +2410,16 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                 BatchLogger::out(QStringLiteral("[BATCH] RAW_LEVELS_RECORD %1 frames_removed=%2 levels_changed=%3\n")
                            .arg( baseName, QString::number( framesRemoved ),
                                  priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs") ));
-            if( !writeCdngLevelsRecord( outputRoot, baseName, levelsRecordText ) )
+            if( !publishRecord )
+            {
+                /* r15 (sol r14 B1 / B3): frames outside the requested range stay, and they were written under other or
+                 * unknown levels (or the folder could not be listed), so no record vouches for this folder: a later
+                 * --resume credits nothing here and rewrites its whole range */
+                BatchLogger::out(QStringLiteral("[BATCH] RAW_LEVELS_RECORD %1 withheld frames_kept_outside_range=%2 folder_listed=%3\n")
+                           .arg( baseName, QString::number( framesKeptOutside ),
+                                 folderListed ? QStringLiteral("1") : QStringLiteral("0") ));
+            }
+            else if( !writeCdngLevelsRecord( outputRoot, baseName, levelsRecordText ) )
                 BatchLogger::err( QStringLiteral("[BATCH] WARNING %1: the RAW levels record could not be written; a later --resume restarts from cut-in\n")
                                       .arg( baseName ) );
         }
@@ -2344,9 +2427,6 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
 
     /* Print runtime FINGERPRINT — proves settings reached the pipeline */
     ReceiptApplier::printFingerprint( mlvObject, processingObject );
-
-    const int cdngCodecProfile =
-        CODEC_CDNG + normalizedBatchCdngCodecOffset( BatchContext::cdngCodecOffset() );
 
     /* Export CDNG sequence */
     result = CdngSequenceExport::exportCdngSequence(

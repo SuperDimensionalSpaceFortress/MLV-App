@@ -158,12 +158,16 @@ bool verdictIsComplete( const Verdict &verdict, uint32_t frameCount );
  *   3 header pinned         -> header
  *   1 auto, same stamp      -> reuse without measuring
  *   1 auto, changed stamp   -> re-measure (enabled) / keep (disabled)
- *   4 pasted                -> measure once, judged against the PASTED pair (r12): parts the data contradicts are
- *                              corrected (source 1 when the pair is then the verdict's), else the pasted values stay
+ *   4 pasted                -> measure once per pasted CLAIM, judged against the PASTED pair (r12): parts the data
+ *                              contradicts are corrected (source 1 when the pair is then the verdict's), else the pasted
+ *                              values stay. r15 (sol r14 B4): a stamp judged for another claim is not reused.
  *   0 legacy == header / -1 -> validate (source 1); disabled -> source 5, no measurement
  *   (r13: wherever a measurement is applied as auto, a full abstention or an incomplete measurement leaves source 0,
  *    the header pair, so Look Assist keeps fork/master's correction; see levelsOwnership)
- *   0 legacy != header      -> treated as user (source 2)
+ *   0 legacy != header      -> the pair is kept and measured once per stamp for the record, but it stays source 0
+ *                              (r15, fable r14 B2): a pair with no provenance (every GUI receipt carries both levels,
+ *                              from whatever clip it was saved on) owns nothing, so Look Assist re-derives both levels
+ *                              from this clip as fork/master does; with Look Assist off the pair applies, as on master
  *   5 off                   -> keep, no measurement
  * The stamp is (validator version, header black, header white), and it is reused only when THIS process measured it
  * (r12: a receipt-borne measurement claim is never trusted). Updates the Look Assist baseline raw fields when the
