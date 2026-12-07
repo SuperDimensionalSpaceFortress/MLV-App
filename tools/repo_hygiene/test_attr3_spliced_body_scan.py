@@ -371,8 +371,10 @@ _allow("Get-AttrCudaEligibilityVerdict", _LOCAL_BLOCK, ("R3", "& $read", 8))
 # { & $overBudget }) and $dispatchSpent (2: the baseline and tree dispatch guards, with the scan's timeout as the allowance needed); $budgetElapsed is read only inside those two (2), and
 # $inBase reads $snapSpent (1) instead of its own inline comparison.
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r13 (adversary pass 20 A1): $snapSpent reads $budgetElapsed itself with the 100 ms dispatch margin (-NeedMs 100) instead of & $overBudget: 11 and 3.
-_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 18), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 11), ("R3", "& $budgetElapsed", 3),
-       ("R3", "& $dispatchSpent", 2), ("R3", "& $snapSpent", 1))
+# r16 (adversary pass 23 A2 on 55559aa9): the baseline copy and the pin filter read the bound per key through the pure $filterSpent block (2 calls), which reads $dispatchSpent (or
+# $overBudget with the -Processes seam) once each: 12 $overBudget and 3 $dispatchSpent; 20 $unknown = the 18 plus the typed 'deadline-exceeded' of each of those two loops.
+_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 20), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 12), ("R3", "& $budgetElapsed", 3),
+       ("R3", "& $dispatchSpent", 3), ("R3", "& $snapSpent", 1), ("R3", "& $filterSpent", 2))
 # ---- EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): the baseline handle pins ----
 # r2 (the full suite's test_no_allowlist_row_is_stale_or_unexplained): every reason is ONE line of at most 220 characters; the r1 detail moved into these comments.
 # Initialize-AttrCudaProcessPinNative compiles the pin's native half ONCE per process (guarded by the versioned type name): OpenProcess with SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -427,7 +429,9 @@ _allow("Open-AttrCudaProcessBaselinePins",
 # r1 fix (adversary A2 on 989d3956; fix 2 on 6e97ab25): the opener reads the caller's -Clock inside its pure $pinBudgetSpent block, once per pid before it opens and once after the last open, and stops at the caller's absolute -BudgetMs
 _allow("Open-AttrCudaProcessBaselinePins",
        "runs the caller's -Clock block (the elapsed ms of the caller's own clock) inside the body's pure $pinBudgetSpent reader, once per pid before it is opened; a clock read only",
-       ("R3", "& $Clock", 2), ("R3", "& $pinBudgetSpent", 7))
+       ("R3", "& $Clock", 2), ("R3", "& $pinBudgetSpent", 9))
+# r16 (adversary pass 23 A1 on 55559aa9): 9 = the 7 plus one right before the SID parse (SecurityIdentifier calls ConvertStringSidToSidW) and one in the native opener before the
+# creation time's local-time round trip
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r14 (adversary pass 21 A3 on e3d98131): the completed set is judged by the pure $pinBudgetDone reader (the absolute bound, no dispatch margin), once;
 # so $pinBudgetSpent is 7 (the 8 less that final check) and & $Clock is 2 (one in each reader)
 _allow("Open-AttrCudaProcessBaselinePins",
@@ -437,7 +441,8 @@ _allow("Open-AttrCudaProcessBaselinePins",
 # (before OpenProcess, OpenProcess's callback, before the creation-time read, the creation-time read's callback), so the set is then deadline-exceeded
 _allow("Open-AttrCudaProcessBaselinePins",
        "sets the body's own in-memory [ref] flag ($spentHit.Value) when an open or creation-time read was refused for time; no file, process or registry access",
-       ("R5", "$spentHit.Value", 4))
+       ("R5", "$spentHit.Value", 5))
+# r16 (adversary pass 23 A1 sibling): 5 = the 4 plus the refusal before the creation time's local-time round trip
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 fix 2 (adversary A2 on cebea179): 5 $pinBudgetSpent calls = the 3 above plus one before the token's privilege read and one in the native opener between
 # OpenProcess and the creation-time read (each native read starts only while the bound is not spent).
 # r8 (adversary A2 on e3b0392f): 8 = the 5 plus one before the token read, one before the role read and one in the native opener right before OpenProcess. The same block is also handed
@@ -495,9 +500,11 @@ _allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK, ("R3", "& $inBase", 2))
 # of that read and the body's own stopwatch; still one `& $Clock` inside it and still 5 calls of it, so the counts are unchanged.
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on 3ef5fb12): 6 calls = the 5 above plus the read inside $pinProof before every pin proof (a native read) starts.
 # r8 (adversary A2 siblings on e3b0392f): 7 = the 6 plus the read inside $waitSpent, the bound handed to Test-AttrCudaBaselinePin -Spent and read there right before its probe or reopen.
+# r16 (adversary pass 23 A2 siblings on 55559aa9): 8 = the 7 plus the read inside $decodeSpent, the pure block the members, outsiders and baseline decode read per entry (3 calls)
 _allow("Wait-AttrCudaProcessTreeGone",
        "runs the caller's -Clock block (the elapsed milliseconds of the caller's own clock, the one the bound -WaitMs is measured on) and the body's pure $elapsedMs reader of it; a clock read only",
-       ("R3", "& $Clock", 1), ("R3", "& $elapsedMs", 7))
+       ("R3", "& $Clock", 1), ("R3", "& $elapsedMs", 8))
+_allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK, ("R3", "& $decodeSpent", 3))
 _allow("Get-AttrCudaPresentMonDisplayReport", _LOCAL_BLOCK, ("R3", "& $buildWindow", 2), ("R3", "& $unavailable", 7))
 _allow("Get-AttrCudaSelfHealMetrics", _LOCAL_BLOCK,
        ("R3", "& $count", 4), ("R3", "& $field", 2), ("R3", "& $fps", 2), ("R3", "& $iniFlag", 2), ("R3", "& $readJson", 3),
