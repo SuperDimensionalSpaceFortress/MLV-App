@@ -83,7 +83,8 @@ public:
 
     /* Consumer: the newest Ready slot newer than the one shown becomes Presenting, and the slot shown before is
      * freed (an older Ready slot too: it was superseded). Returns -1 when nothing newer is ready; the slot shown stays
-     * shown. A Writing slot is never returned. */
+     * shown. A Writing slot is never returned. Free means free to this bookkeeping only: the wiring must not let a
+     * new write reach a freed slot's device buffer before the GPU copy that read it has completed (copy-done event). */
     int acquireForPresent()
     {
         int newest = -1;
