@@ -222,6 +222,77 @@ TEST(BatchRunnerCli, APlainSingleClipRenderedFailureKeepsItsLog)
     ASSERT_TRUE(complete.first().startsWith(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 total_elapsed=")));
 }
 
+/* DEBAYER-ADVISOR-1 r13 (sol r7 B3): every rendered clip gets exactly one [BATCH] DEBAYER_ADVISOR record, also when it
+ * fails before the advice runs: status=not-reached, nothing recommended, nothing applied, the receipt's debayer named as
+ * used. Two early exits: (1) a job clip the runner refuses before the exporter (an extensionless synthetic file, so it is
+ * not a readable clip: exit 3), and (2) a receipt cut-in past the clip's end, refused inside the exporter before the
+ * advice (exit 4). Both were counted as not_analysed=1 in the summary with no record naming the clip. */
+TEST(BatchRunnerCli, ARenderedClipThatFailsBeforeTheAdviceStillGetsItsAdvisorRecord)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString notAClip = QDir(dir.path()).filePath(QStringLiteral("notaclip"));
+    {
+        QFile f(notAClip);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("not a clip\n");
+    }
+    QString receiptText = readText(tinyReceipt());
+    ASSERT_EQ(1, receiptText.count(QStringLiteral("<cutIn>1</cutIn>")));
+    receiptText.replace(QStringLiteral("<cutIn>1</cutIn>"), QStringLiteral("<cutIn>9</cutIn>"));
+    const QString pastEnd = QDir(dir.path()).filePath(QStringLiteral("past-end.marxml"));
+    {
+        QFile f(pastEnd);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write(receiptText.toUtf8());
+    }
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    ASSERT_TRUE(QDir().mkpath(out));
+    const QString jobLog = QDir(dir.path()).filePath(QStringLiteral("job.log"));
+    const QString cutLog = QDir(dir.path()).filePath(QStringLiteral("cut.log"));
+    int jobExit = 0;
+    int cutExit = 0;
+    {
+        BatchCliScope scope(jobLog);
+        useRenderedH264(tinyClip());
+        BatchJob job;
+        BatchJobClip jobClip;
+        jobClip.path = notAClip;
+        job.clips << jobClip;
+        job.outputPath = out;
+        job.exportFormat = QStringLiteral("h264");
+        job.loaded = true;
+        BatchContext::setJob(job);
+        jobExit = BatchRunner::run(notAClip, out);
+    }
+    {
+        BatchCliScope scope(cutLog);
+        useRenderedH264(tinyClip());
+        BatchContext::setReceiptPath(pastEnd);
+        cutExit = BatchRunner::run(tinyClip(), out);
+    }
+    ASSERT_EQ(3, jobExit);
+    ASSERT_EQ(4, cutExit);
+    struct Case { QString log; QString clip; };
+    const Case cases[] = { { jobLog, QStringLiteral("notaclip") }, { cutLog, QFileInfo(tinyClip()).completeBaseName() } };
+    for( const Case &c : cases )
+    {
+        const QString text = readText(c.log);
+        const QStringList records = linesStartingWith(text, QStringLiteral("[BATCH] DEBAYER_ADVISOR "));
+        ASSERT_EQ(1, records.size());
+        ASSERT_TRUE(records.first().startsWith(QStringLiteral("[BATCH] DEBAYER_ADVISOR ") + c.clip
+                                               + QStringLiteral(" status=not-reached ")));
+        ASSERT_TRUE(records.first().contains(QStringLiteral(" recommended=none confidence=none reason=none mismatch=0 ")));
+        ASSERT_TRUE(records.first().contains(QStringLiteral(" frames=0 ")));
+        ASSERT_TRUE(records.first().contains(QStringLiteral(" applied=0 used=")));
+        ASSERT_TRUE(records.first().endsWith(QStringLiteral(" used_source=receipt")));
+        const QStringList summary = linesStartingWith(text, QStringLiteral("[BATCH] DEBAYER_ADVISOR_SUMMARY "));
+        ASSERT_EQ(1, summary.size());
+        ASSERT_TRUE(summary.first().startsWith(
+            QStringLiteral("[BATCH] DEBAYER_ADVISOR_SUMMARY analysed=0 mismatched=0 applied=0 not_analysed=1 ")));
+    }
+}
+
 /* adversary 86382f40 A2: a partial that cannot be reserved (an I/O failure; here the output's folder is a regular file,
  * on POSIX a read-only folder does the same) is a runtime export failure: exit 4, the class the base's ffmpeg failure
  * had, never the usage class 2. */
