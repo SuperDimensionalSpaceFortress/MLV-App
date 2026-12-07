@@ -1834,8 +1834,12 @@ function Get-VenueLegPreLoadSample {
                     $bindArgs = @{ ReceiptPath = $ReceiptPath; SummaryBytes = $bytes; ExpectReceiptSha256 = $ExpectReceiptSha256; CheckReceiptSha = $PSBoundParameters.ContainsKey('ExpectReceiptSha256'); ReadTimeoutSec = $ReadTimeoutSec }
                     if ($PSBoundParameters.ContainsKey('CallDeadlineUtc')) { $bindArgs['CallDeadlineUtc'] = $CallDeadlineUtc }
                     $binding = Test-VenueLegSummaryBoundByReceipt @bindArgs
-                    # r2 fix 2 (adversary A3 on 5bd81413): a summary that is provably not the bytes its receipt bound has no mean at all (UNKNOWN), whatever the outcome
-                    if ($binding.summaryTampered) { $mean = $null }
+                    # r2 fix 2 (adversary A3 on 5bd81413): a summary that is provably not the bytes its receipt bound has no mean at all (UNKNOWN), whatever the outcome.
+                    # r2 fix 3 (adversary A1 on 8c2d9440): with a published receipt sha to verify against, the mean is kept ONLY when the receipt was read and verified
+                    # (a read that failed, timed out or had no budget is no verification); with no published sha the mean stays as it always was (the host-load read
+                    # refuses such a leg anyway).
+                    $verifyRequired = $PSBoundParameters.ContainsKey('ExpectReceiptSha256') -and -not [string]::IsNullOrEmpty($ExpectReceiptSha256)
+                    if ($binding.summaryTampered -or ($verifyRequired -and -not $binding.summaryVerified)) { $mean = $null }
                     if ($binding.countableOk -and -not (Find-VenueJsonDuplicateMember -Text $text -All)) {
                         # the shape from the SAME text, its root not unwrapped (-NoEnumerate): exactly one object, and its result absent or one plain string
                         $doc = ConvertFrom-Json -InputObject $text -NoEnumerate
@@ -1862,9 +1866,12 @@ function Test-VenueLegSummaryBoundByReceipt {
     # summaryTampered: the receipt is provably not the published bytes, or it binds the summary to other bytes (or to no hex): the summary's mean is then unusable.
     # The reads (the receipt, um-run.json) share ONE budget, as Get-VenueLegHostLoad's do: min(-ReadTimeoutSec, seconds to -CallDeadlineUtc); under 1 s nothing is read,
     # and an answer arriving past the end is not acted on (countableOk $false). Any error is countableOk $false.
+    # r2 fix 3 (adversary A1/A2 on 8c2d9440): summaryVerified says the receipt was READ and verified (its bytes the published ones when -CheckReceiptSha, one
+    # duplicate-free object, binding these summary bytes or no summary at all); a failed, timed-out or unbudgeted read is never verified. The 1 s floor is applied
+    # before EACH read ($readFloor: the budget left on the shared stopwatch and the seconds left to -CallDeadlineUtc), not only on entry.
     param([string]$ReceiptPath, [byte[]]$SummaryBytes, [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256, [bool]$CheckReceiptSha = $false,
         [double]$ReadTimeoutSec = 20.0, [DateTime]$CallDeadlineUtc)
-    $no = [pscustomobject]@{ countableOk = $false; summaryTampered = $false }
+    $no = [pscustomobject]@{ countableOk = $false; summaryTampered = $false; summaryVerified = $false }
     try {
         if (-not ($ReadTimeoutSec -ge 1.0)) { return $no }
         $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -1880,11 +1887,14 @@ function Test-VenueLegSummaryBoundByReceipt {
             $endArgs['EndUtc'] = $absEnd
         }
         $pastEnd = { ($null -ne $absEnd -and (Get-VenueUtcLeftSec -DeadlineUtc $absEnd) -le 0) -or $clock.Elapsed.TotalSeconds -gt $budgetSec }
+        # $true when under 1 s is left of the shared budget or before the absolute end: the next read is then not started
+        $readFloor = { (($budgetSec - $clock.Elapsed.TotalSeconds) -lt 1.0) -or ($null -ne $absEnd -and -not ((Get-VenueUtcLeftSec -DeadlineUtc $absEnd) -ge 1.0)) }
+        if (& $readFloor) { return $no }
         $rcBytes = Read-VenueFileBytesBounded -Path $ReceiptPath -TimeoutSec $budgetSec -Clock $clock -EndSec $budgetSec @endArgs
         if ($CheckReceiptSha) {
             if ([string]::IsNullOrEmpty($ExpectReceiptSha256)) { return $no }
             $rcGot = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($rcBytes))
-            if (-not [string]::Equals($rcGot, $ExpectReceiptSha256, [StringComparison]::OrdinalIgnoreCase)) { return [pscustomobject]@{ countableOk = $false; summaryTampered = $true } }
+            if (-not [string]::Equals($rcGot, $ExpectReceiptSha256, [StringComparison]::OrdinalIgnoreCase)) { return [pscustomobject]@{ countableOk = $false; summaryTampered = $true; summaryVerified = $false } }
         }
         $rcText = ConvertFrom-VenueBomBytes $rcBytes
         if ($rcText.Length -gt 0 -and $rcText[0] -eq [char]0xFEFF) { $rcText = $rcText.Substring(1) }
@@ -1897,13 +1907,16 @@ function Test-VenueLegSummaryBoundByReceipt {
             $want = Get-VenueHlMember $ev 'summaryJsonSha256'
             $got = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($SummaryBytes))
             if (-not ($want -is [string] -and [regex]::IsMatch($want, '\A[0-9a-fA-F]{64}\z') -and [string]::Equals($got, $want, [StringComparison]::OrdinalIgnoreCase))) {
-                return [pscustomobject]@{ countableOk = $false; summaryTampered = $true }
+                return [pscustomobject]@{ countableOk = $false; summaryTampered = $true; summaryVerified = $false }
             }
         }
+        # the receipt is read and verified, and it binds these summary bytes (or binds no summary): the mean is usable from here on, whatever else refuses the count
+        $no = [pscustomobject]@{ countableOk = $false; summaryTampered = $false; summaryVerified = $true }
         if ($null -ne $ev -and (Test-VenueHlHasMember $ev 'umRunJsonSha256')) {
             $umWant = Get-VenueHlMember $ev 'umRunJsonSha256'
             if (-not ($umWant -is [string] -and [regex]::IsMatch($umWant, '\A[0-9a-fA-F]{64}\z'))) { return $no }
             $umPath = Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath))))) (Join-Path 'evidence' (Join-Path ([IO.Path]::GetFileNameWithoutExtension($ReceiptPath)) 'um-run.json'))
+            if (& $readFloor) { return $no }
             $umBytes = Read-VenueFileBytesBounded -Path $umPath -TimeoutSec $budgetSec -MissingIsNull -Clock $clock -EndSec $budgetSec @endArgs
             if ($null -eq $umBytes) { return $no }
             if (-not [string]::Equals([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($umBytes)), $umWant, [StringComparison]::OrdinalIgnoreCase)) { return $no }
@@ -1916,7 +1929,7 @@ function Test-VenueLegSummaryBoundByReceipt {
             if (-not ($token -is [string]) -or [string]::Equals($token.Trim(), 'PRESENTMON_UNAVAILABLE', [StringComparison]::OrdinalIgnoreCase)) { return $no }
         }
         if (& $pastEnd) { return $no }
-        [pscustomobject]@{ countableOk = $true; summaryTampered = $false }
+        [pscustomobject]@{ countableOk = $true; summaryTampered = $false; summaryVerified = $true }
     } catch { $no }
 }
 
