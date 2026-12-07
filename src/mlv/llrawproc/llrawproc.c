@@ -2866,7 +2866,7 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
 
     dll_path = llrawproc_gpu_recon_backend_dll_path(prefer_playback_dll);
     backend_name = backend_name_override ? backend_name_override
-                                         : llrawproc_gpu_recon_backend_name(prefer_playback_dll); if(g_llrawproc_gpu_recon_probe_deadline_qpc == 0 && (llrpGpuPlaybackReconPinnedOff() || (dll_path == g_llrawproc_gpu_recon_default_dll && llrpGpuPlaybackReconDefaultAbsencePinned()))) return 0;   /* r19 (4dd9315f:A1, 6a14e44d:A6): a DLL the session labelled "not installed" or "GPU safe start" runs no CUDA recon under that label; only the session's own probe (the one thread with a probe deadline) loads past the pin, and the session lifts it from that probe's answer */
+                                         : llrawproc_gpu_recon_backend_name(prefer_playback_dll); if(g_llrawproc_gpu_recon_probe_deadline_qpc == 0 && (llrpGpuPlaybackReconPinnedOff() || llrpGpuPlaybackReconDefaultAbsencePinned())) return 0;   /* r19 (4dd9315f:A1, 6a14e44d:A6): a DLL the session labelled "not installed" or "GPU safe start" runs no CUDA recon under that label; only the session's own probe (the one thread with a probe deadline) loads past the pin, and the session lifts it from that probe's answer. r24 (d7d4c8d1:A2): the "not installed" pin refuses every DLL key, as the safe-start pin does: an explicit export or playback DLL path ran CUDA recon under that CPU-recon label */
 
     if(g->backend)
     {

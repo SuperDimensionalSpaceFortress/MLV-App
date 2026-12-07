@@ -1280,6 +1280,70 @@ TEST(PlaybackBackendApply, ThePresetAcceptedAgainLiftsTheAbsencePinOnlyAfterTheC
     playback_backend::profilingPresetChanged(false);
 }
 
+extern "C" int llrpGpuExportTryTrustedProbeForTesting(const llrpGpuPlaybackReconState_t *state, const uint16_t *raw_input_bayer14,
+                                                      size_t raw_image_size, uint16_t *output_bayer16);
+
+// PLAYBACK-BACKEND-SETTING-UI-1 r24 (adversary d7d4c8d1:A2): the "not installed" absence pin held only the default DLL's key.
+// Under "CPU recon (profiling preset: not installed)" the raw worker's export lookup took an explicit MLVAPP_GPU_EXPORT_DLL
+// (and a playback lookup an explicit MLVAPP_GPU_PLAYBACK_RECON_DLL set after the label), passed the pin and created a CUDA
+// backend for the displayed frame. The pin refuses every key now, as the safe-start pin does. Each lookup is driven through
+// its real entry: the trusted export run (prefer_playback_dll=0) and the playback preload (prefer_playback_dll=1).
+TEST(PlaybackBackendApply, TheNotInstalledPinRefusesAnExplicitExportOrPlaybackDllPathAsWellAsTheDefault)
+{
+    static int raw2ev[4] = {0, 0, 0, 0}, ev2raw[4] = {0, 0, 0, 0};
+    static double mix[4] = {0.0, 0.0, 0.0, 0.0}, fullres[4] = {0.0, 0.0, 0.0, 0.0};
+    static float randn[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int lookup = 0; lookup < 2; ++lookup)
+    {
+        Scope scope;
+        playback_backend::resetProbeLatchForTesting();
+        CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
+        playback_backend::applyAtStartup(false, false);   // no DLL beside the binary
+        ASSERT_QSTR_EQ(QStringLiteral("CPU recon (profiling preset: not installed)"), labelNow());
+        ASSERT_EQ(1, llrpGpuPlaybackReconDefaultAbsencePinned());
+        ASSERT_EQ(0, llrpGpuPlaybackReconPinnedOff());
+        {
+            CudaDllScope dll(false);   // a create that answers NULL: the call itself is the defect, and no backend is used
+            if (lookup == 0)
+            {
+                // the adversary's input: the playback key names the default, the export key an explicit DLL, trusted mode on
+                qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", QByteArrayLiteral("<application directory>\\igpu_recon_cuda.dll"));
+                qputenv("MLVAPP_GPU_EXPORT_DLL", QByteArrayLiteral("C:\\GPU Kits\\!release\\igpu_recon_cuda.dll"));
+                qputenv("MLVAPP_GPU_EXPORT", QByteArrayLiteral("1"));
+                qputenv("MLVAPP_GPU_EXPORT_TRUSTED", QByteArrayLiteral("1"));
+                llrpGpuPlaybackReconState_t state = {};
+                state.valid = 1;
+                state.width = 4;
+                state.height = 4;
+                state.black_level = 100;
+                state.white_level = 65535;
+                state.white_darkened = 65535;
+                state.interp_method = 1;
+                state.is_bright[0] = 1;
+                state.is_bright[1] = 1;
+                state.raw2ev = raw2ev;
+                state.ev2raw = ev2raw;
+                state.mix_curve = mix;
+                state.fullres_curve = fullres;
+                state.randn05 = randn;
+                std::vector<uint16_t> input(16, 100), output(16, 0);
+                ASSERT_EQ(0, llrpGpuExportTryTrustedProbeForTesting(&state, input.data(), input.size() * sizeof(uint16_t),
+                                                                   output.data()));
+            }
+            else
+            {
+                qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", QByteArrayLiteral("C:\\GPU Kits\\!release\\igpu_recon_cuda.dll"));
+                double ms = 0.0;
+                ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(&ms));
+            }
+            ASSERT_EQ(std::string(), createdNames());
+            ASSERT_EQ(1, llrpGpuPlaybackReconDefaultAbsencePinned());
+        }
+        CrashForensics::setCudaPlaybackProfilingSettingsEnabled(false);
+        playback_backend::profilingPresetChanged(false);
+    }
+}
+
 // r22 (a60c26df:A6, safe-start variant): the preset on under a saved GPU safe start, the safe start lifted at clip open, the
 // preset accepted again: the recon-off pin is lifted only after the CUDA label replaces "GPU safe start".
 TEST(PlaybackBackendApply, ThePresetAcceptedAgainLiftsTheSafeStartPinOnlyAfterTheCudaLabelIsPublished)

@@ -303,7 +303,8 @@ int llrpGpuPlaybackReconBackendInstalled(void);
 /* PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 4dd9315f:A1): PlaybackBackend pins the default DLL's absence while the session's
  * label says "not installed" and the CUDA environment is on anyway (the profiling preset applies it whatever was observed).
  * While pinned, the loader refuses the default application-directory DLL (one added since, or one still cached), so the route
- * stays the CPU recon the label names. Only the session's own probe (the one thread with a probe deadline,
+ * stays the CPU recon the label names. r24 (adversary d7d4c8d1:A2): it refuses every other DLL key too (an explicit
+ * MLVAPP_GPU_EXPORT_DLL the raw worker's export lookup takes, or a playback DLL path set after the label). Only the session's own probe (the one thread with a probe deadline,
  * llrpGpuPlaybackReconSetProbeDeadlineForThisThread) loads past the pin, and the session sets the pin again from that probe's
  * answer, so no other thread loads a DLL between the check and the new label. */
 void llrpGpuPlaybackReconPinDefaultAbsence(int pinned);
