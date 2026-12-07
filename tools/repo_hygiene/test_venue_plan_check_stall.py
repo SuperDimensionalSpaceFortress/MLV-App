@@ -1375,15 +1375,18 @@ class PlanCheckStallTests(unittest.TestCase):
         out = self.direct(child, 1.5, "30", 30, item="packageZip z.zip", seams="$script:VenueTestPreWaitDelayMs = 1500; $script:VenueTestWaiterJudgeDelayMs = 2500", tail=self.STALL_TAIL)
         self.assertIn("STALLED=True ON=[packageZip z.zip] PARTIAL=[] ERR=", out, out)
 
-    def r16_sweep(self, cases: list[tuple[str, str, float, int, str]], pump: bool = False) -> list[tuple[str, ...]]:
+    def r16_sweep(self, cases: list[tuple[str, str, float, int, str]], pump: bool = False, holds: list[int] | None = None) -> list[tuple[str, ...]]:
         # each case (row, child body, stall S, waiter resume W ms, HALT instant H s): the waiter is away W ms after the launch (VenueTestPreWaitDelayMs), end 30 s
         # r17: pump=True first waits for the line pump (compiled with the job type) and prints PUMPREADY, so every row reads the child's output through it
-        rows_ps = ", ".join(f"@('{row}', {q(self.fake(self.AT + self.BURST + body))}, {s}, {w}, '{h}')" for row, body, s, w, h in cases)
+        # r17b (adversary-0d01f992.json A2): holds (one per case, ms): the pump holds the child's THIRD line (index 2) that long between its enqueue and its Release
+        hold_of = holds if holds is not None else [0] * len(cases)
+        rows_ps = ", ".join(f"@('{row}', {q(self.fake(self.AT + self.BURST + body))}, {s}, {w}, '{h}', {hm})" for (row, body, s, w, h), hm in zip(cases, hold_of))
         body = (
             (self.PUMP_WAIT if pump else "")
             + "$items = @(@{ label = 'packageZip'; name = 'z.zip'; path = 'unused'; sha = 'unused' })\n"
             f"foreach ($case in @({rows_ps})) {{\n"
-            "  & (Get-Module VenueChain) { param($f, $w) $script:VenueTestArtifactHashChildPath = $f; $script:VenueTestPreWaitDelayMs = $w; $script:VenueTestKillLogOn = $true\n"
+            + ("  [MlvVenueLinePump]::TestHoldMs = $case[5]; [MlvVenueLinePump]::TestHoldAtLine = $(if ($case[5] -gt 0) { 2 } else { -1 })\n" if holds is not None else "")
+            + "  & (Get-Module VenueChain) { param($f, $w) $script:VenueTestArtifactHashChildPath = $f; $script:VenueTestPreWaitDelayMs = $w; $script:VenueTestKillLogOn = $true\n"
             "    $script:VenueTestKillLog = $null } $case[1] $case[3]\n"
             "  $clock = [Diagnostics.Stopwatch]::StartNew()\n"
             "  $r = & (Get-Module VenueChain) { param($c, $i, $s) Invoke-VenueArtifactHashChild -Items $i -Clock $c -EndSec 30 -StallSec $s -TimeoutSec 30 } $clock $items $case[2]\n"
@@ -1433,8 +1436,10 @@ class PlanCheckStallTests(unittest.TestCase):
 
     # the line pump (MlvVenueLinePump) is compiled with the job type, off the call path: PUMP_SEAM (module scope) starts that compile and waits for it; PUMP_WAIT does the
     # same from the top level and prints PUMPREADY; PUMP_TAIL prints it after a direct call
+    # (adversary-0d01f992.json A4) it waits for the background compile itself to finish, not for one type: the pump is its own Add-Type, after the job's
     PUMP_SEAM = ("[void](Start-VenueBoundedJobCompile); $pw = [Diagnostics.Stopwatch]::StartNew(); "
-                 "while (-not ('MlvVenueBoundedJob' -as [type]) -and $pw.Elapsed.TotalSeconds -lt 120) { [Threading.Thread]::Sleep(50) }; ")
+                 "while ($null -ne $script:VenueBoundedJobCompile -and -not $script:VenueBoundedJobCompile.async.IsCompleted -and $pw.Elapsed.TotalSeconds -lt 120) "
+                 "{ [Threading.Thread]::Sleep(50) }; ")
     PUMP_WAIT = "& (Get-Module VenueChain) { " + PUMP_SEAM + "}\n'PUMPREADY=' + [bool]('MlvVenueLinePump' -as [type])\n"
     # r17 (adversary-d9471d92.json A8): PUMPED is the waiter's own record that the call read through the pump (a type that exists proves nothing about the route taken)
     PUMP_TAIL = " + ' PUMPED=' + (& (Get-Module VenueChain) { [bool]$script:VenueTestLastReadPumped })"
@@ -1454,6 +1459,18 @@ class PlanCheckStallTests(unittest.TestCase):
         child = self.fake(self.AT + self.BURST + self.R17_TIMELY_MISSING.format(m="2.011"))
         out = self.manifest(self.stage("r17-timely-missing"), "-TimeoutSec 30 -ArtifactTimeoutSec 30 -ArtifactStallSec 1.5",
                             seams=self.PUMP_WAIT + f"& (Get-Module VenueChain) {{ $script:VenueTestArtifactHashChildPath = {q(child)}; $script:VenueTestPreWaitDelayMs = 4400 }}\n",
+                            tail=self.PLAN_TAIL + self.PUMP_TAIL)
+        self.assertIn("PLAN=BUILD_ARTIFACT_MISSING STALL=[packageZip z.zip] ERR=", out, out)
+        self.assertIn("PUMPED=True", out, out)
+
+    def test_r17_a4_a_host_already_holding_an_older_job_type_still_reads_through_the_pump(self) -> None:
+        # adversary-0d01f992.json A4: a long-lived host compiled MlvVenueBoundedJob before this module was reloaded (a stand-in build of it is loaded first), then runs
+        # sol r16 B1's row. The pump is its own Add-Type, so it is still compiled and the timely MISSING stays: BUILD_ARTIFACT_MISSING, read through the pump. RED on
+        # 0d01f992: the job type alone skipped the compile, the call fell back to the read tick (PUMPED=False) and rolled the MISSING back (SHARE_UNREACHABLE).
+        child = self.fake(self.AT + self.BURST + self.R17_TIMELY_MISSING.format(m="2.011"))
+        older = "Add-Type -TypeDefinition 'public static class MlvVenueBoundedJob { public static System.IntPtr Create() { return System.IntPtr.Zero; } }'\n"
+        out = self.manifest(self.stage("r17-a4-older-job-type"), "-TimeoutSec 30 -ArtifactTimeoutSec 30 -ArtifactStallSec 1.5",
+                            seams=older + self.PUMP_WAIT + f"& (Get-Module VenueChain) {{ $script:VenueTestArtifactHashChildPath = {q(child)}; $script:VenueTestPreWaitDelayMs = 4400 }}\n",
                             tail=self.PLAN_TAIL + self.PUMP_TAIL)
         self.assertIn("PLAN=BUILD_ARTIFACT_MISSING STALL=[packageZip z.zip] ERR=", out, out)
         self.assertIn("PUMPED=True", out, out)
@@ -1505,6 +1522,44 @@ class PlanCheckStallTests(unittest.TestCase):
         out = self.direct(child, 1, "30", 30, seams=self.PUMP_SEAM + "$script:VenueArtifactChildStartSec = 1.0; $script:VenueTestPreWaitDelayMs = 3000", tail=self.STALL_TAIL + self.PUMP_TAIL)
         self.assertIn("STALLED=False ON=[] PARTIAL=[] ERR=the hash child did not start in 2 s (no READY line)", out, out)
         self.assertIn("PUMPED=True", out, out)
+
+    # ---- r17b (adversary-0d01f992.json A1, A2, A7 on 0d01f992): finishing r17 ----
+
+    # A1/A7's row: READY and FILE stamped t0 = 2 s (the FILE's interval ends at 3.5 s, stall 1.5 s), the MISSING written at {m} s and stamped {stamp} (empty: the
+    # write's own tick), then 'HALT late t0 d' written at d = {d} s
+    R17B_HALT_ROW = ('$t0 = At 2.0; Till $t0; Burst @("$t0 READY", "$t0 FILE packageZip z.zip"); Till (At {m}); Say LINE MISSING:packageZip:z.zip {stamp}; '
+                     "$d = At {d}; Till $d; Say HALT ('late ' + $t0 + ' ' + $d); [Threading.Thread]::Sleep(20000)")
+
+    def test_r17b_a1_a7_timing_sweep_the_halt_rollback_cuts_by_the_receipt_tick(self) -> None:
+        # TIMING_SWEEP (adversary-0d01f992.json A1 and A7, read through the pump), the MISSING's delivery swept across the FILE interval's end at 3.5 s against the waiter's
+        # resume W = 3.0, 4.4, 5.5 s:
+        # - A1, timely: the MISSING written (and stamped) at M = 2.011 or 3.3 s, then a FALSE 'HALT late t0 3.6' (the child's post-write stamp taken after a pause): the
+        #   pump received the MISSING inside its interval, so it stays evidence: the ZIP stall WITH the MISSING. RED on 0d01f992: the rollback cut every line stamped
+        #   after t0, so the MISSING was dropped.
+        # - A7, late: the MISSING stamped t0 (equal to the interval's start) but written at M = 3.6 or 3.8 s, its true HALT written at once: the pump received it past
+        #   its interval, so it never survives: the ZIP stall with no typed line. RED on 0d01f992 wherever the HALT is read (W 4.4/5.5): a stamp equal to t0 was kept.
+        cases: list[tuple[str, str, float, int, str]] = []
+        for w in (3000, 4400, 5500):
+            cases += [("timely", self.R17B_HALT_ROW.format(m=m, stamp="", d="3.6"), 1.5, w, m) for m in ("2.011", "3.3")]
+            cases += [("late", self.R17B_HALT_ROW.format(m=m, stamp="$t0", d=m), 1.5, w, m) for m in ("3.6", "3.8")]
+        rows = self.r16_sweep(cases, pump=True)
+        want = {"timely": "STALLED=True ON=[packageZip z.zip] PARTIAL=[MISSING:packageZip:z.zip]", "late": "STALLED=True ON=[packageZip z.zip] PARTIAL=[]"}
+        self.assertEqual(self.r16_judge(rows, want), [], rows)
+        self.assert_every_row_pumped(len(cases))
+
+    def test_r17b_a2_timing_sweep_a_line_the_pump_holds_before_its_release_is_judged_in_order(self) -> None:
+        # TIMING_SWEEP (adversary-0d01f992.json A2): stall 1.5 s, the FILE's interval ends at 3.5 s, the waiter never away (W = 0). The MISSING written at 3.3 s (timely)
+        # and the pump held between its enqueue and its Release for H = 100 ms (released before 3.5 s), 300, 600 and 1200 ms (released after the waiter's 3.5 s
+        # decision): the MISSING was received in time, so it is judged in order: it extends the interval and the stall comes at 4.8 s, on the ZIP, WITH the MISSING. The
+        # contrast: a MISSING written at 3.8 s (late) held 300 ms: the stall at 3.5 s, no typed line. RED on 0d01f992 (with this seam) at H = 300, 600, 1200: the
+        # stall was decided at 3.5 s with the line hidden behind its pending Release, and the trailing read never adds a typed line.
+        timely = self.R17_TIMELY_MISSING.format(m="3.3")
+        cases: list[tuple[str, str, float, int, str]] = [("timely", timely, 1.5, 0, str(h)) for h in (100, 300, 600, 1200)]
+        cases.append(("late", self.R17_TIMELY_MISSING.format(m="3.8"), 1.5, 0, "300"))
+        rows = self.r16_sweep(cases, pump=True, holds=[100, 300, 600, 1200, 300])
+        want = {"timely": "STALLED=True ON=[packageZip z.zip] PARTIAL=[MISSING:packageZip:z.zip]", "late": "STALLED=True ON=[packageZip z.zip] PARTIAL=[]"}
+        self.assertEqual(self.r16_judge(rows, want), [], rows)
+        self.assert_every_row_pumped(len(cases))
 
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")

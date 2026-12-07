@@ -1488,13 +1488,21 @@ function Invoke-VenueArtifactHashChild {
     # r13 (adversary-2a5e10d2.json A1/A2): the ONE rollback of a stall: the typed lines, the file and the bytes are rebuilt from the lines stamped at or before $Ts, and
     # $rolledTo keeps the earliest such tick (a later rollback never re-admits a line an earlier one dropped). Dot-sourced, so it sets the waiter's own variables.
     $rolledTo = $null
+    # r17b (adversary-0d01f992.json A1, A7): READY was received through the pump past the start bound (a late READY: nothing after it counts at the start's rollback)
+    $readyRcvLate = $false
     $rollTo = {
         param([long]$Ts)
         if ($null -ne $rolledTo -and $rolledTo -le $Ts) { return }
         $rolledTo = $Ts
         $typed.Clear(); $lastFile = $first; $lastBytes = [int64]0
+        # r17b (adversary-0d01f992.json A1, A7): a line read through the pump carries the tick it was RECEIVED ([3]) and the instant of the interval it closed ([4]), and
+        # the cut is at the first line RECEIVED past that instant, whatever its stamp. A1: a line received in time is kept even when the child's own 'HALT late' (its
+        # post-write stamp, taken after a pause) says otherwise. A7: a line received late is dropped even when its stamp equals the interval's start. Without the pump
+        # ([3] is $null), the first line stamped after $Ts, as before r17b.
+        if ($Ts -eq $launchTs -and $readyRcvLate) { return }
         foreach ($h in $hist) {
-            if ([long]$h[0] -gt $Ts) { break }
+            if ($null -ne $h[3]) { if ([long]$h[3] -gt [long]$h[4]) { break } }
+            elseif ([long]$h[0] -gt $Ts) { break }
             $hn = [long]0
             if ($h[1] -ceq 'FILE') { $lastFile = $h[2]; $lastBytes = [int64]0 }
             elseif ($h[1] -ceq 'READ' -and [long]::TryParse($h[2], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$hn)) { $lastBytes += $hn }
@@ -1631,7 +1639,9 @@ function Invoke-VenueArtifactHashChild {
         # line is judged a late delivery by that tick, not by when this thread got round to it. Not compiled yet (or the job is off): read here, judged by $readTs (r16).
         $pump = $null
         $pumpType = 'MlvVenueLinePump' -as [type]
-        if ($null -ne $pumpType) { try { $pump = $pumpType::new($reader) } catch { $pump = $null } }
+        # r17b (adversary-0d01f992.json A2/A4 sibling): only a pump with Busy (a host still holding the r17 build of the type, compiled before this module was reloaded,
+        # reads through the read tick, as without a pump)
+        if ($null -ne $pumpType -and $null -ne $pumpType.GetMethod('Busy')) { try { $pump = $pumpType::new($reader) } catch { $pump = $null } }
         # r17 test seam (adversary-d9471d92.json A8): whether this call's output was read through the pump (module memory, read by the tests; nothing reads it in production)
         $script:VenueTestLastReadPumped = ($null -ne $pump)
         $pending = $(if ($null -ne $pump) { $pump.NextAsync() } else { $reader.ReadLineAsync() })
@@ -1699,7 +1709,9 @@ function Invoke-VenueArtifactHashChild {
                 if ($null -eq $unconfFrom -and $bound -lt $endTs -and $deliveredTs -gt $bound) { $unconfFrom = $(if ($ready) { $lastTs } else { $launchTs }); $unconfStart = -not $ready }
                 if (-not $ready) {
                     if ($kind -cne 'READY') { $v = 'protocol'; $detail = $line; break }
-                    $ready = $true; $lastTs = $ts; [void]$accepted.Add($ts); continue
+                    $ready = $true; $lastTs = $ts; [void]$accepted.Add($ts)
+                    $readyRcvLate = ($null -ne $rcvTs -and $deliveredTs -gt $bound)
+                    continue
                 }
                 $n = [long]0
                 if ($kind -ceq 'FILE' -and $payload) { $lastFile = $payload; $lastBytes = [int64]0 }
@@ -1712,7 +1724,8 @@ function Invoke-VenueArtifactHashChild {
                 else { $v = 'protocol'; $detail = $line; break }
                 $lastTs = $ts
                 [void]$accepted.Add($ts)
-                $hist.Add(@($ts, $kind, $payload))
+                # r17b (A1, A7): with the pump, the tick it was received and the instant of the interval it closed (the rollback cuts by them)
+                $hist.Add(@($ts, $kind, $payload, $(if ($null -ne $rcvTs) { $deliveredTs } else { $null }), $bound))
                 if ($kind -ceq 'LINE' -and $script:VenueTestPostLineDelayMs -gt 0) { $stallMs = $script:VenueTestPostLineDelayMs; $script:VenueTestPostLineDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
             }
             if ($null -ne $v) { break }
@@ -1722,6 +1735,13 @@ function Invoke-VenueArtifactHashChild {
                 # however long that drain took), against BOTH instants: the interval's, when it came before the end, then the end's. Only a drain that found nothing is
                 # judged by the read taken before it.
                 if ($null -ne $closed) { $nowTs = [Diagnostics.Stopwatch]::GetTimestamp() }
+                # r17b (adversary-0d01f992.json A2): before an expiry is judged on a drain that found nothing, a line the pump received but had not yet released to this
+                # waiter (Busy, read after $nowTs) is waited for and drained, so a line received in time is judged in order and never lost to the stall. Up to the end
+                # only: past it, the expiry is judged as before.
+                if ($null -eq $closed -and $null -ne $pump -and -not $blind -and $nowTs -gt $bound -and $nowTs -le $endTs -and $pump.Busy()) {
+                    [void](& $waitTo $pending ($endTs + 1) 'arrive')
+                    continue
+                }
                 if ($nowTs -gt $bound -and $bound -lt $endTs) {
                     # r9 fix iteration 1 (adversary-6c7f510e.json A2): a child that has EXITED has written every line it ever will, and they may still sit behind a read
                     # that has not completed. Before an expiry is judged on a drain that found nothing, that read is waited for and the output drained again: its lines are
@@ -3247,6 +3267,11 @@ public static class MlvVenueBoundedJob {
     public static long Active(IntPtr job) { Accounting a; if (!QueryInformationJobObject(job, 1, out a, Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero)) { return -1; } return a.ActiveProcesses; }
     public static void Close(IntPtr job) { if (job != IntPtr.Zero) { CloseHandle(job); } }
 }
+'@
+# r17 fix iteration (adversary-0d01f992.json A4): the pump is its OWN source and its own Add-Type, so a host that already holds an older MlvVenueBoundedJob (compiled before
+# this module was reloaded) still compiles it; the background compile below adds whichever of the two types is missing
+$script:VenueLinePumpSource = @'
+using System;
 // VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r17 (sol r16 B1): the hash child's output read as it ARRIVES, on a thread-pool read of its own, each line with the counter tick at which it was
 // received. The waiter's own thread may be away (descheduled) when a line arrives; the line is then still known to have been DELIVERED by that tick, so a timely line the
 // waiter reads late is never taken for a late delivery. NextAsync: the next [line, receivedTick] in order (line null at the output's end); faulted when the read failed.
@@ -3254,18 +3279,31 @@ public sealed class MlvVenueLinePump {
     readonly System.Collections.Concurrent.ConcurrentQueue<object[]> lines = new System.Collections.Concurrent.ConcurrentQueue<object[]>();
     readonly System.Threading.SemaphoreSlim count = new System.Threading.SemaphoreSlim(0);
     volatile Exception fault;
+    // r17b (adversary-0d01f992.json A2): 1 from BEFORE a line's receipt tick is read until after its Release, set and cleared with a full fence. A waiter that read its
+    // counter at T and then reads Busy() false knows no line stamped at or before T is still on its way into the queue: such a line's flag was set before its stamp,
+    // so before T, and it is cleared only after its Release.
+    int arriving;
+    int received;
+    // r17b test seam (A2): the pump holds this many ms between enqueuing the line at index TestHoldAtLine (0 = the first) and its Release, once (nothing sets it in production)
+    public static int TestHoldAtLine = -1;
+    public static int TestHoldMs;
     public MlvVenueLinePump(System.IO.TextReader reader) {
         System.Threading.Tasks.Task.Run(async () => {
             try {
                 while (true) {
                     string line = await reader.ReadLineAsync().ConfigureAwait(false);
+                    System.Threading.Interlocked.Exchange(ref arriving, 1);
                     lines.Enqueue(new object[] { line, System.Diagnostics.Stopwatch.GetTimestamp() });
+                    if (received++ == TestHoldAtLine) { int h = System.Threading.Interlocked.Exchange(ref TestHoldMs, 0); TestHoldAtLine = -1; if (h > 0) { System.Threading.Thread.Sleep(h); } }
                     count.Release();
+                    System.Threading.Interlocked.Exchange(ref arriving, 0);
                     if (line == null) { return; }
                 }
-            } catch (Exception e) { fault = e; count.Release(); }
+            } catch (Exception e) { fault = e; count.Release(); System.Threading.Interlocked.Exchange(ref arriving, 0); }
         });
     }
+    // r17b (A2): a line is on its way (its receipt tick taken, its Release not yet seen) or waits in the queue
+    public bool Busy() { return System.Threading.Interlocked.CompareExchange(ref arriving, 0, 0) == 1 || !lines.IsEmpty; }
     public System.Threading.Tasks.Task<object[]> NextAsync() {
         System.Threading.Tasks.Task wait = count.WaitAsync();
         if (wait.IsCompleted) { return Take(); }
@@ -3279,16 +3317,19 @@ public sealed class MlvVenueLinePump {
 }
 '@
 # the background body: compile, then warm the methods once (JIT)
-$script:VenueBoundedJobCompileScript = 'param($Source) if (-not (''MlvVenueBoundedJob'' -as [type])) { Add-Type -ErrorAction Stop -TypeDefinition $Source }; $w = [MlvVenueBoundedJob]::Create(); [void][MlvVenueBoundedJob]::Active($w); [MlvVenueBoundedJob]::Close($w)'
+# r17 (adversary-0d01f992.json A4): then the line pump, when it is missing (its own Add-Type). A job type this script did not compile is not warmed, as before r17 (it was
+# never touched once loaded: a test's hooked build of it must see no extra call)
+$script:VenueBoundedJobCompileScript = 'param($Source, $PumpSource) if (-not (''MlvVenueBoundedJob'' -as [type])) { Add-Type -ErrorAction Stop -TypeDefinition $Source; $w = [MlvVenueBoundedJob]::Create(); [void][MlvVenueBoundedJob]::Active($w); [MlvVenueBoundedJob]::Close($w) }; if (-not (''MlvVenueLinePump'' -as [type])) { Add-Type -ErrorAction Stop -TypeDefinition $PumpSource }'
 # r2: the DualVenueRunner module whose Start-DvGitInJob creates the root suspended in its job. Taken by Initialize-VenueBoundedJobType only (never on a call's path); $null until then,
 # and a call with none uses the listing proof.
 $script:VenueDvRunner = $null
 function Start-VenueBoundedJobCompile {
     # Non-blocking and idempotent: starts the background compile once per process (a start that throws turns the job off), and returns whether the type is loaded NOW.
     if ($script:VenueBoundedJobType -eq $false) { return $false }
-    if ('MlvVenueBoundedJob' -as [type]) { return $true }
+    # r17 (adversary-0d01f992.json A4): only both types loaded skip the compile; a job type alone (an older build of it) still starts the pump's
+    if (('MlvVenueBoundedJob' -as [type]) -and ('MlvVenueLinePump' -as [type])) { return $true }
     if ($null -eq $script:VenueBoundedJobCompile) {
-        try { $ps = [PowerShell]::Create(); [void]$ps.AddScript($script:VenueBoundedJobCompileScript).AddArgument($script:VenueBoundedJobSource); $script:VenueBoundedJobCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } }
+        try { $ps = [PowerShell]::Create(); [void]$ps.AddScript($script:VenueBoundedJobCompileScript).AddArgument($script:VenueBoundedJobSource).AddArgument($script:VenueLinePumpSource); $script:VenueBoundedJobCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } }
         catch { $script:VenueBoundedJobType = $false; return $false }
     }
     return [bool]('MlvVenueBoundedJob' -as [type])
