@@ -105,7 +105,7 @@ def _baseline_lint_source() -> tuple[str, str] | None:
     """(ref, text) of the lint at the first baseline ref that resolves, or None when no ref does (e.g. a shallow CI clone)."""
     refs = ((os.environ["HUB_VM_LINT_BASELINE_REF"],) if os.environ.get("HUB_VM_LINT_BASELINE_REF") else BASELINE_REFS)
     for ref in refs:
-        done = subprocess.run(["git", "-C", str(ROOT), "show", f"{ref}:{LINT_REL}"], capture_output=True, timeout=60)
+        done = subprocess.run(["git", "-C", str(ROOT), "show", f"{ref}:{LINT_REL}"], capture_output=True, timeout=60, env=_git_env())
         if done.returncode == 0 and done.stdout:
             return ref, done.stdout.decode("utf-8")
     return None
@@ -130,7 +130,7 @@ RULE4_PRE_CHANGE_MASTER = "2f8d1a97f954a69e45200fba130e9472e838a178"
 
 def _previous_head_lint_source() -> tuple[str, str] | None:
     """(ref, text) of the lint at PREVIOUS_PR_HEAD, or None when that commit is not in this clone."""
-    done = subprocess.run(["git", "-C", str(ROOT), "show", f"{PREVIOUS_PR_HEAD}:{LINT_REL}"], capture_output=True, timeout=60)
+    done = subprocess.run(["git", "-C", str(ROOT), "show", f"{PREVIOUS_PR_HEAD}:{LINT_REL}"], capture_output=True, timeout=60, env=_git_env())
     if done.returncode == 0 and done.stdout:
         return PREVIOUS_PR_HEAD[:8], done.stdout.decode("utf-8")
     return None
@@ -158,7 +158,7 @@ def _rule4_r1_head_lint(head: str = RULE4_R1_PR_HEAD, label: str = "r1", moot_on
     base = _baseline_lint_source()
     if moot_once_master_carries_it and base is not None and base[1].replace("\r\n", "\n") == LINT_PS1.read_text(encoding="utf-8").replace("\r\n", "\n"):
         raise unittest.SkipTest(f"{base[0]} already carries this lint; the {label} head is no longer a baseline")
-    done = subprocess.run(["git", "-C", str(ROOT), "show", f"{head}:{LINT_REL}"], capture_output=True, timeout=60)
+    done = subprocess.run(["git", "-C", str(ROOT), "show", f"{head}:{LINT_REL}"], capture_output=True, timeout=60, env=_git_env())
     if done.returncode == 0 and done.stdout:
         return head[:8], done.stdout.decode("utf-8")
     message = f"{label} PR head {head[:8]} is not in this clone; the RED proof of the next round needs the PR history"
@@ -3338,6 +3338,55 @@ def _shell_arithmetic_open(bare: str) -> bool:
     return "A" in stack
 
 
+class _ShellArithmeticReader:
+    """_shell_arithmetic_open over a line's growing bare text, each character read once (r22 fix iteration 2, adversary A1 on 9d150fbc:
+    the one-shot reader re-read the whole prefix at every character, quadratic in the line). A `(` or `)` that ends the text so far
+    waits for the next character, which decides whether it is half of `((` / `))`; until then it is read as the one-shot reader reads
+    a last character. `reads` counts every character visit of every instance (the scaling pin reads it)."""
+
+    reads = 0
+
+    def __init__(self) -> None:
+        self.stack: list[str] = []
+        self.i = 0
+
+    def open(self, bare: "list[str]") -> bool:
+        stack, i, n = self.stack, self.i, len(bare)
+        while i < n:
+            ch = bare[i]
+            _ShellArithmeticReader.reads += 1
+            if ch in "()" and i + 1 >= n:
+                break
+            nxt = bare[i + 1] if i + 1 < n else ""
+            if ch == "(":
+                if "A" not in stack and nxt == "(":
+                    stack.append("A")
+                    i += 2
+                    continue
+                stack.append("(")
+            elif ch == ")" and stack:
+                if stack[-1] == "A":
+                    if nxt == ")":
+                        stack.pop()
+                        i += 2
+                        continue
+                else:
+                    stack.pop()
+            i += 1
+        self.i = i
+        if i < n:  # the pending last `(` or `)`, read as the end of the text
+            if bare[i] == "(":
+                return True if "A" in stack else False
+            return "A" in (stack[:-1] if stack and stack[-1] != "A" else stack)
+        return "A" in stack
+
+
+def _git_env() -> "dict[str, str]":
+    """The environment of every git call in this file: the caller's, without any GIT_TRACE* variable, so a read-only call never appends
+    to a trace destination the caller named (r22 fix iteration 2, adversary A4 on 9d150fbc)."""
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_TRACE")}
+
+
 def _hash_code_lines(text: str, path: Path) -> list[str]:
     """The code text of each physical line of a `#`-comment file that is not Python or PowerShell (a shell script, YAML, CMake,
     qmake, a suffix-less file): string contents kept. r14 (adversary on 2ec2c096, A1): a quote stays open across lines, as a shell, YAML
@@ -3377,6 +3426,7 @@ def _hash_code_lines(text: str, path: Path) -> list[str]:
         # r21 (adversary A8 on 2cfd95d1): the unquoted, unescaped text of the line so far, where an arithmetic `((` is counted; a
         # quoted or escaped `((` (: '((') is an argument's text and opens no arithmetic, so a heredoc after it still opens.
         bare: list[str] = []
+        arithmetic = _ShellArithmeticReader()  # r22 fix 2 (A1 on 9d150fbc): reads `bare` once, not its whole prefix per character
         escaped_next = False
         while i < n:
             ch = line[i]
@@ -3408,8 +3458,8 @@ def _hash_code_lines(text: str, path: Path) -> list[str]:
                 # r20 fix iteration 1 (adversary A5 on b48bb912): a blank escaped by a backslash (`prefix\ #PC-MINI3`) is word text, so
                 # the `#` after it continues the word and opens no comment
                 break
-            elif not yaml and line[i - 1:i] != "<" and not _shell_arithmetic_open("".join(bare)) \
-                    and (m := _SHELL_HEREDOC_OPENER.match(line, i)):
+            elif not yaml and line[i - 1:i] != "<" and (m := _SHELL_HEREDOC_OPENER.match(line, i)) \
+                    and not arithmetic.open(bare):
                 # a here-string (<<<) opens nothing: its third `<` fails the match here and the guard above at the next `<`; an
                 # arithmetic shift ($((1 << 2))) is inside an open `((` and opens nothing either.
                 # r20 (adversary A5 on b2c1413f): the WORD is any shell word -- digits (<<123), empty quotes (<<''), mixed quoting
@@ -4094,7 +4144,7 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         # r13 (A8 class fix): a new text suffix fails here until the census reads it or names why not. A file git itself stores as
         # binary (`git ls-files --eol` index attribute i/-text: images, archives, fonts, clips) holds no source text and needs no entry.
         done = subprocess.run(["git", "-C", str(ROOT), "ls-files", "--eol", "-z", "--", "platform", "src", "tools", "tests", ".github"],
-                              capture_output=True, timeout=120)
+                              capture_output=True, timeout=120, env=_git_env())
         self.assertEqual(0, done.returncode, done.stderr.decode("utf-8", "replace")[:300])
         records = [r for r in done.stdout.decode("utf-8").split("\0") if r]
         self.assertTrue(records, "git ls-files listed nothing")
@@ -5488,6 +5538,63 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         for literal in malformed:
             with self.subTest(malformed=literal):
                 self.assertIsNone(_cpp_int_literal_value(literal))
+
+    def test_red_r22_fix2_the_shell_reader_reads_each_character_of_a_line_once(self):
+        # r22 fix iteration 2 (adversary A1 on 9d150fbc, introduced/major): the arithmetic check re-read the whole line prefix at
+        # every character, so a 1 MiB shell line took ~5.5e11 character visits. Scaling-ratio pin, no clock: the characters read by
+        # any arithmetic reading (the one-shot reader, counted by length, plus the incremental reader's own count) at n, 2n and 4n
+        # grow by at most 2.2x per doubling, for each input class: plain text, a line of `<<` shifts inside an open `((`, and
+        # nested groups. Differential: the incremental reader equals _shell_arithmetic_open on every prefix of generated lines.
+        classes = {"plain": lambda n: "LABEL=" + "a" * n + "\n", "shifts in arithmetic": lambda n: "x=$((1" + " << 2" * (n // 5) + "))\n",
+                   "groups": lambda n: "y=$((" + "(1)+" * (n // 4) + "1))\n"}
+        for label, build in classes.items():
+            reads = []
+            for n in (2000, 4000, 8000):
+                count = [0]
+                real = _shell_arithmetic_open
+
+                def counted(bare, _real=real, _count=count):
+                    _count[0] += len(bare)
+                    return _real(bare)
+
+                before = getattr(_ShellArithmeticReader, "reads", 0) if "_ShellArithmeticReader" in globals() else 0
+                with mock.patch.object(sys.modules[__name__], "_shell_arithmetic_open", counted):
+                    _hash_code_lines(build(n), Path("tools/x.sh"))
+                after = getattr(_ShellArithmeticReader, "reads", 0) if "_ShellArithmeticReader" in globals() else 0
+                reads.append(count[0] + after - before)
+            with self.subTest(input_class=label, reads=reads):
+                self.assertLessEqual(reads[1], 2.2 * max(reads[0], 1))
+                self.assertLessEqual(reads[2], 2.2 * max(reads[1], 1))
+        rng = random.Random(2026120710)
+        for k in range(200):
+            line = "".join(rng.choice("((())a <") for _ in range(rng.randrange(0, 40)))
+            reader = _ShellArithmeticReader()
+            for j in range(len(line) + 1):
+                with self.subTest(line=line, prefix=j):
+                    self.assertEqual(_shell_arithmetic_open(line[:j]), reader.open(list(line[:j])))
+
+    def test_red_r22_fix2_a_read_only_git_call_inherits_no_trace_destination(self):
+        # r22 fix iteration 2 (adversary A4 on 9d150fbc, introduced/major): the coverage test's `git ls-files` inherited GIT_TRACE,
+        # so git appended to the named file. Every git call of this file runs with _git_env(): no GIT_TRACE* variable. Rows: each
+        # trace variable git reads; control: an unrelated variable is kept.
+        names = ["GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE_PACKET", "GIT_TRACE_PERFORMANCE",
+                 "GIT_TRACE_SETUP", "git_trace", "Git_Trace2_Event"]
+        with mock.patch.dict(os.environ, {**{n: "C:/fixture/audit.txt" for n in names}, "MLV_UNRELATED": "1"}):
+            env = _git_env()
+        self.assertEqual([], [k for k in env if k.upper().startswith("GIT_TRACE")])
+        self.assertEqual("1", env.get("MLV_UNRELATED"))
+        with tempfile.TemporaryDirectory(prefix="hubvm-gittrace-") as tmp:
+            audit = Path(tmp) / "audit.txt"
+            audit.write_text("before\n", encoding="ascii")
+            with mock.patch.dict(os.environ, {"GIT_TRACE": str(audit), "GIT_TRACE2_EVENT": str(audit)}):
+                HubHostListCopyCensusTests("test_every_tracked_text_suffix_under_the_census_roots_is_read_or_excluded_with_a_reason").run(unittest.TestResult())
+            self.assertEqual("before\n", audit.read_text(encoding="ascii"), "a read-only git call wrote to the trace file")
+        src = Path(__file__).read_text(encoding="utf-8")
+        calls = re.findall(r"subprocess\.run\(\[\"git\".*?\)\s*$", src, re.MULTILINE | re.DOTALL)
+        self.assertTrue(calls)
+        bare = [ln for ln in src.splitlines() if re.search(r"subprocess\.run\(\[\"git\"", ln) and "env=_git_env()" not in ln
+                and "_git_env()" not in src[src.index(ln):src.index(ln) + len(ln) + 200]]
+        self.assertEqual([], bare, "a git call runs with the caller's environment")
 
     def test_red_r22_fix1_the_exit_code_pin_holds_the_declared_type(self):
         # r22 fix iteration 1 (adversary A2 on 236ccd11, introduced/major): the pin read the literal by value but not the type it
@@ -8124,7 +8231,8 @@ class LintDifferentialPinTests(unittest.TestCase):
     def test_previous_pr_head_is_an_ancestor_of_head(self):
         """A rebase or a history rewrite that drops PREVIOUS_PR_HEAD must fail here, not silently leave a baseline nobody can reach."""
         _require_previous_head_lint()  # skips (or fails in hosted CI) exactly like the differential does
-        done = subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", PREVIOUS_PR_HEAD, "HEAD"], capture_output=True, timeout=60)
+        done = subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", PREVIOUS_PR_HEAD, "HEAD"], capture_output=True, timeout=60,
+                              env=_git_env())
         self.assertEqual(0, done.returncode, f"PREVIOUS_PR_HEAD {PREVIOUS_PR_HEAD[:8]} is not an ancestor of HEAD; move it to the head this round started from")
 
     def test_the_previous_head_ceiling_is_empty_or_every_entry_has_a_reason(self):
