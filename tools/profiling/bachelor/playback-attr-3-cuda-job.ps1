@@ -3044,6 +3044,19 @@ if ($cpuTimeUnknown -or -not ($avgTime -le $cpuThresholdPercent)) {
     Write-Output "RESULT=VENUE_NOT_QUIESCENT CPU_TIME=$cpuTimeField CPU_UTILITY=$avgUtility ARTIFACTS=$Pub"
     exit 12
 }
+# BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
+# BACHELOR-QUIET-PRELOAD-UNKNOWN-1: the pre-load sample above has passed the gate. The PRESENTMON_UNAVAILABLE terminals below (spawn failure, wait failure, display
+# report, which DISPLAY_ASLEEP shares) carry it as this record -- the same keys and values the evidence manifest publishes on the pass path (test_attr_cuda_cpu_quiescence
+# pins them equal) -- so the batch classes such a leg by its sample, never QUIET_PRELOAD_UNKNOWN. Defined only here: a summary written before the gate never has it.
+$cpuQuiescenceRecord = [ordered]@{
+    utilitySamples=$cpuUtilitySamples; utilityMeanPercent=$avgUtility
+    timeSamples=$cpuTimeSamples; timeMeanPercent=$avgTime; timeUnknown=$cpuTimeUnknown
+    thresholdPercent=$cpuThresholdPercent
+    pass=(-not $cpuTimeUnknown -and $avgTime -le $cpuThresholdPercent)
+    topCpuProcesses=$topCpuProcesses
+}
+Write-JobTrace "step quiescence-record timeMean=$avgTime"
+# BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<
 
 $legOut = Join-Path $Work 'out\diagnostic'
 New-Item -ItemType Directory -Path $legOut -Force | Out-Null
@@ -3282,6 +3295,9 @@ if ($null -ne $presentMonSpawnError) {
         presentMonOrphanSweep=$presentMonOrphanSweep
         # UM-PRESENTMON-ORPHAN-SWEEP-1 <<<
         chains=@()
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
+        cpuQuiescence=$cpuQuiescenceRecord
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<
         display=$displayBlock
         sourceCommit=$SourceCommit; clipId=$ClipId; artifactRoot=$Pub
     }
@@ -3750,6 +3766,9 @@ if ($null -ne $presentMonWaitError) {
         presentMonStatus='unavailable'
         chains=@()
         presentMonCaptureStartUtc=$presentMonCaptureStartUtc.ToString('o')
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
+        cpuQuiescence=$cpuQuiescenceRecord
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<
         display=$displayBlock
         # PRESENTMON-HARNESS-ROBUSTNESS-1: the smoke run's own frame rows are already parsed and
         # published (above, before PresentMon was ever waited on) by the time a wait failure can
@@ -4130,6 +4149,9 @@ if ($displayReport.status -ne 'OK' -and -not $displayAsleepOverridden) {
     # the override record (with its typed refusal, when the measured session left no evidence) rides on the terminal too: a field added, result and exit code unchanged
     $displayFailure['displayAsleepOverride'] = $displayAsleepOverride
     # ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
+    $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<
     Save-Json $displayFailure (Join-Path $Pub 'summary.json')
     Write-Output "RESULT=$($displayReport.status) REASON=`"$(ConvertTo-AttrCudaResultLineSafeText $displayReport.reason)`" FRAME_ROWS=$($rows.Count) GPU_FRAMES=$gpuFramesTotal $(Get-AttrCudaDisplayResultTail $displayBlock) ARTIFACTS=$Pub"
     $displayExitCode = if ($displayReport.status -eq 'DISPLAY_ASLEEP') { 24 } else { 23 }
