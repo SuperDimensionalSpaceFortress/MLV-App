@@ -99,6 +99,12 @@ def mutate(text: str, old: str, new: str) -> str:
     return text.replace(old, new, 1)
 
 
+def ps_function(text: str, name: str) -> str:
+    """One top-level function of the job's text, from `function <name>` up to the next top-level function."""
+    start = text.index(f"\nfunction {name}(") + 1
+    return text[start:text.index("\nfunction ", start)] + "\n"
+
+
 # --------------------------------------------------------------------------------------------------------------------- module functions
 @requires_windows_pwsh
 class ModuleFunctionTests(unittest.TestCase):
@@ -2882,6 +2888,125 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
         self.assertEqual(self.terminated_names(self.calls(d)), [SEED_SESSION], out)
         self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "swept", b: "vanished_before_action"})
         self.assertIn(b, self.own(sweep)["foreignLost"])
+
+    # --- r1 adversary pass 3 on 85745046 (adversary-85745046.json), fixed in r2: one row per finding, fed its input
+    def test_p3_a1_an_escaped_duplicate_owner_pid_is_never_accepted(self) -> None:
+        # A1: "owner\u0050id" decodes to a second ownerPid that the raw-text key count never saw; ConvertFrom-Json kept the substituted, absent pid 31337
+        raw = (f'{{"schema":"{OWNER_SCHEMA}","sessionName":"{SEED_SESSION}","jobId":"{SEED_SESSION[9:]}","ownerPid":{LIVE_PID},"owner\\u0050id":{DEAD_PID},'
+               f'"ownerCreatedUtc":"{OWNER_CREATED}","writtenUtc":"2026-12-07T00:00:00.1234567Z"}}')
+        _code, sweep, d, out = self.bachelor("p3a1", own_record_ps(SEED_SESSION, raw=raw), hooks=owner_hook(pid=LIVE_PID, kind="alive", counter="liveReads"))
+        self.assert_untouched(sweep, d, out)
+        self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "owner_record_unreadable"})
+
+    def test_p3_a1_an_escaped_duplicate_marker_key_is_unresolved(self) -> None:
+        # A1 sibling: "child\u0050id":null and "ph\u0061se" replaced the launched marker's childPid and phase, which dropped the owner veto
+        late = marker_ps(raw=f'{{"jobId":"late","phase":"launched","childPid":{DEAD_PID},"child\\u0050id":null,"ph\\u0061se":"admission-wait"}}', file_name="late.started.json")
+        _code, sweep, d, out = self.bachelor("p3a1-marker", own_record_ps(SEED_SESSION) + late)
+        self.assert_untouched(sweep, d, out)
+        self.assertEqual(self.own(sweep)["skippedReason"], "agent_markers_unresolved")
+
+    def test_p3_a1_an_escaped_backslash_before_a_u_in_a_marker_path_is_no_escape(self) -> None:
+        # the agent's markers carry Windows paths: C:\\users is an escaped backslash, not a \u escape, so the marker still resolves (and still vetoes its child)
+        late = marker_ps(raw=f'{{"jobId":"late","phase":"launched","childPid":{DEAD_PID},"outFile":"C:\\\\users\\\\x.txt"}}', file_name="late.started.json")
+        _code, sweep, d, out = self.bachelor("p3a1-path", own_record_ps(SEED_SESSION) + late)
+        self.assert_untouched(sweep, d, out)
+        self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "agent_marker_names_owner"})
+
+    def test_p3_a2_timestamps_nested_in_another_object_are_never_accepted(self) -> None:
+        # A2: the two instants sat in a nested object; the text regexes found them and the live owner's other instant read as a reused pid
+        raw = (f'{{"schema":"{OWNER_SCHEMA}","sessionName":"{SEED_SESSION}","jobId":"{SEED_SESSION[9:]}","ownerPid":{LIVE_PID},'
+               f'"extra":{{"ownerCreatedUtc":"{OWNER_CREATED}","writtenUtc":"2026-12-07T00:00:00.1234567Z"}}}}')
+        live = (f"    if ($ClassName -eq 'Win32_Process' -and $want -eq {LIVE_PID}) {{ [pscustomobject]@{{ ProcessId = {LIVE_PID}; Name = 'pwsh.exe'; ParentProcessId = 1; "
+                f"CreationDate = [DateTimeOffset]::Parse('{SELF_CREATED}') }}; return }}\n")
+        _code, sweep, d, out = self.bachelor("p3a2", own_record_ps(SEED_SESSION, raw=raw), hooks=live)
+        self.assert_untouched(sweep, d, out)
+        self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "owner_record_unreadable"})
+
+    def test_p3_a2_a_record_with_an_extra_or_reordered_field_is_never_accepted(self) -> None:
+        extra = (f'{{"schema":"{OWNER_SCHEMA}","sessionName":"{SEED_SESSION}","jobId":"{SEED_SESSION[9:]}","ownerPid":{DEAD_PID},'
+                 f'"ownerCreatedUtc":"{OWNER_CREATED}","writtenUtc":"2026-12-07T00:00:00.1234567Z","ownerPid2":1}}')
+        spaced = (f'{{"schema": "{OWNER_SCHEMA}", "sessionName": "{SEED_SESSION}", "jobId": "{SEED_SESSION[9:]}", "ownerPid": {DEAD_PID}, '
+                  f'"ownerCreatedUtc": "{OWNER_CREATED}", "writtenUtc": "2026-12-07T00:00:00.1234567Z"}}')
+        for name, raw in (("extra", extra), ("spaced", spaced)):
+            _code, sweep, d, out = self.bachelor("p3a2-" + name, own_record_ps(SEED_SESSION, raw=raw))
+            self.assert_untouched(sweep, d, out)
+            self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "owner_record_unreadable"}, name)
+
+    def test_p3_a3_a_marker_with_no_known_phase_and_no_child_is_unresolved(self) -> None:
+        # A3: a null, missing, non-string, unknown or differently cased phase with no childPid used to read as a resolved pre-launch marker
+        for name, raw in (("null", '{"jobId":"late","phase":null,"childPid":null}'), ("missing", '{"jobId":"late"}'), ("bool", '{"jobId":"late","phase":true,"childPid":null}'),
+                          ("unknown", '{"jobId":"late","phase":"unknown","childPid":null}'), ("upper", '{"jobId":"late","phase":"LAUNCHED","childPid":null}')):
+            _code, sweep, d, out = self.bachelor("p3a3-" + name, own_record_ps(SEED_SESSION) + marker_ps(raw=raw, file_name="late.started.json"))
+            self.assert_untouched(sweep, d, out)
+            self.assertEqual(self.own(sweep)["skippedReason"], "agent_markers_unresolved", name)
+
+    def test_p3_a3_the_agents_pre_launch_markers_still_resolve(self) -> None:
+        # the agent's own admission-wait and launching markers (childPid null) are resolved: the phase still runs and sweeps the dead job's session
+        for phase in ("admission-wait", "launching"):
+            raw = f'{{"schema":"mlvapp.agent.started.v1","jobId":"late","phase":"{phase}","status":"{phase}","childPid":null}}'
+            _code, sweep, d, out = self.bachelor("p3a3-ok-" + phase, own_record_ps(SEED_SESSION) + marker_ps(raw=raw, file_name="late.started.json"))
+            self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "swept"}, phase + out)
+
+    def test_p3_a4_a_backward_wall_clock_step_never_extends_the_time_budget(self) -> None:
+        # A4: budget 5 s; the first owner read takes 6 s of real time, then the wall clock steps back 5.9 s. The wall clock still reads after the phase start but says well under
+        # 5 s have passed; only a monotonic clock sees the 6 s
+        clock = ("function global:Get-Date { $r = Microsoft.PowerShell.Utility\\Get-Date @args; "
+                 "if ($args.Count -eq 0 -and $null -ne $global:mlvClockBack) { $r = $r - $global:mlvClockBack }; $r }\n"
+                 "$presentMonOwnPhaseBudgetSeconds = 5\n")
+        hook = (f"    if ($ClassName -eq 'Win32_Process' -and $want -eq {DEAD_PID}) {{ $global:ownerReads = 1 + [int]$global:ownerReads; "
+                "if ($global:ownerReads -eq 1) { [System.Threading.Thread]::Sleep(6000); $global:mlvClockBack = [TimeSpan]::FromMilliseconds(5900) }; return }\n")
+        _code, sweep, d, out = self.bachelor("p3a4", clock + own_record_ps(SEED_SESSION), hooks=hook)
+        self.assert_untouched(sweep, d, out)
+        self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "deferred_time_budget"})
+
+    def test_p3_a4_timing_sweep_the_budget_over_monotonic_elapsed_and_wall_steps(self) -> None:
+        # TIMING-BOUND-SWEEP: the budget check alone, on a fake monotonic clock (an object with Elapsed) and a fake wall clock (Get-Date shifted by a step), no real sleeps.
+        # Budgets 0, 1, 2, 15, 29, 30 s x monotonic elapsed 0..40 s in 0.25 s steps x wall steps 0, 0.5 s, 5 s, 20 s, 1 h back and 1 h forward: time is left iff elapsed < budget
+        fns = ps_function(TEMPLATE, "Get-PresentMonOwnPhaseElapsedSecond") + ps_function(TEMPLATE, "Test-PresentMonOwnPhaseBudgetLeft")
+        script = self.stmp / "budget-sweep.ps1"
+        script.write_text(fns + (
+            "function global:Get-Date { $r = Microsoft.PowerShell.Utility\\Get-Date @args; if ($args.Count -eq 0 -and $null -ne $global:mlvClockBack) { $r = $r - $global:mlvClockBack }; $r }\n"
+            "$bad = @(); $n = 0\n"
+            "foreach ($budget in @(0, 1, 2, 15, 29, 30)) { foreach ($step in 0..160) { $elapsed = $step * 0.25\n"
+            "  foreach ($backSec in @(0, 0.5, 5, 20, 3600, -3600)) {\n"
+            "    $global:mlvClockBack = [TimeSpan]::FromSeconds($backSec)\n"
+            "    $got = Test-PresentMonOwnPhaseBudgetLeft ([pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds($elapsed) }) $budget\n"
+            "    $n++\n"
+            "    if ($got -ne ($elapsed -lt $budget)) { $bad += \"budget=$budget elapsed=$elapsed back=$backSec got=$got\" } } } }\n"
+            "foreach ($c in @($null, [pscustomobject]@{ Elapsed = $null }, [pscustomobject]@{ Elapsed = 'x' }, [pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds(-1) })) {\n"
+            "  $n++; if (Test-PresentMonOwnPhaseBudgetLeft $c 30) { $bad += 'an unreadable or negative clock read as time left' } }\n"
+            "Write-Output \"POINTS=$n\"\nWrite-Output \"BADCOUNT=$($bad.Count)\"\nWrite-Output ('BAD=' + (@($bad | Select-Object -First 5) -join ' | '))\n"), encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)])
+        out = proc.stdout + proc.stderr
+        self.assertIn("POINTS=5800", out)
+        self.assertIn("BADCOUNT=0", out)
+
+    def test_p3_a5_a_failed_service_census_is_no_lost_service(self) -> None:
+        # A5: the post-check census threw and read as an empty census, which fabricated PRESENTMON_SWEEP_FOREIGN_SESSION_LOST for the still-alive service 195968
+        for which, fail_at in (("after", 2), ("before", 1)):
+            census = ("$global:mlvInnerGetProcess = ${function:Get-Process}\n"
+                      "function Get-Process { [CmdletBinding()] param([string[]]$Name, [int[]]$Id) "
+                      "if ($Name -contains 'PresentMonService') { $global:mlvIntelCensus = 1 + [int]$global:mlvIntelCensus; "
+                      f"if ($global:mlvIntelCensus -eq {fail_at}) {{ throw [System.InvalidOperationException]::new('process census unavailable') }} }}; "
+                      "& $global:mlvInnerGetProcess @PSBoundParameters }\n")
+            _code, sweep, d, out = self.bachelor("p3a5-" + which, own_record_ps(SEED_SESSION) + census)
+            own = self.own(sweep)
+            self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "swept"}, which + out)
+            self.assertNotIn(FOREIGN_LOST_TOKEN, own["tokens"], which)
+            self.assertEqual(own["intelCensusError"], which + "_census_failed", which)
+            self.assertEqual(own["foreignLost"], [], which)
+
+    def test_p3_a5_a_service_that_really_disappears_is_still_recorded(self) -> None:
+        # the census works both times and the service is gone afterwards: the loss is real and still carries the token
+        census = ("$global:mlvInnerGetProcess = ${function:Get-Process}\n"
+                  "function Get-Process { [CmdletBinding()] param([string[]]$Name, [int[]]$Id) "
+                  "if ($Name -contains 'PresentMonService') { $global:mlvIntelCensus = 1 + [int]$global:mlvIntelCensus; if ($global:mlvIntelCensus -ge 2) { return } }; "
+                  "& $global:mlvInnerGetProcess @PSBoundParameters }\n")
+        _code, sweep, d, out = self.bachelor("p3a5-gone", own_record_ps(SEED_SESSION) + census)
+        own = self.own(sweep)
+        self.assertEqual((own["intelServicePidsBefore"], own["intelServicePidsAfter"]), ([195968], []), out)
+        self.assertIsNone(own["intelCensusError"])
+        self.assertIn(FOREIGN_LOST_TOKEN, own["tokens"])
 
     # --- mutations: each turns a green row red
     def test_mutation_without_the_liveness_check_a_live_owner_is_swept(self) -> None:
