@@ -2315,7 +2315,7 @@ function Get-AttrCudaPresentMonOrphanSessionName {
     UM-PRESENTMON-ORPHAN-SWEEP-1 (Ultra-Magnus, 2026-10-03): an orphaned default-named session made every OTHER-named PresentMon session lose all of its events, and a killed
     capture leaves its own MLVAttr3-* session behind. Only those two shapes are ever candidates -- a name that merely starts with either (PresentMon_other, PresentMonitor2) or
     contains it (MyMLVAttr3-x) belongs to somebody else and is never listed here. A listing line is `<name> <type> <status>`, so the name must be followed by whitespace; the
-    header, the rule line and the footer never match. Each name is returned once, as the listing spells it (names are case-insensitive to PresentMon and logman). Pure text in,
+    header, the rule line and the footer never match. BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1 (r1 adversary A5): the name must be followed by exactly the two remaining columns (type, status), so a session named 'MLVAttr3-job-1 Extended' is never read as its prefix 'MLVAttr3-job-1'. Each name is returned once, as the listing spells it (names are case-insensitive to PresentMon and logman). Pure text in,
     names out: it never runs logman.
     #>
     [CmdletBinding()]
@@ -2326,7 +2326,7 @@ function Get-AttrCudaPresentMonOrphanSessionName {
     $seen = @{}
     $names = @()
     foreach ($line in ($ListingText -split "\r?\n")) {
-        $match = [regex]::Match($line, '^\s*(PresentMon|MLVAttr3-[A-Za-z0-9_-]+)\s+\S', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        $match = [regex]::Match($line, '^\s*(PresentMon|MLVAttr3-[A-Za-z0-9_-]+)\s+\S+\s+\S+\s*$', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
         if (-not $match.Success) { continue }
         $name = $match.Groups[1].Value
         if ($seen.ContainsKey($name.ToLowerInvariant())) { continue }
@@ -2452,7 +2452,11 @@ function Write-AttrCudaPresentMonOwnerRecord {
         [AllowNull()][AllowEmptyString()][string]$SessionName = '',
         [AllowNull()][AllowEmptyString()][string]$JobId = '',
         [AllowNull()][object]$OwnerPid = $null,
-        [AllowNull()][AllowEmptyString()][string]$OwnerCreatedUtc = ''
+        [AllowNull()][AllowEmptyString()][string]$OwnerCreatedUtc = '',
+        # r1 adversary A1: an UNBOUND record (ownerCreatedUtc null) for a job that cannot read its own creation instant. No sweep accepts it, and it supersedes a stale
+        # record a former incarnation of the same job id left at the path (two jobs in one second, or the repeated DST hour), so that record can never authorize a sweep
+        # of THIS job's live session
+        [switch]$Unbound
     )
 
     $result = [ordered]@{ written = $false; error = $null }
@@ -2466,9 +2470,16 @@ function Write-AttrCudaPresentMonOwnerRecord {
             $result['error'] = 'owner_pid_refused'
             return [pscustomobject]$result
         }
-        if ($OwnerCreatedUtc -cnotmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z\z') {
-            $result['error'] = 'owner_created_refused'
-            return [pscustomobject]$result
+        $ownerCreatedValue = $null
+        if (-not $Unbound) {
+            # r1 adversary A11: the text must also be a real instant (2026-13-45 matches the shape and no reader accepts it)
+            $instantOk = $false
+            if ($OwnerCreatedUtc -cmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z\z') { try { $null = [DateTimeOffset]$OwnerCreatedUtc; $instantOk = $true } catch { $instantOk = $false } }
+            if (-not $instantOk) {
+                $result['error'] = 'owner_created_refused'
+                return [pscustomobject]$result
+            }
+            $ownerCreatedValue = $OwnerCreatedUtc
         }
         if ([string]::IsNullOrEmpty($TrustedRoot) -or [string]::IsNullOrEmpty($Path)) {
             $result['error'] = 'path_not_under_root'
@@ -2488,16 +2499,24 @@ function Write-AttrCudaPresentMonOwnerRecord {
             sessionName     = $SessionName
             jobId           = $JobId
             ownerPid        = [int]$ownerPidText
-            ownerCreatedUtc = $OwnerCreatedUtc
+            ownerCreatedUtc = $ownerCreatedValue
             writtenUtc      = (Get-Date).ToUniversalTime().ToString('o')
         } | ConvertTo-Json -Compress
         $tmp = $full + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
         try {
-            [void](Publish-AttrCudaText -Path $tmp -Value $text)
-            [void](Publish-AttrCudaFileMove -Source $tmp -Destination $full)
+            [void](Publish-AttrCudaText -Path $tmp -Value $text -ErrorAction Stop)
+            [void](Publish-AttrCudaFileMove -Source $tmp -Destination $full -ErrorAction Stop)
         } catch {
             $message = [string]$_.Exception.Message
             $result['error'] = if ($message -like 'ATTRCUDA_SLOT_*') { 'slot_refused' } else { 'write_failed' }
+            return [pscustomobject]$result
+        }
+        # r1 adversary A3: a move that failed without throwing must not read as written: the record is read back and must hold exactly this text (a record that is
+        # absent or another writer's reads as not written; an absent record is never swept, the fail-closed outcome)
+        $readBack = $null
+        try { $readBack = Get-Content -LiteralPath $full -Raw -ErrorAction Stop } catch { $readBack = $null }
+        if ($null -eq $readBack -or -not [string]::Equals(([string]$readBack).TrimEnd(), $text, [StringComparison]::Ordinal)) {
+            $result['error'] = 'write_unverified'
             return [pscustomobject]$result
         }
         $result['written'] = $true
