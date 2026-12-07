@@ -389,7 +389,8 @@ class JobTemplateGateWiringTests(unittest.TestCase):
         gate_exit = self.template.index("    exit 12\n}\n", gate) + len("    exit 12\n}\n")
         before = self.template[:gate_exit]
         self.assertGreater(before.count("Save-Json"), 5, "the span holds the job's early summaries")
-        for token in ("cpuQuiescence", "BACHELOR-QUIET-PRELOAD-UNKNOWN-1"):
+        # (a comment there names "the cpuQuiescence block in the evidence manifest"; only a field, an index assignment or the record itself would put it in a summary)
+        for token in ("cpuQuiescence=", "cpuQuiescence =", "['cpuQuiescence']", "cpuQuiescenceRecord", "BACHELOR-QUIET-PRELOAD-UNKNOWN-1"):
             self.assertNotIn(token, before)
 
     def test_result_lines_on_both_paths_carry_cpu_time_and_cpu_utility_fields(self) -> None:

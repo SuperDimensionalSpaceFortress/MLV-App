@@ -785,7 +785,8 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
                 definition = text[opens[0]:text.index("# " + self.PRELOAD_RECORD_CLOSE, opens[0])]
                 self.assertIn("$cpuQuiescenceRecord = [ordered]@{", definition)
                 self.assertIn('Write-JobTrace "step quiescence-record timeMean=$avgTime"', definition)
-                self.assertEqual(text[:gate_exit].count("cpuQuiescence"), 0, f"{name}: no summary written before the gate names cpuQuiescence")
+                for token in ("cpuQuiescence=", "cpuQuiescence =", "['cpuQuiescence']", "cpuQuiescenceRecord"):
+                    self.assertNotIn(token, text[:gate_exit], f"{name}: no summary written before the gate carries a pre-load record")
                 self.assertEqual(text.count("cpuQuiescence=$cpuQuiescenceRecord"), 2, f"{name}: the spawn and wait-failure literals")
                 self.assertEqual(text.count("$displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord"), 1, f"{name}: the display-report terminal")
 

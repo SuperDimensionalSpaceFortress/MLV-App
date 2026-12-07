@@ -1116,7 +1116,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         """The real Get-VenueLegPreLoadMean over a receipt laid out as Invoke-VenueLeg writes it (<root>\\<card>\\<leg>\\<venue>\\<id>.json, evidence beside the root)."""
         rid = uuid.uuid4().hex
         receipt = self.case / "rd" / "receipts" / "CARD-1" / "leg" / "bachelor" / f"{rid}.json"
-        receipt.parent.mkdir(parents=True)
+        receipt.parent.mkdir(parents=True, exist_ok=True)
         receipt.write_text("{}", encoding="utf-8")
         ev = self.case / "rd" / "evidence" / rid
         ev.mkdir(parents=True)
