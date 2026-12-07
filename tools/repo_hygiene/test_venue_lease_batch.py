@@ -1286,8 +1286,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                  "binds-upper-hex": (captured, bind(sha(captured).upper()), "true", "12.5|True"),
                  "receipt-not-published-bytes": (captured, bind(sha(captured)), "wrong", "<null>|False"),
                  "receipt-sha-empty": (captured, bind(sha(captured)), "empty", "12.5|False"),
-                 "receipt-duplicate-member": (captured, '{"evidence":{"summaryJsonSha256":"' + sha(captured) + '","summaryJsonSha256":"' + sha(captured) + '"}}', "true", "12.5|False"),
-                 "receipt-not-object": (captured, "[" + bind(sha(captured)) + "]", "true", "12.5|False")}
+                 # (pass 3 A1 on 8c2d9440: a receipt that cannot be verified, even one whose bytes are the published ones, leaves no mean)
+                 "receipt-duplicate-member": (captured, '{"evidence":{"summaryJsonSha256":"' + sha(captured) + '","summaryJsonSha256":"' + sha(captured) + '"}}', "true", "<null>|False"),
+                 "receipt-not-object": (captured, "[" + bind(sha(captured)) + "]", "true", "<null>|False")}
         lines = []
         for name, (body, receipt_body, mode, _want) in cases.items():
             receipt = self._sample_receipt(f"bind-{name}", body)
@@ -1369,10 +1370,46 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 name = f"t{i}d{j}"
                 lines += [f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec {t} -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds({d}))",
                           self.SAMPLE_OUT.format(name=name, outcome="INVALID")]
-                want[name] = "12.5|" + str(min(t, d) >= 1.0)
+                # (pass 3 A1 on 8c2d9440: with a published sha to verify against, no read time means no verified receipt, so no mean either)
+                want[name] = "12.5|True" if min(t, d) >= 1.0 else "<null>|False"
         got = self._run_module(lines)
         self.assertEqual(got, want)
         self.assertEqual(len(want), 63)
+
+    def test_r6_r2_pass3_a1_a2_an_unverifiable_receipt_leaves_no_mean(self) -> None:
+        # adversary A1 on 8c2d9440, its input: a FAIL leg (genuine receipt, published sha correct) whose summary timeMeanPercent was lowered 42.0 -> 5.0 after
+        # publication, with the receipt held open FileShare.None during the bounded read. The read failed, the helper said "not countable, not tampered", and the
+        # unbound 5.0 was kept: FAIL bypassed the count gate and the leg read QUIET_PRELOAD_OK. With a published receipt sha to check against, a mean is now kept
+        # ONLY when the receipt was read and verified (its bytes are the published ones and it binds these summary bytes, or binds no summary at all).
+        # A2 on 8c2d9440: the 1 s floor is applied before EACH read, not only on entry; a budget that leaves no read time keeps no mean either.
+        high = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 42.0}})
+        lowered = high.replace("42.0", "5.0")
+        locked, lrsha = self._bound_leg("lock-lowered", lowered, "MEASUREMENT_CAPTURED", bind_summary=high)
+        locked_ok, lorsha = self._bound_leg("lock-genuine", high, "MEASUREMENT_CAPTURED")
+        free, frsha = self._bound_leg("free-genuine", high, "MEASUREMENT_CAPTURED")
+        lines = []
+        for name, receipt, rsha in (("a1-locked-lowered", locked, lrsha), ("a1-locked-genuine", locked_ok, lorsha)):
+            lines += [f"$h = [IO.File]::Open('{psq(receipt)}', 'Open', 'Read', 'None')",
+                      f"try {{ $s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec 2.0 -CallDeadlineUtc ([DateTime]::UtcNow.AddMinutes(5)) }} finally {{ $h.Dispose() }}",
+                      self.SAMPLE_OUT.format(name=name, outcome="FAIL")]
+        lines += [f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(free)}' -ExpectReceiptSha256 '{frsha}' -ReadTimeoutSec 0.5 -CallDeadlineUtc ([DateTime]::UtcNow.AddMinutes(5))",
+                  self.SAMPLE_OUT.format(name="a2-no-read-time", outcome="FAIL"),
+                  f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(free)}' -ExpectReceiptSha256 '' -ReadTimeoutSec 20.0 -CallDeadlineUtc ([DateTime]::UtcNow.AddMinutes(5))",
+                  self.SAMPLE_OUT.format(name="no-published-sha", outcome="INVALID"),
+                  f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(free)}' -ExpectReceiptSha256 '{frsha}' -ReadTimeoutSec 20.0 -CallDeadlineUtc ([DateTime]::UtcNow.AddMinutes(5))",
+                  self.SAMPLE_OUT.format(name="verified", outcome="INVALID")]
+        got = self._run_module(lines)
+        # (no published sha: nothing to verify against, the mean stays as it always was, and the host-load read refuses such a leg anyway)
+        self.assertEqual(got, {"a1-locked-lowered": "<null>|True", "a1-locked-genuine": "<null>|True", "a2-no-read-time": "<null>|True",
+                               "no-published-sha": "42|False", "verified": "42|True"})
+        # A2: every bounded read in the binding helper is preceded by the per-read floor
+        module = MODULE.read_text(encoding="utf-8")
+        start = module.index("function Test-VenueLegSummaryBoundByReceipt")
+        body = module[start:module.index("\nfunction ", start + 10)]
+        reads = [m.start() for m in re.finditer(r"Read-VenueFileBytesBounded", body)]
+        self.assertEqual(len(reads), 2)
+        for pos in reads:
+            self.assertIn("& $readFloor", body[max(0, pos - 400):pos], "the 1 s floor is checked right before each read")
 
     def test_r6_the_mean_reader_is_the_sample_readers_mean(self) -> None:
         # Get-VenueLegPreLoadMean keeps its contract for every other caller: it is the one sample read's mean, never a second reader that can drift from it
