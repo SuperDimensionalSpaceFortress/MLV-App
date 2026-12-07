@@ -56,36 +56,28 @@ bool ReceiptLoader::loadFromFile(const QString &receiptPath,
     QXmlStreamReader Rxml;
     Rxml.setDevice(&receiptBuffer);
 
-    bool foundReceipt = false;
-    int versionReceipt = 0;
-
-    /* Scan for the <receipt> root element — same logic as
-     * MainWindow::on_actionImportReceipt_triggered() */
-    while( !Rxml.atEnd() )
+    /* The first <receipt> element — the same document walk as MainWindow::on_actionImportReceipt_triggered().
+     * The walk reads the whole document, so an XML error after </receipt> fails the load too (ReceiptXmlWalk.h). */
+    const ReceiptXmlWalk::ReceiptDocument document = ReceiptXmlWalk::walkReceiptDocument( &Rxml, [&]()
     {
-        Rxml.readNext();
-        if( Rxml.isStartElement() && Rxml.name() == QString("receipt") )
-        {
-            if( Rxml.attributes().size() != 0 )
-                versionReceipt = Rxml.attributes().at(0).value().toInt();
-            parseXmlElements( &Rxml, receipt, versionReceipt );
-            foundReceipt = true;
-            break;
-        }
-    }
+        int versionReceipt = 0;
+        if( Rxml.attributes().size() != 0 )
+            versionReceipt = Rxml.attributes().at(0).value().toInt();
+        parseXmlElements( &Rxml, receipt, versionReceipt );
+    } );
 
-    if( Rxml.hasError() )
+    if( document.error )
     {
         if( errorMsg )
             *errorMsg = QStringLiteral("XML parse error in %1: %2")
-                            .arg(receiptPath, Rxml.errorString());
+                            .arg(receiptPath, document.errorString);
         file.close();
         return false;
     }
 
     file.close();
 
-    if( !foundReceipt )
+    if( !document.found )
     {
         if( errorMsg )
             *errorMsg = QStringLiteral("No <receipt> element found in: %1").arg(receiptPath);

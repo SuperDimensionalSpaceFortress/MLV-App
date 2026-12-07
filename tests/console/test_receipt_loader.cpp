@@ -12,6 +12,7 @@
 #include <QTextStream>
 #include <QTemporaryDir>
 #include <QString>
+#include <QRegularExpression>
 #include <QXmlStreamReader>
 #include <QXmlStreamWriter>
 
@@ -817,19 +818,29 @@ static QString full_receipt_summary(ReceiptSettings & r)
 }
 #undef RECEIPT_FIELD
 
-// Re-serialise a document token for token, dropping whitespace-only text: indent=false is the compact form, indent=true
-// the indented one.
+// Re-serialise a document token for token, dropping whitespace-only text between elements: indent=false is the compact
+// form, indent=true the indented one. r4 (sol r3 hardening): whitespace that is an element's whole text (such as
+// <lutName> </lutName>) is a value and is kept in both forms.
 static QByteArray reformatReceipt(const QByteArray & text, bool indent)
 {
     QByteArray out;
     QXmlStreamReader reader(text);
     QXmlStreamWriter writer(&out);
     writer.setAutoFormatting(indent);
+    bool afterStart = false;
+    QString pendingWhitespace;
     while (!reader.atEnd())
     {
         reader.readNext();
         if (reader.hasError()) break;
-        if (reader.isCharacters() && reader.isWhitespace()) continue;
+        if (reader.isCharacters() && reader.isWhitespace())
+        {
+            if (afterStart) pendingWhitespace += reader.text().toString();
+            continue;
+        }
+        if (reader.isEndElement() && afterStart && !pendingWhitespace.isEmpty()) writer.writeCharacters(pendingWhitespace);
+        pendingWhitespace.clear();
+        afterStart = reader.isStartElement();
         writer.writeCurrentToken(reader);
     }
     return out;
@@ -857,12 +868,30 @@ static bool compactLoadsAsIndented(const QByteArray & text)
 {
     const QString compact = receiptLoadOutcome(reformatReceipt(text, false));
     const QString indented = receiptLoadOutcome(reformatReceipt(text, true));
+    // r4 (sol r3 hardening): a fixture that could not be written proves nothing, even when both arms agree.
+    if (!compact.startsWith(QStringLiteral("loaded=")) || !indented.startsWith(QStringLiteral("loaded=")))
+    {
+        printf("    no load: compact %s / indented %s\n", qPrintable(compact.left(40)), qPrintable(indented.left(40)));
+        return false;
+    }
     if (compact != indented)
     {
         printf("    compact : %s\n    indented: %s\n", qPrintable(compact), qPrintable(indented));
         return false;
     }
     return true;
+}
+
+// r4 (sol r3 hardening): the oracle keeps a whitespace-only value, so both arms compare the value the file carries.
+TEST(ReceiptLoader, TheLayoutOracleKeepsAWhitespaceValue)
+{
+    const QByteArray text = QByteArrayLiteral("<receipt><lutName> </lutName><cutIn>2</cutIn></receipt>");
+    for (bool indent : { false, true })
+        ASSERT_TRUE(reformatReceipt(text, indent).contains(QByteArrayLiteral("<lutName> </lutName>")));
+    ASSERT_TRUE(compactLoadsAsIndented(text));
+    ReceiptSettings receipt;
+    ASSERT_TRUE(loadReceiptText(reformatReceipt(text, true), &receipt));
+    ASSERT_EQ(std::string(" "), receipt.lutName().toStdString());
 }
 
 TEST(ReceiptLoader, ACompactReceiptReadsEveryAdjacentElement)
@@ -1011,39 +1040,69 @@ static QString loopBodyAt(const QString & source, int whileAt)
     return QString();
 }
 
-static int checkWalksUseTheAdvanceRule(const QString & source, const QString & reader)
+// r4 (fable RECEIPT-WALK-STATIC-GUARD-SPELLINGS-1, sol r3 hardening): a walk is any uncommented `while` line, however
+// spaced, whose condition tests `!<reader>isEndElement()` for any reader name. Its body opens with
+// `<advance>.step( <reader> );`, closes with the same advance's uncommented `afterPass`, ends its handler chain with a
+// catch-all `else if( <reader>isStartElement() )` (so every start element a pass stands on is consumed) and has no
+// `continue;`.
+// Returns the number of walks, or -1 at the first walk that breaks the rule.
+static int checkWalksUseTheAdvanceRule(const QString & source)
 {
-    const QString header = QStringLiteral("isEndElement()");
+    static const QRegularExpression walkLine(
+        QStringLiteral("^\\s*while\\s*\\(.*!\\s*(\\w+)\\s*(->|\\.)\\s*isEndElement\\s*\\(\\s*\\)"));
+    static const QRegularExpression stepLine(QStringLiteral("^(\\w+)\\.step\\( (\\S+) \\);$"));
     int walks = 0;
-    for (int at = source.indexOf(header); at >= 0; at = source.indexOf(header, at + 1))
+    int lineStart = 0;
+    while (lineStart < source.size())
     {
-        const int lineStart = source.lastIndexOf(QLatin1Char('\n'), at) + 1;
-        const QString line = source.mid(lineStart, source.indexOf(QLatin1Char('\n'), at) - lineStart);
-        if (!line.trimmed().startsWith(QStringLiteral("while(")) || !line.contains(QStringLiteral("!") + reader))
-            continue;
-        const QString body = loopBodyAt(source, lineStart);
-        const QStringList lines = body.split(QLatin1Char('\n'));
-        if (lines.size() < 3) return -1;
-        // The first statement of the body and the last one.
-        if (!lines[1].trimmed().endsWith(QStringLiteral(".step( ") + (reader.endsWith(QStringLiteral("->"))
-                ? reader.left(reader.size() - 2) : QStringLiteral("&") + reader.left(reader.size() - 1))
-                + QStringLiteral(" );")))
+        int lineEnd = source.indexOf(QLatin1Char('\n'), lineStart);
+        if (lineEnd < 0) lineEnd = source.size();
+        const QString line = source.mid(lineStart, lineEnd - lineStart);
+        const QRegularExpressionMatch walk = walkLine.match(line);
+        if (walk.hasMatch())
         {
-            printf("    walk at %d opens with: %s\n", lineStart, qPrintable(lines[1]));
-            return -1;
+            const QString arg = walk.captured(2) == QStringLiteral("->") ? walk.captured(1)
+                                                                         : QStringLiteral("&") + walk.captured(1);
+            const QString body = loopBodyAt(source, lineStart);
+            QStringList lines;
+            for (const QString & bodyLine : body.split(QLatin1Char('\n')))
+                if (!bodyLine.trimmed().isEmpty()) lines << bodyLine.trimmed();
+            if (lines.size() < 4) return -1;
+            const QRegularExpressionMatch step = stepLine.match(lines[1]);
+            if (!step.hasMatch() || step.captured(2) != arg)
+            {
+                printf("    walk at %d opens with: %s\n", lineStart, qPrintable(lines[1]));
+                return -1;
+            }
+            const QString advance = step.captured(1);
+            if (lines[lines.size() - 2] != advance + QStringLiteral(".afterPass( ") + arg + QStringLiteral(" );"))
+            {
+                printf("    walk at %d closes with: %s\n", lineStart, qPrintable(lines[lines.size() - 2]));
+                return -1;
+            }
+            if (!body.contains(QStringLiteral("else if( ") + walk.captured(1) + walk.captured(2)
+                               + QStringLiteral("isStartElement() )")))
+            {
+                printf("    walk at %d has no catch-all for a start element\n", lineStart);
+                return -1;
+            }
+            if (body.contains(QStringLiteral("continue;")))
+            {
+                printf("    walk at %d has a continue\n", lineStart);
+                return -1;
+            }
+            ++walks;
         }
-        if (!lines[lines.size() - 2].trimmed().contains(QStringLiteral(".afterPass( ")))
-        {
-            printf("    walk at %d closes with: %s\n", lineStart, qPrintable(lines[lines.size() - 2]));
-            return -1;
-        }
-        ++walks;
+        lineStart = lineEnd + 1;
     }
     return walks;
 }
 
-// A walk shaped like MainWindow::openSession (clip loop, element walk per clip, the clip loop's end-element branch),
-// driven by the shared Advance, with a pass bound so a walk that stands still fails instead of hanging.
+// r4 (fable SESSION-CLIP-LOOP-EXECUTED-SEAM-1): MainWindow::openSession's clip loop is ReceiptXmlWalk::walkSessionClips,
+// executed here as the product runs it; the per-clip element walk is shaped like readXmlElementsFromFile (the shared
+// Advance, a handler ending in readNext(), the skipUnknown catch-all) and leaves the reader on the clip's end, as the
+// product's does; its catch-all is the GUI reader's (an element with a child element stops the walk with the typed XML
+// error). A pass bound makes a walk that stands still fail instead of hanging.
 struct SessionWalkResult
 {
     QStringList clips;
@@ -1056,47 +1115,85 @@ static SessionWalkResult walkSessionText(const QByteArray & text)
     SessionWalkResult out;
     QXmlStreamReader Rxml(text);
     int passes = 0;
-    while (!Rxml.atEnd())
+    while (!Rxml.atEnd() && out.bounded)
     {
         Rxml.readNext();
         if (!(Rxml.isStartElement() && Rxml.name() == QStringLiteral("mlv_files"))) continue;
-        ReceiptXmlWalk::Advance clipAdvance;
-        while (!Rxml.atEnd() && !Rxml.isEndElement())
+        ReceiptXmlWalk::walkSessionClips(&Rxml, [&]()
         {
-            if (++passes > 1000) { out.bounded = false; return out; }
-            clipAdvance.step(&Rxml);
-            if (Rxml.isStartElement() && Rxml.name() == QStringLiteral("clip"))
+            out.clips << Rxml.attributes().value(QStringLiteral("f")).toString();
+            int exposure = -1;
+            ReceiptXmlWalk::Advance advance;
+            while (!Rxml.atEnd() && !Rxml.isEndElement())
             {
-                out.clips << Rxml.attributes().value(QStringLiteral("f")).toString();
-                int exposure = -1;
-                ReceiptXmlWalk::Advance advance;
-                while (!Rxml.atEnd() && !Rxml.isEndElement())
+                if (++passes > 1000) { out.bounded = false; Rxml.raiseError(QStringLiteral("pass bound")); break; }
+                advance.step(&Rxml);
+                if (Rxml.isStartElement() && Rxml.name() == QStringLiteral("exposure"))
                 {
-                    if (++passes > 1000) { out.bounded = false; return out; }
-                    advance.step(&Rxml);
-                    if (Rxml.isStartElement() && Rxml.name() == QStringLiteral("exposure"))
-                    {
-                        exposure = Rxml.readElementText().toInt();
-                        Rxml.readNext();
-                    }
-                    else if (Rxml.isStartElement())
-                    {
-                        Rxml.readElementText();
-                        Rxml.readNext();
-                    }
-                    advance.afterPass(&Rxml);
+                    exposure = Rxml.readElementText().toInt();
+                    Rxml.readNext();
                 }
-                out.exposures << exposure;
-                Rxml.readNext();
+                else if (Rxml.isStartElement())
+                {
+                    Rxml.readElementText();
+                    Rxml.readNext();
+                }
+                advance.afterPass(&Rxml);
             }
-            else if (Rxml.isEndElement())
-            {
-                Rxml.readNext();
-            }
-            clipAdvance.afterPass(&Rxml);
-        }
+            out.exposures << exposure;
+        });
+        if (++passes > 1000) out.bounded = false;
     }
     return out;
+}
+
+// r4 (sol r3 B3/B4): the one receipt document walk the batch loader, the GUI default receipt and GUI Import Receipt
+// share, executed: an XML error anywhere in the document (inside the receipt, truncated, or after </receipt>) is
+// reported, so a caller applies nothing; a clean document reports found and no error, and a document with no receipt
+// reports not found.
+static ReceiptXmlWalk::ReceiptDocument walkReceiptText(const QByteArray & text, int * parsed)
+{
+    QXmlStreamReader Rxml(text);
+    *parsed = 0;
+    return ReceiptXmlWalk::walkReceiptDocument(&Rxml, [&]()
+    {
+        ++*parsed;
+        ReceiptXmlWalk::Advance advance;
+        while (!Rxml.atEnd() && !Rxml.isEndElement())
+        {
+            advance.step(&Rxml);
+            if (Rxml.isStartElement()) advance.skipUnknown(&Rxml);
+            advance.afterPass(&Rxml);
+        }
+    });
+}
+
+TEST(ReceiptLoader, TheReceiptDocumentWalkReportsEveryParseError)
+{
+    const QByteArray broken[] = {
+        QByteArrayLiteral("<receipt><exposure>34</exposure><contrast>12"),   // the sol r3 B3 literal
+        QByteArrayLiteral("<receipt><cutIn>2</cutIn></receipt><extra/>"),     // the sol r3 B4 literals
+        QByteArrayLiteral("<receipt><cutIn>2</cutIn></receipt><extra"),
+        QByteArrayLiteral("<receipt><cutIn>2</cutOut></receipt>"),
+    };
+    for (const QByteArray & text : broken)
+    {
+        int parsed = 0;
+        const ReceiptXmlWalk::ReceiptDocument document = walkReceiptText(text, &parsed);
+        ASSERT_TRUE(document.error);
+        ASSERT_TRUE(!document.errorString.isEmpty());
+        ASSERT_EQ(1, parsed);
+    }
+    int parsed = 0;
+    const ReceiptXmlWalk::ReceiptDocument clean = walkReceiptText(
+        QByteArrayLiteral("<?xml version=\"1.0\"?><receipt version=\"4\"><cutIn>2</cutIn></receipt>\n<!-- c -->\n"), &parsed);
+    ASSERT_TRUE(clean.found);
+    ASSERT_FALSE(clean.error);
+    ASSERT_EQ(1, parsed);
+    const ReceiptXmlWalk::ReceiptDocument none = walkReceiptText(QByteArrayLiteral("<session/>"), &parsed);
+    ASSERT_FALSE(none.found);
+    ASSERT_FALSE(none.error);
+    ASSERT_EQ(0, parsed);
 }
 
 TEST(ReceiptLoader, AdvanceDrivesASessionShapedWalk)
@@ -1106,7 +1203,7 @@ TEST(ReceiptLoader, AdvanceDrivesASessionShapedWalk)
                           "<clip f=\"b\"><exposure>2</exposure></clip></mlv_files>"),
         QByteArrayLiteral("<mlv_files><clip f=\"a\"><contrast>5</contrast><exposure>1</exposure></clip>"
                           "<clip f=\"b\"><exposure>2</exposure><contrast>5</contrast></clip></mlv_files>"),
-        // A start element the clip loop has no handler for is advanced past, never stood on (no hang).
+        // A start element the clip loop has no handler for is skipped whole, never stood on (no hang).
         QByteArrayLiteral("<mlv_files><clip f=\"a\"><exposure>1</exposure></clip><foo/>"
                           "<clip f=\"b\"><exposure>2</exposure></clip></mlv_files>"),
         QByteArrayLiteral("<mlv_files><clip f=\"a\"><exposure>1</exposure></clip><foo>9</foo>"
@@ -1137,10 +1234,20 @@ TEST(ReceiptLoader, ASessionSkipsAnUnknownSubtreeInEveryLayout)
                           "<clip f=\"b\"><exposure>2</exposure></clip></mlv_files>"),
         QByteArrayLiteral("<mlv_files><clip f=\"a\"><exposure>1</exposure></clip><foo><bar>3</bar><baz><q/></baz></foo>"
                           "<clip f=\"b\"><exposure>2</exposure></clip></mlv_files>"),
-        // An unknown subtree inside a clip, before and after its fields.
-        QByteArrayLiteral("<mlv_files><clip f=\"a\"><foo><bar/></foo><exposure>1</exposure></clip>"
-                          "<clip f=\"b\"><exposure>2</exposure><foo><bar/></foo></clip></mlv_files>"),
+        QByteArrayLiteral("<mlv_files><clip f=\"a\"><exposure>1</exposure></clip><foo k=\"v\">t<bar/>u</foo><foo/>"
+                          "<clip f=\"b\"><exposure>2</exposure></clip></mlv_files>"),
     };
+    // An unknown subtree inside a clip is the receipt reader's typed XML error, the same in both layouts.
+    {
+        const QByteArray inClip = QByteArrayLiteral("<mlv_files><clip f=\"a\"><foo><bar/></foo><exposure>1</exposure>"
+                                                    "</clip><clip f=\"b\"><exposure>2</exposure></clip></mlv_files>");
+        const SessionWalkResult compact = walkSessionText(reformatReceipt(inClip, false));
+        const SessionWalkResult indented = walkSessionText(reformatReceipt(inClip, true));
+        ASSERT_TRUE(compact.bounded);
+        ASSERT_TRUE(indented.bounded);
+        ASSERT_TRUE(compact.clips == indented.clips);
+        ASSERT_TRUE(compact.exposures == indented.exposures);
+    }
     for (const QByteArray & session : sessions)
     {
         for (bool indent : { false, true })
@@ -1166,24 +1273,27 @@ TEST(ReceiptLoader, ASessionSkipsAnUnknownSubtreeInEveryLayout)
     }
 }
 
-// r4 (sol r3 B1, receipt half): the receipt walk's catch-all skips an unknown element whole, children included, and reads
-// the field after it, in both layouts.
-TEST(ReceiptLoader, AnUnknownReceiptSubtreeIsSkippedWhole)
+// r4 (sol r3 B1, receipt half): an unknown receipt element with a child element is a typed refusal, never a silent
+// partial success: the load fails with the XML parse error in both layouts (base's contract, which the opt-out rows
+// above rely on); an unknown element with text only is still read past.
+TEST(ReceiptLoader, AnUnknownReceiptSubtreeIsATypedErrorInEveryLayout)
 {
     const QByteArray nested = QByteArrayLiteral("<receipt><foo><bar/></foo><cutIn>2</cutIn></receipt>");
-    ReceiptSettings first;
-    ASSERT_TRUE(loadReceiptText(nested, &first));
-    ASSERT_EQ(2u, first.cutIn());
-    ASSERT_TRUE(compactLoadsAsIndented(nested));
-
     const QByteArray deep = QByteArrayLiteral(
         "<receipt version=\"4\"><cutIn>2</cutIn><foo a=\"1\"><bar>x<baz/></bar>tail<cutOut>5</cutOut></foo>"
         "<cutOut>9</cutOut></receipt>");
-    ReceiptSettings second;
-    ASSERT_TRUE(loadReceiptText(deep, &second));
-    ASSERT_EQ(2u, second.cutIn());
-    ASSERT_EQ(9u, second.cutOut());
-    ASSERT_TRUE(compactLoadsAsIndented(deep));
+    for (const QByteArray & text : { nested, deep })
+    {
+        for (bool indent : { false, true })
+        {
+            ReceiptSettings receipt;
+            ASSERT_TRUE(loadReceiptTextStoppedByError(reformatReceipt(text, indent), &receipt));
+        }
+        ASSERT_TRUE(compactLoadsAsIndented(text));
+    }
+    ReceiptSettings leaf;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral("<receipt><foo a=\"1\">x</foo><foo/><cutIn>2</cutIn></receipt>"), &leaf));
+    ASSERT_EQ(2u, leaf.cutIn());
 }
 
 // r4 (sol r3 B2): Qt gives the start elements an internal entity expands one character offset; the advance keys on token
@@ -1219,15 +1329,16 @@ TEST(ReceiptLoader, AnXmlErrorAfterTheReceiptFailsTheLoad)
 }
 
 // FIX-ROUND-CLASS-SWEEP-1 item 4 (r4): generated receipts against an exact oracle. Each document is a random run of
-// known fields, unknown subtrees (depth 1 to 3, with text, attributes and empty elements), comments and whitespace, with
-// one stretch of it optionally moved into an internal entity; the oracle is the last value written for each field.
+// known fields, unknown leaf elements (self-closing, empty, or with text and an attribute), comments and whitespace,
+// with one stretch of it optionally moved into an internal entity; the oracle is the last value written for each field.
+// (An unknown element with a child element is the typed error, pinned by AnUnknownReceiptSubtreeIsATypedErrorInEveryLayout.)
 static unsigned int receiptPropertyNext(unsigned int & state)
 {
     state = state * 1103515245u + 12345u;
     return (state >> 16) & 0x7fffu;
 }
 
-static QByteArray receiptPropertyUnknown(unsigned int & state, int depth)
+static QByteArray receiptPropertyUnknown(unsigned int & state, int)
 {
     const QByteArray name = QByteArrayLiteral("u") + QByteArray::number(receiptPropertyNext(state) % 4);
     QByteArray out = "<" + name + (receiptPropertyNext(state) % 2 ? QByteArrayLiteral(" k='v'") : QByteArray());
@@ -1235,16 +1346,6 @@ static QByteArray receiptPropertyUnknown(unsigned int & state, int depth)
     if (shape == 0) return out + "/>";
     out += ">";
     if (shape == 1) out += "t" + QByteArray::number(receiptPropertyNext(state) % 9);
-    if (depth < 3)
-    {
-        const unsigned int children = receiptPropertyNext(state) % 3;
-        for (unsigned int i = 0; i < children; ++i)
-        {
-            out += receiptPropertyUnknown(state, depth + 1);
-            // A known field name nested in an unknown element is not a field of the receipt.
-            if (receiptPropertyNext(state) % 3 == 0) out += "<cutOut>77</cutOut>";
-        }
-    }
     return out + "</" + name + ">";
 }
 
@@ -1357,18 +1458,57 @@ TEST(ReceiptLoader, EveryElementWalkUsesTheOneAdvanceRule)
     QFile loader(repo_file_path(QStringLiteral("src/batch/ReceiptLoader.cpp")));
     ASSERT_TRUE(loader.open(QIODevice::ReadOnly | QIODevice::Text));
     const QString batch = QString::fromUtf8(loader.readAll());
-    ASSERT_EQ(1, checkWalksUseTheAdvanceRule(batch, QStringLiteral("Rxml->")));
+    ASSERT_EQ(1, checkWalksUseTheAdvanceRule(batch));
     ASSERT_EQ(1, countOf(batch, QStringLiteral("ReceiptXmlWalk::Advance advance;")));
 
     QFile gui(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
     ASSERT_TRUE(gui.open(QIODevice::ReadOnly | QIODevice::Text));
     const QString window = QString::fromUtf8(gui.readAll());
-    // readXmlElementsFromFile, then openSession's clip loop and its missing-file skip loop.
-    ASSERT_EQ(1, checkWalksUseTheAdvanceRule(window, QStringLiteral("Rxml->")));
-    ASSERT_EQ(2, checkWalksUseTheAdvanceRule(window, QStringLiteral("Rxml.")));
+    // readXmlElementsFromFile is MainWindow's one walk (r4): openSession's clip loop is the shared walkSessionClips,
+    // and a missing clip's settings are skipped whole with skipCurrentElement.
+    ASSERT_EQ(1, checkWalksUseTheAdvanceRule(window));
     ASSERT_EQ(1, countOf(window, QStringLiteral("ReceiptXmlWalk::Advance advance;")));
-    ASSERT_EQ(1, countOf(window, QStringLiteral("ReceiptXmlWalk::Advance clipAdvance;")));
-    ASSERT_EQ(1, countOf(window, QStringLiteral("ReceiptXmlWalk::Advance skipAdvance;")));
+    ASSERT_EQ(0, countOf(window, QStringLiteral("ReceiptXmlWalk::Advance clipAdvance;")));
+    ASSERT_EQ(0, countOf(window, QStringLiteral("ReceiptXmlWalk::Advance skipAdvance;")));
+    const QString session = functionBody(window, QStringLiteral("void MainWindow::openSession(QString fileNameSession)"));
+    ASSERT_EQ(1, countOf(session, QStringLiteral("ReceiptXmlWalk::walkSessionClips( &Rxml, [&]()")));
+    ASSERT_EQ(1, countOf(session, QStringLiteral("Rxml.skipCurrentElement();")));
+    ASSERT_EQ(-1, session.indexOf(QStringLiteral("readElementText(")));
+
+    QFile header(repo_file_path(QStringLiteral("src/batch/ReceiptXmlWalk.h")));
+    ASSERT_TRUE(header.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString helper = QString::fromUtf8(header.readAll());
+    ASSERT_EQ(1, checkWalksUseTheAdvanceRule(helper)); // walkSessionClips
+    // The rule keys on token state only (sol r3 B2).
+    ASSERT_EQ(-1, helper.indexOf(QStringLiteral("m_stepOffset")));
+
+    // The guard itself, against in-memory mutations of a good walk (fable DC-01, sol r3 hardening).
+    const QString good = QStringLiteral(
+        "    while( !Rxml->atEnd() && !Rxml->isEndElement() )\n    {\n        advance.step( Rxml );\n"
+        "        if( Rxml->isStartElement() && Rxml->name() == QString( \"a\" ) )\n        {\n"
+        "            Rxml->readElementText();\n            Rxml->readNext();\n        }\n"
+        "        else if( Rxml->isStartElement() ) advance.skipUnknown( Rxml );\n"
+        "        advance.afterPass( Rxml );\n    }\n");
+    ASSERT_EQ(1, checkWalksUseTheAdvanceRule(good));
+    QString commented = good;
+    commented.replace(QStringLiteral("        advance.afterPass( Rxml );"), QStringLiteral("        // advance.afterPass( Rxml );"));
+    ASSERT_EQ(-1, checkWalksUseTheAdvanceRule(commented));
+    QString spaced = good;
+    spaced.replace(QStringLiteral("while( !Rxml->atEnd() && !Rxml->isEndElement() )"),
+                   QStringLiteral("while ( !Rxml->atEnd() && ! Rxml->isEndElement() )"));
+    spaced.replace(QStringLiteral("advance.step( Rxml );"), QStringLiteral("Rxml->readNext();"));
+    ASSERT_EQ(-1, checkWalksUseTheAdvanceRule(spaced));
+    QString otherReader = good;
+    otherReader.replace(QStringLiteral("Rxml"), QStringLiteral("xml"));
+    ASSERT_EQ(1, checkWalksUseTheAdvanceRule(otherReader));
+    otherReader.replace(QStringLiteral("advance.step( xml );"), QStringLiteral("xml->readNext();"));
+    ASSERT_EQ(-1, checkWalksUseTheAdvanceRule(otherReader));
+    QString withContinue = good;
+    withContinue.replace(QStringLiteral("            Rxml->readNext();\n"), QStringLiteral("            Rxml->readNext();\n            continue;\n"));
+    ASSERT_EQ(-1, checkWalksUseTheAdvanceRule(withContinue));
+    QString noCatchAll = good;
+    noCatchAll.replace(QStringLiteral("        else if( Rxml->isStartElement() ) advance.skipUnknown( Rxml );\n"), QString());
+    ASSERT_EQ(-1, checkWalksUseTheAdvanceRule(noCatchAll));
 
     // The two element readers share the walk skeleton (the handler chains may differ: the GUI has handlers the batch
     // reader lacks, such as lookAssistBaselineChromaSmooth).

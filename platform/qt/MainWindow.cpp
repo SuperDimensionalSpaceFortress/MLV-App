@@ -16604,7 +16604,6 @@ int MainWindow::askToSaveCurrentSession()
 //Open a session file
 void MainWindow::openSession(QString fileNameSession)
 {
-    bool abort = false;
     bool skipAll = false;
     QXmlStreamReader Rxml;
     QFile file(fileNameSession);
@@ -16641,15 +16640,13 @@ void MainWindow::openSession(QString fileNameSession)
                 versionMasxml = Rxml.attributes().at(0).value().toInt();
             }
             //qDebug() << "StartElem";
-            //One advance rule: a compact session (no whitespace between clips) reads as an indented one (ReceiptXmlWalk.h)
-            ReceiptXmlWalk::Advance clipAdvance;
-            while( !Rxml.atEnd() && !Rxml.isEndElement() && !abort )
-            {
-                clipAdvance.step( &Rxml );
-                if( Rxml.isStartElement() && Rxml.name() == QString( "clip" ) )
+            //One clip loop: a compact session (no whitespace between clips) reads as an indented one, and an unknown
+            //element is skipped whole (ReceiptXmlWalk.h)
+            ReceiptXmlWalk::walkSessionClips( &Rxml, [&]()
                 {
                     //qDebug() << "Clip!" << Rxml.attributes().at(0).name() << Rxml.attributes().at(0).value();
-                    QString fileName = Rxml.attributes().at(0).value().toString();
+                    //A clip with no attribute names no file (fable SESSION-CLIP-NO-ATTRIBUTE-BOUNDS-1)
+                    QString fileName = Rxml.attributes().size() > 0 ? Rxml.attributes().at(0).value().toString() : QString();
                     //If file is not there, search at alternative relative path for file
                     if( !QFile( fileName ).exists() )
                     {
@@ -16738,28 +16735,10 @@ void MainWindow::openSession(QString fileNameSession)
                     }
                     else
                     {
-                        //If file does not exist we just parse uninteresting data in the right way
-                        ReceiptXmlWalk::Advance skipAdvance;
-                        while( !Rxml.atEnd() && !Rxml.isEndElement() )
-                        {
-                            skipAdvance.step( &Rxml );
-                            if( Rxml.isStartElement() ) //future features
-                            {
-                                Rxml.readElementText();
-                                Rxml.readNext();
-                            }
-                            skipAdvance.afterPass( &Rxml );
-                        }
+                        //If file does not exist we skip the clip's settings whole, children included
+                        Rxml.skipCurrentElement();
                     }
-                    Rxml.readNext();
-                }
-                else if( Rxml.isEndElement() )
-                {
-                    //qDebug() << "EndElement! (clip)";
-                    Rxml.readNext();
-                }
-                clipAdvance.afterPass( &Rxml );
-            }
+                } );
         }
     }
 
@@ -16844,29 +16823,30 @@ void MainWindow::resetReceiptWithDefault( ReceiptSettings *receipt )
         return;
     }
 
-    //Version of settings (values may be interpreted differently)
-    int versionReceipt = 0;
-
     //Parse one read of the file (the opt-out scan re-reads these bytes, ReceiptXmlWalk.h)
     QByteArray receiptBytes = file.readAll();
     QBuffer receiptBuffer( &receiptBytes );
     receiptBuffer.open( QIODevice::ReadOnly );
     Rxml.setDevice(&receiptBuffer);
-    while( !Rxml.atEnd() )
-    {
-        Rxml.readNext();
-        if( Rxml.isStartElement() && Rxml.name() == QString( "receipt" ) )
+    //Parse into a copy: a default receipt with an XML error anywhere changes nothing (sol r3 B3)
+    ReceiptSettings loaded = *receipt;
+    const ReceiptXmlWalk::ReceiptDocument document = ReceiptXmlWalk::walkReceiptDocument( &Rxml, [&]()
         {
-            //Read version string, if there is one
-            if( Rxml.attributes().size() != 0 )
-            {
-                //qDebug() << "masxmlVersion" << Rxml.attributes().at(0).value().toInt();
-                versionReceipt = Rxml.attributes().at(0).value().toInt();
-            }
-            readXmlElementsFromFile( &Rxml, receipt, versionReceipt );
-        }
-    }
+            //Version of settings (values may be interpreted differently)
+            int versionReceipt = 0;
+            if( Rxml.attributes().size() != 0 ) versionReceipt = Rxml.attributes().at(0).value().toInt();
+            readXmlElementsFromFile( &Rxml, &loaded, versionReceipt );
+        } );
     file.close();
+    if( document.error )
+    {
+        ui->actionUseDefaultReceipt->setChecked( false ); //Unusable file, as when it is missing; say so once
+        QMessageBox::warning( this, tr( "Default Receipt" ),
+                              tr( "The default receipt was not applied and is now off. Failed to parse file! %1" )
+                              .arg( document.errorString ) );
+        return;
+    }
+    *receipt = loaded;
 
     //Never change RAW Black and White Level, reset CutIn/Out
     receipt->setRawWhite( -1 );
@@ -16901,29 +16881,28 @@ void MainWindow::on_actionImportReceipt_triggered()
         return;
     }
 
-    //Version of settings (values may be interpreted differently)
-    int versionReceipt = 0;
-
     //Parse one read of the file (the opt-out scan re-reads these bytes, ReceiptXmlWalk.h)
     QByteArray receiptBytes = file.readAll();
     QBuffer receiptBuffer( &receiptBytes );
     receiptBuffer.open( QIODevice::ReadOnly );
     Rxml.setDevice(&receiptBuffer);
-    while( !Rxml.atEnd() )
-    {
-        Rxml.readNext();
-        if( Rxml.isStartElement() && Rxml.name() == QString( "receipt" ) )
+    //Parse into a copy: a receipt with an XML error anywhere never reaches the clipboard, the copy mask or paste (sol r3 B3)
+    ReceiptSettings imported = *m_pReceiptClipboard;
+    const ReceiptXmlWalk::ReceiptDocument document = ReceiptXmlWalk::walkReceiptDocument( &Rxml, [&]()
         {
-            //Read version string, if there is one
-            if( Rxml.attributes().size() != 0 )
-            {
-                //qDebug() << "masxmlVersion" << Rxml.attributes().at(0).value().toInt();
-                versionReceipt = Rxml.attributes().at(0).value().toInt();
-            }
-            readXmlElementsFromFile( &Rxml, m_pReceiptClipboard, versionReceipt );
-        }
-    }
+            //Version of settings (values may be interpreted differently)
+            int versionReceipt = 0;
+            if( Rxml.attributes().size() != 0 ) versionReceipt = Rxml.attributes().at(0).value().toInt();
+            readXmlElementsFromFile( &Rxml, &imported, versionReceipt );
+        } );
     file.close();
+    if( document.error )
+    {
+        QMessageBox::critical( this, tr( "Import Receipt" ), tr( "Error: Failed to parse file! %1" )
+                               .arg( document.errorString ) );
+        return;
+    }
+    *m_pReceiptClipboard = imported;
 
     m_pCopyMask->exec();
     ui->actionPasteReceipt->setEnabled( true );

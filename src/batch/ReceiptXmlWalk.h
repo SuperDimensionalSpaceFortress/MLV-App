@@ -2,10 +2,11 @@
 #define RECEIPTXMLWALK_H
 
 /* Shared pieces of the receipt and session element walks (ReceiptLoader::parseXmlElements,
- * MainWindow::readXmlElementsFromFile and the two MainWindow::openSession clip loops).
+ * MainWindow::readXmlElementsFromFile and MainWindow::openSession's clip loop).
  *
  * Advance is the walks' one advance rule: a receipt or session written with no whitespace between
- * elements reads exactly as the same document indented (RECEIPT-XML-ADJACENT-ELEMENTS-1).
+ * elements reads exactly as the same document indented (RECEIPT-XML-ADJACENT-ELEMENTS-1). walkSessionClips is
+ * openSession's clip loop and walkReceiptDocument the receipt callers' document walk (r4).
  *
  * OptOutWatch settles the Look Assist flag after the walk. Each lookAssistEnabled the walk reads sets
  * the flag with base's value (toInt of its text). A namespaced extension such as <x:lookAssistEnabled>
@@ -31,28 +32,89 @@ inline bool lookAssistEnabledBaseValue( const QString &text )
     return (bool)text.toInt();
 }
 
-/* One advance rule for every receipt/session element walk (RECEIPT-XML-ADJACENT-ELEMENTS-1). Each handler reads
- * the element's text, then calls readNext(); in compact XML that lands on the next sibling's start element, so the
- * top of the next pass must not advance again. A start element is unread only when the pass moved the reader onto
- * it: a start element no handler took (a walk without a catch-all, such as openSession's clip loop) is advanced
- * past exactly as before, so the walk never stands still. */
+/* One advance rule for every receipt/session element walk (RECEIPT-XML-ADJACENT-ELEMENTS-1). Every walk's handler
+ * chain ends with a catch-all for any start element, so every start element a pass stands on is consumed: a handler
+ * reads it and calls readNext(); the clip loop skips an element it does not name whole, children included
+ * (skipUnknown; r4, fable r3 B1 = sol r3 B1); a receipt walk's catch-all reads the element's text and stops on a child
+ * element with the typed XML error, in every layout, as base did. After the pass the reader stands either where the
+ * step left it (any token but a start element: no handler ran)
+ * or on the token after the consumed element; when that token is a start element (compact XML), it is the next
+ * sibling, unread, and the next step does not advance again. The rule keys on token state only, never on
+ * characterOffset(): Qt gives every start element an internal entity expands the same offset (r4, sol r3 B2). */
 class Advance
 {
 public:
-    void step( QXmlStreamReader *reader )      // top of every pass, replacing the bare readNext()
+    void step( QXmlStreamReader *reader )        // top of every pass, replacing the bare readNext()
     {
         if( !m_onUnreadStart ) reader->readNext();
         m_onUnreadStart = false;
-        m_stepOffset = reader->characterOffset();
     }
-    void afterPass( QXmlStreamReader *reader ) // bottom of every pass, after the whole handler chain
+    void skipUnknown( QXmlStreamReader *reader ) // the last branch of every handler chain
     {
-        m_onUnreadStart = reader->isStartElement() && reader->characterOffset() != m_stepOffset;
+        reader->skipCurrentElement();
+        reader->readNext();
+    }
+    void afterPass( QXmlStreamReader *reader )   // bottom of every pass, after the whole handler chain
+    {
+        m_onUnreadStart = reader->isStartElement();
     }
 private:
     bool m_onUnreadStart = false;
-    qint64 m_stepOffset = -1;
 };
+
+/* openSession's clip loop, one copy, executed by the console tests (r4, fable SESSION-CLIP-LOOP-EXECUTED-SEAM-1).
+ * Called with the reader on <mlv_files>. openClip() runs with the reader on a <clip> start element and leaves it on
+ * that clip's end element; any other element is skipped whole, so every clip after it loads in both layouts. */
+template <typename OpenClip>
+void walkSessionClips( QXmlStreamReader *reader, OpenClip openClip )
+{
+    Advance clipAdvance;
+    while( !reader->atEnd() && !reader->isEndElement() )
+    {
+        clipAdvance.step( reader );
+        if( reader->isStartElement() && reader->name() == QString( "clip" ) )
+        {
+            openClip();
+            reader->readNext();
+        }
+        else if( reader->isEndElement() )
+        {
+            reader->readNext();
+        }
+        else if( reader->isStartElement() ) clipAdvance.skipUnknown( reader );
+        clipAdvance.afterPass( reader );
+    }
+}
+
+/* The outcome of walkReceiptDocument. */
+struct ReceiptDocument
+{
+    bool found = false;  // a <receipt> element was walked
+    bool error = false;  // the reader met an XML error anywhere in the document, after </receipt> too
+    QString errorString;
+};
+
+/* The receipt document walk of the batch loader, the GUI default receipt and GUI Import Receipt (r4, sol r3 B3/B4).
+ * parseReceipt() runs once, with the reader on the first <receipt> start element; the walk then reads the rest of the
+ * document, so an XML error after </receipt> (extra content, a truncated tag) is reported as well. A caller applies
+ * nothing it parsed when error is set. */
+template <typename ParseReceipt>
+ReceiptDocument walkReceiptDocument( QXmlStreamReader *reader, ParseReceipt parseReceipt )
+{
+    ReceiptDocument document;
+    while( !reader->atEnd() )
+    {
+        reader->readNext();
+        if( !document.found && reader->isStartElement() && reader->name() == QString( "receipt" ) )
+        {
+            parseReceipt();
+            document.found = true;
+        }
+    }
+    document.error = reader->hasError();
+    if( document.error ) document.errorString = reader->errorString();
+    return document;
+}
 
 class OptOutWatch
 {
