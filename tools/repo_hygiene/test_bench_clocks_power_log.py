@@ -1117,6 +1117,38 @@ class ClocksPowerAdversaryR1Tests(unittest.TestCase):
                 self.assertEqual(p["from"], expected)
 
 
+# BENCH-CLOCKS-POWER-LOG-CPU-1 r1, adversary 0ee76eb4 A7: a criterion that names a clocks/power scalar is refused by the shared shape check (the leg and the lease
+# batch's preflight), wherever it sits; the adversary's two criteria, a nested backend array, another set and a case variant; a criterion on any other metric
+# is not refused by it.
+@requires_windows_pwsh
+class ClocksPowerCriteriaRefusalTests(unittest.TestCase):
+    SCRIPT = ("$spec = $env:DVE_SPEC_JSON | ConvertFrom-Json -NoEnumerate\n"
+              "$r = Get-DvLegSpecShapeRefusal -Spec $spec\n"
+              "Write-Output ('REFUSAL=' + $r)")
+
+    def refusal(self, criteria: dict) -> str:
+        spec = json.loads((DV / "legs" / "m16-1243-headroom-stage-fullscreen-s1-clocks.json").read_text(encoding="utf-8"))
+        spec["criteria"] = criteria
+        proc = run_pwsh(["-Command", f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n" + self.SCRIPT], env_extra={"DVE_SPEC_JSON": json.dumps(spec)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return next(l for l in proc.stdout.splitlines() if l.startswith("REFUSAL="))[len("REFUSAL="):]
+
+    def test_a7_a_criterion_on_a_clocks_power_scalar_is_refused_wherever_it_sits(self) -> None:
+        cases = {
+            "eq ok (adversary)": {"acceptance": {"cpu": [{"metric": "clocksPowerStatus", "op": "eq", "value": "ok"}]}},
+            "ge 0 (adversary)": {"acceptance": {"cpu": [{"metric": "clocksPowerStatus", "op": "ge", "value": 0}]}},
+            "supplementary set": {"acceptance": {"cpu": []}, "supplementary": {"cuda": [{"metric": "clocksPower", "op": "eq", "value": "x"}]}},
+            "case variant": {"acceptance": {"cpu": [{"metric": "ClocksPowerStatus", "op": "eq", "value": "ok"}]}},
+            "after another row": {"acceptance": {"cpu": [{"metric": "cpuFrames", "op": "ge", "value": 1}, {"metric": "clocksPowerStatus", "op": "ne", "value": "x"}]}},
+        }
+        for label, criteria in cases.items():
+            with self.subTest(case=label):
+                self.assertIn("clocks/power telemetry scalar", self.refusal(criteria))
+
+    def test_a7_a_criterion_on_another_metric_is_not_refused_by_it(self) -> None:
+        self.assertNotIn("clocks/power telemetry scalar", self.refusal({"acceptance": {"cpu": [{"metric": "cpuFrames", "op": "ge", "value": 1}]}}))
+
+
 @requires_windows_pwsh
 class ClocksPowerRunnerMappingTests(RunnerHarness, unittest.TestCase):
     def setUp(self) -> None:

@@ -3923,6 +3923,26 @@ function Get-DvLegSpecShapeRefusal {
             return "$container must be a single JSON object (it is $shape)"
         }
     }
+    # BENCH-CLOCKS-POWER-LOG-CPU-1 r1 (adversary 0ee76eb4 A7): the clocks/power log is FAIL-OPEN telemetry, so no criterion may read its scalars (clocksPowerStatus,
+    # clocksPower): one would turn a missing typeperf into a FAIL, and a numeric op on the status text would throw in Test-DvCriteria. Refused here, before a
+    # lease opens, wherever the metric sits in the criteria object (any set, any backend array, matched case-insensitively).
+    $cpCriteriaProp = $Spec.PSObject.Properties['criteria']
+    if ($null -ne $cpCriteriaProp) {
+        $cpStack = [System.Collections.Generic.Stack[object]]::new()
+        $cpStack.Push($cpCriteriaProp.Value)
+        while ($cpStack.Count -gt 0) {
+            $cpNode = $cpStack.Pop()
+            if ($cpNode -is [System.Management.Automation.PSCustomObject]) {
+                $cpMetric = $cpNode.PSObject.Properties['metric']
+                if ($null -ne $cpMetric -and $cpMetric.Value -is [string] -and $cpMetric.Value -like 'clocksPower*') {
+                    return "criteria name $($cpMetric.Value), a clocks/power telemetry scalar: that log is fail-open and never gates a verdict (BENCH-CLOCKS-POWER-LOG-CPU-1)"
+                }
+                foreach ($cpChild in $cpNode.PSObject.Properties) { $cpStack.Push($cpChild.Value) }
+            } elseif ($cpNode -is [array]) {
+                foreach ($cpChild in $cpNode) { $cpStack.Push($cpChild) }
+            }
+        }
+    }
     # DUAL-VENUE-RUNNER-BOOL-ARGS-STRICT-1: every generatorArgs switch is a JSON boolean (leg-spec.schema.json types each one boolean), refused here otherwise.
     # Invoke-VenueLeg reads most of them with a plain [bool] cast, which is true for ANY non-empty string: "disableLookAssist": "false" ran a Look-Assist-OFF leg,
     # the failure of the owner's 2026-10-20 objection (hub rule D4b). One check here covers the leg and the lease batch's preflight, so no cast is patched
