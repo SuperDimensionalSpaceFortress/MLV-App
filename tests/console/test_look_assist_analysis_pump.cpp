@@ -762,7 +762,8 @@ TEST(ReceiptParityWiring, AnOutputThatIsAnInputIsRefusedBeforeAnyRemoval)
 {
     const QString body = functionBody( mainWindowSource(), QStringLiteral( "int MainWindow::runReceiptParity(" ) );
     ASSERT_TRUE( !body.isEmpty() );
-    const int check = body.indexOf( QStringLiteral( "receipt_parity::outputNamesAnInput( reportPath, clipPath, receiptPath )" ) );
+    /* r22 (sol A3 on da98518c): the check also takes the files the receipt names */
+    const int check = body.indexOf( QStringLiteral( "receipt_parity::outputNamesAnInput( reportPath, clipPath, receiptPath, receiptFiles )" ) );
     const int removal = body.indexOf( QStringLiteral( "QFile::remove( reportPath )" ) );
     ASSERT_TRUE( check >= 0 && removal > check );
     const QString before = body.left( removal );
@@ -873,6 +874,142 @@ TEST(ReceiptParityPaths, AnOutputNamingAContinuationPartOfASpannedInputIsAnInput
     ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "other_00" ) ), input, receipt ) );
     ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "report.json" ) ), input, receipt ) );
     ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "shot.b00" ) ), d.filePath( QStringLiteral( "shot.bin" ) ), receipt ) );
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r22 (sol A1 on da98518c): the names the C reader really opens are inputs. Every caller hands the
+// reader the path's bytes (UTF-8 on Unix, toLatin1 elsewhere) and the reader opens them with the narrow fopen, which on
+// Windows reads them in the ANSI code page: under a code page other than Latin-1 that is another file name than the one
+// the caller holds. The oracle is that fopen itself. For every byte 0x80..0xFF the test creates the input, its part 00
+// and its part 98 with fopen on the bytes a caller would hand over, reads back the names the file system gave them, and
+// each of those names, as an output, must be an input: for the clip, and for a file the receipt names (sol A3, the dark
+// frame clip). A byte the C library cannot open is skipped and counted; at least one byte must be checked.
+TEST(ReceiptParityPaths, EveryNameTheReaderOpensIsAnInputForEveryHighByte)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    // the reader gives continuation parts to a path with no '.' only when no '.' is anywhere in it
+    ASSERT_TRUE( !dir.path().contains( QLatin1Char( '.' ) ) );
+    const QDir d( dir.path() );
+    const QString receipt = d.filePath( QStringLiteral( "look.marxml" ) );
+    const QString otherClip = d.filePath( QStringLiteral( "clip_xx" ) );
+    using receipt_parity::outputNamesAnInput;
+    int checked = 0;
+    int skipped = 0;
+    for( int b = 0x80; b <= 0xFF; ++b )
+    {
+        // U+0080..U+00FF: toLatin1 turns this character into the byte b
+        const QString input = d.filePath( QStringLiteral( "t" ) + QString( QChar( char16_t( b ) ) ) + QStringLiteral( "_xx" ) );
+#ifdef Q_OS_UNIX
+        const QByteArray inputBytes = input.toUtf8();
+#else
+        const QByteArray inputBytes = input.toLatin1();
+#endif
+        bool created = true;
+        for( const char *suffix : { "xx", "00", "98" } )
+        {
+            QByteArray bytes = inputBytes;
+            bytes.replace( bytes.size() - 2, 2, suffix );
+            FILE *f = std::fopen( bytes.constData(), "wb" );
+            if( !f )
+            {
+                created = false;
+                break;
+            }
+            std::fclose( f );
+        }
+        const QStringList entries = d.entryList( QDir::Files | QDir::NoDotAndDotDot, QDir::Name );
+        if( !created )
+        {
+            for( const QString &entry : entries ) ASSERT_TRUE( QFile::remove( d.filePath( entry ) ) );
+            ++skipped;
+            continue;
+        }
+        ASSERT_EQ( 3, static_cast<int>( entries.size() ) );
+        QString opened[3];
+        for( const QString &entry : entries )
+        {
+            if( entry.endsWith( QStringLiteral( "_xx" ) ) ) opened[0] = d.filePath( entry );
+            else if( entry.endsWith( QStringLiteral( "_00" ) ) ) opened[1] = d.filePath( entry );
+            else if( entry.endsWith( QStringLiteral( "_98" ) ) ) opened[2] = d.filePath( entry );
+        }
+        if( opened[0].isEmpty() || opened[1].isEmpty() || opened[2].isEmpty() )
+        {
+            // a double-byte code page reads the byte and the '_' after it as one character: no suffix to find the files by
+            for( const QString &entry : entries ) ASSERT_TRUE( QFile::remove( d.filePath( entry ) ) );
+            ++skipped;
+            continue;
+        }
+        for( const QString &name : opened )
+        {
+            if( !outputNamesAnInput( name, input, receipt ) )
+                std::fprintf( stderr, "[ReceiptParityPaths] byte 0x%02X: the reader opens a name the guard misses\n", b );
+            ASSERT_TRUE( outputNamesAnInput( name, input, receipt ) );
+            ASSERT_TRUE( outputNamesAnInput( name, otherClip, receipt, QStringList() << input ) );
+        }
+        for( const QString &entry : entries ) ASSERT_TRUE( QFile::remove( d.filePath( entry ) ) );
+        ++checked;
+    }
+    std::fprintf( stderr, "[ReceiptParityPaths] high bytes checked=%d skipped=%d\n", checked, skipped );
+    ASSERT_TRUE( checked > 0 );
+    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "report_00" ) ), d.filePath( QStringLiteral( "t_xx" ) ), receipt ) );
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r22 (sol A3 on da98518c): the files a receipt names (the dark frame clip, the LUT) are read by
+// the same run, so an output naming one of them, or a continuation part of the dark frame clip, is an input too. The
+// three-argument form, which knows no receipt files, does not know them.
+TEST(ReceiptParityPaths, AnOutputNamingAFileTheReceiptNamesIsAnInput)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    ASSERT_TRUE( !dir.path().contains( QLatin1Char( '.' ) ) );
+    const QDir d( dir.path() );
+    const QString input = d.filePath( QStringLiteral( "take_xx" ) );
+    const QString receipt = d.filePath( QStringLiteral( "look.marxml" ) );
+    const QString dark = d.filePath( QStringLiteral( "dark_xx" ) );
+    const QString lut = d.filePath( QStringLiteral( "look.cube" ) );
+    for( const QString &p : { input, receipt, dark, lut, d.filePath( QStringLiteral( "dark_00" ) ) } )
+    {
+        QFile f( p );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( "x" );
+    }
+    const QStringList files = QStringList() << dark << lut;
+    using receipt_parity::outputNamesAnInput;
+    ASSERT_TRUE( outputNamesAnInput( dark, input, receipt, files ) );
+    ASSERT_TRUE( outputNamesAnInput( lut, input, receipt, files ) );
+    ASSERT_TRUE( outputNamesAnInput( d.filePath( QStringLiteral( "dark_00" ) ), input, receipt, files ) );
+    ASSERT_TRUE( outputNamesAnInput( d.filePath( QStringLiteral( "dark_98" ) ), input, receipt, files ) );
+    ASSERT_TRUE( outputNamesAnInput( dir.path() + QStringLiteral( "/sub/../look.cube" ), input, receipt, files ) );
+    ASSERT_TRUE( outputNamesAnInput( QDir::toNativeSeparators( dark ), input, receipt, files ) );
+#ifdef Q_OS_WIN
+    ASSERT_TRUE( outputNamesAnInput( lut.toUpper(), input, receipt, files ) );
+#endif
+    // the clip, its parts and the receipt stay inputs when receipt files are given
+    ASSERT_TRUE( outputNamesAnInput( input, input, receipt, files ) );
+    ASSERT_TRUE( outputNamesAnInput( d.filePath( QStringLiteral( "take_00" ) ), input, receipt, files ) );
+    ASSERT_TRUE( outputNamesAnInput( receipt, input, receipt, files ) );
+    // a LUT name has no continuation parts; another file, and empty receipt file names, are no inputs
+    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "look.cu00" ) ), input, receipt, files ) );
+    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "report.json" ) ), input, receipt, files ) );
+    ASSERT_TRUE( !outputNamesAnInput( d.filePath( QStringLiteral( "report.json" ) ), input, receipt, QStringList() << QString() << QString() ) );
+    ASSERT_TRUE( !outputNamesAnInput( dark, input, receipt ) );
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r22 (sol A3 on da98518c): runReceiptParity reads the receipt before the report removal and hands
+// the files it names (darkFrameFileName, lutName) to the guard. A receipt that does not load still ends the run with exit
+// 5, after the removal, so no earlier report survives a failed run (r15 A9).
+TEST(ReceiptParityWiring, TheFilesTheReceiptNamesAreCheckedBeforeAnyRemoval)
+{
+    const QString body = functionBody( mainWindowSource(), QStringLiteral( "int MainWindow::runReceiptParity(" ) );
+    ASSERT_TRUE( !body.isEmpty() );
+    const int load = body.indexOf( QStringLiteral( "ReceiptLoader::loadFromFile( receiptPath, &guiReceipt, &receiptError )" ) );
+    const int dark = body.indexOf( QStringLiteral( "guiReceipt.darkFrameFileName()" ) );
+    const int lut = body.indexOf( QStringLiteral( "guiReceipt.lutName()" ) );
+    const int check = body.indexOf( QStringLiteral( "receipt_parity::outputNamesAnInput( reportPath, clipPath, receiptPath, receiptFiles )" ) );
+    const int removal = body.indexOf( QStringLiteral( "QFile::remove( reportPath )" ) );
+    ASSERT_TRUE( load >= 0 && dark > load && lut > load );
+    ASSERT_TRUE( check > dark && check > lut && removal > check );
+    ASSERT_TRUE( body.indexOf( QStringLiteral( "return 5;" ) ) > removal );
 }
 
 namespace

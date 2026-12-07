@@ -81,6 +81,14 @@ inline bool outputNamesAnInput( const QString &output, const QString &input, con
     return false;
 }
 
+/* r22 RED (sol A3 on da98518c): the form that also takes the files the receipt names. It does not check them yet. */
+inline bool outputNamesAnInput( const QString &output, const QString &input, const QString &receipt,
+                                const QStringList &receiptFiles )
+{
+    Q_UNUSED( receiptFiles );
+    return outputNamesAnInput( output, input, receipt );
+}
+
 } // namespace receipt_parity
 
 #endif // RECEIPTPARITYPATHS_H
