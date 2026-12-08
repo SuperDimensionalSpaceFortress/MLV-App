@@ -129,6 +129,14 @@ TEST(WindowsFullscreenBorderWiring, SmokeFullscreenVerificationAccountsForWindow
         QStringLiteral("void MainWindow::leavePlaybackSmokeFullscreen( void )"));
     ASSERT_FALSE(smokeBody.isEmpty());
     ASSERT_TRUE(smokeBody.contains(QStringLiteral("windowsFullscreenBorderActive( this )")));
+    ASSERT_TRUE(smokeBody.contains(QStringLiteral("outerWindowFrameLogicalSize( this, targetDpr )")));
     ASSERT_TRUE(smokeBody.contains(QStringLiteral("windows_fullscreen_border::fullscreenWindowMatchesTarget(")));
     ASSERT_TRUE(smokeBody.contains(QStringLiteral("windows_fullscreen_border::fullscreenGpuViewportMatchesTarget(")));
+    ASSERT_TRUE(smokeBody.contains(QStringLiteral("gui_smoke.fullscreen_verify_detail")));
+
+    const QString frameHelper = functionBodyToBrace(
+        source, QStringLiteral("static QSize outerWindowFrameLogicalSize( const QWidget *windowWidget, double dpr )"));
+    ASSERT_FALSE(frameHelper.isEmpty());
+    ASSERT_TRUE(frameHelper.contains(QStringLiteral("GetWindowRect(")));
+    ASSERT_TRUE(frameHelper.contains(QStringLiteral("handle->handle()")));
 }

@@ -90,6 +90,13 @@ TEST(WindowsFullscreenBorderPolicy, BorderEnabledAcceptsPhysicalOnePixelInsetAcr
     ASSERT_TRUE(windows_fullscreen_border::fullscreenGpuViewportMatchesTarget(
         2560, 1440, 2558, 1438, 2558, 1438, true, 1.5));
 
+    // Ultra-Magnus LG TV (4096x2160 @ 150% DPI -> 2731x1440 logical): Qt client geometry is 2729x1439
+    // while Win32 GetWindowRect outer HWND is 2731x1440 logical (negative QWidget::frameGeometry() must not fail it).
+    ASSERT_TRUE(windows_fullscreen_border::fullscreenWindowMatchesTarget(
+        2731, 1440, 2729, 1439, 2731, 1440, true, 1.5));
+    ASSERT_FALSE(windows_fullscreen_border::fullscreenWindowMatchesTarget(
+        2731, 1440, 2729, 1439, 2715, 1433, true, 1.5));
+
     // At 200% DPI (1920x1080 logical), max logical inset is 1px; 2px inset or wrong-screen fails closed
     ASSERT_TRUE(windows_fullscreen_border::fullscreenWindowMatchesTarget(
         1920, 1080, 1919, 1079, 1920, 1080, true, 2.0));
