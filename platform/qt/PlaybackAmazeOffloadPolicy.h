@@ -469,6 +469,39 @@ public:
                         std::make_move_iterator( failed.end() ) );
     }
 
+    template <typename LockGuard, typename WaitFn, typename WakeFn, typename RetireFn>
+    void drainSerialized(
+        LockGuard &locker,
+        bool &drainActive,
+        WaitFn &&waitForActiveDrain,
+        WakeFn &&wakeAll,
+        RetireFn &&retireOne )
+    {
+        while( drainActive )
+        {
+            waitForActiveDrain();
+        }
+        if( m_items.empty() ) return;
+        drainActive = true;
+        std::vector<Entry> failed;
+        while( !m_items.empty() )
+        {
+            std::vector<Entry> pending = takeAll();
+            locker.unlock();
+            for( Entry &item : pending )
+            {
+                if( !retireOne( item ) )
+                {
+                    failed.push_back( std::move( item ) );
+                }
+            }
+            locker.relock();
+        }
+        restoreFailed( failed );
+        drainActive = false;
+        wakeAll();
+    }
+
     bool workerShouldDrainBeforeWait( uint64_t &lastAttemptedSeq ) const
     {
         if( m_items.empty() ) return false;

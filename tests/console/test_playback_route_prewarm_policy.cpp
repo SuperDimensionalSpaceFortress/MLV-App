@@ -1332,6 +1332,7 @@ TEST(PlaybackAmazeOffloadWiring, ShapeAWiringAndMemorySafetyContracts)
     const QString def = sourceFile("tools/gpu/backend/igpu_amaze_debayer_cuda.def");
     const QString dllPs1 = sourceFile("tools/gpu/backend/amaze-debayer-dll.ps1");
     const QString cu = sourceFile("tools/gpu/backend/igpu_amaze_debayer_cuda.cu");
+    const QString offloadPolicy = sourceFile("platform/qt/PlaybackAmazeOffloadPolicy.h");
     const QString debayer = sourceFile("platform/qt/GpuDebayer.cpp");
     const QString thread = sourceFile("platform/qt/RenderFrameThread.cpp");
     const QString threadH = sourceFile("platform/qt/RenderFrameThread.h");
@@ -1381,6 +1382,7 @@ TEST(PlaybackAmazeOffloadWiring, ShapeAWiringAndMemorySafetyContracts)
     const QString preWaitFn = bodyBetween(cu, QStringLiteral("void wait_pending_offload_before_sync_run("),
                                           QStringLiteral("void free_live_offload_slots("));
     ASSERT_TRUE(reallocFn.contains(QStringLiteral("drain_broken_launch_fence_slot(backend, slot)")));
+    ASSERT_TRUE(reallocFn.contains(QStringLiteral("liveSlotCopyFenceBroken[slot]")));
     ASSERT_TRUE(preWaitFn.contains(QStringLiteral("drain_broken_launch_fence_slot(backend, slot)")));
 
     // RenderFrameThread delegates safe wait/release to playback_amaze_offload::tryRetireRetainedBayerItem
@@ -1397,7 +1399,8 @@ TEST(PlaybackAmazeOffloadWiring, ShapeAWiringAndMemorySafetyContracts)
     ASSERT_EQ(3, (int)codeLinesOnly(thread).count(QStringLiteral("releaseSlotRetainedDeviceBayer(")));   // 1 def + 1 drain helper + 1 worker fallback
     ASSERT_TRUE(thread.contains(QStringLiteral("tryRetireRetainedBayerItem(")));
     ASSERT_TRUE(thread.contains(QStringLiteral("m_pendingRetainedBayerReleases.workerShouldDrainBeforeWait( seenReleaseSeq )")));
-    ASSERT_TRUE(thread.contains(QStringLiteral("while( m_retainedBayerDrainActive )")));
+    ASSERT_TRUE(thread.contains(QStringLiteral("m_pendingRetainedBayerReleases.drainSerialized(")));
+    ASSERT_TRUE(offloadPolicy.contains(QStringLiteral("while( drainActive )")));
     ASSERT_TRUE(thread.contains(QStringLiteral("if( m_retainedBayerDrainActive ) return true;")));
     ASSERT_TRUE(thread.contains(QStringLiteral("enqueueSlotRetainedBayerReleaseLocked(")));
     ASSERT_TRUE(thread.contains(QStringLiteral("drainPendingRetainedBayerReleasesLocked( locker );")));

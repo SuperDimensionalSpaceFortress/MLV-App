@@ -982,6 +982,19 @@ void sync_live_offload_slots_before_realloc(igpu_amaze_debayer_backend * backend
             }
             backend->liveSlotPending[slot] = false;
         }
+        if (backend->liveSlotCopyFenceBroken[slot])
+        {
+            const cudaError_t rc = IGPU_LT_SYNC_CALL(
+                "offload:realloc_broken_copy_wait",
+                cudaStreamSynchronize(0));
+            if (rc != cudaSuccess)
+            {
+                IGPU_CUDA_ERROR_NOTE(rc, "offload:realloc_broken_copy_wait");
+                throw CudaStageProbeError("offload broken copy fence sync failed before realloc");
+            }
+            backend->liveSlotCopyFenceBroken[slot] = false;
+            backend->liveSlotCopyPending[slot] = false;
+        }
         if (backend->liveSlotCopyPending[slot] && backend->liveSlotCopyDoneEvent[slot])
         {
             const cudaError_t rc = IGPU_LT_SYNC_CALL(

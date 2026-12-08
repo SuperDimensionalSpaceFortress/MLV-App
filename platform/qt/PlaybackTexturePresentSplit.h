@@ -341,12 +341,21 @@ inline std::string formatLine( unsigned long long session, Path path, const Path
  *  texture presenter, and every field reads 0 / -1). */
 inline std::string formatSlipFields( bool known, const Sample &s )
 {
+    char kernelBuf[32];
+    if( known && !s.amazeKernelKnown )
+    {
+        std::snprintf( kernelBuf, sizeof( kernelBuf ), "na" );
+    }
+    else
+    {
+        std::snprintf( kernelBuf, sizeof( kernelBuf ), "%.3f", known ? s.at( Part::AmazeKernel ) : 0.0 );
+    }
     char buf[512];
     std::snprintf( buf, sizeof( buf ),
-                   " amaze_kernel_ms=%.3f amaze_handoff_ms=%.3f amaze_wall_ms=%.3f present_setup_ms=%.3f"
+                   " amaze_kernel_ms=%s amaze_handoff_ms=%.3f amaze_wall_ms=%.3f present_setup_ms=%.3f"
                    " present_paint_ms=%.3f present_swap_ms=%.3f present_wall_ms=%.3f present_release_ms=%.3f"
                    " recon_in_flight=%d present_path=%s amaze_route=%s",
-                   known ? s.at( Part::AmazeKernel ) : 0.0,
+                   kernelBuf,
                    known ? s.at( Part::AmazeHandoff ) : 0.0,
                    known ? s.at( Part::AmazeWall ) : 0.0,
                    known ? s.at( Part::Setup ) : 0.0,

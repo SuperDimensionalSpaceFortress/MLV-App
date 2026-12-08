@@ -4217,36 +4217,21 @@ void RenderFrameThread::enqueueSlotRetainedBayerReleaseLocked( FrameSlot &slot )
 
 void RenderFrameThread::drainPendingRetainedBayerReleasesLocked( QMutexLocker<QMutex> &locker )
 {
-    while( m_retainedBayerDrainActive )
-    {
-        m_waitCondition.wait( &m_mutex );
-    }
-    if( m_pendingRetainedBayerReleases.empty() ) return;
-    m_retainedBayerDrainActive = true;
-    std::vector<PendingRetainedBayerRelease> failed;
-    while( !m_pendingRetainedBayerReleases.empty() )
-    {
-        std::vector<PendingRetainedBayerRelease> pending = m_pendingRetainedBayerReleases.takeAll();
-        locker.unlock();
-        for( PendingRetainedBayerRelease &item : pending )
-        {
-            if( !releaseSlotRetainedDeviceBayer(
-                    item.deviceBayer16,
-                    item.width,
-                    item.height,
-                    item.token,
-                    item.offloadSlot,
-                    item.offloadLaunchSeq,
-                    item.inputUnverified ) )
-            {
-                failed.push_back( std::move( item ) );
-            }
-        }
-        locker.relock();
-    }
-    m_pendingRetainedBayerReleases.restoreFailed( failed );
-    m_retainedBayerDrainActive = false;
-    m_waitCondition.wakeAll();
+    m_pendingRetainedBayerReleases.drainSerialized(
+        locker,
+        m_retainedBayerDrainActive,
+        [&]() { m_waitCondition.wait( &m_mutex ); },
+        [&]() { m_waitCondition.wakeAll(); },
+        [&]( PendingRetainedBayerRelease &item ) {
+            return releaseSlotRetainedDeviceBayer(
+                item.deviceBayer16,
+                item.width,
+                item.height,
+                item.token,
+                item.offloadSlot,
+                item.offloadLaunchSeq,
+                item.inputUnverified );
+        } );
 }
 
 void RenderFrameThread::releaseSlotLocked( int slotIndex )

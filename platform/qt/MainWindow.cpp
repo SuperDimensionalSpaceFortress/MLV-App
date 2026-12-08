@@ -37168,9 +37168,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         fp.setupReallocMs = telemetryDoubleValue( t, "gpu_playback_recon_texture_present_setup_realloc_ms" );
         fp.setupSamplingMs = telemetryDoubleValue( t, "gpu_playback_recon_texture_present_setup_sampling_ms" );
         fp.reconWallMs = telemetryDoubleValue( t, "gpu_playback_recon_texture_present_recon_wall_ms" );
-        const double fpAmazeKernelMs =
-            telemetryDoubleValue( t, "gpu_playback_recon_texture_present_amaze_kernel_ms" );
-        fp.amazeKernelMs = fpAmazeKernelMs >= 0.0 ? fpAmazeKernelMs : 0.0;
+        fp.amazeKernelMs = telemetryDoubleValue( t, "gpu_playback_recon_texture_present_amaze_kernel_ms" );
         fp.amazeDownloadMs = telemetryDoubleValue( t, "gpu_playback_recon_texture_present_amaze_download_ms" );
         fp.paintMs = telemetryDoubleValue( t, "gpu_playback_recon_texture_present_post_ms" );
         fp.guiPickupMs = playback_startup_split::guiPickupMs( readyFrame.frameReadyEmitStageTime, displayStart );

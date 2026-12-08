@@ -762,4 +762,8 @@ TEST(PlaybackTexturePresentSplit, UnmeasuredAmazeKernelIsExcludedFromAvgAndPerce
     ASSERT_EQ( 3, agg.frames() );
     ASSERT_NEAR( 5.0, agg.avg( Part::AmazeKernel ), 1e-6 );
     ASSERT_NEAR( 6.0, agg.p95( Part::AmazeKernel ), 1e-6 );
+    ASSERT_EQ( std::string( "na" ),
+               field( playback_texture_split::formatSlipFields( true, unmeasured ), "amaze_kernel_ms" ) );
+    ASSERT_EQ( std::string( "0.000" ),
+               field( playback_texture_split::formatSlipFields( false, unmeasured ), "amaze_kernel_ms" ) );
 }

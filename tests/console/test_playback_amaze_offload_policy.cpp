@@ -1131,29 +1131,39 @@ TEST(PlaybackAmazeOffload, SynchronousDrainBarrierWaitsForActiveWorkerDrain)
         bool inputUnverified = false;
     };
 
+    struct LockAdapter
+    {
+        std::unique_lock<std::mutex> &lk;
+        void unlock() { lk.unlock(); }
+        void relock() { lk.lock(); }
+    };
+
     std::mutex mu;
-    std::condition_variable cv;
+    std::condition_variable drainCv;
+    std::condition_variable probeCv;
     RetainedBayerReleaseQueue<Item> queue;
     bool drainActive = false;
-    std::atomic<int> outstanding{ 2 };
-    std::atomic<bool> workerInRelease{ false };
-    std::atomic<bool> releaseGateOpen{ false };
-    std::atomic<bool> barrierReturnedEarly{ false };
-    std::atomic<int> releasedCount{ 0 };
+    bool workerEnteredRelease = false;
+    bool releaseGateOpen = false;
+    bool barrierWaiting = false;
+    int outstanding = 2;
+    bool barrierReturnedEarly = false;
+    int releasedCount = 0;
 
-    auto drainSerialized = [&]( bool allowBlockInRelease ) {
+    auto runProductionDrain = [&]( bool allowBlockInRelease ) {
         std::unique_lock<std::mutex> lk( mu );
-        while( drainActive ) cv.wait( lk );
-        if( queue.empty() ) return;
-        drainActive = true;
-        std::vector<Item> failed;
-        while( !queue.empty() )
-        {
-            std::vector<Item> pending = queue.takeAll();
-            lk.unlock();
-            for( Item &it : pending )
-            {
-                const bool ok = tryRetireRetainedBayerItem(
+        LockAdapter locker{ lk };
+        queue.drainSerialized(
+            locker,
+            drainActive,
+            [&]() {
+                barrierWaiting = true;
+                probeCv.notify_all();
+                drainCv.wait( lk );
+            },
+            [&]() { drainCv.notify_all(); },
+            [&]( Item &it ) {
+                return tryRetireRetainedBayerItem(
                     it.token,
                     it.offloadSlot,
                     it.offloadLaunchSeq,
@@ -1162,50 +1172,48 @@ TEST(PlaybackAmazeOffload, SynchronousDrainBarrierWaitsForActiveWorkerDrain)
                     [&]( uint64_t ) {
                         if( allowBlockInRelease )
                         {
-                            workerInRelease = true;
-                            while( !releaseGateOpen.load() )
-                            {
-                                std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
-                            }
+                            std::unique_lock<std::mutex> glk( mu );
+                            workerEnteredRelease = true;
+                            probeCv.notify_all();
+                            probeCv.wait( glk, [&]() { return releaseGateOpen; } );
                         }
+                        std::lock_guard<std::mutex> olk( mu );
                         --outstanding;
                         ++releasedCount;
                         return true;
                     } );
-                if( !ok ) failed.push_back( it );
-            }
-            lk.lock();
-        }
-        queue.restoreFailed( failed );
-        drainActive = false;
-        cv.notify_all();
+            } );
     };
 
     {
         std::lock_guard<std::mutex> lk( mu );
         queue.push( Item{ 501ULL, 0, 1ULL, false } );
     }
-    std::thread worker( [&]() { drainSerialized( true ); } );
-    while( !workerInRelease.load() ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
-
-    // Enqueue another item while worker is mid-drain, then invoke synchronous barrier:
-    // barrier must NOT observe empty queue and return while outstanding > 0.
+    std::thread worker( [&]() { runProductionDrain( true ); } );
     {
-        std::lock_guard<std::mutex> lk( mu );
+        std::unique_lock<std::mutex> lk( mu );
+        probeCv.wait( lk, [&]() { return workerEnteredRelease; } );
+        // Enqueue a second item while worker is mid-drain, then invoke synchronous barrier.
         queue.push( Item{ 502ULL, 1, 2ULL, false } );
     }
+
     std::thread barrier( [&]() {
-        drainSerialized( false );
-        if( outstanding.load() != 0 ) barrierReturnedEarly = true;
+        runProductionDrain( false );
+        std::lock_guard<std::mutex> lk( mu );
+        if( outstanding != 0 ) barrierReturnedEarly = true;
     } );
 
-    std::this_thread::sleep_for( std::chrono::milliseconds( 15 ) );
-    ASSERT_EQ( 2, outstanding.load() );
-    releaseGateOpen = true;
+    {
+        std::unique_lock<std::mutex> lk( mu );
+        probeCv.wait( lk, [&]() { return barrierWaiting; } );
+        ASSERT_EQ( 2, outstanding );
+        releaseGateOpen = true;
+        probeCv.notify_all();
+    }
 
     worker.join();
     barrier.join();
-    ASSERT_FALSE( barrierReturnedEarly.load() );
-    ASSERT_EQ( 0, outstanding.load() );
-    ASSERT_EQ( 2, releasedCount.load() );
+    ASSERT_FALSE( barrierReturnedEarly );
+    ASSERT_EQ( 0, outstanding );
+    ASSERT_EQ( 2, releasedCount );
 }
