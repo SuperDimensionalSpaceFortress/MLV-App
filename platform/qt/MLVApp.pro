@@ -392,6 +392,8 @@ HEADERS += MainWindow.h \
            HubHostPlaybackGuard.h \
            ReceiptParityPaths.h \
            PlaybackFrameRange.h \
+           BadFramePlaybackPolicy.h \
+           BadFrameTickStrip.h \
            OutputDirIdentity.h \
            PlaybackFpsMeterPolicy.h \
            Debayered16ReconReusePolicy.h \

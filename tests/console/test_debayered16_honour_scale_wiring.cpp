@@ -92,12 +92,14 @@ TEST(Debayered16HonourScaleWiring, Processed8ReducedPlanAndRunBlockIsUnchanged)
     const int end = body.indexOf(QStringLiteral("        if( slot.reducedReconScale <= 1 )"), start);
     ASSERT_TRUE(end > start);
     const QString block = body.mid(start, end - start);
-    // SHA-256 of the same span at b77baaf0 (LF line endings).
+    // SHA-256 of the same span at b77baaf0 (LF line endings). Re-pinned by PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: the
+    // reduced-recon fallback re-decode now reads the resolved SOURCE frame and records its status
+    // (slot.rawImage16SourceFrame / acquisitionSucceeded); the plan and run calls are unchanged.
     const QByteArray digest =
         QCryptographicHash::hash(block.toUtf8(), QCryptographicHash::Sha256).toHex();
-    ASSERT_EQ(std::string("09cf3dcdd381823d0e61a10048881c1ca1beeda17ece3a882fd063fa32d367b7"),
+    ASSERT_EQ(std::string("ef3371a630c76d99ccf704b9c70cece188d49f85f449548afd9c03479eab6bf5"),
               std::string(digest.constData()));
-    ASSERT_EQ(2696, static_cast<int>(block.size()));
+    ASSERT_EQ(2870, static_cast<int>(block.size()));
 }
 
 TEST(Debayered16HonourScaleWiring, RenderConsumesAReducedSlotOnlyForAnAdmittedRequestAtItsScale)

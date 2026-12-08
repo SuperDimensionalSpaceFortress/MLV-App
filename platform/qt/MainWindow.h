@@ -38,6 +38,7 @@
 #include "ViewerDoubleClickPolicy.h"                // viewer_dblclick::Gate member below (PLAYER-DOUBLECLICK-FULLSCREEN-1)
 #include "SessionModel.h"
 #include "PlaybackFrameRange.h"
+#include "BadFramePlaybackPolicy.h"
 #include "PlaybackNativePaceGuard.h"
 #include "PlaybackDueWake.h"
 #include "PlaybackDueWakeSamples.h"
@@ -677,6 +678,20 @@ private slots:
     void onPlaybackPrepResultReady( void );
 
 private:
+    /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: status-bar "Skipped N bad frames" / "Cut <in>-<out> of <total>", the
+     * tick strip over the position slider, and one INFO "playback.bad_frame" line per newly bad frame. Cheap when
+     * nothing changed (an atomic count read); called from drawFrameReady, the cut spin boxes and the clip open. */
+    void refreshBadFrameIndicators( bool force );
+    class BadFrameTickStrip *m_badFrameTickStrip = nullptr;
+    int64_t m_badFrameIndicatorCount = -1;
+    int m_badFrameIndicatorCutIn = -1;
+    int m_badFrameIndicatorCutOut = -1;
+    int m_badFrameIndicatorTotal = -1;
+    int m_badFrameIndicatorWidth = -1;
+    QString m_badFrameStatusText;
+    BadFramePlaybackPolicy::LogDedup m_badFrameLogDedup;
+    uint64_t m_badFramesSkippedThisPlay = 0;   /* playback_smoke.summary bad_frames_skipped= */
+    uint64_t m_badFrameIndicatorClipGeneration = ~0ull;   /* m_lookAssistAsyncGeneration of the clip shown */
     void installGlWindowViewerInput( QWindow *glWindow );
     struct DisplayPreviewCacheEntry
     {

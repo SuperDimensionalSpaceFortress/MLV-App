@@ -2626,6 +2626,10 @@ static int dng_frame_request_is_valid(const mlvObject_t * mlv_data,
     if(isMcrawLoaded(mlv_data)) {
         return chunk_num == 0 && mlv_data->file[0];
     }
+    /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r1 adversary A6: a placeholder entry (frame_size 0: the frame's block was
+     * lost and the resilient walk kept its slot) has no data. Refusing it sends the frame through the existing
+     * per-frame failure path (saveDngFrame != 0 -> BatchPrompts::shouldSkipFrame), never a copy of another frame. */
+    if(mlv_data->video_index[frame_index].frame_size == 0) return 0;
     return mlv_data->filenum > 0 && (int)chunk_num < mlv_data->filenum
         && mlv_data->file[chunk_num];
 }

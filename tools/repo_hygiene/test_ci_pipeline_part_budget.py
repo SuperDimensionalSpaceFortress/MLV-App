@@ -727,6 +727,23 @@ class PipelinePartBudgetTests(unittest.TestCase):
         self.assertEqual(sorted(flat), sorted(self.test_names))
         self.assertTrue(all(len(v) <= 12 for v in per_window.values()))
 
+    def test_the_corrupt_frame_walk_sweeps_each_run_alone(self) -> None:
+        # PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r9: run 47619195713 killed shard exact-08 at 240 s (exit 124). Its
+        # window held these three sweeps (72, 42 and 67 s locally, one process each) plus 9 more tests (about 66 s),
+        # so a window that holds them together can never fit. Each must be a solo shard of its own.
+        sweeps = (
+            "CorruptFramePlayback.R8_A1_EveryWalkValidatorReadFailureFailsTheOpenAndWritesNoMapp",
+            "CorruptFramePlayback.R8_A2_Jpeg2kFrameShorterThanItsLayoutHeaderIsBad",
+            "CorruptFramePlayback.R8_A3_OutOfOrderFramesGetPlaceholdersOnlyForLostFrames",
+        )
+        for name in sweeps:
+            with self.subTest(test=name):
+                self.assertIn(name, self.test_names)
+                owners = [shard for shard in self.shards if name in shard.tests]
+                self.assertEqual(len(owners), 1)
+                self.assertEqual(tuple(owners[0].tests), (name,))
+                self.assertIn("-solo", owners[0].name)
+
 
 def _insert_before(part_job: str, anchor: str, new_line: str) -> str:
     """Put `new_line` on its own line, at the step's indentation, just before the line starting `anchor`."""
