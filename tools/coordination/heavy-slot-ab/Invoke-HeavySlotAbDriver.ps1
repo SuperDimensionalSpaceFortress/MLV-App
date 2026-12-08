@@ -60,7 +60,7 @@ param(
     [string]$EventProbeFile = '',      # test seam: a file holding the number of System Event 2004 rows since the window began
     [string]$DiskProbeFile = '',       # test seam: json {"freeGiB": n} for C:; empty = the real drive
     [string]$FastSuitesPath = 'C:\!Layi Wkspc\MLV-App\.claude-state\fleet-runs\hub-tools\fast-suites-for-diff.ps1',
-    [string]$PinSha = '691efb4c2cc1b98cd5a7379e03a2bb5b9eebaa1174a03b11ee7a48741fc06534',
+    [string]$PinSha = '691efb4c2cc1b98cd5a7379e03a2bb5b9eebaa1174a03b11ee7a48741fc06534,a1a5421b1e9a11835f3898f2f51fbc696cef50d5d1ef5de184beb3301abddd6f',
     [string]$MutexName = 'Global\MLV-HeavySlotAbDriver',
     [switch]$NoPerfProbe,              # test seam: skip the processor performance query
     [double]$ProbeDelaySeconds = 0,    # test seam: sleep this long before each poll's probes (a slow host)
@@ -514,7 +514,8 @@ try {
         $pinActual = 'missing'
         $hsCli = Join-Path (Join-Path $HeavySlotDir 'bin') 'heavy-slot.ps1'
         if (Test-Path -LiteralPath $hsCli -PathType Leaf) { $pinActual = (Get-FileHash -LiteralPath $hsCli -Algorithm SHA256).Hash.ToLowerInvariant() }
-        if ($pinActual -ne $PinSha.Trim().ToLowerInvariant()) { Write-Refused "heavy-slot-sha-mismatch actual=$pinActual" }
+        $pinExpected = @(([string]$PinSha).Trim().ToLowerInvariant() -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -cmatch '\A[0-9a-f]{64}\z' })
+        if ($pinActual -cnotmatch '\A[0-9a-f]{64}\z' -or -not ($pinExpected -contains $pinActual)) { Write-Refused "heavy-slot-sha-mismatch actual=$pinActual" }
         $fsText = if (Test-Path -LiteralPath $FastSuitesPath -PathType Leaf) { [IO.File]::ReadAllText($FastSuitesPath) } else { '' }
         if ($fsText -notmatch '(?m)^[^\r\n]*HEAVY_SLOT_AB_READER v1') { Write-Refused 'fast-suites-reader-marker-missing' }
         $feed0 = @(Read-Feed)

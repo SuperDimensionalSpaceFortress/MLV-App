@@ -37,7 +37,9 @@ PWSH = shutil.which("pwsh.exe") or shutil.which("pwsh")
 HEAVY_STUB_DIR = Path(__file__).resolve().parent / "heavy_slot_stub"
 HEAVY_STUB = HEAVY_STUB_DIR / "heavy-slot.cmd"
 NO_HEAVY_SLOT = HEAVY_STUB_DIR / "absent" / "heavy-slot.cmd"
-PINNED_HEAVY_SLOT_SHA = "691efb4c2cc1b98cd5a7379e03a2bb5b9eebaa1174a03b11ee7a48741fc06534"
+PINNED_HEAVY_SLOT_SHA_110 = "691efb4c2cc1b98cd5a7379e03a2bb5b9eebaa1174a03b11ee7a48741fc06534"
+PINNED_HEAVY_SLOT_SHA_111 = "a1a5421b1e9a11835f3898f2f51fbc696cef50d5d1ef5de184beb3301abddd6f"
+PINNED_HEAVY_SLOT_SHA = f"{PINNED_HEAVY_SLOT_SHA_110},{PINNED_HEAVY_SLOT_SHA_111}"
 
 pytestmark = pytest.mark.skipif(
     os.name != "nt" or not PWSH, reason="the build guard is a Windows PowerShell 7 tool"
@@ -1469,6 +1471,25 @@ def test_a_pin_mismatch_refuses_before_anything_runs(box) -> None:
     assert f"expected={PINNED_HEAVY_SLOT_SHA} actual={_stub_sha()}" in done.stdout
     assert _stub_calls(box) == [], "heavy-slot is never called"
     assert not box["marker"].exists() and not box["lock"].exists()
+
+
+@pytest.mark.parametrize("pin_order", ["first", "second"])
+def test_dual_pin_accepts_either_listed_sha_and_exports_the_matched_pin(box, pin_order: str) -> None:
+    other = "0" * 64
+    pins = f"{_stub_sha()},{other}" if pin_order == "first" else f"{other},{_stub_sha()}"
+    done = _heavy(box, "run", ["-Command", _marker_command(box)], sha=pins)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert box["marker"].exists()
+    calls = _stub_calls(box)
+    assert len(calls) == 1
+    assert calls[0]["expectSha"] == _stub_sha()
+
+
+def test_dual_pin_refuses_empty_or_malformed_pin_list(box) -> None:
+    done = _heavy(box, "run", ["-Command", _marker_command(box)], sha=" , not-a-sha , ")
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=pin-mismatch" in done.stdout
+    assert _stub_calls(box) == []
 
 
 # --- STAGE-BUILD-HEAVY-SLOT-TIMEOUT-LOSES-TURN-1: a staging build's wait is bounded by its driver's deadline -------------

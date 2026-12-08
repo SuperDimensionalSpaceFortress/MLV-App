@@ -211,7 +211,8 @@ param(
     [int]$HostLogicalProcessors = 0,
     [double]$PerJobPeakGB = 0,
     [string]$HeavySlotCmd = '',
-    [string]$HeavySlotSha256 = '691efb4c2cc1b98cd5a7379e03a2bb5b9eebaa1174a03b11ee7a48741fc06534',
+    # HEAVY-SLOT-BUILD-GUARD-DUAL-PIN-1: comma-separated sha256 allowlist so heavy-slot 1.1.0 (691efb4c) and 1.1.1 (a1a5421b) roll out without lockstep breakage.
+    [string]$HeavySlotSha256 = '691efb4c2cc1b98cd5a7379e03a2bb5b9eebaa1174a03b11ee7a48741fc06534,a1a5421b1e9a11835f3898f2f51fbc696cef50d5d1ef5de184beb3301abddd6f',
     # [double], never [int]: an [int] parameter binds 15.49 as 15 and 0.5 as 0 before any check can see the figure (adversary e6b3762c-A2/A3),
     # so exclusive-short's 15 min cap and the 0..10080 range were judged on a rounded value. Whole numbers bind exactly as before.
     [double]$HeavySlotEtaMinutes = 20,
@@ -235,7 +236,7 @@ $script:BuildGuardDefaults = @{
     HostLogicalProcessors = 0
     PerJobPeakGB      = 0
     HeavySlotCmd         = ''
-    HeavySlotSha256      = '691efb4c2cc1b98cd5a7379e03a2bb5b9eebaa1174a03b11ee7a48741fc06534'
+    HeavySlotSha256      = '691efb4c2cc1b98cd5a7379e03a2bb5b9eebaa1174a03b11ee7a48741fc06534,a1a5421b1e9a11835f3898f2f51fbc696cef50d5d1ef5de184beb3301abddd6f'
     HeavySlotEtaMinutes  = 20
     HeavySlotWaitMinutes = 60
     HeavySlotDeadlineUtc = ''
@@ -1422,7 +1423,8 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
         catch { $actual = 'unreadable(' + ($_.Exception.Message -replace '\s+', ' ') + ')' }
     }
     $expected = ([string]$Options.HeavySlotSha256).Trim().ToLowerInvariant()
-    if ($actual -ne $expected) {
+    $expectedList = @($expected -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -cmatch '\A[0-9a-f]{64}\z' })
+    if ($actual -cnotmatch '\A[0-9a-f]{64}\z' -or -not ($expectedList -contains $actual)) {
         # Nothing is taken yet, but an ancestor's slot may be held until this guard ends, so the line is bounded (r8, 3e68ca85-A2).
         Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_REFUSED label={0} reason=pin-mismatch expected={1} actual={2} cli={3} utc={4}' -f $Label, $expected, $actual, $cli, [DateTime]::UtcNow.ToString('o'))
         exit 3
@@ -1471,7 +1473,7 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
     # then fails at once, never waiting on a stdout or stderr the guard inherited. What heavy-slot writes goes to the log.
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    $psi.Environment['HEAVY_SLOT_EXPECT_SHA256'] = $expected
+    $psi.Environment['HEAVY_SLOT_EXPECT_SHA256'] = $actual
     $psi.Environment['HEAVY_SLOT_EXPECT_KEEPER'] = '1'
     # A guarded build always takes the canonical machine slot: an inherited mutex name, slot count, state dir or keeper
     # owner would let it queue on other slots, or beside the canonical holder (r5b adversary A1).
