@@ -985,19 +985,34 @@ def analyze_directory(
         if has_results_json:
             expected_flavors = sorted(set(planned_by_flavor.keys()) | set(tel_by_flavor.keys()))
             flavor_paths: Dict[str, Path] = {}
+            missing_recorded_png: set = set()
             for fl in expected_flavors:
-                tel_entry = tel_by_flavor.get(fl) or {}
-                explicit_png = tel_entry.get("png_path")
-                if explicit_png:
-                    cand = Path(str(explicit_png))
+                # Never fall back to stale directory PNGs for uncaptured legs or missing/invalid recorded paths
+                if fl not in tel_by_flavor:
+                    continue
+                tel_entry = tel_by_flavor[fl]
+                if "png_path" in tel_entry:
+                    explicit_png = tel_entry.get("png_path")
+                    cand = Path(str(explicit_png)) if explicit_png else None
+                    if cand is not None and cand.is_file():
+                        flavor_paths[fl] = cand
+                    else:
+                        missing_recorded_png.add(fl)
+                        failures.append(
+                            f"{clip_name}/{fl}: recorded PNG path missing or invalid ({explicit_png!r})"
+                        )
+                else:
+                    planned_name = (planned_by_flavor.get(fl) or {}).get("png_name")
+                    cand = (png_dir / str(planned_name)) if planned_name else (png_dir / f"{clip_name}-{fl}.png")
                     if cand.is_file():
                         flavor_paths[fl] = cand
-                        continue
-                if fl in discovered_paths:
-                    flavor_paths[fl] = discovered_paths[fl]
+                    else:
+                        missing_recorded_png.add(fl)
+                        failures.append(f"{clip_name}/{fl}: expected PNG missing in {png_dir}")
         else:
             expected_flavors = sorted(discovered_paths.keys())
             flavor_paths = dict(discovered_paths)
+            missing_recorded_png = set()
 
         scene_type = (scene_types or {}).get(clip_name, "daytime").lower()
         if scene_type == "daytime":
@@ -1016,7 +1031,7 @@ def analyze_directory(
         for fl in sorted(planned_by_flavor.keys()):
             if fl not in tel_by_flavor:
                 failures.append(f"{clip_name}/{fl}: planned flavor leg missing from results.json")
-            if fl not in flavor_paths:
+            elif fl not in flavor_paths and fl not in missing_recorded_png:
                 failures.append(f"{clip_name}/{fl}: planned PNG missing in {png_dir}")
 
         for fl, tel in sorted(tel_by_flavor.items()):
@@ -1040,7 +1055,7 @@ def analyze_directory(
                 failures.append(f"{clip_name}/{fl}: GPU readback regression (GPU_RB={rb})")
             if pf > 0 and nr != pf:
                 failures.append(f"{clip_name}/{fl}: GPU Tex NR not 100% ({nr}/{pf})")
-            if fl not in flavor_paths and fl not in planned_by_flavor:
+            if fl not in flavor_paths and fl not in planned_by_flavor and fl not in missing_recorded_png:
                 failures.append(f"{clip_name}/{fl}: expected PNG missing in {png_dir}")
 
         # Pass 1: decode all present expected flavor PNGs and detect per-image boxes
@@ -1108,10 +1123,10 @@ def analyze_directory(
                     f"({metrics['shadow_crush_pct']}%)"
                 )
 
-        # Pass 3: pairwise MAE across all present flavors (fail closed if < 2 valid flavors)
+        # Pass 3: pairwise MAE across all present flavors (always require >= 2 valid flavors per clip)
         present = [fl for fl in CANONICAL_FLAVORS if fl in grids]
         planned_count = len(expected_flavors)
-        if (not has_results_json or planned_count >= 2) and len(present) < 2:
+        if len(present) < 2:
             failures.append(
                 f"{clip_name}: fewer than 2 valid flavors ({len(present)}/{max(planned_count, len(present))}) for pairwise comparison"
             )

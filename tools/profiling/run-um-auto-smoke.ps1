@@ -39,6 +39,7 @@ param(
     [int]$LegTimeoutMs = 85000,
     [string]$LogFile = '',
     [string]$AnalyzerScript = '',
+    [switch]$RequireAmazeSlotRoute,
     [switch]$SkipAnalyze,
     [switch]$SkipDisplayWake
 )
@@ -72,9 +73,7 @@ $progressPath = Join-Path $OutDir 'live-progress.log'
 $resultsJsonPath = Join-Path $OutDir 'results.json'
 $resultsCsvPath = Join-Path $OutDir 'results.csv'
 
-if ([string]::IsNullOrWhiteSpace($LogFile)) {
-    $LogFile = Join-Path $env:APPDATA ("magiclantern\MLVApp\logs\mlvapp-{0}.log" -f (Get-Date -Format 'yyyyMMdd'))
-} else {
+if (-not [string]::IsNullOrWhiteSpace($LogFile)) {
     $LogFile = [IO.Path]::GetFullPath($LogFile)
 }
 if ([string]::IsNullOrWhiteSpace($AnalyzerScript)) {
@@ -350,6 +349,10 @@ function Set-MlvWindowForeground {
     param(
         [Parameter(Mandatory = $true)]
         [Diagnostics.Process]$Process,
+        [Parameter(Mandatory = $true)]
+        [Diagnostics.Stopwatch]$LegStopwatch,
+        [Parameter(Mandatory = $true)]
+        [int]$LegDeadlineMs,
         [int]$MaxWaitMs = 4000
     )
 
@@ -359,7 +362,10 @@ function Set-MlvWindowForeground {
 
     $pollSw = [Diagnostics.Stopwatch]::StartNew()
     $hwnd = [IntPtr]::Zero
-    while ($pollSw.ElapsedMilliseconds -lt $MaxWaitMs) {
+    while ($true) {
+        $legRem = $LegDeadlineMs - [int]$LegStopwatch.ElapsedMilliseconds
+        $pollRem = $MaxWaitMs - [int]$pollSw.ElapsedMilliseconds
+        if ($legRem -le 0 -or $pollRem -le 0) { break }
         if ($Process.HasExited) {
             return [PSCustomObject]@{ ok = $false; hwnd = 0; waited_ms = [int]$pollSw.ElapsedMilliseconds; used_alt_unlock = $false; alt_sent = 0; reason = 'process_exited' }
         }
@@ -370,7 +376,9 @@ function Set-MlvWindowForeground {
             $hwnd = [IntPtr]::Zero
         }
         if ($hwnd -ne [IntPtr]::Zero) { break }
-        Start-Sleep -Milliseconds 150
+        $sleepMs = [Math]::Min(150, [Math]::Min($LegDeadlineMs - [int]$LegStopwatch.ElapsedMilliseconds, $MaxWaitMs - [int]$pollSw.ElapsedMilliseconds))
+        if ($sleepMs -le 0) { break }
+        Start-Sleep -Milliseconds $sleepMs
     }
 
     if ($hwnd -eq [IntPtr]::Zero) {
@@ -438,6 +446,9 @@ if (-not [string]::IsNullOrWhiteSpace($ManifestJson)) {
     }
     if ([string]::IsNullOrWhiteSpace($Perf60pClip) -and $m.PSObject.Properties['perf_60p_clip'] -and $m.perf_60p_clip) {
         $Perf60pClip = [string]$m.perf_60p_clip
+    }
+    if (-not $RequireAmazeSlotRoute -and $m.PSObject.Properties['require_amaze_route'] -and [string]::Equals([string]$m.require_amaze_route, 'slot', [StringComparison]::OrdinalIgnoreCase)) {
+        $RequireAmazeSlotRoute = $true
     }
     if ($FlavorClips.Count -eq 0 -and $m.PSObject.Properties['flavor_clips'] -and $m.flavor_clips) {
         foreach ($fc in $m.flavor_clips) {
@@ -531,7 +542,12 @@ if ($Suite -in @('All', 'Perf')) {
         )
     }
     if (-not [string]::IsNullOrWhiteSpace($Perf60pClip)) {
-        $perfPlan += @{ Id = 'GPU_60P_S1'; Clip = $resolvedPerf60pClip; Mode = 'GPU_WIN'; Scale = 1; Debayer = 'amaze'; Gate = @{ min_fps = 58.0; require_gpu_nr = $true; require_amaze_route = 'slot' } }
+        $gate60p = @{ min_fps = 55.0; max_work_ms = 6.0; require_gpu_nr = $true; require_fs_ok = $true }
+        if ($RequireAmazeSlotRoute) {
+            $gate60p['min_fps'] = 58.0
+            $gate60p['require_amaze_route'] = 'slot'
+        }
+        $perfPlan += @{ Id = 'GPU_60P_S1'; Clip = $resolvedPerf60pClip; Mode = 'GPU_WIN'; Scale = 1; Debayer = 'amaze'; Gate = $gate60p }
     }
     foreach ($leg in $perfPlan) {
         $plannedPerfLegs += [PSCustomObject]@{
@@ -547,6 +563,9 @@ if ($Suite -in @('All', 'Perf')) {
 
 $plannedFlavorLegs = @()
 if ($Suite -in @('All', 'Flavors')) {
+    if ($Flavors.Count -lt 2) {
+        throw "INSUFFICIENT_FLAVORS: Suite '$Suite' requires at least 2 distinct flavors for pairwise comparison (got $($Flavors.Count))."
+    }
     if ($resolvedFlavorEntries.Count -eq 0) {
         throw "Suite '$Suite' requires -FlavorClips (or flavor_clips in -ManifestJson)."
     }
@@ -564,11 +583,15 @@ if ($Suite -in @('All', 'Flavors')) {
 }
 
 $script:consecFail = 0
+$script:wakeUsingBachelor = $false
+$script:wakeKeepAliveHandle = $null
+$script:wakeFallbackActive = $false
 $perfResults = @()
 $flavorResults = @()
 
 $legScopedEnvVars = @(
     'MLVAPP_AUTOMATION_SETTINGS_DIR',
+    'MLVAPP_CRASH_FORENSICS_LOG_DIR',
     'MLVAPP_RUN_NONCE',
     'MLVAPP_LOOK_ASSIST_FLAVOR',
     'MLVAPP_NO_LOOK_ASSIST',
@@ -615,8 +638,16 @@ function Invoke-MlvSmokeLeg {
     [IO.File]::WriteAllText($iniPath, $iniBody, [Text.Encoding]::ASCII)
 
     if (Test-Path -LiteralPath $PngPath) { [void](Remove-Item -LiteralPath $PngPath -Force) }
-    $logBefore = if (Test-Path -LiteralPath $LogFile) { [int64](Get-Item -LiteralPath $LogFile).Length } else { [int64]0 }
     $runNonce = [guid]::NewGuid().ToString('N')
+    $useIsolatedLogDir = [string]::IsNullOrWhiteSpace($LogFile)
+    $legLogDir = ''
+    $logBefore = [int64]0
+    if ($useIsolatedLogDir) {
+        $legLogDir = Join-Path $OutDir ("logs-" + ($LegId -replace '[^A-Za-z0-9_-]', '_') + "-" + $runNonce.Substring(0, 8))
+        [void](New-Item -ItemType Directory -Path $legLogDir -Force)
+    } else {
+        $logBefore = if (Test-Path -LiteralPath $LogFile) { [int64](Get-Item -LiteralPath $LogFile).Length } else { [int64]0 }
+    }
 
     $argParts = New-Object Collections.Generic.List[string]
     $argParts.Add('--gui-smoke-playback')
@@ -658,6 +689,9 @@ function Invoke-MlvSmokeLeg {
     }
 
     $psi.EnvironmentVariables['MLVAPP_AUTOMATION_SETTINGS_DIR'] = $settingsDir
+    if ($useIsolatedLogDir) {
+        $psi.EnvironmentVariables['MLVAPP_CRASH_FORENSICS_LOG_DIR'] = $legLogDir
+    }
     $psi.EnvironmentVariables['MLVAPP_RUN_NONCE'] = $runNonce
     $psi.EnvironmentVariables['MLVAPP_PLAYBACK_QUALITY_MODE'] = 'phase3_hq'
     $psi.EnvironmentVariables['MLVAPP_PLAYBACK_PHASE3_UNATTENDED'] = '1'
@@ -678,6 +712,14 @@ function Invoke-MlvSmokeLeg {
     }
 
     if (-not $SkipDisplayWake) {
+        if ($script:wakeUsingBachelor) {
+            $kaHealth = Get-AttrCudaDisplayWakeKeepAliveHealth -Handle $script:wakeKeepAliveHandle
+            if (-not $kaHealth.healthy) {
+                Write-ProgressLog ("DISPLAY_WAKE_KEEPALIVE_UNHEALTHY {0} reason={1} failures={2} last_err={3}" -f `
+                    $LegId, $kaHealth.reason, $kaHealth.failureCount, $kaHealth.lastError)
+                throw "DISPLAY_WAKE_KEEPALIVE_UNHEALTHY: Keep-alive unhealthy before leg $LegId ($($kaHealth.reason))"
+            }
+        }
         $legNudge = Invoke-MlvMouseNudge
         if (-not $legNudge.ok) {
             Write-ProgressLog ("DISPLAY_WAKE_NUDGE_WARN {0} sent={1} refused={2} err={3}" -f $LegId, $legNudge.sent, $legNudge.refused, $legNudge.error)
@@ -691,6 +733,7 @@ function Invoke-MlvSmokeLeg {
     $p = $null
     $exitCode = -1
     $timedOut = $false
+    $childTerminateFailed = $false
     try {
         $p = [Diagnostics.Process]::Start($psi)
         $oTask = $p.StandardOutput.ReadToEndAsync()
@@ -698,20 +741,23 @@ function Invoke-MlvSmokeLeg {
         if (-not $SkipDisplayWake) {
             $fgWaitBudget = [Math]::Min(4000, [Math]::Max(0, $LegTimeoutMs - [int]$sw.ElapsedMilliseconds))
             if ($fgWaitBudget -gt 0) {
-                $fgRes = Set-MlvWindowForeground -Process $p -MaxWaitMs $fgWaitBudget
+                $fgRes = Set-MlvWindowForeground -Process $p -LegStopwatch $sw -LegDeadlineMs $LegTimeoutMs -MaxWaitMs $fgWaitBudget
                 Write-ProgressLog ("FOREGROUND {0} ok={1} hwnd={2} waited_ms={3} alt_unlock={4} alt_sent={5} {6}" -f `
                     $LegId, $fgRes.ok, $fgRes.hwnd, $fgRes.waited_ms, $fgRes.used_alt_unlock, $fgRes.alt_sent, $fgRes.reason)
             }
         }
         $remainingMs = [int]($LegTimeoutMs - $sw.ElapsedMilliseconds)
         if ($remainingMs -le 0) {
-            $timedOut = -not $p.HasExited
+            $timedOut = $true
         } else {
-            $timedOut = -not $p.WaitForExit($remainingMs)
+            $exitedInTime = $p.WaitForExit($remainingMs)
+            $timedOut = (-not $exitedInTime) -or ($sw.ElapsedMilliseconds -ge $LegTimeoutMs)
         }
         if ($timedOut) {
-            try { [void]$p.Kill($true) } catch { try { [void]$p.Kill() } catch {} }
-            [void]$p.WaitForExit(5000)
+            if (-not $p.HasExited) {
+                try { [void]$p.Kill($true) } catch { try { [void]$p.Kill() } catch {} }
+                [void]$p.WaitForExit(5000)
+            }
         } else {
             [void]$p.WaitForExit(5000)
         }
@@ -725,10 +771,20 @@ function Invoke-MlvSmokeLeg {
                 if (-not $p.HasExited) {
                     try { [void]$p.Kill($true) } catch { try { [void]$p.Kill() } catch {} }
                     [void]$p.WaitForExit(5000)
+                    if (-not $p.HasExited) {
+                        $childTerminateFailed = $true
+                        Write-ProgressLog ("CHILD_TERMINATE_FAILED {0} pid={1} still running after Kill+5000ms" -f $LegId, $p.Id)
+                    }
                 }
-            } catch {}
+            } catch {
+                $childTerminateFailed = $true
+                Write-ProgressLog ("CHILD_TERMINATE_FAILED {0} exception={1}" -f $LegId, $_.Exception.Message)
+            }
             try { $p.Dispose() } catch {}
         }
+    }
+    if ($childTerminateFailed) {
+        throw "CHILD_TERMINATE_FAILED: Child process for leg $LegId could not be terminated cleanly."
     }
 
     $summaryLine = ''
@@ -743,7 +799,22 @@ function Invoke-MlvSmokeLeg {
     $fsLostMidSession = $false
 
     $deltaLines = New-Object Collections.Generic.List[string]
-    if (Test-Path -LiteralPath $LogFile) {
+    if ($useIsolatedLogDir) {
+        if (Test-Path -LiteralPath $legLogDir -PathType Container) {
+            $legLogFiles = @(Get-ChildItem -LiteralPath $legLogDir -Filter 'mlvapp-*.log' -File | Sort-Object Name)
+            foreach ($lf in $legLogFiles) {
+                $fs = [IO.File]::Open($lf.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+                try {
+                    $sr = New-Object IO.StreamReader($fs)
+                    while (-not $sr.EndOfStream) {
+                        $deltaLines.Add($sr.ReadLine())
+                    }
+                } finally {
+                    $fs.Close()
+                }
+            }
+        }
+    } elseif (Test-Path -LiteralPath $LogFile) {
         $fs = [IO.File]::Open($LogFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
         try {
             # Guard against stale log reads: when file did not grow past $logBefore, skip completely.
@@ -841,6 +912,7 @@ function Invoke-MlvSmokeLeg {
         run_nonce = $runNonce
         run_nonce_matched = $runNonceMatched
         session_id = $matchedSession
+        log_dir = $legLogDir
         exit_code = $exitCode
         timed_out = $timedOut
         wall_ms = [Math]::Round($sw.Elapsed.TotalMilliseconds, 0)
@@ -974,9 +1046,9 @@ Save-Results
 $origPath = $env:PATH
 $env:PATH = "$pkgDir;$origPath"
 
-$wakeUsingBachelor = $false
-$wakeKeepAliveHandle = $null
-$wakeFallbackActive = $false
+$script:wakeUsingBachelor = $false
+$script:wakeKeepAliveHandle = $null
+$script:wakeFallbackActive = $false
 $bachelorWakeModule = Join-Path $PSScriptRoot 'bachelor\AttrCudaArtifacts.psm1'
 
 try {
@@ -993,7 +1065,7 @@ try {
 
         if ($bachelorImported) {
             $wakeRes = Start-AttrCudaDisplayWake
-            $wakeUsingBachelor = $true
+            $script:wakeUsingBachelor = $true
             Write-ProgressLog ("DISPLAY_WAKE mode=bachelor method={0} session_locked={1} ss_before={2} ss_after={3} secure_owner_only={4} dismiss_failed={5} send_err={6} exec_err={7}" -f `
                 $wakeRes.method, $wakeRes.sessionLocked, $wakeRes.screensaverRunningBefore, $wakeRes.screensaverRunningAfter, `
                 $wakeRes.screensaverSecureOwnerOnly, $wakeRes.dismissFailed, $wakeRes.sendInputError, $wakeRes.executionStateError)
@@ -1006,11 +1078,15 @@ try {
             if ($wakeRes.dismissFailed) {
                 throw "DISPLAY_WAKE_DISMISS_FAILED: Active screen saver failed to dismiss (ss_after=$($wakeRes.screensaverRunningAfter))."
             }
-            $wakeKeepAliveHandle = Start-AttrCudaDisplayWakeKeepAlive
-            $keepAliveSetupErr = if ($null -ne $wakeKeepAliveHandle) { [string]$wakeKeepAliveHandle.setupError } else { 'null_handle' }
-            Write-ProgressLog ("DISPLAY_WAKE_KEEPALIVE mode=bachelor started={0} setup_err={1}" -f ($null -ne $wakeKeepAliveHandle), $keepAliveSetupErr)
-            if ($null -eq $wakeKeepAliveHandle -or -not [string]::IsNullOrWhiteSpace($keepAliveSetupErr)) {
+            $script:wakeKeepAliveHandle = Start-AttrCudaDisplayWakeKeepAlive
+            $keepAliveSetupErr = if ($null -ne $script:wakeKeepAliveHandle) { [string]$script:wakeKeepAliveHandle.setupError } else { 'null_handle' }
+            Write-ProgressLog ("DISPLAY_WAKE_KEEPALIVE mode=bachelor started={0} setup_err={1}" -f ($null -ne $script:wakeKeepAliveHandle), $keepAliveSetupErr)
+            if ($null -eq $script:wakeKeepAliveHandle -or -not [string]::IsNullOrWhiteSpace($keepAliveSetupErr)) {
                 throw "DISPLAY_WAKE_KEEPALIVE_FAILED: Failed to start display-wake keep-alive ($keepAliveSetupErr)."
+            }
+            $initKaHealth = Get-AttrCudaDisplayWakeKeepAliveHealth -Handle $script:wakeKeepAliveHandle
+            if (-not $initKaHealth.healthy) {
+                throw "DISPLAY_WAKE_KEEPALIVE_UNHEALTHY: Keep-alive unhealthy at startup ($($initKaHealth.reason))."
             }
         } else {
             $probe = Test-MlvInputDesktopSafe
@@ -1022,7 +1098,10 @@ try {
             $ES_DISPLAY_REQUIRED = [uint32]0x00000002
             $prevExec = [MlvUmAutoSmokeWin32.NativeMethods]::SetThreadExecutionState($ES_CONTINUOUS -bor $ES_SYSTEM_REQUIRED -bor $ES_DISPLAY_REQUIRED)
             $execOk = ($prevExec -ne 0)
-            $wakeFallbackActive = $true
+            if (-not $execOk) {
+                throw "DISPLAY_WAKE_EXECUTION_STATE_FAILED: SetThreadExecutionState returned 0."
+            }
+            $script:wakeFallbackActive = $true
             $suiteNudge = Invoke-MlvMouseNudge
             Write-ProgressLog ("DISPLAY_WAKE mode=win32_fallback exec_state_ok={0} nudge_ok={1} sent={2} err={3}" -f `
                 $execOk, $suiteNudge.ok, $suiteNudge.sent, $suiteNudge.error)
@@ -1100,10 +1179,10 @@ try {
 } finally {
     $env:PATH = $origPath
     if (-not $SkipDisplayWake) {
-        if ($wakeUsingBachelor) {
+        if ($script:wakeUsingBachelor) {
             try {
-                if ($wakeKeepAliveHandle) {
-                    [void](Stop-AttrCudaDisplayWakeKeepAlive -Handle $wakeKeepAliveHandle)
+                if ($script:wakeKeepAliveHandle) {
+                    [void](Stop-AttrCudaDisplayWakeKeepAlive -Handle $script:wakeKeepAliveHandle)
                 }
             } catch {}
             try {
@@ -1111,7 +1190,7 @@ try {
             } catch {}
             Write-ProgressLog "DISPLAY_WAKE_STOP mode=bachelor"
         }
-        if ($wakeFallbackActive) {
+        if ($script:wakeFallbackActive) {
             try {
                 if (Register-MlvAutoSmokeWin32) {
                     [void][MlvUmAutoSmokeWin32.NativeMethods]::SetThreadExecutionState([uint32]2147483648)

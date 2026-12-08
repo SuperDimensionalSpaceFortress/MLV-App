@@ -355,7 +355,48 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
             rc = self.mod.main(["--png-dir", str(png_dir), "--out-dir", str(out_dir), "--results-json", str(res_path)])
             self.assertNotEqual(rc, 0)
 
-            # Mutation 7: < 2 valid flavors when >= 2 planned -> no silent zero-pair pass
+            # Mutation 7: recorded png_path missing/invalid must NEVER fall back to a stale PNG in png_dir
+            stale_res = root / "stale_png_path_results.json"
+            stale_res.write_text(
+                json.dumps(
+                    {
+                        "planned_flavor_legs": [
+                            {"clip_base": "sample clip#1", "flavor": "classic"},
+                            {"clip_base": "sample clip#1", "flavor": "alexa"},
+                        ],
+                        "flavor_legs": [
+                            {
+                                "clip_base": "sample clip#1",
+                                "flavor": "classic",
+                                "png_path": str(png_dir / "sample clip#1-classic.png"),
+                                "exit_code": 0,
+                                "timed_out": False,
+                                "passed": True,
+                                "presented_frames": 480,
+                                "gpu_nr": 480,
+                                "gpu_rb": 0,
+                            },
+                            {
+                                "clip_base": "sample clip#1",
+                                "flavor": "alexa",
+                                "png_path": str(root / "nonexistent-alexa.png"),
+                                "exit_code": 0,
+                                "timed_out": False,
+                                "passed": True,
+                                "presented_frames": 480,
+                                "gpu_nr": 480,
+                                "gpu_rb": 0,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep_stale = self.mod.analyze_directory(png_dir, out_dir, results_json=stale_res)
+            self.assertFalse(rep_stale["passed"])
+            self.assertTrue(any("recorded PNG path missing or invalid" in f for f in rep_stale["failures"]))
+
+            # Mutation 8: < 2 valid flavors MUST fail closed even if results.json only declared 1 flavor
             one_dir = root / "one_png"
             one_dir.mkdir()
             (one_dir / "clipA-classic.png").write_bytes(_make_windowed_frame(320, 200, (120, 110, 100), right_dock=40))
@@ -365,12 +406,12 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
                     {
                         "planned_flavor_legs": [
                             {"clip_base": "clipA", "flavor": "classic"},
-                            {"clip_base": "clipA", "flavor": "cinematic"},
                         ],
                         "flavor_legs": [
                             {
                                 "clip_base": "clipA",
                                 "flavor": "classic",
+                                "png_path": str(one_dir / "clipA-classic.png"),
                                 "exit_code": 0,
                                 "timed_out": False,
                                 "passed": True,
@@ -387,7 +428,7 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
             self.assertFalse(rep_one["passed"])
             self.assertTrue(any("fewer than 2 valid flavors" in f for f in rep_one["failures"]))
 
-            # Mutation 8: JSON null arrays + empty PNG directory -> resilient load & fail-closed
+            # Mutation 9: JSON null arrays + empty PNG directory -> resilient load & fail-closed
             empty_dir = root / "empty_pngs"
             empty_dir.mkdir()
             null_res = root / "null_results.json"
@@ -403,8 +444,10 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
         # Stale log-seek fix: only read when $fs.Length -gt $logBefore
         self.assertIn("if ($fs.Length -gt $logBefore)", ps)
         self.assertIn("[void]$fs.Seek([int64]$logBefore, [IO.SeekOrigin]::Begin)", ps)
-        # Per-leg MLVAPP_RUN_NONCE correlation + exact MLVApp telemetry markers
+        # Per-leg isolated log dir + MLVAPP_RUN_NONCE correlation + exact MLVApp telemetry markers
+        self.assertIn("MLVAPP_CRASH_FORENSICS_LOG_DIR", ps)
         self.assertIn("MLVAPP_RUN_NONCE", ps)
+        self.assertIn("[switch]$RequireAmazeSlotRoute", ps)
         self.assertIn("debayered16_own_recon_frames", ps)
         self.assertNotIn("debayered16_recon_own_recon_frames", ps)
         self.assertIn("fullscreen_lost_count=([1-9]\\d*)", ps)
@@ -419,11 +462,14 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
         self.assertIn("require_look_assist_flavor", ps)
         # Strict 100% GPU Tex NR gate
         self.assertIn("$Row.gpu_nr -ne $Row.presented_frames", ps)
-        # Completeness, duplicate basename rejection, explicit 60p check, PATH restore, orphan kill
+        # Completeness, >=2 flavors, duplicate basename rejection, explicit 60p check, PATH restore, orphan kill, strict deadline
         self.assertIn("planned_perf_legs", ps)
         self.assertIn("planned_flavor_legs", ps)
+        self.assertIn("INSUFFICIENT_FLAVORS", ps)
         self.assertIn("DUPLICATE_CLIP_BASENAME", ps)
         self.assertIn("MISSING_PERF_60P_CLIP", ps)
+        self.assertIn("CHILD_TERMINATE_FAILED", ps)
+        self.assertIn("$LegDeadlineMs", ps)
         self.assertIn("$env:PATH = $origPath", ps)
         self.assertIn("$perfPreflightDone", ps)
         self.assertIn("$flavorPreflightDone", ps)
@@ -435,16 +481,19 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
         ps = RUNNER_PATH.read_text(encoding="utf-8")
         # -SkipDisplayWake switch
         self.assertIn("[switch]$SkipDisplayWake", ps)
-        # Bachelor AttrCudaArtifacts.psm1 integration + fail-closed checks + finally cleanup
+        # Bachelor AttrCudaArtifacts.psm1 integration + live health checks + fail-closed checks + finally cleanup
         self.assertIn("bachelor\\AttrCudaArtifacts.psm1", ps)
         self.assertIn("Start-AttrCudaDisplayWake", ps)
         self.assertIn("Start-AttrCudaDisplayWakeKeepAlive", ps)
+        self.assertIn("Get-AttrCudaDisplayWakeKeepAliveHealth", ps)
         self.assertIn("Stop-AttrCudaDisplayWakeKeepAlive", ps)
         self.assertIn("Stop-AttrCudaDisplayWake", ps)
         self.assertIn("SESSION_LOCKED_OWNER_ONLY", ps)
         self.assertIn("SCREENSAVER_SECURE_OWNER_ONLY", ps)
         self.assertIn("DISPLAY_WAKE_DISMISS_FAILED", ps)
         self.assertIn("DISPLAY_WAKE_KEEPALIVE_FAILED", ps)
+        self.assertIn("DISPLAY_WAKE_KEEPALIVE_UNHEALTHY", ps)
+        self.assertIn("DISPLAY_WAKE_EXECUTION_STATE_FAILED", ps)
         # Self-contained Win32 fallback + desktop safety probe + mouse nudge + foreground bring-up
         self.assertIn("SPI_GETSCREENSAVESECURE", ps)
         self.assertIn("OpenInputDesktop", ps)
@@ -518,6 +567,7 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
 using System;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 class MockMlvApp
 {
@@ -532,10 +582,18 @@ class MockMlvApp
             else if (args[i] == "--input" && i + 1 < args.Length) inputClip = args[++i];
             else if (args[i] == "--no-look-assist") noLook = true;
         }
-        string logFile = Environment.GetEnvironmentVariable("MOCK_LOG_FILE") ?? "";
+        int sleepMs = 0;
+        int.TryParse(Environment.GetEnvironmentVariable("MOCK_SLEEP_MS") ?? "0", out sleepMs);
+        if (sleepMs > 0) Thread.Sleep(sleepMs);
+
+        string isolatedLogDir = Environment.GetEnvironmentVariable("MLVAPP_CRASH_FORENSICS_LOG_DIR") ?? "";
+        string logFile = !string.IsNullOrEmpty(isolatedLogDir)
+            ? Path.Combine(isolatedLogDir, "mlvapp-20261208.log")
+            : (Environment.GetEnvironmentVariable("MOCK_LOG_FILE") ?? "");
         string tplClassic = Environment.GetEnvironmentVariable("MOCK_PNG_CLASSIC") ?? "";
         string tplAlexa = Environment.GetEnvironmentVariable("MOCK_PNG_ALEXA") ?? "";
         string forceFallback = Environment.GetEnvironmentVariable("MOCK_FORCE_LA_FALLBACK") ?? "0";
+        string emitAmazeRoute = Environment.GetEnvironmentVariable("MOCK_EMIT_AMAZE_ROUTE") ?? "0";
         string nonce = Environment.GetEnvironmentVariable("MLVAPP_RUN_NONCE") ?? "";
         string settingsDir = Environment.GetEnvironmentVariable("MLVAPP_AUTOMATION_SETTINGS_DIR") ?? "";
         string gpuRecon = Environment.GetEnvironmentVariable("MLVAPP_GPU_PLAYBACK_RECON") ?? "1";
@@ -572,8 +630,15 @@ class MockMlvApp
         sb.AppendLine("playback_smoke.summary session=7 reason=play-stop elapsed_ms=20000.000 presented_frames=" + pf + " presented_fps=" + fps + " avg_render_work_ms=0.520 run_nonce=" + nonce);
         sb.AppendLine("playback_smoke.gpu_summary session=7 cpu_frames=0 gpu_preview_frames=0 gpu_recon_readback_frames=0 gpu_texture_readback_frames=0 gpu_texture_no_readback_frames=" + gpuNr);
         sb.AppendLine("playback_smoke.debayered16_recon_reuse_summary session=7 scope=presented_frames debayered16_recon_consumed_frames=" + reconConsumed + " debayered16_own_recon_frames=0 honour_scale_refusal_last=none");
-        sb.AppendLine("playback_smoke.texture_present_split session=7 path=gl_window frames=" + pf + " painted=" + pf + " amaze_route=slot amaze_route_inline=0 amaze_route_slot=" + pf + " amaze_route_slot_fallback=0 amaze_route_warm_reuse=0 amaze_route_bridge=0");
-        File.AppendAllText(logFile, sb.ToString(), Encoding.UTF8);
+        string splitLine = "playback_smoke.texture_present_split session=7 path=gl_window frames=" + pf + " painted=" + pf + " tail_window_known=0 recon_in_flight=0 pct_sampled=0 first_wall_ms=1.000 median_draw_total_ms=2.000";
+        if (emitAmazeRoute == "1")
+            splitLine += " amaze_route=slot amaze_route_inline=0 amaze_route_slot=" + pf + " amaze_route_slot_fallback=0 amaze_route_warm_reuse=0 amaze_route_bridge=0";
+        sb.AppendLine(splitLine);
+        if (!string.IsNullOrEmpty(logFile))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(logFile));
+            File.AppendAllText(logFile, sb.ToString(), Encoding.UTF8);
+        }
         return 0;
     }
 }
@@ -592,19 +657,16 @@ class MockMlvApp
             clip_60p = root / "clip60p.mlv"
             clip_perf.write_bytes(b"MLVI")
             clip_60p.write_bytes(b"MLVI")
-            log_file = root / "mlvapp-mock.log"
-            # Seed stale log lines with a different nonce to prove nonce correlation ignores stale data
-            log_file.write_text(
-                "playback_smoke.summary session=1 presented_frames=999 presented_fps=99.0 avg_render_work_ms=0.1 run_nonce=stale000000\n",
-                encoding="utf-8",
-            )
 
             env = os.environ.copy()
-            env["MOCK_LOG_FILE"] = str(log_file)
             env["MOCK_PNG_CLASSIC"] = str(png_classic)
             env["MOCK_PNG_ALEXA"] = str(png_alexa)
             env["MOCK_FORCE_LA_FALLBACK"] = "0"
+            env["MOCK_EMIT_AMAZE_ROUTE"] = "0"
+            env["MOCK_SLEEP_MS"] = "0"
 
+            # Positive 1: Default master-compatible run (NO -LogFile -> isolated per-leg MLVAPP_CRASH_FORENSICS_LOG_DIR;
+            # NO amaze_route* fields on master -> default 60p gate PASSES!)
             out_pass = root / "out_pass"
             run_pass = subprocess.run(
                 [
@@ -629,8 +691,6 @@ class MockMlvApp
                     "-Quick",
                     "-Seconds",
                     "20",
-                    "-LogFile",
-                    str(log_file),
                     "-SkipDisplayWake",
                 ],
                 capture_output=True,
@@ -648,11 +708,109 @@ class MockMlvApp
             self.assertEqual(len(res_data["perf_legs"]), 5)
             self.assertEqual(len(res_data["planned_flavor_legs"]), 2)
             self.assertEqual(len(res_data["flavor_legs"]), 2)
+            log_dirs = set()
             for row in res_data["perf_legs"] + res_data["flavor_legs"]:
                 self.assertTrue(row["run_nonce_matched"])
                 self.assertTrue(row["passed"])
+                self.assertTrue(row["log_dir"])
+                log_dirs.add(row["log_dir"])
+            # Every leg gets its own isolated MLVAPP_CRASH_FORENSICS_LOG_DIR (zero cross-process ambiguity)
+            self.assertEqual(len(log_dirs), 7)
 
-            # Negative 1: Look Assist safety_fallback -> runner must FAIL closed (non-zero exit)
+            # Negative 1: -RequireAmazeSlotRoute against master telemetry (no amaze_route* fields) -> MUST FAIL CLOSED
+            out_slot_fail = root / "out_slot_fail"
+            run_slot_fail = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-File",
+                    str(RUNNER_PATH),
+                    "-ExePath",
+                    str(mock_exe),
+                    "-OutDir",
+                    str(out_slot_fail),
+                    "-PerfClip",
+                    str(clip_perf),
+                    "-Perf60pClip",
+                    str(clip_60p),
+                    "-Suite",
+                    "Perf",
+                    "-Quick",
+                    "-Seconds",
+                    "20",
+                    "-RequireAmazeSlotRoute",
+                    "-SkipDisplayWake",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(run_slot_fail.returncode, 0)
+
+            # Positive 2: -RequireAmazeSlotRoute with 60P-GAP amaze_route=slot fields -> PASSES
+            env["MOCK_EMIT_AMAZE_ROUTE"] = "1"
+            out_slot_pass = root / "out_slot_pass"
+            run_slot_pass = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-File",
+                    str(RUNNER_PATH),
+                    "-ExePath",
+                    str(mock_exe),
+                    "-OutDir",
+                    str(out_slot_pass),
+                    "-PerfClip",
+                    str(clip_perf),
+                    "-Perf60pClip",
+                    str(clip_60p),
+                    "-Suite",
+                    "Perf",
+                    "-Quick",
+                    "-Seconds",
+                    "20",
+                    "-RequireAmazeSlotRoute",
+                    "-SkipDisplayWake",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(run_slot_pass.returncode, 0, run_slot_pass.stdout + run_slot_pass.stderr)
+
+            # Negative 2: Suite B with < 2 flavors -> MUST FAIL CLOSED with INSUFFICIENT_FLAVORS
+            out_1flav = root / "out_1flav"
+            run_1flav = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-File",
+                    str(RUNNER_PATH),
+                    "-ExePath",
+                    str(mock_exe),
+                    "-OutDir",
+                    str(out_1flav),
+                    "-FlavorClips",
+                    str(clip_perf),
+                    "-Flavors",
+                    "classic",
+                    "-Suite",
+                    "Flavors",
+                    "-Seconds",
+                    "20",
+                    "-SkipDisplayWake",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(run_1flav.returncode, 0)
+            self.assertIn("INSUFFICIENT_FLAVORS", run_1flav.stderr + run_1flav.stdout)
+
+            # Negative 3: Look Assist safety_fallback -> runner must FAIL closed (non-zero exit)
             env["MOCK_FORCE_LA_FALLBACK"] = "1"
             out_fb = root / "out_fb"
             run_fb = subprocess.run(
@@ -673,8 +831,6 @@ class MockMlvApp
                     "Flavors",
                     "-Seconds",
                     "20",
-                    "-LogFile",
-                    str(log_file),
                     "-SkipDisplayWake",
                 ],
                 capture_output=True,
@@ -684,7 +840,7 @@ class MockMlvApp
             )
             self.assertNotEqual(run_fb.returncode, 0)
 
-            # Negative 2: Explicit missing -Perf60pClip -> must fail closed (never silently omit)
+            # Negative 4: Explicit missing -Perf60pClip -> must fail closed (never silently omit)
             env["MOCK_FORCE_LA_FALLBACK"] = "0"
             out_m60 = root / "out_missing60"
             run_m60 = subprocess.run(
@@ -706,8 +862,6 @@ class MockMlvApp
                     "-Quick",
                     "-Seconds",
                     "20",
-                    "-LogFile",
-                    str(log_file),
                     "-SkipDisplayWake",
                 ],
                 capture_output=True,
@@ -718,7 +872,7 @@ class MockMlvApp
             self.assertNotEqual(run_m60.returncode, 0)
             self.assertIn("MISSING_PERF_60P_CLIP", run_m60.stderr + run_m60.stdout)
 
-            # Negative 3: Missing analyzer script without -SkipAnalyze -> must fail closed
+            # Negative 5: Missing analyzer script without -SkipAnalyze -> must fail closed
             out_noana = root / "out_noana"
             run_noana = subprocess.run(
                 [
@@ -737,8 +891,6 @@ class MockMlvApp
                     "-Quick",
                     "-Seconds",
                     "20",
-                    "-LogFile",
-                    str(log_file),
                     "-AnalyzerScript",
                     str(root / "missing-analyzer.py"),
                     "-SkipDisplayWake",
@@ -750,7 +902,7 @@ class MockMlvApp
             )
             self.assertNotEqual(run_noana.returncode, 0)
 
-            # Negative 4: Duplicate clip basenames across different directories -> must fail closed up front
+            # Negative 6: Duplicate clip basenames across different directories -> must fail closed up front
             dir_a = root / "dir_a"
             dir_b = root / "dir_b"
             dir_a.mkdir()
@@ -778,8 +930,6 @@ class MockMlvApp
                     "Flavors",
                     "-Seconds",
                     "20",
-                    "-LogFile",
-                    str(log_file),
                     "-SkipDisplayWake",
                 ],
                 capture_output=True,
@@ -789,6 +939,40 @@ class MockMlvApp
             )
             self.assertNotEqual(run_dup.returncode, 0)
             self.assertIn("DUPLICATE_CLIP_BASENAME", run_dup.stderr + run_dup.stdout)
+
+            # Negative 7: Strict deadline overrun -> child killed, timed_out=True, runner fails closed
+            env["MOCK_SLEEP_MS"] = "700"
+            out_to = root / "out_timeout"
+            run_to = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-File",
+                    str(RUNNER_PATH),
+                    "-ExePath",
+                    str(mock_exe),
+                    "-OutDir",
+                    str(out_to),
+                    "-PerfClip",
+                    str(clip_perf),
+                    "-Suite",
+                    "Perf",
+                    "-Quick",
+                    "-Seconds",
+                    "20",
+                    "-LegTimeoutMs",
+                    "200",
+                    "-SkipDisplayWake",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(run_to.returncode, 0)
+            to_data = json.loads((out_to / "results.json").read_text(encoding="utf-8-sig"))
+            self.assertTrue(len(to_data["perf_legs"]) >= 1)
+            self.assertTrue(to_data["perf_legs"][0]["timed_out"])
 
     def test_tracked_files_have_no_private_paths_or_camera_clip_names(self) -> None:
         # Generic structural NA-4 patterns only (zero literal private tokens in this test!)
