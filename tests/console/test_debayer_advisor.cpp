@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <new>
 #include <random>
 #include <vector>
@@ -662,6 +663,24 @@ TEST(DebayerAdvisor, TheStrideCapsTheQuadsVisited)
     ASSERT_TRUE(st.samplesVisited > kDebayerAdvisorMaxQuads / 2);
     ASSERT_EQ(0.0, st.noise);
     ASSERT_EQ(0.0, st.edgeDensity);
+}
+
+TEST(DebayerAdvisor, WideIntWhiteBlackLevelsDoNotOverflowNoiseSpan)
+{
+    const int w = 64, h = 64;
+    const int maxWhite = std::numeric_limits<int>::max();
+    const std::vector<uint16_t> frame = syntheticFrame(w, h, 4000.0, 200.0, 31u);
+    const FrameStats st = analyzeBayerFrame(frame.data(), w, h, -2, maxWhite);
+    ASSERT_TRUE(st.valid);
+    ASSERT_TRUE(std::isfinite(st.noise));
+    ASSERT_TRUE(st.noise > 0.0);
+    const double expectedSpan = static_cast<double>(maxWhite) - (-2.0);
+    ASSERT_NEAR(200.0 / expectedSpan, st.noise, 1e-6);
+
+    const FrameStats extreme = analyzeBayerFrame(frame.data(), w, h, std::numeric_limits<int>::min(), maxWhite);
+    ASSERT_TRUE(extreme.valid);
+    ASSERT_TRUE(std::isfinite(extreme.noise));
+    ASSERT_TRUE(extreme.noise > 0.0);
 }
 
 TEST(DebayerAdvisor, TheAnalysedFramesAreFirstMiddleLast)
