@@ -123,15 +123,25 @@ public:
     }
 
     /* Producer: the write of `claim` is launched (ok: Ready) or failed (Free). False, and nothing changes, unless the
-     * claim's slot is still being written for that same claim. */
+     * claim's slot is still being written for that same claim. If `ok` is true but a newer frame has already been
+     * shown via `noteShown` (superseded), the claim is retired and the slot is released to Free instead of publishing
+     * a dead Ready slot. */
     bool endWrite( const WriteClaim &claim, bool ok )
     {
         if( !claim.valid() ) return false;
         const int slot = claim.slot;
         if( m_state[slot] != SlotState::Writing || m_ticket[slot] != claim.ticket ) return false;
-        m_state[slot] = ok ? SlotState::Ready : SlotState::Free;
         m_ticket[slot] = 0;
-        if( !ok ) m_serial[slot] = 0;
+        const bool keepReady = ok && ( m_shownSerial == 0 || m_serial[slot] > m_shownSerial );
+        if( keepReady )
+        {
+            m_state[slot] = SlotState::Ready;
+        }
+        else
+        {
+            m_state[slot] = SlotState::Free;
+            m_serial[slot] = 0;
+        }
         return true;
     }
 
@@ -177,6 +187,12 @@ public:
         {
             m_state[slot] = SlotState::Ready;
             return true;
+        }
+        if( m_shownSerial != 0 && m_serial[slot] <= m_shownSerial )
+        {
+            m_state[slot] = SlotState::Free;
+            m_serial[slot] = 0;
+            return false;
         }
         for( int s = 0; s < kSlots; ++s )
         {
@@ -226,6 +242,7 @@ public:
     int presenting() const { return m_presenting; }
     int acquired() const { return m_acquired; }
     uint64_t shownSerial() const { return m_shownSerial; }
+    uint64_t resetGeneration() const { return m_resetGeneration; }
 
     // the presentation is torn down (texture destroyed, clip closed): every slot is free again; tickets are not reused
     void reset()
@@ -239,6 +256,7 @@ public:
         m_presenting = -1;
         m_acquired = -1;
         m_shownSerial = 0;
+        ++m_resetGeneration;
     }
 
 private:
@@ -248,6 +266,7 @@ private:
     int m_presenting = -1;
     int m_acquired = -1;
     uint64_t m_shownSerial = 0;
+    uint64_t m_resetGeneration = 0;
 };
 
 /* The produced-slot present the wiring hands presentStep: acquire this frame's slot, copy it (copySlot(slot) returns
@@ -262,12 +281,14 @@ inline bool presentProducedSlotFromRing( OutputRing &ring, uint64_t presentSeria
     {
         OutputRing &ring;
         PresentClaim claim;
-        bool done = false;
+        bool done;
+        AcquireGuard( OutputRing &r, const PresentClaim &c ) : ring( r ), claim( c ), done( false ) {}
         ~AcquireGuard()
         {
             if( !done ) ring.endPresent( claim, false );
         }
-    } guard { ring, claim };
+    };
+    AcquireGuard guard( ring, claim );
     const bool copied = copySlot( claim.slot );
     const bool committed = ring.endPresent( claim, copied );
     guard.done = true;
@@ -307,20 +328,23 @@ struct StepResult
     Route route = Route::InlineAmaze;
     bool ok = false;
     bool fellBackInline = false;
+    bool invalidatedByReset = false;
 };
 
 /* The present step's AMaZE decision. runInlineAmaze() is today's synchronous call; presentProducedSlot() presents
  * the produced slot (normally presentProducedSlotFromRing: waits on its event, copies it into the window texture,
  * commits or gives back the acquisition). Each returns success. A warm reuse calls neither and succeeds, as today. On
- * the produced route a failure falls back to the inline call exactly once, so a present never shows a stale or
- * partial slot. Whenever WarmReuse or a successful inline call displays the frame, `ring.noteShown` advances the shown
- * frame and frees any obsolete Presenting or Ready slots. */
+ * the produced route a failure falls back to the inline call exactly once, unless ring.reset() occurred mid-present
+ * (session teardown/reset invalidates the old frame so neither inline fallback nor noteShown runs on the new ring).
+ * Whenever WarmReuse or a successful inline call displays the frame without an intervening reset, `ring.noteShown`
+ * advances the shown frame and frees any obsolete Presenting or Ready slots. */
 template <typename RunInlineAmaze, typename PresentProducedSlot>
 inline StepResult presentStep( OutputRing &ring, const PresentFacts &facts, RunInlineAmaze &&runInlineAmaze,
                                PresentProducedSlot &&presentProducedSlot )
 {
     StepResult result;
     result.route = route( facts );
+    const uint64_t genBefore = ring.resetGeneration();
     if( result.route == Route::WarmReuse )
     {
         ring.noteShown( facts.presentSerial );
@@ -330,14 +354,32 @@ inline StepResult presentStep( OutputRing &ring, const PresentFacts &facts, RunI
     if( result.route == Route::InlineAmaze )
     {
         result.ok = runInlineAmaze();
+        if( ring.resetGeneration() != genBefore )
+        {
+            result.ok = false;
+            result.invalidatedByReset = true;
+            return result;
+        }
         if( result.ok ) ring.noteShown( facts.presentSerial );
         return result;
     }
     result.ok = presentProducedSlot();
+    if( ring.resetGeneration() != genBefore )
+    {
+        result.ok = false;
+        result.invalidatedByReset = true;
+        return result;
+    }
     if( !result.ok )
     {
         result.fellBackInline = true;
         result.ok = runInlineAmaze();
+        if( ring.resetGeneration() != genBefore )
+        {
+            result.ok = false;
+            result.invalidatedByReset = true;
+            return result;
+        }
         if( result.ok ) ring.noteShown( facts.presentSerial );
     }
     return result;

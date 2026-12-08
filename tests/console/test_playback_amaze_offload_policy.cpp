@@ -12,8 +12,9 @@
 //  (e) r3b fix 2 (adversary 5974ba05): a failed present keeps the frame shown before (A1), a claim of another ring
 //      never completes this ring's write (A2), frame serials are unique (A4), and a claim names a real slot (A5);
 //  (f) r3b fix 3 (adversary e8a553fe): an inline/warm present (including inline fallback) updates the frame shown and
-//      frees obsolete slots (A1), present claims carry unique tickets (A2), reset during copy fails the produced
-//      present (A3), OutputRing is non-copyable/non-movable (A4), and a throwing copy rolls back acquisition (A5).
+//      frees obsolete slots (A1), present claims carry unique tickets (A2), reset during copy invalidates without
+//      poisoning the new session (A3 + K6 #1), OutputRing is non-copyable/non-movable (A4), a throwing copy rolls
+//      back acquisition (A5), and superseded endWrite releases to Free instead of publishing a dead Ready slot (K6 #2).
 #include "../common/minitest.h"
 
 #include "../../platform/qt/PlaybackAmazeOffloadPolicy.h"
@@ -418,11 +419,13 @@ TEST(PlaybackAmazeOffload, PresentClaimsAreTicketedAndCopyWrapperIsResetAndExcep
     ASSERT_FALSE( ring.endPresent( fromOther, true ) );
     ASSERT_TRUE( ring.endPresent( onRing, true ) );
 
-    // A3: copySlot succeeds after calling ring.reset() -> endPresent refuses, wrapper returns false -> inline fallback
+    // K6 #1 (reset during copy): endPresent refuses, presentStep marks invalidatedByReset without running inline
+    // fallback or calling noteShown on the reset ring, and the new session can cleanly write & present frame 1.
     OutputRing resetRing;
     const WriteClaim r42 = resetRing.beginWrite( 42 );
     ASSERT_TRUE( resetRing.endWrite( r42, true ) );
     Counts resetCounts;
+    const uint64_t genBefore = resetRing.resetGeneration();
     const StepResult resetResult = presentStep(
         resetRing,
         matchingFacts( 42 ),
@@ -434,10 +437,72 @@ TEST(PlaybackAmazeOffload, PresentClaimsAreTicketedAndCopyWrapperIsResetAndExcep
                 return true;
             } );
         } );
-    ASSERT_TRUE( resetResult.ok );
-    ASSERT_TRUE( resetResult.fellBackInline );
-    ASSERT_EQ( 1, resetCounts.inlineAmaze );
+    ASSERT_FALSE( resetResult.ok );
+    ASSERT_FALSE( resetResult.fellBackInline );
+    ASSERT_TRUE( resetResult.invalidatedByReset );
+    ASSERT_EQ( 0, resetCounts.inlineAmaze );
     ASSERT_EQ( -1, resetRing.presenting() );
+    ASSERT_EQ( 0u, static_cast<unsigned>( resetRing.shownSerial() ) );
+    ASSERT_TRUE( resetRing.resetGeneration() > genBefore );
+    const WriteClaim newSession1 = resetRing.beginWrite( 1 );
+    ASSERT_TRUE( newSession1.valid() );
+    ASSERT_TRUE( resetRing.endWrite( newSession1, true ) );
+    ASSERT_EQ( newSession1.slot, present( resetRing, 1 ) );
+
+    // reset during inline fallback also avoids poisoning the new ring
+    OutputRing inlineResetRing;
+    const WriteClaim ir42 = inlineResetRing.beginWrite( 42 );
+    ASSERT_TRUE( inlineResetRing.endWrite( ir42, true ) );
+    const StepResult inlineResetResult = presentStep(
+        inlineResetRing,
+        matchingFacts( 42 ),
+        [&]() { inlineResetRing.reset(); return true; },
+        [&]() { return presentProducedSlotFromRing( inlineResetRing, 42, []( int ) { return false; } ); } );
+    ASSERT_FALSE( inlineResetResult.ok );
+    ASSERT_TRUE( inlineResetResult.invalidatedByReset );
+    ASSERT_EQ( 0u, static_cast<unsigned>( inlineResetRing.shownSerial() ) );
+    ASSERT_TRUE( inlineResetRing.beginWrite( 1 ).valid() );
+
+    // K6 #2 (superseded endWrite): beginWrite(42) -> noteShown(42/44) -> endWrite(claim, true) retires the claim and
+    // releases the slot to Free instead of publishing a dead Ready slot, while a newer write becomes Ready.
+    {
+        OutputRing sup;
+        const WriteClaim w42 = sup.beginWrite( 42 );
+        ASSERT_TRUE( w42.valid() );
+        sup.noteShown( 42 );
+        ASSERT_TRUE( sup.endWrite( w42, true ) );
+        ASSERT_TRUE( sup.state( w42.slot ) == SlotState::Free );
+        ASSERT_EQ( 0u, static_cast<unsigned>( sup.serial( w42.slot ) ) );
+        ASSERT_FALSE( sup.acquireForPresent( 42 ).valid() );
+
+        const WriteClaim w43 = sup.beginWrite( 43 );
+        ASSERT_TRUE( w43.valid() );
+        sup.noteShown( 44 );
+        ASSERT_TRUE( sup.endWrite( w43, true ) );
+        ASSERT_TRUE( sup.state( w43.slot ) == SlotState::Free );
+        ASSERT_EQ( 0u, static_cast<unsigned>( sup.serial( w43.slot ) ) );
+        ASSERT_FALSE( sup.acquireForPresent( 43 ).valid() );
+
+        const WriteClaim w45 = sup.beginWrite( 45 );
+        ASSERT_TRUE( w45.valid() );
+        ASSERT_TRUE( sup.endWrite( w45, true ) );
+        ASSERT_TRUE( sup.state( w45.slot ) == SlotState::Ready );
+        ASSERT_EQ( w45.slot, present( sup, 45 ) );
+    }
+
+    // 919f6f54/A1 advisory closed: noteShown(42) during pending acquisition of 41 prevents endPresent from committing 41
+    {
+        OutputRing staleAcq;
+        const WriteClaim w41 = staleAcq.beginWrite( 41 );
+        ASSERT_TRUE( staleAcq.endWrite( w41, true ) );
+        const PresentClaim p41 = staleAcq.acquireForPresent( 41 );
+        ASSERT_TRUE( p41.valid() );
+        staleAcq.noteShown( 42 );
+        ASSERT_FALSE( staleAcq.endPresent( p41, true ) );
+        ASSERT_EQ( -1, staleAcq.presenting() );
+        ASSERT_TRUE( staleAcq.state( p41.slot ) == SlotState::Free );
+        ASSERT_EQ( 42u, static_cast<unsigned>( staleAcq.shownSerial() ) );
+    }
 
     // A5: throwing copySlot rolls back Acquired -> Ready so retry and producer both still work
     OutputRing throwRing;
