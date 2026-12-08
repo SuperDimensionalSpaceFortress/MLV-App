@@ -168,10 +168,11 @@ TEST(PlaybackAudioGate, R17_AtomicTicketResetBlocksPriorBleedAndPreservesRetryDe
     ASSERT_EQ(1920, static_cast<int>(gate.read(buf.data(), 1920)));
     ASSERT_EQ(1920, static_cast<int>(gate.servedSinceTicketOpenBytes()));
 
-    // Mid-playback resync begins: prior ticket pulls another buffer BEFORE new ticket calls openAt(),
-    // then new ticket opens and Stop immediately fences it before any new-ticket pull!
-    ASSERT_EQ(1920, static_cast<int>(gate.read(buf.data(), 1920)));
+    // Mid-playback resync begins: arm markNextOpenAsNewTicket() FIRST, then prior ticket pulls another buffer
+    // BEFORE new ticket calls openAt(), then new ticket opens and Stop immediately fences it before any new-ticket pull!
     gate.markNextOpenAsNewTicket();
+    ASSERT_EQ(1920, static_cast<int>(gate.read(buf.data(), 1920)));
+    ASSERT_EQ(3840, static_cast<int>(gate.servedSinceTicketOpenBytes())); // still counting prior ticket until openAt()
     gate.openAt(gate.bytesForMs(200.0), 10);
     ++generation; // Stop invalidates gen 10 -> 11 before new ticket serves a single byte
     ASSERT_TRUE(gate.fenced());
