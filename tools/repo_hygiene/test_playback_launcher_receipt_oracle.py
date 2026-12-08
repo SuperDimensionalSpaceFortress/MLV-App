@@ -232,7 +232,7 @@ class ReceiptReadersTests(unittest.TestCase):
         self.assertEqual(summary["required_source_frames"], 512)
         smoke_runner = RUNNER.read_text(encoding="utf-8")
         self.assertNotIn("*playback_smoke.summary*", smoke_runner)
-        self.assertIn("playback_smoke\\.summary", smoke_runner)
+        self.assertIn(r"(?:^|\s)playback_smoke\.summary(?:\s|$)", smoke_runner)
 
     def test_no_directory_no_log_and_no_summary_line_all_read_as_none(self) -> None:
         self.assertIsNone(self._summary_from_logs())
