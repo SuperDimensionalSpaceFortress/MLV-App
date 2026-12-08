@@ -61,42 +61,37 @@ bool ReceiptLoader::loadFromFile(const QString &receiptPath,
     QXmlStreamReader Rxml;
     Rxml.setDevice(&receiptBuffer);
 
-    bool foundReceipt = false;
-    int versionReceipt = 0;
-
-    /* Scan for the <receipt> root element — same logic as
-     * MainWindow::on_actionImportReceipt_triggered() */
-    while( !Rxml.atEnd() )
+    /* The first <receipt> element — the same document walk as MainWindow::on_actionImportReceipt_triggered().
+     * Parse into a copy so an XML error anywhere (including after </receipt>) never leaves partial settings
+     * in the caller's ReceiptSettings (sol K6 B1). */
+    ReceiptSettings loaded = *receipt;
+    const ReceiptXmlWalk::ReceiptDocument document = ReceiptXmlWalk::walkReceiptDocument( &Rxml, [&]()
     {
-        Rxml.readNext();
-        if( Rxml.isStartElement() && Rxml.name() == QString("receipt") )
-        {
-            if( Rxml.attributes().size() != 0 )
-                versionReceipt = Rxml.attributes().at(0).value().toInt();
-            parseXmlElements( &Rxml, receipt, versionReceipt );
-            foundReceipt = true;
-            break;
-        }
-    }
+        int versionReceipt = 0;
+        if( Rxml.attributes().size() != 0 )
+            versionReceipt = Rxml.attributes().at(0).value().toInt();
+        parseXmlElements( &Rxml, &loaded, versionReceipt );
+    } );
 
-    if( Rxml.hasError() )
+    if( document.error )
     {
         if( errorMsg )
             *errorMsg = QStringLiteral("XML parse error in %1: %2")
-                            .arg(receiptPath, Rxml.errorString());
+                            .arg(receiptPath, document.errorString);
         file.close();
         return false;
     }
 
     file.close();
 
-    if( !foundReceipt )
+    if( !document.found )
     {
         if( errorMsg )
             *errorMsg = QStringLiteral("No <receipt> element found in: %1").arg(receiptPath);
         return false;
     }
 
+    *receipt = loaded;
     receipt->setLoaded();
     return true;
 }
@@ -215,11 +210,13 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
     receipt->setDualIsoEvCorrection( 1 );
     receipt->setDualIsoBlackDelta( -1 );
 
-    /* The walk is base's; optOutWatch only observes it (ReceiptXmlWalk.h). */
+    /* advance is the one advance rule, so a compact receipt reads as an indented one; optOutWatch settles the
+     * Look Assist flag after the walk (ReceiptXmlWalk.h). */
     ReceiptXmlWalk::OptOutWatch optOutWatch( Rxml );
+    ReceiptXmlWalk::Advance advance;
     while( !Rxml->atEnd() && !Rxml->isEndElement() )
     {
-        Rxml->readNext();
+        advance.step( Rxml );
 
         if( Rxml->isStartElement() && Rxml->name() == QString( "exposure" ) )
         {
@@ -625,21 +622,16 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             receipt->setDarkFrameEnabled( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( optOutWatch.atDirectChild() && readRawLevelsElement( Rxml, receipt, version ) )
+        else if( readRawLevelsElement( Rxml, receipt, version ) )
         {
-            /* r10 (sol r9 blocker 4, f89f0590 A14): a RAW levels element written right after this one, with no
-             * whitespace between them, is the token readNext() lands on; the walk's own readNext() would step over it
-             * (the pin of a <rawLevelsSource> after <rawWhite> was lost), so it is read here. */
             Rxml->readNext();
-            while( !Rxml->hasError() && readRawLevelsElement( Rxml, receipt, version ) ) Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistEnabled" ) )
         {
             optOutWatch.sawLookAssistEnabled( Rxml );
             const QString lookAssistText = Rxml->readElementText();
             optOutWatch.baseRead( lookAssistText );
-            if( optOutWatch.atDirectChild() )
-                receipt->setLookAssistEnabled( ReceiptXmlWalk::lookAssistEnabledBaseValue( lookAssistText ) );
+            receipt->setLookAssistEnabled( ReceiptXmlWalk::lookAssistEnabledBaseValue( lookAssistText ) );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistFlavor" ) )
@@ -857,60 +849,20 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             receipt->setDebayer( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
+        else if( Rxml->isStartElement() && !Rxml->namespaceUri().isEmpty() ) /* namespaced extension subtrees (#1008 R17bA4) */
+        {
+            advance.skipUnknown( Rxml );
+        }
         else if( Rxml->isStartElement() ) /* future/unknown tags */
         {
             Rxml->readElementText();
             Rxml->readNext();
         }
-        optOutWatch.endOfPass( Rxml );
+        advance.afterPass( Rxml );
     }
 
-    /* The last plain direct lookAssistEnabled with a value wins, on or off, when the walk stepped past it or a namespaced
-     * extension overwrote it (EXPORT-PRORES-LOOK-ASSIST-1 r2 B1/B2, r3 A1-A3, r6 A1); one the walk read has base's value
-     * (r10, fable r5 B1). */
+    /* When a namespaced extension overwrote the flag, the last plain direct lookAssistEnabled wins (ReceiptXmlWalk.h). */
     bool lookAssistDirect = true;
     if( optOutWatch.lastDirectValue( Rxml, &lookAssistDirect ) )
         receipt->setLookAssistEnabled( lookAssistDirect );
-
-    /* r17b (adversary 9d33bd0c A4): when the walk stepped past a start element (for example an extension element or any
-     * other sibling with no whitespace before <rawLevelsSource>3</rawLevelsSource>), re-read direct-child plain RAW
-     * levels elements from the same buffered bytes in document order so none is skipped. */
-    if( !Rxml->hasError() && optOutWatch.steppedPast() )
-    {
-        if( QBuffer *buffer = qobject_cast<QBuffer *>( Rxml->device() ) )
-        {
-            QXmlStreamReader scan( buffer->data() );
-            bool found = false;
-            while( !scan.atEnd() && !scan.hasError() )
-            {
-                scan.readNext();
-                if( scan.isStartElement() && scan.characterOffset() == optOutWatch.elementOffset() )
-                {
-                    found = true;
-                    break;
-                }
-            }
-            if( found )
-            {
-                int depth = 0;
-                while( !scan.atEnd() && !scan.hasError() )
-                {
-                    scan.readNext();
-                    if( scan.hasError() ) break;
-                    if( scan.isStartElement() )
-                    {
-                        if( depth == 0 && readRawLevelsElement( &scan, receipt, version ) )
-                            continue;
-                        ++depth;
-                    }
-                    else if( scan.isEndElement() )
-                    {
-                        if( depth == 0 ) break;
-                        --depth;
-                    }
-                }
-                if( scan.hasError() ) Rxml->raiseError( scan.errorString() );
-            }
-        }
-    }
 }
