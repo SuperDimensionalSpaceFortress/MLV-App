@@ -1089,21 +1089,13 @@ RenderFrameThread::~RenderFrameThread()
         delete m_reconWorker;
         m_reconWorker = nullptr;
     }
-    for( FrameSlot &slot : m_frameSlots )
     {
-        if( slot.gpuPlaybackReconTextureRetainedDeviceToken != 0
-         || slot.gpuPlaybackReconAmazeOffloadSlot >= 0
-         || slot.gpuPlaybackReconAmazeInputUnverified )
+        QMutexLocker locker( &m_mutex );
+        for( FrameSlot &slot : m_frameSlots )
         {
-            releaseSlotRetainedDeviceBayer(
-                slot.gpuPlaybackReconTextureRetainedDeviceBayer16,
-                slot.gpuPlaybackReconTextureRetainedDeviceWidth,
-                slot.gpuPlaybackReconTextureRetainedDeviceHeight,
-                slot.gpuPlaybackReconTextureRetainedDeviceToken,
-                slot.gpuPlaybackReconAmazeOffloadSlot,
-                slot.gpuPlaybackReconAmazeOffloadLaunchSeq,
-                slot.gpuPlaybackReconAmazeInputUnverified );
+            enqueueSlotRetainedBayerReleaseLocked( slot );
         }
+        drainPendingRetainedBayerReleasesLocked( locker );
     }
 }
 
@@ -1149,20 +1141,9 @@ void RenderFrameThread::init(mlvObject_t *pMlvObject, int imageWidth, int imageH
     const int configuredSlots = configuredFrameSlotCount();
     for( FrameSlot &slot : m_frameSlots )
     {
-        if( slot.gpuPlaybackReconTextureRetainedDeviceToken != 0
-         || slot.gpuPlaybackReconAmazeOffloadSlot >= 0
-         || slot.gpuPlaybackReconAmazeInputUnverified )
-        {
-            releaseSlotRetainedDeviceBayer(
-                slot.gpuPlaybackReconTextureRetainedDeviceBayer16,
-                slot.gpuPlaybackReconTextureRetainedDeviceWidth,
-                slot.gpuPlaybackReconTextureRetainedDeviceHeight,
-                slot.gpuPlaybackReconTextureRetainedDeviceToken,
-                slot.gpuPlaybackReconAmazeOffloadSlot,
-                slot.gpuPlaybackReconAmazeOffloadLaunchSeq,
-                slot.gpuPlaybackReconAmazeInputUnverified );
-        }
+        enqueueSlotRetainedBayerReleaseLocked( slot );
     }
+    drainPendingRetainedBayerReleasesLocked( locker );
     if( m_frameSlots.size() != configuredSlots )
     {
         m_frameSlots.reset( configuredSlots );
@@ -1924,19 +1905,7 @@ bool RenderFrameThread::acquireReadySlotLocked( ReadyFrame *frame,
                                  older.frameNumber,
                                  older.requestSerial,
                                  "phase3-stale-ready" );
-            if( older.gpuPlaybackReconTextureRetainedDeviceToken != 0
-             || older.gpuPlaybackReconAmazeOffloadSlot >= 0
-             || older.gpuPlaybackReconAmazeInputUnverified )
-            {
-                releaseSlotRetainedDeviceBayer(
-                    older.gpuPlaybackReconTextureRetainedDeviceBayer16,
-                    older.gpuPlaybackReconTextureRetainedDeviceWidth,
-                    older.gpuPlaybackReconTextureRetainedDeviceHeight,
-                    older.gpuPlaybackReconTextureRetainedDeviceToken,
-                    older.gpuPlaybackReconAmazeOffloadSlot,
-                    older.gpuPlaybackReconAmazeOffloadLaunchSeq,
-                    older.gpuPlaybackReconAmazeInputUnverified );
-            }
+            enqueueSlotRetainedBayerReleaseLocked( older );
             older.ready = false;
             older.presenting = false;
         }
@@ -2509,20 +2478,9 @@ void RenderFrameThread::detachClipBeforeFree( void )
     m_pMlvObject = nullptr;
     for( FrameSlot &slot : m_frameSlots )
     {
-        if( slot.gpuPlaybackReconTextureRetainedDeviceToken != 0
-         || slot.gpuPlaybackReconAmazeOffloadSlot >= 0
-         || slot.gpuPlaybackReconAmazeInputUnverified )
-        {
-            releaseSlotRetainedDeviceBayer(
-                slot.gpuPlaybackReconTextureRetainedDeviceBayer16,
-                slot.gpuPlaybackReconTextureRetainedDeviceWidth,
-                slot.gpuPlaybackReconTextureRetainedDeviceHeight,
-                slot.gpuPlaybackReconTextureRetainedDeviceToken,
-                slot.gpuPlaybackReconAmazeOffloadSlot,
-                slot.gpuPlaybackReconAmazeOffloadLaunchSeq,
-                slot.gpuPlaybackReconAmazeInputUnverified );
-        }
+        enqueueSlotRetainedBayerReleaseLocked( slot );
     }
+    drainPendingRetainedBayerReleasesLocked( locker );
     gpuAmazeDebayerResetOffloadRing();
 }
 
@@ -2596,6 +2554,11 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
     if( entry.slotIndex < 0 || entry.slotIndex >= static_cast<int>( m_frameSlots.size() ) )
     {
         return;
+    }
+
+    {
+        QMutexLocker locker( &m_mutex );
+        drainPendingRetainedBayerReleasesLocked( locker );
     }
 
     const double reconStartStageTime = mlv_stage_timing_now();
@@ -3780,20 +3743,9 @@ void RenderFrameThread::runPhase3( void )
         QMutexLocker locker( &m_mutex );
         for( FrameSlot &slot : m_frameSlots )
         {
-            if( slot.gpuPlaybackReconTextureRetainedDeviceToken != 0
-             || slot.gpuPlaybackReconAmazeOffloadSlot >= 0
-             || slot.gpuPlaybackReconAmazeInputUnverified )
-            {
-                releaseSlotRetainedDeviceBayer(
-                    slot.gpuPlaybackReconTextureRetainedDeviceBayer16,
-                    slot.gpuPlaybackReconTextureRetainedDeviceWidth,
-                    slot.gpuPlaybackReconTextureRetainedDeviceHeight,
-                    slot.gpuPlaybackReconTextureRetainedDeviceToken,
-                    slot.gpuPlaybackReconAmazeOffloadSlot,
-                    slot.gpuPlaybackReconAmazeOffloadLaunchSeq,
-                    slot.gpuPlaybackReconAmazeInputUnverified );
-            }
+            enqueueSlotRetainedBayerReleaseLocked( slot );
         }
+        drainPendingRetainedBayerReleasesLocked( locker );
     }
 }
 
@@ -4207,23 +4159,62 @@ int RenderFrameThread::releaseRetiredPlaybackLookaheadSlotsLocked( uint64_t acti
     return released;
 }
 
+void RenderFrameThread::enqueueSlotRetainedBayerReleaseLocked( FrameSlot &slot )
+{
+    if( slot.gpuPlaybackReconTextureRetainedDeviceToken == 0
+     && slot.gpuPlaybackReconAmazeOffloadSlot < 0
+     && !slot.gpuPlaybackReconAmazeInputUnverified )
+    {
+        slot.gpuPlaybackReconTextureRetainedDeviceBayer16 = nullptr;
+        slot.gpuPlaybackReconTextureRetainedDeviceWidth = 0;
+        slot.gpuPlaybackReconTextureRetainedDeviceHeight = 0;
+        slot.gpuPlaybackReconAmazeOffloadLaunchSeq = 0;
+        return;
+    }
+    PendingRetainedBayerRelease item;
+    item.deviceBayer16 = slot.gpuPlaybackReconTextureRetainedDeviceBayer16;
+    item.width = slot.gpuPlaybackReconTextureRetainedDeviceWidth;
+    item.height = slot.gpuPlaybackReconTextureRetainedDeviceHeight;
+    item.token = slot.gpuPlaybackReconTextureRetainedDeviceToken;
+    item.offloadSlot = slot.gpuPlaybackReconAmazeOffloadSlot;
+    item.offloadLaunchSeq = slot.gpuPlaybackReconAmazeOffloadLaunchSeq;
+    item.inputUnverified = slot.gpuPlaybackReconAmazeInputUnverified;
+    m_pendingRetainedBayerReleases.push_back( item );
+
+    slot.gpuPlaybackReconTextureRetainedDeviceBayer16 = nullptr;
+    slot.gpuPlaybackReconTextureRetainedDeviceWidth = 0;
+    slot.gpuPlaybackReconTextureRetainedDeviceHeight = 0;
+    slot.gpuPlaybackReconTextureRetainedDeviceToken = 0;
+    slot.gpuPlaybackReconAmazeOffloadSlot = -1;
+    slot.gpuPlaybackReconAmazeOffloadLaunchSeq = 0;
+    slot.gpuPlaybackReconAmazeInputUnverified = false;
+}
+
+void RenderFrameThread::drainPendingRetainedBayerReleasesLocked( QMutexLocker<QMutex> &locker )
+{
+    if( m_pendingRetainedBayerReleases.empty() ) return;
+    std::vector<PendingRetainedBayerRelease> pending;
+    pending.swap( m_pendingRetainedBayerReleases );
+    locker.unlock();
+    for( PendingRetainedBayerRelease &item : pending )
+    {
+        releaseSlotRetainedDeviceBayer(
+            item.deviceBayer16,
+            item.width,
+            item.height,
+            item.token,
+            item.offloadSlot,
+            item.offloadLaunchSeq,
+            item.inputUnverified );
+    }
+    locker.relock();
+}
+
 void RenderFrameThread::releaseSlotLocked( int slotIndex )
 {
     if( slotIndex < 0 || slotIndex >= static_cast<int>(m_frameSlots.size()) ) return;
     FrameSlot &slot = m_frameSlots[slotIndex];
-    if( slot.gpuPlaybackReconTextureRetainedDeviceToken != 0
-     || slot.gpuPlaybackReconAmazeOffloadSlot >= 0
-     || slot.gpuPlaybackReconAmazeInputUnverified )
-    {
-        releaseSlotRetainedDeviceBayer(
-            slot.gpuPlaybackReconTextureRetainedDeviceBayer16,
-            slot.gpuPlaybackReconTextureRetainedDeviceWidth,
-            slot.gpuPlaybackReconTextureRetainedDeviceHeight,
-            slot.gpuPlaybackReconTextureRetainedDeviceToken,
-            slot.gpuPlaybackReconAmazeOffloadSlot,
-            slot.gpuPlaybackReconAmazeOffloadLaunchSeq,
-            slot.gpuPlaybackReconAmazeInputUnverified );
-    }
+    enqueueSlotRetainedBayerReleaseLocked( slot );
     const SlotState state = slot.state.load( std::memory_order_acquire );
     if( state == SlotState::Presenting )
     {

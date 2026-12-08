@@ -682,6 +682,8 @@ struct GpuAmazeDebayerLiveTextureRuntime
     QString rendererDescription;
     playback_amaze_offload::OutputRing offloadRing;
     GpuAmazeOffloadSlotMeta offloadSlotMeta[IGPU_AMAZE_OFFLOAD_SLOTS];
+    static_assert(playback_amaze_offload::kOutputSlots == IGPU_AMAZE_OFFLOAD_SLOTS,
+                  "OutputRing slot count must match IGPU_AMAZE_OFFLOAD_SLOTS");
     quint64 nextOffloadLaunchSeq = 1;
 
     ~GpuAmazeDebayerLiveTextureRuntime()

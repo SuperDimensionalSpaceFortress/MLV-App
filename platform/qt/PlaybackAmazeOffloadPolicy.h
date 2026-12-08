@@ -40,7 +40,7 @@ inline bool enabledFromEnvValue( const char *raw )
     return playback_env_flag::resolve( playback_env_flag::parse( raw ), true );
 }
 
-constexpr int kOutputSlots = 2;
+constexpr int kOutputSlots = 6;
 
 // Acquired: a present took the slot and is copying it; it becomes Presenting on a good copy, Ready again on a bad one.
 enum class SlotState { Free, Writing, Ready, Acquired, Presenting };
@@ -261,9 +261,9 @@ public:
     }
 
 private:
-    SlotState m_state[kSlots] = { SlotState::Free, SlotState::Free };
-    uint64_t m_serial[kSlots] = { 0, 0 };
-    uint64_t m_ticket[kSlots] = { 0, 0 };
+    SlotState m_state[kSlots] = {};
+    uint64_t m_serial[kSlots] = {};
+    uint64_t m_ticket[kSlots] = {};
     int m_presenting = -1;
     int m_acquired = -1;
     uint64_t m_shownSerial = 0;

@@ -117,14 +117,14 @@ struct igpu_amaze_debayer_backend
     int liveHeight = 0;
     bool liveDeviceBuffersAllocated = false;
     /* Split live-playback offload state (ABI v2, CUDA-DUALISO-1457-60P-FULLRES-GAP-1). */
-    uint16_t * liveSlotRgba16[IGPU_AMAZE_OFFLOAD_SLOTS] = {nullptr, nullptr};
-    cudaStream_t liveSlotStream[IGPU_AMAZE_OFFLOAD_SLOTS] = {nullptr, nullptr};
-    cudaEvent_t liveSlotReadyEvent[IGPU_AMAZE_OFFLOAD_SLOTS] = {nullptr, nullptr};
-    cudaEvent_t liveSlotCopyDoneEvent[IGPU_AMAZE_OFFLOAD_SLOTS] = {nullptr, nullptr};
-    bool liveSlotValid[IGPU_AMAZE_OFFLOAD_SLOTS] = {false, false};
-    bool liveSlotPending[IGPU_AMAZE_OFFLOAD_SLOTS] = {false, false};
-    bool liveSlotCopyPending[IGPU_AMAZE_OFFLOAD_SLOTS] = {false, false};
-    bool liveSlotCopyFenceBroken[IGPU_AMAZE_OFFLOAD_SLOTS] = {false, false};
+    uint16_t * liveSlotRgba16[IGPU_AMAZE_OFFLOAD_SLOTS] = {};
+    cudaStream_t liveSlotStream[IGPU_AMAZE_OFFLOAD_SLOTS] = {};
+    cudaEvent_t liveSlotReadyEvent[IGPU_AMAZE_OFFLOAD_SLOTS] = {};
+    cudaEvent_t liveSlotCopyDoneEvent[IGPU_AMAZE_OFFLOAD_SLOTS] = {};
+    bool liveSlotValid[IGPU_AMAZE_OFFLOAD_SLOTS] = {};
+    bool liveSlotPending[IGPU_AMAZE_OFFLOAD_SLOTS] = {};
+    bool liveSlotCopyPending[IGPU_AMAZE_OFFLOAD_SLOTS] = {};
+    bool liveSlotCopyFenceBroken[IGPU_AMAZE_OFFLOAD_SLOTS] = {};
     int liveSlotLastLaunched = -1;
     std::size_t liveOffloadPixelCount = 0;
     std::vector<cudaEvent_t> liveTileJoinEvents;

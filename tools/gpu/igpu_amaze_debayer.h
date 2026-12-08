@@ -23,7 +23,7 @@ extern "C" {
 #endif
 
 #define IGPU_AMAZE_DEBAYER_ABI_VERSION 2
-#define IGPU_AMAZE_OFFLOAD_SLOTS 2
+#define IGPU_AMAZE_OFFLOAD_SLOTS 6
 
 typedef struct igpu_amaze_debayer_backend igpu_amaze_debayer_backend;
 

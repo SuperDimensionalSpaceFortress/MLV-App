@@ -774,6 +774,17 @@ private:
         m_gpuPlaybackReconTextureLutCache;
     uint64_t m_gpuPlaybackReconTextureLutCacheUseCounter = 0;
     std::atomic<uint64_t> m_gpuPlaybackReconTextureLutSnapshotGeneration{1};
+    struct PendingRetainedBayerRelease
+    {
+        const uint16_t *deviceBayer16 = nullptr;
+        int width = 0;
+        int height = 0;
+        uint64_t token = 0;
+        int offloadSlot = -1;
+        uint64_t offloadLaunchSeq = 0;
+        bool inputUnverified = false;
+    };
+    std::vector<PendingRetainedBayerRelease> m_pendingRetainedBayerReleases;
     DecodeWorker *m_decodeWorker;
     ReconWorker *m_reconWorker;
     bool m_decodeWorkerStop;
@@ -848,6 +859,8 @@ private:
     int findLatestReadySlotLocked( void ) const;
     int findOldestReadySlotLocked( void ) const;
     int findFreeSlotLocked( void ) const;
+    void enqueueSlotRetainedBayerReleaseLocked( FrameSlot &slot );
+    void drainPendingRetainedBayerReleasesLocked( QMutexLocker<QMutex> &locker );
     void releaseSlotLocked( int slotIndex );
     // PLAYER-FULLSCREEN-KEEPS-PLAYING-1 r1 fix 2: frees every Ready lookahead slot of a retired generation (PlaybackSlotRelease.h)
     int releaseRetiredPlaybackLookaheadSlotsLocked( uint64_t activeGeneration );

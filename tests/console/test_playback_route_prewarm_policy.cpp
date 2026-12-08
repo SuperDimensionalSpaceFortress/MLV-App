@@ -1340,6 +1340,7 @@ TEST(PlaybackAmazeOffloadWiring, ShapeAWiringAndMemorySafetyContracts)
     const QString main = sourceFile("platform/qt/MainWindow.cpp");
 
     ASSERT_TRUE(header.contains(QStringLiteral("#define IGPU_AMAZE_DEBAYER_ABI_VERSION 2")));
+    ASSERT_TRUE(header.contains(QStringLiteral("#define IGPU_AMAZE_OFFLOAD_SLOTS 6")));
     for (const char * sym : {"igpu_amaze_debayer_run_post_wb_to_device_slot",
                              "igpu_amaze_debayer_copy_device_slot_to_gl_texture",
                              "igpu_amaze_debayer_wait_device_slot"})
@@ -1377,12 +1378,14 @@ TEST(PlaybackAmazeOffloadWiring, ShapeAWiringAndMemorySafetyContracts)
     ASSERT_TRUE(threadH.contains(QStringLiteral("gpuPlaybackReconAmazeInputUnverified = false;")));
     ASSERT_TRUE(thread.contains(QStringLiteral("gpuAmazeDebayerLaunchPostWbToDeviceSlot(")));
     ASSERT_EQ(1, (int)codeLinesOnly(thread).count(QStringLiteral("llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(")));
-    ASSERT_EQ(8, (int)codeLinesOnly(thread).count(QStringLiteral("releaseSlotRetainedDeviceBayer(")));   // 1 def + 3 slot sites + dtor/init/detach/shutdown
+    ASSERT_EQ(3, (int)codeLinesOnly(thread).count(QStringLiteral("releaseSlotRetainedDeviceBayer(")));   // 1 def + 1 drain helper + 1 worker fallback
+    ASSERT_TRUE(thread.contains(QStringLiteral("enqueueSlotRetainedBayerReleaseLocked(")));
+    ASSERT_TRUE(thread.contains(QStringLiteral("drainPendingRetainedBayerReleasesLocked( locker );")));
     ASSERT_EQ(3, (int)codeLinesOnly(thread).count(QStringLiteral("gpuAmazeDebayerResetOffloadRing();")));
     ASSERT_TRUE(thread.contains(QStringLiteral("safeToRelease = gpuAmazeDebayerWaitDeviceSlot( offloadSlot, offloadLaunchSeq );")));
     ASSERT_TRUE(thread.contains(QStringLiteral("if( token != 0 && safeToRelease )")));
     ASSERT_TRUE(thread.contains(QStringLiteral("slot.gpuPlaybackReconAmazeOffloadSlot =\n            preservedGpuPlaybackReconAmazeOffloadSlot;")));
-    ASSERT_TRUE(thread.contains(QStringLiteral("QMutexLocker locker( &m_mutex );\n        for( FrameSlot &slot : m_frameSlots )")));
+    ASSERT_TRUE(thread.contains(QStringLiteral("QMutexLocker locker( &m_mutex );\n        for( FrameSlot &slot : m_frameSlots )\n        {\n            enqueueSlotRetainedBayerReleaseLocked( slot );\n        }")));
 
     // Both presenters call gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16, record setupTiming.amaze_route on
     // direct AMaZE success (resetting to none/bridge on gl_r16_bridge fallback), and label warm reuse cleanly.

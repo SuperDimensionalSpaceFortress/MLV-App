@@ -247,9 +247,13 @@ TEST(PlaybackAmazeOffload, AFailedPresentKeepsTheFrameShownBefore)
                 ++counts.producedSlot;
                 return presentProducedSlotFromRing( ring, 42, [&]( int slot ) {
                     ++copyAttempts;
-                    // while the slot is copied, the producer cannot claim it nor the slot shown
+                    // while the slot is copied, the producer can take a spare free slot, never it nor the slot shown
                     ASSERT_TRUE( ring.state( slot ) == SlotState::Acquired );
-                    ASSERT_FALSE( ring.beginWrite( 43 ).valid() );
+                    const WriteClaim spare = ring.beginWrite( 43 );
+                    ASSERT_TRUE( spare.valid() );
+                    ASSERT_TRUE( spare.slot != slot && spare.slot != c41.slot );
+                    ASSERT_FALSE( ring.beginWrite( 44 ).valid() );
+                    ASSERT_TRUE( ring.endWrite( spare, false ) );
                     return false;
                 } );
             } );
@@ -271,10 +275,22 @@ TEST(PlaybackAmazeOffload, AFailedPresentKeepsTheFrameShownBefore)
         }
         else
         {
-            // the producer supersedes the unshown 42, never the slot still showing 41
+            // the producer fills free slots first, then supersedes oldest Ready (42), never Presenting (41)
             const WriteClaim c43 = ring.beginWrite( 43 );
             ASSERT_TRUE( c43.valid() );
-            ASSERT_EQ( c42.slot, c43.slot );
+            ASSERT_TRUE( c43.slot != c41.slot );
+            ASSERT_TRUE( ring.state( c41.slot ) == SlotState::Presenting );
+            ASSERT_TRUE( ring.endWrite( c43, true ) );
+            for( uint64_t s = 44; s < 43u + static_cast<uint64_t>( OutputRing::kSlots - 2 ); ++s )
+            {
+                const WriteClaim extra = ring.beginWrite( s );
+                ASSERT_TRUE( extra.valid() );
+                ASSERT_TRUE( extra.slot != c41.slot );
+                ASSERT_TRUE( ring.endWrite( extra, true ) );
+            }
+            const WriteClaim supersedeOldest = ring.beginWrite( 100 );
+            ASSERT_TRUE( supersedeOldest.valid() );
+            ASSERT_EQ( c42.slot, supersedeOldest.slot );
             ASSERT_TRUE( ring.state( c41.slot ) == SlotState::Presenting );
         }
     }
