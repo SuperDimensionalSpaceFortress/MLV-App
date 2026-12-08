@@ -1423,8 +1423,9 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
         catch { $actual = 'unreadable(' + ($_.Exception.Message -replace '\s+', ' ') + ')' }
     }
     $expected = ([string]$Options.HeavySlotSha256).Trim().ToLowerInvariant()
-    $expectedList = @($expected -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -cmatch '\A[0-9a-f]{64}\z' })
-    if ($actual -cnotmatch '\A[0-9a-f]{64}\z' -or -not ($expectedList -contains $actual)) {
+    $rawPins = @($expected -split ',' | ForEach-Object { $_.Trim() })
+    $pinsValid = ($rawPins.Count -ge 1) -and (@($rawPins | Where-Object { $_ -cnotmatch '\A[0-9a-f]{64}\z' }).Count -eq 0)
+    if (-not $pinsValid -or $actual -cnotmatch '\A[0-9a-f]{64}\z' -or -not ($rawPins -contains $actual)) {
         # Nothing is taken yet, but an ancestor's slot may be held until this guard ends, so the line is bounded (r8, 3e68ca85-A2).
         Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_REFUSED label={0} reason=pin-mismatch expected={1} actual={2} cli={3} utc={4}' -f $Label, $expected, $actual, $cli, [DateTime]::UtcNow.ToString('o'))
         exit 3

@@ -514,8 +514,9 @@ try {
         $pinActual = 'missing'
         $hsCli = Join-Path (Join-Path $HeavySlotDir 'bin') 'heavy-slot.ps1'
         if (Test-Path -LiteralPath $hsCli -PathType Leaf) { $pinActual = (Get-FileHash -LiteralPath $hsCli -Algorithm SHA256).Hash.ToLowerInvariant() }
-        $pinExpected = @(([string]$PinSha).Trim().ToLowerInvariant() -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -cmatch '\A[0-9a-f]{64}\z' })
-        if ($pinActual -cnotmatch '\A[0-9a-f]{64}\z' -or -not ($pinExpected -contains $pinActual)) { Write-Refused "heavy-slot-sha-mismatch actual=$pinActual" }
+        $pinRaw = @(([string]$PinSha).Trim().ToLowerInvariant() -split ',' | ForEach-Object { $_.Trim() })
+        $pinListValid = ($pinRaw.Count -ge 1) -and (@($pinRaw | Where-Object { $_ -cnotmatch '\A[0-9a-f]{64}\z' }).Count -eq 0)
+        if (-not $pinListValid -or $pinActual -cnotmatch '\A[0-9a-f]{64}\z' -or -not ($pinRaw -contains $pinActual)) { Write-Refused "heavy-slot-sha-mismatch actual=$pinActual" }
         $fsText = if (Test-Path -LiteralPath $FastSuitesPath -PathType Leaf) { [IO.File]::ReadAllText($FastSuitesPath) } else { '' }
         if ($fsText -notmatch '(?m)^[^\r\n]*HEAVY_SLOT_AB_READER v1') { Write-Refused 'fast-suites-reader-marker-missing' }
         $feed0 = @(Read-Feed)

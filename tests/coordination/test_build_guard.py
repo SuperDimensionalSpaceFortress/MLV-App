@@ -1485,8 +1485,17 @@ def test_dual_pin_accepts_either_listed_sha_and_exports_the_matched_pin(box, pin
     assert calls[0]["expectSha"] == _stub_sha()
 
 
-def test_dual_pin_refuses_empty_or_malformed_pin_list(box) -> None:
-    done = _heavy(box, "run", ["-Command", _marker_command(box)], sha=" , not-a-sha , ")
+@pytest.mark.parametrize("bad_pins_kind", ["malformed", "mixed", "trailing-comma", "empty"])
+def test_dual_pin_refuses_empty_or_malformed_pin_list(box, bad_pins_kind: str) -> None:
+    if bad_pins_kind == "malformed":
+        bad = " , not-a-sha , "
+    elif bad_pins_kind == "mixed":
+        bad = f"{_stub_sha()},not-a-sha"
+    elif bad_pins_kind == "trailing-comma":
+        bad = f"{_stub_sha()},"
+    else:
+        bad = ""
+    done = _heavy(box, "run", ["-Command", _marker_command(box)], sha=bad)
     assert done.returncode == 3, done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=pin-mismatch" in done.stdout
     assert _stub_calls(box) == []
