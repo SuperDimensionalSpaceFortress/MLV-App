@@ -10,13 +10,18 @@
 //      serves that present even when a newer frame is also Ready (A2), and a completion of a claim reset() dropped
 //      cannot complete a later claim of the same slot (A3);
 //  (e) r3b fix 2 (adversary 5974ba05): a failed present keeps the frame shown before (A1), a claim of another ring
-//      never completes this ring's write (A2), frame serials are unique (A4), and a claim names a real slot (A5).
+//      never completes this ring's write (A2), frame serials are unique (A4), and a claim names a real slot (A5);
+//  (f) r3b fix 3 (adversary e8a553fe): an inline/warm present (including inline fallback) updates the frame shown and
+//      frees obsolete slots (A1), present claims carry unique tickets (A2), reset during copy fails the produced
+//      present (A3), OutputRing is non-copyable/non-movable (A4), and a throwing copy rolls back acquisition (A5).
 #include "../common/minitest.h"
 
 #include "../../platform/qt/PlaybackAmazeOffloadPolicy.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace playback_amaze_offload;
@@ -41,20 +46,29 @@ struct Counts
     int producedSlot = 0;
 };
 
-StepResult step( const PresentFacts &facts, Counts &counts, bool slotPresentOk = true, bool inlineOk = true )
+StepResult step( OutputRing &ring, const PresentFacts &facts, Counts &counts, bool slotPresentOk = true,
+                 bool inlineOk = true )
 {
     return presentStep(
+        ring,
         facts,
         [&]() { ++counts.inlineAmaze; return inlineOk; },
         [&]() { ++counts.producedSlot; return slotPresentOk; } );
 }
 
+StepResult step( const PresentFacts &facts, Counts &counts, bool slotPresentOk = true, bool inlineOk = true )
+{
+    OutputRing ring;
+    return step( ring, facts, counts, slotPresentOk, inlineOk );
+}
+
 // a present whose copy succeeds: acquire this frame's slot, then commit it; -1 when nothing could be acquired
 int present( OutputRing &ring, uint64_t serial )
 {
-    const int slot = ring.acquireForPresent( serial );
-    if( slot >= 0 && !ring.endPresent( slot, true ) ) return -2;
-    return slot;
+    const PresentClaim claim = ring.acquireForPresent( serial );
+    if( !claim.valid() ) return -1;
+    if( !ring.endPresent( claim, true ) ) return -2;
+    return claim.slot;
 }
 
 // a deterministic LCG so a failure replays exactly
@@ -165,6 +179,7 @@ TEST(PlaybackAmazeOffload, APresentGetsTheSlotOfItsOwnFrameNotTheNewestReadyOne)
     Counts counts;
     int copiedSlot = -1;
     const StepResult result = presentStep(
+        ring,
         facts,
         [&]() { ++counts.inlineAmaze; return true; },
         [&]() {
@@ -192,11 +207,11 @@ TEST(PlaybackAmazeOffload, APresentGetsTheSlotOfItsOwnFrameNotTheNewestReadyOne)
     OutputRing older;
     const WriteClaim o5 = older.beginWrite( 5 );
     ASSERT_TRUE( older.endWrite( o5, true ) );
-    ASSERT_EQ( -1, older.acquireForPresent( 6 ) );
+    ASSERT_FALSE( older.acquireForPresent( 6 ).valid() );
     ASSERT_TRUE( older.state( o5.slot ) == SlotState::Ready );
-    ASSERT_EQ( -1, older.acquireForPresent( 0 ) );
+    ASSERT_FALSE( older.acquireForPresent( 0 ).valid() );
     ASSERT_EQ( o5.slot, present( older, 5 ) );
-    ASSERT_EQ( -1, older.acquireForPresent( 5 ) );
+    ASSERT_FALSE( older.acquireForPresent( 5 ).valid() );
     // two Ready frames older than the present: both superseded, the present takes its own
     OutputRing two;
     const WriteClaim t1 = two.beginWrite( 1 );
@@ -224,6 +239,7 @@ TEST(PlaybackAmazeOffload, AFailedPresentKeepsTheFrameShownBefore)
         Counts counts;
         int copyAttempts = 0;
         const StepResult result = presentStep(
+            ring,
             matchingFacts( 42 ),
             [&]() { ++counts.inlineAmaze; return false; },
             [&]() {
@@ -266,16 +282,190 @@ TEST(PlaybackAmazeOffload, AFailedPresentKeepsTheFrameShownBefore)
     OutputRing ring;
     const WriteClaim a = ring.beginWrite( 1 );
     ASSERT_TRUE( ring.endWrite( a, true ) );
-    ASSERT_FALSE( ring.endPresent( a.slot, true ) );
-    const int got = ring.acquireForPresent( 1 );
-    ASSERT_EQ( a.slot, got );
-    ASSERT_EQ( -1, ring.acquireForPresent( 1 ) );
-    ASSERT_FALSE( ring.endPresent( 1 - got, true ) );
-    ASSERT_FALSE( ring.endPresent( -1, true ) );
-    ASSERT_FALSE( ring.endPresent( OutputRing::kSlots, true ) );
+    PresentClaim bogus;
+    bogus.slot = a.slot;
+    bogus.ticket = 1;
+    ASSERT_FALSE( ring.endPresent( bogus, true ) );
+    const PresentClaim got = ring.acquireForPresent( 1 );
+    ASSERT_EQ( a.slot, got.slot );
+    ASSERT_TRUE( got.valid() );
+    ASSERT_FALSE( ring.acquireForPresent( 1 ).valid() );
+    PresentClaim wrongSlot = got;
+    wrongSlot.slot = 1 - got.slot;
+    ASSERT_FALSE( ring.endPresent( wrongSlot, true ) );
+    wrongSlot.slot = -1;
+    ASSERT_FALSE( ring.endPresent( wrongSlot, true ) );
+    wrongSlot.slot = OutputRing::kSlots;
+    ASSERT_FALSE( ring.endPresent( wrongSlot, true ) );
     ASSERT_TRUE( ring.endPresent( got, true ) );
     ASSERT_FALSE( ring.endPresent( got, true ) );
-    ASSERT_EQ( got, ring.presenting() );
+    ASSERT_EQ( got.slot, ring.presenting() );
+}
+
+// r3b fix 3, adversary e8a553fe A1 + siblings (:265 WarmReuse, :270 InlineAmaze, :277 inline fallback):
+// when a frame is displayed outside a ring slot (inline fallback, inline route, or warm reuse), the ring updates the
+// frame shown and frees obsolete Presenting / Ready slots.
+TEST(PlaybackAmazeOffload, AnInlineOrWarmPresentTracksTheFrameShownAndFreesObsoleteSlots)
+{
+    // A1 exact input: show 41 in slot 0, produce 42 in slot 1, produced copy fails, inline displays 42 and succeeds
+    {
+        OutputRing ring;
+        const WriteClaim c41 = ring.beginWrite( 41 );
+        ASSERT_TRUE( ring.endWrite( c41, true ) );
+        ASSERT_EQ( c41.slot, present( ring, 41 ) );
+        const WriteClaim c42 = ring.beginWrite( 42 );
+        ASSERT_TRUE( ring.endWrite( c42, true ) );
+
+        Counts counts;
+        const StepResult result = presentStep(
+            ring,
+            matchingFacts( 42 ),
+            [&]() { ++counts.inlineAmaze; return true; },
+            [&]() {
+                ++counts.producedSlot;
+                return presentProducedSlotFromRing( ring, 42, []( int ) { return false; } );
+            } );
+        ASSERT_TRUE( result.ok );
+        ASSERT_TRUE( result.fellBackInline );
+        ASSERT_EQ( 1, counts.inlineAmaze );
+        ASSERT_EQ( -1, ring.presenting() );
+        ASSERT_TRUE( ring.state( c41.slot ) == SlotState::Free );
+        ASSERT_TRUE( ring.state( c42.slot ) == SlotState::Free );
+        ASSERT_FALSE( ring.acquireForPresent( 42 ).valid() );
+        const WriteClaim c43 = ring.beginWrite( 43 );
+        ASSERT_TRUE( c43.valid() );
+        ASSERT_TRUE( ring.endWrite( c43, false ) );
+    }
+
+    // sibling :270 (InlineAmaze) and :265 (WarmReuse)
+    for( const bool warm : { false, true } )
+    {
+        OutputRing ring;
+        const WriteClaim c41 = ring.beginWrite( 41 );
+        ASSERT_TRUE( ring.endWrite( c41, true ) );
+        ASSERT_EQ( c41.slot, present( ring, 41 ) );
+        const WriteClaim c42 = ring.beginWrite( 42 );
+        ASSERT_TRUE( ring.endWrite( c42, true ) );
+
+        PresentFacts facts = matchingFacts( 42 );
+        if( warm ) facts.warmOutputReused = true;
+        else facts.offloadEnabled = false;
+
+        Counts counts;
+        const StepResult result = step( ring, facts, counts );
+        ASSERT_TRUE( result.ok );
+        ASSERT_EQ( -1, ring.presenting() );
+        ASSERT_TRUE( ring.state( c41.slot ) == SlotState::Free );
+        ASSERT_TRUE( ring.state( c42.slot ) == SlotState::Free );
+        ASSERT_FALSE( ring.acquireForPresent( 42 ).valid() );
+        ASSERT_FALSE( ring.beginWrite( 42 ).valid() );
+        ASSERT_TRUE( ring.beginWrite( 43 ).valid() );
+    }
+
+    // failed inline route must NOT drop the previously shown frame
+    {
+        OutputRing ring;
+        const WriteClaim c41 = ring.beginWrite( 41 );
+        ASSERT_TRUE( ring.endWrite( c41, true ) );
+        ASSERT_EQ( c41.slot, present( ring, 41 ) );
+        const WriteClaim c42 = ring.beginWrite( 42 );
+        ASSERT_TRUE( ring.endWrite( c42, true ) );
+
+        PresentFacts facts = matchingFacts( 42 );
+        facts.offloadEnabled = false;
+        Counts counts;
+        const StepResult failed = step( ring, facts, counts, true, /*inlineOk*/ false );
+        ASSERT_FALSE( failed.ok );
+        ASSERT_EQ( c41.slot, ring.presenting() );
+        ASSERT_TRUE( ring.state( c41.slot ) == SlotState::Presenting );
+        ASSERT_TRUE( ring.state( c42.slot ) == SlotState::Ready );
+    }
+}
+
+// r3b fix 3, adversary e8a553fe A2-A5 (advisories): ticketed PresentClaim, reset during copy, non-copyable ring,
+// and exception-safe give-back on throwing copySlot.
+TEST(PlaybackAmazeOffload, PresentClaimsAreTicketedAndCopyWrapperIsResetAndExceptionSafe)
+{
+    static_assert( !std::is_copy_constructible<OutputRing>::value, "OutputRing must not be copyable" );
+    static_assert( !std::is_copy_assignable<OutputRing>::value, "OutputRing must not be copy-assignable" );
+    static_assert( !std::is_move_constructible<OutputRing>::value, "OutputRing must not be movable" );
+    static_assert( !std::is_move_assignable<OutputRing>::value, "OutputRing must not be move-assignable" );
+
+    // A2: stale PresentClaim from a failed copy, after reset(), or from another ring is refused
+    OutputRing ring;
+    const WriteClaim c42 = ring.beginWrite( 42 );
+    ASSERT_TRUE( ring.endWrite( c42, true ) );
+    const PresentClaim first = ring.acquireForPresent( 42 );
+    ASSERT_TRUE( first.valid() );
+    ASSERT_TRUE( ring.endPresent( first, false ) );
+    const PresentClaim retry = ring.acquireForPresent( 42 );
+    ASSERT_TRUE( retry.valid() );
+    ASSERT_EQ( first.slot, retry.slot );
+    ASSERT_TRUE( first.ticket != retry.ticket );
+    ASSERT_FALSE( ring.endPresent( first, true ) );
+    ASSERT_TRUE( ring.state( retry.slot ) == SlotState::Acquired );
+    ASSERT_TRUE( ring.endPresent( retry, true ) );
+
+    OutputRing other;
+    const WriteClaim o1 = other.beginWrite( 1 );
+    ASSERT_TRUE( other.endWrite( o1, true ) );
+    const PresentClaim fromOther = other.acquireForPresent( 1 );
+    ring.reset();
+    const WriteClaim c43 = ring.beginWrite( 43 );
+    ASSERT_TRUE( ring.endWrite( c43, true ) );
+    const PresentClaim onRing = ring.acquireForPresent( 43 );
+    ASSERT_EQ( fromOther.slot, onRing.slot );
+    ASSERT_FALSE( ring.endPresent( fromOther, true ) );
+    ASSERT_TRUE( ring.endPresent( onRing, true ) );
+
+    // A3: copySlot succeeds after calling ring.reset() -> endPresent refuses, wrapper returns false -> inline fallback
+    OutputRing resetRing;
+    const WriteClaim r42 = resetRing.beginWrite( 42 );
+    ASSERT_TRUE( resetRing.endWrite( r42, true ) );
+    Counts resetCounts;
+    const StepResult resetResult = presentStep(
+        resetRing,
+        matchingFacts( 42 ),
+        [&]() { ++resetCounts.inlineAmaze; return true; },
+        [&]() {
+            ++resetCounts.producedSlot;
+            return presentProducedSlotFromRing( resetRing, 42, [&]( int ) {
+                resetRing.reset();
+                return true;
+            } );
+        } );
+    ASSERT_TRUE( resetResult.ok );
+    ASSERT_TRUE( resetResult.fellBackInline );
+    ASSERT_EQ( 1, resetCounts.inlineAmaze );
+    ASSERT_EQ( -1, resetRing.presenting() );
+
+    // A5: throwing copySlot rolls back Acquired -> Ready so retry and producer both still work
+    OutputRing throwRing;
+    const WriteClaim t41 = throwRing.beginWrite( 41 );
+    ASSERT_TRUE( throwRing.endWrite( t41, true ) );
+    ASSERT_EQ( t41.slot, present( throwRing, 41 ) );
+    const WriteClaim t42 = throwRing.beginWrite( 42 );
+    ASSERT_TRUE( throwRing.endWrite( t42, true ) );
+    std::function<bool( int )> emptyCopy;
+    bool caught = false;
+    try
+    {
+        presentStep(
+            throwRing,
+            matchingFacts( 42 ),
+            []() { return true; },
+            [&]() { return presentProducedSlotFromRing( throwRing, 42, emptyCopy ); } );
+    }
+    catch( const std::bad_function_call & )
+    {
+        caught = true;
+    }
+    ASSERT_TRUE( caught );
+    ASSERT_EQ( -1, throwRing.acquired() );
+    ASSERT_TRUE( throwRing.state( t42.slot ) == SlotState::Ready );
+    ASSERT_EQ( t41.slot, throwRing.presenting() );
+    ASSERT_EQ( t42.slot, present( throwRing, 42 ) );
+    ASSERT_TRUE( throwRing.beginWrite( 43 ).valid() );
 }
 
 // r3b A3 (adversary ebac13c3, advisory): a completion of a claim reset() dropped cannot mark a later claim Ready.
@@ -291,7 +481,7 @@ TEST(PlaybackAmazeOffload, ACompletionOfAClaimResetDroppedIsRefused)
     ASSERT_EQ( s.slot, t.slot );
     ASSERT_FALSE( ring.endWrite( s, true ) );
     ASSERT_TRUE( ring.state( t.slot ) == SlotState::Writing );
-    ASSERT_EQ( -1, ring.acquireForPresent( 8 ) );
+    ASSERT_FALSE( ring.acquireForPresent( 8 ).valid() );
     ASSERT_TRUE( ring.endWrite( t, true ) );
     ASSERT_EQ( t.slot, present( ring, 8 ) );
     // a failed completion of a dropped claim cannot free the live write either
@@ -313,14 +503,6 @@ TEST(PlaybackAmazeOffload, ACompletionOfAClaimResetDroppedIsRefused)
     ASSERT_FALSE( ringB.endWrite( fromA, true ) );
     ASSERT_FALSE( ringB.endWrite( fromA, false ) );
     ASSERT_TRUE( ringB.state( fromB.slot ) == SlotState::Writing );
-    OutputRing r;
-    const WriteClaim old = r.beginWrite( 7 );
-    r.reset();
-    r = OutputRing {};
-    const WriteClaim live = r.beginWrite( 8 );
-    ASSERT_FALSE( r.endWrite( old, true ) );
-    ASSERT_TRUE( r.state( live.slot ) == SlotState::Writing );
-    ASSERT_TRUE( r.endWrite( live, true ) );
 }
 
 // r3b fix 2, adversary 5974ba05 A4 and A5 (advisories): frame serials in a ring are unique, and a claim naming an
@@ -334,7 +516,7 @@ TEST(PlaybackAmazeOffload, FramesAreUniqueAndClaimsNameARealSlot)
     ASSERT_FALSE( ring.beginWrite( 7 ).valid() );
     ASSERT_FALSE( ring.beginWrite( 6 ).valid() );
     ASSERT_EQ( first.slot, present( ring, 7 ) );
-    ASSERT_EQ( -1, ring.acquireForPresent( 7 ) );
+    ASSERT_FALSE( ring.acquireForPresent( 7 ).valid() );
     for( int s = 0; s < OutputRing::kSlots; ++s )
     {
         if( ring.state( s ) == SlotState::Ready ) ASSERT_TRUE( ring.serial( s ) > 7 );
@@ -383,7 +565,7 @@ TEST(PlaybackAmazeOffload, TheProducerNeverClaimsThePresentedSlotWhileItIsShown)
     ASSERT_TRUE( second.slot != first.slot );
     ASSERT_TRUE( ring.state( second.slot ) == SlotState::Writing );
     // a present before the write ends gets nothing new and keeps showing frame 1
-    ASSERT_EQ( -1, ring.acquireForPresent( 2 ) );
+    ASSERT_FALSE( ring.acquireForPresent( 2 ).valid() );
     ASSERT_EQ( first.slot, ring.presenting() );
     ASSERT_TRUE( ring.state( first.slot ) == SlotState::Presenting );
     // a second write cannot start while one is in flight (one producer, two slots)
@@ -442,20 +624,20 @@ TEST(PlaybackAmazeOffload, TheRingNeverHandsThePresenterTheSlotBeingWritten)
                 }
                 const bool expectShown = wanted != 0 && readyMatch >= 0 && wanted > lastShownSerial;
                 const int shownBefore = ring.presenting();
-                const int got = ring.acquireForPresent( wanted );
-                ASSERT_EQ( expectShown ? readyMatch : -1, got );
-                if( got >= 0 )
+                const PresentClaim got = ring.acquireForPresent( wanted );
+                ASSERT_EQ( expectShown ? readyMatch : -1, got.slot );
+                if( got.valid() )
                 {
-                    ASSERT_TRUE( !writing.valid() || got != writing.slot );
-                    ASSERT_TRUE( ring.state( got ) == SlotState::Acquired );
+                    ASSERT_TRUE( !writing.valid() || got.slot != writing.slot );
+                    ASSERT_TRUE( ring.state( got.slot ) == SlotState::Acquired );
                     ASSERT_EQ( shownBefore, ring.presenting() );
                     const bool copied = ( lcg.next() % 5u ) != 0u;
                     ASSERT_TRUE( ring.endPresent( got, copied ) );
-                    ASSERT_TRUE( ring.serial( got ) == wanted );
+                    ASSERT_TRUE( ring.serial( got.slot ) == wanted );
                     if( copied )
                     {
-                        ASSERT_TRUE( ring.state( got ) == SlotState::Presenting );
-                        ASSERT_EQ( got, ring.presenting() );
+                        ASSERT_TRUE( ring.state( got.slot ) == SlotState::Presenting );
+                        ASSERT_EQ( got.slot, ring.presenting() );
                         lastShownSerial = wanted;
                         for( int s = 0; s < OutputRing::kSlots; ++s )
                         {
@@ -465,7 +647,7 @@ TEST(PlaybackAmazeOffload, TheRingNeverHandsThePresenterTheSlotBeingWritten)
                     else
                     {
                         // a failed copy keeps the frame shown before, and the frame stays Ready for a retry
-                        ASSERT_TRUE( ring.state( got ) == SlotState::Ready );
+                        ASSERT_TRUE( ring.state( got.slot ) == SlotState::Ready );
                         ASSERT_EQ( shownBefore, ring.presenting() );
                         if( shownBefore >= 0 )
                             ASSERT_TRUE( ring.state( shownBefore ) == SlotState::Presenting );
