@@ -5130,16 +5130,15 @@ TEST(LookAssistScene, AsyncAndHeadlessPostSafetyCallerWiringParity)
     ASSERT_FALSE( applier.isEmpty() );
     ASSERT_FALSE( window.isEmpty() );
 
-    // Fix #1 (r4/r5): headless RevertBaseline pushes receipt's restored baseline raw levels to mlvObject/processingObject
-    // (falling back to levelsBeforeAutoFix only when unset), preserves safe chromaSmooth, and logs classic.
+    // Fix #1 (r4/r5/r6): headless RevertBaseline pushes receipt's restored baseline raw levels to mlvObject/processingObject
+    // via the canonical applyRawLevelsToRuntime(..., true) helper (16-bit bit-depth scaling, -1 -> original defaults,
+    // native-range + pair clamps), preserves safe chromaSmooth, and logs classic.
     const int revertAt = applier.indexOf( QStringLiteral("else if( safetyOutcome.finalAction == LookAssistSafetyAction::RevertBaseline )") );
     ASSERT_TRUE( revertAt > 0 );
     const int revertEnd = applier.indexOf( QStringLiteral("\n        }"), revertAt );
     ASSERT_TRUE( revertEnd > revertAt );
     const QString revertBlock = applier.mid( revertAt, revertEnd - revertAt );
-    ASSERT_TRUE( revertBlock.contains( QStringLiteral("revertedLevels.receiptBlack = receipt->rawBlack();") ) );
-    ASSERT_TRUE( revertBlock.contains( QStringLiteral("revertedLevels.receiptWhite = receipt->rawWhite();") ) );
-    ASSERT_TRUE( revertBlock.contains( QStringLiteral("restoreHeadlessRawLevels( revertedLevels, receipt, mlvObject, processingObject );") ) );
+    ASSERT_TRUE( revertBlock.contains( QStringLiteral("applyRawLevelsToRuntime( receipt, mlvObject, processingObject, true );") ) );
     ASSERT_TRUE( revertBlock.contains( QStringLiteral("chromaSmoothAutoApplied ? 1 : receipt->lookAssistBaselineChromaSmooth()") ) );
     ASSERT_TRUE( revertBlock.contains( QStringLiteral("flavor = LookAssistFlavor::Classic;") ) );
 

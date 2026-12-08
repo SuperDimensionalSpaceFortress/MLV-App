@@ -6881,3 +6881,58 @@ TEST(ReceiptApplier, ClampsReceiptValuesToTheGuiSliders)
     ASSERT_EQ( 300, r.vignetteRadius() );
     ASSERT_EQ( 99999, r.deflickerTarget() );
 }
+
+TEST(ReceiptApplier, ApplyRawLevelsToRuntimeScales14BitAndRestoresOriginalDefaults)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    auto llrawproc = std::make_unique<llrawprocObject_t>();
+    auto processing = std::make_unique<processingObject_t>();
+    seed_runtime_objects(video.get(), llrawproc.get(), processing.get());
+    // File defaults: 14-bit black=2048, white=15000.
+    // Simulate a stale Look Assist override currently sitting on mlvObject + processingObject.
+    setMlvBlackLevel(video.get(), 1900);
+    setMlvWhiteLevel(video.get(), 12000);
+    processingSetBlackAndWhiteLevel(processing.get(), 1900.0f, 12000, 14);
+    ASSERT_EQ(1900, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(12000, getMlvWhiteLevel(video.get()));
+    ASSERT_NEAR(7600.0, processing->black_level, 1e-3);
+
+    // (a) Explicit baseline black 2048 (receiptBlack = 20480) + white 15000 on 14-bit clip:
+    // processingObject must receive 16-bit scaled black 8192.0 (NOT native 2048) and scaled white 59580.
+    ReceiptSettings explicitBaseline;
+    explicitBaseline.setRawFixesEnabled(true);
+    explicitBaseline.setRawBlack(20480);
+    explicitBaseline.setRawWhite(15000);
+    ReceiptApplier::applyRawLevelsToRuntime(&explicitBaseline, video.get(), processing.get(), true);
+    ASSERT_EQ(2048, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(15000, getMlvWhiteLevel(video.get()));
+    ASSERT_NEAR(8192.0, processing->black_level, 1e-3);
+    ASSERT_EQ(static_cast<int>(static_cast<double>(15000 << 2) * 0.993), processing->white_level);
+
+    // (b) -1 baseline ("file defaults") with resetUnsetToOriginal=true restores original header defaults
+    // (2048 / 15000 -> 8192.0 / 59580) instead of inheriting stale Look Assist runtime overrides (1900 / 12000).
+    setMlvBlackLevel(video.get(), 1900);
+    setMlvWhiteLevel(video.get(), 12000);
+    processingSetBlackAndWhiteLevel(processing.get(), 1900.0f, 12000, 14);
+    ReceiptSettings defaultBaseline;
+    defaultBaseline.setRawFixesEnabled(true);
+    defaultBaseline.setRawBlack(-1);
+    defaultBaseline.setRawWhite(-1);
+    ReceiptApplier::applyRawLevelsToRuntime(&defaultBaseline, video.get(), processing.get(), true);
+    ASSERT_EQ(2048, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(15000, getMlvWhiteLevel(video.get()));
+    ASSERT_NEAR(8192.0, processing->black_level, 1e-3);
+    ASSERT_EQ(static_cast<int>(static_cast<double>(15000 << 2) * 0.993), processing->white_level);
+
+    // (c) Explicit out-of-range values clamp cleanly to 14-bit native range (0..16383) and black <= white - 1.
+    ReceiptSettings outOfRange;
+    outOfRange.setRawFixesEnabled(true);
+    outOfRange.setRawBlack(200000);
+    outOfRange.setRawWhite(20000);
+    ReceiptApplier::applyRawLevelsToRuntime(&outOfRange, video.get(), processing.get(), true);
+    ASSERT_EQ(16382, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(16383, getMlvWhiteLevel(video.get()));
+    ASSERT_NEAR(16382.0 * 4.0, processing->black_level, 1e-3);
+
+    destroy_runtime_objects(video.get());
+}

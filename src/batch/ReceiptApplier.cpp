@@ -282,6 +282,87 @@ static void restoreHeadlessRawLevels( const HeadlessRawLevels &levels,
 
 }
 
+void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
+                                             mlvObject_t *mlvObject,
+                                             processingObject_t *processingObject,
+                                             bool resetUnsetToOriginal)
+{
+    if( !receipt || !mlvObject || !processingObject ) return;
+
+    /* ---- Raw black / white levels ----
+     * -1 = use file defaults (do not override in applyToMlv; restore file defaults when resetUnsetToOriginal is true).
+     * RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A11): with Raw Fix OFF the GUI's level handlers apply the header
+     * (getMlvOriginal*Level) whatever the receipt holds; batch applies the same pair, so an auto-corrected receipt
+     * saved with Raw Fix off renders the same levels in both. */
+    const bool rawFixOff = !receipt->rawFixesEnabled();
+    const int origBlack = getMlvOriginalBlackLevel( mlvObject );
+    const int origWhite = getMlvOriginalWhiteLevel( mlvObject );
+    const int bppNative = getMlvBitdepth( mlvObject );
+    int receiptRawBlackX10 = receipt->rawBlack();
+    int receiptRawWhite = receipt->rawWhite();
+    if( rawFixOff )
+    {
+        if( receiptRawBlackX10 != -1 || resetUnsetToOriginal ) receiptRawBlackX10 = origBlack * 10;
+        if( receiptRawWhite != -1 || resetUnsetToOriginal ) receiptRawWhite = origWhite;
+    }
+    else if( resetUnsetToOriginal )
+    {
+        if( receiptRawBlackX10 == -1 ) receiptRawBlackX10 = origBlack * 10;
+        if( receiptRawWhite == -1 ) receiptRawWhite = origWhite;
+    }
+    /* RAW-LEVELS-AUTO-DETECT-1 r6 (pass 6 A6, 877fb79e): the GUI's RAW sliders span the clip's NATIVE range
+     * (initRawBlackAndWhite: white 0 .. 2^bpp - 1, black x10 0 .. (2^bpp - 1) * 10), so a pasted 14-bit pair on a 12-bit
+     * clip grades as the slider's end there; batch applies the same range. */
+    /* r17 (adversary 25011b28 A12): with Raw Fix OFF the GUI sends the ORIGINAL pair straight to setMlvWhiteLevel /
+     * setMlvBlackLevel (no slider in between), so batch applies it unclamped too: a 12-bit header white 5000 stays 5000. */
+    int whiteMax = -1;
+    if( !rawFixOff )
+    {
+        if( bppNative >= 1 && bppNative <= 16 )
+        {
+            whiteMax = ( 2 << ( bppNative - 1 ) ) - 1;
+            if( receiptRawWhite != -1 ) receiptRawWhite = std::max( 0, std::min( receiptRawWhite, whiteMax ) );
+            if( receiptRawBlackX10 != -1 ) receiptRawBlackX10 = std::max( 0, std::min( receiptRawBlackX10, whiteMax * 10 ) );
+        }
+    }
+    if( receiptRawWhite != -1 )
+    {
+        int wl = receiptRawWhite;
+        /* Clamp: white must be above black.
+         * r6 (pass 6 A5, 877fb79e): the SAME clamp as the GUI's white handler (white >= black + 1, none with Raw Fix
+         * off), so the literal header pair 2048/2049 reaches the runtime unchanged in both (it was raised to 2050). */
+        const double bl = (receiptRawBlackX10 != -1) ? receiptRawBlackX10 / 10.0
+                                                     : getMlvBlackLevel( mlvObject );
+        if( !rawFixOff && wl <= bl + 1 ) wl = (int)( bl + 1 );
+        /* r6 pass 7 (b6d19a48 A2): the GUI's white slider then caps the raised white at its maximum (setValue clamps),
+         * and the black handler lowers black below it: 1023.0 / 1023 on a 10-bit clip ends as 1022 / 1023 in both. */
+        if( whiteMax > 0 && wl > whiteMax ) wl = whiteMax;
+
+        setMlvWhiteLevel( mlvObject, wl );
+        processingSetWhiteLevel( processingObject, wl, bppNative );
+        llrpResetFpmStatus( mlvObject );
+        llrpResetBpmStatus( mlvObject );
+    }
+
+    if( receiptRawBlackX10 != -1 )
+    {
+        double rawBlack = receiptRawBlackX10 / 10.0;
+        /* Clamp: black must be below white.
+         * r6 (pass 6 A5): the GUI black handler's clamp (black <= white - 1, none with Raw Fix off) */
+        if( !rawFixOff && rawBlack >= getMlvWhiteLevel( mlvObject ) - 1 )
+            rawBlack = getMlvWhiteLevel( mlvObject ) - 1;
+
+        setMlvBlackLevel( mlvObject, rawBlack );
+        processingSetBlackLevel( processingObject, rawBlack, bppNative );
+        llrpResetFpmStatus( mlvObject );
+        llrpResetBpmStatus( mlvObject );
+    }
+    /* RAW-LEVELS-AUTO-DETECT-1: the DNG black / white llrawproc publishes are re-derived from the levels just set
+     * (the dual-ISO step above reset them from the header's). */
+    if( receiptRawWhite != -1 || receiptRawBlackX10 != -1 )
+        llrpResetDngBWLevels( mlvObject );
+}
+
 void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
 {
     using namespace receipt_grade;
@@ -613,68 +694,8 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         llrpComputeStripesOn( mlvObject );
     }
 
-    /* ---- Raw black / white levels ----
-     * -1 = use file defaults (do not override).
-     * RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A11): with Raw Fix OFF the GUI's level handlers apply the header
-     * (getMlvOriginal*Level) whatever the receipt holds; batch applies the same pair, so an auto-corrected receipt
-     * saved with Raw Fix off renders the same levels in both. */
-    const bool rawFixOff = !receipt->rawFixesEnabled();
-    int receiptRawBlackX10 = ( rawFixOff && receipt->rawBlack() != -1 ) ? getMlvOriginalBlackLevel( mlvObject ) * 10
-                                                                        : receipt->rawBlack();
-    int receiptRawWhite = ( rawFixOff && receipt->rawWhite() != -1 ) ? getMlvOriginalWhiteLevel( mlvObject )
-                                                                     : receipt->rawWhite();
-    /* RAW-LEVELS-AUTO-DETECT-1 r6 (pass 6 A6, 877fb79e): the GUI's RAW sliders span the clip's NATIVE range
-     * (initRawBlackAndWhite: white 0 .. 2^bpp - 1, black x10 0 .. (2^bpp - 1) * 10), so a pasted 14-bit pair on a 12-bit
-     * clip grades as the slider's end there; batch applies the same range. */
-    /* r17 (adversary 25011b28 A12): with Raw Fix OFF the GUI sends the ORIGINAL pair straight to setMlvWhiteLevel /
-     * setMlvBlackLevel (no slider in between), so batch applies it unclamped too: a 12-bit header white 5000 stays 5000. */
-    int whiteMax = -1;
-    if( !rawFixOff )
-    {
-        const int bppNative = getMlvBitdepth( mlvObject );
-        if( bppNative >= 1 && bppNative <= 16 )
-        {
-            whiteMax = ( 2 << ( bppNative - 1 ) ) - 1;
-            if( receiptRawWhite != -1 ) receiptRawWhite = std::max( 0, std::min( receiptRawWhite, whiteMax ) );
-            if( receiptRawBlackX10 != -1 ) receiptRawBlackX10 = std::max( 0, std::min( receiptRawBlackX10, whiteMax * 10 ) );
-        }
-    }
-    if( receiptRawWhite != -1 )
-    {
-        int wl = receiptRawWhite;
-        /* Clamp: white must be above black.
-         * r6 (pass 6 A5, 877fb79e): the SAME clamp as the GUI's white handler (white >= black + 1, none with Raw Fix
-         * off), so the literal header pair 2048/2049 reaches the runtime unchanged in both (it was raised to 2050). */
-        const double bl = (receiptRawBlackX10 != -1) ? receiptRawBlackX10 / 10.0
-                                                     : getMlvBlackLevel( mlvObject );
-        if( !rawFixOff && wl <= bl + 1 ) wl = (int)( bl + 1 );
-        /* r6 pass 7 (b6d19a48 A2): the GUI's white slider then caps the raised white at its maximum (setValue clamps),
-         * and the black handler lowers black below it: 1023.0 / 1023 on a 10-bit clip ends as 1022 / 1023 in both. */
-        if( whiteMax > 0 && wl > whiteMax ) wl = whiteMax;
-
-        setMlvWhiteLevel( mlvObject, wl );
-        processingSetWhiteLevel( processingObject, wl, getMlvBitdepth( mlvObject ) );
-        llrpResetFpmStatus( mlvObject );
-        llrpResetBpmStatus( mlvObject );
-    }
-
-    if( receiptRawBlackX10 != -1 )
-    {
-        double rawBlack = receiptRawBlackX10 / 10.0;
-        /* Clamp: black must be below white.
-         * r6 (pass 6 A5): the GUI black handler's clamp (black <= white - 1, none with Raw Fix off) */
-        if( !rawFixOff && rawBlack >= getMlvWhiteLevel( mlvObject ) - 1 )
-            rawBlack = getMlvWhiteLevel( mlvObject ) - 1;
-
-        setMlvBlackLevel( mlvObject, rawBlack );
-        processingSetBlackLevel( processingObject, rawBlack, getMlvBitdepth( mlvObject ) );
-        llrpResetFpmStatus( mlvObject );
-        llrpResetBpmStatus( mlvObject );
-    }
-    /* RAW-LEVELS-AUTO-DETECT-1: the DNG black / white llrawproc publishes are re-derived from the levels just set
-     * (the dual-ISO step above reset them from the header's). */
-    if( receiptRawWhite != -1 || receiptRawBlackX10 != -1 )
-        llrpResetDngBWLevels( mlvObject );
+    /* ---- Raw black / white levels (shared canonical helper with Look Assist RevertBaseline) ---- */
+    applyRawLevelsToRuntime( receipt, mlvObject, processingObject, false );
 
     /* ---- AgX tonemap ----
      * Phase E7: previously the AgX gate in processing_can_use_basic_matrix_fast_path
@@ -1528,26 +1549,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         {
             headlessSafetyFallback = true;
             restoreHeadlessLookAssistBaseline( receipt );
-            if( receipt->rawFixesEnabled() )
-            {
-                HeadlessRawLevels revertedLevels = levelsBeforeAutoFix;
-                revertedLevels.receiptBlack = receipt->rawBlack();
-                revertedLevels.receiptWhite = receipt->rawWhite();
-                if( receipt->rawBlack() != -1 )
-                {
-                    const int32_t baselineBlack = qRound( receipt->rawBlack() / 10.0 );
-                    revertedLevels.mlvBlack = baselineBlack;
-                    revertedLevels.dngBlack = baselineBlack;
-                    revertedLevels.processingBlack = static_cast<float>( receipt->rawBlack() / 10.0 );
-                }
-                if( receipt->rawWhite() != -1 )
-                {
-                    revertedLevels.mlvWhite = receipt->rawWhite();
-                    revertedLevels.dngWhite = receipt->rawWhite();
-                    revertedLevels.processingWhite = receipt->rawWhite();
-                }
-                restoreHeadlessRawLevels( revertedLevels, receipt, mlvObject, processingObject );
-            }
+            applyRawLevelsToRuntime( receipt, mlvObject, processingObject, true );
             const int targetChromaSmooth = qBound(
                 0,
                 chromaSmoothAutoApplied ? 1 : receipt->lookAssistBaselineChromaSmooth(),

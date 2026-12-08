@@ -34,6 +34,15 @@ public:
                             processingObject_t *processingObject,
                             const rawlevels::Policy *rawLevels = nullptr);
 
+    /* Canonical raw black/white level application from receipt to mlvObject + llrawproc + processingObject
+     * (native-range clamp, black/white pair clamp, 16-bit processing bit-depth scaling, DNG level reset).
+     * When resetUnsetToOriginal is true (e.g. Look Assist RevertBaseline), -1 receipt levels restore the
+     * clip's original header defaults instead of leaving a prior runtime override intact. */
+    static void applyRawLevelsToRuntime(ReceiptSettings *receipt,
+                                        mlvObject_t *mlvObject,
+                                        processingObject_t *processingObject,
+                                        bool resetUnsetToOriginal = false);
+
     /* Read back actual runtime state from mlvObject/processingObject and
      * print a structured [BATCH] FINGERPRINT line via BatchLogger.
      * Can be called even when no receipt was loaded (prints defaults). */
