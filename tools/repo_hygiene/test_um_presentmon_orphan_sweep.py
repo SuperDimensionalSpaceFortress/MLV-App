@@ -172,7 +172,7 @@ class ModuleFunctionTests(unittest.TestCase):
 
     def test_mutation_a_stop_wrapper_without_its_name_guard_would_stop_a_stranger(self) -> None:
         module = MODULE.read_text(encoding="utf-8")
-        anchor = "-notmatch '^(?i:PresentMon|MLVAttr3-[A-Za-z0-9_-]+)$'"
+        anchor = "-cnotmatch '^([Pp][Rr][Ee][Ss][Ee][Nn][Tt][Mm][Oo][Nn]|[Mm][Ll][Vv][Aa][Tt][Tt][Rr]3-[A-Za-z0-9_-]+)\\z'"
         self.assertEqual(module.count(anchor), 1, "the mutation anchor must exist exactly once")
         marker = self.tmp / "stops.log"
         stub = write_logman_stub(self.tmp, f"Add-Content -LiteralPath '{ps(marker)}' -Value ($args[1])\nexit 0\n")
@@ -180,6 +180,12 @@ class ModuleFunctionTests(unittest.TestCase):
                         module_text=module.replace(anchor, "-notmatch '.'", 1))
         self.assertEqual(got["exitCode"], 0)
         self.assertIn("NT Kernel Logger", marker.read_text(encoding="utf-8"), "the guard is what keeps the wrapper off other people's sessions")
+
+    def test_p4_a3_stop_wrapper_refuses_non_ascii_lookalikes(self) -> None:
+        stub = write_logman_stub(self.tmp, "exit 0\n")
+        for bad in ("MLVAttr3-job-\u212a", "PresentMon\u017f", "pre\u017fentMon"):
+            got = self.call(f"$r = Stop-AttrCudaEtsSession -SessionName {ps_quote(bad)} -LogmanPath '{ps(stub)}'\nWrite-Output ('JSON=' + ($r | ConvertTo-Json -Compress))")
+            self.assertIn("refused", str(got.get("error")), (bad, got))
 
     def lost(self, stderr: bytes | None, module_text: str | None = None) -> dict:
         path = self.tmp / "stderr.txt"
@@ -3075,7 +3081,14 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
     def test_p4_a3_a_kelvin_sign_session_name_is_not_reversible(self) -> None:
         # A3: U+212A (Kelvin sign) passed Get-PresentMonSessionName's case-insensitive regex and Test-PresentMonOrdinalText round-trip
         kelvin_session = "MLVAttr3-job-\u212a"
-        _code, sweep, d, out = self.bachelor("p4a3-kelvin", own_record_ps(kelvin_session), sessions=("pm2_igs", kelvin_session))
+        listing_override = (
+            "function Get-AttrCudaEtsSessionListing { param([string]$LogmanPath = '', [int]$TimeoutSeconds = 15) "
+            "$kName = 'MLVAttr3-job-' + [char]0x212A; "
+            f"$txt = \"{LOGMAN_HEADER.replace(chr(10), '`n')}\" + \"pm2_igs                                 Trace                         Running`n\" + "
+            "($kName.PadRight(40) + \"Trace                         Running`n\") + \"`nThe command completed successfully.`n\"; "
+            "[ordered]@{ exitCode = 0; text = $txt; timedOut = $false; error = $null } }\n"
+        )
+        _code, sweep, d, out = self.bachelor("p4a3-kelvin", own_record_ps(kelvin_session) + listing_override, sessions=("pm2_igs",))
         self.assert_untouched(sweep, d, out)
         self.assertEqual(self.verdicts(sweep), {kelvin_session: "session_name_not_reversible"})
 

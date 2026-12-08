@@ -2421,7 +2421,7 @@ function Stop-AttrCudaEtsSession {
     )
 
     $result = [ordered]@{ exitCode = $null; timedOut = $false; error = $null }
-    if ($SessionName -notmatch '^(?i:PresentMon|MLVAttr3-[A-Za-z0-9_-]+)$') {
+    if ($SessionName -cnotmatch '^([Pp][Rr][Ee][Ss][Ee][Nn][Tt][Mm][Oo][Nn]|[Mm][Ll][Vv][Aa][Tt][Tt][Rr]3-[A-Za-z0-9_-]+)\z') {
         $result.error = 'refused: not a PresentMon or MLVAttr3-* session name'
         return $result
     }
@@ -2488,6 +2488,11 @@ function Write-AttrCudaPresentMonOwnerRecord {
         $full = $null
         try { $full = Assert-AttrCudaNoLinkBelowRoot -TrustedRoot $TrustedRoot -Path $Path } catch {
             $result['error'] = if ([string]$_.Exception.Message -like 'ATTRCUDA_ANCESTOR_IS_LINK*') { 'link_below_root' } else { 'path_not_under_root' }
+            return [pscustomobject]$result
+        }
+        $expectedLogsDir = [IO.Path]::GetFullPath($TrustedRoot).TrimEnd('\') + '\logs'
+        if (-not [string]::Equals([IO.Path]::GetDirectoryName($full), $expectedLogsDir, [StringComparison]::OrdinalIgnoreCase)) {
+            $result['error'] = 'record_dir_refused'
             return [pscustomobject]$result
         }
         if (-not [string]::Equals([IO.Path]::GetFileName($full), $JobId + '.presentmon-owner.json', [StringComparison]::Ordinal)) {
