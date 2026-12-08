@@ -33,11 +33,15 @@ debayeradvisor::Verdict adviseClipDebayer( mlvObject_t *mlvObject, int currentDe
 /* The shipped table's id, or "invalid" when it does not parse. */
 QString debayerAdvisorShippedRulesId();
 
-/* The verdict of an advice that threw (the caller's catch): status=error, no recommendation, the receipt's debayer. */
-debayeradvisor::Verdict debayerAdvisorErrorVerdict( int currentDebayer, bool applyRequested );
+/* The verdict of an advice that threw (the caller's catch): status=error, no recommendation, the receipt's debayer.
+ * r15 (sol r14 B2): when mlvObject is non-null, its clip facts (including curvDomain) are preserved. */
+debayeradvisor::Verdict debayerAdvisorErrorVerdict( int currentDebayer, bool applyRequested,
+                                                    mlvObject_t *mlvObject = nullptr );
 
 /* r13 (sol r7 B3): the verdict of a rendered clip that failed before the advice ran (open, cut, Look Assist, job setup,
- * preflight, ffmpeg not found): status=not-reached, no recommendation, the receipt's debayer. */
-debayeradvisor::Verdict debayerAdvisorNotReachedVerdict( int currentDebayer, bool applyRequested );
+ * preflight, ffmpeg not found): status=not-reached, no recommendation, the receipt's debayer.
+ * r15 (sol r14 B2): when mlvObject is non-null, its clip facts (including curvDomain) are preserved. */
+debayeradvisor::Verdict debayerAdvisorNotReachedVerdict( int currentDebayer, bool applyRequested,
+                                                         mlvObject_t *mlvObject = nullptr );
 
 #endif // DEBAYERADVISORCLIP_H

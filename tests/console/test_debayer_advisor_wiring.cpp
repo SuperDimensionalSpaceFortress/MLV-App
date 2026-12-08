@@ -90,10 +90,16 @@ const QString kGuard = QStringLiteral(
 bool advisorIsWired(const QString & body)
 {
     const QString c = collapseSpaces(body);
+    const QString openCurv = QStringLiteral(
+        "if(adviceOut)*adviceOut=debayerAdvisorNotReachedVerdict("
+        "receipt->debayer(),BatchContext::debayerAdvisorApply(),mlvObject);");
+    const int openAt = c.indexOf(openCurv);
+    const int cutAt = c.indexOf(QStringLiteral("uint32_tcutIn=receipt->cutIn();"));
+    if (countOccurrences(c, openCurv) != 1 || openAt < 0 || cutAt < openAt) return false;
     const QString block = QStringLiteral(
         "debayeradvisor::Verdictverdict;"
         "try{verdict=adviseClipDebayer(mlvObject,receipt->debayer(),cutIn,cutOut,BatchContext::debayerAdvisorApply());}"
-        "catch(...){verdict=debayerAdvisorErrorVerdict(receipt->debayer(),BatchContext::debayerAdvisorApply());}")
+        "catch(...){verdict=debayerAdvisorErrorVerdict(receipt->debayer(),BatchContext::debayerAdvisorApply(),mlvObject);}")
         + kGuard
         + QStringLiteral("if(adviceOut)*adviceOut=debayeradvisor::debayerAdvisorUnrendered(verdict);");
     if (countOccurrences(c, block) != 1) return false;
@@ -101,7 +107,7 @@ bool advisorIsWired(const QString & body)
     // was written to the encoder, inside the frame loop, after the write check.
     const QString commit = QStringLiteral("framesWritten++;if(framesWritten==1&&adviceOut)*adviceOut=verdict;");
     if (countOccurrences(c, commit) != 1) return false;
-    if (countOccurrences(c, QStringLiteral("*adviceOut=")) != 2) return false;
+    if (countOccurrences(c, QStringLiteral("*adviceOut=")) != 3) return false;
     const int loop = c.indexOf(QStringLiteral("for(uint32_tframeIndex=cutIn-1;frameIndex<cutOut;frameIndex++)"));
     const int written = c.indexOf(QStringLiteral("if(!written){writeFailed=true;break;}"), loop);
     if (loop < 0 || written < loop || c.indexOf(commit) < written) return false;
@@ -149,8 +155,17 @@ TEST(DebayerAdvisorWiring, TheRenderedExportRunsTheAdvisorOnceBeforeTheGradeAndT
     ASSERT_FALSE(advisorIsWired(early));
     QString noCommit = body;
     noCommit.replace(QStringLiteral("if( framesWritten == 1 && adviceOut ) *adviceOut = verdict;"), QString());
-    ASSERT_FALSE(noCommit == body);
-    ASSERT_FALSE(advisorIsWired(noCommit));
+    // r15 (sol r14 B2) mutations: dropping mlvObject from the opened-clip not-reached or outer error catch loses CURV.
+    QString noOpenCurv = body;
+    noOpenCurv.replace(QStringLiteral("debayerAdvisorNotReachedVerdict(\n            receipt->debayer(), BatchContext::debayerAdvisorApply(), mlvObject )"),
+                       QStringLiteral("debayerAdvisorNotReachedVerdict( receipt->debayer(), BatchContext::debayerAdvisorApply() )"));
+    ASSERT_FALSE(noOpenCurv == body);
+    ASSERT_FALSE(advisorIsWired(noOpenCurv));
+    QString noCatchCurv = body;
+    noCatchCurv.replace(QStringLiteral("debayerAdvisorErrorVerdict( receipt->debayer(), BatchContext::debayerAdvisorApply(), mlvObject )"),
+                        QStringLiteral("debayerAdvisorErrorVerdict( receipt->debayer(), BatchContext::debayerAdvisorApply() )"));
+    ASSERT_FALSE(noCatchCurv == body);
+    ASSERT_FALSE(advisorIsWired(noCatchCurv));
 }
 
 // r13 (sol r7 B3): BatchRunner::run prints the one per-clip record, from a verdict that starts as not-reached, so a clip
@@ -171,9 +186,14 @@ TEST(DebayerAdvisorWiring, RunPrintsOneRecordPerClipIncludingEarlyFailures)
     ASSERT_EQ(1, countOccurrences(c, record));
     ASSERT_EQ(1, countOccurrences(c, QStringLiteral("[BATCH]DEBAYER_ADVISOR%1")));
     ASSERT_TRUE(c.indexOf(init) < c.indexOf(record));
-    // Each plain single-clip preflight return logs it first; no bare return 2 is left in the rendered clip loop.
-    ASSERT_EQ(2, countOccurrences(c, QStringLiteral("if(!reportEachClip){logAdvice();return2;}")));
-    ASSERT_EQ(0, countOccurrences(c, QStringLiteral("if(!reportEachClip)return2;")));
+    // r15 (sol r14 B1): plain single-clip preflight and missing-ffmpeg refusals set clipExit = 2 without returning
+    // early, so they flow through logAdvice(), advisorNotAnalysed++, and DEBAYER_ADVISOR_SUMMARY (still no FAIL line).
+    ASSERT_EQ(0, countOccurrences(c, QStringLiteral("if(!reportEachClip)")));
+    const int renderedStart = c.indexOf(QStringLiteral("if(renderedVideoRequested){"));
+    const int summaryStart = c.indexOf(QStringLiteral("[BATCH]DEBAYER_ADVISOR_SUMMARY"));
+    ASSERT_TRUE(renderedStart >= 0 && summaryStart > renderedStart);
+    const QString renderedLoop = c.mid(renderedStart, summaryStart - renderedStart);
+    ASSERT_EQ(0, countOccurrences(renderedLoop, QStringLiteral("return2;")));
     // After the export, before the counts.
     const int exportAt = c.indexOf(QStringLiteral("clipExit=BatchRunner::exportRenderedVideoFile("));
     const int logAt = c.indexOf(QStringLiteral("logAdvice();if(advice.status==debayeradvisor::Status::Ok)"));

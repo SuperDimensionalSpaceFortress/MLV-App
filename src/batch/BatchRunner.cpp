@@ -722,6 +722,11 @@ int BatchRunner::exportRenderedVideoFile(
     setMlvProcessing( mlvObject, processingObject );
     disableMlvCaching( mlvObject );
     setMlvCpuCores( mlvObject, mlvappEffectiveWorkerThreadCount() );
+    /* r15 (sol r14 B2): once the clip is open, any failure before the advice (invalid cut, Look Assist exception)
+     * preserves the clip's CURV domain so a CURV clip always logs confidence=low reason=curv-domain. */
+    if( adviceOut )
+        *adviceOut = debayerAdvisorNotReachedVerdict(
+            receipt->debayer(), BatchContext::debayerAdvisorApply(), mlvObject );
 
     const uint32_t totalFrames = getMlvFrames( mlvObject );
     BatchProgressJson::setCurrentClip( baseName ); /* sol A8 */
@@ -809,7 +814,7 @@ int BatchRunner::exportRenderedVideoFile(
     }
     catch( ... )
     {
-        verdict = debayerAdvisorErrorVerdict( receipt->debayer(), BatchContext::debayerAdvisorApply() );
+        verdict = debayerAdvisorErrorVerdict( receipt->debayer(), BatchContext::debayerAdvisorApply(), mlvObject );
     }
     if( debayeradvisor::debayerAdvisorShouldApply( verdict, BatchContext::debayerAdvisorApply() ) )
         receipt->setDebayer( verdict.recommended );
@@ -1856,11 +1861,6 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                     BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video input/output preflight failed. clip=%1 planned-clips=%2 %3.\n")
                         .arg(baseName, QString::number(clipCount),
                              batchRenderedVideoJobPlanSummary(basePlan)));
-                    if( !reportEachClip )
-                    {
-                        logAdvice();
-                        return 2;
-                    }
                     clipExit = 2;
                 }
 
@@ -1874,11 +1874,6 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                         .arg(ffmpegBinaryPlan.requestedExecutable,
                              ffmpegBinaryPlan.resolvedExecutable,
                              batchRenderedVideoFfmpegBinaryPlanSearchedLocations(ffmpegBinaryPlan)));
-                    if( !reportEachClip )
-                    {
-                        logAdvice();
-                        return 2;
-                    }
                     clipExit = 2;
                 }
             }

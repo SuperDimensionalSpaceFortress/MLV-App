@@ -59,17 +59,15 @@ QString debayerAdvisorShippedRulesId()
     return shipped.valid ? shipped.rules.id : QStringLiteral("invalid");
 }
 
-Verdict debayerAdvisorErrorVerdict( int currentDebayer, bool applyRequested )
+Verdict debayerAdvisorErrorVerdict( int currentDebayer, bool applyRequested, mlvObject_t *mlvObject )
 {
-    ClipFacts facts;
-    facts.currentDebayer = currentDebayer;
+    const ClipFacts facts = clipFacts( mlvObject, currentDebayer, 0, 0 );
     return debayerAdvisorStatusVerdict( Status::Error, facts, QStringLiteral("none"), applyRequested );
 }
 
-Verdict debayerAdvisorNotReachedVerdict( int currentDebayer, bool applyRequested )
+Verdict debayerAdvisorNotReachedVerdict( int currentDebayer, bool applyRequested, mlvObject_t *mlvObject )
 {
-    ClipFacts facts;
-    facts.currentDebayer = currentDebayer;
+    const ClipFacts facts = clipFacts( mlvObject, currentDebayer, 0, 0 );
     return debayerAdvisorStatusVerdict( Status::NotReached, facts, QStringLiteral("none"), applyRequested );
 }
 

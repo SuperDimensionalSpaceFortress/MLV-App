@@ -93,6 +93,19 @@ TEST(DebayerAdvisorFixture, ACurvClipIsAdvisedInTheCurvDomainAndNeverApplied)
     ASSERT_EQ(before, v.used);
     ASSERT_TRUE(v.usedSource == debayeradvisor::UsedSource::Receipt);
     ASSERT_EQ(before, static_cast<int>(f.receipt().debayer()));
+
+    // r15 (sol r14 B2): not-reached and outer-catch error verdicts from an opened CURV clip also keep Low / curv-domain.
+    for (const debayeradvisor::Verdict &early : {
+             debayerAdvisorNotReachedVerdict(before, true, f.video()),
+             debayerAdvisorErrorVerdict(before, true, f.video()) }) {
+        ASSERT_EQ(std::string("low"), debayeradvisor::confidenceName(early.confidence).toStdString());
+        ASSERT_EQ(std::string("curv-domain"), early.reason.toStdString());
+        ASSERT_FALSE(early.applied);
+        ASSERT_EQ(before, early.used);
+    }
+    const debayeradvisor::Verdict nullObj = debayerAdvisorNotReachedVerdict(before, true, nullptr);
+    ASSERT_EQ(std::string("none"), debayeradvisor::confidenceName(nullObj.confidence).toStdString());
+    ASSERT_TRUE(nullObj.reason.isEmpty());
 }
 
 TEST(DebayerAdvisorFixture, TheDecodedSamplesAreInTheNativeBitDepthDomainOfTheLevels)
