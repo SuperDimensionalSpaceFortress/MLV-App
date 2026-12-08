@@ -15,6 +15,7 @@
 #define WINDOWSFULLSCREENBORDERPOLICY_H
 
 #include "PlaybackEnvFlags.h"
+#include <cmath>
 
 namespace windows_fullscreen_border
 {
@@ -55,6 +56,64 @@ inline bool shouldEnableForPlatform( bool isWindows, const char *rawEnv, bool *o
         return false;
     }
     return isEnabled( rawEnv, outInvalid );
+}
+
+/*! Maximum logical inset (in Qt logical px) from Qt's 1px physical WS_BORDER per side at DPR. */
+inline int maxLogicalBorderInsetForDpr( double devicePixelRatio )
+{
+    if( devicePixelRatio <= 0.0 ) return 2;
+    const int maxInset = static_cast<int>( std::ceil( 2.0 / devicePixelRatio ) );
+    return maxInset < 1 ? 1 : maxInset;
+}
+
+/*! Verifies fullscreen MainWindow geometry against target screen size, accounting for Windows 1px WS_BORDER inset. */
+inline bool fullscreenWindowMatchesTarget( int targetWidth,
+                                           int targetHeight,
+                                           int clientWidth,
+                                           int clientHeight,
+                                           int frameWidth,
+                                           int frameHeight,
+                                           bool borderInFullScreenActive,
+                                           double devicePixelRatio )
+{
+    if( targetWidth <= 0 || targetHeight <= 0 ) return false;
+    if( clientWidth <= 0 || clientHeight <= 0 ) return false;
+    if( !borderInFullScreenActive )
+    {
+        return clientWidth == targetWidth && clientHeight == targetHeight;
+    }
+    const int maxInset = maxLogicalBorderInsetForDpr( devicePixelRatio );
+    const int dw = targetWidth - clientWidth;
+    const int dh = targetHeight - clientHeight;
+    if( dw < 0 || dw > maxInset || dh < 0 || dh > maxInset ) return false;
+    if( frameWidth < clientWidth || frameHeight < clientHeight ) return false;
+    return std::abs( frameWidth - targetWidth ) <= maxInset
+        && std::abs( frameHeight - targetHeight ) <= maxInset;
+}
+
+/*! Verifies embedded GpuDisplayWindow size fills MainWindow client area (and matches target when border is off). */
+inline bool fullscreenGpuViewportMatchesTarget( int targetWidth,
+                                                int targetHeight,
+                                                int clientWidth,
+                                                int clientHeight,
+                                                int gpuWidth,
+                                                int gpuHeight,
+                                                bool borderInFullScreenActive,
+                                                double devicePixelRatio )
+{
+    if( targetWidth <= 0 || targetHeight <= 0 ) return false;
+    if( !borderInFullScreenActive )
+    {
+        return gpuWidth == targetWidth && gpuHeight == targetHeight;
+    }
+    const int maxInset = maxLogicalBorderInsetForDpr( devicePixelRatio );
+    const int dw = targetWidth - clientWidth;
+    const int dh = targetHeight - clientHeight;
+    if( clientWidth <= 0 || clientHeight <= 0 || dw < 0 || dw > maxInset || dh < 0 || dh > maxInset )
+    {
+        return false;
+    }
+    return gpuWidth == clientWidth && gpuHeight == clientHeight;
 }
 
 } // namespace windows_fullscreen_border

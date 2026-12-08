@@ -81,26 +81,54 @@ TEST(WindowsFullscreenBorderWiring, MainWindowGuardedPrivateIncludeAndNativeHelp
     ASSERT_FALSE(helper.isEmpty());
     ASSERT_TRUE(helper.contains(QStringLiteral("windows_fullscreen_border::kEnvVarName")));
     ASSERT_TRUE(helper.contains(QStringLiteral("windows_fullscreen_border::evaluate(")));
+    // Gemini & Codex K6: create native HWND/QPlatformWindow when enabled and either handle or platform handle is missing;
+    // when disabled via kill-switch and no native handle exists yet, avoid forcing winId() early.
+    ASSERT_TRUE(helper.contains(QStringLiteral("if( !handle || !handle->handle() )")));
+    ASSERT_TRUE(helper.contains(QStringLiteral("if( !decision.enabled && ( !handle || !handle->handle() ) ) return;")));
     ASSERT_TRUE(helper.contains(QStringLiteral("topLevel->winId()")));
     ASSERT_TRUE(helper.contains(QStringLiteral("nativeInterface<QNativeInterface::Private::QWindowsWindow>()")));
     ASSERT_TRUE(helper.contains(QStringLiteral("setHasBorderInFullScreen( decision.enabled )")));
     // Non-Windows / Qt5 branch must suppress unused parameter warnings under -Wall -Wextra.
     ASSERT_TRUE(helper.contains(QStringLiteral("Q_UNUSED( windowWidget )")));
+
+    const QString activeHelper = functionBodyToBrace(
+        source, QStringLiteral("static bool windowsFullscreenBorderActive( const QWidget *windowWidget )"));
+    ASSERT_FALSE(activeHelper.isEmpty());
+    ASSERT_TRUE(activeHelper.contains(QStringLiteral("hasBorderInFullScreen()")));
 }
 
-TEST(WindowsFullscreenBorderWiring, FullscreenSlotAppliesBorderPreferenceBeforeShowFullScreen)
+TEST(WindowsFullscreenBorderWiring, BothFullscreenSlotAndReadSettingsApplyBorderPreferenceBeforeTransition)
 {
     const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString call = QStringLiteral("applyWindowsFullscreenBorderPreference( this );");
+    // Called exactly twice: before showFullScreen() in on_actionFullscreen_triggered and before restoreGeometry() in readSettings().
+    ASSERT_EQ(2, int(source.count(call)));
+
     const QString slot = functionBody(source,
         QStringLiteral("void MainWindow::on_actionFullscreen_triggered( bool checked )"),
         QStringLiteral("void MainWindow::exportHandler( void )"));
     ASSERT_FALSE(slot.isEmpty());
-
-    const QString call = QStringLiteral("applyWindowsFullscreenBorderPreference( this );");
-    const int callAt = slot.indexOf(call);
+    const int slotCallAt = slot.indexOf(call);
     const int showFsAt = slot.indexOf(QStringLiteral("this->showFullScreen();"));
-    ASSERT_TRUE(callAt >= 0);
-    ASSERT_TRUE(showFsAt > callAt);
-    // Called exactly once across MainWindow.cpp (outside its own definition).
-    ASSERT_EQ(1, int(source.count(call)));
+    ASSERT_TRUE(slotCallAt >= 0);
+    ASSERT_TRUE(showFsAt > slotCallAt);
+
+    const QString readSettings = functionBodyToBrace(source, QStringLiteral("void MainWindow::readSettings()"));
+    ASSERT_FALSE(readSettings.isEmpty());
+    const int readCallAt = readSettings.indexOf(call);
+    const int restoreAt = readSettings.indexOf(QStringLiteral("restoreGeometry( set.value( \"mainWindowGeometry\" ).toByteArray() );"));
+    ASSERT_TRUE(readCallAt >= 0);
+    ASSERT_TRUE(restoreAt > readCallAt);
+}
+
+TEST(WindowsFullscreenBorderWiring, SmokeFullscreenVerificationAccountsForWindowsBorderInset)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString smokeBody = functionBody(source,
+        QStringLiteral("bool MainWindow::enterPlaybackSmokeFullscreen( QScreen *target )"),
+        QStringLiteral("void MainWindow::leavePlaybackSmokeFullscreen( void )"));
+    ASSERT_FALSE(smokeBody.isEmpty());
+    ASSERT_TRUE(smokeBody.contains(QStringLiteral("windowsFullscreenBorderActive( this )")));
+    ASSERT_TRUE(smokeBody.contains(QStringLiteral("windows_fullscreen_border::fullscreenWindowMatchesTarget(")));
+    ASSERT_TRUE(smokeBody.contains(QStringLiteral("windows_fullscreen_border::fullscreenGpuViewportMatchesTarget(")));
 }

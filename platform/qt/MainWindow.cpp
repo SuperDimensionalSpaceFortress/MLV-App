@@ -133,9 +133,11 @@ static void applyWindowsFullscreenBorderPreference( QWidget *windowWidget )
     QWidget *topLevel = windowWidget->window();
     if( !topLevel ) return;
     QWindow *handle = topLevel->windowHandle();
-    if( !handle )
+    if( !handle || !handle->handle() )
     {
-        // Ensure the native QWindow/QWindowsWindow exists before showFullScreen() enters WS_POPUP.
+        // Avoid forcing native HWND creation during early startup when explicitly disabled via env.
+        if( !decision.enabled && ( !handle || !handle->handle() ) ) return;
+        // Ensure both QWindow and underlying QPlatformWindow exist before restoreGeometry/showFullScreen.
         (void)topLevel->winId();
         handle = topLevel->windowHandle();
     }
@@ -148,6 +150,24 @@ static void applyWindowsFullscreenBorderPreference( QWidget *windowWidget )
     }
 #else
     Q_UNUSED( windowWidget )
+#endif
+}
+
+static bool windowsFullscreenBorderActive( const QWidget *windowWidget )
+{
+#if defined(Q_OS_WIN) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    if( !windowWidget ) return false;
+    const QWidget *topLevel = windowWidget->window();
+    const QWindow *handle = topLevel ? topLevel->windowHandle() : nullptr;
+    if( !handle ) return false;
+    if( const auto *winWindow = handle->nativeInterface<QNativeInterface::Private::QWindowsWindow>() )
+    {
+        return winWindow->hasBorderInFullScreen();
+    }
+    return false;
+#else
+    Q_UNUSED( windowWidget )
+    return false;
 #endif
 }
 
@@ -15028,6 +15048,8 @@ void MainWindow::initLib( void )
 void MainWindow::readSettings()
 {
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+    // If previous session saved fullscreen state, ensure WS_BORDER-in-fullscreen is set before restoreGeometry().
+    applyWindowsFullscreenBorderPreference( this );
     restoreGeometry( set.value( "mainWindowGeometry" ).toByteArray() );
     //restoreState( set.value( "mainWindowState" ).toByteArray() ); // create docks, toolbars, etc...
     if( set.value( "dragFrameMode", true ).toBool() ) ui->actionDropFrameMode->setChecked( true );
@@ -28888,6 +28910,7 @@ bool MainWindow::enterPlaybackSmokeFullscreen( QScreen *target )
     // re-queried and re-compared against the CHOSEN target on every pass, not captured
     // once before the loop -- the failure this closes is a rejected move that never shows
     // up in isFullScreen()/size() alone.
+    const double targetDpr = target->devicePixelRatio();
     QScreen *presentationScreen = this->screen();
     bool mainVerified = false;
     QSize gpuViewport( 0, 0 ); // stays 0x0 (not -1x-1) when the GPU display path is never active
@@ -28897,12 +28920,22 @@ bool MainWindow::enterPlaybackSmokeFullscreen( QScreen *target )
         qApp->processEvents( QEventLoop::AllEvents );
         presentationScreen = this->screen();
         const bool onTarget = ( presentationScreen == target );
-        mainVerified = isFullScreen() && onTarget && targetSize.isValid() && size() == targetSize;
+        const bool borderActive = windowsFullscreenBorderActive( this );
+        mainVerified = isFullScreen() && onTarget
+            && windows_fullscreen_border::fullscreenWindowMatchesTarget(
+                targetSize.width(), targetSize.height(),
+                size().width(), size().height(),
+                frameGeometry().width(), frameGeometry().height(),
+                borderActive, targetDpr );
 
         if( GpuDisplayWindow::isActive() )
         {
             gpuViewport = GpuDisplayWindow::displaySize();
-            gpuVerified = targetSize.isValid() && gpuViewport == targetSize;
+            gpuVerified = windows_fullscreen_border::fullscreenGpuViewportMatchesTarget(
+                targetSize.width(), targetSize.height(),
+                size().width(), size().height(),
+                gpuViewport.width(), gpuViewport.height(),
+                borderActive, targetDpr );
         }
         else
         {
