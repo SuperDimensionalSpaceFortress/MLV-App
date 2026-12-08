@@ -3369,8 +3369,8 @@ static int mlv_walk_read(FILE * file, uint64_t pos, void * buf, size_t want, int
  * read failure never keeps (or saves) an index that treats an intact block as damage. */
 static int mlv_walk_read_failed(mlvObject_t * video, char * error_message)
 {
-    sprintf(error_message, "Could not read a block header (read error):  %s", video->path);
-    DEBUG( printf("\n%s\n", error_message); )
+    if (error_message) snprintf(error_message, 256, "Could not read a block header (read error):  %.200s", video->path);
+    DEBUG( printf("\n%s\n", error_message ? error_message : ""); )
     --video->filenum;
     return MLV_ERR_IO;
 }
@@ -12881,8 +12881,8 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                     mlv_resync_after_damage(video->file[i], block_start + 1, file_size, &resync, &resync_ctx);
                 if (resync_status < 0)
                 {
-                    sprintf(error_message, "Could not read past a damaged block (memory or read error):  %s", video->path);
-                    DEBUG( printf("\n%s\n", error_message); )
+                    if (error_message) snprintf(error_message, 256, "Could not read past a damaged block (memory or read error):  %.190s", video->path);
+                    DEBUG( printf("\n%s\n", error_message ? error_message : ""); )
                     --video->filenum;
                     return MLV_ERR_IO;
                 }
@@ -12967,7 +12967,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                         {
                             if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, video_frames + number_gap + 2u))
                             {
-                                sprintf(error_message, "Out of memory indexing:  %s", video->path);
+                                if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
                                 --video->filenum;
                                 return MLV_ERR_IO;
                             }
@@ -13001,7 +13001,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                                              / (double)video->MLVI.sourceFpsNom;
                     if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, (uint64_t)lost + 2u))
                     {
-                        sprintf(error_message, "Out of memory indexing:  %s", video->path);
+                        if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
                         --video->filenum;
                         return MLV_ERR_IO;
                     }
@@ -13026,7 +13026,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 walk_repair_entry = -1;
                 if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, video_frames + 2u))
                 {
-                    sprintf(error_message, "Out of memory indexing:  %s", video->path);
+                    if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
                     --video->filenum;
                     return MLV_ERR_IO;
                 }
@@ -13291,7 +13291,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             const double actual = (double)(walk_retag_hdr.timestamp - prev.frame_time);
             if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, video_frames + lost + 2u))
             {
-                sprintf(error_message, "Out of memory indexing:  %s", video->path);
+                if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
                 --video->filenum;
                 return MLV_ERR_IO;
             }
@@ -13323,7 +13323,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
         uint32_t * held = (uint32_t *)malloc((size_t)video_frames * sizeof(uint32_t));
         if (!held)
         {
-            sprintf(error_message, "Out of memory indexing:  %s", video->path);
+            if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
             --video->filenum;
             return MLV_ERR_IO;
         }

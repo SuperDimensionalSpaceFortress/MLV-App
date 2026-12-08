@@ -598,11 +598,33 @@ QString readRepoSource( const QString &relativePath )
 }
 
 // r10 (sol r7 advisory A4): the C++ source with every comment removed, so a pinned binding must be in the code itself.
+// r11 (luna r10c A1): C++ phase-2 backslash-newline splices (`\` + `\n` or `\r\n`) are folded before comment stripping,
+// so a line comment continued with `\` cannot leave a commented-out binding visible on the next physical line.
 // A block comment becomes one space plus the newlines it spanned (line structure such as "\nvoid MainWindow::" stays);
 // a line comment is dropped up to its newline. String and character literals are copied as they are, escapes included,
 // so a "//" or "/*" inside one is not a comment. A quote with no closing quote on its line is copied as one character.
-QString stripCppComments( const QString &src )
+QString stripCppComments( const QString &rawSrc )
 {
+    QString src;
+    src.reserve( rawSrc.size() );
+    for( int k = 0; k < rawSrc.size(); )
+    {
+        if( rawSrc.at( k ) == QLatin1Char( '\\' ) )
+        {
+            if( k + 1 < rawSrc.size() && rawSrc.at( k + 1 ) == QLatin1Char( '\n' ) )
+            {
+                k += 2;
+                continue;
+            }
+            if( k + 2 < rawSrc.size() && rawSrc.at( k + 1 ) == QLatin1Char( '\r' ) && rawSrc.at( k + 2 ) == QLatin1Char( '\n' ) )
+            {
+                k += 3;
+                continue;
+            }
+        }
+        src += rawSrc.at( k );
+        ++k;
+    }
     QString out;
     out.reserve( src.size() );
     const int n = src.size();
@@ -1076,6 +1098,14 @@ TEST(CorruptFrameResilience, R5_A1_EveryIndicatorStatusWriteGoesThroughStatusBar
         const int show = body < 0 ? -1 : m.indexOf( QStringLiteral( "showMessage(" ), body );
         if( show >= 0 ) m.insert( show, QStringLiteral( "showMessageAlways(\n// " ) );
         mutations.push_back( { "show-only-in-line-comment", m } );
+    }
+    // r11 (luna r10c A1): a line comment continued with backslash-newline hides the binding on the next physical line.
+    {
+        QString m = src;
+        const int body = m.indexOf( QStringLiteral( "void MainWindow::refreshBadFrameIndicators(" ) );
+        const int show = body < 0 ? -1 : m.indexOf( QStringLiteral( "showMessage(" ), body );
+        if( show >= 0 ) m.insert( show, QStringLiteral( "// spliced \\\n" ) );
+        mutations.push_back( { "show-hidden-by-spliced-line-comment", m } );
     }
     int caught = 0;
     for( const Mutation &mutation : mutations )
