@@ -1,6 +1,7 @@
 #include "ReceiptLoader.h"
 #include "BatchLogger.h"
 #include "ReceiptXmlWalk.h"
+#include "RawLevelsReceiptXml.h"
 
 #include "../../platform/qt/ReceiptSettings.h"
 
@@ -8,6 +9,10 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QXmlStreamReader>
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 
 /* These constants are defined locally in MainWindow.cpp for receipt
  * version < 2 compatibility scaling.  Duplicated here to avoid
@@ -158,6 +163,38 @@ void ReceiptLoader::printCdngSettings(const ReceiptSettings *receipt)
     BatchLogger::out(QStringLiteral("[BATCH]   upsideDown        = %1\n")
                 .arg( r->upsideDown() ? QStringLiteral("true")
                                       : QStringLiteral("false") ));
+}
+
+/* RAW-LEVELS-AUTO-DETECT-1 r10 (sol r9 blocker 4): one RAW levels element, the pair (rawBlack / rawWhite) or its
+ * provenance (rawlevels::readReceiptXmlElement). False when the reader is not on one. A rawBlack / rawWhite whose text is
+ * not an integer raises an XML error, so loadFromFile refuses the receipt instead of applying a level of 0. */
+static bool readRawLevelsElement( QXmlStreamReader *Rxml, ReceiptSettings *receipt, int version )
+{
+    if( !Rxml->isStartElement() ) return false;
+    if( rawlevels::readReceiptXmlElement( Rxml, receipt ) ) return true;
+    /* r17 (adversary 25011b28 A10, sibling): the pair too is the receipt's own only in no namespace */
+    if( !Rxml->namespaceUri().isEmpty() ) return false;
+    const bool black = Rxml->name() == QString( "rawBlack" );
+    if( !black && Rxml->name() != QString( "rawWhite" ) ) return false;
+    const QString name = Rxml->name().toString();
+    bool ok = false;
+    const int value = Rxml->readElementText().trimmed().toInt( &ok );
+    if( !ok )
+    {
+        Rxml->raiseError( QStringLiteral( "<%1> is not an integer" ).arg( name ) );
+        return true;
+    }
+    if( black )
+    {
+        /* r18 (Codex K6): pre-v4 black is scaled by 10; widen to int64_t and clamp before storing so INT_MAX/INT_MIN
+         * never overflows signed int. */
+        const int64_t scaled = version < 4 ? static_cast<int64_t>( value ) * 10 : static_cast<int64_t>( value );
+        const int64_t clamped = std::max<int64_t>( std::numeric_limits<int>::min(),
+                                                   std::min<int64_t>( scaled, std::numeric_limits<int>::max() ) );
+        receipt->setRawBlack( static_cast<int>( clamped ) );
+    }
+    else receipt->setRawWhite( value );
+    return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -588,16 +625,13 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             receipt->setDarkFrameEnabled( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "rawBlack" ) )
+        else if( optOutWatch.atDirectChild() && readRawLevelsElement( Rxml, receipt, version ) )
         {
-            if( version < 4 ) receipt->setRawBlack( Rxml->readElementText().toInt() * 10 );
-            else receipt->setRawBlack( Rxml->readElementText().toInt() );
+            /* r10 (sol r9 blocker 4, f89f0590 A14): a RAW levels element written right after this one, with no
+             * whitespace between them, is the token readNext() lands on; the walk's own readNext() would step over it
+             * (the pin of a <rawLevelsSource> after <rawWhite> was lost), so it is read here. */
             Rxml->readNext();
-        }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "rawWhite" ) )
-        {
-            receipt->setRawWhite( Rxml->readElementText().toInt() );
-            Rxml->readNext();
+            while( !Rxml->hasError() && readRawLevelsElement( Rxml, receipt, version ) ) Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistEnabled" ) )
         {
@@ -837,4 +871,46 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
     bool lookAssistDirect = true;
     if( optOutWatch.lastDirectValue( Rxml, &lookAssistDirect ) )
         receipt->setLookAssistEnabled( lookAssistDirect );
+
+    /* r17b (adversary 9d33bd0c A4): when the walk stepped past a start element (for example an extension element or any
+     * other sibling with no whitespace before <rawLevelsSource>3</rawLevelsSource>), re-read direct-child plain RAW
+     * levels elements from the same buffered bytes in document order so none is skipped. */
+    if( !Rxml->hasError() && optOutWatch.steppedPast() )
+    {
+        if( QBuffer *buffer = qobject_cast<QBuffer *>( Rxml->device() ) )
+        {
+            QXmlStreamReader scan( buffer->data() );
+            bool found = false;
+            while( !scan.atEnd() && !scan.hasError() )
+            {
+                scan.readNext();
+                if( scan.isStartElement() && scan.characterOffset() == optOutWatch.elementOffset() )
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if( found )
+            {
+                int depth = 0;
+                while( !scan.atEnd() && !scan.hasError() )
+                {
+                    scan.readNext();
+                    if( scan.hasError() ) break;
+                    if( scan.isStartElement() )
+                    {
+                        if( depth == 0 && readRawLevelsElement( &scan, receipt, version ) )
+                            continue;
+                        ++depth;
+                    }
+                    else if( scan.isEndElement() )
+                    {
+                        if( depth == 0 ) break;
+                        --depth;
+                    }
+                }
+                if( scan.hasError() ) Rxml->raiseError( scan.errorString() );
+            }
+        }
+    }
 }

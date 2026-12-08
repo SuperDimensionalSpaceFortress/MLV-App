@@ -13,6 +13,11 @@
 #include "../../platform/qt/PlaybackScopesDuringPlayback.h"
 #include "../../platform/qt/PlayerShortcutBinding.h"
 #include "../../platform/qt/PlayerTransportToolbar.h"
+#include "../../platform/qt/RawLevelsAutoButton.h"
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QSpacerItem>
+#include <memory>
 #include "../../platform/qt/ScopesLabel.h"
 #include "../../platform/qt/VectorScope.h"
 #include "../../platform/qt/ViewerCursorSurfaces.h"
@@ -730,6 +735,8 @@ private slots:
     void fullscreenControlBar_wheelDuringAForeignGestureReachesTheView();
     void fullscreenControlBar_liftedLookLabelClearsTheShownBar();
     void lookLabelLift_viewDrivesTheBarTransition();
+    // RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A8)
+    void rawLevelsAutoButton_isCreatedBesideTheNestedWhiteSlider();
     // PLAYER-DOUBLECLICK-FULLSCREEN-1
     void viewerDoubleClick_viewportTogglesOnceAndIsSwallowed();
     void viewerDoubleClick_glWindowTogglesOnce();
@@ -6671,6 +6678,163 @@ void GuiSmokeTest::fullscreenControlBar_liftedLookLabelClearsTheShownBar()
 void GuiSmokeTest::lookLabelLift_viewDrivesTheBarTransition()
 {
     look_label_lift_view_check::run();
+}
+
+// RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A8): frameRawCorrection's widget / layout tree, rebuilt from
+// MainWindow.ui (layouts and their grid positions as declared; every widget a plain QWidget, slider classes a QSlider), so
+// the Auto button is placed on the REAL nesting, not on a hand-made copy of it.
+namespace
+{
+struct RawUiNode
+{
+    QString tag;
+    QString cls;
+    QString name;
+    int row = -1;
+    int column = -1;
+    int rowSpan = 1;
+    int columnSpan = 1;
+    QList<RawUiNode> children;
+};
+
+void read_raw_ui_node( QXmlStreamReader &xml, RawUiNode &node )
+{
+    node.tag = xml.name().toString();
+    node.cls = xml.attributes().value( QStringLiteral( "class" ) ).toString();
+    node.name = xml.attributes().value( QStringLiteral( "name" ) ).toString();
+    while( xml.readNextStartElement() )
+    {
+        const QString tag = xml.name().toString();
+        if( tag == QLatin1String( "item" ) )
+        {
+            const QXmlStreamAttributes a = xml.attributes();
+            const int row = a.hasAttribute( QStringLiteral( "row" ) ) ? a.value( QStringLiteral( "row" ) ).toInt() : -1;
+            const int column = a.hasAttribute( QStringLiteral( "column" ) ) ? a.value( QStringLiteral( "column" ) ).toInt() : -1;
+            const int rowSpan = a.hasAttribute( QStringLiteral( "rowspan" ) ) ? a.value( QStringLiteral( "rowspan" ) ).toInt() : 1;
+            const int columnSpan = a.hasAttribute( QStringLiteral( "colspan" ) ) ? a.value( QStringLiteral( "colspan" ) ).toInt() : 1;
+            while( xml.readNextStartElement() )
+            {
+                const QString inner = xml.name().toString();
+                if( inner == QLatin1String( "widget" ) || inner == QLatin1String( "layout" ) || inner == QLatin1String( "spacer" ) )
+                {
+                    RawUiNode child;
+                    read_raw_ui_node( xml, child );
+                    child.row = row;
+                    child.column = column;
+                    child.rowSpan = rowSpan;
+                    child.columnSpan = columnSpan;
+                    node.children.append( child );
+                }
+                else xml.skipCurrentElement();
+            }
+        }
+        else if( tag == QLatin1String( "widget" ) || tag == QLatin1String( "layout" ) )
+        {
+            RawUiNode child;
+            read_raw_ui_node( xml, child );
+            node.children.append( child );
+        }
+        else xml.skipCurrentElement();
+    }
+}
+
+QLayout *make_raw_ui_layout( const RawUiNode &node, QWidget *owner, QMap<QString, QWidget *> &byName );
+
+QWidget *make_raw_ui_widget( const RawUiNode &node, QWidget *parent, QMap<QString, QWidget *> &byName )
+{
+    QWidget *widget = node.cls.contains( QLatin1String( "Slider" ) ) ? new QSlider( Qt::Horizontal, parent ) : new QWidget( parent );
+    widget->setObjectName( node.name );
+    byName.insert( node.name, widget );
+    for( const RawUiNode &child : node.children )
+    {
+        if( child.tag == QLatin1String( "layout" ) )
+        {
+            widget->setLayout( make_raw_ui_layout( child, widget, byName ) );
+            break;
+        }
+    }
+    return widget;
+}
+
+void add_raw_ui_item( QLayout *layout, const RawUiNode &child, QWidget *widget, QLayout *inner, QLayoutItem *spacer )
+{
+    if( QGridLayout *grid = qobject_cast<QGridLayout *>( layout ) )
+    {
+        if( widget ) grid->addWidget( widget, child.row, child.column, child.rowSpan, child.columnSpan );
+        else if( inner ) grid->addLayout( inner, child.row, child.column, child.rowSpan, child.columnSpan );
+        else grid->addItem( spacer, child.row, child.column, child.rowSpan, child.columnSpan );
+    }
+    else if( QBoxLayout *box = qobject_cast<QBoxLayout *>( layout ) )
+    {
+        if( widget ) box->addWidget( widget );
+        else if( inner ) box->addLayout( inner );
+        else box->addItem( spacer );
+    }
+}
+
+QLayout *make_raw_ui_layout( const RawUiNode &node, QWidget *owner, QMap<QString, QWidget *> &byName )
+{
+    QLayout *layout = nullptr;
+    if( node.cls == QLatin1String( "QGridLayout" ) ) layout = new QGridLayout();
+    else if( node.cls == QLatin1String( "QHBoxLayout" ) ) layout = new QHBoxLayout();
+    else layout = new QVBoxLayout();
+    layout->setObjectName( node.name );
+    for( const RawUiNode &child : node.children )
+    {
+        if( child.tag == QLatin1String( "widget" ) )
+            add_raw_ui_item( layout, child, make_raw_ui_widget( child, owner, byName ), nullptr, nullptr );
+        else if( child.tag == QLatin1String( "layout" ) )
+            add_raw_ui_item( layout, child, nullptr, make_raw_ui_layout( child, owner, byName ), nullptr );
+        else if( child.tag == QLatin1String( "spacer" ) )
+            add_raw_ui_item( layout, child, nullptr, nullptr, new QSpacerItem( 0, 0 ) );
+    }
+    return layout;
+}
+}
+
+void GuiSmokeTest::rawLevelsAutoButton_isCreatedBesideTheNestedWhiteSlider()
+{
+    QFile file( repo_file_path( QStringLiteral( "platform/qt/MainWindow.ui" ) ) );
+    QVERIFY2( file.open( QIODevice::ReadOnly ), "MainWindow.ui not found" );
+    QXmlStreamReader xml( &file );
+    RawUiNode frameNode;
+    bool found = false;
+    while( !xml.atEnd() && !found )
+    {
+        xml.readNext();
+        if( xml.isStartElement() && xml.name() == QLatin1String( "widget" )
+         && xml.attributes().value( QStringLiteral( "name" ) ) == QLatin1String( "frameRawCorrection" ) )
+        {
+            read_raw_ui_node( xml, frameNode );
+            found = true;
+        }
+    }
+    QVERIFY2( found && !xml.hasError(), qPrintable( xml.errorString() ) );
+
+    QMap<QString, QWidget *> byName;
+    std::unique_ptr<QWidget> frame( make_raw_ui_widget( frameNode, nullptr, byName ) );
+    QWidget *slider = byName.value( QStringLiteral( "horizontalSliderRawWhite" ) );
+    QVERIFY( slider );
+    QCOMPARE( slider->parentWidget(), frame.get() );
+    QVERIFY( frame->layout() );
+    // The trap: the frame's top-level grid does not hold the slider directly (r1's lookup returned -1 here).
+    QCOMPARE( frame->layout()->indexOf( slider ), -1 );
+
+    QToolButton *button = rawlevels_ui::addButtonBesideSlider( slider, QStringLiteral( "toolButtonRawLevelsAuto" ),
+                                                               QStringLiteral( "Auto" ), QStringLiteral( "tip" ) );
+    QVERIFY( button );
+    QCOMPARE( frame->findChildren<QToolButton *>( QStringLiteral( "toolButtonRawLevelsAuto" ) ).size(), 1 );
+    int sliderAt = -1;
+    QGridLayout *grid = rawlevels_ui::gridHolding( frame->layout(), slider, &sliderAt );
+    QVERIFY( grid );
+    QCOMPARE( grid->objectName(), QStringLiteral( "gridLayout_31" ) );
+    const int buttonAt = grid->indexOf( button );
+    QVERIFY( buttonAt >= 0 );
+    int sr = -1, sc = -1, srs = 0, scs = 0, br = -1, bc = -1, brs = 0, bcs = 0;
+    grid->getItemPosition( sliderAt, &sr, &sc, &srs, &scs );
+    grid->getItemPosition( buttonAt, &br, &bc, &brs, &bcs );
+    QCOMPARE( br, sr );
+    QVERIFY( bc > sc );
 }
 
 int main(int argc, char ** argv)

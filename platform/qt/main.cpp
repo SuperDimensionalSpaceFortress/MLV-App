@@ -542,6 +542,11 @@ static int runBatch(QCoreApplication &app)
         QStringLiteral("Skip clips whose DNG output already matches expected frame count."));
     parser.addOption(resumeOpt);
 
+    QCommandLineOption noRawLevelsValidateOpt(
+        QStringLiteral("no-raw-levels-validate"),
+        QStringLiteral("Do not validate-and-fix RAW black/white levels from the clip data (the receipt's levels and header are used as they are)."));
+    parser.addOption(noRawLevelsValidateOpt);
+
     QCommandLineOption maxFramesOpt(
         QStringLiteral("max-frames"),
         QStringLiteral("Limit each batch export to at most this many frames after receipt cut-in/cut-out resolution."),
@@ -910,6 +915,7 @@ static int runBatch(QCoreApplication &app)
     BatchContext::setReceiptPath(receiptPath);
     BatchContext::setUseDefaultReceipt(useDefaultReceipt);
     BatchContext::setResumeEnabled(resume);
+    BatchContext::setRawLevelsValidate(!parser.isSet(noRawLevelsValidateOpt));
     BatchContext::setMaxFrames(static_cast<uint32_t>(maxFrames));
     BatchContext::setCdngCodecOffset(cdngCodecOffset);
     BatchContext::setExportFormatRequest(exportRequest);

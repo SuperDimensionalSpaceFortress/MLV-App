@@ -7,6 +7,11 @@
 #include "../../src/batch/BatchLogger.h"
 #include "../../src/batch/BatchProgressJson.h"
 #include "../../src/batch/BatchTypes.h"
+#include "../../src/batch/RawLevelsValidator.h"
+#include "../../src/batch/ReceiptApplier.h"
+#include "../../src/batch/ReceiptLoader.h"
+#include "../../src/batch/WorkerThreadCount.h"
+#include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/dng/dng.h"
 extern "C" {
 #include "../../src/mlv/video_mlv.h"
@@ -24,6 +29,8 @@ extern "C" {
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QList>
+#include <QLockFile>
+#include <QProcess>
 #include <QStringList>
 #include <QTemporaryDir>
 
@@ -1398,6 +1405,585 @@ TEST(BatchRunnerCli, ResumeSweepsAHiddenDeadPartial)
     ASSERT_TRUE(readText(logPath).contains(QStringLiteral(" partialsRemoved=1")));
 }
 
+namespace {
+/* An IFD0 tag value (50714 BlackLevel, 50717 WhiteLevel) where dng.c writes it; -1 when absent or unreadable. */
+long long dngIfdTagValue(const QString &path, long long targetTag)
+{
+    QFile f(path);
+    if( !f.open(QIODevice::ReadOnly) ) return -1;
+    const QByteArray b = f.read(1 << 16);
+    if( b.size() < 8 ) return -1;
+    const bool le = b.at(0) == 'I';
+    const unsigned char *p = reinterpret_cast<const unsigned char *>(b.constData());
+    auto u16 = [&](long long o) -> long long {
+        if( o < 0 || o + 2 > b.size() ) return -1;
+        return le ? (p[o] | (p[o + 1] << 8)) : ((p[o] << 8) | p[o + 1]);
+    };
+    auto u32 = [&](long long o) -> long long {
+        if( o < 0 || o + 4 > b.size() ) return -1;
+        const unsigned long long v = le
+            ? (p[o] | (p[o + 1] << 8) | (p[o + 2] << 16) | (static_cast<unsigned long long>(p[o + 3]) << 24))
+            : ((static_cast<unsigned long long>(p[o]) << 24) | (p[o + 1] << 16) | (p[o + 2] << 8) | p[o + 3]);
+        return static_cast<long long>(v);
+    };
+    const long long ifd = u32(4);
+    const long long n = u16(ifd);
+    for( long long i = 0; i < n; ++i )
+    {
+        const long long e = ifd + 2 + 12 * i;
+        if( u16(e) != targetTag ) continue;
+        return u16(e + 2) == 3 ? u16(e + 8) : u32(e + 8);
+    }
+    return -1;
+}
+
+long long dngBlackLevel(const QString &path) { return dngIfdTagValue(path, 50714); }
+long long dngWhiteLevel(const QString &path) { return dngIfdTagValue(path, 50717); }
+
+/* The fixture receipt with hand-set RAW levels (source 2 = User): black 2048 (in tenths) and the given white. */
+bool writeLevelsReceipt(const QString &path, int white)
+{
+    QByteArray text;
+    {
+        QFile base(tinyReceipt());
+        if( !base.open(QIODevice::ReadOnly) ) return false;
+        text = base.readAll();
+    }
+    if( !text.contains("<rawBlack>20470</rawBlack>") || !text.contains("<rawWhite>2840</rawWhite>") ) return false;
+    text.replace("<rawBlack>20470</rawBlack>", "<rawBlack>20480</rawBlack>");
+    text.replace("<rawWhite>2840</rawWhite>", "<rawWhite>" + QByteArray::number(white) + "</rawWhite>");
+    text.replace("</receipt>", "    <rawLevelsSource>2</rawLevelsSource>\n</receipt>");
+    QFile f(path);
+    if( !f.open(QIODevice::WriteOnly) ) return false;
+    return f.write(text) == text.size();
+}
+}
+
+/* RAW-LEVELS-AUTO-DETECT-1 r5 (Grok G4 / adversary 877fb79e A4): a --resume attempt whose RAW levels differ from the
+ * attempt that wrote the existing frames exports the whole range again, so the sequence never mixes two white levels:
+ * every DNG carries the same WhiteLevel, and it is the second attempt's. */
+TEST(BatchRunnerCli, R5G4_AResumeUnderOtherLevelsNeverMixesTwoWhiteLevels)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString first = QDir(dir.path()).filePath(QStringLiteral("first.marxml"));
+    const QString second = QDir(dir.path()).filePath(QStringLiteral("second.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(first, 6000));
+    ASSERT_TRUE(writeLevelsReceipt(second, 5000));
+
+    {
+        BatchCliScope scope(QDir(dir.path()).filePath(QStringLiteral("first.log")));
+        BatchContext::setResumeEnabled(true);
+        BatchContext::setMaxFrames(3);
+        BatchContext::setReceiptPath(first);
+        ASSERT_EQ(0, BatchRunner::run(clip, out));
+    }
+    QStringList names = QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_TRUE(names.size() >= 2);
+    const long long firstWhite = dngWhiteLevel(QDir(folder).filePath(names.first()));
+    ASSERT_TRUE(firstWhite > 0);
+    /* an interrupted attempt: the last frame is missing, so --resume would credit the frames before it */
+    ASSERT_TRUE(QFile::remove(QDir(folder).filePath(names.last())));
+
+    const QString secondLog = QDir(dir.path()).filePath(QStringLiteral("second.log"));
+    {
+        BatchCliScope scope(secondLog);
+        BatchContext::setResumeEnabled(true);
+        BatchContext::setMaxFrames(3);
+        BatchContext::setReceiptPath(second);
+        ASSERT_EQ(0, BatchRunner::run(clip, out));
+    }
+    names = QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_TRUE(names.size() >= 2);
+    QList<long long> whites;
+    for( const QString &name : names )
+    {
+        const long long w = dngWhiteLevel(QDir(folder).filePath(name));
+        std::printf("[raw-levels] R5G4 %s white=%lld (first attempt %lld)\n", name.toUtf8().constData(), w, firstWhite);
+        if( !whites.contains(w) ) whites << w;
+    }
+    ASSERT_EQ(1, whites.size());
+    ASSERT_TRUE(whites.first() != firstWhite);
+    ASSERT_TRUE(readText(secondLog).contains(QStringLiteral(" levels_changed=differs")));
+}
+
+namespace {
+/* The WhiteLevel of every DNG in the folder, in name order. */
+QList<long long> folderWhites(const QString &folder, const char *tag)
+{
+    QList<long long> whites;
+    for( const QString &name : QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name) )
+    {
+        const long long w = dngWhiteLevel(QDir(folder).filePath(name));
+        std::printf("[raw-levels] %s %s white=%lld\n", tag, name.toUtf8().constData(), w);
+        whites << w;
+    }
+    return whites;
+}
+
+int runLevelsAttempt(const QString &clip, const QString &out, const QString &receipt, const QString &log)
+{
+    BatchCliScope scope(log);
+    BatchContext::setResumeEnabled(true);
+    BatchContext::setMaxFrames(3);
+    BatchContext::setReceiptPath(receipt);
+    return BatchRunner::run(clip, out);
+}
+
+#ifdef Q_OS_WIN
+/* A handle that shares read only (no write, no delete): a replace or remove of the file fails while it is open. */
+HANDLE holdReadOnlyShare(const QString &path)
+{
+    return CreateFileW(reinterpret_cast<const wchar_t *>(QDir::toNativeSeparators(path).utf16()), GENERIC_READ,
+                       FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+#endif
+}
+
+/* RAW-LEVELS-AUTO-DETECT-1 r8 (adversary b6d19a48 A3): the levels record is published only after the export it describes
+ * succeeded. The fixture has two frames. Run 2 (5000) finds frame 0 missing, so it has no prefix to credit and rewrites
+ * from cut-in; it fails at frame 1 (held open), which keeps the first attempt's white. Before r8 the 5000 record was
+ * written before the export, so it named frame 1 falsely and a later --resume would credit that frame. After the failed
+ * run, either no record exists or the record's white is the white of every frame on disk. */
+TEST(BatchRunnerCli, R8P7A3_AFailedRewriteNeverPublishesItsLevelsRecord)
+{
+#ifndef Q_OS_WIN
+    SKIP_TEST("holds a frame open with Windows share modes");
+#else
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString record = QDir(folder).filePath(QStringLiteral("levels.rawlevels"));
+    const QString first = QDir(dir.path()).filePath(QStringLiteral("first.marxml"));
+    const QString second = QDir(dir.path()).filePath(QStringLiteral("second.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(first, 6000));
+    ASSERT_TRUE(writeLevelsReceipt(second, 5000));
+    ASSERT_EQ(0, runLevelsAttempt(clip, out, first, QDir(dir.path()).filePath(QStringLiteral("first.log"))));
+    const QStringList names = QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(2, names.size());
+    const long long firstWhite = dngWhiteLevel(QDir(folder).filePath(names.at(1)));
+    ASSERT_TRUE(firstWhite > 0);
+    ASSERT_TRUE(QFile::remove(QDir(folder).filePath(names.at(0))));
+
+    const HANDLE held = holdReadOnlyShare(QDir(folder).filePath(names.at(1)));
+    ASSERT_TRUE(held != INVALID_HANDLE_VALUE);
+    const QString secondLog = QDir(dir.path()).filePath(QStringLiteral("second.log"));
+    const int secondExit = runLevelsAttempt(clip, out, second, secondLog);
+    CloseHandle(held);
+    const QString recordText = readText(record).trimmed();
+    std::printf("[raw-levels] R8P7A3 second exit=%d record='%s'\n", secondExit, recordText.toUtf8().constData());
+    ASSERT_TRUE(secondExit != 0);
+    ASSERT_TRUE(readText(secondLog).contains(QStringLiteral(" no_advance firstMissing=1")));
+    const QList<long long> whites = folderWhites(folder, "R8P7A3");
+    ASSERT_EQ(firstWhite, whites.last()); // frame 1 kept the first attempt's white
+    if( QFileInfo::exists(record) )
+        for( const long long w : whites )
+            ASSERT_TRUE(recordText.contains(QStringLiteral(" white=%1 ").arg(w)));
+#endif
+}
+
+/* r8 (adversary b6d19a48 A4): a stale record that cannot be removed fails the clip before any frame is rewritten. Before
+ * r8 the failed remove was ignored and the frames were rewritten at 5000 under a record still saying 6000. */
+TEST(BatchRunnerCli, R8P7A4_AStaleRecordThatCannotBeRemovedFailsClosed)
+{
+#ifndef Q_OS_WIN
+    SKIP_TEST("holds the record open with Windows share modes");
+#else
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString record = QDir(folder).filePath(QStringLiteral("levels.rawlevels"));
+    const QString first = QDir(dir.path()).filePath(QStringLiteral("first.marxml"));
+    const QString second = QDir(dir.path()).filePath(QStringLiteral("second.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(first, 6000));
+    ASSERT_TRUE(writeLevelsReceipt(second, 5000));
+    ASSERT_EQ(0, runLevelsAttempt(clip, out, first, QDir(dir.path()).filePath(QStringLiteral("first.log"))));
+    const QStringList names = QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(2, names.size());
+    const long long firstWhite = dngWhiteLevel(QDir(folder).filePath(names.at(0)));
+    ASSERT_TRUE(firstWhite > 0);
+    ASSERT_TRUE(QFileInfo::exists(record));
+    ASSERT_TRUE(QFile::remove(QDir(folder).filePath(names.at(1))));
+
+    const HANDLE held = holdReadOnlyShare(record);
+    ASSERT_TRUE(held != INVALID_HANDLE_VALUE);
+    const QString secondLog = QDir(dir.path()).filePath(QStringLiteral("second.log"));
+    const int secondExit = runLevelsAttempt(clip, out, second, secondLog);
+    CloseHandle(held);
+    std::printf("[raw-levels] R8P7A4 second exit=%d record='%s'\n", secondExit, readText(record).trimmed().toUtf8().constData());
+    ASSERT_TRUE(readText(secondLog).contains(QStringLiteral(" levels_changed=differs")));
+    ASSERT_TRUE(secondExit != 0);
+    const QList<long long> whites = folderWhites(folder, "R8P7A4");
+    ASSERT_EQ(1, whites.size()); // frame 0 only: nothing was rewritten
+    for( const long long w : whites ) ASSERT_EQ(firstWhite, w);
+#endif
+}
+
+namespace {
+int runLevelsAttemptWith(const QString &clip, const QString &out, const QString &receipt, const QString &log,
+                         bool resume, int maxFrames)
+{
+    BatchCliScope scope(log);
+    BatchContext::setResumeEnabled(resume);
+    BatchContext::setMaxFrames(maxFrames);
+    BatchContext::setReceiptPath(receipt);
+    return BatchRunner::run(clip, out);
+}
+
+/* every DNG in the folder carries one WhiteLevel (and at least one DNG exists) */
+bool folderHasOneWhite(const QString &folder, const char *tag, long long *white)
+{
+    const QList<long long> whites = folderWhites(folder, tag);
+    if( whites.isEmpty() ) return false;
+    for( const long long w : whites ) if( w != whites.first() ) return false;
+    if( white ) *white = whites.first();
+    return true;
+}
+}
+
+/* RAW-LEVELS-AUTO-DETECT-1 r10 (opus key3 r9 blocker, fable r9 B2): --resume over a folder where every frame file is
+ * present must not report the clip complete unless the levels record names this attempt's levels. The R8P7A3 end state
+ * (a failed 5000 rewrite over a 6000 export) followed by one more --resume at 5000 must leave ONE white level on disk.
+ * On 2c0434e8 the third run logged "RESUME levels already_complete", exited 0 and left whites 5000-ish and 6000-ish. */
+TEST(BatchRunnerCli, R10K1_AlreadyCompleteNeedsAMatchingLevelsRecord)
+{
+#ifndef Q_OS_WIN
+    SKIP_TEST("holds a frame open with Windows share modes");
+#else
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString first = QDir(dir.path()).filePath(QStringLiteral("first.marxml"));
+    const QString second = QDir(dir.path()).filePath(QStringLiteral("second.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(first, 6000));
+    ASSERT_TRUE(writeLevelsReceipt(second, 5000));
+    ASSERT_EQ(0, runLevelsAttempt(clip, out, first, QDir(dir.path()).filePath(QStringLiteral("first.log"))));
+    const QStringList names = QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(2, names.size());
+    const long long firstWhite = dngWhiteLevel(QDir(folder).filePath(names.at(1)));
+    ASSERT_TRUE(firstWhite > 0);
+    ASSERT_TRUE(QFile::remove(QDir(folder).filePath(names.at(0))));
+    const HANDLE held = holdReadOnlyShare(QDir(folder).filePath(names.at(1)));
+    ASSERT_TRUE(held != INVALID_HANDLE_VALUE);
+    const int secondExit = runLevelsAttempt(clip, out, second, QDir(dir.path()).filePath(QStringLiteral("second.log")));
+    CloseHandle(held);
+    ASSERT_TRUE(secondExit != 0);
+    /* the field shape: frames may now be present under two levels; the next --resume runs with the corrected receipt */
+    const QString thirdLog = QDir(dir.path()).filePath(QStringLiteral("third.log"));
+    const int thirdExit = runLevelsAttempt(clip, out, second, thirdLog);
+    std::printf("[raw-levels] R10K1 third exit=%d\n", thirdExit);
+    ASSERT_EQ(0, thirdExit);
+    ASSERT_TRUE(!readText(thirdLog).contains(QStringLiteral(" already_complete ")));
+    long long white = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder, "R10K1", &white));
+    ASSERT_EQ(2, QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files).size());
+    ASSERT_TRUE(white != firstWhite);
+#endif
+}
+
+/* r10 (sol r9 blocker 3, limited range): a range-limited export under other levels must not leave older frames outside its
+ * range beside a record that vouches for them. Export both frames at 6000, re-export only frame 1 at 5000 (--max-frames 1,
+ * no --resume), then --resume the whole range at 5000: every DNG carries one white. On 2c0434e8 the 5000 run published a
+ * folder-wide record, so the --resume credited the old 6000 frame 2 (already_complete) and the folder mixed two whites. */
+TEST(BatchRunnerCli, R10K2_ARangeLimitedExportNeverVouchesForOlderFrames)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString first = QDir(dir.path()).filePath(QStringLiteral("first.marxml"));
+    const QString second = QDir(dir.path()).filePath(QStringLiteral("second.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(first, 6000));
+    ASSERT_TRUE(writeLevelsReceipt(second, 5000));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out, first, QDir(dir.path()).filePath(QStringLiteral("first.log")), false, 3));
+    ASSERT_EQ(2, QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files).size());
+    long long firstWhite = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder, "R10K2 first", &firstWhite));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out, second, QDir(dir.path()).filePath(QStringLiteral("second.log")), false, 1));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out, second, QDir(dir.path()).filePath(QStringLiteral("third.log")), true, 3));
+    long long white = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder, "R10K2 third", &white));
+    ASSERT_EQ(2, QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files).size());
+    ASSERT_TRUE(white != firstWhite);
+}
+
+/* r10 (fable r9 B1): a real first export stopped part-way keeps --resume credit for the frames it finished, as on
+ * fork/master ("restart at the first frame of the range whose file is missing"). A directory under frame 2's final name
+ * makes the writer's rename of that frame fail, so the first attempt fails after writing frame 1. The --resume after the
+ * obstacle is gone must advance to frame 2. On 2c0434e8 no record existed after the failure, so the --resume logged
+ * "no_advance ... levels_changed=no_record" and exported frame 1 again. */
+TEST(BatchRunnerCli, R10K3_AnInterruptedFirstExportKeepsResumeCredit)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString first = QDir(dir.path()).filePath(QStringLiteral("first.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(first, 6000));
+    /* learn the frame names from a scratch export in another output root */
+    const QString probeOut = QDir(dir.path()).filePath(QStringLiteral("probe"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, probeOut, first, QDir(dir.path()).filePath(QStringLiteral("probe.log")), false, 3));
+    const QStringList names = QDir(QDir(probeOut).filePath(QStringLiteral("levels")))
+                                  .entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(2, names.size());
+    ASSERT_TRUE(QDir().mkpath(QDir(folder).filePath(names.at(1))));   // the obstacle: frame 2 cannot be committed
+    const int firstExit = runLevelsAttemptWith(clip, out, first, QDir(dir.path()).filePath(QStringLiteral("first.log")), false, 3);
+    std::printf("[raw-levels] R10K3 first exit=%d frame1=%d\n", firstExit,
+                QFileInfo(QDir(folder).filePath(names.at(0))).isFile() ? 1 : 0);
+    ASSERT_TRUE(firstExit != 0);
+    ASSERT_TRUE(QFileInfo(QDir(folder).filePath(names.at(0))).isFile());
+    ASSERT_TRUE(QDir(QDir(folder).filePath(names.at(1))).removeRecursively());
+    const QString resumeLog = QDir(dir.path()).filePath(QStringLiteral("resume.log"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out, first, resumeLog, true, 3));
+    const QString text = readText(resumeLog);
+    std::printf("[raw-levels] R10K3 resume log has advancing=%d\n", text.contains(QStringLiteral(" advancing cutIn=2 ")) ? 1 : 0);
+    ASSERT_TRUE(text.contains(QStringLiteral(" advancing cutIn=2 (was 1)")));
+    ASSERT_TRUE(text.contains(QStringLiteral(" credit=1")));
+    long long white = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder, "R10K3", &white));
+    ASSERT_EQ(2, QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files).size());
+}
+
+/* r10 (sol r9 blocker 3, sidecar prefix): a record whose first 4096 bytes are this attempt's record followed by padding,
+ * with a conflicting line after byte 4096, is not a match. On 2c0434e8 the bounded read and trim produced an exact match,
+ * so the --resume credited a 6000 frame beside new 5000 frames. */
+TEST(BatchRunnerCli, R10K4_ARecordLongerThanTheReadBoundNeverMatches)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString record = QDir(folder).filePath(QStringLiteral("levels.rawlevels"));
+    const QString first = QDir(dir.path()).filePath(QStringLiteral("first.marxml"));
+    const QString second = QDir(dir.path()).filePath(QStringLiteral("second.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(first, 6000));
+    ASSERT_TRUE(writeLevelsReceipt(second, 5000));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out, second, QDir(dir.path()).filePath(QStringLiteral("a.log")), false, 3));
+    const QByteArray record5000 = readText(record).trimmed().toUtf8();
+    ASSERT_TRUE(record5000.startsWith("raw-levels v1 "));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out, first, QDir(dir.path()).filePath(QStringLiteral("b.log")), false, 3));
+    long long firstWhite = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder, "R10K4 first", &firstWhite));
+    const QStringList names = QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(2, names.size());
+    ASSERT_TRUE(QFile::remove(QDir(folder).filePath(names.at(1))));
+    QByteArray forged = record5000;
+    forged.append(QByteArray(4096 - forged.size(), ' '));
+    forged.append("\nraw-levels v1 black=1 white=6000 source=2 rawfix=1\n");
+    {
+        QFile f(record);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(forged.size(), f.write(forged));
+    }
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out, second, QDir(dir.path()).filePath(QStringLiteral("c.log")), true, 3));
+    long long white = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder, "R10K4 resume", &white));
+    ASSERT_TRUE(white != firstWhite);
+}
+
+/* RAW-LEVELS-AUTO-DETECT-1 r15 (sol r14 B1): an ordinary range-limited export never removes a frame outside its range.
+ * Export both frames at 6000, then an ordinary export at 5000 with --max-frames 1. On bda35c09 the second run logged
+ * frames_removed=2 and left ONE frame (the user's frame 2 was gone). Now frame 2 stays with its 6000 white, no record
+ * vouches for the folder, and a later --resume of the whole range at 5000 rewrites both frames (one white). */
+TEST(BatchRunnerCli, R15B1_ARangeLimitedExportKeepsFramesOutsideItsRange)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString record = QDir(folder).filePath(QStringLiteral("levels.rawlevels"));
+    const QString first = QDir(dir.path()).filePath(QStringLiteral("first.marxml"));
+    const QString second = QDir(dir.path()).filePath(QStringLiteral("second.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(first, 6000));
+    ASSERT_TRUE(writeLevelsReceipt(second, 5000));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out, first, QDir(dir.path()).filePath(QStringLiteral("first.log")), false, 3));
+    const QStringList names = QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(2, names.size());
+    const long long firstWhite = dngWhiteLevel(QDir(folder).filePath(names.at(1)));
+    ASSERT_TRUE(firstWhite > 0);
+    const QString secondLog = QDir(dir.path()).filePath(QStringLiteral("second.log"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out, second, secondLog, false, 1));
+    const QStringList after = QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    std::printf("[raw-levels] R15B1 frames after the one-frame export=%d record=%d\n", static_cast<int>(after.size()),
+                QFileInfo::exists(record) ? 1 : 0);
+    ASSERT_EQ(2, after.size());
+    ASSERT_EQ(firstWhite, dngWhiteLevel(QDir(folder).filePath(names.at(1)))); // the unrequested frame is untouched
+    ASSERT_TRUE(!readText(secondLog).contains(QStringLiteral("frames_removed=2")));
+    ASSERT_TRUE(readText(secondLog).contains(QStringLiteral(" withheld frames_kept_outside_range=1 ")));
+    ASSERT_TRUE(!QFileInfo::exists(record));
+    const QString thirdLog = QDir(dir.path()).filePath(QStringLiteral("third.log"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out, second, thirdLog, true, 3));
+    ASSERT_TRUE(!readText(thirdLog).contains(QStringLiteral(" already_complete ")));
+    long long white = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder, "R15B1 resume", &white));
+    ASSERT_EQ(2, QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files).size());
+    ASSERT_TRUE(white != firstWhite);
+}
+
+namespace {
+/* the levels receipt with another dual ISO mode (the fixture receipt carries <dualIso>2</dualIso>, preview) */
+bool writeLevelsReceiptDualIso(const QString &path, int white, int dualIso)
+{
+    if( !writeLevelsReceipt(path, white) ) return false;
+    QByteArray text;
+    {
+        QFile f(path);
+        if( !f.open(QIODevice::ReadOnly) ) return false;
+        text = f.readAll();
+    }
+    if( !text.contains("<dualIso>2</dualIso>") ) return false;
+    text.replace("<dualIso>2</dualIso>", "<dualIso>" + QByteArray::number(dualIso) + "</dualIso>");
+    QFile f(path);
+    if( !f.open(QIODevice::WriteOnly | QIODevice::Truncate) ) return false;
+    return f.write(text) == text.size();
+}
+}
+
+/* r15 (sol r14 B2): the levels record names the dual ISO mode, which changes the levels the DNG writer publishes
+ * (llrawproc rescales the range and sets dng_black_level / dng_white_level). Export both frames with dual ISO preview at
+ * RAW 2048/6000, then --resume the same RAW pair with dual ISO off. On bda35c09 the record was identical and the resume
+ * reported already_complete over frames written with the other mode. */
+TEST(BatchRunnerCli, R15B2_AResumeAfterTheDualIsoModeChangesCreditsNothing)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString first = QDir(dir.path()).filePath(QStringLiteral("first.marxml"));
+    const QString second = QDir(dir.path()).filePath(QStringLiteral("second.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(first, 6000));
+    ASSERT_TRUE(writeLevelsReceiptDualIso(second, 6000, 0));
+    ASSERT_EQ(0, runLevelsAttempt(clip, out, first, QDir(dir.path()).filePath(QStringLiteral("first.log"))));
+    ASSERT_EQ(2, QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files).size());
+    // control: the same receipt again is complete
+    const QString againLog = QDir(dir.path()).filePath(QStringLiteral("again.log"));
+    ASSERT_EQ(0, runLevelsAttempt(clip, out, first, againLog));
+    ASSERT_TRUE(readText(againLog).contains(QStringLiteral(" already_complete ")));
+    const QString secondLog = QDir(dir.path()).filePath(QStringLiteral("second.log"));
+    ASSERT_EQ(0, runLevelsAttempt(clip, out, second, secondLog));
+    const QString text = readText(secondLog);
+    std::printf("[raw-levels] R15B2 already_complete=%d\n", text.contains(QStringLiteral(" already_complete ")) ? 1 : 0);
+    ASSERT_TRUE(!text.contains(QStringLiteral(" already_complete ")));
+    ASSERT_TRUE(text.contains(QStringLiteral(" levels_changed=differs")));
+    long long white = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder, "R15B2", &white));
+}
+
+/* r15 (sol r14 B3): one CDNG attempt per clip folder. While another attempt holds <out>/<clip>.rawlevels.lock (here this
+ * test process, standing in for a concurrent export), an attempt fails the clip before it reads, removes or writes
+ * anything. On bda35c09 the second attempt removed the 6000 frames and record and rewrote the folder at 5000 under the
+ * first attempt's feet. After the lock is released the same attempt runs. */
+TEST(BatchRunnerCli, R15B3_AnAttemptNeverWritesBesideAnotherLiveAttempt)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString record = QDir(folder).filePath(QStringLiteral("levels.rawlevels"));
+    const QString first = QDir(dir.path()).filePath(QStringLiteral("first.marxml"));
+    const QString second = QDir(dir.path()).filePath(QStringLiteral("second.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(first, 6000));
+    ASSERT_TRUE(writeLevelsReceipt(second, 5000));
+    ASSERT_EQ(0, runLevelsAttempt(clip, out, first, QDir(dir.path()).filePath(QStringLiteral("first.log"))));
+    long long firstWhite = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder, "R15B3 first", &firstWhite));
+    const QString recordBefore = readText(record);
+    ASSERT_TRUE(!recordBefore.isEmpty());
+    const QString busyLog = QDir(dir.path()).filePath(QStringLiteral("busy.log"));
+    int busyExit = 0;
+    {
+        QLockFile held(BatchRunner::clipFolderLockPath(out, QStringLiteral("levels")));
+        held.setStaleLockTime(0);
+        ASSERT_TRUE(held.tryLock(0));
+        busyExit = runLevelsAttemptWith(clip, out, second, busyLog, false, 3);
+    }
+    std::printf("[raw-levels] R15B3 busy exit=%d\n", busyExit);
+    ASSERT_TRUE(busyExit != 0);
+    ASSERT_TRUE(readText(busyLog).contains(QStringLiteral("output folder busy")));
+    long long white = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder, "R15B3 busy", &white));
+    ASSERT_EQ(firstWhite, white);
+    ASSERT_EQ(2, QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files).size());
+    ASSERT_TRUE(readText(record) == recordBefore);
+    // released: the same attempt runs, and leaves no lock file behind
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out, second, QDir(dir.path()).filePath(QStringLiteral("free.log")), false, 3));
+    ASSERT_TRUE(folderHasOneWhite(folder, "R15B3 free", &white));
+    ASSERT_TRUE(white != firstWhite);
+    ASSERT_TRUE(!QFileInfo::exists(BatchRunner::clipFolderLockPath(out, QStringLiteral("levels"))));
+}
+
+/* r16 (adversary dcdaa39e A5): one clip folder, one lock, whatever path reaches it. <outB>/levels is a junction to
+ * <real>/levels; an export to <real> holds <real>/levels.rawlevels.lock (here this test process). On dcdaa39e an export
+ * to <outB> took its own <outB>/levels.rawlevels.lock and rewrote the shared folder at 5000 under the holder's feet. */
+TEST(BatchRunnerCli, R16A5_AJunctionedClipFolderSharesTheLockOfItsTarget)
+{
+#ifdef _WIN32
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString real = QDir(dir.path()).filePath(QStringLiteral("real"));
+    const QString outB = QDir(dir.path()).filePath(QStringLiteral("outB"));
+    const QString folder = QDir(real).filePath(QStringLiteral("levels"));
+    const QString junction = QDir(outB).filePath(QStringLiteral("levels"));
+    const QString first = QDir(dir.path()).filePath(QStringLiteral("first.marxml"));
+    const QString second = QDir(dir.path()).filePath(QStringLiteral("second.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(first, 6000));
+    ASSERT_TRUE(writeLevelsReceipt(second, 5000));
+    ASSERT_EQ(0, runLevelsAttempt(clip, real, first, QDir(dir.path()).filePath(QStringLiteral("first.log"))));
+    long long firstWhite = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder, "R16A5 first", &firstWhite));
+    ASSERT_TRUE(QDir().mkpath(outB));
+    QProcess mklink;
+    mklink.start(QStringLiteral("cmd.exe"), QStringList() << QStringLiteral("/c") << QStringLiteral("mklink")
+                 << QStringLiteral("/J") << QDir::toNativeSeparators(junction) << QDir::toNativeSeparators(folder));
+    ASSERT_TRUE(mklink.waitForFinished(30000));
+    ASSERT_EQ(0, mklink.exitCode());
+    ASSERT_TRUE(QFileInfo::exists(QDir(junction).filePath(QStringLiteral("levels.rawlevels"))));
+    const QString busyLog = QDir(dir.path()).filePath(QStringLiteral("busy.log"));
+    int busyExit = 0;
+    {
+        QLockFile held(BatchRunner::clipFolderLockPath(real, QStringLiteral("levels")));
+        held.setStaleLockTime(0);
+        ASSERT_TRUE(held.tryLock(0));
+        busyExit = runLevelsAttemptWith(clip, outB, second, busyLog, false, 3);
+    }
+    long long white = -1;
+    const bool oneWhite = folderHasOneWhite(folder, "R16A5 busy", &white);
+    std::printf("[raw-levels] R16A5 junction busy exit=%d white=%lld first=%lld\n", busyExit, white, firstWhite);
+    QDir().rmdir(junction); // the link only; the target folder stays
+    ASSERT_TRUE(busyExit != 0);
+    ASSERT_TRUE(readText(busyLog).contains(QStringLiteral("output folder busy")));
+    ASSERT_TRUE(oneWhite);
+    ASSERT_EQ(firstWhite, white);
+#endif
+}
+
 /* adversary e542ecc0 A4: QCommandLineParser takes "-o=<path>", "-o<path>" and "-i=<path>" as --output / --input, so
  * the --job guard refuses those spellings too (exit 2); a short option that is not -i/-o (-r=) is left to the parser. */
 TEST(BatchRunnerCli, AJobWithAShortInputOrOutputSpellingIsRefused)
@@ -1669,3 +2255,436 @@ TEST(BatchRunnerCli, AFinalPathThatFitsPathMaxIsWrittenIntoAWriteSearchOnlyFolde
     ASSERT_EQ(EACCES, deniedErrno);
 }
 #endif
+
+/* ---- r17b: adversary pass 9d33bd0c (r17) A1-A3 pipeline RED rows ----------------------------------------------------- */
+
+/* r17b A1: an existing properties file that cannot be opened is unreadable (not absent, so no record may vouch), and a
+ * folder whose DNG frames carry mixed WhiteLevels (ABA properties change) is never credited as already_complete. */
+TEST(BatchRunnerCli, R17bA1_AnUnreadablePropertiesFileAndMixedDngLevelsVoidCredit)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString props = QDir(dir.path()).filePath(QStringLiteral("mlv-dng-params.txt"));
+    {
+        QFile f(props);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("BlackLevel = 2048\nWhiteLevel = 5000\n");
+    }
+    std::string lockedDigest;
+#ifdef Q_OS_WIN
+    const HANDLE locked = CreateFileW(reinterpret_cast<const wchar_t *>(QDir::toNativeSeparators(props).utf16()),
+                                      GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_TRUE(locked != INVALID_HANDLE_VALUE);
+    lockedDigest = BatchRunner::dngPropertiesDigestForPath(props);
+    CloseHandle(locked);
+#else
+    if( geteuid() != 0 )
+    {
+        ASSERT_EQ(0, chmod(QFile::encodeName(props).constData(), 0000));
+        lockedDigest = BatchRunner::dngPropertiesDigestForPath(props);
+        chmod(QFile::encodeName(props).constData(), 0644);
+    }
+    else
+    {
+        lockedDigest = "unreadable";
+    }
+#endif
+    std::printf("[R17bA1] unreadable props digest=\"%s\"\n", lockedDigest.c_str());
+    ASSERT_EQ(std::string("unreadable"), lockedDigest);
+
+    /* Mixed DNG levels under a 6000 record (simulating an ABA properties override on frame 1): --resume must not
+     * credit the mixed folder as already_complete. */
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString otherOut = QDir(dir.path()).filePath(QStringLiteral("otherOut"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString otherFolder = QDir(otherOut).filePath(QStringLiteral("levels"));
+    const QString r6000 = QDir(dir.path()).filePath(QStringLiteral("r6000.marxml"));
+    const QString r5000 = QDir(dir.path()).filePath(QStringLiteral("r5000.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(r6000, 6000));
+    ASSERT_TRUE(writeLevelsReceipt(r5000, 5000));
+    ASSERT_EQ(0, runLevelsAttempt(clip, out, r6000, QDir(dir.path()).filePath(QStringLiteral("run1.log"))));
+    ASSERT_EQ(0, runLevelsAttempt(clip, otherOut, r5000, QDir(dir.path()).filePath(QStringLiteral("run2.log"))));
+    const QStringList names = QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(2, names.size());
+    const QString frame1 = QDir(folder).filePath(names.at(1));
+    ASSERT_TRUE(QFile::remove(frame1));
+    ASSERT_TRUE(QFile::copy(QDir(otherFolder).filePath(names.at(1)), frame1));
+
+    const QString resumeLog = QDir(dir.path()).filePath(QStringLiteral("resume.log"));
+    ASSERT_EQ(0, runLevelsAttempt(clip, out, r6000, resumeLog));
+    const QString text = readText(resumeLog);
+    std::printf("[R17bA1] resume already_complete=%d\n", text.contains(QStringLiteral(" already_complete ")) ? 1 : 0);
+    ASSERT_TRUE(!text.contains(QStringLiteral(" already_complete ")));
+    long long white = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder, "R17bA1", &white));
+}
+
+/* r17b A2: when the stale record cannot be removed, withdrawing only frame 0 still let a subsequent --resume with
+ * cutIn=2, cutOut=2 credit frame 1 (exported=0, already_complete). The withdrawal must clear every exported frame in
+ * the range so no sub-range resume credits tainted frames. */
+TEST(BatchRunnerCli, R17bA2_HeldRecordWithdrawalClearsEveryExportedFrame)
+{
+#ifndef Q_OS_WIN
+    SKIP_TEST("holds the record open with Windows share modes");
+#else
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString record = QDir(folder).filePath(QStringLiteral("levels.rawlevels"));
+    const QString r6000 = QDir(dir.path()).filePath(QStringLiteral("r6000.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(r6000, 6000));
+    ASSERT_EQ(0, runLevelsAttempt(clip, out, r6000, QDir(dir.path()).filePath(QStringLiteral("first.log"))));
+    const QStringList names = QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(2, names.size());
+    QStringList framePaths;
+    for( const QString &name : names ) framePaths << QDir(folder).filePath(name);
+
+    const HANDLE held = holdReadOnlyShare(record);
+    ASSERT_TRUE(held != INVALID_HANDLE_VALUE);
+    QString withdrawError;
+    const int outcome = BatchRunner::withdrawStaleLevelsRecord(out, QStringLiteral("levels"), record, framePaths, &withdrawError);
+    CloseHandle(held);
+    std::printf("[R17bA2] outcome=%d frame1Exists=%d\n", outcome, QFileInfo::exists(framePaths.at(1)) ? 1 : 0);
+    ASSERT_EQ(1, outcome); // FirstFrameRemoved / range cleared
+
+    /* Write receipt with cutIn=2, cutOut=2 and resume: must NOT report already_complete over frame 1. */
+    const QString cut2 = QDir(dir.path()).filePath(QStringLiteral("cut2.marxml"));
+    {
+        QByteArray xml = readText(r6000).toUtf8();
+        xml.replace("</receipt>", "    <cutIn>2</cutIn>\n    <cutOut>2</cutOut>\n</receipt>");
+        QFile f(cut2);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        ASSERT_EQ(xml.size(), f.write(xml));
+    }
+    const QString resumeLog = QDir(dir.path()).filePath(QStringLiteral("resume_cut2.log"));
+    ASSERT_EQ(0, runLevelsAttempt(clip, out, cut2, resumeLog));
+    const QString text = readText(resumeLog);
+    std::printf("[R17bA2] cut2 resume already_complete=%d\n", text.contains(QStringLiteral(" already_complete ")) ? 1 : 0);
+    ASSERT_TRUE(!text.contains(QStringLiteral(" already_complete ")));
+    ASSERT_TRUE(text.contains(QStringLiteral("DONE levels exported=1")));
+#endif
+}
+
+/* r17b A3: exporting levels.rawlevels.lock.MLV and levels.MLV to the same output root must not collide between the
+ * first clip's output folder and the second clip's folder lock. */
+TEST(BatchRunnerCli, R17bA3_ClipNamedLikeALockFileNeverCollidesWithAnotherClip)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString lockNamedClip = fixtureCopyNamed(dir, QStringLiteral("levels.rawlevels.lock"));
+    const QString normalClip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!lockNamedClip.isEmpty() && !normalClip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const int firstExit = runLevelsAttemptWith(lockNamedClip, out, tinyReceipt(),
+                                               QDir(dir.path()).filePath(QStringLiteral("first.log")), false, 1);
+    const int secondExit = runLevelsAttemptWith(normalClip, out, tinyReceipt(),
+                                                QDir(dir.path()).filePath(QStringLiteral("second.log")), false, 1);
+    std::printf("[R17bA3] lockNamedExit=%d normalExit=%d\n", firstExit, secondExit);
+    ASSERT_EQ(0, firstExit);
+    ASSERT_EQ(0, secondExit);
+}
+
+/* ---- r18: Codex K6 blocker 1 (--resume must verify DNG levels against the expected pair) ---------------------------- */
+
+/* r18 K1: self-consistency across credited frames lets a single wrong DNG (1-frame --resume) or a uniformly wrong
+ * prefix (partial --resume) pass under a matching .rawlevels record. Verify against the expected (black, white) pair. */
+TEST(BatchRunnerCli, R18K1_SingleFrameAndUniformlyWrongPrefixRejectedOnResume)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString r6000 = QDir(dir.path()).filePath(QStringLiteral("r6000.marxml"));
+    const QString r5000 = QDir(dir.path()).filePath(QStringLiteral("r5000.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(r6000, 6000));
+    ASSERT_TRUE(writeLevelsReceipt(r5000, 5000));
+
+    /* Case 1: 1-frame --resume where frame 0 on disk was overwritten with a 5000 DNG under a 6000 record. */
+    const QString out1 = QDir(dir.path()).filePath(QStringLiteral("out1"));
+    const QString other1 = QDir(dir.path()).filePath(QStringLiteral("other1"));
+    const QString folder1 = QDir(out1).filePath(QStringLiteral("levels"));
+    const QString otherFolder1 = QDir(other1).filePath(QStringLiteral("levels"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out1, r6000, QDir(dir.path()).filePath(QStringLiteral("out1_first.log")), true, 1));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, other1, r5000, QDir(dir.path()).filePath(QStringLiteral("other1_first.log")), false, 1));
+    const QString frame0Name = QDir(folder1).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name).first();
+    const long long expectedWhite = dngWhiteLevel(QDir(folder1).filePath(frame0Name));
+    const long long wrongWhite = dngWhiteLevel(QDir(otherFolder1).filePath(frame0Name));
+    ASSERT_TRUE(expectedWhite > 0 && wrongWhite > 0 && expectedWhite != wrongWhite);
+    ASSERT_TRUE(QFile::remove(QDir(folder1).filePath(frame0Name)));
+    ASSERT_TRUE(QFile::copy(QDir(otherFolder1).filePath(frame0Name), QDir(folder1).filePath(frame0Name)));
+
+    const QString resume1Log = QDir(dir.path()).filePath(QStringLiteral("resume1.log"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out1, r6000, resume1Log, true, 1));
+    const QString text1 = readText(resume1Log);
+    std::printf("[R18K1] 1-frame resume already_complete=%d white=%lld (expect=%lld)\n",
+                text1.contains(QStringLiteral(" already_complete ")) ? 1 : 0,
+                dngWhiteLevel(QDir(folder1).filePath(frame0Name)), expectedWhite);
+    ASSERT_TRUE(!text1.contains(QStringLiteral(" already_complete ")));
+    ASSERT_EQ(expectedWhite, dngWhiteLevel(QDir(folder1).filePath(frame0Name)));
+
+    /* Case 2: partial --resume where frame 0 is uniformly wrong (5000) and frame 1 is missing under a 6000 record. */
+    const QString out2 = QDir(dir.path()).filePath(QStringLiteral("out2"));
+    const QString folder2 = QDir(out2).filePath(QStringLiteral("levels"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out2, r6000, QDir(dir.path()).filePath(QStringLiteral("out2_first.log")), true, 3));
+    const QStringList names2 = QDir(folder2).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(2, names2.size());
+    ASSERT_TRUE(QFile::remove(QDir(folder2).filePath(names2.at(0))));
+    ASSERT_TRUE(QFile::remove(QDir(folder2).filePath(names2.at(1))));
+    ASSERT_TRUE(QFile::copy(QDir(otherFolder1).filePath(frame0Name), QDir(folder2).filePath(names2.at(0))));
+
+    const QString resume2Log = QDir(dir.path()).filePath(QStringLiteral("resume2.log"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out2, r6000, resume2Log, true, 3));
+    const QString text2 = readText(resume2Log);
+    std::printf("[R18K1] partial resume advancing=%d\n", text2.contains(QStringLiteral(" advancing ")) ? 1 : 0);
+    ASSERT_TRUE(!text2.contains(QStringLiteral(" advancing ")));
+    long long actualWhite2 = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder2, "R18K1 partial", &actualWhite2));
+    ASSERT_EQ(expectedWhite, actualWhite2);
+}
+
+/* ---- r19: Codex K6 delta (post-export Look Assist verification uses frozen pre-export levels) ------------------------ */
+
+/* r19: headless Look Assist freezes frame-0 DNG overrides across the exported sequence; if mutable llrawproc levels
+ * change during the export loop (simulated deterministically via the export-loop hook), post-export verification must
+ * validate written DNGs against the frozen frame-0 pair (NOT the mutated post-export live levels), AND fail closed when
+ * no frozen expected pair is available. */
+namespace {
+int s_r19MutatorCalls = 0;
+int s_r19MutatedBlack = -1;
+int s_r19MutatedWhite = -1;
+QString s_r19DeleteFrameOnDone;
+QString s_r19DeleteFolderDngsOnDone;
+
+void mutateLiveRawLevelsAfterFrame0(mlvObject_t *mlvObject, int framesDone)
+{
+    if( !mlvObject || !mlvObject->llrawproc || framesDone < 1 ) return;
+    ++s_r19MutatorCalls;
+    mlvObject->llrawproc->dng_black_level += 111;
+    mlvObject->llrawproc->dng_white_level += 2222;
+    s_r19MutatedBlack = mlvObject->llrawproc->dng_black_level;
+    s_r19MutatedWhite = mlvObject->llrawproc->dng_white_level;
+}
+
+void removeFrameOnPostExport(mlvObject_t * /*mlvObject*/, int framesDone)
+{
+    if( framesDone != -1 ) return;
+    if( !s_r19DeleteFrameOnDone.isEmpty() )
+        QFile::remove(s_r19DeleteFrameOnDone);
+    if( !s_r19DeleteFolderDngsOnDone.isEmpty() )
+    {
+        for( const QString &name : QDir(s_r19DeleteFolderDngsOnDone).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files) )
+            QFile::remove(QDir(s_r19DeleteFolderDngsOnDone).filePath(name));
+    }
+}
+
+struct ExportLoopMutatorScope
+{
+    explicit ExportLoopMutatorScope(BatchRunner::ExportLoopMlvMutatorForTests fn)
+    {
+        s_r19MutatorCalls = 0;
+        s_r19MutatedBlack = -1;
+        s_r19MutatedWhite = -1;
+        BatchRunner::setExportLoopMlvMutatorForTests(fn);
+    }
+    ~ExportLoopMutatorScope()
+    {
+        s_r19DeleteFrameOnDone.clear();
+        s_r19DeleteFolderDngsOnDone.clear();
+        BatchRunner::setExportLoopMlvMutatorForTests(nullptr);
+    }
+};
+
+struct ExporterCaptureOverrideScope
+{
+    ExporterCaptureOverrideScope(int b, int w) { BatchRunner::setExporterCaptureOverrideForTests(true, b, w); }
+    ~ExporterCaptureOverrideScope() { BatchRunner::setExporterCaptureOverrideForTests(false); }
+};
+
+bool computeIndependentLookAssistFrame0Oracle(const QString &clipPath,
+                                              const QString &receiptPath,
+                                              int *oracleBlack,
+                                              int *oracleWhite)
+{
+    int err = 0;
+    char errMsg[256] = { 0 };
+    QByteArray clipBytes = clipPath.toLocal8Bit();
+    mlvObject_t *mlvObj = initMlvObjectWithClip(clipBytes.data(), MLV_OPEN_FULL, &err, errMsg);
+    if( !mlvObj || err != MLV_ERR_NONE ) { if( mlvObj ) freeMlvObject(mlvObj); return false; }
+    processingObject_t *procObj = initProcessingObject();
+    setMlvProcessing(mlvObj, procObj);
+    disableMlvCaching(mlvObj);
+    setMlvCpuCores(mlvObj, mlvappEffectiveWorkerThreadCount());
+    ReceiptSettings receipt;
+    QString loadErr;
+    const rawlevels::Policy policy = rawlevels::importPolicy(true);
+    if( !ReceiptLoader::loadFromFile(receiptPath, &receipt, &loadErr) )
+    {
+        freeMlvObject(mlvObj);
+        freeProcessingObject(procObj);
+        return false;
+    }
+    ReceiptApplier::applyToMlv(&receipt, mlvObj, procObj, &policy);
+    const bool laApplied = ReceiptApplier::applyHeadlessLookAssist(&receipt, mlvObj, procObj, 0);
+    const size_t w = static_cast<size_t>(getMlvWidth(mlvObj));
+    const size_t h = static_cast<size_t>(getMlvHeight(mlvObj));
+    uint16_t *buf = static_cast<uint16_t *>(std::malloc(w * h * 3u * sizeof(uint16_t)));
+    setMlvAlwaysUseAmaze(mlvObj);
+    llrpResetFpmStatus(mlvObj);
+    llrpResetBpmStatus(mlvObj);
+    llrpComputeStripesOn(mlvObj);
+    mlvObj->current_cached_frame_active = 0;
+    if( receipt.rawFixesEnabled() || laApplied ) mlvObj->llrawproc->fix_raw = 1;
+    llrpSetChromaSmoothMode(mlvObj, 0);
+    getMlvProcessedFrame16(mlvObj, 0, buf, mlvappEffectiveWorkerThreadCount());
+    std::free(buf);
+    const bool ok = laApplied && mlvObj->llrawproc && mlvObj->llrawproc->dng_white_level > 0;
+    if( ok )
+    {
+        *oracleBlack = mlvObj->llrawproc->dng_black_level;
+        *oracleWhite = mlvObj->llrawproc->dng_white_level;
+    }
+    freeMlvObject(mlvObj);
+    freeProcessingObject(procObj);
+    return ok;
+}
+}
+
+TEST(BatchRunnerCli, R19_LookAssistExportAndResumePreserveFrozenLevels)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString laReceipt = QDir(dir.path()).filePath(QStringLiteral("la.marxml"));
+    {
+        ASSERT_TRUE(writeLevelsReceipt(laReceipt, 6000));
+        QByteArray xml = readText(laReceipt).toUtf8();
+        xml.replace("</receipt>", "    <lookAssistEnabled>1</lookAssistEnabled>\n</receipt>");
+        QFile f(laReceipt);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(xml.size(), f.write(xml));
+    }
+
+    /* Independent pre-export frame-0 oracle computed BEFORE running BatchRunner / any mutation. */
+    int oracleBlack = -1;
+    int oracleWhite = -1;
+    ASSERT_TRUE(computeIndependentLookAssistFrame0Oracle(clip, laReceipt, &oracleBlack, &oracleWhite));
+    ASSERT_TRUE(oracleWhite > 0);
+
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString firstLog = QDir(dir.path()).filePath(QStringLiteral("first.log"));
+    {
+        ExportLoopMutatorScope mutator(&mutateLiveRawLevelsAfterFrame0);
+        ASSERT_EQ(0, runLevelsAttempt(clip, out, laReceipt, firstLog));
+    }
+    const QString firstText = readText(firstLog);
+    ASSERT_TRUE(firstText.contains(QStringLiteral("[BATCH] LOOK_ASSIST applied")));
+    ASSERT_TRUE(s_r19MutatorCalls >= 1);
+    ASSERT_TRUE(oracleBlack != s_r19MutatedBlack);
+    ASSERT_TRUE(oracleWhite != s_r19MutatedWhite);
+
+    const QStringList names = QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(2, names.size());
+    for( const QString &name : names )
+    {
+        const QString p = QDir(folder).filePath(name);
+        ASSERT_EQ(static_cast<long long>(oracleBlack), dngBlackLevel(p));
+        ASSERT_EQ(static_cast<long long>(oracleWhite), dngWhiteLevel(p));
+    }
+
+    const QString resumeLog = QDir(dir.path()).filePath(QStringLiteral("resume.log"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out, laReceipt, resumeLog, true, 3));
+    const QString resumeText = readText(resumeLog);
+    std::printf("[R19] lookAssist resume already_complete=%d oracle=%d/%d mutated=%d/%d mutatorCalls=%d\n",
+                resumeText.contains(QStringLiteral(" already_complete ")) ? 1 : 0,
+                oracleBlack, oracleWhite, s_r19MutatedBlack, s_r19MutatedWhite, s_r19MutatorCalls);
+    ASSERT_TRUE(resumeText.contains(QStringLiteral(" already_complete ")));
+
+    /* End-to-end negative 1: completed export with invalid exporter capture (white <= 0) fails & withdraws .rawlevels. */
+    {
+        const QString badOut1 = QDir(dir.path()).filePath(QStringLiteral("badOut1"));
+        const QString badLog1 = QDir(dir.path()).filePath(QStringLiteral("bad1.log"));
+        ExporterCaptureOverrideScope badCap(-1, -1);
+        const int badExit1 = runLevelsAttempt(clip, badOut1, laReceipt, badLog1);
+        std::printf("[R19] end-to-end invalid exporter capture exit=%d recordExists=%d\n",
+                    badExit1, QFileInfo::exists(QDir(badOut1).filePath(QStringLiteral("levels/levels.rawlevels"))) ? 1 : 0);
+        ASSERT_NE(0, badExit1);
+        ASSERT_FALSE(QFileInfo::exists(QDir(badOut1).filePath(QStringLiteral("levels/levels.rawlevels"))));
+    }
+
+    /* End-to-end negative 2: conflicting exporter capture vs preflight fails & withdraws .rawlevels. */
+    {
+        const QString badOut2 = QDir(dir.path()).filePath(QStringLiteral("badOut2"));
+        const QString badLog2 = QDir(dir.path()).filePath(QStringLiteral("bad2.log"));
+        ExporterCaptureOverrideScope conflictCap(oracleBlack, oracleWhite + 500);
+        const int badExit2 = runLevelsAttempt(clip, badOut2, laReceipt, badLog2);
+        std::printf("[R19] end-to-end conflicting exporter capture exit=%d recordExists=%d\n",
+                    badExit2, QFileInfo::exists(QDir(badOut2).filePath(QStringLiteral("levels/levels.rawlevels"))) ? 1 : 0);
+        ASSERT_NE(0, badExit2);
+        ASSERT_FALSE(QFileInfo::exists(QDir(badOut2).filePath(QStringLiteral("levels/levels.rawlevels"))));
+    }
+
+    /* End-to-end negative 3: disappearing exported frame before post-export verification fails & withdraws .rawlevels. */
+    {
+        const QString badOut3 = QDir(dir.path()).filePath(QStringLiteral("badOut3"));
+        const QString badLog3 = QDir(dir.path()).filePath(QStringLiteral("bad3.log"));
+        ExportLoopMutatorScope removeFrame(&removeFrameOnPostExport);
+        s_r19DeleteFrameOnDone = QDir(badOut3).filePath(QStringLiteral("levels/levels_000001.dng"));
+        const int badExit3 = runLevelsAttempt(clip, badOut3, laReceipt, badLog3);
+        std::printf("[R19] end-to-end missing exported frame exit=%d recordExists=%d\n",
+                    badExit3, QFileInfo::exists(QDir(badOut3).filePath(QStringLiteral("levels/levels.rawlevels"))) ? 1 : 0);
+        ASSERT_NE(0, badExit3);
+        ASSERT_FALSE(QFileInfo::exists(QDir(badOut3).filePath(QStringLiteral("levels/levels.rawlevels"))));
+    }
+
+    /* End-to-end negative 4: 0 DNGs left on disk post-export withdraws .rawlevels even when maxAllowedMissing permits missing frames. */
+    {
+        const QString badOut4 = QDir(dir.path()).filePath(QStringLiteral("badOut4"));
+        const QString badLog4 = QDir(dir.path()).filePath(QStringLiteral("bad4.log"));
+        ExportLoopMutatorScope removeAllFrames(&removeFrameOnPostExport);
+        s_r19DeleteFolderDngsOnDone = QDir(badOut4).filePath(QStringLiteral("levels"));
+        const int badExit4 = runLevelsAttempt(clip, badOut4, laReceipt, badLog4);
+        std::printf("[R19] end-to-end zero written DNGs exit=%d recordExists=%d\n",
+                    badExit4, QFileInfo::exists(QDir(badOut4).filePath(QStringLiteral("levels/levels.rawlevels"))) ? 1 : 0);
+        ASSERT_NE(0, badExit4);
+        ASSERT_FALSE(QFileInfo::exists(QDir(badOut4).filePath(QStringLiteral("levels/levels.rawlevels"))));
+    }
+
+    /* End-to-end negative 5: failed export with 0 DNGs written (levels_000000.dng obstructed by a subdirectory)
+     * exercises !completedExport && framesExported == 0: must withdraw .rawlevels while preserving primary error. */
+    {
+        const QString badOut5 = QDir(dir.path()).filePath(QStringLiteral("badOut5"));
+        const QString badFolder5 = QDir(badOut5).filePath(QStringLiteral("levels"));
+        const QString badLog5 = QDir(dir.path()).filePath(QStringLiteral("bad5.log"));
+        ASSERT_TRUE(QDir().mkpath(QDir(badFolder5).filePath(QStringLiteral("levels_000000.dng"))));
+        const int badExit5 = runLevelsAttempt(clip, badOut5, laReceipt, badLog5);
+        const QString badText5 = readText(badLog5);
+        std::printf("[R19] end-to-end frame-0 save fail exit=%d recordExists=%d\n",
+                    badExit5, QFileInfo::exists(QDir(badFolder5).filePath(QStringLiteral("levels.rawlevels"))) ? 1 : 0);
+        ASSERT_NE(0, badExit5);
+        ASSERT_FALSE(QFileInfo::exists(QDir(badFolder5).filePath(QStringLiteral("levels.rawlevels"))));
+        ASSERT_TRUE(badText5.contains(QStringLiteral("[BATCH] FAIL levels error=")));
+        ASSERT_TRUE(badText5.contains(QStringLiteral("saveDngFrame failed for frame 0")));
+        ASSERT_TRUE(badText5.contains(QStringLiteral("exported=0")));
+        ASSERT_FALSE(badText5.contains(QStringLiteral("[BATCH] FAIL levels error=DNG properties file changed")));
+    }
+
+    /* Unit boundary checks on postExportDngLevelsOk (0 checked frames, missing frozen levels, 0 white). */
+    int err = 0;
+    char errMsg[256] = { 0 };
+    QByteArray clipBytes = clip.toLocal8Bit();
+    mlvObject_t *mlvObj = initMlvObjectWithClip(clipBytes.data(), MLV_OPEN_FULL, &err, errMsg);
+    ASSERT_TRUE(mlvObj != nullptr && err == MLV_ERR_NONE);
+    ASSERT_FALSE(BatchRunner::postExportDngLevelsOk(out, QStringLiteral("levels"), mlvObj, 1, 2, false, -1, -1));
+    ASSERT_FALSE(BatchRunner::postExportDngLevelsOk(out, QStringLiteral("levels"), mlvObj, 1, 2, true, oracleBlack, 0));
+    ASSERT_FALSE(BatchRunner::postExportDngLevelsOk(QDir(dir.path()).filePath(QStringLiteral("empty_out")),
+                                                    QStringLiteral("levels"), mlvObj, 1, 2, true, oracleBlack, oracleWhite, 2));
+    ASSERT_TRUE(BatchRunner::postExportDngLevelsOk(out, QStringLiteral("levels"), mlvObj, 1, 2, true, oracleBlack, oracleWhite));
+    freeMlvObject(mlvObj);
+}

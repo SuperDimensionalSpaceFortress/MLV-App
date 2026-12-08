@@ -95,6 +95,8 @@ public:
      * <lookAssistEnabled><lookAssistEnabled>0</lookAssistEnabled></lookAssistEnabled> never switches Look Assist off
      * and a later direct element still counts (EXPORT-PRORES-LOOK-ASSIST-1 r6, sol r5 B1 on feabee0a). */
     bool atDirectChild() const { return !m_steppedPast; }
+    bool steppedPast() const { return m_steppedPast; }
+    qint64 elementOffset() const { return m_elementOffset; }
 
     /* In the lookAssistEnabled handler, right after it reads the text, at any depth: what base's handler set there (base
      * matches the local name at every depth the walk reaches and sets the flag from the text readElementText returned,
