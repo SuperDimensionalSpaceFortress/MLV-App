@@ -70,6 +70,8 @@ DELETE_CAPABLE_FUNCTIONS = {
     ("AttrCudaArtifacts.psm1", "New-AttrCudaOwnedRoot"): "takes -OwnedJournal (mandatory); an unproven standing tree is MOVED, not deleted",
     ("AttrCudaArtifacts.psm1", "Remove-AttrCudaFileByProof"): "the one function that sets a delete disposition; every parameter set makes a proof mandatory",
     ("AttrCudaArtifacts.psm1", "Remove-AttrCudaFileById"): "takes -FileId (mandatory): creator-recorded identity",
+    ("AttrCudaArtifacts.psm1", "Write-AttrCudaPresentMonOwnerRecord"):
+        "removes only the fresh GUID-named .tmp file (<full>.<guid>.tmp under $TrustedRoot\\logs) it just created in the same call, via Remove-AttrCudaFileByProof with mandatory -ExpectedSha256",
     ("AttrCudaWorkRetention.psm1", "Invoke-AttrCudaWorkRetention"):
         "takes -OwnedJournal (mandatory); a superseded sibling .work-<sha12> is touched only when its head published a "
         "build.json and no file in it carries container magic or exceeds 2 GiB (a tracked fixture, matched by git blob id, "
