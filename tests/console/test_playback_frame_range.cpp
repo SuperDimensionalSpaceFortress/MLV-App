@@ -6170,3 +6170,162 @@ TEST( PlaybackFrameRange, R3Iter2AZeroWidthLoopCutHoldsItsFrame )
     ASSERT_EQ( 1, one.wrapLaps );
     ASSERT_TRUE( one.position == 40.0 );
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// SESSION-CLIP-CUTOUT-RESET-1: initCutInOut(frames) must initialize from the newly loaded clip's own receipt
+// (when !wasNeverLoaded) or full-length default (1, totalFrames) -- never from the previous clip's stale
+// spinBoxCutIn / spinBoxCutOut widget values.
+// ---------------------------------------------------------------------------------------------------------
+TEST( SessionClipCutOutReset, FreshClipUsesFullClipLengthInsteadOfPreviousShortClip )
+{
+    // Repro: Clip #1 was 32 frames (spinBoxCutOut == 32), then user clicks fresh Clip #2 (300 frames,
+    // wasNeverLoaded == true, default receipt cutIn=1, cutOut=INT32_MAX). Must yield (1, 300), not (1, 32).
+    const playback_frame_range::InitialCutRangePlan plan =
+        playback_frame_range::initialCutRangeForLoadedClip(
+            /*totalFrames=*/300,
+            /*hasReceipt=*/true,
+            /*receiptNeverLoaded=*/true,
+            /*receiptCutIn=*/1,
+            /*receiptCutOut=*/std::numeric_limits<int>::max(),
+            /*repairDisabled=*/false );
+    ASSERT_EQ( 1, plan.sourceCutIn );
+    ASSERT_EQ( 300, plan.sourceCutOut );
+    ASSERT_TRUE( plan.normalized.valid );
+    ASSERT_FALSE( plan.normalized.changed );
+    ASSERT_EQ( 1, plan.normalized.cutIn );
+    ASSERT_EQ( 300, plan.normalized.cutOut );
+    ASSERT_TRUE( plan.applyRange );
+    ASSERT_FALSE( plan.logRepairDisabled );
+
+    // Also when no session receipt is active (hasReceipt=false).
+    const playback_frame_range::InitialCutRangePlan noReceipt =
+        playback_frame_range::initialCutRangeForLoadedClip( 300, false, true, 1, 32, false );
+    ASSERT_EQ( 1, noReceipt.normalized.cutIn );
+    ASSERT_EQ( 300, noReceipt.normalized.cutOut );
+    ASSERT_TRUE( noReceipt.applyRange );
+}
+
+TEST( SessionClipCutOutReset, PreviouslyTrimmedClipPreservesSavedCutRange )
+{
+    const playback_frame_range::InitialCutRangePlan plan =
+        playback_frame_range::initialCutRangeForLoadedClip(
+            /*totalFrames=*/300,
+            /*hasReceipt=*/true,
+            /*receiptNeverLoaded=*/false,
+            /*receiptCutIn=*/50,
+            /*receiptCutOut=*/120,
+            /*repairDisabled=*/false );
+    ASSERT_EQ( 50, plan.sourceCutIn );
+    ASSERT_EQ( 120, plan.sourceCutOut );
+    ASSERT_TRUE( plan.normalized.valid );
+    ASSERT_FALSE( plan.normalized.changed );
+    ASSERT_EQ( 50, plan.normalized.cutIn );
+    ASSERT_EQ( 120, plan.normalized.cutOut );
+    ASSERT_TRUE( plan.applyRange );
+    ASSERT_FALSE( plan.logRepairDisabled );
+
+    // Single-frame deliberate trim (5, 5) stays (5, 5) on clip load.
+    const playback_frame_range::InitialCutRangePlan singleFrame =
+        playback_frame_range::initialCutRangeForLoadedClip( 300, true, false, 5, 5, false );
+    ASSERT_EQ( 5, singleFrame.normalized.cutIn );
+    ASSERT_EQ( 5, singleFrame.normalized.cutOut );
+    ASSERT_FALSE( singleFrame.normalized.changed );
+    ASSERT_TRUE( singleFrame.applyRange );
+}
+
+TEST( SessionClipCutOutReset, LongToShortAndInvalidReceiptsStillClampAndRepairUnderNormalizeCutRange )
+{
+    // 300-frame cut range (1, 300) on a 32-frame clip clamps to (1, 32).
+    const playback_frame_range::InitialCutRangePlan clampOut =
+        playback_frame_range::initialCutRangeForLoadedClip( 32, true, false, 1, 300, false );
+    ASSERT_TRUE( clampOut.normalized.valid );
+    ASSERT_TRUE( clampOut.normalized.changed );
+    ASSERT_EQ( 1, clampOut.normalized.cutIn );
+    ASSERT_EQ( 32, clampOut.normalized.cutOut );
+    ASSERT_TRUE( clampOut.applyRange );
+
+    // Cut-in above clip length (50, 120) on 32 frames clamps to (32, 32).
+    const playback_frame_range::InitialCutRangePlan clampIn =
+        playback_frame_range::initialCutRangeForLoadedClip( 32, true, false, 50, 120, false );
+    ASSERT_TRUE( clampIn.normalized.valid );
+    ASSERT_TRUE( clampIn.normalized.changed );
+    ASSERT_EQ( 32, clampIn.normalized.cutIn );
+    ASSERT_EQ( 32, clampIn.normalized.cutOut );
+    ASSERT_TRUE( clampIn.applyRange );
+
+    // Zero / inverted receipt values repair to (1, 32).
+    const playback_frame_range::InitialCutRangePlan zeroRepair =
+        playback_frame_range::initialCutRangeForLoadedClip( 32, true, false, 0, 0, false );
+    ASSERT_EQ( 1, zeroRepair.normalized.cutIn );
+    ASSERT_EQ( 32, zeroRepair.normalized.cutOut );
+    ASSERT_TRUE( zeroRepair.normalized.changed );
+    ASSERT_TRUE( zeroRepair.applyRange );
+
+    // Non-positive totalFrames returns invalid/no-op.
+    const playback_frame_range::InitialCutRangePlan empty =
+        playback_frame_range::initialCutRangeForLoadedClip( 0, true, false, 1, 10, false );
+    ASSERT_FALSE( empty.normalized.valid );
+    ASSERT_FALSE( empty.applyRange );
+    ASSERT_FALSE( empty.logRepairDisabled );
+}
+
+TEST( SessionClipCutOutReset, F3RepairDisabledStillInitializesFreshClipsAndSkipsInvalidReceiptRepair )
+{
+    // Fresh clip with F3 repair disabled still initializes to (1, 300) cleanly.
+    const playback_frame_range::InitialCutRangePlan fresh =
+        playback_frame_range::initialCutRangeForLoadedClip( 300, true, true, 1, 32, true );
+    ASSERT_EQ( 1, fresh.normalized.cutIn );
+    ASSERT_EQ( 300, fresh.normalized.cutOut );
+    ASSERT_FALSE( fresh.normalized.changed );
+    ASSERT_TRUE( fresh.applyRange );
+    ASSERT_FALSE( fresh.logRepairDisabled );
+
+    // Valid trimmed receipt with F3 repair disabled applies as-is.
+    const playback_frame_range::InitialCutRangePlan validTrim =
+        playback_frame_range::initialCutRangeForLoadedClip( 300, true, false, 50, 120, true );
+    ASSERT_EQ( 50, validTrim.normalized.cutIn );
+    ASSERT_EQ( 120, validTrim.normalized.cutOut );
+    ASSERT_TRUE( validTrim.applyRange );
+    ASSERT_FALSE( validTrim.logRepairDisabled );
+
+    // Invalid loaded receipt (0, 0) with F3 repair disabled logs repair-disabled and skips repair.
+    const playback_frame_range::InitialCutRangePlan invalidLoaded =
+        playback_frame_range::initialCutRangeForLoadedClip( 300, true, false, 0, 0, true );
+    ASSERT_TRUE( invalidLoaded.normalized.changed );
+    ASSERT_TRUE( invalidLoaded.logRepairDisabled );
+    ASSERT_FALSE( invalidLoaded.applyRange );
+}
+
+TEST( SessionClipCutOutReset, MainWindowInitCutInOutAndSetSlidersWiring )
+{
+    const QString path = repo_file_path( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
+    ASSERT_FALSE( path.isEmpty() );
+    QFile file( path );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString source = QTextStream( &file ).readAll();
+
+    const int fnAt = source.indexOf( QStringLiteral( "void MainWindow::initCutInOut(int frames)" ) );
+    ASSERT_TRUE( fnAt >= 0 );
+    const int fnEnd = source.indexOf( QStringLiteral( "void MainWindow::initRawBlackAndWhite()" ), fnAt );
+    ASSERT_TRUE( fnEnd > fnAt );
+    const QString body = source.mid( fnAt, fnEnd - fnAt );
+
+    // Must use initialCutRangeForLoadedClip with ACTIVE_RECEIPT->wasNeverLoaded(), never stale UI spinBox values.
+    ASSERT_TRUE( body.contains( QStringLiteral( "playback_frame_range::initialCutRangeForLoadedClip(" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "ACTIVE_RECEIPT->wasNeverLoaded()" ) ) );
+    ASSERT_FALSE( body.contains( QStringLiteral( "ui->spinBoxCutIn->value()" ) ) );
+    ASSERT_FALSE( body.contains( QStringLiteral( "ui->spinBoxCutOut->value()" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "plan.logRepairDisabled" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "plan.applyRange" ) ) );
+
+    // setSliders must widen cut spinbox bounds to totalFrames before applying receipt->cutIn() / receipt->cutOut().
+    const int slidersAt = source.indexOf( QStringLiteral( "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)" ) );
+    ASSERT_TRUE( slidersAt >= 0 );
+    const int cutBlockAt = source.indexOf( QStringLiteral( "if( !paste && !receipt->wasNeverLoaded() )" ), slidersAt );
+    ASSERT_TRUE( cutBlockAt > slidersAt );
+    const int cutApplyAt = source.indexOf( QStringLiteral( "ui->spinBoxCutIn->setValue( receipt->cutIn() );" ), cutBlockAt );
+    ASSERT_TRUE( cutApplyAt > cutBlockAt );
+    const QString cutBlock = source.mid( cutBlockAt, cutApplyAt - cutBlockAt );
+    ASSERT_TRUE( cutBlock.contains( QStringLiteral( "ui->spinBoxCutIn->setMaximum( totalFrames );" ) ) );
+    ASSERT_TRUE( cutBlock.contains( QStringLiteral( "ui->spinBoxCutOut->setMaximum( totalFrames );" ) ) );
+}

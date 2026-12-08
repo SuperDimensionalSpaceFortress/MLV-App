@@ -18547,6 +18547,14 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                 receipt->setCutOut( static_cast<uint32_t>( normalized.cutOut ) );
             }
         }
+        if( totalFrames > 0 )
+        {
+            const int minCut = f3CutRangeRepairDisabledByEnvironment() ? 0 : 1;
+            ui->spinBoxCutIn->setMinimum( minCut );
+            ui->spinBoxCutIn->setMaximum( totalFrames );
+            ui->spinBoxCutOut->setMinimum( minCut );
+            ui->spinBoxCutOut->setMaximum( totalFrames );
+        }
         ui->spinBoxCutIn->setValue( receipt->cutIn() );
         on_spinBoxCutIn_valueChanged( receipt->cutIn() );
         ui->spinBoxCutOut->setValue( receipt->cutOut() );
@@ -38883,40 +38891,43 @@ void MainWindow::initCutInOut(int frames)
     else
     {
         const bool repairDisabled = f3CutRangeRepairDisabledByEnvironment();
-        const playback_frame_range::CutRange normalized =
-            playback_frame_range::normalizeCutRange(
-                ui->spinBoxCutIn->value(),
-                ui->spinBoxCutOut->value(),
-                frames );
-        ui->spinBoxCutIn->setMinimum( repairDisabled ? 0 : 1 );
+        const bool hasActiveReceipt =
+            ( SESSION_CLIP_COUNT > 0
+              && SESSION_ACTIVE_CLIP_ROW >= 0
+              && SESSION_ACTIVE_CLIP_ROW < SESSION_CLIP_COUNT
+              && ACTIVE_RECEIPT != nullptr );
+        const playback_frame_range::InitialCutRangePlan plan =
+            playback_frame_range::initialCutRangeForLoadedClip(
+                frames,
+                hasActiveReceipt,
+                hasActiveReceipt ? ACTIVE_RECEIPT->wasNeverLoaded() : true,
+                hasActiveReceipt ? static_cast<int>( ACTIVE_RECEIPT->cutIn() ) : 1,
+                hasActiveReceipt ? static_cast<int>( ACTIVE_RECEIPT->cutOut() ) : frames,
+                repairDisabled );
+        const int minCut = repairDisabled ? 0 : 1;
+        ui->spinBoxCutIn->setMinimum( minCut );
         ui->spinBoxCutIn->setMaximum( frames );
-        ui->spinBoxCutOut->setMinimum( repairDisabled ? 0 : 1 );
+        ui->spinBoxCutOut->setMinimum( minCut );
         ui->spinBoxCutOut->setMaximum( frames );
-        if( normalized.valid )
+        if( plan.logRepairDisabled )
         {
-            if( repairDisabled )
-            {
-                if( normalized.changed )
-                {
-                    logInteractionEvent(
-                        QStringLiteral("play.cut_range_repair_disabled"),
-                        QStringLiteral("where=initCutInOut cut_in_before=%1 cut_out_before=%2 cut_in_after=%3 cut_out_after=%4 total_frames=%5 position=%6")
-                            .arg( ui->spinBoxCutIn->value() )
-                            .arg( ui->spinBoxCutOut->value() )
-                            .arg( normalized.cutIn )
-                            .arg( normalized.cutOut )
-                            .arg( frames )
-                            .arg( ui->horizontalSliderPosition->value() ) );
-                }
-            }
-            else
-            {
-                ui->spinBoxCutIn->setValue( normalized.cutIn );
-                ui->spinBoxCutOut->setValue( normalized.cutOut );
-                m_newPosDropMode = playback_frame_range::clampFrameIndex(
-                    ui->horizontalSliderPosition->value(),
-                    frames );
-            }
+            logInteractionEvent(
+                QStringLiteral("play.cut_range_repair_disabled"),
+                QStringLiteral("where=initCutInOut cut_in_before=%1 cut_out_before=%2 cut_in_after=%3 cut_out_after=%4 total_frames=%5 position=%6")
+                    .arg( plan.sourceCutIn )
+                    .arg( plan.sourceCutOut )
+                    .arg( plan.normalized.cutIn )
+                    .arg( plan.normalized.cutOut )
+                    .arg( frames )
+                    .arg( ui->horizontalSliderPosition->value() ) );
+        }
+        else if( plan.applyRange && plan.normalized.valid )
+        {
+            ui->spinBoxCutIn->setValue( plan.normalized.cutIn );
+            ui->spinBoxCutOut->setValue( plan.normalized.cutOut );
+            m_newPosDropMode = playback_frame_range::clampFrameIndex(
+                ui->horizontalSliderPosition->value(),
+                frames );
         }
     }
 }
