@@ -17326,8 +17326,8 @@ void MainWindow::on_actionImportReceipt_triggered()
     QBuffer receiptBuffer( &receiptBytes );
     receiptBuffer.open( QIODevice::ReadOnly );
     Rxml.setDevice(&receiptBuffer);
-    //Parse into a copy: a receipt with an XML error anywhere never reaches the clipboard, the copy mask or paste (sol r3 B3)
-    ReceiptSettings imported = *m_pReceiptClipboard;
+    //Parse into a fresh copy: an XML error leaves the clipboard untouched, and an omitted tag resets to default instead of leaking prior clipboard fields
+    ReceiptSettings imported;
     const ReceiptXmlWalk::ReceiptDocument document = ReceiptXmlWalk::walkReceiptDocument( &Rxml, [&]()
         {
             //Version of settings (values may be interpreted differently)

@@ -3043,12 +3043,14 @@ TEST(RawLevelsValidator, GuiWiring_XmlActionsBadgeAndExportRecordHygiene)
     ASSERT_TRUE( exportDngFn.contains( QStringLiteral( "tryLock( 0 )" ) ) );
     ASSERT_TRUE( exportDngFn.contains( QStringLiteral( "Could not clear stale RAW levels record" ) ) );
 
-    // K6 #6: Import Receipt parses via walkReceiptDocument into a temporary ReceiptSettings before mutating clipboard.
+    // K6 #6: Import Receipt parses via walkReceiptDocument into a fresh temporary ReceiptSettings before mutating clipboard.
     const QString importFn = guiWiringFunctionBody( mwCpp, QStringLiteral( "void MainWindow::on_actionImportReceipt_triggered()" ) );
     const int tempParse = importFn.indexOf( QStringLiteral( "readXmlElementsFromFile( &Rxml, &imported" ) );
     const int errorGate = importFn.indexOf( QStringLiteral( "if( document.error || !document.found )" ) );
     const int commitClip = importFn.indexOf( QStringLiteral( "*m_pReceiptClipboard = imported;" ) );
     ASSERT_TRUE( importFn.contains( QStringLiteral( "ReceiptXmlWalk::walkReceiptDocument(" ) ) );
+    ASSERT_TRUE( importFn.contains( QStringLiteral( "ReceiptSettings imported;" ) ) );
+    ASSERT_TRUE( !importFn.contains( QStringLiteral( "ReceiptSettings imported = *m_pReceiptClipboard;" ) ) );
     ASSERT_TRUE( tempParse >= 0 && errorGate > tempParse && commitClip > errorGate );
 
     // Runtime check of shared ReceiptLoader::readXmlRawLevelsElement (clamps pre-v4 black, rejects foreign namespace).
@@ -3259,6 +3261,25 @@ TEST(RawLevelsValidator, GuiK6_CompactXmlRescanFastOpenDeferPartialCacheAndMalfo
         const rawlevels::Resolution afterOwnedChange = resolve( &r, clip, h );
         ASSERT_TRUE( afterOwnedChange.measured );
         ASSERT_TRUE( h.calls > 0 );
+    }
+
+    // K6 #6 + merge-delta check: omitted fields in an imported partial receipt reset to default rather than inheriting stale clipboard values.
+    {
+        ReceiptSettings clipboard;
+        clipboard.setExposure( 123 );
+        QTemporaryDir dir;
+        ASSERT_TRUE( dir.isValid() );
+        const QString path = dir.filePath( QStringLiteral( "partial.marxml" ) );
+        QFile f( path );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( "<receipt version=\"4\"><rawWhite>5532</rawWhite></receipt>" );
+        f.close();
+        ReceiptSettings imported;
+        QString err;
+        ASSERT_TRUE( ReceiptLoader::loadFromFile( path, &imported, &err ) );
+        clipboard = imported;
+        ASSERT_EQ( ReceiptSettings().exposure(), clipboard.exposure() );
+        ASSERT_EQ( 5532, clipboard.rawWhite() );
     }
 
     // K6 #6 runtime check: malformed <rawWhite> raises XML error so a temp-parsed import aborts before clipboard copy.
