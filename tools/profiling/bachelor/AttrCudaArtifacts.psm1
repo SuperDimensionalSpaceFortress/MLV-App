@@ -2395,9 +2395,16 @@ function Invoke-AttrCudaLogman {
                 $result.timedOut = $true
                 $result.confirmedExited = $false
                 $result.error = "logman did not exit within $TimeoutSeconds s"
-                try { $child.Kill($true) } catch { $result.error = $result.error + "; Kill() failed: " + $_.Exception.Message }
-                try { [void]$child.WaitForExit(2000) } catch { }
-                try { $result.confirmedExited = [bool]$child.HasExited } catch { $result.confirmedExited = $false }
+                $alreadyExitedBeforeKill = $false
+                try { $alreadyExitedBeforeKill = [bool]$child.HasExited } catch { $alreadyExitedBeforeKill = $false }
+                if (-not $alreadyExitedBeforeKill) {
+                    $killFailed = $false
+                    try { $child.Kill($true) } catch { $killFailed = $true; $result.error = $result.error + "; Kill() failed: " + $_.Exception.Message }
+                    try { [void]$child.WaitForExit(2000) } catch { }
+                    try {
+                        $result.confirmedExited = (-not $killFailed) -and [bool]$child.HasExited
+                    } catch { $result.confirmedExited = $false }
+                }
             }
         } finally {
             $child.Dispose()
@@ -2583,7 +2590,7 @@ function Wait-AttrCudaChildProcessExit {
             $alreadyExitedBeforeKill = $false
             try { $alreadyExitedBeforeKill = [bool]$Process.HasExited } catch { $alreadyExitedBeforeKill = $false }
             if ($alreadyExitedBeforeKill) {
-                $result['confirmedExited'] = $true
+                $result['error'] = 'timed_out_exited_before_kill'
                 try { $result['exitCode'] = $Process.ExitCode } catch { }
             } else {
                 $killFailed = $false

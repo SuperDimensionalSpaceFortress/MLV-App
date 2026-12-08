@@ -1056,6 +1056,39 @@ class ModuleFunctionTests(unittest.TestCase):
         self.assertFalse(got_kill["confirmedExited"], got_kill)
         self.assertEqual(got_kill["error"], "kill_failed", got_kill)
 
+        got_exited_before_kill = self.call(
+            "Add-Type -TypeDefinition 'public class MlvExitedBeforeKillProc { public int ExitCode { get { return 0; } } "
+            "public bool HasExited { get { return true; } } "
+            "public bool WaitForExit(int ms) { return false; } "
+            "public void Kill(bool entireProcessTree) { } "
+            "public void Dispose() { } }'\n"
+            "$p = [MlvExitedBeforeKillProc]::new()\n"
+            "$r = Wait-AttrCudaChildProcessExit -Process $p -TimeoutMs 10 -KillWaitMs 10\n"
+            "Write-Output ('JSON=' + (ConvertTo-Json -InputObject $r -Compress))"
+        )
+        self.assertFalse(got_exited_before_kill["confirmedExited"], got_exited_before_kill)
+
+        logman_mutated = mutate(
+            MODULE.read_text(encoding="utf-8"),
+            "$child = [Diagnostics.Process]::Start($startInfo)",
+            "$child = [MlvLogmanKillThrowProc]::new()",
+        )
+        got_logman_kill = self.call(
+            "Add-Type -TypeDefinition 'public class MlvLogmanKillThrowProc { private bool _killed = false; "
+            "public int ExitCode { get { return 1; } } "
+            "public bool HasExited { get { return _killed; } } "
+            "public System.IO.StreamReader StandardOutput { get { return new System.IO.StreamReader(System.IO.Stream.Null); } } "
+            "public System.IO.StreamReader StandardError { get { return new System.IO.StreamReader(System.IO.Stream.Null); } } "
+            "public bool WaitForExit(int ms) { return false; } "
+            "public void Kill(bool entireProcessTree) { _killed = true; throw new System.ComponentModel.Win32Exception(5); } "
+            "public void Dispose() { } }'\n"
+            "$r = Invoke-AttrCudaLogman -Argument @('query','-ets') -TimeoutSeconds 1\n"
+            "Write-Output ('JSON=' + (ConvertTo-Json -InputObject ([ordered]@{ confirmedExited = $r.confirmedExited; timedOut = $r.timedOut; error = $r.error }) -Compress))",
+            module_text=logman_mutated,
+        )
+        self.assertTrue(got_logman_kill["timedOut"], got_logman_kill)
+        self.assertFalse(got_logman_kill["confirmedExited"], got_logman_kill)
+
         root, path = self.record_root()
         self.assertEqual(self.write_record(root, path, owner_pid="111"), {"written": True, "error": None})
         existing_bytes = path.read_bytes()
@@ -3641,6 +3674,61 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
         self.assertEqual(sweep["skippedReason"], "own_phase_aborted_cleanup", out)
         self.assertEqual(sweep["actions"], [], out)
         self.assertEqual((d / "stopped.txt").read_text(encoding="utf-8").strip(), "", out)
+
+    def test_k6_final_logman_stop_kill_unconfirmed_suppresses_outer_legacy_sweep(self) -> None:
+        # Codex K6 final sibling: logman stop failing/timing out with unconfirmed Kill($true) suppresses outer legacy sweep
+        d = self.stmp / "k6-final-logman-no-intel"
+        root = d / "root"
+        (root / "logs").mkdir(parents=True)
+        (root / "running").mkdir(parents=True)
+        (d / "cache").mkdir(parents=True)
+        (d / "cache" / STUB_EXE).write_text("@echo off\r\nexit /b 0\r\n", encoding="ascii")
+        stub = write_logman_stub(
+            d,
+            "$a = @($args)\n"
+            "if ($a[0] -eq 'query') {\n"
+            f"  $text = \"{LOGMAN_HEADER.replace(chr(10), '`n')}\"\n"
+            f"  $text += \"{SEED_SESSION + ' '}Trace                         Running`n\"\n"
+            f"  $text += \"{'PresentMon'.ljust(40)}Trace                         Running`n\"\n"
+            "  Write-Output ($text + \"`nThe command completed successfully.\"); exit 0\n"
+            "}\n",
+        )
+        script = d / "probe.ps1"
+        script.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"Import-Module '{ps(MODULE)}' -Force\n"
+            f"$Root = '{ps(root)}'\n"
+            f"$Cache = '{ps(d / 'cache')}'\n"
+            f"$PresentMonName = '{STUB_EXE}'\n"
+            "$PresentMonSessionName = 'MLVAttr3-the-new-job'\n"
+            "$presentMonOwnPhaseBudgetSeconds = 30\n"
+            "$presentMonLogmanTimeoutSeconds = 5\n"
+            f"$presentMonLogmanPath = '{ps(stub)}'\n"
+            "function Write-JobTrace([string]$Message) { }\n"
+            "function Stop-AttrCudaEtsSession { param([string]$SessionName, [string]$LogmanPath, [int]$TimeoutSeconds) "
+            "[ordered]@{ exitCode = $null; timedOut = $true; confirmedExited = $false; error = 'logman did not exit within 5 s; Kill() failed: stub' } }\n"
+            "function Get-Process { [CmdletBinding()] param([string[]]$Name, [int[]]$Id) "
+            "if ($Name -contains 'PresentMonService') { return @() }; "
+            "@([pscustomobject]@{ Id = $PID; Name = 'pwsh'; Path = $null; StartTime = (Get-Date).AddMinutes(-5) }) }\n"
+            "function Get-CimInstance { [CmdletBinding()] param([string]$ClassName, [string]$Filter, [string[]]$Property) "
+            "if ($ClassName -eq 'Win32_Process' -and $Filter -match 'ProcessId\\s*=\\s*(\\d+)') { return }; "
+            "if ($ClassName -eq 'Win32_Process') { return @([pscustomobject]@{ ProcessId = $PID; CommandLine = 'pwsh'; Name = 'pwsh.exe'; CreationDate = (Get-Date).AddMinutes(-5) }) }; @() }\n"
+            + marker_ps()
+            + own_record_ps(SEED_SESSION)
+            + presentmon_functions(TEMPLATE) + "\n"
+            "$sweep = Invoke-PresentMonOrphanSweep\n"
+            "Write-Output ('SWEEP=' + ($sweep | ConvertTo-Json -Depth 10 -Compress))\n",
+            encoding="utf-8",
+        )
+        proc = run_pwsh(["-File", str(script)])
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        sweep = json.loads(next(l[6:] for l in proc.stdout.splitlines() if l.startswith("SWEEP=")))
+        self.assertFalse(sweep["ran"], out)
+        self.assertEqual(sweep["skippedReason"], "own_phase_aborted_cleanup", out)
+        self.assertEqual(sweep["actions"], [], out)
+        self.assertEqual(sweep["ownPhase"]["sessions"][0]["verdict"], "stop_failed", out)
+        self.assertEqual(sweep["ownPhase"]["sessions"][0]["actions"][1]["error"], "logman_stop_timed_out_kill_unconfirmed", out)
 
     # --- mutations: each turns a green row red
     def test_mutation_without_the_liveness_check_a_live_owner_is_swept(self) -> None:
