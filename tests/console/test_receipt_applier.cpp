@@ -7026,7 +7026,10 @@ TEST(ReceiptApplier, ApplyRawLevelsToRuntimeScales14BitAndRestoresOriginalDefaul
     assertMonotonicLut(processing.get());
 
     // (i) Root-cause LUT safety in processingSetBlackAndWhiteLevel: degenerate span <= 0 AND unit span == 1
-    // (which previously overflowed INT_MAX at index 32769) both stay clamped 0..65535 and monotonic.
+    // (which previously overflowed INT_MAX at index 32769) both stay clamped 0..65535 and monotonic,
+    // AND in-range fractional 14-bit (2048.1, 15000) stays bit-exact with fork/master (lut[12371] == 5328).
+    processingSetBlackAndWhiteLevel(processing.get(), 2048.1f, 15000, 14);
+    ASSERT_EQ(5328, processing->pre_calc_levels[12371]);
     processingSetBlackAndWhiteLevel(processing.get(), 1000.0f, 1000, 16);
     ASSERT_EQ(0, processing->pre_calc_levels[0]);
     ASSERT_EQ(65535, processing->pre_calc_levels[65535]);
@@ -7036,17 +7039,24 @@ TEST(ReceiptApplier, ApplyRawLevelsToRuntimeScales14BitAndRestoresOriginalDefaul
     ASSERT_EQ(65535, processing->pre_calc_levels[65535]);
     assertMonotonicLut(processing.get());
 
-    // Verify real src/processing/raw_processing.c also carries the span <= 0 guard and double-clamped LUT cast.
+    // Verify real src/processing/raw_processing.c preserves float subtraction precision, guards span <= 0,
+    // clamps scaled in double before uint16_t cast, and has no overflowing (int)(...) cast on the stretched value.
     {
         QFile rawProcFile(repo_file_path(QStringLiteral("src/processing/raw_processing.c")));
         ASSERT_TRUE(rawProcFile.open(QIODevice::ReadOnly | QIODevice::Text));
         const QString rawProcSrc = QString::fromUtf8(rawProcFile.readAll());
         const int fnAt = rawProcSrc.indexOf(QStringLiteral("void processingSetBlackAndWhiteLevel("));
         ASSERT_TRUE(fnAt >= 0);
-        const QString fnBody = rawProcSrc.mid(fnAt, 1600);
+        const int fnEnd = rawProcSrc.indexOf(QStringLiteral("\n}\n"), fnAt);
+        ASSERT_TRUE(fnEnd > fnAt);
+        const QString fnBody = rawProcSrc.mid(fnAt, fnEnd - fnAt);
+        ASSERT_TRUE(fnBody.contains(QStringLiteral("double span = (double)(processing->white_level - processing->black_level);")));
         ASSERT_TRUE(fnBody.contains(QStringLiteral("if (span <= 0.0)")));
+        ASSERT_TRUE(fnBody.contains(QStringLiteral("double scaled = (double)(i - processing->black_level) * stretch;")));
         ASSERT_TRUE(fnBody.contains(QStringLiteral("if (scaled <= 0.0)")));
         ASSERT_TRUE(fnBody.contains(QStringLiteral("else if (scaled >= 65535.0)")));
+        ASSERT_TRUE(fnBody.contains(QStringLiteral("processing->pre_calc_levels[i] = (uint16_t)scaled;")));
+        ASSERT_FALSE(fnBody.contains(QStringLiteral("(int)((double)(i - processing->black_level) * stretch)")));
     }
 
     destroy_runtime_objects(video.get());

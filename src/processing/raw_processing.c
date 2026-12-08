@@ -5585,13 +5585,13 @@ void processingSetBlackAndWhiteLevel(processingObject_t * processing,
         processing->white_level = (int)((double)(mlvWhiteLevel << bits_shift) * 0.993);
     }
 
-    /* How much it needs to be stretched */
-    double span = (double)processing->white_level - (double)processing->black_level;
+    /* How much it needs to be stretched (preserve float subtraction for bit-exact golden parity) */
+    double span = (double)(processing->white_level - processing->black_level);
     if (span <= 0.0)
     {
         for (int i = 0; i < 65536; ++i)
         {
-            processing->pre_calc_levels[i] = ((double)i > (double)processing->black_level) ? 65535 : 0;
+            processing->pre_calc_levels[i] = ((double)(i - processing->black_level) > 0.0) ? 65535 : 0;
         }
         return;
     }
@@ -5600,9 +5600,9 @@ void processingSetBlackAndWhiteLevel(processingObject_t * processing,
 
     for (int i = 0; i < 65536; ++i)
     {
-        /* Stretch to the black-white level range; clamp in double before integer cast so narrow spans
-         * can never overflow INT_MAX / INT_MIN UB. */
-        double scaled = ((double)i - (double)processing->black_level) * stretch;
+        /* Stretch to the black-white level range; clamp in double before uint16_t cast so narrow spans
+         * can never overflow INT_MAX / INT_MIN UB, while staying bit-exact with fork/master in range. */
+        double scaled = (double)(i - processing->black_level) * stretch;
         if (scaled <= 0.0)
         {
             processing->pre_calc_levels[i] = 0;
