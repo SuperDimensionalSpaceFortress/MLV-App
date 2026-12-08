@@ -401,9 +401,12 @@ TEST(PlaybackAutoHideEditPanel, UiAndMainWindowWiringMatchesPolicy)
         QStringLiteral( "\n}" ) );
     ASSERT_FALSE( dockSlot.isEmpty() );
     ASSERT_TRUE( dockSlot.contains( QStringLiteral( "playback_autohide_edit_panel::onManualEditPanelVisibilityChanged( m_autoHideEditPanelState );" ) ) );
-    ASSERT_TRUE( dockSlot.contains( QStringLiteral( "if( !wasProgrammatic ) qApp->processEvents();" ) ) );
-    ASSERT_TRUE( dockSlot.indexOf( QStringLiteral( "m_programmaticEditPanelToggle = false;" ) )
-                 < dockSlot.indexOf( QStringLiteral( "if( !wasProgrammatic ) qApp->processEvents();" ) ) );
+    const int captureAt = dockSlot.indexOf( QStringLiteral( "const bool wasProgrammatic = m_programmaticEditPanelToggle;" ) );
+    const int clearAt = dockSlot.indexOf( QStringLiteral( "m_programmaticEditPanelToggle = false;" ) );
+    const int processAt = dockSlot.indexOf( QStringLiteral( "if( !wasProgrammatic ) qApp->processEvents();" ) );
+    ASSERT_TRUE( captureAt >= 0 );
+    ASSERT_TRUE( clearAt > captureAt );
+    ASSERT_TRUE( processAt > clearAt );
 
     const QString fullscreenSlot = functionBody(
         cpp,
