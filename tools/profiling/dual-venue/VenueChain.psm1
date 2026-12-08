@@ -1248,6 +1248,10 @@ $script:VenueTestPostReadDelayMs = 0
 # between the read's own end check and the classification is. Production leaves it 0.
 $script:VenueTestPostBytesDelayMs = 0
 $script:VenueTestPostReceiptBytesDelayMs = 0   # the same stall after the RECEIPT read (the export-exemption return acts on that answer)
+# Test-only (BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r3): simulated elapsed seconds added before read 1 and between read 1 and read 2 in
+# Test-VenueLegSummaryBoundByReceipt so the per-read 1 s floor ($readFloor) can be swept deterministically without real sleeps. Production leaves both 0.0.
+$script:VenueTestBindPreRead1ElapsedSec = 0.0
+$script:VenueTestBindAfterRead1ElapsedSec = 0.0
 # Test-only (R2-NARROW-1 r7, adversary-aab90f89.json A1): Get-VenueLegHostLoad sleeps this many ms after it starts its read stopwatch and before it samples the caller's deadline, as a caller descheduled there is. Production leaves it 0.
 $script:VenueTestPreDeadlineSampleDelayMs = 0
 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2 (adversary-6596e055.json A3): the worker of Read-VenueFileBytesBounded. It is handed the ABSOLUTE UTC end of the caller's budget (endUtcTicks, 0 = none) and
@@ -1801,7 +1805,7 @@ function Get-VenueLegPreLoadSample {
     r2 fix 1 (adversary A1/A2 on 0e2657ae): the summary is judged only as the bytes the leg's receipt bound. -ExpectReceiptSha256 is the sha256 the leg child
     published for its receipt (DVE_RECEIPT_SHA256, the same value Get-VenueLegHostLoad binds); when it is given, the receipt read here must be those bytes ('' or
     another hash: $false). A receipt that repeats a member or is no JSON object is $false. A receipt that carries evidence.summaryJsonSha256 (every real receipt
-    does: DualVenueRunner.psm1 builds the member, Invoke-VenueLeg.ps1 fills it) binds the summary: its value must be 64 hex digits equal to the sha256 of the summary
+    does: DualVenueRunner.psm1 builds the member, the dual-venue leg runner fills it) binds the summary: its value must be 64 hex digits equal to the sha256 of the summary
     bytes read here, or $false (a summary changed after publication, or a binding that is null). A summary that repeats a member anywhere is $false
     (ConvertFrom-Json keeps the last of two). The mean is unchanged by all of this (its callers' values stay what they were).
     r2 fix 2 (adversary A1/A2/A3 on 5bd81413): the job's own RESULT token (evidence\um-run.json, bound by evidence.umRunJsonSha256) must not be
@@ -1810,7 +1814,7 @@ function Get-VenueLegPreLoadSample {
     verdict). The details are Test-VenueLegSummaryBoundByReceipt's.
     #>
     param([string]$ReceiptPath, [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256, [double]$ReadTimeoutSec = 20.0, [DateTime]$CallDeadlineUtc)
-    $mean = $null; $countable = $false
+    $mean = $null; $countable = $false; $unverifiedQuiet = $false
     try {
         if ($ReceiptPath) {
             $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath)))
@@ -1830,6 +1834,7 @@ function Get-VenueLegPreLoadSample {
                     $q = ($text | ConvertFrom-Json).cpuQuiescence
                     if ($null -ne $q -and $null -ne $q.timeMeanPercent) { $mean = [double]$q.timeMeanPercent }
                 } catch { $mean = $null }
+                $rawMean = $mean
                 try {
                     $bindArgs = @{ ReceiptPath = $ReceiptPath; SummaryBytes = $bytes; ExpectReceiptSha256 = $ExpectReceiptSha256; CheckReceiptSha = $PSBoundParameters.ContainsKey('ExpectReceiptSha256'); ReadTimeoutSec = $ReadTimeoutSec }
                     if ($PSBoundParameters.ContainsKey('CallDeadlineUtc')) { $bindArgs['CallDeadlineUtc'] = $CallDeadlineUtc }
@@ -1839,7 +1844,10 @@ function Get-VenueLegPreLoadSample {
                     # (a read that failed, timed out or had no budget is no verification); with no published sha the mean stays as it always was (the host-load read
                     # refuses such a leg anyway).
                     $verifyRequired = $PSBoundParameters.ContainsKey('ExpectReceiptSha256') -and -not [string]::IsNullOrEmpty($ExpectReceiptSha256)
-                    if ($binding.summaryTampered -or ($verifyRequired -and -not $binding.summaryVerified)) { $mean = $null }
+                    if ($binding.summaryTampered -or ($verifyRequired -and -not $binding.summaryVerified)) {
+                        $unverifiedQuiet = ($null -ne $rawMean -and $rawMean -le 30.0)
+                        $mean = $null
+                    }
                     if ($binding.countableOk -and -not (Find-VenueJsonDuplicateMember -Text $text -All)) {
                         # the shape from the SAME text, its root not unwrapped (-NoEnumerate): exactly one object, and its result absent or one plain string
                         $doc = ConvertFrom-Json -InputObject $text -NoEnumerate
@@ -1852,8 +1860,8 @@ function Get-VenueLegPreLoadSample {
                 } catch { $countable = $false }
             }
         }
-    } catch { $mean = $null; $countable = $false }
-    [pscustomobject]@{ mean = $mean; countableWithoutVerdict = [bool]$countable }
+    } catch { $mean = $null; $countable = $false; $unverifiedQuiet = $false }
+    [pscustomobject]@{ mean = $mean; countableWithoutVerdict = [bool]$countable; unverifiedQuiet = [bool]$unverifiedQuiet }
 }
 
 function Test-VenueLegSummaryBoundByReceipt {
@@ -1886,9 +1894,11 @@ function Test-VenueLegSummaryBoundByReceipt {
             if (($sampleSec + $toDeadline) -lt $budgetSec) { $budgetSec = $sampleSec + $toDeadline }
             $endArgs['EndUtc'] = $absEnd
         }
-        $pastEnd = { ($null -ne $absEnd -and (Get-VenueUtcLeftSec -DeadlineUtc $absEnd) -le 0) -or $clock.Elapsed.TotalSeconds -gt $budgetSec }
+        $simElapsedSec = 0.0
+        $pastEnd = { ($null -ne $absEnd -and ((Get-VenueUtcLeftSec -DeadlineUtc $absEnd) - $simElapsedSec) -le 0) -or ($clock.Elapsed.TotalSeconds + $simElapsedSec) -gt $budgetSec }
         # $true when under 1 s is left of the shared budget or before the absolute end: the next read is then not started
-        $readFloor = { (($budgetSec - $clock.Elapsed.TotalSeconds) -lt 1.0) -or ($null -ne $absEnd -and -not ((Get-VenueUtcLeftSec -DeadlineUtc $absEnd) -ge 1.0)) }
+        $readFloor = { (($budgetSec - ($clock.Elapsed.TotalSeconds + $simElapsedSec)) -lt 1.0) -or ($null -ne $absEnd -and -not (((Get-VenueUtcLeftSec -DeadlineUtc $absEnd) - $simElapsedSec) -ge 1.0)) }
+        if ($script:VenueTestBindPreRead1ElapsedSec -gt 0) { $simElapsedSec += $script:VenueTestBindPreRead1ElapsedSec }
         if (& $readFloor) { return $no }
         $rcBytes = Read-VenueFileBytesBounded -Path $ReceiptPath -TimeoutSec $budgetSec -Clock $clock -EndSec $budgetSec @endArgs
         if ($CheckReceiptSha) {
@@ -1916,6 +1926,7 @@ function Test-VenueLegSummaryBoundByReceipt {
             $umWant = Get-VenueHlMember $ev 'umRunJsonSha256'
             if (-not ($umWant -is [string] -and [regex]::IsMatch($umWant, '\A[0-9a-fA-F]{64}\z'))) { return $no }
             $umPath = Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath))))) (Join-Path 'evidence' (Join-Path ([IO.Path]::GetFileNameWithoutExtension($ReceiptPath)) 'um-run.json'))
+            if ($script:VenueTestBindAfterRead1ElapsedSec -gt 0) { $simElapsedSec += $script:VenueTestBindAfterRead1ElapsedSec }
             if (& $readFloor) { return $no }
             $umBytes = Read-VenueFileBytesBounded -Path $umPath -TimeoutSec $budgetSec -MissingIsNull -Clock $clock -EndSec $budgetSec @endArgs
             if ($null -eq $umBytes) { return $no }

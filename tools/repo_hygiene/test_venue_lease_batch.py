@@ -1411,6 +1411,49 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         for pos in reads:
             self.assertIn("& $readFloor", body[max(0, pos - 400):pos], "the 1 s floor is checked right before each read")
 
+    def test_r6_r3_per_read_floor_seam_sweep_covers_both_reads_across_the_bound(self) -> None:
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r3 (r2 summary.md TIMING_SWEEP gap for pass 3 A2): sweep the simulated duration BEFORE read 1 and BETWEEN read 1 and
+        # read 2 across the 1 s floor ($readFloor) against ReadTimeoutSec and CallDeadlineUtc, plus a real-worker VenueTestFileReadDelayMs check.
+        captured = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        receipt, rsha = self._bound_leg("floor-sweep", captured, "MEASUREMENT_CAPTURED")
+        lines, want = [], {}
+        # 1) After-read-1 sweep: effective budget is min(timeout, deadline); read 2 starts iff (budget - after1) >= 1.0 (kept >= 0.15 s clear of the bound)
+        for ti, t in enumerate((1.5, 2.0, 5.0)):
+            for di, d in enumerate((1.5, 2.0, 60.0)):
+                eff = min(t, d)
+                for ai, a in enumerate((0.0, 0.2, 0.35, 0.65, 0.85, 1.15, 3.85, 4.15)):
+                    name = f"a{ti}_{di}_{ai}"
+                    lines += [f"& (Get-Module VenueChain) {{ $script:VenueTestBindPreRead1ElapsedSec = 0.0; $script:VenueTestBindAfterRead1ElapsedSec = {a} }}",
+                              f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec {t} -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds({d}))",
+                              self.SAMPLE_OUT.format(name=name, outcome="INVALID")]
+                    want[name] = "12.5|True" if (eff - a) >= 1.0 else "12.5|False"
+        # 2) Pre-read-1 sweep (pass 3 A2 first-read variant): read 1 starts iff (min(timeout, deadline) - pre1) >= 1.0
+        for di, d in enumerate((1.05, 1.5, 2.0)):
+            for pi, p in enumerate((0.0, 0.15, 0.35, 0.65, 1.15)):
+                name = f"p{di}_{pi}"
+                lines += [f"& (Get-Module VenueChain) {{ $script:VenueTestBindPreRead1ElapsedSec = {p}; $script:VenueTestBindAfterRead1ElapsedSec = 0.0 }}",
+                          f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec 20.0 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds({d}))",
+                          self.SAMPLE_OUT.format(name=name, outcome="INVALID")]
+                want[name] = "12.5|True" if (d - p) >= 1.0 else "<null>|False"
+        # 3) Real-worker read delay across the 1 s floor (2.0 s budget, 1100 ms worker delay on read 1 -> read 2 sees < 1 s left and does not start)
+        lines += ["& (Get-Module VenueChain) { $script:VenueTestBindPreRead1ElapsedSec = 0.0; $script:VenueTestBindAfterRead1ElapsedSec = 0.0; $script:VenueTestFileReadDelayMs = 1100 }",
+                  f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec 2.0 -CallDeadlineUtc ([DateTime]::UtcNow.AddMinutes(5))",
+                  self.SAMPLE_OUT.format(name="real-delay-1100", outcome="INVALID"),
+                  "& (Get-Module VenueChain) { $script:VenueTestFileReadDelayMs = 0 }"]
+        want["real-delay-1100"] = "12.5|False"
+        got = self._run_module(lines)
+        self.assertEqual(got, want)
+        self.assertEqual(len(want), 88)
+
+    def test_r6_r3_swapped_receipt_provisional_leg_keeps_null_preload_mean(self) -> None:
+        # When hostLoad is refused on a <= 30% summary whose receipt verification also failed (e.g. swapped receipt), preLoadMean stays null while class stays HOSTLOAD_PROVISIONAL.
+        r = self.run_batch(self.specs[:1], FAKE_LEG_HOSTLOADS="cim", FAKE_LEG_SWAP_RECEIPT="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        [l] = b["legs"]
+        self.assertEqual((l["class"], l["counted"], l["preLoadMean"], l["hostLoadState"], l["hostLoadProvisional"]),
+                         ("HOSTLOAD_PROVISIONAL", False, None, "unknown", True), l)
+
     def test_r6_the_mean_reader_is_the_sample_readers_mean(self) -> None:
         # Get-VenueLegPreLoadMean keeps its contract for every other caller: it is the one sample read's mean, never a second reader that can drift from it
         module = MODULE.read_text(encoding="utf-8")
