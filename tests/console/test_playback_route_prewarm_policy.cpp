@@ -1367,6 +1367,7 @@ TEST(PlaybackAmazeOffloadWiring, ShapeAWiringAndMemorySafetyContracts)
     ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotPending")));
     ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotCopyDoneEvent")));
     ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotReadyEvent")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotCopyFenceBroken")));
 
     // RenderFrameThread stores slot/launchSeq, waits via bool gpuAmazeDebayerWaitDeviceSlot before EVERY
     // retained token release (single helper), keeps token leased safely when wait fails, preserves them across

@@ -124,6 +124,7 @@ struct igpu_amaze_debayer_backend
     bool liveSlotValid[IGPU_AMAZE_OFFLOAD_SLOTS] = {false, false};
     bool liveSlotPending[IGPU_AMAZE_OFFLOAD_SLOTS] = {false, false};
     bool liveSlotCopyPending[IGPU_AMAZE_OFFLOAD_SLOTS] = {false, false};
+    bool liveSlotCopyFenceBroken[IGPU_AMAZE_OFFLOAD_SLOTS] = {false, false};
     int liveSlotLastLaunched = -1;
     std::size_t liveOffloadPixelCount = 0;
     std::vector<cudaEvent_t> liveTileJoinEvents;
@@ -991,6 +992,7 @@ void free_live_offload_slots(igpu_amaze_debayer_backend * backend)
         backend->liveSlotValid[slot] = false;
         backend->liveSlotPending[slot] = false;
         backend->liveSlotCopyPending[slot] = false;
+        backend->liveSlotCopyFenceBroken[slot] = false;
     }
     backend->liveSlotLastLaunched = -1;
     backend->liveOffloadPixelCount = 0;
@@ -1139,6 +1141,7 @@ void ensure_live_offload_slots(igpu_amaze_debayer_backend * backend,
             backend->liveSlotValid[slot] = false;
             backend->liveSlotPending[slot] = false;
             backend->liveSlotCopyPending[slot] = false;
+            backend->liveSlotCopyFenceBroken[slot] = false;
         }
         backend->liveTileJoinEvents.resize(streamCount, nullptr);
         for (std::size_t index = 0; index < streamCount; ++index)
@@ -2808,6 +2811,7 @@ extern "C" int igpu_amaze_debayer_run_post_wb_to_device_slot(
         return -1;
     }
     if (wb_multiplier_r <= 0.0 || wb_multiplier_g <= 0.0 || wb_multiplier_b <= 0.0) return -1;
+    if (backend->liveSlotCopyFenceBroken[slot]) return -2;
 
     if (black_level < 1000) black_level = -1000;
     std::memset(&backend->lastTiming, 0, sizeof(backend->lastTiming));
@@ -2972,6 +2976,7 @@ extern "C" int igpu_amaze_debayer_copy_device_slot_to_gl_texture(
             if (syncRc != cudaSuccess)
             {
                 IGPU_CUDA_ERROR_NOTE(syncRc, "offload:copy_done_fallback_sync");
+                backend->liveSlotCopyFenceBroken[slot] = true;
                 const double ms = now_ms() - handoffStart;
                 backend->lastTiming.download_ms = ms;
                 backend->lastTiming.total_ms = ms;
@@ -2979,10 +2984,12 @@ extern "C" int igpu_amaze_debayer_copy_device_slot_to_gl_texture(
             }
             backend->liveSlotPending[slot] = false;
             backend->liveSlotCopyPending[slot] = false;
+            backend->liveSlotCopyFenceBroken[slot] = false;
         }
         else
         {
             backend->liveSlotCopyPending[slot] = true;
+            backend->liveSlotCopyFenceBroken[slot] = false;
         }
         const double ms = now_ms() - handoffStart;
         backend->lastTiming.upload_ms = 0.0;
@@ -2994,6 +3001,7 @@ extern "C" int igpu_amaze_debayer_copy_device_slot_to_gl_texture(
     }
     catch (const CudaStageProbeError & error)
     {
+        backend->liveSlotCopyFenceBroken[slot] = true;
         std::fprintf(stderr, "[igpu_amaze_debayer_cuda] %s\n", error.what());
         const double ms = now_ms() - handoffStart;
         backend->lastTiming.download_ms = ms;
