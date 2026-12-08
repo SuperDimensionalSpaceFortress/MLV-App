@@ -728,6 +728,7 @@ static void llrawproc_gpu_playback_public_state_from_dualiso(
     out->fullres_curve = state->fullres_curve;
     out->randn05 = state->randn05;
     out->apply_dither = state->apply_dither;
+    out->reduced_iso_notch = state->reduced_iso_notch ? 1 : 0;
     out->lut_generation = state->lut_generation;
 }
 
@@ -763,6 +764,7 @@ static int llrawproc_gpu_playback_dualiso_state_from_public(
     out->fullres_curve = state->fullres_curve;
     out->randn05 = state->randn05;
     out->apply_dither = state->apply_dither;
+    out->reduced_iso_notch = state->reduced_iso_notch ? 1 : 0;
     out->lut_generation = state->lut_generation;
     return 1;
 }
@@ -4740,7 +4742,7 @@ int llrpGpuPlaybackReconRunGlTexture(const llrpGpuPlaybackReconState_t * state,
                                            NULL,
                                            NULL,
                                            NULL,
-                                           0);
+                                           (state && state->reduced_iso_notch) ? 1 : 0);
 }
 
 int llrpGpuPlaybackReconRunDeviceBayer16(const llrpGpuPlaybackReconState_t * state,
@@ -4787,7 +4789,7 @@ int llrpGpuPlaybackReconRunDeviceBayer16(const llrpGpuPlaybackReconState_t * sta
                                           width_out,
                                           height_out,
                                           NULL,
-                                          0);
+                                          (state && state->reduced_iso_notch) ? 1 : 0);
 }
 
 int llrpGpuPlaybackReconRunRetainedDeviceBayer16(
@@ -4814,7 +4816,8 @@ int llrpGpuPlaybackReconRunRetainedDeviceBayer16(
     llrpGpuPlaybackReconTiming_t * timing_out)
 {
     return llrawproc_gpu_playback_run_retained(state, raw_input_bayer14, raw_image_size,
-                                               retained_out, rc_out, timing_out, 0);
+                                               retained_out, rc_out, timing_out,
+                                               (state && state->reduced_iso_notch) ? 1 : 0);
 }
 
 /* DUALISO-CONFIGURE-CACHE-1 r3 test-only: one run exactly as the reduced route makes it (reduced_iso_notch=1,
@@ -5135,7 +5138,7 @@ int llrpGpuPlaybackReconRunCpu16Probe(const llrpGpuPlaybackReconState_t * state,
                                            NULL,
                                            NULL,
                                            NULL,
-                                           0);
+                                           (state && state->reduced_iso_notch) ? 1 : 0);
 }
 
 /* EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1 test-only: one trusted export run (llrawproc_gpu_export_try_trusted,
@@ -8011,7 +8014,6 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
      || !g_llrawproc_gpu_playback_texture_prepare_only_allowed
      || !g_llrawproc_gpu_playback_texture_present_preferred
      || llrawproc_gpu_playback_recon_output_validation_enabled()
-     || !llrawproc_gpu_playback_retain_device_output_enabled()
      || raw_image_size == 0)
     {
         return 0;
@@ -8049,6 +8051,7 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
     {
         return 0;
     }
+    gpu_playback_state.reduced_iso_notch = 1;
     g_llrawproc_gpu_playback_last_state_valid = gpu_playback_state.valid ? 1 : 0;
     g_llrawproc_gpu_playback_last_prepared_state = gpu_playback_state;
     if (!gpu_playback_state.valid
@@ -8057,37 +8060,78 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
         return 0;
     }
 
-    const double preupload_start = mlv_stage_timing_now();
-    (void)llrpGpuPlaybackReconPreuploadFrame(frame_index, raw_image_buff, raw_image_size);
-    g_llrawproc_last_dual_iso_gpu_split.preupload_ms +=
-        (mlv_stage_timing_now() - preupload_start) * 1000.0;
-    memset(&public_gpu_playback_state, 0, sizeof(public_gpu_playback_state));
-    memset(&retained_device, 0, sizeof(retained_device));
-    memset(&retained_timing, 0, sizeof(retained_timing));
-    llrawproc_gpu_playback_public_state_from_dualiso(&gpu_playback_state,
-                                                     &public_gpu_playback_state);
-    public_gpu_playback_state.frame_id = frame_index;
-    g_llrawproc_gpu_playback_last_run_attempted = 1;
-    /* r2: the reduced run ends with the same-colour ISO-period notch (the
-     * backend refuses it, LLRP_GPU_PLAYBACK_RECON_RC_NO_REDUCED_ISO_NOTCH, on a
-     * DLL without the extension). */
-    const int retained_ok =
-        llrawproc_gpu_playback_run_retained(&public_gpu_playback_state,
-                                            raw_image_buff,
-                                            raw_image_size,
-                                            &retained_device,
-                                            &retained_rc,
-                                            &retained_timing,
-                                            1)
-        && retained_device.valid;
-    g_llrawproc_gpu_playback_last_preupload_status = retained_timing.preupload;
-    g_llrawproc_gpu_playback_last_run_rc = retained_rc;
-    if (!retained_ok)
+    if (llrawproc_gpu_playback_retain_device_output_enabled())
     {
-        return 0;
+        const double preupload_start = mlv_stage_timing_now();
+        (void)llrpGpuPlaybackReconPreuploadFrame(frame_index, raw_image_buff, raw_image_size);
+        g_llrawproc_last_dual_iso_gpu_split.preupload_ms +=
+            (mlv_stage_timing_now() - preupload_start) * 1000.0;
+        memset(&public_gpu_playback_state, 0, sizeof(public_gpu_playback_state));
+        memset(&retained_device, 0, sizeof(retained_device));
+        memset(&retained_timing, 0, sizeof(retained_timing));
+        llrawproc_gpu_playback_public_state_from_dualiso(&gpu_playback_state,
+                                                         &public_gpu_playback_state);
+        public_gpu_playback_state.frame_id = frame_index;
+        g_llrawproc_gpu_playback_last_run_attempted = 1;
+        /* r2: the reduced run ends with the same-colour ISO-period notch (the
+         * backend refuses it, LLRP_GPU_PLAYBACK_RECON_RC_NO_REDUCED_ISO_NOTCH, on a
+         * DLL without the extension). */
+        const int retained_ok =
+            llrawproc_gpu_playback_run_retained(&public_gpu_playback_state,
+                                                raw_image_buff,
+                                                raw_image_size,
+                                                &retained_device,
+                                                &retained_rc,
+                                                &retained_timing,
+                                                1)
+            && retained_device.valid;
+        g_llrawproc_gpu_playback_last_preupload_status = retained_timing.preupload;
+        g_llrawproc_gpu_playback_last_run_rc = retained_rc;
+        if (!retained_ok)
+        {
+            return 0;
+        }
+        g_llrawproc_gpu_playback_last_retained_device_bayer16 = retained_device;
+        g_llrawproc_gpu_playback_last_used = 1;
     }
-    g_llrawproc_gpu_playback_last_retained_device_bayer16 = retained_device;
-    g_llrawproc_gpu_playback_last_used = 1;
+    else
+    {
+        /* CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1 (Part A): normal GUI CUDA
+         * playback does not set MLVAPP_GPU_PLAYBACK_RECON_RETAIN_DEVICE_OUTPUT;
+         * mirror full-res applyLLRawProcObjectWorker by allowing prepare-only
+         * handoff to the presenter (direct_device_bayer16 / gl_r16_bridge) with
+         * reduced_iso_notch=1 on the prepared state. Fail closed here if the
+         * playback recon backend is unavailable or lacks the reduced ISO notch,
+         * before the process stage skips CPU debayer. */
+        int notch_available = llrpGpuPlaybackReconReducedIsoNotchAvailable();
+        if (notch_available < 0)
+        {
+            if (!llrawproc_gpu_recon_backend_available_guarded(1, NULL))
+            {
+                g_llrawproc_gpu_playback_last_run_rc =
+                    llrpGpuCudaSuppressed()
+                        ? LLRP_GPU_PLAYBACK_RECON_RC_CUDA_SUPPRESSED
+                        : -1;
+                return 0;
+            }
+            notch_available = llrpGpuPlaybackReconReducedIsoNotchAvailable();
+        }
+        if (notch_available != 1)
+        {
+            g_llrawproc_gpu_playback_last_run_rc =
+                (notch_available == 0)
+                    ? LLRP_GPU_PLAYBACK_RECON_RC_NO_REDUCED_ISO_NOTCH
+                    : -1;
+            return 0;
+        }
+        const double preupload_start = mlv_stage_timing_now();
+        (void)llrpGpuPlaybackReconPreuploadFrame(frame_index, raw_image_buff, raw_image_size);
+        g_llrawproc_last_dual_iso_gpu_split.preupload_ms +=
+            (mlv_stage_timing_now() - preupload_start) * 1000.0;
+        memset(&g_llrawproc_gpu_playback_last_retained_device_bayer16,
+               0,
+               sizeof(g_llrawproc_gpu_playback_last_retained_device_bayer16));
+    }
     g_llrawproc_gpu_playback_last_prepare_only = 1;
     g_llrawproc_gpu_playback_last_run_rc = 0;
     return 1;

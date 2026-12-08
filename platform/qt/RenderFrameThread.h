@@ -149,6 +149,7 @@ public:
         int chromaSmoothMethod = 0;
         std::array<int, 4> isBright{{0, 0, 0, 0}};
         bool applyDither = false;
+        bool reducedIsoNotch = false;
         uint64_t processingGeneration = 0;
         /* Identity of the frame this recon state was prepared for, threaded
          * through explicitly (see llrpGpuPlaybackReconState_t::frame_id) so

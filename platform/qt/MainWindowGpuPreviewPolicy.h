@@ -9,6 +9,7 @@
 #define MAINWINDOWGPUPREVIEWPOLICY_H
 
 #include "GpuDisplayViewport.h"
+#include "GpuPlaybackReconScaleEligibilityPolicy.h"
 #include "../../src/batch/RawAspectStretchPolicy.h"
 #include <QSize>
 #include <Qt>

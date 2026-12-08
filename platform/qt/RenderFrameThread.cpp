@@ -175,6 +175,7 @@ bool isGpuPlaybackReconTimingTelemetryKey( const QString &key )
     return key.startsWith( QStringLiteral("llrawproc_") )
         || key.startsWith( QStringLiteral("dual_iso_full20_") )
         || key.startsWith( QStringLiteral("cpu_dualiso_recon_") )
+        || key.startsWith( QStringLiteral("gpu_dualiso_recon_") )
         || key == QStringLiteral("render_thread_recon_worker_llrawproc_total_ms")
         || key == QStringLiteral("render_thread_recon_worker_llrawproc_dual_iso_ms")
         || key == QStringLiteral("gpu_playback_recon_env_enabled")
@@ -985,6 +986,7 @@ bool assignGpuPlaybackReconTextureState(
         destination.isBright[i] = source.is_bright[i];
     }
     destination.applyDither = source.apply_dither != 0;
+    destination.reducedIsoNotch = source.reduced_iso_notch != 0;
     destination.processingGeneration = processingGeneration;
     destination.frameId = source.frame_id;
     destination.lutGeneration = source.lut_generation;
@@ -4930,8 +4932,22 @@ bad_frame_redraw:
     const bool gpuTexNrSkipRawAvailable = !slot.rawImage16.empty();
     const bool gpuTexNrSkipTextureRequested =
         m_activePresentationContext.gpuPlaybackReconTexturePresentRequested;
+    const bool gpuTexNrHasValidFullResNoReadbackTexture =
+        !slot.reducedReconOnGpu
+        && slot.reducedReconScale <= 1
+        && slot.gpuPlaybackReconTextureNoReadbackCandidate
+        && m_imageWidth > 0
+        && m_imageHeight > 0
+        && slot.gpuPlaybackReconTextureState.valid
+        && slot.gpuPlaybackReconTextureState.width == m_imageWidth
+        && slot.gpuPlaybackReconTextureState.height == m_imageHeight;
     const bool gpuTexNrSkipScaleEligible =
-        ( playbackScaleFactor == 1 && !slot.reducedReconOnGpu ) || gpuReducedReconSlot;
+        mainWindowGpuPlaybackReconTextureNoReadbackScaleEligible(
+            playbackScaleFactor,
+            slot.reducedReconOnGpu,
+            slot.reducedReconScale,
+            gpuReducedReconSlot,
+            gpuTexNrHasValidFullResNoReadbackTexture );
     const bool gpuTexNrSkipCandidate =
         slot.gpuPlaybackReconTextureNoReadbackCandidate;
     const size_t gpuTexNrInputWords =
@@ -5044,10 +5060,12 @@ bad_frame_redraw:
             processingPlaybackAggressivePreviewModeEnabled();
         const int previousPreviewScaleFactor =
             processingPlaybackPreviewScaleFactor();
+        const int gpuTexNrShScaleFactor =
+            gpuReducedReconSlot ? playbackScaleFactor : 1;
         processingSetPlaybackPreviewMode( 1 );
         processingSetPlaybackAggressivePreviewMode(
             mlvPlaybackAggressivePreviewMode() != 0 ? 1 : 0 );
-        processingSetPlaybackPreviewScaleFactor( playbackScaleFactor );
+        processingSetPlaybackPreviewScaleFactor( gpuTexNrShScaleFactor );
         const int quarterRefreshed =
             processingRefreshShadowsHighlightsQuarterBlurFromBayer16(
                 m_pMlvObject->processing,
@@ -5118,10 +5136,12 @@ bad_frame_redraw:
                 processingPlaybackAggressivePreviewModeEnabled();
             const int previousPreviewScaleFactor =
                 processingPlaybackPreviewScaleFactor();
+            const int gpuTexNrShScaleFactor =
+                gpuReducedReconSlot ? playbackScaleFactor : 1;
             processingSetPlaybackPreviewMode( 1 );
             processingSetPlaybackAggressivePreviewMode(
                 mlvPlaybackAggressivePreviewMode() != 0 ? 1 : 0 );
-            processingSetPlaybackPreviewScaleFactor( playbackScaleFactor );
+            processingSetPlaybackPreviewScaleFactor( gpuTexNrShScaleFactor );
             const int refreshed =
                 processingRefreshShadowsHighlightsBlurFromRgb16(
                     m_pMlvObject->processing,
@@ -5167,6 +5187,26 @@ bad_frame_redraw:
     {
         skipCpuDebayerForGpuTextureNoReadback =
             r16AmazeTextureAvailability.available;
+    }
+    if( skipCpuDebayerForGpuTextureNoReadback
+     && ( renderedImageWidth != gpuReconTextureWidth
+       || renderedImageHeight != gpuReconTextureHeight ) )
+    {
+        /* CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1 (Part B): when an x2/x4
+         * OutputProcessed8 frame fell back to full-res GPU Tex NR, keep
+         * renderedImageWidth/Height aligned with the full-res recon texture
+         * handed to the presenter (MainWindow matches sourceWidth/Height
+         * against gpuPlaybackReconTextureState). */
+        renderedImageWidth = gpuReconTextureWidth;
+        renderedImageHeight = gpuReconTextureHeight;
+        slot.renderedImageWidth = renderedImageWidth;
+        slot.renderedImageHeight = renderedImageHeight;
+        slot.stageTimingTelemetry.insert(
+            QStringLiteral("render_thread_rendered_width"),
+            renderedImageWidth );
+        slot.stageTimingTelemetry.insert(
+            QStringLiteral("render_thread_rendered_height"),
+            renderedImageHeight );
     }
     if( gpuReducedReconSlot && !skipCpuDebayerForGpuTextureNoReadback )
     {
@@ -6088,11 +6128,13 @@ bad_frame_redraw:
     }
     if( m_activePresentationContext.gpuPlaybackReconTexturePresentRequested
      && playbackScaleFactor > 1
-     && outputMode == OutputDebayered16 )
+     && ( outputMode == OutputDebayered16
+       || ( outputMode == OutputProcessed8 && skipCpuDebayerForGpuTextureNoReadback ) ) )
     {
-        /* PLAYBACK-CUDA-HONOUR-SCALE-1: report the scale actually
-         * reconstructed, so a frame that fell back to full resolution can
-         * never read as honoured. */
+        /* PLAYBACK-CUDA-HONOUR-SCALE-1 / CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1:
+         * report the scale actually reconstructed, so a frame that fell back to
+         * full resolution (including a full-res GPU Tex NR fallback) can never
+         * read as honoured at the reduced session scale. */
         playbackScaleFactorActive =
             ( gpuReducedReconSlot && skipCpuDebayerForGpuTextureNoReadback )
                 ? slot.reducedReconScale
