@@ -165,7 +165,7 @@ SYSTEM_IMPORT_BASELINE: dict[str, frozenset[str]] = {
     "api-ms-win-crt-heap-l1-1-0.dll": _symbols("_callnewh calloc free malloc realloc"),
     "api-ms-win-crt-locale-l1-1-0.dll": _symbols("""
         ___lc_codepage_func ___lc_collate_cp_func ___lc_locale_name_func ___mb_cur_max_func __pctype_func
-        _lock_locales _unlock_locales localeconv setlocale
+        _lock_locales _unlock_locales _wsetlocale localeconv setlocale
     """),
     "api-ms-win-crt-math-l1-1-0.dll": _symbols("_dclass _ldclass ceil copysign copysignf frexp ldexp log logf pow"),
     "api-ms-win-crt-runtime-l1-1-0.dll": _symbols("""

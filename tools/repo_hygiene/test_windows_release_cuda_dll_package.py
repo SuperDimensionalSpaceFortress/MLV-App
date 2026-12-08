@@ -660,21 +660,29 @@ class KeyR4AdversaryTests(_Tmp):
     def test_a7_the_mandatory_pointer_guard_regex_does_not_backtrack_on_a_guard_it_cannot_match(self) -> None:
         import time
 
-        def best_of(operands: int) -> float:
-            text = "#undef LLRAWPROC_GPU_RESOLVE_TYPEDif(!g->0" + " !g->0" * operands  # CodeQL's input: no `||`, no `)`
+        def best_of(text_fn) -> float:
             runs = []
             for _ in range(3):
+                text = text_fn()
                 start = time.perf_counter()
                 self.assertIsNone(MANDATORY_POINTER_GUARD_RE.search(text))
                 runs.append(time.perf_counter() - start)
             return min(runs)
 
         # The r5 regex took 0.012 s at 16 operands and 0.2 s at 20 (x2 per operand). Doubling the input
-        # here may at most multiply the time by a small constant, at three sizes (input classes: 100, 200, 400).
-        small, middle, large = best_of(100), best_of(200), best_of(400)
-        self.assertLess(middle, 16 * small + 0.01)
-        self.assertLess(large, 16 * middle + 0.01)
-        self.assertLess(large, 1.0)
+        # here may at most multiply the time by a small constant, across all non-matching input classes.
+        classes = (
+            ("missing_or_no_close", lambda n: "#undef LLRAWPROC_GPU_RESOLVE_TYPEDif(!g->0" + " !g->0" * n),
+            ("or_no_close", lambda n: "#undef LLRAWPROC_GPU_RESOLVE_TYPED if(!g->a" + " || !g->a" * n),
+            ("spaces_only", lambda n: "#undef LLRAWPROC_GPU_RESOLVE_TYPED if(!g->a" + " " * n),
+            ("long_ident", lambda n: "#undef LLRAWPROC_GPU_RESOLVE_TYPED if(!g->" + "a" * n),
+        )
+        for label, builder in classes:
+            with self.subTest(input_class=label):
+                small, middle, large = best_of(lambda: builder(100)), best_of(lambda: builder(200)), best_of(lambda: builder(400))
+                self.assertLess(middle, 16 * small + 0.01)
+                self.assertLess(large, 16 * middle + 0.01)
+                self.assertLess(large, 1.0)
         # and the real guard still parses to the exact mandatory-pointer list
         for text, expected in (
             ("#undef LLRAWPROC_GPU_RESOLVE_TYPED\n    if(!g->a || !g->b ||\n       !g->c)\n    {\n        llrawproc_gpu_export_backend_mark_unavailable(", "!g->a || !g->b ||\n       !g->c"),
@@ -779,6 +787,12 @@ class KeyR5SystemImportBaselineTests(_Tmp):
                 self.assertIn(f"{dll}!{sorted(stray)[0]}", self.refused("system-import-unbaselined").detail)
             else:
                 self.assertIn(dll, pkg.check_staged(self.staged, DEF_PATH)["system_imports"])
+
+    def test_r7_crt_locale_wsetlocale_is_baselined(self) -> None:
+        self.put_backend([("api-ms-win-crt-locale-l1-1-0.dll", ["_wsetlocale"])])
+        self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["bundled"], [])
+        self.put_backend([("api-ms-win-crt-locale-l1-1-0.dll", ["_mlv_unbaselined_locale_symbol"])])
+        self.refused_with("system-import-unbaselined", "api-ms-win-crt-locale-l1-1-0.dll!_mlv_unbaselined_locale_symbol")
 
 
 @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell 7")
