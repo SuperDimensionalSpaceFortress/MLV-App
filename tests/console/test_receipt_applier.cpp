@@ -6925,7 +6925,7 @@ TEST(ReceiptApplier, ApplyRawLevelsToRuntimeScales14BitAndRestoresOriginalDefaul
     ASSERT_EQ(static_cast<int>(static_cast<double>(15000 << 2) * 0.993), processing->white_level);
 
     // (c) Extreme explicit out-of-range values clamp cleanly to 14-bit native range AND keep
-    // processing->white_level > processing->black_level after processingSetWhiteLevel's 0.993 factor.
+    // processing->white_level - processing->black_level >= 2.0 (zero div-by-zero / INT_MAX LUT overflow).
     ReceiptSettings outOfRange;
     outOfRange.setRawFixesEnabled(true);
     outOfRange.setRawBlack(200000);
@@ -6933,7 +6933,7 @@ TEST(ReceiptApplier, ApplyRawLevelsToRuntimeScales14BitAndRestoresOriginalDefaul
     ReceiptApplier::applyRawLevelsToRuntime(&outOfRange, video.get(), processing.get(), true);
     ASSERT_EQ(16383, getMlvWhiteLevel(video.get()));
     ASSERT_TRUE(getMlvBlackLevel(video.get()) < getMlvWhiteLevel(video.get()));
-    ASSERT_TRUE(processing->white_level > processing->black_level);
+    ASSERT_TRUE(static_cast<double>(processing->white_level) - static_cast<double>(processing->black_level) >= 2.0);
 
     // (d) Sentinel -1 on a 12-bit clip with out-of-range header white 5000 restores 5000 unclamped (NOT 4095).
     video->RAWI.raw_info.bits_per_pixel = 12;
@@ -6947,8 +6947,9 @@ TEST(ReceiptApplier, ApplyRawLevelsToRuntimeScales14BitAndRestoresOriginalDefaul
     ASSERT_EQ(5000, getMlvWhiteLevel(video.get()));
     ASSERT_NEAR(512.0 * 16.0, processing->black_level, 1e-3);
     ASSERT_EQ(static_cast<int>(static_cast<double>(5000 << 4) * 0.993), processing->white_level);
+    ASSERT_TRUE(static_cast<double>(processing->white_level) - static_cast<double>(processing->black_level) >= 2.0);
 
-    // (e) 14-bit header black=2048 (sentinel -1) + explicit white=2049 bumps white so processing->white_level > black_level.
+    // (e) 14-bit header black=2048 (sentinel -1) + explicit white=2049 bumps white so white_level - black_level >= 2.0.
     video->RAWI.raw_info.bits_per_pixel = 14;
     video->original_black_level = 2048;
     video->original_white_level = 15000;
@@ -6962,20 +6963,41 @@ TEST(ReceiptApplier, ApplyRawLevelsToRuntimeScales14BitAndRestoresOriginalDefaul
     ReceiptApplier::applyRawLevelsToRuntime(&tightWhite, video.get(), processing.get(), true);
     ASSERT_EQ(2048, getMlvBlackLevel(video.get()));
     ASSERT_TRUE(getMlvWhiteLevel(video.get()) > 2048);
-    ASSERT_TRUE(processing->white_level > processing->black_level);
+    ASSERT_TRUE(static_cast<double>(processing->white_level) - static_cast<double>(processing->black_level) >= 2.0);
 
-    // (f) 16-bit explicit black=0 + white=1 bumps white to 2 (scaled white 1 > 0) so no zero-width LUT stretch occurs.
+    // (f) Atomic update: prior 16-bit (black=1, white=1000) -> explicit (black=0, white=1) must NOT divide by zero
+    // mid-update and must leave white_level - black_level >= 2.0 (white=3 -> scaled white=2, black=0).
     video->RAWI.raw_info.bits_per_pixel = 16;
     video->original_black_level = 0;
     video->original_white_level = 65535;
+    setMlvBlackLevel(video.get(), 1);
+    setMlvWhiteLevel(video.get(), 1000);
+    processingSetBlackAndWhiteLevel(processing.get(), 1.0f, 1000, 16);
     ReceiptSettings bit16Tight;
     bit16Tight.setRawFixesEnabled(true);
     bit16Tight.setRawBlack(0);
     bit16Tight.setRawWhite(1);
     ReceiptApplier::applyRawLevelsToRuntime(&bit16Tight, video.get(), processing.get(), true);
     ASSERT_EQ(0, getMlvBlackLevel(video.get()));
-    ASSERT_EQ(2, getMlvWhiteLevel(video.get()));
-    ASSERT_TRUE(processing->white_level > processing->black_level);
+    ASSERT_EQ(3, getMlvWhiteLevel(video.get()));
+    ASSERT_TRUE(static_cast<double>(processing->white_level) - static_cast<double>(processing->black_level) >= 2.0);
+
+    // (g) 12-bit inherited high header black=4080, header white=5000, explicit white=4095 (black=-1):
+    // must keep white_level - black_level >= 2.0 instead of capping white at 4095 (scaled 65061 < 65280).
+    video->RAWI.raw_info.bits_per_pixel = 12;
+    video->original_black_level = 4080;
+    video->original_white_level = 5000;
+    setMlvBlackLevel(video.get(), 4080);
+    setMlvWhiteLevel(video.get(), 5000);
+    processingSetBlackAndWhiteLevel(processing.get(), 4080.0f, 5000, 12);
+    ReceiptSettings highHeaderBlack;
+    highHeaderBlack.setRawFixesEnabled(true);
+    highHeaderBlack.setRawBlack(-1);
+    highHeaderBlack.setRawWhite(4095);
+    ReceiptApplier::applyRawLevelsToRuntime(&highHeaderBlack, video.get(), processing.get(), true);
+    ASSERT_EQ(4080, getMlvBlackLevel(video.get()));
+    ASSERT_TRUE(getMlvWhiteLevel(video.get()) > 4095);
+    ASSERT_TRUE(static_cast<double>(processing->white_level) - static_cast<double>(processing->black_level) >= 2.0);
 
     destroy_runtime_objects(video.get());
 }

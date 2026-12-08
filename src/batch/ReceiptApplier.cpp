@@ -337,67 +337,69 @@ void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
             if( explicitBlack ) receiptRawBlackX10 = std::max( 0, std::min( receiptRawBlackX10, whiteMax * 10 ) );
         }
     }
-    if( receiptRawWhite != -1 )
-    {
-        int wl = receiptRawWhite;
-        if( explicitWhite )
-        {
-            const double bl = (receiptRawBlackX10 != -1) ? receiptRawBlackX10 / 10.0
-                                                         : getMlvBlackLevel( mlvObject );
-            if( wl <= bl + 1 ) wl = static_cast<int>( bl + 1 );
-            // Match raw_processing.c:5585's 0.993 white scaling so processing->white_level > processing->black_level
-            // across all bit depths (including 14-bit header black + explicit white and 16-bit black=0 / white=1).
-            const float targetMinScaledWhite = scaledBlack( bl );
-            if( scaledWhite( wl ) <= targetMinScaledWhite )
-            {
-                const int jump = static_cast<int>( std::ceil( ( static_cast<double>( targetMinScaledWhite ) + 1.0 )
-                                                              / ( 0.993 * blackScale ) ) );
-                if( jump > wl ) wl = jump;
-                while( scaledWhite( wl ) <= targetMinScaledWhite && ( whiteMax <= 0 || wl < whiteMax ) )
-                    ++wl;
-            }
-            if( whiteMax > 0 && wl > whiteMax ) wl = whiteMax;
-        }
+    const bool applyWhite = ( receiptRawWhite != -1 );
+    const bool applyBlack = ( receiptRawBlackX10 != -1 );
+    if( !applyWhite && !applyBlack ) return;
 
-        setMlvWhiteLevel( mlvObject, wl );
-        processingSetWhiteLevel( processingObject, wl, bppNative );
-        llrpResetFpmStatus( mlvObject );
-        llrpResetBpmStatus( mlvObject );
+    int finalWhite = applyWhite ? receiptRawWhite : getMlvWhiteLevel( mlvObject );
+    if( applyWhite && explicitWhite )
+    {
+        const double bl = applyBlack ? ( receiptRawBlackX10 / 10.0 )
+                                     : static_cast<double>( getMlvBlackLevel( mlvObject ) );
+        if( finalWhite <= bl + 1 ) finalWhite = static_cast<int>( bl + 1 );
+        // Match raw_processing.c:5585's 0.993 white scaling and enforce white_level - black_level >= 2.0f
+        // so stretch <= 32767.5 (zero divide-by-zero and zero INT_MAX LUT overflow across all 1..16-bit pairs).
+        const float minScaledWhite = scaledBlack( bl ) + 2.0f;
+        const int maxSafeNativeWhite = ( shift < 30 ) ? ( INT_MAX >> shift ) : INT_MAX;
+        // When black is also explicit it can be lowered in step 2, so cap explicit white at whiteMax;
+        // when black is an unclamped inherited header level (e.g. 12-bit black=4080), allow white to rise
+        // just enough above whiteMax so white_level - black_level >= 2.0f still holds.
+        const int upperWhite = ( !explicitBlack || whiteMax <= 0 ) ? maxSafeNativeWhite : whiteMax;
+        if( scaledWhite( finalWhite ) < minScaledWhite )
+        {
+            const int jump = static_cast<int>( std::ceil( static_cast<double>( minScaledWhite )
+                                                          / ( 0.993 * blackScale ) ) );
+            if( jump > finalWhite ) finalWhite = jump;
+            while( scaledWhite( finalWhite ) < minScaledWhite && finalWhite < upperWhite )
+                ++finalWhite;
+        }
+        if( finalWhite > upperWhite ) finalWhite = upperWhite;
     }
 
-    if( receiptRawBlackX10 != -1 )
+    double finalBlack = applyBlack ? ( receiptRawBlackX10 / 10.0 )
+                                   : static_cast<double>( getMlvBlackLevel( mlvObject ) );
+    if( applyBlack && explicitBlack )
     {
-        double rawBlack = receiptRawBlackX10 / 10.0;
-        if( explicitBlack )
+        // Keep explicit black strictly below native white and at least 2.0f below processingSetWhiteLevel's
+        // 0.993-scaled white so white_level - black_level >= 2.0f always holds.
+        if( finalBlack >= finalWhite - 1 )
+            finalBlack = std::max( 0.0, static_cast<double>( finalWhite - 1 ) );
+        const float maxScaledBlack = static_cast<float>( scaledWhite( finalWhite ) ) - 2.0f;
+        if( maxScaledBlack <= 0.0f )
         {
-            // Keep explicit black strictly below both native white and processingSetWhiteLevel's 0.993 scaled white
-            // so processing->white_level > processing->black_level always holds (no inverted/zero LUT stretch).
-            const int currentWhite = getMlvWhiteLevel( mlvObject );
-            if( rawBlack >= currentWhite - 1 )
-                rawBlack = std::max( 0.0, static_cast<double>( currentWhite - 1 ) );
-            const int effWhite = scaledWhite( currentWhite );
-            if( effWhite <= 0 )
-            {
-                rawBlack = 0.0;
-            }
-            else if( scaledBlack( rawBlack ) >= static_cast<float>( effWhite ) )
-            {
-                rawBlack = std::min( rawBlack,
-                                     std::max( 0.0, std::floor( static_cast<double>( effWhite - 1 ) / blackScale ) ) );
-                while( rawBlack > 0.0 && scaledBlack( rawBlack ) >= static_cast<float>( effWhite ) )
-                    rawBlack = std::max( 0.0, rawBlack - 1.0 );
-            }
+            finalBlack = 0.0;
         }
-
-        setMlvBlackLevel( mlvObject, rawBlack );
-        processingSetBlackLevel( processingObject, rawBlack, bppNative );
-        llrpResetFpmStatus( mlvObject );
-        llrpResetBpmStatus( mlvObject );
+        else if( scaledBlack( finalBlack ) > maxScaledBlack )
+        {
+            finalBlack = std::min( finalBlack,
+                                   std::max( 0.0, std::floor( static_cast<double>( maxScaledBlack ) / blackScale ) ) );
+            while( finalBlack > 0.0 && scaledBlack( finalBlack ) > maxScaledBlack )
+                finalBlack = std::max( 0.0, finalBlack - 1.0 );
+        }
     }
+
+    // Apply both levels to mlvObject, then rebuild the processing LUT ONCE atomically (no mid-update div-by-zero).
+    if( applyWhite ) setMlvWhiteLevel( mlvObject, finalWhite );
+    if( applyBlack ) setMlvBlackLevel( mlvObject, finalBlack );
+    processingSetBlackAndWhiteLevel( processingObject,
+                                     applyBlack ? static_cast<float>( finalBlack ) : -1.0f,
+                                     applyWhite ? finalWhite : -1,
+                                     bppNative );
+    llrpResetFpmStatus( mlvObject );
+    llrpResetBpmStatus( mlvObject );
     /* RAW-LEVELS-AUTO-DETECT-1: the DNG black / white llrawproc publishes are re-derived from the levels just set
      * (the dual-ISO step above reset them from the header's). */
-    if( receiptRawWhite != -1 || receiptRawBlackX10 != -1 )
-        llrpResetDngBWLevels( mlvObject );
+    llrpResetDngBWLevels( mlvObject );
 }
 
 void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
