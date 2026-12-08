@@ -6924,15 +6924,29 @@ TEST(ReceiptApplier, ApplyRawLevelsToRuntimeScales14BitAndRestoresOriginalDefaul
     ASSERT_NEAR(8192.0, processing->black_level, 1e-3);
     ASSERT_EQ(static_cast<int>(static_cast<double>(15000 << 2) * 0.993), processing->white_level);
 
-    // (c) Explicit out-of-range values clamp cleanly to 14-bit native range (0..16383) and black <= white - 1.
+    // (c) Extreme explicit out-of-range values clamp cleanly to 14-bit native range AND keep
+    // processing->white_level > processing->black_level after processingSetWhiteLevel's 0.993 factor.
     ReceiptSettings outOfRange;
     outOfRange.setRawFixesEnabled(true);
     outOfRange.setRawBlack(200000);
     outOfRange.setRawWhite(20000);
     ReceiptApplier::applyRawLevelsToRuntime(&outOfRange, video.get(), processing.get(), true);
-    ASSERT_EQ(16382, getMlvBlackLevel(video.get()));
     ASSERT_EQ(16383, getMlvWhiteLevel(video.get()));
-    ASSERT_NEAR(16382.0 * 4.0, processing->black_level, 1e-3);
+    ASSERT_TRUE(getMlvBlackLevel(video.get()) < getMlvWhiteLevel(video.get()));
+    ASSERT_TRUE(processing->white_level > processing->black_level);
+
+    // (d) Sentinel -1 on a 12-bit clip with out-of-range header white 5000 restores 5000 unclamped (NOT 4095).
+    video->RAWI.raw_info.bits_per_pixel = 12;
+    video->original_black_level = 512;
+    video->original_white_level = 5000;
+    setMlvBlackLevel(video.get(), 400);
+    setMlvWhiteLevel(video.get(), 3800);
+    processingSetBlackAndWhiteLevel(processing.get(), 400.0f, 3800, 12);
+    ReceiptApplier::applyRawLevelsToRuntime(&defaultBaseline, video.get(), processing.get(), true);
+    ASSERT_EQ(512, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(5000, getMlvWhiteLevel(video.get()));
+    ASSERT_NEAR(512.0 * 16.0, processing->black_level, 1e-3);
+    ASSERT_EQ(static_cast<int>(static_cast<double>(5000 << 4) * 0.993), processing->white_level);
 
     destroy_runtime_objects(video.get());
 }

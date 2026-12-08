@@ -295,6 +295,8 @@ void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
      * (getMlvOriginal*Level) whatever the receipt holds; batch applies the same pair, so an auto-corrected receipt
      * saved with Raw Fix off renders the same levels in both. */
     const bool rawFixOff = !receipt->rawFixesEnabled();
+    const bool explicitBlack = !rawFixOff && receipt->rawBlack() != -1;
+    const bool explicitWhite = !rawFixOff && receipt->rawWhite() != -1;
     const int origBlack = getMlvOriginalBlackLevel( mlvObject );
     const int origWhite = getMlvOriginalWhiteLevel( mlvObject );
     const int bppNative = getMlvBitdepth( mlvObject );
@@ -307,36 +309,34 @@ void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
     }
     else if( resetUnsetToOriginal )
     {
+        // Sentinel -1 restores original file header defaults unclamped (e.g. a 12-bit clip with header white 5000).
         if( receiptRawBlackX10 == -1 ) receiptRawBlackX10 = origBlack * 10;
         if( receiptRawWhite == -1 ) receiptRawWhite = origWhite;
     }
     /* RAW-LEVELS-AUTO-DETECT-1 r6 (pass 6 A6, 877fb79e): the GUI's RAW sliders span the clip's NATIVE range
      * (initRawBlackAndWhite: white 0 .. 2^bpp - 1, black x10 0 .. (2^bpp - 1) * 10), so a pasted 14-bit pair on a 12-bit
-     * clip grades as the slider's end there; batch applies the same range. */
-    /* r17 (adversary 25011b28 A12): with Raw Fix OFF the GUI sends the ORIGINAL pair straight to setMlvWhiteLevel /
-     * setMlvBlackLevel (no slider in between), so batch applies it unclamped too: a 12-bit header white 5000 stays 5000. */
+     * clip grades as the slider's end there; batch applies the same range to explicit overrides only (never to header
+     * defaults restored from Raw Fix OFF or sentinel -1). */
     int whiteMax = -1;
     if( !rawFixOff )
     {
         if( bppNative >= 1 && bppNative <= 16 )
         {
             whiteMax = ( 2 << ( bppNative - 1 ) ) - 1;
-            if( receiptRawWhite != -1 ) receiptRawWhite = std::max( 0, std::min( receiptRawWhite, whiteMax ) );
-            if( receiptRawBlackX10 != -1 ) receiptRawBlackX10 = std::max( 0, std::min( receiptRawBlackX10, whiteMax * 10 ) );
+            if( explicitWhite ) receiptRawWhite = std::max( 0, std::min( receiptRawWhite, whiteMax ) );
+            if( explicitBlack ) receiptRawBlackX10 = std::max( 0, std::min( receiptRawBlackX10, whiteMax * 10 ) );
         }
     }
     if( receiptRawWhite != -1 )
     {
         int wl = receiptRawWhite;
-        /* Clamp: white must be above black.
-         * r6 (pass 6 A5, 877fb79e): the SAME clamp as the GUI's white handler (white >= black + 1, none with Raw Fix
-         * off), so the literal header pair 2048/2049 reaches the runtime unchanged in both (it was raised to 2050). */
-        const double bl = (receiptRawBlackX10 != -1) ? receiptRawBlackX10 / 10.0
-                                                     : getMlvBlackLevel( mlvObject );
-        if( !rawFixOff && wl <= bl + 1 ) wl = (int)( bl + 1 );
-        /* r6 pass 7 (b6d19a48 A2): the GUI's white slider then caps the raised white at its maximum (setValue clamps),
-         * and the black handler lowers black below it: 1023.0 / 1023 on a 10-bit clip ends as 1022 / 1023 in both. */
-        if( whiteMax > 0 && wl > whiteMax ) wl = whiteMax;
+        if( explicitWhite )
+        {
+            const double bl = (receiptRawBlackX10 != -1) ? receiptRawBlackX10 / 10.0
+                                                         : getMlvBlackLevel( mlvObject );
+            if( wl <= bl + 1 ) wl = (int)( bl + 1 );
+            if( whiteMax > 0 && wl > whiteMax ) wl = whiteMax;
+        }
 
         setMlvWhiteLevel( mlvObject, wl );
         processingSetWhiteLevel( processingObject, wl, bppNative );
@@ -347,10 +347,18 @@ void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
     if( receiptRawBlackX10 != -1 )
     {
         double rawBlack = receiptRawBlackX10 / 10.0;
-        /* Clamp: black must be below white.
-         * r6 (pass 6 A5): the GUI black handler's clamp (black <= white - 1, none with Raw Fix off) */
-        if( !rawFixOff && rawBlack >= getMlvWhiteLevel( mlvObject ) - 1 )
-            rawBlack = getMlvWhiteLevel( mlvObject ) - 1;
+        if( explicitBlack )
+        {
+            // Keep explicit black strictly below both native white and processingSetWhiteLevel's 0.993 scaled white
+            // so processing->white_level > processing->black_level always holds (no inverted negative LUT stretch).
+            const int currentWhite = getMlvWhiteLevel( mlvObject );
+            const double maxSafeBlack = std::max(
+                0.0,
+                std::min( static_cast<double>( currentWhite - 1 ),
+                          std::floor( currentWhite * 0.993 ) - 1.0 ) );
+            if( rawBlack > maxSafeBlack )
+                rawBlack = maxSafeBlack;
+        }
 
         setMlvBlackLevel( mlvObject, rawBlack );
         processingSetBlackLevel( processingObject, rawBlack, bppNative );
