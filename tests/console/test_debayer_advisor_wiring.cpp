@@ -155,6 +155,8 @@ TEST(DebayerAdvisorWiring, TheRenderedExportRunsTheAdvisorOnceBeforeTheGradeAndT
     ASSERT_FALSE(advisorIsWired(early));
     QString noCommit = body;
     noCommit.replace(QStringLiteral("if( framesWritten == 1 && adviceOut ) *adviceOut = verdict;"), QString());
+    ASSERT_FALSE(noCommit == body);
+    ASSERT_FALSE(advisorIsWired(noCommit));
     // r15 (sol r14 B2) mutations: dropping mlvObject from the opened-clip not-reached or outer error catch loses CURV.
     QString noOpenCurv = body;
     noOpenCurv.replace(QStringLiteral("debayerAdvisorNotReachedVerdict(\n            receipt->debayer(), BatchContext::debayerAdvisorApply(), mlvObject )"),

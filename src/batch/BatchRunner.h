@@ -120,8 +120,8 @@ private:
      *
      * Returns a process exit code from the CLAUDE.md table: 0 success, 2 usage/plan
      * refusal, 3 input unreadable, 4 export failure.
-     * DEBAYER-ADVISOR-1: adviceOut (optional) receives the clip's debayer advice; it is left untouched when the export
-     * stops before the advice runs. */
+     * DEBAYER-ADVISOR-1: adviceOut (optional) receives the clip's debayer advice (seeded with status=not-reached
+     * once the clip opens so early exits preserve CURV facts; left untouched if the clip fails to open). */
 
     static int exportRenderedVideoFile(
         const QString &mlvPath,

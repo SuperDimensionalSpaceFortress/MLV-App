@@ -270,7 +270,7 @@ FrameStats analyzeBayerFrame( const uint16_t *bayer, int w, int h, int black, in
         if( b.activity > 0.0 && b.activity >= edgeThreshold ) ++edges;
 
     out.valid = true;
-    out.noise = sigma / static_cast<double>( white - black );
+    out.noise = sigma / ( static_cast<double>( white ) - static_cast<double>( black ) );
     out.edgeDensity = static_cast<double>( edges ) / static_cast<double>( blocks.size() );
     return out;
 }
