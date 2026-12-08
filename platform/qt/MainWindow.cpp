@@ -2501,6 +2501,7 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     ui->comboBoxLookAssistFlavor->setItemData( 3, tr( "Kodak Vision3 50D-style look: crisp contrast with open shadows, clean bright highlights and the richest colour of all the flavors. It suits sunny daylight exteriors, landscapes and travel footage. Compared with Classic it is punchier and noticeably more saturated." ), Qt::ToolTipRole );
     ui->comboBoxLookAssistFlavor->setItemData( 4, lookAssistFlavorName( LookAssistFlavor::Alexa ) );
     ui->comboBoxLookAssistFlavor->setItemData( 4, tr( "ARRI Alexa-style look (LogC to Rec.709): gentle contrast, a long soft highlight roll-off and lower saturation, with slightly warm skin and greens leaning toward yellow. It suits interviews, people and scenes with bright skies or windows. Compared with Classic it is softer and more natural, with smoother highlights." ), Qt::ToolTipRole );
+    updateLookAssistFlavorSummary();
 
     /* Wire the "Abort batch export" button in BatchPrompts QMessageBox */
     BatchPrompts::setAbortBatchCallback([this]{ exportAbort(); });
@@ -15257,6 +15258,7 @@ void MainWindow::readSettings()
         QSignalBlocker flavorBlocker( ui->comboBoxLookAssistFlavor );
         ui->comboBoxLookAssistFlavor->setCurrentIndex( storedFlavorIndex >= 0 ? storedFlavorIndex : 0 );
     }
+    updateLookAssistFlavorSummary();
     m_lastExportPath = set.value( "lastExportPath", QDir::homePath() ).toString();
     m_lastMlvOpenFileName = set.value( "lastMlvFileName", QDir::homePath() ).toString();
     m_lastSessionFileName = set.value( "lastSessionFileName", QDir::homePath() ).toString();
@@ -18935,6 +18937,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
             }
         }
         updateLookLabel();   // both signals were blocked above
+        updateLookAssistFlavorSummary();
         logInteractionEvent(
             QStringLiteral("look_assist.setSliders.begin"),
             QStringLiteral("enabled=%1 file_loaded=%2 baseline_valid=%3 receipt_exp=%4 receipt_contrast=%5 receipt_pivot=%6 receipt_temp=%7 receipt_tint=%8 raw_black=%9 raw_white=%10 frame=%11")
@@ -36434,6 +36437,14 @@ LookAssistFlavor MainWindow::currentLookAssistFlavor()
     return selection.flavor;
 }
 
+void MainWindow::updateLookAssistFlavorSummary( void )
+{
+    if( !ui->comboBoxLookAssistFlavor || !ui->labelLookAssistFlavorSummary ) return;
+    const QString flavorId = ui->comboBoxLookAssistFlavor->currentData().toString();
+    ui->labelLookAssistFlavorSummary->setText(
+        lookassist_ui::summarySubtitleForFlavorId( flavorId ) );
+}
+
 // LOOK-FULLSCREEN-PARITY-1. Owner, 2026-10-15: "Full screen dont bypass the look. I just want text in the bottom
 // right showing current look when in full screen and somewhere on GUI when windowed". The label reads the state the
 // grade reads -- the receipt's Look Assist switch, the checkbox, and the flavor in force -- and never changes either.
@@ -36853,6 +36864,7 @@ void MainWindow::labelFollowsActiveSliders( ReceiptSettings *receipt )
 void MainWindow::on_comboBoxLookAssistFlavor_currentIndexChanged( int )
 {
     updateLookLabel();
+    updateLookAssistFlavorSummary();
     // r5 (Dot 29eac4d5 A1): while the loaded clip is not the active row's, the selector writes nothing into it.
     if( !m_fileLoaded || !ACTIVE_RECEIPT || !receiptOwnedByLoadedClip( "look-assist-flavor" ) ) return;
     ACTIVE_RECEIPT->setLookAssistFlavor( lookAssistFlavorName( currentLookAssistFlavor() ) );

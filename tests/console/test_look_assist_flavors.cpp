@@ -1178,8 +1178,9 @@ TEST(LookAssistFlavors, TheFilmGradeIsLaidAndPutBackAtEverySite)
     ASSERT_TRUE( applier.contains( QStringLiteral(".replace( QLatin1Char('\\n'), filmGradeLogTail + QLatin1Char('\\n') )") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(\" grade=\") + filmGrade : QString();") ) );
 
-    // The selector: item 2 is "Film grade" (not "Film": the Profile preset is a different thing) with its tooltip.
-    ASSERT_TRUE( ui.contains( QStringLiteral("<string>Film grade</string>") ) );
+    // The selector: item 2 carries the self-describing "Film" display label (preserving the "film"
+    // Qt::UserRole id) with its unchanged tooltip.
+    ASSERT_TRUE( ui.contains( QStringLiteral("<string>Film \u2014 Matte Teal / Warm</string>") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("setItemData( 2, lookAssistFlavorName( LookAssistFlavor::Film ) );") ) );
     // Its tooltip is its LOOK-ASSIST-FLAVOR-TOOLTIPS-1 blurb (the same text as help.htm).
     ASSERT_TRUE( window.contains( QStringLiteral("setItemData( 2, tr( \"A matte colour grade:") ) );
@@ -1801,11 +1802,11 @@ TEST(LookAssistFlavors, TheGuiSelectorOffersKodakVision3_50DAndArriAlexa)
     ASSERT_TRUE( comboEnd > comboAt );
     const QString combo = ui.mid( comboAt, comboEnd - comboAt );
     ASSERT_EQ( 5, static_cast<int>( combo.count( QStringLiteral("<item>") ) ) );
-    const int classicAt = combo.indexOf( QStringLiteral("<string>Classic</string>") );
-    const int cinematicAt = combo.indexOf( QStringLiteral("<string>Cinematic</string>") );
-    const int filmAt = combo.indexOf( QStringLiteral("<string>Film grade</string>") );
-    const int visionAt = combo.indexOf( QStringLiteral("<string>Kodak Vision3 50D</string>") );
-    const int alexaAt = combo.indexOf( QStringLiteral("<string>ARRI Alexa</string>") );
+    const int classicAt = combo.indexOf( QStringLiteral("<string>Classic \u2014 Balanced Neutral</string>") );
+    const int cinematicAt = combo.indexOf( QStringLiteral("<string>Cinematic \u2014 Punchy Contrast</string>") );
+    const int filmAt = combo.indexOf( QStringLiteral("<string>Film \u2014 Matte Teal / Warm</string>") );
+    const int visionAt = combo.indexOf( QStringLiteral("<string>Vision3 50D \u2014 Vivid Daylight</string>") );
+    const int alexaAt = combo.indexOf( QStringLiteral("<string>ARRI Alexa \u2014 Soft Highlights</string>") );
     ASSERT_TRUE( classicAt >= 0 && cinematicAt > classicAt && filmAt > cinematicAt && visionAt > filmAt && alexaAt > visionAt );
     // The combo's tooltip names all five.
     const int tipAt = combo.indexOf( QStringLiteral("<property name=\"toolTip\">") );

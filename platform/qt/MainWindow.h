@@ -58,6 +58,7 @@
 #include "GuiPresentGapIdle.h"
 #include "GuiHopWaitSplit.h"
 #include "ReconWorkerSplit.h"
+#include "LookAssistFlavorUiLabels.h"
 #include "../../src/mlv_include.h"
 #include "InfoDialog.h"
 #include "StatusDialog.h"
@@ -2558,6 +2559,7 @@ private:
                                    int analysisFrame = -1 );
     void syncLookAssistDerivedUiToReceipt( ReceiptSettings *receipt );
     lookassist::LookAssistFlavor currentLookAssistFlavor();
+    void updateLookAssistFlavorSummary( void );
     // LOOK-FULLSCREEN-PARITY-1: re-derives the look label from the state the grade uses (Look Assist
     // on, the flavor in force) and pushes it to the status bar and, in fullscreen, to the preview
     // surface's corner. Does nothing when neither the text nor where it shows changed.
