@@ -10,6 +10,7 @@
 #include "ui_MainWindow.h"
 #include "BadFrameTickStrip.h"
 #include "CrashForensics.h"
+#include "PlaybackBackend.h"
 #include "ExportDimensions.h"
 #include "ExportProcess.h"
 #include "../../src/batch/LookAssistAnalysis.h"
@@ -14037,6 +14038,13 @@ void MainWindow::playbackHandling(int timeDiff)
     }
 }
 
+// PLAYBACK-BACKEND-SETTING-UI-1: the backend the session runs now, for the info label, its relabel key and the menu. A CUDA
+// suppression reads as lost only when the breaker recorded a loss in this process (pass-2 A2); otherwise it is a safe start.
+static QString playbackBackendSessionLabel()
+{
+    return playback_backend::sessionLabel( playback_backend::sessionDecision(), llrpGpuCudaSuppressed() != 0, GpuDeviceLossBreaker::sessionLost() );
+}
+
 void MainWindow::showPerformanceProfilingDialog( void )
 {
     QDialog dialog( this );
@@ -14209,9 +14217,13 @@ void MainWindow::showPerformanceProfilingDialog( void )
     CrashForensics::applyPerformanceFieldLogEnvironment( enabled );
     const bool cudaEnabled = cudaPlaybackPreset->isChecked();
     CrashForensics::setCudaPlaybackProfilingSettingsEnabled( cudaEnabled );
-    CrashForensics::applyCudaPlaybackProfilingEnvironment( cudaEnabled );
-    // GPU-DEVICE-LOSS-SELF-HEAL-1: turning the preset on is the user's "try the GPU again".
+    // GPU-DEVICE-LOSS-SELF-HEAL-1: turning the preset on is the user's "try the GPU again". PLAYBACK-BACKEND-SETTING-UI-1 r10
+    // (adversary A5 on 71e67f52): before the preset change, so its observation sees CUDA as it is after the safe start is
+    // cleared (the other order stored "GPU safe start" in a label the cleared flag then contradicted).
     if( cudaEnabled ) GpuDeviceLossBreaker::userReenableGpu();
+    // PLAYBACK-BACKEND-SETTING-UI-1 (adversary A1): the preset's environment, then the backend rows this start's Playback
+    // Backend setting applied are put back (they share the preset's *_GUI_MANAGED markers).
+    playback_backend::profilingPresetChanged( cudaEnabled );
     const bool dngAsyncEnabled = dngAsyncPreset->isChecked();
     const int queueDepth = dngQueueDepth->value();
     const int threadCount = dngThreadCount->value();
@@ -14368,6 +14380,66 @@ void MainWindow::initGui( void )
              &MainWindow::showPerformanceProfilingDialog );
     ui->menuPlayback->addSeparator();
     ui->menuPlayback->addAction( performanceProfilingAction );
+    // PLAYBACK-BACKEND-SETTING-UI-1 (owner, 2026-12-01: "CUDA vs CPU playback needs to be a setting in the UI and enabled if a
+    // CUDA card is detected"): Auto / CUDA / CPU, built from the policy's row table (the only list of backends). The choice is
+    // decided at app start (main.cpp, playback_backend::applyAtStartup), so a change here is persisted and takes effect at
+    // the next start: no environment, route or surface changes mid-session.
+    {
+        QMenu *backendMenu = new QMenu( tr( "Playback Backend" ), ui->menuPlayback );
+        backendMenu->setObjectName( QStringLiteral( "menuPlaybackBackend" ) );
+        QActionGroup *backendGroup = new QActionGroup( backendMenu );
+        backendGroup->setExclusive( true );
+        const playback_backend::Backend storedAtStart = playback_backend::readSetting( nullptr );
+        for( int i = 0; i < playback_backend::kRowCount; ++i )
+        {
+            QAction *action = backendMenu->addAction( tr( playback_backend::kRows[i].menuText ) );
+            action->setCheckable( true );
+            action->setData( i );
+            action->setChecked( playback_backend::kRows[i].id == storedAtStart );
+            backendGroup->addAction( action );
+        }
+        backendMenu->addSeparator();
+        QAction *activeNow = backendMenu->addAction( QString() );
+        activeNow->setEnabled( false );
+        // The texts and the enabled state, from this start's probe and the CURRENT stored choice; "Active now" re-reads the
+        // session label, so a device loss during the session shows as soon as the menu opens.
+        const auto refreshBackendMenu = [backendGroup, activeNow]()
+        {
+            const playback_backend::Backend stored = playback_backend::readSetting( nullptr );
+            const playback_backend::Decision &decision = playback_backend::sessionDecision();
+            const playback_backend::Probe &probe = playback_backend::sessionProbe();
+            for( QAction *action : backendGroup->actions() )
+            {
+                const int i = action->data().toInt();
+                if( i < 0 || i >= playback_backend::kRowCount ) continue;
+                const playback_backend::Row &row = playback_backend::kRows[i];
+                action->setText( playback_backend::menuText( row, stored, decision, probe ) );
+                action->setEnabled( playback_backend::rowEnabled( row, stored, probe ) );
+                action->setChecked( row.id == stored );
+            }
+            const QString label = playbackBackendSessionLabel();
+            activeNow->setText( tr( "Active now: %1" ).arg( label.isEmpty() ? tr( "automation run" ) : label ) );
+        };
+        refreshBackendMenu();
+        connect( backendMenu, &QMenu::aboutToShow, this, refreshBackendMenu );
+        connect( backendGroup, &QActionGroup::triggered, this, [this, refreshBackendMenu]( QAction *action )
+        {
+            const int i = action->data().toInt();
+            if( i < 0 || i >= playback_backend::kRowCount ) return;
+            if( !playback_backend::writeSetting( playback_backend::kRows[i].id ) )
+            {
+                // pass-2 A4: the store refused the write; the menu shows the stored choice again and says so
+                refreshBackendMenu();
+                statusBar()->showMessage( tr( "Playback backend could not be saved; the next start keeps %1" )
+                                              .arg( QString::fromLatin1( playback_backend::token( playback_backend::readSetting( nullptr ) ) ) ), 8000 );
+                return;
+            }
+            refreshBackendMenu();
+            statusBar()->showMessage( tr( "Playback backend set to %1; takes effect at next start" ).arg( action->text() ), 5000 );
+        } );
+        ui->menuPlayback->addMenu( backendMenu );
+    }
+    // PLAYBACK-BACKEND-SETTING-UI-1: end of the Playback Backend menu
     setupPlaybackConformMenu();
     // LOOK-LABEL-PLAYBACK-INFO-1: which info lines the fullscreen corner shows, right after "Show Look Label in
     // Fullscreen" (that switch still hides everything in fullscreen). Each persists at once and relabels.
@@ -26141,6 +26213,7 @@ void MainWindow::refreshPlaybackInfoOnInputChange( GpuPlaybackPipelineStatus sta
     inputs.debayer = playbackInfoDebayerName();   // INFO-2 r1 (pass 21 A1): the shown name, so a debayer change relabels
     inputs.dualIsoOn = playbackInfoDualIsoOn();   // INFO-2 r2 (pass 1 A5): the displayed image's Dual-ISO state, so the replacement frame relabels
     inputs.playbackRate = m_pMlvObject ? getPlaybackFramerate() : 0.0;   // INFO-2 r2 (pass 1 A8): the conform rate the fps field shows
+    inputs.backend = playbackBackendSessionLabel();   // PLAYBACK-BACKEND-SETTING-UI-1 (pass-2 A3): a CUDA loss relabels a CPU frame too
     // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r2 (adversary ca3839a6 A1): the run playbackInfoFacts reads, so count growth reaches the
     // overlay from the next presented frame (dirty while playing, then the one 250 ms gate) though the fps gate never fires.
     inputs.dropCountArmed = m_dropFrameRun.armed;
@@ -33834,14 +33907,15 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                .arg( m_gpuReducedReconSessionScale )
                .arg( m_gpuReducedReconSessionReason )
                .arg( m_playbackSmokeGpuDualIsoReconFallbackReasonLast )
-               .arg( static_cast<qulonglong>( llrpGpuPlaybackReconClipDimsChangeRefusals() ) )
-               .arg( llrpGpuPlaybackReconRetainedOutstandingCount() );
+               // r11 (Grok G4): every Stop reaches these, CPU sessions too; "unknown" while wedged, never a wait on a stuck probe
+               .arg( playback_backend::reconClipDimsBusyRefusalsText() )
+               .arg( playback_backend::reconRetainedOutstandingText() );
 
     /* HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 r7: the deferred-release
      * lever's engagement, this session's deltas. outstanding_at_stop is read first
      * (it runs any queued release), so drained includes what it ran. */
     {
-        const int outstandingAtStop = llrpGpuPlaybackReconRetainedOutstandingCount();
+        const QString outstandingAtStop = playback_backend::reconRetainedOutstandingText();   // r11 (Grok G4)
         llrpGpuReconReleaseStats_t releaseStats;
         llrpGpuPlaybackReconReleaseStats( &releaseStats, 0 );
         qInfo().noquote()
@@ -35647,6 +35721,8 @@ playback_info_label::Facts MainWindow::playbackInfoFacts( void )
     playback_info_label::Facts facts;
     if( !m_fileLoaded || !m_pMlvObject ) return facts;   // no clip: callers show no info
     facts.gpuDisplay = gpuPreviewSurfaceActive();
+    // PLAYBACK-BACKEND-SETTING-UI-1: the backend decided at this start ("" when none was: smoke, profile), CPU once CUDA was lost.
+    facts.backend = playbackBackendSessionLabel();
     if( m_lastPresentedRequestContextValid )
     {
         GpuPlaybackPipelineStatus status = GpuPlaybackPipelineStatus::Cpu;

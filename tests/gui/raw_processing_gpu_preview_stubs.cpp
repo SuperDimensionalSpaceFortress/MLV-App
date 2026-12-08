@@ -152,6 +152,13 @@ extern "C" int llrpGpuCudaSuppressed(void)
     return 0;
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r11: GpuDebayer.cpp's CUDA AMaZE creates also refuse in a wedged session (a startup CUDA
+ * probe that timed out, llrawproc.c); the GUI harness runs no probe, so no session is ever wedged. */
+extern "C" int llrpGpuPlaybackReconWedged(void)
+{
+    return 0;
+}
+
 /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-WARM-OUTPUT-REUSE-1: GpuDisplayWindow.cpp's warm-output reuse gate reads the GPU
  * recon set_clip / set_luts counters (llrawproc.c); the GUI harness links no engine, so no recon was ever configured. */
 extern "C" uint64_t llrpGpuPlaybackReconSetClipCount(void)

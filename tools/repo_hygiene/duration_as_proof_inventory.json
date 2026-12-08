@@ -2264,6 +2264,16 @@
       ]
     },
     {
+      "path": "platform/qt/GpuDeviceLossBreaker.cpp",
+      "anchor": "g_sessionLossUtcMs . store ( fault . utcMs > 0.0 && fault . utcMs < 9.0 e15 ? static_cast < long long > ( fault . utcMs ) : 0LL ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r20 (adversary a3ad0e1d:A8): fault.utcMs is the fault's epoch wall-clock timestamp from GpuFieldTelemetry, not a duration. The compare filters a missing (0), NaN or out-of-range value to the 0 sentinel before the cast, so handleSessionLoss falls back to its own now. A data-validity filter on a timestamp, never a proof that a stage ran.",
+      "lines": [
+        273
+      ]
+    },
+    {
       "path": "platform/qt/GpuFieldTelemetry.cpp",
       "anchor": "const int ok = waitMs < 0 ? llrpGpuPlaybackReconGetBackendInfo ( & info )",
       "class": "value_fallback_select",
@@ -2432,6 +2442,51 @@
       "lines": [
         35,
         48
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackBackend.cpp",
+      "anchor": "g_probeWaitMsForTesting . store ( waitMs > 0 ? waitMs : 0 ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r10/r11 test seam setProbeWaitMsForTesting: clamps a test-supplied probe wait budget (a config value, no clock read) so a negative budget means the default wait. Selects how long the bounded startup probe waits; never proof that any stage ran.",
+      "lines": [
+        287
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_playback_backend_apply.cpp",
+      "anchor": "ASSERT_EQ ( 0 , llrpGpuPlaybackReconPreloadBackend ( & ms ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r11 wedge test: the 0 is the preload's return (no backend for the wedged session), not a duration; ms is only the load-time out-param and is never compared. The scanner matches because the out-param is named ms. Proves a backend was NOT loaded, paired with g_stuckCalls == 1 (nothing probed again). r13 (adversary pass 22 A1): the second site is the same shape in APresetTurnedOnAfterAMenuReadTimedOutWedgesTheCudaRoute, the preload refused for a session wedged by the preset's CUDA request, paired with g_menuCheckCalls == 1.",
+      "lines": [
+        585,
+        650
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_playback_backend_apply.cpp",
+      "anchor": "ASSERT_EQ ( 0 , llrpGpuPlaybackReconProbeBackend ( \"cuda\" , & ms ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r10 default-vs-explicit DLL cache test: the 0 is the probe's availability return (the default DLL is absent beside the test binary), not a duration; ms is only the load-time out-param and is never compared. The positive proof is the ASSERT_EQ(1, ...) of the explicit choice beside it.",
+      "lines": [
+        1388,
+        1392
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_playback_backend_dll_search.cpp",
+      "anchor": "ASSERT_EQ ( 0 , llrpGpuPlaybackReconProbeBackend ( \"cuda\" , & ms ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r10 DLL search-order tests: the 0 is the probe's availability return (no DLL loaded from cwd, PATH or a symbol-less module), not a duration; ms is only the load-time out-param and is never compared. The proof that nothing loaded is the LoadWatch assertion beside each call.",
+      "lines": [
+        211,
+        241,
+        281,
+        299
       ]
     },
     {
