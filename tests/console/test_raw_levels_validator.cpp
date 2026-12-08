@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <new>
 #include <random>
@@ -2771,4 +2772,67 @@ TEST(RawLevelsValidator, R17bA5_AReusableStampNeverBindsAPayloadChangedAfterMeas
     ASSERT_TRUE( second.action != QStringLiteral( "reuse" ) );
     ASSERT_TRUE( h7000.calls > 0 );
     ASSERT_TRUE( second.appliedWhite >= 6990 && second.appliedWhite <= 7000 );
+}
+
+// ---- r18: Codex K6 blocker 2 (signed integer overflow on out-of-range receipt values) -------------------------------
+
+// r18 K2: pre-v4 <rawBlack>INT_MAX</rawBlack> / INT_MIN must widen to int64_t and clamp safely before * 10, and v4
+// pasted/validate headerWhite=INT_MAX on 10-/12-bit LJ92 clips must widen before * levelScale so it enters the
+// ambiguous_restricted_or_fractional_iso abstention instead of wrapping negative.
+TEST(RawLevelsValidator, R18K2_OutOfRangeReceiptLevelsNeverOverflowSignedInt)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const int kIntMax = std::numeric_limits<int>::max();
+    const int kIntMin = std::numeric_limits<int>::min();
+
+    // 1) Pre-v4 ReceiptLoader <rawBlack> scaling with INT_MAX / INT_MIN
+    auto loadV3Black = [&]( const QString &name, int black ) -> int
+    {
+        const QString p = dir.filePath( name );
+        QFile f( p );
+        if( !f.open( QIODevice::WriteOnly ) ) return 0;
+        f.write( QByteArrayLiteral( "<receipt version=\"3\">\n  <rawBlack>" )
+                 + QByteArray::number( black )
+                 + QByteArrayLiteral( "</rawBlack>\n  <rawWhite>6000</rawWhite>\n</receipt>\n" ) );
+        f.close();
+        ReceiptSettings r;
+        QString err;
+        if( !ReceiptLoader::loadFromFile( p, &r, &err ) ) return 0;
+        return r.rawBlack();
+    };
+    const int loadedMax = loadV3Black( QStringLiteral( "v3_max.marxml" ), kIntMax );
+    const int loadedMin = loadV3Black( QStringLiteral( "v3_min.marxml" ), kIntMin );
+    std::printf( "[R18K2] v3 rawBlack max=%d min=%d\n", loadedMax, loadedMin );
+    ASSERT_EQ( kIntMax, loadedMax );
+    ASSERT_EQ( kIntMin, loadedMin );
+
+    // 2) RawLevelsValidator::validate on 12-bit LJ92 clip with headerWhite = INT_MAX (s = 4; INT_MAX * 4 > 15000)
+    // and headerBlack = INT_MIN
+    Harness h12;
+    h12.scene = fieldScene();
+    h12.scene.bpp = 12;
+    h12.scene.black = 512;
+    h12.scene.signalMax = 600;
+    h12.scene.clipValue = 2000; // p - c = 2000 - 512 = 1488 > 4200 / 4 = 1050
+    h12.scene.clipFrames.clear();
+    rawlevels::Input in12 = input( kIntMin, kIntMax, true, 5, 12 );
+    const rawlevels::Verdict v12 = rawlevels::validate( in12, h12.reader(), fakeClock() );
+    std::printf( "[R18K2] 12-bit lj92 INT_MAX white decision=%d reason=%s\n",
+                 static_cast<int>( v12.white ), v12.whiteReason.toLatin1().constData() );
+    ASSERT_TRUE( v12.white == Decision::Abstain );
+    ASSERT_TRUE( v12.whiteReason == QStringLiteral( "ambiguous_restricted_or_fractional_iso" ) );
+
+    // 3) Resolver pasted receipt with rawWhite = INT_MAX and rawBlack = INT_MIN on 12-bit LJ92 clip
+    Clip clip12( 512, 4095 );
+    clip12.video.RAWI.raw_info.bits_per_pixel = 12;
+    ReceiptSettings pasted;
+    pasted.setRawLevelsSource( rawlevels::SourcePasted );
+    pasted.setRawBlack( kIntMin );
+    pasted.setRawWhite( kIntMax );
+    const rawlevels::Resolution res = resolve( &pasted, clip12, h12 );
+    std::printf( "[R18K2] pasted INT_MIN/INT_MAX action=%s verdict=%s\n",
+                 res.action.toLatin1().constData(), pasted.rawLevelsVerdict().toLatin1().constData() );
+    ASSERT_TRUE( pasted.rawLevelsVerdict().contains( QStringLiteral( "w=abstain:ambiguous_restricted_or_fractional_iso" ) ) );
+    ASSERT_TRUE( rawlevels::pairIsWritable( kIntMin, kIntMax, 512, 4095, 12 ) );
 }

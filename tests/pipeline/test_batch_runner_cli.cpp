@@ -2140,3 +2140,61 @@ TEST(BatchRunnerCli, R17bA3_ClipNamedLikeALockFileNeverCollidesWithAnotherClip)
     ASSERT_EQ(0, firstExit);
     ASSERT_EQ(0, secondExit);
 }
+
+/* ---- r18: Codex K6 blocker 1 (--resume must verify DNG levels against the expected pair) ---------------------------- */
+
+/* r18 K1: self-consistency across credited frames lets a single wrong DNG (1-frame --resume) or a uniformly wrong
+ * prefix (partial --resume) pass under a matching .rawlevels record. Verify against the expected (black, white) pair. */
+TEST(BatchRunnerCli, R18K1_SingleFrameAndUniformlyWrongPrefixRejectedOnResume)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString r6000 = QDir(dir.path()).filePath(QStringLiteral("r6000.marxml"));
+    const QString r5000 = QDir(dir.path()).filePath(QStringLiteral("r5000.marxml"));
+    ASSERT_TRUE(writeLevelsReceipt(r6000, 6000));
+    ASSERT_TRUE(writeLevelsReceipt(r5000, 5000));
+
+    /* Case 1: 1-frame --resume where frame 0 on disk was overwritten with a 5000 DNG under a 6000 record. */
+    const QString out1 = QDir(dir.path()).filePath(QStringLiteral("out1"));
+    const QString other1 = QDir(dir.path()).filePath(QStringLiteral("other1"));
+    const QString folder1 = QDir(out1).filePath(QStringLiteral("levels"));
+    const QString otherFolder1 = QDir(other1).filePath(QStringLiteral("levels"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out1, r6000, QDir(dir.path()).filePath(QStringLiteral("out1_first.log")), true, 1));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, other1, r5000, QDir(dir.path()).filePath(QStringLiteral("other1_first.log")), false, 1));
+    const QString frame0Name = QDir(folder1).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name).first();
+    const long long expectedWhite = dngWhiteLevel(QDir(folder1).filePath(frame0Name));
+    const long long wrongWhite = dngWhiteLevel(QDir(otherFolder1).filePath(frame0Name));
+    ASSERT_TRUE(expectedWhite > 0 && wrongWhite > 0 && expectedWhite != wrongWhite);
+    ASSERT_TRUE(QFile::remove(QDir(folder1).filePath(frame0Name)));
+    ASSERT_TRUE(QFile::copy(QDir(otherFolder1).filePath(frame0Name), QDir(folder1).filePath(frame0Name)));
+
+    const QString resume1Log = QDir(dir.path()).filePath(QStringLiteral("resume1.log"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out1, r6000, resume1Log, true, 1));
+    const QString text1 = readText(resume1Log);
+    std::printf("[R18K1] 1-frame resume already_complete=%d white=%lld (expect=%lld)\n",
+                text1.contains(QStringLiteral(" already_complete ")) ? 1 : 0,
+                dngWhiteLevel(QDir(folder1).filePath(frame0Name)), expectedWhite);
+    ASSERT_TRUE(!text1.contains(QStringLiteral(" already_complete ")));
+    ASSERT_EQ(expectedWhite, dngWhiteLevel(QDir(folder1).filePath(frame0Name)));
+
+    /* Case 2: partial --resume where frame 0 is uniformly wrong (5000) and frame 1 is missing under a 6000 record. */
+    const QString out2 = QDir(dir.path()).filePath(QStringLiteral("out2"));
+    const QString folder2 = QDir(out2).filePath(QStringLiteral("levels"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out2, r6000, QDir(dir.path()).filePath(QStringLiteral("out2_first.log")), true, 3));
+    const QStringList names2 = QDir(folder2).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(2, names2.size());
+    ASSERT_TRUE(QFile::remove(QDir(folder2).filePath(names2.at(0))));
+    ASSERT_TRUE(QFile::remove(QDir(folder2).filePath(names2.at(1))));
+    ASSERT_TRUE(QFile::copy(QDir(otherFolder1).filePath(frame0Name), QDir(folder2).filePath(names2.at(0))));
+
+    const QString resume2Log = QDir(dir.path()).filePath(QStringLiteral("resume2.log"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out2, r6000, resume2Log, true, 3));
+    const QString text2 = readText(resume2Log);
+    std::printf("[R18K1] partial resume advancing=%d\n", text2.contains(QStringLiteral(" advancing ")) ? 1 : 0);
+    ASSERT_TRUE(!text2.contains(QStringLiteral(" advancing ")));
+    long long actualWhite2 = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder2, "R18K1 partial", &actualWhite2));
+    ASSERT_EQ(expectedWhite, actualWhite2);
+}
