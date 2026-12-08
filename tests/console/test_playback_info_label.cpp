@@ -4276,9 +4276,22 @@ TEST(PlaybackInfoLabel, DfCountWindowedTwinUpdatesWithZeroLogSpam)
     ASSERT_TRUE(update.contains(QStringLiteral("m_playbackInfoLogKey = twinLogKey;")));
     ASSERT_TRUE(update.contains(QStringLiteral("if( m_pPlaybackInfoStatus && m_pPlaybackInfoStatus->text() != twin ) m_pPlaybackInfoStatus->setText( twin );")));
     const int logGuardAt = update.indexOf(QStringLiteral("if( nonFpsChange )"));
-    const int logEventAt = update.indexOf(QStringLiteral("QStringLiteral(\"playback_info_label.update\")"));
     ASSERT_TRUE(logGuardAt >= 0);
-    ASSERT_TRUE(logEventAt > logGuardAt);
+    const int blockOpenAt = update.indexOf(QLatin1Char('{'), logGuardAt);
+    ASSERT_TRUE(blockOpenAt > logGuardAt);
+    int braceDepth = 0;
+    int blockCloseAt = -1;
+    for (int i = blockOpenAt; i < update.size(); ++i)
+    {
+        if (update.at(i) == QLatin1Char('{')) ++braceDepth;
+        else if (update.at(i) == QLatin1Char('}') && --braceDepth == 0) { blockCloseAt = i; break; }
+    }
+    ASSERT_TRUE(blockCloseAt > blockOpenAt);
+    const QString logGuardBlock = update.mid(blockOpenAt, blockCloseAt - blockOpenAt + 1);
+    ASSERT_TRUE(logGuardBlock.contains(QStringLiteral("logInteractionEvent(")));
+    ASSERT_TRUE(logGuardBlock.contains(QStringLiteral("QStringLiteral(\"playback_info_label.update\")")));
+    ASSERT_FALSE(update.mid(0, logGuardAt).contains(QStringLiteral("QStringLiteral(\"playback_info_label.update\")")));
+    ASSERT_FALSE(update.mid(blockCloseAt + 1).contains(QStringLiteral("QStringLiteral(\"playback_info_label.update\")")));
 
     // Windowed status-bar label must not cap width with setMaximumWidth.
     const int statusInitAt = source.indexOf(QStringLiteral("m_pPlaybackInfoStatus = new QLabel( statusBar() );"));
