@@ -3016,6 +3016,31 @@ TEST(RawLevelsValidator, GuiWiring_XmlActionsBadgeAndExportRecordHygiene)
     ASSERT_TRUE( startCdngFn.contains( QStringLiteral( "clipFolderLockPath(" ) ) );
     ASSERT_TRUE( startCdngFn.contains( QStringLiteral( ".rawlevels" ) ) );
     ASSERT_TRUE( sfeCpp.contains( QStringLiteral( ".rawlevels" ) ) );
+    ASSERT_TRUE( readXmlFn.contains( QStringLiteral( "ReceiptLoader::rescanSteppedPastRawLevels(" ) ) );
+
+    // K6 #1 & #2: export locks canonicalize the folder, release before modal warnings / exportReady(), and abort fail-closed.
+    const int warnIdx = startCdngFn.indexOf( QStringLiteral( "Could not clear stale RAW levels record" ) );
+    const int resetBeforeWarn = startCdngFn.lastIndexOf( QStringLiteral( "folderLock.reset();" ), warnIdx );
+    const int exportEnd = startCdngFn.indexOf( QStringLiteral( "llrpSetChromaSmoothMode(" ) );
+    const int resetBeforeReady = startCdngFn.indexOf( QStringLiteral( "folderLock.reset();" ), exportEnd );
+    const int emitReady = startCdngFn.indexOf( QStringLiteral( "emit exportReady();" ), exportEnd );
+    ASSERT_TRUE( startCdngFn.contains( QStringLiteral( "canonicalFilePath()" ) ) );
+    ASSERT_TRUE( resetBeforeWarn >= 0 && resetBeforeWarn < warnIdx );
+    ASSERT_TRUE( resetBeforeReady > exportEnd && resetBeforeReady < emitReady );
+
+    const QString exportDngFn = guiWiringFunctionBody( sfeCpp, QStringLiteral( "void SingleFrameExportDialog::exportDng()" ) );
+    const int lockCall = exportDngFn.indexOf( QStringLiteral( "clipFolderLockPathForFolder(" ) );
+    const int saveCall = exportDngFn.indexOf( QStringLiteral( "saveDngFrame(" ) );
+    ASSERT_TRUE( lockCall >= 0 && lockCall < saveCall );
+    ASSERT_TRUE( exportDngFn.contains( QStringLiteral( "tryLock( 0 )" ) ) );
+    ASSERT_TRUE( exportDngFn.contains( QStringLiteral( "Could not clear stale RAW levels record" ) ) );
+
+    // K6 #6: Import Receipt parses into a temporary ReceiptSettings and checks !Rxml.hasError() before mutating clipboard.
+    const QString importFn = guiWiringFunctionBody( mwCpp, QStringLiteral( "void MainWindow::on_actionImportReceipt_triggered()" ) );
+    const int tempParse = importFn.indexOf( QStringLiteral( "readXmlElementsFromFile( &Rxml, &importedReceipt" ) );
+    const int errorGate = importFn.indexOf( QStringLiteral( "if( Rxml.hasError() || !foundReceipt )" ) );
+    const int commitClip = importFn.indexOf( QStringLiteral( "*m_pReceiptClipboard = importedReceipt;" ) );
+    ASSERT_TRUE( tempParse >= 0 && errorGate > tempParse && commitClip > errorGate );
 
     // Runtime check of shared ReceiptLoader::readXmlRawLevelsElement (clamps pre-v4 black, rejects foreign namespace).
     {
@@ -3033,5 +3058,104 @@ TEST(RawLevelsValidator, GuiWiring_XmlActionsBadgeAndExportRecordHygiene)
         ASSERT_TRUE( xr.readNextStartElement() );
         ASSERT_FALSE( ReceiptLoader::readXmlRawLevelsElement( &xr, &r, 4 ) );
         ASSERT_EQ( -1, r.rawBlack() );
+    }
+}
+
+TEST(RawLevelsValidator, GuiK6_CompactXmlRescanFastOpenDeferPartialCacheAndMalformedImport)
+{
+    // K6 #3: compact XML without whitespace after an intervening sibling retains all direct-child RAW levels tags.
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE( dir.isValid() );
+        const QString path = dir.filePath( QStringLiteral( "compact.marxml" ) );
+        QFile f( path );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( "<receipt version=\"4\"><darkFrameEnabled>0</darkFrameEnabled>"
+                 "<rawBlack>20480</rawBlack><rawWhite>5532</rawWhite><rawLevelsSource>3</rawLevelsSource></receipt>" );
+        f.close();
+        ReceiptSettings r;
+        QString err;
+        ASSERT_TRUE( ReceiptLoader::loadFromFile( path, &r, &err ) );
+        ASSERT_EQ( 20480, r.rawBlack() );
+        ASSERT_EQ( 5532, r.rawWhite() );
+        ASSERT_EQ( rawlevels::SourceHeaderPinned, r.rawLevelsSource() );
+    }
+
+    // K6 #4: MLV_OPEN_PREVIEW (is_preview_open == 1) defers validation and keeps saved Auto levels & stamp intact.
+    {
+        Harness h;
+        h.scene = fieldScene();
+        Clip fullClip( 2174, 16200 );
+        ReceiptSettings r;
+        const rawlevels::Resolution fullRes = resolve( &r, fullClip, h );
+        ASSERT_TRUE( fullRes.measured );
+        ASSERT_EQ( rawlevels::SourceAuto, r.rawLevelsSource() );
+        const int savedBlack = r.rawBlack();
+        const int savedWhite = r.rawWhite();
+        const QString savedKey = r.rawLevelsClipKey();
+        const int savedVer = r.rawLevelsValidatorVersion();
+
+        Clip previewClip( 2174, 16200 );
+        previewClip.video.frames = 1;
+        previewClip.video.is_preview_open = 1;
+        h.calls = 0;
+        const rawlevels::Resolution previewRes = resolve( &r, previewClip, h );
+        ASSERT_TRUE( previewRes.action == QStringLiteral( "deferred_preview" ) );
+        ASSERT_FALSE( previewRes.measured );
+        ASSERT_EQ( 0, h.calls );
+        ASSERT_EQ( rawlevels::SourceAuto, r.rawLevelsSource() );
+        ASSERT_EQ( savedBlack, r.rawBlack() );
+        ASSERT_EQ( savedWhite, r.rawWhite() );
+        ASSERT_EQ( savedVer, r.rawLevelsValidatorVersion() );
+        ASSERT_TRUE( r.rawLevelsClipKey() == savedKey );
+
+        // Later opening the full clip still reuses the intact stamp cleanly.
+        const rawlevels::Resolution reopenRes = resolve( &r, fullClip, h );
+        ASSERT_TRUE( reopenRes.action == QStringLiteral( "reuse" ) );
+        ASSERT_EQ( 0, h.calls );
+    }
+
+    // K6 #5: Partial Auto verdict (black abstains, white decided) + Look Assist adjusting black still reuses stamp.
+    {
+        Harness h;
+        h.scene = fieldScene();
+        h.scene.black = 800; // off canonical -> black abstains; white still corrects 16200 -> ~6000
+        Clip clip( 2174, 16200 );
+        ReceiptSettings r;
+        const rawlevels::Resolution first = resolve( &r, clip, h );
+        ASSERT_TRUE( first.measured );
+        ASSERT_EQ( rawlevels::SourceAuto, r.rawLevelsSource() );
+        const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( &r );
+        ASSERT_FALSE( owned.black );
+        ASSERT_TRUE( owned.white );
+
+        // Look Assist adjusts the abstained black component without dropping SourceAuto.
+        r.setRawBlack( 20480 );
+        h.calls = 0;
+        const rawlevels::Resolution afterLookAssist = resolve( &r, clip, h );
+        ASSERT_TRUE( afterLookAssist.action == QStringLiteral( "reuse" ) );
+        ASSERT_EQ( 0, h.calls );
+        ASSERT_EQ( 20480, r.rawBlack() );
+
+        // Mutating the OWNED white component still forces re-measurement.
+        r.setRawWhite( 9000 );
+        const rawlevels::Resolution afterOwnedChange = resolve( &r, clip, h );
+        ASSERT_TRUE( afterOwnedChange.measured );
+        ASSERT_TRUE( h.calls > 0 );
+    }
+
+    // K6 #6 runtime check: malformed <rawWhite> raises XML error so a temp-parsed import aborts before clipboard copy.
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE( dir.isValid() );
+        const QString path = dir.filePath( QStringLiteral( "bad.marxml" ) );
+        QFile f( path );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( "<receipt version=\"4\"><rawBlack>20480</rawBlack><rawWhite>bad</rawWhite></receipt>" );
+        f.close();
+        ReceiptSettings tmp;
+        QString err;
+        ASSERT_FALSE( ReceiptLoader::loadFromFile( path, &tmp, &err ) );
+        ASSERT_TRUE( err.contains( QStringLiteral( "XML parse error" ) ) );
     }
 }

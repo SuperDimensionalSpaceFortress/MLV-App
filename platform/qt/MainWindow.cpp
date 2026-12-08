@@ -16335,12 +16335,15 @@ void MainWindow::startExportCdng(QString fileName)
     std::unique_ptr<QLockFile> folderLock;
     if( m_codecOption == CODEC_CNDG_DEFAULT )
     {
-        const QString clipFolder = pathName + QStringLiteral("/") + clipBaseName;
-        QDir().mkpath( clipFolder );
+        const QString rawClipFolder = pathName + QStringLiteral("/") + clipBaseName;
+        QDir().mkpath( rawClipFolder );
+        const QString canonicalFolder = QFileInfo( rawClipFolder ).canonicalFilePath();
+        const QString clipFolder = canonicalFolder.isEmpty() ? rawClipFolder : canonicalFolder;
         folderLock.reset( new QLockFile( BatchRunner::clipFolderLockPath( pathName, clipBaseName ) ) );
         folderLock->setStaleLockTime( 0 );
         if( !folderLock->tryLock( 0 ) )
         {
+            folderLock.reset();
             QMessageBox::warning( this, tr( "MLV App - Export folder busy" ),
                                   tr( "Another export holds %1." ).arg( clipFolder ) );
             m_dontDraw = false;
@@ -16350,6 +16353,7 @@ void MainWindow::startExportCdng(QString fileName)
         const QString levelsRecordPath = QDir( clipFolder ).filePath( clipBaseName + QStringLiteral(".rawlevels") );
         if( QFileInfo::exists( levelsRecordPath ) && !QFile::remove( levelsRecordPath ) )
         {
+            folderLock.reset();
             QMessageBox::warning( this, tr( "MLV App - Stale RAW levels record" ),
                                   tr( "Could not clear stale RAW levels record before export." ) );
             m_dontDraw = false;
@@ -16389,6 +16393,9 @@ void MainWindow::startExportCdng(QString fileName)
             && m_exportQueue.first()->lookAssistBaselineValid(),
         m_exportQueue.first()->exposure() );
     llrpSetChromaSmoothMode( m_pMlvObject, guiExportChromaSmoothPrev );
+
+    //Release clip folder lock before synchronous exportReady() listeners run
+    folderLock.reset();
 
     //Enable GUI drawing
     m_dontDraw = false;
@@ -17154,22 +17161,34 @@ void MainWindow::on_actionImportReceipt_triggered()
     QBuffer receiptBuffer( &receiptBytes );
     receiptBuffer.open( QIODevice::ReadOnly );
     Rxml.setDevice(&receiptBuffer);
+    ReceiptSettings importedReceipt;
+    bool foundReceipt = false;
     while( !Rxml.atEnd() )
     {
         Rxml.readNext();
         if( Rxml.isStartElement() && Rxml.name() == QString( "receipt" ) )
         {
+            foundReceipt = true;
             //Read version string, if there is one
             if( Rxml.attributes().size() != 0 )
             {
                 //qDebug() << "masxmlVersion" << Rxml.attributes().at(0).value().toInt();
                 versionReceipt = Rxml.attributes().at(0).value().toInt();
             }
-            readXmlElementsFromFile( &Rxml, m_pReceiptClipboard, versionReceipt );
+            readXmlElementsFromFile( &Rxml, &importedReceipt, versionReceipt );
         }
     }
     file.close();
 
+    if( Rxml.hasError() || !foundReceipt )
+    {
+        QMessageBox::warning( this, tr( "Import Receipt" ),
+                              tr( "Could not read receipt XML: %1" )
+                                  .arg( Rxml.hasError() ? Rxml.errorString() : tr( "missing <receipt> element" ) ) );
+        return;
+    }
+
+    *m_pReceiptClipboard = importedReceipt;
     m_pCopyMask->exec();
     ui->actionPasteReceipt->setEnabled( true );
     on_actionPasteReceipt_triggered();
@@ -17895,6 +17914,9 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
     bool lookAssistDirect = true;
     if( optOutWatch.lastDirectValue( Rxml, &lookAssistDirect ) )
         receipt->setLookAssistEnabled( lookAssistDirect );
+
+    //r17b / GUI-1 K6 #3: recover any compact adjacent direct-child RAW levels element the legacy walk stepped past.
+    ReceiptLoader::rescanSteppedPastRawLevels( Rxml, receipt, version, optOutWatch.elementOffset(), optOutWatch.steppedPast() );
 }
 
 //Write all receipt elements to xml

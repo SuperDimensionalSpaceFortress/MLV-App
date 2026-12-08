@@ -88,6 +88,7 @@ public:
 
     /* r17b (adversary 9d33bd0c A1-A3): folder lock path, properties-file digest, and stale-record withdrawal helpers. */
     static QString clipFolderLockPath(const QString &outputRoot, const QString &baseName);
+    static QString clipFolderLockPathForFolder(const QString &folder);
     static std::string dngPropertiesDigestForPath(const QString &path);
     static int withdrawStaleLevelsRecord(const QString &clipRoot,
                                          const QString &baseName,
