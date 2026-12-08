@@ -13,7 +13,9 @@
 #include <QBuffer>
 #include <QDateTime>
 #include <QFile>
+#include <QRegularExpression>
 #include <QTemporaryDir>
+#include <QTextStream>
 #include <QXmlStreamReader>
 #include <QXmlStreamWriter>
 
@@ -2866,4 +2868,148 @@ TEST(RawLevelsValidator, R19_HeaderWhiteMinusNegativeBlackNeverOverflows)
     ASSERT_TRUE( vMax.black == Decision::Abstain );
     ASSERT_TRUE( vMax.white == Decision::Corrected );
     ASSERT_TRUE( vMax.whiteToApply >= 5990 && vMax.whiteToApply <= 6000 );
+}
+
+// ---- RAW-LEVELS-AUTO-DETECT-GUI-1: GUI clip-open wiring, env opt-out, XML parity & export record hygiene -------------
+
+namespace
+{
+QString guiWiringReadRepoFile( const QString &relativePath )
+{
+    const QString path = repo_file_path( relativePath );
+    if( path.isEmpty() ) return QString();
+    QFile f( path );
+    if( !f.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+    return QTextStream( &f ).readAll();
+}
+
+QString guiWiringStripComments( QString text )
+{
+    text.remove( QRegularExpression( QStringLiteral( "\\\\[ \\t]*\\n" ) ) );
+    text.remove( QRegularExpression( QStringLiteral( "/\\*.*?\\*/" ), QRegularExpression::DotMatchesEverythingOption ) );
+    text.remove( QRegularExpression( QStringLiteral( "//[^\\n]*" ) ) );
+    return text;
+}
+
+QString guiWiringFunctionBody( const QString &source, const QString &signature )
+{
+    const int start = source.indexOf( signature );
+    if( start < 0 ) return QString();
+    const int open = source.indexOf( QLatin1Char( '{' ), start );
+    if( open < 0 ) return QString();
+    int depth = 0;
+    for( int i = open; i < source.size(); ++i )
+    {
+        if( source.at( i ) == QLatin1Char( '{' ) ) ++depth;
+        else if( source.at( i ) == QLatin1Char( '}' ) && --depth == 0 ) return source.mid( open, i - open + 1 );
+    }
+    return QString();
+}
+}
+
+TEST(RawLevelsValidator, GuiWiring_SetSlidersResolvesBeforeLevelSlidersAndLookAssist)
+{
+    const QString mwCpp = guiWiringStripComments( guiWiringReadRepoFile( QStringLiteral( "platform/qt/MainWindow.cpp" ) ) );
+    const QString mwH = guiWiringStripComments( guiWiringReadRepoFile( QStringLiteral( "platform/qt/MainWindow.h" ) ) );
+    ASSERT_TRUE( !mwCpp.isEmpty() && !mwH.isEmpty() );
+
+    const QString setSliders = guiWiringFunctionBody( mwCpp, QStringLiteral( "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)" ) );
+    ASSERT_TRUE( !setSliders.isEmpty() );
+    const int sanitizer = setSliders.indexOf( QStringLiteral( "receiptSanitizeClipLocalDualIsoState( receipt, m_pMlvObject );" ) );
+    const int resolveCall = setSliders.indexOf( QStringLiteral( "resolveRawLevelsForReceipt( receipt, false );" ) );
+    const int slidersCall = setSliders.indexOf( QStringLiteral( "setRawLevelSliders(" ) );
+    const int deferLookAssist = setSliders.indexOf( QStringLiteral( "deferLookAssistUntilBaselineFrame" ) );
+    const int syncLookAssist = setSliders.indexOf( QStringLiteral( "applyLookAssistToReceipt( receipt );" ) );
+    std::printf( "[GUI-1] setSliders order: sanitizer=%d resolve=%d sliders=%d deferLA=%d syncLA=%d\n",
+                 sanitizer, resolveCall, slidersCall, deferLookAssist, syncLookAssist );
+    ASSERT_TRUE( sanitizer >= 0 );
+    ASSERT_TRUE( resolveCall > sanitizer );
+    ASSERT_TRUE( slidersCall > resolveCall );
+    ASSERT_TRUE( deferLookAssist > slidersCall );
+    ASSERT_TRUE( syncLookAssist > slidersCall );
+
+    const QString applyLA = guiWiringFunctionBody( mwCpp, QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) );
+    const QString applyAutoFix = guiWiringFunctionBody( mwCpp, QStringLiteral( "void MainWindow::applyRawLevelsAutoFix( ReceiptSettings *graded )" ) );
+    const QString restoreBaseline = guiWiringFunctionBody( mwCpp, QStringLiteral( "void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )" ) );
+    ASSERT_TRUE( applyLA.contains( QStringLiteral( "applyRawLevelsAutoFix( receipt );" ) ) );
+    ASSERT_TRUE( !applyLA.contains( QStringLiteral( "applyRawLevelsAutoFix();" ) ) );
+    ASSERT_TRUE( applyAutoFix.contains( QStringLiteral( "rawlevels::sourceOwnsLevels( graded->rawLevelsSource() )" ) ) );
+    ASSERT_TRUE( restoreBaseline.contains( QStringLiteral( "!rawlevels::sourceOwnsLevels( receipt->rawLevelsSource() )" ) ) );
+    ASSERT_TRUE( applyLA.contains( QStringLiteral( "!rawlevels::sourceOwnsLevels( targetReceipt->rawLevelsSource() )" ) ) );
+    ASSERT_TRUE( mwCpp.contains( QStringLiteral( "resolveRawLevelsForReceipt(" ) ) );
+    ASSERT_TRUE( mwH.contains( QStringLiteral( "void resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );" ) ) );
+}
+
+TEST(RawLevelsValidator, GuiWiring_PolicyHonoursOptOutEnvVarAndImportSetting)
+{
+    const QString mwCpp = guiWiringStripComments( guiWiringReadRepoFile( QStringLiteral( "platform/qt/MainWindow.cpp" ) ) );
+    const QString importPolicyFn = guiWiringFunctionBody( mwCpp, QStringLiteral( "rawlevels::Policy MainWindow::rawLevelsImportPolicy( bool forceRemeasure )" ) );
+    std::printf( "[GUI-1] rawLevelsImportPolicy found=%d\n", importPolicyFn.isEmpty() ? 0 : 1 );
+    ASSERT_TRUE( !importPolicyFn.isEmpty() );
+    ASSERT_TRUE( importPolicyFn.contains( QStringLiteral( "MLVAPP_NO_RAW_LEVELS_VALIDATE" ) ) );
+    ASSERT_TRUE( importPolicyFn.contains( QStringLiteral( "\"rawLevelsValidateOnImport\"" ) ) );
+    ASSERT_TRUE( importPolicyFn.contains( QStringLiteral( "rawlevels::importPolicy(" ) ) );
+
+    // Runtime cache / user provenance / opt-out guarantees:
+    // 1) Bogus header on fresh clip (2174/16200) validates once -> caches stamp -> second open reads 0 frames.
+    // 2) Explicit SourceUser never overridden (0 reads).
+    // 3) Disabled import policy (MLVAPP_NO_RAW_LEVELS_VALIDATE=1 equivalent) reads 0 frames and leaves header.
+    Harness h;
+    h.scene = fieldScene();
+    Clip freshClip( 2174, 16200 );
+    ReceiptSettings fresh;
+    const rawlevels::Resolution r1 = resolve( &fresh, freshClip, h, true, false );
+    const int callsAfterFirst = h.calls;
+    const rawlevels::Resolution r2 = resolve( &fresh, freshClip, h, true, false );
+    std::printf( "[GUI-1] cache replay: callsFirst=%d callsSecond=%d source=%d pair=%d/%d\n",
+                 callsAfterFirst, h.calls, fresh.rawLevelsSource(), fresh.rawBlack(), fresh.rawWhite() );
+    ASSERT_TRUE( r1.measured && callsAfterFirst > 0 );
+    ASSERT_TRUE( !r2.measured && h.calls == callsAfterFirst );
+    ASSERT_EQ( rawlevels::SourceAuto, fresh.rawLevelsSource() );
+    ASSERT_EQ( 20480, fresh.rawBlack() );
+    ASSERT_TRUE( fresh.rawWhite() >= 5990 && fresh.rawWhite() <= 6000 );
+
+    Clip userClip( 2174, 16200 );
+    ReceiptSettings user;
+    user.setRawLevelsSource( rawlevels::SourceUser );
+    user.setRawBlack( 21000 );
+    user.setRawWhite( 5800 );
+    const rawlevels::Resolution rUser = resolve( &user, userClip, h, true, false );
+    ASSERT_EQ( callsAfterFirst, h.calls );
+    ASSERT_TRUE( !rUser.measured );
+    ASSERT_EQ( 21000, user.rawBlack() );
+    ASSERT_EQ( 5800, user.rawWhite() );
+
+    Clip optOutClip( 2174, 16200 );
+    ReceiptSettings optOut;
+    const rawlevels::Resolution rOptOut = resolve( &optOut, optOutClip, h, false, false );
+    ASSERT_EQ( callsAfterFirst, h.calls );
+    ASSERT_TRUE( !rOptOut.measured );
+    ASSERT_EQ( rawlevels::SourceValidationOff, optOut.rawLevelsSource() );
+    ASSERT_EQ( 21740, optOut.rawBlack() );
+    ASSERT_EQ( 16200, optOut.rawWhite() );
+}
+
+TEST(RawLevelsValidator, GuiWiring_XmlActionsBadgeAndExportRecordHygiene)
+{
+    const QString mwCpp = guiWiringStripComments( guiWiringReadRepoFile( QStringLiteral( "platform/qt/MainWindow.cpp" ) ) );
+    const QString smCpp = guiWiringStripComments( guiWiringReadRepoFile( QStringLiteral( "platform/qt/SessionModel.cpp" ) ) );
+    const QString sfeCpp = guiWiringStripComments( guiWiringReadRepoFile( QStringLiteral( "platform/qt/SingleFrameExportDialog.cpp" ) ) );
+    const QString rlH = guiWiringStripComments( guiWiringReadRepoFile( QStringLiteral( "src/batch/ReceiptLoader.h" ) ) );
+    ASSERT_TRUE( !mwCpp.isEmpty() && !smCpp.isEmpty() && !sfeCpp.isEmpty() && !rlH.isEmpty() );
+
+    const QString readXmlFn = guiWiringFunctionBody( mwCpp, QStringLiteral( "void MainWindow::readXmlElementsFromFile(" ) );
+    const QString startCdngFn = guiWiringFunctionBody( mwCpp, QStringLiteral( "void MainWindow::startExportCdng(" ) );
+    std::printf( "[GUI-1] readXmlFn=%d startCdngFn=%d rlH=%d\n",
+                 readXmlFn.isEmpty() ? 0 : 1, startCdngFn.isEmpty() ? 0 : 1,
+                 rlH.contains( QStringLiteral( "readXmlRawLevelsElement(" ) ) ? 1 : 0 );
+    ASSERT_TRUE( rlH.contains( QStringLiteral( "readXmlRawLevelsElement(" ) ) );
+    ASSERT_TRUE( readXmlFn.contains( QStringLiteral( "ReceiptLoader::readXmlRawLevelsElement(" ) ) );
+    ASSERT_TRUE( mwCpp.contains( QStringLiteral( "rawlevels::writeReceiptXml(" ) ) );
+    ASSERT_TRUE( mwCpp.contains( QStringLiteral( "rawlevels::copyRawLevels(" ) ) );
+    ASSERT_TRUE( mwCpp.contains( QStringLiteral( "rawlevels::clearClipLocalRawLevels(" ) ) );
+    ASSERT_TRUE( smCpp.contains( QStringLiteral( "rawlevels::tooltipText(" ) ) );
+    ASSERT_TRUE( startCdngFn.contains( QStringLiteral( "clipFolderLockPath(" ) ) );
+    ASSERT_TRUE( startCdngFn.contains( QStringLiteral( ".rawlevels" ) ) );
+    ASSERT_TRUE( sfeCpp.contains( QStringLiteral( ".rawlevels" ) ) );
 }
