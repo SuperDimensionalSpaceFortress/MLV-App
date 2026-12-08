@@ -675,6 +675,7 @@ class KeyR4AdversaryTests(_Tmp):
             ("missing_or_no_close", lambda n: "#undef LLRAWPROC_GPU_RESOLVE_TYPEDif(!g->0" + " !g->0" * n),
             ("or_no_close", lambda n: "#undef LLRAWPROC_GPU_RESOLVE_TYPED if(!g->a" + " || !g->a" * n),
             ("spaces_only", lambda n: "#undef LLRAWPROC_GPU_RESOLVE_TYPED if(!g->a" + " " * n),
+            ("brace_spaces_only", lambda n: "#undef LLRAWPROC_GPU_RESOLVE_TYPED if(!g->a){" + " " * n),
             ("long_ident", lambda n: "#undef LLRAWPROC_GPU_RESOLVE_TYPED if(!g->" + "a" * n),
         )
         for label, builder in classes:
@@ -686,6 +687,7 @@ class KeyR4AdversaryTests(_Tmp):
         # and the real guard still parses to the exact mandatory-pointer list
         for text, expected in (
             ("#undef LLRAWPROC_GPU_RESOLVE_TYPED\n    if(!g->a || !g->b ||\n       !g->c)\n    {\n        llrawproc_gpu_export_backend_mark_unavailable(", "!g->a || !g->b ||\n       !g->c"),
+            ("#undef LLRAWPROC_GPU_RESOLVE_TYPED\n    if(!g->a || !g->b)\n    {\n        if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; } llrawproc_gpu_export_backend_mark_unavailable(", "!g->a || !g->b"),
             ("#undef LLRAWPROC_GPU_RESOLVE_TYPED if(!g->a){llrawproc_gpu_export_backend_mark_unavailable", "!g->a"),
         ):
             match = MANDATORY_POINTER_GUARD_RE.search(text)
@@ -702,12 +704,14 @@ class KeyR4AdversaryTests(_Tmp):
         self.assertEqual(text.find("name: Save build artifact") - text.find("name: Check the CUDA playback backend in the upload tree"), len(final), "no step sits between the final check and the upload")
 
 
-# The llrawproc.c guard `if(!g->a || !g->b ...) { llrawproc_gpu_export_backend_mark_unavailable`. Every
+# The llrawproc.c guard `if(!g->a || !g->b ...) { [if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }] llrawproc_gpu_export_backend_mark_unavailable`. Every
 # separator is mandatory (`||` between operands), so each input has one way to match: the r5 form
 # `(?:!g->\w+\s*(?:\|\|)?\s*)+` let the same text split between the two `\s*` and the optional `||`
 # (CodeQL py/redos, exponential backtracking on a guard whose `||` is missing).
 MANDATORY_POINTER_GUARD_RE = re.compile(
-    r"#undef LLRAWPROC_GPU_RESOLVE_TYPED\s*if\((!g->\w+(?:\s*\|\|\s*!g->\w+)*)\s*\)\s*\{\s*llrawproc_gpu_export_backend_mark_unavailable")
+    r"#undef LLRAWPROC_GPU_RESOLVE_TYPED\s*if\((!g->\w+(?:\s*\|\|\s*!g->\w+)*)\s*\)\s*\{\s*"
+    r"(?:if\(llrpGpuPlaybackReconWedged\(\)\)\s*\{\s*llrawproc_gpu_export_backend_abandon\(g\);\s*return 0;\s*\}\s+)?"
+    r"llrawproc_gpu_export_backend_mark_unavailable")
 
 WIN11_ONLY = "GetMachineTypeAttributes"  # kernel32.dll; Microsoft documents it from Windows 11 (build 22000)
 
