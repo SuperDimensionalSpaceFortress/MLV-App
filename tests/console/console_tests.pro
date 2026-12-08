@@ -118,9 +118,11 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_texture_present_split.cpp \
     $$REPO_ROOT/tests/console/test_playback_startup_split.cpp \
     $$REPO_ROOT/tests/console/test_playback_audio_start_policy.cpp \
+    $$REPO_ROOT/tests/console/test_playback_av_sync_policy.cpp \
     $$REPO_ROOT/tests/console/test_playback_audio_start_engine.cpp \
     $$REPO_ROOT/tests/console/test_playback_audio_gate.cpp \
     $$REPO_ROOT/tests/console/test_playback_env_flags.cpp \
+    $$REPO_ROOT/tests/console/test_playback_amaze_offload_policy.cpp \
     $$REPO_ROOT/tests/console/test_log_line_field.cpp \
     $$REPO_ROOT/tests/console/test_playback_first_present_identity.cpp \
     $$REPO_ROOT/tests/console/test_playback_route_prewarm_policy.cpp \
@@ -142,6 +144,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_scopes_during_playback.cpp \
     $$REPO_ROOT/tests/console/test_playback_scale_label.cpp \
     $$REPO_ROOT/tests/console/test_playback_info_label.cpp \
+    $$REPO_ROOT/tests/console/test_playback_backend_policy.cpp \
     $$REPO_ROOT/tests/console/test_visual_capture_source_difference.cpp \
     $$REPO_ROOT/tests/console/test_viewer_idle_wiring.cpp \
     $$REPO_ROOT/tests/console/test_viewer_idle_policy.cpp \
@@ -196,6 +199,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/PlaybackAchievedScalePolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackScaleLabel.h \
     $$REPO_ROOT/platform/qt/PlaybackInfoLabelPolicy.h \
+    $$REPO_ROOT/platform/qt/PlaybackBackendPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackLookaheadLoopPositionPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackFpsMeterPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackDecodeRenderOverlap.h \
@@ -210,12 +214,15 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/ViewerMouseRetrievalHook.h \
     $$REPO_ROOT/platform/qt/PlaybackScopesDuringPlayback.h \
     $$REPO_ROOT/platform/qt/PlaybackSlipHistogram.h \
+    $$REPO_ROOT/platform/qt/PresentSetupSampleReader.h \
     $$REPO_ROOT/platform/qt/PlaybackTexturePresentSplit.h \
     $$REPO_ROOT/platform/qt/PlaybackStrideSampler.h \
     $$REPO_ROOT/platform/qt/PlaybackStartupSplit.h \
     $$REPO_ROOT/platform/qt/PlaybackAudioStartPolicy.h \
+    $$REPO_ROOT/platform/qt/PlaybackAvSyncPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackAudioGate.h \
     $$REPO_ROOT/platform/qt/PlaybackEnvFlags.h \
+    $$REPO_ROOT/platform/qt/PlaybackAmazeOffloadPolicy.h \
     $$REPO_ROOT/platform/qt/LogLineField.h \
     $$REPO_ROOT/tests/console/log_line_field_fixture.h \
     $$REPO_ROOT/platform/qt/PlaybackWorkerJoin.h \

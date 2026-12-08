@@ -111,6 +111,96 @@ TEST(PlaybackInfoLabel, OwnerShapeStopped)
                    text);
 }
 
+// PLAYBACK-BACKEND-SETTING-UI-1: the pipeline field names the session's playback backend first. An empty backend (no
+// decision this session: smoke, profile, batch, or a backend nobody chose) leaves every existing string identical.
+TEST(PlaybackInfoLabel, BackendPrefixesThePipelineFieldAndEmptyIsByteIdentical)
+{
+    playback_info_label::Facts f = ownerFacts();
+    const QString before = playback_info_label::compose(f, playback_info_label::Toggles(), true);
+    const QString beforeTwin = playback_info_label::compose(f, playback_info_label::Toggles(), false);
+    const QString beforeField = playback_info_label::pipelineField(f);
+    for (const QString &empty : {QString(), QStringLiteral(""), QStringLiteral("   "), QStringLiteral("\t")})
+    {
+        f.backend = empty;
+        ASSERT_QSTR_EQ(beforeField, playback_info_label::pipelineField(f));
+        ASSERT_QSTR_EQ(before, playback_info_label::compose(f, playback_info_label::Toggles(), true));
+        ASSERT_QSTR_EQ(beforeTwin, playback_info_label::compose(f, playback_info_label::Toggles(), false));
+    }
+
+    f.backend = QStringLiteral("CUDA");
+    f.processingBadge = QStringLiteral("GPU Tex NR");
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA: GPU Tex NR processing") + dot() + QStringLiteral("GPU display"), playback_info_label::pipelineField(f));
+    f.backend = QStringLiteral("CUDA (Auto)");
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA (Auto): GPU Tex NR processing") + dot() + QStringLiteral("GPU display"), playback_info_label::pipelineField(f));
+    f.gpuDisplay = false;
+    f.processingBadge = QStringLiteral("CPU");
+    f.backend = QStringLiteral("CPU (Auto: no usable CUDA device)");
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: no usable CUDA device): CPU processing") + dot() + QStringLiteral("CPU display"), playback_info_label::pipelineField(f));
+    // the twin and the overlay both carry it, first on line A
+    ASSERT_TRUE(playback_info_label::compose(f, playback_info_label::Toggles(), false)
+                    .startsWith(QStringLiteral("CPU (Auto: no usable CUDA device): CPU processing") + dot() + QStringLiteral("CPU display") + dot()));
+    // the Pipeline toggle hides it with the rest of the field
+    playback_info_label::Toggles noPipeline;
+    noPipeline.pipeline = false;
+    ASSERT_FALSE(playback_info_label::compose(f, noPipeline, true).contains(QStringLiteral("CUDA")));
+    // surrounding whitespace is trimmed
+    f.backend = QStringLiteral("  CPU  ");
+    ASSERT_QSTR_EQ(QStringLiteral("CPU: CPU processing") + dot() + QStringLiteral("CPU display"), playback_info_label::pipelineField(f));
+}
+
+TEST(PlaybackInfoLabel, ACrOrLfInsideTheBackendNeverAddsALine)
+{
+    playback_info_label::Facts f = ownerFacts();
+    const int linesBefore = playback_info_label::compose(f, playback_info_label::Toggles(), true).count(QLatin1Char('\n'));
+    for (const QString &evil : {QStringLiteral("CUDA\nlost"), QStringLiteral("CUDA\rlost"), QStringLiteral("CUDA\r\nlost"),
+                                QStringLiteral("\nCUDA"), QStringLiteral("CUDA\n")})
+    {
+        f.backend = evil;
+        const QString overlay = playback_info_label::compose(f, playback_info_label::Toggles(), true);
+        const QString twin = playback_info_label::compose(f, playback_info_label::Toggles(), false);
+        ASSERT_EQ(linesBefore, static_cast<int>(overlay.count(QLatin1Char('\n'))));
+        ASSERT_FALSE(overlay.contains(QLatin1Char('\r')));
+        ASSERT_FALSE(twin.contains(QLatin1Char('\r')));
+        ASSERT_EQ(linesBefore, static_cast<int>(twin.count(QLatin1Char('\n'))));
+        ASSERT_FALSE(playback_info_label::pipelineField(f).contains(QLatin1Char('\n')));
+        ASSERT_FALSE(playback_info_label::pipelineField(f).contains(QLatin1Char('\r')));
+    }
+}
+
+TEST(PlaybackInfoLabel, PlaybackInfoFactsReadsTheSessionBackendLabel)
+{
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int fn = mw.indexOf(QStringLiteral("playback_info_label::Facts MainWindow::playbackInfoFacts( void )"));
+    ASSERT_TRUE(fn > 0);
+    const int next = mw.indexOf(QStringLiteral("\n}\n"), fn);
+    ASSERT_TRUE(mw.mid(fn, next - fn).contains(QStringLiteral("facts.backend = playbackBackendSessionLabel();")));
+    // pass-2 A2 (10a55068): a loss in THIS session is the breaker's own record, not a launch-time copy
+    const int helper = mw.indexOf(QStringLiteral("static QString playbackBackendSessionLabel()"));
+    ASSERT_TRUE(helper > 0);
+    const QString helperBody = mw.mid(helper, mw.indexOf(QStringLiteral("\n}\n"), helper) - helper);
+    ASSERT_TRUE(helperBody.contains(QStringLiteral(
+        "playback_backend::sessionLabel( playback_backend::sessionDecision(), llrpGpuCudaSuppressed() != 0, GpuDeviceLossBreaker::sessionLost() )")));
+}
+
+// pass-2 A3 (10a55068): the relabel key carries the backend label, so a CUDA suppression that changes nothing else on the
+// presented frame (a CPU route already) still relabels both surfaces instead of returning on equal inputs.
+TEST(PlaybackInfoLabel, TheRelabelKeyCarriesTheBackendLabel)
+{
+    const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    const int structAt = header.indexOf(QStringLiteral("struct PlaybackInfoInputs"));
+    ASSERT_TRUE(structAt >= 0);
+    const QString key = header.mid(structAt, header.indexOf(QStringLiteral("PlaybackInfoInputs m_playbackInfoInputs;"), structAt) - structAt);
+    ASSERT_TRUE(key.contains(QStringLiteral("QString backend;")));
+    ASSERT_TRUE(key.contains(QStringLiteral("&& backend == o.backend")));
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int fn = mw.indexOf(QStringLiteral("void MainWindow::refreshPlaybackInfoOnInputChange("));
+    ASSERT_TRUE(fn > 0);
+    const QString body = mw.mid(fn, mw.indexOf(QStringLiteral("\n}\n"), fn) - fn);
+    const int set = body.indexOf(QStringLiteral("inputs.backend = playbackBackendSessionLabel();"));
+    ASSERT_TRUE(set > 0);
+    ASSERT_TRUE(set < body.indexOf(QStringLiteral("if( inputs == m_playbackInfoInputs ) return;")));
+}
+
 TEST(PlaybackInfoLabel, PlayingShowsAchievedOverClip)
 {
     playback_info_label::Facts f = ownerFacts();

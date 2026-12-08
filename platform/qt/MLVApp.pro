@@ -206,6 +206,8 @@ SOURCES += \
     LookLabelOverlay.cpp \
     GpuFieldTelemetry.cpp \
     GpuDeviceLossBreaker.cpp \
+    GpuCardIdentity.cpp \
+    PlaybackBackend.cpp \
         main.cpp \
         MainWindow.cpp \
     ../../src/debayer/amaze_demosaic.c \
@@ -406,6 +408,7 @@ HEADERS += MainWindow.h \
            PlaybackDueWakeSamples.h \
            PlaybackStartupSplit.h \
            PlaybackAudioStartPolicy.h \
+           PlaybackAvSyncPolicy.h \
            PlaybackFirstPresentIdentity.h \
            PlaybackRoutePrewarmPolicy.h \
            PlaybackRouteStagedSlotPolicy.h \
@@ -458,6 +461,10 @@ HEADERS += MainWindow.h \
     GpuFieldTelemetryCore.h \
     GpuDeviceLossBreaker.h \
     GpuDeviceLossBreakerCore.h \
+    GpuCardIdentity.h \
+    DetachedThread.h \
+    PlaybackBackend.h \
+    PlaybackBackendPolicy.h \
     ../../tools/gpu/igpu_cuda_error.h \
     ../../src/debayer/debayer.h \
     ../../src/debayer/helpersse2.h \

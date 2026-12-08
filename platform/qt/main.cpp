@@ -8,6 +8,7 @@
 #include "MainWindow.h"
 #include "MyApplication.h"
 #include "CrashForensics.h"
+#include "PlaybackBackend.h"
 #include "GpuFieldTelemetry.h"
 #include "GpuDeviceLossBreaker.h"
 #include "Phase3Mode.h"
@@ -2100,10 +2101,10 @@ int main(int argc, char *argv[])
     const bool normal_gui =
         !batch && !trim_mlv && !profile_playback && !gui_playback_smoke && !hasReceiptParityFlag(argc, argv);
 
-    if (normal_gui && CrashForensics::cudaPlaybackProfilingSettingsEnabled())
-    {
-        CrashForensics::applyCudaPlaybackProfilingEnvironment(true);
-    }
+    // PLAYBACK-BACKEND-SETTING-UI-1: the user's Playback Backend setting (and the profiling preset, applied exactly as before)
+    // is decided here, once: after the safe-start breaker above (a suppressed session makes no CUDA call) and before the
+    // QT_OPENGL / AA_ShareOpenGLContexts decisions below, which read the environment it sets.
+    if (normal_gui) playback_backend::applyAtStartup(automationRun, hasGpuRelatedFlag(argc, argv));
 
     // Bug A on-screen present A/B (software-GL diagnostic): AA_UseSoftwareOpenGL loads
     // llvmpipe, removing the dGPU cross-adapter present entirely -- a decisive test of
@@ -2176,6 +2177,9 @@ int main(int argc, char *argv[])
     }
 
     MyApplication a(argc, argv);
+    // PLAYBACK-BACKEND-SETTING-UI-1 r4: a device loss the startup probe above delivered before the application existed is
+    // handled now (notice, RecentLosses, safe-start flag), queued to this thread's event loop.
+    if (!batch && !trim_mlv) GpuDeviceLossBreaker::deliverPendingSessionLoss();
     if (sharedOpenGlContexts)
     {
         qInfo() << "GPU OpenGL context sharing enabled for opt-in GPU presentation paths.";

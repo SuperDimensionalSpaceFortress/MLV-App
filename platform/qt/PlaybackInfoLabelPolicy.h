@@ -57,6 +57,8 @@ struct Facts
     bool dualIsoOn = false;
     int width = 0;                    // source resolution (<= 0 = omitted)
     int height = 0;
+    QString backend;                  // PLAYBACK-BACKEND-SETTING-UI-1: the session's playback backend (playback_backend::sessionLabel;
+                                      // "" = none decided this session, the pipeline field is then unchanged)
 };
 
 /*! \brief Which fields the user shows (View > Fullscreen Info). All shown by default. */
@@ -103,6 +105,13 @@ inline QString pipelineField( const Facts &facts )
         processing.insert( qualifier < 0 ? processing.size() : qualifier, QStringLiteral( " processing" ) );
         text = processing + separator() + display;
     }
+    // PLAYBACK-BACKEND-SETTING-UI-1: "CUDA (Auto): GPU Tex NR processing . GPU display". A CR/LF inside it reads as a space, so it never
+    // adds a line (compose normalises the joined fields too).
+    QString backend = facts.backend;
+    backend.replace( QLatin1Char( '\r' ), QLatin1Char( ' ' ) );
+    backend.replace( QLatin1Char( '\n' ), QLatin1Char( ' ' ) );
+    backend = backend.trimmed();
+    if( !backend.isEmpty() ) text = backend + QStringLiteral( ": " ) + text;
     return text;
 }
 

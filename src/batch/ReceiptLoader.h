@@ -32,11 +32,6 @@ public:
     static bool readXmlRawLevelsElement(QXmlStreamReader *Rxml,
                                         ReceiptSettings *receipt,
                                         int version);
-    static void rescanSteppedPastRawLevels(QXmlStreamReader *Rxml,
-                                           ReceiptSettings *receipt,
-                                           int version,
-                                           qint64 receiptElementOffset,
-                                           bool steppedPast);
 
 private:
     ReceiptLoader() = delete; /* Pure static */

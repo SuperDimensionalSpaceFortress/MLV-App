@@ -9,6 +9,7 @@
 #include "../../src/batch/RawLevelsValidator.h"
 #include "../../src/batch/ReceiptLoader.h"
 #include "../../src/batch/ReceiptSafety.h"
+#include "../../src/batch/ReceiptXmlWalk.h"
 
 #include <QBuffer>
 #include <QDateTime>
@@ -3018,8 +3019,10 @@ TEST(RawLevelsValidator, GuiWiring_XmlActionsBadgeAndExportRecordHygiene)
     ASSERT_TRUE( startCdngFn.contains( QStringLiteral( "exportBaseName," ) ) );
     ASSERT_TRUE( startCdngFn.contains( QStringLiteral( ".rawlevels" ) ) );
     ASSERT_TRUE( sfeCpp.contains( QStringLiteral( ".rawlevels" ) ) );
-    ASSERT_TRUE( readXmlFn.contains( QStringLiteral( "ReceiptLoader::rescanSteppedPastRawLevels(" ) ) );
-    ASSERT_TRUE( mwCpp.contains( QStringLiteral( "if( !( Rxml.isStartElement() && Rxml.name() == QString( \"clip\" ) ) )" ) ) );
+    ASSERT_TRUE( readXmlFn.contains( QStringLiteral( "ReceiptXmlWalk::Advance advance;" ) ) );
+    ASSERT_TRUE( readXmlFn.contains( QStringLiteral( "advance.skipUnknown( Rxml );" ) ) );
+    ASSERT_TRUE( readXmlFn.contains( QStringLiteral( "advance.afterPass( Rxml );" ) ) );
+    ASSERT_TRUE( mwCpp.contains( QStringLiteral( "ReceiptXmlWalk::walkSessionClips(" ) ) );
     ASSERT_TRUE( mwCpp.contains( QStringLiteral( "Rxml.skipCurrentElement();" ) ) );
 
     // K6 #1 & #2: export locks canonicalize the folder, release before modal warnings / exportReady(), and abort fail-closed.
@@ -3040,11 +3043,12 @@ TEST(RawLevelsValidator, GuiWiring_XmlActionsBadgeAndExportRecordHygiene)
     ASSERT_TRUE( exportDngFn.contains( QStringLiteral( "tryLock( 0 )" ) ) );
     ASSERT_TRUE( exportDngFn.contains( QStringLiteral( "Could not clear stale RAW levels record" ) ) );
 
-    // K6 #6: Import Receipt parses into a temporary ReceiptSettings and checks !Rxml.hasError() before mutating clipboard.
+    // K6 #6: Import Receipt parses via walkReceiptDocument into a temporary ReceiptSettings before mutating clipboard.
     const QString importFn = guiWiringFunctionBody( mwCpp, QStringLiteral( "void MainWindow::on_actionImportReceipt_triggered()" ) );
-    const int tempParse = importFn.indexOf( QStringLiteral( "readXmlElementsFromFile( &Rxml, &importedReceipt" ) );
-    const int errorGate = importFn.indexOf( QStringLiteral( "if( Rxml.hasError() || !foundReceipt )" ) );
-    const int commitClip = importFn.indexOf( QStringLiteral( "*m_pReceiptClipboard = importedReceipt;" ) );
+    const int tempParse = importFn.indexOf( QStringLiteral( "readXmlElementsFromFile( &Rxml, &imported" ) );
+    const int errorGate = importFn.indexOf( QStringLiteral( "if( document.error || !document.found )" ) );
+    const int commitClip = importFn.indexOf( QStringLiteral( "*m_pReceiptClipboard = imported;" ) );
+    ASSERT_TRUE( importFn.contains( QStringLiteral( "ReceiptXmlWalk::walkReceiptDocument(" ) ) );
     ASSERT_TRUE( tempParse >= 0 && errorGate > tempParse && commitClip > errorGate );
 
     // Runtime check of shared ReceiptLoader::readXmlRawLevelsElement (clamps pre-v4 black, rejects foreign namespace).
@@ -3129,7 +3133,34 @@ TEST(RawLevelsValidator, GuiK6_CompactXmlRescanFastOpenDeferPartialCacheAndMalfo
         ASSERT_EQ( 16200, r.rawWhite() );
     }
 
-    // K6 r3 #2: compact 2-clip session XML advances outer reader past first </clip> so second clip also loads cleanly.
+    // K6 r3 #2 + #1027: compact 2-clip session XML using ReceiptXmlWalk::walkSessionClips + Advance keeps both clips intact.
+    auto parseCompactClip = []( QXmlStreamReader &xr, ReceiptSettings *rec )
+    {
+        ReceiptXmlWalk::Advance advance;
+        while( !xr.atEnd() && !xr.isEndElement() )
+        {
+            advance.step( &xr );
+            if( xr.isStartElement() && xr.name() == QStringLiteral( "darkFrameEnabled" ) )
+            {
+                rec->setDarkFrameEnabled( xr.readElementText().toInt() );
+                xr.readNext();
+            }
+            else if( ReceiptLoader::readXmlRawLevelsElement( &xr, rec, 4 ) )
+            {
+                xr.readNext();
+            }
+            else if( xr.isStartElement() && !xr.namespaceUri().isEmpty() )
+            {
+                advance.skipUnknown( &xr );
+            }
+            else if( xr.isStartElement() )
+            {
+                xr.readElementText();
+                xr.readNext();
+            }
+            advance.afterPass( &xr );
+        }
+    };
     {
         QByteArray sessionXml = QByteArrayLiteral(
             "<mlv_files version=\"4\">"
@@ -3145,42 +3176,13 @@ TEST(RawLevelsValidator, GuiK6_CompactXmlRescanFastOpenDeferPartialCacheAndMalfo
             xr.readNext();
             if( xr.isStartElement() && xr.name() == QStringLiteral( "mlv_files" ) )
             {
-                while( !xr.atEnd() && !xr.isEndElement() )
+                ReceiptXmlWalk::walkSessionClips( &xr, [&]()
                 {
-                    if( !( xr.isStartElement() && xr.name() == QStringLiteral( "clip" ) ) )
-                        xr.readNext();
-                    if( xr.isStartElement() && xr.name() == QStringLiteral( "clip" ) )
-                    {
-                        ReceiptSettings rec;
-                        const qint64 clipStartOffset = xr.characterOffset();
-                        bool steppedPast = false;
-                        while( !xr.atEnd() && !xr.isEndElement() )
-                        {
-                            xr.readNext();
-                            if( xr.isStartElement() && xr.name() == QStringLiteral( "darkFrameEnabled" ) )
-                            {
-                                rec.setDarkFrameEnabled( xr.readElementText().toInt() );
-                                xr.readNext();
-                            }
-                            else if( !steppedPast && ReceiptLoader::readXmlRawLevelsElement( &xr, &rec, 4 ) )
-                            {
-                                xr.readNext();
-                            }
-                            else if( xr.isStartElement() )
-                            {
-                                xr.readElementText();
-                                xr.readNext();
-                            }
-                            if( xr.isStartElement() ) steppedPast = true;
-                        }
-                        ReceiptLoader::rescanSteppedPastRawLevels( &xr, &rec, 4, clipStartOffset, steppedPast );
-                        ASSERT_TRUE( xr.isEndElement() && xr.name() == QStringLiteral( "clip" ) );
-                        clips.append( rec );
-                        xr.readNext();
-                    }
-                    else if( xr.isEndElement() )
-                        xr.readNext();
-                }
+                    ReceiptSettings rec;
+                    parseCompactClip( xr, &rec );
+                    ASSERT_TRUE( xr.isEndElement() && xr.name() == QStringLiteral( "clip" ) );
+                    clips.append( rec );
+                } );
             }
         }
         ASSERT_FALSE( xr.hasError() );
@@ -3209,48 +3211,18 @@ TEST(RawLevelsValidator, GuiK6_CompactXmlRescanFastOpenDeferPartialCacheAndMalfo
             xr.readNext();
             if( xr.isStartElement() && xr.name() == QStringLiteral( "mlv_files" ) )
             {
-                while( !xr.atEnd() && !xr.isEndElement() )
+                ReceiptXmlWalk::walkSessionClips( &xr, [&]()
                 {
-                    if( !( xr.isStartElement() && xr.name() == QStringLiteral( "clip" ) ) )
-                        xr.readNext();
-                    if( xr.isStartElement() && xr.name() == QStringLiteral( "clip" ) )
+                    if( xr.attributes().value( QStringLiteral( "file" ) ) == QStringLiteral( "missing.mlv" ) )
                     {
-                        if( xr.attributes().value( QStringLiteral( "file" ) ) == QStringLiteral( "missing.mlv" ) )
-                        {
-                            xr.skipCurrentElement();
-                            ASSERT_TRUE( xr.isEndElement() && xr.name() == QStringLiteral( "clip" ) );
-                            xr.readNext();
-                            continue;
-                        }
-                        ReceiptSettings rec;
-                        const qint64 clipStartOffset = xr.characterOffset();
-                        bool steppedPast = false;
-                        while( !xr.atEnd() && !xr.isEndElement() )
-                        {
-                            xr.readNext();
-                            if( xr.isStartElement() && xr.name() == QStringLiteral( "darkFrameEnabled" ) )
-                            {
-                                rec.setDarkFrameEnabled( xr.readElementText().toInt() );
-                                xr.readNext();
-                            }
-                            else if( !steppedPast && ReceiptLoader::readXmlRawLevelsElement( &xr, &rec, 4 ) )
-                            {
-                                xr.readNext();
-                            }
-                            else if( xr.isStartElement() )
-                            {
-                                xr.readElementText();
-                                xr.readNext();
-                            }
-                            if( xr.isStartElement() ) steppedPast = true;
-                        }
-                        ReceiptLoader::rescanSteppedPastRawLevels( &xr, &rec, 4, clipStartOffset, steppedPast );
-                        clips.append( rec );
-                        xr.readNext();
+                        xr.skipCurrentElement();
+                        ASSERT_TRUE( xr.isEndElement() && xr.name() == QStringLiteral( "clip" ) );
+                        return;
                     }
-                    else if( xr.isEndElement() )
-                        xr.readNext();
-                }
+                    ReceiptSettings rec;
+                    parseCompactClip( xr, &rec );
+                    clips.append( rec );
+                } );
             }
         }
         ASSERT_FALSE( xr.hasError() );

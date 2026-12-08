@@ -4704,6 +4704,59 @@ function Get-DvExposureBand {
     } finally { $json.Dispose() }
 }
 
+function Test-DvVisualCaptureSurfaceStale {
+    <#
+    .SYNOPSIS
+    UM-FULLSCREEN-CAPTURE-STALE-SURFACE-1 (pure, never throws): is the PrintWindow capture surface of this tail KNOWN stale? -> @{ stale = $true|$false; why }.
+    Measured on Ultra-Magnus 2026-12-07 (m16-1457 native fullscreen s1 cuda, receipts 1cf2d3d6 / f5ff7ec9): all 17 captures of the tail -- the unforced burst,
+    the six forced paints, the six unforced play captures, the paused instant and the paused full-quality re-render -- hashed to ONE picture while the GL
+    window recorded painting a new serial for each (2984..3273) at 59.4 fps. A display whose own paint is stuck still shows a FORCED paint (the masking case),
+    so a surface that not even the forced paints and the paused re-render reach is the capture's, not the display's. Stale only when ALL of these hold
+    (anything missing or unreadable is $false, so the caller keeps FROZEN_DISPLAY: fail closed):
+      1. every collected capture of every kind carries a content hash and they are all ONE hash;
+      2. at least two forced play captures and the paused capture are among them, the paused capture settled (settled is boolean true), and the paused frame (a JSON integer) is not the display frame of every judged play frame;
+      3. the app's paint record: every judged play capture and every forced play capture has painted_serial_valid true, label_bound_basis "gl_window_paint"
+         and a positive integer painted_serial, and within each kind the painted serials rise strictly in index order (a distinct paint per capture);
+         every forced play capture is also label_bound (its paint is the frame its label names).
+    -Frames are Read-DvVisualCaptures' frame entries; -JudgeKind the judged play kind; -PausedFrame the paused capture's settled frame; -PausedSettled whether the paused capture settled.
+    #>
+    param([object[]]$Frames, [string]$JudgeKind, $PausedFrame, $PausedSettled = $null)
+    $no = { param($why) [pscustomobject]@{ stale = $false; why = $why } }
+    try {
+        $all = @($Frames | Where-Object { $null -ne $_ })
+        if ($all.Count -eq 0) { return (& $no 'no capture was collected') }
+        $unhashed = @($all | Where-Object { -not $_.contentHash })
+        if ($unhashed.Count -gt 0) { return (& $no "$($unhashed.Count) capture(s) carry no content hash, so the whole tail is not shown to be one picture") }
+        $hashes = @($all | ForEach-Object { [string]$_.contentHash } | Sort-Object -Unique -CaseSensitive)
+        if ($hashes.Count -ne 1) { return (& $no "the tail's captures show $($hashes.Count) pictures, so some paint reached the capture surface") }
+        $forced = @($all | Where-Object { $_.kind -ceq 'play' } | Sort-Object index)
+        $judged = @($all | Where-Object { $_.kind -ceq $JudgeKind } | Sort-Object index)
+        if ($forced.Count -lt 2) { return (& $no "only $($forced.Count) forced play capture(s), so the forced paints are not shown to miss the capture surface") }
+        if (@($all | Where-Object { $_.kind -ceq 'paused' }).Count -lt 1) { return (& $no 'no paused full-quality capture, so the re-render is not shown to miss the capture surface') }
+        if (-not ($PausedSettled -is [bool] -and $PausedSettled)) { return (& $no 'the paused full-quality capture did not settle (settled is not true)') }
+        $pausedNumber = Get-DvFrameNumber $PausedFrame
+        if ($null -eq $pausedNumber) { return (& $no 'the paused frame is not a frame number') }
+        $judgedNumbers = @($judged | ForEach-Object { Get-DvFrameNumber $_.displayFrame })
+        if ($judged.Count -lt 2 -or @($judgedNumbers | Where-Object { $null -eq $_ }).Count -gt 0) { return (& $no 'the judged play captures do not all carry a display frame number') }
+        if (@($judgedNumbers | Where-Object { $_ -ne $pausedNumber }).Count -eq 0) { return (& $no "every judged play capture names the paused frame $pausedNumber, so the re-render may show their picture") }
+        $isSerial = { param($v) ($v -is [int] -or $v -is [long]) -and $v -gt 0 }
+        $ranges = @()
+        foreach ($set in @(@{ name = 'forced play'; rows = $forced; bound = $true }, @{ name = "judged $JudgeKind"; rows = $judged; bound = $false })) {
+            $previous = $null
+            foreach ($row in $set.rows) {
+                if (-not ($row.paintedSerialValid -is [bool] -and $row.paintedSerialValid)) { return (& $no "the $($set.name) capture $($row.index) does not record a valid painted serial") }
+                if (-not ([string]$row.labelBoundBasis -ceq 'gl_window_paint')) { return (& $no "the $($set.name) capture $($row.index) records its paint basis as '$($row.labelBoundBasis)', not gl_window_paint") }
+                if (-not (& $isSerial $row.paintedSerial)) { return (& $no "the $($set.name) capture $($row.index) has no readable painted serial") }
+                if ($set.bound -and -not ($row.labelBound -is [bool] -and $row.labelBound)) { return (& $no "the forced play capture $($row.index) is not bound to its label") }
+                if ($null -ne $previous -and [long]$row.paintedSerial -le $previous) { return (& $no "the $($set.name) capture $($row.index) records painted serial $($row.paintedSerial), not above the one before it ($previous): the GL window is not shown to paint a new frame per capture") }
+                $previous = [long]$row.paintedSerial
+            }
+            $ranges += "$($set.rows.Count) $($set.name) captures painted serials $($set.rows[0].paintedSerial)..$previous"
+        }
+        [pscustomobject]@{ stale = $true; why = "all $($all.Count) captures of the tail, the $($forced.Count) forced paints and the paused full-quality re-render of frame $pausedNumber included, print one picture while the GL window recorded a new paint for each ($($ranges -join '; '))" }
+    } catch { & $no "the capture records could not be read ($($_.Exception.GetType().Name))" }
+}
+
 function Get-DvVisualVerdict {
     <#
     .SYNOPSIS
@@ -4744,13 +4797,20 @@ function Get-DvVisualVerdict {
     one frame is no motion witness either. -SoleDisplayFrame (optional) is that one frame's number and -LabelledPlayFrames (optional) how many judged frames
     carry a valid frame number (1..PlayFrames when one number is declared; anything else is not known); the reason quotes both and speaks of the judged
     frames only, never of the whole strip (r1 adversary A1).
+    UM-FULLSCREEN-CAPTURE-STALE-SURFACE-1: CAPTURE_STALE -- the FROZEN_DISPLAY condition on a leg whose capture surface is KNOWN stale
+    (-CaptureSurfaceStale $true, set only by Read-DvVisualCaptures -Fullscreen over Test-DvVisualCaptureSurfaceStale: every capture of the tail, the forced
+    paints and the paused full-quality re-render included, prints ONE picture while the GL window's own paint record shows a distinct, rising painted serial per
+    play capture). On a fullscreen GL window PrintWindow reads a surface the window no longer presents to (UM 2026-12-07, receipts 1cf2d3d6 / f5ff7ec9), so the
+    pictures cannot tell a moving display from a frozen one; the app's paint record is the motion evidence. Counted and surfaced, never OK. Only the
+    coherent FROZEN_DISPLAY tuple is turned (a tuple whose reason withholds a count stays FROZEN_DISPLAY), and anything but a JSON-true $true stays FROZEN_DISPLAY.
+    -CaptureSurfaceStaleEvidence is the evidence sentence quoted in the reason.
     #>
     param([bool]$Requested, [bool]$Captured, [int]$PlayFrames, [int]$DistinctContentHashes, [int]$AppDistinctDisplayFrames, [int]$FlatPlayFrames,
           $PlayVsPausedMeanAbsDiff, [bool]$SamePosition, [double]$Threshold = $script:VisualDivergenceThreshold,
           [ValidateSet('known-differ', 'known-identical', 'unknown')][string]$SourceDifference = 'unknown', [int]$ViewportUnavailablePlayFrames = 0, $LabelBound = $null,
           $PausedLabelBound = $null, [int]$ObserverPaintedPlayFrames = 0, [int]$RepeatedPlayFrames = 0,
           $ExposureMedianLuma = $null, $ExposureMedianNearBlackFraction = $null, $ExposureMedianClippedFraction = $null, $ExposureBand = $null, [string]$ExposureBandSource = '',
-          $SoleDisplayFrame = $null, $LabelledPlayFrames = $null)
+          $SoleDisplayFrame = $null, $LabelledPlayFrames = $null, $CaptureSurfaceStale = $null, [string]$CaptureSurfaceStaleEvidence = '')
     if (-not $Requested) { return [pscustomobject]@{ verdict = 'NOT_REQUESTED'; counted = $true; reason = 'the leg spec opts out of window captures' } }
     # R3-KEY-RESIDUE-1: a negative judged-frame count cannot be true, so it is worded as unknown, never quoted (the verdicts below are unchanged)
     $playText = $(if ($PlayFrames -ge 0) { "$PlayFrames" } else { 'an unknown number of' })
@@ -4816,6 +4876,12 @@ function Get-DvVisualVerdict {
                         elseif (-not $appCountFits) { 'the source difference supplied beside it is not quoted' }
                         elseif ($repeatOverHold) { 'the source difference supplied beside a repeat count they cannot hold is not quoted' }
                         else { 'the source frames are known to differ' })
+        # UM-FULLSCREEN-CAPTURE-STALE-SURFACE-1: a capture surface known stale (fullscreen only, Read-DvVisualCaptures) is no witness of the display, so a coherent
+        # tuple reads CAPTURE_STALE (counted, surfaced); a tuple this reason withholds a count on, or a stale flag that is not exactly $true, stays FROZEN_DISPLAY
+        $coherent = ($appCountFits -and -not $sourceIncoherent -and -not $repeatOverHold)
+        if ($coherent -and $CaptureSurfaceStale -is [bool] -and $CaptureSurfaceStale -and -not [string]::IsNullOrWhiteSpace($CaptureSurfaceStaleEvidence)) {
+            return [pscustomobject]@{ verdict = 'CAPTURE_STALE'; counted = $true; reason = "the $PlayFrames play frames show ONE picture while the app presented $appFramesText across them and $differText, but the capture surface is stale, not the display: $CaptureSurfaceStaleEvidence. A fullscreen GL window is not composed into the surface PrintWindow reads, so these pictures judge nothing; the app's paint record is the motion evidence (counted, not a pixel proof)" }
+        }
         return [pscustomobject]@{ verdict = 'FROZEN_DISPLAY'; counted = $false; reason = "the $PlayFrames play frames show ONE picture while the app presented $appFramesText across them and $differText" }
     }
     if ($DistinctContentHashes -eq 1 -and $AppDistinctDisplayFrames -gt 1 -and $SourceDifference -ceq 'unknown') {
@@ -5000,7 +5066,7 @@ function Read-DvVisualCaptures {
     Never throws for a missing or broken capture: the block says what is missing (a capture is evidence about the leg, not the leg itself).
     #>
     param([bool]$Requested, [string]$OptOutReason, [string]$ArtifactsDir, [string]$EvidenceDir, [Parameter(Mandatory)][string]$LegId, [string]$Header = '',
-          [string]$ClipId = '', [string]$ExposureBandPath = $script:ExposureBandsPath)
+          [string]$ClipId = '', [string]$ExposureBandPath = $script:ExposureBandsPath, [bool]$Fullscreen = $false)
     $block = [ordered]@{
         schema = $script:VisualSchema; requested = $Requested; optOutReason = $(if ($Requested) { $null } else { $OptOutReason })
         method = $null; forwarded = $null; probe = $null; probeReason = $null; captured = $false
@@ -5018,6 +5084,8 @@ function Read-DvVisualCaptures {
         exposureFrames = 0; exposureMedianLuma = $null; exposureMedianNearBlackFraction = $null; exposureMedianClippedFraction = $null
         exposureBand = $null; exposureBandSource = $null; exposureBandNote = $null
         stripPath = $null; stripSha256 = $null; stripCopyPath = $null
+        # UM-FULLSCREEN-CAPTURE-STALE-SURFACE-1: $null on a windowed leg (never evaluated); on a fullscreen leg $true/$false with the reason why
+        captureSurfaceStale = $null; captureSurfaceStaleReason = $null
         verdict = $null; counted = $true; reason = $null; appError = $null
     }
     $notJudgedNote = $null   # set once the frames are read; kept after a verdict reason rather than replaced by it
@@ -5034,7 +5102,9 @@ function Read-DvVisualCaptures {
     $labelledPlayFrames = $null   # r1 adversary A1: how many judged play frames carry a valid display frame number (quoted beside it)
     $exposureArgs = { @{ ExposureMedianLuma = $block.exposureMedianLuma; ExposureMedianNearBlackFraction = $block.exposureMedianNearBlackFraction
                          ExposureMedianClippedFraction = $block.exposureMedianClippedFraction; ExposureBand = $block.exposureBand; ExposureBandSource = [string]$block.exposureBandSource
-                         SoleDisplayFrame = $soleDisplayFrame; LabelledPlayFrames = $labelledPlayFrames } }
+                         SoleDisplayFrame = $soleDisplayFrame; LabelledPlayFrames = $labelledPlayFrames
+                         # UM-FULLSCREEN-CAPTURE-STALE-SURFACE-1: $true only when -Fullscreen and Test-DvVisualCaptureSurfaceStale said stale; $null/$false judge as before
+                         CaptureSurfaceStale = $block.captureSurfaceStale; CaptureSurfaceStaleEvidence = [string]$block.captureSurfaceStaleReason } }
     $finish = {
         $exArgs = & $exposureArgs
         $v = Get-DvVisualVerdict -Requested $Requested -Captured ([bool]$block.captured) -PlayFrames ([int]$block.playFrames) -DistinctContentHashes ([int]$block.distinctContentHashes) `
@@ -5298,6 +5368,11 @@ function Read-DvVisualCaptures {
     if ($pixels.ContainsKey('paused_unbound') -and $pixels.ContainsKey('paused')) {
         $block.pausedUnboundVsPausedMeanAbsDiff = (Get-DvVisualMeanAbsDiff -A $pixels['paused_unbound'] -B $pixels['paused'] | Measure-Object -Maximum).Maximum
     }
+    # UM-FULLSCREEN-CAPTURE-STALE-SURFACE-1: on a fullscreen leg only, whether the capture surface is known stale (windowed legs never evaluate it: $null)
+    if ($Fullscreen) {
+        $staleCheck = Test-DvVisualCaptureSurfaceStale -Frames $frames.ToArray() -JudgeKind $judgeKind -PausedFrame $block.pausedFrame -PausedSettled $block.pausedSettled
+        $block.captureSurfaceStale = [bool]$staleCheck.stale; $block.captureSurfaceStaleReason = [string]$staleCheck.why
+    }
     $tiles = @($frames | Sort-Object @{ Expression = { @{ play_first_unbound = -1; play_unbound = 0; play = 1; stop_unbound = 2; stop = 3; paused_unbound = 4; paused = 5 }[$_.kind] } }, index | ForEach-Object {
         $label = $(if ($_.kind -ceq 'play') { "play $($_.index)  f=$($_.displayFrame)" } elseif ($_.kind -ceq 'play_unbound') { "play $($_.index), unforced  f=$($_.displayFrame)" }
                    elseif ($_.kind -ceq 'play_first_unbound') { "tail start $($_.index), unforced  f=$($_.displayFrame)" }
@@ -5435,23 +5510,33 @@ $script:ExportCdngStageWindowTable = @(
     # (EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1 r1 forced companion: that card's llrawproc.c hunks, all above :4300, moved every window below by +101; each re-derived with
     # derive_export_timer_windows on head 328b482e)
     # (DUALISO-GPU-AMAZE-RECON-CUDA-1 r7, the fork/master 79f69f01 merge: both cards above moved these windows; each value re-derived with derive_export_timer_windows on the merged tree)
-    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:6054-6074', 'llrawproc.c:6271-6278') }
-    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:6176-6186', 'llrawproc.c:6283-6290') }
-    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:6207-6227', 'llrawproc.c:6295-6306', 'llrawproc.c:7062-7073') }
-    # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :5573-5581, only from inside its windows, :6324 and :7096)
-    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:6232-6258', 'llrawproc.c:6311-6326', 'llrawproc.c:7083-7098', 'llrawproc.c:5573-5581') }
-    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:6331-6344') }
-    # (dual_iso: :6452-6478, :6483-6940, :7132-7145)
-    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:6452-6478', 'llrawproc.c:6483-6940', 'llrawproc.c:7132-7145') }
-    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:7184-7197') }
-    # The lock times. shared_lock: the first lock :6028-6174 (both of its accruals, :6034 and :6174, lie inside the first window listed), the stripes publish lock :6188-6199 and the
-    # relock :6200-6262 (the second window), the reset lock :5573-5581 (:5581), AND the refine and publish lock times added to it (:7053, :7219).
+    # (PLAYBACK-BACKEND-SETTING-UI-1 forced companion: that card's llrawproc.c hunks (the named backend probe and the r3 released-notes device-loss scan) moved every window
+    # below by +156 lines; each one re-derived with derive_export_timer_windows, the Guard's own derivation, on the r6 merge of fork/master 7882a215, never by hand-shifting)
+    # (PLAYBACK-BACKEND-SETTING-UI-1 r10 forced companion, fable B1 on da7f8727 and adversary A1/A2 on 71e67f52: the application-directory-only DLL load, its own cache key,
+    # llrpGpuPlaybackReconBackendInstalled and the wedged-session guards, all above :5300, moved every window below by +112; each value re-derived with
+    # derive_export_timer_windows on the r10 tree, never by hand-shifting)
+    # (PLAYBACK-BACKEND-SETTING-UI-1 r11 forced companion, Grok G4 on ac39795e and adversary A1/A4 on 115f56f4, A2/A5 on 73f48105: the wedge guards on the recon run, the copy to
+    # GL, the retained release and the three backend reads, the under-lock wedge re-check, and the DLL-attributes and path decisions, all above :4850, moved every window below
+    # by +56; each value re-derived with derive_export_timer_windows on the r11 tree, never by hand-shifting)
+    # (PLAYBACK-BACKEND-SETTING-UI-1 r14 forced companion, hosted Tests 47546313527 windows shard 4/8 on 457da1a1: r13's llrawproc_gpu_recon_lock_unless_wedged and its
+    # ten call sites (adversary pass 22 A2, pass 23 A1), all above :4900, moved every window below by +54; each value re-derived with derive_export_timer_windows on 457da1a1)
+    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:6612-6632', 'llrawproc.c:6829-6836') }
+    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:6734-6744', 'llrawproc.c:6841-6848') }
+    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:6765-6785', 'llrawproc.c:6853-6864', 'llrawproc.c:7620-7631') }
+    # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :5951-5959, only from inside its windows, :6702 and :7474)
+    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:6790-6816', 'llrawproc.c:6869-6884', 'llrawproc.c:7641-7656', 'llrawproc.c:6131-6139') }
+    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:6889-6902') }
+    # (dual_iso: :6830-6856, :6861-7318, :7510-7523)
+    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:7010-7036', 'llrawproc.c:7041-7498', 'llrawproc.c:7690-7703') }
+    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:7742-7755') }
+    # The lock times. shared_lock: the first lock :6406-6552 (both of its accruals, :6412 and :6552, lie inside the first window listed), the stripes publish lock :6566-6577 and the
+    # relock :6578-6640 (the second window), the reset lock :5951-5959 (:5959), AND the refine and publish lock times added to it (:7431, :7597).
     # (adversary pass17 A1: because shared_lock ACCUMULATES the refine and publish lock times, it CONTAINS them: each, and their disjoint sum, is inside shared_lock; contains = those rows)
-    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6028-6174', 'llrawproc.c:6188-6262', 'llrawproc.c:5573-5581',
-        'llrawproc.c:6985-7052', 'llrawproc.c:7214-7218'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
-    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6985-7052') }
-    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:7214-7218') }
-    # pre_dualiso_fix: the worker resets it (:5385) and writes it only inside `if (stop_before_dual_iso)` (:5811-5813), which export's literal 0 never enters, so on export it accrues
+    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6586-6732', 'llrawproc.c:6746-6820', 'llrawproc.c:6131-6139',
+        'llrawproc.c:7543-7610', 'llrawproc.c:7772-7776'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
+    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:7543-7610') }
+    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:7772-7776') }
+    # pre_dualiso_fix: the worker resets it (:6299) and writes it only inside `if (stop_before_dual_iso)` (:6725-6729), which export's literal 0 never enters, so on export it accrues
     # NOWHERE and has no window (r17 key3 B1: the row carried the scaled llrawproc_apply_with_dims_internal call, which met dual_iso's scaled windows and kept it out of every group). A row with no window meets
     # no other row, so it joins every disjoint group: any value export publishes for it is work outside every timed window of llrawproc, and is held inside llrawproc with the rest.
     [ordered]@{ name = 'llrawproc_pre_dualiso_fix'; parent = 'llrawproc'; windows = @() }
@@ -9622,7 +9707,7 @@ function Get-DvAcceptanceVerdict {
 
 Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
-    Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
+    Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
     Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
