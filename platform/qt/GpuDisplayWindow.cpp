@@ -1419,6 +1419,9 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
             m_texture->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);
             m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
             gpuPresentEventNoteTextureRealloc("window_rgba16_texture_realloc", texWidth, texHeight);
+            // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5: a fresh allocation (never startup; an adopted pair is not one).
+            // r5 iteration 1 (r5 adversary pass 11 A1): a GL name plus Qt's storage request (GpuPreviewProcessing.h).
+            if ( m_texture->isCreated() && m_texture->isStorageAllocated() ) setupTiming.texture_allocated = true;
         }
     }
     else if ( stagedSlot == playback_route_staged_slot::Decision::Discard )
@@ -1441,6 +1444,9 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         m_gpuReconSourceTexture->allocateStorage(QOpenGLTexture::Red, QOpenGLTexture::UInt16);
         m_gpuReconSourceTexture->setWrapMode(QOpenGLTexture::ClampToEdge);
         gpuPresentEventNoteTextureRealloc("window_r16_texture_realloc", texWidth, texHeight);
+        // r5: a fresh R16 source allocation (iteration 1, pass 11 A1: a GL name plus Qt's storage request)
+        if ( m_gpuReconSourceTexture->isCreated() && m_gpuReconSourceTexture->isStorageAllocated() )
+            setupTiming.texture_allocated = true;
     }
     m_gpuReconSourceTextureCurrent = false;
     const double samplingStartMs = elapsedMs();
