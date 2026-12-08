@@ -13,16 +13,19 @@
  *    path on, 0/off/false/no restores today's synchronous inline call);
  *  - OutputRing, the double-buffered slot bookkeeping: one producer (the recon-side launch) and one consumer (the
  *    present). It never hands the consumer the slot being written, never lets the producer claim the slot being
- *    presented, and hands a present only the slot that holds exactly its frame. It holds no lock: the caller keeps it
- *    under the same mutex as the per-slot CUDA events;
- *  - route() and presentStep(), the seam the present step calls: a verified warm reuse runs no AMaZE at all (today's
- *    warm-hit bypass, GpuDisplayWindow.cpp `warmOutputReused || gpuAmaze...`); otherwise the inline AMaZE callback runs
- *    only on the inline route, or once as the fallback when presenting the produced slot fails.
+ *    presented or copied, and hands a present only the slot that holds exactly its frame. A present is two-phase
+ *    (acquire, then commit or give back), so a failed copy keeps the frame shown before. It holds no lock: the caller
+ *    keeps it under the same mutex as the per-slot CUDA events;
+ *  - route(), presentStep() and presentProducedSlotFromRing(), the seam the present step calls: a verified warm reuse
+ *    runs no AMaZE at all (today's warm-hit bypass, GpuDisplayWindow.cpp `warmOutputReused || gpuAmaze...`); otherwise
+ *    the inline AMaZE callback runs only on the inline route, or once as the fallback when presenting the produced
+ *    slot fails.
  * The CUDA side (slot buffers, events, the GL copy) is wired by the successor round; see the r2 run dir's
  * design-l1-wiring.md. */
 
 #include "PlaybackEnvFlags.h"
 
+#include <atomic>
 #include <cstdint>
 
 namespace playback_amaze_offload
@@ -36,34 +39,49 @@ inline bool enabledFromEnvValue( const char *raw )
     return playback_env_flag::resolve( playback_env_flag::parse( raw ), true );
 }
 
-enum class SlotState { Free, Writing, Ready, Presenting };
+constexpr int kOutputSlots = 2;
 
-// A producer's claim on one slot. The ticket is unique for the ring's lifetime (reset() does not reuse it), so a
-// completion that belongs to a claim reset() already dropped can never complete a later claim of the same slot.
+// Acquired: a present took the slot and is copying it; it becomes Presenting on a good copy, Ready again on a bad one.
+enum class SlotState { Free, Writing, Ready, Acquired, Presenting };
+
+/* Write tickets are unique across the process (every ring draws from one counter, 0 is never issued), so a claim can
+ * only ever complete the one write it began: not a later claim of the same slot after reset(), and not a claim of
+ * another ring. A 64-bit counter does not wrap in practice; if it ever did, zero is still skipped. */
+inline uint64_t nextWriteTicket()
+{
+    static std::atomic<uint64_t> last { 0 };
+    uint64_t ticket = ++last;
+    while( ticket == 0 ) ticket = ++last;
+    return ticket;
+}
+
+// A producer's claim on one slot.
 struct WriteClaim
 {
     int slot = -1;
     uint64_t ticket = 0;
-    bool valid() const { return slot >= 0 && ticket != 0; }
+    bool valid() const { return slot >= 0 && slot < kOutputSlots && ticket != 0; }
 };
 
 class OutputRing
 {
 public:
-    static constexpr int kSlots = 2;
+    static constexpr int kSlots = kOutputSlots;
 
-    /* Producer: claim a slot for frame `serial` (0 is never a frame). Never the Presenting slot, never while a write is
-     * in flight (one producer); a Free slot first, else the oldest Ready slot (a produced frame no present took is
-     * superseded). Returns an invalid claim when no slot can be claimed. */
+    /* Producer: claim a slot for frame `serial`. Refused (invalid claim) for 0, for a serial not newer than every frame
+     * the ring still holds (frames are unique), while a write is in flight (one producer), or when no slot can be
+     * claimed. Never the Presenting or Acquired slot; a Free slot first, else the oldest Ready slot (a produced frame
+     * no present took is superseded). */
     WriteClaim beginWrite( uint64_t serial )
     {
         WriteClaim claim;
         if( serial == 0 ) return claim;
-        int chosen = -1;
         for( int s = 0; s < kSlots; ++s )
         {
             if( m_state[s] == SlotState::Writing ) return claim;
+            if( m_state[s] != SlotState::Free && serial <= m_serial[s] ) return claim;
         }
+        int chosen = -1;
         for( int s = 0; s < kSlots && chosen < 0; ++s )
         {
             if( m_state[s] == SlotState::Free ) chosen = s;
@@ -81,34 +99,32 @@ public:
         if( chosen < 0 ) return claim;
         m_state[chosen] = SlotState::Writing;
         m_serial[chosen] = serial;
-        m_ticket[chosen] = ++m_lastTicket;
+        m_ticket[chosen] = nextWriteTicket();
         claim.slot = chosen;
         claim.ticket = m_ticket[chosen];
         return claim;
     }
 
     /* Producer: the write of `claim` is launched (ok: Ready) or failed (Free). False, and nothing changes, unless the
-     * claim's slot is still being written for that same claim (a claim reset() dropped is refused). */
+     * claim's slot is still being written for that same claim. */
     bool endWrite( const WriteClaim &claim, bool ok )
     {
+        if( !claim.valid() ) return false;
         const int slot = claim.slot;
-        if( slot < 0 || slot >= kSlots || m_state[slot] != SlotState::Writing ) return false;
-        if( claim.ticket == 0 || m_ticket[slot] != claim.ticket ) return false;
+        if( m_state[slot] != SlotState::Writing || m_ticket[slot] != claim.ticket ) return false;
         m_state[slot] = ok ? SlotState::Ready : SlotState::Free;
         m_ticket[slot] = 0;
         if( !ok ) m_serial[slot] = 0;
         return true;
     }
 
-    /* Consumer: present frame `presentSerial`. The Ready slot that holds exactly that frame becomes Presenting; the
-     * slot shown before is freed, and so is every Ready slot older than this frame (superseded). A Ready slot newer
-     * than this frame stays Ready for its own present. Returns -1, and nothing changes (the slot shown stays shown),
-     * when presentSerial is 0, when it is not newer than the frame shown, or when no Ready slot holds it. A Writing
-     * slot is never returned. Free means free to this bookkeeping only: the wiring must not let a new write reach a
-     * freed slot's device buffer before the GPU copy that read it has completed (copy-done event). */
+    /* Consumer, phase 1: take the Ready slot that holds exactly frame `presentSerial` for copying (Acquired). Nothing
+     * else changes yet: the frame shown before stays shown and no other slot is freed. Returns -1, and nothing changes,
+     * when presentSerial is 0, when it is not newer than the frame shown, when another present is still pending, or
+     * when no Ready slot holds it. A Writing slot is never returned. */
     int acquireForPresent( uint64_t presentSerial )
     {
-        if( presentSerial == 0 ) return -1;
+        if( presentSerial == 0 || m_acquired >= 0 ) return -1;
         if( m_presenting >= 0 && presentSerial <= m_serial[m_presenting] ) return -1;
         int match = -1;
         for( int s = 0; s < kSlots && match < 0; ++s )
@@ -116,19 +132,39 @@ public:
             if( m_state[s] == SlotState::Ready && m_serial[s] == presentSerial ) match = s;
         }
         if( match < 0 ) return -1;
+        m_state[match] = SlotState::Acquired;
+        m_acquired = match;
+        return match;
+    }
+
+    /* Consumer, phase 2: the copy of the acquired slot succeeded (ok) or failed. ok: the slot becomes Presenting, the
+     * slot shown before is freed, and so is every Ready slot older than this frame (superseded); a Ready slot newer
+     * than this frame stays Ready for its own present. Failed: the slot is Ready again (a retry can take it) and the
+     * frame shown before stays shown. False, and nothing changes, for a slot that is not the pending acquisition.
+     * Free means free to this bookkeeping only: the wiring must not let a new write reach a freed slot's device buffer
+     * before the GPU copy that read it has completed (copy-done event). */
+    bool endPresent( int slot, bool ok )
+    {
+        if( slot < 0 || slot >= kSlots || slot != m_acquired || m_state[slot] != SlotState::Acquired ) return false;
+        m_acquired = -1;
+        if( !ok )
+        {
+            m_state[slot] = SlotState::Ready;
+            return true;
+        }
         for( int s = 0; s < kSlots; ++s )
         {
-            if( s == match ) continue;
-            const bool supersededReady = m_state[s] == SlotState::Ready && m_serial[s] < presentSerial;
+            if( s == slot ) continue;
+            const bool supersededReady = m_state[s] == SlotState::Ready && m_serial[s] < m_serial[slot];
             if( m_state[s] == SlotState::Presenting || supersededReady )
             {
                 m_state[s] = SlotState::Free;
                 m_serial[s] = 0;
             }
         }
-        m_state[match] = SlotState::Presenting;
-        m_presenting = match;
-        return match;
+        m_state[slot] = SlotState::Presenting;
+        m_presenting = slot;
+        return true;
     }
 
     SlotState state( int slot ) const
@@ -142,6 +178,7 @@ public:
     }
 
     int presenting() const { return m_presenting; }
+    int acquired() const { return m_acquired; }
 
     // the presentation is torn down (texture destroyed, clip closed): every slot is free again; tickets are not reused
     void reset()
@@ -153,15 +190,29 @@ public:
             m_ticket[s] = 0;
         }
         m_presenting = -1;
+        m_acquired = -1;
     }
 
 private:
     SlotState m_state[kSlots] = { SlotState::Free, SlotState::Free };
     uint64_t m_serial[kSlots] = { 0, 0 };
     uint64_t m_ticket[kSlots] = { 0, 0 };
-    uint64_t m_lastTicket = 0;
     int m_presenting = -1;
+    int m_acquired = -1;
 };
+
+/* The produced-slot present the wiring hands presentStep: acquire this frame's slot, copy it (copySlot(slot) returns
+ * success), and commit the acquisition only when the copy succeeded. A failed copy gives the slot back as Ready and
+ * keeps the frame shown before, so the inline fallback starts from an unchanged ring. */
+template <typename CopySlot>
+inline bool presentProducedSlotFromRing( OutputRing &ring, uint64_t presentSerial, CopySlot &&copySlot )
+{
+    const int slot = ring.acquireForPresent( presentSerial );
+    if( slot < 0 ) return false;
+    const bool copied = copySlot( slot );
+    ring.endPresent( slot, copied );
+    return copied;
+}
 
 // WarmReuse: the adopted warm output already holds this frame, so neither the kernel nor a slot copy runs.
 enum class Route { InlineAmaze, ProducedSlot, WarmReuse };
@@ -199,9 +250,10 @@ struct StepResult
 };
 
 /* The present step's AMaZE decision. runInlineAmaze() is today's synchronous call; presentProducedSlot() presents
- * the produced slot (waits on its event, copies it into the window texture). Each returns success. A warm reuse calls
- * neither and succeeds, as today. On the produced route a failure falls back to the inline call exactly once, so a
- * present never shows a stale or partial slot. */
+ * the produced slot (normally presentProducedSlotFromRing: waits on its event, copies it into the window texture,
+ * commits or gives back the acquisition). Each returns success. A warm reuse calls neither and succeeds, as today. On
+ * the produced route a failure falls back to the inline call exactly once, so a present never shows a stale or
+ * partial slot. */
 template <typename RunInlineAmaze, typename PresentProducedSlot>
 inline StepResult presentStep( const PresentFacts &facts, RunInlineAmaze &&runInlineAmaze,
                                PresentProducedSlot &&presentProducedSlot )
