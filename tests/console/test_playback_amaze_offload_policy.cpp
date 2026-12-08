@@ -1146,6 +1146,7 @@ TEST(PlaybackAmazeOffload, SynchronousDrainBarrierWaitsForActiveWorkerDrain)
     bool workerEnteredRelease = false;
     bool releaseGateOpen = false;
     bool barrierWaiting = false;
+    bool barrierDone = false;
     int outstanding = 2;
     bool barrierReturnedEarly = false;
     int releasedCount = 0;
@@ -1201,18 +1202,31 @@ TEST(PlaybackAmazeOffload, SynchronousDrainBarrierWaitsForActiveWorkerDrain)
         runProductionDrain( false );
         std::lock_guard<std::mutex> lk( mu );
         if( outstanding != 0 ) barrierReturnedEarly = true;
+        barrierDone = true;
+        probeCv.notify_all();
     } );
 
+    bool sawWaitBeforeTimeout = false;
+    bool wasWaitingBeforeRelease = false;
+    bool wasDoneBeforeRelease = false;
+    int outstandingBeforeRelease = -1;
     {
         std::unique_lock<std::mutex> lk( mu );
-        probeCv.wait( lk, [&]() { return barrierWaiting; } );
-        ASSERT_EQ( 2, outstanding );
+        sawWaitBeforeTimeout = probeCv.wait_for(
+            lk, std::chrono::seconds( 5 ), [&]() { return barrierWaiting || barrierDone; } );
+        wasWaitingBeforeRelease = barrierWaiting;
+        wasDoneBeforeRelease = barrierDone;
+        outstandingBeforeRelease = outstanding;
         releaseGateOpen = true;
         probeCv.notify_all();
     }
 
     worker.join();
     barrier.join();
+    ASSERT_TRUE( sawWaitBeforeTimeout );
+    ASSERT_TRUE( wasWaitingBeforeRelease );
+    ASSERT_FALSE( wasDoneBeforeRelease );
+    ASSERT_EQ( 2, outstandingBeforeRelease );
     ASSERT_FALSE( barrierReturnedEarly );
     ASSERT_EQ( 0, outstanding );
     ASSERT_EQ( 2, releasedCount );
