@@ -52,7 +52,7 @@ JOB_IMAGE = "C:\\pwsh\\pwsh.exe"
 NEW_MODULE_FUNCTIONS = ("Get-AttrCudaPresentMonOrphanSessionName", "Get-AttrCudaEtsSessionListing", "Invoke-AttrCudaLogman", "Stop-AttrCudaEtsSession", "Get-AttrCudaTextEncodingFromHead",
                         "Get-AttrCudaPresentMonEventsLost", "Add-AttrCudaPresentMonEventsLostDetail", "Add-AttrCudaPresentMonEventsLostDetailToReport",
                         "Add-AttrCudaPresentMonOrphanSweepDetailToReport", "Write-AttrCudaPresentMonOwnerRecord", "Start-AttrCudaMonotonicClock",
-                        "Wait-AttrCudaChildProcessExit")
+                        "Wait-AttrCudaChildProcessExit", "Publish-AttrCudaFileReplace")
 OPEN = "UM-PRESENTMON-ORPHAN-SWEEP-1 >>>"
 CLOSE = "UM-PRESENTMON-ORPHAN-SWEEP-1 <<<"
 
@@ -981,7 +981,7 @@ class ModuleFunctionTests(unittest.TestCase):
         self.assertEqual(self.write_record(root, path, owner_pid="111"), {"written": True, "error": None})
         existing_bytes = path.read_bytes()
         module = MODULE.read_text(encoding="utf-8")
-        mutated = mutate(module, "[void](Publish-AttrCudaFileMoveNonOverwriting -Source $tmp -Destination $full -ErrorAction Stop)", "$null = $tmp")
+        mutated = mutate(module, "[void](Publish-AttrCudaFileReplace -TrustedRoot $TrustedRoot -Source $tmp -Destination $full -ErrorAction Stop)", "$null = $tmp")
         got = self.write_record(root, path, module_text=mutated)
         self.assertEqual(got["written"], False, got)
         self.assertIsNotNone(got["error"])
@@ -1013,12 +1013,11 @@ class ModuleFunctionTests(unittest.TestCase):
         initial = self.write_record(root, path, owner_pid="111")
         self.assertEqual(initial, {"written": True, "error": None})
         existing_bytes = path.read_bytes()
-        # Simulate a failure on moving $tmp -> $full (after $full -> $bak already moved): rollback must restore $full and clean $tmp
+        # Simulate a failure on replacing $full with $tmp: atomic File::Replace fails closed, preserves $full, and cleans $tmp
         got = self.call(
             "& (Get-Module AttrCudaArtifacts) {\n"
-            "  function script:Publish-AttrCudaFileMoveNonOverwriting { [CmdletBinding()] param([string]$Source, [string]$Destination)\n"
-            "    if ($Source -like '*.tmp') { throw 'stub tmp move failure' }\n"
-            "    $slot = Assert-AttrCudaNonOverwritingFileSlot -Path $Destination; [IO.File]::Move($Source, $slot, $false); $slot }\n"
+            "  function script:Publish-AttrCudaFileReplace { [CmdletBinding()] param([string]$TrustedRoot, [string]$Source, [string]$Destination)\n"
+            "    throw 'stub tmp replace failure' }\n"
             "}\n"
             f"$r = Write-AttrCudaPresentMonOwnerRecord -TrustedRoot '{ps(root)}' -Path '{ps(path)}' -SessionName 'MLVAttr3-job-1' -JobId 'job-1' "
             f"-OwnerPid 4321 -OwnerCreatedUtc '2026-12-07T10:00:00.654321Z'\n"
@@ -1038,6 +1037,43 @@ class ModuleFunctionTests(unittest.TestCase):
             "} finally { $h.Dispose() }"
         )
         self.assertEqual(got_locked["written"], False, got_locked)
+        self.assertEqual(path.read_bytes(), existing_bytes)
+        self.assertEqual(sorted(p.name for p in (root / "logs").iterdir()), ["job-1.presentmon-owner.json"])
+
+    def test_k6_final_tree_kill_throw_keeps_confirmed_exited_false_and_replace_never_vacates(self) -> None:
+        # Codex K6 final #1 & #2: if Kill($true) throws on a still-live process, HasExited=$true alone never flips confirmedExited=$true;
+        # and updating an existing owner record uses Publish-AttrCudaFileReplace without vacating $full via .bak.
+        got_kill = self.call(
+            "Add-Type -TypeDefinition 'public class MlvKillThrowProc { private bool _killed = false; public int ExitCode { get { return 1; } } "
+            "public bool HasExited { get { return _killed; } } "
+            "public bool WaitForExit(int ms) { return false; } "
+            "public void Kill(bool entireProcessTree) { _killed = true; throw new System.ComponentModel.Win32Exception(5); } "
+            "public void Dispose() { } }'\n"
+            "$p = [MlvKillThrowProc]::new()\n"
+            "$r = Wait-AttrCudaChildProcessExit -Process $p -TimeoutMs 10 -KillWaitMs 10\n"
+            "Write-Output ('JSON=' + (ConvertTo-Json -InputObject $r -Compress))"
+        )
+        self.assertFalse(got_kill["confirmedExited"], got_kill)
+        self.assertEqual(got_kill["error"], "kill_failed", got_kill)
+
+        root, path = self.record_root()
+        self.assertEqual(self.write_record(root, path, owner_pid="111"), {"written": True, "error": None})
+        existing_bytes = path.read_bytes()
+        got_replace = self.call(
+            "$global:mlvReplaceCalls = 0; $global:mlvMoveCalls = 0\n"
+            "& (Get-Module AttrCudaArtifacts) {\n"
+            "  function script:Publish-AttrCudaFileReplace { [CmdletBinding()] param([string]$TrustedRoot, [string]$Source, [string]$Destination)\n"
+            "    $global:mlvReplaceCalls++; throw 'stub atomic replace failure' }\n"
+            "  function script:Publish-AttrCudaFileMoveNonOverwriting { [CmdletBinding()] param([string]$Source, [string]$Destination)\n"
+            "    $global:mlvMoveCalls++; throw 'existing record update must use Publish-AttrCudaFileReplace' }\n"
+            "}\n"
+            f"$r = Write-AttrCudaPresentMonOwnerRecord -TrustedRoot '{ps(root)}' -Path '{ps(path)}' -SessionName 'MLVAttr3-job-1' -JobId 'job-1' "
+            f"-OwnerPid 4321 -OwnerCreatedUtc '2026-12-07T10:00:00.654321Z'\n"
+            "Write-Output ('JSON=' + (ConvertTo-Json -InputObject ([ordered]@{ written = $r.written; error = $r.error; replaceCalls = $global:mlvReplaceCalls; moveCalls = $global:mlvMoveCalls }) -Compress))"
+        )
+        self.assertEqual(got_replace["replaceCalls"], 1, got_replace)
+        self.assertEqual(got_replace["moveCalls"], 0, got_replace)
+        self.assertEqual(got_replace["written"], False, got_replace)
         self.assertEqual(path.read_bytes(), existing_bytes)
         self.assertEqual(sorted(p.name for p in (root / "logs").iterdir()), ["job-1.presentmon-owner.json"])
 
@@ -3543,10 +3579,68 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
             ("top-u", '{"jobId":"late","phase":"launched","childPid":123,"child\\u0050id":null}'),
             ("top-dup", '{"jobId":"late","phase":"launching","phase":"admission-wait","childPid":null}'),
             ("top-dup-case", '{"jobId":"late","phase":"launching","Phase":"launched","childPid":null}'),
+            ("top-backslash-esc", '{"jobId":"late","phase":"launched","x\\/y":1,"childPid":51515}'),
+            ("top-backslash-dup", '{"jobId":"late","phase":"launched","a/b":1,"a\\/b":2,"childPid":51515}'),
         ):
             _c, sw, db, ob = self.bachelor("b1b2-bad-" + bad_name, own_record_ps(SEED_SESSION) + marker_ps(raw=bad_raw, file_name="late.started.json"))
             self.assert_untouched(sw, db, ob)
             self.assertEqual(self.own(sw)["skippedReason"], "agent_markers_unresolved", (bad_name, ob))
+
+    def test_k6_final_own_phase_aborted_cleanup_blocks_outer_legacy_sweep(self) -> None:
+        # Codex K6 final #1: when ownPhase aborts on unconfirmed cleanup and there is NO Intel PresentMonService blocker,
+        # the outer legacy sweep must STILL be suppressed (never proceed to legacy actions / logman stop).
+        d = self.stmp / "k6-final-no-intel"
+        root = d / "root"
+        (root / "logs").mkdir(parents=True)
+        (root / "running").mkdir(parents=True)
+        (d / "cache").mkdir(parents=True)
+        (d / "cache" / STUB_EXE).write_text("@echo off\r\nexit /b 0\r\n", encoding="ascii")
+        (d / "stopped.txt").write_text("", encoding="utf-8")
+        stub = write_logman_stub(
+            d,
+            "$a = @($args)\n"
+            "if ($a[0] -eq 'query') {\n"
+            f"  $text = \"{LOGMAN_HEADER.replace(chr(10), '`n')}\"\n"
+            f"  $text += \"{SEED_SESSION + ' '}Trace                         Running`n\"\n"
+            f"  $text += \"{'PresentMon'.ljust(40)}Trace                         Running`n\"\n"
+            "  Write-Output ($text + \"`nThe command completed successfully.\"); exit 0\n"
+            "}\n"
+            f"if ($a[0] -eq 'stop') {{ Add-Content -LiteralPath '{ps(d / 'stopped.txt')}' -Value $a[1]; exit 0 }}\n",
+        )
+        script = d / "probe.ps1"
+        script.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"Import-Module '{ps(MODULE)}' -Force\n"
+            f"$Root = '{ps(root)}'\n"
+            f"$Cache = '{ps(d / 'cache')}'\n"
+            f"$PresentMonName = '{STUB_EXE}'\n"
+            "$PresentMonSessionName = 'MLVAttr3-the-new-job'\n"
+            "$presentMonOwnPhaseBudgetSeconds = 30\n"
+            "$presentMonLogmanTimeoutSeconds = 5\n"
+            f"$presentMonLogmanPath = '{ps(stub)}'\n"
+            "function Write-JobTrace([string]$Message) { }\n"
+            "function Wait-AttrCudaChildProcessExit { param($Process, [int]$TimeoutMs = 10000, [int]$KillWaitMs = 2000) try { $Process.Dispose() } catch { }; [pscustomobject]@{ exitCode = $null; timedOut = $true; confirmedExited = $false; error = 'kill_failed' } }\n"
+            "function Get-Process { [CmdletBinding()] param([string[]]$Name, [int[]]$Id) "
+            "if ($Name -contains 'PresentMonService') { return @() }; "
+            "@([pscustomobject]@{ Id = $PID; Name = 'pwsh'; Path = $null; StartTime = (Get-Date).AddMinutes(-5) }) }\n"
+            "function Get-CimInstance { [CmdletBinding()] param([string]$ClassName, [string]$Filter, [string[]]$Property) "
+            "if ($ClassName -eq 'Win32_Process' -and $Filter -match 'ProcessId\\s*=\\s*(\\d+)') { return }; "
+            "if ($ClassName -eq 'Win32_Process') { return @([pscustomobject]@{ ProcessId = $PID; CommandLine = 'pwsh'; Name = 'pwsh.exe'; CreationDate = (Get-Date).AddMinutes(-5) }) }; @() }\n"
+            + marker_ps()
+            + own_record_ps(SEED_SESSION)
+            + presentmon_functions(TEMPLATE) + "\n"
+            "$sweep = Invoke-PresentMonOrphanSweep\n"
+            "Write-Output ('SWEEP=' + ($sweep | ConvertTo-Json -Depth 10 -Compress))\n",
+            encoding="utf-8",
+        )
+        proc = run_pwsh(["-File", str(script)])
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        sweep = json.loads(next(l[6:] for l in proc.stdout.splitlines() if l.startswith("SWEEP=")))
+        self.assertFalse(sweep["ran"], out)
+        self.assertEqual(sweep["skippedReason"], "own_phase_aborted_cleanup", out)
+        self.assertEqual(sweep["actions"], [], out)
+        self.assertEqual((d / "stopped.txt").read_text(encoding="utf-8").strip(), "", out)
 
     # --- mutations: each turns a green row red
     def test_mutation_without_the_liveness_check_a_live_owner_is_swept(self) -> None:

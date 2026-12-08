@@ -2513,40 +2513,32 @@ function Write-AttrCudaPresentMonOwnerRecord {
         } | ConvertTo-Json -Compress
         $nonce = [guid]::NewGuid().ToString('N')
         $tmp = $full + '.' + $nonce + '.tmp'
-        $bak = $full + '.' + $nonce + '.bak'
         $tmpSha = ''
-        $oldSha = ''
-        $movedToBak = $false
         try {
-            if (Test-Path -LiteralPath $full) {
+            $exists = Test-Path -LiteralPath $full
+            if ($exists) {
                 if (Test-Path -LiteralPath $full -PathType Container) { throw "ATTRCUDA_SLOT_OCCUPIED $full is a directory; refusing to overwrite" }
                 try { $occupant = Get-AttrCudaFileId -Path $full } catch { throw "ATTRCUDA_SLOT_OCCUPANT_UNREADABLE $full" }
                 if ($occupant.NumberOfLinks -gt 1) { throw "ATTRCUDA_SLOT_OCCUPIED_MULTI_LINK $full has $($occupant.NumberOfLinks) names; refusing to replace one of them" }
-                $oldSha = (Get-FileHash -LiteralPath $full -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
             }
             [void](Publish-AttrCudaText -Path $tmp -Value $text -ErrorAction Stop)
             $tmpSha = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-            if ($oldSha -ne '') {
-                [void](Publish-AttrCudaFileMoveNonOverwriting -Source $full -Destination $bak -ErrorAction Stop)
-                $movedToBak = $true
-            }
-            [void](Publish-AttrCudaFileMoveNonOverwriting -Source $tmp -Destination $full -ErrorAction Stop)
-            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
-                throw "ATTRCUDA_OWNER_RECORD_MOVE_MISSING $full did not land"
-            }
-            if ($movedToBak) {
-                try { [void](Remove-AttrCudaFileByProof -Path $bak -ExpectedSha256 $oldSha) } catch { }
+            if ($exists) {
+                [void](Publish-AttrCudaFileReplace -TrustedRoot $TrustedRoot -Source $tmp -Destination $full -ErrorAction Stop)
+            } else {
+                [void](Publish-AttrCudaFileMoveNonOverwriting -Source $tmp -Destination $full -ErrorAction Stop)
+                if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+                    throw "ATTRCUDA_OWNER_RECORD_MOVE_MISSING $full did not land"
+                }
             }
         } catch {
-            if ($movedToBak -and (Test-Path -LiteralPath $bak -PathType Leaf) -and -not (Test-Path -LiteralPath $full)) {
-                try { [void](Publish-AttrCudaFileMoveNonOverwriting -Source $bak -Destination $full -ErrorAction Stop) } catch { }
-            }
-            if ($tmpSha -ne '' -and (Test-Path -LiteralPath $tmp -PathType Leaf)) {
-                try { [void](Remove-AttrCudaFileByProof -Path $tmp -ExpectedSha256 $tmpSha) } catch { }
-            }
             $message = [string]$_.Exception.Message
             $result['error'] = if ($message -like 'ATTRCUDA_SLOT_*') { 'slot_refused' } else { 'write_failed' }
             return [pscustomobject]$result
+        } finally {
+            if ($tmpSha -ne '' -and (Test-Path -LiteralPath $tmp -PathType Leaf)) {
+                try { [void](Remove-AttrCudaFileByProof -Path $tmp -ExpectedSha256 $tmpSha) } catch { }
+            }
         }
         # r1 adversary A3: a move that failed without throwing must not read as written: the record is read back and must hold exactly this text (a record that is
         # absent or another writer's reads as not written; an absent record is never swept, the fail-closed outcome)
@@ -2588,14 +2580,23 @@ function Wait-AttrCudaChildProcessExit {
         } else {
             $result['timedOut'] = $true
             $result['confirmedExited'] = $false
-            try { $Process.Kill($true) } catch { $result['error'] = 'kill_failed' }
-            try { [void]$Process.WaitForExit($KillWaitMs) } catch { if ($null -eq $result['error']) { $result['error'] = 'wait_failed' } }
-            try {
-                $result['confirmedExited'] = [bool]$Process.HasExited
-                if ($result['confirmedExited']) { $result['exitCode'] = $Process.ExitCode }
-            } catch {
-                $result['confirmedExited'] = $false
-                if ($null -eq $result['error']) { $result['error'] = 'exit_check_failed' }
+            $alreadyExitedBeforeKill = $false
+            try { $alreadyExitedBeforeKill = [bool]$Process.HasExited } catch { $alreadyExitedBeforeKill = $false }
+            if ($alreadyExitedBeforeKill) {
+                $result['confirmedExited'] = $true
+                try { $result['exitCode'] = $Process.ExitCode } catch { }
+            } else {
+                $killFailed = $false
+                try { $Process.Kill($true) } catch { $killFailed = $true; $result['error'] = 'kill_failed' }
+                try { [void]$Process.WaitForExit($KillWaitMs) } catch { if ($null -eq $result['error']) { $result['error'] = 'wait_failed' } }
+                try {
+                    $hasExited = [bool]$Process.HasExited
+                    $result['confirmedExited'] = (-not $killFailed) -and $hasExited
+                    if ($hasExited) { $result['exitCode'] = $Process.ExitCode }
+                } catch {
+                    $result['confirmedExited'] = $false
+                    if ($null -eq $result['error']) { $result['error'] = 'exit_check_failed' }
+                }
             }
         }
     } catch {
@@ -3342,6 +3343,38 @@ function Publish-AttrCudaFileMoveNonOverwriting {
         throw "ATTRCUDA_NONOVERWRITE_DESTINATION_EXISTS $slot already exists: $($_.Exception.Message)"
     }
     return $slot
+}
+
+function Publish-AttrCudaFileReplace {
+    <#
+    .SYNOPSIS
+    Atomically replace an existing single-link non-reparse file under a trusted root using [IO.File]::Replace.
+    .DESCRIPTION
+    BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1 r3 (Codex K6 final #2): keeps an existing destination continuously
+    present on disk across replacement (no temp rename-aside gap). Refuses missing destination/source,
+    directories, reparse points below -TrustedRoot, and multi-link files before invoking [IO.File]::Replace($src, $full, $null).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$TrustedRoot,
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+
+    $full = Assert-AttrCudaNoLinkBelowRoot -TrustedRoot $TrustedRoot -Path $Destination
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+        throw "ATTRCUDA_REPLACE_DESTINATION_MISSING $full does not exist"
+    }
+    try { $occupant = Get-AttrCudaFileId -Path $full } catch { throw "ATTRCUDA_SLOT_OCCUPANT_UNREADABLE $full" }
+    if ($occupant.NumberOfLinks -gt 1) {
+        throw "ATTRCUDA_SLOT_OCCUPIED_MULTI_LINK $full has $($occupant.NumberOfLinks) names; refusing to replace one of them"
+    }
+    $src = Assert-AttrCudaNoLinkBelowRoot -TrustedRoot $TrustedRoot -Path $Source
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+        throw "ATTRCUDA_REPLACE_SOURCE_MISSING $src does not exist"
+    }
+    [IO.File]::Replace($src, $full, [NullString]::Value)
+    return $full
 }
 
 function Publish-AttrCudaDirectoryMoveNonOverwriting {
@@ -9442,6 +9475,7 @@ Export-ModuleMember -Function `
     Wait-AttrCudaChildProcessExit, `
     Publish-AttrCudaFileMove, `
     Publish-AttrCudaFileMoveNonOverwriting, `
+    Publish-AttrCudaFileReplace, `
     Publish-AttrCudaDirectoryMoveNonOverwriting, `
     New-AttrCudaDirectory, `
     Remove-AttrCudaPartialFile, `

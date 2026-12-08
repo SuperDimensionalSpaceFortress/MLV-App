@@ -1054,7 +1054,8 @@ $embeddedFunctions = $embeddedFunctions + "`r`n# UM-PRESENTMON-ORPHAN-SWEEP-1 >>
     'Start-AttrCudaMonotonicClock',
     'Wait-AttrCudaChildProcessExit',
     'Assert-AttrCudaNonOverwritingFileSlot',
-    'Publish-AttrCudaFileMoveNonOverwriting'
+    'Publish-AttrCudaFileMoveNonOverwriting',
+    'Publish-AttrCudaFileReplace'
 )) +"`r`n# UM-PRESENTMON-ORPHAN-SWEEP-1 <<<"
 # VENUE-SESSION-LOCKED-REFUSAL-1: the console-lock read Start-AttrCudaDisplayWake makes first and the keep-alive loop re-reads every
 # tick, spliced inside its own sentinel brackets for the same byte-identity reason as the splice above.
@@ -2006,7 +2007,7 @@ function Get-PresentMonMarkerTopLevelKeyState([string]$Text) {
             if (-not $closed) { return $res }
             if ($isTopKey) {
                 $rawKey = $Text.Substring($keyStart, $i - $keyStart)
-                if ($rawKey -cmatch '(?<!\\)(?:\\\\)*\\u') { return $res }
+                if ($rawKey -cmatch '\\') { return $res }
                 if ($seenTopKeys.ContainsKey($rawKey)) { return $res }
                 $seenTopKeys[$rawKey] = $true
                 if (Test-PresentMonOrdinalText $rawKey 'jobId') { $jobIdSeen = $true }
@@ -2298,7 +2299,7 @@ function Get-PresentMonOwnActionError([string]$Method, $ActionResult) {
 function Invoke-PresentMonOwnSessionSweep() {
     # the own-name phase (see the header above Test-PresentMonOrdinalText). Its record is the sweep record's ownPhase; it never throws (an unexpected failure lands in error,
     # one candidate's in its own entry: r1 adversary A6). Its text is typed and path-free (r1 adversary pass 2 A10)
-    $phase = [ordered]@{ ran = $false; skippedReason = $null; sessions = @(); foreignBefore = @(); foreignAfter = @(); foreignLost = @(); foreignBeforeCount = 0; foreignAfterCount = 0; foreignLostCount = 0; intelServicePidsBefore = @(); intelServicePidsAfter = @(); intelCensusError = $null; listAttempts = 0; listError = $null; tokens = @(); error = $null }
+    $phase = [ordered]@{ ran = $false; skippedReason = $null; abortedCleanup = $false; sessions = @(); foreignBefore = @(); foreignAfter = @(); foreignLost = @(); foreignBeforeCount = 0; foreignAfterCount = 0; foreignLostCount = 0; intelServicePidsBefore = @(); intelServicePidsAfter = @(); intelCensusError = $null; listAttempts = 0; listError = $null; tokens = @(); error = $null }
     try {
         if ([string]$Root -eq '') { $phase['skippedReason'] = 'agent_root_unset'; return $phase }
         # r2 (r1 adversary pass 3 A4): the budget runs on a monotonic Stopwatch (Start-AttrCudaMonotonicClock, spliced from the module), never on the wall clock
@@ -2373,6 +2374,7 @@ function Invoke-PresentMonOwnSessionSweep() {
                             if ($null -ne $terminateConfirmedVal -and -not [bool]$terminateConfirmedVal) {
                                 $entry['verdict'] = 'stop_failed_terminate_unconfirmed'
                                 $abortedCleanup = $true
+                                $phase['abortedCleanup'] = $true
                             } else {
                                 $afterTerminate = Get-PresentMonEtsListing
                                 $state = Get-PresentMonSessionListedState $afterTerminate $name
@@ -2391,6 +2393,7 @@ function Invoke-PresentMonOwnSessionSweep() {
                                         if ($null -ne $stopConfirmedVal -and -not [bool]$stopConfirmedVal) {
                                             $entry['verdict'] = 'stop_failed'
                                             $abortedCleanup = $true
+                                            $phase['abortedCleanup'] = $true
                                         } else {
                                             $afterStop = Get-PresentMonEtsListing
                                             $state = Get-PresentMonSessionListedState $afterStop $name
@@ -2475,6 +2478,10 @@ function Invoke-PresentMonOrphanSweep() {
     $record =[ordered]@{ ran = $false; skippedReason = $null; abortedReason = $null; abortedBefore = $null; livePresentMonProcessIds = @(); livePresentMonProcesses = @(); excludedPresentMonProcesses = @(); listed = @(); matchingListingLines = @(); listAttempts = 0; actions = @(); remaining = @(); newlyListed = @(); listError = $null; error = $null; scope = $null; deferred = @(); unreadableCommandLineCount = $null; commandLineError = $null; unidentifiedCaptureOwners = @(); unidentifiedCaptureOwnerIds = @(); unidentifiedNonOwnership = $null }
     # BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1: the own-name phase runs first, before the process snapshot (it never throws); everything below is the legacy sweep, unchanged
     $record['ownPhase'] = Invoke-PresentMonOwnSessionSweep
+    if ($null -ne $record['ownPhase'] -and $record['ownPhase'].Contains('abortedCleanup') -and [bool]$record['ownPhase']['abortedCleanup']) {
+        $record['skippedReason'] = 'own_phase_aborted_cleanup'
+        return $record
+    }
     # r8 (r7 adversary A1): the sweep's own start instant, read before its first snapshot -- the Intel parent identity needs both creation stamps strictly before it
     $script:presentMonSweepStartUtc = (Get-Date).ToUniversalTime()
     try {
