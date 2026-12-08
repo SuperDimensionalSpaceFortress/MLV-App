@@ -804,6 +804,17 @@ class KeyR5SystemImportBaselineTests(_Tmp):
         self.put_backend([("KERNEL32.dll", ["MlvUnbaselinedKernel32Symbol"])])
         self.refused_with("system-import-unbaselined", "kernel32.dll!MlvUnbaselinedKernel32Symbol")
 
+    def test_r9_crt_runtime_and_string_cuda_backend_symbols_are_baselined(self) -> None:
+        self.put_backend([
+            ("api-ms-win-crt-runtime-l1-1-0.dll", ["_invoke_watson"]),
+            ("api-ms-win-crt-string-l1-1-0.dll", ["strlen", "wcslen"]),
+        ])
+        self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["bundled"], [])
+        self.put_backend([("api-ms-win-crt-runtime-l1-1-0.dll", ["_mlv_unbaselined_runtime_symbol"])])
+        self.refused_with("system-import-unbaselined", "api-ms-win-crt-runtime-l1-1-0.dll!_mlv_unbaselined_runtime_symbol")
+        self.put_backend([("api-ms-win-crt-string-l1-1-0.dll", ["_mlv_unbaselined_string_symbol"])])
+        self.refused_with("system-import-unbaselined", "api-ms-win-crt-string-l1-1-0.dll!_mlv_unbaselined_string_symbol")
+
 
 @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell 7")
 class BuildScriptCudaRootGuardTests(unittest.TestCase):

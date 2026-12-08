@@ -175,8 +175,8 @@ SYSTEM_IMPORT_BASELINE: dict[str, frozenset[str]] = {
     "api-ms-win-crt-runtime-l1-1-0.dll": _symbols("""
         _beginthreadex _cexit _configure_narrow_argv _crt_atexit _endthreadex _errno _execute_onexit_table
         _initialize_narrow_environment _initialize_onexit_table _initterm _initterm_e
-        _invalid_parameter_noinfo_noreturn _register_onexit_function _seh_filter_dll _set_new_handler abort
-        terminate
+        _invalid_parameter_noinfo_noreturn _invoke_watson _register_onexit_function _seh_filter_dll
+        _set_new_handler abort terminate
     """),
     "api-ms-win-crt-stdio-l1-1-0.dll": _symbols("""
         __acrt_iob_func __stdio_common_vfprintf __stdio_common_vsprintf __stdio_common_vsprintf_s
@@ -185,7 +185,8 @@ SYSTEM_IMPORT_BASELINE: dict[str, frozenset[str]] = {
     """),
     "api-ms-win-crt-string-l1-1-0.dll": _symbols("""
         __strncnt _wcsdup isalnum isdigit islower isspace isupper iswalnum iswdigit iswspace iswxdigit
-        isxdigit strcmp strcpy_s strcspn strncmp strncpy tolower wcscpy_s wcsncmp wcsnlen
+        isxdigit strcmp strcpy_s strcspn strlen strncmp strncpy tolower wcscpy_s wcslen wcsncmp
+        wcsnlen
     """),
     "api-ms-win-crt-time-l1-1-0.dll": _symbols("_Getdays _Getmonths _Gettnames _Strftime _W_Getdays _W_Getmonths _W_Gettnames _Wcsftime _time64"),
     "api-ms-win-crt-utility-l1-1-0.dll": _symbols("rand_s"),
