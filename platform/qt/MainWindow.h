@@ -47,6 +47,7 @@
 #include "PlaybackPrepOwnership.h"
 #include "PlaybackPresentTrace.h"
 #include "PlaybackScopesDuringPlayback.h"
+#include "PlaybackAutoHideEditPanelPolicy.h"
 #include "PlaybackSlipHistogram.h"
 #include "PlaybackStartupSplit.h"
 #include "PlaybackGpuClockKickPolicy.h"
@@ -449,6 +450,7 @@ private slots:
     void on_actionPlaybackScopesHide_triggered();
     void on_actionPlaybackScopesThrottled_triggered();
     void on_actionPlaybackScopesLive_triggered();
+    void on_actionAutoHideEditPanelDuringPlayback_triggered();
     void on_actionPlaybackAutoTarget24_triggered();
     void on_actionPlaybackAutoTarget30_triggered();
     void on_actionPlaybackAutoTarget60_triggered();
@@ -1318,6 +1320,9 @@ private:
     // PLAYBACK-SCOPES-OPTION-1: the "Scopes During Playback" mode in effect, cached so the per-frame
     // policy reads never touch the settings store (refreshed at start and on every menu change).
     PlaybackScopesMode m_playbackScopesMode = PlaybackScopesSettings::kDefaultMode();
+    // PLAYBACK-AUTOHIDE-EDIT-PANEL-1: temporary windowed playback auto-hide state for dockWidgetEdit.
+    playback_autohide_edit_panel::EditPanelPlaybackState m_autoHideEditPanelState;
+    bool m_programmaticEditPanelToggle = false;
     uint64_t m_playbackScopeUpdateCount = 0;
     uint64_t m_playbackScopeSkipCount = 0;
     uint64_t m_playbackAudioSyncRequestCount = 0;
@@ -2408,6 +2413,8 @@ private:
     bool gpuPlaybackReconTextureRouteEligibleAtScaleOne( void ) const;
     bool scopeDisplayConsumesPresentedPixels( bool editAreaVisible ) const;
     void applyPlaybackScopesMode( PlaybackScopesMode mode, bool persist );
+    void setEditPanelVisibleProgrammatically( bool visible );
+    void syncAutoHideEditPanelForPlayback( bool playing );
     MainWindowGpuPreviewPolicyState gpuPreviewPolicyForCurrentScopeState(
         bool includeVisibleScopes ) const;
     bool visibleScopesBlockGpuTexturePlayback( void ) const;

@@ -434,6 +434,7 @@ HEADERS += MainWindow.h \
            ViewerMouseRetrievalHook.h \
            LookLabelOverlay.h \
            PlaybackScopesDuringPlayback.h \
+           PlaybackAutoHideEditPanelPolicy.h \
            PlayerShortcutBinding.h \
            PlayerTransportToolbar.h \
            DisplayDeviceMapping.h \
