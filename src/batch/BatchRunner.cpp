@@ -2373,7 +2373,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         return result;
     }
     const QString clipRoot = clipFolderFinal.left( clipFolderCut );
-    QLockFile clipFolderLock( clipFolderLockPath( clipFolderFinal ) );
+    QLockFile clipFolderLock( ::clipFolderLockPath( clipFolderFinal ) );
     clipFolderLock.setStaleLockTime( 0 );
     const bool clipFolderLocked = clipFolderLock.tryLock( 0 );
     if( !batch_resume::clipFolderLockAdmits( clipFolderLocked, static_cast<int>( clipFolderLock.error() ) ) )
