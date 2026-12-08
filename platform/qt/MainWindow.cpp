@@ -28,6 +28,7 @@
 #include "PlayerTransportToolbar.h"
 #include "AutomationSettings.h"
 #include "PlaybackEnvFlags.h"
+#include "WindowsFullscreenBorderPolicy.h"
 #include "LogLineField.h"
 #include "PlaybackFrameRange.h"
 #include "PlaybackGatePolicy.h"
@@ -76,6 +77,9 @@ extern "C" {
 #include <QScrollBar>
 #include <QScreen>
 #include <QWindow>
+#if defined(Q_OS_WIN) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+#include <qpa/qplatformwindow_p.h>
+#endif
 #include "DisplayDeviceMapping.h"
 #include <QMimeData>
 #include <QUrl>
@@ -107,6 +111,44 @@ namespace
 static QString bool01( bool value )
 {
     return value ? QStringLiteral("1") : QStringLiteral("0");
+}
+
+// WINDOWS-FULLSCREEN-HDR-BORDER-1: keep WS_BORDER on fullscreen top-level HWNDs on Windows so
+// DWM composition stays active and NVIDIA/Windows OpenGL fullscreen promotion cannot disable HDR
+// or blank monitors. Set MLVAPP_WINDOWS_FULLSCREEN_BORDER=0 to disable for A/B comparison.
+static void applyWindowsFullscreenBorderPreference( QWidget *windowWidget )
+{
+#if defined(Q_OS_WIN) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    const QByteArray rawEnv = qgetenv( windows_fullscreen_border::kEnvVarName );
+    const windows_fullscreen_border::Decision decision =
+        windows_fullscreen_border::evaluate( rawEnv.isNull() ? nullptr : rawEnv.constData() );
+    static bool loggedInvalidEnv = false;
+    if( decision.invalidEnv && !loggedInvalidEnv )
+    {
+        loggedInvalidEnv = true;
+        qWarning() << windows_fullscreen_border::kEnvVarName
+                   << "has unrecognized value; keeping default enabled";
+    }
+    if( !windowWidget ) return;
+    QWidget *topLevel = windowWidget->window();
+    if( !topLevel ) return;
+    QWindow *handle = topLevel->windowHandle();
+    if( !handle )
+    {
+        // Ensure the native QWindow/QWindowsWindow exists before showFullScreen() enters WS_POPUP.
+        (void)topLevel->winId();
+        handle = topLevel->windowHandle();
+    }
+    if( handle )
+    {
+        if( auto *winWindow = handle->nativeInterface<QNativeInterface::Private::QWindowsWindow>() )
+        {
+            winWindow->setHasBorderInFullScreen( decision.enabled );
+        }
+    }
+#else
+    Q_UNUSED( windowWidget )
+#endif
 }
 
 // PLAYBACK-CLIP-LENGTH-ENFORCE-4 r2 (sol BLOCKER): the per-run nonce the launcher handed this process
@@ -28133,6 +28175,7 @@ void MainWindow::on_actionFullscreen_triggered( bool checked )
         ui->actionShowEditArea->setEnabled( false );
         ui->actionShowSessionArea->setEnabled( false );
         ui->actionShowAudioTrack->setEnabled( false );
+        applyWindowsFullscreenBorderPreference( this );
         this->showFullScreen();
     }
     else

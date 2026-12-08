@@ -17,6 +17,7 @@ else{
 }
 
 greaterThan(QT_MAJOR_VERSION, 4): QT += widgets
+win32:greaterThan(QT_MAJOR_VERSION, 5): QT += gui-private
 
 win32: TARGET = "MLVApp"
 linux-g++*: TARGET = "mlvapp"
@@ -415,6 +416,7 @@ HEADERS += MainWindow.h \
            PlaybackGpuClockKickPolicy.h \
            PlaybackAudioGate.h \
            PlaybackEnvFlags.h \
+           WindowsFullscreenBorderPolicy.h \
            LogLineField.h \
            PlaybackWorkerJoin.h \
            PlaybackPrepInFlightGate.h \
