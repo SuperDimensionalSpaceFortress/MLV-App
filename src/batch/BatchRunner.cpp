@@ -911,6 +911,62 @@ int BatchRunner::withdrawStaleLevelsRecord( const QString &clipRoot,
     return static_cast<int>( outcome );
 }
 
+static BatchRunner::ExportLoopMlvMutatorForTests s_exportLoopMlvMutatorForTests = nullptr;
+static bool s_overrideExporterCaptureForTests = false;
+static int s_overrideExporterBlackForTests = -1;
+static int s_overrideExporterWhiteForTests = -1;
+
+void BatchRunner::setExportLoopMlvMutatorForTests( ExportLoopMlvMutatorForTests fn )
+{
+    s_exportLoopMlvMutatorForTests = fn;
+}
+
+void BatchRunner::setExporterCaptureOverrideForTests( bool enabled, int frozenBlack, int frozenWhite )
+{
+    s_overrideExporterCaptureForTests = enabled;
+    s_overrideExporterBlackForTests = frozenBlack;
+    s_overrideExporterWhiteForTests = frozenWhite;
+}
+
+bool BatchRunner::postExportDngLevelsOk( const QString &clipRoot,
+                                         const QString &baseName,
+                                         mlvObject_t *mlvObject,
+                                         uint32_t cutIn,
+                                         uint32_t cutOut,
+                                         bool haveFrozenExpectedLevels,
+                                         int expectedBlack,
+                                         int expectedWhite,
+                                         int maxAllowedMissing )
+{
+    /* Fail closed whenever a valid frozen expected pair could not be captured: never skip expected-pair
+     * checking under an active .rawlevels vouch. */
+    if( !haveFrozenExpectedLevels || expectedWhite <= 0 || !mlvObject || cutIn == 0 || cutOut < cutIn || maxAllowedMissing < 0 )
+        return false;
+    int missingCount = 0;
+    int checkedCount = 0;
+    bool firstSet = false;
+    int firstBlack = -1;
+    int firstWhite = -1;
+    for( uint32_t fi = cutIn - 1; fi < cutOut; ++fi )
+    {
+        const QString framePath = QDir( clipRoot + QStringLiteral("/") + baseName ).filePath(
+            QStringLiteral("%1_%2.dng").arg( baseName,
+                                             QStringLiteral("%1").arg( getMlvFrameNumber( mlvObject, fi ), 6, 10, QChar('0') ) ) );
+        if( !QFileInfo( framePath ).isFile() )
+        {
+            if( ++missingCount > maxAllowedMissing ) return false;
+            continue;
+        }
+        int b = -1, w = -1;
+        if( !readDngRawLevels( framePath, &b, &w ) ) return false;
+        if( b != expectedBlack || w != expectedWhite ) return false;
+        if( !firstSet ) { firstBlack = b; firstWhite = w; firstSet = true; }
+        else if( b != firstBlack || w != firstWhite ) return false;
+        ++checkedCount;
+    }
+    return checkedCount > 0;
+}
+
 /* adversary 6689da93 A1: whether the folder a resume sweep runs in is on network storage (see the header) */
 static bool resumeSweepFolderIsShared( const QString &folder )
 {
@@ -2550,6 +2606,9 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     /* r16 (adversary dcdaa39e A6): the properties digest the record names, compared again once the export ends */
     const std::string propertiesAtPublish = dngPropertiesDigest();
     const bool recordMayVouch = batch_resume::levelsRecordMayVouch( propertiesAtPublish );
+    int frozenExpectedBlack = -1;
+    int frozenExpectedWhite = -1;
+    bool haveFrozenExpectedLevels = false;
     const int cdngCodecProfile =
         CODEC_CDNG + normalizedBatchCdngCodecOffset( BatchContext::cdngCodecOffset() );
     {
@@ -2577,14 +2636,14 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
          * DNGs, uniformly wrong prefixes, and mixed frames). */
         if( !priorRecord.empty() && priorRecord == levelsRecord && ( resumeAllPresent || effectiveCutIn > cutIn ) )
         {
-            int expectedBlack = -1;
-            int expectedWhite = -1;
-            if( !expectedDngRawLevels( mlvObject, receipt->rawFixesEnabled(), lookAssistApplied, &expectedBlack, &expectedWhite ) )
+            if( !expectedDngRawLevels( mlvObject, receipt->rawFixesEnabled(), lookAssistApplied,
+                                       &frozenExpectedBlack, &frozenExpectedWhite ) )
             {
                 priorRecord = "levels-unreadable";
             }
             else
             {
+                haveFrozenExpectedLevels = true;
                 const uint32_t creditEnd = resumeAllPresent ? cutOut : ( effectiveCutIn - 1 );
                 for( uint32_t fi = cutIn - 1; fi < creditEnd; ++fi )
                 {
@@ -2592,7 +2651,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                         QStringLiteral("%1_%2.dng").arg( baseName,
                                                          QStringLiteral("%1").arg( getMlvFrameNumber( mlvObject, fi ), 6, 10, QChar('0') ) ) );
                     int b = -1, w = -1;
-                    if( !readDngRawLevels( framePath, &b, &w ) || b != expectedBlack || w != expectedWhite )
+                    if( !readDngRawLevels( framePath, &b, &w ) || b != frozenExpectedBlack || w != frozenExpectedWhite )
                     {
                         priorRecord = "levels-mismatch";
                         break;
@@ -2706,6 +2765,16 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     /* Print runtime FINGERPRINT — proves settings reached the pipeline */
     ReceiptApplier::printFingerprint( mlvObject, processingObject );
 
+    /* r19 (Codex K6 delta): freeze the pre-export expected (BlackLevel, WhiteLevel) from frame 0 BEFORE export
+     * runs (matching CdngSequenceExport's frozen frame-0 Look Assist overrides), rather than reading mutable
+     * post-export llrawproc levels after later frames may have updated them. */
+    if( recordMayVouch && !haveFrozenExpectedLevels )
+    {
+        haveFrozenExpectedLevels = expectedDngRawLevels(
+            mlvObject, receipt->rawFixesEnabled(), lookAssistApplied,
+            &frozenExpectedBlack, &frozenExpectedWhite );
+    }
+
     /* Export CDNG sequence */
     bool propertiesObservedChanged = false;
     const bool verboseExport = BatchContext::isVerbose();
@@ -2721,8 +2790,12 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         }
         if( recordMayVouch && dngPropertiesDigest() != propertiesAtPublish )
             propertiesObservedChanged = true;
+        if( s_exportLoopMlvMutatorForTests )
+            s_exportLoopMlvMutatorForTests( mlvObject, framesDone );
         return true;
     };
+    int exporterFrozenBlack = -1;
+    int exporterFrozenWhite = -1;
     result = CdngSequenceExport::exportCdngSequence(
         mlvObject,
         clipRoot,             /* r17 (adversary 25011b28 A5): the locked folder's final path */
@@ -2742,8 +2815,12 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         receipt->rawFixesEnabled(), /* from receipt */
         exportProgress,
         lookAssistApplied,
-        receipt->exposure()
+        receipt->exposure(),
+        &exporterFrozenBlack,
+        &exporterFrozenWhite
     );
+    if( s_exportLoopMlvMutatorForTests )
+        s_exportLoopMlvMutatorForTests( mlvObject, -1 );
     /* r16 (adversary dcdaa39e A6): dng_fill_header re-reads the properties file for every frame, so a file that changed
      * during the export left frames written under different levels beneath a record naming one digest (and, once the file
      * was restored, a --resume reported the mixed folder already_complete). Then the record is withdrawn and the clip
@@ -2754,34 +2831,42 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     bool dngLevelsChanged = false;
     if( recordMayVouch )
     {
-        const bool checkExpected = mlvObject->llrawproc && mlvObject->llrawproc->dng_white_level > 0;
-        const int expectedBlack = checkExpected ? mlvObject->llrawproc->dng_black_level : -1;
-        const int expectedWhite = checkExpected ? mlvObject->llrawproc->dng_white_level : -1;
-        bool firstSet = false;
-        int firstBlack = -1;
-        int firstWhite = -1;
-        for( uint32_t fi = cutIn - 1; fi < cutOut; ++fi )
+        if( s_overrideExporterCaptureForTests )
         {
-            const QString framePath = QDir( clipRoot + QStringLiteral("/") + baseName ).filePath(
-                QStringLiteral("%1_%2.dng").arg( baseName,
-                                                 QStringLiteral("%1").arg( getMlvFrameNumber( mlvObject, fi ), 6, 10, QChar('0') ) ) );
-            if( !QFileInfo( framePath ).isFile() ) continue;
-            int b = -1, w = -1;
-            if( !readDngRawLevels( framePath, &b, &w ) )
+            exporterFrozenBlack = s_overrideExporterBlackForTests;
+            exporterFrozenWhite = s_overrideExporterWhiteForTests;
+        }
+        const bool completedExport = result.success;
+        const bool exporterCaptured = exporterFrozenWhite > 0;
+        if( completedExport && !exporterCaptured )
+        {
+            /* Fail closed: a completed export must return a valid positive frame-0 pair from CdngSequenceExport. */
+            dngLevelsChanged = true;
+        }
+        else if( exporterCaptured )
+        {
+            if( haveFrozenExpectedLevels && frozenExpectedWhite > 0
+             && ( exporterFrozenBlack != frozenExpectedBlack || exporterFrozenWhite != frozenExpectedWhite ) )
             {
                 dngLevelsChanged = true;
-                break;
             }
-            if( checkExpected && ( b != expectedBlack || w != expectedWhite ) )
+            else
             {
-                dngLevelsChanged = true;
-                break;
+                frozenExpectedBlack = exporterFrozenBlack;
+                frozenExpectedWhite = exporterFrozenWhite;
+                haveFrozenExpectedLevels = true;
             }
-            if( !firstSet ) { firstBlack = b; firstWhite = w; firstSet = true; }
-            else if( b != firstBlack || w != firstWhite )
+        }
+        if( !dngLevelsChanged )
+        {
+            const int maxAllowedMissing = completedExport
+                ? std::max( 0, result.framesSkipped )
+                : static_cast<int>( cutOut >= cutIn ? ( cutOut - cutIn + 1 ) : 0 );
+            if( !BatchRunner::postExportDngLevelsOk( clipRoot, baseName, mlvObject, cutIn, cutOut,
+                                                     haveFrozenExpectedLevels, frozenExpectedBlack, frozenExpectedWhite,
+                                                     maxAllowedMissing ) )
             {
                 dngLevelsChanged = true;
-                break;
             }
         }
     }
@@ -2800,9 +2885,12 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                 QStringLiteral("%1_%2.dng").arg( baseName,
                                                  QStringLiteral("%1").arg( getMlvFrameNumber( mlvObject, fi ), 6, 10, QChar('0') ) ) );
         }
+        const bool preservePrimaryError = !result.success && !result.errorMessage.isEmpty();
+        QString withdrawMsg;
         result.success = false;
-        BatchRunner::withdrawStaleLevelsRecord( clipRoot, baseName, levelsRecordPath, rangeFrames, &result.errorMessage );
-        BatchLogger::err( QStringLiteral("[BATCH] WARNING %1: %2\n").arg( baseName, result.errorMessage ) );
+        BatchRunner::withdrawStaleLevelsRecord( clipRoot, baseName, levelsRecordPath, rangeFrames, &withdrawMsg );
+        if( !preservePrimaryError ) result.errorMessage = withdrawMsg;
+        BatchLogger::err( QStringLiteral("[BATCH] WARNING %1: %2\n").arg( baseName, withdrawMsg ) );
     }
     /* Clean up */
     freeMlvObject( mlvObject );

@@ -113,8 +113,12 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
     bool rawFixEnabled,
     ProgressCallback progressCallback,
     bool applyLookAssistDngDefaults,
-    int lookAssistExposure)
+    int lookAssistExposure,
+    int *frozenBlackLevel,
+    int *frozenWhiteLevel)
 {
+    if( frozenBlackLevel ) *frozenBlackLevel = -1;
+    if( frozenWhiteLevel ) *frozenWhiteLevel = -1;
     ProcessResult result;
     QElapsedTimer timer;
     timer.start();
@@ -240,6 +244,11 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
     }
     getMlvProcessedFrame16( mlvObject, 0, imgBuffer, mlvappEffectiveWorkerThreadCount() );
     free( imgBuffer );
+    if( mlvObject->llrawproc )
+    {
+        if( frozenBlackLevel ) *frozenBlackLevel = mlvObject->llrawproc->dng_black_level;
+        if( frozenWhiteLevel ) *frozenWhiteLevel = mlvObject->llrawproc->dng_white_level;
+    }
 
     if( applyLookAssistDngDefaults )
     {

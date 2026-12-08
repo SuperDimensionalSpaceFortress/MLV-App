@@ -635,8 +635,10 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
          * a one-frame Fast Open view abstains). */
         const int framesNeeded = 2;
         const int blackInEffect = verdict.blackToApply;
-        const int tolW = std::max( 64 / s,
-                                   static_cast<int>( std::lround( 0.02 * std::max( 0, input.headerWhite - blackInEffect ) ) ) );
+        const int tolW = std::max(
+            64 / s,
+            static_cast<int>( std::lround( 0.02 * std::max<int64_t>(
+                0, static_cast<int64_t>( input.headerWhite ) - static_cast<int64_t>( blackInEffect ) ) ) ) );
         if( brighterThanEdge )
         {
             verdict.white = Decision::Abstain;
@@ -662,7 +664,7 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
             {
                 verdict.white = Decision::Agrees;
             }
-            else if( headerWhite64 < p - tolW )
+            else if( headerWhite64 < static_cast<int64_t>( p ) - tolW )
             {
                 verdict.white = Decision::Abstain;
                 verdict.whiteReason = QStringLiteral( "header_below_clip" );
@@ -1000,7 +1002,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
     /* adversary A21 (e490bb98): a header pin is honoured for every clip, validatable or not. */
     if( r.sourceBefore == SourceHeaderPinned && !forced && input.headerWhite > 0 )
     {
-        receipt->setRawBlack( input.headerBlack * 10 );
+        receipt->setRawBlack( scaleBlackX10( input.headerBlack ) );
         receipt->setRawWhite( input.headerWhite );
         r.action = QStringLiteral( "header_pinned" );
         return finish();

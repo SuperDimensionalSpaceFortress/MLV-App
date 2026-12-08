@@ -7,6 +7,11 @@
 #include "../../src/batch/BatchLogger.h"
 #include "../../src/batch/BatchProgressJson.h"
 #include "../../src/batch/BatchTypes.h"
+#include "../../src/batch/RawLevelsValidator.h"
+#include "../../src/batch/ReceiptApplier.h"
+#include "../../src/batch/ReceiptLoader.h"
+#include "../../src/batch/WorkerThreadCount.h"
+#include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/dng/dng.h"
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
@@ -1161,8 +1166,8 @@ TEST(BatchRunnerCli, ResumeSweepsAHiddenDeadPartial)
 }
 
 namespace {
-/* The WhiteLevel tag (50717) of a DNG's IFD0, where dng.c writes it; -1 when absent or unreadable. */
-long long dngWhiteLevel(const QString &path)
+/* An IFD0 tag value (50714 BlackLevel, 50717 WhiteLevel) where dng.c writes it; -1 when absent or unreadable. */
+long long dngIfdTagValue(const QString &path, long long targetTag)
 {
     QFile f(path);
     if( !f.open(QIODevice::ReadOnly) ) return -1;
@@ -1186,11 +1191,14 @@ long long dngWhiteLevel(const QString &path)
     for( long long i = 0; i < n; ++i )
     {
         const long long e = ifd + 2 + 12 * i;
-        if( u16(e) != 50717 ) continue;
+        if( u16(e) != targetTag ) continue;
         return u16(e + 2) == 3 ? u16(e + 8) : u32(e + 8);
     }
     return -1;
 }
+
+long long dngBlackLevel(const QString &path) { return dngIfdTagValue(path, 50714); }
+long long dngWhiteLevel(const QString &path) { return dngIfdTagValue(path, 50717); }
 
 /* The fixture receipt with hand-set RAW levels (source 2 = User): black 2048 (in tenths) and the given white. */
 bool writeLevelsReceipt(const QString &path, int white)
@@ -2201,8 +2209,111 @@ TEST(BatchRunnerCli, R18K1_SingleFrameAndUniformlyWrongPrefixRejectedOnResume)
 
 /* ---- r19: Codex K6 delta (post-export Look Assist verification uses frozen pre-export levels) ------------------------ */
 
-/* r19: headless Look Assist freezes frame-0 DNG overrides across the exported sequence; both the full export and a
- * subsequent --resume must verify written DNGs against those frozen levels cleanly. */
+/* r19: headless Look Assist freezes frame-0 DNG overrides across the exported sequence; if mutable llrawproc levels
+ * change during the export loop (simulated deterministically via the export-loop hook), post-export verification must
+ * validate written DNGs against the frozen frame-0 pair (NOT the mutated post-export live levels), AND fail closed when
+ * no frozen expected pair is available. */
+namespace {
+int s_r19MutatorCalls = 0;
+int s_r19MutatedBlack = -1;
+int s_r19MutatedWhite = -1;
+QString s_r19DeleteFrameOnDone;
+QString s_r19DeleteFolderDngsOnDone;
+
+void mutateLiveRawLevelsAfterFrame0(mlvObject_t *mlvObject, int framesDone)
+{
+    if( !mlvObject || !mlvObject->llrawproc || framesDone < 1 ) return;
+    ++s_r19MutatorCalls;
+    mlvObject->llrawproc->dng_black_level += 111;
+    mlvObject->llrawproc->dng_white_level += 2222;
+    s_r19MutatedBlack = mlvObject->llrawproc->dng_black_level;
+    s_r19MutatedWhite = mlvObject->llrawproc->dng_white_level;
+}
+
+void removeFrameOnPostExport(mlvObject_t * /*mlvObject*/, int framesDone)
+{
+    if( framesDone != -1 ) return;
+    if( !s_r19DeleteFrameOnDone.isEmpty() )
+        QFile::remove(s_r19DeleteFrameOnDone);
+    if( !s_r19DeleteFolderDngsOnDone.isEmpty() )
+    {
+        for( const QString &name : QDir(s_r19DeleteFolderDngsOnDone).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files) )
+            QFile::remove(QDir(s_r19DeleteFolderDngsOnDone).filePath(name));
+    }
+}
+
+struct ExportLoopMutatorScope
+{
+    explicit ExportLoopMutatorScope(BatchRunner::ExportLoopMlvMutatorForTests fn)
+    {
+        s_r19MutatorCalls = 0;
+        s_r19MutatedBlack = -1;
+        s_r19MutatedWhite = -1;
+        BatchRunner::setExportLoopMlvMutatorForTests(fn);
+    }
+    ~ExportLoopMutatorScope()
+    {
+        s_r19DeleteFrameOnDone.clear();
+        s_r19DeleteFolderDngsOnDone.clear();
+        BatchRunner::setExportLoopMlvMutatorForTests(nullptr);
+    }
+};
+
+struct ExporterCaptureOverrideScope
+{
+    ExporterCaptureOverrideScope(int b, int w) { BatchRunner::setExporterCaptureOverrideForTests(true, b, w); }
+    ~ExporterCaptureOverrideScope() { BatchRunner::setExporterCaptureOverrideForTests(false); }
+};
+
+bool computeIndependentLookAssistFrame0Oracle(const QString &clipPath,
+                                              const QString &receiptPath,
+                                              int *oracleBlack,
+                                              int *oracleWhite)
+{
+    int err = 0;
+    char errMsg[256] = { 0 };
+    QByteArray clipBytes = clipPath.toLocal8Bit();
+    mlvObject_t *mlvObj = initMlvObjectWithClip(clipBytes.data(), MLV_OPEN_FULL, &err, errMsg);
+    if( !mlvObj || err != MLV_ERR_NONE ) { if( mlvObj ) freeMlvObject(mlvObj); return false; }
+    processingObject_t *procObj = initProcessingObject();
+    setMlvProcessing(mlvObj, procObj);
+    disableMlvCaching(mlvObj);
+    setMlvCpuCores(mlvObj, mlvappEffectiveWorkerThreadCount());
+    ReceiptSettings receipt;
+    QString loadErr;
+    const rawlevels::Policy policy = rawlevels::importPolicy(true);
+    if( !ReceiptLoader::loadFromFile(receiptPath, &receipt, &loadErr) )
+    {
+        freeMlvObject(mlvObj);
+        freeProcessingObject(procObj);
+        return false;
+    }
+    ReceiptApplier::applyToMlv(&receipt, mlvObj, procObj, &policy);
+    const bool laApplied = ReceiptApplier::applyHeadlessLookAssist(&receipt, mlvObj, procObj, 0);
+    const size_t w = static_cast<size_t>(getMlvWidth(mlvObj));
+    const size_t h = static_cast<size_t>(getMlvHeight(mlvObj));
+    uint16_t *buf = static_cast<uint16_t *>(std::malloc(w * h * 3u * sizeof(uint16_t)));
+    setMlvAlwaysUseAmaze(mlvObj);
+    llrpResetFpmStatus(mlvObj);
+    llrpResetBpmStatus(mlvObj);
+    llrpComputeStripesOn(mlvObj);
+    mlvObj->current_cached_frame_active = 0;
+    if( receipt.rawFixesEnabled() || laApplied ) mlvObj->llrawproc->fix_raw = 1;
+    llrpSetChromaSmoothMode(mlvObj, 0);
+    getMlvProcessedFrame16(mlvObj, 0, buf, mlvappEffectiveWorkerThreadCount());
+    std::free(buf);
+    const bool ok = laApplied && mlvObj->llrawproc && mlvObj->llrawproc->dng_white_level > 0;
+    if( ok )
+    {
+        *oracleBlack = mlvObj->llrawproc->dng_black_level;
+        *oracleWhite = mlvObj->llrawproc->dng_white_level;
+    }
+    freeMlvObject(mlvObj);
+    freeProcessingObject(procObj);
+    return ok;
+}
+}
+
 TEST(BatchRunnerCli, R19_LookAssistExportAndResumePreserveFrozenLevels)
 {
     QTemporaryDir dir;
@@ -2218,18 +2329,122 @@ TEST(BatchRunnerCli, R19_LookAssistExportAndResumePreserveFrozenLevels)
         ASSERT_TRUE(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
         ASSERT_EQ(xml.size(), f.write(xml));
     }
+
+    /* Independent pre-export frame-0 oracle computed BEFORE running BatchRunner / any mutation. */
+    int oracleBlack = -1;
+    int oracleWhite = -1;
+    ASSERT_TRUE(computeIndependentLookAssistFrame0Oracle(clip, laReceipt, &oracleBlack, &oracleWhite));
+    ASSERT_TRUE(oracleWhite > 0);
+
     const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
     const QString folder = QDir(out).filePath(QStringLiteral("levels"));
     const QString firstLog = QDir(dir.path()).filePath(QStringLiteral("first.log"));
-    ASSERT_EQ(0, runLevelsAttempt(clip, out, laReceipt, firstLog));
-    long long exportedWhite = -1;
-    ASSERT_TRUE(folderHasOneWhite(folder, "R19 first", &exportedWhite));
-    ASSERT_TRUE(exportedWhite > 0);
+    {
+        ExportLoopMutatorScope mutator(&mutateLiveRawLevelsAfterFrame0);
+        ASSERT_EQ(0, runLevelsAttempt(clip, out, laReceipt, firstLog));
+    }
+    const QString firstText = readText(firstLog);
+    ASSERT_TRUE(firstText.contains(QStringLiteral("[BATCH] LOOK_ASSIST applied")));
+    ASSERT_TRUE(s_r19MutatorCalls >= 1);
+    ASSERT_TRUE(oracleBlack != s_r19MutatedBlack);
+    ASSERT_TRUE(oracleWhite != s_r19MutatedWhite);
+
+    const QStringList names = QDir(folder).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(2, names.size());
+    for( const QString &name : names )
+    {
+        const QString p = QDir(folder).filePath(name);
+        ASSERT_EQ(static_cast<long long>(oracleBlack), dngBlackLevel(p));
+        ASSERT_EQ(static_cast<long long>(oracleWhite), dngWhiteLevel(p));
+    }
 
     const QString resumeLog = QDir(dir.path()).filePath(QStringLiteral("resume.log"));
     ASSERT_EQ(0, runLevelsAttemptWith(clip, out, laReceipt, resumeLog, true, 3));
     const QString resumeText = readText(resumeLog);
-    std::printf("[R19] lookAssist resume already_complete=%d white=%lld\n",
-                resumeText.contains(QStringLiteral(" already_complete ")) ? 1 : 0, exportedWhite);
+    std::printf("[R19] lookAssist resume already_complete=%d oracle=%d/%d mutated=%d/%d mutatorCalls=%d\n",
+                resumeText.contains(QStringLiteral(" already_complete ")) ? 1 : 0,
+                oracleBlack, oracleWhite, s_r19MutatedBlack, s_r19MutatedWhite, s_r19MutatorCalls);
     ASSERT_TRUE(resumeText.contains(QStringLiteral(" already_complete ")));
+
+    /* End-to-end negative 1: completed export with invalid exporter capture (white <= 0) fails & withdraws .rawlevels. */
+    {
+        const QString badOut1 = QDir(dir.path()).filePath(QStringLiteral("badOut1"));
+        const QString badLog1 = QDir(dir.path()).filePath(QStringLiteral("bad1.log"));
+        ExporterCaptureOverrideScope badCap(-1, -1);
+        const int badExit1 = runLevelsAttempt(clip, badOut1, laReceipt, badLog1);
+        std::printf("[R19] end-to-end invalid exporter capture exit=%d recordExists=%d\n",
+                    badExit1, QFileInfo::exists(QDir(badOut1).filePath(QStringLiteral("levels/levels.rawlevels"))) ? 1 : 0);
+        ASSERT_NE(0, badExit1);
+        ASSERT_FALSE(QFileInfo::exists(QDir(badOut1).filePath(QStringLiteral("levels/levels.rawlevels"))));
+    }
+
+    /* End-to-end negative 2: conflicting exporter capture vs preflight fails & withdraws .rawlevels. */
+    {
+        const QString badOut2 = QDir(dir.path()).filePath(QStringLiteral("badOut2"));
+        const QString badLog2 = QDir(dir.path()).filePath(QStringLiteral("bad2.log"));
+        ExporterCaptureOverrideScope conflictCap(oracleBlack, oracleWhite + 500);
+        const int badExit2 = runLevelsAttempt(clip, badOut2, laReceipt, badLog2);
+        std::printf("[R19] end-to-end conflicting exporter capture exit=%d recordExists=%d\n",
+                    badExit2, QFileInfo::exists(QDir(badOut2).filePath(QStringLiteral("levels/levels.rawlevels"))) ? 1 : 0);
+        ASSERT_NE(0, badExit2);
+        ASSERT_FALSE(QFileInfo::exists(QDir(badOut2).filePath(QStringLiteral("levels/levels.rawlevels"))));
+    }
+
+    /* End-to-end negative 3: disappearing exported frame before post-export verification fails & withdraws .rawlevels. */
+    {
+        const QString badOut3 = QDir(dir.path()).filePath(QStringLiteral("badOut3"));
+        const QString badLog3 = QDir(dir.path()).filePath(QStringLiteral("bad3.log"));
+        ExportLoopMutatorScope removeFrame(&removeFrameOnPostExport);
+        s_r19DeleteFrameOnDone = QDir(badOut3).filePath(QStringLiteral("levels/levels_000001.dng"));
+        const int badExit3 = runLevelsAttempt(clip, badOut3, laReceipt, badLog3);
+        std::printf("[R19] end-to-end missing exported frame exit=%d recordExists=%d\n",
+                    badExit3, QFileInfo::exists(QDir(badOut3).filePath(QStringLiteral("levels/levels.rawlevels"))) ? 1 : 0);
+        ASSERT_NE(0, badExit3);
+        ASSERT_FALSE(QFileInfo::exists(QDir(badOut3).filePath(QStringLiteral("levels/levels.rawlevels"))));
+    }
+
+    /* End-to-end negative 4: 0 DNGs left on disk post-export withdraws .rawlevels even when maxAllowedMissing permits missing frames. */
+    {
+        const QString badOut4 = QDir(dir.path()).filePath(QStringLiteral("badOut4"));
+        const QString badLog4 = QDir(dir.path()).filePath(QStringLiteral("bad4.log"));
+        ExportLoopMutatorScope removeAllFrames(&removeFrameOnPostExport);
+        s_r19DeleteFolderDngsOnDone = QDir(badOut4).filePath(QStringLiteral("levels"));
+        const int badExit4 = runLevelsAttempt(clip, badOut4, laReceipt, badLog4);
+        std::printf("[R19] end-to-end zero written DNGs exit=%d recordExists=%d\n",
+                    badExit4, QFileInfo::exists(QDir(badOut4).filePath(QStringLiteral("levels/levels.rawlevels"))) ? 1 : 0);
+        ASSERT_NE(0, badExit4);
+        ASSERT_FALSE(QFileInfo::exists(QDir(badOut4).filePath(QStringLiteral("levels/levels.rawlevels"))));
+    }
+
+    /* End-to-end negative 5: failed export with 0 DNGs written (levels_000000.dng obstructed by a subdirectory)
+     * exercises !completedExport && framesExported == 0: must withdraw .rawlevels while preserving primary error. */
+    {
+        const QString badOut5 = QDir(dir.path()).filePath(QStringLiteral("badOut5"));
+        const QString badFolder5 = QDir(badOut5).filePath(QStringLiteral("levels"));
+        const QString badLog5 = QDir(dir.path()).filePath(QStringLiteral("bad5.log"));
+        ASSERT_TRUE(QDir().mkpath(QDir(badFolder5).filePath(QStringLiteral("levels_000000.dng"))));
+        const int badExit5 = runLevelsAttempt(clip, badOut5, laReceipt, badLog5);
+        const QString badText5 = readText(badLog5);
+        std::printf("[R19] end-to-end frame-0 save fail exit=%d recordExists=%d\n",
+                    badExit5, QFileInfo::exists(QDir(badFolder5).filePath(QStringLiteral("levels.rawlevels"))) ? 1 : 0);
+        ASSERT_NE(0, badExit5);
+        ASSERT_FALSE(QFileInfo::exists(QDir(badFolder5).filePath(QStringLiteral("levels.rawlevels"))));
+        ASSERT_TRUE(badText5.contains(QStringLiteral("[BATCH] FAIL levels error=")));
+        ASSERT_TRUE(badText5.contains(QStringLiteral("saveDngFrame failed for frame 0")));
+        ASSERT_TRUE(badText5.contains(QStringLiteral("exported=0")));
+        ASSERT_FALSE(badText5.contains(QStringLiteral("[BATCH] FAIL levels error=DNG properties file changed")));
+    }
+
+    /* Unit boundary checks on postExportDngLevelsOk (0 checked frames, missing frozen levels, 0 white). */
+    int err = 0;
+    char errMsg[256] = { 0 };
+    QByteArray clipBytes = clip.toLocal8Bit();
+    mlvObject_t *mlvObj = initMlvObjectWithClip(clipBytes.data(), MLV_OPEN_FULL, &err, errMsg);
+    ASSERT_TRUE(mlvObj != nullptr && err == MLV_ERR_NONE);
+    ASSERT_FALSE(BatchRunner::postExportDngLevelsOk(out, QStringLiteral("levels"), mlvObj, 1, 2, false, -1, -1));
+    ASSERT_FALSE(BatchRunner::postExportDngLevelsOk(out, QStringLiteral("levels"), mlvObj, 1, 2, true, oracleBlack, 0));
+    ASSERT_FALSE(BatchRunner::postExportDngLevelsOk(QDir(dir.path()).filePath(QStringLiteral("empty_out")),
+                                                    QStringLiteral("levels"), mlvObj, 1, 2, true, oracleBlack, oracleWhite, 2));
+    ASSERT_TRUE(BatchRunner::postExportDngLevelsOk(out, QStringLiteral("levels"), mlvObj, 1, 2, true, oracleBlack, oracleWhite));
+    freeMlvObject(mlvObj);
 }

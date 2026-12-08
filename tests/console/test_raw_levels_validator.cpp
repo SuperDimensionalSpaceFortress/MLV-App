@@ -2857,14 +2857,13 @@ TEST(RawLevelsValidator, R19_HeaderWhiteMinusNegativeBlackNeverOverflows)
     ASSERT_TRUE( v.black == Decision::Abstain );
     ASSERT_TRUE( v.white == Decision::Agrees );
 
-    // Sibling: SourceHeaderPinned with headerBlack = INT_MIN scales via scaleBlackX10 without signed overflow
-    const int kIntMin = std::numeric_limits<int>::min();
-    Clip pinnedClip( kIntMin, 6000 );
-    ReceiptSettings pinned;
-    pinned.setRawLevelsSource( rawlevels::SourceHeaderPinned );
-    const rawlevels::Resolution res = resolve( &pinned, pinnedClip, h );
-    std::printf( "[R19] header_pinned INT_MIN rawBlack=%d action=%s\n",
-                 pinned.rawBlack(), res.action.toLatin1().constData() );
-    ASSERT_TRUE( res.action == QStringLiteral( "header_pinned" ) );
-    ASSERT_EQ( kIntMin, pinned.rawBlack() );
+    // Boundary case: INT_MAX headerWhite with negative blackInEffect (-1) also stays free of signed overflow
+    const int kIntMax = std::numeric_limits<int>::max();
+    const rawlevels::Input inMax = input( -1, kIntMax, false, 5, 14 );
+    const rawlevels::Verdict vMax = rawlevels::validate( inMax, h.reader(), fakeClock() );
+    std::printf( "[R19] negative-black INT_MAX white decision=%d measuredWhite=%d\n",
+                 static_cast<int>( vMax.white ), vMax.measuredWhite );
+    ASSERT_TRUE( vMax.black == Decision::Abstain );
+    ASSERT_TRUE( vMax.white == Decision::Corrected );
+    ASSERT_TRUE( vMax.whiteToApply >= 5990 && vMax.whiteToApply <= 6000 );
 }

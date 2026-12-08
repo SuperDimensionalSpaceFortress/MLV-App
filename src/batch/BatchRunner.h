@@ -94,6 +94,20 @@ public:
                                          const QStringList &rangeFramePaths,
                                          QString *errorOut);
 
+    /* r19 (Codex K6 delta): fail-closed post-export DNG level check & deterministic export-loop hooks for tests. */
+    using ExportLoopMlvMutatorForTests = void (*)(mlvObject_t *mlvObject, int framesDone);
+    static void setExportLoopMlvMutatorForTests(ExportLoopMlvMutatorForTests fn);
+    static void setExporterCaptureOverrideForTests(bool enabled, int frozenBlack = -1, int frozenWhite = -1);
+    static bool postExportDngLevelsOk(const QString &clipRoot,
+                                      const QString &baseName,
+                                      mlvObject_t *mlvObject,
+                                      uint32_t cutIn,
+                                      uint32_t cutOut,
+                                      bool haveFrozenExpectedLevels,
+                                      int expectedBlack,
+                                      int expectedWhite,
+                                      int maxAllowedMissing = 0);
+
     /* Compatibility forwards for existing console callers; implementation lives in the GUI-free exporter. */
     static uint32_t lookAssistAnalysisFrameIndex(uint32_t cutIn, uint32_t effectiveCutIn)
     { return CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn, effectiveCutIn); }
