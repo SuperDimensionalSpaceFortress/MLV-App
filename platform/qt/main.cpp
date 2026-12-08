@@ -606,6 +606,11 @@ static int runBatch(QCoreApplication &app)
         QStringLiteral("Write one JSON event per line to stdout (start, file, resume, fingerprint, frame, done, fail, complete, error); the human log moves to stderr."));
     parser.addOption(progressJsonOpt);
 
+    QCommandLineOption debayerAdvisorApplyOpt(
+        QStringLiteral("debayer-advisor-apply"),
+        QStringLiteral("Rendered export only: render with the debayer advisor's recommendation when it is medium or high confidence and differs from the receipt's debayer. Default: the receipt's debayer."));
+    parser.addOption(debayerAdvisorApplyOpt);
+
     /* BATCH-CLI-JOB-FILE-PROGRESS-JSON-1: --job expands into the flags it means before parsing, so every
      * existing check (and its exit code) applies to a job exactly as to typed flags. */
     QStringList batchArgs = app.arguments();
@@ -804,6 +809,15 @@ static int runBatch(QCoreApplication &app)
         BatchLogger::shutdown();
         return 2;
     }
+    /* DEBAYER-ADVISOR-1: CDNG writes Bayer data and is never debayered, so the flag has nothing to apply there. */
+    const bool debayerAdvisorApply = parser.isSet(debayerAdvisorApplyOpt);
+    if( debayerAdvisorApply && exportFormat == BatchExportFormat::Cdng )
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: --debayer-advisor-apply requires a rendered export (--export-format rendered or a rendered-video alias); CDNG is never debayered.\n\n"));
+        BatchLogger::err(parser.helpText() + QStringLiteral("\n"));
+        BatchLogger::shutdown();
+        return 2;
+    }
     if( exportFormat == BatchExportFormat::RenderedVideo )
     {
         const BatchRenderedVideoFfmpegBinaryPlan ffmpegBinaryPlan =
@@ -900,6 +914,7 @@ static int runBatch(QCoreApplication &app)
     BatchContext::setExportFormatRequest(exportRequest);
     BatchContext::setRenderedVideoRenderSettings(renderedSettings);
     BatchContext::setRenderedVideoFfmpegExecutable(renderedFfmpegExecutable);
+    BatchContext::setDebayerAdvisorApply(debayerAdvisorApply);
 
     int exitCode = BatchRunner::run(inputPath, outputPath);
     BatchLogger::shutdown();

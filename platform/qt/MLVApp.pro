@@ -331,6 +331,8 @@ SOURCES += \
     ../../src/batch/ReceiptApplier.cpp \
     ../../src/batch/ReceiptGradeApplier.cpp \
     ../../src/batch/LookAssistAnalysis.cpp \
+    ../../src/batch/DebayerAdvisor.cpp \
+    ../../src/batch/DebayerAdvisorClip.cpp \
     FullscreenControlBar.cpp
 
 jpeg2k_enabled {
@@ -609,6 +611,8 @@ HEADERS += MainWindow.h \
     BatchPanel.h \
     ../../src/batch/ReceiptXmlWalk.h \
     ../../src/batch/LookAssistAnalysis.h \
+    ../../src/batch/DebayerAdvisor.h \
+    ../../src/batch/DebayerAdvisorClip.h \
     FullscreenControlBarPolicy.h \
     FullscreenControlBar.h
 
@@ -654,7 +658,8 @@ FORMS += \
 
 RESOURCES += \
     ressources.qrc \
-    darkstyle.qrc
+    darkstyle.qrc \
+    ../../src/batch/DebayerAdvisor.qrc
 
 DISTFILES += \
     Info.plist \

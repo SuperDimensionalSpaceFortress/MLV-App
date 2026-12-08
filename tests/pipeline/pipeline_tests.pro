@@ -186,7 +186,13 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_amaze_export.cpp \
     $$REPO_ROOT/tests/pipeline/test_lj92_pred1_reader.cpp \
     $$REPO_ROOT/tests/pipeline/test_receipt_grade_engine.cpp \
-    $$REPO_ROOT/tests/pipeline/test_receipt_grade_masks.cpp
+    $$REPO_ROOT/tests/pipeline/test_receipt_grade_masks.cpp \
+    $$REPO_ROOT/src/batch/DebayerAdvisor.cpp \
+    $$REPO_ROOT/src/batch/DebayerAdvisorClip.cpp \
+    $$REPO_ROOT/tests/pipeline/test_debayer_advisor_fixture.cpp
+
+RESOURCES += \
+    $$REPO_ROOT/src/batch/DebayerAdvisor.qrc
 
 HEADERS += \
     $$REPO_ROOT/src/batch/ReceiptXmlWalk.h \
@@ -226,7 +232,9 @@ HEADERS += \
     $$REPO_ROOT/tests/pipeline/backend_parametric_fixture.h \
     $$REPO_ROOT/tests/pipeline/playback_path_test_state.h \
     $$REPO_ROOT/src/batch/BatchRenderedVideoPlan.h \
-    $$REPO_ROOT/src/batch/CdngSequenceExport.h
+    $$REPO_ROOT/src/batch/CdngSequenceExport.h \
+    $$REPO_ROOT/src/batch/DebayerAdvisor.h \
+    $$REPO_ROOT/src/batch/DebayerAdvisorClip.h
 
 win32{
     QMAKE_CFLAGS_RELEASE -= -O2

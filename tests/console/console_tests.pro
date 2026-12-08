@@ -99,6 +99,9 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_conform_wiring.cpp \
     $$REPO_ROOT/tests/console/test_export_receipt_debayer_wiring.cpp \
     $$REPO_ROOT/tests/console/test_export_rendered_look_assist_wiring.cpp \
+    $$REPO_ROOT/src/batch/DebayerAdvisor.cpp \
+    $$REPO_ROOT/tests/console/test_debayer_advisor.cpp \
+    $$REPO_ROOT/tests/console/test_debayer_advisor_wiring.cpp \
     $$REPO_ROOT/tests/console/test_bayer_border_bounds.cpp \
     $$REPO_ROOT/src/librtprocess/src/demosaic/border.cc \
     $$REPO_ROOT/tests/console/test_playback_conform_env_override.cpp \
@@ -230,7 +233,11 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/GpuDeviceLossBreakerCore.h \
     $$REPO_ROOT/platform/qt/VisualCaptureSourceDifference.h \
     $$REPO_ROOT/platform/qt/VisualCaptureSourceGuard.h \
-    $$REPO_ROOT/platform/qt/FullscreenControlBarPolicy.h
+    $$REPO_ROOT/platform/qt/FullscreenControlBarPolicy.h \
+    $$REPO_ROOT/src/batch/DebayerAdvisor.h
+
+RESOURCES += \
+    $$REPO_ROOT/src/batch/DebayerAdvisor.qrc
 
 win32{
     WINDOWS_TEST_RUNTIME_DEPLOY = $$relative_path($$REPO_ROOT/tools/testing/deploy-windows-test-runtime.ps1, $$OUT_PWD)
