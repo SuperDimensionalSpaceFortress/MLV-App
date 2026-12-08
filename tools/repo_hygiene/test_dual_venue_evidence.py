@@ -366,6 +366,11 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_OFF_TWIN_LEGS)
 # cinematic flavor: no contact sheet inside the timed Play, so it is capture-matched with the OFF twin); test_la_onoff_ab_leg pins its shape and criteria.
 LA_ON_PACE_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json",)
 SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
+# BENCH-CLOCKS-POWER-LOG-CPU-1: the three -clocks twins (generatorArgs.clocksPower true; test_bench_clocks_power_log pins their shape); the unpaced stage twin
+# (swap interval 0) carries presentTearingExpectedReason like its source
+CLOCKS_LEGS = ("legs/m16-1243-display-fullscreen-s1-clocks.json", "legs/m16-1243-headroom-stage-fullscreen-s1-clocks.json", "legs/m16-1457-native-fullscreen-s1-heavy-clocks.json")
+CLOCKS_UNPACED_LEG = "legs/m16-1243-headroom-stage-fullscreen-s1-clocks.json"
+SHIPPED_LEGS = (*SHIPPED_LEGS, *CLOCKS_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -1349,7 +1354,9 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
         schema = json.loads((DV / "leg-spec.schema.json").read_text(encoding="utf-8"))
         self.assertEqual(schema["properties"]["generatorArgs"]["properties"]["midPlayWindowToggles"]["type"], "boolean")
         module = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
-        self.assertIn("'dueWakeDeliveryPost', 'midPlayWindowToggles')", module)
+        # (BENCH-CLOCKS-POWER-LOG-CPU-1 appends its two switches after it, so the pin is the pair, not the list's end)
+        self.assertIn("'dueWakeDeliveryPost', 'midPlayWindowToggles'", module)
+        self.assertRegex(module, r"\$script:GeneratorArgsBooleanSwitches = @\([^)]*'midPlayWindowToggles'[^)]*\)")
         # adversary A5: the request evidence gates the leg and re-derives in the receipt validator, and is exported
         self.assertIn("$windowToggleRequestVerdict = Get-DvWindowToggleRequestEvidence -Spec $spec -LogText $ev.logText", module)
         self.assertIn("Get-DvWindowToggleRequestEvidence", module.split("Export-ModuleMember", 1)[1])
@@ -9384,7 +9391,7 @@ class LegSpecSchemaTests(unittest.TestCase):
         TEARING flag). Every headroom leg says so in presentTearingExpectedReason; no other leg carries it, and the schema refuses it on any leg
         that is not unpaced at swap interval 0, so the exemption can never reach a paced or vsync leg."""
         tearing = (*HEADROOM_LEGS, *PARTITION_LEGS, *AGXOFF_UNPACED_LEGS, *AGXOFF_REMEASURE_LEGS, *UTIL_SAMPLE_LEGS, *UTIL_FULLSCREEN_STAGE_LEGS, *HEADROOM_UTIL_1457_LEGS, *DRIFT_LEGS,
-                   CPU_S1_HEAVY_UNPACED_LEG, *EVERY_FRAME_OLDEST_FIRST_LEGS)
+                   CPU_S1_HEAVY_UNPACED_LEG, *EVERY_FRAME_OLDEST_FIRST_LEGS, CLOCKS_UNPACED_LEG)
         for rel in tearing:
             spec = json.loads((DV / rel).read_text(encoding="utf-8"))
             self.jsonschema.validate(spec, self.schema)
@@ -9459,8 +9466,10 @@ class LegSpecSchemaTests(unittest.TestCase):
             if spec["card"] == "DUAL-VENUE-DISPLAY-MATRIX-1":   # the display-matrix legs are cinematic look legs named by their cell (display mode and scale)
                 self.assertEqual(spec["legId"], path.stem, path.name)   # (-ptrace: the cell with the present trace on, PTRACE_LEGS;
                 # -identity: the cell with the first-present identity capture on, IDENTITY_LEGS; -missdump: the warm-reuse miss dump on,
-                # MISSDUMP_LEGS; -teampart: the OpenMP team partition on, TEAMPART_LEGS, CPU-S1-FS-SPIKE-TEAM-PARTITION-1)
-                self.assertRegex(spec["legId"], r"^m16-1243-display-(fullscreen|windowed)-s[124](-ptrace|-identity|-missdump|-teampart)?$", path.name)
+                # MISSDUMP_LEGS; -teampart: the OpenMP team partition on, TEAMPART_LEGS, CPU-S1-FS-SPIKE-TEAM-PARTITION-1; -clocks: the CPU clocks/power log on,
+                # CLOCKS_LEGS, BENCH-CLOCKS-POWER-LOG-CPU-1)
+                self.assertRegex(spec["legId"], r"^m16-1243-display-(fullscreen|windowed)-s[124](-ptrace|-identity|-missdump|-teampart|-clocks)?$", path.name)
+                self.assertEqual(bool((spec.get("generatorArgs") or {}).get("clocksPower")), spec["legId"].endswith("-clocks"), path.name)
                 self.assertNotIn("prepConflatedMove", spec.get("generatorArgs") or {}, path.name)
                 self.assertEqual("reconOmpThreads" in (spec.get("generatorArgs") or {}), spec["legId"].endswith("-teampart"), path.name)
             elif spec["card"] == "PLAYBACK-CPU-UTIL-OMP-SWEEP-SPECS-1":   # the OpenMP team-size sweep and LIGHT util twins of the s1 -teampart legs, named by arm
@@ -9507,7 +9516,9 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertRegex(spec["legId"], r"^m16-145[67]-conform-(fullscreen|windowed)-s1$", path.name)
             elif spec["card"] == "HFR-NATIVE-60FPS-FULLRES-1":   # the native-HFR capture-free speed legs on M16-1457, named by cell and lever
                 self.assertEqual(spec["legId"], path.stem, path.name)
-                self.assertRegex(spec["legId"], r"^m16-1457-native-(fullscreen|windowed)-s1(-nola|-la3|-heavy|-wake-post|-swap0)?$", path.name)
+                # (-heavy-clocks: the CPU clocks/power log twin of the -heavy cell, CLOCKS_LEGS, BENCH-CLOCKS-POWER-LOG-CPU-1)
+                self.assertRegex(spec["legId"], r"^m16-1457-native-(fullscreen|windowed)-s1(-nola|-la3|-heavy|-heavy-clocks|-wake-post|-swap0)?$", path.name)
+                self.assertEqual(bool(spec["generatorArgs"].get("clocksPower")), spec["legId"].endswith("-clocks"), path.name)
                 # -wake-post: the posted-due-wake isolation twin (HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r1, WAKE_POST_LEGS); no other leg sets it
                 self.assertEqual(spec["generatorArgs"].get("dueWakeDeliveryPost", False), spec["legId"].endswith("-wake-post"), path.name)
                 # -swap0: the swap-interval-0 twin of the paced windowed s1 cell (BACHELOR-1457-WINDOWED-SWAP0-LEG-SPEC-1 r1, SWAP0_LEGS); no other leg of this card sets swapInterval
@@ -9544,7 +9555,9 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertIs(spec["generatorArgs"]["unpaced"], True, path.name)
             elif spec["card"] == "CUDA-HEADROOM-1":   # the unpaced throughput and stage legs, named by clip, kind and cell
                 self.assertEqual(spec["legId"], path.stem, path.name)
-                self.assertRegex(spec["legId"], r"^m16-(1243|1457)-headroom-(unpaced|stage)-(fullscreen|windowed)-s[124]$", path.name)
+                # (-clocks: the CPU clocks/power log twin, CLOCKS_LEGS, BENCH-CLOCKS-POWER-LOG-CPU-1)
+                self.assertRegex(spec["legId"], r"^m16-(1243|1457)-headroom-(unpaced|stage)-(fullscreen|windowed)-s[124](-clocks)?$", path.name)
+                self.assertEqual(bool(spec["generatorArgs"].get("clocksPower")), spec["legId"].endswith("-clocks"), path.name)
                 self.assertIs(spec["generatorArgs"]["unpaced"], True, path.name)
             elif spec["card"] == "BACHELOR-CORE-PARTITION-AB-1":   # the core-partition A/B legs (cinematic pace legs), named by arm
                 self.assertEqual(spec["legId"], path.stem, path.name)

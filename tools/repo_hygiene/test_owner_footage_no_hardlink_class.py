@@ -412,6 +412,14 @@ WRITE_ALLOWED = {
         "and writes nothing, so a name that already exists (a planted hard link, another writer's file) is refused before any writer could "
         "truncate it; a read handle without delete sharing then holds the name until the writer stops. It never opens footage and names no owner "
         "path or view entry.",
+    # BENCH-CLOCKS-POWER-LOG-CPU-1 r3: the clocks/power publish stage (Publish-ClocksPowerReadCopy).
+    ("playback-attr-3-cuda-job.ps1", "$fs = [IO.File]::Open($name, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)"):
+        "clocks/power publish stage, Publish-ClocksPowerReadCopy: creates a NEW GUID-named stage ('cpu-clocks.publish-<guid>.tmp') in the job's own "
+        "$Work directory with FileMode.CreateNew and no sharing, so a name that already exists (a planted hard link) is refused, never truncated; its "
+        "identity is read off this creating handle and it is removed only through Remove-AttrCudaFileById. It never opens footage and names no owner "
+        "path or view entry.",
+    ("playback-attr-3-cuda-job.ps1", "try { $stageId = Get-AttrCudaFileId -Stream $fs; $fs.Write([byte[]]$Read.data, 0, $Read.data.Length); $fs.Flush($true) } finally { $fs.Dispose() }"):
+        "clocks/power publish stage: writes the job's own one read of its typeperf CSV to that same CreateNew handle, never footage bytes.",
     # ---- Attr3FootageStageJob.psm1 -------------------------------------------------------------
     ("Attr3FootageStageJob.psm1", "$localDstStream = [IO.File]::Open($localPartialPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)"):
         "the target-volume partial, created by THIS attempt with CreateNew under a per-attempt name carrying the "
