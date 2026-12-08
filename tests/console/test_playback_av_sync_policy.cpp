@@ -2161,8 +2161,8 @@ TEST( PlaybackAvSyncPolicy, R6P16A3_ADropFrameRestartKeepsThePlaysFirstAudioStar
     // (r7, deliberate re-pin for pass 16 A2: the first-start rule lives in FirstReportSlot::store; R7P16A2c)
     AV_CHECK( store.contains( QStringLiteral( "m_report.store( report );" ) ), "the first start is kept" );
     const QString policy = sourceFile( "platform/qt/PlaybackAudioStartPolicy.h" );
-    // (r11, deliberate re-pin for sol pass 25 A4: a stale first report is no start; R11P25A4)
-    AV_CHECK( policy.contains( QStringLiteral( "if( !m_report.valid || ( reportIsStale( m_report, 0 ) && !reportIsStale( report, 0 ) ) ) m_report = report;" ) ),
+    // (r15: a stale or non-handed-over failure yields to the first real landed start; once landed, existingReal keeps it)
+    AV_CHECK( policy.contains( QStringLiteral( "const bool existingReal = m_report.valid && !reportIsStale( m_report, 0 ) && reportHandedOver( m_report, 0 );" ) ),
               "the slot keeps the first start" );
 }
 
