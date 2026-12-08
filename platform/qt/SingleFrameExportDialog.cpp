@@ -264,19 +264,20 @@ void SingleFrameExportDialog::exportDng()
                               tr( "Could not clear stale RAW levels record before export." ) );
         return;
     }
+    const QString exportFileName = QDir( clipFolder ).filePath( outInfo.fileName() );
 #ifdef Q_OS_UNIX
     QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
     properties_fn.append("/mlv-dng-params.txt");
-    const bool saveFailed = saveDngFrame( m_pMlvObject, cinemaDng, m_frameNr, fileName.toUtf8().data(), properties_fn.toUtf8().data() );
+    const bool saveFailed = saveDngFrame( m_pMlvObject, cinemaDng, m_frameNr, exportFileName.toUtf8().data(), properties_fn.toUtf8().data() );
 #else
     QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
     properties_fn.append("/mlv-dng-params.txt");
-    const bool saveFailed = saveDngFrame( m_pMlvObject, cinemaDng, m_frameNr, fileName.toLatin1().data(), properties_fn.toLatin1().data() );
+    const bool saveFailed = saveDngFrame( m_pMlvObject, cinemaDng, m_frameNr, exportFileName.toLatin1().data(), properties_fn.toLatin1().data() );
 #endif
     folderLock.reset();
     if( saveFailed )
     {
-        QMessageBox::critical( this, tr( "MLV App - Export file error" ), tr( "Could not save: %1\n" ).arg( fileName ), QMessageBox::Cancel, QMessageBox::Cancel );
+        QMessageBox::critical( this, tr( "MLV App - Export file error" ), tr( "Could not save: %1\n" ).arg( exportFileName ), QMessageBox::Cancel, QMessageBox::Cancel );
     }
 
     //Free DNG data struct

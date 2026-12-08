@@ -16333,13 +16333,20 @@ void MainWindow::startExportCdng(QString fileName)
     /* RAW-LEVELS-AUTO-DETECT-GUI-1 (adversary 25011b28 A4): GUI CDNG exports sharing the default CLI folder
      * coordinate via the clip-folder lock and withdraw any stale .rawlevels vouch before writing frames. */
     std::unique_ptr<QLockFile> folderLock;
+    QString exportOutDir = pathName;
+    QString exportBaseName = clipBaseName;
     if( m_codecOption == CODEC_CNDG_DEFAULT )
     {
         const QString rawClipFolder = pathName + QStringLiteral("/") + clipBaseName;
         QDir().mkpath( rawClipFolder );
         const QString canonicalFolder = QFileInfo( rawClipFolder ).canonicalFilePath();
-        const QString clipFolder = canonicalFolder.isEmpty() ? rawClipFolder : canonicalFolder;
-        folderLock.reset( new QLockFile( BatchRunner::clipFolderLockPath( pathName, clipBaseName ) ) );
+        const QString clipFolder = canonicalFolder.isEmpty()
+                                 ? QFileInfo( rawClipFolder ).absoluteFilePath()
+                                 : canonicalFolder;
+        const QFileInfo folderInfo( clipFolder );
+        exportOutDir = folderInfo.path();
+        exportBaseName = folderInfo.fileName();
+        folderLock.reset( new QLockFile( BatchRunner::clipFolderLockPathForFolder( clipFolder ) ) );
         folderLock->setStaleLockTime( 0 );
         if( !folderLock->tryLock( 0 ) )
         {
@@ -16350,8 +16357,10 @@ void MainWindow::startExportCdng(QString fileName)
             emit exportReady();
             return;
         }
-        const QString levelsRecordPath = QDir( clipFolder ).filePath( clipBaseName + QStringLiteral(".rawlevels") );
-        if( QFileInfo::exists( levelsRecordPath ) && !QFile::remove( levelsRecordPath ) )
+        const QString canonicalRecord = QDir( clipFolder ).filePath( exportBaseName + QStringLiteral(".rawlevels") );
+        const QString aliasRecord = QDir( clipFolder ).filePath( clipBaseName + QStringLiteral(".rawlevels") );
+        auto withdrawRecord = []( const QString &p ) { return !QFileInfo::exists( p ) || QFile::remove( p ); };
+        if( !withdrawRecord( canonicalRecord ) || ( aliasRecord != canonicalRecord && !withdrawRecord( aliasRecord ) ) )
         {
             folderLock.reset();
             QMessageBox::warning( this, tr( "MLV App - Stale RAW levels record" ),
@@ -16378,8 +16387,8 @@ void MainWindow::startExportCdng(QString fileName)
     const int guiExportChromaSmoothPrev = llrpGetChromaSmoothMode( m_pMlvObject );
     CdngSequenceExport::exportCdngSequence(
         m_pMlvObject,
-        pathName,
-        clipBaseName,
+        exportOutDir,
+        exportBaseName,
         m_codecProfile,
         m_codecOption,
         cutIn,
@@ -16900,7 +16909,8 @@ void MainWindow::openSession(QString fileNameSession)
             //qDebug() << "StartElem";
             while( !Rxml.atEnd() && !Rxml.isEndElement() && !abort )
             {
-                Rxml.readNext();
+                if( !( Rxml.isStartElement() && Rxml.name() == QString( "clip" ) ) )
+                    Rxml.readNext();
                 if( Rxml.isStartElement() && Rxml.name() == QString( "clip" ) )
                 {
                     //qDebug() << "Clip!" << Rxml.attributes().at(0).name() << Rxml.attributes().at(0).value();

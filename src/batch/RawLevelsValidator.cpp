@@ -1003,6 +1003,18 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         return r;
     };
 
+    const bool queued = receipt->rawLevelsValidatorVersion() == kForcePendingVersion;
+    const bool forced = policy.forceRemeasure || ( queued && ( policy.enabled || policy.honourQueuedWhenDisabled ) );
+
+    /* adversary A21 (e490bb98): a header pin is honoured for every clip, validatable or not (and requires no frame
+     * reads, so Revert / SourceHeaderPinned on an MLV_OPEN_PREVIEW clip restores header levels immediately too). */
+    if( r.sourceBefore == SourceHeaderPinned && !forced && input.headerWhite > 0 )
+    {
+        receipt->setRawBlack( scaleBlackX10( input.headerBlack ) );
+        receipt->setRawWhite( input.headerWhite );
+        r.action = QStringLiteral( "header_pinned" );
+        return finish();
+    }
     if( mlvObject->is_preview_open )
     {
         /* GUI-1 Codex K6 #4: Fast Open preview (MLV_OPEN_PREVIEW) opens only 1 frame; defer validation and preserve
@@ -1010,22 +1022,6 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         if( policy.forceRemeasure )
             receipt->setRawLevelsValidatorVersion( kForcePendingVersion );
         r.action = QStringLiteral( "deferred_preview" );
-        return finish();
-    }
-
-    /* adversary A11 (e490bb98): an explicit Auto-fix queued for a clip that was not loaded (version kForcePending) is
-     * honoured on its next open, whatever the import switch says. */
-    /* r1 pass 2 A12 (a054d98f): a queued marker read from a receipt is honoured only where validation is on, or where the
-     * caller is the GUI that queued it (honourQueuedWhenDisabled); batch --no-raw-levels-validate reads nothing. */
-    const bool queued = receipt->rawLevelsValidatorVersion() == kForcePendingVersion;
-    const bool forced = policy.forceRemeasure || ( queued && ( policy.enabled || policy.honourQueuedWhenDisabled ) );
-
-    /* adversary A21 (e490bb98): a header pin is honoured for every clip, validatable or not. */
-    if( r.sourceBefore == SourceHeaderPinned && !forced && input.headerWhite > 0 )
-    {
-        receipt->setRawBlack( scaleBlackX10( input.headerBlack ) );
-        receipt->setRawWhite( input.headerWhite );
-        r.action = QStringLiteral( "header_pinned" );
         return finish();
     }
     if( !clipIsValidatable( mlvObject ) )

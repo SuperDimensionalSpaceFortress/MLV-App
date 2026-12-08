@@ -227,6 +227,7 @@ void ReceiptLoader::rescanSteppedPastRawLevels(QXmlStreamReader *Rxml,
     if( found )
     {
         int depth = 0;
+        qint64 enclosingEndOffset = -1;
         while( !scan.atEnd() && !scan.hasError() )
         {
             scan.readNext();
@@ -239,11 +240,25 @@ void ReceiptLoader::rescanSteppedPastRawLevels(QXmlStreamReader *Rxml,
             }
             else if( scan.isEndElement() )
             {
-                if( depth == 0 ) break;
+                if( depth == 0 )
+                {
+                    enclosingEndOffset = scan.characterOffset();
+                    break;
+                }
                 --depth;
             }
         }
         if( scan.hasError() ) Rxml->raiseError( scan.errorString() );
+        else
+        {
+            /* GUI-1 Codex K6 r3 #2: advance the outer reader to the enclosing </clip> or </receipt> end element
+             * so callers looping over compact sibling <clip> blocks do not exit early at a nested child's end tag. */
+            while( !Rxml->atEnd() && !Rxml->hasError() && enclosingEndOffset >= 0
+                && Rxml->characterOffset() < enclosingEndOffset )
+            {
+                Rxml->readNext();
+            }
+        }
     }
 }
 

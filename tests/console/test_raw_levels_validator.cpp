@@ -3013,10 +3013,13 @@ TEST(RawLevelsValidator, GuiWiring_XmlActionsBadgeAndExportRecordHygiene)
     ASSERT_TRUE( mwCpp.contains( QStringLiteral( "rawlevels::copyRawLevels(" ) ) );
     ASSERT_TRUE( mwCpp.contains( QStringLiteral( "rawlevels::clearClipLocalRawLevels(" ) ) );
     ASSERT_TRUE( smCpp.contains( QStringLiteral( "rawlevels::tooltipText(" ) ) );
-    ASSERT_TRUE( startCdngFn.contains( QStringLiteral( "clipFolderLockPath(" ) ) );
+    ASSERT_TRUE( startCdngFn.contains( QStringLiteral( "clipFolderLockPathForFolder(" ) ) );
+    ASSERT_TRUE( startCdngFn.contains( QStringLiteral( "exportOutDir," ) ) );
+    ASSERT_TRUE( startCdngFn.contains( QStringLiteral( "exportBaseName," ) ) );
     ASSERT_TRUE( startCdngFn.contains( QStringLiteral( ".rawlevels" ) ) );
     ASSERT_TRUE( sfeCpp.contains( QStringLiteral( ".rawlevels" ) ) );
     ASSERT_TRUE( readXmlFn.contains( QStringLiteral( "ReceiptLoader::rescanSteppedPastRawLevels(" ) ) );
+    ASSERT_TRUE( mwCpp.contains( QStringLiteral( "if( !( Rxml.isStartElement() && Rxml.name() == QString( \"clip\" ) ) )" ) ) );
 
     // K6 #1 & #2: export locks canonicalize the folder, release before modal warnings / exportReady(), and abort fail-closed.
     const int warnIdx = startCdngFn.indexOf( QStringLiteral( "Could not clear stale RAW levels record" ) );
@@ -3032,6 +3035,7 @@ TEST(RawLevelsValidator, GuiWiring_XmlActionsBadgeAndExportRecordHygiene)
     const int lockCall = exportDngFn.indexOf( QStringLiteral( "clipFolderLockPathForFolder(" ) );
     const int saveCall = exportDngFn.indexOf( QStringLiteral( "saveDngFrame(" ) );
     ASSERT_TRUE( lockCall >= 0 && lockCall < saveCall );
+    ASSERT_TRUE( exportDngFn.contains( QStringLiteral( "exportFileName" ) ) );
     ASSERT_TRUE( exportDngFn.contains( QStringLiteral( "tryLock( 0 )" ) ) );
     ASSERT_TRUE( exportDngFn.contains( QStringLiteral( "Could not clear stale RAW levels record" ) ) );
 
@@ -3113,6 +3117,79 @@ TEST(RawLevelsValidator, GuiK6_CompactXmlRescanFastOpenDeferPartialCacheAndMalfo
         const rawlevels::Resolution reopenRes = resolve( &r, fullClip, h );
         ASSERT_TRUE( reopenRes.action == QStringLiteral( "reuse" ) );
         ASSERT_EQ( 0, h.calls );
+
+        // K6 r3 #3: Revert RAW levels to header (SourceHeaderPinned) restores header levels immediately even during MLV_OPEN_PREVIEW.
+        r.setRawLevelsSource( rawlevels::SourceHeaderPinned );
+        h.calls = 0;
+        const rawlevels::Resolution revertPreviewRes = resolve( &r, previewClip, h );
+        ASSERT_TRUE( revertPreviewRes.action == QStringLiteral( "header_pinned" ) );
+        ASSERT_EQ( 0, h.calls );
+        ASSERT_EQ( 21740, r.rawBlack() );
+        ASSERT_EQ( 16200, r.rawWhite() );
+    }
+
+    // K6 r3 #2: compact 2-clip session XML advances outer reader past first </clip> so second clip also loads cleanly.
+    {
+        QByteArray sessionXml = QByteArrayLiteral(
+            "<mlv_files version=\"4\">"
+            "<clip file=\"a.mlv\"><darkFrameEnabled>0</darkFrameEnabled><rawBlack>20480</rawBlack><rawWhite>5532</rawWhite><rawLevelsSource>3</rawLevelsSource></clip>"
+            "<clip file=\"b.mlv\"><darkFrameEnabled>0</darkFrameEnabled><rawBlack>10240</rawBlack><rawWhite>6000</rawWhite><rawLevelsSource>2</rawLevelsSource></clip>"
+            "</mlv_files>" );
+        QBuffer sessionBuf( &sessionXml );
+        ASSERT_TRUE( sessionBuf.open( QIODevice::ReadOnly ) );
+        QXmlStreamReader xr( &sessionBuf );
+        QList<ReceiptSettings> clips;
+        while( !xr.atEnd() )
+        {
+            xr.readNext();
+            if( xr.isStartElement() && xr.name() == QStringLiteral( "mlv_files" ) )
+            {
+                while( !xr.atEnd() && !xr.isEndElement() )
+                {
+                    if( !( xr.isStartElement() && xr.name() == QStringLiteral( "clip" ) ) )
+                        xr.readNext();
+                    if( xr.isStartElement() && xr.name() == QStringLiteral( "clip" ) )
+                    {
+                        ReceiptSettings rec;
+                        const qint64 clipStartOffset = xr.characterOffset();
+                        bool steppedPast = false;
+                        while( !xr.atEnd() && !xr.isEndElement() )
+                        {
+                            xr.readNext();
+                            if( xr.isStartElement() && xr.name() == QStringLiteral( "darkFrameEnabled" ) )
+                            {
+                                rec.setDarkFrameEnabled( xr.readElementText().toInt() );
+                                xr.readNext();
+                            }
+                            else if( !steppedPast && ReceiptLoader::readXmlRawLevelsElement( &xr, &rec, 4 ) )
+                            {
+                                xr.readNext();
+                            }
+                            else if( xr.isStartElement() )
+                            {
+                                xr.readElementText();
+                                xr.readNext();
+                            }
+                            if( xr.isStartElement() ) steppedPast = true;
+                        }
+                        ReceiptLoader::rescanSteppedPastRawLevels( &xr, &rec, 4, clipStartOffset, steppedPast );
+                        ASSERT_TRUE( xr.isEndElement() && xr.name() == QStringLiteral( "clip" ) );
+                        clips.append( rec );
+                        xr.readNext();
+                    }
+                    else if( xr.isEndElement() )
+                        xr.readNext();
+                }
+            }
+        }
+        ASSERT_FALSE( xr.hasError() );
+        ASSERT_EQ( 2, clips.size() );
+        ASSERT_EQ( 20480, clips[0].rawBlack() );
+        ASSERT_EQ( 5532, clips[0].rawWhite() );
+        ASSERT_EQ( rawlevels::SourceHeaderPinned, clips[0].rawLevelsSource() );
+        ASSERT_EQ( 10240, clips[1].rawBlack() );
+        ASSERT_EQ( 6000, clips[1].rawWhite() );
+        ASSERT_EQ( rawlevels::SourceUser, clips[1].rawLevelsSource() );
     }
 
     // K6 #5: Partial Auto verdict (black abstains, white decided) + Look Assist adjusting black still reuses stamp.
