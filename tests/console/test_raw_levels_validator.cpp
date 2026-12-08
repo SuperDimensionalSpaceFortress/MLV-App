@@ -2933,9 +2933,9 @@ TEST(RawLevelsValidator, GuiWiring_SetSlidersResolvesBeforeLevelSlidersAndLookAs
     const QString restoreBaseline = guiWiringFunctionBody( mwCpp, QStringLiteral( "void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )" ) );
     ASSERT_TRUE( applyLA.contains( QStringLiteral( "applyRawLevelsAutoFix( receipt );" ) ) );
     ASSERT_TRUE( !applyLA.contains( QStringLiteral( "applyRawLevelsAutoFix();" ) ) );
-    ASSERT_TRUE( applyAutoFix.contains( QStringLiteral( "rawlevels::sourceOwnsLevels( graded->rawLevelsSource() )" ) ) );
-    ASSERT_TRUE( restoreBaseline.contains( QStringLiteral( "!rawlevels::sourceOwnsLevels( receipt->rawLevelsSource() )" ) ) );
-    ASSERT_TRUE( applyLA.contains( QStringLiteral( "!rawlevels::sourceOwnsLevels( targetReceipt->rawLevelsSource() )" ) ) );
+    ASSERT_TRUE( applyAutoFix.contains( QStringLiteral( "rawlevels::levelsOwnership( graded )" ) ) );
+    ASSERT_TRUE( restoreBaseline.contains( QStringLiteral( "rawlevels::levelsOwnership( receipt )" ) ) );
+    ASSERT_TRUE( applyLA.contains( QStringLiteral( "rawlevels::levelsOwnership( targetReceipt )" ) ) );
     ASSERT_TRUE( mwCpp.contains( QStringLiteral( "resolveRawLevelsForReceipt(" ) ) );
     ASSERT_TRUE( mwH.contains( QStringLiteral( "void resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );" ) ) );
 }
@@ -2975,19 +2975,23 @@ TEST(RawLevelsValidator, GuiWiring_PolicyHonoursOptOutEnvVarAndImportSetting)
     user.setRawBlack( 21000 );
     user.setRawWhite( 5800 );
     const rawlevels::Resolution rUser = resolve( &user, userClip, h, true, false );
-    ASSERT_EQ( callsAfterFirst, h.calls );
-    ASSERT_TRUE( !rUser.measured );
+    const int callsAfterUserFirst = h.calls;
+    const rawlevels::Resolution rUserReplay = resolve( &user, userClip, h, true, false );
+    ASSERT_TRUE( !rUserReplay.measured );
+    ASSERT_EQ( callsAfterUserFirst, h.calls );
+    ASSERT_EQ( rawlevels::SourceUser, user.rawLevelsSource() );
     ASSERT_EQ( 21000, user.rawBlack() );
     ASSERT_EQ( 5800, user.rawWhite() );
+    (void)rUser;
 
     Clip optOutClip( 2174, 16200 );
     ReceiptSettings optOut;
     const rawlevels::Resolution rOptOut = resolve( &optOut, optOutClip, h, false, false );
-    ASSERT_EQ( callsAfterFirst, h.calls );
+    ASSERT_EQ( callsAfterUserFirst, h.calls );
     ASSERT_TRUE( !rOptOut.measured );
     ASSERT_EQ( rawlevels::SourceValidationOff, optOut.rawLevelsSource() );
-    ASSERT_EQ( 21740, optOut.rawBlack() );
-    ASSERT_EQ( 16200, optOut.rawWhite() );
+    ASSERT_EQ( -1, optOut.rawBlack() );
+    ASSERT_EQ( -1, optOut.rawWhite() );
 }
 
 TEST(RawLevelsValidator, GuiWiring_XmlActionsBadgeAndExportRecordHygiene)
@@ -3012,4 +3016,22 @@ TEST(RawLevelsValidator, GuiWiring_XmlActionsBadgeAndExportRecordHygiene)
     ASSERT_TRUE( startCdngFn.contains( QStringLiteral( "clipFolderLockPath(" ) ) );
     ASSERT_TRUE( startCdngFn.contains( QStringLiteral( ".rawlevels" ) ) );
     ASSERT_TRUE( sfeCpp.contains( QStringLiteral( ".rawlevels" ) ) );
+
+    // Runtime check of shared ReceiptLoader::readXmlRawLevelsElement (clamps pre-v4 black, rejects foreign namespace).
+    {
+        QXmlStreamReader xr( QByteArrayLiteral( "<receipt><rawBlack>2147483647</rawBlack></receipt>" ) );
+        ReceiptSettings r;
+        ASSERT_TRUE( xr.readNextStartElement() );
+        ASSERT_TRUE( xr.readNextStartElement() );
+        ASSERT_TRUE( ReceiptLoader::readXmlRawLevelsElement( &xr, &r, 3 ) );
+        ASSERT_EQ( std::numeric_limits<int>::max(), r.rawBlack() );
+    }
+    {
+        QXmlStreamReader xr( QByteArrayLiteral( "<receipt xmlns:ext=\"urn:test\"><ext:rawBlack>999</ext:rawBlack></receipt>" ) );
+        ReceiptSettings r;
+        ASSERT_TRUE( xr.readNextStartElement() );
+        ASSERT_TRUE( xr.readNextStartElement() );
+        ASSERT_FALSE( ReceiptLoader::readXmlRawLevelsElement( &xr, &r, 4 ) );
+        ASSERT_EQ( -1, r.rawBlack() );
+    }
 }

@@ -35,56 +35,50 @@ def _function_body(source, signature):
 
 
 def _body_or_empty(source, signature):
-    """The body of `signature`, or "" when fork/master's MainWindow.cpp has no such function (GUI-1 adds it)."""
+    """The body of `signature`, or "" when absent."""
     return _function_body(source, signature) if signature in source else ""
-
-
-# r12 split: every GUI pin below is negative until the GUI wiring lands with this card.
-_UNTIL_GUI = "MainWindow.cpp stays unwired until RAW-LEVELS-AUTO-DETECT-GUI-1"
 
 
 class RawLevelsSourcePins(unittest.TestCase):
     def test_set_sliders_resolves_after_the_sanitizer_and_before_the_levels(self):
-        # r12 split (negative until GUI-1): setSliders keeps fork/master's sanitizer and calls no resolver.
         body = _function_body(_read("platform", "qt", "MainWindow.cpp"), "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)")
-        body.index("receiptSanitizeClipLocalDualIsoState( receipt, m_pMlvObject );")
-        self.assertNotIn("resolveRawLevelsForReceipt(", body, _UNTIL_GUI)
-        self.assertNotIn("setRawLevelSliders(", body, _UNTIL_GUI)
+        sanitizer = body.index("receiptSanitizeClipLocalDualIsoState( receipt, m_pMlvObject );")
+        resolver = body.index("resolveRawLevelsForReceipt( receipt, false );")
+        sliders = body.index("setRawLevelSliders(")
+        self.assertLess(sanitizer, resolver)
+        self.assertLess(resolver, sliders)
 
-    # ---- adversary pass e490bb98: GUI findings, pinned at the source (negative until GUI-1) ----
+    # ---- adversary pass e490bb98: GUI findings, pinned at the source ----
     def test_a10_selected_rows_map_the_sort_proxy_to_source_rows(self):
-        source = _read("platform", "qt", "MainWindow.cpp")
-        self.assertNotIn("QList<int> MainWindow::rawLevelsSelectedRows()", source, _UNTIL_GUI)
+        body = _function_body(_read("platform", "qt", "MainWindow.cpp"), "QList<int> MainWindow::rawLevelsSelectedRows()")
+        self.assertIn("m_pProxyModel->mapToSource(", body)
 
     def test_a12_level_pairs_go_on_in_clamp_safe_order_everywhere(self):
         source = _read("platform", "qt", "MainWindow.cpp")
-        self.assertNotIn("void MainWindow::setRawLevelSliders( int blackX10, int white )", source, _UNTIL_GUI)
-        baseline = "void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )"
+        self.assertIn("void MainWindow::setRawLevelSliders( int blackX10, int white )", source)
         for signature in (
-            baseline,
+            "void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )",
             "void MainWindow::autoFixRawLevelsForRows( const QList<int> &rows )",
             "void MainWindow::revertRawLevelsForRows( const QList<int> &rows )",
         ):
-            # only fork/master's baseline restore exists; the Auto-fix / Revert row actions arrive with GUI-1
-            self.assertEqual(signature == baseline, signature in source, signature + ": " + _UNTIL_GUI)
-            self.assertNotIn("setRawLevelSliders(", _body_or_empty(source, signature), signature + ": " + _UNTIL_GUI)
+            self.assertIn("setRawLevelSliders(", _function_body(source, signature), signature)
 
     def test_a13_one_field_paste_or_reset_never_pins_the_pair(self):
         source = _read("platform", "qt", "MainWindow.cpp")
-        self.assertNotIn(
-            "if( paste && cdui->checkBoxRawBlackLevel->isChecked() && cdui->checkBoxRawWhiteLevel->isChecked() )", source,
-            _UNTIL_GUI,
+        self.assertIn(
+            "if( paste && cdui->checkBoxRawBlackLevel->isChecked() && cdui->checkBoxRawWhiteLevel->isChecked() )",
+            source,
         )
         white = _function_body(source, "void MainWindow::on_horizontalSliderRawWhite_doubleClicked()")
         black = _function_body(source, "void MainWindow::on_horizontalSliderRawBlack_doubleClicked()")
-        self.assertNotIn("rawlevels::SourceUser", white, _UNTIL_GUI)
-        self.assertNotIn("rawlevels::SourceUser", black, _UNTIL_GUI)
+        self.assertIn("markActiveRawLevelsSource(", white)
+        self.assertIn("markActiveRawLevelsSource(", black)
 
     def test_a14_receipt_transfers_carry_the_provenance(self):
         source = _read("platform", "qt", "MainWindow.cpp")
-        self.assertNotIn("rawlevels::copyRawLevels( receipt, GET_RECEIPT( row ) );", source, _UNTIL_GUI)
-        self.assertNotIn("rawlevels::copyRawLevels( ACTIVE_RECEIPT, receipt );", source, _UNTIL_GUI)
-        self.assertIn("receipt->setRawBlack( GET_RECEIPT( row )->rawBlack() );", source, _UNTIL_GUI)
+        self.assertIn("rawlevels::copyRawLevels( receipt, GET_RECEIPT( row ) );", source)
+        self.assertIn("rawlevels::copyRawLevels( ACTIVE_RECEIPT, receipt );", source)
+        self.assertNotIn("receipt->setRawBlack( GET_RECEIPT( row )->rawBlack() );", source)
 
     def test_a15_raw_level_actions_act_only_on_the_loaded_clips_receipt(self):
         source = _read("platform", "qt", "MainWindow.cpp")
@@ -93,21 +87,20 @@ class RawLevelsSourcePins(unittest.TestCase):
             "void MainWindow::autoFixRawLevelsForRows( const QList<int> &rows )",
             "void MainWindow::revertRawLevelsForRows( const QList<int> &rows )",
         ):
-            self.assertNotIn(signature, source, _UNTIL_GUI)
+            self.assertIn("receiptOwnedByLoadedClip(", _function_body(source, signature), signature)
 
     def test_a5_restricted_lossless_helpers_use_the_14bit_equivalent_white(self):
-        # batch carries the fix; MainWindow keeps fork/master's helper until GUI-1
-        for parts, gui in ((("src", "batch", "ReceiptApplier.cpp"), False), (("platform", "qt", "MainWindow.cpp"), True)):
+        for parts in (("src", "batch", "ReceiptApplier.cpp"), ("platform", "qt", "MainWindow.cpp")):
             source = _read(*parts)
-            self.assertEqual(gui, "&& originalWhite < 15000;" in source, parts)
-            self.assertEqual(not gui, "originalWhite * rawlevels::levelScale(" in source, parts)
+            self.assertNotIn("&& originalWhite < 15000;", source, parts)
+            self.assertIn("originalWhite * rawlevels::levelScale(", source, parts)
 
     def test_gui_shim_calls_the_shared_resolver_with_the_shared_policy_builder(self):
         source = _read("platform", "qt", "MainWindow.cpp")
-        self.assertNotIn("void MainWindow::resolveRawLevelsForReceipt(", source, _UNTIL_GUI)
-        self.assertNotIn("rawlevels::resolveReceiptRawLevels(", source, _UNTIL_GUI)
-        self.assertNotIn("rawLevelsImportPolicy(", source, _UNTIL_GUI)
-        self.assertNotIn('"rawLevelsValidateOnImport"', source, _UNTIL_GUI)
+        self.assertIn("void MainWindow::resolveRawLevelsForReceipt(", source)
+        self.assertIn("rawlevels::resolveReceiptRawLevels(", source)
+        self.assertIn("rawLevelsImportPolicy(", source)
+        self.assertIn('"rawLevelsValidateOnImport"', source)
 
     def test_apply_to_mlv_resolves_right_after_the_sanitizer(self):
         body = _function_body(_read("src", "batch", "ReceiptApplier.cpp"), "void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,")
@@ -140,16 +133,15 @@ class RawLevelsSourcePins(unittest.TestCase):
         # the slider is NOT a direct item of frameRawCorrection's top-level grid: a nested grid holds it
         self.assertLess(frame, nested)
         self.assertLess(nested, slider)
-        # r12 split: the helper stays tested (tests/gui smoke) with no production caller until GUI-1
         source = _read("platform", "qt", "MainWindow.cpp")
-        self.assertNotIn("void MainWindow::setupRawLevelsActions()", source, _UNTIL_GUI)
-        self.assertNotIn("rawlevels_ui::addButtonBesideSlider(", source, _UNTIL_GUI)
+        self.assertIn("void MainWindow::setupRawLevelsActions()", source)
+        self.assertIn("rawlevels_ui::addButtonBesideSlider(", source)
         helper = _read("platform", "qt", "RawLevelsAutoButton.h")
         self.assertIn("item->layout()", helper)  # the search descends into nested layouts
 
     def test_r2_a9_default_receipts_drop_clip_local_levels_and_provenance(self):
         gui = _function_body(_read("platform", "qt", "MainWindow.cpp"), "void MainWindow::resetReceiptWithDefault( ReceiptSettings *receipt )")
-        self.assertNotIn("rawlevels::clearClipLocalRawLevels(", gui, _UNTIL_GUI)
+        self.assertIn("rawlevels::clearClipLocalRawLevels(", gui)
         batch = _read("src", "batch", "BatchRunner.cpp")
         self.assertEqual(2, batch.count("rawlevels::clearClipLocalRawLevels( &receipt );"))
         for route in ('"[BATCH] RECEIPT source=default path=%1\\n"', '"[BATCH] RECEIPT source=auto-default path=%1\\n"'):
@@ -158,25 +150,25 @@ class RawLevelsSourcePins(unittest.TestCase):
 
     def test_r2_a10_look_assist_checks_the_receipt_it_grades(self):
         source = _read("platform", "qt", "MainWindow.cpp")
-        self.assertNotIn("void MainWindow::applyRawLevelsAutoFix( ReceiptSettings *graded )", source, _UNTIL_GUI)
+        self.assertIn("void MainWindow::applyRawLevelsAutoFix( ReceiptSettings *graded )", source)
         grade = _function_body(source, "void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,")
-        self.assertIn("applyRawLevelsAutoFix();", grade, _UNTIL_GUI)
-        self.assertNotIn("applyRawLevelsAutoFix( receipt );", grade, _UNTIL_GUI)
+        self.assertNotIn("applyRawLevelsAutoFix();", grade)
+        self.assertIn("applyRawLevelsAutoFix( receipt );", grade)
 
     def test_r2_a17_gui_waits_for_the_renderer_only_inside_a_frame_read(self):
         source = _read("platform", "qt", "MainWindow.cpp")
-        self.assertNotIn("rawlevels::FrameReader", source, _UNTIL_GUI)
-        self.assertNotIn("rawlevels::kBudgetMs", source, _UNTIL_GUI)
-        self.assertNotIn("rawlevels::resolveReceiptRawLevels(", source, _UNTIL_GUI)
+        self.assertIn("rawlevels::FrameReader", source)
+        self.assertIn("rawlevels::kBudgetMs", source)
+        self.assertIn("rawlevels::resolveReceiptRawLevels(", source)
 
     def test_r2_a18_slider_actions_bind_the_owner_at_the_action(self):
         source = _read("platform", "qt", "MainWindow.cpp")
-        self.assertNotIn("void MainWindow::setupRawLevelsActions()", source, _UNTIL_GUI)
-        self.assertNotIn("rawLevelsActionOwner()", source, _UNTIL_GUI)
-        self.assertNotIn("markRawLevelsSourceForAction(", source, _UNTIL_GUI)
-        self.assertNotIn("markActiveRawLevelsSource(", source, _UNTIL_GUI)
-        self.assertNotIn("rawlevels::SourceUser", source, _UNTIL_GUI)
-        self.assertNotIn("ReceiptSettings *rawLevelsActionOwner", _read("platform", "qt", "MainWindow.h"), _UNTIL_GUI)
+        self.assertIn("void MainWindow::setupRawLevelsActions()", source)
+        self.assertIn("rawLevelsActionOwner()", source)
+        self.assertIn("markRawLevelsSourceForAction(", source)
+        self.assertIn("markActiveRawLevelsSource(", source)
+        self.assertIn("rawlevels::SourceUser", source)
+        self.assertIn("ReceiptSettings *rawLevelsActionOwner", _read("platform", "qt", "MainWindow.h"))
 
     # ---- r3: adversary pass 3 (f89f0590), GUI / batch wiring findings pinned at the source ----
     def test_r3_a6_failed_auto_default_receipt_starts_over_from_defaults(self):
@@ -193,37 +185,33 @@ class RawLevelsSourcePins(unittest.TestCase):
         self.assertLess(guard, body.index("setMlvBlackLevel( mlvObject, black );"))
 
     def test_r3_a10_a_later_decision_drops_a_queued_slider_mark(self):
-        # r12 split (negative until GUI-1): no decision serial and no queued slider mark exist in MainWindow
         source = _read("platform", "qt", "MainWindow.cpp")
-        self.assertNotIn("m_rawLevelsDecisionSerial", source, _UNTIL_GUI)
-        self.assertNotIn("m_rawLevelsDecisionSerial", _read("platform", "qt", "MainWindow.h"), _UNTIL_GUI)
+        self.assertIn("m_rawLevelsDecisionSerial", source)
+        self.assertIn("m_rawLevelsDecisionSerial", _read("platform", "qt", "MainWindow.h"))
         for signature in (
             "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)",
             "void MainWindow::markActiveRawLevelsSource( int source )",
             "void MainWindow::autoFixRawLevelsForRows( const QList<int> &rows )",
             "void MainWindow::revertRawLevelsForRows( const QList<int> &rows )",
         ):
-            self.assertNotIn("++m_rawLevelsDecisionSerial;", _body_or_empty(source, signature), signature + ": " + _UNTIL_GUI)
+            self.assertIn("++m_rawLevelsDecisionSerial;", _body_or_empty(source, signature), signature)
         for handler in ("void MainWindow::on_horizontalSliderRawWhite_doubleClicked()",
                         "void MainWindow::on_horizontalSliderRawBlack_doubleClicked()"):
-            self.assertNotIn("markActiveRawLevelsSource(", _function_body(source, handler), handler + ": " + _UNTIL_GUI)
+            self.assertIn("markActiveRawLevelsSource(", _function_body(source, handler), handler)
 
     def test_r6_a10_a_numeric_raw_edit_belongs_to_the_clip_that_opened_the_editor(self):
-        # pass 6 A10 (877fb79e) moves with GUI-1: the numeric editors stay as on fork/master (modal edit, then the
-        # slider write) and mark no provenance until the GUI wiring lands.
         source = _read("platform", "qt", "MainWindow.cpp")
         for handler in ("void MainWindow::on_label_RawWhiteVal_doubleClicked()",
                         "void MainWindow::on_label_RawBlackVal_doubleClicked()"):
             body = _function_body(source, handler)
             self.assertIn("editSlider.exec();", body, handler)
             self.assertIn("->setValue( editSlider.getValue() );", body, handler)
-            self.assertNotIn("m_clipOpenGeneration", body, handler + ": " + _UNTIL_GUI)
-            self.assertNotIn("markActiveRawLevelsSource(", body, handler + ": " + _UNTIL_GUI)
+            self.assertIn("m_clipOpenGeneration", body, handler)
+            self.assertIn("markActiveRawLevelsSource(", body, handler)
 
     def test_r6_pass7_a1_a_manual_decision_drops_a_queued_auto_fix(self):
-        # pass 7 A1 (b6d19a48) moves with GUI-1: MainWindow queues no Auto-fix, so there is no marker to drop yet.
         source = _read("platform", "qt", "MainWindow.cpp")
-        self.assertNotIn("rawlevels::kForcePendingVersion", source, _UNTIL_GUI)
+        self.assertIn("rawlevels::kForcePendingVersion", source)
 
     def test_look_assist_raw_levels_log_format_is_unchanged(self):
         # tools/repo_hygiene/test_compare_look_assist_apply.py parses look_assist.apply.raw_levels

@@ -14,6 +14,9 @@
 #include <QSettings>
 #include "AutomationSettings.h"
 #include <QDebug>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QStandardPaths>
 #include "avir/avirthreadpool.h"
 
@@ -229,6 +232,13 @@ void SingleFrameExportDialog::exportDng()
     }
 
     //Save cDNG frame
+    // RAW-LEVELS-AUTO-DETECT-GUI-1 (adversary 25011b28 A4): withdraw any folder .rawlevels vouch before overwriting/adding a single DNG.
+    {
+        const QFileInfo outInfo( fileName );
+        const QString levelsRecordPath = outInfo.dir().filePath( outInfo.dir().dirName() + QStringLiteral(".rawlevels") );
+        if( QFileInfo::exists( levelsRecordPath ) )
+            QFile::remove( levelsRecordPath );
+    }
 #ifdef Q_OS_UNIX
     QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
     properties_fn.append("/mlv-dng-params.txt");
