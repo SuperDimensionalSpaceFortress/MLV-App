@@ -4292,6 +4292,8 @@ TEST(PlaybackInfoLabel, DfCountWindowedTwinUpdatesWithZeroLogSpam)
     ASSERT_TRUE(logGuardBlock.contains(QStringLiteral("QStringLiteral(\"playback_info_label.update\")")));
     ASSERT_FALSE(update.mid(0, logGuardAt).contains(QStringLiteral("QStringLiteral(\"playback_info_label.update\")")));
     ASSERT_FALSE(update.mid(blockCloseAt + 1).contains(QStringLiteral("QStringLiteral(\"playback_info_label.update\")")));
+    ASSERT_FALSE(update.mid(0, logGuardAt).contains(QStringLiteral("logInteractionEvent(")));
+    ASSERT_FALSE(update.mid(blockCloseAt + 1).contains(QStringLiteral("logInteractionEvent(")));
 
     // Windowed status-bar label must not cap width with setMaximumWidth.
     const int statusInitAt = source.indexOf(QStringLiteral("m_pPlaybackInfoStatus = new QLabel( statusBar() );"));
