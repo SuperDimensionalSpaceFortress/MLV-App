@@ -30,14 +30,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from tools.repo_hygiene.test_dual_venue_evidence import GENERATOR, OWNER_CLIP, PWSH, lf, requires_windows_pwsh, run_pwsh
+from tools.repo_hygiene.test_dual_venue_evidence import GENERATOR, OWNER_CLIP, PWSH, lf, requires_windows_pwsh
 from tools.repo_hygiene.test_dve_leg_terminals import MODULE, TEMPLATE, SliceHarness, _slice, gpu_summary_fn, presentmon_functions, um_run_log, wait_block
 from tools.repo_hygiene.test_dve_presentmon_evidence import PARSE_END, PARSE_START, SIX_FRAMES, UM2_GPU_SUMMARY, UM2_REASON, _StopHarness
+
+
+def run_pwsh(args: list[str], env_extra: dict | None = None, timeout: int = 600) -> subprocess.CompletedProcess:
+    """Run pwsh and decode stdout/stderr as UTF-8 regardless of Windows ANSI/OEM code page (e.g. cp1252)."""
+    env = dict(os.environ)
+    env.update(env_extra or {})
+    return subprocess.run(
+        [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", *args],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env,
+    )
 
 STUB_EXE = "PresentMon-stub.cmd"
 UNREADABLE = "<path getter throws>"
@@ -1390,6 +1402,7 @@ class SweepExecutedTests(SliceHarness, unittest.TestCase):
             + presentmon_functions(body) + "\n"
             "$proc = Start-PresentMonCapture $presentMonPath\n"
             "[void]$proc.WaitForExit(20000)\n"
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
             "if ($null -ne $presentMonOrphanSweep) { Write-Output ('SWEEP=' + ($presentMonOrphanSweep | ConvertTo-Json -Depth 9 -Compress)) }\n", encoding="utf-8")
         for _attempt in range(PID_COLLISION_ATTEMPTS):
             proc = run_pwsh(["-File", str(script)])
@@ -3228,6 +3241,7 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
         script = d / "probe.ps1"
         arr = ", ".join(ps_quote(n) for n in names)
         script.write_text(
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
             f"Import-Module '{ps(MODULE)}' -Force\n"
             f"$Root = '{ps(root)}'\n"
             + fns + "\n"
