@@ -2836,3 +2836,35 @@ TEST(RawLevelsValidator, R18K2_OutOfRangeReceiptLevelsNeverOverflowSignedInt)
     ASSERT_TRUE( pasted.rawLevelsVerdict().contains( QStringLiteral( "w=abstain:ambiguous_restricted_or_fractional_iso" ) ) );
     ASSERT_EQ( kIntMax, pasted.rawWhite() );
 }
+
+// ---- r19: Codex K6 delta (headerWhite - blackInEffect signed overflow + frozen Look Assist post-export check) -------
+
+// r19: when black abstains with a negative headerBlack (or INT_MIN) and large positive headerWhite, computing
+// input.headerWhite - blackInEffect as signed int overflows and collapses tolW to 64 / s instead of ~0.02 * diff.
+TEST(RawLevelsValidator, R19_HeaderWhiteMinusNegativeBlackNeverOverflows)
+{
+    Harness h;
+    h.scene = fieldScene();
+    h.scene.bpp = 14;
+    h.scene.black = 800;      // off canonical 2048 -> black abstains, leaving blackInEffect = headerBlack
+    h.scene.clipValue = 6000;
+    h.scene.clipFrames.clear();
+
+    const rawlevels::Input in = input( -2147480000, 20000, false, 5, 14 );
+    const rawlevels::Verdict v = rawlevels::validate( in, h.reader(), fakeClock() );
+    std::printf( "[R19] negative-black white decision=%d reason=%s measuredWhite=%d\n",
+                 static_cast<int>( v.white ), v.whiteReason.toLatin1().constData(), v.measuredWhite );
+    ASSERT_TRUE( v.black == Decision::Abstain );
+    ASSERT_TRUE( v.white == Decision::Agrees );
+
+    // Sibling: SourceHeaderPinned with headerBlack = INT_MIN scales via scaleBlackX10 without signed overflow
+    const int kIntMin = std::numeric_limits<int>::min();
+    Clip pinnedClip( kIntMin, 6000 );
+    ReceiptSettings pinned;
+    pinned.setRawLevelsSource( rawlevels::SourceHeaderPinned );
+    const rawlevels::Resolution res = resolve( &pinned, pinnedClip, h );
+    std::printf( "[R19] header_pinned INT_MIN rawBlack=%d action=%s\n",
+                 pinned.rawBlack(), res.action.toLatin1().constData() );
+    ASSERT_TRUE( res.action == QStringLiteral( "header_pinned" ) );
+    ASSERT_EQ( kIntMin, pinned.rawBlack() );
+}

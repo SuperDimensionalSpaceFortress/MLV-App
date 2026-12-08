@@ -2198,3 +2198,38 @@ TEST(BatchRunnerCli, R18K1_SingleFrameAndUniformlyWrongPrefixRejectedOnResume)
     ASSERT_TRUE(folderHasOneWhite(folder2, "R18K1 partial", &actualWhite2));
     ASSERT_EQ(expectedWhite, actualWhite2);
 }
+
+/* ---- r19: Codex K6 delta (post-export Look Assist verification uses frozen pre-export levels) ------------------------ */
+
+/* r19: headless Look Assist freezes frame-0 DNG overrides across the exported sequence; both the full export and a
+ * subsequent --resume must verify written DNGs against those frozen levels cleanly. */
+TEST(BatchRunnerCli, R19_LookAssistExportAndResumePreserveFrozenLevels)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString laReceipt = QDir(dir.path()).filePath(QStringLiteral("la.marxml"));
+    {
+        ASSERT_TRUE(writeLevelsReceipt(laReceipt, 6000));
+        QByteArray xml = readText(laReceipt).toUtf8();
+        xml.replace("</receipt>", "    <lookAssistEnabled>1</lookAssistEnabled>\n</receipt>");
+        QFile f(laReceipt);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(xml.size(), f.write(xml));
+    }
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString folder = QDir(out).filePath(QStringLiteral("levels"));
+    const QString firstLog = QDir(dir.path()).filePath(QStringLiteral("first.log"));
+    ASSERT_EQ(0, runLevelsAttempt(clip, out, laReceipt, firstLog));
+    long long exportedWhite = -1;
+    ASSERT_TRUE(folderHasOneWhite(folder, "R19 first", &exportedWhite));
+    ASSERT_TRUE(exportedWhite > 0);
+
+    const QString resumeLog = QDir(dir.path()).filePath(QStringLiteral("resume.log"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, out, laReceipt, resumeLog, true, 3));
+    const QString resumeText = readText(resumeLog);
+    std::printf("[R19] lookAssist resume already_complete=%d white=%lld\n",
+                resumeText.contains(QStringLiteral(" already_complete ")) ? 1 : 0, exportedWhite);
+    ASSERT_TRUE(resumeText.contains(QStringLiteral(" already_complete ")));
+}
