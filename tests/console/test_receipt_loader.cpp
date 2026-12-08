@@ -7,6 +7,7 @@
 #include "../../src/batch/ReceiptXmlWalk.h"
 #include "../../platform/qt/ReceiptSettings.h"
 
+#include <QBuffer>
 #include <QDir>
 #include <QFile>
 #include <QTextStream>
@@ -1271,6 +1272,29 @@ TEST(ReceiptLoader, ASessionSkipsAnUnknownSubtreeInEveryLayout)
         ASSERT_EQ(std::string("b"), result.clips[0].toStdString());
         ASSERT_EQ(2, result.exposures[0]);
     }
+    // r5 (sol K6 B2): </mlv_files> reached after whitespace, a comment, or a sibling leaves the reader ON </mlv_files>,
+    // never stepping past it onto a second <mlv_files> or an out-of-container <clip>.
+    {
+        const SessionWalkResult twoContainers = walkSessionText(QByteArrayLiteral(
+            "<root><mlv_files> </mlv_files><mlv_files><clip f=\"b\"><exposure>2</exposure></clip></mlv_files></root>"));
+        ASSERT_TRUE(twoContainers.bounded);
+        ASSERT_EQ(1, (int)twoContainers.clips.size());
+        ASSERT_EQ(std::string("b"), twoContainers.clips[0].toStdString());
+        ASSERT_EQ(2, twoContainers.exposures[0]);
+
+        const SessionWalkResult outsideEmpty = walkSessionText(QByteArrayLiteral(
+            "<root><mlv_files> </mlv_files><clip f=\"outside\"><exposure>9</exposure></clip></root>"));
+        ASSERT_TRUE(outsideEmpty.bounded);
+        ASSERT_EQ(0, (int)outsideEmpty.clips.size());
+
+        const SessionWalkResult outsideAfterComment = walkSessionText(QByteArrayLiteral(
+            "<root><mlv_files><clip f=\"a\"><exposure>1</exposure></clip><!--c--></mlv_files>"
+            "<clip f=\"outside\"><exposure>9</exposure></clip></root>"));
+        ASSERT_TRUE(outsideAfterComment.bounded);
+        ASSERT_EQ(1, (int)outsideAfterComment.clips.size());
+        ASSERT_EQ(std::string("a"), outsideAfterComment.clips[0].toStdString());
+        ASSERT_EQ(1, outsideAfterComment.exposures[0]);
+    }
 }
 
 // r4 (sol r3 B1, receipt half): an unknown receipt element with a child element is a typed refusal, never a silent
@@ -1315,6 +1339,69 @@ TEST(ReceiptLoader, EntityExpandedSiblingsAreEachReadOnce)
     ASSERT_EQ(9u, twice.cutOut());
 }
 
+// r5 (sol K6 B3): two clips expanded from one internal entity share a character offset; OptOutWatch never rescans the
+// first clip's Look Assist flag onto the second clip when a namespaced extension appears.
+TEST(ReceiptLoader, EntityExpandedClipsKeepTheirOwnLookAssistFlag)
+{
+    const QByteArray docs[] = {
+        QByteArrayLiteral(
+            "<!DOCTYPE mlv_files [<!ENTITY clips '"
+            "<clip f=\"a\"><lookAssistEnabled>1</lookAssistEnabled></clip>"
+            "<clip f=\"b\" xmlns:x=\"urn:x\"><x:lookAssistEnabled>0</x:lookAssistEnabled></clip>"
+            "'>]><mlv_files>&clips;</mlv_files>"),
+        QByteArrayLiteral(
+            "<!DOCTYPE mlv_files [<!ENTITY clips '"
+            "<clip f=\"a\"><lookAssistEnabled>1</lookAssistEnabled></clip>"
+            "<clip f=\"b\" xmlns:x=\"urn:x\"><lookAssistEnabled>0</lookAssistEnabled><x:lookAssistEnabled>1</x:lookAssistEnabled></clip>"
+            "'>]><mlv_files>&clips;</mlv_files>"),
+    };
+    for (const QByteArray & doc : docs)
+    {
+        QByteArray bytes = doc;
+        QBuffer buffer(&bytes);
+        ASSERT_TRUE(buffer.open(QIODevice::ReadOnly));
+        QXmlStreamReader Rxml(&buffer);
+        QList<bool> flags;
+        while (!Rxml.atEnd())
+        {
+            Rxml.readNext();
+            if (!(Rxml.isStartElement() && Rxml.name() == QStringLiteral("mlv_files"))) continue;
+            ReceiptXmlWalk::walkSessionClips(&Rxml, [&]()
+            {
+                ReceiptSettings clipReceipt;
+                ReceiptXmlWalk::OptOutWatch optOutWatch(&Rxml);
+                ReceiptXmlWalk::Advance advance;
+                while (!Rxml.atEnd() && !Rxml.isEndElement())
+                {
+                    advance.step(&Rxml);
+                    if (Rxml.isStartElement() && Rxml.name() == QStringLiteral("lookAssistEnabled"))
+                    {
+                        optOutWatch.sawLookAssistEnabled(&Rxml);
+                        const QString lookAssistText = Rxml.readElementText();
+                        optOutWatch.baseRead(lookAssistText);
+                        clipReceipt.setLookAssistEnabled(ReceiptXmlWalk::lookAssistEnabledBaseValue(lookAssistText));
+                        Rxml.readNext();
+                    }
+                    else if (Rxml.isStartElement())
+                    {
+                        Rxml.readElementText();
+                        Rxml.readNext();
+                    }
+                    advance.afterPass(&Rxml);
+                }
+                bool lookAssistDirect = true;
+                if (optOutWatch.lastDirectValue(&Rxml, &lookAssistDirect))
+                    clipReceipt.setLookAssistEnabled(lookAssistDirect);
+                flags << clipReceipt.lookAssistEnabled();
+            });
+        }
+        ASSERT_FALSE(Rxml.hasError());
+        ASSERT_EQ(2, (int)flags.size());
+        ASSERT_TRUE(flags[0]);
+        ASSERT_FALSE(flags[1]);
+    }
+}
+
 // r4 (sol r3 B4): the load reads the whole document, so an XML error after </receipt> fails it with the typed parse
 // error; a clean trailer (whitespace, a comment, a processing instruction) still loads.
 TEST(ReceiptLoader, AnXmlErrorAfterTheReceiptFailsTheLoad)
@@ -1326,6 +1413,38 @@ TEST(ReceiptLoader, AnXmlErrorAfterTheReceiptFailsTheLoad)
     ReceiptSettings trailer;
     ASSERT_TRUE(loadReceiptText(QByteArrayLiteral("<receipt><cutIn>2</cutIn></receipt>\n<!-- c --><?pi x?>\n"), &trailer));
     ASSERT_EQ(2u, trailer.cutIn());
+}
+
+// r5 (sol K6 B1): a failed ReceiptLoader::loadFromFile never mutates the caller's ReceiptSettings (BatchRunner auto-default
+// route logs "using defaults" on false and goes on with the passed ReceiptSettings).
+TEST(ReceiptLoader, AFailedReceiptLoadLeavesTheCallersSettingsUnchanged)
+{
+    const QByteArray invalidDocs[] = {
+        QByteArrayLiteral("<receipt><exposure>34</exposure></receipt><extra/>"),
+        QByteArrayLiteral("<receipt><exposure>34</exposure><contrast>12"),
+        QByteArrayLiteral("<receipt><exposure>34</exposure><foo><bar/></foo></receipt>"),
+        QByteArrayLiteral("<session/>"),
+    };
+    for (const QByteArray & doc : invalidDocs)
+    {
+        QTemporaryDir tempDir;
+        ASSERT_TRUE(tempDir.isValid());
+        const QString receiptPath = tempDir.filePath(QStringLiteral("bad.marxml"));
+        QFile file(receiptPath);
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+        file.write(doc);
+        file.close();
+
+        ReceiptSettings receipt;
+        receipt.setExposure(7);
+        receipt.setContrast(5);
+        QString errorMsg;
+        ASSERT_FALSE(ReceiptLoader::loadFromFile(receiptPath, &receipt, &errorMsg));
+        ASSERT_FALSE(errorMsg.isEmpty());
+        ASSERT_TRUE(receipt.wasNeverLoaded());
+        ASSERT_EQ(7, receipt.exposure());
+        ASSERT_EQ(5, receipt.contrast());
+    }
 }
 
 // FIX-ROUND-CLASS-SWEEP-1 item 4 (r4): generated receipts against an exact oracle. Each document is a random run of
@@ -1436,7 +1555,7 @@ TEST(ReceiptLoader, TheGuiReceiptCallersRefuseAParseError)
 
     const QString import = functionBody(window, QStringLiteral("void MainWindow::on_actionImportReceipt_triggered()"));
     const int importWalk = import.indexOf(QStringLiteral("ReceiptXmlWalk::walkReceiptDocument( &Rxml,"));
-    const int importRefuse = import.indexOf(QStringLiteral("if( document.error )"));
+    const int importRefuse = import.indexOf(QStringLiteral("if( document.error || !document.found )"));
     ASSERT_TRUE(importWalk >= 0);
     ASSERT_TRUE(importRefuse > importWalk);
     ASSERT_TRUE(import.indexOf(QStringLiteral("return;"), importRefuse) < import.indexOf(QStringLiteral("m_pCopyMask->exec();")));
@@ -1445,7 +1564,7 @@ TEST(ReceiptLoader, TheGuiReceiptCallersRefuseAParseError)
 
     const QString reset = functionBody(window, QStringLiteral("void MainWindow::resetReceiptWithDefault("));
     const int resetWalk = reset.indexOf(QStringLiteral("ReceiptXmlWalk::walkReceiptDocument( &Rxml,"));
-    const int resetRefuse = reset.indexOf(QStringLiteral("if( document.error )"));
+    const int resetRefuse = reset.indexOf(QStringLiteral("if( document.error || !document.found )"));
     ASSERT_TRUE(resetWalk >= 0);
     ASSERT_TRUE(resetRefuse > resetWalk);
     ASSERT_TRUE(reset.indexOf(QStringLiteral("return;"), resetRefuse) < reset.indexOf(QStringLiteral("*receipt = loaded;")));
