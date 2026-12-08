@@ -910,8 +910,8 @@ TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
     const QString audioSrc = sourceFile( "platform/qt/AudioPlayback.cpp" );
     // (re-pinned in r2: A1 on 2a06342c keys it on the report's own handover)
     // (r7, deliberate re-pin for pass 16 A2: the note carries the worker-side watch)
-    // (r15/r16: noteSyncOutcome atomically adjudicates sessionCurrent -> deliveredPcm -> fencedNoAudio + report.stale + landed under m_reportMutex)
-    AV_CHECK( audioSrc.contains( QStringLiteral( "noteSyncOutcome( ticket, watch, session, contentBefore, report );" ) ),
+    // (r15/r17: noteSyncOutcome atomically adjudicates sessionCurrent -> deliveredPcm -> fencedNoAudio + report.stale + landed under m_reportMutex)
+    AV_CHECK( audioSrc.contains( QStringLiteral( "noteSyncOutcome( ticket, watch, session, report );" ) ),
               "A2 the ticket is published only for a handed-over, current sync" );
     // A7: the request plus the catch-up stays inside the tick's request bound
     const QString handling = bodyBetween( source, QStringLiteral( "void MainWindow::playbackHandling(int timeDiff)" ),
@@ -1268,8 +1268,8 @@ TEST( PlaybackAvSyncPolicy, R21_R2WiringClosures )
     const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
     const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
     // A1: a ticket lands only for the sync that handed its content over (the report), never on isPlaying()
-    // (r15/r16: noteSyncOutcome atomically adjudicates sessionCurrent -> deliveredPcm -> fencedNoAudio + report.stale + landed under m_reportMutex)
-    AV_CHECK( audio.contains( QStringLiteral( "noteSyncOutcome( ticket, watch, session, contentBefore, report );" ) ),
+    // (r15/r17: noteSyncOutcome atomically adjudicates sessionCurrent -> deliveredPcm -> fencedNoAudio + report.stale + landed under m_reportMutex)
+    AV_CHECK( audio.contains( QStringLiteral( "noteSyncOutcome( ticket, watch, session, report );" ) ),
               "A1 landed by the report" );
     AV_CHECK( !audio.contains( QStringLiteral( "m_pEngine->isPlaying() && m_session.isCurrent( session ) ) m_syncLandedTicket.store" ) ),
               "A1 the isPlaying() predicate is gone" );

@@ -114,12 +114,16 @@ public:
     void handOver( double contentMs ) override
     {
         m_owner.m_sinkStalled.store( false );   // r3 fix iteration 2 (pass 8 A4): a new landing is a new clock
+        // r17: on a ticket's first handover, arm openAt() to atomically zero servedSinceTicketOpenBytes() under m_mutex
+        if( m_gate && m_newTicketPending ) { m_gate->markNextOpenAsNewTicket(); m_newTicketPending = false; }
         // r13 (adversary pass r13 A1 on 662f165c): opened under the session the commit checked, never the live one (a stop can
         // publish a newer generation between that check and this open; the fenced gate then serves nothing)
         if( m_gate ) m_gate->openAt( m_gate->bytesForMs( contentMs ), m_openGeneration );
     }
     /*! r13: the session stamp of the sync whose commit is about to hand over (set inside runIfCurrent, before handOver). */
     void armOpenGeneration( std::uint64_t generation ) { m_openGeneration = generation; }
+    /*! r17: marks the next handOver() as a new sync ticket's first opening (cleared after first openAt; survives retries). */
+    void beginTicketCommit() { m_newTicketPending = true; }
 
     // r3 fix iteration 2 (pass 8 A4 on 2235d773): the gate is open with content left to serve (an underrun then is a stall)
     bool contentPending() const { return m_gate && m_gate->gateOpen() && m_gate->bytesAvailable() > 0; }
@@ -129,10 +133,7 @@ public:
     {
         return m_gate ? m_gate->msForBytes( m_gate->servedSinceOpenBytes() ) : 0.0;
     }
-    qint64 totalServedContentBytes() const
-    {
-        return m_retiredContentBytes + ( m_gate ? m_gate->servedContentBytes() : 0 );
-    }
+    qint64 ticketServedContentBytes() const { return m_gate ? m_gate->servedSinceTicketOpenBytes() : 0; }
 
     double processedMs() override
     {
@@ -191,7 +192,6 @@ private:
     {
         // discard, not drain: the stream stops now and nothing it queued plays
         if( m_owner.m_pAudioOutput && m_gate ) m_owner.m_pAudioOutput->reset();
-        if( m_gate ) m_retiredContentBytes += m_gate->servedContentBytes();
         m_gate.reset();
     }
 
@@ -200,8 +200,8 @@ private:
     QAudioFormat m_format;
     QByteArray m_deviceId;
     std::unique_ptr<PlaybackAudioGate> m_gate;
-    qint64 m_retiredContentBytes = 0;     // r16: cumulative PCM bytes delivered by retired gates across reopens
     std::uint64_t m_openGeneration = 0;   // r13 (pass r13 A1): armed inside the commit, before handOver
+    bool m_newTicketPending = false;      // r17: true until the current ticket's first handOver arms openAt()
     qint64 m_audibleFrames = -1;      // r3 fix iteration 2 (pass 8 A2): scanned at the first contentEndMs()
 };
 
@@ -539,9 +539,8 @@ void AudioPlayback::syncAndPlay( int frame, double presentWallMs, bool watch )
         // r2 (adversary A1 on 2a06342c): the ticket lands only when THIS sync handed its content over (its report), never
         // on the engine's playing state (a failed re-open used to keep it from the sync before)
         StartReport report;
-        const qint64 contentBefore = m_pHeldSink ? m_pHeldSink->totalServedContentBytes() : 0;
         syncAndPlayNow( frame, presentWallMs, session, ticket, watch, reportEpoch, &report );
-        noteSyncOutcome( ticket, watch, session, contentBefore, report );
+        noteSyncOutcome( ticket, watch, session, report );
         m_syncFinish.leave();   // r11 (sol pass 24 A5): the outcome is final; the smoke barrier may pass (entered in the commit)
     } );
 }
@@ -556,15 +555,15 @@ void AudioPlayback::noteSyncHandedOver( quint64 ticket, bool watch )
     m_syncOutcomes.noteCommit( ticket );   // r10 (b-I1): a late-open retry may still commit; finished in noteSyncOutcome
 }
 
-void AudioPlayback::noteSyncOutcome( quint64 ticket, bool watch, quint64 session, qint64 contentBefore, StartReport report )
+void AudioPlayback::noteSyncOutcome( quint64 ticket, bool watch, quint64 session, StartReport report )
 {
     QMutexLocker lock( &m_reportMutex );
-    // r15/r16: one atomic decision under m_reportMutex for both the first-start report and the resync outcome.
-    // Read m_session.isCurrent(session) FIRST, then totalServedContentBytes() (which acquires m_gate->m_mutex):
-    // any pull that passed fencedLocked() before Stop completes its m_servedContentBytes increment before we read it,
-    // and cumulative counting preserves PCM already delivered by an earlier opening of the same ticket before a retry.
+    // r15/r17: one atomic decision under m_reportMutex for both the first-start report and the resync outcome.
+    // Read m_session.isCurrent(session) FIRST, then ticketServedContentBytes() (which acquires m_gate->m_mutex):
+    // servedSinceTicketOpenBytes() was atomically zeroed inside this ticket's first openAt() under m_mutex (so prior-ticket
+    // pulls never bleed in) and is preserved across retries of the same ticket.
     const bool sessionCurrent = m_session.isCurrent( session );
-    const bool deliveredPcm = m_pHeldSink && ( m_pHeldSink->totalServedContentBytes() > contentBefore );
+    const bool deliveredPcm = m_pHeldSink && ( m_pHeldSink->ticketServedContentBytes() > 0 );
     const bool fencedNoAudio = report.handedOver && !report.stale && !sessionCurrent && !deliveredPcm;
     if( fencedNoAudio )
     {
@@ -677,6 +676,7 @@ void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 ses
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A6 on 5a8f73b3, A3 on 2a06342c): a stop() posted while this sync's open or
     // resume blocked (Drop Frame toggled off, Play off) wins the handover: the session check and the gate open are one
     // step, and the stop's invalidate() waits for a handover already in progress.
+    if( m_pHeldSink ) m_pHeldSink->beginTicketCommit();   // r17: first handOver zeroes ticket PCM counter atomically under gate mutex
     StartReport report = m_pEngine->syncCommit( frame, presentWallMs, [this, session, ticket, watch]( auto &&handOver )
     {
         return m_session.runIfCurrent( session, [&]()

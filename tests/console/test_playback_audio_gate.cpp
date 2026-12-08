@@ -145,40 +145,50 @@ TEST(PlaybackAudioGate, R15_ConcurrentOpenAndPullStayInBounds)
     ASSERT_TRUE(gate.servedSinceOpenBytes() >= 0);
 }
 
-// PLAYBACK-AV-SYNC-CONTINUOUS-1 r16: a ticket whose first opening delivered PCM and then retried openAt() before Stop
-// fenced the retry still has servedContentBytes() > contentBefore (retaining the landing even though servedSinceOpenBytes()
-// reset to 0); a zero-PCM control fenced before any pull keeps servedContentBytes() == contentBefore (prime zeros never count).
-TEST(PlaybackAudioGate, R16_RetryThenFenceKeepsDeliveredPcmAndZeroPcmControlFences)
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r17:
+// 1. Prime zeros never increment servedSinceTicketOpenBytes().
+// 2. Prior-ticket PCM pulled right before a new ticket's first openAt() is atomically zeroed inside openAt() under m_mutex
+//    when markNextOpenAsNewTicket() was armed, so a Stop fence before any new-ticket pull sees 0 bytes (never falsely Landed).
+// 3. PCM delivered on opening #1 of a ticket survives a retry openAt() (without markNextOpenAsNewTicket()) even if Stop
+//    fences the retry before it serves any byte (servedSinceOpenBytes()==0 yet servedSinceTicketOpenBytes()>0).
+TEST(PlaybackAudioGate, R17_AtomicTicketResetBlocksPriorBleedAndPreservesRetryDelivery)
 {
     std::atomic<std::uint64_t> generation { 10 };
     PlaybackAudioGate gate(content(1000), 4, 48000);
     gate.setFence(&generation);
     gate.closeGate(gate.bytesForMs(50.0));
     std::vector<char> buf(4096);
-    // Prime zeros never count as delivered clip PCM
-    ASSERT_TRUE(gate.read(buf.data(), 1920) == 1920);
-    ASSERT_EQ(0, static_cast<int>(gate.servedContentBytes()));
+    // 1. Prime zeros never count as delivered clip PCM
+    ASSERT_EQ(1920, static_cast<int>(gate.read(buf.data(), 1920)));
+    ASSERT_EQ(0, static_cast<int>(gate.servedSinceTicketOpenBytes()));
 
-    // Case 1: first opening delivers PCM, retry re-opens (resetting servedSinceOpenBytes), then Stop fences before retry pull
-    const qint64 beforeDelivered = gate.servedContentBytes();
+    // 2. Prior ticket (gen 10) actively delivers PCM right before new ticket's first openAt()
+    gate.markNextOpenAsNewTicket();
     gate.openAt(gate.bytesForMs(100.0), 10);
     ASSERT_EQ(1920, static_cast<int>(gate.read(buf.data(), 1920)));
-    ASSERT_EQ(1920, static_cast<int>(gate.servedSinceOpenBytes()));
-    gate.openAt(gate.bytesForMs(120.0), 10); // retry resets m_openedAt -> servedSinceOpenBytes == 0
-    ASSERT_EQ(0, static_cast<int>(gate.servedSinceOpenBytes()));
-    ++generation; // Stop invalidates session 10 before retry serves any byte
-    ASSERT_TRUE(gate.fenced());
-    ASSERT_EQ(0, static_cast<int>(gate.read(buf.data(), 1920)));
-    ASSERT_EQ(0, static_cast<int>(gate.servedSinceOpenBytes()));
-    ASSERT_TRUE(gate.servedContentBytes() > beforeDelivered); // cumulative PCM delivery preserved across retry
+    ASSERT_EQ(1920, static_cast<int>(gate.servedSinceTicketOpenBytes()));
 
-    // Case 2 (zero-PCM control): new ticket opens under generation 11, Stop invalidates to 12 before any pull
-    const qint64 beforeZero = gate.servedContentBytes();
-    gate.openAt(gate.bytesForMs(200.0), 11);
-    ++generation; // generation == 12
+    // Mid-playback resync begins: prior ticket pulls another buffer BEFORE new ticket calls openAt(),
+    // then new ticket opens and Stop immediately fences it before any new-ticket pull!
+    ASSERT_EQ(1920, static_cast<int>(gate.read(buf.data(), 1920)));
+    gate.markNextOpenAsNewTicket();
+    gate.openAt(gate.bytesForMs(200.0), 10);
+    ++generation; // Stop invalidates gen 10 -> 11 before new ticket serves a single byte
     ASSERT_TRUE(gate.fenced());
     ASSERT_EQ(0, static_cast<int>(gate.read(buf.data(), 1920)));
-    ASSERT_EQ(beforeZero, gate.servedContentBytes()); // zero PCM delivered -> fencedNoAudio == true
+    ASSERT_EQ(0, static_cast<int>(gate.servedSinceTicketOpenBytes())); // zero bleed from prior ticket!
+
+    // 3. New ticket under gen 11 delivers PCM on opening #1, retries openAt() (not new ticket), then Stop fences retry
+    gate.markNextOpenAsNewTicket();
+    gate.openAt(gate.bytesForMs(300.0), 11);
+    ASSERT_EQ(1920, static_cast<int>(gate.read(buf.data(), 1920)));
+    ASSERT_EQ(1920, static_cast<int>(gate.servedSinceTicketOpenBytes()));
+    gate.openAt(gate.bytesForMs(320.0), 11); // retry resets m_openedAt -> servedSinceOpenBytes()==0
+    ASSERT_EQ(0, static_cast<int>(gate.servedSinceOpenBytes()));
+    ++generation; // Stop invalidates gen 11 -> 12 before retry serves a single byte
+    ASSERT_TRUE(gate.fenced());
+    ASSERT_EQ(0, static_cast<int>(gate.read(buf.data(), 1920)));
+    ASSERT_EQ(1920, static_cast<int>(gate.servedSinceTicketOpenBytes())); // opening #1 delivery preserved!
 }
 
 namespace

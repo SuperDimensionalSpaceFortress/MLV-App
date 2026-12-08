@@ -93,12 +93,26 @@ public:
         return fencedLocked();
     }
 
+    /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r17: arm the next openAt() to atomically zero servedSinceTicketOpenBytes() under
+     *  m_mutex when a new sync ticket first opens the gate, so PCM pulled by a previous ticket never bleeds into the new
+     *  ticket while later retries of the same ticket preserve PCM already delivered on opening #1. */
+    void markNextOpenAsNewTicket()
+    {
+        QMutexLocker lock( &m_mutex );
+        m_resetTicketOnNextOpen = true;
+    }
+
     /*! Serve the content from \a byteOffset (rounded down to a frame, clamped to the content) and let the sink pull. r13: \a
      *  generation is the session the opening sync was checked against (the fence above). */
     void openAt( qint64 byteOffset, std::uint64_t generation = 0 )
     {
         {
             QMutexLocker lock( &m_mutex );
+            if( m_resetTicketOnNextOpen )
+            {
+                m_servedSinceTicketOpen = 0;
+                m_resetTicketOnNextOpen = false;
+            }
             m_primeLeft = 0;
             m_pos = clampToContent( byteOffset );
             m_openedAt = m_pos;
@@ -112,8 +126,8 @@ public:
     qint64 position() const { QMutexLocker lock( &m_mutex ); return m_pos; }
     /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 7 A3): the content served since the newest openAt() (0 while closed). */
     qint64 servedSinceOpenBytes() const { QMutexLocker lock( &m_mutex ); return m_open ? m_pos - m_openedAt : 0; }
-    /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r16: cumulative non-prime PCM bytes delivered across all openAt() calls on this gate. */
-    qint64 servedContentBytes() const { QMutexLocker lock( &m_mutex ); return m_servedContentBytes; }
+    /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r17: non-prime PCM bytes delivered since the current ticket's first openAt(). */
+    qint64 servedSinceTicketOpenBytes() const { QMutexLocker lock( &m_mutex ); return m_servedSinceTicketOpen; }
     qint64 servedBytes() const { QMutexLocker lock( &m_mutex ); return m_served; }
     void resetServed() { QMutexLocker lock( &m_mutex ); m_served = 0; }
 
@@ -147,7 +161,7 @@ protected:
         std::memcpy( data, m_content.constData() + m_pos, static_cast<size_t>( n ) );
         m_pos += n;
         m_served += n;
-        m_servedContentBytes += n;
+        m_servedSinceTicketOpen += n;
         return n;
     }
 
@@ -172,7 +186,8 @@ private:
     qint64 m_openedAt = 0;
     qint64 m_primeLeft = 0;
     qint64 m_served = 0;
-    qint64 m_servedContentBytes = 0;
+    qint64 m_servedSinceTicketOpen = 0;
+    bool m_resetTicketOnNextOpen = false;
     const std::atomic<std::uint64_t> *m_fence = nullptr;   // r13: the session generation (none: never fenced)
     std::uint64_t m_openGeneration = 0;
 };

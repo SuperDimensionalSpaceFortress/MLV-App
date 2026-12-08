@@ -1072,14 +1072,15 @@ TEST(PlaybackAudioStartSession, R13P2A2_AHandoverAStopOutdatedIsNeverCharged)
     const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
     const QString outcome = bodyBetween(audio, QStringLiteral("void AudioPlayback::noteSyncOutcome("), QStringLiteral("\n}\n"));
     const int curAt = outcome.indexOf(QStringLiteral("const bool sessionCurrent = m_session.isCurrent( session );"));
-    const int pcmAt = outcome.indexOf(QStringLiteral("const bool deliveredPcm = m_pHeldSink && ( m_pHeldSink->totalServedContentBytes() > contentBefore );"));
+    const int pcmAt = outcome.indexOf(QStringLiteral("const bool deliveredPcm = m_pHeldSink && ( m_pHeldSink->ticketServedContentBytes() > 0 );"));
     const int fenceAt = outcome.indexOf(QStringLiteral("const bool fencedNoAudio = report.handedOver && !report.stale && !sessionCurrent && !deliveredPcm;"));
     const int staleAt = outcome.indexOf(QStringLiteral("else if( !landed ) m_syncOutcomes.note( ticket, false );"));
     ASSERT_TRUE(curAt > 0 && pcmAt > curAt && fenceAt > pcmAt);
     ASSERT_TRUE(fenceAt < outcome.indexOf(QStringLiteral("if( report.valid ) m_report.store( report );")));
     ASSERT_TRUE(outcome.contains(QStringLiteral("report.stale = true;")));
     ASSERT_TRUE(staleAt > 0 && staleAt < outcome.indexOf(QStringLiteral("else m_syncOutcomes.finish( ticket );")));
-    ASSERT_TRUE(audio.contains(QStringLiteral("noteSyncOutcome( ticket, watch, session, contentBefore, report );")));
+    ASSERT_TRUE(audio.contains(QStringLiteral("noteSyncOutcome( ticket, watch, session, report );")));
+    ASSERT_TRUE(audio.contains(QStringLiteral("if( m_pHeldSink ) m_pHeldSink->beginTicketCommit();")));
 }
 
 // r15: a failed frame-0 open (valid=true, handedOver=false, stale=false) must not block a later real landed start in the same Play,
