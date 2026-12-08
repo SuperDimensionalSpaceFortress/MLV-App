@@ -613,7 +613,7 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             receipt->setDarkFrameEnabled( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( readRawLevelsElement( Rxml, receipt, version ) )
+        else if( optOutWatch.atDirectChild() && readRawLevelsElement( Rxml, receipt, version ) )
         {
             /* r10 (sol r9 blocker 4, f89f0590 A14): a RAW levels element written right after this one, with no
              * whitespace between them, is the token readNext() lands on; the walk's own readNext() would step over it

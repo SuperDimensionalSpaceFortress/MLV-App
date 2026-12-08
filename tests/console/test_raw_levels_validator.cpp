@@ -2686,7 +2686,7 @@ TEST(RawLevelsValidator, R17bA4_AnExtensionElementNeverHidesAnAdjacentPlainRawFi
     ASSERT_TRUE( ReceiptLoader::loadFromFile( adjPath, &adjLoaded, &error ) );
     ASSERT_EQ( rawlevels::SourceHeaderPinned, adjLoaded.rawLevelsSource() );
 
-    // control: a nested element inside an extension is NOT a direct child of <receipt>
+    // control: a nested element inside an extension reached by stepping past is NOT a direct child of <receipt>
     const QString nestedPath = dir.filePath( QStringLiteral( "nested_ext.marxml" ) );
     {
         QFile f( nestedPath );
@@ -2695,7 +2695,7 @@ TEST(RawLevelsValidator, R17bA4_AnExtensionElementNeverHidesAnAdjacentPlainRawFi
                  "<rawBlack>20480</rawBlack>\n"
                  "<rawWhite>5000</rawWhite>\n"
                  "<rawLevelsSource>2</rawLevelsSource>\n"
-                 "<x:ext><rawLevelsSource>3</rawLevelsSource></x:ext>\n"
+                 "<exposure>0</exposure><x:ext><rawLevelsSource>3</rawLevelsSource></x:ext>\n"
                  "</receipt>\n" );
     }
     ReceiptSettings nestedLoaded;
@@ -2730,6 +2730,7 @@ TEST(RawLevelsValidator, R17bA5_AReusableStampNeverBindsAPayloadChangedAfterMeas
 
     Harness h6000;
     h6000.scene = fieldScene();
+    h6000.scene.clipFrames.clear();
     h6000.scene.clipValue = 6000;
     Clip clip( 2048, 16200 );
     clip.video.path = path.data();
@@ -2762,6 +2763,7 @@ TEST(RawLevelsValidator, R17bA5_AReusableStampNeverBindsAPayloadChangedAfterMeas
     // Next resolution on the unchanged 'b' (7000) payload in the same process must NOT reuse the stale 6000 stamp.
     Harness h7000;
     h7000.scene = fieldScene();
+    h7000.scene.clipFrames.clear();
     h7000.scene.clipValue = 7000;
     const rawlevels::Resolution second = resolve( &r, clip, h7000 );
     std::printf( "[R17bA5] second action=%s calls=%d white=%d\n",
