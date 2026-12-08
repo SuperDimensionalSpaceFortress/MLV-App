@@ -8,6 +8,9 @@
 #include "../../src/batch/BatchProgressJson.h"
 #include "../../src/batch/BatchTypes.h"
 #include "../../src/dng/dng.h"
+extern "C" {
+#include "../../src/mlv/video_mlv.h"
+}
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 
@@ -67,10 +70,12 @@ struct BatchCliScope
     const bool resume = BatchContext::resumeEnabled();
     const bool verbose = BatchContext::isVerbose();
     const bool useDefault = BatchContext::useDefaultReceipt();
+    const bool debayerAdvisorApply = BatchContext::debayerAdvisorApply();
     const uint32_t maxFrames = BatchContext::maxFrames();
     const int cdngCodecOffset = BatchContext::cdngCodecOffset();
     const QString receipt = BatchContext::receiptPath();
     const QString ffmpeg = BatchContext::renderedVideoFfmpegExecutable();
+    const BatchRenderedVideoRenderSettings renderSettings = BatchContext::renderedVideoRenderSettings();
     const BatchExportFormatRequest request = BatchContext::exportFormatRequest();
 
     explicit BatchCliScope(const QString &logPath)
@@ -83,8 +88,10 @@ struct BatchCliScope
         BatchContext::setResumeEnabled(false);
         BatchContext::setVerbose(false);
         BatchContext::setUseDefaultReceipt(false);
+        BatchContext::setDebayerAdvisorApply(false);
         BatchContext::setMaxFrames(0);
         BatchContext::setReceiptPath(QString());
+        BatchContext::setRenderedVideoRenderSettings(BatchRenderedVideoRenderSettings());
         BatchContext::setExportFormatRequest(BatchExportFormatRequest());
         if( !logPath.isEmpty() ) BatchLogger::init(logPath);
     }
@@ -98,10 +105,12 @@ struct BatchCliScope
         BatchContext::setResumeEnabled(resume);
         BatchContext::setVerbose(verbose);
         BatchContext::setUseDefaultReceipt(useDefault);
+        BatchContext::setDebayerAdvisorApply(debayerAdvisorApply);
         BatchContext::setMaxFrames(maxFrames);
         BatchContext::setCdngCodecOffset(cdngCodecOffset);
         BatchContext::setReceiptPath(receipt);
         BatchContext::setRenderedVideoFfmpegExecutable(ffmpeg);
+        BatchContext::setRenderedVideoRenderSettings(renderSettings);
         BatchContext::setExportFormatRequest(request);
         BatchProgressJson::resetForTests();
     }
@@ -152,6 +161,72 @@ void useRenderedH264(const QString &anyExistingFile)
 
 QString tinyClip() { return repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")); }
 QString tinyReceipt() { return repo_file_path(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_preview.marxml")); }
+
+QByteArray writeSyntheticIdentityCurvClipBytes()
+{
+    const uint16_t w = 8;
+    const uint16_t h = 8;
+    const int32_t bpp = 14;
+    const int packedBytes = (w * h * bpp) / 8;
+
+    mlv_file_hdr_t mlvi;
+    std::memset(&mlvi, 0, sizeof mlvi);
+    std::memcpy(mlvi.fileMagic, "MLVI", 4);
+    mlvi.blockSize = static_cast<uint32_t>(sizeof mlvi);
+    std::memcpy(mlvi.versionString, "v2.0", 4);
+    mlvi.fileCount = 1;
+    mlvi.videoClass = MLV_VIDEO_CLASS_RAW;
+    mlvi.videoFrameCount = 2;
+    mlvi.sourceFpsNom = 25000;
+    mlvi.sourceFpsDenom = 1000;
+
+    mlv_rawi_hdr_t rawi;
+    std::memset(&rawi, 0, sizeof rawi);
+    std::memcpy(rawi.blockType, "RAWI", 4);
+    rawi.blockSize = static_cast<uint32_t>(sizeof rawi);
+    rawi.timestamp = 1000;
+    rawi.xRes = w;
+    rawi.yRes = h;
+    rawi.raw_info.api_version = 1;
+    rawi.raw_info.width = w;
+    rawi.raw_info.height = h;
+    rawi.raw_info.pitch = (w * bpp) / 8;
+    rawi.raw_info.frame_size = static_cast<int32_t>(packedBytes);
+    rawi.raw_info.bits_per_pixel = bpp;
+    rawi.raw_info.black_level = 512;
+    rawi.raw_info.white_level = 15000;
+    rawi.raw_info.active_area.y2 = h;
+    rawi.raw_info.active_area.x2 = w;
+    rawi.raw_info.cfa_pattern = 0x02010100;
+    rawi.raw_info.calibration_illuminant1 = 21;
+
+    mlv_curv_hdr_t curv;
+    std::memset(&curv, 0, sizeof curv);
+    std::memcpy(curv.blockType, "CURV", 4);
+    curv.blockSize = static_cast<uint32_t>(sizeof curv + MLV_LINEARISE_LUT_ENTRIES * sizeof(uint16_t));
+    curv.timestamp = 1500;
+    std::vector<uint16_t> lut(MLV_LINEARISE_LUT_ENTRIES);
+    for( uint32_t i = 0; i < MLV_LINEARISE_LUT_ENTRIES; ++i ) lut[i] = static_cast<uint16_t>(i);
+
+    QByteArray bytes;
+    bytes.append(reinterpret_cast<const char *>(&mlvi), sizeof mlvi);
+    bytes.append(reinterpret_cast<const char *>(&rawi), sizeof rawi);
+    bytes.append(reinterpret_cast<const char *>(&curv), sizeof curv);
+    bytes.append(reinterpret_cast<const char *>(lut.data()), static_cast<int>(lut.size() * sizeof(uint16_t)));
+
+    for( uint32_t frame = 0; frame < 2; ++frame )
+    {
+        mlv_vidf_hdr_t vidf;
+        std::memset(&vidf, 0, sizeof vidf);
+        std::memcpy(vidf.blockType, "VIDF", 4);
+        vidf.blockSize = static_cast<uint32_t>(sizeof vidf + packedBytes);
+        vidf.timestamp = 2000 + frame * 1000u;
+        vidf.frameNumber = frame;
+        bytes.append(reinterpret_cast<const char *>(&vidf), sizeof vidf);
+        bytes.append(QByteArray(packedBytes, '\x00'));
+    }
+    return bytes;
+}
 
 } // namespace
 
@@ -291,6 +366,100 @@ TEST(BatchRunnerCli, ARenderedClipThatFailsBeforeTheAdviceStillGetsItsAdvisorRec
         ASSERT_TRUE(summary.first().startsWith(
             QStringLiteral("[BATCH] DEBAYER_ADVISOR_SUMMARY analysed=0 mismatched=0 applied=0 not_analysed=1 ")));
     }
+}
+
+/* DEBAYER-ADVISOR-1 r15 (sol r14 B1): a plain single-clip rendered export refused at preflight or missing ffmpeg
+ * still counts not_analysed=1 and emits the batch advisor summary while keeping exit 2 and no FAIL line. */
+TEST(BatchRunnerCli, APlainSingleClipRenderedPreflightRefusalStillEmitsAdvisorSummary)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    ASSERT_TRUE(QDir().mkpath(out));
+    const QString missingFfmpeg = QDir(dir.path()).filePath(QStringLiteral("missing/ffmpeg.exe"));
+
+    const QString ffmpegLog = QDir(dir.path()).filePath(QStringLiteral("missing-ffmpeg.log"));
+    const QString preflightLog = QDir(dir.path()).filePath(QStringLiteral("preflight.log"));
+    int ffmpegExit = 0;
+    int preflightExit = 0;
+    {
+        BatchCliScope scope(ffmpegLog);
+        useRenderedH264(missingFfmpeg);
+        ffmpegExit = BatchRunner::run(tinyClip(), out);
+    }
+    {
+        BatchCliScope scope(preflightLog);
+        useRenderedH264(tinyClip());
+        /* Invalid explicit resize passes the run-level plan (BatchRunner.cpp:1550) and fails basePlan.preflightReady. */
+        BatchContext::setRenderedVideoRenderSettings(
+            batchRenderedVideoRenderSettingsFromExplicitResize(true, -1, 0, false));
+        preflightExit = BatchRunner::run(tinyClip(), out);
+    }
+    ASSERT_EQ(2, ffmpegExit);
+    ASSERT_EQ(2, preflightExit);
+    const QString clipName = QFileInfo(tinyClip()).completeBaseName();
+    for( const QString &logPath : { ffmpegLog, preflightLog } )
+    {
+        const QString text = readText(logPath);
+        ASSERT_EQ(0, linesStartingWith(text, QStringLiteral("[BATCH] FAIL ")).size());
+        const QStringList records = linesStartingWith(text, QStringLiteral("[BATCH] DEBAYER_ADVISOR "));
+        ASSERT_EQ(1, records.size());
+        ASSERT_TRUE(records.first().startsWith(QStringLiteral("[BATCH] DEBAYER_ADVISOR ") + clipName
+                                               + QStringLiteral(" status=not-reached ")));
+        const QStringList summary = linesStartingWith(text, QStringLiteral("[BATCH] DEBAYER_ADVISOR_SUMMARY "));
+        ASSERT_EQ(1, summary.size());
+        ASSERT_TRUE(summary.first().startsWith(
+            QStringLiteral("[BATCH] DEBAYER_ADVISOR_SUMMARY analysed=0 mismatched=0 applied=0 not_analysed=1 ")));
+        const QStringList complete = linesStartingWith(text, QStringLiteral("[BATCH] COMPLETE "));
+        ASSERT_EQ(1, complete.size());
+        ASSERT_TRUE(complete.first().startsWith(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
+    }
+}
+
+/* DEBAYER-ADVISOR-1 r15 (sol r14 B2): an opened two-frame clip with an identity CURV table and an invalid cut-in
+ * still logs confidence=low reason=curv-domain applied=0 on its status=not-reached record. */
+TEST(BatchRunnerCli, AnOpenedCurvClipWithInvalidCutKeepsLowCurvDomainVerdict)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString curvClip = QDir(dir.path()).filePath(QStringLiteral("curv_two_frame.mlv"));
+    {
+        QFile f(curvClip);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        const QByteArray bytes = writeSyntheticIdentityCurvClipBytes();
+        ASSERT_EQ(bytes.size(), f.write(bytes));
+    }
+    QString receiptText = readText(tinyReceipt());
+    ASSERT_EQ(1, receiptText.count(QStringLiteral("<cutIn>1</cutIn>")));
+    receiptText.replace(QStringLiteral("<cutIn>1</cutIn>"), QStringLiteral("<cutIn>9</cutIn>"));
+    const QString pastEnd = QDir(dir.path()).filePath(QStringLiteral("past-end.marxml"));
+    {
+        QFile f(pastEnd);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write(receiptText.toUtf8());
+    }
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    ASSERT_TRUE(QDir().mkpath(out));
+    const QString logPath = QDir(dir.path()).filePath(QStringLiteral("curv-cut.log"));
+    int exitCode = 0;
+    {
+        BatchCliScope scope(logPath);
+        useRenderedH264(tinyClip());
+        BatchContext::setReceiptPath(pastEnd);
+        BatchContext::setDebayerAdvisorApply(true);
+        exitCode = BatchRunner::run(curvClip, out);
+    }
+    ASSERT_EQ(4, exitCode);
+    const QString text = readText(logPath);
+    const QStringList records = linesStartingWith(text, QStringLiteral("[BATCH] DEBAYER_ADVISOR "));
+    ASSERT_EQ(1, records.size());
+    ASSERT_TRUE(records.first().startsWith(QStringLiteral("[BATCH] DEBAYER_ADVISOR curv_two_frame status=not-reached ")));
+    ASSERT_TRUE(records.first().contains(QStringLiteral(" recommended=none confidence=low reason=curv-domain ")));
+    ASSERT_TRUE(records.first().contains(QStringLiteral(" applied=0 ")));
+    const QStringList summary = linesStartingWith(text, QStringLiteral("[BATCH] DEBAYER_ADVISOR_SUMMARY "));
+    ASSERT_EQ(1, summary.size());
+    ASSERT_TRUE(summary.first().startsWith(
+        QStringLiteral("[BATCH] DEBAYER_ADVISOR_SUMMARY analysed=0 mismatched=0 applied=0 not_analysed=1 ")));
 }
 
 /* adversary 86382f40 A2: a partial that cannot be reserved (an I/O failure; here the output's folder is a regular file,
