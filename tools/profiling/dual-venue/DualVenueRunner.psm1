@@ -4714,13 +4714,13 @@ function Test-DvVisualCaptureSurfaceStale {
     so a surface that not even the forced paints and the paused re-render reach is the capture's, not the display's. Stale only when ALL of these hold
     (anything missing or unreadable is $false, so the caller keeps FROZEN_DISPLAY: fail closed):
       1. every collected capture of every kind carries a content hash and they are all ONE hash;
-      2. at least two forced play captures and the paused capture are among them, and the paused frame (a JSON integer) is not the display frame of every judged play frame;
+      2. at least two forced play captures and the paused capture are among them, the paused capture settled (settled is boolean true), and the paused frame (a JSON integer) is not the display frame of every judged play frame;
       3. the app's paint record: every judged play capture and every forced play capture has painted_serial_valid true, label_bound_basis "gl_window_paint"
          and a positive integer painted_serial, and within each kind the painted serials rise strictly in index order (a distinct paint per capture);
          every forced play capture is also label_bound (its paint is the frame its label names).
-    -Frames are Read-DvVisualCaptures' frame entries; -JudgeKind the judged play kind; -PausedFrame the paused capture's settled frame.
+    -Frames are Read-DvVisualCaptures' frame entries; -JudgeKind the judged play kind; -PausedFrame the paused capture's settled frame; -PausedSettled whether the paused capture settled.
     #>
-    param([object[]]$Frames, [string]$JudgeKind, $PausedFrame)
+    param([object[]]$Frames, [string]$JudgeKind, $PausedFrame, $PausedSettled = $null)
     $no = { param($why) [pscustomobject]@{ stale = $false; why = $why } }
     try {
         $all = @($Frames | Where-Object { $null -ne $_ })
@@ -4733,6 +4733,7 @@ function Test-DvVisualCaptureSurfaceStale {
         $judged = @($all | Where-Object { $_.kind -ceq $JudgeKind } | Sort-Object index)
         if ($forced.Count -lt 2) { return (& $no "only $($forced.Count) forced play capture(s), so the forced paints are not shown to miss the capture surface") }
         if (@($all | Where-Object { $_.kind -ceq 'paused' }).Count -lt 1) { return (& $no 'no paused full-quality capture, so the re-render is not shown to miss the capture surface') }
+        if (-not ($PausedSettled -is [bool] -and $PausedSettled)) { return (& $no 'the paused full-quality capture did not settle (settled is not true)') }
         $pausedNumber = Get-DvFrameNumber $PausedFrame
         if ($null -eq $pausedNumber) { return (& $no 'the paused frame is not a frame number') }
         $judgedNumbers = @($judged | ForEach-Object { Get-DvFrameNumber $_.displayFrame })
@@ -5369,7 +5370,7 @@ function Read-DvVisualCaptures {
     }
     # UM-FULLSCREEN-CAPTURE-STALE-SURFACE-1: on a fullscreen leg only, whether the capture surface is known stale (windowed legs never evaluate it: $null)
     if ($Fullscreen) {
-        $staleCheck = Test-DvVisualCaptureSurfaceStale -Frames $frames.ToArray() -JudgeKind $judgeKind -PausedFrame $block.pausedFrame
+        $staleCheck = Test-DvVisualCaptureSurfaceStale -Frames $frames.ToArray() -JudgeKind $judgeKind -PausedFrame $block.pausedFrame -PausedSettled $block.pausedSettled
         $block.captureSurfaceStale = [bool]$staleCheck.stale; $block.captureSurfaceStaleReason = [string]$staleCheck.why
     }
     $tiles = @($frames | Sort-Object @{ Expression = { @{ play_first_unbound = -1; play_unbound = 0; play = 1; stop_unbound = 2; stop = 3; paused_unbound = 4; paused = 5 }[$_.kind] } }, index | ForEach-Object {

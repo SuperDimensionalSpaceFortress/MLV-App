@@ -10895,7 +10895,7 @@ def write_stateful_visual_captures(dest: Path, order: str, natural: str, ordinal
     return unforced
 
 
-def write_fullscreen_stale_captures(dest: Path, paint: str = "distinct", natural: str = "stale") -> None:
+def write_fullscreen_stale_captures(dest: Path, paint: str = "distinct", natural: str = "stale", paused_settled: bool | str | None = True) -> None:
     """UM-FULLSCREEN-CAPTURE-STALE-SURFACE-1: the 2026-12-07 Ultra-Magnus receipts' shape (1cf2d3d6 / f5ff7ec9, m16-1457 native fullscreen s1 cuda), on the
     r3 forced-first order of stateful_visual_model plus the unforced burst capture: natural "stale" prints ONE picture on every capture (the forced paints and
     the paused re-render included: the capture surface never changes), "stuck" is the real frozen display (only the forced paints land). Every play capture
@@ -10916,6 +10916,11 @@ def write_fullscreen_stale_captures(dest: Path, paint: str = "distinct", natural
     visual["frames"].insert(0, first)
     pictures.insert(0, ("play-first-unbound-0.png", 3, 120, 0))
     for f in visual["frames"]:
+        if f["kind"] == "paused":
+            if paused_settled is None:
+                del f["settled"]
+            else:
+                f["settled"] = paused_settled
         if f["kind"] in ("play", "play_unbound", "play_first_unbound"):
             # frozen: the forced paints draw their own frames, but the GL window's presented serial never moves across the judged (unforced) captures
             painted = 950 if paint == "frozen" and f["kind"] != "play" else f["serial"]
@@ -10993,6 +10998,16 @@ class VisualFullscreenCaptureStaleTests(unittest.TestCase):
             self.assertIs(out["captureSurfaceStale"], False)
             self.assertIn("pictures, so some paint reached the capture surface", out["captureSurfaceStaleReason"])
             self.assertEqual((out["verdict"], out["counted"]), ("FROZEN_DISPLAY", False), out["reason"])
+
+    @requires_windows_imaging
+    def test_visual_fullscreen_stale_capture_when_paused_did_not_settle_keeps_frozen_display(self) -> None:
+        # K6 review blocker: MainWindow.cpp can publish a valid settled_frame alongside settled=false when the paused re-render fails to settle
+        for settled in (False, None, "true"):
+            with self.subTest(paused_settled=settled), tempfile.TemporaryDirectory() as d:
+                out = self.read(d, True, paused_settled=settled)
+                self.assertIs(out["captureSurfaceStale"], False)
+                self.assertIn("did not settle", out["captureSurfaceStaleReason"])
+                self.assertEqual((out["verdict"], out["counted"]), ("FROZEN_DISPLAY", False), out["reason"])
 
     def test_visual_verdict_turns_only_a_coherent_frozen_tuple_with_a_true_stale_flag(self) -> None:
         base = ("Get-DvVisualVerdict -Requested $true -Captured $true -PlayFrames 6 -DistinctContentHashes 1 -FlatPlayFrames 0 -SourceDifference known-differ "
