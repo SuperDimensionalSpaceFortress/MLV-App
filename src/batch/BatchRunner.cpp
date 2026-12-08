@@ -683,6 +683,11 @@ static QString clipFolderLockPath( const QString &folder )
     return parent + QString::fromStdString( leaf );
 }
 
+QString BatchRunner::clipFolderLockPath( const QString &outputRoot, const QString &baseName )
+{
+    return ::clipFolderLockPath( clipFolderFinalPath( outputRoot, baseName ) );
+}
+
 /* r8 (adversary b6d19a48 A4): false when the folder, the open, the write or the commit fails (QSaveFile then leaves no
  * record), so the caller can say the next --resume restarts from cut-in. */
 static bool writeCdngLevelsRecord( const QString &outputRoot, const QString &baseName, const std::string &record )
@@ -752,11 +757,58 @@ static std::string dngPropertiesDigest()
 {
     const QString path = QStandardPaths::writableLocation( QStandardPaths::DocumentsLocation )
                        + QStringLiteral("/mlv-dng-params.txt");
+    return BatchRunner::dngPropertiesDigestForPath( path );
+}
+
+std::string BatchRunner::dngPropertiesDigestForPath( const QString &path )
+{
     QFile file( path );
     if( !file.open( QIODevice::ReadOnly ) ) return std::string();
     QCryptographicHash hash( QCryptographicHash::Sha256 );
     if( !hash.addData( &file ) ) return std::string( "unreadable" );
     return hash.result().toHex().toStdString();
+}
+
+int BatchRunner::withdrawStaleLevelsRecord( const QString &clipRoot,
+                                            const QString &baseName,
+                                            const QString &levelsRecordPath,
+                                            const QStringList &rangeFramePaths,
+                                            QString *errorOut )
+{
+    Q_UNUSED( clipRoot );
+    Q_UNUSED( baseName );
+    QFile::remove( levelsRecordPath );
+    const bool recordGone = !QFileInfo::exists( levelsRecordPath );
+    bool firstFrameGone = false;
+    const QString firstFrame = rangeFramePaths.isEmpty() ? QString() : rangeFramePaths.first();
+    if( !recordGone && !firstFrame.isEmpty() )
+    {
+        QFile::remove( firstFrame );
+        firstFrameGone = !QFileInfo::exists( firstFrame );
+    }
+    const batch_resume::RecordWithdrawal outcome = batch_resume::levelsRecordWithdrawal( recordGone, firstFrameGone );
+    if( errorOut )
+    {
+        switch( outcome )
+        {
+            case batch_resume::RecordWithdrawal::Withdrawn:
+                *errorOut = QStringLiteral("DNG properties file changed during the export: frames may carry different levels; "
+                                           "the RAW levels record was withdrawn, so a later --resume rewrites the range");
+                break;
+            case batch_resume::RecordWithdrawal::FirstFrameRemoved:
+                *errorOut = QStringLiteral("DNG properties file changed during the export: frames may carry different levels; "
+                                           "the RAW levels record could not be removed, so the first frame of the range "
+                                           "was removed and a later --resume rewrites the range");
+                break;
+            case batch_resume::RecordWithdrawal::Held:
+                *errorOut = QStringLiteral("DNG properties file changed during the export: frames may carry different levels, "
+                                           "and neither the RAW levels record %1 nor the first frame %2 could be removed: "
+                                           "a later --resume may credit mixed frames until one of them is deleted")
+                                .arg( QDir::toNativeSeparators( levelsRecordPath ), QDir::toNativeSeparators( firstFrame ) );
+                break;
+        }
+    }
+    return static_cast<int>( outcome );
 }
 
 /* adversary 6689da93 A1: whether the folder a resume sweep runs in is on network storage (see the header) */
@@ -2559,36 +2611,15 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
          * without delete sharing survives QFile::remove; then the first frame of the range is removed instead (a later
          * --resume finds the cut-in frame missing, credits nothing and rewrites the range), and when that fails too the
          * error says the record still stands. */
-        QFile::remove( levelsRecordPath );
-        const bool recordGone = !QFileInfo::exists( levelsRecordPath );
-        bool firstFrameGone = false;
-        const QString firstFrame = QDir( clipRoot + QStringLiteral("/") + baseName ).filePath(
-            QStringLiteral("%1_%2.dng").arg( baseName,
-                                             QStringLiteral("%1").arg( getMlvFrameNumber( mlvObject, cutIn - 1 ), 6, 10, QChar('0') ) ) );
-        if( !recordGone )
+        QStringList rangeFrames;
+        for( uint32_t fi = cutIn - 1; fi < cutOut; ++fi )
         {
-            QFile::remove( firstFrame );
-            firstFrameGone = !QFileInfo::exists( firstFrame );
+            rangeFrames << QDir( clipRoot + QStringLiteral("/") + baseName ).filePath(
+                QStringLiteral("%1_%2.dng").arg( baseName,
+                                                 QStringLiteral("%1").arg( getMlvFrameNumber( mlvObject, fi ), 6, 10, QChar('0') ) ) );
         }
         result.success = false;
-        switch( batch_resume::levelsRecordWithdrawal( recordGone, firstFrameGone ) )
-        {
-            case batch_resume::RecordWithdrawal::Withdrawn:
-                result.errorMessage = QStringLiteral("DNG properties file changed during the export: frames may carry different levels; "
-                                                     "the RAW levels record was withdrawn, so a later --resume rewrites the range");
-                break;
-            case batch_resume::RecordWithdrawal::FirstFrameRemoved:
-                result.errorMessage = QStringLiteral("DNG properties file changed during the export: frames may carry different levels; "
-                                                     "the RAW levels record could not be removed, so the first frame of the range "
-                                                     "was removed and a later --resume rewrites the range");
-                break;
-            case batch_resume::RecordWithdrawal::Held:
-                result.errorMessage = QStringLiteral("DNG properties file changed during the export: frames may carry different levels, "
-                                                     "and neither the RAW levels record %1 nor the first frame %2 could be removed: "
-                                                     "a later --resume may credit mixed frames until one of them is deleted")
-                                          .arg( QDir::toNativeSeparators( levelsRecordPath ), QDir::toNativeSeparators( firstFrame ) );
-                break;
-        }
+        BatchRunner::withdrawStaleLevelsRecord( clipRoot, baseName, levelsRecordPath, rangeFrames, &result.errorMessage );
         BatchLogger::err( QStringLiteral("[BATCH] WARNING %1: %2\n").arg( baseName, result.errorMessage ) );
     }
     /* Clean up */

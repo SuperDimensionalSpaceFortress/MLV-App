@@ -10,6 +10,7 @@
 #include "CdngSequenceExport.h"
 
 #include <cstdint>
+#include <string>
 
 class ReceiptSettings;
 class QCommandLineParser;
@@ -83,6 +84,15 @@ public:
     /* adversary 86382f40 A4: publish a verified rendered partial under its final name in one atomic replace; an
      * existing final is never removed first, so a stop or a failed rename leaves the old final whole. */
     static bool publishRenderedOutput( const QString &partialPath, const QString &finalPath );
+
+    /* r17b (adversary 9d33bd0c A1-A3): folder lock path, properties-file digest, and stale-record withdrawal helpers. */
+    static QString clipFolderLockPath(const QString &outputRoot, const QString &baseName);
+    static std::string dngPropertiesDigestForPath(const QString &path);
+    static int withdrawStaleLevelsRecord(const QString &clipRoot,
+                                         const QString &baseName,
+                                         const QString &levelsRecordPath,
+                                         const QStringList &rangeFramePaths,
+                                         QString *errorOut);
 
     /* Compatibility forwards for existing console callers; implementation lives in the GUI-free exporter. */
     static uint32_t lookAssistAnalysisFrameIndex(uint32_t cutIn, uint32_t effectiveCutIn)

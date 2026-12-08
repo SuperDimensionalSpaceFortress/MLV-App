@@ -2621,3 +2621,152 @@ TEST(RawLevelsValidator, R17A13_APasteCorrectionKeepsTheOwnershipOfTheComponentL
     ASSERT_EQ( 20480, both.rawBlack() );
     ASSERT_EQ( rawlevels::SourceAuto, both.rawLevelsSource() );
 }
+
+// ---- r17b: adversary pass 9d33bd0c (r17) A1-A5, RED rows fed each finding's input ---------------------------------
+
+// r17b A3: a short stem carrying "~<16-hex>" collided with a long stem shortened to that prefix + "~" + FNV-1a digest.
+// Exact adversary input: 242*'a' vs 223*'a' + "~fed07d703261acf5".
+TEST(RawLevelsValidator, R17bA3_ClipFolderLockLeafNeverCollidesOnTildeOrSuffix)
+{
+    const std::string longStem( 242, 'a' );
+    const std::string craftedShort = std::string( 223, 'a' ) + "~fed07d703261acf5";
+    const std::string longLeaf = batch_resume::clipFolderLockLeaf( longStem );
+    const std::string craftedLeaf = batch_resume::clipFolderLockLeaf( craftedShort );
+    std::printf( "[R17bA3] long=\"%s\" crafted=\"%s\" equal=%d\n",
+                 longLeaf.c_str(), craftedLeaf.c_str(), longLeaf == craftedLeaf ? 1 : 0 );
+    ASSERT_TRUE( longLeaf.size() <= 255 );
+    ASSERT_TRUE( craftedLeaf.size() <= 255 );
+    ASSERT_TRUE( longLeaf != craftedLeaf );
+    ASSERT_TRUE( batch_resume::clipFolderLockLeaf( "levels.rawlevels.lock" ) != batch_resume::clipFolderLockLeaf( "levels" ) );
+}
+
+// r17b A4: an extension element immediately followed by a plain RAW levels element with no whitespace between them
+// (<x:rawLevelsSource>2</x:rawLevelsSource><rawLevelsSource>3</rawLevelsSource>) must still read the plain element so a
+// header pin is honoured (and not skipped by the outer loop's readNext).
+TEST(RawLevelsValidator, R17bA4_AnExtensionElementNeverHidesAnAdjacentPlainRawField)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString path = dir.filePath( QStringLiteral( "ext_pin.marxml" ) );
+    {
+        QFile f( path );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( "<receipt version=\"4\" xmlns:x=\"urn:extension\">\n"
+                 "<rawBlack>20480</rawBlack>\n"
+                 "<rawWhite>5000</rawWhite>\n"
+                 "<rawLevelsSource>2</rawLevelsSource>\n"
+                 "<x:rawLevelsSource>2</x:rawLevelsSource><rawLevelsSource>3</rawLevelsSource>\n"
+                 "</receipt>\n" );
+    }
+    ReceiptSettings loaded;
+    QString error;
+    ASSERT_TRUE( ReceiptLoader::loadFromFile( path, &loaded, &error ) );
+    std::printf( "[R17bA4] ext-adjacent source=%d black=%d white=%d\n",
+                 loaded.rawLevelsSource(), loaded.rawBlack(), loaded.rawWhite() );
+    ASSERT_EQ( rawlevels::SourceHeaderPinned, loaded.rawLevelsSource() );
+    Harness h;
+    h.scene = fieldScene();
+    Clip clip( 2048, 16200 );
+    const rawlevels::Resolution res = resolve( &loaded, clip, h );
+    ASSERT_EQ( 16200, res.appliedWhite );
+
+    // sibling: a known plain tag immediately before <rawLevelsSource>3</rawLevelsSource> with no whitespace
+    const QString adjPath = dir.filePath( QStringLiteral( "adj_pin.marxml" ) );
+    {
+        QFile f( adjPath );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( "<receipt version=\"4\">\n"
+                 "<rawBlack>20480</rawBlack>\n"
+                 "<rawWhite>5000</rawWhite>\n"
+                 "<rawLevelsSource>2</rawLevelsSource>\n"
+                 "<exposure>0</exposure><rawLevelsSource>3</rawLevelsSource>\n"
+                 "</receipt>\n" );
+    }
+    ReceiptSettings adjLoaded;
+    ASSERT_TRUE( ReceiptLoader::loadFromFile( adjPath, &adjLoaded, &error ) );
+    ASSERT_EQ( rawlevels::SourceHeaderPinned, adjLoaded.rawLevelsSource() );
+
+    // control: a nested element inside an extension is NOT a direct child of <receipt>
+    const QString nestedPath = dir.filePath( QStringLiteral( "nested_ext.marxml" ) );
+    {
+        QFile f( nestedPath );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( "<receipt version=\"4\" xmlns:x=\"urn:extension\">\n"
+                 "<rawBlack>20480</rawBlack>\n"
+                 "<rawWhite>5000</rawWhite>\n"
+                 "<rawLevelsSource>2</rawLevelsSource>\n"
+                 "<x:ext><rawLevelsSource>3</rawLevelsSource></x:ext>\n"
+                 "</receipt>\n" );
+    }
+    ReceiptSettings nestedLoaded;
+    ASSERT_TRUE( ReceiptLoader::loadFromFile( nestedPath, &nestedLoaded, &error ) );
+    ASSERT_EQ( rawlevels::SourceUser, nestedLoaded.rawLevelsSource() );
+}
+
+// r17b A5: a payload replaced during or right after validate() before the key is taken must never bind the old 6000
+// measurement to the new 7000 payload key and register it as reusable.
+TEST(RawLevelsValidator, R17bA5_AReusableStampNeverBindsAPayloadChangedAfterMeasure)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString mainFile = dir.filePath( QStringLiteral( "mutated.mlv" ) );
+    const int frameBytes = kW * kH * 14 / 8; // 21504 bytes (uncompressed 14-bit 128x96)
+    auto writeTwoPayloads = [&]( char fill )
+    {
+        return writeBytes( mainFile, QByteArray( 32, 'h' ) + QByteArray( 2 * frameBytes, fill ) )
+            && setMtime( mainFile, 1500000000000LL );
+    };
+    ASSERT_TRUE( writeTwoPayloads( 'a' ) );
+    QByteArray path = mainFile.toLocal8Bit();
+    std::vector<frame_index_t> index( 2 );
+    for( uint32_t i = 0; i < 2; ++i )
+    {
+        index[i].frame_type = 1;
+        index[i].chunk_num = 0;
+        index[i].frame_number = i;
+        index[i].frame_size = static_cast<uint32_t>( frameBytes );
+        index[i].frame_offset = 32ull + static_cast<uint64_t>( i ) * static_cast<uint64_t>( frameBytes );
+    }
+
+    Harness h6000;
+    h6000.scene = fieldScene();
+    h6000.scene.clipValue = 6000;
+    Clip clip( 2048, 16200 );
+    clip.video.path = path.data();
+    clip.video.filenum = 1;
+    clip.video.MLVI.fileGuid = 0x5678;
+    clip.video.MLVI.videoClass = 1; // uncompressed 14-bit
+    clip.video.frames = 2;
+    clip.video.video_index = index.data();
+
+    const rawlevels::FrameReader baseReader = h6000.reader();
+    bool mutated = false;
+    const rawlevels::FrameReader mutatingReader = [&]( uint32_t frame, uint16_t *buf ) -> bool
+    {
+        if( !baseReader( frame, buf ) ) return false;
+        if( frame == 1 && !mutated )
+        {
+            mutated = true;
+            if( !writeTwoPayloads( 'b' ) ) return false;
+        }
+        return true;
+    };
+
+    ReceiptSettings r;
+    const rawlevels::Resolution first =
+        rawlevels::resolveReceiptRawLevels( &r, &clip.video, rawlevels::importPolicy( true ), mutatingReader, fakeClock() );
+    std::printf( "[R17bA5] first action=%s source=%d white=%d version=%d\n",
+                 first.action.toLatin1().constData(), r.rawLevelsSource(), r.rawWhite(), r.rawLevelsValidatorVersion() );
+    ASSERT_TRUE( mutated );
+
+    // Next resolution on the unchanged 'b' (7000) payload in the same process must NOT reuse the stale 6000 stamp.
+    Harness h7000;
+    h7000.scene = fieldScene();
+    h7000.scene.clipValue = 7000;
+    const rawlevels::Resolution second = resolve( &r, clip, h7000 );
+    std::printf( "[R17bA5] second action=%s calls=%d white=%d\n",
+                 second.action.toLatin1().constData(), h7000.calls, second.appliedWhite );
+    ASSERT_TRUE( second.action != QStringLiteral( "reuse" ) );
+    ASSERT_TRUE( h7000.calls > 0 );
+    ASSERT_TRUE( second.appliedWhite >= 6990 && second.appliedWhite <= 7000 );
+}
