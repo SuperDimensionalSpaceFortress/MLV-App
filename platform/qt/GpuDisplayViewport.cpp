@@ -1833,7 +1833,7 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
 
     if ( !reconOk || !amazeOk )
     {
-        setupTiming.amaze_route = "inline";
+        setupTiming.amaze_route = "none";
         const double reconStartMs = elapsedMs();
         reconOk =
             llrpGpuPlaybackReconRunGlTexture(state,
@@ -1860,6 +1860,7 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
         amazeWallMs = elapsedMs() - amazeStartMs;
         if ( reconOk && amazeOk )
         {
+            setupTiming.amaze_route = "bridge";
             handoffModeValue = QStringLiteral("gl_r16_bridge");
             m_gpuReconSourceTextureCurrent = true;
         }

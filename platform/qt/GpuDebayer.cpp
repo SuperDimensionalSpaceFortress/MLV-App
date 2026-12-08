@@ -1584,18 +1584,21 @@ bool gpuAmazeDebayerLaunchPostWbToDeviceSlot(const uint16_t * deviceBayer16,
                                              bool reducedHnyquist,
                                              int * outSlot,
                                              quint64 * outLaunchSeq,
-                                             QString * reason)
+                                             QString * reason,
+                                             bool * outInputDrainVerified)
 {
-    auto fail = [&](const QString & why) -> bool
+    auto fail = [&](const QString & why, bool inputDrainVerified = true) -> bool
     {
         if ( outSlot ) *outSlot = -1;
         if ( outLaunchSeq ) *outLaunchSeq = 0;
         if ( reason ) *reason = why;
+        if ( outInputDrainVerified ) *outInputDrainVerified = inputDrainVerified;
         return false;
     };
 
     if ( outSlot ) *outSlot = -1;
     if ( outLaunchSeq ) *outLaunchSeq = 0;
+    if ( outInputDrainVerified ) *outInputDrainVerified = true;
     if ( !gpuAmazeDebayerOffloadEnabledByEnvironment() )
     {
         return fail(QStringLiteral("offload_disabled"));
@@ -1659,7 +1662,7 @@ bool gpuAmazeDebayerLaunchPostWbToDeviceSlot(const uint16_t * deviceBayer16,
     if ( GpuFieldTelemetry::enabled() ) noteAmazeStageTelemetry(&live.runtime, live.backend, "amaze:slot_launch", rc);
     if ( rc != 0 )
     {
-        return fail(QStringLiteral("offload_launch_failed_rc=%1").arg(rc));
+        return fail(QStringLiteral("offload_launch_failed_rc=%1").arg(rc), rc != -3);
     }
 
     igpu_amaze_debayer_timing_t backendTiming;

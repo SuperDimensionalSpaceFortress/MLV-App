@@ -147,7 +147,8 @@ bool gpuAmazeDebayerLaunchPostWbToDeviceSlot(const uint16_t * deviceBayer16,
                                              bool reducedHnyquist,
                                              int * outSlot = nullptr,
                                              quint64 * outLaunchSeq = nullptr,
-                                             QString * reason = nullptr);
+                                             QString * reason = nullptr,
+                                             bool * outInputDrainVerified = nullptr);
 bool gpuAmazeDebayerWaitDeviceSlot(int slot, quint64 launchSeq);
 void gpuAmazeDebayerResetOffloadRing(void);
 bool gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(

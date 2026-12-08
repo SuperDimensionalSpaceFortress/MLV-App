@@ -725,4 +725,17 @@ TEST(PlaybackTexturePresentSplit, AmazeRouteSummaryAndSlipField)
     ASSERT_TRUE( warmAgg.note( warmHit ) );
     const std::string warmLine = playback_texture_split::formatLine( 3, Path::Window, warmAgg, PartSums(), PartSums() );
     ASSERT_EQ( std::string( "warm_reuse" ), field( warmLine, "amaze_route" ) );
+    ASSERT_EQ( std::string( "1" ), field( warmLine, "amaze_route_warm_reuse" ) );
+    ASSERT_EQ( std::string( "0" ), field( warmLine, "amaze_route_bridge" ) );
+
+    PathAggregator bridgeAgg;
+    bridgeAgg.note( makeSample( 0.0, 0.0, 1.0, Path::Viewport ) );
+    Sample bridgeHit = makeSample( 0.0, 0.0, 1.0, Path::Viewport );
+    bridgeHit.amazeRoute = playback_texture_split::AmazeRoute::Bridge;
+    ASSERT_TRUE( bridgeAgg.note( bridgeHit ) );
+    const std::string bridgeLine =
+        playback_texture_split::formatLine( 4, Path::Viewport, bridgeAgg, PartSums(), PartSums() );
+    ASSERT_EQ( std::string( "bridge" ), field( bridgeLine, "amaze_route" ) );
+    ASSERT_EQ( std::string( "1" ), field( bridgeLine, "amaze_route_bridge" ) );
+    ASSERT_EQ( std::string( "bridge" ), field( playback_texture_split::formatSlipFields( true, bridgeHit ), "amaze_route" ) );
 }

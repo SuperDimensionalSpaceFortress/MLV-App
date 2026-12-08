@@ -549,6 +549,7 @@ private:
         uint64_t gpuPlaybackReconTextureRetainedDeviceToken = 0;
         int gpuPlaybackReconAmazeOffloadSlot = -1;
         uint64_t gpuPlaybackReconAmazeOffloadLaunchSeq = 0;
+        bool gpuPlaybackReconAmazeInputUnverified = false;
         /* Recon-output Dual ISO bayer, snapshotted right after the recon stage.
          * The slot's rawImage16 buffer is later overwritten by the process stage
          * (getMlvProcessedFrame16Scaled), so the recon bayer that the no-readback
@@ -653,6 +654,7 @@ private:
             gpuPlaybackReconTextureRetainedDeviceToken = 0;
             gpuPlaybackReconAmazeOffloadSlot = -1;
             gpuPlaybackReconAmazeOffloadLaunchSeq = 0;
+            gpuPlaybackReconAmazeInputUnverified = false;
             gpuPlaybackReconTextureBayerFrame.clear();
             /* reducedRecon* deliberately survive: the process stage resets
              * metadata before it consumes them. The decode and recon stages
