@@ -158,8 +158,16 @@ TEST(CudaReducedReconFallbackTexNr, PartALlrawprocSupportsReducedTextureWithoutR
     // Must still support retained path when enabled AND prepare-only path when unset
     ASSERT_TRUE(fnBody.contains(QStringLiteral("if (llrawproc_gpu_playback_retain_device_output_enabled())")));
     ASSERT_TRUE(fnBody.contains(QStringLiteral("gpu_playback_state.reduced_iso_notch = 1;")));
+    ASSERT_TRUE(fnBody.contains(QStringLiteral("if (llrpGpuCudaSuppressed())")));
+    ASSERT_TRUE(fnBody.contains(QStringLiteral("if (!llrawproc_gpu_recon_backend_available_guarded(1, NULL))")));
     ASSERT_TRUE(fnBody.contains(QStringLiteral("llrpGpuPlaybackReconReducedIsoNotchAvailable()")));
     ASSERT_TRUE(fnBody.contains(QStringLiteral("LLRP_GPU_PLAYBACK_RECON_RC_NO_REDUCED_ISO_NOTCH")));
+    // Must NOT publish last_prepared_state until after all fail-closed checks pass
+    const int publishPos = fnBody.indexOf(QStringLiteral("g_llrawproc_gpu_playback_last_prepared_state = gpu_playback_state;"));
+    const int notchCheckPos = fnBody.indexOf(QStringLiteral("llrpGpuPlaybackReconReducedIsoNotchAvailable()"));
+    const int retainRunPos = fnBody.indexOf(QStringLiteral("llrawproc_gpu_playback_run_retained("));
+    ASSERT_TRUE(publishPos > notchCheckPos);
+    ASSERT_TRUE(publishPos > retainRunPos);
 
     // Presenter run functions must thread state->reduced_iso_notch
     const QString runDevBody = extractFunctionBody(
@@ -222,4 +230,17 @@ TEST(CudaReducedReconFallbackTexNr, PartBRenderFrameThreadWiresFailSafeAndDownst
     // OutputProcessed8 full-res fallback aligns renderedImageWidth/Height and clamps playbackScaleFactorActive to 1
     ASSERT_TRUE(rft.contains(QStringLiteral("if( skipCpuDebayerForGpuTextureNoReadback\n     && ( renderedImageWidth != gpuReconTextureWidth")));
     ASSERT_TRUE(rft.contains(QStringLiteral("|| ( outputMode == OutputProcessed8 && skipCpuDebayerForGpuTextureNoReadback )")));
+    // When OutputProcessed8 does NOT skip CPU debayer (!skipCpuDebayerForGpuTextureNoReadback),
+    // borrowed prepare-only rawImage16 is NOT reconstructed on CPU: force full CPU recon path
+    // and gate noReadbackCandidate on renderedImageWidth/Height matching gpuReconTextureWidth/Height.
+    ASSERT_TRUE(rft.contains(QStringLiteral(
+        "|| ( slot.gpuPlaybackReconTextureInputBorrowedFromRawImage16\n"
+        "             && !allowGpuTextureNoReadbackScale1StatePath )")));
+    const int noReadbackDecl = rft.indexOf(QStringLiteral("const bool noReadbackCandidate ="));
+    ASSERT_TRUE(noReadbackDecl >= 0);
+    const int noReadbackSemi = rft.indexOf(QLatin1Char(';'), noReadbackDecl);
+    ASSERT_TRUE(noReadbackSemi > noReadbackDecl);
+    const QString noReadbackExpr = rft.mid(noReadbackDecl, noReadbackSemi - noReadbackDecl);
+    ASSERT_TRUE(noReadbackExpr.contains(QStringLiteral("renderedImageWidth == gpuReconTextureWidth")));
+    ASSERT_TRUE(noReadbackExpr.contains(QStringLiteral("renderedImageHeight == gpuReconTextureHeight")));
 }

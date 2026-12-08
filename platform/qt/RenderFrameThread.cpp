@@ -5847,11 +5847,16 @@ bad_frame_redraw:
             && playbackScaleFactor == 1
             && slot.gpuPlaybackReconTextureNoReadbackCandidate
             && slot.gpuPlaybackReconTextureState.valid;
-        if( decodedRawFrame && slot.reducedReconOnGpu )
+        if( decodedRawFrame
+         && ( slot.reducedReconOnGpu
+           || ( slot.gpuPlaybackReconTextureInputBorrowedFromRawImage16
+             && !allowGpuTextureNoReadbackScale1StatePath ) ) )
         {
-            /* PLAYBACK-CUDA-HONOUR-SCALE-1: neither rawImage16 nor
-             * reducedReconBayer is a reconstruction (the recon lives on the
-             * device); the full in-render pipeline below makes this frame. */
+            /* PLAYBACK-CUDA-HONOUR-SCALE-1 / CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1:
+             * neither rawImage16 nor reducedReconBayer holds a CPU
+             * reconstruction (reduced recon lives on the device, or full-res
+             * prepare-only left rawImage16 as un-reconstructed raw Bayer); the
+             * full in-render pipeline below makes this frame. */
             renderedFromPhase3Raw = false;
         }
         else if( decodedRawFrame )
@@ -6065,6 +6070,8 @@ bad_frame_redraw:
             && gpuTexNrSkipScaleEligible
             && gpuReconTextureWidth > 0
             && gpuReconTextureHeight > 0
+            && renderedImageWidth == gpuReconTextureWidth
+            && renderedImageHeight == gpuReconTextureHeight
             && slot.gpuPlaybackReconTextureNoReadbackCandidate
             && ( slot.gpuPlaybackReconTextureInputBorrowedFromRawImage16
                  ? slot.rawImage16.size()

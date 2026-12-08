@@ -8010,6 +8010,12 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
     int retained_rc = -1;
 
     llrawproc_gpu_playback_reset_last_run_state();
+    if (llrpGpuCudaSuppressed())
+    {
+        g_llrawproc_gpu_playback_last_run_rc =
+            LLRP_GPU_PLAYBACK_RECON_RC_CUDA_SUPPRESSED;
+        return 0;
+    }
     if (!llrawproc_gpu_playback_recon_enabled()
      || !g_llrawproc_gpu_playback_texture_prepare_only_allowed
      || !g_llrawproc_gpu_playback_texture_present_preferred
@@ -8047,18 +8053,13 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
     /* CUDA-RECON-DUALISO-TIMER-SPLIT-1: inside the caller's dual_iso timer. */
     g_llrawproc_last_dual_iso_gpu_split.prepare_ms +=
         (mlv_stage_timing_now() - prepare_start) * 1000.0;
-    if (!prepared)
-    {
-        return 0;
-    }
-    gpu_playback_state.reduced_iso_notch = 1;
-    g_llrawproc_gpu_playback_last_state_valid = gpu_playback_state.valid ? 1 : 0;
-    g_llrawproc_gpu_playback_last_prepared_state = gpu_playback_state;
-    if (!gpu_playback_state.valid
+    if (!prepared
+     || !gpu_playback_state.valid
      || !llrawproc_gpu_playback_recon_state_matches_validated_config(&gpu_playback_state))
     {
         return 0;
     }
+    gpu_playback_state.reduced_iso_notch = 1;
 
     if (llrawproc_gpu_playback_retain_device_output_enabled())
     {
@@ -8100,28 +8101,37 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
          * playback does not set MLVAPP_GPU_PLAYBACK_RECON_RETAIN_DEVICE_OUTPUT;
          * mirror full-res applyLLRawProcObjectWorker by allowing prepare-only
          * handoff to the presenter (direct_device_bayer16 / gl_r16_bridge) with
-         * reduced_iso_notch=1 on the prepared state. Fail closed here if the
-         * playback recon backend is unavailable or lacks the reduced ISO notch,
-         * before the process stage skips CPU debayer. */
-        int notch_available = llrpGpuPlaybackReconReducedIsoNotchAvailable();
-        if (notch_available < 0)
+         * reduced_iso_notch=1 on the prepared state. Fail closed here if CUDA
+         * is suppressed, the playback recon backend is unavailable, or the DLL
+         * lacks the reduced ISO notch, before publishing prepared state or
+         * letting the process stage skip CPU debayer. */
+        if (llrpGpuCudaSuppressed())
         {
-            if (!llrawproc_gpu_recon_backend_available_guarded(1, NULL))
-            {
-                g_llrawproc_gpu_playback_last_run_rc =
-                    llrpGpuCudaSuppressed()
-                        ? LLRP_GPU_PLAYBACK_RECON_RC_CUDA_SUPPRESSED
-                        : -1;
-                return 0;
-            }
-            notch_available = llrpGpuPlaybackReconReducedIsoNotchAvailable();
+            g_llrawproc_gpu_playback_last_run_rc =
+                LLRP_GPU_PLAYBACK_RECON_RC_CUDA_SUPPRESSED;
+            return 0;
         }
+        if (!llrawproc_gpu_recon_backend_available_guarded(1, NULL))
+        {
+            g_llrawproc_gpu_playback_last_run_rc =
+                llrpGpuCudaSuppressed()
+                    ? LLRP_GPU_PLAYBACK_RECON_RC_CUDA_SUPPRESSED
+                    : -1;
+            return 0;
+        }
+        const int notch_available = llrpGpuPlaybackReconReducedIsoNotchAvailable();
         if (notch_available != 1)
         {
             g_llrawproc_gpu_playback_last_run_rc =
                 (notch_available == 0)
                     ? LLRP_GPU_PLAYBACK_RECON_RC_NO_REDUCED_ISO_NOTCH
                     : -1;
+            return 0;
+        }
+        if (llrpGpuCudaSuppressed())
+        {
+            g_llrawproc_gpu_playback_last_run_rc =
+                LLRP_GPU_PLAYBACK_RECON_RC_CUDA_SUPPRESSED;
             return 0;
         }
         const double preupload_start = mlv_stage_timing_now();
@@ -8132,6 +8142,8 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
                0,
                sizeof(g_llrawproc_gpu_playback_last_retained_device_bayer16));
     }
+    g_llrawproc_gpu_playback_last_state_valid = gpu_playback_state.valid ? 1 : 0;
+    g_llrawproc_gpu_playback_last_prepared_state = gpu_playback_state;
     g_llrawproc_gpu_playback_last_prepare_only = 1;
     g_llrawproc_gpu_playback_last_run_rc = 0;
     return 1;
