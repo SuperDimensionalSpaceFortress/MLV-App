@@ -2371,7 +2371,7 @@ function Invoke-AttrCudaLogman {
         [int]$TimeoutSeconds = 15
     )
 
-    $result = [ordered]@{ exitCode = $null; text = ''; timedOut = $false; error = $null }
+    $result = [ordered]@{ exitCode = $null; text = ''; timedOut = $false; confirmedExited = $true; error = $null }
     try {
         $executable = $LogmanPath
         if ([string]::IsNullOrEmpty($executable)) { $executable = Join-Path ([Environment]::GetFolderPath('System')) 'logman.exe' }
@@ -2389,12 +2389,15 @@ function Invoke-AttrCudaLogman {
                 [void]$outTask.Wait(5000)
                 [void]$errTask.Wait(5000)
                 $result.exitCode = [int]$child.ExitCode
+                $result.confirmedExited = $true
                 if ($outTask.IsCompleted) { $result.text = [string]$outTask.Result }
             } else {
                 $result.timedOut = $true
+                $result.confirmedExited = $false
                 $result.error = "logman did not exit within $TimeoutSeconds s"
                 try { $child.Kill($true) } catch { $result.error = $result.error + "; Kill() failed: " + $_.Exception.Message }
-                [void]$child.WaitForExit(2000)
+                try { [void]$child.WaitForExit(2000) } catch { }
+                try { $result.confirmedExited = [bool]$child.HasExited } catch { $result.confirmedExited = $false }
             }
         } finally {
             $child.Dispose()
@@ -2420,7 +2423,7 @@ function Stop-AttrCudaEtsSession {
         [int]$TimeoutSeconds = 15
     )
 
-    $result = [ordered]@{ exitCode = $null; timedOut = $false; error = $null }
+    $result = [ordered]@{ exitCode = $null; timedOut = $false; confirmedExited = $true; error = $null }
     if ($SessionName -cnotmatch '^([Pp][Rr][Ee][Ss][Ee][Nn][Tt][Mm][Oo][Nn]|[Mm][Ll][Vv][Aa][Tt][Tt][Rr]3-[A-Za-z0-9_-]+)\z') {
         $result.error = 'refused: not a PresentMon or MLVAttr3-* session name'
         return $result
@@ -2428,6 +2431,7 @@ function Stop-AttrCudaEtsSession {
     $run = Invoke-AttrCudaLogman -Argument @('stop', $SessionName, '-ets') -LogmanPath $LogmanPath -TimeoutSeconds $TimeoutSeconds
     $result.exitCode = $run.exitCode
     $result.timedOut = $run.timedOut
+    $result.confirmedExited = $run.confirmedExited
     $result.error = $run.error
     return $result
 }
@@ -2507,11 +2511,39 @@ function Write-AttrCudaPresentMonOwnerRecord {
             ownerCreatedUtc = $ownerCreatedValue
             writtenUtc      = (Get-Date).ToUniversalTime().ToString('o')
         } | ConvertTo-Json -Compress
-        $tmp = $full + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+        $nonce = [guid]::NewGuid().ToString('N')
+        $tmp = $full + '.' + $nonce + '.tmp'
+        $bak = $full + '.' + $nonce + '.bak'
+        $tmpSha = ''
+        $oldSha = ''
+        $movedToBak = $false
         try {
+            if (Test-Path -LiteralPath $full) {
+                if (Test-Path -LiteralPath $full -PathType Container) { throw "ATTRCUDA_SLOT_OCCUPIED $full is a directory; refusing to overwrite" }
+                try { $occupant = Get-AttrCudaFileId -Path $full } catch { throw "ATTRCUDA_SLOT_OCCUPANT_UNREADABLE $full" }
+                if ($occupant.NumberOfLinks -gt 1) { throw "ATTRCUDA_SLOT_OCCUPIED_MULTI_LINK $full has $($occupant.NumberOfLinks) names; refusing to replace one of them" }
+                $oldSha = (Get-FileHash -LiteralPath $full -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+            }
             [void](Publish-AttrCudaText -Path $tmp -Value $text -ErrorAction Stop)
-            [void](Publish-AttrCudaFileMove -Source $tmp -Destination $full -ErrorAction Stop)
+            $tmpSha = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+            if ($oldSha -ne '') {
+                [void](Publish-AttrCudaFileMoveNonOverwriting -Source $full -Destination $bak -ErrorAction Stop)
+                $movedToBak = $true
+            }
+            [void](Publish-AttrCudaFileMoveNonOverwriting -Source $tmp -Destination $full -ErrorAction Stop)
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+                throw "ATTRCUDA_OWNER_RECORD_MOVE_MISSING $full did not land"
+            }
+            if ($movedToBak) {
+                try { [void](Remove-AttrCudaFileByProof -Path $bak -ExpectedSha256 $oldSha) } catch { }
+            }
         } catch {
+            if ($movedToBak -and (Test-Path -LiteralPath $bak -PathType Leaf) -and -not (Test-Path -LiteralPath $full)) {
+                try { [void](Publish-AttrCudaFileMoveNonOverwriting -Source $bak -Destination $full -ErrorAction Stop) } catch { }
+            }
+            if ($tmpSha -ne '' -and (Test-Path -LiteralPath $tmp -PathType Leaf)) {
+                try { [void](Remove-AttrCudaFileByProof -Path $tmp -ExpectedSha256 $tmpSha) } catch { }
+            }
             $message = [string]$_.Exception.Message
             $result['error'] = if ($message -like 'ATTRCUDA_SLOT_*') { 'slot_refused' } else { 'write_failed' }
             return [pscustomobject]$result
@@ -2528,6 +2560,49 @@ function Write-AttrCudaPresentMonOwnerRecord {
     } catch {
         $result['written'] = $false
         $result['error'] = 'write_failed'
+    }
+    return [pscustomobject]$result
+}
+
+function Wait-AttrCudaChildProcessExit {
+    <#
+    .SYNOPSIS
+    Wait bounded for a started child process, killing the entire process tree on timeout, confirming exit, and disposing the handle. Never throws.
+    .DESCRIPTION
+    BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1 r3 (Codex K6 #3): the own-name sweep's PresentMon terminate helper waits bounded and, on timeout, kills the whole process tree
+    (Kill($true)), waits bounded for exit confirmation, reads HasExited, and disposes the process handle in finally.
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowNull()][object]$Process,
+        [int]$TimeoutMs = 10000,
+        [int]$KillWaitMs = 2000
+    )
+
+    $result = [ordered]@{ exitCode = $null; timedOut = $false; confirmedExited = $true; error = $null }
+    if ($null -eq $Process) { return [pscustomobject]$result }
+    try {
+        if ($Process.WaitForExit($TimeoutMs)) {
+            $result['exitCode'] = $Process.ExitCode
+            $result['confirmedExited'] = $true
+        } else {
+            $result['timedOut'] = $true
+            $result['confirmedExited'] = $false
+            try { $Process.Kill($true) } catch { $result['error'] = 'kill_failed' }
+            try { [void]$Process.WaitForExit($KillWaitMs) } catch { if ($null -eq $result['error']) { $result['error'] = 'wait_failed' } }
+            try {
+                $result['confirmedExited'] = [bool]$Process.HasExited
+                if ($result['confirmedExited']) { $result['exitCode'] = $Process.ExitCode }
+            } catch {
+                $result['confirmedExited'] = $false
+                if ($null -eq $result['error']) { $result['error'] = 'exit_check_failed' }
+            }
+        }
+    } catch {
+        $result['confirmedExited'] = $false
+        if ($null -eq $result['error']) { $result['error'] = 'wait_failed' }
+    } finally {
+        try { $Process.Dispose() } catch { }
     }
     return [pscustomobject]$result
 }
@@ -9364,6 +9439,7 @@ Export-ModuleMember -Function `
     Stop-AttrCudaEtsSession, `
     Write-AttrCudaPresentMonOwnerRecord, `
     Start-AttrCudaMonotonicClock, `
+    Wait-AttrCudaChildProcessExit, `
     Publish-AttrCudaFileMove, `
     Publish-AttrCudaFileMoveNonOverwriting, `
     Publish-AttrCudaDirectoryMoveNonOverwriting, `

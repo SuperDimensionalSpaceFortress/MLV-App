@@ -51,7 +51,8 @@ PID_COLLISION_ATTEMPTS = 5
 JOB_IMAGE = "C:\\pwsh\\pwsh.exe"
 NEW_MODULE_FUNCTIONS = ("Get-AttrCudaPresentMonOrphanSessionName", "Get-AttrCudaEtsSessionListing", "Invoke-AttrCudaLogman", "Stop-AttrCudaEtsSession", "Get-AttrCudaTextEncodingFromHead",
                         "Get-AttrCudaPresentMonEventsLost", "Add-AttrCudaPresentMonEventsLostDetail", "Add-AttrCudaPresentMonEventsLostDetailToReport",
-                        "Add-AttrCudaPresentMonOrphanSweepDetailToReport", "Write-AttrCudaPresentMonOwnerRecord", "Start-AttrCudaMonotonicClock")
+                        "Add-AttrCudaPresentMonOrphanSweepDetailToReport", "Write-AttrCudaPresentMonOwnerRecord", "Start-AttrCudaMonotonicClock",
+                        "Wait-AttrCudaChildProcessExit")
 OPEN = "UM-PRESENTMON-ORPHAN-SWEEP-1 >>>"
 CLOSE = "UM-PRESENTMON-ORPHAN-SWEEP-1 <<<"
 
@@ -975,13 +976,17 @@ class ModuleFunctionTests(unittest.TestCase):
         self.assertNotIn(str(root), got["error"], "the error is typed and path-free")
 
     def test_a3_a_rename_that_did_not_land_is_never_reported_written(self) -> None:
-        # adversary A3 on 5a67a175: a move that fails without throwing (Continue) used to read as written=true; the writer now reads the record back
+        # adversary A3 on 5a67a175 & Codex K6 #4: a move that fails without throwing used to read as written=true; the writer reads back and preserves any pre-existing record without leaving tmp/bak files
         root, path = self.record_root()
+        self.assertEqual(self.write_record(root, path, owner_pid="111"), {"written": True, "error": None})
+        existing_bytes = path.read_bytes()
         module = MODULE.read_text(encoding="utf-8")
-        mutated = mutate(module, "[void](Publish-AttrCudaFileMove -Source $tmp -Destination $full -ErrorAction Stop)", "$null = $tmp")
+        mutated = mutate(module, "[void](Publish-AttrCudaFileMoveNonOverwriting -Source $tmp -Destination $full -ErrorAction Stop)", "$null = $tmp")
         got = self.write_record(root, path, module_text=mutated)
         self.assertEqual(got["written"], False, got)
         self.assertIsNotNone(got["error"])
+        self.assertEqual(path.read_bytes(), existing_bytes)
+        self.assertEqual(sorted(p.name for p in (root / "logs").iterdir()), ["job-1.presentmon-owner.json"])
 
     def test_a5_a_listed_name_with_a_space_is_no_candidate(self) -> None:
         # adversary A5 on 5a67a175: 'MLVAttr3-job-1 Extended' is one session name with a space; the parser returned its prefix
@@ -1008,9 +1013,13 @@ class ModuleFunctionTests(unittest.TestCase):
         initial = self.write_record(root, path, owner_pid="111")
         self.assertEqual(initial, {"written": True, "error": None})
         existing_bytes = path.read_bytes()
-        # Simulate a failing Move-Item (hits Publish-AttrCudaFileMove before the fix) and also a held-open record
+        # Simulate a failure on moving $tmp -> $full (after $full -> $bak already moved): rollback must restore $full and clean $tmp
         got = self.call(
-            f"function Move-Item {{ throw 'stub move failure' }}\n"
+            "& (Get-Module AttrCudaArtifacts) {\n"
+            "  function script:Publish-AttrCudaFileMoveNonOverwriting { [CmdletBinding()] param([string]$Source, [string]$Destination)\n"
+            "    if ($Source -like '*.tmp') { throw 'stub tmp move failure' }\n"
+            "    $slot = Assert-AttrCudaNonOverwritingFileSlot -Path $Destination; [IO.File]::Move($Source, $slot, $false); $slot }\n"
+            "}\n"
             f"$r = Write-AttrCudaPresentMonOwnerRecord -TrustedRoot '{ps(root)}' -Path '{ps(path)}' -SessionName 'MLVAttr3-job-1' -JobId 'job-1' "
             f"-OwnerPid 4321 -OwnerCreatedUtc '2026-12-07T10:00:00.654321Z'\n"
             "Write-Output ('JSON=' + (ConvertTo-Json -InputObject ([ordered]@{ written = $r.written; error = $r.error }) -Compress))"
@@ -2593,8 +2602,9 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
         self.assertEqual(self.terminated_names(self.calls(d)), [], out)
         self.assertEqual(self.stopped(d), [], out)
 
-    # --- (a) the 2026-12-07 shape
+    # --- (a) post-upgrade prevention of the 2026-12-07 Bachelor host shape (Intel PresentMonService + unidentified processes)
     def test_the_20261207_shape_sweeps_the_dead_jobs_session_before_the_spawn(self) -> None:
+        # Post-upgrade captures write a bound v1 owner record before spawning; pre-upgrade Dec 5 orphans without one fail closed (see test_k6_5) and required one-time BACHELOR-PRESENTMON-ORPHAN-1 reap.
         code, sweep, d, out = self.bachelor("dec07", own_record_ps(SEED_SESSION))
         self.assertEqual(code, 0, out)
         calls = self.calls(d)
@@ -3086,7 +3096,7 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
             "LAUNCHED",
             "admission\u200b-wait",
         )
-        fns = ps_function(TEMPLATE, "Test-PresentMonOrdinalText") + ps_function(TEMPLATE, "Get-PresentMonJsonKeyCount") + ps_function(TEMPLATE, "Get-PresentMonAgentMarkerState")
+        fns = ps_function(TEMPLATE, "Test-PresentMonOrdinalText") + ps_function(TEMPLATE, "Get-PresentMonMarkerTopLevelKeyState") + ps_function(TEMPLATE, "Get-PresentMonAgentMarkerState")
         for idx, phase in enumerate(candidates):
             d = self.stmp / f"p4a2-oracle-{idx}"
             root = d / "root"
@@ -3258,8 +3268,8 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
             f"$presentMonLogmanPath = '{ps(stub)}'\n"
             "function Write-JobTrace([string]$Message) { Add-Content -LiteralPath '" + ps(d / "trace.log") + "' -Value $Message }\n"
             "function Get-Process { [CmdletBinding()] param([string[]]$Name, [int[]]$Id) "
-            "if ($Name -contains 'PresentMonService') { return @([pscustomobject]@{ Id = 195968; Name = 'PresentMonService' }) }; "
-            "@([pscustomobject]@{ Id = $PID; Name = 'pwsh' }) }\n"
+            "if ($Name -contains 'PresentMonService') { return @([pscustomobject]@{ Id = 195968; Name = 'PresentMonService'; StartTime = $null }) }; "
+            "@([pscustomobject]@{ Id = 195968; Name = 'PresentMonService'; Path = $null; StartTime = $null }, [pscustomobject]@{ Id = $PID; Name = 'pwsh'; Path = $null; StartTime = (Get-Date).AddMinutes(-5) }) }\n"
             "function Get-CimInstance { [CmdletBinding()] param([string]$ClassName, [string]$Filter, [string[]]$Property) "
             f"if ($ClassName -eq 'Win32_Process' -and $Filter -match 'ProcessId\\s*=\\s*(\\d+)') {{ $global:a8Cim = 1 + [int]$global:a8Cim; if ($global:a8Cim -eq 3) {{ Remove-Item -LiteralPath '{ps(stub)}' -Force -ErrorAction SilentlyContinue }}; return }}; "
             "if ($ClassName -eq 'Win32_Process') { return @([pscustomobject]@{ ProcessId = $PID; CommandLine = 'pwsh'; Name = 'pwsh.exe'; CreationDate = (Get-Date).AddMinutes(-5) }) }; @() }\n"
@@ -3319,8 +3329,8 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
             f"$presentMonLogmanPath = '{ps(stub)}'\n"
             "function Write-JobTrace([string]$Message) { }\n"
             "function Get-Process { [CmdletBinding()] param([string[]]$Name, [int[]]$Id) "
-            "if ($Name -contains 'PresentMonService') { return @([pscustomobject]@{ Id = 195968; Name = 'PresentMonService' }) }; "
-            "@([pscustomobject]@{ Id = $PID; Name = 'pwsh' }) }\n"
+            "if ($Name -contains 'PresentMonService') { return @([pscustomobject]@{ Id = 195968; Name = 'PresentMonService'; StartTime = $null }) }; "
+            "@([pscustomobject]@{ Id = 195968; Name = 'PresentMonService'; Path = $null; StartTime = $null }, [pscustomobject]@{ Id = $PID; Name = 'pwsh'; Path = $null; StartTime = (Get-Date).AddMinutes(-5) }) }\n"
             "function Get-CimInstance { [CmdletBinding()] param([string]$ClassName, [string]$Filter, [string[]]$Property) "
             "if ($ClassName -eq 'Win32_Process' -and $Filter -match 'ProcessId\\s*=\\s*(\\d+)') { return }; "
             "if ($ClassName -eq 'Win32_Process') { return @([pscustomobject]@{ ProcessId = $PID; CommandLine = 'pwsh'; Name = 'pwsh.exe'; CreationDate = (Get-Date).AddMinutes(-5) }) }; @() }\n"
@@ -3466,8 +3476,8 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
             "function Write-JobTrace([string]$Message) { }\n"
             "function Wait-AttrCudaChildProcessExit { param($Process, [int]$TimeoutMs = 10000, [int]$KillWaitMs = 2000) try { $Process.Dispose() } catch { }; [pscustomobject]@{ exitCode = $null; timedOut = $true; confirmedExited = $false; error = 'kill_failed' } }\n"
             "function Get-Process { [CmdletBinding()] param([string[]]$Name, [int[]]$Id) "
-            "if ($Name -contains 'PresentMonService') { return @([pscustomobject]@{ Id = 195968; Name = 'PresentMonService' }) }; "
-            "@([pscustomobject]@{ Id = $PID; Name = 'pwsh' }) }\n"
+            "if ($Name -contains 'PresentMonService') { return @([pscustomobject]@{ Id = 195968; Name = 'PresentMonService'; StartTime = $null }) }; "
+            "@([pscustomobject]@{ Id = 195968; Name = 'PresentMonService'; Path = $null; StartTime = $null }, [pscustomobject]@{ Id = $PID; Name = 'pwsh'; Path = $null; StartTime = (Get-Date).AddMinutes(-5) }) }\n"
             "function Get-CimInstance { [CmdletBinding()] param([string]$ClassName, [string]$Filter, [string[]]$Property) "
             "if ($ClassName -eq 'Win32_Process' -and $Filter -match 'ProcessId\\s*=\\s*(\\d+)') { return }; "
             "if ($ClassName -eq 'Win32_Process') { return @([pscustomobject]@{ ProcessId = $PID; CommandLine = 'pwsh'; Name = 'pwsh.exe'; CreationDate = (Get-Date).AddMinutes(-5) }) }; @() }\n"
@@ -3501,6 +3511,42 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
         _code2, sweep_post, d_post, out_post = self.bachelor("k6-post-upgrade", own_record_ps(SEED_SESSION))
         self.assertEqual(self.terminated_names(self.calls(d_post)), [SEED_SESSION], out_post)
         self.assertEqual(self.verdicts(sweep_post), {SEED_SESSION: "swept"}, out_post)
+
+    def test_b1_b2_real_ps51_bachelor_marker_with_nested_phase_and_unicode_escapes_resolves(self) -> None:
+        # Gemini Reviewer 3 B1+B2: real ultra-magnus-agent.ps1 markers under PS 5.1 contain nested admission.holderLost[*].phase,
+        # leaseRelease.phase, and \u003c/\u003e/\u0026/\u0027 escapes in string values, while top-level \u escapes or duplicate top-level keys remain rejected.
+        realistic_ps51_marker = (
+            '{"schema":"mlvapp.agent.started.v1","jobId":"other-job","phase":"launched","status":"launched",'
+            '"admission":{"holderLost":[{"phase":"pre-launch","why":"slot \\u003cbusy\\u003e \\u0026 retried"}],'
+            '"leaseRelease":{"phase":"pre-launch"},"thermal":"65.0 \\u003c 88.0 \\u0027ok\\u0027"},'
+            '"childPid":' + str(DEAD_PID) + '}'
+        )
+        _code, sweep, d, out = self.bachelor(
+            "b1b2-ps51-ok",
+            own_record_ps(SEED_SESSION) + marker_ps(raw=realistic_ps51_marker, file_name="other-job.started.json"),
+        )
+        self.assert_untouched(sweep, d, out)
+        self.assertEqual(self.own(sweep)["skippedReason"], None, out)
+        self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "agent_marker_names_owner"}, out)
+
+        # Also verify a PS 5.1 marker for another unrelated job lets the sweep proceed on SEED_SESSION
+        other_pid_marker = realistic_ps51_marker.replace(str(DEAD_PID), "51515")
+        _code2, sweep2, d2, out2 = self.bachelor(
+            "b1b2-ps51-sweep",
+            own_record_ps(SEED_SESSION) + marker_ps(raw=other_pid_marker, file_name="other-job.started.json"),
+        )
+        self.assertEqual(self.terminated_names(self.calls(d2)), [SEED_SESSION], out2)
+        self.assertEqual(self.verdicts(sweep2), {SEED_SESSION: "swept"}, out2)
+
+        # Top-level escaped key ("child\u0050id") and top-level duplicate keys stay rejected
+        for bad_name, bad_raw in (
+            ("top-u", '{"jobId":"late","phase":"launched","childPid":123,"child\\u0050id":null}'),
+            ("top-dup", '{"jobId":"late","phase":"launching","phase":"admission-wait","childPid":null}'),
+            ("top-dup-case", '{"jobId":"late","phase":"launching","Phase":"launched","childPid":null}'),
+        ):
+            _c, sw, db, ob = self.bachelor("b1b2-bad-" + bad_name, own_record_ps(SEED_SESSION) + marker_ps(raw=bad_raw, file_name="late.started.json"))
+            self.assert_untouched(sw, db, ob)
+            self.assertEqual(self.own(sw)["skippedReason"], "agent_markers_unresolved", (bad_name, ob))
 
     # --- mutations: each turns a green row red
     def test_mutation_without_the_liveness_check_a_live_owner_is_swept(self) -> None:
