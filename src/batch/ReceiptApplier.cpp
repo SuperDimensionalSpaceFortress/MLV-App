@@ -317,6 +317,16 @@ void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
      * (initRawBlackAndWhite: white 0 .. 2^bpp - 1, black x10 0 .. (2^bpp - 1) * 10), so a pasted 14-bit pair on a 12-bit
      * clip grades as the slider's end there; batch applies the same range to explicit overrides only (never to header
      * defaults restored from Raw Fix OFF or sentinel -1). */
+    const int shift = ( bppNative >= 1 && bppNative <= 16 ) ? ( 16 - bppNative ) : 0;
+    const double blackScale = static_cast<double>( 1 << shift );
+    auto scaledWhite = [shift]( int w ) -> int
+    {
+        return static_cast<int>( static_cast<double>( w << shift ) * 0.993 );
+    };
+    auto scaledBlack = [blackScale]( double b ) -> float
+    {
+        return b > 0.0 ? static_cast<float>( b * blackScale ) : 0.0f;
+    };
     int whiteMax = -1;
     if( !rawFixOff )
     {
@@ -334,7 +344,18 @@ void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
         {
             const double bl = (receiptRawBlackX10 != -1) ? receiptRawBlackX10 / 10.0
                                                          : getMlvBlackLevel( mlvObject );
-            if( wl <= bl + 1 ) wl = (int)( bl + 1 );
+            if( wl <= bl + 1 ) wl = static_cast<int>( bl + 1 );
+            // Match raw_processing.c:5585's 0.993 white scaling so processing->white_level > processing->black_level
+            // across all bit depths (including 14-bit header black + explicit white and 16-bit black=0 / white=1).
+            const float targetMinScaledWhite = scaledBlack( bl );
+            if( scaledWhite( wl ) <= targetMinScaledWhite )
+            {
+                const int jump = static_cast<int>( std::ceil( ( static_cast<double>( targetMinScaledWhite ) + 1.0 )
+                                                              / ( 0.993 * blackScale ) ) );
+                if( jump > wl ) wl = jump;
+                while( scaledWhite( wl ) <= targetMinScaledWhite && ( whiteMax <= 0 || wl < whiteMax ) )
+                    ++wl;
+            }
             if( whiteMax > 0 && wl > whiteMax ) wl = whiteMax;
         }
 
@@ -350,14 +371,22 @@ void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
         if( explicitBlack )
         {
             // Keep explicit black strictly below both native white and processingSetWhiteLevel's 0.993 scaled white
-            // so processing->white_level > processing->black_level always holds (no inverted negative LUT stretch).
+            // so processing->white_level > processing->black_level always holds (no inverted/zero LUT stretch).
             const int currentWhite = getMlvWhiteLevel( mlvObject );
-            const double maxSafeBlack = std::max(
-                0.0,
-                std::min( static_cast<double>( currentWhite - 1 ),
-                          std::floor( currentWhite * 0.993 ) - 1.0 ) );
-            if( rawBlack > maxSafeBlack )
-                rawBlack = maxSafeBlack;
+            if( rawBlack >= currentWhite - 1 )
+                rawBlack = std::max( 0.0, static_cast<double>( currentWhite - 1 ) );
+            const int effWhite = scaledWhite( currentWhite );
+            if( effWhite <= 0 )
+            {
+                rawBlack = 0.0;
+            }
+            else if( scaledBlack( rawBlack ) >= static_cast<float>( effWhite ) )
+            {
+                rawBlack = std::min( rawBlack,
+                                     std::max( 0.0, std::floor( static_cast<double>( effWhite - 1 ) / blackScale ) ) );
+                while( rawBlack > 0.0 && scaledBlack( rawBlack ) >= static_cast<float>( effWhite ) )
+                    rawBlack = std::max( 0.0, rawBlack - 1.0 );
+            }
         }
 
         setMlvBlackLevel( mlvObject, rawBlack );

@@ -6948,5 +6948,34 @@ TEST(ReceiptApplier, ApplyRawLevelsToRuntimeScales14BitAndRestoresOriginalDefaul
     ASSERT_NEAR(512.0 * 16.0, processing->black_level, 1e-3);
     ASSERT_EQ(static_cast<int>(static_cast<double>(5000 << 4) * 0.993), processing->white_level);
 
+    // (e) 14-bit header black=2048 (sentinel -1) + explicit white=2049 bumps white so processing->white_level > black_level.
+    video->RAWI.raw_info.bits_per_pixel = 14;
+    video->original_black_level = 2048;
+    video->original_white_level = 15000;
+    setMlvBlackLevel(video.get(), 2048);
+    setMlvWhiteLevel(video.get(), 15000);
+    processingSetBlackAndWhiteLevel(processing.get(), 2048.0f, 15000, 14);
+    ReceiptSettings tightWhite;
+    tightWhite.setRawFixesEnabled(true);
+    tightWhite.setRawBlack(-1);
+    tightWhite.setRawWhite(2049);
+    ReceiptApplier::applyRawLevelsToRuntime(&tightWhite, video.get(), processing.get(), true);
+    ASSERT_EQ(2048, getMlvBlackLevel(video.get()));
+    ASSERT_TRUE(getMlvWhiteLevel(video.get()) > 2048);
+    ASSERT_TRUE(processing->white_level > processing->black_level);
+
+    // (f) 16-bit explicit black=0 + white=1 bumps white to 2 (scaled white 1 > 0) so no zero-width LUT stretch occurs.
+    video->RAWI.raw_info.bits_per_pixel = 16;
+    video->original_black_level = 0;
+    video->original_white_level = 65535;
+    ReceiptSettings bit16Tight;
+    bit16Tight.setRawFixesEnabled(true);
+    bit16Tight.setRawBlack(0);
+    bit16Tight.setRawWhite(1);
+    ReceiptApplier::applyRawLevelsToRuntime(&bit16Tight, video.get(), processing.get(), true);
+    ASSERT_EQ(0, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(2, getMlvWhiteLevel(video.get()));
+    ASSERT_TRUE(processing->white_level > processing->black_level);
+
     destroy_runtime_objects(video.get());
 }
