@@ -3044,6 +3044,21 @@ if ($cpuTimeUnknown -or -not ($avgTime -le $cpuThresholdPercent)) {
     Write-Output "RESULT=VENUE_NOT_QUIESCENT CPU_TIME=$cpuTimeField CPU_UTILITY=$avgUtility ARTIFACTS=$Pub"
     exit 12
 }
+# BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
+# BACHELOR-QUIET-PRELOAD-UNKNOWN-1: the pre-load sample above has passed the gate. The PRESENTMON_UNAVAILABLE terminals below that the runner can still turn into a
+# PASS/FAIL receipt (the wait failure with its counters, the display report's PRESENTMON_UNAVAILABLE) carry it as this record -- the same keys and values the evidence
+# manifest publishes on the pass path (test_attr_cuda_cpu_quiescence pins them equal) -- so the batch classes such a leg by its sample, not QUIET_PRELOAD_UNKNOWN, and
+# counts it only when its receipt is PASS/FAIL. The spawn failure (no counters: always INVALID), DISPLAY_ASLEEP (VENUE_UNHEALTHY) and every summary written before the
+# gate never carry it.
+$cpuQuiescenceRecord = [ordered]@{
+    utilitySamples=$cpuUtilitySamples; utilityMeanPercent=$avgUtility
+    timeSamples=$cpuTimeSamples; timeMeanPercent=$avgTime; timeUnknown=$cpuTimeUnknown
+    thresholdPercent=$cpuThresholdPercent
+    pass=(-not $cpuTimeUnknown -and $avgTime -le $cpuThresholdPercent)
+    topCpuProcesses=$topCpuProcesses
+}
+Write-JobTrace "step quiescence-record timeMean=$avgTime"
+# BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<
 
 $legOut = Join-Path $Work 'out\diagnostic'
 New-Item -ItemType Directory -Path $legOut -Force | Out-Null
@@ -3762,6 +3777,14 @@ if ($null -ne $presentMonWaitError) {
         # DVE-LEG-TERMINALS-1 <<<
         sourceCommit=$SourceCommit; clipId=$ClipId; artifactRoot=$Pub
     }
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
+    # the sample rides only where the runner can still write a PASS/FAIL receipt: the counters are present (adversary A1 on c42da8ac); without them the receipt is a
+    # typed INVALID (backend not derivable) and the leg keeps today's QUIET_PRELOAD_UNKNOWN. A receipt downgraded later is never counted either (the batch and the chain
+    # count a PRESENTMON_UNAVAILABLE leg only with a PASS/FAIL outcome: VenueChain.psm1 Test-VenueLegTerminalSampleCountable). r2 (adversary A3 on 682bf7e7): present
+    # counters are not enough -- they must derive this leg's cuda backend (gpu frames > 0, the validator's rule: DualVenueRunner.psm1 Get-DvDerivedBackend); all-zero
+    # counters derive none (INVALID) and cpu-only counters derive cpu (a contradicted receipt), so neither carries the sample.
+    if ($null -ne $waitFailureGpuSummary -and $null -ne $waitFailureGpuFramesTotal -and $waitFailureGpuFramesTotal -gt 0) { $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<
     Save-Json $displayFailure (Join-Path $Pub 'summary.json')
     # PRESENTMON-HARNESS-ROBUSTNESS-2 (fable note, applied here too -- identical convention to the
     # spawn-guard branch above): sanitized so an exception message containing a '"' cannot garble a
@@ -4130,6 +4153,10 @@ if ($displayReport.status -ne 'OK' -and -not $displayAsleepOverridden) {
     # the override record (with its typed refusal, when the measured session left no evidence) rides on the terminal too: a field added, result and exit code unchanged
     $displayFailure['displayAsleepOverride'] = $displayAsleepOverride
     # ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>
+    # PRESENTMON_UNAVAILABLE only (a product FAIL receipt); DISPLAY_ASLEEP is a venue condition (VENUE_UNHEALTHY) and keeps today's QUIET_PRELOAD_UNKNOWN (adversary A1 on c42da8ac)
+    if ($displayReport.status -eq 'PRESENTMON_UNAVAILABLE') { $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<
     Save-Json $displayFailure (Join-Path $Pub 'summary.json')
     Write-Output "RESULT=$($displayReport.status) REASON=`"$(ConvertTo-AttrCudaResultLineSafeText $displayReport.reason)`" FRAME_ROWS=$($rows.Count) GPU_FRAMES=$gpuFramesTotal $(Get-AttrCudaDisplayResultTail $displayBlock) ARTIFACTS=$Pub"
     $displayExitCode = if ($displayReport.status -eq 'DISPLAY_ASLEEP') { 24 } else { 23 }
