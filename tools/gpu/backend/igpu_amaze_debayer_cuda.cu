@@ -923,11 +923,53 @@ __global__ void k_tile_load_bayer16_post_wb(const uint16_t * bayer16,
     rgbgreen[idx] = (fc_rggb(rr, cc) == 1) ? normalized : 0.0f;
 }
 
+cudaError_t drain_broken_launch_fence_slot(igpu_amaze_debayer_backend * backend,
+                                           int slot)
+{
+    if (!backend || slot < 0 || slot >= IGPU_AMAZE_OFFLOAD_SLOTS) return cudaErrorInvalidValue;
+    if (!backend->liveSlotLaunchFenceBroken[slot]) return cudaSuccess;
+    for (std::size_t i = 0; i < backend->liveTileStreams.size(); ++i)
+    {
+        if (backend->liveTileStreams[i])
+        {
+            const cudaError_t sRc = IGPU_LT_SYNC_CALL(
+                "offload:slot_wait_broken_tile_drain",
+                cudaStreamSynchronize(backend->liveTileStreams[i]));
+            if (sRc != cudaSuccess)
+            {
+                IGPU_CUDA_ERROR_NOTE(sRc, "offload:slot_wait_broken_tile_drain");
+                return sRc;
+            }
+        }
+    }
+    if (backend->liveSlotStream[slot])
+    {
+        const cudaError_t lRc = IGPU_LT_SYNC_CALL(
+            "offload:slot_wait_broken_slot_drain",
+            cudaStreamSynchronize(backend->liveSlotStream[slot]));
+        if (lRc != cudaSuccess)
+        {
+            IGPU_CUDA_ERROR_NOTE(lRc, "offload:slot_wait_broken_slot_drain");
+            return lRc;
+        }
+    }
+    backend->liveSlotLaunchFenceBroken[slot] = false;
+    backend->liveSlotPending[slot] = false;
+    return cudaSuccess;
+}
+
 void sync_live_offload_slots_before_realloc(igpu_amaze_debayer_backend * backend)
 {
     if (!backend) return;
     for (int slot = 0; slot < IGPU_AMAZE_OFFLOAD_SLOTS; ++slot)
     {
+        if (backend->liveSlotLaunchFenceBroken[slot])
+        {
+            if (drain_broken_launch_fence_slot(backend, slot) != cudaSuccess)
+            {
+                throw CudaStageProbeError("offload broken launch fence sync failed before realloc");
+            }
+        }
         if (backend->liveSlotPending[slot] && backend->liveSlotReadyEvent[slot])
         {
             const cudaError_t rc = IGPU_LT_SYNC_CALL(
@@ -936,6 +978,7 @@ void sync_live_offload_slots_before_realloc(igpu_amaze_debayer_backend * backend
             if (rc != cudaSuccess)
             {
                 IGPU_CUDA_ERROR_NOTE(rc, "offload:realloc_wait");
+                throw CudaStageProbeError("offload ready event sync failed before realloc");
             }
             backend->liveSlotPending[slot] = false;
         }
@@ -947,6 +990,7 @@ void sync_live_offload_slots_before_realloc(igpu_amaze_debayer_backend * backend
             if (rc != cudaSuccess)
             {
                 IGPU_CUDA_ERROR_NOTE(rc, "offload:realloc_copy_wait");
+                throw CudaStageProbeError("offload copy done event sync failed before realloc");
             }
             backend->liveSlotCopyPending[slot] = false;
         }
@@ -959,6 +1003,14 @@ void wait_pending_offload_before_sync_run(igpu_amaze_debayer_backend * backend)
     if (!backend) return;
     for (int slot = 0; slot < IGPU_AMAZE_OFFLOAD_SLOTS; ++slot)
     {
+        if (backend->liveSlotLaunchFenceBroken[slot])
+        {
+            const cudaError_t fenceRc = drain_broken_launch_fence_slot(backend, slot);
+            if (fenceRc != cudaSuccess)
+            {
+                throw CudaStageProbeError("offload broken launch fence sync failed before sync run");
+            }
+        }
         if (backend->liveSlotPending[slot] && backend->liveSlotReadyEvent[slot])
         {
             CK(IGPU_LT_SYNC_CALL(
@@ -2996,7 +3048,7 @@ extern "C" int igpu_amaze_debayer_copy_device_slot_to_gl_texture(
     igpu_lt::FrameScope lt_frame(backend->liveWidth, backend->liveHeight);
     try
     {
-        double measuredKernelMs = 0.0;
+        double measuredKernelMs = -1.0;
         if (backend->liveSlotTimingValid[slot]
             && backend->liveSlotStartEvent[slot]
             && cudaEventQuery(backend->liveSlotReadyEvent[slot]) == cudaSuccess)
@@ -3069,35 +3121,12 @@ extern "C" int igpu_amaze_debayer_wait_device_slot(
     const double waitStart = now_ms();
     if (backend->liveSlotLaunchFenceBroken[slot])
     {
-        for (std::size_t i = 0; i < backend->liveTileStreams.size(); ++i)
+        if (drain_broken_launch_fence_slot(backend, slot) != cudaSuccess)
         {
-            if (backend->liveTileStreams[i])
-            {
-                const cudaError_t sRc = IGPU_LT_SYNC_CALL(
-                    "offload:slot_wait_broken_tile_drain",
-                    cudaStreamSynchronize(backend->liveTileStreams[i]));
-                if (sRc != cudaSuccess)
-                {
-                    IGPU_CUDA_ERROR_NOTE(sRc, "offload:slot_wait_broken_tile_drain");
-                    return -2;
-                }
-            }
+            return -2;
         }
-        if (backend->liveSlotStream[slot])
-        {
-            const cudaError_t lRc = IGPU_LT_SYNC_CALL(
-                "offload:slot_wait_broken_slot_drain",
-                cudaStreamSynchronize(backend->liveSlotStream[slot]));
-            if (lRc != cudaSuccess)
-            {
-                IGPU_CUDA_ERROR_NOTE(lRc, "offload:slot_wait_broken_slot_drain");
-                return -2;
-            }
-        }
-        backend->liveSlotLaunchFenceBroken[slot] = false;
-        backend->liveSlotPending[slot] = false;
     }
-    double measuredKernelMs = 0.0;
+    double measuredKernelMs = -1.0;
     if (backend->liveSlotPending[slot] && backend->liveSlotReadyEvent[slot])
     {
         const cudaError_t rc = IGPU_LT_SYNC_CALL(

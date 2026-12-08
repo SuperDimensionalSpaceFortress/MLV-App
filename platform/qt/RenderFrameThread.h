@@ -787,6 +787,7 @@ private:
         bool inputUnverified = false;
     };
     playback_amaze_offload::RetainedBayerReleaseQueue<PendingRetainedBayerRelease> m_pendingRetainedBayerReleases;
+    bool m_retainedBayerDrainActive = false;
     DecodeWorker *m_decodeWorker;
     ReconWorker *m_reconWorker;
     bool m_decodeWorkerStop;

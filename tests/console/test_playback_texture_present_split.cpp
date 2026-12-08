@@ -739,3 +739,27 @@ TEST(PlaybackTexturePresentSplit, AmazeRouteSummaryAndSlipField)
     ASSERT_EQ( std::string( "1" ), field( bridgeLine, "amaze_route_bridge" ) );
     ASSERT_EQ( std::string( "bridge" ), field( playback_texture_split::formatSlipFields( true, bridgeHit ), "amaze_route" ) );
 }
+
+TEST(PlaybackTexturePresentSplit, UnmeasuredAmazeKernelIsExcludedFromAvgAndPercentiles)
+{
+    PathAggregator agg;
+    Sample first = makeSample( 0.0, 0.0, 2.0 );
+    agg.note( first );   // excluded first present
+
+    Sample measured1 = makeSample( 4.0, 0.2, 5.0 );
+    measured1.amazeRoute = playback_texture_split::AmazeRoute::Slot;
+    ASSERT_TRUE( agg.note( measured1 ) );
+
+    Sample unmeasured = makeSample( 0.0, 0.2, 1.0 );   // simulates cudaErrorNotReady before handoff
+    unmeasured.amazeKernelKnown = false;
+    unmeasured.amazeRoute = playback_texture_split::AmazeRoute::Slot;
+    ASSERT_TRUE( agg.note( unmeasured ) );
+
+    Sample measured2 = makeSample( 6.0, 0.2, 7.0 );
+    measured2.amazeRoute = playback_texture_split::AmazeRoute::Slot;
+    ASSERT_TRUE( agg.note( measured2 ) );
+
+    ASSERT_EQ( 3, agg.frames() );
+    ASSERT_NEAR( 5.0, agg.avg( Part::AmazeKernel ), 1e-6 );
+    ASSERT_NEAR( 6.0, agg.p95( Part::AmazeKernel ), 1e-6 );
+}

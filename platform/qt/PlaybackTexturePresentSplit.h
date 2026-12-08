@@ -130,6 +130,7 @@ inline bool sampleEligible( bool setupTimingKnown, bool amazeTexturePresented )
 struct Sample
 {
     std::array<double, kPartCount> ms {};
+    bool amazeKernelKnown = true;       // AmazeKernel holds a measured sample (false when cudaErrorNotReady before handoff)
     bool tailWindowKnown = false;       // TailWindow holds a measured window (else it is not counted)
     bool painted = false;               // paint-per-submit ran (Paint/Swap are real)
     bool reconInFlight = false;         // a worker recon ran at some point during this present
@@ -145,6 +146,7 @@ struct PartSums
 {
     std::array<double, kPartCount> ms {};
     int events = 0;
+    int amazeKernelEvents = 0;          // events whose AmazeKernel was measured (AmazeKernel's divisor)
     int tailWindowEvents = 0;           // events whose TailWindow is known (TailWindow's divisor)
     int reconInFlight = 0;
 
@@ -153,16 +155,20 @@ struct PartSums
         for( int i = 0; i < kPartCount; ++i )
         {
             if( static_cast<Part>( i ) == Part::TailWindow && !s.tailWindowKnown ) continue;
+            if( static_cast<Part>( i ) == Part::AmazeKernel && !s.amazeKernelKnown ) continue;
             ms[static_cast<size_t>( i )] += s.ms[static_cast<size_t>( i )];
         }
         ++events;
+        if( s.amazeKernelKnown ) ++amazeKernelEvents;
         if( s.tailWindowKnown ) ++tailWindowEvents;
         if( s.reconInFlight ) ++reconInFlight;
     }
 
     double avg( Part p ) const
     {
-        const int n = p == Part::TailWindow ? tailWindowEvents : events;
+        const int n = p == Part::TailWindow ? tailWindowEvents
+                    : p == Part::AmazeKernel ? amazeKernelEvents
+                    : events;
         return n > 0 ? ms[static_cast<size_t>( p )] / n : 0.0;
     }
 };
@@ -204,6 +210,7 @@ public:
         for( int i = 0; i < kPartCount; ++i )
         {
             if( static_cast<Part>( i ) == Part::TailWindow && !s.tailWindowKnown ) continue;
+            if( static_cast<Part>( i ) == Part::AmazeKernel && !s.amazeKernelKnown ) continue;
             m_values[static_cast<size_t>( i )].add( s.ms[static_cast<size_t>( i )] );
         }
         return true;

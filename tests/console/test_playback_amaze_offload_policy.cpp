@@ -1120,3 +1120,92 @@ TEST(PlaybackAmazeOffload, RetainedBayerReleaseDrainsBeforeWarmCancelResetAndSto
     ASSERT_EQ( 0, outstanding );
     ASSERT_TRUE( queue.empty() );
 }
+
+TEST(PlaybackAmazeOffload, SynchronousDrainBarrierWaitsForActiveWorkerDrain)
+{
+    struct Item
+    {
+        uint64_t token = 0;
+        int offloadSlot = -1;
+        uint64_t offloadLaunchSeq = 0;
+        bool inputUnverified = false;
+    };
+
+    std::mutex mu;
+    std::condition_variable cv;
+    RetainedBayerReleaseQueue<Item> queue;
+    bool drainActive = false;
+    std::atomic<int> outstanding{ 2 };
+    std::atomic<bool> workerInRelease{ false };
+    std::atomic<bool> releaseGateOpen{ false };
+    std::atomic<bool> barrierReturnedEarly{ false };
+    std::atomic<int> releasedCount{ 0 };
+
+    auto drainSerialized = [&]( bool allowBlockInRelease ) {
+        std::unique_lock<std::mutex> lk( mu );
+        while( drainActive ) cv.wait( lk );
+        if( queue.empty() ) return;
+        drainActive = true;
+        std::vector<Item> failed;
+        while( !queue.empty() )
+        {
+            std::vector<Item> pending = queue.takeAll();
+            lk.unlock();
+            for( Item &it : pending )
+            {
+                const bool ok = tryRetireRetainedBayerItem(
+                    it.token,
+                    it.offloadSlot,
+                    it.offloadLaunchSeq,
+                    it.inputUnverified,
+                    []( int, uint64_t ) { return true; },
+                    [&]( uint64_t ) {
+                        if( allowBlockInRelease )
+                        {
+                            workerInRelease = true;
+                            while( !releaseGateOpen.load() )
+                            {
+                                std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+                            }
+                        }
+                        --outstanding;
+                        ++releasedCount;
+                        return true;
+                    } );
+                if( !ok ) failed.push_back( it );
+            }
+            lk.lock();
+        }
+        queue.restoreFailed( failed );
+        drainActive = false;
+        cv.notify_all();
+    };
+
+    {
+        std::lock_guard<std::mutex> lk( mu );
+        queue.push( Item{ 501ULL, 0, 1ULL, false } );
+    }
+    std::thread worker( [&]() { drainSerialized( true ); } );
+    while( !workerInRelease.load() ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+
+    // Enqueue another item while worker is mid-drain, then invoke synchronous barrier:
+    // barrier must NOT observe empty queue and return while outstanding > 0.
+    {
+        std::lock_guard<std::mutex> lk( mu );
+        queue.push( Item{ 502ULL, 1, 2ULL, false } );
+    }
+    std::thread barrier( [&]() {
+        drainSerialized( false );
+        if( outstanding.load() != 0 ) barrierReturnedEarly = true;
+    } );
+
+    std::this_thread::sleep_for( std::chrono::milliseconds( 15 ) );
+    ASSERT_EQ( 2, outstanding.load() );
+    releaseGateOpen = true;
+
+    worker.join();
+    barrier.join();
+    ASSERT_FALSE( barrierReturnedEarly.load() );
+    ASSERT_EQ( 0, outstanding.load() );
+    ASSERT_EQ( 2, releasedCount.load() );
+}

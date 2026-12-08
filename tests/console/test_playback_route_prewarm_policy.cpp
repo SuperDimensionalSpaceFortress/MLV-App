@@ -1372,23 +1372,33 @@ TEST(PlaybackAmazeOffloadWiring, ShapeAWiringAndMemorySafetyContracts)
     ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotCopyFenceBroken")));
     ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotLaunchFenceBroken")));
     ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotTimingValid")));
-    ASSERT_TRUE(cu.contains(QStringLiteral("offload:slot_wait_broken_tile_drain")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("drain_broken_launch_fence_slot(")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("double measuredKernelMs = -1.0;")));
     ASSERT_TRUE(cu.contains(QStringLiteral("cudaEventElapsedTime")));
     ASSERT_FALSE(cu.contains(QStringLiteral("const double launchMs = now_ms() - kernelStart;")));
+    const QString reallocFn = bodyBetween(cu, QStringLiteral("void sync_live_offload_slots_before_realloc("),
+                                          QStringLiteral("void wait_pending_offload_before_sync_run("));
+    const QString preWaitFn = bodyBetween(cu, QStringLiteral("void wait_pending_offload_before_sync_run("),
+                                          QStringLiteral("void free_live_offload_slots("));
+    ASSERT_TRUE(reallocFn.contains(QStringLiteral("drain_broken_launch_fence_slot(backend, slot)")));
+    ASSERT_TRUE(preWaitFn.contains(QStringLiteral("drain_broken_launch_fence_slot(backend, slot)")));
 
     // RenderFrameThread delegates safe wait/release to playback_amaze_offload::tryRetireRetainedBayerItem
     // without zeroing unresolved tokens, drains queued releases across idle/warm/cancel/stop/init/teardown,
-    // and resets the offload ring cleanly after draining pending releases.
+    // serializes active drains so barriers wait out in-flight worker drains, and resets offload ring cleanly.
     ASSERT_TRUE(threadH.contains(QStringLiteral("gpuPlaybackReconAmazeOffloadSlot = -1;")));
     ASSERT_TRUE(threadH.contains(QStringLiteral("gpuPlaybackReconAmazeOffloadLaunchSeq = 0;")));
     ASSERT_TRUE(threadH.contains(QStringLiteral("gpuPlaybackReconAmazeInputUnverified = false;")));
     ASSERT_TRUE(threadH.contains(QStringLiteral("RetainedBayerReleaseQueue<PendingRetainedBayerRelease> m_pendingRetainedBayerReleases;")));
+    ASSERT_TRUE(threadH.contains(QStringLiteral("bool m_retainedBayerDrainActive = false;")));
     ASSERT_TRUE(threadH.contains(QStringLiteral("void drainPendingRetainedBayerReleases( void );")));
     ASSERT_TRUE(thread.contains(QStringLiteral("gpuAmazeDebayerLaunchPostWbToDeviceSlot(")));
     ASSERT_EQ(1, (int)codeLinesOnly(thread).count(QStringLiteral("llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(")));
     ASSERT_EQ(3, (int)codeLinesOnly(thread).count(QStringLiteral("releaseSlotRetainedDeviceBayer(")));   // 1 def + 1 drain helper + 1 worker fallback
     ASSERT_TRUE(thread.contains(QStringLiteral("tryRetireRetainedBayerItem(")));
     ASSERT_TRUE(thread.contains(QStringLiteral("m_pendingRetainedBayerReleases.workerShouldDrainBeforeWait( seenReleaseSeq )")));
+    ASSERT_TRUE(thread.contains(QStringLiteral("while( m_retainedBayerDrainActive )")));
+    ASSERT_TRUE(thread.contains(QStringLiteral("if( m_retainedBayerDrainActive ) return true;")));
     ASSERT_TRUE(thread.contains(QStringLiteral("enqueueSlotRetainedBayerReleaseLocked(")));
     ASSERT_TRUE(thread.contains(QStringLiteral("drainPendingRetainedBayerReleasesLocked( locker );")));
     ASSERT_TRUE(thread.contains(QStringLiteral("m_reconWaitCondition.wakeOne();")));
@@ -1433,6 +1443,8 @@ TEST(PlaybackAmazeOffloadWiring, ShapeAWiringAndMemorySafetyContracts)
     ASSERT_TRUE(stopDrainAfter > stopPrepDrain);
 
     ASSERT_FALSE(debayer.contains(QStringLiteral("launchKernelMs")));
+    ASSERT_TRUE(debayer.contains(QStringLiteral("bool preserveOutSlot = false")));
+    ASSERT_TRUE(debayer.contains(QStringLiteral("return fail(QStringLiteral(\"offload_launch_failed_rc=%1\").arg(rc), rc != -3, rc == -3);")));
 
     // Both presenters call gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16, record setupTiming.amaze_route on
     // direct AMaZE success (resetting to none/bridge on gl_r16_bridge fallback), and label warm reuse cleanly.

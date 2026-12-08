@@ -2199,6 +2199,7 @@ bool RenderFrameThread::phase3WorkInFlightLocked( void ) const
     // (lock() and isIdle() wait it out before a clip change or a raw-level change). r3 (U-02): a clip close drops the
     // queued ones itself (detachClipBeforeFree)
     if( m_warmRunning ) return true;
+    if( m_retainedBayerDrainActive ) return true;
     const bool reconWorkQueued =
         std::any_of( m_reconRequests.begin(), m_reconRequests.end(),
                      []( const ReconQueueEntry &entry ) { return !entry.warm; } );
@@ -4216,26 +4217,36 @@ void RenderFrameThread::enqueueSlotRetainedBayerReleaseLocked( FrameSlot &slot )
 
 void RenderFrameThread::drainPendingRetainedBayerReleasesLocked( QMutexLocker<QMutex> &locker )
 {
-    if( m_pendingRetainedBayerReleases.empty() ) return;
-    std::vector<PendingRetainedBayerRelease> pending = m_pendingRetainedBayerReleases.takeAll();
-    locker.unlock();
-    std::vector<PendingRetainedBayerRelease> failed;
-    for( PendingRetainedBayerRelease &item : pending )
+    while( m_retainedBayerDrainActive )
     {
-        if( !releaseSlotRetainedDeviceBayer(
-                item.deviceBayer16,
-                item.width,
-                item.height,
-                item.token,
-                item.offloadSlot,
-                item.offloadLaunchSeq,
-                item.inputUnverified ) )
-        {
-            failed.push_back( std::move( item ) );
-        }
+        m_waitCondition.wait( &m_mutex );
     }
-    locker.relock();
+    if( m_pendingRetainedBayerReleases.empty() ) return;
+    m_retainedBayerDrainActive = true;
+    std::vector<PendingRetainedBayerRelease> failed;
+    while( !m_pendingRetainedBayerReleases.empty() )
+    {
+        std::vector<PendingRetainedBayerRelease> pending = m_pendingRetainedBayerReleases.takeAll();
+        locker.unlock();
+        for( PendingRetainedBayerRelease &item : pending )
+        {
+            if( !releaseSlotRetainedDeviceBayer(
+                    item.deviceBayer16,
+                    item.width,
+                    item.height,
+                    item.token,
+                    item.offloadSlot,
+                    item.offloadLaunchSeq,
+                    item.inputUnverified ) )
+            {
+                failed.push_back( std::move( item ) );
+            }
+        }
+        locker.relock();
+    }
     m_pendingRetainedBayerReleases.restoreFailed( failed );
+    m_retainedBayerDrainActive = false;
+    m_waitCondition.wakeAll();
 }
 
 void RenderFrameThread::releaseSlotLocked( int slotIndex )

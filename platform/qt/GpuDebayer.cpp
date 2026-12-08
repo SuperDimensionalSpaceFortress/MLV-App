@@ -1588,10 +1588,13 @@ bool gpuAmazeDebayerLaunchPostWbToDeviceSlot(const uint16_t * deviceBayer16,
                                              QString * reason,
                                              bool * outInputDrainVerified)
 {
-    auto fail = [&](const QString & why, bool inputDrainVerified = true) -> bool
+    auto fail = [&](const QString & why, bool inputDrainVerified = true, bool preserveOutSlot = false) -> bool
     {
-        if ( outSlot ) *outSlot = -1;
-        if ( outLaunchSeq ) *outLaunchSeq = 0;
+        if ( !preserveOutSlot )
+        {
+            if ( outSlot ) *outSlot = -1;
+            if ( outLaunchSeq ) *outLaunchSeq = 0;
+        }
         if ( reason ) *reason = why;
         if ( outInputDrainVerified ) *outInputDrainVerified = inputDrainVerified;
         return false;
@@ -1673,7 +1676,7 @@ bool gpuAmazeDebayerLaunchPostWbToDeviceSlot(const uint16_t * deviceBayer16,
             if ( outSlot ) *outSlot = claim.slot;
             if ( outLaunchSeq ) *outLaunchSeq = launchSeq;
         }
-        return fail(QStringLiteral("offload_launch_failed_rc=%1").arg(rc), rc != -3);
+        return fail(QStringLiteral("offload_launch_failed_rc=%1").arg(rc), rc != -3, rc == -3);
     }
 
     const quint64 launchSeq = live.nextOffloadLaunchSeq++;
