@@ -94,6 +94,9 @@ int igpu_amaze_debayer_run_post_wb_gl_texture_from_device_bayer16(
     double wb_multiplier_b);
 
 /* Split live-playback offload API (ABI v2, CUDA-DUALISO-1457-60P-FULLRES-GAP-1):
+ * Offload slot buffers, streams, and events are allocated lazily on the first
+ * call to run_post_wb_to_device_slot so inline / kill-switch runs allocate zero
+ * extra VRAM.
  * run_post_wb_to_device_slot launches AMaZE + pack into per-slot device RGBA16
  * and records liveSlotReadyEvent[slot] without draining the host.
  * copy_device_slot_to_gl_texture waits GPU-side on liveSlotReadyEvent[slot],

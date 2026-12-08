@@ -952,6 +952,7 @@ QStringList debayerLockSitesWithoutAReCheck(const QString & source)
          QStringLiteral(".runPostWbGlTextureFromR16GlTexture("), QStringLiteral(".runPostWbGlTextureFromDeviceBayer16("),
          QStringLiteral("runPostWbFromDeviceBayer16Locked("), QStringLiteral(".runPostWbToDeviceSlot("),
          QStringLiteral(".copyDeviceSlotToGlTexture("), QStringLiteral(".waitDeviceSlot("),
+         QStringLiteral("copyOffloadSlotLocked("), QStringLiteral("waitOffloadSlotLocked("),
          QStringLiteral("setLiveReducedHnyquist("), QStringLiteral("runtime.setReducedHnyquist(")},
         QStringLiteral("llrpGpuCudaSuppressed()"));
 }
@@ -1471,9 +1472,11 @@ TEST(GpuDeviceLossBreaker, EveryAmazeRunReChecksSuppressionAfterItsTelemetryEntr
     // The entry is made only there.
     ASSERT_EQ(2, (int)debayer.count(QStringLiteral("enterAmazeStageTelemetry(")));
     const QString enter = QStringLiteral("if ( !enterAmazeRunUnlessCudaSuppressed(&");
-    ASSERT_EQ(4, (int)debayer.count(enter));
+    ASSERT_EQ(7, (int)debayer.count(enter));
     for (const char * call : {"const int rc = runtime.run(backend,", "const int rc = runtime.runPostWbGlTexture(backend,",
-                              "live.runtime.runPostWbGlTextureFromR16GlTexture(", "live.runtime.runPostWbGlTextureFromDeviceBayer16("})
+                              "live.runtime.runPostWbGlTextureFromR16GlTexture(", "live.runtime.runPostWbGlTextureFromDeviceBayer16(",
+                              "live.runtime.runPostWbToDeviceSlot(", "live.runtime.copyDeviceSlotToGlTexture(",
+                              "live.runtime.waitDeviceSlot("})
     {
         const int callAt = debayer.indexOf(QString::fromLatin1(call));
         ASSERT_TRUE(callAt > 0);

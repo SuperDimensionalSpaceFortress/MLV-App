@@ -1581,7 +1581,6 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
                     &directAmazeTiming,
                     reducedHnyquist,
                     &directAmazeRoute);
-            setupTiming.amaze_route = gpuAmazePresentRouteName(directAmazeRoute);
             const double directAmazeWallMs = elapsedMs() - directAmazeStartMs;
             if ( warmOutputReused ) reusedDeviceBayer16 = deviceBayer16;
             if ( directAmazeOk )
@@ -1614,6 +1613,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
                     handoffModeValue = retainedDeviceValid
                         ? QStringLiteral("retained_device_bayer16")
                         : QStringLiteral("direct_device_bayer16");
+                    setupTiming.amaze_route = gpuAmazePresentRouteName(directAmazeRoute);
                     sourceTextureCurrent = validationProbeTexture;
                 }
                 else
@@ -1643,6 +1643,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
 
     if ( !reconOk || !amazeOk )
     {
+        setupTiming.amaze_route = "inline";
         const double reconStartMs = elapsedMs();
         reconOk =
             llrpGpuPlaybackReconRunGlTexture(state,

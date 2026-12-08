@@ -93,7 +93,7 @@ inline const char *pathName( Path p )
     return p == Path::Window ? "window" : p == Path::Viewport ? "viewport" : "none";
 }
 
-enum class AmazeRoute { Inline = 0, Slot, SlotFallback };
+enum class AmazeRoute { Inline = 0, Slot, SlotFallback, WarmReuse };
 
 inline const char *amazeRouteName( AmazeRoute r )
 {
@@ -101,6 +101,7 @@ inline const char *amazeRouteName( AmazeRoute r )
     {
     case AmazeRoute::Slot: return "slot";
     case AmazeRoute::SlotFallback: return "slot_fallback";
+    case AmazeRoute::WarmReuse: return "warm_reuse";
     default: return "inline";
     }
 }
@@ -109,6 +110,7 @@ inline AmazeRoute amazeRouteFromName( const char *name )
 {
     if( name && std::string( name ) == "slot" ) return AmazeRoute::Slot;
     if( name && std::string( name ) == "slot_fallback" ) return AmazeRoute::SlotFallback;
+    if( name && std::string( name ) == "warm_reuse" ) return AmazeRoute::WarmReuse;
     return AmazeRoute::Inline;
 }
 
@@ -194,6 +196,7 @@ public:
         if( s.painted ) ++m_painted;
         if( s.amazeRoute == AmazeRoute::Slot ) ++m_amazeSlot;
         else if( s.amazeRoute == AmazeRoute::SlotFallback ) ++m_amazeSlotFallback;
+        else if( s.amazeRoute == AmazeRoute::WarmReuse ) ++m_amazeWarmReuse;
         else ++m_amazeInline;
         for( int i = 0; i < kPartCount; ++i )
         {
@@ -211,11 +214,13 @@ public:
     int amazeInline() const { return m_amazeInline; }
     int amazeSlot() const { return m_amazeSlot; }
     int amazeSlotFallback() const { return m_amazeSlotFallback; }
+    int amazeWarmReuse() const { return m_amazeWarmReuse; }
     const char *amazeRouteSummary() const
     {
-        if( m_amazeSlot > 0 && m_amazeInline == 0 && m_amazeSlotFallback == 0 ) return "slot";
-        if( m_amazeSlotFallback > 0 && m_amazeSlot == 0 && m_amazeInline == 0 ) return "slot_fallback";
-        if( m_amazeSlot == 0 && m_amazeSlotFallback == 0 ) return "inline";
+        if( m_amazeSlot > 0 && m_amazeInline == 0 && m_amazeSlotFallback == 0 && m_amazeWarmReuse == 0 ) return "slot";
+        if( m_amazeSlotFallback > 0 && m_amazeSlot == 0 && m_amazeInline == 0 && m_amazeWarmReuse == 0 ) return "slot_fallback";
+        if( m_amazeWarmReuse > 0 && m_amazeSlot == 0 && m_amazeInline == 0 && m_amazeSlotFallback == 0 ) return "warm_reuse";
+        if( m_amazeSlot == 0 && m_amazeSlotFallback == 0 && m_amazeWarmReuse == 0 ) return "inline";
         return "mixed";
     }
     double firstWallMs() const { return m_firstWallMs; }
@@ -244,6 +249,7 @@ private:
     int m_amazeInline = 0;
     int m_amazeSlot = 0;
     int m_amazeSlotFallback = 0;
+    int m_amazeWarmReuse = 0;
     std::array<playback_sampling::SessionSampler, kPartCount> m_values = makeSamplers();
 };
 

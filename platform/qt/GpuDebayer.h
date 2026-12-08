@@ -125,6 +125,7 @@ enum class GpuAmazePresentRoute
     Inline = 0,
     Slot = 1,
     SlotFallback = 2,
+    WarmReuse = 3,
 };
 inline const char * gpuAmazePresentRouteName(GpuAmazePresentRoute route)
 {
@@ -132,6 +133,7 @@ inline const char * gpuAmazePresentRouteName(GpuAmazePresentRoute route)
     {
     case GpuAmazePresentRoute::Slot: return "slot";
     case GpuAmazePresentRoute::SlotFallback: return "slot_fallback";
+    case GpuAmazePresentRoute::WarmReuse: return "warm_reuse";
     default: return "inline";
     }
 }
@@ -146,7 +148,7 @@ bool gpuAmazeDebayerLaunchPostWbToDeviceSlot(const uint16_t * deviceBayer16,
                                              int * outSlot = nullptr,
                                              quint64 * outLaunchSeq = nullptr,
                                              QString * reason = nullptr);
-void gpuAmazeDebayerWaitDeviceSlot(int slot, quint64 launchSeq);
+bool gpuAmazeDebayerWaitDeviceSlot(int slot, quint64 launchSeq);
 void gpuAmazeDebayerResetOffloadRing(void);
 bool gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(
     quint64 presentationSerial,

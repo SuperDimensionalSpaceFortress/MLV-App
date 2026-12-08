@@ -716,4 +716,13 @@ TEST(PlaybackTexturePresentSplit, AmazeRouteSummaryAndSlipField)
     ASSERT_EQ( std::string( "mixed" ), field( mixedLine, "amaze_route" ) );
     ASSERT_EQ( std::string( "1" ), field( mixedLine, "amaze_route_slot_fallback" ) );
     ASSERT_EQ( std::string( "slot_fallback" ), field( playback_texture_split::formatSlipFields( true, fallback ), "amaze_route" ) );
+
+    PathAggregator warmAgg;
+    Sample warmFirst = makeSample( 0.0, 0.0, 1.0, Path::Window );
+    warmAgg.note( warmFirst );
+    Sample warmHit = makeSample( 0.0, 0.0, 1.0, Path::Window );
+    warmHit.amazeRoute = playback_texture_split::AmazeRoute::WarmReuse;
+    ASSERT_TRUE( warmAgg.note( warmHit ) );
+    const std::string warmLine = playback_texture_split::formatLine( 3, Path::Window, warmAgg, PartSums(), PartSums() );
+    ASSERT_EQ( std::string( "warm_reuse" ), field( warmLine, "amaze_route" ) );
 }

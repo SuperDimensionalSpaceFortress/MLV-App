@@ -1014,8 +1014,8 @@ TEST(PlaybackWarmOutputReuseWiring, TheGateAndTheCompareComeBeforeTheDeviceAmaze
 TEST(PlaybackWarmOutputReuseWiring, TheBackendWrappersRespectTheAmazeRunCensusAndNeverLoadTheDll)
 {
     const QString debayer = sourceFile("platform/qt/GpuDebayer.cpp");
-    // the census forms (test_gpu_device_loss_breaker.cpp, test_gpu_field_telemetry.cpp): still exactly 4 AMaZE runs
-    ASSERT_EQ(4, (int)debayer.count(QStringLiteral("if ( !enterAmazeRunUnlessCudaSuppressed(&")));
+    // the census forms (test_gpu_device_loss_breaker.cpp, test_gpu_field_telemetry.cpp): 7 AMaZE runs (4 sync + 3 offload)
+    ASSERT_EQ(7, (int)debayer.count(QStringLiteral("if ( !enterAmazeRunUnlessCudaSuppressed(&")));
     ASSERT_TRUE(debayer.contains(QStringLiteral(
         "const bool mayCapture = enterAmazeRunUnlessCudaSuppressed(&live.runtime, GpuFieldTelemetry::enabled());")));
     ASSERT_TRUE(debayer.contains(QStringLiteral(
@@ -1350,27 +1350,40 @@ TEST(PlaybackAmazeOffloadWiring, ShapeAWiringAndMemorySafetyContracts)
         ASSERT_TRUE(cu.contains(QString::fromLatin1(sym)));
     }
 
-    // Realloc drains before freeing device buffers; synchronous paths prewait any in-flight offload slot;
+    // Realloc drains before freeing compute buffers without calling GL unregister on non-GL threads;
+    // partial-failure error path drains streams; copy-done record failures fall back to stream sync;
+    // synchronous paths prewait pending offload work without invalidating already-Ready slots;
     // teardown (destroy -> free_live_texture_buffers) remains sync-free.
     ASSERT_TRUE(cu.contains(QStringLiteral("sync_live_offload_slots_before_realloc(backend);")));
     ASSERT_TRUE(cu.contains(QStringLiteral("wait_pending_offload_before_sync_run(backend);")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("free_live_compute_buffers(backend);")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("ensure_live_compute_buffers(backend, width, height);")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("ensure_live_offload_slots(backend, width, height);")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("offload:error_tile_drain")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("offload:copy_done_fallback_sync")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotValid")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotPending")));
     ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotCopyDoneEvent")));
     ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotReadyEvent")));
 
-    // RenderFrameThread stores slot/launchSeq, waits via gpuAmazeDebayerWaitDeviceSlot before EVERY retained token
-    // release (single helper), preserves them across resetMetadata(), and resets ring on init/cancel/detach.
+    // RenderFrameThread stores slot/launchSeq, waits via bool gpuAmazeDebayerWaitDeviceSlot before EVERY
+    // retained token release (single helper), keeps token leased safely when wait fails, preserves them across
+    // resetMetadata(), cleans up slots across destructor/init/detachClipBeforeFree, and resets ring cleanly.
     ASSERT_TRUE(threadH.contains(QStringLiteral("gpuPlaybackReconAmazeOffloadSlot = -1;")));
     ASSERT_TRUE(threadH.contains(QStringLiteral("gpuPlaybackReconAmazeOffloadLaunchSeq = 0;")));
     ASSERT_TRUE(thread.contains(QStringLiteral("gpuAmazeDebayerLaunchPostWbToDeviceSlot(")));
     ASSERT_EQ(1, (int)codeLinesOnly(thread).count(QStringLiteral("llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(")));
-    ASSERT_EQ(4, (int)codeLinesOnly(thread).count(QStringLiteral("releaseSlotRetainedDeviceBayer(")));   // 1 def + 3 call sites
+    ASSERT_EQ(8, (int)codeLinesOnly(thread).count(QStringLiteral("releaseSlotRetainedDeviceBayer(")));   // 1 def + 3 slot sites + dtor/init/detach/shutdown
     ASSERT_EQ(3, (int)codeLinesOnly(thread).count(QStringLiteral("gpuAmazeDebayerResetOffloadRing();")));
-    ASSERT_TRUE(thread.contains(QStringLiteral("gpuAmazeDebayerWaitDeviceSlot( offloadSlot, offloadLaunchSeq );")));
+    ASSERT_TRUE(thread.contains(QStringLiteral("safeToRelease = gpuAmazeDebayerWaitDeviceSlot( offloadSlot, offloadLaunchSeq );")));
+    ASSERT_TRUE(thread.contains(QStringLiteral("if( token != 0 && safeToRelease )")));
     ASSERT_TRUE(thread.contains(QStringLiteral("slot.gpuPlaybackReconAmazeOffloadSlot =\n            preservedGpuPlaybackReconAmazeOffloadSlot;")));
 
-    // Both presenters call gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16 and record setupTiming.amaze_route;
-    // MainWindow threads it into stage telemetry and PlaybackTexturePresentSplit.
+    // Both presenters call gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16, record setupTiming.amaze_route on
+    // direct AMaZE success (resetting to inline on gl_r16_bridge fallback), and label warm reuse cleanly.
     ASSERT_TRUE(debayer.contains(QStringLiteral("gpuAmazeDebayerOffloadEnabledByEnvironment")));
+    ASSERT_TRUE(debayer.contains(QStringLiteral("WriteClaimGuard")));
+    ASSERT_TRUE(debayer.contains(QStringLiteral("GpuAmazePresentRoute::WarmReuse")));
     ASSERT_TRUE(debayer.contains(QStringLiteral(
         "    playback_amaze_offload::PresentFacts facts;\n"
         "    facts.offloadEnabled = offloadEnabled;\n"
@@ -1384,8 +1397,10 @@ TEST(PlaybackAmazeOffloadWiring, ShapeAWiringAndMemorySafetyContracts)
         "playback_amaze_offload::presentStep(live.offloadRing, facts, runInline, presentSlot)")));
     ASSERT_TRUE(window.contains(QStringLiteral("gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(")));
     ASSERT_TRUE(window.contains(QStringLiteral("setupTiming.amaze_route = gpuAmazePresentRouteName(directAmazeRoute);")));
+    ASSERT_TRUE(window.contains(QStringLiteral("setupTiming.amaze_route = \"inline\";")));
     ASSERT_TRUE(viewport.contains(QStringLiteral("gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(")));
     ASSERT_TRUE(viewport.contains(QStringLiteral("setupTiming.amaze_route = gpuAmazePresentRouteName(directAmazeRoute);")));
+    ASSERT_TRUE(viewport.contains(QStringLiteral("setupTiming.amaze_route = \"inline\";")));
     ASSERT_TRUE(main.contains(QStringLiteral("gpu_playback_recon_texture_present_amaze_route")));
     ASSERT_TRUE(main.contains(QStringLiteral("playback_texture_split::amazeRouteFromName")));
 }
