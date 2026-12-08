@@ -94,6 +94,7 @@ typedef struct {
     /* MLV/Lite file(s) */
     FILE ** file;
     char * path;
+    uint8_t is_preview_open; /* Non-zero when opened via MLV_OPEN_PREVIEW (1-frame preview) */
     pthread_mutex_t * main_file_mutex; /* One for each file */
     pthread_mutex_t g_mutexFind; /* 'g' mutexes should prevent pink frames */
     pthread_mutex_t g_mutexCount;

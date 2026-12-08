@@ -12074,6 +12074,7 @@ int saveMlvAVFrame(mlvObject_t * video, FILE * output_mlv, int export_audio, int
  */
 int openMcrawClip(mlvObject_t * video, char * mcrawPath, int open_mode, char * error_message)
 {
+    video->is_preview_open = (open_mode == MLV_OPEN_PREVIEW) ? 1 : 0;
     video->path = malloc( strlen(mcrawPath) + 1 );
     memcpy(video->path, mcrawPath, strlen(mcrawPath));
     video->path[strlen(mcrawPath)] = 0x0;
@@ -12328,6 +12329,7 @@ short_cut:
 int openDngFolderClip(mlvObject_t * video, char * dirPath, int open_mode, char * error_message)
 {
     if (!video || !dirPath || !error_message) return MLV_ERR_INVALID;
+    video->is_preview_open = (open_mode == MLV_OPEN_PREVIEW) ? 1 : 0;
     video->path = malloc( strlen(dirPath) + 1 );
     if (!video->path)
     {
@@ -12700,6 +12702,7 @@ int openDngFolderClip(mlvObject_t * video, char * dirPath, int open_mode, char *
  * no debayering or bit unpacking */
 int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error_message)
 {
+    video->is_preview_open = (open_mode == MLV_OPEN_PREVIEW) ? 1 : 0;
     video->path = malloc( strlen(mlvPath) + 1 );
     memcpy(video->path, mlvPath, strlen(mlvPath));
     video->path[strlen(mlvPath)] = 0x0;

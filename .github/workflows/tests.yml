@@ -760,6 +760,10 @@ jobs:
       # loads add them up as [long], and one Int64-max seed padded to every part overflowed them to Double.
       # The weights are read with get_Values(), not .Values, which a test named Values would answer, and the
       # default is checked as one item (@(,$x)), so a list default cannot flatten into the checked list.
+      #
+      # RAW-LEVELS-AUTO-DETECT-GUI-1: BatchRunnerCli.R15B3/R17bA1/R17bA2/R18K1/R19 each launch multiple MLVApp
+      # batch CLI exports (~6.5 s per invocation); together in exact-04 they exceeded 240 s (merge_group 48158312979),
+      # so each runs alone via $soloPattern.
       - name: Run pipeline_tests --check-golden (bounded shards)
         if: needs.protected-check-route.outputs.product == 'true'
         run: |
@@ -805,7 +809,7 @@ jobs:
           # renders above, so the shared remainder of its window stops inheriting that cost.
           # The three CorruptFramePlayback R8 sweeps reopen a 62 MB fixture copy 35-117 times (42-72 s each locally);
           # together they held exact-08 past 240 s (run 47619195713), so each runs alone too.
-          $soloPattern = '^(LookAssistFixtureScene|LookAssistFlavorsFixture|LookAssistAnalysisRenderRace)\.|^DualIsoPipeline\.(GpuExportParityMatrixMissingDllFallbackIsByteInertAcrossConfigs|DngFramePayloadMatchesSaveDngFrameForPipelinePrep)$|^CorruptFramePlayback\.(R8_A1_EveryWalkValidatorReadFailureFailsTheOpenAndWritesNoMapp|R8_A2_Jpeg2kFrameShorterThanItsLayoutHeaderIsBad|R8_A3_OutOfOrderFramesGetPlaceholdersOnlyForLostFrames)$|^Debayered16ReconReuse\.|^LookAssistFilmGrade\.(AUserCurveIsKeptAndReported|TheBaselineRoundTripLeavesNoTraceOfTheGrade|AUserEditAfterTheFilmGradeIsKeptByAClassicReRunAndByLookAssistOff|AV1ReceiptReRunAsFilmLaysV3|AV2ReceiptReRunAsFilmLaysV3|FilmKeepsTheBalanceAndLaysItsOwnToneOnTheFixtures|FilmIsADifferentGradedPictureFromCinematic)$'
+          $soloPattern = '^(LookAssistFixtureScene|LookAssistFlavorsFixture|LookAssistAnalysisRenderRace)\.|^DualIsoPipeline\.(GpuExportParityMatrixMissingDllFallbackIsByteInertAcrossConfigs|DngFramePayloadMatchesSaveDngFrameForPipelinePrep)$|^CorruptFramePlayback\.(R8_A1_EveryWalkValidatorReadFailureFailsTheOpenAndWritesNoMapp|R8_A2_Jpeg2kFrameShorterThanItsLayoutHeaderIsBad|R8_A3_OutOfOrderFramesGetPlaceholdersOnlyForLostFrames)$|^BatchRunnerCli\.(R15B3|R17bA1|R17bA2|R18K1|R19)_|^Debayered16ReconReuse\.|^LookAssistFilmGrade\.(AUserCurveIsKeptAndReported|TheBaselineRoundTripLeavesNoTraceOfTheGrade|AUserEditAfterTheFilmGradeIsKeptByAClassicReRunAndByLookAssistOff|AV1ReceiptReRunAsFilmLaysV3|AV2ReceiptReRunAsFilmLaysV3|FilmKeepsTheBalanceAndLaysItsOwnToneOnTheFixtures|FilmIsADifferentGradedPictureFromCinematic)$'
           $shards = @()
           for ($offset = 0; $offset -lt $testNames.Count; $offset += $testsPerShard) {
             $end = [Math]::Min($offset + $testsPerShard, $testNames.Count)

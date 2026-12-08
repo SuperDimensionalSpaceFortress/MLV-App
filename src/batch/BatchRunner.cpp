@@ -687,6 +687,12 @@ QString BatchRunner::clipFolderLockPath( const QString &outputRoot, const QStrin
     return ::clipFolderLockPath( clipFolderFinalPath( outputRoot, baseName ) );
 }
 
+QString BatchRunner::clipFolderLockPathForFolder( const QString &folder )
+{
+    const QString resolved = finalPathOf( folder );
+    return ::clipFolderLockPath( resolved.isEmpty() ? QFileInfo( folder ).absoluteFilePath() : resolved );
+}
+
 /* r8 (adversary b6d19a48 A4): false when the folder, the open, the write or the commit fails (QSaveFile then leaves no
  * record), so the caller can say the next --resume restarts from cut-in. */
 static bool writeCdngLevelsRecord( const QString &outputRoot, const QString &baseName, const std::string &record )

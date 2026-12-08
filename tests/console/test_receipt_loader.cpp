@@ -1645,7 +1645,7 @@ TEST(ReceiptLoader, TheGuiReceiptCallersRefuseAParseError)
     ASSERT_TRUE(resetWalk >= 0);
     ASSERT_TRUE(resetRefuse > resetWalk);
     ASSERT_TRUE(reset.indexOf(QStringLiteral("return;"), resetRefuse) < reset.indexOf(QStringLiteral("*receipt = loaded;")));
-    ASSERT_TRUE(reset.indexOf(QStringLiteral("*receipt = loaded;")) < reset.indexOf(QStringLiteral("receipt->setRawWhite( -1 );")));
+    ASSERT_TRUE(reset.indexOf(QStringLiteral("*receipt = loaded;")) < reset.indexOf(QStringLiteral("rawlevels::clearClipLocalRawLevels( receipt );")));
     ASSERT_EQ(-1, reset.indexOf(QStringLiteral("readXmlElementsFromFile( &Rxml, receipt,")));
 }
 

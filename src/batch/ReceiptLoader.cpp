@@ -192,6 +192,13 @@ static bool readRawLevelsElement( QXmlStreamReader *Rxml, ReceiptSettings *recei
     return true;
 }
 
+bool ReceiptLoader::readXmlRawLevelsElement(QXmlStreamReader *Rxml,
+                                            ReceiptSettings *receipt,
+                                            int version)
+{
+    return Rxml && receipt ? readRawLevelsElement( Rxml, receipt, version ) : false;
+}
+
 /* ------------------------------------------------------------------ */
 /* parseXmlElements — verbatim copy of
  * MainWindow::readXmlElementsFromFile() with no MainWindow dependency.
