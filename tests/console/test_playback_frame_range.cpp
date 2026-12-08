@@ -6330,11 +6330,11 @@ TEST( SessionClipCutOutReset, MainWindowInitCutInOutAndSetSlidersWiring )
     const int openEditorEnd = source.indexOf( QStringLiteral( "recordLoadedClipReceipt( fileName );" ), openEditorAt );
     ASSERT_TRUE( openEditorEnd > openEditorAt );
     const QString openEditorBody = source.mid( openEditorAt, openEditorEnd - openEditorAt );
-    ASSERT_TRUE( openEditorBody.contains( QStringLiteral( "initCutInOut( getMlvFrames( m_pMlvObject ), fileName );" ) ) );
-    ASSERT_TRUE( openEditorBody.contains( QStringLiteral( "if( ui->spinBoxCutIn->value() > 1 )" ) ) );
+    ASSERT_TRUE( openEditorBody.contains( QStringLiteral( "const bool cutRangeApplied = initCutInOut( getMlvFrames( m_pMlvObject ), fileName );" ) ) );
+    ASSERT_TRUE( openEditorBody.contains( QStringLiteral( "if( cutRangeApplied && ui->spinBoxCutIn->value() > 1 )" ) ) );
     ASSERT_FALSE( openEditorBody.contains( QStringLiteral( "if( ACTIVE_RECEIPT->cutIn() > 1 )" ) ) );
 
-    const int fnAt = source.indexOf( QStringLiteral( "void MainWindow::initCutInOut(int frames, const QString &loadedFileName)" ) );
+    const int fnAt = source.indexOf( QStringLiteral( "bool MainWindow::initCutInOut(int frames, const QString &loadedFileName)" ) );
     ASSERT_TRUE( fnAt >= 0 );
     const int fnEnd = source.indexOf( QStringLiteral( "void MainWindow::initRawBlackAndWhite()" ), fnAt );
     ASSERT_TRUE( fnEnd > fnAt );

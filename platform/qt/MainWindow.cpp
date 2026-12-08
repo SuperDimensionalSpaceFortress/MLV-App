@@ -13746,14 +13746,14 @@ int MainWindow::openMlv( QString fileName )
     ui->toolButtonGradientPaint->setEnabled( true );
 
     //Cut In & Out
-    initCutInOut( getMlvFrames( m_pMlvObject ), fileName );
+    const bool cutRangeApplied = initCutInOut( getMlvFrames( m_pMlvObject ), fileName );
 
     //Seek to the saved "In" frame. The receipt's default is cutIn == 1 (frame
     //0), so a fresh clip with no In point set still opens at the first frame.
     //A value > 1 means the user (or a saved session) explicitly set an In
     //point, and we should jump there. Clamp to the slider's valid range so a
     //stale cut-in from a longer clip cannot overshoot this one.
-    if( ui->spinBoxCutIn->value() > 1 )
+    if( cutRangeApplied && ui->spinBoxCutIn->value() > 1 )
     {
         int cutInFrame = ui->spinBoxCutIn->value() - 1; // 0-based frame index
         int sliderMax = ui->horizontalSliderPosition->maximum();
@@ -38884,8 +38884,8 @@ int MainWindow::normalizePlaybackRequestedFrame( int requestedFrame, const char 
     return normalizedFrame;
 }
 
-//Init the CutIn/Out elements with frames of clip
-void MainWindow::initCutInOut(int frames, const QString &loadedFileName)
+//Init the CutIn/Out elements with frames of clip; returns true when a cut range was applied.
+bool MainWindow::initCutInOut(int frames, const QString &loadedFileName)
 {
     if( frames <= 0 )
     {
@@ -38898,6 +38898,7 @@ void MainWindow::initCutInOut(int frames, const QString &loadedFileName)
         ui->spinBoxCutOut->setMaximum( 0 );
         ui->spinBoxCutOut->setValue( 0 );
         m_newPosDropMode = 0.0;
+        return false;
     }
     else
     {
@@ -38945,6 +38946,7 @@ void MainWindow::initCutInOut(int frames, const QString &loadedFileName)
                     .arg( plan.normalized.cutOut )
                     .arg( frames )
                     .arg( ui->horizontalSliderPosition->value() ) );
+            return false;
         }
         else if( plan.applyRange && plan.normalized.valid )
         {
@@ -38966,8 +38968,10 @@ void MainWindow::initCutInOut(int frames, const QString &loadedFileName)
             m_newPosDropMode = playback_frame_range::clampFrameIndex(
                 ui->horizontalSliderPosition->value(),
                 frames );
+            return true;
         }
     }
+    return false;
 }
 
 //Set the sliders to what is saved into the mlv

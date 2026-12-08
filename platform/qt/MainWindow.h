@@ -2469,7 +2469,7 @@ private:
     int toolButtonDualIsoFullresBlendingCurrentIndex( void );
     int toolButtonDarkFrameSubtractionCurrentIndex( void );
     int toolButtonGCurvesCurrentIndex( void );
-    void initCutInOut( int frames, const QString &loadedFileName = QString() );
+    bool initCutInOut( int frames, const QString &loadedFileName = QString() );
     bool normalizePlaybackCutRangeForLoadedClip( const char *where );
     // PLAYBACK-CLIP-LENGTH-ENFORCE-2: THE APP IS THE GATE. Every PROGRAMMATIC Play (autoplay hook, profile
     // exercise modes, GUI-smoke measured Play) goes through programmaticPlay(); user input handlers
