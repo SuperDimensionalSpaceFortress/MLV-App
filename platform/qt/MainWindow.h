@@ -910,8 +910,9 @@ private:
     bool m_lookLabelShowInFullscreen = true; // the persisted "Show Look Label in Fullscreen" setting
     // LOOK-LABEL-PLAYBACK-INFO-1 (updatePlaybackInfoLabel): the info lines, the corner text actually pushed, the twin.
     QLabel *m_pPlaybackInfoStatus = nullptr;
-    QString m_playbackInfoText;             // overlay form (with fps)
-    QString m_playbackInfoStatusText;       // status-bar twin form (no fps)
+    QString m_playbackInfoText;             // overlay form (with fps and DF dropped count)
+    QString m_playbackInfoStatusText;       // status-bar twin form (no fps, with DF dropped count)
+    QString m_playbackInfoLogKey;           // log-diff key (no fps, no DF dropped count) so count ticks never spam logs
     QString m_lookLabelOverlayText;         // what the corner surface was asked to draw (look line + info lines)
     bool m_lookLabelOverlayGpuWindow = false;
     playback_info_label::Toggles m_playbackInfoToggles;

@@ -292,8 +292,10 @@ inline QString resolutionField( const Facts &facts )
 
 /*! \brief At most two lines joined by '\n': line A = pipeline . scale . debayer; line B = fps . DF .
  *  Dual-ISO . resolution. A line with no enabled, known field is omitted; "" when nothing is shown.
- *  `includeFps` false (the status-bar twin, which sits beside the fps meter) drops the rate but keeps DF. */
-inline QString compose( const Facts &facts, const Toggles &toggles, bool includeFps )
+ *  `includeFps` false (the status-bar twin, which sits beside the fps meter) drops the rate but keeps DF.
+ *  `includeDroppedCount` controls "(N dropped)" on DF on (true for both overlay and status-bar twin;
+ *  false produces the log-diff key without fps or dropped count so counter ticks never spam logs). */
+inline QString compose( const Facts &facts, const Toggles &toggles, bool includeFps, bool includeDroppedCount = true )
 {
     const QString sep = separator();
     QStringList lineA;
@@ -304,10 +306,10 @@ inline QString compose( const Facts &facts, const Toggles &toggles, bool include
 
     QStringList lineB;
     if( toggles.fps && includeFps ) lineB << fpsField( facts );
-    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: the dropped count is overlay-only. The twin keeps "DF on": updatePlaybackInfoLabel treats
-    // a twin change as a non-fps change (setText plus a playback_info_label.update log line), which a count moving while playing
-    // would trigger up to 4 times a second.
-    if( toggles.fps ) lineB << dropFrameField( facts, includeFps );
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-WINDOWED-1: both overlay and windowed twin show "DF on (N dropped)" when
+    // includeDroppedCount is true; updatePlaybackInfoLabel passes includeFps=false, includeDroppedCount=false for
+    // its log-diff key so incrementing dropped frames updates the status bar without spamming playback_info_label.update.
+    if( toggles.fps ) lineB << dropFrameField( facts, includeDroppedCount );
     if( toggles.dualIso ) lineB << dualIsoField( facts );
     if( toggles.resolution ) lineB << resolutionField( facts );
     lineB.removeAll( QString() );
