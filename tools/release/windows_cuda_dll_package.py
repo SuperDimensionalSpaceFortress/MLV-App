@@ -145,15 +145,16 @@ SYSTEM_IMPORT_BASELINE: dict[str, frozenset[str]] = {
         GetFileInformationByHandle GetFileInformationByHandleEx GetLastError GetLocaleInfoEx
         GetModuleFileNameW GetModuleHandleExW GetModuleHandleW GetNativeSystemInfo GetProcAddress
         GetStringTypeW GetSystemTimeAsFileTime GetSystemTimePreciseAsFileTime GetTempPathW GetTickCount64
-        HeapAlloc HeapCreate HeapDestroy HeapFree InitOnceExecuteOnce InitializeCriticalSection
-        InitializeCriticalSectionAndSpinCount InitializeCriticalSectionEx InitializeSListHead
-        InitializeSRWLock InterlockedFlushSList InterlockedPushEntrySList IsDebuggerPresent
-        IsProcessorFeaturePresent LCMapStringEx LeaveCriticalSection LoadLibraryExA LoadLibraryExW
-        LocalFree MultiByteToWideChar QueryPerformanceCounter QueryPerformanceFrequency RaiseException
-        ReleaseSRWLockExclusive ReleaseSRWLockShared RtlCaptureContext RtlCaptureStackBackTrace
-        RtlLookupFunctionEntry RtlPcToFileHeader RtlUnwind RtlUnwindEx RtlVirtualUnwind SetFileAttributesW
-        SetFileInformationByHandle SetFileTime SetLastError SetThreadpoolTimer SetThreadpoolWait
-        SetUnhandledExceptionFilter Sleep SleepConditionVariableSRW SubmitThreadpoolWork SwitchToThread
+        HeapAlloc HeapCreate HeapDestroy HeapFree InitOnceExecuteOnce InitializeConditionVariable
+        InitializeCriticalSection InitializeCriticalSectionAndSpinCount InitializeCriticalSectionEx
+        InitializeSListHead InitializeSRWLock InterlockedFlushSList InterlockedPushEntrySList
+        IsDebuggerPresent IsProcessorFeaturePresent LCMapStringEx LeaveCriticalSection LoadLibraryExA
+        LoadLibraryExW LocalFree MultiByteToWideChar QueryPerformanceCounter QueryPerformanceFrequency
+        RaiseException ReleaseSRWLockExclusive ReleaseSRWLockShared RtlCaptureContext
+        RtlCaptureStackBackTrace RtlLookupFunctionEntry RtlPcToFileHeader RtlUnwind RtlUnwindEx
+        RtlVirtualUnwind SetEndOfFile SetFileAttributesW SetFileInformationByHandle SetFilePointerEx
+        SetFileTime SetLastError SetThreadpoolTimer SetThreadpoolWait SetUnhandledExceptionFilter Sleep
+        SleepConditionVariableCS SleepConditionVariableSRW SubmitThreadpoolWork SwitchToThread
         TerminateProcess TlsAlloc TlsFree TlsGetValue TlsSetValue TryAcquireSRWLockExclusive
         TryEnterCriticalSection UnhandledExceptionFilter WaitForSingleObjectEx
         WaitForThreadpoolTimerCallbacks WakeAllConditionVariable WakeConditionVariable
@@ -167,7 +168,10 @@ SYSTEM_IMPORT_BASELINE: dict[str, frozenset[str]] = {
         ___lc_codepage_func ___lc_collate_cp_func ___lc_locale_name_func ___mb_cur_max_func __pctype_func
         _lock_locales _unlock_locales _wsetlocale localeconv setlocale
     """),
-    "api-ms-win-crt-math-l1-1-0.dll": _symbols("_dclass _ldclass ceil copysign copysignf frexp ldexp log logf pow"),
+    "api-ms-win-crt-math-l1-1-0.dll": _symbols("""
+        _dclass _dsign _fdclass _fdsign _ldclass _ldsign ceil copysign copysignf frexp ldexp lgamma
+        lgammaf lgammal log logf pow powf
+    """),
     "api-ms-win-crt-runtime-l1-1-0.dll": _symbols("""
         _beginthreadex _cexit _configure_narrow_argv _crt_atexit _endthreadex _errno _execute_onexit_table
         _initialize_narrow_environment _initialize_onexit_table _initterm _initterm_e

@@ -794,6 +794,16 @@ class KeyR5SystemImportBaselineTests(_Tmp):
         self.put_backend([("api-ms-win-crt-locale-l1-1-0.dll", ["_mlv_unbaselined_locale_symbol"])])
         self.refused_with("system-import-unbaselined", "api-ms-win-crt-locale-l1-1-0.dll!_mlv_unbaselined_locale_symbol")
 
+    def test_r8_crt_math_and_kernel32_msvc14_symbols_are_baselined(self) -> None:
+        math_syms = ["_dsign", "_fdclass", "_fdsign", "_ldsign", "lgamma", "lgammaf", "lgammal", "powf"]
+        k32_syms = ["InitializeConditionVariable", "SetEndOfFile", "SetFilePointerEx", "SleepConditionVariableCS"]
+        self.put_backend([("api-ms-win-crt-math-l1-1-0.dll", math_syms), ("KERNEL32.dll", k32_syms)])
+        self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["bundled"], [])
+        self.put_backend([("api-ms-win-crt-math-l1-1-0.dll", ["_mlv_unbaselined_math_symbol"])])
+        self.refused_with("system-import-unbaselined", "api-ms-win-crt-math-l1-1-0.dll!_mlv_unbaselined_math_symbol")
+        self.put_backend([("KERNEL32.dll", ["MlvUnbaselinedKernel32Symbol"])])
+        self.refused_with("system-import-unbaselined", "kernel32.dll!MlvUnbaselinedKernel32Symbol")
+
 
 @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell 7")
 class BuildScriptCudaRootGuardTests(unittest.TestCase):
