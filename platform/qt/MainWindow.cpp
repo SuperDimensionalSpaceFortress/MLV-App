@@ -1789,6 +1789,33 @@ static bool setPlaybackDisplayRequiredExecutionState( bool required )
 #endif
 }
 
+// WINDOWS-FULLSCREEN-HDR-BORDER-1: on Windows 11 with setHasBorderInFullScreen(true), Qt's
+// QWindowsWindow::frameMargins() reports negative margins (e.g. -7,1,-7,-7), shrinking
+// QWidget::frameGeometry() smaller than client size(). Read the actual Win32 outer HWND rect
+// via GetWindowRect instead, converted to logical pixels at the target screen's DPR.
+static QSize outerWindowFrameLogicalSize( const QWidget *windowWidget, double dpr )
+{
+    if( !windowWidget ) return QSize();
+#ifdef Q_OS_WIN
+    if( const QWindow *handle = windowWidget->windowHandle() )
+    {
+        if( handle->handle() )
+        {
+            RECT wr{};
+            if( GetWindowRect( reinterpret_cast<HWND>( handle->winId() ), &wr ) )
+            {
+                const double safeDpr = dpr > 0.0 ? dpr : 1.0;
+                return QSize( qRound( ( wr.right - wr.left ) / safeDpr ),
+                              qRound( ( wr.bottom - wr.top ) / safeDpr ) );
+            }
+        }
+    }
+#else
+    Q_UNUSED( dpr );
+#endif
+    return windowWidget->frameGeometry().size();
+}
+
 /* PLAYBACK-VISUAL-INSPECTION-1: captures the WHOLE top-level window the way the owner sees it --
  * PrintWindow( hwnd, dc, PW_RENDERFULLCONTENT ), which asks the compositor for the window's own
  * content (GL child windows included), so overlapping windows never leak in and nothing is read
@@ -1896,33 +1923,6 @@ static QImage captureTopLevelWindowByPrintWindow( QWidget *topLevel,
     if( reasonOut ) *reasonOut = QStringLiteral( "print_window_unavailable_on_this_platform" );
     return QImage();
 #endif
-}
-
-// WINDOWS-FULLSCREEN-HDR-BORDER-1: on Windows 11 with setHasBorderInFullScreen(true), Qt's
-// QWindowsWindow::frameMargins() reports negative margins (e.g. -7,1,-7,-7), shrinking
-// QWidget::frameGeometry() smaller than client size(). Read the actual Win32 outer HWND rect
-// via GetWindowRect instead, converted to logical pixels at the target screen's DPR.
-static QSize outerWindowFrameLogicalSize( const QWidget *windowWidget, double dpr )
-{
-    if( !windowWidget ) return QSize();
-#ifdef Q_OS_WIN
-    if( const QWindow *handle = windowWidget->windowHandle() )
-    {
-        if( handle->handle() )
-        {
-            RECT wr{};
-            if( GetWindowRect( reinterpret_cast<HWND>( handle->winId() ), &wr ) )
-            {
-                const double safeDpr = dpr > 0.0 ? dpr : 1.0;
-                return QSize( qRound( ( wr.right - wr.left ) / safeDpr ),
-                              qRound( ( wr.bottom - wr.top ) / safeDpr ) );
-            }
-        }
-    }
-#else
-    Q_UNUSED( dpr );
-#endif
-    return windowWidget->frameGeometry().size();
 }
 
 /* PLAYBACK-CPU-VISUAL-CAPTURE-TIMING-1: binds a --visual-capture-dir capture's label to its pixels. A CPU frame is
