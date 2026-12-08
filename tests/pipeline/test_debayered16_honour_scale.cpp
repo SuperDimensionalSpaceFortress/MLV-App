@@ -26,7 +26,6 @@
 #include "../../platform/qt/GpuPreviewProcessing.h"
 #include "../../platform/qt/PlaybackPrepCpuRoute.h"
 #include "../../src/mlv/llrawproc/llrawproc.h"
-#include "../../src/processing/playback_downsample.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2151,161 +2150,83 @@ TEST(Debayered16ReconReuse, HonourScaleAmazeDimAndParityRefusalsAndFailureLeaves
     }
 }
 
-// CPU-PLAYBACK-DOUBLE-RECON-AND-AMAZE-SCALE-1 r2 (Codex K6 P2):
-// Nonzero ca_red / ca_blue pixel offsets are divided by reconScale on reduced AMaZE so
-// reduced preview matches full-resolution AMaZE+CA instead of overcorrecting by 2x/4x.
-TEST(Debayered16ReconReuse, HonourScaleAmazeReducedChromaticAberrationScalesOffsets)
+// CPU-PLAYBACK-DOUBLE-RECON-AND-AMAZE-SCALE-1 r3 (Codex K6 P2):
+// When manual chromatic aberration is active (|ca_red| >= 0.1 || |ca_blue| >= 0.1),
+// reduced AMaZE refuses cleanly with output untouched so playback falls back to full-res
+// AMaZE + full-res CA; sub-threshold CA (|ca_red| < 0.1 && |ca_blue| < 0.1) still takes
+// the fast reduced AMaZE route.
+TEST(Debayered16ReconReuse, HonourScaleAmazeRefusesActiveChromaticAberrationAndLeavesOutputUntouched)
 {
     EnvGuard guard;
+    MlvPipelineFixture reference;
+    ASSERT_TRUE(openLargeHq(reference));
+    setMlvAlwaysUseAmaze(reference.video());
+    reference.video()->ca_red = 1.5f;
+    reference.video()->ca_blue = -1.5f;
+    const std::vector<uint16_t> fullCaFrame1 = reference.renderDebayeredFrame16(1);
+    ASSERT_FALSE(fullCaFrame1.empty());
+
     MlvPipelineFixture fixture;
     ASSERT_TRUE(openLargeHq(fixture));
     setMlvAlwaysUseAmaze(fixture.video());
-    fixture.video()->ca_red = 1.0f;
-    fixture.video()->ca_blue = -1.0f;
-    const GpuPreviewProcessingConfig config = receiptConfig(fixture);
-    ASSERT_TRUE(config.enabled);
+    WorkerState worker;
+    const int hq = llrpHQDualIso(fixture.video()) ? 1 : 0;
 
-    // 1. Real footage look gate with CA enabled at x2 and x4.
-    WorkerState controlWorker;
-    WorkerState headWorker;
-    std::vector<uint16_t> control16;
-    ASSERT_TRUE(controlDebayered16(fixture, 1, controlWorker, &control16));
     for (const int scale : { 2, 4 })
     {
-        std::vector<uint8_t> control8;
-        int cw = 0, ch = 0;
-        ASSERT_TRUE(controlPrep(fixture, control16, scale, config, &control8, &cw, &ch));
-        std::vector<uint8_t> head8;
-        int hw = 0, hh = 0;
         mlvDualIsoPreviewScaleRecon_t plan;
-        ASSERT_TRUE(headArm(fixture, 1, scale, headWorker, config, &head8, &hw, &hh, &plan));
-        ASSERT_EQ(cw, hw);
-        ASSERT_EQ(ch, hh);
-        const LookMetric m = compareLook(head8, control8, hw, plan.reducedHeight);
-        std::printf("[amaze-reduced-ca] real clip x%d: ratio R=%.4f G=%.4f B=%.4f R/G %.4f vs %.4f B/G %.4f vs %.4f MAE=%.3f PSNR=%.2f dB within_gate=%d\n",
-                    scale, m.ratio[0], m.ratio[1], m.ratio[2], m.rgHead, m.rgControl, m.bgHead, m.bgControl,
-                    m.mae, m.psnr, withinGate(m) ? 1 : 0);
-        ASSERT_TRUE(withinGate(m));
-    }
+        std::vector<uint16_t> reduced;
+        ASSERT_TRUE(reducedRecon(fixture, 1, scale, worker, &plan, &reduced));
+        const int outW = fixture.width() / scale;
+        const int outH = fixture.height() / scale;
+        const size_t outWords = static_cast<size_t>(outW) * static_cast<size_t>(outH) * 3u;
+        const uint16_t sentinel = 0xBEEFu;
+        std::vector<uint16_t> out(outWords + 64u, sentinel);
+        int w = -1, h = -1;
+        const auto untouched = [&]() {
+            return std::all_of(out.begin(), out.end(), [&](uint16_t v) { return v == sentinel; }) && w == -1 && h == -1;
+        };
 
-    // 2. Smooth border-ramp sensitivity test (zero Nyquist aliasing): on a horizontal ramp
-    // near the outer left/right edges, CA_correct shifts R and B horizontally by 2*hfrac*ca_red
-    // and 2*hfrac*ca_blue pixels of the input grid. Dividing ca_red/ca_blue by reconScale
-    // matches full-res+box-reduce cleanly, whereas unscaled CA over-shifts by 2x/4x.
-    fixture.video()->ca_red = 3.0f;
-    fixture.video()->ca_blue = -3.0f;
-    const int fw = fixture.width();
-    const int fh = fixture.height();
-    const int rampLeft = 96;
-    const int rampRight = fw - 96;
-    const int rampHalf = 48;
-    const size_t fullN = static_cast<size_t>(fw) * static_cast<size_t>(fh);
-    std::vector<uint16_t> synthFull(fullN);
-    auto rampVal = [&](int x) -> uint16_t {
-        if (x < fw / 2)
+        struct CaCase { float r; float b; };
+        const CaCase activeCases[] = {
+            { 0.1f, 0.0f },
+            { -0.1f, 0.0f },
+            { 0.0f, 0.1f },
+            { 0.0f, -0.1f },
+            { 1.5f, -1.5f },
+        };
+        for (const CaCase & c : activeCases)
         {
-            const double t = std::max(0.0, std::min(1.0, static_cast<double>(x - (rampLeft - rampHalf)) / (2.0 * rampHalf)));
-            return static_cast<uint16_t>(8000.0 + 36000.0 * t);
-        }
-        const double t = std::max(0.0, std::min(1.0, static_cast<double>((rampRight + rampHalf) - x) / (2.0 * rampHalf)));
-        return static_cast<uint16_t>(8000.0 + 36000.0 * t);
-    };
-    for (int y = 0; y < fh; ++y)
-    {
-        for (int x = 0; x < fw; ++x)
-        {
-            synthFull[static_cast<size_t>(y) * static_cast<size_t>(fw) + static_cast<size_t>(x)] = rampVal(x);
-        }
-    }
-    std::vector<float> fullScratch(fullN);
-    std::memcpy(fullScratch.data(), synthFull.data(), fullN * sizeof(uint16_t));
-    std::vector<uint16_t> fullRgb16(fullN * 3u, 0u);
-    ASSERT_EQ(1, get_mlv_raw_frame_debayered_from_processed_raw_u16_dims(
-                     fixture.video(), 1, fw, fh, fullScratch.data(), fullRgb16.data(),
-                     1, 0, kCpuCores, 1, 1, "full_res_ca_ref"));
-
-    for (const int scale : { 2, 4 })
-    {
-        const int outW = fw / scale;
-        const int outH = fh / scale;
-        // Box-reduce full-res AMaZE+CA reference to (outW x outH).
-        std::vector<uint16_t> refBox(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 3u, 0u);
-        for (int y = 0; y < outH; ++y)
-        {
-            for (int x = 0; x < outW; ++x)
-            {
-                uint64_t sum[3] = { 0, 0, 0 };
-                for (int dy = 0; dy < scale; ++dy)
-                    for (int dx = 0; dx < scale; ++dx)
-                    {
-                        const size_t src = (static_cast<size_t>(y * scale + dy) * static_cast<size_t>(fw)
-                                            + static_cast<size_t>(x * scale + dx)) * 3u;
-                        for (int c = 0; c < 3; ++c) sum[c] += fullRgb16[src + c];
-                    }
-                const uint64_t den = static_cast<uint64_t>(scale) * static_cast<uint64_t>(scale);
-                const size_t dst = (static_cast<size_t>(y) * static_cast<size_t>(outW) + static_cast<size_t>(x)) * 3u;
-                for (int c = 0; c < 3; ++c) refBox[dst + c] = static_cast<uint16_t>((sum[c] + den / 2u) / den);
-            }
+            fixture.video()->ca_red = c.r;
+            fixture.video()->ca_blue = c.b;
+            ASSERT_EQ(0, getMlvRawFrameDebayeredFromReducedReconnedRaw16(
+                             fixture.video(), 1, reduced.data(), plan.reducedWidth, plan.reducedHeight, scale,
+                             out.data(), hq, &w, &h));
+            ASSERT_TRUE(untouched());
         }
 
-        // Phase-tent shrink synthetic Bayer and debayer with scaled CA (production) vs unscaled CA.
-        const int srcH = (fh / (4 * scale)) * (4 * scale);
-        const int rw = outW;
-        const int rh = srcH / scale;
-        std::vector<uint16_t> reduced(static_cast<size_t>(rw) * static_cast<size_t>(rh), 0u);
-        int pw = 0, ph = 0;
-        ASSERT_EQ(0, pl_downsample_bayer_to_bayer_phase_tent(synthFull.data(), fw, srcH, reduced.data(), scale, &pw,
-                                                             &ph, kCpuCores));
-        ASSERT_EQ(rw, pw);
-        ASSERT_EQ(rh, ph);
+        // End-to-end productionStep with active CA falls back to full-res AMaZE + CA byte-exact.
+        fixture.video()->ca_red = 1.5f;
+        fixture.video()->ca_blue = -1.5f;
+        ProductionSlot slot;
+        const ProductionResult pr = productionStep(fixture, 1, scale, worker, slot, nullptr);
+        ASSERT_TRUE(pr.outcome == Debayered16ReconRefusal::DebayerDeclined);
+        ASSERT_EQ(1, pr.dims.reducedScale);
+        ASSERT_EQ(fixture.width(), pr.dims.width);
+        ASSERT_EQ(fixture.height(), pr.dims.height);
+        const std::vector<uint16_t> gotFull = presentedWords(slot, pr.dims);
+        ASSERT_EQ(fullCaFrame1.size(), gotFull.size());
+        ASSERT_EQ(0, std::memcmp(fullCaFrame1.data(), gotFull.data(), fullCaFrame1.size() * sizeof(uint16_t)));
 
-        std::vector<uint16_t> scaledRgb16(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 3u, 0u);
-        int sw = 0, sh = 0;
-        ASSERT_EQ(1, getMlvRawFrameDebayeredFromReducedReconnedRaw16(fixture.video(), 1, reduced.data(), rw, rh, scale,
-                                                                     scaledRgb16.data(), 1, &sw, &sh));
-        ASSERT_EQ(outW, sw);
-        ASSERT_EQ(outH, sh);
-
-        std::vector<float> unscaledScratch(static_cast<size_t>(rw) * static_cast<size_t>(rh));
-        std::memcpy(unscaledScratch.data(), reduced.data(),
-                    static_cast<size_t>(rw) * static_cast<size_t>(rh) * sizeof(uint16_t));
-        std::vector<uint16_t> unscaledRgb16(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 3u, 0u);
-        ASSERT_EQ(1, get_mlv_raw_frame_debayered_from_processed_raw_u16_dims(
-                         fixture.video(), 1, rw, rh, unscaledScratch.data(), unscaledRgb16.data(),
-                         1, 0, kCpuCores, 1, 0, "unscaled_ca_control"));
-
-        // Compare chromatic shift (R - G and B - G) across the two outer ramp bands.
-        const int rL = rampLeft / scale;
-        const int rR = rampRight / scale;
-        const int half = std::max(2, (rampHalf - 8) / scale);
-        double scaledErr = 0.0, unscaledErr = 0.0;
-        size_t samples = 0;
-        for (int y = 16; y < rh - 16; ++y)
-        {
-            for (int center : { rL, rR })
-            {
-                for (int x = center - half; x <= center + half; ++x)
-                {
-                    const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(outW) + static_cast<size_t>(x)) * 3u;
-                    const double refG = static_cast<double>(refBox[idx + 1]);
-                    const double scG = static_cast<double>(scaledRgb16[idx + 1]);
-                    const double unG = static_cast<double>(unscaledRgb16[idx + 1]);
-                    for (int c : { 0, 2 })
-                    {
-                        const double refDiff = static_cast<double>(refBox[idx + c]) - refG;
-                        const double scDiff = static_cast<double>(scaledRgb16[idx + c]) - scG;
-                        const double unDiff = static_cast<double>(unscaledRgb16[idx + c]) - unG;
-                        scaledErr += std::fabs(scDiff - refDiff);
-                        unscaledErr += std::fabs(unDiff - refDiff);
-                        ++samples;
-                    }
-                }
-            }
-        }
-        const double scaledMae = scaledErr / static_cast<double>(samples);
-        const double unscaledMae = unscaledErr / static_cast<double>(samples);
-        std::printf("[amaze-reduced-ca] border ramp x%d: scaled CA (R/B-G) MAE=%.1f vs unscaled CA (R/B-G) MAE=%.1f\n",
-                    scale, scaledMae, unscaledMae);
-        ASSERT_TRUE(scaledMae * 2.0 < unscaledMae);
+        // Sub-threshold CA takes the fast reduced AMaZE path cleanly.
+        fixture.video()->ca_red = 0.05f;
+        fixture.video()->ca_blue = -0.05f;
+        ASSERT_EQ(1, getMlvRawFrameDebayeredFromReducedReconnedRaw16(
+                         fixture.video(), 1, reduced.data(), plan.reducedWidth, plan.reducedHeight, scale,
+                         out.data(), hq, &w, &h));
+        ASSERT_EQ(outW, w);
+        ASSERT_EQ(outH, h);
+        fixture.video()->ca_red = 0.0f;
+        fixture.video()->ca_blue = 0.0f;
     }
 }

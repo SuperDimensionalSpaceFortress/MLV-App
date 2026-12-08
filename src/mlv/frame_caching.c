@@ -1242,7 +1242,6 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims( mlvObject_t * video
                                                              int debayer_type,
                                                              int bit_shift,
                                                              int debayer_threads,
-                                                             int ca_scale_divisor,
                                                              int zero_output_on_error,
                                                              const char * capture_path_label )
 {
@@ -1332,9 +1331,8 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims( mlvObject_t * video
                           0, 0, width, height,
                           0, video->ca_red, video->ca_blue);*/ /*auto, red, blue*/
 
-            const double ca_divisor = (ca_scale_divisor > 1) ? (double)ca_scale_divisor : 1.0;
             lrtpCaCorrect( imagefloat2d, 0, 0, width, height,
-                           0, 0, video->ca_red / ca_divisor, video->ca_blue / ca_divisor, 0 );
+                           0, 0, video->ca_red, video->ca_blue, 0 );
             free(imagefloat2d);
             g_mlv_last_debayer_ca_ms = (mlv_debayer_timing_now_seconds() - ca_start) * 1000.0;
         }
@@ -1432,7 +1430,6 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16( mlvObject_t * video,
         debayer_type,
         bit_shift,
         debayer_threads,
-        1,
         1,
         capture_path_label);
 }

@@ -7696,8 +7696,8 @@ int getMlvRawFrameDebayeredFromReducedReconnedRaw16(mlvObject_t * video,
         return 0;
     }
     /* The reduced recon supports bilinear (0) and AMaZE (1, requiring even
-     * dimensions >= 36x36 for SSE2 AMaZE and CA_correct safety); any other
-     * debayer stays at full resolution. */
+     * dimensions >= 36x36 for SSE2 AMaZE safety and manual CA off so full-res
+     * CA stays authoritative); any other debayer stays at full resolution. */
     const int debayer_type = doesMlvAlwaysUseAmaze(video);
     if (debayer_type != 0 && debayer_type != 1) return 0;
     float * amaze_scratch = NULL;
@@ -7705,7 +7705,9 @@ int getMlvRawFrameDebayeredFromReducedReconnedRaw16(mlvObject_t * video,
     if (debayer_type == 1)
     {
         if (reducedWidth < 36 || reducedHeight < 36
-            || (reducedWidth & 1) != 0 || (reducedHeight & 1) != 0)
+            || (reducedWidth & 1) != 0 || (reducedHeight & 1) != 0
+            || video->ca_red <= -0.1 || video->ca_red >= 0.1
+            || video->ca_blue <= -0.1 || video->ca_blue >= 0.1)
         {
             return 0;
         }
@@ -7742,7 +7744,6 @@ int getMlvRawFrameDebayeredFromReducedReconnedRaw16(mlvObject_t * video,
                 debayer_type,
                 bit_shift,
                 getMlvCpuCores(video),
-                reconScale,
                 0,
                 "get_mlv_raw_frame_debayered_from_reduced_reconned_raw16"))
         {
