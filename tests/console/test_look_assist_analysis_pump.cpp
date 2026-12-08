@@ -5,6 +5,9 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/LookAssistAnalysisPump.h"
+#include "../../platform/qt/ReceiptParityPaths.h"
+
+#include <QTemporaryDir>
 
 #include <QCoreApplication>
 #include <QDir>
@@ -15,9 +18,14 @@
 #include <QThread>
 #include <QTimer>
 
+#include <QByteArray>
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -589,8 +597,383 @@ TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTh
     const QString source = mainWindowSource();
     // The async result. Its one other mention is in a comment.
     ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
-    // The async result, and playbackPrepResultReady -> onPlaybackPrepResultReady, which holds itself.
-    ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
+    // The async result, playbackPrepResultReady -> onPlaybackPrepResultReady, which holds itself, and
+    // BatchManager::persistFailed -> the batch queue warning, which runs through runOrHold (held).
+    ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
+    const QString batch = source.mid( source.indexOf( QStringLiteral( "&BatchManager::persistFailed" ) ), 900 );
+    ASSERT_TRUE( batch.contains( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) );
+    ASSERT_TRUE( batch.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) < batch.indexOf( QStringLiteral( "QMessageBox::warning" ) ) );
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary f8b017a7 A2): MLVApp --receipt-parity with a missing or unreadable --input must end
+// with exit 3, but the GUI clip open shows a modal error that nobody dismisses in an automation run. The clip is opened
+// headlessly first, and a failure returns 3 before importNewMlv (and its dialogs) is reached.
+TEST(ReceiptParityWiring, AClipThatCannotBeOpenedEndsWithExit3BeforeAnyDialog)
+{
+    const QString body = functionBody( mainWindowSource(), QStringLiteral( "int MainWindow::runReceiptParity(" ) );
+    ASSERT_TRUE( !body.isEmpty() );
+    const int probe = body.indexOf( QStringLiteral( "initMlvObjectWithClip(" ) );
+    const int import = body.indexOf( QStringLiteral( "importNewMlv( clipPath );" ) );
+    ASSERT_TRUE( probe >= 0 && import >= 0 );
+    ASSERT_TRUE( probe < import );
+    /* r15: the earlier-report removal (A9) has its own return 3 before the probe, so the probe's is looked for after it. */
+    const int probeExit = body.indexOf( QStringLiteral( "return 3;" ), probe );
+    ASSERT_TRUE( probeExit > probe && probeExit < import );
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary f8b017a7 A3): where Windows has the kill-on-close job object, Linux and macOS
+// have no handle that dies with the window. The pool tells the child its parent's pid, and the batch child exits by itself
+// once its parent is gone (the first thing runBatch does), so a reopened queue never meets a live worker. Linux also checks
+// that PR_SET_PDEATHSIG took effect.
+TEST(BatchWorkerPoolWiring, AUnixChildExitsWhenItsWindowIsGone)
+{
+    auto read = []( const char *relative ) {
+        const QString path = repo_file_path( QString::fromLatin1( relative ) );
+        QFile file( path );
+        if( path.isEmpty() || !file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+        return QTextStream( &file ).readAll();
+    };
+    const QString pool = read( "platform/qt/BatchWorkerPool.cpp" );
+    ASSERT_TRUE( pool.contains( QStringLiteral( "QStringLiteral(\"MLVAPP_BATCH_PARENT_PID\")" ) ) );
+    ASSERT_TRUE( pool.contains( QStringLiteral( "::prctl( PR_SET_PDEATHSIG, SIGKILL ) != 0" ) ) );
+    const QString main = read( "platform/qt/main.cpp" );
+    const QString batch = functionBody( main, QStringLiteral( "static int runBatch(QCoreApplication &app)" ) );
+    ASSERT_TRUE( !batch.isEmpty() );
+    const int watch = batch.indexOf( QStringLiteral( "exitWithBatchParent();" ) );
+    ASSERT_TRUE( watch >= 0 );
+    ASSERT_TRUE( watch < batch.indexOf( QStringLiteral( "parser.process(batchArgs);" ) ) );
+    ASSERT_TRUE( main.contains( QStringLiteral( "\"MLVAPP_BATCH_PARENT_PID\"" ) ) );
+    ASSERT_TRUE( main.contains( QStringLiteral( "::getppid()" ) ) );
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A1): nobody answers a dialog in --receipt-parity. Every dialog on its path
+// (open the clip, apply the receipt) is asked through reportUnattended first, and a receipt problem ends the run with exit 5.
+TEST(ReceiptParityWiring, NoDialogOpensOnTheUnattendedReceiptPath)
+{
+    const QString source = mainWindowSource();
+    const char *sites[] = { "bool MainWindow::importNewMlv(QString fileName)", "int MainWindow::openMlvForPreview(QString fileName)",
+                            "int MainWindow::openMlv( QString fileName )", "void MainWindow::deleteFileFromSession( void )",
+                            "void MainWindow::on_lineEditDarkFrameFile_textChanged(", "void MainWindow::on_lineEditLutName_textChanged(",
+                            "void MainWindow::focusPixelCheckAndInstallation()" };
+    for( const char *site : sites )
+    {
+        const QString body = functionBody( source, QString::fromLatin1( site ) );
+        ASSERT_TRUE( !body.isEmpty() );
+        const int dialogs = static_cast<int>( body.count( QStringLiteral( "QMessageBox::critical(" ) ) + body.count( QStringLiteral( "QMessageBox::warning(" ) )
+                                            + body.count( QStringLiteral( "QMessageBox::information(" ) ) );
+        const bool firstLine = body.indexOf( QStringLiteral( "reportUnattended(" ) ) >= 0
+            && ( body.indexOf( QStringLiteral( "QMessageBox msg;" ) ) < 0
+              || body.indexOf( QStringLiteral( "reportUnattended(" ) ) < body.indexOf( QStringLiteral( "QMessageBox msg;" ) ) );
+        ASSERT_TRUE( firstLine );
+        if( body.contains( QStringLiteral( "QMessageBox msg;" ) ) ) continue; // the early return covers the whole dialog
+        ASSERT_EQ( dialogs, static_cast<int>( body.count( QStringLiteral( "if( !reportUnattended(" ) ) ) );
+    }
+    const QString parity = functionBody( source, QStringLiteral( "int MainWindow::runReceiptParity(" ) );
+    const int scope = parity.indexOf( QStringLiteral( "UnattendedScope " ) );
+    ASSERT_TRUE( scope >= 0 && scope < parity.indexOf( QStringLiteral( "importNewMlv( clipPath );" ) ) );
+    const int refused = parity.indexOf( QStringLiteral( "return 5;" ), parity.indexOf( QStringLiteral( "setSliders( ACTIVE_RECEIPT, false );" ) ) );
+    ASSERT_TRUE( refused > 0 );
+    ASSERT_TRUE( refused < parity.indexOf( QStringLiteral( "getMlvProcessedFrame16(" ) ) );
+    for( const char *caller : { "int MainWindow::runHeadlessPlaybackProfile(", "int MainWindow::runGuiPlaybackSmoke(" } )
+    {
+        const QString body = functionBody( source, QString::fromLatin1( caller ) );
+        const int at = body.indexOf( QStringLiteral( "UnattendedScope " ) );
+        ASSERT_TRUE( at >= 0 && at < body.indexOf( QStringLiteral( "setSliders( ACTIVE_RECEIPT, false );" ) ) );
+    }
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A2): the parent watch polls, so an old worker can write for a moment after
+// its window died. Every worker holds a shared lock named by its window, and takes every other window's lock exclusively
+// before it exports anything; the encoder inherits the lock, so a surviving encoder counts as a surviving worker.
+TEST(BatchWorkerPoolWiring, AUnixWorkerWaitsForAnEarlierWindowsWorkers)
+{
+    auto read = []( const char *relative ) {
+        const QString path = repo_file_path( QString::fromLatin1( relative ) );
+        QFile file( path );
+        if( path.isEmpty() || !file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+        return QTextStream( &file ).readAll();
+    };
+    const QString pool = read( "platform/qt/BatchWorkerPool.cpp" );
+    ASSERT_TRUE( pool.contains( QStringLiteral( "QStringLiteral(\"MLVAPP_BATCH_WORKER_LOCK\")" ) ) );
+    ASSERT_TRUE( pool.contains( QStringLiteral( "::kill( -child.pid, SIGKILL )" ) ) );
+    const QString main = read( "platform/qt/main.cpp" );
+    const QString watch = functionBody( main, QStringLiteral( "static void exitWithBatchParent()" ) );
+    ASSERT_TRUE( watch.contains( QStringLiteral( "takeBatchWorkerLock(" ) ) );
+    ASSERT_TRUE( watch.contains( QStringLiteral( "::setpgid( 0, 0 )" ) ) );
+    const QString lock = functionBody( main, QStringLiteral( "static bool takeBatchWorkerLock(" ) );
+    const int shared = lock.indexOf( QStringLiteral( "LOCK_SH" ) );
+    const int parentCheck = lock.indexOf( QStringLiteral( "::getppid()" ) );
+    const int exclusive = lock.indexOf( QStringLiteral( "LOCK_EX | LOCK_NB" ) );
+    ASSERT_TRUE( shared >= 0 && parentCheck > shared && exclusive > parentCheck );
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r15 (adversary c169d8ed A1): Qt 5 is a documented kit (docs/02-developer-guide.md, Qt baseline;
+// the release workflows build Qt 5). QProcess::setChildProcessModifier is Qt 6 only, so every use sits inside a Qt 6
+// branch and a Qt 5 Linux build sets PDEATHSIG through the Qt 5 hook (setupChildProcess). In Qt 5 QProcess::finished is
+// overloaded, so a bare &QProcess::finished does not compile there; the connect names the two-argument signal.
+TEST(BatchWorkerPoolWiring, AQt5BuildNamesNoQt6OnlyProcessApi)
+{
+    const QString path = repo_file_path( QStringLiteral( "platform/qt/BatchWorkerPool.cpp" ) );
+    QFile file( path );
+    ASSERT_TRUE( !path.isEmpty() && file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString pool = QTextStream( &file ).readAll();
+    const QString qt6Guard = QStringLiteral( "#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)" );
+    const QString modifier = QStringLiteral( "setChildProcessModifier(" );
+    int uses = 0;
+    for( int at = pool.indexOf( modifier ); at >= 0; at = pool.indexOf( modifier, at + 1 ) )
+    {
+        ++uses;
+        const int guard = pool.lastIndexOf( qt6Guard, at );
+        ASSERT_TRUE( guard >= 0 );
+        const QString between = pool.mid( guard, at - guard );
+        ASSERT_TRUE( !between.contains( QStringLiteral( "#endif" ) ) && !between.contains( QStringLiteral( "#else" ) )
+                     && !between.contains( QStringLiteral( "#elif" ) ) );
+    }
+    ASSERT_EQ( 1, uses );
+    ASSERT_TRUE( pool.contains( QStringLiteral( "void setupChildProcess() override" ) ) );
+    ASSERT_EQ( 2, static_cast<int>( pool.count( QStringLiteral( "::prctl( PR_SET_PDEATHSIG, SIGKILL ) != 0" ) ) ) );
+    ASSERT_TRUE( !pool.contains( QStringLiteral( "&QProcess::finished," ) ) );
+    ASSERT_TRUE( pool.contains( QStringLiteral( "QOverload<int, QProcess::ExitStatus>::of( &QProcess::finished )" ) ) );
+}
+
+namespace
+{
+
+std::string fileBytes( const QString &path )
+{
+    QFile f( path );
+    if( !f.open( QIODevice::ReadOnly ) ) return std::string( "<unreadable>" );
+    return f.readAll().toStdString();
+}
+
+void writeFileBytes( const QString &path, const QByteArray &bytes )
+{
+    QFile f( path );
+    if( f.open( QIODevice::WriteOnly ) ) f.write( bytes );
+}
+
+} // namespace
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r24 (fable B1 and sol 3 on ba4fda72; hub ruling 2026-12-07 item 1): --receipt-parity never
+// removes or replaces a file that is already at --output. outputPathTaken asks the file system whether anything is at the
+// path, so every spelling that reaches an existing file is taken, with no path-string comparison: the clip, the receipt,
+// a sidecar beside the clip, an earlier report, a directory, the same path through "." and "..", native separators and a
+// relative path; on Windows another case, a trailing dot or space (Win32 strips both) and the 8.3 short name; on Unix a
+// link, also one whose target is missing.
+TEST(ReceiptParityOutput, AnExistingOutputIsTakenUnderEveryAlias)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QDir d( dir.path() );
+    const QString clip = d.filePath( QStringLiteral( "clip.bin" ) );
+    const QString receipt = d.filePath( QStringLiteral( "look.marxml" ) );
+    const QString sidecar = d.filePath( QStringLiteral( "clip.MAPP" ) );
+    const QString report = d.filePath( QStringLiteral( "earlier-report.json" ) );
+    for( const QString &p : { clip, receipt, sidecar, report } ) writeFileBytes( p, QByteArray( "x" ) );
+    ASSERT_TRUE( d.mkpath( QStringLiteral( "folder" ) ) );
+    ASSERT_TRUE( d.mkpath( QStringLiteral( "sub" ) ) );
+    using receipt_parity::outputPathTaken;
+    for( const QString &p : { clip, receipt, sidecar, report, d.filePath( QStringLiteral( "folder" ) ) } )
+        ASSERT_TRUE( outputPathTaken( p ) );
+    ASSERT_TRUE( outputPathTaken( dir.path() + QStringLiteral( "/sub/../clip.bin" ) ) );
+    ASSERT_TRUE( outputPathTaken( dir.path() + QStringLiteral( "/./look.marxml" ) ) );
+    ASSERT_TRUE( outputPathTaken( QDir::toNativeSeparators( sidecar ) ) );
+    ASSERT_TRUE( outputPathTaken( QDir::current().relativeFilePath( report ) ) );
+#ifdef Q_OS_WIN
+    ASSERT_TRUE( outputPathTaken( clip.toUpper() ) );
+    ASSERT_TRUE( outputPathTaken( clip + QStringLiteral( "." ) ) );
+    ASSERT_TRUE( outputPathTaken( clip + QStringLiteral( " " ) ) );
+    ASSERT_TRUE( outputPathTaken( receipt + QStringLiteral( ". ." ) ) );
+    // an NTFS stream of the clip: creating it would write into the clip, so it is taken before it exists
+    ASSERT_TRUE( outputPathTaken( clip + QStringLiteral( ":report" ) ) );
+    ASSERT_TRUE( outputPathTaken( QDir::toNativeSeparators( clip ) + QStringLiteral( ":report:$DATA" ) ) );
+    ASSERT_TRUE( !receipt_parity::namesAStream( QStringLiteral( "C:report.json" ) ) );
+    ASSERT_TRUE( !receipt_parity::namesAStream( d.filePath( QStringLiteral( "report.json" ) ) ) );
+    {
+        const std::wstring longName = QDir::toNativeSeparators( report ).toStdWString();
+        wchar_t shortName[MAX_PATH] = { 0 };
+        const DWORD n = GetShortPathNameW( longName.c_str(), shortName, MAX_PATH );
+        ASSERT_TRUE( n > 0 && n < MAX_PATH );
+        ASSERT_TRUE( outputPathTaken( QString::fromWCharArray( shortName ) ) );
+    }
+#else
+    const QString link = d.filePath( QStringLiteral( "report-link.json" ) );
+    ASSERT_TRUE( QFile::link( clip, link ) );
+    ASSERT_TRUE( outputPathTaken( link ) );
+    const QString dangling = d.filePath( QStringLiteral( "dangling.json" ) );
+    ASSERT_TRUE( QFile::link( d.filePath( QStringLiteral( "missing-target.json" ) ), dangling ) );
+    ASSERT_TRUE( outputPathTaken( dangling ) );
+#endif
+    ASSERT_TRUE( !outputPathTaken( d.filePath( QStringLiteral( "report.json" ) ) ) );
+    ASSERT_TRUE( !outputPathTaken( QString() ) );
+}
+
+// r24 (property over generated names; the r22 high-byte oracle, kept for the new rule): every caller hands the C reader the
+// path's bytes (UTF-8 on Unix, toLatin1 elsewhere) and the reader's narrow fopen opens them, on Windows in the ANSI code
+// page, so it can open another name than the one the caller holds. For every byte 0x80..0xFF the test creates a file
+// through that fopen, reads back the name the file system gave it, and that name, as an output, must be taken and must
+// not be written over. A byte the C library cannot open is skipped and counted; at least one byte must be checked.
+TEST(ReceiptParityOutput, EveryNameTheReaderOpensIsTakenForEveryHighByte)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QDir d( dir.path() );
+    using receipt_parity::outputPathTaken;
+    using receipt_parity::writeNewReport;
+    int checked = 0;
+    int skipped = 0;
+    for( int b = 0x80; b <= 0xFF; ++b )
+    {
+        // U+0080..U+00FF: toLatin1 turns this character into the byte b
+        const QString input = d.filePath( QStringLiteral( "t" ) + QString( QChar( char16_t( b ) ) ) + QStringLiteral( "_xx" ) );
+#ifdef Q_OS_UNIX
+        const QByteArray inputBytes = input.toUtf8();
+#else
+        const QByteArray inputBytes = input.toLatin1();
+#endif
+        FILE *f = std::fopen( inputBytes.constData(), "wb" );
+        if( !f )
+        {
+            ++skipped;
+            continue;
+        }
+        std::fputs( "clip", f );
+        std::fclose( f );
+        const QStringList entries = d.entryList( QDir::Files | QDir::NoDotAndDotDot, QDir::Name );
+        ASSERT_EQ( 1, static_cast<int>( entries.size() ) );
+        const QString opened = d.filePath( entries.first() );
+        if( !outputPathTaken( opened ) )
+            std::fprintf( stderr, "[ReceiptParityOutput] byte 0x%02X: the reader's file is not taken\n", b );
+        ASSERT_TRUE( outputPathTaken( opened ) );
+        QString error;
+        ASSERT_TRUE( !writeNewReport( opened, QByteArray( "report" ), &error ) );
+        ASSERT_EQ( std::string( "clip" ), fileBytes( opened ) );
+        ASSERT_TRUE( QFile::remove( opened ) );
+        ++checked;
+    }
+    std::fprintf( stderr, "[ReceiptParityOutput] high bytes checked=%d skipped=%d\n", checked, skipped );
+    ASSERT_TRUE( checked > 0 );
+}
+
+// r24: the report is only ever created as a new file. A second report at the same path, the clip under its own name or a
+// Windows alias, a directory and (Unix) a link whose target is missing are all refused with an error, and whatever was
+// there is left byte for byte as it was.
+TEST(ReceiptParityOutput, TheReportIsCreatedOnlyAsANewFile)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QDir d( dir.path() );
+    const QString clip = d.filePath( QStringLiteral( "clip.bin" ) );
+    writeFileBytes( clip, QByteArray( "clip bytes" ) );
+    ASSERT_TRUE( d.mkpath( QStringLiteral( "folder" ) ) );
+    using receipt_parity::writeNewReport;
+    QString error;
+    const QString fresh = d.filePath( QStringLiteral( "report.json" ) );
+    ASSERT_TRUE( writeNewReport( fresh, QByteArray( "{\"pass\":true}\n" ), &error ) );
+    ASSERT_EQ( std::string( "{\"pass\":true}\n" ), fileBytes( fresh ) );
+
+    error.clear();
+    ASSERT_TRUE( !writeNewReport( fresh, QByteArray( "second" ), &error ) );
+    ASSERT_TRUE( !error.isEmpty() );
+    ASSERT_EQ( std::string( "{\"pass\":true}\n" ), fileBytes( fresh ) );
+
+    error.clear();
+    ASSERT_TRUE( !writeNewReport( clip, QByteArray( "report" ), &error ) );
+    ASSERT_TRUE( !error.isEmpty() );
+    ASSERT_EQ( std::string( "clip bytes" ), fileBytes( clip ) );
+#ifdef Q_OS_WIN
+    for( const QString &alias : { clip + QStringLiteral( "." ), clip + QStringLiteral( " " ), clip.toUpper(),
+                                  clip + QStringLiteral( ":report" ) } )
+    {
+        error.clear();
+        ASSERT_TRUE( !writeNewReport( alias, QByteArray( "report" ), &error ) );
+        ASSERT_TRUE( !error.isEmpty() );
+        ASSERT_EQ( std::string( "clip bytes" ), fileBytes( clip ) );
+    }
+#else
+    const QString target = d.filePath( QStringLiteral( "missing-target.json" ) );
+    const QString dangling = d.filePath( QStringLiteral( "dangling.json" ) );
+    ASSERT_TRUE( QFile::link( target, dangling ) );
+    ASSERT_TRUE( !writeNewReport( dangling, QByteArray( "report" ), &error ) );
+    ASSERT_TRUE( !QFileInfo::exists( target ) );
+#endif
+    error.clear();
+    ASSERT_TRUE( !writeNewReport( d.filePath( QStringLiteral( "folder" ) ), QByteArray( "report" ), &error ) );
+    ASSERT_TRUE( !error.isEmpty() );
+    ASSERT_TRUE( QFileInfo( d.filePath( QStringLiteral( "folder" ) ) ).isDir() );
+}
+
+// r24 (sol 1 on ba4fda72): a new report path is never refused for how it is spelled. Names shaped like a continuation part
+// of the input, or carrying a high byte, are valid new reports: none is taken, and each is written. The parity route has
+// no path-string identity left: neither caller names outputNamesAnInput and the header no longer derives part names.
+TEST(ReceiptParityOutput, ANewReportPathIsNeverRefusedForItsSpelling)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QDir d( dir.path() );
+    writeFileBytes( d.filePath( QStringLiteral( "take_xx" ) ), QByteArray( "x" ) );
+    writeFileBytes( d.filePath( QStringLiteral( "clip.bin" ) ), QByteArray( "x" ) );
+    using receipt_parity::outputPathTaken;
+    using receipt_parity::writeNewReport;
+    const QStringList fresh = {
+        d.filePath( QStringLiteral( "take_00" ) ),
+        d.filePath( QStringLiteral( "take_98" ) ),
+        d.filePath( QStringLiteral( "clip.b00" ) ),
+        d.filePath( QStringLiteral( "report_00" ) ),
+        d.filePath( QStringLiteral( "r" ) + QString( QChar( char16_t( 0xE9 ) ) ) + QStringLiteral( "port_01" ) ),
+    };
+    for( const QString &p : fresh )
+    {
+        ASSERT_TRUE( !outputPathTaken( p ) );
+        QString error;
+        ASSERT_TRUE( writeNewReport( p, QByteArray( "{}" ), &error ) );
+        ASSERT_EQ( std::string( "{}" ), fileBytes( p ) );
+    }
+
+    const QString body = functionBody( mainWindowSource(), QStringLiteral( "int MainWindow::runReceiptParity(" ) );
+    ASSERT_TRUE( !body.isEmpty() );
+    ASSERT_TRUE( !body.contains( QStringLiteral( "outputNamesAnInput" ) ) );
+    const QString mainPath = repo_file_path( QStringLiteral( "platform/qt/main.cpp" ) );
+    QFile mainFile( mainPath );
+    ASSERT_TRUE( !mainPath.isEmpty() && mainFile.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    ASSERT_TRUE( !QTextStream( &mainFile ).readAll().contains( QStringLiteral( "outputNamesAnInput" ) ) );
+    const QString headerPath = repo_file_path( QStringLiteral( "platform/qt/ReceiptParityPaths.h" ) );
+    QFile headerFile( headerPath );
+    ASSERT_TRUE( !headerPath.isEmpty() && headerFile.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString header = QTextStream( &headerFile ).readAll();
+    ASSERT_TRUE( !header.contains( QStringLiteral( "outputNamesAnInput" ) ) );
+    ASSERT_TRUE( !header.contains( QStringLiteral( "continuationPartNames" ) ) );
+}
+
+// r24 (hub ruling 2026-12-07 item 1): runReceiptParity refuses an existing --output with exit 2 as its first return, before
+// it reads the receipt, opens the clip or hides the window. It removes nothing and writes the report only through
+// writeNewReport. main.cpp's wrapper refuses it the same way before the window is built, and its help says so.
+TEST(ReceiptParityWiring, AnExistingOutputIsRefusedBeforeAnyReadOrWrite)
+{
+    const QString body = functionBody( mainWindowSource(), QStringLiteral( "int MainWindow::runReceiptParity(" ) );
+    ASSERT_TRUE( !body.isEmpty() );
+    const int taken = body.indexOf( QStringLiteral( "receipt_parity::outputPathTaken( reportPath )" ) );
+    ASSERT_TRUE( taken >= 0 );
+    const int refusal = body.indexOf( QStringLiteral( "return 2;" ), taken );
+    ASSERT_TRUE( refusal > taken );
+    ASSERT_EQ( refusal, body.indexOf( QStringLiteral( "return " ) ) );
+    for( const char *later : { "ReceiptLoader::loadFromFile(", "initMlvObjectWithClip(", "importNewMlv(", "hide();" } )
+        ASSERT_TRUE( body.indexOf( QLatin1String( later ) ) > refusal );
+    ASSERT_TRUE( !body.contains( QStringLiteral( "QFile::remove" ) ) );
+    ASSERT_TRUE( !body.contains( QStringLiteral( "QSaveFile" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "receipt_parity::writeNewReport( reportPath," ) ) );
+
+    const QString path = repo_file_path( QStringLiteral( "platform/qt/main.cpp" ) );
+    QFile file( path );
+    ASSERT_TRUE( !path.isEmpty() && file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString wrapper = functionBody( QTextStream( &file ).readAll(), QStringLiteral( "static int runReceiptParity(QApplication &app)" ) );
+    ASSERT_TRUE( !wrapper.isEmpty() );
+    const int window = wrapper.indexOf( QStringLiteral( "MainWindow window(" ) );
+    const int wrapperTaken = wrapper.indexOf( QStringLiteral( "receipt_parity::outputPathTaken(parser.value(outputOpt))" ) );
+    ASSERT_TRUE( wrapperTaken >= 0 && window > wrapperTaken );
+    const int wrapperRefusal = wrapper.indexOf( QStringLiteral( "return 2;" ), wrapperTaken );
+    ASSERT_TRUE( wrapperRefusal > wrapperTaken && wrapperRefusal < window );
+    ASSERT_TRUE( wrapper.contains( QStringLiteral( "an existing file is refused" ) ) );
 }
 
 // Adversary A1 on c9759a07: QEvent::clone is Qt 6, and Qt 5 is still a documented kit (macOS-Intel.yml installs it). No code

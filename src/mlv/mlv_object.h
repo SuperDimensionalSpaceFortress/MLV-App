@@ -16,6 +16,15 @@
 #define MLV_FRAME_NOT_CACHED 0
 #define MLV_FRAME_IS_CACHED 1
 #define MLV_FRAME_BEING_CACHED 2
+/* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: the frame's source data failed to decode (frame-health registry says BAD).
+ * Terminal for the debayer cache: no worker picks it again and no reset turns it back into NOT_CACHED. */
+#define MLV_FRAME_BAD 3
+
+/* Frame-health registry states (mlvObject_t.frame_health) */
+#define MLV_FRAME_HEALTH_UNKNOWN 0
+#define MLV_FRAME_HEALTH_BAD 1
+#define MLV_FRAME_HEALTH_PROBING 2   /* r1 pass-2 A6: one reader is making the frame's first decode */
+#define MLV_FRAME_HEALTH_GOOD 3      /* decoded at least once */
 #define MLV_PROCESSED_8BIT_CACHE_SLOTS 8 /* original known-good. A 2026-06-10 bump to 16 appeared to collapse prefetch hits, but that A/B was THERMALLY CONFOUNDED - a cache-8 control run on the same heat-soaked machine degraded identically (99%->56% hit). Cache size NOT proven to matter; re-test only from a cooled machine before changing. */
 #define MLV_PROCESSED_16BIT_CACHE_SLOTS 2
 #define MLV_RAW_UINT16_PREFETCH_SLOTS 4
@@ -57,7 +66,9 @@ typedef struct
 } frame_index_t;
 
 /* MLV App map file header (.MAPP) */
-#define MAPP_VERSION 3
+/* 4: PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 resilient walk (placeholder entries with frame_size 0); a v3 MAPP of a
+ * damaged clip may hold a truncated index, so it is ignored and the clip is walked again. */
+#define MAPP_VERSION 4
 typedef struct {
     uint8_t     fileMagic[4];  /* MAPP */
     uint64_t    mapp_size;     /* total MAPP file size */
@@ -194,6 +205,15 @@ typedef struct {
     uint32_t cache_generation;
 
     uint8_t * cached_frames; /* Basically an array with as many elements as frames, cache states are defined above */
+
+    /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: per-frame health (MLV_FRAME_HEALTH_*), allocated after every index
+     * build and freed with the object. Entries are written with atomic ops; frame_health_bad_count is atomic. */
+    uint8_t * frame_health;
+    uint64_t frame_health_frames;
+    int64_t frame_health_bad_count;
+    /* Open-time index damage (resilient walk): damaged regions resynced over, placeholder entries inserted. */
+    uint32_t index_damage_regions;
+    uint32_t index_placeholder_frames;
     uint16_t ** rgb_raw_frames; /* Pointers to 16bit cached RGB frames */
 
     /* A single cached frame, speeds up when asking for the same (non-cached) frame over and over again */

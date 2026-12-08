@@ -15,6 +15,7 @@
 #include "PlaybackSwapInterval.h"
 #include "AutomationSettings.h"
 #include "HubHostPlaybackGuard.h"
+#include "ReceiptParityPaths.h"
 #include "../../src/batch/BatchContext.h"
 #include "../../src/batch/BatchRunner.h"
 #include "../../src/batch/BatchLogger.h"
@@ -69,6 +70,15 @@ static bool hasPlaybackProfileFlag(int argc, char *argv[])
         if (std::strcmp(argv[i], "--profile-playback") == 0) return true;
     }
     return false;
+}
+
+/* BATCH-RECEIPT-ENGINE-UNIFY-1: --receipt-parity renders one frame through the real GUI receipt path
+ * (MainWindow::setSliders) and through the headless engine (ReceiptApplier + ReceiptGradeApplier) and compares
+ * the pixels. It constructs a MainWindow, so it is an automation run and the hub-VM guard refuses it there.
+ * r10 (adversary 3f4120a7 A2): not in a --batch or --trim-mlv start, where the word is data (receiptParityRequested). */
+static bool hasReceiptParityFlag(int argc, char *argv[])
+{
+    return hub_host_playback_guard::receiptParityRequested(argc, argv);
 }
 
 static bool hasGuiPlaybackSmokeFlag(int argc, char *argv[])
@@ -387,8 +397,88 @@ static int parsePositiveBatchInteger(const QString & value, bool * ok)
     return parsed ? result : 0;
 }
 
+#ifdef Q_OS_UNIX
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <unistd.h>
+#include <cerrno>
+#include <chrono>
+#include <thread>
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A2): the parent watch below polls, so a worker can write for a moment
+ * after its window died. Every worker holds a shared lock on its own window's lock file, then takes the lock file of every
+ * other window exclusively, which waits until that window's workers are gone. The own lock has no O_CLOEXEC: an encoder
+ * inherits it, so an encoder that outlives its worker counts as that worker. Order matters: the parent is checked after
+ * the shared lock is held, so a worker whose window died before it locked never goes on. False = not safe to export. */
+static bool takeBatchWorkerLock( const QByteArray &path, qint64 parent )
+{
+    const int own = ::open( path.constData(), O_CREAT | O_RDWR, 0600 );
+    if( own < 0 ) return false;
+    while( ::flock( own, LOCK_SH ) != 0 ) if( errno != EINTR ) return false;
+    if( static_cast<qint64>( ::getppid() ) != parent ) return false;
+    const QFileInfo self( QString::fromLocal8Bit( path ) );
+    const QStringList locks = self.absoluteDir().entryList( QStringList() << QStringLiteral("workers-*.lock"), QDir::Files );
+    for( const QString &name : locks )
+    {
+        if( name == self.fileName() ) continue;
+        const QByteArray other = self.absoluteDir().filePath( name ).toLocal8Bit();
+        const int fd = ::open( other.constData(), O_RDWR | O_CLOEXEC );
+        if( fd < 0 )
+        {
+            if( errno == ENOENT ) continue; /* another worker of this window already took it out */
+            return false;
+        }
+        while( ::flock( fd, LOCK_EX | LOCK_NB ) != 0 )
+        {
+            if( errno != EWOULDBLOCK && errno != EINTR ) { ::close( fd ); return false; }
+            std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) ); /* the parent watch ends this wait too */
+        }
+        ::unlink( other.constData() );
+        ::close( fd );
+    }
+    return true;
+}
+#endif
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary f8b017a7 A3): a child the Batch panel started (BatchWorkerPool sets
+ * MLVAPP_BATCH_PARENT_PID) ends when its window is gone, however the window ended, so a reopened queue never starts a
+ * second worker on an output this one still writes. Windows does this with the pool's kill-on-close job object; macOS
+ * has nothing like it, so the child watches its parent. A typed `MLVApp --batch` never has the variable. */
+static void exitWithBatchParent()
+{
+#ifdef Q_OS_UNIX
+    bool ok = false;
+    const qint64 parent = qEnvironmentVariable("MLVAPP_BATCH_PARENT_PID").toLongLong(&ok);
+    const QByteArray lockPath = qgetenv("MLVAPP_BATCH_WORKER_LOCK");
+    qunsetenv("MLVAPP_BATCH_PARENT_PID"); /* never handed on to anything this child starts */
+    qunsetenv("MLVAPP_BATCH_WORKER_LOCK");
+    if( !ok || parent <= 1 ) return;
+    /* r6 (adversary b5b3d699 A3): this worker leads its own group, so the pool's stop and the watch below end its encoder
+     * with it. A worker that cannot is not started: its encoder could outlive a stop. */
+    if( ::setpgid( 0, 0 ) != 0 ) ::_exit( 131 );
+    std::thread( [parent]() {
+        for( ;; )
+        {
+            if( static_cast<qint64>( ::getppid() ) != parent )
+            {
+                ::kill( 0, SIGKILL ); /* the whole group: this worker and its encoder */
+                ::_exit( 130 );
+            }
+            std::this_thread::sleep_for( std::chrono::milliseconds( 250 ) );
+        }
+    } ).detach();
+    if( lockPath.isEmpty() || !takeBatchWorkerLock( lockPath, parent ) )
+    {
+        QTextStream(stderr) << "batch worker lock unavailable; export not started\n";
+        ::_exit( 131 );
+    }
+#endif
+}
+
 static int runBatch(QCoreApplication &app)
 {
+    exitWithBatchParent();
     QCommandLineParser parser;
     parser.setApplicationDescription(
         QStringLiteral("MLVApp batch mode — headless Cinema DNG export"));
@@ -520,6 +610,11 @@ static int runBatch(QCoreApplication &app)
         QStringLiteral("progress-json"),
         QStringLiteral("Write one JSON event per line to stdout (start, file, resume, fingerprint, frame, done, fail, complete, error); the human log moves to stderr."));
     parser.addOption(progressJsonOpt);
+
+    QCommandLineOption debayerAdvisorApplyOpt(
+        QStringLiteral("debayer-advisor-apply"),
+        QStringLiteral("Rendered export only: render with the debayer advisor's recommendation when it is medium or high confidence and differs from the receipt's debayer. Default: the receipt's debayer."));
+    parser.addOption(debayerAdvisorApplyOpt);
 
     /* BATCH-CLI-JOB-FILE-PROGRESS-JSON-1: --job expands into the flags it means before parsing, so every
      * existing check (and its exit code) applies to a job exactly as to typed flags. */
@@ -719,6 +814,15 @@ static int runBatch(QCoreApplication &app)
         BatchLogger::shutdown();
         return 2;
     }
+    /* DEBAYER-ADVISOR-1: CDNG writes Bayer data and is never debayered, so the flag has nothing to apply there. */
+    const bool debayerAdvisorApply = parser.isSet(debayerAdvisorApplyOpt);
+    if( debayerAdvisorApply && exportFormat == BatchExportFormat::Cdng )
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: --debayer-advisor-apply requires a rendered export (--export-format rendered or a rendered-video alias); CDNG is never debayered.\n\n"));
+        BatchLogger::err(parser.helpText() + QStringLiteral("\n"));
+        BatchLogger::shutdown();
+        return 2;
+    }
     if( exportFormat == BatchExportFormat::RenderedVideo )
     {
         const BatchRenderedVideoFfmpegBinaryPlan ffmpegBinaryPlan =
@@ -816,6 +920,7 @@ static int runBatch(QCoreApplication &app)
     BatchContext::setExportFormatRequest(exportRequest);
     BatchContext::setRenderedVideoRenderSettings(renderedSettings);
     BatchContext::setRenderedVideoFfmpegExecutable(renderedFfmpegExecutable);
+    BatchContext::setDebayerAdvisorApply(debayerAdvisorApply);
 
     int exitCode = BatchRunner::run(inputPath, outputPath);
     BatchLogger::shutdown();
@@ -1217,6 +1322,60 @@ static int runPlaybackProfile(QApplication &app)
     MainWindow window(profileArgc, profileArgv);
     window.hide();
     return window.runHeadlessPlaybackProfile(options);
+}
+
+static int runReceiptParity(QApplication &app)
+{
+    if (hubHostPlaybackRefused()) return hub_host_playback_guard::kRefusalExitCode;
+    QCommandLineParser parser;
+    parser.setApplicationDescription(
+        QStringLiteral("MLVApp receipt parity - one frame through the GUI receipt path and through the headless batch engine, compared pixel by pixel."));
+    parser.addOption(QCommandLineOption(QStringLiteral("receipt-parity"), QStringLiteral("Run the receipt parity check.")));
+    const QCommandLineOption inputOpt(QStringList() << QStringLiteral("i") << QStringLiteral("input"),
+                                      QStringLiteral("Input clip."), QStringLiteral("path"));
+    const QCommandLineOption receiptOpt(QStringList() << QStringLiteral("r") << QStringLiteral("receipt"),
+                                        QStringLiteral("Receipt (.marxml) to apply on both paths."), QStringLiteral("file"));
+    const QCommandLineOption frameOpt(QStringLiteral("frame"), QStringLiteral("0-based frame index (default 0)."),
+                                      QStringLiteral("index"), QStringLiteral("0"));
+    const QCommandLineOption outputOpt(QStringList() << QStringLiteral("o") << QStringLiteral("output"),
+                                       QStringLiteral("JSON report path, created as a new file (an existing file is refused, never replaced)."),
+                                       QStringLiteral("path"));
+    parser.addOption(inputOpt);
+    parser.addOption(receiptOpt);
+    parser.addOption(frameOpt);
+    parser.addOption(outputOpt);
+    parser.process(app);
+    if( !parser.isSet(inputOpt) || !parser.isSet(receiptOpt) || !parser.isSet(outputOpt) )
+    {
+        QTextStream(stderr) << "[PARITY] ERROR: --input, --receipt and --output are required.\n";
+        return 2;
+    }
+    /* r24 (hub ruling 2026-12-07 item 1): a file already at --output is never removed or replaced; it is refused before
+     * the window is built (runReceiptParity checks again before it reads anything) */
+    if( receipt_parity::outputPathTaken(parser.value(outputOpt)) )
+    {
+        QTextStream(stderr) << "[PARITY] ERROR: --output already exists; name a new report file: "
+                            << parser.value(outputOpt) << "\n";
+        return 2;
+    }
+
+    /* sol r3 A5: --frame abc, 1.5 or 4294967295 is refused (exit 2), never read as frame 0. */
+    bool frameOk = false;
+    const int frameIndex = parser.value(frameOpt).trimmed().toInt(&frameOk, 10);
+    if( !frameOk || frameIndex < 0 )
+    {
+        QTextStream(stderr) << "[PARITY] ERROR: --frame must be a 0-based frame number, got '"
+                            << parser.value(frameOpt) << "'.\n";
+        return 2;
+    }
+
+    QByteArray appName = QCoreApplication::applicationFilePath().toLocal8Bit();
+    char *parityArgv[] = { appName.data(), nullptr };
+    int parityArgc = 1;
+    MainWindow window(parityArgc, parityArgv);
+    window.hide();
+    return window.runReceiptParity(parser.value(inputOpt), parser.value(receiptOpt),
+                                   frameIndex, parser.value(outputOpt));
 }
 
 static int runGuiPlaybackSmoke(QApplication &app)
@@ -1895,6 +2054,7 @@ int main(int argc, char *argv[])
     // saves reaches the owner's interactive settings. Done before the first QSettings anywhere (CrashForensics too).
     // Fail closed: an automation run that cannot get its own store does not start.
     const bool automationRun = hasPlaybackProfileFlag(argc, argv) || hasGuiPlaybackSmokeFlag(argc, argv)
+        || hasReceiptParityFlag(argc, argv)
         || qEnvironmentVariableIntValue("MLVAPP_AUTOPLAY_SECONDS") > 0;
     // HUB-VM-NO-LOCAL-PLAYBACK-1: refused before the run-scoped settings store, CrashForensics or any window exists.
     // r3: every start that constructs a MainWindow is guarded, the ordinary GUI launch included; only the headless
@@ -1938,7 +2098,7 @@ int main(int argc, char *argv[])
     bool profile_playback = hasPlaybackProfileFlag(argc, argv);
     bool gui_playback_smoke = hasGuiPlaybackSmokeFlag(argc, argv);
     const bool normal_gui =
-        !batch && !trim_mlv && !profile_playback && !gui_playback_smoke;
+        !batch && !trim_mlv && !profile_playback && !gui_playback_smoke && !hasReceiptParityFlag(argc, argv);
 
     if (normal_gui && CrashForensics::cudaPlaybackProfilingSettingsEnabled())
     {
@@ -2074,6 +2234,12 @@ int main(int argc, char *argv[])
     {
         a.setQuitOnLastWindowClosed(false);
         return runGuiPlaybackSmoke(a);
+    }
+
+    if (hasReceiptParityFlag(argc, argv))
+    {
+        a.setQuitOnLastWindowClosed(false);
+        return runReceiptParity(a);
     }
 
     /* Normal GUI mode — unchanged */

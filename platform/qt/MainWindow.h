@@ -38,6 +38,7 @@
 #include "ViewerDoubleClickPolicy.h"                // viewer_dblclick::Gate member below (PLAYER-DOUBLECLICK-FULLSCREEN-1)
 #include "SessionModel.h"
 #include "PlaybackFrameRange.h"
+#include "BadFramePlaybackPolicy.h"
 #include "PlaybackNativePaceGuard.h"
 #include "PlaybackDueWake.h"
 #include "PlaybackDueWakeSamples.h"
@@ -95,6 +96,8 @@ class SourceWriteGuard;
 }
 
 class QAction;
+class BatchManager;
+class BatchPanel;
 class QElapsedTimer;
 class QScreen;
 class QWindow;
@@ -249,6 +252,9 @@ public:
     };
 
     int runHeadlessPlaybackProfile(const PlaybackProfileOptions & options);
+    /* BATCH-RECEIPT-ENGINE-UNIFY-1: one frame through setSliders and through the headless engine, compared
+     * pixel by pixel; writes a JSON report. 0 = identical, 1 = differs, 3 = clip, 5 = receipt. */
+    int runReceiptParity(const QString & clipPath, const QString & receiptPath, int frameIndex, const QString & reportPath);
     int runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options);
 
 protected:
@@ -672,6 +678,20 @@ private slots:
     void onPlaybackPrepResultReady( void );
 
 private:
+    /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: status-bar "Skipped N bad frames" / "Cut <in>-<out> of <total>", the
+     * tick strip over the position slider, and one INFO "playback.bad_frame" line per newly bad frame. Cheap when
+     * nothing changed (an atomic count read); called from drawFrameReady, the cut spin boxes and the clip open. */
+    void refreshBadFrameIndicators( bool force );
+    class BadFrameTickStrip *m_badFrameTickStrip = nullptr;
+    int64_t m_badFrameIndicatorCount = -1;
+    int m_badFrameIndicatorCutIn = -1;
+    int m_badFrameIndicatorCutOut = -1;
+    int m_badFrameIndicatorTotal = -1;
+    int m_badFrameIndicatorWidth = -1;
+    QString m_badFrameStatusText;
+    BadFramePlaybackPolicy::LogDedup m_badFrameLogDedup;
+    uint64_t m_badFramesSkippedThisPlay = 0;   /* playback_smoke.summary bad_frames_skipped= */
+    uint64_t m_badFrameIndicatorClipGeneration = ~0ull;   /* m_lookAssistAsyncGeneration of the clip shown */
     void installGlWindowViewerInput( QWindow *glWindow );
     struct DisplayPreviewCacheEntry
     {
@@ -2051,6 +2071,16 @@ private:
     bool m_gpuPlaybackReconPolicyLibraryReady = false;
     bool m_headlessPlaybackProfileUsePlaybackPolicy = false;
     bool m_headlessPlaybackProfileActive = false;
+    /* INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A1): set while an automation run opens a clip or applies a receipt.
+     * reportUnattended then writes the message to stderr instead of a dialog (true = handled), keeping each error here. */
+    QStringList *m_unattendedProblems = nullptr;
+    struct UnattendedScope
+    {
+        QStringList *&slot;
+        UnattendedScope( QStringList *&s, QStringList *problems ) : slot( s ) { slot = problems; }
+        ~UnattendedScope() { slot = nullptr; }
+    };
+    bool reportUnattended( const QString &text, bool isError );
     uint64_t m_nextRenderRequestSerial = 1;
     uint64_t m_lastPresentedRequestSerial = 0;
     // PLAYBACK-CPU-VISUAL-CAPTURE-TIMING-1: the requestSerial whose pixmap m_pGraphicsItem holds (0: none / a placeholder).
@@ -2528,6 +2558,13 @@ private:
     void focusPixelCheckAndInstallation( void );
     void checkFocusPixelUpdate( void );
     QModelIndexList selectedClipsList( void );
+    //IN-APP-BATCH-QUEUE-1: the Batch Queue dock (created on first use).
+    void showBatchQueue( void );
+    void batchQueueAddClips( const QStringList &paths );
+    bool writeReceiptFile( const QString &fileName, ReceiptSettings *receipt );
+    BatchManager *m_pBatchManager = nullptr;
+    BatchPanel *m_pBatchPanel = nullptr;
+    QString m_batchPersistWarning;
     void listViewSessionUpdate( void );
     void checkDiskFull( QString path );
 

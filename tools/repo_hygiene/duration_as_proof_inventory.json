@@ -592,6 +592,56 @@
       ]
     },
     {
+      "path": "src/mlv/video_mlv.c",
+      "anchor": "if ( ctx -> period_us <= 0.0 ) return 0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 resilient walk, mlv_vidf_continues_recording(): period_us is the clip's NOMINAL frame period from MLVI sourceFpsNom/Denom (file metadata, not a measured time). A clip with no frame rate gives 0, and then the timestamp-continuity rule is simply not applied (the candidate block needs its chain check instead). Never a measured duration and never proof that a stage ran.",
+      "lines": [
+        3391
+      ]
+    },
+    {
+      "path": "tests/console/test_corrupt_frame_resilience.cpp",
+      "anchor": "expiresAtMs = timeoutMs > 0 ? nowMs + timeoutMs : - 1 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r5 (luna A1) test-only FakeStatusBar::show(): models QStatusBar::showMessage(text, timeoutMs) on the test's own fake millisecond clock. timeoutMs is a hand-chosen notice length (0 = stays until replaced, Qt's own rule), nowMs is the sweep's frame time (t += 40), and -1 is the 'never expires' sentinel. No timer is read; a sentinel select on synthetic input, never a stage run-proof.",
+      "lines": [
+        642
+      ]
+    },
+    {
+      "path": "tests/console/test_corrupt_frame_resilience.cpp",
+      "anchor": "if ( expiresAtMs >= 0 && nowMs >= expiresAtMs ) clear ( ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r5 (luna A1) test-only FakeStatusBar::tick(): the fake bar's timed notice expires once the sweep's fake clock (nowMs, a multiple of 40 set by the loop) reaches its expiry; -1 means it never expires. No timer is read and nothing here can tell ran from not-run; it is the simulated expiry the sweep drives.",
+      "lines": [
+        647
+      ]
+    },
+    {
+      "path": "tests/console/test_corrupt_frame_resilience.cpp",
+      "anchor": "const bool noticeDue = noticeMs == 0 || t < noticeMs ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r5 (luna A1) R5_A1_ForeignNoticeOutlivesTheIndicatorAcrossASweep: the invariant's window. t is the sweep's own fake frame time (0..12000 step 40) and noticeMs a hand-chosen notice length (0 = stays). It selects the frames at which the foreign notice must still be on the fake bar; no timer is read.",
+      "lines": [
+        729
+      ]
+    },
+    {
+      "path": "tests/console/test_corrupt_frame_resilience.cpp",
+      "anchor": "if ( noticeMs > 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r5 (luna A1) R5_A1_ForeignNoticeOutlivesTheIndicatorAcrossASweep: noticeMs is a hand-chosen notice length from a fixed list; 0 means a notice that stays (expected show time stays the -1 sentinel), otherwise the expected show time is the first fake frame at or after max(noticeMs, detection time). No timer is read; a sentinel select on synthetic input.",
+      "lines": [
+        735
+      ]
+    },
+    {
       "path": "tests/console/test_clip_golden.cpp",
       "anchor": "if ( sample . value ( QStringLiteral ( \"raw_uint16_ms\" ) ) . toDouble ( ) > 0.0 ) {",
       "class": "run_proof",
@@ -3719,6 +3769,36 @@
       "justification": "PLAYER-FULLSCREEN-CONTROL-BAR-1: negative check on the pure Presenter with an injected clock (no live clock read): a bar that was never shown has accumulated zero shown time. It proves the bar did NOT show; the positive side (shows/raster/upload counters going to 1 after real activity) is asserted by counters in the same test, never by a duration.",
       "lines": [
         143
+      ]
+    },
+    {
+      "path": "platform/qt/BatchJobStore.cpp",
+      "anchor": "if ( ms >= 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "IN-APP-BATCH-PROCESSING-1: ms is the child's --progress-json event timestamp, read with a -1 default; the guard only skips the fps/ETA rate window when an event carries no timestamp. Frame progress itself comes from the event's frame/total counts, never from a duration.",
+      "lines": [
+        254
+      ]
+    },
+    {
+      "path": "platform/qt/BatchJobStore.cpp",
+      "anchor": "if ( job -> rateStartMs < 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "IN-APP-BATCH-PROCESSING-1: rateStartMs is the -1 sentinel for 'no rate window yet'; the first frame event opens the window, later ones compute fps over it. Selects which branch of the rate arithmetic runs, never whether an export stage ran.",
+      "lines": [
+        256
+      ]
+    },
+    {
+      "path": "platform/qt/BatchPanel.cpp",
+      "anchor": "if ( ms < 0 ) return QStringLiteral ( \"-\" ) ;",
+      "class": "display_or_format",
+      "clock": "other",
+      "justification": "IN-APP-BATCH-PROCESSING-1: formatDuration shows '-' for an unknown ETA (-1). Pure display of an already-computed estimate in the Batch Queue panel.",
+      "lines": [
+        50
       ]
     },
     {

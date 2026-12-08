@@ -322,12 +322,18 @@ SOURCES += \
     ../../src/batch/MlvTrim.cpp \
     ../../src/batch/BatchLogger.cpp \
     ../../src/batch/BatchProgressJson.cpp \
+    BatchJobStore.cpp \
+    BatchWorkerPool.cpp \
+    BatchManager.cpp \
+    BatchPanel.cpp \
     ../../src/batch/BatchJob.cpp \
     ../../src/batch/ReceiptLoader.cpp \
     ../../src/batch/ReceiptApplier.cpp \
     ../../src/batch/RawLevelsValidator.cpp \
     ../../src/batch/ReceiptGradeApplier.cpp \
     ../../src/batch/LookAssistAnalysis.cpp \
+    ../../src/batch/DebayerAdvisor.cpp \
+    ../../src/batch/DebayerAdvisorClip.cpp \
     FullscreenControlBar.cpp
 
 jpeg2k_enabled {
@@ -387,7 +393,10 @@ HEADERS += MainWindow.h \
            PlaybackSourceAdvanceTracker.h \
            AutomationSettings.h \
            HubHostPlaybackGuard.h \
+           ReceiptParityPaths.h \
            PlaybackFrameRange.h \
+           BadFramePlaybackPolicy.h \
+           BadFrameTickStrip.h \
            OutputDirIdentity.h \
            PlaybackFpsMeterPolicy.h \
            Debayered16ReconReusePolicy.h \
@@ -600,8 +609,14 @@ HEADERS += MainWindow.h \
     ../../src/batch/RawLevelsReceiptXml.h \
     ../../src/batch/ReceiptGradeApplier.h \
     ../../src/batch/ReceiptGradeMapping.h \
+    BatchJobStore.h \
+    BatchWorkerPool.h \
+    BatchManager.h \
+    BatchPanel.h \
     ../../src/batch/ReceiptXmlWalk.h \
     ../../src/batch/LookAssistAnalysis.h \
+    ../../src/batch/DebayerAdvisor.h \
+    ../../src/batch/DebayerAdvisorClip.h \
     FullscreenControlBarPolicy.h \
     FullscreenControlBar.h
 
@@ -647,7 +662,8 @@ FORMS += \
 
 RESOURCES += \
     ressources.qrc \
-    darkstyle.qrc
+    darkstyle.qrc \
+    ../../src/batch/DebayerAdvisor.qrc
 
 DISTFILES += \
     Info.plist \

@@ -1352,8 +1352,10 @@ def _scan_verdict_latch(blank: str) -> list[str]:
 # main.cpp: the process-level pins. Each statement (comment-stripped, whitespace-normalised, literals kept) must occur
 # exactly once in main.cpp.
 PINNED_MAIN_STATEMENTS = (
-    # an automation run opens a RUN-SCOPED settings store before anything reads a setting (and fails closed without one)
+    # an automation run opens a RUN-SCOPED settings store before anything reads a setting (and fails closed without one);
+    # IN-APP-BATCH-PROCESSING-1: --receipt-parity builds a MainWindow, so it is an automation run too
     "const bool automationRun = hasPlaybackProfileFlag(argc, argv) || hasGuiPlaybackSmokeFlag(argc, argv) "
+    "|| hasReceiptParityFlag(argc, argv) "
     "|| qEnvironmentVariableIntValue(\"MLVAPP_AUTOPLAY_SECONDS\") > 0;",
     "automationSettingsDir = automation_settings::isolate( QString::fromLocal8Bit(qgetenv(\"MLVAPP_AUTOMATION_SETTINGS_DIR\")), "
     "&automationSettingsDirCreated);",

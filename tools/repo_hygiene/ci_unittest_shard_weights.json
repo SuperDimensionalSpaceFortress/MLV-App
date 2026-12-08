@@ -284,6 +284,7 @@
    "tools.repo_hygiene.test_dve_leg_terminals.CpuLegSkippedRatioIsMeasuredNotGatedTests": 32.3,
    "tools.repo_hygiene.test_dve_leg_terminals.DocsDoNotOverclaimTests": 0.0,
    "tools.repo_hygiene.test_dve_leg_terminals.PresentMonWaitFailureCarriesTheCountersTests": 16.1,
+   "tools.repo_hygiene.test_dve_leg_terminals.PresentMonWaitFailureCarriesThePreloadSampleTests": 24.0,
    "tools.repo_hygiene.test_dve_leg_terminals.PresentMonWaitFailureKeepsTheContactFramesTests": 4.0,
    "tools.repo_hygiene.test_dve_leg_terminals.ProductionLegNeverEndsWithoutAReceiptTests": 31.1,
    "tools.repo_hygiene.test_dve_leg_terminals.RunnerWritesATypedReceiptForEveryTerminalTests": 22.3,
@@ -293,6 +294,7 @@
    "tools.repo_hygiene.test_dve_presentmon_evidence.ByteIdentityPinIsHonestTests": 8.7,
    "tools.repo_hygiene.test_dve_presentmon_evidence.CpuLegPresentMonWaitFailureIsInformationalTests": 27.6,
    "tools.repo_hygiene.test_dve_presentmon_evidence.ModuleEvidenceFunctionTests": 4.1,
+   "tools.repo_hygiene.test_dve_presentmon_evidence.ParseFailureCarriesThePreloadSampleTests": 18.0,
    "tools.repo_hygiene.test_dve_presentmon_evidence.ParseFailureKeepsTheFramesTests": 17.9,
    "tools.repo_hygiene.test_dve_presentmon_evidence.PresentMonStopEvidenceTests": 2.1,
    "tools.repo_hygiene.test_dve_presentmon_evidence.PresentMonStreamsAreCapturedAtLaunchTests": 8.7,
@@ -909,7 +911,8 @@
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR6Tests": 0.0,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR7Tests": 0.1,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardTests": 0.1,
-   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.0
+   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.0,
+   "tools.repo_hygiene.test_app_play_scan_main_pins.MainPinsRefuseADisagreeingMainCpp": 0.2
   },
   "ubuntu": {
    "tools.repo_hygiene.test_analyze_frame_telemetry_na.AllNaFieldTests": 0.2,
@@ -1194,6 +1197,7 @@
    "tools.repo_hygiene.test_dve_leg_terminals.CpuLegSkippedRatioIsMeasuredNotGatedTests": 0.0,
    "tools.repo_hygiene.test_dve_leg_terminals.DocsDoNotOverclaimTests": 0.0,
    "tools.repo_hygiene.test_dve_leg_terminals.PresentMonWaitFailureCarriesTheCountersTests": 0.0,
+   "tools.repo_hygiene.test_dve_leg_terminals.PresentMonWaitFailureCarriesThePreloadSampleTests": 0.0,
    "tools.repo_hygiene.test_dve_leg_terminals.PresentMonWaitFailureKeepsTheContactFramesTests": 0.0,
    "tools.repo_hygiene.test_dve_leg_terminals.ProductionLegNeverEndsWithoutAReceiptTests": 0.0,
    "tools.repo_hygiene.test_dve_leg_terminals.RunnerWritesATypedReceiptForEveryTerminalTests": 0.0,
@@ -1203,6 +1207,7 @@
    "tools.repo_hygiene.test_dve_presentmon_evidence.ByteIdentityPinIsHonestTests": 0.0,
    "tools.repo_hygiene.test_dve_presentmon_evidence.CpuLegPresentMonWaitFailureIsInformationalTests": 0.0,
    "tools.repo_hygiene.test_dve_presentmon_evidence.ModuleEvidenceFunctionTests": 0.0,
+   "tools.repo_hygiene.test_dve_presentmon_evidence.ParseFailureCarriesThePreloadSampleTests": 0.0,
    "tools.repo_hygiene.test_dve_presentmon_evidence.ParseFailureKeepsTheFramesTests": 0.0,
    "tools.repo_hygiene.test_dve_presentmon_evidence.PresentMonStopEvidenceTests": 0.0,
    "tools.repo_hygiene.test_dve_presentmon_evidence.PresentMonStreamsAreCapturedAtLaunchTests": 0.0,
@@ -1819,7 +1824,8 @@
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR6Tests": 2.0,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR7Tests": 2.0,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardTests": 2.0,
-   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.0
+   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.0,
+   "tools.repo_hygiene.test_app_play_scan_main_pins.MainPinsRefuseADisagreeingMainCpp": 0.2
   }
  },
  "unit": "module.Class"
