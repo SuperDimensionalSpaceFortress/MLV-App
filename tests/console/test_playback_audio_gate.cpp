@@ -111,6 +111,40 @@ TEST(PlaybackAudioGate, R13A1_AnOpenAStopOutdatedServesNoFreshPcm)
     ASSERT_EQ(1920, static_cast<int>(plain.bytesAvailable()));
 }
 
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r15: concurrent openAt() / closeGate() and pull-thread read() / bytesAvailable()
+// stay synchronized under PlaybackAudioGate::m_mutex with no out-of-bounds read or negative served counts.
+TEST(PlaybackAudioGate, R15_ConcurrentOpenAndPullStayInBounds)
+{
+    std::atomic<std::uint64_t> generation { 1 };
+    PlaybackAudioGate gate(content(200), 4, 48000);
+    gate.setFence(&generation);
+    std::atomic<bool> stop { false };
+    std::atomic<bool> badRead { false };
+    QThread *puller = QThread::create([&]()
+    {
+        std::vector<char> buf(4096);
+        while (!stop.load())
+        {
+            (void)gate.bytesAvailable();
+            const qint64 n = gate.read(buf.data(), static_cast<qint64>(buf.size()));
+            if (n < 0 || n > static_cast<qint64>(buf.size())) badRead.store(true);
+        }
+    });
+    puller->start();
+    for (int i = 0; i < 400; ++i)
+    {
+        const qint64 off = (i % 2 == 0) ? 0 : gate.bytesForMs(195.0);
+        gate.openAt(off, generation.load());
+        if (i % 17 == 0) ++generation;
+        if (i % 29 == 0) gate.closeGate(192);
+    }
+    stop.store(true);
+    puller->wait();
+    delete puller;
+    ASSERT_FALSE(badRead.load());
+    ASSERT_TRUE(gate.servedSinceOpenBytes() >= 0);
+}
+
 namespace
 {
 

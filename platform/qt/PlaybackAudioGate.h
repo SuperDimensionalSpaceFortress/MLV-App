@@ -14,6 +14,8 @@
 
 #include <QByteArray>
 #include <QIODevice>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QtGlobal>
 
 #include <algorithm>
@@ -70,6 +72,7 @@ public:
     /*! Silence: serve \a primeZeroBytes of zeros (whole frames), then nothing. */
     void closeGate( qint64 primeZeroBytes = 0 )
     {
+        QMutexLocker lock( &m_mutex );
         m_open = false;
         m_primeLeft = primeZeroBytes > 0 ? primeZeroBytes - primeZeroBytes % m_bytesPerFrame : 0;
     }
@@ -77,32 +80,48 @@ public:
     /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (adversary pass r13 A1 on 662f165c): the play session's generation (SessionStamp), read on
      *  the sink's pull thread. An open gate serves its content only while that generation is still the one it was opened under:
      *  once a stop has published a newer one, the gate serves nothing (and reports nothing available), so a handover that passed
-     *  its session check before the stop and opened after it (a worker descheduled between the two) plays no fresh PCM. */
-    void setFence( const std::atomic<std::uint64_t> *generation ) { m_fence = generation; }
-    bool fenced() const { return m_open && m_fence && m_fence->load() != m_openGeneration; }
+     *  its session check before the stop and opened after it (a worker descheduled between the two) plays no fresh PCM.
+     *  r15: all mutable gate state is synchronized under m_mutex so mid-playback resyncs never race with Qt's pull thread. */
+    void setFence( const std::atomic<std::uint64_t> *generation )
+    {
+        QMutexLocker lock( &m_mutex );
+        m_fence = generation;
+    }
+    bool fenced() const
+    {
+        QMutexLocker lock( &m_mutex );
+        return fencedLocked();
+    }
 
     /*! Serve the content from \a byteOffset (rounded down to a frame, clamped to the content) and let the sink pull. r13: \a
      *  generation is the session the opening sync was checked against (the fence above). */
     void openAt( qint64 byteOffset, std::uint64_t generation = 0 )
     {
-        m_primeLeft = 0;
-        m_pos = clampToContent( byteOffset );
-        m_openedAt = m_pos;
-        m_openGeneration = generation;
-        m_open = true;
+        {
+            QMutexLocker lock( &m_mutex );
+            m_primeLeft = 0;
+            m_pos = clampToContent( byteOffset );
+            m_openedAt = m_pos;
+            m_openGeneration = generation;
+            m_open = true;
+        }
         emit readyRead();
     }
 
-    bool gateOpen() const { return m_open; }
-    qint64 position() const { return m_pos; }
+    bool gateOpen() const { QMutexLocker lock( &m_mutex ); return m_open; }
+    qint64 position() const { QMutexLocker lock( &m_mutex ); return m_pos; }
     /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 7 A3): the content served since the newest openAt() (0 while closed). */
-    qint64 servedSinceOpenBytes() const { return m_open ? m_pos - m_openedAt : 0; }
-    qint64 servedBytes() const { return m_served; }
-    void resetServed() { m_served = 0; }
+    qint64 servedSinceOpenBytes() const { QMutexLocker lock( &m_mutex ); return m_open ? m_pos - m_openedAt : 0; }
+    qint64 servedBytes() const { QMutexLocker lock( &m_mutex ); return m_served; }
+    void resetServed() { QMutexLocker lock( &m_mutex ); m_served = 0; }
 
     qint64 bytesAvailable() const override
     {
-        const qint64 own = m_open ? ( fenced() ? 0 : m_content.size() - m_pos ) : m_primeLeft;   // r13: a fenced gate offers nothing
+        qint64 own = 0;
+        {
+            QMutexLocker lock( &m_mutex );
+            own = m_open ? ( fencedLocked() ? 0 : m_content.size() - m_pos ) : m_primeLeft;   // r13: a fenced gate offers nothing
+        }
         return ( own > 0 ? own : 0 ) + QIODevice::bytesAvailable();
     }
 
@@ -110,6 +129,7 @@ protected:
     qint64 readData( char *data, qint64 maxSize ) override
     {
         if( maxSize <= 0 ) return 0;
+        QMutexLocker lock( &m_mutex );
         if( !m_open )
         {
             const qint64 zeros = std::min( maxSize - maxSize % m_bytesPerFrame, m_primeLeft );
@@ -119,7 +139,7 @@ protected:
             m_served += zeros;
             return zeros;
         }
-        if( fenced() ) return 0;   // r13 (pass r13 A1): opened under a session a stop has since ended: no fresh PCM
+        if( fencedLocked() ) return 0;   // r13 (pass r13 A1): opened under a session a stop has since ended: no fresh PCM
         const qint64 n = std::min( maxSize, static_cast<qint64>( m_content.size() ) - m_pos );
         if( n <= 0 ) return 0;
         std::memcpy( data, m_content.constData() + m_pos, static_cast<size_t>( n ) );
@@ -131,6 +151,8 @@ protected:
     qint64 writeData( const char *, qint64 ) override { return -1; }
 
 private:
+    bool fencedLocked() const { return m_open && m_fence && m_fence->load() != m_openGeneration; }
+
     qint64 clampToContent( qint64 byteOffset ) const
     {
         qint64 pos = byteOffset > 0 ? byteOffset - byteOffset % m_bytesPerFrame : 0;
@@ -138,6 +160,7 @@ private:
         return pos < size ? pos : size;
     }
 
+    mutable QMutex m_mutex;
     QByteArray m_content;
     int m_bytesPerFrame;
     int m_sampleRate;

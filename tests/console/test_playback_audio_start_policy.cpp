@@ -1071,14 +1071,51 @@ TEST(PlaybackAudioStartSession, R13P2A2_AHandoverAStopOutdatedIsNeverCharged)
     }
     const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
     const QString outcome = bodyBetween(audio, QStringLiteral("void AudioPlayback::noteSyncOutcome("), QStringLiteral("\n}\n"));
+    const int fenceAt = outcome.indexOf(QStringLiteral("const bool fencedNoAudio = report.handedOver && !report.stale && !m_session.isCurrent( session )"));
     const int staleAt = outcome.indexOf(QStringLiteral("else if( !landed ) m_syncOutcomes.note( ticket, false );"));
+    ASSERT_TRUE(fenceAt > 0 && fenceAt < outcome.indexOf(QStringLiteral("if( report.valid ) m_report.store( report );")));
+    ASSERT_TRUE(outcome.contains(QStringLiteral("gateServedSinceOpenBytes() == 0")));
+    ASSERT_TRUE(outcome.contains(QStringLiteral("report.stale = true;")));
     ASSERT_TRUE(staleAt > 0 && staleAt < outcome.indexOf(QStringLiteral("else m_syncOutcomes.finish( ticket );")));
-    ASSERT_TRUE(audio.contains(QStringLiteral(
-        "noteSyncOutcome( ticket, watch, report.handedOver && !report.stale && m_session.isCurrent( session ), report );")));
-    const QString now = bodyBetween(audio, QStringLiteral("void AudioPlayback::syncAndPlayNow("), QStringLiteral("\n}\n"));
-    const int markAt = now.indexOf(QStringLiteral("if( report.handedOver && !m_session.isCurrent( session ) )"));
-    ASSERT_TRUE(markAt > 0 && markAt < now.indexOf(QStringLiteral("storeReport( report );")));
-    ASSERT_TRUE(now.contains(QStringLiteral("report.stale = true;")));
+    ASSERT_TRUE(audio.contains(QStringLiteral("noteSyncOutcome( ticket, watch, session, report );")));
+}
+
+// r15: a failed frame-0 open (valid=true, handedOver=false, stale=false) must not block a later real landed start in the same Play,
+// and toggling Drop Frame off while playing pre-fences the audio session before prep/label work.
+TEST(PlaybackAudioStartSession, R15_FailedFrameZeroYieldsToLaterStartAndDropFrameOffPreFences)
+{
+    using playback_audio_start::StartReport;
+    playback_audio_start::FirstReportSlot<StartReport> slot;
+    StartReport failed;
+    failed.valid = true;
+    failed.handedOver = false;
+    failed.stale = false;
+    failed.sink = "failed";
+    failed.syncFrame = 0;
+    failed.epoch = slot.epoch();
+    slot.store(failed);
+    ASSERT_EQ(0, slot.read().syncFrame);
+    ASSERT_FALSE(slot.read().handedOver);
+    StartReport landed;
+    landed.valid = true;
+    landed.handedOver = true;
+    landed.stale = false;
+    landed.sink = "running";
+    landed.syncFrame = 24;
+    landed.seekFrame = 24;
+    landed.epoch = slot.epoch();
+    slot.store(landed);
+    ASSERT_EQ(24, slot.read().syncFrame);
+    ASSERT_TRUE(slot.read().handedOver);
+    StartReport later = landed;
+    later.syncFrame = 48;
+    slot.store(later);
+    ASSERT_EQ(24, slot.read().syncFrame); // first real start is kept
+    const QString mw = sourceFile("platform/qt/MainWindow.cpp");
+    const QString dfToggle = bodyBetween(mw, QStringLiteral("connect( ui->actionDropFrameMode,"), QStringLiteral("updatePlaybackInfoLabel();"));
+    const int preFence = dfToggle.indexOf(QStringLiteral("m_pAudioPlayback->invalidateSyncSession();"));
+    const int prep = dfToggle.indexOf(QStringLiteral("invalidatePlaybackPrepForDisplayChange("));
+    ASSERT_TRUE(preFence > 0 && preFence < prep);
 }
 
 // r11 fix iteration 1 (sol adversary pass 25 A4 on c85eced8): 24 fps; the frame-0 sync's slow reopen is rejected as stale (Drop

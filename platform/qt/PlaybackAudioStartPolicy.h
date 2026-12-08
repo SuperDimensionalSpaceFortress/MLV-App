@@ -775,8 +775,13 @@ public:
     {
         applyClear();
         if( report.epoch != m_appliedEpoch ) return;   // an earlier Play's late store
-        // r11 fix iteration 1 (sol pass 25 A4): a stale report (a stop won its commit) is no audio start: the next one replaces it
-        if( !m_report.valid || ( reportIsStale( m_report, 0 ) && !reportIsStale( report, 0 ) ) ) m_report = report;
+        // r11 fix iteration 1 (sol pass 25 A4): a stale report (a stop won its commit) is no audio start: the next one replaces it.
+        // r15: a non-handed-over failure (e.g. failed frame-0 open) also yields to a later real landed start in the same Play.
+        const bool existingReal = m_report.valid && !reportIsStale( m_report, 0 ) && reportHandedOver( m_report, 0 );
+        const bool incomingReal = !reportIsStale( report, 0 ) && reportHandedOver( report, 0 );
+        if( !m_report.valid
+            || ( !existingReal && ( incomingReal || ( reportIsStale( m_report, 0 ) && !reportIsStale( report, 0 ) ) ) ) )
+            m_report = report;
     }
     Report read()
     {
@@ -790,6 +795,11 @@ private:
     static auto reportIsStale( const R &r, int ) -> decltype( static_cast<bool>( r.stale ) ) { return r.stale; }
     template <typename R>
     static bool reportIsStale( const R &, long ) { return false; }
+    // r15: a report type with a `handedOver` member says whether it actually opened the gate; plain test reports default true
+    template <typename R>
+    static auto reportHandedOver( const R &r, int ) -> decltype( static_cast<bool>( r.handedOver ) ) { return r.handedOver; }
+    template <typename R>
+    static bool reportHandedOver( const R &, long ) { return true; }
 
     void applyClear()
     {

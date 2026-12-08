@@ -129,6 +129,7 @@ public:
     {
         return m_gate ? m_gate->msForBytes( m_gate->servedSinceOpenBytes() ) : 0.0;
     }
+    qint64 gateServedSinceOpenBytes() const { return m_gate ? m_gate->servedSinceOpenBytes() : 0; }
 
     double processedMs() override
     {
@@ -534,7 +535,7 @@ void AudioPlayback::syncAndPlay( int frame, double presentWallMs, bool watch )
         // on the engine's playing state (a failed re-open used to keep it from the sync before)
         StartReport report;
         syncAndPlayNow( frame, presentWallMs, session, ticket, watch, reportEpoch, &report );
-        noteSyncOutcome( ticket, watch, report.handedOver && !report.stale && m_session.isCurrent( session ), report );
+        noteSyncOutcome( ticket, watch, session, report );
         m_syncFinish.leave();   // r11 (sol pass 24 A5): the outcome is final; the smoke barrier may pass (entered in the commit)
     } );
 }
@@ -549,28 +550,37 @@ void AudioPlayback::noteSyncHandedOver( quint64 ticket, bool watch )
     m_syncOutcomes.noteCommit( ticket );   // r10 (b-I1): a late-open retry may still commit; finished in noteSyncOutcome
 }
 
-void AudioPlayback::noteSyncOutcome( quint64 ticket, bool watch, bool landed, const StartReport &report )
+void AudioPlayback::noteSyncOutcome( quint64 ticket, bool watch, quint64 session, StartReport report )
 {
+    QMutexLocker lock( &m_reportMutex );
+    // r15: one atomic decision under m_reportMutex for both the first-start report and the resync outcome.
+    // A handover invalidated by Stop is stale/NotLanded only when the fenced gate delivered 0 bytes of PCM;
+    // if the pull thread already served audio before Stop fenced the gate, it was a real start/resync.
+    const bool fencedNoAudio = report.handedOver && !report.stale && !m_session.isCurrent( session )
+                            && ( !m_pHeldSink || m_pHeldSink->gateServedSinceOpenBytes() == 0 );
+    if( fencedNoAudio )
     {
-        QMutexLocker lock( &m_reportMutex );
-        if( !report.handedOver )   // a handover's outcome (and its watch) was noted in its commit
-        {
-            if( watch ) m_syncOutcomes.watch( ticket );
-            m_syncOutcomes.note( ticket, false );
-        }
-        // r13 fix iteration 2 (adversary pass r13-2 A2 on fa3efbf4): a handover a stop outdated before its outcome (the gate it
-        // opened is fenced: no fresh PCM) is no landing: final NotLanded, so the awaited resync is refunded, never charged
-        else if( !landed ) m_syncOutcomes.note( ticket, false );
-        else m_syncOutcomes.finish( ticket );   // r10 (b-I1): every retry is done: the retained open is the landing
-        if( landed )
-        {
-            m_landedSync.ticket = ticket;
-            m_landedSync.audibleFromMs = report.audibleFromMs;
-            m_landedSync.contentEndMs = report.contentEndMs;
-            m_landedSync.contentLagMs = report.contentLagMs;   // r3 (pass 6 A1): the kept open's lag
-        }
+        report.stale = true;
+        report.sink = "stale";
     }
-    if( landed ) m_syncLandedTicket.store( ticket );
+    const bool landed = report.handedOver && !report.stale;
+    if( report.valid ) m_report.store( report );
+    if( !report.handedOver )   // a handover's outcome (and its watch) was noted in its commit
+    {
+        if( watch ) m_syncOutcomes.watch( ticket );
+        m_syncOutcomes.note( ticket, false );
+    }
+    // r13 fix iteration 2 / r15: a handover a stop outdated with zero PCM served is no landing (refunded, never charged)
+    else if( !landed ) m_syncOutcomes.note( ticket, false );
+    else m_syncOutcomes.finish( ticket );   // r10 (b-I1): every retry is done: the retained open is the landing
+    if( landed )
+    {
+        m_landedSync.ticket = ticket;
+        m_landedSync.audibleFromMs = report.audibleFromMs;
+        m_landedSync.contentEndMs = report.contentEndMs;
+        m_landedSync.contentLagMs = report.contentLagMs;   // r3 (pass 6 A1): the kept open's lag
+        m_syncLandedTicket.store( ticket );
+    }
 }
 
 //r3 (adversary pass 7 A5 on 86546806): the smoke end's barrier, so every handover whose gate had already opened is booked. Not a
@@ -678,14 +688,7 @@ void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 ses
                                  .arg( QString::fromLatin1( report.health ) )
                                  .arg( report.reopenMs, 0, 'f', 3 );
     report.epoch = reportEpoch;   // r9 (pass 20 A1): the slot drops it once a later Play has cleared
-    // r13 fix iteration 2 (adversary pass r13-2 A2 on fa3efbf4): a handover a stop outdated (its gate is fenced) is no audio start:
-    // reported stale, so it never occupies the Play's first-start report (a stale report is replaced, r11 pass 25 A4)
-    if( report.handedOver && !m_session.isCurrent( session ) )
-    {
-        report.stale = true;
-        report.sink = "stale";
-    }
-    storeReport( report );
+    // r15: stale/landed adjudication and FirstReportSlot store run together under m_reportMutex in noteSyncOutcome
     if( out ) *out = report;
 }
 

@@ -14275,6 +14275,9 @@ void MainWindow::initGui( void )
              this,
              [this]( bool dropFrameOn )
              {
+                 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r15: pre-fence any in-flight audio sync before prep/label work when Drop Frame is turned off while playing
+                 if( !dropFrameOn && ui->actionPlay->isChecked() && m_pAudioPlayback )
+                     m_pAudioPlayback->invalidateSyncSession();
                  invalidatePlaybackPrepForDisplayChange(
                      "playback-drop-frame-mode-change" );
                  restartDropFrameRunCount( ui->actionPlay->isChecked(), true );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a new run
