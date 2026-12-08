@@ -7040,7 +7040,7 @@ TEST(ReceiptApplier, ApplyRawLevelsToRuntimeScales14BitAndRestoresOriginalDefaul
     assertMonotonicLut(processing.get());
 
     // Verify real src/processing/raw_processing.c preserves float subtraction precision, guards span <= 0,
-    // clamps scaled in double before uint16_t cast, and has no overflowing (int)(...) cast on the stretched value.
+    // clamps scaled in double immediately before uint16_t cast, and has zero (int) casts anywhere in the LUT loop.
     {
         QFile rawProcFile(repo_file_path(QStringLiteral("src/processing/raw_processing.c")));
         ASSERT_TRUE(rawProcFile.open(QIODevice::ReadOnly | QIODevice::Text));
@@ -7052,11 +7052,19 @@ TEST(ReceiptApplier, ApplyRawLevelsToRuntimeScales14BitAndRestoresOriginalDefaul
         const QString fnBody = rawProcSrc.mid(fnAt, fnEnd - fnAt);
         ASSERT_TRUE(fnBody.contains(QStringLiteral("double span = (double)(processing->white_level - processing->black_level);")));
         ASSERT_TRUE(fnBody.contains(QStringLiteral("if (span <= 0.0)")));
-        ASSERT_TRUE(fnBody.contains(QStringLiteral("double scaled = (double)(i - processing->black_level) * stretch;")));
-        ASSERT_TRUE(fnBody.contains(QStringLiteral("if (scaled <= 0.0)")));
-        ASSERT_TRUE(fnBody.contains(QStringLiteral("else if (scaled >= 65535.0)")));
-        ASSERT_TRUE(fnBody.contains(QStringLiteral("processing->pre_calc_levels[i] = (uint16_t)scaled;")));
-        ASSERT_FALSE(fnBody.contains(QStringLiteral("(int)((double)(i - processing->black_level) * stretch)")));
+        const int stretchAt = fnBody.indexOf(QStringLiteral("double stretch = 65535.0 / span;"));
+        ASSERT_TRUE(stretchAt >= 0);
+        const int loopAt = fnBody.indexOf(QStringLiteral("for (int i = 0; i < 65536; ++i)"), stretchAt);
+        ASSERT_TRUE(loopAt > stretchAt);
+        const QString lutLoopBody = fnBody.mid(loopAt);
+        ASSERT_FALSE(lutLoopBody.contains(QStringLiteral("(int)")));
+        const int scaledAt = lutLoopBody.indexOf(QStringLiteral("double scaled = (double)(i - processing->black_level) * stretch;"));
+        const int clampZeroAt = lutLoopBody.indexOf(QStringLiteral("if (scaled <= 0.0)"));
+        ASSERT_TRUE(scaledAt >= 0 && clampZeroAt > scaledAt);
+        ASSERT_EQ(std::string("double scaled = (double)(i - processing->black_level) * stretch;"),
+                  lutLoopBody.mid(scaledAt, clampZeroAt - scaledAt).trimmed().toStdString());
+        ASSERT_TRUE(lutLoopBody.contains(QStringLiteral("else if (scaled >= 65535.0)")));
+        ASSERT_TRUE(lutLoopBody.contains(QStringLiteral("processing->pre_calc_levels[i] = (uint16_t)scaled;")));
     }
 
     destroy_runtime_objects(video.get());
