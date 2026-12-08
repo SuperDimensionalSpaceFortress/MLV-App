@@ -18,9 +18,12 @@
  * and, once two losses hit the same profile within 10 minutes,
  * GpuDeviceLoss/SafeStartEnabled plus the GL renderer, driver, clip profile and
  * UTC it was set on. A flagged launch starts with CUDA suppressed. The flag
- * clears on a GL renderer or driver change (seen at clip open), when the user
- * turns the CUDA playback preset on, or with MLVAPP_GPU_SAFE_START=clear
- * (case-insensitive, surrounding whitespace ignored).
+ * clears on a GPU or driver change (seen at the start by GpuCardIdentity, which
+ * needs no GL surface, and at clip open from the GL surface when there is one),
+ * when the user turns the CUDA playback preset on, or with
+ * MLVAPP_GPU_SAFE_START=clear (case-insensitive, surrounding whitespace
+ * ignored). An identity that is blank or is not an NVIDIA card's is unknown: it
+ * is never a change, and the first known one is recorded with the flag kept.
  *
  * MLVAPP_GPU_FAULT_INJECT=<code>@<n> (700|702|719|999) notes one injected
  * fault after the n-th successful "recon:run" / "amaze:*" stage, once per
@@ -33,11 +36,13 @@
 #ifndef GPU_DEVICE_LOSS_BREAKER_H
 #define GPU_DEVICE_LOSS_BREAKER_H
 
+#include "GpuDeviceLossBreakerCore.h"
 #include "GpuFieldTelemetry.h"
 
 #include <QString>
 
 #include <functional>
+#include <vector>
 
 namespace GpuDeviceLossBreaker {
 
@@ -46,8 +51,16 @@ namespace GpuDeviceLossBreaker {
 void install();
 
 /*! The fault listener. Any thread, possibly under a backend lock: atomics and
- *  one queued invoke only. */
+ *  one queued invoke only. A loss that arrives before the QCoreApplication
+ *  exists (the startup probe, PLAYBACK-BACKEND-SETTING-UI-1) is kept pending
+ *  until deliverPendingSessionLoss(). */
 void onFault(const GpuFieldTelemetry::CudaFault & fault);
+
+/*! PLAYBACK-BACKEND-SETTING-UI-1 r4 (adversary A1 on d68fe402): main() calls this
+ *  right after the application object is constructed. A session loss onFault saw
+ *  before the app existed is queued to the GUI thread now (notice, RecentLosses,
+ *  safe-start flag), exactly once; with nothing pending it does nothing. */
+void deliverPendingSessionLoss();
 
 /*! GPU-LOSS-EMIT-BEFORE-UNLOCK-1: the llrawproc device-loss classifier install()
  *  registers (llrpSetGpuDeviceLossClassifier). Called under the backend mutex:
@@ -70,6 +83,8 @@ QString currentNotice();
 
 /*! This launch started on the CPU route because of the persisted flag. */
 bool startedSafe();
+/* PLAYBACK-BACKEND-SETTING-UI-1: this process recorded a device loss (onFault). A suppression without one is a safe start. */
+bool sessionLost();
 
 /*! MLVAPP_GPU_FAULT_INJECT, read once (function-local static). */
 bool faultInjectArmed();
@@ -78,6 +93,19 @@ void noteRunStageForInjection(const char * stage);
 /*! Test-only: forget the session loss, lift suppression, drop the sinks, the
  *  backend classifier and the clip profile. */
 void resetForTesting();
+
+/*! Test-only: install() whatever MLVAPP_GPU_TELEMETRY says, with these in place of
+ *  the card read and the GL identity (an empty glIdentity = the real one). */
+void installForTesting(std::function<std::vector<GpuDeviceLossBreakerCore::GpuIdentity>()> cardReader,
+                       std::function<GpuFieldTelemetry::GlIdentity()> glIdentity);
+
+/*! Test-only, r20 (adversary a3ad0e1d:A7): the same with a card read that carries its completion (CardRead::complete). */
+void installWithCardInventoryForTesting(std::function<GpuDeviceLossBreakerCore::CardRead()> cardReader,
+                                        std::function<GpuFieldTelemetry::GlIdentity()> glIdentity);
+
+/*! Test-only: onFault and deliverPendingSessionLoss read the application as
+ *  absent (a startup before main() constructs it). */
+void setApplicationAbsentForTesting(bool absent);
 
 } // namespace GpuDeviceLossBreaker
 

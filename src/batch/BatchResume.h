@@ -8,7 +8,11 @@
  * newest: the async writer's threads finish out of order and one can stall on an old frame while the others
  * write far past it. Resume therefore restarts at the first frame of the range whose file is missing. */
 
+#include <cstddef>
 #include <cstdint>
+#include <set>
+#include <string>
+#include <vector>
 
 namespace batch_resume {
 
@@ -22,6 +26,156 @@ inline uint32_t resumeCutIn( uint32_t firstMissing, uint32_t cutIn, uint32_t cut
     if( from > cutOut ) from = cutOut;
     if( from < cutIn ) from = cutIn;
     return from;
+}
+
+/* RAW-LEVELS-AUTO-DETECT-1 r4 (Grok G4 / adversary 877fb79e A4): the RAW levels a CDNG attempt writes into every DNG
+ * of its sequence (the in-effect black / white after the receipt, the RAW levels resolver and Look Assist), with their
+ * provenance and the Raw Fix switch. The runner keeps it beside the frames (<clip>.rawlevels) for the next --resume. */
+inline std::string rawLevelsRecord( int black, int white, int source, bool rawFixesEnabled )
+{
+    return "raw-levels v1 black=" + std::to_string( black ) + " white=" + std::to_string( white )
+         + " source=" + std::to_string( source ) + " rawfix=" + ( rawFixesEnabled ? "1" : "0" );
+}
+
+/* r15 (sol r14 B2): the RAW pair above is the levels BEFORE the DNG writer's own steps, and three more inputs change the
+ * BlackLevel / WhiteLevel a DNG is written with: dual ISO processing (llrawproc rescales the range and sets
+ * dng_black_level / dng_white_level; a preview 6000 white was published as 63232 with HQ on), the CDNG codec profile, and
+ * the DNG properties file the writer reads (mlv-dng-params.txt "BlackLevel" / "WhiteLevel" override both). The record
+ * names all of them, so a resume after any of them changes credits nothing. dngProperties is a digest of that file's
+ * bytes, "none" when it is absent. An older record (without these fields) never matches. */
+inline std::string rawLevelsRecord( int black, int white, int source, bool rawFixesEnabled, int dualIsoMode,
+                                    int codecProfile, const std::string &dngProperties )
+{
+    return rawLevelsRecord( black, white, source, rawFixesEnabled ) + " diso=" + std::to_string( dualIsoMode )
+         + " codec=" + std::to_string( codecProfile ) + " props=" + ( dngProperties.empty() ? std::string( "none" ) : dngProperties );
+}
+
+/* r15 (sol r14 B1 / B3): which frame files of the clip a CDNG attempt with an unmatched levels record removes before its
+ * first frame. frameKeys: the clip's frame files in its folder (lower-cased <clip>_<digits>.dng); inRangeKeys: the names
+ * of the frames this attempt writes (cutIn..cutOut, lower-cased). Only frames this attempt rewrites are removed: a frame
+ * outside the requested range is the user's and stays (an ordinary --max-frames 1 export removed both frames of a
+ * two-frame folder and wrote one). A frame left in place was written under other or unknown levels, so the attempt then
+ * publishes NO record (publishRecord false) and no later --resume credits anything in that folder. A folder whose listing
+ * failed (listingOk false) is in an unknown state: nothing is known to be removed and no record is published. */
+struct FrameRemovalPlan
+{
+    std::vector<size_t> remove;   /* indices into frameKeys */
+    size_t keptOutsideRange = 0;
+    bool publishRecord = true;
+};
+
+inline FrameRemovalPlan planUnvouchedFrameRemoval( bool listingOk, const std::vector<std::string> &frameKeys,
+                                                   const std::set<std::string> &inRangeKeys )
+{
+    FrameRemovalPlan plan;
+    if( !listingOk )
+    {
+        plan.publishRecord = false;
+        return plan;
+    }
+    for( size_t i = 0; i < frameKeys.size(); ++i )
+    {
+        if( inRangeKeys.count( frameKeys[i] ) ) plan.remove.push_back( i );
+        else ++plan.keptOutsideRange;
+    }
+    plan.publishRecord = plan.keptOutsideRange == 0;
+    return plan;
+}
+
+/* The cut-in a resumed attempt exports from. Frames before advancedCutIn are credited only when the attempt that wrote
+ * them recorded EXACTLY the levels this attempt resolved; a different pair or provenance, or no record at all (an older
+ * build, a lost file), restarts from the receipt's cut-in, so one DNG sequence never mixes two RAW level pairs. */
+inline uint32_t resumeCutInForLevels( uint32_t advancedCutIn, uint32_t cutIn, const std::string &priorRecord,
+                                      const std::string &currentRecord )
+{
+    if( advancedCutIn <= cutIn ) return advancedCutIn;
+    if( priorRecord.empty() || priorRecord != currentRecord ) return cutIn;
+    return advancedCutIn;
+}
+
+/* r16 (adversary dcdaa39e A5): whether an attempt that tried the clip folder lock may write the folder. lockError is the
+ * QLockFile::LockError value after tryLock (0 NoError, 1 LockFailedError, 2 PermissionError, 3 UnknownError). */
+inline bool clipFolderLockAdmits( bool locked, int lockError )
+{
+    /* only a lock this attempt holds admits it: a lock refused for any reason (another live holder, a permission the
+     * output root denies, an unknown error) leaves the folder's single-writer guarantee unproven, so the clip fails */
+    return locked && lockError == 0;
+}
+
+/* r16 (adversary dcdaa39e A6): whether the levels record, published with the DNG properties digest atPublish, still
+ * describes every frame once the export ends with the file's digest afterExport. dng_fill_header re-reads the file for
+ * every frame, so a digest that changed (or a file created or removed) during the export means mixed frames, and an
+ * unreadable file was never known. */
+inline bool propertiesDigestStood( const std::string &atPublish, const std::string &afterExport )
+{
+    return atPublish == afterExport && afterExport != "unreadable";
+}
+
+/* r17 (adversary 25011b28 A3): headless Look Assist changes the levels the DNG writer publishes (CdngSequenceExport
+ * snapshots llrawproc's levels when it applied, and dng.c writes them over the properties file's), so the record names
+ * whether it applied: an attempt with Look Assist on never continues frames written with it off. */
+inline std::string rawLevelsRecord( int black, int white, int source, bool rawFixesEnabled, int dualIsoMode,
+                                    int codecProfile, const std::string &dngProperties, bool lookAssistApplied )
+{
+    return rawLevelsRecord( black, white, source, rawFixesEnabled, dualIsoMode, codecProfile, dngProperties )
+         + " la=" + ( lookAssistApplied ? "1" : "0" );
+}
+
+/* r17 (adversary 25011b28 A1): whether a levels record may vouch for frames written while the DNG properties file had the
+ * digest dngPropertiesAtPublish ("" when absent). The writer re-reads that file for EVERY frame (dng_fill_header), so no
+ * digest taken around the export proves which levels each frame got: a change restored before the endpoint digest, or a
+ * stop before it, left a record over mixed frames. Only a folder written with no properties file present is vouched for;
+ * with one present (or unreadable) no record is published, and a --resume rewrites the range. */
+inline bool levelsRecordMayVouch( const std::string &dngPropertiesAtPublish )
+{
+    return dngPropertiesAtPublish.empty();
+}
+
+/* r17 (adversary 25011b28 A2): what withdrawing the levels record achieved. recordGone: the record no longer exists after
+ * the removal; firstFrameGone: the first frame of the requested range no longer exists after its removal (tried only when
+ * the record stayed: a later --resume then finds the cut-in frame missing, credits nothing and rewrites every frame of the
+ * range). A record that stayed with its first frame is Held, and the caller says so instead of claiming a withdrawal. */
+enum class RecordWithdrawal { Withdrawn, FirstFrameRemoved, Held };
+inline RecordWithdrawal levelsRecordWithdrawal( bool recordGone, bool firstFrameGone )
+{
+    if( recordGone ) return RecordWithdrawal::Withdrawn;
+    return firstFrameGone ? RecordWithdrawal::FirstFrameRemoved : RecordWithdrawal::Held;
+}
+
+/* r17 (adversary 25011b28 A6): the leaf of the clip folder lock beside the folder whose leaf is folderLeafUtf8. A leaf that
+ * would pass 255 bytes (NAME_MAX on POSIX; NTFS counts UTF-16 units, never more than UTF-8 bytes) keeps a prefix cut at a
+ * UTF-8 character boundary plus "~" and a 128-bit digest of the WHOLE leaf, so every path to one folder takes one lock
+ * and two long leaves that share the prefix take two.
+ * r17b (adversary 9d33bd0c A3): any leaf containing "~" or ending with ".rawlevels.lock" is also hashed so a short stem
+ * cannot collide with a shortened long stem's "<prefix>~<digest>.rawlevels.lock". */
+inline std::string clipFolderLockLeaf( const std::string &folderLeafUtf8 )
+{
+    static const std::string suffix = ".rawlevels.lock";
+    const bool plain = folderLeafUtf8.size() + suffix.size() <= 255
+                    && folderLeafUtf8.find( '~' ) == std::string::npos
+                    && ( folderLeafUtf8.size() < suffix.size()
+                         || folderLeafUtf8.compare( folderLeafUtf8.size() - suffix.size(), suffix.size(), suffix ) != 0 );
+    if( plain ) return folderLeafUtf8 + suffix;
+    uint64_t h1 = 14695981039346656037ull;
+    uint64_t h2 = 0x9e3779b97f4a7c15ull;
+    for( const char c : folderLeafUtf8 )
+    {
+        const unsigned char b = static_cast<unsigned char>( c );
+        h1 ^= b;
+        h1 *= 1099511628211ull;
+        h2 ^= static_cast<uint64_t>( b ) + 0x9e3779b97f4a7c15ull + ( h2 << 6 ) + ( h2 >> 2 );
+        h2 *= 0xbf58476d1ce4e5b9ull;
+    }
+    h1 ^= static_cast<uint64_t>( folderLeafUtf8.size() );
+    h2 ^= static_cast<uint64_t>( folderLeafUtf8.size() ) * 0x94d049bb133111ebull;
+    static const char hex[] = "0123456789abcdef";
+    std::string digest( 32, '0' );
+    for( int i = 15; i >= 0; --i, h1 >>= 4 ) digest[static_cast<size_t>( i )] = hex[h1 & 0xF];
+    for( int i = 31; i >= 16; --i, h2 >>= 4 ) digest[static_cast<size_t>( i )] = hex[h2 & 0xF];
+    size_t keep = 255 - suffix.size() - 1 - digest.size();
+    if( keep >= folderLeafUtf8.size() ) keep = folderLeafUtf8.size();
+    else while( keep > 0 && ( static_cast<unsigned char>( folderLeafUtf8[keep] ) & 0xC0 ) == 0x80 ) --keep;
+    return folderLeafUtf8.substr( 0, keep ) + "~" + digest + suffix;
 }
 
 } // namespace batch_resume

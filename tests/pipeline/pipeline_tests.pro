@@ -62,6 +62,8 @@ SOURCES += \
     $$REPO_ROOT/platform/qt/GpuDebayer.cpp \
     $$REPO_ROOT/platform/qt/GpuFieldTelemetry.cpp \
     $$REPO_ROOT/platform/qt/GpuDeviceLossBreaker.cpp \
+    $$REPO_ROOT/platform/qt/GpuCardIdentity.cpp \
+    $$REPO_ROOT/platform/qt/PlaybackBackend.cpp \
     $$REPO_ROOT/platform/qt/GpuPreviewProcessing.cpp \
     $$REPO_ROOT/platform/qt/PlaybackPrepCpuRoute.cpp \
     $$REPO_ROOT/platform/qt/ReceiptSettings.cpp \
@@ -120,6 +122,8 @@ SOURCES += \
     $$REPO_ROOT/src/batch/ReceiptLoader.cpp \
     $$REPO_ROOT/src/batch/LookAssistAnalysis.cpp \
     $$REPO_ROOT/src/batch/ReceiptApplier.cpp \
+    $$REPO_ROOT/src/batch/RawLevelsValidator.cpp \
+    $$REPO_ROOT/tests/pipeline/test_raw_levels_pipeline.cpp \
     $$REPO_ROOT/src/batch/ReceiptGradeApplier.cpp \
     $$REPO_ROOT/src/librtprocess/src/include/librtprocesswrapper.cpp \
     $$REPO_ROOT/src/librtprocess/src/demosaic/ahd.cc \
@@ -149,6 +153,8 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_processing_filters.cpp \
     $$REPO_ROOT/tests/pipeline/test_playback_scaling.cpp \
     $$REPO_ROOT/tests/pipeline/test_crash_forensics.cpp \
+    $$REPO_ROOT/tests/pipeline/test_playback_backend_apply.cpp \
+    $$REPO_ROOT/tests/pipeline/test_playback_backend_dll_search.cpp \
     $$REPO_ROOT/tests/pipeline/test_phase3_infrastructure.cpp \
     $$REPO_ROOT/tests/pipeline/test_batch_render_stage_timing.cpp \
     $$REPO_ROOT/tests/pipeline/test_dual_iso_applied_stage_log.cpp \
@@ -217,7 +223,11 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/GpuFieldTelemetryCore.h \
     $$REPO_ROOT/platform/qt/GpuDeviceLossBreaker.h \
     $$REPO_ROOT/platform/qt/GpuDeviceLossBreakerCore.h \
+    $$REPO_ROOT/platform/qt/GpuCardIdentity.h \
     $$REPO_ROOT/platform/qt/AutomationSettings.h \
+    $$REPO_ROOT/platform/qt/DetachedThread.h \
+    $$REPO_ROOT/platform/qt/PlaybackBackend.h \
+    $$REPO_ROOT/platform/qt/PlaybackBackendPolicy.h \
     $$REPO_ROOT/platform/qt/GpuPreviewProcessing.h \
     $$REPO_ROOT/platform/qt/PlaybackPrepCpuRoute.h \
     $$REPO_ROOT/platform/qt/GpuPreviewHostRoute.h \

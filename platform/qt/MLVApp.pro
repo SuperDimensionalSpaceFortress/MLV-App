@@ -207,6 +207,8 @@ SOURCES += \
     LookLabelOverlay.cpp \
     GpuFieldTelemetry.cpp \
     GpuDeviceLossBreaker.cpp \
+    GpuCardIdentity.cpp \
+    PlaybackBackend.cpp \
         main.cpp \
         MainWindow.cpp \
     ../../src/debayer/amaze_demosaic.c \
@@ -330,6 +332,7 @@ SOURCES += \
     ../../src/batch/BatchJob.cpp \
     ../../src/batch/ReceiptLoader.cpp \
     ../../src/batch/ReceiptApplier.cpp \
+    ../../src/batch/RawLevelsValidator.cpp \
     ../../src/batch/ReceiptGradeApplier.cpp \
     ../../src/batch/LookAssistAnalysis.cpp \
     ../../src/batch/DebayerAdvisor.cpp \
@@ -406,6 +409,7 @@ HEADERS += MainWindow.h \
            PlaybackDueWakeSamples.h \
            PlaybackStartupSplit.h \
            PlaybackAudioStartPolicy.h \
+           PlaybackAvSyncPolicy.h \
            PlaybackFirstPresentIdentity.h \
            PlaybackRoutePrewarmPolicy.h \
            PlaybackRouteStagedSlotPolicy.h \
@@ -426,6 +430,7 @@ HEADERS += MainWindow.h \
            PlaybackSlotRelease.h \
            PlaybackSwapInterval.h \
            LookLabelPolicy.h \
+           RawLevelsAutoButton.h \
            ViewerIdlePolicy.h \
            ViewerCursorSurfaces.h \
            ViewerMouseRetrievalHook.h \
@@ -458,6 +463,10 @@ HEADERS += MainWindow.h \
     GpuFieldTelemetryCore.h \
     GpuDeviceLossBreaker.h \
     GpuDeviceLossBreakerCore.h \
+    GpuCardIdentity.h \
+    DetachedThread.h \
+    PlaybackBackend.h \
+    PlaybackBackendPolicy.h \
     ../../tools/gpu/igpu_cuda_error.h \
     ../../src/debayer/debayer.h \
     ../../src/debayer/helpersse2.h \
@@ -605,6 +614,8 @@ HEADERS += MainWindow.h \
     ../../src/batch/BatchResume.h \
     ../../src/batch/ReceiptLoader.h \
     ../../src/batch/ReceiptApplier.h \
+    ../../src/batch/RawLevelsValidator.h \
+    ../../src/batch/RawLevelsReceiptXml.h \
     ../../src/batch/ReceiptGradeApplier.h \
     ../../src/batch/ReceiptGradeMapping.h \
     BatchJobStore.h \

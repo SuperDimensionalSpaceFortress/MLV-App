@@ -211,6 +211,8 @@ int processingWhiteBalanceControlsForAsShotNeutral(const double[3], int *, int *
 }
 
 void getMlvRawFrameFloat(mlvObject_t *, uint64_t, float *) {}
+/* RAW-LEVELS-AUTO-DETECT-1: console tests feed the validator through its reader seam; the default reader reads nothing. */
+int getMlvRawFrameUint16Uncached(mlvObject_t *, uint64_t, uint16_t *) { return 1; }
 int getMlvRawFrameProcessedUint16(mlvObject_t *, uint64_t, uint16_t *, int * bit_shift)
 {
     if (bit_shift) {

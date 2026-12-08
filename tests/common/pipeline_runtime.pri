@@ -46,6 +46,7 @@ SOURCES += \
     $$REPO_ROOT/src/batch/ReceiptLoader.cpp \
     $$REPO_ROOT/src/batch/LookAssistAnalysis.cpp \
     $$REPO_ROOT/src/batch/ReceiptApplier.cpp \
+    $$REPO_ROOT/src/batch/RawLevelsValidator.cpp \
     $$REPO_ROOT/src/librtprocess/src/include/librtprocesswrapper.cpp \
     $$REPO_ROOT/src/librtprocess/src/demosaic/ahd.cc \
     $$REPO_ROOT/src/librtprocess/src/demosaic/amaze.cc \

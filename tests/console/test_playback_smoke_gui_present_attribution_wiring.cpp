@@ -985,7 +985,8 @@ TEST(GuiPresentAttributionWiring, RegionImageSplitsIntoFromImageAndViewport)
     ASSERT_FALSE(body.isEmpty());
     // Each call is timed on the region clock, and only the cache-miss fromImage is charged.
     const int vpStart = body.indexOf(QStringLiteral("const qint64 prepRegionImageViewportStartNs = prepRegionClock.nsecsElapsed();"));
-    const int vpCall = body.indexOf(QStringLiteral("imagePresentedByViewport = GpuDisplayViewport::presentImage( ui->graphicsView,"));
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r11 (p24-A4) stamps the hand-off at the presenter's return: the call sits inside notePresentHandOff
+    const int vpCall = body.indexOf(QStringLiteral("imagePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentImage( ui->graphicsView,"));
     const int vpEnd = body.indexOf(QStringLiteral("prepRegionImageViewportMs = prepRegionElapsedMs( prepRegionImageViewportStartNs );"));
     ASSERT_TRUE(vpStart >= 0);
     ASSERT_TRUE(vpCall > vpStart);

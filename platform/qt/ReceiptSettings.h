@@ -70,6 +70,16 @@ public:
     void setAgx( bool on )                    {m_agx = on;}
     void setRawWhite( int value )             {m_rawWhite = value;}
     void setRawBlack( int value )             {m_rawBlack = value;}
+    // RAW-LEVELS-AUTO-DETECT-1 provenance of rawBlack/rawWhite (rawlevels::Source: 0 legacy/unknown, 1 auto, 2 user,
+    // 3 header pinned, 4 pasted, 5 validation off). Written only when the source or the validator version is non-zero.
+    void setRawLevelsSource( int value )            {m_rawLevelsSource = value;}
+    void setRawLevelsHeaderBlack( int value )       {m_rawLevelsHeaderBlack = value;}
+    void setRawLevelsHeaderWhite( int value )       {m_rawLevelsHeaderWhite = value;}
+    void setRawLevelsMeasuredBlack( int value )     {m_rawLevelsMeasuredBlack = value;}
+    void setRawLevelsMeasuredWhite( int value )     {m_rawLevelsMeasuredWhite = value;}
+    void setRawLevelsVerdict( const QString &value ){m_rawLevelsVerdict = value;}
+    void setRawLevelsValidatorVersion( int value )  {m_rawLevelsValidatorVersion = value;}
+    void setRawLevelsClipKey( const QString &value ){m_rawLevelsClipKey = value;}
     void setLookAssistEnabled( bool on )      {m_lookAssistEnabled = on;}
     // "classic" / "cinematic"; empty = not recorded (Classic). Written to the receipt only when non-empty AND not
     // "classic" (a Classic receipt stays byte-identical to master's; the compare is on the normalised lower-case name).
@@ -248,6 +258,14 @@ public:
     bool agx( void ){return m_agx;}
     int rawWhite( void ) {return m_rawWhite;}
     int rawBlack( void ) {return m_rawBlack;}
+    int rawLevelsSource( void ) {return m_rawLevelsSource;}
+    int rawLevelsHeaderBlack( void ) {return m_rawLevelsHeaderBlack;}
+    int rawLevelsHeaderWhite( void ) {return m_rawLevelsHeaderWhite;}
+    int rawLevelsMeasuredBlack( void ) {return m_rawLevelsMeasuredBlack;}
+    int rawLevelsMeasuredWhite( void ) {return m_rawLevelsMeasuredWhite;}
+    QString rawLevelsVerdict( void ) {return m_rawLevelsVerdict;}
+    int rawLevelsValidatorVersion( void ) {return m_rawLevelsValidatorVersion;}
+    QString rawLevelsClipKey( void ) {return m_rawLevelsClipKey;}
     bool lookAssistEnabled( void ) {return m_lookAssistEnabled;}
     QString lookAssistFlavor( void ) {return m_lookAssistFlavor;}
     bool lookAssistBaselineValid( void ) {return m_lookAssistBaselineValid;}
@@ -377,6 +395,14 @@ private:
     bool m_agx;
     int m_rawWhite;
     int m_rawBlack;
+    int m_rawLevelsSource;
+    int m_rawLevelsHeaderBlack;
+    int m_rawLevelsHeaderWhite;
+    int m_rawLevelsMeasuredBlack;
+    int m_rawLevelsMeasuredWhite;
+    QString m_rawLevelsVerdict;
+    int m_rawLevelsValidatorVersion;
+    QString m_rawLevelsClipKey;
     bool m_lookAssistEnabled;
     QString m_lookAssistFlavor;
     bool m_lookAssistBaselineValid;

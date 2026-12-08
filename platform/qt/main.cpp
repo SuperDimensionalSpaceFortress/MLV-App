@@ -8,6 +8,7 @@
 #include "MainWindow.h"
 #include "MyApplication.h"
 #include "CrashForensics.h"
+#include "PlaybackBackend.h"
 #include "GpuFieldTelemetry.h"
 #include "GpuDeviceLossBreaker.h"
 #include "Phase3Mode.h"
@@ -541,6 +542,11 @@ static int runBatch(QCoreApplication &app)
         QStringLiteral("Skip clips whose DNG output already matches expected frame count."));
     parser.addOption(resumeOpt);
 
+    QCommandLineOption noRawLevelsValidateOpt(
+        QStringLiteral("no-raw-levels-validate"),
+        QStringLiteral("Do not validate-and-fix RAW black/white levels from the clip data (the receipt's levels and header are used as they are)."));
+    parser.addOption(noRawLevelsValidateOpt);
+
     QCommandLineOption maxFramesOpt(
         QStringLiteral("max-frames"),
         QStringLiteral("Limit each batch export to at most this many frames after receipt cut-in/cut-out resolution."),
@@ -909,6 +915,7 @@ static int runBatch(QCoreApplication &app)
     BatchContext::setReceiptPath(receiptPath);
     BatchContext::setUseDefaultReceipt(useDefaultReceipt);
     BatchContext::setResumeEnabled(resume);
+    BatchContext::setRawLevelsValidate(!parser.isSet(noRawLevelsValidateOpt));
     BatchContext::setMaxFrames(static_cast<uint32_t>(maxFrames));
     BatchContext::setCdngCodecOffset(cdngCodecOffset);
     BatchContext::setExportFormatRequest(exportRequest);
@@ -2094,10 +2101,10 @@ int main(int argc, char *argv[])
     const bool normal_gui =
         !batch && !trim_mlv && !profile_playback && !gui_playback_smoke && !hasReceiptParityFlag(argc, argv);
 
-    if (normal_gui && CrashForensics::cudaPlaybackProfilingSettingsEnabled())
-    {
-        CrashForensics::applyCudaPlaybackProfilingEnvironment(true);
-    }
+    // PLAYBACK-BACKEND-SETTING-UI-1: the user's Playback Backend setting (and the profiling preset, applied exactly as before)
+    // is decided here, once: after the safe-start breaker above (a suppressed session makes no CUDA call) and before the
+    // QT_OPENGL / AA_ShareOpenGLContexts decisions below, which read the environment it sets.
+    if (normal_gui) playback_backend::applyAtStartup(automationRun, hasGpuRelatedFlag(argc, argv));
 
     // Bug A on-screen present A/B (software-GL diagnostic): AA_UseSoftwareOpenGL loads
     // llvmpipe, removing the dGPU cross-adapter present entirely -- a decisive test of
@@ -2170,6 +2177,9 @@ int main(int argc, char *argv[])
     }
 
     MyApplication a(argc, argv);
+    // PLAYBACK-BACKEND-SETTING-UI-1 r4: a device loss the startup probe above delivered before the application existed is
+    // handled now (notice, RecentLosses, safe-start flag), queued to this thread's event loop.
+    if (!batch && !trim_mlv) GpuDeviceLossBreaker::deliverPendingSessionLoss();
     if (sharedOpenGlContexts)
     {
         qInfo() << "GPU OpenGL context sharing enabled for opt-in GPU presentation paths.";
