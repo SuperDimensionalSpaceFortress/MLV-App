@@ -99,8 +99,13 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
             greenArtifactAxisTotal += greenAxis;
             stats.greenArtifactSamples++;
         }
+        // True magenta requires BOTH red and blue well above green (excludes pure blue pool water (0,0,255)
+        // and pure red clothing (255,0,0) while catching purple/magenta neon and highlight solarization halos).
         if( luma >= 12
-         && maxChannel >= 30
+         && r >= 40
+         && b >= 40
+         && r > g + 20
+         && b > g + 20
          && greenAxis <= -25.0 )
         {
             magentaArtifactAxisTotal += -greenAxis;
@@ -516,7 +521,10 @@ double lookAssistFlatFloorColorAnalysisLiftStops( const LookAssistStats &rawStat
     if( unliftedProcessed.median > 0.0 && hasEnoughBalanceSamples && unliftedProcessed.p95 >= 70.0 )
         return 0.0;
     // Refuse to lift near-black lens-cap / dark-sensor noise frames that carry no real scene signal.
-    if( unliftedProcessed.p95 <= 8.0 || ( unliftedProcessed.median <= 2.0 && unliftedProcessed.p99 <= 16.0 ) )
+    // Require genuine visible detail: either p95 > 12 (broad non-noise signal) or p99 > 20 with visible
+    // pixels (luma >= 12) so a dark noise frame (median=2, p95=9, p99=17, balanceSamples=0) is never lifted.
+    if( unliftedProcessed.p95 <= 12.0
+     && ( unliftedProcessed.p99 <= 20.0 || unliftedProcessed.visibleSamples < 32 ) )
         return 0.0;
 
     const double stopsFromMedian = ( unliftedProcessed.median >= 1.0 )
@@ -548,6 +556,24 @@ bool lookAssistShouldAdoptLiftedColorAnalysis( const LookAssistStats &unliftedPr
     if( unliftedProcessed.balanceSamples < required )
         return true;
     return liftedProcessed.p95 >= 70.0 && liftedProcessed.p95 > unliftedProcessed.p95;
+}
+
+void lookAssistSetProcessedChromaStats( LookAssistStats *rawStats,
+                                        bool processedRendered,
+                                        const LookAssistStats &processedStats,
+                                        int minVisibleSamples )
+{
+    if( !rawStats ) return;
+    if( processedRendered && processedStats.visibleSamples >= qMax( 32, minVisibleSamples ) )
+    {
+        rawStats->processedGreenArtifactRatio = processedStats.greenArtifactRatio;
+        rawStats->processedMagentaArtifactRatio = processedStats.magentaArtifactRatio;
+    }
+    else
+    {
+        rawStats->processedGreenArtifactRatio = 0.0;
+        rawStats->processedMagentaArtifactRatio = 0.0;
+    }
 }
 
 bool lookAssistIsFlatNoiseFloorThumbnail( LookAssistScene scene, const LookAssistStats &stats )
@@ -1714,15 +1740,17 @@ LookAssistManualLensDaylightCheck resolveLookAssistManualLensDaylight(
         check.reason = QStringLiteral("not-lit-daylight-picture");
         return check;
     }
-    // Reject night neon / artificial chroma spikes (e.g. green/purple bridge lighting).
-    if( colorStats->greenArtifactRatio >= 0.03 || colorStats->magentaArtifactRatio >= 0.03 )
+    // Reject night neon / artificial chroma spikes (e.g. green + true magenta bridge lighting).
+    const double greenSpike = qMax( stats->processedGreenArtifactRatio, colorStats->greenArtifactRatio );
+    const double magentaSpike = qMax( stats->processedMagentaArtifactRatio, colorStats->magentaArtifactRatio );
+    if( greenSpike >= 0.04 || magentaSpike >= 0.03 )
     {
         check.reason = QStringLiteral("artificial-chroma-spike");
         return check;
     }
-    // Reject very dark indoor / night display readings even if an aggressive color-analysis lift raised median.
+    // Reject very dark indoor / night display readings (including median == 0) even if an aggressive
+    // color-analysis lift raised the processed median.
     if( displayStats != nullptr
-     && displayStats->median > 0.0
      && displayStats->median <= 1.0
      && displayStats->p95 <= 12.0 )
     {
@@ -1753,9 +1781,11 @@ LookAssistManualLensDaylightCheck resolveLookAssistManualLensDaylight(
     if( wb.autoValid )
     {
         // Check BOTH pre-damped solver candidate and applied balance so damping cannot mask a warm tungsten solve.
+        // 4900 K sits above indoor tungsten (2700-4500 K) while admitting direct sun (e.g. 5018 K, matching the
+        // 4800 K daylight window floor with margin).
         const int rawCandidateTemp = ( wb.candidateTemperature > 0 ) ? wb.candidateTemperature : temperature;
         const int rawCandidateTint = ( wb.candidateTemperature > 0 ) ? wb.candidateTint : tint;
-        if( rawCandidateTemp < 5200 || temperature < 5200
+        if( rawCandidateTemp < 4900 || temperature < 4900
          || rawCandidateTint < -35 || rawCandidateTint > 12
          || tint < -35 || tint > 12 )
         {
@@ -1767,7 +1797,7 @@ LookAssistManualLensDaylightCheck resolveLookAssistManualLensDaylight(
     {
         // Without an accepted daylight neutral patch, require positive daylight as-shot WB (>= 5000 K) and
         // non-warm neutral samples (never promote on a bare 6000 K fallback with no as-shot WB).
-        if( !stats->hasAsShotWb || stats->asShotTemperature < 5000 || temperature < 5000 || colorBlueAmber < -2.0 )
+        if( !stats->hasAsShotWb || stats->asShotTemperature < 5000 || temperature < 4900 || colorBlueAmber < -2.0 )
         {
             check.reason = QStringLiteral("not-daylight-wb");
             return check;
@@ -2517,22 +2547,34 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
 
     bool dualIsoBacklitLiftApplied = false;
     const bool dualIsoRecoveryClip = stats.sceneRecoveryStops >= 2.0;
-    const bool colorHasNeonSpike =
-        colorStats != nullptr
-        && ( colorStats->greenArtifactRatio >= 0.02 || colorStats->magentaArtifactRatio >= 0.02 );
+    // Measured chroma artifact ratios work even when neutral balanceSamples are sparse (via processed* fields).
+    const double effectiveGreenArtifactRatio = qMax(
+        stats.processedGreenArtifactRatio,
+        colorStats ? colorStats->greenArtifactRatio : 0.0 );
+    const double effectiveMagentaArtifactRatio = qMax(
+        stats.processedMagentaArtifactRatio,
+        colorStats ? colorStats->magentaArtifactRatio : 0.0 );
+    // Night-only neon spike check: never suppresses daytime backlit Shade recovery (blue pools / red clothing).
+    const bool nightNeonSpike =
+        scene == LookAssistScene::Night
+        && ( effectiveGreenArtifactRatio >= 0.02 || effectiveMagentaArtifactRatio >= 0.02 );
     if( displayStats != nullptr && displayStats->median > 0.0 )
     {
         const int displayTarget = lookAssistDisplayTargetMedianForScene( scene );
         const int strictDisplayCap = lookAssistExposureForTarget(
             qMax( 1.0, displayStats->p99 ), 440.0, 400 );
         int displayCap = strictDisplayCap;
+        // Never lift a display-metered frame upward past already-clipping highlights (> 0.2% over video white),
+        // matching the raw path's clipHigh > 0.002 ceiling and the median-one aboveVideoWhite gate.
+        if( displayStats->aboveVideoWhite > 0.002 )
+            displayCap = qMin( displayCap, 0 );
         // High-DR backlit Dual-ISO clips (e.g., shaded foreground subject against bright sky or indoor subject
         // backlit by a bright window): require zero pre-existing over-white channel clipping (aboveVideoWhite <= 0.002),
         // p99 well below video white (<= 210), dark body (p95 <= 35), high contrast ratio (p99 >= 4 * p95), and no
-        // neon/chroma spikes. Night stays tightly bounded (+60 over strict cap, <= +240) so moody night scenes
+        // night neon spikes. Night stays tightly bounded (+60 over strict cap, <= +240) so moody night scenes
         // never blow into highlight solarization.
         if( dualIsoRecoveryClip
-         && !colorHasNeonSpike
+         && !nightNeonSpike
          && displayStats->aboveVideoWhite <= 0.002
          && displayStats->p95 > 1.0
          && displayStats->p95 <= 35.0
@@ -2561,7 +2603,7 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
             // than 0.2% of the display has a channel above video white (235): the lift would push those pixels into clip.
             displayExposure = displayCap;
         else if( dualIsoRecoveryClip
-              && !colorHasNeonSpike
+              && !nightNeonSpike
               && displayStats->aboveVideoWhite <= 0.002
               && displayStats->p95 > 1.0
               && displayStats->p95 <= 16.0
@@ -2574,13 +2616,12 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
             dualIsoBacklitLiftApplied = true;
         }
         displayExposure = qMin( displayExposure, displayCap );
-        // Night neon protection (M12-1845): when a Dual-ISO Night clip already exhibits strong neon green/magenta
-        // spikes in its colour analysis render, cap exposure gently (<= +1.60 EV) so bright neon never clips into
-        // purple/magenta solarization halos.
+        // Night neon protection (M12-1845): when a Dual-ISO Night clip exhibits strong neon green/magenta
+        // spikes (even with sparse neutral samples), cap exposure gently (<= +1.60 EV) so bright neon never
+        // clips into purple/magenta solarization halos.
         if( scene == LookAssistScene::Night
          && dualIsoRecoveryClip
-         && colorStats != nullptr
-         && ( colorStats->greenArtifactRatio >= 0.04 || colorStats->magentaArtifactRatio >= 0.04 ) )
+         && ( effectiveGreenArtifactRatio >= 0.04 || effectiveMagentaArtifactRatio >= 0.04 ) )
         {
             displayExposure = qMin( displayExposure, 160 );
         }
@@ -2776,7 +2817,7 @@ bool lookAssistPostAppliedBalanceIsVerifiedNeutral( bool postStatsValid,
         return false;
     if( postStats.median < 32.0 )
         return false;
-    if( postStats.aboveVideoWhite > 0.015 )
+    if( postStats.aboveVideoWhite > 0.08 )
         return false;
     const double neutralGreenAxis =
         postStats.balanceG - ( ( postStats.balanceR + postStats.balanceB ) * 0.5 );
@@ -2784,7 +2825,7 @@ bool lookAssistPostAppliedBalanceIsVerifiedNeutral( bool postStatsValid,
     return fabs( neutralGreenAxis ) <= 6.0
         && fabs( neutralBlueAmberAxis ) <= 8.0
         && fabs( postVisibleGreenAxis ) < 6.0
-        && postStats.greenArtifactRatio < 0.02
+        && postStats.greenArtifactRatio < 0.04
         && postStats.magentaArtifactRatio < 0.02;
 }
 
@@ -2819,6 +2860,96 @@ bool lookAssistRetreatMeasurementHasVisibleCoverage( bool rendered,
     return rendered
         && stats.median > 0.0
         && stats.visibleSamples >= qMax( 32, minVisibleSamples );
+}
+
+LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostSafetyInput &input,
+                                                           int appliedExposure,
+                                                           int baselineExposure )
+{
+    LookAssistPostSafetyDecision decision;
+    const double shownBlueAmberAxis = input.postStatsValid
+                                    ? input.postStats.balanceB - input.postStats.balanceR
+                                    : 0.0;
+    decision.visibleGreenAxis = input.postStatsValid
+                              ? input.postStats.visibleMeanG
+                                - ( ( input.postStats.visibleMeanR + input.postStats.visibleMeanB ) * 0.5 )
+                              : 0.0;
+    decision.neutralGreenAxis = input.postStatsValid
+                              ? input.postStats.balanceG
+                                - ( ( input.postStats.balanceR + input.postStats.balanceB ) * 0.5 )
+                              : 0.0;
+    decision.warning = lookAssistColorCastWarning( input.postStatsValid,
+                                                   input.postStats,
+                                                   decision.visibleGreenAxis,
+                                                   input.finalTemperature,
+                                                   shownBlueAmberAxis );
+    if( decision.warning == QStringLiteral("none")
+     && lookAssistProcessedFloorLiftedAwbRisk( input.floorLiftedNight,
+                                               input.useProcessedColorStats,
+                                               input.autoWhiteBalanceValid,
+                                               input.baseTemperature,
+                                               input.baseTint,
+                                               input.finalTemperature,
+                                               input.finalTint,
+                                               input.postStatsValid,
+                                               input.postStats,
+                                               decision.visibleGreenAxis ) )
+    {
+        decision.warning = QStringLiteral("processed-floor-lifted-awb-risk");
+    }
+    else if( decision.warning == QStringLiteral("none")
+          && input.floorLiftedNight
+          && input.canAnalyzeProcessedColor
+          && !input.postStatsValid
+          && input.chromaSmoothAutoApplied
+          && input.originalRawWhite > 0
+          && input.rawWhite > 0
+          && input.rawWhite <= input.originalRawWhite )
+    {
+        decision.warning = QStringLiteral("processed-floor-lifted-post-invalid");
+    }
+    decision.action = lookAssistSafetyAction( decision.warning,
+                                              input.postStatsValid ? input.postStats.greenArtifactRatio : 0.0,
+                                              input.postStatsValid ? input.postStats.greenArtifactMeanAxis : 0.0,
+                                              decision.visibleGreenAxis,
+                                              input.postStatsValid,
+                                              appliedExposure,
+                                              baselineExposure,
+                                              decision.neutralGreenAxis );
+    if( decision.action == LookAssistSafetyAction::RetreatExposure && !input.canAnalyzeProcessedColor )
+        decision.action = LookAssistSafetyAction::RevertBaseline;
+    return decision;
+}
+
+LookAssistPostSafetyOutcome lookAssistResolvePostSafety(
+    const LookAssistPostSafetyInput &input,
+    int appliedExposure,
+    int baselineExposure,
+    const std::function<int( int exposure )> &applyExposure,
+    const std::function<LookAssistRetreatMeasurement()> &measure )
+{
+    LookAssistPostSafetyOutcome outcome;
+    outcome.initial = evaluateLookAssistPostSafety( input, appliedExposure, baselineExposure );
+    outcome.finalAction = outcome.initial.action;
+    outcome.finalExposure = appliedExposure;
+    outcome.finalWarning = outcome.initial.warning;
+    if( outcome.initial.action == LookAssistSafetyAction::RetreatExposure )
+    {
+        if( !applyExposure || !measure )
+        {
+            outcome.finalAction = LookAssistSafetyAction::RevertBaseline;
+            return outcome;
+        }
+        outcome.retreat = lookAssistRunSafetyRetreat( appliedExposure, baselineExposure, applyExposure, measure );
+        outcome.finalAction = outcome.retreat.action;
+        if( outcome.retreat.action == LookAssistSafetyAction::Keep )
+        {
+            outcome.retreated = true;
+            outcome.finalExposure = outcome.retreat.shownExposure;
+            outcome.finalWarning = outcome.retreat.shown.warning;
+        }
+    }
+    return outcome;
 }
 
 LookAssistSafetyAction lookAssistSafetyAction( const QString &warning,

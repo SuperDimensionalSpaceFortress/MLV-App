@@ -1173,6 +1173,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             processedRendered &&
             processedColorStats.median > 0.0 &&
             processedColorStats.balanceSamples >= minColorBalanceSamples;
+        lookAssistSetProcessedChromaStats( &stats, processedRendered, processedColorStats, minColorBalanceSamples );
     }
 
     // The same display-space exposure meter the GUI runs, at every playback scale: batch export lands on the
@@ -1409,10 +1410,148 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     receipt->setLookAssistBaselineValid( true );
     // Film's colour grade, after the preset (its tone is already in the sliders above). The baseline restore at the top of
     // this pass put the user's curve back, so the decision is made against the user's own curve.
-    const QString filmGrade = applyHeadlessLookAssistFilmGrade( receipt, scene, flavor );
+    QString filmGrade = applyHeadlessLookAssistFilmGrade( receipt, scene, flavor );
+
+    // Unified post-apply safety & exposure retreat (matches GUI sync & async via lookAssistResolvePostSafety).
+    bool headlessSafetyFallback = false;
+    if( canAnalyzeProcessedColor )
+    {
+        const int minColorBalanceSamples = qMax( 32, ( colorWidth * colorHeight ) / 100 );
+        const bool floorLiftedNight = lookAssistIsFloorLiftedNightThumbnail( scene, stats );
+        const int baselineExposure = receipt->lookAssistBaselineValid()
+                                   ? receipt->lookAssistBaselineExposure()
+                                   : preset.exposure;
+        const int headlessRawWhite = receipt->rawWhite() != -1
+                                   ? receipt->rawWhite()
+                                   : static_cast<int>( getMlvWhiteLevel( mlvObject ) );
+        const int headlessOriginalRawWhite = static_cast<int>( getMlvOriginalWhiteLevel( mlvObject ) );
+        auto renderHeadlessPost = [&]( int testExposure, LookAssistStats *outStats ) -> bool
+        {
+            processingObject_t *clone = processingCloneForAnalysis( processingObject );
+            if( !clone ) return false;
+            ReceiptSettings probeReceipt = *receipt;
+            probeReceipt.setExposure( qBound( -400, testExposure, 400 ) );
+            applyLookAssistGradeToProcessing( &probeReceipt, clone );
+            processingSetWhiteBalance( clone, finalTemperature, finalTint / 10.0 );
+            QByteArray postThumb;
+            postThumb.resize( colorWidth * colorHeight * 3 );
+            const int rendered = get_area_average_downscale_thumnail_with_processing(
+                mlvObject, frameIndex, colorDownscaleFactor, 1, clone, nullptr,
+                reinterpret_cast<unsigned char *>( postThumb.data() ) );
+            processingFreeClone( clone );
+            if( !rendered )
+            {
+                *outStats = LookAssistStats();
+                return false;
+            }
+            *outStats = analyzeLookAssistThumbnail(
+                reinterpret_cast<const unsigned char *>( postThumb.constData() ),
+                colorWidth, colorHeight );
+            return true;
+        };
+
+        LookAssistStats postStats;
+        const bool postRendered = renderHeadlessPost( preset.exposure, &postStats );
+        const bool postStatsValid =
+            postRendered && postStats.median > 0.0 && postStats.balanceSamples >= minColorBalanceSamples;
+        LookAssistPostSafetyInput safetyInput;
+        safetyInput.floorLiftedNight = floorLiftedNight;
+        safetyInput.canAnalyzeProcessedColor = canAnalyzeProcessedColor;
+        safetyInput.useProcessedColorStats = useProcessedColorStats;
+        safetyInput.autoWhiteBalanceValid = autoWhiteBalanceValid;
+        safetyInput.chromaSmoothAutoApplied = chromaSmoothAutoApplied;
+        safetyInput.baseTemperature = baseTemperature;
+        safetyInput.baseTint = baseTint;
+        safetyInput.finalTemperature = finalTemperature;
+        safetyInput.finalTint = finalTint;
+        safetyInput.rawWhite = headlessRawWhite;
+        safetyInput.originalRawWhite = headlessOriginalRawWhite;
+        safetyInput.postStatsValid = postStatsValid;
+        safetyInput.postStats = postStats;
+
+        int currentProbeExposure = preset.exposure;
+        const LookAssistPostSafetyOutcome safetyOutcome = lookAssistResolvePostSafety(
+            safetyInput,
+            preset.exposure,
+            baselineExposure,
+            [&]( int exp ) -> int
+            {
+                currentProbeExposure = qBound( -400, exp, 400 );
+                return currentProbeExposure;
+            },
+            [&]() -> LookAssistRetreatMeasurement
+            {
+                LookAssistRetreatMeasurement m;
+                LookAssistStats rungStats;
+                const bool rungRendered = renderHeadlessPost( currentProbeExposure, &rungStats );
+                const bool hasBalance =
+                    rungRendered && rungStats.median > 0.0 && rungStats.balanceSamples >= minColorBalanceSamples;
+                const bool hasVisible =
+                    lookAssistRetreatMeasurementHasVisibleCoverage( rungRendered, rungStats, minColorBalanceSamples );
+                m.valid = hasBalance || hasVisible;
+                m.stats = rungStats;
+                LookAssistPostSafetyInput rungInput = safetyInput;
+                rungInput.postStatsValid = m.valid;
+                rungInput.postStats = rungStats;
+                if( !hasBalance && hasVisible )
+                {
+                    // Dark visible rung without neutral balance samples: check ordinary cast AND floor-lifted AWB risk.
+                    m.visibleGreenAxis =
+                        rungStats.visibleMeanG - ( ( rungStats.visibleMeanR + rungStats.visibleMeanB ) * 0.5 );
+                    m.warning = lookAssistColorCastWarning( true, rungStats, m.visibleGreenAxis, finalTemperature, 0.0 );
+                    if( m.warning == QStringLiteral("none")
+                     && lookAssistProcessedFloorLiftedAwbRisk( floorLiftedNight, useProcessedColorStats,
+                                                               autoWhiteBalanceValid, baseTemperature, baseTint,
+                                                               finalTemperature, finalTint, false, rungStats,
+                                                               m.visibleGreenAxis ) )
+                    {
+                        m.warning = QStringLiteral("processed-floor-lifted-awb-risk");
+                    }
+                }
+                else
+                {
+                    const LookAssistPostSafetyDecision rungDecision =
+                        evaluateLookAssistPostSafety( rungInput, currentProbeExposure, baselineExposure );
+                    m.visibleGreenAxis = rungDecision.visibleGreenAxis;
+                    m.warning = rungDecision.warning;
+                }
+                return m;
+            } );
+
+        if( safetyOutcome.finalAction == LookAssistSafetyAction::Keep && safetyOutcome.retreated )
+        {
+            preset.exposure = safetyOutcome.finalExposure;
+            receipt->setExposure( preset.exposure );
+        }
+        else if( safetyOutcome.finalAction == LookAssistSafetyAction::RevertBaseline )
+        {
+            headlessSafetyFallback = true;
+            restoreHeadlessLookAssistBaseline( receipt );
+            if( chromaSmoothAutoApplied )
+            {
+                const int chromaSmoothBefore = qBound( 0, receipt->lookAssistBaselineChromaSmooth(), 3 );
+                receipt->setChromaSmooth( chromaSmoothBefore );
+                llrpSetChromaSmoothMode( mlvObject, chromaSmoothBefore );
+                llrpResetFpmStatus( mlvObject );
+                llrpResetBpmStatus( mlvObject );
+            }
+            receipt->setLookAssistFlavor( QStringLiteral("classic") );
+            preset.exposure = receipt->exposure();
+            finalTemperature = receipt->temperature() == -1 ? baseTemperature : receipt->temperature();
+            finalTint = receipt->tint();
+            filmGrade = QStringLiteral("none");
+            BatchLogger::out( QStringLiteral(
+                "[BATCH] LOOK_ASSIST safety_fallback frame=%1 warning=%2 decision=%3\n" )
+                .arg( frameIndex )
+                .arg( safetyOutcome.finalWarning )
+                .arg( autoWhiteBalanceDecision ) );
+        }
+    }
     // Appended after flavor=, and only for Film, Vision50d and Alexa, so a Classic or Cinematic line stays byte-identical. No '%'
     // in it.
-    const QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();
+    QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();
+    if( headlessSafetyFallback )
+        filmGradeLogTail.clear();
 
     processingSetWhiteBalance( processingObject, finalTemperature, finalTint / 10.0 );
     resetMlvCache( mlvObject );

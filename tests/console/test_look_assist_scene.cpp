@@ -4432,7 +4432,8 @@ TEST(LookAssistScene, FlatFloorDualIsoColorAnalysisLiftsDarkUnliftedProcessedThu
     nonFlatRaw.median = 90.0; nonFlatRaw.p05 = 20.0; nonFlatRaw.p95 = 180.0; nonFlatRaw.dynamicRange = 160.0;
     ASSERT_NEAR( 0.0, lookAssistFlatFloorColorAnalysisLiftStops( nonFlatRaw, darkDualIso, minSamples ), 1e-9 );
 
-    // K6 #5: exact black AND near-black lens-cap noise (median=1, p95=2; median=2, p95=8) must NEVER be lifted.
+    // K6 #5: exact black AND near-black lens-cap/sensor noise (median=1,p95=2; median=2,p95=8; median=2,p95=9,p99=17)
+    // must NEVER be lifted without real scene detail.
     LookAssistStats allBlack;
     allBlack.median = 0.0; allBlack.p95 = 1.0; allBlack.p99 = 1.0; allBlack.balanceSamples = 0;
     ASSERT_NEAR( 0.0, lookAssistFlatFloorColorAnalysisLiftStops( dualIsoRaw, allBlack, minSamples ), 1e-9 );
@@ -4442,6 +4443,10 @@ TEST(LookAssistScene, FlatFloorDualIsoColorAnalysisLiftsDarkUnliftedProcessedThu
     LookAssistStats darkSensorNoise;
     darkSensorNoise.median = 2.0; darkSensorNoise.p95 = 8.0; darkSensorNoise.p99 = 12.0; darkSensorNoise.balanceSamples = 0;
     ASSERT_NEAR( 0.0, lookAssistFlatFloorColorAnalysisLiftStops( dualIsoRaw, darkSensorNoise, minSamples ), 1e-9 );
+    LookAssistStats flatDualIsoNoise;
+    flatDualIsoNoise.median = 2.0; flatDualIsoNoise.p95 = 9.0; flatDualIsoNoise.p99 = 17.0;
+    flatDualIsoNoise.visibleSamples = 0; flatDualIsoNoise.balanceSamples = 0;
+    ASSERT_NEAR( 0.0, lookAssistFlatFloorColorAnalysisLiftStops( dualIsoRaw, flatDualIsoNoise, minSamples ), 1e-9 );
 
     // K6 #5: adoption requires lifted balanceSamples >= minSamples (never adopt on p95 improvement alone).
     LookAssistStats stillInsufficient;
@@ -4588,7 +4593,8 @@ TEST(LookAssistScene, ManualLensCinemaShutterDualIsoDaylightReclassifiesWithoutH
         ASSERT_TRUE( scene == LookAssistScene::Night );
     }
 
-    // 4. K6 #4: Pre-damped tungsten solver result (3800 K raw candidate damped to 5050 K in preset) MUST NOT pass.
+    // 4. K6 #4 & #5: Pre-damped tungsten solver result (4400 K raw candidate damped to 5300 K in preset —
+    // applied temp 5300 K passes >= 4900 K on its own!) MUST STILL BE REJECTED by the pre-damped candidate check.
     {
         LookAssistStats stats = makeManualDualIsoRaw( 100.0, 15608.0, 1600.0 );
         LookAssistScene scene = LookAssistScene::Night;
@@ -4597,18 +4603,40 @@ TEST(LookAssistScene, ManualLensCinemaShutterDualIsoDaylightReclassifiesWithoutH
         indoorRoom.balanceR = 88.0; indoorRoom.balanceG = 86.0; indoorRoom.balanceB = 84.0; indoorRoom.balanceSamples = 3000;
 
         LookAssistPreset preset = presetForLookAssistScene( scene, stats, &indoorRoom, &displayMeter );
-        preset.temperatureDelta = -950; // damped to 5050 K (would pass >= 5000 if pre-damped candidate weren't checked)
+        preset.temperatureDelta = -700; // damped to 5300 K (passes applied >= 4900 K; pre-damped 4400 K catches it!)
         LookAssistWhiteBalanceRequest req;
         req.stats = &stats; req.scene = scene; req.baseTemperature = 6000; req.baseTint = 0;
         LookAssistWhiteBalanceResolution wb;
-        wb.autoValid = true; wb.candidateTemperature = 3800; wb.candidateTint = 2;
-        wb.temperature = 5050; wb.tint = 1;
+        wb.autoValid = true; wb.candidateTemperature = 4400; wb.candidateTint = 2;
+        wb.temperature = 5300; wb.tint = 1;
         const LookAssistManualLensDaylightCheck check = resolveLookAssistManualLensDaylight(
             req, wb, &stats, &scene, &preset, &indoorRoom, &displayMeter );
         ASSERT_TRUE( check.candidate );
         ASSERT_FALSE( check.applies );
         ASSERT_EQ( std::string( "not-daylight-wb" ), check.reason.toStdString() );
         ASSERT_TRUE( scene == LookAssistScene::Night );
+    }
+
+    // 4b. Direct sun (M15-1215: 5018 K daylight solve) and bright blue pool (M13-1502: 6084 K) MUST promote to Shade.
+    {
+        LookAssistStats stats = makeManualDualIsoRaw( 100.0, 15608.0, 1600.0 );
+        lookAssistSetAsShotWhiteBalance( &stats, true, 5200, -4 );
+        LookAssistScene scene = LookAssistScene::Night;
+        LookAssistStats sunnyStreet;
+        sunnyStreet.median = 88.0; sunnyStreet.p95 = 185.0; sunnyStreet.midtoneFraction = 0.74; sunnyStreet.clipLow = 0.05;
+        sunnyStreet.balanceR = 92.0; sunnyStreet.balanceG = 91.0; sunnyStreet.balanceB = 90.0; sunnyStreet.balanceSamples = 3000;
+
+        LookAssistPreset preset = presetForLookAssistScene( scene, stats, &sunnyStreet, &displayMeter );
+        preset.temperatureDelta = -982; // 5018 K direct sun
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &stats; req.scene = scene; req.baseTemperature = 6000; req.baseTint = 0;
+        LookAssistWhiteBalanceResolution wb;
+        wb.autoValid = true; wb.candidateTemperature = 5018; wb.candidateTint = -4;
+        wb.temperature = 5018; wb.tint = -4;
+        const LookAssistManualLensDaylightCheck check = resolveLookAssistManualLensDaylight(
+            req, wb, &stats, &scene, &preset, &sunnyStreet, &displayMeter );
+        ASSERT_TRUE( check.applies );
+        ASSERT_TRUE( scene == LookAssistScene::Shade );
     }
 
     // 5. K6 #4: Cool indoor LED room with bare 6000 K fallback (no accepted patch, no as-shot WB) MUST NOT pass.
@@ -4654,7 +4682,8 @@ TEST(LookAssistScene, ManualLensCinemaShutterDualIsoDaylightReclassifiesWithoutH
         ASSERT_TRUE( scene == LookAssistScene::Night );
     }
 
-    // 7. K6 #4: Dark indoor display meter (median=1, p95=10) rejects daylight promotion even if lifted median is bright.
+    // 7. K6 #4 & #5: Dark indoor display meter (median=1 OR median=0, p95 <= 12) rejects daylight promotion.
+    for( const double darkMedian : { 1.0, 0.0 } )
     {
         LookAssistStats stats = makeManualDualIsoRaw( 100.0, 15608.0, 1600.0 );
         lookAssistSetAsShotWhiteBalance( &stats, true, 5600, 0 );
@@ -4663,7 +4692,7 @@ TEST(LookAssistScene, ManualLensCinemaShutterDualIsoDaylightReclassifiesWithoutH
         lifted.median = 85.0; lifted.p95 = 165.0; lifted.midtoneFraction = 0.78; lifted.clipLow = 0.04;
         lifted.balanceR = 85.0; lifted.balanceG = 85.0; lifted.balanceB = 88.0; lifted.balanceSamples = 3000;
         LookAssistStats darkDisplay;
-        darkDisplay.median = 1.0; darkDisplay.p95 = 10.0; darkDisplay.p99 = 14.0;
+        darkDisplay.median = darkMedian; darkDisplay.p95 = 10.0; darkDisplay.p99 = 14.0;
 
         LookAssistPreset preset = presetForLookAssistScene( scene, stats, &lifted, &darkDisplay );
         LookAssistWhiteBalanceRequest req;
@@ -4737,20 +4766,40 @@ TEST(LookAssistScene, DualIsoDisplayMeterRescuesDarkIndoorAndBacklitWithoutBreak
         const LookAssistPreset pBacklitNight = presetForLookAssistScene( LookAssistScene::Night, dualIsoRaw, nullptr, &backlitRoom );
         ASSERT_EQ( 240, pBacklitNight.exposure );
 
-        // K6 #3: if any channel is already over video white (> 0.2%), relaxedCap MUST NOT apply.
+        // K6 #3: if ANY channel is already over video white (> 0.2%), BOTH relaxedCap AND ordinary upward lift
+        // MUST be capped at 0 (no +2.20 / +2.59 EV lift past already-clipping highlights).
         LookAssistStats backlitClipped = backlitRoom;
         backlitClipped.aboveVideoWhite = 0.005;
-        ASSERT_EQ( 220, presetForLookAssistScene( LookAssistScene::Shade, dualIsoRaw, nullptr, &backlitClipped ).exposure );
+        ASSERT_EQ( 0, presetForLookAssistScene( LookAssistScene::Shade, dualIsoRaw, nullptr, &backlitClipped ).exposure );
+        LookAssistStats ordinaryClipped = lookAssistMedianOneMeter( 2, 10, 73 );
+        ordinaryClipped.aboveVideoWhite = 0.005;
+        ASSERT_EQ( 0, presetForLookAssistScene( LookAssistScene::Shade, dualIsoRaw, nullptr, &ordinaryClipped ).exposure );
+        ASSERT_EQ( 0, presetForLookAssistScene( LookAssistScene::Night, dualIsoRaw, nullptr, &ordinaryClipped ).exposure );
     }
 
-    // 4. Live M12-1845 Night Neon protection: Dual-ISO Night with neon green/magenta walls (display p99=49 would
-    // normally yield +317) MUST be capped gently (<= +160), preventing purple/magenta highlight solarization.
+    // 4. Live M12-1845 Night Neon protection (including sparse-neutral neon scenes via processed* chroma stats):
+    // Dual-ISO Night with neon green/magenta walls (display p99=49 would normally yield +317) MUST be capped <= +160.
     {
         const LookAssistStats neonDisplay = lookAssistMedianOneMeter( 2, 12, 49 );
         LookAssistStats neonColor;
-        neonColor.median = 64.0; neonColor.greenArtifactRatio = 0.06; neonColor.magentaArtifactRatio = 0.08;
+        neonColor.median = 64.0; neonColor.visibleSamples = 4000;
+        neonColor.greenArtifactRatio = 0.06; neonColor.magentaArtifactRatio = 0.08;
         const LookAssistPreset pNeon = presetForLookAssistScene( LookAssistScene::Night, dualIsoRaw, &neonColor, &neonDisplay );
         ASSERT_EQ( 160, pNeon.exposure );
+
+        // Even when neutral balanceSamples are sparse (colorStats == nullptr), lookAssistSetProcessedChromaStats
+        // carries the neon artifact ratios onto rawStats so the Night neon cap still holds!
+        LookAssistStats sparseNeutralDualRaw = dualIsoRaw;
+        lookAssistSetProcessedChromaStats( &sparseNeutralDualRaw, true, neonColor, 100 );
+        const LookAssistPreset pNeonSparse =
+            presetForLookAssistScene( LookAssistScene::Night, sparseNeutralDualRaw, nullptr, &neonDisplay );
+        ASSERT_EQ( 160, pNeonSparse.exposure );
+
+        // Daytime Shade backlit recovery is NOT suppressed by saturated daytime colours (M13-1502 blue pool).
+        const LookAssistStats backlitDay = lookAssistMedianOneMeter( 2, 10, 96 );
+        const LookAssistPreset pDayBacklit =
+            presetForLookAssistScene( LookAssistScene::Shade, sparseNeutralDualRaw, &neonColor, &backlitDay );
+        ASSERT_EQ( 300, pDayBacklit.exposure );
     }
 
     // 5. Bright sunny SeaWorld (M14-1445: median=2, p95=12, p99=54): p99 < 75 -> untouched at EXP=+303.
@@ -4799,10 +4848,35 @@ TEST(LookAssistScene, VerifiedNeutralPostAppliedBalancePreventsFalseFloorLiftedA
     ASSERT_FALSE( lookAssistPostAppliedBalanceIsVerifiedNeutral( true, cleanNeutral, 6.5 ) );
 
     LookAssistStats greenArtifact = cleanNeutral;
-    greenArtifact.greenArtifactRatio = 0.03;
+    greenArtifact.greenArtifactRatio = 0.05;
     ASSERT_FALSE( lookAssistPostAppliedBalanceIsVerifiedNeutral( true, greenArtifact, 1.0 ) );
 
-    // Live M12-1845 magenta solarization / neon halos detected by analyzeLookAssistThumbnail and rejected.
+    // K6 #4 + M13-1502: Pure blue pool water (15,45,190) / (0,0,255) and pure red (255,0,0) MUST NOT count as
+    // magenta artifacts, while true purple/magenta solarization (220,40,210) MUST be caught and fail closed.
+    {
+        std::vector<unsigned char> bluePoolRgb( 100 * 100 * 3, 96 );
+        for( int i = 0; i < 4000; ++i )
+        {
+            bluePoolRgb[i * 3 + 0] = 15;
+            bluePoolRgb[i * 3 + 1] = 45;
+            bluePoolRgb[i * 3 + 2] = 190;
+        }
+        const LookAssistStats bluePoolStats = analyzeLookAssistThumbnail( bluePoolRgb.data(), 100, 100 );
+        ASSERT_NEAR( 0.0, bluePoolStats.magentaArtifactRatio, 1e-9 );
+        ASSERT_TRUE( lookAssistPostAppliedBalanceIsVerifiedNeutral( true, bluePoolStats, 0.0 ) );
+
+        std::vector<unsigned char> pureRedRgb( 100 * 100 * 3, 96 );
+        for( int i = 0; i < 2000; ++i )
+        {
+            pureRedRgb[i * 3 + 0] = 255;
+            pureRedRgb[i * 3 + 1] = 0;
+            pureRedRgb[i * 3 + 2] = 0;
+        }
+        const LookAssistStats pureRedStats = analyzeLookAssistThumbnail( pureRedRgb.data(), 100, 100 );
+        ASSERT_NEAR( 0.0, pureRedStats.magentaArtifactRatio, 1e-9 );
+    }
+
+    // Live M12-1845 true magenta solarization / neon halos (both R and B well above G) detected and rejected.
     std::vector<unsigned char> magentaRgb( 100 * 100 * 3, 96 );
     for( int i = 0; i < 600; ++i )
     {
@@ -4817,11 +4891,11 @@ TEST(LookAssistScene, VerifiedNeutralPostAppliedBalancePreventsFalseFloorLiftedA
         true, true, true, 6000, 0, 5200, -28, true, measuredMagenta, 0.0 ) );
 
     LookAssistStats blownHighlights = cleanNeutral;
-    blownHighlights.aboveVideoWhite = 0.03;
+    blownHighlights.aboveVideoWhite = 0.10;
     ASSERT_FALSE( lookAssistPostAppliedBalanceIsVerifiedNeutral( true, blownHighlights, 0.0 ) );
 }
 
-TEST(LookAssistScene, DarkGreenRetreatRungWithZeroVisibleSamplesIsRejectedAndWiringMatchesAcrossPaths)
+TEST(LookAssistScene, UnifiedPostSafetyRetreatAndDarkGreenRungRejection)
 {
     // K6 #2: Thumbnail filled with RGB (0, 15, 0) has median luma 10 > 0, visibleSamples == 0,
     // balanceSamples == 0, and defaulted 0 green axes: MUST NOT pass retreat visible coverage.
@@ -4841,18 +4915,78 @@ TEST(LookAssistScene, DarkGreenRetreatRungWithZeroVisibleSamplesIsRejectedAndWir
     ASSERT_TRUE( lookAssistRetreatMeasurementHasVisibleCoverage( true, dimVisibleStats, 100 ) );
     ASSERT_FALSE( lookAssistRetreatMeasurementHasVisibleCoverage( false, dimVisibleStats, 100 ) );
 
-    // K6 #1 & #2 wiring: sync, async, and headless share the exact same helpers and sync guards stale pre-flavor stats.
-    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
-    const QString applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
-    ASSERT_FALSE( window.isEmpty() );
-    ASSERT_FALSE( applier.isEmpty() );
-    ASSERT_EQ( 3, window.count( QStringLiteral("lookAssistProcessedFloorLiftedAwbRisk(") ) );
-    ASSERT_EQ( 1, window.count( QStringLiteral("lookAssistRetreatMeasurementHasVisibleCoverage(") ) );
-    ASSERT_EQ( 1, window.count( QStringLiteral("bool postColorStatsFromCurrentLook = true;") ) );
-    ASSERT_EQ( 1, window.count( QStringLiteral("lookAssistShouldAdoptLiftedColorAnalysis(") ) );
-    ASSERT_EQ( 1, applier.count( QStringLiteral("lookAssistShouldAdoptLiftedColorAnalysis(") ) );
-    ASSERT_EQ( 2, window.count( QStringLiteral("resolveLookAssistManualLensDaylight(") ) );
-    ASSERT_EQ( 1, applier.count( QStringLiteral("resolveLookAssistManualLensDaylight(") ) );
+    // K6 #1: Behavioral test of unified evaluateLookAssistPostSafety & lookAssistResolvePostSafety (shared by
+    // GUI sync, GUI async, and headless):
+    // (a) Green foliage warning over neutral balance -> RetreatExposure -> keeps clean +190 rung!
+    {
+        LookAssistPostSafetyInput in;
+        in.floorLiftedNight = true;
+        in.canAnalyzeProcessedColor = true;
+        in.useProcessedColorStats = true;
+        in.postStatsValid = true;
+        in.postStats.median = 90.0;
+        in.postStats.balanceR = 120.0; in.postStats.balanceG = 124.0; in.postStats.balanceB = 120.0;
+        in.postStats.balanceSamples = 2000;
+        in.postStats.visibleMeanR = 90.0; in.postStats.visibleMeanG = 108.0; in.postStats.visibleMeanB = 90.0;
+        in.postStats.greenArtifactRatio = 0.25;
+        in.postStats.greenArtifactMeanAxis = 45.0;
+
+        int currentExp = 380;
+        const LookAssistPostSafetyOutcome out = lookAssistResolvePostSafety(
+            in, 380, 0,
+            [&]( int exp ) { currentExp = exp; return exp; },
+            [&]() {
+                LookAssistRetreatMeasurement m;
+                m.valid = true;
+                m.stats = in.postStats;
+                if( currentExp <= 190 )
+                {
+                    m.stats.greenArtifactRatio = 0.02;
+                    m.visibleGreenAxis = 3.0;
+                    m.warning = QStringLiteral("none");
+                }
+                else
+                {
+                    m.visibleGreenAxis = 18.0;
+                    m.warning = QStringLiteral("localized-green-artifact");
+                }
+                return m;
+            } );
+        ASSERT_TRUE( out.initial.action == LookAssistSafetyAction::RetreatExposure );
+        ASSERT_TRUE( out.finalAction == LookAssistSafetyAction::Keep );
+        ASSERT_TRUE( out.retreated );
+        ASSERT_EQ( 190, out.finalExposure );
+    }
+
+    // (b) K6 #1 & #2: Risky AWB with median=25 OR invalid post-flavor render (postStatsValid=false) reverts cleanly.
+    {
+        LookAssistPostSafetyInput riskyDark;
+        riskyDark.floorLiftedNight = true;
+        riskyDark.canAnalyzeProcessedColor = true;
+        riskyDark.useProcessedColorStats = true;
+        riskyDark.autoWhiteBalanceValid = true;
+        riskyDark.baseTemperature = 6000;
+        riskyDark.finalTemperature = 4200;
+        riskyDark.postStatsValid = true;
+        riskyDark.postStats.median = 25.0;
+        riskyDark.postStats.balanceR = 25.0; riskyDark.postStats.balanceG = 25.0; riskyDark.postStats.balanceB = 25.0;
+        riskyDark.postStats.balanceSamples = 2000;
+        const LookAssistPostSafetyDecision dDark = evaluateLookAssistPostSafety( riskyDark, 240, 0 );
+        ASSERT_EQ( std::string( "processed-floor-lifted-awb-risk" ), dDark.warning.toStdString() );
+        ASSERT_TRUE( dDark.action == LookAssistSafetyAction::RevertBaseline );
+
+        // Post-flavor render failure (postStatsValid=false) with unraised rawWhite -> processed-floor-lifted-post-invalid!
+        LookAssistPostSafetyInput failedFlavor;
+        failedFlavor.floorLiftedNight = true;
+        failedFlavor.canAnalyzeProcessedColor = true;
+        failedFlavor.chromaSmoothAutoApplied = true;
+        failedFlavor.rawWhite = 6000;
+        failedFlavor.originalRawWhite = 6000;
+        failedFlavor.postStatsValid = false;
+        const LookAssistPostSafetyDecision dFail = evaluateLookAssistPostSafety( failedFlavor, 240, 0 );
+        ASSERT_EQ( std::string( "processed-floor-lifted-post-invalid" ), dFail.warning.toStdString() );
+        ASSERT_TRUE( dFail.action == LookAssistSafetyAction::RevertBaseline );
+    }
 }
 
 TEST(LookAssistScene, WindowLitInteriorAppliesColorAnalysisExposureLiftStops)

@@ -54,6 +54,11 @@ struct LookAssistStats
     double magentaArtifactRatio = 0.0;
     double magentaArtifactMeanAxis = 0.0;
     int magentaArtifactSamples = 0;
+    // Measured chroma artifact ratios copied from the processed colour analysis thumbnail (even when
+    // balanceSamples < minColorBalanceSamples, so saturated night-neon frames with few neutral pixels
+    // cannot bypass night-neon exposure caps).
+    double processedGreenArtifactRatio = 0.0;
+    double processedMagentaArtifactRatio = 0.0;
     // Scene-referred brightness from the camera's recorded exposure (ISO 100 equivalent EV).
     // Display statistics alone cannot tell an under-exposed daylight clip from a night scene.
     bool hasSceneEv100 = false;
@@ -307,6 +312,12 @@ double lookAssistFlatFloorColorAnalysisLiftStops( const LookAssistStats &rawStat
 bool lookAssistShouldAdoptLiftedColorAnalysis( const LookAssistStats &unliftedProcessed,
                                                const LookAssistStats &liftedProcessed,
                                                int minBalanceSamples );
+/* Copies measured green/magenta chroma artifact ratios from a rendered processed colour thumbnail onto rawStats
+ * whenever the render has sufficient visible pixels (luma >= 12), even if neutral balanceSamples are sparse. */
+void lookAssistSetProcessedChromaStats( LookAssistStats *rawStats,
+                                        bool processedRendered,
+                                        const LookAssistStats &processedStats,
+                                        int minVisibleSamples );
 bool lookAssistIsFlatNoiseFloorThumbnail( LookAssistScene scene, const LookAssistStats &stats );
 int lookAssistExposureForTarget( double sourceValue, double targetValue, int fallback );
 bool lookAssistHasNeutralBalanceSamples( const LookAssistStats &stats );
@@ -1114,6 +1125,58 @@ QString lookAssistSafetyRetreatLogFields( const QString &firstWarning,
                                           int baselineExposure,
                                           const LookAssistRetreatOutcome &outcome,
                                           int frame );
+
+/* ---- Unified post-apply safety & exposure retreat (shared by GUI sync, GUI async, and headless) ---- */
+struct LookAssistPostSafetyInput
+{
+    bool floorLiftedNight = false;
+    bool canAnalyzeProcessedColor = false;
+    bool useProcessedColorStats = false;
+    bool autoWhiteBalanceValid = false;
+    bool chromaSmoothAutoApplied = false;
+    int baseTemperature = 6000;
+    int baseTint = 0;
+    int finalTemperature = 6000;
+    int finalTint = 0;
+    int rawWhite = -1;
+    int originalRawWhite = -1;
+    bool postStatsValid = false;
+    LookAssistStats postStats;
+};
+
+struct LookAssistPostSafetyDecision
+{
+    QString warning = QStringLiteral("none");
+    double visibleGreenAxis = 0.0;
+    double neutralGreenAxis = 0.0;
+    LookAssistSafetyAction action = LookAssistSafetyAction::Keep;
+};
+
+/* Evaluates the full post-applied colour-cast warning ladder (ordinary cast, floor-lifted AWB risk,
+ * floor-lifted post-invalid) and returns the safety action (Keep / RetreatExposure / RevertBaseline). */
+LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostSafetyInput &input,
+                                                           int appliedExposure,
+                                                           int baselineExposure );
+
+struct LookAssistPostSafetyOutcome
+{
+    LookAssistPostSafetyDecision initial;
+    LookAssistSafetyAction finalAction = LookAssistSafetyAction::Keep;
+    bool retreated = false;
+    LookAssistRetreatOutcome retreat;
+    int finalExposure = 0;
+    QString finalWarning = QStringLiteral("none");
+};
+
+/* Runs evaluateLookAssistPostSafety and, when action == RetreatExposure and canAnalyzeProcessedColor,
+ * runs lookAssistRunSafetyRetreat through the caller's live/clone callbacks. Used identically by GUI async
+ * and headless (and matches GUI sync's exact decision and retreat orchestration). */
+LookAssistPostSafetyOutcome lookAssistResolvePostSafety(
+    const LookAssistPostSafetyInput &input,
+    int appliedExposure,
+    int baselineExposure,
+    const std::function<int( int exposure )> &applyExposure,
+    const std::function<LookAssistRetreatMeasurement()> &measure );
 
 /* ---- The env-gated picture dump (793-F1, MLVAPP_LOOK_ASSIST_PICTURE_DUMP). The look before the safety handling and the
  * look finally shown are two files; look-assist-final-frameN.png is always written AFTER the safety handling. ---- */
