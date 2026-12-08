@@ -51,7 +51,7 @@ PID_COLLISION_ATTEMPTS = 5
 JOB_IMAGE = "C:\\pwsh\\pwsh.exe"
 NEW_MODULE_FUNCTIONS = ("Get-AttrCudaPresentMonOrphanSessionName", "Get-AttrCudaEtsSessionListing", "Invoke-AttrCudaLogman", "Stop-AttrCudaEtsSession", "Get-AttrCudaTextEncodingFromHead",
                         "Get-AttrCudaPresentMonEventsLost", "Add-AttrCudaPresentMonEventsLostDetail", "Add-AttrCudaPresentMonEventsLostDetailToReport",
-                        "Add-AttrCudaPresentMonOrphanSweepDetailToReport")
+                        "Add-AttrCudaPresentMonOrphanSweepDetailToReport", "Write-AttrCudaPresentMonOwnerRecord", "Start-AttrCudaMonotonicClock")
 OPEN = "UM-PRESENTMON-ORPHAN-SWEEP-1 >>>"
 CLOSE = "UM-PRESENTMON-ORPHAN-SWEEP-1 <<<"
 
@@ -987,6 +987,15 @@ class ModuleFunctionTests(unittest.TestCase):
         got = self.write_record(root, path, created="'2026-13-45T10:00:00.654321Z'")
         self.assertEqual(got, {"written": False, "error": "owner_created_refused"})
 
+    def test_p4_a10_own_record_writer_refuses_a_non_logs_directory_under_root(self) -> None:
+        # r2 adversary pass 4 advisory A10: only TrustedRoot\logs\<jobId>.presentmon-owner.json is read by the sweep
+        root, _path = self.record_root()
+        outbox = root / "outbox"
+        outbox.mkdir()
+        got = self.write_record(root, outbox / "job-1.presentmon-owner.json")
+        self.assertEqual(got, {"written": False, "error": "record_dir_refused"})
+        self.assertEqual(list(outbox.iterdir()), [])
+
     def test_own_phase_failures_are_named_in_the_report_detail(self) -> None:
         got = self.sweep_detail("[ordered]@{ ran = $false; skippedReason = 'presentmon_process_alive'; livePresentMonProcessIds = @(195968); remaining = @(); deferred = @(); "
                                 "ownPhase = [ordered]@{ ran = $true; listError = 'logman query -ets exit=1'; foreignLost = @('pm2_igs'); "
@@ -1031,7 +1040,7 @@ class SweepExecutedTests(SliceHarness, unittest.TestCase):
                   job_session: int | str | None = None, command_line_names: dict[int, str] | None = None, start_times: dict | None = None,
                   cim_created: dict | None = None, go_live_from_snapshot: int = 0, reread_start_times: dict | None = None,
                   extra_guard_pids: tuple[str, ...] = (), root_setup: str | None = None, cim_hook: str = "",
-                  terminate_also: tuple[str, str] | None = None, query_empty: tuple[int, ...] = ()) -> tuple[int, dict, Path, str]:
+                  terminate_also: tuple[str, str] | None = None, query_empty: tuple[int, ...] = (), query_header_only: tuple[int, ...] = ()) -> tuple[int, dict, Path, str]:
         # BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1: `root_setup` (PowerShell, run before the job's functions) defines the agent root $Root (d\root, with logs\ and running\) and the
         # job id, and writes the owner records and agent markers a case needs; None leaves $Root undefined, as every earlier case had it. `cim_hook` is PowerShell run first in
         # the stub's filtered Get-CimInstance (after $want is read): a case answers the owner-liveness reads and the job's own row from it. `terminate_also` = (a, b): the
@@ -1095,6 +1104,8 @@ class SweepExecutedTests(SliceHarness, unittest.TestCase):
                "    if ($exits.ContainsKey($qn)) { Write-Output 'ERROR: stub transient logman failure'; exit $exits[$qn] }\n"
                # query_empty: an answer that exits 0 with no text at all (no table)
                + f"    if (@({', '.join(str(q) for q in query_empty) or '0'}) -contains $qn) {{ exit 0 }}\n"
+               # query_header_only: exits 0 with header and 79-dash rule only (no rows, no blank line, no footer)
+               + f"    if (@({', '.join(str(q) for q in query_header_only) or '0'}) -contains $qn) {{ Write-Output \"{LOGMAN_HEADER.rstrip().replace(chr(10), '`n')}\"; exit 0 }}\n"
                "    $gone = @(Get-Content -LiteralPath (Join-Path $d 'terminated.txt')) + @(Get-Content -LiteralPath (Join-Path $d 'stopped.txt'))\n"
                "    $live = @(Get-Content -LiteralPath (Join-Path $d 'sessions.txt') | Where-Object { $_ -and ($gone -notcontains $_.Trim()) })\n"
                # another job's capture starting between the scan and a later listing: its session is listed from the Nth query on
@@ -3014,6 +3025,218 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
         self.assertEqual((own["intelServicePidsBefore"], own["intelServicePidsAfter"]), ([195968], []), out)
         self.assertIsNone(own["intelCensusError"])
         self.assertIn(FOREIGN_LOST_TOKEN, own["tokens"])
+
+    # --- r2 adversary pass 4 on 3b58b6e8 (adversary-3b58b6e8.json): RED rows before r3 fixes
+    def test_p4_a2_a_marker_with_zero_width_phase_or_duplicate_schema_is_unresolved(self) -> None:
+        # A2: -ccontains ignored U+200B in phase while ordinal 'launched' differed, and duplicate schema keys were unchecked
+        for name, raw in (
+            ("zero-width", '{"jobId":"late","phase":"laun\u200bched","childPid":null}'),
+            ("dup-schema", '{"jobId":"late","schema":"mlvapp.agent.started.v1","schema":"bogus","phase":"launching","childPid":null}'),
+        ):
+            _code, sweep, d, out = self.bachelor("p4a2-" + name, own_record_ps(SEED_SESSION) + marker_ps(raw=raw, file_name="late.started.json"))
+            self.assert_untouched(sweep, d, out)
+            self.assertEqual(self.own(sweep)["skippedReason"], "agent_markers_unresolved", name)
+
+    def test_p4_a2_marker_phase_differential_oracle(self) -> None:
+        # Differential check of Get-PresentMonAgentMarkerState against the exact phase set {"admission-wait", "launching", "launched"}
+        exact_prelaunch = {"admission-wait", "launching"}
+        candidates = (
+            "admission-wait",
+            "launching",
+            "laun\u200bched",
+            "laun\u00adched",
+            "\ufefflaunched",
+            "launching ",
+            "LAUNCHED",
+            "admission\u200b-wait",
+        )
+        fns = ps_function(TEMPLATE, "Test-PresentMonOrdinalText") + ps_function(TEMPLATE, "Get-PresentMonJsonKeyCount") + ps_function(TEMPLATE, "Get-PresentMonAgentMarkerState")
+        for idx, phase in enumerate(candidates):
+            d = self.stmp / f"p4a2-oracle-{idx}"
+            root = d / "root"
+            (root / "running").mkdir(parents=True)
+            (root / "running" / "late.started.json").write_text(json.dumps({"jobId": "late", "phase": phase, "childPid": None}, ensure_ascii=False), encoding="utf-8")
+            script = d / "probe.ps1"
+            script.write_text(
+                f"Import-Module '{ps(MODULE)}' -Force\n"
+                f"$Root = '{ps(root)}'\n"
+                + fns + "\n"
+                "Set-Content -LiteralPath (Join-Path $Root 'running\\this.started.json') -Encoding utf8 -Value ('{\"jobId\":\"this\",\"phase\":\"launched\",\"childPid\":' + $PID + '}')\n"
+                "$s = Get-PresentMonAgentMarkerState\n"
+                "Write-Output ('SKIP=' + [string]$s['skippedReason'])\n",
+                encoding="utf-8",
+            )
+            proc = run_pwsh(["-File", str(script)])
+            out = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 0, out)
+            expected = "SKIP=" if phase in exact_prelaunch else "SKIP=agent_markers_unresolved"
+            self.assertIn(expected, out.splitlines(), (phase, out))
+
+    def test_p4_a3_a_kelvin_sign_session_name_is_not_reversible(self) -> None:
+        # A3: U+212A (Kelvin sign) passed Get-PresentMonSessionName's case-insensitive regex and Test-PresentMonOrdinalText round-trip
+        kelvin_session = "MLVAttr3-job-\u212a"
+        _code, sweep, d, out = self.bachelor("p4a3-kelvin", own_record_ps(kelvin_session), sessions=("pm2_igs", kelvin_session))
+        self.assert_untouched(sweep, d, out)
+        self.assertEqual(self.verdicts(sweep), {kelvin_session: "session_name_not_reversible"})
+
+    def test_p4_a3_session_name_ascii_differential_oracle(self) -> None:
+        # Differential check of Get-PresentMonOwnSessionVerdict reversibility gate against exact ASCII ^MLVAttr3-[A-Za-z0-9_-]{1,119}$
+        names = (
+            "MLVAttr3-job-1",
+            "MLVAttr3-job-K",
+            "MLVAttr3-job-\u212a",
+            "MLVAttr3-job-\u017f",
+            "MLVAttr3-job-\u00ad1",
+            "MLVAttr3-job-!",
+            "MLVAttr3-" + ("a" * 120),
+            "MLVAttr3-",
+            "mlvattr3-job-1",
+        )
+        fns = (
+            ps_function(TEMPLATE, "Get-PresentMonSessionName")
+            + ps_function(TEMPLATE, "Test-PresentMonOrdinalText")
+            + ps_function(TEMPLATE, "Test-PresentMonIdentityText")
+            + ps_function(TEMPLATE, "ConvertTo-PresentMonUtcInstant")
+            + ps_function(TEMPLATE, "ConvertTo-PresentMonOwnerRecordUtc")
+            + ps_function(TEMPLATE, "Get-PresentMonOwnSessionVerdict")
+        )
+        d = self.stmp / "p4a3-oracle"
+        root = d / "root"
+        (root / "logs").mkdir(parents=True)
+        script = d / "probe.ps1"
+        arr = ", ".join(ps_quote(n) for n in names)
+        script.write_text(
+            f"Import-Module '{ps(MODULE)}' -Force\n"
+            f"$Root = '{ps(root)}'\n"
+            + fns + "\n"
+            f"foreach ($n in @({arr})) {{ $v = Get-PresentMonOwnSessionVerdict -Name $n -ChildPids @(); Write-Output ('V=' + $n + '::' + $v['verdict']) }}\n",
+            encoding="utf-8",
+        )
+        proc = run_pwsh(["-File", str(script)])
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        got = dict(line[2:].split("::", 1) for line in out.splitlines() if line.startswith("V="))
+        for n in names:
+            is_valid = bool(re.fullmatch(r"MLVAttr3-[A-Za-z0-9_-]{1,119}", n))
+            if is_valid:
+                self.assertEqual(got[n], "owner_record_absent", (n, got))
+            else:
+                self.assertEqual(got[n], "session_name_not_reversible", (n, got))
+
+    def test_p4_a4_a_replacement_incarnation_during_recheck_aborts_before_terminate_and_stop(self) -> None:
+        # A4: during the recheck's CIM read for DEAD_PID, a replacement incarnation reuses SEED_SESSION's jobId, publishes a new bound record for 41414 and a marker for 41414
+        for mode, helper_works, read_at in (("terminate", True, 2), ("stop", False, 3)):
+            seed_job = SEED_SESSION[9:]
+            replacement = (
+                f"    if ($ClassName -eq 'Win32_Process' -and $want -eq {DEAD_PID}) {{ $global:rReads = 1 + [int]$global:rReads; "
+                f"if ($global:rReads -eq {read_at}) {{ "
+                f"$newRec = ([ordered]@{{ schema = '{OWNER_SCHEMA}'; sessionName = '{SEED_SESSION}'; jobId = '{seed_job}'; ownerPid = 41414; "
+                f"ownerCreatedUtc = '{OWNER_CREATED}'; writtenUtc = (Get-Date).ToUniversalTime().ToString('o') }}) | ConvertTo-Json -Compress; "
+                f"Set-Content -LiteralPath (Join-Path $Root 'logs\\{seed_job}.presentmon-owner.json') -Encoding utf8 -NoNewline -Value $newRec; "
+                f"Set-Content -LiteralPath (Join-Path $Root 'running\\replacement.started.json') -Encoding utf8 -Value '{{\"jobId\":\"replacement\",\"phase\":\"launched\",\"childPid\":41414}}' }}; "
+                "return }\n"
+            )
+            _code, sweep, d, out = self.bachelor("p4a4-" + mode, own_record_ps(SEED_SESSION), hooks=replacement, helper_works=helper_works)
+            if helper_works:
+                self.assert_untouched(sweep, d, out)
+            else:
+                self.assertEqual(self.terminated_names(self.calls(d)), [SEED_SESSION], out)
+                self.assertEqual(self.stopped(d), [], out)
+            self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "aborted_owner_record_changed"}, (mode, out))
+
+    def test_p4_a6_a_header_and_rule_only_listing_is_unusable(self) -> None:
+        # A6: exit 0 with header + 79 dashes only (no rows, no blank line, no footer) must be treated as unusable, never absent/swept/foreignLost
+        _code, sweep, d, out = self.bachelor("p4a6-verify", own_record_ps(SEED_SESSION), helper_works=False, query_header_only=(2, 3))
+        own = self.own(sweep)
+        self.assertEqual(self.stopped(d), [], out)
+        self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "stop_failed"}, out)
+        self.assertIsNotNone(own["listError"], out)
+        self.assertEqual(own["foreignLost"], [], out)
+        self.assertNotIn(FOREIGN_LOST_TOKEN, own["tokens"], out)
+
+        _code, sweep_init, d_init, out_init = self.bachelor("p4a6-init", own_record_ps(SEED_SESSION), query_header_only=(1,))
+        self.assert_untouched(sweep_init, d_init, out_init)
+        self.assertFalse(self.own(sweep_init)["ran"], out_init)
+        self.assertIsNotNone(self.own(sweep_init)["listError"], out_init)
+
+    def test_p4_a6_listing_usable_frames_differential_check(self) -> None:
+        cases = (
+            ("", False),
+            (LOGMAN_HEADER, False),
+            (LOGMAN_HEADER.rstrip(), False),
+            (LOGMAN_HEADER + "pm2_igs                                 Trace                         Running\n", False),
+            (LOGMAN_HEADER + "pm2_igs                                 Trace                         Running\n\n", False),
+            (LOGMAN_HEADER + LOGMAN_FOOTER, True),
+            (listing("pm2_igs", SEED_SESSION), True),
+        )
+        fn = ps_function(TEMPLATE, "Test-PresentMonEtsListingUsable")
+        d = self.stmp / "p4a6-frames"
+        d.mkdir(parents=True)
+        script = d / "probe.ps1"
+        body_lines = [fn]
+        for idx, (txt, _exp) in enumerate(cases):
+            p = d / f"case_{idx}.txt"
+            p.write_text(txt, encoding="utf-8")
+            body_lines.append(f"$t = Get-Content -LiteralPath '{ps(p)}' -Raw\n$u = Test-PresentMonEtsListingUsable ([pscustomobject]@{{ error = $null; exitCode = 0; text = $t }})\nWrite-Output \"C{idx}=$u\"")
+        script.write_text("\n".join(body_lines), encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)])
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        for idx, (_txt, exp) in enumerate(cases):
+            self.assertIn(f"C{idx}={exp}", out.splitlines(), (idx, out))
+
+    def test_p4_a8_own_phase_action_errors_are_typed_and_path_free(self) -> None:
+        # A8: missing PresentMon exe and missing logman exe on stop used to copy raw .Exception.Message (containing paths) into ownPhase.sessions[].actions[].error
+        d = self.stmp / "p4a8-paths"
+        root = d / "root"
+        (root / "logs").mkdir(parents=True)
+        (root / "running").mkdir(parents=True)
+        (d / "cache").mkdir(parents=True)
+        stub = write_logman_stub(
+            d,
+            f"$d = '{ps(d)}'\n$a = @($args)\n"
+            "if ($a[0] -eq 'query') {\n"
+            f"  $text = \"{LOGMAN_HEADER.replace(chr(10), '`n')}\"\n"
+            f"  $text += \"{SEED_SESSION + ' '}Trace                         Running`n\"\n"
+            f"  $text += \"{'pm2_igs'.ljust(40)}Trace                         Running`n\"\n"
+            "  Write-Output ($text + \"`nThe command completed successfully.\"); exit 0\n"
+            "}\nexit 1\n",
+        )
+        script = d / "probe.ps1"
+        script.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"Import-Module '{ps(MODULE)}' -Force\n"
+            f"$Root = '{ps(root)}'\n"
+            f"$Cache = '{ps(d / 'cache')}'\n"
+            f"$PresentMonName = '{STUB_EXE}'\n"
+            "$PresentMonSessionName = 'MLVAttr3-the-new-job'\n"
+            "$presentMonOwnPhaseBudgetSeconds = 30\n"
+            "$presentMonLogmanTimeoutSeconds = 5\n"
+            f"$presentMonLogmanPath = '{ps(stub)}'\n"
+            "function Write-JobTrace([string]$Message) { Add-Content -LiteralPath '" + ps(d / "trace.log") + "' -Value $Message }\n"
+            "function Get-Process { [CmdletBinding()] param([string[]]$Name, [int[]]$Id) "
+            "if ($Name -contains 'PresentMonService') { return @([pscustomobject]@{ Id = 195968; Name = 'PresentMonService' }) }; "
+            "@([pscustomobject]@{ Id = $PID; Name = 'pwsh' }) }\n"
+            "function Get-CimInstance { [CmdletBinding()] param([string]$ClassName, [string]$Filter, [string[]]$Property) "
+            f"if ($ClassName -eq 'Win32_Process' -and $Filter -match 'ProcessId\\s*=\\s*(\\d+)') {{ $global:a8Cim = 1 + [int]$global:a8Cim; if ($global:a8Cim -eq 3) {{ Remove-Item -LiteralPath '{ps(stub)}' -Force -ErrorAction SilentlyContinue }}; return }}; "
+            "if ($ClassName -eq 'Win32_Process') { return @([pscustomobject]@{ ProcessId = $PID; CommandLine = 'pwsh'; Name = 'pwsh.exe'; CreationDate = (Get-Date).AddMinutes(-5) }) }; @() }\n"
+            + marker_ps()
+            + own_record_ps(SEED_SESSION)
+            + presentmon_functions(TEMPLATE) + "\n"
+            "$sweep = Invoke-PresentMonOrphanSweep\n"
+            "Write-Output ('SWEEP=' + ($sweep | ConvertTo-Json -Depth 10 -Compress))\n",
+            encoding="utf-8",
+        )
+        proc = run_pwsh(["-File", str(script)])
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        sweep = json.loads(next(l[6:] for l in proc.stdout.splitlines() if l.startswith("SWEEP=")))
+        own = sweep["ownPhase"]
+        actions = own["sessions"][0]["actions"]
+        self.assertEqual([(a["method"], a["error"]) for a in actions], [("presentmon_terminate", "terminate_failed"), ("logman_stop", "logman_stop_failed")], actions)
+        self.assertNotIn(str(d), json.dumps(own), own)
+        trace = (d / "trace.log").read_text(encoding="utf-8") if (d / "trace.log").exists() else ""
+        self.assertNotIn(str(d), trace, trace)
 
     # --- mutations: each turns a green row red
     def test_mutation_without_the_liveness_check_a_live_owner_is_swept(self) -> None:
