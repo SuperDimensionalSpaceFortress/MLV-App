@@ -662,7 +662,6 @@ void noteAmazeStageTelemetry(GpuAmazeDebayerRuntime * runtime,
 struct GpuAmazeOffloadSlotMeta
 {
     quint64 launchSeq = 0;
-    double launchKernelMs = 0.0;
     int width = 0;
     int height = 0;
     int blackLevel = 0;
@@ -1664,18 +1663,23 @@ bool gpuAmazeDebayerLaunchPostWbToDeviceSlot(const uint16_t * deviceBayer16,
     if ( GpuFieldTelemetry::enabled() ) noteAmazeStageTelemetry(&live.runtime, live.backend, "amaze:slot_launch", rc);
     if ( rc != 0 )
     {
+        if ( rc == -3 )
+        {
+            const quint64 launchSeq = live.nextOffloadLaunchSeq++;
+            if ( live.nextOffloadLaunchSeq == 0 ) live.nextOffloadLaunchSeq = 1;
+            GpuAmazeOffloadSlotMeta & meta = live.offloadSlotMeta[claim.slot];
+            meta.launchSeq = launchSeq;
+            meta.waited = false;
+            if ( outSlot ) *outSlot = claim.slot;
+            if ( outLaunchSeq ) *outLaunchSeq = launchSeq;
+        }
         return fail(QStringLiteral("offload_launch_failed_rc=%1").arg(rc), rc != -3);
     }
-
-    igpu_amaze_debayer_timing_t backendTiming;
-    std::memset(&backendTiming, 0, sizeof(backendTiming));
-    if ( live.runtime.lastTiming ) live.runtime.lastTiming(live.backend, &backendTiming);
 
     const quint64 launchSeq = live.nextOffloadLaunchSeq++;
     if ( live.nextOffloadLaunchSeq == 0 ) live.nextOffloadLaunchSeq = 1;
     GpuAmazeOffloadSlotMeta & meta = live.offloadSlotMeta[claim.slot];
     meta.launchSeq = launchSeq;
-    meta.launchKernelMs = backendTiming.kernel_ms;
     meta.width = width;
     meta.height = height;
     meta.blackLevel = blackLevel;
@@ -1731,7 +1735,6 @@ bool copyOffloadSlotLocked(GpuAmazeDebayerLiveTextureRuntime & live,
     {
         GpuAmazeDebayerBackendTiming copyTiming;
         copyAmazeTiming(&live.runtime, live.backend, &copyTiming);
-        copyTiming.kernelMs = live.offloadSlotMeta[slot].launchKernelMs;
         *timing = copyTiming;
     }
     if ( reason ) reason->clear();

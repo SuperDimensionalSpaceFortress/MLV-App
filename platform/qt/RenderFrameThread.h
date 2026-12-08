@@ -17,6 +17,7 @@
 #include "MainWindowGpuPreviewPolicy.h"
 #include "Debayered16ReconReusePolicy.h"
 #include "Phase3Mode.h"
+#include "PlaybackAmazeOffloadPolicy.h"
 #include "PlaybackDecodeRenderOverlap.h"
 #include "PlaybackReconWarmRun.h"
 #include "PlaybackScaling.h"
@@ -476,6 +477,7 @@ public:
                                                     int lookaheadDepth,
                                                     bool loopEnabled );
     int cancelPlaybackPresentationRequests( uint64_t presentationGeneration );
+    void drainPendingRetainedBayerReleases( void );
     void releasePresentedFrame( void );
     void releasePresentedFrameForRequestSerial( uint64_t requestSerial );
     bool lastFrameUsedGpuBilinearDebayer( void ) const;
@@ -784,7 +786,7 @@ private:
         uint64_t offloadLaunchSeq = 0;
         bool inputUnverified = false;
     };
-    std::vector<PendingRetainedBayerRelease> m_pendingRetainedBayerReleases;
+    playback_amaze_offload::RetainedBayerReleaseQueue<PendingRetainedBayerRelease> m_pendingRetainedBayerReleases;
     DecodeWorker *m_decodeWorker;
     ReconWorker *m_reconWorker;
     bool m_decodeWorkerStop;

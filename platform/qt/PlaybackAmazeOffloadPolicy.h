@@ -28,6 +28,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <iterator>
+#include <utility>
+#include <vector>
 
 namespace playback_amaze_offload
 {
@@ -391,6 +394,96 @@ inline StepResult presentStep( OutputRing &ring, const PresentFacts &facts, RunI
     }
     return result;
 }
+
+struct RetainedBayerReleaseItem
+{
+    uint64_t token = 0;
+    int offloadSlot = -1;
+    uint64_t offloadLaunchSeq = 0;
+    bool inputUnverified = false;
+};
+
+template <typename WaitDeviceSlot, typename ReleaseToken>
+inline bool tryRetireRetainedBayerItem(
+    uint64_t &token,
+    int &offloadSlot,
+    uint64_t &offloadLaunchSeq,
+    bool &inputUnverified,
+    WaitDeviceSlot &&waitDeviceSlot,
+    ReleaseToken &&releaseToken )
+{
+    bool waitVerified = true;
+    if( offloadSlot >= 0 && offloadLaunchSeq != 0 )
+    {
+        waitVerified = waitDeviceSlot( offloadSlot, offloadLaunchSeq );
+        if( waitVerified )
+        {
+            inputUnverified = false;
+            offloadSlot = -1;
+            offloadLaunchSeq = 0;
+        }
+    }
+    else if( inputUnverified )
+    {
+        waitVerified = false;
+    }
+    if( !waitVerified ) return false;
+
+    if( token != 0 )
+    {
+        if( !releaseToken( token ) ) return false;
+    }
+    token = 0;
+    offloadSlot = -1;
+    offloadLaunchSeq = 0;
+    inputUnverified = false;
+    return true;
+}
+
+template <typename Entry>
+class RetainedBayerReleaseQueue
+{
+public:
+    bool empty() const { return m_items.empty(); }
+    size_t size() const { return m_items.size(); }
+    uint64_t enqueueSeq() const { return m_enqueueSeq; }
+
+    void push( Entry entry )
+    {
+        m_items.push_back( std::move( entry ) );
+        ++m_enqueueSeq;
+    }
+
+    std::vector<Entry> takeAll()
+    {
+        std::vector<Entry> taken;
+        taken.swap( m_items );
+        return taken;
+    }
+
+    void restoreFailed( std::vector<Entry> &failed )
+    {
+        if( failed.empty() ) return;
+        m_items.insert( m_items.begin(),
+                        std::make_move_iterator( failed.begin() ),
+                        std::make_move_iterator( failed.end() ) );
+    }
+
+    bool workerShouldDrainBeforeWait( uint64_t &lastAttemptedSeq ) const
+    {
+        if( m_items.empty() ) return false;
+        if( m_enqueueSeq != lastAttemptedSeq )
+        {
+            lastAttemptedSeq = m_enqueueSeq;
+            return true;
+        }
+        return false;
+    }
+
+private:
+    std::vector<Entry> m_items;
+    uint64_t m_enqueueSeq = 0;
+};
 
 } // namespace playback_amaze_offload
 

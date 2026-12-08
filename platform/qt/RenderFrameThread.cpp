@@ -36,7 +36,7 @@
 
 namespace
 {
-void releaseSlotRetainedDeviceBayer(
+bool releaseSlotRetainedDeviceBayer(
     const uint16_t * &deviceBayer16,
     int &width,
     int &height,
@@ -45,22 +45,24 @@ void releaseSlotRetainedDeviceBayer(
     uint64_t &offloadLaunchSeq,
     bool &inputUnverified )
 {
-    bool safeToRelease = !inputUnverified;
-    if( safeToRelease && offloadSlot >= 0 && offloadLaunchSeq != 0 )
+    const bool retired = playback_amaze_offload::tryRetireRetainedBayerItem(
+        token,
+        offloadSlot,
+        offloadLaunchSeq,
+        inputUnverified,
+        []( int slot, uint64_t launchSeq ) {
+            return gpuAmazeDebayerWaitDeviceSlot( slot, launchSeq );
+        },
+        []( uint64_t t ) {
+            return llrpGpuPlaybackReconReleaseRetainedDeviceBayer16( t ) != 0;
+        } );
+    if( retired )
     {
-        safeToRelease = gpuAmazeDebayerWaitDeviceSlot( offloadSlot, offloadLaunchSeq );
+        deviceBayer16 = nullptr;
+        width = 0;
+        height = 0;
     }
-    inputUnverified = false;
-    offloadSlot = -1;
-    offloadLaunchSeq = 0;
-    if( token != 0 && safeToRelease )
-    {
-        llrpGpuPlaybackReconReleaseRetainedDeviceBayer16( token );
-    }
-    deviceBayer16 = nullptr;
-    width = 0;
-    height = 0;
-    token = 0;
+    return retired;
 }
 } // namespace
 
@@ -1103,6 +1105,11 @@ RenderFrameThread::~RenderFrameThread()
 void RenderFrameThread::init(mlvObject_t *pMlvObject, int imageWidth, int imageHeight)
 {
     QMutexLocker locker(&m_mutex);
+    for( FrameSlot &slot : m_frameSlots )
+    {
+        enqueueSlotRetainedBayerReleaseLocked( slot );
+    }
+    drainPendingRetainedBayerReleasesLocked( locker );
     m_frameReady = false;
     m_renderRequests.clear();
     m_decodeRequests.clear();
@@ -1139,11 +1146,6 @@ void RenderFrameThread::init(mlvObject_t *pMlvObject, int imageWidth, int imageH
     m_lastRenderThreadTotalMs = 0.0;
     m_lastFrameReadyEmitStageTime = 0.0;
     const int configuredSlots = configuredFrameSlotCount();
-    for( FrameSlot &slot : m_frameSlots )
-    {
-        enqueueSlotRetainedBayerReleaseLocked( slot );
-    }
-    drainPendingRetainedBayerReleasesLocked( locker );
     if( m_frameSlots.size() != configuredSlots )
     {
         m_frameSlots.reset( configuredSlots );
@@ -1824,10 +1826,17 @@ int RenderFrameThread::cancelPlaybackPresentationRequests( uint64_t presentation
         ++cancelled;
     }
 
+    drainPendingRetainedBayerReleasesLocked( locker );
     if( cancelled > 0 ) gpuAmazeDebayerResetOffloadRing();
     m_frameReady = (findLatestReadySlotLocked() >= 0);
     m_waitCondition.wakeAll();
     return cancelled;
+}
+
+void RenderFrameThread::drainPendingRetainedBayerReleases( void )
+{
+    QMutexLocker locker( &m_mutex );
+    drainPendingRetainedBayerReleasesLocked( locker );
 }
 
 uint64_t RenderFrameThread::decodeRequestsIssuedCount() const
@@ -2415,12 +2424,21 @@ bool RenderFrameThread::takeReconRequestForWorker( ReconQueueEntry *entry )
     QMutexLocker locker( &m_mutex );
     const bool exclusive = playbackOverlapReconExclusiveEnabled();
     bool heldForRender = false;
-    while( !m_reconWorkerStop && !m_stop
-        && ( m_reconRequests.empty()
-          || !playback_overlap::reconMayStart( exclusive,
-                                               m_renderingFrame,
-                                               !m_processReadySlots.empty() ) ) )
+    uint64_t seenReleaseSeq = 0;
+    while( !m_reconWorkerStop && !m_stop )
     {
+        if( m_pendingRetainedBayerReleases.workerShouldDrainBeforeWait( seenReleaseSeq ) )
+        {
+            drainPendingRetainedBayerReleasesLocked( locker );
+            continue;
+        }
+        if( !m_reconRequests.empty()
+         && playback_overlap::reconMayStart( exclusive,
+                                              m_renderingFrame,
+                                              !m_processReadySlots.empty() ) )
+        {
+            break;
+        }
         if( !m_reconRequests.empty() ) heldForRender = true;
         m_reconWaitCondition.wait( &m_mutex );
     }
@@ -2546,6 +2564,10 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
     {
         (void)mlvappApplyPlaybackOpenMpThreadCount( reconTeamRequest );
     }
+    {
+        QMutexLocker locker( &m_mutex );
+        drainPendingRetainedBayerReleasesLocked( locker );
+    }
     if( entry.warm )
     {
         warmReconForWorker( entry, workerState );
@@ -2554,11 +2576,6 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
     if( entry.slotIndex < 0 || entry.slotIndex >= static_cast<int>( m_frameSlots.size() ) )
     {
         return;
-    }
-
-    {
-        QMutexLocker locker( &m_mutex );
-        drainPendingRetainedBayerReleasesLocked( locker );
     }
 
     const double reconStartStageTime = mlv_stage_timing_now();
@@ -3137,6 +3154,8 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                     }
                     else if( !inputDrainVerified )
                     {
+                        slot.gpuPlaybackReconAmazeOffloadSlot = offloadSlot;
+                        slot.gpuPlaybackReconAmazeOffloadLaunchSeq = offloadLaunchSeq;
                         slot.gpuPlaybackReconAmazeInputUnverified = true;
                     }
                 }
@@ -3150,14 +3169,18 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                  || slot.gpuPlaybackReconAmazeOffloadSlot >= 0
                  || slot.gpuPlaybackReconAmazeInputUnverified )
                 {
-                    releaseSlotRetainedDeviceBayer(
-                        slot.gpuPlaybackReconTextureRetainedDeviceBayer16,
-                        slot.gpuPlaybackReconTextureRetainedDeviceWidth,
-                        slot.gpuPlaybackReconTextureRetainedDeviceHeight,
-                        slot.gpuPlaybackReconTextureRetainedDeviceToken,
-                        slot.gpuPlaybackReconAmazeOffloadSlot,
-                        slot.gpuPlaybackReconAmazeOffloadLaunchSeq,
-                        slot.gpuPlaybackReconAmazeInputUnverified );
+                    if( !releaseSlotRetainedDeviceBayer(
+                            slot.gpuPlaybackReconTextureRetainedDeviceBayer16,
+                            slot.gpuPlaybackReconTextureRetainedDeviceWidth,
+                            slot.gpuPlaybackReconTextureRetainedDeviceHeight,
+                            slot.gpuPlaybackReconTextureRetainedDeviceToken,
+                            slot.gpuPlaybackReconAmazeOffloadSlot,
+                            slot.gpuPlaybackReconAmazeOffloadLaunchSeq,
+                            slot.gpuPlaybackReconAmazeInputUnverified ) )
+                    {
+                        QMutexLocker locker( &m_mutex );
+                        enqueueSlotRetainedBayerReleaseLocked( slot );
+                    }
                 }
                 slot.gpuPlaybackReconTextureBayerFrame.clear();
                 slot.gpuPlaybackReconTextureState = GpuPlaybackReconTextureState();
@@ -4179,7 +4202,8 @@ void RenderFrameThread::enqueueSlotRetainedBayerReleaseLocked( FrameSlot &slot )
     item.offloadSlot = slot.gpuPlaybackReconAmazeOffloadSlot;
     item.offloadLaunchSeq = slot.gpuPlaybackReconAmazeOffloadLaunchSeq;
     item.inputUnverified = slot.gpuPlaybackReconAmazeInputUnverified;
-    m_pendingRetainedBayerReleases.push_back( item );
+    m_pendingRetainedBayerReleases.push( std::move( item ) );
+    m_reconWaitCondition.wakeOne();
 
     slot.gpuPlaybackReconTextureRetainedDeviceBayer16 = nullptr;
     slot.gpuPlaybackReconTextureRetainedDeviceWidth = 0;
@@ -4193,21 +4217,25 @@ void RenderFrameThread::enqueueSlotRetainedBayerReleaseLocked( FrameSlot &slot )
 void RenderFrameThread::drainPendingRetainedBayerReleasesLocked( QMutexLocker<QMutex> &locker )
 {
     if( m_pendingRetainedBayerReleases.empty() ) return;
-    std::vector<PendingRetainedBayerRelease> pending;
-    pending.swap( m_pendingRetainedBayerReleases );
+    std::vector<PendingRetainedBayerRelease> pending = m_pendingRetainedBayerReleases.takeAll();
     locker.unlock();
+    std::vector<PendingRetainedBayerRelease> failed;
     for( PendingRetainedBayerRelease &item : pending )
     {
-        releaseSlotRetainedDeviceBayer(
-            item.deviceBayer16,
-            item.width,
-            item.height,
-            item.token,
-            item.offloadSlot,
-            item.offloadLaunchSeq,
-            item.inputUnverified );
+        if( !releaseSlotRetainedDeviceBayer(
+                item.deviceBayer16,
+                item.width,
+                item.height,
+                item.token,
+                item.offloadSlot,
+                item.offloadLaunchSeq,
+                item.inputUnverified ) )
+        {
+            failed.push_back( std::move( item ) );
+        }
     }
     locker.relock();
+    m_pendingRetainedBayerReleases.restoreFailed( failed );
 }
 
 void RenderFrameThread::releaseSlotLocked( int slotIndex )

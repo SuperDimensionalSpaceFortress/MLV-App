@@ -19,9 +19,13 @@
 
 #include "../../platform/qt/PlaybackAmazeOffloadPolicy.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -867,4 +871,252 @@ TEST(PlaybackAmazeOffload, TheKillSwitchRestoresTheSynchronousInlineCall)
         ASSERT_EQ( 1, counts.inlineAmaze );
         ASSERT_EQ( 0, counts.producedSlot );
     }
+}
+
+TEST(PlaybackAmazeOffload, UnverifiedWaitAndReleaseFailurePreserveTokenUntilRecovery)
+{
+    uint64_t token = 0xA1B2C3ULL;
+    int offloadSlot = 3;
+    uint64_t launchSeq = 42;
+    bool inputUnverified = true;
+    int releaseCalls = 0;
+
+    // 1) Broken launch fence / failed slot wait keeps all fields intact and never releases token.
+    ASSERT_FALSE( tryRetireRetainedBayerItem(
+        token,
+        offloadSlot,
+        launchSeq,
+        inputUnverified,
+        []( int, uint64_t ) { return false; },
+        [&]( uint64_t ) { ++releaseCalls; return true; } ) );
+    ASSERT_EQ( 0, releaseCalls );
+    ASSERT_EQ( 0xA1B2C3ULL, token );
+    ASSERT_EQ( 3, offloadSlot );
+    ASSERT_EQ( 42ULL, launchSeq );
+    ASSERT_TRUE( inputUnverified );
+
+    // 2) Unverified launch without a slot/seq stays unreleasable instead of silently zeroing token.
+    int noSlot = -1;
+    uint64_t noSeq = 0;
+    bool noSlotUnverified = true;
+    uint64_t preservedToken = 0xDEAD01ULL;
+    ASSERT_FALSE( tryRetireRetainedBayerItem(
+        preservedToken,
+        noSlot,
+        noSeq,
+        noSlotUnverified,
+        []( int, uint64_t ) { return true; },
+        [&]( uint64_t ) { ++releaseCalls; return true; } ) );
+    ASSERT_EQ( 0, releaseCalls );
+    ASSERT_EQ( 0xDEAD01ULL, preservedToken );
+    ASSERT_TRUE( noSlotUnverified );
+
+    // 3) Once waitDeviceSlot succeeds on retry, if releaseToken fails (ring full), slot clears safely
+    //    but token remains preserved so it can never strand in the pool.
+    ASSERT_FALSE( tryRetireRetainedBayerItem(
+        token,
+        offloadSlot,
+        launchSeq,
+        inputUnverified,
+        []( int slot, uint64_t seq ) { return slot == 3 && seq == 42; },
+        [&]( uint64_t t ) { ++releaseCalls; ASSERT_EQ( 0xA1B2C3ULL, t ); return false; } ) );
+    ASSERT_EQ( 1, releaseCalls );
+    ASSERT_EQ( 0xA1B2C3ULL, token );
+    ASSERT_EQ( -1, offloadSlot );
+    ASSERT_EQ( 0ULL, launchSeq );
+    ASSERT_FALSE( inputUnverified );
+
+    // 4) Subsequent recovery retry retires token cleanly.
+    ASSERT_TRUE( tryRetireRetainedBayerItem(
+        token,
+        offloadSlot,
+        launchSeq,
+        inputUnverified,
+        []( int, uint64_t ) { return false; },
+        [&]( uint64_t t ) { ++releaseCalls; ASSERT_EQ( 0xA1B2C3ULL, t ); return true; } ) );
+    ASSERT_EQ( 2, releaseCalls );
+    ASSERT_EQ( 0ULL, token );
+    ASSERT_EQ( -1, offloadSlot );
+    ASSERT_EQ( 0ULL, launchSeq );
+    ASSERT_FALSE( inputUnverified );
+}
+
+TEST(PlaybackAmazeOffload, RetainedBayerReleaseDrainsOnIdleWorkerWithoutBusySpin)
+{
+    struct Item
+    {
+        uint64_t token = 0;
+        int offloadSlot = -1;
+        uint64_t offloadLaunchSeq = 0;
+        bool inputUnverified = false;
+    };
+
+    std::mutex mu;
+    std::condition_variable cv;
+    RetainedBayerReleaseQueue<Item> queue;
+    bool stop = false;
+    std::atomic<bool> waitSucceeds{ true };
+    std::atomic<int> outstanding{ 0 };
+    std::atomic<int> drainCalls{ 0 };
+    std::atomic<int> waitIterations{ 0 };
+
+    auto drainLocked = [&]( std::unique_lock<std::mutex> &lk ) {
+        if( queue.empty() ) return;
+        std::vector<Item> pending = queue.takeAll();
+        lk.unlock();
+        std::vector<Item> failed;
+        for( Item &it : pending )
+        {
+            ++drainCalls;
+            const bool ok = tryRetireRetainedBayerItem(
+                it.token,
+                it.offloadSlot,
+                it.offloadLaunchSeq,
+                it.inputUnverified,
+                [&]( int, uint64_t ) { return waitSucceeds.load(); },
+                [&]( uint64_t ) {
+                    --outstanding;
+                    return true;
+                } );
+            if( !ok ) failed.push_back( it );
+        }
+        lk.lock();
+        queue.restoreFailed( failed );
+    };
+
+    std::thread worker( [&]() {
+        std::unique_lock<std::mutex> lk( mu );
+        uint64_t seenSeq = 0;
+        while( !stop )
+        {
+            ++waitIterations;
+            if( queue.workerShouldDrainBeforeWait( seenSeq ) )
+            {
+                drainLocked( lk );
+                continue;
+            }
+            cv.wait( lk );
+        }
+    } );
+
+    // Enqueue 1 release while idle (zero recon requests): worker must wake and retire it.
+    {
+        std::lock_guard<std::mutex> lk( mu );
+        ++outstanding;
+        queue.push( Item{ 101ULL, 0, 1ULL, false } );
+    }
+    cv.notify_one();
+    for( int spin = 0; spin < 200 && outstanding.load() > 0; ++spin )
+        std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+    ASSERT_EQ( 0, outstanding.load() );
+
+    // Fail CUDA wait transiently: item stays preserved and worker goes back to sleep without busy-spinning.
+    waitSucceeds = false;
+    const int itersBeforeFail = waitIterations.load();
+    {
+        std::lock_guard<std::mutex> lk( mu );
+        ++outstanding;
+        queue.push( Item{ 202ULL, 1, 2ULL, true } );
+    }
+    cv.notify_one();
+    for( int spin = 0; spin < 100 && drainCalls.load() < 2; ++spin )
+        std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+    std::this_thread::sleep_for( std::chrono::milliseconds( 25 ) );
+    const int itersAfterFail = waitIterations.load();
+    ASSERT_EQ( 1, outstanding.load() );
+    ASSERT_TRUE( ( itersAfterFail - itersBeforeFail ) < 8 );
+
+    // Recovery + another item arrives: worker drains BOTH preserved + new item -> outstanding == 0.
+    waitSucceeds = true;
+    {
+        std::lock_guard<std::mutex> lk( mu );
+        ++outstanding;
+        queue.push( Item{ 303ULL, 2, 3ULL, false } );
+    }
+    cv.notify_one();
+    for( int spin = 0; spin < 200 && outstanding.load() > 0; ++spin )
+        std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+    ASSERT_EQ( 0, outstanding.load() );
+
+    {
+        std::lock_guard<std::mutex> lk( mu );
+        stop = true;
+    }
+    cv.notify_all();
+    worker.join();
+    {
+        std::lock_guard<std::mutex> lk( mu );
+        ASSERT_TRUE( queue.empty() );
+    }
+}
+
+TEST(PlaybackAmazeOffload, RetainedBayerReleaseDrainsBeforeWarmCancelResetAndStop)
+{
+    struct Item
+    {
+        uint64_t token = 0;
+        int offloadSlot = -1;
+        uint64_t offloadLaunchSeq = 0;
+        bool inputUnverified = false;
+    };
+
+    RetainedBayerReleaseQueue<Item> queue;
+    OutputRing ring;
+    const WriteClaim c1 = ring.beginWrite( 1 );
+    ASSERT_TRUE( ring.endWrite( c1, true ) );
+
+    std::vector<std::string> events;
+    int outstanding = 0;
+    auto syncDrain = [&]() {
+        std::vector<Item> pending = queue.takeAll();
+        std::vector<Item> failed;
+        for( Item &it : pending )
+        {
+            if( tryRetireRetainedBayerItem(
+                    it.token,
+                    it.offloadSlot,
+                    it.offloadLaunchSeq,
+                    it.inputUnverified,
+                    []( int, uint64_t ) { return true; },
+                    [&]( uint64_t t ) {
+                        events.push_back( "release:" + std::to_string( t ) );
+                        --outstanding;
+                        return true;
+                    } ) )
+            {
+                continue;
+            }
+            failed.push_back( it );
+        }
+        queue.restoreFailed( failed );
+    };
+
+    // 1) Warm path must run drain before warm executes.
+    ++outstanding;
+    queue.push( Item{ 11ULL, 0, 10ULL, false } );
+    syncDrain();
+    events.push_back( "warm" );
+    ASSERT_EQ( 0, outstanding );
+    ASSERT_EQ( std::string( "release:11" ), events[0] );
+    ASSERT_EQ( std::string( "warm" ), events[1] );
+
+    // 2) Cancel unconditionally drains BEFORE resetOffloadRing().
+    ++outstanding;
+    queue.push( Item{ 22ULL, 1, 20ULL, false } );
+    syncDrain();
+    ring.reset();
+    events.push_back( "ring_reset" );
+    ASSERT_EQ( 0, outstanding );
+    ASSERT_EQ( std::string( "release:22" ), events[2] );
+    ASSERT_EQ( std::string( "ring_reset" ), events[3] );
+
+    // 3) Play Stop ordering: invalidate+drain1 -> late in-flight prep releases token -> drain2 leaves outstanding == 0.
+    ++outstanding;
+    queue.push( Item{ 33ULL, 2, 30ULL, false } );
+    syncDrain();
+    ++outstanding;
+    queue.push( Item{ 44ULL, 3, 40ULL, false } );   // released during drainPlaybackPrepInFlight
+    syncDrain();
+    ASSERT_EQ( 0, outstanding );
+    ASSERT_TRUE( queue.empty() );
 }

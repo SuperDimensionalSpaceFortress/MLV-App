@@ -35186,12 +35186,14 @@ void MainWindow::on_actionPlay_toggled(bool checked)
         // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (sol r12 key B2 on 087255fa): the stop fenced the audio sync session (the toggle's first
         // line) BEFORE the smoke end's barrier waits out a committed sync: a late-open retry it waits for is stale and opens no new PCM
         // after Play was unchecked (Stop and the clip end both reach here first; on_actionPlay_triggered's stop() queues the silence)
+        if( m_pRenderThread ) m_pRenderThread->drainPendingRetainedBayerReleases();
         finishPlaybackSmokeTelemetry( "play-stop" );
         m_conformDropDebtFrames = 0.0;   // r30 (Dot D1): a stop clears it only after the conform line printed it (carried_debt)
         // CPU-SCOPE-LIVE-HEAP-CORRUPTION-1 F2: selectDebayerAlgorithm and applyEffectiveDualIsoPlaybackSettings
         // below mutate core state. r6 (adversary 7354a575 A2): drained after the telemetry has sampled its end
         // time, so the up-to-2 s wait is not counted in the Play interval.
         drainPlaybackPrepInFlight( "play-stop", 2000 );
+        if( m_pRenderThread ) m_pRenderThread->drainPendingRetainedBayerReleases();
         m_playbackStopped = true;
         m_playToFirstFramePending = false;
         m_playToFirstFrameTargetFrameValid = false;

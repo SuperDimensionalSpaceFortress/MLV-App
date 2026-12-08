@@ -1366,26 +1366,73 @@ TEST(PlaybackAmazeOffloadWiring, ShapeAWiringAndMemorySafetyContracts)
     ASSERT_TRUE(cu.contains(QStringLiteral("offload:copy_done_fallback_sync")));
     ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotValid")));
     ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotPending")));
-    ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotCopyDoneEvent")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotStartEvent")));
     ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotReadyEvent")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotCopyDoneEvent")));
     ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotCopyFenceBroken")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotLaunchFenceBroken")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotTimingValid")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("offload:slot_wait_broken_tile_drain")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("cudaEventElapsedTime")));
+    ASSERT_FALSE(cu.contains(QStringLiteral("const double launchMs = now_ms() - kernelStart;")));
 
-    // RenderFrameThread stores slot/launchSeq, waits via bool gpuAmazeDebayerWaitDeviceSlot before EVERY
-    // retained token release (single helper), keeps token leased safely when wait fails, preserves them across
-    // resetMetadata(), cleans up slots across destructor/init/detachClipBeforeFree/run()-exit under lock, and resets ring cleanly.
+    // RenderFrameThread delegates safe wait/release to playback_amaze_offload::tryRetireRetainedBayerItem
+    // without zeroing unresolved tokens, drains queued releases across idle/warm/cancel/stop/init/teardown,
+    // and resets the offload ring cleanly after draining pending releases.
     ASSERT_TRUE(threadH.contains(QStringLiteral("gpuPlaybackReconAmazeOffloadSlot = -1;")));
     ASSERT_TRUE(threadH.contains(QStringLiteral("gpuPlaybackReconAmazeOffloadLaunchSeq = 0;")));
     ASSERT_TRUE(threadH.contains(QStringLiteral("gpuPlaybackReconAmazeInputUnverified = false;")));
+    ASSERT_TRUE(threadH.contains(QStringLiteral("RetainedBayerReleaseQueue<PendingRetainedBayerRelease> m_pendingRetainedBayerReleases;")));
+    ASSERT_TRUE(threadH.contains(QStringLiteral("void drainPendingRetainedBayerReleases( void );")));
     ASSERT_TRUE(thread.contains(QStringLiteral("gpuAmazeDebayerLaunchPostWbToDeviceSlot(")));
     ASSERT_EQ(1, (int)codeLinesOnly(thread).count(QStringLiteral("llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(")));
     ASSERT_EQ(3, (int)codeLinesOnly(thread).count(QStringLiteral("releaseSlotRetainedDeviceBayer(")));   // 1 def + 1 drain helper + 1 worker fallback
+    ASSERT_TRUE(thread.contains(QStringLiteral("tryRetireRetainedBayerItem(")));
+    ASSERT_TRUE(thread.contains(QStringLiteral("m_pendingRetainedBayerReleases.workerShouldDrainBeforeWait( seenReleaseSeq )")));
     ASSERT_TRUE(thread.contains(QStringLiteral("enqueueSlotRetainedBayerReleaseLocked(")));
     ASSERT_TRUE(thread.contains(QStringLiteral("drainPendingRetainedBayerReleasesLocked( locker );")));
+    ASSERT_TRUE(thread.contains(QStringLiteral("m_reconWaitCondition.wakeOne();")));
     ASSERT_EQ(3, (int)codeLinesOnly(thread).count(QStringLiteral("gpuAmazeDebayerResetOffloadRing();")));
-    ASSERT_TRUE(thread.contains(QStringLiteral("safeToRelease = gpuAmazeDebayerWaitDeviceSlot( offloadSlot, offloadLaunchSeq );")));
-    ASSERT_TRUE(thread.contains(QStringLiteral("if( token != 0 && safeToRelease )")));
+    ASSERT_TRUE(thread.contains(QStringLiteral("gpuAmazeDebayerWaitDeviceSlot( slot, launchSeq );")));
     ASSERT_TRUE(thread.contains(QStringLiteral("slot.gpuPlaybackReconAmazeOffloadSlot =\n            preservedGpuPlaybackReconAmazeOffloadSlot;")));
     ASSERT_TRUE(thread.contains(QStringLiteral("QMutexLocker locker( &m_mutex );\n        for( FrameSlot &slot : m_frameSlots )\n        {\n            enqueueSlotRetainedBayerReleaseLocked( slot );\n        }")));
+
+    // Ordering assertions for cancel, warm, init, and MainWindow play-stop drains:
+    const QString cancelFn = bodyBetween(thread, QStringLiteral("int RenderFrameThread::cancelPlaybackPresentationRequests("),
+                                         QStringLiteral("void RenderFrameThread::drainPendingRetainedBayerReleases("));
+    const int cancelDrain = cancelFn.indexOf(QStringLiteral("drainPendingRetainedBayerReleasesLocked( locker );"));
+    const int cancelReset = cancelFn.indexOf(QStringLiteral("gpuAmazeDebayerResetOffloadRing();"));
+    const int cancelFrameReady = cancelFn.indexOf(QStringLiteral("m_frameReady = (findLatestReadySlotLocked() >= 0);"));
+    ASSERT_TRUE(cancelDrain >= 0);
+    ASSERT_TRUE(cancelReset > cancelDrain);
+    ASSERT_TRUE(cancelFrameReady > cancelReset);
+
+    const QString reconFn = bodyBetween(thread, QStringLiteral("void RenderFrameThread::reconFrameForWorker("),
+                                        QStringLiteral("    if( entry.slotIndex < 0"));
+    const int reconDrain = reconFn.indexOf(QStringLiteral("drainPendingRetainedBayerReleasesLocked( locker );"));
+    const int reconWarm = reconFn.indexOf(QStringLiteral("if( entry.warm )"));
+    ASSERT_TRUE(reconDrain >= 0);
+    ASSERT_TRUE(reconWarm > reconDrain);
+
+    const QString initFn = bodyBetween(thread, QStringLiteral("void RenderFrameThread::init("),
+                                       QStringLiteral("void RenderFrameThread::setGpuPlaybackReconTextureLutSnapshotGeneration("));
+    const int initDrain = initFn.indexOf(QStringLiteral("drainPendingRetainedBayerReleasesLocked( locker );"));
+    const int initMlv = initFn.indexOf(QStringLiteral("m_pMlvObject = pMlvObject;"));
+    ASSERT_TRUE(initDrain >= 0);
+    ASSERT_TRUE(initMlv > initDrain);
+
+    const QString playToggle = bodyBetween(main, QStringLiteral("void MainWindow::on_actionPlay_toggled(bool checked)"),
+                                           QStringLiteral("void MainWindow::on_actionShowZebras_triggered()"));
+    const int stopDrainBefore = playToggle.indexOf(QStringLiteral("drainPendingRetainedBayerReleases();"));
+    const int stopFinish = playToggle.indexOf(QStringLiteral("finishPlaybackSmokeTelemetry( \"play-stop\" );"));
+    const int stopPrepDrain = playToggle.indexOf(QStringLiteral("drainPlaybackPrepInFlight( \"play-stop\", 2000 );"));
+    const int stopDrainAfter = playToggle.indexOf(QStringLiteral("drainPendingRetainedBayerReleases();"), stopPrepDrain);
+    ASSERT_TRUE(stopDrainBefore >= 0);
+    ASSERT_TRUE(stopFinish > stopDrainBefore);
+    ASSERT_TRUE(stopPrepDrain > stopFinish);
+    ASSERT_TRUE(stopDrainAfter > stopPrepDrain);
+
+    ASSERT_FALSE(debayer.contains(QStringLiteral("launchKernelMs")));
 
     // Both presenters call gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16, record setupTiming.amaze_route on
     // direct AMaZE success (resetting to none/bridge on gl_r16_bridge fallback), and label warm reuse cleanly.
