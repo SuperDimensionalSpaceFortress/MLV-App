@@ -36225,7 +36225,8 @@ void MainWindow::updatePlaybackInfoLabel( bool forceWithdrawal )
     const bool twinVisible = m_pPlaybackInfoStatus && m_pPlaybackInfoStatus->isVisible();
     // r2 pass-2 A2: past the gate, a pending rate withdrawal is carried by this call's push, or there is nothing to withdraw.
     if( !m_lookLabelFullscreenShown && !twinVisible
-     && m_playbackInfoText.isEmpty() && m_lookLabelOverlayText.isEmpty() ) { m_playbackInfoRateWithdrawn = false; return; }
+     && m_playbackInfoText.isEmpty() && m_lookLabelOverlayText.isEmpty()
+     && m_playbackInfoStatusText.isEmpty() && m_playbackInfoLogKey.isEmpty() ) { m_playbackInfoRateWithdrawn = false; return; }
     // No clip loaded: no info at all.
     const bool clipLoaded = m_fileLoaded && m_pMlvObject;
     const playback_info_label::Facts facts = clipLoaded ? playbackInfoFacts() : playback_info_label::Facts();

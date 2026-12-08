@@ -4241,7 +4241,16 @@ TEST(PlaybackInfoLabel, DfCountWindowedTwinUpdatesWithZeroLogSpam)
     {
         playback_info_label::Facts changed = movedCount;
         changed.gpuDisplay = !movedCount.gpuDisplay;
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+    {
+        playback_info_label::Facts changed = movedCount;
         changed.processingBadge = QStringLiteral("CPU");
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.width = 1280;
         ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
     }
 
@@ -4252,13 +4261,24 @@ TEST(PlaybackInfoLabel, DfCountWindowedTwinUpdatesWithZeroLogSpam)
     const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     const QString update = functionBody(source, QStringLiteral("void MainWindow::updatePlaybackInfoLabel("));
     ASSERT_FALSE(update.isEmpty());
+    // Codex K6 #1: hidden-twin early return must keep clearing m_playbackInfoStatusText & m_playbackInfoLogKey on clip close.
+    ASSERT_TRUE(update.contains(QStringLiteral(
+        "if( !m_lookLabelFullscreenShown && !twinVisible\n"
+        "     && m_playbackInfoText.isEmpty() && m_lookLabelOverlayText.isEmpty()\n"
+        "     && m_playbackInfoStatusText.isEmpty() && m_playbackInfoLogKey.isEmpty() ) { m_playbackInfoRateWithdrawn = false; return; }")));
     ASSERT_TRUE(update.contains(QStringLiteral("const QString twin = clipLoaded ? playback_info_label::compose( facts, m_playbackInfoToggles, false ) : QString();")));
     ASSERT_TRUE(update.contains(QStringLiteral("constexpr bool twinLogIncludeFps = false;")));
     ASSERT_TRUE(update.contains(QStringLiteral("constexpr bool twinLogIncludeDroppedCount = false;")));
     ASSERT_TRUE(update.contains(QStringLiteral("playback_info_label::compose( facts, m_playbackInfoToggles, twinLogIncludeFps, twinLogIncludeDroppedCount )")));
+    ASSERT_TRUE(update.contains(QStringLiteral(
+        "if( overlay == m_playbackInfoText && twin == m_playbackInfoStatusText && gpuWindow == m_lookLabelOverlayGpuWindow )")));
     ASSERT_TRUE(update.contains(QStringLiteral("const bool nonFpsChange = twinLogKey != m_playbackInfoLogKey || gpuWindow != m_lookLabelOverlayGpuWindow;")));
     ASSERT_TRUE(update.contains(QStringLiteral("m_playbackInfoLogKey = twinLogKey;")));
     ASSERT_TRUE(update.contains(QStringLiteral("if( m_pPlaybackInfoStatus && m_pPlaybackInfoStatus->text() != twin ) m_pPlaybackInfoStatus->setText( twin );")));
+    const int logGuardAt = update.indexOf(QStringLiteral("if( nonFpsChange )"));
+    const int logEventAt = update.indexOf(QStringLiteral("QStringLiteral(\"playback_info_label.update\")"));
+    ASSERT_TRUE(logGuardAt >= 0);
+    ASSERT_TRUE(logEventAt > logGuardAt);
 
     // Windowed status-bar label must not cap width with setMaximumWidth.
     const int statusInitAt = source.indexOf(QStringLiteral("m_pPlaybackInfoStatus = new QLabel( statusBar() );"));
