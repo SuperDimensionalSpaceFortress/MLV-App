@@ -17003,16 +17003,8 @@ void MainWindow::openSession(QString fileNameSession)
                     }
                     else
                     {
-                        //If file does not exist we just parse uninteresting data in the right way
-                        while( !Rxml.atEnd() && !Rxml.isEndElement() )
-                        {
-                            Rxml.readNext();
-                            if( Rxml.isStartElement() ) //future features
-                            {
-                                Rxml.readElementText();
-                                Rxml.readNext();
-                            }
-                        }
+                        //If file does not exist, skip the entire <clip> subtree cleanly up to </clip> (works in compact XML too)
+                        Rxml.skipCurrentElement();
                     }
                     Rxml.readNext();
                 }

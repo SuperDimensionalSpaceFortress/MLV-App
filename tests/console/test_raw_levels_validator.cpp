@@ -3020,6 +3020,7 @@ TEST(RawLevelsValidator, GuiWiring_XmlActionsBadgeAndExportRecordHygiene)
     ASSERT_TRUE( sfeCpp.contains( QStringLiteral( ".rawlevels" ) ) );
     ASSERT_TRUE( readXmlFn.contains( QStringLiteral( "ReceiptLoader::rescanSteppedPastRawLevels(" ) ) );
     ASSERT_TRUE( mwCpp.contains( QStringLiteral( "if( !( Rxml.isStartElement() && Rxml.name() == QString( \"clip\" ) ) )" ) ) );
+    ASSERT_TRUE( mwCpp.contains( QStringLiteral( "Rxml.skipCurrentElement();" ) ) );
 
     // K6 #1 & #2: export locks canonicalize the folder, release before modal warnings / exportReady(), and abort fail-closed.
     const int warnIdx = startCdngFn.indexOf( QStringLiteral( "Could not clear stale RAW levels record" ) );
@@ -3190,6 +3191,73 @@ TEST(RawLevelsValidator, GuiK6_CompactXmlRescanFastOpenDeferPartialCacheAndMalfo
         ASSERT_EQ( 10240, clips[1].rawBlack() );
         ASSERT_EQ( 6000, clips[1].rawWhite() );
         ASSERT_EQ( rawlevels::SourceUser, clips[1].rawLevelsSource() );
+    }
+
+    // K6 r4: skipping a missing first <clip> via skipCurrentElement() advances cleanly to adjacent second <clip>.
+    {
+        QByteArray sessionXml = QByteArrayLiteral(
+            "<mlv_files version=\"4\">"
+            "<clip file=\"missing.mlv\"><darkFrameEnabled>0</darkFrameEnabled><rawBlack>20480</rawBlack><rawWhite>5532</rawWhite></clip>"
+            "<clip file=\"present.mlv\"><darkFrameEnabled>0</darkFrameEnabled><rawBlack>10240</rawBlack><rawWhite>6000</rawWhite><rawLevelsSource>2</rawLevelsSource></clip>"
+            "</mlv_files>" );
+        QBuffer sessionBuf( &sessionXml );
+        ASSERT_TRUE( sessionBuf.open( QIODevice::ReadOnly ) );
+        QXmlStreamReader xr( &sessionBuf );
+        QList<ReceiptSettings> clips;
+        while( !xr.atEnd() )
+        {
+            xr.readNext();
+            if( xr.isStartElement() && xr.name() == QStringLiteral( "mlv_files" ) )
+            {
+                while( !xr.atEnd() && !xr.isEndElement() )
+                {
+                    if( !( xr.isStartElement() && xr.name() == QStringLiteral( "clip" ) ) )
+                        xr.readNext();
+                    if( xr.isStartElement() && xr.name() == QStringLiteral( "clip" ) )
+                    {
+                        if( xr.attributes().value( QStringLiteral( "file" ) ) == QStringLiteral( "missing.mlv" ) )
+                        {
+                            xr.skipCurrentElement();
+                            ASSERT_TRUE( xr.isEndElement() && xr.name() == QStringLiteral( "clip" ) );
+                            xr.readNext();
+                            continue;
+                        }
+                        ReceiptSettings rec;
+                        const qint64 clipStartOffset = xr.characterOffset();
+                        bool steppedPast = false;
+                        while( !xr.atEnd() && !xr.isEndElement() )
+                        {
+                            xr.readNext();
+                            if( xr.isStartElement() && xr.name() == QStringLiteral( "darkFrameEnabled" ) )
+                            {
+                                rec.setDarkFrameEnabled( xr.readElementText().toInt() );
+                                xr.readNext();
+                            }
+                            else if( !steppedPast && ReceiptLoader::readXmlRawLevelsElement( &xr, &rec, 4 ) )
+                            {
+                                xr.readNext();
+                            }
+                            else if( xr.isStartElement() )
+                            {
+                                xr.readElementText();
+                                xr.readNext();
+                            }
+                            if( xr.isStartElement() ) steppedPast = true;
+                        }
+                        ReceiptLoader::rescanSteppedPastRawLevels( &xr, &rec, 4, clipStartOffset, steppedPast );
+                        clips.append( rec );
+                        xr.readNext();
+                    }
+                    else if( xr.isEndElement() )
+                        xr.readNext();
+                }
+            }
+        }
+        ASSERT_FALSE( xr.hasError() );
+        ASSERT_EQ( 1, clips.size() );
+        ASSERT_EQ( 10240, clips[0].rawBlack() );
+        ASSERT_EQ( 6000, clips[0].rawWhite() );
+        ASSERT_EQ( rawlevels::SourceUser, clips[0].rawLevelsSource() );
     }
 
     // K6 #5: Partial Auto verdict (black abstains, white decided) + Look Assist adjusting black still reuses stamp.
