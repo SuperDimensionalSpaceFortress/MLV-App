@@ -1198,7 +1198,7 @@ TEST(PlaybackSlipHistogram, MainWindowCountsReplacedAndUnpresentedSetupBlocks)
         "            if( m_playbackSmokeActive && texturePresentSetupTimingKnown )\n"
         "                m_playbackSlipHistogram.noteUnreportedSetupBlock(\n"
         "                    present_setup_reader::fromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms ) );\n"
-        "            framePresentedByViewport =\n"
+        "            framePresentedByViewport = notePresentHandOff(\n"
         "                GpuDisplayViewport::presentGpuPlaybackReconTexture(" ) ) ) );
     ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral(
         "        m_presentNothingDropCount.fetch_add( 1, std::memory_order_acq_rel );\n"
