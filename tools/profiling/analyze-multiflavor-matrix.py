@@ -6,9 +6,10 @@ Decodes PNG screenshots (8-bit or 16-bit, RGB/RGBA/Gray, filters 0..4) using
 only Python 3 standard library modules (zlib, struct) — zero PIL/numpy deps.
 
 Detects the active video viewport inside windowed, fullscreen, or raw-frame
-MLVApp screenshots, computes exposure/color/saturation/crush/clip metrics and
-all pairwise flavor MAE distances, enforces automated regression gates, and
-emits:
+MLVApp screenshots (applying a per-(dims, layout) consensus crop across flavors
+of the same clip so pairwise comparison uses identical coordinates), computes
+exposure/color/saturation/crush/clip metrics and all pairwise flavor MAE
+distances, enforces automated regression gates, and emits:
   - report.json
   - summary.md
   - gallery.html (dark-themed side-by-side contact sheet)
@@ -20,11 +21,11 @@ import argparse
 import datetime as dt
 import html
 import json
-import math
 import os
 import re
 import struct
 import sys
+import urllib.parse
 import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -41,18 +42,6 @@ FLAVOR_LABELS = {
 # Target grid for aligned cross-flavor comparison & stats
 GRID_W = 240
 GRID_H = 135
-
-
-def _paeth(a: int, b: int, c: int) -> int:
-    p = a + b - c
-    pa = p - a if p >= a else a - p
-    pb = p - b if p >= b else b - p
-    pc = p - c if p >= c else c - p
-    if pa <= pb and pa <= pc:
-        return a
-    if pb <= pc:
-        return b
-    return c
 
 
 def decode_png_rgb8(path: Path) -> Tuple[int, int, bytearray]:
@@ -195,16 +184,12 @@ def detect_video_box(w: int, h: int, rgb: bytearray) -> Tuple[int, int, int, int
     Returns (x0, y0, x1, y1, layout_mode).
     """
     row_stride = w * 3
-
-    # 1. Determine horizontal viewport canvas bounds [cx0, cx1] by checking for
-    #    pure-black GL canvas bands (letterbox) or Qt dark-gray side docks.
     cx0, cx1 = 0, w
     layout_mode = "raw_or_fullscreen"
 
-    # Sample top & bottom letterbox candidate rows to find the GL viewport span.
-    # Use the tightest common pure-black span containing x = w // 2 across all
-    # letterbox rows so a black widget in the right Edit dock (e.g. Gradation
-    # Curves near the bottom) never widens cx1 past the dock divider.
+    # 1. Sample top & bottom letterbox candidate rows to find the GL viewport span.
+    #    Use the tightest common pure-black span containing x = w // 2 across all
+    #    letterbox rows so a black widget in the right Edit dock never widens cx1.
     mid_x = w // 2
     spans: List[Tuple[int, int]] = []
     probe_ys = [
@@ -229,8 +214,6 @@ def detect_video_box(w: int, h: int, rgb: bytearray) -> Tuple[int, int, int, int
             spans.append((lx, rx))
 
     if spans:
-        # Take the 25th-percentile tightest span (ignores a black widget in the
-        # right dock on 1-2 rows and ignores any HUD text on 1-2 rows).
         lefts = sorted(s[0] for s in spans)
         rights = sorted(s[1] for s in spans)
         cx0 = lefts[min(len(lefts) - 1, (3 * len(lefts)) // 4)]
@@ -243,9 +226,7 @@ def detect_video_box(w: int, h: int, rgb: bytearray) -> Tuple[int, int, int, int
         else:
             layout_mode = "fullscreen"
     else:
-        # Fallback when there is no letterbox (e.g. 16:9 clip filling viewport height):
-        # scan inward from left/right edges across mid rows for uniform Qt dock chrome.
-        mid_ys = [int(h * f) for f in (0.20, 0.35, 0.50, 0.65, 0.80)]
+        mid_ys = [int(h * f) for f in (0.20, 0.35, 0.50, 0.65, 0.80) if 0 <= int(h * f) < h]
         left = 0
         while left < w // 4:
             chrome_hits = sum(
@@ -274,9 +255,10 @@ def detect_video_box(w: int, h: int, rgb: bytearray) -> Tuple[int, int, int, int
     cy0 = int(h * 0.045) if layout_mode == "windowed" else 0
     cy1 = int(h * 0.925) if layout_mode == "windowed" else int(h * 0.915)
     if layout_mode == "raw_or_fullscreen":
-        # Check if bottom 5% looks like a Qt statusbar/transport chrome
         bottom_chrome = 0
         for py in (int(h * 0.95), int(h * 0.98)):
+            if py >= h:
+                continue
             base = py * row_stride
             hits = sum(
                 1
@@ -293,8 +275,7 @@ def detect_video_box(w: int, h: int, rgb: bytearray) -> Tuple[int, int, int, int
 
     # 3. Locate exact active video frame [vx0, vx1] x [vy0, vy1] inside [cx0, cx1] x [cy0, cy1].
     #    Scan OUTWARD from the vertical center until hitting consecutive pure-black
-    #    letterbox rows so a timeline slider / transport bar near cy1 can never pull vy1
-    #    down past the bottom letterbox bar!
+    #    letterbox rows so a timeline slider / transport bar near cy1 never pulls vy1 down.
     sample_xs = [cx0 + int((cx1 - cx0) * (i + 0.5) / 48) for i in range(48)]
 
     def row_is_black_bar(y: int) -> bool:
@@ -307,8 +288,7 @@ def detect_video_box(w: int, h: int, rgb: bytearray) -> Tuple[int, int, int, int
         return non_black <= 3
 
     mid_y = (cy0 + cy1) // 2
-    # If dead-center is black (e.g. a very dark scene), fall back to inward trim.
-    if not row_is_black_bar(mid_y):
+    if cy0 < cy1 and not row_is_black_bar(mid_y):
         vy0 = mid_y
         black_run = 0
         for y in range(mid_y, cy0 - 1, -1):
@@ -357,11 +337,83 @@ def detect_video_box(w: int, h: int, rgb: bytearray) -> Tuple[int, int, int, int
     while vx1 > vx0 + 16 and col_is_black_bar(vx1 - 1):
         vx1 -= 1
 
-    # Sanity fallback if image was genuinely pitch black
     if vx1 - vx0 < 32 or vy1 - vy0 < 32:
         vx0, vy0, vx1, vy1 = cx0, cy0, cx1, cy1
 
     return vx0, vy0, vx1, vy1, layout_mode
+
+
+def compute_consensus_boxes(
+    detected: Dict[str, Tuple[int, int, Tuple[int, int, int, int], str]]
+) -> Dict[str, Tuple[int, int, int, int]]:
+    """
+    Compute a shared consensus video box per (png_dims, layout) group across all flavors
+    of the same clip so every flavor with the same window layout is sampled on identical
+    pixel coordinates (and a dark/crushed flavor cannot over-crop its own viewport).
+    `detected` maps flavor -> (w, h, (vx0, vy0, vx1, vy1), layout).
+    """
+    groups: Dict[Tuple[int, int, str], List[Tuple[str, Tuple[int, int, int, int]]]] = {}
+    for fl, (w, h, box, layout) in detected.items():
+        groups.setdefault((w, h, layout), []).append((fl, box))
+
+    consensus: Dict[str, Tuple[int, int, int, int]] = {}
+    for (w, h, _layout), members in groups.items():
+        if len(members) == 1:
+            fl, box = members[0]
+            consensus[fl] = box
+            continue
+
+        # Filter out clearly over-cropped candidates (< 40% of the largest detected box
+        # area in the group) before computing the median box.
+        areas = [
+            (fl, box, max(1, box[2] - box[0]) * max(1, box[3] - box[1]))
+            for fl, box in members
+        ]
+        max_area = max(a[2] for a in areas)
+        valid = [box for _fl, box, area in areas if area >= max_area * 0.40]
+        if not valid:
+            valid = [box for _fl, box in members]
+
+        # When multiple flavors share the exact same window dims and layout, take the
+        # median of each coordinate (clamped inside [0, w] x [0, h]).
+        # Group by similar horizontal width (within 3% of w) so an open vs closed Edit dock
+        # in the same windowed capture does not blur the dock boundary.
+        subgroups: List[List[Tuple[str, Tuple[int, int, int, int]]]] = []
+        for fl, box in members:
+            bw = box[2] - box[0]
+            placed = False
+            for sg in subgroups:
+                ref_w = sg[0][1][2] - sg[0][1][0]
+                if abs(bw - ref_w) <= max(8, int(w * 0.03)):
+                    sg.append((fl, box))
+                    placed = True
+                    break
+            if not placed:
+                subgroups.append([(fl, box)])
+
+        for sg in subgroups:
+            sg_areas = [
+                (fl, box, max(1, box[2] - box[0]) * max(1, box[3] - box[1]))
+                for fl, box in sg
+            ]
+            sg_max = max(a[2] for a in sg_areas)
+            sg_valid = [box for _fl, box, area in sg_areas if area >= sg_max * 0.50] or [
+                box for _fl, box in sg
+            ]
+            xs0 = sorted(b[0] for b in sg_valid)
+            ys0 = sorted(b[1] for b in sg_valid)
+            xs1 = sorted(b[2] for b in sg_valid)
+            ys1 = sorted(b[3] for b in sg_valid)
+            mid = len(sg_valid) // 2
+            cx0 = max(0, min(w - 1, xs0[mid]))
+            cy0 = max(0, min(h - 1, ys0[mid]))
+            cx1 = max(cx0 + 1, min(w, xs1[mid]))
+            cy1 = max(cy0 + 1, min(h, ys1[mid]))
+            shared = (cx0, cy0, cx1, cy1)
+            for fl, _box in sg:
+                consensus[fl] = shared
+
+    return consensus
 
 
 def sample_video_grid(
@@ -373,13 +425,17 @@ def sample_video_grid(
     gh: int = GRID_H,
 ) -> List[Tuple[float, float, float]]:
     """
-    Box-sample the detected video box (with a 1% inset margin) onto a gw x gh RGB grid.
+    Box-sample the detected video box (with a safe 1% inset margin) onto a gw x gh RGB grid.
+    Clamps all coordinates cleanly so tiny boxes (down to 1x1) never index out of bounds.
     """
-    vx0, vy0, vx1, vy1 = box
-    bw = max(1, vx1 - vx0)
-    bh = max(1, vy1 - vy0)
-    mx = max(1, int(bw * 0.01))
-    my = max(1, int(bh * 0.01))
+    vx0 = max(0, min(w - 1, box[0]))
+    vy0 = max(0, min(h - 1, box[1]))
+    vx1 = max(vx0 + 1, min(w, box[2]))
+    vy1 = max(vy0 + 1, min(h, box[3]))
+    bw = vx1 - vx0
+    bh = vy1 - vy0
+    mx = int(bw * 0.01) if bw >= 8 else 0
+    my = int(bh * 0.01) if bh >= 8 else 0
     x0 = vx0 + mx
     x1 = max(x0 + 1, vx1 - mx)
     y0 = vy0 + my
@@ -387,21 +443,18 @@ def sample_video_grid(
     span_w = x1 - x0
     span_h = y1 - y0
     stride = w * 3
+    max_x = w - 1
+    max_y = h - 1
 
     grid: List[Tuple[float, float, float]] = []
-    # 2x2 sub-cell box average per grid cell for anti-aliased comparison
     for gy in range(gh):
-        sy0 = y0 + int((gy + 0.25) * span_h / gh)
-        sy1 = y0 + int((gy + 0.75) * span_h / gh)
-        if sy1 >= h:
-            sy1 = h - 1
+        sy0 = min(max_y, max(0, y0 + int((gy + 0.25) * span_h / gh)))
+        sy1 = min(max_y, max(0, y0 + int((gy + 0.75) * span_h / gh)))
         row0 = sy0 * stride
         row1 = sy1 * stride
         for gx in range(gw):
-            sx0 = x0 + int((gx + 0.25) * span_w / gw)
-            sx1 = x0 + int((gx + 0.75) * span_w / gw)
-            if sx1 >= w:
-                sx1 = w - 1
+            sx0 = min(max_x, max(0, x0 + int((gx + 0.25) * span_w / gw)))
+            sx1 = min(max_x, max(0, x0 + int((gx + 0.75) * span_w / gw)))
             o00 = row0 + sx0 * 3
             o01 = row0 + sx1 * 3
             o10 = row1 + sx0 * 3
@@ -494,13 +547,13 @@ def compute_pairwise_mae(
 
 
 def discover_png_matrix(png_dir: Path) -> Dict[str, Dict[str, Path]]:
-    """
-    Group `<clip>-<flavor>.png` files into `{ clip: { flavor: Path } }`.
-    """
+    """Group `<clip>-<flavor>.png` files into `{ clip: { flavor: Path } }`."""
     pattern = re.compile(
         r"^(.+?)-(classic|cinematic|film|vision50d|alexa)\.png$", re.IGNORECASE
     )
     matrix: Dict[str, Dict[str, Path]] = {}
+    if not png_dir.is_dir():
+        return matrix
     for p in sorted(png_dir.glob("*.png")):
         m = pattern.match(p.name)
         if not m:
@@ -511,21 +564,28 @@ def discover_png_matrix(png_dir: Path) -> Dict[str, Dict[str, Path]]:
     return matrix
 
 
-def load_telemetry(results_json: Optional[Path]) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
+def load_telemetry(
+    results_json: Optional[Path],
+) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
     """
-    Load optional run-um-auto-smoke.ps1 results.json.
+    Load optional run-um-auto-smoke.ps1 results.json (resilient to JSON null fields).
     Returns (flavor_telemetry_by_clip_and_flavor, perf_legs).
     """
     flavor_map: Dict[str, Dict[str, Any]] = {}
     perf_legs: List[Dict[str, Any]] = []
     if not results_json or not results_json.is_file():
         return flavor_map, perf_legs
-    raw = json.loads(results_json.read_text(encoding="utf-8-sig"))
-    for leg in raw.get("perf_legs", []):
-        perf_legs.append(leg)
-    for leg in raw.get("flavor_legs", []):
-        clip = leg.get("clip_base") or leg.get("clip") or ""
-        flavor = (leg.get("flavor") or "").lower()
+    raw = json.loads(results_json.read_text(encoding="utf-8-sig")) or {}
+    if not isinstance(raw, dict):
+        return flavor_map, perf_legs
+    for leg in raw.get("perf_legs") or []:
+        if isinstance(leg, dict):
+            perf_legs.append(leg)
+    for leg in raw.get("flavor_legs") or []:
+        if not isinstance(leg, dict):
+            continue
+        clip = str(leg.get("clip_base") or leg.get("clip") or "")
+        flavor = str(leg.get("flavor") or "").lower()
         if clip and flavor:
             flavor_map.setdefault(clip, {})[flavor] = leg
     return flavor_map, perf_legs
@@ -591,11 +651,7 @@ def render_summary_md(report: Dict[str, Any]) -> str:
                 box = fd["video_box"]
                 rgb_str = f"({m['mean_rgb'][0]:.1f}, {m['mean_rgb'][1]:.1f}, {m['mean_rgb'][2]:.1f})"
                 fps = tel.get("presented_fps", "-")
-                nr_rb = (
-                    f"{tel.get('gpu_nr', '-')}/{tel.get('gpu_rb', '-')}"
-                    if tel
-                    else "-"
-                )
+                nr_rb = f"{tel.get('gpu_nr', '-')}/{tel.get('gpu_rb', '-')}" if tel else "-"
                 lines.append(
                     f"| **{FLAVOR_LABELS[fl]}** | {fd['layout']} | {box[2]-box[0]}x{box[3]-box[1]} "
                     f"| {rgb_str} | {m['luma_median']:.1f} | {m['luma_p95']:.1f} | {m['mean_sat']:.3f} "
@@ -604,7 +660,6 @@ def render_summary_md(report: Dict[str, Any]) -> str:
                 )
             lines.append("")
 
-            # Pairwise MAE table
             present = [f for f in CANONICAL_FLAVORS if f in cdata["flavors"]]
             if len(present) >= 2:
                 lines.append("**Pairwise ΔRGB MAE (0–255 scale):**")
@@ -631,14 +686,20 @@ def render_summary_md(report: Dict[str, Any]) -> str:
 
 def render_gallery_html(report: Dict[str, Any], out_dir: Path) -> str:
     status_cls = "pass" if report["passed"] else "fail"
-    status_txt = "ALL GATES PASSED" if report["passed"] else f"FAILED ({len(report['failures'])} issue(s))"
+    status_txt = (
+        "ALL GATES PASSED" if report["passed"] else f"FAILED ({len(report['failures'])} issue(s))"
+    )
 
     perf_html = ""
     if report["perf_legs"]:
         rows = []
         for leg in report["perf_legs"]:
             ok = bool(leg.get("passed", False))
-            badge = '<span class="badge pass">PASS</span>' if ok else f'<span class="badge fail">FAIL: {html.escape(str(leg.get("fail_reason", "")))}</span>'
+            badge = (
+                '<span class="badge pass">PASS</span>'
+                if ok
+                else f'<span class="badge fail">FAIL: {html.escape(str(leg.get("fail_reason", "")))}</span>'
+            )
             rows.append(
                 f"<tr><td><code>{html.escape(str(leg.get('name','')))}</code></td>"
                 f"<td>{html.escape(str(leg.get('mode','')))}</td>"
@@ -673,7 +734,8 @@ def render_gallery_html(report: Dict[str, Any], out_dir: Path) -> str:
             tel = fd.get("telemetry") or {}
             png_path = Path(fd["png_path"])
             try:
-                rel_src = os.path.relpath(png_path, out_dir).replace("\\", "/")
+                rel_raw = os.path.relpath(png_path, out_dir).replace("\\", "/")
+                rel_src = urllib.parse.quote(rel_raw, safe="/")
             except ValueError:
                 rel_src = png_path.as_uri()
 
@@ -685,11 +747,8 @@ def render_gallery_html(report: Dict[str, Any], out_dir: Path) -> str:
                 )
                 delta_str = f"ΔClassic {dv:.2f}"
 
-            # Minimum distance from this flavor to any other flavor
             other_dists = [
-                v
-                for k, v in cdata["pairwise_mae"].items()
-                if fl in k.split(":")
+                v for k, v in cdata["pairwise_mae"].items() if fl in k.split(":")
             ]
             min_fl = min(other_dists) if other_dists else 0.0
             fps_badge = (
@@ -700,7 +759,9 @@ def render_gallery_html(report: Dict[str, Any], out_dir: Path) -> str:
             nr_badge = ""
             if tel.get("gpu_nr") not in (None, ""):
                 rb = tel.get("gpu_rb", 0)
-                nr_cls = "pill ok" if str(rb) in ("0", "") else "pill bad"
+                pf = tel.get("presented_frames", 0)
+                nr_ok = (str(rb) in ("0", "")) and (pf and str(tel.get("gpu_nr")) == str(pf))
+                nr_cls = "pill ok" if nr_ok else "pill bad"
                 nr_badge = f'<span class="{nr_cls}">GPU NR {html.escape(str(tel["gpu_nr"]))} / RB {html.escape(str(rb))}</span>'
             dist_cls = "pill ok" if min_fl >= cdata["min_pair_threshold"] else "pill bad"
 
@@ -851,18 +912,28 @@ def analyze_directory(
     matrix = discover_png_matrix(png_dir)
 
     failures: List[str] = []
+    if not png_dir.is_dir():
+        failures.append(f"PNG directory does not exist or is unreadable: {png_dir}")
+
     for leg in perf_legs:
-        if not leg.get("passed", False):
+        if not leg.get("passed", False) or leg.get("timed_out", False) or int(leg.get("exit_code", 0) or 0) != 0:
             failures.append(
-                f"Perf leg {leg.get('name', '?')}: {leg.get('fail_reason', 'failed')}"
+                f"Perf leg {leg.get('name', '?')}: {leg.get('fail_reason') or 'failed'}"
             )
 
+    # Collect union of clips seen in PNGs and expected in results.json telemetry
+    all_clips = sorted(set(matrix.keys()) | set(flavor_tel.keys()))
+    if not all_clips and not perf_legs:
+        failures.append(f"No multi-flavor PNGs or perf legs found in {png_dir}")
+
     clips_report: Dict[str, Any] = {}
-    for clip_name, flavor_paths in sorted(matrix.items()):
+    for clip_name in all_clips:
+        flavor_paths = matrix.get(clip_name, {})
+        tel_by_flavor = flavor_tel.get(clip_name, {})
+
         scene_type = (scene_types or {}).get(clip_name, "daytime").lower()
-        # Check telemetry metadata if scene_type was recorded there
         if scene_type == "daytime":
-            for t in flavor_tel.get(clip_name, {}).values():
+            for t in tel_by_flavor.values():
                 if t.get("scene_type"):
                     scene_type = str(t["scene_type"]).lower()
                     break
@@ -870,30 +941,67 @@ def analyze_directory(
         is_dark_scene = scene_type in ("night", "dark", "indoor_dark")
         pair_thresh = min_pair_mae_dark if is_dark_scene else min_pair_mae
 
-        grids: Dict[str, List[Tuple[float, float, float]]] = {}
-        flavors_out: Dict[str, Any] = {}
+        # Validate every expected flavor leg from results.json (fail closed on missing PNG or failed capture)
+        for fl, tel in sorted(tel_by_flavor.items()):
+            if int(tel.get("exit_code", 0) or 0) != 0:
+                failures.append(f"{clip_name}/{fl}: non-zero exit code {tel.get('exit_code')}")
+            if tel.get("timed_out", False):
+                failures.append(f"{clip_name}/{fl}: capture timed out")
+            if tel.get("passed") is False:
+                failures.append(f"{clip_name}/{fl}: capture gate failed ({tel.get('fail_reason', '')})")
+            pf = int(tel.get("presented_frames") or 0)
+            nr = int(tel.get("gpu_nr") or 0)
+            rb = int(tel.get("gpu_rb") or 0)
+            if pf <= 0:
+                failures.append(f"{clip_name}/{fl}: zero presented frames (pf={pf})")
+            if rb > 0:
+                failures.append(f"{clip_name}/{fl}: GPU readback regression (GPU_RB={rb})")
+            if pf > 0 and nr != pf:
+                failures.append(f"{clip_name}/{fl}: GPU Tex NR not 100% ({nr}/{pf})")
+            if fl not in flavor_paths:
+                failures.append(f"{clip_name}/{fl}: expected PNG missing in {png_dir}")
 
+        # Pass 1: decode all present flavor PNGs and detect per-image boxes
+        decoded: Dict[str, Tuple[int, int, bytearray, Path]] = {}
+        detected: Dict[str, Tuple[int, int, Tuple[int, int, int, int], str]] = {}
         for fl in CANONICAL_FLAVORS:
             if fl not in flavor_paths:
                 continue
             p = flavor_paths[fl]
-            w, h, rgb = decode_png_rgb8(p)
+            try:
+                w, h, rgb = decode_png_rgb8(p)
+            except Exception as exc:
+                failures.append(f"{clip_name}/{fl}: failed to decode PNG {p.name}: {exc}")
+                continue
             vx0, vy0, vx1, vy1, layout = detect_video_box(w, h, rgb)
-            grid = sample_video_grid(w, h, rgb, (vx0, vy0, vx1, vy1))
+            decoded[fl] = (w, h, rgb, p)
+            detected[fl] = (w, h, (vx0, vy0, vx1, vy1), layout)
+
+        # Pass 2: compute shared consensus box per (dims, layout) across flavors of this clip
+        consensus_boxes = compute_consensus_boxes(detected)
+
+        grids: Dict[str, List[Tuple[float, float, float]]] = {}
+        flavors_out: Dict[str, Any] = {}
+        for fl in CANONICAL_FLAVORS:
+            if fl not in decoded:
+                continue
+            w, h, rgb, p = decoded[fl]
+            _w, _h, _raw_box, layout = detected[fl]
+            box = consensus_boxes[fl]
+            grid = sample_video_grid(w, h, rgb, box)
             metrics = compute_grid_metrics(grid)
             grids[fl] = grid
-            tel = flavor_tel.get(clip_name, {}).get(fl)
+            tel = tel_by_flavor.get(fl)
 
             flavors_out[fl] = {
                 "png_path": str(p.resolve()),
                 "png_dims": [w, h],
                 "layout": layout,
-                "video_box": [vx0, vy0, vx1, vy1],
+                "video_box": [box[0], box[1], box[2], box[3]],
                 "metrics": metrics,
                 "telemetry": tel,
             }
 
-            # Automated near-black crush gate
             if metrics["luma_median"] < 8.0 and metrics["luma_p95"] < 25.0:
                 failures.append(
                     f"{clip_name}/{fl}: crushed to near-black "
@@ -905,21 +1013,7 @@ def analyze_directory(
                     f"({metrics['shadow_crush_pct']}%)"
                 )
 
-            # Automated GPU Tex NR telemetry gate (when telemetry is attached)
-            if tel:
-                if int(tel.get("exit_code", 0)) != 0:
-                    failures.append(f"{clip_name}/{fl}: non-zero exit code {tel.get('exit_code')}")
-                pf = int(tel.get("presented_frames") or 0)
-                nr = int(tel.get("gpu_nr") or 0)
-                rb = int(tel.get("gpu_rb") or 0)
-                if rb > 0:
-                    failures.append(f"{clip_name}/{fl}: GPU readback regression (GPU_RB={rb})")
-                if pf > 0 and (nr / pf) < 0.98:
-                    failures.append(
-                        f"{clip_name}/{fl}: GPU Tex NR ratio too low ({nr}/{pf})"
-                    )
-
-        # Pairwise MAE across all present flavors
+        # Pass 3: pairwise MAE across all present flavors
         present = [fl for fl in CANONICAL_FLAVORS if fl in grids]
         pairwise: Dict[str, float] = {}
         min_pair: Optional[Dict[str, Any]] = None
@@ -948,7 +1042,7 @@ def analyze_directory(
     report: Dict[str, Any] = {
         "schema_version": 1,
         "generated_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "png_dir": str(png_dir.resolve()),
+        "png_dir": str(png_dir.resolve()) if png_dir.exists() else str(png_dir),
         "passed": len(failures) == 0,
         "failures": failures,
         "perf_legs": perf_legs,
