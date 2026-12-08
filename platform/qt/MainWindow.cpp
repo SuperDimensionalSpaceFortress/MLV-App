@@ -1522,27 +1522,6 @@ static void logLookAssistDaylightRefine( const LookAssistWhiteBalanceResolution 
             .arg( wb.initialPatchFinalChroma, 0, 'f', 2 ) );
 }
 
-static bool lookAssistProcessedFloorLiftedAutoWhiteBalanceShouldFailClosed(
-        bool floorLifted,
-        bool useProcessedColorStats,
-        bool autoWhiteBalanceValid,
-        int baseTemperature,
-        int baseTint,
-        int finalTemperature,
-        int finalTint )
-{
-    if( !floorLifted || !useProcessedColorStats || !autoWhiteBalanceValid )
-    {
-        return false;
-    }
-
-    const int temperatureDelta = finalTemperature - baseTemperature;
-    const int tintDelta = finalTint - baseTint;
-    return temperatureDelta <= -900
-        || tintDelta <= -24
-        || finalTint <= -24;
-}
-
 static bool lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
         bool floorLifted,
         bool canAnalyzeProcessedColor,
@@ -19735,7 +19714,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         if( !renderedAtPresetExposure && processedRendered )
         {
             const double liftStops =
-                lookAssistFlatFloorColorAnalysisLiftStops( processedColorStats, minColorBalanceSamples );
+                lookAssistFlatFloorColorAnalysisLiftStops( stats, processedColorStats, minColorBalanceSamples );
             if( liftStops > 0.0 )
             {
                 QByteArray liftedThumbnail;
@@ -19758,10 +19737,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         reinterpret_cast<const unsigned char *>( liftedThumbnail.constData() ),
                         colorWidth,
                         colorHeight );
-                    if( liftedStats.median > 0.0
-                     && ( liftedStats.balanceSamples >= minColorBalanceSamples
-                       || liftedStats.balanceSamples > processedColorStats.balanceSamples
-                       || liftedStats.p95 > processedColorStats.p95 ) )
+                    if( lookAssistShouldAdoptLiftedColorAnalysis( processedColorStats, liftedStats, minColorBalanceSamples ) )
                     {
                         processedThumbnail.swap( liftedThumbnail );
                         processedColorStats = liftedStats;
@@ -20152,14 +20128,17 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 postVisibleGreenAxis,
                 temperature,
                 postBlueAmberAxis );
-            if( lookAssistProcessedFloorLiftedAutoWhiteBalanceShouldFailClosed(
+            if( lookAssistProcessedFloorLiftedAwbRisk(
                     floorLiftedCopy,
                     useProcessedColorStatsCopy,
                     autoWhiteBalanceValid,
                     baseTemperature,
                     baseTint,
                     temperature,
-                    tint ) )
+                    tint,
+                    false,
+                    LookAssistStats(),
+                    0.0 ) )
             {
                 r.colorCastWarning = QStringLiteral("processed-floor-lifted-awb-risk");
             }
@@ -20442,6 +20421,21 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         if( !semanticAsyncWarning )
                         {
                             asyncSafetyWarning = asyncPostWarning;
+                            if( asyncSafetyWarning == QStringLiteral("none")
+                             && lookAssistProcessedFloorLiftedAwbRisk(
+                                    r.floorLifted,
+                                    r.useProcessedColorStats,
+                                    r.autoWhiteBalanceValid,
+                                    r.baseTemperature,
+                                    r.baseTint,
+                                    r.temperature,
+                                    r.tint,
+                                    asyncPostColorStatsValid,
+                                    asyncPostColorStats,
+                                    asyncPostVisibleGreenAxis ) )
+                            {
+                                asyncSafetyWarning = QStringLiteral("processed-floor-lifted-awb-risk");
+                            }
                         }
 
                         m_lastLookAssistPostBalanceValid = true;
@@ -20881,6 +20875,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
 
     LookAssistStats postColorStats;
     bool postColorStatsValid = false;
+    bool postColorStatsFromCurrentLook = true;
     const int initialTemperatureDelta = preset.temperatureDelta;
     const int initialTintDelta = preset.tintDelta;
     int postTemperatureDelta = 0;
@@ -21202,10 +21197,18 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             const LookAssistStats walkPostColorStats = postColorStats;
             const bool walkPostColorStatsValid = postColorStatsValid;
             postColorStatsValid = analyzePostAppliedLook();
-            if( !postColorStatsValid && walkPostColorStatsValid )
+            if( !postColorStatsValid && lastPostRendered && walkPostColorStatsValid )
             {
+                // The post-flavor render succeeded but lacked neutral balance samples: keep the walk's diagnostic
+                // stats for logging, but mark them stale so they never certify the final flavored look.
                 postColorStats = walkPostColorStats;
                 postColorStatsValid = true;
+                postColorStatsFromCurrentLook = false;
+            }
+            else if( !postColorStatsValid )
+            {
+                // Post-flavor render failed: never restore stale pre-flavor stats to certify the final look.
+                postColorStatsFromCurrentLook = false;
             }
         }
     }
@@ -21393,7 +21396,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
              ? shown.visibleMeanG - ( ( shown.visibleMeanR + shown.visibleMeanB ) * 0.5 )
              : 0.0;
     };
-    auto postColorCastWarningOf = [&]( bool statsValid, const LookAssistStats &shown ) -> QString
+    auto postColorCastWarningOf = [&]( bool statsValid, const LookAssistStats &shown,
+                                       bool statsCertifiedForCurrentLook = true ) -> QString
     {
         const double shownBlueAmberAxis = statsValid
                                         ? shown.balanceB - shown.balanceR
@@ -21406,15 +21410,17 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                         temperature,
                                         shownBlueAmberAxis );
         if( warning == QStringLiteral("none")
-         && !lookAssistPostAppliedBalanceIsVerifiedNeutral( statsValid, shown, shownVisibleGreenAxis )
-         && lookAssistProcessedFloorLiftedAutoWhiteBalanceShouldFailClosed(
+         && lookAssistProcessedFloorLiftedAwbRisk(
                 floorLiftedNightThumbnail,
                 useProcessedColorStats,
                 autoWhiteBalanceValid,
                 baseTemperature,
                 baseTint,
                 temperature,
-                tint ) )
+                tint,
+                statsValid && statsCertifiedForCurrentLook,
+                shown,
+                shownVisibleGreenAxis ) )
         {
             warning = QStringLiteral("processed-floor-lifted-awb-risk");
         }
@@ -21437,7 +21443,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     m_lastLookAssistPostTemperatureDelta = postTemperatureDelta;
     m_lastLookAssistPostTintDelta = postTintDelta;
     m_lastLookAssistChromaSmooth = toolButtonChromaSmoothCurrentIndex();
-    m_lastLookAssistColorCastWarning = postColorCastWarningOf( postColorStatsValid, postColorStats );
+    m_lastLookAssistColorCastWarning =
+        postColorCastWarningOf( postColorStatsValid, postColorStats, postColorStatsFromCurrentLook );
     m_lastLookAssistSafetyFallback = false;
 
     logInteractionEvent(
@@ -21549,21 +21556,21 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 LookAssistRetreatMeasurement m;
                 const bool hasBalanceSamples = analyzePostAppliedLook();
                 m.stats = postColorStats;
-                // On Dual-ISO clips, the baseline (EXP=0) retreat check can render cleanly with median > 0
-                // and zero green artifacts even when most pixels sit below luma 20 (fewer than 1% balance samples).
-                // Treat that cleanly rendered frame as valid for retreat's green-cast check instead of aborting
-                // before any exposure rung is tried.
-                m.valid = hasBalanceSamples || ( lastPostRendered && m.stats.median > 0.0 );
+                // Require either full neutral-balance coverage OR sufficient visible pixels (luma >= 12) so a
+                // dark/green frame like RGB (0,15,0) with visibleSamples == 0 is never certified as clean.
+                const bool hasVisibleCoverage =
+                    lookAssistRetreatMeasurementHasVisibleCoverage( lastPostRendered, m.stats, minColorBalanceSamples );
+                m.valid = hasBalanceSamples || hasVisibleCoverage;
                 m.visibleGreenAxis = postVisibleGreenAxisOf( m.valid, m.stats );
                 m.warning = hasBalanceSamples
-                          ? postColorCastWarningOf( m.valid, m.stats )
+                          ? postColorCastWarningOf( m.valid, m.stats, true )
                           : lookAssistColorCastWarning( m.valid, m.stats, m.visibleGreenAxis, temperature, 0.0 );
                 return m;
             } );
         postColorStats = retreat.shown.stats;
         if( retreat.action == LookAssistSafetyAction::Keep )
         {
-            postColorStatsValid = retreat.shown.valid;
+            postColorStatsValid = retreat.shown.valid && postColorStats.balanceSamples >= minColorBalanceSamples;
             // Every diagnostic that describes the shown look now describes the kept rung.
             m_lastLookAssistExposure = retreat.shownExposure;
             m_lastLookAssistPostBalanceValid = postColorStatsValid;

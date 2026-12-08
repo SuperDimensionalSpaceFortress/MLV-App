@@ -64,6 +64,7 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
     double visibleGTotal = 0.0;
     double visibleBTotal = 0.0;
     double greenArtifactAxisTotal = 0.0;
+    double magentaArtifactAxisTotal = 0.0;
 
     for( int i = 0; i < totalSamples; ++i )
     {
@@ -97,6 +98,13 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
         {
             greenArtifactAxisTotal += greenAxis;
             stats.greenArtifactSamples++;
+        }
+        if( luma >= 12
+         && maxChannel >= 30
+         && greenAxis <= -25.0 )
+        {
+            magentaArtifactAxisTotal += -greenAxis;
+            stats.magentaArtifactSamples++;
         }
         if( luma >= 20
          && luma <= 230
@@ -138,11 +146,18 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
         stats.visibleMeanB = visibleBTotal / (double)stats.visibleSamples;
         stats.greenArtifactRatio =
             (double)stats.greenArtifactSamples / (double)stats.visibleSamples;
+        stats.magentaArtifactRatio =
+            (double)stats.magentaArtifactSamples / (double)stats.visibleSamples;
     }
     if( stats.greenArtifactSamples > 0 )
     {
         stats.greenArtifactMeanAxis =
             greenArtifactAxisTotal / (double)stats.greenArtifactSamples;
+    }
+    if( stats.magentaArtifactSamples > 0 )
+    {
+        stats.magentaArtifactMeanAxis =
+            magentaArtifactAxisTotal / (double)stats.magentaArtifactSamples;
     }
 
     int clipLow = histogram[0] + histogram[1] + histogram[2] + histogram[3];
@@ -486,18 +501,22 @@ bool lookAssistShouldAnalyzeProcessedColor( LookAssistScene scene, const LookAss
         && ( scene == LookAssistScene::Night || lookAssistIsDaylightScene( stats, scene ) );
 }
 
-double lookAssistFlatFloorColorAnalysisLiftStops( const LookAssistStats &unliftedProcessed,
+double lookAssistFlatFloorColorAnalysisLiftStops( const LookAssistStats &rawStats,
+                                                  const LookAssistStats &unliftedProcessed,
                                                   int minBalanceSamples,
                                                   double maxLiftStops )
 {
     if( maxLiftStops < 0.5 ) return 0.0;
+    // Only lift flat-floor Dual-ISO clips whose unlifted processed preview sits below the balance/patch band.
+    if( !lookAssistIsFlatFloorRawThumbnail( rawStats ) || rawStats.sceneRecoveryStops < 2.0 )
+        return 0.0;
     const bool hasEnoughBalanceSamples = unliftedProcessed.balanceSamples >= qMax( 1, minBalanceSamples );
     // Already readable for both statistical colour balance (>= minBalanceSamples above luma 20) and
     // neutral-patch search (luma 70..220): keep the unlifted processed thumbnail untouched (zero extra renders).
     if( unliftedProcessed.median > 0.0 && hasEnoughBalanceSamples && unliftedProcessed.p95 >= 70.0 )
         return 0.0;
-    // Refuse to lift all-black noise frames that carry no usable signal.
-    if( unliftedProcessed.median <= 0.0 && unliftedProcessed.p95 < 2.0 )
+    // Refuse to lift near-black lens-cap / dark-sensor noise frames that carry no real scene signal.
+    if( unliftedProcessed.p95 <= 8.0 || ( unliftedProcessed.median <= 2.0 && unliftedProcessed.p99 <= 16.0 ) )
         return 0.0;
 
     const double stopsFromMedian = ( unliftedProcessed.median >= 1.0 )
@@ -517,6 +536,18 @@ double lookAssistFlatFloorColorAnalysisLiftStops( const LookAssistStats &unlifte
     }
     lift = qBound( 0.0, lift, maxLiftStops );
     return ( lift >= 0.5 ) ? lift : 0.0;
+}
+
+bool lookAssistShouldAdoptLiftedColorAnalysis( const LookAssistStats &unliftedProcessed,
+                                               const LookAssistStats &liftedProcessed,
+                                               int minBalanceSamples )
+{
+    const int required = qMax( 1, minBalanceSamples );
+    if( !( liftedProcessed.median > 0.0 ) || liftedProcessed.balanceSamples < required )
+        return false;
+    if( unliftedProcessed.balanceSamples < required )
+        return true;
+    return liftedProcessed.p95 >= 70.0 && liftedProcessed.p95 > unliftedProcessed.p95;
 }
 
 bool lookAssistIsFlatNoiseFloorThumbnail( LookAssistScene scene, const LookAssistStats &stats )
@@ -1683,6 +1714,21 @@ LookAssistManualLensDaylightCheck resolveLookAssistManualLensDaylight(
         check.reason = QStringLiteral("not-lit-daylight-picture");
         return check;
     }
+    // Reject night neon / artificial chroma spikes (e.g. green/purple bridge lighting).
+    if( colorStats->greenArtifactRatio >= 0.03 || colorStats->magentaArtifactRatio >= 0.03 )
+    {
+        check.reason = QStringLiteral("artificial-chroma-spike");
+        return check;
+    }
+    // Reject very dark indoor / night display readings even if an aggressive color-analysis lift raised median.
+    if( displayStats != nullptr
+     && displayStats->median > 0.0
+     && displayStats->median <= 1.0
+     && displayStats->p95 <= 12.0 )
+    {
+        check.reason = QStringLiteral("too-dark-for-daylight");
+        return check;
+    }
     // Warm night street lamps / tungsten / sodium interiors lean strongly amber at 6000 K base; keep them Night
     // so they retain moody night tone and full tungsten WB range (< 4800 K).
     const double colorBlueAmber = colorStats->balanceB - colorStats->balanceR;
@@ -1698,9 +1744,20 @@ LookAssistManualLensDaylightCheck resolveLookAssistManualLensDaylight(
     int tint = qBound( request.minTint,
                        request.baseTint + preset->tintDelta,
                        request.maxTint );
+    // Never promote when camera as-shot WB explicitly recorded tungsten/indoor light (< 4800 K).
+    if( stats->hasAsShotWb && stats->asShotTemperature < 4800 )
+    {
+        check.reason = QStringLiteral("not-daylight-wb");
+        return check;
+    }
     if( wb.autoValid )
     {
-        if( temperature < 5000 || tint < -35 || tint > 12 )
+        // Check BOTH pre-damped solver candidate and applied balance so damping cannot mask a warm tungsten solve.
+        const int rawCandidateTemp = ( wb.candidateTemperature > 0 ) ? wb.candidateTemperature : temperature;
+        const int rawCandidateTint = ( wb.candidateTemperature > 0 ) ? wb.candidateTint : tint;
+        if( rawCandidateTemp < 5200 || temperature < 5200
+         || rawCandidateTint < -35 || rawCandidateTint > 12
+         || tint < -35 || tint > 12 )
         {
             check.reason = QStringLiteral("not-daylight-wb");
             return check;
@@ -1708,7 +1765,9 @@ LookAssistManualLensDaylightCheck resolveLookAssistManualLensDaylight(
     }
     else
     {
-        if( temperature < 5000 || ( stats->hasAsShotWb && stats->asShotTemperature < 4800 ) )
+        // Without an accepted daylight neutral patch, require positive daylight as-shot WB (>= 5000 K) and
+        // non-warm neutral samples (never promote on a bare 6000 K fallback with no as-shot WB).
+        if( !stats->hasAsShotWb || stats->asShotTemperature < 5000 || temperature < 5000 || colorBlueAmber < -2.0 )
         {
             check.reason = QStringLiteral("not-daylight-wb");
             return check;
@@ -2458,25 +2517,33 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
 
     bool dualIsoBacklitLiftApplied = false;
     const bool dualIsoRecoveryClip = stats.sceneRecoveryStops >= 2.0;
+    const bool colorHasNeonSpike =
+        colorStats != nullptr
+        && ( colorStats->greenArtifactRatio >= 0.02 || colorStats->magentaArtifactRatio >= 0.02 );
     if( displayStats != nullptr && displayStats->median > 0.0 )
     {
         const int displayTarget = lookAssistDisplayTargetMedianForScene( scene );
         const int strictDisplayCap = lookAssistExposureForTarget(
             qMax( 1.0, displayStats->p99 ), 440.0, 400 );
         int displayCap = strictDisplayCap;
-        // High-DR backlit / point-light Dual-ISO clips (e.g., indoor room with skyline window, shaded subject
-        // against bright sky, or indoor portraits with overhead lamps): 95% of the frame is still dark (p95 <= 35)
-        // while a small top-1% bright region pushes p99 >= 4x p95 (>= 75). Dual-ISO provides >= 2 stops of highlight
-        // recovery latitude, so allow up to +1.15 stops above the strict p99 cap (bounded by p95 <= 110 and <= +320)
-        // paired with stronger highlight rolloff and shadow lift below.
+        // High-DR backlit Dual-ISO clips (e.g., shaded foreground subject against bright sky or indoor subject
+        // backlit by a bright window): require zero pre-existing over-white channel clipping (aboveVideoWhite <= 0.002),
+        // p99 well below video white (<= 210), dark body (p95 <= 35), high contrast ratio (p99 >= 4 * p95), and no
+        // neon/chroma spikes. Night stays tightly bounded (+60 over strict cap, <= +240) so moody night scenes
+        // never blow into highlight solarization.
         if( dualIsoRecoveryClip
+         && !colorHasNeonSpike
+         && displayStats->aboveVideoWhite <= 0.002
          && displayStats->p95 > 1.0
          && displayStats->p95 <= 35.0
          && displayStats->p99 >= 75.0
+         && displayStats->p99 <= 210.0
          && displayStats->p99 >= displayStats->p95 * 4.0 )
         {
-            const int p95HeadroomCap = lookAssistExposureForTarget( displayStats->p95, 110.0, 320 );
-            const int relaxedCap = qMin( 320, qMin( p95HeadroomCap, strictDisplayCap + 115 ) );
+            const int maxExtra = ( scene == LookAssistScene::Night ) ? 60 : 115;
+            const int maxCeiling = ( scene == LookAssistScene::Night ) ? 240 : 300;
+            const int p95HeadroomCap = lookAssistExposureForTarget( displayStats->p95, 110.0, maxCeiling );
+            const int relaxedCap = qMin( maxCeiling, qMin( p95HeadroomCap, strictDisplayCap + maxExtra ) );
             if( relaxedCap > displayCap )
             {
                 displayCap = relaxedCap;
@@ -2494,27 +2561,29 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
             // than 0.2% of the display has a channel above video white (235): the lift would push those pixels into clip.
             displayExposure = displayCap;
         else if( dualIsoRecoveryClip
+              && !colorHasNeonSpike
+              && displayStats->aboveVideoWhite <= 0.002
               && displayStats->p95 > 1.0
-              && displayStats->p95 <= 35.0 )
+              && displayStats->p95 <= 16.0
+              && displayStats->p99 > 8.0
+              && displayStats->p99 <= 16.0 )
         {
-            // Dual-ISO dark indoor clips at display levels can sit at median=1 with either real indoor shadow detail
-            // in 6 < p99 <= 16 or a tiny overhead lamp / doorway (<= 5% above video white) while 95% of the frame
-            // is dark (p95 <= 35). Rescue from pitch-black EXP=0 with a conservative p95-bounded lift + highlight rolloff.
-            if( displayStats->p99 > 6.0 && displayStats->p99 <= 16.0 && displayStats->aboveVideoWhite <= 0.002 )
-            {
-                displayExposure = qMin( 320, displayCap );
-                dualIsoBacklitLiftApplied = true;
-            }
-            else if( ( displayStats->p99 > 235.0 || displayStats->aboveVideoWhite > 0.002 )
-                  && displayStats->aboveVideoWhite <= 0.05 )
-            {
-                const int p95Lift = lookAssistExposureForTarget( displayStats->p95, 96.0, 220 );
-                displayExposure = qBound( 0, p95Lift, 260 );
-                displayCap = qMax( displayCap, displayExposure );
-                dualIsoBacklitLiftApplied = true;
-            }
+            // Unclipped Dual-ISO dark indoor clip at display median=1 with real shadow detail in 8 < p99 <= 16
+            // and zero over-white clipping: gentle bounded lift (+2.20 EV max) without solarizing dark shadow noise.
+            displayExposure = qMin( 220, displayCap );
+            dualIsoBacklitLiftApplied = true;
         }
         displayExposure = qMin( displayExposure, displayCap );
+        // Night neon protection (M12-1845): when a Dual-ISO Night clip already exhibits strong neon green/magenta
+        // spikes in its colour analysis render, cap exposure gently (<= +1.60 EV) so bright neon never clips into
+        // purple/magenta solarization halos.
+        if( scene == LookAssistScene::Night
+         && dualIsoRecoveryClip
+         && colorStats != nullptr
+         && ( colorStats->greenArtifactRatio >= 0.04 || colorStats->magentaArtifactRatio >= 0.04 ) )
+        {
+            displayExposure = qMin( displayExposure, 160 );
+        }
         exposure = qBound( -120, displayExposure, 380 );
     }
 
@@ -2707,13 +2776,49 @@ bool lookAssistPostAppliedBalanceIsVerifiedNeutral( bool postStatsValid,
         return false;
     if( postStats.median < 32.0 )
         return false;
+    if( postStats.aboveVideoWhite > 0.015 )
+        return false;
     const double neutralGreenAxis =
         postStats.balanceG - ( ( postStats.balanceR + postStats.balanceB ) * 0.5 );
     const double neutralBlueAmberAxis = postStats.balanceB - postStats.balanceR;
     return fabs( neutralGreenAxis ) <= 6.0
         && fabs( neutralBlueAmberAxis ) <= 8.0
         && fabs( postVisibleGreenAxis ) < 6.0
-        && postStats.greenArtifactRatio < 0.05;
+        && postStats.greenArtifactRatio < 0.02
+        && postStats.magentaArtifactRatio < 0.02;
+}
+
+bool lookAssistProcessedFloorLiftedAwbRisk( bool floorLiftedNight,
+                                            bool useProcessedColorStats,
+                                            bool autoWhiteBalanceValid,
+                                            int baseTemperature,
+                                            int baseTint,
+                                            int finalTemperature,
+                                            int finalTint,
+                                            bool postStatsValid,
+                                            const LookAssistStats &postStats,
+                                            double postVisibleGreenAxis )
+{
+    if( !floorLiftedNight || !useProcessedColorStats || !autoWhiteBalanceValid )
+        return false;
+    const int temperatureDelta = finalTemperature - baseTemperature;
+    const int tintDelta = finalTint - baseTint;
+    const bool riskySwing =
+        temperatureDelta <= -900
+        || tintDelta <= -24
+        || finalTint <= -24;
+    if( !riskySwing )
+        return false;
+    return !lookAssistPostAppliedBalanceIsVerifiedNeutral( postStatsValid, postStats, postVisibleGreenAxis );
+}
+
+bool lookAssistRetreatMeasurementHasVisibleCoverage( bool rendered,
+                                                     const LookAssistStats &stats,
+                                                     int minVisibleSamples )
+{
+    return rendered
+        && stats.median > 0.0
+        && stats.visibleSamples >= qMax( 32, minVisibleSamples );
 }
 
 LookAssistSafetyAction lookAssistSafetyAction( const QString &warning,

@@ -1146,7 +1146,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         if( !renderedAtPresetExposure && processedRendered )
         {
             const double liftStops =
-                lookAssistFlatFloorColorAnalysisLiftStops( processedColorStats, minColorBalanceSamples );
+                lookAssistFlatFloorColorAnalysisLiftStops( stats, processedColorStats, minColorBalanceSamples );
             if( liftStops > 0.0 )
             {
                 QByteArray liftedThumbnail;
@@ -1159,10 +1159,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                         reinterpret_cast<const unsigned char *>( liftedThumbnail.constData() ),
                         colorWidth,
                         colorHeight );
-                    if( liftedStats.median > 0.0
-                     && ( liftedStats.balanceSamples >= minColorBalanceSamples
-                       || liftedStats.balanceSamples > processedColorStats.balanceSamples
-                       || liftedStats.p95 > processedColorStats.p95 ) )
+                    if( lookAssistShouldAdoptLiftedColorAnalysis( processedColorStats, liftedStats, minColorBalanceSamples ) )
                     {
                         processedThumbnail.swap( liftedThumbnail );
                         processedColorStats = liftedStats;
