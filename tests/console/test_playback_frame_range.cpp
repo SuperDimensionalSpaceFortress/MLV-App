@@ -6296,6 +6296,25 @@ TEST( SessionClipCutOutReset, F3RepairDisabledStillInitializesFreshClipsAndSkips
     ASSERT_FALSE( invalidLoaded.applyRange );
 }
 
+TEST( SessionClipCutOutReset, UnownedOrMismatchedReceiptTreatedAsFreshClip )
+{
+    // If ACTIVE_RECEIPT belongs to a different clip (e.g. exportHandler opening another queue item
+    // without switching SESSION_ACTIVE_CLIP_ROW), hasReceipt is false so the other clip's trimmed
+    // range (50, 120) must be ignored and initialized to (1, 300).
+    for( const bool repairDisabled : { false, true } )
+    {
+        const playback_frame_range::InitialCutRangePlan unowned =
+            playback_frame_range::initialCutRangeForLoadedClip( 300, false, false, 50, 120, repairDisabled );
+        ASSERT_EQ( 1, unowned.sourceCutIn );
+        ASSERT_EQ( 300, unowned.sourceCutOut );
+        ASSERT_TRUE( unowned.normalized.valid );
+        ASSERT_EQ( 1, unowned.normalized.cutIn );
+        ASSERT_EQ( 300, unowned.normalized.cutOut );
+        ASSERT_TRUE( unowned.applyRange );
+        ASSERT_FALSE( unowned.logRepairDisabled );
+    }
+}
+
 TEST( SessionClipCutOutReset, MainWindowInitCutInOutAndSetSlidersWiring )
 {
     const QString path = repo_file_path( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
@@ -6304,28 +6323,60 @@ TEST( SessionClipCutOutReset, MainWindowInitCutInOutAndSetSlidersWiring )
     ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
     const QString source = QTextStream( &file ).readAll();
 
-    const int fnAt = source.indexOf( QStringLiteral( "void MainWindow::initCutInOut(int frames)" ) );
+    // openMlv must pass loaded fileName into initCutInOut for receipt ownership verification
+    // and seek based on the normalized spinBoxCutIn value rather than an unowned ACTIVE_RECEIPT.
+    const int openEditorAt = source.indexOf( QStringLiteral( "int MainWindow::openMlv( QString fileName )" ) );
+    ASSERT_TRUE( openEditorAt >= 0 );
+    const int openEditorEnd = source.indexOf( QStringLiteral( "recordLoadedClipReceipt( fileName );" ), openEditorAt );
+    ASSERT_TRUE( openEditorEnd > openEditorAt );
+    const QString openEditorBody = source.mid( openEditorAt, openEditorEnd - openEditorAt );
+    ASSERT_TRUE( openEditorBody.contains( QStringLiteral( "initCutInOut( getMlvFrames( m_pMlvObject ), fileName );" ) ) );
+    ASSERT_TRUE( openEditorBody.contains( QStringLiteral( "if( ui->spinBoxCutIn->value() > 1 )" ) ) );
+    ASSERT_FALSE( openEditorBody.contains( QStringLiteral( "if( ACTIVE_RECEIPT->cutIn() > 1 )" ) ) );
+
+    const int fnAt = source.indexOf( QStringLiteral( "void MainWindow::initCutInOut(int frames, const QString &loadedFileName)" ) );
     ASSERT_TRUE( fnAt >= 0 );
     const int fnEnd = source.indexOf( QStringLiteral( "void MainWindow::initRawBlackAndWhite()" ), fnAt );
     ASSERT_TRUE( fnEnd > fnAt );
     const QString body = source.mid( fnAt, fnEnd - fnAt );
 
-    // Must use initialCutRangeForLoadedClip with ACTIVE_RECEIPT->wasNeverLoaded(), never stale UI spinBox values.
+    // Must verify ACTIVE_RECEIPT ownership against loadedFileName, use initialCutRangeForLoadedClip with
+    // ACTIVE_RECEIPT->wasNeverLoaded(), never read stale UI spinBox values, and apply coupled bounds cleanly under QSignalBlocker.
+    ASSERT_TRUE( body.contains( QStringLiteral( "ACTIVE_RECEIPT->fileName() == loadedFileName" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "ACTIVE_CLIP->getPath() == loadedFileName" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "QFileInfo( loadedFileName )" ) ) );
     ASSERT_TRUE( body.contains( QStringLiteral( "playback_frame_range::initialCutRangeForLoadedClip(" ) ) );
     ASSERT_TRUE( body.contains( QStringLiteral( "ACTIVE_RECEIPT->wasNeverLoaded()" ) ) );
     ASSERT_FALSE( body.contains( QStringLiteral( "ui->spinBoxCutIn->value()" ) ) );
     ASSERT_FALSE( body.contains( QStringLiteral( "ui->spinBoxCutOut->value()" ) ) );
     ASSERT_TRUE( body.contains( QStringLiteral( "plan.logRepairDisabled" ) ) );
     ASSERT_TRUE( body.contains( QStringLiteral( "plan.applyRange" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "QSignalBlocker blockIn( ui->spinBoxCutIn );" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "QSignalBlocker blockOut( ui->spinBoxCutOut );" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "ui->spinBoxCutOut->setMinimum( plan.normalized.cutIn );" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "ui->spinBoxCutIn->setMaximum( plan.normalized.cutOut );" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "on_spinBoxCutIn_valueChanged( plan.normalized.cutIn );" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "on_spinBoxCutOut_valueChanged( plan.normalized.cutOut );" ) ) );
 
-    // setSliders must widen cut spinbox bounds to totalFrames before applying receipt->cutIn() / receipt->cutOut().
+    // setSliders must guard against totalFrames <= 0 or unrepaired invalid receipts when F3 repair is disabled,
+    // widen bounds + set coupled bounds cleanly under QSignalBlocker before applying receipt->cutIn()/cutOut().
     const int slidersAt = source.indexOf( QStringLiteral( "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)" ) );
     ASSERT_TRUE( slidersAt >= 0 );
     const int cutBlockAt = source.indexOf( QStringLiteral( "if( !paste && !receipt->wasNeverLoaded() )" ), slidersAt );
     ASSERT_TRUE( cutBlockAt > slidersAt );
     const int cutApplyAt = source.indexOf( QStringLiteral( "ui->spinBoxCutIn->setValue( receipt->cutIn() );" ), cutBlockAt );
     ASSERT_TRUE( cutApplyAt > cutBlockAt );
+    const int cutEndAt = source.indexOf( QStringLiteral( "if( receipt->rawBlack() != -1 )" ), cutApplyAt );
+    ASSERT_TRUE( cutEndAt > cutApplyAt );
     const QString cutBlock = source.mid( cutBlockAt, cutApplyAt - cutBlockAt );
+    const QString cutSection = source.mid( cutBlockAt, cutEndAt - cutBlockAt );
+    ASSERT_TRUE( cutBlock.contains( QStringLiteral( "if( totalFrames > 0 && normalized.valid && ( !repairDisabled || !normalized.changed ) )" ) ) );
+    ASSERT_TRUE( cutBlock.contains( QStringLiteral( "QSignalBlocker blockIn( ui->spinBoxCutIn );" ) ) );
+    ASSERT_TRUE( cutBlock.contains( QStringLiteral( "QSignalBlocker blockOut( ui->spinBoxCutOut );" ) ) );
     ASSERT_TRUE( cutBlock.contains( QStringLiteral( "ui->spinBoxCutIn->setMaximum( totalFrames );" ) ) );
     ASSERT_TRUE( cutBlock.contains( QStringLiteral( "ui->spinBoxCutOut->setMaximum( totalFrames );" ) ) );
+    ASSERT_TRUE( cutBlock.contains( QStringLiteral( "ui->spinBoxCutOut->setMinimum( targetCutIn );" ) ) );
+    ASSERT_TRUE( cutBlock.contains( QStringLiteral( "ui->spinBoxCutIn->setMaximum( targetCutOut );" ) ) );
+    ASSERT_TRUE( cutSection.contains( QStringLiteral( "on_spinBoxCutIn_valueChanged( receipt->cutIn() );" ) ) );
+    ASSERT_TRUE( cutSection.contains( QStringLiteral( "on_spinBoxCutOut_valueChanged( receipt->cutOut() );" ) ) );
 }

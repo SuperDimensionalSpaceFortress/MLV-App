@@ -13746,16 +13746,16 @@ int MainWindow::openMlv( QString fileName )
     ui->toolButtonGradientPaint->setEnabled( true );
 
     //Cut In & Out
-    initCutInOut( getMlvFrames( m_pMlvObject ) );
+    initCutInOut( getMlvFrames( m_pMlvObject ), fileName );
 
     //Seek to the saved "In" frame. The receipt's default is cutIn == 1 (frame
     //0), so a fresh clip with no In point set still opens at the first frame.
     //A value > 1 means the user (or a saved session) explicitly set an In
     //point, and we should jump there. Clamp to the slider's valid range so a
     //stale cut-in from a longer clip cannot overshoot this one.
-    if( ACTIVE_RECEIPT->cutIn() > 1 )
+    if( ui->spinBoxCutIn->value() > 1 )
     {
-        int cutInFrame = (int)ACTIVE_RECEIPT->cutIn() - 1; // 0-based frame index
+        int cutInFrame = ui->spinBoxCutIn->value() - 1; // 0-based frame index
         int sliderMax = ui->horizontalSliderPosition->maximum();
         if( cutInFrame < 0 ) cutInFrame = 0;
         if( cutInFrame > sliderMax ) cutInFrame = sliderMax;
@@ -18513,6 +18513,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     if( !paste && !receipt->wasNeverLoaded() )
     {
         const int totalFrames = m_pMlvObject ? getMlvFrames( m_pMlvObject ) : 0;
+        const bool repairDisabled = f3CutRangeRepairDisabledByEnvironment();
         const playback_frame_range::CutRange normalized =
             playback_frame_range::normalizeCutRange(
                 static_cast<int>( receipt->cutIn() ),
@@ -18520,7 +18521,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                 totalFrames );
         if( normalized.valid && normalized.changed )
         {
-            if( f3CutRangeRepairDisabledByEnvironment() )
+            if( repairDisabled )
             {
                 logInteractionEvent(
                     QStringLiteral("play.cut_range_repair_disabled"),
@@ -18547,18 +18548,26 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                 receipt->setCutOut( static_cast<uint32_t>( normalized.cutOut ) );
             }
         }
-        if( totalFrames > 0 )
+        if( totalFrames > 0 && normalized.valid && ( !repairDisabled || !normalized.changed ) )
         {
-            const int minCut = f3CutRangeRepairDisabledByEnvironment() ? 0 : 1;
-            ui->spinBoxCutIn->setMinimum( minCut );
-            ui->spinBoxCutIn->setMaximum( totalFrames );
-            ui->spinBoxCutOut->setMinimum( minCut );
-            ui->spinBoxCutOut->setMaximum( totalFrames );
+            const int minCut = repairDisabled ? 0 : 1;
+            const int targetCutIn = static_cast<int>( receipt->cutIn() );
+            const int targetCutOut = static_cast<int>( receipt->cutOut() );
+            {
+                const QSignalBlocker blockIn( ui->spinBoxCutIn );
+                const QSignalBlocker blockOut( ui->spinBoxCutOut );
+                ui->spinBoxCutIn->setMinimum( minCut );
+                ui->spinBoxCutIn->setMaximum( totalFrames );
+                ui->spinBoxCutOut->setMinimum( minCut );
+                ui->spinBoxCutOut->setMaximum( totalFrames );
+                ui->spinBoxCutOut->setMinimum( targetCutIn );
+                ui->spinBoxCutIn->setMaximum( targetCutOut );
+                ui->spinBoxCutIn->setValue( receipt->cutIn() );
+                ui->spinBoxCutOut->setValue( receipt->cutOut() );
+            }
+            on_spinBoxCutIn_valueChanged( receipt->cutIn() );
+            on_spinBoxCutOut_valueChanged( receipt->cutOut() );
         }
-        ui->spinBoxCutIn->setValue( receipt->cutIn() );
-        on_spinBoxCutIn_valueChanged( receipt->cutIn() );
-        ui->spinBoxCutOut->setValue( receipt->cutOut() );
-        on_spinBoxCutOut_valueChanged( receipt->cutOut() );
     }
 
     if( receipt->rawBlack() != -1 )
@@ -38876,10 +38885,12 @@ int MainWindow::normalizePlaybackRequestedFrame( int requestedFrame, const char 
 }
 
 //Init the CutIn/Out elements with frames of clip
-void MainWindow::initCutInOut(int frames)
+void MainWindow::initCutInOut(int frames, const QString &loadedFileName)
 {
     if( frames <= 0 )
     {
+        const QSignalBlocker blockIn( ui->spinBoxCutIn );
+        const QSignalBlocker blockOut( ui->spinBoxCutOut );
         ui->spinBoxCutIn->setMinimum( 0 );
         ui->spinBoxCutIn->setMaximum( 0 );
         ui->spinBoxCutIn->setValue( 0 );
@@ -38891,11 +38902,22 @@ void MainWindow::initCutInOut(int frames)
     else
     {
         const bool repairDisabled = f3CutRangeRepairDisabledByEnvironment();
-        const bool hasActiveReceipt =
+        const bool hasActiveRow =
             ( SESSION_CLIP_COUNT > 0
               && SESSION_ACTIVE_CLIP_ROW >= 0
               && SESSION_ACTIVE_CLIP_ROW < SESSION_CLIP_COUNT
               && ACTIVE_RECEIPT != nullptr );
+        const bool receiptMatchesClip =
+            hasActiveRow
+            && ( loadedFileName.isEmpty()
+                 || ACTIVE_RECEIPT->fileName() == loadedFileName
+                 || ( !ACTIVE_RECEIPT->fileName().isEmpty()
+                      && QFileInfo( ACTIVE_RECEIPT->fileName() ) == QFileInfo( loadedFileName ) )
+                 || ( ACTIVE_CLIP != nullptr
+                      && ( ACTIVE_CLIP->getPath() == loadedFileName
+                           || ( !ACTIVE_CLIP->getPath().isEmpty()
+                                && QFileInfo( ACTIVE_CLIP->getPath() ) == QFileInfo( loadedFileName ) ) ) ) );
+        const bool hasActiveReceipt = receiptMatchesClip;
         const playback_frame_range::InitialCutRangePlan plan =
             playback_frame_range::initialCutRangeForLoadedClip(
                 frames,
@@ -38904,13 +38926,16 @@ void MainWindow::initCutInOut(int frames)
                 hasActiveReceipt ? static_cast<int>( ACTIVE_RECEIPT->cutIn() ) : 1,
                 hasActiveReceipt ? static_cast<int>( ACTIVE_RECEIPT->cutOut() ) : frames,
                 repairDisabled );
-        const int minCut = repairDisabled ? 0 : 1;
-        ui->spinBoxCutIn->setMinimum( minCut );
-        ui->spinBoxCutIn->setMaximum( frames );
-        ui->spinBoxCutOut->setMinimum( minCut );
-        ui->spinBoxCutOut->setMaximum( frames );
         if( plan.logRepairDisabled )
         {
+            {
+                const QSignalBlocker blockIn( ui->spinBoxCutIn );
+                const QSignalBlocker blockOut( ui->spinBoxCutOut );
+                ui->spinBoxCutIn->setMinimum( 0 );
+                ui->spinBoxCutIn->setMaximum( frames );
+                ui->spinBoxCutOut->setMinimum( 0 );
+                ui->spinBoxCutOut->setMaximum( frames );
+            }
             logInteractionEvent(
                 QStringLiteral("play.cut_range_repair_disabled"),
                 QStringLiteral("where=initCutInOut cut_in_before=%1 cut_out_before=%2 cut_in_after=%3 cut_out_after=%4 total_frames=%5 position=%6")
@@ -38923,8 +38948,21 @@ void MainWindow::initCutInOut(int frames)
         }
         else if( plan.applyRange && plan.normalized.valid )
         {
-            ui->spinBoxCutIn->setValue( plan.normalized.cutIn );
-            ui->spinBoxCutOut->setValue( plan.normalized.cutOut );
+            const int minCut = repairDisabled ? 0 : 1;
+            {
+                const QSignalBlocker blockIn( ui->spinBoxCutIn );
+                const QSignalBlocker blockOut( ui->spinBoxCutOut );
+                ui->spinBoxCutIn->setMinimum( minCut );
+                ui->spinBoxCutIn->setMaximum( frames );
+                ui->spinBoxCutOut->setMinimum( minCut );
+                ui->spinBoxCutOut->setMaximum( frames );
+                ui->spinBoxCutOut->setMinimum( plan.normalized.cutIn );
+                ui->spinBoxCutIn->setMaximum( plan.normalized.cutOut );
+                ui->spinBoxCutIn->setValue( plan.normalized.cutIn );
+                ui->spinBoxCutOut->setValue( plan.normalized.cutOut );
+            }
+            on_spinBoxCutIn_valueChanged( plan.normalized.cutIn );
+            on_spinBoxCutOut_valueChanged( plan.normalized.cutOut );
             m_newPosDropMode = playback_frame_range::clampFrameIndex(
                 ui->horizontalSliderPosition->value(),
                 frames );
