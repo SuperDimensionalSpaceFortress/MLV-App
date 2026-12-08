@@ -280,6 +280,7 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
                         "clip_base": "sample clip#1",
                         "flavor": fl,
                         "scene_type": "daytime",
+                        "png_path": str(png_dir / f"sample clip#1-{fl}.png"),
                         "exit_code": 0,
                         "timed_out": False,
                         "passed": True,
@@ -394,7 +395,48 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
             )
             rep_stale = self.mod.analyze_directory(png_dir, out_dir, results_json=stale_res)
             self.assertFalse(rep_stale["passed"])
-            self.assertTrue(any("recorded PNG path missing or invalid" in f for f in rep_stale["failures"]))
+            self.assertTrue(any("recorded png_path missing or invalid" in f for f in rep_stale["failures"]))
+
+            # Mutation 7b: omitted png_path key on a captured row with a leftover PNG in png_dir -> MUST FAIL closed
+            omitted_res = root / "omitted_png_path_results.json"
+            omitted_res.write_text(
+                json.dumps(
+                    {
+                        "planned_flavor_legs": [
+                            {"clip_base": "sample clip#1", "flavor": "classic", "png_name": "sample clip#1-classic.png"},
+                            {"clip_base": "sample clip#1", "flavor": "alexa", "png_name": "sample clip#1-alexa.png"},
+                        ],
+                        "flavor_legs": [
+                            {
+                                "clip_base": "sample clip#1",
+                                "flavor": "classic",
+                                "png_path": str(png_dir / "sample clip#1-classic.png"),
+                                "exit_code": 0,
+                                "timed_out": False,
+                                "passed": True,
+                                "presented_frames": 480,
+                                "gpu_nr": 480,
+                                "gpu_rb": 0,
+                            },
+                            {
+                                "clip_base": "sample clip#1",
+                                "flavor": "alexa",
+                                # png_path intentionally omitted even though sample clip#1-alexa.png exists in png_dir
+                                "exit_code": 0,
+                                "timed_out": False,
+                                "passed": True,
+                                "presented_frames": 480,
+                                "gpu_nr": 480,
+                                "gpu_rb": 0,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep_omitted = self.mod.analyze_directory(png_dir, out_dir, results_json=omitted_res)
+            self.assertFalse(rep_omitted["passed"])
+            self.assertTrue(any("recorded png_path missing or invalid" in f for f in rep_omitted["failures"]))
 
             # Mutation 8: < 2 valid flavors MUST fail closed even if results.json only declared 1 flavor
             one_dir = root / "one_png"
@@ -470,6 +512,8 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
         self.assertIn("MISSING_PERF_60P_CLIP", ps)
         self.assertIn("CHILD_TERMINATE_FAILED", ps)
         self.assertIn("$LegDeadlineMs", ps)
+        self.assertIn("deadline_exceeded_before_foreground", ps)
+        self.assertIn("deadline_exceeded_before_alt_unlock", ps)
         self.assertIn("$env:PATH = $origPath", ps)
         self.assertIn("$perfPreflightDone", ps)
         self.assertIn("$flavorPreflightDone", ps)

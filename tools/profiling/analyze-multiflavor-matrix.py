@@ -987,28 +987,19 @@ def analyze_directory(
             flavor_paths: Dict[str, Path] = {}
             missing_recorded_png: set = set()
             for fl in expected_flavors:
-                # Never fall back to stale directory PNGs for uncaptured legs or missing/invalid recorded paths
+                # Never fall back to directory PNGs for uncaptured legs or missing/omitted/invalid png_path
                 if fl not in tel_by_flavor:
                     continue
                 tel_entry = tel_by_flavor[fl]
-                if "png_path" in tel_entry:
-                    explicit_png = tel_entry.get("png_path")
-                    cand = Path(str(explicit_png)) if explicit_png else None
-                    if cand is not None and cand.is_file():
-                        flavor_paths[fl] = cand
-                    else:
-                        missing_recorded_png.add(fl)
-                        failures.append(
-                            f"{clip_name}/{fl}: recorded PNG path missing or invalid ({explicit_png!r})"
-                        )
+                explicit_png = tel_entry.get("png_path")
+                cand = Path(str(explicit_png)) if isinstance(explicit_png, str) and explicit_png.strip() else None
+                if cand is not None and cand.is_file():
+                    flavor_paths[fl] = cand
                 else:
-                    planned_name = (planned_by_flavor.get(fl) or {}).get("png_name")
-                    cand = (png_dir / str(planned_name)) if planned_name else (png_dir / f"{clip_name}-{fl}.png")
-                    if cand.is_file():
-                        flavor_paths[fl] = cand
-                    else:
-                        missing_recorded_png.add(fl)
-                        failures.append(f"{clip_name}/{fl}: expected PNG missing in {png_dir}")
+                    missing_recorded_png.add(fl)
+                    failures.append(
+                        f"{clip_name}/{fl}: recorded png_path missing or invalid ({explicit_png!r})"
+                    )
         else:
             expected_flavors = sorted(discovered_paths.keys())
             flavor_paths = dict(discovered_paths)

@@ -385,6 +385,10 @@ function Set-MlvWindowForeground {
         return [PSCustomObject]@{ ok = $false; hwnd = 0; waited_ms = [int]$pollSw.ElapsedMilliseconds; used_alt_unlock = $false; alt_sent = 0; reason = 'no_main_window_handle' }
     }
 
+    if ($LegStopwatch -and $LegDeadlineMs -gt 0 -and $LegStopwatch.ElapsedMilliseconds -ge $LegDeadlineMs) {
+        return [PSCustomObject]@{ ok = $false; hwnd = $hwnd.ToInt64(); waited_ms = [int]$pollSw.ElapsedMilliseconds; used_alt_unlock = $false; alt_sent = 0; reason = 'deadline_exceeded_before_foreground' }
+    }
+
     $SW_RESTORE = 9
     $usedAltUnlock = $false
     $altSent = 0
@@ -395,19 +399,23 @@ function Set-MlvWindowForeground {
         $fgOk = [MlvUmAutoSmokeWin32.NativeMethods]::SetForegroundWindow($hwnd)
         $failReason = ''
         if (-not $fgOk) {
-            # Verify input desktop is unlocked/non-secure before sending ALT unlock tap
-            $probe = Test-MlvInputDesktopSafe
-            if (-not $probe.safe) {
-                $failReason = "alt_unlock_refused:$($probe.reason)"
+            if ($LegStopwatch -and $LegDeadlineMs -gt 0 -and $LegStopwatch.ElapsedMilliseconds -ge $LegDeadlineMs) {
+                $failReason = 'deadline_exceeded_before_alt_unlock'
             } else {
-                $usedAltUnlock = $true
-                $altErr = 0
-                $altSent = [int][MlvUmAutoSmokeWin32.NativeMethods]::SendAltUnlockTap([ref]$altErr)
-                if ($altSent -ne 2) {
-                    $failReason = "alt_unlock_sendinput_failed_sent=${altSent}_err=${altErr}"
+                # Verify input desktop is unlocked/non-secure before sending ALT unlock tap
+                $probe = Test-MlvInputDesktopSafe
+                if (-not $probe.safe) {
+                    $failReason = "alt_unlock_refused:$($probe.reason)"
                 } else {
-                    $fgOk = [MlvUmAutoSmokeWin32.NativeMethods]::SetForegroundWindow($hwnd)
-                    if (-not $fgOk) { $failReason = 'set_foreground_returned_false_after_alt' }
+                    $usedAltUnlock = $true
+                    $altErr = 0
+                    $altSent = [int][MlvUmAutoSmokeWin32.NativeMethods]::SendAltUnlockTap([ref]$altErr)
+                    if ($altSent -ne 2) {
+                        $failReason = "alt_unlock_sendinput_failed_sent=${altSent}_err=${altErr}"
+                    } else {
+                        $fgOk = [MlvUmAutoSmokeWin32.NativeMethods]::SetForegroundWindow($hwnd)
+                        if (-not $fgOk) { $failReason = 'set_foreground_returned_false_after_alt' }
+                    }
                 }
             }
         }
