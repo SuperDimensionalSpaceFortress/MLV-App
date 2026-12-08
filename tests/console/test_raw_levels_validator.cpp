@@ -2834,5 +2834,5 @@ TEST(RawLevelsValidator, R18K2_OutOfRangeReceiptLevelsNeverOverflowSignedInt)
     std::printf( "[R18K2] pasted INT_MIN/INT_MAX action=%s verdict=%s\n",
                  res.action.toLatin1().constData(), pasted.rawLevelsVerdict().toLatin1().constData() );
     ASSERT_TRUE( pasted.rawLevelsVerdict().contains( QStringLiteral( "w=abstain:ambiguous_restricted_or_fractional_iso" ) ) );
-    ASSERT_TRUE( rawlevels::pairIsWritable( kIntMin, kIntMax, 512, 4095, 12 ) );
+    ASSERT_EQ( kIntMax, pasted.rawWhite() );
 }
