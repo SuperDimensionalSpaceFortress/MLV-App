@@ -849,6 +849,10 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             receipt->setDebayer( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
+        else if( Rxml->isStartElement() && !Rxml->namespaceUri().isEmpty() ) /* namespaced extension subtrees (#1008 R17bA4) */
+        {
+            advance.skipUnknown( Rxml );
+        }
         else if( Rxml->isStartElement() ) /* future/unknown tags */
         {
             Rxml->readElementText();
