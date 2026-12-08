@@ -56,10 +56,6 @@ public:
     {
         qunsetenv( kEnvOverrideName() );
         automation_settings::releaseForTest();
-        std::unique_ptr<QSettings> store = automation_settings::openAppSettings();
-        m_saved = store->value( QLatin1String( kSettingsKey() ) );
-        store->remove( QLatin1String( kSettingsKey() ) );
-        store->sync();
         capturedLog().clear();
         m_previousHandler = qInstallMessageHandler( captureLog );
     }
@@ -69,26 +65,21 @@ public:
         qInstallMessageHandler( m_previousHandler );
         automation_settings::releaseForTest();
         if ( !m_runDir.isEmpty() ) QDir( m_runDir ).removeRecursively();
-        std::unique_ptr<QSettings> store = automation_settings::openAppSettings();
-        if ( m_saved.isValid() ) store->setValue( QLatin1String( kSettingsKey() ), m_saved );
-        else store->remove( QLatin1String( kSettingsKey() ) );
-        store->sync();
         if ( m_envWasSet ) qputenv( kEnvOverrideName(), m_env );
         else qunsetenv( kEnvOverrideName() );
     }
 
     void enterAutomationRun()
     {
-        m_runDir = QDir::tempPath() + QStringLiteral( "/mlvapp-autohide-edit-panel-" )
-                 + QUuid::createUuid().toString( QUuid::WithoutBraces );
-        ASSERT_FALSE( automation_settings::isolate( m_runDir ).isEmpty() );
+        if ( !m_runDir.isEmpty() ) QDir( m_runDir ).removeRecursively();
+        m_runDir = automation_settings::isolate( QString() );
+        ASSERT_FALSE( m_runDir.isEmpty() );
         ASSERT_TRUE( automation_settings::isolated() );
     }
 
 private:
     bool m_envWasSet = false;
     QByteArray m_env;
-    QVariant m_saved;
     QString m_runDir;
     QtMessageHandler m_previousHandler = nullptr;
 };
@@ -124,6 +115,7 @@ QString functionBody( const QString &source, const QString &signature, const QSt
 TEST(PlaybackAutoHideEditPanel, DefaultIsOnAndSettingsRoundTrip)
 {
     ScopedAutoHideLaunch launch;
+    launch.enterAutomationRun();
     ASSERT_TRUE( kSettingsDefault() );
     ASSERT_TRUE( readEnabledFromSettings() );
 
@@ -152,12 +144,14 @@ TEST(PlaybackAutoHideEditPanel, EnvOverrideTokensParseAndOnlyApplyInsideAutomati
     ASSERT_FALSE( resolveEnabled( -1, false ) );
 
     ScopedAutoHideLaunch launch;
-    qputenv( kEnvOverrideName(), QByteArrayLiteral( "0" ) );
     ASSERT_FALSE( automation_settings::isolated() );
-    ASSERT_TRUE( effectiveEnabledFromSettingsAndEnv() );
+    const bool nativeValue = readEnabledFromSettings();
+    qputenv( kEnvOverrideName(), nativeValue ? QByteArrayLiteral( "0" ) : QByteArrayLiteral( "1" ) );
+    ASSERT_EQ( nativeValue, effectiveEnabledFromSettingsAndEnv() );
     ASSERT_EQ( 0, overrideDisclosures() );
 
     launch.enterAutomationRun();
+    qputenv( kEnvOverrideName(), QByteArrayLiteral( "0" ) );
     ASSERT_FALSE( effectiveEnabledFromSettingsAndEnv() );
     ASSERT_EQ( 1, overrideDisclosures() );
 
@@ -407,6 +401,7 @@ TEST(PlaybackAutoHideEditPanel, UiAndMainWindowWiringMatchesPolicy)
     ASSERT_TRUE( captureAt >= 0 );
     ASSERT_TRUE( clearAt > captureAt );
     ASSERT_TRUE( processAt > clearAt );
+    ASSERT_EQ( 1, int( dockSlot.count( QStringLiteral( "processEvents" ) ) ) );
 
     const QString fullscreenSlot = functionBody(
         cpp,
