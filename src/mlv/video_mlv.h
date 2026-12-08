@@ -252,8 +252,8 @@ int getMlvRawFrameDebayeredFromReconnedRaw16(mlvObject_t * video,
  * For bilinear, a nonzero bit shift is applied to reducedReconnedRaw in place.
  * Returns 1 on success, 0 (nothing written) unless reconScale is 2 or 4,
  * reducedWidth == Width / reconScale, 0 < reducedHeight <= Height / reconScale,
- * and the debayer is bilinear (0) or AMaZE (1, with reducedWidth >= 33 and
- * reducedHeight >= 33). reconHqDualIso selects the bit shift as in
+ * and the debayer is bilinear (0) or AMaZE (1, with even reducedWidth >= 36 and
+ * even reducedHeight >= 36). reconHqDualIso selects the bit shift as in
  * ...FromReconnedRaw16. */
 int getMlvRawFrameDebayeredFromReducedReconnedRaw16(mlvObject_t * video,
                                                     uint64_t frameIndex,
@@ -702,6 +702,8 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims(mlvObject_t * video,
                                                             int debayer_type,
                                                             int bit_shift,
                                                             int debayer_threads,
+                                                            int ca_scale_divisor,
+                                                            int zero_output_on_error,
                                                             const char * capture_path_label);
 int get_mlv_raw_frame_debayered_from_processed_raw_u16(mlvObject_t * video,
                                                        uint64_t frame_index,

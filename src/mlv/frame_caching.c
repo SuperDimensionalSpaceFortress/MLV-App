@@ -1242,6 +1242,8 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims( mlvObject_t * video
                                                              int debayer_type,
                                                              int bit_shift,
                                                              int debayer_threads,
+                                                             int ca_scale_divisor,
+                                                             int zero_output_on_error,
                                                              const char * capture_path_label )
 {
     if (!video || !temp_memory || !output_frame || width <= 0 || height <= 0
@@ -1314,21 +1316,25 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims( mlvObject_t * video
         {
             const double ca_start = mlv_debayer_timing_now_seconds();
             /* 2d array for CA correction */
-            float ** __restrict imagefloat2d = (float **)malloc(height * sizeof(float *));
+            float ** __restrict imagefloat2d = (float **)malloc((size_t)height * sizeof(float *));
             if (!imagefloat2d)
             {
-                memset(output_frame, 0, frame_pixels * 3u * sizeof(uint16_t));
+                if (zero_output_on_error)
+                {
+                    memset(output_frame, 0, frame_pixels * 3u * sizeof(uint16_t));
+                }
                 return 0;
             }
-            for (int y = 0; y < height; ++y) imagefloat2d[y] = (float *)(temp_memory+(y*width));
+            for (int y = 0; y < height; ++y) imagefloat2d[y] = temp_memory + ((size_t)y * (size_t)width);
 
             /* the magic CA correction function */
             /*CA_correct_RT(imagefloat2d, 0, 0, width, height,
                           0, 0, width, height,
                           0, video->ca_red, video->ca_blue);*/ /*auto, red, blue*/
 
+            const double ca_divisor = (ca_scale_divisor > 1) ? (double)ca_scale_divisor : 1.0;
             lrtpCaCorrect( imagefloat2d, 0, 0, width, height,
-                           0, 0, video->ca_red, video->ca_blue, 0 );
+                           0, 0, video->ca_red / ca_divisor, video->ca_blue / ca_divisor, 0 );
             free(imagefloat2d);
             g_mlv_last_debayer_ca_ms = (mlv_debayer_timing_now_seconds() - ca_start) * 1000.0;
         }
@@ -1350,7 +1356,10 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims( mlvObject_t * video
                           debayer_threads,
                           getMlvBlackLevel(video)))
         {
-            memset(output_frame, 0, frame_pixels * 3u * sizeof(uint16_t));
+            if (zero_output_on_error)
+            {
+                memset(output_frame, 0, frame_pixels * 3u * sizeof(uint16_t));
+            }
             return 0;
         }
     }
@@ -1423,6 +1432,8 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16( mlvObject_t * video,
         debayer_type,
         bit_shift,
         debayer_threads,
+        1,
+        1,
         capture_path_label);
 }
 

@@ -1486,12 +1486,16 @@
 
                 // copy smoothed results back to image matrix
                 for (rr=16; rr < rr1-16; rr++){
+                    row = rr + top;
     #ifdef __SSE2__
-                    for (row=rr+top, cc=16; cc < cc1-19; cc+=4) {
+                    for (cc=16; cc < cc1-19; cc+=4) {
                         _mm_storeu_ps(&green[row][cc + left], LVF(rgbgreen[rr*TS+cc]) * c65535v);
                     }
+                    for (; cc < cc1-16; cc++) {
+                        green[row][cc + left] = 65535.0f * rgbgreen[rr * TS + cc];
+                    }
     #else
-                    for (row=rr+top, cc=16; cc < cc1-16; cc++) {
+                    for (cc=16; cc < cc1-16; cc++) {
                         col = cc + left;
                         indx=rr*TS+cc;
                         green[row][col] = ((65535.0f*rgbgreen[indx]));
