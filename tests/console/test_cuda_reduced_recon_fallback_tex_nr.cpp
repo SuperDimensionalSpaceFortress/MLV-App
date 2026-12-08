@@ -231,11 +231,12 @@ TEST(CudaReducedReconFallbackTexNr, PartBRenderFrameThreadWiresFailSafeAndDownst
     ASSERT_TRUE(rft.contains(QStringLiteral("if( skipCpuDebayerForGpuTextureNoReadback\n     && ( renderedImageWidth != gpuReconTextureWidth")));
     ASSERT_TRUE(rft.contains(QStringLiteral("|| ( outputMode == OutputProcessed8 && skipCpuDebayerForGpuTextureNoReadback )")));
     // When OutputProcessed8 does NOT skip CPU debayer (!skipCpuDebayerForGpuTextureNoReadback),
-    // borrowed prepare-only rawImage16 is NOT reconstructed on CPU: force full CPU recon path
-    // and gate noReadbackCandidate on renderedImageWidth/Height matching gpuReconTextureWidth/Height.
+    // borrowed prepare-only rawImage16 is NEVER CPU-reconstructed (at any scale): force full CPU
+    // recon path and gate noReadbackCandidate on renderedImageWidth/Height matching gpuReconTextureWidth/Height.
     ASSERT_TRUE(rft.contains(QStringLiteral(
-        "|| ( slot.gpuPlaybackReconTextureInputBorrowedFromRawImage16\n"
-        "             && !allowGpuTextureNoReadbackScale1StatePath )")));
+        "if( decodedRawFrame\n"
+        "         && ( slot.reducedReconOnGpu\n"
+        "           || slot.gpuPlaybackReconTextureInputBorrowedFromRawImage16 ) )")));
     const int noReadbackDecl = rft.indexOf(QStringLiteral("const bool noReadbackCandidate ="));
     ASSERT_TRUE(noReadbackDecl >= 0);
     const int noReadbackSemi = rft.indexOf(QLatin1Char(';'), noReadbackDecl);

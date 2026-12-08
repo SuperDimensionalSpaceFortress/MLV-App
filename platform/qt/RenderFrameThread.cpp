@@ -5849,8 +5849,7 @@ bad_frame_redraw:
             && slot.gpuPlaybackReconTextureState.valid;
         if( decodedRawFrame
          && ( slot.reducedReconOnGpu
-           || ( slot.gpuPlaybackReconTextureInputBorrowedFromRawImage16
-             && !allowGpuTextureNoReadbackScale1StatePath ) ) )
+           || slot.gpuPlaybackReconTextureInputBorrowedFromRawImage16 ) )
         {
             /* PLAYBACK-CUDA-HONOUR-SCALE-1 / CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1:
              * neither rawImage16 nor reducedReconBayer holds a CPU
