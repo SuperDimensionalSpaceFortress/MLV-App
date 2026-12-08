@@ -638,6 +638,12 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
     BLIND_OVERRIDE_OPEN = "ATTR3-PRESENTMON-BLIND-OVERRIDE-2 >>>"
     BLIND_OVERRIDE_CLOSE = "ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<"
     BLIND_OVERRIDE_REGIONS = 7
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1: the pre-load sample the job already measured rides on the PRESENTMON_UNAVAILABLE terminals the runner can still turn into a
+    # PASS/FAIL receipt. Three regions in every job (cuda and cpu), all INSERT-ONLY: the record's definition right after the gate's `exit 12` block, the wait-failure
+    # terminal's gated assignment (counters present and consistent) and the display-report terminal's (PRESENTMON_UNAVAILABLE only). Absent from the baseline.
+    PRELOAD_RECORD_OPEN = "BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>"
+    PRELOAD_RECORD_CLOSE = "BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<"
+    PRELOAD_RECORD_REGIONS = 3
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5 (CI run 43580040634): the ONE claim-shape predicate (Get-AttrCudaBuildManifestClaimSha256). Two regions in every job: its
     # splice, and $manifestChecks reading each digest through it. The second REPLACES the baseline's member-access block (test_playback_attr_3_cuda_behaviour
     # test_every_claim_reader_calls_the_one_predicate forbids keeping it), so that exact baseline block is pinned below and taken out of the baseline, once, before the
@@ -691,7 +697,8 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
                     "pm-internal-gap": (cls.PM_INTERNAL_GAP_OPEN, cls.PM_INTERNAL_GAP_CLOSE),
                     "session-anchor": (cls.SESSION_ANCHOR_OPEN, cls.SESSION_ANCHOR_CLOSE),
                     "blind-override": (cls.BLIND_OVERRIDE_OPEN, cls.BLIND_OVERRIDE_CLOSE),
-                    "claim-shape": (cls.CLAIM_SHAPE_OPEN, cls.CLAIM_SHAPE_CLOSE)}
+                    "claim-shape": (cls.CLAIM_SHAPE_OPEN, cls.CLAIM_SHAPE_CLOSE),
+                    "preload-record": (cls.PRELOAD_RECORD_OPEN, cls.PRELOAD_RECORD_CLOSE)}
         kept: list[str] = []
         inside: str | None = None
         counts = {name: 0 for name in families}
@@ -749,6 +756,7 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
         self.assertEqual((new_counts["pm-internal-gap"], old_counts["pm-internal-gap"]), (self.PM_INTERNAL_GAP_REGIONS, 0), "the default job carries exactly the pinned number of bracketed PRESENTMON-BACHELOR-CUDA-INTERNAL-GAP-1 regions; the baseline predates them")
         self.assertEqual((new_counts["session-anchor"], old_counts["session-anchor"]), (self.SESSION_ANCHOR_REGIONS, 0), "the default job carries exactly the pinned number of bracketed SESSION-ANCHOR-1 regions; the baseline predates them")
         self.assertEqual((new_counts["blind-override"], old_counts["blind-override"]), (self.BLIND_OVERRIDE_REGIONS, 0), "the default job carries exactly the pinned number of bracketed ATTR3-PRESENTMON-BLIND-OVERRIDE-2 regions; the baseline predates them")
+        self.assertEqual((new_counts["preload-record"], old_counts["preload-record"]), (self.PRELOAD_RECORD_REGIONS, 0), "the default job carries exactly the pinned number of bracketed BACHELOR-QUIET-PRELOAD-UNKNOWN-1 regions; the baseline predates them")
         self.assertEqual(stripped, old_stripped,
                          "the DEFAULT (bachelor/cuda) emitted job changed outside the bracketed regions -- it must stay byte-identical to the pinned baseline")
 
@@ -760,6 +768,30 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
 
     def test_a_longer_play_window_is_still_byte_identical(self) -> None:
         self.assertByteIdenticalToBaseline("playseconds", ["-PlaySeconds", "30"])
+
+    def test_r4_the_preload_record_regions_sit_where_the_sample_exists_in_cuda_and_cpu_jobs(self) -> None:
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R4: the record is defined once, after the gate's refusal (`exit 12`) and before PresentMon is spawned, so every terminal that
+        # carries it runs after the sample exists, and no summary written before the gate can (fail closed). Then one gated assignment on each terminal that can
+        # still become a PASS/FAIL receipt (wait failure, display report); the counter-less spawn failure carries none.
+        for name, extra in (("default", []), ("cpu", ["-Backend", "cpu"])):
+            with self.subTest(job=name):
+                text = lf(self.generate(GENERATOR, f"preload-{name}.job.ps1", extra).read_text(encoding="utf-8"))
+                _kept, counts = self.strip_regions(text)
+                self.assertEqual(counts["preload-record"], self.PRELOAD_RECORD_REGIONS, name)
+                opens = [m.start() for m in re.finditer(re.escape("# " + self.PRELOAD_RECORD_OPEN), text)]
+                gate_exit = text.index("    exit 12\n}\n", text.index("if ($cpuTimeUnknown -or -not ($avgTime -le $cpuThresholdPercent)) {"))
+                spawn = text.index('Write-JobTrace "step presentmon-spawn start session=$PresentMonSessionName"')
+                self.assertTrue(gate_exit < opens[0] < spawn, f"{name}: the definition region sits after the gate's exit 12 and before the PresentMon spawn")
+                self.assertTrue(all(o > spawn for o in opens[1:]), f"{name}: every field region is on a terminal after the spawn")
+                definition = text[opens[0]:text.index("# " + self.PRELOAD_RECORD_CLOSE, opens[0])]
+                self.assertIn("$cpuQuiescenceRecord = [ordered]@{", definition)
+                self.assertIn('Write-JobTrace "step quiescence-record timeMean=$avgTime"', definition)
+                # (adversary A3 on c42da8ac: any spacing before '=' is a field)
+                self.assertIsNone(re.search(r"cpuQuiescence\s*=|\['cpuQuiescence'\]|cpuQuiescenceRecord", text[:gate_exit]), f"{name}: no summary written before the gate carries a pre-load record")
+                spawn_branch = text[text.index("if ($null -ne $presentMonSpawnError) {"):text.index("$presentMonPostSpawnUtc = (Get-Date).ToUniversalTime()")]
+                self.assertNotIn("cpuQuiescence", spawn_branch, f"{name}: the counter-less spawn failure never carries the record")
+                self.assertEqual(len(re.findall(r"cpuQuiescence\s*=\s*\$cpuQuiescenceRecord", text)), 0, f"{name}: no terminal literal names the record unconditionally")
+                self.assertEqual(text.count("{ $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }"), 2, f"{name}: the wait-failure and display-report terminals, each gated")
 
     def test_explicit_defaults_of_the_new_parameters_change_nothing(self) -> None:
         default = self.generate(GENERATOR, "explicit-default.job.ps1", [])
@@ -10600,6 +10632,9 @@ class LookReceiptGeneratorTests(unittest.TestCase):
                 # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5: the claim-shape predicate's regions, in every new job (cuda and cpu); the base predates them.
                 self.assertEqual((new_counts.pop("claim-shape"), old_counts.pop("claim-shape")),
                                  (GeneratorByteIdentityAndVariantTests.CLAIM_SHAPE_REGIONS, 0), name)
+                # BACHELOR-QUIET-PRELOAD-UNKNOWN-1: the pre-load record's regions, in every new job (cuda and cpu: the cpu edits leave all three regions' text in place); the base predates them.
+                self.assertEqual((new_counts.pop("preload-record"), old_counts.pop("preload-record")),
+                                 (GeneratorByteIdentityAndVariantTests.PRELOAD_RECORD_REGIONS, 0), name)
                 self.assertEqual(new_counts, old_counts, f"{name}: the job without -LookReceiptPath carries the base generator's bracketed regions")
                 self.assertEqual(kept, old_kept, f"{name}: the job without -LookReceiptPath must be the base generator's bytes")
                 self.assertNotIn(b"LookReceipt", new)
@@ -10893,6 +10928,153 @@ def write_stateful_visual_captures(dest: Path, order: str, natural: str, ordinal
     (dest / "visual-capture-request.json").write_text(json.dumps({"schema": "mlv-app/visual-capture-request/v1", "requested": True, "probe": "supported",
                                                                   "reason": None, "forwarded": True, "presentMonWindowEndUtc": "2026-10-13T22:00:00.000Z"}), encoding="utf-8")
     return unforced
+
+
+def write_fullscreen_stale_captures(dest: Path, paint: str = "distinct", natural: str = "stale", paused_settled: bool | str | None = True) -> None:
+    """UM-FULLSCREEN-CAPTURE-STALE-SURFACE-1: the 2026-12-07 Ultra-Magnus receipts' shape (1cf2d3d6 / f5ff7ec9, m16-1457 native fullscreen s1 cuda), on the
+    r3 forced-first order of stateful_visual_model plus the unforced burst capture: natural "stale" prints ONE picture on every capture (the forced paints and
+    the paused re-render included: the capture surface never changes), "stuck" is the real frozen display (only the forced paints land). Every play capture
+    carries the app's paint record (label_bound_basis gl_window_paint): paint "distinct" gives each capture its own rising painted serial (the GL window
+    painted a new frame per capture, as the receipts show), "frozen" one painted serial on every play capture (the app's frames truly frozen), "missing"
+    no painted_serial_valid on the judged captures (an unreadable record)."""
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    model_natural = "stuck" if natural == "stuck" else "healthy"
+    pictures, visual, _ = stateful_visual_model("forced-first", model_natural)
+    if natural == "stale":
+        pictures = [(file, 3, 120, 0) for file, _seed, _chrome, _bias in pictures]
+    else:
+        pictures = [(file, seed, 120, bias) for file, seed, _chrome, bias in pictures]
+    first = {"kind": "play_first_unbound", "index": 0, "file": "play-first-unbound-0.png", "display_frame": 599, "serial": 899, "play_active": True,
+             "tail_elapsed_ms": 6, "capture_ms": 40.0, "viewport": VIEWPORT, "saved": True, "reason": "", "forced_paints_before": 0, "source_id": f"{599:016x}"}
+    visual["frames"].insert(0, first)
+    pictures.insert(0, ("play-first-unbound-0.png", 3, 120, 0))
+    for f in visual["frames"]:
+        if f["kind"] == "paused":
+            if paused_settled is None:
+                del f["settled"]
+            else:
+                f["settled"] = paused_settled
+        if f["kind"] in ("play", "play_unbound", "play_first_unbound"):
+            # frozen: the forced paints draw their own frames, but the GL window's presented serial never moves across the judged (unforced) captures
+            painted = 950 if paint == "frozen" and f["kind"] != "play" else f["serial"]
+            f.update({"painted_serial": painted, "painted_serial_valid": True, "label_bound": painted == f["serial"], "label_bound_basis": "gl_window_paint"})
+            if paint == "missing" and f["kind"] == "play_unbound":
+                del f["painted_serial_valid"]
+    calls = [f"New-VisPng '{dest / file}' {seed} {chrome} {bias} $false" for file, seed, chrome, bias in pictures]
+    proc = run_pwsh(["-Command", VISUAL_PNG_PS + "\n".join(calls)])
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    (dest / "visual.json").write_text(json.dumps(visual), encoding="utf-8")
+    (dest / "visual-capture-request.json").write_text(json.dumps({"schema": "mlv-app/visual-capture-request/v1", "requested": True, "probe": "supported",
+                                                                  "reason": None, "forwarded": True, "presentMonWindowEndUtc": "2026-10-13T22:00:00.000Z"}), encoding="utf-8")
+
+
+class VisualFullscreenCaptureStaleTests(unittest.TestCase):
+    """UM-FULLSCREEN-CAPTURE-STALE-SURFACE-1: fullscreen GL legs on Ultra-Magnus voided as INVALID FROZEN_DISPLAY because PrintWindow printed one stale
+    surface for the whole tail (forced paints and the paused re-render included) while the GL window painted a new frame per capture. On a fullscreen leg
+    whose capture surface is known stale the gate reads CAPTURE_STALE (counted, surfaced); a truly frozen paint record, an unreadable one, a real frozen
+    display (forced paints land) and every windowed leg keep FROZEN_DISPLAY."""
+
+    def read(self, d: str, fullscreen: bool | None, **kw) -> dict:
+        art = Path(d) / "artifacts"
+        write_fullscreen_stale_captures(art / "visual", **kw)
+        flag = "" if fullscreen is None else f" -Fullscreen ${'true' if fullscreen else 'false'}"
+        proc, out = run_pwsh_json(f"Read-DvVisualCaptures -Requested $true -ArtifactsDir '{art}' -EvidenceDir '{Path(d) / 'evidence'}' -LegId 'unit-leg' -Header 'unit'{flag} "
+                                  "| ConvertTo-Json -Depth 8 -Compress")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        return out
+
+    @requires_windows_imaging
+    def test_visual_fullscreen_stale_capture_with_distinct_app_paints_is_capture_stale_not_frozen(self) -> None:
+        # RED on the base: the 2026-12-07 receipts' shape read FROZEN_DISPLAY (counted false) and voided the leg
+        with tempfile.TemporaryDirectory() as d:
+            out = self.read(d, True)
+            self.assertEqual((out["distinctContentHashes"], out["appDistinctDisplayFrames"], out["sourceDifference"], out["forcedPlayDistinctContentHashes"]),
+                             (1, 6, "known-differ", 1), out["reason"])
+            self.assertIs(out["captureSurfaceStale"], True, out["captureSurfaceStaleReason"])
+            self.assertEqual((out["verdict"], out["counted"]), ("CAPTURE_STALE", True), out["reason"])
+            self.assertIn("the capture surface is stale, not the display", out["reason"])
+            self.assertIn("paused full-quality re-render of frame 612", out["reason"])
+            self.assertIn("6 forced play captures painted serials 900..905", out["reason"])
+
+    @requires_windows_imaging
+    def test_visual_windowed_leg_with_the_same_captures_keeps_frozen_display(self) -> None:
+        for flag in (None, False):
+            with self.subTest(fullscreen=flag), tempfile.TemporaryDirectory() as d:
+                out = self.read(d, flag)
+                self.assertEqual((out["verdict"], out["counted"]), ("FROZEN_DISPLAY", False), out["reason"])
+                self.assertIsNone(out["captureSurfaceStale"])
+                self.assertIsNone(out["captureSurfaceStaleReason"])
+
+    @requires_windows_imaging
+    def test_visual_fullscreen_stale_capture_with_frozen_app_paints_keeps_frozen_display(self) -> None:
+        # control: the app's own frames truly frozen (one painted serial on every play capture) -- the display did not move
+        with tempfile.TemporaryDirectory() as d:
+            out = self.read(d, True, paint="frozen")
+            self.assertIs(out["captureSurfaceStale"], False)
+            self.assertIn("not above the one before it", out["captureSurfaceStaleReason"])
+            self.assertEqual((out["verdict"], out["counted"]), ("FROZEN_DISPLAY", False), out["reason"])
+
+    @requires_windows_imaging
+    def test_visual_fullscreen_stale_capture_with_unreadable_app_paints_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            out = self.read(d, True, paint="missing")
+            self.assertIs(out["captureSurfaceStale"], False)
+            self.assertIn("does not record a valid painted serial", out["captureSurfaceStaleReason"])
+            self.assertEqual((out["verdict"], out["counted"]), ("FROZEN_DISPLAY", False), out["reason"])
+
+    @requires_windows_imaging
+    def test_visual_fullscreen_real_frozen_display_whose_forced_paints_land_keeps_frozen_display(self) -> None:
+        # control: the display's own paint is stuck but the forced paints reach the surface (the masking case) -- a frozen display, not a stale capture
+        with tempfile.TemporaryDirectory() as d:
+            out = self.read(d, True, natural="stuck")
+            self.assertIs(out["captureSurfaceStale"], False)
+            self.assertIn("pictures, so some paint reached the capture surface", out["captureSurfaceStaleReason"])
+            self.assertEqual((out["verdict"], out["counted"]), ("FROZEN_DISPLAY", False), out["reason"])
+
+    @requires_windows_imaging
+    def test_visual_fullscreen_stale_capture_when_paused_did_not_settle_keeps_frozen_display(self) -> None:
+        # K6 review blocker: MainWindow.cpp can publish a valid settled_frame alongside settled=false when the paused re-render fails to settle
+        for settled in (False, None, "true"):
+            with self.subTest(paused_settled=settled), tempfile.TemporaryDirectory() as d:
+                out = self.read(d, True, paused_settled=settled)
+                self.assertIs(out["captureSurfaceStale"], False)
+                self.assertIn("did not settle", out["captureSurfaceStaleReason"])
+                self.assertEqual((out["verdict"], out["counted"]), ("FROZEN_DISPLAY", False), out["reason"])
+
+    def test_visual_verdict_turns_only_a_coherent_frozen_tuple_with_a_true_stale_flag(self) -> None:
+        base = ("Get-DvVisualVerdict -Requested $true -Captured $true -PlayFrames 6 -DistinctContentHashes 1 -FlatPlayFrames 0 -SourceDifference known-differ "
+                "-RepeatedPlayFrames 5 -LabelBound $true -PausedLabelBound $true ")
+        cases = [("-AppDistinctDisplayFrames 6 -CaptureSurfaceStale $true -CaptureSurfaceStaleEvidence 'e'", "CAPTURE_STALE", True),
+                 ("-AppDistinctDisplayFrames 6", "FROZEN_DISPLAY", False),
+                 ("-AppDistinctDisplayFrames 6 -CaptureSurfaceStale $false -CaptureSurfaceStaleEvidence 'e'", "FROZEN_DISPLAY", False),
+                 ("-AppDistinctDisplayFrames 6 -CaptureSurfaceStale 'true' -CaptureSurfaceStaleEvidence 'e'", "FROZEN_DISPLAY", False),
+                 ("-AppDistinctDisplayFrames 6 -CaptureSurfaceStale $true", "FROZEN_DISPLAY", False),
+                 # a tuple whose FROZEN_DISPLAY reason withholds a count (more app frames than judged frames) is never turned
+                 ("-AppDistinctDisplayFrames 7 -CaptureSurfaceStale $true -CaptureSurfaceStaleEvidence 'e'", "FROZEN_DISPLAY", False)]
+        for tail, verdict, counted in cases:
+            with self.subTest(tail=tail):
+                proc, out = run_pwsh_json(base + tail + " | ConvertTo-Json -Compress")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual((out["verdict"], out["counted"]), (verdict, counted), out["reason"])
+        # a stale flag beside an unknown source or several pictures changes nothing
+        for tail, verdict in (("-SourceDifference unknown", "FROZEN_DISPLAY_SUSPECTED"),):
+            proc, out = run_pwsh_json("Get-DvVisualVerdict -Requested $true -Captured $true -PlayFrames 6 -DistinctContentHashes 1 -AppDistinctDisplayFrames 6 -FlatPlayFrames 0 "
+                                      f"{tail} -CaptureSurfaceStale $true -CaptureSurfaceStaleEvidence 'e' | ConvertTo-Json -Compress")
+            self.assertEqual(out["verdict"], verdict, proc.stdout + proc.stderr)
+
+    def test_visual_leg_runner_counts_capture_stale_and_passes_fullscreen_only_on_the_measured_read(self) -> None:
+        runner = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        gate = re.search(r"\} elseif \(\$receipt\.visual\.verdict -cin @\(([^)]*)\)\) \{", runner)
+        self.assertIn("'CAPTURE_STALE'", re.findall(r"'[A-Z_]+'", gate.group(1)), "counted and surfaced, never the exclusion")
+        frozen_branch = runner.split("if ($receipt.visual.verdict -ceq 'FROZEN_DISPLAY') {", 1)[1].split("} elseif", 1)[0]
+        self.assertNotIn("CAPTURE_STALE", frozen_branch)
+        self.assertIn("-ClipId ([string]$spec.clipId) -Fullscreen $legFullscreenObserved", runner)
+        self.assertEqual(runner.count("-Fullscreen $legFullscreenObserved"), 1, "the self-heal pre-launch reads keep the windowed behaviour")
+        self.assertIn("[string]$display.requestedMode -ceq 'fullscreen' -and [string]$display.observedMode -ceq 'fullscreen'", runner)
+        self.assertLess(runner.index("$display = Get-DvDisplayEvidence -Spec $spec -LogText $runLogText"), runner.index("$legFullscreenObserved = "))
 
 
 class VisualCaptureObserverPaintTests(unittest.TestCase):

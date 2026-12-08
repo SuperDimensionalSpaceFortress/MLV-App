@@ -5554,7 +5554,25 @@ class PresentMonSpawnFailureTests(_PwshCase):
         end = text.index("\n}\n", start) + len("\n}\n")
         return text[start:end]
 
-    def _run(self, *, stub: str, present_mon_path: Path) -> tuple[subprocess.CompletedProcess, dict]:
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R1: the gate's own variables as the job holds them once the pre-load sample passed (the gate's `exit 12`
+    # is not taken), then the job's REAL definition region (the first BACHELOR-QUIET-PRELOAD-UNKNOWN-1 region, extracted verbatim; empty at
+    # the base, which has none), so the record EXISTS when the spawn guard runs and the row proves the guard still leaves it out.
+    PRELOAD_GATE_VARIABLES = (
+        "$cpuUtilitySamples = @(20, 21, 22); $avgUtility = 21\n"
+        "$cpuTimeSamples = @(12, 12.5, 13); $avgTime = 12.5\n"
+        "$cpuTimeUnknown = $false; $cpuThresholdPercent = 20; $topCpuProcesses = @()\n"
+    )
+
+    def _preload_definition_region(self) -> str:
+        text = ATTRIBUTION_GENERATOR.read_text(encoding="utf-8").replace("\r\n", "\n")
+        opener = "# BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>"
+        if opener not in text:
+            return ""
+        start = text.index(opener)
+        end = text.index("# BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<", start)
+        return text[start:end]
+
+    def _run(self, *, stub: str, present_mon_path: Path, prelude: str = "") -> tuple[subprocess.CompletedProcess, dict]:
         pub = self.tmp / "pub"
         pub.mkdir()
         script = self.tmp / "probe.ps1"
@@ -5579,6 +5597,7 @@ class PresentMonSpawnFailureTests(_PwshCase):
             "function Write-JobTrace([string]$Message) { }\n"
             "$displayBlock = [ordered]@{ displayDegraded = 'unknown' }\n"
             + self._display_result_tail_function() + "\n"
+            + prelude
             + self._spawn_guard() + "\n"
             "Write-Output 'RESULT=NO_FAILURE_BRANCH_TAKEN'\n",
             encoding="utf-8",
@@ -5587,6 +5606,29 @@ class PresentMonSpawnFailureTests(_PwshCase):
         summary_path = pub / "summary.json"
         summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
         return proc, summary
+
+    def test_r1_a_spawn_failure_summary_never_carries_a_preload_record(self) -> None:
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R1 (r1 fix 1, adversary A1/A2 on c42da8ac): the record rides only on a terminal the runner can still turn into a
+        # PASS/FAIL receipt. The spawn failure carries no frame counters at all, so its receipt is always a typed INVALID (backend not derivable) and it
+        # never ran the smoke, so there is no bound host load either: it keeps today's shape even though the gate variables and the record exist here.
+        proc, summary = self.run_r1_spawn_failure()
+
+        self.assertEqual(proc.returncode, 23, proc.stdout + proc.stderr)
+        self.assertEqual(summary.get("result"), "PRESENTMON_UNAVAILABLE")
+        self.assertIn("PresentMon failed to start", summary.get("reason", ""))
+        self.assertNotIn("cpuQuiescence", summary, "a counter-less spawn failure must never be classed (and counted) by a pre-load sample")
+        self.assertNotIn("gpuFramesTotal", summary)
+
+    def run_r1_spawn_failure(self) -> tuple[subprocess.CompletedProcess, dict]:
+        """R1's probe: PresentMon fails to start (rc=6) after a quiet pre-load sample. test_venue_lease_batch.py runs this same probe and takes the
+        summary.json it wrote (a real PRESENTMON_UNAVAILABLE spawn summary) into a fake leg's evidence."""
+        stub = (
+            "function Start-PresentMonCapture([string]$CsvPath) {\n"
+            "    throw \"PRESENTMON_FAILED rc=6 (6 = ETW access denied)\"\n"
+            "}\n"
+        )
+        prelude = self.PRELOAD_GATE_VARIABLES + self._preload_definition_region() + "\n"
+        return self._run(stub=stub, present_mon_path=self.tmp / "presentmon.csv", prelude=prelude)
 
     def test_a_startup_check_throw_is_a_typed_terminal_not_an_uncaught_exception(self) -> None:
         stub = (

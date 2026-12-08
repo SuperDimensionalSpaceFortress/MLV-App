@@ -44,6 +44,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/ViewerDoubleClickFilter.h \
     $$REPO_ROOT/platform/qt/LookLabelOverlay.h \
     $$REPO_ROOT/platform/qt/LookLabelPolicy.h \
+    $$REPO_ROOT/platform/qt/RawLevelsAutoButton.h \
     $$REPO_ROOT/platform/qt/ViewerIdlePolicy.h \
     $$REPO_ROOT/platform/qt/ViewerCursorSurfaces.h \
     $$REPO_ROOT/platform/qt/ViewerMouseRetrievalHook.h \

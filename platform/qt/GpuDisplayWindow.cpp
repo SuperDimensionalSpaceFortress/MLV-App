@@ -1419,6 +1419,9 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
             m_texture->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);
             m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
             gpuPresentEventNoteTextureRealloc("window_rgba16_texture_realloc", texWidth, texHeight);
+            // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5: a fresh allocation (never startup; an adopted pair is not one).
+            // r5 iteration 1 (r5 adversary pass 11 A1): a GL name plus Qt's storage request (GpuPreviewProcessing.h).
+            if ( m_texture->isCreated() && m_texture->isStorageAllocated() ) setupTiming.texture_allocated = true;
         }
     }
     else if ( stagedSlot == playback_route_staged_slot::Decision::Discard )
@@ -1441,6 +1444,9 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         m_gpuReconSourceTexture->allocateStorage(QOpenGLTexture::Red, QOpenGLTexture::UInt16);
         m_gpuReconSourceTexture->setWrapMode(QOpenGLTexture::ClampToEdge);
         gpuPresentEventNoteTextureRealloc("window_r16_texture_realloc", texWidth, texHeight);
+        // r5: a fresh R16 source allocation (iteration 1, pass 11 A1: a GL name plus Qt's storage request)
+        if ( m_gpuReconSourceTexture->isCreated() && m_gpuReconSourceTexture->isStorageAllocated() )
+            setupTiming.texture_allocated = true;
     }
     m_gpuReconSourceTextureCurrent = false;
     const double samplingStartMs = elapsedMs();
@@ -2466,15 +2472,30 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
 
     // Rasterise only when the text or the size changes; every other paint reuses the texture.
     const int fontPx = look_label::fontPixels(fbh, look_label::activeSizePreset());
-    if ( m_lookLabelImageText != m_lookLabelText || m_lookLabelImageFontPx != fontPx )
+    // PLAYBACK-INFO-LABEL-CPU-WORDING-1 r1b (adversary A1 on 93e5e38c): a raster wider than the framebuffer was squeezed into the
+    // clamped quad; it is redrawn smaller to fit, so the quad stays 1:1, and a resize to another width re-fits it.
+    const int fitWidth = look_label::fitWidthPixels(fbw, look_label::marginPixels(fontPx));
+    if ( m_lookLabelImageText != m_lookLabelText || m_lookLabelImageFontPx != fontPx
+         || m_lookLabelImageFitWidth != fitWidth )
     {
-        m_lookLabelImage = renderLookLabelOverlayImage(m_lookLabelText, fontPx)
-                               .convertToFormat(QImage::Format_RGBA8888_Premultiplied);
-        m_lookLabelImageText = m_lookLabelText;
-        m_lookLabelImageFontPx = fontPx;
-        m_lookLabelTextureDirty = true;
+        // r2 (adversary A2 on d651eccb): a null raster (allocation failure) never replaces a cached label that differs only in its
+        // fit width; the key stays uncommitted, so the next paint retries.
+        QImage image = renderLookLabelOverlayImageFitted(m_lookLabelText, fontPx, fitWidth)
+                           .convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+        const bool onlyFitWidthChanged = m_lookLabelImageText == m_lookLabelText && m_lookLabelImageFontPx == fontPx;
+        if ( look_label::commitLabelRaster(image.isNull(), onlyFitWidthChanged) )
+        {
+            m_lookLabelImage = image;
+            m_lookLabelImageText = m_lookLabelText;
+            m_lookLabelImageFontPx = fontPx;
+            m_lookLabelImageFitWidth = fitWidth;
+            m_lookLabelTextureDirty = true;
+        }
     }
     if ( m_lookLabelImage.isNull() ) return;
+    // r2 (adversary A1 on d651eccb): a raster still wider than the fit width at the floor height is not drawn (never squeezed
+    // into the clamped quad), so no text is reported drawn.
+    if ( !look_label::labelFitsWidth(m_lookLabelImage.width(), fitWidth) ) return;
     ensureProgram();
     if ( !m_program ) return;
     // LOOK-LABEL-PLAYBACK-INFO-1: the info lines change at up to 4 Hz while playing; a same-size image is uploaded into

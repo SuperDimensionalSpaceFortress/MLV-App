@@ -506,6 +506,9 @@ private:
     {
         std::vector<uint8_t> rawImage8;
         std::vector<uint16_t> rawImage16;
+        /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r1 A4: the frame rawImage16 was decoded from (the request's source
+         * at decode time); drawFrame consumes the slot only while that is still the source and the decode succeeded. */
+        uint32_t rawImage16SourceFrame = 0;
         std::vector<uint8_t> playbackScaledImage8;
         uint32_t frameNumber = 0;
         uint64_t requestSerial = 0;
@@ -795,6 +798,10 @@ private:
     void ensureReconWorkerStartedLocked( void );
     void stopReconWorkerLocked( void );
     bool phase3WorkInFlightLocked( void ) const;
+    /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: THE choke point. The frame every decode, recon, GPU upload and processed
+     * render of `requested` reads: the core's resolution (hold the previous good frame; a leading bad run falls
+     * forward; BadFramePlaybackPolicy.h). Slots, presentation, the clock, audio and telemetry keep `requested`. */
+    uint32_t sourceFrameFor( uint32_t requested ) const;
     bool isIdleLocked( void ) const;
     bool isIdleExceptPlaybackLookaheadLocked( int activePlaybackTarget, uint64_t activeGeneration ) const;
     static bool slotStateIsBusy( SlotState state );

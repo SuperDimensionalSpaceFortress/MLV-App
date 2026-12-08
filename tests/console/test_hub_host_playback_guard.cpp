@@ -76,6 +76,37 @@ TEST(HubHostPlaybackGuard, TheRefusalIsTypedAndNamesTheVenueRoute)
     ASSERT_NE(0, hub_host_playback_guard::kRefusalExitCode);
 }
 
+// INAPP-BATCH-SPLIT-C-GUI-1 r10 (adversary 3f4120a7 A2, the json's input): MLVApp --batch --help --log --receipt-parity
+// is batch help whose log file is named "--receipt-parity". main() dispatches --batch (and --trim-mlv) first, so the word
+// is data: no parity mode, no automation request, and the hub guard does not apply to that headless start.
+TEST(HubHostPlaybackGuard, AParityWordInABatchOrTrimStartIsData)
+{
+    const char *batchHelp[] = { "MLVApp", "--batch", "--help", "--log", "--receipt-parity" };
+    ASSERT_FALSE(hub_host_playback_guard::receiptParityRequested(5, batchHelp));
+    ASSERT_FALSE(hub_host_playback_guard::startIsGuarded(true, false,
+                                                         hub_host_playback_guard::receiptParityRequested(5, batchHelp)));
+    const char *wordFirst[] = { "MLVApp", "--log", "--receipt-parity", "--batch", "--help" };
+    ASSERT_FALSE(hub_host_playback_guard::receiptParityRequested(5, wordFirst));
+    const char *trim[] = { "MLVApp", "--trim-mlv", "--out", "--receipt-parity" };
+    ASSERT_FALSE(hub_host_playback_guard::receiptParityRequested(4, trim));
+    // the parity run itself is still recognised, and guarded
+    const char *parity[] = { "MLVApp", "--receipt-parity", "--input", "C:/c/A" };
+    ASSERT_TRUE(hub_host_playback_guard::receiptParityRequested(4, parity));
+    const char *none[] = { "MLVApp", "--input", "C:/c/A" };
+    ASSERT_FALSE(hub_host_playback_guard::receiptParityRequested(3, none));
+}
+
+// r10 A2 wiring: main.cpp's raw scan is that decision, so automationRun, normal_gui and the dispatch all read it.
+TEST(HubHostPlaybackGuard, MainReadsTheParityWordThroughTheBatchAwareDecision)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/main.cpp"));
+    const int at = source.indexOf(QStringLiteral("static bool hasReceiptParityFlag(int argc, char *argv[])"));
+    ASSERT_TRUE(at >= 0);
+    const QString body = source.mid(at, source.indexOf(QLatin1Char('}'), at) - at);
+    ASSERT_TRUE(body.contains(QStringLiteral("hub_host_playback_guard::receiptParityRequested(argc, argv)")));
+    ASSERT_FALSE(body.contains(QStringLiteral("strcmp")));
+}
+
 TEST(HubHostPlaybackGuard, MainRefusesBeforeTheSettingsStoreAndBeforeAnyWindow)
 {
     const QString source = readRepoFile(QStringLiteral("platform/qt/main.cpp"));
@@ -163,7 +194,8 @@ TEST(HubHostPlaybackGuard, TheOrdinaryHubLaunchIsRefused)
 TEST(HubHostPlaybackGuard, TheGuardHasExactlyThreeCallSites)
 {
     const QString source = readRepoFile(QStringLiteral("platform/qt/main.cpp"));
-    // Only the three call sites exist: main() (covers the normal GUI too), runPlaybackProfile(), runGuiPlaybackSmoke().
+    // Only these call sites exist: main() (covers the normal GUI too), runPlaybackProfile(), runGuiPlaybackSmoke(),
+    // and runReceiptParity() (IN-APP-BATCH-PROCESSING-1: it builds a MainWindow, so the hub VM refuses it too).
     int calls = 0;
     int from = 0;
     const QString needle = QStringLiteral("hubHostPlaybackRefused()");
@@ -174,5 +206,11 @@ TEST(HubHostPlaybackGuard, TheGuardHasExactlyThreeCallSites)
         ++calls;
         from = at + needle.length();
     }
-    ASSERT_EQ(4, calls);   // the definition + the three call sites
+    ASSERT_EQ(5, calls);   // the definition + the four call sites
+    const int parityAt = source.indexOf(QStringLiteral("static int runReceiptParity(QApplication &app)"));
+    ASSERT_TRUE(parityAt >= 0);
+    const int parityGuardAt = source.indexOf(needle, parityAt);
+    const int parityWindowAt = source.indexOf(QStringLiteral("MainWindow window("), parityAt);
+    ASSERT_TRUE(parityGuardAt > parityAt);
+    ASSERT_TRUE(parityWindowAt > parityGuardAt); /* refused before any window exists */
 }

@@ -104,11 +104,101 @@ TEST(PlaybackScaleLabel, FractionWord)
 TEST(PlaybackInfoLabel, OwnerShapeStopped)
 {
     const QString text = playback_info_label::compose(ownerFacts(), playback_info_label::Toggles(), true);
-    ASSERT_QSTR_EQ(QStringLiteral("GPU display GPU Preview") + dot() + QStringLiteral("Full") + dot()
+    ASSERT_QSTR_EQ(QStringLiteral("GPU Preview processing") + dot() + QStringLiteral("GPU display") + dot() + QStringLiteral("Full") + dot()
                        + QStringLiteral("AMaZE (GPU)") + QStringLiteral("\n")
                        + QStringLiteral("24 fps") + dot() + QStringLiteral("DF on") + dot()
                        + QStringLiteral("Dual-ISO on") + dot() + QStringLiteral("1920x1080"),
                    text);
+}
+
+// PLAYBACK-BACKEND-SETTING-UI-1: the pipeline field names the session's playback backend first. An empty backend (no
+// decision this session: smoke, profile, batch, or a backend nobody chose) leaves every existing string identical.
+TEST(PlaybackInfoLabel, BackendPrefixesThePipelineFieldAndEmptyIsByteIdentical)
+{
+    playback_info_label::Facts f = ownerFacts();
+    const QString before = playback_info_label::compose(f, playback_info_label::Toggles(), true);
+    const QString beforeTwin = playback_info_label::compose(f, playback_info_label::Toggles(), false);
+    const QString beforeField = playback_info_label::pipelineField(f);
+    for (const QString &empty : {QString(), QStringLiteral(""), QStringLiteral("   "), QStringLiteral("\t")})
+    {
+        f.backend = empty;
+        ASSERT_QSTR_EQ(beforeField, playback_info_label::pipelineField(f));
+        ASSERT_QSTR_EQ(before, playback_info_label::compose(f, playback_info_label::Toggles(), true));
+        ASSERT_QSTR_EQ(beforeTwin, playback_info_label::compose(f, playback_info_label::Toggles(), false));
+    }
+
+    f.backend = QStringLiteral("CUDA");
+    f.processingBadge = QStringLiteral("GPU Tex NR");
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA: GPU Tex NR processing") + dot() + QStringLiteral("GPU display"), playback_info_label::pipelineField(f));
+    f.backend = QStringLiteral("CUDA (Auto)");
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA (Auto): GPU Tex NR processing") + dot() + QStringLiteral("GPU display"), playback_info_label::pipelineField(f));
+    f.gpuDisplay = false;
+    f.processingBadge = QStringLiteral("CPU");
+    f.backend = QStringLiteral("CPU (Auto: no usable CUDA device)");
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: no usable CUDA device): CPU processing") + dot() + QStringLiteral("CPU display"), playback_info_label::pipelineField(f));
+    // the twin and the overlay both carry it, first on line A
+    ASSERT_TRUE(playback_info_label::compose(f, playback_info_label::Toggles(), false)
+                    .startsWith(QStringLiteral("CPU (Auto: no usable CUDA device): CPU processing") + dot() + QStringLiteral("CPU display") + dot()));
+    // the Pipeline toggle hides it with the rest of the field
+    playback_info_label::Toggles noPipeline;
+    noPipeline.pipeline = false;
+    ASSERT_FALSE(playback_info_label::compose(f, noPipeline, true).contains(QStringLiteral("CUDA")));
+    // surrounding whitespace is trimmed
+    f.backend = QStringLiteral("  CPU  ");
+    ASSERT_QSTR_EQ(QStringLiteral("CPU: CPU processing") + dot() + QStringLiteral("CPU display"), playback_info_label::pipelineField(f));
+}
+
+TEST(PlaybackInfoLabel, ACrOrLfInsideTheBackendNeverAddsALine)
+{
+    playback_info_label::Facts f = ownerFacts();
+    const int linesBefore = playback_info_label::compose(f, playback_info_label::Toggles(), true).count(QLatin1Char('\n'));
+    for (const QString &evil : {QStringLiteral("CUDA\nlost"), QStringLiteral("CUDA\rlost"), QStringLiteral("CUDA\r\nlost"),
+                                QStringLiteral("\nCUDA"), QStringLiteral("CUDA\n")})
+    {
+        f.backend = evil;
+        const QString overlay = playback_info_label::compose(f, playback_info_label::Toggles(), true);
+        const QString twin = playback_info_label::compose(f, playback_info_label::Toggles(), false);
+        ASSERT_EQ(linesBefore, static_cast<int>(overlay.count(QLatin1Char('\n'))));
+        ASSERT_FALSE(overlay.contains(QLatin1Char('\r')));
+        ASSERT_FALSE(twin.contains(QLatin1Char('\r')));
+        ASSERT_EQ(linesBefore, static_cast<int>(twin.count(QLatin1Char('\n'))));
+        ASSERT_FALSE(playback_info_label::pipelineField(f).contains(QLatin1Char('\n')));
+        ASSERT_FALSE(playback_info_label::pipelineField(f).contains(QLatin1Char('\r')));
+    }
+}
+
+TEST(PlaybackInfoLabel, PlaybackInfoFactsReadsTheSessionBackendLabel)
+{
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int fn = mw.indexOf(QStringLiteral("playback_info_label::Facts MainWindow::playbackInfoFacts( void )"));
+    ASSERT_TRUE(fn > 0);
+    const int next = mw.indexOf(QStringLiteral("\n}\n"), fn);
+    ASSERT_TRUE(mw.mid(fn, next - fn).contains(QStringLiteral("facts.backend = playbackBackendSessionLabel();")));
+    // pass-2 A2 (10a55068): a loss in THIS session is the breaker's own record, not a launch-time copy
+    const int helper = mw.indexOf(QStringLiteral("static QString playbackBackendSessionLabel()"));
+    ASSERT_TRUE(helper > 0);
+    const QString helperBody = mw.mid(helper, mw.indexOf(QStringLiteral("\n}\n"), helper) - helper);
+    ASSERT_TRUE(helperBody.contains(QStringLiteral(
+        "playback_backend::sessionLabel( playback_backend::sessionDecision(), llrpGpuCudaSuppressed() != 0, GpuDeviceLossBreaker::sessionLost() )")));
+}
+
+// pass-2 A3 (10a55068): the relabel key carries the backend label, so a CUDA suppression that changes nothing else on the
+// presented frame (a CPU route already) still relabels both surfaces instead of returning on equal inputs.
+TEST(PlaybackInfoLabel, TheRelabelKeyCarriesTheBackendLabel)
+{
+    const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    const int structAt = header.indexOf(QStringLiteral("struct PlaybackInfoInputs"));
+    ASSERT_TRUE(structAt >= 0);
+    const QString key = header.mid(structAt, header.indexOf(QStringLiteral("PlaybackInfoInputs m_playbackInfoInputs;"), structAt) - structAt);
+    ASSERT_TRUE(key.contains(QStringLiteral("QString backend;")));
+    ASSERT_TRUE(key.contains(QStringLiteral("&& backend == o.backend")));
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int fn = mw.indexOf(QStringLiteral("void MainWindow::refreshPlaybackInfoOnInputChange("));
+    ASSERT_TRUE(fn > 0);
+    const QString body = mw.mid(fn, mw.indexOf(QStringLiteral("\n}\n"), fn) - fn);
+    const int set = body.indexOf(QStringLiteral("inputs.backend = playbackBackendSessionLabel();"));
+    ASSERT_TRUE(set > 0);
+    ASSERT_TRUE(set < body.indexOf(QStringLiteral("if( inputs == m_playbackInfoInputs ) return;")));
 }
 
 TEST(PlaybackInfoLabel, PlayingShowsAchievedOverClip)
@@ -173,7 +263,7 @@ TEST(PlaybackInfoLabel, ScaleWordsAndRequestedToPresented)
                     .contains(dot() + QStringLiteral("Full") + dot()));
     // Unknown requested scale: the field is omitted.
     f.requestedScale = 0;
-    ASSERT_QSTR_EQ(QStringLiteral("GPU display GPU Preview") + dot() + QStringLiteral("AMaZE (GPU)"),
+    ASSERT_QSTR_EQ(QStringLiteral("GPU Preview processing") + dot() + QStringLiteral("GPU display") + dot() + QStringLiteral("AMaZE (GPU)"),
                    playback_info_label::compose(f, playback_info_label::Toggles(), true).section(QLatin1Char('\n'), 0, 0));
 }
 
@@ -185,11 +275,82 @@ TEST(PlaybackInfoLabel, PipelineAndDebayerForms)
     f.debayer = QStringLiteral("Bilinear");
     f.debayerOnGpu = false;
     const QString lineA = playback_info_label::compose(f, playback_info_label::Toggles(), true).section(QLatin1Char('\n'), 0, 0);
-    ASSERT_QSTR_EQ(QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Full") + dot() + QStringLiteral("Bilinear"), lineA);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Full") + dot() + QStringLiteral("Bilinear"), lineA);
     f.processingBadge.clear();
     f.debayer.clear();
     ASSERT_QSTR_EQ(QStringLiteral("CPU display") + dot() + QStringLiteral("Full"),
                    playback_info_label::compose(f, playback_info_label::Toggles(), true).section(QLatin1Char('\n'), 0, 0));
+}
+
+// PLAYBACK-INFO-LABEL-CPU-WORDING-1 (owner, 2026-12-07): "CPU display CPU" read as a doubled CPU. The pipeline field names both
+// halves, processing first, then display; a badge qualifier stays after the word "processing".
+TEST(PlaybackInfoLabel, CpuWordingNamesProcessingAndDisplay)
+{
+    struct Row { bool gpuDisplay; const char *badge; const char *expected; };
+    const Row rows[] = {
+        {false, "CPU", "CPU processing|CPU display"},
+        {true, "GPU Preview", "GPU Preview processing|GPU display"},
+        {true, "GPU Tex NR", "GPU Tex NR processing|GPU display"},
+        {true, "GPU Tex RB", "GPU Tex RB processing|GPU display"},
+        {true, "GPU RB", "GPU RB processing|GPU display"},
+        {false, "CPU - scopes active", "CPU processing - scopes active|CPU display"},
+        {false, "GPU Preview", "GPU Preview processing|CPU display"},
+    };
+    for ( const Row &row : rows )
+    {
+        playback_info_label::Facts f;
+        f.gpuDisplay = row.gpuDisplay;
+        f.processingBadge = QString::fromLatin1(row.badge);
+        ASSERT_QSTR_EQ(QString::fromLatin1(row.expected).replace(QLatin1Char('|'), dot()), playback_info_label::pipelineField(f));
+    }
+
+    playback_info_label::Facts f = ownerFacts();
+    f.gpuDisplay = false;
+    f.processingBadge = QStringLiteral("CPU");
+    f.debayer = QStringLiteral("Bilinear");
+    f.debayerOnGpu = false;
+    const QString expectedLineA = QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot()
+                                + QStringLiteral("Full") + dot() + QStringLiteral("Bilinear");
+    for ( int includeFps = 0; includeFps < 2; ++includeFps )
+    {
+        const QString lineA =
+            playback_info_label::compose(f, playback_info_label::Toggles(), includeFps != 0).section(QLatin1Char('\n'), 0, 0);
+        ASSERT_QSTR_EQ(expectedLineA, lineA);
+        ASSERT_FALSE(lineA.contains(QStringLiteral("display CPU")));
+        ASSERT_FALSE(lineA.contains(QStringLiteral("display GPU")));
+    }
+}
+
+// r1b (adversary advisory A2 on 93e5e38c): the qualifier was matched before compose turned field newlines into spaces, so a badge
+// "CPU\n-\nscopes active" put the word after the qualifier. pipelineField flattens CR and LF to spaces before it looks.
+// (Advisory A3, a qualifier index past 2^31 narrowed to int, is fixed by a qsizetype index; pinned in the source.)
+TEST(PlaybackInfoLabel, CpuWordingQualifierMatchedAfterNewlinesFlatten)
+{
+    playback_info_label::Facts f;
+    f.gpuDisplay = false;
+    for ( const char *badge : { "CPU\n-\nscopes active", "CPU\r-\rscopes active", "CPU\n- scopes active" } )
+    {
+        f.processingBadge = QString::fromLatin1(badge);
+        const QString field = playback_info_label::pipelineField(f);
+        ASSERT_TRUE(field.startsWith(QStringLiteral("CPU processing")));
+        ASSERT_TRUE(field.endsWith(dot() + QStringLiteral("CPU display")));
+        ASSERT_FALSE(field.contains(QLatin1Char('\n')));
+        ASSERT_FALSE(field.contains(QLatin1Char('\r')));
+    }
+    f.processingBadge = QStringLiteral("CPU\n-\nscopes active");
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing - scopes active") + dot() + QStringLiteral("CPU display"), playback_info_label::pipelineField(f));
+    // r2 (adversary advisory A4 on d651eccb and 25898b43): a tab or NBSP around the hyphen still finds the qualifier.
+    for ( const char *badge : { "CPU\t-\tscopes active", "CPU\xA0-\xA0scopes active", " CPU \t - \xA0 scopes active " } )
+    {
+        f.processingBadge = QString::fromLatin1(badge);
+        ASSERT_QSTR_EQ(QStringLiteral("CPU processing - scopes active") + dot() + QStringLiteral("CPU display"),
+                       playback_info_label::pipelineField(f));
+    }
+    const QString policy = readRepoFile(QStringLiteral("platform/qt/PlaybackInfoLabelPolicy.h"));
+    const QString body = functionBody(policy, QStringLiteral("inline QString pipelineField( const Facts &facts )"));
+    ASSERT_TRUE(body.contains(QStringLiteral("QString processing = facts.processingBadge.simplified();")));
+    ASSERT_TRUE(body.contains(QStringLiteral("const qsizetype qualifier = processing.indexOf( QStringLiteral( \" - \" ) );")));
+    ASSERT_TRUE(body.contains(QStringLiteral("return text;")));
 }
 
 TEST(PlaybackInfoLabel, DualIsoOmittedForNonDualIsoClip)
@@ -694,7 +855,7 @@ TEST(PlaybackInfoLabel, R1A5FieldNewlinesNeverAddLines)
     f.debayer = QStringLiteral("X\nY");
     const QString text = playback_info_label::compose(f, playback_info_label::Toggles(), true);
     ASSERT_EQ(2, static_cast<int>(text.split(QLatin1Char('\n')).size()));
-    ASSERT_TRUE(text.startsWith(QStringLiteral("GPU display A B C")));
+    ASSERT_TRUE(text.startsWith(QStringLiteral("A B C processing") + dot() + QStringLiteral("GPU display")));
     ASSERT_TRUE(text.contains(QStringLiteral("X Y (GPU)")));
 }
 
@@ -1924,7 +2085,7 @@ TEST(PlaybackInfoLabel, ScaleFieldPresentedR1Row1PendingQuarterOverFullFrameRead
     const playback_info_label::Facts f = pendingScaleFacts(4, 1, 1);
     ASSERT_FALSE(f.presentedValid);
     ASSERT_QSTR_EQ(QStringLiteral("Full"), playback_info_label::scaleField(f));
-    const QString lineA = QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Full") + dot() + QStringLiteral("LMMSE");
+    const QString lineA = QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Full") + dot() + QStringLiteral("LMMSE");
     ASSERT_QSTR_EQ(lineA, cornerLineA(f));
     ASSERT_QSTR_EQ(lineA, twinLineA(f));
 }
@@ -1936,7 +2097,7 @@ TEST(PlaybackInfoLabel, ScaleFieldPresentedR1Row2PendingFullOverQuarterFrameRead
     const playback_info_label::Facts f = pendingScaleFacts(1, 4, 4);
     ASSERT_FALSE(f.presentedValid);
     ASSERT_QSTR_EQ(QStringLiteral("Quarter"), playback_info_label::scaleField(f));
-    const QString lineA = QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Quarter") + dot() + QStringLiteral("LMMSE->Scaled");
+    const QString lineA = QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Quarter") + dot() + QStringLiteral("LMMSE->Scaled");
     ASSERT_QSTR_EQ(lineA, cornerLineA(f));
     ASSERT_QSTR_EQ(lineA, twinLineA(f));
 }
@@ -1948,7 +2109,7 @@ TEST(PlaybackInfoLabel, ScaleFieldPresentedR1Row3MatchingRequestKeepsQuarterToFu
     const playback_info_label::Facts f = pendingScaleFacts(4, 1, 4);
     ASSERT_TRUE(f.presentedValid);
     ASSERT_QSTR_EQ(QStringLiteral("Quarter->Full"), playback_info_label::scaleField(f));
-    const QString lineA = QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Quarter->Full") + dot() + QStringLiteral("LMMSE");
+    const QString lineA = QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Quarter->Full") + dot() + QStringLiteral("LMMSE");
     ASSERT_QSTR_EQ(lineA, cornerLineA(f));
     ASSERT_QSTR_EQ(lineA, twinLineA(f));
 }
@@ -1960,20 +2121,20 @@ TEST(PlaybackInfoLabel, ScaleFieldPresentedR1ArrowClearsControls)
 {
     const playback_info_label::Facts matched = pendingScaleFacts(4, 4, 4);
     ASSERT_QSTR_EQ(QStringLiteral("Quarter"), playback_info_label::scaleField(matched));
-    ASSERT_QSTR_EQ(QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Quarter") + dot() + QStringLiteral("LMMSE->Scaled"),
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Quarter") + dot() + QStringLiteral("LMMSE->Scaled"),
                    cornerLineA(matched));
     ASSERT_QSTR_EQ(cornerLineA(matched), twinLineA(matched));
 
     const playback_info_label::Facts left = pendingScaleFacts(1, 1, 4);
     ASSERT_FALSE(left.presentedValid);
     ASSERT_QSTR_EQ(QStringLiteral("Full"), playback_info_label::scaleField(left));
-    ASSERT_QSTR_EQ(QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Full") + dot() + QStringLiteral("LMMSE"), cornerLineA(left));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Full") + dot() + QStringLiteral("LMMSE"), cornerLineA(left));
     ASSERT_QSTR_EQ(cornerLineA(left), twinLineA(left));
 
     const playback_info_label::Facts clamp = pendingScaleFacts(8, 1, 8);
     ASSERT_TRUE(clamp.presentedValid);
     ASSERT_QSTR_EQ(QStringLiteral("Eighth->Full"), playback_info_label::scaleField(clamp));
-    ASSERT_QSTR_EQ(QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Eighth->Full") + dot() + QStringLiteral("LMMSE"),
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Eighth->Full") + dot() + QStringLiteral("LMMSE"),
                    cornerLineA(clamp));
     ASSERT_QSTR_EQ(cornerLineA(clamp), twinLineA(clamp));
 
@@ -1984,14 +2145,14 @@ TEST(PlaybackInfoLabel, ScaleFieldPresentedR1ArrowClearsControls)
     none.presentedFrameScale = 0;
     none.presentedScale = 0;
     ASSERT_QSTR_EQ(QStringLiteral("Quarter"), playback_info_label::scaleField(none));
-    ASSERT_QSTR_EQ(QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Quarter") + dot() + QStringLiteral("LMMSE->Scaled"),
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Quarter") + dot() + QStringLiteral("LMMSE->Scaled"),
                    cornerLineA(none));
     ASSERT_QSTR_EQ(cornerLineA(none), twinLineA(none));
 
     // an unknown request: the scale field is omitted on both surfaces, even with a retained frame
     const playback_info_label::Facts unknown = pendingScaleFacts(0, 1, 4);
     ASSERT_TRUE(playback_info_label::scaleField(unknown).isEmpty());
-    ASSERT_QSTR_EQ(QStringLiteral("CPU display CPU") + dot() + QStringLiteral("LMMSE"), cornerLineA(unknown));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("LMMSE"), cornerLineA(unknown));
     ASSERT_QSTR_EQ(cornerLineA(unknown), twinLineA(unknown));
 }
 
