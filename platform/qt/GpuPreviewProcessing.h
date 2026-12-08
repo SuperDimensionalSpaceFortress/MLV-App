@@ -69,6 +69,7 @@ struct GpuPresentSetupTiming
     const char * slot = "none";
     double amaze_kernel_ms = 0.0;
     double amaze_download_ms = 0.0;
+    const char * amaze_route = "inline";
     /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-WARM-OUTPUT-REUSE-1 R3 (PlaybackWarmOutputReusePolicy.h): whether this call
      * kept the paused warm's AMaZE output ("hit", "miss", "skip"; "none" outside GpuDisplayWindow), why, and the
      * compare's wall time. */

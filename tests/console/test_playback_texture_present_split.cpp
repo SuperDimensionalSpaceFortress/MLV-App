@@ -686,3 +686,34 @@ TEST(PlaybackTexturePresentSplit, MainWindowWiring)
     ASSERT_NE( mw.find( "playback_texture_split::formatLine(" ), std::string::npos );
     ASSERT_NE( mw.find( "playback_texture_split::formatSlipFields( r.textureKnown, r.texture )" ), std::string::npos );
 }
+
+TEST(PlaybackTexturePresentSplit, AmazeRouteSummaryAndSlipField)
+{
+    PathAggregator agg;
+    Sample first = makeSample( 7.0, 0.3, 8.0, Path::Window );
+    first.amazeRoute = playback_texture_split::AmazeRoute::Inline;
+    ASSERT_FALSE( agg.note( first ) );   // excluded first present does not pollute steady-state summary
+
+    Sample s1 = makeSample( 7.0, 0.3, 2.0, Path::Window );
+    s1.amazeRoute = playback_texture_split::AmazeRoute::Slot;
+    ASSERT_TRUE( agg.note( s1 ) );
+    Sample s2 = makeSample( 7.1, 0.3, 2.1, Path::Window );
+    s2.amazeRoute = playback_texture_split::AmazeRoute::Slot;
+    ASSERT_TRUE( agg.note( s2 ) );
+
+    const std::string slotLine = playback_texture_split::formatLine( 1, Path::Window, agg, PartSums(), PartSums() );
+    ASSERT_EQ( std::string( "slot" ), field( slotLine, "amaze_route" ) );
+    ASSERT_EQ( std::string( "0" ), field( slotLine, "amaze_route_inline" ) );
+    ASSERT_EQ( std::string( "2" ), field( slotLine, "amaze_route_slot" ) );
+    ASSERT_EQ( std::string( "0" ), field( slotLine, "amaze_route_slot_fallback" ) );
+    ASSERT_EQ( std::string( "slot" ), field( playback_texture_split::formatSlipFields( true, s1 ), "amaze_route" ) );
+    ASSERT_EQ( std::string( "none" ), field( playback_texture_split::formatSlipFields( false, s1 ), "amaze_route" ) );
+
+    Sample fallback = makeSample( 7.2, 0.3, 9.5, Path::Window );
+    fallback.amazeRoute = playback_texture_split::AmazeRoute::SlotFallback;
+    ASSERT_TRUE( agg.note( fallback ) );
+    const std::string mixedLine = playback_texture_split::formatLine( 2, Path::Window, agg, PartSums(), PartSums() );
+    ASSERT_EQ( std::string( "mixed" ), field( mixedLine, "amaze_route" ) );
+    ASSERT_EQ( std::string( "1" ), field( mixedLine, "amaze_route_slot_fallback" ) );
+    ASSERT_EQ( std::string( "slot_fallback" ), field( playback_texture_split::formatSlipFields( true, fallback ), "amaze_route" ) );
+}

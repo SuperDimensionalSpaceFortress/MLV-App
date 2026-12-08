@@ -1563,20 +1563,25 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
             const bool warmOutputReused = playback_warm_output_reuse::reuse(reuseReason);
             setupTiming.warm_output_reuse = playback_warm_output_reuse::outcomeName(reuseReason, reuseCompareAttempted);
             setupTiming.reuse_reason = playback_warm_output_reuse::reasonName(reuseReason);
+            GpuAmazePresentRoute directAmazeRoute = GpuAmazePresentRoute::Inline;
             const double directAmazeStartMs = elapsedMs();
             const bool directAmazeOk =
-                warmOutputReused
-                || gpuAmazeDebayerRenderPostWbGlTextureFromDeviceBayer16(
+                gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(
+                    presentationSerial,
                     deviceBayer16,
                     m_texture->textureId(),
                     texWidth,
                     texHeight,
                     blackLevel,
                     wbMultipliers,
+                    validationProbeTexture,
+                    warmOutputReused,
                     &directAmazeReason,
                     &directAmazeRenderer,
                     &directAmazeTiming,
-                    reducedHnyquist);
+                    reducedHnyquist,
+                    &directAmazeRoute);
+            setupTiming.amaze_route = gpuAmazePresentRouteName(directAmazeRoute);
             const double directAmazeWallMs = elapsedMs() - directAmazeStartMs;
             if ( warmOutputReused ) reusedDeviceBayer16 = deviceBayer16;
             if ( directAmazeOk )

@@ -286,8 +286,10 @@ int noteSites(const QString & source)
 // IGPU_LUT_ALLOC macro in igpu_recon_set_luts, which re-derives lut_allocated_bytes after every allocation, a failed
 // one included, so it cannot reuse CK and notes the failed allocation's code in its own rc != cudaSuccess block)
 // + the same 3 evaluated entries.
+// CUDA-DUALISO-1457-60P-FULLRES-GAP-1 (r4 offload split): +4 macro notes (offload:realloc_wait, offload:realloc_copy_wait,
+// offload:copy_done_record, offload:slot_wait), each in its rc != cudaSuccess branch -> AMaZE 53 = 21 macro + 32 evaluated.
 constexpr int kReconNotes = 28;
-constexpr int kAmazeNotes = 49;
+constexpr int kAmazeNotes = 53;
 
 QStringList failureCensus(const QString & recon, const QString & amaze)
 {
@@ -729,9 +731,8 @@ TEST(GpuFieldTelemetry, CudaFailureBranchesNoteTheCodeAndAddNoSync)
                               "{(int)unmapRc, \"gl_rgba16_post_wb:unmap\"},",
                               "{(int)rc, \"gl_rgba16_direct:copy_to_array\"},"})
         ASSERT_TRUE(amaze.contains(QString::fromLatin1(note)));
-    // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1: + 11 macro notes (probe:* x7, clock_kick:* x4), each in its
-    // rc != cudaSuccess branch
-    ASSERT_EQ(49, noteSites(amaze)); // exact (r8 38, r7 22)
+    // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1: + 11 macro notes; offload split r4: + 4 macro notes.
+    ASSERT_EQ(53, noteSites(amaze)); // exact (r4 offload 53, first-amaze 49, r8 38, r7 22)
     ASSERT_EQ(28, noteSites(recon)); // exact (DUALISO-GPU-AMAZE-RECON-CUDA-1 +1 IGPU_LUT_ALLOC; r8 27, r7 17)
     // r3: the exact counts and the brace-scope check (FailureCensusIsExactAndBraceScoped).
     ASSERT_EQ(std::string(), failureCensus(recon, amaze).join(QStringLiteral("; ")).toStdString());
@@ -965,7 +966,7 @@ TEST(GpuFieldTelemetry, FailureCensusIsExactAndBraceScoped)
     // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: the IGPU_LUT_ALLOC note is on its own line inside its failure block.
     ASSERT_TRUE(recon.contains(QStringLiteral(
         "        if (_le != cudaSuccess) { \\\n            IGPU_CUDA_ERROR_NOTE(_le, #call); \\\n")));
-    ASSERT_EQ(17, (int)amaze.count(QStringLiteral("IGPU_CUDA_ERROR_NOTE(")));  // + 32 evaluated entries (r8 6; FIRST-AMAZE-AT-PLAY-1 +11)
+    ASSERT_EQ(21, (int)amaze.count(QStringLiteral("IGPU_CUDA_ERROR_NOTE(")));  // + 32 evaluated entries (r8 6; FIRST-AMAZE-AT-PLAY-1 +11; offload +4)
     ASSERT_EQ(std::string(), failureCensus(recon, amaze).join(QStringLiteral("; ")).toStdString());
 
     // Mutation 1 (sol's replay): drop the preupload:submit note -> recon count one short.
@@ -981,7 +982,7 @@ TEST(GpuFieldTelemetry, FailureCensusIsExactAndBraceScoped)
     ASSERT_TRUE(lutProblems[0].startsWith(QStringLiteral("recon:")));
     // Mutation 2: drop one AMaZE note -> one short (r8: the register note; the map note is an evaluated entry).
     const QString noMap = replacedOnce(amaze, QStringLiteral("            IGPU_CUDA_ERROR_NOTE(rc, \"gl_r16_in:register\");\n"), QString());
-    ASSERT_EQ(std::string("amaze notes 48 != 49"), failureCensus(recon, noMap).join(QStringLiteral("; ")).toStdString());
+    ASSERT_EQ(std::string("amaze notes 52 != 53"), failureCensus(recon, noMap).join(QStringLiteral("; ")).toStdString());
     // Mutation 3 (fable's repro): the note moved after an early-return failure check, into the
     // success path. Same count; the old 4-line context check accepted it.
     const QString earlyReturn = replacedOnce(recon,

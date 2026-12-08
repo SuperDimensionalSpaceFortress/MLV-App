@@ -6919,6 +6919,9 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 QStringLiteral("gpu_playback_recon_texture_present_amaze_kernel_ms"), st.amaze_kernel_ms );
             readyFrame.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_amaze_download_ms"), st.amaze_download_ms );
+            readyFrame.stageTimingTelemetry.insert(
+                QStringLiteral("gpu_playback_recon_texture_present_amaze_route"),
+                QString::fromLatin1( st.amaze_route ? st.amaze_route : "inline" ) );
             // PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-WARM-OUTPUT-REUSE-1 R3: did this call keep the paused warm's output
             readyFrame.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_warm_output_reuse"),
@@ -30435,6 +30438,10 @@ void MainWindow::notePlaybackSmokePresentedFrame(
             tx.tailWindowKnown = m_lastPresentTailTimingKnown && tail.prev_known;
             tx.at( Part::TailWindow ) = tx.tailWindowKnown ? tail.swap_return_to_setup_ms : 0.0;
             tx.reconInFlight = telemetryBoolValue( timing, "gpu_playback_recon_texture_present_recon_in_flight" );
+            const QByteArray amazeRouteBytes =
+                timing.value( QStringLiteral("gpu_playback_recon_texture_present_amaze_route") )
+                    .toString().toLatin1();
+            tx.amazeRoute = playback_texture_split::amazeRouteFromName( amazeRouteBytes.constData() );
             // fix 2 (A3): only a sample the split counted reaches the slip sums (the path's first present is in neither)
             slipSample.textureKnown = m_playbackTextureSplit.note( tx );
         }

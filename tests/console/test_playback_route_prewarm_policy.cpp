@@ -943,10 +943,12 @@ TEST(PlaybackWarmOutputReuseWiring, TheGateAndTheCompareComeBeforeTheDeviceAmaze
     const int decided = present.indexOf(QStringLiteral("&reuseCompareAttempted);"), gate);
     const int released = present.indexOf(QStringLiteral("if ( warmKey.valid ) gpuAmazeDebayerReleaseInputCapture();"));
     const int amaze = present.indexOf(QStringLiteral(
-        "                warmOutputReused\n"
-        "                || gpuAmazeDebayerRenderPostWbGlTextureFromDeviceBayer16(\n"
+        "            const bool directAmazeOk =\n"
+        "                gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(\n"
+        "                    presentationSerial,\n"
         "                    deviceBayer16,\n"
         "                    m_texture->textureId(),"));
+    ASSERT_TRUE(present.mid(amaze, 500).contains(QStringLiteral("warmOutputReused")));
     ASSERT_TRUE(dims >= 0);
     ASSERT_TRUE(counts > dims);
     ASSERT_TRUE(gate > counts);
@@ -985,7 +987,8 @@ TEST(PlaybackWarmOutputReuseWiring, TheGateAndTheCompareComeBeforeTheDeviceAmaze
         ASSERT_TRUE(present.contains(QString::fromLatin1(field)));
     // only a hit skips the call: reuse() is true for Hit alone (PlaybackWarmOutputReusePolicy.h)
     ASSERT_TRUE(present.contains(QStringLiteral("const bool warmOutputReused = playback_warm_output_reuse::reuse(reuseReason);")));
-    ASSERT_EQ(1, (int)present.count(QStringLiteral("warmOutputReused\n                || ")));
+    ASSERT_EQ(1, (int)present.count(QStringLiteral("gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(")));
+    ASSERT_TRUE(present.mid(amaze, 500).contains(QStringLiteral("                    warmOutputReused,\n")));
     // the validation-proof step and the r16 bridge fallback are untouched
     ASSERT_TRUE(present.indexOf(QStringLiteral("const bool validationProofOk =")) > amaze);
     ASSERT_TRUE(present.contains(QStringLiteral("            && gpuAmazeDebayerRenderPostWbGlTextureFromR16GlTexture(\n")));
@@ -1319,4 +1322,70 @@ TEST(PlaybackWarmReconDeterminismWiring, AClipCloseDropsEveryQueuedWarmBeforeThe
     ASSERT_TRUE(thread.contains(QStringLiteral("m_pMlvObject ? qMax( 1, m_pMlvObject->cpu_cores ) : 1,")));
     ASSERT_TRUE(sourceFile("platform/qt/PlaybackReconWarmRun.h").contains(
         QStringLiteral("if( !video || !worker || fullWidth <= 0 || fullHeight <= 0 )")));
+}
+
+// CUDA-DUALISO-1457-60P-FULLRES-GAP-1 r4 (Shape A): source pins for the DLL split, recon launch/wait/preserve
+// invariants, both presenters' offload route, and MainWindow telemetry wiring.
+TEST(PlaybackAmazeOffloadWiring, ShapeAWiringAndMemorySafetyContracts)
+{
+    const QString header = sourceFile("tools/gpu/igpu_amaze_debayer.h");
+    const QString def = sourceFile("tools/gpu/backend/igpu_amaze_debayer_cuda.def");
+    const QString dllPs1 = sourceFile("tools/gpu/backend/amaze-debayer-dll.ps1");
+    const QString cu = sourceFile("tools/gpu/backend/igpu_amaze_debayer_cuda.cu");
+    const QString debayer = sourceFile("platform/qt/GpuDebayer.cpp");
+    const QString thread = sourceFile("platform/qt/RenderFrameThread.cpp");
+    const QString threadH = sourceFile("platform/qt/RenderFrameThread.h");
+    const QString window = sourceFile("platform/qt/GpuDisplayWindow.cpp");
+    const QString viewport = sourceFile("platform/qt/GpuDisplayViewport.cpp");
+    const QString main = sourceFile("platform/qt/MainWindow.cpp");
+
+    ASSERT_TRUE(header.contains(QStringLiteral("#define IGPU_AMAZE_DEBAYER_ABI_VERSION 2")));
+    for (const char * sym : {"igpu_amaze_debayer_run_post_wb_to_device_slot",
+                             "igpu_amaze_debayer_copy_device_slot_to_gl_texture",
+                             "igpu_amaze_debayer_wait_device_slot"})
+    {
+        ASSERT_TRUE(header.contains(QString::fromLatin1(sym)));
+        ASSERT_TRUE(def.contains(QString::fromLatin1(sym)));
+        ASSERT_TRUE(dllPs1.contains(QString::fromLatin1(sym)));
+        ASSERT_TRUE(cu.contains(QString::fromLatin1(sym)));
+    }
+
+    // Realloc drains before freeing device buffers; synchronous paths prewait any in-flight offload slot;
+    // teardown (destroy -> free_live_texture_buffers) remains sync-free.
+    ASSERT_TRUE(cu.contains(QStringLiteral("sync_live_offload_slots_before_realloc(backend);")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("wait_pending_offload_before_sync_run(backend);")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotCopyDoneEvent")));
+    ASSERT_TRUE(cu.contains(QStringLiteral("liveSlotReadyEvent")));
+
+    // RenderFrameThread stores slot/launchSeq, waits via gpuAmazeDebayerWaitDeviceSlot before EVERY retained token
+    // release (single helper), preserves them across resetMetadata(), and resets ring on init/cancel/detach.
+    ASSERT_TRUE(threadH.contains(QStringLiteral("gpuPlaybackReconAmazeOffloadSlot = -1;")));
+    ASSERT_TRUE(threadH.contains(QStringLiteral("gpuPlaybackReconAmazeOffloadLaunchSeq = 0;")));
+    ASSERT_TRUE(thread.contains(QStringLiteral("gpuAmazeDebayerLaunchPostWbToDeviceSlot(")));
+    ASSERT_EQ(1, (int)codeLinesOnly(thread).count(QStringLiteral("llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(")));
+    ASSERT_EQ(4, (int)codeLinesOnly(thread).count(QStringLiteral("releaseSlotRetainedDeviceBayer(")));   // 1 def + 3 call sites
+    ASSERT_EQ(3, (int)codeLinesOnly(thread).count(QStringLiteral("gpuAmazeDebayerResetOffloadRing();")));
+    ASSERT_TRUE(thread.contains(QStringLiteral("gpuAmazeDebayerWaitDeviceSlot( offloadSlot, offloadLaunchSeq );")));
+    ASSERT_TRUE(thread.contains(QStringLiteral("slot.gpuPlaybackReconAmazeOffloadSlot =\n            preservedGpuPlaybackReconAmazeOffloadSlot;")));
+
+    // Both presenters call gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16 and record setupTiming.amaze_route;
+    // MainWindow threads it into stage telemetry and PlaybackTexturePresentSplit.
+    ASSERT_TRUE(debayer.contains(QStringLiteral("gpuAmazeDebayerOffloadEnabledByEnvironment")));
+    ASSERT_TRUE(debayer.contains(QStringLiteral(
+        "    playback_amaze_offload::PresentFacts facts;\n"
+        "    facts.offloadEnabled = offloadEnabled;\n"
+        "    facts.validationProbe = validationProbe;\n"
+        "    facts.warmOutputReused = false;\n"
+        "    facts.producedSlotReady = (readySlot >= 0);\n"
+        "    facts.producedSlotSerial = (readySlot >= 0) ? live.offloadRing.serial(readySlot) : 0;\n"
+        "    facts.presentSerial = presentationSerial;\n"
+        "    facts.producedSlotSizeMatches = readySlotMatchesParams;")));
+    ASSERT_TRUE(debayer.contains(QStringLiteral(
+        "playback_amaze_offload::presentStep(live.offloadRing, facts, runInline, presentSlot)")));
+    ASSERT_TRUE(window.contains(QStringLiteral("gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(")));
+    ASSERT_TRUE(window.contains(QStringLiteral("setupTiming.amaze_route = gpuAmazePresentRouteName(directAmazeRoute);")));
+    ASSERT_TRUE(viewport.contains(QStringLiteral("gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(")));
+    ASSERT_TRUE(viewport.contains(QStringLiteral("setupTiming.amaze_route = gpuAmazePresentRouteName(directAmazeRoute);")));
+    ASSERT_TRUE(main.contains(QStringLiteral("gpu_playback_recon_texture_present_amaze_route")));
+    ASSERT_TRUE(main.contains(QStringLiteral("playback_texture_split::amazeRouteFromName")));
 }

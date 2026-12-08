@@ -1758,19 +1758,25 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
           && deviceWidth == width
           && deviceHeight == height )
         {
+            GpuAmazePresentRoute directAmazeRoute = GpuAmazePresentRoute::Inline;
             const double directAmazeStartMs = elapsedMs();
             const bool directAmazeOk =
-                gpuAmazeDebayerRenderPostWbGlTextureFromDeviceBayer16(
+                gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(
+                    options.presentationSerial,
                     deviceBayer16,
                     m_texture->textureId(),
                     width,
                     height,
                     blackLevel,
                     wbMultipliers,
+                    validationProbeTexture,
+                    false,
                     &directAmazeReason,
                     &directAmazeRenderer,
                     &directAmazeTiming,
-                    reducedHnyquist);
+                    reducedHnyquist,
+                    &directAmazeRoute);
+            setupTiming.amaze_route = gpuAmazePresentRouteName(directAmazeRoute);
             const double directAmazeWallMs = elapsedMs() - directAmazeStartMs;
             if ( directAmazeOk )
             {

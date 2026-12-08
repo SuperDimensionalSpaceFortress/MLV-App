@@ -950,6 +950,8 @@ QStringList debayerLockSitesWithoutAReCheck(const QString & source)
         {QStringLiteral("runtime.create("), QStringLiteral("createAmazeUnlessWedged("), QStringLiteral("runtime.run("),
          QStringLiteral(".runPostWbGlTexture("),
          QStringLiteral(".runPostWbGlTextureFromR16GlTexture("), QStringLiteral(".runPostWbGlTextureFromDeviceBayer16("),
+         QStringLiteral("runPostWbFromDeviceBayer16Locked("), QStringLiteral(".runPostWbToDeviceSlot("),
+         QStringLiteral(".copyDeviceSlotToGlTexture("), QStringLiteral(".waitDeviceSlot("),
          QStringLiteral("setLiveReducedHnyquist("), QStringLiteral("runtime.setReducedHnyquist(")},
         QStringLiteral("llrpGpuCudaSuppressed()"));
 }
