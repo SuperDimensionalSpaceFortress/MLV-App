@@ -118,7 +118,7 @@ private:
     void syncAndPlayNow( int frame, double presentWallMs, quint64 session, quint64 ticket, bool watch, std::uint64_t reportEpoch,
                          StartReport *out );
     void noteSyncHandedOver( quint64 ticket, bool watch );
-    void noteSyncOutcome( quint64 ticket, bool watch, quint64 session, StartReport report );
+    void noteSyncOutcome( quint64 ticket, bool watch, quint64 session, qint64 contentBefore, StartReport report );
     void stopHeldNow( void );
     void armHoldTimer( void );
     void storeReport( const StartReport &report );

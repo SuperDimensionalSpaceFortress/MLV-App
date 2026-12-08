@@ -145,6 +145,42 @@ TEST(PlaybackAudioGate, R15_ConcurrentOpenAndPullStayInBounds)
     ASSERT_TRUE(gate.servedSinceOpenBytes() >= 0);
 }
 
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r16: a ticket whose first opening delivered PCM and then retried openAt() before Stop
+// fenced the retry still has servedContentBytes() > contentBefore (retaining the landing even though servedSinceOpenBytes()
+// reset to 0); a zero-PCM control fenced before any pull keeps servedContentBytes() == contentBefore (prime zeros never count).
+TEST(PlaybackAudioGate, R16_RetryThenFenceKeepsDeliveredPcmAndZeroPcmControlFences)
+{
+    std::atomic<std::uint64_t> generation { 10 };
+    PlaybackAudioGate gate(content(1000), 4, 48000);
+    gate.setFence(&generation);
+    gate.closeGate(gate.bytesForMs(50.0));
+    std::vector<char> buf(4096);
+    // Prime zeros never count as delivered clip PCM
+    ASSERT_TRUE(gate.read(buf.data(), 1920) == 1920);
+    ASSERT_EQ(0, static_cast<int>(gate.servedContentBytes()));
+
+    // Case 1: first opening delivers PCM, retry re-opens (resetting servedSinceOpenBytes), then Stop fences before retry pull
+    const qint64 beforeDelivered = gate.servedContentBytes();
+    gate.openAt(gate.bytesForMs(100.0), 10);
+    ASSERT_EQ(1920, static_cast<int>(gate.read(buf.data(), 1920)));
+    ASSERT_EQ(1920, static_cast<int>(gate.servedSinceOpenBytes()));
+    gate.openAt(gate.bytesForMs(120.0), 10); // retry resets m_openedAt -> servedSinceOpenBytes == 0
+    ASSERT_EQ(0, static_cast<int>(gate.servedSinceOpenBytes()));
+    ++generation; // Stop invalidates session 10 before retry serves any byte
+    ASSERT_TRUE(gate.fenced());
+    ASSERT_EQ(0, static_cast<int>(gate.read(buf.data(), 1920)));
+    ASSERT_EQ(0, static_cast<int>(gate.servedSinceOpenBytes()));
+    ASSERT_TRUE(gate.servedContentBytes() > beforeDelivered); // cumulative PCM delivery preserved across retry
+
+    // Case 2 (zero-PCM control): new ticket opens under generation 11, Stop invalidates to 12 before any pull
+    const qint64 beforeZero = gate.servedContentBytes();
+    gate.openAt(gate.bytesForMs(200.0), 11);
+    ++generation; // generation == 12
+    ASSERT_TRUE(gate.fenced());
+    ASSERT_EQ(0, static_cast<int>(gate.read(buf.data(), 1920)));
+    ASSERT_EQ(beforeZero, gate.servedContentBytes()); // zero PCM delivered -> fencedNoAudio == true
+}
+
 namespace
 {
 

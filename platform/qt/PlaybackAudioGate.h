@@ -112,6 +112,8 @@ public:
     qint64 position() const { QMutexLocker lock( &m_mutex ); return m_pos; }
     /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 7 A3): the content served since the newest openAt() (0 while closed). */
     qint64 servedSinceOpenBytes() const { QMutexLocker lock( &m_mutex ); return m_open ? m_pos - m_openedAt : 0; }
+    /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r16: cumulative non-prime PCM bytes delivered across all openAt() calls on this gate. */
+    qint64 servedContentBytes() const { QMutexLocker lock( &m_mutex ); return m_servedContentBytes; }
     qint64 servedBytes() const { QMutexLocker lock( &m_mutex ); return m_served; }
     void resetServed() { QMutexLocker lock( &m_mutex ); m_served = 0; }
 
@@ -145,6 +147,7 @@ protected:
         std::memcpy( data, m_content.constData() + m_pos, static_cast<size_t>( n ) );
         m_pos += n;
         m_served += n;
+        m_servedContentBytes += n;
         return n;
     }
 
@@ -169,6 +172,7 @@ private:
     qint64 m_openedAt = 0;
     qint64 m_primeLeft = 0;
     qint64 m_served = 0;
+    qint64 m_servedContentBytes = 0;
     const std::atomic<std::uint64_t> *m_fence = nullptr;   // r13: the session generation (none: never fenced)
     std::uint64_t m_openGeneration = 0;
 };
