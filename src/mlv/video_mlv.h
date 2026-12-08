@@ -652,6 +652,29 @@ int mlvCacheWorkerCount(mlvObject_t * video);
 int mlvCacheShouldStop(mlvObject_t * video);
 void mlvCacheSetStop(mlvObject_t * video, int stop);
 
+/* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: frame-health registry (frame_caching.c). A frame becomes BAD when its source
+ * data fails to decode (read, open, decode, size mismatch, placeholder, LJ92 entropy starvation), never on a resource
+ * failure. BAD is terminal for the object's lifetime: decode failure depends on the file bytes only, not on settings.
+ * Without a registry (preview open) every frame is UNKNOWN and nothing is marked. */
+int mlvFrameHealthInit(mlvObject_t * video);          /* (re)allocates for video->frames, all UNKNOWN; 0 = ok */
+void mlvFrameHealthFree(mlvObject_t * video);
+int mlvFrameIsKnownBad(mlvObject_t * video, uint64_t frameIndex);
+int mlvMarkFrameBad(mlvObject_t * video, uint64_t frameIndex);   /* 1 only when this call newly marked it */
+int64_t mlvBadFrameCount(mlvObject_t * video);
+int mlvCopyBadFrames(mlvObject_t * video, uint64_t * out, int capacity);  /* ascending; returns the number written */
+/* The frame to show for `requested`: itself when not known bad, else the previous good frame, else (a leading bad run)
+ * the first good frame after it; -1 when every frame is bad. Registry and index only: it never decodes. */
+int64_t mlvResolveDisplayFrame(mlvObject_t * video, uint64_t requested);
+/* r2 test hooks: a pause (us) at the start of mlvMarkFrameBad (0 = off); the next resync of the open's walk fails as
+ * an allocation failure (1) or a read error (2), one-shot (0 = off). r6: mode 3 = its first window read returns short
+ * with no stream error, as when the file shrinks during the open. */
+void mlvSetMarkFrameBadDelayForTesting(int microseconds);
+void mlvSetResyncFailureForTesting(int mode);
+/* r8 (sol A1 on 9272f19b): the n-th read the walk's block validators make from now on (n >= 1) fails once as a stream
+ * error; 0 = off. Pending returns the reads still to go (0 once it fired, or when off). */
+void mlvSetWalkReadFailureForTesting(int64_t nth);
+int64_t mlvWalkReadFailurePendingForTesting(void);
+
 /* OLD DEPRACTEDFSDJKHJKLAJSKDLJ KLSDJKL AJSD LKSAJDLKSAJDLK DKJS */
 void cache_mlv_frames(mlvObject_t * video);
 
