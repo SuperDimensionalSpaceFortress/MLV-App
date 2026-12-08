@@ -29,6 +29,7 @@
 #include "PlayerTransportToolbar.h"
 #include "AutomationSettings.h"
 #include "PlaybackEnvFlags.h"
+#include "WindowsFullscreenBorderPolicy.h"
 #include "LogLineField.h"
 #include "PlaybackFrameRange.h"
 #include "PlaybackGatePolicy.h"
@@ -78,6 +79,9 @@ extern "C" {
 #include <QScrollBar>
 #include <QScreen>
 #include <QWindow>
+#if defined(Q_OS_WIN) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+#include <qpa/qplatformwindow_p.h>
+#endif
 #include "DisplayDeviceMapping.h"
 #include <QMimeData>
 #include <QUrl>
@@ -109,6 +113,64 @@ namespace
 static QString bool01( bool value )
 {
     return value ? QStringLiteral("1") : QStringLiteral("0");
+}
+
+// WINDOWS-FULLSCREEN-HDR-BORDER-1: keep WS_BORDER on fullscreen top-level HWNDs on Windows so
+// DWM composition stays active and NVIDIA/Windows OpenGL fullscreen promotion cannot disable HDR
+// or blank monitors. Set MLVAPP_WINDOWS_FULLSCREEN_BORDER=0 to disable for A/B comparison.
+static void applyWindowsFullscreenBorderPreference( QWidget *windowWidget )
+{
+#if defined(Q_OS_WIN) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    const QByteArray rawEnv = qgetenv( windows_fullscreen_border::kEnvVarName );
+    const windows_fullscreen_border::Decision decision =
+        windows_fullscreen_border::evaluate( rawEnv.isNull() ? nullptr : rawEnv.constData() );
+    static bool loggedInvalidEnv = false;
+    if( decision.invalidEnv && !loggedInvalidEnv )
+    {
+        loggedInvalidEnv = true;
+        qWarning() << windows_fullscreen_border::kEnvVarName
+                   << "has unrecognized value; keeping default enabled";
+    }
+    if( !windowWidget ) return;
+    QWidget *topLevel = windowWidget->window();
+    if( !topLevel ) return;
+    QWindow *handle = topLevel->windowHandle();
+    if( !handle || !handle->handle() )
+    {
+        // Avoid forcing native HWND creation during early startup when explicitly disabled via env.
+        if( !decision.enabled && ( !handle || !handle->handle() ) ) return;
+        // Ensure both QWindow and underlying QPlatformWindow exist before restoreGeometry/showFullScreen.
+        (void)topLevel->winId();
+        handle = topLevel->windowHandle();
+    }
+    if( handle )
+    {
+        if( auto *winWindow = handle->nativeInterface<QNativeInterface::Private::QWindowsWindow>() )
+        {
+            winWindow->setHasBorderInFullScreen( decision.enabled );
+        }
+    }
+#else
+    Q_UNUSED( windowWidget )
+#endif
+}
+
+static bool windowsFullscreenBorderActive( const QWidget *windowWidget )
+{
+#if defined(Q_OS_WIN) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    if( !windowWidget ) return false;
+    const QWidget *topLevel = windowWidget->window();
+    const QWindow *handle = topLevel ? topLevel->windowHandle() : nullptr;
+    if( !handle ) return false;
+    if( const auto *winWindow = handle->nativeInterface<QNativeInterface::Private::QWindowsWindow>() )
+    {
+        return winWindow->hasBorderInFullScreen();
+    }
+    return false;
+#else
+    Q_UNUSED( windowWidget )
+    return false;
+#endif
 }
 
 // PLAYBACK-CLIP-LENGTH-ENFORCE-4 r2 (sol BLOCKER): the per-run nonce the launcher handed this process
@@ -1730,6 +1792,33 @@ static bool setPlaybackDisplayRequiredExecutionState( bool required )
     Q_UNUSED( required );
     return true;
 #endif
+}
+
+// WINDOWS-FULLSCREEN-HDR-BORDER-1: on Windows 11 with setHasBorderInFullScreen(true), Qt's
+// QWindowsWindow::frameMargins() reports negative margins (e.g. -7,1,-7,-7), shrinking
+// QWidget::frameGeometry() smaller than client size(). Read the actual Win32 outer HWND rect
+// via GetWindowRect instead, converted to logical pixels at the target screen's DPR.
+static QSize outerWindowFrameLogicalSize( const QWidget *windowWidget, double dpr )
+{
+    if( !windowWidget ) return QSize();
+#ifdef Q_OS_WIN
+    if( const QWindow *handle = windowWidget->windowHandle() )
+    {
+        if( handle->handle() )
+        {
+            RECT wr{};
+            if( GetWindowRect( reinterpret_cast<HWND>( handle->winId() ), &wr ) )
+            {
+                const double safeDpr = dpr > 0.0 ? dpr : 1.0;
+                return QSize( qRound( ( wr.right - wr.left ) / safeDpr ),
+                              qRound( ( wr.bottom - wr.top ) / safeDpr ) );
+            }
+        }
+    }
+#else
+    Q_UNUSED( dpr );
+#endif
+    return windowWidget->frameGeometry().size();
 }
 
 /* PLAYBACK-VISUAL-INSPECTION-1: captures the WHOLE top-level window the way the owner sees it --
@@ -15166,6 +15255,8 @@ void MainWindow::initLib( void )
 void MainWindow::readSettings()
 {
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+    // If previous session saved fullscreen state, ensure WS_BORDER-in-fullscreen is set before restoreGeometry().
+    applyWindowsFullscreenBorderPreference( this );
     restoreGeometry( set.value( "mainWindowGeometry" ).toByteArray() );
     //restoreState( set.value( "mainWindowState" ).toByteArray() ); // create docks, toolbars, etc...
     if( set.value( "dragFrameMode", true ).toBool() ) ui->actionDropFrameMode->setChecked( true );
@@ -28614,6 +28705,7 @@ void MainWindow::on_actionFullscreen_triggered( bool checked )
         ui->actionShowEditArea->setEnabled( false );
         ui->actionShowSessionArea->setEnabled( false );
         ui->actionShowAudioTrack->setEnabled( false );
+        applyWindowsFullscreenBorderPreference( this );
         this->showFullScreen();
     }
     else
@@ -29333,8 +29425,13 @@ bool MainWindow::enterPlaybackSmokeFullscreen( QScreen *target )
     // re-queried and re-compared against the CHOSEN target on every pass, not captured
     // once before the loop -- the failure this closes is a rejected move that never shows
     // up in isFullScreen()/size() alone.
+    const double targetDpr = target->devicePixelRatio();
     QScreen *presentationScreen = this->screen();
     bool mainVerified = false;
+    bool lastOnTarget = false;
+    bool lastBorderActive = false;
+    bool lastIsFullScreen = false;
+    QSize lastOuterFrame;
     QSize gpuViewport( 0, 0 ); // stays 0x0 (not -1x-1) when the GPU display path is never active
     bool gpuVerified = true; // vacuously true when the GPU display path is not active
     for( int attempt = 0; attempt < 200; ++attempt )
@@ -29342,12 +29439,28 @@ bool MainWindow::enterPlaybackSmokeFullscreen( QScreen *target )
         qApp->processEvents( QEventLoop::AllEvents );
         presentationScreen = this->screen();
         const bool onTarget = ( presentationScreen == target );
-        mainVerified = isFullScreen() && onTarget && targetSize.isValid() && size() == targetSize;
+        const bool borderActive = windowsFullscreenBorderActive( this );
+        const bool fsActive = isFullScreen();
+        const QSize outerFrame = outerWindowFrameLogicalSize( this, targetDpr );
+        lastOnTarget = onTarget;
+        lastBorderActive = borderActive;
+        lastIsFullScreen = fsActive;
+        lastOuterFrame = outerFrame;
+        mainVerified = fsActive && onTarget
+            && windows_fullscreen_border::fullscreenWindowMatchesTarget(
+                targetSize.width(), targetSize.height(),
+                size().width(), size().height(),
+                outerFrame.width(), outerFrame.height(),
+                borderActive, targetDpr );
 
         if( GpuDisplayWindow::isActive() )
         {
             gpuViewport = GpuDisplayWindow::displaySize();
-            gpuVerified = targetSize.isValid() && gpuViewport == targetSize;
+            gpuVerified = windows_fullscreen_border::fullscreenGpuViewportMatchesTarget(
+                targetSize.width(), targetSize.height(),
+                size().width(), size().height(),
+                gpuViewport.width(), gpuViewport.height(),
+                borderActive, targetDpr );
         }
         else
         {
@@ -29384,6 +29497,18 @@ bool MainWindow::enterPlaybackSmokeFullscreen( QScreen *target )
                .arg( presentationScreen ? presentationScreen->name() : QStringLiteral("none") )
                .arg( presentationPhysical.width() )
                .arg( presentationPhysical.height() );
+    if( !verified )
+    {
+        qInfo().noquote()
+            << QStringLiteral(
+                   "gui_smoke.fullscreen_verify_detail is_fullscreen=%1 on_target=%2 "
+                   "border_active=%3 frame=%4x%5" )
+                   .arg( bool01( lastIsFullScreen ) )
+                   .arg( bool01( lastOnTarget ) )
+                   .arg( bool01( lastBorderActive ) )
+                   .arg( lastOuterFrame.width() )
+                   .arg( lastOuterFrame.height() );
+    }
     return verified;
 }
 

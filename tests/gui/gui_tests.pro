@@ -65,4 +65,5 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/FullscreenControlBarPolicy.h \
     $$REPO_ROOT/platform/qt/FullscreenControlBar.h \
     $$REPO_ROOT/platform/qt/GraphicsZoomView.h \
+    $$REPO_ROOT/platform/qt/WindowsFullscreenBorderPolicy.h \
     $$REPO_ROOT/tests/gui/look_label_lift_view_check.h

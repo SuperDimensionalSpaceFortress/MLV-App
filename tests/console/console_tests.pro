@@ -123,6 +123,8 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_audio_gate.cpp \
     $$REPO_ROOT/tests/console/test_playback_env_flags.cpp \
     $$REPO_ROOT/tests/console/test_playback_amaze_offload_policy.cpp \
+    $$REPO_ROOT/tests/console/test_windows_fullscreen_border_wiring.cpp \
+    $$REPO_ROOT/tests/console/test_windows_fullscreen_border_policy.cpp \
     $$REPO_ROOT/tests/console/test_log_line_field.cpp \
     $$REPO_ROOT/tests/console/test_playback_first_present_identity.cpp \
     $$REPO_ROOT/tests/console/test_playback_route_prewarm_policy.cpp \
@@ -223,6 +225,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/PlaybackAudioGate.h \
     $$REPO_ROOT/platform/qt/PlaybackEnvFlags.h \
     $$REPO_ROOT/platform/qt/PlaybackAmazeOffloadPolicy.h \
+    $$REPO_ROOT/platform/qt/WindowsFullscreenBorderPolicy.h \
     $$REPO_ROOT/platform/qt/LogLineField.h \
     $$REPO_ROOT/tests/console/log_line_field_fixture.h \
     $$REPO_ROOT/platform/qt/PlaybackWorkerJoin.h \
