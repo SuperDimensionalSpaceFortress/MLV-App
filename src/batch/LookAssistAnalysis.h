@@ -72,6 +72,10 @@ struct LookAssistStats
     // is daylight and verifies on the picture (set only by resolveLookAssistWindowLitInterior). Daylight evidence
     // in its own right; see lookAssistSceneIsDaylight.
     bool windowLitInteriorEvidence = false;
+    // A manual-lens (aperture = 0, cinema shutter / base ISO: ev100_bound >= 5.0) flat-floor clip whose lifted
+    // processed picture is a lit daylight scene with non-warm (daylight-locus) colour (set only by
+    // resolveLookAssistManualLensDaylight). Daylight evidence in its own right; see lookAssistSceneIsDaylight.
+    bool manualLensDaylightEvidence = false;
     // The clip's recorded (as-shot) white balance, mapped to the app's temperature / tint controls
     // (tint in receipt units). Only a PRIOR: used when no neutral patch can be trusted.
     bool hasAsShotWb = false;
@@ -286,6 +290,13 @@ bool lookAssistIsFloorLiftedNightThumbnail( LookAssistScene scene, const LookAss
 /* Colour must come from the rendered (processed) picture: the RAW thumbnail is a flat floor AND the scene
  * is night (the rescue) or a corroborated daylight picture; every other scene keeps the raw-thumbnail balance. */
 bool lookAssistShouldAnalyzeProcessedColor( LookAssistScene scene, const LookAssistStats &stats );
+/* When a flat-floor Night clip's unlifted processed thumbnail is too dark for reliable colour balance or
+ * neutral-patch search (fewer than minBalanceSamples above luma 20, or p95 < 70), returns an analysis-only
+ * exposure lift in stops (0.5..maxLiftStops) to bring the processed thumbnail into readable midtones without
+ * clipping highlights. Returns 0.0 when the unlifted thumbnail is already readable or all-black noise. */
+double lookAssistFlatFloorColorAnalysisLiftStops( const LookAssistStats &unliftedProcessed,
+                                                  int minBalanceSamples,
+                                                  double maxLiftStops = 3.0 );
 bool lookAssistIsFlatNoiseFloorThumbnail( LookAssistScene scene, const LookAssistStats &stats );
 int lookAssistExposureForTarget( double sourceValue, double targetValue, int fallback );
 bool lookAssistHasNeutralBalanceSamples( const LookAssistStats &stats );
@@ -394,6 +405,10 @@ struct LookAssistWhiteBalanceRequest
     // (kLookAssistNoAnalysisExposure) = the preset's own exposure.
     static constexpr int kLookAssistNoAnalysisExposure = -100000;
     int analysisExposure = kLookAssistNoAnalysisExposure;
+    // Analysis-only exposure lift (stops above processing->exposure_stops) applied when rendering the processed
+    // colour thumbnail for a dark flat-floor Night clip (0.0 when unlifted). Added to patchPictureExposureStops
+    // in resolveLookAssistWindowLitInterior so surface verification renders the same picture that found the patch.
+    double colorAnalysisExposureLiftStops = 0.0;
     // The narrowing switch, per request (default: lookAssistRefineDaylightWithoutPatchEnabled()).
     bool refineWithoutPatch = lookAssistRefineDaylightWithoutPatchEnabled();
 };
@@ -600,6 +615,31 @@ LookAssistWindowLitCheck resolveLookAssistWindowLitInterior( const LookAssistWhi
                                                              LookAssistPreset *preset,
                                                              const LookAssistStats *colorStats = nullptr,
                                                              const LookAssistStats *displayStats = nullptr );
+
+/* ---- Manual-lens cinema-shutter daylight corroboration ----
+ * Manual / adapted lenses record LENS.aperture = 0, so a 24-30 fps cinema-shutter daylight clip (ISO 100,
+ * 1/48-1/64 s, ND filter / stopped-down lens) records ev100_bound ~5.5-6.5 (below the f/1.0 7.0 not-night
+ * bound), and a Dual-ISO flat-floor raw thumbnail cannot speak for itself. When the lifted processed picture
+ * IS a lit daylight picture (midtoneFraction >= 0.60, median 55..190, clipLow <= 0.15) with non-warm neutral
+ * balance and a daylight-locus white balance (>= 5000 K), promote Night -> Shade without disturbing genuine
+ * warm night scenes, high-ISO night exposures (ev100_bound < 5.0), or dark interiors. */
+static const double kLookAssistManualLensDaylightMinBound = 5.0;
+struct LookAssistManualLensDaylightCheck
+{
+    bool candidate = false;
+    bool applies = false;
+    QString reason = QStringLiteral("not-candidate");
+    int appliedTemperature = 0;
+    int appliedTint = 0;
+};
+LookAssistManualLensDaylightCheck resolveLookAssistManualLensDaylight(
+    const LookAssistWhiteBalanceRequest &request,
+    const LookAssistWhiteBalanceResolution &wb,
+    LookAssistStats *stats,
+    LookAssistScene *scene,
+    LookAssistPreset *preset,
+    const LookAssistStats *colorStats,
+    const LookAssistStats *displayStats = nullptr );
 
 int lookAssistDisplayTargetMedianForScene( LookAssistScene scene );
 
@@ -976,6 +1016,13 @@ bool lookAssistColorCastShouldFailClosed( const QString &warning,
                                           double greenArtifactMeanAxis,
                                           double visibleGreenAxis,
                                           bool postAppliedStats );
+
+/* True when the measured post-applied picture is valid, out of the dark toe (median >= 32), and its neutral
+ * and visible axes sit within neutral tolerances: a real measured clean look must not be reverted to baseline
+ * by the pre-apply proxy guess "processed-floor-lifted-awb-risk". */
+bool lookAssistPostAppliedBalanceIsVerifiedNeutral( bool postStatsValid,
+                                                    const LookAssistStats &postStats,
+                                                    double postVisibleGreenAxis );
 
 /* What the GUI's sync path does with a post-applied warning: keep the look, retreat only the exposure the analysis
  * raised, or revert to the baseline sliders. postNeutralGreenAxis = balanceG - (balanceR + balanceB) / 2 of the same

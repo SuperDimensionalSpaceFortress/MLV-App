@@ -1110,6 +1110,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
 
     LookAssistStats processedColorStats;
     bool useProcessedColorStats = false;
+    double colorAnalysisExposureLiftStops = 0.0;
     if( canAnalyzeProcessedColor )
     {
         processedThumbnail.resize( colorWidth * colorHeight * 3 );
@@ -1139,6 +1140,37 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             colorWidth,
             colorHeight );
         const int minColorBalanceSamples = qMax( 32, ( colorWidth * colorHeight ) / 100 );
+        // Dark flat-floor Dual-ISO Night clips can render near-black at unlifted exposure (median ~13, p95 ~33),
+        // leaving too few neutral samples (>= luma 20) and no patch pixels (>= luma 70). Lift the analysis-only
+        // processed thumbnail into readable midtones so colour balance and AWB patch search read real Dual-ISO pixels.
+        if( !renderedAtPresetExposure && processedRendered )
+        {
+            const double liftStops =
+                lookAssistFlatFloorColorAnalysisLiftStops( processedColorStats, minColorBalanceSamples );
+            if( liftStops > 0.0 )
+            {
+                QByteArray liftedThumbnail;
+                liftedThumbnail.resize( colorWidth * colorHeight * 3 );
+                const double liftedStops = mlvObject->processing->exposure_stops + liftStops;
+                if( processedThumbnailAtExposure( mlvObject, frameIndex, colorDownscaleFactor, 1, liftedStops,
+                                                  reinterpret_cast<unsigned char *>( liftedThumbnail.data() ) ) )
+                {
+                    const LookAssistStats liftedStats = analyzeLookAssistThumbnail(
+                        reinterpret_cast<const unsigned char *>( liftedThumbnail.constData() ),
+                        colorWidth,
+                        colorHeight );
+                    if( liftedStats.median > 0.0
+                     && ( liftedStats.balanceSamples >= minColorBalanceSamples
+                       || liftedStats.balanceSamples > processedColorStats.balanceSamples
+                       || liftedStats.p95 > processedColorStats.p95 ) )
+                    {
+                        processedThumbnail.swap( liftedThumbnail );
+                        processedColorStats = liftedStats;
+                        colorAnalysisExposureLiftStops = liftStops;
+                    }
+                }
+            }
+        }
         // r3 adversary pass 5 A1 sibling (same rule as the GUI): an unrendered buffer is never the measurement.
         useProcessedColorStats =
             processedRendered &&
@@ -1204,6 +1236,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     wbRequest.scene = scene;
     wbRequest.patch = autoWbPatch;
     wbRequest.solvedOnProcessedPicture = useProcessedColorStats;
+    wbRequest.colorAnalysisExposureLiftStops = colorAnalysisExposureLiftStops;
     wbRequest.baseTemperature = baseTemperature;
     wbRequest.baseTint = baseTint;
     // Corroborated daylight without a trusted patch is balanced from the rendered picture (same shared
@@ -1342,12 +1375,36 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     // The applied window-lit evidence's verified balance, or the one white-balance decision's.
     const int temperature = windowLitApplied ? windowLit.appliedTemperature : wb.temperature;
     const int tint = windowLitApplied ? windowLit.appliedTint : wb.tint;
+    int finalTemperature = temperature;
+    int finalTint = tint;
+    if( !windowLitApplied && !masterScenePass )
+    {
+        LookAssistStats manualDaylightStats = stats;
+        LookAssistScene manualDaylightScene = scene;
+        LookAssistPreset manualDaylightPreset = preset;
+        LookAssistWhiteBalanceRequest manualDaylightRequest = wbRequest;
+        manualDaylightRequest.stats = &manualDaylightStats;
+        const LookAssistStats *const manualDaylightDisplay = displayStatsValid ? (&displayStats) : nullptr;
+        const LookAssistManualLensDaylightCheck manualDaylight = resolveLookAssistManualLensDaylight(
+            manualDaylightRequest, wb, &manualDaylightStats, &manualDaylightScene, &manualDaylightPreset,
+            useProcessedColorStats ? (&processedColorStats) : nullptr,
+            manualDaylightDisplay );
+        if( manualDaylight.applies )
+        {
+            stats = manualDaylightStats;
+            scene = manualDaylightScene;
+            preset = manualDaylightPreset;
+            lookAssistApplyFlavorDeltas( &preset, scene, flavor );
+            finalTemperature = manualDaylight.appliedTemperature;
+            finalTint = manualDaylight.appliedTint;
+        }
+    }
 
     receipt->setExposure( preset.exposure );
     receipt->setContrast( preset.contrast );
     receipt->setPivot( preset.pivot );
-    receipt->setTemperature( temperature );
-    receipt->setTint( tint );
+    receipt->setTemperature( finalTemperature );
+    receipt->setTint( finalTint );
     receipt->setVibrance( preset.vibrance );
     receipt->setShadows( preset.shadows );
     receipt->setHighlights( preset.highlights );
@@ -1360,7 +1417,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     // in it.
     const QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();
 
-    processingSetWhiteBalance( processingObject, temperature, tint / 10.0 );
+    processingSetWhiteBalance( processingObject, finalTemperature, finalTint / 10.0 );
     resetMlvCache( mlvObject );
     resetMlvCachedFrame( mlvObject );
 
@@ -1373,8 +1430,8 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         .arg( stats.p95, 0, 'f', 2 )
         .arg( stats.p99, 0, 'f', 2 )
         .arg( preset.exposure )
-        .arg( temperature )
-        .arg( tint )
+        .arg( finalTemperature )
+        .arg( finalTint )
         .arg( autoWhiteBalanceValid ? QStringLiteral("true") : QStringLiteral("false") )
         .arg( autoWhiteBalanceSource )
         .arg( autoWhiteBalanceDecision )

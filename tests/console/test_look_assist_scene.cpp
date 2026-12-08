@@ -4373,3 +4373,360 @@ TEST(LookAssistScene, BothDisplayMeterLinesPrintTheClipShareTheLiftGateReads)
     ASSERT_EQ( 1, applier.count( QStringLiteral("if( rendered[renderedCount].median > 0.0 ) ++valid;") ) );
     ASSERT_EQ( 1, applier.count( QStringLiteral("++renderedCount;") ) );
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Dual-ISO + manual-lens colour analysis lift, backlit/indoor exposure recovery, manual-lens daylight
+// corroboration, and verified-neutral post-applied WB guard.
+// ---------------------------------------------------------------------------------------------------------------
+
+TEST(LookAssistScene, FlatFloorDualIsoColorAnalysisLiftsDarkUnliftedProcessedThumbnail)
+{
+    const int minSamples = 200;
+
+    // Live Dual-ISO 100/1600 audit telemetry: unlifted processed thumbnail sits at median=13, p95=33, p99=54
+    // with fewer than 1% balance samples above luma 20 -> lift brings it into readable midtones.
+    LookAssistStats darkDualIso;
+    darkDualIso.median = 13.0;
+    darkDualIso.p95 = 33.0;
+    darkDualIso.p99 = 54.0;
+    darkDualIso.balanceSamples = 12;
+    const double liftDark = lookAssistFlatFloorColorAnalysisLiftStops( darkDualIso, minSamples );
+    ASSERT_NEAR( 2.447, liftDark, 0.02 );
+
+    // Backlit indoor Dual-ISO with a bright 1% window/lamp (p99=220) over a dark body (median=10, p95=25)
+    // and insufficient balance samples: the 1% spike must not block lifting the body into luma >= 20.
+    LookAssistStats backlitDark;
+    backlitDark.median = 10.0;
+    backlitDark.p95 = 25.0;
+    backlitDark.p99 = 220.0;
+    backlitDark.balanceSamples = 20;
+    const double liftBacklit = lookAssistFlatFloorColorAnalysisLiftStops( backlitDark, minSamples );
+    ASSERT_NEAR( 2.848, liftBacklit, 0.02 );
+
+    // Dim frame with enough balance samples but p95 < 70 (too dark for luma 70..220 neutral patch search):
+    // lifted gently while respecting p99.
+    LookAssistStats dimNoPatch;
+    dimNoPatch.median = 24.0;
+    dimNoPatch.p95 = 55.0;
+    dimNoPatch.p99 = 65.0;
+    dimNoPatch.balanceSamples = 500;
+    const double liftDim = lookAssistFlatFloorColorAnalysisLiftStops( dimNoPatch, minSamples );
+    ASSERT_NEAR( 1.710, liftDim, 0.02 );
+
+    // Already readable processed thumbnail (M16-1243 / well-lit Night): zero lift (zero extra renders).
+    LookAssistStats readable;
+    readable.median = 45.0;
+    readable.p95 = 110.0;
+    readable.p99 = 160.0;
+    readable.balanceSamples = 500;
+    ASSERT_NEAR( 0.0, lookAssistFlatFloorColorAnalysisLiftStops( readable, minSamples ), 1e-9 );
+
+    // All-black noise frame: never lifted.
+    LookAssistStats allBlack;
+    allBlack.median = 0.0;
+    allBlack.p95 = 1.0;
+    allBlack.p99 = 1.0;
+    allBlack.balanceSamples = 0;
+    ASSERT_NEAR( 0.0, lookAssistFlatFloorColorAnalysisLiftStops( allBlack, minSamples ), 1e-9 );
+}
+
+TEST(LookAssistScene, FlatFloorDualIsoColorBalanceUsesProcessedStatsNotDead32Floor)
+{
+    LookAssistStats raw = fixtureRawStats();
+    raw.median = 32.0; raw.p05 = 32.0; raw.p95 = 33.0; raw.p99 = 47.0; raw.dynamicRange = 1.0;
+    raw.balanceR = 32.0; raw.balanceG = 32.0; raw.balanceB = 32.0; raw.balanceSamples = 5000;
+    lookAssistSetSceneEv100( &raw, 100.0, 15608.0, 0.0, 1600.0 );
+
+    // Without processed colour stats, the dead 32/32/32 floor yields zero white-balance correction.
+    const LookAssistPreset deadFloor = presetForLookAssistScene( LookAssistScene::Night, raw, nullptr, nullptr );
+    ASSERT_EQ( 0, deadFloor.temperatureDelta );
+    ASSERT_EQ( 0, deadFloor.tintDelta );
+
+    // With lifted processed colour stats (warm indoor tungsten cast + mild green cast), Night statistical WB
+    // corrects non-zero while staying within the moody night cap (|tempDelta| <= 420) so night neon stays faithful.
+    LookAssistStats warmProcessed;
+    warmProcessed.median = 78.0;
+    warmProcessed.p95 = 160.0;
+    warmProcessed.p99 = 195.0;
+    warmProcessed.balanceR = 110.0;
+    warmProcessed.balanceG = 104.0;
+    warmProcessed.balanceB = 80.0;
+    warmProcessed.balanceSamples = 3000;
+    const LookAssistPreset warmNight = presetForLookAssistScene( LookAssistScene::Night, raw, &warmProcessed, nullptr );
+    ASSERT_TRUE( warmNight.temperatureDelta < 0 );
+    ASSERT_TRUE( warmNight.temperatureDelta >= -420 );
+    ASSERT_TRUE( warmNight.tintDelta > 0 );
+
+    // Promoted Shade flat-floor Dual-ISO clip with moderate cool open-shade cast (B-R = +10, between 6 and 14):
+    // processedFlatFloorBalance sensitivity picks it up instead of leaving tempDelta = 0.
+    LookAssistStats coolProcessed;
+    coolProcessed.median = 90.0;
+    coolProcessed.p95 = 175.0;
+    coolProcessed.p99 = 205.0;
+    coolProcessed.balanceR = 92.0;
+    coolProcessed.balanceG = 95.0;
+    coolProcessed.balanceB = 102.0;
+    coolProcessed.balanceSamples = 4000;
+    const LookAssistPreset coolShade = presetForLookAssistScene( LookAssistScene::Shade, raw, &coolProcessed, nullptr );
+    ASSERT_TRUE( coolShade.temperatureDelta > 0 );
+}
+
+TEST(LookAssistScene, ManualLensCinemaShutterDualIsoDaylightReclassifiesWithoutHurtingNight)
+{
+    auto makeManualDualIsoRaw = []( double iso, double shutterUs, double recoveryIso ) {
+        LookAssistStats raw = fixtureRawStats();
+        raw.median = 32.0; raw.p05 = 32.0; raw.p95 = 33.0; raw.p99 = 47.0; raw.dynamicRange = 1.0;
+        lookAssistSetSceneEv100( &raw, iso, shutterUs, 0.0, recoveryIso );
+        return raw;
+    };
+
+    LookAssistStats displayMeter;
+    displayMeter.median = 2.0; displayMeter.p95 = 12.0; displayMeter.p99 = 54.0;
+
+    // 1. Blazing Texas daylight at cinema shutter (ISO 100, 1/64 s = 15608 us, manual lens aperture=0, Dual-ISO 100/1600):
+    // ev100_bound = 6.001. Lifted processed picture is a lit daylight picture with neutral/cool daylight balance.
+    {
+        LookAssistStats stats = makeManualDualIsoRaw( 100.0, 15608.0, 1600.0 );
+        lookAssistSetAsShotWhiteBalance( &stats, true, 5600, -4 );
+        LookAssistScene scene = LookAssistScene::Night;
+        LookAssistStats liftedDaylight;
+        liftedDaylight.median = 95.0; liftedDaylight.p05 = 42.0; liftedDaylight.p95 = 178.0; liftedDaylight.p99 = 205.0;
+        liftedDaylight.midtoneFraction = 0.82; liftedDaylight.clipLow = 0.02;
+        liftedDaylight.balanceR = 94.0; liftedDaylight.balanceG = 96.0; liftedDaylight.balanceB = 100.0;
+        liftedDaylight.balanceSamples = 4000;
+
+        LookAssistPreset preset = presetForLookAssistScene( scene, stats, &liftedDaylight, &displayMeter );
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &stats; req.scene = scene; req.baseTemperature = 6000; req.baseTint = 0;
+        LookAssistWhiteBalanceResolution wb;
+        wb.autoValid = true; wb.temperature = 6400; wb.tint = -8;
+        preset.temperatureDelta = 400; preset.tintDelta = -8;
+
+        const LookAssistManualLensDaylightCheck check = resolveLookAssistManualLensDaylight(
+            req, wb, &stats, &scene, &preset, &liftedDaylight, &displayMeter );
+        ASSERT_TRUE( check.candidate );
+        ASSERT_TRUE( check.applies );
+        ASSERT_EQ( std::string( "pass" ), check.reason.toStdString() );
+        ASSERT_TRUE( scene == LookAssistScene::Shade );
+        ASSERT_TRUE( stats.manualLensDaylightEvidence );
+        ASSERT_TRUE( lookAssistIsDaylightScene( stats, scene ) );
+        ASSERT_FALSE( lookAssistIsFloorLiftedNightThumbnail( scene, stats ) );
+        ASSERT_EQ( 6400, check.appliedTemperature );
+        ASSERT_EQ( -8, check.appliedTint );
+        ASSERT_EQ( 303, preset.exposure );
+        ASSERT_TRUE( preset.shadows >= 28 );
+        ASSERT_TRUE( lookAssistDecisionLogFields( stats, LookAssistDecisionTrace() ).contains(
+            QStringLiteral(" daylight_gate=manual_daylight ") ) );
+    }
+
+    // 2. Genuine warm night street / River Walk (same ISO 100, 1/64 s manual lens, warm golden streetlights B-R = -18):
+    // MUST stay Night to preserve moody dark ambiance.
+    {
+        LookAssistStats stats = makeManualDualIsoRaw( 100.0, 15608.0, 1600.0 );
+        LookAssistScene scene = LookAssistScene::Night;
+        LookAssistStats warmStreet;
+        warmStreet.median = 75.0; warmStreet.p95 = 170.0; warmStreet.midtoneFraction = 0.70; warmStreet.clipLow = 0.08;
+        warmStreet.balanceR = 96.0; warmStreet.balanceG = 85.0; warmStreet.balanceB = 78.0; warmStreet.balanceSamples = 2000;
+
+        LookAssistPreset preset = presetForLookAssistScene( scene, stats, &warmStreet, &displayMeter );
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &stats; req.scene = scene; req.baseTemperature = 6000; req.baseTint = 0;
+        LookAssistWhiteBalanceResolution wb;
+        const LookAssistManualLensDaylightCheck check = resolveLookAssistManualLensDaylight(
+            req, wb, &stats, &scene, &preset, &warmStreet, &displayMeter );
+        ASSERT_TRUE( check.candidate );
+        ASSERT_FALSE( check.applies );
+        ASSERT_EQ( std::string( "warm-light-source" ), check.reason.toStdString() );
+        ASSERT_TRUE( scene == LookAssistScene::Night );
+        ASSERT_FALSE( stats.manualLensDaylightEvidence );
+    }
+
+    // 3. Dark night sky / dark window-lit room (low midtoneFraction or high clipLow): MUST stay Night.
+    {
+        LookAssistStats stats = makeManualDualIsoRaw( 100.0, 15608.0, 1600.0 );
+        LookAssistScene scene = LookAssistScene::Night;
+        LookAssistStats darkNight;
+        darkNight.median = 40.0; darkNight.p95 = 160.0; darkNight.midtoneFraction = 0.35; darkNight.clipLow = 0.25;
+        darkNight.balanceR = 80.0; darkNight.balanceG = 80.0; darkNight.balanceB = 82.0; darkNight.balanceSamples = 1500;
+
+        LookAssistPreset preset = presetForLookAssistScene( scene, stats, &darkNight, &displayMeter );
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &stats; req.scene = scene; req.baseTemperature = 6000; req.baseTint = 0;
+        LookAssistWhiteBalanceResolution wb;
+        const LookAssistManualLensDaylightCheck check = resolveLookAssistManualLensDaylight(
+            req, wb, &stats, &scene, &preset, &darkNight, &displayMeter );
+        ASSERT_TRUE( check.candidate );
+        ASSERT_FALSE( check.applies );
+        ASSERT_EQ( std::string( "not-lit-daylight-picture" ), check.reason.toStdString() );
+        ASSERT_TRUE( scene == LookAssistScene::Night );
+    }
+
+    // 4. Indoor tungsten museum / portrait whose neutral patch solves to 3800 K: MUST stay Night so tungsten WB works.
+    {
+        LookAssistStats stats = makeManualDualIsoRaw( 100.0, 15608.0, 1600.0 );
+        LookAssistScene scene = LookAssistScene::Night;
+        LookAssistStats indoorRoom;
+        indoorRoom.median = 85.0; indoorRoom.p95 = 165.0; indoorRoom.midtoneFraction = 0.78; indoorRoom.clipLow = 0.04;
+        indoorRoom.balanceR = 88.0; indoorRoom.balanceG = 86.0; indoorRoom.balanceB = 84.0; indoorRoom.balanceSamples = 3000;
+
+        LookAssistPreset preset = presetForLookAssistScene( scene, stats, &indoorRoom, &displayMeter );
+        preset.temperatureDelta = -2200; // 3800 K tungsten solve
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &stats; req.scene = scene; req.baseTemperature = 6000; req.baseTint = 0;
+        LookAssistWhiteBalanceResolution wb;
+        wb.autoValid = true; wb.temperature = 3800; wb.tint = 2;
+        const LookAssistManualLensDaylightCheck check = resolveLookAssistManualLensDaylight(
+            req, wb, &stats, &scene, &preset, &indoorRoom, &displayMeter );
+        ASSERT_TRUE( check.candidate );
+        ASSERT_FALSE( check.applies );
+        ASSERT_EQ( std::string( "not-daylight-wb" ), check.reason.toStdString() );
+        ASSERT_TRUE( scene == LookAssistScene::Night );
+    }
+
+    // 5. High-ISO night clip (ISO 400, 1/50 s -> ev100_bound = 3.64 < 5.0): not even a candidate.
+    {
+        LookAssistStats stats = makeManualDualIsoRaw( 400.0, 20000.0, 1600.0 );
+        LookAssistScene scene = LookAssistScene::Night;
+        LookAssistStats lifted;
+        lifted.median = 95.0; lifted.midtoneFraction = 0.85; lifted.balanceR = 95.0; lifted.balanceG = 95.0;
+        lifted.balanceB = 98.0; lifted.balanceSamples = 4000;
+        LookAssistPreset preset = presetForLookAssistScene( scene, stats, &lifted, &displayMeter );
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &stats; req.scene = scene;
+        LookAssistWhiteBalanceResolution wb;
+        const LookAssistManualLensDaylightCheck check = resolveLookAssistManualLensDaylight(
+            req, wb, &stats, &scene, &preset, &lifted, &displayMeter );
+        ASSERT_FALSE( check.candidate );
+        ASSERT_FALSE( check.applies );
+        ASSERT_TRUE( scene == LookAssistScene::Night );
+    }
+}
+
+TEST(LookAssistScene, DualIsoDisplayMeterRescuesDarkIndoorAndBacklitWithoutBreakingBrightOrNight)
+{
+    LookAssistStats dualIsoRaw = lookAssistMedianOneRaw1457();
+    lookAssistSetSceneEv100( &dualIsoRaw, 100.0, 15608.0, 0.0, 1600.0 );
+    ASSERT_NEAR( 4.0, dualIsoRaw.sceneRecoveryStops, 1e-6 );
+
+    // 1. Dark indoor museum (M15-1230) at display median=1, p95=10, p99=14: rescued from EXP=0 on Dual-ISO.
+    {
+        const LookAssistStats darkIndoor = lookAssistMedianOneMeter( 1, 10, 14 );
+        const LookAssistPreset rescued = presetForLookAssistScene( LookAssistScene::Night, dualIsoRaw, nullptr, &darkIndoor );
+        ASSERT_EQ( 320, rescued.exposure );
+        ASSERT_TRUE( rescued.shadows >= 44 );
+        ASSERT_TRUE( rescued.highlights <= -40 );
+
+        // Non-Dual-ISO clip (sceneRecoveryStops = 0) keeps the existing EXP=0 video-black floor guard.
+        const LookAssistPreset nonDual = presetForLookAssistScene(
+            LookAssistScene::Night, lookAssistMedianOneRaw1457(), nullptr, &darkIndoor );
+        ASSERT_EQ( 0, nonDual.exposure );
+    }
+
+    // 2. Dark indoor museum with small bright ceiling lamp (median=1, p95=10, p99=250, 1% above video white):
+    // Dual-ISO rescues from pitch-black EXP=0 using conservative p95-bounded lift + highlight rolloff.
+    {
+        LookAssistStats lampIndoor = lookAssistMedianOneMeter( 1, 10, 250 );
+        lampIndoor.aboveVideoWhite = 0.01;
+        const LookAssistPreset rescued = presetForLookAssistScene( LookAssistScene::Night, dualIsoRaw, nullptr, &lampIndoor );
+        ASSERT_EQ( 260, rescued.exposure );
+        ASSERT_TRUE( rescued.shadows >= 44 );
+        ASSERT_TRUE( rescued.highlights <= -40 );
+
+        // Non-Dual-ISO keeps EXP=0.
+        const LookAssistPreset nonDual = presetForLookAssistScene(
+            LookAssistScene::Night, lookAssistMedianOneRaw1457(), nullptr, &lampIndoor );
+        ASSERT_EQ( 0, nonDual.exposure );
+    }
+
+    // 3. Backlit indoor living room (M12-1253: median=2, p95=10, p99=96) & indoor portraits (M14-1850/M15-2120:
+    // median=2, p95=7, p99=135): Dual-ISO relaxes the strict p99 cap (+220 -> +320, +170 -> +285) with SHAD>=44, HI<=-40.
+    {
+        const LookAssistStats backlitRoom = lookAssistMedianOneMeter( 2, 10, 96 );
+        const LookAssistPreset pBacklit = presetForLookAssistScene( LookAssistScene::Night, dualIsoRaw, nullptr, &backlitRoom );
+        ASSERT_EQ( 320, pBacklit.exposure );
+        ASSERT_TRUE( pBacklit.shadows >= 44 );
+        ASSERT_TRUE( pBacklit.highlights <= -40 );
+
+        const LookAssistStats darkQueue = lookAssistMedianOneMeter( 2, 7, 135 );
+        const LookAssistPreset pQueue = presetForLookAssistScene( LookAssistScene::Night, dualIsoRaw, nullptr, &darkQueue );
+        ASSERT_EQ( 285, pQueue.exposure );
+        ASSERT_TRUE( pQueue.shadows >= 44 );
+        ASSERT_TRUE( pQueue.highlights <= -40 );
+    }
+
+    // 4. Bright sunny SeaWorld (M14-1445: median=2, p95=12, p99=54): p99 < 75 -> untouched at EXP=+303.
+    {
+        const LookAssistStats brightSun = lookAssistMedianOneMeter( 2, 12, 54 );
+        const LookAssistPreset pSun = presetForLookAssistScene( LookAssistScene::Night, dualIsoRaw, nullptr, &brightSun );
+        ASSERT_EQ( 303, pSun.exposure );
+    }
+}
+
+TEST(LookAssistScene, VerifiedNeutralPostAppliedBalancePreventsFalseFloorLiftedAwbFallback)
+{
+    LookAssistStats cleanNeutral;
+    cleanNeutral.median = 72.0;
+    cleanNeutral.balanceR = 96.0;
+    cleanNeutral.balanceG = 98.0;
+    cleanNeutral.balanceB = 100.0;
+    cleanNeutral.balanceSamples = 2500;
+    cleanNeutral.greenArtifactRatio = 0.01;
+    ASSERT_TRUE( lookAssistPostAppliedBalanceIsVerifiedNeutral( true, cleanNeutral, 1.5 ) );
+
+    // Invalid stats, dark toe (median < 32), cast neutral, green visible axis, or green artifacts all fail closed.
+    ASSERT_FALSE( lookAssistPostAppliedBalanceIsVerifiedNeutral( false, cleanNeutral, 1.5 ) );
+
+    LookAssistStats darkToe = cleanNeutral;
+    darkToe.median = 24.0;
+    ASSERT_FALSE( lookAssistPostAppliedBalanceIsVerifiedNeutral( true, darkToe, 1.5 ) );
+
+    LookAssistStats warmCast = cleanNeutral;
+    warmCast.balanceR = 112.0; warmCast.balanceB = 95.0; // B-R = -17
+    ASSERT_FALSE( lookAssistPostAppliedBalanceIsVerifiedNeutral( true, warmCast, 1.0 ) );
+
+    LookAssistStats greenNeutral = cleanNeutral;
+    greenNeutral.balanceG = 108.0; // greenAxis = +10
+    ASSERT_FALSE( lookAssistPostAppliedBalanceIsVerifiedNeutral( true, greenNeutral, 1.0 ) );
+
+    ASSERT_FALSE( lookAssistPostAppliedBalanceIsVerifiedNeutral( true, cleanNeutral, 6.5 ) );
+
+    LookAssistStats greenArtifact = cleanNeutral;
+    greenArtifact.greenArtifactRatio = 0.06;
+    ASSERT_FALSE( lookAssistPostAppliedBalanceIsVerifiedNeutral( true, greenArtifact, 1.0 ) );
+}
+
+TEST(LookAssistScene, WindowLitInteriorAppliesColorAnalysisExposureLiftStops)
+{
+    const WindowRoom room = m16Room();
+    LookAssistStats raw = m16Raw();
+    LookAssistScene scene = LookAssistScene::Night;
+    LookAssistPreset preset = presetForLookAssistScene( scene, raw );
+    const LookAssistRenderedPicture basePic = roomPicture( room, room.baseKelvin, room.baseTint );
+    const LookAssistAutoWhiteBalancePatch patch = findLookAssistAutoWhiteBalancePatch(
+        basePic.rgb.data(), kRoomW, kRoomH, kRoomDownscale, kRoomW * kRoomDownscale, kRoomH * kRoomDownscale );
+    ASSERT_TRUE( patch.valid );
+
+    LookAssistWhiteBalanceRequest req;
+    req.stats = &raw;
+    req.scene = scene;
+    req.patch = patch;
+    req.solvedOnProcessedPicture = true;
+    req.baseTemperature = room.baseKelvin;
+    req.baseTint = room.baseTint;
+    req.rawWidth = kRoomW * kRoomDownscale;
+    req.rawHeight = kRoomH * kRoomDownscale;
+    req.colorAnalysisExposureLiftStops = 2.25;
+    double seenStops = -1.0;
+    req.renderBalance = [&]( double stops, int k, int t, LookAssistRenderedPicture *out ) {
+        seenStops = stops;
+        *out = roomPicture( room, k, t );
+        return true;
+    };
+
+    const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+        req, []( int, int, int *k, int *t ) { *k = 9930; *t = -33; }, &preset );
+    const LookAssistWindowLitCheck check = resolveLookAssistWindowLitInterior(
+        req, wb, 1.2, &raw, &scene, &preset, &basePic.stats );
+    ASSERT_TRUE( check.applies );
+    ASSERT_NEAR( 3.45, seenStops, 1e-6 );
+}
