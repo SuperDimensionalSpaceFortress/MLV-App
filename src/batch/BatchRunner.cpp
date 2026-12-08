@@ -675,12 +675,10 @@ static QString clipFolderFinalPath( const QString &outputRoot, const QString &ba
 
 static QString clipFolderLockPath( const QString &folder )
 {
-    /* r17 (adversary 25011b28 A6): the lock leaf stays within 255 bytes (batch_resume::clipFolderLockLeaf), so a clip whose
-     * own files fit the leaf limit is never failed by its lock */
-    const int slash = folder.lastIndexOf( QLatin1Char( '/' ) );
-    const QString parent = slash >= 0 ? folder.left( slash + 1 ) : QString();
-    const std::string leaf = batch_resume::clipFolderLockLeaf( folder.mid( slash + 1 ).toStdString() );
-    return parent + QString::fromStdString( leaf );
+    /* r17b (adversary 9d33bd0c A3): keep the folder lock inside the resolved clip folder (.rawlevels.lock) so a clip
+     * named "<other>.rawlevels.lock" never collides with another clip's lock file in the shared output root, and the
+     * lock leaf is always 15 bytes. */
+    return folder + QStringLiteral("/.rawlevels.lock");
 }
 
 QString BatchRunner::clipFolderLockPath( const QString &outputRoot, const QString &baseName )
@@ -763,10 +761,59 @@ static std::string dngPropertiesDigest()
 std::string BatchRunner::dngPropertiesDigestForPath( const QString &path )
 {
     QFile file( path );
-    if( !file.open( QIODevice::ReadOnly ) ) return std::string();
+    if( !file.open( QIODevice::ReadOnly ) )
+    {
+        /* r17b (adversary 9d33bd0c A1): an existing (or dangling-symlink) file that could not be opened is unreadable,
+         * never absent: the writer or another process may still read or unlock it. */
+        const QFileInfo info( path );
+        return ( info.exists() || info.isSymLink() ) ? std::string( "unreadable" ) : std::string();
+    }
     QCryptographicHash hash( QCryptographicHash::Sha256 );
     if( !hash.addData( &file ) ) return std::string( "unreadable" );
     return hash.result().toHex().toStdString();
+}
+
+static bool readDngRawLevels( const QString &path, int *black, int *white )
+{
+    QFile f( path );
+    if( !f.open( QIODevice::ReadOnly ) ) return false;
+    const QByteArray b = f.read( 1 << 16 );
+    if( b.size() < 8 ) return false;
+    const bool le = b.at( 0 ) == 'I' && b.at( 1 ) == 'I';
+    const bool be = b.at( 0 ) == 'M' && b.at( 1 ) == 'M';
+    if( !le && !be ) return false;
+    const unsigned char *p = reinterpret_cast<const unsigned char *>( b.constData() );
+    auto u16 = [&]( long long o ) -> long long {
+        if( o < 0 || o + 2 > b.size() ) return -1;
+        return le ? ( p[o] | ( p[o + 1] << 8 ) ) : ( ( p[o] << 8 ) | p[o + 1] );
+    };
+    auto u32 = [&]( long long o ) -> long long {
+        if( o < 0 || o + 4 > b.size() ) return -1;
+        const unsigned long long v = le
+            ? ( p[o] | ( p[o + 1] << 8 ) | ( p[o + 2] << 16 ) | ( static_cast<unsigned long long>( p[o + 3] ) << 24 ) )
+            : ( ( static_cast<unsigned long long>( p[o] ) << 24 ) | ( p[o + 1] << 16 ) | ( p[o + 2] << 8 ) | p[o + 3] );
+        return static_cast<long long>( v );
+    };
+    const long long ifd = u32( 4 );
+    const long long n = u16( ifd );
+    if( ifd < 8 || n <= 0 ) return false;
+    bool gotBlack = false;
+    bool gotWhite = false;
+    for( long long i = 0; i < n; ++i )
+    {
+        const long long e = ifd + 2 + 12 * i;
+        const long long tag = u16( e );
+        if( tag < 0 ) return false;
+        if( tag != 50714 && tag != 50717 ) continue;
+        const long long type = u16( e + 2 );
+        const long long count = u32( e + 4 );
+        if( count != 1 ) continue;
+        const long long val = ( type == 3 ) ? u16( e + 8 ) : ( type == 4 ? u32( e + 8 ) : -1 );
+        if( val < 0 ) continue;
+        if( tag == 50714 ) { if( black ) *black = static_cast<int>( val ); gotBlack = true; }
+        else { if( white ) *white = static_cast<int>( val ); gotWhite = true; }
+    }
+    return gotBlack && gotWhite;
 }
 
 int BatchRunner::withdrawStaleLevelsRecord( const QString &clipRoot,
@@ -779,14 +826,26 @@ int BatchRunner::withdrawStaleLevelsRecord( const QString &clipRoot,
     Q_UNUSED( baseName );
     QFile::remove( levelsRecordPath );
     const bool recordGone = !QFileInfo::exists( levelsRecordPath );
-    bool firstFrameGone = false;
-    const QString firstFrame = rangeFramePaths.isEmpty() ? QString() : rangeFramePaths.first();
-    if( !recordGone && !firstFrame.isEmpty() )
+    bool rangeFramesGone = !rangeFramePaths.isEmpty();
+    QString firstHeldFrame;
+    if( !recordGone )
     {
-        QFile::remove( firstFrame );
-        firstFrameGone = !QFileInfo::exists( firstFrame );
+        /* r17b (adversary 9d33bd0c A2): when the record stays held, clear EVERY exported frame in the range so no
+         * sub-range resume (such as cutIn=2, cutOut=2) can credit a surviving tainted frame. */
+        for( const QString &framePath : rangeFramePaths )
+        {
+            if( QFileInfo::exists( framePath ) )
+            {
+                QFile::remove( framePath );
+                if( QFileInfo::exists( framePath ) )
+                {
+                    rangeFramesGone = false;
+                    if( firstHeldFrame.isEmpty() ) firstHeldFrame = framePath;
+                }
+            }
+        }
     }
-    const batch_resume::RecordWithdrawal outcome = batch_resume::levelsRecordWithdrawal( recordGone, firstFrameGone );
+    const batch_resume::RecordWithdrawal outcome = batch_resume::levelsRecordWithdrawal( recordGone, rangeFramesGone );
     if( errorOut )
     {
         switch( outcome )
@@ -797,14 +856,14 @@ int BatchRunner::withdrawStaleLevelsRecord( const QString &clipRoot,
                 break;
             case batch_resume::RecordWithdrawal::FirstFrameRemoved:
                 *errorOut = QStringLiteral("DNG properties file changed during the export: frames may carry different levels; "
-                                           "the RAW levels record could not be removed, so the first frame of the range "
-                                           "was removed and a later --resume rewrites the range");
+                                           "the RAW levels record could not be removed, so the exported frames of the range "
+                                           "were removed and a later --resume rewrites the range");
                 break;
             case batch_resume::RecordWithdrawal::Held:
                 *errorOut = QStringLiteral("DNG properties file changed during the export: frames may carry different levels, "
-                                           "and neither the RAW levels record %1 nor the first frame %2 could be removed: "
+                                           "and neither the RAW levels record %1 nor frame %2 could be removed: "
                                            "a later --resume may credit mixed frames until one of them is deleted")
-                                .arg( QDir::toNativeSeparators( levelsRecordPath ), QDir::toNativeSeparators( firstFrame ) );
+                                .arg( QDir::toNativeSeparators( levelsRecordPath ), QDir::toNativeSeparators( firstHeldFrame ) );
                 break;
         }
     }
@@ -2291,22 +2350,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
      * clipFolderLockAdmits): an output root that denies file creation while the clip folder stays writable let two
      * attempts write one folder. The lock is named after the folder's final path (clipFolderLockPath), so a junctioned
      * or symlinked path to the same folder takes the same lock. */
-    QDir().mkpath( outputRoot );
+    QDir().mkpath( QDir( outputRoot ).filePath( baseName ) );
     const QString clipFolderFinal = clipFolderFinalPath( outputRoot, baseName );
-    QLockFile clipFolderLock( clipFolderLockPath( clipFolderFinal ) );
-    clipFolderLock.setStaleLockTime( 0 );
-    const bool clipFolderLocked = clipFolderLock.tryLock( 0 );
-    if( !batch_resume::clipFolderLockAdmits( clipFolderLocked, static_cast<int>( clipFolderLock.error() ) ) )
-    {
-        result.success = false;
-        result.errorMessage = clipFolderLock.error() == QLockFile::LockFailedError
-            ? QStringLiteral("output folder busy: another export of this clip holds %1.rawlevels.lock").arg( baseName )
-            : QStringLiteral("output folder lock unavailable: %1.rawlevels.lock could not be created (error %2)")
-                  .arg( baseName, QString::number( static_cast<int>( clipFolderLock.error() ) ) );
-        freeMlvObject( mlvObject );
-        freeProcessingObject( processingObject );
-        return result;
-    }
     /* r17 (adversary 25011b28 A5): the folder that is scanned, cleaned and written is the folder whose lock is held. Every
      * operation from here on goes through the clip folder's FINAL path (clipRoot/<clip>), resolved once above, so repointing
      * a symlinked or junctioned <outputRoot>/<clip> after the lock was taken cannot send this attempt into another folder.
@@ -2328,6 +2373,20 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         return result;
     }
     const QString clipRoot = clipFolderFinal.left( clipFolderCut );
+    QLockFile clipFolderLock( clipFolderLockPath( clipFolderFinal ) );
+    clipFolderLock.setStaleLockTime( 0 );
+    const bool clipFolderLocked = clipFolderLock.tryLock( 0 );
+    if( !batch_resume::clipFolderLockAdmits( clipFolderLocked, static_cast<int>( clipFolderLock.error() ) ) )
+    {
+        result.success = false;
+        result.errorMessage = clipFolderLock.error() == QLockFile::LockFailedError
+            ? QStringLiteral("output folder busy: another export of %1 holds .rawlevels.lock").arg( baseName )
+            : QStringLiteral("output folder lock unavailable: .rawlevels.lock in %1 could not be created (error %2)")
+                  .arg( baseName, QString::number( static_cast<int>( clipFolderLock.error() ) ) );
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return result;
+    }
 
     /* ---- Resume logic (--resume flag) ----
      * Scan the output subfolder for existing DNG files and restart at the
@@ -2472,6 +2531,34 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
          * re-reads it per frame), so a record already there (an older build's) credits nothing either: it is treated as
          * another attempt's record, removed below with the frames of the range, and none is published. */
         if( !recordMayVouch && !priorRecord.empty() ) priorRecord = "properties-present";
+        /* r17b (adversary 9d33bd0c A1): before crediting any existing DNGs under a matching record, confirm every
+         * credited frame carries the same IFD0 BlackLevel/WhiteLevel pair (catches mixed frames from an ABA properties
+         * change or an interrupted earlier run). */
+        if( !priorRecord.empty() && priorRecord == levelsRecord && ( resumeAllPresent || effectiveCutIn > cutIn ) )
+        {
+            const uint32_t creditEnd = resumeAllPresent ? cutOut : ( effectiveCutIn - 1 );
+            bool firstSet = false;
+            int firstBlack = -1;
+            int firstWhite = -1;
+            for( uint32_t fi = cutIn - 1; fi < creditEnd; ++fi )
+            {
+                const QString framePath = QDir( clipRoot + QStringLiteral("/") + baseName ).filePath(
+                    QStringLiteral("%1_%2.dng").arg( baseName,
+                                                     QStringLiteral("%1").arg( getMlvFrameNumber( mlvObject, fi ), 6, 10, QChar('0') ) ) );
+                int b = -1, w = -1;
+                if( !readDngRawLevels( framePath, &b, &w ) )
+                {
+                    priorRecord = "levels-unreadable";
+                    break;
+                }
+                if( !firstSet ) { firstBlack = b; firstWhite = w; firstSet = true; }
+                else if( b != firstBlack || w != firstWhite )
+                {
+                    priorRecord = "levels-mismatch";
+                    break;
+                }
+            }
+        }
         if( resumeAllPresent )
         {
             if( !priorRecord.empty() && priorRecord == levelsRecord )
@@ -2579,6 +2666,22 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     ReceiptApplier::printFingerprint( mlvObject, processingObject );
 
     /* Export CDNG sequence */
+    bool propertiesObservedChanged = false;
+    const bool verboseExport = BatchContext::isVerbose();
+    CdngSequenceExport::ProgressCallback exportProgress =
+        [&]( int framesDone, int totalFramesInRange ) -> bool
+    {
+        if( BatchContext::isBatchMode() && ( verboseExport || BatchProgressJson::enabled() ) )
+        {
+            BatchLogger::out( QStringLiteral("[BATCH] FRAME %1 %2/%3\n")
+                                  .arg( baseName,
+                                        QString::number( framesDone ),
+                                        QString::number( totalFramesInRange ) ) );
+        }
+        if( recordMayVouch && dngPropertiesDigest() != propertiesAtPublish )
+            propertiesObservedChanged = true;
+        return true;
+    };
     result = CdngSequenceExport::exportCdngSequence(
         mlvObject,
         clipRoot,             /* r17 (adversary 25011b28 A5): the locked folder's final path */
@@ -2596,21 +2699,59 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                                       * (audio is written before frames, so the run-1 WAV is complete
                                       * whenever resume triggers). Skip it to preserve the full WAV. */
         receipt->rawFixesEnabled(), /* from receipt */
-        nullptr,
+        exportProgress,
         lookAssistApplied,
         receipt->exposure()
     );
     /* r16 (adversary dcdaa39e A6): dng_fill_header re-reads the properties file for every frame, so a file that changed
      * during the export left frames written under different levels beneath a record naming one digest (and, once the file
      * was restored, a --resume reported the mixed folder already_complete). Then the record is withdrawn and the clip
-     * fails: the next --resume credits nothing and rewrites the range. */
+     * fails: the next --resume credits nothing and rewrites the range.
+     * r17b (adversary 9d33bd0c A1): also catch an ABA properties edit (absent -> present -> absent) via per-frame
+     * properties checks and IFD0 BlackLevel/WhiteLevel verification across every written DNG in the exported range. */
     const std::string propertiesAfterExport = dngPropertiesDigest();
-    if( !batch_resume::propertiesDigestStood( propertiesAtPublish, propertiesAfterExport ) )
+    bool dngLevelsChanged = false;
+    if( recordMayVouch )
+    {
+        const bool checkExpected = !lookAssistApplied && mlvObject->llrawproc && mlvObject->llrawproc->dng_white_level > 0;
+        const int expectedBlack = checkExpected ? mlvObject->llrawproc->dng_black_level : -1;
+        const int expectedWhite = checkExpected ? mlvObject->llrawproc->dng_white_level : -1;
+        bool firstSet = false;
+        int firstBlack = -1;
+        int firstWhite = -1;
+        for( uint32_t fi = effectiveCutIn - 1; fi < cutOut; ++fi )
+        {
+            const QString framePath = QDir( clipRoot + QStringLiteral("/") + baseName ).filePath(
+                QStringLiteral("%1_%2.dng").arg( baseName,
+                                                 QStringLiteral("%1").arg( getMlvFrameNumber( mlvObject, fi ), 6, 10, QChar('0') ) ) );
+            if( !QFileInfo( framePath ).isFile() ) continue;
+            int b = -1, w = -1;
+            if( !readDngRawLevels( framePath, &b, &w ) )
+            {
+                dngLevelsChanged = true;
+                break;
+            }
+            if( checkExpected && ( b != expectedBlack || w != expectedWhite ) )
+            {
+                dngLevelsChanged = true;
+                break;
+            }
+            if( !firstSet ) { firstBlack = b; firstWhite = w; firstSet = true; }
+            else if( b != firstBlack || w != firstWhite )
+            {
+                dngLevelsChanged = true;
+                break;
+            }
+        }
+    }
+    if( propertiesObservedChanged
+     || !batch_resume::propertiesDigestStood( propertiesAtPublish, propertiesAfterExport )
+     || dngLevelsChanged )
     {
         /* r17 (adversary 25011b28 A2): a withdrawal is claimed only when it happened. A record another process holds open
-         * without delete sharing survives QFile::remove; then the first frame of the range is removed instead (a later
-         * --resume finds the cut-in frame missing, credits nothing and rewrites the range), and when that fails too the
-         * error says the record still stands. */
+         * without delete sharing survives QFile::remove; then every exported frame of the range is removed instead (a
+         * later --resume at any sub-range finds frames missing, credits nothing and rewrites), and when that fails too
+         * the error says the record still stands. */
         QStringList rangeFrames;
         for( uint32_t fi = cutIn - 1; fi < cutOut; ++fi )
         {

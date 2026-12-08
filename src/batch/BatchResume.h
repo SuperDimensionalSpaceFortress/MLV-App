@@ -144,23 +144,37 @@ inline RecordWithdrawal levelsRecordWithdrawal( bool recordGone, bool firstFrame
 
 /* r17 (adversary 25011b28 A6): the leaf of the clip folder lock beside the folder whose leaf is folderLeafUtf8. A leaf that
  * would pass 255 bytes (NAME_MAX on POSIX; NTFS counts UTF-16 units, never more than UTF-8 bytes) keeps a prefix cut at a
- * UTF-8 character boundary plus "~" and the FNV-1a 64 digest of the WHOLE leaf, so every path to one folder takes one lock
- * and two long leaves that share the prefix take two. */
+ * UTF-8 character boundary plus "~" and a 128-bit digest of the WHOLE leaf, so every path to one folder takes one lock
+ * and two long leaves that share the prefix take two.
+ * r17b (adversary 9d33bd0c A3): any leaf containing "~" or ending with ".rawlevels.lock" is also hashed so a short stem
+ * cannot collide with a shortened long stem's "<prefix>~<digest>.rawlevels.lock". */
 inline std::string clipFolderLockLeaf( const std::string &folderLeafUtf8 )
 {
     static const std::string suffix = ".rawlevels.lock";
-    if( folderLeafUtf8.size() + suffix.size() <= 255 ) return folderLeafUtf8 + suffix;
-    uint64_t h = 1469598103934665603ull;
+    const bool plain = folderLeafUtf8.size() + suffix.size() <= 255
+                    && folderLeafUtf8.find( '~' ) == std::string::npos
+                    && ( folderLeafUtf8.size() < suffix.size()
+                         || folderLeafUtf8.compare( folderLeafUtf8.size() - suffix.size(), suffix.size(), suffix ) != 0 );
+    if( plain ) return folderLeafUtf8 + suffix;
+    uint64_t h1 = 14695981039346656037ull;
+    uint64_t h2 = 0x9e3779b97f4a7c15ull;
     for( const char c : folderLeafUtf8 )
     {
-        h ^= static_cast<unsigned char>( c );
-        h *= 1099511628211ull;
+        const unsigned char b = static_cast<unsigned char>( c );
+        h1 ^= b;
+        h1 *= 1099511628211ull;
+        h2 ^= static_cast<uint64_t>( b ) + 0x9e3779b97f4a7c15ull + ( h2 << 6 ) + ( h2 >> 2 );
+        h2 *= 0xbf58476d1ce4e5b9ull;
     }
+    h1 ^= static_cast<uint64_t>( folderLeafUtf8.size() );
+    h2 ^= static_cast<uint64_t>( folderLeafUtf8.size() ) * 0x94d049bb133111ebull;
     static const char hex[] = "0123456789abcdef";
-    std::string digest( 16, '0' );
-    for( int i = 15; i >= 0; --i, h >>= 4 ) digest[static_cast<size_t>( i )] = hex[h & 0xF];
+    std::string digest( 32, '0' );
+    for( int i = 15; i >= 0; --i, h1 >>= 4 ) digest[static_cast<size_t>( i )] = hex[h1 & 0xF];
+    for( int i = 31; i >= 16; --i, h2 >>= 4 ) digest[static_cast<size_t>( i )] = hex[h2 & 0xF];
     size_t keep = 255 - suffix.size() - 1 - digest.size();
-    while( keep > 0 && ( static_cast<unsigned char>( folderLeafUtf8[keep] ) & 0xC0 ) == 0x80 ) --keep;
+    if( keep >= folderLeafUtf8.size() ) keep = folderLeafUtf8.size();
+    else while( keep > 0 && ( static_cast<unsigned char>( folderLeafUtf8[keep] ) & 0xC0 ) == 0x80 ) --keep;
     return folderLeafUtf8.substr( 0, keep ) + "~" + digest + suffix;
 }
 

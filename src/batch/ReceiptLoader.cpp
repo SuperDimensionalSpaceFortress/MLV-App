@@ -859,4 +859,46 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
     bool lookAssistDirect = true;
     if( optOutWatch.lastDirectValue( Rxml, &lookAssistDirect ) )
         receipt->setLookAssistEnabled( lookAssistDirect );
+
+    /* r17b (adversary 9d33bd0c A4): when the walk stepped past a start element (for example an extension element or any
+     * other sibling with no whitespace before <rawLevelsSource>3</rawLevelsSource>), re-read direct-child plain RAW
+     * levels elements from the same buffered bytes in document order so none is skipped. */
+    if( !Rxml->hasError() && optOutWatch.steppedPast() )
+    {
+        if( QBuffer *buffer = qobject_cast<QBuffer *>( Rxml->device() ) )
+        {
+            QXmlStreamReader scan( buffer->data() );
+            bool found = false;
+            while( !scan.atEnd() && !scan.hasError() )
+            {
+                scan.readNext();
+                if( scan.isStartElement() && scan.characterOffset() == optOutWatch.elementOffset() )
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if( found )
+            {
+                int depth = 0;
+                while( !scan.atEnd() && !scan.hasError() )
+                {
+                    scan.readNext();
+                    if( scan.hasError() ) break;
+                    if( scan.isStartElement() )
+                    {
+                        if( depth == 0 && readRawLevelsElement( &scan, receipt, version ) )
+                            continue;
+                        ++depth;
+                    }
+                    else if( scan.isEndElement() )
+                    {
+                        if( depth == 0 ) break;
+                        --depth;
+                    }
+                }
+                if( scan.hasError() ) Rxml->raiseError( scan.errorString() );
+            }
+        }
+    }
 }

@@ -1669,7 +1669,7 @@ TEST(BatchRunnerCli, R15B3_AnAttemptNeverWritesBesideAnotherLiveAttempt)
     const QString busyLog = QDir(dir.path()).filePath(QStringLiteral("busy.log"));
     int busyExit = 0;
     {
-        QLockFile held(QDir(out).filePath(QStringLiteral("levels.rawlevels.lock")));
+        QLockFile held(BatchRunner::clipFolderLockPath(out, QStringLiteral("levels")));
         held.setStaleLockTime(0);
         ASSERT_TRUE(held.tryLock(0));
         busyExit = runLevelsAttemptWith(clip, out, second, busyLog, false, 3);
@@ -1686,7 +1686,7 @@ TEST(BatchRunnerCli, R15B3_AnAttemptNeverWritesBesideAnotherLiveAttempt)
     ASSERT_EQ(0, runLevelsAttemptWith(clip, out, second, QDir(dir.path()).filePath(QStringLiteral("free.log")), false, 3));
     ASSERT_TRUE(folderHasOneWhite(folder, "R15B3 free", &white));
     ASSERT_TRUE(white != firstWhite);
-    ASSERT_TRUE(!QFileInfo::exists(QDir(out).filePath(QStringLiteral("levels.rawlevels.lock"))));
+    ASSERT_TRUE(!QFileInfo::exists(BatchRunner::clipFolderLockPath(out, QStringLiteral("levels"))));
 }
 
 /* r16 (adversary dcdaa39e A5): one clip folder, one lock, whatever path reaches it. <outB>/levels is a junction to
@@ -1720,7 +1720,7 @@ TEST(BatchRunnerCli, R16A5_AJunctionedClipFolderSharesTheLockOfItsTarget)
     const QString busyLog = QDir(dir.path()).filePath(QStringLiteral("busy.log"));
     int busyExit = 0;
     {
-        QLockFile held(QDir(real).filePath(QStringLiteral("levels.rawlevels.lock")));
+        QLockFile held(BatchRunner::clipFolderLockPath(real, QStringLiteral("levels")));
         held.setStaleLockTime(0);
         ASSERT_TRUE(held.tryLock(0));
         busyExit = runLevelsAttemptWith(clip, outB, second, busyLog, false, 3);

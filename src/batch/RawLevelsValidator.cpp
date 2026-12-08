@@ -1018,10 +1018,14 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         }
         return keyValue;
     };
+    bool measureStable = true;
     /* `judged` is the pair the data is judged against: the header, or a pasted claim (r12, sol r9 B1). The stamp always
      * records the clip's real header pair. */
     auto measure = [&]( const Input &judged )
     {
+        /* r17b (adversary 9d33bd0c A5): compute the clip key BEFORE validate() reads and verify it is unchanged AFTER
+         * validate() returns; a payload mutated during or right after measurement never receives a reusable stamp. */
+        const QString keyBefore = key();
         /* r2 pass 3 A13 (f89f0590): a measurement that cannot allocate its frame buffer / histograms (or whose reader
          * throws) is an incomplete abstention, never an exception escaping the import. */
         try
@@ -1036,8 +1040,11 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             r.verdict.whiteToApply = judged.headerWhite;
         }
         r.measured = true;
-        const bool complete = verdictIsComplete( r.verdict, input.frameCount );
-        stamp( receipt, r.verdict, input.headerBlack, input.headerWhite, key(), complete );
+        const QString keyAfter = clipKey( mlvObject );
+        measureStable = ( keyBefore == keyAfter );
+        if( measureStable ) keyValue = keyAfter;
+        const bool complete = verdictIsComplete( r.verdict, input.frameCount ) && measureStable;
+        stamp( receipt, r.verdict, input.headerBlack, input.headerWhite, measureStable ? keyBefore : keyAfter, complete );
         /* r12 (sol r9 B5): only a complete measurement made here becomes a reusable stamp.
          * r16 (adversary dcdaa39e A2): and only one whose verdict judged the HEADER: the stamp records the real header,
          * so a verdict judged against a pasted claim (agrees = "the data supports the claim") read as a header verdict
@@ -1051,7 +1058,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
          * that did not read, the budget, a one-frame view) can still decide from the frames it read, but it is stamped
          * version 0 and re-measured on the next open, so it owns nothing: the header pair stays, unowned (legacy), and
          * headless Look Assist applies fork/master's correction meanwhile. */
-        const bool complete = verdictIsComplete( r.verdict, input.frameCount );
+        const bool complete = verdictIsComplete( r.verdict, input.frameCount ) && measureStable;
         if( !complete )
         {
             receipt->setRawBlack( input.headerBlack * 10 );
@@ -1078,7 +1085,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         /* r6 (pass 6 A3, 877fb79e): a QUEUED Auto-fix survives until a usable open. An incomplete measurement (a
          * one-frame Fast Open preview, the budget, a read failure) stamps version 0, which would drop the queue, and the
          * next full open with validation off would then keep the uncorrected levels as Auto: the marker is put back. */
-        if( queued && !verdictIsComplete( r.verdict, input.frameCount ) )
+        if( queued && ( !verdictIsComplete( r.verdict, input.frameCount ) || !measureStable ) )
         {
             receipt->setRawLevelsValidatorVersion( kForcePendingVersion );
             r.action += QStringLiteral( "+queue_kept" );
@@ -1134,7 +1141,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
                 /* r1 pass 2 A6 (a054d98f): only a COMPLETE measurement corrects pasted levels, component by component;
                  * the receipt turns Auto only when both levels are then exactly the verdict's, otherwise it stays
                  * pasted (a later reopen never rewrites the kept component). */
-                const bool complete = verdictIsComplete( r.verdict, input.frameCount );
+                const bool complete = verdictIsComplete( r.verdict, input.frameCount ) && measureStable;
                 bool corrected = false;
                 if( complete && r.verdict.black == Decision::Corrected )
                 {
