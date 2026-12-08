@@ -1002,6 +1002,36 @@ class ModuleFunctionTests(unittest.TestCase):
         self.assertEqual(got, {"written": False, "error": "record_dir_refused"})
         self.assertEqual(list(outbox.iterdir()), [])
 
+    def test_k6_4_failed_owner_record_replace_preserves_existing_record_and_cleans_temp(self) -> None:
+        # Codex K6 #4: a failed rename after pre-existing record must preserve the existing record's exact bytes and leave no temp/bak behind
+        root, path = self.record_root()
+        initial = self.write_record(root, path, owner_pid="111")
+        self.assertEqual(initial, {"written": True, "error": None})
+        existing_bytes = path.read_bytes()
+        # Simulate a failing Move-Item (hits Publish-AttrCudaFileMove before the fix) and also a held-open record
+        got = self.call(
+            f"function Move-Item {{ throw 'stub move failure' }}\n"
+            f"$r = Write-AttrCudaPresentMonOwnerRecord -TrustedRoot '{ps(root)}' -Path '{ps(path)}' -SessionName 'MLVAttr3-job-1' -JobId 'job-1' "
+            f"-OwnerPid 4321 -OwnerCreatedUtc '2026-12-07T10:00:00.654321Z'\n"
+            "Write-Output ('JSON=' + (ConvertTo-Json -InputObject ([ordered]@{ written = $r.written; error = $r.error }) -Compress))"
+        )
+        self.assertEqual(got["written"], False, got)
+        self.assertEqual(path.read_bytes(), existing_bytes, "existing record bytes must survive")
+        self.assertEqual(sorted(p.name for p in (root / "logs").iterdir()), ["job-1.presentmon-owner.json"], "no leftover tmp/bak files")
+
+        # Also test when the existing record is held open without FileShare.Delete
+        got_locked = self.call(
+            f"$h = [IO.File]::Open('{ps(path)}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)\n"
+            "try {\n"
+            f"  $r = Write-AttrCudaPresentMonOwnerRecord -TrustedRoot '{ps(root)}' -Path '{ps(path)}' -SessionName 'MLVAttr3-job-1' -JobId 'job-1' "
+            f"-OwnerPid 4322 -OwnerCreatedUtc '2026-12-07T10:00:00.654321Z'\n"
+            "  Write-Output ('JSON=' + (ConvertTo-Json -InputObject ([ordered]@{ written = $r.written; error = $r.error }) -Compress))\n"
+            "} finally { $h.Dispose() }"
+        )
+        self.assertEqual(got_locked["written"], False, got_locked)
+        self.assertEqual(path.read_bytes(), existing_bytes)
+        self.assertEqual(sorted(p.name for p in (root / "logs").iterdir()), ["job-1.presentmon-owner.json"])
+
     def test_own_phase_failures_are_named_in_the_report_detail(self) -> None:
         got = self.sweep_detail("[ordered]@{ ran = $false; skippedReason = 'presentmon_process_alive'; livePresentMonProcessIds = @(195968); remaining = @(); deferred = @(); "
                                 "ownPhase = [ordered]@{ ran = $true; listError = 'logman query -ets exit=1'; foreignLost = @('pm2_igs'); "
@@ -3250,6 +3280,227 @@ class OwnSessionSweepTests(SliceHarness, unittest.TestCase):
         self.assertNotIn(str(d), json.dumps(own), own)
         trace = (d / "trace.log").read_text(encoding="utf-8") if (d / "trace.log").exists() else ""
         self.assertNotIn(str(d), trace, trace)
+
+    # --- Codex K6 pre-review findings (RED rows before final r3 patch)
+    def test_k6_1_strict_mode_default_path_reaches_listing_and_handles_optional_marker_properties(self) -> None:
+        # Codex K6 #1: Set-StrictMode -Version Latest with NO $presentMonOwnPhaseBudgetSeconds / $presentMonLogmanTimeoutSeconds override and markers missing optional fields
+        d = self.stmp / "k6-strict"
+        root = d / "root"
+        (root / "logs").mkdir(parents=True)
+        (root / "running").mkdir(parents=True)
+        (d / "cache").mkdir(parents=True)
+        (d / "cache" / STUB_EXE).write_text(
+            f"@echo off\r\necho %*>>\"{d / 'calls.log'}\"\r\necho %2>>\"{d / 'terminated.txt'}\"\r\nexit /b 0\r\n",
+            encoding="ascii",
+        )
+        (d / "terminated.txt").write_text("", encoding="utf-8")
+        (d / "calls.log").write_text("", encoding="utf-8")
+        stub = write_logman_stub(
+            d,
+            f"$d = '{ps(d)}'\n$a = @($args)\n"
+            "if ($a[0] -eq 'query') {\n"
+            "  $gone = @(Get-Content -LiteralPath (Join-Path $d 'terminated.txt'))\n"
+            f"  $text = \"{LOGMAN_HEADER.replace(chr(10), '`n')}\"\n"
+            f"  if ($gone -notcontains '{SEED_SESSION}') {{ $text += \"{SEED_SESSION + ' '}Trace                         Running`n\" }}\n"
+            f"  $text += \"{'pm2_igs'.ljust(40)}Trace                         Running`n\"\n"
+            "  Write-Output ($text + \"`nThe command completed successfully.\"); exit 0\n"
+            "}\nexit 0\n",
+        )
+        # First probe: valid marker + pre-launch marker with missing childPid property under Set-StrictMode -Version Latest and NO budget/timeout override
+        script = d / "probe.ps1"
+        script.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            "Set-StrictMode -Version Latest\n"
+            f"Import-Module '{ps(MODULE)}' -Force\n"
+            f"$Root = '{ps(root)}'\n"
+            f"$Cache = '{ps(d / 'cache')}'\n"
+            f"$PresentMonName = '{STUB_EXE}'\n"
+            "$PresentMonSessionName = 'MLVAttr3-the-new-job'\n"
+            f"$presentMonLogmanPath = '{ps(stub)}'\n"
+            "function Write-JobTrace([string]$Message) { }\n"
+            "function Get-Process { [CmdletBinding()] param([string[]]$Name, [int[]]$Id) "
+            "if ($Name -contains 'PresentMonService') { return @([pscustomobject]@{ Id = 195968; Name = 'PresentMonService' }) }; "
+            "@([pscustomobject]@{ Id = $PID; Name = 'pwsh' }) }\n"
+            "function Get-CimInstance { [CmdletBinding()] param([string]$ClassName, [string]$Filter, [string[]]$Property) "
+            "if ($ClassName -eq 'Win32_Process' -and $Filter -match 'ProcessId\\s*=\\s*(\\d+)') { return }; "
+            "if ($ClassName -eq 'Win32_Process') { return @([pscustomobject]@{ ProcessId = $PID; CommandLine = 'pwsh'; Name = 'pwsh.exe'; CreationDate = (Get-Date).AddMinutes(-5) }) }; @() }\n"
+            + marker_ps()
+            + marker_ps(raw='{"jobId":"pre","phase":"launching"}', file_name="pre.started.json")
+            + own_record_ps(SEED_SESSION)
+            + presentmon_functions(TEMPLATE) + "\n"
+            "$sweep = Invoke-PresentMonOrphanSweep\n"
+            "Write-Output ('SWEEP=' + ($sweep | ConvertTo-Json -Depth 10 -Compress))\n",
+            encoding="utf-8",
+        )
+        proc = run_pwsh(["-File", str(script)])
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        sweep = json.loads(next(l[6:] for l in proc.stdout.splitlines() if l.startswith("SWEEP=")))
+        own = sweep["ownPhase"]
+        self.assertTrue(own["ran"], own)
+        self.assertIsNone(own["error"], own)
+        self.assertEqual(self.verdicts(sweep), {SEED_SESSION: "swept"}, own)
+
+        # Second probe: marker missing jobId property under Set-StrictMode -Version Latest yields agent_markers_unresolved (never phase_failed)
+        (root / "running" / "bad.started.json").write_text('{"phase":"launching"}', encoding="utf-8")
+        proc2 = run_pwsh(["-File", str(script)])
+        out2 = proc2.stdout + proc2.stderr
+        self.assertEqual(proc2.returncode, 0, out2)
+        sweep2 = json.loads(next(l[6:] for l in proc2.stdout.splitlines() if l.startswith("SWEEP=")))
+        self.assertEqual(sweep2["ownPhase"]["skippedReason"], "agent_markers_unresolved", sweep2["ownPhase"])
+        self.assertIsNone(sweep2["ownPhase"]["error"], sweep2["ownPhase"])
+
+    def test_k6_2_inconclusive_verification_listing_clears_latest_names_before_next_candidate(self) -> None:
+        # Codex K6 #2: stopping A also removes B, and verification listing for A returns unknown (query 2 & 3 fail).
+        # Must NOT destructively call terminate on B using stale $latestNames.
+        a = SEED_SESSION
+        b = LIVE_SESSION
+        _code, sweep, d, out = self.bachelor(
+            "k6-stale-latest",
+            own_record_ps(a) + own_record_ps(b),
+            sessions=("pm2_igs", a, b),
+            terminate_also=(a, b),
+            query_exits={2: 1, 3: 1},
+        )
+        terminated = self.terminated_names(self.calls(d))
+        self.assertEqual(terminated, [a], out)
+        self.assertEqual(self.stopped(d), [], out)
+        self.assertEqual(self.verdicts(sweep), {a: "stop_failed", b: "vanished_before_action"}, out)
+
+        # If the refresh listing before B is ALSO unusable, B must not be terminated either
+        _code2, sweep2, d2, out2 = self.bachelor(
+            "k6-stale-latest-unusable",
+            own_record_ps(a) + own_record_ps(b),
+            sessions=("pm2_igs", a, b),
+            terminate_also=(a, b),
+            query_exits={2: 1, 3: 1, 4: 1, 5: 1},
+        )
+        self.assertEqual(self.terminated_names(self.calls(d2)), [a], out2)
+        self.assertEqual(self.stopped(d2), [], out2)
+        self.assertEqual(self.verdicts(sweep2)[b], "aborted_listing_unusable", out2)
+
+    def test_k6_3_timed_out_terminate_kills_process_tree_emits_timeout_token_and_suppresses_on_unconfirmed(self) -> None:
+        # Codex K6 #3: hanging helper spawns a child; timeout must kill the tree (both helper and child), emit terminate_timed_out,
+        # and if exit is unconfirmed must suppress fallback logman_stop and further candidates.
+        d = self.stmp / "k6-hang"
+        root = d / "root"
+        (root / "logs").mkdir(parents=True)
+        (root / "running").mkdir(parents=True)
+        (d / "cache").mkdir(parents=True)
+        child_pid_file = d / "child.pid"
+        (d / "hang.ps1").write_text(
+            f"$c = Start-Process -FilePath '{ps(Path(PWSH))}' -ArgumentList @('-NoProfile','-Command','Start-Sleep -Seconds 120') -PassThru -WindowStyle Hidden\n"
+            f"Set-Content -LiteralPath '{ps(child_pid_file)}' -Value $c.Id -Encoding ascii\n"
+            "Start-Sleep -Seconds 60\n",
+            encoding="utf-8",
+        )
+        (d / "cache" / STUB_EXE).write_text(
+            f'@"{PWSH}" -NoLogo -NoProfile -NonInteractive -File "{d / "hang.ps1"}" %*\r\n',
+            encoding="ascii",
+        )
+        stub = write_logman_stub(
+            d,
+            f"$text = \"{LOGMAN_HEADER.replace(chr(10), '`n')}\"\n"
+            f"$text += \"{SEED_SESSION + ' '}Trace                         Running`n\"\n"
+            f"$text += \"{'pm2_igs'.ljust(40)}Trace                         Running`n\"\n"
+            "Write-Output ($text + \"`nThe command completed successfully.\"); exit 0\n",
+        )
+        # Test Invoke-PresentMonOwnSessionTerminate directly with 2s timeout + Get-PresentMonOwnActionError
+        script = d / "probe.ps1"
+        script.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"Import-Module '{ps(MODULE)}' -Force\n"
+            f"$Cache = '{ps(d / 'cache')}'\n"
+            f"$PresentMonName = '{STUB_EXE}'\n"
+            + presentmon_functions(TEMPLATE) + "\n"
+            "$res = Invoke-PresentMonOwnSessionTerminate -SessionName 'MLVAttr3-test' -TimeoutSeconds 2\n"
+            "$err = Get-PresentMonOwnActionError 'presentmon_terminate' $res\n"
+            "Write-Output ('RES=' + ($res | ConvertTo-Json -Compress))\n"
+            "Write-Output ('ERR=' + [string]$err)\n",
+            encoding="utf-8",
+        )
+        proc = run_pwsh(["-File", str(script)])
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        res = json.loads(next(l[4:] for l in proc.stdout.splitlines() if l.startswith("RES=")))
+        err_tok = next(l[4:] for l in proc.stdout.splitlines() if l.startswith("ERR="))
+        self.assertTrue(res["timedOut"], res)
+        self.assertEqual(err_tok, "terminate_timed_out", (res, err_tok))
+        self.assertTrue(child_pid_file.exists(), out)
+        child_pid = int(child_pid_file.read_text(encoding="ascii").strip())
+        # Verify the spawned grandchild was killed with the tree (allow brief OS reap)
+        chk = run_pwsh(["-Command", f"$alive = $null; for ($i=0; $i -lt 10; $i++) {{ $alive = Get-Process -Id {child_pid} -ErrorAction SilentlyContinue; if (-not $alive) {{ break }}; Start-Sleep -Milliseconds 200 }}; Write-Output ('ALIVE=' + ($null -ne $alive))"])
+        self.assertIn("ALIVE=False", chk.stdout, chk.stdout + chk.stderr)
+
+        # Part B: unconfirmed kill suppresses fallback logman_stop and further candidates
+        d2 = self.stmp / "k6-unconfirmed"
+        root2 = d2 / "root"
+        (root2 / "logs").mkdir(parents=True)
+        (root2 / "running").mkdir(parents=True)
+        (d2 / "cache").mkdir(parents=True)
+        (d2 / "cache" / STUB_EXE).write_text("@echo off\r\nexit /b 0\r\n", encoding="ascii")
+        (d2 / "stopped.txt").write_text("", encoding="utf-8")
+        stub2 = write_logman_stub(
+            d2,
+            "$a = @($args)\n"
+            "if ($a[0] -eq 'query') {\n"
+            f"  $text = \"{LOGMAN_HEADER.replace(chr(10), '`n')}\"\n"
+            f"  $text += \"{SEED_SESSION + ' '}Trace                         Running`n\"\n"
+            f"  $text += \"{LIVE_SESSION + ' '}Trace                         Running`n\"\n"
+            f"  $text += \"{'pm2_igs'.ljust(40)}Trace                         Running`n\"\n"
+            "  Write-Output ($text + \"`nThe command completed successfully.\"); exit 0\n"
+            "}\n"
+            f"if ($a[0] -eq 'stop') {{ Add-Content -LiteralPath '{ps(d2 / 'stopped.txt')}' -Value $a[1]; exit 0 }}\n",
+        )
+        script2 = d2 / "probe.ps1"
+        script2.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"Import-Module '{ps(MODULE)}' -Force\n"
+            f"$Root = '{ps(root2)}'\n"
+            f"$Cache = '{ps(d2 / 'cache')}'\n"
+            f"$PresentMonName = '{STUB_EXE}'\n"
+            "$PresentMonSessionName = 'MLVAttr3-the-new-job'\n"
+            "$presentMonOwnPhaseBudgetSeconds = 30\n"
+            "$presentMonLogmanTimeoutSeconds = 5\n"
+            f"$presentMonLogmanPath = '{ps(stub2)}'\n"
+            "function Write-JobTrace([string]$Message) { }\n"
+            "function Wait-AttrCudaChildProcessExit { param($Process, [int]$TimeoutMs = 10000, [int]$KillWaitMs = 2000) try { $Process.Dispose() } catch { }; [pscustomobject]@{ exitCode = $null; timedOut = $true; confirmedExited = $false; error = 'kill_failed' } }\n"
+            "function Get-Process { [CmdletBinding()] param([string[]]$Name, [int[]]$Id) "
+            "if ($Name -contains 'PresentMonService') { return @([pscustomobject]@{ Id = 195968; Name = 'PresentMonService' }) }; "
+            "@([pscustomobject]@{ Id = $PID; Name = 'pwsh' }) }\n"
+            "function Get-CimInstance { [CmdletBinding()] param([string]$ClassName, [string]$Filter, [string[]]$Property) "
+            "if ($ClassName -eq 'Win32_Process' -and $Filter -match 'ProcessId\\s*=\\s*(\\d+)') { return }; "
+            "if ($ClassName -eq 'Win32_Process') { return @([pscustomobject]@{ ProcessId = $PID; CommandLine = 'pwsh'; Name = 'pwsh.exe'; CreationDate = (Get-Date).AddMinutes(-5) }) }; @() }\n"
+            + marker_ps()
+            + own_record_ps(SEED_SESSION)
+            + own_record_ps(LIVE_SESSION)
+            + presentmon_functions(TEMPLATE) + "\n"
+            "$sweep = Invoke-PresentMonOrphanSweep\n"
+            "Write-Output ('SWEEP=' + ($sweep | ConvertTo-Json -Depth 10 -Compress))\n",
+            encoding="utf-8",
+        )
+        proc2 = run_pwsh(["-File", str(script2)])
+        out2 = proc2.stdout + proc2.stderr
+        self.assertEqual(proc2.returncode, 0, out2)
+        sweep2 = json.loads(next(l[6:] for l in proc2.stdout.splitlines() if l.startswith("SWEEP=")))
+        own2 = sweep2["ownPhase"]
+        self.assertEqual((d2 / "stopped.txt").read_text(encoding="utf-8").strip(), "", out2)
+        self.assertEqual(len(own2["sessions"]), 1, own2)
+        self.assertEqual(own2["sessions"][0]["verdict"], "stop_failed_terminate_unconfirmed", own2)
+        self.assertEqual([a["error"] for a in own2["sessions"][0]["actions"]], ["terminate_timed_out_kill_unconfirmed"], own2)
+
+    def test_k6_5_pre_upgrade_orphan_without_owner_record_fails_closed_while_post_upgrade_is_swept(self) -> None:
+        # Codex K6 #5: a pre-upgrade Dec 5 orphan (no v1 owner record) must fail closed as owner_record_absent
+        # (handled by one-time rollout reap BACHELOR-PRESENTMON-ORPHAN-1), distinct from post-upgrade prevention.
+        _code, sweep_pre, d_pre, out_pre = self.bachelor("k6-pre-upgrade", "")
+        self.assert_untouched(sweep_pre, d_pre, out_pre)
+        self.assertEqual(self.verdicts(sweep_pre), {SEED_SESSION: "owner_record_absent"}, out_pre)
+        self.assertEqual(sweep_pre["skippedReason"], "presentmon_process_alive", out_pre)
+
+        # Post-upgrade capture wrote its v1 owner record before spawning: swept before spawn even with Intel service alive
+        _code2, sweep_post, d_post, out_post = self.bachelor("k6-post-upgrade", own_record_ps(SEED_SESSION))
+        self.assertEqual(self.terminated_names(self.calls(d_post)), [SEED_SESSION], out_post)
+        self.assertEqual(self.verdicts(sweep_post), {SEED_SESSION: "swept"}, out_post)
 
     # --- mutations: each turns a green row red
     def test_mutation_without_the_liveness_check_a_live_owner_is_swept(self) -> None:
