@@ -154,11 +154,10 @@ static bool loadReceiptText(const QByteArray & text, ReceiptSettings * receipt)
     return ReceiptLoader::loadFromFile(receiptPath, receipt, &error_message) && error_message.isEmpty();
 }
 
-// r12 (fable r11 RECEIPT-LOOKASSIST-SCAN-WALKED-AFTER-ERROR-1 = opus key3 r11 RECEIPT-OPTOUT-SCAN-WALK-ERROR-ABORT-1):
-// a receipt whose base walk stops on an XML error (readElementText meets a child element). The load fails, but the
-// receipt object keeps what the walk and the opt-out scan set, and the batch auto-default route (BatchRunner "using
-// defaults"), the GUI default receipt and GUI Import Receipt go on with it. True when the load failed with the typed XML
-// parse error, so a row that stops proving the error-stop route fails here rather than passing on another route.
+static QString full_receipt_summary(ReceiptSettings & r);
+
+// True when ReceiptLoader::loadFromFile fails with the typed XML parse error AND leaves the caller's ReceiptSettings
+// untouched (sol K6 B1).
 static bool loadReceiptTextStoppedByError(const QByteArray & text, ReceiptSettings * receipt)
 {
     QTemporaryDir tempDir;
@@ -168,9 +167,66 @@ static bool loadReceiptTextStoppedByError(const QByteArray & text, ReceiptSettin
     if (!file.open(QIODevice::WriteOnly)) return false;
     file.write(text);
     file.close();
+    ReceiptSettings before = *receipt;
     QString error_message;
     const bool loaded = ReceiptLoader::loadFromFile(receiptPath, receipt, &error_message);
-    return !loaded && error_message.startsWith(QStringLiteral("XML parse error"));
+    return !loaded && error_message.startsWith(QStringLiteral("XML parse error"))
+        && full_receipt_summary(*receipt) == full_receipt_summary(before);
+}
+
+// Drives the ReceiptXmlWalk::Advance + OptOutWatch element walk directly on a QBuffer to observe what the walk and
+// OptOutWatch set before an XML error stops the walk (sol K6 B1 separates loadFromFile atomic commit from the
+// inner element-walk error-stop behaviour).
+static bool walkReceiptElementsStoppedByError(const QByteArray & text, ReceiptSettings * receipt)
+{
+    QByteArray bytes = text;
+    QBuffer buffer(&bytes);
+    if (!buffer.open(QIODevice::ReadOnly)) return false;
+    QXmlStreamReader Rxml(&buffer);
+    bool walked = false;
+    while (!Rxml.atEnd())
+    {
+        Rxml.readNext();
+        if (Rxml.isStartElement() && Rxml.name() == QStringLiteral("receipt"))
+        {
+            ReceiptXmlWalk::OptOutWatch optOutWatch(&Rxml);
+            ReceiptXmlWalk::Advance advance;
+            while (!Rxml.atEnd() && !Rxml.isEndElement())
+            {
+                advance.step(&Rxml);
+                if (Rxml.isStartElement() && Rxml.name() == QStringLiteral("lookAssistEnabled"))
+                {
+                    optOutWatch.sawLookAssistEnabled(&Rxml);
+                    const QString lookAssistText = Rxml.readElementText();
+                    optOutWatch.baseRead(lookAssistText);
+                    receipt->setLookAssistEnabled(ReceiptXmlWalk::lookAssistEnabledBaseValue(lookAssistText));
+                    Rxml.readNext();
+                }
+                else if (Rxml.isStartElement() && Rxml.name() == QStringLiteral("cutIn"))
+                {
+                    receipt->setCutIn(Rxml.readElementText().toInt());
+                    Rxml.readNext();
+                }
+                else if (Rxml.isStartElement() && Rxml.name() == QStringLiteral("cutOut"))
+                {
+                    receipt->setCutOut(Rxml.readElementText().toInt());
+                    Rxml.readNext();
+                }
+                else if (Rxml.isStartElement())
+                {
+                    Rxml.readElementText();
+                    Rxml.readNext();
+                }
+                advance.afterPass(&Rxml);
+            }
+            bool lookAssistDirect = true;
+            if (optOutWatch.lastDirectValue(&Rxml, &lookAssistDirect))
+                receipt->setLookAssistEnabled(lookAssistDirect);
+            walked = true;
+            break;
+        }
+    }
+    return walked && Rxml.hasError();
 }
 
 // RECEIPT-XML-ADJACENT-ELEMENTS-1: true when text loads compact exactly as indented (defined with its rows below).
@@ -287,9 +343,11 @@ TEST(ReceiptLoader, AMalformedEarlierOptOutStopsTheLoadAsIndented)
         "<receipt version=\"4\"><cutIn>1</cutIn><cutOut>1</cutOut><lookAssistEnabled><value/></lookAssistEnabled>"
         "<lookAssistEnabled>0</lookAssistEnabled></receipt>");
     ReceiptSettings receipt;
-    ASSERT_TRUE(loadReceiptTextStoppedByError(text, &receipt));
+    ASSERT_TRUE(walkReceiptElementsStoppedByError(text, &receipt));
     ASSERT_EQ(1u, receipt.cutOut());
     ASSERT_FALSE(receipt.lookAssistEnabled());
+    ReceiptSettings unchanged;
+    ASSERT_TRUE(loadReceiptTextStoppedByError(text, &unchanged));
     ASSERT_TRUE(compactLoadsAsIndented(text));
 }
 
@@ -518,8 +576,9 @@ TEST(ReceiptLoader, TheFlagMatchesAnExactOracleOnGeneratedText)
         for (const QByteArray & receiptText : afterError)
         {
             ReceiptSettings receipt;
-            ASSERT_TRUE(loadReceiptTextStoppedByError(receiptText, &receipt));
+            ASSERT_TRUE(walkReceiptElementsStoppedByError(receiptText, &receipt));
             ASSERT_TRUE(receipt.lookAssistEnabled());
+            ASSERT_TRUE(loadReceiptTextStoppedByError(receiptText, &receipt));
         }
         const QByteArray beforeError[] = {
             QByteArrayLiteral("<receipt version=\"4\">\n  ") + element
@@ -532,8 +591,10 @@ TEST(ReceiptLoader, TheFlagMatchesAnExactOracleOnGeneratedText)
         for (const QByteArray & receiptText : beforeError)
         {
             ReceiptSettings receipt;
-            ASSERT_TRUE(loadReceiptTextStoppedByError(receiptText, &receipt));
+            ASSERT_TRUE(walkReceiptElementsStoppedByError(receiptText, &receipt));
             ASSERT_EQ(baseValue, receipt.lookAssistEnabled());
+            ReceiptSettings unchanged;
+            ASSERT_TRUE(loadReceiptTextStoppedByError(receiptText, &unchanged));
         }
         // r14 row (adversary A1 on 92184b32), RECEIPT-XML-ADJACENT-ELEMENTS-1: the compact walk no longer steps past
         // unknownFutureTag into its nested flag; the catch-all reads unknownFutureTag and stops on the child element, as
@@ -543,8 +604,10 @@ TEST(ReceiptLoader, TheFlagMatchesAnExactOracleOnGeneratedText)
             + QByteArrayLiteral("<v/></lookAssistEnabled></unknownFutureTag><lookAssistEnabled>1</lookAssistEnabled>"
                                 "</receipt>");
         ReceiptSettings nested;
-        ASSERT_TRUE(loadReceiptTextStoppedByError(nestedAfterDirect, &nested));
+        ASSERT_TRUE(walkReceiptElementsStoppedByError(nestedAfterDirect, &nested));
         ASSERT_EQ(extension == QByteArrayLiteral("1"), nested.lookAssistEnabled());
+        ReceiptSettings unchangedNested;
+        ASSERT_TRUE(loadReceiptTextStoppedByError(nestedAfterDirect, &unchangedNested));
         ASSERT_TRUE(compactLoadsAsIndented(nestedAfterDirect));
     }
 }
@@ -562,16 +625,20 @@ TEST(ReceiptLoader, AMixedContentOptOutStopsTheLoadAsIndented)
     for (const char *text : off)
     {
         ReceiptSettings receipt;
-        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArray(text), &receipt));
+        ASSERT_TRUE(walkReceiptElementsStoppedByError(QByteArray(text), &receipt));
         ASSERT_FALSE(receipt.lookAssistEnabled());
+        ReceiptSettings unchanged;
+        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArray(text), &unchanged));
         ASSERT_TRUE(compactLoadsAsIndented(QByteArray(text)));
     }
     const QByteArray onText = QByteArrayLiteral(
         "<receipt version=\"4\"><cutIn>1</cutIn><cutOut>1</cutOut><lookAssistEnabled>0</lookAssistEnabled>"
         "<lookAssistEnabled>1<value/></lookAssistEnabled></receipt>");
     ReceiptSettings on;
-    ASSERT_TRUE(loadReceiptTextStoppedByError(onText, &on));
+    ASSERT_TRUE(walkReceiptElementsStoppedByError(onText, &on));
     ASSERT_TRUE(on.lookAssistEnabled());
+    ReceiptSettings unchangedOn;
+    ASSERT_TRUE(loadReceiptTextStoppedByError(onText, &unchangedOn));
     ASSERT_TRUE(compactLoadsAsIndented(onText));
 }
 
@@ -613,9 +680,11 @@ TEST(ReceiptLoader, ANestedFlagStopsTheLoadAsIndented)
     for (const char *text : on)
     {
         ReceiptSettings receipt;
-        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArray(text), &receipt));
+        ASSERT_TRUE(walkReceiptElementsStoppedByError(QByteArray(text), &receipt));
         ASSERT_EQ(1u, receipt.cutIn());
         ASSERT_TRUE(receipt.lookAssistEnabled());
+        ReceiptSettings unchanged;
+        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArray(text), &unchanged));
         ASSERT_TRUE(compactLoadsAsIndented(QByteArray(text)));
     }
     const char *const off[] = {
@@ -631,8 +700,10 @@ TEST(ReceiptLoader, ANestedFlagStopsTheLoadAsIndented)
     for (const char *text : off)
     {
         ReceiptSettings receipt;
-        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArray(text), &receipt));
+        ASSERT_TRUE(walkReceiptElementsStoppedByError(QByteArray(text), &receipt));
         ASSERT_FALSE(receipt.lookAssistEnabled());
+        ReceiptSettings unchanged;
+        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArray(text), &unchanged));
         ASSERT_TRUE(compactLoadsAsIndented(QByteArray(text)));
     }
     // Indented, the handler reaches the outer element itself: a child element in it is the typed XML parse failure, as
@@ -696,8 +767,10 @@ TEST(ReceiptLoader, AFlagAfterTheWalkStoppedOnAnErrorNeverSwitchesLookAssistOff)
     for (const char *text : on)
     {
         ReceiptSettings receipt;
-        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArray(text), &receipt));
+        ASSERT_TRUE(walkReceiptElementsStoppedByError(QByteArray(text), &receipt));
         ASSERT_TRUE(receipt.lookAssistEnabled());
+        ReceiptSettings unchanged;
+        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArray(text), &unchanged));
     }
     const char *const off[] = {
         // A walked opt-out before the error stands: base read it, and nothing after the error is a value (an integer 1
@@ -721,8 +794,10 @@ TEST(ReceiptLoader, AFlagAfterTheWalkStoppedOnAnErrorNeverSwitchesLookAssistOff)
     for (const char *text : off)
     {
         ReceiptSettings receipt;
-        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArray(text), &receipt));
+        ASSERT_TRUE(walkReceiptElementsStoppedByError(QByteArray(text), &receipt));
         ASSERT_FALSE(receipt.lookAssistEnabled());
+        ReceiptSettings unchanged;
+        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArray(text), &unchanged));
     }
 }
 
@@ -737,8 +812,10 @@ TEST(ReceiptLoader, TheLastDirectFlagWinsInEveryLayout)
         "<receipt version=\"4\"><lookAssistEnabled>0</lookAssistEnabled><unknownFutureTag><lookAssistEnabled>1"
         "</lookAssistEnabled></unknownFutureTag><lookAssistEnabled>1</lookAssistEnabled></receipt>");
     ReceiptSettings nested;
-    ASSERT_TRUE(loadReceiptTextStoppedByError(nestedText, &nested));
+    ASSERT_TRUE(walkReceiptElementsStoppedByError(nestedText, &nested));
     ASSERT_FALSE(nested.lookAssistEnabled());
+    ReceiptSettings unchangedNested;
+    ASSERT_TRUE(loadReceiptTextStoppedByError(nestedText, &unchangedNested));
     ASSERT_TRUE(compactLoadsAsIndented(nestedText));
 
     const char *const on[] = {
@@ -1679,19 +1756,16 @@ TEST(ReceiptLoader, TheOptOutScanReadsTheWalksOwnBytes)
     const QString helper = QString::fromUtf8(header.readAll());
     ASSERT_EQ(-1, helper.indexOf(QStringLiteral("QFile file")));
     ASSERT_EQ(-1, helper.indexOf(QStringLiteral(".open(")));
-    ASSERT_TRUE(helper.indexOf(QStringLiteral("qobject_cast<QBuffer *>( reader->device() )")) >= 0);
-    // r4 (r4 adversary A1): the scan reads the element token by token, so a child inside it is seen (readElementText
-    // with SkipChildElements kept the text around a skipped child); A2's later scalar is still reached (pinned above).
+    // r5 (sol K6 B3): OptOutWatch records the last plain direct child during the walk instead of re-scanning by
+    // characterOffset(), so entity-expanded clips never collide on offset.
+    ASSERT_EQ(-1, helper.indexOf(QStringLiteral("->characterOffset")));
+    ASSERT_EQ(-1, helper.indexOf(QStringLiteral(".characterOffset")));
+    ASSERT_EQ(-1, helper.indexOf(QStringLiteral("m_elementOffset")));
     ASSERT_EQ(-1, helper.indexOf(QStringLiteral("readElementText(")));
     // r10 (fable r5 B1): base's rule is one helper, byte for byte base's expression, never toInt() bare.
-    // RECEIPT-XML-ADJACENT-ELEMENTS-1: the walk reads every direct child, so the scan reads every plain child with base's
-    // rule (the text before a child element, where base's readElementText stops); r4's integer-only rule and the
-    // stepped-past state (endOfPass, atDirectChild, walkStopOffset) existed only for the compact skip and are gone.
     ASSERT_TRUE(helper.indexOf(QStringLiteral(
         "inline bool lookAssistEnabledBaseValue( const QString &text )\n{\n    return (bool)text.toInt();\n}")) >= 0);
     ASSERT_EQ(1, countOf(helper, QStringLiteral("toInt()")));
-    ASSERT_TRUE(helper.indexOf(QStringLiteral(
-        "lastValue = lookAssistEnabledBaseValue( childElement ? textBeforeChild : text ) ? 1 : 0;")) >= 0);
     ASSERT_EQ(-1, helper.indexOf(QStringLiteral("lookAssistEnabledValue(")));
     ASSERT_EQ(-1, helper.indexOf(QStringLiteral("endOfPass")));
     ASSERT_EQ(-1, helper.indexOf(QStringLiteral("atDirectChild")));
@@ -1700,13 +1774,12 @@ TEST(ReceiptLoader, TheOptOutScanReadsTheWalksOwnBytes)
     ASSERT_TRUE(helper.indexOf(QStringLiteral(
         "if( !m_extensionSeen && reader->isEndElement() && !reader->hasError() )\n            return false;")) >= 0);
     ASSERT_EQ(-1, helper.indexOf(QStringLiteral("text.toInt() != 0")));
-    // r14 (adversary A1 on 4f7e7de7, superseding r12's integer-after-error rule): after an XML error the scan answers
-    // nothing, before it touches the bytes, so the flag is what base's handler last set at any depth (A1 on 92184b32).
+    // r14 (adversary A1 on 4f7e7de7, superseding r12's integer-after-error rule): after an XML error the flag is what
+    // base's handler last set before the error (A1 on 92184b32).
     const int errorReturn = helper.indexOf(QStringLiteral(
         "        if( reader->hasError() )\n        {\n            if( !m_baseRead ) return false;\n"
         "            *value = m_baseValue;\n            return true;\n        }\n"));
     ASSERT_TRUE(errorReturn >= 0);
-    ASSERT_TRUE(errorReturn < helper.indexOf(QStringLiteral("qobject_cast<QBuffer *>( reader->device() )")));
 
     QFile loader(repo_file_path(QStringLiteral("src/batch/ReceiptLoader.cpp")));
     ASSERT_TRUE(loader.open(QIODevice::ReadOnly | QIODevice::Text));

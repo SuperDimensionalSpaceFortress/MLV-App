@@ -16838,12 +16838,13 @@ void MainWindow::resetReceiptWithDefault( ReceiptSettings *receipt )
             readXmlElementsFromFile( &Rxml, &loaded, versionReceipt );
         } );
     file.close();
-    if( document.error )
+    if( document.error || !document.found )
     {
         ui->actionUseDefaultReceipt->setChecked( false ); //Unusable file, as when it is missing; say so once
+        const QString reason = document.error ? document.errorString : tr( "No <receipt> element found." );
         QMessageBox::warning( this, tr( "Default Receipt" ),
                               tr( "The default receipt was not applied and is now off. Failed to parse file! %1" )
-                              .arg( document.errorString ) );
+                              .arg( reason ) );
         return;
     }
     *receipt = loaded;
@@ -16896,10 +16897,11 @@ void MainWindow::on_actionImportReceipt_triggered()
             readXmlElementsFromFile( &Rxml, &imported, versionReceipt );
         } );
     file.close();
-    if( document.error )
+    if( document.error || !document.found )
     {
+        const QString reason = document.error ? document.errorString : tr( "No <receipt> element found." );
         QMessageBox::critical( this, tr( "Import Receipt" ), tr( "Error: Failed to parse file! %1" )
-                               .arg( document.errorString ) );
+                               .arg( reason ) );
         return;
     }
     *m_pReceiptClipboard = imported;

@@ -57,13 +57,15 @@ bool ReceiptLoader::loadFromFile(const QString &receiptPath,
     Rxml.setDevice(&receiptBuffer);
 
     /* The first <receipt> element — the same document walk as MainWindow::on_actionImportReceipt_triggered().
-     * The walk reads the whole document, so an XML error after </receipt> fails the load too (ReceiptXmlWalk.h). */
+     * Parse into a copy so an XML error anywhere (including after </receipt>) never leaves partial settings
+     * in the caller's ReceiptSettings (sol K6 B1). */
+    ReceiptSettings loaded = *receipt;
     const ReceiptXmlWalk::ReceiptDocument document = ReceiptXmlWalk::walkReceiptDocument( &Rxml, [&]()
     {
         int versionReceipt = 0;
         if( Rxml.attributes().size() != 0 )
             versionReceipt = Rxml.attributes().at(0).value().toInt();
-        parseXmlElements( &Rxml, receipt, versionReceipt );
+        parseXmlElements( &Rxml, &loaded, versionReceipt );
     } );
 
     if( document.error )
@@ -84,6 +86,7 @@ bool ReceiptLoader::loadFromFile(const QString &receiptPath,
         return false;
     }
 
+    *receipt = loaded;
     receipt->setLoaded();
     return true;
 }

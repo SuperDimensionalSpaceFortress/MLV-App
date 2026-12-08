@@ -10,14 +10,11 @@
  *
  * OptOutWatch settles the Look Assist flag after the walk. Each lookAssistEnabled the walk reads sets
  * the flag with base's value (toInt of its text). A namespaced extension such as <x:lookAssistEnabled>
- * matches the handlers' local-name test too, so when the walk met one, lastDirectValue() reads the
- * element's direct children again, with a second reader over the SAME bytes the walk parsed (the
- * walk's device is a QBuffer the caller filled with one read of the file), and the last plain
- * lookAssistEnabled child wins. A walk that ended on an XML error is a failed load: the flag is the
- * last value the walk's handler set, and nothing after the error counts. */
+ * matches the handlers' local-name test too, so OptOutWatch records the last plain direct child
+ * lookAssistEnabled seen during the walk (never re-scanning by characterOffset(), which entity-expanded
+ * siblings share) and restores it if an extension appeared. A walk that ended on an XML error is a
+ * failed load: the flag is the last value the walk's handler set, and nothing after the error counts. */
 
-#include <QBuffer>
-#include <QByteArray>
 #include <QString>
 #include <QXmlStreamReader>
 
@@ -77,10 +74,6 @@ void walkSessionClips( QXmlStreamReader *reader, OpenClip openClip )
             openClip();
             reader->readNext();
         }
-        else if( reader->isEndElement() )
-        {
-            reader->readNext();
-        }
         else if( reader->isStartElement() ) clipAdvance.skipUnknown( reader );
         clipAdvance.afterPass( reader );
     }
@@ -121,13 +114,15 @@ class OptOutWatch
 public:
     // Constructed while the reader stands on the receipt (or session clip) start element.
     explicit OptOutWatch( QXmlStreamReader *reader )
-        : m_elementOffset( reader->characterOffset() )
-    {}
+    {
+        Q_UNUSED( reader );
+    }
 
     // In the lookAssistEnabled handler, before it reads the text: base's handler matches local names.
     void sawLookAssistEnabled( QXmlStreamReader *reader )
     {
-        if( !reader->namespaceUri().isEmpty() ) m_extensionSeen = true;
+        m_lastPlain = reader->namespaceUri().isEmpty();
+        if( !m_lastPlain ) m_extensionSeen = true;
     }
 
     // In the lookAssistEnabled handler, right after it reads the text: the value base's handler set there.
@@ -135,6 +130,11 @@ public:
     {
         m_baseValue = lookAssistEnabledBaseValue( text );
         m_baseRead = true;
+        if( m_lastPlain )
+        {
+            m_plainValue = m_baseValue;
+            m_plainRead = true;
+        }
     }
 
     /* After the walk. With no extension met and the walk on the element's end, the walk read every plain
@@ -153,77 +153,16 @@ public:
             return true;
         }
 
-        QBuffer *buffer = qobject_cast<QBuffer *>( reader->device() );
-        if( !buffer ) return false;
-
-        QXmlStreamReader scan( buffer->data() );
-        bool found = false;
-        while( !scan.atEnd() && !scan.hasError() )
-        {
-            scan.readNext();
-            if( scan.isStartElement() && scan.characterOffset() == m_elementOffset )
-            {
-                found = true;
-                break;
-            }
-        }
-        if( !found ) return false;
-
-        int depth = 0;      // 0: a direct child of the element
-        int lastValue = -1; // -1: no plain lookAssistEnabled child read
-        while( !scan.atEnd() && !scan.hasError() )
-        {
-            scan.readNext();
-            if( scan.hasError() ) break;
-            if( scan.isStartElement() )
-            {
-                if( depth == 0 && scan.namespaceUri().isEmpty()
-                 && scan.name() == QString( "lookAssistEnabled" ) )
-                {
-                    // Read token by token to the element's own end. Its value is base's: toInt of the text
-                    // before any child element (where base's readElementText stops).
-                    QString text;
-                    QString textBeforeChild;
-                    bool childElement = false;
-                    int inner = 0;
-                    while( !scan.atEnd() )
-                    {
-                        scan.readNext();
-                        if( scan.hasError() ) break;
-                        if( scan.isStartElement() )
-                        {
-                            if( !childElement ) textBeforeChild = text;
-                            childElement = true;
-                            ++inner;
-                        }
-                        else if( scan.isEndElement() )
-                        {
-                            if( inner == 0 ) break; // the lookAssistEnabled element's own end
-                            --inner;
-                        }
-                        else if( inner == 0 && scan.isCharacters() )
-                            text += scan.text();
-                    }
-                    if( scan.hasError() ) break;
-                    lastValue = lookAssistEnabledBaseValue( childElement ? textBeforeChild : text ) ? 1 : 0;
-                    continue;
-                }
-                ++depth;
-            }
-            else if( scan.isEndElement() )
-            {
-                if( depth == 0 ) break; // the element's own end
-                --depth;
-            }
-        }
-        if( lastValue < 0 ) return false;
-        *value = ( lastValue == 1 );
+        if( !m_plainRead ) return false;
+        *value = m_plainValue;
         return true;
     }
 
 private:
-    qint64 m_elementOffset = -1;
     bool m_extensionSeen = false;
+    bool m_lastPlain = false;
+    bool m_plainRead = false;
+    bool m_plainValue = true;
     bool m_baseRead = false;   // base's handler set the flag at least once (baseRead)
     bool m_baseValue = true;   // the last value it set
 };
