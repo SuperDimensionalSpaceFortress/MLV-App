@@ -13,6 +13,12 @@
 #include "ExportProcess.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
+#include "../../src/batch/ReceiptGradeMapping.h"
+#include "../../src/batch/ReceiptGradeApplier.h"
+#include "BatchManager.h"
+#include "../../src/batch/BatchJob.h"
+#include "BatchPanel.h"
+#include "ReceiptParityPaths.h"
 #include "../../src/batch/ReceiptXmlWalk.h"
 #include "DualIsoLevelSyncPolicy.h"
 #include "PlaybackFpsMeterPolicy.h"
@@ -8599,6 +8605,187 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     }
 }
 
+bool MainWindow::reportUnattended( const QString &text, bool isError )
+{
+    if( !m_unattendedProblems ) return false;
+    QTextStream( stderr ) << "[UNATTENDED] " << ( isError ? "ERROR: " : "WARNING: " ) << text << "\n";
+    if( isError ) m_unattendedProblems->append( text );
+    return true;
+}
+
+int MainWindow::runReceiptParity(const QString & clipPath, const QString & receiptPath, int frameIndex, const QString & reportPath)
+{
+    QTextStream err( stderr );
+    /* r24 (hub ruling 2026-12-07 item 1): a file already at --output is never removed or replaced, whatever it is (an
+     * earlier report, or the clip, the receipt or a file it names under another spelling). It ends the run here, before
+     * anything is read; the report is created below as a new file only. */
+    if( receipt_parity::outputPathTaken( reportPath ) )
+    {
+        err << "[PARITY] ERROR: --output already exists; name a new report file: " << reportPath << "\n";
+        return 2;
+    }
+    hide();
+
+    /* r6 (adversary b5b3d699 A1): nobody answers a dialog in this run. From here on one is written to stderr instead, and
+     * an error among them ends the run below. */
+    QStringList problems;
+    UnattendedScope unattended( m_unattendedProblems, &problems );
+
+    /* Both paths read the receipt as authored, with Look Assist off: the GUI runs Look Assist
+     * asynchronously after the first settled frame, which is not a receipt-to-pixels question. */
+    ReceiptSettings guiReceipt;
+    QString receiptError;
+    if( !ReceiptLoader::loadFromFile( receiptPath, &guiReceipt, &receiptError ) )
+    {
+        err << "[PARITY] ERROR: failed to load receipt: " << receiptPath << " " << receiptError << "\n";
+        return 5;
+    }
+    guiReceipt.setLookAssistEnabled( false );
+    ReceiptSettings headlessReceipt = guiReceipt;
+
+    /* r5 A2 (adversary f8b017a7 A2): the GUI open below shows a modal error for a clip it cannot read, and nobody
+     * dismisses it in an automation run. The clip is first opened the way the headless path below opens it, so a missing
+     * or unreadable clip ends with exit 3 before importNewMlv (and any dialog) is reached. */
+    {
+        int probeErr = MLV_ERR_NONE;
+        char probeMsg[256] = { 0 };
+#ifdef Q_OS_UNIX
+        mlvObject_t *probe = initMlvObjectWithClip( clipPath.toUtf8().data(), MLV_OPEN_FULL, &probeErr, probeMsg );
+#else
+        mlvObject_t *probe = initMlvObjectWithClip( clipPath.toLatin1().data(), MLV_OPEN_FULL, &probeErr, probeMsg );
+#endif
+        if( probe ) freeMlvObject( probe );
+        if( probeErr )
+        {
+            err << "[PARITY] ERROR: failed to open clip: " << clipPath << " " << probeMsg << "\n";
+            return 3;
+        }
+    }
+
+    /* ---- GUI path: open the clip as a user would, then setSliders (every handler, every widget) ---- */
+    importNewMlv( clipPath );
+    if( !m_pMlvObject || !m_fileLoaded )
+    {
+        err << "[PARITY] ERROR: failed to open clip: " << clipPath << "\n";
+        return 3;
+    }
+    if( ACTIVE_RECEIPT )
+    {
+        *ACTIVE_RECEIPT = guiReceipt;
+        setSliders( ACTIVE_RECEIPT, false );
+    }
+    else
+    {
+        setSliders( &guiReceipt, false );
+    }
+    const bool previousDontDraw = m_dontDraw;
+    m_dontDraw = true;
+    qApp->processEvents( QEventLoop::AllEvents );
+    m_dontDraw = previousDontDraw;
+    if( !problems.isEmpty() )
+    {
+        err << "[PARITY] ERROR: the receipt could not be applied as authored: " << problems.join( QStringLiteral("; ") ) << "\n";
+        return 5;
+    }
+
+    const int width = getMlvWidth( m_pMlvObject );
+    const int height = getMlvHeight( m_pMlvObject );
+    const int frames = (int)getMlvFrames( m_pMlvObject );
+    if( frameIndex < 0 || frameIndex >= frames )
+    {
+        err << "[PARITY] ERROR: frame " << frameIndex << " is outside the clip (frames=" << frames << ")\n";
+        return 2;
+    }
+    /* An export takes the receipt's debayer (startExportPipe), not the viewer's playback choice. */
+    ReceiptGradeApplier::applyDebayer( ACTIVE_RECEIPT ? ACTIVE_RECEIPT : &guiReceipt, m_pMlvObject );
+    resetMlvCache( m_pMlvObject );
+    resetMlvCachedFrame( m_pMlvObject );
+    const int cores = std::max( 1, QThread::idealThreadCount() );
+    std::vector<uint16_t> guiFrame( (size_t)width * (size_t)height * 3u );
+    getMlvProcessedFrame16( m_pMlvObject, frameIndex, guiFrame.data(), cores );
+    const QString guiGrade = ReceiptGradeApplier::gradeFingerprint( m_pProcessingObject ).trimmed();
+
+    /* ---- Headless path: exactly what a --batch rendered export does ---- */
+    int mlvErr = MLV_ERR_NONE;
+    char mlvErrMsg[256] = { 0 };
+#ifdef Q_OS_UNIX
+    mlvObject_t *video = initMlvObjectWithClip( clipPath.toUtf8().data(), MLV_OPEN_FULL, &mlvErr, mlvErrMsg );
+#else
+    mlvObject_t *video = initMlvObjectWithClip( clipPath.toLatin1().data(), MLV_OPEN_FULL, &mlvErr, mlvErrMsg );
+#endif
+    if( mlvErr )
+    {
+        err << "[PARITY] ERROR: headless open failed: " << mlvErrMsg << "\n";
+        if( video ) freeMlvObject( video );
+        return 3;
+    }
+    processingObject_t *processing = initProcessingObject();
+    setMlvProcessing( video, processing );
+    disableMlvCaching( video );
+    setMlvCpuCores( video, cores );
+    ReceiptApplier::applyToMlv( &headlessReceipt, video, processing );
+    const ReceiptGradeResult grade = ReceiptGradeApplier::applyGrade( &headlessReceipt, video, processing );
+    ReceiptGradeApplier::applyDebayer( &headlessReceipt, video );
+    std::vector<uint16_t> headlessFrame( (size_t)width * (size_t)height * 3u );
+    const bool sameGeometry = (int)getMlvWidth( video ) == width && (int)getMlvHeight( video ) == height;
+    if( sameGeometry ) getMlvProcessedFrame16( video, frameIndex, headlessFrame.data(), cores );
+    const QString headlessGrade = ReceiptGradeApplier::gradeFingerprint( processing ).trimmed();
+    freeMlvObject( video );
+    freeProcessingObject( processing );
+
+    /* ---- Compare ---- */
+    qint64 mismatched = 0;
+    int maxAbsDiff = 0;
+    if( sameGeometry )
+    {
+        for( size_t i = 0; i < guiFrame.size(); ++i )
+        {
+            const int d = std::abs( (int)guiFrame[i] - (int)headlessFrame[i] );
+            if( d )
+            {
+                ++mismatched;
+                if( d > maxAbsDiff ) maxAbsDiff = d;
+            }
+        }
+    }
+    /* sol r3 A6 sibling: a receipt the rendered export refuses (an unreproducible stage) is never a parity
+     * pass, even when both paths happened to render the same frame without that stage. */
+    const bool pass = sameGeometry && mismatched == 0 && grade.unsupported.isEmpty();
+
+    QJsonObject report;
+    report.insert( QStringLiteral("schema"), QStringLiteral("mlvapp.receipt-parity/1") );
+    report.insert( QStringLiteral("clip"), clipPath );
+    report.insert( QStringLiteral("receipt"), receiptPath );
+    report.insert( QStringLiteral("frame"), frameIndex );
+    report.insert( QStringLiteral("width"), width );
+    report.insert( QStringLiteral("height"), height );
+    report.insert( QStringLiteral("samples"), (double)guiFrame.size() );
+    report.insert( QStringLiteral("sameGeometry"), sameGeometry );
+    report.insert( QStringLiteral("mismatchedSamples"), (double)mismatched );
+    report.insert( QStringLiteral("maxAbsDiff"), maxAbsDiff );
+    report.insert( QStringLiteral("guiGrade"), guiGrade );
+    report.insert( QStringLiteral("headlessGrade"), headlessGrade );
+    report.insert( QStringLiteral("gradeFingerprintsMatch"), guiGrade == headlessGrade );
+    report.insert( QStringLiteral("headlessUnsupported"), grade.unsupported.join( QLatin1Char(',') ) );
+    report.insert( QStringLiteral("pass"), pass );
+    /* sol A7: the report is the evidence, so a run whose report cannot be written is not a pass. r24: it is created as a
+     * new file only (a file that appeared at --output since the check above is left as it is), and a short write leaves
+     * no partial report. */
+    {
+        const QByteArray json = QJsonDocument( report ).toJson( QJsonDocument::Indented );
+        QString writeError;
+        if( !receipt_parity::writeNewReport( reportPath, json, &writeError ) )
+        {
+            QTextStream( stdout ) << "[PARITY] ERROR cannot write report " << reportPath << ": " << writeError
+                                  << " (result was " << ( pass ? "PASS" : "FAIL" ) << ")\n";
+            return 3;
+        }
+    }
+    QTextStream( stdout ) << "[PARITY] " << ( pass ? "PASS" : "FAIL" ) << " mismatched=" << mismatched
+                          << " maxAbsDiff=" << maxAbsDiff << " report=" << reportPath << "\n";
+    return pass ? 0 : 1;
+}
+
 int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & options)
 {
     QTextStream out(stdout);
@@ -8710,6 +8897,8 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
             // authored; GUI-created receipts can opt in explicitly.
             receipt.setLookAssistEnabled( false );
         }
+        QStringList problems; /* r6 (adversary b5b3d699 A1 sibling): no dialog in an automation run */
+        UnattendedScope unattended( m_unattendedProblems, &problems );
         if( ACTIVE_RECEIPT )
         {
             *ACTIVE_RECEIPT = receipt;
@@ -8723,6 +8912,12 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         m_dontDraw = true;
         qApp->processEvents( QEventLoop::AllEvents );
         m_dontDraw = previousDontDraw;
+        if( !problems.isEmpty() )
+        {
+            err << "[PROFILE] ERROR: failed to apply receipt: " << problems.join( QStringLiteral("; ") ) << "\n";
+            trace(QStringLiteral("receipt-failed"));
+            return 5;
+        }
         m_frameChanged = true;
         trace(QStringLiteral("receipt-complete"));
     }
@@ -10490,6 +10685,8 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         {
             receipt.setLookAssistEnabled( false );
         }
+        QStringList problems; /* r6 (adversary b5b3d699 A1 sibling): no dialog in an automation run */
+        UnattendedScope unattended( m_unattendedProblems, &problems );
         if( ACTIVE_RECEIPT )
         {
             *ACTIVE_RECEIPT = receipt;
@@ -10500,6 +10697,11 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             setSliders( &receipt, false );
         }
         qApp->processEvents( QEventLoop::AllEvents );
+        if( !problems.isEmpty() )
+        {
+            err << "[GUI-SMOKE] ERROR: failed to apply receipt: " << problems.join( QStringLiteral("; ") ) << "\n";
+            return 5;
+        }
         m_frameChanged = true;
         forceLookAssistOffForSmoke();
     }
@@ -12913,6 +13115,7 @@ bool MainWindow::importNewMlv(QString fileName)
     //File is already opened? Error!
     if( isFileInSession( fileName ) )
     {
+        if( !reportUnattended( tr( "File %1 already opened in session!" ).arg( fileName ), true ) )
         QMessageBox::information( this, tr( "Import MLV" ), tr( "File %1 already opened in session!" ).arg( fileName ) );
     }
     else
@@ -12960,6 +13163,7 @@ bool MainWindow::importNewMlv(QString fileName)
             // r7 (adversary 7fd2d2f1 A1): also when an open inside this import's event pumps detached them already.
             if( m_slidersDetachedFromReceipt && SESSION_CLIP_COUNT > 0 ) retryClipReopenAfterPrepAbort( SESSION_ACTIVE_CLIP_ROW );
             listViewSessionUpdate();
+            if( !reportUnattended( tr( "%1 was not imported because playback was still preparing a frame." ).arg( fileName ), true ) )
             QMessageBox::warning( this, tr( "Import MLV" ),
                                   tr( "%1 was not imported because playback was still preparing a frame. Import it again." )
                                   .arg( QFileInfo( fileName ).fileName() ) );
@@ -13037,6 +13241,7 @@ int MainWindow::openMlvForPreview(QString fileName)
 
     if( mlvErr )
     {
+        if( !reportUnattended( mlvErrMsg, true ) )
         QMessageBox::critical( this, tr( "MLV Error" ), tr( "%1" ).arg( mlvErrMsg ), QMessageBox::Cancel, QMessageBox::Cancel );
         freeMlvObject( new_MlvObject );
         return mlvErr;
@@ -13286,6 +13491,7 @@ int MainWindow::openMlv( QString fileName )
 
     if( mlvErr )
     {
+        if( !reportUnattended( mlvErrMsg, true ) )
         QMessageBox::critical( this, tr( "MLV Error" ), tr( "%1" ).arg( mlvErrMsg ), QMessageBox::Cancel, QMessageBox::Cancel );
         freeMlvObject( new_MlvObject );
         return mlvErr;
@@ -14058,6 +14264,14 @@ void MainWindow::initGui( void )
         //Place it directly below Open by moving Open above the new action would
         //reorder; insertAction puts it BEFORE actionOpen, which is acceptable.
         connect( actionOpenDngFolder, SIGNAL(triggered()), this, SLOT(openDngFolderDialog()) );
+    }
+
+    //IN-APP-BATCH-QUEUE-1: "Batch Queue" panel, created on first use so a run that never opens it
+    //(automation, smoke, CLI modes) never touches the queue directory.
+    {
+        QAction *actionBatchQueue = new QAction( tr("Batch Queue"), this );
+        ui->menuView->addAction( actionBatchQueue );
+        connect( actionBatchQueue, &QAction::triggered, this, &MainWindow::showBatchQueue );
     }
 
     //Darktheme menu
@@ -23358,7 +23572,7 @@ void MainWindow::on_actionClip_Information_triggered()
 void MainWindow::on_horizontalSliderGamma_valueChanged(int position)
 {
     double value = position / 100.0;
-    processingSetGamma( m_pProcessingObject, value );
+    processingSetGamma( m_pProcessingObject, receipt_grade::gamma( position ) );
     //processingSetGammaAndTonemapping( m_pProcessingObject, value, processingGetTonemappingFunction( m_pProcessingObject ) );
     ui->label_GammaVal->setText( QString("%1").arg( value, 0, 'f', 2 ) );
     ui->lineEditTransferFunction->setText( processingGetTransferFunction( m_pProcessingObject ) );
@@ -23368,7 +23582,7 @@ void MainWindow::on_horizontalSliderGamma_valueChanged(int position)
 void MainWindow::on_horizontalSliderExposure_valueChanged(int position)
 {
     double value = position / 100.0;
-    processingSetExposureStops( m_pProcessingObject, value + 1.2 );
+    processingSetExposureStops( m_pProcessingObject, receipt_grade::exposureStops( position ) );
     ui->label_ExposureVal->setText( QString("%1").arg( value, 0, 'f', 2 ) );
     m_frameChanged = true;
 }
@@ -23376,14 +23590,14 @@ void MainWindow::on_horizontalSliderExposure_valueChanged(int position)
 void MainWindow::on_horizontalSliderExposureGradient_valueChanged(int position)
 {
     double value = position / 100.0;
-    processingSetGradientExposure( m_pProcessingObject, value );
+    processingSetGradientExposure( m_pProcessingObject, receipt_grade::exposureGradientStops( position ) );
     ui->label_ExposureGradient->setText( QString("%1").arg( value, 0, 'f', 2 ) );
     m_frameChanged = true;
 }
 
 void MainWindow::on_horizontalSliderContrast_valueChanged(int position)
 {
-    processingSetSimpleContrast( m_pProcessingObject, position / 100.0 );
+    processingSetSimpleContrast( m_pProcessingObject, receipt_grade::contrast( position ) );
     ui->label_ContrastVal->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 }
@@ -23391,14 +23605,14 @@ void MainWindow::on_horizontalSliderContrast_valueChanged(int position)
 void MainWindow::on_horizontalSliderPivot_valueChanged(int position)
 {
     double value = position / 100.0;
-    processingSetPivot( m_pProcessingObject, value);
+    processingSetPivot( m_pProcessingObject, receipt_grade::pivot( position ) );
     ui->label_PivotVal->setText( QString("%1").arg( value, 0, 'f', 2 ) );
     m_frameChanged = true;
 }
 
 void MainWindow::on_horizontalSliderContrastGradient_valueChanged(int position)
 {
-    processingSetSimpleContrastGradient( m_pProcessingObject, position / 100.0 );
+    processingSetSimpleContrastGradient( m_pProcessingObject, receipt_grade::contrastGradient( position ) );
     ui->label_ContrastGradientVal->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 }
@@ -23433,85 +23647,83 @@ void MainWindow::on_horizontalSliderTint_valueChanged(int position)
     ui->label_TintVal->setText( QString("%1").arg( position ) );
 
     if( !m_fileLoaded ) return;
-    processingSetWhiteBalanceTint( m_pProcessingObject, position / 10.0 );
+    processingSetWhiteBalanceTint( m_pProcessingObject, receipt_grade::tint( position ) );
     m_frameChanged = true;
 }
 
 void MainWindow::on_horizontalSliderClarity_valueChanged(int position)
 {
-    processingSetClarity( m_pProcessingObject, position / 100.0 );
+    processingSetClarity( m_pProcessingObject, receipt_grade::clarity( position ) );
     ui->label_ClarityVal->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 }
 
 void MainWindow::on_horizontalSliderVibrance_valueChanged(int position)
 {
-    double value = pow( ( position + 100 ) / 200.0 * 2.0, log( 3.6 )/log( 2.0 ) );
-    processingSetVibrance( m_pProcessingObject, value );
+    processingSetVibrance( m_pProcessingObject, receipt_grade::vibrance( position ) );
     ui->label_VibranceVal->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 }
 
 void MainWindow::on_horizontalSliderSaturation_valueChanged(int position)
 {
-    double value = pow( ( position + 100 ) / 200.0 * 2.0, log( 3.6 )/log( 2.0 ) );
-    processingSetSaturation( m_pProcessingObject, value );
+    processingSetSaturation( m_pProcessingObject, receipt_grade::saturation( position ) );
     ui->label_SaturationVal->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 }
 
 void MainWindow::on_horizontalSliderDS_valueChanged(int position)
 {
-    processingSetDCFactor( m_pProcessingObject, position * FACTOR_DS / 100.0 );
+    processingSetDCFactor( m_pProcessingObject, receipt_grade::dcFactor( position ) );
     ui->label_DsVal->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 }
 
 void MainWindow::on_horizontalSliderDR_valueChanged(int position)
 {
-    processingSetDCRange( m_pProcessingObject, position / 100.0 );
+    processingSetDCRange( m_pProcessingObject, receipt_grade::dcRange( position ) );
     ui->label_DrVal->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 }
 
 void MainWindow::on_horizontalSliderLS_valueChanged(int position)
 {
-    processingSetLCFactor( m_pProcessingObject, position * FACTOR_LS / 100.0 );
+    processingSetLCFactor( m_pProcessingObject, receipt_grade::lcFactor( position ) );
     ui->label_LsVal->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 }
 
 void MainWindow::on_horizontalSliderLR_valueChanged(int position)
 {
-    processingSetLCRange( m_pProcessingObject, position / 100.0 );
+    processingSetLCRange( m_pProcessingObject, receipt_grade::lcRange( position ) );
     ui->label_LrVal->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 }
 
 void MainWindow::on_horizontalSliderLighten_valueChanged(int position)
 {
-    processingSetLightening( m_pProcessingObject, position * FACTOR_LIGHTEN / 100.0 );
+    processingSetLightening( m_pProcessingObject, receipt_grade::lightening( position ) );
     ui->label_LightenVal->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 }
 
 void MainWindow::on_horizontalSliderShadows_valueChanged(int position)
 {
-    processingSetShadows( m_pProcessingObject, position * 1.5 / 100.0 );
+    processingSetShadows( m_pProcessingObject, receipt_grade::shadows( position ) );
     ui->label_ShadowsVal->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 }
 
 void MainWindow::on_horizontalSliderHighlights_valueChanged(int position)
 {
-    processingSetHighlights( m_pProcessingObject, position * 1.5 / 100.0 );
+    processingSetHighlights( m_pProcessingObject, receipt_grade::highlights( position ) );
     ui->label_HighlightsVal->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 }
 
 void MainWindow::on_horizontalSliderSharpen_valueChanged(int position)
 {
-    processingSetSharpening( m_pProcessingObject, position / 100.0 );
+    processingSetSharpening( m_pProcessingObject, receipt_grade::sharpening( position ) );
     ui->label_Sharpen->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 
@@ -23587,14 +23799,14 @@ void MainWindow::on_horizontalSliderLutStrength_valueChanged(int position)
 
 void MainWindow::on_horizontalSliderFilterStrength_valueChanged(int position)
 {
-    filterObjectSetFilterStrength( m_pProcessingObject->filter, position / 100.0 );
+    filterObjectSetFilterStrength( m_pProcessingObject->filter, receipt_grade::filterStrength( position ) );
     ui->label_FilterStrengthVal->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 }
 
 void MainWindow::on_horizontalSliderVignetteStrength_valueChanged(int position)
 {
-    processingSetVignetteStrength( m_pProcessingObject, position * 1.27 );
+    processingSetVignetteStrength( m_pProcessingObject, receipt_grade::vignetteStrength( position ) );
     ui->label_VignetteStrengthVal->setText( QString("%1").arg( position ) );
     m_frameChanged = true;
 }
@@ -23625,7 +23837,7 @@ void MainWindow::on_horizontalSliderVignetteShape_valueChanged(int position)
 
 void MainWindow::on_horizontalSliderCaRed_valueChanged(int position)
 {
-    setMlvCaCorrectionRed( m_pMlvObject, (position / 10.0) );
+    setMlvCaCorrectionRed( m_pMlvObject, receipt_grade::caCorrection( position ) );
     ui->label_CaRedVal->setText( QString("%1").arg( position / 10.0, 0, 'f', 1 ) );
 
     resetMlvCache( m_pMlvObject );
@@ -23635,7 +23847,7 @@ void MainWindow::on_horizontalSliderCaRed_valueChanged(int position)
 
 void MainWindow::on_horizontalSliderCaBlue_valueChanged(int position)
 {
-    setMlvCaCorrectionBlue( m_pMlvObject, (position / 10.0) );
+    setMlvCaCorrectionBlue( m_pMlvObject, receipt_grade::caCorrection( position ) );
     ui->label_CaBlueVal->setText( QString("%1").arg( position / 10.0, 0, 'f', 1 ) );
 
     resetMlvCache( m_pMlvObject );
@@ -27075,6 +27287,9 @@ void MainWindow::deleteFileFromSession( void )
 {
     //Save slider receipt
     setReceipt( ACTIVE_RECEIPT );
+
+    /* r6 (adversary b5b3d699 A1 sibling): nobody answers; the question's default is Abort, so nothing is deleted */
+    if( reportUnattended( tr( "A clip could not be opened; it stays in the session." ), true ) ) return;
 
     //Ask for options
     QMessageBox msg;
@@ -39007,12 +39222,14 @@ void MainWindow::on_lineEditDarkFrameFile_textChanged(const QString &arg1)
         int ret = llrpValidateExtDarkFrame(m_pMlvObject, darkFrameFileName.data(), errorMessage);
         if( ret )
         {
+            if( !reportUnattended( errorMessage, true ) )
             QMessageBox::critical( this, tr( "Error" ), tr( "%1" ).arg( errorMessage ), QMessageBox::Cancel, QMessageBox::Cancel );
             ui->lineEditDarkFrameFile->setText( "No file selected" );
             return;
         }
         else if( !ret && errorMessage[0] )
         {
+            if( !reportUnattended( errorMessage, false ) )
             QMessageBox::warning( this, tr( "Warning" ), tr( "%1" ).arg( errorMessage ), QMessageBox::Ok , QMessageBox::Ok );
         }
 
@@ -39160,6 +39377,7 @@ void MainWindow::on_lineEditLutName_textChanged(const QString &arg1)
         int ret = load_lut( m_pProcessingObject->lut, lutName.data(), errorMessage );
         if( ret < 0 )
         {
+            if( !reportUnattended( errorMessage, true ) )
             QMessageBox::critical( this, tr( "Error" ), tr( "%1" ).arg( errorMessage ), QMessageBox::Cancel, QMessageBox::Cancel );
             ui->lineEditLutName->setText( "" );
             unload_lut( m_pProcessingObject->lut );
@@ -39634,6 +39852,12 @@ void MainWindow::focusPixelCheckAndInstallation()
             if( camidGetCameraName( camId, 1 ) != NULL ) camName.append( QString( " / %1" ).arg( camidGetCameraName( camId, 1 ) ) );
             if( camidGetCameraName( camId, 2 ) != NULL ) camName.append( QString( " / %1" ).arg( camidGetCameraName( camId, 2 ) ) );
 
+            /* r6 (adversary b5b3d699 A1 sibling): nobody answers; the clip is used as the headless path uses it, without a map */
+            if( reportUnattended( tr( "No focus pixel map is installed for %1." ).arg( camName ), false ) )
+            {
+                delete fpmManager;
+                return;
+            }
             QMessageBox msg;
             msg.setIcon( QMessageBox::Question );
             msg.setText( tr( "Download and install focus pixel map for this clip or install all focus pixel maps for %1?" ).arg( camName ) );
@@ -39710,6 +39934,132 @@ QModelIndexList MainWindow::selectedClipsList()
         list.append( m_pSelectionModel->selectedIndexes().at(i) );
     }
     return list;
+}
+
+//IN-APP-BATCH-QUEUE-1: open (and on first use create) the Batch Queue dock
+void MainWindow::showBatchQueue( void )
+{
+    if( !m_pBatchManager )
+    {
+        m_pBatchManager = new BatchManager( BatchManager::defaultStoreDirectory(), this );
+        QString error;
+        if( !m_pBatchManager->loadQueue( &error ) )
+            QMessageBox::warning( this, tr( "Batch Queue" ), m_pBatchManager->readOnly()
+                                  ? error : tr( "The saved batch queue could not be read: %1" ).arg( error ) );
+        //sol A4: a queue change that cannot be saved is said once per distinct reason, never silently dropped
+        //r4 B1 (adversary r2 A3): queued, so the warning's event loop never runs inside a BatchManager call
+        //(a job finishing there would re-enter schedule() mid-change)
+        //r5: a queued delivery to MainWindow (the census in test_look_assist_analysis_pump.cpp), so it is held: the
+        //warning's event loop never opens inside a look-assist analysis turn; the pump runs it once the turn ends
+        connect( m_pBatchManager, &BatchManager::persistFailed, this, [this]( const QString &message ) {
+            m_lookAssistPump.runOrHold( [this, message]() {
+                if( message == m_batchPersistWarning ) return;
+                m_batchPersistWarning = message;
+                QMessageBox::warning( this, tr( "Batch Queue" ), message );
+            } );
+        }, Qt::QueuedConnection );
+        //INAPP-BATCH-SPLIT-C-GUI-1 r13 (CoS G4 on PR 970): a job's files kept because a delete was refused are said in
+        //the status bar (no dialog, so no event loop runs inside a BatchManager call); BatchManager also logs it
+        connect( m_pBatchManager, &BatchManager::jobFilesKept, this, [this]( const QString &, const QString &message ) {
+            statusBar()->showMessage( message, 0 );
+        } );
+        m_pBatchPanel = new BatchPanel( m_pBatchManager, this );
+        addDockWidget( Qt::BottomDockWidgetArea, m_pBatchPanel );
+        connect( m_pBatchPanel, &BatchPanel::addSelectedClipsRequested, this, [this]() {
+            QStringList paths;
+            const QModelIndexList rows = selectedClipsList();
+            for( const QModelIndex &index : rows )
+                paths << GET_CLIP( m_pProxyModel->mapToSource( index ).row() )->getPath();
+            if( paths.isEmpty() && !SESSION_EMPTY ) paths << GET_CLIP( SESSION_ACTIVE_CLIP_ROW )->getPath();
+            batchQueueAddClips( paths );
+        } );
+        connect( m_pBatchPanel, &BatchPanel::clipFilesDropped, this, &MainWindow::batchQueueAddClips );
+    }
+    m_pBatchPanel->show();
+    m_pBatchPanel->raise();
+}
+
+//IN-APP-BATCH-QUEUE-1: queue one job per clip. A clip in the session carries its own receipt (written next
+//to the job, so later slider edits do not change a queued job); a dropped clip outside the session runs on
+//the batch defaults.
+void MainWindow::batchQueueAddClips( const QStringList &paths )
+{
+    if( !m_pBatchManager || paths.isEmpty() ) return;
+    //sol r4b A10: a read-only window refuses before it writes any receipt into the queue's folder
+    if( m_pBatchManager->readOnly() )
+    {
+        QString error;
+        BatchJob probe;
+        m_pBatchManager->addJob( probe, 0, &error );
+        QMessageBox::information( this, tr( "Batch Queue" ), error );
+        return;
+    }
+    if( !SESSION_EMPTY ) setReceipt( ACTIVE_RECEIPT ); //Save slider receipt
+    QStringList problems;
+    for( const QString &path : paths )
+    {
+        BatchJob job;
+        QString error;
+        if( !m_pBatchPanel->jobTemplate( &job, &error ) )
+        {
+            QMessageBox::information( this, tr( "Batch Queue" ), error );
+            return;
+        }
+        job.id = m_pBatchManager->newJobId();
+        job.name = QFileInfo( path ).completeBaseName();
+        BatchJobClip clip;
+        clip.path = path;
+
+        int row = -1;
+        for( int i = 0; i < SESSION_CLIP_COUNT; i++ )
+            if( QFileInfo( GET_CLIP(i)->getPath() ) == QFileInfo( path ) ) { row = i; break; }
+        qint64 frames = 0;
+        if( row >= 0 )
+        {
+            ReceiptSettings *receipt = GET_RECEIPT( row );
+            clip.receiptPath = m_pBatchManager->store().receiptPathFor( job.id, 0 );
+            if( !writeReceiptFile( clip.receiptPath, receipt ) )
+            {
+                problems << tr( "%1: cannot write its receipt" ).arg( job.name );
+                continue;
+            }
+            if( receipt->cutOut() >= receipt->cutIn() && receipt->cutOut() > 0 )
+                frames = qint64( receipt->cutOut() ) - qint64( receipt->cutIn() ) + 1;
+        }
+        /* sol A2: every panel job holds one clip, so the rule's {index} would be 1 for all of them and
+         * {index:3} would send every clip to 001. Expand the rule here with the clip's position in the queue;
+         * addJob still refuses a name another queued job in the same destination already uses. */
+        clip.outputName = batch_job::expandNamingRule( job.namingRule, QFileInfo( path ).completeBaseName(),
+                                                       m_pBatchManager->store().jobs().size() + 1, job.name ).trimmed();
+        job.clips << clip;
+        if( !m_pBatchManager->addJob( job, frames, &error ) )
+        {
+            problems << QStringLiteral( "%1: %2" ).arg( job.name, error );
+            if( problems.size() == 1 && error.contains( QStringLiteral("parity") ) ) break; //same reason for every clip
+        }
+    }
+    if( !problems.isEmpty() )
+        QMessageBox::warning( this, tr( "Batch Queue" ), problems.join( QStringLiteral("\n") ) );
+}
+
+//IN-APP-BATCH-QUEUE-1: write one receipt as a standalone .marxml (the format "Export receipt" writes and
+//`MLVApp --batch --receipt` reads)
+bool MainWindow::writeReceiptFile( const QString &fileName, ReceiptSettings *receipt )
+{
+    QDir().mkpath( QFileInfo( fileName ).absolutePath() );
+    QFile file( fileName );
+    if( !file.open( QIODevice::WriteOnly ) ) return false;
+    QXmlStreamWriter xmlWriter( &file );
+    xmlWriter.setAutoFormatting( true );
+    xmlWriter.writeStartDocument();
+    xmlWriter.writeStartElement( "receipt" );
+    xmlWriter.writeAttribute( "version", "4" );
+    xmlWriter.writeAttribute( "mlvapp", VERSION );
+    writeXmlElementsToFile( &xmlWriter, receipt );
+    xmlWriter.writeEndElement();
+    xmlWriter.writeEndDocument();
+    file.close();
+    return file.error() == QFile::NoError;
 }
 
 //Stupid workaround, to make the listViewSession showing clips while importing

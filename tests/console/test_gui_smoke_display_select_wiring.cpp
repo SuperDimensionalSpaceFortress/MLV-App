@@ -446,7 +446,7 @@ TEST(GuiSmokeDisplaySelectWiring, TheDisplayPreferFeatureProbeArgumentsExitWitho
     // function; a bare --help (no smoke flag) is normal GUI mode -- the reason the probe must
     // carry --gui-smoke-playback.
     ASSERT_TRUE(source.contains(QStringLiteral(
-        "!batch && !trim_mlv && !profile_playback && !gui_playback_smoke;")));
+        "!batch && !trim_mlv && !profile_playback && !gui_playback_smoke && !hasReceiptParityFlag(argc, argv);")));
     ASSERT_TRUE(source.contains(QStringLiteral("return runGuiPlaybackSmoke(a);")));
     ASSERT_TRUE(source.contains(QStringLiteral("/* Normal GUI mode")));
 }

@@ -3722,6 +3722,36 @@
       ]
     },
     {
+      "path": "platform/qt/BatchJobStore.cpp",
+      "anchor": "if ( ms >= 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "IN-APP-BATCH-PROCESSING-1: ms is the child's --progress-json event timestamp, read with a -1 default; the guard only skips the fps/ETA rate window when an event carries no timestamp. Frame progress itself comes from the event's frame/total counts, never from a duration.",
+      "lines": [
+        254
+      ]
+    },
+    {
+      "path": "platform/qt/BatchJobStore.cpp",
+      "anchor": "if ( job -> rateStartMs < 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "IN-APP-BATCH-PROCESSING-1: rateStartMs is the -1 sentinel for 'no rate window yet'; the first frame event opens the window, later ones compute fps over it. Selects which branch of the rate arithmetic runs, never whether an export stage ran.",
+      "lines": [
+        256
+      ]
+    },
+    {
+      "path": "platform/qt/BatchPanel.cpp",
+      "anchor": "if ( ms < 0 ) return QStringLiteral ( \"-\" ) ;",
+      "class": "display_or_format",
+      "clock": "other",
+      "justification": "IN-APP-BATCH-PROCESSING-1: formatDuration shows '-' for an unknown ETA (-1). Pure display of an already-computed estimate in the Batch Queue panel.",
+      "lines": [
+        50
+      ]
+    },
+    {
       "path": "tests/pipeline/test_dual_iso_applied_stage_log.cpp",
       "anchor": "ASSERT_TRUE ( llrpGetLastDualIsoMilliseconds ( ) >= 0.0 ) ;",
       "class": "not_run_proof_structural",

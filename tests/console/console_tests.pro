@@ -25,6 +25,10 @@ SOURCES += \
     $$REPO_ROOT/src/batch/BatchLogger.cpp \
     $$REPO_ROOT/src/batch/BatchProgressJson.cpp \
     $$REPO_ROOT/src/batch/BatchJob.cpp \
+    $$REPO_ROOT/platform/qt/BatchJobStore.cpp \
+    $$REPO_ROOT/platform/qt/BatchWorkerPool.cpp \
+    $$REPO_ROOT/platform/qt/BatchManager.cpp \
+    $$REPO_ROOT/tests/console/test_batch_manager.cpp \
     $$REPO_ROOT/src/batch/ReceiptLoader.cpp \
     $$REPO_ROOT/src/batch/LookAssistAnalysis.cpp \
     $$REPO_ROOT/src/batch/ReceiptApplier.cpp \
@@ -137,7 +141,8 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_viewer_idle_policy.cpp \
     $$REPO_ROOT/tests/console/test_fullscreen_control_bar_policy.cpp \
     $$REPO_ROOT/tests/console/test_fullscreen_control_bar_wiring.cpp \
-    $$REPO_ROOT/tests/console/test_batch_job_progress.cpp
+    $$REPO_ROOT/tests/console/test_batch_job_progress.cpp \
+    $$REPO_ROOT/tests/console/test_batch_job_store.cpp
 
 HEADERS += \
     $$REPO_ROOT/src/batch/ReceiptXmlWalk.h \
@@ -145,6 +150,8 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/AtomicFileReplace.h \
     $$REPO_ROOT/platform/qt/SyncDownloadWaiter.h \
     $$REPO_ROOT/platform/qt/DownloadManager.h \
+    $$REPO_ROOT/platform/qt/BatchWorkerPool.h \
+    $$REPO_ROOT/platform/qt/BatchManager.h \
     $$REPO_ROOT/tests/common/minitest.h \
     $$REPO_ROOT/tests/common/test_artifacts.h \
     $$REPO_ROOT/tests/common/test_runtime.h \
@@ -166,6 +173,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/OutputDirIdentity.h \
     $$REPO_ROOT/platform/qt/AutomationSettings.h \
     $$REPO_ROOT/platform/qt/HubHostPlaybackGuard.h \
+    $$REPO_ROOT/platform/qt/ReceiptParityPaths.h \
     $$REPO_ROOT/platform/qt/PlaybackPrepPresentationPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackSlotRelease.h \
     $$REPO_ROOT/platform/qt/PlaybackPrepInFlightGate.h \
