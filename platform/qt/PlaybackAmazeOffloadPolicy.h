@@ -183,16 +183,16 @@ public:
             return false;
         m_acquired = -1;
         m_ticket[slot] = 0;
-        if( !ok )
-        {
-            m_state[slot] = SlotState::Ready;
-            return true;
-        }
         if( m_shownSerial != 0 && m_serial[slot] <= m_shownSerial )
         {
             m_state[slot] = SlotState::Free;
             m_serial[slot] = 0;
             return false;
+        }
+        if( !ok )
+        {
+            m_state[slot] = SlotState::Ready;
+            return true;
         }
         for( int s = 0; s < kSlots; ++s )
         {
@@ -212,9 +212,10 @@ public:
 
     /* Consumer: a present succeeded outside a ring slot (inline AMaZE, inline fallback, or warm reuse), so any slot
      * still marked Presenting is no longer shown, and any Ready slot at or older than `presentSerial` is superseded.
-     * Writing and Acquired slots are left untouched. */
+     * Ignored when a newer-or-equal numbered frame was already shown; Writing and Acquired slots are untouched. */
     void noteShown( uint64_t presentSerial )
     {
+        if( presentSerial != 0 && m_shownSerial != 0 && presentSerial <= m_shownSerial ) return;
         if( presentSerial != 0 && presentSerial > m_shownSerial ) m_shownSerial = presentSerial;
         for( int s = 0; s < kSlots; ++s )
         {
@@ -329,15 +330,16 @@ struct StepResult
     bool ok = false;
     bool fellBackInline = false;
     bool invalidatedByReset = false;
+    bool superseded = false;
 };
 
 /* The present step's AMaZE decision. runInlineAmaze() is today's synchronous call; presentProducedSlot() presents
  * the produced slot (normally presentProducedSlotFromRing: waits on its event, copies it into the window texture,
  * commits or gives back the acquisition). Each returns success. A warm reuse calls neither and succeeds, as today. On
  * the produced route a failure falls back to the inline call exactly once, unless ring.reset() occurred mid-present
- * (session teardown/reset invalidates the old frame so neither inline fallback nor noteShown runs on the new ring).
- * Whenever WarmReuse or a successful inline call displays the frame without an intervening reset, `ring.noteShown`
- * advances the shown frame and frees any obsolete Presenting or Ready slots. */
+ * (invalidatedByReset) or a newer-or-equal frame was already shown (superseded: suppresses inline fallback and preserves
+ * any newer Presenting slot). Whenever WarmReuse or a successful inline call displays the frame without an intervening
+ * reset, `ring.noteShown` advances the shown frame and frees any obsolete Presenting or Ready slots. */
 template <typename RunInlineAmaze, typename PresentProducedSlot>
 inline StepResult presentStep( OutputRing &ring, const PresentFacts &facts, RunInlineAmaze &&runInlineAmaze,
                                PresentProducedSlot &&presentProducedSlot )
@@ -372,6 +374,11 @@ inline StepResult presentStep( OutputRing &ring, const PresentFacts &facts, RunI
     }
     if( !result.ok )
     {
+        if( facts.presentSerial != 0 && ring.shownSerial() != 0 && facts.presentSerial <= ring.shownSerial() )
+        {
+            result.superseded = true;
+            return result;
+        }
         result.fellBackInline = true;
         result.ok = runInlineAmaze();
         if( ring.resetGeneration() != genBefore )

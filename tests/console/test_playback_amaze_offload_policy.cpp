@@ -490,18 +490,92 @@ TEST(PlaybackAmazeOffload, PresentClaimsAreTicketedAndCopyWrapperIsResetAndExcep
         ASSERT_EQ( w45.slot, present( sup, 45 ) );
     }
 
-    // 919f6f54/A1 advisory closed: noteShown(42) during pending acquisition of 41 prevents endPresent from committing 41
+    // 919f6f54/A1 + Codex delta K6 #1/#2: supersession during copy (ok=true, ok=false, and exception unwind) frees
+    // the obsolete slot instead of returning it to Ready, suppresses inline fallback in presentStep, and preserves a
+    // newer Presenting slot.
+    for( const int copyMode : { 0, 1, 2 } )   // 0=returns true, 1=returns false, 2=throws
     {
-        OutputRing staleAcq;
-        const WriteClaim w41 = staleAcq.beginWrite( 41 );
-        ASSERT_TRUE( staleAcq.endWrite( w41, true ) );
-        const PresentClaim p41 = staleAcq.acquireForPresent( 41 );
+        OutputRing supAcq;
+        const WriteClaim w41 = supAcq.beginWrite( 41 );
+        ASSERT_TRUE( supAcq.endWrite( w41, true ) );
+        Counts supCounts;
+        bool threw = false;
+        StepResult supRes;
+        try
+        {
+            supRes = presentStep(
+                supAcq,
+                matchingFacts( 41 ),
+                [&]() { ++supCounts.inlineAmaze; return true; },
+                [&]() {
+                    ++supCounts.producedSlot;
+                    return presentProducedSlotFromRing( supAcq, 41, [&]( int ) -> bool {
+                        supAcq.noteShown( 42 );
+                        if( copyMode == 2 ) throw 1;
+                        return copyMode == 0;
+                    } );
+                } );
+        }
+        catch( int )
+        {
+            threw = true;
+        }
+        ASSERT_EQ( copyMode == 2, threw );
+        if( copyMode != 2 )
+        {
+            ASSERT_FALSE( supRes.ok );
+            ASSERT_FALSE( supRes.fellBackInline );
+            ASSERT_TRUE( supRes.superseded );
+        }
+        ASSERT_EQ( 0, supCounts.inlineAmaze );
+        ASSERT_EQ( -1, supAcq.acquired() );
+        ASSERT_EQ( -1, supAcq.presenting() );
+        ASSERT_TRUE( supAcq.state( w41.slot ) == SlotState::Free );
+        ASSERT_EQ( 0u, static_cast<unsigned>( supAcq.serial( w41.slot ) ) );
+        ASSERT_EQ( 42u, static_cast<unsigned>( supAcq.shownSerial() ) );
+    }
+
+    // Newer Presenting slot (42) is preserved when an older produced present (41) enters presentStep
+    {
+        OutputRing newerShown;
+        const WriteClaim w42 = newerShown.beginWrite( 42 );
+        ASSERT_TRUE( newerShown.endWrite( w42, true ) );
+        ASSERT_EQ( w42.slot, present( newerShown, 42 ) );
+        Counts newerCounts;
+        const StepResult res41 = presentStep(
+            newerShown,
+            matchingFacts( 41 ),
+            [&]() { ++newerCounts.inlineAmaze; return true; },
+            [&]() {
+                ++newerCounts.producedSlot;
+                return presentProducedSlotFromRing( newerShown, 41, []( int ) { return true; } );
+            } );
+        ASSERT_FALSE( res41.ok );
+        ASSERT_FALSE( res41.fellBackInline );
+        ASSERT_TRUE( res41.superseded );
+        ASSERT_EQ( 0, newerCounts.inlineAmaze );
+        ASSERT_EQ( w42.slot, newerShown.presenting() );
+        ASSERT_TRUE( newerShown.state( w42.slot ) == SlotState::Presenting );
+        ASSERT_EQ( 42u, static_cast<unsigned>( newerShown.shownSerial() ) );
+
+        // noteShown(41) also does not clobber Presenting 42
+        newerShown.noteShown( 41 );
+        ASSERT_EQ( w42.slot, newerShown.presenting() );
+        ASSERT_TRUE( newerShown.state( w42.slot ) == SlotState::Presenting );
+    }
+
+    // Direct endPresent(claim, false) after supersession also frees the obsolete slot
+    {
+        OutputRing direct;
+        const WriteClaim w41 = direct.beginWrite( 41 );
+        ASSERT_TRUE( direct.endWrite( w41, true ) );
+        const PresentClaim p41 = direct.acquireForPresent( 41 );
         ASSERT_TRUE( p41.valid() );
-        staleAcq.noteShown( 42 );
-        ASSERT_FALSE( staleAcq.endPresent( p41, true ) );
-        ASSERT_EQ( -1, staleAcq.presenting() );
-        ASSERT_TRUE( staleAcq.state( p41.slot ) == SlotState::Free );
-        ASSERT_EQ( 42u, static_cast<unsigned>( staleAcq.shownSerial() ) );
+        direct.noteShown( 42 );
+        ASSERT_FALSE( direct.endPresent( p41, false ) );
+        ASSERT_EQ( -1, direct.acquired() );
+        ASSERT_TRUE( direct.state( p41.slot ) == SlotState::Free );
+        ASSERT_EQ( 0u, static_cast<unsigned>( direct.serial( p41.slot ) ) );
     }
 
     // A5: throwing copySlot rolls back Acquired -> Ready so retry and producer both still work
